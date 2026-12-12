@@ -8,11 +8,11 @@ from __future__ import annotations
 
 import asyncio
 
-import boxlite
 import pytest
-
 from conftest import wait_for_box_state
 from e2e_auth import auth_context, request_json
+
+import boxlite
 
 
 @pytest.mark.asyncio

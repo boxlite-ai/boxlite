@@ -20,7 +20,7 @@ export function trackReplayUpstream(
 export function captureReplayResponse(
   response: Response,
   complete: (result: ReplayResponse) => void,
-  unknown: () => void,
+  unknown: (platformFailure?: boolean) => void,
   stopHeartbeat: () => void,
 ): () => void {
   const write = response.write
@@ -62,7 +62,8 @@ export function captureReplayResponse(
     if (ended || closed) return
     closed = true
     stopHeartbeat()
-    unknown()
+    // Capture runs before the proxy's client-close cleanup destroys the Runner response.
+    unknown(replayUpstreams.get(response)?.aborted === true)
     // Keep the owner capture until end: a still-running handler may confirm late success.
   }
   const wrappedWrite: typeof response.write = function (chunk: unknown, ...args: unknown[]): boolean {
@@ -91,7 +92,7 @@ export function captureReplayResponse(
       ) {
         const body = status === 204 ? '' : Buffer.concat(chunks, size).toString('base64')
         complete({ status, body, encoding: 'base64', headers })
-      } else unknown()
+      } else unknown(status >= 500)
       cleanup()
     }
     return Reflect.apply(end, response, args)

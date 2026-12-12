@@ -26,9 +26,9 @@ import boxlite
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "lib"))
 from e2e_auth import auth_context, credentials_path, load_profile
-from images import default_image
 from http_frames import UnexpectedTunnelEOF
-from path_verification import runner_journal_seek, runner_hits_for_box
+from images import default_image
+from path_verification import runner_hits_for_box, runner_journal_seek
 
 DEFAULT_IMAGE = default_image()
 
@@ -361,3 +361,17 @@ async def wait_until_unlisted(
 
 def stdout_line_count(s: str) -> int:
     return len([ln for ln in s.splitlines() if ln])
+
+import error_code_support
+
+
+@pytest.fixture(autouse=True)
+def restored_stack():
+    """Give a case the checks an error-code case needs around it.
+
+    A case that put a fault into the stack, handed a Box to a stub Runner or
+    created a Box through ``error_code_support`` ends with the stack healthy
+    and no Box process left; every other case passes through unchanged.
+    """
+    with error_code_support.restored_stack():
+        yield

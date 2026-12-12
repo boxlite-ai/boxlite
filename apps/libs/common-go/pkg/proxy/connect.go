@@ -5,31 +5,39 @@ package proxy
 
 import (
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
+
+	common_errors "github.com/boxlite-ai/common-go/pkg/errors"
 )
 
 // AcceptConnect takes ownership of an HTTP CONNECT response and returns its raw stream.
 func AcceptConnect(writer http.ResponseWriter) (net.Conn, error) {
 	hijacker, ok := writer.(http.Hijacker)
 	if !ok {
-		err := fmt.Errorf("connection hijacking unavailable")
-		http.Error(writer, err.Error(), http.StatusInternalServerError)
-		return nil, err
+		failure := &common_errors.CustomError{StatusCode: http.StatusInternalServerError, Message: "connection hijacking unavailable", Code: "internal"}
+		common_errors.WriteError(writer, failure)
+		return nil, failure
 	}
 
 	conn, buffered, err := hijacker.Hijack()
 	if err != nil {
-		return nil, fmt.Errorf("hijack CONNECT connection: %w", err)
+		return nil, connectTransportFailure("hijack", err)
 	}
 	if _, err := buffered.WriteString("HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
 		conn.Close()
-		return nil, fmt.Errorf("write CONNECT response: %w", err)
+		return nil, connectTransportFailure("write", err)
 	}
 	if err := buffered.Flush(); err != nil {
 		conn.Close()
-		return nil, fmt.Errorf("flush CONNECT response: %w", err)
+		return nil, connectTransportFailure("flush", err)
 	}
 
 	return NewBufferedConn(conn, buffered.Reader), nil
+}
+
+func connectTransportFailure(operation string, err error) error {
+	slog.Warn("CONNECT transport failure", "operation", operation, "error", err)
+	return fmt.Errorf("%s CONNECT handshake: %w", operation, err)
 }

@@ -31,6 +31,23 @@ async function startRunner(id: string) {
   const received: { method: string; path: string; authorization?: string; body: Buffer }[] = []
   const download = Buffer.from([0xff, id.charCodeAt(0), 0])
   const server = createServer(async (req, res) => {
+    if (req.url?.endsWith('/executions/reset')) return req.socket.destroy()
+    if (req.url?.endsWith('/executions/invalid-response')) return req.socket.end('invalid HTTP response')
+    if (req.url?.endsWith('/executions/no-resize/resize')) {
+      res.writeHead(400, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ error: { message: 'TTY resize is unavailable', code: 'unsupported' } }))
+      return
+    }
+    const failure = /\/executions\/error-(\d+)(?:-([a-z_]+))?$/.exec(req.url ?? '')
+    if (failure) {
+      res.writeHead(Number(failure[1]), { 'content-type': 'application/json', 'x-test-runner': id })
+      res.end(
+        JSON.stringify(
+          failure[2] ? { error: { message: 'Runner failed', code: failure[2] } } : { error: 'Runner failed' },
+        ),
+      )
+      return
+    }
     if (req.method === 'PUT') req.once('data', uploading.resolve)
     if (req.url?.endsWith('/executions/cancel')) {
       res.once('close', cancelled.resolve)
@@ -158,6 +175,51 @@ describe('HTTP runner proxy isolation', () => {
     )
   })
 
+  it.each([
+    [500, '', 500, 'internal'],
+    [500, '-upstream_unavailable', 503, 'upstream_unavailable'],
+    [503, '', 503, 'upstream_unavailable'],
+    [504, '', 504, 'timeout'],
+  ] as const)('[R061] normalizes Runner %s%s to %s with code %s', async (upstream, suffix, status, code) => {
+    const result = await fetch(root + 'a/executions/error-' + upstream + suffix)
+    expect(result.status).toBe(status)
+    expect(result.headers.get('x-test-runner')).toBe('a')
+    expect(await result.json()).toMatchObject({ message: expect.any(String), code })
+  })
+
+  it('[R065] answers a Runner that refuses the platform credential as 502', async () => {
+    const result = await fetch(root + 'a/executions/error-401')
+    expect(result.status).toBe(502)
+    expect(result.headers.get('x-test-runner')).toBe('a')
+    expect(await result.json()).toMatchObject({ message: expect.any(String), code: 'upstream_unavailable' })
+  })
+
+  it.each([
+    ['R072', 'reset'],
+    ['R082', 'invalid-response'],
+  ])('[%s] returns a JSON upstream error for %s', async (_row, fault) => {
+    const result = await fetch(root + 'a/executions/' + fault)
+    expect(result.status).toBe(502)
+    expect(await result.json()).toMatchObject({ code: 'upstream_unavailable' })
+  })
+
+  it('[R079] reports an unsupported TTY resize as 501', async () => {
+    const result = await fetch(root + 'a/executions/no-resize/resize', { method: 'POST' })
+    expect(result.status).toBe(501)
+    expect(await result.json()).toMatchObject({ code: 'unsupported' })
+  })
+
+  it.each(['/exec', '/executions/exec-a/signal', '/executions/exec-a/resize'])(
+    '[R075] rejects GET %s with Allow: POST',
+    async (path) => {
+      const result = await fetch(root + 'a' + path)
+      expect(result.status).toBe(405)
+      expect(result.headers.get('allow')).toBe('POST')
+      expect(await result.json()).toMatchObject({ code: 'invalid_argument' })
+      expect(runners.a.received).toHaveLength(0)
+    },
+  )
+
   it('keeps the server close-listener count stable across 100 completed forwards', async () => {
     let first = 0
     for (let i = 0; i < 100; i++) {
@@ -230,8 +292,8 @@ describe('HTTP runner proxy isolation', () => {
       await runners.b.waiting.promise
       const failure = await fetch(root + 'b/executions/unavailable')
       expect(failure.status).toBe(503)
-      expect(failure.headers.get('content-type')).toBe('text/plain; charset=utf-8')
-      expect(await failure.text()).toBe('b GET /v1/boxes/internal-b/executions/unavailable')
+      expect(failure.headers.get('content-type')).toContain('application/json')
+      expect(await failure.json()).toMatchObject({ code: 'upstream_unavailable' })
       controller.abort()
       await expect(pending).rejects.toMatchObject({ name: 'AbortError' })
       await runners.b.cancelled.promise

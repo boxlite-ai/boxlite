@@ -5,10 +5,21 @@
 
 import { InsufficientBalanceError } from '../box/errors/insufficient-balance.error'
 import { billingAdmission } from '../box/services/billing-admission'
-import { Inject, Injectable, Logger } from '@nestjs/common'
-import type { Agent, ClientRequest, IncomingMessage } from 'http'
-import type { Socket } from 'net'
-import { createProxyMiddleware, errorResponsePlugin, type RequestHandler } from 'http-proxy-middleware'
+import { HttpException, Inject, Injectable, Logger, NotFoundException, UnauthorizedException } from '@nestjs/common'
+import { STATUS_CODES, type Agent, type ClientRequest, type IncomingMessage } from 'node:http'
+import type { Socket } from 'node:net'
+import { createProxyMiddleware, type RequestHandler } from 'http-proxy-middleware'
+import { isUUID } from 'class-validator'
+import { BoxReadinessError } from '../box/errors/box-readiness.error'
+import { BoxState } from '../box/enums/box-state.enum'
+import {
+  DependencyOutageError,
+  isPostgresOutage,
+  isUnreachable,
+  reportedBy,
+  reportedOutage,
+} from '../exceptions/dependency-outage.exception'
+import { errorCodeForStatus, runnerTransportError } from './runner-response-error'
 import { ApiKeyStrategy, type ApiKeyUserCache } from '../auth/api-key.strategy'
 import { JWT_REGEX } from '../auth/constants/jwt-regex.constant'
 import { JwtStrategy, jwtUserId } from '../auth/jwt.strategy'
@@ -30,7 +41,7 @@ import { BoxAutoResumeService } from '../box/services/box-auto-resume.service'
 import { hasOrganizationResourcePermissions } from '../organization/guards/organization-resource-action.guard'
 import { OrganizationResourcePermission } from '../organization/enums/organization-resource-permission.enum'
 import { AttachTicketService } from '../box/services/attach-ticket.service'
-import { AttachHandshake, respondAndClose } from './attach-handshake'
+import { AttachHandshake, respondAndClose, type AttachError } from './attach-handshake'
 import { AuditService } from '../audit/services/audit.service'
 import { AttachAuditSession } from './attach-audit-session'
 import { requestTiming } from '../common/utils/request-timing.util'
@@ -58,6 +69,59 @@ const ATTACH_PATH =
 
 type AttachMatch = { boxId: string; execId: string; tenant?: string }
 type AttachAuth = { organization: Organization; user: User; ticketBoxId?: string }
+type AttachRefusal = { status: number; error: AttachError; retryAfter?: number }
+type AttachAuthResult = AttachAuth | AttachRefusal | null
+
+const invalidUpgrade = { message: 'Invalid WebSocket upgrade', code: 'invalid_argument' }
+const internalError = { message: 'An unexpected error occurred.', code: 'internal' }
+
+const TRANSIENT_503_CODES: Record<string, true> = {
+  upstream_unavailable: true,
+  engine_unavailable: true,
+  database_error: true,
+  idempotency_storage_unavailable: true,
+}
+
+function parseRetryAfterSeconds(header: string | string[] | undefined): number | undefined {
+  const raw = Array.isArray(header) ? header[0] : header
+  if (typeof raw !== 'string' || !/^\d+$/.test(raw.trim())) return undefined
+  const seconds = Number(raw.trim())
+  return Number.isSafeInteger(seconds) && seconds > 0 ? seconds : undefined
+}
+
+function attachRefusal(error: unknown): AttachRefusal {
+  if (error instanceof HttpException) {
+    const status = error.getStatus() === 408 ? 504 : error.getStatus()
+    const body = error.getResponse() as Partial<AttachError>
+    const code = typeof body.code === 'string' ? body.code : errorCodeForStatus(status)
+    const retryAfter =
+      error instanceof DependencyOutageError
+        ? error.retryAfterSeconds
+        : status === 503 && Object.hasOwn(TRANSIENT_503_CODES, code)
+          ? 5
+          : undefined
+    return {
+      status,
+      error: {
+        message: typeof body.message === 'string' ? body.message : error.message,
+        code,
+        ...(body.boxId ? { boxId: body.boxId } : {}),
+        ...(typeof body.recoverable === 'boolean' ? { recoverable: body.recoverable } : {}),
+      },
+      ...(retryAfter !== undefined ? { retryAfter } : {}),
+    }
+  }
+  return { status: 500, error: internalError }
+}
+
+function attachAuthRefusal(error: unknown): AttachRefusal | null {
+  if (error instanceof UnauthorizedException || error instanceof NotFoundException) return null
+  const outage = reportedOutage(error)
+  if (outage) {
+    return attachRefusal(new DependencyOutageError(outage, 'Attach authentication is temporarily unavailable'))
+  }
+  return attachRefusal(error)
+}
 
 // `/attach` streams to an execution's stdin — interactive exec — so a WS upgrade
 // needs the same box-write permission the HTTP exec routes now require.
@@ -112,7 +176,6 @@ export class BoxliteWsProxyService {
       agent,
       ws: true,
       changeOrigin: true,
-      plugins: [errorResponsePlugin],
       // Drop the public `/api/v1/` or `/api/v1/<tenant>/` prefix; runner mounts routes at `/v1/...`.
       pathRewrite: (path: string, req: IncomingMessage) => {
         const runnerBoxId = (req as RunnerUpgradeRequest).__boxliteRunnerBoxId
@@ -131,12 +194,12 @@ export class BoxliteWsProxyService {
         return runner.apiUrl || (runner as Runner & { proxyUrl?: string }).proxyUrl || ''
       },
       on: {
-        proxyReqWs: (proxyReq: ClientRequest, req: IncomingMessage) => {
+        proxyReqWs: (proxyReq: ClientRequest, req: IncomingMessage, socket: Socket) => {
           const upgradeReq = req as RunnerUpgradeRequest
           const runner = upgradeReq.__boxliteRunner
-          if (runner?.apiKey) {
-            proxyReq.setHeader('Authorization', `Bearer ${runner.apiKey}`)
-          }
+          proxyReq.removeHeader('X-BoxLite-Authorization')
+          if (runner?.apiKey) proxyReq.setHeader('Authorization', `Bearer ${runner.apiKey}`)
+          else proxyReq.removeHeader('Authorization')
           const root = upgradeReq.__boxliteWsRoot
           if (root) {
             upgradeReq.__boxliteWsHandshakeSucceeded = false
@@ -194,13 +257,39 @@ export class BoxliteWsProxyService {
             }
             proxyReq.once('response', onResponse)
             proxyReq.once('upgrade', onUpgrade)
+            // A non-upgrade answer gets the error contract, written here before httpxy's own
+            // `response` listener runs. Ending the socket makes that listener's writable guard skip
+            // its verbatim forward.
+            proxyReq.prependOnceListener('response', (response: IncomingMessage) => {
+              const upstreamStatus = response.statusCode ?? 502
+              const status = upstreamStatus < 400 || upstreamStatus === 401 ? 502 : upstreamStatus
+              const header = response.headers['x-boxlite-error-code']
+              const code =
+                status === upstreamStatus && typeof header === 'string' && /^[a-z][a-z0-9_]*$/.test(header)
+                  ? header
+                  : errorCodeForStatus(status)
+              response.resume()
+              const finalStatus = status === 500 && code === 'upstream_unavailable' ? 503 : status
+              const retryAfter =
+                parseRetryAfterSeconds(response.headers['retry-after']) ??
+                (finalStatus === 503 && Object.hasOwn(TRANSIENT_503_CODES, code) ? 5 : undefined)
+              respondAndClose(
+                socket,
+                finalStatus,
+                {
+                  message: STATUS_CODES[finalStatus] ?? 'Runner refused WebSocket upgrade',
+                  code,
+                },
+                retryAfter,
+              )
+            })
             propagation.inject(handshake.ctx, {}, { set: (_carrier, key, value) => proxyReq.setHeader(key, value) })
           }
           // A reused keep-alive socket whose peer went silent never completes the
           // upgrade on its own; bound that wait so the client socket is released
           // quickly. A fresh connection is left to AttachHandshake's wider deadline.
           const bindReusedSocketDeadline = () => {
-            if (proxyReq.reusedSocket === true) this.bindRunnerHandshakeDeadline(proxyReq)
+            if (proxyReq.reusedSocket === true) this.bindRunnerHandshakeDeadline(proxyReq, socket)
           }
           if (proxyReq.socket) bindReusedSocketDeadline()
           else proxyReq.once('socket', bindReusedSocketDeadline)
@@ -225,17 +314,24 @@ export class BoxliteWsProxyService {
               : undefined,
           )
         },
-        error: (error, req) => {
+        error: (error, req, socket) => {
           const upgradeReq = req as RunnerUpgradeRequest
           upgradeReq.__boxliteWsConnect?.finish('error', error)
           upgradeReq.__boxliteWsHandshake?.finish('error', error)
           upgradeReq.__boxliteWsRoot?.finish('error', error)
+          if (upgradeReq.__boxliteWsHandshakeSucceeded) return
+          if (upgradeReq.__boxliteWsHandshake) {
+            const { status, code, message } = runnerTransportError(error)
+            respondAndClose(socket as Socket, status, { code, message })
+          } else if (socket) {
+            respondAndClose(socket as Socket, 500, internalError)
+          }
         },
       },
     })
   }
 
-  private bindRunnerHandshakeDeadline(proxyReq: ClientRequest): void {
+  private bindRunnerHandshakeDeadline(proxyReq: ClientRequest, socket: Socket): void {
     const clear = () => {
       clearTimeout(timer)
       proxyReq.off('upgrade', clear)
@@ -245,7 +341,8 @@ export class BoxliteWsProxyService {
     }
     const timer = setTimeout(() => {
       clear()
-      proxyReq.destroy(new Error('runner websocket handshake timed out'))
+      proxyReq.destroy(Object.assign(new Error('runner websocket handshake timed out'), { code: 'ETIMEDOUT' }))
+      respondAndClose(socket, 504, { message: 'Runner WebSocket handshake timed out', code: 'timeout' })
     }, REUSED_RUNNER_HANDSHAKE_TIMEOUT_MS)
     timer.unref()
     proxyReq.once('upgrade', clear)
@@ -280,8 +377,16 @@ export class BoxliteWsProxyService {
   async upgrade(req: IncomingMessage, socket: Socket, head: Buffer): Promise<void> {
     const timing = requestTiming(req)
     const match = this.matchAttachPath(req.url)
-    if (!match) {
-      socket.destroy()
+    if (
+      !match ||
+      req.method !== 'GET' ||
+      req.headers.upgrade?.toLowerCase() !== 'websocket' ||
+      !req.headers.connection
+        ?.toLowerCase()
+        .split(',')
+        .some((token) => token.trim() === 'upgrade')
+    ) {
+      respondAndClose(socket, 400, invalidUpgrade)
       return
     }
     const upgradeReq = req as RunnerUpgradeRequest
@@ -335,7 +440,7 @@ export class BoxliteWsProxyService {
       return
     }
     if (req.headers['idempotency-key'] !== undefined) {
-      respondAndClose(socket, 400, 'Bad Request')
+      respondAndClose(socket, 400, { message: 'Idempotency-Key is not supported for attach', code: 'invalid_argument' })
       return
     }
     // Node removes the HTTP server's socket `error` listener before emitting `upgrade`,
@@ -358,11 +463,13 @@ export class BoxliteWsProxyService {
       req.headers['authorization'] ? this.authenticate(req, match.tenant) : this.authenticateTicket(req, match),
     )
 
-    if (socket.destroyed) return
-    if (!auth) {
-      authentication.finish('error', new Error('unauthorized'))
-      root.finish('error', new Error('unauthorized'))
-      respondAndClose(socket, 401, 'Unauthorized')
+    if (socket.destroyed || socket.writableEnded) return
+    if (!auth || 'error' in auth) {
+      const refusal: AttachRefusal =
+        auth && 'error' in auth ? auth : { status: 401, error: { message: 'Unauthorized', code: 'unauthenticated' } }
+      authentication.finish('error', refusal.error)
+      root.finish('error', refusal.error)
+      respondAndClose(socket, refusal.status, refusal.error, refusal.retryAfter)
       return
     }
     authentication.finish()
@@ -390,40 +497,31 @@ export class BoxliteWsProxyService {
         this.boxService.findOneByIdOrName(match.boxId, auth.organization.id),
       )
       if (socket.destroyed) return
-      if (!box) {
-        lookup.finish('error', new Error('box not found'))
-        root.finish('error', new Error('box not found'))
-        respondAndClose(socket, 404, 'Not Found')
-        return
-      }
+      if (!box) throw new NotFoundException({ message: 'Box not found', code: 'not_found' })
       if (!isBoxCommerciallyAdmitted(box)) {
         // Every sibling early-return finishes its spans; leaving them open
         // here would strand the trace with an unended lookup.
         const error = new Error('box not commercially admitted')
         lookup.finish('error', error)
         root.finish('error', error)
-        respondAndClose(socket, 409, 'Conflict')
+        respondAndClose(socket, 409, { message: 'Box is not commercially admitted', code: 'invalid_state' })
         return
       }
       root.setAttributes({ box_id: box.id })
       lookup.setAttributes({ box_id: box.id })
       // A ticket names the box it was issued for, by id; the URL may use a name.
       if (auth.ticketBoxId !== undefined && auth.ticketBoxId !== box.id) {
-        lookup.finish('error', new Error('ticket box mismatch'))
-        root.finish('error', new Error('ticket box mismatch'))
-        respondAndClose(socket, 401, 'Unauthorized')
-        return
+        throw new NotFoundException('Box not found')
       }
       billingAdmission.assertAllowed(box.organizationId)
+      if (box.state === BoxState.ERROR && !box.autoResume) throw new BoxReadinessError(box, box.id)
       if (!box.runnerId) {
-        lookup.finish('error', new Error('runner not found'))
-        root.finish('error', new Error('runner not found'))
-        respondAndClose(socket, 404, 'Not Found')
-        return
+        if (box.state === BoxState.ERROR) throw new BoxReadinessError(box, box.id)
+        throw new HttpException({ message: 'No Runner is assigned to the Box', code: 'upstream_unavailable' }, 503)
       }
       if (box.autoResume) {
         await context.with(lookup.ctx, () => this.autoResume.ensureReady(box, auth.organization, undefined, timing))
-        if (socket.destroyed) return
+        if (socket.destroyed || socket.writableEnded) return
       }
       // Opening a WS attach is user activity,
       // so the autostop cron does not reap a session that's still connected.
@@ -433,13 +531,8 @@ export class BoxliteWsProxyService {
         .updateLastActivityAt(box.id, new Date())
         .catch((err) => this.logger.warn(`updateLastActivityAt failed for ${box.id}: ${err}`))
       const runner = await context.with(lookup.ctx, () => this.runnerService.findOne(box.runnerId))
-      if (socket.destroyed) return
-      if (!runner) {
-        lookup.finish('error', new Error('runner not found'))
-        root.finish('error', new Error('runner not found'))
-        respondAndClose(socket, 404, 'Not Found')
-        return
-      }
+      if (socket.destroyed || socket.writableEnded) return
+      if (!runner) throw new HttpException(internalError, 500)
       lookup.finish()
       upgradeReq.__boxliteRunner = runner
       upgradeReq.__boxliteRunnerBoxId = box.id
@@ -463,7 +556,9 @@ export class BoxliteWsProxyService {
       billingAdmission.assertAllowed(box.organizationId)
       upgradeReq.__boxliteAttachAudit = session
       upgradeReq.__boxliteAttachHandshake = handshake
-      const proxy = this.proxyFor(runner.apiUrl || runner.proxyUrl || '')
+      const target = runner.apiUrl || runner.proxyUrl
+      if (!target || !/^https?:\/\//i.test(target) || !URL.canParse(target)) throw new HttpException(internalError, 500)
+      const proxy = this.proxyFor(target)
       ;(
         proxy as unknown as {
           upgrade: (req: IncomingMessage, socket: Socket, head: Buffer) => void
@@ -472,28 +567,22 @@ export class BoxliteWsProxyService {
     } catch (err) {
       lookup.finish('error', err)
       root.finish('error', err)
+      const outage = !(err instanceof HttpException) ? reportedOutage(err) : undefined
+      const classified = outage
+        ? new DependencyOutageError(outage, 'An attach dependency is temporarily unavailable')
+        : err
+      const { error, status, retryAfter } = attachRefusal(classified)
       if (err instanceof InsufficientBalanceError) {
-        const body = Buffer.from(
-          JSON.stringify({
-            ...(err.getResponse() as object),
-            statusCode: 403,
-            timestamp: new Date().toISOString(),
-            path: req.url?.split('?')[0],
-          }),
-        )
-        socket.end(
-          Buffer.concat([
-            Buffer.from(
-              `HTTP/1.1 403 Forbidden\r\nX-BoxLite-Error-Code: insufficient_balance\r\nContent-Type: application/json\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n`,
-            ),
-            body,
-          ]),
-          () => socket.destroy(),
-        )
+        respondAndClose(socket, status, {
+          ...error,
+          statusCode: status,
+          timestamp: new Date().toISOString(),
+          path: req.url?.split('?')[0],
+        })
         return
       }
-      this.logger.warn(`upgrade failed for ${req.url}: ${(err as Error).message}`)
-      respondAndClose(socket, 404, 'Not Found')
+      if (status >= 500) this.logger.warn(`upgrade failed for ${req.url}: ${(err as Error).message}`)
+      respondAndClose(socket, status, error, retryAfter)
     }
   }
 
@@ -507,8 +596,7 @@ export class BoxliteWsProxyService {
    * OrganizationResourceActionGuard — a system admin and an interactive owner
    * without an API key are exempt — so the user's system role is resolved here
    * just as the HTTP strategies resolve it.
-   * Never throws — any failure resolves to `null` (a 401), so the fire-and-forget
-   * `upgrade` caller can't leak a hung socket.
+   * Resolves to a credential, a typed refusal, or null for an unauthenticated caller.
    *
    * API key: the bearer must be a non-expired API key. A non-admin user must
    * still be a member of the key's organization and carry write:boxes; a system
@@ -528,7 +616,7 @@ export class BoxliteWsProxyService {
    * reads share the OrganizationAccessGuard caches' keys, TTL and invalidation,
    * and resolve concurrently.
    */
-  private async authenticate(req: IncomingMessage, urlTenant?: string): Promise<AttachAuth | null> {
+  private async authenticate(req: IncomingMessage, urlTenant?: string): Promise<AttachAuthResult> {
     try {
       const header = req.headers['authorization']
       const headerValue = Array.isArray(header) ? header[0] : header
@@ -536,34 +624,43 @@ export class BoxliteWsProxyService {
       const token = headerValue.replace(/^bearer\s+/i, '').trim()
       if (!token) return null
 
-      // 1. API key — org comes from the key itself; the URL tenant is ignored, as
-      //    before. A *throw* means "not an API key" or "expired", so it is caught
-      //    here to fall through to JWT rather than being rejected by the outer guard.
-      //    A JWT-shaped token skips the lookup, as ApiKeyStrategy does for Passport.
-      const apiKey = JWT_REGEX.test(token) ? null : await this.apiKeyStrategy.findApiKey(token).catch(() => null)
+      // JWT-shaped tokens skip the API-key lookup, as they do for Passport.
+      const apiKey = JWT_REGEX.test(token)
+        ? null
+        : await this.apiKeyStrategy.findApiKey(token).catch((error) => {
+            if (error instanceof UnauthorizedException || error instanceof NotFoundException) return null
+            throw error
+          })
       if (apiKey) {
         const user = await this.findUser(apiKey.userId)
         if (!user) return null
         const organization = await this.resolveAttachOrganization(user, apiKey.organizationId, apiKey)
-        return organization ? { organization, user } : null
+        return { organization, user }
       }
 
       // 2. JWT (OIDC) — org comes from the URL tenant; authorized per resolveAttachOrganization.
       if (!this.jwtStrategy) return null
       if (!urlTenant || urlTenant === 'default') return null
-      const userId = jwtUserId(await this.jwtStrategy.verifyToken(token))
+      const verified = await this.jwtStrategy.verifyToken(token).catch((error: unknown) => {
+        const { code } = reportedBy(error)
+        if (isUnreachable(error) || ['ERR_JWKS_TIMEOUT', 'ERR_JWKS_INVALID', 'ERR_JOSE_GENERIC'].includes(code)) {
+          throw new DependencyOutageError('upstream_unavailable', 'The JWT verification provider is unavailable')
+        }
+        if (code === 'ERR_JOSE_ALG_NOT_ALLOWED' || /^ERR_(JWS_|JWT_|JWKS_NO_MATCHING_KEY)/.test(code)) return undefined
+        throw error
+      })
+      const userId = verified && jwtUserId(verified)
       if (!userId) return null
+      if (!isUUID(urlTenant)) {
+        return { status: 400, error: { message: 'Tenant must be a UUID', code: 'invalid_argument' } }
+      }
 
       const user = await this.findUser(userId)
       if (!user) return null
       const organization = await this.resolveAttachOrganization(user, urlTenant)
-      return organization ? { organization, user } : null
-    } catch {
-      // Any failure (invalid JWT signature, a DB error, …) → 401. This single
-      // guard is why authenticate never throws — `upgrade` calls it before its
-      // own try-block and main.ts runs `void upgrade(...)`, so an escaped throw
-      // would leak a hung socket.
-      return null
+      return { organization, user }
+    } catch (error) {
+      return attachAuthRefusal(error)
     }
   }
 
@@ -576,7 +673,10 @@ export class BoxliteWsProxyService {
     // role and a deleted user is refused. Administrators are rare, so the extra
     // read costs nothing.
     if (cached.role !== SystemRole.ADMIN) return this.attachUser(cached)
-    const live = await this.apiKeyStrategy.findUserUncached(userId)
+    const live = await this.apiKeyStrategy.findUserUncached(userId).catch((error) => {
+      if (!isPostgresOutage(error)) throw error
+      throw new DependencyOutageError('database_error', 'Administrator verification is temporarily unavailable')
+    })
     return live ? this.attachUser(live) : null
   }
 
@@ -601,26 +701,35 @@ export class BoxliteWsProxyService {
     user: User,
     organizationId: string,
     apiKey?: ApiKey,
-  ): Promise<Organization | null> {
+    boundOrganization = apiKey !== undefined,
+  ): Promise<Organization> {
     this.accessCache ??= new OrganizationAccessCache(this.redis)
     const organization = this.accessCache.getOrganization(organizationId, () =>
       this.organizationService.findOne(organizationId),
     )
-    if (user.role === SystemRole.ADMIN) return organization
-
-    const [resolvedOrganization, membership] = await Promise.all([
-      organization,
-      this.accessCache.getOrganizationUser(organizationId, user.id, () =>
-        this.organizationUserService.findOne(organizationId, user.id),
-      ),
-    ])
-    if (!resolvedOrganization || !membership) return null
-    return hasOrganizationResourcePermissions(
-      { role: user.role, organizationUser: membership, apiKey },
-      ATTACH_REQUIRED_PERMISSIONS,
-    )
-      ? resolvedOrganization
-      : null
+    const membership =
+      user.role === SystemRole.ADMIN
+        ? undefined
+        : this.accessCache.getOrganizationUser(organizationId, user.id, () =>
+            this.organizationUserService.findOne(organizationId, user.id),
+          )
+    const [resolvedOrganization, resolvedMembership] = await Promise.all([organization, membership])
+    if (!resolvedOrganization) {
+      if (boundOrganization) throw new HttpException(internalError, 500)
+      throw new HttpException({ message: 'Organization not found', code: 'not_found' }, 404)
+    }
+    if (
+      user.role !== SystemRole.ADMIN &&
+      (!resolvedMembership ||
+        !hasOrganizationResourcePermissions(
+          { role: user.role, organizationUser: resolvedMembership, apiKey },
+          ATTACH_REQUIRED_PERMISSIONS,
+        ))
+    ) {
+      throw new HttpException({ message: 'Permission denied', code: 'permission_denied' }, 403)
+    }
+    this.organizationService.assertOrganizationIsNotSuspended(resolvedOrganization)
+    return resolvedOrganization
   }
 
   /**
@@ -632,13 +741,20 @@ export class BoxliteWsProxyService {
    * must still exist and be unexpired, or else the user, as on the JWT path.
    * Never throws, for the same reason as `authenticate`.
    */
-  private async authenticateTicket(req: IncomingMessage, match: AttachMatch): Promise<AttachAuth | null> {
+  private async authenticateTicket(req: IncomingMessage, match: AttachMatch): Promise<AttachAuthResult> {
     try {
-      const ticket = new URL(req.url ?? '', 'http://attach.invalid').searchParams.get('ticket')
-      if (!ticket) return null
-      const grant = await this.attachTickets.consume(ticket)
-      if (!grant || grant.execId !== match.execId) return null
-      if (match.tenant && match.tenant !== 'default' && grant.organizationId !== match.tenant) return null
+      const tickets = new URL(req.url ?? '', 'http://attach.invalid').searchParams.getAll('ticket')
+      if (tickets.length === 0) return null
+      if (tickets.length !== 1 || !/^[A-Za-z0-9_-]{43}$/.test(tickets[0])) {
+        return { status: 400, error: { message: 'Invalid attach ticket', code: 'invalid_argument' } }
+      }
+      const grant = await this.attachTickets.consume(tickets[0])
+      if (!grant) return null
+      if (grant.execId !== match.execId)
+        return { status: 404, error: { message: 'Execution not found', code: 'not_found' } }
+      if (match.tenant && match.tenant !== 'default' && grant.organizationId !== match.tenant) {
+        return { status: 404, error: { message: 'Organization not found', code: 'not_found' } }
+      }
       const user = await this.findUser(grant.userId)
       if (!user) return null
       let apiKey: ApiKey | undefined
@@ -646,10 +762,10 @@ export class BoxliteWsProxyService {
         apiKey = await this.apiKeyStrategy.findApiKeyByHash(grant.apiKeyHash)
         if (apiKey.organizationId !== grant.organizationId || apiKey.userId !== grant.userId) return null
       }
-      const organization = await this.resolveAttachOrganization(user, grant.organizationId, apiKey)
-      return organization ? { organization, user, ticketBoxId: grant.boxId } : null
-    } catch {
-      return null
+      const organization = await this.resolveAttachOrganization(user, grant.organizationId, apiKey, true)
+      return { organization, user, ticketBoxId: grant.boxId }
+    } catch (error) {
+      return attachAuthRefusal(error)
     }
   }
 }

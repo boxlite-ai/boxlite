@@ -11,12 +11,12 @@ import asyncio
 import time
 import uuid
 
-import boxlite
 import pytest
 import pytest_asyncio
 from conftest import E2E_AUTO_DELETE_SECONDS, E2E_AUTO_STOP_SECONDS, drain
 from e2e_auth import request_json
 
+import boxlite
 
 LIFECYCLE_TIMEOUT_SECONDS = 30
 

@@ -160,18 +160,21 @@ describe('audit write deadlines', () => {
     expect(runner.query).toHaveBeenCalledWith(expect.stringContaining('statement_timeout'), ['30ms', '30ms'])
   })
 
-  it('bounds the pre-handler INSERT by a five-second deadline and returns 503', async () => {
+  // A synchronous audit row carries its first lease in its INSERT: a stalled
+  // INSERT is the pre-handler write the shared deadline bounds.
+  it('[R107] [R170] bounds the pre-handler INSERT by a shared five-second deadline', async () => {
     const { service, repo } = setup()
     const gate = deferred()
     repo.insert.mockImplementation(() => gate.promise)
-    const { response, next, result } = request(service)
-    let status: number | undefined
+
+    const { response, next, result } = request(service, 'handler')
+    let failure: unknown
     const work = result.catch((error) => {
-      status = error.getStatus()
+      failure = error
     })
     try {
       await jest.advanceTimersByTimeAsync(5001)
-      expect(status).toBe(503)
+      expect(failure).toMatchObject({ status: 503, response: { code: 'database_error' } })
       expect(next.handle).not.toHaveBeenCalled()
     } finally {
       gate.resolve()
@@ -225,7 +228,11 @@ describe('audit write deadlines', () => {
     const cause = Object.assign(new Error('database failure'), { code })
     repo.insert.mockRejectedValue(cause)
     const { next, result } = request(service)
-    await expect(result).rejects.toMatchObject({ status: code === '23505' ? 500 : 503 })
+    await expect(result).rejects.toMatchObject(
+      code === '23505'
+        ? { status: 500, response: { code: 'internal' } }
+        : { status: 503, response: { code: 'database_error' } },
+    )
     expect(next.handle).not.toHaveBeenCalled()
   })
 

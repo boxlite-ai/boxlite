@@ -24,7 +24,7 @@ export class BoxPreparingImageTimeoutError extends RequestTimeoutException {
   readonly retryAfterSeconds: number
 
   constructor(message: string, progress: BoxProgressDto, boxId?: string) {
-    super({ message, progress, ...(boxId ? { boxId } : {}) })
+    super({ message, code: 'timeout', progress, ...(boxId ? { boxId } : {}) })
     this.retryAfterSeconds = Math.max(1, Math.ceil(progress.retryAfterMs / 1000))
     this.name = 'BoxPreparingImageTimeoutError'
   }

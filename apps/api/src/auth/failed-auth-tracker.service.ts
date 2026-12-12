@@ -8,7 +8,7 @@ import { Injectable, Inject, Logger } from '@nestjs/common'
 import { getRedisConnectionToken } from '@nestjs-modules/ioredis'
 import { Redis } from 'ioredis'
 import { Request, Response } from 'express'
-import { ThrottlerException } from '@nestjs/throttler'
+import { FailedAuthRateLimitError } from '../exceptions/failed-auth-rate-limit.exception'
 import { TypedConfigService } from '../config/typed-config.service'
 import { setRateLimitHeaders } from '../common/utils/rate-limit-headers.util'
 
@@ -58,7 +58,7 @@ export class FailedAuthTrackerService {
           resetSeconds: retryAfter,
           retryAfterSeconds: retryAfter,
         })
-        throw new ThrottlerException()
+        throw new FailedAuthRateLimitError()
       }
 
       const hits = await this.redis.incr(hitKey)
@@ -85,10 +85,10 @@ export class FailedAuthTrackerService {
           resetSeconds: Math.ceil(ttl / 1000),
           retryAfterSeconds: Math.ceil(ttl / 1000),
         })
-        throw new ThrottlerException()
+        throw new FailedAuthRateLimitError()
       }
     } catch (error) {
-      if (error instanceof ThrottlerException) {
+      if (error instanceof FailedAuthRateLimitError) {
         throw error
       }
       // Log error but don't block auth if rate limiting has issues

@@ -28,7 +28,7 @@ function makeService() {
 }
 
 describe('TunnelService', () => {
-  it('stores a login handoff under a hash and consumes it once', async () => {
+  it('[R050] stores a login handoff under a hash and identifies a replay', async () => {
     const stored = new Map<string, string>()
     const redis = {
       set: jest.fn(async (key: string, value: string) => {
@@ -46,7 +46,10 @@ describe('TunnelService', () => {
     expect(key).not.toContain(ticket)
     expect(redis.set).toHaveBeenCalledWith(key, 'signed-browser-grant', 'EX', 30)
     await expect(service.consumeHandoff(ticket)).resolves.toBe('signed-browser-grant')
-    await expect(service.consumeHandoff(ticket)).rejects.toBeInstanceOf(ForbiddenException)
+    await expect(service.consumeHandoff(ticket)).rejects.toMatchObject({
+      status: 403,
+      response: { code: 'unauthenticated' },
+    })
   })
   it('declares one public port through an atomic conflict-aware write', async () => {
     const { service, repository } = makeService()

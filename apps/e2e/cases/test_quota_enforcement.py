@@ -17,7 +17,6 @@ import json
 from typing import Any
 
 import pytest
-
 from conftest import DEFAULT_IMAGE, with_bounded_lifetime
 from e2e_auth import auth_context, request_json
 

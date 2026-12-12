@@ -5,6 +5,7 @@
 package errors
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"time"
@@ -18,6 +19,7 @@ type ErrorResponse struct {
 	StatusCode int       `json:"statusCode" example:"400" binding:"required"`
 	Message    string    `json:"message" example:"Bad request" binding:"required"`
 	Code       string    `json:"code,omitempty" example:"BAD_REQUEST"`
+	BoxID      string    `json:"boxId,omitempty"`
 	Timestamp  time.Time `json:"timestamp" example:"2023-01-01T12:00:00Z" binding:"required"`
 	Path       string    `json:"path" example:"/api/resource" binding:"required"`
 	Method     string    `json:"method,omitempty" example:"GET"`
@@ -27,6 +29,7 @@ type CustomError struct {
 	StatusCode int
 	Message    string
 	Code       string
+	BoxID      string
 }
 
 func (e *CustomError) IsRetryable() bool {
@@ -48,6 +51,17 @@ func NewCustomError(statusCode int, message, code string) error {
 		Message:    message,
 		Code:       code,
 	}
+}
+
+// WriteError writes a flat error response to an HTTP writer before it is committed.
+func WriteError(w http.ResponseWriter, failure *CustomError) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(failure.StatusCode)
+	_ = json.NewEncoder(w).Encode(struct {
+		Message string `json:"message"`
+		Code    string `json:"code"`
+		BoxID   string `json:"boxId,omitempty"`
+	}{Message: failure.Message, Code: failure.Code, BoxID: failure.BoxID})
 }
 
 type NotFoundError struct {

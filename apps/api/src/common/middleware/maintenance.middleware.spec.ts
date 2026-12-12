@@ -22,7 +22,7 @@ describe('MaintenanceMiddleware', () => {
 
   // The 503 is often the only thing a caller sees during maintenance, so it
   // must carry the one place that says what is going on.
-  it('rejects with a 503 that points at the status page while maintenance is on', () => {
+  it('[R169] rejects with a 503 that points at the status page while maintenance is on', () => {
     const next = jest.fn()
 
     let thrown: HttpException | undefined
@@ -39,6 +39,7 @@ describe('MaintenanceMiddleware', () => {
       expect.objectContaining({
         statusCode: 503,
         error: 'Service Unavailable',
+        code: 'upstream_unavailable',
         message: expect.stringContaining('https://status.boxlite.ai'),
       }),
     )

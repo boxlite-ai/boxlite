@@ -9,7 +9,6 @@ import fcntl
 import hashlib
 import json
 import os
-from pathlib import Path
 import secrets
 import shlex
 import shutil
@@ -21,6 +20,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 E2E = ROOT / "apps/e2e"
@@ -34,7 +34,7 @@ if _raw_python and "/" in _raw_python and not PYTHON.is_absolute():
 COMPOSE = E2E / "compose.yaml"
 DEPENDENCIES = json.loads((E2E / "dependencies.json").read_text())
 sys.path.insert(0, str(E2E))
-from python_env import interpreter  # noqa: E402
+from python_env import interpreter
 
 if _raw_python and "/" not in _raw_python:
     try:
@@ -63,10 +63,10 @@ def endpoint(name: str) -> str:
     return f"http://127.0.0.1:{PORTS[name]}"
 
 
-def run(argv, *, cwd=ROOT, env=None, timeout=None):
+def run(argv, *, cwd=ROOT, env=None, timeout=None, pass_fds=()):
     argv = [str(item) for item in argv]
     print("+", " ".join(shlex.quote(item) for item in argv), flush=True)
-    subprocess.run(argv, cwd=cwd, env=env or base_env(), timeout=timeout, check=True)
+    subprocess.run(argv, cwd=cwd, env=env or base_env(), timeout=timeout, check=True, pass_fds=pass_fds)
 
 
 def compose(args, env, *, capture=False):
@@ -102,7 +102,8 @@ def compose(args, env, *, capture=False):
 def base_env():
     env = dict(os.environ)
     credentials = load_credentials()
-    for key in ("BOXLITE_API_KEY", "BOXLITE_E2E_SKIP_PATH_VERIFY", "BOXLITE_DEPS_STUB"):
+    for key in ("BOXLITE_API_KEY", "BOXLITE_E2E_SKIP_PATH_VERIFY", "BOXLITE_DEPS_STUB",
+                "BOXLITE_E2E_LOCK_FD"):
         env.pop(key, None)
     api = endpoint("API") + "/api"
     env.update({
@@ -153,6 +154,7 @@ def base_env():
         "VOLUME_READ_ONLY_ENABLED": "true", "TYPED_MOUNTS_ENABLED": "true",
         "BOXLITE_E2E_API_URL": api, "BOXLITE_E2E_ADMIN_KEY": credentials["ADMIN_KEY"],
         "BOXLITE_E2E_API_KEY": credentials["ADMIN_KEY"],
+        "BOXLITE_E2E_PROXY_KEY": credentials["PROXY_KEY"],
         "BOXLITE_REST_URL": api, "BOXLITE_HOME": str(STATE / "client-home"),
         "BOXLITE_E2E_API_LOG": str(STATE / "logs/api.log"),
         "BOXLITE_E2E_RUNNER_LOG": str(STATE / "logs/runner.log"),
@@ -271,6 +273,7 @@ def input_digest(env, *, dependencies=False):
             path = ROOT / relative
             parts = relative.parts
             if ("tests" in parts or "__tests__" in parts or "cases" in parts
+                    or parts[:3] == ("apps", "e2e", "lib")
                     or relative.suffix == ".md" or parts[0] == "docs"
                     or (ROOT in STATE.parents and (path == STATE or STATE in path.parents))):
                 continue
@@ -335,17 +338,22 @@ def build(env):
     make("test:e2e:build:proxies", env, E2E_STATE_DIR=STATE)
 
 
-def wait_http(address, timeout, process=None):
+def wait_http(address, timeout, process=None, healthy=True):
+    """Wait until ``address`` answers; ``healthy`` also requires a status below 400."""
     deadline = time.monotonic() + timeout
     last = ""
     while time.monotonic() < deadline:
         if process is not None and process.poll() is not None:
             raise Failure(f"{address} process exited with {process.returncode}")
         try:
-            with urllib.request.urlopen(address, timeout=3) as response:
-                if response.status < 500:
-                    return
-        except (OSError, urllib.error.URLError, ValueError) as error:
+            with urllib.request.urlopen(address, timeout=3):
+                return
+        except urllib.error.HTTPError as error:
+            # A fault case may keep its service answering with an error status.
+            if not healthy:
+                return
+            last = str(error)
+        except (OSError, ValueError) as error:
             last = str(error)
         time.sleep(0.25)
     raise Failure(f"{address} not ready after {timeout}s: {last}")
@@ -358,7 +366,7 @@ def request(path, env):
         return json.loads(response.read() or "null")
 
 
-def start_process(name, argv, cwd, health, env, timeout):
+def start_process(name, argv, cwd, health, env, timeout, healthy=True):
     logs = STATE / "logs" / f"{name}.log"
     logs.parent.mkdir(parents=True, exist_ok=True)
     with logs.open("ab") as output:
@@ -368,7 +376,7 @@ def start_process(name, argv, cwd, health, env, timeout):
     pids = load_pids()
     pids[name] = {"pid": process.pid, "starttime": process_starttime(process.pid)}
     save_pids(pids)
-    wait_http(health, timeout, process)
+    wait_http(health, timeout, process, healthy)
     return process
 
 
@@ -608,24 +616,11 @@ def reap_unrecoverable_boxes():
             raise Failure("unrecoverable box processes survived startup cleanup")
 
 
-def start(env):
-    """Restart host services after reaping only unrecoverable owned guests."""
-    stop_host()
-    reap_unrecoverable_boxes()
-    start_process(
-        "api",
-        [ROOT / "apps/node_modules/.bin/ts-node", "--transpile-only",
-         "--project", "api/tsconfig.app.json", "-r", "tsconfig-paths/register",
-         "api/src/main.ts"],
-        ROOT / "apps", endpoint("API") + "/api/health", env, 180)
-    for name, port, health in (
-            ("registry-proxy", "REGISTRY_PROXY", "/health"),
-            ("runner", "RUNNER", "/"),
-            ("proxy", "PROXY", "/health")):
-        start_process(
-            name, [STATE / "bin" / name], STATE,
-            f"{endpoint(port)}{health}", env, 90)
-    deadline = time.monotonic() + 180
+HOST = ("api", "registry-proxy", "runner", "proxy")
+
+
+def wait_runner_ready(env, timeout=180):
+    deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         try:
             rows = request("/admin/runners", env)
@@ -636,6 +631,64 @@ def start(env):
             return
         time.sleep(0.25)
     raise Failure("Runner did not register as ready")
+
+
+def start(env, names=HOST, overrides=None):
+    """Start host services after reaping only unrecoverable owned guests.
+
+    ``overrides`` maps a service to environment changes for a fault case. While
+    one is active a service only has to answer, not to be healthy, and the
+    Runner readiness wait is skipped: the fault may be exactly what keeps the
+    service healthy or the Runner registered.
+    """
+    overrides = overrides or {}
+    stop_host({name: entry for name, entry in load_pids().items() if name in names})
+    reap_unrecoverable_boxes()
+    if "api" in names:
+        start_process(
+            "api",
+            [ROOT / "apps/node_modules/.bin/ts-node", "--transpile-only",
+             "--project", "api/tsconfig.app.json", "-r", "tsconfig-paths/register",
+             "api/src/main.ts"],
+            ROOT / "apps", endpoint("API") + "/api/health", env | overrides.get("api", {}), 180,
+            healthy=not overrides)
+    for name, port, health in (
+            ("registry-proxy", "REGISTRY_PROXY", "/health"),
+            ("runner", "RUNNER", "/"),
+            ("proxy", "PROXY", "/health")):
+        if name in names:
+            start_process(name, [STATE / "bin" / name], STATE,
+                          f"{endpoint(port)}{health}", env | overrides.get(name, {}), 90,
+                          healthy=not overrides)
+    if not overrides:
+        wait_runner_ready(env)
+
+
+def restart(env, names, overrides):
+    """Restart host services; overrides are recorded until they are undone.
+
+    A restart with ``overrides`` puts the stack into a fault configuration.
+    Restarting the same services without them returns each to its launch
+    configuration; ``up`` does that as well when an interrupted case left the
+    fault record behind.
+    """
+    path = STATE / "fault.json"
+    faults = read_record(path.name) or {}
+    for name in names:
+        if overrides:
+            faults[name] = dict(overrides)
+        else:
+            faults.pop(name, None)
+    if faults:
+        atomic_json(path, faults)
+    else:
+        path.unlink(missing_ok=True)
+    previous = load_pids()
+    try:
+        start(env, names, {name: overrides for name in names} if overrides else None)
+    except BaseException:
+        stop_host({name: entry for name, entry in load_pids().items() if entry != previous.get(name)})
+        raise
 
 
 def wait_command(argv, env, timeout=60):
@@ -680,7 +733,7 @@ def fixture(env):
     run([str(PYTHON), E2E / "fixture_setup.py"], env=env)
 
 
-def pytest(env, extra):
+def pytest(env, extra, lock=None):
     """Honor explicit paths from both CLI arguments and E2E_ARGS."""
     args = [*extra, *shlex.split(os.environ.get("E2E_ARGS", ""))]
     if not any(arg.startswith("cases/") or arg.endswith(".py") or "::" in arg for arg in args):
@@ -688,21 +741,36 @@ def pytest(env, extra):
     selector = os.environ.get("FILTER", "")
     if selector:
         args += ["-k", selector]
+    inherited = ()
+    if lock is not None:
+        # Fault cases restart host services through this launcher and share its lock.
+        env = dict(env)
+        env["BOXLITE_E2E_LOCK_FD"] = str(lock.fileno())
+        inherited = (lock.fileno(),)
     run([str(PYTHON), "-m", "pytest", *args, "-v", "--tb=short",
-         "--timeout=180", "-p", "no:cacheprovider"], cwd=E2E, env=env)
+         "--timeout=180", "-p", "no:cacheprovider"], cwd=E2E, env=env, pass_fds=inherited)
 
 
 @contextlib.contextmanager
 def stack_lock(home=COORDINATION, *, reserve=True):
     """Reserve fixed host ports for one checkout/state until successful down."""
     checked_directory(home, private=True, create=True)
-    handle = os.fdopen(os.open(home / "stack.lock",
-                              os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600), "a+")
+    inherited = os.environ.get("BOXLITE_E2E_LOCK_FD")
+    if inherited is None:
+        handle = os.fdopen(os.open(home / "stack.lock",
+                                   os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600), "a+")
+    else:
+        # A restart requested from inside a running suite shares the descriptor
+        # its launcher locked instead of failing on that lock.
+        handle = os.fdopen(int(inherited), "a+")
     try:
-        try:
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            raise Failure(f"another e2e stack command holds {home / 'stack.lock'}")
+        if inherited is None:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                raise Failure(f"another e2e stack command holds {home / 'stack.lock'}")
+        elif not os.path.samestat(os.fstat(handle.fileno()), os.stat(home / "stack.lock")):
+            raise Failure("BOXLITE_E2E_LOCK_FD is not this user's stack lock")
         owner = home / "owner.json"
         identity = {"root": str(ROOT), "state": str(STATE)}
         if owner.exists() and json.loads(owner.read_text()) != identity:
@@ -710,7 +778,7 @@ def stack_lock(home=COORDINATION, *, reserve=True):
                           "run down with its original checkout and E2E_STATE_DIR")
         if reserve:
             atomic_json(owner, identity)
-        yield
+        yield handle
     finally:
         handle.close()
 
@@ -743,9 +811,17 @@ def up(env):
     write_files()
     inputs = input_digest(env)
     record = STATE / "stack-inputs.json"
-    if read_record(record.name) == inputs and reusable(env):
-        print("[e2e] reusing unchanged healthy stack", flush=True)
-        return
+    if read_record(record.name) == inputs:
+        if read_record("fault.json"):
+            # An interrupted fault case left host services in a fault configuration.
+            compose(["up", "-d", "--remove-orphans"], env)
+            wait_dependencies(env)
+            (STATE / "fault.json").unlink()
+            start(env)
+            return
+        if reusable(env):
+            print("[e2e] reusing unchanged healthy stack", flush=True)
+            return
     record.unlink(missing_ok=True)
     build(env)
     existing = compose_services(env)
@@ -863,7 +939,12 @@ def status(env):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["doctor", "setup", "up", "run", "down", "status"])
+    parser.add_argument("command",
+                        choices=["doctor", "setup", "up", "run", "restart", "down", "status"])
+    parser.add_argument("--service", action="append", choices=HOST,
+                        help="restart only these host services (default: all)")
+    parser.add_argument("--set", dest="overrides", action="append", default=[], metavar="NAME=VALUE",
+                        help="environment change for the restarted services of a fault case")
     args, extra = parser.parse_known_args(argv)
     if extra[:1] == ["--"]:
         extra.pop(0)
@@ -871,18 +952,24 @@ def main(argv=None):
         if args.command == "doctor":
             doctor(dict(os.environ))
         else:
-            with stack_lock(reserve=args.command in ("setup", "up", "run")):
+            with stack_lock(reserve=args.command in ("setup", "up", "run")) as lock:
                 env = base_env()
                 if args.command == "down":
                     down(env)
                 elif args.command == "status":
                     status(env)
+                elif args.command == "restart":
+                    try:
+                        overrides = dict(item.split("=", 1) for item in args.overrides)
+                    except ValueError as error:
+                        raise Failure("--set expects NAME=VALUE") from error
+                    restart(env, args.service or HOST, overrides)
                 else:
                     up(env)
                     if args.command == "setup":
-                        pytest(env, ["cases/test_path_verification.py"])
+                        pytest(env, ["cases/test_path_verification.py"], lock)
                     elif args.command == "run":
-                        pytest(env, extra)
+                        pytest(env, extra, lock)
         return 0
     except KeyboardInterrupt:
         print("[e2e] interrupted", file=sys.stderr)

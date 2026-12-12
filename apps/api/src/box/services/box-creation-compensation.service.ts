@@ -122,6 +122,7 @@ export class BoxCreationCompensationService {
       // row (as deleteCheckpointTarget does) and let the destroy proceed.
       updateData.state = BoxState.ERROR
       updateData.recoverable = false
+      updateData.failureCode = null
     }
     const updated = await this.boxRepository.updateWhere(box.id, {
       updateData,

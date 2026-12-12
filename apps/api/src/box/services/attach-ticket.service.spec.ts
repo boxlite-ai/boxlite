@@ -43,6 +43,20 @@ describe('AttachTicketService', () => {
     await expect(service.consume('not-a-ticket')).resolves.toBeNull()
   })
 
+  it('[R095] reports a Redis outage when consuming an issued ticket', async () => {
+    const redis = fakeRedis()
+    const service = new AttachTicketService(redis as never)
+    const ticket = await service.issue(grant)
+    redis.getdel.mockRejectedValueOnce(Object.assign(new Error('Redis unavailable'), { code: 'ECONNRESET' }))
+
+    await expect(service.consume(ticket)).rejects.toMatchObject({
+      status: 503,
+      response: { code: 'upstream_unavailable' },
+      retryAfterSeconds: expect.any(Number),
+    })
+    await expect(service.consume(ticket)).resolves.toEqual(grant)
+  })
+
   // A ticket can end up in an access log; Redis must not be another copy.
   it('stores only a hash of the ticket, for 30 seconds', async () => {
     const redis = fakeRedis()

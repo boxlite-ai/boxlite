@@ -9,8 +9,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import urllib.error
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 from contextlib import ExitStack
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -569,6 +570,115 @@ class LocalE2ETest(unittest.TestCase):
                         pass
             with local.stack_lock(home):
                 pass
+
+    def test_stack_lock_accepts_the_descriptor_of_a_running_suite(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            with local.stack_lock(home) as lock:
+                # The suite holds its own copy of the launcher's open descriptor.
+                inherited = os.dup(lock.fileno())
+                with patch.dict(os.environ, {"BOXLITE_E2E_LOCK_FD": str(inherited)}):
+                    with local.stack_lock(home) as shared:
+                        self.assertTrue(os.path.samestat(
+                            os.fstat(shared.fileno()), os.fstat(lock.fileno())))
+                with self.assertRaises(OSError):
+                    os.fstat(inherited)
+                with self.assertRaises(local.Failure):
+                    with local.stack_lock(home):
+                        pass
+            with local.stack_lock(home):
+                pass
+
+    def test_restart_records_a_fault_configuration_until_it_is_undone(self):
+        with patch.object(local, "start") as start:
+            local.restart({}, ["api"], {"MAINTENANCE_MODE": "true"})
+            local.restart({}, ["runner"], {"RUNNER_MAX_BOXES": "0"})
+            self.assertEqual(json.loads((self.state / "fault.json").read_text()),
+                             {"api": {"MAINTENANCE_MODE": "true"},
+                              "runner": {"RUNNER_MAX_BOXES": "0"}})
+            local.restart({}, ["api"], {})
+            self.assertEqual(json.loads((self.state / "fault.json").read_text()),
+                             {"runner": {"RUNNER_MAX_BOXES": "0"}})
+            local.restart({}, ["runner"], {})
+            self.assertFalse((self.state / "fault.json").exists())
+        self.assertEqual(start.call_args_list, [
+            call({}, ["api"], {"api": {"MAINTENANCE_MODE": "true"}}),
+            call({}, ["runner"], {"runner": {"RUNNER_MAX_BOXES": "0"}}),
+            call({}, ["api"], None),
+            call({}, ["runner"], None)])
+
+    def test_failed_restart_stops_the_services_it_replaced(self):
+        def failing_start(env, names, overrides):
+            local.save_pids({"api": {"pid": 99, "starttime": "2"}})
+            raise local.Failure("api not ready")
+
+        local.save_pids({"api": {"pid": 1, "starttime": "1"}})
+        with patch.object(local, "start", side_effect=failing_start), \
+                patch.object(local, "stop_host") as stop:
+            with self.assertRaises(local.Failure):
+                local.restart({}, ["api"], {"MAINTENANCE_MODE": "true"})
+        stop.assert_called_once_with({"api": {"pid": 99, "starttime": "2"}})
+        self.assertTrue((self.state / "fault.json").exists(), "a failed restart dropped the record")
+
+    def test_wait_http_accepts_an_error_status_only_for_a_faulted_service(self):
+        refused = urllib.error.HTTPError("http://api/health", 503, "Unavailable", {}, None)
+        with patch.object(local.urllib.request, "urlopen", side_effect=refused):
+            local.wait_http("http://api/health", 1, healthy=False)
+            with self.assertRaises(local.Failure):
+                local.wait_http("http://api/health", 1)
+
+    def test_interrupted_fault_case_restarts_services_without_rebuilding(self):
+        with ExitStack() as mocks:
+            for name in ("write_files", "compose", "wait_dependencies"):
+                mocks.enter_context(patch.object(local, name))
+            build = mocks.enter_context(patch.object(local, "build"))
+            start = mocks.enter_context(patch.object(local, "start"))
+            reusable = mocks.enter_context(patch.object(local, "reusable"))
+            mocks.enter_context(patch.object(local, "input_digest", return_value="inputs"))
+            local.atomic_json(self.state / "stack-inputs.json", "inputs")
+            local.atomic_json(self.state / "fault.json", {"api": {"MAINTENANCE_MODE": "true"}})
+            local.up({})
+            build.assert_not_called()
+            start.assert_called_once_with({})
+            reusable.assert_not_called()
+            self.assertFalse((self.state / "fault.json").exists())
+            local.up({})
+            self.assertEqual(start.call_count, 1, "a restored stack restarted again")
+            reusable.assert_called_once()
+
+    def test_start_gives_overrides_to_their_service_and_skips_runner_readiness(self):
+        records = {name: {"pid": pid, "starttime": "1"}
+                   for pid, name in enumerate(local.HOST, 1)}
+        with ExitStack() as mocks:
+            stop = mocks.enter_context(patch.object(local, "stop_host"))
+            mocks.enter_context(patch.object(local, "reap_unrecoverable_boxes"))
+            mocks.enter_context(patch.object(local, "load_pids", return_value=records))
+            started = mocks.enter_context(patch.object(local, "start_process"))
+            ready = mocks.enter_context(patch.object(local, "wait_runner_ready"))
+            local.start({"COMMON": "1"}, ["api", "proxy"], {"proxy": {"PROXY_API_KEY": "wrong"}})
+            ready.assert_not_called()
+            stop.assert_called_once_with({"api": records["api"], "proxy": records["proxy"]})
+            self.assertEqual([item.args[0] for item in started.call_args_list], ["api", "proxy"])
+            self.assertEqual(started.call_args_list[0].args[4], {"COMMON": "1"})
+            self.assertEqual(started.call_args_list[1].args[4],
+                             {"COMMON": "1", "PROXY_API_KEY": "wrong"})
+            local.start({"COMMON": "1"})
+            ready.assert_called_once_with({"COMMON": "1"})
+            self.assertEqual(len(started.call_args_list), 6)
+
+    def test_input_digest_ignores_suite_helpers_and_keeps_the_launcher(self):
+        root = self.state / "repo"
+        root.mkdir()
+        subprocess.run(["git", "init", "-q", str(root)], check=True)
+        helpers = root / "apps/e2e/lib"
+        helpers.mkdir(parents=True)
+        (helpers / "faults.py").write_text("first")
+        with patch.object(local, "ROOT", root):
+            before = local.input_digest({})
+            (helpers / "faults.py").write_text("second")
+            self.assertEqual(local.input_digest({}), before)
+            (root / "apps/e2e/local.py").write_text("changed launcher")
+            self.assertNotEqual(local.input_digest({}), before)
 
     def test_python_env_resolves_relative_paths_against_the_repo_root(self):
         script = (

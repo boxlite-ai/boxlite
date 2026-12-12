@@ -52,6 +52,15 @@ const makeService = (found: Organization | null) => {
 }
 
 describe('OrganizationService nested virtualization cache', () => {
+  it('[R134] treats an authenticated organization missing its admission policy as internal', async () => {
+    const { service } = makeService(null)
+
+    await expect(service.isNestedVirtualizationEnabled('org-1')).rejects.toMatchObject({
+      status: 500,
+      response: { code: 'internal' },
+    })
+  })
+
   it.each([true, false])('uses the 60-second cache only when enabled=%s', async (cacheEnabled) => {
     const { service, organizationRepository, configService } = makeService(
       organization({ nestedVirtualizationEnabled: true }),
@@ -354,7 +363,7 @@ describe('OrganizationService.assertOrganizationIsNotSuspended', () => {
   // suspensionReason is free text an admin or support agent wrote and may describe a case
   // (e.g. a fraud investigation) in more detail than "you are suspended" should disclose.
   it.each(['temporary', 'indefinite'])(
-    'rejects a %s suspension without leaking its reason on cache hits',
+    '[R022] rejects a %s suspension without leaking its reason on cache hits',
     async (kind) => {
       const suspendedUntil = kind === 'temporary' ? new Date(Date.now() + 60_000) : null
       const { service, organizationRepository } = makeService(
@@ -389,6 +398,7 @@ describe('OrganizationService.assertOrganizationIsNotSuspended', () => {
         expect(() => service.assertOrganizationIsNotSuspended(found)).toThrow(
           expect.objectContaining({
             status: 403,
+            response: { message: 'Organization is suspended', code: 'permission_denied' },
             message: expect.not.stringContaining('flagged for suspected abuse by support'),
           }),
         )

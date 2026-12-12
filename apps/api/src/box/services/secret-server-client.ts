@@ -1,6 +1,7 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
 
 import {
+  BadGatewayException,
   BadRequestException,
   ConflictException,
   Injectable,
@@ -110,12 +111,15 @@ export class SecretServerClient {
     try {
       return await Promise.race([operation(controller.signal), deadline])
     } catch (error) {
+      if (error instanceof BadGatewayException) throw error
       if (error instanceof SecretResponseError) {
         if (error.status === 409) throw new ConflictException('Secret name is already in use')
-        if (error.status === 404) throw new NotFoundException('Secret not found')
-        if (error.status === 422) throw new BadRequestException('Invalid organization secret')
+        if (error.status === 404) throw new NotFoundException({ message: 'Secret not found', code: 'not_found' })
+        if (error.status === 422) {
+          throw new BadRequestException({ message: 'Invalid organization secret', code: 'invalid_argument' })
+        }
       }
-      throw new ServiceUnavailableException({ code: 'secret_store_unavailable', message: 'Secret store unavailable' })
+      throw new ServiceUnavailableException({ code: 'upstream_unavailable', message: 'Secret store unavailable' })
     } finally {
       clearTimeout(timer)
     }
@@ -128,7 +132,9 @@ export class SecretServerClient {
     status: number,
     payload?: unknown,
   ): Promise<unknown> {
-    if (!this.config.get('secretServer.enabled')) throw new ServiceUnavailableException('Secret store unavailable')
+    if (!this.config.get('secretServer.enabled')) {
+      throw new ServiceUnavailableException({ message: 'Secret store unavailable', code: 'upstream_unavailable' })
+    }
     return this.withDeadline(async (signal) => {
       const path = `/internal/v1/organizations/${encodeURIComponent(orgId)}/secrets${suffix}`
       const response = await this.request(path, payload, signal, method)
@@ -136,7 +142,16 @@ export class SecretServerClient {
         await response.body?.cancel()
         throw new SecretResponseError(response.status)
       }
-      if (status !== 204) return response.json()
+      if (status !== 204) {
+        try {
+          return await response.json()
+        } catch (error) {
+          if (error instanceof SyntaxError) {
+            throw new BadGatewayException({ message: 'Invalid secret store response', code: 'upstream_unavailable' })
+          }
+          throw error
+        }
+      }
     })
   }
 
@@ -233,7 +248,7 @@ export class SecretServerClient {
       !Array.isArray(body.secrets) ||
       body.secrets.length !== names.length
     )
-      throw new ServiceUnavailableException('Invalid secret store response')
+      throw new BadGatewayException({ message: 'Invalid secret store response', code: 'upstream_unavailable' })
     const resolved = new Map<string, BoxSecret>()
     const ids = new Set<string>()
     for (const [i, item] of body.secrets.entries()) {
@@ -251,7 +266,7 @@ export class SecretServerClient {
         !item.headers ||
         typeof item.headers !== 'object'
       )
-        throw new ServiceUnavailableException('Invalid secret store response')
+        throw new BadGatewayException({ message: 'Invalid secret store response', code: 'upstream_unavailable' })
       ids.add(item.id.toLowerCase())
       resolved.set(names[i].secret, {
         name: item.name,

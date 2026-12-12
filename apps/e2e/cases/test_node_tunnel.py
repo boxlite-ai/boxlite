@@ -9,14 +9,12 @@ import sys
 from pathlib import Path
 
 import pytest
-
 from conftest import TUNNEL_READ_TO_EOF_XFAIL
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "lib"))
 from e2e_auth import auth_context
-from images import default_image
 from http_frames import HalfCloseResponseLost, UnexpectedTunnelEOF
-
+from images import default_image
 
 REPO = Path(__file__).resolve().parents[3]
 NODE_SDK = REPO / "sdks/node"

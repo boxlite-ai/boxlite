@@ -53,7 +53,10 @@ export class SecretCredentialService {
       return { token, expiresAt: row.expires_at.toISOString() }
     } catch {
       // Driver errors can include bound parameters; never propagate grants or hashes to logging interceptors.
-      throw new ServiceUnavailableException('Could not issue secret credential')
+      throw new ServiceUnavailableException({
+        message: 'Could not issue secret credential',
+        code: 'upstream_unavailable',
+      })
     }
   }
 

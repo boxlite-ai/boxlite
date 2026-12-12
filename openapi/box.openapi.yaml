@@ -43,6 +43,10 @@ info:
     - Optional idempotency keys for safe mutation retries
     - Opaque page-token pagination
     - Standard error model with typed error codes
+    - Body-parser failures on any operation with a request body: `400
+      invalid_argument` for malformed JSON, `413 invalid_argument` above the
+      parser limit, and `415 unsupported` for a charset or content encoding
+      the parser cannot read
 
     ## Vendor-agnostic routing — the `{prefix}` slot
 
@@ -473,6 +477,8 @@ paths:
           $ref: "#/components/responses/ResourceExhaustedError"
         "503":
           $ref: "#/components/responses/ServiceUnavailableError"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
 
     get:
       operationId: listBoxes
@@ -554,6 +560,10 @@ paths:
           $ref: "#/components/responses/ConflictError"
         "422":
           $ref: "#/components/responses/UnprocessableEntityError"
+        "429":
+          $ref: "#/components/responses/ResourceExhaustedError"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
         "503":
           $ref: "#/components/responses/ServiceUnavailableError"
 
@@ -636,6 +646,10 @@ paths:
           $ref: "#/components/responses/ConflictError"
         "422":
           $ref: "#/components/responses/UnprocessableEntityError"
+        "429":
+          $ref: "#/components/responses/ResourceExhaustedError"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
         "503":
           $ref: "#/components/responses/ServiceUnavailableError"
 
@@ -672,6 +686,10 @@ paths:
           $ref: "#/components/responses/ConflictError"
         "422":
           $ref: "#/components/responses/UnprocessableEntityError"
+        "429":
+          $ref: "#/components/responses/ResourceExhaustedError"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
         "503":
           $ref: "#/components/responses/ServiceUnavailableError"
 
@@ -1066,8 +1084,20 @@ paths:
           $ref: "#/components/responses/ConflictError"
         "422":
           $ref: "#/components/responses/UnprocessableEntityError"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowedError"
+        "410":
+          $ref: "#/components/responses/GoneError"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "501":
+          $ref: "#/components/responses/NotImplementedError"
+        "502":
+          $ref: "#/components/responses/BadGatewayError"
         "503":
           $ref: "#/components/responses/ServiceUnavailableError"
+        "504":
+          $ref: "#/components/responses/GatewayTimeoutError"
 
   /{prefix}/boxes/{box_id}/executions:
     parameters:
@@ -1151,8 +1181,14 @@ paths:
           $ref: "#/components/responses/ConflictError"
         "422":
           $ref: "#/components/responses/UnprocessableEntityError"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "502":
+          $ref: "#/components/responses/BadGatewayError"
         "503":
           $ref: "#/components/responses/ServiceUnavailableError"
+        "504":
+          $ref: "#/components/responses/GatewayTimeoutError"
 
   /{prefix}/boxes/{box_id}/attach:
     parameters:
@@ -1173,6 +1209,10 @@ paths:
 
         The frame protocol, single-attach rule and keepalive are identical to
         [`attachExecution`](#operation/attachExecution).
+
+        A refusal before the upgrade is a JSON `{message, code}` answer whose
+        `code` is repeated in the `X-BoxLite-Error-Code` response header, so a
+        client can classify it without reading the body.
       tags: [Execution]
       parameters:
         - name: stdin
@@ -1203,11 +1243,21 @@ paths:
         "404":
           $ref: "#/components/responses/NotFoundError"
         "409":
-          description: Another client is already attached to this box's main session.
+          description: Another client is already attached to this box's main session (`invalid_state`).
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+        "410":
+          $ref: "#/components/responses/GoneError"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "502":
+          $ref: "#/components/responses/BadGatewayError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailableError"
+        "504":
+          $ref: "#/components/responses/GatewayTimeoutError"
 
   /{prefix}/boxes/{box_id}/executions/{exec_id}/attach:
     parameters:
@@ -1255,6 +1305,10 @@ paths:
         every 15 seconds. Clients are expected to respond with `Pong`
         (most libraries do this automatically). Either side may treat the
         absence of frames for >45s as a dead connection.
+
+        A refusal before the upgrade is a JSON `{message, code}` answer whose
+        `code` is repeated in the `X-BoxLite-Error-Code` response header, so a
+        client can classify it without reading the body.
       tags: [Execution]
       parameters:
         - name: stdin
@@ -1289,11 +1343,21 @@ paths:
         "404":
           $ref: "#/components/responses/NotFoundError"
         "409":
-          description: Another client is already attached to this execution.
+          description: Another client is already attached to this execution (`invalid_state`).
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+        "410":
+          $ref: "#/components/responses/GoneError"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "502":
+          $ref: "#/components/responses/BadGatewayError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailableError"
+        "504":
+          $ref: "#/components/responses/GatewayTimeoutError"
 
   /{prefix}/boxes/{box_id}/executions/{exec_id}/signal:
     parameters:
@@ -1328,8 +1392,16 @@ paths:
           $ref: "#/components/responses/ConflictError"
         "422":
           $ref: "#/components/responses/UnprocessableEntityError"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowedError"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "502":
+          $ref: "#/components/responses/BadGatewayError"
         "503":
           $ref: "#/components/responses/ServiceUnavailableError"
+        "504":
+          $ref: "#/components/responses/GatewayTimeoutError"
 
   /{prefix}/boxes/{box_id}/executions/{exec_id}/resize:
     parameters:
@@ -1364,8 +1436,18 @@ paths:
           $ref: "#/components/responses/ConflictError"
         "422":
           $ref: "#/components/responses/UnprocessableEntityError"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowedError"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "501":
+          $ref: "#/components/responses/NotImplementedError"
+        "502":
+          $ref: "#/components/responses/BadGatewayError"
         "503":
           $ref: "#/components/responses/ServiceUnavailableError"
+        "504":
+          $ref: "#/components/responses/GatewayTimeoutError"
 
   # -------------------------------------------------------------------------
   # Files
@@ -2875,7 +2957,7 @@ components:
               request_id: req_01HZK4TNRPQSXYZ8WM6NCVT9R5
 
     UnprocessableEntityError:
-      description: Request understood but cannot be processed. Hosted keyed writes return idempotency_outcome_unknown when the original outcome cannot be confirmed.
+      description: Request understood but cannot be processed. Hosted keyed writes that cannot confirm the original outcome and cannot prove a platform cause keep idempotency_outcome_unknown here; a platform-caused unknown outcome is answered 503.
       content:
         application/json:
           schema:
@@ -2909,14 +2991,74 @@ components:
             code: resource_exhausted
 
     ServiceUnavailableError:
-      description: A required backend service is not configured or available. Hosted keyed writes return idempotency_storage_unavailable if reserving the key fails before dispatch.
+      description: A required backend service is not configured or available. Hosted keyed writes return idempotency_storage_unavailable if reserving the key fails before dispatch, and idempotency_outcome_unknown when a platform failure left the original outcome unknown.
       headers:
         Retry-After:
-          description: Seconds to wait when Box creation admission is temporarily contended
+          description: Seconds to wait before retrying, when the failure is temporary
           schema:
             type: integer
             minimum: 1
             example: 5
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+
+    GoneError:
+      description: The session that owned this resource was reaped and will not return. `code` is session_reaped; start a new session.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+
+    MethodNotAllowedError:
+      description: The route does not accept this method. `code` is invalid_argument and `Allow` names the methods it does accept.
+      headers:
+        Allow:
+          description: Methods the route accepts
+          schema:
+            type: string
+            example: POST
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+
+    NotImplementedError:
+      description: The server does not implement this operation or option. `code` is unsupported.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+
+    InternalServerError:
+      description: The server failed for a reason this request did not cause. `code` is internal, or config_error when a server setting is wrong.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            error:
+              message: "An unexpected error occurred."
+              type: InternalError
+              code: internal
+              request_id: req_01HZK4TNRPQSXYZ8WM6NCVT9R5
+
+    BadGatewayError:
+      description: A service the server depends on answered invalidly or could not be reached. `code` is upstream_unavailable.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            error:
+              message: "runner unavailable"
+              type: UpstreamUnavailableError
+              code: upstream_unavailable
+              request_id: req_01HZK4TNRPQSXYZ8WM6NCVT9R5
+
+    GatewayTimeoutError:
+      description: A service the server depended on did not answer in time. `code` is timeout.
       content:
         application/json:
           schema:
@@ -3446,6 +3588,13 @@ components:
             - config_error
             - internal
             - timeout
+            - idempotency_request_mismatch
+            - idempotency_in_progress
+            - idempotency_storage_unavailable
+            - idempotency_outcome_unknown
+            - registration_required
+            - invalid_referral_code
+            - referral_unavailable
           example: not_found
         request_id:
           type: string

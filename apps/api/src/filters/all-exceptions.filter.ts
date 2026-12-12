@@ -13,12 +13,13 @@ import {
   ArgumentsHost,
   HttpException,
   Logger,
-  HttpStatus,
   NotFoundException,
   UnauthorizedException,
+  InternalServerErrorException,
 } from '@nestjs/common'
-import { ThrottlerException } from '@nestjs/throttler'
 import { FailedAuthTrackerService } from '../auth/failed-auth-tracker.service'
+import { DependencyOutageError, reportedOutage } from '../exceptions/dependency-outage.exception'
+import { FailedAuthRateLimitError } from '../exceptions/failed-auth-rate-limit.exception'
 
 const ADMIN_ERRORS: Record<number, [string, string]> = {
   400: ['InvalidArgumentError', 'invalid_argument'],
@@ -49,6 +50,8 @@ export class AllExceptionsFilter implements ExceptionFilter {
     let message: string
     let code: string | undefined
     let boxId: string | undefined
+    let recoverable: boolean | undefined
+    let jobStatus: string | undefined
     // Image progress is forwarded rather than
     // flattened because it is the same shape a successful box response
     // publishes, and a caller that parses one should not need a second parser.
@@ -71,12 +74,22 @@ export class AllExceptionsFilter implements ExceptionFilter {
       try {
         await this.failedAuthTracker.incrementFailedAuth(request, response)
       } catch (trackingError) {
-        if (trackingError instanceof ThrottlerException) {
+        if (trackingError instanceof FailedAuthRateLimitError) {
           exception = trackingError
         } else {
           this.logger.error('Failed to track authentication failure:', trackingError)
         }
       }
+    }
+
+    // Whatever is not an HTTP answer is an outage some dependency reported or a
+    // defect. Both are answered as an HTTP error from here on.
+    if (!(exception instanceof HttpException)) {
+      this.logger.error(exception)
+      const outage = reportedOutage(exception)
+      exception = outage
+        ? new DependencyOutageError(outage, 'A dependency is temporarily unavailable.')
+        : new InternalServerErrorException({ message: 'An unexpected error occurred.', code: 'internal' })
     }
 
     if (exception instanceof HttpException) {
@@ -94,6 +107,10 @@ export class AllExceptionsFilter implements ExceptionFilter {
         code = typeof responseCode === 'string' ? responseCode : undefined
         const responseBoxId = (exceptionResponse as Record<string, unknown>).boxId
         boxId = typeof responseBoxId === 'string' && responseBoxId.length > 0 ? responseBoxId : undefined
+        const responseRecoverable = (exceptionResponse as Record<string, unknown>).recoverable
+        recoverable = typeof responseRecoverable === 'boolean' ? responseRecoverable : undefined
+        const responseJobStatus = (exceptionResponse as Record<string, unknown>).jobStatus
+        jobStatus = typeof responseJobStatus === 'string' ? responseJobStatus : undefined
         const responseProgress = (exceptionResponse as Record<string, unknown>).progress
         progress =
           typeof responseProgress === 'object' && responseProgress !== null && !Array.isArray(responseProgress)
@@ -104,14 +121,16 @@ export class AllExceptionsFilter implements ExceptionFilter {
       const retryAfterSeconds = (exception as { retryAfterSeconds?: unknown }).retryAfterSeconds
       if (typeof retryAfterSeconds === 'number' && Number.isSafeInteger(retryAfterSeconds) && retryAfterSeconds > 0) {
         response.setHeader('Retry-After', retryAfterSeconds.toString())
+      } else if (
+        statusCode === 503 &&
+        (code === 'upstream_unavailable' ||
+          code === 'engine_unavailable' ||
+          code === 'database_error' ||
+          code === 'idempotency_storage_unavailable')
+      ) {
+        response.setHeader('Retry-After', '5')
       }
-    } else {
-      this.logger.error(exception)
-      error = STATUS_CODES[HttpStatus.INTERNAL_SERVER_ERROR]
-      message = 'An unexpected error occurred.'
-      statusCode = HttpStatus.INTERNAL_SERVER_ERROR
     }
-
     if (isAdminApi) {
       const [type, code] = ADMIN_ERRORS[statusCode] ?? ['InternalError', 'internal']
       const requestId = response.getHeader('X-Request-Id')
@@ -130,6 +149,8 @@ export class AllExceptionsFilter implements ExceptionFilter {
       ...(code ? { code } : {}),
       ...(boxId ? { boxId } : {}),
       ...(progress ? { progress } : {}),
+      ...(recoverable !== undefined ? { recoverable } : {}),
+      ...(jobStatus ? { jobStatus } : {}),
     })
   }
 }

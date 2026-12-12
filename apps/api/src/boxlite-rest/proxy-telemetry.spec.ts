@@ -14,7 +14,7 @@ import {
 } from '@opentelemetry/sdk-metrics'
 import { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base'
 import { EventEmitter } from 'node:events'
-import { createProxyMiddleware, errorResponsePlugin } from 'http-proxy-middleware'
+import { createProxyMiddleware } from 'http-proxy-middleware'
 import { BoxliteProxyController } from './boxlite-proxy.controller'
 import { BoxliteWsProxyService } from './boxlite-ws-proxy.service'
 import { OrganizationResourcePermission } from '../organization/enums/organization-resource-permission.enum'
@@ -25,7 +25,6 @@ import { otelSdk } from '../tracing'
 
 jest.mock('http-proxy-middleware', () => ({
   createProxyMiddleware: jest.fn(),
-  errorResponsePlugin: jest.fn(),
   fixRequestBody: jest.fn(),
 }))
 jest.mock('uuid', () => ({ v4: jest.fn(() => 'mock-uuid'), validate: jest.fn(() => true) }))
@@ -51,12 +50,25 @@ async function histogramPoints(name: string): Promise<any[]> {
 }
 
 function proxyRequest() {
-  return Object.assign(new EventEmitter(), { setHeader: jest.fn(), destroy: jest.fn(), reusedSocket: false })
+  return Object.assign(new EventEmitter(), {
+    setHeader: jest.fn(),
+    removeHeader: jest.fn(),
+    destroy: jest.fn(),
+    reusedSocket: false,
+  })
 }
 
 function socket() {
-  return Object.assign(new EventEmitter(), { write: jest.fn(), destroy: jest.fn() })
+  const client = Object.assign(new EventEmitter(), { writableEnded: false, destroy: jest.fn() })
+  return Object.assign(client, {
+    end: jest.fn((_body, done) => {
+      client.writableEnded = true
+      done()
+    }),
+  })
 }
+
+const attachHeaders = { upgrade: 'websocket', connection: 'Upgrade' }
 
 describe('runner proxy telemetry', () => {
   beforeAll(() => {
@@ -113,9 +125,7 @@ describe('runner proxy telemetry', () => {
     const boxService = {
       findStartedExecAdmissionById: jest.fn().mockResolvedValue(null),
       findOneByIdOrName:
-        disconnectBeforeLookup || deferLookup
-          ? jest.fn(() => pendingLookup)
-          : jest.fn().mockResolvedValue(box),
+        disconnectBeforeLookup || deferLookup ? jest.fn(() => pendingLookup) : jest.fn().mockResolvedValue(box),
       updateLastActivityAt: jest.fn().mockResolvedValue(undefined),
     }
     const controller = new BoxliteProxyController(
@@ -137,6 +147,8 @@ describe('runner proxy telemetry', () => {
       writableFinished: false,
       destroyed: false,
       closed: false,
+      status: jest.fn().mockReturnThis(),
+      json: jest.fn(),
     })
     const completion = controller.proxyExec(
       { organizationId: 'org-1', organization: { id: 'org-1', suspended: false } } as any,
@@ -162,12 +174,6 @@ describe('runner proxy telemetry', () => {
       rejectLookup: (error: unknown) => rejectBox(error),
     }
   }
-
-  it('preserves default proxy error responses while recording failures', async () => {
-    const { options } = await httpHarness()
-
-    expect(options.plugins).toEqual([errorResponsePlugin])
-  })
 
   it('measures upstream TTFB and the complete response while propagating traceparent', async () => {
     const { options, req, res } = await httpHarness()
@@ -449,7 +455,10 @@ describe('runner proxy telemetry', () => {
     const service = new BoxliteWsProxyService(
       apiKeyStrategy as any,
       { findOne: jest.fn().mockResolvedValue({ organizationId: 'org-1', userId: 'user-1' }) } as any,
-      { findOne: jest.fn().mockResolvedValue({ id: 'org-1', suspended: false }) } as any,
+      {
+        findOne: jest.fn().mockResolvedValue({ id: 'org-1', suspended: false }),
+        assertOrganizationIsNotSuspended: jest.fn(),
+      } as never,
       {
         findOneByIdOrName: jest.fn().mockResolvedValue({ id: 'box-uuid', runnerId: 'runner-1', autoResume: false }),
         updateLastActivityAt: jest.fn().mockResolvedValue(undefined),
@@ -470,7 +479,8 @@ describe('runner proxy telemetry', () => {
     const clientSocket = socket()
     const req = {
       url: '/api/v1/org-1/boxes/public-box/executions/exec-1/attach',
-      headers: { authorization: 'Bearer blk_live_test' },
+      method: 'GET',
+      headers: { authorization: 'Bearer blk_live_test', upgrade: 'websocket', connection: 'Upgrade' },
     }
     await service.upgrade(req as any, clientSocket as any, Buffer.alloc(0))
 
@@ -515,8 +525,11 @@ describe('runner proxy telemetry', () => {
     await service.upgrade(
       {
         url: '/api/v1/org-1/boxes/public-box/executions/exec-1/attach',
+        method: 'GET',
         headers: {
           authorization: 'Bearer bad',
+          upgrade: 'websocket',
+          connection: 'Upgrade',
           'x-cloud-trace-context': `${traceId}/${BigInt(`0x${spanId}`).toString()};o=1`,
         },
       } as any,
@@ -542,7 +555,8 @@ describe('runner proxy telemetry', () => {
     await service.upgrade(
       {
         url: '/api/v1/org-1/boxes/public-box/executions/exec-1/attach',
-        headers: { authorization: 'Bearer bad' },
+        method: 'GET',
+        headers: { authorization: 'Bearer bad', upgrade: 'websocket', connection: 'Upgrade' },
       } as any,
       socket() as any,
       Buffer.alloc(0),
@@ -557,7 +571,8 @@ describe('runner proxy telemetry', () => {
     await service.upgrade(
       {
         url: '/api/v1/org-1/boxes/public-box/executions/exec-1/attach',
-        headers: { authorization: 'Bearer bad' },
+        method: 'GET',
+        headers: { authorization: 'Bearer bad', upgrade: 'websocket', connection: 'Upgrade' },
       } as any,
       clientSocket as any,
       Buffer.alloc(0),
@@ -575,7 +590,8 @@ describe('runner proxy telemetry', () => {
     await service.upgrade(
       {
         url: '/api/v1/org-1/boxes/public-box/executions/exec-1/attach',
-        headers: { authorization: 'Bearer blk_live_test', 'idempotency-key': 'request-1' },
+        method: 'GET',
+        headers: { ...attachHeaders, authorization: 'Bearer blk_live_test', 'idempotency-key': 'request-1' },
       } as any,
       clientSocket as any,
       Buffer.alloc(0),
@@ -592,7 +608,8 @@ describe('runner proxy telemetry', () => {
     await service.upgrade(
       {
         url: '/api/v1/org-1/boxes/public-box/executions/exec-1/attach',
-        headers: { authorization: 'Bearer blk_live_test' },
+        method: 'GET',
+        headers: { ...attachHeaders, authorization: 'Bearer blk_live_test' },
       } as any,
       clientSocket as any,
       Buffer.alloc(0),
@@ -612,7 +629,8 @@ describe('runner proxy telemetry', () => {
     await service.upgrade(
       {
         url: '/api/v1/org-1/boxes/public-box/executions/exec-1/attach',
-        headers: { authorization: 'Bearer blk_live_test' },
+        method: 'GET',
+        headers: { ...attachHeaders, authorization: 'Bearer blk_live_test' },
       } as any,
       clientSocket as any,
       Buffer.alloc(0),
@@ -638,7 +656,8 @@ describe('runner proxy telemetry', () => {
     await service.upgrade(
       {
         url: '/api/v1/org-1/boxes/public-box/executions/exec-1/attach',
-        headers: { authorization: 'Bearer blk_live_test' },
+        method: 'GET',
+        headers: { ...attachHeaders, authorization: 'Bearer blk_live_test' },
       } as any,
       clientSocket as any,
       Buffer.alloc(0),
@@ -657,13 +676,17 @@ describe('runner proxy telemetry', () => {
     await service.upgrade(
       {
         url: '/api/v1/org-1/boxes/public-box/executions/exec-1/attach',
-        headers: { authorization: 'Bearer blk_live_test' },
+        method: 'GET',
+        headers: { ...attachHeaders, authorization: 'Bearer blk_live_test' },
       } as any,
       clientSocket as any,
       Buffer.alloc(0),
     )
 
-    expect(clientSocket.write).toHaveBeenCalledWith(expect.stringContaining('HTTP/1.1 404 Not Found'))
+    expect(clientSocket.end).toHaveBeenCalledWith(
+      expect.stringContaining('HTTP/1.1 404 Not Found'),
+      expect.any(Function),
+    )
     expect(spans('box.exec.ws_lookup')[0].status.code).toBe(SpanStatusCode.ERROR)
     expect(spans('box.exec.ws')[0].status.code).toBe(SpanStatusCode.ERROR)
   })
@@ -676,13 +699,17 @@ describe('runner proxy telemetry', () => {
     await service.upgrade(
       {
         url: '/api/v1/org-1/boxes/public-box/executions/exec-1/attach',
-        headers: { authorization: 'Bearer blk_live_test' },
+        method: 'GET',
+        headers: { ...attachHeaders, authorization: 'Bearer blk_live_test' },
       } as any,
       clientSocket as any,
       Buffer.alloc(0),
     )
 
-    expect(clientSocket.write).toHaveBeenCalledWith(expect.stringContaining('HTTP/1.1 404 Not Found'))
+    expect(clientSocket.end).toHaveBeenCalledWith(
+      expect.stringContaining('HTTP/1.1 500 Internal Server Error'),
+      expect.any(Function),
+    )
     expect(spans('box.exec.ws_lookup')[0].status.code).toBe(SpanStatusCode.ERROR)
     expect(spans('box.exec.ws')[0].status.code).toBe(SpanStatusCode.ERROR)
   })
@@ -698,7 +725,8 @@ describe('runner proxy telemetry', () => {
     await service.upgrade(
       {
         url: '/api/v1/org-1/boxes/public-box/executions/exec-1/attach',
-        headers: { authorization: 'Bearer blk_live_test' },
+        method: 'GET',
+        headers: { ...attachHeaders, authorization: 'Bearer blk_live_test' },
       } as any,
       clientSocket as any,
       Buffer.alloc(0),
@@ -718,7 +746,8 @@ describe('runner proxy telemetry', () => {
     const pending = service.upgrade(
       {
         url: '/api/v1/org-1/boxes/public-box/executions/exec-1/attach',
-        headers: { authorization: 'Bearer blk_live_test' },
+        method: 'GET',
+        headers: { ...attachHeaders, authorization: 'Bearer blk_live_test' },
       } as any,
       clientSocket as any,
       Buffer.alloc(0),
@@ -754,7 +783,8 @@ describe('runner proxy telemetry', () => {
     const pending = service.upgrade(
       {
         url: '/api/v1/org-1/boxes/public-box/executions/exec-1/attach',
-        headers: { authorization: 'Bearer blk_live_test' },
+        method: 'GET',
+        headers: { ...attachHeaders, authorization: 'Bearer blk_live_test' },
       } as any,
       clientSocket as any,
       Buffer.alloc(0),
@@ -774,7 +804,8 @@ describe('runner proxy telemetry', () => {
     const clientSocket = socket()
     const req = {
       url: '/api/v1/org-1/boxes/public-box/executions/exec-1/attach',
-      headers: { authorization: 'Bearer blk_live_test' },
+      method: 'GET',
+      headers: { ...attachHeaders, authorization: 'Bearer blk_live_test' },
     }
     await service.upgrade(req as any, clientSocket as any, Buffer.alloc(0))
     options.on!.proxyReqWs!(proxyRequest() as any, req as any, clientSocket as any, {} as any, Buffer.alloc(0))
@@ -793,7 +824,8 @@ describe('runner proxy telemetry', () => {
     const clientSocket = socket()
     const req = {
       url: '/api/v1/org-1/boxes/public-box/executions/exec-1/attach',
-      headers: { authorization: 'Bearer blk_live_test' },
+      method: 'GET',
+      headers: { ...attachHeaders, authorization: 'Bearer blk_live_test' },
     }
     await service.upgrade(req as any, clientSocket as any, Buffer.alloc(0))
     options.on!.proxyReqWs!(proxyRequest() as any, req as any, clientSocket as any, {} as any, Buffer.alloc(0))
@@ -811,7 +843,8 @@ describe('runner proxy telemetry', () => {
       const clientSocket = socket()
       const req = {
         url: '/api/v1/org-1/boxes/public-box/executions/exec-1/attach',
-        headers: { authorization: 'Bearer blk_live_test' },
+        method: 'GET',
+        headers: { ...attachHeaders, authorization: 'Bearer blk_live_test' },
       }
       await service.upgrade(req as any, clientSocket as any, Buffer.alloc(0))
       const upstreamReq = proxyRequest()
@@ -827,7 +860,7 @@ describe('runner proxy telemetry', () => {
           .reduce((count, point) => count + point.value.count, 0)
       const beforeCount = await errorMetricCount()
 
-      upstreamReq.emit('response', { statusCode: 403 })
+      upstreamReq.emit('response', { statusCode: 403, headers: {}, resume: jest.fn() })
 
       expect(upstreamReq.destroy).not.toHaveBeenCalled()
       expect(upstreamReq.listenerCount('upgrade')).toBe(0)
@@ -836,7 +869,7 @@ describe('runner proxy telemetry', () => {
       expect(spans('box.exec.ws')[0].status.code).toBe(SpanStatusCode.ERROR)
       expect(await errorMetricCount()).toBe(beforeCount + 1)
 
-      options.on!.error!(new Error('late failure'), req as any, {} as any)
+      options.on!.error!(new Error('late failure'), req as never, clientSocket as never)
       expect(await errorMetricCount()).toBe(beforeCount + 1)
     } finally {
       jest.useRealTimers()

@@ -16,9 +16,7 @@ failure rather than a silent gap.
 from __future__ import annotations
 
 import pytest
-
 from e2e_auth import auth_context, request_json
-
 
 # Capabilities the cloud API declares as absent
 # (apps/api/src/boxlite-rest/boxlite-config.controller.ts:18-23). Each one

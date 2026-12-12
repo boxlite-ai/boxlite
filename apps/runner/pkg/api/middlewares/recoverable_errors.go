@@ -5,7 +5,6 @@
 package middlewares
 
 import (
-	"encoding/json"
 	"net/http"
 
 	common_errors "github.com/boxlite-ai/common-go/pkg/errors"
@@ -16,24 +15,22 @@ import (
 func RecoverableErrorsMiddleware() gin.HandlerFunc {
 	return func(ctx *gin.Context) {
 		ctx.Next()
-		errs := ctx.Errors
-		if len(errs) > 0 {
-			err := errs.Last()
-			if common.IsRecoverable(err.Err.Error()) {
-				res := map[string]any{
-					"errorReason": err.Err.Error() + " - you may attempt a recovery action",
-					"recoverable": true,
-				}
-				b, marshalErr := json.Marshal(res)
-				if marshalErr == nil {
-					ctx.Errors = []*gin.Error{
-						{
-							Err:  common_errors.NewCustomError(http.StatusBadRequest, string(b), "BAD_REQUEST"),
-							Type: gin.ErrorTypePublic,
-						},
-					}
-				}
-			}
+		if ctx.Writer.Written() || len(ctx.Errors) == 0 {
+			return
 		}
+		err := ctx.Errors.Last()
+		var status int
+		var code string
+		switch common.FailureCode(err.Err) {
+		case common.CodeResourceExhausted:
+			status, code = http.StatusTooManyRequests, common.CodeResourceExhausted
+		case common.CodeEngineUnavailable:
+			status, code = http.StatusServiceUnavailable, "upstream_unavailable"
+			ctx.Header("Retry-After", "5")
+		default:
+			return
+		}
+		err.Err = common_errors.NewCustomError(status, common.FormatRecoverableError(err.Err).Error(), code)
+		err.Type = gin.ErrorTypePublic
 	}
 }

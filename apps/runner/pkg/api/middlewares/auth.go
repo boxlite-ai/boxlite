@@ -5,7 +5,7 @@
 package middlewares
 
 import (
-	"errors"
+	"net/http"
 	"strings"
 
 	"github.com/boxlite-ai/runner/internal/constants"
@@ -23,29 +23,28 @@ func AuthMiddleware(apiToken string) gin.HandlerFunc {
 
 		ctx.Request.Header.Del(constants.BOXLITE_AUTHORIZATION_HEADER)
 
-		if authHeader == "" {
-			ctx.Error(common_errors.NewUnauthorizedError(errors.New("authorization header required")))
+		scheme, token, ok := strings.Cut(authHeader, " ")
+		var message string
+		switch {
+		case apiToken == "":
+			message = "runner token is not configured"
+		case authHeader == "":
+			message = "authorization header required"
+		case !ok || scheme != constants.BEARER_AUTH_HEADER || strings.ContainsRune(token, ' '):
+			message = "invalid authorization header format"
+		case token != apiToken:
+			message = "invalid runner token"
+		}
+		if message != "" {
+			// A refused Runner credential is the platform's own fault, not the caller's. The Runner
+			// answers the refusal it saw (401) and names the cause; the API turns it into the
+			// customer-facing answer, and records it as an internal failure when a job hit it.
+			ctx.Header("X-BoxLite-Error-Code", "upstream_unavailable")
+			_ = ctx.Error(common_errors.NewCustomError(http.StatusUnauthorized, message, "unauthenticated"))
 			ctx.Abort()
 			return
 		}
 
-		// Split "Bearer <token>"
-		parts := strings.Split(authHeader, " ")
-		if len(parts) != 2 || parts[0] != constants.BEARER_AUTH_HEADER {
-			ctx.Error(common_errors.NewUnauthorizedError(errors.New("invalid authorization header format")))
-			ctx.Abort()
-			return
-		}
-
-		token := parts[1]
-
-		if token != apiToken {
-			ctx.Error(common_errors.NewUnauthorizedError(errors.New("invalid token")))
-			ctx.Abort()
-			return
-		}
-
-		// Authentication successful, continue to the next handler
 		ctx.Next()
 	}
 }

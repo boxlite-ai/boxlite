@@ -15,7 +15,6 @@ Prereqs:
 """
 from __future__ import annotations
 
-import json
 import os
 import re
 import shutil
@@ -24,7 +23,6 @@ import uuid
 from pathlib import Path
 
 import pytest
-
 from conftest import (
     E2E_AUTO_DELETE_SECONDS,
     E2E_AUTO_STOP_SECONDS,

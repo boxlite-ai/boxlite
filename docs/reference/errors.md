@@ -27,6 +27,57 @@ An ordinary 403 continues to indicate insufficient permissions.
 The Dashboard terminal shows the server's message when the balance refuses a
 new session, or when an open session ends while the organization is blocked.
 
+## Cloud request failures
+
+Every Cloud error carries a `code`. The status class says who can fix it. A `4xx`
+answer means the request, its credentials, its configuration or a quota of the
+organization must change before it can succeed. A `5xx` answer means the request
+was fine and the platform did not complete it, so retrying later can succeed.
+`503` answers that are expected to clear carry `Retry-After`.
+
+A request for a Box in the error state (start, resume, command execution or
+attach) is answered by the cause recorded with the failure, not by the error
+state itself:
+
+| Recorded cause                                                                 | Status | `code`               | What to do                                        |
+| ------------------------------------------------------------------------------ | ------ | -------------------- | ------------------------------------------------- |
+| The platform job that moved the Box failed or timed out                        | 503    | `engine_unavailable` | Retry later; recover the Box if it stays in error |
+| The image could not be pulled because it is missing or private without a login | 422    | `image_pull_failed`  | Fix the image reference or add a registry login   |
+| The Box's own disk is full                                                     | 429    | `resource_exhausted` | Expand the disk or free space, then recover       |
+| A value the runtime refused                                                    | 400    | `invalid_argument`   | Read the message; it names the input              |
+| A state the caller must resolve first                                          | 409    | `invalid_state`      | Resolve the conflict, then retry                  |
+| Anything else                                                                  | 500    | `internal`           | Report it with the `request_id`                   |
+
+A failure recorded before causes were kept is read by what it has: an explained
+image pull failure is `image_pull_failed`, a failure marked recoverable is
+`resource_exhausted`, and anything else is `internal`.
+The API's answer, and the attach entry's refusal before the upgrade, also carry the
+Box's `recoverable` flag and its `boxId`. The preview proxy answers with its own
+body, which has neither.
+
+Other codes keep one meaning everywhere:
+
+- `unauthenticated` (401) and `permission_denied` (403) are about credentials.
+  `not_found` (404) is also the answer for a resource the caller may not see.
+- `invalid_state` (409) also covers a change still in progress, an unsupported
+  state, a Box that has not cleared admission, or an active attach on the same
+  session. `already_exists` (409) is a name or key that is taken.
+- `timeout` (504), `upstream_unavailable` (502 or 503), `database_error` (503)
+  and `engine_unavailable` (503) mean a dependency of the platform did not
+  answer in time, answered invalidly or is down.
+- `internal` (500) is a defect, and `config_error` (500) a wrong server setting.
+- `invalid_argument` (400, 405 or 413) also answers a malformed JSON body, a
+  method the route does not serve, with an `Allow` header, or a body above the
+  parser limit.
+- `unsupported` (415 or 501) answers a charset or content encoding the parser
+  cannot read, or a capability the Runner does not serve, such as synchronous
+  execution or TTY resize.
+
+Attach refusals before the upgrade are JSON with the same `code` and also set
+`X-BoxLite-Error-Code`. A reaped session is `410 session_reaped` and needs a new
+session. A request or an upgraded connection that outlives a gateway limit is
+answered `504` or closed by the gateway itself, so it carries no `code`.
+
 ## Error types
 
 BoxLite uses a centralized error enum with specific variants for different error categories.
@@ -36,17 +87,20 @@ BoxLite uses a centralized error enum with specific variants for different error
 Platform or hypervisor not supported.
 
 **Cause:**
+
 - Running on Windows
 - Running on Intel Mac
 - KVM not available on Linux
 - Hypervisor.framework not available on macOS
 
 **Example:**
+
 ```text
 Error: unsupported engine kind
 ```
 
 **Solution:**
+
 - Use supported platform (macOS ARM64, Linux x86_64/ARM64)
 - Verify hypervisor availability:
   - Linux: `grep -E 'vmx|svm' /proc/cpuinfo`
@@ -57,17 +111,20 @@ Error: unsupported engine kind
 Hypervisor or VM engine error.
 
 **Cause:**
+
 - KVM module not loaded
 - Insufficient permissions for `/dev/kvm`
 - Hypervisor.framework error
 - VM creation failed
 
 **Example:**
+
 ```text
 Error: engine reported an error: KVM is not available
 ```
 
 **Solution:**
+
 ```bash
 # Linux: Load KVM module
 sudo modprobe kvm kvm_intel  # or kvm_amd
@@ -85,11 +142,13 @@ sudo usermod -aG kvm $USER
 Invalid box configuration.
 
 **Cause:**
+
 - Invalid memory size (< 128 or > 65536)
 - Invalid paths in volumes
 - Invalid port numbers
 
 **Solution:**
+
 - Verify configuration parameters are within valid ranges
 - Check file paths exist for volume mounts
 - Ensure port numbers are valid (1-65535)
@@ -99,6 +158,7 @@ Invalid box configuration.
 Filesystem or disk operation error.
 
 **Cause:**
+
 - Disk full (`~/.boxlite` partition)
 - Permission denied writing to `~/.boxlite`
 - Disk image creation failed
@@ -110,11 +170,13 @@ Filesystem or disk operation error.
   `failed to pull manifest [MANIFEST_UNKNOWN]: ...`
 
 **Example:**
+
 ```text
 Error: storage error: No space left on device
 ```
 
 **Solution:**
+
 ```bash
 # Check disk space
 df -h ~/.boxlite
@@ -132,6 +194,7 @@ boxlite rm <box>
 OCI image pull or extraction error.
 
 **Cause:**
+
 - Network connectivity issues
 - Invalid image name or tag
 - Registry authentication required
@@ -139,11 +202,13 @@ OCI image pull or extraction error.
 - Corrupted image layers
 
 **Example:**
+
 ```text
 Error: images error: failed to pull image: 404 Not Found
 ```
 
 **Solution:**
+
 ```bash
 # Verify image exists
 docker pull <image>
@@ -164,17 +229,20 @@ rm -rf ~/.boxlite/images/*
 Host-guest communication error (gRPC over vsock).
 
 **Cause:**
+
 - Guest agent not responding
 - vsock connection failed
 - gRPC timeout
 - Guest initialization failed
 
 **Example:**
+
 ```text
 Error: portal error: connection timeout
 ```
 
 **Solution:**
+
 - Enable debug logging: `RUST_LOG=debug`
 - Check if box is running: `box.info().await?.status`
 - Restart box: `box.stop()` and recreate
@@ -185,16 +253,19 @@ Error: portal error: connection timeout
 Network configuration or connectivity error.
 
 **Cause:**
+
 - gvproxy not running or crashed
 - Port already in use
 - Network backend initialization failed
 
 **Example:**
+
 ```text
 Error: network error: bind: address already in use
 ```
 
 **Solution:**
+
 ```bash
 # Check port availability
 lsof -i :8080
@@ -211,11 +282,12 @@ ps aux | grep boxlite-shim
 Command execution error.
 
 **Cause:**
+
 - Command crashed or killed
 - Execution timeout
 - Streaming I/O error
 
-For `exec`, a missing or non-executable command is *not* an `Execution` error:
+For `exec`, a missing or non-executable command is _not_ an `Execution` error:
 the guest reports a finished execution, so `wait()` returns `exit_code == 127`
 (not found) or `126` (found, not executable). The diagnostic arrives on stderr
 without a TTY, or on merged stdout with a TTY. Rejection of the box's init
@@ -238,11 +310,13 @@ wording. A configured working directory is judged first, so its failures
 remain errors. Other startup failures remain errors.
 
 **Example:**
+
 ```text
 Error: Execution error: execution timed out after 30s
 ```
 
 **Solution:**
+
 - Check exit code and stderr:
   ```python
   result = await box.exec("command")
@@ -261,17 +335,20 @@ Error: Execution error: execution timed out after 30s
 Internal BoxLite error.
 
 **Cause:**
+
 - Unexpected internal state
 - I/O error
 - JSON parsing error
 - Unhandled edge case
 
 **Example:**
+
 ```text
 Error: internal error: unexpected state transition
 ```
 
 **Solution:**
+
 - Enable debug logging: `RUST_LOG=debug python script.py`
 - Report issue with full logs to GitHub
 - Include BoxLite version, platform, and reproduction steps
@@ -281,16 +358,19 @@ Error: internal error: unexpected state transition
 The named box, image, volume or snapshot does not exist.
 
 **Cause:**
+
 - Box ID doesn't exist, or the box was removed
 - Image name not held: not in the local cache, or not in the server's catalog
 - Volume or snapshot name doesn't exist
 
 **Example:**
+
 ```text
 Error: not found: 01JJNH8...
 ```
 
 **Solution:**
+
 - List what the runtime holds: `await runtime.list_info()` for boxes, `await runtime.images.list()` for images
 - Verify the ID or name is correct
 - Create the box, volume or snapshot, or use the image again, if needed
@@ -300,15 +380,18 @@ Error: not found: 01JJNH8...
 Box or resource already exists.
 
 **Cause:**
+
 - Duplicate box creation attempt
 - Port already forwarded
 
 **Example:**
+
 ```text
 Error: already exists: box with this ID exists
 ```
 
 **Solution:**
+
 - Use existing box: `await runtime.get(box_id)`
 - Remove existing box: `await runtime.remove(box_id)`
 - Use different configuration (e.g., different port)
@@ -318,16 +401,19 @@ Error: already exists: box with this ID exists
 Box is in wrong state for requested operation.
 
 **Cause:**
+
 - Executing command on stopped box
 - Stopping already stopped box
 - Restarting box that never started
 
 **Example:**
+
 ```text
 Error: invalid state: cannot execute on stopped box
 ```
 
 **Solution:**
+
 - Check box status: `info = await box.info(); print(info.state.status)`
 - Restart box if stopped: `await runtime.get(box_id)` (may auto-restart)
 - Create new box if needed
@@ -341,16 +427,19 @@ The bundled guest kernel additionally limits new boxes to 16 vCPUs; see [CPU con
 The request itself is wrong; retrying it unchanged fails the same way. Over REST it is HTTP 400.
 
 **Cause:**
+
 - The box's main command (its `entrypoint`, else its `cmd`) is missing from the image or is not executable. `start()` reports this.
 - An unknown Linux capability in the box's advanced options
 - Box options that conflict, such as `detach=true` with remove-on-stop, or `ports` with networking disabled
 
 **Example:**
+
 ```text
 Error: invalid argument: executable 'httpd' not found in $PATH
 ```
 
 **Solution:**
+
 - Read the message: it names the input to fix.
 - For a missing command, check which binaries the image ships, for example from a box with a shell: `await box.exec("which", "httpd")`. The name is looked up in the image's `PATH`, so use an absolute path for anything outside it.
 
@@ -385,17 +474,17 @@ async def safe_execution():
 ### Node.js
 
 ```typescript
-import { errorCode } from 'boxlite';
+import { errorCode } from 'boxlite'
 
 try {
-  await runtime.remove('no-such-box');
+  await runtime.remove('no-such-box')
 } catch (err) {
   // The same codes as Python's `code`; see the Node.js reference's
   // `errorCode(err)` section.
   if (errorCode(err) === 'not_found') {
-    console.log('No such box');
+    console.log('No such box')
   } else {
-    throw err;
+    throw err
   }
 }
 ```

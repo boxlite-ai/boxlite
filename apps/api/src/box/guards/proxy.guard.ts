@@ -4,17 +4,17 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { Injectable, ExecutionContext, Logger, CanActivate } from '@nestjs/common'
-import { getAuthContext } from '../../auth/get-auth-context'
+import { Injectable, ExecutionContext, CanActivate, ForbiddenException, UnauthorizedException } from '@nestjs/common'
 import { isProxyContext } from '../../common/interfaces/proxy-context.interface'
 
 @Injectable()
 export class ProxyGuard implements CanActivate {
-  protected readonly logger = new Logger(ProxyGuard.name)
-
   async canActivate(context: ExecutionContext): Promise<boolean> {
-    // Throws if not proxy context
-    getAuthContext(context, isProxyContext)
+    const { user } = context.switchToHttp().getRequest()
+    if (!user) throw new UnauthorizedException('Unauthorized')
+    if (!isProxyContext(user)) {
+      throw new ForbiddenException({ message: 'Proxy credentials required', code: 'permission_denied' })
+    }
     return true
   }
 }

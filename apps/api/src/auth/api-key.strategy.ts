@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { Injectable, UnauthorizedException, Logger, OnModuleInit } from '@nestjs/common'
+import { Injectable, Logger, NotFoundException, OnModuleInit, UnauthorizedException } from '@nestjs/common'
 import { PassportStrategy } from '@nestjs/passport'
 import { Strategy } from 'passport-http-bearer'
 import { ApiKeyService } from '../api-key/api-key.service'
@@ -191,27 +191,16 @@ export class ApiKeyStrategy extends PassportStrategy(Strategy, 'api-key') implem
       this.logger.debug('Authentication successful', result)
       return result
     } catch (error) {
-      this.logger.debug('Error checking user API key:', error)
-      // Continue to check runner API keys if user check fails
+      if (!(error instanceof NotFoundException || error instanceof UnauthorizedException)) throw error
     }
 
     const runner = await this.findRunner(token)
     if (runner) return runner
 
-    try {
-      const region = await this.regionService.findOneByProxyApiKey(token)
-      if (region) {
-        this.logger.debug(`Region proxy API key found for region: ${region.id}`)
-        return {
-          role: 'region-proxy',
-          regionId: region.id,
-        }
-      }
-    } catch (error) {
-      this.logger.debug('Error checking region proxy API key:', error)
-    }
-
-    return null
+    const region = await this.regionService.findOneByProxyApiKey(token)
+    if (!region) return null
+    this.logger.debug(`Region proxy API key found for region: ${region.id}`)
+    return { role: 'region-proxy', regionId: region.id }
   }
 
   private isRunnerAuthCacheEnabled(): boolean {
@@ -219,21 +208,16 @@ export class ApiKeyStrategy extends PassportStrategy(Strategy, 'api-key') implem
   }
 
   private async findRunner(token: string): Promise<AuthContextType | null> {
-    try {
-      const runner = await this.runnerService.findByApiKey(token)
-      if (!runner) return null
-      this.logger.debug(`Runner API key found for runner: ${runner.id}`)
-      const context: AuthContextType = {
-        role: 'runner',
-        runnerId: runner.id,
-        runner,
-      }
-      if (this.isRunnerAuthCacheEnabled()) this.runnerAuthCache.set(generateApiKeyHash(token), context)
-      return context
-    } catch (error) {
-      this.logger.debug('Error checking runner API key:', error)
-      return null
+    const runner = await this.runnerService.findByApiKey(token)
+    if (!runner) return null
+    this.logger.debug(`Runner API key found for runner: ${runner.id}`)
+    const context: AuthContextType = {
+      role: 'runner',
+      runnerId: runner.id,
+      runner,
     }
+    if (this.isRunnerAuthCacheEnabled()) this.runnerAuthCache.set(generateApiKeyHash(token), context)
+    return context
   }
 
   async findApiKey(token: string): Promise<ApiKey> {

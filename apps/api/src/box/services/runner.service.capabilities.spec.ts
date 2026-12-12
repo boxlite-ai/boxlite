@@ -35,6 +35,18 @@ describe('RunnerService.findAvailableRunners capability filtering', () => {
     ).resolves.toEqual([capable])
   })
 
+  it('[R122] reports temporary unavailability when no Runner supports the requested capability', async () => {
+    const service = serviceWithRunners([])
+
+    await expect(
+      service.getRandomAvailableRunner({ availabilityScoreThreshold: 1, requiredCapability: 'memory_checkpoint' }),
+    ).rejects.toMatchObject({
+      status: 503,
+      response: { code: 'upstream_unavailable' },
+      retryAfterSeconds: expect.any(Number),
+    })
+  })
+
   it('filters out higher-scoring incompatible runners before taking the top ten', async () => {
     const incompatible = Array.from({ length: 10 }, (_, index) => ({ ...unrelated, id: `filestore-${index}` }))
     const service = serviceWithRunners([...incompatible, capable])

@@ -24,7 +24,6 @@ import asyncio
 import uuid
 
 import pytest
-
 from conftest import collect_stream
 
 

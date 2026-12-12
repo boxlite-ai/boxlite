@@ -18,7 +18,6 @@ import json
 import uuid
 from contextlib import asynccontextmanager
 
-import boxlite
 import pytest
 from conftest import (
     DEFAULT_IMAGE,
@@ -28,6 +27,8 @@ from conftest import (
     with_bounded_lifetime,
 )
 from e2e_auth import auth_context, request_json
+
+import boxlite
 
 GUEST_PATH = "/mnt/e2e-volume"
 

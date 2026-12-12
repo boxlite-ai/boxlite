@@ -27,10 +27,10 @@ import hashlib
 import tempfile
 from pathlib import Path
 
-import boxlite
 import pytest
-
 from conftest import drain
+
+import boxlite
 
 
 @pytest.mark.smoke

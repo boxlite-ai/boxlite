@@ -3,7 +3,56 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { BadRequestException } from '@nestjs/common'
+import { HttpException, HttpStatus } from '@nestjs/common'
+import { isExplainedPullFailure } from '../../image/utils/pull-failure.util'
+import { JobStatus } from '../enums/job-status.enum'
 
-/** A failed runtime transition retains its HTTP contract and a typed telemetry category. */
-export class BoxReadinessError extends BadRequestException {}
+// The answer each recorded cause of a Box failure gets.
+const STATUS_OF: Record<string, HttpStatus> = {
+  engine_unavailable: HttpStatus.SERVICE_UNAVAILABLE,
+  image_pull_failed: HttpStatus.UNPROCESSABLE_ENTITY,
+  invalid_argument: HttpStatus.BAD_REQUEST,
+  invalid_state: HttpStatus.CONFLICT,
+  not_found: HttpStatus.NOT_FOUND,
+  resource_exhausted: HttpStatus.TOO_MANY_REQUESTS,
+}
+
+/** What a Box recorded when it failed, as the entity or its public representation holds it. */
+export type BoxFailure = {
+  errorReason?: string | null
+  failureCode?: string | null
+  recoverable?: boolean | null
+}
+
+/**
+ * The cause of a failure recorded before causes were kept. Its reason and its
+ * recoverable flag are the only evidence, and a failure neither explains is an
+ * internal error, because nothing shows the caller could have prevented it.
+ */
+function unrecordedCodeOf(failure: BoxFailure): string {
+  if (isExplainedPullFailure(failure.errorReason)) return 'image_pull_failed'
+  return failure.recoverable ? 'resource_exhausted' : 'internal'
+}
+
+/**
+ * A request for a Box that failed. The cause recorded with the failure decides
+ * the answer: a Box that ran out of its disk is a 429, one whose platform job
+ * died is a 503, and one nothing classifies is an internal error. A deletion
+ * that did not finish also names the status of its job.
+ */
+export class BoxReadinessError extends HttpException {
+  constructor(failure: BoxFailure, boxId?: string, message = 'Box state transition failed', jobStatus?: JobStatus) {
+    const recorded = failure.failureCode
+    const code = recorded && Object.hasOwn(STATUS_OF, recorded) ? recorded : unrecordedCodeOf(failure)
+    super(
+      {
+        message: `${message}: ${failure.errorReason || 'Unknown error'}`,
+        code,
+        boxId,
+        ...(jobStatus ? { jobStatus } : {}),
+        recoverable: failure.recoverable === true,
+      },
+      STATUS_OF[code] ?? HttpStatus.INTERNAL_SERVER_ERROR,
+    )
+  }
+}

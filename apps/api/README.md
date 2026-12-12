@@ -367,7 +367,7 @@ Equivalent organization-prefixed routes share identity after the prefix is autho
 
 Hosted Box API errors expose `code` and `message` at the top level; local runtime errors
 nest these fields under `error`. Both use the shared OpenAPI `ErrorResponse` definition.
-The mismatch, pending, and unknown status/code pairs follow [E2B's idempotent creation contract](https://docs.e2b.dev/sandbox/idempotency).
+Both `409` answers describe a key whose request cannot proceed as sent; the `422` and `503` answers describe one whose outcome is unknown.
 
 | Condition                                                                      | Response                                                     |
 | ------------------------------------------------------------------------------ | ------------------------------------------------------------ |
@@ -375,7 +375,7 @@ The mismatch, pending, and unknown status/code pairs follow [E2B's idempotent cr
 | Invalid or duplicate key, or a keyed request body with a non-JSON content type | `400`                                                        |
 | Same key with changed business input                                           | `409 idempotency_request_mismatch`                           |
 | Original owner still active                                                    | `409 idempotency_in_progress`                                |
-| Outcome cannot be confirmed                                                    | `422 idempotency_outcome_unknown`; no redispatch             |
+| Outcome cannot be confirmed                                                    | `422 idempotency_outcome_unknown`, or `503` when caused by a platform failure. No redispatch. |
 | Reservation storage unavailable                                                | `503 idempotency_storage_unavailable`; no dispatch           |
 
 Records expire 24 hours after first use. Heartbeats and retries preserve this absolute deadline.

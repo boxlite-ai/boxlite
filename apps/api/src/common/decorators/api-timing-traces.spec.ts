@@ -287,7 +287,7 @@ describe('API timing trace relationships', () => {
       desiredState: BoxDesiredState.STARTED,
       inboundEnabled: true,
     }
-    const boxService = {
+    const boxService = Object.assign(Object.create(BoxService.prototype), {
       boxRepository: { findOne: jest.fn().mockResolvedValue(box) },
       boxActivityService: { updateLastActivityAt: jest.fn().mockResolvedValue(undefined) },
       organizationService: { assertOrganizationIsNotSuspended: jest.fn() },
@@ -297,7 +297,7 @@ describe('API timing trace relationships', () => {
       loadOneByIdOrName: (BoxService.prototype as unknown as { loadOneByIdOrName: () => unknown }).loadOneByIdOrName,
       updateLastActivityAt: BoxService.prototype.updateLastActivityAt,
       ensureStartedForProxy: BoxService.prototype.ensureStartedForProxy,
-    }
+    })
     const autoResume = Object.assign(Object.create(BoxAutoResumeService.prototype), {
       boxService,
       boxStateWaiter: {},

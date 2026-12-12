@@ -25,6 +25,9 @@ import {
   BadRequestException,
   NotFoundException,
   ConflictException,
+  HttpException,
+  InternalServerErrorException,
+  NotImplementedException,
   HttpCode,
   HttpStatus,
   Post,
@@ -33,9 +36,9 @@ import {
   Header,
 } from '@nestjs/common'
 import { ApiTags, ApiBearerAuth, ApiExcludeController } from '@nestjs/swagger'
-import { createProxyMiddleware, errorResponsePlugin, fixRequestBody } from 'http-proxy-middleware'
+import { createProxyMiddleware, fixRequestBody } from 'http-proxy-middleware'
 import { Request, Response, NextFunction } from 'express'
-import type { IncomingMessage } from 'node:http'
+import { STATUS_CODES, type IncomingMessage } from 'node:http'
 import { context, propagation, type Context as TelemetryContext } from '@opentelemetry/api'
 import { CombinedAuthGuard } from '../auth/combined-auth.guard'
 import { OrganizationResourceActionGuard } from '../organization/guards/organization-resource-action.guard'
@@ -65,6 +68,9 @@ import { noEffect } from '../common/replay-no-effect'
 import { ReplayParseIntPipe, ReplayValidationPipe } from '../common/replay-validation.pipe'
 import { trackReplayUpstream } from './request-replay-response'
 import { startTimedOperation, TimedOperation, withResponseInstrumentation } from '../common/decorators/otel.decorator'
+import { BoxReadinessError } from '../box/errors/box-readiness.error'
+import { DependencyOutageError, isPostgresOutage, isRedisOutage } from '../exceptions/dependency-outage.exception'
+import { errorCodeForStatus, runnerTransportError } from './runner-response-error'
 
 const RUNNER_ROUTE = Symbol('runnerRoute')
 type RunnerProxyRequest = Request & {
@@ -75,6 +81,7 @@ type RunnerProxyRequest = Request & {
     apiKey: string
     timeout: number
     boxId: string
+    execution: boolean
     context: TelemetryContext
   }
 }
@@ -93,7 +100,7 @@ function isSyncExecRequest(body: unknown): boolean {
 
 function requireSyncExecCapability(runner: Runner, boxId: string): void {
   if (!runner.capabilities?.includes(SYNC_EXEC_CAPABILITY)) {
-    throw new BadRequestException({
+    throw new NotImplementedException({
       message: `Runner for box ${boxId} does not support synchronous exec`,
       code: 'unsupported',
     })
@@ -104,8 +111,76 @@ function requireSyncExecCapability(runner: Runner, boxId: string): void {
 // auto-resume must be enforced before forwarding the request.
 function requireExecReady(box: Box, boxId: string): void {
   if (!box.autoResume && (reportedBoxState(box) !== BoxState.STARTED || box.desiredState !== BoxDesiredState.STARTED)) {
-    throw new ConflictException(`Box ${boxId} is not running and auto-resume is disabled; start it first`)
+    if (box.state === BoxState.ERROR) throw new BoxReadinessError(box, box.id)
+    throw new ConflictException({
+      message: `Box ${boxId} is not running and auto-resume is disabled; start it first`,
+      code: 'invalid_state',
+    })
   }
+}
+
+function requirePost(req: Request, res: Response): void {
+  if (req.method === 'POST') return
+  res.setHeader('Allow', 'POST')
+  throw new HttpException(
+    { message: 'Use POST for this operation', code: 'invalid_argument' },
+    HttpStatus.METHOD_NOT_ALLOWED,
+  )
+}
+
+async function respondToRunnerError(upstream: IncomingMessage, response: Response): Promise<void> {
+  const chunks: Buffer[] = []
+  let size = 0
+  const limit = 64 * 1024
+  try {
+    for await (const chunk of upstream as AsyncIterable<Buffer>) {
+      size += chunk.length
+      if (size <= limit) chunks.push(chunk)
+    }
+  } catch (error) {
+    if (!response.headersSent && !response.destroyed) {
+      const { status, code, message } = runnerTransportError(error)
+      response.status(status).json({ message, code })
+    }
+    return
+  }
+  if (response.headersSent || response.destroyed) return
+  let payload: { message?: unknown; code?: unknown; boxId?: unknown; error?: unknown } = {}
+  if (size <= limit) {
+    try {
+      payload = JSON.parse(Buffer.concat(chunks, size).toString()) ?? {}
+    } catch {
+      // A legacy Runner may send a text error body.
+    }
+  }
+  const detail = payload.error && typeof payload.error === 'object' ? (payload.error as typeof payload) : payload
+  let status = upstream.statusCode ?? 502
+  let code =
+    typeof detail.code === 'string' && /^[a-z][a-z0-9_]*$/.test(detail.code) ? detail.code : errorCodeForStatus(status)
+  if (status === 500 && code === 'upstream_unavailable') status = 503
+  if (status === 400 && code === 'unsupported') status = 501
+  // The proxied call carries the platform's own Runner credential, and the
+  // caller's credential was accepted before it was made: a Runner that refuses
+  // is misconfigured, which the caller cannot fix.
+  const platformCredentialRefused = status === 401
+  if (platformCredentialRefused) {
+    status = 502
+    code = 'upstream_unavailable'
+  }
+  const fallback = STATUS_CODES[status] ?? 'Runner request failed'
+  const message = platformCredentialRefused
+    ? fallback
+    : typeof detail.message === 'string'
+      ? detail.message
+      : typeof payload.error === 'string'
+        ? payload.error
+        : fallback
+  for (const [name, value] of Object.entries(upstream.headers)) {
+    if (value !== undefined && (name.startsWith('x-') || name === 'allow' || name === 'retry-after')) {
+      response.setHeader(name, value)
+    }
+  }
+  response.status(status).json({ message, code, ...(typeof detail.boxId === 'string' ? { boxId: detail.boxId } : {}) })
 }
 
 // SSH configure may wake a box only the way auto-resume would, and only onto
@@ -165,7 +240,6 @@ export class BoxliteProxyController {
   private readonly proxyCloseHandlers = new WeakMap<Request, () => void>()
 
   private readonly runnerProxy = createProxyMiddleware<RunnerProxyRequest, Response>({
-    plugins: [errorResponsePlugin],
     secure: false,
     changeOrigin: true,
     autoRewrite: true,
@@ -177,7 +251,7 @@ export class BoxliteProxyController {
     },
     pathRewrite: (_path, req) => req[RUNNER_ROUTE].path,
     on: {
-      proxyReq: (outgoing, req, res) => {
+      proxyReq: (outgoing, req, res, options) => {
         const target = req[RUNNER_ROUTE].target
         const protocol = target.toLowerCase().startsWith('https:') ? 'https' : 'http'
         const attributes = {
@@ -228,7 +302,18 @@ export class BoxliteProxyController {
         }
         outgoing.once('socket', recordSocket)
         if (outgoing.socket) recordSocket()
-        outgoing.setHeader('Authorization', `Bearer ${req[RUNNER_ROUTE].apiKey}`)
+        outgoing.removeHeader('X-BoxLite-Authorization')
+        if (req[RUNNER_ROUTE].execution) {
+          outgoing.prependOnceListener('response', (upstream: IncomingMessage) => {
+            if ((upstream.statusCode ?? 502) < 400) return
+            // httpxy uses these per-request options after emitting the response event.
+            options.selfHandleResponse = true
+            void respondToRunnerError(upstream, res)
+          })
+        }
+        const apiKey = req[RUNNER_ROUTE].apiKey
+        if (apiKey) outgoing.setHeader('Authorization', `Bearer ${apiKey}`)
+        else outgoing.removeHeader('Authorization')
         propagation.inject(upstream.ctx, {}, { set: (_carrier, key, value) => outgoing.setHeader(key, value) })
         outgoing.once('timeout', () => {
           const error = new Error('upstream request timed out')
@@ -236,6 +321,9 @@ export class BoxliteProxyController {
           timing?.connection.finish('timeout', error)
           timing?.ttfb.finish('timeout', error)
           timing?.upstream.finish('timeout', error)
+          if (!res.headersSent && !res.destroyed) {
+            res.status(504).json({ message: 'Runner request timed out', code: 'timeout' })
+          }
         })
         outgoing.once('error', (error) => {
           res.off('close', onClientClose)
@@ -274,13 +362,15 @@ export class BoxliteProxyController {
           }
         })
       },
-      error: (error: Error & { code?: string }, req) => {
+      error: (error: Error & { code?: string }, req, res) => {
         const timing = this.proxyTimings.get(req)
         this.proxyTimings.delete(req)
-        const status = error.code === 'ETIMEDOUT' ? 'timeout' : 'error'
-        timing?.connection.finish(status, error)
-        timing?.ttfb.finish(status, error)
-        timing?.upstream.finish(status, error)
+        const { status, message, code } = runnerTransportError(error)
+        const outcome = status === 504 ? 'timeout' : 'error'
+        timing?.connection.finish(outcome, error)
+        timing?.ttfb.finish(outcome, error)
+        timing?.upstream.finish(outcome, error)
+        if (res && 'status' in res && !res.headersSent && !res.destroyed) res.status(status).json({ message, code })
       },
     },
   })
@@ -311,28 +401,28 @@ export class BoxliteProxyController {
     @Res() res: Response,
     @Next() next: NextFunction,
   ) {
-    const proxy = () =>
-      this.proxyToRunner(
-        authContext,
-        boxId,
-        (runnerBoxId) => `/v1/boxes/${runnerBoxId}/exec`,
-        req,
-        res,
-        next,
-        GUEST_WORK,
-        {
-          operation: req.method === 'POST' ? 'box.exec' : undefined,
-          admit: req.method === 'POST' ? requireExecReady : undefined,
-          admitRunner: req.method === 'POST' && isSyncExecRequest(req.body) ? requireSyncExecCapability : undefined,
-          proxyTimeoutMs: EXEC_PROXY_TIMEOUT_MS,
-        },
-      )
-    return req.method === 'POST'
-      ? withResponseInstrumentation('box.exec.http', res, proxy, {
-          component: BoxliteProxyController.name,
-          method: 'proxyExec',
-        })
-      : proxy()
+    requirePost(req, res)
+    return withResponseInstrumentation(
+      'box.exec.http',
+      res,
+      () =>
+        this.proxyToRunner(
+          authContext,
+          boxId,
+          (runnerBoxId) => `/v1/boxes/${runnerBoxId}/exec`,
+          req,
+          res,
+          next,
+          GUEST_WORK,
+          {
+            operation: 'box.exec',
+            admit: requireExecReady,
+            admitRunner: isSyncExecRequest(req.body) ? requireSyncExecCapability : undefined,
+            proxyTimeoutMs: EXEC_PROXY_TIMEOUT_MS,
+          },
+        ),
+      { component: BoxliteProxyController.name, method: 'proxyExec' },
+    )
   }
 
   @All(':boxId/executions/:execId/signal')
@@ -353,6 +443,7 @@ export class BoxliteProxyController {
     @Res() res: Response,
     @Next() next: NextFunction,
   ) {
+    requirePost(req, res)
     return this.proxyToRunner(
       authContext,
       boxId,
@@ -374,6 +465,7 @@ export class BoxliteProxyController {
     @Res() res: Response,
     @Next() next: NextFunction,
   ) {
+    requirePost(req, res)
     return this.proxyToRunner(
       authContext,
       boxId,
@@ -731,8 +823,11 @@ export class BoxliteProxyController {
         throw new InsufficientBalanceError()
       }
     } catch (error) {
-      setupError = error
-      throw error
+      setupError =
+        !(error instanceof HttpException) && (isPostgresOutage(error) || isRedisOutage(error, 'unknown'))
+          ? new DependencyOutageError('database_error', 'Box or Runner lookup is temporarily unavailable')
+          : error
+      throw setupError
     } finally {
       const closedEarly = res.destroyed && !res.writableFinished
       setup.finish(setupError === undefined && !closedEarly ? 'success' : 'error', setupError)
@@ -772,13 +867,16 @@ export class BoxliteProxyController {
       return this.boxService.findOneByIdOrName(boxId, authContext.organizationId)
     })()
     if (!box) {
-      throw new NotFoundException(`Box ${boxId} not found`)
+      throw new NotFoundException({ message: `Box ${boxId} not found`, code: 'not_found' })
     }
     // Before resume or dispatch: the refusal is no effect, so a keyed request
     // can retry once the Box is admitted.
     if (!isBoxCommerciallyAdmitted(box)) {
       throw noEffect(new ConflictException(`Box ${boxId} has not completed commercial admission`))
     }
+
+    const path = targetPathForRunnerBox(box.id)
+    const execution = /^\/v1\/boxes\/[^/]+\/(?:exec|executions)(?:\/|$)/.test(path)
 
     req[AUDIT_TARGET_ID] = box.id
     if (policy.guestWork) billingAdmission.assertAllowed(box.organizationId)
@@ -830,6 +928,7 @@ export class BoxliteProxyController {
     // Only this local admission check proves that neither auto-resume nor
     // runner dispatch has begun. An error after ensureReady may follow a start.
     try {
+      if (execution && policy.autoResume && box.state === BoxState.ERROR) throw new BoxReadinessError(box, box.id)
       opts?.admit?.(box, boxId)
     } catch (error) {
       if (error instanceof Error) throw noEffect(error)
@@ -854,27 +953,30 @@ export class BoxliteProxyController {
     // waiting on a lookup that may never answer. Its rejection is consumed up
     // front so one landing after that first throw cannot surface as unhandled;
     // when the resume succeeds, the lookup's own failure is still surfaced here.
-    const runnerLookup = this.runnerService.findOne(box.runnerId)
+    const runnerLookup = box.runnerId ? this.runnerService.findOne(box.runnerId) : Promise.resolve(null)
     void runnerLookup.catch(() => undefined)
     await resume
     const runner = await runnerLookup
     if (!runner) {
-      throw new NotFoundException(`Runner for box ${boxId} not found`)
+      throw new InternalServerErrorException({ message: `Runner for box ${boxId} not found`, code: 'internal' })
     }
-
-    opts?.admitRunner?.(runner, boxId)
 
     const targetUrl = runner.apiUrl || runner.proxyUrl
     if (!targetUrl) {
-      throw new NotFoundException(`Runner endpoint for box ${boxId} not found`)
+      throw new InternalServerErrorException({
+        message: `Runner endpoint for box ${boxId} not found`,
+        code: 'internal',
+      })
     }
+    opts?.admitRunner?.(runner, boxId)
 
     const request = Object.assign(req, {
       [RUNNER_ROUTE]: {
         target: targetUrl,
         // Transfers never share capacity with exec and termination requests.
         agent: opts?.transfer ? this.proxyAgents.forTransfer(targetUrl) : this.proxyAgents.forTarget(targetUrl),
-        path: targetPathForRunnerBox(box.id),
+        path,
+        execution,
         apiKey: runner.apiKey,
         timeout: opts?.proxyTimeoutMs ?? 5 * 60 * 1000,
         boxId: box.id,

@@ -8,6 +8,8 @@ import { Box } from '../entities/box.entity'
 import { Checkpoint } from '../entities/checkpoint.entity'
 import { BoxCheckpointState } from '../entities/box-checkpoint-state.entity'
 import { Job } from '../entities/job.entity'
+import { CheckpointOperation } from '../entities/checkpoint-operation.entity'
+import { BoxState } from '../enums/box-state.enum'
 import { JobStatus, JobType, ResourceType } from '../dto/job.dto'
 
 const jobId = '00000000-0000-4000-8000-000000000001'
@@ -164,4 +166,40 @@ describe('CheckpointJobReceiver box snapshot invalidation', () => {
 
     expect(cache.invalidateAndWait).not.toHaveBeenCalled()
   })
+})
+
+it('replaces an old failure code when the current checkpoint import fails', async () => {
+  const { manager, service } = makeHarness()
+  const box = Object.assign(makeSource(BoxState.RESTORING), { failureCode: 'invalid_argument' })
+  const job = new Job({
+    type: JobType.IMPORT_CHECKPOINT,
+    runnerId: box.runnerId!,
+    resourceType: ResourceType.BOX,
+    resourceId: box.id,
+    status: JobStatus.FAILED,
+  })
+  job.id = jobId
+  job.errorMessage = 'Unclassified import failure'
+  const operation = {
+    id: 'op-1',
+    checkpointId: 'cp-1',
+    boxId: box.id,
+    organizationId: box.organizationId,
+    runnerId: box.runnerId,
+    sequence: 1,
+    state: 'pending',
+  }
+  manager.findOneBy.mockImplementation((entity: unknown) => (entity === Job ? job : operation))
+  manager.findOne.mockImplementation((entity: unknown) => {
+    if (entity === Box) return box
+    if (entity === Checkpoint) return { id: 'cp-1', state: 'ready' }
+    if (entity === BoxCheckpointState) return { boxId: box.id, activeJobId: job.id, sequence: 1 }
+    if (entity === CheckpointOperation) return operation
+    return null
+  })
+
+  await service.handleJobCompletion(job)
+
+  const query = manager.createQueryBuilder.mock.results[0].value
+  expect(query.set).toHaveBeenCalledWith(expect.objectContaining({ state: BoxState.ERROR, failureCode: null }))
 })

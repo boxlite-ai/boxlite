@@ -8,14 +8,13 @@ This file keeps the error-type contract honest end-to-end:
 """
 from __future__ import annotations
 
-import json
 import urllib.error
 import urllib.request
 
-import boxlite
 import pytest
-
 from e2e_auth import auth_context
+
+import boxlite
 
 
 @pytest.mark.asyncio

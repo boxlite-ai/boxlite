@@ -204,13 +204,17 @@ The source-run API reads the repository's `openapi/` through `BOXLITE_OPENAPI_DI
 
 Host API, Runner and proxy listeners bind to loopback through `BOXLITE_LISTEN_HOST=127.0.0.1`. Other deployments retain their existing all-interface default when this variable is unset. Credentials and encryption keys are generated once in `target/e2e/credentials.json` (mode 0600); preserve this file with the stack's data. Initial `POSTGRES_PASSWORD` and `RUSTFS_PASSWORD` overrides are persisted and later environment changes do not rotate existing credentials. Generated Compose `.env` files contain no passwords.
 
-`setup`, `up` and `test:e2e` reuse an unchanged healthy stack. The launcher hashes tracked and non-ignored untracked working-tree inputs, including submodule sources, and the launch environment/interpreter. Test directories and Markdown documentation are excluded; changing pytest cases, `FILTER` or `E2E_ARGS` therefore does not reinstall dependencies or restart services. Product or configuration changes conservatively rebuild components and restart all host services. Dependency manifests have a separate fingerprint, so source-only changes skip dependency installation when the Python environment and package directories still exist.
+`setup`, `up` and `test:e2e` reuse an unchanged healthy stack. The launcher hashes tracked and non-ignored untracked working-tree inputs, including submodule sources, and the launch environment/interpreter. Test directories (`tests`, `__tests__`, `cases`, `apps/e2e/lib`) and Markdown documentation are excluded; changing pytest cases, their helpers in `lib/`, `FILTER` or `E2E_ARGS` therefore does not reinstall dependencies or restart services. Product or configuration changes conservatively rebuild components and restart all host services. Dependency manifests have a separate fingerprint, so source-only changes skip dependency installation when the Python environment and package directories still exist.
 
 Reuse also requires the expected build artifacts, matching host PID/start-time records, responsive dependency and HTTP health checks, and a ready registered Runner. Missing records, artifacts or unhealthy services trigger preparation. Successful startup and fixture setup publish the reuse record; a failed preparation invalidates it. Delete `target/e2e/stack-inputs.json` to force preparation, or also delete `dependencies-inputs.json` to force dependency sync after manually altering installed packages. This cache assumes installed packages and generated artifacts have not been manually replaced; it does not fingerprint toolchain installations or external data.
 
 The Runner build fingerprints `target/debug/libboxlite.a` and forces Go recompilation when its content changes, because Go's cache does not track external CGO archives. A failed build never advances that fingerprint.
 
 This invalidation follows [Go's documented external C-library cache limitation](https://pkg.go.dev/cmd/go#hdr-Build_and_test_caching). Compose isolation follows its [project-name boundary](https://docs.docker.com/compose/how-tos/project-name/); a separate user-wide owner reservation is still needed because project names do not isolate host ports.
+
+A fault case puts host services into a fault configuration for the duration of one case. `python3 apps/e2e/local.py restart --service api --set NAME=VALUE` restarts the named services with that environment change and records it in `target/e2e/fault.json`; restarting the same services without `--set` returns them to their launch configuration. The suite passes the descriptor of the launcher's lock in `BOXLITE_E2E_LOCK_FD`, so a restart requested from inside a running suite shares that lock instead of failing on it. When the next `make test:e2e` finds the record, an interrupted case left services faulted: it restarts them with the launch configuration and does not rebuild.
+
+A fault that edits rows the API also caches must clear that copy. A `runner` row sits in a process-local cache for a few seconds, so the fault waits for it to expire. Changing an `organization` row restarts the API through the launcher, because it keeps one in the process for a minute.
 
 Startup failure or interruption stops newly started host services and box processes, preserves pre-existing guest process identities, removes newly created dependency containers, and preserves existing dependency containers, volumes and logs. Build failures occur before stopping existing services. A restart intentionally replaces the old host processes; failed replacements are stopped rather than left half-running. Failed startup retains ownership so recovery or teardown uses the same checkout/state.
 
@@ -736,6 +740,7 @@ apps/e2e/
 ├── lib/
 │   ├── catalog_boxes.py     # Boxes against the catalog: pull budget, report window
 │   ├── e2e_auth.py          # Auth context: API-key / OIDC, env vars / profile
+│   ├── faults.py            # Fault injection for the managed stack: dependencies, SQL, Runner stubs, service configuration
 │   ├── images.py            # Curated ref derived from apps/box-images/VERSION
 │   └── path_verification.py # Helpers that prove SDK→API→Runner was the route
 ├── sdks/

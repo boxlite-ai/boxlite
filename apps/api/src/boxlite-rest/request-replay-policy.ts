@@ -40,7 +40,7 @@ export function validateReplayKey(req: Pick<Request, 'headers' | 'rawHeaders'>):
   const key = req.headers['idempotency-key']
   if (key === undefined && count === 0) return undefined
   if (count > 1 || typeof key !== 'string' || !isUUID(key))
-    throw new BadRequestException('Idempotency-Key must be a single UUID')
+    throw new BadRequestException({ message: 'Idempotency-Key must be a single UUID', code: 'invalid_argument' })
   return key
 }
 
@@ -50,7 +50,10 @@ export function assertReplaySupported(method: string, path: string, headers: Inc
     headers['idempotency-key'] !== undefined &&
     replayPolicy(method, path, /\/attach(?:\?|$)/.test(path)) === 'excluded'
   ) {
-    throw new BadRequestException('Idempotency-Key is not supported for this operation')
+    throw new BadRequestException({
+      message: 'Idempotency-Key is not supported for this operation',
+      code: 'invalid_argument',
+    })
   }
 }
 

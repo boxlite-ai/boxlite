@@ -137,12 +137,14 @@ describe('ImageAdmissionService', () => {
       await expect(service.assert(organization, 'quay.io/acme/app:v1')).resolves.toBeUndefined()
     })
 
-    it('refuses a new image once the organization holds its limit', async () => {
+    it('[R137] refuses a new image once the organization holds its limit', async () => {
       images.count.mockResolvedValue(20)
 
       const error = await service.assert(organization, 'quay.io/acme/app:v1').catch((e) => e)
 
       expect(error).toBeInstanceOf(ImageCountLimitReachedError)
+      expect(error.getStatus()).toBe(429)
+      expect(error.getResponse().code).toBe('resource_exhausted')
       expect(error.getResponse().message).toContain('limit of 20 images')
     })
 

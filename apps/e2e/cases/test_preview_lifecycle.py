@@ -1,11 +1,12 @@
 """POL-1221: authorization precedes wake; declarations survive stop/start."""
 import asyncio
+import json
 
-import boxlite
 import pytest
-
 from network_fixtures import PORT, eventually_status, prepare, ready, service_box, state
 from preview import Wire, access, require
+
+import boxlite
 
 
 @pytest.mark.parametrize("transport", ["http", "ws", "connect"])
@@ -32,9 +33,10 @@ async def test_preview_private_authorizes_before_waking(rt, image, transport, au
         while True:
             reply = await access(tunnel.uri(), transport, headers)
             if not auto_resume:
-                assert reply.status == 503
+                # The proxy keeps the API's refusal instead of rewriting it into a 503.
+                assert reply.status == 409, reply.body[:200]
                 if transport == "http":
-                    assert b"BOX_STOPPED" in reply.body
+                    assert json.loads(reply.body)["code"] == "invalid_state", reply.body[:200]
                 assert (await box.info()).state.status == "stopped"
                 await box.start()
                 break

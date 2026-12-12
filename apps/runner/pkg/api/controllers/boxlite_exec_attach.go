@@ -8,14 +8,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"os"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
+	sdkboxlite "github.com/boxlite-ai/boxlite/sdks/go"
 	"github.com/boxlite-ai/runner/pkg/boxlite"
 	"github.com/boxlite-ai/runner/pkg/common"
 	"github.com/gin-gonic/gin"
@@ -141,9 +144,9 @@ type attachExec interface {
 	Signal(sig int) error
 	CloseStdin() error
 
-	// MarkConnected attempts to claim the single-attach slot; returns
-	// false if another client is already attached.
-	MarkConnected() bool
+	// MarkConnected claims the slot or returns the occupant's state at refusal.
+	MarkConnected() (bool, boxlite.AttachState)
+	MarkAttachTransportLost()
 	// MarkDisconnected releases the slot and stamps LastDisconnectAt
 	// for Phase 4 reaping.
 	MarkDisconnected()
@@ -203,6 +206,13 @@ var attachUpgrader = websocket.Upgrader{
 //	@Failure	409	{object}	map[string]string	"already attached"
 //	@Router		/v1/boxes/{boxId}/executions/{execId}/attach [get]
 func BoxliteExecAttach(ctx *gin.Context) {
+	// Recovery renders a panic after this handler unwinds.
+	defer func() {
+		if !ctx.Writer.Written() {
+			ctx.Header("X-BoxLite-Error-Code", "internal")
+		}
+	}()
+
 	boxId := ctx.Param("boxId")
 	execId := ctx.Param("execId")
 
@@ -213,7 +223,16 @@ func BoxliteExecAttach(ctx *gin.Context) {
 		resolveSpan.RecordError(err)
 		resolveSpan.SetStatus(codes.Error, "failed to resolve attach execution")
 		resolveSpan.End()
-		ctx.JSON(classifyExecError(err), gin.H{"error": err.Error()})
+		class := classifyExecError(err)
+		switch {
+		case errors.Is(err, errAssignedBoxMissing):
+			class = internalCopyErrorClass
+		case errors.Is(err, boxlite.ErrExecClosed):
+			class = copyErrorClasses[sdkboxlite.ErrNotFound]
+		case sdkboxlite.IsAlreadyExists(err):
+			class = copyErrorClasses[sdkboxlite.ErrInvalidState]
+		}
+		respondAttachError(ctx, err, class)
 		return
 	}
 	resolveSpan.SetStatus(codes.Ok, "")
@@ -221,23 +240,33 @@ func BoxliteExecAttach(ctx *gin.Context) {
 
 	_, acceptSpan := otel.Tracer("runner").Start(ctx.Request.Context(), "box.exec.ws_accept")
 	acceptSpan.SetAttributes(attribute.String("box_id", boxId), attribute.String("execution_id", execId))
-	if !target.MarkConnected() {
-		acceptSpan.SetStatus(codes.Error, "execution already attached")
+	if connected, state := target.MarkConnected(); !connected {
+		acceptSpan.SetStatus(codes.Error, "execution attach slot unavailable")
 		acceptSpan.End()
-		logAttachRefused(boxId, execId, target)
-		// Refuse BEFORE upgrade so the client gets a real HTTP 409.
-		ctx.JSON(http.StatusConflict, gin.H{
-			"error": fmt.Sprintf("execution %s already attached", execId),
-		})
+		logAttachRefused(boxId, execId, target, state)
+		if state.TransportLost {
+			respondAttachError(ctx, fmt.Errorf("execution %s is releasing a disconnected attach", execId), execUpstreamUnavailable)
+			return
+		}
+		respondAttachError(ctx, fmt.Errorf("execution %s already attached", execId), copyErrorClasses[sdkboxlite.ErrInvalidState])
 		return
 	}
 
-	conn, err := attachUpgrader.Upgrade(ctx.Writer, ctx.Request, nil)
+	upgrader := attachUpgrader
+	upgrader.Error = func(_ http.ResponseWriter, _ *http.Request, status int, err error) {
+		class := internalCopyErrorClass
+		if status < http.StatusInternalServerError {
+			class = copyErrorClasses[sdkboxlite.ErrInvalidArgument]
+		}
+		class.status = status
+		respondAttachError(ctx, err, class)
+	}
+	conn, err := upgrader.Upgrade(ctx.Writer, ctx.Request, nil)
 	if err != nil {
 		acceptSpan.RecordError(err)
 		acceptSpan.SetStatus(codes.Error, "WebSocket upgrade failed")
 		acceptSpan.End()
-		// Upgrade already wrote an error response on its own.
+		// The upgrader invokes its error responder before the handshake commits.
 		common.ExecAttachSessions.WithLabelValues(string(attachEndUpgradeFailed)).Inc()
 		slog.Warn("boxlite exec attach upgrade failed",
 			"boxId", boxId, "execId", execId,
@@ -249,6 +278,11 @@ func BoxliteExecAttach(ctx *gin.Context) {
 	acceptSpan.End()
 
 	runAttachLoop(ctx.Request.Context(), conn, target, boxId, execId)
+}
+
+func respondAttachError(ctx *gin.Context, err error, class copyErrorClass) {
+	ctx.Header("X-BoxLite-Error-Code", class.code)
+	writeExecError(ctx, err, class)
 }
 
 // attachEndReason is how an attach session ended. It is the `reason` label
@@ -282,8 +316,7 @@ const (
 	attachEndServerShutdown attachEndReason = "server_shutdown"
 )
 
-// attachRefusalReason is why a /attach request got a 409: the `reason`
-// label of exec_attach_refusals_total.
+// attachRefusalReason labels the exec_attach_refusals_total counter.
 type attachRefusalReason string
 
 const (
@@ -291,7 +324,8 @@ const (
 	attachRefusalSlotOccupied attachRefusalReason = "slot_occupied"
 	// attachRefusalReaping: the reaper has claimed the exec, so nobody may
 	// attach again even if the slot is free.
-	attachRefusalReaping attachRefusalReason = "reaping"
+	attachRefusalReaping       attachRefusalReason = "reaping"
+	attachRefusalTransportLost attachRefusalReason = "transport_lost"
 )
 
 // attachWriteError marks a failure that came out of a write to the client,
@@ -385,15 +419,14 @@ func execFinished(exec attachExec) bool {
 	}
 }
 
-// logAttachRefused records a 409. The occupant's connection age is what
-// tells a client that reconnected before its old session was torn down
-// (the slot holder is young, a few seconds) from a client that vanished
-// without the server noticing (the slot holder is old, tens of seconds).
-// Nothing from the request is logged — no headers, no query string.
-func logAttachRefused(boxId, execId string, exec attachExec) {
-	state := exec.AttachState()
+// logAttachRefused records the state at the failed slot claim, including the
+// connection age for diagnosis. It does not log request headers or query data.
+func logAttachRefused(boxId, execId string, exec attachExec, state boxlite.AttachState) {
 	reason := attachRefusalSlotOccupied
-	if state.Reaping {
+	switch {
+	case state.TransportLost:
+		reason = attachRefusalTransportLost
+	case state.Reaping:
 		reason = attachRefusalReaping
 	}
 	common.ExecAttachRefusals.WithLabelValues(string(reason)).Inc()
@@ -743,6 +776,10 @@ func readClientFrames(ctx context.Context, conn *websocket.Conn, exec attachExec
 			if ctx.Err() != nil {
 				return
 			}
+			if websocket.IsCloseError(err, websocket.CloseAbnormalClosure) ||
+				errors.Is(err, io.EOF) || errors.Is(err, syscall.ECONNRESET) || classifyAttachEnd(err) == attachEndPongTimeout {
+				exec.MarkAttachTransportLost()
+			}
 			fail(fmt.Errorf("read client frame: %w", err))
 			return
 		}
@@ -926,6 +963,9 @@ func (m managedExecAttach) IsTTY() bool                         { return m.me.TT
 func (m managedExecAttach) Resize(rows, cols int) error         { return m.me.AttachResize(rows, cols) }
 func (m managedExecAttach) Signal(sig int) error                { return m.me.AttachSignal(sig) }
 func (m managedExecAttach) CloseStdin() error                   { return m.me.AttachCloseStdin() }
-func (m managedExecAttach) MarkConnected() bool                 { return m.me.MarkConnected() }
-func (m managedExecAttach) MarkDisconnected()                   { m.me.MarkDisconnected() }
-func (m managedExecAttach) AttachState() boxlite.AttachState    { return m.me.AttachState() }
+func (m managedExecAttach) MarkConnected() (bool, boxlite.AttachState) {
+	return m.me.MarkConnected()
+}
+func (m managedExecAttach) MarkAttachTransportLost()         { m.me.MarkAttachTransportLost() }
+func (m managedExecAttach) MarkDisconnected()                { m.me.MarkDisconnected() }
+func (m managedExecAttach) AttachState() boxlite.AttachState { return m.me.AttachState() }

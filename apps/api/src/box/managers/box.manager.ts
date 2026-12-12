@@ -9,6 +9,7 @@ import { Cron, CronExpression } from '@nestjs/schedule'
 import { randomUUID } from 'crypto'
 
 import { BoxConflictError } from '../errors/box-conflict.error'
+import { RunnerApiError } from '../errors/runner-api-error'
 import { JobConflictError } from '../errors/job-conflict.error'
 import { BoxState } from '../enums/box-state.enum'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
@@ -43,7 +44,7 @@ import { LogExecution } from '../../common/decorators/log-execution.decorator'
 import { BoxRepository } from '../repositories/box.repository'
 import { getStateChangeLockKey } from '../utils/lock-key.util'
 import { OnAsyncEvent } from '../../common/decorators/on-async-event.decorator'
-import { sanitizeBoxError } from '../utils/sanitize-error.util'
+import { failureCodeOf, sanitizeBoxError } from '../utils/sanitize-error.util'
 import { recordBoxRequested } from '../utils/box-business-event.util'
 import { Context } from '../../common/context/context'
 import { PlatformReason } from '../../common/context/platform-reason.enum'
@@ -369,8 +370,7 @@ export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown
       let { box, checkpointState } = committed ?? (await this.boxRepository.findWithCheckpointState(boxId))
       const fenceCommittedCreate = committed?.createJobFence === true && committed.box.state === BoxState.UNKNOWN
       const fenceCommittedDestroy =
-        committed?.destroyJobFence === true &&
-        ![BoxState.ARCHIVED, BoxState.DESTROYED].includes(committed.box.state)
+        committed?.destroyJobFence === true && ![BoxState.ARCHIVED, BoxState.DESTROYED].includes(committed.box.state)
       let snapshotUnvalidated = committed !== undefined && !fenceCommittedCreate && !fenceCommittedDestroy
 
       // Checkpoint import commits its configuration before ordinary lifecycle
@@ -433,9 +433,7 @@ export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown
             // the same pattern the v0 create fallback uses. Other conflicts,
             // and non-fenced syncs, keep the break.
             if (fenceCommittedCreate || fenceCommittedDestroy) {
-              this.logger.warn(
-                `Box ${boxId} lost a job-fenced race during sync, retrying with the live row`,
-              )
+              this.logger.warn(`Box ${boxId} lost a job-fenced race during sync, retrying with the live row`)
               const live = await this.boxRepository.findWithCheckpointState(boxId)
               if (live.checkpointState?.activeJobId) return
               box = live.box
@@ -450,7 +448,7 @@ export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown
             break
           }
 
-          const { recoverable, errorReason, runnerReported } = sanitizeBoxError(error)
+          const { recoverable, errorReason, code, runnerReported } = sanitizeBoxError(error)
           this.logger.error(
             {
               event: 'box.sync.failed',
@@ -461,11 +459,13 @@ export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown
             'Error processing desired state',
           )
 
+          const reason = await this.imagePullFailureService.reasonFor(box, errorReason)
+
           const updateData: Partial<Box> = {
             state: BoxState.ERROR,
             // A runner that pulls while it answers the call, rather than in a
             // job, reports a failed pull here.
-            errorReason: await this.imagePullFailureService.reasonFor(box, errorReason),
+            errorReason: reason,
             // A failure the runner reported keeps the runner's own claim about
             // recoverability. A failure this control plane hit while
             // reconciling — the transport or store error answering the runner —
@@ -475,6 +475,10 @@ export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown
             // path identifies it by `runnerReported` false, not by
             // `recoverable`.
             recoverable: runnerReported ? recoverable : false,
+            failureCode:
+              failureCodeOf({ code, recoverable }, Boolean(reason) && reason !== errorReason) ??
+              (error instanceof RunnerApiError ? error.failureCode : null) ??
+              null,
             runnerReported,
           }
 

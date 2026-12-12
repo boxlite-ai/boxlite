@@ -7,9 +7,10 @@ controller surfaces.
 """
 from __future__ import annotations
 
-import boxlite
 import pytest
 from network_fixtures import eventually_status, prepare, ready, service_box
+
+import boxlite
 
 
 @pytest.mark.smoke
@@ -54,8 +55,9 @@ async def test_box_options_env_propagates_through_rest(rt, image):
         # Don't trust serialization round-trip — just exec and check
         # the env var is visible inside the VM. This proves
         # client → API → runner → guest env wiring.
-        from conftest import drain
         import asyncio
+
+        from conftest import drain
         ex = await box.exec("sh", ["-c", "echo $BOXLITE_E2E_MARKER"], None)
         out, _ = await drain(ex)
         await asyncio.wait_for(ex.wait(), timeout=30)

@@ -7,8 +7,9 @@ and the local runtime surfaces.
 """
 from __future__ import annotations
 
-import boxlite
 import pytest
+
+import boxlite
 
 
 @pytest.mark.asyncio

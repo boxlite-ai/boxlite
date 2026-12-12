@@ -14,12 +14,11 @@ import json
 import urllib.error
 import urllib.request
 
-import boxlite
 import pytest
-
 from conftest import drain
 from e2e_auth import auth_context
 
+import boxlite
 
 # ─── 1. Two execs on same box, concurrently ────────────────────────────────
 

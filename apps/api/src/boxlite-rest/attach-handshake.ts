@@ -6,6 +6,8 @@
 import { Logger } from '@nestjs/common'
 import type { ClientRequest } from 'node:http'
 import type { Socket } from 'node:net'
+import { STATUS_CODES } from 'node:http'
+import { runnerTransportError } from './runner-response-error'
 
 // `ensureReady` can wait for the state lock, for STOPPED, for the lock again and for
 // STARTED, `AUTO_RESUME_TIMEOUT_SECONDS` each, before the runner answers the upgrade.
@@ -13,14 +15,27 @@ export const ATTACH_HANDSHAKE_TIMEOUT_MS = 120_000
 
 const logger = new Logger('AttachHandshake')
 
-/** Answers an upgrade request that will not be upgraded, then closes the socket. */
-export function respondAndClose(socket: Socket, status: number, reason: string): void {
-  try {
-    socket.write(`HTTP/1.1 ${status} ${reason}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`)
-  } catch {
-    // Socket may already be torn down — ignore.
-  }
-  socket.destroy()
+export type AttachError = { message: string; code: string; boxId?: string; recoverable?: boolean }
+
+/** Send the HTTP refusal before closing the raw socket. */
+export function respondAndClose(
+  socket: Socket,
+  status: number,
+  error: AttachError & Record<string, unknown>,
+  retryAfter?: number,
+): void {
+  if (socket.destroyed || socket.writableEnded) return
+  const body = JSON.stringify(error)
+  const headers = [
+    `HTTP/1.1 ${status} ${STATUS_CODES[status]}`,
+    `X-BoxLite-Error-Code: ${error.code}`,
+    'Content-Type: application/json',
+    `Content-Length: ${Buffer.byteLength(body)}`,
+    'Connection: close',
+  ]
+  if (retryAfter !== undefined) headers.push(`Retry-After: ${retryAfter}`)
+  socket.once('error', onSocketError)
+  socket.end(headers.join('\r\n') + '\r\n\r\n' + body, () => socket.destroy())
 }
 
 // A socket `error` always follows `destroy(error)`, which already marked the socket
@@ -56,7 +71,7 @@ export class AttachHandshake {
     this.proxyReq = proxyReq
     proxyReq.once('upgrade', this.release)
     proxyReq.once('response', this.release)
-    proxyReq.once('error', this.release)
+    proxyReq.once('error', this.onRunnerError)
     proxyReq.once('close', this.release)
   }
 
@@ -66,16 +81,21 @@ export class AttachHandshake {
     this.socket.removeListener('close', this.release)
     this.proxyReq?.removeListener('upgrade', this.release)
     this.proxyReq?.removeListener('response', this.release)
-    this.proxyReq?.removeListener('error', this.release)
+    this.proxyReq?.removeListener('error', this.onRunnerError)
     this.proxyReq?.removeListener('close', this.release)
   }
 
-  private expire(): void {
+  private readonly onRunnerError = (error: Error): void => {
     this.release()
+    const { status, code, message } = runnerTransportError(error)
+    respondAndClose(this.socket, status, { code, message })
+  }
+
+  private expire(): void {
+    const error = Object.assign(new Error('attach handshake timed out'), { code: 'ETIMEDOUT' })
     logger.warn(`Attach handshake exceeded ${ATTACH_HANDSHAKE_TIMEOUT_MS / 1000} s`)
-    // With an error so the audit session completes its record, and before the client
-    // closes: that close also makes the audit session destroy this request.
-    this.proxyReq?.destroy(new Error('attach handshake timed out'))
-    respondAndClose(this.socket, 504, 'Gateway Timeout')
+    this.release()
+    this.proxyReq?.destroy(error)
+    respondAndClose(this.socket, 504, { message: 'Gateway Timeout', code: 'timeout' })
   }
 }

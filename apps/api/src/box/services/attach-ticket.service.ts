@@ -7,6 +7,7 @@ import { Injectable } from '@nestjs/common'
 import { InjectRedis } from '@nestjs-modules/ioredis'
 import { Redis } from 'ioredis'
 import { createHash, randomBytes } from 'crypto'
+import { DependencyOutageError, isRedisOutage } from '../../exceptions/dependency-outage.exception'
 
 export const ATTACH_TICKET_TTL_SECONDS = 30
 
@@ -40,7 +41,12 @@ export class AttachTicketService {
 
   /** The grant for `ticket`, at most once; null when unknown, expired or spent. */
   async consume(ticket: string): Promise<AttachTicketGrant | null> {
-    const stored = await this.redis.getdel(this.key(ticket))
+    const stored = await this.redis.getdel(this.key(ticket)).catch((error: unknown) => {
+      if (isRedisOutage(error)) {
+        throw new DependencyOutageError('upstream_unavailable', 'Attach ticket store is temporarily unavailable')
+      }
+      throw error
+    })
     return stored ? (JSON.parse(stored) as AttachTicketGrant) : null
   }
 

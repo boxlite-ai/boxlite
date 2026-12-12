@@ -186,7 +186,7 @@ describe('RunnerAdapterV2 createBox', () => {
 
     const response = await waiter.waitForStarted('box-1', 'org-1', 1).catch((error) => error)
     const body = response.getResponse()
-    expect(body).toMatchObject({ boxId: 'box-1', code: 'BOX_STATE_TRANSITION_FAILED' })
+    expect(body).toMatchObject({ boxId: 'box-1', code: 'internal' })
     for (const detail of [
       'runnerRecordFound=true',
       'runnerState=ready',

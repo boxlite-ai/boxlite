@@ -15,15 +15,13 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import os
-import stat
 import tempfile
 from pathlib import Path
 
-import boxlite
 import pytest
-
 from conftest import drain
+
+import boxlite
 
 
 @pytest.mark.asyncio

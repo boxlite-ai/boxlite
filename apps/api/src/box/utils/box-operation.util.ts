@@ -7,7 +7,6 @@ import { HttpException } from '@nestjs/common'
 import { v4 } from 'uuid'
 import { Context } from '../../common/context/context'
 import { BusinessEventName, BusinessEventOperation, recordBusinessEvent } from '../../common/utils/business-event.util'
-import { BoxReadinessError } from '../errors/box-readiness.error'
 
 type Completion = { boxId?: string } & (
   | { outcome: 'success'; confirmedAt?: number }
@@ -59,12 +58,6 @@ export function beginBoxOperation(options: {
 }
 
 function failureResult(error: unknown): 'service_error' | 'timeout' | 'user_error' {
-  if (
-    error instanceof BoxReadinessError ||
-    (error instanceof HttpException && error.cause instanceof BoxReadinessError)
-  ) {
-    return 'service_error'
-  }
   const status = error instanceof HttpException ? error.getStatus() : 500
   if (status === 408 || status === 504) return 'timeout'
   return status >= 400 && status < 500 ? 'user_error' : 'service_error'

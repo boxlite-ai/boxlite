@@ -4,11 +4,13 @@
  */
 
 import { EventEmitter } from 'events'
-import { HttpStatus, RequestTimeoutException } from '@nestjs/common'
+import { setImmediate as nextTurn } from 'node:timers/promises'
+import { HttpStatus, NotFoundException, RequestTimeoutException } from '@nestjs/common'
 import { BoxProgressPhase } from '../enums/box-progress-phase.enum'
 import { BoxState } from '../enums/box-state.enum'
 import { BoxPreparingImageTimeoutError } from '../errors/box-preparing-image-timeout.error'
 import { BoxReadinessError } from '../errors/box-readiness.error'
+import { BoxService } from './box.service'
 import { BoxStateWaiterService } from './box-state-waiter.service'
 import { BOX_EVENT_CHANNEL } from '../../common/constants/constants'
 import { NotificationService } from '../../notification/services/notification.service'
@@ -16,14 +18,20 @@ import { BoxDesiredState } from '../enums/box-desired-state.enum'
 
 function makeWaiter(initialState = BoxState.STARTING, toBoxDto?: (box: any) => Promise<any>) {
   const subscriber = new EventEmitter() as any
+  subscriber.status = 'ready'
   subscriber.subscribe = jest.fn().mockResolvedValue(1)
   subscriber.quit = jest.fn().mockResolvedValue(undefined)
   const redis = { duplicate: jest.fn(() => subscriber) } as any
   const boxService = {
     findOneByIdOrName: jest.fn().mockResolvedValue({ id: 'box-1', state: initialState }),
     toBoxDto: jest.fn(toBoxDto ?? (async (box: any) => box)),
+    // The real refusal for a failed Box; the job of a failed deletion reads FAILED.
+    readinessError: (box: any, message?: string) =>
+      Object.assign(Object.create(BoxService.prototype), {
+        jobRepository: { findOne: async () => ({ status: 'FAILED' }) },
+      }).readinessError(box, message),
   } as any
-  return { waiter: new BoxStateWaiterService(boxService, redis), subscriber, boxService }
+  return { waiter: new BoxStateWaiterService(boxService, redis), subscriber, boxService, redis }
 }
 
 describe('BoxStateWaiterService', () => {
@@ -87,7 +95,7 @@ describe('BoxStateWaiterService', () => {
 
     const error = await pending
     expect(error).toBeInstanceOf(BoxReadinessError)
-    expect(error.getResponse()).toMatchObject({ code: 'BOX_STATE_TRANSITION_FAILED' })
+    expect(error.getResponse()).toMatchObject({ code: 'internal' })
     jest.useRealTimers()
   })
 
@@ -116,10 +124,14 @@ describe('BoxStateWaiterService', () => {
     jest.useFakeTimers()
     const { waiter, boxService } = makeWaiter()
     boxService.findOneByIdOrName.mockImplementation(
-      (_id: string, _organizationId: string, _returnDestroyed?: unknown, _lockTimeoutMs?: unknown, cacheOff?: boolean) =>
-        cacheOff === false
-          ? Promise.resolve({ id: 'box-1', state: BoxState.STARTING })
-          : new Promise(() => undefined),
+      (
+        _id: string,
+        _organizationId: string,
+        _returnDestroyed?: unknown,
+        _lockTimeoutMs?: unknown,
+        cacheOff?: boolean,
+      ) =>
+        cacheOff === false ? Promise.resolve({ id: 'box-1', state: BoxState.STARTING }) : new Promise(() => undefined),
     )
     const pending = waiter
       .waitForStarted('box-1', 'org-1', 30, undefined, { id: 'box-1', state: BoxState.CREATING })
@@ -186,6 +198,114 @@ describe('BoxStateWaiterService', () => {
     expect(subscriber.subscribe).not.toHaveBeenCalled()
   })
 
+  // A request for a Box that failed is answered by the cause recorded with
+  // the failure, not by the fact that it failed.
+  const failedBoxes: {
+    name: string
+    failureCode: string | null | undefined
+    code: string
+    status: number
+    errorReason?: string
+    recoverable?: boolean
+  }[] = [
+    {
+      name: '[R158] a platform job that died',
+      failureCode: 'engine_unavailable',
+      code: 'engine_unavailable',
+      status: 503,
+    },
+    {
+      name: '[R007] an image that will not pull',
+      failureCode: 'image_pull_failed',
+      code: 'image_pull_failed',
+      status: 422,
+    },
+    {
+      name: '[R012] a disk the caller filled',
+      failureCode: 'resource_exhausted',
+      code: 'resource_exhausted',
+      status: 429,
+    },
+    {
+      name: '[R015] a state the caller must resolve',
+      failureCode: 'invalid_state',
+      code: 'invalid_state',
+      status: 409,
+    },
+    { name: 'a cause nothing recorded', failureCode: undefined, code: 'internal', status: 500 },
+    { name: 'a cause outside the vocabulary', failureCode: 'RUNNER_API_ERROR', code: 'internal', status: 500 },
+    {
+      name: 'an image pull failure recorded before its cause was kept',
+      failureCode: null,
+      errorReason:
+        "Failed to pull image 'docker.io/library/alpine:latest': registry-1.docker.io has no such image (MANIFEST_UNKNOWN). Check the repository and the tag.",
+      code: 'image_pull_failed',
+      status: 422,
+    },
+    {
+      name: 'a recoverable failure recorded before its cause was kept',
+      failureCode: null,
+      recoverable: true,
+      code: 'resource_exhausted',
+      status: 429,
+    },
+  ]
+  it.each(failedBoxes)(
+    'answers a failed Box as $name',
+    async ({ failureCode, code, status, errorReason, recoverable }) => {
+      const { waiter, boxService } = makeWaiter(BoxState.ERROR)
+      const reason = errorReason ?? 'runner has not declared filestore'
+      boxService.findOneByIdOrName.mockResolvedValue({
+        id: 'box-1',
+        state: BoxState.ERROR,
+        errorReason: reason,
+        failureCode,
+        recoverable,
+      })
+
+      const error = await waiter.waitForStarted('box-1', 'org-1', 1).catch((failure) => failure)
+
+      expect(error).toBeInstanceOf(BoxReadinessError)
+      expect(error.getStatus()).toBe(status)
+      expect(error.getResponse()).toMatchObject({
+        message: `Box state transition failed: ${reason}`,
+        code,
+        recoverable: recoverable === true,
+        boxId: 'box-1',
+      })
+    },
+  )
+
+  it.each([
+    { row: '[R001] start', failureCode: 'engine_unavailable', status: 503, code: 'engine_unavailable' },
+    { row: '[R020] auto-resume', failureCode: 'engine_unavailable', status: 503, code: 'engine_unavailable' },
+    {
+      row: '[R055] failed deletion',
+      failureCode: 'engine_unavailable',
+      status: 503,
+      code: 'engine_unavailable',
+      jobStatus: 'FAILED',
+    },
+    { row: '[R056] exec auto-resume', failureCode: null, status: 500, code: 'internal' },
+    { row: '[R123] create', failureCode: 'engine_unavailable', status: 503, code: 'engine_unavailable' },
+    { row: '[R125] image pull', failureCode: 'image_pull_failed', status: 422, code: 'image_pull_failed' },
+  ])('answers a Box failure event during $row by cause', async ({ row, failureCode, status, code, jobStatus }) => {
+    const { waiter, subscriber } = makeWaiter()
+    const pending = expect(waiter.waitForStarted('box-1', 'org-1', 1)).rejects.toMatchObject({
+      status,
+      response: { code, boxId: 'box-1', ...(jobStatus && { jobStatus }) },
+    })
+    await nextTurn()
+
+    const desiredState = row.startsWith('[R055]') ? BoxDesiredState.DESTROYED : BoxDesiredState.STARTED
+    subscriber.emit(
+      'message',
+      BOX_EVENT_CHANNEL,
+      JSON.stringify({ box: { id: 'box-1', state: BoxState.ERROR, desiredState, failureCode } }),
+    )
+    await pending
+  })
+
   it('uses the event updatedAt for the final DTO activity', async () => {
     const { waiter, subscriber, boxService } = makeWaiter()
     const waiting = waiter.waitForStarted('box-1', 'org-1', 5)
@@ -204,23 +324,103 @@ describe('BoxStateWaiterService', () => {
     })
   })
 
-  it('returns the failed Box identity and a stable error code', async () => {
+  it('[R001] reads the recorded cause when the initial ERROR came from a DTO', async () => {
     const { waiter, boxService } = makeWaiter(BoxState.ERROR)
-    boxService.findOneByIdOrName.mockResolvedValue({
-      id: 'box-1',
-      state: BoxState.ERROR,
-      errorReason: 'runner has not declared filestore',
-    })
+    const snapshot = { id: 'box-1', state: BoxState.ERROR }
+    boxService.findOneByIdOrName.mockResolvedValue({ ...snapshot, failureCode: 'engine_unavailable' })
 
-    const error = await waiter.waitForStarted('box-1', 'org-1', 1).catch((failure) => failure)
-
-    expect(error).toBeInstanceOf(BoxReadinessError)
-    expect(error.getStatus()).toBe(400)
-    expect(error.getResponse()).toMatchObject({
-      message: 'Box state transition failed: runner has not declared filestore',
-      code: 'BOX_STATE_TRANSITION_FAILED',
-      boxId: 'box-1',
+    await expect(waiter.waitForStarted('box-1', 'org-1', 1, undefined, snapshot)).rejects.toMatchObject({
+      status: 503,
+      response: { code: 'engine_unavailable', boxId: 'box-1' },
     })
+  })
+
+  it.each([
+    { row: '[R010] start', state: BoxState.DESTROYING, desiredState: BoxDesiredState.DESTROYED },
+    { row: '[R036] resume', state: BoxState.STOPPED, desiredState: BoxDesiredState.DESTROYED },
+    { row: '[R067] exec', state: BoxState.STOPPING, desiredState: BoxDesiredState.STOPPED },
+    { row: '[R089] attach', state: BoxState.DESTROYED, desiredState: BoxDesiredState.DESTROYED },
+    { row: '[R127] create', state: BoxState.STARTED, desiredState: BoxDesiredState.STOPPED },
+  ])('answers a concurrent stop or deletion during $row', async ({ state, desiredState }) => {
+    const { waiter, subscriber } = makeWaiter()
+    const destroyed = state === BoxState.DESTROYED
+    const pending = expect(waiter.waitForStarted('box-1', 'org-1', 1)).rejects.toMatchObject({
+      status: destroyed ? 404 : 409,
+      response: { code: destroyed ? 'not_found' : 'invalid_state' },
+    })
+    await nextTurn()
+
+    subscriber.emit('message', BOX_EVENT_CHANNEL, JSON.stringify({ box: { id: 'box-1', state, desiredState } }))
+    await pending
+  })
+
+  it('[R014] reports an accepted start whose Box row disappeared', async () => {
+    const { waiter, boxService } = makeWaiter()
+    boxService.findOneByIdOrName.mockRejectedValue(new NotFoundException())
+    const admitted = { id: 'box-1', state: BoxState.STARTING, admitted: true } as const
+
+    await expect(waiter.waitForStarted('box-1', 'org-1', 1, undefined, admitted)).rejects.toMatchObject({
+      status: 500,
+      response: { code: 'internal', boxId: 'box-1' },
+    })
+  })
+
+  it.each(['fresh', 'timeout'])('[R014] ends an admitted wait with the loss its %s read finds', async (read) => {
+    jest.useFakeTimers()
+    try {
+      const { waiter, boxService } = makeWaiter(BoxState.STARTING)
+      boxService.findOneByIdOrName
+        .mockResolvedValueOnce({ id: 'box-1', state: BoxState.STARTING })
+        .mockRejectedValue(new NotFoundException('Box not found'))
+      const admitted = { id: 'box-1', state: BoxState.STARTING, admitted: true } as const
+      const seconds = read === 'fresh' ? 30 : 1
+      const pending = waiter.waitForStarted('box-1', 'org-1', seconds, undefined, admitted).catch((error) => error)
+      await jest.advanceTimersByTimeAsync(read === 'fresh' ? 2000 : 1000)
+      expect(await pending).toMatchObject({ status: 500, response: { code: 'internal', boxId: 'box-1' } })
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+
+  it('[R017] reports an outage when Redis rejects the state subscription', async () => {
+    const { waiter, subscriber } = makeWaiter()
+    subscriber.subscribe.mockRejectedValue(Object.assign(new Error('Redis unavailable'), { code: 'ECONNREFUSED' }))
+
+    await expect(waiter.waitForStarted('box-1', 'org-1', 1)).rejects.toMatchObject({
+      status: 503,
+      response: { code: 'upstream_unavailable' },
+      retryAfterSeconds: expect.any(Number),
+    })
+  })
+
+  it('[R017] refuses on a subscription whose client lost its connection', async () => {
+    const { waiter, subscriber, redis } = makeWaiter()
+    await waiter.assertSubscribed()
+
+    subscriber.status = 'reconnecting'
+    subscriber.subscribe.mockRejectedValue(Object.assign(new Error('Redis unavailable'), { code: 'ECONNREFUSED' }))
+
+    await expect(waiter.assertSubscribed()).rejects.toMatchObject({
+      status: 503,
+      response: { code: 'upstream_unavailable' },
+    })
+    expect(redis.duplicate).toHaveBeenCalledTimes(1)
+  })
+
+  it('[R038] reports a state conflict discovered on the final read', async () => {
+    jest.useFakeTimers()
+    try {
+      const { waiter, boxService } = makeWaiter()
+      boxService.findOneByIdOrName
+        .mockResolvedValueOnce({ id: 'box-1', state: BoxState.STARTING })
+        .mockResolvedValueOnce({ id: 'box-1', state: BoxState.STARTING })
+        .mockResolvedValue({ id: 'box-1', state: BoxState.RESIZING })
+      const pending = waiter.waitForStarted('box-1', 'org-1', 1).catch((error) => error)
+      await jest.advanceTimersByTimeAsync(1000)
+      expect(await pending).toMatchObject({ status: 409, response: { code: 'invalid_state' } })
+    } finally {
+      jest.useRealTimers()
+    }
   })
 
   it.each(['state', 'desired state'])('observes the %s notification before dashboard enrichment', async (kind) => {
@@ -313,6 +513,29 @@ describe('BoxStateWaiterService', () => {
     jest.useRealTimers()
   })
 
+  /** The state event can go missing; the deadline reads the Box once more before it answers. */
+  it('[R019] answers with the Box that reached the target state without an event', async () => {
+    jest.useFakeTimers()
+    let state = BoxState.STARTING
+    const { waiter, boxService } = makeWaiter()
+    boxService.findOneByIdOrName.mockImplementation(async () => ({
+      id: 'box-1',
+      state,
+      desiredState: BoxDesiredState.STARTED,
+    }))
+    const pending = waiter.waitForStarted('box-1', 'org-1', 1)
+    await jest.advanceTimersByTimeAsync(0)
+    state = BoxState.STARTED
+    await jest.advanceTimersByTimeAsync(1000)
+
+    await expect(pending).resolves.toEqual({
+      id: 'box-1',
+      state: BoxState.STARTED,
+      desiredState: BoxDesiredState.STARTED,
+    })
+    jest.useRealTimers()
+  })
+
   /**
    * The wait is bounded here, not by the box: the pull carries on after the
    * request is answered. A caller told only "timed out" would read that as a
@@ -331,6 +554,7 @@ describe('BoxStateWaiterService', () => {
     expect(error.getStatus()).toBe(HttpStatus.REQUEST_TIMEOUT)
     expect(error.getResponse()).toEqual({
       message: 'Timed out waiting for box box-1 to reach started',
+      code: 'timeout',
       progress,
       boxId: 'box-1',
     })
@@ -348,7 +572,7 @@ describe('BoxStateWaiterService', () => {
     const error = await pending
     expect(error).toBeInstanceOf(RequestTimeoutException)
     expect(error).not.toBeInstanceOf(BoxPreparingImageTimeoutError)
-    expect(error.getResponse()).toMatchObject({ boxId: 'box-1' })
+    expect(error.getResponse()).toMatchObject({ code: 'timeout', boxId: 'box-1' })
     jest.useRealTimers()
   })
 
@@ -378,7 +602,7 @@ describe('BoxStateWaiterService', () => {
    * settles the plain timeout instead of hanging the last thing that could
    * settle the wait.
    */
-  it('still settles at the timeout when the diagnostic read\'s enrichment hangs', async () => {
+  it("still settles at the timeout when the diagnostic read's enrichment hangs", async () => {
     jest.useFakeTimers()
     const { waiter, boxService } = makeWaiter(BoxState.CREATING)
     boxService.toBoxDto.mockImplementation((box: any) =>

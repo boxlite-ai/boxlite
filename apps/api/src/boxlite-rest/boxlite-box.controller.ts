@@ -59,7 +59,7 @@ import { AuditTarget } from '../audit/enums/audit-target.enum'
 import { CommerceBoxLimitService } from './commerce-box-limit.service'
 import { BoxUsageDto } from '../usage/dto/box-usage.dto'
 import { BoxUsageService } from '../usage/services/box-usage.service'
-import { ReplayValidationPipe } from '../common/replay-validation.pipe'
+import { BoxRequestValidationPipe } from './box-request-validation.pipe'
 import { noEffect } from '../common/replay-no-effect'
 import { Context } from '../common/context/context'
 import { BoxPageQuery } from './dto/box-page-query.dto'
@@ -98,7 +98,7 @@ const PERSISTED_FAILURE_READ_DEADLINE_MS = 2_000
 //
 // `whitelist` alone only strips unknown fields; `forbidNonWhitelisted` is what
 // turns a stripped field into a 400. Both are required.
-@UsePipes(new ReplayValidationPipe({ transform: true, whitelist: true, forbidNonWhitelisted: true }))
+@UsePipes(new BoxRequestValidationPipe({ transform: true, whitelist: true, forbidNonWhitelisted: true }))
 @ApiBearerAuth()
 export class BoxliteBoxController {
   private readonly logger = new Logger(BoxliteBoxController.name)
@@ -160,6 +160,13 @@ export class BoxliteBoxController {
     @UserContext() ctx: Context,
     @Req() request?: Request,
   ): Promise<BoxResponseDto> {
+    const organization = authContext.organization
+    if (!organization?.id) {
+      throw noEffect(
+        new BadRequestException({ message: 'An organization is required to create a box', code: 'invalid_argument' }),
+      )
+    }
+
     if (dto.checkpoint_id !== undefined) {
       return this.createBoxFromCheckpoint(authContext, dto, ctx, request)
     }
@@ -167,15 +174,18 @@ export class BoxliteBoxController {
     const readOnlyRequested =
       dto.volumes?.some((volume) => volume.read_only === true) || dto.mounts?.some((mount) => mount.read_only === true)
     if (readOnlyRequested && this.config?.get('volume.readOnlyEnabled') !== true) {
-      throw new BadRequestException(
-        'VOLUME_READ_ONLY_DISABLED: read-only managed volumes are not enabled for this deployment',
-      )
+      throw new BadRequestException({
+        message: 'VOLUME_READ_ONLY_DISABLED: read-only managed volumes are not enabled for this deployment',
+        code: 'invalid_argument',
+      })
     }
     if (dto.mounts?.length && this.config?.get('volume.typedMountsEnabled') !== true) {
-      throw new BadRequestException('VOLUME_MOUNT_OPTIONS_DISABLED: typed mounts are not enabled for this deployment')
+      throw new BadRequestException({
+        message: 'VOLUME_MOUNT_OPTIONS_DISABLED: typed mounts are not enabled for this deployment',
+        code: 'invalid_argument',
+      })
     }
 
-    const organization = authContext.organization
     const createBoxDto = createBoxToCreateBox(dto)
     let speculativeWork: SpeculativeAdmissionWork | undefined
     let boxId: string | undefined
@@ -248,6 +258,7 @@ export class BoxliteBoxController {
                   id: box.id,
                   state: box.state,
                   errorReason: box.errorReason,
+                  admitted: true as const,
                 },
                 abort.signal,
               )
@@ -304,8 +315,7 @@ export class BoxliteBoxController {
                 const settledError = settled.error as Error | undefined
                 // Both the abort and the admitted guard's 409 are artifacts of
                 // the admission race itself, whichever outcome landed first.
-                const settledArtifact =
-                  settledError?.name === 'AbortError' || settled.error instanceof BoxConflictError
+                const settledArtifact = settledError?.name === 'AbortError' || settled.error instanceof BoxConflictError
                 if (!settledArtifact) {
                   throw settled.error
                 }
@@ -347,6 +357,7 @@ export class BoxliteBoxController {
           id: box.id,
           state: box.state,
           errorReason: box.errorReason,
+          admitted: true as const,
         })
       }
       return boxToBoxResponse(box)
@@ -385,12 +396,10 @@ export class BoxliteBoxController {
       // fallback instead. Both losing branches resolve their own rejection,
       // so a failure landing after the deadline won cannot surface unhandled.
       const read = await Promise.race([
-        this.boxService
-          .findOneByIdOrName(boxId, organizationId, undefined, undefined, false)
-          .then(
-            (box) => ({ box, error: undefined as unknown }),
-            (error) => ({ box: undefined, error }),
-          ),
+        this.boxService.findOneByIdOrName(boxId, organizationId, undefined, undefined, false).then(
+          (box) => ({ box, error: undefined as unknown }),
+          (error) => ({ box: undefined, error }),
+        ),
         new Promise<{ box: undefined; error: unknown }>((resolve) => {
           deadline = setTimeout(
             () => resolve({ box: undefined, error: new Error('persisted startup failure read exceeded its deadline') }),
@@ -400,11 +409,7 @@ export class BoxliteBoxController {
       ])
       if (read.box) {
         if (read.box.state === BoxState.ERROR) {
-          return new BoxReadinessError({
-            message: `Box state transition failed: ${read.box.errorReason || 'Unknown error'}`,
-            code: 'BOX_STATE_TRANSITION_FAILED',
-            boxId,
-          })
+          return new BoxReadinessError(read.box, boxId)
         }
       } else {
         // A failed or timed-out read leaves the original error standing,
@@ -481,7 +486,15 @@ export class BoxliteBoxController {
           authContext.organizationId,
           30,
           request?.[ON_BOX_STARTED],
-          box.state === BoxState.STARTED ? undefined : { id: box.id, state: box.state, errorReason: box.errorReason },
+          box.state === BoxState.STARTED
+            ? undefined
+            : {
+                id: box.id,
+                state: box.state,
+                errorReason: box.errorReason,
+                failureCode: box.failureCode,
+                admitted: true,
+              },
         ),
       )
     } catch (error) {
@@ -621,12 +634,22 @@ export class BoxliteBoxController {
     // assert would. Pure check on the loaded entity, no IO.
     this.boxService.assertCommerciallyAdmitted(box)
     billingAdmission.assertAllowed(box.organizationId)
+    // The answer waits on the Box state subscription: refuse before the Box
+    // changes when the dependency behind that wait is unavailable.
+    await this.boxStateWaiter.assertSubscribed()
     if (this.isStartAlreadyInProgress(box)) {
       const dto = await this.boxStateWaiter.waitForStarted(
         box.id,
         authContext.organizationId,
         30,
         request?.[ON_BOX_STARTED],
+        {
+          id: box.id,
+          state: box.state,
+          errorReason: box.errorReason,
+          failureCode: box.failureCode,
+          admitted: true,
+        },
       )
       return boxToBoxResponse(dto)
     }
@@ -635,7 +658,19 @@ export class BoxliteBoxController {
     if (box.state === BoxState.STARTED) request?.[ON_BOX_STARTED]?.()
     let dto = await this.boxService.toBoxDto(box)
     if (dto.state !== BoxState.STARTED) {
-      dto = await this.boxStateWaiter.waitForStarted(box.id, authContext.organizationId, 30, request?.[ON_BOX_STARTED])
+      dto = await this.boxStateWaiter.waitForStarted(
+        box.id,
+        authContext.organizationId,
+        30,
+        request?.[ON_BOX_STARTED],
+        {
+          id: box.id,
+          state: box.state,
+          errorReason: box.errorReason,
+          failureCode: box.failureCode,
+          admitted: true,
+        },
+      )
     }
     return boxToBoxResponse(dto)
   }

@@ -2,11 +2,10 @@
 import asyncio
 import json
 import os
-from pathlib import Path
 import shutil
+from pathlib import Path
 
 import pytest
-
 from network_fixtures import prepare, ready, service_box
 from preview import require
 

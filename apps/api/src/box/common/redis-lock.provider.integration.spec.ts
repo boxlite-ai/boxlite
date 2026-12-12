@@ -10,6 +10,32 @@ import { LockOwnershipLostError, RedisLockLease, RedisLockProvider } from './red
 const describeIfRedis = process.env.REDIS_HOST ? describe : describe.skip
 
 describeIfRedis('Redis lock checkpoints (real Redis)', () => {
+  it('distinguishes a live lock from a persistent or missing key', async () => {
+    const redis = new Redis({
+      host: process.env.REDIS_HOST,
+      port: Number(process.env.REDIS_PORT || 6379),
+      username: process.env.REDIS_USERNAME || undefined,
+      password: process.env.REDIS_PASSWORD || undefined,
+      retryStrategy: null,
+    })
+    const key = `state-lock-test:${randomUUID()}`
+    const provider = new RedisLockProvider(redis)
+    try {
+      await expect(provider.remainingTtlMs(key)).resolves.toBe(-2)
+      await redis.set(key, '1')
+      await expect(provider.remainingTtlMs(key)).resolves.toBe(-1)
+      await redis.del(key)
+      await expect(provider.lock(key, 30)).resolves.toBe(true)
+      expect(await provider.remainingTtlMs(key)).toBeGreaterThan(0)
+    } finally {
+      try {
+        if (redis.status === 'ready') await redis.del(key)
+      } finally {
+        redis.disconnect()
+      }
+    }
+  })
+
   it('preserves progress across leases and rejects writes from an old owner', async () => {
     const redis = new Redis({
       host: process.env.REDIS_HOST,

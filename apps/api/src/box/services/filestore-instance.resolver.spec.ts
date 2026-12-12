@@ -53,7 +53,7 @@ describe('FilestoreInstanceResolver', () => {
     const resolution = resolver.resolve('other', 'configured')
 
     await expect(resolution).rejects.toBeInstanceOf(ServiceUnavailableException)
-    await expect(resolution).rejects.toMatchObject({ response: { statusCode: 503 } })
+    await expect(resolution).rejects.toMatchObject({ status: 503, response: { code: 'upstream_unavailable' } })
   })
 
   it('logs unknown and unusable instances with stable error codes', async () => {
@@ -190,7 +190,8 @@ describe('FilestoreInstanceResolver', () => {
     const resolver = new FilestoreInstanceResolver(configService as never, clientFactory)
 
     await expect(resolver.resolve('ml-scratch', 'configured')).rejects.toMatchObject({
-      response: { statusCode: 503 },
+      status: 503,
+      response: { code: 'upstream_unavailable' },
       cause: credentialFailure,
     })
     expect(failedClient.getInstance).not.toHaveBeenCalled()

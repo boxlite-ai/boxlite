@@ -6,7 +6,7 @@
 
 import { Injectable, NestMiddleware, Inject, Logger } from '@nestjs/common'
 import { Request, Response, NextFunction } from 'express'
-import { ThrottlerException } from '@nestjs/throttler'
+import { FailedAuthRateLimitError } from '../../exceptions/failed-auth-rate-limit.exception'
 import { getRedisConnectionToken } from '@nestjs-modules/ioredis'
 import { Redis } from 'ioredis'
 import { TypedConfigService } from '../../config/typed-config.service'
@@ -67,13 +67,13 @@ export class FailedAuthRateLimitMiddleware implements NestMiddleware {
           retryAfterSeconds: ttlSeconds,
         })
 
-        throw new ThrottlerException()
+        throw new FailedAuthRateLimitError()
       }
 
       // Not blocked, continue to auth guards
       next()
     } catch (error) {
-      if (error instanceof ThrottlerException) {
+      if (error instanceof FailedAuthRateLimitError) {
         throw error
       }
       // If there's an error checking the rate limit, log it and allow the request to continue

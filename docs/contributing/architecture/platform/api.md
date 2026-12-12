@@ -145,6 +145,19 @@ under `apps/infra/mdeploy/`) forward the host to the process unchanged, so a
 stage they serve is called at `https://api.<domain>/api`. Local stacks have no
 load balancer either: see [Local development stack](#local-development-stack).
 
+Three timeouts belong to the gateway, not the API: a request that outlives the
+Cloud Run limit (3600 s), a CloudFront origin that sends nothing for 60 s between
+packets, and an idle ALB target. The gateway answers each with `504` without the
+request passing through the API, so that answer carries no `code`; an upgraded
+WebSocket that reaches its limit is closed instead.
+
+Errors are attributed by cause, not by route: a `4xx` answer names something the
+caller must change, and every answer carries a `code`. A Box in the error state is
+answered by the cause recorded with its failure, such as `503 engine_unavailable`,
+`422 image_pull_failed` or `429 resource_exhausted`, and by `500 internal` when
+nothing recorded a cause. A platform failure is never reported as a client error.
+The codes are listed in [Error codes and handling](../../../reference/errors.md).
+
 ## Admin organization metadata
 
 These read-only views require system administrator authorization. Registration filters,
@@ -984,7 +997,7 @@ and are excluded from the delegated business request.
 | Original success recorded | Replays original status, bytes, Content-Type and Location, including empty 204 responses |
 | Original execution active | `409 idempotency_in_progress`; no second dispatch |
 | Business input changed | `409 idempotency_request_mismatch` |
-| Outcome cannot be confirmed | `422 idempotency_outcome_unknown`; never automatically bypass with a new key |
+| Outcome cannot be confirmed | `503 idempotency_outcome_unknown` when a platform failure caused it, `422 idempotency_outcome_unknown` otherwise; never automatically bypass with a new key |
 | Proven rejection before effects | Allows another attempt with the same key and input |
 
 Every attempt checks current authentication and permissions. Keys are scoped to

@@ -28,11 +28,11 @@ import urllib.error
 import urllib.request
 from typing import Any
 
-import boxlite
 import pytest
-
 from conftest import DEFAULT_IMAGE, with_bounded_lifetime
 from e2e_auth import auth_context, request_json
+
+import boxlite
 
 
 def _api_call(

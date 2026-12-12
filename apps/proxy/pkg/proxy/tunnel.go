@@ -20,6 +20,7 @@ import (
 	"strings"
 	"time"
 
+	common_errors "github.com/boxlite-ai/common-go/pkg/errors"
 	"github.com/boxlite-ai/common-go/pkg/featureusage"
 	common_proxy "github.com/boxlite-ai/common-go/pkg/proxy"
 )
@@ -53,14 +54,18 @@ func (p *Proxy) handleTunnelConnect(writer http.ResponseWriter, request *http.Re
 			writeBillingRefusal(writer, request)
 			return
 		}
-		failure := guestDialFailure(writer.Header(), err)
-		http.Error(writer, failure.Message, failure.StatusCode)
+		common_errors.WriteError(writer, guestDialFailure(writer.Header(), err))
 		return
 	}
 	defer runnerConn.Close()
 
 	clientConn, err := common_proxy.AcceptConnect(writer)
 	if err != nil {
+		var failure *common_errors.CustomError
+		if !errors.As(err, &failure) {
+			// A rejected takeover must not let net/http write a default 200.
+			panic(http.ErrAbortHandler)
+		}
 		return
 	}
 	defer clientConn.Close()
@@ -83,10 +88,10 @@ func (p *Proxy) admitTunnelConnect(writer http.ResponseWriter, request *http.Req
 			writeBillingRefusal(writer, request)
 			return "", 0, false
 		case errors.Is(err, errAppDomainNotFound), err == nil && target.Type == "app":
-			http.Error(writer, "tunnel not found", http.StatusNotFound)
+			common_errors.WriteError(writer, proxyFailure(http.StatusNotFound, "tunnel not found"))
 			return "", 0, false
 		case err != nil:
-			http.Error(writer, "tunnel access unavailable", http.StatusBadGateway)
+			common_errors.WriteError(writer, dependencyFailure(err, http.StatusBadGateway, "tunnel access unavailable"))
 			return "", 0, false
 		}
 		setBoxOwner(request, target.boxBillingOwner)
@@ -95,23 +100,23 @@ func (p *Proxy) admitTunnelConnect(writer http.ResponseWriter, request *http.Req
 
 	boxID, port, err := p.tunnelTarget(request)
 	if err != nil {
-		http.Error(writer, err.Error(), http.StatusBadRequest)
+		common_errors.WriteError(writer, proxyFailure(http.StatusBadRequest, err.Error()))
 		return "", 0, false
 	}
 	inboundEnabled, err := p.getBoxInboundEnabled(request.Context(), boxID)
 	if err != nil {
-		http.Error(writer, "box inbound mode unavailable", http.StatusBadGateway)
+		common_errors.WriteError(writer, guestDialFailure(writer.Header(), err))
 		return "", 0, false
 	}
 	if !*inboundEnabled {
-		http.Error(writer, "box inbound access is disabled", http.StatusForbidden)
+		common_errors.WriteError(writer, proxyFailure(http.StatusForbidden, "box inbound access is disabled"))
 		return "", 0, false
 	}
 	if authErr := p.authorizeTunnel(writer, request, boxID, port); authErr != nil {
 		if authErr == balanceAuthError {
 			writeBillingRefusal(writer, request)
 		} else {
-			http.Error(writer, authErr.message, authErr.status)
+			common_errors.WriteError(writer, proxyFailure(authErr.status, authErr.message))
 		}
 		return "", 0, false
 	}

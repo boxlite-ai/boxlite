@@ -18,10 +18,10 @@ from __future__ import annotations
 
 import asyncio
 
-import boxlite
 import pytest
-
 from conftest import drain
+
+import boxlite
 
 MARKER = "/tmp/main-command-ran"
 # Long enough that the box is still up when the assertions run, short enough

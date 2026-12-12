@@ -5,9 +5,15 @@
 package common
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
+	"syscall"
+
+	sdkboxlite "github.com/boxlite-ai/boxlite/sdks/go"
+	"github.com/containerd/errdefs"
 
 	"github.com/boxlite-ai/runner/pkg/models"
 )
@@ -51,19 +57,61 @@ func IsRecoverable(errorReason string) bool {
 	return DeduceRecoveryType(errorReason) != models.UnknownRecoveryType
 }
 
-func FormatRecoverableError(err error) error {
-	msg := err.Error()
+// The codes a failed box job is recorded under by the control plane. The next
+// request for the box is answered by them.
+const (
+	CodeInvalidArgument   = "invalid_argument"
+	CodeInvalidState      = "invalid_state"
+	CodeResourceExhausted = "resource_exhausted"
+	CodeEngineUnavailable = "engine_unavailable"
+)
 
-	if IsRecoverable(msg) {
-		res := map[string]any{
-			"errorReason": msg,
-			"recoverable": true,
-		}
-		b, marshalErr := json.Marshal(res)
-		if marshalErr == nil {
-			return errors.New(string(b))
-		}
+// ErrBoxMissing says the runner no longer holds a box the control plane
+// assigned to it. It is a missing resource to whoever asks for it, and the
+// platform's failure to whoever asks why.
+var ErrBoxMissing = fmt.Errorf("box missing from runner: %w", errdefs.ErrNotFound)
+
+// FailureCode is what a failed box job says about who can fix it. The
+// runtime's typed errors name the caller's part, and so does a full disk the
+// runtime reported: that is the box's own quota. A write the runner itself
+// made running out of space is the runner's disk instead. A box the runner
+// lost, a job out of time and a runtime that closed are the platform's.
+// Anything else names nothing.
+func FailureCode(err error) string {
+	var runtimeErr *sdkboxlite.Error
+	switch {
+	case sdkboxlite.IsInvalidArgument(err), errdefs.IsInvalidArgument(err):
+		return CodeInvalidArgument
+	case sdkboxlite.IsInvalidState(err) && !errors.Is(err, sdkboxlite.ErrRuntimeClosed), errdefs.IsConflict(err):
+		return CodeInvalidState
+	case errors.Is(err, ErrBoxMissing),
+		errors.Is(err, context.DeadlineExceeded),
+		errors.Is(err, sdkboxlite.ErrRuntimeClosed),
+		errors.Is(err, syscall.ENOSPC):
+		return CodeEngineUnavailable
+	case errors.As(err, &runtimeErr) && runtimeErr.Code == sdkboxlite.ErrResourceExhausted,
+		IsRecoverable(err.Error()):
+		return CodeResourceExhausted
 	}
+	return ""
+}
 
-	return err
+// FormatRecoverableError describes a failed box job for the control plane:
+// the runtime's words, whether the customer can recover from it, and the code
+// the next request for the box is answered with. A failure that names no code
+// is passed on as it came.
+func FormatRecoverableError(err error) error {
+	code := FailureCode(err)
+	if code == "" {
+		return err
+	}
+	b, marshalErr := json.Marshal(map[string]any{
+		"errorReason": err.Error(),
+		"recoverable": code == CodeResourceExhausted,
+		"code":        code,
+	})
+	if marshalErr != nil {
+		return err
+	}
+	return errors.New(string(b))
 }

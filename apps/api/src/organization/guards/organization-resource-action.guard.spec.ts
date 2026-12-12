@@ -199,12 +199,15 @@ describe('OrganizationResourceActionGuard resource permissions', () => {
   }
 
   // An owner's key is bounded by the permissions it carries, not widened by its owner.
-  it('bounds an owner API key by its own permissions on a tagged route', async () => {
+  it('[R002] bounds an owner API key by its own permissions on a tagged route', async () => {
     const route = writeBoxesRoute()
 
-    await expect(memberOf('owner').canActivate(httpContext(ownerRequest({ permissions: [] }), route))).resolves.toBe(
-      false,
-    )
+    await expect(
+      memberOf('owner').canActivate(httpContext(ownerRequest({ permissions: [] }), route)),
+    ).rejects.toMatchObject({
+      status: 403,
+      response: { code: 'permission_denied' },
+    })
     await expect(
       memberOf('owner').canActivate(httpContext(ownerRequest({ permissions: [WRITE_BOXES] }), route)),
     ).resolves.toBe(true)

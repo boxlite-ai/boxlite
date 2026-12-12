@@ -254,26 +254,36 @@ integration('Replay HTTP contract with shared Redis', () => {
     expect((await send(key, 'foreign/probe/target')).status).toBe(403)
   })
 
-  it('passes unkeyed writes through and rejects malformed keys before effects', async () => {
+  it('[R180] passes unkeyed writes through and rejects malformed keys before effects', async () => {
     const before = effects
     expect((await send()).status).toBe(201)
     expect((await send()).status).toBe(201)
     for (const key of ['', 'invalid', `${randomUUID()}, ${randomUUID()}`]) {
-      expect((await send(key)).status).toBe(400)
+      const response = await send(key)
+      expect(response.status).toBe(400)
+      expect(JSON.parse(response.text)).toMatchObject({ code: 'invalid_argument' })
     }
     expect(effects).toBe(before + 2)
   })
 
-  it('rejects unauthenticated callers, unauthorized volumes and non-JSON keyed bodies before effects', async () => {
+  it('[R180] rejects a keyed operation without organization context before effects', async () => {
     const before = effects
-    expect((await send(randomUUID(), 'probe/target', {}, 0, { 'x-user': '' })).status).toBe(403)
+    const missingContext = await send(randomUUID(), 'probe/target', {}, 0, { 'x-user': '' })
+    expect(missingContext.status).toBe(403)
+    expect(JSON.parse(missingContext.text)).toMatchObject({ code: 'permission_denied' })
     expect((await send(randomUUID(), 'boxes', { volumes: [{ id: 'private-volume' }] })).status).toBe(403)
+    expect(effects).toBe(before)
+  })
+
+  it('[R180] rejects a non-JSON keyed body before effects', async () => {
+    const before = effects
     const response = await fetch(`${bases[0]}/api/v1/probe/target`, {
       method: 'POST',
       headers: { 'Idempotency-Key': randomUUID(), 'Content-Type': 'text/plain' },
       body: 'opaque',
     })
     expect(response.status).toBe(400)
+    expect(await response.json()).toMatchObject({ code: 'invalid_argument' })
     expect(effects).toBe(before)
   })
 

@@ -4,19 +4,21 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { ForbiddenException, Injectable, Logger, UnauthorizedException } from '@nestjs/common'
+import { BadRequestException, ForbiddenException, Injectable, Logger, UnauthorizedException } from '@nestjs/common'
 import { PassportStrategy } from '@nestjs/passport'
 import { ExtractJwt, Strategy } from 'passport-jwt'
-import { passportJwtSecret } from 'jwks-rsa'
+import { JwksError, passportJwtSecret } from 'jwks-rsa'
 import { createRemoteJWKSet, JWTPayload, jwtVerify } from 'jose'
 import { UserService } from '../user/user.service'
 import { AuthContext } from '../common/interfaces/auth-context.interface'
 import { Request } from 'express'
+import { DependencyOutageError, isUnreachable } from '../exceptions/dependency-outage.exception'
 import { CustomHeaders } from '../common/constants/header.constants'
 import { LoginEventRecorder } from './login-event.recorder'
 import { TypedConfigService } from '../config/typed-config.service'
 import { Context } from '../common/context/context'
 import { UserAlreadyExistsException } from '../user/user-already-exists.exception'
+import { DisposableEmailException } from '../exceptions/disposable-email.exception'
 
 interface JwtStrategyConfig {
   jwksUri: string
@@ -50,6 +52,15 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
         rateLimit: true,
         jwksRequestsPerMinute: 5,
         jwksUri: options.jwksUri,
+        // passport-jwt passes signing-key provider failures to the guard as strategy info.
+        handleSigningKeyError: (error, cb) => {
+          if (error?.name === 'SigningKeyNotFoundError') return cb(null)
+          cb(
+            error instanceof JwksError || error instanceof SyntaxError || isUnreachable(error)
+              ? new DependencyOutageError('upstream_unavailable', 'The identity provider is unavailable.')
+              : error,
+          )
+        },
       }),
       jwtFromRequest: ExtractJwt.fromAuthHeaderAsBearerToken(),
       audience: options.audience,
@@ -84,7 +95,7 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
         throw new ForbiddenException({ message: 'Complete registration to continue', code: 'registration_required' })
       }
       if (typeof email !== 'string' || !email.trim()) {
-        throw new ForbiddenException({ message: 'Email address required for registration', code: 'email_required' })
+        throw new ForbiddenException({ message: 'Email address required for registration', code: 'permission_denied' })
       }
       try {
         user = await this.userService.create(
@@ -99,6 +110,15 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
           request.get(CustomHeaders.REFERRAL_CODE.name),
         )
       } catch (error) {
+        if (error instanceof DisposableEmailException) {
+          throw new ForbiddenException({ message: error.message, code: 'permission_denied' })
+        }
+        if (error instanceof BadRequestException) {
+          const response = error.getResponse()
+          if (typeof response === 'object' && 'code' in response && response.code === 'invalid_email') {
+            throw new BadRequestException({ message: error.message, code: 'invalid_argument' })
+          }
+        }
         if (!(error instanceof UserAlreadyExistsException)) throw error
         user = await this.userService.findOne(userId)
         if (!user) throw error

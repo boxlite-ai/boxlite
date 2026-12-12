@@ -1,3 +1,4 @@
+/// <reference lib="es2024.promise" />
 /*
  * SPDX-License-Identifier: AGPL-3.0
  * Copyright (c) 2026 BoxLite AI
@@ -14,6 +15,9 @@ import { RunnerProxyAgents } from './runner-proxy-agents'
 import { AuditService } from '../audit/services/audit.service'
 import { AuditLog } from '../audit/entities/audit-log.entity'
 import { AuditAction } from '../audit/enums/audit-action.enum'
+import { OrganizationService } from '../organization/services/organization.service'
+
+const jwtTenant = '34924b60-2fd2-4ae2-ac1d-c934a5d55cc6'
 
 // Keep the installed proxy's actual upgrade and error handling.
 jest.mock('http-proxy-middleware', () =>
@@ -51,11 +55,15 @@ describe('attach audit over real WebSocket connections', () => {
     while (!condition()) await once(changed, 'change')
   }
 
-  function openClient(mode = 'key', executionId = 'exec-1') {
-    const query = mode === 'ticket' ? '?ticket=ticket-secret' : ''
-    const client = new WebSocket(`${base}/api/v1/org-1/boxes/public-name/executions/${executionId}/attach${query}`, {
-      headers: mode === 'ticket' ? {} : { authorization: `Bearer ${mode}-secret` },
-    })
+  function openClient(mode = 'key', executionId = 'exec-1', extraHeaders = {}) {
+    const query = mode === 'ticket' ? `?ticket=${'a'.repeat(43)}` : ''
+    const tenant = mode === 'jwt' ? jwtTenant : 'org-1'
+    const client = new WebSocket(
+      `${base}/api/v1/${tenant}/boxes/public-name/executions/${executionId}/attach${query}`,
+      {
+        headers: mode === 'ticket' ? extraHeaders : { ...extraHeaders, authorization: `Bearer ${mode}-secret` },
+      },
+    )
     client.on('error', () => undefined)
     clients.push(client)
     return client
@@ -131,7 +139,10 @@ describe('attach audit over real WebSocket connections', () => {
         findUser: async (id: string) => ({ userId: id, email: `${id}@example.test`, role: 'user' }),
       } as never,
       { findOne: async () => (authorized ? { role: 'owner' } : null) } as never,
-      { findOne: async () => ({ id: 'org-1' }) } as never,
+      {
+        findOne: async (id: string) => ({ id }),
+        assertOrganizationIsNotSuspended: OrganizationService.prototype.assertOrganizationIsNotSuspended,
+      } as never,
       {
         findOneByIdOrName: async () => ({ id: 'canonical-box', runnerId: 'runner' }),
         updateLastActivityAt: async () => undefined,
@@ -184,7 +195,7 @@ describe('attach audit over real WebSocket connections', () => {
       expect(attach).toMatchObject({
         actorId: `${mode}-user`,
         actorEmail: `${mode}-user@example.test`,
-        organizationId: 'org-1',
+        organizationId: mode === 'jwt' ? jwtTenant : 'org-1',
         targetId: 'canonical-box',
         targetType: 'box',
         metadata: { executionId: 'exec-1', connectedAt: expect.any(String) },
@@ -241,6 +252,42 @@ describe('attach audit over real WebSocket connections', () => {
       expect(detached()).toHaveLength(0)
     },
   )
+
+  it.each([
+    ['R096', 401, 502, 'upstream_unavailable'],
+    ['R109', 'reset', 502, 'upstream_unavailable'],
+    ['R110', 'invalid-url', 500, 'internal'],
+    ['R110', 'empty-url', 500, 'internal'],
+    ['R104', 410, 410, 'session_reaped'],
+  ] as const)('[%s] exposes a typed refusal for %s', async (_row, failure, status, code) => {
+    if (failure === 'invalid-url') runnerConfig.apiUrl = 'not a valid URL'
+    else if (failure === 'empty-url') runnerConfig.apiUrl = ''
+    else refusal = failure
+    const client = openClient('key', 'exec-1', { 'x-boxlite-authorization': 'caller-only' })
+    const { promise, resolve } = Promise.withResolvers<{ status?: number; code?: string | string[]; body: string }>()
+    client.once('error', () => resolve({ body: '' }))
+    client.once('unexpected-response', (_request, response) => {
+      response.setEncoding('utf8')
+      let body = ''
+      response.on('data', (chunk: string) => {
+        body += chunk
+      })
+      response.on('end', () =>
+        resolve({
+          status: response.statusCode,
+          code: response.headers['x-boxlite-error-code'],
+          body,
+        }),
+      )
+    })
+    const result = await promise
+    expect(result).toMatchObject({ status, code })
+    expect(JSON.parse(result.body)).toMatchObject({ message: expect.any(String), code })
+    if (failure === 401) {
+      expect(upgrades[0].headers.authorization).toBe('Bearer runner-secret')
+      expect(upgrades[0].headers['x-boxlite-authorization']).toBeUndefined()
+    }
+  })
 
   it('continues forwarding when the initial audit insert fails', async () => {
     jest.spyOn(audit, 'createLog').mockRejectedValueOnce(new Error('database-secret'))

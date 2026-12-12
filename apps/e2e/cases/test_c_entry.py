@@ -20,7 +20,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent.parent / "lib"))
 from e2e_auth import auth_context
 from images import default_image
-from path_verification import runner_journal_seek, runner_hits_for_box
+from path_verification import runner_hits_for_box, runner_journal_seek
 
 REPO = Path(__file__).resolve().parents[3]
 SRC = REPO / "apps/e2e/sdks/c/e2e_basic.c"

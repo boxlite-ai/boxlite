@@ -37,6 +37,18 @@ Reverting this migration restores a nullable `varchar(10)` and the original uniq
 constraint. Restoring historical code values requires a backup taken before the drop.
 Reverting the pre-deploy migration drops the attribution column and its partial index.
 
+### Box failure cause
+
+A Box records why it failed. The pre-deploy migration adds the nullable `varchar`
+`box.failureCode`, which holds a control plane error code such as `engine_unavailable`
+or `image_pull_failed`. Every new failure overwrites it, with null when nothing can
+name the cause, so a Box never keeps the cause of an earlier failure. Requests for a
+Box in the error state are answered by that code: existing error-state Boxes start
+with a null cause and are answered as internal errors.
+
+Reverting the migration drops the column. The API reads it whenever a Box in the
+error state is requested, so revert the API before the migration.
+
 ## Overview
 
 The expand and contract pattern splits database changes into two phases:

@@ -23,7 +23,6 @@ import urllib.error
 import urllib.request
 
 import pytest
-
 from conftest import drain, with_bounded_lifetime
 
 
@@ -47,7 +46,6 @@ async def test_exec_roundtrip_proves_api_to_runner_chain(rt, image):
     1. The API response has X-BoxLite-Api-Version (proves API layer)
     2. exec stdout contains the expected output (proves runner executed it)
     Together these prove SDK → API → Runner end-to-end."""
-    import boxlite
     from e2e_auth import auth_context, request_json
 
     ctx = auth_context()

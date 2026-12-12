@@ -39,7 +39,7 @@ function makeController(speculativeAdmission?: any) {
     // behavior of its own and the 409 below is the gate's actual contract.
     assertCommerciallyAdmitted: BoxService.prototype.assertCommerciallyAdmitted,
   }
-  const boxStateWaiter = { waitForStarted: jest.fn() }
+  const boxStateWaiter = { assertSubscribed: jest.fn().mockResolvedValue(undefined), waitForStarted: jest.fn() }
   const commerceBoxLimitService = { resolveMaxCreatedBoxes: jest.fn().mockResolvedValue(3) }
   const controller = new BoxliteBoxController(
     boxService as never,
@@ -181,7 +181,7 @@ describe('BoxliteBoxController creation limit', () => {
     // The speculative wait gets the same create snapshot as the plain path, so
     // the abort signal follows it instead of occupying its slot.
     const [, , , , snapshot, signal] = boxStateWaiter.waitForStarted.mock.calls[0]
-    expect(snapshot).toEqual({ id: creatingBox.id, state: BoxState.CREATING, errorReason: undefined })
+    expect(snapshot).toEqual({ id: creatingBox.id, state: BoxState.CREATING, errorReason: undefined, admitted: true })
     expect(signal.aborted).toBe(true)
   })
 
@@ -279,11 +279,7 @@ describe('BoxliteBoxController creation limit', () => {
     // The real waiter's settled startup failure is a BoxReadinessError; the
     // controller aborts finalize on exactly that class.
     boxStateWaiter.waitForStarted.mockRejectedValue(
-      new BoxReadinessError({
-        message: 'Box state transition failed',
-        code: 'BOX_STATE_TRANSITION_FAILED',
-        boxId: 'box-1',
-      }),
+      new BoxReadinessError({ failureCode: 'engine_unavailable' }, 'box-1'),
     )
 
     await expect(controller.createBox(authContext as never, {} as never, Context.user())).rejects.toBeInstanceOf(
@@ -318,11 +314,7 @@ describe('BoxliteBoxController creation limit', () => {
     const { controller, boxService, boxStateWaiter } = makeController(speculativeAdmission)
     boxService.create.mockResolvedValue({ ...startedBox, state: BoxState.CREATING, disk: 1 })
     boxStateWaiter.waitForStarted.mockRejectedValue(
-      new BoxReadinessError({
-        message: 'Box state transition failed',
-        code: 'BOX_STATE_TRANSITION_FAILED',
-        boxId: 'box-1',
-      }),
+      new BoxReadinessError({ failureCode: 'engine_unavailable' }, 'box-1'),
     )
 
     await expect(controller.createBox(authContext as never, {} as never, Context.user())).rejects.toBeInstanceOf(
@@ -354,11 +346,7 @@ describe('BoxliteBoxController creation limit', () => {
     const { controller, boxService, boxStateWaiter } = makeController(speculativeAdmission)
     boxService.create.mockResolvedValue({ ...startedBox, state: BoxState.CREATING, disk: 1 })
     boxStateWaiter.waitForStarted.mockRejectedValue(
-      new BoxReadinessError({
-        message: 'Box state transition failed',
-        code: 'BOX_STATE_TRANSITION_FAILED',
-        boxId: 'box-1',
-      }),
+      new BoxReadinessError({ failureCode: 'engine_unavailable' }, 'box-1'),
     )
 
     await expect(controller.createBox(authContext as never, {} as never, Context.user())).rejects.toBe(
@@ -393,17 +381,16 @@ describe('BoxliteBoxController creation limit', () => {
       ...startedBox,
       state: BoxState.ERROR,
       errorReason: 'image pull failed',
+      failureCode: 'image_pull_failed',
     })
 
-    const failure = await controller
-      .createBox(authContext as never, {} as never, Context.user())
-      .then(
-        () => undefined,
-        (error) => error,
-      )
+    const failure = await controller.createBox(authContext as never, {} as never, Context.user()).then(
+      () => undefined,
+      (error) => error,
+    )
     expect(failure).toBeInstanceOf(BoxReadinessError)
     expect((failure as { getResponse(): Record<string, unknown> }).getResponse()).toMatchObject({
-      code: 'BOX_STATE_TRANSITION_FAILED',
+      code: 'image_pull_failed',
       message: expect.stringContaining('image pull failed'),
     })
     // Exactly the one error-path read, uncached, organization-scoped.

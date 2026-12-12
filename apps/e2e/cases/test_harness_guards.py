@@ -17,16 +17,14 @@ rejects) got shipped in the first place.
 from __future__ import annotations
 
 import asyncio
+import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-import boxlite
 import pytest
 import test_checkpoints as checkpoint_case
-
 from conftest import (
     E2E_AUTO_DELETE_SECONDS,
     E2E_AUTO_STOP_SECONDS,
@@ -37,9 +35,10 @@ from conftest import (
     with_bounded_lifetime,
 )
 
+import boxlite
+
 sys.path.insert(0, str(Path(__file__).parents[1]))
 import sweep as sweep_mod  # noqa: E402
-
 
 NOW = datetime(2026, 9, 21, 12, 0, tzinfo=timezone.utc)
 

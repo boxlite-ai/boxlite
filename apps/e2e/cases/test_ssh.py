@@ -13,9 +13,10 @@ import shutil
 import subprocess
 from pathlib import Path
 
-import boxlite
 import pytest
 from boxlite.errors import InvalidStateError
+
+import boxlite
 
 BOXLITE_BIN = os.environ.get("BOXLITE_E2E_CLI", shutil.which("boxlite"))
 CLI_PROFILE = os.environ.get("BOXLITE_E2E_PROFILE", "p1")

@@ -33,22 +33,7 @@ const RETRYABLE_NETWORK_ERROR_CODES = ['ECONNRESET', 'ETIMEDOUT']
 const RUNNER_NON_JSON_ERROR_CODE = 'runner_non_json_error'
 const NON_JSON_SNIPPET_MAX_LENGTH = 180
 
-function statusCodeFrom(error: AxiosError): number | undefined {
-  return error.response?.status || (error as any).status
-}
-
-function codeFrom(error: AxiosError, data: unknown): string {
-  if (data && typeof data === 'object' && !Array.isArray(data)) {
-    const responseCode = (data as Record<string, unknown>).code
-    if (typeof responseCode === 'string' && responseCode) {
-      return responseCode
-    }
-  }
-
-  return (error as any).code || (error as any).cause?.code || 'RUNNER_API_ERROR'
-}
-
-function messageFromJson(data: Record<string, unknown>, fallback: string): string {
+function messageFromJson(data: Record<string, unknown>): string | undefined {
   const responseMessage = data.message
   if (Array.isArray(responseMessage)) {
     return responseMessage.join(', ')
@@ -59,7 +44,14 @@ function messageFromJson(data: Record<string, unknown>, fallback: string): strin
   if (typeof data.error === 'string' && data.error) {
     return data.error
   }
-  return fallback
+  if (
+    data.error &&
+    typeof data.error === 'object' &&
+    'message' in data.error &&
+    typeof data.error.message === 'string'
+  ) {
+    return data.error.message
+  }
 }
 
 function visibleTextFromMarkup(input: string): string {
@@ -165,7 +157,7 @@ export class RunnerAdapterV0 implements RunnerAdapter {
 
   public async init(runner: Runner): Promise<void> {
     if (!runner.apiUrl) {
-      throw new Error('Runner API URL is required')
+      throw new RunnerApiError('Runner API URL is required', undefined, 'config_error')
     }
     this.runner = runner
 
@@ -208,28 +200,30 @@ export class RunnerAdapterV0 implements RunnerAdapter {
       (response) => {
         return response
       },
-      (error) => {
+      (error: AxiosError) => {
         const data = error.response?.data
-        const statusCode =
-          data && typeof data === 'object' && !Array.isArray(data) && typeof data.statusCode === 'number'
-            ? data.statusCode
-            : statusCodeFrom(error)
-
+        const status = error.response?.status
         if (data && typeof data === 'object' && !Array.isArray(data) && !Buffer.isBuffer(data)) {
-          throw new RunnerApiError(
-            messageFromJson(data as Record<string, unknown>, error.message),
-            statusCode,
-            codeFrom(error, data),
-          )
+          const body = data as Record<string, unknown>
+          const message = messageFromJson(body)
+          if (message) {
+            const code = body.code ?? (body.error as { code?: unknown } | undefined)?.code
+            throw new RunnerApiError(
+              message,
+              status,
+              typeof code === 'string' ? code : code === undefined ? undefined : RUNNER_NON_JSON_ERROR_CODE,
+              Number(error.response?.headers['retry-after']),
+            )
+          }
         }
 
         if (data !== undefined && data !== null && data !== '') {
           const sanitizedMessage = sanitizedNonJsonRunnerMessage(data)
-          this.logger.warn(`Runner API returned non-JSON error (${statusCode || 'no status'}): ${sanitizedMessage}`)
-          throw new RunnerApiError(sanitizedMessage, statusCode, RUNNER_NON_JSON_ERROR_CODE)
+          this.logger.warn(`Runner API returned an invalid error (${status || 'no status'}): ${sanitizedMessage}`)
+          throw new RunnerApiError(sanitizedMessage, status, RUNNER_NON_JSON_ERROR_CODE)
         }
 
-        throw new RunnerApiError(error.message || 'Runner API request failed', statusCode, codeFrom(error, data))
+        throw new RunnerApiError(error.message || 'Runner API request failed', status, RUNNER_NON_JSON_ERROR_CODE)
       },
     )
 

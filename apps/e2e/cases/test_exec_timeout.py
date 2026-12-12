@@ -18,10 +18,10 @@ from __future__ import annotations
 import asyncio
 import time
 
-import boxlite
 import pytest
-
 from conftest import drain
+
+import boxlite
 
 
 async def _best_effort_drain(ex, timeout: float = 3.0) -> None:

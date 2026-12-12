@@ -16,7 +16,7 @@ describe('RunnerApiError', () => {
     expect(error.getResponse()).toEqual({
       statusCode: HttpStatus.BAD_GATEWAY,
       message: 'Runner API returned a non-JSON error response',
-      code: 'runner_non_json_error',
+      code: 'upstream_unavailable',
     })
     expect(error.runnerStatusCode).toBe(503)
     expect(error.statusCode).toBe(503)
@@ -35,11 +35,20 @@ describe('RunnerApiError', () => {
     expect(error.statusCode).toBe(422)
   })
 
-  it('keeps the legacy statusCode field for manager cleanup paths', () => {
+  it('retains the Runner status for manager cleanup when a Box is missing', () => {
     const error = new RunnerApiError('not found', 404, 'not_found')
 
-    expect(error.getStatus()).toBe(HttpStatus.NOT_FOUND)
+    expect(error.getStatus()).toBe(HttpStatus.BAD_GATEWAY)
     expect(error.statusCode).toBe(404)
+  })
+
+  // Notion 3.8 shared row 4: a Runner credential mismatch is the platform's own
+  // misconfiguration. A job that hit it records an internal failure, so the next
+  // request for the Box is answered 500 internal rather than a transient 503.
+  it('records a refused Runner credential as an internal failure', () => {
+    const error = new RunnerApiError('unauthorized: invalid runner token', 401, 'unauthenticated')
+
+    expect(error.failureCode).toBe('internal')
   })
 
   it('embeds a sanitized non-JSON runner response excerpt', () => {

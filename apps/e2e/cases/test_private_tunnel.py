@@ -3,7 +3,6 @@ import json
 from urllib.parse import urlsplit
 
 import pytest
-
 from network_fixtures import PORT, prepare, ready, service_box
 from preview import access, http, require
 

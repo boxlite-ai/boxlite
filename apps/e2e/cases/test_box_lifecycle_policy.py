@@ -18,9 +18,7 @@ from __future__ import annotations
 import asyncio
 import time
 
-import boxlite
 import pytest
-
 from conftest import (
     E2E_AUTO_DELETE_SECONDS,
     E2E_AUTO_STOP_SECONDS,
@@ -29,6 +27,7 @@ from conftest import (
 )
 from e2e_auth import auth_context, request_json
 
+import boxlite
 
 # The API's floor for a non-zero auto_stop (MIN_AUTO_STOP_SECONDS in
 # apps/api/src/box/constants/box-lifecycle.constants.ts). Shorter windows are

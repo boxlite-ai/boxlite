@@ -285,6 +285,35 @@ process inside a VM. The endpoints below split create / status / kill
 | `POST`   | `executions/:id/resize` | `BoxliteExecResize`     | Resize TTY (cols, rows) — TTY-only                              |
 | `DELETE` | `executions/:id`        | `BoxliteExecKill`       | Atomic kill + evict                                             |
 
+#### Runner error responses
+
+| Lifecycle route | HTTP | Code | When |
+| --- | --- | --- | --- |
+| `start`, `stop`, `destroy` | 400 | `invalid_argument` | The runner rejects an argument. |
+| `start`, `stop` | 404 | `not_found` | The runner cannot find the Box. |
+| `start`, `stop`, `destroy` | 409 | `invalid_state` | The request conflicts with current state, such as an unfinished checkpoint during start or stop. |
+| `recover` | 429 | `resource_exhausted` | The Box has exhausted its disk quota. |
+| `recover` | 503 | `upstream_unavailable` | The runner reports a temporary host or runtime failure and includes `Retry-After`. |
+
+Exec and control include `exec`, execution list and status, signal, resize, and kill.
+Every pre-upgrade attach refusal carries its code in `X-BoxLite-Error-Code`.
+
+| Route | HTTP | Code | When |
+| --- | --- | --- | --- |
+| Exec, control, attach | 400 | `invalid_argument` | The request is invalid, a signal is disallowed, or a resize targets a non-TTY execution. |
+| Control, attach | 404 | `not_found` | The execution is unavailable in this Box. |
+| Sync exec | 408 | `timeout` | The command reaches its execution time limit. |
+| Exec, control, attach | 409 | `invalid_state` | The operation conflicts with current state, including an occupied attach slot. |
+| Exec, control, attach | 409 | `stopped` | The runtime reports a stopped Box. |
+| Control | 409 | `already_exists` | The runtime reports that the resource already exists. |
+| Exec, control, attach | 410 | `session_reaped` | The runtime reports that the session has been reaped. |
+| Exec, control, attach | 429 | `resource_exhausted` | The runtime reports a resource limit such as the Box's disk quota. |
+| Exec, control, attach | 500 | `internal` | An internal failure occurs, including a missing assigned Box during attach. |
+| Exec, control, attach | 502 | `upstream_unavailable` | Runner credentials fail, or an exec or control request cannot find its assigned Box. |
+| Exec, control, attach | 503 | `upstream_unavailable` | The runtime closes, a dependency fails, or a confirmed lost attach transport still holds the slot. Confirmed host capacity failures include `Retry-After`. |
+| Exec, control, attach | 503 | `engine_unavailable` | The runtime reports an engine failure. |
+| Exec, control, attach | 504 | `timeout` | A dependency call reaches its deadline. |
+
 Inventory returns the guest's real `execution_id`, `argv`, `started_at` (Unix
 milliseconds), `tty`, and `is_main_session`. Status, signal, resize, kill, and
 attach can recover an execution absent from the runner's local manager using
@@ -318,7 +347,7 @@ pkg/api/controllers/boxlite_exec.go
 │  └─ ExecManager.ResizeTTY(id, rows, cols)   TTY-only; 400 otherwise
 pkg/api/controllers/boxlite_exec_attach.go
 └─ BoxliteExecAttach(ctx)                     GET /attach   (WebSocket upgrade)
-   ├─ ManagedExec.MarkConnected()             409 if slot already taken
+   ├─ ManagedExec.MarkConnected()             409 on occupied slot, 503 on confirmed transport loss during cleanup
    └─ runAttachLoop(parentCtx, conn, exec, boxId, execId)  4 goroutines, fail-fast cancel
       ├─ conn.SetReadDeadline(now + 45s)      45s = 3 × Ping interval; trips ReadMessage on dead peer
       ├─ conn.SetPongHandler(reset deadline)  each Pong pushes it out — until the loop is cancelled
@@ -355,13 +384,9 @@ stream broadcasters altogether: it validates `command` (non-empty), `tty: false`
 `stdin == nil`, `timeout_seconds` (`0.1`–`300.0`, default `30s`), and
 `max_output_bytes` (`1024`–`10485760`, default `1048576`) up front (`400`
 `InvalidArgumentError`), then executes `bx.Command(...)` with `Cmd{Sync: true}`
-directly via `Cmd.Exec(ctx)`. Completed runs (including non-zero and negative
-signal exit codes) return `200 SyncExecResponse`; timeouts return `408`
-`TimeoutError` (`timeout`), stopped boxes return `409` `StoppedError` (`stopped`),
-invalid-state boxes return `409` `InvalidStateError` (`invalid_state`), missing
-boxes return `404` `NotFoundError` (`not_found`), and all other SDK error codes
-map via the standard OpenAPI `ErrorModel` (`respondCopyError`, e.g., `400`
-`InvalidArgumentError`, `503` `UpstreamUnavailableError`, `500` `InternalError`).
+directly via `Cmd.Exec(ctx)`. Completed runs, including non-zero and negative
+exit codes, return `200 SyncExecResponse`. See [Runner error responses](#runner-error-responses)
+for command timeouts and dependency failures.
 
 #### Timing spans
 
@@ -410,7 +435,7 @@ transition and which entry point triggers each.
                  ┌─────────────────────────────────────┐
                  │ 2. ATTACH                           │
                  │    GET /attach (WebSocket upgrade)  │
-                 │    MarkConnected: claim slot or 409 │
+                 │    MarkConnected: claim slot      │
                  │    bidirectional pump runs          │
                  └─────┬─────────────────────────┬─────┘
                        │                         │
@@ -489,17 +514,11 @@ Notable properties:
   drop the socket — bounded at 5 s. Dropping it unilaterally strands any
   intermediary still relaying the `101`, which an external load balancer
   reports as a failed upgrade rather than as the clean exit it was.
-- **Single-attach.** A second `/attach` to an already-attached exec
-  returns HTTP 409 _before_ the WS upgrade. The slot is held until the
-  close handshake above finishes, so it can outlive the exit frame by up
-  to that bound, and a client that gives a connection up on its own has
-  to close it — Close frame, then the socket — before it reconnects, or
-  its first reconnect lands on a slot the old session still holds. The
-  server only notices a silent client when its Pings go unanswered for
-  45 s; a client that reads but never answers is told apart from a dead
-  one by the `pong_timeout` reason below. The SDK does both (it Pings on
-  connect and closes before reconnecting); a client that gets a 409
-  should surface it as "session busy" rather than retry in a tight loop.
+- **Single-attach.** An occupied slot returns 409 `invalid_state` before
+  upgrade. If the runner has confirmed transport loss and is still freeing
+  the slot, it returns 503 `upstream_unavailable`. The slot can remain held
+  after the exit frame until the close handshake finishes. The runner
+  detects a silent client when its Pings go unanswered for 45 seconds.
 
 #### Attach session logs and metrics
 
@@ -512,7 +531,7 @@ counts are logged — never headers, the request URL, stdin or output.
 | Line | Level | When |
 | --- | --- | --- |
 | `boxlite exec attach session ended` | DEBUG for `exec_done` and `client_close`, WARN otherwise, ERROR for `panic` | Every session, once |
-| `boxlite exec attach refused` | WARN | Every 409 |
+| `boxlite exec attach refused` | WARN | Attach slot claim refused |
 | `boxlite exec attach upgrade failed` | WARN | Upgrade rejected after the slot was claimed |
 
 The session-end line carries `boxId`, `execId`, `reason`, the first
@@ -536,11 +555,9 @@ A client Close that ends a running exec still includes its close details.
 | `panic` | A goroutine of the attach loop panicked. The slot is still released. |
 | `server_shutdown` | The server shut the connection down with no error reported and the exec still running. |
 
-Two counters expose the same on `/metrics`: `exec_attach_sessions_total{reason}`
-and `exec_attach_refusals_total{reason}` (`slot_occupied` or `reaping`). A
-healthy runner only adds to `exec_done` and `client_close`; a steady
-`pong_timeout` rate on its own is a client that stopped reading, not a
-network problem.
+The `/metrics` endpoint exposes these events under `exec_attach_sessions_total{reason}`
+and `exec_attach_refusals_total{reason}`. Slot refusal reasons are `slot_occupied`,
+`reaping`, and `transport_lost`.
 
 #### Reaping policy
 

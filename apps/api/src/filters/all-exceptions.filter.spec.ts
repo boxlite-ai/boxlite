@@ -5,6 +5,7 @@
  */
 
 import { ArgumentsHost, HttpStatus, NotFoundException, RequestTimeoutException } from '@nestjs/common'
+import { QueryFailedError } from 'typeorm'
 import { AllExceptionsFilter } from './all-exceptions.filter'
 import { RunnerApiError } from '../box/errors/runner-api-error'
 import { BoxCreationAdmissionUnavailableError } from '../box/errors/box-creation-limit.error'
@@ -30,6 +31,26 @@ describe('AllExceptionsFilter', () => {
       expect(json).toHaveBeenCalledWith(expect.objectContaining({ boxId: 'box-1' }))
     } else {
       expect(json.mock.calls[0][0]).not.toHaveProperty('boxId')
+    }
+  })
+
+  it.each([true, false, 'yes', undefined])('only forwards a boolean recoverable flag: %p', async (recoverable) => {
+    const json = jest.fn()
+    const status = jest.fn().mockReturnValue({ json })
+    const filter = new AllExceptionsFilter({ incrementFailedAuth: jest.fn() } as never)
+    const host = {
+      switchToHttp: () => ({
+        getResponse: () => ({ status }),
+        getRequest: () => ({ path: '/api/v1/org/boxes', url: '/api/v1/org/boxes' }),
+      }),
+    } as ArgumentsHost
+
+    await filter.catch(new RequestTimeoutException({ message: 'Startup is still pending', recoverable }), host)
+
+    if (typeof recoverable === 'boolean') {
+      expect(json).toHaveBeenCalledWith(expect.objectContaining({ recoverable }))
+    } else {
+      expect(json.mock.calls[0][0]).not.toHaveProperty('recoverable')
     }
   })
 
@@ -79,7 +100,7 @@ describe('AllExceptionsFilter', () => {
         statusCode: HttpStatus.BAD_GATEWAY,
         error: 'Bad Gateway',
         message: 'Runner API returned a non-JSON error response',
-        code: 'runner_non_json_error',
+        code: 'upstream_unavailable',
       }),
     )
   })
@@ -151,5 +172,77 @@ describe('AllExceptionsFilter', () => {
     await filter.catch(new RequestTimeoutException('Timed out waiting for box box-1 to reach started'), host)
 
     expect(json).toHaveBeenCalledWith(expect.not.objectContaining({ progress: expect.anything() }))
+  })
+
+  /**
+   * A dependency the request needed being down is an outage with a name, not a
+   * defect: the caller can retry, and 500 stays a count of bugs. Postgres names
+   * a lost connection and exhausted resources by SQLSTATE or by the socket code
+   * it failed on; the cache gives up after its retries per request.
+   */
+  it.each([
+    [
+      '[R016] a Postgres connection the server closed',
+      new QueryFailedError('select 1', [], Object.assign(new Error('server closed the connection'), { code: '57P01' })),
+      'database_error',
+    ],
+    [
+      '[R016] a Postgres that refuses connections',
+      new QueryFailedError('select 1', [], Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' })),
+      'database_error',
+    ],
+    [
+      '[R176] a connection the Postgres pool failed to make',
+      Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:5432'), { code: 'ECONNREFUSED', dependency: 'postgres' }),
+      'database_error',
+    ],
+    [
+      '[R017] a cache that exhausted its retries per request',
+      Object.assign(new Error('Reached the max retries per request limit'), { name: 'MaxRetriesPerRequestError' }),
+      'upstream_unavailable',
+    ],
+    [
+      '[R176] a socket outage without a driver attribution',
+      Object.assign(new Error('connection refused'), { code: 'ECONNREFUSED' }),
+      'upstream_unavailable',
+    ],
+  ])('answers %s with 503 and its code', async (_, failure, code) => {
+    const json = jest.fn()
+    const status = jest.fn().mockReturnValue({ json })
+    const setHeader = jest.fn()
+    const filter = new AllExceptionsFilter({ incrementFailedAuth: jest.fn() } as never)
+    const host = {
+      switchToHttp: () => ({
+        getResponse: () => ({ setHeader, status }),
+        getRequest: () => ({ path: '/api/v1/org/boxes', url: '/api/v1/org/boxes' }),
+      }),
+    } as ArgumentsHost
+
+    await filter.catch(failure, host)
+
+    expect(status).toHaveBeenCalledWith(HttpStatus.SERVICE_UNAVAILABLE)
+    expect(setHeader).toHaveBeenCalledWith('Retry-After', expect.stringMatching(/^[1-9]\d*$/))
+    expect(json).toHaveBeenCalledWith(expect.objectContaining({ statusCode: HttpStatus.SERVICE_UNAVAILABLE, code }))
+  })
+
+  it('[R018] [R078] [R139] [R151] [R157] [R166] labels a failure it cannot classify as internal', async () => {
+    const json = jest.fn()
+    const status = jest.fn().mockReturnValue({ json })
+    const setHeader = jest.fn()
+    const filter = new AllExceptionsFilter({ incrementFailedAuth: jest.fn() } as never)
+    const host = {
+      switchToHttp: () => ({
+        getResponse: () => ({ setHeader, status }),
+        getRequest: () => ({ path: '/api/v1/org/boxes', url: '/api/v1/org/boxes' }),
+      }),
+    } as ArgumentsHost
+
+    await filter.catch(new TypeError('Cannot read properties of undefined'), host)
+
+    expect(status).toHaveBeenCalledWith(HttpStatus.INTERNAL_SERVER_ERROR)
+    expect(setHeader).not.toHaveBeenCalledWith('Retry-After', expect.anything())
+    expect(json).toHaveBeenCalledWith(
+      expect.objectContaining({ statusCode: HttpStatus.INTERNAL_SERVER_ERROR, code: 'internal' }),
+    )
   })
 })

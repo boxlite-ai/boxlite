@@ -39,6 +39,7 @@ export abstract class BoxAction {
     errorReason?: string,
     daemonVersion?: string,
     recoverable?: boolean,
+    failureCode: string | null = null,
   ) {
     //  check if the lock code is still valid
     const lockKey = getStateChangeLockKey(box.id)
@@ -72,13 +73,14 @@ export abstract class BoxAction {
       updateData.runnerId = runnerId
     }
 
-    if (errorReason !== undefined) {
-      updateData.errorReason = errorReason
-      if (state === BoxState.ERROR) {
-        updateData.recoverable = recoverable ?? false
-      }
+    if (state === BoxState.ERROR) {
+      updateData.recoverable = recoverable ?? false
+      updateData.failureCode = failureCode
     }
 
+    if (errorReason !== undefined) {
+      updateData.errorReason = errorReason
+    }
     if (box.state === BoxState.ERROR && !box.errorReason) {
       updateData.errorReason = 'Box is in error state during update'
       updateData.recoverable = false
@@ -93,5 +95,27 @@ export abstract class BoxAction {
     }
 
     await this.boxRepository.update(box.id, { updateData, entity: box })
+  }
+
+  /**
+   * Records why an action could not move a Box forward. The cause is a
+   * control plane error code, or null when nothing here can say.
+   */
+  protected async failBox(
+    box: Box,
+    expectedLockCode: LockCode,
+    reason: string,
+    failureCode: string | null,
+  ): Promise<void> {
+    await this.updateBoxState(
+      box,
+      BoxState.ERROR,
+      expectedLockCode,
+      undefined,
+      reason,
+      undefined,
+      undefined,
+      failureCode,
+    )
   }
 }

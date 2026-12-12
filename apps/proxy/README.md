@@ -174,8 +174,10 @@ when the box and its service come up within 30 seconds
    that arrives during this window gets `502` on its first dial, not `box_not_running`, so it
    joins the wake in progress for that box rather than failing. The wake lasts as long as the
    shared poll, so it stays joinable even after the request that started it hangs up.
-5. The request is served once its dial succeeds. If 30 seconds pass first, the client gets `503`
-   with `Retry-After: 3` and code `BOX_STARTING`, and the start keeps going.
+5. If the guest port opens within the budget, the proxy serves the request. If startup is still
+   in progress after 30 seconds, the proxy returns `503 BOX_STARTING` with `Retry-After: 3`.
+   If the readiness request failed unexpectedly and the port stayed closed, it returns
+   `503 upstream_unavailable` with the same retry header.
 
 Only a port that passed the tunnel check reaches this path, so an undeclared port never wakes a
 box.
@@ -245,30 +247,54 @@ cannot change logs already written by the edge.
 
 | Situation                                                  | HTTP or WebSocket                                                   | `CONNECT`                    |
 | ---------------------------------------------------------- | ------------------------------------------------------------------- | ---------------------------- |
-| The API refuses the Box owner for a negative balance | `403`, code `insufficient_balance`, message `Insufficient balance. Top up your organization to continue.` | Same JSON error before the tunnel opens |
-| Inbound is disabled                                        | `403`, whatever the credential                                      | `403`, whatever the credential |
-| Inbound is enabled but the port has no active declaration  | `404`                                     | `404` |
-| A private tunnel gets no credential                        | `302` to OIDC login for HTML navigation when OIDC is configured; otherwise `401` | `401` |
-| A private tunnel gets an invalid token or platform credential, or a session from another generation | `401` | `401` |
-| A private tunnel gets ambiguous or malformed token parameters | `400`                                                            | `400`                        |
-| A cookie-authenticated cross-origin fetch, write or WebSocket upgrade | `403`                                                    | Not applicable               |
-| The tunnel access API is unavailable                       | `502`                                     | `502` |
-| The host has no `<port>-<id>` label                        | `404`, except the utility routes                                    | `400`                        |
-| The API still fails the visibility check after its retries | `400`                                                               | `502`                        |
-| A woken box, or its service, is not up after 30 s           | `503`, `Retry-After: 3`, code `BOX_STARTING`              | `503`, `Retry-After: 3`      |
-| The box is stopped and auto-resume is off                  | `503`, code `BOX_STOPPED`                                           | `503`                        |
-| The organization is suspended, or the box is in error, archived or resizing | `409`, code `BOX_UNAVAILABLE`                      | `409`                        |
-| The runner, or a running box's port, is unreachable        | `502`, code `BAD_GATEWAY`                                           | `502`                        |
+| The API refuses the Box owner for a negative balance | `403 insufficient_balance` · `Insufficient balance. Top up your organization to continue.` | Same response |
+| The preview authority, port, or encoded Box ID is malformed | `400 invalid_argument` · message describes the invalid input | `400 invalid_argument` · `invalid tunnel host` or `invalid tunnel box ID` |
+| The Box has inbound access disabled | `403 permission_denied` · `box inbound access is disabled` | Same response |
+| The Box is missing or hidden from the caller | `404 not_found` · `box not found` or the API's message | Same response |
+| The domain has no reachable binding or the port has no active tunnel | `404 not_found` · `not found: domain not found` or `tunnel not found` | `404 not_found` · `tunnel not found` |
+| A private tunnel receives no usable credential | `302` to OIDC for HTML navigation when OIDC is configured, otherwise `401 unauthenticated` · `private tunnel requires an API key, JWT, or access token` | `401 unauthenticated` · `private tunnel requires an API key, JWT, or access token` |
+| A private tunnel receives an invalid credential or a rechecked session grant has changed | `401 unauthenticated` · `invalid tunnel token`, `invalid platform credential`, or `tunnel session changed` | Same response |
+| An access token parameter is malformed or the caller supplies conflicting credentials | `400 invalid_argument` · `invalid tunnel token parameter`, `invalid tunnel token`, or `ambiguous tunnel credentials` | Same response |
+| A cookie-authenticated cross-origin request is denied | `403 permission_denied` · `cross-origin tunnel session denied` | Same response |
+| The inbound mode lookup is unavailable after retries | `503 upstream_unavailable` · `box inbound mode unavailable` or the API's message | Same response |
+| The API rejects the proxy's credential during inbound, Runner, or readiness lookup | `503 upstream_unavailable` · `box inbound mode unavailable`, `runner lookup unavailable`, or `box readiness unavailable` | Same response |
+| The inbound lookup returns an unreadable or invalid mode | `502 upstream_unavailable` · `invalid box inbound mode response`, or `504 timeout` with that message on a read deadline | Same response |
+| The domain, tunnel access, or bearer validation lookup fails | `502 upstream_unavailable` · the domain lookup error, `tunnel access unavailable`, `invalid tunnel access response`, or `platform authorization unavailable`. A typed deadline returns `504 timeout` with the same message | Same status and code. A domain lookup error uses `tunnel access unavailable` |
+| A readiness request reports a suspended organization | `403 permission_denied` · `Organization is suspended` | Same response |
+| The Box is stopped with auto-resume disabled or is in a state that prevents resume | `409 invalid_state` or `409 stopped` · the API's message, such as `Box <id> has auto-resume disabled` | Same response |
+| The API reports an engine or internal Box failure | `503 engine_unavailable` for a temporary engine failure or `500 internal` for an internal or unclassified failure · the API's message and `boxId` when supplied | Same response |
+| The API reports a customer-attributed Box failure | `400 invalid_argument`, `409 invalid_state`, `422 image_pull_failed`, or `429 resource_exhausted` · the API's message and `boxId` when supplied | Same response |
+| The API reports a non-initializing `UNKNOWN` state | `503 upstream_unavailable` · `Box <id> cannot be resumed (state: unknown)` | Same response |
+| The readiness request fails unexpectedly and the port stays closed until the wake budget ends | `503 upstream_unavailable` · `box readiness unavailable`, with `Retry-After: 3` | Same response |
+| The wake budget ends while startup is still in progress | `503 BOX_STARTING` · `box is starting; retry shortly`, with `Retry-After: 3` | Same response |
+| The runner or a running Box's port is unreachable | `502 upstream_unavailable` · `box unreachable` | Same response |
+| The proxy times out opening the Runner tunnel | `504 timeout` · `box unreachable` | Same response |
+| The proxy times out waiting for guest HTTP response headers | `504 timeout` · `box unreachable` | Guest HTTP headers are carried inside the open tunnel |
+| The proxy cannot create or renew a browser tunnel session | `500 internal` · `cannot create tunnel session` or `cannot renew tunnel session` | `CONNECT` does not issue or renew browser sessions |
+| The server cannot hand the HTTP connection to the tunnel handler | Not applicable | `500 internal` · `connection hijacking unavailable` |
+| Client connection takeover or the opening handshake fails during transport | Not applicable | The connection closes and the proxy logs a transport failure event without an HTTP status |
 
-Guest-dial failures on the HTTP path return the JSON error body that the proxy's other errors use.
-Access failures happen before the proxy wakes the box or records activity.
+HTTP and WebSocket refusals and pre-tunnel `CONNECT` refusals carry a JSON body with `message`
+and `code`. The `CONNECT` column describes the response before the tunnel opens. Once it opens,
+the proxy passes bytes through the tunnel. Inbound and tunnel authorization refusals occur before
+the proxy wakes the Box or records activity.
+
+For R025 and R029, the proxy distinguishes ProxyGuard's service-credential rejection from a
+suspended organization by matching the API message `Proxy credentials required`.
+
+The browser login routes use the same JSON fields. Invalid login arguments return
+`400 invalid_argument`. Browser-state mismatches, rejected authorization codes, and missing or
+expired handoff tickets return `401 unauthenticated`. A session lookup or final access check can
+return `403 permission_denied` or `404 not_found`. OIDC and handoff dependency failures return
+`502 upstream_unavailable`, explicit deadlines return `504 timeout`, and encoding failures
+return `500 internal`.
 
 ## Organization billing admission
 
-The proxy keeps no balance state. The API decides, and the proxy relays its refusal:
-when the tunnel-access lookup, the Box-domain lookup, or the ensure-ready call that wakes a stopped Box
-returns `403 insufficient_balance`, the proxy answers with the same JSON error before it opens a tunnel.
-A failed tunnel credential keeps its authentication error.
+The API decides whether the Box owner has sufficient balance. When tunnel access, Box-domain
+lookup, or the readiness request returns `403 insufficient_balance`, the proxy sends that JSON
+refusal to the client before forwarding the request or opening the tunnel. An invalid tunnel
+credential receives its authentication error.
 
 Traffic to a running Box continues until the Cloud API's billing stop stops the Box; its open WebSockets,
 CONNECT tunnels and SSH connections close with it. Waking it again goes through the API's balance check.

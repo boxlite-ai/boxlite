@@ -10,6 +10,7 @@ import { BoxState } from '../enums/box-state.enum'
 import { BoxCreationAdmission } from '../enums/box-creation-admission.enum'
 import { BoxConflictError } from '../errors/box-conflict.error'
 import { BoxManager } from './box.manager'
+import { RunnerApiError } from '../errors/runner-api-error'
 import { BoxDestroyedEvent } from '../events/box-destroyed.event'
 import { BoxCreatedEvent } from '../events/box-create.event'
 import { DONT_SYNC_AGAIN, SYNC_AGAIN } from './box-actions/box.action'
@@ -73,8 +74,53 @@ describe('BoxManager sync errors', () => {
     expect(boxRepository.updateWhere).toHaveBeenCalledWith(
       BOX.id,
       expect.objectContaining({
-        updateData: expect.objectContaining({ state: BoxState.ERROR, errorReason: 'explained' }),
+        updateData: expect.objectContaining({
+          state: BoxState.ERROR,
+          errorReason: 'explained',
+          failureCode: 'image_pull_failed',
+        }),
       }),
+    )
+  })
+
+  /**
+   * The cause is taken from what the failure already says. A runner that could
+   * not be reached, is not serving, or no longer holds the box is unavailable.
+   * What else it answered is not guessed, and never inherits the cause of the
+   * failure before it.
+   */
+  it.each([
+    {
+      name: 'could not be reached',
+      failure: new RunnerApiError('connect ECONNREFUSED'),
+      failureCode: 'engine_unavailable',
+    },
+    { name: 'is not serving', failure: new RunnerApiError('unavailable', 503), failureCode: 'engine_unavailable' },
+    {
+      name: 'no longer holds the box',
+      failure: new RunnerApiError('box not found', 404),
+      failureCode: 'engine_unavailable',
+    },
+    { name: 'failed inside', failure: new RunnerApiError('nil pointer', 500), failureCode: 'internal' },
+    {
+      name: 'rejected internal credentials',
+      failure: new RunnerApiError('unauthorized', 401),
+      failureCode: 'internal',
+    },
+    {
+      name: 'had no control address',
+      failure: new RunnerApiError('URL is required', undefined, 'config_error'),
+      failureCode: 'internal',
+    },
+  ])('records a runner that $name', async ({ failure, failureCode }) => {
+    const { manager, boxRepository, imagePullFailureService } = makeManager(failure)
+    imagePullFailureService.reasonFor.mockImplementation(async (_box: unknown, reason: string) => reason)
+
+    await manager.syncInstanceState(BOX.id)
+
+    expect(boxRepository.updateWhere).toHaveBeenCalledWith(
+      BOX.id,
+      expect.objectContaining({ updateData: expect.objectContaining({ state: BoxState.ERROR, failureCode }) }),
     )
   })
 
