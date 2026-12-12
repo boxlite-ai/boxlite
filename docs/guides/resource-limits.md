@@ -173,8 +173,8 @@ Go information/list calls obtain CPUs from the existing callback without supplem
 
 Persistence stores numeric `cpus`; calculations normalize it to integer millicpu.
 Main-branch integer data remains readable, but experimental non-null `cpu_limit` or `cpu_limit_millicpu` records are rejected rather than silently converted.
-Fractional archives use version 6; integer exports retain the existing version 3/4/5 selection.
-Import supports versions 1–6 and rejects newer archive versions.
+Fractional CPU archives require at least version 6; integer exports use the lowest version required by the box configuration.
+Disk-only import supports versions 1–7 and rejects unsupported or newer archive formats; see [Box archive formats](../concepts/storage.md#box-archive-formats).
 Downgrading a local database containing fractional CPUs is unsupported.
 
 Monitor consumption with `box.metrics().cpu_time_ms`.
