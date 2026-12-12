@@ -6,7 +6,14 @@ import { ExecutionScope, object, positive, retryCapacity, scopeKey } from './exe
 import { GitHubRequestError } from './github'
 import { parseResourceLabels, selectRunnerLabels } from './resource-labels'
 import { ScaleSetDiagnostics, ScaleSetEvent, ScaleSetFailure } from './scale-set-diagnostics'
-import { ActionsScaleSets, isRequestIdText, ScaleSetRemoved, ScaleSetSession, SetIdentity } from './scale-set-client'
+import {
+  ActionsScaleSets,
+  isRequestIdText,
+  ScaleSetRemoved,
+  ScaleSetSession,
+  SetIdentity,
+  SetMessage,
+} from './scale-set-client'
 import { LeaseLost, StateConflict, StateCorrupt, StateRecord } from './state/database'
 import { ExecutionLease, ListenerState, StateChange, StateCheck } from './state/store'
 
@@ -782,7 +789,7 @@ export class ScaleSetController {
         )
         const wake = lane.idlePoll
         const pollSignal = wake ? AbortSignal.any([signal, wake.signal]) : signal
-        let message
+        let message: SetMessage | null
         try {
           message = await log.during('poll', () => start.session.poll(capacity, last, pollSignal))
         } catch (error) {
