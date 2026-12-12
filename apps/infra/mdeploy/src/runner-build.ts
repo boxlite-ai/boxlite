@@ -486,7 +486,7 @@ export const buildRunner = async ({
    * from the session mstage resolved, Google's project from the stage's own
    * declaration — the same values `sst.config.ts` and `pulumi/program.ts` name
    * the bucket from. A build that staged into one and a deploy that read
-   * another would 404 on the host, from a boot script that is never rewritten.
+   * another would 404 on the host, when a host boots with that staged reference.
    */
   const prefix = `runner/${ref}`
   const destination =

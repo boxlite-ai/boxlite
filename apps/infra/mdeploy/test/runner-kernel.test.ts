@@ -17,6 +17,9 @@ import { createServer } from 'node:https'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import test, { type TestContext } from 'node:test'
+import { renderRunnerBootInstaller } from '../stack/runner-boot.ts'
+import { runnerInstallLock } from '../stack/runner-registry.ts'
+import { resolveRunnerBinary } from '../stack/runner-binary.ts'
 import { kernelDeployment } from '../stack/runner-kernel.ts'
 import {
   renderHostConvergence,
@@ -77,6 +80,7 @@ exit 2
     join(bin, 'systemctl'),
     `#!/bin/bash
 echo "$*" >> "$TEST_ROOT/events"
+if [[ "$*" == *google-startup-scripts.service* ]]; then cat "$TEST_ROOT/startup-state"; exit; fi
 if [ "$1" = is-enabled ] && [ -e "$TEST_ROOT/disabled" ]; then exit 1; fi
 if [ "$1" = is-active ] && [ -e "$TEST_ROOT/inactive" ]; then exit 3; fi
 if [ -e "$TEST_ROOT/rollback-started" ] && [ -e "$TEST_ROOT/fail-rollback-$1" ]; then exit 1; fi
@@ -87,6 +91,10 @@ fi
 if [ "$1" = restart ]; then
   mkdir -p "$TEST_ROOT/proc/1234"
   tr '\\n' '\\0' < "$TEST_ROOT/etc/kernel.env" > "$TEST_ROOT/proc/1234/environ"
+fi
+if [[ "$1" == start && -x "$TEST_ROOT/local-bin/boxlite-runner" ]]; then
+  mkdir -p "$TEST_ROOT/proc/1234"
+  ln -f "$TEST_ROOT/local-bin/boxlite-runner" "$TEST_ROOT/proc/1234/exe"
 fi
 if [ "$1" = show ]; then cat "$TEST_ROOT/main-pid" 2>/dev/null || echo 1234; fi
 exit 0
@@ -681,3 +689,121 @@ for (const [label, port] of [
     assert.throws(() => kernelDeployment(undefined, port as number), /health port.*1 to 65535/)
   })
 }
+
+
+test('explicit GCP rollback verifies an inactive Runner on disk before reporting compliance', t => {
+  const f = fixture(t)
+  const pins = { manifest: 'sha256:' + 'a'.repeat(64), archive: 'sha256:' + 'b'.repeat(64) }
+  const binary = resolveRunnerBinary({ configRoot: f.root, environment: {
+    VERSION: '1.2.1', RUNNER_ARTIFACT_SOURCE: 'release',
+    BOXLITE_RELEASE_DIGESTS: JSON.stringify({ tag: 'v1.2.1', sha: 'c'.repeat(40), runner: pins }),
+  } })
+  const scripts = renderPolicyScripts({ binary, identity: binary.identity, port: 3003, allowDowngrade: true })
+  const path = join(f.root, 'local-bin', 'boxlite-runner')
+  mkdirSync(dirname(path), { recursive: true })
+  const unit = join(f.root, 'units', 'boxlite-runner.service')
+  mkdirSync(dirname(unit), { recursive: true })
+  writeFileSync(unit, 'disabled fixture unit')
+  writeFileSync(join(f.root, 'startup-state'), 'LoadState=loaded\nType=oneshot\nActiveState=active\nSubState=exited\nResult=success\n')
+  writeFileSync(join(f.root, 'disabled'), '')
+  writeFileSync(join(f.root, 'inactive'), '')
+  const executable = 'fixture runner executable'
+  writeFileSync(path, executable, { mode: 0o755 })
+  const hash = createHash('sha256').update(executable).digest('hex')
+  const digests = pins.manifest + ' ' + pins.archive
+  for (const [receipt, storedDigests, confirmed] of [
+    ['1.2.3 ' + hash, digests, false],
+    ['', digests, false],
+    ['1.2.1 ' + '0'.repeat(64), digests, false],
+    ['1.2.1 ' + hash, 'wrong archive', false],
+    ['1.2.1 ' + hash, digests, true],
+  ] as const) {
+    writeFileSync(path + '.installed-version', receipt + '\n')
+    writeFileSync(path + '.oci-digest', storedDigests + '\n')
+    for (const [phase, script] of Object.entries(scripts)) {
+      const result = f.run(script)
+      assert.equal(result.status === 100, confirmed, phase + ': ' + result.stdout + result.stderr)
+    }
+  }
+  assert.doesNotMatch(f.events(), /^(?:start|restart|stop|enable) /m)
+  assert.equal(readFileSync(path, 'utf8'), executable)
+})
+
+for (const phase of ['validate', 'enforce'] as const) {
+  test(`explicit rollback ${phase} waits for a fetched boot installer before accepting the disk`, t => {
+    const f = fixture(t)
+    const installed = join(f.root, 'local-bin/boxlite-runner')
+    mkdirSync(dirname(installed))
+    mkdirSync(join(f.root, 'units'))
+    writeFileSync(join(f.root, 'units/boxlite-runner.service'), 'unit')
+    const identity = '1.2.1'
+    writeFileSync(join(f.root, 'identity'), identity)
+    assert.equal(f.run(kernelDeployment(f.kernel).enforce).status, 0)
+
+    const release = (version: string) => {
+      const tarballName = `runner-${version}.tar.gz`
+      const dir = join(f.root, version)
+      mkdirSync(dir)
+      writeFileSync(join(dir, 'boxlite-runner'), version, { mode: 0o755 })
+      const archive = join(f.root, 'download-' + tarballName)
+      execFileSync('tar', ['-czf', archive, '-C', dir, 'boxlite-runner'])
+      const sha = createHash('sha256').update(readFileSync(archive)).digest('hex')
+      writeFileSync(archive + '.sha256', sha + '  ' + tarballName + '\n')
+      const tarballUrl = 'https://example.test/' + tarballName
+      return { identity: version, transport: 'https' as const, source: 'release' as const, tarballName, tarballUrl, checksumUrl: tarballUrl + '.sha256' }
+    }
+    const selected = release(identity)
+    const previous = release('1.2.3')
+    const installer = (binary: typeof selected) => f.localize(renderRunnerBootInstaller(binary))
+      .replaceAll('/tmp/boxlite-runner.', join(f.root, 'tmp/boxlite-runner.'))
+    assert.equal(f.run(installer(selected)).status, 0)
+    const scripts = renderPolicyScripts({ binary: selected, identity, kernel: f.kernel, port: 3003, allowDowngrade: true })
+
+    const state = join(f.root, 'startup-state')
+    const properties = 'LoadState=loaded\nType=oneshot\nResult=success\n'
+    writeFileSync(state, properties + 'ActiveState=activating\nSubState=start\n')
+    writeFileSync(join(f.root, 'completed'), properties + 'ActiveState=inactive\nSubState=dead\n')
+    writeFileSync(join(f.root, 'old-startup.sh'), 'set -euo pipefail\n' + f.localize(runnerInstallLock) + '\n' + installer(previous))
+    // Resume the fetched script from its APT wait while OS Config is observing systemd.
+    writeFileSync(join(f.root, 'bin/sleep'), `#!/bin/bash
+set -eu
+if [[ -e "$TEST_ROOT/old-startup.sh" ]]; then
+  mv "$TEST_ROOT/old-startup.sh" "$TEST_ROOT/in-flight.sh"
+  bash "$TEST_ROOT/in-flight.sh"
+  cat "$TEST_ROOT/local-bin/boxlite-runner" > "$TEST_ROOT/late-write"
+  cp "$TEST_ROOT/completed" "$TEST_ROOT/startup-state"
+fi
+`)
+    const first = f.run(scripts[phase])
+    assert.equal(existsSync(join(f.root, 'late-write')), true, 'rollback must wait for the old startup writer')
+    assert.equal(readFileSync(join(f.root, 'late-write'), 'utf8'), previous.identity)
+    if (phase === 'validate') {
+      assert.equal(first.status, 101, first.stdout + first.stderr)
+      const repaired = f.run(scripts.enforce)
+      assert.equal(repaired.status, 100, repaired.stdout + repaired.stderr)
+    } else {
+      assert.equal(first.status, 100, first.stdout + first.stderr)
+    }
+    assert.equal(readFileSync(installed, 'utf8'), identity)
+    assert.equal(f.run(scripts.validate).status, 100)
+  })
+}
+
+test('explicit rollback withholds compliance for a failed or unreadable startup service', t => {
+  const f = fixture(t)
+  const binary = { source: 'release' as const, transport: 'https' as const, identity: '1.2.1',
+    tarballName: 'runner.tar.gz', tarballUrl: 'https://example.test/runner.tar.gz', checksumUrl: 'https://example.test/SHA256SUMS' }
+  const scripts = renderPolicyScripts({ binary, identity: binary.identity, port: 3003, allowDowngrade: true })
+  const installed = join(f.root, 'local-bin/boxlite-runner')
+  mkdirSync(dirname(installed))
+  writeFileSync(installed, 'target', { mode: 0o755 })
+  writeFileSync(installed + '.installed-version', '1.2.1 ' + createHash('sha256').update('target').digest('hex') + '\n')
+  for (const state of [undefined, 'LoadState=loaded\nType=oneshot\nActiveState=failed\nSubState=failed\nResult=exit-code\n']) {
+    if (state) writeFileSync(join(f.root, 'startup-state'), state)
+    for (const script of Object.values(scripts)) {
+      const result = f.run(script)
+      assert.notEqual(result.status, 100, 'a matching installed receipt cannot confirm an unknown startup outcome')
+      assert.match(result.stderr, /google-startup-scripts[.]service/)
+    }
+  }
+})

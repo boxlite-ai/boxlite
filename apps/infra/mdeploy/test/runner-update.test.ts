@@ -9,11 +9,19 @@
  */
 
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import test from 'node:test'
-import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { RunnerUpdateError, compareHostsIn, updateRunners, type Host } from '../src/runner-update.ts'
 import type { CommandResult, RunCommand } from '../src/upgrade-runners.ts'
+
+import { resolveRunnerBinary } from '../stack/runner-binary.ts'
+import { kernelDeployment } from '../stack/runner-kernel.ts'
+import { renderPolicyScripts } from '../stack/runner-upgrade.ts'
 
 const ok = (stdout = ''): CommandResult => ({ ok: true, status: 0, stdout, stderr: '' })
 
@@ -41,8 +49,11 @@ const awsFleet = (calls: string[][] = []): RunCommand => {
 }
 
 const gcpFleet = (calls: string[][] = []): RunCommand => {
+  const installed = resolveRunnerBinary({ configRoot: new URL('../..', import.meta.url).pathname, environment: { VERSION: '1.2.3' } })
+  const scripts = renderPolicyScripts({ binary: installed, identity: installed.identity, port: 3003 })
   return (file, args) => {
     calls.push([file, ...args])
+    if (file === 'git') return ok('a'.repeat(40))
     if (args[1] === 'instances') {
       return ok(
         JSON.stringify(
@@ -86,7 +97,7 @@ const gcpFleet = (calls: string[][] = []): RunCommand => {
               resourceGroups: [{
                 resources: [
                   ...(fleet ? [] : [{ id: 'converge-unit-environment', exec: { enforce: { script: 'preserve me' } } }]),
-                  { id: 'swap-binary', exec: { enforce: { script: 'old binary' } } },
+                  { id: 'swap-binary', exec: { validate: { interpreter: 'NONE', script: scripts.validate }, enforce: { interpreter: 'NONE', script: scripts.enforce } } },
                 ],
               }],
             },
@@ -119,8 +130,22 @@ const drive = (argv: string[], run: RunCommand, home: 'aws' | 'gcp' = 'aws') =>
     checkLogin: async () => 0,
     resolveHomeWith: (async () => ({
       identity: { home, childEnvironment: async () => ({ env: {}, expiresAt: null }) },
-      backend: {},
+      backend: {}, stateBucket: async () => 'stage-bucket',
     })) as never,
+    fetchEnv: async () => ({ source: 'store', values: {} }),
+    deployWith: async ({ manual, components, scope }) => {
+      assert.equal(components, 'runner')
+      assert.equal(scope.stage, 'dev2')
+      for (const batch of manual!.batches) {
+        run('pulumi', ['up', batch.name, batch.zone, JSON.stringify(batch.rolloutPolicies ?? batch.osPolicies)])
+        batch.waitForCompliance('new-revision')
+      }
+      run('pulumi', ['boot', manual!.binary.identity])
+      for (const batch of manual!.batches.filter(b => b.rolloutPolicies)) {
+        run('pulumi', ['confirm', batch.name, batch.zone, JSON.stringify(batch.osPolicies)])
+      }
+      return 0
+    },
     run,
     sleep: () => {},
   })
@@ -245,29 +270,28 @@ test('on GCP the canary is verified before the remaining fleet is updated', asyn
   const listed = calls.find((call) => call[2] === 'instances')
   assert.ok(listed?.some((argument) => argument.startsWith('--filter=name~^boxlite-app-dev2-runner')))
 
-  const updates = calls.filter((call) => call[3] === 'os-policy-assignments' && call[4] === 'update')
+  const updates = calls.filter(call => call[0] === 'pulumi' && call[1] === 'up')
   assert.deepEqual(
-    updates.map((call) => call[5]),
+    updates.map(call => call[2]),
     ['boxlite-app-dev2-runner-binary', 'boxlite-app-dev2-runner-binary-fleet'],
   )
-  assert.deepEqual(updates.map(call => call.find(arg => arg.startsWith('--location='))),
-    ['--location=asia-southeast1-b', '--location=asia-southeast1-a'])
+  assert.deepEqual(updates.map(call => call[3]),
+    ['asia-southeast1-b', 'asia-southeast1-a'])
   const report = calls.findIndex((call) => call[3] === 'os-policy-assignment-reports')
   assert.ok(report > calls.indexOf(updates[0]!) && report < calls.indexOf(updates[1]!))
   for (const update of updates) {
-    assert.ok(!update.includes('--async'))
-    const policy = JSON.parse(readFileSync(update.find((arg) => arg.startsWith('--file='))!.slice(7), 'utf8'))
-    const resources = policy.osPolicies[0].resourceGroups[0].resources
+    const osPolicies = JSON.parse(update[4]!)
+    const resources = osPolicies[0].resourceGroups[0].resources
     assert.deepEqual(
       resources.slice(0, -1),
-      update[5]!.endsWith('-fleet') ? [] : [{ id: 'converge-unit-environment', exec: { enforce: { script: 'preserve me' } } }],
+      update[2]!.endsWith('-fleet') ? [] : [{ id: 'converge-unit-environment', exec: { enforce: { script: 'preserve me' } } }],
     )
     assert.equal(resources.at(-1).id, 'swap-binary')
     assert.match(resources.at(-1).exec.enforce.script, /boxlite-runner/)
-    assert.equal(resources.at(-1).exec.enforce.script.includes('Cannot confirm the running Runner version'), !update[5]!.endsWith('-fleet'))
+    assert.equal(resources.at(-1).exec.enforce.script.includes('Cannot confirm the running Runner version'), !update[2]!.endsWith('-fleet'))
     assert.deepEqual(
-      policy.osPolicies.map((item: any) => item.id),
-      [update[5]!.endsWith('-fleet') ? 'runner-binary' : 'runner-enrolled-binary', 'runner-unit-env'],
+      osPolicies.map((item: any) => item.id),
+      [update[2]!.endsWith('-fleet') ? 'runner-binary' : 'runner-enrolled-binary', 'runner-unit-env'],
     )
   }
 
@@ -291,7 +315,7 @@ test('GCP refuses the legacy fleet-wide canary before writing either batch', asy
     return result
   }
   await assert.rejects(() => drive(['--stage', 'dev2'], run, 'gcp'), /mdeploy/)
-  assert.equal(calls.filter((call) => call[4] === 'update').length, 0)
+  assert.equal(calls.filter((call) => (call[0] === 'pulumi' || call[4] === 'update')).length, 0)
 })
 
 test('GCP never advances past a stale or non-compliant canary report', async () => {
@@ -309,7 +333,7 @@ test('GCP never advances past a stale or non-compliant canary report', async () 
       return result
     }
     await assert.rejects(() => drive(['--stage', 'dev2'], run, 'gcp'), /did not report compliant/)
-    assert.equal(calls.filter((call) => call[4] === 'update').length, 1)
+    assert.equal(calls.filter((call) => (call[0] === 'pulumi' || call[4] === 'update')).length, 1)
   }
 })
 
@@ -322,7 +346,7 @@ test('GCP refuses to promote another runner when the canary is stopped', async (
     return ok(JSON.stringify(JSON.parse(result.stdout).slice(1)))
   }
   await assert.rejects(() => drive(['--stage', 'dev2'], run, 'gcp'), /canary.*must be running/)
-  assert.equal(calls.filter((call) => call[4] === 'update').length, 0)
+  assert.equal(calls.filter((call) => (call[0] === 'pulumi' || call[4] === 'update')).length, 0)
 })
 
 test('--host is refused on GCP, because the policy is the whole fleet', async () => {
@@ -361,7 +385,7 @@ test('GCP rejects unscoped or cross-stage hosts and selectors before writing', a
         return result
       }
       await assert.rejects(() => drive(['--stage', 'dev2'], run, 'gcp'), /mdeploy/)
-      assert.equal(calls.filter((call) => call[4] === 'update').length, 0)
+      assert.equal(calls.filter((call) => (call[0] === 'pulumi' || call[4] === 'update')).length, 0)
     }
   }
 })
@@ -384,7 +408,7 @@ test('GCP refuses a stopped runner in a third zone before writing any assignment
     return ok(JSON.stringify(hosts))
   }
   await assert.rejects(() => drive(['--stage', 'dev2'], run, 'gcp'), /runner-3 must be running/)
-  assert.equal(calls.filter(call => call[4] === 'update').length, 0)
+  assert.equal(calls.filter(call => (call[0] === 'pulumi' || call[4] === 'update')).length, 0)
 })
 
 test('GCP refuses a fleet assignment in a zone with no matching VM before any update', async () => {
@@ -398,5 +422,109 @@ test('GCP refuses a fleet assignment in a zone with no matching VM before any up
     return result
   }
   await assert.rejects(() => drive(['--stage', 'dev2'], run, 'gcp'), /asia-southeast1-c.*no matching runner/)
-  assert.equal(calls.filter(call => call[4] === 'update').length, 0)
+  assert.equal(calls.filter(call => (call[0] === 'pulumi' || call[4] === 'update')).length, 0)
+})
+
+test('manual rollback publishes its selected boot target after policy compliance through the stage stack', async () => {
+  const calls: string[][] = []
+  const result = await drive(['--stage', 'dev2', '--version', '1.2.1', '--allow-downgrade'], gcpFleet(calls), 'gcp')
+  assert.equal(result, 0)
+  assert.deepEqual(calls.filter(call => call[0] === 'pulumi').map(call => call[1]), ['up', 'up', 'boot', 'confirm', 'confirm'])
+  for (const first of calls.filter(call => call[1] === 'up')) {
+    const final = calls.find(call => call[1] === 'confirm' && call[2] === first[2])!
+    const validator = (call: string[]) => JSON.parse(call[4]!)[0].resourceGroups[0].resources.at(-1).exec.validate.script
+    assert.notEqual(validator(first), validator(final))
+    assert.ok(validator(first).startsWith(validator(final)))
+  }
+  assert.ok(calls.every(call => !(call[0] === 'gcloud' && call[4] === 'update')))
+})
+
+
+for (const scenario of ['deployed pins', 'inconsistent kernel', 'ambiguous kernel', 'validator health override', 'enforcer health override'] as const) {
+  test(`manual rollback preflights each batch's kernel: ${scenario}`, async () => {
+    const calls: string[][] = []
+    const cloud = gcpFleet(calls)
+    const installed = resolveRunnerBinary({ configRoot: new URL('../..', import.meta.url).pathname, environment: { VERSION: '1.2.3' } })
+    const kernelFor = (fleet: boolean) => ({ sha256: (fleet ? 'a' : 'b').repeat(64), url: `https://example.test/${fleet ? 'fleet' : 'canary'}.bin` })
+    const run: RunCommand = (file, args) => {
+      const result = cloud(file, args)
+      if (args[2] !== 'os-policy-assignments' || args[3] !== 'describe') return result
+      const live = JSON.parse(result.stdout)
+      const fleet = args[4]!.endsWith('-fleet')
+      const kernel = kernelFor(fleet)
+      const scripts = renderPolicyScripts({ binary: installed, identity: installed.identity, port: fleet ? 4002 : 4001, kernel })
+      const swap = live.osPolicies[0].resourceGroups[0].resources.at(-1).exec
+      swap.validate.script = scripts.validate
+      swap.enforce.script = scripts.enforce
+      if (fleet && scenario === 'inconsistent kernel') swap.enforce.script = scripts.enforce.replaceAll(kernel.sha256, 'c'.repeat(64))
+      if (fleet && scenario === 'ambiguous kernel') swap.validate.script += kernelDeployment(kernel, 4002).setup
+      const block = kernelDeployment(kernel, 4002)
+      if (fleet && scenario === 'validator health override') {
+        swap.validate.script = scripts.validate.replace(block.setup, () => block.setup + "export KERNEL_HEALTH='http://127.0.0.1:5001/'\n")
+      }
+      if (fleet && scenario === 'enforcer health override') {
+        swap.enforce.script = scripts.enforce.replace(block.enforce, () => "readonly KERNEL_HEALTH='http://127.0.0.1:5001/'\n" + block.enforce)
+      }
+      return ok(JSON.stringify(live))
+    }
+    const deploy = () => drive(['--stage', 'dev2', '--version', '1.2.1', '--allow-downgrade'], run, 'gcp')
+    if (scenario !== 'deployed pins') {
+      await assert.rejects(deploy, /runner-binary-fleet.*kernel/i)
+      assert.ok(calls.every(call => call[0] !== 'pulumi'))
+      return
+    }
+    assert.equal(await deploy(), 0)
+    for (const update of calls.filter(call => call[1] === 'up' || call[1] === 'confirm')) {
+      const fleet = update[2]!.endsWith('-fleet')
+      const expected = kernelDeployment(kernelFor(fleet), fleet ? 4002 : 4001)
+      const swap = JSON.parse(update[4]!)[0].resourceGroups[0].resources.at(-1).exec
+      assert.ok(swap.validate.script.includes(expected.setup), 'validator must retain its deployed kernel')
+      assert.ok(swap.enforce.script.includes(expected.enforce), 'enforcer must retain its deployed kernel')
+      assert.match(swap.enforce.script, /TARGET="1\.2\.1"/)
+    }
+  })
+}
+
+test('manual rollback names a stopped canary with the wrong installed version and withholds the fleet and boot steps', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'runner-rollback-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const executable = join(dir, 'boxlite-runner')
+  const bytes = 'fixture executable'
+  writeFileSync(executable, bytes, { mode: 0o755 })
+  writeFileSync(executable + '.installed-version', '1.2.3 ' + createHash('sha256').update(bytes).digest('hex') + '\n')
+  const unit = join(dir, 'runner.service')
+  writeFileSync(unit, 'fixture unit')
+  const calls: string[][] = []
+  const cloud = gcpFleet(calls)
+  let compliant = false
+  const run: RunCommand = (file, args) => {
+    const result = cloud(file, args)
+    if (file === 'pulumi' && args[0] === 'up') {
+      const steps = JSON.parse(args[3]!).flatMap((policy: any) => policy.resourceGroups ?? [])
+        .flatMap((group: any) => group.resources)
+      const script = steps.find((step: any) => step.id === 'swap-binary').exec.validate.script
+        .replaceAll('/run/lock/', dir + '/')
+        .replaceAll('/usr/local/bin/boxlite-runner', executable)
+        .replaceAll('/etc/systemd/system/boxlite-runner.service', unit)
+      const systemctl = `systemctl() {
+  if [[ "$*" == *google-startup-scripts.service* ]]; then
+    printf '%s\\n' LoadState=loaded Type=oneshot ActiveState=inactive SubState=dead Result=success
+  else return 1; fi
+}`
+      const validated = spawnSync('bash', ['-c', systemctl + '\n' + script], { encoding: 'utf8' })
+      assert.match(validated.stderr, /Cannot verify the requested Runner 1.2.1 on disk/)
+      assert.equal(validated.signal, null)
+      compliant = validated.status === 100
+    }
+    if (args[2] === 'os-policy-assignment-reports' && !compliant) {
+      const report = JSON.parse(result.stdout)
+      report.osPolicyCompliances[0].complianceState = 'UNKNOWN'
+      return ok(JSON.stringify(report))
+    }
+    return result
+  }
+  await assert.rejects(drive(['--stage', 'dev2', '--version', '1.2.1', '--allow-downgrade'], run, 'gcp'),
+    /boxlite-app-dev2-runner did not report compliant/)
+  assert.deepEqual(calls.filter(call => call[0] === 'pulumi').map(call => call.slice(1, 3)),
+    [['up', 'boxlite-app-dev2-runner-binary']])
 })

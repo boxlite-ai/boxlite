@@ -55,6 +55,7 @@ for (const components of ['api', 'runner']) {
 
 function snapshot(version, corrupt) {
   const values = Object.fromEntries(Object.values(config.envSelectGroup).flat().map(k => [k, version]))
+  values.RUNNERS = '1'
   values.STACK_DOMAIN = '' // DNS preflight has no domain to look up in this simulation.
   const { group, key: digestKey } = config.envDigest
   values[digestKey] = corrupt ? 'bad' : digestOfGroup({
@@ -100,6 +101,7 @@ for (const intent of ['preview', 'up']) {
           targetWith: async ({ config, scope }) => gcpTarget({ config, scope, backend,
             identity: { assertUsableFor: async () => {}, childEnvironment: async () => ({ env: {} }) },
             stateBucket: async () => 'fixture', createStackWith: async input => ({
+              exportStack: async () => ({ deployment: { resources: [] } }),
               setAllConfig: async () => {},
               preview: async () => engine.push(['preview', input.envVars]),
               up: async () => engine.push(['up', input.envVars]),

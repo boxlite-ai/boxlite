@@ -29,9 +29,10 @@
  * names a published version.
  */
 
-import { mkdtempSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { randomUUID } from 'node:crypto'
+import { publishedPolicyKernel } from '../stack/runner-kernel.ts'
+import { pulumiDeploy } from './pulumi.ts'
+import { assertAddressesAreNotSpent, fetchStageEnvironment, PULUMI_GROUP, rolloutGroups } from './env.ts'
 import { parseInvocation, type Options } from 'mstage/cli'
 import { loadConfig } from 'mstage/config'
 import { resolveHome } from 'mstage/home'
@@ -41,7 +42,7 @@ import { deployRoot } from './config.ts'
 import {
   sleepSeconds,
   spawnWith,
-  upgradeFleetOverPolicy,
+  waitForPolicyCompliance,
   upgradeOne,
   type RunCommand,
   type UpgradeOneRequest,
@@ -216,20 +217,6 @@ function verifyAssignmentInventory(
 }
 
 /** The subset an operator named, or all of them. Naming one that is not there is a mistake, not a filter. */
-/**
- * Where the rewritten policy is handed to gcloud.
- *
- * A file rather than stdin: `os-policy-assignments update` takes `--file`, and
- * the scripts inside carry newlines and shell metacharacters that no command
- * line survives. Written under the OS temp directory, which is this process's
- * own and goes away with it.
- */
-const writePolicyFile = (contents: string): string => {
-  const path = join(mkdtempSync(join(tmpdir(), 'boxlite-runner-policy-')), 'policy.json')
-  writeFileSync(path, contents, { mode: 0o600 })
-  return path
-}
-
 const selected = (hosts: Host[], named: string[]): Host[] => {
   if (named.length === 0) return hosts
   const missing = named.filter((name) => !hosts.some((host) => host.label === name || host.target === name))
@@ -249,6 +236,8 @@ export type UpdateInput = {
   checkLogin?: typeof mstage
   resolveHomeWith?: typeof resolveHome
   /** Injected so a roll is provable without an account, a project or a host. */
+  deployWith?: typeof pulumiDeploy
+  fetchEnv?: typeof fetchStageEnvironment
   run?: RunCommand
   sleep?: (seconds: number) => void
 }
@@ -261,6 +250,8 @@ export const updateRunners = async ({
   checkLogin = mstage,
   resolveHomeWith = resolveHome,
   run: injectedRun,
+  deployWith = pulumiDeploy,
+  fetchEnv = fetchStageEnvironment,
   sleep = sleepSeconds,
 }: UpdateInput): Promise<number> => {
   if (argv[0] === 'help' || argv[0] === '--help') {
@@ -346,16 +337,7 @@ export const updateRunners = async ({
   log(`==> artifact: ${binary.tarballUrl}`)
   if (allowDowngrade) log('==> --allow-downgrade: a host serving something newer WILL be replaced')
 
-  /*
-   * On GCP the fleet is declared, not commanded.
-   *
-   * A deploy owns disjoint canary and fleet assignments, so a hand roll
-   * rewrites those assignments in order rather than reaching into each machine.
-   * There is no ssh here that an account outside the instance's organization could open
-   * anyway. The consequences are the two lines printed below: the roll covers
-   * the whole fleet, and it lasts until the next deploy re-asserts the identity
-   * the checkout declares.
-   */
+  // Manual GCP updates use the stage stack and verify per-host compliance between policy writes.
   if (home.identity.home === 'gcp') {
     if (named.length > 0) {
       throw new RunnerUpdateError(
@@ -373,7 +355,7 @@ export const updateRunners = async ({
     verifyAssignmentInventory(batches, scope.project as string, scope.region as string, run)
     // Preflight every batch before the first write, including migration from
     // the original assignment that selected the entire fleet.
-    const deployed = batches.map((batch) => {
+    const policies = batches.map((batch) => {
       const result = run('gcloud', [
         'compute',
         'os-config',
@@ -420,7 +402,7 @@ export const updateRunners = async ({
       const scripts = renderPolicyScripts({
         identity: binary.identity,
         binary,
-        port: RUNNER_PORT,
+        ...publishedPolicyKernel(batch.name, swaps[0].exec),
         allowDowngrade,
         requireServingVersion: resources.some(
           (resource: { id: string }) => resource.id === 'converge-unit-environment',
@@ -430,25 +412,39 @@ export const updateRunners = async ({
         validate: { interpreter: 'NONE', script: scripts.validate },
         enforce: { interpreter: 'NONE', script: scripts.enforce },
       }
-      return policy.osPolicies
+      if (typeof policy.revisionId !== 'string' || !policy.revisionId) {
+        throw new RunnerUpdateError(`Missing revision for ${batch.name}; reconcile the assignment through mdeploy`)
+      }
+      // Removing this temporary comment after metadata publication triggers a new agent evaluation.
+      const osPolicies = allowDowngrade ? structuredClone(policy.osPolicies) : policy.osPolicies
+      if (allowDowngrade) swaps[0].exec.validate.script += `# Rollback before boot publication: ${randomUUID()}\n`
+      return {
+        resourceName: batch.resourceName, name: batch.name, zone: batch.zone,
+        revision: policy.revisionId, osPolicies,
+        rolloutPolicies: allowDowngrade ? policy.osPolicies : undefined,
+        waitForCompliance: (revision: string) => {
+          waitForPolicyCompliance({
+            targets: batch.hosts.map(host => host.target), project: scope.project as string,
+            zone: batch.zone, assignment: batch.name, osPolicies: policy.osPolicies,
+            identity: binary.identity, revision, run, sleep, log,
+          })
+        },
+      }
     })
-    log('==> this rewrites the deployed policy; the next mdeploy restores the checkout’s identity')
-    for (const [index, batch] of batches.entries()) {
-      upgradeFleetOverPolicy({
-        targets: batch.hosts.map((host) => host.target),
-        identity: binary.identity,
-        project: scope.project as string,
-        zone: batch.zone,
-        assignment: batch.name,
-        osPolicies: deployed[index],
-        run,
-        sleep,
-        log,
-        writeFile: writePolicyFile,
-      })
-    }
-    log(`==> done (${hosts.length} host(s))`)
-    return 0
+    assertAddressesAreNotSpent(config)
+    const stageEnvironment = await fetchEnv({
+      config, scope, backend: home.backend, groups: [...rolloutGroups(config), PULUMI_GROUP],
+    })
+    // The shared program evaluates image references even when only Runner resources are targeted.
+    const checkout = run('git', ['-C', config.root, 'rev-parse', '--verify', 'HEAD'])
+    if (!checkout.ok) throw new RunnerUpdateError('Could not identify the deployment checkout')
+    const result = await deployWith({
+      components: 'runner', scope, config, identity: home.identity, state: { bucket: await home.stateBucket() },
+      manual: { binary, batches: policies },
+      stageEnvironment: { ...stageEnvironment.values, BOXLITE_IMAGE_TAG: checkout.stdout.trim() }, log,
+    })
+    if (result === 0) log(`==> done (${hosts.length} host(s))`)
+    return result
   }
 
   for (const [index, host] of hosts.entries()) {

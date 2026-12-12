@@ -89,33 +89,19 @@ runs:
         if [[ -n "$RELEASE_PINS" ]]; then
           printf 'BOXLITE_RELEASE_DIGESTS=%s\n' "$RELEASE_PINS" >> "$GITHUB_ENV"
         fi
-        # Build mode only when this run actually staged one. `plan` leaves the
-        # runner alone for `components: api`, so naming a build-mode binary
-        # there would point the fleet at `runner/<sha>/` in a bucket nothing
-        # wrote to — `runnerArtifactFor` composes that address without asking
-        # whether it exists, so the apply reports success and the host 404s at
-        # boot.
-        #
-        # VERSION still supplies valid program inputs for the full graph;
-        # component targeting determines which workload actually changes.
-        source=release
-        case "$COMPONENTS" in
-          *runner*) [ -z "$VERSION" ] && source=build ;;
-        esac
-        {
-          printf 'BOXLITE_IMAGE_TAG=%s\n' "$IMAGE_TAG"
-          printf 'RUNNER_ARTIFACT_SOURCE=%s\n' "$source"
-          if [ "$source" = 'build' ]; then
+        printf 'BOXLITE_IMAGE_TAG=%s\n' "$IMAGE_TAG" >> "$GITHUB_ENV"
+        # Only a Runner rollout supplies a candidate. API-only evaluation reads the installed identity from state.
+        if [[ "$COMPONENTS" == api ]]; then exit 0; fi
+        if [[ -n "$VERSION" ]]; then
+          printf 'RUNNER_ARTIFACT_SOURCE=release\n' >> "$GITHUB_ENV"
+          printf 'VERSION=%s\n' "$VERSION" >> "$GITHUB_ENV"
+        else
+          {
+            printf 'RUNNER_ARTIFACT_SOURCE=build\n'
             printf 'RUNNER_ARTIFACT_REF=%s\n' "$SHA"
             printf 'VERSION=%s\n' "${RUNNER_BUILD_VERSION:?Missing staged Runner version}"
-          elif [ -n "$VERSION" ]; then
-            # `VERSION` is the selector `stack/runner-binary.ts` honours; it
-            # strips the leading v itself. Left unset on a commit rollout that
-            # was not about the runner, where the workspace version is the
-            # release the stage already installs.
-            printf 'VERSION=%s\n' "$VERSION"
-          fi
-        } >> "$GITHUB_ENV"
+          } >> "$GITHUB_ENV"
+        fi
 
     # ----------------------------------------------------------- 1/5
     # Which cloud this stage deploys to, and where in it. One file says both,

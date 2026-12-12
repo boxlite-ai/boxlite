@@ -35,7 +35,7 @@ import { CLOUD_RUNNER_KERNEL, kernelDeployment } from './runner-kernel.ts'
 import { renderRunnerEnvironment, RUNNER_ENV_BEGIN, RUNNER_ENV_END } from './runner-environment.ts'
 import { dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { registrySetup, runnerInstallLock, recordRunnerDigest, runnerDigestFile, installedRunnerVersionFile, recordInstalledRunnerVersion, writeInstalledRunnerVersion } from './runner-registry.ts'
+import { verifiedInstalledVersion, liveIsNewer, registrySetup, runnerInstallLock, recordRunnerDigest, runnerDigestFile, installedRunnerVersionFile, recordInstalledRunnerVersion, writeInstalledRunnerVersion } from './runner-registry.ts'
 import { fetchVerifiedRunner } from './runner-binary.ts'
 import { runnerDataDiskNameFor, type RunnerBinary, type RunnerSlot } from './runners.ts'
 
@@ -212,18 +212,7 @@ export const upgradeTrigger = (
 const downgradeGuard = (source: RunnerBinary['source'], refused = 'exit 0'): string =>
   source === 'build'
     ? '# Build mode: no ordering to guard, the requested commit is the requested commit.\n'
-    : `live_is_newer() {
-  cur_core=\${CURRENT%%-*}
-  cur_core=\${cur_core%%+*}
-  tgt_core=\${TARGET%%-*}
-  if [ "$cur_core" != "$tgt_core" ]; then
-    [ "$(printf '%s\\n%s\\n' "$cur_core" "$tgt_core" | sort -V | tail -1)" = "$cur_core" ]
-    return $?
-  fi
-  # Same core, so live is a prerelease or a build of the target — both of which
-  # semver puts first, meaning they are due this upgrade.
-  return 1
-}
+    : `${liveIsNewer}
 
 if [ "\${ALLOW_DOWNGRADE:-}" != "1" ] && live_is_newer; then
   echo "WARNING: live $CURRENT is newer than target $TARGET; refusing to downgrade (set ALLOW_DOWNGRADE=1 to force)"
@@ -398,6 +387,57 @@ probe_identity() {
 
 `
 
+/** OS Config can observe a stopped unit. An explicit rollback still requires the target on disk. */
+function confirmInactiveRollback(target: UpgradeTarget): string {
+  return `if [[ ! -x /usr/local/bin/boxlite-runner ]] || ! installed=$(read_installed_version) || [[ "$installed" != "$TARGET" ]]; then
+    echo "Cannot verify the requested Runner $TARGET on disk for an inactive or uninitialized service" >&2
+    exit 1
+  fi
+  ${target.binary.release ? `${registrySetup(target.binary.release)}
+  if [[ "$(cat ${runnerDigestFile} 2>/dev/null)" != "$RUNNER_MANIFEST $RUNNER_ARCHIVE" ]]; then
+    echo "Cannot verify the requested Runner release digests on disk for $TARGET" >&2
+    exit 1
+  fi` : ''}
+  echo "Verified installed Runner $TARGET on disk"`
+}
+
+const servingSelectedArtifact = (target: UpgradeTarget) =>
+  `[ "$CURRENT" = "$TARGET" ]${target.binary.release ? ` && [ "$(cat ${runnerDigestFile} 2>/dev/null)" = "$RUNNER_MANIFEST $RUNNER_ARCHIVE" ]` : ''}`
+
+// Bind the executable hash to the same MainPID across the health probe.
+const readServingExecutable = `read_serving_executable() {
+  local pid
+  pid=$(systemctl show --property=MainPID --value boxlite-runner) || return 1
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]] || { echo 'Cannot verify Runner MainPID' >&2; return 1; }
+  executable="/proc/$pid/exe"
+  binary_sha=$(sha256sum "$executable") || return 1
+  if [[ "$(probe_identity || true)" != "$TARGET" || "$(systemctl show --property=MainPID --value boxlite-runner)" != "$pid" ]]; then
+    echo 'Runner identity changed while verifying the running executable' >&2
+    return 1
+  fi
+}`
+
+const servingMatchesInstallation = `serving_matches_installation() {
+  local record
+  record=$(read_installed_record) && [[ "\${record%% *}" == "$TARGET" ]] || return 1
+  read_serving_executable || exit 1
+  [[ "\${binary_sha%% *}" == "\${record#* }" ]]
+}`
+
+// The installation lock covers the verified archive, the on-disk check and the record write.
+const repairServingRecord = (explicitRollback: boolean) => `expected_sha=$(sha256sum "$WORK/boxlite-runner")
+disk_sha=$(sha256sum /usr/local/bin/boxlite-runner)
+if [[ "\${disk_sha%% *}" == "\${expected_sha%% *}" ]]; then
+  read_serving_executable
+  if [[ "\${binary_sha%% *}" == "\${expected_sha%% *}"${explicitRollback ? '' : ' && "$executable" -ef /usr/local/bin/boxlite-runner'} ]]; then
+    installed_identity="$TARGET"
+    ${writeInstalledRunnerVersion}
+    exit 0
+  fi
+fi
+${explicitRollback ? 'echo "Runner executable differs from verified release; replacing it"' :
+  'echo "Cannot verify the serving Runner executable for installation record" >&2; exit 1'}`
+
 /**
  * Steps 1 and 2: the two checks that mean there is nothing to do, ended however
  * the caller grades that.
@@ -409,11 +449,12 @@ probe_identity() {
  * environment after it still runs. Passing the statement rather than a code is
  * what keeps one copy of the checks.
  */
-const guards = (target: UpgradeTarget, satisfied: string, validatePolicy = false): string => `if [ ! -x /usr/local/bin/boxlite-runner ] ||
+const guards = (target: UpgradeTarget, satisfied: string, policy?: 'validate' | 'enforce'): string => `${target.requireServingVersion || (policy && target.allowDowngrade) ? readServingExecutable + '\n' : ''}${policy && target.allowDowngrade ? verifiedInstalledVersion + '\n' + servingMatchesInstallation + '\n' : ''}if [ ! -x /usr/local/bin/boxlite-runner ] ||
   [ ! -f /etc/systemd/system/boxlite-runner.service ] ||
   { ! systemctl is-enabled --quiet boxlite-runner 2>/dev/null &&
     ! systemctl is-active --quiet boxlite-runner; }; then
-  echo "still bootstrapping (binary or unit missing, or neither enabled nor active); the boot script installs $TARGET itself — nothing to do"
+  ${policy && target.allowDowngrade ? confirmInactiveRollback(target) :
+    'echo "still bootstrapping (binary or unit missing, or neither enabled nor active); the boot script installs $TARGET itself — nothing to do"'}
   ${satisfied}
 fi
 
@@ -426,10 +467,8 @@ ${target.requireServingVersion && target.binary.source === 'release' && !target.
 done
 if [ -z "$CURRENT" ]; then
   # A saved version authorizes only a forward repair of the exact installed bytes.
-  if [[ -f ${installedRunnerVersionFile} ]] &&
-     read -r installed checksum < ${installedRunnerVersionFile} &&
-     [[ "$installed" =~ ^[0-9]+\\.[0-9]+\\.[0-9]+(\\+[a-f0-9]{40})?$ && "$checksum" =~ ^[a-f0-9]{64}$ ]] &&
-     actual=$(sha256sum /usr/local/bin/boxlite-runner) && [[ "\${actual%% *}" == "$checksum" ]] &&
+  ${verifiedInstalledVersion}
+  if installed=$(read_installed_version) &&
      [[ "\${installed%%+*}" != "$TARGET" && "$(printf '%s\\n' "\${installed%%+*}" "$TARGET" | sort -V | tail -1)" == "$TARGET" ]]; then
     CURRENT="$installed"
   else
@@ -438,28 +477,16 @@ if [ -z "$CURRENT" ]; then
   fi
 fi
 ` : ''}echo "current identity: \${CURRENT:-<not serving>}"
-if [ "$CURRENT" = "$TARGET" ]${target.binary.release ? ` && [ "$(cat ${runnerDigestFile} 2>/dev/null)" = "$RUNNER_MANIFEST $RUNNER_ARCHIVE" ]` : ''}${validatePolicy ? ' && runner_kernel_matches' : ''}; then
-  ${target.requireServingVersion ? `if [[ ! -f ${installedRunnerVersionFile} ]] ||
+if ${servingSelectedArtifact(target)}${policy && target.allowDowngrade ? ' && serving_matches_installation' : ''}${policy === 'validate' ? ' && runner_kernel_matches' : ''}; then
+  ${target.requireServingVersion && !(policy && target.allowDowngrade) ? `if [[ ! -f ${installedRunnerVersionFile} ]] ||
      ! installed_binary_hash=$(sha256sum /usr/local/bin/boxlite-runner) ||
      [[ "$(cat ${installedRunnerVersionFile} 2>/dev/null)" != "$CURRENT \${installed_binary_hash%% *}" ]]; then
-    ${validatePolicy ? 'exit 101' : `(
+    ${policy === 'validate' ? 'exit 101' : `(
     WORK=$(mktemp -d)
     trap 'rm -rf "$WORK"' EXIT
     ${fetchVerifiedRunner(target.binary, 'upgrade', target.region)}
     tar -xzf "$WORK/runner.tar.gz" -C "$WORK"
-    expected_sha=$(sha256sum "$WORK/boxlite-runner")
-    # Bind the verified archive bytes to the same live MainPID throughout the health check.
-    pid=$(systemctl show --property=MainPID --value boxlite-runner)
-    [[ "$pid" =~ ^[1-9][0-9]*$ ]] || exit 1
-    executable="/proc/$pid/exe"
-    binary_sha=$(sha256sum "$executable")
-    if [[ "\${binary_sha%% *}" != "\${expected_sha%% *}" || "$(probe_identity || true)" != "$TARGET" || "$(systemctl show --property=MainPID --value boxlite-runner)" != "$pid" ||
-          ! "$executable" -ef /usr/local/bin/boxlite-runner ]]; then
-      echo "Cannot verify the serving Runner executable for installation record" >&2
-      exit 1
-    fi
-    installed_identity="$TARGET"
-    ${writeInstalledRunnerVersion}
+    ${repairServingRecord(false)}
     )`}
   fi` : ''}
   echo "already serving $TARGET; leaving the unit untouched"
@@ -469,14 +496,17 @@ fi
 `
 
 /** Steps 3 to 5, in the shell's own grading: fall off the end, or exit 1. */
-const swapSequence = (target: UpgradeTarget, refused = 'exit 0'): string => {
+const swapSequence = (target: UpgradeTarget, refused = 'exit 0', policy?: 'enforce'): string => {
   const region = target.region ?? null
   return `${downgradeGuard(target.binary.source, refused)}
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 ${fetchVerifiedRunner(target.binary, 'upgrade', region)}
 tar -xzf "$WORK/runner.tar.gz" -C "$WORK"
-test -x "$WORK/boxlite-runner" || { echo "FATAL: the tarball has no boxlite-runner binary" >&2; exit 1; }
+${policy && target.allowDowngrade ? `if ${servingSelectedArtifact(target)}; then
+  ${repairServingRecord(true)}
+fi
+` : ''}test -x "$WORK/boxlite-runner" || { echo "FATAL: the tarball has no boxlite-runner binary" >&2; exit 1; }
 
 # Back up the live binary so a failed swap or start can roll back.
 HAD_PREVIOUS=false
@@ -499,7 +529,10 @@ if install -m 0755 "$WORK/boxlite-runner" /usr/local/bin/boxlite-runner \\
   && systemctl daemon-reload \\
   && systemctl start boxlite-runner \\
   && systemctl is-active --quiet boxlite-runner \\
-  && wait_for_target; then
+  && wait_for_target${policy && target.allowDowngrade ? ` \\
+  && read_serving_executable \\
+  && expected_sha=$(sha256sum "$WORK/boxlite-runner") \\
+  && [[ "\${binary_sha%% *}" == "\${expected_sha%% *}" ]]` : ''}; then
   ${target.binary.release ? recordRunnerDigest : `installed_identity="$TARGET"\n${recordInstalledRunnerVersion}`}
   if [ "$HAD_PREVIOUS" = true ]; then rm -f /usr/local/bin/boxlite-runner.bak; fi
   echo "systemd unit: active"
@@ -516,12 +549,12 @@ fi
 `
 }
 
-export const renderUpgradePayload = (target: UpgradeTarget): string => {
+export const renderUpgradePayload = (target: UpgradeTarget, policy?: 'enforce'): string => {
   assertUpgradeTarget(target)
   return `set -euo pipefail
 (
 ${runnerInstallLock}
-${preamble(target)}${guards(target, 'exit 0')}${swapSequence(target)}
+${preamble(target)}${guards(target, 'exit 0', policy)}${swapSequence(target, 'exit 0', policy)}
 )
 ${kernelDeployment(target.kernel, target.port).enforce}`
 }
@@ -547,10 +580,30 @@ export type UpgradePolicyScripts = { validate: string; enforce: string }
  */
 const SHEBANG = '#!/bin/bash\n'
 
+// A fetched script can wait in APT before it acquires the installation lock.
+const waitForGcpStartup = `wait_for_gcp_startup() {
+  local status waited
+  for ((waited=0; waited<=600; waited+=5)); do
+    status=$(systemctl show --property=LoadState,Type,ActiveState,SubState,Result google-startup-scripts.service) || break
+    grep -qx 'LoadState=loaded' <<< "$status" && grep -qx 'Type=oneshot' <<< "$status" || break
+    if grep -Eq '^ActiveState=(active|inactive)$' <<< "$status" &&
+       grep -Eq '^SubState=(dead|exited)$' <<< "$status" && grep -qx 'Result=success' <<< "$status"; then
+      return 0
+    fi
+    if (( waited == 600 )) || ! grep -qx 'ActiveState=activating' <<< "$status"; then break; fi
+    sleep 5 || break
+  done
+  echo 'Cannot confirm google-startup-scripts.service finished before Runner rollback' >&2
+  return 1
+}
+wait_for_gcp_startup || exit 1
+`
+
 export const renderPolicyScripts = (target: UpgradeTarget): UpgradePolicyScripts => {
   assertUpgradeTarget(target)
+  const startup = target.allowDowngrade ? waitForGcpStartup : ''
   return {
-    validate: `${SHEBANG}${preamble(target)}${kernelDeployment(target.kernel, target.port).setup}${guards(target, 'exit 100', true)}echo "runner binary or kernel needs updating"
+    validate: `${SHEBANG}${startup}${target.allowDowngrade ? runnerInstallLock + '\n' : ''}${preamble(target)}${kernelDeployment(target.kernel, target.port).setup}${guards(target, 'exit 100', 'validate')}echo "runner binary or kernel needs updating"
 exit 101
 `,
     /*
@@ -562,9 +615,9 @@ exit 101
      * are exactly right — a second vocabulary. A heredoc keeps one copy of the
      * work and one place where 0 becomes 100.
      */
-    enforce: `${SHEBANG}set -u
+    enforce: `${SHEBANG}${startup}set -u
 bash <<'BOXLITE_RUNNER_UPGRADE'
-${renderUpgradePayload(target)}
+${renderUpgradePayload(target, 'enforce')}
 BOXLITE_RUNNER_UPGRADE
 status=$?
 if [ "$status" -eq 0 ]; then exit 100; fi
@@ -576,19 +629,8 @@ exit 101
 /**
  * The unit environment a host must converge on, for the keys a deploy moves.
  *
- * `BOXLITE_API_URL` and `OTEL_EXPORTER_OTLP_ENDPOINT` are written by the boot
- * script from `api.address` and the collector's own URL, and nothing changes
- * them afterwards: the script that wrote them is in `ignoreChanges` on
- * both clouds — `userDataBase64` on AWS, `metadataStartupScript` on GCP — and a
- * `protect: true` instance is never replaced. So a stage that changes its
- * domain leaves every existing host calling a name that no longer resolves, and
- * a stage whose hosts were created before it had a collector leaves them with
- * an empty endpoint, which the runner reads as "do not export" and which no
- * redeploy can reach.
- *
- * `REGISTRY_PROXY_HOST` is here for the same reason: a host booted before the
- * stage ran a registry proxy has no key for it, and nothing else would give it
- * one.
+ * Boot writes the initial API, collector and registry addresses. The policy
+ * converges the running unit when those addresses change between boots.
  *
  * The work is here, once, because two transports and one desired-state engine
  * all need it and none of them may disagree about what "converged" means. The

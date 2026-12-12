@@ -4,6 +4,28 @@ export const CLOUD_RUNNER_KERNEL = {
   sha256: '3c6cfc8015a1ba05cebabecd37967d665f2a0f81424b69f8d43d6e87feaceb92',
 }
 
+/** Read the pin from a deployed swap-binary resource before replacing its binary. */
+export function publishedPolicyKernel(assignment: string, exec?: { validate?: { script?: string }; enforce?: { script?: string } }) {
+  const validate = exec?.validate?.script
+  const enforce = exec?.enforce?.script
+  const invalid = () => new Error(assignment + ' has an unrecognized or inconsistent Runner kernel; review the policy with mdeploy')
+  if (typeof validate !== 'string' || typeof enforce !== 'string') throw invalid()
+
+  const sha256 = /^KERNEL_PATH='\/opt\/boxlite\/kernels\/([0-9a-f]{64})\/kernel\.bin'$/m.exec(validate)?.[1]
+  const url = /^      '(https:\/\/[A-Za-z0-9.-]+(?::[0-9]+)?\/[A-Za-z0-9/_.-]+)' -o "\$partial" &&$/m.exec(validate)?.[1]
+  const port = Number(/^KERNEL_HEALTH='http:\/\/127\.0\.0\.1:([1-9][0-9]{0,4})\/'$/m.exec(validate)?.[1])
+  if (!sha256 || !url || !Number.isInteger(port) || port > 65_535) throw invalid()
+
+  const kernel = { sha256, url }
+  const expected = kernelDeployment(kernel, port)
+  for (const [script, block] of [[validate, expected.setup], [enforce, expected.enforce]] as const) {
+    if (!script.includes(block)) throw invalid()
+    // Outside the generated block, a second shell assignment could change the effective pin.
+    if (/\bKERNEL_(?:HEALTH|PATH|ENV|DROPIN)\b/.test(script.replace(block, ''))) throw invalid()
+  }
+  return { kernel, port }
+}
+
 /** Shared by first boot, AWS commands and GCP policy enforcement. */
 export const kernelDeployment = (kernel = CLOUD_RUNNER_KERNEL, port = 3003) => {
   if (typeof port !== 'number' || !Number.isInteger(port) || port < 1 || port > 65_535) {

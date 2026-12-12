@@ -209,7 +209,7 @@ test('the same commit is staged under one key on either cloud, read by that clou
 
 test('a build with nowhere staged is refused before a host is created', () => {
   // Composing an address anyway would fail on the host at first boot, from a
-  // boot script that is never rewritten.
+  // boot script that references that object.
   assert.throws(
     () => resolve({ RUNNER_ARTIFACT_SOURCE: 'build', RUNNER_ARTIFACT_REF: REF }, null),
     /staged in this stage’s artifacts bucket, and this deploy was handed none/,

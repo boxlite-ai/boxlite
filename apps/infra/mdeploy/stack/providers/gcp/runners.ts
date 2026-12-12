@@ -31,6 +31,7 @@
  * one with it would take every box running on it.
  */
 
+import { grantUrn, ignoreInstanceChanges, runnerInstances, startupScript, type StartupContext } from './runner-startup.ts'
 import { randomUUID } from 'node:crypto'
 import {
   checkSecretFetchEnrollment,
@@ -246,6 +247,7 @@ export const gcpRunnerProvider =
     zone: stageZone,
     runnerZones,
     legacyFleetZone,
+    startup = { phase: 'full', resources: [] },
     placement,
     artifactsBucket,
     volumePrefix,
@@ -258,6 +260,7 @@ export const gcpRunnerProvider =
     zone: string
     runnerZones?: ReadonlyMap<string, string>
     legacyFleetZone?: string
+    startup?: StartupContext
     placement: Extract<Placement, { cloud: 'gcp' }>
     /** Where a build-mode binary is staged. Read-only, and only under `runner/`. */
     artifactsBucket: string
@@ -343,18 +346,16 @@ udevadm trigger --name-match=kvm || true`,
       },
     }
 
-    /*
-     * The staged binary, readable by the hosts and by nothing else of theirs.
-     *
-     * Only when this deploy installs one: a release comes over public HTTPS and
-     * needs no grant, and a stage that has never staged an object has no bucket
-     * for a binding to attach to — which fails the apply rather than the
-     * download. The condition is the GCS answer to the AWS policy's
-     * `arn:…:::<bucket>/runner/*`: object viewer on this bucket, under that one
-     * prefix.
-     */
+    const artifactGrant = grantUrn($app.name, $app.stage)
+    const recorded = startup.resources.filter(r => !r.delete)
+    const installedVMs = new Map(runnerInstances($app.name, $app.stage, recorded).map(r => [r.urn.split('::').at(-1)!, r]))
+    const preservePolicyGrant = startup.phase === 'api' || startup.phase === 'adopt'
+    const preserveBootGrant = preservePolicyGrant || startup.phase === 'policy' || startup.phase === 'full-policy'
+    const build = request.binary.transport === 'gcs'
+    const consumers = new Set(recorded.filter(r => r.dependencies?.includes(artifactGrant)).map(r => r.urn))
+    const hasGrant = recorded.some(r => r.urn === artifactGrant)
     const staged =
-      request.binary.transport === 'gcs'
+      (preserveBootGrant && hasGrant) || (!preservePolicyGrant && build)
         ? [
             new gcp.storage.BucketIAMMember('RunnerArtifactsRead', {
               bucket: artifactsBucket,
@@ -458,7 +459,7 @@ udevadm trigger --name-match=kvm || true`,
     }))
 
     const instances = assignments.map(({ slot, token, zone }) => {
-      const userData = $resolve([
+      const userData = () => $resolve([
         request.apiUrl,
         request.otlpUrl,
         $resolve(Object.values(request.secrets)),
@@ -536,94 +537,77 @@ udevadm trigger --name-match=kvm || true`,
         { ignoreChanges: ['size', 'provisionedIops', 'provisionedThroughput'], protect: true },
       )
 
-      return new gcp.compute.Instance(
-        slot.resourceName,
-        {
-          name: slot.nameTag,
-          project,
-          zone,
-          machineType: request.machineTypes?.[request.size] ?? MACHINE[request.size],
-          // Explicitly, or the device is absent on a machine that can host it.
-          advancedMachineFeatures: { enableNestedVirtualization: request.nestedVirtualization },
-          bootDisk: {
-            initializeParams: { image: IMAGE, size: request.rootDiskGb, type: DISK_TYPE },
-          },
-          // Attached at create only: see `ignoreChanges` below.
-          attachedDisks: [{ source: dataDisk.id, deviceName: DATA_DISK_DEVICE }],
-          networkInterfaces: [
-            {
-              subnetwork: placement.subnetwork,
-              /*
-               * No external address, and so image pulls go out through Cloud
-               * NAT rather than each host's own.
-               *
-               * The AWS side gives a runner a public address because it pulls
-               * box images constantly and a shared NAT is a shared throughput
-               * ceiling. That reasoning does not survive contact with
-               * `constraints/compute.vmExternalIpAccess`: an organization that
-               * forbids external addresses refuses the instance outright —
-               * `Constraint … violated`, at create — so the choice is Cloud NAT
-               * or no fleet. Cloud NAT it is, and if the ceiling ever bites,
-               * the fix is more NAT addresses rather than a policy exemption
-               * per host.
-               */
-            },
-          ],
-          serviceAccount: { email: placement.serviceAccount, scopes: ['cloud-platform'] },
-          /*
-           * OS Login, explicitly, because the in-place binary upgrade signs in.
-           *
-           * Without it gcloud falls back to writing an SSH key into project-wide
-           * metadata, which grants that key every instance in the project and
-           * outlives the deploy that wrote it. With it, access is an IAM
-           * question — `roles/compute.osAdminLogin`, which `bootstrap/gcp.ts`
-           * grants the deployer alone — and the key gcloud mints is scoped to
-           * that identity and expires.
-           */
-          metadata: {
-            'enable-oslogin': 'TRUE',
+      const vm = installedVMs.get(slot.resourceName)
+      const bootNeedsGrant = preserveBootGrant && vm ? consumers.has(vm.urn) : build
+      const args = {
+        name: slot.nameTag,
+        project,
+        zone,
+        machineType: request.machineTypes?.[request.size] ?? MACHINE[request.size],
+        // Explicitly, or the device is absent on a machine that can host it.
+        advancedMachineFeatures: { enableNestedVirtualization: request.nestedVirtualization },
+        bootDisk: {
+          initializeParams: { image: IMAGE, size: request.rootDiskGb, type: DISK_TYPE },
+        },
+        // Attached at create only: see `ignoreChanges` below.
+        attachedDisks: [{ source: dataDisk.id, deviceName: DATA_DISK_DEVICE }],
+        networkInterfaces: [
+          {
+            subnetwork: placement.subnetwork,
             /*
-             * The OS Config agent, asked for by the host itself.
+             * No external address, and so image pulls go out through Cloud
+             * NAT rather than each host's own.
              *
-             * A project may carry `enable-osconfig=PER-VM`, which is VM
-             * Manager's own default when it is turned on for a project — and it
-             * means exactly this: nothing runs unless the instance says so. A
-             * fleet that relied on the project-wide `TRUE` would look configured
-             * and report no inventory at all, which is also what an upgrade
-             * policy that never reaches a host looks like.
-             *
-             * Metadata is an in-place update, so this lands on hosts that
-             * already exist — the only channel that does, for a machine whose
-             * boot script is frozen and which is never replaced.
+             * The AWS side gives a runner a public address because it pulls
+             * box images constantly and a shared NAT is a shared throughput
+             * ceiling. That reasoning does not survive contact with
+             * `constraints/compute.vmExternalIpAccess`: an organization that
+             * forbids external addresses refuses the instance outright —
+             * `Constraint … violated`, at create — so the choice is Cloud NAT
+             * or no fleet. Cloud NAT it is, and if the ceiling ever bites,
+             * the fix is more NAT addresses rather than a policy exemption
+             * per host.
              */
-            'enable-osconfig': 'TRUE',
           },
-          // The boot script is base64 on AWS and plain text here, which is the
-          // one place the two clouds want the same value differently.
-          metadataStartupScript: userData.apply((encoded: string) =>
+        ],
+        serviceAccount: { email: placement.serviceAccount, scopes: ['cloud-platform'] },
+        /*
+         * OS Login, explicitly, because the in-place binary upgrade signs in.
+         *
+         * Without it gcloud falls back to writing an SSH key into project-wide
+         * metadata, which grants that key every instance in the project and
+         * outlives the deploy that wrote it. With it, access is an IAM
+         * question — `roles/compute.osAdminLogin`, which `bootstrap/gcp.ts`
+         * grants the deployer alone — and the key gcloud mints is scoped to
+         * that identity and expires.
+         */
+        metadata: {
+          'enable-oslogin': 'TRUE',
+          /*
+           * The OS Config agent, asked for by the host itself.
+           *
+           * A project may carry `enable-osconfig=PER-VM`, which is VM
+           * Manager's own default when it is turned on for a project — and it
+           * means exactly this: nothing runs unless the instance says so. A
+           * fleet that relied on the project-wide `TRUE` would look configured
+           * and report no inventory at all, which is also what an upgrade
+           * policy that never reaches a host looks like.
+           */
+          'enable-osconfig': 'TRUE',
+          'startup-script': startupScript(vm, startup, () => userData().apply((encoded: string) =>
             Buffer.from(encoded, 'base64').toString('utf8'),
-          ),
-          labels: { [RUNNER_LABEL]: runnerLabelValue(slot.controlPlaneRunnerName), 'boxlite-stage': $app.stage },
-          // A host holds boxes. A teardown that took one with it would take
-          // every box running on it.
-          deletionProtection: true,
+          )),
         },
-        {
-          // The boot script is the one written at create, and a newer image or a
-          // version bump must not replace a machine with running boxes on it: both
-          // are landed on a live host out of band, one at a time. The data disk is
-          // fixed at create too, because the provider applies any edit to an
-          // attachment by detaching the disk from the running host. A host created
-          // before it existed never gets it until it is destroyed and recreated.
-          // Machine sizing applies at creation; existing hosts retain their CPU and memory.
-          ignoreChanges: ['machineType', 'bootDisk', 'metadataStartupScript', 'attachedDisks'],
-          protect: true,
-          // The read grant among them: a host whose boot script fetches the
-          // staged object before the binding exists downloads nothing, and
-          // nothing retries that boot until the host restarts.
-          dependsOn: [...dependsOn, ...staged],
-        },
-      )
+        labels: { [RUNNER_LABEL]: runnerLabelValue(slot.controlPlaneRunnerName), 'boxlite-stage': $app.stage },
+        // A host holds boxes. A teardown that took one with it would take
+        // every box running on it.
+        deletionProtection: true,
+      }
+      return new gcp.compute.Instance(slot.resourceName, args, {
+        ignoreChanges: ignoreInstanceChanges(vm, startup.phase, args),
+        protect: true,
+        dependsOn: [...dependsOn, ...(bootNeedsGrant ? staged : [])],
+      })
     })
 
     /*
@@ -708,11 +692,7 @@ udevadm trigger --name-match=kvm || true`,
     }
 
     /*
-     * How a new binary reaches the hosts above, which the boot script cannot.
-     *
-     * `metadataStartupScript` is fixed at create and the instance
-     * is protected, so a deploy that changes the binary changes nothing on a
-     * host that already exists — "at boot" means "never" here.
+     * The guest agent upgrades a running host; the metadata script runs on its next boot.
      *
      * Declared as a desired state rather than pushed as a command: the OS
      * Config agent on each host evaluates `validate` and runs `enforce` only
@@ -813,6 +793,11 @@ udevadm trigger --name-match=kvm || true`,
     let previousBatch: any
     for (const batch of runnerPolicyBatches({ app: $app.name, stage: $app.stage }, assignments, host => host.zone)) {
       const { enrolledResources, unitEnvResources } = resourcesByZone.get(batch.zone)!
+      const policyUrn = `urn:pulumi:${$app.stage}::${$app.name}::gcp:osconfig/osPolicyAssignment:OsPolicyAssignment::${batch.resourceName}`
+      const manual = startup.manualPolicy
+      const selected = manual?.resourceName === batch.resourceName
+      const retainGrant = preservePolicyGrant || (manual !== undefined && !selected)
+      const policyGrant = (retainGrant ? consumers.has(policyUrn) : build) ? staged : []
       previousBatch = new gcp.osconfig.OsPolicyAssignment(
         batch.resourceName,
         {
@@ -828,7 +813,7 @@ udevadm trigger --name-match=kvm || true`,
               labels: { [RUNNER_LABEL]: runnerLabelValue(slot.controlPlaneRunnerName), 'boxlite-stage': $app.stage },
             })),
           },
-          osPolicies: [
+          osPolicies: selected ? $util.secret(manual.osPolicies) : [
             {
               id: request.deploySecretFetch ? ENROLLED_RUNNER_POLICY : 'runner-binary',
               mode: 'ENFORCEMENT',
@@ -867,9 +852,10 @@ udevadm trigger --name-match=kvm || true`,
           skipAwaitRollout: false,
         },
         {
+          ...(selected && { ignoreChanges: ['rollout', 'instanceFilter'] }),
           aliases: batch.zone === legacyFleetZone && batch.resourceName !== 'RunnerBinary' ? [{ name: 'RunnerBinaryFleet' }] : [],
-          // Scoped updates skip the VM resources, so artifact access is also a direct prerequisite.
-          dependsOn: [...instances, ...dependsOn, ...staged, ...(previousBatch ? [previousBatch] : [])],
+          // The policy may publish before existing boot metadata changes.
+          dependsOn: [...instances, ...dependsOn, ...policyGrant, ...(previousBatch ? [previousBatch] : [])],
           customTimeouts: { create: '40m', update: '40m' },
         },
       )

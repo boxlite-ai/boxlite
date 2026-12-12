@@ -72,9 +72,35 @@ It inventories assignments across the region to detect policies left behind by m
 
 Runner labels must be unique after normalization, and every zonal assignment must select its exact stage and runners.
 
-The command updates the canary first, then each fleet assignment in order.
+The command uses the same Pulumi stack as mdeploy to update the canary first, then each fleet assignment in order.
 For each rollout it waits up to 900 seconds for every targeted host to report every policy as `COMPLIANT` at the updated revision.
 A failed update, non-compliant policy, missing report or stale revision stops progression.
+
+With `--allow-downgrade`, both policy revisions check the GCE startup service before validating or installing the binary. If a fetched startup script is still running, the host waits up to ten minutes without holding the installation lock. A failed or unreadable startup service leaves the host unconfirmed.
+
+After startup finishes, an explicit rollback checks the serving version and release digests under the installation lock. Even when the installation record matches the disk file, both policy phases hash the executable of the systemd MainPID and recheck the PID and health response.
+
+Two builds can report the same version. If the process still runs the previous build, validation requests enforcement. Enforcement replaces it and verifies the restarted executable against the selected archive before reporting success.
+
+Boot verifies the new archive before removing the previous OCI digest and replacing the executable. A release publishes its new digest after writing the installation record. A staged build clears the previous release digest as well.
+
+If the digest write fails, boot stops. Explicit rollback waits for successful startup and then fetches the selected release when its digest is missing. The host must verify the release and publish its digest before reporting success.
+
+If the installation record is missing or stale, the host verifies the selected archive and compares its executable with the disk file and the running systemd MainPID.
+
+Matching bytes and stable health and MainPID checks let the host repair the record without stopping the Runner. If the executable bytes differ, rollback uses the same verified archive for replacement. An unreadable process or a MainPID change during verification leaves the host unconfirmed.
+
+A disabled and stopped Runner can satisfy the binary policy only when its installed executable and release records verify the requested version. A missing or mismatched record leaves that host unconfirmed. The batch timeout lists the outstanding hosts.
+
+Before the canary, a manual release reads the kernel URL, SHA-256 and health port from each assignment’s binary policy. The validation and enforcement scripts must agree on a recognized kernel configuration. An additional reference to a managed kernel setting outside its generated block stops the command and names the assignment. For example, a second `KERNEL_HEALTH` assignment can change the validator’s effective port.
+
+A manual release also checks the recorded startup installer for every VM. An unrecognized or locally modified installer stops the rollout and names the VM. Use a standard `mdeploy --components runner` deployment to publish a recognized installer after reviewing the pending configuration.
+
+After the final batch, the stack changes only the artifact installer in each VM’s startup metadata. For example, a host deployed with `KRUN_USE_THP=0` retains that setting even if the stage store already requests `1`. Direct console edits and older tools can bypass the stack lock.
+
+With `--allow-downgrade`, boot publication starts a second OS Config rollout. Each batch must report compliance at the new assignment revision before the command returns success. A canary that reinstalls the old version during a reboot must converge again.
+
+Allow time for the extra canary and fleet rollouts, including up to 900 seconds per batch waiting for host reports after its assignment update. If confirmation fails, the boot target may already have changed. Retry the explicit rollback to confirm the selected release.
 
 Repair a canary THP failure before retrying, even if the binary swap finished.
 The command refuses `--host`, and the next mdeploy reasserts the checkout's policy target.

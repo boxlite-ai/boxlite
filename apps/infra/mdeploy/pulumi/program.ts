@@ -22,9 +22,10 @@
  * credentials to deploy at all.
  */
 
+import type { ManualPolicy, RunnerPhase } from '../stack/providers/gcp/runner-startup.ts'
 import type { Components } from '../src/components.ts'
 import { readStackEnvironment } from '../src/stack-env.ts'
-import { gcpRunnerArtifactsBucket, resolveRunnerBinary } from '../stack/runner-binary.ts'
+import { gcpRunnerArtifactsBucket, resolveRunnerBinary, type ResolvedRunnerBinary, type RunnerBinarySelector } from '../stack/runner-binary.ts'
 import type { deployStack } from '../stack/index.ts'
 
 export class PulumiProgramError extends Error {
@@ -154,6 +155,12 @@ export const installGlobals = ({
 }
 
 export type ProgramInput = {
+  phase?: RunnerPhase
+  preview?: boolean
+  manualBoot?: ReadonlyMap<string, string>
+  manualBinary?: ResolvedRunnerBinary
+  manualPolicy?: ManualPolicy
+  installedRunner?: RunnerBinarySelector
   components: Components
   /** The app and stage this deploy is for. Both name the state it adopts. */
   app: string
@@ -208,6 +215,12 @@ export const gcpProgram =
     cwd,
     loadModules: load = loadModules,
     deployStackWith,
+    manualBinary,
+    manualBoot,
+    manualPolicy,
+    installedRunner,
+    phase = components === 'api' ? 'api' : 'full',
+    preview = false,
   }: ProgramInput) =>
   async (): Promise<ProgramOutputs> => {
     const modules = await load()
@@ -250,24 +263,33 @@ export const gcpProgram =
     const artifactsBucket = gcpRunnerArtifactsBucket({ app, stage, project })
 
     /*
-     * Which runner binary this deploy installs, from the checkout.
+     * API-only updates use the installed identity. Runner rollouts select their candidate from the checkout.
      *
      * The same function `sst.config.ts` calls, so one commit resolves to one
      * binary on both clouds — a release over public HTTPS, or the object this
      * stage staged for one commit, which is `gs://` here and `s3://` there.
      */
-    const runnerBinary = resolveRunnerBinary({
+    const runnerBinary = manualBinary ?? resolveRunnerBinary({
+      installed: installedRunner,
       environment,
       configRoot: config.root,
       staging: { cloud: 'gcp', bucket: artifactsBucket },
     })
 
     const { legacyFleetZoneFromState, runnerZonesFromState } = await import('../stack/providers/gcp/runner-zones.ts')
-    const resources = components === 'api' ? undefined : await readResources()
-    const runnerZones = resources && runnerZonesFromState({
+    const resources = await readResources()
+    if (phase === 'boot' && !preview) {
+      const { installedRunnerSelector } = await import('../src/components.ts')
+      const published = installedRunnerSelector({ app, stage, resources, environment })
+      const identity = published.kind === 'build' ? `${published.version}+${published.ref}` : published.version
+      if (identity !== runnerBinary.identity) throw new Error('Runner policy and boot artifact differ; retry the deployment')
+    }
+    // The installed VMs identify the API-only policy graph even while a disk operation is pending.
+    const placementResources = components === 'api' ? resources.filter(r => r.type === 'gcp:compute/instance:Instance') : resources
+    const runnerZones = runnerZonesFromState({
       app, stage, region, fleet: stackEnvironment.runnerFleet,
       defaultZone: config.runners.runnerZone ?? zoneIn(region, zone),
-      resources,
+      resources: placementResources,
     })
     const outputs = deployStack({
       providers: gcpStackProviders({
@@ -281,7 +303,8 @@ export const gcpProgram =
         // 30 characters and `mstage.env.json` is where that abbreviation lives.
         appShort: stageConfig.appShort,
         runnerZones,
-        legacyFleetZone: resources && legacyFleetZoneFromState(app, stage, resources),
+        startup: { phase, resources, preview, manualPolicy, manualBoot },
+        legacyFleetZone: legacyFleetZoneFromState(app, stage, resources),
         zone,
         domain: stackEnvironment.domain,
         dashboardDomain: stackEnvironment.dashboardDomain,

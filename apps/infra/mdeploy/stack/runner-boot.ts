@@ -37,7 +37,7 @@
  * the wrapper fetches it like any other secret.
  */
 
-import { registrySetup, runnerInstallLock, recordRunnerDigest, recordInstalledRunnerVersion } from './runner-registry.ts'
+import { liveIsNewer, verifiedInstalledVersion, registrySetup, runnerInstallLock, runnerDigestFile, recordRunnerDigest, recordInstalledRunnerVersion } from './runner-registry.ts'
 import { fetchVerifiedRunner, type RunnerArtifact } from './runner-binary.ts'
 import { kernelDeployment } from './runner-kernel.ts'
 import { renderRunnerEnvironment } from './runner-environment.ts'
@@ -45,10 +45,8 @@ import { renderRunnerEnvironment } from './runner-environment.ts'
 /**
  * Where the unit environment lives on a host.
  *
- * Named because two things write it: the boot script here, and the OS policy
- * in `runner-upgrade.ts` that converges it afterwards. A host created before its
- * stage changed domain has no other way to be told — it only ever has the boot
- * script it was created with: `metadataStartupScript` is in `ignoreChanges`.
+ * Boot writes the initial environment. The OS policy in runner-upgrade.ts
+ * updates a running service when its configuration changes.
  */
 export const RUNNER_ENV_FILE = '/etc/boxlite/runner.env'
 
@@ -121,6 +119,35 @@ export type BootInput = {
   reservedEnvironment?: readonly string[]
 }
 
+export function renderRunnerBootInstaller(binary: BootInput['binary'], region: string | null = null): string {
+  if (!/^[0-9]+\.[0-9]+\.[0-9]+(?:\+[a-f0-9]{40})?$/.test(binary.identity)) {
+    throw new Error('Invalid Runner boot identity')
+  }
+  return `${binary.transport === 'https' ? `${verifiedInstalledVersion}
+${liveIsNewer}
+boot_install_allowed() {
+  local CURRENT TARGET='${binary.identity}'
+  if [[ ! -e /usr/local/bin/boxlite-runner && ! -L /usr/local/bin/boxlite-runner ]]; then return 0; fi
+  if ! CURRENT=$(read_installed_version); then
+    echo "Cannot verify installed Runner version; keeping its executable" >&2
+    return 1
+  fi
+  if live_is_newer; then
+    echo "Keeping newer installed Runner $CURRENT at boot (requested $TARGET)" >&2
+    return 1
+  fi
+}
+if boot_install_allowed; then` : ''}
+${binary.release ? registrySetup(binary.release) : ''}
+${fetchVerifiedRunner(binary, 'boot', region)}
+rm -f ${runnerDigestFile}
+tar -xzf /tmp/boxlite-runner.tar.gz -C /usr/local/bin/
+rm -f /tmp/boxlite-runner.tar.gz /tmp/boxlite-runner.sha256
+chmod +x /usr/local/bin/boxlite-runner
+${binary.release ? recordRunnerDigest : `installed_identity='${binary.identity}'\n${recordInstalledRunnerVersion}`}
+${binary.transport === 'https' ? 'fi' : ''}`
+}
+
 /**
  * The boot script, base64-encoded the way both clouds want it.
  *
@@ -150,9 +177,6 @@ export const renderRunnerBoot = (input: BootInput): string => {
     ...platform.unitEnvironment,
   }
 
-  if (!/^[0-9]+\.[0-9]+\.[0-9]+(?:\+[a-f0-9]{40})?$/.test(input.binary.identity)) {
-    throw new Error('Invalid Runner boot identity')
-  }
   const script = `#!/bin/bash
 exec > /var/log/runner-setup.log 2>&1
 # Fail fast and loud: a half-finished bootstrap must not leave a runner that
@@ -209,12 +233,7 @@ ${platform.prepareKvm}
 [ -e /dev/kvm ] || { echo "FATAL: /dev/kvm is absent; this host cannot run boxes" >&2; exit 1; }
 
 ${runnerInstallLock}
-${input.binary.release ? registrySetup(input.binary.release) : ''}
-${fetchVerifiedRunner(input.binary, 'boot', region)}
-tar -xzf /tmp/boxlite-runner.tar.gz -C /usr/local/bin/
-rm -f /tmp/boxlite-runner.tar.gz /tmp/boxlite-runner.sha256
-chmod +x /usr/local/bin/boxlite-runner
-${input.binary.release ? recordRunnerDigest : `installed_identity='${input.binary.identity}'\n${recordInstalledRunnerVersion}`}
+${renderRunnerBootInstaller(input.binary, region)}
 
 ${kernelDeployment().install}
 
