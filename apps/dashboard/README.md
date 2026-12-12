@@ -199,6 +199,22 @@ The Dashboard uses the last confirmed consent while a preference is saving. If t
 
 See the [Settings switch](review-assets/product-analytics/settings.png).
 
+#### Session recordings and error reports
+
+The same grant covers masked session recordings and unhandled browser errors. The notice is version 2, so a grant saved under version 1 is asked again; a saved refusal still applies.
+
+Recording starts only after the API confirms the scoped grant, not on the pending checkbox. The Console then loads the bundled posthog-js recorder and error capture and routes every posthog-js request, flags included, through the API relay at `/api/analytics/organizations/<id>/posthog/`. The relay checks membership and both grants before forwarding (see the [API relay](../api/README.md#console-recordings-relay)).
+
+A recording keeps page layout only:
+
+- Every text node and input is masked; terminals (`.xterm`), iframes, canvases and videos are blocked.
+- Page URLs become the route template, such as `https://<console>/dashboard/apps/:appId`.
+- Console logs, network headers and bodies are never recorded. The options are pinned in `src/lib/console-recording.ts`, so PostHog project settings cannot widen them. Sampling and minimum duration follow the PostHog project.
+
+Error reports keep the route template, drop referrers and breadcrumb steps, and strip query strings and fragments from URLs in error messages.
+
+Withdrawal, an organization switch or sign-out stops recording and error capture and returns posthog-js to the PostHog host. PostHog storage stays in memory, so each page load starts a new recording.
+
 ## Managed checkpoints
 
 **Boxes → Checkpoints** lists reusable disk archives captured from eligible stopped Boxes.

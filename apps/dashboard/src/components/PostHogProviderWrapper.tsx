@@ -5,6 +5,7 @@
  */
 
 import { useConfig } from '@/hooks/useConfig'
+import { beforeSend, recordingOptions } from '@/lib/console-recording'
 import { PostHogProvider } from 'posthog-js/react'
 import { FC, ReactNode } from 'react'
 
@@ -33,7 +34,8 @@ export const PostHogProviderWrapper: FC<PostHogProviderWrapperProps> = ({ childr
         autocapture: false,
         capture_pageview: false,
         capture_pageleave: false,
-        disable_session_recording: true,
+        opt_out_capturing_by_default: true,
+        ...recordingOptions,
         capture_exceptions: false,
         capture_performance: false,
         disable_external_dependency_loading: true,
@@ -42,8 +44,9 @@ export const PostHogProviderWrapper: FC<PostHogProviderWrapperProps> = ({ childr
         disable_web_experiments: true,
         save_referrer: false,
         store_google: false,
-        // Flag evaluation uses this client. Console events use a separate HTTP sender.
-        before_send: () => null,
+        // Flags use this client. Console events use a separate HTTP sender; recordings and
+        // exceptions start only after a verified grant (useConsoleRecording).
+        before_send: beforeSend,
       }}
     >
       {children}

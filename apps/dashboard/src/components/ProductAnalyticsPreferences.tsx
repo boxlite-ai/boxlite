@@ -6,6 +6,7 @@ import { useApi } from '@/hooks/useApi'
 import { useConfig } from '@/hooks/useConfig'
 import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
 import { useConsoleAnalytics } from '@/hooks/useConsoleAnalytics'
+import { useConsoleRecording } from '@/hooks/useConsoleRecording'
 import { clearSignupSource, takeSignupSource } from '@/lib/signup-attribution'
 import { Button } from '@/components/ui/button'
 import { Switch } from '@/components/ui/switch'
@@ -75,6 +76,8 @@ function AccountPreference({
   const allowed = query.data?.allowed
   // Keep the local Console opt-in separate from the saved preference for signup attribution.
   useConsoleAnalytics(organizationId, query.isError ? null : (optedInAt ?? query.data?.enabledFrom))
+  // Recording waits for the saved, scoped grant rather than the pending local selection.
+  useConsoleRecording(organizationId, query.isError ? null : query.data?.enabledFrom)
 
   useEffect(() => {
     const source = takeSignupSource(sub, query.isError ? undefined : allowed)
@@ -151,7 +154,7 @@ export function WelcomeAnalyticsConsent() {
       />
       <div>
         <label htmlFor="welcome-product-analytics" className="cursor-pointer text-body leading-6">
-          Share Console/Feature usage with PostHog to help improve BoxLite.
+          Share Console/Feature usage, masked session recordings and error reports with PostHog to help improve BoxLite.
         </label>
         {choice.loadError && (
           <p role="alert" className="mt-2 text-meta text-destructive">
@@ -177,8 +180,8 @@ export function ProductAnalyticsSettings() {
             Product analytics
           </label>
           <p id="analytics-scope" className="mt-1 max-w-lg text-meta text-muted-foreground">
-            Share usage with PostHog for your account and the organizations you created. Other members must also agree
-            before their activity is shared.
+            Share usage, masked session recordings and error reports with PostHog for your account and the organizations
+            you created. Other members must also agree before their activity is shared.
           </p>
         </div>
         <div className="flex items-center gap-2">

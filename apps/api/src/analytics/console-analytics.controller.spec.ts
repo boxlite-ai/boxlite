@@ -13,6 +13,7 @@ import { swapMessageAndObject } from '../common/utils/pino.util'
 import { ConsoleAnalyticsController } from './console-analytics.controller'
 import { AnalyticsConsentService } from './services/analytics-consent.service'
 import { AnalyticsService } from './services/analytics.service'
+import { analyticsNoticeVersion } from '../../../shared/console-analytics'
 
 // Exercise the same Pino instrumentation used by the API bootstrap.
 jest.mock('pino', () => {
@@ -206,12 +207,21 @@ describe('Console analytics HTTP boundary', () => {
 
   it('uses the authenticated person and rejects unsupported notice versions and service tokens', async () => {
     for (const credential of [undefined, 'service-api-key']) {
-      expect((await request('/analytics/consent', 'PUT', credential, { allowed: true, version: 1 })).status).toBe(401)
+      expect(
+        (await request('/analytics/consent', 'PUT', credential, { allowed: true, version: analyticsNoticeVersion }))
+          .status,
+      ).toBe(401)
     }
     expect((await request('/analytics/consent', 'PUT', bearer, { allowed: true, version: 90 })).status).toBe(400)
     expect(decide).not.toHaveBeenCalled()
     expect(
-      (await request('/analytics/consent', 'PUT', bearer, { allowed: false, version: 1, userId: 'outsider' })).status,
+      (
+        await request('/analytics/consent', 'PUT', bearer, {
+          allowed: false,
+          version: analyticsNoticeVersion,
+          userId: 'outsider',
+        })
+      ).status,
     ).toBe(200)
     expect(decide).toHaveBeenCalledWith('member', false)
   })

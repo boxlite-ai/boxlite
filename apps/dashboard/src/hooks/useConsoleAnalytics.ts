@@ -21,7 +21,7 @@ const routes = [
   ...consolePages.filter((route) => !route.includes(':')),
   ...consolePages.filter((route) => route.includes(':')),
 ]
-const consolePage = (path: string) => routes.find((route) => matchPath(route, path))
+export const consolePage = (path: string) => routes.find((route) => matchPath(route, path))
 
 function recordExplicitInteraction(detail: ExplicitInteraction) {
   explicitInteractions.dispatchEvent(new CustomEvent('interaction', { detail }))

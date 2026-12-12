@@ -18,3 +18,7 @@ interface ImportMetaEnv {
 interface ImportMeta {
   readonly env: ImportMetaEnv
 }
+
+// posthog-js ships these extension bundles without type declarations; importing one registers it.
+declare module 'posthog-js/dist/posthog-recorder'
+declare module 'posthog-js/dist/exception-autocapture'
