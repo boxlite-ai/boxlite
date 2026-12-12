@@ -61,6 +61,7 @@ pub struct GuestInitTask {
 struct GuestBootstrapConfig {
     guest: GuestInitConfig,
     container: ContainerInitConfig,
+    ipv6: Option<crate::net::Ipv6Readiness>,
 }
 
 #[async_trait]
@@ -99,6 +100,7 @@ impl PipelineTask<InitCtx> for GuestInitTask {
             bootstrap,
             self.auto_start,
             &self.shutdown_token,
+            Some(&ctx),
         )
         .await
         .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
@@ -137,16 +139,36 @@ async fn prepare_bootstrap(ctx: &InitCtx) -> BoxliteResult<GuestBootstrapConfig>
         .clone()
         .ok_or_else(|| BoxliteError::Internal("vmm_spawn task must run first".into()))?;
 
+    let mut ipv6 = None;
+    if let Some(snapshot) = ctx
+        .complete_outbound
+        .as_ref()
+        .map(|bootstrap| &bootstrap.snapshot)
+        && let Some(plan) = &snapshot.ipv6
+    {
+        let backend = ctx.network_backend.as_deref().ok_or_else(|| {
+            BoxliteError::Internal("Guest IPv6 requires a network backend".into())
+        })?;
+        let challenge = backend.ipv6_readiness().await?;
+        if challenge.plan != *plan || challenge.revision != snapshot.revision {
+            return Err(BoxliteError::Network(
+                "Guest IPv6 challenge differs from installed launch policy".into(),
+            ));
+        }
+        ipv6 = Some(challenge);
+    }
     let network = match &ctx.config.options.network {
         crate::runtime::options::NetworkSpec::Enabled { .. } => Some(NetworkInitConfig {
             interface: GUEST_INTERFACE.to_string(),
             ip: Some(GUEST_CIDR.to_string()),
             gateway: Some(GATEWAY_IP.to_string()),
+            ipv6: ipv6.as_ref().map(crate::net::Ipv6Readiness::guest_check),
         }),
         crate::runtime::options::NetworkSpec::Disabled => None,
     };
     let advanced = ctx.config.options.advanced.resolve_container_security()?;
     Ok(GuestBootstrapConfig {
+        ipv6,
         guest: GuestInitConfig {
             volumes: if ctx.config.engine_kind == crate::vmm::VmmKind::Native {
                 volume_mgr
@@ -207,6 +229,7 @@ async fn run_guest_init_with_interface(
     mut bootstrap: GuestBootstrapConfig,
     auto_start: bool,
     shutdown_token: &CancellationToken,
+    ctx: Option<&InitCtx>,
 ) -> BoxliteResult<GuestInitOutcome> {
     if auto_start && shutdown_token.is_cancelled() {
         return Err(BoxliteError::Stopped(format!(
@@ -285,7 +308,10 @@ async fn run_guest_init_with_interface(
         container_init: Some(container_init.clone()),
         auto_start,
     };
-    let started = if auto_start {
+    let started = if bootstrap.ipv6.is_some() {
+        // IPv6 readiness must be confirmed before handing execution to the container.
+        None
+    } else if auto_start {
         tokio::select! {
             biased;
             _ = shutdown_token.cancelled() => {
@@ -315,6 +341,16 @@ async fn run_guest_init_with_interface(
     }
 
     guest_interface.init(guest_init).await?;
+    if let Some(readiness) = &bootstrap.ipv6 {
+        let ctx = ctx.ok_or_else(|| {
+            BoxliteError::Internal("Guest IPv6 confirmation needs the boot context".into())
+        })?;
+        let guard = ctx.lock().await;
+        let backend = guard.network_backend.as_deref().ok_or_else(|| {
+            BoxliteError::Internal("Guest IPv6 backend disappeared before confirmation".into())
+        })?;
+        backend.confirm_ipv6_readiness(readiness).await?;
+    }
     guest_session
         .container()
         .await?
@@ -491,7 +527,7 @@ mod tests {
             *self.guest_init_calls.lock().unwrap() += 1;
             Ok(tonic::Response::new(boxlite_shared::GuestInitResponse {
                 result: Some(boxlite_shared::guest_init_response::Result::Success(
-                    boxlite_shared::GuestInitSuccess {},
+                    boxlite_shared::GuestInitSuccess { ipv6: None },
                 )),
             }))
         }
@@ -507,6 +543,13 @@ mod tests {
                 safe_managed_volume_sub_path: self.safe_managed_volume_sub_path,
                 records_boot_mounts: self.records_boot_mounts,
             }))
+        }
+
+        async fn check_ipv6(
+            &self,
+            _: tonic::Request<boxlite_shared::GuestIpv6Check>,
+        ) -> Result<tonic::Response<boxlite_shared::GuestIpv6Check>, tonic::Status> {
+            Err(tonic::Status::unimplemented("not used by these tests"))
         }
 
         async fn sync_clock(
@@ -596,6 +639,7 @@ mod tests {
 
     fn bootstrap_for_version_gate() -> GuestBootstrapConfig {
         GuestBootstrapConfig {
+            ipv6: None,
             guest: GuestInitConfig {
                 volumes: vec![],
                 network: None,
@@ -684,6 +728,7 @@ mod tests {
                     bootstrap,
                     auto_start,
                     &shutdown_token,
+                    None,
                 )
                 .await
             }
@@ -731,6 +776,35 @@ mod tests {
             *create_missing = true;
         }
         bootstrap
+    }
+
+    #[tokio::test]
+    async fn guest_ipv6_must_be_confirmed_before_container_bootstrap() {
+        let readiness = crate::net::Ipv6Readiness {
+            plan: crate::net::Ipv6LinkPlan::local(),
+            revision: crate::net::OutboundRevision::initial(),
+            epoch: crate::net::OutboundRevision::parse("boot-fixture").unwrap(),
+        };
+        let mut bootstrap = bootstrap_for_version_gate();
+        bootstrap.guest.network = Some(NetworkInitConfig {
+            interface: GUEST_INTERFACE.to_string(),
+            ip: Some(GUEST_CIDR.to_string()),
+            gateway: Some(GATEWAY_IP.to_string()),
+            ipv6: Some(readiness.guest_check()),
+        });
+        bootstrap.ipv6 = Some(readiness);
+        let (result, guest) = run_with_served_guest(
+            guest_with_bootstrap("0.15.0", true, tonic::Code::Ok),
+            bootstrap,
+            true,
+        )
+        .await;
+
+        assert!(matches!(result, Err(BoxliteError::Network(ref reason))
+            if reason == "Guest did not confirm the IPv6 launch plan"));
+        assert_eq!(*guest.guest_init_calls.lock().unwrap(), 1);
+        assert_eq!(*guest.bootstrap_calls.lock().unwrap(), 0);
+        assert_eq!(*guest.container_init_calls.lock().unwrap(), 0);
     }
 
     #[tokio::test]

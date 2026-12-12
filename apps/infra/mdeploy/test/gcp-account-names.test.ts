@@ -19,12 +19,13 @@ const roles: Record<WorkloadRole, string> = {
   'registry-proxy': 'RegistryProxyServiceAccount',
 }
 
-const networkFor = (stage: string, appShort = declared.appShort) => {
+const networkFor = (stage: string, appShort = declared.appShort, runnerExternalIpv6 = false) => {
   const placements: Record<string, string> = {}
   let cloudScope: unknown
   const resources = recordServices(declared.app, stage, () => {
     const network = gcpNetworkProvider({ project: 'boxlite-dev-project', region: 'us-east5', appShort })({
       internetEgress: true,
+      runnerExternalIpv6,
     })
     for (const role of Object.keys(roles) as WorkloadRole[]) {
       const placement = network.placementFor(role)
@@ -93,6 +94,14 @@ test('the Runner scope uses the allocated private-service address and named subn
     ).ipCidrRange,
     private_services: `10.40.0.0/${resource('PrivateServiceRange').prefixLength}`,
   })
+})
+
+test('dual-stack scope uses the public IPv6 range allocated to the Runner subnet', () => {
+  const { resources, cloudScope } = networkFor('dev', declared.appShort, true)
+  const subnet = resources.find((resource) => resource.logical === 'Subnetwork')!.args
+  assert.equal(subnet.stackType, 'IPV4_IPV6')
+  assert.equal(subnet.ipv6AccessType, 'EXTERNAL')
+  assert.equal((cloudScope as { runner_ipv6: string }).runner_ipv6, '2600:1900:4000::/64')
 })
 
 test('other long environment names retain their existing refusal', () => {

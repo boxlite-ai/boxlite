@@ -106,8 +106,13 @@ impl PipelineTask<InitCtx> for VmmAttachTask {
 
             let checked = match CloudScope::from_host() {
                 Ok(Some(profile)) => {
-                    profile
-                        .verify_existing(&config_id, &layout.net_backend_socket_path(), identity)
+                    runtime
+                        .verify_cloud_adoption(
+                            &profile,
+                            &config_id,
+                            &layout.net_backend_socket_path(),
+                            identity,
+                        )
                         .await
                 }
                 Ok(None) => Ok(()),

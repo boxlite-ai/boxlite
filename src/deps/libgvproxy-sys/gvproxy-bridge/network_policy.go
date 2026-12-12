@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/containers/gvisor-tap-vsock/pkg/types"
 	"github.com/containers/gvisor-tap-vsock/pkg/virtualnetwork"
@@ -37,9 +38,10 @@ type trustedTCPRules struct {
 }
 
 type egressTransport struct {
-	resolve resolveFunc
-	dial    dialFunc
-	connect connectFunc
+	resolve       resolveFunc
+	resolveFamily familyResolver
+	dial          dialFunc
+	connect       connectFunc
 }
 
 type nicOperations interface {
@@ -50,17 +52,22 @@ type nicOperations interface {
 // One controller owns policy replacement for both transports and the NIC.
 // Forwarders capture immutable snapshots, so established flows keep their policy and transport.
 type outboundPolicyController struct {
-	mu           sync.Mutex
-	writes       sync.Map // candidate revision -> in-flight versioned write
-	active       atomic.Pointer[outboundSnapshot]
-	config       *types.Configuration
-	guard        platformGuard
-	guestIP      string
-	stack        *stack.Stack
-	nic          tcpip.NICID
-	nicOps       nicOperations
-	transport    egressTransport
-	capabilities outboundCapabilities
+	mu                    sync.Mutex
+	writes                sync.Map // candidate revision -> in-flight versioned write
+	active                atomic.Pointer[outboundSnapshot]
+	config                *types.Configuration
+	guard                 platformGuard
+	transport             egressTransport
+	ipv6LinkConfirmed     atomic.Bool
+	ipv6Ready             atomic.Bool
+	ipv6ReadinessRevision string
+	ipv6Challenge         ipv6Readiness
+	ipv6ReadinessUntil    time.Time
+	guestIP               string
+	stack                 *stack.Stack
+	nic                   tcpip.NICID
+	nicOps                nicOperations
+	capabilities          outboundCapabilities
 
 	tcpInspectionSlots chan struct{}
 	udpFlows           *udpFlowPool
@@ -153,9 +160,20 @@ func (p *outboundPolicyController) replaceTrustedTCP(mode string, rules trustedT
 // The caller holds the controller mutex across candidate preparation and publication.
 func (p *outboundPolicyController) applySnapshot(candidate *outboundSnapshot) error {
 	previous := p.active.Load()
+	p.ipv6Challenge = ipv6Readiness{}
+	if candidate.policy.required.NativeIPv6 && candidate.policy.Mode == "enabled" && !p.guard.supportsIPv6() {
+		return fmt.Errorf("Cloud IPv6 route does not match the Runner network")
+	}
+	if candidate.policy.required.NativeIPv6 && candidate.policy.Mode == "enabled" &&
+		previous.policy.Mode == "disabled" &&
+		(p.ipv6ReadinessRevision != previous.revision || !time.Now().Before(p.ipv6ReadinessUntil)) {
+		return fmt.Errorf("current Guest IPv6 readiness is required before enabling outbound policy")
+	}
 	transition := previous
 	var nicErr tcpip.Error
 	if candidate.policy.Mode == "disabled" {
+		p.ipv6Ready.Store(false)
+		p.ipv6ReadinessRevision = ""
 		transition = candidate
 		p.publish(transition, "pending")
 		nicErr = p.nicOps.DisableNIC(p.nic)
@@ -165,10 +183,18 @@ func (p *outboundPolicyController) applySnapshot(candidate *outboundSnapshot) er
 		nicErr = p.nicOps.EnableNIC(p.nic)
 	}
 	if nicErr != nil {
+		if previous.policy.Mode == "disabled" {
+			p.ipv6Ready.Store(false)
+			p.ipv6ReadinessRevision = ""
+		}
 		p.publish(transition, "uncertain")
 		return fmt.Errorf("change guest NIC state: %s", nicErr)
 	}
 	p.publish(candidate, "confirmed")
+	if candidate.policy.required.NativeIPv6 && candidate.policy.Mode == "enabled" && previous.policy.Mode == "disabled" {
+		p.ipv6Ready.Store(true)
+		p.ipv6ReadinessRevision = ""
+	}
 	return nil
 }
 
