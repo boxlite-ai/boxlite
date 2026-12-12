@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/netip"
 	"strings"
+	"time"
 )
 
 const cloudScopeStatus = "/network/cloud-scope"
@@ -99,10 +100,72 @@ func (config *GvproxyConfig) preparePlatformScope() error {
 		guard.protected = append(guard.protected, gcpPrivateAccess)
 		guard.protected = append(guard.protected, prefixes...)
 		guard.protected = append(guard.protected, local...)
+		guard.scope = scope
 		config.cloudResolvers = []netip.AddrPort{gcpDNS}
 	}
 	config.guard = guard
 	return nil
+}
+
+func (guard platformGuard) checkLiveScope(ctx context.Context, dest netip.AddrPort, resolver bool) error {
+	if guard.scope == nil {
+		return fmt.Errorf("Cloud forwarding has no managed scope")
+	}
+	runner, err := netip.ParsePrefix(guard.scope.Runner)
+	if err != nil {
+		return err
+	}
+	local, err := cloudLocalPrefixes()
+	if err != nil {
+		return err
+	}
+	hasRunnerAddress := false
+	for _, prefix := range local {
+		hasRunnerAddress = hasRunnerAddress || runner.Contains(prefix.Addr())
+		if !resolver && prefix.Contains(dest.Addr()) {
+			return fmt.Errorf("Cloud destination is assigned to the Runner")
+		}
+	}
+	if !hasRunnerAddress {
+		return fmt.Errorf("Cloud host addresses do not match the Runner network")
+	}
+	if !resolver && guard.denies(dest.Addr()) {
+		return fmt.Errorf("Cloud destination denied by platform")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if dest.Addr().Is6() {
+		uplink, err := guard.scope.ipv6Uplink(ctx)
+		if err != nil {
+			return err
+		}
+		if uplink != guard.uplink {
+			return fmt.Errorf("Cloud IPv6 uplink changed")
+		}
+		return uplink.checkRoute(ctx, dest)
+	}
+	return nil
+}
+
+const cloudScopeTimeout = time.Second
+
+// The timeout also closes the relay when a host interface or route check is stuck.
+func withCloudScope(ctx context.Context, check func(context.Context) error, onFailure func()) error {
+	ctx, cancel := context.WithTimeout(ctx, cloudScopeTimeout)
+	defer cancel()
+	if onFailure != nil {
+		stop := context.AfterFunc(ctx, onFailure)
+		defer stop()
+	}
+	err := check(ctx)
+	if err == nil {
+		err = ctx.Err()
+	}
+	if err != nil && onFailure != nil {
+		onFailure()
+	}
+	return err
 }
 
 func (scope cloudScope) status(w http.ResponseWriter, r *http.Request, policy *outboundPolicyController) {

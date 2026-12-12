@@ -16,6 +16,7 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
+	"sync"
 	"time"
 
 	logrus "github.com/sirupsen/logrus"
@@ -133,13 +134,78 @@ func (d *egressDialer) dialTarget(ctx context.Context, network string, target eg
 		return nil, fmt.Errorf("egress destination denied by platform")
 	}
 	target.Protocol = "tcp"
-	if d.connect != nil {
-		return d.connect(ctx, target)
+	return d.scopedDial(ctx, target, func() (net.Conn, error) {
+		if d.connect != nil {
+			return d.connect(ctx, target)
+		}
+		if d.guard.cloud && target.ConnectionIP.Is6() {
+			return d.guard.uplink.dial(ctx, network, target.address())
+		}
+		return d.dial(ctx, network, target.address())
+	})
+}
+
+func (d *egressDialer) scopedDial(ctx context.Context, target egressTarget, dial func() (net.Conn, error)) (net.Conn, error) {
+	if !d.guard.cloud {
+		return dial()
 	}
-	if d.guard.cloud && target.ConnectionIP.Is6() {
-		return d.guard.uplink.dial(ctx, network, target.address())
+	verify := func(ctx context.Context) error {
+		if target.PolicyIP != target.ConnectionIP {
+			if err := d.guard.checkLiveScope(ctx, netip.AddrPortFrom(target.PolicyIP, target.Port), false); err != nil {
+				return err
+			}
+		}
+		return d.guard.checkLiveScope(ctx, netip.AddrPortFrom(target.ConnectionIP, target.Port), false)
 	}
-	return d.dial(ctx, network, target.address())
+	if err := withCloudScope(ctx, verify, nil); err != nil {
+		return nil, err
+	}
+	conn, err := dial()
+	if err != nil {
+		return nil, err
+	}
+	return &cloudScopedConn{Conn: conn, verify: verify}, nil
+}
+
+type cloudScopedConn struct {
+	net.Conn
+	verify func(context.Context) error
+	peer   net.Conn
+	abort  sync.Once
+}
+
+func bindCloudPeer(host, guest net.Conn) {
+	if conn, ok := host.(*cloudScopedConn); ok {
+		conn.peer = guest
+	}
+}
+
+func (conn *cloudScopedConn) check(ctx context.Context) error {
+	return withCloudScope(ctx, conn.verify, func() {
+		conn.abort.Do(func() {
+			_ = conn.Close()
+			if conn.peer != nil {
+				_ = conn.peer.Close()
+			}
+		})
+	})
+}
+
+func (conn *cloudScopedConn) Write(data []byte) (int, error) {
+	if err := conn.check(context.Background()); err != nil {
+		return 0, err
+	}
+	return conn.Conn.Write(data)
+}
+
+func (conn *cloudScopedConn) Read(data []byte) (int, error) {
+	size, err := conn.Conn.Read(data)
+	if size > 0 {
+		if scopeErr := conn.check(context.Background()); scopeErr != nil {
+			return 0, scopeErr
+		}
+	}
+	return size, err
 }
 
 // DialHost uses the configured resolver and tries checked literal addresses.

@@ -76,6 +76,50 @@ impl EmbeddedRuntime {
         &self.dir
     }
 
+    /// Identify the selected shim by comparing its bytes with the embedded package.
+    pub(crate) fn hosted_shim_digest() -> BoxliteResult<String> {
+        use sha2::{Digest, Sha256};
+
+        let name = "boxlite-shim";
+        let (_, _, packaged) = MANIFEST
+            .iter()
+            .find(|(entry, _, _)| *entry == name)
+            .ok_or_else(|| BoxliteError::Unsupported("missing embedded hosted shim".into()))?;
+        let path = crate::util::find_binary(name)?;
+        let shim = std::fs::File::open(&path)
+            .map_err(|err| BoxliteError::Storage(format!("open selected hosted shim: {err}")))?;
+        let metadata = shim
+            .metadata()
+            .map_err(|err| BoxliteError::Storage(format!("inspect selected hosted shim: {err}")))?;
+        if !metadata.is_file() || metadata.len() != packaged.len() as u64 {
+            return Err(BoxliteError::Unsupported(
+                "selected hosted shim differs from the packaged artifact".into(),
+            ));
+        }
+        use std::io::Read as _;
+        let mut shim = shim.take(metadata.len() + 1);
+        let mut digest = Sha256::new();
+        let mut size = 0;
+        let mut buffer = [0; 64 * 1024];
+        loop {
+            let read = shim.read(&mut buffer).map_err(|err| {
+                BoxliteError::Storage(format!("read selected hosted shim: {err}"))
+            })?;
+            if read == 0 {
+                break;
+            }
+            size += read;
+            digest.update(&buffer[..read]);
+        }
+        let actual = digest.finalize();
+        if size != packaged.len() || actual != Sha256::digest(packaged) {
+            return Err(BoxliteError::Unsupported(
+                "selected hosted shim differs from the packaged artifact".into(),
+            ));
+        }
+        Ok(hex::encode(actual))
+    }
+
     // ── Initialization ──────────────────────────────────────────────
 
     fn init() -> Option<Self> {
@@ -253,6 +297,59 @@ impl EmbeddedRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires BOXLITE_EMBED_RUNTIME=1 and a packaged boxlite-shim"]
+    fn hosted_shim_digest_checks_the_selected_binary() {
+        use sha2::{Digest, Sha256};
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_, _, packaged) = MANIFEST
+            .iter()
+            .find(|(name, _, _)| *name == "boxlite-shim")
+            .expect("build the embedded runtime with a packaged shim");
+        let child = "BOXLITE_TEST_HOSTED_SHIM";
+        if let Some(mode) = std::env::var_os(child) {
+            let result = EmbeddedRuntime::hosted_shim_digest();
+            if mode == "matching" {
+                assert_eq!(result.unwrap(), hex::encode(Sha256::digest(packaged)));
+            } else {
+                assert!(
+                    matches!(result, Err(BoxliteError::Unsupported(s)) if s.contains("differs from the packaged artifact"))
+                );
+            }
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("boxlite-shim");
+        std::fs::write(&path, packaged).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        for mode in ["matching", "mismatch"] {
+            if mode == "mismatch" {
+                // Preserve size and permissions so rejection depends on the bytes.
+                let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+                file.write_all(&[packaged[0] ^ 1]).unwrap();
+            }
+            let run = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--ignored",
+                    "--nocapture",
+                    "hosted_shim_digest_checks_the_selected_binary",
+                ])
+                .env(child, mode)
+                .env("BOXLITE_RUNTIME_DIR", dir.path())
+                .output()
+                .unwrap();
+            assert!(
+                run.status.success(),
+                "{mode}: {}",
+                String::from_utf8_lossy(&run.stderr)
+            );
+            assert!(String::from_utf8_lossy(&run.stdout).contains("1 passed"));
+        }
+    }
 
     #[test]
     fn manifest_is_available() {

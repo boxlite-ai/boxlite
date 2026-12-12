@@ -10,14 +10,17 @@ use serde_json::Value;
 use crate::disk::constants::filenames as disk_filenames;
 use crate::litebox::LiteBox;
 use crate::litebox::archive::{
-    ArchiveManifest, MAX_SUPPORTED_VERSION, MEMORY_CHECKPOINT_ARCHIVE_VERSION,
-    PUBLISHED_PORTS_ARCHIVE_VERSION, extract_archive_with_manifest, move_file, sha256_file,
+    ArchiveManifest, MANAGED_MOUNTS_ARCHIVE_VERSION, OUTBOUND_POLICY_ARCHIVE_VERSION,
+    PUBLISHED_PORTS_ARCHIVE_VERSION, PortableOutboundPolicy, archive_version_for_options,
+    checkpoint_image_pin, extract_archive_with_manifest, move_file, sha256_file,
+    validate_archive_without_extraction,
 };
+use crate::litebox::box_impl::outbound::CompleteOutboundControl;
 use crate::runtime::advanced_options::SecurityOptions;
 use crate::runtime::options::{
-    ArchiveImportPolicy, BoxArchive, BoxOptions, RootfsSpec, normalize_legacy_ports,
+    ArchiveImportPolicy, BoxArchive, BoxOptions, NetworkSpec, RootfsSpec, normalize_legacy_ports,
 };
-use crate::runtime::rt_impl::RuntimeImpl;
+use crate::runtime::rt_impl::{ProvisionedResources, RuntimeImpl};
 use crate::runtime::types::BoxStatus;
 
 /// Import a box from a `.boxlite` archive.
@@ -40,14 +43,49 @@ pub(crate) async fn import_box(
 
     // Phase 1: Extract and validate archive (blocking I/O).
     let layout = runtime.layout.clone();
-    let (manifest, temp_dir) =
+    let (manifest, temp_dir, archived_policy) =
         tokio::task::spawn_blocking(move || extract_and_validate(&archive_path, &layout))
             .await
             .map_err(|e| {
                 BoxliteError::Internal(format!("Import extraction task panicked: {}", e))
             })??;
 
-    let options = options_from_manifest(&manifest, archive.import_policy())?;
+    let mut options = options_from_manifest(&manifest, archive.import_policy())?;
+    if archive.managed_checkpoint().is_some() && archived_policy.is_none() {
+        return Err(BoxliteError::Unsupported(
+            "managed checkpoint requires a complete outbound archive".into(),
+        ));
+    }
+    let outbound = if let Some(policy) = archived_policy {
+        if !matches!(&options.network, NetworkSpec::Enabled { allow_net } if allow_net.is_empty()) {
+            return Err(BoxliteError::InvalidArgument(
+                "complete policy archives require a NIC and empty legacy allow rules".into(),
+            ));
+        }
+        let committed = match archive.import_policy() {
+            ArchiveImportPolicy::Trusted => policy.prepare_local().await?,
+            ArchiveImportPolicy::UntrustedRemote => {
+                return Err(rejected_upload("complete outbound policy"));
+            }
+            ArchiveImportPolicy::LegacyOnly => {
+                return Err(BoxliteError::Unsupported(
+                    "legacy archive transport does not support complete outbound policy".into(),
+                ));
+            }
+            ArchiveImportPolicy::Managed => {
+                let proof = archive.managed_checkpoint().ok_or_else(|| {
+                    BoxliteError::Internal("missing managed checkpoint import proof".into())
+                })?;
+                apply_managed_checkpoint(&manifest, &policy, &mut options, proof).await?
+            }
+        };
+        Some(CompleteOutboundControl {
+            committed,
+            pending: None,
+        })
+    } else {
+        None
+    };
 
     // Phase 2: Validate disks and install into a staging directory (blocking I/O).
     // The staging dir lives inside temp_dir; provision_box will rename it.
@@ -61,7 +99,17 @@ pub(crate) async fn import_box(
     let litebox = runtime
         // An archive carries the box's options but not what its image resolved
         // to, so an imported box has no record until one is rebuilt.
-        .provision_box(staging_dir, name, options, BoxStatus::Stopped, None, None)
+        .provision_box(
+            staging_dir,
+            name,
+            options,
+            BoxStatus::Stopped,
+            None,
+            ProvisionedResources {
+                outbound,
+                clone_dependency: None,
+            },
+        )
         .await?;
 
     tracing::info!(
@@ -71,6 +119,77 @@ pub(crate) async fn import_box(
     );
 
     Ok(litebox)
+}
+
+async fn apply_managed_checkpoint(
+    manifest: &ArchiveManifest,
+    archived_policy: &PortableOutboundPolicy,
+    options: &mut BoxOptions,
+    proof: &crate::ManagedCheckpointImport,
+) -> BoxliteResult<crate::net::CompleteOutboundSnapshot> {
+    let snapshot = &proof.snapshot;
+    if archived_policy.policy != snapshot.policy
+        || archived_policy.admission != snapshot.admission
+        || snapshot.revision == crate::net::OutboundRevision::initial()
+    {
+        return Err(BoxliteError::InvalidState(
+            "checkpoint outbound policy differs from the owned target snapshot".into(),
+        ));
+    }
+    let pin = checkpoint_image_pin(&proof.pinned_image)?;
+    let RootfsSpec::Image(image) = &options.rootfs else {
+        return Err(BoxliteError::InvalidState(
+            "checkpoint has no OCI image".into(),
+        ));
+    };
+    if checkpoint_image_pin(&manifest.image)? != pin || checkpoint_image_pin(image)? != pin {
+        return Err(BoxliteError::InvalidState(
+            "checkpoint image differs from its captured image pin".into(),
+        ));
+    }
+    const PLATFORM_KEYS: [&str; 6] = [
+        "BOXLITE_BOX_ID",
+        "BOXLITE_ORGANIZATION_ID",
+        "BOXLITE_REGION_ID",
+        "BOXLITE_OTEL_ENDPOINT",
+        "BOXLITE_TRACEPARENT",
+        "BOXLITE_TRACESTATE",
+    ];
+    if !proof
+        .platform_env
+        .get("BOXLITE_BOX_ID")
+        .is_some_and(|id| !id.is_empty())
+        || proof
+            .platform_env
+            .iter()
+            .any(|(key, value)| !PLATFORM_KEYS.contains(&key.as_str()) || value.contains('\0'))
+    {
+        return Err(BoxliteError::InvalidArgument(
+            "invalid checkpoint target environment".into(),
+        ));
+    }
+    options
+        .env
+        .retain(|(key, _)| !PLATFORM_KEYS.contains(&key.as_str()));
+    options.env.extend(
+        proof
+            .platform_env
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone())),
+    );
+    options.rootfs = RootfsSpec::Image(proof.pinned_image.clone());
+    snapshot.validate_installed()?;
+    if crate::net::gvproxy::CloudScope::from_host()?.is_none()
+        || (snapshot.ipv6.is_some() && !crate::net::gvproxy::CloudScope::qualifies_ipv6()?)
+    {
+        return Err(BoxliteError::Unsupported(
+            "checkpoint restore requires a qualified Cloud outbound backend".into(),
+        ));
+    }
+    crate::vmm::controller::probe_outbound_capabilities()
+        .await?
+        .require(snapshot.requirements())?;
+    Ok(snapshot.clone())
 }
 
 /// Read the persisted configuration, falling back to the v1/v2 image field.
@@ -111,7 +230,7 @@ fn options_from_manifest(
     options.sanitize().map_err(|error| {
         BoxliteError::InvalidArgument(format!("invalid archive box_options: {error}"))
     })?;
-    if policy == ArchiveImportPolicy::Trusted {
+    if policy != ArchiveImportPolicy::UntrustedRemote {
         return Ok(options);
     }
 
@@ -213,16 +332,15 @@ impl<'de> serde::Deserialize<'de> for ArchiveJson {
 fn extract_and_validate(
     archive_path: &Path,
     layout: &crate::runtime::layout::FilesystemLayout,
-) -> BoxliteResult<(ArchiveManifest, tempfile::TempDir)> {
+) -> BoxliteResult<(
+    ArchiveManifest,
+    tempfile::TempDir,
+    Option<PortableOutboundPolicy>,
+)> {
+    let mut outbound_policy = None;
     let (manifest, temp_dir) =
         extract_archive_with_manifest(archive_path, &layout.temp_dir(), |manifest, json| {
-            validate_disk_only_manifest(manifest, json)?;
-            if manifest.version > MAX_SUPPORTED_VERSION {
-                return Err(BoxliteError::Storage(format!(
-                    "Unsupported archive version {} (max supported: {}). Upgrade boxlite.",
-                    manifest.version, MAX_SUPPORTED_VERSION
-                )));
-            }
+            outbound_policy = validate_disk_only_manifest(manifest, json)?;
             Ok(())
         })?;
 
@@ -234,7 +352,6 @@ fn extract_and_validate(
         )));
     }
 
-    // Verify checksums (v2+ archives have non-empty checksums).
     if !manifest.container_disk_checksum.is_empty() {
         let actual = sha256_file(&extracted_container)?;
         if actual != manifest.container_disk_checksum {
@@ -245,35 +362,83 @@ fn extract_and_validate(
         }
     }
 
-    Ok((manifest, temp_dir))
+    Ok((manifest, temp_dir, outbound_policy))
 }
 
-fn validate_disk_only_manifest(manifest: &ArchiveManifest, json: &str) -> BoxliteResult<()> {
+pub(crate) fn validate_legacy_archive_manifest(archive_path: &Path) -> BoxliteResult<()> {
+    validate_archive_without_extraction(archive_path, |manifest, json| {
+        if validate_disk_only_manifest(manifest, json)?.is_some() {
+            return Err(BoxliteError::Unsupported(
+                "legacy archive transport does not support complete outbound policy".into(),
+            ));
+        }
+        options_from_manifest(manifest, ArchiveImportPolicy::LegacyOnly)?;
+        Ok(())
+    })
+}
+
+fn validate_disk_only_manifest(
+    manifest: &ArchiveManifest,
+    json: &str,
+) -> BoxliteResult<Option<PortableOutboundPolicy>> {
+    manifest.validate_disk_version()?;
     let ArchiveJson(raw_manifest) = serde_json::from_str(json)
         .map_err(|e| BoxliteError::Storage(format!("Invalid manifest: {e}")))?;
-    if [
-        "/outbound_policy",
-        "/outbound_v1",
-        "/box_options/outbound_policy",
-        "/box_options/network/outbound_v1",
-        "/box_options/network/deny_net",
-        "/box_options/network/Enabled/deny_net",
-        "/box_options/network/outbound/deny_net",
-    ]
-    .iter()
-    .any(|path| raw_manifest.pointer(path).is_some())
+    let has_portable_policy = raw_manifest.get("outbound_policy").is_some();
+    let declared_version = raw_manifest.get("version").and_then(Value::as_u64);
+    if (has_portable_policy
+        && declared_version != Some(OUTBOUND_POLICY_ARCHIVE_VERSION.into())
+        && declared_version != Some(MANAGED_MOUNTS_ARCHIVE_VERSION.into()))
+        || [
+            "/outbound_v1",
+            "/box_options/outbound_policy",
+            "/box_options/network/outbound_v1",
+            "/box_options/network/deny_net",
+            "/box_options/network/Enabled/deny_net",
+            "/box_options/network/outbound/deny_net",
+        ]
+        .iter()
+        .any(|path| raw_manifest.pointer(path).is_some())
     {
         return Err(BoxliteError::Unsupported(
             "archive contains complete outbound policy".into(),
         ));
     }
-    if manifest.version == MEMORY_CHECKPOINT_ARCHIVE_VERSION || manifest.memory_checkpoint.is_some()
+    if manifest.version == MANAGED_MOUNTS_ARCHIVE_VERSION
+        && !has_portable_policy
+        && !manifest.box_options.as_ref().is_some_and(|options| {
+            archive_version_for_options(options) == MANAGED_MOUNTS_ARCHIVE_VERSION
+        })
     {
-        return Err(BoxliteError::Unsupported(
-            "importing full memory checkpoint archives is not supported by this VMM backend".into(),
+        return Err(BoxliteError::Storage(
+            "archive version 7 requires mount options or an outbound policy".into(),
         ));
     }
-    Ok(())
+    let outbound_policy =
+        if has_portable_policy || manifest.version == OUTBOUND_POLICY_ARCHIVE_VERSION {
+            let Some(policy) = raw_manifest
+                .get("outbound_policy")
+                .filter(|value| !value.is_null())
+            else {
+                return Err(BoxliteError::Storage(format!(
+                    "archive version {} requires policy",
+                    manifest.version
+                )));
+            };
+            if manifest.box_options.is_none() || manifest.container_disk_checksum.is_empty() {
+                return Err(BoxliteError::Storage(format!(
+                    "archive version {} requires options and disk checksum",
+                    manifest.version
+                )));
+            }
+            Some(serde_json::from_value(policy.clone()).map_err(|e| {
+                BoxliteError::Storage(format!("Invalid archived outbound policy: {e}"))
+            })?)
+        } else {
+            None
+        };
+
+    Ok(outbound_policy)
 }
 
 /// Validate disk security and move disks into box_home/disks/.
@@ -356,7 +521,7 @@ pub(crate) fn validate_no_backing_references(disk_path: &Path) -> BoxliteResult<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::litebox::archive::MANIFEST_FILENAME;
+    use crate::litebox::archive::{MANIFEST_FILENAME, MEMORY_CHECKPOINT_ARCHIVE_VERSION};
     use tempfile::TempDir;
 
     fn v3_manifest(options: BoxOptions) -> ArchiveManifest {
@@ -698,6 +863,108 @@ mod tests {
         );
     }
     #[test]
+    fn archive_policy_is_checked_before_creating_the_extraction_directory() {
+        use crate::litebox::archive::{ArchiveManifestWithPolicy, build_zstd_tar_archive};
+        use crate::net::{CompleteOutboundPolicy, OutboundAdmission, OutboundRevision};
+        use crate::runtime::layout::FilesystemLayout;
+
+        let dir = TempDir::new().unwrap();
+        let layout = FilesystemLayout::new(dir.path().to_owned(), Default::default());
+        std::fs::write(layout.temp_dir(), b"not a directory").unwrap();
+        let disk_path = dir.path().join("disk");
+        let manifest_path = dir.path().join(MANIFEST_FILENAME);
+        let archive_path = dir.path().join("policy.boxlite");
+        std::fs::write(&disk_path, b"disk").unwrap();
+        let mut manifest = v3_manifest(BoxOptions::default());
+        manifest.version = OUTBOUND_POLICY_ARCHIVE_VERSION;
+        manifest.container_disk_checksum = sha256_file(&disk_path).unwrap();
+        let policy = PortableOutboundPolicy::from(
+            CompleteOutboundPolicy::default()
+                .prepare(OutboundAdmission::ExtendedIpv4, OutboundRevision::initial())
+                .unwrap(),
+        );
+        let valid = serde_json::to_value(ArchiveManifestWithPolicy {
+            manifest: &manifest,
+            outbound_policy: Some(&policy),
+        })
+        .unwrap();
+        let check = |json: &str| {
+            std::fs::write(&manifest_path, json).unwrap();
+            build_zstd_tar_archive(&archive_path, &manifest_path, &disk_path, 1).unwrap();
+            extract_and_validate(&archive_path, &layout).unwrap_err()
+        };
+        let duplicate = valid
+            .to_string()
+            .replacen('{', r#"{"outbound_policy":null,"#, 1);
+        assert!(matches!(
+            check(&duplicate),
+            BoxliteError::Storage(s) if s.contains("duplicate field `outbound_policy`")
+        ));
+        let mut misplaced = valid.clone();
+        misplaced["box_options"]["outbound_policy"] = misplaced["outbound_policy"].take();
+        assert!(matches!(
+            check(&misplaced.to_string()),
+            BoxliteError::Unsupported(s) if s.contains("complete outbound policy")
+        ));
+        assert!(matches!(
+            check(&serde_json::to_string(&manifest).unwrap()),
+            BoxliteError::Storage(s) if s.contains("version 9 requires policy")
+        ));
+        manifest.version = MEMORY_CHECKPOINT_ARCHIVE_VERSION;
+        assert!(matches!(
+            check(&serde_json::to_string(&manifest).unwrap()),
+            BoxliteError::Unsupported(s) if s.contains("memory checkpoint")
+        ));
+        assert!(matches!(
+            check(&valid.to_string()),
+            BoxliteError::Storage(s) if s.contains("Failed to create temp directory")
+        ));
+
+        let writable = FilesystemLayout::new(dir.path().join("import"), Default::default());
+        std::fs::create_dir_all(writable.temp_dir()).unwrap();
+        std::fs::write(&manifest_path, valid.to_string()).unwrap();
+        std::fs::write(&disk_path, b"corrupt disk").unwrap();
+        build_zstd_tar_archive(&archive_path, &manifest_path, &disk_path, 1).unwrap();
+        let error = extract_and_validate(&archive_path, &writable).unwrap_err();
+        assert!(matches!(
+            error,
+            BoxliteError::Storage(s) if s.contains("Container disk checksum mismatch")
+        ));
+        assert_eq!(std::fs::read_dir(writable.temp_dir()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn legacy_archive_preflight_rejects_duplicate_manifest_alias() {
+        let dir = TempDir::new().unwrap();
+        let archive_path = dir.path().join("duplicate.boxlite");
+        let extract_dir = dir.path().join("extracted");
+        std::fs::create_dir(&extract_dir).unwrap();
+        let manifest = serde_json::to_vec(&v3_manifest(BoxOptions::default())).unwrap();
+        let mut archive = tar::Builder::new(std::fs::File::create(&archive_path).unwrap());
+
+        for name in ["manifest.json", "/manifest.json"] {
+            let mut header = tar::Header::new_gnu();
+            header.set_mode(0o644);
+            header.set_size(manifest.len() as u64);
+            header.as_gnu_mut().unwrap().name[..name.len()].copy_from_slice(name.as_bytes());
+            header.set_cksum();
+            archive.append(&header, manifest.as_slice()).unwrap();
+        }
+        archive.finish().unwrap();
+
+        let extracted = extract_archive_with_manifest(&archive_path, &extract_dir, |_, _| Ok(()));
+        assert!(
+            matches!(extracted, Err(BoxliteError::Storage(ref message)) if message.contains("duplicate manifest.json")),
+            "fixture must contain two entries that unpack to the same manifest: {extracted:?}"
+        );
+        let checked = validate_legacy_archive_manifest(&archive_path);
+        assert!(
+            matches!(checked, Err(BoxliteError::Storage(ref message)) if message.contains("duplicate manifest.json")),
+            "legacy archive preflight accepted two entries for the same manifest: {checked:?}"
+        );
+    }
+
+    #[test]
     fn full_checkpoint_archives_are_unsupported() {
         use crate::litebox::archive::{MemoryCheckpointMetadata, build_zstd_tar_archive};
         use crate::runtime::layout::FilesystemLayout;
@@ -755,9 +1022,18 @@ mod tests {
         for (version, memory_checkpoint, full) in [
             (MEMORY_CHECKPOINT_ARCHIVE_VERSION, None, true),
             (7, Some(metadata), true),
-            (7, None, false),
+            (MANAGED_MOUNTS_ARCHIVE_VERSION, None, false),
         ] {
-            let mut manifest = v3_manifest(BoxOptions::default());
+            let mut options = BoxOptions::default();
+            if !full {
+                options
+                    .mounts
+                    .push(crate::runtime::options::MountSpec::volume_mount(
+                        "checkpoint-data",
+                        "/data",
+                    ));
+            }
+            let mut manifest = v3_manifest(options);
             manifest.version = version;
             manifest.memory_checkpoint = memory_checkpoint;
             let json = serde_json::to_vec(&manifest).unwrap();
@@ -801,7 +1077,7 @@ mod tests {
         std::fs::write(&container_path, b"test disk").unwrap();
         let manifest_path = dir.path().join(MANIFEST_FILENAME);
         let archive_path = dir.path().join("box.boxlite");
-        for version in [1, 2, 3, 4, 5, 6, 7, 9] {
+        for version in [1, 2, 3, 4, 5, 6, 10] {
             let mut manifest = v3_manifest(BoxOptions {
                 cpus: Some(if version == 6 { 1.5 } else { 2.0 }),
                 ..Default::default()

@@ -315,8 +315,14 @@ async fn dual_stack_guest_runtime_confirms_disabled_boot_and_restart() {
         .expect("the restarted dual-stack Box accepts native IPv6 rules");
     assert!(replacement.application_verified);
     assert_eq!(replacement.acknowledged.ipv6.as_ref(), Some(&plan));
-    assert_eq!(replacement.acknowledged.policy.allow_net, ["2606:4700::1111"]);
-    assert_eq!(replacement.acknowledged.policy.deny_net, ["2606:4700::1001"]);
+    assert_eq!(
+        replacement.acknowledged.policy.allow_net,
+        ["2606:4700::1111"]
+    );
+    assert_eq!(
+        replacement.acknowledged.policy.deny_net,
+        ["2606:4700::1001"]
+    );
     litebox.stop().await.unwrap();
 }
 

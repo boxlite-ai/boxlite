@@ -491,14 +491,14 @@ func TestExtendedUDPBackpressureBoundsReplyQueue(t *testing.T) {
 	defer link.Close()
 	link.block.Store(true)
 	pool := newUDPFlowPool(ctx)
-	pool.queueReply(ctx, link, []byte("in-flight"), func() {})
+	pool.queueReply(ctx, link, nil, []byte("in-flight"), func() {})
 	select {
 	case <-link.entered:
 	case <-time.After(forwardWindow):
 		t.Fatal("reply writer did not reach the stalled guest link")
 	}
 	for range maxQueuedUDPReplies * 2 {
-		pool.queueReply(ctx, link, []byte("queued"), func() {})
+		pool.queueReply(ctx, link, nil, []byte("queued"), func() {})
 	}
 	if got := len(pool.replies); got != maxQueuedUDPReplies {
 		t.Fatalf("expected %d queued replies plus one blocked write, got %d queued", maxQueuedUDPReplies, got)

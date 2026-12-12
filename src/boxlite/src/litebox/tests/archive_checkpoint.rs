@@ -226,8 +226,9 @@ fn leading_manifest_failures_precede_tempdir_and_link_rejections_clean_up() {
             .unwrap();
         builder.finish().unwrap();
     }
-    let err = extract_archive_with_manifest(&symlink_manifest_archive, &extract_root, |_, _| Ok(()))
-        .expect_err("symlink manifest must be rejected");
+    let err =
+        extract_archive_with_manifest(&symlink_manifest_archive, &extract_root, |_, _| Ok(()))
+            .expect_err("symlink manifest must be rejected");
     assert!(
         err.to_string()
             .contains("first member must be manifest.json")
@@ -416,9 +417,9 @@ fn path_traversal_member_rejected_and_cleaned_up() {
 }
 
 #[test]
-fn v8_manifest_rejected_while_max_supported_version_is_7() {
-    assert_eq!(MAX_SUPPORTED_VERSION, MANAGED_MOUNTS_ARCHIVE_VERSION);
-    assert_eq!(MAX_SUPPORTED_VERSION, 7);
+fn disk_import_rejects_v8_memory_even_with_v9_policy_support() {
+    assert_eq!(MAX_SUPPORTED_VERSION, OUTBOUND_POLICY_ARCHIVE_VERSION);
+    assert_eq!(MAX_SUPPORTED_VERSION, 9);
 
     let dir = tempdir().unwrap();
     let extract_root = dir.path().join("extract-root");
@@ -463,16 +464,12 @@ fn v8_manifest_rejected_while_max_supported_version_is_7() {
     .unwrap();
 
     let err = extract_archive_with_manifest(&archive_path, &extract_root, |manifest, _| {
-        if manifest.version > MAX_SUPPORTED_VERSION {
-            return Err(BoxliteError::Storage(format!(
-                "Unsupported archive version {} (max supported: {})",
-                manifest.version, MAX_SUPPORTED_VERSION
-            )));
-        }
-        Ok(())
+        manifest.validate_disk_version()
     })
-    .expect_err("v8 manifest must be rejected when MAX_SUPPORTED_VERSION is 7");
-    assert!(err.to_string().contains("Unsupported archive version 8"));
+    .expect_err("disk-only import must reject a memory checkpoint before extraction");
+    assert!(
+        matches!(err, BoxliteError::Unsupported(ref message) if message.contains("memory checkpoint"))
+    );
     assert_eq!(std::fs::read_dir(&extract_root).unwrap().count(), 0);
 }
 
