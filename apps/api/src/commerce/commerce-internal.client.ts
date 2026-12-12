@@ -54,6 +54,7 @@ export class CommerceInternalClient {
         params: { 'referral-code': code },
         timeout: COMMERCE_INTERNAL_TIMEOUT_MS,
         headers: { authorization: `Bearer ${token}` },
+        maxRedirects: 0,
         validateStatus: (status) => status === 200 || status === 404,
       })
     } catch (error) {

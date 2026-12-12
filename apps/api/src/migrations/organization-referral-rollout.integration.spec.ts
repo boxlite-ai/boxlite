@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { basename, join } from 'node:path'
 import { globSync } from 'glob'
-import { DataSource } from 'typeorm'
+import { DataSource, MigrationExecutor } from 'typeorm'
 import type { PostgresConnectionOptions } from 'typeorm/driver/postgres/PostgresConnectionOptions'
 import { OrganizationInvitation } from '../organization/entities/organization-invitation.entity'
 import { OrganizationRole } from '../organization/entities/organization-role.entity'
@@ -24,6 +24,40 @@ describeWithDatabase('organization referral storage rollout', () => {
   const attributionColumns = (db: DataSource) =>
     db.query(`SELECT table_name, data_type, is_nullable FROM information_schema.columns
       WHERE table_schema = current_schema() AND column_name = 'referredByOrganizationId'`)
+  const attributionIndex = (db: DataSource) =>
+    db.query(`SELECT indisvalid, pg_get_indexdef(indexrelid) AS indexdef FROM pg_index
+      WHERE indexrelid = to_regclass('organization_referred_by_organization_idx')`)
+
+  async function interruptIndexBuild(previous: DataSource, expanded: DataSource) {
+    const writer = previous.createQueryRunner()
+    const builder = expanded.createQueryRunner()
+    try {
+      await writer.startTransaction()
+      await writer.query("SET LOCAL lock_timeout = '500ms'")
+      const query = builder.query.bind(builder)
+      jest.spyOn(builder, 'query').mockImplementation(async (...args) => {
+        if (args[0].startsWith('CREATE INDEX')) {
+          // Observe the committed column, then hold a write open to interrupt the index build.
+          expect(
+            await writer.query('SELECT "referredByOrganizationId" FROM organization WHERE id = $1', [inviterId]),
+          ).toEqual([{ referredByOrganizationId: null }])
+          await writer.query('UPDATE organization SET name = name WHERE id = $1', [inviterId])
+          await query("SET statement_timeout = '1s'")
+        }
+        return query(...args)
+      })
+      const executor = new MigrationExecutor(expanded, builder)
+      executor.transaction = options.migrationsTransactionMode ?? 'all'
+      await expect(executor.executePendingMigrations()).rejects.toMatchObject({ code: '57014' })
+    } finally {
+      try {
+        if (writer.isTransactionActive) await writer.rollbackTransaction()
+        await builder.query('RESET statement_timeout')
+      } finally {
+        await Promise.all([writer.release(), builder.release()])
+      }
+    }
+  }
 
   beforeAll(async () => {
     await admin.initialize()
@@ -44,7 +78,7 @@ describeWithDatabase('organization referral storage rollout', () => {
       (file) => basename(file) < expansion,
     )
     const previous = new DataSource({ ...connection, entities: [], migrations: releasedMigrations })
-    const expanded = new DataSource({ ...connection, entities: [], migrations: [preDeploy] })
+    const expanded = new DataSource({ ...connection, entities: [], migrations: [preDeploy], migrationsRun: false })
     const current = new DataSource({
       ...connection,
       entities: [Organization, OrganizationInvitation, OrganizationRole, OrganizationUser],
@@ -61,14 +95,16 @@ describeWithDatabase('organization referral storage rollout', () => {
       )
 
       await expanded.initialize()
+      await interruptIndexBuild(previous, expanded)
+      expect(await attributionIndex(expanded)).toMatchObject([{ indisvalid: false }])
+      await expect(expanded.runMigrations()).resolves.toHaveLength(1)
       expect(await attributionColumns(expanded)).toEqual([
         { table_name: 'organization', data_type: 'uuid', is_nullable: 'YES' },
       ])
       expect(await readOldCode(expanded)).toEqual([{ referralCode: 'ABCD2345EF' }])
-      const indexes = await expanded.query(`SELECT indexdef FROM pg_indexes WHERE schemaname = current_schema()
-        AND tablename = 'organization' AND indexname = 'organization_referred_by_organization_idx'`)
-      expect(indexes).toEqual([
+      expect(await attributionIndex(expanded)).toEqual([
         {
+          indisvalid: true,
           indexdef: expect.stringContaining(
             '("referredByOrganizationId") WHERE ("referredByOrganizationId" IS NOT NULL)',
           ),
