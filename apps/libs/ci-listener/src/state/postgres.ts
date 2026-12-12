@@ -39,6 +39,12 @@ export class PostgresStateDatabase implements StateDatabase {
   }
 }
 
+// Keep the original driver error for transaction callers. A 40001 elsewhere has no bearing on ownership.
+const ownerConflicts = new WeakSet<Error>()
+export function isOwnerSnapshotConflict(error: unknown): boolean {
+  return error instanceof Error && ownerConflicts.has(error)
+}
+
 class PostgresTransaction implements StateTransaction {
   constructor(
     private readonly session: SqlSession,
@@ -73,11 +79,17 @@ class PostgresTransaction implements StateTransaction {
     ).map(decode)
   }
   async getShared(key: string): Promise<StateRecord | undefined> {
-    const rows = await this.rows('SELECT * FROM ci_listener_state WHERE namespace=$1 AND record_key=$2 FOR SHARE', [
-      this.namespace,
-      key,
-    ])
-    return rows[0] ? decode(rows[0]) : undefined
+    try {
+      const rows = await this.rows('SELECT * FROM ci_listener_state WHERE namespace=$1 AND record_key=$2 FOR SHARE', [
+        this.namespace,
+        key,
+      ])
+      return rows[0] ? decode(rows[0]) : undefined
+    } catch (error) {
+      if (key === '@owner' && error instanceof Error && 'code' in error && error.code === '40001')
+        ownerConflicts.add(error)
+      throw error
+    }
   }
   async insertMany(records: readonly StateRecord[]): Promise<boolean> {
     if (!records.length || records.length > 100 || records.some((row) => row.key.startsWith('@')))

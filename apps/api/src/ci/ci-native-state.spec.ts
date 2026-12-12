@@ -1,7 +1,15 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
 import { randomUUID } from 'node:crypto'
 import { DataSource, EntityManager, QueryFailedError } from 'typeorm'
-import { ExecutionLease, LeaseLost, postgresStateTable } from '@boxlite-ai/ci-listener'
+import {
+  ExecutionLease,
+  LeaseLost,
+  Listener,
+  ListenerHost,
+  ListenerState,
+  PostgresStateDatabase,
+  postgresStateTable,
+} from '@boxlite-ai/ci-listener'
 import { CiNativeState } from './ci-native-state'
 
 const integration = process.env.DB_HOST ? describe : describe.skip
@@ -104,6 +112,112 @@ integration('CI native state snapshot conflicts', () => {
     ).resolves.toEqual(expected)
     expect(snapshots).toBe(1)
   })
+
+  it.each(['deployment', 'replica', 'unrelated', 'fenced'])(
+    'classifies %s conflicts during backend recovery',
+    async (kind) => {
+      const successor = new ListenerState(new PostgresStateDatabase(db), store.namespace, 2)
+      const report = jest.fn()
+      const abort = new AbortController()
+      const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(4000)])
+      const expire = () =>
+        db.query(
+          "UPDATE ci_listener_state SET payload=jsonb_set(payload,'{until}','0'),lease_until=to_timestamp(0) WHERE namespace=$1 AND record_key='@lease'",
+          [store.namespace],
+        )
+      await expire()
+      await store.state.ingest([
+        { key: 'notice/job', expected: (await store.state.read(['notice/job']))[0].version },
+        {
+          key: 'notice/1/42',
+          expected: null,
+          payload: {
+            installationId: 1,
+            accountId: 7,
+            repositoryId: 21,
+            job: { id: 42, runId: 33 },
+            labels: ['boxlite'],
+          },
+        },
+      ])
+      let reading = false
+      afterAnchor(async (_attempt, tx) => {
+        if (!reading) return
+        reading = false
+        if (kind === 'replica') {
+          await expire()
+          await store.state.acquire('replica', 30000)
+        } else {
+          await successor.activate()
+          if (kind === 'unrelated') await tx.query('DO $$ BEGIN RAISE serialization_failure; END $$')
+        }
+      })
+      let conflict: unknown
+      const backend: ListenerHost['backend'] = jest.fn(async (_scope, owner) => {
+        if (kind === 'fenced') await successor.activate()
+        else reading = true
+        try {
+          await store.state.read(['notice/1/42'], owner)
+        } catch (error) {
+          conflict = error
+          throw error
+        }
+        throw new Error('The obsolete snapshot must fail')
+      })
+      report.mockImplementation((_error, operation) => {
+        if (kind === 'replica' && operation === 'listener-session') abort.abort()
+      })
+      const close = jest.fn(async () => {})
+      const listener = new Listener({
+        state: store.state,
+        host: {
+          backend,
+          report,
+          close,
+          scan: jest.fn(),
+          accept: jest.fn(),
+          discover: async () => ({
+            scopes: [
+              {
+                binding: 'binding',
+                generation: 1,
+                organization: 'tenant',
+                actor: 'actor',
+                installation: { id: 1, account: { id: 7, login: 'owner', type: 'User' } },
+                runners: {
+                  kind: 'repository',
+                  allowPrivate: true,
+                  allowPublic: false,
+                  repository: { id: 21, owner: { id: 7, login: 'owner' }, name: 'repo', private: true },
+                },
+              },
+            ],
+            completed: [],
+            pending: false,
+            ready: true,
+          }),
+        },
+        worker: { image: 'runner-test', cpus: 2, memoryMiB: 2048, labels: ['boxlite'] },
+        capacity: { resolve: jest.fn() },
+        timing: { tickMs: 1 },
+      })
+      await listener.run(signal)
+      if (kind === 'fenced') expect(conflict).toBeInstanceOf(LeaseLost)
+      else expect(conflict).toMatchObject({ driverError: { code: '40001' } })
+      expect(backend).toHaveBeenCalledTimes(1)
+      if (kind === 'replica') {
+        expect(report).toHaveBeenCalledWith(conflict, 'listener-session')
+        expect(close).not.toHaveBeenCalled()
+      } else {
+        expect(signal.aborted).toBe(false)
+        expect(close).toHaveBeenCalled()
+        if (kind === 'unrelated') {
+          expect(report).toHaveBeenCalledWith(conflict, 'scope-backend')
+          expect(report).toHaveBeenCalledTimes(1)
+        } else expect(report).not.toHaveBeenCalled()
+      }
+    },
+  )
 
   it('does not retry a snapshot invalidated by actual takeover', async () => {
     afterAnchor(async () => {
