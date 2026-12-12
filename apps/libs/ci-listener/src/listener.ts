@@ -10,6 +10,7 @@ import { decodeScope, ExecutionScope, object, positive, scopeKey } from './execu
 import { DiscoveryRequest, DiscoverySnapshot } from './directory'
 import { PoolBackend, PoolSettings, WorkerEvent, WorkerPool } from './execution/pool'
 import { LeaseLost, StateConflict, StateCorrupt, StateRecord } from './state/database'
+import { isOwnerSnapshotConflict } from './state/postgres'
 import { ExecutionLease, ListenerState } from './state/store'
 import { matches, noticeLabel, pendingJob, rejectQueuedJob, repositories } from './scheduling'
 import { VerifiedWebhook } from './webhook'
@@ -52,6 +53,9 @@ export interface ListenerHost {
   /** Permanently retire background discovery/replay and their local handles. */
   close?(): Promise<void>
 }
+function lostOwnership(error: unknown): boolean {
+  return error instanceof LeaseLost || isOwnerSnapshotConflict(error)
+}
 interface Runtime {
   sets?: ScaleSetController
   workersRestored?: boolean
@@ -69,6 +73,7 @@ interface Session {
   current: Map<string, ExecutionScope>
   discoveryAt: number
   discoveryPending: boolean
+  unresolved?: ReadonlyMap<string, number>
 }
 export interface ListenerOptions {
   state: ListenerState
@@ -166,8 +171,11 @@ export class Listener {
           if (lease) await this.session(lease, signal, retireDeployment)
         } catch (error) {
           if (signal.aborted && error instanceof AggregateError) throw error
-          if (!signal.aborted) this.options.host.report(error, 'listener-session')
+          // retireSession checks the deployment in a fresh transaction after the old snapshot rolls back.
+          if (!signal.aborted && !(superseded && lostOwnership(error)))
+            this.options.host.report(error, 'listener-session')
         }
+        if (superseded) break
         if (!signal.aborted) await this.wait(signal)
       }
     } finally {
@@ -220,11 +228,11 @@ export class Listener {
     const stop = new AbortController(),
       signal = AbortSignal.any([external, stop.signal]),
       report = (operation: string) => (error: unknown) => {
-        if (error instanceof LeaseLost && !signal.aborted) {
+        if (signal.aborted) return
+        if (lostOwnership(error)) {
           renewalError = error
           stop.abort()
-        }
-        if (!signal.aborted || error instanceof LeaseLost) this.options.host.report(error, operation)
+        } else this.options.host.report(error, operation)
       },
       session: Session = {
         setWork: new ScaleSetWork(),
@@ -249,7 +257,7 @@ export class Listener {
         if (!signal.aborted) {
           renewalError = error
           stop.abort()
-          this.options.host.report(error, 'listener-renewal')
+          if (!lostOwnership(error)) this.options.host.report(error, 'listener-renewal')
         }
       }
     })()
@@ -260,11 +268,11 @@ export class Listener {
           try {
             await this.credentials.step(lease)
           } catch (error) {
-            if (error instanceof LeaseLost) throw error
+            if (lostOwnership(error)) throw error
             this.options.host.report(error, 'credential-collection')
           }
         } catch (error) {
-          if (error instanceof LeaseLost) throw error
+          if (lostOwnership(error)) throw error
           if (!signal.aborted) this.options.host.report(error, 'listener-cycle')
         }
         if (!signal.aborted) await this.wait(signal)
@@ -390,15 +398,14 @@ export class Listener {
           })
           .catch(async (error) => {
             signal.throwIfAborted()
-            if (error instanceof LeaseLost || error instanceof StateConflict || error instanceof StateCorrupt)
-              throw error
+            if (lostOwnership(error) || error instanceof StateConflict || error instanceof StateCorrupt) throw error
             for (const { record, scope } of recovery.rows) {
               let runtime: Runtime
               try {
                 runtime = await this.runtime(session, record.key, scope)
               } catch (failure) {
                 signal.throwIfAborted()
-                if (failure instanceof LeaseLost || failure instanceof StateCorrupt) throw failure
+                if (lostOwnership(failure) || failure instanceof StateCorrupt) throw failure
                 this.options.host.report(failure, 'scope-backend')
                 continue
               }
@@ -450,7 +457,7 @@ export class Listener {
           }
           next.set(key, scope)
         } catch (error) {
-          if (error instanceof LeaseLost || error instanceof StateCorrupt || error instanceof StateConflict) throw error
+          if (lostOwnership(error) || error instanceof StateCorrupt || error instanceof StateConflict) throw error
           rejected.add(scope.binding)
           this.options.host.report(error, 'scope-definition')
         }
@@ -458,6 +465,7 @@ export class Listener {
       for (const [key, scope] of next) if (rejected.has(scope.binding)) next.delete(key)
       session.current = next
       session.discoveryPending = discovery.pending
+      session.unresolved = discovery.ready ? new Map() : discovery.unresolved
       if (refresh) session.discoveryAt = Date.now() + this.timing.discoveryMs
       for (const completed of discovery.completed) {
         const wake = inventory.find((row) => row.key === completed.key && row.version === completed.version)
@@ -516,7 +524,7 @@ export class Listener {
         await this.scheduleScaleSets(session, key, scope, runtime, notices, saved, signal, recovering.has(key))
       } catch (error) {
         signal.throwIfAborted()
-        if (error instanceof LeaseLost || error instanceof StateCorrupt) throw error
+        if (lostOwnership(error) || error instanceof StateCorrupt) throw error
         this.options.host.report(error, 'scope-backend')
       }
     }
@@ -556,6 +564,9 @@ export class Listener {
     recovering: boolean,
   ) {
     const current = session.current.has(key)
+    // An incomplete inventory permits recovery of existing Boxes but cannot prove revocation.
+    const drain =
+      !current && session.unresolved !== undefined && session.unresolved.get(scope.binding) !== scope.generation
     const policy = (signal: AbortSignal) => this.options.capacity.resolve({ scope, lease: session.lease, signal })
     if (current && !runtime.sets) {
       const backend = runtime.backend
@@ -611,7 +622,7 @@ export class Listener {
     if (!activity.active && !demand) return
     session.planning.enqueue(
       key,
-      JSON.stringify([current, activity.record.version, ...targets.map((target) => target.check.version)]) +
+      JSON.stringify([current, drain, activity.record.version, ...targets.map((target) => target.check.version)]) +
         activity.activity.version,
       async () => {
         let capacity = closedCapacity
@@ -620,7 +631,7 @@ export class Listener {
             capacity = captureCapacity(await policy(signal))
           } catch (error) {
             signal.throwIfAborted()
-            if (error instanceof LeaseLost) throw error
+            if (lostOwnership(error)) throw error
             this.options.host.report(error, 'scale-set-capacity')
           }
         }
@@ -629,7 +640,7 @@ export class Listener {
           targets,
           capacity,
           signal,
-          current ? undefined : { key: activity.record.key, version: activity.record.version },
+          drain ? { key: activity.record.key, version: activity.record.version } : undefined,
         )
       },
     )

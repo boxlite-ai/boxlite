@@ -127,6 +127,16 @@ other owners' retirement. The old Listener retains ownership until each actual
 operation settles, closes any late reader without
 querying GitHub, and retries failed retirement before returning.
 
+The old listener stops its session if PostgreSQL invalidates the snapshot while
+locking the owner row. It checks the deployment in a fresh transaction before
+treating a lost lease as an expected handoff. A same-deployment takeover or an
+unrelated serialization failure still produces a diagnostic.
+
+During startup, the new listener can recover an existing Box while its installation
+index or repository catalog is incomplete. A missing scope can trigger a drain
+only after the index excludes its binding generation or a successful catalog read
+excludes the scope. Another installation's pending catalog does not delay cleanup.
+
 The current owner restores existing Box/runner identities, allocations and quota;
 deployment never resets capacity or stops a running worker merely because its
 creator retired. Authorized webhook ingress remains available on a retired hosted

@@ -4,7 +4,10 @@ import { createHmac, randomUUID } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { setImmediate as turn } from 'node:timers/promises'
+import { InstallationDirectory } from './directory'
 import { ExecutionJournal } from './execution/journal'
+import { WorkerPool } from './execution/pool'
 import { ExecutionScope, decodeScope } from './execution/model'
 import { Listener, ListenerBackend, ListenerHost } from './listener'
 import { ActionsScaleSets } from './scale-set-client'
@@ -378,6 +381,120 @@ describe('CI shared Listener orchestration', () => {
     expect(reserved).toBe(true)
     expect(usedAtRetirement).toBe(0)
     expect(backend.workers.create).not.toHaveBeenCalled()
+  })
+  it.each(['index', 'catalog', 'revoked'])('checks recovered worker ownership during %s discovery', async (phase) => {
+    const journal = new ExecutionJournal(state)
+    await journal.initialize()
+    const owner = await state.acquire(randomUUID(), 30000)
+    if (!owner) throw new Error('Missing execution lease')
+    const key = await journal.define(owner, scope)
+    const [check] = await state.read(['journal/format'], owner)
+    const pool = new WorkerPool(journal, key, async () => backend, settings, jest.fn())
+    await pool.balanceScaleSets(
+      owner,
+      [
+        {
+          id: 9,
+          labels: ['boxlite'],
+          held: 0,
+          assigned: 1,
+          check,
+          delivery: { covered: 0, waitingForDispatch: true, offline: false },
+        },
+      ],
+      testCapacity({ account: 1, tenant: 2 }),
+      abort.signal,
+    )
+    await pool.close()
+    const [worker] = (await journal.workers(owner, key)).rows
+    expect(worker.value.delivery).toBe('done')
+
+    const binding = {
+      ...scope,
+      installation: { ...scope.installation, permissions: {}, suspended: false },
+      policy: { allowPublic: false, allowPrivate: true, group: '' },
+    }
+    const directory = new InstallationDirectory({
+      index: async () => [binding, { ...binding, binding: 'other', installation: { ...binding.installation, id: 2 } }],
+      load: async (entry) => (phase === 'revoked' || entry.binding !== scope.binding ? [] : [scope]),
+      report: host.report,
+    })
+    const step = () => directory.step(owner, { refresh: false, wakes: [] }, abort.signal)
+    // Return the first snapshot at a precise point in background discovery.
+    if (phase !== 'index') {
+      step()
+      await turn()
+    }
+    if (phase === 'revoked') {
+      step()
+      await turn()
+    }
+    host.discover = async () => step()
+    // Keep the recovered session offline until teardown. Only discovery may request a drain here.
+    backend.scaleSetAuthority = async (signal) => {
+      await new Promise<void>((resolve) => signal.addEventListener('abort', () => resolve(), { once: true }))
+      signal.throwIfAborted()
+      return new Set()
+    }
+    host.observe = jest.fn()
+    const reading = deferred(),
+      resumeRead = deferred()
+    const get = backend.workers.get
+    backend.workers.get = async (name) => {
+      const box = await get(name)
+      reading.resolve()
+      await resumeRead.promise
+      return box
+    }
+    const retire = jest.fn()
+    const runners = backend.runners
+    backend.runners = async (guard, ...args) => {
+      const session = await runners(guard, ...args)
+      session.registry.retireIdle = async (identity) => {
+        retire(identity)
+        await guard({ kind: 'remove', ...identity })
+        return false
+      }
+      return session
+    }
+    listener = make()
+    const cycle = listener['cycle'].bind(listener)
+    const resume = deferred()
+    const paused = new Promise<Parameters<Listener['cycle']>>((resolve) => {
+      listener['cycle'] = async (...args) => {
+        resolve(args)
+        await resume.promise
+      }
+    })
+    const running = listener['session'](owner, abort.signal, async () => {})
+    try {
+      const [session, signal] = await paused
+      await cycle(session, signal)
+      await reading.promise
+      if (phase !== 'revoked') {
+        await turn()
+        if (phase === 'index') {
+          step()
+          await turn()
+        }
+        await cycle(session, signal)
+        expect(session.current.has(key)).toBe(true)
+      }
+      resumeRead.resolve()
+      while (session.planning.revision(key) || session.execution.revision(worker.record.key)) await turn()
+      expect(host.report).not.toHaveBeenCalled()
+      expect(host.observe).not.toHaveBeenCalledWith(expect.objectContaining({ event: 'ci-worker-recovery-deferred' }))
+      expect(retire).toHaveBeenCalledTimes(phase === 'revoked' ? 1 : 0)
+      expect(backend.workers.create).toHaveBeenCalledTimes(1)
+      expect(backend.workers.deliverJit).toHaveBeenCalledTimes(1)
+      expect(await journal.used(scope.organization)).toBe(1)
+    } finally {
+      abort.abort()
+      resumeRead.resolve()
+      resume.resolve()
+      await running
+      await directory.close()
+    }
   })
   it('retains an undispatched worker when discovery restores its scope during a drain', async () => {
     const journal = new ExecutionJournal(state)
