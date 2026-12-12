@@ -1,5 +1,5 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
-import { ScaleSetController, ScaleSetWork } from './scale-set-controller'
+import { SavedScaleSets, ScaleSetController, ScaleSetWork } from './scale-set-controller'
 import type { ScaleSetEvent, ScaleSetFailure } from './scale-set-diagnostics'
 import type { JobObservation } from './job-observation'
 import { ActionsScaleSets } from './scale-set-client'
@@ -59,7 +59,7 @@ interface Runtime {
 }
 interface Session {
   setWork: ScaleSetWork
-  savedSets?: Map<string, string[]>
+  savedSets?: Map<string, SavedScaleSets>
   planning: WorkQueue
   execution: WorkQueue
   lease: ExecutionLease
@@ -493,8 +493,8 @@ export class Listener {
             else await this.settle(lease, row)
           }
         }
-        const saved = session.savedSets?.get(key) ?? []
-        if (!recovering.has(key) && !saved.length && !notices.length && !session.runtimes.has(key)) continue
+        const saved = session.savedSets?.get(key)
+        if (!recovering.has(key) && !saved && !notices.length && !session.runtimes.has(key)) continue
         const runtime = await this.runtime(session, key, scope)
         await this.scheduleScaleSets(session, key, scope, runtime, notices, saved, signal, recovering.has(key))
       } catch (error) {
@@ -534,7 +534,7 @@ export class Listener {
     scope: ExecutionScope,
     runtime: Runtime,
     notices: readonly { row: StateRecord; label: string }[],
-    saved: readonly string[],
+    saved: SavedScaleSets | undefined,
     signal: AbortSignal,
     recovering: boolean,
   ) {
@@ -571,14 +571,17 @@ export class Listener {
       session.savedSets = undefined
     }
     if (current && runtime.sets) {
-      for (const label of saved) runtime.sets.restoreLabel(label)
-      session.savedSets?.delete(key)
-      // Restored sessions can retry DELETE while another label's worker scan is pending.
+      // Observe the first snapshot before opening a recovered session, even if worker recovery blocks.
       const rejection = runtime.backend.creationRejection?.()
       runtime.sets.observe(rejection ? [] : notices)
+      for (const label of saved?.active ?? []) runtime.sets.restoreLabel(label)
       if (recovering && !runtime.workersRestored) {
         await runtime.sets.restoreWorkers()
         runtime.workersRestored = true
+      }
+      if (saved) {
+        runtime.sets.restoreIdle(saved.idle)
+        session.savedSets?.delete(key)
       }
       if (rejection) {
         for (const { row } of notices) await rejectQueuedJob(this.options.state, session.lease, row, rejection)

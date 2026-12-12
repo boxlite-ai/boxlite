@@ -71,9 +71,14 @@ export interface ScaleTarget {
 }
 interface Lane {
   label: string
+  idleCheck: boolean
   target?: ScaleTarget
   idlePoll?: AbortController
   task: Promise<void>
+}
+export interface SavedScaleSets {
+  active: string[]
+  idle: string[]
 }
 type AcquisitionPhase = 'requested' | 'accepted' | 'verify'
 type PendingRequest = {
@@ -96,9 +101,14 @@ type RetirementResult = { action: 'resume' | 'yield' | 'backoff' | 'deleted'; as
 // Limit outstanding acquisitions awaiting assignment, independently of running workers.
 const acquisitionWindow = 1024
 const statisticsIntervalMs = 50_000
+const sessionLimit = 64
 
 function parkedRegistration(name: string) {
   return { name, set: null, assigned: 0, held: 0, pending: [], message: null, session: null }
+}
+
+function hasCommitment(record: SetRecord): boolean {
+  return record.retiring || record.held > 0 || record.assigned > 0 || record.pending.length > 0
 }
 
 // Assigned jobs can also be counted as acquired. Only the remainder can need a separate hold.
@@ -174,6 +184,7 @@ export class ScaleSetController {
   private readonly inboxChecks = new Map<string, { after: number; finish(idle: boolean): void }>()
   private readonly idleRetries = new Set<string>()
   private readonly recovering = new Set<string>()
+  private readonly idleChecks = new Map<string, number>()
   private readonly waiting = new Map<string, number>()
   private readonly cooling = new Map<string, NodeJS.Timeout>()
   private readonly prefix: string
@@ -203,9 +214,9 @@ export class ScaleSetController {
     }
     return active
   }
-  /** Recover service commitments and unfinished registration deletions once per owner. */
-  static async recover(state: ListenerState, lease: ExecutionLease): Promise<Map<string, string[]>> {
-    const occupied = new Map<string, string[]>()
+  /** A shutdown can interrupt an idle drain before either retirement write. */
+  static async recover(state: ListenerState, lease: ExecutionLease): Promise<Map<string, SavedScaleSets>> {
+    const saved = new Map<string, SavedScaleSets>()
     let after = ''
     for (;;) {
       const page = await state.scan(lease, { prefix: 'scale-set/', after, limit: 100 })
@@ -213,13 +224,15 @@ export class ScaleSetController {
         const record = readRecord(row)
         const match = /^scale-set\/([a-f0-9]{64})\/([^/]+)$/.exec(row.key)
         if (!match || !selectRunnerLabels([match[2]], [])) throw new StateCorrupt()
-        if (!record.retiring && !record.held && !record.assigned && !record.pending.length) continue
+        const active = hasCommitment(record)
+        if (!active && !record.set) continue
         const key = 'scope/' + match[1]
-        const labels = occupied.get(key) ?? []
-        labels.push(match[2])
-        occupied.set(key, labels)
+        const labels = saved.get(key) ?? { active: [], idle: [] }
+        if (active) labels.active.push(match[2])
+        else labels.idle.push(match[2])
+        saved.set(key, labels)
       }
-      if (page.length < 100) return occupied
+      if (page.length < 100) return saved
       after = page[page.length - 1].key
     }
   }
@@ -271,20 +284,31 @@ export class ScaleSetController {
     this.recovering.add(label)
     this.queue(label)
   }
-  private queue(label: string, failures = 0) {
+  restoreIdle(labels: readonly string[]): void {
+    for (const label of labels) {
+      if (!this.needsSession(label)) this.queue(label, 0, true)
+    }
+  }
+  private queue(label: string, failures = 0, idleCheck = false) {
+    this.idleChecks.delete(label)
     if (this.lanes.has(label) || this.waiting.has(label) || this.cooling.has(label) || this.signal.aborted) return
-    this.waiting.set(label, failures)
+    const queue = idleCheck ? this.idleChecks : this.waiting
+    queue.set(label, failures)
     this.openNext()
   }
   private openNext() {
-    if (this.signal.aborted || this.lanes.size >= 64) return
-    const next = this.waiting.entries().next()
+    // Background checks must not make each other yield or take the last slot from a new notice.
+    const idleCheck = !this.waiting.size
+    if (this.signal.aborted || this.lanes.size >= (idleCheck ? sessionLimit - 1 : sessionLimit)) return
+    const queue = idleCheck ? this.idleChecks : this.waiting
+    const next = queue.entries().next()
     if (next.done) return
     const [label, failures] = next.value
-    this.waiting.delete(label)
+    queue.delete(label)
+    if (idleCheck) this.recovering.add(label)
     const selection = selectRunnerLabels([label], this.labels)
     if (!selection) throw new StateCorrupt()
-    const lane: Lane = { label, task: Promise.resolve() }
+    const lane: Lane = { label, idleCheck, task: Promise.resolve() }
     this.lanes.set(label, lane)
     const log = new ScaleSetDiagnostics(
       {
@@ -315,7 +339,8 @@ export class ScaleSetController {
         this.openNext()
       })
   }
-  private retryAfter(label: string, deadline: number, failures: number) {
+  private retryAfter(lane: Lane, deadline: number, failures: number) {
+    const { label } = lane
     const schedule = () => {
       if (this.signal.aborted) return
       const wait = Math.max(0, Math.min(deadline - Date.now(), 2_147_483_647))
@@ -326,7 +351,10 @@ export class ScaleSetController {
           this.cooling.delete(label)
           this.idleRetries.delete(label)
           // A canceled job can disappear during backoff. Its provider cooldown still applies to a later wake.
-          if (this.needsSession(label)) this.queue(label, failures)
+          if (this.needsSession(label)) {
+            const idle = lane.idleCheck && !this.demand.has(label) && !this.availableJobs.has(label)
+            this.queue(label, failures, idle)
+          }
         }, wait),
       )
     }
@@ -455,11 +483,14 @@ export class ScaleSetController {
     else if (inspection.available) this.availableJobs.add(label)
     return inspection
   }
-  private async start(label: string, labels: string[], signal: AbortSignal, log: ScaleSetDiagnostics) {
+  private async start(lane: Lane, labels: string[], signal: AbortSignal, log: ScaleSetDiagnostics) {
+    const { label } = lane
     const key = this.prefix + label
     await log.during('authority', () => this.host.authority(signal))
     let row = await this.registration(key)
     let previous = readRecord(row)
+    // A scope rescan can overlap the previous session parking this registration.
+    if (lane.idleCheck && !previous.set) return undefined
     // No DELETE is issued from this phase. A successor restarts ordinary scheduling.
     if (previous.checkingInbox) {
       previous = { ...previous, retiring: false, checkingInbox: false }
@@ -482,18 +513,16 @@ export class ScaleSetController {
     } catch (error) {
       if (error instanceof ScaleSetRemoved && previous.set && (await this.drainRemoved(previous.set))) {
         this.availableJobs.delete(label)
+        // An idle takeover must not create a replacement just because the exact ID is absent.
+        const park = previous.retiring || previous.deleteUnconfirmed || lane.idleCheck
         await this.state.commit(this.lease, [
           {
             key,
             expected: row.version,
-            payload: parkedRegistration(
-              previous.retiring || previous.deleteUnconfirmed
-                ? previous.name
-                : 'boxlite-' + randomUUID().replaceAll('-', ''),
-            ),
+            payload: parkedRegistration(park ? previous.name : 'boxlite-' + randomUUID().replaceAll('-', '')),
           },
         ])
-        if (previous.retiring || previous.deleteUnconfirmed) return undefined
+        if (park) return undefined
       }
       throw error
     }
@@ -616,7 +645,7 @@ export class ScaleSetController {
     try {
       // A fresh notice may arrive while takeover is still opening the old session.
       lane.idlePoll = new AbortController()
-      const start = await this.work.run(signal, () => this.start(lane.label, labels, signal, log))
+      const start = await this.work.run(signal, () => this.start(lane, labels, signal, log))
       if (!start) {
         this.recovering.delete(lane.label)
         return true
@@ -648,8 +677,10 @@ export class ScaleSetController {
           previous.assigned ||
           previous.held ||
           this.host.charged(start.id)
-        )
+        ) {
+          lane.idleCheck = false
           this.recovering.add(lane.label)
+        }
         const delivery = !freshStatistics && lane.target?.assigned === assigned ? lane.target.delivery : undefined
         lane.target = {
           id: start.id,
@@ -834,7 +865,7 @@ export class ScaleSetController {
           if (inspection?.action === 'backoff' && !this.demand.has(lane.label)) {
             this.recovering.add(lane.label)
             this.idleRetries.add(lane.label)
-            this.retryAfter(lane.label, Date.now() + statisticsIntervalMs, 0)
+            this.retryAfter(lane, Date.now() + statisticsIntervalMs, 0)
             return true
           }
           if (inspection?.assigned) {
@@ -851,6 +882,7 @@ export class ScaleSetController {
         log.context.messageId = message?.id ?? null
         if (message) {
           // An unacknowledged service message can outlive the original job notice.
+          lane.idleCheck = false
           this.recovering.add(lane.label)
           log.emit({
             event: 'ci-scale-set-message-received',
@@ -1121,7 +1153,7 @@ export class ScaleSetController {
           this.host.report(error, log.failure(error, 'close'))
         }
     }
-    if (retryAt) this.retryAfter(lane.label, retryAt, failures)
+    if (retryAt) this.retryAfter(lane, retryAt, failures)
     return false
   }
 }
