@@ -22,7 +22,8 @@ import { InjectDataSource } from '@nestjs/typeorm'
 import { EventEmitter2 } from '@nestjs/event-emitter'
 import { BaseRepository } from '../../common/repositories/base.repository'
 import { BoxEvents } from '../constants/box-events.constants'
-import { BoxStateUpdatedEvent } from '../events/box-state-updated.event'
+import { BoxStateCause, BoxStateUpdatedEvent } from '../events/box-state-updated.event'
+import type { ActorKind } from '../../common/context/actor-kind.enum'
 import { BoxDesiredStateUpdatedEvent } from '../events/box-desired-state-updated.event'
 import { BoxInboundModeUpdatedEvent } from '../events/box-inbound-mode-updated.event'
 import { BoxOrganizationUpdatedEvent } from '../events/box-organization-updated.event'
@@ -474,6 +475,7 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
     params: {
       updateData: Partial<Box>
       entity?: Box
+      cause?: BoxStateCause
       maxCreatedBoxes?: number
       whereOrganizationId?: string
       /** Overrides the lifecycle columns the optimistic guard pins. The warm-
@@ -490,6 +492,7 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
     params: {
       updateData: Partial<Box>
       entity?: Box
+      cause?: BoxStateCause
       maxCreatedBoxes?: number
       /** Claims must only take a Box that is still pool stock: the optimistic
        * guard pins the row to the unassigned organization instead of whatever
@@ -579,7 +582,7 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
     }
 
     await this.invalidateLookupCacheOnUpdate(box, previousBox)
-    this.emitUpdateEvents(box, previousBox)
+    this.emitUpdateEvents(box, previousBox, params.cause)
     await this.afterBoxWrite(box, previousBox)
 
     return box
@@ -681,7 +684,7 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
   }
 
   /** Explicit deletion fences checkpoint callbacks before the runner removes the target. */
-  async deleteCheckpointTarget(selected: Box, selectedState: BoxCheckpointState): Promise<Box> {
+  async deleteCheckpointTarget(selected: Box, selectedState: BoxCheckpointState, actorKind?: ActorKind): Promise<Box> {
     if (!selectedState.activeJobId) throw new ConflictException('Box has no checkpoint operation')
     const pending = await this.manager.findOneBy(CheckpointOperation, {
       boxId: selected.id,
@@ -759,7 +762,7 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
       return { box, previous }
     })
     await this.invalidateLookupCacheOnUpdate(changed.box, changed.previous)
-    this.emitUpdateEvents(changed.box, changed.previous)
+    this.emitUpdateEvents(changed.box, changed.previous, { reason: 'checkpoint_cancelled', actorKind })
     await this.afterBoxWrite(changed.box, changed.previous)
     return changed.box
   }
@@ -853,6 +856,7 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
       updateData: Partial<Box>
       whereCondition: FindOptionsWhere<Box>
       lockTimeoutMs?: number
+      cause?: BoxStateCause
     },
   ): Promise<Box> {
     const { updateData, whereCondition, lockTimeoutMs } = params
@@ -911,7 +915,7 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
     })
 
     await this.invalidateLookupCacheOnUpdate(updatedBox, previousBox)
-    this.emitUpdateEvents(updatedBox, previousBox)
+    this.emitUpdateEvents(updatedBox, previousBox, params.cause)
     await this.afterBoxWrite(updatedBox, previousBox)
     return updatedBox
   }
@@ -1631,11 +1635,12 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
   private emitUpdateEvents(
     updatedBox: Box,
     previousBox: Pick<Box, 'state' | 'desiredState' | 'inboundEnabled' | 'organizationId'>,
+    cause?: BoxStateCause,
   ): void {
     if (previousBox.state !== updatedBox.state) {
       this.eventEmitter.emit(
         BoxEvents.STATE_UPDATED,
-        new BoxStateUpdatedEvent(updatedBox, previousBox.state, updatedBox.state),
+        new BoxStateUpdatedEvent(updatedBox, previousBox.state, updatedBox.state, cause),
       )
     }
 

@@ -12,6 +12,7 @@ import { OrganizationService } from '../../organization/services/organization.se
 import { OrganizationUserService } from '../../organization/services/organization-user.service'
 import { SystemRole } from '../../user/enums/system-role.enum'
 import { WebhookController } from '../controllers/webhook.controller'
+import { BoxStateUpdatedWebhookDto } from '../dto/webhook-event-payloads.dto'
 import { WebhookService } from './webhook.service'
 
 describe('organization webhooks', () => {
@@ -73,6 +74,25 @@ describe('organization webhooks', () => {
     const [url, init] = svixFetch.mock.calls[index]
     return { url: String(url), method: init.method, body: JSON.parse(init.body) }
   }
+
+  it('documents the two optional attribution fields without changing required state fields', () => {
+    const { components } = SwaggerModule.createDocument(app, new DocumentBuilder().build(), {
+      extraModels: [BoxStateUpdatedWebhookDto],
+    })
+    const schema = components.schemas.BoxStateUpdatedWebhook
+    if (!('properties' in schema)) throw new Error('Missing Box state webhook properties')
+    expect(schema.properties.reason).toMatchObject({ type: 'string' })
+    expect(schema.properties.actorKind).toMatchObject({ type: 'string', enum: ['user', 'admin', 'platform'] })
+    expect(schema.required?.sort()).toEqual([
+      'event',
+      'id',
+      'newState',
+      'oldState',
+      'organizationId',
+      'timestamp',
+      'updatedAt',
+    ])
+  })
 
   it('preserves the organization path parameter for generated clients', () => {
     const { paths } = SwaggerModule.createDocument(app, new DocumentBuilder().build())

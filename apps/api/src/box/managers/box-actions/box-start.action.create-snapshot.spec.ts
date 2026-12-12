@@ -38,7 +38,7 @@ describe('BoxStartAction committed create snapshot fallback', () => {
       {} as any,
     )
 
-    await expect(action.run(box, new LockCode('lock-1'), true)).resolves.toBe(DONT_SYNC_AGAIN)
+    await expect(action.run(box, { lockCode: new LockCode('lock-1') }, true)).resolves.toBe(DONT_SYNC_AGAIN)
 
     expect(boxRepository.findWithCheckpointState).toHaveBeenCalledWith(box.id)
     expect(runnerAdapterFactory.create).not.toHaveBeenCalled()
@@ -74,7 +74,7 @@ describe('BoxStartAction committed create snapshot fallback', () => {
       {} as any,
     )
 
-    await expect(action.run(box, new LockCode('lock-1'), true)).resolves.toBe(DONT_SYNC_AGAIN)
+    await expect(action.run(box, { lockCode: new LockCode('lock-1') }, true)).resolves.toBe(DONT_SYNC_AGAIN)
 
     expect(boxRepository.findWithCheckpointState).toHaveBeenCalledWith(box.id)
     // No recursion into the start path: no organization read, no adapter.
