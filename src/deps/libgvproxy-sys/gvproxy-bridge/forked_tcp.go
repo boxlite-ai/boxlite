@@ -131,7 +131,8 @@ func decideTCPInspectRoute(hostname string, destIP net.IP, destPort uint16,
 	if destPort == 443 && secretMatcher != nil && hostname != "" && secretMatcher.Matches(hostname) {
 		return tcpInspectMitm, egressByName
 	}
-	// No allowlist (secrets-only mode): everything else flows as addressed.
+	// With an empty Box allowlist, select direct routing. The dialer still
+	// checks the destination against the platform guard.
 	if filter == nil {
 		return tcpInspectForward, egressByAddress
 	}
@@ -179,6 +180,11 @@ func TCPWithFilter(s *stack.Stack, nat map[tcpip.Address]tcpip.Address,
 		}
 		if current.extended != nil {
 			forwardExtendedTCP(r, target, current, inspectionSlots, ca, secretMatcher)
+			return
+		}
+		if dialer.guard.denies(target.PolicyIP) {
+			logrus.WithField("reason", outboundPlatformDeny).Debug("TCP original destination denied")
+			r.Complete(true)
 			return
 		}
 

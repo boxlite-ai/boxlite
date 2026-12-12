@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"math"
 	"net"
 	"net/netip"
@@ -33,11 +34,11 @@ func outboundUDPHandler(s *stack.Stack, nat map[tcpip.Address]tcpip.Address,
 			endpoint.HandlePacket(id, pkt)
 			return true
 		}
-		if current.extended != nil {
+		if current.extended != nil || current.dialer.guard.requiresCheckedUDP() {
 			target, reason := udpAdmission(id, nat, natLock, current)
 			if reason != outboundAllowed {
 				blocked.note(id.LocalAddress, id.LocalPort, reason)
-			} else if !flows.admit(s, id, pkt, target, current.dialer.dial) && flows.ctx.Err() == nil {
+			} else if !flows.admit(s, id, pkt, target, current.dialer.dialUDP) && flows.ctx.Err() == nil {
 				blocked.note(id.LocalAddress, id.LocalPort, "flow-capacity")
 			}
 			return true
@@ -49,6 +50,10 @@ func outboundUDPHandler(s *stack.Stack, nat map[tcpip.Address]tcpip.Address,
 		}
 		return upstream.HandlePacket(id, pkt)
 	}
+}
+
+func (d *egressDialer) dialUDP(ctx context.Context, network, address string) (net.Conn, error) {
+	return d.dial(ctx, network, address)
 }
 
 func udpAdmission(id stack.TransportEndpointID, nat map[tcpip.Address]tcpip.Address,
@@ -66,6 +71,15 @@ func udpAdmission(id stack.TransportEndpointID, nat map[tcpip.Address]tcpip.Addr
 	target := egressTarget{
 		PolicyIP: netip.AddrFrom4(original.As4()), ConnectionIP: netip.AddrFrom4(translated.As4()),
 		Port: id.LocalPort, Protocol: "udp", PolicyRevision: snapshot.revision,
+	}
+	if snapshot.dialer.guard.denies(target.PolicyIP) || snapshot.dialer.guard.denies(target.ConnectionIP) {
+		return egressTarget{}, outboundPlatformDeny
+	}
+	if snapshot.extended == nil {
+		if !udpDestinationAllowed(original, snapshot.filter) {
+			return egressTarget{}, outboundAllowMiss
+		}
+		return target, outboundAllowed
 	}
 	decision := snapshot.extended.evaluate(target, snapshot.egressAddressFacts(target.PolicyIP, false), outboundNameFacts{})
 	if decision.reason != outboundAllowed {
@@ -89,6 +103,9 @@ func udpDestinationAllowed(dest tcpip.Address, filter *AllowNetFilter) bool {
 	// HTTP over TCP, so opening UDP to 169.254.0.0/16 would only add egress.
 	if linkLocalSubnet.Contains(dest) || dest == header.IPv4Broadcast {
 		return false
+	}
+	if filter == nil {
+		return true
 	}
 	addr4 := dest.As4()
 	return filter.MatchesIP(net.IP(addr4[:]))
