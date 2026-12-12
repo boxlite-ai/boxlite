@@ -15,6 +15,7 @@ export interface InventoryWake {
 export interface DiscoveryRequest {
   refresh: boolean
   wakes: readonly InventoryWake[]
+  onProgress?(stage: 'index' | 'catalog', elapsedMs: number, installation?: number): void
 }
 export interface DiscoverySnapshot {
   scopes: ExecutionScope[]
@@ -123,11 +124,11 @@ export class InstallationDirectory {
         next = urgent && (this.hintedTurns < 3 || !background) ? urgent : background
       // New inventory events cannot monopolize the slot; cold hints still lead catalog work.
       if (this.indexWanted && this.indexRetryAt <= Date.now() && (!this.lastWasIndex || !next))
-        this.start(lease, signal)
+        this.start(lease, signal, request.onProgress)
       else if (next) {
         this.cursor = next.index + 1
         this.hintedTurns = next === urgent ? Math.min(3, this.hintedTurns + 1) : 0
-        this.start(lease, signal, next.entry)
+        this.start(lease, signal, request.onProgress, next.entry)
       }
     }
     const pending =
@@ -203,7 +204,14 @@ export class InstallationDirectory {
       error instanceof GitHubRequestError ? (error.retryAt ?? 0) : 0,
     )
   }
-  private start(lease: ExecutionLease, external: AbortSignal, entry?: Entry): void {
+  private start(
+    lease: ExecutionLease,
+    external: AbortSignal,
+    onProgress: DiscoveryRequest['onProgress'],
+    entry?: Entry,
+  ): void {
+    const started = performance.now()
+    let published = false
     this.lastWasIndex = !entry
     const key = this.leaseKey,
       signal = AbortSignal.any([external, this.stop.signal, AbortSignal.timeout(entry ? 45000 : 120000)]),
@@ -277,6 +285,7 @@ export class InstallationDirectory {
           this.indexFailures = this.indexRetryAt = 0
           this.acknowledge(captured.filter((hint) => !next.has(hint.installationId)))
         }
+        published = true
       } catch (error) {
         if (key !== this.leaseKey || external.aborted || this.closed) return
         if (error instanceof LeaseLost || (!entry && error instanceof StateCorrupt)) this.fatal = error
@@ -298,7 +307,10 @@ export class InstallationDirectory {
         this.fatal = error
       })
       .finally(() => {
-        if (this.task === tracked) this.task = undefined
+        if (this.task !== tracked) return
+        this.task = undefined
+        if (published && this.leaseKey === key && !external.aborted && !this.closed)
+          onProgress?.(entry ? 'catalog' : 'index', Math.round(performance.now() - started), binding?.installation.id)
       })
     const tracked = this.task
   }

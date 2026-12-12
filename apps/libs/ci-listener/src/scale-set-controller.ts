@@ -176,7 +176,7 @@ interface SetHost {
   creationReady(label: string): boolean
   charged(id: number): number
   releaseSupply(row: AllocationRow): void
-  authority(signal: AbortSignal): Promise<ReadonlySet<string>>
+  authority(signal: AbortSignal, purpose?: 'open'): Promise<ReadonlySet<string>>
   policy(signal: AbortSignal): Promise<CapacityPolicy>
   observe?(event: ScaleSetEvent): void
   report(error: unknown, context: ScaleSetFailure): void
@@ -501,10 +501,37 @@ export class ScaleSetController {
     else if (inspection.available) this.availableJobs.add(label)
     return inspection
   }
+  private async recordWork(set: number, runner: SetMessage['worked'][number]): Promise<void> {
+    const id = parseJitRunnerName(runner.name)
+    if (!id) return
+    const key = 'worker/' + id
+    const allocation = await this.journal.allocation(this.lease, key)
+    if (!allocation) return
+    const { value, record } = allocation
+    // After a delivered worker starts closing, cleanup already accounts for its work.
+    // A JIT with an uncertain delivery still needs the runner's evidence.
+    if (
+      value.scope !== scopeKey(this.scope) ||
+      value.supply?.scaleSet !== set ||
+      value.runner.id !== runner.id ||
+      value.runner.phase !== 'known' ||
+      value.runner.worked ||
+      (value.closing && value.delivery === 'done')
+    )
+      return
+    try {
+      await this.journal.advance(this.lease, key, record.version, { runner: { ...value.runner, worked: true } })
+    } catch (error) {
+      if (!(error instanceof StateConflict)) throw error
+      const current = await this.journal.allocation(this.lease, key)
+      if (!current || (current.value.closing && current.value.delivery === 'done')) return
+      throw error
+    }
+  }
   private async start(lane: Lane, labels: string[], signal: AbortSignal, log: ScaleSetDiagnostics) {
     const { label } = lane
     const key = this.prefix + label
-    await log.during('authority', () => this.host.authority(signal))
+    await log.during('authority', () => this.host.authority(signal, 'open'))
     let row = await this.registration(key)
     let previous = readRecord(row)
     // A scope rescan can overlap the previous session parking this registration.
@@ -669,7 +696,12 @@ export class ScaleSetController {
         return true
       }
       session = start.session
-      log.emit({ event: 'ci-scale-set-session-opened', assigned: session.initial, acquired: session.initialAcquired })
+      log.emit({
+        event: 'ci-scale-set-session-opened',
+        assigned: session.initial,
+        acquired: session.initialAcquired,
+        ...log.startup,
+      })
       let row = start.row
       const key = row.key
       const previous = readRecord(row)
@@ -1170,23 +1202,7 @@ export class ScaleSetController {
               reason: capacity > assigned || held ? 'creation-backoff' : 'capacity',
             })
           }
-          for (const runner of message.worked) {
-            const id = parseJitRunnerName(runner.name)
-            if (!id) continue
-            const allocation = await this.journal.allocation(this.lease, 'worker/' + id)
-            if (
-              allocation &&
-              allocation.value.scope === scopeKey(this.scope) &&
-              allocation.value.supply?.scaleSet === start.id &&
-              allocation.value.runner.id === runner.id &&
-              allocation.value.runner.phase === 'known' &&
-              !allocation.value.runner.worked
-            ) {
-              await this.journal.advance(this.lease, allocation.record.key, allocation.record.version, {
-                runner: { ...allocation.value.runner, worked: true },
-              })
-            }
-          }
+          for (const runner of message.worked) await log.during('record-work', () => this.recordWork(start.id, runner))
           await acknowledge(message.id, assigned, held)
         })
       }

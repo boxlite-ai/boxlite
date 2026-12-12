@@ -185,6 +185,140 @@ describe('CI shared Listener orchestration', () => {
       await task
     }
   }
+  it.each(['during the cycle', 'while waiting'])(
+    'serves a cold queued job as discovery completes %s',
+    async (phase) => {
+      const index = deferred(),
+        catalog = deferred(),
+        reached = deferred(),
+        blocked = deferred()
+      const directory = new InstallationDirectory({
+        index: async () => {
+          await index.promise
+          return [
+            {
+              ...scope,
+              installation: { ...scope.installation, permissions: {}, suspended: false },
+              policy: { allowPublic: false, allowPrivate: true, group: '' },
+            },
+          ]
+        },
+        load: async () => {
+          await catalog.promise
+          return [scope]
+        },
+        report: host.report,
+      })
+      const observe = jest.fn()
+      host.observe = observe
+      let step = 0
+      host.discover = async (lease, signal, request) => {
+        const result = directory.step(lease, request, signal)
+        step++
+        if (phase === 'during the cycle') {
+          ;(step === 1 ? index : catalog).resolve()
+          await turn()
+        }
+        return result
+      }
+      host.backend = jest.fn(async () => {
+        reached.resolve()
+        return backend
+      })
+      listener = new Listener({
+        state,
+        host,
+        worker: settings,
+        capacity: { resolve: jest.fn() },
+        timing: { tickMs: 60000 },
+      })
+      const wait = listener['wait'].bind(listener)
+      listener['wait'] = async (signal) => {
+        const waiting = wait(signal)
+        const wake = listener['wake']
+        ;(step === 1 ? index : catalog).resolve()
+        await turn()
+        if (listener['wake'] === wake) blocked.resolve()
+        await waiting
+      }
+      await listener.receive(notification())
+      await runUntil(Promise.race([reached.promise, blocked.promise]))
+      expect(host.backend).toHaveBeenCalledTimes(1)
+      expect(step).toBe(3)
+      expect(
+        observe.mock.calls.map(([event]) => event).filter((e) => e.event === 'ci-listener-discovery'),
+      ).toMatchObject([
+        { stage: 'index', elapsedMs: expect.any(Number) },
+        { stage: 'catalog', installation: 1, elapsedMs: expect.any(Number) },
+      ])
+    },
+  )
+  it('picks up a job stored after the warm inbox snapshot without waiting for another tick', async () => {
+    const blocked = deferred(),
+      reached = deferred()
+    listener = new Listener({
+      state,
+      host,
+      worker: settings,
+      capacity: { resolve: jest.fn() },
+      timing: { tickMs: 60000 },
+    })
+    const snapshot = state.recover.bind(state)
+    let received = false
+    jest.spyOn(state, 'recover').mockImplementation(async (...args) => {
+      const rows = await snapshot(...args)
+      if (!received && args[2]?.includes('notice/')) {
+        received = true
+        await listener.receive(notification())
+      }
+      return rows
+    })
+    const wait = listener['wait'].bind(listener)
+    listener['wait'] = async (signal) => {
+      blocked.resolve()
+      await wait(signal)
+    }
+    host.backend = jest.fn(async () => {
+      reached.resolve()
+      return backend
+    })
+    await runUntil(Promise.race([blocked.promise, reached.promise]))
+    expect(host.backend).toHaveBeenCalledTimes(1)
+  })
+  it('leaves the idle tick asleep when background discovery completes', async () => {
+    const index = deferred()
+    const directory = new InstallationDirectory({
+      index: async () => {
+        await index.promise
+        return []
+      },
+      load: jest.fn(),
+      report: host.report,
+    })
+    host.discover = async (lease, signal, request) => directory.step(lease, request, signal)
+    listener = new Listener({
+      state,
+      host,
+      worker: settings,
+      capacity: { resolve: jest.fn() },
+      timing: { tickMs: 60000 },
+    })
+    const wait = listener['wait'].bind(listener)
+    const checked = deferred()
+    let asleep = false
+    listener['wait'] = async (signal) => {
+      const pending = wait(signal)
+      const wake = listener['wake']
+      index.resolve()
+      await turn()
+      asleep = listener['wake'] === wake
+      checked.resolve()
+      await pending
+    }
+    await runUntil(checked.promise)
+    expect(asleep).toBe(true)
+    expect(host.backend).not.toHaveBeenCalled()
+  })
   const ingressRows = () => state.recover(lease, 1000, ['notice/', 'wake/', 'receipt/'])
   it('persists a verified notification before any scheduler owns the lease and deduplicates a retry', async () => {
     const observe = jest.fn()
@@ -212,6 +346,7 @@ describe('CI shared Listener orchestration', () => {
     expect(host.backend).not.toHaveBeenCalled()
   })
   it("settles an unsupported platform notice without opening a backend or consuming another installation's notice", async () => {
+    const commit = jest.spyOn(state, 'commit')
     await listener.receive(notification(55, 1, 7, 21, 33, ['boxlite', 'windows']))
     await listener.receive(notification(56, 9))
     const settled = deferred()
@@ -224,6 +359,7 @@ describe('CI shared Listener orchestration', () => {
     expect(await state.read(['notice/1/55', 'notice/9/56'])).toHaveLength(2)
     await runUntil(settled.promise)
     expect((await state.read(['notice/1/55', 'notice/9/56'])).map((row) => row.key)).toEqual(['notice/9/56'])
+    expect(commit.mock.calls.flatMap(([, changes]) => changes).filter((c) => c.key === 'wake/1/21')).toHaveLength(1)
     expect(host.backend).not.toHaveBeenCalled()
   })
   it('does not turn a notice for another installation into an authorized job', async () => {

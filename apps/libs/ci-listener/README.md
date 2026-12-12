@@ -83,7 +83,7 @@ does not cool down other targets. Bounded repository job scans remain the fallba
 outside the delivery-history window. See [the controller](src/replay/recovery.ts).
 
 `ListenerCredentials` owns per-purpose App or pinned-repository PAT borrows. App
-issuance records its intent before HTTP, retains known handles until retirement
+issuance records its intent before the token POST, retains known handles until retirement
 succeeds and defers an immediate remint after an uncertain issuance. Replacement
 starts after retiring the previous handle. A stale borrower cannot revoke its
 replacement or release the replacement's purpose lock; concurrent retirement
@@ -462,6 +462,10 @@ On takeover, the listener checks inventory wakes before discovery and reads queu
 
 A job in the first snapshot resumes polling on the original registration if it still exists. A successor also resumes the original registration if its predecessor stopped before confirming the inbox.
 
+When work awaits discovery, a successful installation index or catalog read wakes the scheduler. It remembers progress and locally stored webhooks that arrive between the inbox snapshot and the next wait. Background refreshes without waiting work keep the ordinary tick interval.
+
+Use `ci-listener-discovery` to time the index and the catalogs loaded for pending work. The `ci-scale-set-session-opened` event separates authorization and connection setup (`authorityMs`), registration lookup or creation (`resolveMs`) and opening the session (`openMs`). These durations exclude scheduling gaps and separate journal operations.
+
 If GitHub reports available jobs, the listener resumes ordinary capacity polling to acquire them, even when a runner counter is missing. An idle listener can yield its slot to another waiting label after an empty zero-capacity response.
 
 With incomplete statistics, no reported available or assigned jobs and no local work, the listener keeps the registration and retries in 50 seconds. Fresh demand wakes it sooner.
@@ -528,6 +532,8 @@ A standalone PAT listener can also discover the specification through its author
 GitHub reports the total assigned jobs, including running jobs. If it reports 16 and five usable workers already hold reservations, the planner can reserve up to 11 more within quota. It counts pending Box creates across restarts.
 
 A durable target precedes message acknowledgment. A dedicated JIT configuration binds each runner to its set and its original Box. Registration recovery uses a targeted name lookup and verifies the set ID.
+
+A late completion for a closing worker with confirmed JIT delivery needs no further work marker. If cleanup wins a concurrent write, the listener rechecks the allocation before acknowledging. A conflicting write to an active allocation keeps the message pending and reports `stage=record-work` and `errorType=StateConflict`.
 
 The default polling deadline is two minutes. Network waits occur outside SQL transactions and the listener bounds concurrent setup and message handling across scopes. GitHub can still throttle credentials and management requests. [Reference protocol](https://github.com/actions/scaleset/tree/v0.5.0)
 
@@ -974,32 +980,47 @@ Sources: [connect service](../../api/src/ci/ci-connect.service.ts),
 
 ### GitHub credentials
 
-```mermaid
-sequenceDiagram
-  participant Host as Hosted API or standalone Box
-  participant Credentials as ListenerCredentials
-  participant State as PostgreSQL or SQLite
-  participant GitHub
-  Host->>Credentials: Borrow credentials for one purpose
-  Credentials->>State: Persist issuance intent and original scope
-  alt GitHub App
-    Credentials->>Host: Read App private key
-    Host->>Host: Sign RS256 App JWT with five-minute expiry
-    Host->>GitHub: Verify installation using App JWT
-    Host->>GitHub: Issue installation token with purpose-specific permissions
-    GitHub-->>Credentials: Token, granted scope and expires_at
-    Credentials->>Credentials: Validate grant and limit local use window
-    Credentials->>GitHub: Perform scoped metadata, job or runner request
-    Credentials->>GitHub: Revoke installation token when borrow closes
-    Credentials->>State: Complete retirement after revocation succeeds
-    Note over Credentials,GitHub: The next operation issues a fresh purpose-scoped token
-  else Self-deployed single-repository PAT
-    Host-->>Credentials: Configured repository token
-    Credentials->>GitHub: Perform allowed request for the pinned repository
-    Credentials->>Credentials: Close local handle without revoking the user's PAT
-  end
-  Note over Host,State: State contains issuance metadata, not token values or private keys
+The hosted API or standalone Box asks `ListenerCredentials` for one purpose.
+PostgreSQL or SQLite stores the intent and its original scope. Tokens and
+private keys stay in memory.
+
+```text
+                         GitHub App
+
+   Catalog read                         Job or runner operation
+        │                                          │
+        ▼                                          ▼
+   Verify installation                     Persist issuance intent
+        │                                          │
+        ▼                                          ▼
+   Persist issuance intent                 Verify installation
+        │                                          │
+        └───────────────────┬──────────────────────┘
+                            ▼
+          Issue a token for this purpose
+                            │
+          Validate scope and limit use by expiry
+                            │
+          Perform authorized requests
+                            │
+          Revoke the token when the borrow closes
+                            │
+          Retire the record after revocation succeeds
+
+            Self-hosted single-repository PAT
+
+   Persist intent → Borrow configured token → Access pinned repository
+                                                       │
+                                                       ▼
+                              Close the local handle and keep the PAT
 ```
+
+The host signs a five-minute RS256 JWT with the App private key for
+installation verification. Each new App borrow requests a fresh token.
+
+A catalog read verifies the installation against the binding once. A rejected preflight leaves no issuance intent. The listener records the intent before sending the token request, so a lost reply remains recoverable.
+
+When opening a session, the backend checks live runner access and can request the registration token with the same scoped credential. It rechecks the lease before that request and retires the credential when setup finishes. Concurrent worker checks run independently of registration failures.
 
 Sources: [credential owner](src/credentials.ts),
 [App tokens](src/github-app.ts), and [JWT signer](src/github.ts).

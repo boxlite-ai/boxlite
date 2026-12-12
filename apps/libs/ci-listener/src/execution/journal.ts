@@ -105,6 +105,13 @@ export class ExecutionJournal {
     this.validateFormat(row)
   }
 
+  private async readChecked(lease: ExecutionLease, key: string): Promise<StateRecord | undefined> {
+    const [format, row] = await this.state.read(['journal/format', key], lease)
+    if (format?.key !== 'journal/format') throw new StateCorrupt()
+    this.validateFormat(format)
+    return row
+  }
+
   private validateFormat(row?: StateRecord): void {
     if (!row || !object(row.payload) || row.payload.version !== 2) throw new StateCorrupt()
   }
@@ -144,8 +151,7 @@ export class ExecutionJournal {
       key = scopeKey(scope),
       id = scopeId(key)
     if (application !== undefined && !/^[A-Za-z0-9_-]{1,128}$/.test(application)) throw new StateCorrupt()
-    await this.check(lease)
-    const [existing] = await this.state.read([key], lease)
+    const existing = await this.readChecked(lease, key)
     if (existing) {
       const row = await this.scope(lease, key)
       if (application !== undefined && (!object(row.record.payload) || row.record.payload.application !== application))
@@ -206,8 +212,7 @@ export class ExecutionJournal {
   async allocation(lease: ExecutionLease, key: string): Promise<AllocationRow | undefined> {
     lease = { ...lease }
     workerId(key)
-    await this.check(lease)
-    const [first] = await this.state.read([key], lease)
+    const first = await this.readChecked(lease, key)
     if (!first) return undefined
     const scope = await this.scope(lease, decodeAllocation(first.payload).scope)
     return (await this.readAllocations(lease, scope, [first]))[0]

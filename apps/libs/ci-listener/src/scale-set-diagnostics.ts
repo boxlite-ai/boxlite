@@ -1,6 +1,7 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
 import { GitHubRequestError } from './github'
 import { ScaleSetPollError } from './scale-set-poll-error'
+import { StateConflict } from './state/database'
 
 type Stage =
   | 'session'
@@ -14,6 +15,7 @@ type Stage =
   | 'retire'
   | 'reserve'
   | 'acquire'
+  | 'record-work'
   | 'ack'
   | 'close'
 
@@ -26,7 +28,14 @@ interface SetContext {
   messageId: number | null
 }
 type Progress =
-  | { event: 'ci-scale-set-session-opened'; assigned: number; acquired?: number }
+  | {
+      event: 'ci-scale-set-session-opened'
+      assigned: number
+      acquired?: number
+      authorityMs: number
+      resolveMs: number
+      openMs: number
+    }
   | { event: 'ci-scale-set-offers-skipped'; reason: 'capacity' | 'creation-backoff' | 'no-match' | 'no-slot' }
   | { event: 'ci-scale-set-poll-started'; capacity: number }
   | { event: 'ci-scale-set-message-received'; offered: number; capacity: number; assigned?: number; held: number }
@@ -35,11 +44,17 @@ type Progress =
 
 export type ScaleSetEvent = SetContext & Progress & { level: 'info' }
 export type ScaleSetFailure = SetContext &
-  Partial<ScaleSetPollError['details']> & { stage: Stage; httpStatus?: number; retryAt?: number }
+  Partial<ScaleSetPollError['details']> & {
+    stage: Stage
+    httpStatus?: number
+    retryAt?: number
+    errorType?: 'StateConflict'
+  }
 
 /** One context per active session. On rejection keep the innermost operation for the session's error report. */
 export class ScaleSetDiagnostics {
   private stage: Stage = 'session'
+  readonly startup = { authorityMs: 0, resolveMs: 0, openMs: 0 }
   constructor(
     readonly context: SetContext,
     private readonly observe?: (event: ScaleSetEvent) => void,
@@ -47,7 +62,10 @@ export class ScaleSetDiagnostics {
   async during<T>(stage: Stage, work: () => Promise<T>): Promise<T> {
     const parent = this.stage
     this.stage = stage
+    const timed = stage === 'authority' || stage === 'resolve' || stage === 'open'
+    const started = timed ? performance.now() : 0
     const result = await work()
+    if (timed) this.startup[`${stage}Ms`] = Math.round(performance.now() - started)
     this.stage = parent
     return result
   }
@@ -58,6 +76,7 @@ export class ScaleSetDiagnostics {
     return {
       ...this.context,
       stage,
+      ...(error instanceof StateConflict ? { errorType: 'StateConflict' as const } : {}),
       ...(error instanceof ScaleSetPollError ? error.details : {}),
       ...(error instanceof GitHubRequestError && error.status !== undefined ? { httpStatus: error.status } : {}),
     }

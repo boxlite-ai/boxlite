@@ -710,9 +710,19 @@ integration('CI native host (Postgres binding and shared inbox)', () => {
       Array(2).fill({ binding, actor, organization: org }),
     )
     expect(scopes.map((s) => (s.runners.kind === 'repository' ? s.runners.repository.id : 0))).toEqual([30, 40])
+    expect(requests.filter((r) => r.path === '/app/installations/10')).toHaveLength(1)
     expect((await inspectJournal(store.state, lease)).scopes.size).toBe(2)
     expect((await db.query('SELECT state FROM ci_installation_binding'))[0].state).toBe('ready')
     expect(requests.filter((r) => r.path === '/installation/token' && r.method === 'DELETE')).toHaveLength(1)
+  })
+  it('blocks catalog issuance if the live installation has changed owners', async () => {
+    await db.query('UPDATE ci_installation_binding SET account_id=42')
+    const reported = jest.spyOn(host, 'report').mockImplementation(() => {})
+    const view = await discover(() => reported.mock.calls.length > 0)
+    expect(view.scopes).toEqual([])
+    expect(requests).toEqual([{ method: 'GET', path: '/app/installations/10' }])
+    expect(await store.state.scan(lease, { prefix: 'credential/' })).toEqual([])
+    expect((await db.query('SELECT state FROM ci_installation_binding'))[0].state).toBe('provisioning')
   })
   it('keeps two installations mapped to their own connected platform organizations', async () => {
     const otherOrg = randomUUID(),
