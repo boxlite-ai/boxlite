@@ -35,10 +35,11 @@ export default [
           enforceBuildableLibDependency: true,
           allow: [
             '^.*/eslint(\\.base)?\\.config\\.[cm]?js$',
-            // Plain shared modules with no package of their own: the API and mdeploy parse
-            // FILESTORE_INSTANCES with one parser, and mbuild's workflow tests read the same
+            // Plain shared modules with no package of their own: `shared/` holds contracts the
+            // API, dashboard and mdeploy all read (FILESTORE_INSTANCES, analytics consent,
+            // onboarding, signup attribution), and mbuild's workflow tests read the same
             // .github sources as mdeploy's. A package would add a link and build step to each.
-            '^\\.\\./\\.\\./\\.\\./shared/filestore-instances(\\.ts)?$',
+            '^(\\.\\./)+shared/[a-z-]+(\\.ts)?$',
             '^\\.\\./\\.\\./mdeploy/test/workflow-source\\.js$',
           ],
           // Bootstrap and deployment load these helpers eagerly; mdeploy CLI entry points stay lazy.

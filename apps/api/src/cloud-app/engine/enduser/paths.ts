@@ -7,6 +7,7 @@
 export function safeNext(next: string | null | undefined): string | null {
   if (next === null || next === undefined || next === '') return '/'
   let p = next
+  // eslint-disable-next-line no-control-regex -- reject control characters in redirect targets.
   if (/[\u0000-\u001f\u007f\\]/.test(p)) return null
   if (/^[a-z][a-z0-9+.-]*:/i.test(p) || p.startsWith('//')) return null
   if (!p.startsWith('/')) p = `/${p}`

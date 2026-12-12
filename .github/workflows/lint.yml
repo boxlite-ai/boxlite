@@ -55,6 +55,7 @@ jobs:
       node: ${{ steps.filter.outputs.node }}
       c: ${{ steps.filter.outputs.c }}
       go: ${{ steps.filter.outputs.go }}
+      apps: ${{ steps.filter.outputs.apps }}
       quality: ${{ steps.filter.outputs.quality }}
       install_script: ${{ steps.filter.outputs.install_script }}
     steps:
@@ -96,6 +97,8 @@ jobs:
               - 'sdks/go/go.mod'
               - 'apps/image-service/**/*.go'
               - 'apps/image-service/go.mod'
+            apps:
+              - 'apps/**'
             quality:
               - 'make/quality.mk'
               - '.pre-commit-config.yaml'
@@ -272,6 +275,43 @@ jobs:
       - name: Check Go formatting
         run: make fmt:check:go
 
+  apps:
+    name: Apps lint and format checks
+    needs: changes
+    if: ${{ needs.changes.outputs.apps == 'true' || needs.changes.outputs.quality == 'true' }}
+    runs-on: boxlite
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+      - uses: ./.github/actions/setup-boxlite-runner
+
+      # The runner, proxy, image-service and otel-collector format targets run `go fmt`.
+      - uses: ./.github/actions/setup-go
+        with:
+          cache: 'false'
+
+      # corepack must be enabled before setup-node's yarn cache probe runs
+      - name: Enable corepack (yarn 4)
+        run: corepack enable
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: yarn
+          cache-dependency-path: apps/yarn.lock
+
+      - name: Install dependencies
+        working-directory: apps
+        env:
+          YARN_NETWORK_CONCURRENCY: '4'
+        run: yarn install --immutable
+
+      - name: Run apps lint
+        run: make lint:apps
+
+      - name: Check apps formatting
+        run: make fmt:check:apps
+
   install_script:
     name: Installer script smoke test
     needs: changes
@@ -292,7 +332,7 @@ jobs:
   # NOTE: keep `needs` in sync with the jobs above when adding/removing jobs.
   lint-conclusion:
     name: Lint (conclusion)
-    needs: [changes, rustfmt, clippy, python, node, c, go, install_script]
+    needs: [changes, rustfmt, clippy, python, node, c, go, apps, install_script]
     if: ${{ !cancelled() }}
     runs-on: boxlite
     permissions: {}

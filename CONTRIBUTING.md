@@ -295,6 +295,13 @@ Follow the [Rust style guide](./docs/contributing/development/rust-style.md), wh
 - Add tests for new functionality
 - Update documentation in the same pull request, in the place [Documentation](#documentation) assigns
 
+**Apps checks and hooks:**
+
+- CI repeats the apps checks for any `apps/` change, so a skipped hook still fails the PR.
+- `make fmt:check:apps` runs `make fmt:apps` and fails if it reformatted any apps file.
+- `make lint:apps` builds the Nx project graph first, because `@nx/enforce-module-boundaries` skips itself without one.
+- Make recipes unexport the variables `git rev-parse --local-env-vars` lists. A hook-run test that calls `git init` in a temporary directory then cannot write into this repository.
+
 ## Project Structure
 
 ```text
