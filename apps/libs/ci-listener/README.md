@@ -538,6 +538,8 @@ The first line abbreviates `ci-scale-set-*` events. A poll logs its advertised c
 
 `ci-scale-set-offers-skipped` records capacity, creation backoff, unmatched offers or an unavailable slot. A `scale-set-session` warning includes the failed stage, a known HTTP status and the retry deadline in Unix milliseconds when one was scheduled. Before GitHub returns a set ID, use the scope and label.
 
+The journal reserves one worker ID and a matching `ci-jit-<id>` name. Box creation and GitHub runner registration both receive that stored name. The shared `jit-runner-name` module creates and parses it for both hosts, webhook admission and cleanup.
+
 Workers provisioned directly from assigned demand emit `ci-worker-reserved`. Use the allocation key to follow Box identity, runner identity and JIT handoff through shutdown and release. A deferred worker records its last durable effect. A lost response leaves the external outcome uncertain.
 
 A confirmed Box creation rejection records whether admission failed, the platform rejected creation before persistence, or recovery proved the create was never dispatched. A replayed rejection uses `recorded` because the original platform status is only available on the live attempt.
