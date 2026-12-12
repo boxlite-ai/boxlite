@@ -25,6 +25,7 @@ describe('audit targets at HTTP boundaries', () => {
   let boxes: {
     create: jest.Mock
     findOneByIdOrName: jest.Mock
+    getBoxNetworkProjections: jest.Mock
     start: jest.Mock
     toBoxDto: jest.Mock
     assertCommerciallyAdmitted: BoxService['assertCommerciallyAdmitted']

@@ -66,6 +66,8 @@ Complete control supports the usual start, stop, restart, inspection and removal
 
 The destination stores the policy before first start and uses its own policy revision. Archives that require Guest IPv6 need a destination with Guest IPv6 enabled and a compatible backend. HTTP clone and archive endpoints and drain migration accept legacy outbound policy.
 
+A Cloud disk checkpoint on a qualified Runner captures the latest committed complete policy with the stopped Box. Creating a new Box from that checkpoint installs the captured policy before startup, including after the original Box is deleted. A pending policy transition or incompatible Runner prevents the checkpoint operation.
+
 ### Updating a running box with legacy policy
 
 Each `update_*` method replaces one complete direction; it never patches. The other direction is unchanged.

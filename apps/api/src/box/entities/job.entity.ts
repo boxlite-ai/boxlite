@@ -23,6 +23,8 @@ import { v4 } from 'uuid'
 @Index('idx_job_runner_status_created_at', ['runnerId', 'status', 'createdAt'])
 @Index('idx_job_in_progress_updated_at', ['updatedAt'], { where: `"status" = 'IN_PROGRESS'` })
 @Index('idx_job_resource_created_at', ['resourceType', 'resourceId', 'createdAt'])
+@Index('idx_job_protected_checkpoint_claim', { synchronize: false })
+@Index('idx_job_protected_checkpoint_reconcile', { synchronize: false })
 @Index('IDX_UNIQUE_INCOMPLETE_JOB', ['resourceType', 'resourceId', 'runnerId'], {
   unique: true,
   where: `"completedAt" IS NULL`,
@@ -83,6 +85,9 @@ export class Job {
 
   @Column({ type: 'boolean', default: false, select: false })
   completeOutboundReconciling: boolean
+
+  @Column({ type: 'boolean', default: false })
+  checkpointCleanupRequired: boolean
 
   @Column({
     nullable: true,

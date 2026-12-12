@@ -7,7 +7,7 @@
 import { Injectable, CanActivate, ExecutionContext, NotFoundException } from '@nestjs/common'
 import { BaseAuthContext } from '../../common/interfaces/auth-context.interface'
 import { JobService } from '../services/job.service'
-import { JobType } from '../enums/job-type.enum'
+import { LEASE_BOUND_JOB_TYPES } from '../enums/job-type.enum'
 import { isRunnerContext } from '../../common/interfaces/runner-context.interface'
 
 @Injectable()
@@ -24,7 +24,7 @@ export class JobAccessGuard implements CanActivate {
     const job = await this.jobService.findOne(jobId)
     if (
       !job ||
-      job.type === JobType.CREATE_COMPLETE_OUTBOUND_BOX ||
+      LEASE_BOUND_JOB_TYPES.includes(job.type) ||
       !isRunnerContext(authContext) ||
       authContext.runnerId !== job.runnerId
     ) {
