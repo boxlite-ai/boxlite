@@ -17,7 +17,10 @@ import { Context } from '../../common/context/context'
 import { PlatformReason } from '../../common/context/platform-reason.enum'
 import { beginBoxOperation } from '../utils/box-operation.util'
 import { RequestTiming, requestTiming } from '../../common/utils/request-timing.util'
-import { WithInstrumentation } from '../../common/decorators/otel.decorator'
+import { context } from '@opentelemetry/api'
+import { runTimedOperation, startTimedOperation } from '../../common/decorators/otel.decorator'
+
+export type AutoResumeEntry = 'ensure_ready' | 'exec' | 'attach'
 
 export const AUTO_RESUME_TIMEOUT_SECONDS = 30
 
@@ -51,20 +54,27 @@ export class BoxAutoResumeService {
   ) {}
 
   /** Submit or join Start and return only after the Box is actually STARTED. */
-  @WithInstrumentation('box.auto_resume')
   async ensureReady(
     admittedBox: ResumeBox,
     organization: Organization,
     admit?: ProxyAdmission,
     timing: RequestTiming = requestTiming(),
     activeReplacement = false,
+    entry?: AutoResumeEntry,
   ): Promise<void> {
+    const resumeAttrs = { component: BoxAutoResumeService.name, method: 'ensureReady', ...(entry ? { entry } : {}) }
+    const resumeOp = startTimedOperation('box.auto_resume', resumeAttrs, resumeAttrs)
     // The ready fast path returns before ensureStartedForProxy, so the
     // suspension check that always guards it must run here first: a suspended
     // organization gets the same refusal whether its Box is running or not.
     // Pure in-memory check, no I/O on the fast path.
-    this.organizationService.assertOrganizationIsNotSuspended(organization)
-    if (isReady(admittedBox)) return
+    try {
+      this.organizationService.assertOrganizationIsNotSuspended(organization)
+    } catch (error) {
+      resumeOp.finish('error', error)
+      throw error
+    }
+    if (isReady(admittedBox)) return resumeOp.finish()
 
     const boxId = admittedBox.id
     let confirmedAt: number | undefined
@@ -80,49 +90,85 @@ export class BoxAutoResumeService {
       timing,
     })
     try {
-      let box = await this.submitOrJoinStart(boxId, organization, admit, onStarted, activeReplacement)
+      const timeout = AUTO_RESUME_TIMEOUT_SECONDS
+      let box = await context.with(resumeOp.ctx, () =>
+        this.submitOrJoinStart(boxId, organization, admit, onStarted, activeReplacement, entry),
+      )
       const stopping =
         box.state === BoxState.STOPPING ||
         (box.state === BoxState.STARTED && box.desiredState === BoxDesiredState.STOPPED)
       if (stopping) {
-        await this.boxStateWaiter.waitForStopped(box.id, organization.id, AUTO_RESUME_TIMEOUT_SECONDS)
-        box = await this.submitOrJoinStart(box.id, organization, admit, onStarted, activeReplacement)
+        await runTimedOperation(
+          'box.auto_resume_wait_stopped',
+          resumeAttrs,
+          () => this.boxStateWaiter.waitForStopped(box.id, organization.id, timeout, 'resume'),
+          resumeOp.ctx,
+        )
+        box = await context.with(resumeOp.ctx, () =>
+          this.submitOrJoinStart(box.id, organization, admit, onStarted, activeReplacement, entry),
+        )
       }
       if (box.state !== BoxState.STARTED) {
-        await this.boxStateWaiter.waitForStarted(box.id, organization.id, AUTO_RESUME_TIMEOUT_SECONDS, onStarted)
+        await context.with(resumeOp.ctx, () =>
+          this.boxStateWaiter.waitForStarted(
+            box.id,
+            organization.id,
+            timeout,
+            onStarted,
+            undefined,
+            undefined,
+            'resume',
+          ),
+        )
       }
       finish({ outcome: 'success', boxId: box.id, confirmedAt })
+      resumeOp.finish()
     } catch (error) {
       finish({ outcome: 'exception', error })
+      resumeOp.finish('error', error)
       throw error
     }
   }
 
-  @WithInstrumentation('box.auto_resume_start')
   private async submitOrJoinStart(
     boxId: string,
     organization: Organization,
     admit: ProxyAdmission | undefined,
     onStarted: () => void,
     activeReplacement: boolean,
+    entry?: AutoResumeEntry,
   ): Promise<Box> {
+    const attrs = { component: BoxAutoResumeService.name, method: 'submitOrJoinStart', ...(entry ? { entry } : {}) }
+    const startOp = startTimedOperation('box.auto_resume_start', attrs, attrs)
     const lockKey = getStateChangeLockKey(boxId)
     const deadline = Date.now() + AUTO_RESUME_TIMEOUT_SECONDS * 1000
-    while (!(await this.redisLockProvider.lock(lockKey, AUTO_RESUME_TIMEOUT_SECONDS))) {
-      if (Date.now() >= deadline) {
-        throw new RequestTimeoutException(`Timed out waiting to resume box ${boxId}`)
-      }
-      await new Promise((resolve) => setTimeout(resolve, 50))
-    }
-
     try {
-      const box = activeReplacement
-        ? await this.boxService.ensureStartedForProxy(boxId, organization, admit, true)
-        : await this.boxService.ensureStartedForProxy(boxId, organization, admit)
-      if (isReady(box)) onStarted()
-      return box
-    } finally {
-      await this.redisLockProvider.unlock(lockKey)
+      await runTimedOperation(
+        'box.auto_resume_lock',
+        attrs,
+        async () => {
+          while (!(await this.redisLockProvider.lock(lockKey, AUTO_RESUME_TIMEOUT_SECONDS))) {
+            if (Date.now() >= deadline) throw new RequestTimeoutException(`Timed out waiting to resume box ${boxId}`)
+            await new Promise((resolve) => setTimeout(resolve, 50))
+          }
+        },
+        startOp.ctx,
+      )
+      try {
+        const box = await context.with(startOp.ctx, () =>
+          activeReplacement
+            ? this.boxService.ensureStartedForProxy(boxId, organization, admit, true)
+            : this.boxService.ensureStartedForProxy(boxId, organization, admit),
+        )
+        if (isReady(box)) onStarted()
+        startOp.finish()
+        return box
+      } finally {
+        await context.with(startOp.ctx, () => this.redisLockProvider.unlock(lockKey))
+      }
+    } catch (error) {
+      startOp.finish('error', error)
+      throw error
     }
   }
 }

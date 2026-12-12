@@ -116,11 +116,19 @@ describe('audit targets at HTTP boundaries', () => {
         expect(boxes.create).toHaveBeenCalledTimes(1)
         expect(boxes.create.mock.calls[0][0]).toMatchObject({ cmd, entrypoint })
         if (outcome === 'timeout')
-          expect(waitForStarted).toHaveBeenCalledWith(box.id, 'org', 30, expect.any(Function), {
-            id: box.id,
-            state: box.state,
-            errorReason: box.errorReason,
-          })
+          expect(waitForStarted).toHaveBeenCalledWith(
+            box.id,
+            'org',
+            30,
+            expect.any(Function),
+            {
+              id: box.id,
+              state: box.state,
+              errorReason: box.errorReason,
+            },
+            undefined,
+            'create',
+          )
         else expect(waitForStarted).not.toHaveBeenCalled()
       }
     })
@@ -135,11 +143,19 @@ describe('audit targets at HTTP boundaries', () => {
     expect(res.status).toBe(408)
     expect(await res.json()).toMatchObject({ boxId: box.id })
     expect(boxes.create).toHaveBeenCalledTimes(1)
-    expect(waitForStarted).toHaveBeenCalledWith(box.id, 'org', 30, expect.any(Function), {
-      id: box.id,
-      state: box.state,
-      errorReason: box.errorReason,
-    })
+    expect(waitForStarted).toHaveBeenCalledWith(
+      box.id,
+      'org',
+      30,
+      expect.any(Function),
+      {
+        id: box.id,
+        state: box.state,
+        errorReason: box.errorReason,
+      },
+      undefined,
+      'create',
+    )
     expect(audit.updateLog).toHaveBeenCalledWith(
       'audit',
       expect.objectContaining({ statusCode: 408, targetId: box.id }),

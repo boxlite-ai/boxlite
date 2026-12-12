@@ -250,6 +250,7 @@ export class BoxliteBoxController {
                   errorReason: box.errorReason,
                 },
                 abort.signal,
+                'create',
               )
         const observedStartup = started.catch((error) => {
           // Only a settled startup failure aborts the deferred admission: a
@@ -304,8 +305,7 @@ export class BoxliteBoxController {
                 const settledError = settled.error as Error | undefined
                 // Both the abort and the admitted guard's 409 are artifacts of
                 // the admission race itself, whichever outcome landed first.
-                const settledArtifact =
-                  settledError?.name === 'AbortError' || settled.error instanceof BoxConflictError
+                const settledArtifact = settledError?.name === 'AbortError' || settled.error instanceof BoxConflictError
                 if (!settledArtifact) {
                   throw settled.error
                 }
@@ -343,11 +343,16 @@ export class BoxliteBoxController {
           }
         }
       } else if (box.state !== BoxState.STARTED) {
-        box = await this.boxStateWaiter.waitForStarted(box.id, organization.id, 30, request?.[ON_BOX_STARTED], {
-          id: box.id,
-          state: box.state,
-          errorReason: box.errorReason,
-        })
+        const initial = { id: box.id, state: box.state, errorReason: box.errorReason }
+        box = await this.boxStateWaiter.waitForStarted(
+          box.id,
+          organization.id,
+          30,
+          request?.[ON_BOX_STARTED],
+          initial,
+          undefined,
+          'create',
+        )
       }
       return boxToBoxResponse(box)
     } catch (error) {
@@ -385,12 +390,10 @@ export class BoxliteBoxController {
       // fallback instead. Both losing branches resolve their own rejection,
       // so a failure landing after the deadline won cannot surface unhandled.
       const read = await Promise.race([
-        this.boxService
-          .findOneByIdOrName(boxId, organizationId, undefined, undefined, false)
-          .then(
-            (box) => ({ box, error: undefined as unknown }),
-            (error) => ({ box: undefined, error }),
-          ),
+        this.boxService.findOneByIdOrName(boxId, organizationId, undefined, undefined, false).then(
+          (box) => ({ box, error: undefined as unknown }),
+          (error) => ({ box: undefined, error }),
+        ),
         new Promise<{ box: undefined; error: unknown }>((resolve) => {
           deadline = setTimeout(
             () => resolve({ box: undefined, error: new Error('persisted startup failure read exceeded its deadline') }),
@@ -482,6 +485,8 @@ export class BoxliteBoxController {
           30,
           request?.[ON_BOX_STARTED],
           box.state === BoxState.STARTED ? undefined : { id: box.id, state: box.state, errorReason: box.errorReason },
+          undefined,
+          'create',
         ),
       )
     } catch (error) {
@@ -627,6 +632,9 @@ export class BoxliteBoxController {
         authContext.organizationId,
         30,
         request?.[ON_BOX_STARTED],
+        undefined,
+        undefined,
+        'start',
       )
       return boxToBoxResponse(dto)
     }
@@ -635,7 +643,15 @@ export class BoxliteBoxController {
     if (box.state === BoxState.STARTED) request?.[ON_BOX_STARTED]?.()
     let dto = await this.boxService.toBoxDto(box)
     if (dto.state !== BoxState.STARTED) {
-      dto = await this.boxStateWaiter.waitForStarted(box.id, authContext.organizationId, 30, request?.[ON_BOX_STARTED])
+      dto = await this.boxStateWaiter.waitForStarted(
+        box.id,
+        authContext.organizationId,
+        30,
+        request?.[ON_BOX_STARTED],
+        undefined,
+        undefined,
+        'start',
+      )
     }
     return boxToBoxResponse(dto)
   }

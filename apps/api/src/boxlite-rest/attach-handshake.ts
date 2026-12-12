@@ -13,10 +13,28 @@ export const ATTACH_HANDSHAKE_TIMEOUT_MS = 120_000
 
 const logger = new Logger('AttachHandshake')
 
+const PENDING_ATTACH_STATUS = Symbol('boxlite_pending_attach_status')
+type TaggedAttachSocket = Socket & { [PENDING_ATTACH_STATUS]?: number }
+
+export function setPendingAttachStatus(socket: Socket, status: number): void {
+  ;(socket as TaggedAttachSocket)[PENDING_ATTACH_STATUS] = status
+}
+
+export function getPendingAttachStatus(socket: Socket): number | undefined {
+  return (socket as TaggedAttachSocket)[PENDING_ATTACH_STATUS]
+}
+
 /** Answers an upgrade request that will not be upgraded, then closes the socket. */
 export function respondAndClose(socket: Socket, status: number, reason: string): void {
+  setPendingAttachStatus(socket, status)
   try {
     socket.write(`HTTP/1.1 ${status} ${reason}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`)
+    if (typeof socket.end === 'function') {
+      const closeSocket = () => !socket.destroyed && socket.destroy()
+      if (socket.end.length >= 2) socket.end('', closeSocket)
+      else socket.end(closeSocket)
+      return
+    }
   } catch {
     // Socket may already be torn down — ignore.
   }

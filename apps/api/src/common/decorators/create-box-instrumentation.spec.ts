@@ -44,6 +44,8 @@ import { VolumeState } from '../../box/enums/volume-state.enum'
 import { SecretCredentialService } from '../../box/services/secret-credential.service'
 import { CuratedImagePinService } from '../../image/services/curated-image-pin.service'
 import { OrganizationBoxLimitsService } from '../../organization/services/organization-box-limits.service'
+import { BoxAutoResumeService } from '../../box/services/box-auto-resume.service'
+import { Context } from '../context/context'
 
 const exporter = new InMemoryMetricExporter(AggregationTemporality.DELTA)
 const reader = new PeriodicExportingMetricReader({ exporter, exportIntervalMillis: 600_000 })
@@ -494,5 +496,109 @@ describe('create box instrumentation contracts', () => {
     await service.issue({ runnerId: 'runner-1', boxId: 'box-1', organizationId: 'org-1', secretIds: ['secret-1'] })
 
     expect(await histogramCount('secret_credential_issue_duration')).toBe(1)
+  })
+
+  it('attributes box_state_wait_duration by caller and auto-resume stages by entry', async () => {
+    const subscriber = new EventEmitter() as any
+    subscriber.subscribe = jest.fn().mockResolvedValue(1)
+    const waiter = new BoxStateWaiterService(
+      {
+        findOneByIdOrName: jest.fn().mockResolvedValue({ id: 'box-1', state: BoxState.STARTED }),
+        toBoxDto: jest.fn(async (box) => box),
+      } as any,
+      { duplicate: () => subscriber } as any,
+    )
+
+    await waiter.waitForStarted('box-1', 'org-1', 5, undefined, undefined, undefined, 'create')
+    await waiter.waitForStarted('box-1', 'org-1', 5, undefined, undefined, undefined, 'start')
+
+    let lockAttempts = 0
+    const resume = new BoxAutoResumeService(
+      {
+        ensureStartedForProxy: jest
+          .fn()
+          .mockResolvedValueOnce({ id: 'box-1', state: BoxState.STOPPING, desiredState: BoxDesiredState.STOPPED })
+          .mockResolvedValueOnce({ id: 'box-1', state: BoxState.STARTING, desiredState: BoxDesiredState.STARTED }),
+      } as any,
+      {
+        waitForStopped: jest.fn(async (id, org, timeout, caller) => {
+          await waiter.waitForStarted(id, org, timeout, undefined, undefined, undefined, caller)
+          return { id, state: BoxState.STOPPED }
+        }),
+        waitForStarted: jest.fn(async (id, org, timeout, _onStarted, _init, _sig, caller) =>
+          waiter.waitForStarted(id, org, timeout, undefined, undefined, undefined, caller),
+        ),
+      } as any,
+      { assertOrganizationIsNotSuspended: jest.fn() } as any,
+      {
+        lock: jest.fn(async () => ++lockAttempts >= 2),
+        unlock: jest.fn().mockResolvedValue(undefined),
+      } as any,
+    )
+
+    await resume.ensureReady(
+      { id: 'box-1', state: BoxState.STOPPING, desiredState: BoxDesiredState.STOPPED },
+      { id: 'org-1' } as any,
+      undefined,
+      undefined,
+      false,
+      'ensure_ready',
+    )
+
+    const waitPoints = await histogramPoints('box_state_wait_duration')
+    expect(waitPoints.map((point) => point.attributes.caller)).toEqual(
+      expect.arrayContaining(['create', 'start', 'resume']),
+    )
+
+    for (const resumeMetric of [
+      'box_auto_resume_duration',
+      'box_auto_resume_start_duration',
+      'box_auto_resume_lock_duration',
+      'box_auto_resume_wait_stopped_duration',
+    ]) {
+      const points = await histogramPoints(resumeMetric)
+      expect(points.length).toBeGreaterThan(0)
+      expect(points.every((point) => point.attributes.entry === 'ensure_ready')).toBe(true)
+    }
+  })
+
+  it('records lifecycle acceptance and submission stages for start, stop, and delete', async () => {
+    const startedBox = {
+      id: 'box-1',
+      organizationId: 'org-1',
+      region: 'us',
+      state: BoxState.STARTED,
+      desiredState: BoxDesiredState.STARTED,
+      pending: false,
+    }
+    const stoppedBox = {
+      ...startedBox,
+      state: BoxState.STOPPED,
+      desiredState: BoxDesiredState.STOPPED,
+    }
+    const fakeBoxService = {
+      findOne: jest.fn().mockResolvedValue(stoppedBox),
+      findOneByIdOrName: jest.fn().mockResolvedValue(stoppedBox),
+      lifecycleBox: jest.fn().mockResolvedValue(startedBox),
+      assertCommerciallyAdmitted: jest.fn(),
+      assertBoxNotErrored: jest.fn(),
+      regionService: { findOne: jest.fn().mockResolvedValue({ id: 'us' }) },
+      organizationService: { assertOrganizationIsNotSuspended: jest.fn() },
+      boxRepository: {
+        updateWhere: jest.fn(async (_id, { updateData }) => ({ ...startedBox, ...updateData })),
+        findWithCheckpointState: jest.fn().mockResolvedValue({ box: startedBox, checkpointState: null }),
+        requestDestroy: jest.fn().mockResolvedValue({ ...startedBox, desiredState: BoxDesiredState.DESTROYED }),
+      },
+      eventEmitter: { emit: jest.fn() },
+    }
+
+    await BoxService.prototype.start.call(fakeBoxService as any, 'box-1', { id: 'org-1' } as any, Context.user(), {
+      idOnly: true,
+      checkBillingAdmission: () => undefined,
+    })
+    await BoxService.prototype.stop.call(fakeBoxService as any, 'box-1', 'org-1', Context.user())
+    await BoxService.prototype.destroy.call(fakeBoxService as any, 'box-1', 'org-1', Context.user())
+
+    await expectHistograms('box_start_submit_duration', 'box_stop_duration', 'box_delete_duration')
   })
 })

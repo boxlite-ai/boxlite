@@ -475,4 +475,40 @@ describe('API timing trace relationships', () => {
     expect(points).toHaveLength(1)
     expect(points[0].value.sum).toBeGreaterThanOrEqual(0)
   })
+
+  it('nests auto-resume lock and wait-stopped spans under box.auto_resume with entry attribution', async () => {
+    const resume = new BoxAutoResumeService(
+      {
+        ensureStartedForProxy: jest
+          .fn()
+          .mockResolvedValueOnce({ id: 'box-1', state: BoxState.STOPPING, desiredState: BoxDesiredState.STOPPED })
+          .mockResolvedValueOnce({ id: 'box-1', state: BoxState.STARTED, desiredState: BoxDesiredState.STARTED }),
+      } as any,
+      {
+        waitForStopped: jest.fn().mockResolvedValue({ id: 'box-1', state: BoxState.STOPPED }),
+        waitForStarted: jest.fn().mockResolvedValue({ id: 'box-1', state: BoxState.STARTED }),
+      } as any,
+      { assertOrganizationIsNotSuspended: jest.fn() } as any,
+      {
+        lock: jest.fn().mockResolvedValue(true),
+        unlock: jest.fn().mockResolvedValue(undefined),
+      } as any,
+    )
+
+    await resume.ensureReady(
+      { id: 'box-1', state: BoxState.STOPPING, desiredState: BoxDesiredState.STOPPED },
+      { id: 'org-1' } as any,
+      undefined,
+      undefined,
+      false,
+      'exec',
+    )
+
+    expectSpanParent('box.auto_resume_start', 'box.auto_resume')
+    expectSpanParent('box.auto_resume_lock', 'box.auto_resume_start')
+    expectSpanParent('box.auto_resume_wait_stopped', 'box.auto_resume')
+    expect(finishedSpans().find((span) => span.name === 'box.auto_resume')?.attributes.entry).toBe('exec')
+    expect(finishedSpans().find((span) => span.name === 'box.auto_resume_lock')?.attributes.entry).toBe('exec')
+    expect(finishedSpans().find((span) => span.name === 'box.auto_resume_wait_stopped')?.attributes.entry).toBe('exec')
+  })
 })

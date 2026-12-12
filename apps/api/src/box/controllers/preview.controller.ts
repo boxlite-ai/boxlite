@@ -187,7 +187,7 @@ export class PreviewController {
     const replacement =
       (request as { headers?: Record<string, string> })?.headers?.['x-boxlite-active-replacement'] === '1'
     if (replacement) {
-      await this.autoResume.ensureReady(box, organization, undefined, timing, true)
+      await this.autoResume.ensureReady(box, organization, undefined, timing, true, 'ensure_ready')
       return
     }
     if (billingAdmission.isBlocked(box.organizationId)) {
@@ -199,7 +199,7 @@ export class PreviewController {
     await this.boxService
       .updateLastActivityAt(box.id, new Date())
       .catch((err) => this.logger.warn(`updateLastActivityAt failed for ${box.id}: ${err}`))
-    await this.autoResume.ensureReady(box, organization, undefined, timing)
+    await this.autoResume.ensureReady(box, organization, undefined, timing, false, 'ensure_ready')
   }
 
   @Get(':boxId/inbound')

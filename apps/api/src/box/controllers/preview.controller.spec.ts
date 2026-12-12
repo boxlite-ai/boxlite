@@ -225,6 +225,8 @@ describe('PreviewController ensure-ready', () => {
         requestedAt: expect.any(Date),
         monotonicStart: expect.any(Number),
       },
+      false,
+      'ensure_ready',
     )
   })
 
@@ -249,7 +251,14 @@ describe('PreviewController ensure-ready', () => {
 
     it('finishes an active replacement without recording visitor activity', async () => {
       await controller.ensureReady(box.id, { headers: { 'x-boxlite-active-replacement': '1' } })
-      expect(autoResume.ensureReady).toHaveBeenCalledWith(box, organization, undefined, expect.any(Object), true)
+      expect(autoResume.ensureReady).toHaveBeenCalledWith(
+        box,
+        organization,
+        undefined,
+        expect.any(Object),
+        true,
+        'ensure_ready',
+      )
       expect(boxService.updateLastActivityAt).not.toHaveBeenCalled()
     })
   })
@@ -295,6 +304,8 @@ describe('PreviewController ensure-ready', () => {
         requestedAt: expect.any(Date),
         monotonicStart: expect.any(Number),
       },
+      false,
+      'ensure_ready',
     )
   })
 

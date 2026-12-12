@@ -566,11 +566,19 @@ describe('Hosted Box and Checkpoint REST authentication and request admission', 
       await expect(resolveLimit()).resolves.toBe(2)
     }
     expect(limits.resolveMaxCreatedBoxes.mock.calls).toEqual([[organizationId], [organizationId], [organizationId]])
-    expect(waiter.waitForStarted).toHaveBeenCalledWith('target-id', organizationId, 30, expect.any(Function), {
-      id: 'target-id',
-      state: undefined,
-      errorReason: undefined,
-    })
+    expect(waiter.waitForStarted).toHaveBeenCalledWith(
+      'target-id',
+      organizationId,
+      30,
+      expect.any(Function),
+      {
+        id: 'target-id',
+        state: undefined,
+        errorReason: undefined,
+      },
+      undefined,
+      'create',
+    )
     expect(boxes.create).not.toHaveBeenCalled()
   })
 

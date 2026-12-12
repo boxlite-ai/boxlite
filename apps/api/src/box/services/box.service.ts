@@ -1344,6 +1344,7 @@ export class BoxService {
     return box
   }
 
+  @WithInstrumentation('box.delete')
   async destroy(
     boxIdOrName: string,
     organizationId: string | undefined,
@@ -1380,6 +1381,7 @@ export class BoxService {
     return updatedBox
   }
 
+  @WithInstrumentation('box.start_submit')
   async start(
     boxIdOrName: string,
     organization: Organization,
@@ -1477,6 +1479,7 @@ export class BoxService {
     return updated
   }
 
+  @WithInstrumentation('box.stop')
   async stop(
     boxIdOrName: string,
     organizationId: string | undefined,

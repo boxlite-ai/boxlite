@@ -15,8 +15,10 @@ import { BoxReadinessError } from '../errors/box-readiness.error'
 import { BoxState } from '../enums/box-state.enum'
 import { BoxStateUpdatedEvent } from '../events/box-state-updated.event'
 import { BoxService } from './box.service'
-import { WithInstrumentation } from '../../common/decorators/otel.decorator'
+import { runTimedOperation, WithInstrumentation } from '../../common/decorators/otel.decorator'
 import { context } from '@opentelemetry/api'
+
+export type BoxStateWaitCaller = 'create' | 'start' | 'resume'
 
 type InitialWaitBox = Pick<BoxDto, 'id' | 'state' | 'errorReason'>
 
@@ -83,15 +85,27 @@ export class BoxStateWaiterService implements OnModuleDestroy {
     onStarted?: () => void,
     initialBox?: InitialWaitBox,
     signal?: AbortSignal,
+    caller?: BoxStateWaitCaller,
   ): Promise<BoxDto> {
-    return this.waitForState(boxId, organizationId, BoxState.STARTED, timeoutSeconds, onStarted, initialBox, signal)
+    return this.timedWait(caller, () =>
+      this.waitForState(boxId, organizationId, BoxState.STARTED, timeoutSeconds, onStarted, initialBox, signal),
+    )
   }
 
-  waitForStopped(boxId: string, organizationId: string, timeoutSeconds: number): Promise<BoxDto> {
-    return this.waitForState(boxId, organizationId, BoxState.STOPPED, timeoutSeconds)
+  waitForStopped(
+    boxId: string,
+    organizationId: string,
+    timeoutSeconds: number,
+    caller?: BoxStateWaitCaller,
+  ): Promise<BoxDto> {
+    return this.timedWait(caller, () => this.waitForState(boxId, organizationId, BoxState.STOPPED, timeoutSeconds))
   }
 
-  @WithInstrumentation('box.state_wait')
+  private timedWait(caller: BoxStateWaitCaller | undefined, fn: () => Promise<BoxDto>): Promise<BoxDto> {
+    const attrs = { component: BoxStateWaiterService.name, method: 'waitForState', ...(caller ? { caller } : {}) }
+    return runTimedOperation('box.state_wait', attrs, fn)
+  }
+
   private async waitForState(
     boxId: string,
     organizationId: string,
@@ -264,19 +278,22 @@ export class BoxStateWaiterService implements OnModuleDestroy {
       // already fired. Each branch resolves its own rejection, so a failure
       // landing after the deadline won cannot surface as unhandled.
       const read = await Promise.race([
-        this.boxService
-          .findOneByIdOrName(boxId, organizationId)
-          .then(
-            async (box): Promise<TimedOutDiagnosticRead> => ({
-              box,
-              progress: (await this.toBoxDto(box)).progress,
-              error: undefined,
-            }),
-            (error): TimedOutDiagnosticRead => ({ box: undefined, progress: undefined, error }),
-          ),
+        this.boxService.findOneByIdOrName(boxId, organizationId).then(
+          async (box): Promise<TimedOutDiagnosticRead> => ({
+            box,
+            progress: (await this.toBoxDto(box)).progress,
+            error: undefined,
+          }),
+          (error): TimedOutDiagnosticRead => ({ box: undefined, progress: undefined, error }),
+        ),
         new Promise<TimedOutDiagnosticRead>((resolve) => {
           deadline = setTimeout(
-            () => resolve({ box: undefined, progress: undefined, error: new Error(`diagnostic read exceeded its deadline`) }),
+            () =>
+              resolve({
+                box: undefined,
+                progress: undefined,
+                error: new Error(`diagnostic read exceeded its deadline`),
+              }),
             TIMED_OUT_DIAGNOSTIC_READ_DEADLINE_MS,
           )
         }),

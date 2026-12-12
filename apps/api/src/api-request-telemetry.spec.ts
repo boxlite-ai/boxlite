@@ -23,9 +23,11 @@ import {
   trace,
   type TextMapPropagator,
 } from '@opentelemetry/api'
+import { logs } from '@opentelemetry/api-logs'
 import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-hooks'
 import { registerInstrumentations } from '@opentelemetry/instrumentation'
 import { ExpressLayerType } from '@opentelemetry/instrumentation-express'
+import { InMemoryLogRecordExporter, LoggerProvider, SimpleLogRecordProcessor } from '@opentelemetry/sdk-logs'
 import {
   AggregationTemporality,
   InMemoryMetricExporter,
@@ -35,25 +37,36 @@ import {
 import { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base'
 import { setTimeout as delay } from 'node:timers/promises'
 import {
+  HTTP_DURATION_BUCKETS_SECONDS,
+  STAGE_DURATION_BUCKETS_MS,
   startTimedOperation,
   WithInstrumentation,
   withRequestInstrumentation,
   withResponseInstrumentation,
 } from './common/decorators/otel.decorator'
 import { otelSdk } from './tracing'
+import { setRequestExecMode } from './common/utils/http-telemetry.util'
 import { captureNodeRequestTiming, captureRequestTiming } from './common/utils/request-timing.util'
 
 class RequestController {
   @WithInstrumentation('box.create_http')
-  async create(_req: any, res: any) {
-    return res.status(201).json({ created: true })
+  async create(req: any, res: any) {
+    const status = typeof req.query?.status === 'string' ? Number(req.query.status) : 201
+    return res.status(status).json({ created: true, checkpoint: req.body?.checkpoint_id ?? null })
   }
 
-  async exec(_req: any, res: any) {
-    return withResponseInstrumentation('box.exec.http', res, async () => {
-      await delay(5)
-      res.status(201).json({ execution_id: 'exec-1' })
-    })
+  async exec(req: any, res: any) {
+    const mode = req.body?.sync === true ? 'sync' : 'async'
+    setRequestExecMode(req, mode)
+    return withResponseInstrumentation(
+      'box.exec.http',
+      res,
+      async () => {
+        await delay(5)
+        res.status(mode === 'sync' ? 200 : 201).json({ execution_id: 'exec-1' })
+      },
+      { 'boxlite.exec.mode': mode },
+    )
   }
 }
 
@@ -68,6 +81,12 @@ const tracerProvider = new BasicTracerProvider({
 const metricExporter = new InMemoryMetricExporter(AggregationTemporality.DELTA)
 const metricReader = new PeriodicExportingMetricReader({ exporter: metricExporter, exportIntervalMillis: 600_000 })
 const meterProvider = new MeterProvider({ readers: [metricReader] })
+const logExporter = new InMemoryLogRecordExporter()
+const loggerProvider = new LoggerProvider({ processors: [new SimpleLogRecordProcessor(logExporter)] })
+
+function completionLogs() {
+  return logExporter.getFinishedLogRecords().filter((record) => record.body === 'http.request.completed')
+}
 
 function finishedSpans() {
   return spanExporter.getFinishedSpans()
@@ -108,6 +127,7 @@ describe('API request telemetry', () => {
     context.setGlobalContextManager(new AsyncLocalStorageContextManager().enable())
     trace.setGlobalTracerProvider(tracerProvider)
     metrics.setGlobalMeterProvider(meterProvider)
+    logs.setGlobalLoggerProvider(loggerProvider)
     if (configuredPropagator) propagation.setGlobalPropagator(configuredPropagator)
     registerInstrumentations({ instrumentations })
 
@@ -117,6 +137,7 @@ describe('API request telemetry', () => {
     const controller = new RequestController()
     app.use(captureRequestTiming)
     app.use(withRequestInstrumentation)
+    app.use(express.json())
     app.use((req: any, _res: any, next: () => void) => {
       const authentication = startTimedOperation('auth.api_key_validate')
       context.with(authentication.ctx, () => {
@@ -125,8 +146,23 @@ describe('API request telemetry', () => {
       })
     })
     app.post('/api/v1/boxes', controller.create)
-    app.post('/api/v1/metrics', controller.create)
+    app.post('/api/v1/:prefix/boxes', controller.create)
+    app.post('/api/v1/boxes/:boxId/start', async (_req: any, res: any) => {
+      if (markSlowStarted) {
+        slowClosed = new Promise<void>((resolve) => res.once('close', resolve))
+        markSlowStarted()
+        await new Promise<void>((resolve) => (releaseSlow = resolve))
+        if (!res.destroyed) res.status(201).json({ started: true })
+        return
+      }
+      res.status(201).json({ started: true })
+    })
+    app.post('/api/v1/boxes/:boxId/stop', (_req: any, res: any) => res.status(201).json({ stopped: true }))
+    app.delete('/api/v1/boxes/:boxId', (_req: any, res: any) => res.status(204).end())
     app.post('/api/v1/boxes/:boxId/exec', controller.exec)
+    app.post('/api/v1/:prefix/boxes/:boxId/exec', controller.exec)
+    app.post('/api/preview/:boxId/ensure-ready', (_req: any, res: any) => res.status(204).end())
+    app.post('/api/v1/metrics', controller.create)
     app.get('/api/v1/error', () => {
       throw new Error('request failed')
     })
@@ -139,6 +175,13 @@ describe('API request telemetry', () => {
       await new Promise<void>((resolve) => (releaseSlow = resolve))
       if (!res.destroyed) res.json({ ok: true })
     })
+    app.use((err: any, _req: any, res: any, next: (error?: unknown) => void) => {
+      if (err && err.type === 'entity.parse.failed') {
+        res.status(400).json({ error: 'invalid json' })
+        return
+      }
+      next(err)
+    })
     server = http.createServer(app)
     captureNodeRequestTiming(server)
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
@@ -148,6 +191,7 @@ describe('API request telemetry', () => {
   beforeEach(() => {
     spanExporter.reset()
     metricExporter.reset()
+    logExporter.reset()
     markSlowStarted = undefined
     releaseSlow = undefined
     slowClosed = undefined
@@ -156,21 +200,24 @@ describe('API request telemetry', () => {
   afterAll(async () => {
     await new Promise<void>((resolve) => server.close(() => resolve()))
     for (const instrumentation of instrumentations) instrumentation.disable()
+    await loggerProvider.shutdown()
     await meterProvider.shutdown()
     await tracerProvider.shutdown()
+    logs.disable()
     metrics.disable()
     trace.disable()
     propagation.disable()
     context.disable()
   })
 
-  function request(path: string, headers: Record<string, string> = {}, method = 'POST') {
+  function request(path: string, headers: Record<string, string> = {}, method = 'POST', body?: string) {
     return new Promise<void>((resolve, reject) => {
       const req = http.request({ host: '127.0.0.1', port, path, method, headers }, (res) => {
         res.resume()
         res.once('end', resolve)
       })
       req.once('error', reject)
+      if (body !== undefined) req.write(body)
       req.end()
     })
   }
@@ -432,5 +479,137 @@ describe('API request telemetry', () => {
     expect(serverSpans()[0].endTime[0] * 1e3 + serverSpans()[0].endTime[1] / 1e6).toBeGreaterThanOrEqual(
       serverSpans()[0].startTime[0] * 1e3 + serverSpans()[0].startTime[1] / 1e6,
     )
+    expect(completionLogs()).toHaveLength(0)
+  })
+
+  it('expands request and stage histogram buckets to 600 s and 600000 ms', async () => {
+    await request('/api/v1/boxes/public-box/exec', { 'content-type': 'application/json' }, 'POST', '{"sync":true}')
+
+    const requestMetric = (await histogramMetrics('http.server.request.duration'))[0]
+    expect(requestMetric.descriptor.advice?.explicitBucketBoundaries).toEqual(HTTP_DURATION_BUCKETS_SECONDS)
+    expect(requestMetric.dataPoints[0].value.buckets.boundaries).toEqual(HTTP_DURATION_BUCKETS_SECONDS)
+
+    for (const stageName of ['box_exec_http_duration', 'auth_api_key_validate_duration']) {
+      const stageMetric = (await histogramMetrics(stageName))[0]
+      expect(stageMetric.descriptor.advice?.explicitBucketBoundaries).toEqual(STAGE_DURATION_BUCKETS_MS)
+      expect(stageMetric.dataPoints[0].value.buckets.boundaries).toEqual(STAGE_DURATION_BUCKETS_MS)
+    }
+
+    await request('/api/v1/boxes', { 'content-type': 'application/json' }, 'POST', '{"checkpoint_id":"ckpt-1"}')
+    const createStageMetric = (await histogramMetrics('box_create_http_duration'))[0]
+    expect(createStageMetric.descriptor.advice?.explicitBucketBoundaries).toEqual(STAGE_DURATION_BUCKETS_MS)
+  })
+
+  it('emits dual-track duration and TraceId-linked completion logs only for the target operations', async () => {
+    const traceId = '4bf92f3577b34da6a3ce929d0e0e4736'
+    await request(
+      '/api/v1/org-1/boxes',
+      {
+        'content-type': 'application/json',
+        'x-request-id': 'req-create-1',
+        traceparent: `00-${traceId}-00f067aa0ba902b7-01`,
+      },
+      'POST',
+      JSON.stringify({ checkpoint_id: 'ckpt-1' }),
+    )
+    await request('/api/v1/metrics')
+
+    const points = (await histogramMetrics('http.server.request.duration')).flatMap((metric) => metric.dataPoints)
+    const createPoint = points.find((point) => point.attributes['http.operation'] === 'box.create')
+    const metricsPoint = points.find((point) => point.attributes['http.route'] === '/api/v1/metrics')
+    expect(createPoint).toBeDefined()
+    expect(createPoint.attributes).toMatchObject({
+      'http.operation': 'box.create',
+      'http.route': '/api/v1/boxes',
+      'http.response.status_code': 201,
+    })
+    expect(metricsPoint).toBeDefined()
+    expect(metricsPoint.attributes).not.toHaveProperty('http.operation')
+
+    const logsRecorded = completionLogs()
+    expect(logsRecorded).toHaveLength(1)
+    const root = serverSpans().find((span) => span.attributes['http.operation'] === 'box.create')
+    expect(logsRecorded[0].spanContext).toMatchObject({
+      traceId,
+      spanId: root?.spanContext().spanId,
+    })
+    expect(logsRecorded[0].attributes).toMatchObject({
+      'http.operation': 'box.create',
+      'http.route': '/api/v1/boxes',
+      'http.request.method': 'POST',
+      'http.response.status_code': 201,
+      outcome: 'success',
+      request_id: 'req-create-1',
+    })
+    expect((logsRecorded[0].attributes.duration_ms as number) / 1000).toBeCloseTo(createPoint.value.sum, 9)
+  })
+
+  it('falls back to canonical route and unknown exec mode on pre-routing malformed JSON 400', async () => {
+    await request(
+      '/api/v1/org-secret/boxes/box-secret/exec',
+      { 'content-type': 'application/json' },
+      'POST',
+      '{"sync":',
+    )
+
+    const points = (await histogramMetrics('http.server.request.duration')).flatMap((metric) => metric.dataPoints)
+    expect(points).toHaveLength(1)
+    expect(points[0].attributes).toMatchObject({
+      'http.operation': 'box.exec',
+      'http.route': '/api/v1/boxes/:boxId/exec',
+      'http.response.status_code': 400,
+      'boxlite.exec.mode': 'unknown',
+    })
+    expect(JSON.stringify(points[0].attributes)).not.toContain('secret')
+
+    const records = completionLogs()
+    expect(records).toHaveLength(1)
+    expect(records[0].attributes).toMatchObject({
+      'http.operation': 'box.exec',
+      'http.route': '/api/v1/boxes/:boxId/exec',
+      'http.response.status_code': 400,
+      'boxlite.exec.mode': 'unknown',
+      outcome: 'client_error',
+    })
+    expect(JSON.stringify(records[0].attributes)).not.toContain('secret')
+  })
+
+  it('classifies accepted, timeout, and target-route client disconnect outcomes in completion logs', async () => {
+    await request('/api/v1/boxes?status=202')
+    await request('/api/v1/boxes?status=408')
+    await request('/api/v1/boxes/box-1/stop')
+    await request('/api/v1/boxes/box-1', {}, 'DELETE')
+    await request('/api/preview/box-1/ensure-ready')
+
+    const started = new Promise<void>((resolve) => (markSlowStarted = resolve))
+    const req = http.request({
+      host: '127.0.0.1',
+      port,
+      path: '/api/v1/boxes/box-1/start',
+      method: 'POST',
+    })
+    const closed = new Promise<void>((resolve) => {
+      req.once('error', resolve)
+      req.once('close', resolve)
+    })
+    req.end()
+    await started
+    req.destroy()
+    await closed
+    await slowClosed
+    releaseSlow?.()
+
+    const byOpAndOutcome = completionLogs().map((record) => [
+      record.attributes['http.operation'],
+      record.attributes.outcome,
+    ])
+    expect(byOpAndOutcome).toEqual([
+      ['box.create', 'accepted'],
+      ['box.create', 'timeout'],
+      ['box.stop', 'success'],
+      ['box.delete', 'success'],
+      ['box.resume', 'success'],
+      ['box.start', 'client_disconnect'],
+    ])
   })
 })
