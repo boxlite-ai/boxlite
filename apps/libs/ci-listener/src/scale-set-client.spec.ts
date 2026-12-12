@@ -74,6 +74,31 @@ describe('GitHub Actions scale set transport', () => {
     expect(String(ack[0])).toBe(queue + '/0')
     expect(ack[1].method).toBe('DELETE')
   })
+  it('retries a lost close response only for the same session', async () => {
+    const client = new ActionsScaleSets(scope, registration)
+    admin()
+    requests.mockResolvedValueOnce(session())
+    const active = await client.open(42, 'owner')
+    requests
+      .mockRejectedValueOnce(new Error('connection reset'))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }))
+    await active.close()
+    const path = base + '/_apis/runtime/runnerscalesets/42/sessions/' + sessionId + '?api-version=6.0-preview'
+    expect(requests.mock.calls.slice(2).map(([url, init]) => [init.method, url])).toEqual([
+      ['DELETE', path],
+      ['DELETE', path],
+    ])
+  })
+  it('respects an explicit retry deadline on a session conflict', async () => {
+    const client = new ActionsScaleSets(scope, registration)
+    admin()
+    requests.mockResolvedValueOnce(new Response(null, { status: 409, headers: { 'retry-after': '90' } }))
+    const before = Date.now()
+    const error = await client.open(42, 'owner').catch((e) => e)
+    expect(error.status).toBe(409)
+    expect(error.retryAt).toBeGreaterThanOrEqual(before + 90000)
+    expect(error.rateLimited).toBe(false)
+  })
   it('treats an empty long poll as idle and refreshes only the expired session token', async () => {
     const client = new ActionsScaleSets(scope, registration)
     admin()

@@ -69,11 +69,18 @@ export interface ScaleTarget {
   check: StateCheck
   delivery: { covered: number; waitingForDispatch: boolean; offline: boolean; candidates?: Set<string>; spent?: number }
 }
+// Reuse the same object while the first notice remains and no new job arrives.
+// A changed reference invalidates a poll or retirement check already in flight.
+interface QueuedJob {
+  key: string
+  replaced?: boolean
+}
 interface Lane {
   label: string
   idleCheck: boolean
   target?: ScaleTarget
   idlePoll?: AbortController
+  stalled?: QueuedJob
   task: Promise<void>
 }
 export interface SavedScaleSets {
@@ -178,10 +185,13 @@ export class ScaleSetController {
   private readonly stop = new AbortController()
   private readonly lanes = new Map<string, Lane>()
   private readonly confirmed = new Map<string, ScaleTarget>()
-  private demand = new Set<string>()
+  private demand = new Map<string, QueuedJob>()
   private readonly availableJobs = new Set<string>()
   private observedNotices = new Set<string>()
-  private readonly inboxChecks = new Map<string, { after: number; finish(idle: boolean): void }>()
+  private readonly inboxChecks = new Map<
+    string,
+    { after: number; expected?: QueuedJob; finish(matches: boolean): void }
+  >()
   private readonly idleRetries = new Set<string>()
   private readonly recovering = new Set<string>()
   private readonly idleChecks = new Map<string, number>()
@@ -259,11 +269,16 @@ export class ScaleSetController {
   observe(notices: readonly { row: StateRecord; label: string }[]): void {
     const previous = this.demand
     const keys = new Set<string>()
-    this.demand = new Set<string>()
+    this.demand = new Map()
     for (const { row, label } of notices) {
       keys.add(row.key)
-      this.demand.add(label)
+      if (!this.demand.has(label)) {
+        const first = previous.get(label)
+        this.demand.set(label, first?.key === row.key ? first : { key: row.key })
+      }
       if (!this.observedNotices.has(row.key)) {
+        const first = this.demand.get(label)
+        if (first && first === previous.get(label)) this.demand.set(label, { ...first })
         this.lanes.get(label)?.idlePoll?.abort()
         if (this.idleRetries.delete(label)) {
           clearTimeout(this.cooling.get(label))
@@ -271,10 +286,12 @@ export class ScaleSetController {
         }
       }
     }
+    for (const [label, lane] of this.lanes)
+      if (lane.stalled && lane.stalled !== this.demand.get(label)) lane.idlePoll?.abort()
     for (const [label, check] of this.inboxChecks)
-      if (this.work.inboxRead > check.after) check.finish(!this.demand.has(label))
+      if (this.work.inboxRead > check.after) check.finish(this.demand.get(label) === check.expected)
     this.observedNotices = keys
-    for (const label of this.demand) if (!previous.has(label)) this.queue(label)
+    for (const label of this.demand.keys()) if (!previous.has(label)) this.queue(label)
     for (const label of this.waiting.keys()) if (!this.needsSession(label)) this.waiting.delete(label)
   }
   private needsSession(label: string) {
@@ -534,18 +551,18 @@ export class ScaleSetController {
       ])
     await this.journal.check(this.lease)
     const session = await log.during('open', () => this.host.service.open(set.id, this.lease.owner, signal))
-    return { row, session, set, id: set.id, retryRetirement }
+    return { row, session, set, id: set.id, retryRetirement, reused: previous.set !== null }
   }
-  private nextInboxIsIdle(label: string, signal: AbortSignal): Promise<boolean> {
+  private nextInboxMatches({ label, stalled }: Lane, signal: AbortSignal): Promise<boolean> {
     signal.throwIfAborted()
     return new Promise((resolve) => {
-      const finish = (idle: boolean) => {
+      const finish = (matches: boolean) => {
         this.inboxChecks.delete(label)
         signal.removeEventListener('abort', abort)
-        resolve(idle)
+        resolve(matches)
       }
       const abort = () => finish(false)
-      this.inboxChecks.set(label, { after: this.work.inboxRead, finish })
+      this.inboxChecks.set(label, { after: this.work.inboxRead, expected: stalled, finish })
       signal.addEventListener('abort', abort, { once: true })
       this.host.wake()
     })
@@ -560,7 +577,7 @@ export class ScaleSetController {
     const activity = (await this.journal.scope(this.lease, scopeKey(this.scope))).activity
     if ((await this.workerLabels()).has(set.id)) return { action: 'resume' }
     if (this.waiting.size) return { action: 'yield' }
-    if (this.demand.has(lane.label)) return { action: 'resume' }
+    if (this.demand.get(lane.label) !== lane.stalled) return { action: 'resume' }
     if (registration.retiring) return { row, activity }
     signal.throwIfAborted()
     return (await this.recordRetirement(row, activity, set.id, true)) ?? { action: 'resume' }
@@ -600,17 +617,17 @@ export class ScaleSetController {
     const prepared = await this.work.run(signal, () => this.prepareRetirement(lane, row, set, signal))
     const registration = readRecord(row)
     // The decisive provider read follows the inbox wait, which can span several cycles.
-    const idle = !('action' in prepared) && (registration.retiring || (await this.nextInboxIsIdle(lane.label, signal)))
+    const unchanged = !('action' in prepared) && (registration.retiring || (await this.nextInboxMatches(lane, signal)))
     const inspection = await this.work.run(signal, () =>
       log.during('statistics', () => this.inspect(lane.label, set, labels, signal)),
     )
     const hasJobs = !!inspection.assigned || this.availableJobs.has(lane.label)
     const result: RetirementResult = { action: 'resume', assigned: inspection.assigned }
     if ('action' in prepared) return hasJobs ? result : prepared
-    if (!hasJobs && idle && inspection.incomplete && !this.demand.has(lane.label)) result.action = 'backoff'
+    if (!hasJobs && unchanged && inspection.incomplete && !this.demand.has(lane.label)) result.action = 'backoff'
     const { row: intent, activity } = prepared
     const ready =
-      idle && inspection.drained && !this.waiting.size && !lane.idlePoll?.signal.aborted
+      unchanged && inspection.drained && !this.waiting.size && !lane.idlePoll?.signal.aborted
         ? (await this.recordRetirement(intent, activity, set.id, false))?.row
         : undefined
     if (ready) {
@@ -819,6 +836,20 @@ export class ScaleSetController {
           }),
         )
       let last: number | undefined
+      const acknowledge = async (id: number, assigned: number, held: number) => {
+        await save(assigned, id, start.session.id, held)
+        signal.throwIfAborted()
+        await log.during('ack', () => start.session.ack(id, signal))
+        last = id
+      }
+      const applyAssignment = async (assigned: number) => {
+        assignedVerifiedAt = Date.now()
+        freshStatistics = true
+        this.work.cancelStatisticsRefresh(lane)
+        const current = readRecord(row)
+        await save(assigned, current.message, current.session, current.held)
+      }
+      let missed: QueuedJob | undefined
       while (!signal.aborted) {
         log.context.messageId = null
         let capacity = drain ? 0 : await readCapacity()
@@ -829,6 +860,7 @@ export class ScaleSetController {
           pendingRequests.size ||
           this.host.charged(start.id)
         )
+        const waiting = this.demand.get(lane.label)
         const wake = lane.idlePoll
         const pollSignal = wake ? AbortSignal.any([signal, wake.signal]) : signal
         let message: SetMessage | null
@@ -837,26 +869,46 @@ export class ScaleSetController {
         } catch (error) {
           if (!wake?.signal.aborted || signal.aborted) throw error
           await cancelRetirement()
+          lane.stalled = undefined
           drain = false
           continue
         } finally {
           if (!drain) lane.idlePoll = undefined
         }
+        // An explicit empty update still needs its durable cursor and acknowledgment.
+        if (
+          message?.assigned === 0 &&
+          !message.hasEvents &&
+          !reconciling &&
+          start.reused &&
+          waiting &&
+          (!drain || lane.stalled)
+        ) {
+          const id = message.id
+          log.context.messageId = id
+          log.emit({ event: 'ci-scale-set-message-received', offered: 0, capacity, assigned: 0, held: 0 })
+          await this.work.run(signal, () => acknowledge(id, 0, 0))
+          message = null
+        }
         if (drain) {
-          const inspection =
-            !message && !reconciling && !wake?.signal.aborted
-              ? await this.retire(lane, row, start.set, labels, signal, log)
-              : undefined
+          const canRetire =
+            !message &&
+            !reconciling &&
+            !wake?.signal.aborted &&
+            (!lane.stalled || (this.host.creationReady(lane.label) && (await readCapacity()) > 0))
+          const inspection = canRetire ? await this.retire(lane, row, start.set, labels, signal, log) : undefined
           lane.idlePoll = undefined
           if (inspection?.row) {
             row = inspection.row
             if (lane.target) lane.target.check = { key, version: row.version }
           }
           if (inspection?.action === 'deleted') {
+            if (lane.stalled) lane.stalled.replaced = true
             session = undefined // Deleting the registration also removes its session.
             this.recovering.delete(lane.label)
             return true
           }
+          lane.stalled = undefined
           await cancelRetirement()
           if (inspection?.action === 'yield') {
             this.recovering.delete(lane.label)
@@ -868,13 +920,7 @@ export class ScaleSetController {
             this.retryAfter(lane, Date.now() + statisticsIntervalMs, 0)
             return true
           }
-          if (inspection?.assigned) {
-            assignedVerifiedAt = Date.now()
-            freshStatistics = true
-            this.work.cancelStatisticsRefresh(lane)
-            const current = readRecord(row)
-            await save(inspection.assigned, current.message, current.session, current.held)
-          }
+          if (inspection?.assigned) await applyAssignment(inspection.assigned)
           drain = false
           if (!message) continue
           if (message.available.length) capacity = await readCapacity()
@@ -937,6 +983,36 @@ export class ScaleSetController {
             }
           })
         }
+        // Give a reopened ID two polls with capacity for the same notice.
+        // A freshly created replacement gets ordinary polling for that job.
+        const candidate =
+          start.reused &&
+          !reconciling &&
+          !message &&
+          capacity > 0 &&
+          !this.waiting.size &&
+          waiting &&
+          !waiting.replaced &&
+          waiting === this.demand.get(lane.label) &&
+          this.host.creationReady(lane.label)
+            ? waiting
+            : undefined
+        if (candidate && missed === candidate) {
+          missed = undefined
+          const idle = await this.work.run(signal, async () => {
+            if ((await this.workerLabels()).has(start.id)) return false
+            const stats = await log.during('statistics', () => this.inspect(lane.label, start.set, labels, signal))
+            if (stats.assigned) await applyAssignment(stats.assigned)
+            return stats.drained
+          })
+          if (idle && candidate === this.demand.get(lane.label) && !this.waiting.size) {
+            lane.stalled = candidate
+            lane.idlePoll = new AbortController()
+            drain = true
+          }
+          continue
+        }
+        missed = candidate
         if (!message) {
           // A poll that reconciled outstanding work used the old capacity. Advertise the released slots once.
           if (reconciling || (!this.waiting.size && this.demand.has(lane.label))) continue
@@ -1108,10 +1184,7 @@ export class ScaleSetController {
               })
             }
           }
-          await save(assigned, message.id, start.session.id, held)
-          signal.throwIfAborted()
-          await log.during('ack', () => start.session.ack(message.id, signal))
-          last = message.id
+          await acknowledge(message.id, assigned, held)
         })
       }
     } catch (error) {
@@ -1139,7 +1212,10 @@ export class ScaleSetController {
       if (!(error instanceof LeaseLost || error instanceof StateCorrupt)) {
         failures++
         const deadline = error instanceof GitHubRequestError ? (error.retryAt ?? 0) : 0
-        const backoff = Math.min(60_000, 1000 * 2 ** Math.min(6, failures - 1))
+        const conflict = failure.stage === 'open' && failure.httpStatus === 409
+        const queued = this.demand.has(lane.label)
+        if (conflict && !queued && !deadline) this.idleRetries.add(lane.label)
+        const backoff = Math.min(conflict && queued ? 5000 : 60_000, 1000 * 2 ** Math.min(6, failures - 1))
         retryAt = Math.max(deadline, Date.now() + backoff) + Math.floor(Math.random() * 500)
         failure.retryAt = retryAt
       }
@@ -1154,6 +1230,6 @@ export class ScaleSetController {
         }
     }
     if (retryAt) this.retryAfter(lane, retryAt, failures)
-    return false
+    return this.idleRetries.has(lane.label)
   }
 }

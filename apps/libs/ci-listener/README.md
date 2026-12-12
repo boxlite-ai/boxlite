@@ -446,9 +446,11 @@ The listener records its intent and checks the next owner-wide inbox snapshot st
 
 Both retirement writes check the shared worker activity version and update only the retiring registration. Two idle labels in the same scope can retire together. If worker activity changes, the listener rechecks the original set for workers before retrying the write once.
 
-A matching notice observed before the listener sends DELETE keeps the registration active. After confirming worker activity and obtaining the credential for DELETE, the listener checks for a new notice again.
+A new matching notice observed before the listener sends DELETE keeps the registration active. After confirming worker activity and obtaining the credential for DELETE, the listener checks for a new notice again.
 
-On takeover, a matching job in the first inbox snapshot resumes normal polling on the original registration if it still exists. A successor also resumes the original registration if its predecessor stopped before confirming the inbox.
+On takeover, the listener checks inventory wakes before discovery and reads queued jobs after discovery and registration recovery. The first `ci-listener-inbox` event records the notice count and elapsed time from the start of inbox recovery. Subsequent cycles read wakes and notices together.
+
+A job in the first snapshot resumes polling on the original registration if it still exists. A successor also resumes the original registration if its predecessor stopped before confirming the inbox.
 
 If GitHub reports available jobs, the listener resumes ordinary capacity polling to acquire them, even when a runner counter is missing. An idle listener can yield its slot to another waiting label after an empty zero-capacity response.
 
@@ -468,7 +470,40 @@ For an idle ID, the listener reads the registration, opens a session, polls at n
 
 After retirement an idle repository incurs no per-label capacity reads or Actions polls. Lease renewal, inbox discovery and bounded repository scans continue. A missed webhook can delay the first job until compensation finds it.
 
+### Recovering a reopened registration with stalled demand
+
+The listener watches for the same queued job across two consecutive positive-capacity polls on a reopened ID. Empty responses and explicit zero assignments with an empty event list count toward the check. The listener saves and acknowledges each message before treating it as empty.
+
+```text
+Reopened ID         Two polls without work while the same notice waits
+    │
+    ├─ Worker or commitment present ────────▶ Keep the original ID
+    ├─ GitHub reports an assignment ────────▶ Schedule against the original ID
+    ├─ Missing or nonzero counter ──────────▶ Keep polling
+    ▼
+Seven zeros         Poll at zero capacity and check capacity again
+    │
+    ├─ New notice, event or quota pause ────▶ Resume on the original ID
+    ▼
+Retirement          Check a fresh inbox snapshot, workers and all seven counters
+    │
+    ▼
+Confirmed removal   Resolve the same name once for the waiting jobs
+```
+
+The stalled notice stays in the inbox throughout the check. The listener resumes normal polling if that notice leaves during the drain. It continues to require an assignment before launching a Box.
+
+A fresh replacement starts with ordinary polling. The controller remembers a successful replacement for the tracked notice in memory. A new owner must repeat the checks against its own snapshots.
+
+The stalled path adds one preliminary statistics read and a capacity recheck before the usual retirement checks. A successful rotation can take three long polls plus the registration requests. A worker release that overlaps a membership scan triggers one fresh scan before the planner publishes charges or admits workers.
+
+### Session retries
+
 A failed session releases its lane during backoff. At the retry deadline only outstanding notices or recovery work reopen it. A cancellation during backoff leaves a cold label asleep.
+
+A queued job can interrupt an idle session-open HTTP 409 backoff. With queued work, the local 409 delay is capped at five seconds plus less than 500 ms of jitter. A later `Retry-After` deadline takes precedence.
+
+A 409 alone leaves the registration intact. If a session close fails without an HTTP status, the listener can retry that session ID once within the original 15 seconds.
 
 A workflow can request a new specification directly:
 
