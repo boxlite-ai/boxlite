@@ -528,11 +528,13 @@ export class ScaleSetController {
   private async start(lane: Lane, labels: string[], signal: AbortSignal, log: ScaleSetDiagnostics) {
     const { label } = lane
     const key = this.prefix + label
+    // A rescan can overlap parking. Check the durable ID before opening a cold connection.
+    const saved = lane.idleCheck ? (await this.state.read([key], this.lease))[0] : undefined
+    const idle = saved && readRecord(saved)
+    if (lane.idleCheck && !idle?.set) return undefined
     await log.during('authority', () => this.host.authority(signal, 'open'))
-    let row = await this.registration(key)
-    let previous = readRecord(row)
-    // A scope rescan can overlap the previous session parking this registration.
-    if (lane.idleCheck && !previous.set) return undefined
+    let row = saved ?? (await this.registration(key))
+    let previous = idle ?? readRecord(row)
     // No DELETE is issued from this phase. A successor restarts ordinary scheduling.
     if (previous.checkingInbox) {
       previous = { ...previous, retiring: false, checkingInbox: false }
