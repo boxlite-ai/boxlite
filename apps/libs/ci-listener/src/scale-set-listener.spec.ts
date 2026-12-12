@@ -56,6 +56,11 @@ class ActionsFixture {
   readonly registrations: FixtureScaleSet[] = []
   readonly pollCapacities: number[] = []
   private readonly sets = new Map<number, FixtureScaleSet>()
+  register(set: FixtureScaleSet) {
+    this.registrations.push(set)
+    this.sets.set(set.id, set)
+    return set
+  }
   get definition() {
     return this.sets.get(9)
   }
@@ -158,10 +163,7 @@ class ActionsFixture {
           )
         )
           return Response.json((this.defaultSet = { ...data, id: 8 }))
-        const set = { ...data, id: 9 + this.registrations.length }
-        this.registrations.push(set)
-        this.sets.set(set.id, set)
-        return Response.json(set)
+        return Response.json(this.register({ ...data, id: 9 + this.registrations.length }))
       }
       const sets = [...this.sets.values(), this.defaultSet].filter(
         (value) => value && value.name === addr.searchParams.get('name'),
@@ -314,6 +316,13 @@ function deferred<T = void>() {
 }
 
 const scenarios = [
+  'rechecks an idle set on rollover after worker release',
+  'rechecks an idle set on rollover after zero-capacity polling starts',
+  'wakes an idle set on rollover after a notice enters the first snapshot',
+  'wakes an idle set on rollover after a notice interrupts the new drain',
+  'leaves an idle set parked on rollover after confirmed deletion',
+  'parks an idle set on rollover after the original ID disappeared',
+  'leaves a session for fresh demand during paged idle recovery',
   'retires an idle set when the last worker releases after the absent scan',
   'retires an idle set when the last worker releases during the absent scan',
   'retires an idle set when the last worker releases before the absent scan',
@@ -454,7 +463,9 @@ for (const storage of ['sqlite', 'postgres'])
           await pg.query('CREATE SCHEMA ' + schema)
           await pg.query(postgresStateTable)
         }
+        const idlePage = scenario.includes('paged idle recovery')
         const pagedRestore =
+          idlePage ||
           scenario === 'gives every queued specification a turn beyond the session limit' ||
           scenario === 'recovers an occupied label past a full page of sleeping registrations'
         let onNoticePage: ((prefix: unknown) => Promise<void>) | undefined
@@ -474,7 +485,8 @@ for (const storage of ['sqlite', 'postgres'])
                   ),
               })
             : (db ?? new PostgresStateDatabase(pg!))
-        const state = new ListenerState(database, 'test', pagedRestore ? 1 : undefined)
+        const rollover = scenario.includes('on rollover')
+        let state = new ListenerState(database, 'test', pagedRestore || rollover ? 1 : undefined)
         const journal = new ExecutionJournal(state)
         const fixture = new ActionsFixture()
         const fetch = jest.spyOn(globalThis, 'fetch').mockImplementation(fixture.fetch.bind(fixture))
@@ -557,7 +569,6 @@ for (const storage of ['sqlite', 'postgres'])
           }),
         }
         const errors: string[] = []
-        const inbox = new ListenerInbox(state)
         const observe = jest.fn()
         if (scenario === 'continues assigning workers when the event observer throws')
           observe.mockImplementation(() => {
@@ -572,7 +583,7 @@ for (const storage of ['sqlite', 'postgres'])
             ]),
           report: (error, operation) => errors.push(operation + ': ' + String(error)),
           scan: jest.fn(),
-          accept: (event) => inbox.receive(event),
+          accept: (event) => new ListenerInbox(state).receive(event),
         }
         const report = jest.spyOn(host, 'report')
         let listener: Listener | undefined
@@ -618,7 +629,7 @@ for (const storage of ['sqlite', 'postgres'])
           started = true
           const task = (async () => {
             if (initial && queued && !fixture.discoverCustom) await seedNotice(99999, 'boxlite')
-            if (!initial) {
+            if (!initial && !rollover) {
               // Expire the stored lease even if the previous owner still awaits a DELETE reply.
               await database.transaction('test', async (tx) => {
                 const lease = (await tx.get('@lease', true))!
@@ -650,7 +661,8 @@ for (const storage of ['sqlite', 'postgres'])
         let stop: (() => Promise<void>) | undefined
         try {
           await journal.initialize()
-          if (scenario.includes('last worker releases')) {
+          if (rollover || scenario.includes('last worker releases')) {
+            if (rollover) expect(await state.activate()).toBe(true)
             maximum = 10
             stop = start(false)
             const owner = listener
@@ -726,7 +738,7 @@ for (const storage of ['sqlite', 'postgres'])
                 await released.promise
               }
               await tick()
-              if (scenario.includes('after')) allowRelease.resolve()
+              if (rollover || scenario.includes('after')) allowRelease.resolve()
               await settled()
               expect(scannedPhase).toBe(scenario.includes('before') ? undefined : 'absent')
               if (scenario.includes('during'))
@@ -738,6 +750,90 @@ for (const storage of ['sqlite', 'postgres'])
               expect(await journal.used(scope.organization)).toBe(0)
               owner['cycle'] = cycle
               resume.resolve()
+              if (rollover) {
+                expect(pool.chargedInSet(9)).toBe(0)
+                const deleted = scenario.includes('confirmed deletion')
+                const missing = scenario.includes('disappeared')
+                const queued = scenario.includes('first snapshot')
+                const interrupt = scenario.includes('interrupts')
+                const path = '/tenant/_apis/runtime/runnerscalesets/9'
+                const registration = 'scale-set/' + key.slice(6) + '/boxlite'
+                const saved = async () => (await state.read([registration]))[0].payload as { set: number | null }
+                if (scenario.includes('zero-capacity') || deleted) {
+                  for (let i = 0; i < 2; i++) await fixture.completeIdlePoll(until)
+                  expect(fixture.pollCapacities.at(-1)).toBe(0)
+                  if (deleted) {
+                    fixture.idle()
+                    await until(async () => (await saved()).set === null)
+                  }
+                }
+                expect(await saved()).toMatchObject({ set: deleted ? null : 9, held: 0, assigned: 0, pending: [] })
+                const successor = new ListenerState(database, 'test', 2)
+                expect(await successor.activate()).toBe(true)
+                expect(await state.superseded()).toBe(true)
+                await stop()
+                state = successor
+                if (missing) await fixture.fetch('https://local.invalid' + path, { method: 'DELETE' })
+                if (queued) await new ListenerInbox(state).receive(signedJob(902))
+                const polls = fixture.pollCapacities.length
+                const requests = fixture.requests.length
+                const actions = () =>
+                  fixture.requests.slice(requests).filter((call) => /runnerscalesets|\/messages/.test(call))
+                const firstCycle = deferred<Parameters<Listener['cycle']>[0]>()
+                stop = start(false)
+                if (!listener) throw Error('Expected a successor')
+                const next = listener['cycle'].bind(listener)
+                listener['cycle'] = async (...args) => {
+                  await next(...args)
+                  firstCycle.resolve(args[0])
+                }
+                const recovered = await firstCycle.promise
+                expect(recovered.runtimes.has(key)).toBe(!deleted)
+                if (missing) {
+                  await until(async () => (await saved()).set === null)
+                  expect(actions()).toEqual(['GET ' + path])
+                } else if (deleted) {
+                  expect(actions()).toEqual([])
+                } else {
+                  await until(() => fixture.pollCapacities.length > polls)
+                  expect(fixture.pollCapacities.slice(polls)).toEqual([10])
+                  if (!queued) {
+                    await fixture.completeIdlePoll(until)
+                    expect(fixture.pollCapacities.slice(polls)).toEqual([10, 0])
+                    if (!interrupt) {
+                      fixture.idle()
+                      await until(async () => (await saved()).set === null)
+                      expect(actions()).toEqual([
+                        'GET ' + path,
+                        'POST ' + path + '/sessions',
+                        'GET /messages',
+                        'GET /messages',
+                        'GET ' + path,
+                        'DELETE ' + path,
+                      ])
+                    }
+                  }
+                }
+                expect(fixture.registrations).toHaveLength(1)
+                if (!queued) {
+                  const beforeWake = fixture.pollCapacities.length
+                  await receive(signedJob(902))
+                  await until(() => fixture.pollCapacities.length > beforeWake)
+                }
+                const reuse = queued || interrupt
+                expect(fixture.pollCapacities.at(-1)).toBe(10)
+                expect(fixture.requests.filter((call) => call === 'DELETE ' + path)).toHaveLength(reuse ? 0 : 1)
+                expect(fixture.registrations).toHaveLength(reuse ? 1 : 2)
+                expect(fixture.registrations.at(-1)).toEqual({ ...fixture.registrations[0], id: reuse ? 9 : 10 })
+                fixture.publish(3, 1)
+                await until(() => delivered.size === 2)
+                expect(fixture.sessions).toHaveLength(reuse || deleted || missing ? 2 : 3)
+                expect(workers.create).toHaveBeenCalledTimes(2)
+                expect(workers.deliverJit).toHaveBeenCalledTimes(2)
+                expect(fixture.requests.filter((call) => call.endsWith('/generatejitconfig'))).toHaveLength(2)
+                expect(await journal.used(scope.organization)).toBe(1)
+                return
+              }
               const newDemand = scenario.startsWith('serves new demand')
               for (let i = 0; i < 10 && fixture.definition; i++) {
                 if (newDemand && fixture.pollCapacities.at(-1) === 0) break
@@ -1985,12 +2081,12 @@ for (const storage of ['sqlite', 'postgres'])
             const labels = Array.from({ length: 101 }, (_, index) => 'boxlite-1vcpu-1gbmem-' + (index + 1) + 'gbdisk')
             const recoveryLabel = [...labels].sort().at(-1)!
             const recovering = scenario === 'recovers an occupied label past a full page of sleeping registrations'
-            const rows = labels.map((label) => ({
+            const rows = labels.map((label, index) => ({
               key: 'scale-set/' + key.slice(6) + '/' + label,
               expected: null,
               payload: {
                 name: 'boxlite-' + randomUUID().replaceAll('-', ''),
-                set: null,
+                set: idlePage ? 9 + index : null,
                 assigned: 0,
                 held: recovering && label === recoveryLabel ? 1 : 0,
                 pending: recovering && label === recoveryLabel ? [{ id: '123', phase: 'verify' }] : [],
@@ -1998,12 +2094,37 @@ for (const storage of ['sqlite', 'postgres'])
                 session: null,
               },
             }))
+            if (idlePage) {
+              for (const [index, row] of rows.entries()) {
+                fixture.register({
+                  id: 9 + index,
+                  name: row.payload.name,
+                  labels: [{ name: labels[index], type: 'System' }],
+                  runnerGroupId: 1,
+                })
+              }
+            }
             await previous.commit(owner, rows.slice(0, 100))
             await previous.commit(owner, rows.slice(100))
             if (recovering) {
-              expect(await ScaleSetController.recover(previous, owner)).toEqual(new Map([[key, [recoveryLabel]]]))
+              expect(await ScaleSetController.recover(previous, owner)).toEqual(
+                new Map([[key, { active: [recoveryLabel], idle: [] }]]),
+              )
             }
             expect(await state.activate()).toBe(true)
+            if (idlePage) {
+              stop = start(false)
+              await until(() => fixture.pollCapacities.length >= 63)
+              await seedNotice(999, recoveryLabel)
+              await until(() => fixture.pollCapacities.length >= 64)
+              const last = 9 + labels.indexOf(recoveryLabel)
+              expect(fixture.requests.filter((call) => call.endsWith('/sessions')).at(-1)).toBe(
+                'POST /tenant/_apis/runtime/runnerscalesets/' + last + '/sessions',
+              )
+              expect(fixture.sessions).toHaveLength(64)
+              expect(fixture.registrations).toHaveLength(labels.length)
+              return
+            }
             if (recovering) {
               stop = start(false)
               await until(() => fixture.requests.includes('GET /messages'))

@@ -460,9 +460,13 @@ If the old set has work, the listener resumes it and remembers that its earlier 
 
 An inconclusive lookup leaves the intent in the journal for another attempt. Notices that arrive during deletion wake one replacement for that label, and GitHub determines when each job is assigned.
 
-A registration already parked at rollout, or retained through shutdown, can reopen under its existing ID on the first wake. Its next completed idle retirement enables a fresh registration.
+Shutdown keeps the registration and can interrupt a drain before the listener records its intent. On takeover the new owner reads the inbox and restores commitments and surviving workers first. A saved ID with no remaining work gets a background session to repeat the usual idle checks.
 
-An idle repository incurs no per-label capacity reads or Actions polls. Lease renewal, inbox discovery and bounded repository scans continue; a missed webhook can delay the first job until compensation finds it.
+Background checks leave the last of each scope's 64 session slots for new demand. A queued job can use the original registration while it still exists. A confirmed missing ID needs no replacement until a job arrives.
+
+For an idle ID, the listener reads the registration, opens a session, polls at normal and zero capacity, then rechecks the registration before deletion. Both polls can take a full long-poll interval. A parked name without an ID or outstanding work incurs no Actions requests on takeover.
+
+After retirement an idle repository incurs no per-label capacity reads or Actions polls. Lease renewal, inbox discovery and bounded repository scans continue. A missed webhook can delay the first job until compensation finds it.
 
 A failed session releases its lane during backoff. At the retry deadline only outstanding notices or recovery work reopen it. A cancellation during backoff leaves a cold label asleep.
 
