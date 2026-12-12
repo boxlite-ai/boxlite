@@ -41,7 +41,7 @@ const (
 	ErrSessionReaped ErrorCode = 21
 	// Hosted organization balance is insufficient for the operation.
 	ErrInsufficientBalance ErrorCode = 22
-	ErrOutboundPolicy ErrorCode = 23
+	ErrOutboundPolicy      ErrorCode = 23
 )
 
 // Error is a typed error from the BoxLite runtime.

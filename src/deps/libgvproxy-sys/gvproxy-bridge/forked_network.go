@@ -41,6 +41,18 @@ func newGvproxyNetwork(ctx context.Context, config *types.Configuration, startup
 				return policy != nil && guestTrafficAllowed(policy.active.Load())
 			},
 		}
+		if initial.complete != nil && initial.complete.IPv6 != nil {
+			guestMAC, err := net.ParseMAC(startup.GuestMac)
+			if err != nil {
+				return nil, nil, fmt.Errorf("invalid Guest MAC for IPv6 link: %w", err)
+			}
+			linkConfig.IPv6Link.Guest = initial.complete.IPv6.Guest
+			linkConfig.IPv6Link.GuestMAC = guestMAC
+			linkConfig.IPv6Link.AllowData = func() bool {
+				policy := linkPolicy.Load()
+				return policy != nil && policy.ipv6Ready.Load() && guestTrafficAllowed(policy.active.Load())
+			}
+		}
 		config = &linkConfig
 	}
 	var vn *virtualnetwork.VirtualNetwork
@@ -49,15 +61,35 @@ func newGvproxyNetwork(ctx context.Context, config *types.Configuration, startup
 		if len(startup.cloudResolvers) == 0 {
 			return nil, nil, fmt.Errorf("Cloud DNS requires an approved resolver")
 		}
+		if initial.required.NativeIPv6 {
+			if startup.CloudScope == nil {
+				return nil, nil, fmt.Errorf("Cloud IPv6 requires a managed Runner network")
+			}
+			uplink, err := startup.CloudScope.ipv6Uplink(ctx)
+			if err != nil {
+				return nil, nil, err
+			}
+			if err := uplink.checkRoute(ctx, cloudIPv6Probe); err != nil {
+				return nil, nil, err
+			}
+			startup.guard.scope = startup.CloudScope
+			startup.guard.uplink = uplink
+		}
 		resolver := &cloudDNSResolver{endpoints: startup.cloudResolvers}
 		if transport.resolve == nil {
 			transport.resolve = resolver.lookupHost
+		}
+		if transport.resolveFamily == nil {
+			transport.resolveFamily = resolver.lookupFamily
 		}
 		vn, err = virtualnetwork.NewWithDNSResolver(ctx, config, resolver)
 		if err != nil {
 			return nil, nil, fmt.Errorf("initialize Cloud virtual network: %w", err)
 		}
 	} else {
+		if transport.resolveFamily == nil {
+			transport.resolveFamily = hostResolver.LookupIP
+		}
 		vn, err = virtualnetwork.New(config)
 		if err != nil {
 			return nil, nil, fmt.Errorf("initialize virtual network: %w", err)

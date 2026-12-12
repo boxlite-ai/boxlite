@@ -97,15 +97,34 @@ impl RestRuntime {
             )
             .into());
         }
-        let mut expected =
-            policy.prepare(cloud_create_admission(&policy), OutboundRevision::initial())?;
-        if expected.admission == OutboundAdmission::Legacy {
-            // Cloud stores legacy allow rules with surrounding whitespace removed.
-            for rule in &mut policy.allow_net {
-                *rule = rule.trim().to_owned();
+        let ipv4 =
+            match policy.prepare(cloud_create_admission(&policy), OutboundRevision::initial()) {
+                Ok(mut expected) => {
+                    if expected.admission == OutboundAdmission::Legacy {
+                        // Cloud stores legacy allow rules with surrounding whitespace removed.
+                        for rule in &mut policy.allow_net {
+                            *rule = rule.trim().to_owned();
+                        }
+                        expected.policy.allow_net.clone_from(&policy.allow_net);
+                    }
+                    Some(expected)
+                }
+                Err(BoxliteError::Unsupported(_)) => None,
+                Err(error) => return Err(error.into()),
+            };
+        let matches_policy = |committed: &crate::net::CompleteOutboundSnapshot| {
+            if committed.admission == OutboundAdmission::ExtendedDualStack {
+                return ipv4
+                    .as_ref()
+                    .is_none_or(|expected| expected.admission != OutboundAdmission::Legacy)
+                    && committed
+                        .prepare_replacement(&policy, committed.revision.clone())
+                        .is_ok_and(|expected| expected == *committed);
             }
-            expected.policy.allow_net.clone_from(&policy.allow_net);
-        }
+            ipv4.as_ref().is_some_and(|expected| {
+                committed.admission == expected.admission && committed.policy == expected.policy
+            })
+        };
         let options = options.into_entries();
         self.validate_create(&options).await?;
         if let Some(box_name) = name.as_ref().filter(|_| reuse_existing) {
@@ -120,9 +139,7 @@ impl RestRuntime {
                         .client
                         .read_complete_outbound_snapshot(&response.box_id)
                         .await?;
-                    if committed.admission != expected.admission
-                        || committed.policy != expected.policy
-                    {
+                    if !matches_policy(&committed) {
                         return Err(BoxliteError::InvalidState(
                             "cannot reuse the named Box with a different complete outbound policy or admission".into(),
                         ).into());
@@ -138,7 +155,7 @@ impl RestRuntime {
 
         let mut request = CreateBoxRequest::from_options(&options, name);
         request.network = Some(super::types::CreateBoxNetworkSpec::complete(
-            policy,
+            policy.clone(),
             &options.inbound_network,
         ));
         self.client.require_complete_outbound_policy().await?;
@@ -161,7 +178,7 @@ impl RestRuntime {
             .read_complete_outbound_snapshot(&box_id)
             .await
             .map_err(unverified)?;
-        if committed.admission != expected.admission || committed.policy != expected.policy {
+        if !matches_policy(&committed) {
             return Err(unverified(BoxliteError::InvalidState(
                 "created Box did not commit the requested complete outbound policy or admission"
                     .into(),
@@ -1211,6 +1228,128 @@ mod tests {
         }
     }
 
+    fn dual_stack_snapshot_for_simple_rules() -> String {
+        let mut snapshot = complete_snapshot("r1", "extended_dual_stack", &[]);
+        snapshot["ipv6"] = serde_json::json!({
+            "interface": "eth0",
+            "guest": "fd42:424f:584c:1::2",
+            "gateway": "fd42:424f:584c:1::1",
+        });
+        snapshot["policy"]["allow_net"] = serde_json::json!(["api.example.com"]);
+        cloud_snapshot(&snapshot, "complete").to_string()
+    }
+
+    #[tokio::test]
+    async fn complete_outbound_legacy_shaped_create_rejects_dual_stack_readback() {
+        use crate::net::{OutboundPolicyEffect, OutboundPolicyError};
+
+        let (port, server) = capture_server_with_etags(vec![
+            (200, COMPLETE_CONFIG.into(), None),
+            (201, BOX_RESPONSE.into(), None),
+            (200, dual_stack_snapshot_for_simple_rules(), None),
+        ])
+        .await;
+        let result = complete_runtime(port)
+            .create_with_complete_outbound_policy(
+                BoxOptions::default(),
+                None,
+                CompleteOutboundPolicy {
+                    allow_net: vec!["api.example.com".into()],
+                    ..Default::default()
+                },
+            )
+            .await;
+        let requests = server.await.unwrap();
+        assert!(requests[1].0.starts_with("POST /v1/org-slot/boxes "));
+        assert!(
+            matches!(
+                result,
+                Err(OutboundPolicyError::Request {
+                    effect: OutboundPolicyEffect::Uncertain,
+                    status: Some(201),
+                    box_id: Some(_),
+                    ..
+                })
+            ),
+            "a legacy-shaped create accepted dual-stack admission"
+        );
+    }
+
+    #[tokio::test]
+    async fn complete_outbound_legacy_shaped_reuse_rejects_dual_stack_readback() {
+        use crate::net::OutboundPolicyError;
+
+        let mut named_box: serde_json::Value = serde_json::from_str(BOX_RESPONSE).unwrap();
+        named_box["privileged"] = false.into();
+        let (port, server) = capture_server_with_etags(vec![
+            (200, named_box.to_string(), None),
+            (200, dual_stack_snapshot_for_simple_rules(), None),
+        ])
+        .await;
+        let result = complete_runtime(port)
+            .get_or_create_with_complete_outbound_policy(
+                BoxOptions::default(),
+                Some("named".into()),
+                CompleteOutboundPolicy {
+                    allow_net: vec!["api.example.com".into()],
+                    ..Default::default()
+                },
+            )
+            .await;
+        let requests = server.await.unwrap();
+        assert!(
+            requests
+                .iter()
+                .all(|(request, _)| request.starts_with("GET "))
+        );
+        assert!(
+            matches!(
+                result,
+                Err(OutboundPolicyError::Runtime(BoxliteError::InvalidState(_)))
+            ),
+            "a legacy-shaped reuse accepted dual-stack admission"
+        );
+    }
+
+    #[tokio::test]
+    async fn complete_outbound_dual_stack_create_verifies_native_rules() {
+        let mut snapshot = complete_snapshot("r1", "extended_dual_stack", &[]);
+        snapshot["ipv6"] = serde_json::json!({
+            "interface": "eth0",
+            "guest": "fd42:424f:584c:1::2",
+            "gateway": "fd42:424f:584c:1::1",
+        });
+        snapshot["policy"]["allow_net"] = serde_json::json!(["2606:4700::1111"]);
+        let (port, server) = capture_server_with_etags(vec![
+            (200, COMPLETE_CONFIG.into(), None),
+            (201, BOX_RESPONSE.into(), None),
+            (
+                200,
+                cloud_snapshot(&snapshot, "complete").to_string(),
+                Some("\"r1\""),
+            ),
+        ])
+        .await;
+        complete_runtime(port)
+            .create_with_complete_outbound_policy(
+                BoxOptions::default(),
+                None,
+                CompleteOutboundPolicy {
+                    allow_net: vec!["2606:4700::1111".into()],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let requests = server.await.unwrap();
+        let request: serde_json::Value = serde_json::from_str(&requests[1].1).unwrap();
+        assert_eq!(
+            request["network"]["outbound"]["allow_net"],
+            snapshot["policy"]["allow_net"]
+        );
+        assert!(request["network"]["outbound"].get("ipv6").is_none());
+    }
+
     #[tokio::test]
     async fn complete_outbound_create_and_reuse_verify_trimmed_legacy_allow_rules() {
         use crate::net::OutboundPolicyError;
@@ -1411,6 +1550,68 @@ mod tests {
                 1
             );
         }
+    }
+
+    #[tokio::test]
+    async fn native_ipv6_replacement_uses_the_installed_admission() {
+        let policy = CompleteOutboundPolicy {
+            allow_net: vec!["2606:4700::1111".into()],
+            deny_net: Some(vec!["2606:4700::1001".into()]),
+            ..Default::default()
+        };
+        let mut previous = complete_snapshot("r0", "extended_dual_stack", &[]);
+        previous["ipv6"] = serde_json::json!({
+            "interface": "eth0",
+            "guest": "fd42:424f:584c:1::2",
+            "gateway": "fd42:424f:584c:1::1",
+        });
+        let mut applied = previous.clone();
+        applied["revision"] = serde_json::json!("r1");
+        applied["policy"] = serde_json::to_value(&policy).unwrap();
+        let (port, server) = capture_server_with_etags(vec![
+            (200, BOX_RESPONSE.into(), None),
+            (200, cloud_snapshot(&previous, "complete").to_string(), None),
+            (200, cloud_snapshot(&applied, "complete").to_string(), None),
+            (200, complete_status(&applied, "confirmed"), None),
+        ])
+        .await;
+        let handle = complete_runtime(port).get("box").await.unwrap().unwrap();
+        let outcome = handle
+            .network()
+            .replace_verified_outbound_policy(policy.clone(), None)
+            .await
+            .expect("a dual-stack Box accepts native IPv6 rules");
+        assert!(outcome.application_verified);
+        let requests = server.await.unwrap();
+        assert!(requests[2].0.starts_with("PUT "));
+        let body: serde_json::Value = serde_json::from_str(&requests[2].1).unwrap();
+        assert_eq!(body["policy_version"], 2);
+        assert_eq!(body["allow_net"], applied["policy"]["allow_net"]);
+        assert_eq!(body["deny_net"], applied["policy"]["deny_net"]);
+
+        let ipv4 = complete_snapshot("r0", "extended_ipv4", &[]);
+        let (port, server) = capture_server_with_etags(vec![
+            (200, BOX_RESPONSE.into(), None),
+            (200, cloud_snapshot(&ipv4, "complete").to_string(), None),
+        ])
+        .await;
+        let handle = complete_runtime(port).get("box").await.unwrap().unwrap();
+        let error = handle
+            .network()
+            .replace_verified_outbound_policy(policy, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            crate::net::OutboundPolicyError::Runtime(BoxliteError::Unsupported(_))
+        ));
+        assert!(
+            server
+                .await
+                .unwrap()
+                .iter()
+                .all(|(head, _)| head.starts_with("GET "))
+        );
     }
 
     #[tokio::test]

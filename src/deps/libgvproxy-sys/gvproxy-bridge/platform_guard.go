@@ -1,15 +1,19 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"net/netip"
 	"strings"
+	"time"
 )
 
 // The platform guard is fixed by host startup and shared across Box revisions.
 type platformGuard struct {
 	protected []netip.Prefix
 	cloud     bool
+	scope     *cloudScope
+	uplink    cloudIPv6Uplink
 	guest     netip.Prefix
 }
 
@@ -37,11 +41,27 @@ func (guard platformGuard) denies(address netip.Addr) bool {
 	if !guard.cloud {
 		return false
 	}
+	if address.Is6() {
+		return guard.uplink.device == "" || !globalEgressIPv6(address)
+	}
 	if !address.Is4() || guard.guest.Contains(address) {
 		return true
 	}
 	_, restricted := unroutableEgress(address.AsSlice())
 	return restricted
+}
+
+func (guard platformGuard) supportsIPv6() bool {
+	if !guard.cloud {
+		return true
+	}
+	if guard.uplink.device == "" || guard.scope == nil {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	uplink, err := guard.scope.ipv6Uplink(ctx)
+	return err == nil && uplink == guard.uplink && uplink.checkRoute(ctx, cloudIPv6Probe) == nil
 }
 
 func (guard platformGuard) requiresCheckedUDP() bool {

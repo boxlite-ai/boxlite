@@ -339,7 +339,7 @@ impl ApiClient {
             )
             .into());
         }
-        let candidate = policy.prepare(previous.admission, OutboundRevision::initial())?;
+        let candidate = previous.prepare_replacement(&policy, OutboundRevision::initial())?;
         let response = self
             .complete_outbound_request(Method::PUT, &resource(box_id)?)
             .await?
@@ -373,6 +373,7 @@ impl ApiClient {
         if acknowledged.revision == previous.revision
             || acknowledged.revision == OutboundRevision::initial()
             || acknowledged.admission != requested.admission
+            || acknowledged.ipv6 != requested.ipv6
             || acknowledged.policy != requested.policy
         {
             return Err(request_uncertain(
