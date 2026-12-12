@@ -199,6 +199,13 @@ The Dashboard uses the last confirmed consent while a preference is saving. If t
 
 See the [Settings switch](review-assets/product-analytics/settings.png).
 
+### Webhook
+
+Under **Organization → Settings → Webhook**, select **Open Svix Portal** to
+manage endpoints and review delivery attempts for the selected organization.
+Each click requests a fresh single-use link and opens the portal in a new tab.
+If the session expires, open the portal again from Settings.
+
 ## Managed checkpoints
 
 **Boxes → Checkpoints** lists reusable disk archives captured from eligible stopped Boxes.
