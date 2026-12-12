@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { In, MoreThan } from 'typeorm'
+import { In, MoreThan, Not } from 'typeorm'
 import { Job } from '../entities/job.entity'
 import { JobController } from '../controllers/job.controller'
 import { RunnerContext } from '../../common/interfaces/runner-context.interface'
@@ -81,7 +81,7 @@ describe('JobService.claimPendingJobs', () => {
     expect(claimed[0].status).toBe(JobStatus.IN_PROGRESS)
 
     expect(jobRepository.update).toHaveBeenCalledWith(
-      { id: In(['job-1']), status: JobStatus.PENDING },
+      { id: In(['job-1']), status: JobStatus.PENDING, type: Not(JobType.CREATE_COMPLETE_OUTBOUND_BOX) },
       expect.objectContaining({ status: JobStatus.IN_PROGRESS }),
       { returning: ['id'] },
     )
@@ -143,7 +143,7 @@ describe('JobService.claimPendingJobs', () => {
 
     expect(claimed.map((job) => job.id)).toEqual(['job-plain'])
     expect(jobRepository.update).toHaveBeenCalledWith(
-      { id: In(['job-plain']), status: JobStatus.PENDING },
+      { id: In(['job-plain']), status: JobStatus.PENDING, type: Not(JobType.CREATE_COMPLETE_OUTBOUND_BOX) },
       expect.objectContaining({ status: JobStatus.IN_PROGRESS }),
       { returning: ['id'] },
     )
@@ -296,7 +296,7 @@ describe('JobService.findJobsForRunner', () => {
     const runnerId = 'runner-1'
     await service.findJobsForRunner(runnerId)
     expect(repository.findAndCount).toHaveBeenLastCalledWith({
-      where: { runnerId },
+      where: { runnerId, type: Not(JobType.CREATE_COMPLETE_OUTBOUND_BOX) },
       order: { createdAt: 'DESC' },
       skip: 0,
       take: 100,
@@ -307,7 +307,7 @@ describe('JobService.findJobsForRunner', () => {
     // however fresh — replays normally after a restart.
     await service.findJobsForRunner(runnerId, status, 2, 100)
     expect(repository.findAndCount).toHaveBeenLastCalledWith({
-      where: { runnerId, status, directDispatching: false },
+      where: { runnerId, type: Not(JobType.CREATE_COMPLETE_OUTBOUND_BOX), status, directDispatching: false },
       order: { createdAt: 'DESC' },
       skip: 100,
       take: 100,
@@ -321,7 +321,7 @@ describe('JobService.findJobsForRunner', () => {
       status,
     })
     expect(repository.findAndCount).toHaveBeenLastCalledWith({
-      where: { runnerId, status, id: MoreThan(cursor), directDispatching: false },
+      where: { runnerId, type: Not(JobType.CREATE_COMPLETE_OUTBOUND_BOX), status, id: MoreThan(cursor), directDispatching: false },
       order: { id: 'ASC' },
       skip: 0,
       take: 100,
@@ -335,7 +335,7 @@ describe('JobService.findJobsForRunner', () => {
     await service.findJobsForRunner('runner-1', JobStatus.PENDING)
 
     expect(repository.findAndCount).toHaveBeenLastCalledWith({
-      where: { runnerId: 'runner-1', status: JobStatus.PENDING },
+      where: { runnerId: 'runner-1', status: JobStatus.PENDING, type: Not(JobType.CREATE_COMPLETE_OUTBOUND_BOX) },
       order: { createdAt: 'DESC' },
       skip: 0,
       take: 100,

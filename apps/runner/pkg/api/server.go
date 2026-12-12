@@ -66,6 +66,7 @@ func NewApiServer(config ApiServerConfig) *ApiServer {
 		logRequests:          config.LogRequests,
 		directCreateExecutor: config.DirectCreateExecutor,
 		listening:            make(chan struct{}),
+		completeOutbound:     controllers.NewCompleteOutboundHandlers(nil),
 	}
 }
 
@@ -80,6 +81,7 @@ type ApiServer struct {
 	router               *gin.Engine
 	logRequests          bool
 	directCreateExecutor controllers.DirectCreateExecutor
+	completeOutbound     controllers.CompleteOutboundHandlers
 	listening            chan struct{}
 }
 
@@ -174,6 +176,13 @@ func (a *ApiServer) Start(ctx context.Context) error {
 		boxliteApi.GET("/:boxId/network/outbound/status", controllers.BoxliteOutboundStatus)
 		boxliteApi.PUT("/:boxId/network/outbound/snapshot", controllers.BoxliteReplaceOutboundSnapshot)
 		boxliteApi.PUT("/:boxId/network/outbound/recovery", controllers.BoxliteRecoverOutboundSnapshot)
+		boxliteApi.POST("/:boxId/network/outbound/complete/prepare-create", a.completeOutbound.PrepareCreate)
+		boxliteApi.POST("/:boxId/network/outbound/complete/create", a.completeOutbound.Create)
+		boxliteApi.POST("/:boxId/network/outbound/complete/cancel-create", a.completeOutbound.CancelCreate)
+		boxliteApi.POST("/:boxId/network/outbound/complete/replace-control", a.completeOutbound.ReplaceControl)
+		boxliteApi.POST("/:boxId/network/outbound/complete/rebuild", a.completeOutbound.Rebuild)
+		boxliteApi.GET("/:boxId/network/outbound/complete", a.completeOutbound.Snapshot)
+		boxliteApi.GET("/:boxId/network/outbound/complete/status", a.completeOutbound.Status)
 		boxliteApi.POST("/:boxId/ssh", controllers.BoxliteSSHConfigure)
 		boxliteApi.POST("/:boxId/ssh/enable", controllers.BoxliteSSHEnable)
 		boxliteApi.GET("/:boxId/ssh", controllers.BoxliteSSHStatus)

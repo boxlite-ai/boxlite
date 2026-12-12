@@ -9,12 +9,16 @@ import { assertCpuAllocation } from '../utils/cpu-allocation'
 import { requestedMemoryMib } from '../utils/memory-allocation'
 import {
   ForbiddenException,
+  HttpException,
   Injectable,
   Logger,
+  OnApplicationBootstrap,
   NotFoundException,
   ConflictException,
   ServiceUnavailableException,
 } from '@nestjs/common'
+import { randomUUID } from 'node:crypto'
+
 import { InjectRepository } from '@nestjs/typeorm'
 import {
   Not,
@@ -77,6 +81,10 @@ import { TypedConfigService } from '../../config/typed-config.service'
 import { WarmPool } from '../entities/warm-pool.entity'
 import { BoxDto, BoxDtoReads, BoxSecret, BoxVolume } from '../dto/box.dto'
 import { RunnerAdapterFactory } from '../runner-adapter/runnerAdapter'
+import { RunnerAdapterV0 } from '../runner-adapter/runnerAdapter.v0'
+import { completeOutboundRecord, lockCompleteRunner, verifiedCompleteRunner } from '../stores/outbound-policy.store'
+import { CompleteCreateJobService } from './complete-create-job.service'
+import type { CompleteCreateIntent } from '../entities/outbound-control-record'
 import {
   DISABLED_OUTBOUND_RULES_ERROR,
   hasDisabledOutboundRules,
@@ -138,7 +146,12 @@ import {
 } from '../utils/runner-volume-mount-options'
 import { SecretServerClient } from './secret-server-client'
 import { OutboundPolicy } from '../runner-adapter/network-policy'
-import { RunnerOutboundControl } from '../runner-adapter/outbound-control'
+import {
+  completeLegacySnapshot,
+  CompleteOutboundPolicy,
+  RunnerOutboundControl,
+  validPublicCompleteOutboundPolicy,
+} from '../runner-adapter/outbound-control'
 import { isCuratedSelector, withoutRegistryProxy } from '../../image/utils/image-ref.util'
 import {
   AUTO_DELETE_DISABLED,
@@ -181,6 +194,7 @@ export type BoxCreationOptions = {
   speculativeAdmission?: SpeculativeAdmissionWork
   /** Authenticated creator, supplied by the caller rather than the request DTO. */
   createdBy?: string
+  completeOutbound?: CompleteOutboundPolicy
   /** Internal transactional admission/ownership; never accepted from a public DTO. */
   onPersist?: (manager: EntityManager, box: Box) => Promise<void>
   /** Trusted Cloud App provisioning context, supplied independently of the public DTO. */
@@ -247,7 +261,7 @@ export function validateSecrets(secrets: BoxSecret[] | undefined): void {
 }
 
 @Injectable()
-export class BoxService {
+export class BoxService implements OnApplicationBootstrap {
   private readonly logger = new Logger(BoxService.name)
   // Coalesce concurrent misses without adding a result cache. The proxy
   // lifecycle lock and readiness gap check use PostgreSQL directly.
@@ -280,6 +294,7 @@ export class BoxService {
     private readonly organizationBoxLimits: OrganizationBoxLimitsService,
     private readonly secretServerClient: SecretServerClient,
     private readonly filestoreInstanceResolver: FilestoreInstanceResolver,
+    private readonly completeCreateJobs: CompleteCreateJobService,
     private readonly creationQuota?: BoxCreationQuotaService,
   ) {}
 
@@ -382,6 +397,13 @@ export class BoxService {
     const checkBillingAdmission =
       options.checkBillingAdmission ?? (() => billingAdmission.assertAllowed(organization.id))
     checkBillingAdmission()
+    const completeOutbound = options.completeOutbound
+    if (completeOutbound !== undefined && !validPublicCompleteOutboundPolicy(completeOutbound)) {
+      throw new BadRequestError('Invalid complete outbound policy')
+    }
+    if (completeOutbound && createBoxDto.secrets?.length && this.configService.get('secretServer.enabled')) {
+      throw new BadRequestError('Complete outbound create does not support Secret Server secrets')
+    }
     // Admission's Commerce plan read is the slowest leg; the caller starts it
     // so all four independent reads below resolve concurrently. The
     // speculative path carries the plan and per-box limits reads inside its
@@ -403,10 +425,14 @@ export class BoxService {
     if (admission.status === 'rejected') throw admission.reason
     const maxCreatedBoxes = admission.value
     if (nested.status === 'rejected') throw nested.reason
+
     organization = Object.assign(Object.create(Object.getPrototypeOf(organization)) as Organization, organization, {
       nestedVirtualizationEnabled: nested.value,
     })
-    const outboundEnabled = createBoxDto.outboundEnabled ?? !organization.boxLimitedNetworkEgress
+    const outboundEnabled = completeOutbound
+      ? completeOutbound.mode === 'enabled'
+      : (createBoxDto.outboundEnabled ?? !organization.boxLimitedNetworkEgress)
+
     if (hasDisabledOutboundRules(outboundEnabled ? 'enabled' : 'disabled', createBoxDto.outboundAllowNet)) {
       throw new BadRequestError(DISABLED_OUTBOUND_RULES_ERROR)
     }
@@ -438,6 +464,9 @@ export class BoxService {
       const entries = createBoxDto.secrets ?? []
       const secrets = entries.length ? await this.secretServerClient.resolveForBox(organization.id, entries) : []
       validateSecrets(secrets)
+      if (completeOutbound && secrets.some((secret) => secret.secretId || this.secretServerClient.enabled)) {
+        throw new BadRequestError('Complete outbound create does not support hosted secrets')
+      }
 
       // Admission decides whether this organization may boot from this image at
       // all; it is the gate that replaced "curated images only". It runs after
@@ -459,7 +488,10 @@ export class BoxService {
           ? null
           : await appForEnvironment(this.boxRepository.manager, organization.id, options.appEnvironmentId)
       const needsFreshBox =
-        appId !== null || !!options.onPersist || requiresFreshBox(createBoxDto, organization, resolvedImage)
+        appId !== null ||
+        !!completeOutbound ||
+        !!options.onPersist ||
+        requiresFreshBox(createBoxDto, organization, resolvedImage)
 
       if (createBoxDto.volumes && createBoxDto.volumes.length > 0) {
         const volumes = await this.volumeService.validateVolumes(
@@ -620,25 +652,55 @@ export class BoxService {
       // @Unique(['organizationId', 'name']) constraint. Only the insert retries:
       // the chosen runner is still fine, it was the name that collided.
       //
-      // Spend the cold-pull budget only after placement and refund only a
-      // synchronous quota rejection with the ticket returned by that spend.
       let coldPullTicket: ColdPullTicket | undefined
-      const insertedBox = await this.persistOnAvailableRunner(box, { regions: [region.id], boxClass }, async () => {
-        checkBillingAdmission()
-        coldPullTicket = await this.imageAdmissionService.spendColdPullBudget(organization, resolvedImage)
-        const insert = () =>
-          initialize
-            ? this.boxRepository.insert(box, resolvedOptions.maxCreatedBoxes, options.onPersist, initialize)
-            : options.onPersist
-              ? this.boxRepository.insert(box, resolvedOptions.maxCreatedBoxes, options.onPersist)
-              : this.boxRepository.insert(box, resolvedOptions.maxCreatedBoxes)
-        return createBoxDto.name
-          ? insert()
-          : persistWithGeneratedBoxName(box.id, (name) => {
-              box.name = name
-              return insert()
-            })
-      }).catch(async (error: unknown) => {
+      // Complete create holds the chosen Runner lease through the cold-pull spend.
+      const insertedBox = await this.persistOnAvailableRunner(
+        box,
+        { regions: [region.id], boxClass, ...(completeOutbound && { requiresCompleteOutbound: true }) },
+        async (runner) => {
+          checkBillingAdmission()
+          const preparation = completeOutbound
+            ? await this.prepareCompleteCreate(box, runner, completeOutbound)
+            : undefined
+          const completeJob =
+            preparation?.intent.transport === 'v2'
+              ? {
+                  owner: preparation.intent,
+                  request: await this.completeCreateJobs.prepareBox(box, preparation.runner),
+                }
+              : undefined
+          const spendColdPull = async () => {
+            coldPullTicket = await this.imageAdmissionService.spendColdPullBudget(organization, resolvedImage)
+          }
+          if (!preparation) await spendColdPull()
+          const insert = () =>
+            preparation
+              ? this.boxRepository.insertCompleteCreate(
+                  box,
+                  preparation.intent,
+                  preparation,
+                  maxCreatedBoxes,
+                  async (manager, inserted) => {
+                    if (completeJob) {
+                      await this.completeCreateJobs.enqueue(manager, completeJob.owner, completeJob.request)
+                    }
+                    await spendColdPull()
+                    await options.onPersist?.(manager, inserted)
+                  },
+                )
+              : initialize
+                ? this.boxRepository.insert(box, maxCreatedBoxes, options.onPersist, initialize)
+                : options.onPersist
+                  ? this.boxRepository.insert(box, maxCreatedBoxes, options.onPersist)
+                  : this.boxRepository.insert(box, maxCreatedBoxes)
+          return createBoxDto.name
+            ? insert()
+            : persistWithGeneratedBoxName(box.id, (name) => {
+                box.name = name
+                return insert()
+              })
+        },
+      ).catch(async (error: unknown) => {
         if (error instanceof BoxCreationLimitExceededError && coldPullTicket) {
           await this.imageAdmissionService.refundColdPullBudget(organization, resolvedImage, coldPullTicket)
         }
@@ -648,7 +710,10 @@ export class BoxService {
       recordBoxRequested('box.create', insertedBox, ctx)
 
       this.eventEmitter
-        .emitAsync(BoxEvents.CREATED, new BoxCreatedEvent(copyEntity(insertedBox), { checkpointState: null }))
+        .emitAsync(
+          BoxEvents.CREATED,
+          new BoxCreatedEvent(copyEntity(insertedBox), completeOutbound ? undefined : { checkpointState: null }),
+        )
         .catch((err) => this.logger.error('Failed to emit BoxCreatedEvent', err))
 
       if (insertedBox.state === BoxState.STARTED) options.onStarted?.()
@@ -665,6 +730,31 @@ export class BoxService {
 
       throw error
     }
+  }
+
+  private async prepareCompleteCreate(box: Box, runner: Runner, policy: CompleteOutboundPolicy) {
+    if (runner.apiVersion !== '0' && runner.apiVersion !== '2') {
+      throw new HttpException(
+        { code: 'unsupported', message: 'Selected Runner cannot create complete outbound policy' },
+        501,
+      )
+    }
+    return this.boxRepository.withCompleteCreateRunner(runner.id, async (verifiedRunner, leaseId) => {
+      const candidate = await new RunnerOutboundControl(verifiedRunner, box.id).prepareCreate(randomUUID(), policy)
+      const owner = {
+        kind: 'create',
+        incarnation: box.id,
+        attemptId: randomUUID(),
+        generation: 1,
+        runnerId: verifiedRunner.id,
+        candidate,
+      } as const
+      const intent: CompleteCreateIntent =
+        verifiedRunner.apiVersion === '2'
+          ? { ...owner, transport: 'v2', claimId: randomUUID(), jobId: randomUUID() }
+          : { ...owner, transport: 'v0' }
+      return { intent, runner: verifiedRunner, leaseId }
+    })
   }
 
   @WithInstrumentation('box.warm_pool_claim')
@@ -1572,16 +1662,6 @@ export class BoxService {
       }
     }
 
-    try {
-      await runnerAdapter.recoverBox(box)
-    } catch (error) {
-      if (error instanceof Error && error.message.includes('storage cannot be further expanded')) {
-        const errorMsg = `Box storage cannot be further expanded. Maximum expansion of ${(box.disk * 0.1).toFixed(2)}GB (10% of original ${box.disk.toFixed(2)}GB) has been reached. Please contact support for further assistance.`
-        throw new ForbiddenException(errorMsg)
-      }
-      throw error
-    }
-
     const updateData: Partial<Box> = {
       state: BoxState.STOPPED,
       desiredState: BoxDesiredState.STOPPED,
@@ -1591,7 +1671,38 @@ export class BoxService {
 
     await this.boxRepository.updateWhere(box.id, {
       updateData,
-      whereCondition: { state: BoxState.ERROR },
+      whereCondition: { state: BoxState.ERROR, pending: false, organizationId: organization.id, runnerId: runner.id },
+      lockTimeoutMs: 5000,
+      beforeLock: (manager) => lockCompleteRunner(manager, runner.id),
+      beforeUpdate: async (manager, locked) => {
+        const withPolicy = await manager
+          .createQueryBuilder(Box, 'box')
+          .addSelect('box.completeOutboundControl')
+          .where({ id: locked.id })
+          .getOne()
+        const complete = withPolicy && completeOutboundRecord(withPolicy)
+        try {
+          if (!complete) {
+            await runnerAdapter.recoverBox(locked)
+            return
+          }
+          if (complete.pending || complete.finalization || !complete.committed) {
+            throw new ConflictException('Complete outbound operation is still pending')
+          }
+          const enrolled = await verifiedCompleteRunner(manager, locked.runnerId)
+          const completeAdapter = await this.runnerAdapterFactory.create(enrolled.runner)
+          if (!(completeAdapter instanceof RunnerAdapterV0)) {
+            throw new ForbiddenException('Runner does not support complete outbound rebuild')
+          }
+          await completeAdapter.rebuildCompleteBox(locked, complete.committed)
+        } catch (error) {
+          if (error instanceof Error && error.message.includes('storage cannot be further expanded')) {
+            const errorMsg = `Box storage cannot be further expanded. Maximum expansion of ${(locked.disk * 0.1).toFixed(2)}GB (10% of original ${locked.disk.toFixed(2)}GB) has been reached. Please contact support for further assistance.`
+            throw new ForbiddenException(errorMsg)
+          }
+          throw error
+        }
+      },
     })
 
     // Now that box is in STOPPED state, use the normal start flow
@@ -1833,6 +1944,66 @@ export class BoxService {
     }
   }
 
+  async getOutboundNetwork(boxIdOrName: string, organizationId: string) {
+    const box = await this.findOneByIdOrName(boxIdOrName, organizationId)
+    return this.boxRepository.readOutbound(box.id, organizationId)
+  }
+
+  async getBoxNetworkProjections(ids: string[], organizationId: string) {
+    return this.boxRepository.readNetworkProjections(ids, organizationId)
+  }
+
+  async getOutboundStatus(boxIdOrName: string, organizationId: string) {
+    const box = await this.findOneByIdOrName(boxIdOrName, organizationId)
+    return this.boxRepository.outboundStatus(box.id, organizationId, async (current) => {
+      const control = await this.outboundControl(current)
+      if (current.completeOutboundControl != null) return control.completeStatus()
+      const { persisted, observed, ...status } = await control.status()
+      return {
+        ...status,
+        persisted: completeLegacySnapshot(persisted),
+        observed: observed && {
+          snapshot: completeLegacySnapshot(observed),
+          application_state: observed.application_state,
+        },
+      }
+    })
+  }
+
+  async setCompleteOutboundNetwork(boxIdOrName: string, policy: CompleteOutboundPolicy, organizationId: string) {
+    const box = await this.findOneByIdOrName(boxIdOrName, organizationId)
+    return this.boxRepository.completeOutboundCoordinator().replace(box.id, organizationId, policy)
+  }
+
+  onApplicationBootstrap() {
+    void this.reconcileCompleteReplacements().catch(() =>
+      this.logger.warn('Could not reconcile complete replacements at startup'),
+    )
+  }
+
+  @Cron(CronExpression.EVERY_10_SECONDS, { name: 'reconcile-complete-outbound-replacements', waitForCompletion: true })
+  async reconcileCompleteReplacements() {
+    const coordinator = this.boxRepository.completeOutboundCoordinator()
+    const before = new Date(Date.now() - 30_000)
+    let after = ''
+    for (;;) {
+      const rows = await this.boxRepository.completeReplacementWork(after, before)
+      if (!rows.length) return
+      for (let index = 0; index < rows.length; index += 10) {
+        await Promise.all(
+          rows
+            .slice(index, index + 10)
+            .map(({ id, organizationId }) =>
+              coordinator
+                .recover(id, organizationId)
+                .catch(() => this.logger.debug(`Complete outbound replacement for ${id} still needs reconciliation`)),
+            ),
+        )
+      }
+      after = rows[rows.length - 1].id
+    }
+  }
+
   async setOutboundNetwork(boxIdOrName: string, policy: OutboundPolicy, organizationId: string): Promise<Box> {
     if (hasDisabledOutboundRules(policy.mode, policy.allow_net)) {
       throw new BadRequestError(DISABLED_OUTBOUND_RULES_ERROR)
@@ -1846,7 +2017,7 @@ export class BoxService {
     )
   }
 
-  private async outboundControl(box: Box, manager: EntityManager): Promise<RunnerOutboundControl> {
+  private async outboundControl(box: Box, manager?: EntityManager): Promise<RunnerOutboundControl> {
     const runner = box.runnerId ? await this.runnerService.findOne(box.runnerId, manager) : null
     if (!runner) throw new ConflictException('Box runner is unavailable')
     return new RunnerOutboundControl(runner, box.id)
@@ -1863,14 +2034,15 @@ export class BoxService {
     snapshot?: Box,
   ): Promise<void> {
     if (snapshot && snapshot.id !== boxId) throw new NotFoundException(`Box with ID ${boxId} not found`)
-    const box =
-      snapshot ??
-      (await this.boxRepository.findOne({
-        where: { id: boxId },
-      }))
-
-    if (!box) {
-      throw new NotFoundException(`Box with ID ${boxId} not found`)
+    const { box, outboundCreate } = await this.boxRepository.findWithCheckpointState(boxId)
+    // A bare state report cannot end an owned complete creation. Recovery
+    // reads the bound receipt from the assigned Runner independently.
+    if (outboundCreate) {
+      const owner = outboundCreate.pending
+      if (newState === BoxState.STARTED && owner?.kind === 'create' && owner.transport === 'v2') {
+        await this.completeCreateJobs.reconcileJob(owner.jobId)
+      }
+      return
     }
 
     // Before any state handling, and deliberately not inside it: this is a fact

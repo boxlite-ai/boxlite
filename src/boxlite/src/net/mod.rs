@@ -40,9 +40,10 @@ pub(crate) use outbound::OutboundRecoveryStatus;
 pub use outbound::OutboundRecoveryStatus;
 pub use outbound::{
     CompleteOutboundObservation, CompleteOutboundPolicy, CompleteOutboundSnapshot,
-    CompleteOutboundStatus, EffectiveOutboundPolicy, OutboundAdmission, OutboundApplicationState,
-    OutboundBootstrap, OutboundCapabilities, OutboundReplaceOutcome, OutboundReplacement,
-    OutboundRevision, OutboundSnapshot, OutboundSnapshotStatus, OutboundStatus,
+    CompleteOutboundStatus, EffectiveOutboundPolicy, HostedOutboundAttempt, HostedOutboundCommand,
+    HostedOutboundReceipt, OutboundAdmission, OutboundApplicationState, OutboundBootstrap,
+    OutboundCapabilities, OutboundReplaceOutcome, OutboundReplacement, OutboundRevision,
+    OutboundSnapshot, OutboundSnapshotStatus, OutboundStatus, PreparedOutboundCreate,
 };
 
 pub use gvproxy::GvproxyBackend;

@@ -26,6 +26,9 @@ func (c *Client) ExportCheckpoint(ctx context.Context, boxId, destDir, kind stri
 		return checkpoint.CaptureResult{}, err
 	}
 	defer operation.Close()
+	if err := operation.CheckNoCompleteCreate(); err != nil {
+		return checkpoint.CaptureResult{}, err
+	}
 	ctx = context.WithoutCancel(ctx)
 	info, err := c.nativeBoxInfo(ctx, boxId)
 	if err != nil {
@@ -65,6 +68,9 @@ func (c *Client) ExportBox(ctx context.Context, boxId, destDir string) (string, 
 		return "", err
 	}
 	defer operation.Close()
+	if err := operation.CheckNoCompleteCreate(); err != nil {
+		return "", err
+	}
 	return c.exportBoxWithOptions(context.WithoutCancel(ctx), boxId, destDir, boxlite.ExportOptions{})
 }
 
@@ -101,6 +107,9 @@ func (c *Client) ImportBox(ctx context.Context, boxId, archivePath string) error
 		return err
 	}
 	defer operation.Close()
+	if err := operation.CheckNoCompleteCreate(); err != nil {
+		return err
+	}
 	ctx = context.WithoutCancel(ctx)
 	present, err := c.boxPresent(ctx, boxId)
 	if err != nil {

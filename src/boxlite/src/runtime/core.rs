@@ -357,7 +357,7 @@ impl BoxliteRuntime {
             .await
     }
 
-    /// Configure a new local Box with complete outbound policy and extended IPv4 admission.
+    /// Configure a new Box with complete outbound rules. Cloud negotiates admission based on the supplied rules.
     pub async fn create_with_outbound_policy(
         &self,
         options: BoxOptions,
@@ -381,6 +381,38 @@ impl BoxliteRuntime {
         options.sanitize_create()?;
         self.backend
             .create_with_outbound_policy(options, name, policy, true)
+            .await
+    }
+
+    /// Prepare a canonical hosted create snapshot on this local Runtime.
+    #[doc(hidden)]
+    pub async fn prepare_hosted_outbound_create(
+        &self,
+        policy: crate::net::CompleteOutboundPolicy,
+        revision: crate::net::OutboundRevision,
+    ) -> BoxliteResult<crate::net::PreparedOutboundCreate> {
+        self.backend
+            .prepare_hosted_outbound_create(policy, revision)
+            .await
+    }
+
+    /// Install an exact prepared snapshot or adopt the named Box with that identity.
+    #[doc(hidden)]
+    pub async fn get_or_create_with_prepared_outbound(
+        &self,
+        options: CreateBoxOptions<impl Into<SecretBindings>>,
+        name: String,
+        prepared: crate::net::PreparedOutboundCreate,
+    ) -> BoxliteResult<(LiteBox, bool)> {
+        if name.is_empty() {
+            return Err(BoxliteError::InvalidArgument(
+                "prepared outbound create requires a Box name".into(),
+            ));
+        }
+        options.sanitize_create()?;
+        let options = options.into_entries().try_into()?;
+        self.backend
+            .get_or_create_with_prepared_outbound(options, name, prepared)
             .await
     }
 

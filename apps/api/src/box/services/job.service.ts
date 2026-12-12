@@ -15,7 +15,7 @@ import {
 import { JobConflictError } from '../errors/job-conflict.error'
 import { BoxConflictError } from '../errors/box-conflict.error'
 import { InjectRepository } from '@nestjs/typeorm'
-import { Repository, LessThan, MoreThan, In, EntityManager } from 'typeorm'
+import { Repository, LessThan, MoreThan, In, Not, EntityManager } from 'typeorm'
 import { Box } from '../entities/box.entity'
 import { Job } from '../entities/job.entity'
 import { JobDto, JobStatus, JobType, ResourceType } from '../dto/job.dto'
@@ -52,6 +52,7 @@ type PendingRunnerStatusUpdate = RunnerStatusUpdate & {
 }
 
 type CreateJobOptions = {
+  id?: string
   direct?: boolean
   boxSnapshot?: Pick<Box, 'id' | 'state' | 'desiredState' | 'pending' | 'runnerId' | 'creationAdmission' | 'updatedAt'>
 }
@@ -103,6 +104,9 @@ export class JobService implements OnModuleDestroy {
     payload?: string | Record<string, any>,
     options: CreateJobOptions = {},
   ): Promise<Job> {
+    if (options.direct && type !== JobType.CREATE_BOX) {
+      throw new ConflictException('Direct dispatch requires an ordinary create job')
+    }
     // Use provided manager if available, otherwise use default repository
     const repo = manager ? manager.getRepository(Job) : this.jobRepository
 
@@ -114,6 +118,7 @@ export class JobService implements OnModuleDestroy {
     try {
       const now = new Date()
       const job = new Job({
+        id: options.id,
         type,
         runnerId,
         resourceType,
@@ -141,7 +146,9 @@ export class JobService implements OnModuleDestroy {
 
       this.logger.debug(`Created job ${job.id} of type ${type} for ${contextInfo} on runner ${runnerId}`)
 
-      if (!manager && !options.direct) await this.notifyRunner(runnerId, job.id)
+      if (!manager && !options.direct && type !== JobType.CREATE_COMPLETE_OUTBOUND_BOX) {
+        await this.notifyRunner(runnerId, job.id)
+      }
 
       return job
     } catch (error) {
@@ -264,7 +271,9 @@ export class JobService implements OnModuleDestroy {
            version=j.version+1
        WHERE j.id=$1
          AND j."runnerId"=$2
+         AND j.type='CREATE_BOX'
          AND j.status='IN_PROGRESS'
+         AND j."directDispatching"=true
        RETURNING j.id`,
       [jobId, runnerId, new Date()],
     )) as [Job[], number]
@@ -287,6 +296,7 @@ export class JobService implements OnModuleDestroy {
            version=j.version+1
        WHERE j.id=$1
          AND j."runnerId"=$2
+         AND j.type='CREATE_BOX'
          AND j.status='IN_PROGRESS'
          AND j."directDispatching"=true`,
       [jobId, runnerId, new Date()],
@@ -434,6 +444,9 @@ export class JobService implements OnModuleDestroy {
       })
       if (!job) {
         throw new NotFoundException(`Job with ID ${jobId} not found`)
+      }
+      if (job.type === JobType.CREATE_COMPLETE_OUTBOUND_BOX) {
+        throw new ConflictException('Complete outbound jobs require a bound receipt')
       }
 
       if (!this.isValidStatusTransition(job.status, status)) {
@@ -721,6 +734,7 @@ export class JobService implements OnModuleDestroy {
            SELECT j.id, j.status
            FROM job AS j
            JOIN input AS v ON j.id=v."jobId" AND j."runnerId"=v."runnerId"
+           WHERE j.type <> ALL($2::text[])
            ORDER BY j.id
            FOR UPDATE
          )
@@ -763,7 +777,7 @@ export class JobService implements OnModuleDestroy {
              OR (p.status='IN_PROGRESS' AND v.status IN ('COMPLETED', 'FAILED'))
            )
          RETURNING j.*, p.status AS "previousStatus"`,
-        [JSON.stringify(input.sort((a, b) => (a.jobId < b.jobId ? -1 : 1)))],
+        [JSON.stringify(input.sort((a, b) => (a.jobId < b.jobId ? -1 : 1))), [JobType.CREATE_COMPLETE_OUTBOUND_BOX]],
       )) as [Array<Job & { previousStatus: JobStatus }>, number]
     } catch (error) {
       // A batch whose statement failed is invisible otherwise: the runner
@@ -872,6 +886,7 @@ export class JobService implements OnModuleDestroy {
       where: {
         runnerId,
         status: JobStatus.PENDING,
+        type: Not(JobType.CREATE_COMPLETE_OUTBOUND_BOX),
       },
       order: {
         createdAt: 'ASC',
@@ -905,6 +920,7 @@ export class JobService implements OnModuleDestroy {
     const [jobs, total] = await this.jobRepository.findAndCount({
       where: {
         runnerId,
+        type: Not(JobType.CREATE_COMPLETE_OUTBOUND_BOX),
         ...(status && { status }),
         ...(afterId && { id: MoreThan(afterId) }),
         ...(recoveryListing && { directDispatching: false }),
@@ -1008,7 +1024,7 @@ export class JobService implements OnModuleDestroy {
       const staleJobs = await this.jobRepository.find({
         where: {
           status: JobStatus.IN_PROGRESS,
-          type: In(Object.values(JobType)),
+          type: Not(JobType.CREATE_COMPLETE_OUTBOUND_BOX),
           updatedAt: LessThan(threshold),
         },
         take: 500,
@@ -1060,6 +1076,7 @@ export class JobService implements OnModuleDestroy {
       where: {
         runnerId,
         status: JobStatus.PENDING,
+        type: Not(JobType.CREATE_COMPLETE_OUTBOUND_BOX),
       },
       order: {
         createdAt: 'ASC',
@@ -1101,6 +1118,7 @@ export class JobService implements OnModuleDestroy {
       {
         id: In(claimableJobs.map((job) => job.id)),
         status: JobStatus.PENDING,
+        type: Not(JobType.CREATE_COMPLETE_OUTBOUND_BOX),
       },
       {
         status: JobStatus.IN_PROGRESS,

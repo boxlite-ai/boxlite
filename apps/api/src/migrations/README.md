@@ -212,7 +212,8 @@ the successful result so a caller does not retry a completed revert.
 Use a direct or session-pooled PostgreSQL connection.
 
 Automatic startup migration is the deployment default. For a release with a pending
-post-deploy migration, configure `RUN_MIGRATIONS=false` before deploying.
+post-deploy migration, set `RUN_MIGRATIONS=false` before deployment. Both `mdeploy`
+and the legacy SST stack pass this setting to the API.
 
 Run the phase commands from the release's `apps` workspace with the target database
 configuration. Apply the post-deploy phase after the old API replicas retire.
