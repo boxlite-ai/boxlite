@@ -104,7 +104,8 @@ This endpoint does not have any parameters.
 | Status code | Description | Response headers |
 |-------------|-------------|------------------|
 |**200** | User details |  -  |
-|**422** | invalid_referral_code. Use a different referral code or continue without one. |  -  |
+|**409** | referral_conflict. Continue without the conflicting referral code. |  -  |
+|**422** | invalid_referral_code, referral_email_required. Use a valid referral code and an eligible email, or continue without a code. |  -  |
 |**503** | referral_unavailable. Retry with the same referral code later. |  -  |
 
 [[Back to top]](#) [[Back to API list]](../README.md#documentation-for-api-endpoints) [[Back to Model list]](../README.md#documentation-for-models) [[Back to README]](../README.md)

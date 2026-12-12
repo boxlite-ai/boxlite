@@ -1069,6 +1069,21 @@ paths:
               schema:
                 $ref: "#/components/schemas/User"
           description: User details
+        "409":
+          content:
+            application/json:
+              examples:
+                referral_conflict:
+                  value:
+                    statusCode: 409
+                    error: Conflict
+                    message: This account was already referred by another organization;
+                      continue without the referral code
+                    code: referral_conflict
+              schema:
+                type: object
+          description: referral_conflict. Continue without the conflicting referral
+            code.
         "422":
           content:
             application/json:
@@ -1079,10 +1094,17 @@ paths:
                     error: Unprocessable Entity
                     message: Invalid referral code
                     code: invalid_referral_code
+                referral_email_required:
+                  value:
+                    statusCode: 422
+                    error: Unprocessable Entity
+                    message: A referral needs an email address on the account; continue
+                      without the referral code
+                    code: referral_email_required
               schema:
                 type: object
-          description: invalid_referral_code. Use a different referral code or continue
-            without one.
+          description: "invalid_referral_code, referral_email_required. Use a valid\
+            \ referral code and an eligible email, or continue without a code."
         "503":
           content:
             application/json:
@@ -1091,8 +1113,7 @@ paths:
                   value:
                     statusCode: 503
                     error: Service Unavailable
-                    message: Referral codes cannot be checked right now; try again
-                      later
+                    message: Referrals cannot be processed right now; try again later
                     code: referral_unavailable
               schema:
                 type: object
