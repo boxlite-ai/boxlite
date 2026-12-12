@@ -290,7 +290,12 @@ jobs:
         with:
           cache: 'false'
 
-      # corepack must be enabled before setup-node's yarn cache probe runs
+      # Node provides corepack, and corepack must be enabled before setup-node's
+      # yarn cache probe runs, so Node is set up twice.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
       - name: Enable corepack (yarn 4)
         run: corepack enable
 
