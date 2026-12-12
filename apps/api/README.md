@@ -1578,6 +1578,14 @@ Saving the selection updates the personal preference without an additional GET.
 A fresh scoped consent response takes precedence once the opt-in write has settled.
 The API checks the saved user and creator grants against each event's original timestamp before delivery.
 
+### Console recordings relay
+
+The Console sends masked session recordings (`$snapshot`) and unhandled errors (`$exception`) through `POST /api/analytics/organizations/<id>/posthog/e/` and `…/s/`. Each request needs the member's JWT. The relay calls `AnalyticsConsentService.dispatch` with the member and organization, so the member and creator grants must both predate the request. An ineligible batch gets 204 and is dropped, so posthog-js does not retry it.
+
+While recording, posthog-js sends all its traffic to the relay, because its request headers carry the bearer token. `POST …/flags/` therefore forwards flag evaluation for any member without a consent check. `GET …/array/<project-key>/config` forwards the hourly remote-config refresh and accepts only the configured `POSTHOG_API_KEY`.
+
+Forwarding streams the body with its `Content-Type` only: no cookies, `Authorization` or client address reach PostHog. The query is rebuilt with `ip=0` plus the known `compression`, `v` and `only_evaluate_survey_feature_flags` values; anything else the client sends is dropped. Bodies over 8 MiB get 413, and an upstream failure or 10-second timeout gets 502. PostHog Cloud app hosts in `POSTHOG_HOST` map to their regional ingestion and asset hosts as posthog-js does; a self-hosted host is used as-is. The relay paths skip the global JSON parsers so the original bytes are forwarded. Without `POSTHOG_API_KEY` the routes return 404.
+
 ### Signup attribution
 
 The Console keeps the first eligible source in the current tab for up to 24 hours. At a signup entry it checks `utm_source`, `ref`, the hostname forwarded by the website, then the browser’s external HTTP(S) referrer. An untagged link from X can produce `x.com` or `t.co`, depending on the hostname the browser supplies.

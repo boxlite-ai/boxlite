@@ -13,6 +13,7 @@ import { BOX_TEMPLATES } from '@/lib/quickstart/box-templates'
 import { getOnboardingInterfaces } from '@/lib/onboarding-code-examples'
 import { validOnboardingInteraction, type AnalyticsPreference } from '../../../../shared/console-analytics'
 import { RoutePath } from '@/enums/RoutePath'
+import { analyticsNoticeVersion } from '../../../../shared/console-analytics'
 
 const http = vi.hoisted(() => ({ get: vi.fn(), put: vi.fn(), post: vi.fn() }))
 vi.mock('@/hooks/useApi', () => ({ useApi: () => ({ axiosInstance: http }) }))
@@ -76,7 +77,7 @@ beforeEach(() => {
   }))
   http.put.mockImplementation(async (_path, choice) => {
     allowed = choice.allowed
-    return { data: { allowed, version: 1, decidedAt: new Date().toISOString() } }
+    return { data: { allowed, version: analyticsNoticeVersion, decidedAt: new Date().toISOString() } }
   })
   http.post.mockResolvedValue({})
   host = document.createElement('div')
@@ -99,7 +100,7 @@ it('starts off, ignores the old browser choice, and sends only subsequent saniti
   expect(getByRole(host, 'switch', { name: 'Product analytics' }).getAttribute('aria-checked')).toBe('false')
   await click('Private project name')
   await click('Product analytics', 'switch')
-  expect(http.put).toHaveBeenCalledWith('/analytics/consent', { allowed: true, version: 1 })
+  expect(http.put).toHaveBeenCalledWith('/analytics/consent', { allowed: true, version: analyticsNoticeVersion })
   expect(http.post).not.toHaveBeenCalled()
   await click('terminal content')
   expect(http.post).not.toHaveBeenCalled()
@@ -120,11 +121,13 @@ it('starts off, ignores the old browser choice, and sends only subsequent saniti
   expect(JSON.stringify(events)).not.toMatch(
     /raw-query|private-box-id|private-referrer|Private project name|terminal content/,
   )
-  await act(async () => grant.resolve({ data: { allowed: true, version: 1, decidedAt: new Date().toISOString() } }))
+  await act(async () =>
+    grant.resolve({ data: { allowed: true, version: analyticsNoticeVersion, decidedAt: new Date().toISOString() } }),
+  )
   await act(pause)
   expect(http.get).toHaveBeenCalledTimes(1)
   await click('Product analytics', 'switch')
-  expect(http.put).toHaveBeenLastCalledWith('/analytics/consent', { allowed: false, version: 1 })
+  expect(http.put).toHaveBeenLastCalledWith('/analytics/consent', { allowed: false, version: analyticsNoticeVersion })
   await click('Private project name')
   expect(http.post).toHaveBeenCalledTimes(4)
 })
@@ -154,7 +157,7 @@ it('keeps reporting off when a fresh denial arrives during a failed withdrawal',
   const withdrawal = Promise.withResolvers<never>()
   http.put.mockReturnValueOnce(withdrawal.promise)
   await click('Product analytics', 'switch')
-  expect(http.put).toHaveBeenLastCalledWith('/analytics/consent', { allowed: false, version: 1 })
+  expect(http.put).toHaveBeenLastCalledWith('/analytics/consent', { allowed: false, version: analyticsNoticeVersion })
   http.get.mockResolvedValueOnce({ data: { allowed: true, enabledFrom: null } })
   await act(async () => {
     await client.invalidateQueries()
@@ -210,7 +213,7 @@ it('collects until withdrawal succeeds and stops across cached organizations on 
   http.put.mockImplementationOnce(async () => {
     await withdrawal.promise
     allowed = false
-    return { data: { allowed, version: 1, decidedAt: new Date().toISOString() } }
+    return { data: { allowed, version: analyticsNoticeVersion, decidedAt: new Date().toISOString() } }
   })
   await click('Product analytics', 'switch')
   await click('Private project name')

@@ -8,6 +8,7 @@ import FirstBoxWelcome from './FirstBoxWelcome'
 import { recordConsoleOnboardingStep } from '@/hooks/useConsoleAnalytics'
 import { ProductAnalyticsProvider } from '../ProductAnalyticsPreferences'
 import { ConsoleTrackerFixture } from '../tests/ConsoleTrackerFixture'
+import { analyticsNoticeVersion } from '../../../../shared/console-analytics'
 vi.mock('@/hooks/useConsoleAnalytics', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/hooks/useConsoleAnalytics')>()
   return { ...actual, recordConsoleOnboardingStep: vi.fn(actual.recordConsoleOnboardingStep) }
@@ -164,7 +165,10 @@ it('keeps a failed Welcome analytics save silent without blocking Continue', asy
   expect(restoredAnalytics.checked).toBe(true)
   expect(restoredAnalytics.disabled).toBe(true)
   expect(host.querySelector('[data-analytics-preferences] [role="alert"]')).toBeNull()
-  expect(api.saveConsent).toHaveBeenCalledExactlyOnceWith('/analytics/consent', { allowed: true, version: 1 })
+  expect(api.saveConsent).toHaveBeenCalledExactlyOnceWith('/analytics/consent', {
+    allowed: true,
+    version: analyticsNoticeVersion,
+  })
   await click('Continue')
   expect(api.post.mock.calls.filter(([, event]) => event.action === 'org_name_submit_click')).toHaveLength(2)
   expect(host.textContent).toContain('What are you building?')
