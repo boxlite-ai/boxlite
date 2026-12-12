@@ -60,12 +60,22 @@ export interface BusinessEventJobTiming {
   completedAt?: Date | null
 }
 
+export interface BusinessEventBoxSpec {
+  cpus?: number
+  memoryMib?: number
+  diskGb?: number
+}
+
 export interface BusinessEventBase {
   name: BusinessEventName
   eventId?: string
   occurredAt?: Date
   job?: Readonly<BusinessEventJobTiming>
   operation?: Readonly<BusinessEventOperation>
+  // Caller-requested box dimensions (cloud.box.create), read from the raw
+  // request before validation; omitted fields stay absent, so a refused
+  // request still shows the size the caller asked for.
+  boxSpec?: Readonly<BusinessEventBoxSpec>
   feature?: Readonly<BusinessEventFeature>
   // User/box/volume id, or a fresh non-secret UUID for an API-key creation attempt.
   correlationId: string
@@ -216,6 +226,12 @@ function toLogAttributes(event: BusinessEvent): Record<string, string> {
     attributes['feature.evidence'] = event.feature.evidence
     attributes['feature.source'] = event.feature.source
     if (event.feature.ciJobCreatedAt) attributes['ci.job_created_at'] = event.feature.ciJobCreatedAt.toISOString()
+  }
+
+  if (event.boxSpec) {
+    if (typeof event.boxSpec.cpus === 'number') attributes['box.cpus'] = String(event.boxSpec.cpus)
+    if (typeof event.boxSpec.memoryMib === 'number') attributes['box.memory_mib'] = String(event.boxSpec.memoryMib)
+    if (typeof event.boxSpec.diskGb === 'number') attributes['box.disk_size_gb'] = String(event.boxSpec.diskGb)
   }
 
   if (event.job) {

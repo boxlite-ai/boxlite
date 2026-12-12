@@ -6,7 +6,12 @@
 import { HttpException } from '@nestjs/common'
 import { v4 } from 'uuid'
 import { Context } from '../../common/context/context'
-import { BusinessEventName, BusinessEventOperation, recordBusinessEvent } from '../../common/utils/business-event.util'
+import {
+  BusinessEventBoxSpec,
+  BusinessEventName,
+  BusinessEventOperation,
+  recordBusinessEvent,
+} from '../../common/utils/business-event.util'
 import { BoxReadinessError } from '../errors/box-readiness.error'
 
 type Completion = { boxId?: string } & (
@@ -22,6 +27,7 @@ export function beginBoxOperation(options: {
   ctx: Context
   scope: BusinessEventOperation['scope']
   boxId?: string
+  boxSpec?: Readonly<BusinessEventBoxSpec>
   timing?: { requestedAt: Date; monotonicStart: number }
 }): (completion: Completion) => void {
   const operation = {
@@ -36,6 +42,7 @@ export function beginBoxOperation(options: {
     correlationId: operation.id,
     organizationId: options.organizationId,
     ctx: options.ctx,
+    boxSpec: options.boxSpec,
   }
   recordBusinessEvent({ ...event, operation, occurredAt: operation.requestedAt, outcome: 'requested' })
   let finished = false
