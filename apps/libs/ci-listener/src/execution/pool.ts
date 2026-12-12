@@ -249,16 +249,25 @@ export class WorkerPool {
     const backend = await this.backend(scope.scope, lease)
     const rows: AllocationRow[] = []
     let after = ''
-    while (scope.active) {
-      const page = await this.journal.workers(lease, this.scopeKey, after)
-      rows.push(...page.rows)
-      if (!page.after) break
-      after = page.after
+    // A release can finish between the last page and the membership check.
+    // Rebuild once before making any admissions or publishing charges.
+    let membership = scope
+    for (let attempt = 0; ; attempt++) {
+      while (membership.active) {
+        const page = await this.journal.workers(lease, this.scopeKey, after)
+        rows.push(...page.rows)
+        if (!page.after) break
+        after = page.after
+      }
+      const snapshot = await this.journal.scope(lease, this.scopeKey)
+      if (membership.activity.version === snapshot.activity.version && rows.length === snapshot.active) break
+      if (attempt) throw new StateConflict()
+      signal.throwIfAborted()
+      membership = snapshot
+      rows.length = 0
+      after = ''
     }
-    // A membership change invalidates the count used to admit the next worker.
-    let activity = scope.activity
-    const snapshot = await this.journal.scope(lease, this.scopeKey)
-    if (activity.version !== snapshot.activity.version || rows.length !== snapshot.active) throw new StateConflict()
+    let activity = membership.activity
     let rejectedReservation = false
     for (const row of rows) {
       const rejection = backend.creationRejection?.()

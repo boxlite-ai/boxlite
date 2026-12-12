@@ -28,6 +28,7 @@ export interface ListenerBackend extends PoolBackend {
 export type ListenerEvent =
   | WorkerEvent
   | ScaleSetEvent
+  | { event: 'ci-listener-inbox'; level: 'info'; queued: number; elapsedMs: number }
   | {
       event: 'ci-job-notification'
       level: 'info'
@@ -353,8 +354,10 @@ export class Listener {
     session.recoveryAfter = recovery.after
     signal.throwIfAborted()
     this.options.host.recovery?.step(lease, signal)
-    session.setWork.inboxRead++
-    const records = await this.options.state.recover(lease, 100000, ['notice/', 'wake/'])
+    const first = session.setWork.inboxRead === 0
+    const started = first ? Date.now() : 0
+    if (!first) session.setWork.inboxRead++
+    const records = await this.options.state.recover(lease, 100000, first ? ['wake/'] : ['notice/', 'wake/'])
     const wakes = records.filter((row) => row.key.startsWith('wake/'))
     for (const row of wakes) this.validateWake(row)
     const inventory = wakes.filter((row) => {
@@ -470,7 +473,21 @@ export class Listener {
       }
     }
     session.savedSets ??= await ScaleSetController.recover(this.options.state, lease)
-    const jobs = records.filter((row) => row.key.startsWith('notice/')).map(pendingJob)
+    // Startup discovery can overlap a queued webhook delivered to another replica.
+    // Take the first job snapshot as late as possible, before opening recovered sessions.
+    let queued = records.filter((row) => row.key.startsWith('notice/'))
+    if (first) {
+      session.setWork.inboxRead++
+      queued = await this.options.state.recover(lease, 100000, ['notice/'])
+      if (wakes.length + queued.length > 100000) throw new StateCorrupt()
+      this.observe({
+        event: 'ci-listener-inbox',
+        level: 'info',
+        queued: queued.length,
+        elapsedMs: Date.now() - started,
+      })
+    }
+    const jobs = queued.map(pendingJob)
     const scopes = new Map(recovery.rows.map((row) => [row.record.key, row.scope]))
     const recovering = new Set(scopes.keys())
     for (const key of [...session.savedSets.keys(), ...session.runtimes.keys()]) {

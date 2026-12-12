@@ -68,6 +68,7 @@ interface Call {
   headers?: Record<string, string>
   poll?: boolean
   acquisition?: boolean
+  opening?: boolean
   signal?: AbortSignal
 }
 function pollMessage(raw: unknown): SetMessage {
@@ -114,6 +115,7 @@ function pollMessage(raw: unknown): SetMessage {
     throw new PollMessageError('statistics', object(raw.statistics) ? raw.statistics.totalAssignedJobs : raw.statistics)
   return {
     id: raw.messageId,
+    hasEvents: events.length > 0,
     assigned: raw.statistics == null ? undefined : assigned(raw.statistics),
     available,
     worked,
@@ -149,9 +151,14 @@ async function request(url: URL, authorization: string, call: Call = {}): Promis
       if (call.poll && status !== 202)
         throw new ScaleSetPollError('http', response, undefined, await githubErrorMessage(response))
       const retryAt = !response.ok ? await githubErrorRetryAt(response) : undefined
+      const after = call.opening && status === 409 ? response.headers.get('retry-after') : null
       await response.body?.cancel()
       if (status === 204 && method === 'DELETE') return undefined
       if (status === 202 && call.poll) return null
+      if (after) {
+        const deadline = /^\d{1,10}$/.test(after) ? Date.now() + Number(after) * 1000 : Date.parse(after)
+        if (deadline > Date.now()) throw new GitHubRequestError(status, false, deadline)
+      }
       throw new GitHubRequestError(status, method !== 'GET' && status >= 500, retryAt, retryAt !== undefined)
     }
     if (method === 'DELETE') {
@@ -252,6 +259,7 @@ function setIdentity(
 }
 export interface SetMessage {
   id: number
+  hasEvents: boolean
   assigned?: number
   worked: RunnerIdentity[]
   settledRequests: RequestId[]
@@ -402,6 +410,7 @@ export class ActionsScaleSets {
     if (!positive(id) || !owner || owner.length > 128) return invalid()
     const initial = await this.service(sets + '/' + id + '/sessions', {
       method: 'POST',
+      opening: true,
       body: JSON.stringify({ ownerName: owner }),
       signal,
     })
@@ -533,6 +542,21 @@ export class ScaleSetSession {
     }, signal)
   }
   async close(signal?: AbortSignal) {
-    await this.client.service(this.path(), { method: 'DELETE', signal })
+    // A lost reply must never redirect the retry to a successor's session.
+    const path = this.path()
+    const timeout = AbortSignal.timeout(15_000)
+    const close = { method: 'DELETE' as const, signal: signal ? AbortSignal.any([signal, timeout]) : timeout }
+    try {
+      await this.client.service(path, close)
+    } catch (error) {
+      if (
+        close.signal.aborted ||
+        !(error instanceof GitHubRequestError) ||
+        error.status !== undefined ||
+        !error.uncertain
+      )
+        throw error
+      await this.client.service(path, close)
+    }
   }
 }
