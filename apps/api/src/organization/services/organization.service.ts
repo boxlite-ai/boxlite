@@ -58,7 +58,11 @@ import {
   OrganizationAccessCache,
 } from './organization-access-cache.service'
 import { ApiKey } from '../../api-key/api-key.entity'
-import { apiKeyOrganizationBlockedCacheKey, apiKeyValidationCacheKey, apiKeyValidationCacheKeyLegacy } from '../../common/utils/api-key'
+import {
+  apiKeyOrganizationBlockedCacheKey,
+  apiKeyValidationCacheKey,
+  apiKeyValidationCacheKeyLegacy,
+} from '../../common/utils/api-key'
 import { TtlLruCache } from '../../common/utils/ttl-lru-cache.util'
 import { Singleflight } from '../../common/utils/singleflight.util'
 

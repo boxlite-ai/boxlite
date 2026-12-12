@@ -395,12 +395,10 @@ describe('BoxliteBoxController creation limit', () => {
       errorReason: 'image pull failed',
     })
 
-    const failure = await controller
-      .createBox(authContext as never, {} as never, Context.user())
-      .then(
-        () => undefined,
-        (error) => error,
-      )
+    const failure = await controller.createBox(authContext as never, {} as never, Context.user()).then(
+      () => undefined,
+      (error) => error,
+    )
     expect(failure).toBeInstanceOf(BoxReadinessError)
     expect((failure as { getResponse(): Record<string, unknown> }).getResponse()).toMatchObject({
       code: 'BOX_STATE_TRANSITION_FAILED',

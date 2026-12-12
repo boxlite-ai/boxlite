@@ -59,7 +59,11 @@ describe('AddBoxCreationAdmission1796083200000', () => {
     const runner = {
       query: jest.fn(async (sql: string) => {
         statements.push(sql)
-        return sql.includes('pg_attribute') ? [{ present: 1 }] : sql.includes('SELECT count(*)') ? [{ stranded: 0 }] : undefined
+        return sql.includes('pg_attribute')
+          ? [{ present: 1 }]
+          : sql.includes('SELECT count(*)')
+            ? [{ stranded: 0 }]
+            : undefined
       }),
       startTransaction: jest.fn(async () => undefined),
       commitTransaction: jest.fn(async () => undefined),
@@ -111,7 +115,11 @@ describe('AddBoxCreationAdmission1796083200000', () => {
     const runner = {
       query: jest.fn(async (sql: string) => {
         statements.push(sql)
-        return sql.includes('pg_attribute') ? [{ present: 1 }] : sql.includes('SELECT count(*)') ? [{ stranded: 3 }] : undefined
+        return sql.includes('pg_attribute')
+          ? [{ present: 1 }]
+          : sql.includes('SELECT count(*)')
+            ? [{ stranded: 3 }]
+            : undefined
       }),
     }
 

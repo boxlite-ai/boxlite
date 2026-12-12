@@ -3,7 +3,15 @@
 import { PromptBlock } from './spec'
 
 /** Capability setup uses a user request, with the same layout across app tabs. */
-export function AgentEmptyState({ title, description, prompt }: { title: string; description: string; prompt: string }) {
+export function AgentEmptyState({
+  title,
+  description,
+  prompt,
+}: {
+  title: string
+  description: string
+  prompt: string
+}) {
   return (
     <div className="flex flex-col items-center justify-center gap-6 px-6 py-12 text-center font-sans">
       <div className="space-y-2">

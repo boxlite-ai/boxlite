@@ -401,7 +401,11 @@ describe('VolumeService filestore volumes', () => {
       ],
     )
 
-    const volume = await service.create(organization, { name: 'nfs-data', storageBackend: 'performance' }, Context.user())
+    const volume = await service.create(
+      organization,
+      { name: 'nfs-data', storageBackend: 'performance' },
+      Context.user(),
+    )
 
     const [selected, source] = filestoreInstanceResolver.resolve.mock.calls[0]
     expect(volume.instance).toBe(selected)
@@ -412,16 +416,19 @@ describe('VolumeService filestore volumes', () => {
   it('rejects Filestore placement when no instances are configured', async () => {
     const { service, volumeRepository } = createService(null, [], [])
 
-    await expect(service.create(organization, { storageBackend: 'performance' }, Context.user())).rejects.toBeInstanceOf(
-      ServiceUnavailableException,
-    )
+    await expect(
+      service.create(organization, { storageBackend: 'performance' }, Context.user()),
+    ).rejects.toBeInstanceOf(ServiceUnavailableException)
     expect(volumeRepository.save).not.toHaveBeenCalled()
   })
 
   it('rejects Filestore creation on an unsupported deployment without persisting a row', async () => {
-    const { service, volumeRepository, filestoreInstanceResolver } = createService(null, [], [
-      { instance: 'ml-scratch', projectId: 'boxlite-dev', zone: 'asia-southeast1-b' },
-    ], false)
+    const { service, volumeRepository, filestoreInstanceResolver } = createService(
+      null,
+      [],
+      [{ instance: 'ml-scratch', projectId: 'boxlite-dev', zone: 'asia-southeast1-b' }],
+      false,
+    )
 
     await expect(
       service.create(organization, { name: 'nfs-data', storageBackend: 'performance' }, Context.user()),

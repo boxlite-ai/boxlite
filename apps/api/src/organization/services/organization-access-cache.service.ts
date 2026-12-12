@@ -137,10 +137,7 @@ export async function invalidateOrganizationAccessCache(redis: Redis, organizati
   // keeps a defect in the repair itself from surfacing as an unhandled
   // rejection.
   void repairInvalidation(redis, cacheKey).catch((error) =>
-    logger.error(
-      `Unexpected failure repairing the organization access cache invalidation for ${cacheKey}:`,
-      error,
-    ),
+    logger.error(`Unexpected failure repairing the organization access cache invalidation for ${cacheKey}:`, error),
   )
 }
 

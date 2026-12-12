@@ -79,9 +79,7 @@ export function AppCards({
           <AppHostingIllustration className="max-h-52 max-w-md" />
           <div className="space-y-3">
             <h2 className="font-display text-section font-semibold">Create your first app</h2>
-            <p className="text-body leading-relaxed text-muted-foreground">
-              Build and deploy your app with a prompt.
-            </p>
+            <p className="text-body leading-relaxed text-muted-foreground">Build and deploy your app with a prompt.</p>
           </div>
           <div className="flex flex-wrap items-center justify-center gap-x-5 gap-y-3 py-2">
             <p className="text-meta text-muted-foreground">Works well with your coding agent</p>
@@ -120,7 +118,9 @@ export function AppCards({
                   <div className="min-w-0 space-y-1">
                     <div className="truncate font-mono text-meta text-muted-foreground" title={app.url ?? undefined}>
                       {app.status === 'draft' || !app.url ? (
-                        <span className="font-sans">{app.status === 'draft' ? 'Not published' : 'URL unavailable'}</span>
+                        <span className="font-sans">
+                          {app.status === 'draft' ? 'Not published' : 'URL unavailable'}
+                        </span>
                       ) : (
                         app.url.replace(/^https?:\/\//, '').replace(/\/$/, '')
                       )}
