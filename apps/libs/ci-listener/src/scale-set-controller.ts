@@ -169,7 +169,8 @@ export class ScaleSetController {
   private readonly lanes = new Map<string, Lane>()
   private readonly confirmed = new Map<string, ScaleTarget>()
   private demand = new Set<string>()
-  private observedNotices?: Set<string>
+  private readonly availableJobs = new Set<string>()
+  private observedNotices = new Set<string>()
   private readonly inboxChecks = new Map<string, { after: number; finish(idle: boolean): void }>()
   private readonly idleRetries = new Set<string>()
   private readonly recovering = new Set<string>()
@@ -249,7 +250,7 @@ export class ScaleSetController {
     for (const { row, label } of notices) {
       keys.add(row.key)
       this.demand.add(label)
-      if (this.observedNotices && !this.observedNotices.has(row.key)) {
+      if (!this.observedNotices.has(row.key)) {
         this.lanes.get(label)?.idlePoll?.abort()
         if (this.idleRetries.delete(label)) {
           clearTimeout(this.cooling.get(label))
@@ -262,7 +263,10 @@ export class ScaleSetController {
     this.observedNotices = keys
     for (const label of this.demand) if (!previous.has(label)) this.queue(label)
     for (const label of this.waiting.keys())
-      if (!this.demand.has(label) && !this.recovering.has(label)) this.waiting.delete(label)
+      if (!this.needsSession(label) && !this.recovering.has(label)) this.waiting.delete(label)
+  }
+  private needsSession(label: string) {
+    return this.demand.has(label) || this.availableJobs.has(label)
   }
   restoreLabel(label: string): void {
     this.recovering.add(label)
@@ -307,7 +311,7 @@ export class ScaleSetController {
         if (parked) {
           this.confirmed.delete(label)
           // A notice can arrive while the old HTTP session is closing.
-          if (!this.signal.aborted && this.demand.has(label)) this.waiting.set(label, 0)
+          if (!this.signal.aborted && this.needsSession(label)) this.waiting.set(label, 0)
         }
         this.openNext()
       })
@@ -323,7 +327,7 @@ export class ScaleSetController {
           this.cooling.delete(label)
           this.idleRetries.delete(label)
           // A canceled job can disappear during backoff. Its provider cooldown still applies to a later wake.
-          if (this.recovering.has(label) || this.demand.has(label)) this.queue(label, failures)
+          if (this.recovering.has(label) || this.needsSession(label)) this.queue(label, failures)
         }, wait),
       )
     }
@@ -445,7 +449,15 @@ export class ScaleSetController {
       ])
     return row
   }
-  private async start(key: string, labels: string[], signal: AbortSignal, log: ScaleSetDiagnostics) {
+  private async inspect(label: string, set: SetIdentity, labels: string[], signal: AbortSignal) {
+    const inspection = await this.host.service.inspectRetirement(set, labels, signal)
+    // An empty poll only means no message arrived. Keep the label eligible across a session handoff.
+    if (inspection.available === 0) this.availableJobs.delete(label)
+    else if (inspection.available) this.availableJobs.add(label)
+    return inspection
+  }
+  private async start(label: string, labels: string[], signal: AbortSignal, log: ScaleSetDiagnostics) {
+    const key = this.prefix + label
     await log.during('authority', () => this.host.authority(signal))
     let row = await this.registration(key)
     let previous = readRecord(row)
@@ -459,11 +471,10 @@ export class ScaleSetController {
     let set
     let retryRetirement = false
     try {
-      if (previous.retiring && previous.set) {
+      if (previous.set && (previous.retiring || this.availableJobs.has(label))) {
         const original = { name: previous.name, id: previous.set, group }
-        retryRetirement = (
-          await log.during('resolve', () => this.host.service.inspectRetirement(original, labels, signal))
-        ).drained
+        const inspection = await log.during('resolve', () => this.inspect(label, original, labels, signal))
+        retryRetirement = previous.retiring && inspection.drained
         set = original
       } else
         set = await log.during('resolve', () =>
@@ -471,6 +482,7 @@ export class ScaleSetController {
         )
     } catch (error) {
       if (error instanceof ScaleSetRemoved && previous.set && (await this.drainRemoved(previous.set))) {
+        this.availableJobs.delete(label)
         await this.state.commit(this.lease, [
           {
             key,
@@ -520,7 +532,7 @@ export class ScaleSetController {
     const activity = (await this.journal.scope(this.lease, scopeKey(this.scope))).activity
     if ((await this.workerLabels()).has(set.id)) return { action: 'resume' }
     if (this.waiting.size) return { action: 'yield' }
-    if (!registration.retiring && this.demand.has(lane.label)) return { action: 'resume' }
+    if (this.demand.has(lane.label)) return { action: 'resume' }
     if (registration.retiring) return { row, activity }
     signal.throwIfAborted()
     return (await this.recordRetirement(row, activity, set.id, true)) ?? { action: 'resume' }
@@ -562,9 +574,9 @@ export class ScaleSetController {
     // The decisive provider read follows the inbox wait, which can span several cycles.
     const idle = !('action' in prepared) && (registration.retiring || (await this.nextInboxIsIdle(lane.label, signal)))
     const inspection = await this.work.run(signal, () =>
-      log.during('statistics', () => this.host.service.inspectRetirement(set, labels, signal)),
+      log.during('statistics', () => this.inspect(lane.label, set, labels, signal)),
     )
-    const hasJobs = !!(inspection.assigned || inspection.available)
+    const hasJobs = !!inspection.assigned || this.availableJobs.has(lane.label)
     const result: RetirementResult = { action: 'resume', assigned: inspection.assigned }
     if ('action' in prepared) return hasJobs ? result : prepared
     if (!hasJobs && idle && inspection.incomplete && !this.demand.has(lane.label)) result.action = 'backoff'
@@ -597,8 +609,7 @@ export class ScaleSetController {
     return result
   }
   private async listen(lane: Lane, labels: string[], failures: number, log: ScaleSetDiagnostics) {
-    const signal = this.signal,
-      key = this.prefix + lane.label
+    const signal = this.signal
     if (signal.aborted) return false
     let session: ScaleSetSession | undefined
     let retryAt = 0
@@ -606,7 +617,7 @@ export class ScaleSetController {
     try {
       // A fresh notice may arrive while takeover is still opening the old session.
       lane.idlePoll = new AbortController()
-      const start = await this.work.run(signal, () => this.start(key, labels, signal, log))
+      const start = await this.work.run(signal, () => this.start(lane.label, labels, signal, log))
       if (!start) {
         this.recovering.delete(lane.label)
         return true
@@ -614,8 +625,9 @@ export class ScaleSetController {
       session = start.session
       log.emit({ event: 'ci-scale-set-session-opened', assigned: session.initial, acquired: session.initialAcquired })
       let row = start.row
+      const key = row.key
       const previous = readRecord(row)
-      let drain = start.retryRetirement && !session.initial && !session.initialAcquired
+      let drain = start.retryRetirement && !this.demand.has(lane.label) && !session.initial && !session.initialAcquired
       if (!drain) lane.idlePoll = undefined
       const cancelRetirement = async () => {
         const record = readRecord(row)

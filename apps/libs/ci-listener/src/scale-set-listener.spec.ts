@@ -315,6 +315,8 @@ const scenarios = [
   'preserves an idle set when a scanned notice commits before retirement',
   'retires an idle set when an unrelated label notice commits before retirement',
   'wakes a recovered zero-capacity poll on an idle set',
+  'preserves an idle set with a notice in the first takeover snapshot',
+  'preserves an idle set with a notice in the first takeover snapshot during peer recovery',
   'keeps the original name after a delayed deletion of an idle set',
   'retires an idle set once for two concurrent wakes',
   'retires an idle set and reconciles a lost reply on takeover',
@@ -325,6 +327,8 @@ const scenarios = [
   'preserves an idle set when the drain returns a job offer',
   'parks an idle set with incomplete service statistics until its retry',
   'resumes an idle set with an available job despite incomplete statistics',
+  'requeues an idle set with an available job when a label waits',
+  'stops requeueing an idle set with an available job after a zero count when a label waits',
   'retires an idle set alongside another drained label in the same scope',
   'yields an idle set after its zero-capacity response when a label waits',
   'admits an unrelated repository notice during an idle set inbox check',
@@ -1066,7 +1070,9 @@ for (const storage of ['sqlite', 'postgres'])
             const parked = scenario.includes('parked until')
             const delayedDelete = scenario.includes('after a delayed deletion')
             const wakeRecovered = scenario.includes('recovered zero-capacity')
-            const redrain = scenario.includes('draining the original') || wakeRecovered
+            const knownOnTakeover = scenario.includes('first takeover snapshot')
+            const redrain = scenario.includes('draining the original') || wakeRecovered || knownOnTakeover
+            const peer = new ActionsFixture('peer-')
             const reserveDuringRead = scenario.includes('reserved during its last read')
             if (lost) fixture.labels = ['boxlite-1vcpu-1gbmem-10gbdisk']
             const job = (id: number, status: 'queued' | 'completed' = 'queued') => signedJob(id, status, fixture.labels)
@@ -1129,9 +1135,11 @@ for (const storage of ['sqlite', 'postgres'])
                 await reply
               }
               if (scenario.includes('when a label waits')) {
+                if (String(input) === peer.queue) return peer.fetch(input, options)
                 if (path.endsWith('/sessions') && options.method === 'POST' && path !== oldPath + '/sessions') {
                   const response = await fixture.fetch(input, options)
-                  return Response.json({ ...(await response.json()), messageQueueUrl: fixture.queue + '/peer' })
+                  const queue = path.endsWith('/10/sessions') ? peer.queue : fixture.queue + '/peer'
+                  return Response.json({ ...(await response.json()), messageQueueUrl: queue })
                 }
                 if (path === '/messages/peer') {
                   const signal = options.signal
@@ -1183,7 +1191,8 @@ for (const storage of ['sqlite', 'postgres'])
                 fixture.pollCapacities.includes(0)
               ) {
                 const body = await result.json()
-                body.statistics.totalAvailableJobs = 1
+                const reopened = fixture.requests.some((r) => r.startsWith('DELETE ' + oldPath + '/sessions/'))
+                body.statistics.totalAvailableJobs = reopened && scenario.includes('after a zero count') ? 0 : 1
                 delete body.statistics.totalIdleRunners
                 return Response.json(body)
               }
@@ -1500,6 +1509,30 @@ for (const storage of ['sqlite', 'postgres'])
                   const closed = () => fixture.requests.some((r) => r.startsWith('DELETE ' + oldPath + '/sessions/'))
                   fixture.idle()
                   await until(() => closed() || fixture.pollCapacities.length > 2)
+                  if (scenario.includes('with an available job')) {
+                    expect(fixture.pollCapacities).toEqual([2, 0, 2])
+                    fixture.idle()
+                    await until(() => fixture.sessions.length === 65 && peer.pollCapacities.length === 1)
+                    expect(closed()).toBe(true)
+                    // Let a different label yield. No webhook wakes the original set.
+                    peer.idle()
+                    await until(() => fixture.pollCapacities.length > 3 || peer.pollCapacities.length > 1)
+                    expect(fixture.pollCapacities).toEqual([2, 0, 2, 2])
+                    if (scenario.includes('after a zero count')) {
+                      fixture.idle()
+                      await until(() => peer.pollCapacities.length === 2)
+                      peer.idle()
+                      await until(() => fixture.pollCapacities.length > 4 || peer.pollCapacities.length > 2)
+                      expect(fixture.pollCapacities).toHaveLength(4)
+                      expect(peer.pollCapacities).toHaveLength(3)
+                      return
+                    }
+                    fixture.publish(1, 0, [905])
+                    await until(() => fixture.acknowledged.includes(1))
+                    expect(fixture.acquired).toEqual([[905]])
+                    expect(deleting).toBe(false)
+                    return
+                  }
                   expect({ closed: closed(), capacities: fixture.pollCapacities }).toEqual({
                     closed: true,
                     capacities: [2, 0],
@@ -1593,9 +1626,54 @@ for (const storage of ['sqlite', 'postgres'])
                 await until(async () => (await registration())?.set === null)
                 expect(fixture.registrations).toHaveLength(1)
               }
-              if (wakeRecovered) {
-                // The successor already knows about a job on this label before its zero-capacity poll.
+              if (knownOnTakeover) {
+                const recoveringPeer = scenario.includes('during peer recovery')
+                if (recoveringPeer) {
+                  if (!policyOwner) throw Error('Expected the retiring owner')
+                  const [scopeRow] = await state.scan(policyOwner, { prefix: 'scope/' })
+                  fixture.backgroundLabel = 'boxlite-1vcpu-1gbmem-10gbdisk'
+                  const slot = await journal.reserve(
+                    policyOwner,
+                    scopeRow.key,
+                    null,
+                    { limits: [{ maximum: 2, domain: 'organization' }], checks: [] },
+                    { labels: [fixture.backgroundLabel], scaleSet: 8 },
+                  )
+                  expect(slot?.value.supply?.scaleSet).toBe(8)
+                }
                 expect(await receive(job(904))).toBe('stored')
+                release()
+                await stop()
+                const workers = journal.workers
+                const reads = jest.spyOn(ExecutionJournal.prototype, 'workers')
+                let resumeRecovery: (() => void) | undefined
+                if (recoveringPeer)
+                  reads.mockImplementationOnce(async function (this: ExecutionJournal, ...args) {
+                    await new Promise<void>((resolve) => {
+                      resumeRecovery = resolve
+                    })
+                    return workers.apply(this, args)
+                  })
+                try {
+                  stop = start(false)
+                  await until(() => fixture.pollCapacities.length >= 3 && (!recoveringPeer || !!resumeRecovery))
+                  if (fixture.pollCapacities.at(-1) === 0) fixture.idle()
+                  const capacity = recoveringPeer ? 1 : 2
+                  const removed = () => fixture.requests.includes('DELETE ' + oldPath)
+                  await until(() => removed() || fixture.pollCapacities.at(-1) === capacity)
+                  expect(fixture.requests).not.toContain('DELETE ' + oldPath)
+                  expect(fixture.pollCapacities).toEqual([2, 0, capacity])
+                  expect(await registration()).toMatchObject({ set: 9, retiring: false })
+                  fixture.publish(1, 0, [904])
+                  await until(() => fixture.acknowledged.includes(1))
+                  expect(fixture.acquired).toEqual([[904]])
+                } finally {
+                  resumeRecovery?.()
+                  reads.mockRestore()
+                }
+                return
+              }
+              if (wakeRecovered) {
                 release()
                 await stop()
                 stop = start(false)
@@ -1619,8 +1697,11 @@ for (const storage of ['sqlite', 'postgres'])
                 return
               }
               const notices = ['notice/1/902', 'notice/1/903']
-              expect(await Promise.all([receive(job(902)), receive(job(903))])).toEqual(['stored', 'stored'])
-              expect((await state.read(notices)).map((row) => row.key).sort()).toEqual(notices)
+              const queuePair = async () => {
+                expect(await Promise.all([receive(job(902)), receive(job(903))])).toEqual(['stored', 'stored'])
+                expect((await state.read(notices)).map((row) => row.key).sort()).toEqual(notices)
+              }
+              if (!redrain) await queuePair()
               let previousErrors = errors.length
               if (delayedDelete || lost || uncertain || unknown || late || redrain) {
                 firstOwner = stop
@@ -1660,6 +1741,8 @@ for (const storage of ['sqlite', 'postgres'])
                 expect(fixture.pollCapacities.at(-1)).toBe(0)
                 expect(fixture.registrations).toHaveLength(1)
                 fixture.idle()
+                await until(async () => (await registration()).set === null)
+                await queuePair()
                 await until(() => fixture.sessions.length === 3)
               }
               if (uncertain) {

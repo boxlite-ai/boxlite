@@ -420,6 +420,9 @@ A signed job lifecycle event or an authorized job-status check clears its matchi
 
 Each scope admits up to 64 concurrent sessions in waiting order. A session yielding to another label or closing during shutdown keeps its registration. When a label has no queued notices, assignments, acquisitions or surviving workers, an empty poll starts retirement.
 
+If GitHub reports an available job, an empty poll can still yield the slot to a waiting label.
+The original label rejoins the queue even without a webhook. When it reopens, the listener checks the original registration again and clears this demand on an explicit zero count.
+
 ```text
 Listener                         GitHub Actions
    │── poll with capacity 0 ────────▶│
@@ -443,7 +446,9 @@ The listener records its intent and checks the next owner-wide inbox snapshot st
 
 Both retirement writes check the shared worker activity version and update only the retiring registration. Two idle labels in the same scope can retire together. If worker activity changes, the listener rechecks the original set for workers before retrying the write once.
 
-A matching notice observed before the listener sends DELETE keeps the registration active. After confirming worker activity and obtaining the credential for DELETE, the listener checks for a new notice again. A successor resumes the original registration if its predecessor stopped before confirming the inbox.
+A matching notice observed before the listener sends DELETE keeps the registration active. After confirming worker activity and obtaining the credential for DELETE, the listener checks for a new notice again.
+
+On takeover, a matching job in the first inbox snapshot resumes normal polling on the original registration if it still exists. A successor also resumes the original registration if its predecessor stopped before confirming the inbox.
 
 If GitHub reports available jobs, the listener resumes ordinary capacity polling to acquire them, even when a runner counter is missing. An idle listener can yield its slot to another waiting label after an empty zero-capacity response.
 
