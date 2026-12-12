@@ -42,6 +42,7 @@ export class BoxliteConfigController {
         private_tunnels_enabled: true,
         exec_user_enabled: true,
         sync_exec_enabled: true,
+        complete_outbound_policy_enabled: true,
         idempotency_key_lifetime: REPLAY_LIFETIME,
         idempotency_operations: this.replayPolicy?.operations() ?? [],
         volume_read_only_enabled: this.config?.get('volume.readOnlyEnabled') === true,

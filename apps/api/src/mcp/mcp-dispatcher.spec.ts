@@ -115,7 +115,7 @@ function setup() {
     matchAttachPath: () => null,
   } as never)
   dispatchers.push(dispatcher)
-  return { dispatcher, delegation, seen }
+  return { app, dispatcher, delegation, seen }
 }
 
 const dispatchers: McpDispatcher[] = []
@@ -145,6 +145,50 @@ async function expectCutOff(pending: Promise<unknown>, message: RegExp) {
 
 describe('McpDispatcher', () => {
   const startExecution = catalog.get('startExecution') as McpOperation
+  const updateOutbound = catalog.get('updateOutboundNetwork') as McpOperation
+  const versionedPolicy = { policy_version: 2, mode: 'enabled', allow_net: ['example.test'] }
+
+  it.each([
+    ['the legacy policy', { mode: 'enabled', allow_net: ['example.test'] }],
+    ['the versioned policy without deny rules', versionedPolicy],
+    ['the versioned policy with empty deny rules', { ...versionedPolicy, deny_net: [] }],
+    ['the versioned policy with deny rules', { ...versionedPolicy, deny_net: ['blocked.example.test'] }],
+  ])('sends %s to the Cloud outbound route', async (_case, body) => {
+    const { app, dispatcher } = setup()
+    const receive = jest.fn()
+    app.put(
+      '/api/v1/boxes/:box_id/network/outbound',
+      passport.authenticate(MCP_DELEGATION_STRATEGY, { session: false }),
+      (req, res) => {
+        receive({
+          method: req.method,
+          url: req.originalUrl,
+          contentType: req.get('content-type'),
+          ifMatch: req.get('if-match'),
+          revision: req.get('x-boxlite-outbound-revision'),
+          body: req.body,
+        })
+        res.status(200).json({})
+      },
+    )
+
+    const response = await dispatcher.call(
+      updateOutbound,
+      { box_id: 'my-box', 'If-Match': '"standalone-revision"', body },
+      mcpRequest({ userId: 'user-1', organizationId: 'org-1' }),
+    )
+
+    expect(response.status).toBe(200)
+    expect(receive).toHaveBeenCalledTimes(1)
+    expect(receive).toHaveBeenCalledWith({
+      method: 'PUT',
+      url: '/api/v1/boxes/my-box/network/outbound',
+      contentType: 'application/json',
+      ifMatch: undefined,
+      revision: undefined,
+      body,
+    })
+  })
 
   it('runs the REST route as the MCP caller without forwarding its token', async () => {
     const { dispatcher, seen } = setup()

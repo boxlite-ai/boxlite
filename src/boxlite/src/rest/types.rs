@@ -108,6 +108,7 @@ pub(crate) struct ServerCapabilities {
     pub private_tunnels_enabled: Option<bool>,
     pub exec_user_enabled: Option<bool>,
     pub sync_exec_enabled: Option<bool>,
+    pub complete_outbound_policy_enabled: Option<bool>,
     pub volume_read_only_enabled: Option<bool>,
     pub typed_mounts_enabled: Option<bool>,
     pub runtime_mounts_enabled: Option<bool>,
@@ -383,6 +384,8 @@ pub(crate) struct CreateBoxOutboundNetworkSpec {
     pub mode: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub allow_net: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deny_net: Option<Vec<String>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -400,6 +403,24 @@ fn mode_str(mode: crate::runtime::options::NetworkMode) -> String {
 }
 
 impl CreateBoxNetworkSpec {
+    pub(super) fn complete(
+        policy: crate::net::CompleteOutboundPolicy,
+        inbound: &crate::runtime::options::NetworkSpec,
+    ) -> Self {
+        let inbound = crate::runtime::options::InboundNetworkConfig::from(inbound);
+        Self::Nested(CreateBoxNestedNetworkSpec {
+            outbound: CreateBoxOutboundNetworkSpec {
+                mode: mode_str(policy.mode),
+                allow_net: policy.allow_net,
+                deny_net: policy.deny_net,
+            },
+            inbound: CreateBoxInboundNetworkSpec {
+                mode: mode_str(inbound.mode),
+                allow_net: inbound.allow_net,
+            },
+        })
+    }
+
     fn from_options(
         outbound: &crate::runtime::options::NetworkSpec,
         inbound: &crate::runtime::options::NetworkSpec,
@@ -420,6 +441,7 @@ impl CreateBoxNetworkSpec {
                     outbound: CreateBoxOutboundNetworkSpec {
                         mode: mode_str(config.outbound.mode),
                         allow_net: config.outbound.allow_net,
+                        deny_net: None,
                     },
                     inbound: CreateBoxInboundNetworkSpec {
                         mode: mode_str(config.inbound.mode),

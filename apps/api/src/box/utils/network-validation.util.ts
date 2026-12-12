@@ -16,6 +16,11 @@ export function hasDisabledOutboundRules(mode: unknown, allowNet: unknown): bool
 const IPV4_LIKE_PATTERN = /^(\d{1,3}\.){3}\d{1,3}$/
 const HOSTNAME_LABEL_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/
 
+export function isInvalidNumericOutboundHost(rule: string): boolean {
+  const match = /^((?:\*\.)?(?:[0-9]+\.){3}[0-9]+)(?:\/[0-9]+)?(?::[0-9]+)?$/.exec(rule.trim())
+  return match !== null && !isIPv4(match[1])
+}
+
 /**
  * Validates network allow list entries accepted by the Box API/core contract:
  * exact IPv4, IPv4 CIDR, exact hostname, and wildcard hostname.

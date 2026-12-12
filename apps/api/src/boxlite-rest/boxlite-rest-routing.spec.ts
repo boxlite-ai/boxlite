@@ -83,8 +83,16 @@ describe('BoxLite REST routing', () => {
           useValue: {
             findInventory: jest.fn().mockResolvedValue([]),
             toBoxDtos: jest.fn().mockResolvedValue([]),
+            getBoxNetworkProjections: jest.fn().mockResolvedValue([]),
             updateInboundEnabled,
             setOutboundNetwork,
+            getOutboundNetwork: jest.fn().mockResolvedValue({
+              policy_type: 'legacy',
+              revision: 'rev-a',
+              admission: 'legacy',
+              policy: { mode: 'enabled', allow_net: [], deny_net: [] },
+            }),
+            getOutboundStatus: jest.fn().mockResolvedValue({ application_state: 'pending', pending_revision: 'rev-b' }),
           },
         },
         {
@@ -285,16 +293,25 @@ describe('BoxLite REST routing', () => {
     expect(await response.json()).toEqual({ mode: 'disabled', allow_net: [] })
   })
 
-  it('does not expose outbound read or status operations on hosted routes', async () => {
+  it('serves outbound policy and status on hosted routes', async () => {
     await startRoutingTestApp()
     for (const prefix of ['/api/v1', '/api/v1/default']) {
-      for (const path of ['outbound', 'outbound/status']) {
-        const response = await get(`${prefix}/boxes/box-1/network/${path}`)
-        expect(response.status).toBe(404)
-        const body = await response.json()
-        expect(body).toMatchObject({ statusCode: 404 })
-        expect(body).not.toHaveProperty('code')
-      }
+      const response = await get(`${prefix}/boxes/box-1/network/outbound`)
+      expect(response.status).toBe(200)
+      expect(response.headers.get('cache-control')).toBe('private, no-store')
+      expect(await response.json()).toEqual({
+        policy_type: 'legacy',
+        revision: 'rev-a',
+        admission: 'legacy',
+        policy: { mode: 'enabled', allow_net: [], deny_net: [] },
+      })
+      const status = await get(`${prefix}/boxes/box-1/network/outbound/status`)
+      expect(status.status).toBe(200)
+      expect(status.headers.get('cache-control')).toBe('private, no-store')
+      expect(await status.json()).toEqual({ application_state: 'pending', pending_revision: 'rev-b' })
+      expect((await get(`${prefix}/boxes/box-1/network/outbound/complete`)).status).toBe(404)
+      expect((await get(`${prefix}/boxes/box-1/network/outbound/complete/status`)).status).toBe(404)
+      expect((await put(`${prefix}/boxes/box-1/network/outbound/complete`, { mode: 'enabled' })).status).toBe(404)
     }
     expect(setOutboundNetwork).not.toHaveBeenCalled()
   })
@@ -326,6 +343,10 @@ describe('BoxLite REST routing', () => {
       body: { mode: 'enabled', allow_net: ['a.com'], extra: 'x' },
     } as never)
     expect(recorded).toEqual({ mode: 'enabled', allow_net: ['a.com'] })
+    const versioned = audit.requestMetadata?.body?.({
+      body: { policy_version: 2, mode: 'enabled', allow_net: ['a.com'], deny_net: ['b.com'] },
+    } as never)
+    expect(versioned).toBeUndefined()
   })
 
   it.each([

@@ -4,10 +4,24 @@
  */
 
 import { BoxService } from './box.service'
+import type { BoxRepository } from '../repositories/box.repository'
 import { BoxState } from '../enums/box-state.enum'
 import { VOLUME_MOUNT_OPTIONS_CAPABILITY } from './runner.service'
 import { Context } from '../../common/context/context'
 import { ForbiddenException, ServiceUnavailableException } from '@nestjs/common'
+
+function legacyRecoveryUpdate() {
+  const query = {
+    addSelect: () => query,
+    where: () => query,
+    getOne: async () => null,
+  }
+  return jest.fn(async (id: string, options: Parameters<BoxRepository['updateWhere']>[1]) => {
+    const box = { id }
+    await options.beforeUpdate?.({ createQueryBuilder: () => query } as never, box as never)
+    return box
+  })
+}
 
 describe('BoxService.recover volume mount options', () => {
   it('recovers a stale-lacking row when the live probe supports the capability', async () => {
@@ -32,7 +46,7 @@ describe('BoxService.recover volume mount options', () => {
         runnerId: runner.id,
         volumes: [{ volumeId: 'volume-1', mountPath: '/data', readOnly: true }],
       }),
-      updateWhere: jest.fn(),
+      updateWhere: legacyRecoveryUpdate(),
     } as any
     const noop = {} as any
     const service = new BoxService(
@@ -60,6 +74,7 @@ describe('BoxService.recover volume mount options', () => {
       noop,
       noop,
       noop as any,
+      noop,
     )
 
     const box = boxRepository.findOneByIdOrName()
@@ -89,7 +104,7 @@ describe('BoxService.recover volume mount options', () => {
         runnerId: runner.id,
         volumes: [{ volumeId: 'volume-1', mountPath: '/data', readOnly: true }],
       }),
-      updateWhere: jest.fn().mockResolvedValue({ id: 'box-1' }),
+      updateWhere: legacyRecoveryUpdate(),
     } as any
     const noop = {} as any
     const service = new BoxService(
@@ -117,6 +132,7 @@ describe('BoxService.recover volume mount options', () => {
       noop,
       noop,
       noop as any,
+      noop,
     )
 
     const box = boxRepository.findOneByIdOrName()
@@ -180,6 +196,7 @@ describe('BoxService.recover volume mount options', () => {
       noop,
       noop,
       noop as any,
+      noop,
     )
     jest.spyOn(service, 'findOneByIdOrName').mockResolvedValue(boxRepository.findOneByIdOrName())
 
@@ -234,6 +251,7 @@ describe('BoxService.recover volume mount options', () => {
       noop,
       noop,
       noop as any,
+      noop,
     )
     jest.spyOn(service, 'findOneByIdOrName').mockResolvedValue(boxRepository.findOneByIdOrName())
 

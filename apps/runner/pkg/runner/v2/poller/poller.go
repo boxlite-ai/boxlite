@@ -11,9 +11,11 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	apiclient "github.com/boxlite-ai/boxlite/libs/api-client-go"
+	"github.com/boxlite-ai/runner/cmd/runner/config"
 	runnerapiclient "github.com/boxlite-ai/runner/pkg/apiclient"
 	"github.com/boxlite-ai/runner/pkg/runner/v2/executor"
 )
@@ -32,12 +34,13 @@ type PollerServiceConfig struct {
 
 // Service handles job polling from the API
 type Service struct {
-	log          *slog.Logger
-	pollTimeout  time.Duration
-	pollLimit    int
-	capabilities []string
-	executor     *executor.Executor
-	client       *apiclient.APIClient
+	log           *slog.Logger
+	pollTimeout   time.Duration
+	pollLimit     int
+	capabilities  []string
+	executor      *executor.Executor
+	client        *apiclient.APIClient
+	completeLease string
 }
 
 // NewService creates a new poller service
@@ -47,13 +50,19 @@ func NewService(cfg *PollerServiceConfig) (*Service, error) {
 		return nil, fmt.Errorf("failed to create API client: %w", err)
 	}
 
+	runnerConfig, err := config.GetConfig()
+	if err != nil {
+		return nil, fmt.Errorf("failed to read Runner config: %w", err)
+	}
+
 	return &Service{
-		log:          cfg.Logger.With(slog.String("component", "poller")),
-		pollTimeout:  cfg.PollTimeout,
-		pollLimit:    cfg.PollLimit,
-		capabilities: cfg.Capabilities,
-		executor:     cfg.Executor,
-		client:       apiClient,
+		log:           cfg.Logger.With(slog.String("component", "poller")),
+		pollTimeout:   cfg.PollTimeout,
+		pollLimit:     cfg.PollLimit,
+		capabilities:  cfg.Capabilities,
+		executor:      cfg.Executor,
+		client:        apiClient,
+		completeLease: runnerConfig.CompleteOutboundLeaseToken,
 	}, nil
 }
 
@@ -63,6 +72,15 @@ func (s *Service) Start(ctx, intake context.Context) {
 	defer s.log.InfoContext(ctx, "Job poller stopped")
 	if intake.Err() != nil {
 		return
+	}
+	if s.completeLease != "" {
+		protectedIntake, stopProtected := context.WithCancel(intake)
+		var protectedPoller sync.WaitGroup
+		protectedPoller.Go(func() { s.pollCompleteCreates(ctx, protectedIntake) })
+		defer func() {
+			stopProtected()
+			protectedPoller.Wait()
+		}()
 	}
 	ids, err := s.listStartupJobs(intake)
 	if err != nil {
@@ -174,6 +192,47 @@ func readStartup[T any](ctx context.Context, log *slog.Logger, read func(context
 		}
 	}
 	return nil, ctx.Err()
+}
+
+func (s *Service) pollCompleteCreates(ctx, intake context.Context) {
+	slots := make(chan struct{}, max(1, s.pollLimit))
+	var inFlight sync.WaitGroup
+	defer inFlight.Wait()
+	for {
+		if intake.Err() != nil {
+			return
+		}
+		select {
+		case slots <- struct{}{}:
+		case <-intake.Done():
+			return
+		}
+
+		if intake.Err() != nil {
+			return
+		}
+		request, err := runnerapiclient.ClaimCompleteCreate(ctx, s.client, s.completeLease)
+		if err == nil && request != nil {
+			inFlight.Go(func() {
+				defer func() { <-slots }()
+				s.executor.ExecuteCompleteCreate(ctx, s.completeLease, *request)
+			})
+			continue
+		}
+		<-slots
+		delay := time.Second
+		if err != nil && intake.Err() == nil {
+			s.log.WarnContext(ctx, "Failed to claim complete outbound create", "error", err)
+			delay = 3 * time.Second
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-timer.C:
+		case <-intake.Done():
+			timer.Stop()
+			return
+		}
+	}
 }
 
 // pollJobs polls the API for pending jobs

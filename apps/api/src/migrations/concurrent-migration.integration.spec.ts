@@ -5,6 +5,7 @@ import { randomUUID } from 'node:crypto'
 import { setTimeout } from 'node:timers/promises'
 import { DataSource, MigrationInterface, QueryRunner } from 'typeorm'
 import cliDataSource, { baseDataSourceOptions } from './data-source'
+import { AddCompleteOutboundReleaseControl1795096806000 } from './pre-deploy/1795096806000-add-complete-outbound-release-control-migration'
 
 class CreateMigrationProbe1796096799000 implements MigrationInterface {
   async up(runner: QueryRunner) {
@@ -43,6 +44,102 @@ async function waitForActivity(observer: DataSource, name: string, patterns: str
 }
 
 const databaseTest = process.env.DB_HOST ? it : it.skip
+
+async function withCompleteOutboundRelease(run: (source: DataSource) => Promise<void>) {
+  const schema = `migration_outbound_${randomUUID().replaceAll('-', '')}`
+  const observer = await new DataSource({ ...baseDataSourceOptions, entities: [] }).initialize()
+  const MigrationSource = cliDataSource.constructor as typeof DataSource
+  const source = new MigrationSource({
+    ...baseDataSourceOptions,
+    schema,
+    entities: [],
+    migrations: [AddCompleteOutboundReleaseControl1795096806000, CreateMigrationProbe1796096799000],
+    extra: { options: `-c search_path=${schema},pg_catalog,public` },
+  })
+  try {
+    await observer.query(`CREATE SCHEMA "${schema}"`)
+    await source.initialize()
+    await source.query(`
+      CREATE TABLE "runner" (id uuid PRIMARY KEY);
+      CREATE TABLE "box" ("completeOutboundControl" jsonb, "completeOutboundGeneration" integer);
+      CREATE TABLE "job" (type text, "completedAt" timestamptz);
+      CREATE TABLE complete_outbound_runner_enrollment (expires_at timestamptz);
+    `)
+    const runner = source.createQueryRunner()
+    try {
+      await new AddCompleteOutboundReleaseControl1795096806000().up(runner)
+    } finally {
+      await runner.release()
+    }
+    await source.showMigrations()
+    await source.query('INSERT INTO migrations (timestamp, name) VALUES ($1, $2)', [
+      1795096806000,
+      'AddCompleteOutboundReleaseControl1795096806000',
+    ])
+    await run(source)
+  } finally {
+    if (source.isInitialized) await source.destroy()
+    await observer.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`)
+    await observer.destroy()
+  }
+}
+
+databaseTest.each([
+  ['journal', 'runMigrations'],
+  ['schema', 'runMigrations'],
+  ['journal', 'undoLastMigration'],
+  ['schema', 'undoLastMigration'],
+] as const)('refuses superseded complete outbound %s during %s', async (kind, operation) => {
+  await withCompleteOutboundRelease(async (source) => {
+    if (kind === 'journal') {
+      await source.query('INSERT INTO migrations (id, timestamp, name) VALUES (0, $1, $2)', [
+        1795096802000,
+        'AddCompleteOutboundAdmission1795096802000',
+      ])
+    } else {
+      await source.query('CREATE TABLE complete_outbound_admission (id integer)')
+    }
+
+    const journal = await source.query('SELECT timestamp FROM migrations ORDER BY timestamp')
+    await expect(source[operation]()).rejects.toThrow('Restore the complete outbound migration baseline')
+    expect(await source.query('SELECT timestamp FROM migrations ORDER BY timestamp')).toEqual(journal)
+    expect(await source.query("SELECT to_regclass('migration_probe') AS probe")).toEqual([{ probe: null }])
+    expect(
+      await source.query("SELECT to_regprocedure('complete_outbound_protect_owned_lease()') IS NOT NULL AS present"),
+    ).toEqual([{ present: true }])
+  })
+})
+
+databaseTest.each([
+  ['a protected policy', `INSERT INTO "box" VALUES ('{}', 0)`],
+  ['a generation floor', `INSERT INTO "box" VALUES (NULL, 1)`],
+  ['an unfinished job', `INSERT INTO "job" VALUES ('CREATE_COMPLETE_OUTBOUND_BOX', NULL)`],
+  ['an active enrollment', `INSERT INTO complete_outbound_runner_enrollment VALUES (now() + interval '1 hour')`],
+])('blocks complete outbound downgrade with %s', async (_state, insert) => {
+  await withCompleteOutboundRelease(async (source) => {
+    await source.query(insert)
+    const journal = await source.query('SELECT timestamp FROM migrations ORDER BY timestamp')
+    await expect(source.undoLastMigration()).rejects.toThrow(
+      'Complete outbound policy, work, or enrollment still blocks downgrade',
+    )
+    expect(await source.query('SELECT timestamp FROM migrations ORDER BY timestamp')).toEqual(journal)
+    expect(
+      await source.query("SELECT to_regprocedure('complete_outbound_protect_owned_lease()') IS NOT NULL AS present"),
+    ).toEqual([{ present: true }])
+  })
+})
+
+databaseTest('reverts complete outbound release control after drain', async () => {
+  await withCompleteOutboundRelease(async (source) => {
+    await source.query("INSERT INTO complete_outbound_runner_enrollment VALUES (now() - interval '1 hour')")
+    await source.query(`INSERT INTO "job" VALUES ('CREATE_COMPLETE_OUTBOUND_BOX', now())`)
+    await expect(source.undoLastMigration()).resolves.toBeUndefined()
+    expect(await source.query('SELECT timestamp FROM migrations')).toEqual([])
+    expect(
+      await source.query("SELECT to_regprocedure('complete_outbound_protect_owned_lease()') IS NULL AS absent"),
+    ).toEqual([{ absent: true }])
+  })
+})
 
 databaseTest('reports a committed revert as successful when unlock fails', async () => {
   const schema = `migration_revert_${randomUUID().replaceAll('-', '')}`

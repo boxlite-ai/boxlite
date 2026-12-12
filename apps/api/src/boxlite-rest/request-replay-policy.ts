@@ -14,6 +14,10 @@ export const REPLAY_ONLY = Symbol('replay-only')
 export const REPLAY_RESOURCE = Symbol('replay-resource')
 const WRITES: Record<string, true> = { POST: true, PUT: true, PATCH: true, DELETE: true }
 
+export function boxResponseVariant(req: Pick<Request, 'headers'>): 'dashboard' | 'default' {
+  return req.headers['x-boxlite-source'] === 'dashboard' ? 'dashboard' : 'default'
+}
+
 function canonicalRoute(path: string): string {
   return path.replace(/\/(?:\:prefix|\{prefix\})(?=\/)/, '').replace(/\/$/, '')
 }

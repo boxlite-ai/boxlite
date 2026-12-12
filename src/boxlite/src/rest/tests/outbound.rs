@@ -31,37 +31,43 @@ async fn recording_peer(
 ) -> (String, tokio::task::JoinHandle<(String, String)>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    let response = format!(
+    let response = http_reply(status, headers, body);
+    let server = tokio::spawn(async move { capture_request(&listener, &response).await });
+    (url, server)
+}
+
+fn http_reply(status: u16, headers: &str, body: &str) -> String {
+    format!(
         "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n{body}",
         body.len()
-    );
-    let server = tokio::spawn(async move {
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut head = Vec::new();
-            while !head.ends_with(b"\r\n\r\n") {
-                assert!(head.len() < 16 << 10);
-                head.push(stream.read_u8().await.unwrap());
-            }
-            let head = String::from_utf8(head).unwrap();
-            let length = head
-                .lines()
-                .find_map(|line| {
-                    let (name, value) = line.split_once(':')?;
-                    name.eq_ignore_ascii_case("content-length")
-                        .then(|| value.trim().parse::<usize>().unwrap())
-                })
-                .unwrap_or(0);
-            assert!(length < 64 << 10);
-            let mut body = vec![0; length];
-            stream.read_exact(&mut body).await.unwrap();
-            stream.write_all(response.as_bytes()).await.unwrap();
-            (head, String::from_utf8(body).unwrap())
-        })
-        .await
-        .unwrap()
-    });
-    (url, server)
+    )
+}
+
+async fn capture_request(listener: &tokio::net::TcpListener, reply: &str) -> (String, String) {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            assert!(head.len() < 16 << 10);
+            head.push(stream.read_u8().await.unwrap());
+        }
+        let head = String::from_utf8(head).unwrap();
+        let length = head
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().unwrap())
+            })
+            .unwrap_or(0);
+        assert!(length < 64 << 10);
+        let mut body = vec![0; length];
+        stream.read_exact(&mut body).await.unwrap();
+        stream.write_all(reply.as_bytes()).await.unwrap();
+        (head, String::from_utf8(body).unwrap())
+    })
+    .await
+    .unwrap()
 }
 
 fn replacement() -> OutboundReplacement {
@@ -73,6 +79,80 @@ fn replacement() -> OutboundReplacement {
         },
     )
     .unwrap()
+}
+
+#[tokio::test]
+async fn cloud_outbound_replacement_preserves_deny_presence_on_the_wire() {
+    for deny_net in [
+        None,
+        Some(vec![]),
+        Some(vec!["example.com:443".to_string()]),
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let handle = network_at(format!("http://{}", listener.local_addr().unwrap()));
+        let current = r#"{"policy_type":"legacy","revision":"previous","admission":"legacy","policy":{"mode":"enabled","allow_net":[],"deny_net":[]}}"#;
+        let applied = serde_json::json!({
+            "policy_type": "complete",
+            "revision": "committed",
+            "admission": "extended_ipv4",
+            "policy": {"mode": "enabled", "allow_net": [], "deny_net": deny_net.as_deref().unwrap_or_default()}
+        });
+        let server = tokio::spawn(async move {
+            let headers = "Content-Type: application/json\r\n";
+            let (head, body) = capture_request(&listener, &http_reply(200, headers, current)).await;
+            assert_eq!(
+                head.lines().next(),
+                Some("GET /v1/boxes/policy-box/network/outbound HTTP/1.1")
+            );
+            assert!(body.is_empty());
+            capture_request(&listener, &http_reply(200, headers, &applied.to_string())).await
+        });
+        handle
+            .update_outbound_policy(crate::net::CompleteOutboundPolicy {
+                mode: crate::runtime::options::NetworkMode::Enabled,
+                allow_net: Vec::new(),
+                deny_net: deny_net.clone(),
+            })
+            .await
+            .unwrap();
+        let (head, body) = server.await.unwrap();
+        assert_eq!(
+            head.lines().next(),
+            Some("PUT /v1/boxes/policy-box/network/outbound HTTP/1.1")
+        );
+        let normalized = head.to_ascii_lowercase();
+        assert!(normalized.contains("content-type: application/json\r\n"));
+        assert!(!normalized.contains("if-match:"));
+        assert!(!normalized.contains("x-boxlite-outbound-revision:"));
+        let mut expected =
+            serde_json::json!({"policy_version": 2, "mode": "enabled", "allow_net": []});
+        if let Some(deny_net) = deny_net {
+            expected["deny_net"] = serde_json::json!(deny_net);
+        }
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+            expected
+        );
+    }
+}
+
+#[tokio::test]
+async fn cloud_outbound_replacement_refuses_a_flat_legacy_server() {
+    let (handle, server) = peer(
+        200,
+        "ETag: \"legacy\"\r\n",
+        r#"{"mode":"enabled","allow_net":[]}"#,
+    )
+    .await;
+    let result = handle
+        .update_outbound_policy(CompleteOutboundPolicy::default())
+        .await;
+    assert!(matches!(result, Err(BoxliteError::Unsupported(_))));
+    let (head, _) = server.await.unwrap();
+    assert_eq!(
+        head.lines().next(),
+        Some("GET /v1/boxes/policy-box/network/outbound HTTP/1.1")
+    );
 }
 
 #[tokio::test]
