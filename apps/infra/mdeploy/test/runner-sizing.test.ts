@@ -3,6 +3,7 @@ import test, { type TestContext } from 'node:test'
 import * as pulumi from '@pulumi/pulumi'
 import { awsRunnerProvider } from '../stack/providers/aws/runners.ts'
 import { gcpRunnerProvider } from '../stack/providers/gcp/runners.ts'
+import { OPEN_CODE_ARTIFACT } from '../stack/runner-opencode.ts'
 import type { RunnerRequest } from '../stack/runners.ts'
 
 const isDeferred = (value: any): boolean =>
@@ -109,6 +110,29 @@ const gcpProvider = (output: (value: any) => any) =>
     volumePrefix: 'boxlite-volume',
     placement: { cloud: 'gcp', subnetwork: output('subnet'), serviceAccount: output('runner@example.invalid') } as any,
   })
+
+test('GCP dev stages OpenCode through the Runner assignment and existing bucket grant', (t) => {
+  const { resources, output } = captureResources(t)
+  const provider = gcpProvider(output)
+  const request = requestFor()
+  provider({
+    ...request,
+    binary: {
+      ...request.binary,
+      source: 'build',
+      transport: 'gcs',
+      tarballUrl: 'gs://artifacts/runner/commit/runner.tar.gz',
+      checksumUrl: 'gs://artifacts/runner/commit/runner.tar.gz.sha256',
+    },
+  })
+  const assignment = resources.get('RunnerBinary')!
+  const policy = assignment.args.osPolicies.find((policy: any) => policy.id === 'runner-opencode')
+  const script = policy.resourceGroups[0].resources[0].exec.enforce.script
+  assert.ok(script.includes(`gs://artifacts/${OPEN_CODE_ARTIFACT.prefix}/${OPEN_CODE_ARTIFACT.name}`))
+  assert.equal(resources.get('RunnerArtifactsRead')!.args.role, 'roles/storage.objectViewer')
+  assert.ok(resources.get('RunnerArtifactsRead')!.args.condition.expression.includes('/objects/runner/'))
+  assert.ok(assignment.options.dependsOn.some((dependency: any) => dependency.id.value === 'RunnerArtifactsRead'))
+})
 
 test('GCP checkpoint object access names only the configured archive bucket', (t) => {
   const { resources, output } = captureResources(t)

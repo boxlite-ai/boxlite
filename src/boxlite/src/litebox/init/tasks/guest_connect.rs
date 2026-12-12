@@ -72,7 +72,7 @@ impl PipelineTask<InitCtx> for GuestConnectTask {
         // Wait for guest to be ready before creating session
         // Skip for reattach (Running status) - guest already signaled ready at boot
         if skip_guest_wait {
-            tracing::debug!(box_id = %box_id, "Skipping guest ready wait (reattach)");
+            tracing::debug!(box_id = %box_id, "Guest readiness already established");
         } else {
             tracing::debug!(box_id = %box_id, "Waiting for guest to be ready");
             wait_for_guest_ready(
@@ -107,7 +107,7 @@ impl PipelineTask<InitCtx> for GuestConnectTask {
 /// Exposed as a constant so tests can call `wait_for_guest_ready` with a
 /// short timeout and exercise the real timeout branch (including its
 /// diagnostic-collection logic) without waiting 30s.
-const GUEST_READY_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const GUEST_READY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Wait for guest to signal readiness, racing against shim process death.
 ///
@@ -115,7 +115,7 @@ const GUEST_READY_TIMEOUT: Duration = Duration::from_secs(30);
 /// 1. Guest connects to ready socket (success)
 /// 2. Shim process exits unexpectedly (fast failure with diagnostic)
 /// 3. `timeout` expires (slow failure fallback with on-host evidence)
-async fn wait_for_guest_ready(
+pub(super) async fn wait_for_guest_ready(
     ready_transport: &BoxTransport,
     shim_pid: Option<u32>,
     exit_file: &Path,

@@ -25,6 +25,13 @@ type AgentCreateOptions struct {
 	IdempotencyKey string
 }
 
+// agentCreateOptionsWithPresence distinguishes an omitted cwd from an empty cwd.
+type agentCreateOptionsWithPresence struct {
+	Cwd            *string
+	Config         agentConfigWithPresence
+	IdempotencyKey string
+}
+
 type AgentSendMode string
 
 const (
@@ -138,6 +145,19 @@ type AgentResult struct {
 	Usage     json.RawMessage
 	Error     string
 }
+
+// agentResultWithPresence retains nullable result fields.
+type agentResultWithPresence struct {
+	TurnID    string
+	Status    AgentTurnStatus
+	Outcome   *AgentOutcome
+	Text      *string
+	Data      json.RawMessage
+	Artifacts []string
+	Usage     json.RawMessage
+	Error     *string
+}
+
 type AgentState struct {
 	ID            string
 	Status        AgentStatus
@@ -147,6 +167,18 @@ type AgentState struct {
 	Requests      []AgentRequest
 	Steering      []AgentSteeringReceipt
 }
+
+// agentStateWithPresence retains the cursor and active turn ID independently.
+type agentStateWithPresence struct {
+	ID            string
+	Status        AgentStatus
+	Cursor        *string
+	ActiveTurnID  *string
+	QueuedTurnIDs []string
+	Requests      []AgentRequest
+	Steering      []AgentSteeringReceipt
+}
+
 type AgentTurnState struct {
 	ID       string
 	AgentID  string
@@ -157,8 +189,19 @@ type AgentTurnState struct {
 	Steering []AgentSteeringReceipt
 }
 
+// agentTurnStateWithPresence retains nullable cursor and result fields.
+type agentTurnStateWithPresence struct {
+	ID       string
+	AgentID  string
+	Status   AgentTurnStatus
+	Cursor   *string
+	Result   *agentResultWithPresence
+	Requests []AgentRequest
+	Steering []AgentSteeringReceipt
+}
+
 // AgentCapabilities reports supported operations. A nil limit is unknown or
-// unsupported, never zero. Cursors elsewhere are empty when not resumable.
+// unsupported, while a non-nil pointer can report a zero limit.
 type AgentCapabilities struct {
 	Operations           []string
 	InputKinds           []string
@@ -172,6 +215,24 @@ type AgentEvent struct {
 	TurnID  string
 	Kind    string
 	Data    json.RawMessage
+}
+
+// agentEventWithPresence retains nullable cursor and turn ID fields.
+type agentEventWithPresence struct {
+	Cursor  *string
+	AgentID string
+	TurnID  *string
+	Kind    string
+	Data    json.RawMessage
+}
+
+// agentEventsOptionsWithPresence distinguishes live events (nil) from an explicit cursor.
+type agentEventsOptionsWithPresence struct{ After *string }
+
+// agentEventStreamWithPresence reads one subscription and preserves nullable event fields.
+type agentEventStreamWithPresence interface {
+	Next(context.Context) (*agentEventWithPresence, error)
+	Close() error
 }
 
 // AgentEventStream reads the agent's events.
@@ -189,7 +250,27 @@ type Agents struct {
 
 // Agent represents an agent session. Pass the *Agent returned by the SDK.
 // Do not copy the Agent value.
-type Agent struct{ native *agentSession }
+type Agent struct {
+	native         *agentSession
+	id             string
+	implementation string
+}
+
+// sessionID returns the identity captured during handle adoption.
+func (a *Agent) sessionID() string {
+	if a == nil {
+		return ""
+	}
+	return a.id
+}
+
+// adapterName returns the adapter name captured with the session ID.
+func (a *Agent) adapterName() string {
+	if a == nil {
+		return ""
+	}
+	return a.implementation
+}
 
 // AgentTurn represents one submitted task. Pass the *AgentTurn returned by the SDK.
 // Do not copy the AgentTurn value.

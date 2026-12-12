@@ -8,6 +8,7 @@ import { createHash } from 'node:crypto'
 import type { IncomingHttpHeaders } from 'node:http'
 import type { Request } from 'express'
 import { routeShape } from '../mcp/mcp-routes'
+import { isAgentApiPath } from './agent-path'
 
 export const REPLAY_LIFETIME = 'PT24H'
 export const REPLAY_ONLY = Symbol('replay-only')
@@ -25,6 +26,8 @@ export function replayPolicy(
 ): 'supported' | 'excluded' | 'outside' | 'read' {
   const route = canonicalRoute(path).split('?')[0]
   if (!/^\/(?:api\/)?v1(?:\/|$)/.test(route)) return 'outside'
+  // Agent keys and retention belong to the adapter, including for hosted writes.
+  if (isAgentApiPath(route)) return 'outside'
   if (/\/v1\/organizations(?:\/|$)/.test(route)) return 'outside'
   if (webSocket || /\/attach(?:\/|$)/.test(route)) return 'excluded'
   if (/\/files(?:\/|$)/.test(route) || (method.toUpperCase() === 'POST' && /\/network\/tunnel$/.test(route)))

@@ -51,6 +51,13 @@ pub mod mount_tags {
 
     /// Tag for shared container directory (contains overlayfs/ and rootfs/)
     pub const SHARED: &str = "BoxLiteShared";
+    /// Read-only program files baked into the Runner image.
+    pub const OPENCODE: &str = "BoxLiteOpenCode";
+}
+
+pub mod managed_opencode {
+    pub const HOST_DIRECTORY: &str = "/opt/boxlite/agents/opencode/2.2.2/linux-amd64";
+    pub const CONTAINER_DIRECTORY: &str = "/opt/boxlite/opencode/2.2.2";
 }
 
 /// Roots of the mounts the guest runtime makes for every container before any

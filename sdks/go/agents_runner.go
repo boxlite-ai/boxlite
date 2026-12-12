@@ -1,0 +1,50 @@
+//go:build boxlite_runner
+
+package boxlite
+
+import "context"
+
+// Runner forwards nullable wire fields through these build-specific accessors.
+// Ordinary SDK consumers use Create, Config, State and Events.
+type (
+	AgentConfigWithPresence        = agentConfigWithPresence
+	AgentCreateOptionsWithPresence = agentCreateOptionsWithPresence
+	AgentEventStreamWithPresence   = agentEventStreamWithPresence
+	AgentEventWithPresence         = agentEventWithPresence
+	AgentEventsOptionsWithPresence = agentEventsOptionsWithPresence
+	AgentResultWithPresence        = agentResultWithPresence
+	AgentStateWithPresence         = agentStateWithPresence
+	AgentTurnStateWithPresence     = agentTurnStateWithPresence
+)
+
+func (a *Agent) ID() string {
+	return a.sessionID()
+}
+
+func (a *Agent) Implementation() string {
+	return a.adapterName()
+}
+
+func (a *Agents) CreateWithPresence(ctx context.Context, agent string, options AgentCreateOptionsWithPresence) (*Agent, error) {
+	return a.createWithPresence(ctx, agent, options)
+}
+
+func (a *Agent) ConfigWithPresence() (*AgentConfigWithPresence, error) {
+	return a.configWithPresence()
+}
+
+func (a *Agent) StateWithPresence() (*AgentStateWithPresence, error) {
+	return a.stateWithPresence()
+}
+
+func (t *AgentTurn) StateWithPresence() (*AgentTurnStateWithPresence, error) {
+	return t.stateWithPresence()
+}
+
+func (a *Agent) EventsWithPresence(ctx context.Context, options AgentEventsOptionsWithPresence) (AgentEventStreamWithPresence, error) {
+	return a.eventsWithPresence(ctx, options)
+}
+
+func (t *AgentTurn) EventsWithPresence(ctx context.Context, options AgentEventsOptionsWithPresence) (AgentEventStreamWithPresence, error) {
+	return t.eventsWithPresence(ctx, options)
+}

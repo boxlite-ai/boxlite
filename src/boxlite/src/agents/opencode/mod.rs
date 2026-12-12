@@ -33,9 +33,10 @@ use serde_json::{Map, Value, json};
 
 use super::AgentBackend;
 use super::{
-    AgentCapabilities, AgentConfig, AgentCreateOptions, AgentEvent, AgentEventStream,
-    AgentEventsOptions, AgentOutcome, AgentRequest, AgentRequestKind, AgentResult, AgentSendMode,
-    AgentSendOptions, AgentTurnState, AgentTurnStatus,
+    AgentCapabilities, AgentConfig, AgentControlOptions, AgentCreateOptions, AgentEvent,
+    AgentEventStream, AgentEventsOptions, AgentOutcome, AgentRequest, AgentRequestKind,
+    AgentResponse, AgentResult, AgentSendMode, AgentSendOptions, AgentSteeringReceipt,
+    AgentSteeringStatus, AgentTurnState, AgentTurnStatus,
 };
 use crate::litebox::BoxCommand;
 use crate::runtime::backend::{BoxBackend, BoxNetworkBackend};
@@ -57,6 +58,21 @@ const SERVICE_URL: &str = "http://0.0.0.0:47096";
 const SETUP_TIMEOUT: Duration = Duration::from_secs(30);
 /// Bound for `opencode service start`, which waits until the service answers.
 const START_TIMEOUT: Duration = Duration::from_secs(150);
+/// Resolve the login home inside the Box when the image omits it from exec's environment.
+const SERVICE_HOME: &str = r#"if [ -z "${HOME:-}" ]; then
+  uid=$(id -u) || exit
+  if [ -r /etc/passwd ]; then
+    while IFS=: read -r name password account_uid gid gecos home shell; do
+      [ "$account_uid" = "$uid" ] || continue
+      case "$home" in /*) export HOME="$home" ;; esac
+      break
+    done </etc/passwd
+  fi
+  if [ -z "${HOME:-}" ] && [ -z "${XDG_STATE_HOME:-}" ]; then
+    printf '%s\n' missing-home
+    exit 78
+  fi
+fi"#;
 /// How long a started service may take to answer through the tunnel.
 const READY_TIMEOUT: Duration = Duration::from_secs(10);
 const READY_POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -98,6 +114,10 @@ impl Server {
     ) -> BoxliteResult<Arc<Self>> {
         let lock = setup_lock(box_backend.id());
         let _setup = lock.lock().await;
+        let bin_dir = match bin_dir {
+            Some(directory) => Some(directory),
+            None => managed_binary_directory(box_backend.as_ref()).await?,
+        };
         let shell = Shell { bin_dir };
         let (state, password) = setup(box_backend.as_ref(), &shell).await?;
         let server = Self::new(network, &password);
@@ -129,10 +149,9 @@ impl Server {
     /// Start the service with OpenCode's own launcher, which spawns it
     /// detached and returns once it answers, then wait for the tunnel.
     async fn start(&self, box_backend: &dyn BoxBackend, shell: &Shell<'_>) -> BoxliteResult<()> {
-        let command = shell
-            .command("opencode service start 2>&1")
-            .timeout(START_TIMEOUT);
-        let (exit_code, output) = run(box_backend, command).await?;
+        let (exit_code, output) = shell
+            .run(box_backend, "opencode service start 2>&1", START_TIMEOUT)
+            .await?;
         if exit_code != 0 {
             return Err(BoxliteError::Execution(format!(
                 "opencode service start failed (exit code {exit_code}); the Box must provide OpenCode {SUPPORTED_VERSION}:\n{}",
@@ -208,6 +227,7 @@ impl Server {
 pub(super) struct Session {
     server: Arc<Server>,
     id: String,
+    directory: Option<String>,
     config: AgentConfig,
 }
 
@@ -229,6 +249,7 @@ impl Session {
         Ok(Self {
             server,
             id: id.to_owned(),
+            directory: info["location"]["directory"].as_str().map(str::to_owned),
             config: AgentConfig {
                 model,
                 ..AgentConfig::default()
@@ -257,6 +278,89 @@ impl AgentBackend for Session {
 
     fn capabilities(&self) -> AgentCapabilities {
         capabilities()
+    }
+
+    /// OpenCode closes a session by deleting it and its child sessions, including
+    /// their history. The shared OpenCode service and other sessions stay up.
+    async fn close(&self, options: &AgentControlOptions) -> BoxliteResult<()> {
+        check_control_options("agent.close", options)?;
+        self.server
+            .client
+            .delete(&format!("/api/session/{}", self.id))
+            .await
+    }
+
+    /// OpenCode steers the session at its next delivery boundary. `turn_id`
+    /// associates the receipt with the caller's turn; OpenCode may deliver the
+    /// input after that turn ends. Admission does not confirm delivery.
+    async fn steer(
+        &self,
+        turn_id: &str,
+        text: &str,
+        options: &AgentControlOptions,
+    ) -> BoxliteResult<AgentSteeringReceipt> {
+        check_control_options("turn.steer", options)?;
+        let id = mint_id("msg_");
+        let body = json!({ "id": id, "text": text, "delivery": "steer" });
+        self.server
+            .client
+            .post_idempotent(&format!("/api/session/{}/prompt", self.id), &body)
+            .await
+            .map_err(|error| {
+                uncertain(
+                    error,
+                    format!("admitting steering input {id}"),
+                    format!("agent.get_turn({id:?}) reads it if OpenCode admitted it"),
+                )
+            })?;
+        Ok(AgentSteeringReceipt {
+            id,
+            turn_id: turn_id.to_owned(),
+            status: AgentSteeringStatus::Accepted,
+        })
+    }
+
+    /// OpenCode interrupts whichever execution is active in the session when
+    /// the request arrives. An idle session is a successful no-op.
+    async fn interrupt(&self, _turn_id: &str, options: &AgentControlOptions) -> BoxliteResult<()> {
+        check_control_options("turn.interrupt", options)?;
+        self.server
+            .client
+            .post(&format!("/api/session/{}/interrupt", self.id), &json!({}))
+            .await?;
+        Ok(())
+    }
+
+    /// OpenCode settles a pending request in its owning session. Permission
+    /// approval applies once. Forms accept native field answers in `data`,
+    /// or `text` for a single string field. The reply resumes the existing turn.
+    async fn respond(
+        &self,
+        request_id: &str,
+        response: AgentResponse,
+        options: &AgentControlOptions,
+    ) -> BoxliteResult<AgentTurnState> {
+        check_control_options("agent.respond", options)?;
+        let kind =
+            RequestKind::from_id(request_id).ok_or_else(|| self.missing_request(request_id))?;
+        let native = self.list_pending(kind).await?;
+        let request = native["data"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|request| request["id"] == request_id)
+            .ok_or_else(|| self.missing_request(request_id))?;
+        let owner = request["sessionID"]
+            .as_str()
+            .filter(|id| is_session_id(id))
+            .ok_or_else(|| self.missing_request(request_id))?;
+        let turn_id = self.request_turn(kind, request, owner).await?;
+        let body = kind.reply_body(request, response)?;
+        self.server
+            .client
+            .post(&kind.reply_path(owner, request_id), &body)
+            .await?;
+        self.turn(&turn_id).await
     }
 
     /// Durably admit `text` under a minted input ID; the snapshot reports the admission.
@@ -350,19 +454,7 @@ impl Session {
         let mut newer = Vec::new();
         let mut cursor: Option<String> = None;
         for _ in 0..HISTORY_MAX_PAGES {
-            let path = match &cursor {
-                None => format!(
-                    "/api/session/{}/message?order=desc&limit={HISTORY_PAGE}",
-                    self.id
-                ),
-                // A cursor carries its page order, and OpenCode rejects a
-                // request that also names `order`.
-                Some(cursor) => format!(
-                    "/api/session/{}/message?limit={HISTORY_PAGE}&cursor={cursor}",
-                    self.id
-                ),
-            };
-            let page = self.server.client.get(&path).await?;
+            let page = self.history_page(cursor.as_deref()).await?;
             let messages = page["data"].as_array().cloned().unwrap_or_default();
             for message in &messages {
                 // Only an input is a turn; other message IDs are not.
@@ -383,6 +475,97 @@ impl Session {
         Err(self.missing_turn(turn_id))
     }
 
+    async fn history_page(&self, cursor: Option<&str>) -> BoxliteResult<Value> {
+        // A cursor carries its page order, so a subsequent request omits `order`.
+        let page = cursor.map_or_else(
+            || format!("order=desc&limit={HISTORY_PAGE}"),
+            |cursor| format!("limit={HISTORY_PAGE}&cursor={cursor}"),
+        );
+        self.server
+            .client
+            .get(&format!("/api/session/{}/message?{page}", self.id))
+            .await
+    }
+
+    /// Find the running root turn that owns this request. The same step and
+    /// child attribution used in turn snapshots applies before any write.
+    async fn request_turn(
+        &self,
+        kind: RequestKind,
+        request: &Value,
+        owner: &str,
+    ) -> BoxliteResult<String> {
+        let mut cursor = None;
+        let mut newer = Vec::new();
+        let mut owners = SubagentOwners::default();
+        let request_id = request["id"].as_str().unwrap_or_default();
+        for _ in 0..HISTORY_MAX_PAGES {
+            let page = self.history_page(cursor.as_deref()).await?;
+            let Some(messages) = page["data"].as_array().filter(|items| !items.is_empty()) else {
+                break;
+            };
+            for input in messages {
+                if input["type"] == "idle" {
+                    return Err(self.missing_request(request_id));
+                }
+                if let Some(turn_id) = input["id"].as_str().filter(|_| input["type"] == "user") {
+                    newer.reverse();
+                    let observed = observe(turn_id, &newer);
+                    newer.reverse();
+                    let window = TurnWindow {
+                        started: input["time"]["created"].as_f64().unwrap_or(f64::MAX),
+                        next_input: observed.next_input,
+                        continued: &observed.continued,
+                    };
+                    if observed.status == AgentTurnStatus::Running
+                        && owners
+                            .request_blocks_turn(
+                                self,
+                                (owner, kind.source_message(request)),
+                                &observed.steps,
+                                window,
+                            )
+                            .await?
+                    {
+                        return Ok(turn_id.to_owned());
+                    }
+                }
+                newer.push(input.clone());
+            }
+            let Some(next) = page["cursor"]["next"]
+                .as_str()
+                .filter(|next| is_url_safe(next))
+            else {
+                break;
+            };
+            cursor = Some(next.to_owned());
+        }
+        Err(self.missing_request(request_id))
+    }
+
+    fn missing_request(&self, request_id: &str) -> BoxliteError {
+        BoxliteError::NotFound(format!(
+            "pending request {request_id:?} not found in agent {}",
+            self.id
+        ))
+    }
+
+    /// OpenCode lists pending requests in a project location. Use the
+    /// session's directory so that it works when the service started elsewhere.
+    async fn list_pending(&self, kind: RequestKind) -> BoxliteResult<Value> {
+        let path = kind.list_path();
+        let client = &self.server.client;
+        match &self.directory {
+            Some(directory) => {
+                let directory = urlencoding::encode(directory);
+                client
+                    .get(&format!("{path}?location%5Bdirectory%5D={directory}"))
+                    .await
+            }
+            None => client.get(path).await,
+        }
+    }
+
     /// Pending permissions and questions that block this turn: those naming
     /// one of its steps, and those in subagent sessions the turn claims.
     async fn pending_requests(
@@ -391,9 +574,8 @@ impl Session {
         steps: &[String],
         window: TurnWindow<'_>,
     ) -> BoxliteResult<Vec<AgentRequest>> {
-        let client = &self.server.client;
-        let permissions = client.get("/api/permission/request").await?;
-        let forms = client.get("/api/form").await?;
+        let permissions = self.list_pending(RequestKind::Permission).await?;
+        let forms = self.list_pending(RequestKind::Question).await?;
         let candidates = permissions["data"]
             .as_array()
             .into_iter()
@@ -420,14 +602,10 @@ impl Session {
             let Some(session_id) = session_id.as_str() else {
                 continue;
             };
-            let blocks_turn = if session_id == self.id {
-                message_id
-                    .as_str()
-                    .is_some_and(|id| steps.iter().any(|step| step == id))
-            } else {
-                owners.claimed_by(self, session_id, window).await?
-            };
-            if blocks_turn {
+            if owners
+                .request_blocks_turn(self, (session_id, message_id), steps, window)
+                .await?
+            {
                 requests.push(kind.request(turn_id, native));
             }
         }
@@ -479,6 +657,21 @@ struct SubagentOwners {
 }
 
 impl SubagentOwners {
+    async fn request_blocks_turn(
+        &mut self,
+        agent: &Session,
+        (session_id, message_id): (&str, &Value),
+        steps: &[String],
+        window: TurnWindow<'_>,
+    ) -> BoxliteResult<bool> {
+        if session_id == agent.id {
+            return Ok(message_id
+                .as_str()
+                .is_some_and(|id| steps.iter().any(|step| step == id)));
+        }
+        self.claimed_by(agent, session_id, window).await
+    }
+
     async fn claimed_by(
         &mut self,
         agent: &Session,
@@ -530,6 +723,61 @@ enum RequestKind {
 }
 
 impl RequestKind {
+    fn from_id(id: &str) -> Option<Self> {
+        if has_native_shape(id, "per_") {
+            Some(Self::Permission)
+        } else if has_native_shape(id, "frm_") {
+            Some(Self::Question)
+        } else {
+            None
+        }
+    }
+
+    fn list_path(self) -> &'static str {
+        match self {
+            Self::Permission => "/api/permission/request",
+            Self::Question => "/api/form",
+        }
+    }
+
+    fn source_message(self, request: &Value) -> &Value {
+        match self {
+            Self::Permission => &request["source"]["messageID"],
+            Self::Question => &request["metadata"]["tool"]["messageID"],
+        }
+    }
+
+    fn reply_path(self, owner: &str, request_id: &str) -> String {
+        let resource = match self {
+            Self::Permission => "permission",
+            Self::Question => "form",
+        };
+        format!("/api/session/{owner}/{resource}/{request_id}/reply")
+    }
+
+    fn reply_body(self, request: &Value, response: AgentResponse) -> BoxliteResult<Value> {
+        match (self, response) {
+            (Self::Permission, AgentResponse::Permission { approved }) => {
+                Ok(json!({ "decision": if approved { "once" } else { "reject" } }))
+            }
+            (Self::Question, AgentResponse::Answer { text, data }) => {
+                let answer = match data {
+                    Some(data) if data.get() != "null" => serde_json::from_str(data.get())?,
+                    _ => text_form_answer(request, &text)?,
+                };
+                if !answer.is_object() {
+                    return Err(BoxliteError::InvalidArgument(
+                        "OpenCode form answer data must be an object keyed by field".into(),
+                    ));
+                }
+                Ok(json!({ "answer": answer }))
+            }
+            _ => Err(BoxliteError::InvalidArgument(
+                "response type does not match the OpenCode request".into(),
+            )),
+        }
+    }
+
     /// A pending permission (e.g. `read` of `.env`) or form (e.g. the question tool).
     fn request(self, turn_id: &str, native: &Value) -> AgentRequest {
         let kind = match self {
@@ -560,6 +808,18 @@ impl RequestKind {
             kind,
         }
     }
+}
+
+fn text_form_answer(request: &Value, text: &str) -> BoxliteResult<Value> {
+    if let Some([field]) = request["fields"].as_array().map(Vec::as_slice)
+        && field["type"] == "string"
+        && let Some(key) = field["key"].as_str()
+    {
+        return Ok(json!({ (key): text }));
+    }
+    Err(BoxliteError::InvalidArgument(
+        "OpenCode form requires structured answer data keyed by field".into(),
+    ))
 }
 
 /// Validated `agents.create` options as the native session body.
@@ -603,16 +863,12 @@ impl SessionRequest {
     }
 }
 
-/// Rules appended after OpenCode's own, so they win. Its defaults ask before
-/// reading `.env` files, and the question tool asks the user; nobody can
-/// answer through BoxLite yet, and a pending ask keeps the session busy, so
-/// every later input would wait behind it. Denied, the tool call fails fast.
+/// Keep secret files blocked even for callers who can approve tool requests.
 fn session_rules() -> Value {
     json!([
         { "action": "read", "resource": "*.env", "effect": "deny" },
         { "action": "read", "resource": "*.env.*", "effect": "deny" },
         { "action": "read", "resource": "*.env.example", "effect": "allow" },
-        { "action": "question", "resource": "*", "effect": "deny" },
     ])
 }
 
@@ -841,6 +1097,8 @@ fn capabilities() -> AgentCapabilities {
         operations: [
             "agents.create",
             "agents.get",
+            "agent.close",
+            "agent.respond",
             "agent.send",
             "agent.get_turn",
             "agent.events",
@@ -848,6 +1106,8 @@ fn capabilities() -> AgentCapabilities {
             "agent.capabilities",
             "turn.wait",
             "turn.state",
+            "turn.steer",
+            "turn.interrupt",
         ]
         .map(String::from)
         .to_vec(),
@@ -900,6 +1160,13 @@ fn reject_unsupported(operation: &str, options: &[(&str, bool)]) -> BoxliteResul
         ))),
         None => Ok(()),
     }
+}
+
+fn check_control_options(operation: &str, options: &AgentControlOptions) -> BoxliteResult<()> {
+    reject_unsupported(
+        operation,
+        &[("idempotency_key", options.idempotency_key.is_some())],
+    )
 }
 
 /// A mutation whose retried request still failed may or may not have been
@@ -980,6 +1247,44 @@ enum ServiceState {
 /// signal. So a pid counts only while it runs `opencode serve --service`, and a
 /// stale registration is deleted before any setting changes. A live service at
 /// another address is left alone and reported.
+async fn managed_binary_directory(
+    box_backend: &dyn BoxBackend,
+) -> BoxliteResult<Option<&'static str>> {
+    use boxlite_shared::constants::{managed_opencode, mount_tags};
+    let directory = managed_opencode::CONTAINER_DIRECTORY;
+    let script = format!(
+        r#"while IFS=' ' read -r id parent device root path options rest; do
+  [ "$path" = '{directory}' ] || continue
+  case ",$options," in *,ro,*) ;; *) continue ;; esac
+  case " $rest " in
+    *' - virtiofs {tag} '*) echo managed; break ;;
+  esac
+done </proc/self/mountinfo"#,
+        tag = mount_tags::OPENCODE,
+    );
+    let mount = run(
+        box_backend,
+        BoxCommand::new("sh")
+            .args(["-c", &script])
+            .timeout(READY_TIMEOUT),
+    )
+    .await?;
+    if mount.0 != 0 || mount.1.trim() != "managed" {
+        return Ok(None);
+    }
+    let version = run(
+        box_backend,
+        BoxCommand::new("sh")
+            .args(["-c", "opencode --version 2>/dev/null"])
+            .timeout(READY_TIMEOUT),
+    )
+    .await;
+    if matches!(version, Ok((0, value)) if value.trim() == SUPPORTED_VERSION) {
+        return Ok(None);
+    }
+    Ok(Some(directory))
+}
+
 async fn setup(
     box_backend: &dyn BoxBackend,
     shell: &Shell<'_>,
@@ -1014,30 +1319,44 @@ else
 fi
 opencode service get password"#
     );
-    let command = shell.command(&script).timeout(SETUP_TIMEOUT);
-    let (exit_code, reply) = run(box_backend, command).await?;
+    let (exit_code, reply) = shell.run(box_backend, &script, SETUP_TIMEOUT).await?;
     if exit_code != 0 {
         return Err(BoxliteError::Execution(format!(
-            "could not prepare the OpenCode service (exit code {exit_code}); the Box must provide OpenCode {SUPPORTED_VERSION} and sh"
+            "could not prepare the OpenCode service (exit code {exit_code}); check the managed OpenCode mount, or install OpenCode {SUPPORTED_VERSION} on PATH with sh, sed, tr and rm"
         )));
     }
     parse_setup(&reply)
 }
 
-/// Runs `sh` scripts that call `opencode`, with an installed copy's folder
-/// first on `PATH` when there is one.
+/// Runs OpenCode service commands with a shared home and CLI selection.
 struct Shell<'a> {
     bin_dir: Option<&'a str>,
 }
 
 impl Shell<'_> {
     fn command(&self, script: &str) -> BoxCommand {
-        // The folder is BoxLite's `/opt/boxlite/agents/opencode/<sha256>`; no quoting needed.
         let script = match self.bin_dir {
-            Some(dir) => format!("PATH={dir}:$PATH; export PATH\n{script}"),
-            None => script.to_owned(),
+            Some(dir) => format!("{SERVICE_HOME}\nPATH={dir}:$PATH; export PATH\n{script}"),
+            None => format!("{SERVICE_HOME}\n{script}"),
         };
         BoxCommand::new("sh").args(["-c", script.as_str()])
+    }
+
+    async fn run(
+        &self,
+        box_backend: &dyn BoxBackend,
+        script: &str,
+        timeout: Duration,
+    ) -> BoxliteResult<(i32, String)> {
+        let (exit_code, reply) = run(box_backend, self.command(script).timeout(timeout)).await?;
+        if exit_code == 78 && reply.trim() == "missing-home" {
+            return Err(BoxliteError::InvalidState(
+                "Cannot start OpenCode because the Box user has no configured home directory. \
+                 Set HOME to a directory writable by that user when creating the Box."
+                    .into(),
+            ));
+        }
+        Ok((exit_code, reply))
     }
 }
 

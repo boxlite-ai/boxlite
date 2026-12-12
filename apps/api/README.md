@@ -2046,7 +2046,9 @@ both waiting for the 60-second user entry to expire.
 API process, holding one HTTP and one HTTPS agent for runner forwarding only. Each
 protocol is capped at 512 total sockets, with at most 64 sockets and 16 free sockets per
 runner origin; upgraded WebSocket sockets leave the free pool for their lifetime.
-File transfers use a second pair of agents with the same bounds. A transfer holds its
+File transfers and Agent event subscriptions use a second pair of agents with the same
+bounds. Long-lived event streams leave the management pool available for submitting
+turns and reading their state. A transfer holds its
 socket for the whole upload or download and `proxyFiles` sets no upstream timeout, and
 a queued request's proxy timeout only starts once Node assigns it a socket, so without
 its own pool a runner serving 64 large transfers would hold every exec and termination

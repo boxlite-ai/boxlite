@@ -5,6 +5,7 @@ use super::http::EventParser;
 use super::*;
 use crate::agents::{Agent, AgentWaitOptions};
 use crate::litebox::{BoxConnection, BoxTunnel, TunnelOptions};
+use base64::Engine;
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::Mutex;
@@ -85,12 +86,16 @@ impl BoxNetworkBackend for StalledServer {
 type Requests = Arc<Mutex<Vec<String>>>;
 
 fn scripted_session(responses: Vec<String>) -> (Session, Requests) {
+    scripted_session_with_password(responses, &uuid::Uuid::new_v4().to_string())
+}
+
+fn scripted_session_with_password(responses: Vec<String>, password: &str) -> (Session, Requests) {
     let backend = Arc::new(ScriptedServer {
         responses: Mutex::new(responses.into()),
         requests: Arc::default(),
     });
     let requests = Arc::clone(&backend.requests);
-    let server = Arc::new(Server::new(backend, "password"));
+    let server = Arc::new(Server::new(backend, password));
     let info = json!({ "id": "ses_test", "model": { "providerID": "fake", "id": "model" } });
     (Session::new(server, &info).unwrap(), requests)
 }
@@ -203,10 +208,181 @@ fn history(newest_first: Vec<Value>) -> String {
 }
 
 #[tokio::test]
+async fn opencode_controls_use_native_session_scope() {
+    let (session, requests) = scripted_session(vec![
+        ok(json!({ "data": {} })),
+        ok(json!({ "interrupted": false })),
+        respond("204 No Content", Value::Null),
+    ]);
+    let state = session.turn_state("msg_earlier", AgentTurnStatus::Completed, None);
+    let agent = Agent::new(session);
+    let turn = agent.turn(state);
+    let control = AgentControlOptions::default();
+
+    let receipt = turn
+        .steer("change direction", control.clone())
+        .await
+        .unwrap();
+    turn.interrupt(control.clone()).await.unwrap();
+    agent.close(control).await.unwrap();
+
+    assert_eq!(receipt.turn_id, "msg_earlier");
+    assert_eq!(receipt.status, AgentSteeringStatus::Accepted);
+    assert!(is_message_id(&receipt.id));
+    assert_eq!(
+        request_lines(&requests),
+        [
+            "POST /api/session/ses_test/prompt HTTP/1.1",
+            "POST /api/session/ses_test/interrupt HTTP/1.1",
+            "DELETE /api/session/ses_test HTTP/1.1",
+        ]
+    );
+    let requests = requests.lock().unwrap();
+    assert_eq!(
+        body_of(&requests[0]),
+        json!({ "id": receipt.id, "text": "change direction", "delivery": "steer" })
+    );
+    assert_eq!(body_of(&requests[1]), json!({}));
+}
+
+#[tokio::test]
+async fn opencode_replies_use_the_pending_request_owner_and_native_payload() {
+    for (id, request, reply, expected) in [
+        (
+            "per_own",
+            json!({ "source": {"messageID": "msg_step"} }),
+            AgentResponse::Permission { approved: true },
+            json!({ "decision": "once" }),
+        ),
+        (
+            "per_own",
+            json!({}),
+            AgentResponse::Permission { approved: false },
+            json!({ "decision": "reject" }),
+        ),
+        (
+            "frm_own",
+            json!({ "metadata": { "tool": { "messageID": "msg_step" } }, "fields": [{ "key": "q0", "type": "string" }] }),
+            AgentResponse::Answer {
+                text: "A".into(),
+                data: None,
+            },
+            json!({ "answer": { "q0": "A" } }),
+        ),
+        (
+            "frm_own",
+            json!({ "metadata": { "tool": { "messageID": "msg_step" } } }),
+            AgentResponse::Answer {
+                text: String::new(),
+                data: Some(
+                    serde_json::value::RawValue::from_string(r#"{"q0":["A"],"q1":false}"#.into())
+                        .unwrap(),
+                ),
+            },
+            json!({ "answer": { "q0": ["A"], "q1": false } }),
+        ),
+    ] {
+        let child = expected["decision"] == "reject";
+        let owner = if child { "ses_child" } else { "ses_test" };
+        let mut request = request;
+        request["id"] = json!(id);
+        request["sessionID"] = json!(owner);
+        let mut responses = vec![
+            ok(json!({ "data": [request] })),
+            history(vec![assistant("msg_step", "", None), user("msg_1", 10.0)]),
+        ];
+        if child {
+            responses.push(ok(
+                json!({ "data": { "parentID": "ses_test", "time": { "created": 11.0 } } }),
+            ));
+        }
+        responses.extend([
+            respond("204 No Content", Value::Null),
+            empty(),
+            history(vec![idle("succeeded"), user("msg_1", 10.0)]),
+        ]);
+        let (session, requests) = scripted_session(responses);
+        let session = Session::new(
+            session.server,
+            &json!({ "id": "ses_test", "location": { "directory": "/work/a &b+" } }),
+        )
+        .unwrap();
+        let turn = Agent::new(session)
+            .respond(id, reply, AgentControlOptions::default())
+            .await
+            .unwrap();
+        let snapshot = turn.state().unwrap();
+        assert_eq!(snapshot.id, "msg_1");
+        assert_eq!(snapshot.status, AgentTurnStatus::Completed);
+        let resource = if id.starts_with("per_") {
+            "permission"
+        } else {
+            "form"
+        };
+        let expected_list = if resource == "permission" {
+            "/api/permission/request"
+        } else {
+            "/api/form"
+        };
+        assert_eq!(
+            request_lines(&requests)[0],
+            format!("GET {expected_list}?location%5Bdirectory%5D=%2Fwork%2Fa%20%26b%2B HTTP/1.1")
+        );
+        let request = format!("POST /api/session/{owner}/{resource}/{id}/reply HTTP/1.1");
+        let requests = requests.lock().unwrap();
+        let posted = requests
+            .iter()
+            .find(|received| received.lines().next() == Some(&request))
+            .unwrap();
+        assert_eq!(body_of(posted), expected);
+    }
+}
+
+#[tokio::test]
+async fn opencode_rejects_replies_for_unrelated_sessions_and_mismatched_types() {
+    for (owner, is_not_found) in [("ses_sibling", true), ("ses_test", false)] {
+        let (session, requests) = scripted_session(vec![
+            ok(
+                json!({ "data": [{ "id": "per_own", "sessionID": owner, "source": { "messageID": "msg_step" } }] }),
+            ),
+            history(vec![
+                assistant("msg_step", "", None),
+                user("msg_1", 10.0),
+                idle("succeeded"),
+            ]),
+            ok(json!({ "data": {} })),
+        ]);
+        let reply = AgentResponse::Answer {
+            text: "yes".into(),
+            data: None,
+        };
+        let error = Agent::new(session)
+            .respond("per_own", reply, AgentControlOptions::default())
+            .await
+            .unwrap_err();
+        if is_not_found {
+            assert!(matches!(error, BoxliteError::NotFound(_)), "{error}");
+        } else {
+            assert!(matches!(error, BoxliteError::InvalidArgument(_)), "{error}");
+        }
+        assert!(
+            request_lines(&requests)
+                .iter()
+                .all(|request| request.starts_with("GET "))
+        );
+    }
+}
+
+#[tokio::test]
 async fn send_queues_text_under_a_minted_id_with_the_password() {
-    let (session, requests) = scripted_session(vec![ok(
-        json!({ "data": { "type": "user", "delivery": "queue" } }),
-    )]);
+    // The extra byte makes the Basic credentials require Base64 padding.
+    let password = format!("{}x", uuid::Uuid::new_v4());
+    let (session, requests) = scripted_session_with_password(
+        vec![ok(
+            json!({ "data": { "type": "user", "delivery": "queue" } }),
+        )],
+        &password,
+    );
 
     let state = session
         .send("hello", &AgentSendOptions::default())
@@ -223,10 +399,15 @@ async fn send_queues_text_under_a_minted_id_with_the_password() {
         request.starts_with("POST /api/session/ses_test/prompt HTTP/1.1"),
         "{request}"
     );
-    // base64("opencode:password")
+    let credentials = header(&request, "authorization")
+        .unwrap()
+        .strip_prefix("Basic ")
+        .unwrap();
     assert_eq!(
-        header(&request, "authorization"),
-        Some("Basic b3BlbmNvZGU6cGFzc3dvcmQ=")
+        base64::engine::general_purpose::STANDARD
+            .decode(credentials)
+            .unwrap(),
+        format!("opencode:{password}").as_bytes()
     );
     assert_eq!(
         body_of(&request),
@@ -742,7 +923,8 @@ async fn opening_events_times_out_when_an_error_body_stalls() {
         head,
         head_sent: Arc::clone(&head_sent),
     };
-    let server = Arc::new(Server::new(Arc::new(backend), "password"));
+    let password = uuid::Uuid::new_v4().to_string();
+    let server = Arc::new(Server::new(Arc::new(backend), &password));
     let info = json!({ "id": "ses_test", "model": { "providerID": "fake", "id": "model" } });
     let session = Session::new(server, &info).unwrap();
     let options = AgentEventsOptions::default();
@@ -1042,9 +1224,8 @@ fn session_request_mints_an_id_and_maps_model_and_directory() {
             { "action": "read", "resource": "*.env", "effect": "deny" },
             { "action": "read", "resource": "*.env.*", "effect": "deny" },
             { "action": "read", "resource": "*.env.example", "effect": "allow" },
-            { "action": "question", "resource": "*", "effect": "deny" },
         ]),
-        "asks nobody can answer are denied"
+        "secret files stay blocked even with question and permission replies enabled"
     );
 
     options.config.model = Some("model-without-provider".into());
@@ -1069,6 +1250,73 @@ fn only_verified_versions_are_accepted() {
             "{version}"
         );
     }
+}
+
+#[test]
+fn service_shell_exports_the_box_users_home() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tools = tempfile::tempdir().unwrap();
+    let id = tools.path().join("id");
+    std::fs::write(&id, "#!/bin/sh\nprintf '0\\n'\n").unwrap();
+    std::fs::set_permissions(&id, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let accounts = std::fs::read_to_string("/etc/passwd").unwrap();
+    let home = accounts
+        .lines()
+        .filter_map(|line| line.strip_prefix("root:"))
+        .find_map(|account| account.split(':').nth(4))
+        .unwrap();
+
+    let shell = Shell {
+        bin_dir: Some(tools.path().to_str().unwrap()),
+    };
+    let command = shell.command(r#"sh -uc 'printf "%s\n" "$HOME"'"#);
+    let output = std::process::Command::new(&command.command)
+        .args(&command.args)
+        .env("PATH", format!("{}:/bin:/usr/bin", tools.path().display()))
+        .env_remove("HOME")
+        .env_remove("XDG_STATE_HOME")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "service command failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim_end(), home);
+
+    let output = std::process::Command::new(&command.command)
+        .args(&command.args)
+        .env("HOME", "/workspace/configured-home")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim_end(),
+        "/workspace/configured-home"
+    );
+
+    std::fs::write(&id, "#!/bin/sh\nprintf '4294967294\\n'\n").unwrap();
+    let command = shell.command(r#"printf '%s\n' "$XDG_STATE_HOME""#);
+    let mut process = std::process::Command::new(&command.command);
+    process
+        .args(&command.args)
+        .env("PATH", format!("{}:/bin:/usr/bin", tools.path().display()))
+        .env_remove("HOME")
+        .env_remove("XDG_STATE_HOME");
+    let output = process.output().unwrap();
+    assert_eq!(output.status.code(), Some(78));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "missing-home\n");
+
+    let output = process
+        .env("XDG_STATE_HOME", "/workspace/state")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "/workspace/state\n"
+    );
 }
 
 #[test]
