@@ -382,6 +382,9 @@ tests run in hosted CI for infrastructure, workflow and relevant Make changes on
 and remain available through `make test:apps:infra` and the local pre-push check;
 `make test:apps:infra-config` explicitly installs and type-checks the SST configuration.
 
+Infrastructure tests that run Linux-only runner scripts, such as the E2E disk cleanup, skip on
+other hosts with a stated reason. Hosted CI runs them on Linux.
+
 ## Release dependency preflight
 
 `Release dependency audit` runs on PRs targeting `main` whose title starts with
