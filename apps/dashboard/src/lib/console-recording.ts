@@ -41,11 +41,23 @@ export const recordingOptions: Partial<PostHogConfig> = {
   },
 }
 
-/** Passes only recordings and exceptions, only while granted, with URLs reduced to templates. */
+// The recorder adds the whole SDK config, `request_headers` included, as this custom event.
+const isRecordedConfig = (entry: { type?: number; data?: { tag?: string } }) =>
+  entry?.type === 5 && entry.data?.tag === '$posthog_config'
+
+/**
+ * Passes only recordings and exceptions, only while granted, with URLs reduced to templates.
+ * The returned event omits the `$set` / `$set_once` person envelope, which carries first-visit URLs.
+ */
 export function beforeSend(event: CaptureResult | null): CaptureResult | null {
   if (!granted || !event || !forwardedEvents.has(event.event)) return null
-  if (event.event !== '$exception') return event
   const properties = { ...event.properties }
+  const sent = { uuid: event.uuid, event: event.event, timestamp: event.timestamp, properties }
+  if (event.event === '$snapshot') {
+    properties.$snapshot_data = properties.$snapshot_data?.filter?.((entry: never) => !isRecordedConfig(entry))
+    return sent
+  }
+  for (const key of Object.keys(properties)) if (key.startsWith('$session_entry_')) delete properties[key]
   for (const key of droppedProperties) delete properties[key]
   properties.$current_url = templateUrl(String(properties.$current_url ?? ''))
   properties.$pathname = consolePage(String(properties.$pathname ?? '')) ?? ''
@@ -53,7 +65,7 @@ export function beforeSend(event: CaptureResult | null): CaptureResult | null {
     ...entry,
     value: entry.value?.replace(urlSuffix, '$1'),
   }))
-  return { uuid: event.uuid, event: event.event, timestamp: event.timestamp, properties }
+  return sent
 }
 
 /**

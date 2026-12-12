@@ -73,6 +73,35 @@ describe('Console recording', () => {
     })
   })
 
+  it('drops the recorded SDK config and person properties from recordings', () => {
+    startConsoleRecording(fakePostHog() as unknown as PostHog, relay, 'token')
+    const meta = { type: 4, data: { href: 'https://console.test/dashboard/apps/:appId' } }
+    const config = {
+      type: 5,
+      data: { tag: '$posthog_config', payload: { config: { request_headers: { Authorization: 'Bearer token' } } } },
+    }
+    const sent = beforeSend({ ...event('$snapshot', { $snapshot_data: [meta, config] }), $set: { plan: 'x' } })
+    expect(sent).toEqual({
+      uuid: 'u',
+      event: '$snapshot',
+      timestamp: undefined,
+      properties: { $snapshot_data: [meta] },
+    })
+    expect(JSON.stringify(sent)).not.toContain('Bearer')
+  })
+
+  it('drops session entry URLs and referrers from exceptions', () => {
+    startConsoleRecording(fakePostHog() as unknown as PostHog, relay, 'token')
+    const sent = beforeSend(
+      event('$exception', {
+        $session_entry_url: 'https://console.test/dashboard/apps/a1?token=secret',
+        $session_entry_referrer: 'https://mail.example/inbox',
+        $session_entry_utm_source: 'mail',
+      }),
+    )
+    expect(Object.keys(sent?.properties ?? {}).filter((key) => key.startsWith('$session_entry_'))).toEqual([])
+  })
+
   it('moves every posthog-js host to the relay together with the token, and back', () => {
     const posthog = fakePostHog()
     startConsoleRecording(posthog as unknown as PostHog, relay, 'token')
