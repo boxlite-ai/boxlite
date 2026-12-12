@@ -330,6 +330,8 @@ const scenarios = [
   'leaves an idle set parked on rollover after confirmed deletion',
   'parks an idle set on rollover after the original ID disappeared',
   'leaves a session for fresh demand during paged idle recovery',
+  'acknowledges a late completion when the last worker releases first on an idle set',
+  'acknowledges a late completion while the last worker releases on an idle set',
   'retires an idle set when the last worker releases after the absent scan',
   'retires an idle set when the last worker releases during the absent scan',
   'retires an idle set when the last worker releases before the absent scan',
@@ -420,6 +422,10 @@ const scenarios = [
   'returns an undispatched reservation for a deleted set',
   'gives every queued specification a turn beyond the session limit',
   'recovers an occupied label past a full page of sleeping registrations',
+  'keeps a conflicting active worker update unacknowledged',
+  'accepts a late completion if cleanup wins the worker update',
+  'opens a repository session with one App credential',
+  'opens an organization session with one App credential',
   'credits work only to the original JIT runner',
   'rejects conflicting persisted request identities on restore',
   'opens a healthy specification while 64 sessions back off',
@@ -508,10 +514,12 @@ for (const storage of ['sqlite', 'postgres'])
           runners: { kind: 'repository', repository: fixture.repository, allowPrivate: true, allowPublic: false },
         }
         const checksSetRetirement = scenario.includes('an idle set')
+        const checkCredential = scenario.endsWith('with one App credential')
         let source: CredentialSource = { kind: 'pat', repository: 21, token: () => 'local-token' }
         if (
           scenario === 'keeps a replacement job awake when the original job completes during its poll' ||
           checksSetRetirement ||
+          checkCredential ||
           scenario === 'does not retry registration after the only queued job completes during backoff' ||
           scenario === 'checks an organization runner group' ||
           scenario === 'starts an organization worker with the custom resource label'
@@ -530,6 +538,20 @@ for (const storage of ['sqlite', 'postgres'])
             ...scope.installation,
             permissions: { metadata: 'read', actions: 'read', organization_self_hosted_runners: 'write' },
             suspended: false,
+          }
+          if (scenario.startsWith('opens a repository session')) {
+            scope.installation = { id: 1, account: { ...fixture.repository.owner, type: 'User' } }
+            scope.runners = {
+              kind: 'repository',
+              repository: fixture.repository,
+              allowPublic: false,
+              allowPrivate: true,
+            }
+            fixture.installation = {
+              ...scope.installation,
+              permissions: { metadata: 'read', administration: 'write' },
+              suspended: false,
+            }
           }
           const keys = generateKeyPairSync('rsa', { modulusLength: 2048 })
           source = {
@@ -709,7 +731,9 @@ for (const storage of ['sqlite', 'postgres'])
               expect(pool.chargedInSet(9)).toBe(1)
               const [runner] = fixture.runners.values()
               await receive(signedJob(901, 'completed'))
-              fixture.publish(2, 0, [], [{ messageType: 'JobCompleted', runnerName: runner.name, runnerId: runner.id }])
+              const completion = { messageType: 'JobCompleted', runnerName: runner.name, runnerId: runner.id }
+              const late = scenario.startsWith('acknowledges a late completion')
+              fixture.publish(2, 0, [], late ? [] : [completion])
               await until(() => fixture.acknowledged.includes(2), nextTurn)
               const box = boxes.get(runner.name)
               if (!box) throw new Error('Missing Box for the registered runner')
@@ -722,6 +746,54 @@ for (const storage of ['sqlite', 'postgres'])
               expect(pool.chargedInSet(9)).toBe(1)
 
               const ledger = owner['journal']
+              if (late) {
+                const cleanupFirst = scenario.includes('releases first')
+                const resumeWrite = deferred()
+                const advance = ledger.advance.bind(ledger)
+                let pausedWrite = false
+                jest.spyOn(ledger, 'advance').mockImplementation(async (...args) => {
+                  const change = args[3]
+                  if (!pausedWrite && (cleanupFirst ? change.runner?.worked : change.box?.phase === 'absent')) {
+                    pausedWrite = true
+                    await resumeWrite.promise
+                  }
+                  return advance(...args)
+                })
+                const send = () => fixture.publish(3, 0, [], [completion])
+                const ack = () => fixture.acknowledged.includes(3)
+                try {
+                  expect((await ledger.allocation(session.lease, worker.record.key))?.value).toMatchObject({
+                    closing: true,
+                    delivery: 'done',
+                  })
+                  if (cleanupFirst) {
+                    send()
+                    await until(() => pausedWrite || ack(), nextTurn)
+                    await tick()
+                    await settled()
+                    resumeWrite.resolve()
+                    await until(() => ack() || report.mock.calls.length > 0, nextTurn)
+                  } else {
+                    await tick()
+                    await until(() => pausedWrite, nextTurn)
+                    send()
+                    await until(ack, nextTurn)
+                    resumeWrite.resolve()
+                    await settled()
+                  }
+                  expect(report).not.toHaveBeenCalled()
+                  expect(fixture.acknowledged).toEqual([1, 2, 3])
+                  expect(fixture.sessions).toHaveLength(1)
+                  expect((await journal.scope(session.lease, key)).active).toBe(0)
+                  expect(await journal.used(scope.organization)).toBe(0)
+                  expect(pool.chargedInSet(9)).toBe(0)
+                  expect(workers.create).toHaveBeenCalledTimes(1)
+                  expect(workers.deliverJit).toHaveBeenCalledTimes(1)
+                  return
+                } finally {
+                  resumeWrite.resolve()
+                }
+              }
               const release = ledger.release.bind(ledger)
               jest.spyOn(ledger, 'release').mockImplementationOnce(async (...args) => {
                 releasing.resolve()
@@ -1405,6 +1477,15 @@ for (const storage of ['sqlite', 'postgres'])
               release()
               observed.mockRestore()
             }
+            return
+          }
+          if (checkCredential) {
+            stop = start()
+            await until(() => fixture.pollCapacities.length > 0)
+            expect(fixture.requests.filter((r) => r.endsWith('/access_tokens'))).toHaveLength(1)
+            expect(fixture.requests.filter((r) => r.endsWith('/registration-token'))).toHaveLength(1)
+            expect(fixture.requests.filter((r) => r === 'DELETE /installation/token')).toHaveLength(1)
+            expect(fixture.sessions).toHaveLength(1)
             return
           }
           if (checksSetRetirement) {
@@ -3143,7 +3224,7 @@ for (const storage of ['sqlite', 'postgres'])
             expect(await journal.used('tenant')).toBe(1)
             return
           }
-          if (scenario === 'credits work only to the original JIT runner') {
+          if (scenario === 'credits work only to the original JIT runner' || scenario.includes('worker update')) {
             fixture.publish(1, 1)
             await until(() => delivered.size === 1)
             const [runner] = fixture.runners.values()
@@ -3160,6 +3241,30 @@ for (const storage of ['sqlite', 'postgres'])
             )
             await until(() => fixture.acknowledged.includes(2))
             expect((await journal.allocation(policyOwner!, allocationKey))!.value.runner.worked).not.toBe(true)
+            if (scenario.includes('worker update')) {
+              const closing = scenario.startsWith('accepts')
+              if (!listener) throw new Error('Expected a running listener')
+              const ledger = listener['journal']
+              const advance = ledger.advance.bind(ledger)
+              jest.spyOn(ledger, 'advance').mockImplementationOnce(async (...args) => {
+                await journal.advance(args[0], args[1], args[2], { closing })
+                return advance(...args)
+              })
+              fixture.publish(3, 1, [], [{ ...started, messageType: 'JobCompleted' }])
+              await until(() => fixture.acknowledged.includes(3) || report.mock.calls.length > 0, nextTurn)
+              if (closing) {
+                expect(report).not.toHaveBeenCalled()
+                expect(fixture.acknowledged).toContain(3)
+              } else {
+                expect(fixture.acknowledged).not.toContain(3)
+                expect(report).toHaveBeenCalledWith(
+                  expect.any(Error),
+                  'scale-set-session',
+                  expect.objectContaining({ stage: 'record-work', errorType: 'StateConflict', messageId: 3 }),
+                )
+              }
+              return
+            }
             fixture.publish(3, 1, [], [started, { ...started, messageType: 'JobCompleted' }])
             await until(() => fixture.acknowledged.includes(3))
             expect((await journal.allocation(policyOwner!, allocationKey))!.value.runner.worked).toBe(true)
@@ -3217,7 +3322,14 @@ for (const storage of ['sqlite', 'postgres'])
             const context = { scope: scopeKey(decodeScope(scope)), scaleSet: 9, label: 'boxlite' }
             const timeline = events.filter((e) => e.event.startsWith('ci-scale-set-'))
             expect(timeline.slice(0, 5)).toMatchObject([
-              { event: 'ci-scale-set-session-opened', ...context, assigned: 0 },
+              {
+                event: 'ci-scale-set-session-opened',
+                ...context,
+                assigned: 0,
+                authorityMs: expect.any(Number),
+                resolveMs: expect.any(Number),
+                openMs: expect.any(Number),
+              },
               { event: 'ci-scale-set-poll-started', ...context, capacity: 2 },
               { event: 'ci-scale-set-message-received', ...context, messageId: 0, offered: 5 },
               {

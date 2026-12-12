@@ -284,11 +284,15 @@ export class ActionsScaleSets {
     )
       throw new Error('Invalid GitHub scale set scope')
   }
-  private async connect(signal?: AbortSignal): Promise<Admin> {
+  /** Use the current authority check's credential only if this session needs a new connection. */
+  async prepare(signal: AbortSignal | undefined, register: () => Promise<string>): Promise<void> {
+    await this.connection(signal, register)
+  }
+  private async connect(signal: AbortSignal | undefined, register: () => Promise<string>): Promise<Admin> {
     let attempt = this.registrationAttempt
     if (attempt?.retry?.retryAt && attempt.retry.retryAt > Date.now()) throw attempt.retry
     if (!attempt || attempt.expires <= Date.now()) {
-      attempt = { token: secret(await this.registration(signal)), expires: Date.now() + 5 * 60_000, attempts: 0 }
+      attempt = { token: secret(await register()), expires: Date.now() + 5 * 60_000, attempts: 0 }
       this.registrationAttempt = attempt
     }
     let response: unknown
@@ -323,9 +327,9 @@ export class ActionsScaleSets {
     if (url.search) return invalid()
     return (this.admin = { url, token: admin, expires: claims.exp * 1000 })
   }
-  private async connection(signal?: AbortSignal) {
+  private async connection(signal?: AbortSignal, register = () => this.registration(signal)) {
     if (this.admin && this.admin.expires > Date.now() + 60_000) return this.admin
-    return (this.refreshing ??= this.connect(signal).finally(() => {
+    return (this.refreshing ??= this.connect(signal, register).finally(() => {
       this.refreshing = undefined
     }))
   }

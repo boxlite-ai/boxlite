@@ -237,6 +237,17 @@ describe('CI shared credential ownership', () => {
     expect(posts()).toHaveLength(2)
     await second.close()
   })
+  it('keeps rejected catalog reads out of the issuance journal', async () => {
+    const fetch = global.fetch
+    global.fetch = jest.fn(async (input, options) => {
+      if (new URL(String(input)).pathname === '/app/installations/7')
+        return Response.json({ ...installation, suspended_at: '2026-01-01T00:00:00Z' })
+      return fetch(input, options)
+    })
+    await expect(provider.open({ kind: 'catalog' })).rejects.toThrow('installation authority changed')
+    expect(posts()).toHaveLength(0)
+    expect(await state.scan(lease, { prefix: 'credential/' })).toEqual([])
+  })
   it('retains an unknown issuance intent and defers an immediate remint', async () => {
     failIssue = true
     await expect(provider.open({ kind: 'jobs', repository: 11 })).rejects.toMatchObject({ uncertain: true })

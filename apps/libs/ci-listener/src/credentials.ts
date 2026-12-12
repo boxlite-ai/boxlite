@@ -83,17 +83,26 @@ export class ListenerCredentials {
           ...(this.lease.deployment === undefined ? {} : { deployment: this.lease.deployment }),
         },
       }
-      const [intent] = await this.state.commit(this.lease, [{ key: recordKey, expected: null, payload }])
+      let intent: StateRecord | undefined
+      const persist = async () => {
+        if (this.closed) throw new Error('GitHub credential provider is closed')
+        const [record] = await this.state.commit(this.lease, [{ key: recordKey, expected: null, payload }])
+        intent = record
+      }
+      // Catalog discovery uses the installation GET as its preflight. A denied binding has no mint to journal.
+      const preflight = source.kind === 'app' && purpose.kind === 'catalog'
+      if (!preflight) await persist()
       let credential: GitHubCredential
       try {
         credential =
           source.kind === 'app'
-            ? await source.app.issue(source.installation, purpose, signal)
+            ? await source.app.issue(source.installation, purpose, signal, preflight ? persist : undefined)
             : GitHubCredential.personal(await source.token())
       } catch (error) {
         this.retryAt.set(key, Date.now() + 60_000)
         throw error
       }
+      if (!intent) throw new Error('Missing GitHub credential issuance intent')
       created = { record: intent, credential }
       this.held.set(key, created)
       const [issued] = await this.state.commit(this.lease, [

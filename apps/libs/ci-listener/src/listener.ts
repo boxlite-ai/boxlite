@@ -23,13 +23,20 @@ import { WorkQueue } from './execution/work-queue'
 
 export interface ListenerBackend extends PoolBackend {
   readonly scaleSets: ActionsScaleSets
-  scaleSetAuthority(signal: AbortSignal): Promise<ReadonlySet<string>>
+  scaleSetAuthority(signal: AbortSignal, purpose?: 'open'): Promise<ReadonlySet<string>>
   close(): Promise<void>
 }
 export type ListenerEvent =
   | WorkerEvent
   | ScaleSetEvent
   | { event: 'ci-listener-inbox'; level: 'info'; queued: number; elapsedMs: number }
+  | {
+      event: 'ci-listener-discovery'
+      level: 'info'
+      stage: 'index' | 'catalog'
+      installation?: number
+      elapsedMs: number
+    }
   | {
       event: 'ci-job-notification'
       level: 'info'
@@ -73,6 +80,8 @@ interface Session {
   current: Map<string, ExecutionScope>
   discoveryAt: number
   discoveryPending: boolean
+  discoveryChanged?: boolean
+  waitingForDiscovery?: boolean
   unresolved?: ReadonlyMap<string, number>
 }
 export interface ListenerOptions {
@@ -93,6 +102,7 @@ export class Listener {
   private running = false
   private readonly retiring = new Set<Runtime>()
   private wake?: () => void
+  private receivedDuringCycle = false
   constructor(private readonly options: ListenerOptions) {
     this.journal = new ExecutionJournal(options.state)
     this.credentials = new CredentialCollector(options.state)
@@ -132,6 +142,7 @@ export class Listener {
         status: captured.observation.status,
         result,
       })
+    if (result === 'stored') this.receivedDuringCycle = true
     this.wake?.()
     return result
   }
@@ -264,6 +275,8 @@ export class Listener {
     try {
       while (!signal.aborted) {
         try {
+          this.receivedDuringCycle = false
+          session.discoveryChanged = false
           await this.cycle(session, signal)
           try {
             await this.credentials.step(lease)
@@ -275,7 +288,9 @@ export class Listener {
           if (lostOwnership(error)) throw error
           if (!signal.aborted) this.options.host.report(error, 'listener-cycle')
         }
-        if (!signal.aborted) await this.wait(signal)
+        // A webhook or catalog can arrive after the snapshot but before wait installs its callback.
+        if (!signal.aborted && !this.receivedDuringCycle && !(session.waitingForDiscovery && session.discoveryChanged))
+          await this.wait(signal)
       }
       if (renewalError) throw renewalError
     } catch (error) {
@@ -367,6 +382,7 @@ export class Listener {
     if (!first) session.setWork.inboxRead++
     const records = await this.options.state.recover(lease, 100000, first ? ['wake/'] : ['notice/', 'wake/'])
     const wakes = records.filter((row) => row.key.startsWith('wake/'))
+    const settled = new Set<StateRecord>()
     for (const row of wakes) this.validateWake(row)
     const inventory = wakes.filter((row) => {
         const hint = row.payload as { installationId: number; accountId: number; repositoryId: number }
@@ -385,6 +401,13 @@ export class Listener {
       const discovery = await this.options.host
           .discover({ ...lease }, signal, {
             refresh,
+            onProgress: (stage, elapsedMs, installation) => {
+              if (signal.aborted) return
+              session.discoveryChanged = true
+              if (session.waitingForDiscovery) this.wake?.()
+              if (stage === 'index' || session.waitingForDiscovery)
+                this.observe({ event: 'ci-listener-discovery', level: 'info', stage, elapsedMs, installation })
+            },
             wakes: inventory.map((row) => {
               const hint = row.payload as { installationId: number; accountId: number; repositoryId: number }
               return {
@@ -478,6 +501,7 @@ export class Listener {
         )
           throw new StateCorrupt()
         await this.settle(lease, wake)
+        settled.add(wake)
       }
     }
     session.savedSets ??= await ScaleSetController.recover(this.options.state, lease)
@@ -496,6 +520,11 @@ export class Listener {
       })
     }
     const jobs = queued.map(pendingJob)
+    session.waitingForDiscovery =
+      session.discoveryPending &&
+      (inventory.some(({ payload }) => object(payload) && positive(payload.repositoryId)) ||
+        (jobs.length > 0 && !session.current.size) ||
+        recovery.rows.some(({ record }) => !session.current.has(record.key)))
     const scopes = new Map(recovery.rows.map((row) => [row.record.key, row.scope]))
     const recovering = new Set(scopes.keys())
     for (const key of [...session.savedSets.keys(), ...session.runtimes.keys()]) {
@@ -530,7 +559,7 @@ export class Listener {
     }
     signal.throwIfAborted()
     for (const wake of wakes)
-      if (object(wake.payload) && positive(wake.payload.repositoryId)) {
+      if (!settled.has(wake) && object(wake.payload) && positive(wake.payload.repositoryId)) {
         const hint = wake.payload
         if (
           [...session.current.values()].some(
