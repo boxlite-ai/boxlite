@@ -108,37 +108,34 @@ for SDK opt-in and kernel persistence.
 
 ## Host THP
 
-GCP cloud deployment configures Linux Transparent Huge Pages on runner hosts with
-`enabled=madvise` and `defrag=defer` in
-[`mdeploy/stack/runner-thp.ts`](../mdeploy/stack/runner-thp.ts). First boot and
-GCP OS Config (`configure-thp`, grouped with `converge-unit-environment` in
-`runner-unit-env`, or in `runner-enrolled-binary` alongside `swap-binary` when
-Secret Server enrollment is enabled) write `/etc/tmpfiles.d/boxlite-thp.conf`
-(`0644`, replacing any symlink at that path and failing explicitly if a real
-directory exists there) for reboot persistence and apply
-`/sys/kernel/mm/transparent_hugepage/{enabled,defrag}` immediately without
+GCP runner hosts use [Transparent Huge Pages (THP)](../mdeploy/stack/runner-thp.ts)
+with `enabled=madvise` and `defrag=defer`. First boot and OS Config apply these
+settings to `/sys/kernel/mm/transparent_hugepage/{enabled,defrag}` without
 restarting `boxlite-runner`.
 
-Step order follows the desired `KRUN_USE_THP` setting in `BOXLITE_RUNNER_ENV`:
-when `KRUN_USE_THP` is `"1"`, `configure-thp` runs before
-`converge-unit-environment` so `KRUN_USE_THP=1` is never applied if host THP
-fails; when `KRUN_USE_THP` is unset, removed, or any value other than `"1"`,
-`converge-unit-environment` (and `swap-binary` in `runner-enrolled-binary`) runs
-before `configure-thp` so removing `KRUN_USE_THP=1` during recovery, updating
-unrelated environment keys, and swapping the binary on the current host can
-still finish if host THP fails afterward. However, because `configure-thp`
-remains in the same policy (`runner-unit-env`, or `runner-enrolled-binary` when
-enrolled), its failure still leaves that policy non-compliant on the host:
-during `runner:update`, the updater polls every policy on the canary for
-`COMPLIANT` up to its 900-second deadline and stops at the canary without
-submitting `<app>-<stage>-runner-binary-fleet` even when the canary binary swap
-completed; operators must repair the canary's THP failure before retrying
-`runner:update`. By contrast, `mdeploy` waits only for the canary assignment's
-OS Config rollout LRO rather than verifying policy compliance reports, so
-inspect the assignment compliance reports after `mdeploy`. On an
-existing host where `boxlite-runner` is both disabled and inactive, OS Config
-skips writing THP configuration and reports compliant; the next convergence
-after the service is enabled or active applies it.
+Both write `/etc/tmpfiles.d/boxlite-thp.conf` with mode `0644` for reboot persistence.
+They replace a symlink at that path and fail if it is a directory.
+
+If the service is disabled and inactive, OS Config reports the THP step as compliant.
+It applies THP settings once the service is enabled or active.
+
+OS Config groups all three steps under `runner-binary`, or `runner-enrolled-binary`
+with Secret Server enrollment. The `KRUN_USE_THP` value in `BOXLITE_RUNNER_ENV`
+controls their order in both policies.
+
+| `KRUN_USE_THP` | Resource order | Effect of a THP failure |
+| --- | --- | --- |
+| `"1"` | `configure-thp` → `converge-unit-environment` → `swap-binary` | Blocks activation of the requested environment and binary. |
+| Unset, removed or another string | `converge-unit-environment` → `swap-binary` → `configure-thp` | Opt-out, other environment changes and the binary swap can finish first. |
+
+A THP failure leaves the binary policy non-compliant even if the swap succeeded.
+`runner:update` waits up to 900 seconds for every canary policy to report `COMPLIANT`
+at the updated revision before starting the fleet rollout. Repair any canary
+failure before retrying.
+
+`mdeploy` waits for the OS Config rollout operation to finish.
+Afterward, [check each host's assignment report](gcp/runners.md#verify-and-recover)
+for both the applicable binary policy and `runner-nfs-client`.
 
 `KRUN_USE_THP` is not enabled by default. `BOXLITE_RUNNER_ENV` replaces the entire
 managed runner environment map, so edit the stage's current `BOXLITE_RUNNER_ENV`

@@ -58,14 +58,19 @@ Each assignment has a 40-minute create/update timeout, covering convergence and 
 the initial migration from a whole-fleet assignment. This is an upper bound, not an added wait:
 completed operations proceed immediately. Deletion keeps the provider's default timeout.
 
-Each assignment carries binary (or `runner-enrolled-binary` when Secret Server host enrollment is enabled), NFS client package, and unit-environment policies. When `BOXLITE_RUNNER_ENV` sets `"KRUN_USE_THP":"1"`, `configure-thp` runs before `converge-unit-environment` in the same ordered resource group (`runner-unit-env`, or `runner-enrolled-binary` alongside `swap-binary`) so `KRUN_USE_THP=1` is not applied if host THP fails; when `KRUN_USE_THP` is unset, removed, or not `"1"`, `converge-unit-environment` (and `swap-binary` when enrolled) runs before `configure-thp` so THP opt-out, unrelated environment updates, and the enrolled binary swap can finish on the current host even if host THP fails afterward. Because `configure-thp` still attempts convergence in the same policy (`runner-unit-env`, or `runner-enrolled-binary`), its failure still leaves that policy non-compliant on that host: during `runner:update`, that non-compliance stops progression at the canary at its 900-second deadline (even when the canary's binary swap finished) without submitting `<app>-<stage>-runner-binary-fleet` until the canary's THP failure is repaired and `runner:update` is retried; `mdeploy` itself only waits for the canary assignment rollout LRO and does not verify per-policy compliance reports, so inspect reports after `mdeploy` as described below. An update converges
-the API address, volume backend, registry proxy host, host THP (`enabled=madvise`, `defrag=defer`) and `nfs-common`; the package policy also covers
-existing hosts whose startup script predates Filestore, without requiring SSH or a boot-script rerun.
-`runner:update` preserves existing package, enrollment, and environment policies (`runner-nfs-client` and `runner-unit-env`, as well as `configure-thp` and `converge-unit-environment` inside `runner-enrolled-binary`) but cannot add new policies or resources to an older assignment; run
-mdeploy first to add `runner-nfs-client` or `configure-thp`. New hosts install the same package and THP configuration from their boot script.
-To enable `KRUN_USE_THP` on a stage's runners, inspect the stage's current `BOXLITE_RUNNER_ENV` JSON object in `mstage` and add or update `"KRUN_USE_THP":"1"` while preserving all existing keys (such as `BOXLITE_EXPERIMENTAL`): `BOXLITE_RUNNER_ENV` replaces the entire managed runner environment map, so do not overwrite an existing map with a single-key `BOXLITE_RUNNER_ENV='{"KRUN_USE_THP":"1"}'` assignment. Existing hosts retain their disks, image
-caches and local box state; machine-type and boot-image/startup changes do not resize or replace them.
-New hosts use the current [runner sizing settings](../configuration.md#runner-sizing).
+Each assignment carries a binary policy and an NFS client package policy. Secret Server enrollment uses the `runner-enrolled-binary` policy. Both binary policies converge the managed environment, including the Cloud network scope, before swapping the binary.
+
+Environment convergence remains pending after a failed restart. The next policy run retries activation before reporting compliance.
+
+When `BOXLITE_RUNNER_ENV` sets `"KRUN_USE_THP":"1"`, the same group configures host THP before applying the environment. With THP opt-out, the environment and binary can converge before the host THP check. That check still governs the policy's compliance report.
+
+The package policy installs `nfs-common` on existing hosts. It covers hosts whose startup script predates Filestore. New hosts use the current [runner sizing settings](../configuration.md#runner-sizing).
+
+To enable THP, set `"KRUN_USE_THP":"1"` in the stage's `BOXLITE_RUNNER_ENV` JSON while preserving its other keys. This setting replaces the entire managed environment map.
+
+Existing hosts retain their disks, image caches and local Box state. Machine type, boot image and startup script changes apply at creation.
+
+`runner:update` checks exact stage and Runner selectors and requires the ordered Cloud scope resource in each assignment. Run `mdeploy` first to install or migrate the assignments. `runner:update` preserves the deployed environment, enrollment and package resources while changing the binary target.
 
 Before writing any policy, `runner:update` checks that every runner is running and has the correct stage label.
 It inventories assignments across the region to detect policies left behind by missing VMs.
@@ -116,10 +121,70 @@ The attachment is fixed at creation too: a host that existed before its disk doe
 and that disk stays unattached, and billed, until the host is destroyed and recreated; a `--replace`
 would carry the ignored attachment over.
 
+## Cloud network scope
+
+The GCP stack derives guest egress protection from deployed resources. It uses
+the Runner, Cloud Run egress and managed proxy subnets, plus the GKE secondary
+ranges and the allocated private service range.
+
+Boot and the in-place OS policy write the stage and scope to the Runner
+environment. The Runner sends the scope to gvproxy at launch and verifies
+detached backends before reporting readiness.
+
+```mermaid
+flowchart LR
+  network["GCP network resources"] --> deploy["Runner boot or OS Config"]
+  deploy --> env["Runner environment"]
+  env --> runtime["Runner Runtime"]
+  runtime --> gvproxy["gvproxy in the shim"]
+  gvproxy --> filter["TCP, UDP and DNS checks"]
+```
+
+Use the existing control-plane draining operation before changing a live pool's
+network scope. Confirm old forwarding has stopped on every affected host before
+changing its network reachability. After an interrupted rollout or rollback,
+keep placement paused until the hosts are serving the intended Runner build
+with its matching network scope.
+
+```mermaid
+sequenceDiagram
+  participant Operator
+  participant API as Control plane
+  participant Fleet as Affected Runners
+  participant Deploy as mdeploy
+  Operator->>API: Pause placement
+  Operator->>Fleet: Drain and check forwarding has stopped
+  alt Old forwarding stopped
+    Operator->>Deploy: Apply the matching scope and binary
+    Deploy->>Fleet: Write the scope before starting the candidate
+    Fleet->>Fleet: Verify scope and detached backends
+    alt Candidate verified
+      Operator->>API: Reopen placement
+    else Rollout interrupted or candidate unverified
+      Operator->>API: Keep placement paused
+    end
+  else Stop unconfirmed
+    Operator->>API: Keep placement paused
+  end
+```
+
+Check the candidate with a real Box on GCP. Verify permitted TCP, UDP and DNS
+traffic and confirm a protected destination receives no traffic even when the
+Box allow rule matches. The private gvproxy `GET /network/cloud-scope` endpoint
+reports the applied deployment scope for the specific Box.
+
 ## Verify and recover
 
-After mdeploy, inspect the canary in its zone and the fleet assignment in each zone containing other runners.
-For each assignment, check the binary and unit-environment policy reports using its own location.
+After `mdeploy`, inspect the canary in its zone and each fleet assignment in its own zone.
+For each host, check that `osPolicyAssignment` ends in `/<assignment-name>@<revision>` for the deployed revision.
+In `osPolicyCompliances`, verify that both applicable policy IDs report `COMPLIANT`.
+
+| Secret Server enrollment | Binary policy | Package policy |
+| --- | --- | --- |
+| Disabled | `runner-binary` | `runner-nfs-client` |
+| Enabled | `runner-enrolled-binary` | `runner-nfs-client` |
+
+If the binary policy fails, inspect its `converge-unit-environment`, `configure-thp` and `swap-binary` resources.
 
 ```bash
 gcloud compute os-config os-policy-assignment-reports list \

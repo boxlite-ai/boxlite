@@ -116,7 +116,15 @@ export const DATA_DISK_DEVICE = 'boxlite-data'
  * whose disk is missing bootable and reachable; the unit's `RequiresMountsFor`
  * keeps the runner off it. A function of its paths so a test can run it on files.
  */
-export const renderDataDiskMount = ({ device, mountPoint, fstab }: { device: string; mountPoint: string; fstab: string }): string => `# The disk box state lives on: formatted only when blank, never mounted over state.
+export const renderDataDiskMount = ({
+  device,
+  mountPoint,
+  fstab,
+}: {
+  device: string
+  mountPoint: string
+  fstab: string
+}): string => `# The disk box state lives on: formatted only when blank, never mounted over state.
 DATA_DEVICE='${device}'
 DATA_HOME='${mountPoint}'
 DATA_FSTAB='${fstab}'
@@ -470,7 +478,8 @@ udevadm trigger --name-match=kvm || true`,
         $resolve(Object.values(request.environment)),
         token,
         request.registryProxyHost ?? '',
-      ]).apply(([apiUrl, otlpUrl, references, resolved, hostToken, proxyHost]) => {
+        placement.cloudScope,
+      ]).apply(([apiUrl, otlpUrl, references, resolved, hostToken, proxyHost, cloudScope]) => {
         const secrets = Object.keys(request.secrets).map((name, index) => ({
           name,
           ...splitSecretRef((references as string[])[index] as string),
@@ -488,6 +497,8 @@ udevadm trigger --name-match=kvm || true`,
               Object.keys(request.environment).map((name, index) => [name, String((resolved as string[])[index])]),
             ),
             BOXLITE_RUNNER_NAME: slot.controlPlaneRunnerName,
+            BOXLITE_CLOUD_STAGE: $app.stage,
+            BOXLITE_CLOUD_SCOPE: cloudScope as string,
             /*
              * This host's own data disk, by the same rule the disk resource
              * above creates it under. The control plane grows the disk the
@@ -600,9 +611,7 @@ udevadm trigger --name-match=kvm || true`,
           },
           // The boot script is base64 on AWS and plain text here, which is the
           // one place the two clouds want the same value differently.
-          metadataStartupScript: userData.apply((encoded: string) =>
-            Buffer.from(encoded, 'base64').toString('utf8'),
-          ),
+          metadataStartupScript: userData.apply((encoded: string) => Buffer.from(encoded, 'base64').toString('utf8')),
           labels: { [RUNNER_LABEL]: runnerLabelValue(slot.controlPlaneRunnerName), 'boxlite-stage': $app.stage },
           // A host holds boxes. A teardown that took one with it would take
           // every box running on it.
@@ -664,10 +673,7 @@ udevadm trigger --name-match=kvm || true`,
           // Every input that changes the answer, and nothing secret: the
           // payload carries the tokens, so it is named here by the ids of the
           // resources that mint them rather than by its own value.
-          triggers: [
-            request.apiUrl,
-            extras.map((extra) => extra.slot.controlPlaneRunnerName).join(','),
-          ],
+          triggers: [request.apiUrl, extras.map((extra) => extra.slot.controlPlaneRunnerName).join(',')],
         },
         // After the hosts exist and after the API answers: the script waits on
         // /api/health, but a row created before its host is a row nothing holds.
@@ -734,15 +740,17 @@ udevadm trigger --name-match=kvm || true`,
         request.otlpUrl,
         request.registryProxyHost ?? '',
         request.environment.BOXLITE_RUNNER_ENV ?? '',
+        placement.cloudScope,
         fetchUrl ?? null,
         enrolledIds ?? null,
-      ]).apply(([apiUrl, otlpUrl, proxyHost, runnerEnv, secretServerUrl, secretFetchInstanceIds]) =>
+      ]).apply(([apiUrl, otlpUrl, proxyHost, runnerEnv, cloudScope, secretServerUrl, secretFetchInstanceIds]) =>
         renderUnitEnvironmentPolicyScripts({
           apiUrl: apiUrl as string,
           otlpUrl: otlpUrl as string,
           volumeBackend: VOLUME_BACKEND,
           registryProxyHost: (proxyHost as string) || null,
           runnerEnv: runnerEnv as string,
+          cloudScope: cloudScope as string,
           secretServerUrl,
           secretFetchInstanceIds,
           // The disks the control plane grows online are named here and
@@ -794,7 +802,7 @@ udevadm trigger --name-match=kvm || true`,
       isThpOptInEnabled(runnerEnv as string | undefined),
     )
     // Gate KRUN_USE_THP=1 activation on host THP convergence. When disabled,
-    // opt-out, unrelated environment updates, and enrolled swap-binary complete
+    // opt-out, unrelated environment updates, and swap-binary complete
     // before configure-thp on the current host, while a configure-thp failure
     // still leaves that policy non-compliant: runner:update polls canary
     // compliance for 900s and stops before the fleet assignment until repaired,
@@ -802,17 +810,14 @@ udevadm trigger --name-match=kvm || true`,
     const resourcesByZone = new Map(Array.from(new Set(assignments.map(host => host.zone)), zone => {
       const hosts = assignments.filter(host => host.zone === zone).map(({ slot }) => slot.nameTag)
       const environmentStep = environmentFor(zone, hosts)
-      const enrolledResources = thpOptIn.apply((optIn: boolean) =>
+      const binaryResources = thpOptIn.apply((optIn: boolean) =>
         optIn ? [thpStep, environmentStep, swapBinaryStep] : [environmentStep, swapBinaryStep, thpStep],
       )
-      const unitEnvResources = thpOptIn.apply((optIn: boolean) =>
-        optIn ? [thpStep, environmentStep] : [environmentStep, thpStep],
-      )
-      return [zone, { enrolledResources, unitEnvResources }] as const
+      return [zone, binaryResources] as const
     }))
     let previousBatch: any
     for (const batch of runnerPolicyBatches({ app: $app.name, stage: $app.stage }, assignments, host => host.zone)) {
-      const { enrolledResources, unitEnvResources } = resourcesByZone.get(batch.zone)!
+      const binaryResources = resourcesByZone.get(batch.zone)!
       previousBatch = new gcp.osconfig.OsPolicyAssignment(
         batch.resourceName,
         {
@@ -834,8 +839,8 @@ udevadm trigger --name-match=kvm || true`,
               mode: 'ENFORCEMENT',
               resourceGroups: [
                 {
-                  // OS Config applies resources within a group in order.
-                  resources: request.deploySecretFetch ? enrolledResources : [swapBinaryStep],
+                  // Converge the deployment scope before the binary can start.
+                  resources: binaryResources,
                 },
               ],
             },
@@ -853,15 +858,6 @@ udevadm trigger --name-match=kvm || true`,
                 },
               ],
             },
-            ...(request.deploySecretFetch
-              ? []
-              : [
-                  {
-                    id: 'runner-unit-env',
-                    mode: 'ENFORCEMENT',
-                    resourceGroups: [{ resources: unitEnvResources }],
-                  },
-                ]),
           ],
           rollout: batch.rollout,
           skipAwaitRollout: false,
