@@ -55,6 +55,7 @@ const cancelKeys = new Map<string, { appId: string; login: Login; pid: number; s
 /** `DO … RAISE`: the database reports the refusal as an ordinary error, in order. */
 export function raiseStatement(msg: string, hint: string): string {
   // No backslashes and quotes doubled: the literal means the same whatever standard_conforming_strings says.
+  // eslint-disable-next-line no-control-regex -- control characters are exactly what the literal must strip.
   const lit = (s: string) => `'${s.replace(/[\\\u0000-\u001f]/g, ' ').replace(/'/g, "''")}'`
   const tag = `$bxl${randomBytes(6).toString('hex')}$`
   return `DO ${tag}BEGIN RAISE EXCEPTION USING ERRCODE = '42501', MESSAGE = ${lit(`BoxLite: ${msg}`)}, HINT = ${lit(hint)}; END${tag}`

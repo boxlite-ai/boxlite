@@ -111,11 +111,22 @@ endif
 fmt\:apps\:proxy:
 	@cd apps/proxy && gofmt -w .
 
-# apps/ has no `format:check` script; prettier --check over the same TS globs
-# `lint:ts` uses is the check counterpart.
+# apps/ mixes prettier and `go fmt` per project, so the check runs the formatter itself and
+# fails when it changes any apps file. Hashing each modified file before and after keeps it
+# usable on a dirty tree; CI runs it on a clean checkout.
 fmt\:check\:apps: _ensure-apps-deps
 	@echo "🔍 Checking apps workspace formatting..."
-	@cd apps && yarn prettier --check "{apps,libs,test}/**/*.{ts,tsx}"
+	@snapshot() { git diff --name-only -- apps | while read -r f; do \
+		[ -f "$$f" ] && echo "$$(git hash-object "$$f") $$f"; done | sort; }; \
+	before="$$(snapshot)"; \
+	$(MAKE) --no-print-directory fmt:apps FILES= || exit 1; \
+	changed="$$(comm -3 <(printf '%s\n' "$$before" | grep -v '^$$') <(snapshot) \
+		| tr -d '\t' | cut -d' ' -f2- | sort -u)"; \
+	if [ -n "$$changed" ]; then \
+		echo "❌ make fmt:apps reformatted these files; commit the result:"; \
+		echo "$$changed"; \
+		exit 1; \
+	fi
 
 # Smart lint: only lint changed components.
 lint:
@@ -148,10 +159,11 @@ lint\:fix:
 	@$(MAKE) lint
 
 # Lint the apps/ workspace TypeScript via the repo's own blessed script
-# (eslint "{apps,libs,test}/**/*.{ts,tsx}").
+# (eslint "**/*.{ts,tsx}"). `nx show projects` builds the project graph first:
+# without it, @nx/enforce-module-boundaries skips itself and passes.
 lint\:apps: _ensure-apps-deps
 	@echo "🔍 Linting apps workspace (TypeScript)..."
-	@cd apps && yarn lint:ts
+	@cd apps && yarn nx show projects >/dev/null && yarn lint:ts
 	@echo "✅ apps workspace lint passed"
 
 lint\:rust:

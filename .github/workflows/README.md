@@ -106,7 +106,7 @@ CONFIG                                  ci-config action ◀── lint, test, c
 | Workflow | Triggers | Callable | Purpose |
 | --- | --- | --- | --- |
 | `config.yml` | `workflow_call` | call-only | Loads `.github/ci-config.json` before build matrices expand |
-| `lint.yml` | push, PR, merge_group | — | Format and lint per language, plus the installer smoke test. `Lint (conclusion)` is the required check |
+| `lint.yml` | push, PR, merge_group | — | Format and lint per language and for the `apps/` workspace, plus the installer smoke test. `Lint (conclusion)` is the required check |
 | `test.yml` | push, PR, merge_group, weekly, dispatch | — | Drafts report deferred tests. Ready PRs run path-selected SDK tests and combined Rust/CLI coverage. Compact routine matrices and full weekly/manual matrices. Codecov requires 90% patch coverage |
 | `release-dependency-audit.yml` | PR, merge_group | — | Audits production application dependencies on release version PRs selected by title. Merge groups skip the job |
 | `codeql.yml` | push, PR, dispatch, weekly | — | CodeQL advanced setup, so fork PRs are scanned |
@@ -381,6 +381,9 @@ platform/profile combinations. PR, push, and merge-queue runs skip that job; use
 tests run in hosted CI for infrastructure, workflow and relevant Make changes on ready PRs,
 and remain available through `make test:apps:infra` and the local pre-push check;
 `make test:apps:infra-config` explicitly installs and type-checks the SST configuration.
+
+Infrastructure tests that run Linux-only runner scripts, such as the E2E disk cleanup, skip on
+other hosts with a stated reason. Hosted CI runs them on Linux.
 
 ## Release dependency preflight
 
