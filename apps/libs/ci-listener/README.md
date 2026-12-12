@@ -1020,6 +1020,9 @@ make build:apps:ci-listener
 make test:apps:ci-listener
 ```
 
+The API compiles the listener source with its own TypeScript configuration.
+Run `make build:apps:api` to check that poll messages preserve the request ID types through acquisition in the hosted build.
+
 Run under Node 24. SQLite tests always run. PostgreSQL contracts follow other API
 tests: set `DB_HOST`, `DB_PORT` (default 5432), `DB_USERNAME`, `DB_PASSWORD` and
 `DB_DATABASE` for the existing local test database. With `DB_HOST` unset, only
