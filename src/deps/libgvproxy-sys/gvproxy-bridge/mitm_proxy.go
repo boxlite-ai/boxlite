@@ -87,6 +87,7 @@ func mitmForward(guestConn net.Conn, hostname string, dial upstreamDial, ca *Box
 			if err != nil {
 				return nil, err
 			}
+			bindCloudPeer(socket, guestConn)
 			client := tls.Client(socket, config)
 			err = client.HandshakeContext(attempt)
 			admission.Lock()

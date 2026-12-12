@@ -202,6 +202,24 @@ describe('RunnerService lookup caching', () => {
     expect(runnerRepository.findOneOrFail).toHaveBeenCalledTimes(2)
   })
 
+  it('keeps restore candidates beyond the ordinary top ten and rechecks enrollment on the next lookup', async () => {
+    const { service, runner, runnerRepository } = makeService()
+    const candidates = Array.from({ length: 11 }, (_, index) => ({
+      ...runner,
+      id: `runner-${index}`,
+      availabilityScore: 50 + index,
+    }))
+    runnerRepository.find
+      .mockResolvedValueOnce([...candidates])
+      .mockResolvedValueOnce([...candidates])
+      .mockResolvedValueOnce([])
+
+    expect(await service.findAvailableRunners({})).toHaveLength(10)
+    const restored = await service.findAvailableRunners({ protectedCheckpoint: true })
+    expect(restored.map(({ id }) => id)).toEqual(candidates.map(({ id }) => id).reverse())
+    expect(await service.findAvailableRunners({ protectedCheckpoint: true })).toEqual([])
+  })
+
   it('coalesces identical available-runner reads and caches non-empty results', async () => {
     const { service, runner, runnerRepository } = makeService()
     let release!: (value: (typeof runner)[]) => void

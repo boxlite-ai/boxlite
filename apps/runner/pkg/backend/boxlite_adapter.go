@@ -6,6 +6,7 @@ package backend
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/boxlite-ai/runner/pkg/api/dto"
 	blclient "github.com/boxlite-ai/runner/pkg/boxlite"
@@ -86,6 +87,18 @@ func (a *BoxliteAdapter) ExportCheckpoint(ctx context.Context, boxId, destDir, k
 
 func (a *BoxliteAdapter) RestoreCheckpoint(ctx context.Context, request checkpoint.RestoreRequest, attemptID string, artifacts checkpoint.Artifacts, store storage.ArchiveStore) (checkpoint.RestoreResult, error) {
 	return a.client.RestoreCheckpoint(ctx, request, attemptID, artifacts, store)
+}
+
+func (a *BoxliteAdapter) ExportManagedCheckpoint(ctx context.Context, boxId, destDir string, snapshot json.RawMessage) (checkpoint.CaptureResult, error) {
+	return a.client.ExportManagedCheckpoint(ctx, boxId, destDir, snapshot)
+}
+
+func (a *BoxliteAdapter) RestoreManagedCheckpoint(ctx context.Context, request checkpoint.RestoreRequest, attemptID string, artifacts checkpoint.Artifacts, store storage.ArchiveStore, authorize func(context.Context) error) (checkpoint.RestoreResult, error) {
+	return a.client.RestoreManagedCheckpoint(ctx, request, attemptID, artifacts, store, authorize)
+}
+
+func (a *BoxliteAdapter) CleanManagedCheckpoint(ctx context.Context, request checkpoint.RestoreRequest, attemptID string, artifacts checkpoint.Artifacts, authorize func(context.Context) error) error {
+	return a.client.CleanManagedCheckpoint(ctx, request, attemptID, artifacts, authorize)
 }
 
 func (a *BoxliteAdapter) RetireCheckpointTarget(ctx context.Context, target string) error {

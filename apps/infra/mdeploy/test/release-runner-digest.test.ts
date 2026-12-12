@@ -272,6 +272,8 @@ for (const source of ['release', 'build'] as const) test(`a healthy legacy ${sou
       .replaceAll('/etc/systemd/system/boxlite-runner.service', join(dir, 'unit'))
       .replaceAll('/run/lock/', dir + '/')
       .replaceAll('/proc/', dir + '/proc/')
+      .replaceAll('/etc/boxlite', join(dir, 'etc-boxlite'))
+      .replace('mv -fT -- "$runner_proof"', 'mv -f -- "$runner_proof"')
       .replaceAll('runner_kernel_matches() {', 'runner_kernel_matches() { return 0;')
     const mocks = `systemctl() { case "$1" in show) echo 123 ;; is-enabled|is-active) return 0 ;; *) echo "$*" >> "$MUTATIONS"; return 1 ;; esac; }
 curl() { case "$*" in
@@ -299,6 +301,7 @@ export -f systemctl curl sleep gcloud`
   assert.equal(run(policy.validate).status, 100)
 
   const currentChecksum = hash(readFileSync(binary)).slice(7)
+  assert.equal(readFileSync(join(dir, 'etc-boxlite/runner-installation.sha256'), 'utf8').trim(), currentChecksum)
   const staleChecksum = hash('different build').slice(7)
   const record = binary + '.installed-version'
   for (const [version, checksum] of [['1.2.5', currentChecksum], [current.identity, staleChecksum]]) {

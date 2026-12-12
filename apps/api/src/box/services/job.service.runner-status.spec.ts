@@ -137,7 +137,15 @@ describe('JobService.updateRunnerJobStatus', () => {
     expect(sql).toContain('AS "previousStatus"')
     expect(sql).toContain('pg_input_is_valid')
     expect(params).toHaveLength(2)
-    expect(params[1]).toContain(JobType.CREATE_COMPLETE_OUTBOUND_BOX)
+    expect(sql).toContain('j.type <> ALL($2::text[])')
+    expect(params[1]).toEqual(
+      expect.arrayContaining([
+        JobType.CREATE_COMPLETE_OUTBOUND_BOX,
+        JobType.EXPORT_PROTECTED_CHECKPOINT,
+        JobType.UPLOAD_PROTECTED_CHECKPOINT,
+        JobType.IMPORT_PROTECTED_CHECKPOINT,
+      ]),
+    )
     expect(JSON.parse(params[0])).toEqual([
       {
         jobId: storedJob.id,

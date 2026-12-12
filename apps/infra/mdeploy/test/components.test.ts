@@ -55,7 +55,7 @@ const unwrap = (input: any): any =>
         : input
 
 /** Capture real provider constructor calls, taking resource types from the installed SDK. */
-const runnerState = (count: number, build = false, runnerZones?: Map<string, string>, prior: DeployedResource[] = []) => {
+const runnerState = (count: number, build = false, runnerZones?: Map<string, string>, prior: DeployedResource[] = [], stoppedRunnerSlots = new Set<string>()) => {
   const resources: (DeployedResource & { name: string; options: any })[] = []
   const namespace = (sdk: object, path: string[] = []): any =>
     new Proxy(function () {}, {
@@ -68,6 +68,11 @@ const runnerState = (count: number, build = false, runnerZones?: Map<string, str
           id: output(name),
           name: output(args.name ?? name),
           ...(name === 'SecretServerRunnerRegistry' && { stdout: output('{"gcp_iit":{"12345":"runner-uuid"}}') }),
+          revisionId: output('test-revision'),
+          instanceId: output('test-instance'),
+          networkInterfaces: output([{ networkIp: '192.0.2.10' }]),
+          diskId: output('test-disk'),
+          ...(name !== 'SecretServerRunnerRegistry' && { stdout: output('fixture-command-output') }),
         }
       },
     })
@@ -95,6 +100,7 @@ const runnerState = (count: number, build = false, runnerZones?: Map<string, str
     adminApiKey: 'synthetic-admin',
     regionId: 'test-region',
     dependsOn: [],
+    stoppedRunnerSlots,
     placement: { cloud: 'gcp', serviceAccount: output('runner@example.test'), subnetwork: output('subnet') } as any,
   })({
     size: 'small',
@@ -103,7 +109,10 @@ const runnerState = (count: number, build = false, runnerZones?: Map<string, str
     binary,
     fleet: runnerFleetFrom({ environment: values, app, stage }).map((slot) => ({ slot, token: 'synthetic-token' })),
     apiUrl: 'https://api.example.test',
-    deploySecretFetch: () => ({ url: $util.output('https://fetch.example.test'), enrolledInstanceIds: $util.output(['12345']) }),
+    deploySecretFetch: () => ({
+      url: $util.output('https://fetch.example.test'),
+      enrolledInstanceIds: $util.output(['12345']),
+    }),
     otlpUrl: 'https://otel.example.test',
     registryProxyHost: null,
     checkpointBucket: null,
@@ -169,7 +178,7 @@ for (const count of [1, 2])
       environment: { RUNNERS: String(count) },
     })
     assert.deepEqual(
-      targets.slice(0, -1),
+      targets.filter((urn) => urn.includes('gcp:osconfig/osPolicyAssignment:OsPolicyAssignment')),
       resources.filter((r) => r.type === 'gcp:osconfig/osPolicyAssignment:OsPolicyAssignment').map((r) => r.urn),
     )
     assert.ok(
@@ -177,6 +186,12 @@ for (const count of [1, 2])
       'the initially absent artifact grant must be targeted too',
     )
     assert.ok(targets.every((urn) => !urn.includes('compute/instance')))
+    for (const command of resources.filter(
+      ({ type, name }) =>
+        type === 'command:local:Command' && !['RegisterExtraRunners', 'SecretServerRunnerRegistry'].includes(name),
+    )) {
+      assert.ok(targets.includes(`${command.urn}*`), `missing scoped target for ${command.name}`)
+    }
   })
 
 test('build-mode policies wait directly for artifact access, then canary before fleet', () => {
@@ -191,6 +206,48 @@ test('build-mode policies wait directly for artifact access, then canary before 
     assert.equal((policy.inputs as any).skipAwaitRollout, false)
   }
   assert.ok(policies[1]!.options.dependsOn.some((dependency: any) => unwrap(dependency.id) === policies[0]!.name))
+})
+
+test('Runner-only Apply accepts the unchanged active assignments from a full Apply with stopped slots', async () => {
+  const stageEnvironment = { RUNNERS: '3', PULUMI_CONFIG_PASSPHRASE: 'test-passphrase' }
+  const stopped = new Set(['Runner-runner-3'])
+  const resources = runnerState(3, false, undefined, [], stopped)
+  const fleet = runnerFleetFrom({ environment: stageEnvironment, app, stage })
+  const targets: string[] = []
+  const result = await pulumiDeploy({
+    components: 'runner',
+    config,
+    scope,
+    identity,
+    state: { bucket: 'test-state' },
+    stageEnvironment,
+    log: () => {},
+    runReportCommand: () => ({
+      ok: true,
+      status: 0,
+      stderr: '',
+      stdout: JSON.stringify(
+        fleet.map(({ nameTag, resourceName }) => ({
+          name: nameTag,
+          status: stopped.has(resourceName) ? 'TERMINATED' : 'RUNNING',
+        })),
+      ),
+    }),
+    createStackWith: async () => ({
+      exportStack: async () => ({ deployment: { resources } }),
+      setAllConfig: async () => {},
+      up: async ({ target }) => {
+        targets.push(...(target ?? []))
+      },
+      preview: async () => {},
+      destroy: async () => {},
+      refresh: async () => {},
+    }),
+  })
+  assert.equal(result, 0)
+  assert.ok(targets.some((target) => target.endsWith(`::RunnerBinaryFleet-${scope.zone ?? `${scope.region}-a`}`)))
+  assert.ok(targets.some((target) => target.endsWith('::PauseStoppedRunnerScheduling*')))
+  assert.ok(targets.every((target) => !target.endsWith('::Runner-runner-3QualifyOutbound*')))
 })
 
 test('Runner-only updates refuse fleet expansion, contraction and renamed membership', () => {
@@ -269,6 +326,21 @@ for (const components of ['api', 'runner', 'api+runner'] as const) {
             identity,
             backend: {} as any,
             stateBucket: async () => 'test-state',
+            runReportCommand: (program, args) => {
+              assert.equal(program, 'gcloud')
+              assert.deepEqual(args.slice(0, 3), ['compute', 'instances', 'list'])
+              return {
+                ok: true,
+                status: 0,
+                stdout: JSON.stringify(
+                  runnerFleetFrom({ environment: {}, app, stage }).map(({ nameTag }) => ({
+                    name: nameTag,
+                    status: 'RUNNING',
+                  })),
+                ),
+                stderr: '',
+              }
+            },
             createStackWith: async (input) => {
               assert.equal(input.selectOnly, components === 'api+runner' ? undefined : true)
               return {
@@ -356,12 +428,17 @@ for (const [label, components, images, runner, error, pendingDisk] of [
     t.after(() => rmSync(directory, { recursive: true, force: true }))
     const stages = JSON.parse(readFileSync(environment.MSTAGE_CONFIG, 'utf8')).stages
     const stageConfig = join(directory, 'stage.json')
-    writeFileSync(stageConfig, JSON.stringify({ stages: { dev2: stages.dev2, stage: { ...stages.dev2, scan: { blockOn: 'DISABLED' } } } }))
+    writeFileSync(
+      stageConfig,
+      JSON.stringify({ stages: { dev2: stages.dev2, stage: { ...stages.dev2, scan: { blockOn: 'DISABLED' } } } }),
+    )
     const stageScope = components === 'runner' ? scope : { ...scope, stage: 'stage' }
     const tag = 'v0.16.1'
     const sha = '350284f44153084ff7ac10f55f04fe442140ce78'
-    const pins = label === 'old manifest, API only' && process.env.MDEPLOY_TEST_RELEASE
-      ? JSON.parse(readFileSync(process.env.MDEPLOY_TEST_RELEASE, 'utf8')) : { tag, sha, images, runner }
+    const pins =
+      label === 'old manifest, API only' && process.env.MDEPLOY_TEST_RELEASE
+        ? JSON.parse(readFileSync(process.env.MDEPLOY_TEST_RELEASE, 'utf8'))
+        : { tag, sha, images, runner }
     assert.equal(pins.tag, tag)
     assert.equal(pins.sha, sha)
     const required = Object.entries(config.envSelectGroup).flatMap(([group, keys]) =>
@@ -402,17 +479,37 @@ for (const [label, components, images, runner, error, pendingDisk] of [
       const bin = join(directory, 'bin')
       mkdirSync(bin)
       const result = JSON.stringify([{ version: pins.images.api, tags: [pins.images.api.replace(':', '-')] }])
-      writeFileSync(join(bin, 'gcloud'), '#!/bin/bash\ncase "$*" in *"repositories describe"*) echo True;; *"--format=json"*) cat "$RUNNER_TEMP/images";; esac\n', { mode: 0o755 })
+      writeFileSync(
+        join(bin, 'gcloud'),
+        '#!/bin/bash\ncase "$*" in *"repositories describe"*) echo True;; *"--format=json"*) cat "$RUNNER_TEMP/images";; esac\n',
+        { mode: 0o755 },
+      )
       writeFileSync(join(directory, 'images'), '[]')
-      writeFileSync(join(bin, 'docker'), '#!/bin/bash\nif [[ "$1" == buildx ]]; then printf "%s\\n" "$@" > "$RUNNER_TEMP/copy-args"; cp "$RUNNER_TEMP/copied" "$RUNNER_TEMP/images"; fi\n', { mode: 0o755 })
+      writeFileSync(
+        join(bin, 'docker'),
+        '#!/bin/bash\nif [[ "$1" == buildx ]]; then printf "%s\\n" "$@" > "$RUNNER_TEMP/copy-args"; cp "$RUNNER_TEMP/copied" "$RUNNER_TEMP/images"; fi\n',
+        { mode: 0o755 },
+      )
       writeFileSync(join(directory, 'copied'), result)
-      const importer = actionSteps('mdeploy').find(step => step.name === 'Import release images from GHCR')
-      const stdout = execFileSync('bash', ['-c', importer.run], { cwd, encoding: 'utf8', env: {
-        ...process.env, PATH: bin + ':' + process.env.PATH, RUNNER_TEMP: directory, SHA: sha, VERSION: tag,
-        STAGE: 'stage', COMPONENTS: components, GHCR_REPOSITORY: 'boxlite-ai/boxlite',
-        BOXLITE_RELEASE_DIGESTS: JSON.stringify(pins), GHCR_USERNAME: 'test', GHCR_TOKEN: 'fixture',
-      } })
-      const imported = stdout.split('\n').filter(line => /^\S+=\S+$/.test(line))
+      const importer = actionSteps('mdeploy').find((step) => step.name === 'Import release images from GHCR')
+      const stdout = execFileSync('bash', ['-c', importer.run], {
+        cwd,
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          PATH: bin + ':' + process.env.PATH,
+          RUNNER_TEMP: directory,
+          SHA: sha,
+          VERSION: tag,
+          STAGE: 'stage',
+          COMPONENTS: components,
+          GHCR_REPOSITORY: 'boxlite-ai/boxlite',
+          BOXLITE_RELEASE_DIGESTS: JSON.stringify(pins),
+          GHCR_USERNAME: 'test',
+          GHCR_TOKEN: 'fixture',
+        },
+      })
+      const imported = stdout.split('\n').filter((line) => /^\S+=\S+$/.test(line))
       assert.equal(imported.length, 1, stdout)
       assert.match(imported[0]!, /^api=/)
       const copied = readFileSync(join(directory, 'copy-args'), 'utf8').trimEnd().split('\n')
@@ -420,7 +517,10 @@ for (const [label, components, images, runner, error, pendingDisk] of [
       assert.equal(copied[copied.indexOf('--tag') + 1], imported[0]!.slice(4))
       importedAddress = imported[0]!.slice(4).replace(':' + pins.images.api.replace(':', '-'), '@' + pins.images.api)
     }
-    const resources = [...runnerState(1), ...apiState()].map(r => ({ ...r, urn: r.urn.replace('urn:pulumi:dev2:', 'urn:pulumi:' + stageScope.stage + ':') }))
+    const resources = [...runnerState(1), ...apiState()].map((r) => ({
+      ...r,
+      urn: r.urn.replace('urn:pulumi:dev2:', 'urn:pulumi:' + stageScope.stage + ':'),
+    }))
     const logs: string[] = []
     const programWith = (options: ProgramInput) =>
       gcpProgram({
@@ -456,17 +556,20 @@ for (const [label, components, images, runner, error, pendingDisk] of [
       state: { bucket: 'test-state' },
       log: (line) => logs.push(line),
       programWith,
+      runReportCommand: () => ({ ok: true, status: 0, stdout: '[]', stderr: '' }),
       createStackWith: async ({ program }) => {
         const execute = async (options: { target?: string[]; targetDependents?: boolean }) => {
           if (components === 'runner') {
-            const policies = resources.filter((r) => r.type === 'gcp:osconfig/osPolicyAssignment:OsPolicyAssignment')
-            assert.deepEqual(options.target, [
-              ...policies.map((r) => r.urn),
-              prefix + 'gcp:storage/bucketIAMMember:BucketIAMMember::RunnerArtifactsRead*',
-            ])
+            assert.deepEqual(
+              options.target,
+              componentTargets({ components, app, stage, resources, environment: stageEnvironment }),
+            )
             assert.equal(options.targetDependents, false)
           } else if (components === 'api') {
-            assert.deepEqual(options.target, componentTargets({ components, app, stage: 'stage', resources, environment: {} }))
+            assert.deepEqual(
+              options.target,
+              componentTargets({ components, app, stage: 'stage', resources, environment: {} }),
+            )
             assert.equal(options.targetDependents, false)
           } else assert.equal(options.target, undefined)
           await program()
@@ -516,13 +619,14 @@ test('GCP environments that deploy Secret Server require its pinned release imag
   const sha = 'a'.repeat(40)
   const tag = 'v1.2.3'
   for (const stage of ['dev', 'stage', 'prod']) {
-    const resolve = (images: Record<string, string>) => gcpImages({
-      stage,
-      region: scope.region!,
-      project: scope.project!,
-      config: { ...build, stages: { [stage]: build.stages.dev2! } },
-      releaseImageManifest: JSON.stringify({ tag, sha, images, runner: runnerPins }),
-    })({ tag: tag + '-' + sha })
+    const resolve = (images: Record<string, string>) =>
+      gcpImages({
+        stage,
+        region: scope.region!,
+        project: scope.project!,
+        config: { ...build, stages: { [stage]: build.stages.dev2! } },
+        releaseImageManifest: JSON.stringify({ tag, sha, images, runner: runnerPins }),
+      })({ tag: tag + '-' + sha })
     assert.throws(() => resolve(oldImages), /missing.*secret-server/i)
     const addresses = resolve(allImages)
     assert.deepEqual(Object.keys(addresses).sort(), Object.keys(allImages).sort())
@@ -636,6 +740,8 @@ test('scale-out pins recorded VM and disk zones across subsequent defaults and p
 
 test('full GCP previews read runner placement from a valid stack export', async () => {
   const resources = runnerState(2)
+  const stageEnvironment = { RUNNERS: '2', PULUMI_CONFIG_PASSPHRASE: 'fixture' }
+  const fleet = runnerFleetFrom({ app, stage, environment: stageEnvironment })
   const pending = (name: string) => ({
     resources, pending_operations: [{ resource: resources.find(r => r.name === name)! }],
   })
@@ -651,7 +757,13 @@ test('full GCP previews read runner placement from a valid stack export', async 
     let observed: DeployedResource[] | undefined
     const result = await pulumiDeploy({
       intent: 'diff', config, scope, identity, state: { bucket: 'test-state' },
-      stageEnvironment: { PULUMI_CONFIG_PASSPHRASE: 'fixture' },
+      stageEnvironment,
+      runReportCommand: () => ({
+        ok: true,
+        status: 0,
+        stderr: '',
+        stdout: JSON.stringify(fleet.map(({ nameTag }) => ({ name: nameTag, status: 'RUNNING' }))),
+      }),
       log: line => logs.push(line),
       programWith: ({ readResources }) => async () => {
         observed = await readResources!()
@@ -662,7 +774,7 @@ test('full GCP previews read runner placement from a valid stack export', async 
         preview: program, up: program, refresh: program, destroy: program,
       }),
     })
-    assert.equal(result, error ? 1 : 0)
+    assert.equal(result, error ? 1 : 0, logs.join('\n'))
     assert.deepEqual(observed, expected)
     if (error) assert.match(logs.join('\n'), error)
   }

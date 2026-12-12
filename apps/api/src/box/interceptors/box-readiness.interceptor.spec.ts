@@ -44,6 +44,7 @@ describe('Cloud readiness metrics at actual REST routes', () => {
   let boxService: {
     create: jest.Mock
     findOneByIdOrName: jest.Mock
+    getBoxNetworkProjections: jest.Mock
     start: jest.Mock
     toBoxDto: jest.Mock
     assertCommerciallyAdmitted: BoxService['assertCommerciallyAdmitted']
@@ -64,6 +65,7 @@ describe('Cloud readiness metrics at actual REST routes', () => {
       findOneByIdOrName: jest
         .fn()
         .mockResolvedValue({ ...started, state: BoxState.STOPPED, desiredState: BoxDesiredState.STOPPED }),
+      getBoxNetworkProjections: jest.fn().mockResolvedValue([]),
       start: jest.fn().mockResolvedValue({ ...started, state: BoxState.STARTING }),
       toBoxDto: jest.fn(async (box) => box),
       assertCommerciallyAdmitted: BoxService.prototype.assertCommerciallyAdmitted,

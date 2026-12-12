@@ -1,5 +1,5 @@
 import { ConflictException, NotFoundException, ServiceUnavailableException } from '@nestjs/common'
-import { DataSource, EntityManager, IsNull, Not } from 'typeorm'
+import { DataSource, EntityManager, IsNull, Not, QueryFailedError } from 'typeorm'
 import { BOX_MONOTONIC_UPDATED_AT_SQL } from '../utils/box-monotonic-updated-at'
 import { Box } from '../entities/box.entity'
 import { Runner } from '../entities/runner.entity'
@@ -158,7 +158,10 @@ export async function verifiedCompleteRunner(
   )
   if (!enrollment) throw new ServiceUnavailableException('Runner has no verified complete outbound enrollment')
   const runner = await manager.findOneByOrFail(Runner, { id: runnerId })
-  if (forNewWork && (runner.state !== RunnerState.READY || runner.unschedulable || runner.draining)) {
+  if (
+    forNewWork &&
+    (runner.state !== RunnerState.READY || runner.unschedulable || runner.draining || runner.completeOutboundFence)
+  ) {
     throw new ServiceUnavailableException('Runner is unavailable for new complete outbound work')
   }
   return { runner, leaseId: enrollment.lease_id }
@@ -451,6 +454,12 @@ export class OutboundPolicyStore {
       } catch (cause) {
         // ROLLBACK cannot prove that a preceding COMMIT failed.
         let failure = cause
+        if (cause instanceof QueryFailedError && 'code' in cause.driverError && cause.driverError.code === '25P03') {
+          discard()
+          failure = new ServiceUnavailableException('Outbound database session ended; application is uncertain', {
+            cause,
+          })
+        }
         if (runner.isTransactionActive && !discarded && !disconnected.signal.aborted) {
           try {
             await databaseDeadline(() => runner.rollbackTransaction(), discard)

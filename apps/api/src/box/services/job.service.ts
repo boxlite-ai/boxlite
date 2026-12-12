@@ -19,6 +19,7 @@ import { Repository, LessThan, MoreThan, In, Not, EntityManager } from 'typeorm'
 import { Box } from '../entities/box.entity'
 import { Job } from '../entities/job.entity'
 import { JobDto, JobStatus, JobType, ResourceType } from '../dto/job.dto'
+import { LEASE_BOUND_JOB_TYPES, PROTECTED_CHECKPOINT_JOB_TYPES } from '../enums/job-type.enum'
 import { ResourceTypeForJobType } from '../dto/job-type-map.dto'
 import { InjectRedis } from '@nestjs-modules/ioredis'
 import { Redis } from 'ioredis'
@@ -137,6 +138,9 @@ export class JobService implements OnModuleDestroy {
 
       if (options.boxSnapshot) {
         await this.insertJobAtSnapshot(repo, job, options.boxSnapshot)
+      } else if (PROTECTED_CHECKPOINT_JOB_TYPES.includes(type)) {
+        // Claims order by this timestamp, so insertion and retry use the same database clock.
+        await repo.insert({ ...job, updatedAt: () => 'clock_timestamp()' })
       } else {
         await repo.insert(job)
       }
@@ -146,7 +150,7 @@ export class JobService implements OnModuleDestroy {
 
       this.logger.debug(`Created job ${job.id} of type ${type} for ${contextInfo} on runner ${runnerId}`)
 
-      if (!manager && !options.direct && type !== JobType.CREATE_COMPLETE_OUTBOUND_BOX) {
+      if (!manager && !options.direct && !LEASE_BOUND_JOB_TYPES.includes(type)) {
         await this.notifyRunner(runnerId, job.id)
       }
 
@@ -445,7 +449,7 @@ export class JobService implements OnModuleDestroy {
       if (!job) {
         throw new NotFoundException(`Job with ID ${jobId} not found`)
       }
-      if (job.type === JobType.CREATE_COMPLETE_OUTBOUND_BOX) {
+      if (LEASE_BOUND_JOB_TYPES.includes(job.type)) {
         throw new ConflictException('Complete outbound jobs require a bound receipt')
       }
 
@@ -777,7 +781,7 @@ export class JobService implements OnModuleDestroy {
              OR (p.status='IN_PROGRESS' AND v.status IN ('COMPLETED', 'FAILED'))
            )
          RETURNING j.*, p.status AS "previousStatus"`,
-        [JSON.stringify(input.sort((a, b) => (a.jobId < b.jobId ? -1 : 1))), [JobType.CREATE_COMPLETE_OUTBOUND_BOX]],
+        [JSON.stringify(input.sort((a, b) => (a.jobId < b.jobId ? -1 : 1))), LEASE_BOUND_JOB_TYPES],
       )) as [Array<Job & { previousStatus: JobStatus }>, number]
     } catch (error) {
       // A batch whose statement failed is invisible otherwise: the runner
@@ -886,7 +890,7 @@ export class JobService implements OnModuleDestroy {
       where: {
         runnerId,
         status: JobStatus.PENDING,
-        type: Not(JobType.CREATE_COMPLETE_OUTBOUND_BOX),
+        type: Not(In(LEASE_BOUND_JOB_TYPES)),
       },
       order: {
         createdAt: 'ASC',
@@ -920,7 +924,7 @@ export class JobService implements OnModuleDestroy {
     const [jobs, total] = await this.jobRepository.findAndCount({
       where: {
         runnerId,
-        type: Not(JobType.CREATE_COMPLETE_OUTBOUND_BOX),
+        type: Not(In(LEASE_BOUND_JOB_TYPES)),
         ...(status && { status }),
         ...(afterId && { id: MoreThan(afterId) }),
         ...(recoveryListing && { directDispatching: false }),
@@ -1024,7 +1028,7 @@ export class JobService implements OnModuleDestroy {
       const staleJobs = await this.jobRepository.find({
         where: {
           status: JobStatus.IN_PROGRESS,
-          type: Not(JobType.CREATE_COMPLETE_OUTBOUND_BOX),
+          type: Not(In(LEASE_BOUND_JOB_TYPES)),
           updatedAt: LessThan(threshold),
         },
         take: 500,
@@ -1076,7 +1080,7 @@ export class JobService implements OnModuleDestroy {
       where: {
         runnerId,
         status: JobStatus.PENDING,
-        type: Not(JobType.CREATE_COMPLETE_OUTBOUND_BOX),
+        type: Not(In(LEASE_BOUND_JOB_TYPES)),
       },
       order: {
         createdAt: 'ASC',
@@ -1118,7 +1122,7 @@ export class JobService implements OnModuleDestroy {
       {
         id: In(claimableJobs.map((job) => job.id)),
         status: JobStatus.PENDING,
-        type: Not(JobType.CREATE_COMPLETE_OUTBOUND_BOX),
+        type: Not(In(LEASE_BOUND_JOB_TYPES)),
       },
       {
         status: JobStatus.IN_PROGRESS,
