@@ -393,6 +393,9 @@ pub struct CreateBoxOptions<S = SecretBindings> {
     #[serde(serialize_with = "super::cpu_count::serialize_optional")]
     pub cpus: Option<f64>,
     pub memory_mib: Option<u32>,
+    /// Total VM memory ceiling in MiB for native Linux x86_64 online resize.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_memory_mib: Option<u32>,
     /// Requested virtual capacity of the container rootfs at creation, in GiB.
     ///
     /// A new sparse COW disk is at least as large as the base image.
@@ -747,6 +750,7 @@ impl<S> CreateBoxOptions<S> {
         Self {
             cpus: None,
             memory_mib: None,
+            max_memory_mib: None,
             disk_size_gb: None,
             working_dir: None,
             env: Vec::new(),
@@ -770,12 +774,38 @@ impl<S> CreateBoxOptions<S> {
         }
     }
 
+    pub(crate) fn hotplug_mib(&self) -> BoxliteResult<Option<u32>> {
+        let Some(ceiling) = self.max_memory_mib else {
+            return Ok(None);
+        };
+        if !cfg!(all(target_os = "linux", target_arch = "x86_64"))
+            || self.advanced.engine != Some(crate::vmm::VmmKind::Native)
+        {
+            return Err(BoxliteError::Unsupported(
+                "online memory resize requires the local native Linux x86_64 VMM".into(),
+            ));
+        }
+        let boot = self
+            .memory_mib
+            .unwrap_or(crate::runtime::constants::vm_defaults::DEFAULT_MEMORY_MIB);
+        let window = ceiling
+            .checked_sub(boot)
+            .filter(|&window| window != 0 && window.is_multiple_of(128))
+            .ok_or_else(|| {
+                BoxliteError::InvalidArgument(format!(
+                    "max_memory_mib must exceed boot RAM ({boot} MiB) in 128 MiB increments"
+                ))
+            })?;
+        Ok(Some(window))
+    }
+
     #[allow(deprecated)]
     fn split_secrets<T: Default>(self) -> (CreateBoxOptions<T>, S) {
         (
             CreateBoxOptions {
                 cpus: self.cpus,
                 memory_mib: self.memory_mib,
+                max_memory_mib: self.max_memory_mib,
                 disk_size_gb: self.disk_size_gb,
                 working_dir: self.working_dir,
                 env: self.env,
@@ -4022,5 +4052,72 @@ mod tests {
             ..Default::default()
         };
         assert!(opts.validate_secrets().is_ok());
+    }
+
+    #[test]
+    fn hotplug_mib_validates_platform_engine_and_increments() {
+        let none_opts = BoxOptions::default();
+        assert_eq!(none_opts.hotplug_mib().unwrap(), None);
+
+        let mut non_native = BoxOptions {
+            max_memory_mib: Some(2048),
+            ..Default::default()
+        };
+        assert!(matches!(
+            non_native.hotplug_mib(),
+            Err(BoxliteError::Unsupported(_))
+        ));
+        non_native.advanced.engine = Some(crate::vmm::VmmKind::Libkrun);
+        assert!(matches!(
+            non_native.hotplug_mib(),
+            Err(BoxliteError::Unsupported(_))
+        ));
+
+        let mut native = BoxOptions {
+            memory_mib: None,
+            max_memory_mib: Some(2048),
+            ..Default::default()
+        };
+        native.advanced.engine = Some(crate::vmm::VmmKind::Native);
+
+        if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            assert_eq!(native.hotplug_mib().unwrap(), Some(1024));
+
+            let mut aligned = native.clone();
+            aligned.memory_mib = Some(512);
+            aligned.max_memory_mib = Some(640);
+            assert_eq!(aligned.hotplug_mib().unwrap(), Some(128));
+
+            for bad_ceiling in [512, 256, 641] {
+                let mut invalid = aligned.clone();
+                invalid.max_memory_mib = Some(bad_ceiling);
+                assert!(
+                    matches!(invalid.hotplug_mib(), Err(BoxliteError::InvalidArgument(_))),
+                    "ceiling {bad_ceiling} should be rejected"
+                );
+            }
+        } else {
+            assert!(matches!(
+                native.hotplug_mib(),
+                Err(BoxliteError::Unsupported(_))
+            ));
+        }
+
+        let (split, _) = native.split_secrets::<Vec<Secret>>();
+        assert_eq!(split.max_memory_mib, Some(2048));
+    }
+
+    #[cfg(feature = "rest")]
+    #[test]
+    fn checkpoint_source_rejects_non_default_max_memory_mib() {
+        let opts = BoxOptions {
+            rootfs: RootfsSpec::Checkpoint("cp-1".into()),
+            max_memory_mib: Some(2048),
+            ..Default::default()
+        };
+        assert!(matches!(
+            opts.checkpoint_source(),
+            Err(BoxliteError::InvalidArgument(_))
+        ));
     }
 }

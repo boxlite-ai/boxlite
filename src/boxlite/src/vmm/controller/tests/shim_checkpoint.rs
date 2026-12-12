@@ -26,6 +26,7 @@ fn make_test_spec(checkpoint_restore: Option<PathBuf>, rootfs_path: PathBuf) -> 
         nested_virtualization: false,
         cpus: Some(2),
         memory_mib: Some(512),
+        hotplug_mib: 0,
         kernel: None,
         fs_shares: Default::default(),
         volume_access: Vec::new(),

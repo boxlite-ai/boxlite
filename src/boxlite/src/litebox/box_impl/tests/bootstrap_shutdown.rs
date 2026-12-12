@@ -210,6 +210,13 @@ impl boxlite_shared::Guest for BootstrapRegressionGuest {
         }))
     }
 
+    async fn memory_observation(
+        &self,
+        _: Request<boxlite_shared::MemoryObservationRequest>,
+    ) -> Result<Response<boxlite_shared::MemoryObservationResponse>, Status> {
+        Err(Status::unimplemented("not used"))
+    }
+
     async fn resize_filesystem(
         &self,
         _: Request<boxlite_shared::ResizeFilesystemRequest>,
