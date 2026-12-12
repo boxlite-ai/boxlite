@@ -262,11 +262,10 @@ export class ScaleSetController {
       if (this.work.inboxRead > check.after) check.finish(!this.demand.has(label))
     this.observedNotices = keys
     for (const label of this.demand) if (!previous.has(label)) this.queue(label)
-    for (const label of this.waiting.keys())
-      if (!this.needsSession(label) && !this.recovering.has(label)) this.waiting.delete(label)
+    for (const label of this.waiting.keys()) if (!this.needsSession(label)) this.waiting.delete(label)
   }
   private needsSession(label: string) {
-    return this.demand.has(label) || this.availableJobs.has(label)
+    return this.demand.has(label) || this.availableJobs.has(label) || this.recovering.has(label)
   }
   restoreLabel(label: string): void {
     this.recovering.add(label)
@@ -310,8 +309,8 @@ export class ScaleSetController {
         this.lanes.delete(label)
         if (parked) {
           this.confirmed.delete(label)
-          // A notice can arrive while the old HTTP session is closing.
-          if (!this.signal.aborted && this.needsSession(label)) this.waiting.set(label, 0)
+          // A notice can arrive or an idle retry can expire while the old session is closing.
+          if (!this.signal.aborted && !this.cooling.has(label) && this.needsSession(label)) this.waiting.set(label, 0)
         }
         this.openNext()
       })
@@ -327,7 +326,7 @@ export class ScaleSetController {
           this.cooling.delete(label)
           this.idleRetries.delete(label)
           // A canceled job can disappear during backoff. Its provider cooldown still applies to a later wake.
-          if (this.recovering.has(label) || this.needsSession(label)) this.queue(label, failures)
+          if (this.needsSession(label)) this.queue(label, failures)
         }, wait),
       )
     }
