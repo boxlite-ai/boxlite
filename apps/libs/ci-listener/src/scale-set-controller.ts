@@ -862,22 +862,23 @@ export class ScaleSetController {
         await save(start.session.initial, previous.message, previous.session, carried)
       })
       const readCapacity = () =>
-        log.during('capacity', () =>
-          this.work.run(signal, async () => {
-            const policy = await this.host.policy(signal)
-            const scope = scopeKey(this.scope)
-            let charged = this.host.charged(start.id)
-            let free = await this.journal.remainingCapacity(this.lease, scope, policy)
-            // Retry once if worker cleanup raced the quota snapshot. Keep polling under continuous churn.
-            if (charged !== this.host.charged(start.id)) {
-              signal.throwIfAborted()
-              free = await this.journal.remainingCapacity(this.lease, scope, policy)
-              charged = this.host.charged(start.id)
-            }
+        log.during('capacity', async () => {
+          const scope = scopeKey(this.scope)
+          let policy: CapacityPolicy | undefined
+          const sample = async () => {
+            policy ??= await this.host.policy(signal)
+            const charged = this.host.charged(start.id)
+            const free = await this.journal.remainingCapacity(this.lease, scope, policy)
+            if (charged !== this.host.charged(start.id)) return undefined
             const limits = policy.limits.flatMap((limit) => (limit.maximum === null ? [] : [limit.maximum]))
             return Math.min(2_147_483_647, free + charged, ...limits)
-          }),
-        )
+          }
+          // Each retry joins the shared queue again so a busy pool cannot hold a permit across reads.
+          for (;;) {
+            const capacity = await this.work.run(signal, sample)
+            if (capacity !== undefined) return capacity
+          }
+        })
       let last: number | undefined
       const acknowledge = async (id: number, assigned: number, held: number) => {
         await save(assigned, id, start.session.id, held)

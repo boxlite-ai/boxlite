@@ -337,6 +337,7 @@ const scenarios = [
   'reports same deployment takeover during scale set authorization',
   'reports corrupt lease during scale set authorization',
   'keeps capacity for an idle set when the last worker releases during the quota read',
+  'keeps capacity for an idle set when the last worker releases during the quota read retry',
   'retires an idle set when the last worker releases after the absent scan',
   'retires an idle set when the last worker releases during the absent scan',
   'retires an idle set when the last worker releases before the absent scan',
@@ -760,7 +761,8 @@ for (const storage of ['sqlite', 'postgres'])
           if (rollover || scenario.includes('last worker releases')) {
             if (rollover) expect(await state.activate()).toBe(true)
             const quotaRace = scenario.includes('during the quota read')
-            maximum = quotaRace ? 1 : 10
+            const count = scenario.endsWith('quota read retry') ? 2 : 1
+            maximum = quotaRace ? count : 10
             stop = start(false)
             const owner = listener
             if (!owner) throw new Error('Expected a running listener')
@@ -785,67 +787,77 @@ for (const storage of ['sqlite', 'postgres'])
               await receive(signedJob(901))
               await tick()
               await until(() => fixture.pollCapacities.length === 1, nextTurn)
-              fixture.publish(1, 1)
+              fixture.publish(1, count)
               await until(() => fixture.acknowledged.includes(1), nextTurn)
               await tick()
               const runtime = session.runtimes.get(key)
               if (!runtime) throw new Error('Missing listener runtime for the assigned job')
               const { pool } = runtime
-              const [worker] = (await journal.workers(session.lease, key)).rows
-              const settled = () => until(() => !session.execution.revision(worker.record.key), nextTurn)
+              const { rows } = await journal.workers(session.lease, key)
+              const [worker] = rows
+              const settled = () =>
+                until(() => rows.every((row) => !session.execution.revision(row.record.key)), nextTurn)
               await settled()
-              expect(pool.chargedInSet(9)).toBe(1)
-              const [runner] = fixture.runners.values()
+              expect(pool.chargedInSet(9)).toBe(count)
+              const completions = [...fixture.runners.values()].map((runner) => ({
+                messageType: 'JobCompleted',
+                runnerName: runner.name,
+                runnerId: runner.id,
+              }))
               await receive(signedJob(901, 'completed'))
-              const completion = { messageType: 'JobCompleted', runnerName: runner.name, runnerId: runner.id }
               const late = scenario.startsWith('acknowledges a late completion')
-              fixture.publish(2, 0, [], late ? [] : [completion])
+              fixture.publish(2, 0, [], late ? [] : completions)
               await until(() => fixture.acknowledged.includes(2), nextTurn)
-              const box = boxes.get(runner.name)
-              if (!box) throw new Error('Missing Box for the registered runner')
-              box.status = 'stopped'
-              box.exit_code = 0
+              expect(boxes.size).toBe(count)
+              for (const box of boxes.values()) {
+                box.status = 'stopped'
+                box.exit_code = 0
+              }
               await tick()
               await settled()
               expect(boxes.size).toBe(0)
-              expect(await journal.used(scope.organization)).toBe(1)
-              expect(pool.chargedInSet(9)).toBe(1)
+              expect(await journal.used(scope.organization)).toBe(count)
+              expect(pool.chargedInSet(9)).toBe(count)
 
               const ledger = owner['journal']
               if (quotaRace) {
                 await until(() => fixture.pollCapacities.length === 3, nextTurn)
                 const read = ledger.remainingCapacity.bind(ledger)
-                const snapshot = deferred<number>()
-                const resumeRead = deferred()
-                const quotaReads = jest.spyOn(ledger, 'remainingCapacity').mockImplementationOnce(async (...args) => {
+                const advance = ledger.advance.bind(ledger)
+                const permits = new Map(rows.map((row) => [row.record.key, deferred()]))
+                const snapshots: number[] = []
+                jest.spyOn(ledger, 'advance').mockImplementation(async (...args) => {
+                  if (args[3].box?.phase === 'absent') await permits.get(args[1])?.promise
+                  return advance(...args)
+                })
+                // Commit one real release between each quota snapshot and its return to the poller.
+                jest.spyOn(ledger, 'remainingCapacity').mockImplementation(async (...args) => {
                   const free = await read(...args)
-                  snapshot.resolve(free)
-                  await resumeRead.promise
+                  const index = snapshots.length
+                  snapshots.push(free)
+                  if (!index) await tick()
+                  const row = rows[index]
+                  if (row) {
+                    permits.get(row.record.key)?.resolve()
+                    await until(() => !session.execution.revision(row.record.key), nextTurn)
+                  }
                   return free
                 })
                 try {
                   fixture.publish(3, 0)
-                  await until(() => fixture.acknowledged.includes(3), nextTurn)
-                  expect(await snapshot.promise).toBe(0)
-                  expect(pool.chargedInSet(9)).toBe(1)
-                  await tick()
-                  await settled()
+                  await until(() => fixture.pollCapacities.length === 4, nextTurn)
+                  expect(fixture.pollCapacities.at(-1)).toBe(count)
                   expect(await journal.used(scope.organization)).toBe(0)
                   expect(pool.chargedInSet(9)).toBe(0)
-                  expect(await read(session.lease, key, { limits: [{ maximum, domain: 'organization' }] })).toBe(1)
-                  resumeRead.resolve()
-                  await until(() => fixture.pollCapacities.length === 4, nextTurn)
-                  const reads = quotaReads.mock.calls.length
                   fixture.publish(4, 0)
                   await until(() => fixture.pollCapacities.length === 5, nextTurn)
-                  expect(quotaReads.mock.calls.length - reads).toBe(1)
-                  expect(workers.create).toHaveBeenCalledTimes(1)
-                  expect(workers.deliverJit).toHaveBeenCalledTimes(1)
-                  expect(fixture.pollCapacities.slice(3)).toEqual([1, 1])
-                  expect(reads).toBe(2)
+                  expect(fixture.pollCapacities.at(-1)).toBe(count)
+                  expect(snapshots).toEqual(count === 1 ? [0, 1, 1] : [0, 1, 2, 2])
+                  expect(workers.create).toHaveBeenCalledTimes(count)
+                  expect(workers.deliverJit).toHaveBeenCalledTimes(count)
                   return
                 } finally {
-                  resumeRead.resolve()
+                  for (const permit of permits.values()) permit.resolve()
                 }
               }
               if (late) {
@@ -861,7 +873,7 @@ for (const storage of ['sqlite', 'postgres'])
                   }
                   return advance(...args)
                 })
-                const send = () => fixture.publish(3, 0, [], [completion])
+                const send = () => fixture.publish(3, 0, [], completions)
                 const ack = () => fixture.acknowledged.includes(3)
                 try {
                   expect((await ledger.allocation(session.lease, worker.record.key))?.value).toMatchObject({

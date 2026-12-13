@@ -457,9 +457,24 @@ The journal computes the margin from that batch, including validation of domains
 no configured limit. A new reservation checks current counter versions when it commits.
 
 The advertised capacity includes free slots and workers charged to this Scale Set,
-subject to the configured limits. If the local count changes during the quota read,
-the listener repeats that read once. This bounds the extra work during continuous
-turnover and prevents one release from pairing an old free count with a new worker count.
+subject to the configured limits. The listener compares this pool's charge count
+before and after each quota read. A change discards that sample and returns the
+shared query slot before retrying.
+
+With a limit of two, the last two workers can release their slots during consecutive
+reads. Further releases can delay this poll while other labels continue.
+
+```text
+Listener                         Worker cleanup           Poll decision
+   │ 2 charged, read 0 free           │
+   │◀─────────────────────────────────┤ A releases
+   │ 1 charged ───────────────────────┼──────────────────▶ discard read 1
+   │ 1 charged, read 1 free           │
+   │◀─────────────────────────────────┤ B releases
+   │ 0 charged ───────────────────────┼──────────────────▶ discard read 2
+   │ 0 charged, read 2 free           │
+   │ 0 charged ───────────────────────┴──────────────────▶ advertise 2
+```
 
 A signed queued webhook or an authorized repository scan wakes its matching label. The inbox retains one record per installation and workflow job ID while that job is queued. Empty polls and scale-set acquisitions preserve those records across takeover.
 
