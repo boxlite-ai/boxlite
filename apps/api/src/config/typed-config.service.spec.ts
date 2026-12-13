@@ -26,7 +26,7 @@ describe('TypedConfigService', () => {
     // half-open connection survives until a command's retransmission timeout,
     // and commands issued during an outage hang through up to 20 reconnects.
     expect(options.keepAlive).toBe(10_000)
-    expect(options.maxRetriesPerRequest).toBe(2)
+    expect(options.maxRetriesPerRequest).toBe(8)
   })
 
   it('returns null when ClickHouse is not configured', () => {

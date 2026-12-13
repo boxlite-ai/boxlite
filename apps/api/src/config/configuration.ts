@@ -741,7 +741,9 @@ const configuration = {
     // Application-level keepalive ping, off by default: kernel TCP keepalive
     // (see getRedisConfig) already keeps LB/NAT flows alive and surfaces
     // half-open connections. Enabling this adds one PING per instance per
-    // interval for liveness visibility in structured logs.
+    // interval for liveness visibility in structured logs. Do not enable in
+    // tests or with skipConnections=true: a ping on a lazy client triggers a
+    // real connect.
     pingIntervalMs: process.env.REDIS_PING_INTERVAL_MS
       ? parseInt(process.env.REDIS_PING_INTERVAL_MS, 10)
       : 0,

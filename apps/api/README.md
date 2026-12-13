@@ -441,21 +441,26 @@ semantics:
 ### Redis connection management
 
 ioredis defaults leave TCP keepalive off (`keepAlive: 0`) and let a command
-issued during an outage ride up to 20 reconnect attempts before rejecting.
+issued during an outage ride the reconnect queue until the 21st reconnect
+attempt — ~11.5s under a reset-type outage, minutes in black-hole scenarios.
 `TypedConfigService.getRedisConfig` overrides both for every client built from
 it (business, throttler, the TypeORM cache client and `duplicate()`s):
-`keepAlive: 10000` arms kernel TCP probes, so LB/NAT idle drops cannot strand
-a silently-dead connection and half-open sockets surface as errors within
-~10-40s and trigger the normal auto-reconnect; `maxRetriesPerRequest: 2`
-bounds an outage-issued command to ~2 reconnect attempts instead of ~40s of
-queued waiting, converting silent hangs into the fast failures the existing
-deadline/catch paths already handle. `RedisConnectionManager` attaches
+`keepAlive: 10000` arms kernel TCP probes — their traffic keeps LB/NAT flows
+alive (idle drops cannot strand a connection), while detecting a truly
+half-open peer depends on platform probe parameters and can take minutes;
+`maxRetriesPerRequest: 8` bounds an outage-issued command to ~2.3s of queued
+waiting (enough to ride a multi-second STANDARD_HA failover), converting
+silent hangs into the fast failures the existing deadline/catch paths already
+handle. `RedisConnectionManager` attaches
 structured error handlers (one warn per failure streak, reset on reconnect)
 to the two long-lived clients; the pub/sub subscribers created through
 `duplicate()` carry their own handlers at the creation sites. An
 application-level PING is available behind `REDIS_PING_INTERVAL_MS`
 (default off — kernel keepalive already prevents idle drops; enabling adds
-one PING per client per interval).
+one PING per client per interval). The socket.io gateway/emitter duplicates
+override `maxRetriesPerRequest: null`: their publishes are fire-and-forget,
+and a rejected publish would be an unhandled rejection (fatal on Node >= 15)
+— broadcasts queue across failovers and drain on reconnect instead.
 
 ## HTTP forwarding to runners
 

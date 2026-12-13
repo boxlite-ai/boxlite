@@ -172,7 +172,10 @@ export class TypedConfigService {
    * ~10-40s instead of on a command's multi-minute retransmission timeout;
    * `maxRetriesPerRequest` bounds how long a command issued during an outage
    * rides the reconnect queue before callers' deadline/catch paths see it
-   * (ioredis defaults to 20 reconnects, which hangs commands for ~40s+).
+   * (ioredis default 20 first flushes queued commands on the 21st reconnect:
+   * ~11.5s of reset-type outage, minutes in black-hole scenarios). 8 flushes
+   * at ~2.3s — wide enough to ride a multi-second STANDARD_HA failover,
+   * short enough that callers never wait minutes.
    * @param overrides Optional overrides for the Redis configuration
    * @returns The Redis configuration
    */
@@ -185,7 +188,7 @@ export class TypedConfigService {
       tls: this.get('redis.tls'),
       lazyConnect: this.get('skipConnections'),
       keepAlive: 10_000,
-      maxRetriesPerRequest: 2,
+      maxRetriesPerRequest: 8,
       ...overrides,
     }
   }

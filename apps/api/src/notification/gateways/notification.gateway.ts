@@ -53,7 +53,12 @@ export class NotificationGateway extends NotificationEmitter implements OnGatewa
   }
 
   onModuleInit() {
-    const pubClient = this.redis.duplicate()
+    // @socket.io/redis-emitter and -adapter publish without awaiting the
+    // promise, so a rejected publish would be an unhandled rejection — fatal
+    // on Node >= 15. These clients never reject for retries: broadcasts queue
+    // across failovers and drain on reconnect (memory growth during a long
+    // outage is the accepted tradeoff).
+    const pubClient = this.redis.duplicate({ maxRetriesPerRequest: null })
     const subClient = pubClient.duplicate()
     for (const [role, client] of [
       ['pub', pubClient],

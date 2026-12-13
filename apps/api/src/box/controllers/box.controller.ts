@@ -96,7 +96,9 @@ export class BoxController {
     this.redisSubscriber.on('error', (error: Error) =>
       this.logger.warn(`box event subscriber connection error: ${error.message}`),
     )
-    this.redisSubscriber.subscribe(BOX_EVENT_CHANNEL)
+    this.redisSubscriber.subscribe(BOX_EVENT_CHANNEL).catch((error: Error) =>
+      this.logger.warn(`box event subscriber subscribe failed: ${error.message}`),
+    )
     this.redisSubscriber.on('message', (channel, message) => {
       if (channel !== BOX_EVENT_CHANNEL) {
         return
