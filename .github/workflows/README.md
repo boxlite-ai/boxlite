@@ -21,7 +21,7 @@ The connection needs permission to register workers and quota for the requested
 | --- | --- |
 | `boxlite` | Lightweight lint and setup, Python and Node SDK unit tests, Actions and Python CodeQL, plugin package validation, Go SDK release configuration, product release PR classification, tagging and dispatch, status and runtime distribution staging |
 | `boxlite-2vcpu-4gbmem-30gbdisk` | C/C++ CodeQL and Secret Server PostgreSQL integration |
-| `boxlite-2vcpu-8gbmem-30gbdisk` | Apps lint and formatting, Dashboard tests, and API client drift. These jobs install the full Apps workspace on a cache miss. |
+| `boxlite-2vcpu-8gbmem-30gbdisk` | Dashboard tests and API client drift |
 | `boxlite-4vcpu-8gbmem-30gbdisk` | Go CodeQL autobuild |
 | `boxlite-4vcpu-16gbmem-30gbdisk` | Go SDK release checks, Node SDK release tests and Node release packaging |
 | `boxlite-4vcpu-16gbmem-64gbdisk` | JavaScript/TypeScript and Rust CodeQL, Clippy, the shared Linux x64 debug runtime build, REST volume lifecycle E2E, Nix CLI build and boot, Linux x64 C SDK, Node addon, Python wheel and runtime/CLI builds, standalone guest artifacts and the non-publishing multiarch Box image build |

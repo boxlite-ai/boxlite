@@ -279,8 +279,7 @@ jobs:
     name: Apps lint and format checks
     needs: changes
     if: ${{ needs.changes.outputs.apps == 'true' || needs.changes.outputs.quality == 'true' }}
-    # Match Dashboard tests and client drift for cold-cache Yarn installs.
-    runs-on: boxlite-2vcpu-8gbmem-30gbdisk
+    runs-on: boxlite
     steps:
       - name: Checkout code
         uses: actions/checkout@v5
