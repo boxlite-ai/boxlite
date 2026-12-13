@@ -16,6 +16,7 @@ const state = vi.hoisted(() => ({
   offers: [] as { name: string; eligible: boolean; durationSeconds: number }[],
   upgrade: vi.fn(),
   remember: vi.fn(),
+  forget: vi.fn(),
   toast: vi.fn(),
   location: { href: 'https://console.example.test/dashboard/quickstart' },
 }))
@@ -44,7 +45,10 @@ vi.mock('@/components/ProductAnalyticsPreferences', () => ({
 vi.mock('@/hooks/mutations/useUpgradePlanMutation', () => ({
   useUpgradePlanMutation: () => ({ mutateAsync: state.upgrade }),
 }))
-vi.mock('@/lib/pending-plan-upgrade', () => ({ rememberPlanUpgrade: state.remember }))
+vi.mock('@/lib/pending-plan-upgrade', () => ({
+  rememberPlanUpgrade: state.remember,
+  clearPendingPlanUpgrade: state.forget,
+}))
 vi.mock('sonner', () => ({ toast: { success: state.toast, info: state.toast } }))
 vi.mock('@/hooks/queries/usePlansQuery', () => ({ usePlansQuery: () => ({ data: [team, starter] }) }))
 
@@ -60,6 +64,7 @@ beforeEach(() => {
   state.navigate.mockReset()
   state.upgrade.mockReset().mockResolvedValue('https://checkout.stripe.com/c/pay/cs_test_setup')
   state.remember.mockReset().mockReturnValue(true)
+  state.forget.mockReset().mockReturnValue(true)
   state.toast.mockReset()
   state.location.href = 'https://console.example.test/dashboard/quickstart'
   vi.stubGlobal(
@@ -242,6 +247,9 @@ it('names the single eligible plan in the title on later visits', async () => {
   expect(state.toast).toHaveBeenCalledWith('Trial started')
   expect(state.navigate).toHaveBeenCalledExactlyOnceWith('/dashboard/billing')
   expect(dialog()).toBeNull()
+  // An earlier plan choice left for Billing must not resume after this trial.
+  expect(state.forget).toHaveBeenCalledExactlyOnceWith()
+  expect(state.forget.mock.invocationCallOrder[0]).toBeLessThan(state.upgrade.mock.invocationCallOrder[0])
 })
 
 it('asks for a card on every page load until one is added, without repeating the welcome', async () => {

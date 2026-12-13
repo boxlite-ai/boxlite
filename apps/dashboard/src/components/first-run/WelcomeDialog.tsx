@@ -17,7 +17,7 @@ import { useConnectCard } from '@/hooks/useConnectCard'
 import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
 import { useWelcomeOnboarding } from '@/hooks/useWelcomeOnboarding'
 import { useUpgradePlanMutation } from '@/hooks/mutations/useUpgradePlanMutation'
-import { rememberPlanUpgrade } from '@/lib/pending-plan-upgrade'
+import { clearPendingPlanUpgrade, rememberPlanUpgrade } from '@/lib/pending-plan-upgrade'
 import { formatAmount } from '@/lib/utils'
 import { FIRST_RUN_USE_CASES, hasCompletedWelcome, type FirstRunUseCase } from '@/lib/first-run'
 import { PLAN_PRESENTATION, planTierIndex } from '@/components/billing/planBenefits'
@@ -104,6 +104,8 @@ export function WelcomeDialog() {
       }
     }
     setRedirecting(true)
+    // Billing resumes any earlier plan choice still stored; this trial supersedes it.
+    clearPendingPlanUpgrade()
     try {
       const checkoutUrl = await upgrade.mutateAsync({ organizationId, planId })
       if (firstVisit) complete()
