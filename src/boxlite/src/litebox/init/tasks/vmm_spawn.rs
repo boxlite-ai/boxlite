@@ -130,25 +130,14 @@ impl PipelineTask<InitCtx> for VmmSpawnTask {
         if has_optional_export {
             if let Err(first) = spawn_and_wait(&ctx, &box_id, &instance_spec, &inputs).await {
                 let handler = ctx.lock().await.guard.handler();
-                if let Some(handler) = handler {
-                    let stop = tokio::task::spawn_blocking(move || {
-                        handler
-                            .lock()
-                            .unwrap_or_else(|error| error.into_inner())
-                            .stop()
-                    })
-                    .await
-                    .map_err(|error| BoxliteError::Engine(error.to_string()))?;
-                    stop.map_err(|error| {
-                        BoxliteError::Engine(format!(
-                            "VM boot with OpenCode failed: {first}; cleanup failed: {error}"
-                        ))
-                    })?;
-                }
+                prepare_opencode_boot_retry(
+                    handler,
+                    &mut instance_spec.fs_shares,
+                    &mut instance_spec.volume_access,
+                    &first,
+                )
+                .await?;
                 tracing::warn!(%box_id, error = %first, "retrying VM boot without OpenCode export");
-                instance_spec.fs_shares.remove(mount_tags::OPENCODE);
-                // The optional export's jailer access follows all user volume grants.
-                instance_spec.volume_access.pop();
                 spawn_and_wait(&ctx, &box_id, &instance_spec, &inputs).await.map_err(|second| {
                     BoxliteError::Engine(format!("VM boot with OpenCode failed: {first}; retry without OpenCode failed: {second}"))
                 })?;
@@ -399,6 +388,33 @@ async fn build_config(
     ))
 }
 
+async fn prepare_opencode_boot_retry(
+    handler: Option<crate::vmm::controller::SharedVmmHandler>,
+    shares: &mut crate::vmm::FsShares,
+    grants: &mut Vec<crate::jailer::PathAccess>,
+    first: &BoxliteError,
+) -> BoxliteResult<()> {
+    if let Some(handler) = handler {
+        let stop = tokio::task::spawn_blocking(move || {
+            handler
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .stop()
+        })
+        .await
+        .map_err(|error| BoxliteError::Engine(error.to_string()))?;
+        stop.map_err(|error| {
+            BoxliteError::Engine(format!(
+                "VM boot with OpenCode failed: {first}; cleanup failed: {error}"
+            ))
+        })?;
+    }
+    shares.remove(mount_tags::OPENCODE);
+    // build_config appends this grant after all user volumes.
+    grants.pop();
+    Ok(())
+}
+
 async fn managed_opencode_directory(
     engine: crate::vmm::VmmKind,
     options: &BoxOptions,
@@ -416,9 +432,16 @@ async fn managed_opencode_directory(
     }
     // OS Config can install the artifact after the Runner has started.
     static VERIFIED: tokio::sync::OnceCell<PathBuf> = tokio::sync::OnceCell::const_new();
-    Ok(VERIFIED
+    Ok(cached_opencode_directory(&VERIFIED, verify_managed_opencode).await)
+}
+
+async fn cached_opencode_directory(
+    cache: &tokio::sync::OnceCell<PathBuf>,
+    verify: impl FnOnce() -> Option<PathBuf> + Send + 'static,
+) -> Option<PathBuf> {
+    cache
         .get_or_try_init(|| async {
-            tokio::task::spawn_blocking(verify_managed_opencode)
+            tokio::task::spawn_blocking(verify)
                 .await
                 .unwrap_or_else(|error| {
                     tracing::warn!(%error, "could not verify managed OpenCode");
@@ -428,7 +451,7 @@ async fn managed_opencode_directory(
         })
         .await
         .ok()
-        .cloned())
+        .cloned()
 }
 
 fn verify_managed_opencode() -> Option<PathBuf> {
@@ -720,6 +743,98 @@ mod tests {
     use crate::images::ContainerImageConfig;
     use crate::runtime::options::{PortProtocol, PortSpec};
 
+    #[tokio::test]
+    async fn managed_cache_retries_after_provisioning_and_shares_the_verified_result() {
+        let cache = tokio::sync::OnceCell::new();
+        let temp = tempfile::tempdir().unwrap();
+        let artifact = temp.path().join("opencode");
+        let probe = || {
+            let artifact = artifact.clone();
+            move || artifact.is_file().then_some(artifact)
+        };
+        assert_eq!(cached_opencode_directory(&cache, probe()).await, None);
+        std::fs::write(&artifact, b"verified fixture").unwrap();
+        let (first, next) = tokio::join!(
+            cached_opencode_directory(&cache, probe()),
+            cached_opencode_directory(&cache, probe())
+        );
+        assert_eq!(first.as_ref(), Some(&artifact));
+        assert_eq!(next, first);
+        std::fs::remove_file(&artifact).unwrap();
+        assert_eq!(cached_opencode_directory(&cache, probe()).await, first);
+    }
+
+    #[tokio::test]
+    async fn managed_boot_retry_stops_the_vm_before_removing_only_the_optional_export() {
+        use crate::vmm::controller::VmmMetrics;
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+        };
+        struct Handler {
+            stopped: Arc<AtomicBool>,
+            fail: bool,
+        }
+        impl VmmHandler for Handler {
+            fn stop(&mut self) -> BoxliteResult<()> {
+                self.stopped.store(true, Ordering::SeqCst);
+                if self.fail {
+                    Err(BoxliteError::Engine("stop refused".into()))
+                } else {
+                    Ok(())
+                }
+            }
+            fn metrics(&self) -> BoxliteResult<VmmMetrics> {
+                Ok(Default::default())
+            }
+            fn is_running(&self) -> bool {
+                !self.stopped.load(Ordering::SeqCst)
+            }
+            fn pid(&self) -> u32 {
+                0
+            }
+        }
+        for fail in [false, true] {
+            let stopped = Arc::new(AtomicBool::new(false));
+            let handler = Handler {
+                stopped: stopped.clone(),
+                fail,
+            };
+            let mut shares = crate::vmm::FsShares::new();
+            let mut grants = Vec::new();
+            for (tag, path, read_only) in [
+                ("user", "/workspace", false),
+                (mount_tags::OPENCODE, "/opt/opencode", true),
+            ] {
+                shares.add(tag, path.into(), read_only);
+                grants.push(crate::jailer::PathAccess {
+                    path: path.into(),
+                    writable: !read_only,
+                });
+            }
+            let result = prepare_opencode_boot_retry(
+                Some(Arc::new(Mutex::new(Box::new(handler)))),
+                &mut shares,
+                &mut grants,
+                &BoxliteError::Engine("boot failure".into()),
+            )
+            .await;
+            assert!(stopped.load(Ordering::SeqCst));
+            if fail {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains("boot failure") && error.contains("stop refused"));
+                assert_eq!(shares.shares().len(), 2);
+                assert_eq!(grants.len(), 2);
+            } else {
+                result.unwrap();
+                assert_eq!(shares.shares().len(), 1);
+                assert_eq!(shares.shares()[0].tag, "user");
+                assert_eq!(grants.len(), 1);
+                assert_eq!(grants[0].path, std::path::Path::new("/workspace"));
+                assert!(grants[0].writable);
+            }
+        }
+    }
     #[test]
     fn managed_receipt_must_match_the_artifact_and_platform() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};

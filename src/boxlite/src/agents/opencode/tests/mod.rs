@@ -1129,6 +1129,61 @@ async fn managed_directory_requires_the_runner_mount_and_an_incompatible_path_cl
     }
 }
 
+#[tokio::test]
+async fn service_connect_runs_the_selected_cli_and_checks_the_started_endpoint() {
+    use std::os::unix::fs::PermissionsExt;
+    struct LocalShell(tempfile::TempDir);
+    #[async_trait]
+    impl ServiceCommands for LocalShell {
+        async fn execute(&self, command: BoxCommand) -> BoxliteResult<(i32, String)> {
+            let output = std::process::Command::new(command.command)
+                .args(command.args)
+                .env("HOME", self.0.path())
+                .env_remove("XDG_STATE_HOME")
+                .env("PATH", "/usr/bin:/bin")
+                .output()?;
+            Ok((
+                output.status.code().unwrap(),
+                String::from_utf8_lossy(&output.stdout).into_owned(),
+            ))
+        }
+    }
+    let shell = LocalShell(tempfile::tempdir().unwrap());
+    let cli = shell.0.path().join("opencode");
+    std::fs::write(
+        &cli,
+        r#"#!/bin/sh
+case "$*" in
+  "service get remote") echo false ;;
+  "service get hostname") echo 0.0.0.0 ;;
+  "service get port") echo 47096 ;;
+  "service get password") echo secret ;;
+  "service start") echo started > "$HOME/start"; echo http://0.0.0.0:47096 ;;
+  *) exit 1 ;;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let network = Arc::new(ScriptedServer {
+        responses: Mutex::new([String::new(), ok(json!({"version": SUPPORTED_VERSION}))].into()),
+        ..Default::default()
+    });
+    Server::connect(&shell, network.clone(), shell.0.path().to_str())
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(shell.0.path().join("start")).unwrap(),
+        "started\n"
+    );
+    assert_eq!(network.requests.lock().unwrap().len(), 2);
+    std::fs::remove_file(cli).unwrap();
+    let error = Server::connect(&shell, network, None).await.unwrap_err();
+    assert!(
+        matches!(error, BoxliteError::Execution(message) if message.contains("could not prepare"))
+    );
+}
+
 #[test]
 fn service_shell_exports_the_box_users_home() {
     use std::os::unix::fs::PermissionsExt;

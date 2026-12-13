@@ -112,12 +112,20 @@ impl Server {
     ) -> BoxliteResult<Arc<Self>> {
         let lock = setup_lock(box_backend.id());
         let _setup = lock.lock().await;
+        Self::connect(&box_backend, network, bin_dir).await
+    }
+
+    async fn connect(
+        commands: &dyn ServiceCommands,
+        network: Arc<dyn BoxNetworkBackend>,
+        bin_dir: Option<&str>,
+    ) -> BoxliteResult<Arc<Self>> {
         let bin_dir = match bin_dir {
             Some(directory) => Some(directory),
-            None => managed_binary_directory(|command| run(box_backend.as_ref(), command)).await?,
+            None => managed_binary_directory(|command| commands.execute(command)).await?,
         };
         let shell = Shell { bin_dir };
-        let (state, password) = setup(box_backend.as_ref(), &shell).await?;
+        let (state, password) = setup(commands, &shell).await?;
         let server = Self::new(network, &password);
         match server.version().await {
             Ok(version) => check_version(&version)?,
@@ -133,7 +141,7 @@ impl Server {
                     "the OpenCode service in the Box is not responding: {error}"
                 )));
             }
-            Err(_) => server.start(box_backend.as_ref(), &shell).await?,
+            Err(_) => server.start(commands, &shell).await?,
         }
         Ok(Arc::new(server))
     }
@@ -146,9 +154,9 @@ impl Server {
 
     /// Start the service with OpenCode's own launcher, which spawns it
     /// detached and returns once it answers, then wait for the tunnel.
-    async fn start(&self, box_backend: &dyn BoxBackend, shell: &Shell<'_>) -> BoxliteResult<()> {
+    async fn start(&self, commands: &dyn ServiceCommands, shell: &Shell<'_>) -> BoxliteResult<()> {
         let (exit_code, output) = shell
-            .run(box_backend, "opencode service start 2>&1", START_TIMEOUT)
+            .run(commands, "opencode service start 2>&1", START_TIMEOUT)
             .await?;
         if exit_code != 0 {
             return Err(BoxliteError::Execution(format!(
@@ -1040,7 +1048,7 @@ done </proc/self/mountinfo"#,
 /// stale registration is deleted before any setting changes. A live service at
 /// another address is left alone and reported.
 async fn setup(
-    box_backend: &dyn BoxBackend,
+    commands: &dyn ServiceCommands,
     shell: &Shell<'_>,
 ) -> BoxliteResult<(ServiceState, String)> {
     // Assignments let `set -e` stop on a failing `opencode`; a pid that exits
@@ -1073,7 +1081,7 @@ else
 fi
 opencode service get password"#
     );
-    let (exit_code, reply) = shell.run(box_backend, &script, SETUP_TIMEOUT).await?;
+    let (exit_code, reply) = shell.run(commands, &script, SETUP_TIMEOUT).await?;
     if exit_code != 0 {
         return Err(BoxliteError::Execution(format!(
             "could not prepare the OpenCode service (exit code {exit_code}); check the managed OpenCode mount, or install OpenCode {SUPPORTED_VERSION} on PATH with sh, sed, tr and rm"
@@ -1098,11 +1106,13 @@ impl Shell<'_> {
 
     async fn run(
         &self,
-        box_backend: &dyn BoxBackend,
+        commands: &dyn ServiceCommands,
         script: &str,
         timeout: Duration,
     ) -> BoxliteResult<(i32, String)> {
-        let (exit_code, reply) = run(box_backend, self.command(script).timeout(timeout)).await?;
+        let (exit_code, reply) = commands
+            .execute(self.command(script).timeout(timeout))
+            .await?;
         if exit_code == 78 && reply.trim() == "missing-home" {
             return Err(BoxliteError::InvalidState(
                 "Cannot start OpenCode because the Box user has no configured home directory. \
@@ -1159,11 +1169,19 @@ fn last_lines(output: &str, count: usize) -> String {
 }
 
 /// Run a short command in the Box and return its exit code and stdout.
-async fn run(box_backend: &dyn BoxBackend, command: BoxCommand) -> BoxliteResult<(i32, String)> {
-    let mut execution = box_backend.exec(command).await?;
-    let stdout = match execution.stdout() {
-        Some(stream) => stream.collect::<Vec<String>>().await.concat(),
-        None => String::new(),
-    };
-    Ok((execution.wait().await?.exit_code, stdout))
+#[async_trait]
+trait ServiceCommands: Sync {
+    async fn execute(&self, command: BoxCommand) -> BoxliteResult<(i32, String)>;
+}
+
+#[async_trait]
+impl ServiceCommands for Arc<dyn BoxBackend> {
+    async fn execute(&self, command: BoxCommand) -> BoxliteResult<(i32, String)> {
+        let mut execution = self.exec(command).await?;
+        let stdout = match execution.stdout() {
+            Some(stream) => stream.collect::<Vec<String>>().await.concat(),
+            None => String::new(),
+        };
+        Ok((execution.wait().await?.exit_code, stdout))
+    }
 }

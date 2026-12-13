@@ -170,6 +170,26 @@ fn check_managed_opencode_target(rootfs: &Path, mounts: &[BindMount]) -> Boxlite
     require_empty_target(rootfs, target)
 }
 
+async fn prepare_managed_opencode_target(
+    enabled: bool,
+    rootfs: &Path,
+    mounts: Vec<BindMount>,
+) -> bool {
+    if !enabled {
+        return false;
+    }
+    let root = rootfs.to_path_buf();
+    match tokio::task::spawn_blocking(move || check_managed_opencode_target(&root, &mounts)).await {
+        Ok(result) => result
+            .inspect_err(|error| warn!(%error, "managed OpenCode is unavailable"))
+            .is_ok(),
+        Err(error) => {
+            warn!(%error, "managed OpenCode target check failed");
+            false
+        }
+    }
+}
+
 async fn attach_managed_opencode(container: &mut Container, source: PathBuf) -> BoxliteResult<()> {
     container.ensure_runtime_mounts_supported()?;
     let target = Target::open(
@@ -804,25 +824,12 @@ impl ContainerService for GuestServer {
         );
         let init_argv = config.entrypoint.clone();
         let init_tty = config.tty;
-        let mount_managed_opencode = if init_req.mount_managed_opencode
-            && !readonly_paths.is_empty()
-        {
-            let root = rootfs.to_path_buf();
-            let mounts = init_req.mounts;
-            match tokio::task::spawn_blocking(move || check_managed_opencode_target(&root, &mounts))
-                .await
-            {
-                Ok(result) => result
-                    .inspect_err(|error| warn!(%error, "managed OpenCode is unavailable"))
-                    .is_ok(),
-                Err(error) => {
-                    warn!(%error, "managed OpenCode target check failed");
-                    false
-                }
-            }
-        } else {
-            false
-        };
+        let mount_managed_opencode = prepare_managed_opencode_target(
+            init_req.mount_managed_opencode && !readonly_paths.is_empty(),
+            rootfs,
+            init_req.mounts,
+        )
+        .await;
         let init_started_at = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -1375,19 +1382,21 @@ mod tests {
     use super::*;
     use tonic::Code;
 
-    #[test]
-    fn managed_opencode_rejects_overlapping_mounts_before_creating_a_target() {
+    #[tokio::test]
+    async fn managed_opencode_rejects_overlapping_mounts_before_creating_a_target() {
         let root = tempfile::tempdir().unwrap();
         let directory = managed_opencode::CONTAINER_DIRECTORY;
+        assert!(!prepare_managed_opencode_target(false, root.path(), vec![]).await);
+        assert!(!root.path().join("opt").exists());
         for conflict in ["/opt/boxlite", directory, "/opt/boxlite/opencode/2.2.2/bin"] {
             let mount = BindMount {
                 destination: conflict.into(),
                 ..Default::default()
             };
-            assert!(check_managed_opencode_target(root.path(), &[mount]).is_err());
+            assert!(!prepare_managed_opencode_target(true, root.path(), vec![mount]).await);
             assert!(!root.path().join("opt").exists());
         }
-        check_managed_opencode_target(root.path(), &[]).unwrap();
+        assert!(prepare_managed_opencode_target(true, root.path(), vec![]).await);
         std::fs::write(
             root.path()
                 .join(directory.trim_start_matches('/'))
@@ -1395,7 +1404,7 @@ mod tests {
             b"data",
         )
         .unwrap();
-        assert!(check_managed_opencode_target(root.path(), &[]).is_err());
+        assert!(!prepare_managed_opencode_target(true, root.path(), vec![]).await);
     }
 
     fn share_folder(source: &str, destination: &str) -> ContainerMountRequest {
