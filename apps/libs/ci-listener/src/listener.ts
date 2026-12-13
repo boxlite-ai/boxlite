@@ -70,6 +70,7 @@ interface Runtime {
   pool: WorkerPool
 }
 interface Session {
+  reportScaleSet(error: unknown, context: ScaleSetFailure): void
   setWork: ScaleSetWork
   savedSets?: Map<string, SavedScaleSets>
   planning: WorkQueue
@@ -179,7 +180,11 @@ export class Listener {
           )
           await this.retireKnown()
           const lease = await this.options.state.acquire(randomUUID(), this.timing.leaseMs)
-          if (lease) await this.session(lease, signal, retireDeployment)
+          if (lease) {
+            const loss = await this.session(lease, signal, retireDeployment)
+            if (loss && !signal.aborted && !superseded)
+              this.options.host.report(loss.error, 'scale-set-session', loss.context)
+          }
         } catch (error) {
           if (signal.aborted && error instanceof AggregateError) throw error
           // retireSession checks the deployment in a fresh transaction after the old snapshot rolls back.
@@ -235,17 +240,22 @@ export class Listener {
     lease: ExecutionLease,
     external: AbortSignal,
     retireDeployment: () => Promise<void>,
-  ): Promise<void> {
+  ): Promise<{ error: unknown; context: ScaleSetFailure } | void> {
+    let lostSetContext: ScaleSetFailure | undefined
     const stop = new AbortController(),
       signal = AbortSignal.any([external, stop.signal]),
-      report = (operation: string) => (error: unknown) => {
+      report = (operation: string) => (error: unknown, context?: ScaleSetFailure) => {
+        if (context && (context.stage === 'close' || !lostOwnership(error)))
+          return this.options.host.report(error, operation, context)
         if (signal.aborted) return
         if (lostOwnership(error)) {
-          renewalError = error
+          lostSetContext = context
+          stopError = error
           stop.abort()
         } else this.options.host.report(error, operation)
       },
       session: Session = {
+        reportScaleSet: report('scale-set-session'),
         setWork: new ScaleSetWork(),
         planning: new WorkQueue(8, report('label-capacity-balance')),
         execution: new WorkQueue(32, report('allocation-work')),
@@ -256,7 +266,7 @@ export class Listener {
         discoveryAt: 0,
         discoveryPending: false,
       }
-    let renewalError: unknown, failure: unknown
+    let stopError: unknown, failure: unknown
     let failed = false
     const renewal = (async () => {
       try {
@@ -266,7 +276,7 @@ export class Listener {
         }
       } catch (error) {
         if (!signal.aborted) {
-          renewalError = error
+          stopError = error
           stop.abort()
           if (!lostOwnership(error)) this.options.host.report(error, 'listener-renewal')
         }
@@ -292,7 +302,7 @@ export class Listener {
         if (!signal.aborted && !this.receivedDuringCycle && !(session.waitingForDiscovery && session.discoveryChanged))
           await this.wait(signal)
       }
-      if (renewalError) throw renewalError
+      if (stopError) throw stopError
     } catch (error) {
       failure = error
       failed = true
@@ -313,6 +323,8 @@ export class Listener {
         failed = true
       }
     }
+    // Retirement checks the generation after the failed transaction has rolled back.
+    if (lostSetContext && failure === stopError) return { error: failure, context: lostSetContext }
     if (failed) throw failure
   }
   private async retireSession(retireDeployment: () => Promise<void>): Promise<void> {
@@ -614,7 +626,7 @@ export class Listener {
           authority: backend.scaleSetAuthority.bind(backend),
           policy,
           observe: (event) => this.observe(event),
-          report: (error, context) => this.options.host.report(error, 'scale-set-session', context),
+          report: session.reportScaleSet,
           wake: () => this.wake?.(),
         },
         signal,

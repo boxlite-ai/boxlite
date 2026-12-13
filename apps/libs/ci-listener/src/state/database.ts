@@ -42,11 +42,13 @@ export class StateConflict extends Error {
   }
 }
 export class StateCorrupt extends Error {
+  override readonly name = 'StateCorrupt'
   constructor() {
     super('Listener state is incomplete or has an unsupported schema; admission is blocked')
   }
 }
 export class LeaseLost extends Error {
+  override readonly name = 'LeaseLost'
   constructor() {
     super('Listener execution lease is unavailable or expired')
   }

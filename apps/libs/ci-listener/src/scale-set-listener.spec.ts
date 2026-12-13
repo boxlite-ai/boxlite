@@ -333,6 +333,10 @@ const scenarios = [
   'leaves a session for fresh demand during paged idle recovery',
   'acknowledges a late completion when the last worker releases first on an idle set',
   'acknowledges a late completion while the last worker releases on an idle set',
+  'retires on higher deployment during scale set authorization',
+  'reports same deployment takeover during scale set authorization',
+  'reports corrupt lease during scale set authorization',
+  'keeps capacity for an idle set when the last worker releases during the quota read',
   'retires an idle set when the last worker releases after the absent scan',
   'retires an idle set when the last worker releases during the absent scan',
   'retires an idle set when the last worker releases before the absent scan',
@@ -502,7 +506,8 @@ for (const storage of ['sqlite', 'postgres'])
               })
             : (db ?? new PostgresStateDatabase(pg!))
         const rollover = scenario.includes('on rollover')
-        let state = new ListenerState(database, 'test', pagedRestore || rollover ? 1 : undefined)
+        const authorizing = scenario.endsWith('during scale set authorization')
+        let state = new ListenerState(database, 'test', pagedRestore || rollover || authorizing ? 1 : undefined)
         const journal = new ExecutionJournal(state)
         const fixture = new ActionsFixture()
         const fetch = jest.spyOn(globalThis, 'fetch').mockImplementation(fixture.fetch.bind(fixture))
@@ -520,6 +525,7 @@ for (const storage of ['sqlite', 'postgres'])
         if (
           scenario === 'keeps a replacement job awake when the original job completes during its poll' ||
           checksSetRetirement ||
+          authorizing ||
           checkCredential ||
           scenario === 'does not retry registration after the only queued job completes during backoff' ||
           scenario === 'checks an organization runner group' ||
@@ -654,7 +660,7 @@ for (const storage of ['sqlite', 'postgres'])
                 return { limits: [{ maximum, domain: 'organization' }], checks: policyChecks }
               },
             },
-            timing: { tickMs: 5 },
+            timing: { tickMs: authorizing ? 60_000 : 5 },
           })
           listener = owner
           const initial = !started
@@ -693,9 +699,68 @@ for (const storage of ['sqlite', 'postgres'])
         let stop: (() => Promise<void>) | undefined
         try {
           await journal.initialize()
+          if (authorizing) {
+            expect(await state.activate()).toBe(true)
+            const entered = deferred()
+            const resume = deferred()
+            let closed = 0
+            host.backend = async (original, lease) => {
+              const authorize = async () => {
+                entered.resolve()
+                await resume.promise
+              }
+              const backend = new GitHubExecutionBackend(state, lease, original, source, { workers, authorize }, [
+                'boxlite',
+              ])
+              const close = backend.close.bind(backend)
+              backend.close = async () => {
+                await close()
+                closed++
+              }
+              return backend
+            }
+            stop = start()
+            try {
+              await entered.promise
+              await until(() => !!listener?.['wake'], nextTurn)
+              const higher = scenario.startsWith('retires')
+              const corrupt = scenario.includes('corrupt')
+              if (!higher) {
+                await database.transaction('test', async (tx) => {
+                  const lease = await tx.get('@lease', true)
+                  if (!lease) throw new Error('Expected an active lease')
+                  const change = corrupt ? { schema: 77 } : { payload: { until: 0 } }
+                  expect(await tx.put({ ...lease, version: randomUUID(), ...change }, lease.version)).toBe(true)
+                })
+              }
+              if (!corrupt) {
+                const replacement = new ListenerState(database, 'test', higher ? 2 : 1)
+                expect(await replacement.activate()).toBe(true)
+                expect(await replacement.acquire(randomUUID(), 30_000)).toBeDefined()
+              }
+              resume.resolve()
+              await until(() => report.mock.calls.length > 0 || (higher && closed > 0), nextTurn)
+              if (higher) expect(report).not.toHaveBeenCalled()
+              else {
+                expect(report).toHaveBeenCalledTimes(1)
+                expect(report).toHaveBeenCalledWith(
+                  expect.objectContaining({ name: corrupt ? 'StateCorrupt' : 'LeaseLost' }),
+                  'scale-set-session',
+                  expect.objectContaining({ stage: 'authority' }),
+                )
+              }
+              if (!corrupt) expect(closed).toBe(1)
+              expect(fixture.sessions).toHaveLength(0)
+              expect(workers.create).not.toHaveBeenCalled()
+              return
+            } finally {
+              resume.resolve()
+            }
+          }
           if (rollover || scenario.includes('last worker releases')) {
             if (rollover) expect(await state.activate()).toBe(true)
-            maximum = 10
+            const quotaRace = scenario.includes('during the quota read')
+            maximum = quotaRace ? 1 : 10
             stop = start(false)
             const owner = listener
             if (!owner) throw new Error('Expected a running listener')
@@ -747,6 +812,42 @@ for (const storage of ['sqlite', 'postgres'])
               expect(pool.chargedInSet(9)).toBe(1)
 
               const ledger = owner['journal']
+              if (quotaRace) {
+                await until(() => fixture.pollCapacities.length === 3, nextTurn)
+                const read = ledger.remainingCapacity.bind(ledger)
+                const snapshot = deferred<number>()
+                const resumeRead = deferred()
+                const quotaReads = jest.spyOn(ledger, 'remainingCapacity').mockImplementationOnce(async (...args) => {
+                  const free = await read(...args)
+                  snapshot.resolve(free)
+                  await resumeRead.promise
+                  return free
+                })
+                try {
+                  fixture.publish(3, 0)
+                  await until(() => fixture.acknowledged.includes(3), nextTurn)
+                  expect(await snapshot.promise).toBe(0)
+                  expect(pool.chargedInSet(9)).toBe(1)
+                  await tick()
+                  await settled()
+                  expect(await journal.used(scope.organization)).toBe(0)
+                  expect(pool.chargedInSet(9)).toBe(0)
+                  expect(await read(session.lease, key, { limits: [{ maximum, domain: 'organization' }] })).toBe(1)
+                  resumeRead.resolve()
+                  await until(() => fixture.pollCapacities.length === 4, nextTurn)
+                  const reads = quotaReads.mock.calls.length
+                  fixture.publish(4, 0)
+                  await until(() => fixture.pollCapacities.length === 5, nextTurn)
+                  expect(quotaReads.mock.calls.length - reads).toBe(1)
+                  expect(workers.create).toHaveBeenCalledTimes(1)
+                  expect(workers.deliverJit).toHaveBeenCalledTimes(1)
+                  expect(fixture.pollCapacities.slice(3)).toEqual([1, 1])
+                  expect(reads).toBe(2)
+                  return
+                } finally {
+                  resumeRead.resolve()
+                }
+              }
               if (late) {
                 const cleanupFirst = scenario.includes('releases first')
                 const resumeWrite = deferred()
