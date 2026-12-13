@@ -279,7 +279,7 @@ jobs:
     name: Apps lint and format checks
     needs: changes
     if: ${{ needs.changes.outputs.apps == 'true' || needs.changes.outputs.quality == 'true' }}
-    runs-on: boxlite-4vcpu-16gbmem-64gbdisk
+    runs-on: boxlite
     steps:
       - name: Checkout code
         uses: actions/checkout@v5
