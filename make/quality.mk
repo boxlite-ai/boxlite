@@ -149,8 +149,14 @@ lint\:all:
 	@$(MAKE) lint:apps
 	@echo "✅ Lint checks passed"
 
-# Safe autofix path: format first, fix Python lint, then verify all lint checks.
+# Safe autofix path: fix apps lint, format, fix Python lint, then verify all lint checks.
+# Apps autofix runs before the formatter so its edits get formatted, and it prunes
+# eslint-suppressions.json entries that no longer occur.
 lint\:fix:
+	@if echo "$(FMT_COMPONENTS)" | grep -q 'apps'; then \
+		echo "🔧 Autofixing apps lint issues..."; \
+		$(MAKE) _ensure-apps-deps && cd apps && yarn nx show projects >/dev/null && yarn lint:fix; \
+	fi
 	@$(MAKE) fmt
 	@if echo "$(FMT_COMPONENTS)" | grep -q 'python'; then \
 		echo "🔧 Autofixing Python SDK lint issues..."; \

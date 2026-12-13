@@ -1,0 +1,2346 @@
+{
+  "api/src/admin/controllers/runner.controller.ts": {
+    "@typescript-eslint/no-unused-vars": {
+      "count": 1
+    }
+  },
+  "api/src/admin/services/organization-overview.service.spec.ts": {
+    "@typescript-eslint/no-unused-vars": {
+      "count": 1
+    }
+  },
+  "api/src/admin/services/organization-overview.service.ts": {
+    "no-restricted-syntax": {
+      "count": 1
+    }
+  },
+  "api/src/admin/services/platform-overview.service.spec.ts": {
+    "@typescript-eslint/no-unused-vars": {
+      "count": 5
+    }
+  },
+  "api/src/admin/services/platform-overview.service.ts": {
+    "no-restricted-syntax": {
+      "count": 1
+    }
+  },
+  "api/src/analytics/services/analytics-consent.service.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "api/src/analytics/services/analytics.delivery.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 4
+    }
+  },
+  "api/src/analytics/services/analytics.service.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 3
+    }
+  },
+  "api/src/analytics/services/signup-attribution.logging.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 3
+    }
+  },
+  "api/src/api-request-telemetry.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "api/src/audit/adapters/audit-typeorm.adapter.ts": {
+    "@typescript-eslint/no-unused-vars": {
+      "count": 1
+    }
+  },
+  "api/src/audit/audit-refine.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 2
+    }
+  },
+  "api/src/audit/audit-response-lifetime.integration.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 4
+    }
+  },
+  "api/src/audit/publishers/kafka/audit-kafka-consumer.controller.ts": {
+    "@typescript-eslint/no-unused-vars": {
+      "count": 1
+    }
+  },
+  "api/src/audit/services/audit-write-batcher.integration.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "api/src/audit/services/audit-write-batcher.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 9
+    }
+  },
+  "api/src/audit/services/audit-write-worker.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 24
+    }
+  },
+  "api/src/audit/services/audit-write.worker.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 3
+    }
+  },
+  "api/src/auth/registration.service.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "api/src/box/common/redis-lock.provider.integration.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 11
+    }
+  },
+  "api/src/box/common/redis-lock.provider.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 5
+    }
+  },
+  "api/src/box/controllers/box-last-activity-proxy-auth.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 2
+    }
+  },
+  "api/src/box/controllers/feature-usage.controller.ts": {
+    "no-restricted-syntax": {
+      "count": 1
+    }
+  },
+  "api/src/box/controllers/volume-caller-http.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 2
+    }
+  },
+  "api/src/box/entities/box.entity.ts": {
+    "@typescript-eslint/no-unused-vars": {
+      "count": 1
+    }
+  },
+  "api/src/box/entities/runner-disk-expansion.entity.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 3
+    }
+  },
+  "api/src/box/interceptors/box-readiness.interceptor.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "api/src/box/jobs-client-pagination.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "api/src/box/managers/box-actions/box-start.action.spec.ts": {
+    "@typescript-eslint/no-unused-vars": {
+      "count": 9
+    }
+  },
+  "api/src/box/repositories/box.repository.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 3
+    }
+  },
+  "api/src/box/runner-adapter/runnerAdapter.v2.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    },
+    "@typescript-eslint/no-unused-vars": {
+      "count": 5
+    }
+  },
+  "api/src/box/services/billing-snapshots.integration.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 9
+    }
+  },
+  "api/src/box/services/box-activity.service.integration.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 2
+    }
+  },
+  "api/src/box/services/box-creation-compensation.service.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "api/src/box/services/box-creation-quota.integration.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "api/src/box/services/box-creation-quota.service.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 2
+    }
+  },
+  "api/src/box/services/box-lookup-cache-invalidation.service.integration.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "api/src/box/services/box-lookup-cache-invalidation.service.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 7
+    }
+  },
+  "api/src/box/services/box-toolbox-removal.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "api/src/box/services/box.service.spec.ts": {
+    "@typescript-eslint/no-unused-vars": {
+      "count": 5
+    }
+  },
+  "api/src/box/services/box.service.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 4
+    }
+  },
+  "api/src/box/services/checkpoint-recover.service.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 3
+    }
+  },
+  "api/src/box/services/checkpoint.integration.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 61
+    },
+    "@typescript-eslint/no-unused-vars": {
+      "count": 3
+    }
+  },
+  "api/src/box/services/checkpoint.service.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "api/src/box/services/custom-domain-gcp.service.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 7
+    }
+  },
+  "api/src/box/services/custom-domain-subscription.integration.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "api/src/box/services/custom-domain.integration.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 3
+    }
+  },
+  "api/src/box/services/domain.service.integration.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "api/src/box/services/job.service.ts": {
+    "@typescript-eslint/no-unused-vars": {
+      "count": 1
+    },
+    "no-restricted-syntax": {
+      "count": 1
+    }
+  },
+  "api/src/box/services/secret-credential.integration.spec.ts": {
+    "@typescript-eslint/no-unused-vars": {
+      "count": 1
+    }
+  },
+  "api/src/box/services/secret-server-client.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "api/src/box/services/tunnel.service.integration.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 12
+    }
+  },
+  "api/src/box/services/tunnel.service.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 3
+    }
+  },
+  "api/src/box/utils/box-business-event.util.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 5
+    }
+  },
+  "api/src/box/utils/runner-volume-mount-options.spec.ts": {
+    "@typescript-eslint/no-unused-vars": {
+      "count": 1
+    }
+  },
+  "api/src/boxlite-rest/admin-api.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 2
+    },
+    "@typescript-eslint/no-unused-vars": {
+      "count": 1
+    }
+  },
+  "api/src/boxlite-rest/attach-audit-session.spec.ts": {
+    "@typescript-eslint/no-unused-vars": {
+      "count": 1
+    }
+  },
+  "api/src/boxlite-rest/box-inventory.integration.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "api/src/boxlite-rest/boxlite-box.controller.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 12
+    }
+  },
+  "api/src/boxlite-rest/boxlite-box.controller.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 2
+    }
+  },
+  "api/src/boxlite-rest/boxlite-domain.controller.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 3
+    }
+  },
+  "api/src/boxlite-rest/boxlite-openapi.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "api/src/boxlite-rest/boxlite-proxy.controller.ts": {
+    "@typescript-eslint/no-unused-vars": {
+      "count": 1
+    }
+  },
+  "api/src/boxlite-rest/boxlite-rest-routing.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "api/src/boxlite-rest/proxy-telemetry.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 42
+    }
+  },
+  "api/src/boxlite-rest/request-replay-discovery.integration.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 3
+    }
+  },
+  "api/src/boxlite-rest/request-replay-proxy.integration.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "api/src/boxlite-rest/runner-http-proxy.integration.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 2
+    }
+  },
+  "api/src/ci/ci-connect.service.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 13
+    }
+  },
+  "api/src/ci/ci-connect.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 14
+    }
+  },
+  "api/src/ci/ci-github.service.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "api/src/ci/ci-listener.service.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 3
+    }
+  },
+  "api/src/ci/ci-managed-group.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 2
+    }
+  },
+  "api/src/ci/ci-native-host.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 16
+    }
+  },
+  "api/src/ci/ci-native-state.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 2
+    }
+  },
+  "api/src/ci/ci-native-workers.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 54
+    }
+  },
+  "api/src/ci/ci-native-workers.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 6
+    }
+  },
+  "api/src/ci/ci-secret-env.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 5
+    }
+  },
+  "api/src/ci/ci-settings.service.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "api/src/ci/ci-settings.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 16
+    }
+  },
+  "api/src/ci/ci-web-authorization.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "api/src/ci/ci-web-github.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "api/src/ci/ci-webhook.service.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "api/src/ci/ci-webhook.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "api/src/cloud-app/cloud-app-auth.controller.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 3
+    },
+    "@typescript-eslint/no-unused-vars": {
+      "count": 2
+    }
+  },
+  "api/src/cloud-app/cloud-app-boxes.integration.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 4
+    }
+  },
+  "api/src/cloud-app/cloud-app-domains.integration.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 2
+    }
+  },
+  "api/src/cloud-app/cloud-app-domains.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 2
+    },
+    "@typescript-eslint/no-unused-vars": {
+      "count": 1
+    }
+  },
+  "api/src/cloud-app/cloud-app-internal.controller.spec.ts": {
+    "@typescript-eslint/no-unused-vars": {
+      "count": 5
+    }
+  },
+  "api/src/cloud-app/cloud-app-openapi.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    },
+    "@typescript-eslint/no-unused-vars": {
+      "count": 1
+    }
+  },
+  "api/src/cloud-app/cloud-app-permissions.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "api/src/cloud-app/cloud-app-source-store.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "api/src/cloud-app/cloud-app.controller.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 2
+    }
+  },
+  "api/src/cloud-app/cloud-app.service.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 6
+    }
+  },
+  "api/src/cloud-app/engine/agent-context.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "api/src/cloud-app/engine/appdb.integration.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "api/src/cloud-app/engine/appdb.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    },
+    "@typescript-eslint/no-unused-vars": {
+      "count": 1
+    }
+  },
+  "api/src/cloud-app/engine/appdb.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "api/src/cloud-app/engine/billing.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "api/src/cloud-app/engine/console-access.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 5
+    }
+  },
+  "api/src/cloud-app/engine/console-deployment.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 21
+    }
+  },
+  "api/src/cloud-app/engine/console-enduser.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "api/src/cloud-app/engine/console-logs.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "api/src/cloud-app/engine/console-overview.integration.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 4
+    }
+  },
+  "api/src/cloud-app/engine/console-views.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 5
+    },
+    "@typescript-eslint/no-unused-vars": {
+      "count": 1
+    }
+  },
+  "api/src/cloud-app/engine/db.integration.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 19
+    }
+  },
+  "api/src/cloud-app/engine/db.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 2
+    }
+  },
+  "api/src/cloud-app/engine/dbproxy/connect.integration.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 6
+    }
+  },
+  "api/src/cloud-app/engine/dbproxy/index.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 3
+    },
+    "@typescript-eslint/no-unused-vars": {
+      "count": 2
+    }
+  },
+  "api/src/cloud-app/engine/dbproxy/pgwire.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "api/src/cloud-app/engine/dbproxy/pgwire.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 6
+    }
+  },
+  "api/src/cloud-app/engine/dbproxy/session.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    },
+    "@typescript-eslint/no-unused-vars": {
+      "count": 2
+    }
+  },
+  "api/src/cloud-app/engine/dbproxy/session.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 3
+    }
+  },
+  "api/src/cloud-app/engine/dbproxy/websocket.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "api/src/cloud-app/engine/dbproxy/websocket.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 6
+    }
+  },
+  "api/src/cloud-app/engine/dbtransfer.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 9
+    }
+  },
+  "api/src/cloud-app/engine/enduser/app-origin.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 2
+    }
+  },
+  "api/src/cloud-app/engine/enduser/config.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "api/src/cloud-app/engine/enduser/email-sender.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "api/src/cloud-app/engine/enduser/identity.ts": {
+    "@typescript-eslint/no-unused-vars": {
+      "count": 5
+    }
+  },
+  "api/src/cloud-app/engine/enduser/paths.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "api/src/cloud-app/engine/enduser/role.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "api/src/cloud-app/engine/enduser/sessions.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    },
+    "@typescript-eslint/no-unused-vars": {
+      "count": 3
+    }
+  },
+  "api/src/cloud-app/engine/enduser/sign-in.integration.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 32
+    }
+  },
+  "api/src/cloud-app/engine/feedback.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "api/src/cloud-app/engine/http/html.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "api/src/cloud-app/engine/lifecycle.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "api/src/cloud-app/engine/lifecycle.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "api/src/cloud-app/engine/limits.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 3
+    }
+  },
+  "api/src/cloud-app/engine/oauth-providers.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 2
+    }
+  },
+  "api/src/cloud-app/engine/oauth-providers.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 2
+    }
+  },
+  "api/src/cloud-app/engine/orchestrator.integration.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 21
+    },
+    "@typescript-eslint/no-unused-vars": {
+      "count": 5
+    }
+  },
+  "api/src/cloud-app/engine/orchestrator.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 6
+    },
+    "@typescript-eslint/no-unused-vars": {
+      "count": 3
+    }
+  },
+  "api/src/cloud-app/engine/orchestrator/apply.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 3
+    }
+  },
+  "api/src/cloud-app/engine/orchestrator/deploy.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 2
+    },
+    "@typescript-eslint/no-unused-vars": {
+      "count": 2
+    }
+  },
+  "api/src/cloud-app/engine/orchestrator/job.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 2
+    }
+  },
+  "api/src/cloud-app/engine/orchestrator/rollback.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 6
+    }
+  },
+  "api/src/cloud-app/engine/orchestrator/steps.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 3
+    }
+  },
+  "api/src/cloud-app/engine/preview.integration.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 2
+    }
+  },
+  "api/src/cloud-app/engine/preview.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "api/src/cloud-app/engine/proxy/app-origin.ts": {
+    "@typescript-eslint/no-unused-vars": {
+      "count": 1
+    }
+  },
+  "api/src/cloud-app/engine/proxy/forward.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "api/src/cloud-app/engine/proxy/gate.ts": {
+    "@typescript-eslint/no-unused-vars": {
+      "count": 1
+    }
+  },
+  "api/src/cloud-app/engine/proxy/gateway.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 3
+    }
+  },
+  "api/src/cloud-app/engine/proxy/organization-key.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 3
+    },
+    "@typescript-eslint/no-unused-vars": {
+      "count": 1
+    }
+  },
+  "api/src/cloud-app/engine/resources/boxes.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 11
+    }
+  },
+  "api/src/cloud-app/engine/resources/database.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 13
+    }
+  },
+  "api/src/cloud-app/engine/routes/apps.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    },
+    "@typescript-eslint/no-unused-vars": {
+      "count": 1
+    }
+  },
+  "api/src/cloud-app/engine/routes/cli-extras.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "api/src/cloud-app/engine/routes/console/apps.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 2
+    }
+  },
+  "api/src/cloud-app/engine/routes/console/auth.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 2
+    }
+  },
+  "api/src/cloud-app/engine/routes/console/deployments.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "api/src/cloud-app/engine/routes/console/index.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 2
+    },
+    "@typescript-eslint/no-unused-vars": {
+      "count": 1
+    }
+  },
+  "api/src/cloud-app/engine/routes/console/kit.ts": {
+    "@typescript-eslint/no-unused-vars": {
+      "count": 1
+    }
+  },
+  "api/src/cloud-app/engine/routes/console/logs.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "api/src/cloud-app/engine/routes/console/variables.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "api/src/cloud-app/engine/routes/database-management.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 7
+    }
+  },
+  "api/src/cloud-app/engine/routes/db.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 11
+    }
+  },
+  "api/src/cloud-app/engine/routes/deployments.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 4
+    }
+  },
+  "api/src/cloud-app/engine/routes/domains.ts": {
+    "@typescript-eslint/no-unused-vars": {
+      "count": 1
+    }
+  },
+  "api/src/cloud-app/engine/routes/envs.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "api/src/cloud-app/engine/routes/legacy.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "api/src/cloud-app/engine/routes/logs.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "api/src/cloud-app/engine/routes/management.integration.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 21
+    },
+    "@typescript-eslint/no-unused-vars": {
+      "count": 1
+    }
+  },
+  "api/src/cloud-app/engine/routes/services.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 2
+    },
+    "@typescript-eslint/no-unused-vars": {
+      "count": 1
+    }
+  },
+  "api/src/cloud-app/engine/routes/util.ts": {
+    "@typescript-eslint/no-unused-vars": {
+      "count": 1
+    }
+  },
+  "api/src/cloud-app/engine/routes/volume-files.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 12
+    },
+    "@typescript-eslint/no-unused-vars": {
+      "count": 2
+    }
+  },
+  "api/src/cloud-app/engine/scheduler.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "api/src/cloud-app/engine/server-errors.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "api/src/cloud-app/engine/server.ts": {
+    "@typescript-eslint/no-unused-vars": {
+      "count": 11
+    }
+  },
+  "api/src/cloud-app/engine/services/apps.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "api/src/cloud-app/engine/store-history.integration.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 2
+    }
+  },
+  "api/src/common/decorators/user-context.decorator.spec.ts": {
+    "@typescript-eslint/no-unused-vars": {
+      "count": 1
+    }
+  },
+  "api/src/common/providers/openfeature-posthog.provider.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "api/src/common/utils/database-pool-warmup.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 5
+    }
+  },
+  "api/src/common/utils/pino.util.ts": {
+    "@typescript-eslint/no-unused-vars": {
+      "count": 1
+    }
+  },
+  "api/src/config/posthog-consent-config.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "api/src/email/services/email.service.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "api/src/email/services/email.service.ts": {
+    "@typescript-eslint/no-unused-vars": {
+      "count": 1
+    }
+  },
+  "api/src/image/services/image-admission.service.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 6
+    }
+  },
+  "api/src/image/services/image-catalog.service.ts": {
+    "no-restricted-syntax": {
+      "count": 1
+    }
+  },
+  "api/src/migrations/data-source.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "api/src/migrations/pre-deploy/1793200000000-add-onboarding-persistence-migration.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "api/src/migrations/pre-deploy/1793664000000-add-ci-connect-migration.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "api/src/migrations/pre-deploy/1793700000000-add-ci-listener-state-migration.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "api/src/migrations/pre-deploy/1794405600000-fractional-box-cpus.integration.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "api/src/migrations/pre-deploy/1794484800000-add-box-memory-mib-migration.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "api/src/migrations/pre-deploy/platform-domain-limit-migration.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "api/src/organization/controllers/cancellation-feedback.integration.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "api/src/organization/controllers/onboarding.controller.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "api/src/organization/controllers/organization.controller.ts": {
+    "@typescript-eslint/no-unused-vars": {
+      "count": 2
+    }
+  },
+  "api/src/registry/services/registry-credential.service.ts": {
+    "no-restricted-syntax": {
+      "count": 1
+    }
+  },
+  "api/src/user/users-client-referral.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 2
+    }
+  },
+  "dashboard/src/api/apiClient.test.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 2
+    },
+    "no-script-url": {
+      "count": 1
+    }
+  },
+  "dashboard/src/assets/Logo.tsx": {
+    "jsx-a11y/alt-text": {
+      "count": 2
+    }
+  },
+  "dashboard/src/billing-api/billingApiClient.test.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "dashboard/src/components/Box/BoxPriceSummary.test.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "dashboard/src/components/Box/CreateBoxDialog.test.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 13
+    }
+  },
+  "dashboard/src/components/BoxTable/index.test.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 10
+    },
+    "react/jsx-no-useless-fragment": {
+      "count": 2
+    }
+  },
+  "dashboard/src/components/CheckpointGlyph.test.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 2
+    }
+  },
+  "dashboard/src/components/CiAccountPicker.test.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 6
+    }
+  },
+  "dashboard/src/components/CreateApiKeyDialog.permissions.spec.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 36
+    }
+  },
+  "dashboard/src/components/CreateApiKeyDialog.render.test.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 6
+    }
+  },
+  "dashboard/src/components/DebouncedInput.tsx": {
+    "react-hooks/exhaustive-deps": {
+      "count": 1
+    }
+  },
+  "dashboard/src/components/ErrorBoundaryFallback.tsx": {
+    "@typescript-eslint/no-unused-vars": {
+      "count": 1
+    }
+  },
+  "dashboard/src/components/OnboardingGuideDialog.render.test.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 28
+    }
+  },
+  "dashboard/src/components/OrganizationExperience.test.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 11
+    }
+  },
+  "dashboard/src/components/Pagination.test.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "dashboard/src/components/QuickstartAgentHandoff.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 2
+    }
+  },
+  "dashboard/src/components/QuickstartCopyButton.test.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "dashboard/src/components/ResourcePagination.test.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 3
+    }
+  },
+  "dashboard/src/components/ResourceStateIcon.test.tsx": {
+    "no-loop-func": {
+      "count": 2
+    }
+  },
+  "dashboard/src/components/Sidebar.test.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 57
+    }
+  },
+  "dashboard/src/components/Sidebar.tsx": {
+    "jsx-a11y/role-supports-aria-props": {
+      "count": 1
+    }
+  },
+  "dashboard/src/components/apps/RecentlyDeleted.test.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 26
+    }
+  },
+  "dashboard/src/components/apps/SubNav.test.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 2
+    }
+  },
+  "dashboard/src/components/apps/SubNav.tsx": {
+    "react/jsx-no-useless-fragment": {
+      "count": 1
+    }
+  },
+  "dashboard/src/components/apps/tabs/DatabaseTab.tsx": {
+    "react-hooks/exhaustive-deps": {
+      "count": 1
+    },
+    "react/jsx-no-useless-fragment": {
+      "count": 1
+    }
+  },
+  "dashboard/src/components/apps/tabs/OverviewTab.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 2
+    }
+  },
+  "dashboard/src/components/billing/BillingSurfaces.render.test.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 9
+    }
+  },
+  "dashboard/src/components/billing/PlansSection.test.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 4
+    }
+  },
+  "dashboard/src/components/billing/SidebarBalance.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 6
+    }
+  },
+  "dashboard/src/components/billing/SubscriptionCancellation.spec.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 8
+    }
+  },
+  "dashboard/src/components/billing/SubscriptionCancellation.tsx": {
+    "react/jsx-no-useless-fragment": {
+      "count": 1
+    }
+  },
+  "dashboard/src/components/billing/WalletCouponClaim.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "dashboard/src/components/billing/WalletSection.integration.test.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 37
+    }
+  },
+  "dashboard/src/components/boxes/BoxDetails.test.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 9
+    }
+  },
+  "dashboard/src/components/boxes/BoxDomainBindings.test.tsx": {
+    "no-script-url": {
+      "count": 1
+    }
+  },
+  "dashboard/src/components/boxes/BoxNetworkPanel.stories.tsx": {
+    "react-hooks/rules-of-hooks": {
+      "count": 1
+    }
+  },
+  "dashboard/src/components/boxes/BoxSshTab.test.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 19
+    }
+  },
+  "dashboard/src/components/boxes/BoxTerminal.test.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 6
+    }
+  },
+  "dashboard/src/components/boxes/BoxTracesTab.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 2
+    }
+  },
+  "dashboard/src/components/ci/CapacitySummary.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 2
+    }
+  },
+  "dashboard/src/components/ci/CiConnectionFlow.test.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    },
+    "no-restricted-globals": {
+      "count": 2
+    }
+  },
+  "dashboard/src/components/ci/CiConnectionFlow.tsx": {
+    "react-hooks/exhaustive-deps": {
+      "count": 3
+    }
+  },
+  "dashboard/src/components/ci/CiFirstJobGuide.test.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 5
+    }
+  },
+  "dashboard/src/components/ci/CiInlineSetup.test.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 7
+    }
+  },
+  "dashboard/src/components/ci/CiJobSetup.test.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 4
+    }
+  },
+  "dashboard/src/components/ci/CiJobSetup.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 2
+    }
+  },
+  "dashboard/src/components/ci/CiRepositoryDetails.test.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 2
+    }
+  },
+  "dashboard/src/components/ci/CiRepositoryDetails.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 3
+    }
+  },
+  "dashboard/src/components/ci/CiRunnerEmptyState.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "dashboard/src/components/ci/ConnectsPanel.test.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 14
+    }
+  },
+  "dashboard/src/components/ci/ConnectsPanel.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 2
+    }
+  },
+  "dashboard/src/components/ci/RunnersPanel.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "dashboard/src/components/first-run/ConsoleTemplatePicker.test.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 7
+    }
+  },
+  "dashboard/src/components/first-run/ConsoleTemplatePicker.tsx": {
+    "no-restricted-globals": {
+      "count": 1
+    }
+  },
+  "dashboard/src/components/first-run/FirstBoxAtmosphere.test.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 8
+    }
+  },
+  "dashboard/src/components/first-run/FirstBoxOnboarding.test.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 8
+    }
+  },
+  "dashboard/src/components/first-run/FirstBoxWelcome.preview.spec.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 4
+    }
+  },
+  "dashboard/src/components/first-run/FirstBoxWelcome.test.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 20
+    }
+  },
+  "dashboard/src/components/first-run/FirstBoxWelcome.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "dashboard/src/components/first-run/TrialWelcomePreview.spec.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 5
+    }
+  },
+  "dashboard/src/components/first-run/WelcomeBoxIllustration.spec.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 3
+    }
+  },
+  "dashboard/src/components/first-run/WelcomeCreditsStep.test.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 7
+    }
+  },
+  "dashboard/src/components/first-run/WelcomeJourneyArtwork.spec.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 3
+    }
+  },
+  "dashboard/src/components/images/ImageCatalog.test.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 2
+    }
+  },
+  "dashboard/src/components/images/ImageCatalog.tsx": {
+    "react-hooks/exhaustive-deps": {
+      "count": 1
+    }
+  },
+  "dashboard/src/components/images/RegistriesPanel.test.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 4
+    }
+  },
+  "dashboard/src/components/tests/OnboardingEntryGate.test.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "dashboard/src/components/tests/RegistrationGate.test.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "dashboard/src/components/tests/SidebarBalance.integration.test.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 10
+    }
+  },
+  "dashboard/src/components/tests/Turnstile.test.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 6
+    }
+  },
+  "dashboard/src/components/ui/field.tsx": {
+    "eqeqeq": {
+      "count": 1
+    }
+  },
+  "dashboard/src/components/ui/sidebar.tsx": {
+    "no-redeclare": {
+      "count": 1
+    }
+  },
+  "dashboard/src/components/ui/tabs.test.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 2
+    }
+  },
+  "dashboard/src/hooks/useBoxMetrics.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "dashboard/src/hooks/useBoxes.ts": {
+    "@typescript-eslint/no-unused-vars": {
+      "count": 1
+    }
+  },
+  "dashboard/src/hooks/usePromptDraft.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    },
+    "react-hooks/exhaustive-deps": {
+      "count": 1
+    }
+  },
+  "dashboard/src/hooks/useWelcomeOnboarding.test.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "dashboard/src/lib/api-key-permissions.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "dashboard/src/lib/apps/download.tsx": {
+    "jsx-a11y/alt-text": {
+      "count": 1
+    }
+  },
+  "dashboard/src/lib/apps/scope.test.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 12
+    }
+  },
+  "dashboard/src/lib/apps/urls.test.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 4
+    },
+    "jsx-a11y/alt-text": {
+      "count": 1
+    }
+  },
+  "dashboard/src/lib/ci-connect.test.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "dashboard/src/lib/ci-connect.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 2
+    }
+  },
+  "dashboard/src/lib/cloudBox.test.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "dashboard/src/lib/quickstart-api-key.test.ts": {
+    "no-throw-literal": {
+      "count": 1
+    }
+  },
+  "dashboard/src/lib/quickstart/recipes.test.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 4
+    }
+  },
+  "dashboard/src/lib/signup-attribution.test.ts": {
+    "no-restricted-globals": {
+      "count": 7
+    }
+  },
+  "dashboard/src/lib/subscription-value.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 4
+    }
+  },
+  "dashboard/src/lib/utils/index.ts": {
+    "@typescript-eslint/no-unused-vars": {
+      "count": 1
+    }
+  },
+  "dashboard/src/mocks/cloud-app-handlers.test.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 3
+    }
+  },
+  "dashboard/src/mocks/domain-handlers.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "dashboard/src/pages/Billing.test.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 3
+    }
+  },
+  "dashboard/src/pages/Boxes.test.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 8
+    },
+    "react/jsx-no-useless-fragment": {
+      "count": 1
+    }
+  },
+  "dashboard/src/pages/Boxes.tsx": {
+    "react-hooks/exhaustive-deps": {
+      "count": 1
+    }
+  },
+  "dashboard/src/pages/Checkpoints.test.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 13
+    }
+  },
+  "dashboard/src/pages/CiConnectCallback.test.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 5
+    },
+    "no-restricted-globals": {
+      "count": 1
+    }
+  },
+  "dashboard/src/pages/CiConnectCallback.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "dashboard/src/pages/CiPage.test.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 68
+    }
+  },
+  "dashboard/src/pages/CustomDomains.test.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 21
+    }
+  },
+  "dashboard/src/pages/CustomDomains.tsx": {
+    "react-hooks/exhaustive-deps": {
+      "count": 1
+    }
+  },
+  "dashboard/src/pages/Dashboard.test.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "dashboard/src/pages/Domains.test.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 12
+    }
+  },
+  "dashboard/src/pages/EmailVerify.test.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "dashboard/src/pages/EmailVerify.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "dashboard/src/pages/Keys.filter.spec.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "dashboard/src/pages/Keys.spec.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 11
+    },
+    "@typescript-eslint/no-unused-vars": {
+      "count": 1
+    }
+  },
+  "dashboard/src/pages/OrganizationSettings.test.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 8
+    }
+  },
+  "dashboard/src/pages/Volumes.test.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 51
+    }
+  },
+  "dashboard/src/pages/Volumes.tsx": {
+    "react-hooks/exhaustive-deps": {
+      "count": 1
+    }
+  },
+  "dashboard/src/pages/tests/BillingUpgradeReturn.test.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 7
+    }
+  },
+  "dashboard/src/pages/tests/account-entry.test.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 3
+    }
+  },
+  "dashboard/src/providers/SelectedOrganizationProvider.status.spec.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "dashboard/src/providers/SelectedOrganizationProvider.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "dashboard/src/providers/tests/account-callback.test.tsx": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 2
+    }
+  },
+  "github-ci-runner/src/boxlite-workers.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 20
+    }
+  },
+  "github-ci-runner/src/capacity.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 2
+    }
+  },
+  "github-ci-runner/src/capacity.ts": {
+    "@typescript-eslint/no-unused-vars": {
+      "count": 1
+    }
+  },
+  "github-ci-runner/src/main.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 3
+    }
+  },
+  "github-ci-runner/src/self-host.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 18
+    },
+    "@typescript-eslint/no-unused-vars": {
+      "count": 1
+    }
+  },
+  "github-ci-runner/src/self-host.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 3
+    },
+    "@typescript-eslint/no-unused-vars": {
+      "count": 1
+    }
+  },
+  "infra/bootstrap/auth0-email-provider.test.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 2
+    }
+  },
+  "infra/bootstrap/auth0-mcp.test.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 3
+    },
+    "@typescript-eslint/no-unused-vars": {
+      "count": 1
+    }
+  },
+  "infra/bootstrap/auth0-mcp.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "infra/bootstrap/bootstrap.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "infra/bootstrap/gcp.test.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 8
+    }
+  },
+  "infra/deployment/release-safety.test.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    },
+    "@typescript-eslint/no-unused-vars": {
+      "count": 1
+    }
+  },
+  "infra/deployment/workflow-checks.test.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 7
+    }
+  },
+  "infra/mbuild/bin/mbuild.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "infra/mbuild/src/config.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 2
+    }
+  },
+  "infra/mbuild/src/ghcr.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "infra/mbuild/src/publish.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 7
+    }
+  },
+  "infra/mbuild/test/address.test.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 5
+    }
+  },
+  "infra/mbuild/test/audit-retry.test.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 4
+    }
+  },
+  "infra/mbuild/test/ghcr-cli.test.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "infra/mbuild/test/ghcr-import.test.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 8
+    }
+  },
+  "infra/mbuild/test/ghcr-publication.test.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 12
+    }
+  },
+  "infra/mbuild/test/ghcr.test.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 10
+    }
+  },
+  "infra/mbuild/test/publish.test.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 27
+    }
+  },
+  "infra/mbuild/test/run.test.ts": {
+    "@typescript-eslint/no-unused-vars": {
+      "count": 1
+    }
+  },
+  "infra/mdeploy/src/components.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 4
+    }
+  },
+  "infra/mdeploy/src/runner-promote.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "infra/mdeploy/src/runner-update.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 4
+    }
+  },
+  "infra/mdeploy/stack/image.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "infra/mdeploy/stack/providers/aws/clickhouse.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "infra/mdeploy/stack/providers/aws/cluster.ts": {
+    "@typescript-eslint/no-unused-vars": {
+      "count": 1
+    }
+  },
+  "infra/mdeploy/stack/providers/gcp/cache.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "infra/mdeploy/stack/providers/gcp/edge.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "infra/mdeploy/stack/providers/gcp/runners.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "infra/mdeploy/test/api-environment.test.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 18
+    }
+  },
+  "infra/mdeploy/test/approval-workflow.test.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "infra/mdeploy/test/checkpoint-storage.test.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "infra/mdeploy/test/clickhouse-retention.test.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 16
+    }
+  },
+  "infra/mdeploy/test/cloud-app-worker.test.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 4
+    }
+  },
+  "infra/mdeploy/test/components.test.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 38
+    }
+  },
+  "infra/mdeploy/test/composite-context.test.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "infra/mdeploy/test/config.test.ts": {
+    "@typescript-eslint/no-unused-vars": {
+      "count": 1
+    }
+  },
+  "infra/mdeploy/test/env.test.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 2
+    },
+    "@typescript-eslint/no-unused-vars": {
+      "count": 1
+    }
+  },
+  "infra/mdeploy/test/gcp-account-names.test.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 2
+    }
+  },
+  "infra/mdeploy/test/gcp-backend-shapes.test.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 5
+    }
+  },
+  "infra/mdeploy/test/gcp-checkpoint-api.test.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "infra/mdeploy/test/gcp-custom-domain-address.test.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 3
+    }
+  },
+  "infra/mdeploy/test/gcp-custom-domains.test.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 5
+    }
+  },
+  "infra/mdeploy/test/internal-route-policy.test.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "infra/mdeploy/test/parallel-build.test.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 5
+    }
+  },
+  "infra/mdeploy/test/register-runners-http.test.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 2
+    }
+  },
+  "infra/mdeploy/test/registration-environment.test.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "infra/mdeploy/test/release-runner-digest.test.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 2
+    }
+  },
+  "infra/mdeploy/test/runner-apt.test.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "infra/mdeploy/test/runner-payload.test.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 2
+    }
+  },
+  "infra/mdeploy/test/runner-promote.test.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 2
+    }
+  },
+  "infra/mdeploy/test/runner-registry.test.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 17
+    }
+  },
+  "infra/mdeploy/test/runner-scale-out.test.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 24
+    },
+    "@typescript-eslint/no-unused-vars": {
+      "count": 1
+    }
+  },
+  "infra/mdeploy/test/runner-sizing.test.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 7
+    }
+  },
+  "infra/mdeploy/test/runner-update.test.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 10
+    }
+  },
+  "infra/mdeploy/test/secret-env.test.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "infra/mdeploy/test/secret-server.test.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 14
+    }
+  },
+  "infra/mdeploy/test/service-recording.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "infra/mdeploy/test/stack-env.test.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 2
+    }
+  },
+  "infra/mdeploy/test/stage-entry.test.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 2
+    }
+  },
+  "infra/mdeploy/test/workflow.test.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 2
+    }
+  },
+  "infra/mstage/src/auth/sessions.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 2
+    }
+  },
+  "infra/mstage/src/cli/argv.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 5
+    }
+  },
+  "infra/mstage/src/cli/handlers/aws.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "infra/mstage/src/cli/handlers/config.ts": {
+    "@typescript-eslint/no-unused-vars": {
+      "count": 1
+    }
+  },
+  "infra/mstage/src/cli/handlers/env.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 4
+    }
+  },
+  "infra/mstage/src/cli/run.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 2
+    }
+  },
+  "infra/mstage/src/config/load.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "infra/mstage/src/environment/gcp-backend.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "infra/mstage/test/aws-commands.test.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 2
+    }
+  },
+  "infra/mstage/test/backend.test.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 5
+    }
+  },
+  "infra/mstage/test/cli.test.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 2
+    }
+  },
+  "infra/mstage/test/config-variable.test.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 7
+    }
+  },
+  "infra/mstage/test/config.test.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 12
+    }
+  },
+  "infra/mstage/test/env-del.test.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 2
+    }
+  },
+  "infra/mstage/test/env-digest-set.test.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 10
+    }
+  },
+  "infra/mstage/test/env-optional-groups.test.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 3
+    }
+  },
+  "infra/mstage/test/env-set-json.test.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 10
+    }
+  },
+  "infra/mstage/test/env-set.test.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 3
+    }
+  },
+  "infra/mstage/test/env-versions.test.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 6
+    }
+  },
+  "infra/mstage/test/force-login.test.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 6
+    }
+  },
+  "infra/mstage/test/gcp-backend.test.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 12
+    }
+  },
+  "infra/mstage/test/guided-login.test.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "infra/mstage/test/identity.test.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "infra/mstage/test/machine-login.test.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 4
+    }
+  },
+  "infra/mstage/test/state-edit.test.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 3
+    }
+  },
+  "infra/policies/runner/policy.test.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 2
+    }
+  },
+  "infra/stack/proxy-startup.test.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "libs/ci-listener/src/catalog.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    },
+    "@typescript-eslint/no-unused-vars": {
+      "count": 1
+    }
+  },
+  "libs/ci-listener/src/ci-gh-app.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 2
+    }
+  },
+  "libs/ci-listener/src/ci-gh-app.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "libs/ci-listener/src/ci-github-oauth.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 4
+    },
+    "@typescript-eslint/no-unused-vars": {
+      "count": 1
+    }
+  },
+  "libs/ci-listener/src/compensation/queue.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 9
+    }
+  },
+  "libs/ci-listener/src/compensation/queue.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 2
+    }
+  },
+  "libs/ci-listener/src/compensation/scanner.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 4
+    },
+    "@typescript-eslint/no-unused-vars": {
+      "count": 1
+    }
+  },
+  "libs/ci-listener/src/credential-retirement.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 3
+    }
+  },
+  "libs/ci-listener/src/credentials.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 4
+    }
+  },
+  "libs/ci-listener/src/directory.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "libs/ci-listener/src/execution/backend.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 10
+    },
+    "@typescript-eslint/no-unused-vars": {
+      "count": 2
+    }
+  },
+  "libs/ci-listener/src/execution/backend.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 2
+    }
+  },
+  "libs/ci-listener/src/execution/journal.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 28
+    }
+  },
+  "libs/ci-listener/src/execution/journal.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 7
+    }
+  },
+  "libs/ci-listener/src/execution/pool.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 21
+    }
+  },
+  "libs/ci-listener/src/execution/pool.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 8
+    }
+  },
+  "libs/ci-listener/src/execution/work-queue.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "libs/ci-listener/src/github.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "libs/ci-listener/src/jobs.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 7
+    }
+  },
+  "libs/ci-listener/src/listener.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 8
+    },
+    "@typescript-eslint/no-unused-vars": {
+      "count": 2
+    }
+  },
+  "libs/ci-listener/src/replay/model.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "libs/ci-listener/src/replay/recovery.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 12
+    }
+  },
+  "libs/ci-listener/src/replay/recovery.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 2
+    }
+  },
+  "libs/ci-listener/src/repository-access.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "libs/ci-listener/src/runners.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "libs/ci-listener/src/scale-set-client.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 3
+    }
+  },
+  "libs/ci-listener/src/scale-set-controller.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 17
+    }
+  },
+  "libs/ci-listener/src/scale-set-listener.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 54
+    }
+  },
+  "libs/ci-listener/src/state/sqlite.ts": {
+    "@typescript-eslint/no-unused-vars": {
+      "count": 1
+    }
+  },
+  "libs/ci-listener/src/state/state.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 37
+    }
+  },
+  "libs/ci-listener/src/state/store.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 18
+    }
+  },
+  "libs/ci-listener/src/webhook.spec.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 36
+    },
+    "@typescript-eslint/no-unused-vars": {
+      "count": 1
+    }
+  },
+  "libs/ci-listener/src/webhook.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 2
+    }
+  },
+  "libs/ci-listener/tests/journal.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "libs/cloud-app-shared/src/agent-context.test.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 25
+    }
+  },
+  "libs/cloud-app-shared/src/agent-context.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 3
+    }
+  },
+  "libs/cloud-app-shared/src/build-warnings.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "libs/cloud-app-shared/src/check.test.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 6
+    }
+  },
+  "libs/cloud-app-shared/src/cron.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 6
+    }
+  },
+  "libs/cloud-app-shared/src/diagnose.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 8
+    }
+  },
+  "libs/cloud-app-shared/src/manifest.test.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 3
+    }
+  },
+  "libs/cloud-app-shared/src/manifest.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 8
+    },
+    "@typescript-eslint/no-unused-vars": {
+      "count": 1
+    }
+  },
+  "libs/cloud-app-shared/src/migrations.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 2
+    }
+  }
+}

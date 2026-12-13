@@ -106,18 +106,16 @@ const Dashboard: React.FC = () => {
         <AnnouncementBanner text={bannerText} onDismiss={handleDismissBanner} learnMoreUrl={bannerLearnMoreUrl} />
       )}
       <div className="flex min-h-[calc(100svh_-_var(--app-banner-height))] flex-col">
-        <>
-          {isWelcome ? (
-            <>
-              <SetupHeader />
-              {content}
-            </>
-          ) : (
-            <Sidebar isBannerVisible={isBannerVisible} version={config.version}>
-              {content}
-            </Sidebar>
-          )}
-        </>
+        {isWelcome ? (
+          <>
+            <SetupHeader />
+            {content}
+          </>
+        ) : (
+          <Sidebar isBannerVisible={isBannerVisible} version={config.version}>
+            {content}
+          </Sidebar>
+        )}
         {!isWelcome && <OnboardingDialogHost />}
         <Toaster />
         <VerifyEmailDialog open={showVerifyEmailDialog} onOpenChange={setShowVerifyEmailDialog} />
