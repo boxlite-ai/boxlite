@@ -122,6 +122,10 @@ pub struct RestoreConfig {
     /// export names and read-only policy. Its share paths reopen the saved
     /// session's export roots.
     pub filesystem: Option<FsConfig>,
+    /// The vsock mappings to bind on cold restore, when the snapshot held a
+    /// vsock device. Its CID and connect mappings must repeat the source's;
+    /// listen paths must be free while the source still holds its own.
+    pub vsock: Option<VsockConfig>,
     /// The virtio-net endpoint to connect on cold restore, when the snapshot
     /// held a network device. Its MAC must equal the source's; its gvproxy
     /// path must be a fresh instance, because gvproxy serves one VM.

@@ -1562,14 +1562,13 @@ Only requested outcomes contribute to operation totals. Preview presence remains
 
 ### Console onboarding analytics
 
-Filter `console_onboarding_step` by `action` for Welcome and Quickstart interactions. Use `selection` to
-break down the saved Use Case, deployment mode, SDK tab or template. Welcome Starter subscription
-confirmation records `starter_sub_click`. The Quickstart template picker records
+Filter `console_onboarding_step` by `action` for Quickstart interactions. Use `selection` to break
+down the deployment mode, SDK tab or template. The Quickstart template picker records
 `quickstart_template_create_click` when the user clicks Create Box.
 
-Welcome form clicks record `org_name_submit_click` or `use_case_submit_click`. A successful Use Case
-save separately records `use_case_selected` with the saved option. Use Case and Credits record separate
-Back actions. Check card status, Explore with BoxLite and Start quickstart also have distinct actions.
+The Console's welcome dialog records no analytics. Welcome actions such as `org_name_submit_click`,
+`use_case_selected` and `starter_sub_click` appear only in earlier events, which the shared contract
+still accepts and queries still return.
 
 The organization ID is the `organization` group. Selecting **Product analytics** starts Console submission
 for new clicks and pageviews in the current scope. Pageviews from before the selection are excluded.
@@ -1577,6 +1576,14 @@ for new clicks and pageviews in the current scope. Pageviews from before the sel
 Saving the selection updates the personal preference without an additional GET.
 A fresh scoped consent response takes precedence once the opt-in write has settled.
 The API checks the saved user and creator grants against each event's original timestamp before delivery.
+
+### Console recordings relay
+
+The Console sends masked session recordings (`$snapshot`) and unhandled errors (`$exception`) through `POST /api/analytics/organizations/<id>/posthog/e/` and `…/s/`. Each request needs the member's JWT. The relay calls `AnalyticsConsentService.dispatch` with the member and organization, so the member and creator grants must both predate the request. An ineligible batch gets 204 and is dropped, so posthog-js does not retry it.
+
+While recording, posthog-js sends all its traffic to the relay, because its request headers carry the bearer token. `POST …/flags/` therefore forwards flag evaluation for any member without a consent check. `GET …/array/<project-key>/config` forwards the hourly remote-config refresh and accepts only the configured `POSTHOG_API_KEY`.
+
+Forwarding streams the body with its `Content-Type` only: no cookies, `Authorization` or client address reach PostHog. The query is rebuilt with `ip=0` plus the known `compression`, `v` and `only_evaluate_survey_feature_flags` values; anything else the client sends is dropped. Bodies over 8 MiB get 413, and an upstream failure or 10-second timeout gets 502. PostHog Cloud app hosts in `POSTHOG_HOST` map to their regional ingestion and asset hosts as posthog-js does; a self-hosted host is used as-is. The relay paths skip the global JSON parsers so the original bytes are forwarded. Without `POSTHOG_API_KEY` the routes return 404.
 
 ### Signup attribution
 

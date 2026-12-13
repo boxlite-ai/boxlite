@@ -6,13 +6,7 @@
 
 import 'reflect-metadata'
 import { BoxVolumeAttachmentGuard } from '../box/guards/box-volume-attachment.guard'
-import {
-  BadRequestException,
-  CallHandler,
-  ExecutionContext,
-  HttpException,
-  ValidationPipe,
-} from '@nestjs/common'
+import { BadRequestException, CallHandler, ExecutionContext, HttpException, ValidationPipe } from '@nestjs/common'
 import { PIPES_METADATA } from '@nestjs/common/constants'
 import { Reflector } from '@nestjs/core'
 import { ConfigService } from '@nestjs/config'

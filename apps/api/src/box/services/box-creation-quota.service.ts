@@ -496,14 +496,7 @@ export class BoxCreationQuotaService {
    * organization dirty, and reconciliation stays the repair path. */
   private releaseTimedOutReservation(organizationId: string, boxId: string, token: string): void {
     const keys = this.keys(organizationId)
-    void this.evalBounded<number>(
-      RELEASE_OWNED_RESERVATION,
-      2,
-      keys.count,
-      keys.boxes,
-      boxId,
-      token,
-    ).catch((error) => {
+    void this.evalBounded<number>(RELEASE_OWNED_RESERVATION, 2, keys.count, keys.boxes, boxId, token).catch((error) => {
       this.dirtyOrganizations.add(organizationId)
       this.logger.warn(`Failed to release the timed-out reservation of Box ${boxId}: ${this.errorMessage(error)}`)
     })
