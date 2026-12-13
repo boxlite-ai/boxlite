@@ -6,7 +6,7 @@
 import { TechnicalText } from '@/components/TechnicalText'
 import { BoxResourceIcon } from '@/components/ResourceStateIcon'
 
-import { ResourceFilterEmptyState, ResourceEmptyState, ResourceIdentity } from '@/components/ResourceLayout'
+import { ResourceFilterEmptyState, ResourceIdentity } from '@/components/ResourceLayout'
 import { isCheckpointBoxIdle } from '@/lib/checkpoints'
 import { AsciiButton } from '@/components/ascii'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
@@ -15,18 +15,7 @@ import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
 import { cn, getRelativeTimeString } from '@/lib/utils'
 import { isRecoverable, isStartable, isStoppable, isTransitioning } from '@/lib/utils/box'
 import { OrganizationRolePermissionsEnum, Box } from '@boxlite-ai/api-client'
-import {
-  Check,
-  Container,
-  Copy,
-  Loader2,
-  MoreHorizontal,
-  Square,
-  Plus,
-  Play,
-  RotateCcw,
-  Trash2,
-} from '@/components/ui/icon'
+import { Check, Copy, Loader2, MoreHorizontal, Square, Plus, Play, RotateCcw, Trash2 } from '@/components/ui/icon'
 import { useCopyToClipboard } from '@/hooks/useCopyToClipboard'
 import { BoxStatusIndicator } from '@/components/boxes/box-presentation'
 import { BoxTableProps } from './types'
@@ -92,7 +81,6 @@ export function BoxTable({
   totalItems,
   onPaginationChange,
   handleRecover,
-  onOpenQuickstart,
   filters,
   onFiltersChange,
 }: BoxTableProps) {
@@ -212,24 +200,13 @@ export function BoxTable({
     )
   }
 
+  // An organization with no Boxes is sent to Quickstart, so only a filter can empty the table.
   const emptyState = hasFilter ? (
     <ResourceFilterEmptyState
       title="No matching Boxes"
       onClear={() => onFiltersChange({ ...filters, idOrName: undefined })}
     />
-  ) : (
-    <ResourceEmptyState
-      title="No Boxes yet."
-      icon={<Container className="size-6" />}
-      description="Your agent creates them through the SDK, or you can make one by hand."
-    >
-      {onOpenQuickstart && (
-        <button type="button" onClick={onOpenQuickstart} className="resource-guide-link">
-          Open Quickstart →
-        </button>
-      )}
-    </ResourceEmptyState>
-  )
+  ) : null
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">

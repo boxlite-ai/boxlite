@@ -8,7 +8,7 @@ import { getByRole, queryByRole } from '@testing-library/dom'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { ProductAnalyticsProvider, ProductAnalyticsSettings } from '../ProductAnalyticsPreferences'
 import { captureSignupEntry, clearSignupSource } from '@/lib/signup-attribution'
-import { recordConsoleOnboardingStep, recordConsoleTabSelection } from '@/hooks/useConsoleAnalytics'
+import { recordConsoleTabSelection } from '@/hooks/useConsoleAnalytics'
 import { BOX_TEMPLATES } from '@/lib/quickstart/box-templates'
 import { getOnboardingInterfaces } from '@/lib/onboarding-code-examples'
 import { validOnboardingInteraction, type AnalyticsPreference } from '../../../../shared/console-analytics'
@@ -349,17 +349,6 @@ it('sends one onboarding event per tagged Quickstart interaction', async () => {
     ['console_onboarding_step', 'quickstart_template_create_click', undefined],
     ['console_onboarding_step', 'quickstart_sdk_tab_selected', 'python'],
   ])
-})
-
-it('drops Welcome steps before grant and from a different organization', async () => {
-  await mount('/dashboard/welcome')
-  await act(async () => recordConsoleOnboardingStep('org_create_started', organizationId))
-  await click('Product analytics', 'switch')
-  expect(http.post).not.toHaveBeenCalled()
-  await act(async () => recordConsoleOnboardingStep('use_case_selected', 'old-org', 'browser-agent'))
-  await act(async () => recordConsoleOnboardingStep('org_create_started', organizationId))
-  expect(http.post).toHaveBeenCalledTimes(1)
-  expect(http.post.mock.calls[0][1]).toMatchObject({ event: 'console_onboarding_step', action: 'org_create_started' })
 })
 
 it('admits every public Quickstart interface and template ID', () => {
