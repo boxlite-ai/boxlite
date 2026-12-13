@@ -98,7 +98,7 @@ const mockQuery = new URLSearchParams(globalThis.location?.search)
 export const MOCK_ORGANIZATION: Organization = {
   id: MOCK_ORGANIZATION_ID,
   appHostingPermissions: mockQuery.get('appHosting') === 'restricted' ? [] : ['read:apps', 'write:apps', 'delete:apps'],
-  name: mockQuery.get('preview') === 'trial-onboarding' ? 'Personal workspace' : 'Mock Org',
+  name: 'Mock Org',
   createdBy: MOCK_USER.sub,
   isDefaultForAuthenticatedUser: true,
   personal: true,

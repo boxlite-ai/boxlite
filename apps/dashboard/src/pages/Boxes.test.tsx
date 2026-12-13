@@ -209,9 +209,6 @@ describe('Boxes page, empty account', () => {
     state.fleetTotal = 1
     mocks.handlers.clear()
     mocks.setQueryData.mockReset()
-    // Most cases are about the empty state itself, so start from a browser that
-    // has already dismissed the guide; auto-open has its own case below.
-    localStorage.setItem('SkipOnboarding_user-1', 'true')
   })
 
   afterEach(() => {

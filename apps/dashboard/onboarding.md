@@ -1,71 +1,37 @@
 # New-user onboarding
 
-Welcome collects the organization name and use case before offering subscriptions,
-card setup, promo redemption, or direct entry to Quickstart.
+An owner whose organization has no Boxes, running or stopped, enters Quickstart on every
+sign-in. Everyone else enters Boxes. `/dashboard/welcome` redirects to Quickstart for
+older links.
 
-## Choosing a subscription
+The Boxes page also forwards to Quickstart whenever the organization has no Boxes. The
+sidebar keeps Boxes current there, and Quickstart has no sidebar entry of its own. The
+organization keeps its default name, which owners can change in Settings.
 
-Owners without a live subscription see the self-serve paid plans from Commerce.
-The Console shows the trial duration when Commerce returns a current offer for
-that owner and organization. **Choose** opens the shared Billing confirmation.
-**Subscribe** confirms the displayed monthly fee, charged after an eligible trial
-or at activation when no trial applies.
+## Welcome dialog
 
-When a card is needed, Billing opens Commerce's card setup in the same tab.
-On return, Billing checks ownership, the wallet, the current subscription and
-the confirmed monthly price before submitting the subscription once. The same-tab
-handoff is scoped to the owner and organization and expires after 30 minutes.
-The wallet reports whether the organization has a card. Another owner's card
-setup can satisfy that check. If the catalog price has changed or another plan
-has become active, the owner returns to Welcome to choose again. The subscription
-API determines the final price and eligibility when it applies the move.
+Console opens a welcome dialog for owners on their first visit in a browser, on any page;
+members never see it. It has no close button. Clicking outside the card or pressing Escape
+closes it.
 
-A redirect from the subscription request leads to a read-only plan check on
-return. Welcome completes and opens Quickstart when Commerce reports the chosen
-plan active. Unconfirmed bank payments remain in Billing for the owner to check.
-The standalone card, promo and exploration options below are available from
-the same Welcome step.
+The dialog offers the seven current use cases as optional single-choice tiles.
 
-## Card setup and optional credits
+- **Use case:** a choice is saved through `PUT /organizations/:id/onboarding` with an
+  empty note. It is saved on the primary button or when the dialog closes.
+- **Terms:** a notice links the Terms of Service and Privacy Policy. It records no
+  consent; registration owns that record.
+- **Analytics:** the unchecked PostHog opt-in saves the account's grant, as Privacy
+  Preferences does.
 
-The steps are Organization, Use case, and Get credits.
-The card step offers **Verify card**, promo redemption, and an optional exploration
-exit without advertising a fixed welcome-credit amount. Visible and screen-reader
-copy describe setup rather than promising a reward; actual balances come from billing.
-Below **Verify card**, the step states that Stripe places a temporary $0.50 hold
-to verify the card and releases it automatically.
-The organization form includes terms and privacy links with an explicit checkbox;
-that confirmation is local form state. The organization API continues to save the name only.
-Confirmed name changes survive reloads before use-case submission.
+Closing records completion under `boxlite:welcome:<user>:<organization>` in local
+storage, so the welcome does not return in that browser.
 
-Card setup shares Wallet's `useConnectCard` operation: open a tab on the click,
-fetch `GET /organization/{id}/checkout-url`, and navigate that tab to Stripe.
-If the browser blocks the tab, a persistent notification provides an Open Stripe
-link to the returned checkout page.
-An unsuccessful request closes the empty tab and shows the existing error toast.
-Returning to Welcome refreshes the wallet and payment methods, including data
-still inside the ordinary five-minute cache window. A connected card is confirmed
-by `creditCardConnected`; opening or closing Stripe is not confirmation.
-Card status and saved-card details are visible only to the current owner, even
-when the query cache retains data from an earlier owner session.
+Completion only hides the dialog; it never changes the entry page. The dialog
+sends no analytics events, because the shared onboarding contract accepts use-case events
+only from the retired Welcome page.
 
-Promo submission uses `useRedeemCouponMutation` with the entered code unchanged.
-The shared billing client encodes the code as one URL path segment, preserving
-characters such as `#`, `?`, `/`, and `%` in both Welcome and Wallet requests.
-The shared mutation refreshes wallet, transactions, invoices, plan, and usage.
-The response supplies a message, not a redemption amount; the success panel displays
-that message and receives keyboard focus after redemption. Card-status refreshes
-leave keyboard focus in place. Card success says Card connected. Neither success
-state asserts reward delivery. Reward processing belongs to the billing service.
-
-Start quickstart and Explore with BoxLite record `completedAt` under the existing
-user-and-organization storage key. Completion is independent of wallet balance.
-Refresh before completion resumes Get credits once the use case has been saved.
-Installations without billing complete after saving the use case.
-
-The current billing contract has no reward-delivery read. Welcome and Wallet
-therefore perform no reward polling. The shared operations use the existing API;
-organization name and use-case persistence keep their current contracts.
+Plans, card setup and promo codes stay in Billing. The plan confirmation always returns to
+Billing, and a card-setup return resumes the confirmed upgrade from Billing.
 
 ## Quickstart and prompt drafts
 
@@ -90,12 +56,6 @@ validation, revision conflicts, and retention.
 
 Regenerate both cloud API clients whenever the onboarding DTOs or controller change,
 using the repository's pinned OpenAPI generator.
-
-## Resuming Welcome
-
-- Only first-run organization owners automatically enter Welcome; members reach Quickstart from an empty Boxes page or at `/dashboard/quickstart`.
-- Completion, including **Explore with BoxLite**, is restored for the same user and organization in the same browser.
-- Completion does not establish reward delivery and is not synchronized across devices.
 
 ## SDK Quickstart previews
 

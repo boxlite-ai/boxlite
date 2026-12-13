@@ -8,15 +8,12 @@ import {
   type ConsoleInteraction,
 } from '../../../shared/console-analytics'
 import { billingTab } from '@/lib/billing-tab'
-import type { FirstRunUseCase } from '@/lib/first-run'
 import { RoutePath } from '@/enums/RoutePath'
 import { useConfig } from './useConfig'
 import { useApi } from './useApi'
 
 const explicitInteractions = new EventTarget()
-type ExplicitInteraction =
-  | { action: string; selection?: string; control: 'tab' }
-  | { action: 'org_create_started' | 'use_case_selected'; organizationId: string; selection?: FirstRunUseCase }
+type ExplicitInteraction = { action: string; selection?: string; control: 'tab' }
 const routes = [
   ...consolePages.filter((route) => !route.includes(':')),
   ...consolePages.filter((route) => route.includes(':')),
@@ -29,14 +26,6 @@ function recordExplicitInteraction(detail: ExplicitInteraction) {
 
 export function recordConsoleTabSelection(action: string, selection?: string) {
   recordExplicitInteraction({ action, selection, control: 'tab' })
-}
-
-export function recordConsoleOnboardingStep(
-  action: 'org_create_started' | 'use_case_selected',
-  organizationId: string,
-  selection?: FirstRunUseCase,
-) {
-  recordExplicitInteraction({ action, organizationId, selection })
 }
 
 /** Record only transitions and interactions that occur during an active grant. */
@@ -121,10 +110,6 @@ export function useConsoleAnalytics(organizationId: string, enabledFrom: string 
     }
     const record = (event: Event) => {
       const { detail } = event as CustomEvent<ExplicitInteraction>
-      if ('organizationId' in detail) {
-        if (detail.organizationId === organizationId) sendOnboarding(detail.action, undefined, detail.selection)
-        return
-      }
       const { action, control, selection } = detail
       if (!sendOnboarding(action, control, selection) && consoleActions.includes(action)) {
         send('console_control_click', new Date(), { control, action })

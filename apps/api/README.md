@@ -1562,14 +1562,13 @@ Only requested outcomes contribute to operation totals. Preview presence remains
 
 ### Console onboarding analytics
 
-Filter `console_onboarding_step` by `action` for Welcome and Quickstart interactions. Use `selection` to
-break down the saved Use Case, deployment mode, SDK tab or template. Welcome Starter subscription
-confirmation records `starter_sub_click`. The Quickstart template picker records
+Filter `console_onboarding_step` by `action` for Quickstart interactions. Use `selection` to break
+down the deployment mode, SDK tab or template. The Quickstart template picker records
 `quickstart_template_create_click` when the user clicks Create Box.
 
-Welcome form clicks record `org_name_submit_click` or `use_case_submit_click`. A successful Use Case
-save separately records `use_case_selected` with the saved option. Use Case and Credits record separate
-Back actions. Check card status, Explore with BoxLite and Start quickstart also have distinct actions.
+The Console's welcome dialog records no analytics. Welcome actions such as `org_name_submit_click`,
+`use_case_selected` and `starter_sub_click` appear only in earlier events, which the shared contract
+still accepts and queries still return.
 
 The organization ID is the `organization` group. Selecting **Product analytics** starts Console submission
 for new clicks and pageviews in the current scope. Pageviews from before the selection are excluded.
