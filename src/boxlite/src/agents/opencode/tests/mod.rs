@@ -1105,7 +1105,7 @@ async fn managed_directory_requires_the_runner_mount_and_an_incompatible_path_cl
             format!("1 2 0:3 / {path} {options},relatime - {fs} {source} rw\n"),
         )
         .unwrap();
-        let selected = managed_binary_directory(async |command: BoxCommand| {
+        let selected = managed_binary_directory(|command: BoxCommand| {
             let script = command.args[1].replace("/proc/self/mountinfo", "\"$MOUNTINFO\"");
             let output = std::process::Command::new(&command.command)
                 .args(["-c", &script])
@@ -1115,10 +1115,10 @@ async fn managed_directory_requires_the_runner_mount_and_an_incompatible_path_cl
                 .env("STATUS", status)
                 .output()
                 .unwrap();
-            Ok((
+            std::future::ready(Ok((
                 output.status.code().unwrap(),
                 String::from_utf8(output.stdout).unwrap(),
-            ))
+            )))
         })
         .await
         .unwrap();

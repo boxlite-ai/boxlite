@@ -990,9 +990,12 @@ enum ServiceState {
     Stopped,
 }
 
-async fn managed_binary_directory(
-    execute: impl AsyncFn(BoxCommand) -> BoxliteResult<(i32, String)>,
-) -> BoxliteResult<Option<&'static str>> {
+async fn managed_binary_directory<Fut>(
+    execute: impl Fn(BoxCommand) -> Fut,
+) -> BoxliteResult<Option<&'static str>>
+where
+    Fut: Future<Output = BoxliteResult<(i32, String)>> + Send,
+{
     use boxlite_shared::constants::{managed_opencode, mount_tags};
     let directory = managed_opencode::CONTAINER_DIRECTORY;
     let script = format!(
