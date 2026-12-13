@@ -40,7 +40,9 @@ export function readPendingPlanUpgrade(): PendingPlanUpgrade | null {
       typeof value.organizationId === 'string' &&
       typeof value.planId === 'string' &&
       Number.isFinite(value.expiresAt) &&
-      value.expiresAt > Date.now()
+      value.expiresAt > Date.now() &&
+      // The retired Welcome checkout kept its own phase; resuming it here could submit a second upgrade.
+      !('welcome' in value)
     ) {
       return value
     }

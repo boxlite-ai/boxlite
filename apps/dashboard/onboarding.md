@@ -16,15 +16,16 @@ closes it.
 
 The dialog offers the seven current use cases as optional single-choice tiles.
 
-- **Use case:** a choice is saved through `PUT /organizations/:id/onboarding` with an
-  empty note. It is saved on the primary button or when the dialog closes.
+- **Use case:** a choice is saved through `PUT /organizations/:id/onboarding`, on the
+  primary button or when the dialog closes. The save keeps any note already stored.
 - **Terms:** a notice links the Terms of Service and Privacy Policy. It records no
   consent; registration owns that record.
 - **Analytics:** the unchecked PostHog opt-in saves the account's grant, as Privacy
   Preferences does.
 
 Closing records completion under `boxlite:welcome:<user>:<organization>` in local
-storage, so the welcome does not return in that browser.
+storage, so the welcome does not return in that browser. With a use case picked, completion
+waits for the save; if it fails, the welcome returns on the next load.
 
 Completion only hides the dialog; it never changes the entry page. The dialog
 sends no analytics events, because the shared onboarding contract accepts use-case events

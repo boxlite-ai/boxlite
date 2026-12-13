@@ -19,8 +19,10 @@ export function useWelcomeOnboarding() {
   const saveUseCase = useMutation({
     mutationFn: async (useCase: FirstRunUseCase) => {
       if (!organizationId) throw new Error('Select an organization and try again.')
-      await api.saveOrganizationOnboarding(organizationId, { useCase, note: '' })
-      client.setQueryData(['organization-onboarding', organizationId], { useCase, note: '' })
+      // The API replaces the whole record, so keep a note the retired Welcome page saved.
+      const note = (await api.getOrganizationOnboarding(organizationId))?.note ?? ''
+      await api.saveOrganizationOnboarding(organizationId, { useCase, note })
+      client.setQueryData(['organization-onboarding', organizationId], { useCase, note })
     },
   })
   return { saveUseCase, complete }

@@ -26,13 +26,20 @@ export function WelcomeDialog() {
   const open = !closed && firstVisit
 
   const close = () => {
-    // Clicking outside the card dismisses it; a picked use case is still worth keeping.
-    if (useCase && !useCaseSaved.current && !saveUseCase.isPending) {
-      useCaseSaved.current = true
-      saveUseCase.mutate(useCase)
-    }
-    complete()
     setClosed(true)
+    if (!useCase || useCaseSaved.current) {
+      complete()
+      return
+    }
+    // Clicking outside still keeps a picked use case. Completion waits for the save, so a failed
+    // save brings the welcome back on the next load to try again.
+    if (!saveUseCase.isPending)
+      saveUseCase.mutate(useCase, {
+        onSuccess: () => {
+          useCaseSaved.current = true
+          complete()
+        },
+      })
   }
   /** Saves a chosen use case, then closes; a failed save keeps the dialog open with its error. */
   const finish = async () => {

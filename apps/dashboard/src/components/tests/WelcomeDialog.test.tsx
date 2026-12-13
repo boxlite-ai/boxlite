@@ -8,8 +8,11 @@ import { WelcomeDialog } from '../first-run/WelcomeDialog'
 const state = vi.hoisted(() => ({
   role: 'owner' as string,
   save: vi.fn(),
+  saved: vi.fn(),
 }))
-vi.mock('@/hooks/useApi', () => ({ useApi: () => ({ saveOrganizationOnboarding: state.save }) }))
+vi.mock('@/hooks/useApi', () => ({
+  useApi: () => ({ saveOrganizationOnboarding: state.save, getOrganizationOnboarding: state.saved }),
+}))
 vi.mock('react-oidc-context', () => ({ useAuth: () => ({ user: { profile: { sub: 'user' } } }) }))
 vi.mock('@/hooks/useSelectedOrganization', () => ({
   useSelectedOrganization: () => ({
@@ -28,6 +31,7 @@ beforeEach(() => {
   localStorage.clear()
   state.role = 'owner'
   state.save.mockReset().mockResolvedValue(undefined)
+  state.saved.mockReset().mockResolvedValue(null)
   host = document.createElement('div')
   document.body.append(host)
   root = createRoot(host)
@@ -123,6 +127,25 @@ it('keeps the dialog open with an error when saving the use case fails', async (
   await click('Get started')
   expect(dialog()?.querySelector('[role="alert"]')?.textContent).toContain('Could not save your answer')
   expect(localStorage.getItem('boxlite:welcome:user:org')).toBeNull()
+})
+
+it('keeps the note an earlier Welcome saved when the owner picks a use case', async () => {
+  state.saved.mockResolvedValue({ useCase: 'browser-agent', note: 'Internal eval harness' })
+  await mount()
+  await click('Coding agent')
+  await click('Get started')
+  expect(state.save).toHaveBeenCalledExactlyOnceWith('org', { useCase: 'coding-agent', note: 'Internal eval harness' })
+})
+
+it('brings the welcome back when a use case saved on an outside click fails', async () => {
+  state.save.mockRejectedValue(new Error('offline'))
+  await mount()
+  await click('Coding agent')
+  await clickOutside()
+  expect(dialog()).toBeNull()
+  expect(localStorage.getItem('boxlite:welcome:user:org')).toBeNull()
+  await remount()
+  expect(dialog()?.textContent).toContain('Welcome to BoxLite')
 })
 
 it('stays hidden for members who are not owners', async () => {
