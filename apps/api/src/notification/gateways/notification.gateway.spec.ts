@@ -176,3 +176,41 @@ describe('NotificationService on member removal', () => {
     expect(notificationEmitter.leaveOrganizationRoom).toHaveBeenCalledWith('user-2', 'org-1')
   })
 })
+
+
+describe('NotificationGateway redis connection management', () => {
+  it('creates pub/sub duplicates with retries disabled and error handlers', () => {
+    const clients: Array<{ overrides: Record<string, unknown> | undefined; client: any }> = []
+    const redis = {
+      duplicate: jest.fn((overrides?: Record<string, unknown>) => {
+        const client: any = new (require('events').EventEmitter)()
+        client.duplicate = jest.fn((subOverrides?: Record<string, unknown>) => {
+          const subClientMock: any = new (require('events').EventEmitter)()
+          clients.push({ overrides: subOverrides, client: subClientMock })
+          return subClientMock
+        })
+        clients.push({ overrides, client })
+        return client
+      }),
+    } as any
+    const gateway = new NotificationGateway(
+      {} as never,
+      {} as never,
+      {} as never,
+      redis,
+      {} as never,
+    )
+    gateway.afterInit({ use: jest.fn() } as unknown as Server)
+    ;(gateway as any).server = { adapter: jest.fn() }
+
+    expect(() => gateway.onModuleInit()).not.toThrow()
+    expect(clients).toHaveLength(2)
+    // The pub client is created with retries disabled; the sub client
+    // inherits it through the no-override duplicate.
+    expect(clients[0].overrides).toMatchObject({ maxRetriesPerRequest: null })
+    expect(clients[1].overrides).toBeUndefined()
+    for (const entry of clients) {
+      expect(entry.client.listenerCount('error')).toBeGreaterThan(0)
+    }
+  })
+})

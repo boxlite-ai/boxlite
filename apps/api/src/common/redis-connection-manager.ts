@@ -22,6 +22,11 @@ import { TypedConfigService } from '../config/typed-config.service'
  * - Optional liveness PING (`redis.pingIntervalMs`, default off — kernel TCP
  *   keepalive from `getRedisConfig` already prevents idle drops and surfaces
  *   half-open sockets; enabling this adds one PING per instance per interval).
+ *
+ * Known connections OUTSIDE this manager's coverage (documented, not an
+ * oversight): the TypeORM query-cache client (TypeORM-built, errors only
+ * console.error), the transient BRPOP clients created per job claim in
+ * JobService, and the health indicator's short-lived duplicate.
  */
 @Injectable()
 export class RedisConnectionManager implements OnApplicationBootstrap, OnModuleDestroy {

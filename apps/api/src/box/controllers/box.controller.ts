@@ -96,9 +96,7 @@ export class BoxController {
     this.redisSubscriber.on('error', (error: Error) =>
       this.logger.warn(`box event subscriber connection error: ${error.message}`),
     )
-    this.redisSubscriber.subscribe(BOX_EVENT_CHANNEL).catch((error: Error) =>
-      this.logger.warn(`box event subscriber subscribe failed: ${error.message}`),
-    )
+    this.subscribeBoxEvents()
     this.redisSubscriber.on('message', (channel, message) => {
       if (channel !== BOX_EVENT_CHANNEL) {
         return
@@ -475,6 +473,25 @@ export class BoxController {
       ? { code: INSUFFICIENT_BALANCE_CODE, message: INSUFFICIENT_BALANCE_MESSAGE }
       : undefined
     return { ticket, expiresIn: ATTACH_TICKET_TTL_SECONDS, ...(attachError && { attachError }) }
+  }
+
+  // The initial subscribe can be flushed when Redis is unreachable at boot
+  // (maxRetriesPerRequest bounds the queue at ~2.3s), and autoResubscribe only
+  // replays channels that subscribed successfully — without this retry the
+  // process would never receive box events until restart. One attempt per 5s
+  // until it lands; unref'd so shutdown is not held up.
+  private subscribeBoxEvents(attempt = 0): void {
+    Promise.resolve(this.redisSubscriber.subscribe(BOX_EVENT_CHANNEL))
+      .then(() => {
+        if (attempt > 0) this.logger.log('box event subscriber subscribed after retry')
+      })
+      .catch((error: Error) => {
+        this.logger.warn(
+          `box event subscriber subscribe failed (attempt ${attempt + 1}), retrying in 5s: ${error.message}`,
+        )
+        const timer = setTimeout(() => this.subscribeBoxEvents(attempt + 1), 5_000)
+        timer.unref()
+      })
   }
 
   // wait up to `timeoutSeconds` for the box to start; if it doesn’t, return current box

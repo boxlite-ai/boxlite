@@ -80,6 +80,10 @@ export class BoxStateWaiterService implements OnModuleDestroy {
       .then(() => undefined)
       .catch((error) => {
         this.subscription = undefined
+        // The abandoned duplicate keeps its reconnect loop alive forever; tear
+        // it down so a failed subscription doesn't leak a socket per attempt.
+        this.redisSubscriber?.disconnect()
+        this.redisSubscriber = undefined
         throw error
       })
     return this.subscription

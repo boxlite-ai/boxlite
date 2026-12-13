@@ -375,6 +375,10 @@ export class JobService implements OnModuleDestroy {
       blockingClient = this.redis.duplicate({
         commandTimeout: maxTimeout * 1000 + REDIS_BLOCKING_COMMAND_TIMEOUT_BUFFER_MS,
         retryStrategy: () => null,
+        // BRPOP blocks this socket for up to maxTimeout; auto-pipelining does
+        // not exclude blocking commands, so any command queued behind a hung
+        // BRPOP would silently wait for it.
+        enableAutoPipelining: false,
       })
 
       // Wrap BRPOP in a promise that can be aborted

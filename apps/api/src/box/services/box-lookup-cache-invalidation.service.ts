@@ -335,7 +335,12 @@ export class BoxLookupCacheInvalidationService {
           return
         }
       } catch (error) {
-        if (error instanceof Error && /crossslot/i.test(error.message)) this.multiKeyDelSupported = false
+        if (error instanceof Error && /crossslot|split keyspace/i.test(error.message)) {
+          this.multiKeyDelSupported = false
+          this.logger.warn(
+            'multi-key DEL rejected by the server; latching per-key DEL for the process lifetime',
+          )
+        }
       }
     }
     // One DEL per key through a pipeline: the fallback for the multi-key DEL

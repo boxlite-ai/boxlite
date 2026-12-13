@@ -154,7 +154,11 @@ function typeOrmModuleOptions(configService: TypedConfigService) {
         inject: [TypedConfigService],
         useFactory: (configService: TypedConfigService) => ({
           type: 'single',
-          options: configService.getRedisConfig({ db: 1 }),
+          // Rate-limited endpoints have no catch around the storage INCR: the
+          // default 20-retry bound keeps them "slow but successful" across a
+          // failover window instead of failing fast to 500s (the business
+          // client's fast-fail tradeoff does not apply here).
+          options: configService.getRedisConfig({ db: 1, maxRetriesPerRequest: 20 }),
         }),
       },
       'throttler',

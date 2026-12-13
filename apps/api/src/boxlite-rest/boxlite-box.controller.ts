@@ -235,6 +235,9 @@ export class BoxliteBoxController {
                   id: box.id,
                   state: box.state,
                   errorReason: box.errorReason,
+                  // Same INSERT this request made — the freshFromInsert skip
+                  // applies here too (identical contract to the branch below).
+                  freshFromInsert: true,
                 },
                 abort.signal,
               )
@@ -466,7 +469,14 @@ export class BoxliteBoxController {
           authContext.organizationId,
           30,
           request?.[ON_BOX_STARTED],
-          box.state === BoxState.STARTED ? undefined : { id: box.id, state: box.state, errorReason: box.errorReason },
+          box.state === BoxState.STARTED
+            ? undefined
+            : {
+                id: box.id,
+                state: box.state,
+                errorReason: box.errorReason,
+                freshFromInsert: true,
+              },
         ),
       )
     } catch (error) {
