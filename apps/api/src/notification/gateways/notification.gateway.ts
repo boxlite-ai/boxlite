@@ -55,6 +55,12 @@ export class NotificationGateway extends NotificationEmitter implements OnGatewa
   onModuleInit() {
     const pubClient = this.redis.duplicate()
     const subClient = pubClient.duplicate()
+    for (const [role, client] of [
+      ['pub', pubClient],
+      ['sub', subClient],
+    ] as const) {
+      client.on('error', (error: Error) => this.logger.warn(`socket.io redis ${role} connection error: ${error.message}`))
+    }
     this.server.adapter(createAdapter(pubClient, subClient))
     this.logger.debug('Socket.io initialized with Redis adapter')
   }

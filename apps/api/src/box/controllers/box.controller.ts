@@ -91,6 +91,11 @@ export class BoxController {
     private readonly attachTickets: AttachTicketService,
   ) {
     this.redisSubscriber = this.redis.duplicate()
+    // ioredis only console.errors when no listener exists; a structured warn
+    // keeps connection incidents greppable (auto-reconnect still happens).
+    this.redisSubscriber.on('error', (error: Error) =>
+      this.logger.warn(`box event subscriber connection error: ${error.message}`),
+    )
     this.redisSubscriber.subscribe(BOX_EVENT_CHANNEL)
     this.redisSubscriber.on('message', (channel, message) => {
       if (channel !== BOX_EVENT_CHANNEL) {

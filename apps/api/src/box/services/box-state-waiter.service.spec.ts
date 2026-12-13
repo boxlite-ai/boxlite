@@ -143,6 +143,13 @@ describe('BoxStateWaiterService', () => {
     jest.useRealTimers()
   })
 
+  it('attaches an error handler to the subscriber connection', async () => {
+    const { waiter, subscriber } = makeWaiter()
+    await waiter.waitForStarted('box-1', 'org-1', 1).catch(() => undefined)
+
+    expect(subscriber.listenerCount('error')).toBeGreaterThan(0)
+  })
+
   it('resolves concurrent waiters for the same box from one state event', async () => {
     const { waiter, subscriber } = makeWaiter()
     const first = waiter.waitForStarted('box-1', 'org-1', 5)

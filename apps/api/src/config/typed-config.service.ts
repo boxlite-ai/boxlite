@@ -164,6 +164,15 @@ export class TypedConfigService {
 
   /**
    * Get the Redis configuration
+   *
+   * Connection-management defaults (inherited by every instance built from
+   * this — business, throttler, the TypeORM cache client and `duplicate()`s):
+   * `keepAlive` arms kernel TCP probes so LB/NAT idle drops cannot strand a
+   * silently-dead connection and half-open sockets surface as errors within
+   * ~10-40s instead of on a command's multi-minute retransmission timeout;
+   * `maxRetriesPerRequest` bounds how long a command issued during an outage
+   * rides the reconnect queue before callers' deadline/catch paths see it
+   * (ioredis defaults to 20 reconnects, which hangs commands for ~40s+).
    * @param overrides Optional overrides for the Redis configuration
    * @returns The Redis configuration
    */
@@ -175,6 +184,8 @@ export class TypedConfigService {
       password: this.get('redis.password'),
       tls: this.get('redis.tls'),
       lazyConnect: this.get('skipConnections'),
+      keepAlive: 10_000,
+      maxRetriesPerRequest: 2,
       ...overrides,
     }
   }

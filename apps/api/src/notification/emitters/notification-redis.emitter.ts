@@ -29,7 +29,9 @@ export class NotificationRedisEmitter extends NotificationEmitter implements OnM
   }
 
   onModuleInit() {
-    this.emitter = new Emitter(this.redis.duplicate())
+    const connection = this.redis.duplicate()
+    connection.on('error', (error: Error) => this.logger.warn(`socket.io redis emitter connection error: ${error.message}`))
+    this.emitter = new Emitter(connection)
     this.logger.debug('Socket.io Redis emitter initialized (publish-only)')
   }
 

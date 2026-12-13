@@ -63,6 +63,9 @@ export class BoxStateWaiterService implements OnModuleDestroy {
   private ensureSubscribed(): Promise<void> {
     if (this.subscription) return this.subscription
     this.redisSubscriber = this.redis.duplicate()
+    this.redisSubscriber.on('error', (error: Error) =>
+      this.logger.warn(`box state subscriber connection error: ${error.message}`),
+    )
     this.redisSubscriber.on('message', (channel, message) => {
       if (channel !== BOX_EVENT_CHANNEL) return
       try {

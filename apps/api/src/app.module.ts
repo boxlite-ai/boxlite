@@ -8,6 +8,7 @@ import { Module, NestModule, MiddlewareConsumer, RequestMethod, ExecutionContext
 import { VersionHeaderMiddleware } from './common/middleware/version-header.middleware'
 import { FailedAuthRateLimitMiddleware } from './common/middleware/failed-auth-rate-limit.middleware'
 import { AppService } from './app.service'
+import { RedisConnectionManager } from './common/redis-connection-manager'
 import { DatabaseTelemetry } from './common/utils/database-telemetry'
 import { DatabasePoolWarmup, poolClientOptions } from './common/utils/database-pool-warmup'
 import { UserModule } from './user/user.module'
@@ -231,7 +232,7 @@ function typeOrmModuleOptions(configService: TypedConfigService) {
     }),
   ],
   controllers: [],
-  providers: [AppService, DatabaseTelemetry, DatabasePoolWarmup],
+  providers: [AppService, DatabaseTelemetry, DatabasePoolWarmup, RedisConnectionManager],
 })
 export class AppModule implements NestModule {
   constructor(analytics: AnalyticsService) {

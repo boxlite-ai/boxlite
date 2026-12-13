@@ -438,6 +438,25 @@ semantics:
   subscribe/multi/auth-class commands keep their direct path and manual
   pipelines are unaffected.
 
+### Redis connection management
+
+ioredis defaults leave TCP keepalive off (`keepAlive: 0`) and let a command
+issued during an outage ride up to 20 reconnect attempts before rejecting.
+`TypedConfigService.getRedisConfig` overrides both for every client built from
+it (business, throttler, the TypeORM cache client and `duplicate()`s):
+`keepAlive: 10000` arms kernel TCP probes, so LB/NAT idle drops cannot strand
+a silently-dead connection and half-open sockets surface as errors within
+~10-40s and trigger the normal auto-reconnect; `maxRetriesPerRequest: 2`
+bounds an outage-issued command to ~2 reconnect attempts instead of ~40s of
+queued waiting, converting silent hangs into the fast failures the existing
+deadline/catch paths already handle. `RedisConnectionManager` attaches
+structured error handlers (one warn per failure streak, reset on reconnect)
+to the two long-lived clients; the pub/sub subscribers created through
+`duplicate()` carry their own handlers at the creation sites. An
+application-level PING is available behind `REDIS_PING_INTERVAL_MS`
+(default off — kernel keepalive already prevents idle drops; enabling adds
+one PING per client per interval).
+
 ## HTTP forwarding to runners
 
 The REST controller owns one HTTP proxy for execution, file, metrics and SSH

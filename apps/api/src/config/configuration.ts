@@ -738,6 +738,13 @@ const configuration = {
     username: process.env.REDIS_USERNAME,
     password: process.env.REDIS_PASSWORD,
     tls: process.env.REDIS_TLS === 'true' ? {} : undefined,
+    // Application-level keepalive ping, off by default: kernel TCP keepalive
+    // (see getRedisConfig) already keeps LB/NAT flows alive and surfaces
+    // half-open connections. Enabling this adds one PING per instance per
+    // interval for liveness visibility in structured logs.
+    pingIntervalMs: process.env.REDIS_PING_INTERVAL_MS
+      ? parseInt(process.env.REDIS_PING_INTERVAL_MS, 10)
+      : 0,
   },
   posthog: {
     apiKey: process.env.POSTHOG_API_KEY,
