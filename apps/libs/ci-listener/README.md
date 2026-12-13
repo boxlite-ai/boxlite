@@ -267,21 +267,48 @@ The identity and its UUID record version remain stable throughout
 a scheduler's tenure. Renewal extends only the deadline; takeover increments the
 epoch and changes both records atomically.
 
-Execution checks hold a shared `FOR SHARE` lock on `@owner` before reading
+Execution checks hold a shared `FOR SHARE` lock on `@owner` while validating
 `@lease`, so unrelated readers and allocation transactions can overlap.
+
 Standby ticks and webhook receipts validate an initialized journal's roots and
 requested seeds in a consistent snapshot. A missing or legacy owner sends
 initialization through serialized bootstrap, which rereads the roots before
 creating or migrating them. Missing seeds in an existing journal fail validation.
+
 During a standby tick, acquisition reads the owner and deadline without a row
 lock. A live lease or a different deployment ends the probe immediately.
+
+PostgreSQL checks the lease before and after guarded reads and writes.
+In a dedicated `REPEATABLE READ` snapshot each check uses one statement.
+The query locks only `@owner` in a materialized CTE and samples the database clock after the lock wait.
+
+Writes and operations inside a host transaction use two statements per check.
+The first locks the owner and reads the namespace anchor.
+The second reads the deadline and database time so `READ COMMITTED` can see a renewal committed during the wait.
+
+Suppose the lease expires at 10:00:30 and the same owner renews during the first statement.
+
+```text
+Time ↓     Dedicated REPEATABLE READ       Write or host at READ COMMITTED
+10:00:28   SQL 1 starts                    SQL 1 starts
+              │                               │
+10:00:29   ───┼── Renewal commits ────────────┼── New expiry 10:00:40
+              │                               │
+10:00:31   SQL 1 locks @owner              SQL 1 locks @owner
+              └─ sample clock 10:00:31     SQL 2 samples clock 10:00:31
+           Snapshot expiry 10:00:30        Fresh expiry 10:00:40
+           → reject this check             → proceed
+```
+
 Renewal shares the owner lock with workers and locks `@lease` for update before
 checking expiry against database time. A worker can hold its transaction open
 while the owner renews. Concurrent renewals serialize on the deadline row.
+
 Activation, takeover and bootstrap take the owner lock exclusively, so an
 identity change waits for guarded transactions and renewals to finish.
-Adapters without shared point reads fall back to the exclusive lock; SQLite
-serializes transactions at the file boundary.
+Adapters without shared point reads use the exclusive lock. SQLite serializes
+transactions at the file boundary.
+
 Renewal rejects an expired or replaced owner and never shortens its deadline,
 even if a caller requests a shorter TTL. A takeover candidate rechecks the
 deployment and deadline against database time after obtaining the owner lock.

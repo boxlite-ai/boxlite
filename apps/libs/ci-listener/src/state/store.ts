@@ -434,17 +434,25 @@ export class ListenerState {
     operation: 'check' | 'renew' = 'check',
   ): Promise<StateRecord> {
     if (lease.namespace !== this.namespace) throw new LeaseLost()
-    this.anchor(await tx.get('@anchor'))
-    // Identity changes wait for both workers and renewals. Only renewals serialize on the deadline.
-    const current = this.owner(await (tx.getShared ? tx.getShared('@owner') : tx.get('@owner', true))),
-      expiry = await tx.get('@lease', operation === 'renew'),
+    // Only renewal locks the deadline for update. Ordinary checks may batch the protected reads.
+    const { anchor, owner, expiry, now } =
+      operation === 'check' && tx.readLease
+        ? await tx.readLease()
+        : {
+            anchor: await tx.get('@anchor'),
+            owner: await (tx.getShared ? tx.getShared('@owner') : tx.get('@owner', true)),
+            expiry: await tx.get('@lease', operation === 'renew'),
+            now: undefined,
+          }
+    this.anchor(anchor)
+    const current = this.owner(owner),
       until = this.until(expiry)
     if (
       current.deployment !== this.deployment ||
       lease.deployment !== this.deployment ||
       current.owner !== lease.owner ||
       current.epoch !== lease.epoch ||
-      until <= (await tx.now())
+      until <= (now ?? (await tx.now()))
     )
       throw new LeaseLost()
     return expiry!

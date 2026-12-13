@@ -8,6 +8,7 @@ import {
   ListenerHost,
   ListenerState,
   PostgresStateDatabase,
+  StateCorrupt,
   postgresStateTable,
 } from '@boxlite-ai/ci-listener'
 import { CiNativeState } from './ci-native-state'
@@ -53,34 +54,53 @@ integration('CI native state snapshot conflicts', () => {
   })
   afterEach(() => jest.restoreAllMocks())
 
-  // Run the competing transaction after PostgreSQL fixes the snapshot, but
-  // before the production lease check locks @owner. No timing sleeps decide order.
-  function afterAnchor(interleave: (attempt: number, tx: EntityManager) => Promise<void>) {
+  // Fix the snapshot before the production query takes its owner lock.
+  function afterSnapshot(interleave: (attempt: number, tx: EntityManager) => Promise<void>) {
     const transaction = db.transaction.bind(db)
     jest.spyOn(db, 'transaction').mockImplementation((async (isolation: any, work: any) => {
       if (isolation !== 'REPEATABLE READ') return transaction(isolation, work)
       const attempt = ++snapshots
       return transaction(isolation, async (tx: EntityManager) => {
-        const query = tx.query.bind(tx)
-        let anchored = false
-        jest.spyOn(tx, 'query').mockImplementation(async (sql, parameters) => {
-          const result = await query(sql, parameters)
-          if (!anchored && parameters?.[1] === '@anchor') {
-            anchored = true
-            await interleave(attempt, tx)
-          }
-          return result
-        })
+        await tx.query('SELECT 1')
+        await interleave(attempt, tx)
         return work(tx)
       })
     }) as any)
   }
 
+  it.each([
+    ['snapshot', 8],
+    ['commit', 10],
+    ['borrowed', 8],
+  ] as const)('bounds lease round trips for a %s transaction', async (kind, expected) => {
+    const queries = jest.spyOn(db.logger, 'logQuery')
+    const key = 'notice/job'
+    const rows =
+      kind === 'borrowed'
+        ? await db.transaction('READ COMMITTED', (tx) => store.inside(tx).read([key], lease))
+        : kind === 'commit'
+          ? await store.state.commit(lease, [{ key: 'notice/new', expected: null, payload: { job: 43 } }])
+          : await store.state.read([key], lease)
+    expect(rows.map((row) => row.payload)).toEqual([{ job: kind === 'commit' ? 43 : 42 }])
+    // Includes BEGIN, isolation, COMMIT and (outside a borrowed transaction) two SET LOCALs.
+    const sql = queries.mock.calls.map(([statement]) => statement)
+    expect(sql.filter((statement) => statement.includes('FOR SHARE'))).toHaveLength(2)
+    expect(sql).toHaveLength(expected)
+  })
+
+  it.each(['@anchor', '@owner', '@lease'])('rejects guarded reads and writes without %s', async (key) => {
+    await db.query('DELETE FROM ci_listener_state WHERE namespace=$1 AND record_key=$2', [store.namespace, key])
+    await expect(store.state.read(['notice/job'], lease)).rejects.toBeInstanceOf(StateCorrupt)
+    await expect(
+      store.state.commit(lease, [{ key: 'notice/new', expected: null, payload: { job: 43 } }]),
+    ).rejects.toBeInstanceOf(StateCorrupt)
+  })
+
   it.each(['read', 'recover', 'scan'] as const)(
     'completes %s during renewal without restarting its snapshot',
     async (operation) => {
       const expected = await store.state.read(['notice/job'], lease)
-      afterAnchor(async (attempt) => {
+      afterSnapshot(async (attempt) => {
         if (attempt === 1) await store.state.renew(lease, 30000)
       })
       const result =
@@ -106,7 +126,7 @@ integration('CI native state snapshot conflicts', () => {
 
   it('allows renewal before a borrowed snapshot locks the owner', async () => {
     const expected = await store.state.read(['notice/job'], lease)
-    afterAnchor(() => store.state.renew(lease, 30000))
+    afterSnapshot(() => store.state.renew(lease, 30000))
     await expect(
       db.transaction('REPEATABLE READ', (tx) => store.inside(tx).read(['notice/job'], lease)),
     ).resolves.toEqual(expected)
@@ -141,7 +161,7 @@ integration('CI native state snapshot conflicts', () => {
         },
       ])
       let reading = false
-      afterAnchor(async (_attempt, tx) => {
+      afterSnapshot(async (_attempt, tx) => {
         if (!reading) return
         reading = false
         if (kind === 'replica') {
@@ -220,7 +240,7 @@ integration('CI native state snapshot conflicts', () => {
   )
 
   it('does not retry a snapshot invalidated by actual takeover', async () => {
-    afterAnchor(async () => {
+    afterSnapshot(async () => {
       await db.query(
         "UPDATE ci_listener_state SET payload=jsonb_set(payload,'{until}','0') WHERE namespace=$1 AND record_key='@lease'",
         [store.namespace],
@@ -232,7 +252,7 @@ integration('CI native state snapshot conflicts', () => {
   })
 
   it('does not retry other PostgreSQL errors', async () => {
-    afterAnchor(async (_attempt, tx) => {
+    afterSnapshot(async (_attempt, tx) => {
       await tx.query('SELECT 1/0')
     })
     await expect(store.state.read(['notice/job'], lease)).rejects.toMatchObject({ driverError: { code: '22012' } })

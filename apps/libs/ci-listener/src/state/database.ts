@@ -17,6 +17,8 @@ export interface StateTransaction {
   get(key: string, lock?: boolean): Promise<StateRecord | undefined>
   /** Hold an identity stable without excluding other guarded transactions. */
   getShared?(key: string): Promise<StateRecord | undefined>
+  /** Lock the owner through commit and sample database time after acquiring that lock. */
+  readLease?(): Promise<{ anchor: StateRecord; owner: StateRecord; expiry: StateRecord; now: number }>
   /** Ordinary point reads; callers restore key order and bound batches to 100. */
   getMany?(keys: readonly string[]): Promise<StateRecord[]>
   /** Expected-absent ordinary records; a short insert requires transaction rollback. */
