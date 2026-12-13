@@ -284,7 +284,14 @@ impl<'a> PortPublisher<'a> {
     }
 }
 
-pub struct PortPublishTask;
+/// The execution plan selects how to publish ports for this lifecycle.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PortPublishTask {
+    /// Start or restart: this task brings the box's listeners into existence.
+    FreshStart,
+    /// Reattach: the shim is already running and may already own listeners.
+    Reattach,
+}
 
 impl PortPublishTask {
     /// Publish `requested` through a shim that has just been spawned.
@@ -352,25 +359,13 @@ impl PortPublishTask {
         })?;
         Ok(Some(PortPublisher::new(backend, planned)))
     }
-}
 
-/// Which pipeline is running the task. The two differ in more than one place,
-/// so they travel as a named mode rather than a bare flag.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum PublicationMode {
-    /// Start or restart: this task brings the box's listeners into existence.
-    FreshStart,
-    /// Reattach: the shim is already running and may already own listeners.
-    Reattach,
-}
-
-impl PublicationMode {
     /// Read the shim lifecycle that owns the listeners, then publish or repair
     /// against that exact lifecycle.
     ///
     /// `None` means there are no live bindings to remember: either nothing was
     /// requested, or a legacy shim's listeners were left alone.
-    async fn run(
+    async fn publish_ports(
         self,
         backend: Option<&dyn NetworkBackend>,
         requested: &[PortSpec],
@@ -428,7 +423,7 @@ impl PipelineTask<InitCtx> for PortPublishTask {
         let task_name = self.name();
         let box_id = task_start(&ctx, task_name).await;
 
-        let (requested, pid_path, backend, mode) = {
+        let (requested, pid_path, backend) = {
             let mut ctx = ctx.lock().await;
             let layout = ctx
                 .layout
@@ -438,16 +433,12 @@ impl PipelineTask<InitCtx> for PortPublishTask {
                 ctx.config.options.ports.clone(),
                 layout.pid_file_path(),
                 ctx.network_backend.take(),
-                // The reattach plan is the one that skips the guest-ready wait.
-                if ctx.skip_guest_wait {
-                    PublicationMode::Reattach
-                } else {
-                    PublicationMode::FreshStart
-                },
             )
         };
 
-        let outcome = mode.run(backend.as_deref(), &requested, pid_path).await;
+        let outcome = self
+            .publish_ports(backend.as_deref(), &requested, pid_path)
+            .await;
 
         // The backend must not stay behind the pipeline mutex while control
         // requests await the shim, so ownership returns here on every path.
@@ -459,7 +450,7 @@ impl PipelineTask<InitCtx> for PortPublishTask {
             }
         }
 
-        mode.finish(&box_id, task_name, outcome.map(|_| ()))
+        self.finish(&box_id, task_name, outcome.map(|_| ()))
     }
 
     fn name(&self) -> &str {
@@ -870,13 +861,13 @@ mod tests {
         };
 
         assert!(
-            PublicationMode::Reattach
+            PortPublishTask::Reattach
                 .finish(&box_id, "port_publish", failure())
                 .is_ok(),
             "repair work on a running shim must not arm its CleanupGuard"
         );
         assert!(
-            PublicationMode::FreshStart
+            PortPublishTask::FreshStart
                 .finish(&box_id, "port_publish", failure())
                 .is_err(),
             "a box that never came up must still fail its pipeline"
@@ -890,9 +881,9 @@ mod tests {
     async fn no_requested_ports_never_reads_the_shim_identity() {
         let absent = PathBuf::from("/nonexistent/boxlite-no-such-box/shim.pid");
 
-        for mode in [PublicationMode::FreshStart, PublicationMode::Reattach] {
+        for mode in [PortPublishTask::FreshStart, PortPublishTask::Reattach] {
             let published = mode
-                .run(None, &[], absent.clone())
+                .publish_ports(None, &[], absent.clone())
                 .await
                 .expect("a box without ports must start");
 

@@ -1025,13 +1025,17 @@ done </proc/self/mountinfo"#,
     if mount.0 != 0 || mount.1.trim() != "managed" {
         return Ok(None);
     }
-    let version = execute(
-        BoxCommand::new("sh")
-            .args(["-c", "opencode --version 2>/dev/null"])
-            .timeout(READY_TIMEOUT),
+    // A descendant may keep stdout open after the guest times out the CLI.
+    let version = tokio::time::timeout(
+        READY_TIMEOUT,
+        execute(
+            BoxCommand::new("sh")
+                .args(["-c", "opencode --version 2>/dev/null"])
+                .timeout(READY_TIMEOUT),
+        ),
     )
     .await;
-    if let Ok((0, output)) = version {
+    if let Ok(Ok((0, output))) = version {
         let version = output.trim();
         if version.strip_prefix("opencode v").unwrap_or(version) == SUPPORTED_VERSION {
             return Ok(None);

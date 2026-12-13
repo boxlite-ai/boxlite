@@ -1129,13 +1129,34 @@ async fn managed_directory_requires_the_runner_mount_and_an_incompatible_path_cl
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn managed_probe_falls_back_if_stdout_stays_open_after_command_exit() {
+    let selected = tokio::time::timeout(
+        READY_TIMEOUT * 2,
+        managed_binary_directory(|command| async move {
+            if command.args[1].contains("/proc/self/mountinfo") {
+                Ok((0, "managed".into()))
+            } else {
+                std::future::pending().await
+            }
+        }),
+    )
+    .await
+    .expect("version probe must finish before the outer deadline")
+    .unwrap();
+    assert_eq!(
+        selected,
+        Some(boxlite_shared::constants::managed_opencode::CONTAINER_DIRECTORY)
+    );
+}
+
 struct LocalShell<'a> {
     home: Option<&'a std::path::Path>,
 }
 #[async_trait]
 impl ServiceCommands for LocalShell<'_> {
     async fn execute(&self, command: BoxCommand) -> BoxliteResult<(i32, String)> {
-        let mut process = std::process::Command::new("/bin/sh");
+        let mut process = tokio::process::Command::new("/bin/sh");
         assert_eq!(command.command, "sh");
         process.args(command.args).env_remove("XDG_STATE_HOME");
         if let Some(home) = self.home {
@@ -1143,7 +1164,7 @@ impl ServiceCommands for LocalShell<'_> {
         } else {
             process.env_remove("HOME").env("PATH", "");
         }
-        let output = process.output()?;
+        let output = process.output().await?;
         Ok((
             output.status.code().unwrap(),
             String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -1199,7 +1220,10 @@ async fn service_start_reports_launcher_errors_and_refuses_foreign_endpoints() {
     let commands = LocalShell {
         home: Some(home.path()),
     };
-    let server = Server::new(Arc::new(ScriptedServer::default()), "password");
+    let server = Server::new(
+        Arc::new(ScriptedServer::default()),
+        &uuid::Uuid::new_v4().to_string(),
+    );
     let shell = Shell {
         bin_dir: home.path().to_str(),
     };
@@ -1220,7 +1244,10 @@ async fn service_start_reports_launcher_errors_and_refuses_foreign_endpoints() {
 #[tokio::test]
 async fn service_start_reports_missing_home_before_invoking_the_cli() {
     let commands = LocalShell { home: None };
-    let server = Server::new(Arc::new(ScriptedServer::default()), "password");
+    let server = Server::new(
+        Arc::new(ScriptedServer::default()),
+        &uuid::Uuid::new_v4().to_string(),
+    );
     let error = server
         .start(&commands, &Shell { bin_dir: None })
         .await

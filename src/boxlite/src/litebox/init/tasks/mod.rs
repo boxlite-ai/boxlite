@@ -65,3 +65,30 @@ pub use guest_rootfs::GuestRootfsTask;
 pub use port_publish::PortPublishTask;
 pub use vmm_attach::VmmAttachTask;
 pub use vmm_spawn::VmmSpawnTask;
+
+#[cfg(test)]
+pub(super) fn test_init_ctx(home: &std::path::Path) -> InitCtx {
+    let runtime = crate::runtime::rt_impl::RuntimeImpl::new_for_test(
+        crate::runtime::options::BoxliteOptions {
+            home_dir: home.join("runtime"),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let id = crate::runtime::id::BoxIDMint::mint();
+    let config = crate::litebox::config::BoxConfig {
+        id: id.clone(),
+        name: None,
+        created_at: chrono::Utc::now(),
+        container: crate::litebox::config::ContainerRuntimeConfig {
+            id: crate::runtime::types::ContainerID::new(),
+        },
+        options: crate::runtime::options::BoxOptions::default(),
+        engine_kind: crate::vmm::VmmKind::Libkrun,
+        box_home: runtime.layout.boxes_dir().join(id.as_str()),
+    };
+    let mut ctx =
+        crate::litebox::init::types::InitPipelineContext::new(config, runtime, false, false, None);
+    ctx.guard.disarm();
+    std::sync::Arc::new(tokio::sync::Mutex::new(ctx))
+}
