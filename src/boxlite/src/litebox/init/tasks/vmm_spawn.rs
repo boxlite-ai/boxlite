@@ -308,13 +308,6 @@ async fn build_config(
 
     // Build VMM config from volume manager
     let mut vmm_config = volume_mgr.build_vmm_config();
-    let open_code = managed_opencode_directory(*engine_kind, options).await?;
-    if let Some(path) = &open_code {
-        vmm_config
-            .fs_shares
-            .add(mount_tags::OPENCODE, path.clone(), true);
-    }
-
     // Guest entrypoint
     let guest_entrypoint =
         build_guest_entrypoint(&transport, &ready_transport, &guest_rootfs, options)?;
@@ -341,11 +334,8 @@ async fn build_config(
             writable: !volume.read_only,
         })
         .collect();
-    if let Some(path) = open_code {
-        volume_access.push(crate::jailer::PathAccess {
-            path,
-            writable: false,
-        });
+    if let Some(path) = managed_opencode_directory(*engine_kind, options).await? {
+        add_managed_opencode_export(&mut vmm_config.fs_shares, &mut volume_access, path);
     }
 
     // Assemble VMM instance spec
@@ -386,6 +376,19 @@ async fn build_config(
         network_backend,
         confirmed,
     ))
+}
+
+/// The guest share and its jailer grant must name the same verified directory.
+fn add_managed_opencode_export(
+    shares: &mut crate::vmm::FsShares,
+    grants: &mut Vec<crate::jailer::PathAccess>,
+    path: PathBuf,
+) {
+    shares.add(mount_tags::OPENCODE, path.clone(), true);
+    grants.push(crate::jailer::PathAccess {
+        path,
+        writable: false,
+    });
 }
 
 async fn prepare_opencode_boot_retry(
@@ -432,7 +435,12 @@ async fn managed_opencode_directory(
     }
     // OS Config can install the artifact after the Runner has started.
     static VERIFIED: tokio::sync::OnceCell<PathBuf> = tokio::sync::OnceCell::const_new();
-    Ok(cached_opencode_directory(&VERIFIED, verify_managed_opencode).await)
+    Ok(cached_opencode_directory(&VERIFIED, || {
+        verify_managed_opencode(PathBuf::from(
+            boxlite_shared::constants::managed_opencode::HOST_DIRECTORY,
+        ))
+    })
+    .await)
 }
 
 async fn cached_opencode_directory(
@@ -454,8 +462,7 @@ async fn cached_opencode_directory(
         .cloned()
 }
 
-fn verify_managed_opencode() -> Option<PathBuf> {
-    let directory = PathBuf::from(boxlite_shared::constants::managed_opencode::HOST_DIRECTORY);
+fn verify_managed_opencode(directory: PathBuf) -> Option<PathBuf> {
     if !directory
         .parent()?
         .ancestors()
@@ -743,6 +750,43 @@ mod tests {
     use crate::images::ContainerImageConfig;
     use crate::runtime::options::{PortProtocol, PortSpec};
 
+    #[test]
+    fn managed_opencode_rejects_an_artifact_under_a_writable_parent() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("linux-amd64");
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+        let executable = directory.join("opencode");
+        std::fs::write(&executable, b"abc").unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o555)).unwrap();
+        std::fs::write(directory.with_extension("sha256"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  linux-amd64/opencode\n").unwrap();
+        use std::os::unix::fs::MetadataExt;
+        assert!(verify_opencode_files(
+            &directory,
+            directory.metadata().unwrap().uid()
+        ));
+        assert_eq!(verify_managed_opencode(directory), None);
+    }
+
+    #[tokio::test]
+    async fn managed_opencode_skips_privileged_boxes_and_unsupported_engines() {
+        let mut options = BoxOptions::default();
+        for engine in [VmmKind::Firecracker, VmmKind::Native] {
+            assert_eq!(
+                managed_opencode_directory(engine, &options).await.unwrap(),
+                None
+            );
+        }
+        options.advanced.set_privileged(true);
+        assert_eq!(
+            managed_opencode_directory(VmmKind::Libkrun, &options)
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
     #[tokio::test]
     async fn managed_cache_retries_after_provisioning_and_shares_the_verified_result() {
         let cache = tokio::sync::OnceCell::new();
@@ -752,6 +796,8 @@ mod tests {
             let artifact = artifact.clone();
             move || artifact.is_file().then_some(artifact)
         };
+        let failed = cached_opencode_directory(&cache, || panic!("verification task failed")).await;
+        assert_eq!(failed, None);
         assert_eq!(cached_opencode_directory(&cache, probe()).await, None);
         std::fs::write(&artifact, b"verified fixture").unwrap();
         let (first, next) = tokio::join!(
@@ -801,17 +847,19 @@ mod tests {
                 fail,
             };
             let mut shares = crate::vmm::FsShares::new();
-            let mut grants = Vec::new();
-            for (tag, path, read_only) in [
-                ("user", "/workspace", false),
-                (mount_tags::OPENCODE, "/opt/opencode", true),
-            ] {
-                shares.add(tag, path.into(), read_only);
-                grants.push(crate::jailer::PathAccess {
-                    path: path.into(),
-                    writable: !read_only,
-                });
-            }
+            shares.add("user", "/workspace".into(), false);
+            let mut grants = vec![crate::jailer::PathAccess {
+                path: "/workspace".into(),
+                writable: true,
+            }];
+            let directory = tempfile::tempdir().unwrap();
+            add_managed_opencode_export(&mut shares, &mut grants, directory.path().into());
+            let export = &shares.shares()[1];
+            assert_eq!(export.tag, mount_tags::OPENCODE);
+            assert_eq!(export.host_path, directory.path());
+            assert!(export.read_only);
+            assert_eq!(grants[1].path, export.host_path);
+            assert!(!grants[1].writable);
             let result = prepare_opencode_boot_retry(
                 Some(Arc::new(Mutex::new(Box::new(handler)))),
                 &mut shares,
@@ -849,6 +897,8 @@ mod tests {
         std::fs::write(&executable, b"abc").unwrap();
         std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o555)).unwrap();
         let digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        assert!(!verified());
+        std::fs::write(&receipt, [0xff]).unwrap();
         assert!(!verified());
         for (platform, accepted) in [("linux-arm64", false), ("linux-amd64", true)] {
             std::fs::write(&receipt, format!("{digest}  {platform}/opencode\n")).unwrap();

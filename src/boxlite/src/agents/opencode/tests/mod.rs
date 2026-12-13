@@ -1129,27 +1129,35 @@ async fn managed_directory_requires_the_runner_mount_and_an_incompatible_path_cl
     }
 }
 
+struct LocalShell<'a> {
+    home: Option<&'a std::path::Path>,
+}
+#[async_trait]
+impl ServiceCommands for LocalShell<'_> {
+    async fn execute(&self, command: BoxCommand) -> BoxliteResult<(i32, String)> {
+        let mut process = std::process::Command::new("/bin/sh");
+        assert_eq!(command.command, "sh");
+        process.args(command.args).env_remove("XDG_STATE_HOME");
+        if let Some(home) = self.home {
+            process.env("HOME", home).env("PATH", "/usr/bin:/bin");
+        } else {
+            process.env_remove("HOME").env("PATH", "");
+        }
+        let output = process.output()?;
+        Ok((
+            output.status.code().unwrap(),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+        ))
+    }
+}
 #[tokio::test]
 async fn service_connect_runs_the_selected_cli_and_checks_the_started_endpoint() {
     use std::os::unix::fs::PermissionsExt;
-    struct LocalShell(tempfile::TempDir);
-    #[async_trait]
-    impl ServiceCommands for LocalShell {
-        async fn execute(&self, command: BoxCommand) -> BoxliteResult<(i32, String)> {
-            let output = std::process::Command::new(command.command)
-                .args(command.args)
-                .env("HOME", self.0.path())
-                .env_remove("XDG_STATE_HOME")
-                .env("PATH", "/usr/bin:/bin")
-                .output()?;
-            Ok((
-                output.status.code().unwrap(),
-                String::from_utf8_lossy(&output.stdout).into_owned(),
-            ))
-        }
-    }
-    let shell = LocalShell(tempfile::tempdir().unwrap());
-    let cli = shell.0.path().join("opencode");
+    let home = tempfile::tempdir().unwrap();
+    let shell = LocalShell {
+        home: Some(home.path()),
+    };
+    let cli = home.path().join("opencode");
     std::fs::write(
         &cli,
         r#"#!/bin/sh
@@ -1169,11 +1177,11 @@ esac
         responses: Mutex::new([String::new(), ok(json!({"version": SUPPORTED_VERSION}))].into()),
         ..Default::default()
     });
-    Server::connect(&shell, network.clone(), shell.0.path().to_str())
+    Server::connect(&shell, network.clone(), home.path().to_str())
         .await
         .unwrap();
     assert_eq!(
-        std::fs::read_to_string(shell.0.path().join("start")).unwrap(),
+        std::fs::read_to_string(home.path().join("start")).unwrap(),
         "started\n"
     );
     assert_eq!(network.requests.lock().unwrap().len(), 2);
@@ -1182,6 +1190,42 @@ esac
     assert!(
         matches!(error, BoxliteError::Execution(message) if message.contains("could not prepare"))
     );
+}
+
+#[tokio::test]
+async fn service_start_reports_launcher_errors_and_refuses_foreign_endpoints() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir().unwrap();
+    let commands = LocalShell {
+        home: Some(home.path()),
+    };
+    let server = Server::new(Arc::new(ScriptedServer::default()), "password");
+    let shell = Shell {
+        bin_dir: home.path().to_str(),
+    };
+    let cli = home.path().join("opencode");
+    std::fs::write(&cli, "#!/bin/sh\necho 'cannot bind port' >&2\nexit 23\n").unwrap();
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let error = server.start(&commands, &shell).await.unwrap_err();
+    assert!(
+        matches!(error, BoxliteError::Execution(message) if message.contains("exit code 23") && message.contains("cannot bind port"))
+    );
+    std::fs::write(cli, "#!/bin/sh\necho http://127.0.0.1:9999\n").unwrap();
+    let error = server.start(&commands, &shell).await.unwrap_err();
+    assert!(
+        matches!(error, BoxliteError::InvalidState(message) if message.contains("127.0.0.1:9999"))
+    );
+}
+
+#[tokio::test]
+async fn service_start_reports_missing_home_before_invoking_the_cli() {
+    let commands = LocalShell { home: None };
+    let server = Server::new(Arc::new(ScriptedServer::default()), "password");
+    let error = server
+        .start(&commands, &Shell { bin_dir: None })
+        .await
+        .unwrap_err();
+    assert!(matches!(error, BoxliteError::InvalidState(message) if message.contains("Set HOME")));
 }
 
 #[test]
