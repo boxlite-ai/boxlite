@@ -176,7 +176,6 @@ async fn prepare_bootstrap(ctx: &InitCtx) -> BoxliteResult<GuestBootstrapConfig>
             },
             resources: container_resources(&ctx.config.options)?,
             advanced: advanced.into(),
-            mount_managed_opencode: ctx.mount_managed_opencode,
         },
     })
 }
@@ -656,7 +655,6 @@ mod tests {
                 devices: vec![],
                 resources: ContainerResources::default(),
                 advanced: Default::default(),
-                mount_managed_opencode: false,
             },
         }
     }

@@ -52,11 +52,13 @@ reports a successful installation, use a new Box or cold-start an existing Box
 to pick up the share.
 
 Each eligible libkrun Box gets the Runner directory as a read-only share when its VM starts.
-The guest attaches the share at `/opt/boxlite/opencode/2.2.2` before the workload starts.
+Guest.Init mounts the verified volume read-only. Container.Init uses its ordinary directory bind mount to expose the volume at `/opt/boxlite/opencode/2.2.2` before the workload starts.
 If the guest finds a conflicting path or cannot mount the share, ordinary Box startup continues.
 If the VM fails to boot with the optional share, the Runner stops the failed attempt and tries once without it.
 
 The first Agent call starts OpenCode inside that Box. An OpenCode 2.2.2 already available on the Box's PATH takes precedence. The CLI version probe accepts both `2.2.2` and `opencode v2.2.2`. A different version, including a prerelease, falls back to the managed copy when its read-only mount is present. The same fallback applies if the version probe takes more than 10 seconds to finish returning output.
+Run `make test:integration:managed-opencode` on a provisioned Linux x64 Runner to test the bind, a model turn, its event stream and cold restart using a Debian image without OpenCode.
+
 The shared directory contains the executable and its license. Each Box stores its own configuration, sessions and workspace.
 
 ## Build and promote

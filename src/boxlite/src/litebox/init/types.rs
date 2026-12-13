@@ -577,7 +577,6 @@ pub struct InitPipelineContext {
     pub published_ports: Option<LivePublishedPorts>,
     /// MITM CA cert PEM (set by vmm_spawn, read by guest_init for Container.Init gRPC).
     pub ca_cert_pem: Option<String>,
-    pub mount_managed_opencode: bool,
 
     #[cfg(target_os = "linux")]
     pub bind_mount: Option<BindMountHandle>,
@@ -617,7 +616,6 @@ impl InitPipelineContext {
             network_backend: None,
             published_ports: None,
             ca_cert_pem: None,
-            mount_managed_opencode: false,
             #[cfg(target_os = "linux")]
             bind_mount: None,
         }

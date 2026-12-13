@@ -35,6 +35,13 @@ const WAIT: AgentWaitOptions = AgentWaitOptions {
 /// The Box environment sets a conflicting `OPENCODE_PASSWORD` on purpose.
 async fn opencode_box(home: &common::home::PerTestBoxHome) -> (BoxliteRuntime, LiteBox, ModelLog) {
     let binary = std::env::var(BINARY_ENV).unwrap_or_else(|_| panic!("set {BINARY_ENV}"));
+    configured_box(home, Some(std::path::Path::new(&binary))).await
+}
+
+async fn configured_box(
+    home: &common::home::PerTestBoxHome,
+    binary: Option<&std::path::Path>,
+) -> (BoxliteRuntime, LiteBox, ModelLog) {
     let (model_port, log) = start_fake_model().await;
 
     let runtime = BoxliteRuntime::new(BoxliteOptions {
@@ -56,18 +63,17 @@ async fn opencode_box(home: &common::home::PerTestBoxHome) -> (BoxliteRuntime, L
         .await
         .unwrap();
     sandbox.start().await.unwrap();
-    sandbox
-        .copy_into(&binary, "/usr/local/bin/opencode", CopyOptions::default())
-        .await
-        .unwrap();
+    if let Some(binary) = binary {
+        sandbox
+            .copy_into(binary, "/usr/local/bin/opencode", CopyOptions::default())
+            .await
+            .unwrap();
+        run(&sandbox, "chmod 755 /usr/local/bin/opencode").await;
+    }
     let config = provider_config(model_port);
     let config_file = home.path.join("opencode.json");
     std::fs::write(&config_file, config.to_string()).unwrap();
-    run(
-        &sandbox,
-        "chmod 755 /usr/local/bin/opencode && mkdir -p /root/.config/opencode",
-    )
-    .await;
+    run(&sandbox, "mkdir -p /root/.config/opencode").await;
     sandbox
         .copy_into(
             &config_file,
@@ -161,7 +167,15 @@ async fn wait_for_status(agent: &Agent, turn_id: &str, status: AgentTurnStatus) 
 #[ignore = "needs a VM, network and BOXLITE_TEST_OPENCODE_BINARY; see the module docs"]
 async fn opencode_agent_creates_sends_streams_and_waits() {
     let home = common::home::PerTestBoxHome::new();
-    let (runtime, sandbox, _) = opencode_box(&home).await;
+    let managed = std::env::var_os("BOXLITE_TEST_RUNNER_OPENCODE").is_some();
+    let (runtime, sandbox, _) = if managed {
+        let fixture = configured_box(&home, None).await;
+        let directory = boxlite_shared::constants::managed_opencode::CONTAINER_DIRECTORY;
+        run(&fixture.1, &format!("! command -v opencode && test -x {directory}/opencode && ! ( : >> {directory}/LICENSE )")).await;
+        fixture
+    } else {
+        opencode_box(&home).await
+    };
 
     // Two first creates set up one service, one at a time.
     let agents = sandbox.agents();
@@ -221,6 +235,16 @@ async fn opencode_agent_creates_sends_streams_and_waits() {
     let finished = reattached.get_turn(&turn_id).await.unwrap();
     assert_eq!(finished.state().unwrap().status, AgentTurnStatus::Completed);
 
+    if managed {
+        sandbox.stop().await.unwrap();
+        let restarted = runtime.get(sandbox.id().as_ref()).await.unwrap().unwrap();
+        restarted.start().await.unwrap();
+        restarted
+            .agents()
+            .create("opencode", fake_model_options())
+            .await
+            .unwrap();
+    }
     runtime
         .shutdown(Some(common::TEST_SHUTDOWN_TIMEOUT))
         .await

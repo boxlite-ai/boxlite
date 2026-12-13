@@ -552,6 +552,12 @@ test\:integration\:lifecycle-race: $(if $(SETUP_DONE),,runtime\:debug)
 
 # OpenCode agent adapter and `boxlite agent` CLI tests (requires VM). Ignored by the suites above:
 # each Box needs the OpenCode 2.2.2 release binary named by BOXLITE_TEST_OPENCODE_BINARY.
+# Run on a provisioned Linux x64 Runner with its verified read-only OpenCode volume.
+PHONY_TARGETS += test\:integration\:managed-opencode
+test\:integration\:managed-opencode: $(if $(SETUP_DONE),,runtime\:debug)
+	@BOXLITE_TEST_RUNNER_OPENCODE=1 cargo test -p boxlite --features krun,gvproxy,test-support,native \
+		--test agents_opencode opencode_agent_creates_sends_streams_and_waits -- --exact --ignored
+
 test\:integration\:agents: $(if $(SETUP_DONE),,runtime\:debug)
 	@test -n "$$BOXLITE_TEST_OPENCODE_BINARY" || { \
 		echo "❌ Set BOXLITE_TEST_OPENCODE_BINARY to the OpenCode 2.2.2 glibc Linux binary"; exit 1; }

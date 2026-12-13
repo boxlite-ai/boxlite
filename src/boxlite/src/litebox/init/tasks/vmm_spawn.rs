@@ -112,9 +112,9 @@ impl PipelineTask<InitCtx> for VmmSpawnTask {
         // Build config and get outputs
         let (
             mut instance_spec,
-            volume_mgr,
+            mut volume_mgr,
             rootfs_init,
-            container_mounts,
+            mut container_mounts,
             network_backend,
             confirmed,
         ) = build_config(&box_id, &inputs, declared)
@@ -137,6 +137,8 @@ impl PipelineTask<InitCtx> for VmmSpawnTask {
                     &first,
                 )
                 .await?;
+                volume_mgr.remove_fs_share(mount_tags::OPENCODE);
+                container_mounts.retain(|mount| mount.volume_name != mount_tags::OPENCODE);
                 tracing::warn!(%box_id, error = %first, "retrying VM boot without OpenCode export");
                 spawn_and_wait(&ctx, &box_id, &instance_spec, &inputs).await.map_err(|second| {
                     BoxliteError::Engine(format!("VM boot with OpenCode failed: {first}; retry without OpenCode failed: {second}"))
@@ -150,11 +152,6 @@ impl PipelineTask<InitCtx> for VmmSpawnTask {
         }
 
         let mut ctx = ctx.lock().await;
-        ctx.mount_managed_opencode = instance_spec
-            .fs_shares
-            .shares()
-            .iter()
-            .any(|share| share.tag == mount_tags::OPENCODE);
         ctx.volume_mgr = Some(volume_mgr);
         ctx.rootfs_init = Some(rootfs_init);
         ctx.container_mounts = Some(container_mounts);
@@ -291,6 +288,20 @@ async fn build_config(
             payload,
         );
     }
+    let target =
+        std::path::Path::new(boxlite_shared::constants::managed_opencode::CONTAINER_DIRECTORY);
+    let conflicts = user_volumes.iter().any(|vol| {
+        let other = std::path::Path::new(&vol.guest_path);
+        target.starts_with(other) || other.starts_with(target)
+    });
+    let open_code = if conflicts {
+        None
+    } else {
+        managed_opencode_directory(*engine_kind, options).await?
+    };
+    if let Some(path) = &open_code {
+        add_managed_opencode_volume(&mut container_mgr, container_id.as_str(), path.clone());
+    }
     let mut container_mounts = container_mgr.build_container_mounts();
     let confirmed = declared
         .as_ref()
@@ -307,7 +318,7 @@ async fn build_config(
     let guest_rootfs = configure_guest_rootfs(guest_rootfs, &mut volume_mgr)?;
 
     // Build VMM config from volume manager
-    let mut vmm_config = volume_mgr.build_vmm_config();
+    let vmm_config = volume_mgr.build_vmm_config();
     // Guest entrypoint
     let guest_entrypoint =
         build_guest_entrypoint(&transport, &ready_transport, &guest_rootfs, options)?;
@@ -334,8 +345,11 @@ async fn build_config(
             writable: !volume.read_only,
         })
         .collect();
-    if let Some(path) = managed_opencode_directory(*engine_kind, options).await? {
-        add_managed_opencode_export(&mut vmm_config.fs_shares, &mut volume_access, path);
+    if let Some(path) = open_code {
+        volume_access.push(crate::jailer::PathAccess {
+            path,
+            writable: false,
+        });
     }
 
     // Assemble VMM instance spec
@@ -378,17 +392,22 @@ async fn build_config(
     ))
 }
 
-/// The guest share and its jailer grant must name the same verified directory.
-fn add_managed_opencode_export(
-    shares: &mut crate::vmm::FsShares,
-    grants: &mut Vec<crate::jailer::PathAccess>,
+fn add_managed_opencode_volume(
+    manager: &mut ContainerVolumeManager<'_>,
+    container_id: &str,
     path: PathBuf,
 ) {
-    shares.add(mount_tags::OPENCODE, path.clone(), true);
-    grants.push(crate::jailer::PathAccess {
+    manager.add_volume(
+        container_id,
+        mount_tags::OPENCODE,
+        mount_tags::OPENCODE,
         path,
-        writable: false,
-    });
+        boxlite_shared::constants::managed_opencode::CONTAINER_DIRECTORY,
+        true,
+        0,
+        0,
+        crate::volumes::ContainerMountPayload::WholeDirectory,
+    );
 }
 
 async fn prepare_opencode_boot_retry(
@@ -424,6 +443,7 @@ async fn managed_opencode_directory(
 ) -> BoxliteResult<Option<std::path::PathBuf>> {
     if !cfg!(all(target_os = "linux", target_arch = "x86_64"))
         || engine != crate::vmm::VmmKind::Libkrun
+        || !options.advanced.permits_aggregate_mounts()
         || options
             .advanced
             .resolve_container_security()?
@@ -846,14 +866,36 @@ mod tests {
                 stopped: stopped.clone(),
                 fail,
             };
-            let mut shares = crate::vmm::FsShares::new();
-            shares.add("user", "/workspace".into(), false);
-            let mut grants = vec![crate::jailer::PathAccess {
-                path: "/workspace".into(),
-                writable: true,
-            }];
+            let mut volumes = GuestVolumeManager::new();
+            volumes.add_fs_share(
+                "user",
+                PathBuf::from("/workspace"),
+                None,
+                false,
+                Some("box".into()),
+            );
+            let mut manager = ContainerVolumeManager::new(&mut volumes);
             let directory = tempfile::tempdir().unwrap();
-            add_managed_opencode_export(&mut shares, &mut grants, directory.path().into());
+            add_managed_opencode_volume(&mut manager, "box", directory.path().into());
+            let binds = manager.build_container_mounts();
+            assert_eq!(binds.len(), 1);
+            assert_eq!(binds[0].volume_name, mount_tags::OPENCODE);
+            assert_eq!(
+                binds[0].destination,
+                boxlite_shared::constants::managed_opencode::CONTAINER_DIRECTORY
+            );
+            assert!(binds[0].read_only);
+            let mut shares = volumes.build_vmm_config().fs_shares;
+            let mut grants = vec![
+                crate::jailer::PathAccess {
+                    path: "/workspace".into(),
+                    writable: true,
+                },
+                crate::jailer::PathAccess {
+                    path: directory.path().into(),
+                    writable: false,
+                },
+            ];
             let export = &shares.shares()[1];
             assert_eq!(export.tag, mount_tags::OPENCODE);
             assert_eq!(export.host_path, directory.path());
