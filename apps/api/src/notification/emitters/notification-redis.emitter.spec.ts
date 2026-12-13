@@ -15,7 +15,9 @@ import { NotificationRedisEmitter } from './notification-redis.emitter'
 // with retries disabled and carry an error handler for structured logging.
 describe('NotificationRedisEmitter connection management', () => {
   it('disables retries on the emitter connection and attaches an error handler', () => {
-    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined)
+    // The spy suppresses warn output the structured error handler emits when a
+    // connection fails; the return value is not asserted on.
+    jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined)
     const client: any = new (require('events').EventEmitter)()
     const duplicate = jest.fn(() => client)
     const emitter = new NotificationRedisEmitter({ duplicate } as any)

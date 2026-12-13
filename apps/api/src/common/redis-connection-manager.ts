@@ -68,7 +68,7 @@ export class RedisConnectionManager implements OnApplicationBootstrap, OnModuleD
 
     if (pingIntervalMs > 0) {
       this.pingTimer = setInterval(() => {
-        for (const { name, redis } of this.instances) {
+        for (const { redis } of this.instances) {
           void redis.ping().catch(() => undefined)
         }
       }, pingIntervalMs)
