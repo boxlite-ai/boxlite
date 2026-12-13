@@ -78,9 +78,7 @@ export function createAgentProxy() {
         }
         const requestId = res.getHeader('X-Request-Id') ?? req.get('X-Request-Id')
         const message =
-          req.method === 'POST'
-            ? 'Runner unavailable; operation outcome is unknown'
-            : 'Runner unavailable'
+          req.method === 'POST' ? 'Runner unavailable; operation outcome is unknown' : 'Runner unavailable'
         res.status(503).json({
           error: { type: 'UpstreamUnavailableError', code: 'upstream_unavailable', message, request_id: requestId },
         })

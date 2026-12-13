@@ -125,7 +125,9 @@ describe('hosted Agent proxy', () => {
   it('keeps event streams off the connection pool used for Agent control requests', async () => {
     const ports: number[] = []
     reply = (req, res) => {
-      ports.push(req.socket.remotePort!)
+      const port = req.socket.remotePort
+      assert(port !== undefined)
+      ports.push(port)
       res.end()
     }
     for (const suffix of ['/a', '/a/events', '/a']) {
