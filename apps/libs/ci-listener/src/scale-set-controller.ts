@@ -862,9 +862,17 @@ export class ScaleSetController {
         log.during('capacity', () =>
           this.work.run(signal, async () => {
             const policy = await this.host.policy(signal)
-            const free = await this.journal.remainingCapacity(this.lease, scopeKey(this.scope), policy)
+            const scope = scopeKey(this.scope)
+            let charged = this.host.charged(start.id)
+            let free = await this.journal.remainingCapacity(this.lease, scope, policy)
+            // Retry once if worker cleanup raced the quota snapshot. Keep polling under continuous churn.
+            if (charged !== this.host.charged(start.id)) {
+              signal.throwIfAborted()
+              free = await this.journal.remainingCapacity(this.lease, scope, policy)
+              charged = this.host.charged(start.id)
+            }
             const limits = policy.limits.flatMap((limit) => (limit.maximum === null ? [] : [limit.maximum]))
-            return Math.min(2_147_483_647, free + this.host.charged(start.id), ...limits)
+            return Math.min(2_147_483_647, free + charged, ...limits)
           }),
         )
       let last: number | undefined

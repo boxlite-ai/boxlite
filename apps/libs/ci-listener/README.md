@@ -132,6 +132,11 @@ locking the owner row. It checks the deployment in a fresh transaction before
 treating a lost lease as an expected handoff. A same-deployment takeover or an
 unrelated serialization failure still produces a diagnostic.
 
+A Scale Set can lose its lease while checking authorization, before it knows the
+registration ID. After a same-deployment takeover, the warning retains the
+`authority` stage and reports `LeaseLost`. Invalid lease data reports
+`StateCorrupt` even during a deployment change.
+
 During startup, the new listener can recover an existing Box while its installation
 index or repository catalog is incomplete. A missing scope can trigger a drain
 only after the index excludes its binding generation or a successful catalog read
@@ -450,6 +455,11 @@ Before a poll or charged retry, one lease-fenced read validates the journal form
 
 The journal computes the margin from that batch, including validation of domains with
 no configured limit. A new reservation checks current counter versions when it commits.
+
+The advertised capacity includes free slots and workers charged to this Scale Set,
+subject to the configured limits. If the local count changes during the quota read,
+the listener repeats that read once. This bounds the extra work during continuous
+turnover and prevents one release from pairing an old free count with a new worker count.
 
 A signed queued webhook or an authorized repository scan wakes its matching label. The inbox retains one record per installation and workflow job ID while that job is queued. Empty polls and scale-set acquisitions preserve those records across takeover.
 
