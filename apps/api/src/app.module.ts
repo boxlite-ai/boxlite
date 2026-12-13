@@ -138,7 +138,14 @@ function typeOrmModuleOptions(configService: TypedConfigService) {
       inject: [TypedConfigService],
       useFactory: (configService: TypedConfigService) => ({
         type: 'single',
-        options: configService.getRedisConfig(),
+        // Commands issued in the same event-loop tick share one socket flush
+        // instead of one write per command: on the create path the invalidation
+        // DELs, write-through EVALs and notification PUBLISHes land together,
+        // which is what a saturated Redis queue actually feels. Excluded
+        // commands (subscribe/multi/auth/…) keep their direct path, and manual
+        // pipelines bypass auto-pipelining entirely. The throttler instance
+        // below stays without it to keep that change scoped.
+        options: configService.getRedisConfig({ enableAutoPipelining: true }),
       }),
     }),
     RedisModule.forRootAsync(

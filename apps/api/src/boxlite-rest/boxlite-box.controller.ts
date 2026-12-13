@@ -333,6 +333,7 @@ export class BoxliteBoxController {
           id: box.id,
           state: box.state,
           errorReason: box.errorReason,
+          freshFromInsert: true,
         })
       }
       return boxToBoxResponse(box)

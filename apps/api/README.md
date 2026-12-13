@@ -408,6 +408,36 @@ trip. For example, when both `acme/` and `acme/team/` match, neither can be
 deleted during the insert. After commit, only the longest matching prefix
 is required by that Box.
 
+### Create-path Redis command budget
+
+The create request historically issued ~52 Redis commands (per-key invalidation
+DELs across three state transitions, a guaranteed TypeORM cache miss re-read
+for the just-inserted Box, and per-command socket writes). Four coordinated
+changes bring that to ~21 without changing any invalidation target or read
+semantics:
+
+- `BoxLookupCacheInvalidationService.remove` issues one multi-key DEL naming
+  every variant key (same key set as before, one server-side command instead
+  of N). Redis Cluster rejects multi-key DELs spanning slots with CROSSSLOT;
+  the first such rejection latches the instance back onto the per-key pipeline
+  for the process lifetime, and any other failure re-issues per key (DEL is
+  idempotent), which also restores the per-key failure accounting.
+- The state waiter skips its post-subscribe cached re-read when the caller
+  passes an `initialBox` stamped `freshFromInsert` (the create flow's just
+  INSERTed row): no cache entry can exist yet and no state transition can land
+  inside the subscribe window. The 2-second fresh-read timer stays armed as
+  the backstop, so correctness never depends on the skip.
+- `RunnerService.findAvailableRunners` writes the candidate rows through to
+  the per-id lookup and apiVersion caches (same anti-stale generation guard
+  `findOne` uses), so BoxStartAction's re-read is served locally instead of a
+  shared-cache GET. The lookup TTL is 5s and the candidate-list TTL is 2s —
+  freshness is event-driven (eligibility and runner-reported writes
+  invalidate immediately), the TTLs are only the lost-invalidation backstop.
+- The business Redis client (not the throttler instance) enables ioredis
+  `enableAutoPipelining`, merging same-tick commands into one socket flush;
+  subscribe/multi/auth-class commands keep their direct path and manual
+  pipelines are unaffected.
+
 ## HTTP forwarding to runners
 
 The REST controller owns one HTTP proxy for execution, file, metrics and SSH

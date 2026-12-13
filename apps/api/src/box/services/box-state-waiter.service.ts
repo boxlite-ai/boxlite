@@ -18,7 +18,13 @@ import { BoxService } from './box.service'
 import { WithInstrumentation } from '../../common/decorators/otel.decorator'
 import { context } from '@opentelemetry/api'
 
-type InitialWaitBox = Pick<BoxDto, 'id' | 'state' | 'errorReason'>
+// A caller that passes the row it just INSERTed sets freshFromInsert: that box
+// cannot have a cache entry yet and cannot change state inside the subscribe
+// window (a runner round-trip is seconds), so the waiter skips the post-subscribe
+// cached re-read — on the create path that read is a guaranteed TypeORM cache
+// miss plus a backfill SET. The 2s fresh-read timer below stays armed as the
+// backstop, so even a mislabeled box settles on its true state.
+type InitialWaitBox = Pick<BoxDto, 'id' | 'state' | 'errorReason'> & { freshFromInsert?: boolean }
 
 // What the timeout's diagnostic read answers: the box row, the enrichment it
 // needed to explain a mid-pull wait, or the error that lost the race.
@@ -174,10 +180,11 @@ export class BoxStateWaiterService implements OnModuleDestroy {
 
       // Re-read from the cache after subscribing so an event between the first
       // read and registration cannot leave this waiter sleeping until timeout.
-      // A stale cache entry can survive that race, so one fresh PG read runs
-      // only after a short grace period: the optimistic path ends by event
-      // without this query, and the stale-cache path trades at most the grace
-      // period of extra latency for skipping the query in the common case.
+      // A box handed over as freshFromInsert skips this read: it was INSERTed by
+      // this very request, so the shared cache cannot hold an entry yet (the
+      // re-read would always be a cache miss plus a backfill SET) and no state
+      // transition can land inside the subscribe window. The fresh-read timer
+      // below stays armed as the backstop for either race.
       //
       // The timer is armed synchronously as an independent settlement path:
       // arming it inside the cache read's `.then` would leave the waiter blind
@@ -207,14 +214,16 @@ export class BoxStateWaiterService implements OnModuleDestroy {
           })
       }, FRESH_STATE_READ_FALLBACK_DELAY_MS)
 
-      this.boxService
-        .findOneByIdOrName(boxId, organizationId)
-        .then((box) => {
-          if (finished) return
-          if (box.state === targetState) return finish(box)
-          this.assertNotFailed(box.id, box.state, box.errorReason)
-        })
-        .catch(fail)
+      if (!initialBox?.freshFromInsert) {
+        this.boxService
+          .findOneByIdOrName(boxId, organizationId)
+          .then((box) => {
+            if (finished) return
+            if (box.state === targetState) return finish(box)
+            this.assertNotFailed(box.id, box.state, box.errorReason)
+          })
+          .catch(fail)
+      }
 
       timeout = setTimeout(() => {
         // `.catch` as well as `.then`: this is the last thing that can settle

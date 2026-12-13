@@ -28,9 +28,14 @@ describe('RunnerService volume-mount-options scheduling', () => {
       configService: { getOrThrow: () => 1 },
       logger: { warn: jest.fn() },
       // Object.create skips the constructor: supply the candidate cache and
-      // singleflight the top-score fast path reads.
-      topScoreRunnersCache: new TtlLruCache<string, any>(1_000, 1_000),
+      // singleflight the top-score fast path reads, plus the per-id caches the
+      // selection write-through fills.
+      topScoreRunnersCache: new TtlLruCache<string, any>(1_000, 2_000),
+      runnerLookupCache: new TtlLruCache<string, any>(10_000, 5_000),
+      runnerApiVersionCache: new TtlLruCache<string, string>(10_000, 3_600_000),
       lookupSingleflight: new Singleflight(),
+      runnerSelectionGeneration: 0,
+      runnerLookupGeneration: 0,
     })
     return configured
   }

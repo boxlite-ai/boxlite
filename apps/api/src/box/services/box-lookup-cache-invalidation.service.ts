@@ -122,6 +122,9 @@ return 1
 @Injectable()
 export class BoxLookupCacheInvalidationService {
   private readonly logger = new Logger(BoxLookupCacheInvalidationService.name)
+  // Flipped off permanently on the first CROSSSLOT rejection: from then on this
+  // instance issues one DEL per key without trying the multi-key form again.
+  private multiKeyDelSupported = true
 
   constructor(
     private readonly dataSource: DataSource,
@@ -311,16 +314,34 @@ export class BoxLookupCacheInvalidationService {
     return Array.from(new Set([args.name, args.previousName].filter((name): name is string => Boolean(name?.trim()))))
   }
 
-  private remove(
+  private async remove(
     cacheIds: string[],
     successMessage: string,
     failureMessage: string,
     secretKeys: string[] = [],
   ): Promise<void> {
-    // One DEL per key through a pipeline: a multi-key DEL cannot name keys in
-    // different slots on Redis Cluster, and a pipeline keeps the whole batch at
-    // one round trip.
+    // A multi-key DEL names N keys in one command, so the server executes one
+    // command instead of N — what a saturated Redis queue actually feels. Redis
+    // Cluster rejects it with CROSSSLOT when the keys hash to different slots:
+    // the first such failure latches this instance back onto one DEL per key for
+    // the process lifetime, and every other failure just re-issues per key (DEL
+    // is idempotent), which also restores the per-key failure accounting below.
     const keys = cacheIds.map((cacheId) => `${TYPEORM_CACHE_KEY_PREFIX}${cacheId}`)
+    if (keys.length > 1 && this.multiKeyDelSupported) {
+      try {
+        const deleted = await this.bounded(this.redis.del(...keys), 'Box lookup cache invalidation DEL')
+        if (typeof deleted === 'number') {
+          this.logger.debug(successMessage)
+          return
+        }
+      } catch (error) {
+        if (error instanceof Error && /crossslot/i.test(error.message)) this.multiKeyDelSupported = false
+      }
+    }
+    // One DEL per key through a pipeline: the fallback for the multi-key DEL
+    // above (cluster slot rejection, timeouts, command-level failures) and the
+    // only path when the latch is off. A pipeline keeps the whole batch at one
+    // round trip.
     const pipeline = this.redis.pipeline()
     for (const key of keys) {
       pipeline.del(key)
