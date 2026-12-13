@@ -1,5 +1,5 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
-import { Json, StateDatabase, StateRecord, StateTransaction } from './database'
+import { Json, StateCorrupt, StateDatabase, StateRecord, StateTransaction } from './database'
 
 export const postgresStateTable = `CREATE TABLE ci_listener_state (
   namespace text NOT NULL, record_key text COLLATE "C" NOT NULL,
@@ -12,6 +12,8 @@ interface SqlSession {
   query(sql: string, parameters?: unknown[]): Promise<unknown>
 }
 export interface PostgresConnection {
+  /** A host transaction is already open and may ignore the requested isolation level. */
+  readonly borrowed?: true
   transaction<T>(isolation: 'READ COMMITTED' | 'REPEATABLE READ', work: (session: SqlSession) => Promise<T>): Promise<T>
 }
 type Row = { record_key: string; record_version: string; schema_version: number; payload: Json }
@@ -34,7 +36,7 @@ export class PostgresStateDatabase implements StateDatabase {
       // Only initial root creation needs to serialize an absent owner row.
       if (mode === 'bootstrap')
         await session.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))', ['ci-listener:' + namespace])
-      return work(new PostgresTransaction(session, namespace))
+      return work(new PostgresTransaction(session, namespace, mode === 'snapshot' && !this.connection.borrowed))
     })
   }
 }
@@ -45,10 +47,33 @@ export function isOwnerSnapshotConflict(error: unknown): boolean {
   return error instanceof Error && ownerConflicts.has(error)
 }
 
+type Identity = {
+  anchor_version: string
+  anchor_schema: number
+  anchor_payload: Json
+  owner_version: string
+  owner_schema: number
+  owner_payload: Json
+}
+type Deadline = Row & { stamp: string }
+const lockIdentity = `SELECT a.record_version AS anchor_version, a.schema_version AS anchor_schema, a.payload AS anchor_payload,
+         o.record_version AS owner_version, o.schema_version AS owner_schema, o.payload AS owner_payload
+  FROM ci_listener_state a JOIN ci_listener_state o ON o.namespace=a.namespace
+  WHERE a.namespace=$1 AND a.record_key='@anchor' AND o.record_key='@owner'
+  FOR SHARE OF o`
+const deadlineFields = `l.record_key, l.record_version, l.schema_version, l.payload,
+  floor(extract(epoch FROM clock_timestamp()) * 1000)::text AS stamp`
+const readDeadline = `SELECT ${deadlineFields} FROM ci_listener_state l WHERE l.namespace=$1 AND l.record_key='@lease'`
+// Compute the time in the outer projection, after the owner lock wait.
+const snapshotLease = `WITH identity AS MATERIALIZED (${lockIdentity})
+  SELECT identity.*, ${deadlineFields}
+  FROM identity CROSS JOIN ci_listener_state l WHERE l.namespace=$1 AND l.record_key='@lease'`
+
 class PostgresTransaction implements StateTransaction {
   constructor(
     private readonly session: SqlSession,
     private readonly namespace: string,
+    private readonly snapshot: boolean,
   ) {}
   private async rows(sql: string, parameters: unknown[]): Promise<Row[]> {
     return (await this.session.query(sql, parameters)) as Row[]
@@ -78,13 +103,38 @@ class PostgresTransaction implements StateTransaction {
       ])
     ).map(decode)
   }
+  async readLease() {
+    const row = this.snapshot
+      ? await this.locked<Identity & Deadline>(snapshotLease, '@owner', [this.namespace])
+      : await this.currentLease()
+    if (!row || !Number.isSafeInteger(Number(row.stamp))) throw new StateCorrupt()
+    return {
+      anchor: { key: '@anchor', version: row.anchor_version, schema: row.anchor_schema, payload: row.anchor_payload },
+      owner: { key: '@owner', version: row.owner_version, schema: row.owner_schema, payload: row.owner_payload },
+      expiry: decode(row),
+      now: Number(row.stamp),
+    }
+  }
+  private async currentLease() {
+    // READ COMMITTED needs a new statement snapshot to see renewals committed during the lock wait.
+    const identity = await this.locked<Identity>(lockIdentity, '@owner', [this.namespace])
+    if (!identity) throw new StateCorrupt()
+    const [expiry] = (await this.session.query(readDeadline, [this.namespace])) as Deadline[]
+    if (!expiry) throw new StateCorrupt()
+    return { ...identity, ...expiry }
+  }
   async getShared(key: string): Promise<StateRecord | undefined> {
+    const row = await this.locked<Row>(
+      'SELECT * FROM ci_listener_state WHERE namespace=$1 AND record_key=$2 FOR SHARE',
+      key,
+      [this.namespace, key],
+    )
+    return row ? decode(row) : undefined
+  }
+  private async locked<T>(sql: string, key: string, params: unknown[]): Promise<T | undefined> {
     try {
-      const rows = await this.rows('SELECT * FROM ci_listener_state WHERE namespace=$1 AND record_key=$2 FOR SHARE', [
-        this.namespace,
-        key,
-      ])
-      return rows[0] ? decode(rows[0]) : undefined
+      const [row] = (await this.session.query(sql, params)) as T[]
+      return row
     } catch (error) {
       if (key === '@owner' && error instanceof Error && 'code' in error && error.code === '40001')
         ownerConflicts.add(error)
