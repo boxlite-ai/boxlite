@@ -21,7 +21,6 @@ vi.mock('@/hooks/queries/billingQueries', () => ({ useOwnerWalletQuery: () => ({
 vi.mock('@/hooks/useSuspensionBanner', () => ({ useSuspensionBanner: () => {} }))
 vi.mock('@/components/VerifyEmailDialog', () => ({ VerifyEmailDialog: () => null }))
 vi.mock('@/components/ui/sonner', () => ({ Toaster: () => null }))
-vi.mock('@/components/OnboardingDialogHost', () => ({ OnboardingDialogHost: () => null }))
 vi.mock('@/components/Sidebar', () => ({
   Sidebar: ({ children }: { children: ReactNode }) => (
     <>

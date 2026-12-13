@@ -93,7 +93,7 @@ using the repository's pinned OpenAPI generator.
 
 ## Resuming Welcome
 
-- Only first-run organization owners automatically enter Welcome; members can explicitly open Quickstart.
+- Only first-run organization owners automatically enter Welcome; members reach Quickstart from an empty Boxes page or at `/dashboard/quickstart`.
 - Completion, including **Explore with BoxLite**, is restored for the same user and organization in the same browser.
 - Completion does not establish reward delivery and is not synchronized across devices.
 
