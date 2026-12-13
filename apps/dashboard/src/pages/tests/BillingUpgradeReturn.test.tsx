@@ -7,7 +7,6 @@ import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { toast } from 'sonner'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { BoxliteError } from '@/api/errors'
-import FirstBoxWelcome from '@/components/first-run/FirstBoxWelcome'
 import { ConsoleTrackerFixture } from '@/components/tests/ConsoleTrackerFixture'
 import { RoutePath } from '@/enums/RoutePath'
 import Billing from '../Billing'
@@ -35,10 +34,6 @@ vi.mock('@/hooks/useApi', () => ({
   }),
 }))
 vi.mock('@/hooks/useOrganizations', () => ({ useOrganizations: () => ({ refreshOrganizations: vi.fn() }) }))
-vi.mock('@/components/first-run/FirstBoxAtmosphere', () => ({
-  default: ({ children }: { children: React.ReactNode }) => children,
-}))
-vi.mock('@/components/first-run/WelcomeJourneyArtwork', () => ({ default: () => null }))
 vi.mock('@/hooks/useConfig', () => ({ useConfig: () => ({ billingApiUrl: 'https://billing.example.test' }) }))
 vi.mock('react-oidc-context', () => ({
   useAuth: () => ({ user: { profile: { sub: viewer.userId, email_verified: true } } }),
@@ -126,8 +121,6 @@ async function visit(path: string) {
               <Routes>
                 <Route path={RoutePath.BILLING_PLAN_CHANGE} element={<BillingPlanChange />} />
                 <Route path={RoutePath.BILLING} element={<Billing />} />
-                <Route path={RoutePath.WELCOME} element={<FirstBoxWelcome />} />
-                <Route path={RoutePath.QUICKSTART} element={<h1>Quickstart</h1>} />
               </Routes>
             </ConsoleTrackerFixture>
           </MemoryRouter>
@@ -292,162 +285,4 @@ it('opens ordinary Billing with a connected card without submitting an upgrade',
   connectCard()
   await returnToBilling()
   expect(api.upgradePlan).not.toHaveBeenCalled()
-})
-
-const welcomeProgressKey = 'boxlite:welcome:user-1:org-1'
-
-async function chooseWelcomePlan(name = 'Pro') {
-  await visit(RoutePath.WELCOME)
-  const choose = () => [...host.querySelectorAll('button')].find((button) => button.textContent === 'Choose ' + name)
-  await eventually(() => {
-    expect(choose()).toBeDefined()
-    expect(host.textContent).toContain('3 days free')
-  })
-  await act(async () => choose()!.click())
-  await eventually(() => expect(host.querySelector('h1')?.textContent).toBe('Subscribe'))
-  expect(api.getOrganizationCheckoutUrl).not.toHaveBeenCalled()
-  expect(api.upgradePlan).not.toHaveBeenCalled()
-}
-
-async function subscribeFromWelcome() {
-  const subscribe = () => [...host.querySelectorAll('button')].find((button) => button.textContent === 'Subscribe')
-  await eventually(() => expect(subscribe()?.disabled).toBe(false))
-  await act(async () => subscribe()!.click())
-}
-
-function activatePlan(status: 'active' | 'past_due' = 'active') {
-  api.getOrganizationPlan.mockResolvedValue({
-    planId: pro.id,
-    planName: pro.name,
-    status,
-    cycleFrom: new Date('2026-11-01'),
-    cycleTo: new Date('2026-12-01'),
-    includedQuotaCents: pro.includedQuotaCents,
-    quotaConsumedCents: 0,
-    quotaRemainingCents: pro.includedQuotaCents,
-  })
-}
-
-async function expectWelcomeCompleted() {
-  await eventually(() => expect(host.querySelector('h1')?.textContent).toBe('Quickstart'))
-  expect(JSON.parse(localStorage.getItem(welcomeProgressKey)!)).toMatchObject({ completedAt: expect.any(Number) })
-}
-
-it.each([
-  ['Starter', 'choose_starter_click', 'starter_sub_click'],
-  ['Team', 'choose_team_click', 'team_sub_click'],
-])('reports Welcome %s choice and subscription under the active organization', async (name, choose, subscribe) => {
-  api.listPlans.mockResolvedValue([{ ...pro, name }])
-  api.getPlanTrialEligibility.mockResolvedValue([{ name, eligible: true, durationSeconds: 259_200 }])
-  await chooseWelcomePlan(name)
-  await subscribeFromWelcome()
-  const onboarding = api.post.mock.calls.filter(([, body]) => body.event === 'console_onboarding_step')
-  expect(onboarding).toEqual([
-    [
-      '/analytics/organizations/org-1/console-events',
-      expect.objectContaining({ action: choose, page: RoutePath.WELCOME }),
-      expect.any(Object),
-    ],
-    [
-      '/analytics/organizations/org-1/console-events',
-      expect.objectContaining({ action: subscribe, page: RoutePath.BILLING_PLAN_CHANGE }),
-      expect.any(Object),
-    ],
-  ])
-})
-
-it('Welcome subscription confirms the paid terms before card setup and submits exactly once after verification', async () => {
-  api.listPlans.mockResolvedValue([{ ...pro, priceMonthlyCents: 14_925 }])
-  api.upgradePlan.mockReset().mockImplementation(async () => {
-    activatePlan()
-  })
-  await chooseWelcomePlan()
-  await eventually(() => expect(host.textContent).toContain('$149.25 at activation if a trial does not apply'))
-  await subscribeFromWelcome()
-  await eventually(() => expect(location.href).toBe(setupUrl))
-  expect(api.getOrganizationCheckoutUrl).toHaveBeenCalledExactlyOnceWith('org-1')
-  expect(api.upgradePlan).not.toHaveBeenCalled()
-  expect(localStorage.getItem(welcomeProgressKey)).toBeNull()
-
-  connectCard()
-  await visit(RoutePath.BILLING)
-  await expectWelcomeCompleted()
-  await returnToBilling()
-  expect(api.upgradePlan).toHaveBeenCalledExactlyOnceWith('org-1', pro.id)
-})
-
-it('Welcome subscription with a saved card completes after the immediate subscription succeeds', async () => {
-  connectCard()
-  api.upgradePlan.mockReset().mockImplementation(async () => {
-    activatePlan()
-  })
-  await chooseWelcomePlan()
-  await subscribeFromWelcome()
-  await expectWelcomeCompleted()
-  expect(api.upgradePlan).toHaveBeenCalledExactlyOnceWith('org-1', pro.id)
-  expect(api.getOrganizationCheckoutUrl).not.toHaveBeenCalled()
-})
-
-it.each([true, false])(
-  'Welcome subscription checks bank authentication without resubmitting, cardless=%s',
-  async (cardless) => {
-    const opaqueUrl = 'https://checkout.stripe.com/c/pay/opaque_return'
-    api.getOrganizationCheckoutUrl.mockResolvedValue(opaqueUrl)
-    api.upgradePlan.mockReset().mockResolvedValue(opaqueUrl)
-    if (!cardless) connectCard()
-    await chooseWelcomePlan()
-    await subscribeFromWelcome()
-    await eventually(() => expect(location.href).toBe(opaqueUrl))
-    if (cardless) {
-      expect(api.upgradePlan).not.toHaveBeenCalled()
-      connectCard()
-      await visit(RoutePath.BILLING)
-      await eventually(() => expect(location.href).toBe(opaqueUrl))
-    }
-    expect(localStorage.getItem(welcomeProgressKey)).toBeNull()
-    activatePlan()
-    await visit(RoutePath.BILLING)
-    await expectWelcomeCompleted()
-    expect(api.upgradePlan).toHaveBeenCalledExactlyOnceWith('org-1', pro.id)
-  },
-)
-
-it.each(['price change', 'canceled card setup', 'different plan'])(
-  'Welcome subscription abandons the handoff after %s',
-  async (reason) => {
-    await chooseWelcomePlan()
-    await subscribeFromWelcome()
-    await eventually(() => expect(location.href).toBe(setupUrl))
-    if (reason !== 'canceled card setup') connectCard()
-    if (reason === 'price change') api.listPlans.mockResolvedValue([{ ...pro, priceMonthlyCents: 15_000 }])
-    if (reason === 'different plan') api.getOrganizationPlan.mockResolvedValue({ planId: 'another', status: 'active' })
-    await visit(RoutePath.BILLING)
-    await eventually(() => expect(host.querySelector('[aria-label="Onboarding progress"]')).not.toBeNull(), 5_000)
-    expect(api.upgradePlan).not.toHaveBeenCalled()
-    expect(localStorage.getItem(welcomeProgressKey)).toBeNull()
-  },
-)
-
-it('Welcome subscription leaves a payment that is still past due in Billing', async () => {
-  connectCard()
-  api.upgradePlan.mockReset().mockResolvedValue(authenticationUrl)
-  await chooseWelcomePlan()
-  await subscribeFromWelcome()
-  await eventually(() => expect(location.href).toBe(authenticationUrl))
-  activatePlan('past_due')
-  await returnToBilling()
-  expect(api.upgradePlan).toHaveBeenCalledExactlyOnceWith('org-1', pro.id)
-  expect(localStorage.getItem(welcomeProgressKey)).toBeNull()
-})
-
-it('Welcome subscription does not continue if the organization changed during setup', async () => {
-  await chooseWelcomePlan()
-  await subscribeFromWelcome()
-  await eventually(() => expect(location.href).toBe(setupUrl))
-  connectCard()
-  viewer.organizationId = 'org-2'
-  await returnToBilling()
-  expect(api.upgradePlan).not.toHaveBeenCalled()
-  expect(localStorage.getItem(welcomeProgressKey)).toBeNull()
-  expect(localStorage.getItem('boxlite:welcome:user-1:org-2')).toBeNull()
 })

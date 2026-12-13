@@ -5,15 +5,14 @@
  */
 
 import React, { Suspense, useEffect, useMemo, useState } from 'react'
-import { matchPath, Outlet, useLocation } from 'react-router-dom'
+import { Outlet } from 'react-router-dom'
 import { ProductAnalyticsProvider } from '@/components/ProductAnalyticsPreferences'
-import { SetupHeader } from '@/components/SetupLayout'
 import { OnboardingEntryGate } from '@/components/OnboardingEntryGate'
-import { RoutePath } from '@/enums/RoutePath'
 import { Skeleton } from '@/components/ui/skeleton'
 
 import { AnnouncementBanner } from '@/components/AnnouncementBanner'
 import { Sidebar } from '@/components/Sidebar'
+import { WelcomeDialog } from '@/components/first-run/WelcomeDialog'
 import { Toaster } from '@/components/ui/sonner'
 import { VerifyEmailDialog } from '@/components/VerifyEmailDialog'
 import { LocalStorageKey } from '@/enums/LocalStorageKey'
@@ -25,8 +24,6 @@ import { cn } from '@/lib/utils'
 
 /** Keeps navigation mounted across lazy routes and owns header/banner viewport offsets. */
 const Dashboard: React.FC = () => {
-  const { pathname } = useLocation()
-  const isWelcome = Boolean(matchPath(RoutePath.WELCOME, pathname))
   const { selectedOrganization } = useSelectedOrganization()
   const [showVerifyEmailDialog, setShowVerifyEmailDialog] = useState(false)
   const config = useConfig()
@@ -97,7 +94,7 @@ const Dashboard: React.FC = () => {
     <div
       className={cn(
         'relative w-full [--app-banner-height:0px] [--app-header-height:60px] [--app-content-height:calc(100svh_-_var(--app-header-height)_-_var(--app-banner-height))]',
-        !isWelcome && '[--app-header-height:64px] md:[--app-header-height:64px]',
+        '[--app-header-height:64px] md:[--app-header-height:64px]',
         isBannerVisible && 'pt-16 [--app-banner-height:4rem] md:pt-12 md:[--app-banner-height:3rem]',
       )}
     >
@@ -105,18 +102,11 @@ const Dashboard: React.FC = () => {
         <AnnouncementBanner text={bannerText} onDismiss={handleDismissBanner} learnMoreUrl={bannerLearnMoreUrl} />
       )}
       <div className="flex min-h-[calc(100svh_-_var(--app-banner-height))] flex-col">
-        <>
-          {isWelcome ? (
-            <>
-              <SetupHeader />
-              {content}
-            </>
-          ) : (
-            <Sidebar isBannerVisible={isBannerVisible} version={config.version}>
-              {content}
-            </Sidebar>
-          )}
-        </>
+        <Sidebar isBannerVisible={isBannerVisible} version={config.version}>
+          {content}
+        </Sidebar>
+        {/* Keyed by organization, so switching to another organization shows its own welcome. */}
+        <WelcomeDialog key={selectedOrganization?.id} />
         <Toaster />
         <VerifyEmailDialog open={showVerifyEmailDialog} onOpenChange={setShowVerifyEmailDialog} />
       </div>
