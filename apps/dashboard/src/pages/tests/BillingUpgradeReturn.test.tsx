@@ -286,3 +286,17 @@ it('opens ordinary Billing with a connected card without submitting an upgrade',
   await returnToBilling()
   expect(api.upgradePlan).not.toHaveBeenCalled()
 })
+
+it('states the trial terms when the owner is eligible for the plan', async () => {
+  await visit(`${RoutePath.BILLING_PLAN}/pro`)
+  await eventually(() => expect(host.textContent).toContain('you pay $0 in subscription fees for 3 days'))
+  expect(host.textContent).toContain('renews monthly at $149.00')
+})
+
+it('states only the plan effect when no trial applies', async () => {
+  api.getPlanTrialEligibility.mockResolvedValue([{ name: pro.name, eligible: false, durationSeconds: 0 }])
+  await visit(`${RoutePath.BILLING_PLAN}/pro`)
+  await eventually(() => expect(host.textContent).toContain('Subscribe'))
+  await eventually(() => expect(client.isFetching()).toBe(0))
+  expect(host.textContent).not.toContain('subscription fees')
+})

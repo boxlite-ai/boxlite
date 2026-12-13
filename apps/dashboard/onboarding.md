@@ -10,11 +10,11 @@ organization keeps its default name, which owners can change in Settings.
 
 ## Welcome dialog
 
-Console opens a welcome dialog for owners on their first visit in a browser, on any page;
-members never see it. It has no close button. Clicking outside the card or pressing Escape
-closes it.
+Console opens one dialog for owners on entry, on any page; members never see it. It has
+no close button. Clicking outside the card or pressing Escape closes it.
 
-The dialog offers the seven current use cases as optional single-choice tiles.
+**First visit in a browser.** The dialog welcomes the owner and offers the seven current
+use cases as optional single-choice tiles.
 
 - **Use case:** a choice is saved through `PUT /organizations/:id/onboarding`, on the
   primary button or when the dialog closes. The save keeps any note already stored.
@@ -27,12 +27,31 @@ Closing records completion under `boxlite:welcome:<user>:<organization>` in loca
 storage, so the welcome does not return in that browser. With a use case picked, completion
 waits for the save; if it fails, the welcome returns on the next load.
 
-Completion only hides the dialog; it never changes the entry page. The dialog
+**No card on file.** With billing configured and no card in the wallet, every page load
+asks for one in two steps. Step 1 notes Stripe's temporary $0.50 verification hold.
+
+- **Eligible trial:** the dialog names every paid plan with a trial, for example "Try
+  Starter or Team free for 3 days". Trial lengths come from the eligibility API.
+- **Plan choice:** step 2 lists each plan by name, cheapest first. One line states the
+  chosen plan's terms, such as "Free for 3 days, then $5.00/mo. Renews monthly until you
+  cancel in Billing."
+- **No trial:** the dialog makes no trial claim, and **Add payment method** runs the
+  shared `useConnectCard` setup.
+
+**Start free trial** sends the plan confirmation's upgrade request and redirects to
+Stripe. Stripe's card-setup page shows no price, so the terms line is the disclosure
+before the card is taken. Billing finishes the subscription when Stripe returns there.
+
+With a card already on file, the plan applies at once. Closing hides the prompt until the
+next page load; every refresh asks again until the wallet reports a card.
+
+Completion and closing only hide the dialog; they never change the entry page. The dialog
 sends no analytics events, because the shared onboarding contract accepts use-case events
 only from the retired Welcome page.
 
-Plans, card setup and promo codes stay in Billing. The plan confirmation always returns to
-Billing, and a card-setup return resumes the confirmed upgrade from Billing.
+Plans, card setup and promo codes stay in Billing. The plan confirmation states the trial
+and first charge whenever the owner is eligible, and always returns to Billing. A
+card-setup return resumes the confirmed upgrade from Billing.
 
 ## Quickstart and prompt drafts
 

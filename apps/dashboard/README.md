@@ -534,10 +534,11 @@ Invoices and credit activity use separate, paginated tabs.
 
 ## Card setup and promo redemption share one billing flow
 
-Wallet card setup opens a tab, requests the organization's Checkout URL, and
-navigates to Stripe. Choosing Check card status refreshes the wallet and saved
-payment methods. The Payment Method panel tells the user that adding a card places
-a temporary $0.50 verification hold, next to **Add payment method**.
+Wallet and the Console welcome dialog use the same card setup operation: open
+a tab, request the organization's Checkout URL, and navigate to Stripe. Choosing
+Check card status refreshes the wallet and saved payment methods. Both entry
+points tell the user that adding a card places a temporary $0.50 verification
+hold, next to **Add payment method**.
 
 ### Managing saved cards
 
@@ -884,7 +885,8 @@ An owner whose organization has no Boxes lands on Quickstart, and the Boxes page
 there whenever the organization has none. On entry, owners see a dialog with a one-time
 welcome and an optional use case.
 
-Plans, cards and promo codes stay in Billing.
+On every page load until the organization has a card, the dialog asks for one and leads to
+an eligible plan trial. Plans, cards and promo codes stay in Billing.
 [Onboarding](onboarding.md) describes the dedicated Quickstart page, public image templates,
 server-backed prompt drafts, completion state, and deployment requirements.
 
@@ -983,10 +985,12 @@ subscription; a null allowance means unlimited. Both queries are scoped to the
 selected organization and owner membership. Previous-organization placeholder
 responses stay hidden until both current-organization reads finish.
 
-Use `/dashboard/boxes?preview=new-user` for an unsubscribed new account with
-zero wallet balance and no Boxes. Existing onboarding and payment flows are unchanged.
-These billing fixtures persist through client-side navigation; reload a URL without
-a preview parameter to restore defaults.
+Use `/dashboard/boxes?preview=new-user` for an unsubscribed new account with no wallet
+balance, card or Boxes, and an eligible plan trial. `?preview=new-user-unfunded` is the
+same account without a trial.
+
+These billing fixtures persist through navigation and reloads in the same tab. Open a new
+tab, or a URL with another `preview` value, to switch fixtures.
 
 In the local mock preview, use `?preview=balance-subscription` for subscription-only,
 `?preview=balance-wallet` for wallet-only, or `?preview=balance-wallet-fallback`
