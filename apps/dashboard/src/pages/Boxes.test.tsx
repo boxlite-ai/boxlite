@@ -21,6 +21,10 @@ const state = vi.hoisted(() => ({
   pending: false,
   // The two account-state queries do not resolve together.
   boxCountPending: false,
+  // A cached count is on screen while the count refetches after mount.
+  boxCountRefreshing: false,
+  // The recount failed and the cache still holds an older count.
+  boxCountFailed: false,
   placeholder: false,
   socketEnabled: false,
   filteredTotal: undefined as number | undefined,
@@ -34,6 +38,7 @@ const mocks = vi.hoisted(() => ({
   setQueryData: vi.fn(),
   invalidateQueries: vi.fn(),
   handlers: new Map<string, (event: unknown) => void>(),
+  queryOptions: [] as Array<{ queryKey: unknown[]; refetchOnMount?: unknown }>,
 }))
 
 // Stand-ins for the two dialogs, so the assertions can read what the page
@@ -126,10 +131,17 @@ vi.mock('@/hooks/queries/useApiKeysQuery', () => ({
   }),
 }))
 vi.mock('@tanstack/react-query', () => ({
-  useQuery: () => ({
-    data: state.pending || state.boxCountPending ? undefined : state.fleetTotal,
-    isSuccess: !state.pending && !state.boxCountPending,
-  }),
+  useQuery: (options: { queryKey: unknown[] }) => {
+    mocks.queryOptions.push(options)
+    const settled = !state.pending && !state.boxCountPending
+    return {
+      data: settled ? state.fleetTotal : undefined,
+      isSuccess: settled && !state.boxCountFailed,
+      isError: state.boxCountFailed,
+      isFetching: state.boxCountRefreshing,
+      isFetchedAfterMount: settled && !state.boxCountRefreshing,
+    }
+  },
   useQueryClient: () => ({
     setQueryData: mocks.setQueryData,
     setQueriesData: vi.fn(),
@@ -187,10 +199,14 @@ describe('Boxes page, empty account', () => {
     state.requestError = undefined
     state.pending = false
     state.boxCountPending = false
+    state.boxCountRefreshing = false
+    state.boxCountFailed = false
+    mocks.queryOptions.length = 0
     state.placeholder = false
     state.socketEnabled = false
     state.filteredTotal = undefined
-    state.fleetTotal = 0
+    // Most cases need a non-empty organization; the Quickstart redirect has its own case.
+    state.fleetTotal = 1
     mocks.handlers.clear()
     mocks.setQueryData.mockReset()
     // Most cases are about the empty state itself, so start from a browser that
@@ -306,28 +322,39 @@ describe('Boxes page, empty account', () => {
     expect(document.querySelector('.resource-filter')?.textContent).toBe('3')
   })
 
-  it('keeps the page and leads with the table empty state', () => {
+  it('sends an organization with no Boxes, running or stopped, to Quickstart', () => {
+    state.fleetTotal = 0
     render()
 
-    // The page is still a Boxes page: its own heading and its create dialog
-    // survive an empty account, rather than being replaced by a panel.
-    expect(document.body.textContent).toContain('No Boxes yet.')
-    expect(document.querySelector('h1')?.textContent).toBe('Boxes')
-    // The create affordance still belongs to the page, not to the empty state.
-    expect(document.querySelector('[data-testid="create-box-dialog"]')).not.toBeNull()
-    expect(onboardingIsOpen()).toBeUndefined()
-    expect(navigate).not.toHaveBeenCalled()
+    expect(navigate).toHaveBeenCalledWith('/dashboard/quickstart', { replace: true })
+    expect(document.querySelector('h1')).toBeNull()
+    expect(document.body.textContent).not.toContain('No Boxes yet')
   })
 
-  it('navigates from the unchanged empty state to the dedicated Quickstart', () => {
+  it('keeps the Boxes page while a cached zero count refreshes, so a first Box is not bounced', () => {
+    state.fleetTotal = 0
+    state.boxCountRefreshing = true
     render()
 
-    const openQuickstart = required(buttonWith('Open Quickstart'), 'Open Quickstart button')
+    expect(navigate).not.toHaveBeenCalledWith('/dashboard/quickstart', { replace: true })
+    const total = mocks.queryOptions.find((options) => options.queryKey[2] === 'all')
+    expect(total?.refetchOnMount).toBe('always')
+  })
 
-    act(() => openQuickstart.click())
+  it('keeps the Boxes page when the recount fails and only a cached zero remains', () => {
+    state.fleetTotal = 0
+    state.boxCountFailed = true
+    render()
 
-    expect(onboardingIsOpen()).toBeUndefined()
-    expect(navigate.mock.calls.at(-1)?.[0]).toBe('/dashboard/quickstart')
+    expect(navigate).not.toHaveBeenCalledWith('/dashboard/quickstart', { replace: true })
+  })
+
+  it('keeps the Boxes page while the organization count is still loading', () => {
+    state.boxCountPending = true
+    render()
+
+    expect(navigate).not.toHaveBeenCalledWith('/dashboard/quickstart', { replace: true })
+    expect(document.querySelector('h1')?.textContent).toBe('Boxes')
   })
 
   it('navigates to a box when its row is clicked, and arms delete from the row menu', () => {

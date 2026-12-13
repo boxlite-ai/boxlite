@@ -964,20 +964,14 @@ Run `make test:apps:dashboard` for page/client tests and
 
 ## Sidebar billing summary
 
-The desktop sidebar shows one funding summary above Quickstart: remaining plan
-allowance while funded, otherwise the wallet balance. Subscription-only accounts
-do not see an empty wallet row. When allowance is exhausted and the wallet has
-funds, a short note explains the switch. Exhausted or canceled plans fall back
-to Wallet even when its balance is zero. Overdrawn wallets take priority.
-Unsubscribed accounts show the actual wallet balance, including a new account
-with no funds. The summary does not infer separate promotional credit totals,
-remaining grant amounts, or a registration reward. Finite allowance usage uses the shared
-ASCII segmented bar without decorative brackets; wallet-only accounts have
-no progress bar because the balance has no fixed allowance denominator. It shares the existing owner-only billing queries and
-opens the existing Billing page. Compact navigation uses a billing icon with a
-balance tooltip. Missing billing configuration and non-owner membership hide the
-summary; loading and failed requests do not display a fabricated zero balance.
-Wallet warnings reuse the Billing page's existing allowance and auto-reload rules.
+The desktop sidebar shows one funding summary at the foot of the rail.
+
+- Amount: remaining plan allowance while funded, otherwise the wallet balance. Subscription-only accounts do not see an empty wallet row.
+- Fallbacks: when allowance is exhausted and the wallet has funds, a short note explains the switch. Exhausted or canceled plans fall back to Wallet even when its balance is zero. Overdrawn wallets take priority.
+- Unsubscribed accounts: they show the actual wallet balance, including a new account with no funds. The summary does not infer separate promotional credit totals, remaining grant amounts, or a registration reward.
+- Progress: finite allowance usage uses the shared ASCII segmented bar without decorative brackets. Wallet-only accounts have no progress bar, because the balance has no fixed allowance denominator.
+- Navigation: the summary shares the existing owner-only billing queries and opens the existing Billing page. Compact navigation uses a billing icon with a balance tooltip.
+- Hidden states: missing billing configuration and non-owner membership hide the summary. Loading and failed requests do not display a fabricated zero balance. Wallet warnings reuse the Billing page's existing allowance and auto-reload rules.
 
 The summary reads `GET /organization/:id/wallet` (`ongoingBalanceCents`,
 `automaticTopUp`) and `GET /organization/:id/plan` (`planName`, `status`,
@@ -1072,6 +1066,10 @@ full-width selection; primary icons remain 18px. Navigation data accepts
 second-level children without adding speculative destinations. Entering a child route reveals its group; the active
 route remains highlighted when the whole sidebar collapses.
 
+Quickstart has no entry in the sidebar or the mobile menu. The Boxes page forwards an
+organization with no Boxes, running or stopped, to Quickstart, and the sidebar keeps
+Boxes current there.
+
 The desktop sidebar spans the viewport height (minus any announcement). Its logo
 shows the full wordmark when expanded and the icon when compact. The right column
 contains a 64px header and route content; API Keys is separated from the account
@@ -1092,7 +1090,7 @@ accessible name and keyboard behavior.
 
 Links retain accessible names in compact mode and show right-side tooltips on
 hover/focus. The middle navigation scrolls on short screens; the footer pins the
-Quickstart as the last action. Collapse sits beside the logo in pinned expansion; Pin occupies that position in
+funding summary. Collapse sits beside the logo in pinned expansion; Pin occupies that position in
 hover preview. Both are hidden in the compact rail without a preview.
 Clicking the compact logo expands navigation without changing the route.
 Keyboard focus moves to the replacement toggle. Selected navigation uses a quiet neutral surface with icon feedback,

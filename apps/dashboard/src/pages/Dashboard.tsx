@@ -13,7 +13,6 @@ import { RoutePath } from '@/enums/RoutePath'
 import { Skeleton } from '@/components/ui/skeleton'
 
 import { AnnouncementBanner } from '@/components/AnnouncementBanner'
-import { OnboardingDialogHost } from '@/components/OnboardingDialogHost'
 import { Sidebar } from '@/components/Sidebar'
 import { Toaster } from '@/components/ui/sonner'
 import { VerifyEmailDialog } from '@/components/VerifyEmailDialog'
@@ -118,7 +117,6 @@ const Dashboard: React.FC = () => {
             </Sidebar>
           )}
         </>
-        {!isWelcome && <OnboardingDialogHost />}
         <Toaster />
         <VerifyEmailDialog open={showVerifyEmailDialog} onOpenChange={setShowVerifyEmailDialog} />
       </div>
