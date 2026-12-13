@@ -25,7 +25,6 @@ import { RoutePath } from '@/enums/RoutePath'
 import { OrganizationSwitcher } from './OrganizationExperience'
 import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
 import { accountSwitchPath } from '@/lib/auth-session'
-import { ONBOARDING_OPEN_EVENT } from '@/lib/onboarding-progress'
 import { cn } from '@/lib/utils'
 import {
   BookOpen,
@@ -53,9 +52,9 @@ import {
   AlertDialogCancel,
   AlertDialogAction,
 } from '@/components/ui/alert-dialog'
-import { Fragment, useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react'
+import { Fragment, useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import { useAuth } from 'react-oidc-context'
-import { Link, useLocation, useNavigate } from 'react-router-dom'
+import { Link, matchPath, useLocation } from 'react-router-dom'
 
 interface SidebarProps {
   isBannerVisible: boolean
@@ -192,9 +191,10 @@ function readExpandedPreference(): boolean {
 export function Sidebar({ isBannerVisible, children }: SidebarProps) {
   const { theme, setTheme } = useTheme()
   const { user } = useAuth()
-  const { pathname, search, hash } = useLocation()
+  const { pathname: locationPathname, search, hash } = useLocation()
+  // Quickstart is where Boxes sends an organization with no Boxes, so Boxes stays current there.
+  const pathname = matchPath(RoutePath.QUICKSTART, locationPathname) ? RoutePath.BOXES : locationPathname
   const [switchAccountOpen, setSwitchAccountOpen] = useState(false)
-  const navigate = useNavigate()
   const [expanded, setExpanded] = useState(readExpandedPreference)
   const [peeking, setPeeking] = useState(false)
   const [activeNavigationPopover, setActiveNavigationPopover] = useState<string | null>(null)
@@ -231,8 +231,23 @@ export function Sidebar({ isBannerVisible, children }: SidebarProps) {
     const triggerIndex = controls.findIndex(
       (element) => element.getAttribute('aria-controls') === event.currentTarget.id,
     )
-    const target = controls[triggerIndex + (event.shiftKey ? -1 : 1)]
-    if (triggerIndex < 0 || !target) return
+    if (triggerIndex < 0) return
+    const popup = event.currentTarget
+    const trigger = controls[triggerIndex]
+    // When the trigger is the rail's last control, Tab continues with the page after the rail.
+    const target =
+      controls[triggerIndex + (event.shiftKey ? -1 : 1)] ??
+      (event.shiftKey
+        ? undefined
+        : Array.from(document.querySelectorAll<HTMLElement>('a[href], button:not([disabled])')).find(
+            (element) =>
+              element.tabIndex >= 0 &&
+              !element.closest('[hidden]') &&
+              !popup.contains(element) &&
+              !panelRef.current?.contains(element) &&
+              Boolean(trigger.compareDocumentPosition(element) & Node.DOCUMENT_POSITION_FOLLOWING),
+          ))
+    if (!target) return
     event.preventDefault()
     event.stopPropagation()
     target.focus()
@@ -310,15 +325,6 @@ export function Sidebar({ isBannerVisible, children }: SidebarProps) {
       setManagementOpen(true)
   }, [pathname])
   const { selectedOrganization } = useSelectedOrganization()
-
-  const openOnboardingGuide = useCallback(() => {
-    const event = new Event(ONBOARDING_OPEN_EVENT, { cancelable: true })
-    window.dispatchEvent(event)
-
-    if (!event.defaultPrevented) {
-      navigate(`${RoutePath.BOXES}?onboarding=1`)
-    }
-  }, [navigate])
 
   const accountName = user?.profile.name?.trim() || user?.profile.email?.trim() || ''
   const userName = accountName || 'Profile'
@@ -453,7 +459,9 @@ export function Sidebar({ isBannerVisible, children }: SidebarProps) {
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>Stay here</AlertDialogCancel>
-            <AlertDialogAction onClick={() => window.location.assign(accountSwitchPath(pathname + search + hash))}>
+            <AlertDialogAction
+              onClick={() => window.location.assign(accountSwitchPath(locationPathname + search + hash))}
+            >
               Switch account
             </AlertDialogAction>
           </AlertDialogFooter>
@@ -756,25 +764,6 @@ export function Sidebar({ isBannerVisible, children }: SidebarProps) {
           </nav>
           <div className="flex w-full shrink-0 flex-col items-center gap-2 px-2 pt-2">
             <SidebarBalance expanded={showLabels} />
-            <Tooltip {...navigationTooltipProps('Quickstart')}>
-              <TooltipTrigger asChild>
-                <button
-                  type="button"
-                  onClick={openOnboardingGuide}
-                  aria-label="Open onboarding guide"
-                  aria-current={isActive(RoutePath.QUICKSTART) ? 'page' : undefined}
-                  className={railItemClass(isActive(RoutePath.QUICKSTART))}
-                >
-                  <NavigationIcon name="quickstart" selected={isActive(RoutePath.QUICKSTART)} />
-                  {showLabels && <span>Quickstart</span>}
-                </button>
-              </TooltipTrigger>
-              {!showLabels && (
-                <TooltipContent side="right" sideOffset={12}>
-                  Quickstart
-                </TooltipContent>
-              )}
-            </Tooltip>
           </div>
         </div>
       </aside>
@@ -898,11 +887,6 @@ export function Sidebar({ isBannerVisible, children }: SidebarProps) {
                 </Link>
               </DropdownMenuItem>
               {managementEntries}
-              <DropdownMenuSeparator />
-              <DropdownMenuItem className="cursor-pointer" onClick={openOnboardingGuide}>
-                <BookOpen className="size-4" />
-                Quickstart
-              </DropdownMenuItem>
             </DropdownMenuContent>
           </DropdownMenu>
         </header>

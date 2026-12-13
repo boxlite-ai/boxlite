@@ -55,7 +55,12 @@ import { BoxEvents } from '../constants/box-events.constants'
     repository = new BoxRepository(
       db,
       { emit: jest.fn() } as any,
-      { invalidate: jest.fn(), invalidateAndWait: jest.fn().mockResolvedValue(undefined), invalidateOrgId: jest.fn(), invalidateAuthToken: jest.fn() } as any,
+      {
+        invalidate: jest.fn(),
+        invalidateAndWait: jest.fn().mockResolvedValue(undefined),
+        invalidateOrgId: jest.fn(),
+        invalidateAuthToken: jest.fn(),
+      } as any,
     )
     const qr = db.createQueryRunner()
     try {
@@ -158,7 +163,12 @@ import { BoxEvents } from '../constants/box-events.constants'
   })
 
   it('duplicate rejected job should leave exactly one credential', async () => {
-    const jobs = new JobService(db.getRepository(Job), { find: async () => [] } as any, { lpush: jest.fn() } as any, {} as any)
+    const jobs = new JobService(
+      db.getRepository(Job),
+      { find: async () => [] } as any,
+      { lpush: jest.fn() } as any,
+      {} as any,
+    )
     const adapter = new RunnerAdapterV2(repository, db.getRepository(Job), jobs)
     Object.assign(adapter, { config: { get: () => true }, credentials })
     await adapter.init({ id: binding.runnerId } as any)

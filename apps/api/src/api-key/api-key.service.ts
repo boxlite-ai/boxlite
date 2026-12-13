@@ -304,7 +304,9 @@ export class ApiKeyService {
         continue
       }
       void write.catch(() => undefined)
-      this.logger.warn(`Tombstone write stalled past 2s (keyHash ${keyHash}); proceeding with the deletes and leaving the marker unresolved`)
+      this.logger.warn(
+        `Tombstone write stalled past 2s (keyHash ${keyHash}); proceeding with the deletes and leaving the marker unresolved`,
+      )
       break
     }
     for (let attempt = 0; attempt < 3; attempt++) {

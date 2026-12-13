@@ -1,5 +1,7 @@
 # Trial discovery in Welcome
 
+**Status:** Superseded by [#3501](https://github.com/boxlite-ai/boxlite/issues/3501), which removed the Welcome page and this prototype.
+
 Design: https://github.com/boxlite-ai/boxlite/issues/2931
 
 ## TL;DR

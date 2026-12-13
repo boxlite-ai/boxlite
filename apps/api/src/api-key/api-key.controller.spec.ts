@@ -20,7 +20,7 @@ import { OrganizationUserService } from '../organization/services/organization-u
 import { SystemRole } from '../user/enums/system-role.enum'
 import { ApiKeyController } from './api-key.controller'
 import { ApiKeyService } from './api-key.service'
-import { ApiKeysApi } from '../../../libs/api-client/src/api/api-keys-api'
+import { ApiKeysApi } from '@boxlite-ai/api-client'
 
 describe('API key authorization', () => {
   let app: INestApplication

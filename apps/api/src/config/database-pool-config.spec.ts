@@ -86,7 +86,9 @@ describe('database pool sizing', () => {
   })
 
   it('honors a zero floor and a zero idle timeout while the warmup is disabled', () => {
-    expect(pool({ DB_POOL_MIN: '0', DB_POOL_IDLE_TIMEOUT_MS: '0', DB_POOL_AGGRESSIVE_WARMUP_ENABLED: 'false' })).toMatchObject({
+    expect(
+      pool({ DB_POOL_MIN: '0', DB_POOL_IDLE_TIMEOUT_MS: '0', DB_POOL_AGGRESSIVE_WARMUP_ENABLED: 'false' }),
+    ).toMatchObject({
       max: 10,
       min: 0,
       idleTimeoutMillis: 0,
@@ -101,12 +103,9 @@ describe('database pool sizing', () => {
     })
   })
 
-  it.each(['', 'TRUE', '1', 'yes'])(
-    'reads the aggressive warmup switch strictly: %s enables it',
-    (value) => {
-      expect(pool({ DB_POOL_AGGRESSIVE_WARMUP_ENABLED: value }).warmup.enabled).toBe(true)
-    },
-  )
+  it.each(['', 'TRUE', '1', 'yes'])('reads the aggressive warmup switch strictly: %s enables it', (value) => {
+    expect(pool({ DB_POOL_AGGRESSIVE_WARMUP_ENABLED: value }).warmup.enabled).toBe(true)
+  })
 
   it('reads the aggressive warmup switch strictly: false disables it', () => {
     expect(pool({ DB_POOL_AGGRESSIVE_WARMUP_ENABLED: 'false' }).warmup.enabled).toBe(false)

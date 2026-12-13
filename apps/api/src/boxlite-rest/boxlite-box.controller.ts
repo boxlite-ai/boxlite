@@ -304,8 +304,7 @@ export class BoxliteBoxController {
                 const settledError = settled.error as Error | undefined
                 // Both the abort and the admitted guard's 409 are artifacts of
                 // the admission race itself, whichever outcome landed first.
-                const settledArtifact =
-                  settledError?.name === 'AbortError' || settled.error instanceof BoxConflictError
+                const settledArtifact = settledError?.name === 'AbortError' || settled.error instanceof BoxConflictError
                 if (!settledArtifact) {
                   throw settled.error
                 }
@@ -385,12 +384,10 @@ export class BoxliteBoxController {
       // fallback instead. Both losing branches resolve their own rejection,
       // so a failure landing after the deadline won cannot surface unhandled.
       const read = await Promise.race([
-        this.boxService
-          .findOneByIdOrName(boxId, organizationId, undefined, undefined, false)
-          .then(
-            (box) => ({ box, error: undefined as unknown }),
-            (error) => ({ box: undefined, error }),
-          ),
+        this.boxService.findOneByIdOrName(boxId, organizationId, undefined, undefined, false).then(
+          (box) => ({ box, error: undefined as unknown }),
+          (error) => ({ box: undefined, error }),
+        ),
         new Promise<{ box: undefined; error: unknown }>((resolve) => {
           deadline = setTimeout(
             () => resolve({ box: undefined, error: new Error('persisted startup failure read exceeded its deadline') }),

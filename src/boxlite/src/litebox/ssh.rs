@@ -154,8 +154,10 @@ pub struct SshStatus {
 /// communication and scheduling, from interface acquisition through the RPC;
 /// VM and container startup do not. Guest `DeadlineExceeded` remains
 /// [`BoxliteError::Rpc`] with the original status context. Runtime shutdown
-/// rejects new operations and cancels interface acquisition and RPCs; in-progress
-/// VM initialization finishes before cancellation is returned. Operations are
+/// rejects new operations and cancels interface acquisition, container startup,
+/// and RPCs; for detached boxes, in-progress VM initialization finishes before
+/// cancellation is returned, while non-detached auto-started boots are
+/// cancelled and rolled back. Operations are
 /// not retried, and timeout or cancellation does not undo a configuration the
 /// guest already applied. REST-backed handles support all four operations
 /// with one HTTP request each. The SSH guide (`docs/guides/ssh.md`) owns the

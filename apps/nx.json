@@ -235,7 +235,7 @@
       "outputs": ["{projectRoot}/dist/**"]
     },
     "format": {
-      "cache": true,
+      "cache": false,
       "inputs": ["default"],
       "outputs": []
     },

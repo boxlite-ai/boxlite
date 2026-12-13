@@ -18,7 +18,7 @@ vi.mock('@/hooks/queries/billingQueries', () => ({ useOwnerWalletQuery: () => ({
 vi.mock('@/hooks/useSuspensionBanner', () => ({ useSuspensionBanner: () => {} }))
 vi.mock('@/components/VerifyEmailDialog', () => ({ VerifyEmailDialog: () => null }))
 vi.mock('@/components/ui/sonner', () => ({ Toaster: () => null }))
-vi.mock('@/components/OnboardingDialogHost', () => ({ OnboardingDialogHost: () => null }))
+vi.mock('@/components/first-run/WelcomeDialog', () => ({ WelcomeDialog: () => null }))
 vi.mock('@/components/Sidebar', async () => {
   const { useState } = await import('react')
   return {
@@ -57,7 +57,6 @@ async function mount(path: string, extra?: ReactNode) {
         element: <Dashboard />,
         children: [
           { path: 'boxes', element: <h1>Boxes content</h1> },
-          { path: 'welcome', element: <h1>Welcome content</h1> },
           { path: 'pending', element: extra },
         ],
       },
@@ -93,12 +92,6 @@ describe('dashboard shell layout', () => {
     })
     expect(document.querySelector('nav')).toBe(shell)
     expect(document.body.textContent).toContain('Loaded content')
-  })
-  it('renders the Welcome outlet without feature navigation', async () => {
-    await mount('/dashboard/welcome')
-    expect(document.querySelector('nav')).toBeNull()
-    expect(document.body.textContent).toContain('Welcome content')
-    expect(document.body.textContent).toContain('GET STARTED WITH BOXLITE')
   })
   it('dismisses an announcement while retaining shell and route content', async () => {
     state.announcements = { release: { text: 'New release' } }

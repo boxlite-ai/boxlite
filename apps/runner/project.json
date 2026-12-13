@@ -21,7 +21,10 @@
       ],
       "configurations": {
         "development": {
-          "flags": ["-tags=boxlite_dev,boxlite_runner", "-ldflags \"-X 'github.com/boxlite-ai/runner/internal.Version=$VERSION'\""]
+          "flags": [
+            "-tags=boxlite_dev,boxlite_runner",
+            "-ldflags \"-X 'github.com/boxlite-ai/runner/internal.Version=$VERSION'\""
+          ]
         }
       }
     },

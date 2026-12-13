@@ -39,6 +39,7 @@ class VmmBootCoverageTest(unittest.TestCase):
                 "VMM_HOTPLUG_INIT :=\n"
                 "VMM_NET_SNAPSHOT_INIT :=\n"
                 "VMM_GVPROXY_E2E :=\n"
+                "VMM_VSOCK_SNAPSHOT_INIT :=\n"
                 f"include {COVERAGE_MAKEFILE}\n"
                 ".PHONY: _ensure-kvm _ensure-vmm-kernel vmm\\:guest-mount-init\n"
                 "_ensure-kvm _ensure-vmm-kernel:\n\t@true\n"
