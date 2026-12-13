@@ -12,12 +12,14 @@ import { Spinner } from '@/components/ui/spinner'
 import { RoutePath } from '@/enums/RoutePath'
 import { useDowngradePlanMutation } from '@/hooks/mutations/useDowngradePlanMutation'
 import { useUpgradePlanMutation } from '@/hooks/mutations/useUpgradePlanMutation'
-import { useOwnerPlanQuery, useOwnerWalletQuery } from '@/hooks/queries/billingQueries'
+import { useOwnerPlanQuery, useOwnerTrialEligibilityQuery, useOwnerWalletQuery } from '@/hooks/queries/billingQueries'
 import { usePlansQuery } from '@/hooks/queries/usePlansQuery'
 import { useConfig } from '@/hooks/useConfig'
 import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
 import { handleApiError } from '@/lib/error-handling'
 import { clearPendingPlanUpgrade, rememberPlanUpgrade } from '@/lib/pending-plan-upgrade'
+import { trialDuration } from '@/lib/trial-offer'
+import { formatAmount } from '@/lib/utils'
 import { OrganizationUserRoleEnum } from '@boxlite-ai/api-client'
 import { format } from 'date-fns'
 import { useEffect, useState } from 'react'
@@ -174,7 +176,14 @@ function BillingPlanChange() {
               <ComparisonRow key={comparison.label} comparison={comparison} />
             ))}
           </Panel>
-          <PanelNote>{summary.effect}</PanelNote>
+          {summary.direction === 'subscribe' && summary.target?.priceMonthlyCents ? (
+            <SubscriptionTerms
+              plan={{ name: summary.target.name, priceMonthlyCents: summary.target.priceMonthlyCents }}
+              effect={summary.effect}
+            />
+          ) : (
+            <PanelNote>{summary.effect}</PanelNote>
+          )}
           {summary.action === 'upgrade' && walletQuery.data?.creditCardConnected === false && (
             <PanelNote>
               After you verify your card, we’ll continue your subscription to {summary.target?.name ?? planId}{' '}
@@ -216,6 +225,30 @@ function BillingPlanChange() {
         )}
       </div>
     </PlanChangeShell>
+  )
+}
+
+/** States the trial and first charge when the owner is eligible; otherwise the plain effect. */
+function SubscriptionTerms({
+  plan,
+  effect,
+}: {
+  plan: { name: string; priceMonthlyCents: number }
+  effect: React.ReactNode
+}) {
+  const eligibility = useOwnerTrialEligibilityQuery()
+  const duration =
+    eligibility.isSuccess && !eligibility.isFetching
+      ? trialDuration(eligibility.data.find((offer) => offer.name === plan.name))
+      : undefined
+  if (!duration) return <PanelNote>{effect}</PanelNote>
+  const amount = formatAmount(plan.priceMonthlyCents)
+  return (
+    <PanelNote>
+      If you qualify at activation, you pay $0 in subscription fees for {duration.toLowerCase()}. You’ll pay {amount}{' '}
+      when the trial ends, or {amount} at activation if a trial does not apply. The subscription renews monthly at{' '}
+      {amount}. Cancel in Billing before the trial ends to avoid the first subscription fee.
+    </PanelNote>
   )
 }
 

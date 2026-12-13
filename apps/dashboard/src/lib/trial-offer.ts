@@ -1,5 +1,5 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
-import type { PlanTrialEligibility } from '@/billing-api'
+import type { Plan, PlanTrialEligibility } from '@/billing-api'
 
 export function trialDuration(offer: PlanTrialEligibility | undefined): string | undefined {
   if (offer?.eligible !== true || !Number.isSafeInteger(offer.durationSeconds) || offer.durationSeconds <= 0) return
@@ -20,4 +20,24 @@ export function trialDuration(offer: PlanTrialEligibility | undefined): string |
     remaining %= size
   }
   return parts.join(' ')
+}
+
+/** Paid self-serve plans with a trial this owner is eligible for, cheapest first, with each duration. */
+export function findTrialPlans(
+  catalog: readonly Plan[] | undefined,
+  offers: readonly PlanTrialEligibility[] | undefined,
+): { plan: Plan & { priceMonthlyCents: number }; duration: string }[] {
+  const paid = (catalog ?? []).filter(
+    (plan): plan is Plan & { priceMonthlyCents: number } =>
+      plan.selfServe &&
+      plan.priceMonthlyCents !== null &&
+      Number.isSafeInteger(plan.priceMonthlyCents) &&
+      plan.priceMonthlyCents > 0,
+  )
+  return [...paid]
+    .sort((a, b) => a.priceMonthlyCents - b.priceMonthlyCents)
+    .flatMap((plan) => {
+      const duration = trialDuration(offers?.find((offer) => offer.name === plan.name))
+      return duration ? [{ plan, duration }] : []
+    })
 }
