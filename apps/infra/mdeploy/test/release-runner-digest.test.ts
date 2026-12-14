@@ -136,7 +136,8 @@ test('fresh host verifies GHCR bytes without a Release attachment; a replaced di
 test('version-only manual installation reads the same pins from the published receipt', () => {
   const manual = resolveRunnerBinary({ configRoot: process.cwd(), environment: { VERSION: '1.2.3' } })
   const receipt = { tag: 'v1.2.3', sha, runner: { manifest: digest('a'), archive: digest('b') } }
-  const script = registrySetup(manual.release!)
+  assert.ok(manual.release)
+  const script = registrySetup(manual.release)
   const read = (data: object) =>
     spawnSync(
       'bash',
@@ -256,6 +257,7 @@ function healthyRunner(t: TestContext, source: 'release' | 'build', bytes = 'ver
     layers: [{ digest: layer, mediaType: 'application/gzip' }] })
   writeFileSync(join(dir, 'manifest'), manifest)
   const release = target(hash(manifest), layer)
+  assert.ok(release.binary.release)
   const staged = resolveRunnerBinary({ configRoot: process.cwd(),
     environment: { VERSION: '1.2.3', RUNNER_ARTIFACT_SOURCE: 'build', RUNNER_ARTIFACT_REF: sha },
     staging: { cloud: 'gcp', bucket: 'runner-stage-artifacts' } })
@@ -263,7 +265,7 @@ function healthyRunner(t: TestContext, source: 'release' | 'build', bytes = 'ver
   writeFileSync(join(dir, 'checksum'), layer.slice(7) + '  ' + staged.tarballName + '\n')
   const current = { ...release, identity: artifact.identity, binary: artifact, requireServingVersion: true }
   const next = { ...current, identity: '1.2.4', binary: { ...release.binary, identity: '1.2.4',
-    release: { ...release.binary.release!, tag: 'v1.2.4' } } }
+    release: { ...release.binary.release, tag: 'v1.2.4' } } }
   const run = (script: string, healthy = true) => {
     const host = script
       .replaceAll('/usr/local/bin/boxlite-runner', binary)
@@ -304,7 +306,7 @@ export -f systemctl curl sleep gcloud`
     return spawnSync('bash', ['-c', mocks + '\n' + host], { encoding: 'utf8',
       env: { ...process.env, DIR: dir, HEALTHY: String(healthy), MUTATIONS: join(dir, 'mutations') } })
   }
-  const receipt = run('set -eu\n' + registrySetup(release.binary.release!) + '\n' + recordRunnerDigest)
+  const receipt = run('set -eu\n' + registrySetup(release.binary.release) + '\n' + recordRunnerDigest)
   assert.equal(receipt.status, 0, receipt.stderr)
   rmSync(binary + '.installed-version')
   const bootOn = (installedBinary: string, mock = '') => {
@@ -348,7 +350,8 @@ for (const unbound of [true, false]) test('reject mixed release and executable r
   const expected = readFileSync(binary)
   // Both paths point to the running build. Only the release digest is from the selected archive.
   if (unbound) {
-    const pins = current.binary.release!.pins!
+    const pins = current.binary.release?.pins
+    assert.ok(pins)
     writeFileSync(binary + '.oci-digest', pins.manifest + ' ' + pins.archive + '\n')
   }
   writeFileSync(binary, 'other build of 1.2.3')

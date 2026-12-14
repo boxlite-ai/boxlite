@@ -12,7 +12,7 @@ export function publishedPolicyKernel(assignment: string, exec?: { validate?: { 
   if (typeof validate !== 'string' || typeof enforce !== 'string') throw invalid()
 
   const sha256 = /^KERNEL_PATH='\/opt\/boxlite\/kernels\/([0-9a-f]{64})\/kernel\.bin'$/m.exec(validate)?.[1]
-  const url = /^      '(https:\/\/[A-Za-z0-9.-]+(?::[0-9]+)?\/[A-Za-z0-9/_.-]+)' -o "\$partial" &&$/m.exec(validate)?.[1]
+  const url = /^ {6}'(https:\/\/[A-Za-z0-9.-]+(?::[0-9]+)?\/[A-Za-z0-9/_.-]+)' -o "\$partial" &&$/m.exec(validate)?.[1]
   const port = Number(/^KERNEL_HEALTH='http:\/\/127\.0\.0\.1:([1-9][0-9]{0,4})\/'$/m.exec(validate)?.[1])
   if (!sha256 || !url || !Number.isInteger(port) || port > 65_535) throw invalid()
 

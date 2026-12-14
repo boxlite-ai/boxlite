@@ -348,18 +348,19 @@ export const pulumiDeploy = async ({
         { phase: 'boot', targets: intent === 'diff' ? [...new Set([...policyTargets, ...bootTargets])] : bootTargets },
       ]
     }
-    const policies = manual.batches.map(batch => assignment(runner.policies, batch).urn)
+    const batches = manual.batches.map(batch => ({ batch, urn: assignment(runner.policies, batch).urn }))
     const grant = runner.grant + '*'
-    if (!policies.length || JSON.stringify([...policies, grant]) !== JSON.stringify(policyTargets)) {
+    const targets = [...batches.map(({ urn }) => urn), grant]
+    if (!batches.length || JSON.stringify(targets) !== JSON.stringify(policyTargets)) {
       throw new PulumiDeployError('Live Runner batches differ from the stage checkpoint; reconcile the fleet through mdeploy')
     }
     return [
-      ...manual.batches.map((batch, i): Step => ({
-        phase: 'policy', batch, targets: [policies[i]!, grant, ...(i === 0 ? legacy : [])],
+      ...batches.map(({ batch, urn }, i): Step => ({
+        phase: 'policy', batch, targets: [urn, grant, ...(i === 0 ? legacy : [])],
       })),
       { phase: 'boot', targets: bootTargets },
-      ...manual.batches.flatMap((batch, i): Step[] => batch.rolloutPolicies
-        ? [{ phase: 'confirm', batch, targets: [policies[i]!] }] : []),
+      ...batches.flatMap(({ batch, urn }): Step[] => batch.rolloutPolicies
+        ? [{ phase: 'confirm', batch, targets: [urn] }] : []),
     ]
   }
 

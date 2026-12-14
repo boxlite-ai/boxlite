@@ -263,7 +263,7 @@ On the dev/prod release path, API-only runs require a published release and can 
 For a commit, API-only runs verify and, when necessary, build the single API image shared by the API and CloudAppWorker.
 GCP dev Runner builds require the verified OpenCode archive. The rollout waits for the runner-opencode policy alongside the Runner binary and other required policies.
 
-For an intentional rollback, run `npm run runner:update -- --stage <stage> --version 1.2.1 --allow-downgrade` from `apps/infra`. On GCP the operator needs the stage configuration, Pulumi passphrase and write access to its existing stack.
+For an intentional rollback, run `npm run runner:update -- --stage <stage> --version 1.2.1 --allow-downgrade` from `apps/infra`. Append `--confirm` for a protected stage. On GCP the operator needs the stage configuration, Pulumi passphrase and write access to its existing stack.
 
 The command publishes the canary and then each zonal fleet policy. It waits for every targeted host to report compliance with that batch’s revision before advancing. After the final batch, it updates only the artifact installer in each VM’s checkpoint startup script.
 

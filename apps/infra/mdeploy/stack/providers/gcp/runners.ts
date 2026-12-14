@@ -351,7 +351,7 @@ udevadm trigger --name-match=kvm || true`,
 
     const artifactGrant = grantUrn($app.name, $app.stage)
     const recorded = startup.resources.filter(r => !r.delete)
-    const installedVMs = new Map(runnerInstances($app.name, $app.stage, recorded).map(r => [r.urn.split('::').at(-1)!, r]))
+    const installedVMs = new Map(runnerInstances($app.name, $app.stage, recorded).map(r => [r.urn.split('::').at(-1), r]))
     const preservePolicyGrant = startup.phase === 'api' || startup.phase === 'adopt'
     const preserveBootGrant = preservePolicyGrant || startup.phase === 'policy' || startup.phase === 'full-policy'
     const build = request.binary.transport === 'gcs'
@@ -798,7 +798,9 @@ udevadm trigger --name-match=kvm || true`,
       : null
     let previousBatch: any
     for (const batch of runnerPolicyBatches({ app: $app.name, stage: $app.stage }, assignments, host => host.zone)) {
-      const { enrolledResources, unitEnvResources } = resourcesByZone.get(batch.zone)!
+      const zoneResources = resourcesByZone.get(batch.zone)
+      if (!zoneResources) throw new Error(`Missing Runner policy resources for zone ${batch.zone}`)
+      const { enrolledResources, unitEnvResources } = zoneResources
       const policyUrn = `urn:pulumi:${$app.stage}::${$app.name}::gcp:osconfig/osPolicyAssignment:OsPolicyAssignment::${batch.resourceName}`
       const manual = startup.manualPolicy
       const selected = manual?.resourceName === batch.resourceName

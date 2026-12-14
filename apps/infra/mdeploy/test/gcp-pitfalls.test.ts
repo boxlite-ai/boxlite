@@ -934,7 +934,10 @@ test('a GCS boot depends on its prefix-scoped artifact grant', (t) => {
   const { resources, provider, requestFor } = mockRunnerStack(t)
   const request = requestFor(1)
   provider({ ...request, binary: { ...request.binary, transport: 'gcs', source: 'build', release: undefined } })
-  assert.ok(resources.get('Runner')!.options.dependsOn.includes(resources.get('RunnerArtifactsRead')!.resource))
+  const vm = resources.get('Runner')
+  const grant = resources.get('RunnerArtifactsRead')
+  assert.ok(vm && grant)
+  assert.ok(vm.options.dependsOn.includes(grant.resource))
 })
 
 test('the upgrade policy selects hosts by the label those hosts actually carry', () => {
@@ -1239,7 +1242,8 @@ test('a runner keeps box state on a disk no deploy shrinks, replaces or detaches
   assert.match(disk, /name: runnerDataDiskNameFor\(/)
   const { provider, resources, requestFor } = mockRunnerStack(t)
   provider(requestFor(1))
-  const vm = resources.get('Runner')!
+  const vm = resources.get('Runner')
+  assert.ok(vm)
   assert.equal(vm.args.attachedDisks[0].source.value, 'RunnerData')
   assert.ok(vm.options.ignoreChanges.includes('attachedDisks'))
 })

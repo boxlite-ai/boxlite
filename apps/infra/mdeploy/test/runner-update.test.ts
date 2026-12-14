@@ -70,12 +70,14 @@ const gcpFleet = (calls: string[][] = []): RunCommand => {
       return ok(JSON.stringify({ zones: ['a', 'b', 'c'].map(z => 'projects/test/zones/asia-southeast1-' + z) }))
     }
     if (args[2] === 'os-policy-assignments' && args[3] === 'list') {
-      const zone = args.find(arg => arg.startsWith('--location='))!.slice(11)
+      const zone = args.find(arg => arg.startsWith('--location='))?.slice('--location='.length)
+      assert.ok(zone, 'missing policy location')
       const name = 'boxlite-app-dev2-runner-binary' + (zone.endsWith('-a') ? '-fleet' : '')
       return ok(JSON.stringify(zone.endsWith('-c') ? [] : [{ name: `projects/p/locations/${zone}/osPolicyAssignments/${name}` }]))
     }
     if (args[2] === 'os-policy-assignments') {
-      const assignment = args[4]!
+      const assignment = args[4]
+      assert.ok(assignment)
       const fleet = assignment.endsWith('-fleet')
       return ok(
         JSON.stringify({
@@ -108,11 +110,12 @@ const gcpFleet = (calls: string[][] = []): RunCommand => {
       )
     }
     if (args[2] === 'os-policy-assignment-reports') {
+      assert.ok(args[4])
       return ok(
         JSON.stringify({
           osPolicyAssignment: `projects/p/locations/z/osPolicyAssignments/${args[4]}@new-revision`,
           osPolicyCompliances: [
-            { osPolicyId: args[4]!.endsWith('-fleet') ? 'runner-binary' : 'runner-enrolled-binary', complianceState: 'COMPLIANT' },
+            { osPolicyId: args[4].endsWith('-fleet') ? 'runner-binary' : 'runner-enrolled-binary', complianceState: 'COMPLIANT' },
             { osPolicyId: 'runner-unit-env', complianceState: 'COMPLIANT' },
             { osPolicyId: 'runner-opencode', complianceState: 'COMPLIANT' },
           ],
@@ -138,12 +141,13 @@ const drive = (argv: string[], run: RunCommand, home: 'aws' | 'gcp' = 'aws') =>
     deployWith: async ({ manual, components, scope }) => {
       assert.equal(components, 'runner')
       assert.equal(scope.stage, 'dev2')
-      for (const batch of manual!.batches) {
+      assert.ok(manual)
+      for (const batch of manual.batches) {
         run('pulumi', ['up', batch.name, batch.zone, JSON.stringify(batch.rolloutPolicies ?? batch.osPolicies)])
         batch.waitForCompliance('new-revision')
       }
-      run('pulumi', ['boot', manual!.binary.identity])
-      for (const batch of manual!.batches.filter(b => b.rolloutPolicies)) {
+      run('pulumi', ['boot', manual.binary.identity])
+      for (const batch of manual.batches.filter(b => b.rolloutPolicies)) {
         run('pulumi', ['confirm', batch.name, batch.zone, JSON.stringify(batch.osPolicies)])
       }
       return 0
@@ -265,6 +269,12 @@ test('an empty fleet is a refusal, not a silent success', async () => {
   await assert.rejects(() => drive(['--stage', 'dev'], empty), /no running runner in boxlite-app\/dev/)
 })
 
+function publishedPolicy(call: string[]) {
+  const [, , name, , payload] = call
+  assert.ok(name && payload, 'missing Pulumi policy name or payload')
+  return { fleet: name.endsWith('-fleet'), osPolicies: JSON.parse(payload) }
+}
+
 test('on GCP the canary is verified before the remaining fleet is updated', async () => {
   const calls: string[][] = []
   assert.equal(await drive(['--stage', 'dev2'], gcpFleet(calls), 'gcp'), 0)
@@ -280,20 +290,22 @@ test('on GCP the canary is verified before the remaining fleet is updated', asyn
   assert.deepEqual(updates.map(call => call[3]),
     ['asia-southeast1-b', 'asia-southeast1-a'])
   const report = calls.findIndex((call) => call[3] === 'os-policy-assignment-reports')
-  assert.ok(report > calls.indexOf(updates[0]!) && report < calls.indexOf(updates[1]!))
+  const [canary, fleet] = updates
+  assert.ok(canary && fleet)
+  assert.ok(report > calls.indexOf(canary) && report < calls.indexOf(fleet))
   for (const update of updates) {
-    const osPolicies = JSON.parse(update[4]!)
+    const { fleet: isFleet, osPolicies } = publishedPolicy(update)
     const resources = osPolicies[0].resourceGroups[0].resources
     assert.deepEqual(
       resources.slice(0, -1),
-      update[2]!.endsWith('-fleet') ? [] : [{ id: 'converge-unit-environment', exec: { enforce: { script: 'preserve me' } } }],
+      isFleet ? [] : [{ id: 'converge-unit-environment', exec: { enforce: { script: 'preserve me' } } }],
     )
     assert.equal(resources.at(-1).id, 'swap-binary')
     assert.match(resources.at(-1).exec.enforce.script, /boxlite-runner/)
-    assert.equal(resources.at(-1).exec.enforce.script.includes('Cannot confirm the running Runner version'), !update[2]!.endsWith('-fleet'))
+    assert.equal(resources.at(-1).exec.enforce.script.includes('Cannot confirm the running Runner version'), !isFleet)
     assert.deepEqual(
       osPolicies.map((item: any) => item.id),
-      [update[2]!.endsWith('-fleet') ? 'runner-binary' : 'runner-enrolled-binary', 'runner-unit-env', 'runner-opencode'],
+      [isFleet ? 'runner-binary' : 'runner-enrolled-binary', 'runner-unit-env', 'runner-opencode'],
     )
   }
 
@@ -309,7 +321,7 @@ test('GCP refuses the legacy fleet-wide canary before writing either batch', asy
   const base = gcpFleet(calls)
   const run: RunCommand = (file, args) => {
     const result = base(file, args)
-    if (args[2] === 'os-policy-assignments' && args[3] === 'describe' && !args[4]!.endsWith('-fleet')) {
+    if (args[2] === 'os-policy-assignments' && args[3] === 'describe' && !args[4].endsWith('-fleet')) {
       const policy = JSON.parse(result.stdout)
       policy.instanceFilter.inclusionLabels.push({ labels: { 'boxlite-runner': 'runner-2' } })
       return ok(JSON.stringify(policy))
@@ -433,8 +445,9 @@ test('manual rollback publishes its selected boot target after policy compliance
   assert.equal(result, 0)
   assert.deepEqual(calls.filter(call => call[0] === 'pulumi').map(call => call[1]), ['up', 'up', 'boot', 'confirm', 'confirm'])
   for (const first of calls.filter(call => call[1] === 'up')) {
-    const final = calls.find(call => call[1] === 'confirm' && call[2] === first[2])!
-    const validator = (call: string[]) => JSON.parse(call[4]!)[0].resourceGroups[0].resources.at(-1).exec.validate.script
+    const final = calls.find(call => call[1] === 'confirm' && call[2] === first[2])
+    assert.ok(final)
+    const validator = (call: string[]) => publishedPolicy(call).osPolicies[0].resourceGroups[0].resources.at(-1).exec.validate.script
     assert.notEqual(validator(first), validator(final))
     assert.ok(validator(first).startsWith(validator(final)))
   }
@@ -452,7 +465,7 @@ for (const scenario of ['deployed pins', 'inconsistent kernel', 'ambiguous kerne
       const result = cloud(file, args)
       if (args[2] !== 'os-policy-assignments' || args[3] !== 'describe') return result
       const live = JSON.parse(result.stdout)
-      const fleet = args[4]!.endsWith('-fleet')
+      const fleet = args[4].endsWith('-fleet')
       const kernel = kernelFor(fleet)
       const scripts = renderPolicyScripts({ binary: installed, identity: installed.identity, port: fleet ? 4002 : 4001, kernel })
       const swap = live.osPolicies[0].resourceGroups[0].resources.at(-1).exec
@@ -477,9 +490,9 @@ for (const scenario of ['deployed pins', 'inconsistent kernel', 'ambiguous kerne
     }
     assert.equal(await deploy(), 0)
     for (const update of calls.filter(call => call[1] === 'up' || call[1] === 'confirm')) {
-      const fleet = update[2]!.endsWith('-fleet')
+      const { fleet, osPolicies } = publishedPolicy(update)
       const expected = kernelDeployment(kernelFor(fleet), fleet ? 4002 : 4001)
-      const swap = JSON.parse(update[4]!)[0].resourceGroups[0].resources.at(-1).exec
+      const swap = osPolicies[0].resourceGroups[0].resources.at(-1).exec
       assert.ok(swap.validate.script.includes(expected.setup), 'validator must retain its deployed kernel')
       assert.ok(swap.enforce.script.includes(expected.enforce), 'enforcer must retain its deployed kernel')
       assert.match(swap.enforce.script, /TARGET="1\.2\.1"/)
@@ -502,7 +515,8 @@ test('manual rollback names a stopped canary with the wrong installed version an
   const run: RunCommand = (file, args) => {
     const result = cloud(file, args)
     if (file === 'pulumi' && args[0] === 'up') {
-      const steps = JSON.parse(args[3]!).flatMap((policy: any) => policy.resourceGroups ?? [])
+      assert.ok(args[3])
+      const steps = JSON.parse(args[3]).flatMap((policy: any) => policy.resourceGroups ?? [])
         .flatMap((group: any) => group.resources)
       const script = steps.find((step: any) => step.id === 'swap-binary').exec.validate.script
         .replaceAll('/run/lock/', dir + '/')
