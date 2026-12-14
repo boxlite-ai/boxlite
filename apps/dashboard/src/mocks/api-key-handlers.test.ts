@@ -23,10 +23,11 @@ describe('API key mock permissions', () => {
     return response.json()
   }
 
-  it('grants all supported permissions when the request omits them', async () => {
+  it('excludes webhook management when the request omits permissions', async () => {
     const created = await create('default-permissions')
     const permissions = Object.values(CreateApiKeyPermissionsEnum).filter(
-      (permission) => permission !== CreateApiKeyPermissionsEnum.UNKNOWN_DEFAULT_OPEN_API,
+      (permission) =>
+        permission !== CreateApiKeyPermissionsEnum.UNKNOWN_DEFAULT_OPEN_API && permission !== 'write:webhooks',
     )
     expect(created.permissions).toEqual(permissions)
   })

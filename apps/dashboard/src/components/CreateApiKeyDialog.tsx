@@ -19,6 +19,7 @@ import {
   API_KEY_PERMISSION_LABELS,
   API_KEY_PERMISSION_HELP,
   IMPLICIT_BOX_READ,
+  STANDARD_API_KEY_PERMISSIONS,
   SUPPORTED_API_KEY_PERMISSIONS,
   apiKeyExpirationDate,
 } from '@/lib/api-key-permissions'
@@ -90,6 +91,10 @@ function ApiKeyForm({
   const availablePermissions: Permission[] = SUPPORTED_API_KEY_PERMISSIONS.filter((permission) =>
     grantedPermissions.includes(permission),
   )
+  const standardPermissions = STANDARD_API_KEY_PERMISSIONS.filter((permission) =>
+    grantedPermissions.includes(permission),
+  )
+  const canGrantWebhooks = availablePermissions.includes(Permission.WRITE_WEBHOOKS)
   const permissionsSignature = [...availablePermissions].sort().join(',')
   const invalid = selected.filter((permission) => !availablePermissions.includes(permission))
   const selectedAvailable = availablePermissions.filter((permission) => selected.includes(permission))
@@ -98,7 +103,12 @@ function ApiKeyForm({
     availablePermissions.length > 0 &&
     selectedAvailable.length === availablePermissions.length &&
     invalid.length === 0
-  const effectivePresetId = presetId === 'all' && !allSelected ? 'custom' : presetId
+  const standardSelected =
+    permissionsStatus === 'ready' &&
+    standardPermissions.length > 0 &&
+    selected.length === standardPermissions.length &&
+    standardPermissions.every((permission) => selected.includes(permission))
+  const effectivePresetId = presetId === 'all' && !standardSelected ? 'custom' : presetId
   const preset = API_KEY_ACCESS_PRESETS.find((item) => item.id === effectivePresetId)
   const matchingPreset =
     permissionsStatus === 'ready' &&
@@ -133,19 +143,16 @@ function ApiKeyForm({
     setSubmitting(false)
     if (!initialized.current && permissionsStatus === 'ready') {
       initialized.current = true
-      setSelected([...availablePermissions])
-    } else if (
-      permissionsStatus === 'ready' &&
-      presetId === 'all' &&
-      (invalid.length > 0 || selected.length !== availablePermissions.length)
-    ) {
+      setSelected(standardPermissions)
+    } else if (permissionsStatus === 'ready' && presetId === 'all' && !standardSelected) {
       // Keep the draft grants stable if a membership refresh changes the available set.
       setPresetId('custom')
     }
-    if (permissionsStatus === 'ready' && invalid.some((permission) => permission.endsWith(':apps'))) {
-      setSelected((previous) =>
-        previous.filter((permission) => !permission.endsWith(':apps') || availablePermissions.includes(permission)),
+    if (permissionsStatus === 'ready') {
+      const removed = invalid.filter(
+        (permission) => permission.endsWith(':apps') || permission === Permission.WRITE_WEBHOOKS,
       )
+      if (removed.length) setSelected((previous) => previous.filter((permission) => !removed.includes(permission)))
     }
     return () => {
       generation.current += 1
@@ -280,9 +287,9 @@ function ApiKeyForm({
               disabled={submitting || permissionsStatus !== 'ready'}
               onValueChange={(value) => {
                 if (value === 'all') {
-                  if (permissionsStatus !== 'ready' || !availablePermissions.length) return
+                  if (permissionsStatus !== 'ready' || !standardPermissions.length) return
                   setPresetId(value)
-                  setSelected([...availablePermissions])
+                  setSelected(standardPermissions)
                   setCustomize(false)
                   return
                 }
@@ -308,8 +315,8 @@ function ApiKeyForm({
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="all" disabled={!availablePermissions.length}>
-                  All available permissions
+                <SelectItem value="all" disabled={!standardPermissions.length}>
+                  {canGrantWebhooks ? 'All standard permissions' : 'All available permissions'}
                 </SelectItem>
                 {API_KEY_ACCESS_PRESETS.map((item) => {
                   const missing = item.permissions.filter((permission) => !availablePermissions.includes(permission))
@@ -329,7 +336,9 @@ function ApiKeyForm({
             </Select>
             <p id={id + '-permission-help'} className="text-body text-muted-foreground">
               {effectivePresetId === 'all'
-                ? 'Selects every permission you can currently grant in this organization.'
+                ? canGrantWebhooks
+                  ? 'Selects every available permission except webhook management. Choose Adjust permissions to include it.'
+                  : 'Selects every permission you can currently grant in this organization.'
                 : (preset?.description ?? 'Choose specific operations for this key.')}
             </p>
             <div className="flex items-center justify-between gap-3">
