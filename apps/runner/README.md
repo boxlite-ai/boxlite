@@ -104,6 +104,17 @@ Cloud enforces the same 128 MiB minimum and its organization quotas.
 Upgrade Runners before Cloud starts sending fractional-GiB quotas; older Runners
 decode this field as an integer and reject them.
 
+## Managed OpenCode
+
+On [provisioned Runners](../infra/docs/runners.md#managed-opencode-on-gcp-dev),
+create reserves `/opt/boxlite/agents/opencode` for a read-only host bind.
+Overlapping user volumes and incomplete installs fail creation. A host without
+the installation directory keeps the SDK's image CLI behavior.
+
+The Agent routes call `PrepareOpenCode` before SDK create and lookup.
+Concurrent callers share one preparation per Box. Later calls check again
+so a restarted Box can recover. The SDK handles authentication and sessions.
+
 ## Nested virtualization capability
 
 Cloud requests nesting when creating a Box. Runner captures its process

@@ -80,6 +80,22 @@ failure through `on_open` with a null handle.
 Unsupported calls do not return an agent or turn. C getters clear output pointers
 on failure.
 
+### OpenCode on a provisioned Runner
+
+On [GCP dev Runners](../../apps/infra/docs/runners.md#managed-opencode-on-gcp-dev),
+the Runner adds a read-only bind for the CLI and service scripts when creating
+ordinary and privileged Boxes. Recreate older Boxes to receive the bind.
+With the hosted Agent routes, the Runner checks the service on create and
+lookup and starts it when needed. A broken script fails the call before the
+SDK attaches. The SDK uses a separate shell to connect.
+
+The default base, Python and Node images get the managed CLI first on PATH.
+For a custom image, provide a writable `HOME` or `XDG_STATE_HOME` and set
+`PATH` in the Box environment so the Runner can prepend the managed directory.
+If omitted, the custom image's own PATH must already resolve the mounted CLI.
+The image needs Linux x64 glibc, AVX2, `sh`, `sed`, `tr`, `rm` and readable `/proc`.
+Provide model configuration, credentials and network access as usual.
+
 ### OpenCode on a local runtime
 
 Rust, Python, Node.js, the CLI, C and Go calls on a local runtime forward agents to OpenCode 2.2 inside the Box
@@ -144,6 +160,11 @@ process that `opencode service start` launches, so OpenCode's recovery applies:
   tunnel reaches it. OpenCode keeps that address and the service password in its
   service configuration (mode 0600) under the Box user's home. Processes in the Box
   running as the same user, including the agent's own tools, can read the password.
+- **Home directory.** If `HOME` is empty or unset, BoxLite uses the running user's
+  home from `/etc/passwd` for the OpenCode service. An explicit `XDG_STATE_HOME`
+  still selects the state directory. When neither a home nor a state directory
+  is configured, Agent creation returns `InvalidState`. Set `HOME` to a directory
+  writable by the Box user when creating the Box.
 - **Refusals.** `agents.create` and `agents.get` return `InvalidState` when OpenCode
   remote access is on, when a service started outside BoxLite runs at another
   address, when the service at port 47096 does not answer, or when another server

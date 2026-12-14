@@ -48,6 +48,7 @@ import {
   registrationPayload,
 } from '../../runner-registration.ts'
 import { renderPolicyScripts, renderUnitEnvironmentPolicyScripts } from '../../runner-upgrade.ts'
+import { renderStagedOpenCodePolicy } from '../../runner-opencode.ts'
 import { thpDeployment } from '../../runner-thp.ts'
 import { REGISTRY_PROXY_HOST_VARIABLE } from '../../registry-proxy.ts'
 import { splitSecretRef } from './secret-env.ts'
@@ -810,6 +811,9 @@ udevadm trigger --name-match=kvm || true`,
       )
       return [zone, { enrolledResources, unitEnvResources }] as const
     }))
+    const openCode = $app.stage === 'dev' && request.binary.transport === 'gcs'
+      ? renderStagedOpenCodePolicy(artifactsBucket)
+      : null
     let previousBatch: any
     for (const batch of runnerPolicyBatches({ app: $app.name, stage: $app.stage }, assignments, host => host.zone)) {
       const { enrolledResources, unitEnvResources } = resourcesByZone.get(batch.zone)!
@@ -853,6 +857,19 @@ udevadm trigger --name-match=kvm || true`,
                 },
               ],
             },
+            ...(openCode ? [{
+              id: 'runner-opencode',
+              mode: 'ENFORCEMENT',
+              resourceGroups: [{
+                resources: [{
+                  id: 'install-opencode',
+                  exec: {
+                    validate: { interpreter: 'NONE', script: openCode.validate },
+                    enforce: { interpreter: 'NONE', script: openCode.enforce },
+                  },
+                }],
+              }],
+            }] : []),
             ...(request.deploySecretFetch
               ? []
               : [
