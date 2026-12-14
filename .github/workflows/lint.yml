@@ -312,6 +312,7 @@ jobs:
           # The regular setup-node cache is outside this experiment's cache path.
           YARN_GLOBAL_FOLDER: ${{ runner.temp }}/apps-lint-yarn-cold-cache
           YARN_ENABLE_GLOBAL_CACHE: 'true'
+          YARN_ENABLE_COLORS: 'false'
         run: |
           default_concurrency=$(yarn config get taskPoolConcurrency)
           echo "Default Yarn task pool concurrency: $default_concurrency"
