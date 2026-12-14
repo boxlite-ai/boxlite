@@ -763,3 +763,105 @@ async fn assert_native_boot_disk(scenario: BootDisk) {
         assert_eq!(marker, "preserved");
     }
 }
+
+fn flatten_elf_to_raw(elf: &[u8]) -> (Vec<u8>, u64, u64, u64) {
+    let entry = u64::from_le_bytes(elf[0x18..0x20].try_into().unwrap());
+    let phoff = u64::from_le_bytes(elf[0x20..0x28].try_into().unwrap()) as usize;
+    let phentsize = u16::from_le_bytes(elf[0x36..0x38].try_into().unwrap()) as usize;
+    let phnum = u16::from_le_bytes(elf[0x38..0x3a].try_into().unwrap()) as usize;
+
+    let mut segs = Vec::new();
+    for i in 0..phnum {
+        let ph = &elf[phoff + i * phentsize..phoff + (i + 1) * phentsize];
+        if u32::from_le_bytes(ph[..4].try_into().unwrap()) != 1 {
+            continue;
+        }
+        let offset = u64::from_le_bytes(ph[8..16].try_into().unwrap()) as usize;
+        let paddr = u64::from_le_bytes(ph[24..32].try_into().unwrap());
+        let filesz = u64::from_le_bytes(ph[32..40].try_into().unwrap()) as usize;
+        let memsz = u64::from_le_bytes(ph[40..48].try_into().unwrap());
+        if memsz > 0 {
+            segs.push((paddr, offset, filesz, memsz));
+        }
+    }
+    let min_paddr = segs.iter().map(|s| s.0).min().unwrap();
+    let max_file_end = segs.iter().map(|s| s.0 + s.2 as u64).max().unwrap();
+    let max_mem_end = segs.iter().map(|s| s.0 + s.3).max().unwrap();
+    let mut flat = vec![0u8; (max_file_end - min_paddr) as usize];
+    for (paddr, offset, filesz, _) in segs {
+        if filesz > 0 {
+            let dst = (paddr - min_paddr) as usize;
+            flat[dst..dst + filesz].copy_from_slice(&elf[offset..offset + filesz]);
+        }
+    }
+    (flat, min_paddr, entry, max_mem_end - min_paddr)
+}
+
+#[tokio::test]
+#[ignore = "requires Linux x86_64 with /dev/kvm, VMM_KERNEL and a boxlite-shim built with native"]
+async fn boots_execs_and_restarts_all_five_kernel_formats() {
+    use std::io::Write as _;
+
+    let kernel_path = std::env::var_os("VMM_KERNEL").expect("set VMM_KERNEL or run make vmm:boot");
+    let elf = std::fs::read(&kernel_path).expect("read VMM_KERNEL");
+    let gz = {
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        enc.write_all(&elf).unwrap();
+        enc.finish().unwrap()
+    };
+    let bz2 = {
+        let mut enc = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::fast());
+        enc.write_all(&elf).unwrap();
+        enc.finish().unwrap()
+    };
+    let zst = zstd::stream::encode_all(elf.as_slice(), 1).unwrap();
+    let (raw, load_address, entry_address, memory_size) = flatten_elf_to_raw(&elf);
+
+    let cases = [
+        ("elf", KernelFormat::Elf, elf, None),
+        ("gz", KernelFormat::ImageGz, gz, None),
+        ("bz2", KernelFormat::ImageBz2, bz2, None),
+        ("zst", KernelFormat::ImageZstd, zst, None),
+        (
+            "raw",
+            KernelFormat::Raw,
+            raw,
+            Some((load_address, entry_address, memory_size)),
+        ),
+    ];
+
+    for (label, format, bytes, raw_layout) in cases {
+        let home = PerTestBoxHome::new();
+        let runtime = native_runtime(&home);
+        let src_dir = tempfile::tempdir().unwrap();
+        let src_kernel = src_dir.path().join(format!("kernel.{label}"));
+        std::fs::write(&src_kernel, &bytes).unwrap();
+
+        let mut kopts = KernelOptions::new(&src_kernel).with_format(format);
+        if let Some((load, entry, mem)) = raw_layout {
+            kopts = kopts
+                .with_load_address(load)
+                .with_entry_address(entry)
+                .with_memory_size(mem);
+        }
+        let mut options = common::alpine_opts();
+        custom_kernel::configure(&mut options, kopts);
+        native_vmm::configure(&mut options);
+
+        let bx = runtime.create(options, None).await.unwrap();
+        bx.start().await.unwrap();
+        // Remove original source file to prove restart uses staged assets + persisted layout.
+        std::fs::remove_file(&src_kernel).unwrap();
+
+        let out = shell_output(&bx, "echo first-boot").await;
+        assert_eq!(out, "first-boot", "{label}");
+
+        bx.stop().await.unwrap();
+        bx.start().await.unwrap();
+        let out_after = shell_output(&bx, "echo restarted").await;
+        assert_eq!(out_after, "restarted", "{label}");
+
+        bx.stop().await.unwrap();
+        runtime.remove(bx.id().as_str(), true).await.unwrap();
+    }
+}

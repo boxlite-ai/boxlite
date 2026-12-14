@@ -76,3 +76,37 @@ fn refuses_an_empty_or_oversized_archive_before_writing() {
         "RAM untouched"
     );
 }
+
+#[test]
+fn checked_load_rejects_kernel_overlap_and_low_ram_before_writing() {
+    let ram = ram();
+    // 4 MiB RAM: a 5000-byte archive lands at [0x3f_e000, 0x3f_f388).
+    let archive = archive(5000);
+    let err = super::load_initramfs_checked(
+        &ram,
+        &RAM_RANGES,
+        (0x10_0000, 0x3f_e001),
+        &mut &archive[..],
+        archive.len(),
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    assert!(
+        read(&ram, 0, RAM_SIZE).iter().all(|&byte| byte == 0xff),
+        "RAM untouched on kernel overlap"
+    );
+
+    // An archive that reaches below HIGH_RAM_START (0x10_0000) is also rejected.
+    let huge = archive_sized(RAM_SIZE - 0x8_0000);
+    let err = super::load_initramfs_checked(&ram, &RAM_RANGES, (0, 0), &mut &huge[..], huge.len())
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    assert!(
+        read(&ram, 0, RAM_SIZE).iter().all(|&byte| byte == 0xff),
+        "RAM untouched on low-RAM overlap"
+    );
+}
+
+fn archive_sized(size: usize) -> Vec<u8> {
+    vec![0xab; size]
+}

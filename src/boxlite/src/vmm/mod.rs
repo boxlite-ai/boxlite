@@ -56,6 +56,12 @@ pub struct PreparedKernel {
     pub(crate) format: KernelFormat,
     pub(crate) initramfs: Option<PathBuf>,
     pub(crate) command_line: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) load_address: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) entry_address: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) memory_size: Option<u64>,
 }
 
 impl PreparedKernel {
@@ -70,21 +76,47 @@ impl PreparedKernel {
                 "prepared custom kernel format must be resolved".to_string(),
             ));
         }
-
         let staged = KernelOptions {
             path: path.clone(),
             format,
             initramfs: initramfs.clone(),
             command_line: command_line.clone(),
+            load_address: None,
+            entry_address: None,
+            memory_size: None,
         };
         staged.sanitize()?;
-
         Ok(Self {
             path,
             format,
             initramfs,
             command_line,
+            load_address: None,
+            entry_address: None,
+            memory_size: None,
         })
+    }
+
+    pub(crate) fn with_raw_layout(
+        mut self,
+        load_address: Option<u64>,
+        entry_address: Option<u64>,
+        memory_size: Option<u64>,
+    ) -> BoxliteResult<Self> {
+        self.load_address = load_address;
+        self.entry_address = entry_address;
+        self.memory_size = memory_size;
+        if self.format != KernelFormat::Raw && self.has_raw_layout() {
+            return Err(BoxliteError::Config(format!(
+                "raw kernel layout fields are only valid for 'raw' kernels, not '{}'",
+                self.format.as_str()
+            )));
+        }
+        Ok(self)
+    }
+
+    pub(crate) fn has_raw_layout(&self) -> bool {
+        self.load_address.is_some() || self.entry_address.is_some() || self.memory_size.is_some()
     }
 }
 

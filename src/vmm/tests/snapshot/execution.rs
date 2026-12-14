@@ -183,6 +183,7 @@ fn config() -> crate::VmConfig {
         vcpu_count: 3,
         memory_mib: 1,
         kernel: "unused".into(),
+        kernel_format: crate::KernelFormat::Elf,
         cmdline: String::new(),
         initramfs: None,
         disks: vec![],

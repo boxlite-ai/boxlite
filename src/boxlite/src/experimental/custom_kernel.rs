@@ -153,6 +153,12 @@ pub struct KernelOptions {
     pub initramfs: Option<PathBuf>,
     #[serde(default)]
     pub command_line: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_address: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_address: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_size: Option<u64>,
 }
 
 impl KernelOptions {
@@ -162,6 +168,9 @@ impl KernelOptions {
             format: KernelFormat::Auto,
             initramfs: None,
             command_line: None,
+            load_address: None,
+            entry_address: None,
+            memory_size: None,
         }
     }
 
@@ -180,6 +189,25 @@ impl KernelOptions {
         self
     }
 
+    pub fn with_load_address(mut self, load_address: u64) -> Self {
+        self.load_address = Some(load_address);
+        self
+    }
+
+    pub fn with_entry_address(mut self, entry_address: u64) -> Self {
+        self.entry_address = Some(entry_address);
+        self
+    }
+
+    pub fn with_memory_size(mut self, memory_size: u64) -> Self {
+        self.memory_size = Some(memory_size);
+        self
+    }
+
+    pub(crate) fn has_raw_layout(&self) -> bool {
+        self.load_address.is_some() || self.entry_address.is_some() || self.memory_size.is_some()
+    }
+
     pub(crate) fn resolve_format(&self) -> BoxliteResult<KernelFormat> {
         if self.format == KernelFormat::Auto {
             KernelFormat::detect(&self.path)
@@ -189,13 +217,21 @@ impl KernelOptions {
     }
 
     /// Validate persisted configuration without reopening host source files.
-    pub(crate) fn sanitize_persisted(&self) -> BoxliteResult<()> {
+    pub(crate) fn sanitize_persisted_for_engine(
+        &self,
+        engine: crate::vmm::VmmKind,
+    ) -> BoxliteResult<()> {
         self.sanitize_shape()?;
-
+        if engine != crate::vmm::VmmKind::Native && self.has_raw_layout() {
+            return Err(BoxliteError::Unsupported(
+                "raw kernel layout fields (load_address, entry_address, memory_size) require the native engine"
+                    .to_string(),
+            ));
+        }
         if self.format != KernelFormat::Auto {
+            self.validate_for_engine(self.format, engine)?;
             self.validate_resolved_format(self.format)?;
         }
-
         Ok(())
     }
 
@@ -229,8 +265,22 @@ impl KernelOptions {
         Ok(())
     }
 
-    /// Validate the caller-owned source files at the ingestion boundary.
+    /// Validate the caller-owned source files at the ingestion boundary for `engine`.
+    pub(crate) fn sanitize_for_engine(&self, engine: crate::vmm::VmmKind) -> BoxliteResult<()> {
+        self.sanitize_files()?;
+        let resolved = self.resolve_format()?;
+        self.validate_for_engine(resolved, engine)?;
+        self.validate_resolved_format(resolved)
+    }
+
+    /// Engine-agnostic validation used by `PreparedKernel::new`.
     pub(crate) fn sanitize(&self) -> BoxliteResult<()> {
+        self.sanitize_files()?;
+        let resolved = self.resolve_format()?;
+        self.validate_resolved_format(resolved)
+    }
+
+    fn sanitize_files(&self) -> BoxliteResult<()> {
         self.sanitize_shape()?;
 
         if !self.path.is_file() {
@@ -247,9 +297,55 @@ impl KernelOptions {
                 initramfs.display()
             )));
         }
+        Ok(())
+    }
 
-        let resolved = self.resolve_format()?;
-        self.validate_resolved_format(resolved)
+    fn validate_for_engine(
+        &self,
+        resolved: KernelFormat,
+        engine: crate::vmm::VmmKind,
+    ) -> BoxliteResult<()> {
+        if engine == crate::vmm::VmmKind::Native {
+            #[cfg(target_arch = "x86_64")]
+            if resolved == KernelFormat::PeGz {
+                return Err(BoxliteError::Unsupported(
+                    "native engine does not support: pe-gz kernels".to_string(),
+                ));
+            }
+            if resolved == KernelFormat::Raw {
+                let missing: Vec<_> = [
+                    (self.load_address.is_none(), "load_address"),
+                    (self.entry_address.is_none(), "entry_address"),
+                    (self.memory_size.is_none(), "memory_size"),
+                ]
+                .into_iter()
+                .filter_map(|(absent, name)| absent.then_some(name))
+                .collect();
+                if !missing.is_empty() {
+                    return Err(BoxliteError::Config(format!(
+                        "native raw kernel requires: {}",
+                        missing.join(", ")
+                    )));
+                }
+            }
+        } else {
+            if self.has_raw_layout() {
+                return Err(BoxliteError::Unsupported(
+                    "raw kernel layout fields (load_address, entry_address, memory_size) require the native engine"
+                        .to_string(),
+                ));
+            }
+            #[cfg(target_arch = "x86_64")]
+            if resolved == KernelFormat::Raw
+                && (self.initramfs.is_some() || self.command_line.is_some())
+            {
+                return Err(BoxliteError::Config(
+                    "raw custom kernels on x86_64 do not support an initramfs or custom command line"
+                        .to_string(),
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn validate_resolved_format(&self, resolved: KernelFormat) -> BoxliteResult<()> {
@@ -281,14 +377,11 @@ impl KernelOptions {
             std::env::consts::ARCH
         )));
 
-        #[cfg(target_arch = "x86_64")]
-        if resolved == KernelFormat::Raw
-            && (self.initramfs.is_some() || self.command_line.is_some())
-        {
-            return Err(BoxliteError::Config(
-                "raw custom kernels on x86_64 do not support an initramfs or custom command line"
-                    .to_string(),
-            ));
+        if resolved != KernelFormat::Raw && self.has_raw_layout() {
+            return Err(BoxliteError::Config(format!(
+                "raw kernel layout fields (load_address, entry_address, memory_size) are only valid for 'raw' kernels, not '{}'",
+                resolved.as_str()
+            )));
         }
 
         Ok(())

@@ -332,4 +332,46 @@ mod windows {
             .unwrap();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
     }
+
+    #[test]
+    fn validates_kernel_spans_and_checked_initramfs_slots() {
+        use crate::x86_boot_layout::{checked_initramfs_slot, validate_kernel_span};
+
+        let ranges = X86_LAYOUT.ranges(6 * GIB).unwrap();
+        validate_kernel_span(&ranges, 0x10_0000, 0x20_0000).unwrap();
+        validate_kernel_span(&ranges, 0x10_0000, 0x10_0000).unwrap();
+        for (start, end) in [
+            (0x20_0000, 0x10_0000),         // inverted
+            (0x7000, 0x8000),               // below HIGH_RAM_START
+            (0x9_fc00, 0x10_0000),          // BIOS hole
+            (0xbfff_f000, 0xc000_1000),     // straddles 32-bit MMIO hole
+            (0x1_bfff_f000, 0x1_c000_1000), // exceeds high RAM
+        ] {
+            assert_eq!(
+                validate_kernel_span(&ranges, start, end)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidInput,
+                "[{start:#x}, {end:#x})"
+            );
+        }
+
+        let ranges_4m = X86_LAYOUT.ranges(4 << 20).unwrap();
+        let slot = checked_initramfs_slot(&ranges_4m, (0x10_0000, 0x10_4000), 5000).unwrap();
+        assert_eq!(slot, GuestAddress(0x3f_e000));
+        // Overlaps kernel.
+        assert_eq!(
+            checked_initramfs_slot(&ranges_4m, (0x10_0000, 0x3f_e001), 5000)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        // Reaches below HIGH_RAM_START.
+        assert_eq!(
+            checked_initramfs_slot(&ranges_4m, (0, 0), (4 << 20) - 0x8_0000)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
 }

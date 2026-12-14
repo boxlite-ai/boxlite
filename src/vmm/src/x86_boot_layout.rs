@@ -357,6 +357,69 @@ pub(crate) fn initramfs_slot(
     Ok(GuestAddress(start & !(PAGE_SIZE - 1)))
 }
 
+/// Checks that `[start, end)` lies in one contiguous RAM range at or above `HIGH_RAM_START`.
+pub(crate) fn validate_kernel_span(
+    ranges: &[(GuestAddress, usize)],
+    start: u64,
+    end: u64,
+) -> io::Result<()> {
+    let invalid = |msg: String| io::Error::new(io::ErrorKind::InvalidInput, msg);
+    if start > end {
+        return Err(invalid(format!(
+            "kernel span [{start:#x}, {end:#x}) is inverted"
+        )));
+    }
+    if start == end {
+        return Ok(());
+    }
+    let in_one = ranges.iter().any(|&(base, len)| {
+        base.0 <= start
+            && base
+                .0
+                .checked_add(len as u64)
+                .is_some_and(|limit| end <= limit)
+    });
+    if !in_one {
+        return Err(invalid(format!(
+            "kernel [{start:#x}, {end:#x}) exceeds guest RAM range"
+        )));
+    }
+    if start < HIGH_RAM_START {
+        return Err(invalid(format!(
+            "kernel [{start:#x}, {end:#x}) overlaps low RAM below {HIGH_RAM_START:#x}"
+        )));
+    }
+    Ok(())
+}
+
+/// Checks that an initramfs fits at `>= HIGH_RAM_START` without overlapping `kernel`.
+pub(crate) fn checked_initramfs_slot(
+    ranges: &[(GuestAddress, usize)],
+    kernel: (u64, u64),
+    size: usize,
+) -> io::Result<GuestAddress> {
+    let invalid = |msg: String| io::Error::new(io::ErrorKind::InvalidInput, msg);
+    let start = initramfs_slot(ranges, size)?;
+    let end = start
+        .0
+        .checked_add(size as u64)
+        .ok_or_else(|| invalid("initramfs overflows".into()))?;
+    if start.0 < HIGH_RAM_START {
+        return Err(invalid(format!(
+            "initramfs [{:#x}, {end:#x}) overlaps low RAM",
+            start.0
+        )));
+    }
+    if kernel.0 < kernel.1 && !(end <= kernel.0 || start.0 >= kernel.1) {
+        let (ks, ke) = kernel;
+        return Err(invalid(format!(
+            "initramfs [{:#x}, {end:#x}) overlaps kernel [{ks:#x}, {ke:#x})",
+            start.0
+        )));
+    }
+    Ok(start)
+}
+
 #[cfg(test)]
 #[path = "../tests/x86_boot_layout/mod.rs"]
 mod tests;

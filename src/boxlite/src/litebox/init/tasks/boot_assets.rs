@@ -171,6 +171,11 @@ impl BootAssetStore {
             manifest.format,
             initramfs_path,
             configured.command_line.clone(),
+        )?
+        .with_raw_layout(
+            configured.load_address,
+            configured.entry_address,
+            configured.memory_size,
         )
         .map(Some)
     }
@@ -197,6 +202,9 @@ impl BootAssetStore {
             format: configured.format,
             initramfs,
             command_line: configured.command_line.clone(),
+            load_address: configured.load_address,
+            entry_address: configured.entry_address,
+            memory_size: configured.memory_size,
         })
     }
 
@@ -258,6 +266,11 @@ impl BootAssetStore {
                     .as_ref()
                     .map(|_| generation_dir.join(LEGACY_INITRAMFS_FILE)),
                 configured.command_line.clone(),
+            )?
+            .with_raw_layout(
+                configured.load_address,
+                configured.entry_address,
+                configured.memory_size,
             )?;
             let manifest = BootAssetsManifest {
                 version: MANIFEST_VERSION,

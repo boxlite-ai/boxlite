@@ -9,9 +9,10 @@ API. It has no CLI flag yet.
 The experimental integration attaches virtio-blk, reporting balloon, vsock,
 aggregate virtio-fs, Linux gvproxy networking and virtio-console. It boots the
 pinned kernel and guest root, receives the guest ready notification and can
-initialize and execute an Alpine box. Unsupported requests fail explicitly:
-missing/non-ELF kernels, a virtio-fs root, nested virtualization and datagram
-network backends.
+initialize and execute an Alpine box. Supported x86_64 kernel formats are
+`elf`, `image-gz`, `image-bz2`, `image-zstd`, and `raw` (with explicit layout
+fields). Unsupported requests fail explicitly: missing kernels, `pe-gz`
+kernels, a virtio-fs root, nested virtualization and datagram network backends.
 
 The engine takes its kernel from the custom-kernel RC until the runtime bundles
 one: build it with `make vmm:boot` and pass `target/vmm/boot/x86_64/vmlinux`.
@@ -36,6 +37,24 @@ custom_kernel::configure(
 native_vmm::configure(&mut options);
 
 let box_ = runtime.create(options, None).await?;
+```
+
+Compressed ELF images (`KernelFormat::ImageGz`, `ImageBz2`, `ImageZstd`, or
+`Auto`) are decompressed during VMM preflight before guest RAM allocation.
+Flat x86_64 `KernelFormat::Raw` kernels boot with the 64-bit Linux protocol and
+require all three layout fields (`with_load_address`, `with_entry_address`,
+`with_memory_size`); omitting any field fails with a configuration error naming
+every missing parameter:
+
+```rust
+custom_kernel::configure(
+    &mut options,
+    KernelOptions::new("/absolute/path/to/kernel.raw")
+        .with_format(KernelFormat::Raw)
+        .with_load_address(0x10_0000)
+        .with_entry_address(0x10_0000)
+        .with_memory_size(0x200_0000),
+);
 ```
 
 The engine choice is persisted with the box and rechecked on every start, so a

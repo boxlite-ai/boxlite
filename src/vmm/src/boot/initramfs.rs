@@ -18,6 +18,7 @@ use vm_memory::{Bytes, GuestAddress, GuestMemoryBackend, ReadVolatile};
 ///
 /// Fails with `InvalidInput`, writing nothing, if that region is missing or
 /// if `size` is zero or larger than the region.
+#[cfg(test)]
 pub(crate) fn load_initramfs<M, R>(
     ram: &M,
     ranges: &[(GuestAddress, usize)],
@@ -31,6 +32,39 @@ where
     let start = crate::x86_boot_layout::initramfs_slot(ranges, size)?;
     ram.read_exact_volatile_from(start, image, size)
         .map_err(io::Error::other)?;
+    Ok(start)
+}
+
+/// Reads `size` bytes of `image` into prevalidated `start` and verifies EOF.
+pub(crate) fn load_initramfs_at<M: GuestMemoryBackend, R: io::Read + ReadVolatile>(
+    ram: &M,
+    start: GuestAddress,
+    image: &mut R,
+    size: usize,
+) -> io::Result<()> {
+    ram.read_exact_volatile_from(start, image, size)
+        .map_err(io::Error::other)?;
+    let mut extra = [0u8; 1];
+    if image.read(&mut extra)? != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "initramfs grew while loading",
+        ));
+    }
+    Ok(())
+}
+
+/// Like [`load_initramfs`], but checks `start >= HIGH_RAM_START` and disjointness from `kernel`.
+#[cfg(test)]
+pub(crate) fn load_initramfs_checked<M: GuestMemoryBackend, R: io::Read + ReadVolatile>(
+    ram: &M,
+    ranges: &[(GuestAddress, usize)],
+    kernel: (u64, u64),
+    image: &mut R,
+    size: usize,
+) -> io::Result<GuestAddress> {
+    let start = crate::x86_boot_layout::checked_initramfs_slot(ranges, kernel, size)?;
+    load_initramfs_at(ram, start, image, size)?;
     Ok(start)
 }
 

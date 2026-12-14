@@ -19,6 +19,21 @@ pub(crate) const MAX_CMDLINE_BYTES: usize = 2048;
 /// How many disks a VM may have.
 pub(crate) const MAX_DISKS: usize = 8;
 
+/// Format of the kernel image `VmConfig::kernel` names, stated rather than probed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum KernelFormat {
+    #[default]
+    Elf,
+    ImageGz,
+    ImageBz2,
+    ImageZstd,
+    Raw {
+        load_address: u64,
+        entry_address: u64,
+        memory_size: u64,
+    },
+}
+
 /// The format of a disk image.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DiskFormat {
@@ -50,8 +65,10 @@ pub struct VmConfig {
     pub vcpu_count: u8,
     /// Guest RAM in MiB; must be nonzero and fit the host and boot layout.
     pub memory_mib: u32,
-    /// The ELF kernel image to load.
+    /// The kernel image to load.
     pub kernel: PathBuf,
+    /// The format of `kernel`, stated rather than probed.
+    pub kernel_format: KernelFormat,
     /// The kernel command line: printable ASCII, under `MAX_CMDLINE_BYTES`.
     pub cmdline: String,
     /// The uncompressed newc archive to load as the initramfs, if any.
@@ -212,7 +229,9 @@ impl VmConfig {
 mod tests {
     use std::error::Error as _;
 
-    use super::{DiskConfig, DiskFormat, MAX_CMDLINE_BYTES, MAX_DISKS, MAX_VCPUS, VmConfig};
+    use super::{
+        DiskConfig, DiskFormat, KernelFormat, MAX_CMDLINE_BYTES, MAX_DISKS, MAX_VCPUS, VmConfig,
+    };
     use crate::error::Error;
 
     fn config(vcpu_count: u8, memory_mib: u32) -> VmConfig {
@@ -220,6 +239,7 @@ mod tests {
             vcpu_count,
             memory_mib,
             kernel: "vmlinux".into(),
+            kernel_format: KernelFormat::Elf,
             cmdline: "console=ttyS0".into(),
             initramfs: None,
             disks: Vec::new(),

@@ -95,6 +95,21 @@ impl Krun {
         let Some(kernel) = &config.kernel else {
             return Ok(());
         };
+        if kernel.has_raw_layout() {
+            return Err(BoxliteError::Unsupported(
+                "libkrun does not support raw kernel layout fields (load_address, entry_address, memory_size)"
+                    .to_string(),
+            ));
+        }
+        #[cfg(target_arch = "x86_64")]
+        if kernel.format == KernelFormat::Raw
+            && (kernel.initramfs.is_some() || kernel.command_line.is_some())
+        {
+            return Err(BoxliteError::Config(
+                "raw custom kernels on x86_64 do not support an initramfs or custom command line"
+                    .to_string(),
+            ));
+        }
 
         let format = match kernel.format {
             KernelFormat::Auto => {

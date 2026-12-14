@@ -1106,8 +1106,9 @@ impl BoxOptions {
             );
         }
 
+        let engine = self.advanced.engine.unwrap_or_default();
         if let Some(kernel) = &self.advanced.kernel {
-            kernel.sanitize_persisted()?;
+            kernel.sanitize_persisted_for_engine(engine)?;
         }
         Ok(())
     }
@@ -1117,8 +1118,9 @@ impl BoxOptions {
         self.validate_local_cpu_support()?;
         self.sanitize_common()?;
 
+        let engine = self.advanced.engine.unwrap_or_default();
         if let Some(kernel) = &self.advanced.kernel {
-            kernel.sanitize()?;
+            kernel.sanitize_for_engine(engine)?;
         }
 
         Ok(())

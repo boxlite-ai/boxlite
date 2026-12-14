@@ -656,6 +656,7 @@ fn device_less_validation_rejects_each_userspace_device() {
         vcpu_count: 1,
         memory_mib: 16,
         kernel: "vmlinux".into(),
+        kernel_format: crate::KernelFormat::Elf,
         cmdline: String::new(),
         initramfs: None,
         disks: Vec::new(),

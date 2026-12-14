@@ -615,6 +615,7 @@ fn flat_config(vcpu_count: u8, memory_mib: u32) -> VmConfig {
         vcpu_count,
         memory_mib,
         kernel: "unused".into(),
+        kernel_format: crate::KernelFormat::Elf,
         cmdline: String::new(),
         initramfs: None,
         disks: vec![],
@@ -1093,6 +1094,7 @@ fn kvm_linux_device_less_export_destroy_restore_resume_makes_progress() {
         kernel: std::env::var_os("VMM_KERNEL")
             .expect("run make vmm:boot:host and set VMM_KERNEL to its vmlinux")
             .into(),
+        kernel_format: crate::KernelFormat::Elf,
         cmdline: "console=null panic=0".into(),
         initramfs: Some(initramfs),
         disks: vec![],
@@ -1273,6 +1275,7 @@ fn console_e2e_vm(dir: &Path, sink: SerialSink) -> Vm<KvmVm> {
             kernel: std::env::var_os("VMM_KERNEL")
                 .expect("set VMM_KERNEL to vmlinux")
                 .into(),
+            kernel_format: crate::KernelFormat::Elf,
             // Every line the guest prints crosses the virtio-console TX queue.
             cmdline: "console=hvc0 quiet panic=0".into(),
             initramfs: Some(initramfs),
@@ -1356,6 +1359,7 @@ fn net_e2e_vm(dir: &Path, network: crate::NetConfig, port: u16, sink: SerialSink
             kernel: std::env::var_os("VMM_KERNEL")
                 .expect("set VMM_KERNEL to vmlinux")
                 .into(),
+            kernel_format: crate::KernelFormat::Elf,
             cmdline: format!("console=ttyS0,115200n8 quiet panic=0 boxlite.port={port}"),
             initramfs: Some(initramfs),
             disks: vec![],
@@ -1471,6 +1475,7 @@ fn run_blk_snapshot_e2e(format: crate::DiskFormat, initially_paused: bool) {
             kernel: std::env::var_os("VMM_KERNEL")
                 .expect("set VMM_KERNEL to vmlinux")
                 .into(),
+            kernel_format: crate::KernelFormat::Elf,
             cmdline: "console=ttyS0,115200n8 earlyprintk=serial,ttyS0,115200 quiet panic=0".into(),
             initramfs: Some(initramfs_path),
             disks: vec![crate::DiskConfig {
@@ -1874,6 +1879,7 @@ fn vsock_e2e_vm(dir: &Path, vsock: crate::VsockConfig, sink: SerialSink) -> Vm<K
             kernel: std::env::var_os("VMM_KERNEL")
                 .expect("set VMM_KERNEL to vmlinux")
                 .into(),
+            kernel_format: crate::KernelFormat::Elf,
             cmdline: "console=ttyS0,115200n8 quiet panic=0".into(),
             initramfs: Some(initramfs),
             vsock: Some(vsock),
@@ -2132,6 +2138,7 @@ fn run_fs_snapshot_e2e() {
             kernel: std::env::var_os("VMM_KERNEL")
                 .expect("set VMM_KERNEL to vmlinux")
                 .into(),
+            kernel_format: crate::KernelFormat::Elf,
             cmdline: "console=ttyS0,115200n8 earlyprintk=serial,ttyS0,115200 quiet panic=0".into(),
             initramfs: Some(initramfs_path.clone()),
             disks: vec![],
@@ -2410,6 +2417,7 @@ fn kvm_linux_virtio_blk_inflight_stress_pause_export_resume_and_import() {
             kernel: std::env::var_os("VMM_KERNEL")
                 .expect("set VMM_KERNEL to vmlinux")
                 .into(),
+            kernel_format: crate::KernelFormat::Elf,
             cmdline: "console=ttyS0,115200n8 earlyprintk=serial,ttyS0,115200 quiet panic=0".into(),
             initramfs: Some(initramfs_path),
             disks: vec![crate::DiskConfig {
@@ -2638,6 +2646,7 @@ fn device_resume_failure_terminates_vm_and_fails_resume_caller() {
             vcpu_count: 1,
             memory_mib: 1,
             kernel: "unused".into(),
+            kernel_format: crate::KernelFormat::Elf,
             cmdline: String::new(),
             initramfs: None,
             disks: vec![],

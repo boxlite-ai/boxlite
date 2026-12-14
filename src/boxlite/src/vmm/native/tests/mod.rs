@@ -206,17 +206,245 @@ fn a_missing_kernel_and_a_virtiofs_root_are_unsupported() {
 }
 
 #[test]
-fn a_non_elf_kernel_is_unsupported() {
+fn pe_gz_kernel_is_unsupported_on_x86_64() {
     let test_box = TestBox::new();
     let generation = test_box.layout.boot_dir();
     fs::create_dir_all(&generation).unwrap();
-    let path = generation.join("bzImage");
+    let path = generation.join("vmlinuz.pe.gz");
     fs::write(&path, b"MZ").unwrap();
-    let kernel = PreparedKernel::new(path, KernelFormat::ImageGz, None, None).unwrap();
+    let kernel = PreparedKernel {
+        path,
+        format: KernelFormat::PeGz,
+        initramfs: None,
+        command_line: None,
+        load_address: None,
+        entry_address: None,
+        memory_size: None,
+    };
 
-    let requests = unsupported_requests(&test_box.spec(Some(kernel)));
+    let spec = test_box.spec(Some(kernel));
+    assert_eq!(unsupported_requests(&spec), ["pe-gz kernels"]);
+    let error = Native.create(spec).err().expect("create fails");
+    assert!(
+        matches!(&error, BoxliteError::Unsupported(msg) if msg.contains("pe-gz")),
+        "{error:?}"
+    );
+}
 
-    assert_eq!(requests, ["non-ELF kernels"]);
+#[test]
+fn compressed_elf_and_raw_kernels_map_to_vmm_kernel_format() {
+    let test_box = TestBox::new();
+    let generation = test_box.layout.boot_dir();
+    fs::create_dir_all(&generation).unwrap();
+    let initramfs = generation.join("initramfs.cpio");
+    fs::write(&initramfs, b"070701").unwrap();
+
+    for (name, format, expected) in [
+        (
+            "vmlinux.gz",
+            KernelFormat::ImageGz,
+            boxlite_vmm::KernelFormat::ImageGz,
+        ),
+        (
+            "vmlinux.bz2",
+            KernelFormat::ImageBz2,
+            boxlite_vmm::KernelFormat::ImageBz2,
+        ),
+        (
+            "vmlinux.zst",
+            KernelFormat::ImageZstd,
+            boxlite_vmm::KernelFormat::ImageZstd,
+        ),
+    ] {
+        let path = generation.join(name);
+        fs::write(&path, b"compressed-stand-in").unwrap();
+        let kernel = PreparedKernel::new(path, format, None, None).unwrap();
+        let spec = test_box.spec(Some(kernel));
+        assert!(unsupported_requests(&spec).is_empty(), "{name}");
+        let cfg = build_config(&spec).unwrap();
+        assert_eq!(cfg.kernel_format, expected, "{name}");
+    }
+
+    let raw_path = generation.join("kernel.raw");
+    fs::write(&raw_path, b"flat-binary").unwrap();
+    let raw_kernel = PreparedKernel::new(
+        raw_path,
+        KernelFormat::Raw,
+        Some(initramfs),
+        Some(CONSOLE_CMDLINE.to_string()),
+    )
+    .unwrap()
+    .with_raw_layout(Some(0x10_0000), Some(0x10_0200), Some(0x80_0000))
+    .unwrap();
+    let spec = test_box.spec(Some(raw_kernel));
+    assert!(unsupported_requests(&spec).is_empty());
+    let cfg = build_config(&spec).unwrap();
+    assert_eq!(
+        cfg.kernel_format,
+        boxlite_vmm::KernelFormat::Raw {
+            load_address: 0x10_0000,
+            entry_address: 0x10_0200,
+            memory_size: 0x80_0000,
+        }
+    );
+}
+
+#[test]
+fn raw_kernel_missing_layout_subsets_list_exact_missing_fields() {
+    use crate::experimental::custom_kernel::KernelOptions;
+
+    let test_box = TestBox::new();
+    let generation = test_box.layout.boot_dir();
+    fs::create_dir_all(&generation).unwrap();
+    let raw_path = generation.join("flat.bin");
+    fs::write(&raw_path, b"not-elf-or-compressed").unwrap();
+
+    // Auto resolves this file to Raw as well.
+    assert_eq!(
+        KernelOptions::new(&raw_path).resolve_format().unwrap(),
+        KernelFormat::Raw
+    );
+
+    // All 7 non-empty subsets of missing {load_address, entry_address, memory_size}.
+    for mask in 1u8..8 {
+        let load = (mask & 1 == 0).then_some(0x10_0000);
+        let entry = (mask & 2 == 0).then_some(0x10_0000);
+        let mem = (mask & 4 == 0).then_some(0x40_0000);
+        let kernel = PreparedKernel::new(raw_path.clone(), KernelFormat::Raw, None, None)
+            .unwrap()
+            .with_raw_layout(load, entry, mem)
+            .unwrap();
+        let err = build_config(&test_box.spec(Some(kernel))).unwrap_err();
+        let BoxliteError::Config(msg) = err else {
+            panic!("expected Config error for mask {mask:#b}, got {err:?}");
+        };
+        for (missing, field) in [
+            (load.is_none(), "load_address"),
+            (entry.is_none(), "entry_address"),
+            (mem.is_none(), "memory_size"),
+        ] {
+            assert_eq!(
+                msg.contains(field),
+                missing,
+                "mask={mask:#b} field={field} msg={msg}"
+            );
+        }
+    }
+
+    // Raw layout fields are rejected for non-Raw formats.
+    let err = KernelOptions::new(&raw_path)
+        .with_format(KernelFormat::Elf)
+        .with_load_address(0x10_0000)
+        .sanitize()
+        .unwrap_err();
+    assert!(matches!(err, BoxliteError::Config(_)), "{err:?}");
+}
+
+#[test]
+fn box_options_json_roundtrip_preserves_raw_kernel_layout() {
+    use crate::experimental::custom_kernel::{self, KernelOptions};
+
+    let mut options = BoxOptions::default();
+    custom_kernel::configure(
+        &mut options,
+        KernelOptions::new("/opt/kernel.raw")
+            .with_format(KernelFormat::Raw)
+            .with_load_address(0x10_0000)
+            .with_entry_address(0x10_0200)
+            .with_memory_size(0x80_0000),
+    );
+    let json = serde_json::to_string(&options).unwrap();
+    let decoded: BoxOptions = serde_json::from_str(&json).unwrap();
+    let kernel = decoded.advanced.kernel.unwrap();
+    assert_eq!(kernel.load_address, Some(0x10_0000));
+    assert_eq!(kernel.entry_address, Some(0x10_0200));
+    assert_eq!(kernel.memory_size, Some(0x80_0000));
+
+    // Legacy JSON without raw layout fields still deserializes cleanly.
+    let legacy = r#"{"path":"/opt/vmlinux","format":"elf"}"#;
+    let decoded_legacy: KernelOptions = serde_json::from_str(legacy).unwrap();
+    assert_eq!(decoded_legacy.load_address, None);
+    assert_eq!(decoded_legacy.entry_address, None);
+    assert_eq!(decoded_legacy.memory_size, None);
+}
+
+#[test]
+fn box_options_sanitize_enforces_engine_specific_kernel_rules() {
+    use crate::experimental::custom_kernel::{self, KernelOptions};
+
+    let dir = tempfile::tempdir().unwrap();
+    let raw = dir.path().join("kernel.raw");
+    let initramfs = dir.path().join("initramfs.cpio");
+    fs::write(&raw, b"flat-raw-kernel").unwrap();
+    fs::write(&initramfs, b"070701").unwrap();
+
+    // Default (Libkrun): Raw + cmdline/initramfs fails at sanitize() with Config.
+    let mut krun_raw_cmdline = BoxOptions::default();
+    custom_kernel::configure(
+        &mut krun_raw_cmdline,
+        KernelOptions::new(&raw)
+            .with_format(KernelFormat::Raw)
+            .with_command_line("console=ttyS0"),
+    );
+    assert!(matches!(
+        krun_raw_cmdline.sanitize(),
+        Err(BoxliteError::Config(_))
+    ));
+
+    // Default (Libkrun): Raw layout fields fail at sanitize() with Unsupported.
+    let mut krun_raw_layout = BoxOptions::default();
+    custom_kernel::configure(
+        &mut krun_raw_layout,
+        KernelOptions::new(&raw)
+            .with_format(KernelFormat::Raw)
+            .with_load_address(0x10_0000)
+            .with_entry_address(0x10_0000)
+            .with_memory_size(0x40_0000),
+    );
+    assert!(matches!(
+        krun_raw_layout.sanitize(),
+        Err(BoxliteError::Unsupported(_))
+    ));
+
+    // Native: PeGz fails at sanitize() with Unsupported.
+    let mut native_pegz = BoxOptions::default();
+    native_pegz.advanced.engine = Some(VmmKind::Native);
+    custom_kernel::configure(
+        &mut native_pegz,
+        KernelOptions::new(&raw).with_format(KernelFormat::PeGz),
+    );
+    assert!(matches!(
+        native_pegz.sanitize(),
+        Err(BoxliteError::Unsupported(_))
+    ));
+
+    // Native: Raw missing layout fields fails at sanitize() with Config listing missing names.
+    let mut native_raw_missing = BoxOptions::default();
+    native_raw_missing.advanced.engine = Some(VmmKind::Native);
+    custom_kernel::configure(
+        &mut native_raw_missing,
+        KernelOptions::new(&raw).with_format(KernelFormat::Raw),
+    );
+    let err = native_raw_missing.sanitize().unwrap_err();
+    assert!(
+        matches!(&err, BoxliteError::Config(m) if m.contains("load_address") && m.contains("entry_address") && m.contains("memory_size")),
+        "{err:?}"
+    );
+
+    // Native: Raw with all 3 layout fields + initramfs + cmdline succeeds at sanitize().
+    let mut native_raw_ok = BoxOptions::default();
+    native_raw_ok.advanced.engine = Some(VmmKind::Native);
+    custom_kernel::configure(
+        &mut native_raw_ok,
+        KernelOptions::new(&raw)
+            .with_format(KernelFormat::Raw)
+            .with_initramfs(&initramfs)
+            .with_command_line("console=hvc0")
+            .with_load_address(0x10_0000)
+            .with_entry_address(0x10_0000)
+            .with_memory_size(0x40_0000),
+    );
+    native_raw_ok.sanitize().unwrap();
 }
 
 #[test]
