@@ -3103,3 +3103,22 @@ With `OTEL_ENABLED=true`, the API starts its SDK before importing Nest and creat
 Run `make test:apps:api TEST_FILES='create-box-instrumentation|api-timing-traces|proxy-telemetry|boxlite-proxy.controller|boxlite-ws-proxy.service|database-telemetry|cache-metrics|api-request-telemetry|tracing-startup'` to verify the real in-memory OpenTelemetry histogram contracts, including asynchronous publish, transaction recursion, create/exec parentage, response completion, upstream connection/TTFB/error/timeout, WebSocket denial/handshake/socket termination, trace propagation, client disconnects, database pool/cache/transaction behavior, and HTTP request roots.
 
 The Backoffice OpenAPI reader is intentionally restricted to `otel_logs`; the added spans and histograms do not become queryable through that account. Querying them requires Backoffice support and a separately approved least-privilege reader for `otel_traces` and `otel_metrics_histogram`. See [the ClickHouse access guide](../infra/docs/clickhouse.md#query-scope-for-latency-measurements). A `503` from `/v1/telemetry/query` is an external Backoffice capability/configuration issue, not something the API's OTLP exporter can enable.
+
+### Runner selection attribution
+
+To count successful creates per runner, group successful `box.service_create` spans by `box.runner_id`.
+This includes warm-pool claims. Count `box.runner_select` separately: it records a selection before
+persistence, and a warm-pool hit reuses a runner without selecting one. The `box.persist_available_runner`
+and `box.warm_pool_claim` child spans identify the runner involved in each attempt.
+
+`findAvailableRunners` returns up to ten eligible runners ranked by availability score.
+Each API replica sorts them by ID and keeps separate round-robin counters for ordinary
+and privileged requests. Both start from the same randomized seed, with the privileged
+counter one step ahead. Each selection advances only its own counter.
+
+For example, suppose ordinary requests can use four runners and privileged requests can use two.
+Even when requests alternate, four ordinary selections visit all four runners and two privileged
+selections visit both eligible runners. This holds while each group has a stable candidate set.
+Different candidate sets within the same group still share a counter and can skip runners.
+The current deployment uses a single region. Revisit counter scope when the multi-region
+routing and deployment strategy is defined.
