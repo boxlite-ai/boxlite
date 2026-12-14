@@ -475,7 +475,12 @@ export class BoxliteBoxController {
                 id: box.id,
                 state: box.state,
                 errorReason: box.errorReason,
-                freshFromInsert: true,
+                // No freshFromInsert here, unlike the create flow: createBox
+                // notifies the runner before this wait begins, so a fast
+                // import failure can publish ERROR before the waiter
+                // registers its callback — pub/sub drops an event with no
+                // listener, and the post-subscribe re-read is the only prompt
+                // recovery.
               },
         ),
       )

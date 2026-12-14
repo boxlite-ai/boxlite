@@ -81,6 +81,9 @@ describe('AppModule registrations', () => {
     const throttlerOptions = await optionsFactory('throttler').useFactory(stubConfig)
 
     expect(businessOptions.options.enableAutoPipelining).toBe(true)
+    // PUBLISH must stay out of the batching: an aborted batch drops it, and
+    // the readiness waiters settle on that publish.
+    expect(businessOptions.options.autoPipeliningIgnoredCommands).toEqual(['publish'])
     expect(throttlerOptions.options?.enableAutoPipelining).toBeUndefined()
   })
 })

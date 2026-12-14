@@ -431,8 +431,11 @@ semantics:
   every event published after the snapshot. When the subscription still has
   to be set up — the first wait after boot, or after a failed subscription —
   the re-read runs, because pub/sub loses events published before its
-  SUBSCRIBE acknowledgement lands. The 2-second fresh-read timer stays armed
-  as the backstop, so correctness never depends on the skip.
+  SUBSCRIBE acknowledgement lands. The checkpoint-restore flow never stamps
+  the snapshot at all: it notifies the runner before the wait begins, so a
+  fast import failure can publish ERROR before the waiter registers its
+  callback. The 2-second fresh-read timer stays armed as the backstop, so
+  correctness never depends on the skip.
 - `RunnerService.findAvailableRunners` writes the candidate rows through to
   the per-id lookup and apiVersion caches (same anti-stale generation guard
   `findOne` uses), so BoxStartAction's re-read is served locally instead of a
@@ -442,7 +445,13 @@ semantics:
 - The business Redis client (not the throttler instance) enables ioredis
   `enableAutoPipelining`, merging same-tick commands into one socket flush;
   subscribe/multi/auth-class commands keep their direct path and manual
-  pipelines are unaffected.
+  pipelines are unaffected. `PUBLISH` is additionally pinned out of batching
+  (`BUSINESS_REDIS_AUTOPYPELINING_IGNORED_COMMANDS`): a pipelined batch that
+  loses the connection after a partial reply aborts its remaining commands
+  instead of re-sending them, and the readiness waiters settle on that
+  publish — a standalone `PUBLISH` rides the reconnect queue and is
+  delivered when the connection returns. Publishes are low-frequency, so the
+  batching win on the create path (DELs and EVALs) is untouched.
 
 ### Redis connection management
 

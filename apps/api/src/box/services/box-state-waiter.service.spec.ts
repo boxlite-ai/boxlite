@@ -143,6 +143,42 @@ describe('BoxStateWaiterService', () => {
     jest.useRealTimers()
   })
 
+  // A checkpoint restore can fail while its runner notification is still in
+  // flight: the ERROR event lands before the wait registers a callback, and
+  // pub/sub drops events for boxes with no listener. The immediate re-read —
+  // the checkpoint path hands the snapshot over unmarked for exactly this —
+  // is what surfaces the failure promptly instead of the 2s backstop.
+  it('recovers an ERROR that arrived before registration through the immediate re-read', async () => {
+    jest.useFakeTimers()
+    const { waiter, subscriber, boxService } = makeWaiter(BoxState.RESTORING)
+    // Warm the subscription the way a previous wait would have.
+    await (waiter as any).ensureSubscribed()
+    // The import fails and the event lands before the wait registers.
+    subscriber.emit(
+      'message',
+      BOX_EVENT_CHANNEL,
+      JSON.stringify({ box: { id: 'box-1', state: BoxState.ERROR, errorReason: 'checkpoint import failed' } }),
+    )
+    boxService.findOneByIdOrName.mockResolvedValue({
+      id: 'box-1',
+      state: BoxState.ERROR,
+      errorReason: 'checkpoint import failed',
+    })
+
+    const pending = waiter
+      .waitForStarted('box-1', 'org-1', 30, undefined, { id: 'box-1', state: BoxState.RESTORING })
+      .catch((error) => error)
+    await jest.advanceTimersByTimeAsync(0)
+
+    // The re-read ran on the cached lane and settled the failure before the
+    // 2s fresh-read backstop could fire.
+    expect(boxService.findOneByIdOrName).toHaveBeenCalledWith('box-1', 'org-1')
+    const error = await pending
+    expect(error).toBeInstanceOf(BoxReadinessError)
+    expect(error.getResponse()).toMatchObject({ code: 'BOX_STATE_TRANSITION_FAILED' })
+    jest.useRealTimers()
+  })
+
   it('attaches an error handler to the subscriber connection', async () => {
     const { waiter, subscriber } = makeWaiter()
     await waiter.waitForStarted('box-1', 'org-1', 1).catch(() => undefined)

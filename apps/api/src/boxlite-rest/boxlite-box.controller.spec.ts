@@ -385,6 +385,33 @@ describe('BoxliteBoxController creation diagnostics', () => {
     const initialBox = boxStateWaiter.waitForStarted.mock.calls[0][4]
     expect(initialBox).toMatchObject({ id: 'box-1', freshFromInsert: true })
   })
+
+  // The checkpoint flow is the opposite of create on purpose: createBox
+  // notifies the runner before the wait begins, so a fast import failure can
+  // publish ERROR before the waiter registers its callback and pub/sub drops
+  // it. The snapshot must stay unmarked so the post-subscribe re-read — not
+  // the 2s backstop — surfaces that failure.
+  it('hands the checkpoint snapshot to the waiter unmarked so the re-read runs', async () => {
+    const boxStateWaiter = { waitForStarted: jest.fn().mockRejectedValue(new Error('stop')) }
+    const checkpointRecoverService = {
+      createBox: jest.fn().mockResolvedValue({ id: 'box-9', state: BoxState.RESTORING }),
+    }
+    const controller = new BoxliteBoxController(
+      {} as any,
+      boxStateWaiter as any,
+      { resolveMaxCreatedBoxes: jest.fn().mockResolvedValue(10) } as any,
+      checkpointRecoverService as any,
+      {} as any,
+    )
+    const auth = { role: 'admin', organization: { id: 'org-1' }, organizationId: 'org-1' } as any
+
+    await expect(controller.createBox(auth, { checkpoint_id: 'cp-1' } as any, Context.user())).rejects.toBeDefined()
+
+    expect(boxStateWaiter.waitForStarted).toHaveBeenCalledTimes(1)
+    const initialBox = boxStateWaiter.waitForStarted.mock.calls[0][4]
+    expect(initialBox).toMatchObject({ id: 'box-9', state: BoxState.RESTORING })
+    expect(initialBox).not.toHaveProperty('freshFromInsert')
+  })
 })
 
 // Both settled outcomes can be artifacts of the deferred-admission race: the
