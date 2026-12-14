@@ -309,7 +309,20 @@ jobs:
         working-directory: apps
         env:
           YARN_NETWORK_CONCURRENCY: '4'
-        run: yarn install --immutable
+          # The regular setup-node cache is outside this experiment's cache path.
+          YARN_GLOBAL_FOLDER: ${{ runner.temp }}/apps-lint-yarn-cold-cache
+          YARN_ENABLE_GLOBAL_CACHE: 'true'
+        run: |
+          default_concurrency=$(yarn config get taskPoolConcurrency)
+          echo "Default Yarn task pool concurrency: $default_concurrency"
+          export YARN_TASK_POOL_CONCURRENCY=2
+          experiment_concurrency=$(yarn config get taskPoolConcurrency)
+          echo "Experiment Yarn task pool concurrency: $experiment_concurrency"
+          test "$experiment_concurrency" = 2
+          cache_folder=$(yarn config get cacheFolder)
+          echo "Experiment Yarn cache folder: $cache_folder"
+          test ! -e "$cache_folder"
+          yarn install --immutable
 
       - name: Run apps lint
         run: make lint:apps
