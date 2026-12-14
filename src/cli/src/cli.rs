@@ -332,7 +332,10 @@ const COMMAND_SCOPES: &[CommandScope] = &[
             ci_command_scope("list"),
             ci_command_scope("job"),
             ci_command_scope("status"),
-            ci_command_scope("connections"),
+            CommandScope {
+                children: &[ci_command_scope("list"), ci_command_scope("remove")],
+                ..ci_command_scope("connection")
+            },
             ci_command_scope("limit"),
         ],
     },

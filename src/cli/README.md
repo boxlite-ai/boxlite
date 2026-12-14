@@ -69,8 +69,8 @@ Use the current BoxLite organization's REST context for CI commands. Remote endp
 | `boxlite ci list -a -q` | IDs for all CI Boxes in the inventory, one per line. |
 | `boxlite ci job 149425331404 --repo boxlite-ai/boxlite` | Latest local job status, labels, run ID and confirmed Box ID. |
 | `boxlite ci status` | CI availability, occupied slots and effective slot limit. |
-| `boxlite ci connections` | Saved GitHub accounts, listener status and private-repository policy. |
-| `boxlite ci connections --remove boxlite-ai` | Disconnect the exact account in this organization. |
+| `boxlite ci connection list` | List saved GitHub accounts, listener status and private-repository policy. |
+| `boxlite ci connection remove boxlite-ai` | Disconnect the named GitHub account from this BoxLite organization. |
 | `boxlite ci limit` | Configured and effective CI limits. |
 
 Use `ci ls` as an alias for `ci list` and `--format json` or `--format yaml` for structured inventory. The CLI fetches successive inventory pages. Missing assignments display as `—` in tables and `null` in structured output.

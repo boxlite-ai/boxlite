@@ -28,8 +28,9 @@ enum CiCommand {
     Job(management::JobArgs),
     /// Show hosted CI availability and occupied slots.
     Status,
-    /// List saved GitHub connections or disconnect an account.
-    Connections(management::ConnectionArgs),
+    /// Manage GitHub connections for the selected BoxLite organization.
+    #[command(subcommand)]
+    Connection(management::ConnectionCommand),
     /// Show, set or reset the CI concurrency limit.
     Limit(management::LimitArgs),
 }
@@ -52,8 +53,8 @@ pub async fn execute(args: CiArgs, global: &GlobalFlags) -> anyhow::Result<()> {
         CiCommand::List(args) => list::execute(args, &management_api(global).await?).await,
         CiCommand::Job(args) => management::job(args, &management_api(global).await?).await,
         CiCommand::Status => management::status(&management_api(global).await?).await,
-        CiCommand::Connections(args) => {
-            management::connections(args, &management_api(global).await?).await
+        CiCommand::Connection(command) => {
+            management::connection(command, &management_api(global).await?).await
         }
         CiCommand::Limit(args) => management::limit(args, &management_api(global).await?).await,
     }

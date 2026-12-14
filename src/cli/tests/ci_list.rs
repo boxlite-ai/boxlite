@@ -256,7 +256,7 @@ async fn ci_management_uses_dashboard_routes_and_reports_confirmed_changes() {
         ),
         (&["status"], vec!["AVAILABLE", "SLOTS USED", "SLOTS LIMIT"]),
         (
-            &["connections"],
+            &["connection", "list"],
             vec!["GITHUB ACCOUNT", "ALLOW PRIVATE REPOSITORIES", "boxlite-ai"],
         ),
         (
@@ -267,7 +267,7 @@ async fn ci_management_uses_dashboard_routes_and_reports_confirmed_changes() {
         (&["limit", "0"], vec!["0"]),
         (&["limit", "--reset"], vec!["—", "8"]),
         (
-            &["connections", "--remove", "BOXLITE-AI"],
+            &["connection", "remove", "BOXLITE-AI"],
             vec!["Disconnected."],
         ),
     ] {
@@ -283,8 +283,8 @@ async fn ci_management_uses_dashboard_routes_and_reports_confirmed_changes() {
         }
     }
     for args in [
-        &["connections", "--remove", "boxlite"][..],
-        &["connections", "--remove", "ambiguous"],
+        &["connection", "remove", "boxlite"][..],
+        &["connection", "remove", "ambiguous"],
         &["limit", "0", "--reset"],
         &["limit", "-1"],
         &["job", "0", "--repo", "o/r"],
@@ -294,7 +294,7 @@ async fn ci_management_uses_dashboard_routes_and_reports_confirmed_changes() {
             "{args:?}"
         );
     }
-    let denied = cli(&["connections", "--remove", "denied"])
+    let denied = cli(&["connection", "remove", "denied"])
         .output()
         .await
         .unwrap();

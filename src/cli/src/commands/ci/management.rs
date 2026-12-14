@@ -1,6 +1,6 @@
 //! Read hosted CI management data with the same organization context as CI connect.
 use anyhow::{Context, bail};
-use clap::Args;
+use clap::{Args, Subcommand};
 use reqwest::Method;
 use serde::Deserialize;
 use tabled::Tabled;
@@ -19,12 +19,18 @@ pub(super) struct JobArgs {
     #[arg(long)]
     repo: String,
 }
-#[derive(Args, Debug)]
-pub(super) struct ConnectionArgs {
-    /// Disconnect a saved GitHub account by exact name.
-    #[arg(long, value_name = "ACCOUNT")]
-    remove: Option<String>,
+
+#[derive(Subcommand, Debug)]
+pub(super) enum ConnectionCommand {
+    /// List saved GitHub connections.
+    List,
+    /// Disconnect a GitHub account from this BoxLite organization.
+    Remove {
+        /// Exact GitHub account or organization name.
+        account: String,
+    },
 }
+
 #[derive(Args, Debug)]
 pub(super) struct LimitArgs {
     /// Maximum concurrent CI jobs. Zero pauses new admissions.
@@ -144,16 +150,19 @@ struct Connections {
     connections: Vec<Connection>,
 }
 
-pub(super) async fn connections(args: ConnectionArgs, api: &Api) -> anyhow::Result<()> {
+pub(super) async fn connection(command: ConnectionCommand, api: &Api) -> anyhow::Result<()> {
     let request = api.request(Method::GET, &["ci", "settings"])?;
     let settings: Connections = send(request)
         .await?
         .json()
         .await
         .context("Invalid CI connections")?;
-    let Some(account) = args.remove else {
-        println!("{}", create_table(settings.connections));
-        return Ok(());
+    let account = match command {
+        ConnectionCommand::List => {
+            println!("{}", create_table(settings.connections));
+            return Ok(());
+        }
+        ConnectionCommand::Remove { account } => account,
     };
     let mut matches = settings
         .connections
