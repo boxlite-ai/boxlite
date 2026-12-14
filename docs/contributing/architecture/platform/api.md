@@ -1512,11 +1512,9 @@ unchanged:
 | Permissions | The token's `scope` limited to [`MCP_OAUTH_SCOPES`](../../../../apps/api/src/mcp/mcp-oauth-policy.ts) (box, volume, image and template permissions), then to what the user's role holds; an owner holds all |
 
 [`McpScopeGuard`](../../../../apps/api/src/mcp/mcp-scope.guard.ts) checks every `tools/call` from
-an OAuth caller before it runs, for direct tools and both catalog invocation tools alike:
+an OAuth caller by tool name before dispatch.
 
-- An operation off `MCP_OAUTH_OPERATIONS` answers `403`: SSH keys, tunnels, network
-  rules, domains, export and import, registries, members and invitations stay API-key
-  only, since each grants access that outlives the token. New operations are denied
+- A name outside `MCP_OAUTH_OPERATIONS` answers `403`. New operations are denied
   until listed, and a spec fails until each v1 operation is classified.
 - An operation whose route declares a permission the token lacks
   (`RequiredOrganizationResourcePermissions`, read at startup; an `@All` route such
@@ -1524,22 +1522,20 @@ an OAuth caller before it runs, for direct tools and both catalog invocation too
   `WWW-Authenticate: Bearer error="insufficient_scope", scope="<granted> <missing>"`,
   so a client that re-authorizes keeps the scopes it had.
 
-Sign-in requests every MCP scope, as Supabase's MCP server does: the `401` challenge
-names no scope, so clients request the metadata's `scopes_supported`, which lists all
-of `MCP_OAUTH_SCOPES`. One consent then covers every allowlisted operation; step-up
-still covers a client or user that grants fewer. Whether a client completes step-up for the rest is
-checked per client on the dev tenant. API-key callers skip both checks; the key's own
-permissions apply in REST.
+A `401` challenge names no scope, so clients request every scope advertised in
+`scopes_supported`. This covers all registered tools when the user grants every
+scope. Clients with narrower grants may need to request additional scopes.
 
-**Tools.** `tools/list` returns 14 tools, each with a display title and complete behavior hints:
+Check each client's step-up flow on the dev tenant. API-key callers skip both
+OAuth checks and use the key's own REST permissions.
+
+**Tools.** `tools/list` returns 10 tools, each with a display title and complete behavior hints:
 
 | Tools | What they do |
 | --- | --- |
 | `createBox`, `listBoxes`, `getBox`, `startBox`, `stopBox`, `removeBox` | The box operations of the same `operationId` |
 | `startExecution`, `getExecution` | Run a command; with `wait` (default) the result carries `stdout`, `stderr`, `exit_code` and `complete` |
 | `uploadFiles`, `downloadFiles` | Tar archives as base64 (`body_base64`), up to 8 MiB; `/mcp` accepts JSON bodies up to 12 MiB for this, read only after the caller is authenticated, so an unauthenticated call gets its `401` (or `403` if it carries an `Origin` header) before any of the body is buffered; every other route keeps the default limit |
-| `list_api_endpoints`, `get_api_endpoint_schema` | Find and describe catalog operations, including the `invocationTool` for each operation |
-| `read_api_endpoint`, `write_api_endpoint` | Call safe HTTP operations or modifying operations respectively, by `operationId` |
 
 Each box tool sets all four MCP tool annotations in
 [`DIRECT_TOOLS`](../../../../apps/api/src/mcp/mcp-tools.ts), so hosts can prompt before destructive
@@ -1556,15 +1552,11 @@ calls and keep the read-only ones in a read-only mode:
 
 The schema ignores the destructive and idempotent hints on read-only tools. Idempotent
 describes the effect on the box, so a repeated `removeBox` counts even though it answers
-`404`. `list_api_endpoints` and `get_api_endpoint_schema` are read-only;
-`read_api_endpoint` accepts only GET, HEAD and OPTIONS; `write_api_endpoint` refuses those methods.
+`404`.
 
-Both handlers reject an operation in the wrong class before dispatch, and the existing OAuth and REST permission checks still apply.
-Generic writes advertise destructive, non-idempotent behavior because their actual effect depends on the selected operation.
-Reading execution output may mint a short-lived attach ticket inside the existing transport; it does not start a command or change guest data.
-
-The former mixed `invoke_api_endpoint` tool is removed. Clients must rediscover tools and use the catalog's `invocationTool` value;
-keeping a mixed compatibility alias would defeat the read/write boundary. REST operations and schemas are unchanged.
+Only entries in `DIRECT_TOOLS` are callable with either credential. The internal
+catalog supplies schemas for these tools and the attach ticket operation used by
+`startExecution`. Adding a REST route or granting a scope does not register a tool.
 
 The catalog is built at startup from [`openapi/box.openapi.yaml`](../../../../openapi/box.openapi.yaml),
 [`openapi/admin.openapi.yaml`](../../../../openapi/admin.openapi.yaml) and the product Swagger
@@ -1593,12 +1585,14 @@ The caller's token is never forwarded (MCP forbids token passthrough). The nonce
 process's memory; the socket lives in a fresh `0700` temporary directory, so a
 request never reaches another cluster worker. A delegated call is cut off, and the
 tool answers with an error, when its response passes 8 MiB, when it sends nothing
-for five minutes, or when the MCP client disconnects. `startExecution` with `wait`
-and `attachExecution` read output from the read-only attach WebSocket over the same
-Unix socket (so no TLS name or port is involved), authenticated by a one-time
-attach ticket; output printed before the attach is
-replayed from the runner's 256 KiB per-stream backlog. A wait that runs out returns
-`complete: false` with the output so far.
+for five minutes, or when the MCP client disconnects.
+
+With `wait` enabled, `startExecution` reads output over a read-only attach WebSocket
+on the same Unix socket. A one-time ticket authenticates the connection without
+a TLS name or port.
+
+The runner replays earlier output from its 256 KiB per-stream backlog.
+A wait that expires returns `complete: false` with the output so far.
 
 ## Runner API
 
