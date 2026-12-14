@@ -105,6 +105,20 @@ type OrganizationActivity = { createdAt: Date | null; modifiedAt: Date | null }
 type PendingOrganizationActivity = OrganizationActivity & { organizationId: string }
 type AdmissionLockBudget = { remainingMs: number }
 
+// A lifecycle transition is the control plane's bookkeeping, not tenant
+// activity: box_last_activity anchors the idle windows (auto stop, auto
+// delete), so advancing it on a transition restarts the window that write
+// serves — an auto-stop completion would defer the auto-delete by the stop's
+// own duration. Destroy transitions were excluded first (#3234); stopping
+// transitions follow the same rule. Entering STARTED still counts: a proxy
+// auto-resume is traffic and must re-arm the auto-stop window.
+const LIFECYCLE_STATES_THAT_ARE_NOT_ACTIVITY = [
+  BoxState.DESTROYING,
+  BoxState.DESTROYED,
+  BoxState.STOPPING,
+  BoxState.STOPPED,
+]
+
 @Injectable()
 export class BoxRepository extends BaseRepository<Box> implements OnModuleDestroy {
   private readonly logger = new Logger(BoxRepository.name)
@@ -528,7 +542,7 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
 
     const activityChanged =
       (previousBox.state !== box.state || previousBox.organizationId !== box.organizationId) &&
-      ![BoxState.DESTROYING, BoxState.DESTROYED].includes(box.state)
+      !LIFECYCLE_STATES_THAT_ARE_NOT_ACTIVITY.includes(box.state)
     const hasWhereOverrides = whereOrganizationId !== undefined || whereLifecycle !== undefined
     if (maxCreatedBoxes === undefined && !hasWhereOverrides && activityChanged) {
       // No admission budget, no pinned-lifecycle overrides, and an activity
@@ -902,7 +916,7 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
 
       if (
         (previousBox.state !== box.state || previousBox.organizationId !== box.organizationId) &&
-        ![BoxState.DESTROYING, BoxState.DESTROYED].includes(box.state)
+        !LIFECYCLE_STATES_THAT_ARE_NOT_ACTIVITY.includes(box.state)
       ) {
         await this.upsertLastActivity(entityManager, id, box.updatedAt)
       }

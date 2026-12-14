@@ -944,12 +944,28 @@ describe('BoxRepository.updateWhere', () => {
   )
 })
 
-describe('BoxRepository terminal activity', () => {
+describe('BoxRepository lifecycle activity exclusions', () => {
   function pendingDestroyBox() {
     return Object.assign(new Box('region-1', 'box-name'), {
       organizationId: 'org-1',
       state: BoxState.STARTED,
       desiredState: BoxDesiredState.DESTROYED,
+      pending: true,
+      createdAt: new Date('2026-01-01T00:00:00Z'),
+      updatedAt: new Date('2026-01-01T00:00:00Z'),
+    })
+  }
+
+  // The shapes the auto-stop chain writes: the stop action moves a pending
+  // STARTED row to STOPPING, and the STOP_BOX completion moves a pending
+  // STOPPING row to STOPPED. Neither is tenant activity — if either bumped
+  // box_last_activity, the auto-stop completion would restart the auto-delete
+  // window and the Box would outlive autoDelete by the stop's own duration.
+  function pendingStopBox(state: BoxState) {
+    return Object.assign(new Box('region-1', 'box-name'), {
+      organizationId: 'org-1',
+      state,
+      desiredState: BoxDesiredState.STOPPED,
       pending: true,
       createdAt: new Date('2026-01-01T00:00:00Z'),
       updatedAt: new Date('2026-01-01T00:00:00Z'),
@@ -972,6 +988,22 @@ describe('BoxRepository terminal activity', () => {
     },
   )
 
+  it.each([
+    { enters: BoxState.STOPPING, from: BoxState.STARTED },
+    { enters: BoxState.STOPPED, from: BoxState.STOPPING },
+  ])('does not upsert lifecycle activity when updateWhere enters $enters', async ({ enters, from }) => {
+    const { repo, findOne, entityManager } = makeRepository(jest.fn())
+    const box = pendingStopBox(from)
+    findOne.mockResolvedValue(box)
+
+    await repo.updateWhere(box.id, {
+      updateData: { state: enters },
+      whereCondition: { state: from, pending: true },
+    })
+
+    expect(entityManager.upsert).not.toHaveBeenCalled()
+  })
+
   it('does not upsert lifecycle activity when update enters DESTROYED', async () => {
     const { repo, entityManager } = makeRepository()
     const box = pendingDestroyBox()
@@ -979,6 +1011,31 @@ describe('BoxRepository terminal activity', () => {
     await repo.update(box.id, { updateData: { state: BoxState.DESTROYED }, entity: box })
 
     expect(entityManager.upsert).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    { enters: BoxState.STOPPING, from: BoxState.STARTED },
+    { enters: BoxState.STOPPED, from: BoxState.STOPPING },
+  ])('does not bump lifecycle activity when update enters $enters', async ({ enters, from }) => {
+    const { repo, query, entityManager } = makeRepository()
+    const box = pendingStopBox(from)
+
+    await repo.update(box.id, { updateData: { state: enters }, entity: box })
+
+    expect(entityManager.upsert).not.toHaveBeenCalled()
+    expect(query).not.toHaveBeenCalled()
+  })
+
+  it('still bumps lifecycle activity when update enters STARTED', async () => {
+    const { repo, query } = makeRepository()
+    query.mockResolvedValue([{ id: 'box-name', updatedAt: new Date() }])
+    const box = pendingStopBox(BoxState.STARTING)
+    box.desiredState = BoxDesiredState.STARTED
+
+    await repo.update(box.id, { updateData: { state: BoxState.STARTED, errorReason: null }, entity: box })
+
+    expect(query).toHaveBeenCalledTimes(1)
+    expect(query.mock.calls[0][0]).toContain('INSERT INTO box_last_activity')
   })
 })
 
