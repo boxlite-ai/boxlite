@@ -675,6 +675,32 @@ func TestFileUploadCreateFailureReleasesReservation(t *testing.T) {
 		}
 	})
 
+	t.Run("request_canceled_during_prepare", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		sessions := NewFileUploadSessions(t.Context(), func(context.Context, string, string, bool) (fileUploadTarget, error) {
+			cancel() // The guest probe can succeed after the caller disconnects.
+			return fileUploadTarget{lifetime: t.Context()}, nil
+		})
+		router := gin.New()
+		sessions.Register(router.Group("/v1/boxes"))
+
+		req := newUploadCreateRequest("org", "user", "box", `{"path":"/target"}`)
+		res := uploadTestResponse(router, req.WithContext(ctx))
+		sessions.mu.Lock()
+		uploads, pending, orgs := len(sessions.uploads), sessions.pendingAll, len(sessions.pendingOrg)
+		sessions.mu.Unlock()
+		if ctx.Err() == nil || res.Code == http.StatusCreated || uploads != 0 || pending != 0 || orgs != 0 {
+			t.Errorf("canceled create: err=%v status=%d uploads=%d pendingAll=%d len(pendingOrg)=%d", ctx.Err(), res.Code, uploads, pending, orgs)
+		}
+		for i := range 4 {
+			res := uploadTestResponse(router, newUploadCreateRequest("org", "user", "box", `{"path":"/target"}`))
+			if res.Code != http.StatusCreated {
+				t.Fatalf("create %d after cancellation: status=%d body=%s", i, res.Code, res.Body)
+			}
+		}
+	})
+
 	t.Run("canceled_lifetime", func(t *testing.T) {
 		canceledCtx, cancel := context.WithCancel(t.Context())
 		cancel()

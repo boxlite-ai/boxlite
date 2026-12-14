@@ -694,8 +694,10 @@ a session is canceled or expires.
   existing sessions against the global (`16` active / `1024` records) and
   per-organization (`4` active / `256` records) limits. Exceeding any limit
   returns `429` (`upload_capacity`, `Retry-After: 5`) without calling `prepare`.
-  A `defer` atomically releases the reservation if `prepare` fails, panics, or
-  returns an already-canceled incarnation lifetime (`errUploadBoxStopped`).
+  If `prepare` fails or panics, a deferred cleanup releases the reservation.
+  After `prepare` succeeds, `create` releases the reservation and checks both
+  the request and the VM incarnation under the same lock. If either has been
+  canceled, it publishes no session. Published sessions outlive the request.
 
 Run the focused handler tests with
 `make test:apps:runner FILTER=TestFileUpload RACE=1`

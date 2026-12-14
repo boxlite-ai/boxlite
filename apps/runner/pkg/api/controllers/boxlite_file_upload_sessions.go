@@ -220,19 +220,22 @@ func (m *FileUploadSessions) create(ctx *gin.Context) {
 	}
 
 	m.mu.Lock()
+	m.releasePendingLocked(owner.organization)
+	reserved = false
 	if target.lifetime != nil && target.lifetime.Err() != nil {
-		m.releasePendingLocked(owner.organization)
-		reserved = false
 		m.mu.Unlock()
 		respondUploadError(ctx, errUploadBoxStopped)
+		return
+	}
+	if err := ctx.Request.Context().Err(); err != nil {
+		m.mu.Unlock()
+		respondUploadError(ctx, err)
 		return
 	}
 	id := uuid.NewString()
 	session := newFileUploadSession(m.ctx, owner, target.copy)
 	session.bindTarget(target)
 	m.uploads[id] = session
-	m.releasePendingLocked(owner.organization)
-	reserved = false
 	m.mu.Unlock()
 	ctx.JSON(http.StatusCreated, gin.H{"upload_id": id, "chunk_size_bytes": fileUploadChunkBytes})
 }
