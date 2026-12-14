@@ -178,6 +178,7 @@ func (s *fileUploadSession) terminalLocked(state uploadState, err error) {
 	s.state, s.err, s.terminalAt = state, retainUploadError(err), s.now()
 	clear(s.queue)
 	s.queue = nil
+	s.copy, s.box = nil, fileUploadTarget{}
 	cause := s.err
 	if errors.Is(err, errUploadCancelled) {
 		cause = errUploadCancelled
@@ -267,14 +268,14 @@ func (s *fileUploadSession) finishAppend(ctx context.Context, chunk []byte) (uin
 	s.refreshExpiryLocked(now)
 	if !s.worker {
 		s.worker = true
-		go s.runCopy()
+		go s.runCopy(s.copy)
 	}
 	s.notifyLocked()
 	return s.offset, nil
 }
 
-func (s *fileUploadSession) runCopy() {
-	err := s.copy(s.ctx, s)
+func (s *fileUploadSession) runCopy(copyIn func(context.Context, io.Reader) error) {
+	err := copyIn(s.ctx, s)
 	unlock := s.lockBoxCommit()
 	defer unlock()
 	s.mu.Lock()

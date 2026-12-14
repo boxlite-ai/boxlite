@@ -646,6 +646,8 @@ a bounded `4 × 1 MiB` queue (`fileUploadSlots = 4`, `fileUploadChunkBytes = 1 M
   queue, `Read` returns `io.EOF` so the guest extractor can finalize; repeated
   `complete` calls during `completing` return `errUploadFinishing`, and terminal
   results (including bounded retained errors) replay on subsequent checks.
+  Terminal sessions release the queue and references to the upload target, so
+  replaying a result does not acquire the VM incarnation's commit lock.
   `abort` transitions `receiving` to `cancelled` and is idempotent on
   `cancelled`.
 - **Timeouts and slow-consumer progress:** A session tracks a 1-minute idle

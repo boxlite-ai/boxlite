@@ -201,6 +201,64 @@ func TestFileUploadSessionBackpressureRequestCancelReleasesAppend(t *testing.T) 
 	_ = s.abort()
 }
 
+func TestFileUploadSessionIdleExpiryReleasesTargetAndBlockedAppend(t *testing.T) {
+	clock := newFakeUploadClock(time.Now())
+	var locks atomic.Int32
+	target := fileUploadTarget{
+		lifetime: t.Context(),
+		lockCommit: func() func() {
+			locks.Add(1)
+			return func() {}
+		},
+		copy: func(ctx context.Context, _ io.Reader) error {
+			<-ctx.Done()
+			return context.Cause(ctx)
+		},
+	}
+	s := newFileUploadSessionWithClock(t.Context(), uploadOwner{}, target.copy, clock.Now)
+	s.bindTarget(target)
+	var offset uint64
+	for range fileUploadSlots {
+		offset = appendUploadChunk(t, s, offset, []byte("slot"))
+	}
+	blocked := make(chan error, 1)
+	go func() { blocked <- s.beginAppend(t.Context(), offset) }()
+	waitForSessionCondition(t, s, time.Second, func() bool { return s.appending })
+
+	s.mu.Lock()
+	s.expireLocked(clock.Advance(fileUploadIdle))
+	s.mu.Unlock()
+	select {
+	case err := <-blocked:
+		if !errors.Is(err, errUploadState) {
+			t.Fatalf("blocked append = %v, want errUploadState", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("idle expiry did not wake blocked append")
+	}
+	waitForSessionCondition(t, s, time.Second, func() bool { return !s.worker && !s.appending })
+
+	before := locks.Load()
+	err := s.complete(t.Context(), offset)
+	if err == nil {
+		t.Fatal("completion succeeded after idle expiry")
+	}
+	if class, _ := uploadErrorDetails(err); class.code != "upload_timeout" {
+		t.Fatalf("replayed completion = %q, want upload_timeout", class.code)
+	}
+	if locks.Load() != before {
+		t.Error("replaying a timeout acquired the box commit lock")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.queue != nil {
+		t.Error("expired session retained queued data")
+	}
+	if s.copy != nil || s.box.copy != nil || s.box.lifetime != nil {
+		t.Error("expired session retained the upload target")
+	}
+}
+
 func TestFileUploadSessionSlowReadRefreshesNextExpiryWhileReceiving(t *testing.T) {
 	t0 := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
 	clock := newFakeUploadClock(t0)
