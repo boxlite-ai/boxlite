@@ -980,6 +980,111 @@ fn save_rejects_outstanding_deferred_chains() {
 }
 
 #[test]
+fn save_rewound_records_the_deferred_tail_as_never_taken() {
+    let memory = memory();
+    let mut queues = prepared(ready_queue(), false, false, &memory);
+    for head in 0..3 {
+        write_desc(&memory, head, DATA, 4, 0, 0);
+        add_chain(&memory, head);
+    }
+    assert!(!queues.drain(0, |_| Ok(Completion::Deferred)).unwrap());
+    let outstanding = Some(SnapshotError::DeferredChains { queue: 0, count: 3 });
+    assert_eq!(queues.save().err(), outstanding);
+
+    let saved = queues.save_rewound(0, &[0, 1, 2]).unwrap();
+    assert_eq!(saved[0].next_avail, 0);
+    assert_eq!(saved[0].next_used, 0);
+    // The live queue keeps its chains and cursor.
+    assert_eq!(queues.state(0).unwrap().next_avail, 3);
+    assert_eq!(queues.save().err(), outstanding);
+    // Every held chain must be rewound, in take order.
+    assert_eq!(queues.save_rewound(0, &[0, 1]).err(), outstanding);
+    assert_eq!(queues.save_rewound(0, &[2, 1, 0]).err(), outstanding);
+    assert_eq!(queues.state(0).unwrap().next_avail, 3);
+
+    // A delivered frame leaves the remaining chains a valid tail.
+    assert!(queues.complete(0, 0, 60).unwrap());
+    let saved = queues.save_rewound(0, &[1, 2]).unwrap();
+    assert_eq!(saved[0].next_avail, 1);
+    assert_eq!(saved[0].next_used, 1);
+
+    // A restored queue re-collects exactly the remaining heads, in order.
+    let mut restored =
+        VirtQueues::restore(&saved, &[SIZE], false, false, Arc::clone(&memory).into()).unwrap();
+    let mut heads = Vec::new();
+    restored
+        .drain(0, |chain| {
+            heads.push(chain.head_index());
+            Ok(Completion::Deferred)
+        })
+        .unwrap();
+    assert_eq!(heads, [1, 2]);
+    assert_eq!(restored.state(0).unwrap().next_avail, 3);
+}
+
+#[test]
+fn save_rewound_rejects_deferred_chains_on_another_queue() {
+    let memory = memory();
+    let mut queues = VirtQueues::prepare(
+        vec![ready_queue(), ready_queue_at(DESC2, AVAIL2, USED2)],
+        &[SIZE, SIZE],
+        false,
+        false,
+        Arc::clone(&memory).into(),
+    )
+    .unwrap();
+    write_desc(&memory, 0, DATA, 4, 0, 0);
+    add_chain(&memory, 0);
+    write_desc_at(&memory, DESC2, 0, DATA, 4, 0, 0);
+    add_chain_at(&memory, AVAIL2, 0);
+    queues.drain(0, |_| Ok(Completion::Deferred)).unwrap();
+    queues.drain(1, |_| Ok(Completion::Deferred)).unwrap();
+
+    assert_eq!(
+        queues.save_rewound(0, &[0]).err(),
+        Some(SnapshotError::DeferredChains { queue: 1, count: 1 })
+    );
+    assert!(queues.complete(1, 0, 4).unwrap());
+    let saved = queues.save_rewound(0, &[0]).unwrap();
+    assert_eq!(saved[0].next_avail, 0);
+    assert_eq!(saved[1].next_avail, 1);
+}
+
+#[test]
+fn save_rewound_replays_a_tail_across_a_ring_wrap() {
+    let memory = memory();
+    let mut queues = prepared(ready_queue(), false, false, &memory);
+    // Six completed chains move the cursor to ring index 6; four deferred
+    // chains then cross the wrap (ring indices 6, 7, 0, 1).
+    for head in 0..6 {
+        write_desc(&memory, head, DATA, 4, 0, 0);
+        add_chain(&memory, head);
+    }
+    assert!(queues.drain(0, |_| Ok(Completion::Used(4))).unwrap());
+    for head in [6, 7, 0, 1] {
+        add_chain(&memory, head);
+    }
+    queues.drain(0, |_| Ok(Completion::Deferred)).unwrap();
+    assert_eq!(queues.state(0).unwrap().next_avail, 10);
+
+    // The cursor is a raw counter; the ring index is its remainder.
+    let saved = queues.save_rewound(0, &[6, 7, 0, 1]).unwrap();
+    assert_eq!(saved[0].next_avail, 6);
+    assert_eq!(saved[0].next_used, 6);
+    let mut restored =
+        VirtQueues::restore(&saved, &[SIZE], false, false, Arc::clone(&memory).into()).unwrap();
+    let mut heads = Vec::new();
+    restored
+        .drain(0, |chain| {
+            heads.push(chain.head_index());
+            Ok(Completion::Deferred)
+        })
+        .unwrap();
+    assert_eq!(heads, [6, 7, 0, 1]);
+    assert_eq!(restored.state(0).unwrap().next_avail, 10);
+}
+
+#[test]
 fn restore_rejects_count_max_size_and_event_idx_mismatches() {
     let memory = memory();
     let state = prepared(ready_queue(), false, false, &memory)

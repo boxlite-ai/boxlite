@@ -607,7 +607,7 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
       region: 'local',
       name: randomUUID(),
       apiKey: runner.apiKey,
-      apiUrl: runner.apiUrl!,
+      apiUrl: runner.apiUrl,
       apiVersion: '0',
     })
     await primary.getRepository(Runner).insert(assignedRunner)

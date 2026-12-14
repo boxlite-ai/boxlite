@@ -72,8 +72,6 @@ describe('BoxLite REST routing', () => {
               checkpoint: { archivePrefix: 'gs://checkpoint-test/', enabled: true },
               volume: {
                 filestoreInstances: { instances: [] },
-                readOnlyEnabled: true,
-                typedMountsEnabled: true,
               },
             }),
           ),

@@ -87,8 +87,8 @@ function ApiKeyForm({
   const initialized = useRef(false)
   const generation = useRef(0)
   const pending = useRef(false)
-  const availablePermissions: Permission[] = SUPPORTED_API_KEY_PERMISSIONS.filter(
-    (permission) => grantedPermissions.includes(permission),
+  const availablePermissions: Permission[] = SUPPORTED_API_KEY_PERMISSIONS.filter((permission) =>
+    grantedPermissions.includes(permission),
   )
   const permissionsSignature = [...availablePermissions].sort().join(',')
   const invalid = selected.filter((permission) => !availablePermissions.includes(permission))

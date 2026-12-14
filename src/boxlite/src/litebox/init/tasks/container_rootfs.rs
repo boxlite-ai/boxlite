@@ -82,6 +82,7 @@ impl PipelineTask<InitCtx> for ContainerRootfsTask {
         let mut ctx = ctx.lock().await;
         ctx.container_image_config = Some(container_image_config);
         ctx.container_disk = Some(disk);
+        ctx.guard.set_resolved_image(resolved_image.clone());
         ctx.resolved_image = resolved_image;
 
         Ok(())

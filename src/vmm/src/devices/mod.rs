@@ -26,7 +26,7 @@ use self::{console::ConsoleWriter, x86_64::add_legacy_devices};
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use crate::{
     chipset::ChipsetBuilder,
-    config::{DiskConfig, FsConfig, VmConfig},
+    config::{DiskConfig, FsConfig, NetConfig, VmConfig, VsockConfig},
     error::Result,
     hotplug::{HotplugMemory, HotplugWindow},
     memory::ReclaimPolicy,
@@ -50,8 +50,8 @@ pub(crate) enum Filesystem<'a> {
 }
 
 /// Adds the snapshot-capable devices in fixed slot order: the legacy platform
-/// devices, disks, reporting balloon and optional virtio-fs. Boot and cold
-/// restore share this helper so MMIO base addresses and GSIs match.
+/// devices, disks, reporting balloon, optional virtio-fs, vsock and virtio-net.
+/// Boot and cold restore share this order so MMIO base addresses and GSIs match.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) fn add_restorable_devices(
     chipset: &mut ChipsetBuilder,
@@ -59,6 +59,8 @@ pub(crate) fn add_restorable_devices(
     disks: &[DiskConfig],
     filesystem: Option<Filesystem<'_>>,
     console: ConsoleWriter,
+    vsock: Option<&VsockConfig>,
+    network: Option<&NetConfig>,
 ) -> Result<(Slots, Vec<Slot>)> {
     add_legacy_devices(chipset, console, Box::new(cmos::host_clock))?;
 
@@ -81,12 +83,28 @@ pub(crate) fn add_restorable_devices(
             Filesystem::Restored(config) => fs::restore_filesystem(chipset, ctx, config, slot),
         })?;
     }
+    if let Some(vsock) = vsock {
+        let device = crate::virtio::vsock::Vsock::bind(vsock).map_err(crate::Error::Vsock)?;
+        add_slot_device(&mut slots, &mut used, |slot| {
+            mmio::add_device(chipset, ctx, "vsock", slot, Arc::new(Mutex::new(device)))
+        })?;
+    }
+    if let Some(network) = network {
+        let device = net::Net::new(network.path.clone(), network.mac);
+        add_slot_device(&mut slots, &mut used, |slot| {
+            mmio::add_device(
+                chipset,
+                ctx,
+                "virtio-net",
+                slot,
+                Arc::new(Mutex::new(device)),
+            )
+        })?;
+    }
     Ok((slots, used))
 }
 
-/// Adds every device the configuration names, in slot order: the devices
-/// [`add_restorable_devices`] builds, then optional vsock, network, console
-/// and virtio-mem.
+/// Adds the restorable devices in slot order, then optional console and virtio-mem.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) fn add_all<H: boxlite_hypervisor::Vm + Send + Sync + 'static>(
     chipset: &mut ChipsetBuilder,
@@ -102,25 +120,9 @@ pub(crate) fn add_all<H: boxlite_hypervisor::Vm + Send + Sync + 'static>(
         &config.disks,
         config.filesystem.as_ref().map(Filesystem::Configured),
         console.clone(),
+        config.vsock.as_ref(),
+        config.network.as_ref(),
     )?;
-    if let Some(vsock) = &config.vsock {
-        let device = crate::virtio::vsock::Vsock::bind(vsock).map_err(crate::Error::Vsock)?;
-        add_slot_device(&mut slots, &mut used, |slot| {
-            mmio::add_device(chipset, &ctx, "vsock", slot, Arc::new(Mutex::new(device)))
-        })?;
-    }
-    if let Some(network) = &config.network {
-        let device = net::Net::new(network.path.clone(), network.mac);
-        add_slot_device(&mut slots, &mut used, |slot| {
-            mmio::add_device(
-                chipset,
-                &ctx,
-                "virtio-net",
-                slot,
-                Arc::new(Mutex::new(device)),
-            )
-        })?;
-    }
     if config.virtio_console {
         add_slot_device(&mut slots, &mut used, |slot| {
             virtio_console::add(chipset, &ctx, slot, console)

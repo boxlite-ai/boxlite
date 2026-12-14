@@ -152,7 +152,7 @@ handle.
 `devices::net::Net::new(socket_path, mac)` implements an internal RX/TX queue
 pair over the Linux gvproxy QEMU stream. It compiles on Unix for socket tests;
 macOS gvproxy uses a different wire protocol. `Vm::new` attaches Net when
-`VmConfig.network` is present. Snapshots of device state remain unsupported.
+`VmConfig.network` is present.
 
 - Device ID 1, RX queue 0, TX queue 1, up to 256 entries each; only MAC is
   offered by Net. The unchanged transport owns VERSION_1 negotiation.
@@ -176,11 +176,37 @@ macOS gvproxy uses a different wire protocol. `Vm::new` attaches Net when
 
 Completion interrupts follow the unchanged queue facade. Its current dependency
 ignores the ordinary NO_INTERRUPT flag without EVENT_IDX; fixing that shared
-behavior is a separate task. Net does not claim stopped or whole-VM snapshots.
+behavior is a separate task.
+
+Snapshots advertise `Stopped`. `quiesce` leaves pending socket I/O for the
+worker to resume. `save_state` returns `InvalidState` while a TX frame is in
+flight.
+
+`save_state` records the queue cursors with the prefetched RX chains as never
+taken (`VNET` v1) and the MAC, so the source keeps its buffers. `restore_state`
+requires the same MAC, reconnects to the configured gvproxy path and
+re-prefetches RX from the restored rings. A gvproxy instance closes its listener
+after the first connection, so a restore beside the source needs a fresh one
+through `RestoreConfig::network`.
+
+With four RX heads prefetched and one completed, the source retains the three
+pending heads while a restored device collects them from the saved cursor:
+
+```text
+Source Net: live RX cursor 4, pending heads 1–3
+    | save_state: leave the live cursor and pending heads intact
+    v
+VNET snapshot: saved RX cursor 1 + MAC
+    | restore_state + RestoreConfig::network
+    v
+Restored Net: re-prefetch heads 1–3 <--> fresh gvproxy
+```
 
 Run `make test:unit:vmm` and `make clippy:vmm`. Tests exercise real Unix sockets,
 guest RAM, descriptor chains, backpressure, reset, the unchanged MMIO
-transport, and continuation on the production shared worker. They do not qualify the real gvproxy bridge or a Linux guest.
+transport, and continuation on the production shared worker. They do not
+qualify the real gvproxy bridge; `make test:integration:vmm:linux` runs a Linux
+guest through the `gvproxy-e2e` helper across pause/export/resume/restore.
 See the [design study](../../docs/contributing/investigations/2026-11-02-vmm-virtio-net.md)
 for the scope and interface trade-offs.
 
@@ -623,11 +649,53 @@ Stopping the worker generation precedes reset, so callbacks cannot write old
 guest buffers after reset. Replenished RX resumes output and deferred TX;
 WouldBlock, missing credit and full output do not continually self-schedule.
 
-Like virtio-net, snapshots advertise `Unsupported`: active and inactive
-`save_state` and `restore_state` reject snapshots. The default `quiesce` succeeds
-without draining buffered traffic or releasing activation; reset/drop retain
-their existing cleanup. There is no serialization, RestoreContext extension
-or active-VM restore.
+Snapshots advertise `Stopped`. `quiesce` succeeds without draining traffic or
+releasing activation; `save_state` refuses while guest TX packets wait for host
+capacity.
+
+`save_state` records the queue cursors with the prefetched RX chains as never
+taken (`VSKT` v1). It also saves the CID, the start of the host port range and
+one identity per live flow, queued RST or undelivered reset. Each identity is
+exactly 10 bytes: little-endian `u32` guest and host ports and the guest's
+`u16` socket type.
+
+A queued RST therefore keeps the socket type the guest used. The 384-identity
+bound leaves room for queue and transport metadata in the 4096-byte MMIO
+snapshot envelope.
+
+`restore_state` rebuilds an empty backend with the saved identities as a reset
+backlog. While the backlog lasts, the device delivers one RST per posted RX
+buffer and does not collect guest TX. A new REQUEST for an inherited flow
+therefore reaches the backend only after that flow's RST:
+
+```mermaid
+sequenceDiagram
+    participant Guest as Guest sockets
+    participant Device as vsock device
+    participant Host as Host backend
+    Note over Guest,Host: Source: pause and export
+    Guest->>Device: posts RX buffers and kicks
+    Device->>Device: collects RX, defers the heads
+    Device->>Host: live flows keep their sockets
+    Device->>Device: quiesce, then save_rewound(RX) and identities
+    Note over Guest,Host: Restored VM
+    Device->>Device: restore_state: empty backend, reset backlog
+    Device->>Guest: one RST per posted RX buffer
+    Guest->>Device: next RX kick
+    Device->>Device: backlog empty, collects guest TX
+    Device->>Host: a new REQUEST opens a fresh flow
+```
+
+A starved backlog waits for the guest's next RX kick, and a re-export during
+delivery carries the remaining identities. `RestoreConfig::vsock` must repeat
+the source's CID and connect mappings; its listen paths must be free.
+
+On Linux 6.12.110, a reset reaches a connecting socket as `ECONNRESET`; an
+established socket reads EOF after its buffered data drains.
+
+The KVM test holds three established sockets at export and checks their closure,
+reconnection of the main flow and source progress. It also refuses a restore
+beside the paused source. No KVM test yet cuts a connect at the device's RESPONSE.
 
 `make test:unit:vmm FILTER=vsock` checks encoding, packet bounds, guest-memory
 scatter delivery, real Unix stream/listener readiness, and registration cleanup
@@ -642,11 +710,17 @@ and REQUEST/SHUTDOWN TX completion withheld at full output capacity, then
 resumed in order exactly once after RX replenishment. RST tests cover immediate
 TX-head completion at capacity, socket and registration cleanup, isolated output
 discard, and resumption of following TX without RX replenishment. They also cover
-malformed chains, activation rollback and Unsupported snapshots. MMIO tests use
+malformed chains, activation rollback, stopped snapshot round trips, reset
+backlog bounds and re-export, and TX-in-flight refusal. MMIO tests use
 the production shared worker, including a host burst and EOF without new kicks
 or writes. Vsock tests also check private notification coalescing, preparation
 and reset cleanup. These are local
 socket and guest-memory tests; real-guest qualification remains separate.
+
+Snapshot tests share the device harness for ring ownership and event delivery.
+They re-export and restore a partially delivered reset backlog, checking that
+guest TX stays untouched until every inherited flow has received its RST.
+The KVM test covers source continuity and real guest socket closure and reconnect.
 
 ## Lifecycle
 
@@ -668,7 +742,7 @@ device-less test helper returns
 
 `request_pause()` requires a snapshot-capable chipset (see
 [Exporting a paused VM](#exporting-a-paused-vm)). If the VM includes any
-unsupported device (`virtio-net`, `vsock`, or `virtio-mem`), it
+unsupported device (`virtio-mem`), it
 returns `Error::Control` with
 `ControlReason::UnsupportedDevice`.
 
@@ -760,13 +834,13 @@ On Linux x86_64, call `control.export(state_path, memory_path)` from a control
 thread while a snapshot-capable VM is paused.
 
 Snapshot support is determined by the composed chipset: `Serial8250`, `CmosRtc`,
-`I8042`, `VirtioBalloon`, `VirtioBlk`, `VirtioConsole`, and active `Fs` support stop-and-copy
-snapshots. Block devices support raw or qcow2 images and inactive `FEATURES_OK`
-states without `DRIVER_OK`.
+`I8042`, `VirtioBalloon`, `VirtioBlk`, `VirtioConsole`, `Net`, `Vsock`, and active `Fs`
+support stop-and-copy snapshots. Block devices support raw or qcow2 images and
+inactive `FEATURES_OK` states without `DRIVER_OK`.
 
 Unactivated fs export and inactive fs restore are refused. VMs configured with
-`virtio-net`, `vsock`, or `virtio-mem` reject `request_pause`
-and `export` with `ControlReason::UnsupportedDevice`. Other hosts return
+`virtio-mem` reject `request_pause` and `export` with
+`ControlReason::UnsupportedDevice`. Other hosts return
 `ControlReason::Unsupported`.
 
 Other handles can observe the pause during capture and I/O. A competing
@@ -834,8 +908,9 @@ imports the files written by `control.export(state_path, memory_path)`. The
 constructor checks the exact file boundaries, machine state, `RestoreConfig`
 disk and filesystem layout, and KVM GPA limit.
 The constructor loads and registers RAM, then attaches devices in boot slot
-order: legacy devices, `config.disks`, reporting balloon, and `config.filesystem`,
-then `virtio-console` when the state file holds its snapshot.
+order: legacy devices, `config.disks`, reporting balloon, `config.filesystem`,
+`config.vsock`, and `config.network`, then `virtio-console` when the state file
+holds its snapshot.
 It preserves the kernel command line, pauses virtio workers, and restores all
 saved device states while paused. Each active `virtio-blk` slot validates its
 saved `block_id` and disk geometry so swapped slots are rejected; verifying
@@ -871,7 +946,7 @@ On Linux x86_64 with read/write `/dev/kvm`, run
 file under the temporary directory and requires matching free temporary disk
 space. Run `make test:integration:vmm:linux` with `VMM_KERNEL` set to a readable
 `vmlinux` for the Linux round trips, including raw and qcow2 virtio-blk and
-virtio-console pause/export/resume/restore E2E tests.
+virtio-console, virtio-net and virtio-vsock pause/export/resume/restore E2E tests.
 
 ## Long-mode entry
 

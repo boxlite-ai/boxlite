@@ -109,8 +109,8 @@ describe('RegionService query cache', () => {
     regionRepository.findOne.mockResolvedValueOnce(stale).mockResolvedValueOnce(fresh)
     const save = jest.fn().mockResolvedValue(undefined)
     const dataSource = makeWriteSource(service)
-    dataSource.transaction = jest.fn(async (cb: (em: { save: (region: unknown) => Promise<unknown> }) => Promise<void>) =>
-      cb({ save }),
+    dataSource.transaction = jest.fn(
+      async (cb: (em: { save: (region: unknown) => Promise<unknown> }) => Promise<void>) => cb({ save }),
     )
 
     await service.findOne('region-1')
@@ -146,8 +146,9 @@ describe('RegionService query cache', () => {
     const { service, regionRepository } = makeService(true)
     regionRepository.findOne.mockResolvedValue(null)
     const dataSource = makeWriteSource(service)
-    dataSource.transaction = jest.fn(async (cb: (em: { save: (region: unknown) => Promise<unknown> }) => Promise<void>) =>
-      cb({ save: jest.fn(async (region: unknown) => region) }),
+    dataSource.transaction = jest.fn(
+      async (cb: (em: { save: (region: unknown) => Promise<unknown> }) => Promise<void>) =>
+        cb({ save: jest.fn(async (region: unknown) => region) }),
     )
     ;(service as any).eventEmitter = { emitAsync: jest.fn().mockResolvedValue(undefined) }
 

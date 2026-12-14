@@ -1,6 +1,4 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
-import type { OrganizationPlan, Plan } from '@/billing-api'
-import { LocalStorageKey } from '@/enums/LocalStorageKey'
 import { getLocalStorageItem, setLocalStorageItem } from './local-storage'
 
 const EXPLORING_USE_CASE = {
@@ -57,40 +55,32 @@ export const FIRST_RUN_USE_CASES = [
   EXPLORING_USE_CASE,
 ] as const
 export type FirstRunUseCase = (typeof FIRST_RUN_USE_CASES)[number]['id']
-export interface FirstRunWelcome {
-  organizationName: string
-  useCase: FirstRunUseCase | null
-  note: string
-  completedAt?: number | null
+function welcomeKey(userId: string, organizationId: string) {
+  return `boxlite:welcome:${userId}:${organizationId}`
 }
 
-export type WelcomeSubscriptionScope = { userId: string; organizationId: string }
-
-export function isPaidSelfServePlan(plan: Plan): plan is Plan & { priceMonthlyCents: number } {
-  return (
-    plan.selfServe &&
-    plan.priceMonthlyCents !== null &&
-    Number.isSafeInteger(plan.priceMonthlyCents) &&
-    plan.priceMonthlyCents > 0
-  )
-}
-
-export function isActivePlan(plan: OrganizationPlan | null, planId: string) {
-  return plan?.planId === planId && plan.status === 'active'
-}
-
-export function recordWelcomeCompletion(userId: string, organizationId: string, welcome?: FirstRunWelcome): number {
-  const key = `boxlite:welcome:${userId}:${organizationId}`
-  const completedAt = Date.now()
-  let saved = welcome
-  if (!saved) {
-    try {
-      saved = JSON.parse(getLocalStorageItem(key) ?? 'null')
-    } catch {
-      /* Invalid progress must not block completion after checkout. */
-    }
+/** Whether this browser recorded a finished Welcome for the user and organization. */
+export function hasCompletedWelcome(userId: string, organizationId: string): boolean {
+  try {
+    const progress = JSON.parse(getLocalStorageItem(welcomeKey(userId, organizationId)) ?? 'null')
+    return (
+      typeof progress?.completedAt === 'number' && Number.isFinite(progress.completedAt) && progress.completedAt > 0
+    )
+  } catch {
+    // Unreadable progress counts as unfinished, so Welcome can still be completed.
+    return false
   }
-  setLocalStorageItem(key, JSON.stringify({ ...saved, completedAt }))
-  setLocalStorageItem(`${LocalStorageKey.SkipOnboardingPrefix}${userId}`, 'true')
+}
+
+export function recordWelcomeCompletion(userId: string, organizationId: string): number {
+  const key = welcomeKey(userId, organizationId)
+  const completedAt = Date.now()
+  let saved: unknown
+  try {
+    saved = JSON.parse(getLocalStorageItem(key) ?? 'null')
+  } catch {
+    // Invalid progress must not block completion.
+  }
+  setLocalStorageItem(key, JSON.stringify({ ...(typeof saved === 'object' ? saved : null), completedAt }))
   return completedAt
 }

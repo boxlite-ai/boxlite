@@ -24,7 +24,10 @@
 //! [`VirtQueues::save`] and [`VirtQueues::restore`] snapshot and restore the
 //! dense queue set via [`QueueState`] (with [`QueueSnapshot`] as the serde
 //! mirror), rejecting outstanding deferred chains on save and validating queue
-//! geometry, feature alignment, and guest-memory bounds on restore.
+//! geometry, feature alignment, and guest-memory bounds on restore. A device
+//! that takes every chain of a queue as deferred may record them as never
+//! taken with [`VirtQueues::save_rewound`], which moves only the saved cursor
+//! back.
 
 use std::{fmt, mem::size_of};
 
@@ -445,6 +448,50 @@ impl VirtQueues {
             });
         }
         Ok(self.queues.iter().map(Queue::state).collect())
+    }
+
+    /// Returns the saved state of every queue, recording queue `index` as if
+    /// the chains `heads` had never been taken.
+    ///
+    /// `heads` must be exactly the deferred chains of `index`, in take order.
+    /// The device must take every chain of that queue as deferred and complete
+    /// in take order: the chains are then the last consumed ring entries, and
+    /// the avail ring's `queue size` slots keep the driver from wrapping onto
+    /// their entries while they are outstanding, so a restored device reads
+    /// the same heads back. A queue with inline or out-of-order completions
+    /// must not be saved this way. The saved `next_avail` moves back by
+    /// `heads.len()`; the live queue is untouched, and the source keeps its
+    /// chains. A mismatch, and any deferred chain on another queue, fails with
+    /// [`SnapshotError::DeferredChains`] and changes nothing.
+    pub(crate) fn save_rewound(
+        &self,
+        index: usize,
+        heads: &[u16],
+    ) -> Result<Vec<QueueState>, SnapshotError> {
+        let deferred = self
+            .deferred
+            .get(index)
+            .ok_or(SnapshotError::InvalidState("virtio queue index"))?;
+        if deferred.as_slice() != heads {
+            return Err(SnapshotError::DeferredChains {
+                queue: index,
+                count: deferred.len(),
+            });
+        }
+        if let Some((queue, deferred)) = self
+            .deferred
+            .iter()
+            .enumerate()
+            .find(|(queue, deferred)| *queue != index && !deferred.is_empty())
+        {
+            return Err(SnapshotError::DeferredChains {
+                queue,
+                count: deferred.len(),
+            });
+        }
+        let mut states: Vec<QueueState> = self.queues.iter().map(Queue::state).collect();
+        states[index].next_avail = states[index].next_avail.wrapping_sub(heads.len() as u16);
+        Ok(states)
     }
 
     /// Returns the current state of queue `index`, if it exists.

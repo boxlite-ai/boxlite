@@ -80,7 +80,7 @@ import { CloudAppModule } from './cloud-app/cloud-app.module'
     }),
     TypeOrmModule.forRootAsync({
       inject: [TypedConfigService],
-      dataSourceFactory: async (options) => new MigrationDataSource(options!),
+      dataSourceFactory: async (options) => new MigrationDataSource(options),
       useFactory: (configService: TypedConfigService) => {
         return {
           type: 'postgres',

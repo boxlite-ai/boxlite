@@ -9,9 +9,10 @@ import { AnalyticsService } from './services/analytics.service'
 
 import { ConsoleAnalyticsController } from './console-analytics.controller'
 import { AnalyticsConsentService } from './services/analytics-consent.service'
+import { PostHogRelayController } from './posthog-relay.controller'
 
 @Module({
-  controllers: [ConsoleAnalyticsController],
+  controllers: [ConsoleAnalyticsController, PostHogRelayController],
   providers: [AnalyticsService, AnalyticsConsentService],
   exports: [AnalyticsService],
 })

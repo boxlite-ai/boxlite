@@ -199,7 +199,10 @@ describe('ApiKeyService revocation cache invalidation', () => {
 
 describe('ApiKeyService ensureApiKeyValue tombstone clearing', () => {
   function makeEnsureService(existing: object | null) {
-    const repository = { findOne: jest.fn().mockResolvedValue(existing), save: jest.fn(async (entity: object) => entity) }
+    const repository = {
+      findOne: jest.fn().mockResolvedValue(existing),
+      save: jest.fn(async (entity: object) => entity),
+    }
     const redis = { set: jest.fn().mockResolvedValue('OK'), del: jest.fn().mockResolvedValue(1) }
     const service = new ApiKeyService(repository as never, {} as never, redis as never, {} as never)
     const warn = jest.spyOn((service as any).logger, 'warn').mockImplementation(() => undefined)
@@ -232,7 +235,9 @@ describe('ApiKeyService ensureApiKeyValue tombstone clearing', () => {
     const { service, redis, warn } = makeEnsureService(null)
     redis.del.mockRejectedValue(new Error('Redis unavailable'))
 
-    await expect(service.ensureApiKeyValue('org-1', 'user-1', 'ci', [], 'blk_test_value', {} as never)).resolves.toBeDefined()
+    await expect(
+      service.ensureApiKeyValue('org-1', 'user-1', 'ci', [], 'blk_test_value', {} as never),
+    ).resolves.toBeDefined()
 
     expect(warn).toHaveBeenCalledWith(expect.stringContaining('api-key:revoked'))
   })

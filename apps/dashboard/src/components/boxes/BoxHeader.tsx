@@ -86,67 +86,65 @@ export function BoxHeader({
               <Skeleton className="h-8 w-8" />
             </div>
           ) : box ? (
-            <>
-              <div className="flex items-center gap-2">
-                {writePermitted && (
-                  <ButtonGroup>
-                    {isStartable(box) && !box.recoverable && (
-                      <Button variant="secondary" size="sm" onClick={onStart} disabled={actionsDisabled}>
-                        {mutations.start ? <Spinner className="size-4" /> : <Play className="size-4" />}
-                        Start
+            <div className="flex items-center gap-2">
+              {writePermitted && (
+                <ButtonGroup>
+                  {isStartable(box) && !box.recoverable && (
+                    <Button variant="secondary" size="sm" onClick={onStart} disabled={actionsDisabled}>
+                      {mutations.start ? <Spinner className="size-4" /> : <Play className="size-4" />}
+                      Start
+                    </Button>
+                  )}
+                  {isStoppable(box) && (
+                    <Button variant="secondary" size="sm" onClick={onStop} disabled={actionsDisabled}>
+                      {mutations.stop ? <Spinner className="size-4" /> : <Square className="size-4" />}
+                      Stop
+                    </Button>
+                  )}
+                  {isRecoverable(box) && (
+                    <Button variant="secondary" size="sm" onClick={onRecover} disabled={actionsDisabled}>
+                      {mutations.recover ? <Spinner className="size-4" /> : <Wrench className="size-4" />}
+                      Recover
+                    </Button>
+                  )}
+                  <DropdownMenu>
+                    <DropdownMenuTrigger asChild>
+                      <Button variant="outline" size="icon-sm" aria-label="More actions">
+                        <MoreHorizontal className="size-4" />
                       </Button>
-                    )}
-                    {isStoppable(box) && (
-                      <Button variant="secondary" size="sm" onClick={onStop} disabled={actionsDisabled}>
-                        {mutations.stop ? <Spinner className="size-4" /> : <Square className="size-4" />}
-                        Stop
-                      </Button>
-                    )}
-                    {isRecoverable(box) && (
-                      <Button variant="secondary" size="sm" onClick={onRecover} disabled={actionsDisabled}>
-                        {mutations.recover ? <Spinner className="size-4" /> : <Wrench className="size-4" />}
-                        Recover
-                      </Button>
-                    )}
-                    <DropdownMenu>
-                      <DropdownMenuTrigger asChild>
-                        <Button variant="outline" size="icon-sm" aria-label="More actions">
-                          <MoreHorizontal className="size-4" />
-                        </Button>
-                      </DropdownMenuTrigger>
-                      <DropdownMenuContent align="end" className="w-48">
-                        <DropdownMenuGroup className="sm:hidden">
-                          <DropdownMenuItem onClick={onRefresh} disabled={isFetching}>
-                            Refresh
-                          </DropdownMenuItem>
+                    </DropdownMenuTrigger>
+                    <DropdownMenuContent align="end" className="w-48">
+                      <DropdownMenuGroup className="sm:hidden">
+                        <DropdownMenuItem onClick={onRefresh} disabled={isFetching}>
+                          Refresh
+                        </DropdownMenuItem>
+                        <DropdownMenuSeparator />
+                      </DropdownMenuGroup>
+                      {deletePermitted && (
+                        <>
                           <DropdownMenuSeparator />
-                        </DropdownMenuGroup>
-                        {deletePermitted && (
-                          <>
-                            <DropdownMenuSeparator />
-                            <DropdownMenuGroup>
-                              <DropdownMenuItem variant="destructive" onClick={onDelete} disabled={actionsDisabled}>
-                                Delete
-                              </DropdownMenuItem>
-                            </DropdownMenuGroup>
-                          </>
-                        )}
-                      </DropdownMenuContent>
-                    </DropdownMenu>
-                  </ButtonGroup>
-                )}
-                <Button
-                  variant="ghost"
-                  size="icon-sm"
-                  onClick={onRefresh}
-                  disabled={isFetching}
-                  title="Refresh"
-                  className="hidden sm:inline-flex"
-                >
-                  {isFetching ? <Spinner className="size-4" /> : <RefreshCw className="size-4" />}
-                </Button>
-              </div>
-            </>
+                          <DropdownMenuGroup>
+                            <DropdownMenuItem variant="destructive" onClick={onDelete} disabled={actionsDisabled}>
+                              Delete
+                            </DropdownMenuItem>
+                          </DropdownMenuGroup>
+                        </>
+                      )}
+                    </DropdownMenuContent>
+                  </DropdownMenu>
+                </ButtonGroup>
+              )}
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                onClick={onRefresh}
+                disabled={isFetching}
+                title="Refresh"
+                className="hidden sm:inline-flex"
+              >
+                {isFetching ? <Spinner className="size-4" /> : <RefreshCw className="size-4" />}
+              </Button>
+            </div>
           ) : null}
         </div>
       </div>

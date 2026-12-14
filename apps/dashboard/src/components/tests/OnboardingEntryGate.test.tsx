@@ -21,7 +21,7 @@ vi.mock('@/hooks/queries/billingQueries', () => ({ useOwnerWalletQuery: () => ({
 vi.mock('@/hooks/useSuspensionBanner', () => ({ useSuspensionBanner: () => {} }))
 vi.mock('@/components/VerifyEmailDialog', () => ({ VerifyEmailDialog: () => null }))
 vi.mock('@/components/ui/sonner', () => ({ Toaster: () => null }))
-vi.mock('@/components/OnboardingDialogHost', () => ({ OnboardingDialogHost: () => null }))
+vi.mock('@/components/first-run/WelcomeDialog', () => ({ WelcomeDialog: () => null }))
 vi.mock('@/components/Sidebar', () => ({
   Sidebar: ({ children }: { children: ReactNode }) => (
     <>
@@ -58,7 +58,6 @@ async function mount(path = '/dashboard/boxes') {
         element: <Dashboard />,
         children: [
           { path: 'boxes', element: <h1>Boxes content</h1> },
-          { path: 'welcome', element: <h1>Welcome content</h1> },
           { path: 'keys', element: <h1>Keys content</h1> },
           { path: 'quickstart', element: <h1>Quickstart content</h1> },
         ],
@@ -96,10 +95,29 @@ it.each(['/dashboard/boxes', '/dashboard/boxes/', '/DASHBOARD/BOXES', '/dashboar
     expect(document.body.textContent).not.toContain('Boxes content')
     await act(async () => resolve({ data: { total: 0 } }))
     await flush()
-    expect(router.state.location.pathname).toBe('/dashboard/welcome')
-    expect(document.querySelector('nav')).toBeNull()
+    expect(router.state.location.pathname).toBe('/dashboard/quickstart')
+    expect(document.body.textContent).toContain('Quickstart content')
   },
 )
+it.each([
+  ['an API key', () => api.apiKeyApi.listApiKeys.mockResolvedValue({ data: [{ id: 'key' }] })],
+  ['a dismissal in this browser', () => localStorage.setItem('SkipOnboarding_user', 'true')],
+])('setup entry sends an owner with no Boxes to Quickstart despite %s', async (_, arrange) => {
+  arrange()
+  const router = await mount()
+  await flush()
+  await flush()
+  expect(router.state.location.pathname).toBe('/dashboard/quickstart')
+})
+it('setup entry shows Boxes to an owner whose only Box is stopped', async () => {
+  api.boxApi.listBoxesPaginated.mockResolvedValue({ data: { total: 1 } })
+  const router = await mount()
+  await flush()
+  await flush()
+  expect(router.state.location.pathname).toBe('/dashboard/boxes')
+  expect(document.body.textContent).toContain('Boxes content')
+  expect(api.apiKeyApi.listApiKeys).not.toHaveBeenCalled()
+})
 it('setup entry keeps read failures recoverable without showing Console', async () => {
   api.boxApi.listBoxesPaginated.mockRejectedValueOnce(new Error('offline'))
   await mount()
@@ -138,23 +156,6 @@ it('setup entry keeps an explicit onboarding request after deep-link admission',
     await router.navigate('/dashboard/boxes?onboarding=1')
   })
   expect(document.body.textContent).toContain('Quickstart content')
-})
-
-it('setup entry does not admit Console just because Welcome was opened', async () => {
-  const router = await mount('/dashboard/welcome')
-  api.boxApi.listBoxesPaginated.mockImplementation(() => new Promise(() => {}))
-  await act(async () => {
-    await router.navigate('/dashboard/boxes')
-  })
-  expect(document.querySelector('nav')).toBeNull()
-  expect(document.body.textContent).toContain('Loading')
-})
-
-it.each(['/dashboard/welcome/', '/DASHBOARD/WELCOME'])('setup entry keeps the Welcome header for %s', async (path) => {
-  await mount(path)
-  expect(document.body.textContent).toContain('Welcome content')
-  expect(document.querySelector('nav')).toBeNull()
-  expect(document.body.textContent).toContain('GET STARTED WITH BOXLITE')
 })
 
 it('setup entry admits non-owner members without owner-only reads', async () => {
