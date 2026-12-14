@@ -342,6 +342,53 @@ rollout is incomplete (old pods do not delete snapshot keys on STOP/DELETE).
 Run `make test:apps:api TEST_FILES='box-lookup-cache|checkpoint\.service|box\.service'`
 to exercise the write-through, the read guard and the admission lookup.
 
+### Create-path fencing, capability reads, migrations and credential locks
+
+The CREATE_BOX job fence (`JobService.insertJobAtSnapshot`) pins the insert to
+the committed Box version it was dispatched from. A speculative first dispatch
+snapshots the Box while its admission is still pending, so that fence accepts
+one legitimate race: the `pending -> admitted` transition. This works because
+`transitionCreationAdmission` stamps `updatedAt` and `creationAdmissionUpdatedAt`
+from one DB-computed value — the exact-equality branch matches only while the
+admission write is the row's last write, and every later write re-bumps
+`updatedAt` alone and fences the insert again. An admitted or rejected
+snapshot, and the DESTROY_BOX fence, keep the exact-version predicate.
+
+`RunnerAdapterV2` instances live for one dispatch, so their runner-report
+reads (`runnerInfo`, filestore support) go through `RunnerCapabilityCacheService`,
+a process-local 3s singleflighted cache (`RUNNER_CAPABILITY_CACHE_TTL_MS`
+overrides the window; `0` disables the cache). A revocation learned by this
+replica retires the entry at once via `RunnerService.invalidateRunnerCache`;
+other replicas catch up within the TTL, inside the 60s healthcheck freshness
+the callers already gate on.
+
+Startup migrations run inside the TypeORM `dataSourceFactory`
+(`advisory-locked-migrations.ts`) under a session-level
+`pg_advisory_lock('BOXL','MIGR')`, so concurrent Cloud Run instances serialize
+instead of racing `CREATE INDEX CONCURRENTLY` against each other. The lock
+waits up to `MIGRATION_LOCK_TIMEOUT_MS` (default 120s) on a dedicated pg
+connection, released by PostgreSQL itself if the holder dies. The hot-path
+index migration keeps the previous indexes until every replacement is
+`indisvalid`, so an aborted build fails loudly and the failed (unrecorded)
+migration safely rebuilds on the next boot; one-off repairs of a broken
+deployment are a manual ops runbook, not a migration. A summary log line under
+the `StartupMigrations` context reports the boot's pool-setup, lock-wait and
+executor durations plus the executed migration names. Two boundaries: the lock
+is cooperative within one image version — a rollback or an old-image scale-up
+runs the previous boot path without it (recorded migrations make that a
+millisecond no-op), and the ops CLI (`migrations/data-source.ts
+migration:run`) bypasses it entirely, so manual repairs during a running
+deployment should respect that. A migration slower than
+`MIGRATION_LOCK_TIMEOUT_MS` makes the other replicas fail their boot and retry
+until it finishes; raise the knob for deliberately long index builds.
+
+A speculative create whose image is proxy-routed still owes the registry
+credential its shared lock while the Box is invisible. That insert runs as one
+autocommit statement (`BoxRepository.insertBoxWithCredentialLock`): the
+credential `FOR SHARE NOWAIT`, the Box row and its activity marker commit in a
+single round trip, so deletion fails with the usual conflict for exactly the
+statement's duration instead of a four-round-trip transaction's.
+
 ## HTTP forwarding to runners
 
 The REST controller owns one HTTP proxy for execution, file, metrics and SSH

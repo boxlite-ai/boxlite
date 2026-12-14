@@ -67,6 +67,21 @@ async function reachedBeforeCompletion(gate: ReturnType<typeof barrier>, task: P
   ])
 }
 
+// Retries the probe until it stops throwing, so a concurrent statement can be
+// observed mid-flight without sleeping a fixed guess.
+async function pollFor(probe: () => Promise<void>, timeoutMs = 30_000) {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    try {
+      await probe()
+      return
+    } catch (error) {
+      if (Date.now() >= deadline) throw error
+      await new Promise((resolve) => setTimeout(resolve, 100))
+    }
+  }
+}
+
 describeIfDatabase('Registry credential mutations (integration, real Postgres)', () => {
   let creatorDb: DataSource
   let deleterDb: DataSource
@@ -418,50 +433,100 @@ describeIfDatabase('Registry credential mutations (integration, real Postgres)',
     await expect(create(undefined, 'python')).resolves.toBeDefined()
   })
 
-  it.each([undefined, 10])(
-    'rejects deletion while creation has not committed its box (box limit %s)',
-    async (limit) => {
-      const gate = barrier()
-      const transaction = creatorDb.transaction.bind(creatorDb)
-      const spy = jest.spyOn(creatorDb, 'transaction').mockImplementation(async (...args: unknown[]) => {
-        const persist = args[args.length - 1] as (manager: EntityManager) => Promise<unknown>
-        const gated = async (manager: EntityManager) => {
-          const insert = manager.insert.bind(manager)
-          manager.insert = async (target, entity) => {
-            const result = await insert(target, entity)
-            if (target === Box) await gate.pause()
-            return result
-          }
-          // A callback-free insert writes the Box and its activity marker as one
-          // CTE through query(), so the barrier must sit on that statement too.
-          const query = manager.query.bind(manager)
-          manager.query = async (sql: unknown, ...parameters: unknown[]) => {
-            const result = await query(sql, ...parameters)
-            if (typeof sql === 'string' && sql.includes('INSERT INTO box_last_activity')) await gate.pause()
-            return result
-          }
-          return persist(manager)
+  it('rejects deletion while a transactional creation has not committed its box (box limit 10)', async () => {
+    const gate = barrier()
+    const transaction = creatorDb.transaction.bind(creatorDb)
+    const spy = jest.spyOn(creatorDb, 'transaction').mockImplementation(async (...args: unknown[]) => {
+      const persist = args[args.length - 1] as (manager: EntityManager) => Promise<unknown>
+      const gated = async (manager: EntityManager) => {
+        const insert = manager.insert.bind(manager)
+        manager.insert = async (target, entity) => {
+          const result = await insert(target, entity)
+          if (target === Box) await gate.pause()
+          return result
         }
-        return typeof args[0] === 'string' ? transaction(args[0] as IsolationLevel, gated) : transaction(gated)
-      })
-      const creating = outcome(create(limit))
+        // A callback-free insert writes the Box and its activity marker as one
+        // CTE through query(), so the barrier must sit on that statement too.
+        const query = manager.query.bind(manager)
+        manager.query = async (sql: unknown, ...parameters: unknown[]) => {
+          const result = await query(sql, ...parameters)
+          if (typeof sql === 'string' && sql.includes('INSERT INTO box_last_activity')) await gate.pause()
+          return result
+        }
+        return persist(manager)
+      }
+      return typeof args[0] === 'string' ? transaction(args[0] as IsolationLevel, gated) : transaction(gated)
+    })
+    const creating = outcome(create(10))
+    try {
+      await reachedBeforeCompletion(gate, creating)
+      const result = await outcome(registries.delete(organization.id, credential.id))
+      expect(result.error).toBeInstanceOf(ConflictException)
+      expect(store.destroy).not.toHaveBeenCalled()
+    } finally {
+      gate.release()
+      await creating
+      spy.mockRestore()
+    }
+    expect((await creating).error).toBeUndefined()
+    expect(await creatorDb.getRepository(RegistryCredential).count()).toBe(1)
+    const created = (await creating).value
+    if (!created) throw new Error('Expected the pending box to commit')
+    await expect(registries.delete(organization.id, credential.id)).rejects.toThrow(created.id)
+  })
+
+  // The callback-free proxy path no longer opens a transaction: the shared
+  // credential lock, the Box row and its activity marker are one autocommit
+  // statement. Prove the lock is held while that statement is still running —
+  // a window a post-statement spy hook cannot observe — by stalling the Box
+  // insert inside a BEFORE INSERT trigger and firing the deletion against it.
+  it('rejects deletion while a single-statement creation holds the credential lock', async () => {
+    const barrierKey = 424242
+    const holder = creatorDb.createQueryRunner()
+    await holder.connect()
+    try {
+      await holder.query('SELECT pg_advisory_lock($1)', [barrierKey])
+      await creatorDb.query(`
+        CREATE OR REPLACE FUNCTION pause_box_insert_for_test() RETURNS trigger AS $func$
+        BEGIN
+          PERFORM pg_advisory_lock(${barrierKey});
+          RETURN NEW;
+        END;
+        $func$ LANGUAGE plpgsql
+      `)
+      await creatorDb.query(
+        'CREATE TRIGGER pause_box_insert_for_test BEFORE INSERT ON box FOR EACH ROW EXECUTE FUNCTION pause_box_insert_for_test()',
+      )
+
+      const creating = outcome(create(undefined))
       try {
-        await reachedBeforeCompletion(gate, creating)
+        // The statement is mid-flight once its trigger waits on the barrier.
+        await pollFor(async () => {
+          const waits = await deleterDb.query(
+            'SELECT 1 FROM pg_locks WHERE locktype = $1 AND NOT granted AND objid = $2',
+            ['advisory', barrierKey],
+          )
+          if (waits.length === 0) throw new Error('creation statement has not reached the barrier yet')
+        })
         const result = await outcome(registries.delete(organization.id, credential.id))
         expect(result.error).toBeInstanceOf(ConflictException)
         expect(store.destroy).not.toHaveBeenCalled()
       } finally {
-        gate.release()
-        await creating
-        spy.mockRestore()
+        await holder.query('SELECT pg_advisory_unlock($1)', [barrierKey]).catch(() => undefined)
+        await creatorDb.query('DROP TRIGGER IF EXISTS pause_box_insert_for_test ON box')
+        await creatorDb.query('DROP FUNCTION IF EXISTS pause_box_insert_for_test()')
       }
-      expect((await creating).error).toBeUndefined()
-      expect(await creatorDb.getRepository(RegistryCredential).count()).toBe(1)
-      const created = (await creating).value
-      if (!created) throw new Error('Expected the pending box to commit')
-      await expect(registries.delete(organization.id, credential.id)).rejects.toThrow(created.id)
-    },
-  )
+
+      // The whole statement commits as one unit once the barrier opens.
+      const created = await creating
+      if (!created.value) throw new Error(`single-statement creation failed: ${String(created.error)}`)
+      expect(await creatorDb.getRepository(Box).count()).toBe(1)
+      // After the lock released, the deletion sees the committed Box and refuses.
+      await expect(registries.delete(organization.id, credential.id)).rejects.toThrow(created.value.id)
+    } finally {
+      await holder.release()
+    }
+  }, 60_000)
 
   it.each([undefined, 10])('rejects a proxy ref resolved before deletion completed (box limit %s)', async (limit) => {
     const gate = barrier()

@@ -2,6 +2,7 @@ import { RunnerAdapterV2 } from './runnerAdapter.v2'
 import { JobType } from '../enums/job-type.enum'
 import { resolveNestedVirtualization } from './nested-virtualization-policy'
 import { RunnerState } from '../enums/runner-state.enum'
+import { RunnerCapabilityCacheService } from '../services/runner-capability-cache.service'
 
 describe('V2 optional nesting contract', () => {
   function fixture(report: Record<string, unknown> = {}) {
@@ -56,5 +57,18 @@ describe('V2 optional nesting contract', () => {
     await adapter.startBox('box', 'token', {})
     expect(repository.findOne).not.toHaveBeenCalled()
     for (const call of jobs.createJob.mock.calls) expect(call[5]).not.toHaveProperty('nestedVirtualization')
+  })
+
+  // Production adapters come from ModuleRef.create with the capability cache
+  // injected; a burst must then read the runner report once per replica, not
+  // once per dispatch.
+  it('serves a concurrent burst of capability reads from one report lookup', async () => {
+    const { adapter, repository } = fixture()
+    Object.assign(adapter, { capabilityCache: new RunnerCapabilityCacheService() })
+
+    const reports = await Promise.all(Array.from({ length: 10 }, () => adapter.runnerInfo()))
+
+    expect(reports.every((info) => info.nestedVirtualizationEnabled === true)).toBe(true)
+    expect(repository.findOne).toHaveBeenCalledTimes(1)
   })
 })

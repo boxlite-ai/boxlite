@@ -32,6 +32,7 @@ import { TypedConfigModule } from './config/typed-config.module'
 import { NotificationModule } from './notification/notification.module'
 import { WebhookModule } from './webhook/webhook.module'
 import { CustomNamingStrategy } from './common/utils/naming-strategy.util'
+import { createAdvisoryLockedDataSource } from './database/advisory-locked-migrations'
 import { MaintenanceMiddleware } from './common/middleware/maintenance.middleware'
 import { AuditModule } from './audit/audit.module'
 import { HealthModule } from './health/health.module'
@@ -51,6 +52,46 @@ import { ClickHouseModule } from './clickhouse/clickhouse.module'
 import { BoxliteRestModule } from './boxlite-rest/boxlite-rest.module'
 import { McpModule } from './mcp/mcp.module'
 import { CloudAppModule } from './cloud-app/cloud-app.module'
+import type { DataSourceOptions } from 'typeorm'
+
+// Exported for the wiring spec: the advisory lock only protects production if
+// this exact object reaches TypeORM — its own migrations runner stays off and
+// every execution goes through the session-locked factory below.
+export function typeOrmModuleOptions(configService: TypedConfigService) {
+  const shouldRunMigrations = configService.get('runMigrations') || !configService.getOrThrow('production')
+  return {
+    type: 'postgres' as const,
+    host: configService.getOrThrow('database.host'),
+    port: configService.getOrThrow('database.port'),
+    username: configService.getOrThrow('database.username'),
+    password: configService.getOrThrow('database.password'),
+    database: configService.getOrThrow('database.database'),
+    autoLoadEntities: true,
+    migrations: [join(__dirname, 'migrations/**/*-migration.{ts,js}')],
+    migrationsTransactionMode: 'each' as const,
+    migrationsRun: shouldRunMigrations,
+    // Migrations execute inside dataSourceFactory under a session advisory
+    // lock, so TypeORM never runs them unlocked during initialize(). The one
+    // exception is SKIP_CONNECTIONS, which keeps producing an uninitialized
+    // DataSource exactly as before (nothing initializes it in that mode).
+    dataSourceFactory: (options?: DataSourceOptions) =>
+      createAdvisoryLockedDataSource({ ...options, migrationsRun: shouldRunMigrations }),
+    namingStrategy: new CustomNamingStrategy(),
+    manualInitialization: configService.get('skipConnections'),
+    ssl: configService.get('database.tls.enabled')
+      ? {
+          rejectUnauthorized: configService.get('database.tls.rejectUnauthorized'),
+        }
+      : undefined,
+    extra: poolClientOptions(configService.get('database.pool')),
+    cache: {
+      type: 'ioredis' as const,
+      ignoreErrors: true,
+      options: configService.getRedisConfig({ keyPrefix: 'typeorm:' }),
+    },
+    entitySkipConstructor: true,
+  }
+}
 
 @Module({
   imports: [
@@ -77,36 +118,12 @@ import { CloudAppModule } from './cloud-app/cloud-app.module'
     TypedConfigModule.forRoot({
       isGlobal: true,
     }),
+    TypedConfigModule.forRoot({
+      isGlobal: true,
+    }),
     TypeOrmModule.forRootAsync({
       inject: [TypedConfigService],
-      useFactory: (configService: TypedConfigService) => {
-        return {
-          type: 'postgres',
-          host: configService.getOrThrow('database.host'),
-          port: configService.getOrThrow('database.port'),
-          username: configService.getOrThrow('database.username'),
-          password: configService.getOrThrow('database.password'),
-          database: configService.getOrThrow('database.database'),
-          autoLoadEntities: true,
-          migrations: [join(__dirname, 'migrations/**/*-migration.{ts,js}')],
-          migrationsTransactionMode: 'each',
-          migrationsRun: configService.get('runMigrations') || !configService.getOrThrow('production'),
-          namingStrategy: new CustomNamingStrategy(),
-          manualInitialization: configService.get('skipConnections'),
-          ssl: configService.get('database.tls.enabled')
-            ? {
-                rejectUnauthorized: configService.get('database.tls.rejectUnauthorized'),
-              }
-            : undefined,
-          extra: poolClientOptions(configService.get('database.pool')),
-          cache: {
-            type: 'ioredis',
-            ignoreErrors: true,
-            options: configService.getRedisConfig({ keyPrefix: 'typeorm:' }),
-          },
-          entitySkipConstructor: true,
-        }
-      },
+      useFactory: typeOrmModuleOptions,
     }),
     BodyParserErrorModule,
     ServeStaticModule.forRoot({
