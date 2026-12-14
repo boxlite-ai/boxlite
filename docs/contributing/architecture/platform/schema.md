@@ -124,7 +124,6 @@ flowchart LR
         t_assigninv["organization_role_assignment_invitation"]
         t_user["user"]
         t_apikey["api_key"]
-        t_webhook["webhook_initialization"]
         t_audit["audit_log"]
     end
 
@@ -172,7 +171,6 @@ flowchart LR
     t_orguser -.->|"userId"| t_user
     t_org -.->|"referredByOrganizationId"| t_org
     t_apikey -.->|"organizationId, userId"| t_org
-    t_webhook -.->|"organizationId"| t_org
     t_audit -.->|"organizationId"| t_org
     t_box -.->|"organizationId"| t_org
     t_box -.->|"region"| t_region
@@ -228,7 +226,6 @@ referred pointing at an id that no longer resolves.
 | `organization_user`                      | `userId`                     | `user.id`                      | application | — |
 | `organization`                           | `referredByOrganizationId`   | `organization.id`              | application | retained |
 | `api_key`                                | `organizationId`, `userId`   | `organization.id`, `user.id`   | application | — |
-| `webhook_initialization`                 | `organizationId`             | `organization.id`              | application | — |
 | `audit_log`                              | `organizationId`             | `organization.id`              | application | — |
 | `audit_log`                              | `targetType`, `targetId`     | any table                      | application | polymorphic, untyped |
 | `region`                                 | `organizationId`             | `organization.id`              | application | null for shared regions |
@@ -486,19 +483,6 @@ response writes require a pending, unexpired row and clear its lease; they canno
 overwrite an unknown result or recreate a published row. The additive lease migration
 must precede deployment. Old reconcilers ignore leases, so upgrade every reconciler
 before relying on this protection; remove new writers before dropping the column.
-
-### `webhook_initialization`
-
-Tracks provisioning of the organization's Svix application, with its own retry
-counter and last error.
-
-| Column                    | Type                | Notes       |
-| ------------------------- | ------------------- | ----------- |
-| `organizationId`          | `character varying` | primary key |
-| `svixApplicationId`       | `character varying` | nullable    |
-| `lastError`               | `text`              | nullable    |
-| `retryCount`              | `integer`           | default `0` |
-| `createdAt` / `updatedAt` | `timestamptz`       |             |
 
 ## Fleet
 
@@ -1264,15 +1248,16 @@ boundary.
 
 | Store | Owner | Contents |
 | ----- | ----- | -------- |
+| Svix | [Webhook service](../../../../apps/api/src/webhook/README.md) | Applications, endpoint subscriptions and delivery attempts. The application UID is `organization.id`. All organizations can use webhooks without a local permission record. |
 | ClickHouse database `otel` | written by [`otel-collector`](../../../../apps/otel-collector/config.yaml), read by `apps/api` | `otel_logs`, `otel_traces`, `otel_metrics_gauge` — the upstream ClickHouse exporter's own schema, queried by [`box-telemetry`](../../../../apps/api/src/box-telemetry/services/box-telemetry.service.ts) to serve per-box logs, traces, and metrics. The collector uses `create_schema: false`; self-hosted infrastructure owns table TTLs through `CLICKHOUSE_RETENTION_HOURS`, defaulting to 720 hours (30 days). |
 | Rauthy's embedded SQLite (local stacks only) | [`rauthy`](../../../../apps/rauthy/config.toml) | Rauthy's own OIDC state — users, clients, auth codes, refresh tokens, signing keys. The control plane knows a person only by the subject Rauthy issues, stored as `user.id`. |
 | Redis | `apps/api` | Advisory locks, rate-limit counters, and caches. Not a table store, and not a source of truth: because the locks expire, the invariants that matter live in the partial unique indexes listed above. |
 
 ## Known gaps
 
-### Type drift on five reference columns
+### Type drift on four reference columns
 
-`organization.id` and `runner.id` are `uuid`, but five columns that reference
+`organization.id` and `runner.id` are `uuid`, but four columns that reference
 them are declared `character varying`. A foreign key cannot be added across
 that gap without a cast, so the drift and the missing constraint reinforce
 each other, and any join between these tables needs an explicit cast today.
@@ -1280,7 +1265,6 @@ each other, and any join between these tables needs an explicit cast today.
 | Column                                     | Declared            | References        | Target type |
 | ------------------------------------------ | ------------------- | ----------------- | ----------- |
 | `audit_log.organizationId`                 | `character varying` | `organization.id` | `uuid`      |
-| `webhook_initialization.organizationId`    | `character varying` | `organization.id` | `uuid`      |
 | `box_usage_periods.organizationId`         | `character varying` | `organization.id` | `uuid`      |
 | `box_usage_periods_archive.organizationId` | `character varying` | `organization.id` | `uuid`      |
 | `job.runnerId`                             | `character varying` | `runner.id`       | `uuid`      |

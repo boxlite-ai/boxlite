@@ -48,6 +48,10 @@ export interface BoxliteConfiguration {
      */
     'linkedAccountsEnabled': boolean;
     /**
+     * Whether webhooks are enabled on this deployment
+     */
+    'webhooksEnabled'?: boolean;
+    /**
      * System announcements
      */
     'announcements': { [key: string]: Announcement; };

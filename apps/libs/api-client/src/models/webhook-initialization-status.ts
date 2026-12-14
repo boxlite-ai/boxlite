@@ -24,19 +24,19 @@ export interface WebhookInitializationStatus {
      */
     'svixApplicationId': string | null;
     /**
-     * The error reason for the last initialization attempt
+     * Compatibility field, always null
      */
     'lastError': string | null;
     /**
-     * The number of times the initialization has been attempted
+     * Compatibility field, always zero
      */
     'retryCount': number;
     /**
-     * When the webhook initialization was created
+     * When the Svix application was created
      */
     'createdAt': string;
     /**
-     * When the webhook initialization was last updated
+     * When the Svix application was last updated
      */
     'updatedAt': string;
 }

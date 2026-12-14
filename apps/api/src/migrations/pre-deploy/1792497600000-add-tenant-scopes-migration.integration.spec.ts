@@ -10,6 +10,7 @@ import { AddCloudAppScopes1793780000000 } from './1793780000000-add-cloud-app-sc
 import { AddSecretScope1795996800000 } from './1795996800000-add-secret-scope-migration'
 import { AddSecretReadScope1796169600001 } from './1796169600001-add-secret-read-scope-migration'
 import { AddTenantScopes1792497600000 } from './1792497600000-add-tenant-scopes-migration'
+import { AddWebhookScope1797200000000 } from './1797200000000-add-webhook-scope-migration'
 
 const describeIfDatabase = process.env.DB_HOST ? describe : describe.skip
 const tables = ['api_key', 'organization_role'] as const
@@ -164,6 +165,33 @@ describeIfDatabase('AddTenantScopes1792497600000 (integration, real Postgres)', 
         { name: 'unscoped', permissions: [] },
       ])
     }
+  })
+
+  it('adds webhook management only to the key enum and rolls it back without changing other grants', async () => {
+    await migrate('up')
+    await new RenameMemberScopes1792728000000().up(queryRunner)
+    await new AddCloudAppScopes1793780000000().up(queryRunner)
+    await new AddSecretScope1795996800000().up(queryRunner)
+    await new AddSecretReadScope1796169600001().up(queryRunner)
+    const before = await scopes('api_key')
+    const previous = await grants('api_key')
+    const webhooks = new AddWebhookScope1797200000000()
+    await webhooks.up(queryRunner)
+    await webhooks.up(queryRunner)
+    expect(await scopes('api_key')).toEqual([...before, 'write:webhooks'])
+    expect(await scopes('organization_role')).toEqual(before)
+    expect(await grants('api_key')).toEqual(previous)
+    await queryRunner.query(`UPDATE api_key SET permissions = $1 WHERE name = 'unscoped'`, [
+      ['write:webhooks', 'read:secrets'],
+    ])
+    expect(await grants('api_key')).toContainEqual({
+      name: 'unscoped',
+      permissions: ['write:webhooks', 'read:secrets'],
+    })
+    await webhooks.down(queryRunner)
+    expect(await scopes('api_key')).toEqual(before)
+    expect(await grants('api_key')).toEqual([previous[0], { name: 'unscoped', permissions: ['read:secrets'] }])
+    expect(await grants('organization_role')).toEqual(previous)
   })
 
   it('upgrades write-only secret grants and rolls back read without removing write', async () => {
