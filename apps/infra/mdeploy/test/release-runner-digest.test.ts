@@ -13,11 +13,11 @@ import { execFileSync, spawnSync } from 'node:child_process'
 import { registrySetup, recordRunnerDigest, runnerDigestFile } from '../stack/runner-registry.ts'
 
 const sha = 'a'.repeat(40)
-function target(manifest: string, archive: string) {
+function target(manifest: string, archive: string, version = '1.2.3') {
   const environment = {
-    VERSION: '1.2.3',
+    VERSION: version,
     BOXLITE_RELEASE_DIGESTS: JSON.stringify({
-      tag: 'v1.2.3',
+      tag: 'v' + version,
       sha,
       runner: { manifest, archive },
     }),
@@ -241,7 +241,7 @@ test('an offline enrolled Runner accepts a forward repair only for its verified 
   assert.equal(onHost(validate).status, 1, 'a stale record cannot authorize a repair')
 })
 
-function healthyRunner(t: TestContext, source: 'release' | 'build', bytes = 'verified release') {
+function healthyRunner(t: TestContext, source: 'release' | 'build', bytes = 'verified release', version = '1.2.3') {
   const dir = mkdtempSync(join(tmpdir(), 'runner-backfill-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   const binary = join(dir, 'boxlite-runner')
@@ -255,10 +255,10 @@ function healthyRunner(t: TestContext, source: 'release' | 'build', bytes = 'ver
   const hash = (bytes: Buffer | string) => 'sha256:' + createHash('sha256').update(bytes).digest('hex')
   const layer = hash(readFileSync(archive))
   const manifest = JSON.stringify({ artifactType: 'application/vnd.boxlite.runner.v1',
-    annotations: { 'org.opencontainers.image.version': 'v1.2.3', 'org.opencontainers.image.revision': sha },
+    annotations: { 'org.opencontainers.image.version': 'v' + version, 'org.opencontainers.image.revision': sha },
     layers: [{ digest: layer, mediaType: 'application/gzip' }] })
   writeFileSync(join(dir, 'manifest'), manifest)
-  const release = target(hash(manifest), layer)
+  const release = target(hash(manifest), layer, version)
   assert.ok(release.binary.release)
   const staged = resolveRunnerBinary({ configRoot: process.cwd(),
     environment: { VERSION: '1.2.3', RUNNER_ARTIFACT_SOURCE: 'build', RUNNER_ARTIFACT_REF: sha },
@@ -318,6 +318,50 @@ export -f systemctl curl sleep gcloud`
     return run('set -euo pipefail\n' + mock + '\n' + installer + '\necho CONTINUE_BOOT')
   }
   return { dir, binary, running, current, next, hash, run, bootOn }
+}
+
+for (const path of ['enrolled', 'unenrolled', 'SSM'] as const) {
+  test(`ordinary ${path} updates keep a boot-installed release ahead of the live process`, t => {
+    const host = healthyRunner(t, 'release')
+    const newer = healthyRunner(t, 'release', 'newer executable', '1.3.0')
+    const { binary, running, current, dir, run } = host
+    const target = { ...current, requireServingVersion: path === 'enrolled' }
+    const files = [binary, binary + '.installed-version', binary + '.oci-digest']
+    const snapshot = () => files.map(file => readFileSync(file, 'utf8'))
+    const initial = readFileSync(running, 'utf8')
+    writeFileSync(binary + '.installed-version', current.identity + ' ' + host.hash(initial).slice(7) + '\n')
+
+    // The old process keeps its inode across the boot installer's rename.
+    const boot = newer.bootOn(binary)
+    assert.equal(boot.status, 0, boot.stderr)
+    const installed = snapshot()
+    assert.equal(installed[0], 'newer executable')
+    assert.match(installed[1] ?? '', /^1\.3\.0 /)
+    assert.equal(readFileSync(running, 'utf8'), initial)
+    assert.equal(host.bootOn(binary).status, 0)
+    assert.deepEqual(snapshot(), installed)
+
+    const apply = (allowDowngrade: boolean) => {
+      const request = { ...target, allowDowngrade }
+      if (path === 'SSM') return run(renderHostConvergence(request))
+      const policy = renderPolicyScripts({ ...request, waitForStartup: true })
+      assert.equal(run(policy.validate).status, 101)
+      return run(policy.enforce)
+    }
+    const ordinary = apply(false)
+    assert.equal(ordinary.status, path === 'SSM' ? 0 : 100, ordinary.stdout + ordinary.stderr)
+    assert.deepEqual(snapshot(), installed, 'a normal rollout downgraded the installed release')
+    assert.equal(existsSync(join(dir, 'mutations')), false)
+    assert.equal(existsSync(join(dir, 'downloads')), false)
+    assert.match(ordinary.stdout, /refusing to downgrade/)
+
+    const rollback = apply(true)
+    assert.equal(rollback.status, path === 'SSM' ? 0 : 100, rollback.stdout + rollback.stderr)
+    assert.equal(readFileSync(binary, 'utf8'), initial)
+    assert.equal(readFileSync(running, 'utf8'), initial)
+    assert.match(readFileSync(binary + '.installed-version', 'utf8'), /^1\.2\.3 /)
+    assert.equal(readFileSync(join(dir, 'downloads'), 'utf8'), 'download\n')
+  })
 }
 
 test('failed boot extraction preserves the live executable and receipts for retry', t => {
@@ -551,11 +595,16 @@ for (const source of ['release', 'build'] as const) test(`a healthy legacy ${sou
   const record = binary + '.installed-version'
   for (const [version, checksum] of [['1.2.5', currentChecksum], [current.identity, staleChecksum]]) {
     writeFileSync(record, `${version} ${checksum}\n`)
-    assert.equal(run(upgrade.validate, false).status, 1, 'a stale record cannot authorize an offline upgrade')
+    assert.equal(run(upgrade.validate, false).status, 1, 'a newer or stale record cannot authorize an offline upgrade')
 
-    assert.equal(run(policy.validate).status, 101, 'a stale installation record needs enforcement')
+    assert.equal(run(policy.validate).status, 101, 'a different installation record needs enforcement')
     const refresh = run(policy.enforce)
     assert.equal(refresh.status, 100, refresh.stderr)
+    if (source === 'release' && version === '1.2.5') {
+      assert.match(refresh.stdout, /refusing to downgrade/)
+      assert.equal(readFileSync(record, 'utf8'), `${version} ${checksum}\n`)
+      continue
+    }
     assert.equal(readFileSync(record, 'utf8'), `${current.identity} ${currentChecksum}\n`)
     assert.equal(run(policy.validate).status, 100)
   }

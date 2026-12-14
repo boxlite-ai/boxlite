@@ -189,25 +189,29 @@ export const upgradeTrigger = (
  *
  * Ordering only means something between releases: two commits of one checkout
  * version are neither older nor newer than each other, so in build mode "install
- * this commit" can only mean install it. A host serving something newer than the
- * target is usually a deliberate hand-install, and silently reverting it during
- * an unrelated deploy is a nasty surprise — so it is refused, not reverted.
+ * this commit" can only mean install it. Boot can replace the executable while
+ * the old process is still serving. Protect both the live version and the
+ * version verified against the file under the installation lock.
  *
  * `sort -V` orders release cores correctly (0.9.10 above 0.9.9) but gets
  * prereleases backwards, so semver's "a prerelease precedes its release" is
- * applied by hand. The target is always a stable X.Y.Z, so only the live side
- * can carry a suffix; build metadata is stripped because semver ignores it for
- * precedence — otherwise a release deploy would read `0.9.7+abc` as newer than
- * `0.9.7` and refuse to replace a dev build.
+ * applied by hand. The target is always a stable X.Y.Z. Ignore build metadata
+ * so a release can replace a dev build of the same version.
  */
 const downgradeGuard = (source: RunnerBinary['source'], refused = 'exit 0'): string =>
   source === 'build'
     ? '# Build mode: no ordering to guard, the requested commit is the requested commit.\n'
     : `${liveIsNewer}
 
-if [ "\${ALLOW_DOWNGRADE:-}" != "1" ] && live_is_newer; then
-  echo "WARNING: live $CURRENT is newer than target $TARGET; refusing to downgrade (set ALLOW_DOWNGRADE=1 to force)"
-  ${refused}
+if [ "\${ALLOW_DOWNGRADE:-}" != "1" ]; then
+  if live_is_newer; then
+    echo "WARNING: live $CURRENT is newer than target $TARGET; refusing to downgrade (set ALLOW_DOWNGRADE=1 to force)"
+    ${refused}
+  fi
+  if installed=$(read_installed_version) && CURRENT="$installed" live_is_newer; then
+    echo "WARNING: installed $installed is newer than target $TARGET; refusing to downgrade (set ALLOW_DOWNGRADE=1 to force)"
+    ${refused}
+  fi
 fi
 `
 
@@ -488,7 +492,7 @@ function guards(target: UpgradeTarget, satisfied: string, policy?: PolicyPhase):
   const inactive = confirmStartup ? confirmInactiveInstallation(target) :
     activeWithoutUnit + 'echo "still bootstrapping (binary or unit missing, or neither enabled nor active); the boot script installs $TARGET itself — nothing to do"'
 
-  const readRecord = confirmStartup || (enrolled && target.binary.source === 'release')
+  const readRecord = confirmStartup || (target.binary.source === 'release' && (enrolled || policy !== 'validate'))
   return `${verifyProcess || enrolled ? readServingExecutable + '\n' : ''}${readRecord ? verifiedInstalledVersion + '\n' : ''}if [ ! -x /usr/local/bin/boxlite-runner ] ||
   [ ! -f /etc/systemd/system/boxlite-runner.service ] ||
   { ! systemctl is-enabled --quiet boxlite-runner 2>/dev/null &&

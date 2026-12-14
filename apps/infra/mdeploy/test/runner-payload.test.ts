@@ -7,8 +7,8 @@
  * rendered text would prove nothing about what that bash does — asserting the
  * escaped awk pattern is the test writing the pattern and then finding it.
  *
- * So the fragments are run. Both are self-contained by construction: the
- * verification needs two files, and the downgrade guard needs two variables.
+ * Run verification against local files. The guard tests isolate live version
+ * ordering by simulating a host with no verified installation record.
  * What is deliberately not run here is the whole payload — it stops units and
  * talks to systemd — and the ordering claims about it stay in
  * `runner-upgrade.test.ts`, where ordering is all they are.
@@ -167,13 +167,15 @@ const target = (overrides: Partial<UpgradeTarget> = {}): UpgradeTarget => ({
  *
  * Lifted out of the payload by taking everything from `live_is_newer` up to the
  * refusal, because the rest of the payload probes a health route and talks to
- * systemd. `TARGET` and `CURRENT` are what it reads, and `echo ok` is what
- * running past it looks like.
+ * systemd. `echo ok` means the requested release can proceed.
  */
 const guard = (current: string, wanted: string, { allowDowngrade = false } = {}) => {
   const payload = renderUpgradePayload(target({ identity: wanted, allowDowngrade }))
   const fragment = payload.slice(payload.indexOf('live_is_newer() {'), payload.indexOf('WORK=$(mktemp -d)', payload.indexOf('live_is_newer() {')))
-  return bash(`TARGET="${wanted}"\nCURRENT="${current}"\nALLOW_DOWNGRADE="${allowDowngrade ? '1' : ''}"\n${fragment}\necho ok`)
+  return bash(`TARGET="${wanted}"\nCURRENT="${current}"\nALLOW_DOWNGRADE="${allowDowngrade ? '1' : ''}"
+read_installed_version() { return 1; }
+${fragment}
+echo ok`)
 }
 
 test('a host behind the target is upgraded', () => {
@@ -208,7 +210,7 @@ test('build metadata is ignored for precedence, so a dev build is replaceable', 
   assert.match(guard(`0.10.0+${'f'.repeat(40)}`, '0.10.0').out, /ok/)
 })
 
-test('a host that is not serving is never newer, so an unhealthy one is repaired', () => {
+test('an offline host without a verified installed version allows repair', () => {
   assert.match(guard('', '0.10.0').out, /ok/)
 })
 
@@ -218,6 +220,7 @@ test('an enrolled release waits for the running version before deciding to downg
   for (const ready of [true, false]) {
     const result = bash(`TARGET=0.10.0; ALLOW_DOWNGRADE=0; CURRENT=''; tries=0
 sleep() { tries=$((tries+1)); }
+read_installed_version() { return 1; }
 probe_identity() { [[ ${ready} == true && $tries -gt 0 ]] && echo 0.11.0; }
 ${checks}
 echo SWAPPING`)
