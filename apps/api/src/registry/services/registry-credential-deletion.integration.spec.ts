@@ -480,7 +480,13 @@ describeIfDatabase('Registry credential mutations (integration, real Postgres)',
   // statement. Prove the lock is held while that statement is still running —
   // a window a post-statement spy hook cannot observe — by stalling the Box
   // insert inside a BEFORE INSERT trigger and firing the deletion against it.
-  it('rejects deletion while a single-statement creation holds the credential lock', async () => {
+  it('locks both overlapping credentials until a single-statement creation commits', async () => {
+    const specific = await registries.create(organization.id, 'test-user', {
+      registryHost: 'ghcr.io',
+      repositoryPrefix: 'acme/team/',
+      username: 'team-user',
+      password: 'test-only-password',
+    })
     const barrierKey = 424242
     const holder = creatorDb.createQueryRunner()
     await holder.connect()
@@ -489,7 +495,7 @@ describeIfDatabase('Registry credential mutations (integration, real Postgres)',
       await creatorDb.query(`
         CREATE OR REPLACE FUNCTION pause_box_insert_for_test() RETURNS trigger AS $func$
         BEGIN
-          PERFORM pg_advisory_lock(${barrierKey});
+          PERFORM pg_advisory_xact_lock(${barrierKey});
           RETURN NEW;
         END;
         $func$ LANGUAGE plpgsql
@@ -498,7 +504,7 @@ describeIfDatabase('Registry credential mutations (integration, real Postgres)',
         'CREATE TRIGGER pause_box_insert_for_test BEFORE INSERT ON box FOR EACH ROW EXECUTE FUNCTION pause_box_insert_for_test()',
       )
 
-      const creating = outcome(create(undefined))
+      const creating = outcome(create(undefined, 'ghcr.io/acme/team/app:1'))
       try {
         // The statement is mid-flight once its trigger waits on the barrier.
         await pollFor(async () => {
@@ -508,8 +514,10 @@ describeIfDatabase('Registry credential mutations (integration, real Postgres)',
           )
           if (waits.length === 0) throw new Error('creation statement has not reached the barrier yet')
         })
-        const result = await outcome(registries.delete(organization.id, credential.id))
-        expect(result.error).toBeInstanceOf(ConflictException)
+        for (const candidate of [specific, credential]) {
+          const result = await outcome(registries.delete(organization.id, candidate.id))
+          expect(result.error).toBeInstanceOf(ConflictException)
+        }
         expect(store.destroy).not.toHaveBeenCalled()
       } finally {
         await holder.query('SELECT pg_advisory_unlock($1)', [barrierKey]).catch(() => undefined)
@@ -522,7 +530,8 @@ describeIfDatabase('Registry credential mutations (integration, real Postgres)',
       if (!created.value) throw new Error(`single-statement creation failed: ${String(created.error)}`)
       expect(await creatorDb.getRepository(Box).count()).toBe(1)
       // After the lock released, the deletion sees the committed Box and refuses.
-      await expect(registries.delete(organization.id, credential.id)).rejects.toThrow(created.value.id)
+      await expect(registries.delete(organization.id, specific.id)).rejects.toThrow(created.value.id)
+      await expect(registries.delete(organization.id, credential.id)).resolves.toBeUndefined()
     } finally {
       await holder.release()
     }

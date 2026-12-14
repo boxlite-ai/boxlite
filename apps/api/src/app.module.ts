@@ -52,12 +52,8 @@ import { ClickHouseModule } from './clickhouse/clickhouse.module'
 import { BoxliteRestModule } from './boxlite-rest/boxlite-rest.module'
 import { McpModule } from './mcp/mcp.module'
 import { CloudAppModule } from './cloud-app/cloud-app.module'
-import type { DataSourceOptions } from 'typeorm'
 
-// Exported for the wiring spec: the advisory lock only protects production if
-// this exact object reaches TypeORM — its own migrations runner stays off and
-// every execution goes through the session-locked factory below.
-export function typeOrmModuleOptions(configService: TypedConfigService) {
+function typeOrmModuleOptions(configService: TypedConfigService) {
   const shouldRunMigrations = configService.get('runMigrations') || !configService.getOrThrow('production')
   return {
     type: 'postgres' as const,
@@ -70,12 +66,6 @@ export function typeOrmModuleOptions(configService: TypedConfigService) {
     migrations: [join(__dirname, 'migrations/**/*-migration.{ts,js}')],
     migrationsTransactionMode: 'each' as const,
     migrationsRun: shouldRunMigrations,
-    // Migrations execute inside dataSourceFactory under a session advisory
-    // lock, so TypeORM never runs them unlocked during initialize(). The one
-    // exception is SKIP_CONNECTIONS, which keeps producing an uninitialized
-    // DataSource exactly as before (nothing initializes it in that mode).
-    dataSourceFactory: (options?: DataSourceOptions) =>
-      createAdvisoryLockedDataSource({ ...options, migrationsRun: shouldRunMigrations }),
     namingStrategy: new CustomNamingStrategy(),
     manualInitialization: configService.get('skipConnections'),
     ssl: configService.get('database.tls.enabled')
@@ -118,12 +108,10 @@ export function typeOrmModuleOptions(configService: TypedConfigService) {
     TypedConfigModule.forRoot({
       isGlobal: true,
     }),
-    TypedConfigModule.forRoot({
-      isGlobal: true,
-    }),
     TypeOrmModule.forRootAsync({
       inject: [TypedConfigService],
       useFactory: typeOrmModuleOptions,
+      dataSourceFactory: createAdvisoryLockedDataSource,
     }),
     BodyParserErrorModule,
     ServeStaticModule.forRoot({

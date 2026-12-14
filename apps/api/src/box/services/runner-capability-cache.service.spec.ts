@@ -85,6 +85,16 @@ describe('RunnerCapabilityCacheService', () => {
     expect(loader).toHaveBeenCalledTimes(2)
   })
 
+  it('coalesces and caches reads even when another runner reports a heartbeat', async () => {
+    const cache = new RunnerCapabilityCacheService()
+    const loader = jest.fn(async () => report())
+    const first = cache.get('runner-1', loader)
+    cache.invalidate('runner-2')
+    await Promise.all([first, cache.get('runner-1', loader)])
+    await cache.get('runner-1', loader)
+    expect(loader).toHaveBeenCalledTimes(1)
+  })
+
   it('keeps a result that raced an invalidation out of the cache', async () => {
     const cache = new RunnerCapabilityCacheService()
     let release!: () => void
@@ -116,6 +126,25 @@ describe('RunnerCapabilityCacheService', () => {
     expect(await cache.get('runner-1', loader)).toBeNull()
     expect(await cache.get('runner-1', loader)).toBeNull()
     expect(loader).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(['2.5', '9007199254740992'])('falls back to a 3s cache for TTL %s', async (ttl) => {
+    jest.useFakeTimers()
+    const env = jest.replaceProperty(process, 'env', { ...process.env, RUNNER_CAPABILITY_CACHE_TTL_MS: ttl })
+    try {
+      const cache = new RunnerCapabilityCacheService()
+      const loader = jest.fn(async () => report())
+      await cache.get('runner-1', loader)
+      jest.advanceTimersByTime(2999)
+      await cache.get('runner-1', loader)
+      expect(loader).toHaveBeenCalledTimes(1)
+      jest.advanceTimersByTime(1)
+      await cache.get('runner-1', loader)
+      expect(loader).toHaveBeenCalledTimes(2)
+    } finally {
+      env.restore()
+      jest.useRealTimers()
+    }
   })
 
   it('bypasses the cache entirely when the TTL kill-switch is zero', async () => {

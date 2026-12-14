@@ -98,21 +98,30 @@ async function runMigrationsUnderAdvisoryLock(
 }
 
 async function acquireMigrationLock(client: pg.Client): Promise<boolean> {
-  const timeoutMs = readMigrationLockTimeoutMs()
-  const deadline = Date.now() + timeoutMs
   const startedAt = Date.now()
+  const deadline = startedAt + readMigrationLockTimeoutMs()
   let lastWarnedAt = startedAt
   for (;;) {
-    const { rows } = await client.query('SELECT pg_try_advisory_lock($1, $2) AS locked', [...MIGRATION_LOCK_KEY])
-    if (rows[0]?.locked === true) return true
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) return false
+    // pg's read timeout also bounds an unresponsive server. The caller closes
+    // the dedicated session in finally even if a probe's result is unknown.
+    const probe = {
+      text: 'SELECT pg_try_advisory_lock($1, $2) AS locked',
+      values: [...MIGRATION_LOCK_KEY],
+      query_timeout: remaining,
+    }
+    const { rows } = await client.query(probe)
     if (Date.now() >= deadline) return false
+    if (rows[0]?.locked === true) return true
     if (Date.now() - lastWarnedAt >= MIGRATION_LOCK_WARN_INTERVAL_MS) {
       logger.warn(
         `still waiting for the startup-migration advisory lock (${Math.round((Date.now() - startedAt) / 1000)}s elapsed)`,
       )
       lastWarnedAt = Date.now()
     }
-    await new Promise((resolve) => setTimeout(resolve, MIGRATION_LOCK_POLL_INTERVAL_MS))
+    const delay = Math.min(MIGRATION_LOCK_POLL_INTERVAL_MS, deadline - Date.now())
+    await new Promise((resolve) => setTimeout(resolve, delay))
   }
 }
 

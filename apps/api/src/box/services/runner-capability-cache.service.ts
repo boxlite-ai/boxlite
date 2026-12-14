@@ -5,7 +5,6 @@
 
 import { Injectable } from '@nestjs/common'
 import { Runner } from '../entities/runner.entity'
-import { Singleflight } from '../../common/utils/singleflight.util'
 import { TtlLruCache } from '../../common/utils/ttl-lru-cache.util'
 
 // The capability report only feeds admission gates (nested virtualization,
@@ -22,7 +21,7 @@ const DEFAULT_CAPABILITY_CACHE_TTL_MS = 3_000
 
 function readCapabilityCacheTtlMs(): number {
   const raw = Number(process.env.RUNNER_CAPABILITY_CACHE_TTL_MS)
-  return Number.isFinite(raw) && raw >= 0 ? raw : DEFAULT_CAPABILITY_CACHE_TTL_MS
+  return Number.isSafeInteger(raw) && raw >= 0 ? raw : DEFAULT_CAPABILITY_CACHE_TTL_MS
 }
 
 /**
@@ -36,25 +35,31 @@ export class RunnerCapabilityCacheService {
   private readonly ttlMs = readCapabilityCacheTtlMs()
   private readonly cache: TtlLruCache<string, Runner | null> | undefined =
     this.ttlMs > 0 ? new TtlLruCache<string, Runner | null>(CAPABILITY_CACHE_CAPACITY, this.ttlMs) : undefined
-  private readonly singleflight = new Singleflight()
-  private generation = 0
+  private readonly inFlight = new Map<string, Promise<Runner | null>>()
 
   async get(runnerId: string, loader: () => Promise<Runner | null>): Promise<Runner | null> {
     if (!this.cache) return loader()
     const cached = this.cache.get(runnerId)
     if (cached !== undefined) return cached === null ? null : this.copyReport(cached)
 
-    // The key pins the generation at call time: an invalidation that races an
-    // in-flight load moves new callers to a fresh key, and the stale load is
-    // kept out of the cache when it lands.
-    const generation = this.generation
-    const report = await this.singleflight.run(`runner:capability:${generation}:${runnerId}`, loader)
-    if (this.generation === generation) this.cache.set(runnerId, report)
-    return report === null ? null : this.copyReport(report)
+    // The promise identifies this runner's current read. A retired read may
+    // finish, but it cannot fill the cache or remove a newer read.
+    let pending = this.inFlight.get(runnerId)
+    if (!pending) {
+      pending = Promise.resolve().then(loader)
+      this.inFlight.set(runnerId, pending)
+    }
+    try {
+      const report = await pending
+      if (this.inFlight.get(runnerId) === pending) this.cache.set(runnerId, report)
+      return report === null ? null : this.copyReport(report)
+    } finally {
+      if (this.inFlight.get(runnerId) === pending) this.inFlight.delete(runnerId)
+    }
   }
 
   invalidate(runnerId: string): void {
-    this.generation += 1
+    this.inFlight.delete(runnerId)
     this.cache?.delete(runnerId)
   }
 

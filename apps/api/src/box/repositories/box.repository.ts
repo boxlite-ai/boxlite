@@ -480,6 +480,8 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
   // marker into one autocommit statement keeps both guarantees while holding
   // the lock only for the statement's own duration — the speculative create
   // previously paid a four-round-trip transaction for the same guarantee.
+  // bool_or consumes all candidates before insertion. Stopping at the first
+  // match could leave the more specific credential unlocked during deletion.
   // The prefix test mirrors matchingCredential(): a credential prefix is ''
   // or ends in '/' (enforced by registry_credential_prefix_shape), so
   // starts_with() is the exact SQL counterpart of String.startsWith and
@@ -551,15 +553,9 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
              AND "registryHost" = ${hostParam}
            FOR SHARE NOWAIT
          ),
-         matched_cred AS (
-           SELECT 1
-           FROM locked_creds
-           WHERE starts_with(${pathParam}::text, "repositoryPrefix")
-           LIMIT 1
-         ),
          inserted_box AS (
            ${gatedInsert}
-           WHERE EXISTS (SELECT 1 FROM matched_cred)
+           WHERE (SELECT bool_or(starts_with(${pathParam}::text, "repositoryPrefix")) FROM locked_creds)
            RETURNING id, "createdAt"
          ),
          activity AS (

@@ -357,17 +357,19 @@ snapshot, and the DESTROY_BOX fence, keep the exact-version predicate.
 `RunnerAdapterV2` instances live for one dispatch, so their runner-report
 reads (`runnerInfo`, filestore support) go through `RunnerCapabilityCacheService`,
 a process-local 3s singleflighted cache (`RUNNER_CAPABILITY_CACHE_TTL_MS`
-overrides the window; `0` disables the cache). A revocation learned by this
-replica retires the entry at once via `RunnerService.invalidateRunnerCache`;
+accepts a nonnegative safe integer in milliseconds; `0` disables the cache
+and invalid values use the 3s default). A revocation learned by this replica
+retires only that runner's entry and pending read via `RunnerService.invalidateRunnerCache`;
 other replicas catch up within the TTL, inside the 60s healthcheck freshness
 the callers already gate on.
 
-Startup migrations run inside the TypeORM `dataSourceFactory`
+Startup migrations run inside the `dataSourceFactory` registered on `TypeOrmModule.forRootAsync`
 (`advisory-locked-migrations.ts`) under a session-level
 `pg_advisory_lock('BOXL','MIGR')`, so concurrent Cloud Run instances serialize
 instead of racing `CREATE INDEX CONCURRENTLY` against each other. The lock
 waits up to `MIGRATION_LOCK_TIMEOUT_MS` (default 120s) on a dedicated pg
-connection, released by PostgreSQL itself if the holder dies. The hot-path
+connection. Each probe and retry delay shares that deadline. The API closes
+the session on timeout, and PostgreSQL releases the lock if the holder dies. The hot-path
 index migration keeps the previous indexes until every replacement is
 `indisvalid`, so an aborted build fails loudly and the failed (unrecorded)
 migration safely rebuilds on the next boot; one-off repairs of a broken
@@ -385,9 +387,11 @@ until it finishes; raise the knob for deliberately long index builds.
 A speculative create whose image is proxy-routed still owes the registry
 credential its shared lock while the Box is invisible. That insert runs as one
 autocommit statement (`BoxRepository.insertBoxWithCredentialLock`): the
-credential `FOR SHARE NOWAIT`, the Box row and its activity marker commit in a
-single round trip, so deletion fails with the usual conflict for exactly the
-statement's duration instead of a four-round-trip transaction's.
+statement takes `FOR SHARE NOWAIT` on every credential for the organization
+and registry host before writing the Box and its activity marker in one round
+trip. For example, when both `acme/` and `acme/team/` match, neither can be
+deleted during the insert. After commit, only the longest matching prefix
+is required by that Box.
 
 ## HTTP forwarding to runners
 

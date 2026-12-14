@@ -10,13 +10,23 @@ jest.mock('http-proxy-middleware', () => ({
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { DynamicModule } from '@nestjs/common'
 import { MODULE_METADATA } from '@nestjs/common/constants'
+import { Test } from '@nestjs/testing'
+import { TypeOrmModule } from '@nestjs/typeorm'
+import { DataSource } from 'typeorm'
 import { AppModule } from './app.module'
-import { typeOrmModuleOptions } from './app.module'
+import { createAdvisoryLockedDataSource } from './database/advisory-locked-migrations'
 import { UsageModule } from './usage/usage.module'
 import { StatusSyncModule } from './status-sync/status-sync.module'
 import { DatabasePoolWarmup } from './common/utils/database-pool-warmup'
 import { TypedConfigService } from './config/typed-config.service'
+
+jest.mock('./database/advisory-locked-migrations', () => ({
+  createAdvisoryLockedDataSource: jest.fn(
+    jest.requireActual('./database/advisory-locked-migrations').createAdvisoryLockedDataSource,
+  ),
+}))
 
 // The usage ledger is driven entirely by events and cron jobs — nothing imports
 // it and no request path touches it — so dropping this registration disables
@@ -45,67 +55,57 @@ describe('AppModule registrations', () => {
   })
 })
 
-// The advisory lock only protects production if this exact object reaches
-// TypeORM — its own migrations runner stays off and every execution goes
-// through the session-locked factory. Losing the wiring once reopens the
-// concurrent-migration deadlock that destroyed a production index.
 describe('TypeORM module wiring', () => {
-  function fakeConfigService(overrides: Record<string, unknown>) {
-    return new Proxy(
-      {},
-      {
-        get: (_target, key: string) => {
-          if (key === 'get') {
-            return (name: string) =>
-              name in overrides ? overrides[name] : name === 'skipConnections' ? false : undefined
-          }
-          if (key === 'getOrThrow') return (name: string) => (name in overrides ? overrides[name] : `fake-${name}`)
-          if (key === 'getRedisConfig') return () => ({})
-          return undefined
+  async function boot(settings: Record<string, boolean>) {
+    const imports = Reflect.getMetadata(MODULE_METADATA.IMPORTS, AppModule) as DynamicModule[]
+    const registration = imports.find((entry) => entry.module === TypeOrmModule)
+    if (!registration) throw new Error('AppModule must register TypeOrmModule')
+    const config = {
+      get: (name: string) => settings[name],
+      getOrThrow: (name: string) => settings[name] ?? `fake-${name}`,
+      getRedisConfig: () => ({}),
+    }
+    class TestConfigModule {}
+    return Test.createTestingModule({
+      imports: [
+        {
+          module: TestConfigModule,
+          global: true,
+          providers: [{ provide: TypedConfigService, useValue: config }],
+          exports: [TypedConfigService],
         },
-      },
-    ) as unknown as TypedConfigService
+        registration,
+      ],
+    }).compile()
   }
 
-  it('gates migration execution through the advisory-locked factory', async () => {
-    const advisory = require('./database/advisory-locked-migrations')
-    const spy = jest.spyOn(advisory, 'createAdvisoryLockedDataSource').mockResolvedValue(undefined as never)
+  afterEach(() => {
+    jest.restoreAllMocks()
+    jest.mocked(createAdvisoryLockedDataSource).mockClear()
+  })
+
+  it.each([true, false])('Nest passes migrationsRun=%s through the locked factory', async (runMigrations) => {
+    // Prevent the default Nest factory from connecting if the registration breaks.
+    jest.spyOn(DataSource.prototype, 'initialize').mockReturnThis()
+    jest.mocked(createAdvisoryLockedDataSource).mockResolvedValueOnce(new DataSource({ type: 'postgres' }))
+    const module = await boot({ runMigrations, production: true })
     try {
-      const options = typeOrmModuleOptions(fakeConfigService({ runMigrations: true, production: false }))
-
-      expect(options.migrationsRun).toBe(true)
-      expect(typeof options.dataSourceFactory).toBe('function')
-      await options.dataSourceFactory?.({} as never)
-      expect(spy).toHaveBeenCalledWith(expect.objectContaining({ migrationsRun: true }))
-
-      const disabled = typeOrmModuleOptions(fakeConfigService({ runMigrations: false, production: true }))
-      expect(disabled.migrationsRun).toBe(false)
-      await disabled.dataSourceFactory?.({} as never)
-      expect(spy).toHaveBeenLastCalledWith(expect.objectContaining({ migrationsRun: false }))
+      expect(createAdvisoryLockedDataSource).toHaveBeenCalledWith(
+        expect.objectContaining({ migrationsRun: runMigrations }),
+      )
     } finally {
-      spy.mockRestore()
+      await module.close()
     }
   })
 
   it('keeps SKIP_CONNECTIONS on an uninitialized DataSource', async () => {
-    const options = typeOrmModuleOptions(
-      fakeConfigService({
-        runMigrations: true,
-        production: false,
-        skipConnections: true,
-        'database.host': 'localhost',
-        'database.port': 5432,
-        'database.username': 'u',
-        'database.password': 'p',
-        'database.database': 'd',
-      }),
-    )
-
-    const dataSource = (await options.dataSourceFactory?.({
-      ...(options as object),
-      manualInitialization: true,
-    } as never)) as import('typeorm').DataSource | undefined
-
-    expect(dataSource?.isInitialized).toBe(false)
+    const initialize = jest.spyOn(DataSource.prototype, 'initialize').mockReturnThis()
+    const module = await boot({ runMigrations: true, skipConnections: true })
+    try {
+      expect(module.get(DataSource).isInitialized).toBe(false)
+      expect(initialize).not.toHaveBeenCalled()
+    } finally {
+      await module.close()
+    }
   })
 })
