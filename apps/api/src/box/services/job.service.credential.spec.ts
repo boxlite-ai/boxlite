@@ -6,7 +6,12 @@ import { Job } from '../entities/job.entity'
 describe('Credential job lifecycle', () => {
   it('preserves non-CREATE_BOX database failures', async () => {
     const failure = new Error('storage unavailable')
-    const service = new JobService({ insert: jest.fn().mockRejectedValue(failure) } as any, { find: async () => [] } as any, {} as any, {} as any)
+    const service = new JobService(
+      { insert: jest.fn().mockRejectedValue(failure) } as any,
+      { find: async () => [] } as any,
+      {} as any,
+      {} as any,
+    )
     const log = jest.spyOn(Logger.prototype, 'error').mockImplementation()
     try {
       await expect(service.createJob(null, JobType.START_BOX, 'runner', ResourceType.BOX, 'box', {})).rejects.toBe(
@@ -45,7 +50,12 @@ describe('Credential job lifecycle', () => {
   it('does not expose credential-bearing database errors', async () => {
     const marker = 'bxsc_private-marker'
     const error = Object.assign(new Error(`database error ${marker}`), { parameters: [marker] })
-    const service = new JobService({ insert: jest.fn().mockRejectedValue(error) } as any, { find: async () => [] } as any, {} as any, {} as any)
+    const service = new JobService(
+      { insert: jest.fn().mockRejectedValue(error) } as any,
+      { find: async () => [] } as any,
+      {} as any,
+      {} as any,
+    )
     const log = jest.spyOn(Logger.prototype, 'error').mockImplementation()
     try {
       let failure: unknown

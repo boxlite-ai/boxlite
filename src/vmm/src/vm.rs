@@ -113,6 +113,9 @@ impl Vm<boxlite_hypervisor::KvmVm> {
     /// `config.network` must repeat the source's MAC over a fresh gvproxy
     /// instance: gvproxy serves one VM, so the source's path refuses a second
     /// connection.
+    /// `config.vsock` must repeat the source's CID and connect
+    /// mappings; its listen paths must be free, so a restore beside the running
+    /// source needs different ones.
     /// Import allocates and fills anonymous host RAM sized by the snapshot header's
     /// logical `ram_len`, so callers should check their memory budget before importing.
     ///

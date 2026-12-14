@@ -847,12 +847,14 @@ jobs:
           WAIVER_REQUEST: ${{ needs.request-e2e-override.outputs.binding }}
         run: node apps/infra/scripts/release-e2e-override.mjs
       - uses: actions/upload-artifact@v4
+        id: approved
         with:
           name: dev-accepted-${{ needs.dev.outputs.candidate_id }}
           path: acceptance.json
           overwrite: true
           if-no-files-found: error
-      - id: grant
+      - name: Approved release E2E receipt ${{ needs.dev.outputs.failure_evidence_id }} ${{ steps.approved.outputs.artifact-id }}
+        id: grant
         run: echo "attempt=$E2E_ATTEMPT" >> "$GITHUB_OUTPUT"
 
   accepted-candidate:
@@ -912,7 +914,7 @@ jobs:
       queue: max
     name: Attach verified release files
     needs: [resolve, reuse, distribution, build-go, build-go-other, dev, e2e-override, accepted-candidate]
-    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && ((needs.dev.result == 'success' && (needs.dev.outputs.accepted_attempt != '' || (needs.e2e-override.result == 'success' && needs.e2e-override.outputs.attempt != '')) && needs.distribution.result == 'success' && needs.build-go.result == 'success' && needs.build-go-other.result == 'success') || needs.accepted-candidate.result == 'success' || (needs.resolve.outputs.mode == 'component' && needs.distribution.result == 'success')) }}
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && ((inputs.command == 'publish' && !inputs['build-only'] && needs.distribution.result == 'success') || needs.accepted-candidate.result == 'success' || (needs.resolve.outputs.mode == 'component' && needs.distribution.result == 'success')) }}
     outputs:
       candidate: ${{ needs.distribution.outputs.candidate_id || needs.accepted-candidate.outputs.id }}
       digest: ${{ needs.distribution.outputs.digest || needs.accepted-candidate.outputs.digest }}
@@ -932,21 +934,33 @@ jobs:
           digest: ${{ needs.distribution.outputs.digest || needs.accepted-candidate.outputs.digest }}
           tag: ${{ inputs.tag }}
           sha: ${{ needs.resolve.outputs.sha }}
+      - name: Find the effective Go tests and dev acceptance for this run
+        id: publication
+        if: inputs.command == 'publish'
+        env:
+          TAG: ${{ inputs.tag }}
+          PREREQUISITE_RESULTS: >-
+            ${{ needs.dev.result }} ${{ needs.e2e-override.result }}
+            ${{ needs.build-go.result }} ${{ needs.build-go-other.result }}
+        run: node apps/infra/scripts/release-publication-evidence.mjs
+      - name: Download the recorded deployment candidate and acceptance
+        if: inputs.command == 'publish'
+        uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ steps.publication.outputs.artifact_ids }}
+          github-token: ${{ github.token }}
+          run-id: ${{ github.run_id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/dev-receipt
       - name: Match release files to the client bytes accepted by dev
         if: inputs.command == 'publish'
         env:
           TAG: ${{ inputs.tag }}
           SHA: ${{ needs.resolve.outputs.sha }}
           CANDIDATE_DIGEST: ${{ needs.distribution.outputs.digest }}
-          DEPLOYMENT_ID: ${{ needs.dev.outputs.candidate_id }}
-          DEPLOYMENT_DIGEST: ${{ needs.dev.outputs.candidate_digest }}
-          DEPLOYMENT_PINS: ${{ needs.dev.outputs.registry_digests }}
-          E2E_WAIVED: ${{ needs.e2e-override.result == 'success' }}
-          ACCEPTED_ATTEMPT: ${{ needs.dev.outputs.accepted_attempt || needs.e2e-override.outputs.attempt }}
-        run: |
-          set -euo pipefail
-          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "dev-accepted-$DEPLOYMENT_ID" --dir "$RUNNER_TEMP/dev-receipt"
-          ACCEPTANCE_FILE="$RUNNER_TEMP/dev-receipt/acceptance.json" node apps/infra/scripts/release-candidate.mjs check-acceptance
+          PUBLICATION_EVIDENCE: ${{ steps.publication.outputs.evidence }}
+          ACCEPTANCE_DIR: ${{ runner.temp }}/dev-receipt
+        run: node apps/infra/scripts/release-candidate.mjs check-acceptance
       - name: Record the exact candidate accepted by dev
         if: inputs.command == 'publish'
         env:
@@ -954,11 +968,10 @@ jobs:
           DIGEST: ${{ needs.distribution.outputs.digest }}
           TAG: ${{ inputs.tag }}
           SHA: ${{ needs.resolve.outputs.sha }}
-          ACCEPTED: ${{ needs.dev.outputs.accepted_attempt || needs.e2e-override.outputs.attempt }}
         run: |
-          jq --argjson run "$GITHUB_RUN_ID" --argjson attempt "$ACCEPTED" --argjson id "$CANDIDATE" \
+          jq --argjson run "$GITHUB_RUN_ID" --argjson id "$CANDIDATE" \
             --arg digest "$DIGEST" --arg tag "$TAG" --arg sha "$SHA" \
-            '(. | {status, approval}) + {run: $run, attempt: $attempt, candidate: $id, digest: $digest, tag: $tag, sha: $sha}' \
+            '(. | {status, approval, attempt}) + {run: $run, candidate: $id, digest: $digest, tag: $tag, sha: $sha}' \
             "$RUNNER_TEMP/dev-receipt/acceptance.json" > acceptance.json
       - uses: actions/upload-artifact@v4
         if: inputs.command == 'publish'

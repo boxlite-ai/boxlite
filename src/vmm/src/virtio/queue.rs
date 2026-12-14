@@ -450,6 +450,11 @@ impl VirtQueues {
         Ok(self.queues.iter().map(Queue::state).collect())
     }
 
+    /// Returns whether `VIRTIO_F_INDIRECT_DESC` is enabled for these queues.
+    pub(crate) fn indirect(&self) -> bool {
+        self.indirect
+    }
+
     /// Returns the saved state of every queue, recording queue `index` as if
     /// the chains `heads` had never been taken.
     ///
@@ -495,7 +500,6 @@ impl VirtQueues {
     }
 
     /// Returns the current state of queue `index`, if it exists.
-    #[cfg(test)]
     pub(crate) fn state(&self, index: usize) -> Option<QueueState> {
         self.queues.get(index).map(|queue| queue.state())
     }

@@ -9,8 +9,7 @@
 
 use std::io::Write;
 
-use serde::{Deserialize, Serialize};
-use virtio_queue::{DescriptorChain, QueueState, desc::split::Descriptor};
+use virtio_queue::{DescriptorChain, desc::split::Descriptor};
 use vm_memory::{Address, Bytes, GuestMemoryBackend};
 
 use super::console::ConsoleWriter;
@@ -18,8 +17,8 @@ use crate::{
     memory::GuestMemoryMmap,
     virtio::{
         ActivationContext, DeviceError, DeviceEvent, DeviceSnapshot, DeviceSpec, FeatureError,
-        RestoreContext, SnapshotError, SnapshotSupport, VirtioDevice,
-        queue::{Completion, QueueSnapshot, VirtQueues},
+        RestoreContext, SnapshotError, SnapshotSupport, VirtioDevice, VirtioDeviceSnapshot,
+        queue::{Completion, QueueSnapshot},
     },
 };
 
@@ -40,17 +39,6 @@ const SPEC: DeviceSpec = DeviceSpec {
     queue_max: &[QUEUE_SIZE as u16, QUEUE_SIZE as u16],
     snapshot: SnapshotSupport::Stopped,
 };
-
-/// The queue cursors of one activated port.
-///
-/// TX bytes never wait inside the device: `transmit` completes every accepted
-/// head before returning, and the shared host console queue is not device
-/// state. RX is never consumed, so its cursor is only saved for the queue
-/// count.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct ConsoleSnapshot {
-    queues: [QueueSnapshot; 2],
-}
 
 pub(crate) struct VirtioConsole {
     writer: ConsoleWriter,
@@ -198,7 +186,7 @@ impl VirtioDevice for VirtioConsole {
 
     /// Saves the queue cursors of an activated, healthy port. `quiesce` has
     /// already completed every published TX chain, so no chain is deferred.
-    fn save_state(&self) -> Result<DeviceSnapshot, SnapshotError> {
+    fn save_state(&self) -> Result<VirtioDeviceSnapshot, SnapshotError> {
         let Some(ctx) = self.activation.as_ref() else {
             return Err(SnapshotError::InvalidState(
                 "virtio-console device is not active",
@@ -208,20 +196,19 @@ impl VirtioDevice for VirtioConsole {
             return Err(SnapshotError::InvalidState("virtio-console TX failed"));
         }
         let states = ctx.queues.save()?;
-        let Ok(states): Result<[QueueState; 2], _> = states.try_into() else {
+        if states.len() != SPEC.queue_max.len() {
             return Err(SnapshotError::InvalidState(
                 "virtio-console queue count mismatch",
             ));
-        };
-        let snap = ConsoleSnapshot {
-            queues: states.map(QueueSnapshot::from),
-        };
-        let payload = postcard::to_allocvec(&snap)
-            .map_err(|_| SnapshotError::InvalidState("encoding virtio-console snapshot failed"))?;
-        Ok(DeviceSnapshot {
-            format: SNAPSHOT_FORMAT,
-            version: SNAPSHOT_VERSION,
-            payload,
+        }
+        let queues = states.into_iter().map(QueueSnapshot::from).collect();
+        Ok(VirtioDeviceSnapshot {
+            queues,
+            device: DeviceSnapshot {
+                format: SNAPSHOT_FORMAT,
+                version: SNAPSHOT_VERSION,
+                payload: Vec::new(),
+            },
         })
     }
 
@@ -252,37 +239,22 @@ impl VirtioDevice for VirtioConsole {
                 "oversized virtio-console snapshot payload",
             ));
         }
-        let (snap, trailing) = postcard::take_from_bytes::<ConsoleSnapshot>(&state.payload)
-            .map_err(|_| DeviceError::NeedsReset("invalid virtio-console snapshot payload"))?;
-        if !trailing.is_empty() {
+        if !state.payload.is_empty() {
             return Err(DeviceError::NeedsReset(
                 "trailing bytes in virtio-console snapshot",
             ));
         }
-        if !snap.queues[TX].ready {
+        if ctx.queues.len() != SPEC.queue_max.len() {
+            return Err(DeviceError::NeedsReset(
+                "virtio-console queue count mismatch",
+            ));
+        }
+        if !ctx.queues.is_ready(TX) {
             return Err(DeviceError::NeedsReset(
                 "virtio-console snapshot TX queue is not ready",
             ));
         }
-        let states = snap.queues.map(QueueState::from);
-        let queues = VirtQueues::restore(
-            &states,
-            SPEC.queue_max,
-            ctx.event_idx,
-            ctx.indirect,
-            ctx.memory.clone(),
-        )
-        .map_err(|err| match err {
-            SnapshotError::Memory => DeviceError::NeedsReset("virtio-console queue memory"),
-            SnapshotError::InvalidState(reason) => DeviceError::NeedsReset(reason),
-            SnapshotError::Device(device_err) => device_err,
-            SnapshotError::Unsupported | SnapshotError::DeferredChains { .. } => {
-                DeviceError::NeedsReset("virtio-console queue restore")
-            }
-            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-            SnapshotError::Refused(_) => DeviceError::NeedsReset("virtio-console queue restore"),
-        })?;
-        self.activation = Some(ctx.into_activation(queues));
+        self.activation = Some(ctx.into_activation());
         self.broken = false;
         self.stopped = false;
         Ok(())

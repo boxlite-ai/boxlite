@@ -1,0 +1,7 @@
+{
+  "version": "2.2.2",
+  "platform": "linux-amd64",
+  "url": "https://github.com/anomalyco/opencode/releases/download/v2.2.2/opencode-linux-x64.tar.gz",
+  "archiveSha256": "3a38b8c284450a5ca81a2c1ebbf29ebe05e618518f095da0066652167eb0eb33",
+  "executableSha256": "4452778e23fbda075eb2f83c2574b1d7452af8e347c52b8d9e016838b9c530d9"
+}

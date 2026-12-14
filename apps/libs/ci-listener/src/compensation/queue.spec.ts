@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DataSource } from 'typeorm'
+import { ListenerCredentials } from '../credentials'
 import { ExecutionScope } from '../execution/model'
 import { LeaseLost, StateConflict, StateCorrupt, StateDatabase } from '../state/database'
 import { PostgresStateDatabase, postgresStateTable } from '../state/postgres'
@@ -422,6 +423,31 @@ for (const backend of ['sqlite', 'postgres'] as const) {
       expect(held.scope.installation.id).toBe(1)
       expect(pages.filter((page) => page.prefix === 'scan/due/').every((page) => page.limit === 16)).toBe(true)
       expect(pages.some((page) => page.prefix === '' || page.prefix === 'scope/')).toBe(false)
+    })
+    it('retires the original scan credential after a lost issued reply', async () => {
+      await sync()
+      const claim = await owner()
+      const port = queue.credentials(claim)
+      const provider = new ListenerCredentials(port, claim, 'scan/' + claim.id, {
+        kind: 'pat',
+        repository: claim.repository,
+        token: () => 'test-pat',
+      })
+      const lost = new Error('issued reply lost')
+      const commit = port.commit.bind(port)
+      jest
+        .spyOn(port, 'commit')
+        .mockImplementationOnce(commit)
+        .mockImplementationOnce(async (...args) => {
+          await commit(...args)
+          throw lost
+        })
+      const failure = await provider
+        .open({ kind: 'jobs', repository: claim.repository })
+        .catch((cause: unknown) => cause)
+      await provider.close()
+      expect(failure).toBe(lost)
+      expect(await state.scan(main, { prefix: 'credential/scan/' })).toEqual([])
     })
     it('can retire its original credential after lease expiry without deleting a replacement', async () => {
       await sync()

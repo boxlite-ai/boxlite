@@ -18,6 +18,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"sync/atomic"
 	"testing"
@@ -456,6 +457,38 @@ func TestAllowNetBlocksHostAliasTCP(t *testing.T) {
 	}
 }
 
+// A real guest connection completes the handshake and exercises relay before
+// the test shuts down the link.
+func assertTCPForwarded(t *testing.T, dial guestDialer, dstIP string, port uint16, accepted <-chan net.Conn) {
+	t.Helper()
+	guest, err := dial(dstIP, port)
+	if err != nil {
+		t.Fatalf("dial guest TCP to %s:%d: %v", dstIP, port, err)
+	}
+	defer guest.Close()
+	var upstream net.Conn
+	select {
+	case upstream = <-accepted:
+	case <-time.After(forwardWindow):
+		t.Fatal("guest TCP connection did not reach its listener")
+	}
+	defer upstream.Close()
+	deadline := time.Now().Add(forwardWindow)
+	if err := guest.SetWriteDeadline(deadline); err != nil {
+		t.Fatal(err)
+	}
+	if err := upstream.SetReadDeadline(deadline); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(guest, probePayload); err != nil {
+		t.Fatal(err)
+	}
+	payload := make([]byte, len(probePayload))
+	if _, err := io.ReadFull(upstream, payload); err != nil || string(payload) != probePayload {
+		t.Fatalf("forwarded TCP payload = %q, error = %v", payload, err)
+	}
+}
+
 // TestAllowNetForwardsListedHostAlias pins the other half of the contract:
 // once the alias is listed, policy still matches the pre-NAT address while the
 // forwarder dials the NAT-translated loopback, so the host stays reachable.
@@ -486,13 +519,7 @@ func TestAllowNetForwardsListedHostAlias(t *testing.T) {
 		t.Fatalf("forwarded payload = %q, want %q", buf[:n], probePayload)
 	}
 
-	tap.send(t, tcpSynFrame(t, cfg.HostIP, tcpPort))
-	select {
-	case c := <-accepted:
-		_ = c.Close()
-	case <-time.After(forwardWindow):
-		t.Fatal("a listed host alias must forward TCP to host loopback")
-	}
+	assertTCPForwarded(t, startGuestStack(t, tap, cfg), cfg.HostIP, tcpPort, accepted)
 }
 
 // TestAllowNetHostnameRulesAlsoBindUDP: a hostname-only allowlist denies all
@@ -611,12 +638,5 @@ func TestUnfilteredNetworkForwardsUnlistedTCP(t *testing.T) {
 		}
 	}()
 
-	tap.send(t, tcpSynFrame(t, unlistedIP, port))
-
-	select {
-	case conn := <-accepted:
-		_ = conn.Close()
-	case <-time.After(forwardWindow):
-		t.Fatal("default handler did not forward TCP — harness is not delivering frames to the stack")
-	}
+	assertTCPForwarded(t, startGuestStack(t, tap, testGvproxyConfig()), unlistedIP, port, accepted)
 }

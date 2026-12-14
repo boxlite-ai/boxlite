@@ -10,10 +10,11 @@ import (
 	"unicode/utf8"
 )
 
-type agentConfigRecord struct {
-	Model        string          `json:"model,omitempty"`
-	Reasoning    string          `json:"reasoning,omitempty"`
-	Instructions string          `json:"instructions,omitempty"`
+// agentConfigWithPresence retains an explicitly empty model, reasoning or instructions.
+type agentConfigWithPresence struct {
+	Model        *string         `json:"model,omitempty"`
+	Reasoning    *string         `json:"reasoning,omitempty"`
+	Instructions *string         `json:"instructions,omitempty"`
 	Tools        []string        `json:"tools"`
 	MCP          []string        `json:"mcp"`
 	Permissions  json.RawMessage `json:"permissions,omitempty"`
@@ -21,8 +22,30 @@ type agentConfigRecord struct {
 	OutputSchema json.RawMessage `json:"output_schema,omitempty"`
 }
 
-func agentConfigJSON(config AgentConfig) ([]byte, error) {
-	for _, group := range [][]string{{config.Model, config.Reasoning, config.Instructions}, config.Tools, config.MCP} {
+func (c AgentConfig) withPresence() agentConfigWithPresence {
+	return agentConfigWithPresence{
+		Model: nonemptyAgentString(c.Model), Reasoning: nonemptyAgentString(c.Reasoning), Instructions: nonemptyAgentString(c.Instructions),
+		Tools: c.Tools, MCP: c.MCP, Permissions: c.Permissions, Limits: c.Limits, OutputSchema: c.OutputSchema,
+	}
+}
+
+func (c *agentConfigWithPresence) legacy() *AgentConfig {
+	if c == nil {
+		return nil
+	}
+	return &AgentConfig{
+		Model: agentStringValue(c.Model), Reasoning: agentStringValue(c.Reasoning), Instructions: agentStringValue(c.Instructions),
+		Tools: c.Tools, MCP: c.MCP, Permissions: c.Permissions, Limits: c.Limits, OutputSchema: c.OutputSchema,
+	}
+}
+
+func (c *agentConfigWithPresence) normalize() {
+	c.Tools, c.MCP = agentSlice(c.Tools), agentSlice(c.MCP)
+	c.Permissions, c.Limits, c.OutputSchema = agentRaw(c.Permissions), agentRaw(c.Limits), agentRaw(c.OutputSchema)
+}
+
+func (config agentConfigWithPresence) encode() ([]byte, error) {
+	for _, group := range [][]string{{agentStringValue(config.Model), agentStringValue(config.Reasoning), agentStringValue(config.Instructions)}, config.Tools, config.MCP} {
 		for _, value := range group {
 			if !utf8.ValidString(value) {
 				return nil, agentJSONError(ErrInvalidArgument, "config contains invalid UTF-8")
@@ -34,23 +57,17 @@ func agentConfigJSON(config AgentConfig) ([]byte, error) {
 			return nil, agentJSONError(ErrInvalidArgument, "config contains invalid JSON")
 		}
 	}
-	return json.Marshal(agentConfigRecord{
-		Model: config.Model, Reasoning: config.Reasoning, Instructions: config.Instructions,
-		Tools: agentSlice(config.Tools), MCP: agentSlice(config.MCP),
-		Permissions: agentRaw(config.Permissions), Limits: agentRaw(config.Limits), OutputSchema: agentRaw(config.OutputSchema),
-	})
+	config.normalize()
+	return json.Marshal(config)
 }
 
-func parseAgentConfig(data []byte) (*AgentConfig, error) {
-	var record agentConfigRecord
+func parseAgentConfigWithPresence(data []byte) (*agentConfigWithPresence, error) {
+	var record agentConfigWithPresence
 	if err := decodeAgentRecord(data, &record); err != nil {
 		return nil, err
 	}
-	return &AgentConfig{
-		Model: record.Model, Reasoning: record.Reasoning, Instructions: record.Instructions,
-		Tools: agentSlice(record.Tools), MCP: agentSlice(record.MCP),
-		Permissions: agentRaw(record.Permissions), Limits: agentRaw(record.Limits), OutputSchema: agentRaw(record.OutputSchema),
-	}, nil
+	record.normalize()
+	return &record, nil
 }
 
 func agentResponseJSON(response AgentResponse) ([]byte, error) {

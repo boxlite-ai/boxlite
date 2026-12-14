@@ -15,8 +15,8 @@ use vm_memory::GuestAddress;
 use crate::memory::{GuestMemoryMmap, ReclaimPolicy, ReclaimRange, host_page_size};
 use crate::virtio::{
     ActivationContext, DeviceError, DeviceEvent, DeviceSnapshot, DeviceSpec, FeatureError,
-    RestoreContext, SnapshotError, SnapshotSupport, VirtioDevice,
-    queue::{Completion, QueueSnapshot, VirtQueues},
+    RestoreContext, SnapshotError, SnapshotSupport, VirtioDevice, VirtioDeviceSnapshot,
+    queue::{Completion, QueueSnapshot},
 };
 
 const REPORTING: u64 = 1 << 5;
@@ -30,7 +30,6 @@ const MAX_SNAPSHOT_PAYLOAD_LEN: usize = 512;
 struct BalloonSnapshot {
     negotiated_features: u64,
     actual: u32,
-    queues: [QueueSnapshot; 3],
 }
 
 const SPEC: DeviceSpec = DeviceSpec {
@@ -206,7 +205,7 @@ impl VirtioDevice for VirtioBalloon {
         Ok(())
     }
 
-    fn save_state(&self) -> Result<DeviceSnapshot, SnapshotError> {
+    fn save_state(&self) -> Result<VirtioDeviceSnapshot, SnapshotError> {
         let Some(ctx) = self.context.as_ref() else {
             return Err(SnapshotError::InvalidState("balloon device is not active"));
         };
@@ -217,18 +216,20 @@ impl VirtioDevice for VirtioBalloon {
         if states.iter().any(|q| q.next_avail != q.next_used) {
             return Err(SnapshotError::InvalidState("balloon queue indices diverge"));
         }
-        let queues = states.map(QueueSnapshot::from);
+        let queues = states.into_iter().map(QueueSnapshot::from).collect();
         let snap = BalloonSnapshot {
             negotiated_features: self.features,
             actual: self.actual,
-            queues,
         };
         let payload = postcard::to_allocvec(&snap)
             .map_err(|_| SnapshotError::InvalidState("encoding balloon snapshot failed"))?;
-        Ok(DeviceSnapshot {
-            format: SNAPSHOT_FORMAT,
-            version: SNAPSHOT_VERSION,
-            payload,
+        Ok(VirtioDeviceSnapshot {
+            queues,
+            device: DeviceSnapshot {
+                format: SNAPSHOT_FORMAT,
+                version: SNAPSHOT_VERSION,
+                payload,
+            },
         })
     }
 
@@ -263,40 +264,31 @@ impl VirtioDevice for VirtioBalloon {
         if snap.negotiated_features != self.features {
             return Err(DeviceError::NeedsReset("balloon snapshot feature mismatch"));
         }
-        if ctx.event_idx {
-            return Err(DeviceError::NeedsReset(
-                "balloon snapshot event_idx unsupported",
-            ));
+        if ctx.queues.len() != 3 {
+            return Err(DeviceError::NeedsReset("balloon queue count mismatch"));
         }
-        if ctx.indirect {
+        if ctx.queues.indirect() {
             return Err(DeviceError::NeedsReset(
                 "balloon snapshot indirect unsupported",
             ));
         }
-        if snap.queues.iter().any(|q| q.next_avail != q.next_used) {
-            return Err(DeviceError::NeedsReset(
-                "balloon snapshot queue indices diverge",
-            ));
-        }
-        let states = snap.queues.map(QueueState::from);
-        let queues = VirtQueues::restore(
-            &states,
-            &[256; 3],
-            ctx.event_idx,
-            ctx.indirect,
-            ctx.memory.clone(),
-        )
-        .map_err(|err| match err {
-            SnapshotError::Memory => DeviceError::NeedsReset("balloon queue memory"),
-            SnapshotError::InvalidState(reason) => DeviceError::NeedsReset(reason),
-            SnapshotError::Device(device_err) => device_err,
-            SnapshotError::Unsupported | SnapshotError::DeferredChains { .. } => {
-                DeviceError::NeedsReset("balloon queue restore")
+        for index in 0..3 {
+            let queue_state = ctx
+                .queues
+                .state(index)
+                .ok_or(DeviceError::NeedsReset("balloon queue count mismatch"))?;
+            if queue_state.event_idx_enabled {
+                return Err(DeviceError::NeedsReset(
+                    "balloon snapshot event_idx unsupported",
+                ));
             }
-            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-            SnapshotError::Refused(_) => DeviceError::NeedsReset("balloon queue restore"),
-        })?;
-        self.attach_active(ctx.into_activation(queues))?;
+            if queue_state.next_avail != queue_state.next_used {
+                return Err(DeviceError::NeedsReset(
+                    "balloon snapshot queue indices diverge",
+                ));
+            }
+        }
+        self.attach_active(ctx.into_activation())?;
         self.actual = snap.actual;
         Ok(())
     }

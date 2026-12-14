@@ -15,12 +15,15 @@ export interface InventoryWake {
 export interface DiscoveryRequest {
   refresh: boolean
   wakes: readonly InventoryWake[]
+  onProgress?(stage: 'index' | 'catalog', elapsedMs: number, installation?: number): void
 }
 export interface DiscoverySnapshot {
   scopes: ExecutionScope[]
   completed: InventoryWake[]
   pending: boolean
   ready: boolean
+  /** Binding generations without a catalog. Absent until the installation index is known. */
+  unresolved?: ReadonlyMap<string, number>
 }
 export interface DirectoryBinding extends InstallationBinding {
   policy: { allowPublic: boolean; allowPrivate: boolean; group: string }
@@ -33,7 +36,7 @@ export interface DirectorySource {
 interface Entry {
   binding: DirectoryBinding
   revision: string
-  scopes: ExecutionScope[]
+  scopes?: ExecutionScope[]
   dirty: boolean
   failures: number
   retryAt: number
@@ -121,11 +124,11 @@ export class InstallationDirectory {
         next = urgent && (this.hintedTurns < 3 || !background) ? urgent : background
       // New inventory events cannot monopolize the slot; cold hints still lead catalog work.
       if (this.indexWanted && this.indexRetryAt <= Date.now() && (!this.lastWasIndex || !next))
-        this.start(lease, signal)
+        this.start(lease, signal, request.onProgress)
       else if (next) {
         this.cursor = next.index + 1
         this.hintedTurns = next === urgent ? Math.min(3, this.hintedTurns + 1) : 0
-        this.start(lease, signal, next.entry)
+        this.start(lease, signal, request.onProgress, next.entry)
       }
     }
     const pending =
@@ -134,8 +137,20 @@ export class InstallationDirectory {
       !!this.task ||
       this.hints.size > 0 ||
       [...this.entries.values()].some((entry) => entry.dirty)
+    const scopes: ExecutionScope[] = []
+    const unresolved = this.indexed ? new Map<string, number>() : undefined
+    if (unresolved) {
+      for (const entry of this.entries.values()) {
+        if (!entry.scopes) {
+          unresolved.set(entry.binding.binding, entry.binding.generation)
+          continue
+        }
+        for (const scope of entry.scopes) scopes.push(decodeScope(scope))
+      }
+    }
     return {
-      scopes: this.indexed ? [...this.entries.values()].flatMap((entry) => entry.scopes.map(decodeScope)) : [],
+      scopes,
+      unresolved,
       completed: [...this.completed.values()].map((hint) => ({ ...hint })),
       pending,
       ready: this.indexed && !pending,
@@ -189,7 +204,14 @@ export class InstallationDirectory {
       error instanceof GitHubRequestError ? (error.retryAt ?? 0) : 0,
     )
   }
-  private start(lease: ExecutionLease, external: AbortSignal, entry?: Entry): void {
+  private start(
+    lease: ExecutionLease,
+    external: AbortSignal,
+    onProgress: DiscoveryRequest['onProgress'],
+    entry?: Entry,
+  ): void {
+    const started = performance.now()
+    let published = false
     this.lastWasIndex = !entry
     const key = this.leaseKey,
       signal = AbortSignal.any([external, this.stop.signal, AbortSignal.timeout(entry ? 45000 : 120000)]),
@@ -230,7 +252,7 @@ export class InstallationDirectory {
               0,
             )
           const total = [...this.entries.values()].reduce(
-            (count, other) => count + repositoryCount(other === entry ? scopes : other.scopes),
+            (count, other) => count + repositoryCount(other === entry ? scopes : (other.scopes ?? [])),
             0,
           )
           if (total > 100000) throw new Error('App repository directory capacity exceeded')
@@ -254,9 +276,7 @@ export class InstallationDirectory {
             const previous = this.entries.get(id)
             next.set(
               id,
-              previous?.revision === revision
-                ? previous
-                : { binding, revision, scopes: [], dirty: true, failures: 0, retryAt: 0 },
+              previous?.revision === revision ? previous : { binding, revision, dirty: true, failures: 0, retryAt: 0 },
             )
             if (refresh) next.get(id)!.dirty = true
           }
@@ -265,11 +285,12 @@ export class InstallationDirectory {
           this.indexFailures = this.indexRetryAt = 0
           this.acknowledge(captured.filter((hint) => !next.has(hint.installationId)))
         }
+        published = true
       } catch (error) {
         if (key !== this.leaseKey || external.aborted || this.closed) return
         if (error instanceof LeaseLost || (!entry && error instanceof StateCorrupt)) this.fatal = error
         if (entry) {
-          entry.scopes = []
+          entry.scopes = undefined
           entry.dirty = true
           entry.retryAt = this.backoff(++entry.failures, error)
         } else {
@@ -286,7 +307,10 @@ export class InstallationDirectory {
         this.fatal = error
       })
       .finally(() => {
-        if (this.task === tracked) this.task = undefined
+        if (this.task !== tracked) return
+        this.task = undefined
+        if (published && this.leaseKey === key && !external.aborted && !this.closed)
+          onProgress?.(entry ? 'catalog' : 'index', Math.round(performance.now() - started), binding?.installation.id)
       })
     const tracked = this.task
   }

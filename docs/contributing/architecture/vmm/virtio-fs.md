@@ -390,13 +390,14 @@ The VM parks vCPUs and pauses worker dispatch before quiescing devices, then
 export captures device states. Freezing alone cannot prevent a running FUSE
 request from changing the session.
 
-The returned `DeviceSnapshot { format: 26, version: 3, payload }` contains a
-Postcard-encoded `FsSnapshot` with the `FsState` session and both queue states:
+`Fs::save_state` returns both canonical queue snapshots to `MmioTransport` via
+`VirtioDeviceSnapshot` (`TransportQueues::Active`) and encodes `FsState` directly
+in the returned `DeviceSnapshot { format: 26, version: 3, payload }`:
 
 | Group | What it keeps |
 | --- | --- |
 | Session | Device tag; whether `FUSE_INIT` completed, the negotiated options and the protocol version |
-| Queues | Both priority and request queue states, including available and used cursors and negotiated queue features |
+| Queues (transport-owned via `VirtioDeviceSnapshot`) | Both priority and request queue states, including available and used cursors and negotiated queue features |
 | Exports | Root number, visible inode number, name, read-only flag and the backend's two allocators |
 | Nodes | Number, visible inode number, lookups, backend number, path below the export or `Invalid`, host device and inode, and an optional file-system handle for a valid path |
 | Handles | Number, node, backend number, POSIX open flags and whether it is a directory handle |
@@ -447,8 +448,8 @@ directories; a session whose exports do not match the supplied directories is
 refused.
 
 `Fs::restore_state` requires a cold device and an active saved transport;
-inactive virtio-fs snapshots are refused. It restores the FUSE session and both
-queues before activation.
+inactive virtio-fs snapshots are refused. It validates the transport-restored
+`ctx.queues` and restores the FUSE session before activation.
 
 While restoring, it freezes the previous empty aggregate so concurrent control
 calls fail with `EBUSY`; failure restores its previous freeze state.

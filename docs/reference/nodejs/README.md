@@ -284,10 +284,9 @@ volumes: [
 ];
 ```
 
-`subPath` promotes a managed mount to the typed mount contract and requires the
-server to advertise `typed_mounts_enabled`; read-only managed mounts require
-`volume_read_only_enabled`. An empty `subPath` is rejected rather than treated
-as whole-volume.
+`subPath` promotes a managed mount to the typed mount contract; read-only
+managed mounts are supported on every deployment. An empty `subPath` is rejected
+rather than treated as whole-volume.
 
 Setting both origins, or neither, is rejected. Host bind mounts are
 local-runtime only; a REST runtime refuses them.

@@ -18,6 +18,11 @@ const preflight = steps.find((step) => step.name === 'Disk-pressure cache evicti
 const finalizers = steps.slice(steps.findIndex((step) => step.name === 'Run integration tests') + 1)
   .filter((step) => step.name === 'Post-run disk-pressure cache eviction')
 const gib = 1024 ** 3
+// The cleanup step runs on the Linux runner and uses GNU-only flags, so cases that execute it
+// run only on Linux; CI covers them there.
+const linuxOnly = {
+  skip: process.platform !== 'linux' && 'runs the Linux runner cleanup script (GNU realpath -e, rm --one-file-system)',
+}
 
 function fixture(t: TestContext) {
   const dir = mkdtempSync(join(tmpdir(), 'e2e-disk-'))
@@ -79,7 +84,7 @@ exec /bin/rm "$@"
 }
 
 for (const phase of ['before', 'after']) {
-  test(`${phase} tests: reclaim caches without helper files from the PR head`, (t) => {
+  test(`${phase} tests: reclaim caches without helper files from the PR head`, linuxOnly, (t) => {
     const f = fixture(t)
     const git = (args: string[]) => spawnSync('git', args, { cwd: f.workspace, encoding: 'utf8' })
     assert.equal(git(['init', '-q']).status, 0)
@@ -97,7 +102,7 @@ for (const phase of ['before', 'after']) {
 }
 
 for (const profile of ['debug', 'release', 'x86_64-unknown-linux-gnu/debug', 'aarch64-unknown-linux-musl/release']) {
-  test(`escalates to Cargo ${profile} only while pressure remains`, (t) => {
+  test(`escalates to Cargo ${profile} only while pressure remains`, linuxOnly, (t) => {
     const f = fixture(t)
     const artifact = f.file(join(f.workspace, 'target', profile, 'object'))
     const result = f.run(preflight, { BLOCKING_PATH: artifact })
@@ -109,7 +114,7 @@ for (const profile of ['debug', 'release', 'x86_64-unknown-linux-gnu/debug', 'aa
 }
 
 for (const [used, free, evict] of [[70, 60 * gib, true], [69, 50 * gib - 1, true], [69, 19 * gib, true], [69, 50 * gib, false]] as const) {
-  test(`disk boundaries: ${used}% used and ${free} bytes free`, (t) => {
+  test(`disk boundaries: ${used}% used and ${free} bytes free`, linuxOnly, (t) => {
     const f = fixture(t)
     const result = f.run(preflight, { PRESSURE_PCT: String(used), PRESSURE_BYTES: String(free) })
     assert.equal(result.status, 0, result.stderr + result.stdout)
@@ -119,7 +124,7 @@ for (const [used, free, evict] of [[70, 60 * gib, true], [69, 50 * gib - 1, true
 }
 
 for (const extra of [{ DF_ERROR: 'yes' }, { DF_BAD: 'yes' }, { RM_ERROR: 'yes' }, { NEVER_RECOVER: 'yes' }]) {
-  test(`cleanup reports failure: ${Object.keys(extra)[0]}`, (t) => {
+  test(`cleanup reports failure: ${Object.keys(extra)[0]}`, linuxOnly, (t) => {
     const f = fixture(t)
     const result = f.run(preflight, extra)
     assert.notEqual(result.status, 0)
@@ -129,7 +134,7 @@ for (const extra of [{ DF_ERROR: 'yes' }, { DF_BAD: 'yes' }, { RM_ERROR: 'yes' }
 }
 
 for (const redirect of ['target', 'target/boxlite-test']) {
-  test(`refuses symlink redirection at ${redirect}`, (t) => {
+  test(`refuses symlink redirection at ${redirect}`, linuxOnly, (t) => {
     const f = fixture(t)
     const outside = join(f.dir, 'unrelated')
     const sentinel = f.file(join(outside, redirect === 'target' ? 'boxlite-test/cache' : 'cache'))
@@ -142,7 +147,7 @@ for (const redirect of ['target', 'target/boxlite-test']) {
   })
 }
 
-test('resolves cleanup paths from the workspace instead of the shell directory', (t) => {
+test('resolves cleanup paths from the workspace instead of the shell directory', linuxOnly, (t) => {
   const f = fixture(t)
   const result = f.run(preflight, {}, f.dir)
   assert.equal(result.status, 0, result.stderr + result.stdout)

@@ -174,7 +174,10 @@ export function mountCliExtras(app: Hono, ctx: Ctx): void {
     const where = ['env_id = ?']
     const params: SQLInputValue[] = [env.id]
     const source = c.req.query('source')
-    if (source) (where.push('source = ?'), params.push(source))
+    if (source) {
+      where.push('source = ?')
+      params.push(source)
+    }
     const level = c.req.query('level')
     if (level && level !== 'info') {
       const levels = level === 'error' || level === 'warn' ? storedLevelsAtLeast(level) : null
@@ -183,11 +186,20 @@ export function mountCliExtras(app: Hono, ctx: Ctx): void {
       params.push(...levels)
     }
     const since = parseSince(c.req.query('since'))
-    if (since) (where.push('ts >= ?'), params.push(since))
+    if (since) {
+      where.push('ts >= ?')
+      params.push(since)
+    }
     const until = parseSince(c.req.query('until'))
-    if (until) (where.push('ts <= ?'), params.push(until))
+    if (until) {
+      where.push('ts <= ?')
+      params.push(until)
+    }
     const deployment = c.req.query('deployment')
-    if (deployment) (where.push('deployment = ?'), params.push(intParam(deployment, 'deployment')))
+    if (deployment) {
+      where.push('deployment = ?')
+      params.push(intParam(deployment, 'deployment'))
+    }
     const limit = Math.min(Math.max(Number(c.req.query('limit') ?? 200) || 200, 1), MAX_LOG_LINES)
     const rows = await ctx.store.all<LogLine>(
       `SELECT id, ts, source, level, line, deployment FROM logs WHERE ${where.join(' AND ')} ORDER BY id DESC LIMIT ?`,

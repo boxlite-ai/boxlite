@@ -1334,9 +1334,16 @@ WebSocket timing starts at upgrade dispatch. A successful duration ends when the
 | `operation.duration_ms`  | Nonnegative monotonic elapsed milliseconds, serialized as a string |
 | `operation.result`       | `success`, `service_error`, `timeout`, `user_error` or `cancelled` |
 | `box.id`                 | Resolved resource ID when known; raw request names excluded        |
+| `box.cpus`               | Caller-requested CPU count when the create request named one       |
+| `box.memory_mib`         | Caller-requested memory in MiB when the create request named it    |
+| `box.disk_size_gb`       | Caller-requested disk size in GiB when the create request named it |
 
 For this event family, `correlation.id` identifies the operation; use `box.id` for the resource.
 Requested and terminal occurrences have different `event.id` values. A terminal observation is recorded once per invocation.
+
+Create attempts carry the requested dimensions when the request named them. They are read from the raw body before
+validation, so a refused request keeps the size the caller asked for, and omitted fields stay absent.
+Start and resume attempts carry none.
 
 Runtime transition failures count as `service_error` while preserving their existing HTTP 400 response. This includes a Box created from a checkpoint that fails to start; its response includes the admitted Box ID.
 HTTP 408/504 count as `timeout`; other 4xx responses count as `user_error`.
@@ -1562,14 +1569,13 @@ Only requested outcomes contribute to operation totals. Preview presence remains
 
 ### Console onboarding analytics
 
-Filter `console_onboarding_step` by `action` for Welcome and Quickstart interactions. Use `selection` to
-break down the saved Use Case, deployment mode, SDK tab or template. Welcome Starter subscription
-confirmation records `starter_sub_click`. The Quickstart template picker records
+Filter `console_onboarding_step` by `action` for Quickstart interactions. Use `selection` to break
+down the deployment mode, SDK tab or template. The Quickstart template picker records
 `quickstart_template_create_click` when the user clicks Create Box.
 
-Welcome form clicks record `org_name_submit_click` or `use_case_submit_click`. A successful Use Case
-save separately records `use_case_selected` with the saved option. Use Case and Credits record separate
-Back actions. Check card status, Explore with BoxLite and Start quickstart also have distinct actions.
+The Console's welcome dialog records no analytics. Welcome actions such as `org_name_submit_click`,
+`use_case_selected` and `starter_sub_click` appear only in earlier events, which the shared contract
+still accepts and queries still return.
 
 The organization ID is the `organization` group. Selecting **Product analytics** starts Console submission
 for new clicks and pageviews in the current scope. Pageviews from before the selection are excluded.
@@ -1577,6 +1583,14 @@ for new clicks and pageviews in the current scope. Pageviews from before the sel
 Saving the selection updates the personal preference without an additional GET.
 A fresh scoped consent response takes precedence once the opt-in write has settled.
 The API checks the saved user and creator grants against each event's original timestamp before delivery.
+
+### Console recordings relay
+
+The Console sends masked session recordings (`$snapshot`) and unhandled errors (`$exception`) through `POST /api/analytics/organizations/<id>/posthog/e/` and `…/s/`. Each request needs the member's JWT. The relay calls `AnalyticsConsentService.dispatch` with the member and organization, so the member and creator grants must both predate the request. An ineligible batch gets 204 and is dropped, so posthog-js does not retry it.
+
+While recording, posthog-js sends all its traffic to the relay, because its request headers carry the bearer token. `POST …/flags/` therefore forwards flag evaluation for any member without a consent check. `GET …/array/<project-key>/config` forwards the hourly remote-config refresh and accepts only the configured `POSTHOG_API_KEY`.
+
+Forwarding streams the body with its `Content-Type` only: no cookies, `Authorization` or client address reach PostHog. The query is rebuilt with `ip=0` plus the known `compression`, `v` and `only_evaluate_survey_feature_flags` values; anything else the client sends is dropped. Bodies over 8 MiB get 413, and an upstream failure or 10-second timeout gets 502. PostHog Cloud app hosts in `POSTHOG_HOST` map to their regional ingestion and asset hosts as posthog-js does; a self-hosted host is used as-is. The relay paths skip the global JSON parsers so the original bytes are forwarded. Without `POSTHOG_API_KEY` the routes return 404.
 
 ### Signup attribution
 
@@ -2046,7 +2060,9 @@ both waiting for the 60-second user entry to expire.
 API process, holding one HTTP and one HTTPS agent for runner forwarding only. Each
 protocol is capped at 512 total sockets, with at most 64 sockets and 16 free sockets per
 runner origin; upgraded WebSocket sockets leave the free pool for their lifetime.
-File transfers use a second pair of agents with the same bounds. A transfer holds its
+File transfers and Agent event subscriptions use a second pair of agents with the same
+bounds. Long-lived event streams leave the management pool available for submitting
+turns and reading their state. A transfer holds its
 socket for the whole upload or download and `proxyFiles` sets no upstream timeout, and
 a queued request's proxy timeout only starts once Node assigns it a socket, so without
 its own pool a runner serving 64 large transfers would hold every exec and termination
@@ -3089,3 +3105,22 @@ With `OTEL_ENABLED=true`, the API starts its SDK before importing Nest and creat
 Run `make test:apps:api TEST_FILES='create-box-instrumentation|api-timing-traces|proxy-telemetry|boxlite-proxy.controller|boxlite-ws-proxy.service|database-telemetry|cache-metrics|api-request-telemetry|tracing-startup'` to verify the real in-memory OpenTelemetry histogram contracts, including asynchronous publish, transaction recursion, create/exec parentage, response completion, upstream connection/TTFB/error/timeout, WebSocket denial/handshake/socket termination, trace propagation, client disconnects, database pool/cache/transaction behavior, and HTTP request roots.
 
 The Backoffice OpenAPI reader is intentionally restricted to `otel_logs`; the added spans and histograms do not become queryable through that account. Querying them requires Backoffice support and a separately approved least-privilege reader for `otel_traces` and `otel_metrics_histogram`. See [the ClickHouse access guide](../infra/docs/clickhouse.md#query-scope-for-latency-measurements). A `503` from `/v1/telemetry/query` is an external Backoffice capability/configuration issue, not something the API's OTLP exporter can enable.
+
+### Runner selection attribution
+
+To count successful creates per runner, group successful `box.service_create` spans by `box.runner_id`.
+This includes warm-pool claims. Count `box.runner_select` separately: it records a selection before
+persistence, and a warm-pool hit reuses a runner without selecting one. The `box.persist_available_runner`
+and `box.warm_pool_claim` child spans identify the runner involved in each attempt.
+
+`findAvailableRunners` returns up to ten eligible runners ranked by availability score.
+Each API replica sorts them by ID and keeps separate round-robin counters for ordinary
+and privileged requests. Both start from the same randomized seed, with the privileged
+counter one step ahead. Each selection advances only its own counter.
+
+For example, suppose ordinary requests can use four runners and privileged requests can use two.
+Even when requests alternate, four ordinary selections visit all four runners and two privileged
+selections visit both eligible runners. This holds while each group has a stable candidate set.
+Different candidate sets within the same group still share a counter and can skip runners.
+The current deployment uses a single region. Revisit counter scope when the multi-region
+routing and deployment strategy is defined.

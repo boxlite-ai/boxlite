@@ -200,25 +200,17 @@ export class CiNativeHost implements ListenerHost {
       await this.store.root(state)
       await this.store.admit(tx, original, client)
     })
-    const installation = await app.appSource().installation(id, signal),
-      expected = original.installation.account
-    if (
-      installation.suspended ||
-      installation.account.id !== expected.id ||
-      installation.account.login.toLowerCase() !== expected.login.toLowerCase() ||
-      installation.account.type !== expected.type
-    )
-      throw new ForbiddenException('Original GitHub installation authority changed')
+    // Issuance checks the live installation against this binding before requesting a token.
     const provider = new ListenerCredentials(
       this.store.state,
       lease,
       'catalog/' + binding.binding + '/' + binding.generation,
-      { kind: 'app', app: app.appSource(), installation },
+      { kind: 'app', app: app.appSource(), installation: binding.installation },
     )
     this.pending.set(id, provider)
     let scopes: ExecutionScope[]
     try {
-      scopes = await new InstallationCatalog(provider, { ...binding, installation }, binding.policy, async (effect) => {
+      scopes = await new InstallationCatalog(provider, binding, binding.policy, async (effect) => {
         signal.throwIfAborted()
         await this.store.transaction(async (tx, state) => {
           await this.store.root(state)
