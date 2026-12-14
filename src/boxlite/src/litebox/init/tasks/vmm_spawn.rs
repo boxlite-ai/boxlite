@@ -3,7 +3,6 @@
 //! Builds VMM InstanceSpec from prepared components, then spawns a new VM
 //! subprocess and returns a handler for runtime operations.
 
-use super::guest_connect::{GUEST_READY_TIMEOUT, wait_for_guest_ready};
 use super::guest_entrypoint::GuestEntrypointBuilder;
 use super::{InitCtx, log_task_error, task_start};
 use crate::disk::DiskFormat;
@@ -110,53 +109,18 @@ impl PipelineTask<InitCtx> for VmmSpawnTask {
         };
 
         // Build config and get outputs
-        let (
-            mut instance_spec,
-            mut volume_mgr,
-            rootfs_init,
-            mut container_mounts,
-            network_backend,
-            confirmed,
-        ) = build_config(&box_id, &inputs, declared)
+        let (instance_spec, volume_mgr, rootfs_init, container_mounts, network_backend, confirmed) =
+            build_config(&box_id, &inputs, declared)
+                .await
+                .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
+
+        // Spawn VM
+        let handler = spawn_vm(&box_id, &instance_spec, &inputs)
             .await
             .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
 
-        // Spawn VM
-        let optional_tags: Vec<_> = instance_spec
-            .fs_shares
-            .shares()
-            .iter()
-            .filter(|share| share.tag.starts_with(mount_tags::OPTIONAL_PREFIX))
-            .map(|share| share.tag.clone())
-            .collect();
-        if !optional_tags.is_empty() {
-            if let Err(first) = spawn_and_wait(&ctx, &box_id, &instance_spec, &inputs).await {
-                let handler = ctx.lock().await.guard.handler();
-                prepare_optional_boot_retry(
-                    handler,
-                    &mut instance_spec.fs_shares,
-                    &mut instance_spec.volume_access,
-                    &optional_tags,
-                    &first,
-                )
-                .await?;
-                for tag in &optional_tags {
-                    volume_mgr.remove_fs_share(tag);
-                }
-                container_mounts.retain(|mount| !optional_tags.contains(&mount.volume_name));
-                tracing::warn!(%box_id, error = %first, "retrying VM boot without optional exports");
-                spawn_and_wait(&ctx, &box_id, &instance_spec, &inputs).await.map_err(|second| {
-                    BoxliteError::Engine(format!("VM boot with optional exports failed: {first}; retry without optional exports failed: {second}"))
-                })?;
-            }
-        } else {
-            let handler = spawn_vm(&box_id, &instance_spec, &inputs)
-                .await
-                .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
-            ctx.lock().await.guard.set_handler(handler);
-        }
-
         let mut ctx = ctx.lock().await;
+        ctx.guard.set_handler(handler);
         ctx.volume_mgr = Some(volume_mgr);
         ctx.rootfs_init = Some(rootfs_init);
         ctx.container_mounts = Some(container_mounts);
@@ -293,25 +257,14 @@ async fn build_config(
             payload,
         );
     }
-    let mut optional = Vec::new();
-    if permits_optional_mounts(*engine_kind, options)? {
-        for mount in crate::volumes::optional_mounts().await {
-            if user_volumes.iter().any(|user| {
-                boxlite_shared::constants::paths_overlap(&mount.target, &user.guest_path)
-            }) {
-                continue;
-            }
-            add_optional_volume(
+    let mut runner_access = Vec::new();
+    if *engine_kind == VmmKind::Libkrun {
+        for mount in crate::volumes::runner_mounts().await {
+            runner_access.push(mount.attach(
                 &mut container_mgr,
                 container_id.as_str(),
-                &mount.tag,
-                mount.source.clone(),
-                &mount.target,
-            );
-            optional.push(crate::jailer::PathAccess {
-                path: mount.source,
-                writable: false,
-            });
+                user_volumes.iter().map(|volume| volume.guest_path.as_str()),
+            )?);
         }
     }
     let mut container_mounts = container_mgr.build_container_mounts();
@@ -331,6 +284,7 @@ async fn build_config(
 
     // Build VMM config from volume manager
     let vmm_config = volume_mgr.build_vmm_config();
+
     // Guest entrypoint
     let guest_entrypoint =
         build_guest_entrypoint(&transport, &ready_transport, &guest_rootfs, options)?;
@@ -357,7 +311,7 @@ async fn build_config(
             writable: !volume.read_only,
         })
         .collect();
-    volume_access.extend(optional);
+    volume_access.extend(runner_access);
 
     // Assemble VMM instance spec
     let instance_spec = InstanceSpec {
@@ -397,66 +351,6 @@ async fn build_config(
         network_backend,
         confirmed,
     ))
-}
-
-fn add_optional_volume(
-    manager: &mut ContainerVolumeManager<'_>,
-    container_id: &str,
-    tag: &str,
-    path: PathBuf,
-    target: &str,
-) {
-    manager.add_volume(
-        container_id,
-        tag,
-        tag,
-        path,
-        target,
-        true,
-        0,
-        0,
-        crate::volumes::ContainerMountPayload::WholeDirectory,
-    );
-}
-
-async fn prepare_optional_boot_retry(
-    handler: Option<crate::vmm::controller::SharedVmmHandler>,
-    shares: &mut crate::vmm::FsShares,
-    grants: &mut Vec<crate::jailer::PathAccess>,
-    tags: &[String],
-    first: &BoxliteError,
-) -> BoxliteResult<()> {
-    if let Some(handler) = handler {
-        let stop = tokio::task::spawn_blocking(move || {
-            handler
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .stop()
-        })
-        .await
-        .map_err(|error| BoxliteError::Engine(error.to_string()))?;
-        stop.map_err(|error| {
-            BoxliteError::Engine(format!(
-                "VM boot with optional exports failed: {first}; cleanup failed: {error}"
-            ))
-        })?;
-    }
-    for tag in tags {
-        shares.remove(tag);
-        grants.pop();
-    }
-    Ok(())
-}
-
-fn permits_optional_mounts(engine: VmmKind, options: &BoxOptions) -> BoxliteResult<bool> {
-    Ok(engine == VmmKind::Libkrun
-        && options.advanced.permits_aggregate_mounts()
-        && !options
-            .advanced
-            .resolve_container_security()?
-            .linux
-            .readonly_paths
-            .is_empty())
 }
 
 fn needs_volume_preparation(declared: Option<&crate::db::Mounts>, options: &BoxOptions) -> bool {
@@ -666,156 +560,11 @@ async fn spawn_vm(
     controller.start(config).await
 }
 
-async fn spawn_and_wait(
-    ctx: &InitCtx,
-    box_id: &BoxID,
-    config: &InstanceSpec,
-    inputs: &VmmSpawnInputs,
-) -> BoxliteResult<()> {
-    let handler = spawn_vm(box_id, config, inputs).await?;
-    let pid = handler.pid();
-    ctx.lock().await.guard.set_handler(handler);
-    wait_for_guest_ready(
-        &config.ready_transport,
-        Some(pid),
-        &inputs.layout.exit_file_path(),
-        &inputs.layout.console_output_path(),
-        &inputs.layout.stderr_file_path(),
-        box_id.as_str(),
-        GUEST_READY_TIMEOUT,
-    )
-    .await?;
-    ctx.lock().await.skip_guest_wait = true;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::images::ContainerImageConfig;
     use crate::runtime::options::{PortProtocol, PortSpec};
-
-    #[test]
-    fn optional_mounts_skip_privileged_boxes_and_unsupported_engines() {
-        let mut options = BoxOptions::default();
-        assert!(permits_optional_mounts(VmmKind::Libkrun, &options).unwrap());
-        for engine in [VmmKind::Firecracker, VmmKind::Native] {
-            assert!(!permits_optional_mounts(engine, &options).unwrap());
-        }
-        options.advanced.set_privileged(true);
-        assert!(!permits_optional_mounts(VmmKind::Libkrun, &options).unwrap());
-    }
-
-    #[tokio::test]
-    async fn managed_boot_retry_stops_the_vm_before_removing_only_the_optional_export() {
-        use crate::vmm::controller::VmmMetrics;
-        use std::sync::{
-            Arc, Mutex,
-            atomic::{AtomicBool, Ordering},
-        };
-        struct Handler {
-            stopped: Arc<AtomicBool>,
-            fail: bool,
-        }
-        impl VmmHandler for Handler {
-            fn stop(&mut self) -> BoxliteResult<()> {
-                self.stopped.store(true, Ordering::SeqCst);
-                if self.fail {
-                    Err(BoxliteError::Engine("stop refused".into()))
-                } else {
-                    Ok(())
-                }
-            }
-            fn metrics(&self) -> BoxliteResult<VmmMetrics> {
-                Ok(Default::default())
-            }
-            fn is_running(&self) -> bool {
-                !self.stopped.load(Ordering::SeqCst)
-            }
-            fn pid(&self) -> u32 {
-                0
-            }
-        }
-        for fail in [false, true] {
-            let stopped = Arc::new(AtomicBool::new(false));
-            let handler = Handler {
-                stopped: stopped.clone(),
-                fail,
-            };
-            let mut volumes = GuestVolumeManager::new();
-            volumes.add_fs_share(
-                "user",
-                PathBuf::from("/workspace"),
-                None,
-                false,
-                Some("box".into()),
-            );
-            let mut manager = ContainerVolumeManager::new(&mut volumes);
-            let directory = tempfile::tempdir().unwrap();
-            let tag = format!("{}tool", mount_tags::OPTIONAL_PREFIX);
-            add_optional_volume(
-                &mut manager,
-                "box",
-                &tag,
-                directory.path().into(),
-                "/opt/tool",
-            );
-            let binds = manager.build_container_mounts();
-            assert_eq!(binds.len(), 1);
-            assert_eq!(binds[0].volume_name, tag);
-            assert_eq!(binds[0].destination, "/opt/tool");
-            assert!(binds[0].read_only);
-            assert!(matches!(
-                &volumes.build_guest_mounts()[1],
-                crate::portal::interfaces::VolumeConfig::Virtiofs {
-                    tag: guest_tag,
-                    container_id: Some(container),
-                    read_only: true,
-                    mount_point,
-                    device_tag,
-                    export_key,
-                } if guest_tag == &tag && container == "box" && mount_point.is_empty()
-                    && device_tag.is_empty() && export_key.is_empty()
-            ));
-            let mut shares = volumes.build_vmm_config().fs_shares;
-            let mut grants = vec![
-                crate::jailer::PathAccess {
-                    path: "/workspace".into(),
-                    writable: true,
-                },
-                crate::jailer::PathAccess {
-                    path: directory.path().into(),
-                    writable: false,
-                },
-            ];
-            let export = &shares.shares()[1];
-            assert_eq!(export.tag, tag);
-            assert_eq!(export.host_path, directory.path());
-            assert!(export.read_only);
-            let result = prepare_optional_boot_retry(
-                Some(Arc::new(Mutex::new(Box::new(handler)))),
-                &mut shares,
-                &mut grants,
-                &[tag],
-                &BoxliteError::Engine("boot failure".into()),
-            )
-            .await;
-            assert!(stopped.load(Ordering::SeqCst));
-            if fail {
-                let error = result.unwrap_err().to_string();
-                assert!(error.contains("boot failure") && error.contains("stop refused"));
-                assert_eq!(shares.shares().len(), 2);
-                assert_eq!(grants.len(), 2);
-            } else {
-                result.unwrap();
-                assert_eq!(shares.shares().len(), 1);
-                assert_eq!(shares.shares()[0].tag, "user");
-                assert_eq!(grants.len(), 1);
-                assert_eq!(grants[0].path, std::path::Path::new("/workspace"));
-                assert!(grants[0].writable);
-            }
-        }
-    }
 
     #[test]
     fn reports_only_exposed_tcp_ports_without_explicit_publication() {

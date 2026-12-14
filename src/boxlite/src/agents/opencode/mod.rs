@@ -103,9 +103,7 @@ impl Server {
     /// Reach the Box's managed OpenCode service, starting it when none runs.
     /// BoxLite never stops or signals a service: one it cannot use is reported.
     ///
-    /// `bin_dir`, a folder holding an installed `opencode`, goes first on the
-    /// commands' `PATH`. The service re-runs its own executable, so it then
-    /// runs that copy too.
+    /// The Runner mount takes priority over a locally installed `bin_dir` and PATH.
     pub(super) async fn attach(
         box_backend: Arc<dyn BoxBackend>,
         network: Arc<dyn BoxNetworkBackend>,
@@ -121,10 +119,15 @@ impl Server {
         network: Arc<dyn BoxNetworkBackend>,
         bin_dir: Option<&str>,
     ) -> BoxliteResult<Arc<Self>> {
-        let bin_dir = match bin_dir {
-            Some(directory) => Some(directory),
-            None => managed_binary_directory(|command| commands.execute(command)).await?,
-        };
+        let managed = managed_binary_directory(|command| commands.execute(command)).await?;
+        if managed.is_none()
+            && std::path::Path::new(crate::volumes::RUNNER_MOUNT_DIR).try_exists()?
+        {
+            return Err(BoxliteError::InvalidState(
+                "Runner OpenCode mount is missing or not read-only".into(),
+            ));
+        }
+        let bin_dir = managed.or(bin_dir);
         let shell = Shell { bin_dir };
         let (state, password) = setup(commands, &shell).await?;
         let server = Self::new(network, &password);
@@ -1011,13 +1014,9 @@ where
   [ "$path" = '{directory}' ] || continue
   case ",$options," in *,ro,*) ;; *) continue ;; esac
   case " $rest " in
-    *' - virtiofs {tag} '*) echo managed; break ;;
+    *' - virtiofs {IMPLEMENTATION} '*) echo managed; break ;;
   esac
 done </proc/self/mountinfo"#,
-        tag = format_args!(
-            "{}{IMPLEMENTATION}",
-            boxlite_shared::constants::mount_tags::OPTIONAL_PREFIX
-        ),
     );
     let mount = execute(
         BoxCommand::new("sh")
@@ -1025,26 +1024,7 @@ done </proc/self/mountinfo"#,
             .timeout(READY_TIMEOUT),
     )
     .await?;
-    if mount.0 != 0 || mount.1.trim() != "managed" {
-        return Ok(None);
-    }
-    // A descendant may keep stdout open after the guest times out the CLI.
-    let version = tokio::time::timeout(
-        READY_TIMEOUT,
-        execute(
-            BoxCommand::new("sh")
-                .args(["-c", "opencode --version 2>/dev/null"])
-                .timeout(READY_TIMEOUT),
-        ),
-    )
-    .await;
-    if let Ok(Ok((0, output))) = version {
-        let version = output.trim();
-        if version.strip_prefix("opencode v").unwrap_or(version) == SUPPORTED_VERSION {
-            return Ok(None);
-        }
-    }
-    Ok(Some(directory))
+    Ok((mount.0 == 0 && mount.1.trim() == "managed").then_some(directory))
 }
 
 /// Prepare the Box's OpenCode service and read its password.
@@ -1105,6 +1085,9 @@ struct Shell<'a> {
 impl Shell<'_> {
     fn command(&self, script: &str) -> BoxCommand {
         let script = match self.bin_dir {
+            Some(MANAGED_DIRECTORY) => format!(
+                "{SERVICE_HOME}\ntest -x {MANAGED_DIRECTORY}/opencode || exit 1\nPATH={MANAGED_DIRECTORY}:$PATH; export PATH\n{script}"
+            ),
             Some(dir) => format!("{SERVICE_HOME}\nPATH={dir}:$PATH; export PATH\n{script}"),
             None => format!("{SERVICE_HOME}\n{script}"),
         };

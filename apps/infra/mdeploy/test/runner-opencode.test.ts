@@ -116,7 +116,7 @@ cp -- "$ARCHIVE_FIXTURE" "$4"
   const missing = join(f.destination, 'missing.tar.gz')
   assert.equal(runPolicy('validate').status, 101)
   const failed = runPolicy('enforce', missing)
-  assert.equal(failed.status, 100, failed.stderr)
+  assert.equal(failed.status, 1, failed.stderr)
   assert.match(failed.stdout, /unavailable.*retry/)
   assert.throws(() => statSync(mount), { code: 'ENOENT' })
   assert.equal(runPolicy('validate').status, 101)

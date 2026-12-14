@@ -60,12 +60,11 @@ if (
   printf '%s\\n' '${descriptor}' > "$pending" || exit 1
   chmod 0444 "$pending" || exit 1
   [ ! -d '${mountDir}/opencode.json' ] && mv -f -- "$pending" '${mountDir}/opencode.json'
-); then
+) && ( ${ready} ); then
   logger -t boxlite-opencode 'Installed managed OpenCode ${openCode.version}'
-else
-  logger -t boxlite-opencode '${unavailable}. A later policy check will retry.'
+  exit 100
 fi
-# Optional capability: the next validate still reports 101 if installation failed.
-exit 100`,
+logger -t boxlite-opencode '${unavailable}. A later policy check will retry.'
+exit 1`,
   }
 }

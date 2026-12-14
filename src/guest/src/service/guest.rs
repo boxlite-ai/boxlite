@@ -108,12 +108,7 @@ impl GuestService for GuestServer {
         // Step 1: Mount all volumes (virtiofs + block devices)
         // Empty mount_point = guest determines path from tag
         info!("Mounting {} volumes", req.volumes.len());
-        let (optional, required): (Vec<_>, Vec<_>) = req.volumes.into_iter().partition(|v| {
-            matches!(&v.source, Some(boxlite_shared::volume::Source::Virtiofs(fs))
-                if fs.tag.starts_with(boxlite_shared::constants::mount_tags::OPTIONAL_PREFIX) && fs.read_only
-                    && fs.device_tag.is_empty() && fs.export_key.is_empty() && v.mount_point.is_empty())
-        });
-        let mounted = match crate::storage::mount_initial_volumes(&required) {
+        let mounted = match crate::storage::mount_initial_volumes(&req.volumes) {
             Ok(mounted) => mounted,
             Err(e) => {
                 error!("Failed to mount volumes: {}", e);
@@ -145,20 +140,6 @@ impl GuestService for GuestServer {
         }
 
         // Mark as initialized
-        for volume in optional {
-            match crate::storage::mount_volumes(std::slice::from_ref(&volume)) {
-                Ok(()) => {
-                    if let Some(boxlite_shared::volume::Source::Virtiofs(fs)) = volume.source {
-                        init_state
-                            .optional_volumes
-                            .entry(volume.container_id)
-                            .or_default()
-                            .insert(fs.tag);
-                    }
-                }
-                Err(error) => warn!(%error, "optional read-only volume is unavailable"),
-            }
-        }
         init_state.initialized = true;
         mounted.commit();
 

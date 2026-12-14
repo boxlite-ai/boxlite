@@ -51,7 +51,6 @@ pub mod mount_tags {
 
     /// Tag for shared container directory (contains overlayfs/ and rootfs/)
     pub const SHARED: &str = "BoxLiteShared";
-    pub const OPTIONAL_PREFIX: &str = "BoxLiteOptional-";
 }
 
 /// Roots of the mounts the guest runtime makes for every container before any

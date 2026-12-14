@@ -1072,33 +1072,17 @@ fn only_verified_versions_are_accepted() {
 }
 
 #[tokio::test]
-async fn managed_directory_requires_the_runner_mount_and_an_incompatible_path_cli() {
+async fn managed_directory_requires_a_read_only_runner_mount_without_probing_path() {
     use super::MANAGED_DIRECTORY as DIR;
-    use std::os::unix::fs::PermissionsExt;
-
     let tools = tempfile::tempdir().unwrap();
-    let cli = tools.path().join("opencode");
-    std::fs::write(&cli, "#!/bin/sh\necho \"$VERSION\"\nexit \"$STATUS\"\n").unwrap();
-    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
     let mountinfo = tools.path().join("mountinfo");
-    let tag = "BoxLiteOptional-opencode";
-    for (path, options, fs, source, version, status, expected) in [
-        (DIR, "ro", "virtiofs", tag, "opencode v2.2.2", "0", None),
-        (DIR, "ro", "virtiofs", tag, "2.2.2", "0", None),
-        (
-            DIR,
-            "ro",
-            "virtiofs",
-            tag,
-            "opencode v2.2.2-beta.1",
-            "0",
-            Some(DIR),
-        ),
-        (DIR, "ro", "virtiofs", tag, "2.2.2", "1", Some(DIR)),
-        (DIR, "rw", "virtiofs", tag, "old", "0", None),
-        (DIR, "ro", "virtiofs", "other", "old", "0", None),
-        (DIR, "ro", "tmpfs", tag, "old", "0", None),
-        ("/other", "ro", "virtiofs", tag, "old", "0", None),
+    let tag = "opencode";
+    for (path, options, fs, source, expected) in [
+        (DIR, "ro", "virtiofs", tag, Some(DIR)),
+        (DIR, "rw", "virtiofs", tag, None),
+        (DIR, "ro", "virtiofs", "other", None),
+        (DIR, "ro", "tmpfs", tag, None),
+        ("/other", "ro", "virtiofs", tag, None),
     ] {
         std::fs::write(
             &mountinfo,
@@ -1106,13 +1090,11 @@ async fn managed_directory_requires_the_runner_mount_and_an_incompatible_path_cl
         )
         .unwrap();
         let selected = managed_binary_directory(|command: BoxCommand| {
+            assert!(command.args[1].contains("/proc/self/mountinfo"));
             let script = command.args[1].replace("/proc/self/mountinfo", "\"$MOUNTINFO\"");
             let output = std::process::Command::new(&command.command)
                 .args(["-c", &script])
                 .env("MOUNTINFO", &mountinfo)
-                .env("PATH", format!("{}:/bin", tools.path().display()))
-                .env("VERSION", version)
-                .env("STATUS", status)
                 .output()
                 .unwrap();
             std::future::ready(Ok((
@@ -1122,29 +1104,8 @@ async fn managed_directory_requires_the_runner_mount_and_an_incompatible_path_cl
         })
         .await
         .unwrap();
-        assert_eq!(
-            selected, expected,
-            "{path} {options} {fs} {source} {version} {status}"
-        );
+        assert_eq!(selected, expected, "{path} {options} {fs} {source}");
     }
-}
-
-#[tokio::test(start_paused = true)]
-async fn managed_probe_falls_back_if_stdout_stays_open_after_command_exit() {
-    let selected = tokio::time::timeout(
-        READY_TIMEOUT * 2,
-        managed_binary_directory(|command| async move {
-            if command.args[1].contains("/proc/self/mountinfo") {
-                Ok((0, "managed".into()))
-            } else {
-                std::future::pending().await
-            }
-        }),
-    )
-    .await
-    .expect("version probe must finish before the outer deadline")
-    .unwrap();
-    assert_eq!(selected, Some(MANAGED_DIRECTORY));
 }
 
 struct LocalShell<'a> {

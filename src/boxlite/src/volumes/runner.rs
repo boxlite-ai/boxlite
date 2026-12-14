@@ -1,6 +1,5 @@
-use boxlite_shared::constants::{
-    STANDARD_MOUNT_TARGETS, mount_tags, normalize_target, paths_overlap,
-};
+use boxlite_shared::constants::{STANDARD_MOUNT_TARGETS, normalize_target, paths_overlap};
+use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 use std::collections::HashMap;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
@@ -9,13 +8,44 @@ use std::sync::{LazyLock, Mutex};
 
 #[derive(serde::Deserialize, Debug)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct OptionalMount {
+pub(crate) struct RunnerMount {
     #[serde(skip)]
-    pub tag: String,
-    pub source: PathBuf,
-    pub target: String,
+    tag: String,
+    source: PathBuf,
+    target: String,
     executable: String,
     sha256: String,
+}
+
+impl RunnerMount {
+    pub(crate) fn attach<'a>(
+        self,
+        manager: &mut super::ContainerVolumeManager<'_>,
+        container_id: &str,
+        mut user_targets: impl Iterator<Item = &'a str>,
+    ) -> BoxliteResult<crate::jailer::PathAccess> {
+        if user_targets.any(|target| paths_overlap(&self.target, target)) {
+            return Err(BoxliteError::InvalidArgument(format!(
+                "volume overlaps reserved Runner mount {}",
+                self.target
+            )));
+        }
+        manager.add_volume(
+            container_id,
+            &self.tag,
+            &self.tag,
+            self.source.clone(),
+            &self.target,
+            true,
+            0,
+            0,
+            super::ContainerMountPayload::WholeDirectory,
+        );
+        Ok(crate::jailer::PathAccess {
+            path: self.source,
+            writable: false,
+        })
+    }
 }
 
 #[derive(PartialEq, Eq)]
@@ -28,10 +58,12 @@ struct VerifiedFile {
 
 type Cache = Mutex<HashMap<PathBuf, VerifiedFile>>;
 
-pub(crate) async fn optional_mounts() -> Vec<OptionalMount> {
+pub(crate) const RUNNER_MOUNT_DIR: &str = "/opt/boxlite/readonly-mounts.d";
+
+pub(crate) async fn runner_mounts() -> Vec<RunnerMount> {
     static CACHE: LazyLock<Cache> = LazyLock::new(Cache::default);
     tokio::task::spawn_blocking(|| {
-        let config = Path::new("/opt/boxlite/readonly-mounts.d");
+        let config = Path::new(RUNNER_MOUNT_DIR);
         load(config, 0, Path::new("/"), &CACHE)
     })
     .await
@@ -50,7 +82,7 @@ fn trusted(path: &Path, directory: bool, owner: u32) -> bool {
     })
 }
 
-fn load(config: &Path, owner: u32, root: &Path, cache: &Cache) -> Vec<OptionalMount> {
+fn load(config: &Path, owner: u32, root: &Path, cache: &Cache) -> Vec<RunnerMount> {
     if !config.starts_with(root)
         || !config
             .ancestors()
@@ -71,17 +103,20 @@ fn load(config: &Path, owner: u32, root: &Path, cache: &Cache) -> Vec<OptionalMo
         if let Some(mount) = read_mount(&path, owner, root, cache) {
             mounts.push(mount);
         } else {
-            tracing::warn!(?path, "skipping invalid optional read-only mount");
+            tracing::warn!(?path, "skipping invalid Runner read-only mount");
         }
     }
     mounts.sort_by(|left, right| left.tag.cmp(&right.tag));
     mounts
 }
 
-fn read_mount(path: &Path, owner: u32, root: &Path, cache: &Cache) -> Option<OptionalMount> {
+fn read_mount(path: &Path, owner: u32, root: &Path, cache: &Cache) -> Option<RunnerMount> {
     let name = path.file_stem()?.to_str()?;
     if name.is_empty()
         || name.len() > 20
+        || name.starts_with("BoxLite")
+        || name.starts_with("uservol")
+        || name == "boxlite"
         || !name
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
@@ -90,8 +125,8 @@ fn read_mount(path: &Path, owner: u32, root: &Path, cache: &Cache) -> Option<Opt
     {
         return None;
     }
-    let mut mount: OptionalMount = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
-    mount.tag = format!("{}{name}", mount_tags::OPTIONAL_PREFIX);
+    let mut mount: RunnerMount = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+    mount.tag = name.to_owned();
     if mount.source == root
         || normalize_target(&mount.target)? != mount.target
         || STANDARD_MOUNT_TARGETS
@@ -139,7 +174,47 @@ mod tests {
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     #[test]
-    fn optional_mounts_pick_up_late_installation_changes_and_removal() {
+    fn runner_mount_is_read_only_at_every_layer_and_rejects_conflicts() {
+        use crate::volumes::{ContainerVolumeManager, GuestVolumeManager};
+        let temp = tempfile::tempdir().unwrap();
+        let mount = || RunnerMount {
+            tag: "tool".into(),
+            source: temp.path().into(),
+            target: "/opt/tool".into(),
+            executable: "tool".into(),
+            sha256: String::new(),
+        };
+        let mut volumes = GuestVolumeManager::new();
+        let mut manager = ContainerVolumeManager::new(&mut volumes);
+        for target in ["/opt", "/opt/tool", "/opt/tool/bin"] {
+            assert!(matches!(
+                mount().attach(&mut manager, "box", [target].into_iter()),
+                Err(BoxliteError::InvalidArgument(_))
+            ));
+        }
+        let access = mount()
+            .attach(&mut manager, "box", ["/opt/tools"].into_iter())
+            .unwrap();
+        assert_eq!(access.path, temp.path());
+        assert!(!access.writable);
+        let binds = manager.build_container_mounts();
+        assert_eq!(binds.len(), 1);
+        assert_eq!(binds[0].destination, "/opt/tool");
+        assert!(binds[0].read_only);
+        assert!(matches!(&volumes.build_guest_mounts()[0],
+            crate::portal::interfaces::VolumeConfig::Virtiofs {
+                tag, read_only: true, container_id: Some(id), ..
+            } if tag == "tool" && id == "box"));
+        let shares = volumes.build_vmm_config().fs_shares;
+        assert_eq!(shares.shares().len(), 1);
+        let share = &shares.shares()[0];
+        assert_eq!(share.tag, "tool");
+        assert_eq!(share.host_path, temp.path());
+        assert!(share.read_only);
+    }
+
+    #[test]
+    fn runner_mounts_pick_up_late_installation_changes_and_removal() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         let config = root.join("mounts");
@@ -165,7 +240,7 @@ mod tests {
         fs::write(config.join("broken.json"), b"invalid").unwrap();
         let valid = mounts();
         assert_eq!(valid.len(), 1);
-        assert_eq!(valid[0].tag, "BoxLiteOptional-tool");
+        assert_eq!(valid[0].tag, "tool");
         assert_eq!(valid[0].target, "/opt/tool");
         assert_eq!(valid[0].source, source);
         assert_eq!(mounts().len(), 1);

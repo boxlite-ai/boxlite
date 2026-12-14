@@ -103,7 +103,7 @@ const gcpFleet = (calls: string[][] = []): RunCommand => {
           osPolicyCompliances: [
             { osPolicyId: args[4]!.endsWith('-fleet') ? 'runner-binary' : 'runner-enrolled-binary', complianceState: 'COMPLIANT' },
             { osPolicyId: 'runner-unit-env', complianceState: 'COMPLIANT' },
-            { osPolicyId: 'runner-opencode', complianceState: 'NON_COMPLIANT' },
+            { osPolicyId: 'runner-opencode', complianceState: 'COMPLIANT' },
           ],
         }),
       )
@@ -297,15 +297,15 @@ test('GCP refuses the legacy fleet-wide canary before writing either batch', asy
 })
 
 test('GCP never advances past a stale or non-compliant canary report', async () => {
-  for (const stale of [true, false]) {
+  for (const failure of ['stale', 'runner-enrolled-binary', 'runner-opencode']) {
     const calls: string[][] = []
     const base = gcpFleet(calls)
     const run: RunCommand = (file, args) => {
       const result = base(file, args)
       if (args[2] === 'os-policy-assignment-reports' && args[3] === 'describe') {
         const report = JSON.parse(result.stdout)
-        if (stale) report.osPolicyAssignment = report.osPolicyAssignment.replace('@new-revision', '@old-revision')
-        else report.osPolicyCompliances[0].complianceState = 'NON_COMPLIANT'
+        if (failure === 'stale') report.osPolicyAssignment = report.osPolicyAssignment.replace('@new-revision', '@old-revision')
+        else report.osPolicyCompliances.find((policy: { osPolicyId: string }) => policy.osPolicyId === failure).complianceState = 'NON_COMPLIANT'
         return ok(JSON.stringify(report))
       }
       return result

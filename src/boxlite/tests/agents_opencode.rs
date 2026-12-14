@@ -35,12 +35,13 @@ const WAIT: AgentWaitOptions = AgentWaitOptions {
 /// The Box environment sets a conflicting `OPENCODE_PASSWORD` on purpose.
 async fn opencode_box(home: &common::home::PerTestBoxHome) -> (BoxliteRuntime, LiteBox, ModelLog) {
     let binary = std::env::var(BINARY_ENV).unwrap_or_else(|_| panic!("set {BINARY_ENV}"));
-    configured_box(home, Some(std::path::Path::new(&binary))).await
+    configured_box(home, Some(std::path::Path::new(&binary)), false).await
 }
 
 async fn configured_box(
     home: &common::home::PerTestBoxHome,
     binary: Option<&std::path::Path>,
+    privileged: bool,
 ) -> (BoxliteRuntime, LiteBox, ModelLog) {
     let (model_port, log) = start_fake_model().await;
 
@@ -50,18 +51,14 @@ async fn configured_box(
         ..Default::default()
     })
     .unwrap();
-    let sandbox = runtime
-        .create(
-            BoxOptions {
-                rootfs: RootfsSpec::Image("debian:bookworm-slim".into()),
-                env: vec![("OPENCODE_PASSWORD".into(), "inherited-from-the-box".into())],
-                auto_delete: Some(0),
-                ..Default::default()
-            },
-            None,
-        )
-        .await
-        .unwrap();
+    let mut options = BoxOptions {
+        rootfs: RootfsSpec::Image("debian:bookworm-slim".into()),
+        env: vec![("OPENCODE_PASSWORD".into(), "inherited-from-the-box".into())],
+        auto_delete: Some(0),
+        ..Default::default()
+    };
+    options.advanced.set_privileged(privileged);
+    let sandbox = runtime.create(options, None).await.unwrap();
     sandbox.start().await.unwrap();
     if let Some(binary) = binary {
         sandbox
@@ -166,12 +163,22 @@ async fn wait_for_status(agent: &Agent, turn_id: &str, status: AgentTurnStatus) 
 #[tokio::test]
 #[ignore = "needs a VM, network and BOXLITE_TEST_OPENCODE_BINARY; see the module docs"]
 async fn opencode_agent_creates_sends_streams_and_waits() {
-    let home = common::home::PerTestBoxHome::new();
     let managed = std::env::var_os("BOXLITE_TEST_RUNNER_OPENCODE").is_some();
+    exercise_opencode(managed, false).await;
+    if managed {
+        exercise_opencode(true, true).await;
+    }
+}
+
+async fn exercise_opencode(managed: bool, privileged: bool) {
+    let home = common::home::PerTestBoxHome::new();
     let (runtime, sandbox, _) = if managed {
-        let fixture = configured_box(&home, None).await;
+        let fixture = configured_box(&home, None, privileged).await;
         let directory = "/opt/boxlite/agents/opencode";
         run(&fixture.1, &format!("! command -v opencode && test -x {directory}/opencode && ! ( : >> {directory}/LICENSE )")).await;
+        if privileged {
+            run(&fixture.1, r#"printf '%s\n' '#!/bin/sh' 'if [ "$1" = --version ]; then echo 2.2.2; else exit 99; fi' > /usr/local/bin/opencode && chmod +x /usr/local/bin/opencode && command -v opencode"#).await;
+        }
         fixture
     } else {
         opencode_box(&home).await
@@ -239,6 +246,7 @@ async fn opencode_agent_creates_sends_streams_and_waits() {
         sandbox.stop().await.unwrap();
         let restarted = runtime.get(sandbox.id().as_ref()).await.unwrap().unwrap();
         restarted.start().await.unwrap();
+        run(&restarted, "test -x /opt/boxlite/agents/opencode/opencode && ! ( : >> /opt/boxlite/agents/opencode/LICENSE )").await;
         restarted
             .agents()
             .create("opencode", fake_model_options())

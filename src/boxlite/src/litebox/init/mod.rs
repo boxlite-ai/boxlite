@@ -211,10 +211,7 @@ fn get_execution_plan(
             // Phase 3: Build config and spawn VM
             Stage::sequential(vec![Box::new(VmmSpawnTask)]),
             Stage::sequential(vec![Box::new(GuestConnectTask)]),
-            Stage::parallel(vec![
-                Box::new(guest_init),
-                Box::new(PortPublishTask::FreshStart),
-            ]),
+            Stage::parallel(vec![Box::new(guest_init), Box::new(PortPublishTask)]),
         ],
         // Stopped and Failed both run the restart pipeline. A Failed box
         // has its rootfs preserved (per BoxStatus::Failed doc) and is
@@ -231,10 +228,7 @@ fn get_execution_plan(
             Stage::sequential(vec![Box::new(VmmSpawnTask)]),
             Stage::sequential(vec![Box::new(GuestConnectTask)]),
             // GuestInit must run - new VM process has fresh guest daemon
-            Stage::parallel(vec![
-                Box::new(guest_init),
-                Box::new(PortPublishTask::FreshStart),
-            ]),
+            Stage::parallel(vec![Box::new(guest_init), Box::new(PortPublishTask)]),
         ],
         BoxStatus::Running => vec![
             // Reattach: vmm_attach gates on ProcessIdentity AND surfaces
@@ -242,7 +236,7 @@ fn get_execution_plan(
             // any publication interrupted by a prior core-process crash.
             Stage::sequential(vec![Box::new(VmmAttachTask)]),
             Stage::sequential(vec![Box::new(GuestConnectTask)]),
-            Stage::sequential(vec![Box::new(PortPublishTask::Reattach)]),
+            Stage::sequential(vec![Box::new(PortPublishTask)]),
         ],
         other => {
             return Err(BoxliteError::InvalidState(format!(
@@ -592,58 +586,6 @@ mod plan_tests {
                 );
                 assert!(!config.box_home.join("sockets").exists());
             }
-        }
-    }
-
-    #[tokio::test]
-    async fn completed_guest_wait_keeps_port_errors_fatal_for_a_fresh_boot() {
-        let home = tempfile::tempdir().unwrap();
-        let ctx = tasks::test_init_ctx(home.path());
-        {
-            let mut ctx = ctx.lock().await;
-            ctx.skip_guest_wait = true;
-            ctx.layout = Some(
-                ctx.runtime
-                    .layout
-                    .box_layout(ctx.config.id.as_str(), false)
-                    .unwrap(),
-            );
-            ctx.config
-                .options
-                .ports
-                .push(crate::runtime::options::PortSpec {
-                    host_port: Some(8080),
-                    guest_port: 80,
-                    protocol: crate::runtime::options::PortProtocol::Tcp,
-                    host_ip: None,
-                });
-        }
-        // A missing shim PID file prevents publication in both modes.
-        for status in [
-            BoxStatus::Configured,
-            BoxStatus::Stopped,
-            BoxStatus::Failed,
-            BoxStatus::Running,
-        ] {
-            let task = get_execution_plan(
-                status,
-                GuestInitTask {
-                    auto_start: false,
-                    started: Arc::default(),
-                    shutdown_token: CancellationToken::new(),
-                },
-            )
-            .unwrap()
-            .stages()
-            .into_iter()
-            .flat_map(|stage| stage.tasks)
-            .find(|task| task.name() == "port_publish")
-            .unwrap();
-            assert_eq!(
-                task.run(ctx.clone()).await.is_ok(),
-                status == BoxStatus::Running,
-                "{status:?}"
-            );
         }
     }
 

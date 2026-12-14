@@ -542,7 +542,7 @@ pub struct InitPipelineContext {
     pub reuse_rootfs: bool,
     /// Whether this box has never reached `Running` (`state.started_at.is_none()`).
     pub never_started: bool,
-    /// Skip the guest-ready wait on reattach or when the spawn task already consumed the signal.
+    /// Skip waiting for guest ready signal (for reattach to running box).
     pub skip_guest_wait: bool,
 
     pub layout: Option<BoxFilesystemLayout>,

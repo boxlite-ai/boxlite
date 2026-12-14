@@ -106,10 +106,6 @@ impl GuestVolumeManager {
         });
     }
 
-    pub(crate) fn remove_fs_share(&mut self, tag: &str) {
-        self.fs_shares.retain(|share| share.tag != tag);
-    }
-
     /// Add a block device.
     ///
     /// Returns the device path in guest (e.g., "/dev/vda").

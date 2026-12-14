@@ -325,8 +325,6 @@ export const upgradeFleetOverPolicy = ({
    * revision yet. Missing, stale or non-compliant reports must not allow the
    * next batch to start; give reports time to catch up before failing.
    */
-  // OpenCode is optional and OS Config retries its installation independently.
-  const requiredPolicies = osPolicies.filter((policy) => policy.id !== 'runner-opencode')
   const remaining = new Set(targets)
   for (let waited = 0; waited < deadlineSeconds; waited += 30) {
     for (const host of remaining) {
@@ -345,7 +343,7 @@ export const upgradeFleetOverPolicy = ({
         const report = JSON.parse(reported.stdout)
         if (
           report.osPolicyAssignment?.endsWith(`/${assignment}@${revision}`) &&
-          requiredPolicies.every((expected) =>
+          osPolicies.every((expected) =>
             report.osPolicyCompliances?.some(
               (item: any) => item.osPolicyId === expected.id && item.complianceState === 'COMPLIANT',
             ),

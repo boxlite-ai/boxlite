@@ -8,7 +8,7 @@
 mod container_volume;
 mod guest_volume;
 mod local_store;
-mod optional;
+mod runner;
 mod share;
 mod staging;
 mod store;
@@ -20,7 +20,7 @@ pub(crate) use local_store::validate_sub_path_syntax;
 pub(crate) use local_store::{
     LocalVolumeStore, ResolvedLocalMount, ResolvedLocalMountPayload, VolumeReferenceMode,
 };
-pub(crate) use optional::optional_mounts;
+pub(crate) use runner::{RUNNER_MOUNT_DIR, runner_mounts};
 pub use share::{VolumeShare, classify_volume_share};
 pub use staging::stage_single_file;
 pub use store::VolumeInfo;
