@@ -1,6 +1,7 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
 import { ActionsScaleSets } from '../scale-set-client'
 import { CredentialSource, ListenerCredentials } from '../credentials'
+import type { GitHubCredential } from '../github-app'
 import { GitHubRunners, RunnerEffect } from '../runners'
 import { ExecutionLease, ListenerState } from '../state/store'
 import { WorkerExecutor } from '../worker'
@@ -29,8 +30,10 @@ export class GitHubExecutionBackend implements PoolBackend {
   private closed = false
   readonly scaleSets: ActionsScaleSets
   private readonly setRegistration: ListenerCredentials
+  private readonly registrationToken: (credential: GitHubCredential, signal?: AbortSignal) => Promise<string>
   private readonly setAuthority: ListenerCredentials
   private groupRead?: Promise<ReadonlySet<string>>
+  private opening?: Promise<ReadonlySet<string>>
   constructor(
     private readonly state: ListenerState,
     lease: ExecutionLease,
@@ -67,6 +70,12 @@ export class GitHubExecutionBackend implements PoolBackend {
         ? '/orgs/' + runners.account.login
         : '/repos/' + runners.repository.owner.login + '/' + runners.repository.name
     const configUrl = 'https://github.com/' + route.slice(route.indexOf('/', 1) + 1)
+    this.registrationToken = async (credential, signal) => {
+      const result = await credential.request(route + '/actions/runners/registration-token', { method: 'POST', signal })
+      if (!result || typeof result !== 'object' || !('token' in result) || typeof result.token !== 'string')
+        throw new Error('Invalid runner registration token')
+      return result.token
+    }
     this.scaleSets = new ActionsScaleSets(configUrl, async (signal) => {
       const purpose =
         runners.kind === 'organization'
@@ -74,13 +83,7 @@ export class GitHubExecutionBackend implements PoolBackend {
           : { kind: 'repository-runners' as const, repository: runners.repository.id }
       const borrow = await this.setRegistration.open(purpose, signal)
       try {
-        const result = await borrow.credential.request(route + '/actions/runners/registration-token', {
-          method: 'POST',
-          signal,
-        })
-        if (!result || typeof result !== 'object' || !('token' in result) || typeof result.token !== 'string')
-          throw new Error('Invalid runner registration token')
-        return result.token
+        return await this.registrationToken(borrow.credential, signal)
       } finally {
         await borrow.close()
       }
@@ -148,28 +151,40 @@ export class GitHubExecutionBackend implements PoolBackend {
       throw new Error('Original scale set required')
     await this.scaleSetAuthority(signal)
   }
-  async scaleSetAuthority(signal?: AbortSignal): Promise<ReadonlySet<string>> {
+  async scaleSetAuthority(signal?: AbortSignal, operation?: 'open'): Promise<ReadonlySet<string>> {
     await this.check('admission', signal)
-    if (this.groupRead) return this.groupRead
+    // A registration outage must not fail policy reads for workers already in flight.
+    const slot = operation === 'open' ? 'opening' : 'groupRead'
+    const pending = this[slot]
+    if (pending) return pending
     const runners = this.scope.runners
     const purpose =
       runners.kind === 'repository'
         ? { kind: 'repository-runners' as const, repository: runners.repository.id }
         : { kind: 'organization-runners' as const }
-    this.groupRead = (async () => {
-      const borrow = await this.setAuthority.open(purpose, signal)
+    const provider = operation === 'open' ? this.credentials : this.setAuthority
+    this[slot] = (async () => {
+      const borrow = await provider.open(purpose, signal)
       try {
         const registry = new GitHubRunners(borrow.credential, runners, this.labels, async () => {
           throw new Error('Read only')
         })
-        return await registry.authority(true, signal)
+        const allowed = await registry.authority(true, signal)
+        if (operation === 'open') {
+          await this.scaleSets.prepare(signal, async () => {
+            await this.journal.check(this.lease)
+            this.assertOpen()
+            return this.registrationToken(borrow.credential, signal)
+          })
+        }
+        return allowed
       } finally {
         await borrow.close()
       }
     })().finally(() => {
-      this.groupRead = undefined
+      this[slot] = undefined
     })
-    return this.groupRead
+    return this[slot]
   }
   private async check(operation: 'admission' | 'cleanup', signal?: AbortSignal): Promise<void> {
     signal?.throwIfAborted()

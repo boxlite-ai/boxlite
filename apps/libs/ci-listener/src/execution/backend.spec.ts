@@ -209,6 +209,38 @@ describe('CI shared execution authority', () => {
       await creating.catch(() => {})
     }
   })
+  it('keeps an independent worker authorization usable during a failed session registration', async () => {
+    const fetch = global.fetch
+    let worker: Promise<ReadonlySet<string>> | undefined
+    global.fetch = jest.fn(async (input, options) => {
+      if (new URL(String(input)).pathname.endsWith('/registration-token')) {
+        worker = backend.scaleSetAuthority()
+        // Flush the SQLite read and its promise continuations before returning the failed registration.
+        await new Promise<void>((resolve) => setImmediate(resolve))
+        return new Response(null, { status: 503 })
+      }
+      return fetch(input, options)
+    })
+    await expect(backend.scaleSetAuthority(undefined, 'open')).rejects.toMatchObject({ status: 503 })
+    await expect(worker).resolves.toEqual(new Set(['repo']))
+    expect(await state.scan(lease, { prefix: 'credential/' })).toEqual([])
+  })
+  it('checks ownership between repository validation and registration', async () => {
+    const fetch = global.fetch
+    global.fetch = jest.fn(async (input, options) => {
+      const response = await fetch(input, options)
+      if (new URL(String(input)).pathname === '/repositories/21') {
+        await db.transaction(namespace, async (tx) => {
+          const row = await tx.get('@lease', true)
+          if (!row) throw new Error('Expected the active execution lease')
+          await tx.put({ ...row, version: randomUUID(), payload: { until: 0 } }, row.version)
+        })
+      }
+      return response
+    })
+    await expect(backend.scaleSetAuthority(undefined, 'open')).rejects.toBeInstanceOf(LeaseLost)
+    expect(calls.some(({ path }) => path.endsWith('/registration-token'))).toBe(false)
+  })
   it('rejects foreign worker names before issuing runner credentials', async () => {
     await expect(backend.runners(async () => {}, undefined, ['boxlite'], 'foreign')).rejects.toThrow(
       'credential isolation',
