@@ -210,7 +210,7 @@ The workflow uses the CLI default for a full preview or apply and passes an expl
 | `runner` | Existing Runner OS Policy assignments and artifact-read grant; retains canary-before-fleet rollout and waits |
 | `api+runner` (default) | Full infrastructure graph, including shared resources and topology changes |
 
-AWS `api` targets its existing ECS API task/service and required grants; `runner` targets SSM readiness/update commands and artifact/checkpoint grants.
+AWS `api` targets the existing ECS API and Cloud Apps worker task definitions, services and grants. AWS `runner` targets SSM readiness checks, update commands and artifact and checkpoint grants.
 For an interrupted AWS Runner rollout, inspect the per-instance record or use the [emergency replacement procedure](../docs/aws/runners.md#emergency-replacement).
 
 Both clouds require existing workloads for scoped updates.
@@ -250,7 +250,7 @@ Release deployments import the existing version-qualified images from GHCR.
 When the target GitHub Environment requires reviewers, a commit or PR has two approval stages.
 
 1. **Approve the selected builds.** Images and Runner artifacts have separate parallel jobs. When both are selected, wait until both jobs are pending to approve them together.
-2. **Approve deployment after all selected builds succeed.** The final job calls Backoffice to prepare mstage only after approval, then runs preview or apply.
+2. **Approve deployment after all selected builds succeed.** After approval the final job prepares mstage through Backoffice on GCP or reads mstage directly on AWS, then runs preview or apply.
 
 A failed build or a rejected or cancelled final approval prevents the mstage callback. A stable tag uses one protected deployment job and one target Environment approval for verification, import and deployment.
 

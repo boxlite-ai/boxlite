@@ -7,16 +7,12 @@ for (const home of ['aws', 'gcp'] as const) {
   const apiType = home === 'aws' ? 'aws:ecs/service:Service' : 'gcp:cloudrunv2/service:Service'
   const apiName = home === 'aws' ? 'ApiService' : 'Api'
   const api = { type: apiType, urn: prefix + apiType + '::' + apiName }
-  const resources =
-    home === 'aws'
-      ? [
-          api,
-          {
-            type: 'aws:ecs/taskDefinition:TaskDefinition',
-            urn: prefix + 'aws:ecs/taskDefinition:TaskDefinition::ApiTask',
-          },
-        ]
-      : [api]
+  const worker = { type: apiType, urn: prefix + apiType + '::CloudAppWorker' + (home === 'aws' ? 'Service' : '') }
+  const resources = [api, worker]
+  if (home === 'aws') {
+    const type = 'aws:ecs/taskDefinition:TaskDefinition'
+    for (const name of ['ApiTask', 'CloudAppWorkerTask']) resources.push({ type, urn: prefix + type + '::' + name })
+  }
   const invoke = async (intent: 'diff' | 'deploy') => {
     const calls: { kind: string; options?: any }[] = []
     const result = await pulumiDeploy({
@@ -71,6 +67,7 @@ for (const home of ['aws', 'gcp'] as const) {
       )
       const { options } = calls.at(-1)!
       assert.ok(options.target.includes(api.urn))
+      assert.ok(options.target.includes(worker.urn))
       assert.equal(
         options.target.some((urn: string) => urn.includes('ProxyKubernetes')),
         false,

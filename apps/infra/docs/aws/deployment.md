@@ -42,11 +42,18 @@ ECS tasks can resolve stage parameters or Secrets Manager references. Runner hos
 
 Bootstrap records the regional state bucket in the SSM parameter `/boxlite/pulumi/bootstrap`. The first deployment uses the default `api+runner` selection to create the network, services and Runner fleet.
 
+The API and the single Cloud Apps worker share an image and [application secrets](../configuration.md#cloud-apps).
+The API runs migrations and serves requests behind an Application Load Balancer with a regional WAF policy that blocks internal routes.
+The worker runs privately with a separate task role, no database warmup and no public listener.
+
+AWS reads the stage configuration directly from mstage. Backoffice preparation and Secret Server deployment are specific to GCP.
+Keep `SECRET_SERVER_ENABLED` unset or false on AWS.
+
 ### Deployment scope
 
 | Selection | AWS behavior |
 | --- | --- |
-| `api` | Existing ECS API task/service and its runtime/secret grants |
+| `api` | Existing API and Cloud Apps worker task definitions, services and IAM grants |
 | `runner` | Existing fleet's SSM readiness/update commands and artifact/checkpoint grants |
 | `api+runner` | Full infrastructure graph |
 

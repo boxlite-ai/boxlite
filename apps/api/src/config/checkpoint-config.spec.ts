@@ -72,6 +72,7 @@ describe('AWS checkpoint configuration', () => {
         archivePrefix: 's3://checkpoint-bucket/checkpoints/',
         maxPerOrganization: 10,
         enabled: true,
+        memoryEnabled: false,
       })
       expect(checkpointConfig({ CHECKPOINT_ARCHIVE_PREFIX: prefix }).enabled).toBe(false)
     },

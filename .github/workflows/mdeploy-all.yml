@@ -578,9 +578,11 @@ jobs:
         run: |
           set -euo pipefail
           if ! jq -e --arg stage "$STAGE" --arg components "$COMPONENTS" '
-            $components == "api+runner" or (.[$stage].home == "gcp" and ($components == "api" or $components == "runner"))
+            .[$stage].home as $home |
+            $components == "api+runner" or
+            (($home == "aws" or $home == "gcp") and ($components == "api" or $components == "runner"))
           ' <<< "$STAGE_CONFIG" >/dev/null; then
-            echo '::error title=components::Select api+runner, or api or runner on a GCP stage'
+            echo '::error title=components::Select api+runner, api or runner on an AWS or GCP stage'
             exit 1
           fi
           if ! jq -e --arg stage "$STAGE" --arg confirmed "$CONFIRMED" '
@@ -649,7 +651,9 @@ jobs:
       - &prepare-environment
         name: Prepare the deployment environment
         id: release_env
-        if: github.job == 'deploy' || needs.resolve.outputs.version != ''
+        if: >-
+          (github.job == 'deploy' || needs.resolve.outputs.version != '')
+          && fromJSON(vars.BOXLITE_MSTAGE_BOXLITE_APP_CONFIG)[inputs.stage].home == 'gcp'
         continue-on-error: true
         uses: actions/github-script@v8
         env:

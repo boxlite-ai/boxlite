@@ -25,16 +25,13 @@ export const awsApiGrantsFor = (capability: ApiCapability): $util.Input<string>[
     case 'manage-app-source':
       return [
         storageOnAws(capability).bucketArn.apply((arn: string) =>
-          JSON.stringify({
-            Version: '2012-10-17',
-            Statement: [
-              {
-                Effect: 'Allow',
-                Action: ['s3:GetObject', 's3:PutObject', 's3:DeleteObject'],
-                Resource: [`${arn}/cloud-apps/*`],
-              },
-            ],
-          }),
+          policy([
+            {
+              Effect: 'Allow',
+              Action: ['s3:GetObject', 's3:PutObject', 's3:DeleteObject'],
+              Resource: [`${arn}/cloud-apps/*`],
+            },
+          ]),
         ),
       ]
     case 'manage-volume-buckets':
@@ -152,21 +149,23 @@ export const awsApiProvider =
       certificateArn: certificate.certificateArn,
       defaultActions: [{ type: 'forward', targetGroupArn: target.arn }],
     })
-    denyPublicInternalRoutes(balancer.arn)
-    const role = awsRuntimeRole('ApiTaskRole', 'ecs-tasks.amazonaws.com')
-    const grants = request.capabilities.flatMap(awsApiGrantsFor).map(
-      (grant, index) =>
-        new aws.iam.RolePolicy(`ApiCapability${index}`, {
-          role: role.name,
-          policy: grant,
-        }),
-    )
+    const ingressPolicy = denyPublicInternalRoutes(balancer.arn)
+    const capabilities = request.capabilities.flatMap(awsApiGrantsFor)
+    const taskIdentity = (name: string) => {
+      const role = awsRuntimeRole(name + 'TaskRole', 'ecs-tasks.amazonaws.com')
+      const grants = capabilities.map(
+        (policy, index) => new aws.iam.RolePolicy(`${name}Capability${index}`, { role: role.name, policy }),
+      )
+      return { role, grants }
+    }
+    const api = taskIdentity('Api')
+    const worker = taskIdentity('CloudAppWorker')
     const storage = dependencies.storage.binding
     if (storage.cloud !== 'aws') throw new Error('The AWS API needs AWS storage')
     const vending = new aws.iam.Role('S3AccessRole', {
       name: storage.credentialVending.roleName,
-      assumeRolePolicy: role.arn.apply((arn: string) =>
-        policy([{ Effect: 'Allow', Principal: { AWS: arn }, Action: 'sts:AssumeRole' }]),
+      assumeRolePolicy: $resolve([api.role.arn, worker.role.arn]).apply((roles: string[]) =>
+        policy([{ Effect: 'Allow', Principal: { AWS: roles }, Action: 'sts:AssumeRole' }]),
       ),
     })
     const vendingGrant = new aws.iam.RolePolicy('S3AccessRolePolicy', {
@@ -180,8 +179,7 @@ export const awsApiProvider =
     })
     const region = aws.getRegionOutput({}).name
     const account = aws.getCallerIdentityOutput({}).accountId
-    const service = awsService('Api', {
-      autoscaled: true,
+    const task = {
       host,
       placement: {
         ...placement,
@@ -193,7 +191,6 @@ export const awsApiProvider =
       },
       image: request.image,
       port: request.port,
-      taskRole: role,
       environment: {
         ...request.environment,
         AWS_REGION: region,
@@ -214,8 +211,26 @@ export const awsApiProvider =
           ? { [CLICKHOUSE_PASSWORD_VARIABLE]: dependencies.clickhouse.reader.passwordRef }
           : {}),
       },
+    }
+    const service = awsService('Api', {
+      ...task,
+      taskRole: api.role,
+      autoscaled: true,
       targets: [{ targetGroupArn: target.arn, containerPort: request.port }],
-      dependsOn: [...dependencies.waitFor, listener, allowTask, vendingGrant, ...grants],
+      dependsOn: [...dependencies.waitFor, ingressPolicy, listener, allowTask, vendingGrant, ...api.grants],
+    })
+    const workerService = awsService('CloudAppWorker', {
+      ...task,
+      taskRole: worker.role,
+      // The API owns migrations and the warm database pool. The worker polls lazily.
+      environment: {
+        ...task.environment,
+        CLOUD_APP_PROCESS_ROLE: 'worker',
+        RUN_MIGRATIONS: 'false',
+        DB_POOL_MIN: '0',
+        DB_POOL_AGGRESSIVE_WARMUP_ENABLED: 'false',
+      },
+      dependsOn: [service.service, ...worker.grants],
     })
     const record = awsDnsName('ApiRecord', hosts.api, zoneId, balancer.dnsName)
     // CloudFront certificates are regional to us-east-1 even when the application is elsewhere.
@@ -285,9 +300,9 @@ export const awsApiProvider =
     return {
       url: $util.output(`https://${hosts.dashboard}`),
       address: $util.output(`https://${hosts.api}`),
-      identity: role.arn,
+      identity: api.role.arn,
       metricTarget: balancer.arnSuffix,
       metricLogGroup: service.logGroup,
-      ready: [...service.ready, ...grants, ...scalingPolicies, cdn, dashboardRecord],
+      ready: [...service.ready, ...workerService.ready, ...api.grants, ...worker.grants, ...scalingPolicies, cdn, dashboardRecord],
     }
   }

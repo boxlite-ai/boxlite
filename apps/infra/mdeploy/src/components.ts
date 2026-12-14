@@ -80,15 +80,17 @@ export const componentTargets = ({
     )
   if (home === 'aws') {
     if (components === 'api') {
-      const service = existing('aws:ecs/service:Service', 'ApiService')
-      const task = existing('aws:ecs/taskDefinition:TaskDefinition', 'ApiTask')
-      if (!service || !task) throw fullDeployment()
-      return [
-        service.urn,
-        task.urn,
-        `${prefix}aws:iam/rolePolicy:RolePolicy::ApiExecutionSecrets`,
-        `${prefix}aws:iam/rolePolicy:RolePolicy::ApiCapability*`,
-      ]
+      return ['Api', 'CloudAppWorker'].flatMap((name) => {
+        const service = existing('aws:ecs/service:Service', name + 'Service')
+        const task = existing('aws:ecs/taskDefinition:TaskDefinition', name + 'Task')
+        if (!service || !task) throw fullDeployment()
+        return [
+          service.urn,
+          task.urn,
+          `${prefix}aws:iam/rolePolicy:RolePolicy::${name}ExecutionSecrets`,
+          `${prefix}aws:iam/rolePolicy:RolePolicy::${name}Capability*`,
+        ]
+      })
     }
     if (components !== 'runner') throw new Error(`Unsupported deployment component: ${components}`)
     const fleet = runnerFleetFrom({ environment, app, stage })

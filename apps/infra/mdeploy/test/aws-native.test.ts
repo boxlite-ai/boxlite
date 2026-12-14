@@ -183,12 +183,18 @@ test('native AWS connects checkpoint, credential and disk capabilities at real p
     domain: 'example.test',
     image: 'registry.example/api:fixture',
     port: 3000,
-    environment: { RUNNER_DISK_APP: 'untrusted-override' },
+    environment: {
+      RUNNER_DISK_APP: 'untrusted-override',
+      CLOUD_APP_PROCESS_ROLE: 'api',
+      DB_POOL_MIN: '20',
+      DB_POOL_AGGRESSIVE_WARMUP_ENABLED: 'true',
+    },
     secrets: {},
     capabilities: [
       { kind: 'write-registry-credentials', store: credentials },
       { kind: 'manage-checkpoint-archives', checkpoints: storage.checkpoints },
       { kind: 'resize-runner-disks' },
+      { kind: 'manage-app-source', storage },
     ] as any,
   })
   await Promise.all(
@@ -221,6 +227,35 @@ test('native AWS connects checkpoint, credential and disk capabilities at real p
   assert.equal(environment.S3_STS_ENDPOINT, 'https://sts.us-east-1.amazonaws.com')
   assert.equal(environment.S3_ROLE_NAME, 'boxlite-app-dev-s3-access')
   assert.equal(environment.S3_ACCOUNT_ID, '123456789012')
+  const acl = resources.find((r) => r.name === 'ApiInternalRoutePolicy')!
+  assert.deepEqual(acl.inputs.rules[0].action, { block: {} })
+  const association = resources.find((r) => r.name === 'ApiInternalRoutePolicyAssociation')!
+  assert.equal(association.inputs.resourceArn, 'arn:aws:fixture:us-east-1:123456789012:ApiLoadBalancer')
+  assert.equal(association.inputs.webAclArn, 'arn:aws:fixture:us-east-1:123456789012:ApiInternalRoutePolicy')
+  const worker = resources.find((r) => r.name === 'CloudAppWorkerService')
+  assert.ok(worker, 'full AWS deployments must provision the Cloud Apps worker')
+  assert.equal(worker.inputs.desiredCount, 1)
+  assert.deepEqual(worker.inputs.loadBalancers, [])
+  const workerTask = resources.find((r) => r.name === 'CloudAppWorkerTask')!
+  const [workerContainer] = JSON.parse(workerTask.inputs.containerDefinitions)
+  const workerEnv = Object.fromEntries(workerContainer.environment.map((item: any) => [item.name, item.value]))
+  assert.equal(workerContainer.image, container.image)
+  assert.deepEqual(workerContainer.secrets, container.secrets)
+  assert.equal(environment.DB_POOL_MIN, '20')
+  assert.equal(environment.DB_POOL_AGGRESSIVE_WARMUP_ENABLED, 'true')
+  assert.equal(workerEnv.DB_POOL_MIN, '0')
+  assert.equal(workerEnv.DB_POOL_AGGRESSIVE_WARMUP_ENABLED, 'false')
+  assert.equal(workerEnv.CLOUD_APP_PROCESS_ROLE, 'worker')
+  assert.equal(workerEnv.RUN_MIGRATIONS, 'false')
+  assert.notEqual(workerTask.inputs.taskRoleArn, task.inputs.taskRoleArn)
+  const trust = JSON.parse(resources.find((r) => r.name === 'S3AccessRole')!.inputs.assumeRolePolicy)
+  assert.deepEqual(trust.Statement[0].Principal.AWS, [task.inputs.taskRoleArn, workerTask.inputs.taskRoleArn])
+  for (const name of ['Api', 'CloudAppWorker']) {
+    const grant = resources.find((r) => r.name === name + 'Capability3')!
+    assert.deepEqual(JSON.parse(grant.inputs.policy).Statement[0].Resource, [
+      'arn:aws:fixture:us-east-1:123456789012:Storage/cloud-apps/*',
+    ])
+  }
   const proxyTask = resources.find((resource) => resource.name === 'RegistryProxyService')!
   assert.deepEqual(proxyTask.inputs.networkConfiguration.securityGroups, ['RegistryProxySecurityGroup'])
   assert.ok(!proxyTask.inputs.networkConfiguration.securityGroups.includes('db-client'))
@@ -258,6 +293,21 @@ test('native AWS connects checkpoint, credential and disk capabilities at real p
   })
   assert.ok(targets.includes(prefix + 'aws:ecs/service:Service::ApiService'))
   assert.ok(targets.includes(prefix + 'aws:ecs/taskDefinition:TaskDefinition::ApiTask'))
+  assert.ok(targets.includes(prefix + 'aws:ecs/service:Service::CloudAppWorkerService'))
+  assert.ok(targets.includes(prefix + 'aws:ecs/taskDefinition:TaskDefinition::CloudAppWorkerTask'))
+  assert.ok(targets.includes(prefix + 'aws:iam/rolePolicy:RolePolicy::CloudAppWorkerExecutionSecrets'))
+  assert.ok(targets.includes(prefix + 'aws:iam/rolePolicy:RolePolicy::CloudAppWorkerCapability*'))
+  assert.throws(
+    () => componentTargets({
+      home: 'aws',
+      components: 'api',
+      app: 'boxlite-app',
+      stage: 'dev',
+      resources: exported.filter((r) => r.name !== 'CloudAppWorkerTask'),
+      environment: {},
+    }),
+    /full --components/,
+  )
 })
 
 test('AWS scoped Runner targets require the emitted host, disk and attachment inventory', async () => {
@@ -362,7 +412,10 @@ test('multi-node AWS Redis preserves database selection and uses a primary with 
   await Promise.all(cache.ready.map((resource) => resolved(resource.urn)))
   const group = resources.find((r) => r.name === 'CacheCluster')!
   const params = resources.find((r) => r.type === 'aws:elasticache/parameterGroup:ParameterGroup')!
-  assert.deepEqual(params.inputs.parameters, [{ name: 'cluster-enabled', value: 'no' }])
+  assert.deepEqual(params.inputs.parameters, [
+    { name: 'cluster-enabled', value: 'no' },
+    { name: 'maxmemory-policy', value: 'noeviction' },
+  ])
   assert.equal(group.inputs.numCacheClusters, 2)
   assert.equal(group.inputs.automaticFailoverEnabled, true)
   assert.equal(await resolved(cache.connection.host), 'primary.test')
@@ -419,6 +472,8 @@ test('native Pulumi program composes every AWS service with the requested images
     OTEL_COLLECTOR_API_KEY: 'fixture-collector',
     PROXY_API_KEY: 'fixture-proxy',
     MAIL_DOMAIN: 'mail.example.test',
+    CLOUD_APP_SESSION_SECRET: JSON.stringify({ address: 'arn:aws:ssm:us-east-1:123456789012:parameter/boxlite/workloads/boxlite-app/dev/session' }),
+    CLOUD_APP_IDENTITY_PRIVATE_KEY: JSON.stringify({ address: 'arn:aws:ssm:us-east-1:123456789012:parameter/boxlite/workloads/boxlite-app/dev/identity-key' }),
   }
   const parameter = 'arn:aws:ssm:us-east-1:123456789012:parameter/boxlite/workloads/boxlite-app/dev/gate'
   const observedOptions = new Map<string, string[]>()

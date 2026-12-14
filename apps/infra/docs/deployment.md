@@ -20,7 +20,7 @@ Stage names do not select a cloud; the ignored declaration's `home` field does.
 ## Bootstrap a stage
 
 Use the separate [GCP bootstrap procedure](gcp/deployment.md#bootstrap-a-stage) or
-[AWS bootstrap and compatibility check](aws/deployment.md#bootstrap-and-choose-the-deployment-path).
+[AWS bootstrap and preview](aws/deployment.md#bootstrap-and-preview).
 `npm run bootstrap` prepares prerequisites; it does not prove application readiness.
 Required application values include `OIDC_CLIENT_ID`; set and verify them using [configuration](configuration.md).
 
@@ -59,8 +59,8 @@ Run a preview of the chosen ref first. On GCP, `components=api` deploys the API 
 to both the API and App Worker Cloud Run services; `components=runner` converges the binary and Runner environment through OS Policies.
 Both include the workload's required read grants and leave unrelated infrastructure outside the targets.
 
-On AWS, `api` updates the existing ECS API task/service; `runner` uses SSM readiness checks and batched updates.
-Both clouds preview the refreshed full graph and refuse shared changes during component deployments.
+On AWS, `api` updates the existing ECS API and Cloud Apps worker together. The `runner` selection uses SSM readiness checks and batched updates.
+On both clouds, a scoped preview checks the selected targets. Use a full preview to inspect shared resources.
 The default `api+runner` retains full-stack deployment.
 
 Individual selection requires existing workloads; Runner fleet changes require a full deployment.
@@ -101,7 +101,7 @@ Both paths retain stage concurrency, image verification, scan policy, configurat
 The shared deployment action owns the apply checks; the shared image action also backs the reusable `mbuild` workflow.
 
 1. **Approve the builds.** Image and Runner builds use separate jobs in the target Environment. When both are selected, wait for both to appear in **Review deployments** to approve them together.
-2. **Approve deployment.** After all selected builds succeed, the final job requests its own Environment approval. Once approved, it calls Backoffice to prepare mstage, then runs preview or apply.
+2. **Approve deployment.** After all selected builds succeed, the final job requests its own Environment approval. Once approved, it reads mstage directly on AWS or calls Backoffice to prepare mstage on GCP, then runs preview or apply.
 
 If a build fails or the final approval is rejected or cancelled, the mstage callback never runs. A stable tag uses one protected deployment job and one target Environment approval.
 

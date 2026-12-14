@@ -9,6 +9,8 @@ describe('Runner reachability alarm', () => {
       serviceStartTime: new Date(Date.now() - 120_000),
       logger,
       runnerRepository: { update: jest.fn().mockResolvedValue({ affected: written ? 1 : 0 }) },
+      runnerLookupCache: new Map(),
+      runnerLookupGeneration: 0,
       dataSource: {},
       eventEmitter: { emit: jest.fn() },
     })

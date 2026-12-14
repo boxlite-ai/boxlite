@@ -364,7 +364,7 @@ test('stage credentials cannot match credentials belonging to a hyphenated sibli
 test('AWS bootstrap reconciles stage-scoped credential ACL permissions', async () => {
   let policy: any
   await bootstrapAws({
-    repo: 'boxlite-ai/boxlite',
+    ...SCOPE,
     stage: 'dev',
     accountId: '123456789012',
     region: 'us-west-2',
