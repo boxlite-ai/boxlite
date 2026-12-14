@@ -284,9 +284,15 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
     // DB-computed value (the subquery evaluates the DB-monotonic stamp — same
     // expression as every other Box write — exactly once, against the
     // statement's view of the row), so the two columns are byte-identical on
-    // commit. The CREATE_BOX job fence's admitted branch relies on that
-    // equality: it proves the admission write is the row's last write, since
-    // any later write re-bumps "updatedAt" alone. RETURNING * answers the row
+    // commit. The staleness guard in the WHERE refuses the row when a write
+    // this statement cannot see at its snapshot already committed with a newer
+    // stamp: under READ COMMITTED, EvalPlanQual rechecks the WHERE against
+    // that newer row but does not rerun the subquery, so without the guard the
+    // statement would write a regressed stamp over it and break the
+    // box-monotonic-updated-at invariant. The CREATE_BOX job fence's admitted
+    // branch relies on the equality: it proves the admission write is strictly
+    // newer than every write committed before it took the row lock, since any
+    // later write re-bumps "updatedAt" alone. RETURNING * answers the row
     // as of this statement: the post-commit invalidation below writes that
     // admitted projection through, so the stale pending snapshot (which the
     // read side rejects and would otherwise survive its TTL) is replaced
@@ -309,7 +315,7 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
            FROM box prior
            WHERE prior.id = $1
          ) stamp
-         WHERE box.id = $1 AND "creationAdmission" = $2 ${admittedGuard}
+         WHERE box.id = $1 AND "creationAdmission" = $2 AND box."updatedAt" < stamp.stamp ${admittedGuard}
          RETURNING *`,
         [id, from, to, reason ?? null],
       )) as [Record<string, unknown>[], number]
@@ -499,7 +505,12 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
     // entity-declared columns left undefined carry the DEFAULT token, so the
     // SELECT rewrite maps each token back to its metadata default (bound as a
     // parameter — PostgreSQL casts it to the column type) instead of parsing
-    // the column list into one flat placeholder per column.
+    // the column list into one flat placeholder per column. The unit spec
+    // below pins this rewrite against representative statements; the
+    // integration suites (`registry-credential-deletion.integration.spec.ts`,
+    // `box.column-defaults.integration.spec.ts`) build the real builder output
+    // and compare both insert paths, so a TypeORM upgrade that changes the
+    // shape or the defaults fails CI before production.
     const valuesAt = insert.indexOf(' VALUES (')
     if (valuesAt < 0) throw new Error('Unexpected Box insert statement shape')
     const columns = insert
@@ -527,12 +538,16 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
         return `$${gatedParameters.length}`
       }
       // Scalar defaults bind as parameters (PostgreSQL casts them to the
-      // column type); an SQL-expression default would go in as its literal
-      // text, so it fails loudly instead of writing a wrong value.
+      // column type); object defaults ride as their JSON text, the same value
+      // the transactional path's table DEFAULT stores for jsonb columns — a
+      // bare JS array would otherwise reach pg, which serializes it as a
+      // Postgres array literal (`{}`) that jsonb reads as an empty object. An
+      // SQL-expression default would go in as its literal text, so it fails
+      // loudly instead of writing a wrong value.
       if (typeof fallback === 'function' || (typeof fallback === 'string' && /\(\s*\)\s*$/.test(fallback.trim()))) {
         throw new Error(`Box insert gating cannot bind the SQL-expression default of column ${columns[index]}`)
       }
-      gatedParameters.push(fallback)
+      gatedParameters.push(typeof fallback === 'object' ? JSON.stringify(fallback) : fallback)
       return `$${gatedParameters.length}`
     })
     const gatedInsert = `${insert.slice(0, valuesAt)} SELECT ${selectValues.join(', ')}`

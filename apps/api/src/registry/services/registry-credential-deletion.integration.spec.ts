@@ -118,6 +118,11 @@ describeIfDatabase('Registry credential mutations (integration, real Postgres)',
     }
     creatorDb = await new DataSource(options).initialize()
     await creatorDb.synchronize()
+    // A crashed earlier run can leave the concurrency-barrier trigger behind
+    // on the shared test database, blocking every later box insert; clear any
+    // residue before the tests re-create it.
+    await creatorDb.query('DROP TRIGGER IF EXISTS pause_box_insert_for_test ON box')
+    await creatorDb.query('DROP FUNCTION IF EXISTS pause_box_insert_for_test()')
     // Separate pools model requests handled by different API replicas.
     deleterDb = await new DataSource(options).initialize()
   })
@@ -552,5 +557,45 @@ describeIfDatabase('Registry credential mutations (integration, real Postgres)',
     }
     expect((await creating).error).toBeInstanceOf(ConflictException)
     expect(await creatorDb.getRepository(Box).count()).toBe(0)
+  })
+
+  it('matches credential prefixes literally, so prefix metacharacters never widen matching', async () => {
+    // registry_credential_prefix_shape only constrains the shape ('' or ends
+    // with '/'), so a stored prefix may carry LIKE metacharacters. Every
+    // prefix comparison is literal — routesThroughProxy and matchingCredential()
+    // use String.startsWith, and the fast-path CTE uses starts_with — so the
+    // prefix 'acme_x/' matches only literal 'acme_x/...' paths, where a
+    // LIKE-based match would widen it onto 'acmeXa'.
+    const savedAllowlist = process.env.BOXLITE_IMAGE_REGISTRY_ALLOWLIST
+    process.env.BOXLITE_IMAGE_REGISTRY_ALLOWLIST = 'ghcr.io'
+    process.env.REGISTRY_PROXY_HOST = proxyHost
+    const specific = await registries.create(organization.id, 'test-user', {
+      registryHost: 'ghcr.io',
+      repositoryPrefix: 'acme_x/',
+      username: 'underscore-user',
+      password: 'test-only-password',
+    })
+    try {
+      // The literal path routes through the proxy, and the single-statement
+      // insert gate accepts it: the committed row carries the proxy ref.
+      const literal = await outcome(create(undefined, 'ghcr.io/acme_x/app:1'))
+      expect(literal.error).toBeUndefined()
+      const literalRow = await creatorDb.getRepository(Box).findOneByOrFail({ id: (literal.value as Box).id })
+      expect(literalRow.image).toBe(`${proxyHost}/${organization.id}/ghcr.io/acme_x/app:1`)
+
+      // 'acme-x' is a valid OCI path segment the prefix does not cover, so a
+      // LIKE-based prefix match ('_' = any character) would have widened
+      // 'acme_x/' onto it and routed the pull through the proxy. The literal
+      // match keeps the ref direct: the box commits without any credential
+      // route, and its stored image stays un-proxied.
+      const widened = await outcome(create(undefined, 'ghcr.io/acme-x/app:1'))
+      expect(widened.error).toBeUndefined()
+      const widenedRow = await creatorDb.getRepository(Box).findOneByOrFail({ id: (widened.value as Box).id })
+      expect(widenedRow.image).toBe('ghcr.io/acme-x/app:1')
+    } finally {
+      if (savedAllowlist === undefined) delete process.env.BOXLITE_IMAGE_REGISTRY_ALLOWLIST
+      else process.env.BOXLITE_IMAGE_REGISTRY_ALLOWLIST = savedAllowlist
+      await creatorDb.getRepository(RegistryCredential).delete(specific.id)
+    }
   })
 })

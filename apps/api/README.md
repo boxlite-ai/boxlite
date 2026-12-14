@@ -379,7 +379,9 @@ and fails startup if the server stays silent.
 The hot-path index migration keeps the previous indexes until every
 replacement is `indisvalid`, so an aborted build fails loudly and the failed (unrecorded)
 migration safely rebuilds on the next boot; one-off repairs of a broken
-deployment are a manual ops runbook, not a migration. A summary log line under
+deployment are a manual ops runbook
+([repairing the API hot-path indexes](./docs/repair-hot-path-indexes.md)), not a
+migration. A summary log line under
 the `StartupMigrations` context reports the boot's pool-setup, lock-wait and
 executor durations plus the executed migration names. Two boundaries: the lock
 is cooperative within one image version — a rollback or an old-image scale-up

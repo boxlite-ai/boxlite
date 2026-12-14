@@ -255,10 +255,16 @@ export class JobService implements OnModuleDestroy {
     // Box writes advance by at least 1ms, so the half-open range above identifies
     // the committed snapshot without losing versions to timestamp truncation.
     // The admitted branch matches the admission transition itself, which stamps
-    // "updatedAt" and "creationAdmissionUpdatedAt" from one DB-computed value:
-    // exact equality holds only while the admission write is the row's last
-    // write — any later write re-bumps updatedAt by the monotonic floor and
-    // breaks it, so the branch can never admit past a destructive change.
+    // "updatedAt" and "creationAdmissionUpdatedAt" from one DB-computed value.
+    // The transition's staleness guard keeps that stamp strictly newer than
+    // every write committed before it took the row lock, and any later write
+    // re-bumps updatedAt alone and breaks the equality, so the branch can
+    // never admit past a destructive change. What it deliberately accepts:
+    // concurrent writes to fields the predicate does not pin (autoStop,
+    // autoDelete, autoResume, ...) that commit between the snapshot read and
+    // the admission leave the job's copied values milliseconds stale — the
+    // pinned lifecycle columns and the box row itself are current, and the
+    // next sync corrects the rest.
     Object.assign(job, rows[0])
   }
 

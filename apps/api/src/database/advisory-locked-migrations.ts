@@ -137,8 +137,11 @@ async function acquireMigrationLock(client: pg.Client, startedAt: number, timeou
       query_timeout: remaining,
     }
     const { rows } = await client.query(probe)
-    if (Date.now() >= deadline) return false
+    // A probe that spent the whole budget acquiring the lock still holds it:
+    // keep it instead of discarding a granted lock as a timeout, since the
+    // wait budget bounds acquisition, not what happens after it.
     if (rows[0]?.locked === true) return true
+    if (Date.now() >= deadline) return false
     if (Date.now() - lastWarnedAt >= MIGRATION_LOCK_WARN_INTERVAL_MS) {
       logger.warn(
         `still waiting for the startup-migration advisory lock (${Math.round((Date.now() - startedAt) / 1000)}s elapsed)`,
@@ -156,6 +159,12 @@ function lockClientConfig(dataSource: DataSource, lockTimeoutMs: number) {
   const timeout = Number.isSafeInteger(configured) && configured > 0 ? configured : DEFAULT_CONNECTION_TIMEOUT_MS
   return {
     connectionTimeoutMillis: Math.min(timeout, lockTimeoutMs),
+    // The lock session sits idle for the whole migration run, and the Cloud
+    // Run↔Cloud SQL path has been seen to kill idle connections — a dead
+    // session silently releases the advisory lock and reopens the concurrent
+    // migration window. The pool's warmed connections carry keepAlive for the
+    // same reason (database-pool-warmup.ts).
+    keepAlive: true,
     host: options.host,
     port: options.port,
     user: options.username,

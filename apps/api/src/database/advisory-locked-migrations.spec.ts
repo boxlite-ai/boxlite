@@ -52,7 +52,7 @@ describe('startup migration lock deadline', () => {
     await jest.advanceTimersByTimeAsync(50)
     expect(DataSource.prototype.runMigrations).toHaveBeenCalledTimes(1)
     expect(client.connection.stream.destroyed).toBe(true)
-    expect(await boot).toBeInstanceOf(Error)
+    expect(await boot).toEqual(expect.objectContaining({ message: 'Timed out closing the migration lock session' }))
     expect(DataSource.prototype.destroy).toHaveBeenCalledTimes(1)
   })
 
@@ -65,7 +65,30 @@ describe('startup migration lock deadline', () => {
     const boot = createAdvisoryLockedDataSource({ type: 'postgres', migrationsRun: true }).catch((error) => error)
     await jest.advanceTimersByTimeAsync(400)
     expect(end).toHaveBeenCalledTimes(1)
-    expect(await boot).toBeInstanceOf(Error)
+    // The failure must come from the probe timing out inside its remaining
+    // budget — pg's read timeout — not from an unrelated error in the
+    // session's teardown path.
+    expect(await boot).toEqual(expect.objectContaining({ message: 'Query read timeout' }))
     expect(DataSource.prototype.runMigrations).not.toHaveBeenCalled()
+  })
+
+  it('keeps a lock the final probe granted even when the wait budget ran out', async () => {
+    const client = new pg.Client()
+    jest.spyOn(pg, 'Client').mockImplementation(() => client)
+    jest.spyOn(client, 'connect').mockImplementation(() => undefined)
+    // The probe returns only after the budget has expired: a granted lock must
+    // be kept (the budget bounds the wait, not the outcome), not discarded as
+    // a timeout while holding the lock.
+    jest.spyOn(client, 'query').mockImplementation(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 500))
+      return { rows: [{ locked: true }] }
+    })
+    const end = jest.spyOn(client, 'end').mockImplementation(async () => undefined)
+    const boot = createAdvisoryLockedDataSource(options)
+
+    await jest.advanceTimersByTimeAsync(500)
+    await expect(boot).resolves.toBeDefined()
+    expect(DataSource.prototype.runMigrations).toHaveBeenCalledTimes(1)
+    expect(end).toHaveBeenCalledTimes(1)
   })
 })

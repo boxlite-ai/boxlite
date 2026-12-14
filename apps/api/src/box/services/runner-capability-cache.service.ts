@@ -7,16 +7,22 @@ import { Injectable } from '@nestjs/common'
 import { Runner } from '../entities/runner.entity'
 import { TtlLruCache } from '../../common/utils/ttl-lru-cache.util'
 
-// `invalidateRunnerCache` retires entries on the replica that learns about
-// a change. Other replicas can serve the cached report until its configured
-// TTL expires, independently of runnerInfo's heartbeat age check.
-// `RUNNER_CAPABILITY_CACHE_TTL_MS` overrides the window; 0 disables the cache
-// as a kill-switch.
+// `invalidateRunnerCache` retires entries on the replica that learns about a
+// change; other replicas serve their cached report until the TTL expires,
+// independently of runnerInfo's heartbeat age check. The TTL knob is an
+// env-only deployment lever parsed ahead of TypedConfigService — adapters are
+// built through ModuleRef.create and directly in unit tests, so the value is
+// read at construction. `0` disables the cache as a kill-switch, and any
+// other unusable value — including empty and whitespace-only strings, which
+// Number() would fold to 0 — falls back to the default instead of silently
+// disabling the cache.
 const CAPABILITY_CACHE_CAPACITY = 10_000
 const DEFAULT_CAPABILITY_CACHE_TTL_MS = 3_000
 
 function readCapabilityCacheTtlMs(): number {
-  const raw = Number(process.env.RUNNER_CAPABILITY_CACHE_TTL_MS)
+  const rawValue = process.env.RUNNER_CAPABILITY_CACHE_TTL_MS?.trim()
+  if (!rawValue) return DEFAULT_CAPABILITY_CACHE_TTL_MS
+  const raw = Number(rawValue)
   return Number.isSafeInteger(raw) && raw >= 0 ? raw : DEFAULT_CAPABILITY_CACHE_TTL_MS
 }
 

@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+import { getMetadataArgsStorage } from 'typeorm'
 import { Runner } from '../entities/runner.entity'
 import { RunnerCapabilityCacheService } from './runner-capability-cache.service'
 
@@ -128,7 +129,7 @@ describe('RunnerCapabilityCacheService', () => {
     expect(loader).toHaveBeenCalledTimes(1)
   })
 
-  it.each(['2.5', '9007199254740992'])('falls back to a 3s cache for TTL %s', async (ttl) => {
+  it.each(['2.5', '9007199254740992', '', '   '])('falls back to a 3s cache for TTL %s', async (ttl) => {
     jest.useFakeTimers()
     const env = jest.replaceProperty(process, 'env', { ...process.env, RUNNER_CAPABILITY_CACHE_TTL_MS: ttl })
     try {
@@ -159,6 +160,38 @@ describe('RunnerCapabilityCacheService', () => {
     } finally {
       delete process.env.RUNNER_CAPABILITY_CACHE_TTL_MS
     }
+  })
+
+  it('does not cache a loader failure; concurrent waiters share the rejection and the next read retries', async () => {
+    const cache = new RunnerCapabilityCacheService()
+    const failure = new Error('runner lookup failed')
+    const loader = jest
+      .fn()
+      .mockImplementationOnce(async () => {
+        throw failure
+      })
+      .mockResolvedValueOnce(report({ nestedVirtualizationEnabled: false }))
+
+    const waiters = Promise.all([cache.get('runner-1', loader), cache.get('runner-1', loader)])
+    await expect(waiters).rejects.toBe(failure)
+    expect(loader).toHaveBeenCalledTimes(1)
+
+    // The failed read must leave no cache entry behind, so the next read
+    // re-invokes the loader instead of failing forever.
+    await expect(cache.get('runner-1', loader)).resolves.toMatchObject({ nestedVirtualizationEnabled: false })
+    expect(loader).toHaveBeenCalledTimes(2)
+  })
+
+  it('covers every jsonb column of the Runner entity in the copy guard', async () => {
+    const jsonColumns = getMetadataArgsStorage()
+      .columns.filter(
+        (column) => column.target === Runner && (column.options.type === 'json' || column.options.type === 'jsonb'),
+      )
+      .map((column) => column.propertyName)
+      .sort()
+    // copyReport deep-copies exactly these fields; a new jsonb column on the
+    // entity must join the guard or callers can corrupt the cached entry.
+    expect(jsonColumns).toEqual(['capabilities', 'dataDiskRef', 'serviceHealth'])
   })
 
   it('re-queries after the TTL window elapses', async () => {

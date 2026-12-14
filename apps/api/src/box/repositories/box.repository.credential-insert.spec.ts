@@ -140,6 +140,23 @@ describe('BoxRepository proxy insert fast path', () => {
     expect(query).not.toHaveBeenCalled()
   })
 
+  it('passes prefix metacharacters through to starts_with unescaped', async () => {
+    process.env.REGISTRY_PROXY_HOST = proxyHost
+    const box = makeBox(`${proxyHost}/${orgId}/ghcr.io/acme_x/app:1`)
+    const { repository, query } = makeRepository([{ id: 'boxcredential' }])
+
+    await repository.insert(box, undefined)
+
+    const [sql, parameters] = query.mock.calls[0]
+    // starts_with, never LIKE: a stored prefix's metacharacters (the
+    // prefix-shape check constrains shape, not charset) stay literal data,
+    // which is what keeps the SQL predicate equal to matchingCredential()'s
+    // String.startsWith on every prefix the prefix-shape check allows.
+    expect(sql).toContain('starts_with(')
+    expect(sql).not.toContain('LIKE')
+    expect(parameters).toContain('acme_x/app/')
+  })
+
   it('fails loudly when an undefined column default is an SQL expression', async () => {
     process.env.REGISTRY_PROXY_HOST = proxyHost
     const box = makeBox(`${proxyHost}/${orgId}/ghcr.io/acme/app:1`)
