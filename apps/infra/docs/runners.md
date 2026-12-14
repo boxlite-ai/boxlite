@@ -51,8 +51,17 @@ Ordinary Box startup can proceed while OpenCode is unavailable. After a host
 reports a successful installation, use a new Box or cold-start an existing Box
 to pick up the share.
 
-Each eligible libkrun Box gets the Runner directory as a read-only share when its VM starts.
-Guest.Init mounts the verified volume read-only. Container.Init uses its ordinary directory bind mount to expose the volume at `/opt/boxlite/opencode/2.2.2` before the workload starts.
+After installation the Runner policy atomically publishes `/opt/boxlite/readonly-mounts.d/opencode.json`. It selects the host directory, executable, pinned digest and stable destination `/opt/boxlite/agents/opencode`. The filename identifies the share. The runtime accepts only root-owned configuration and sources protected against group and other writes.
+
+Each eligible libkrun VM reads the current host's optional mounts at startup. The Box record stores no Runner paths for these mounts. Cold starts pick up changes on the current Runner, including after migration. Reconnecting to a running VM keeps its existing mounts.
+
+```text
+Runner policy → verified directory and mount descriptor
+              → VM startup → Guest.Init → read-only container bind
+              → first Agent call → Box-local OpenCode service
+```
+
+Guest.Init mounts each available share. Container.Init checks its destination before adding an ordinary read-only directory bind. A missing source, bad digest, privileged container or occupied target skips the optional bind. Required user volumes keep their normal failure behavior.
 If the guest finds a conflicting path or cannot mount the share, ordinary Box startup continues.
 If the VM fails to boot with the optional share, the Runner stops the failed attempt and tries once without it.
 

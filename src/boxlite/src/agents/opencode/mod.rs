@@ -44,6 +44,7 @@ use http::Client;
 
 /// Implementation name accepted by `agents.create`.
 pub(super) const IMPLEMENTATION: &str = "opencode";
+const MANAGED_DIRECTORY: &str = "/opt/boxlite/agents/opencode";
 /// Adapter name used in errors for unsupported operations and options.
 pub(super) const ADAPTER: &str = "OpenCode 2.2";
 /// The only native version this adapter was verified against.
@@ -1004,8 +1005,7 @@ async fn managed_binary_directory<Fut>(
 where
     Fut: Future<Output = BoxliteResult<(i32, String)>> + Send,
 {
-    use boxlite_shared::constants::{managed_opencode, mount_tags};
-    let directory = managed_opencode::CONTAINER_DIRECTORY;
+    let directory = MANAGED_DIRECTORY;
     let script = format!(
         r#"while IFS=' ' read -r id parent device root path options rest; do
   [ "$path" = '{directory}' ] || continue
@@ -1014,7 +1014,10 @@ where
     *' - virtiofs {tag} '*) echo managed; break ;;
   esac
 done </proc/self/mountinfo"#,
-        tag = mount_tags::OPENCODE,
+        tag = format_args!(
+            "{}{IMPLEMENTATION}",
+            boxlite_shared::constants::mount_tags::OPTIONAL_PREFIX
+        ),
     );
     let mount = execute(
         BoxCommand::new("sh")

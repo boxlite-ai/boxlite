@@ -170,7 +170,7 @@ async fn opencode_agent_creates_sends_streams_and_waits() {
     let managed = std::env::var_os("BOXLITE_TEST_RUNNER_OPENCODE").is_some();
     let (runtime, sandbox, _) = if managed {
         let fixture = configured_box(&home, None).await;
-        let directory = boxlite_shared::constants::managed_opencode::CONTAINER_DIRECTORY;
+        let directory = "/opt/boxlite/agents/opencode";
         run(&fixture.1, &format!("! command -v opencode && test -x {directory}/opencode && ! ( : >> {directory}/LICENSE )")).await;
         fixture
     } else {

@@ -1073,7 +1073,7 @@ fn only_verified_versions_are_accepted() {
 
 #[tokio::test]
 async fn managed_directory_requires_the_runner_mount_and_an_incompatible_path_cli() {
-    use boxlite_shared::constants::{managed_opencode::CONTAINER_DIRECTORY as DIR, mount_tags};
+    use super::MANAGED_DIRECTORY as DIR;
     use std::os::unix::fs::PermissionsExt;
 
     let tools = tempfile::tempdir().unwrap();
@@ -1081,7 +1081,7 @@ async fn managed_directory_requires_the_runner_mount_and_an_incompatible_path_cl
     std::fs::write(&cli, "#!/bin/sh\necho \"$VERSION\"\nexit \"$STATUS\"\n").unwrap();
     std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
     let mountinfo = tools.path().join("mountinfo");
-    let tag = mount_tags::OPENCODE;
+    let tag = "BoxLiteOptional-opencode";
     for (path, options, fs, source, version, status, expected) in [
         (DIR, "ro", "virtiofs", tag, "opencode v2.2.2", "0", None),
         (DIR, "ro", "virtiofs", tag, "2.2.2", "0", None),
@@ -1144,10 +1144,7 @@ async fn managed_probe_falls_back_if_stdout_stays_open_after_command_exit() {
     .await
     .expect("version probe must finish before the outer deadline")
     .unwrap();
-    assert_eq!(
-        selected,
-        Some(boxlite_shared::constants::managed_opencode::CONTAINER_DIRECTORY)
-    );
+    assert_eq!(selected, Some(MANAGED_DIRECTORY));
 }
 
 struct LocalShell<'a> {

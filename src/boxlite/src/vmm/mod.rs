@@ -347,12 +347,11 @@ mod tests {
 
     #[test]
     fn removing_the_managed_share_preserves_user_shares_on_boot_retry() {
-        use boxlite_shared::constants::mount_tags;
         let mut shares = FsShares::new();
         shares.add("workspace", "/workspace".into(), false);
-        shares.add(mount_tags::OPENCODE, "/opt/opencode".into(), true);
+        shares.add("optional-tool", "/opt/tool".into(), true);
         shares.add("config", "/config".into(), true);
-        shares.remove(mount_tags::OPENCODE);
+        shares.remove("optional-tool");
         let remaining: Vec<_> = shares
             .shares()
             .iter()

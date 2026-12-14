@@ -17,8 +17,8 @@ use tracing::{debug, warn};
 pub(crate) struct GuestInitState {
     /// Whether guest has been initialized
     pub initialized: bool,
-    /// Containers whose optional read-only volume mounted successfully in Guest.Init.
-    pub opencode_volumes: HashSet<String>,
+    /// Successfully mounted optional share tags per container.
+    pub optional_volumes: HashMap<String, HashSet<String>>,
 }
 
 /// Guest agent server.

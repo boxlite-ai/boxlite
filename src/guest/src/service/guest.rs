@@ -110,7 +110,7 @@ impl GuestService for GuestServer {
         info!("Mounting {} volumes", req.volumes.len());
         let (optional, required): (Vec<_>, Vec<_>) = req.volumes.into_iter().partition(|v| {
             matches!(&v.source, Some(boxlite_shared::volume::Source::Virtiofs(fs))
-                if fs.tag == boxlite_shared::constants::mount_tags::OPENCODE && fs.read_only
+                if fs.tag.starts_with(boxlite_shared::constants::mount_tags::OPTIONAL_PREFIX) && fs.read_only
                     && fs.device_tag.is_empty() && fs.export_key.is_empty() && v.mount_point.is_empty())
         });
         let mounted = match crate::storage::mount_initial_volumes(&required) {
@@ -148,9 +148,15 @@ impl GuestService for GuestServer {
         for volume in optional {
             match crate::storage::mount_volumes(std::slice::from_ref(&volume)) {
                 Ok(()) => {
-                    init_state.opencode_volumes.insert(volume.container_id);
+                    if let Some(boxlite_shared::volume::Source::Virtiofs(fs)) = volume.source {
+                        init_state
+                            .optional_volumes
+                            .entry(volume.container_id)
+                            .or_default()
+                            .insert(fs.tag);
+                    }
                 }
-                Err(error) => warn!(%error, "managed OpenCode volume is unavailable"),
+                Err(error) => warn!(%error, "optional read-only volume is unavailable"),
             }
         }
         init_state.initialized = true;

@@ -10,7 +10,7 @@ use std::sync::Arc;
 use crate::service::server::GuestServer;
 use crate::storage::aggregate_root;
 use crate::storage::attach::{validate_destination, Target};
-use boxlite_shared::constants::{managed_opencode, mount_tags};
+use boxlite_shared::constants::{mount_tags, normalize_target, paths_overlap};
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 use boxlite_shared::{
     container_init_response, container_start_response, rootfs_init, BindMount, BindMountKind,
@@ -156,38 +156,38 @@ fn require_empty_target(rootfs: &Path, destination: &Path) -> BoxliteResult<()> 
     }
 }
 
-fn check_managed_opencode_target(rootfs: &Path, mounts: &[BindMount]) -> BoxliteResult<()> {
-    let target = Path::new(managed_opencode::CONTAINER_DIRECTORY);
-    for mount in mounts {
-        let other = Path::new(&mount.destination);
-        if target.starts_with(other) || other.starts_with(target) {
-            return Err(BoxliteError::InvalidState(format!(
-                "OpenCode mount conflicts with {}",
-                other.display()
-            )));
-        }
-    }
-    require_empty_target(rootfs, target)
-}
-
-/// Only a successfully mounted optional volume enters the normal OCI bind list.
-async fn select_opencode_bind(mounts: &mut Vec<BindMount>, rootfs: &Path, available: bool) {
-    let Some(index) = mounts
+async fn select_optional_binds(
+    mounts: &mut Vec<BindMount>,
+    rootfs: &Path,
+    available: &HashSet<String>,
+) {
+    if !mounts
         .iter()
-        .position(|m| m.volume_name == mount_tags::OPENCODE)
-    else {
-        return;
-    };
-    let bind = mounts.remove(index);
-    if !available || !bind.read_only || bind.destination != managed_opencode::CONTAINER_DIRECTORY {
+        .any(|mount| mount.volume_name.starts_with(mount_tags::OPTIONAL_PREFIX))
+    {
         return;
     }
-    let root = rootfs.to_path_buf();
-    let others = mounts.clone();
-    match tokio::task::spawn_blocking(move || check_managed_opencode_target(&root, &others)).await {
-        Ok(Ok(())) => mounts.insert(index, bind),
-        Ok(Err(error)) => warn!(%error, "managed OpenCode is unavailable"),
-        Err(error) => warn!(%error, "managed OpenCode target check failed"),
+    let (optional, required): (Vec<_>, Vec<_>) = std::mem::take(mounts)
+        .into_iter()
+        .partition(|mount| mount.volume_name.starts_with(mount_tags::OPTIONAL_PREFIX));
+    *mounts = required;
+    for bind in optional {
+        if !bind.read_only
+            || !available.contains(&bind.volume_name)
+            || normalize_target(&bind.destination).as_ref() != Some(&bind.destination)
+            || mounts
+                .iter()
+                .any(|other| paths_overlap(&bind.destination, &other.destination))
+        {
+            continue;
+        }
+        let root = rootfs.to_path_buf();
+        let target = PathBuf::from(&bind.destination);
+        match tokio::task::spawn_blocking(move || require_empty_target(&root, &target)).await {
+            Ok(Ok(())) => mounts.push(bind),
+            Ok(Err(error)) => warn!(%error, "optional mount is unavailable"),
+            Err(error) => warn!(%error, "optional mount target check failed"),
+        }
     }
 }
 
@@ -531,7 +531,7 @@ impl ContainerService for GuestServer {
                 ))),
             }));
         }
-        let opencode_available = {
+        let mut optional_volumes = {
             let init_state = self.init_state.lock().await;
             if !init_state.initialized {
                 error!("Guest not initialized (Guest.Init must be called first)");
@@ -541,7 +541,11 @@ impl ContainerService for GuestServer {
                     ))),
                 }));
             }
-            init_state.opencode_volumes.contains(&container_id)
+            init_state
+                .optional_volumes
+                .get(&container_id)
+                .cloned()
+                .unwrap_or_default()
         };
 
         // Resolve device nodes now: this reads the guest's own /dev, and must
@@ -665,14 +669,12 @@ impl ContainerService for GuestServer {
             }
         }
 
-        select_opencode_bind(
-            &mut init_req.mounts,
-            rootfs,
-            opencode_available
-                && !readonly_paths.is_empty()
-                && !capabilities.contains(&oci_spec::runtime::Capability::SysAdmin),
-        )
-        .await;
+        if readonly_paths.is_empty()
+            || capabilities.contains(&oci_spec::runtime::Capability::SysAdmin)
+        {
+            optional_volumes.clear();
+        }
+        select_optional_binds(&mut init_req.mounts, rootfs, &optional_volumes).await;
 
         // Convert proto BindMount to UserMount for OCI spec. Each source is the
         // container's volume folder in the share: <shared>/containers/{id}/volumes/{name}
@@ -1344,33 +1346,44 @@ mod tests {
     use tonic::Code;
 
     #[tokio::test]
-    async fn managed_opencode_rejects_overlapping_mounts_before_creating_a_target() {
+    async fn optional_bind_preserves_user_mounts_and_existing_files() {
         let root = tempfile::tempdir().unwrap();
-        let directory = managed_opencode::CONTAINER_DIRECTORY;
+        let directory = "/opt/boxlite/tool";
         let bind = BindMount {
-            volume_name: mount_tags::OPENCODE.into(),
+            volume_name: format!("{}tool", mount_tags::OPTIONAL_PREFIX),
             destination: directory.into(),
             read_only: true,
             ..Default::default()
         };
+        let available = HashSet::from([bind.volume_name.clone()]);
         let mut missing = vec![bind.clone()];
-        select_opencode_bind(&mut missing, root.path(), false).await;
+        select_optional_binds(&mut missing, root.path(), &HashSet::new()).await;
         assert!(missing.is_empty());
         assert!(!root.path().join("opt").exists());
-        for conflict in ["/opt/boxlite", directory, "/opt/boxlite/opencode/2.2.2/bin"] {
+        for conflict in ["/opt/boxlite", directory, "/opt/boxlite/tool/bin"] {
             let user = BindMount {
                 volume_name: "uservol0".into(),
                 destination: conflict.into(),
                 ..Default::default()
             };
             let mut mounts = vec![user.clone(), bind.clone()];
-            select_opencode_bind(&mut mounts, root.path(), true).await;
+            select_optional_binds(&mut mounts, root.path(), &available).await;
             assert_eq!(mounts, [user]);
             assert!(!root.path().join("opt").exists());
         }
-        let mut mounts = vec![bind.clone()];
-        select_opencode_bind(&mut mounts, root.path(), true).await;
+        let unavailable = BindMount {
+            volume_name: format!("{}other", mount_tags::OPTIONAL_PREFIX),
+            destination: "/opt/other".into(),
+            ..bind.clone()
+        };
+        let writable = BindMount {
+            read_only: false,
+            ..bind.clone()
+        };
+        let mut mounts = vec![unavailable, writable, bind.clone()];
+        select_optional_binds(&mut mounts, root.path(), &available).await;
         assert_eq!(mounts, [bind]);
+        assert!(!root.path().join("opt/other").exists());
         std::fs::write(
             root.path()
                 .join(directory.trim_start_matches('/'))
@@ -1378,7 +1391,7 @@ mod tests {
             b"data",
         )
         .unwrap();
-        select_opencode_bind(&mut mounts, root.path(), true).await;
+        select_optional_binds(&mut mounts, root.path(), &available).await;
         assert!(mounts.is_empty());
     }
 

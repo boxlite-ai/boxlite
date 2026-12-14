@@ -88,10 +88,14 @@ test('dev host policy retries an unavailable archive and reuses the verified ins
   const f = fixture(t)
   const bucket = 'boxlite-dev-artifacts'
   const scripts = renderStagedOpenCodePolicy(bucket)
+  const mountDir = join(f.destination, 'mounts')
+  const mount = join(mountDir, 'opencode.json')
   const archiveHash = digest(readFileSync(f.archive))
   const policy = (phase: 'validate' | 'enforce') =>
     scripts[phase]
-      .replaceAll('/opt/boxlite/agents/opencode', f.destination)
+      .replaceAll('/opt/boxlite/agents/opencode/', `${f.destination}/`)
+      .replaceAll("bash \"$work/install.sh\" '/opt/boxlite/agents/opencode'", `bash "$work/install.sh" '${f.destination}'`)
+      .replaceAll('/opt/boxlite/readonly-mounts.d', mountDir)
       .replaceAll(openCode.archiveSha256, archiveHash)
       .replaceAll(openCode.executableSha256, digest(f.bytes))
   writeFileSync(
@@ -114,11 +118,24 @@ cp -- "$ARCHIVE_FIXTURE" "$4"
   const failed = runPolicy('enforce', missing)
   assert.equal(failed.status, 100, failed.stderr)
   assert.match(failed.stdout, /unavailable.*retry/)
+  assert.throws(() => statSync(mount), { code: 'ENOENT' })
   assert.equal(runPolicy('validate').status, 101)
 
   const installed = runPolicy('enforce')
   assert.equal(installed.status, 100, installed.stderr)
   assert.match(installed.stdout, /Installed managed OpenCode/, installed.stderr)
+  const descriptor = readFileSync(mount, 'utf8')
+  assert.deepEqual(JSON.parse(descriptor), {
+    source: join(f.destination, openCode.version, openCode.platform),
+    target: '/opt/boxlite/agents/opencode',
+    executable: 'opencode',
+    sha256: digest(f.bytes),
+  })
+  assert.equal(statSync(mount).mode & 0o777, 0o444)
+  rmSync(mount)
+  assert.equal(runPolicy('validate').status, 101)
+  assert.equal(runPolicy('enforce', missing).status, 100)
+  assert.equal(readFileSync(mount, 'utf8'), descriptor)
   assert.deepEqual(readFileSync(f.executable), f.bytes)
   assert.equal(statSync(f.executable).mode & 0o777, 0o555)
   assert.equal(runPolicy('validate').status, 100)
