@@ -102,7 +102,7 @@ import { PlatformReason } from '../../common/context/platform-reason.enum'
 import { LogExecution } from '../../common/decorators/log-execution.decorator'
 import { nanoid } from 'nanoid'
 import { startTimedOperation, WithInstrumentation } from '../../common/decorators/otel.decorator'
-import { context as otelContext } from '@opentelemetry/api'
+import { context as otelContext, trace as otelTrace } from '@opentelemetry/api'
 import { validateMountPaths, validateSubpaths } from '../utils/volume-mount-path-validation.util'
 import { BoxRepository } from '../repositories/box.repository'
 import { Job } from '../entities/job.entity'
@@ -323,6 +323,7 @@ export class BoxService {
         : {}),
     })
     box.runnerId = runner.id
+    otelTrace.getActiveSpan()?.setAttribute('box.runner_id', runner.id)
     return persist(runner)
   }
 
@@ -522,7 +523,9 @@ export class BoxService {
 
           if (warmPoolBox) {
             checkBillingAdmission()
-            return await this.assignWarmPoolBox(warmPoolBox, createBoxDto, organization, ctx, resolvedOptions)
+            const claimed = await this.assignWarmPoolBox(warmPoolBox, createBoxDto, organization, ctx, resolvedOptions)
+            if (claimed.runnerId) otelTrace.getActiveSpan()?.setAttribute('box.runner_id', claimed.runnerId)
+            return claimed
           }
         }
       }
@@ -645,6 +648,7 @@ export class BoxService {
         throw error
       })
 
+      if (insertedBox.runnerId) otelTrace.getActiveSpan()?.setAttribute('box.runner_id', insertedBox.runnerId)
       recordBoxRequested('box.create', insertedBox, ctx)
 
       this.eventEmitter
@@ -689,6 +693,7 @@ export class BoxService {
       // malformed pick cannot orphan its own quota reservation for a minute.
       throw new BoxError('Runner not found for warm pool box')
     }
+    otelTrace.getActiveSpan()?.setAttribute('box.runner_id', warmPoolBox.runnerId)
     let reservedLimit: number | undefined
     if (speculative) {
       const [limit, limits] = await Promise.all([

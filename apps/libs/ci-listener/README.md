@@ -82,19 +82,54 @@ Global backoff honors GitHub retry deadlines, while a single delivery's 400/404/
 does not cool down other targets. Bounded repository job scans remain the fallback
 outside the delivery-history window. See [the controller](src/replay/recovery.ts).
 
-`ListenerCredentials` owns per-purpose App or pinned-repository PAT borrows. App
-issuance records its intent before HTTP, retains known handles until retirement
-succeeds and defers an immediate remint after an uncertain issuance. Replacement
-starts after retiring the previous handle. A stale borrower cannot revoke its
-replacement or release the replacement's purpose lock; concurrent retirement
-shares one operation. Tokens remain private and failed/unknown issuance records
-contain metadata only. PAT retirement closes the local handle without revoking
-the user's token. Hosts must close borrows and the provider during shutdown.
-After successful revocation, metadata deletion still uses the captured execution
-lease. Ordinary deletion failures retain the handle and retry without repeating
-revocation. If that write loses its lease, local retirement finishes and leaves
-the metadata to the current scheduler; remote revocation failures still retain
-the handle. This grants no stale owner permission to modify execution state.
+`ListenerCredentials` owns per-purpose App or pinned-repository PAT borrows.
+App issuance records its intent before the token POST, retains known handles
+until retirement succeeds and defers an immediate remint after an uncertain
+issuance. Tokens remain private and issuance records contain only metadata.
+
+Replacement starts after retiring the previous handle. A stale borrower cannot
+revoke its replacement or release the replacement's purpose lock. Concurrent
+callers share one retirement operation.
+
+Hosts must close borrows and the provider during shutdown. PAT retirement
+closes the local handle without revoking the user's token.
+
+If shutdown overlaps the write that marks a credential as issued, the listener
+closes the handle first. Metadata deletion waits for that write to settle.
+The opener reports any write failure even when cleanup succeeds.
+
+```text
+open()                              close()
+  │ Mark version A as issued
+  │ Database commits version B
+  │ Reply still pending               │ Close the credential handle
+  │                                   │ Wait for the same write
+  ▼ Store version B in memory ───────▶│
+                                      ▼ Delete metadata if version B still matches
+```
+
+The listener generates a fresh UUID for each record version. Both the scheduler
+and repository scanner remember the proposed issued version B before the
+transaction returns. A lost reply leaves the requested version A as the last
+acknowledged version.
+
+```text
+Write B returns an error → close handle → delete only A
+  ├─ A matched → done
+  ├─ Same key conflicts and B is known → delete only B
+  │                                       ├─ B matched → done
+  │                                       └─ C present → preserve C and report conflict
+  └─ Other failure → no version retry
+```
+
+Each delete still checks the original key, version and cleanup authority.
+The second attempt never adopts another writer's version, even if the metadata
+is identical. A successful write needs no extra database call.
+
+Remote revocation failures retain the handle for retry. Ordinary deletion
+failures also retain the handle, but retries skip successful revocation.
+If deletion loses its lease, the stale owner finishes local cleanup and
+leaves the metadata to the current scheduler without modifying execution state.
 
 ## Credential metadata collection
 
@@ -126,6 +161,21 @@ An in-flight scan opening or uncancellable worker create does not delay the
 other owners' retirement. The old Listener retains ownership until each actual
 operation settles, closes any late reader without
 querying GitHub, and retries failed retirement before returning.
+
+The old listener stops its session if PostgreSQL invalidates the snapshot while
+locking the owner row. It checks the deployment in a fresh transaction before
+treating a lost lease as an expected handoff. A same-deployment takeover or an
+unrelated serialization failure still produces a diagnostic.
+
+A Scale Set can lose its lease while checking authorization, before it knows the
+registration ID. After a same-deployment takeover, the warning retains the
+`authority` stage and reports `LeaseLost`. Invalid lease data reports
+`StateCorrupt` even during a deployment change.
+
+During startup, the new listener can recover an existing Box while its installation
+index or repository catalog is incomplete. A missing scope can trigger a drain
+only after the index excludes its binding generation or a successful catalog read
+excludes the scope. Another installation's pending catalog does not delay cleanup.
 
 The current owner restores existing Box/runner identities, allocations and quota;
 deployment never resets capacity or stops a running worker merely because its
@@ -257,21 +307,48 @@ The identity and its UUID record version remain stable throughout
 a scheduler's tenure. Renewal extends only the deadline; takeover increments the
 epoch and changes both records atomically.
 
-Execution checks hold a shared `FOR SHARE` lock on `@owner` before reading
+Execution checks hold a shared `FOR SHARE` lock on `@owner` while validating
 `@lease`, so unrelated readers and allocation transactions can overlap.
+
 Standby ticks and webhook receipts validate an initialized journal's roots and
 requested seeds in a consistent snapshot. A missing or legacy owner sends
 initialization through serialized bootstrap, which rereads the roots before
 creating or migrating them. Missing seeds in an existing journal fail validation.
+
 During a standby tick, acquisition reads the owner and deadline without a row
 lock. A live lease or a different deployment ends the probe immediately.
+
+PostgreSQL checks the lease before and after guarded reads and writes.
+In a dedicated `REPEATABLE READ` snapshot each check uses one statement.
+The query locks only `@owner` in a materialized CTE and samples the database clock after the lock wait.
+
+Writes and operations inside a host transaction use two statements per check.
+The first locks the owner and reads the namespace anchor.
+The second reads the deadline and database time so `READ COMMITTED` can see a renewal committed during the wait.
+
+Suppose the lease expires at 10:00:30 and the same owner renews during the first statement.
+
+```text
+Time ↓     Dedicated REPEATABLE READ       Write or host at READ COMMITTED
+10:00:28   SQL 1 starts                    SQL 1 starts
+              │                               │
+10:00:29   ───┼── Renewal commits ────────────┼── New expiry 10:00:40
+              │                               │
+10:00:31   SQL 1 locks @owner              SQL 1 locks @owner
+              └─ sample clock 10:00:31     SQL 2 samples clock 10:00:31
+           Snapshot expiry 10:00:30        Fresh expiry 10:00:40
+           → reject this check             → proceed
+```
+
 Renewal shares the owner lock with workers and locks `@lease` for update before
 checking expiry against database time. A worker can hold its transaction open
 while the owner renews. Concurrent renewals serialize on the deadline row.
+
 Activation, takeover and bootstrap take the owner lock exclusively, so an
 identity change waits for guarded transactions and renewals to finish.
-Adapters without shared point reads fall back to the exclusive lock; SQLite
-serializes transactions at the file boundary.
+Adapters without shared point reads use the exclusive lock. SQLite serializes
+transactions at the file boundary.
+
 Renewal rejects an expired or replaced owner and never shortens its deadline,
 even if a caller requests a shorter TTL. A takeover candidate rechecks the
 deployment and deadline against database time after obtaining the owner lock.
@@ -414,33 +491,126 @@ Before a poll or charged retry, one lease-fenced read validates the journal form
 The journal computes the margin from that batch, including validation of domains with
 no configured limit. A new reservation checks current counter versions when it commits.
 
-A signed queued webhook or an authorized repository scan wakes its matching label. The inbox retains one record per installation and workflow job ID while that job is queued. Empty polls and scale-set acquisitions preserve those records across takeover.
+The advertised capacity includes free slots and workers charged to this Scale Set,
+subject to the configured limits. The listener compares this pool's charge count
+before and after each quota read. A change discards that sample and returns the
+shared query slot before retrying.
 
-A signed job lifecycle event or an authorized job-status check clears its matching job. A newer notice arriving during a poll or session close gets its own poll.
+With a limit of two, the last two workers can release their slots during consecutive
+reads. Further releases can delay this poll while other labels continue.
 
-```mermaid
-sequenceDiagram
-    participant Inbox as Durable job notices
-    participant L as Listener
-    participant G as GitHub Actions
-    Inbox->>L: Queued notice A
-    L->>G: Poll for A
-    G-->>L: Empty response, keep A pending
-    G-->>Inbox: Job A completed
-    Inbox->>L: No remaining demand
-    L->>G: Close idle session
-    Inbox->>L: Queued notice B during close
-    G-->>L: Session closed
-    L->>G: Open and poll for B
+```text
+Listener                         Worker cleanup           Poll decision
+   │ 2 charged, read 0 free           │
+   │◀─────────────────────────────────┤ A releases
+   │ 1 charged ───────────────────────┼──────────────────▶ discard read 1
+   │ 1 charged, read 1 free           │
+   │◀─────────────────────────────────┤ B releases
+   │ 0 charged ───────────────────────┼──────────────────▶ discard read 2
+   │ 0 charged, read 2 free           │
+   │ 0 charged ───────────────────────┴──────────────────▶ advertise 2
 ```
 
-Each scope admits up to 64 concurrent sessions in waiting order. After a poll reconciles outstanding work, the session advertises its updated capacity. An empty poll on an idle set can then close the session when no acquisition or worker, including a worker awaiting cleanup, remains.
+A signed queued webhook or an authorized repository scan wakes its matching label. The inbox retains one record per installation and workflow job ID while that job is queued. Empty polls and scale-set acquisitions preserve those records across takeover.
 
-Takeover restores saved assignments and acquisitions and the labels of outstanding workers.
+A signed job lifecycle event or an authorized job-status check clears its matching job. Two queued jobs for the same label wake one listener and retain separate inbox records.
 
-An idle repository incurs no per-label capacity reads or Actions polls. Lease renewal, inbox discovery and bounded repository scans continue; a missed webhook can delay the first job until compensation finds it.
+Each scope admits up to 64 concurrent sessions in waiting order. A session yielding to another label or closing during shutdown keeps its registration. When a label has no queued notices, assignments, acquisitions or surviving workers, an empty poll starts retirement.
+
+If GitHub reports an available job, an empty poll can still yield the slot to a waiting label.
+The original label rejoins the queue even without a webhook. When it reopens, the listener checks the original registration again and clears this demand on an explicit zero count.
+
+```text
+Listener                         GitHub Actions
+   │── poll with capacity 0 ────────▶│
+   │◀─ message or empty response ───│  A message resumes ordinary scheduling.
+   │   record intent in journal     │
+   │   check next inbox snapshot    │
+   │── read original numeric ID ────▶│
+   │◀─ identity and counters ───────│
+   │   confirm workers and lease    │
+   │── get credentials if needed ──▶│
+   │   recheck lease and demand     │
+   │── DELETE original numeric ID ─▶│
+   │◀─ 204 ─────────────────────────│
+   │   clear ID and session cursor  │
+   ⋮                                ⋮
+   │── look up stable name ─────────▶│  First queued notice after retirement.
+   │── create if absent, then poll ─▶│
+```
+
+Each new matching job can interrupt the zero-capacity poll, including after owner takeover. Retirement requires the original ID, name, runner group and labels, plus seven explicit zero job and runner counters from GitHub. If this read finds assigned jobs, the listener saves the count and wakes worker scheduling immediately.
+
+The listener records its intent and checks the next owner-wide inbox snapshot started after that commit. Each retiring label examines the demand in its own scope. Other repositories can publish notices throughout the check.
+
+Both retirement writes check the shared worker activity version and update only the retiring registration. Two idle labels in the same scope can retire together. If worker activity changes, the listener rechecks the original set for workers before retrying the write once.
+
+The listener checks its execution lease before and after obtaining credentials for DELETE. If another owner takes over during that wait, the old owner leaves the retirement intent for its successor and sends no DELETE. Otherwise it checks for new demand and waiting labels immediately before sending the request.
+
+The extra lease read applies only to deletion attempts. A takeover can still overlap a request already in flight, so the successor reconciles the original ID.
+
+On takeover, the listener checks inventory wakes before discovery and reads queued jobs after discovery and registration recovery. The first `ci-listener-inbox` event records the notice count and elapsed time from the start of inbox recovery. Subsequent cycles read wakes and notices together.
+
+A job in the first snapshot resumes polling on the original registration if it still exists. A successor also resumes the original registration if its predecessor stopped before confirming the inbox.
+
+When work awaits discovery, a successful installation index or catalog read wakes the scheduler. It remembers progress and locally stored webhooks that arrive between the inbox snapshot and the next wait. Background refreshes without waiting work keep the ordinary tick interval.
+
+Use `ci-listener-discovery` to time the index and the catalogs loaded for pending work. The `ci-scale-set-session-opened` event separates authorization and connection setup (`authorityMs`), registration lookup or creation (`resolveMs`) and opening the session (`openMs`). These durations exclude scheduling gaps and separate journal operations.
+
+If GitHub reports available jobs, the listener resumes ordinary capacity polling to acquire them, even when a runner counter is missing. An idle listener can yield its slot to another waiting label after an empty zero-capacity response.
+
+With incomplete statistics, no reported available or assigned jobs and no local work, the listener keeps the registration and retries in 50 seconds. Fresh demand wakes it sooner.
+
+The listener holds the drained session through deletion. After a lost reply or takeover, it checks the original numeric ID. An exact-ID 404 or JSON null clears the old ID and cursor while preserving the managed name.
+
+If the old set has work, the listener resumes it and remembers that its earlier DELETE may still take effect. A later confirmed disappearance therefore reuses the same name.
+
+An inconclusive lookup leaves the intent in the journal for another attempt. Notices that arrive during deletion wake one replacement for that label, and GitHub determines when each job is assigned.
+
+Shutdown keeps the registration and can interrupt a drain before the listener records its intent. On takeover the new owner reads the inbox and restores commitments and surviving workers first. A saved ID with no remaining work gets a background session to repeat the usual idle checks.
+
+Background checks leave the last of each scope's 64 session slots for new demand. A queued job can use the original registration while it still exists. A confirmed missing ID needs no replacement until a job arrives.
+
+For an idle ID, the listener reads the registration before requesting credentials. If the scan raced with retirement and only the parked name remains, the listener skips GitHub entirely. A later notice can still open the replacement under that name.
+
+For a surviving ID, the listener checks authority, opens a session, polls at normal and zero capacity, then rechecks the registration before deletion. Both polls can take a full long-poll interval.
+
+After retirement an idle repository incurs no per-label capacity reads or Actions polls. Lease renewal, inbox discovery and bounded repository scans continue. A missed webhook can delay the first job until compensation finds it.
+
+### Recovering a reopened registration with stalled demand
+
+The listener watches for the same queued job across two consecutive positive-capacity polls on a reopened ID. Empty responses and explicit zero assignments with an empty event list count toward the check. The listener saves and acknowledges each message before treating it as empty.
+
+```text
+Reopened ID         Two polls without work while the same notice waits
+    │
+    ├─ Worker or commitment present ────────▶ Keep the original ID
+    ├─ GitHub reports an assignment ────────▶ Schedule against the original ID
+    ├─ Missing or nonzero counter ──────────▶ Keep polling
+    ▼
+Seven zeros         Poll at zero capacity and check capacity again
+    │
+    ├─ New notice, event or quota pause ────▶ Resume on the original ID
+    ▼
+Retirement          Check a fresh inbox snapshot, workers and all seven counters
+    │
+    ▼
+Confirmed removal   Resolve the same name once for the waiting jobs
+```
+
+The stalled notice stays in the inbox throughout the check. The listener resumes normal polling if that notice leaves during the drain. It continues to require an assignment before launching a Box.
+
+A fresh replacement starts with ordinary polling. The controller remembers a successful replacement for the tracked notice in memory. A new owner must repeat the checks against its own snapshots.
+
+The stalled path adds one preliminary statistics read and a capacity recheck before the usual retirement checks. A successful rotation can take three long polls plus the registration requests. A worker release that overlaps a membership scan triggers one fresh scan before the planner publishes charges or admits workers.
+
+### Session retries
 
 A failed session releases its lane during backoff. At the retry deadline only outstanding notices or recovery work reopen it. A cancellation during backoff leaves a cold label asleep.
+
+A queued job can interrupt an idle session-open HTTP 409 backoff. With queued work, the local 409 delay is capped at five seconds plus less than 500 ms of jitter. A later `Retry-After` deadline takes precedence.
+
+A 409 alone leaves the registration intact. If a session close fails without an HTTP status, the listener can retry that session ID once within the original 15 seconds.
 
 A workflow can request a new specification directly:
 
@@ -455,6 +625,8 @@ A standalone PAT listener can also discover the specification through its author
 GitHub reports the total assigned jobs, including running jobs. If it reports 16 and five usable workers already hold reservations, the planner can reserve up to 11 more within quota. It counts pending Box creates across restarts.
 
 A durable target precedes message acknowledgment. A dedicated JIT configuration binds each runner to its set and its original Box. Registration recovery uses a targeted name lookup and verifies the set ID.
+
+A late completion for a closing worker with confirmed JIT delivery needs no further work marker. If cleanup wins a concurrent write, the listener rechecks the allocation before acknowledging. A conflicting write to an active allocation keeps the message pending and reports `stage=record-work` and `errorType=StateConflict`.
 
 The default polling deadline is two minutes. Network waits occur outside SQL transactions and the listener bounds concurrent setup and message handling across scopes. GitHub can still throttle credentials and management requests. [Reference protocol](https://github.com/actions/scaleset/tree/v0.5.0)
 
@@ -899,32 +1071,47 @@ Sources: [connect service](../../api/src/ci/ci-connect.service.ts),
 
 ### GitHub credentials
 
-```mermaid
-sequenceDiagram
-  participant Host as Hosted API or standalone Box
-  participant Credentials as ListenerCredentials
-  participant State as PostgreSQL or SQLite
-  participant GitHub
-  Host->>Credentials: Borrow credentials for one purpose
-  Credentials->>State: Persist issuance intent and original scope
-  alt GitHub App
-    Credentials->>Host: Read App private key
-    Host->>Host: Sign RS256 App JWT with five-minute expiry
-    Host->>GitHub: Verify installation using App JWT
-    Host->>GitHub: Issue installation token with purpose-specific permissions
-    GitHub-->>Credentials: Token, granted scope and expires_at
-    Credentials->>Credentials: Validate grant and limit local use window
-    Credentials->>GitHub: Perform scoped metadata, job or runner request
-    Credentials->>GitHub: Revoke installation token when borrow closes
-    Credentials->>State: Complete retirement after revocation succeeds
-    Note over Credentials,GitHub: The next operation issues a fresh purpose-scoped token
-  else Self-deployed single-repository PAT
-    Host-->>Credentials: Configured repository token
-    Credentials->>GitHub: Perform allowed request for the pinned repository
-    Credentials->>Credentials: Close local handle without revoking the user's PAT
-  end
-  Note over Host,State: State contains issuance metadata, not token values or private keys
+The hosted API or standalone Box asks `ListenerCredentials` for one purpose.
+PostgreSQL or SQLite stores the intent and its original scope. Tokens and
+private keys stay in memory.
+
+```text
+                         GitHub App
+
+   Catalog read                         Job or runner operation
+        │                                          │
+        ▼                                          ▼
+   Verify installation                     Persist issuance intent
+        │                                          │
+        ▼                                          ▼
+   Persist issuance intent                 Verify installation
+        │                                          │
+        └───────────────────┬──────────────────────┘
+                            ▼
+          Issue a token for this purpose
+                            │
+          Validate scope and limit use by expiry
+                            │
+          Perform authorized requests
+                            │
+          Revoke the token when the borrow closes
+                            │
+          Retire the record after revocation succeeds
+
+            Self-hosted single-repository PAT
+
+   Persist intent → Borrow configured token → Access pinned repository
+                                                       │
+                                                       ▼
+                              Close the local handle and keep the PAT
 ```
+
+The host signs a five-minute RS256 JWT with the App private key for
+installation verification. Each new App borrow requests a fresh token.
+
+A catalog read verifies the installation against the binding once. A rejected preflight leaves no issuance intent. The listener records the intent before sending the token request, so a lost reply remains recoverable.
+
+When opening a session, the backend checks live runner access and can request the registration token with the same scoped credential. It rechecks the lease before that request and retires the credential when setup finishes. Concurrent worker checks run independently of registration failures.
 
 Sources: [credential owner](src/credentials.ts),
 [App tokens](src/github-app.ts), and [JWT signer](src/github.ts).
@@ -985,9 +1172,10 @@ test database snapshot because the lease can expire during shutdown. To test own
 turnover, commit the initial records under a valid lease, then expire it in test
 storage before checking renewal, takeover and recovery under the new owner.
 
-The scale-set integration tests run with the default execution lease. When a
-scenario restarts the Listener, the fixture waits for shutdown, then expires the
-stored lease so the next owner can take over immediately.
+The scale-set integration tests run with the default execution lease. On an ordinary restart,
+the fixture waits for shutdown and expires the stored lease. The takeover test withholds
+the DELETE reply through lease expiry and delivers it after the successor
+records the replacement.
 
 To check the backoff after two startup
 failures, advance the test clock to 1,999 ms and then 2,000 ms after failure.
@@ -999,6 +1187,9 @@ Build and test from the repository root:
 make build:apps:ci-listener
 make test:apps:ci-listener
 ```
+
+The API compiles the listener source with its own TypeScript configuration.
+Run `make build:apps:api` to check that poll messages preserve the request ID types through acquisition in the hosted build.
 
 Run under Node 24. SQLite tests always run. PostgreSQL contracts follow other API
 tests: set `DB_HOST`, `DB_PORT` (default 5432), `DB_USERNAME`, `DB_PASSWORD` and

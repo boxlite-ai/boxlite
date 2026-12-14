@@ -151,9 +151,10 @@ describe('create box instrumentation contracts', () => {
       {},
       async () => ({ id: 'box-1' }),
     )
-    await RunnerService.prototype.getRandomAvailableRunner.call({
+    const runnerService = Object.assign(Object.create(RunnerService.prototype), {
       findAvailableRunners: async () => [{ id: 'runner-1' }],
-    } as any)
+    })
+    await runnerService.getRandomAvailableRunner({})
     await expect(RunnerAdapterV2.prototype.createBox.call({} as any, { id: 'box-1' } as any, '')).rejects.toThrow(
       'has no image',
     )

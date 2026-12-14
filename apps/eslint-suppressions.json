@@ -2219,7 +2219,7 @@
   },
   "libs/ci-listener/src/scale-set-listener.spec.ts": {
     "@typescript-eslint/no-non-null-assertion": {
-      "count": 54
+      "count": 44
     }
   },
   "libs/ci-listener/src/state/sqlite.ts": {

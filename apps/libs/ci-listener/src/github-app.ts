@@ -152,6 +152,7 @@ export class GitHubAppSource {
     expected: GitHubInstallation,
     purpose: GitHubTokenPurpose,
     signal?: AbortSignal,
+    beforeMint?: () => Promise<void>,
   ): Promise<GitHubCredential> {
     if (!purpose || !['catalog', 'jobs', 'repository-runners', 'organization-runners'].includes(purpose.kind))
       throw new Error('Invalid GitHub token purpose')
@@ -183,6 +184,10 @@ export class GitHubAppSource {
     const permissions = { [permission]: level }
     const json: Record<string, Json> = { permissions }
     if (repository !== undefined) json.repository_ids = [repository]
+    if (beforeMint) {
+      signal?.throwIfAborted()
+      await beforeMint()
+    }
     return GitHubCredential.installation(
       await this.request(`/app/installations/${actual.id}/access_tokens`, { json, signal }),
       permissions,

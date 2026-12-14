@@ -48,7 +48,7 @@ Configure the package trusted publisher for PyPI and each npm package with `mbui
 
 Releases whose artifact declaration includes `secret-server` publish its image to GHCR. GCP dev, stage and prod deploy it alongside the API.
 
-The C SDK and Runner workflows each load CI configuration and validate the build commit in one preparation job. A regular release skips the lookup for a previous acceptance receipt. Once its own attachments succeed, npm and PyPI can start. Finalization requires both to succeed.
+The C SDK and Runner workflows each load CI configuration and validate the build commit in one preparation job. Full publication verifies the acceptance receipt produced within its own workflow run. Once its own attachments succeed, npm and PyPI can start. Finalization requires both to succeed.
 
 The Runner package at `ghcr.io/boxlite-ai/boxlite/runner` must allow anonymous pulls from hosts. First boot and in-place upgrade verify the OCI manifest against the release tag, source commit and archive digest before extracting the binary. Dev and prod receive those pins from the candidate. A version-only manual rollout reads the same pins from the published `release-candidate.json`.
 
@@ -181,6 +181,10 @@ A standalone build can restore existing GitHub Actions caches and upload its art
 Component builds can overlap while a full release waits for prod approval. Jobs writing the same Release assets take a per-tag lock. Package publishers take a lock per registry and version. GitHub allows up to 100 pending jobs per group with `queue: max`.
 
 On a full release retry, a rebuilt macOS wheel changes the distribution manifest. The run verifies all files again. It can reuse successful dev E2E if every tested Linux client hash and every deployment digest still matches the receipt.
+
+During a full publication, attachment reads the effective Go tests and dev E2E from the current run attempt. The successful E2E step records its producing attempt, deployment manifest digest and immutable artifact IDs. A waived failure also needs the successful protected review for that failure artifact.
+
+For example, when runtime packaging succeeds on retry, the publisher can use the earlier acceptance for the same tested clients, images and Runner. It downloads the recorded artifacts and verifies their contents before publishing. Missing test records, expired artifacts or changed tested bytes fail the attachment job and identify the check that needs attention.
 
 ### Resume from a complete draft
 

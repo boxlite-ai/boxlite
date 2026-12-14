@@ -545,18 +545,22 @@ async function main(command) {
   if (command === 'verify') return
   if (command === 'clients') return prepareClients(candidate, process.env.CLIENT_ARTIFACT_DIR)
   if (command === 'check-acceptance') {
-    const acceptance = await readJson(process.env.ACCEPTANCE_FILE)
-    assert.equal(acceptance.status, process.env.E2E_WAIVED === 'true' ? 'waived' : 'passed')
-    const pins = JSON.parse(process.env.DEPLOYMENT_PINS)
+    const expected = JSON.parse(process.env.PUBLICATION_EVIDENCE)
+    const directory = process.env.ACCEPTANCE_DIR
+    const pins = await verifyCandidate(directory, { tag, sha, fingerprint: expected.digest })
+    const acceptance = await readJson(join(directory, 'acceptance.json'))
+    assert.equal(pins.run, numberId(process.env.GITHUB_RUN_ID))
+    assert.equal(candidate.run, pins.run)
+    assert.equal(acceptance.status, expected.status)
+    assert.equal(acceptance.digest, expected.digest)
+    assert.equal(acceptance.candidate, numberId(expected.candidate))
+    assert.equal(acceptance.attempt, numberId(expected.attempt))
+    assert.deepEqual(acceptance.images, pins.images)
+    assert.deepEqual(acceptance.runner, pins.runner)
     if (acceptance.status === 'waived') {
-      assert.ok(acceptance.approval?.review_id && acceptance.approval.reviewer && acceptance.approval.reason)
-      assert.match(acceptance.approval.evidence_id, /^[1-9]\d*$/)
-      assert.deepEqual(acceptance.images, pins.images)
-      assert.deepEqual(acceptance.runner, pins.runner)
+      assert.ok(acceptance.approval?.review_id && acceptance.approval.reviewer && acceptance.approval.reason.trim())
+      assert.equal(acceptance.approval.evidence_id, expected.failure)
     }
-    assert.equal(acceptance.digest, process.env.DEPLOYMENT_DIGEST)
-    assert.equal(acceptance.candidate, numberId(process.env.DEPLOYMENT_ID))
-    assert.equal(acceptance.attempt, numberId(process.env.ACCEPTED_ATTEMPT))
     return verifyAcceptedDistribution(candidate, acceptance, pins)
   }
   await tagIdentity(tag, sha)

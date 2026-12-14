@@ -99,11 +99,10 @@ describe('API timing trace relationships', () => {
     context.disable()
   })
 
-  it('nests create orchestration and runner selection under their callers', async () => {
-    const runnerService = {
+  function createBoxFixture() {
+    const runnerService = Object.assign(Object.create(RunnerService.prototype), {
       findAvailableRunners: async () => [{ id: 'runner-1' }],
-      getRandomAvailableRunner: RunnerService.prototype.getRandomAvailableRunner,
-    }
+    })
     const service = {
       organizationService: {
         isNestedVirtualizationEnabled: async () => false,
@@ -119,13 +118,16 @@ describe('API timing trace relationships', () => {
         spendColdPullBudget: async () => undefined,
       },
       imageResolverService: { resolve: ImageResolverService.prototype.resolve },
-      redis: { exists: async () => 1 },
+      redis: { exists: async () => 0 },
+      warmPoolService: { fetchWarmPoolBox: jest.fn() },
+      assignWarmPoolBox: (BoxService.prototype as any).assignWarmPoolBox,
+      boxLookupCacheInvalidationService: { invalidateOrgId: jest.fn() },
       secretServerClient: { storeBoxSecrets: async () => [] },
       resolveLifecyclePolicy: () => ({ autoStop: 0, autoDelete: 0, autoResume: false }),
       runnerService,
       persistOnAvailableRunner: (BoxService.prototype as any).persistOnAvailableRunner,
-      boxRepository: { insert: async (box) => box },
-      eventEmitter: { emitAsync: async () => [] },
+      boxRepository: { insert: async (box) => box, update: jest.fn() },
+      eventEmitter: { emitAsync: async () => [], emit: jest.fn() },
       toBoxDto: async (box) => ({ ...box, state: BoxState.STARTED }),
       create: BoxService.prototype.create,
     }
@@ -137,22 +139,59 @@ describe('API timing trace relationships', () => {
       {} as any,
     )
 
-    await controller.createBox(
-      {
-        organizationId: 'org-1',
-        organization: { id: 'org-1', boxLimitedNetworkEgress: false },
-        userId: 'user-1',
-      } as any,
-      { name: 'timing-test', image: 'base' } as any,
-      Context.user(),
-    )
+    const create = () =>
+      controller.createBox(
+        {
+          organizationId: 'org-1',
+          organization: { id: 'org-1', boxLimitedNetworkEgress: false },
+          userId: 'user-1',
+        } as any,
+        { name: 'timing-test', image: 'base' } as any,
+        Context.user(),
+      )
+    return { service, create }
+  }
 
+  it('nests create orchestration and runner selection under their callers', async () => {
+    const { create } = createBoxFixture()
+    await create()
     await expect(histogramNames()).resolves.toContain('box_create_http_duration')
     expectSpanParent('box.service_create', 'box.create_http')
     expectSpanParent('image.admission', 'box.service_create')
     expectSpanParent('image.resolve', 'box.service_create')
     expectSpanParent('box.persist_available_runner', 'box.service_create')
     expectSpanParent('box.runner_select', 'box.persist_available_runner')
+    for (const name of ['box.service_create', 'box.persist_available_runner', 'box.runner_select']) {
+      expect(finishedSpans().find((span) => span.name === name)?.attributes['box.runner_id']).toBe('runner-1')
+    }
+  })
+
+  it('attributes a warm-pool create to the claimed runner without selecting another runner', async () => {
+    const { service, create } = createBoxFixture()
+    const box = { id: 'pool-box', runnerId: 'pool-runner', state: BoxState.STARTED }
+    service.warmPoolService.fetchWarmPoolBox.mockResolvedValue(box)
+    service.boxRepository.update.mockResolvedValue(box)
+
+    await create()
+
+    expectSpanParent('box.warm_pool_claim', 'box.service_create')
+    expect(finishedSpans().some((span) => span.name === 'box.runner_select')).toBe(false)
+    for (const name of ['box.warm_pool_claim', 'box.service_create']) {
+      expect(finishedSpans().find((span) => span.name === name)?.attributes['box.runner_id']).toBe(box.runnerId)
+    }
+  })
+
+  it('does not attribute a failed warm-pool claim to the create span', async () => {
+    const { service, create } = createBoxFixture()
+    service.warmPoolService.fetchWarmPoolBox.mockResolvedValue({ id: 'pool-box', runnerId: 'pool-runner' })
+    service.boxRepository.update.mockRejectedValue(new Error('claim failed'))
+
+    await expect(create()).rejects.toThrow('claim failed')
+
+    expectSpanParent('box.warm_pool_claim', 'box.service_create')
+    expect(
+      finishedSpans().find((span) => span.name === 'box.service_create')?.attributes['box.runner_id'],
+    ).toBeUndefined()
   })
 
   it('keeps waiter, notification and job children attached to their operations', async () => {

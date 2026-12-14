@@ -16,6 +16,8 @@ import {
 } from '@nestjs/common'
 import { InjectRepository } from '@nestjs/typeorm'
 import { Cron, CronExpression } from '@nestjs/schedule'
+import { randomUUID } from 'crypto'
+import { trace } from '@opentelemetry/api'
 import {
   DataSource,
   EntityManager,
@@ -62,6 +64,16 @@ import { copyEntity } from '../../common/utils/entity-copy.util'
 /** Disk usage at or above this percentage is logged as critical pressure. */
 const RUNNER_DISK_CRITICAL_THRESHOLD = 90
 
+/** FNV-1a 32-bit; enough spread to decorrelate API replica starting offsets. */
+function fnv1a32(text: string): number {
+  let hash = 0x811c9dc5
+  for (let i = 0; i < text.length; i++) {
+    hash ^= text.charCodeAt(i)
+    hash = Math.imul(hash, 0x01000193)
+  }
+  return hash >>> 0
+}
+
 export class GetRunnerParams {
   regions?: string[]
   boxClass?: BoxClass
@@ -93,6 +105,10 @@ export class RunnerService {
   // A global epoch bounds memory and prevents any invalidated in-flight read
   // from repopulating a local cache. Unrelated loads may merely lose one fill.
   private runnerLookupGeneration = 0
+  // Alternating ordinary and privileged requests must not advance each other's
+  // counters. Each deployment serves one region; revisit counter scope once
+  // the multi-region routing and deployment strategy is defined.
+  private roundRobinCounters?: { ordinary: number; privileged: number }
 
   constructor(
     @InjectRepository(Runner)
@@ -939,6 +955,10 @@ export class RunnerService {
     return runner
   }
 
+  /**
+   * Ordering by ID keeps score changes from disrupting round-robin selection
+   * while the candidate set for each privilege mode stays the same.
+   */
   @WithInstrumentation('box.runner_select')
   async getRandomAvailableRunner(params: GetRunnerParams): Promise<Runner> {
     const availableRunners = await this.findAvailableRunners(params)
@@ -947,10 +967,23 @@ export class RunnerService {
       throw new BadRequestError(NO_AVAILABLE_RUNNERS)
     }
 
-    // Get random runner from the best available runners
-    const randomIntFromInterval = (min: number, max: number) => Math.floor(Math.random() * (max - min + 1) + min)
+    const candidates = availableRunners.sort((a, b) => (a.id < b.id ? -1 : 1))
+    const runner = candidates[this.nextRoundRobinIndex(candidates.length, params.requiresPrivileged)]
+    trace.getActiveSpan()?.setAttribute('box.runner_id', runner.id)
 
-    return availableRunners[randomIntFromInterval(0, availableRunners.length - 1)]
+    return runner
+  }
+
+  private nextRoundRobinIndex(size: number, requiresPrivileged = false): number {
+    if (!this.roundRobinCounters) {
+      // Offset the first picks even when both modes see the same runners.
+      const seed =
+        (fnv1a32(process.env.CLOUDRUN_INSTANCE_ID ?? randomUUID()) ^ Math.floor(Math.random() * 0x100000000)) >>> 0
+      this.roundRobinCounters = { ordinary: seed, privileged: seed + 1 }
+    }
+
+    const mode = requiresPrivileged ? 'privileged' : 'ordinary'
+    return this.roundRobinCounters[mode]++ % size
   }
 
   async getRunnerApiVersion(runnerId: string): Promise<string> {

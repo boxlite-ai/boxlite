@@ -12,6 +12,7 @@ import {
   StateDatabase,
   StateRecord,
   StateTransaction,
+  TrackedUpdate,
 } from '../state/database'
 import type { ExecutionLease, ListenerState, StateCheck } from '../state/store'
 
@@ -493,6 +494,7 @@ export class RepositoryScanQueue {
           payload: change.payload === undefined ? undefined : (JSON.parse(JSON.stringify(change.payload)) as Json),
         }))
         if (captured.length !== 1) throw new Error('One original scan credential required')
+        const [update] = changes
         return this.database.transaction(this.namespace, async (tx) => {
           const change = captured[0],
             prefix = `credential/scan/${claim.id}/`
@@ -506,14 +508,14 @@ export class RepositoryScanQueue {
           if (!prior && change.payload === undefined) return []
           if (
             prior &&
-            (prior.version !== change.expected ||
-              !object(prior.payload) ||
+            (!object(prior.payload) ||
               !object(prior.payload.scan) ||
               prior.payload.scan.owner !== claim.owner ||
               prior.payload.scan.epoch !== claim.epoch ||
               prior.payload.scan.task !== claim.id)
           )
             throw new StateConflict()
+          if (prior && prior.version !== change.expected) throw new StateConflict(change.key)
           if (change.payload === undefined) {
             await this.remove(tx, prior!)
             return []
@@ -538,6 +540,7 @@ export class RepositoryScanQueue {
               { key: change.key },
             )
           await this.assert(tx, claim)
+          if (update instanceof TrackedUpdate) update.attemptedVersion = next.version
           return [next]
         })
       },
