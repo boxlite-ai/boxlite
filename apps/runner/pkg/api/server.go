@@ -56,6 +56,7 @@ type ApiServerConfig struct {
 }
 
 func NewApiServer(config ApiServerConfig) *ApiServer {
+	streamCtx, stopStreams := context.WithCancel(context.Background())
 	return &ApiServer{
 		logger:               config.Logger.With(slog.String("component", "server")),
 		apiPort:              config.ApiPort,
@@ -66,6 +67,8 @@ func NewApiServer(config ApiServerConfig) *ApiServer {
 		logRequests:          config.LogRequests,
 		directCreateExecutor: config.DirectCreateExecutor,
 		listening:            make(chan struct{}),
+		streamCtx:            streamCtx,
+		stopStreams:          stopStreams,
 	}
 }
 
@@ -81,6 +84,8 @@ type ApiServer struct {
 	logRequests          bool
 	directCreateExecutor controllers.DirectCreateExecutor
 	listening            chan struct{}
+	streamCtx            context.Context
+	stopStreams          context.CancelFunc
 }
 
 // Ready closes when the HTTP listener is bound. The poller waits on it before
@@ -110,6 +115,7 @@ func (a *ApiServer) Start(ctx context.Context) error {
 
 	a.router = gin.New()
 	a.router.Use(common_errors.Recovery())
+	handler := middlewares.WithAgentPathRouting(a.router)
 
 	gin.SetMode(gin.ReleaseMode)
 	if config.GetEnvironment() == "development" {
@@ -117,7 +123,7 @@ func (a *ApiServer) Start(ctx context.Context) error {
 	}
 
 	if a.logRequests {
-		a.router.Use(sloggin.New(a.logger))
+		a.router.Use(controllers.PreserveAgentResponseWriter, sloggin.New(a.logger))
 	}
 	a.router.Use(otelgin.Middleware("boxlite-runner"))
 	a.router.Use(common_errors.NewErrorMiddleware(common.HandlePossibleDockerError))
@@ -176,13 +182,16 @@ func (a *ApiServer) Start(ctx context.Context) error {
 		boxliteApi.DELETE("/:boxId/ssh", controllers.BoxliteSSHDisable)
 		boxliteApi.Handle(http.MethodConnect, "/:boxId/network/tunnel", controllers.BoxliteNetworkTunnel(boxControllerLogger))
 	}
+	agentApi := a.router.Group("/v1/boxes")
+	agentApi.Use(controllers.AgentAuthentication(a.apiToken))
+	controllers.RegisterAgentRoutes(agentApi, a.streamCtx)
 	if a.directCreateExecutor != nil {
 		protected.POST("/internal/jobs/:jobId/direct-create", controllers.DirectCreate(a.directCreateExecutor))
 	}
 
 	a.httpServer = &http.Server{
 		Addr:    address,
-		Handler: a.router,
+		Handler: handler,
 	}
 
 	listener, err := net.Listen("tcp", a.httpServer.Addr)
@@ -207,6 +216,7 @@ func (a *ApiServer) Start(ctx context.Context) error {
 }
 
 func (a *ApiServer) Stop() {
+	a.stopStreams()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := a.httpServer.Shutdown(ctx); err != nil {

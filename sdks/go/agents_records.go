@@ -25,17 +25,17 @@ func (r agentReceiptRecord) value() AgentSteeringReceipt {
 type agentResultRecord struct {
 	TurnID    string          `json:"turn_id"`
 	Status    string          `json:"status"`
-	Outcome   string          `json:"outcome"`
-	Text      string          `json:"text"`
+	Outcome   *AgentOutcome   `json:"outcome"`
+	Text      *string         `json:"text"`
 	Data      json.RawMessage `json:"data"`
 	Artifacts []string        `json:"artifacts"`
 	Usage     json.RawMessage `json:"usage"`
-	Error     string          `json:"error"`
+	Error     *string         `json:"error"`
 }
 
-func (r agentResultRecord) value() *AgentResult {
-	return &AgentResult{
-		TurnID: r.TurnID, Status: agentTurnStatus(r.Status), Outcome: AgentOutcome(r.Outcome), Text: r.Text,
+func (r agentResultRecord) value() *agentResultWithPresence {
+	return &agentResultWithPresence{
+		TurnID: r.TurnID, Status: agentTurnStatus(r.Status), Outcome: r.Outcome, Text: r.Text,
 		Data: agentRaw(r.Data), Artifacts: agentSlice(r.Artifacts), Usage: agentRaw(r.Usage), Error: r.Error,
 	}
 }
@@ -72,7 +72,7 @@ func agentRequests(records []agentRequestRecord) ([]AgentRequest, error) {
 type agentSnapshotRecord struct {
 	ID       string               `json:"id"`
 	Status   string               `json:"status"`
-	Cursor   string               `json:"cursor"`
+	Cursor   *string              `json:"cursor"`
 	Requests []agentRequestRecord `json:"requests"`
 	Steering []agentReceiptRecord `json:"steering"`
 }
@@ -85,10 +85,10 @@ func (r agentSnapshotRecord) receipts() []AgentSteeringReceipt {
 	return receipts
 }
 
-func parseAgentState(data []byte) (*AgentState, error) {
+func parseAgentStateWithPresence(data []byte) (*agentStateWithPresence, error) {
 	var record struct {
 		agentSnapshotRecord
-		ActiveTurnID  string   `json:"active_turn_id"`
+		ActiveTurnID  *string  `json:"active_turn_id"`
 		QueuedTurnIDs []string `json:"queued_turn_ids"`
 	}
 	if err := decodeAgentRecord(data, &record); err != nil {
@@ -104,13 +104,13 @@ func parseAgentState(data []byte) (*AgentState, error) {
 	default:
 		status = AgentUnknown
 	}
-	return &AgentState{
+	return &agentStateWithPresence{
 		ID: record.ID, Status: status, Cursor: record.Cursor, ActiveTurnID: record.ActiveTurnID,
 		QueuedTurnIDs: agentSlice(record.QueuedTurnIDs), Requests: requests, Steering: record.receipts(),
 	}, nil
 }
 
-func parseAgentTurnState(data []byte) (*AgentTurnState, error) {
+func parseAgentTurnStateWithPresence(data []byte) (*agentTurnStateWithPresence, error) {
 	var record struct {
 		agentSnapshotRecord
 		AgentID string             `json:"agent_id"`
@@ -123,7 +123,7 @@ func parseAgentTurnState(data []byte) (*AgentTurnState, error) {
 	if err != nil {
 		return nil, err
 	}
-	state := &AgentTurnState{
+	state := &agentTurnStateWithPresence{
 		ID: record.ID, AgentID: record.AgentID, Status: agentTurnStatus(record.Status), Cursor: record.Cursor,
 		Requests: requests, Steering: record.receipts(),
 	}
@@ -138,7 +138,52 @@ func parseAgentResult(data []byte) (*AgentResult, error) {
 	if err := decodeAgentRecord(data, &record); err != nil {
 		return nil, err
 	}
-	return record.value(), nil
+	return record.value().legacy(), nil
+}
+
+func nonemptyAgentString(s string) *string {
+	if s == "" {
+		return nil
+	}
+	return &s
+}
+
+func agentStringValue[T ~string](s *T) T {
+	if s == nil {
+		return ""
+	}
+	return *s
+}
+
+func (r *agentResultWithPresence) legacy() *AgentResult {
+	if r == nil {
+		return nil
+	}
+	return &AgentResult{
+		TurnID: r.TurnID, Status: r.Status, Outcome: agentStringValue(r.Outcome),
+		Text: agentStringValue(r.Text), Error: agentStringValue(r.Error),
+		Data: r.Data, Artifacts: r.Artifacts, Usage: r.Usage,
+	}
+}
+
+func (s *agentStateWithPresence) legacy() *AgentState {
+	if s == nil {
+		return nil
+	}
+	return &AgentState{
+		ID: s.ID, Status: s.Status, Cursor: agentStringValue(s.Cursor), ActiveTurnID: agentStringValue(s.ActiveTurnID),
+		QueuedTurnIDs: s.QueuedTurnIDs, Requests: s.Requests, Steering: s.Steering,
+	}
+}
+
+func (s *agentTurnStateWithPresence) legacy() *AgentTurnState {
+	if s == nil {
+		return nil
+	}
+	return &AgentTurnState{
+		ID: s.ID, AgentID: s.AgentID, Status: s.Status, Cursor: agentStringValue(s.Cursor),
+		Result: s.Result.legacy(), Requests: s.Requests, Steering: s.Steering,
+	}
 }
 
 func parseAgentReceipt(data []byte) (*AgentSteeringReceipt, error) {
@@ -175,35 +220,32 @@ func eventDecodeError(reason string) error {
 	return &AgentEventDecodeError{cause: Error{Code: ErrInternal, Message: "agent event: " + reason}}
 }
 
-func parseAgentEvent(data []byte) (*AgentEvent, error) {
+func parseAgentEventWithPresence(data []byte) (*agentEventWithPresence, error) {
 	var fields map[string]json.RawMessage
 	if !utf8.Valid(data) || json.Unmarshal(data, &fields) != nil || fields == nil {
 		return nil, eventDecodeError("expected a valid UTF-8 JSON object")
 	}
-	event := &AgentEvent{}
-	for _, field := range []struct {
+	event := &agentEventWithPresence{}
+	for _, f := range []struct {
 		name     string
-		dest     *string
+		dest     any
 		nullable bool
 	}{
-		{"cursor", &event.Cursor, true},
-		{"agent_id", &event.AgentID, false},
-		{"turn_id", &event.TurnID, true},
-		{"kind", &event.Kind, false},
+		{"cursor", &event.Cursor, true}, {"agent_id", &event.AgentID, false}, {"turn_id", &event.TurnID, true}, {"kind", &event.Kind, false},
 	} {
-		raw, ok := fields[field.name]
+		raw, ok := fields[f.name]
 		if !ok {
-			return nil, eventDecodeError("missing required field " + field.name)
+			return nil, eventDecodeError("missing required field " + f.name)
 		}
-		if field.nullable && bytes.Equal(raw, []byte("null")) {
+		if f.nullable && bytes.Equal(raw, []byte("null")) {
 			continue
 		}
-		if raw[0] != '"' || json.Unmarshal(raw, field.dest) != nil {
+		if raw[0] != '"' || json.Unmarshal(raw, f.dest) != nil {
 			reason := " must be a string"
-			if field.nullable {
+			if f.nullable {
 				reason += " or null"
 			}
-			return nil, eventDecodeError(field.name + reason)
+			return nil, eventDecodeError(f.name + reason)
 		}
 	}
 	event.Data = fields["data"]
@@ -211,6 +253,16 @@ func parseAgentEvent(data []byte) (*AgentEvent, error) {
 		return nil, eventDecodeError("missing required field data")
 	}
 	return event, nil
+}
+
+func (e *agentEventWithPresence) legacy() *AgentEvent {
+	if e == nil {
+		return nil
+	}
+	return &AgentEvent{
+		Cursor: agentStringValue(e.Cursor), TurnID: agentStringValue(e.TurnID),
+		AgentID: e.AgentID, Kind: e.Kind, Data: e.Data,
+	}
 }
 
 func agentTurnStatus(value string) AgentTurnStatus {

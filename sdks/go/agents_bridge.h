@@ -2,6 +2,10 @@
 #define BOXLITE_GO_AGENTS_BRIDGE_H
 #include "boxlite.h"
 
+/* Native identity access for the Go bindings. */
+enum BoxliteErrorCode boxlite_internal_agent_id(struct CAgent *, char **, CBoxliteError *);
+enum BoxliteErrorCode boxlite_agent_implementation(struct CAgent *, char **, CBoxliteError *);
+
 /* Keep cgo tokens as integers in Go; only C converts them to opaque user_data. */
 enum BoxliteErrorCode go_agent_create(struct CAgents *, const char *, const struct CAgentCreateOptions *, uintptr_t, CBoxliteError *);
 enum BoxliteErrorCode go_agent_get(struct CAgents *, const char *, uintptr_t, CBoxliteError *);

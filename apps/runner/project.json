@@ -71,7 +71,8 @@
       }
     },
     "lint": {
-      "executor": "@nx-go/nx-go:lint"
+      "executor": "@nx-go/nx-go:lint",
+      "options": { "args": ["-tags=boxlite_dev,boxlite_runner"] }
     },
     "openapi": {
       "executor": "nx:run-commands",

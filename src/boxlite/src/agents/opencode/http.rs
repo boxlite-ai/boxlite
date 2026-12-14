@@ -63,6 +63,14 @@ impl Client {
         self.json(Method::GET, path, None).await
     }
 
+    pub(super) async fn delete(&self, path: &str) -> BoxliteResult<()> {
+        self.json(Method::DELETE, path, None).await.map(|_| ())
+    }
+
+    pub(super) async fn post(&self, path: &str, body: &Value) -> BoxliteResult<Value> {
+        self.json(Method::POST, path, Some(body)).await
+    }
+
     /// POST a body that carries a client-chosen ID OpenCode deduplicates, so a
     /// request whose response was lost can be repeated once without a second
     /// admission. Only transport failures are retried.

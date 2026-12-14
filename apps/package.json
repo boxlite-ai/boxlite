@@ -173,6 +173,7 @@
     "gtx-cli": "^2.6.24",
     "hono": "^4.10.0",
     "http-proxy-middleware": "^4.2.2",
+    "iconv-lite": "^0.7.0",
     "ignore": "^7.0.0",
     "ioredis": "^5.5.0",
     "isomorphic-ws": "^5.0.0",
