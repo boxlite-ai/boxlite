@@ -459,18 +459,6 @@ describe('BoxTable empty state', () => {
     )
   }
 
-  it('offers the quickstart from the empty state when there is a guide to open', () => {
-    const onOpenQuickstart = vi.fn()
-    renderEmpty({ onOpenQuickstart })
-
-    // Desktop table and mobile card list each render the empty state.
-    const buttons = quickstartButtons()
-    expect(buttons.length).toBeGreaterThan(0)
-
-    buttons.forEach((button) => act(() => button.click()))
-    expect(onOpenQuickstart).toHaveBeenCalledTimes(buttons.length)
-  })
-
   it('offers filter recovery in the compact empty list', () => {
     const onFiltersChange = vi.fn()
     renderEmpty({ filters: { idOrName: 'missing' }, onFiltersChange })
@@ -492,10 +480,10 @@ describe('BoxTable empty state', () => {
     expect(onFiltersChange).toHaveBeenCalledWith({ idOrName: undefined })
   })
 
-  it('still explains itself when no guide is available to open', () => {
+  it('shows no empty-state copy without a filter, because empty organizations get Quickstart', () => {
     renderEmpty()
 
     expect(quickstartButtons()).toHaveLength(0)
-    expect(document.body.textContent).toContain('Your agent creates them through the SDK')
+    expect(document.body.textContent).not.toContain('No Boxes yet')
   })
 })

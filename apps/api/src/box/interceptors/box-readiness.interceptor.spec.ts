@@ -139,6 +139,38 @@ describe('Cloud readiness metrics at actual REST routes', () => {
     },
   )
 
+  it('carries the requested box dimensions on both create observations', async () => {
+    await post('/api/v1/boxes', { cpus: 4, memory_mib: 2048, disk_size_gb: 20 })
+    expect(observed.map((event) => event['event.outcome'])).toEqual(['requested', 'success'])
+    const expected = { 'box.cpus': '4', 'box.memory_mib': '2048', 'box.disk_size_gb': '20' }
+    for (const event of observed) {
+      expect(event).toMatchObject(expected)
+    }
+  })
+
+  it('keeps refused creates honest about requested dimensions while dropping non-numeric values', async () => {
+    const response = await post('/api/v1/boxes', { cpus: 'four', memory_mib: 2048, unexpected: 'private-value' })
+    expect(response.status).toBe(400)
+    expect(observed.map((event) => event['event.outcome'])).toEqual(['requested', 'exception'])
+    expect(observed[1]).toMatchObject({ 'operation.result': 'user_error' })
+    for (const event of observed) {
+      expect(event).toMatchObject({ 'box.memory_mib': '2048' })
+      expect(event).not.toHaveProperty(['box.cpus'])
+    }
+    expect(JSON.stringify(observed)).not.toContain('private-value')
+  })
+
+  it('carries no requested dimensions on start observations even when the body names them', async () => {
+    const response = await post('/api/v1/boxes/box-1/start', { cpus: 4, memory_mib: 2048 })
+    expect(response.status).toBe(201)
+    expect(observed.map((event) => event['event.outcome'])).toEqual(['requested', 'success'])
+    for (const event of observed) {
+      expect(event).not.toHaveProperty(['box.cpus'])
+      expect(event).not.toHaveProperty(['box.memory_mib'])
+      expect(event).not.toHaveProperty(['box.disk_size_gb'])
+    }
+  })
+
   it('includes a checkpoint readiness failure in service failures while returning the admitted Box ID', async () => {
     waiter.waitForStarted.mockRejectedValue(new BoxReadinessError('restore failed'))
     const response = await post('/api/v1/boxes', { checkpoint_id: 'checkpoint-1' })
@@ -263,7 +295,7 @@ describe('Cloud readiness metrics at actual REST routes', () => {
     expect((await post('/api/v1/boxes', { unexpected: 'private-value' })).status).toBe(400)
     expect(boxService.create).not.toHaveBeenCalled()
     expect(observed[1]['operation.result']).toBe('user_error')
-    expect(observed[1]).not.toHaveProperty('box.id')
+    expect(observed[1]).not.toHaveProperty(['box.id'])
     expect(JSON.stringify(observed)).not.toContain('private-value')
   })
 

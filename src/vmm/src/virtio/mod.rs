@@ -266,7 +266,7 @@ impl fmt::Display for DeviceError {
 impl std::error::Error for DeviceError {}
 
 /// A snapshot encoding failure.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SnapshotError {
     /// The device does not support snapshots.
     Unsupported,
@@ -278,6 +278,9 @@ pub(crate) enum SnapshotError {
     Memory,
     /// A device-level error occurred.
     Device(DeviceError),
+    /// The device cannot be saved in its current state. The text says what blocks it.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    Refused(String),
 }
 
 impl fmt::Display for SnapshotError {
@@ -290,6 +293,8 @@ impl fmt::Display for SnapshotError {
             Self::InvalidState(what) => write!(f, "invalid snapshot state: {what}"),
             Self::Memory => f.write_str("guest memory snapshot error"),
             Self::Device(err) => err.fmt(f),
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            Self::Refused(reason) => write!(f, "the device cannot be saved: {reason}"),
         }
     }
 }
@@ -393,6 +398,21 @@ pub(crate) trait VirtioDevice: Send {
     /// Returns a stable state; only valid after [`Self::quiesce`].
     fn save_state(&self) -> Result<DeviceSnapshot, SnapshotError> {
         Err(SnapshotError::Unsupported)
+    }
+
+    /// The largest device payload the transport restores on top of its own
+    /// allowance. A device that accepts large states returns its bound; the
+    /// transport adds the bytes its envelope needs.
+    fn max_snapshot_payload_bytes(&self) -> usize {
+        0
+    }
+
+    /// Whether a snapshot of this device is valid only once the driver has
+    /// activated it. The transport refuses to save or restore such a device
+    /// while it is inactive, because the device keeps resources a cold
+    /// restore must reattach.
+    fn snapshot_requires_activation(&self) -> bool {
+        false
     }
 
     /// Restores a device built for this state.

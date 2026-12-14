@@ -47,7 +47,6 @@ function makeController(speculativeAdmission?: any) {
     commerceBoxLimitService as never,
     {} as never,
     {} as never,
-    { get: () => false } as never,
     speculativeAdmission,
   )
   return { controller, boxService, boxStateWaiter, commerceBoxLimitService }
@@ -395,12 +394,10 @@ describe('BoxliteBoxController creation limit', () => {
       errorReason: 'image pull failed',
     })
 
-    const failure = await controller
-      .createBox(authContext as never, {} as never, Context.user())
-      .then(
-        () => undefined,
-        (error) => error,
-      )
+    const failure = await controller.createBox(authContext as never, {} as never, Context.user()).then(
+      () => undefined,
+      (error) => error,
+    )
     expect(failure).toBeInstanceOf(BoxReadinessError)
     expect((failure as { getResponse(): Record<string, unknown> }).getResponse()).toMatchObject({
       code: 'BOX_STATE_TRANSITION_FAILED',

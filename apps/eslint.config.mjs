@@ -2,8 +2,30 @@ import nx from '@nx/eslint-plugin'
 import react from 'eslint-plugin-react'
 import reactHooks from 'eslint-plugin-react-hooks'
 
+/**
+ * Lint has one severity. Presets such as Nx's `flat/react` set many rules to
+ * "warn", and a warning never fails CI, so this raises every "warn" to "error"
+ * and keeps the rule's options. Violations that predate a rule live in
+ * eslint-suppressions.json; see CONTRIBUTING.md, "Apps checks and hooks".
+ *
+ * @param {import('eslint').Linter.Config[]} configs
+ * @returns {import('eslint').Linter.Config[]}
+ */
+export function warningsAsErrors(configs) {
+  return configs.map((config) => {
+    if (!config.rules) return config
+    const rules = Object.entries(config.rules).map(([name, entry]) => [name, raiseWarning(entry)])
+    return { ...config, rules: Object.fromEntries(rules) }
+  })
+}
+
+function raiseWarning(entry) {
+  if (Array.isArray(entry)) return [raiseWarning(entry[0]), ...entry.slice(1)]
+  return entry === 'warn' || entry === 1 ? 'error' : entry
+}
+
 /** @type {import('eslint').Linter.Config[]} */
-export default [
+export default warningsAsErrors([
   ...nx.configs['flat/base'],
   ...nx.configs['flat/typescript'],
   ...nx.configs['flat/javascript'],
@@ -35,10 +57,11 @@ export default [
           enforceBuildableLibDependency: true,
           allow: [
             '^.*/eslint(\\.base)?\\.config\\.[cm]?js$',
-            // Plain shared modules with no package of their own: the API and mdeploy parse
-            // FILESTORE_INSTANCES with one parser, and mbuild's workflow tests read the same
+            // Plain shared modules with no package of their own: `shared/` holds contracts the
+            // API, dashboard and mdeploy all read (FILESTORE_INSTANCES, analytics consent,
+            // onboarding, signup attribution), and mbuild's workflow tests read the same
             // .github sources as mdeploy's. A package would add a link and build step to each.
-            '^\\.\\./\\.\\./\\.\\./shared/filestore-instances(\\.ts)?$',
+            '^(\\.\\./)+shared/[a-z-]+(\\.ts)?$',
             '^\\.\\./\\.\\./mdeploy/test/workflow-source\\.js$',
           ],
           // Bootstrap and deployment load these helpers eagerly; mdeploy CLI entry points stay lazy.
@@ -84,4 +107,7 @@ export default [
       quotes: 'off',
     },
   },
-]
+  {
+    linterOptions: { reportUnusedDisableDirectives: 'error' },
+  },
+])

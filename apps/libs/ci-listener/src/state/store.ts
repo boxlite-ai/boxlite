@@ -1,6 +1,15 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
 import { randomUUID } from 'node:crypto'
-import { Json, LeaseLost, StateConflict, StateCorrupt, StateDatabase, StateRecord, StateTransaction } from './database'
+import {
+  Json,
+  LeaseLost,
+  StateConflict,
+  StateCorrupt,
+  StateDatabase,
+  StateRecord,
+  StateTransaction,
+  TrackedUpdate,
+} from './database'
 import { RepositoryScanQueue } from '../compensation/queue'
 
 export interface ExecutionLease {
@@ -252,6 +261,7 @@ export class ListenerState {
   ): Promise<StateRecord[]> {
     lease = { ...lease }
     const prepared: PreparedChange[] = this.prepare(changes)
+    const tracked = changes.length === 1 && changes[0] instanceof TrackedUpdate ? changes[0] : undefined
     if (refreshScopeActivity !== undefined) {
       if (
         !/^scope-state\/[0-9a-f]{64}$/.test(refreshScopeActivity) ||
@@ -286,6 +296,7 @@ export class ListenerState {
       await this.assertLease(tx, lease)
       const deadlines = fences.flatMap((check) => (check.expiresAt === undefined ? [] : [check.expiresAt]))
       if (deadlines.length && Math.min(...deadlines) <= (await tx.now())) throw new StateConflict()
+      if (tracked) tracked.attemptedVersion = result.find((row) => row.key === tracked.key)?.version
       return result
     })
   }
@@ -434,17 +445,25 @@ export class ListenerState {
     operation: 'check' | 'renew' = 'check',
   ): Promise<StateRecord> {
     if (lease.namespace !== this.namespace) throw new LeaseLost()
-    this.anchor(await tx.get('@anchor'))
-    // Identity changes wait for both workers and renewals. Only renewals serialize on the deadline.
-    const current = this.owner(await (tx.getShared ? tx.getShared('@owner') : tx.get('@owner', true))),
-      expiry = await tx.get('@lease', operation === 'renew'),
+    // Only renewal locks the deadline for update. Ordinary checks may batch the protected reads.
+    const { anchor, owner, expiry, now } =
+      operation === 'check' && tx.readLease
+        ? await tx.readLease()
+        : {
+            anchor: await tx.get('@anchor'),
+            owner: await (tx.getShared ? tx.getShared('@owner') : tx.get('@owner', true)),
+            expiry: await tx.get('@lease', operation === 'renew'),
+            now: undefined,
+          }
+    this.anchor(anchor)
+    const current = this.owner(owner),
       until = this.until(expiry)
     if (
       current.deployment !== this.deployment ||
       lease.deployment !== this.deployment ||
       current.owner !== lease.owner ||
       current.epoch !== lease.epoch ||
-      until <= (await tx.now())
+      until <= (now ?? (await tx.now()))
     )
       throw new LeaseLost()
     return expiry!

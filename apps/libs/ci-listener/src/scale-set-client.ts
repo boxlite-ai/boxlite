@@ -67,6 +67,7 @@ interface Call {
   headers?: Record<string, string>
   poll?: boolean
   acquisition?: boolean
+  opening?: boolean
   signal?: AbortSignal
 }
 function pollMessage(raw: unknown): SetMessage {
@@ -117,6 +118,7 @@ function pollMessage(raw: unknown): SetMessage {
     throw new PollMessageError('statistics', object(raw.statistics) ? raw.statistics.totalAssignedJobs : raw.statistics)
   return {
     id: raw.messageId,
+    hasEvents: events.length > 0,
     assigned: raw.statistics == null ? undefined : assigned(raw.statistics),
     available,
     worked,
@@ -152,9 +154,14 @@ async function request(url: URL, authorization: string, call: Call = {}): Promis
       if (call.poll && status !== 202)
         throw new ScaleSetPollError('http', response, undefined, await githubErrorMessage(response))
       const retryAt = !response.ok ? await githubErrorRetryAt(response) : undefined
+      const after = call.opening && status === 409 ? response.headers.get('retry-after') : null
       await response.body?.cancel()
       if (status === 204 && method === 'DELETE') return undefined
       if (status === 202 && call.poll) return null
+      if (after) {
+        const deadline = /^\d{1,10}$/.test(after) ? Date.now() + Number(after) * 1000 : Date.parse(after)
+        if (deadline > Date.now()) throw new GitHubRequestError(status, false, deadline)
+      }
       throw new GitHubRequestError(status, method !== 'GET' && status >= 500, retryAt, retryAt !== undefined)
     }
     if (method === 'DELETE') {
@@ -217,8 +224,45 @@ export interface SetIdentity {
   name: string
   group: number
 }
+const drainCounters = [
+  'totalAvailableJobs',
+  'totalAcquiredJobs',
+  'totalAssignedJobs',
+  'totalRunningJobs',
+  'totalRegisteredRunners',
+  'totalBusyRunners',
+  'totalIdleRunners',
+]
+
+function setIdentity(
+  found: unknown,
+  name: string,
+  group: number,
+  labels: readonly string[],
+  original?: number,
+): SetIdentity {
+  if (
+    !object(found) ||
+    !positive(found.id) ||
+    (original !== undefined && found.id !== original) ||
+    found.name !== name ||
+    found.runnerGroupId !== group ||
+    !Array.isArray(found.labels) ||
+    found.labels.length !== labels.length ||
+    !labels.every(
+      (label) =>
+        Array.isArray(found.labels) &&
+        found.labels.some(
+          (item) => object(item) && typeof item.name === 'string' && item.name.toLowerCase() === label.toLowerCase(),
+        ),
+    )
+  )
+    return invalid()
+  return { id: found.id, name, group }
+}
 export interface SetMessage {
   id: number
+  hasEvents: boolean
   assigned?: number
   worked: RunnerIdentity[]
   settledRequests: RequestId[]
@@ -240,11 +284,15 @@ export class ActionsScaleSets {
     )
       throw new Error('Invalid GitHub scale set scope')
   }
-  private async connect(signal?: AbortSignal): Promise<Admin> {
+  /** Use the current authority check's credential only if this session needs a new connection. */
+  async prepare(signal: AbortSignal | undefined, register: () => Promise<string>): Promise<void> {
+    await this.connection(signal, register)
+  }
+  private async connect(signal: AbortSignal | undefined, register: () => Promise<string>): Promise<Admin> {
     let attempt = this.registrationAttempt
     if (attempt?.retry?.retryAt && attempt.retry.retryAt > Date.now()) throw attempt.retry
     if (!attempt || attempt.expires <= Date.now()) {
-      attempt = { token: secret(await this.registration(signal)), expires: Date.now() + 5 * 60_000, attempts: 0 }
+      attempt = { token: secret(await register()), expires: Date.now() + 5 * 60_000, attempts: 0 }
       this.registrationAttempt = attempt
     }
     let response: unknown
@@ -279,15 +327,17 @@ export class ActionsScaleSets {
     if (url.search) return invalid()
     return (this.admin = { url, token: admin, expires: claims.exp * 1000 })
   }
-  private async connection(signal?: AbortSignal) {
+  private async connection(signal?: AbortSignal, register = () => this.registration(signal)) {
     if (this.admin && this.admin.expires > Date.now() + 60_000) return this.admin
-    return (this.refreshing ??= this.connect(signal).finally(() => {
+    return (this.refreshing ??= this.connect(signal, register).finally(() => {
       this.refreshing = undefined
     }))
   }
   async service(path: string, call: Call, query?: URLSearchParams, sessionToken?: string): Promise<unknown> {
     if (!/^_apis\/[a-zA-Z0-9/-]+$/.test(path)) throw new Error('Invalid Actions service path')
-    const admin = await this.connection(call.signal)
+    return this.send(await this.connection(call.signal), path, call, query, sessionToken)
+  }
+  private async send(admin: Admin, path: string, call: Call, query?: URLSearchParams, sessionToken?: string) {
     const url = new URL(admin.url)
     url.pathname = url.pathname.replace(/\/$/, '') + '/' + path
     url.search = query?.toString() ?? ''
@@ -310,16 +360,8 @@ export class ActionsScaleSets {
     if (!/^[a-z0-9-]{1,128}$/.test(name) || !positive(group) || !labels.length) return invalid()
     const query = new URLSearchParams({ name, runnerGroupId: String(group) })
     let found: unknown
-    if (original !== undefined) {
-      if (!positive(original)) return invalid()
-      try {
-        found = await this.service(sets + '/' + original, { signal })
-      } catch (error) {
-        if (error instanceof GitHubRequestError && error.status === 404)
-          throw new ScaleSetRemoved('Managed scale set was removed')
-        throw error
-      }
-    } else found = one(await this.service(sets, { signal }, query))
+    if (original !== undefined) found = await this.original(original, signal)
+    else found = one(await this.service(sets, { signal }, query))
     if (found === undefined) {
       found = await this.service(sets, {
         method: 'POST',
@@ -332,24 +374,41 @@ export class ActionsScaleSets {
         }),
       })
     }
-    if (
-      !object(found) ||
-      !positive(found.id) ||
-      (original !== undefined && found.id !== original) ||
-      found.name !== name ||
-      found.runnerGroupId !== group ||
-      !Array.isArray(found.labels) ||
-      found.labels.length !== labels.length ||
-      !labels.every(
-        (label) =>
-          Array.isArray(found.labels) &&
-          found.labels.some(
-            (item) => object(item) && typeof item.name === 'string' && item.name.toLowerCase() === label.toLowerCase(),
-          ),
-      )
-    )
-      return invalid()
-    return { id: found.id, name, group }
+    return setIdentity(found, name, group, labels, original)
+  }
+  private async original(id: number, signal?: AbortSignal) {
+    if (!positive(id)) return invalid()
+    const admin = await this.connection(signal)
+    try {
+      const found = await this.send(admin, sets + '/' + id, { signal })
+      if (found === null) throw new ScaleSetRemoved('Managed scale set was removed')
+      if (!object(found)) return invalid()
+      return found
+    } catch (error) {
+      if (error instanceof GitHubRequestError && error.status === 404)
+        throw new ScaleSetRemoved('Managed scale set was removed')
+      throw error
+    }
+  }
+  async inspectRetirement(set: SetIdentity, labels: readonly string[], signal: AbortSignal) {
+    const found = await this.original(set.id, signal)
+    setIdentity(found, set.name, set.group, labels, set.id)
+    const stats = found.statistics
+    return {
+      drained: object(stats) && drainCounters.every((key) => stats[key] === 0),
+      incomplete: !object(stats) || drainCounters.some((key) => !natural(stats[key])),
+      available: object(stats) && natural(stats.totalAvailableJobs) ? stats.totalAvailableJobs : undefined,
+      assigned: object(stats) && natural(stats.totalAssignedJobs) ? stats.totalAssignedJobs : undefined,
+    }
+  }
+  async deleteSetIfIdle(id: number, signal: AbortSignal, checkLease: () => Promise<void>, isIdle: () => boolean) {
+    if (!positive(id)) return invalid()
+    const admin = await this.connection(signal)
+    // A successor can take over during the exchange. Check local demand after the last await.
+    await checkLease()
+    if (!isIdle()) return false
+    await this.send(admin, sets + '/' + id, { method: 'DELETE', signal })
+    return true
   }
   async currentStatistics(id: number, signal: AbortSignal) {
     const raw = await this.service(sets + '/' + id, { signal })
@@ -360,6 +419,7 @@ export class ActionsScaleSets {
     if (!positive(id) || !owner || owner.length > 128) return invalid()
     const initial = await this.service(sets + '/' + id + '/sessions', {
       method: 'POST',
+      opening: true,
       body: JSON.stringify({ ownerName: owner }),
       signal,
     })
@@ -491,6 +551,21 @@ export class ScaleSetSession {
     }, signal)
   }
   async close(signal?: AbortSignal) {
-    await this.client.service(this.path(), { method: 'DELETE', signal })
+    // A lost reply must never redirect the retry to a successor's session.
+    const path = this.path()
+    const timeout = AbortSignal.timeout(15_000)
+    const close = { method: 'DELETE' as const, signal: signal ? AbortSignal.any([signal, timeout]) : timeout }
+    try {
+      await this.client.service(path, close)
+    } catch (error) {
+      if (
+        close.signal.aborted ||
+        !(error instanceof GitHubRequestError) ||
+        error.status !== undefined ||
+        !error.uncertain
+      )
+        throw error
+      await this.client.service(path, close)
+    }
   }
 }
