@@ -2,7 +2,6 @@
 
 use std::{
     path::PathBuf,
-    process::Child,
     sync::Mutex,
     time::{Duration, Instant},
 };
@@ -18,7 +17,7 @@ use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 use super::watchdog;
 use super::{
     VmmController, VmmHandler as VmmHandlerTrait, VmmMetrics,
-    spawn::{ShimSpawner, SpawnedShim},
+    spawn::{ShimSpawner, SpawnedChild, SpawnedShim},
 };
 
 // ============================================================================
@@ -34,9 +33,9 @@ pub struct ShimHandler {
     #[allow(dead_code)]
     box_id: BoxID,
     /// Child process handle for proper lifecycle management.
-    /// When we spawn the process, we keep the Child to properly wait() on stop.
+    /// When we spawn the process, we keep the handle to properly wait() on stop.
     /// When we attach to an existing process, this is None.
-    process: Option<Child>,
+    process: Option<SpawnedChild>,
     // A failed state write can retry stop on this handler after its PID was released.
     stopped: bool,
     /// Watchdog keepalive. Dropping closes the pipe write end, delivering
@@ -149,7 +148,7 @@ impl ShimHandler {
         }
     }
 
-    fn stop_spawned_child(child: &mut Child, timeout: Duration) -> std::io::Result<()> {
+    fn stop_spawned_child(child: &mut SpawnedChild, timeout: Duration) -> std::io::Result<()> {
         if child.try_wait()?.is_some() {
             return Ok(());
         }

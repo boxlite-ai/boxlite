@@ -186,7 +186,11 @@ export class BoxliteBoxController {
       boxId = box.id
       if (request) request[AUDIT_TARGET_ID] = box.id
       if (box.state !== BoxState.STARTED) {
-        box = await this.boxStateWaiter.waitForStarted(box.id, organization.id, 30, request?.[ON_BOX_STARTED])
+        box = await this.boxStateWaiter.waitForStarted(box.id, organization.id, 30, request?.[ON_BOX_STARTED], {
+          id: box.id,
+          state: box.state,
+          errorReason: box.errorReason,
+        })
       }
       return boxToBoxResponse(box)
     } catch (error) {
@@ -255,7 +259,13 @@ export class BoxliteBoxController {
     if (request) request[AUDIT_TARGET_ID] = box.id
     try {
       return boxToBoxResponse(
-        await this.boxStateWaiter.waitForStarted(box.id, authContext.organizationId, 30, request?.[ON_BOX_STARTED]),
+        await this.boxStateWaiter.waitForStarted(
+          box.id,
+          authContext.organizationId,
+          30,
+          request?.[ON_BOX_STARTED],
+          box.state === BoxState.STARTED ? undefined : { id: box.id, state: box.state, errorReason: box.errorReason },
+        ),
       )
     } catch (error) {
       // Admission already created this identity. Clients must query it after

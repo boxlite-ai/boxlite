@@ -62,4 +62,13 @@ describe('TtlLruCache', () => {
   ])('refuses a non-positive %s', (_label, capacity, ttl) => {
     expect(() => new TtlLruCache<string, number>(capacity, ttl)).toThrow(/must be positive/)
   })
+
+  it('deletes a single key and stops serving it', () => {
+    const cache = new TtlLruCache<string, number>(2, 60_000)
+    cache.set('a', 1)
+    cache.delete('a')
+
+    expect(cache.get('a')).toBeUndefined()
+    expect(cache.get('b')).toBeUndefined()
+  })
 })

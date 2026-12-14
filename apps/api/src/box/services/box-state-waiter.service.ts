@@ -9,6 +9,7 @@ import { BadRequestException, Injectable, Logger, OnModuleDestroy, RequestTimeou
 import Redis from 'ioredis'
 import { BOX_EVENT_CHANNEL } from '../../common/constants/constants'
 import { BoxDto } from '../dto/box.dto'
+import { Box } from '../entities/box.entity'
 import { BoxPreparingImageTimeoutError } from '../errors/box-preparing-image-timeout.error'
 import { BoxReadinessError } from '../errors/box-readiness.error'
 import { BoxState } from '../enums/box-state.enum'
@@ -16,6 +17,8 @@ import { BoxStateUpdatedEvent } from '../events/box-state-updated.event'
 import { BoxService } from './box.service'
 import { WithInstrumentation } from '../../common/decorators/otel.decorator'
 import { context } from '@opentelemetry/api'
+
+type InitialWaitBox = Pick<BoxDto, 'id' | 'state' | 'errorReason'>
 
 @Injectable()
 export class BoxStateWaiterService implements OnModuleDestroy {
@@ -61,8 +64,9 @@ export class BoxStateWaiterService implements OnModuleDestroy {
     organizationId: string,
     timeoutSeconds: number,
     onStarted?: () => void,
+    initialBox?: InitialWaitBox,
   ): Promise<BoxDto> {
-    return this.waitForState(boxId, organizationId, BoxState.STARTED, timeoutSeconds, onStarted)
+    return this.waitForState(boxId, organizationId, BoxState.STARTED, timeoutSeconds, onStarted, initialBox)
   }
 
   waitForStopped(boxId: string, organizationId: string, timeoutSeconds: number): Promise<BoxDto> {
@@ -76,11 +80,15 @@ export class BoxStateWaiterService implements OnModuleDestroy {
     targetState: BoxState,
     timeoutSeconds: number,
     onReached?: () => void,
+    initialBox?: InitialWaitBox,
   ): Promise<BoxDto> {
-    const current = await this.boxService.findOneByIdOrName(boxId, organizationId)
+    const current = initialBox ?? (await this.boxService.findOneByIdOrName(boxId, organizationId))
     if (current.state === targetState) {
       onReached?.()
-      return this.toBoxDto(current)
+      // A snapshot skips the pre-subscription read; one that already sits at the
+      // target re-reads for the complete representation.
+      const box: Box = initialBox ? await this.boxService.findOneByIdOrName(boxId, organizationId) : (current as Box)
+      return this.toBoxDto(box)
     }
     await this.ensureSubscribed()
     this.assertNotFailed(current.id, current.state, current.errorReason)

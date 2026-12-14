@@ -21,6 +21,8 @@ use std::process::Command;
 pub struct CompositeSandbox {
     sandboxes: Vec<Box<dyn Sandbox>>,
     name: &'static str,
+    #[cfg(target_os = "linux")]
+    bwrap_only: bool,
 }
 
 impl std::fmt::Debug for CompositeSandbox {
@@ -45,7 +47,12 @@ impl CompositeSandbox {
             .join("+");
         // Leak the name string — one-time allocation, lives for process lifetime.
         let name: &'static str = Box::leak(name.into_boxed_str());
-        Self { sandboxes, name }
+        Self {
+            sandboxes,
+            name,
+            #[cfg(target_os = "linux")]
+            bwrap_only: false,
+        }
     }
 }
 
@@ -94,7 +101,20 @@ impl CompositeSandbox {
     /// `LandlockSandbox` and the ruleset builder are kept for a future
     /// post-mount path (the LD_PRELOAD approach in #842).
     pub fn platform_new() -> Self {
-        Self::new(vec![Box::new(super::BwrapSandbox::new())])
+        let mut composite = Self::new(vec![Box::new(super::BwrapSandbox::new())]);
+        composite.bwrap_only = true;
+        composite
+    }
+
+    pub(crate) fn is_bwrap_only(&self) -> bool {
+        self.bwrap_only
+    }
+
+    pub(crate) fn wrap_bwrap_command(&self, ctx: &SandboxContext, cmd: &mut Command) {
+        if !self.bwrap_only || !self.is_available() {
+            return;
+        }
+        super::BwrapSandbox::new().wrap_command(ctx, cmd);
     }
 }
 
