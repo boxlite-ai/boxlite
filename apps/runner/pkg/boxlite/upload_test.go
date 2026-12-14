@@ -14,11 +14,13 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	sdk "github.com/boxlite-ai/boxlite/sdks/go"
+	"github.com/boxlite-ai/runner/pkg/api/dto"
 )
 
 func TestPrepareFileUploadCreatesReusesAndReplacesIncarnation(t *testing.T) {
@@ -73,6 +75,138 @@ func TestPrepareFileUploadCreatesReusesAndReplacesIncarnation(t *testing.T) {
 	}
 	if secondInc.Context().Err() != nil {
 		t.Fatalf("replacement incarnation must be live, got %v", secondInc.Context().Err())
+	}
+}
+
+func TestUploadLeaseOnCacheReplacement(t *testing.T) {
+	const running = `{"box_id":"native-1","name":"box-1","status":"running","pid":101,"privileged":false,"image":"alpine:latest","cpus":1,"memory_mib":128,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"}`
+	imported := checkpointWireBox("native-2", "box-1", "stopped", "alpine:latest")
+	for _, scenario := range []string{"create replay", "require existing", "late refill", "import after disappearance"} {
+		t.Run(scenario, func(t *testing.T) {
+			// On failure, unblock the delayed GET and join the caller before
+			// test cleanup closes any SDK handle or the runtime.
+			var worker sync.WaitGroup
+			defer worker.Wait()
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			fetching, release := make(chan struct{}), make(chan struct{})
+			var reads atomic.Int32
+			client := checkpointRESTClient(t, func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch {
+				case r.URL.Path == "/v1/config":
+					_, _ = io.WriteString(w, `{"capabilities":{"import_enabled":true}}`)
+				case r.Method == http.MethodPost && r.URL.Path == "/v1/boxes/import":
+					_, _ = io.WriteString(w, imported)
+				case r.Method == http.MethodPost && r.URL.Path == "/v1/boxes/native-1/start":
+					_, _ = io.WriteString(w, running)
+				case r.Method == http.MethodGet:
+					first := reads.Add(1) == 1
+					if first && scenario == "late refill" {
+						close(fetching)
+						select {
+						case <-release:
+						case <-ctx.Done():
+							return
+						}
+					}
+					if !first && scenario == "import after disappearance" {
+						http.Error(w, `{"error":{"code":"not_found","message":"missing"}}`, http.StatusNotFound)
+						return
+					}
+					_, _ = io.WriteString(w, running)
+				default:
+					http.Error(w, "unexpected request", http.StatusBadRequest)
+				}
+			})
+			client.uploadGuestChecker = func(context.Context, *sdk.Box) error { return nil }
+			archive := filepath.Join(client.homeDir, "box.boxlite")
+			if scenario == "import after disappearance" {
+				if err := os.WriteFile(archive, []byte("archive"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var replaceErr error
+			done := make(chan struct{})
+			replace := func() {
+				defer close(done)
+				switch scenario {
+				case "late refill":
+					_, replaceErr = client.GetBox(ctx, "box-1")
+				case "import after disappearance":
+					replaceErr = client.ImportBox(ctx, "box-1", archive)
+				default:
+					outbound, skip := false, scenario == "create replay"
+					_, _, replaceErr = client.Create(ctx, dto.CreateBoxDTO{
+						Id: "box-1", Image: "alpine:latest", OutboundEnabled: &outbound,
+						RequireExisting: scenario == "require existing", SkipStart: &skip,
+					})
+				}
+			}
+			if scenario == "late refill" {
+				// Miss before Prepare, but publish the fetched handle after admission.
+				worker.Go(replace)
+				select {
+				case <-fetching:
+				case <-done:
+					t.Fatalf("GetBox returned before cache miss: %v", replaceErr)
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				}
+			}
+			old, lease, err := client.PrepareFileUpload(ctx, "box-1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = old.Close() })
+			func() {
+				unlock := lease.LockCommit()
+				defer unlock()
+				if scenario == "late refill" {
+					close(release)
+				} else {
+					worker.Go(replace)
+				}
+				waitForUploadRevocation(t, ctx, lease, done)
+			}()
+			select {
+			case <-done:
+				if replaceErr != nil {
+					t.Fatal(replaceErr)
+				}
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			current := client.boxes["box-1"]
+			if current == nil || current == old {
+				t.Fatal("expected a replacement handle")
+			}
+			if !errors.Is(lease.Context().Err(), context.Canceled) {
+				t.Fatalf("old lease still live after replacement %s -> %s, before another Prepare", old.ID(), current.ID())
+			}
+		})
+	}
+}
+
+// A pending writer excludes new readers. Wait for that point rather than
+// assuming the SDK round trip finishes within a fixed delay.
+func waitForUploadRevocation(t *testing.T, ctx context.Context, lease *UploadIncarnation, done <-chan struct{}) {
+	t.Helper()
+	poll := time.NewTicker(time.Millisecond)
+	defer poll.Stop()
+	for lease.commit.TryRLock() {
+		lease.commit.RUnlock()
+		select {
+		case <-done:
+			t.Error("replacement returned during commit")
+			return
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case <-poll.C:
+		}
+	}
+	if lease.Context().Err() != nil {
+		t.Error("lease canceled before commit completed")
 	}
 }
 

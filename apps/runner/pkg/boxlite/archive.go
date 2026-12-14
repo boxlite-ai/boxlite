@@ -116,9 +116,7 @@ func (c *Client) ImportBox(ctx context.Context, boxId, archivePath string) error
 		return fmt.Errorf("failed to import box %s from %s: %w", boxId, archivePath, err)
 	}
 
-	c.mu.Lock()
-	c.boxes[boxId] = bx
-	c.mu.Unlock()
+	c.cacheBox(boxId, bx)
 
 	c.logger.InfoContext(ctx, "imported box", "box", boxId, "id", bx.ID(), "archive", archivePath)
 
