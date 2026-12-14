@@ -401,9 +401,11 @@ export class ActionsScaleSets {
       assigned: object(stats) && natural(stats.totalAssignedJobs) ? stats.totalAssignedJobs : undefined,
     }
   }
-  async deleteSetIfIdle(id: number, signal: AbortSignal, isIdle: () => boolean) {
+  async deleteSetIfIdle(id: number, signal: AbortSignal, checkLease: () => Promise<void>, isIdle: () => boolean) {
     if (!positive(id)) return invalid()
     const admin = await this.connection(signal)
+    // A successor can take over during the exchange. Check local demand after the last await.
+    await checkLease()
     if (!isIdle()) return false
     await this.send(admin, sets + '/' + id, { method: 'DELETE', signal })
     return true

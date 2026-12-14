@@ -528,7 +528,9 @@ Listener                         GitHub Actions
    │   check next inbox snapshot    │
    │── read original numeric ID ────▶│
    │◀─ identity and counters ───────│
-   │   confirm worker activity      │
+   │   confirm workers and lease    │
+   │── get credentials if needed ──▶│
+   │   recheck lease and demand     │
    │── DELETE original numeric ID ─▶│
    │◀─ 204 ─────────────────────────│
    │   clear ID and session cursor  │
@@ -543,7 +545,9 @@ The listener records its intent and checks the next owner-wide inbox snapshot st
 
 Both retirement writes check the shared worker activity version and update only the retiring registration. Two idle labels in the same scope can retire together. If worker activity changes, the listener rechecks the original set for workers before retrying the write once.
 
-A new matching notice observed before the listener sends DELETE keeps the registration active. After confirming worker activity and obtaining the credential for DELETE, the listener checks for a new notice again.
+The listener checks its execution lease before and after obtaining credentials for DELETE. If another owner takes over during that wait, the old owner leaves the retirement intent for its successor and sends no DELETE. Otherwise it checks for new demand and waiting labels immediately before sending the request.
+
+The extra lease read applies only to deletion attempts. A takeover can still overlap a request already in flight, so the successor reconciles the original ID.
 
 On takeover, the listener checks inventory wakes before discovery and reads queued jobs after discovery and registration recovery. The first `ci-listener-inbox` event records the notice count and elapsed time from the start of inbox recovery. Subsequent cycles read wakes and notices together.
 

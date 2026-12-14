@@ -661,7 +661,12 @@ export class ScaleSetController {
       const deleted = await this.work.run(signal, async () => {
         await this.journal.check(this.lease)
         const removed = await log.during('retire', () =>
-          this.host.service.deleteSetIfIdle(set.id, signal, () => !lane.idlePoll?.signal.aborted && !this.waiting.size),
+          this.host.service.deleteSetIfIdle(
+            set.id,
+            signal,
+            () => this.journal.check(this.lease),
+            () => !lane.idlePoll?.signal.aborted && !this.waiting.size,
+          ),
         )
         if (!removed) return false
         await this.state.commit(this.lease, [

@@ -18,7 +18,7 @@ import { Listener, ListenerHost } from './listener'
 import { ScaleSetController, ScaleSetWork } from './scale-set-controller'
 import { ActionsScaleSets } from './scale-set-client'
 import { SqliteStateDatabase } from './state/sqlite'
-import { StateCorrupt } from './state/database'
+import { LeaseLost, StateCorrupt } from './state/database'
 import { ExecutionLease, ListenerState, StateCheck } from './state/store'
 import { ListenerInbox, verifyWebhook } from './webhook'
 import { ConfirmedWorkerAbsent, ConfirmedWorkerCreationRejected, WorkerExecutor, WorkerState } from './worker'
@@ -374,6 +374,7 @@ const scenarios = [
   'preserves an idle set when a matching notice arrives during its last GitHub read',
   'preserves an idle set when a matching notice arrives during its final journal write',
   'preserves an idle set when a matching notice arrives during its final credential exchange',
+  'preserves an idle set when a new owner takes over during its final credential exchange',
   'preserves an idle set when a stale inbox snapshot misses a queued job',
   'preserves an idle set when a provider counter is missing',
   'preserves an idle set when its identity changes',
@@ -508,7 +509,9 @@ for (const storage of ['sqlite', 'postgres'])
             : (db ?? new PostgresStateDatabase(pg!))
         const rollover = scenario.includes('on rollover')
         const authorizing = scenario.endsWith('during scale set authorization')
-        let state = new ListenerState(database, 'test', pagedRestore || rollover || authorizing ? 1 : undefined)
+        const exchangeTakeover = scenario.includes('takes over during its final credential exchange')
+        const deployment = pagedRestore || rollover || authorizing || exchangeTakeover ? 1 : undefined
+        let state = new ListenerState(database, 'test', deployment)
         const journal = new ExecutionJournal(state)
         const fixture = new ActionsFixture()
         const fetch = jest.spyOn(globalThis, 'fetch').mockImplementation(fixture.fetch.bind(fixture))
@@ -661,7 +664,7 @@ for (const storage of ['sqlite', 'postgres'])
                 return { limits: [{ maximum, domain: 'organization' }], checks: policyChecks }
               },
             },
-            timing: { tickMs: authorizing ? 60_000 : 5 },
+            timing: { tickMs: authorizing || exchangeTakeover ? 60_000 : 5 },
           })
           listener = owner
           const initial = !started
@@ -700,6 +703,7 @@ for (const storage of ['sqlite', 'postgres'])
         let stop: (() => Promise<void>) | undefined
         try {
           await journal.initialize()
+          if (exchangeTakeover) expect(await state.activate()).toBe(true)
           if (authorizing) {
             expect(await state.activate()).toBe(true)
             const entered = deferred()
@@ -1969,6 +1973,25 @@ for (const storage of ['sqlite', 'postgres'])
                 expect((await registration()).assigned).toBe(1)
                 await until(() => delivered.size === 1)
                 expect(deleting).toBe(false)
+                return
+              }
+              if (exchangeTakeover) {
+                const attempt = jest.spyOn(ActionsScaleSets.prototype, 'deleteSetIfIdle')
+                try {
+                  fixture.idle()
+                  // Hand off between inbox checks so only the final lease check can stop the DELETE.
+                  await until(() => atLastCheck && !!listener?.['wake'], nextTurn)
+                  const successor = new ListenerState(database, 'test', 2)
+                  expect(await successor.activate()).toBe(true)
+                  expect(await successor.acquire(randomUUID(), 30_000)).toBeDefined()
+                  release()
+                  const [outcome] = await Promise.allSettled([attempt.mock.results[0].value])
+                  expect(deleting).toBe(false)
+                  expect(outcome).toMatchObject({ status: 'rejected', reason: expect.any(LeaseLost) })
+                  expect(await registration()).toMatchObject({ set: 9, retiring: true })
+                } finally {
+                  attempt.mockRestore()
+                }
                 return
               }
               if (scenario.includes('matching notice arrives during')) {
