@@ -96,7 +96,9 @@ If the digest write fails, boot stops. Explicit rollback waits for successful st
 
 For a serving Runner, a missing or inconsistent record triggers verification against the selected archive. This includes a digest record without an executable hash. A matching version alone cannot distinguish two builds.
 
-Matching bytes and stable health and MainPID checks let the host repair the record without stopping the Runner. If the executable bytes differ, rollback uses the same verified archive for replacement. An unreadable process or a MainPID change during verification leaves the host unconfirmed.
+An enrolled host repairing a damaged record for the selected release checks that the running executable and installed file share an inode before rewriting the record. When the installed bytes match the verified archive but the stable process runs different bytes, enforcement uses that same download to replace the process. An unreadable executable or changing MainPID leaves the host unconfirmed.
+
+A running service with a missing unit file blocks even an ordinary release. Before startup confirmation, OS Config can defer installation to a new VM's boot script.
 
 Disk-only confirmation requires an existing service unit, an inactive and disabled service, and matching installation and release records. A missing unit, unknown service state or inconsistent record leaves that host unconfirmed. The batch timeout lists the outstanding hosts.
 

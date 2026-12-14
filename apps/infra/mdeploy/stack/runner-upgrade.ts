@@ -382,7 +382,7 @@ const matchesRelease = (hash: string) =>
   `[[ "$(cat ${runnerDigestFile} 2>/dev/null)" == "$RUNNER_MANIFEST $RUNNER_ARCHIVE ${hash}" ]]`
 
 /** Missing unit files and systemctl errors do not prove that the Runner is stopped. */
-function confirmInactiveRollback(target: UpgradeTarget): string {
+function confirmInactiveInstallation(target: UpgradeTarget): string {
   return `if [[ ! -x /usr/local/bin/boxlite-runner ]] || ! record=$(read_installed_record) || [[ "\${record%% *}" != "$TARGET" ]]; then
     echo "Cannot verify the requested Runner $TARGET on disk for an inactive or uninitialized service" >&2
     exit 1
@@ -415,18 +415,30 @@ const readServingExecutable = `read_serving_executable() {
 }`
 
 // The installation lock covers the verified archive, the on-disk check and the record write.
-const repairServingRecord = (target: UpgradeTarget, replaceMismatch: boolean) => `expected_sha=$(sha256sum "$WORK/boxlite-runner")
+function repairServingRecord(target: UpgradeTarget, enrolled: boolean): string {
+  // The selected pins plus a damaged receipt authorize repair only on the verified installed file.
+  const selected = `"$(cat ${runnerDigestFile} 2>/dev/null)" == "$RUNNER_MANIFEST $RUNNER_ARCHIVE "*`
+  const reject = 'echo "Cannot verify the serving Runner executable for installation record" >&2; exit 1'
+  const checkInode = enrolled ? `if [[ ${target.binary.release ? selected + ' && ' : ''}! "$executable" -ef /usr/local/bin/boxlite-runner ]]; then
+      ${reject}
+    fi` : ''
+  const rejectDrift = target.binary.release ? `if [[ "\${disk_sha%% *}" != "\${expected_sha%% *}" && ${selected} ]]; then
+  ${reject}
+fi` : reject
+  return `expected_sha=$(sha256sum "$WORK/boxlite-runner")
 disk_sha=$(sha256sum /usr/local/bin/boxlite-runner)
 if [[ "\${disk_sha%% *}" == "\${expected_sha%% *}" ]]; then
   read_serving_executable
-  if [[ "\${binary_sha%% *}" == "\${expected_sha%% *}"${replaceMismatch ? '' : ' && "$executable" -ef /usr/local/bin/boxlite-runner'} ]]; then
+  if [[ "\${binary_sha%% *}" == "\${expected_sha%% *}" ]]; then
+    ${checkInode}
     installed_identity="$TARGET"
     ${target.binary.release ? recordRunnerDigest : writeInstalledRunnerVersion}
     exit 0
   fi
 fi
-${replaceMismatch ? 'echo "Runner executable differs from verified release; replacing it"' :
-  'echo "Cannot verify the serving Runner executable for installation record" >&2; exit 1'}`
+${enrolled ? rejectDrift : ''}
+echo "Runner executable differs from verified release; replacing it"`
+}
 
 type PolicyPhase = 'validate' | 'enforce'
 
@@ -439,7 +451,6 @@ function servingVersion(target: UpgradeTarget): string {
 done
 if [ -z "$CURRENT" ]; then
   # A saved version authorizes only a forward repair of the exact installed bytes.
-  ${verifiedInstalledVersion}
   if installed=$(read_installed_version) &&
      [[ "\${installed%%+*}" != "$TARGET" && "$(printf '%s\\n' "\${installed%%+*}" "$TARGET" | sort -V | tail -1)" == "$TARGET" ]]; then
     CURRENT="$installed"
@@ -451,21 +462,10 @@ fi
 `
 }
 
-function enrolledRecord(target: UpgradeTarget, policy?: PolicyPhase): string {
-  const release = target.binary.release ? ' || ! ' + matchesRelease('${installed_binary_hash%% *}') : ''
-  return `if [[ ! -f ${installedRunnerVersionFile} ]] ||
-     [[ "$(cat ${installedRunnerVersionFile} 2>/dev/null)" != "$CURRENT \${installed_binary_hash%% *}" ]]${release}; then
-    ${policy === 'validate' ? 'exit 101' : `WORK=$(mktemp -d)
-    trap 'rm -rf "$WORK"' EXIT
-    ${fetchVerifiedRunner(target.binary, 'upgrade', target.region)}
-    tar -xzf "$WORK/runner.tar.gz" -C "$WORK"
-    ${repairServingRecord(target, false)}`}
-  fi`
-}
-
 /** A satisfied payload exits 0, validation exits 100, and combined convergence continues with the unit. */
 function guards(target: UpgradeTarget, satisfied: string, policy?: PolicyPhase): string {
   const rollback = Boolean(policy && target.allowDowngrade)
+  const confirmStartup = rollback || Boolean(policy && target.waitForStartup)
   const verifyProcess = rollback || Boolean(target.binary.release)
   const enrolled = target.requireServingVersion && !rollback
   const matches = ['[ "$CURRENT" = "$TARGET" ]']
@@ -474,18 +474,22 @@ function guards(target: UpgradeTarget, satisfied: string, policy?: PolicyPhase):
   } else if (enrolled || target.binary.release) {
     matches.push('installed_binary_hash=$(sha256sum /usr/local/bin/boxlite-runner)')
   }
-  if (target.binary.release) {
-    // Enrolled hosts verify the selected archive before repairing any inconsistent record.
-    matches.push(enrolled ? `[[ "$(cat ${runnerDigestFile} 2>/dev/null)" == "$RUNNER_MANIFEST $RUNNER_ARCHIVE "* ]]`
-      : matchesRelease('${installed_binary_hash%% *}'))
-  }
+  if (enrolled) matches.push(`[[ -f ${installedRunnerVersionFile} && "$(cat ${installedRunnerVersionFile} 2>/dev/null)" == "$CURRENT \${installed_binary_hash%% *}" ]]`)
+  if (target.binary.release) matches.push(matchesRelease('${installed_binary_hash%% *}'))
   if (policy === 'validate') matches.push('runner_kernel_matches')
   const done = `echo "already serving $TARGET; leaving the unit untouched"
     ${satisfied}`
-  const inactive = rollback ? confirmInactiveRollback(target) :
-    'echo "still bootstrapping (binary or unit missing, or neither enabled nor active); the boot script installs $TARGET itself — nothing to do"'
+  const activeWithoutUnit = policy && target.binary.release ? `if systemctl is-active --quiet boxlite-runner ||
+     [[ "$(systemctl show --property=MainPID --value boxlite-runner)" =~ ^[1-9][0-9]*$ ]]; then
+    echo 'Cannot verify active Runner without its installed binary and service unit' >&2
+    exit 1
+  fi
+  ` : ''
+  const inactive = confirmStartup ? confirmInactiveInstallation(target) :
+    activeWithoutUnit + 'echo "still bootstrapping (binary or unit missing, or neither enabled nor active); the boot script installs $TARGET itself — nothing to do"'
 
-  return `${verifyProcess || enrolled ? readServingExecutable + '\n' : ''}${rollback ? verifiedInstalledVersion + '\n' : ''}if [ ! -x /usr/local/bin/boxlite-runner ] ||
+  const readRecord = confirmStartup || (enrolled && target.binary.source === 'release')
+  return `${verifyProcess || enrolled ? readServingExecutable + '\n' : ''}${readRecord ? verifiedInstalledVersion + '\n' : ''}if [ ! -x /usr/local/bin/boxlite-runner ] ||
   [ ! -f /etc/systemd/system/boxlite-runner.service ] ||
   { ! systemctl is-enabled --quiet boxlite-runner 2>/dev/null &&
     ! systemctl is-active --quiet boxlite-runner; }; then
@@ -497,7 +501,6 @@ ${target.binary.release ? registrySetup(target.binary.release) : ''}
 CURRENT=$(probe_identity || true)
 ${servingVersion(target)}echo "current identity: \${CURRENT:-<not serving>}"
 if ${matches.join(' && ')}; then
-  ${enrolled ? enrolledRecord(target, policy) : ''}
   ${verifyProcess ? `read_serving_executable
   if [[ "\${binary_sha%% *}" == "\${installed_binary_hash%% *}" ]]; then
     ${done}
@@ -510,14 +513,16 @@ fi
 /** Steps 3 to 5, in the shell's own grading: fall off the end, or exit 1. */
 const swapSequence = (target: UpgradeTarget, refused = 'exit 0', policy?: 'enforce'): string => {
   const region = target.region ?? null
-  const verifyProcess = target.binary.release || (policy && target.allowDowngrade)
+  const rollback = policy && target.allowDowngrade
+  const enrolled = Boolean(target.requireServingVersion && !rollback)
+  const verifyProcess = target.binary.release || rollback
   return `${downgradeGuard(target.binary.source, refused)}
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 ${fetchVerifiedRunner(target.binary, 'upgrade', region)}
 tar -xzf "$WORK/runner.tar.gz" -C "$WORK"
-${verifyProcess ? `if [[ "$CURRENT" == "$TARGET" ]]; then
-  ${repairServingRecord(target, true)}
+${verifyProcess || enrolled ? `if [[ "$CURRENT" == "$TARGET" ]]; then
+  ${repairServingRecord(target, enrolled)}
 fi
 ` : ''}test -x "$WORK/boxlite-runner" || { echo "FATAL: the tarball has no boxlite-runner binary" >&2; exit 1; }
 

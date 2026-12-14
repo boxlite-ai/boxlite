@@ -335,6 +335,55 @@ test('failed boot extraction preserves the live executable and receipts for retr
   assert.equal(readFileSync(host.binary, 'utf8'), 'new build')
 })
 
+for (const waitForStartup of [false, true]) {
+  for (const enrolled of [true, false]) {
+    test(`ordinary release cannot certify a live process without its unit (startup=${waitForStartup}, enrolled=${enrolled})`, t => {
+      const { dir, current, binary, hash, running, run } = healthyRunner(t, 'release')
+      writeFileSync(binary + '.installed-version', current.identity + ' ' + hash(readFileSync(binary)).slice(7) + '\n')
+      rmSync(running)
+      writeFileSync(running, 'previous build of 1.2.3')
+      rmSync(join(dir, 'unit'))
+      const scripts = renderPolicyScripts({ ...current, requireServingVersion: enrolled, waitForStartup })
+      for (const script of Object.values(scripts)) {
+        const result = run(script)
+        assert.notEqual(result.status, 100, result.stdout + result.stderr)
+      }
+      assert.equal(existsSync(join(dir, 'mutations')), false)
+    })
+  }
+
+  for (const damaged of ['version', 'digest']) {
+    test(`ordinary release replaces a stale enrolled process despite a damaged ${damaged} record (startup=${waitForStartup})`, t => {
+      const { dir, current, binary, hash, running, run } = healthyRunner(t, 'release')
+      const expected = readFileSync(binary)
+      const digest = readFileSync(binary + '.oci-digest', 'utf8')
+      const checksum = hash(expected).slice(7)
+      if (damaged === 'digest') {
+        writeFileSync(binary + '.installed-version', current.identity + ' ' + checksum + '\n')
+        writeFileSync(binary + '.oci-digest', digest.replace(checksum, '0'.repeat(64)))
+      }
+      rmSync(running)
+      writeFileSync(running, expected, { mode: 0o755 })
+      const scripts = renderPolicyScripts({ ...current, waitForStartup })
+      assert.equal(run(scripts.enforce).status, 101, 'record repair requires the installed inode')
+      assert.equal(existsSync(join(dir, 'mutations')), false)
+      rmSync(join(dir, 'downloads'))
+      writeFileSync(running, 'previous build of 1.2.3')
+      assert.equal(run(scripts.validate).status, 101)
+      const repair = run(scripts.enforce)
+      assert.equal(repair.status, 100, repair.stdout + repair.stderr)
+      assert.deepEqual(readFileSync(running), expected)
+      assert.equal(readFileSync(binary + '.oci-digest', 'utf8'), digest)
+      assert.equal(readFileSync(binary + '.installed-version', 'utf8'), current.identity + ' ' + checksum + '\n')
+      assert.equal(run(scripts.validate).status, 100)
+      assert.equal(run(scripts.enforce).status, 100)
+      assert.equal(readFileSync(join(dir, 'downloads'), 'utf8'), 'download\n')
+      assert.deepEqual(readFileSync(join(dir, 'mutations'), 'utf8').trim().split('\n'),
+        ['stop boxlite-runner', 'daemon-reload', 'start boxlite-runner'])
+    })
+  }
+}
+
 test('missing unit cannot certify a still-running mismatched executable', t => {
   const { dir, current, binary, hash, running, run } = healthyRunner(t, 'release')
   writeFileSync(binary + '.installed-version', current.identity + ' ' + hash(readFileSync(binary)).slice(7) + '\n')
