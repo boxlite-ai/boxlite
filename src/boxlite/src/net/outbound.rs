@@ -88,8 +88,12 @@ pub struct OutboundStatus {
     pub pending_revision: Option<OutboundRevision>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observation_error: Option<String>,
+    #[cfg(any(test, feature = "runner-outbound-control"))]
+    #[serde(skip)]
+    pub(crate) boot_id: Option<String>,
 }
 
+#[cfg(feature = "runner-outbound-control")]
 /// Private Runner readback binding an observed policy to the current Box boot.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutboundRecoveryStatus {
@@ -99,11 +103,22 @@ pub struct OutboundRecoveryStatus {
     pub boot_id: Option<String>,
 }
 
+#[cfg(feature = "runner-outbound-control")]
+impl From<OutboundStatus> for OutboundRecoveryStatus {
+    fn from(mut status: OutboundStatus) -> Self {
+        Self {
+            boot_id: status.boot_id.take(),
+            status,
+        }
+    }
+}
+
 /// Validated internal compare-and-swap operation with a coordinator-owned ID.
 #[derive(Clone, Debug)]
 pub struct OutboundReplacement {
     expected: OutboundRevision,
     candidate: OutboundSnapshot,
+    pub(crate) boot_id: Option<OutboundRevision>,
 }
 
 impl OutboundReplacement {
@@ -119,7 +134,15 @@ impl OutboundReplacement {
         Ok(Self {
             expected,
             candidate,
+            boot_id: None,
         })
+    }
+
+    #[cfg(any(test, feature = "runner-outbound-control"))]
+    #[doc(hidden)]
+    pub fn with_boot(mut self, boot_id: OutboundRevision) -> Self {
+        self.boot_id = Some(boot_id);
+        self
     }
 
     pub fn expected(&self) -> &OutboundRevision {

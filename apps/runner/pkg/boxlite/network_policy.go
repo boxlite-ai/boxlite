@@ -58,7 +58,9 @@ func (c *Client) OutboundRecoveryStatus(ctx context.Context, boxID string) (boxl
 		return boxlite.RunnerOutboundStatus{}, err
 	}
 	defer network.Close()
-	return network.RunnerOutboundStatus(ctx)
+	var status boxlite.RunnerOutboundStatus
+	status.OutboundStatus, err = network.OutboundStatus(ctx, &status.BootID)
+	return status, err
 }
 
 // ReplaceOutboundSnapshot preserves the initiating coordinator's candidate ID.
@@ -94,7 +96,7 @@ func (c *Client) writeOutboundSnapshot(ctx context.Context, boxID, bootID, expec
 	}
 	defer network.Close()
 	if bootID != "" {
-		return network.RunnerReplaceOutboundSnapshot(ctx, bootID, expected, candidate)
+		return network.ReplaceOutboundSnapshot(ctx, expected, candidate, bootID)
 	}
 	return network.ReplaceOutboundSnapshot(ctx, expected, candidate)
 }

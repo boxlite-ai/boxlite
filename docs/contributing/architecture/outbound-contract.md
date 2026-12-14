@@ -309,8 +309,23 @@ Check both its error and `OutboundReplaceOutcome`: `OutboundPreconditionFailed` 
 `OutboundPolicy` supplies explicit wire field names without changing the existing `OutboundNetworkSpec` structure or setter request shapes.
 
 Default Go and Rust outbound status APIs expose policy state without an explicit `boot_id`.
-Runner builds select the boot-aware bridge, and the private C crate enables it in Rust.
 Public lifecycle metadata still includes the PID and start time, so local Rust clients can derive the identifier from those fields.
+
+The Go SDK keeps the ordinary method signatures in default builds.
+With `boxlite_runner`, call `OutboundStatus(ctx, &bootID)` to read the policy and its boot together.
+Pass that identifier to `ReplaceOutboundSnapshot(ctx, expected, candidate, bootID)` for recovery.
+
+Omitting the optional argument keeps ordinary behavior in a Runner build.
+An empty boot identifier cannot authorize recovery and must never select an ordinary write.
+
+The private C binding uses the same Rust `outbound_status()` and `replace_outbound_snapshot()` calls as ordinary clients.
+Runner reads include the boot identifier from the same observation as the policy.
+Recovery writes check that identifier and the expected revision under the Box operation lock.
+
+After a restart, the new boot identifier blocks delayed writes even when the policy revision stays the same.
+
+Boot-bound calls require a local backend and fail before sending any REST request.
+Only a null boot pointer selects an ordinary replacement, and an empty string is invalid.
 
 Revision strings are validated before C-string conversion, including embedded NUL, length, and ASCII-token checks.
 Network calls retain a shared lifetime lock; Close takes the exclusive lock before freeing the C handle.

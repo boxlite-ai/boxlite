@@ -1,7 +1,8 @@
 //! Internal revision control ABI for the Go coordinator and Runner.
 use super::*;
 use boxlite::net::{
-    OutboundReplaceOutcome, OutboundReplacement, OutboundRevision, OutboundSnapshot,
+    OutboundRecoveryStatus, OutboundReplaceOutcome, OutboundReplacement, OutboundRevision,
+    OutboundSnapshot,
 };
 
 #[cfg(test)]
@@ -46,9 +47,20 @@ pub unsafe extern "C" fn boxlite_network_outbound_status(
                     ));
                 }
             };
-            network
+            if include_boot {
+                network.handle.require_outbound_recovery()?;
+            }
+            let status = network
                 .tokio_rt
-                .block_on(network.handle.runner_outbound_status(include_boot))
+                .block_on(network.handle.outbound_status())?;
+            Ok(if include_boot {
+                OutboundRecoveryStatus::from(status)
+            } else {
+                OutboundRecoveryStatus {
+                    status,
+                    boot_id: None,
+                }
+            })
         })
     }
 }
@@ -76,25 +88,19 @@ pub unsafe extern "C" fn boxlite_network_replace_outbound_snapshot(
             *out_applied = 0;
         }
         let network = unsafe { network.as_ref() }.ok_or_else(|| null_pointer_error("network"))?;
-        let replacement = OutboundReplacement::new(
+        let mut replacement = OutboundReplacement::new(
             unsafe { revision(expected_revision, "expected_revision") }?,
             OutboundSnapshot {
                 policy: unsafe { parse_policy(policy_json) }?,
                 revision: unsafe { revision(candidate_revision, "candidate_revision") }?,
             },
         )?;
-        let boot_id = if boot_id.is_null() {
-            None
-        } else {
-            Some(unsafe { revision(boot_id, "boot_id") }?)
-        };
-        let outcome =
-            network
-                .tokio_rt
-                .block_on(network.handle.runner_replace_outbound_snapshot(
-                    boot_id.as_ref().map(OutboundRevision::as_str),
-                    replacement,
-                ))?;
+        if !boot_id.is_null() {
+            replacement = replacement.with_boot(unsafe { revision(boot_id, "boot_id") }?);
+        }
+        let outcome = network
+            .tokio_rt
+            .block_on(network.handle.replace_outbound_snapshot(replacement))?;
         unsafe {
             *out_applied = u8::from(outcome == OutboundReplaceOutcome::Applied);
         }

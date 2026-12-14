@@ -3,8 +3,8 @@
 use super::*;
 use crate::net::constants::OUTBOUND_REQUIRES_RUNNING;
 use crate::net::{
-    OutboundApplicationState, OutboundRecoveryStatus, OutboundReplaceOutcome, OutboundReplacement,
-    OutboundRevision, OutboundSnapshot, OutboundSnapshotStatus, OutboundStatus,
+    OutboundApplicationState, OutboundReplaceOutcome, OutboundReplacement, OutboundRevision,
+    OutboundSnapshot, OutboundSnapshotStatus, OutboundStatus,
 };
 use crate::runtime::options::OutboundNetworkConfig;
 
@@ -66,7 +66,6 @@ pub(super) enum OutboundWrite<'a> {
     Complete,
     Conditional(OutboundRevision),
     // Only the Runner bridge constructs this variant outside the Runtime tests.
-    #[cfg_attr(not(any(test, feature = "runner-outbound-control")), allow(dead_code))]
     Recovery {
         expected: OutboundRevision,
         boot_id: &'a str,
@@ -203,19 +202,12 @@ impl BoxImpl {
     }
 
     pub(super) async fn read_outbound_status(&self) -> BoxliteResult<OutboundStatus> {
-        Ok(self.read_outbound_recovery_status().await?.status)
-    }
-
-    pub(super) async fn read_outbound_recovery_status(
-        &self,
-    ) -> BoxliteResult<OutboundRecoveryStatus> {
         // GET must remain readable while an updater owns the operation lock.
         // Policy/control come from one SQLite row version; no reconciliation occurs here.
         let (state, control) = self.read_committed_outbound().await?;
         let mut status = self
             .observe_outbound_status(&state, control.as_ref())
             .await?;
-        let boot = OutboundProcess::running(&state);
         if status.observed.is_some() {
             let Some((current, current_control)) = self
                 .read_outbound_observation_state(BoxRun::from_state(&state))
@@ -223,10 +215,7 @@ impl BoxImpl {
             else {
                 status = self.durable_outbound_status(&state, control.as_ref());
                 status.observation_error = Some("box run ended during outbound observation".into());
-                return Ok(OutboundRecoveryStatus {
-                    status,
-                    boot_id: None,
-                });
+                return Ok(status);
             };
             if current.status != BoxStatus::Running
                 || current.pid != state.pid
@@ -236,16 +225,14 @@ impl BoxImpl {
             {
                 status = self.durable_outbound_status(&current, current_control.as_ref());
                 status.observation_error = Some("outbound state changed during observation".into());
-                return Ok(OutboundRecoveryStatus {
-                    status,
-                    boot_id: None,
-                });
+                return Ok(status);
             }
         }
-        Ok(OutboundRecoveryStatus {
-            status,
-            boot_id: boot.map(OutboundProcess::boot_id),
-        })
+        #[cfg(any(test, feature = "runner-outbound-control"))]
+        {
+            status.boot_id = OutboundProcess::running(&state).map(OutboundProcess::boot_id);
+        }
+        Ok(status)
     }
 
     fn durable_outbound_status(
@@ -261,6 +248,8 @@ impl BoxImpl {
             observed: None,
             application_state: OutboundApplicationState::Uncertain,
             observation_error: None,
+            #[cfg(any(test, feature = "runner-outbound-control"))]
+            boot_id: None,
         }
     }
 

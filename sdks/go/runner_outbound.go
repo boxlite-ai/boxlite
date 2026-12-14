@@ -10,17 +10,34 @@ type RunnerOutboundStatus struct {
 	BootID string `json:"boot_id,omitempty"`
 }
 
-// RunnerOutboundStatus reads boot-bound status for the private Runner control API.
-func (n *Network) RunnerOutboundStatus(ctx context.Context) (RunnerOutboundStatus, error) {
+// OutboundStatus optionally returns the boot observed with the policy.
+// A failed read or a stopped Box clears the supplied boot identifier.
+func (n *Network) OutboundStatus(ctx context.Context, bootID ...*string) (OutboundStatus, error) {
+	if len(bootID) == 0 {
+		var result OutboundStatus
+		err := n.readOutboundStatus(ctx, 0, &result)
+		return result, err
+	}
+	if len(bootID) != 1 || bootID[0] == nil {
+		return OutboundStatus{}, &Error{Code: ErrInvalidArgument, Message: "expected one outbound boot output"}
+	}
+	*bootID[0] = ""
 	var result RunnerOutboundStatus
-	err := n.readOutboundStatus(ctx, 1, &result)
-	return result, err
+	if err := n.readOutboundStatus(ctx, 1, &result); err != nil {
+		return OutboundStatus{}, err
+	}
+	*bootID[0] = result.BootID
+	return result.OutboundStatus, nil
 }
 
-// RunnerReplaceOutboundSnapshot resumes a reservation using its observed boot.
-func (n *Network) RunnerReplaceOutboundSnapshot(ctx context.Context, bootID, expected string, candidate OutboundSnapshot) (OutboundReplaceOutcome, error) {
-	if !ValidOutboundRevision(bootID) {
+// ReplaceOutboundSnapshot resumes a reservation when the caller supplies its observed boot.
+// Only omission selects an ordinary conditional replacement.
+func (n *Network) ReplaceOutboundSnapshot(ctx context.Context, expected string, candidate OutboundSnapshot, bootID ...string) (OutboundReplaceOutcome, error) {
+	if len(bootID) == 0 {
+		return n.writeOutboundSnapshot(ctx, "", expected, candidate)
+	}
+	if len(bootID) != 1 || !ValidOutboundRevision(bootID[0]) {
 		return "", &Error{Code: ErrInvalidArgument, Message: "invalid outbound boot identity"}
 	}
-	return n.writeOutboundSnapshot(ctx, bootID, expected, candidate)
+	return n.writeOutboundSnapshot(ctx, bootID[0], expected, candidate)
 }

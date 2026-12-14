@@ -67,14 +67,6 @@ func (n *Network) OutboundSnapshot(ctx context.Context) (OutboundSnapshot, error
 	return result, err
 }
 
-// OutboundStatus reads comparison status without waiting for a pending policy writer.
-// Cancellation is checked before the blocking native call, as with UpdateOutbound.
-func (n *Network) OutboundStatus(ctx context.Context) (OutboundStatus, error) {
-	var result OutboundStatus
-	err := n.readOutboundStatus(ctx, 0, &result)
-	return result, err
-}
-
 func (n *Network) readOutboundStatus(ctx context.Context, includeBoot C.uint8_t, result any) error {
 	return n.readOutbound(ctx, result, func(handle *C.CBoxNetworkHandle, value **C.char, failure *C.CBoxliteError) C.enum_BoxliteErrorCode {
 		return C.boxlite_network_outbound_status(handle, includeBoot, value, failure)
@@ -105,13 +97,6 @@ func (n *Network) readOutbound(ctx context.Context, result any, read func(*C.CBo
 		return &Error{Code: ErrNetwork, Message: "outbound response is missing"}
 	}
 	return json.Unmarshal([]byte(C.GoString(value)), result)
-}
-
-// ReplaceOutboundSnapshot applies a trusted coordinator's complete candidate.
-// The coordinator allocates a fresh Box-scoped revision once and preserves it end to end.
-// A rejected precondition is a distinct outcome; errors can leave application uncertain.
-func (n *Network) ReplaceOutboundSnapshot(ctx context.Context, expected string, candidate OutboundSnapshot) (OutboundReplaceOutcome, error) {
-	return n.writeOutboundSnapshot(ctx, "", expected, candidate)
 }
 
 func (n *Network) writeOutboundSnapshot(ctx context.Context, bootID, expected string, candidate OutboundSnapshot) (OutboundReplaceOutcome, error) {

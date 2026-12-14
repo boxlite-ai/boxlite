@@ -2086,36 +2086,25 @@ impl crate::runtime::backend::BoxNetworkBackend for BoxImpl {
         self.persisted_outbound().await
     }
 
-    #[cfg(any(test, feature = "runner-outbound-control"))]
-    async fn outbound_recovery_status(&self) -> BoxliteResult<crate::net::OutboundRecoveryStatus> {
-        self.read_outbound_recovery_status().await
-    }
-
-    #[cfg(any(test, feature = "runner-outbound-control"))]
-    async fn recover_outbound_snapshot(
-        &self,
-        boot_id: &str,
-        replacement: crate::net::OutboundReplacement,
-    ) -> BoxliteResult<crate::net::OutboundReplaceOutcome> {
-        self.replace_outbound_control(
-            replacement.candidate().clone(),
-            outbound::OutboundWrite::Recovery {
-                expected: replacement.expected().clone(),
-                boot_id,
-            },
-        )
-        .await
+    #[cfg(feature = "runner-outbound-control")]
+    fn require_outbound_recovery(&self) -> BoxliteResult<()> {
+        Ok(())
     }
 
     async fn replace_outbound_snapshot(
         &self,
         replacement: crate::net::OutboundReplacement,
     ) -> BoxliteResult<crate::net::OutboundReplaceOutcome> {
-        self.replace_outbound_control(
-            replacement.candidate().clone(),
-            outbound::OutboundWrite::Conditional(replacement.expected().clone()),
-        )
-        .await
+        let expected = replacement.expected().clone();
+        let write = match replacement.boot_id.as_ref() {
+            Some(boot) => outbound::OutboundWrite::Recovery {
+                expected,
+                boot_id: boot.as_str(),
+            },
+            None => outbound::OutboundWrite::Conditional(expected),
+        };
+        self.replace_outbound_control(replacement.candidate().clone(), write)
+            .await
     }
 
     async fn update_outbound(

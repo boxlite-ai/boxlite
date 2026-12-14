@@ -13,11 +13,20 @@ func TestOutboundRecoveryDoesNotFallBackOnRemoteBackend(t *testing.T) {
 		requests <- r.Method + " " + r.URL.Path
 		http.Error(w, "unexpected request", http.StatusInternalServerError)
 	})
-	status, err := network.RunnerOutboundStatus(t.Context())
-	if !networkErrorCode(err, ErrUnsupported) || status.BootID != "" {
-		t.Fatalf("remote recovery status: %+v, %v", status, err)
+	boot := "previous-boot"
+	_, err := network.OutboundStatus(t.Context(), &boot)
+	if !networkErrorCode(err, ErrUnsupported) || boot != "" {
+		t.Fatalf("remote recovery status: boot %q, %v", boot, err)
+	}
+	for _, outputs := range [][]*string{{nil}, {&boot, &boot}} {
+		if _, err := network.OutboundStatus(t.Context(), outputs...); !networkErrorCode(err, ErrInvalidArgument) {
+			t.Fatalf("invalid boot outputs: %v", err)
+		}
 	}
 	candidate := OutboundSnapshot{Revision: "rev-b", Policy: OutboundPolicy{Mode: NetworkModeEnabled}}
+	if _, err := network.ReplaceOutboundSnapshot(t.Context(), "rev-a", candidate, "boot-a", "boot-b"); !networkErrorCode(err, ErrInvalidArgument) {
+		t.Fatalf("multiple boot preconditions: %v", err)
+	}
 	for _, tc := range []struct {
 		boot string
 		code ErrorCode
@@ -26,7 +35,7 @@ func TestOutboundRecoveryDoesNotFallBackOnRemoteBackend(t *testing.T) {
 		{"invalid boot", ErrInvalidArgument},
 		{"boot-a", ErrUnsupported},
 	} {
-		outcome, err := network.RunnerReplaceOutboundSnapshot(t.Context(), tc.boot, "rev-a", candidate)
+		outcome, err := network.ReplaceOutboundSnapshot(t.Context(), "rev-a", candidate, tc.boot)
 		if !networkErrorCode(err, tc.code) || outcome != "" {
 			t.Fatalf("remote recovery with %q: %q, %v", tc.boot, outcome, err)
 		}
