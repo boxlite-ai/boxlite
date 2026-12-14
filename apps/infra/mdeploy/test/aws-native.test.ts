@@ -600,6 +600,9 @@ test('native Pulumi program composes every AWS service with the requested images
     ['desiredCount'],
     'the autoscaler owns the running ECS service count',
   )
+  const clickHouse = graph.find((r) => r.name === 'ClickHouse' && r.type === 'aws:ec2/instance:Instance')!
+  assert.equal(clickHouse.inputs.instanceType, 'm6a.xlarge', 'a new medium host uses the configured size')
+  assert.deepEqual(observedOptions.get('ClickHouse'), ['ami', 'instanceType'], 'preserve external resizes after refresh')
   assert.deepEqual(observedOptions.get('ApiTask'), [], 'task definitions do not own a replica count')
   assert.deepEqual(observedOptions.get('ProxyService'), [], 'fixed-size services retain Pulumi ownership')
   const apiContainer = JSON.parse(graph.find((r) => r.name === 'ApiTask')!.inputs.containerDefinitions)[0]

@@ -225,9 +225,9 @@ export const awsClickHouseProvider =
         tags: { Name: instanceFor({ app: $app.name, stage: $app.stage, artifact: 'clickhouse' }) },
       },
       {
-        // A newer Ubuntu image must not replace a running telemetry host on
-        // an unrelated deploy; upgrading is a deliberate act.
-        ignoreChanges: ['ami'],
+        // Use the configured size at creation. A refreshed host keeps its
+        // operator-selected size and image across unrelated updates.
+        ignoreChanges: ['ami', 'instanceType'],
         deleteBeforeReplace: true,
         dependsOn: [secretPolicy, admin.version, writer.version, reader.version],
       },

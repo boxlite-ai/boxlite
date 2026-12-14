@@ -38,28 +38,30 @@ async function run(t: TestContext, replies: (Response | Error)[], cloud = 'gcp',
   return { posts, now, error, messages }
 }
 
-test('GCP retries a registration 401 and accepts the subsequent 201', async t => {
-  const denial = Response.json({ message: 'private-diagnostic' }, { status: 401 })
-  const result = await run(t, [denial, new Response(null, { status: 201 })])
-  assert.equal(result.error, '')
-  assert.deepEqual(result.posts, [0, 5000])
-})
+for (const cloud of ['aws', 'gcp']) {
+  test(`${cloud} retries a registration 401 and accepts the subsequent 201`, async t => {
+    const denial = Response.json({ message: 'private-diagnostic' }, { status: 401 })
+    const result = await run(t, [denial, new Response(null, { status: 201 })], cloud)
+    assert.equal(result.error, '')
+    assert.deepEqual(result.posts, [0, 5000])
+  })
 
-test('persistent GCP 401s exhaust the five-minute deadline including request time', async t => {
-  const result = await run(t, [new Response(null, { status: 401 })], 'gcp', 1000)
-  assert.match(result.error, /401.*deadline/)
-  assert.deepEqual(result.posts.slice(0, 4), [0, 6000, 17000, 38000])
-  assert.ok(result.posts.at(-1)! >= 228000)
-  assert.ok(result.posts.at(-1)! < 300000)
-  assert.equal(result.now, 300000)
-  assert.match(result.messages.join(' '), /runner-2 attempt 1 got 401/)
-})
+  test(`persistent ${cloud} 401s exhaust the five-minute deadline including request time`, async t => {
+    const result = await run(t, [new Response(null, { status: 401 })], cloud, 1000)
+    assert.match(result.error, /401.*deadline/)
+    assert.deepEqual(result.posts.slice(0, 4), [0, 6000, 17000, 38000])
+    assert.ok(result.posts.at(-1)! >= 228000)
+    assert.ok(result.posts.at(-1)! < 300000)
+    assert.equal(result.now, 300000)
+    assert.match(result.messages.join(' '), /runner-2 attempt 1 got 401/)
+  })
 
-test('AWS rejects a registration 401 immediately', async t => {
-  const result = await run(t, [new Response(null, { status: 401 })], 'aws')
-  assert.deepEqual(result.posts, [0])
-  assert.match(result.error, /401/)
-})
+  test(`a 403 ends ${cloud} registration even after a retryable 401`, async t => {
+    const result = await run(t, [new Response(null, { status: 401 }), new Response(null, { status: 403 })], cloud)
+    assert.deepEqual(result.posts, [0, 5000])
+    assert.match(result.error, /403/)
+  })
+}
 
 test('an already registered runner succeeds on 409', async t => {
   const result = await run(t, [new Response(null, { status: 409 })])
@@ -71,10 +73,4 @@ test('network, 429 and server errors retain their shared four-attempt budget', a
   const result = await run(t, [new Error('private-network'), new Response(null, { status: 429 }), new Response(null, { status: 502 })])
   assert.deepEqual(result.posts, [0, 2000, 6000, 12000])
   assert.match(result.error, /502/)
-})
-
-test('a 403 ends registration even after a retryable GCP 401', async t => {
-  const result = await run(t, [new Response(null, { status: 401 }), new Response(null, { status: 403 })])
-  assert.deepEqual(result.posts, [0, 5000])
-  assert.match(result.error, /403/)
 })

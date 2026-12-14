@@ -21,6 +21,7 @@ Check runtime read grants and restart/rollout behavior when rotating credentials
 | Concern | Behavior |
 | --- | --- |
 | Hosting | EC2 with a separate retained EBS data volume |
+| Instance size | `instanceSize` sets the initial EC2 type. After an external resize, refresh the stack so updates keep the recorded type. |
 | Setup | Boot and SSM reconciliation install schema/users |
 | Rotation/schema | Provider reconciliation applies changes over SSM |
 | Queries | Private service/host connectivity |

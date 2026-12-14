@@ -376,8 +376,7 @@ The default volume threshold is 100 successful requests for one Runner in five m
 
 ### Extra Runner registration
 
-Registration accepts HTTP 201 and 409. On GCP, every registration POST that returns 401 triggers a retry, including failures caused by an invalid admin key.
-AWS registration fails immediately on 401. Both providers fail immediately on 403.
+On AWS and GCP, registration accepts HTTP 201 and 409. Both providers retry HTTP 401 even if the admin key is invalid and fail immediately on HTTP 403.
 
 Retries wait 5, 10, then 20 seconds, followed by 30-second intervals. The five-minute deadline starts at the first POST for each Runner.
 Network errors, 429s and server errors share a four-attempt budget.
