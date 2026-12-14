@@ -18,7 +18,6 @@ import json
 import uuid
 from contextlib import asynccontextmanager
 
-import boxlite
 import pytest
 from conftest import (
     DEFAULT_IMAGE,
@@ -28,6 +27,8 @@ from conftest import (
     with_bounded_lifetime,
 )
 from e2e_auth import auth_context, request_json
+
+import boxlite
 
 GUEST_PATH = "/mnt/e2e-volume"
 
@@ -90,9 +91,8 @@ async def _exec_failed(box, script: str) -> tuple[int, str, str]:
 async def _remove_box_by_name(name: str) -> None:
     """Delete a raw REST box, tolerating a box that never became visible.
 
-    A rejected request normally never creates a Box, but a late runner failure
-    does: the API returns 500 only after persisting and dispatching it. The
-    explicit delete keeps a failed assertion from leaving quota behind.
+    A mount can fail after the API persists the Box and dispatches it to a
+    runner. Clean up by name even when creation returns HTTP 400.
     """
     path = auth_context().v1(f"boxes/{name}?force=true")
     for _ in range(3):
@@ -139,10 +139,8 @@ async def _mounted_box(rt, *, mounts: list[dict]):
         await _remove_box_by_name(name)
 
 
-async def _expect_mount_create_failure(
-    mounts: list[dict], *, expected_status: int = 400, expected_code: str | None = None
-):
-    """Assert that a bad or unfulfillable mount request does not start a Box."""
+async def _expect_mount_create_failure(mounts: list[dict], *, expected_code: str):
+    """Require HTTP 400 and the specific mount failure diagnostic."""
     name = e2e_box_name()
     body = with_bounded_lifetime(
         {
@@ -159,14 +157,11 @@ async def _expect_mount_create_failure(
             body,
             timeout=60,
         )
-        assert status == expected_status, (
-            f"expected HTTP {expected_status}, got {status}: {response}"
+        assert status == 400, f"expected HTTP 400, got {status}: {response}"
+        detail = json.dumps(response, sort_keys=True)
+        assert expected_code in detail, (
+            f"failure did not contain {expected_code}: {detail}"
         )
-        if expected_code is not None:
-            detail = json.dumps(response, sort_keys=True)
-            assert expected_code in detail, (
-                f"failure did not contain {expected_code}: {detail}"
-            )
     finally:
         await _remove_box_by_name(name)
 
@@ -428,24 +423,16 @@ async def test_ro_missing_subpath_fails_without_creating_dirs(rt, managed_volume
 
     await _expect_mount_create_failure(
         [_volume_mount(managed_volume["id"], read_only=True, sub_path=backend)],
-        expected_status=500,
         expected_code="VOLUME_SUBPATH_NOT_FOUND",
     )
 
     async with _mounted_box(
         rt, mounts=[_volume_mount(managed_volume["id"])]
     ) as checker:
-        out = await _exec_ok(
+        await _exec_ok(
             checker,
-            "; ".join(
-                [
-                    f"test ! -e {GUEST_PATH}/e2e/{token}",
-                    f"test ! -e {GUEST_PATH}/{backend}",
-                    "echo unchanged",
-                ]
-            ),
+            f"test ! -e {GUEST_PATH}/e2e/{token} && test ! -e {GUEST_PATH}/{backend}",
         )
-        assert out.strip() == "unchanged"
 
 
 @pytest.mark.asyncio
@@ -464,7 +451,6 @@ async def test_subpath_pointing_at_a_file_fails(rt, managed_volume):
 
     await _expect_mount_create_failure(
         [_volume_mount(managed_volume["id"], sub_path=file_path)],
-        expected_status=500,
         expected_code="VOLUME_SUBPATH_INVALID",
     )
 
