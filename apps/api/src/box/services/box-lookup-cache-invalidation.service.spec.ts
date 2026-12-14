@@ -185,7 +185,7 @@ describe('BoxLookupCacheInvalidationService', () => {
   // span slots; the service then latches off and falls back to the per-key
   // pipeline (the pre-existing shape this file also covers). `mode` picks which
   // behavior the variadic DEL mock exhibits.
-  function makeService(mode: 'ok' | 'crossslot' | 'transient' = 'ok') {
+  function makeService(mode: 'ok' | 'crossslot' | 'transient' | 'silent' = 'ok') {
     const del = jest.fn()
     const exec = jest.fn().mockResolvedValue([[null, 1]])
     const crossslot = new Error("CROSSSLOT Keys in request don't hash to the same slot")
@@ -193,6 +193,7 @@ describe('BoxLookupCacheInvalidationService', () => {
     if (mode === 'ok') redisDel.mockResolvedValue(1)
     if (mode === 'crossslot') redisDel.mockRejectedValue(crossslot)
     if (mode === 'transient') redisDel.mockRejectedValue(new Error('Redis unavailable'))
+    if (mode === 'silent') redisDel.mockImplementation(() => new Promise<number>(() => undefined))
     const redis = { pipeline: jest.fn(() => ({ del, exec })), del: redisDel }
     const service = new BoxLookupCacheInvalidationService({ queryResultCache: {} } as any, redis as any)
     return { service, redis, del, exec, redisDel }
@@ -267,6 +268,43 @@ describe('BoxLookupCacheInvalidationService', () => {
     await new Promise((resolve) => setImmediate(resolve))
 
     expect(redisDel).toHaveBeenCalledTimes(2)
+  })
+
+  // Against a connected-but-silent Redis the multi-key DEL burns its whole
+  // deadline. The per-key fallback must inherit what remains of that budget —
+  // a fresh deadline of its own would double the wait every invalidation pays.
+  it('shares one deadline between the multi-key DEL and its per-key fallback', async () => {
+    jest.useFakeTimers()
+    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined)
+    try {
+      const { service, redisDel, exec } = makeService('silent')
+      // Both attempts hang: only the deadline can end the wait, so the settle
+      // time distinguishes a shared budget (1s) from a fresh fallback budget
+      // (2s).
+      exec.mockImplementation(() => new Promise(() => undefined))
+      const settled = service
+        .invalidateAndWait({ id: 'box-1', organizationId: 'org-1', name: 'name-1' })
+        .then(() => 'settled-at-1s')
+
+      await jest.advanceTimersByTimeAsync(1_000)
+      // The wait must be over inside the shared 1s budget: with a fresh
+      // fallback budget the earliest settlement is the 2s mark, outside this
+      // window.
+      const settledWithinBudget = await Promise.race([
+        settled.then(() => true),
+        jest.advanceTimersByTimeAsync(998).then(() => false),
+      ])
+      expect(settledWithinBudget).toBe(true)
+      // The fallback ran on the remaining budget: the multi-key DEL was
+      // attempted once, and the deadline exhaustion surfaced through the
+      // failure log.
+      expect(redisDel).toHaveBeenCalledTimes(1)
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('Box lookup cache invalidation'))
+      jest.useRealTimers()
+    } finally {
+      jest.useRealTimers()
+      jest.restoreAllMocks()
+    }
   })
 
   it('never logs the bearer token, on success or on failure', async () => {

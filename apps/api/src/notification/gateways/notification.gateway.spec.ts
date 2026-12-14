@@ -11,6 +11,7 @@ jest.mock('uuid', () => ({
 import { Logger } from '@nestjs/common'
 import type { Server, Socket } from 'socket.io'
 import { NotificationGateway } from './notification.gateway'
+import { SOCKET_IO_REDIS_CLIENT_OPTIONS } from './socket-io-redis-options'
 import { NotificationService } from '../services/notification.service'
 import { OrganizationUserRemovedEvent } from '../../organization/events/organization-user-removed.event'
 import { SystemRole } from '../../user/enums/system-role.enum'
@@ -177,7 +178,6 @@ describe('NotificationService on member removal', () => {
   })
 })
 
-
 describe('NotificationGateway redis connection management', () => {
   it('creates pub/sub duplicates with retries disabled and error handlers', () => {
     const clients: Array<{ overrides: Record<string, unknown> | undefined; client: any }> = []
@@ -193,21 +193,18 @@ describe('NotificationGateway redis connection management', () => {
         return client
       }),
     } as any
-    const gateway = new NotificationGateway(
-      {} as never,
-      {} as never,
-      {} as never,
-      redis,
-      {} as never,
-    )
+    const gateway = new NotificationGateway({} as never, {} as never, {} as never, redis, {} as never)
     gateway.afterInit({ use: jest.fn() } as unknown as Server)
     ;(gateway as any).server = { adapter: jest.fn() }
 
     expect(() => gateway.onModuleInit()).not.toThrow()
     expect(clients).toHaveLength(2)
-    // The pub client is created with retries disabled; the sub client
-    // inherits it through the no-override duplicate.
-    expect(clients[0].overrides).toMatchObject({ maxRetriesPerRequest: null })
+    // The pub client is created with the shared override set exactly — retries
+    // disabled AND auto-pipelining off, the pair that keeps fire-and-forget
+    // publishes rejection-free; the sub client inherits it through the
+    // no-override duplicate.
+    expect(clients[0].overrides).toEqual(SOCKET_IO_REDIS_CLIENT_OPTIONS)
+    expect(clients[0].overrides).toMatchObject({ maxRetriesPerRequest: null, enableAutoPipelining: false })
     expect(clients[1].overrides).toBeUndefined()
     for (const entry of clients) {
       expect(entry.client.listenerCount('error')).toBeGreaterThan(0)

@@ -175,7 +175,11 @@ export class TypedConfigService {
    * (ioredis default 20 first flushes queued commands on the 21st reconnect:
    * ~11.5s of reset-type outage, minutes in black-hole scenarios). 8 flushes
    * at ~2.3s — wide enough to ride a multi-second STANDARD_HA failover,
-   * short enough that callers never wait minutes.
+   * short enough that callers never wait minutes. The bound counts reconnect
+   * attempts, so it applies to reset-type outages; a connected-but-silent
+   * Redis generates none and is bounded by the keepalive probes instead.
+   * Callers override per need — the throttler keeps 20, the socket.io
+   * duplicates take null (they must never reject) and drop auto-pipelining.
    * @param overrides Optional overrides for the Redis configuration
    * @returns The Redis configuration
    */

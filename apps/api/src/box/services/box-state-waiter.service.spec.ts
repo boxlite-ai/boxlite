@@ -182,11 +182,15 @@ describe('BoxStateWaiterService', () => {
 
   // A freshFromInsert box was INSERTed by this request: the shared cache cannot
   // hold an entry yet, so the post-subscribe cached re-read would always be a
-  // cache miss plus a backfill SET. It is skipped entirely — the wait settles on
-  // the state event and the process never touches Redis for this box.
+  // cache miss plus a backfill SET. Once the subscription is already
+  // established (a previous wait warmed it), the re-read is skipped entirely —
+  // the wait settles on the state event and the process never touches Redis
+  // for this box.
   it('skips the cached re-read for a freshFromInsert snapshot and settles on the event', async () => {
     jest.useFakeTimers()
     const { waiter, subscriber, boxService } = makeWaiter()
+    // Warm the subscription the way a previous wait would have.
+    await (waiter as any).ensureSubscribed()
     const initial = { id: 'box-1', state: BoxState.CREATING, freshFromInsert: true }
     const pending = waiter.waitForStarted('box-1', 'org-1', 30, undefined, initial)
     await jest.advanceTimersByTimeAsync(0)
@@ -199,6 +203,36 @@ describe('BoxStateWaiterService', () => {
     jest.useRealTimers()
   })
 
+  // With the subscription still pending (a delayed SUBSCRIBE acknowledgement),
+  // events published before the ack are lost to pub/sub for good — the re-read
+  // is the only prompt recovery, so it runs even for a freshFromInsert snapshot
+  // and settles the wait before the 2s fresh-read backstop fires.
+  it('keeps the cached re-read while the subscription is still pending, even for freshFromInsert', async () => {
+    jest.useFakeTimers()
+    const { waiter, subscriber, boxService } = makeWaiter()
+    let resolveSubscribe!: (value: number) => void
+    subscriber.subscribe = jest
+      .fn()
+      .mockImplementation(() => new Promise<number>((resolve) => (resolveSubscribe = resolve)))
+    boxService.findOneByIdOrName.mockResolvedValue({ id: 'box-1', state: BoxState.STARTED })
+    const pending = waiter.waitForStarted('box-1', 'org-1', 30, undefined, {
+      id: 'box-1',
+      state: BoxState.CREATING,
+      freshFromInsert: true,
+    })
+    await jest.advanceTimersByTimeAsync(0)
+
+    resolveSubscribe(1)
+    await jest.advanceTimersByTimeAsync(0)
+    // The re-read ran on the cached lane despite freshFromInsert...
+    expect(boxService.findOneByIdOrName).toHaveBeenCalledTimes(1)
+    expect(boxService.findOneByIdOrName).toHaveBeenCalledWith('box-1', 'org-1')
+    // ...and settled the wait before the 2s fresh-read backstop could fire.
+    await expect(pending).resolves.toEqual({ id: 'box-1', state: BoxState.STARTED })
+    expect(boxService.findOneByIdOrName).toHaveBeenCalledTimes(1)
+    jest.useRealTimers()
+  })
+
   // The 2s fresh read stays armed as the only backstop: if the event is lost or
   // the box settles into a failed state without an event, the fresh read still
   // surfaces the true state, so skipping the cached re-read cannot strand the
@@ -206,6 +240,8 @@ describe('BoxStateWaiterService', () => {
   it('keeps the 2s fresh read as the only backstop for a freshFromInsert wait', async () => {
     jest.useFakeTimers()
     const { waiter, boxService } = makeWaiter()
+    // Warm the subscription the way a previous wait would have.
+    await (waiter as any).ensureSubscribed()
     const initial = { id: 'box-1', state: BoxState.CREATING, freshFromInsert: true }
     const pending = waiter.waitForStarted('box-1', 'org-1', 30, undefined, initial)
     await jest.advanceTimersByTimeAsync(0)

@@ -9,6 +9,7 @@ jest.mock('@socket.io/redis-emitter', () => ({
 
 import { Logger } from '@nestjs/common'
 import { NotificationRedisEmitter } from './notification-redis.emitter'
+import { SOCKET_IO_REDIS_CLIENT_OPTIONS } from '../gateways/socket-io-redis-options'
 
 // The emitter's publishes are fire-and-forget: a rejected publish would be an
 // unhandled rejection (fatal on Node >= 15), so the connection must be created
@@ -23,7 +24,8 @@ describe('NotificationRedisEmitter connection management', () => {
     const emitter = new NotificationRedisEmitter({ duplicate } as any)
 
     expect(() => emitter.onModuleInit()).not.toThrow()
-    expect(duplicate).toHaveBeenCalledWith({ maxRetriesPerRequest: null })
+    expect(duplicate).toHaveBeenCalledWith(SOCKET_IO_REDIS_CLIENT_OPTIONS)
+    expect(duplicate).toHaveBeenCalledWith({ maxRetriesPerRequest: null, enableAutoPipelining: false })
     expect(client.listenerCount('error')).toBeGreaterThan(0)
     jest.restoreAllMocks()
   })

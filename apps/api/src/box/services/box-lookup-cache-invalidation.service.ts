@@ -327,9 +327,13 @@ export class BoxLookupCacheInvalidationService {
     // the process lifetime, and every other failure just re-issues per key (DEL
     // is idempotent), which also restores the per-key failure accounting below.
     const keys = cacheIds.map((cacheId) => `${TYPEORM_CACHE_KEY_PREFIX}${cacheId}`)
+    // Both attempts share one deadline: against a connected-but-silent Redis
+    // the multi-key DEL can burn the whole budget, and a fresh budget for the
+    // per-key fallback would double the wait this caller pays.
+    const deadline = Date.now() + REDIS_DEADLINE_MS
     if (keys.length > 1 && this.multiKeyDelSupported) {
       try {
-        const deleted = await this.bounded(this.redis.del(...keys), 'Box lookup cache invalidation DEL')
+        const deleted = await this.bounded(this.redis.del(...keys), 'Box lookup cache invalidation DEL', deadline)
         if (typeof deleted === 'number') {
           this.logger.debug(successMessage)
           return
@@ -337,9 +341,7 @@ export class BoxLookupCacheInvalidationService {
       } catch (error) {
         if (error instanceof Error && /crossslot|split keyspace/i.test(error.message)) {
           this.multiKeyDelSupported = false
-          this.logger.warn(
-            'multi-key DEL rejected by the server; latching per-key DEL for the process lifetime',
-          )
+          this.logger.warn('multi-key DEL rejected by the server; latching per-key DEL for the process lifetime')
         }
       }
     }
@@ -355,7 +357,7 @@ export class BoxLookupCacheInvalidationService {
     // command-level failure — a replica's READONLY, a NOPERM — rides the
     // tuples while the promise itself succeeds, and would otherwise log as a
     // success.
-    return this.bounded(pipeline.exec(), 'Box lookup cache invalidation pipeline')
+    return this.bounded(pipeline.exec(), 'Box lookup cache invalidation pipeline', deadline)
       .then((results) => {
         const failedKeys: string[] = []
         keys.forEach((key, index) => {
@@ -380,11 +382,17 @@ export class BoxLookupCacheInvalidationService {
   /** Race a Redis command against a local deadline. The deadline rejects the
    * wait, not the command — a timed-out DEL may still have committed
    * server-side, and a rejection that lands after the deadline won must not
-   * surface as an unhandled rejection. */
-  private bounded<T>(operation: Promise<T>, description: string): Promise<T> {
+   * surface as an unhandled rejection. Callers that retry through a fallback
+   * pass one `deadlineAt` for every attempt, so a slow first attempt cannot
+   * extend the caller's total wait. */
+  private bounded<T>(
+    operation: Promise<T>,
+    description: string,
+    deadlineAt = Date.now() + REDIS_DEADLINE_MS,
+  ): Promise<T> {
     let timer: ReturnType<typeof setTimeout> | undefined
     const deadline = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error(`${description} timed out`)), REDIS_DEADLINE_MS)
+      timer = setTimeout(() => reject(new Error(`${description} timed out`)), Math.max(deadlineAt - Date.now(), 0))
     })
     operation.catch(() => undefined)
     return Promise.race([operation, deadline]).finally(() => clearTimeout(timer))

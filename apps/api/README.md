@@ -421,12 +421,18 @@ semantics:
   of N). Redis Cluster rejects multi-key DELs spanning slots with CROSSSLOT;
   the first such rejection latches the instance back onto the per-key pipeline
   for the process lifetime, and any other failure re-issues per key (DEL is
-  idempotent), which also restores the per-key failure accounting.
+  idempotent), which also restores the per-key failure accounting. Both
+  attempts share one 1s deadline, so a connected-but-silent Redis cannot
+  double the wait by burning a fresh budget per attempt.
 - The state waiter skips its post-subscribe cached re-read when the caller
   passes an `initialBox` stamped `freshFromInsert` (the create flow's just
-  INSERTed row): no cache entry can exist yet and no state transition can land
-  inside the subscribe window. The 2-second fresh-read timer stays armed as
-  the backstop, so correctness never depends on the skip.
+  INSERTed row) and the event subscription was already established when the
+  wait began: no cache entry can exist yet, and a warm subscription receives
+  every event published after the snapshot. When the subscription still has
+  to be set up — the first wait after boot, or after a failed subscription —
+  the re-read runs, because pub/sub loses events published before its
+  SUBSCRIBE acknowledgement lands. The 2-second fresh-read timer stays armed
+  as the backstop, so correctness never depends on the skip.
 - `RunnerService.findAvailableRunners` writes the candidate rows through to
   the per-id lookup and apiVersion caches (same anti-stale generation guard
   `findOne` uses), so BoxStartAction's re-read is served locally instead of a
@@ -448,19 +454,30 @@ it (business, throttler, the TypeORM cache client and `duplicate()`s):
 `keepAlive: 10000` arms kernel TCP probes — their traffic keeps LB/NAT flows
 alive (idle drops cannot strand a connection), while detecting a truly
 half-open peer depends on platform probe parameters and can take minutes;
-`maxRetriesPerRequest: 8` bounds an outage-issued command to ~2.3s of queued
-waiting (enough to ride a multi-second STANDARD_HA failover), converting
-silent hangs into the fast failures the existing deadline/catch paths already
-handle. `RedisConnectionManager` attaches
+`maxRetriesPerRequest: 8` bounds a command issued during a reset-type outage
+to ~2.3s of queued waiting — enough to ride a multi-second STANDARD_HA
+failover while converting closed-connection outages into the fast failures
+the existing deadline/catch paths already handle. The bound counts reconnect
+attempts, so it does not apply to a connected-but-silent Redis (LB blackhole,
+hung server): that case generates no reconnects and is bounded by the
+keepalive probes instead. The throttler client keeps an explicit
+`maxRetriesPerRequest: 20` — rate-limited endpoints have no catch around the
+storage INCR, so they stay slow-but-successful across a failover window
+instead of failing to 500s. `RedisConnectionManager` attaches
 structured error handlers (one warn per failure streak, reset on reconnect)
 to the two long-lived clients; the pub/sub subscribers created through
 `duplicate()` carry their own handlers at the creation sites. An
 application-level PING is available behind `REDIS_PING_INTERVAL_MS`
 (default off — kernel keepalive already prevents idle drops; enabling adds
 one PING per client per interval). The socket.io gateway/emitter duplicates
-override `maxRetriesPerRequest: null`: their publishes are fire-and-forget,
-and a rejected publish would be an unhandled rejection (fatal on Node >= 15)
-— broadcasts queue across failovers and drain on reconnect instead.
+override `maxRetriesPerRequest: null` and `enableAutoPipelining: false`
+(`SOCKET_IO_REDIS_CLIENT_OPTIONS`): their publishes are fire-and-forget, and
+a rejected publish would be an unhandled rejection (fatal on Node >= 15) —
+broadcasts queue across failovers and drain on reconnect instead.
+Auto-pipelining stays a business-client-only change: a pipelined batch that
+loses the connection after a partial reply rejects its remaining commands
+with `AbortError` immediately, a path no retry limit covers, and publishes
+are low-volume enough that one socket write each costs nothing.
 
 ## HTTP forwarding to runners
 
