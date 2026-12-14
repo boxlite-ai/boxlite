@@ -99,7 +99,7 @@ box = await runtime.create(options)
 print((await box.info()).cpus)  # 1.5; the guest sees 2 vCPUs
 ```
 
-| Input | Guest vCPUs | Linux host CPU bandwidth |
+| Input | Guest vCPUs | Requested Linux host CPU bandwidth |
 | --- | --- | --- |
 | Omitted/null | 1 | 1 CPU |
 | `2` or `2.0` | 2 | 2 CPUs |
@@ -117,15 +117,17 @@ Existing boxes created above the bundled kernel's ceiling still load and start w
 
 ### Host CPU quotas on Linux
 
-The shim, its vCPU and device threads, and its network work share one cgroup v2 CPU budget from guest startup onward.
+The Linux jailer tries to apply one cgroup v2 CPU budget to the shim, its vCPU and device threads, and its network work from guest startup onward.
 The period is 100 ms. For example, `cpus=0.125` sets `cpu.max` to `12500 100000`, and `cpus=1.5` sets it to `150000 100000`.
 
 Parallel work can exhaust the budget early and wait for the next period. Boot and device I/O also use this budget, so small allocations can hit existing timeouts.
 
 | Condition | Behavior |
 | --- | --- |
-| Execution host requirements | A writable cgroup v2 CPU controller and `cgroup.kill`; rootless operation needs CPU delegation |
-| Failed setup or verification | Startup fails before guest execution. The runtime logs the reason and cleans up the failed attempt. |
+| Fractional CPUs | Require a Linux execution host with the jailer enabled |
+| Host enforcement | Requires a writable cgroup v2 CPU controller and successful membership. Rootless users need CPU delegation. |
+| Quota unavailable or mismatched | Startup continues. The runtime records `degraded` with the reason. |
+| Verification | `verified` means the launch PID belongs to the Box cgroup and its `cpu.max` matches. A read failure produces `unverified` and allows startup. |
 | Local macOS execution | Fractional values return `Unsupported` |
 | macOS REST client | Can request fractional CPUs from a supporting Linux server; the client needs no local cgroup support |
 | Existing host limits | A tighter `max_cpu_time` quota still applies; its cumulative `RLIMIT_CPU` behavior is unchanged |
@@ -221,9 +223,7 @@ limits, the jailer replays all configured limits for that Box once so any
 earlier limits reset by the kernel are preserved. Concurrent callers that observed
 the same stale entry can share the refresh.
 
-Other write errors do not trigger a retry. With a required CPU quota, a failed
-`cpu.max` write or a second delegation change rejects startup. Other resource
-limit writes that still fail are logged as warnings.
+Other write errors do not trigger a retry. A failure to replace a stale Box cgroup still blocks startup.
 
 Jailer preparation uses a lightweight `SandboxContext` containing launch
 metadata such as resource limits. It does not build the filesystem or Unix

@@ -1814,5 +1814,5 @@ export LD_LIBRARY_PATH=/path/to/boxlite/target/release:$LD_LIBRARY_PATH
 
 CPU arguments and `CBoxInfo.cpus` use `double`; rebuild callers with the matching header and library.
 
-Linux caps aggregate CPU time for integer and fractional allocations. Fractional allocations round guest vCPUs upward and require a Linux execution host.
+The Linux jailer attempts a host CPU quota for all allocations. Fractional allocations round guest vCPUs upward and require a Linux execution host with the jailer enabled.
 See [CPU configuration](../../guides/resource-limits.md#cpu-configuration) for enforcement and error semantics.

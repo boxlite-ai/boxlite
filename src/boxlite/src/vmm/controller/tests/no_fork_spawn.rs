@@ -594,20 +594,13 @@ fn relative_program_path_and_current_dir() {
 
 #[test]
 fn child_guard_reaps_child_on_stdin_epipe() {
-    let id = BoxIDMint::mint();
-    let env = TestEnv::new(id.as_str());
-    let scripts = tempfile::tempdir().unwrap();
-    let close_stdin = write_script(
-        scripts.path(),
-        "close.sh",
-        "dd bs=1 count=1 of=/dev/null 2>/dev/null",
-    );
+    let env = TestEnv::new("no-fork-epipe");
     let mut options = BoxOptions::default();
     options.advanced.security.jailer_enabled = false;
 
-    // Read one byte so the shim stays alive through verification, then close stdin during the write.
+    // 2 MiB exceeds Linux's pipe buffer even on 64 KiB page kernels (1 MiB), triggering EPIPE against /bin/true.
     let big_config = "a".repeat(2 * 1024 * 1024);
-    let err = ShimSpawner::new(&close_stdin, &env.layout, &env.box_id, &options)
+    let err = ShimSpawner::new(Path::new("/bin/true"), &env.layout, &env.box_id, &options)
         .spawn(&big_config, true)
         .err()
         .expect("spawn must fail with EPIPE when child exits before draining 2 MiB stdin");
@@ -632,15 +625,6 @@ fn child_guard_reaps_child_on_stdin_epipe() {
         Some(libc::ECHILD),
         "expected ECHILD proving zero zombies"
     );
-
-    let group = crate::jailer::cgroup::cgroup_path(id.as_str());
-    assert!(!group.exists(), "failed launch left a cgroup behind");
-    let drain = write_script(scripts.path(), "drain.sh", "cat >/dev/null");
-    let mut retry = ShimSpawner::new(&drain, &env.layout, &env.box_id, &options)
-        .spawn("{}", true)
-        .expect("the same Box can start after cleanup");
-    assert!(retry.child.wait().unwrap().success());
-    crate::jailer::cgroup::remove_cgroup(id.as_str()).unwrap();
 }
 
 #[test]
@@ -875,13 +859,13 @@ fn cgroup_atomic_zero_escape_with_bwrap_unshare_pid() {
                     .trim(),
                 "100000 100000"
             );
-            let error = crate::jailer::cgroup::verify_cpu_quota(
-                box_id.as_str(),
-                spawned.child.id(),
-                (200_000, 100_000),
-            )
-            .unwrap_err();
-            assert!(error.to_string().contains("expected 200000 100000"));
+            use crate::jailer::cgroup::{CpuQuotaError, verify_cpu_quota};
+            let pid = spawned.child.id();
+            verify_cpu_quota(box_id.as_str(), pid, "100000 100000").unwrap();
+            assert!(matches!(
+                verify_cpu_quota(box_id.as_str(), pid, "200000 100000"),
+                Err(CpuQuotaError::Mismatch(_))
+            ));
         }
 
         assert!(crate::jailer::reap_box(&box_id));

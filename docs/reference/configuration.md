@@ -276,7 +276,7 @@ processes. Both lists default to empty, preserving BoxLite's Docker-compatible
 ### `cpus: float`
 
 CPU allocation, default `1`, from `0.125` to `16` with the bundled kernel, in increments of `0.001`.
-The guest sees `ceil(cpus)` virtual CPUs. On Linux the allocation also caps aggregate CPU time for the Box on the host.
+The guest sees `ceil(cpus)` virtual CPUs. The Linux jailer also tries to cap aggregate CPU time for the Box on the host.
 
 ```python
 cpus=0.5  # 1 guest vCPU, half a CPU of aggregate time
@@ -284,7 +284,7 @@ cpus=1.5  # 2 guest vCPUs, 1.5 CPUs of aggregate time
 cpus=2    # 2 guest vCPUs, 2 CPUs of aggregate time on Linux
 ```
 
-Linux verifies writable cgroup v2 CPU limits and the shim's membership before starting the guest.
+The runtime checks cgroup membership and `cpu.max` on Linux. Missing CPU delegation or a failed quota check is logged and allows startup.
 Fractional allocations require the Linux jailer.
 
 Local macOS accepts integers. A macOS REST client can request fractional values from a Linux server.

@@ -366,8 +366,6 @@ impl JailerBuilder {
         Ok(Jailer {
             sandbox,
             security: self.security,
-            #[cfg(target_os = "linux")]
-            cpu_max: None,
             volumes: self.volumes,
             mounts: self.mounts,
             box_id,
