@@ -264,19 +264,22 @@ export class BoxStateWaiterService implements OnModuleDestroy {
       // already fired. Each branch resolves its own rejection, so a failure
       // landing after the deadline won cannot surface as unhandled.
       const read = await Promise.race([
-        this.boxService
-          .findOneByIdOrName(boxId, organizationId)
-          .then(
-            async (box): Promise<TimedOutDiagnosticRead> => ({
-              box,
-              progress: (await this.toBoxDto(box)).progress,
-              error: undefined,
-            }),
-            (error): TimedOutDiagnosticRead => ({ box: undefined, progress: undefined, error }),
-          ),
+        this.boxService.findOneByIdOrName(boxId, organizationId).then(
+          async (box): Promise<TimedOutDiagnosticRead> => ({
+            box,
+            progress: (await this.toBoxDto(box)).progress,
+            error: undefined,
+          }),
+          (error): TimedOutDiagnosticRead => ({ box: undefined, progress: undefined, error }),
+        ),
         new Promise<TimedOutDiagnosticRead>((resolve) => {
           deadline = setTimeout(
-            () => resolve({ box: undefined, progress: undefined, error: new Error(`diagnostic read exceeded its deadline`) }),
+            () =>
+              resolve({
+                box: undefined,
+                progress: undefined,
+                error: new Error(`diagnostic read exceeded its deadline`),
+              }),
             TIMED_OUT_DIAGNOSTIC_READ_DEADLINE_MS,
           )
         }),

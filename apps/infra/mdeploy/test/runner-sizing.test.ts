@@ -125,12 +125,15 @@ test('GCP dev stages OpenCode through the Runner assignment and existing bucket 
       checksumUrl: 'gs://artifacts/runner/commit/runner.tar.gz.sha256',
     },
   })
-  const assignment = resources.get('RunnerBinary')!
+  const assignment = resources.get('RunnerBinary')
+  const grant = resources.get('RunnerArtifactsRead')
+  assert.ok(assignment)
+  assert.ok(grant)
   const policy = assignment.args.osPolicies.find((policy: any) => policy.id === 'runner-opencode')
   const script = policy.resourceGroups[0].resources[0].exec.enforce.script
   assert.ok(script.includes(`gs://artifacts/${OPEN_CODE_ARTIFACT.prefix}/${OPEN_CODE_ARTIFACT.name}`))
-  assert.equal(resources.get('RunnerArtifactsRead')!.args.role, 'roles/storage.objectViewer')
-  assert.ok(resources.get('RunnerArtifactsRead')!.args.condition.expression.includes('/objects/runner/'))
+  assert.equal(grant.args.role, 'roles/storage.objectViewer')
+  assert.ok(grant.args.condition.expression.includes('/objects/runner/'))
   assert.ok(assignment.options.dependsOn.some((dependency: any) => dependency.id.value === 'RunnerArtifactsRead'))
 })
 

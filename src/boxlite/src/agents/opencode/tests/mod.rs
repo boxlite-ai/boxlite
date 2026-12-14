@@ -1252,6 +1252,148 @@ fn only_verified_versions_are_accepted() {
     }
 }
 
+#[tokio::test]
+async fn managed_directory_requires_a_read_only_runner_mount_without_probing_path() {
+    use super::MANAGED_DIRECTORY as DIR;
+    let tools = tempfile::tempdir().unwrap();
+    let mountinfo = tools.path().join("mountinfo");
+    let tag = "opencode";
+    for (path, options, fs, source, expected) in [
+        (DIR, "ro", "virtiofs", tag, Some(DIR)),
+        (DIR, "rw", "virtiofs", tag, None),
+        (DIR, "ro", "virtiofs", "other", None),
+        (DIR, "ro", "tmpfs", tag, None),
+        ("/other", "ro", "virtiofs", tag, None),
+    ] {
+        std::fs::write(
+            &mountinfo,
+            format!("1 2 0:3 / {path} {options},relatime - {fs} {source} rw\n"),
+        )
+        .unwrap();
+        let selected = managed_binary_directory(|command: BoxCommand| {
+            assert!(command.args[1].contains("/proc/self/mountinfo"));
+            let script = command.args[1].replace("/proc/self/mountinfo", "\"$MOUNTINFO\"");
+            let output = std::process::Command::new(&command.command)
+                .args(["-c", &script])
+                .env("MOUNTINFO", &mountinfo)
+                .output()
+                .unwrap();
+            std::future::ready(Ok((
+                output.status.code().unwrap(),
+                String::from_utf8(output.stdout).unwrap(),
+            )))
+        })
+        .await
+        .unwrap();
+        assert_eq!(selected, expected, "{path} {options} {fs} {source}");
+    }
+}
+
+struct LocalShell<'a> {
+    home: Option<&'a std::path::Path>,
+}
+#[async_trait]
+impl ServiceCommands for LocalShell<'_> {
+    async fn execute(&self, command: BoxCommand) -> BoxliteResult<(i32, String)> {
+        let mut process = tokio::process::Command::new("/bin/sh");
+        assert_eq!(command.command, "sh");
+        process.args(command.args).env_remove("XDG_STATE_HOME");
+        if let Some(home) = self.home {
+            process.env("HOME", home).env("PATH", "/usr/bin:/bin");
+        } else {
+            process.env_remove("HOME").env("PATH", "");
+        }
+        let output = process.output().await?;
+        Ok((
+            output.status.code().unwrap(),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+        ))
+    }
+}
+#[tokio::test]
+async fn service_connect_runs_the_selected_cli_and_checks_the_started_endpoint() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir().unwrap();
+    let shell = LocalShell {
+        home: Some(home.path()),
+    };
+    let cli = home.path().join("opencode");
+    std::fs::write(
+        &cli,
+        r#"#!/bin/sh
+case "$*" in
+  "service get remote") echo false ;;
+  "service get hostname") echo 0.0.0.0 ;;
+  "service get port") echo 47096 ;;
+  "service get password") echo secret ;;
+  "service start") echo started > "$HOME/start"; echo http://0.0.0.0:47096 ;;
+  *) exit 1 ;;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let network = Arc::new(ScriptedServer {
+        responses: Mutex::new([String::new(), ok(json!({"version": SUPPORTED_VERSION}))].into()),
+        ..Default::default()
+    });
+    Server::connect(&shell, network.clone(), home.path().to_str())
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(home.path().join("start")).unwrap(),
+        "started\n"
+    );
+    assert_eq!(network.requests.lock().unwrap().len(), 2);
+    std::fs::remove_file(cli).unwrap();
+    let error = Server::connect(&shell, network, None).await.unwrap_err();
+    assert!(
+        matches!(error, BoxliteError::Execution(message) if message.contains("could not prepare"))
+    );
+}
+
+#[tokio::test]
+async fn service_start_reports_launcher_errors_and_refuses_foreign_endpoints() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir().unwrap();
+    let commands = LocalShell {
+        home: Some(home.path()),
+    };
+    let server = Server::new(
+        Arc::new(ScriptedServer::default()),
+        &uuid::Uuid::new_v4().to_string(),
+    );
+    let shell = Shell {
+        bin_dir: home.path().to_str(),
+    };
+    let cli = home.path().join("opencode");
+    std::fs::write(&cli, "#!/bin/sh\necho 'cannot bind port' >&2\nexit 23\n").unwrap();
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let error = server.start(&commands, &shell).await.unwrap_err();
+    assert!(
+        matches!(error, BoxliteError::Execution(message) if message.contains("exit code 23") && message.contains("cannot bind port"))
+    );
+    std::fs::write(cli, "#!/bin/sh\necho http://127.0.0.1:9999\n").unwrap();
+    let error = server.start(&commands, &shell).await.unwrap_err();
+    assert!(
+        matches!(error, BoxliteError::InvalidState(message) if message.contains("127.0.0.1:9999"))
+    );
+}
+
+#[tokio::test]
+async fn service_start_reports_missing_home_before_invoking_the_cli() {
+    let commands = LocalShell { home: None };
+    let server = Server::new(
+        Arc::new(ScriptedServer::default()),
+        &uuid::Uuid::new_v4().to_string(),
+    );
+    let error = server
+        .start(&commands, &Shell { bin_dir: None })
+        .await
+        .unwrap_err();
+    assert!(matches!(error, BoxliteError::InvalidState(message) if message.contains("Set HOME")));
+}
+
 #[test]
 fn service_shell_exports_the_box_users_home() {
     use std::os::unix::fs::PermissionsExt;
@@ -1304,6 +1446,11 @@ fn service_shell_exports_the_box_users_home() {
         .env("PATH", format!("{}:/bin:/usr/bin", tools.path().display()))
         .env_remove("HOME")
         .env_remove("XDG_STATE_HOME");
+    let output = process.output().unwrap();
+    assert_eq!(output.status.code(), Some(78));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "missing-home\n");
+
+    std::fs::write(&id, "#!/bin/sh\nexit 1\n").unwrap();
     let output = process.output().unwrap();
     assert_eq!(output.status.code(), Some(78));
     assert_eq!(String::from_utf8_lossy(&output.stdout), "missing-home\n");

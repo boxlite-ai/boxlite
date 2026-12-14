@@ -72,6 +72,14 @@ failure through `on_open` with a null handle.
 Unsupported calls do not return an agent or turn. C getters clear output pointers
 on failure.
 
+### OpenCode on a provisioned Runner
+
+On [GCP dev Runners](../../apps/infra/docs/runners.md#managed-opencode-on-gcp-dev),
+ordinary and privileged libkrun Boxes mount OpenCode read-only at startup.
+`agents.create("opencode")` uses that copy ahead of any image installation.
+The image still needs compatible Linux x64 libraries, `sh`, `sed`, `tr` and `rm`.
+Provide model configuration, credentials and network access as usual.
+
 ### OpenCode on a local runtime
 
 Rust, Python, Node.js, the CLI, C and Go calls on a local runtime forward agents to OpenCode 2.2 inside the Box

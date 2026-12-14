@@ -369,8 +369,7 @@ export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown
       let { box, checkpointState } = committed ?? (await this.boxRepository.findWithCheckpointState(boxId))
       const fenceCommittedCreate = committed?.createJobFence === true && committed.box.state === BoxState.UNKNOWN
       const fenceCommittedDestroy =
-        committed?.destroyJobFence === true &&
-        ![BoxState.ARCHIVED, BoxState.DESTROYED].includes(committed.box.state)
+        committed?.destroyJobFence === true && ![BoxState.ARCHIVED, BoxState.DESTROYED].includes(committed.box.state)
       let snapshotUnvalidated = committed !== undefined && !fenceCommittedCreate && !fenceCommittedDestroy
 
       // Checkpoint import commits its configuration before ordinary lifecycle
@@ -433,9 +432,7 @@ export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown
             // the same pattern the v0 create fallback uses. Other conflicts,
             // and non-fenced syncs, keep the break.
             if (fenceCommittedCreate || fenceCommittedDestroy) {
-              this.logger.warn(
-                `Box ${boxId} lost a job-fenced race during sync, retrying with the live row`,
-              )
+              this.logger.warn(`Box ${boxId} lost a job-fenced race during sync, retrying with the live row`)
               const live = await this.boxRepository.findWithCheckpointState(boxId)
               if (live.checkpointState?.activeJobId) return
               box = live.box

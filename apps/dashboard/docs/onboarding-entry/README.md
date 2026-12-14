@@ -12,9 +12,9 @@ Session checks and authentication errors stay inside this shell. Returning users
 do not repeat registration consent. Existing accounts
 enter Boxes; explicit resource links retain their destination and admit the Console
 for later navigation within the same user and organization. Entry matching follows
-the router's case-insensitive and trailing-slash semantics, including Welcome's
-setup header. The existing owner,
-resource-presence, and local-dismissal policy determines whether to open Welcome.
+the router's case-insensitive and trailing-slash semantics. An owner whose
+organization has no Boxes enters Quickstart instead; the organization's Box count
+decides, not browser storage.
 
 The entry decision is scoped to user and organization. A newly mounted decision
 waits for a fresh read, including when cached data exists. After admission, changing
@@ -32,10 +32,12 @@ The widget's red test notice is expected. No real account or resource is created
 Auth0 and production Siteverify were not exercised by this preview.
 
 Use `?scenario=confirm` for a delayed account confirmation after clicking Create
-account, `?scenario=prepare` for a delayed organization read, `?scenario=error` for
-one failed organization read (Try again recovers), or `?scenario=welcome` for the
-organization naming form. Reopen the preview URL to restart; refreshing a redirected
-Dashboard URL opens the regular mock console instead.
+account, or `?scenario=prepare` for a delayed organization read. `?scenario=error`
+shows one failed organization read that Try again recovers.
+
+`?scenario=welcome` opens the retired `/dashboard/welcome` link, which redirects to
+Quickstart. Reopen the preview URL to restart; refreshing a redirected Dashboard URL
+opens the regular mock console instead.
 
 ## Screenshots
 
@@ -53,12 +55,6 @@ The before view uses main at `666d436a5`; all other views use this change.
 | Preparation                                           | Recoverable error                                   |
 | ----------------------------------------------------- | --------------------------------------------------- |
 | ![Preparing organization](preparing-organization.png) | ![Organization read failed](organization-error.png) |
-
-| Organization naming                 | Use case                  |
-| ----------------------------------- | ------------------------- |
-| ![Organization naming](welcome.png) | ![Use case](use-case.png) |
-
-![Credits, mock payment fixture](credits.png)
 
 ![Mobile verification](verification-mobile.png)
 

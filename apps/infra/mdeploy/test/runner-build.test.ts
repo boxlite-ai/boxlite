@@ -426,8 +426,7 @@ test('GCP dev stages the pinned OpenCode archive independently of the commit Run
   ])
 
   calls.length = 0
-  assert.equal(await run({ checksum: '0'.repeat(64) }), 0)
-  assert.ok(logs.some((line) => line.includes('OpenCode archive SHA-256 mismatch')))
+  await assert.rejects(() => run({ checksum: '0'.repeat(64) }), /OpenCode archive SHA-256 mismatch/)
   assert.ok(!calls.some((call) => call.includes('cp')))
 
   calls.length = 0

@@ -13,6 +13,13 @@ const installer = fileURLToPath(new URL('../runner-opencode/install-opencode.sh'
 const license = fileURLToPath(new URL('../runner-opencode/opencode.LICENSE', import.meta.url))
 const digest = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex')
 
+function requiresTools(...tools: string[]) {
+  const missing = tools.filter((tool) => !spawnSync(tool, ['--version'], { encoding: 'utf8' }).stdout?.includes('GNU coreutils'))
+  return missing.length ? { skip: `GNU coreutils required: ${missing.join(', ')}` } : {}
+}
+
+const checksumTools = requiresTools('sha256sum')
+
 const fixture = (t: TestContext) => {
   const root = mkdtempSync(join(tmpdir(), 'runner-opencode-'))
   t.after(() => rmSync(root, { recursive: true, force: true }))
@@ -45,7 +52,7 @@ const fixture = (t: TestContext) => {
   return { archive, bin, bytes, destination, executable, run }
 }
 
-test('the staged archive installs a read-only executable, receipt and license', (t) => {
+test('the staged archive installs a read-only executable, receipt and license', checksumTools, (t) => {
   const f = fixture(t)
   const build = f.run()
   assert.equal(build.status, 0, build.stderr)
@@ -68,7 +75,7 @@ for (const [variable, reason] of [
   ['OPENCODE_ARCHIVE_SHA256', 'archive'],
   ['OPENCODE_EXECUTABLE_SHA256', 'executable'],
 ] as const) {
-  test(`a mismatched ${reason} prevents installation`, (t) => {
+  test(`a mismatched ${reason} prevents installation`, checksumTools, (t) => {
     const f = fixture(t)
     const build = f.run({ [variable]: '0'.repeat(64) })
     assert.notEqual(build.status, 0)
@@ -77,14 +84,18 @@ for (const [variable, reason] of [
   })
 }
 
-test('dev host policy retries an unavailable archive and reuses the verified install', (t) => {
+test('dev host policy retries an unavailable archive and reuses the verified install', requiresTools('sha256sum', 'timeout'), (t) => {
   const f = fixture(t)
   const bucket = 'boxlite-dev-artifacts'
   const scripts = renderStagedOpenCodePolicy(bucket)
+  const mountDir = join(f.destination, 'mounts')
+  const mount = join(mountDir, 'opencode.json')
   const archiveHash = digest(readFileSync(f.archive))
   const policy = (phase: 'validate' | 'enforce') =>
     scripts[phase]
-      .replaceAll('/opt/boxlite/agents/opencode', f.destination)
+      .replaceAll('/opt/boxlite/agents/opencode/', `${f.destination}/`)
+      .replaceAll("bash \"$work/install.sh\" '/opt/boxlite/agents/opencode'", `bash "$work/install.sh" '${f.destination}'`)
+      .replaceAll('/opt/boxlite/readonly-mounts.d', mountDir)
       .replaceAll(openCode.archiveSha256, archiveHash)
       .replaceAll(openCode.executableSha256, digest(f.bytes))
   writeFileSync(
@@ -105,13 +116,26 @@ cp -- "$ARCHIVE_FIXTURE" "$4"
   const missing = join(f.destination, 'missing.tar.gz')
   assert.equal(runPolicy('validate').status, 101)
   const failed = runPolicy('enforce', missing)
-  assert.equal(failed.status, 100, failed.stderr)
+  assert.equal(failed.status, 1, failed.stderr)
   assert.match(failed.stdout, /unavailable.*retry/)
+  assert.throws(() => statSync(mount), { code: 'ENOENT' })
   assert.equal(runPolicy('validate').status, 101)
 
   const installed = runPolicy('enforce')
   assert.equal(installed.status, 100, installed.stderr)
   assert.match(installed.stdout, /Installed managed OpenCode/, installed.stderr)
+  const descriptor = readFileSync(mount, 'utf8')
+  assert.deepEqual(JSON.parse(descriptor), {
+    source: join(f.destination, openCode.version, openCode.platform),
+    target: '/opt/boxlite/agents/opencode',
+    executable: 'opencode',
+    sha256: digest(f.bytes),
+  })
+  assert.equal(statSync(mount).mode & 0o777, 0o444)
+  rmSync(mount)
+  assert.equal(runPolicy('validate').status, 101)
+  assert.equal(runPolicy('enforce', missing).status, 100)
+  assert.equal(readFileSync(mount, 'utf8'), descriptor)
   assert.deepEqual(readFileSync(f.executable), f.bytes)
   assert.equal(statSync(f.executable).mode & 0o777, 0o555)
   assert.equal(runPolicy('validate').status, 100)

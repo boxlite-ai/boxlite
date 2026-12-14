@@ -93,7 +93,6 @@ pub struct ContainerInitConfig {
     /// Box limits the guest writes to the container cgroup.
     pub resources: ContainerResources,
     pub advanced: ContainerAdvancedConfig,
-    pub mount_managed_opencode: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -125,7 +124,6 @@ impl From<ContainerInitConfig> for ContainerInitRequest {
             devices,
             resources,
             advanced,
-            mount_managed_opencode,
         } = config;
 
         let proto_config = ProtoContainerConfig {
@@ -221,7 +219,6 @@ impl From<ContainerInitConfig> for ContainerInitRequest {
             execution_id: container_id,
             devices,
             resources: Some(resources),
-            mount_managed_opencode,
         }
     }
 }
@@ -731,7 +728,6 @@ mod tests {
                 devices: Vec::new(),
                 resources: ContainerResources::default(),
                 advanced: ContainerAdvancedConfig::default(),
-                mount_managed_opencode: false,
             })
             .await
             .unwrap();
@@ -783,7 +779,6 @@ mod tests {
                     memory_limit_bytes: 3 << 30,
                     pids_limit: 0,
                 },
-                mount_managed_opencode: false,
                 advanced: ContainerAdvancedConfig {
                     capabilities: crate::runtime::advanced_options::ContainerCapabilities {
                         add: vec!["ALL".into()],
@@ -865,7 +860,6 @@ mod tests {
                     devices: Vec::new(),
                     resources: ContainerResources::default(),
                     advanced: ContainerAdvancedConfig::default(),
-                    mount_managed_opencode: false,
                 })
                 .await
                 .expect_err("injected guest error must reach the caller");

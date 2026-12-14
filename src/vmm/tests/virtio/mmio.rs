@@ -70,6 +70,7 @@ struct DeviceState {
     reads: Vec<(u64, usize)>,
     writes: Vec<(u64, Vec<u8>)>,
     set_features_calls: usize,
+    requires_activation: bool,
     log_set_features: bool,
     activation: Option<ActivationContext>,
     events: Vec<DeviceEvent>,
@@ -195,6 +196,10 @@ impl VirtioDevice for TransportDevice {
         state.restored_snapshot = Some(snapshot);
         state.restored_ctx = Some(ctx);
         Ok(())
+    }
+
+    fn snapshot_requires_activation(&self) -> bool {
+        self.state.lock().unwrap().requires_activation
     }
 }
 
@@ -1155,6 +1160,39 @@ fn inactive_transport_snapshot_roundtrips_negotiating_features_ok_and_failed_sta
         assert_eq!(dst.read(0x070) as u8, saved.interrupt.device_status);
         assert_eq!(dst.transport.save_state().unwrap(), saved);
     }
+}
+
+#[test]
+fn transport_refuses_to_save_or_restore_an_inactive_device_that_requires_activation() {
+    // A filesystem holds open handles only once active; an inactive record
+    // could not carry them, so the transport refuses instead of writing a
+    // snapshot that silently drops the session.
+    let mut src = make(spec(0b111));
+    src.state.lock().unwrap().requires_activation = true;
+    src.negotiate_with(VERSION_1 | 0b101);
+    assert!(matches!(
+        src.transport.save_state(),
+        Err(SnapshotError::InvalidState(
+            "inactive device requires activation to snapshot"
+        ))
+    ));
+
+    // The same device refuses an inactive record saved by another build.
+    let mut other = make(spec(0b111));
+    other.negotiate_with(VERSION_1 | 0b101);
+    let saved = postcard_roundtrip(&other.transport.save_state().unwrap());
+    assert!(!saved.active);
+    let mut dst = make(spec(0b111));
+    dst.state.lock().unwrap().requires_activation = true;
+    dst.state.lock().unwrap().log_set_features = true;
+    assert!(matches!(
+        dst.transport.restore_state(saved),
+        Err(SnapshotError::InvalidState(
+            "inactive snapshot of a device that requires activation"
+        ))
+    ));
+    assert_eq!(dst.status(), 0);
+    assert!(dst.log.lock().unwrap().is_empty());
 }
 
 #[test]

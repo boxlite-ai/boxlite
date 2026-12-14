@@ -366,9 +366,9 @@ describe('ImageResolverService', () => {
       const { repository, createQueryBuilder } = makeRepository(undefined)
       const builder = repository.createQueryBuilder('version')
       const releases: Array<(row: Record<string, string>) => void> = []
-      jest.mocked(builder.getRawOne).mockImplementation(
-        () => new Promise((resolve) => releases.push(resolve)) as Promise<Record<string, string>>,
-      )
+      jest
+        .mocked(builder.getRawOne)
+        .mockImplementation(() => new Promise((resolve) => releases.push(resolve)) as Promise<Record<string, string>>)
       const service = new ImageResolverService(repository, noLogins)
       const first = service.resolve(organization, 'quay.io/acme/app:v1')
       await Promise.resolve()

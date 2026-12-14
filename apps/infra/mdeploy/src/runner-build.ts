@@ -67,7 +67,7 @@ const USAGE = [
   '',
   'Builds a runner from this checkout and stages it for its commit, so a deploy',
   'can install an unreleased change. The checkout must be clean.',
-  'GCP dev also stages the optional managed OpenCode archive.',
+  'GCP dev also stages the required managed OpenCode archive.',
   '',
   '--check answers whether that commit is staged already and builds nothing:',
   '`staged=complete|absent` and `address=<prefix>` on stdout, for a caller that',
@@ -410,7 +410,7 @@ const projectOf = (scope: { project?: string | null }, stage: string): string =>
 }
 
 // The existing workflow runs runner:build for a missing artifact. Include OpenCode
-// in that check so a failed optional upload is retried even with a cached binary.
+// in that check so a failed upload is retried even with a cached binary.
 const stageManagedOpenCode = ({
   destination,
   checking,
@@ -426,32 +426,27 @@ const stageManagedOpenCode = ({
   makeWorkDirectory: () => string
   removeWorkDirectory: (path: string) => void
 }): boolean => {
-  try {
-    if (destination.publishedAlready() === 'complete') return true
-    if (checking) return false
+  if (destination.publishedAlready() === 'complete') return true
+  if (checking) return false
 
-    const { name } = OPEN_CODE_ARTIFACT
-    const work = makeWorkDirectory()
-    try {
-      const archive = join(work, name)
-      must(run, 'timeout', [
-        '--kill-after=5s', '120s', 'curl',
-        '--fail', '--silent', '--show-error', '--location',
-        '--proto', '=https', '--proto-redir', '=https',
-        '--connect-timeout', '10', '--max-time', '90', '--max-filesize', '134217728',
-        '--retry', '2', '--output', archive, openCode.url,
-      ], `downloading OpenCode ${openCode.version}`)
-      const sha256 = must(run, 'sha256sum', [archive], 'checking the OpenCode archive').split(/\s/, 1)[0]
-      if (sha256 !== openCode.archiveSha256) throw new RunnerBuildError('OpenCode archive SHA-256 mismatch')
-      destination.put(name, archive)
-      log(`Staged verified OpenCode ${openCode.version} at ${destination.address}/${name}`)
-      return true
-    } finally {
-      removeWorkDirectory(work)
-    }
-  } catch (error) {
-    log(`Warning: Could not stage managed OpenCode ${openCode.version}: ${error}`)
-    return false
+  const { name } = OPEN_CODE_ARTIFACT
+  const work = makeWorkDirectory()
+  try {
+    const archive = join(work, name)
+    must(run, 'timeout', [
+      '--kill-after=5s', '120s', 'curl',
+      '--fail', '--silent', '--show-error', '--location',
+      '--proto', '=https', '--proto-redir', '=https',
+      '--connect-timeout', '10', '--max-time', '90', '--max-filesize', '134217728',
+      '--retry', '2', '--output', archive, openCode.url,
+    ], `downloading OpenCode ${openCode.version}`)
+    const sha256 = must(run, 'sha256sum', [archive], 'checking the OpenCode archive').split(/\s/, 1)[0]
+    if (sha256 !== openCode.archiveSha256) throw new RunnerBuildError('OpenCode archive SHA-256 mismatch')
+    destination.put(name, archive)
+    log(`Staged verified OpenCode ${openCode.version} at ${destination.address}/${name}`)
+    return true
+  } finally {
+    removeWorkDirectory(work)
   }
 }
 

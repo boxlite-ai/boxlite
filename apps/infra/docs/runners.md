@@ -44,19 +44,25 @@ digests before installing the program, license and checksum receipt under
 See [OS Config policies](https://docs.cloud.google.com/compute/vm-manager/docs/os-policies)
 and [Cloud Storage write preconditions](https://docs.cloud.google.com/storage/docs/request-preconditions).
 
-The build step warns if staging fails and is retried by another dev deployment.
-The host policy logs installation failures under the `boxlite-opencode` journal tag
-and retries on a later policy check.
-Ordinary Box startup can proceed while OpenCode is unavailable. After a host
-reports a successful installation, use a new Box or cold-start an existing Box
-to pick up the share.
+The build fails if staging fails. A Runner must pass the runner-opencode OS
+policy before rollout advances. Check the boxlite-opencode journal tag for
+installation errors. OS Config retries on a later policy check.
 
-Each eligible libkrun Box gets the Runner directory as a read-only share when its VM starts.
-The guest attaches the share at `/opt/boxlite/opencode/2.2.2` before the workload starts.
-If the guest finds a conflicting path or cannot mount the share, ordinary Box startup continues.
-If the VM fails to boot with the optional share, the Runner stops the failed attempt and tries once without it.
+After installation the Runner policy atomically publishes `/opt/boxlite/readonly-mounts.d/opencode.json`. It selects the host directory, executable, pinned digest and stable destination `/opt/boxlite/agents/opencode`. The filename identifies the share. The runtime accepts only root-owned configuration and sources protected against group and other writes.
 
-The first Agent call starts OpenCode inside that Box. An OpenCode 2.2.2 already available on the Box's PATH takes precedence.
+Each libkrun VM, including privileged Boxes and Docker-in-Docker Boxes, reads the current host's read-only mounts at startup. The Box record stores no Runner paths for these mounts. Cold starts pick up changes on the current Runner, including after migration. Reconnecting to a running VM keeps its existing mounts.
+
+```text
+Runner policy → verified directory and mount descriptor
+              → VM startup → Guest.Init → read-only container bind
+              → first Agent call → Box-local OpenCode service
+```
+
+Guest.Init mounts the share alongside required volumes. Reserve the destination for the Runner. An overlapping user volume or a mount failure stops Box startup. Privileged processes can change the mount view inside their own Box. The host export remains read-only.
+
+The first Agent call uses the mounted executable even if the image supplies OpenCode on PATH. The image still needs a compatible Linux x64 environment, sh and the service utilities.
+Run `make test:integration:managed-opencode` on a provisioned Linux x64 Runner to test the bind, a model turn, its event stream and cold restart in both ordinary and privileged Debian Boxes without preinstalled OpenCode.
+
 The shared directory contains the executable and its license. Each Box stores its own configuration, sessions and workspace.
 
 ## Build and promote

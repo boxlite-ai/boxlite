@@ -7,6 +7,9 @@ outputs:
   version:
     description: Full text after the matching title prefix.
     value: ${{ steps.classify.outputs.version }}
+  pull-number:
+    description: The owning PR number for a merge queue entry.
+    value: ${{ steps.classify.outputs.pull-number }}
 runs:
   using: composite
   steps:
@@ -22,8 +25,10 @@ runs:
             const ref = context.payload.merge_group.head_ref
             const match = /^refs\/heads\/gh-readonly-queue\/.+\/pr-([1-9]\d*)-[0-9a-f]{40}$/.exec(ref)
             if (!match) throw new Error('Cannot identify the pull request from the merge queue ref')
-            const { data } = await github.rest.pulls.get({ ...context.repo, pull_number: Number(match[1]) })
+            const pullNumber = Number(match[1])
+            const { data } = await github.rest.pulls.get({ ...context.repo, pull_number: pullNumber })
             title = data.title
+            core.setOutput('pull-number', pullNumber)
           }
           if (typeof title !== 'string' || !title.length) throw new Error('Missing pull request title')
           const prefix = 'chore(release): bump version to '
