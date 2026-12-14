@@ -357,8 +357,10 @@ udevadm trigger --name-match=kvm || true`,
     const build = request.binary.transport === 'gcs'
     const consumers = new Set(recorded.filter(r => r.dependencies?.includes(artifactGrant)).map(r => r.urn))
     const hasGrant = recorded.some(r => r.urn === artifactGrant)
+    // A VM may still be running a script fetched before the metadata write.
+    const awaitingStartup = startup.phase === 'confirm-startup' || (startup.phase === 'boot' && !startup.preview)
     const staged =
-      ((preserveBootGrant || startup.manualBoot?.retainGrant) && hasGrant) || (!preservePolicyGrant && build)
+      ((preserveBootGrant || awaitingStartup) && hasGrant) || (!preservePolicyGrant && build)
         ? [
             new gcp.storage.BucketIAMMember('RunnerArtifactsRead', {
               bucket: artifactsBucket,
@@ -758,6 +760,7 @@ udevadm trigger --name-match=kvm || true`,
       binary: request.binary,
       port: RUNNER_PORT,
       requireServingVersion: Boolean(request.deploySecretFetch),
+      waitForStartup: startup.phase === 'confirm-startup',
     })
     const thpStep = {
       id: 'configure-thp',
@@ -781,7 +784,7 @@ udevadm trigger --name-match=kvm || true`,
     // before configure-thp on the current host, while a configure-thp failure
     // still leaves that policy non-compliant: runner:update polls canary
     // compliance for 900s and stops before the fleet assignment until repaired,
-    // whereas mdeploy only awaits the canary assignment rollout LRO.
+    // whereas mdeploy checks host reports only when retiring the build grant.
     const resourcesByZone = new Map(Array.from(new Set(assignments.map(host => host.zone)), zone => {
       const hosts = assignments.filter(host => host.zone === zone).map(({ slot }) => slot.nameTag)
       const environmentStep = environmentFor(zone, hosts)

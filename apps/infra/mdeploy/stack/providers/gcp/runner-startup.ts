@@ -3,7 +3,7 @@ import { runnerArtifactFor, runnerSelectorFromIdentity, type ResolvedRunnerBinar
 import { renderRunnerBootInstaller } from '../../runner-boot.ts'
 import { runnerInstallLock } from '../../runner-registry.ts'
 
-export type RunnerPhase = 'api' | 'adopt' | 'policy' | 'boot' | 'full-policy' | 'full'
+export type RunnerPhase = 'api' | 'adopt' | 'policy' | 'boot' | 'confirm-startup' | 'retire-grant' | 'full-policy' | 'full'
 export type ManualPolicy = {
   resourceName: string
   osPolicies: import('@pulumi/gcp/types/input.js').osconfig.OsPolicyAssignmentOsPolicy[]
@@ -12,7 +12,7 @@ export type StartupContext = {
   phase: RunnerPhase
   resources: DeployedResource[]
   preview?: boolean
-  manualBoot?: { scripts: ReadonlyMap<string, string>; retainGrant: boolean }
+  manualBoot?: { scripts: ReadonlyMap<string, string> }
   manualPolicy?: ManualPolicy
 }
 

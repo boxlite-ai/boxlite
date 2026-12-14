@@ -278,7 +278,7 @@ export const gcpProgram =
 
     const { legacyFleetZoneFromState, runnerZonesFromState } = await import('../stack/providers/gcp/runner-zones.ts')
     const resources = await readResources()
-    if (phase === 'boot' && !preview) {
+    if ((phase === 'boot' || phase === 'confirm-startup' || phase === 'retire-grant') && !preview) {
       const published = installedRunner
       if (!published) throw new Error('Missing checkpoint Runner identity before publishing boot metadata')
       const identity = published.kind === 'build' ? `${published.version}+${published.ref}` : published.version

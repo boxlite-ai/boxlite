@@ -870,7 +870,7 @@ test('new Runner VMs publish their host-specific build in mutable startup metada
   }
 })
 
-test('adoption preserves each old boot script and its grant until boot publication', () => {
+test('adoption preserves each old boot script and keeps the grant through boot publication', () => {
   const build = runnerState(2, true)
   const legacy = build.map(r => {
     if (!r.type.endsWith(':Instance')) return r
@@ -889,7 +889,7 @@ test('adoption preserves each old boot script and its grant until boot publicati
     assert.ok(vm.options.dependsOn.some((dep: any) => dep.urn.endsWith('::RunnerArtifactsRead')))
   }
   const released = runnerState(2, false, { prior: policy, phase: 'boot' })
-  assert.ok(!released.some(r => r.name === 'RunnerArtifactsRead'))
+  assert.ok(released.some(r => r.name === 'RunnerArtifactsRead'), 'boot publication cannot retire the grant before confirmation')
   for (const vm of released.filter(r => r.type.endsWith(':Instance'))) {
     assert.ok(!(vm.inputs as any).metadata['startup-script'].includes('a'.repeat(40)))
   }
@@ -907,9 +907,36 @@ test('API-only retains the grant edges of VMs awaiting new boot metadata', () =>
   }
 })
 
+function reportStartup(checkpoint: () => Checkpoint, hosts: string[], blocked = false) {
+  return {
+    waitForCompliance: (request: Parameters<typeof waitForPolicyCompliance>[0]) => {
+      assert.ok(checkpoint().some(r => r.name === 'RunnerArtifactsRead'))
+      const policy = checkpoint().find(p => p.outputs?.name === request.assignment)
+      assert.ok(policy)
+      const binary = (policy.inputs as any).osPolicies[0]
+      const { validate, enforce } = binary.resourceGroups[0].resources.find((r: { id: string }) => r.id === 'swap-binary').exec
+      for (const script of [validate.script, enforce.script]) {
+        assert.match(script, /google-startup-scripts\.service/)
+        assert.match(script, /ALLOW_DOWNGRADE=""/)
+      }
+      assert.equal(request.revision, 'post-boot')
+      return waitForPolicyCompliance({
+        ...request, deadlineSeconds: 30, sleep: () => {},
+        run: (_command, args) => {
+          hosts.push(args.find(arg => arg.startsWith('--instance=')) ?? assert.fail('missing instance'))
+          const revision = blocked ? 'fixture-revision' : request.revision
+          const report = { osPolicyAssignment: 'assignments/' + request.assignment + '@' + revision,
+            osPolicyCompliances: [{ osPolicyId: binary.id, complianceState: 'COMPLIANT' }] }
+          return { ok: true, status: 0, stdout: JSON.stringify(report), stderr: '' }
+        },
+      })
+    },
+  }
+}
+
 test('Runner publication retries failures from recorded state and refuses an intervening writer', async () => {
   const grant = 'RunnerArtifactsRead'
-  for (const failure of ['policy', 'boot', 'intervening'] as const) {
+  for (const failure of ['confirmation', 'reuse', 'policy', 'boot', 'intervening'] as const) {
     const previous = runnerState(2, true)
     // The previous release stored these per-host bytes under the creation-time field.
     let checkpoint = previous.map(r => {
@@ -922,13 +949,18 @@ test('Runner publication retries failures from recorded state and refuses an int
     let message: string | undefined
     let desired = checkpoint
     const calls: string[] = []
+    const hosts: string[] = []
     const publish = () => pulumiDeploy({
-      lookupPolicyRevision: () => 'fixture-revision',
+      ...reportStartup(() => checkpoint, hosts, error === 'confirmation'),
+      lookupPolicyRevision: name => checkpoint.find(r => r.outputs?.name === name)?.outputs?.revisionId ?? assert.fail('missing revision'),
       components: 'runner', intent: 'deploy', config, scope, identity, state: { bucket: 'fixture' },
       stageEnvironment: { RUNNERS: '2', PULUMI_CONFIG_PASSPHRASE: 'fixture' }, log: () => {},
       programWith: ({ phase, readResources }) => async () => {
         assert.ok(readResources)
         desired = runnerState(2, false, { prior: await readResources(), phase })
+        if (phase === 'confirm-startup' && error !== 'reuse') {
+          for (const policy of desired) if (policy.outputs) policy.outputs.revisionId = 'post-boot'
+        }
         return {}
       },
       createStackWith: async ({ program }) => ({
@@ -955,10 +987,13 @@ test('Runner publication retries failures from recorded state and refuses an int
     })
     assert.equal(await publish(), 1, 'a failed rollout must not report success')
     assert.ok(checkpoint.some(r => r.name === grant), 'keep access while old boot scripts remain')
-    assert.deepEqual(calls, failure === 'policy' ? ['policy'] : ['policy', 'boot'])
+    assert.deepEqual(calls, failure === 'policy' ? ['policy'] :
+      failure === 'confirmation' || failure === 'reuse' ? ['policy', 'boot', 'policy'] : ['policy', 'boot'])
+    hosts.length = 0
     error = undefined
     assert.equal(await publish(), 0, 'retry must finish from the last checkpoint')
     assert.ok(!checkpoint.some(r => r.name === grant))
+    assert.deepEqual(hosts, runnerFleetFrom({ environment: { RUNNERS: '2' }, app, stage }).map(slot => '--instance=' + slot.nameTag))
     for (const vm of checkpoint.filter(r => r.type.endsWith(':Instance'))) {
       const script = (vm.inputs as any).metadata['startup-script']
       assert.ok(typeof script === 'string' && script.includes('RUNNER_TAG='), 'retry must publish the release boot script')
@@ -1047,15 +1082,21 @@ test('combined rollout keeps existing boot inputs through a failed canary and gi
   let checkpoint = initial
   let attempted: typeof initial = []
   let failCanary = true
+  let blocked = true
+  const hosts: string[] = []
   let last = ''
   const phases: string[] = []
   const deploy = () => pulumiDeploy({ components: 'api+runner', intent: 'deploy', config, scope, identity,
     state: { bucket: 'fixture' }, stageEnvironment: { RUNNERS: '3', PULUMI_CONFIG_PASSPHRASE: 'fixture' },
-    log: () => {}, lookupPolicyRevision: () => 'fixture-revision',
+    log: () => {}, ...reportStartup(() => checkpoint, hosts, blocked),
+    lookupPolicyRevision: name => checkpoint.find(r => r.outputs?.name === name)?.outputs?.revisionId ?? assert.fail('missing revision'),
     programWith: ({ phase }) => async () => {
       assert.ok(phase)
       phases.push(phase)
       attempted = runnerState(3, false, { phase, prior: checkpoint })
+      if (phase === 'confirm-startup') {
+        for (const policy of attempted) if (policy.outputs) policy.outputs.revisionId = 'post-boot'
+      }
       return {}
     },
     createStackWith: async ({ program }) => ({
@@ -1078,8 +1119,14 @@ test('combined rollout keeps existing boot inputs through a failed canary and gi
   assert.ok(attempted.some(r => r.name === 'RunnerArtifactsRead'))
 
   failCanary = false
+  assert.equal(await deploy(), 1, 'a stale startup report must block grant retirement')
+  assert.ok(checkpoint.some(r => r.name === 'RunnerArtifactsRead'))
+  assert.deepEqual(phases, ['full-policy', 'full-policy', 'boot', 'confirm-startup'])
+  blocked = false
+  hosts.length = 0
   assert.equal(await deploy(), 0)
-  assert.deepEqual(phases, ['full-policy', 'full-policy', 'boot'])
+  assert.deepEqual(hosts, runnerFleetFrom({ environment: { RUNNERS: '3' }, app, stage }).map(slot => '--instance=' + slot.nameTag))
+  assert.deepEqual(phases.slice(-4), ['full-policy', 'boot', 'confirm-startup', 'retire-grant'])
   for (const name of ['Runner', 'Runner-runner-2', 'Runner-runner-3']) assert.match(boot(checkpoint, name), /RUNNER_TAG=/)
   assert.ok(!checkpoint.some(r => r.name === 'RunnerArtifactsRead'))
 })
@@ -1267,15 +1314,34 @@ async function manualRollout(t: TestContext, { from = 'build', rollback, fault }
       },
     }
   })
+  const batchesWithGrant = batches.map(batch => ({
+    ...batch, rolloutPolicies: batch.osPolicies.map(policy => ({ ...policy, description: 'first revision' })),
+  }))
+  const manual = { binary, batches, batchesWithGrant }
   const result = await pulumiDeploy({
     components: 'runner', config, scope, identity, state: { bucket: 'test-state' },
-    stageEnvironment, log: line => logs.push(line), manual: { binary, batches }, ...stack.adapter,
+    stageEnvironment, log: line => logs.push(line), manual, ...stack.adapter,
   })
   const { checkpoint, writes } = stack
   const vms = checkpoint.filter(r => r.type.endsWith(':Instance'))
   return { result, logs, reports, canary, checkpoint, writes, vms, batches, binary, originalBoots,
     updates: stack.updates, grantAtConfirmation, publishedEnv, publishedSuffix, policyNames: assignments.map(r => r.name) }
 }
+
+test('ordinary release keeps GCS access for in-flight startup scripts through both fresh host reports', async t => {
+  const { result, logs, grantAtConfirmation, updates, policyNames, reports } = await manualRollout(t, { from: 'build' })
+  assert.equal(result, 0, logs.join('\n'))
+  assert.deepEqual(grantAtConfirmation, [true, true])
+  assert.deepEqual(reports, [...policyNames, ...policyNames])
+  assert.deepEqual(updates.at(-1), [prefix + 'gcp:storage/bucketIAMMember:BucketIAMMember::RunnerArtifactsRead'])
+})
+
+test('ordinary release retains the grant when a fleet startup has not finished', async t => {
+  const { result, logs, checkpoint } = await manualRollout(t, { from: 'build', fault: 'fleet confirmation' })
+  assert.equal(result, 1)
+  assert.match(logs.join('\n'), /fleet still starting/)
+  assert.ok(checkpoint.some(r => r.name === 'RunnerArtifactsRead'))
+})
 
 test('rollback from a GCS build retires the read grant only after every host confirms', async t => {
   const { result, logs, originalBoots, grantAtConfirmation, updates, checkpoint, policyNames, reports } =
@@ -1332,9 +1398,10 @@ for (const from of ['build', 'release', 'pinned'] as const) {
       assert.deepEqual((policy.inputs as any).osPolicies, batch.osPolicies)
       assert.equal(policy.inputs?.description, 'BoxLite runner binary 1.2.1')
     }
-    assert.deepEqual(reports, policyNames)
-    assert.equal(updates.length, policyNames.length + 1, 'ordinary update needs no confirmation or cleanup pass')
-    assert.deepEqual(writes, [...policyNames, ...vms.map(r => r.name).sort()])
+    const confirmations = from === 'build' ? policyNames : []
+    assert.deepEqual(reports, [...policyNames, ...confirmations])
+    assert.equal(updates.length, reports.length + (from === 'build' ? 2 : 1))
+    assert.deepEqual(writes, [...policyNames, ...vms.map(r => r.name).sort(), ...confirmations])
     const expected = runnerState(2, false, { installed: binary, runnerEnv: publishedEnv })
     for (const vm of vms) {
       const script = startupMetadata(vm)['startup-script']

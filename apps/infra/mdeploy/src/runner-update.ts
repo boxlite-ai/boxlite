@@ -399,7 +399,10 @@ export const updateRunners = async ({
         throw new RunnerUpdateError(`${batch.name} needs exactly one swap-binary resource; run mdeploy before runner:update`)
       }
       // The deployed group may also enroll the host before starting the binary.
-      const scripts = renderPolicyScripts({
+      if (typeof policy.revisionId !== 'string' || !policy.revisionId) {
+        throw new RunnerUpdateError(`Missing revision for ${batch.name}; reconcile the assignment through mdeploy`)
+      }
+      const target = {
         identity: binary.identity,
         binary,
         ...publishedPolicyKernel(batch.name, swaps[0].exec),
@@ -407,29 +410,32 @@ export const updateRunners = async ({
         requireServingVersion: resources.some(
           (resource: { id: string }) => resource.id === 'converge-unit-environment',
         ),
-      })
-      swaps[0].exec = {
-        validate: { interpreter: 'NONE', script: scripts.validate },
-        enforce: { interpreter: 'NONE', script: scripts.enforce },
       }
-      if (typeof policy.revisionId !== 'string' || !policy.revisionId) {
-        throw new RunnerUpdateError(`Missing revision for ${batch.name}; reconcile the assignment through mdeploy`)
+      const prepare = (confirmAfterBoot: boolean) => {
+        const scripts = renderPolicyScripts({ ...target, waitForStartup: confirmAfterBoot })
+        swaps[0].exec = {
+          validate: { interpreter: 'NONE', script: scripts.validate },
+          enforce: { interpreter: 'NONE', script: scripts.enforce },
+        }
+        const osPolicies = structuredClone(policy.osPolicies)
+        // Removing the temporary comment after metadata publication forces a fresh agent evaluation.
+        if (confirmAfterBoot) swaps[0].exec.validate.script += `# Before boot publication: ${randomUUID()}\n`
+        return {
+          resourceName: batch.resourceName, name: batch.name, zone: batch.zone,
+          revision: policy.revisionId, osPolicies,
+          rolloutPolicies: confirmAfterBoot ? policy.osPolicies : undefined,
+          waitForCompliance: (revision: string) => {
+            waitForPolicyCompliance({
+              targets: batch.hosts.map(host => host.target), project: scope.project as string,
+              zone: batch.zone, assignment: batch.name, osPolicies,
+              identity: binary.identity, revision, run, sleep, log,
+            })
+          },
+        }
       }
-      // Removing this temporary comment after metadata publication triggers a new agent evaluation.
-      const osPolicies = allowDowngrade ? structuredClone(policy.osPolicies) : policy.osPolicies
-      if (allowDowngrade) swaps[0].exec.validate.script += `# Rollback before boot publication: ${randomUUID()}\n`
-      return {
-        resourceName: batch.resourceName, name: batch.name, zone: batch.zone,
-        revision: policy.revisionId, osPolicies,
-        rolloutPolicies: allowDowngrade ? policy.osPolicies : undefined,
-        waitForCompliance: (revision: string) => {
-          waitForPolicyCompliance({
-            targets: batch.hosts.map(host => host.target), project: scope.project as string,
-            zone: batch.zone, assignment: batch.name, osPolicies: policy.osPolicies,
-            identity: binary.identity, revision, run, sleep, log,
-          })
-        },
-      }
+      const ordinary = allowDowngrade ? undefined : prepare(false)
+      const confirmed = prepare(true)
+      return { ordinary: ordinary ?? confirmed, confirmed }
     })
     assertAddressesAreNotSpent(config)
     const stageEnvironment = await fetchEnv({
@@ -440,7 +446,11 @@ export const updateRunners = async ({
     if (!checkout.ok) throw new RunnerUpdateError('Could not identify the deployment checkout')
     const result = await deployWith({
       components: 'runner', scope, config, identity: home.identity, state: { bucket: await home.stateBucket() },
-      manual: { binary, batches: policies },
+      manual: {
+        binary,
+        batches: policies.map(p => p.ordinary),
+        batchesWithGrant: policies.map(p => p.confirmed),
+      },
       stageEnvironment: { ...stageEnvironment.values, BOXLITE_IMAGE_TAG: checkout.stdout.trim() }, log,
     })
     if (result === 0) log(`==> done (${hosts.length} host(s))`)

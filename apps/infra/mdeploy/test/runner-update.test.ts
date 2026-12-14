@@ -126,7 +126,7 @@ const gcpFleet = (calls: string[][] = []): RunCommand => {
   }
 }
 
-const drive = (argv: string[], run: RunCommand, home: 'aws' | 'gcp' = 'aws') =>
+const drive = (argv: string[], run: RunCommand, home: 'aws' | 'gcp' = 'aws', hasGrant = false) =>
   updateRunners({
     argv,
     environment: { MSTAGE_CONFIG: EXAMPLE },
@@ -142,12 +142,13 @@ const drive = (argv: string[], run: RunCommand, home: 'aws' | 'gcp' = 'aws') =>
       assert.equal(components, 'runner')
       assert.equal(scope.stage, 'dev2')
       assert.ok(manual)
-      for (const batch of manual.batches) {
+      const batches = hasGrant ? manual.batchesWithGrant : manual.batches
+      for (const batch of batches) {
         run('pulumi', ['up', batch.name, batch.zone, JSON.stringify(batch.rolloutPolicies ?? batch.osPolicies)])
         batch.waitForCompliance('new-revision')
       }
       run('pulumi', ['boot', manual.binary.identity])
-      for (const batch of manual.batches.filter(b => b.rolloutPolicies)) {
+      for (const batch of batches.filter(b => b.rolloutPolicies)) {
         run('pulumi', ['confirm', batch.name, batch.zone, JSON.stringify(batch.osPolicies)])
       }
       return 0
@@ -437,6 +438,20 @@ test('GCP refuses a fleet assignment in a zone with no matching VM before any up
   }
   await assert.rejects(() => drive(['--stage', 'dev2'], run, 'gcp'), /asia-southeast1-c.*no matching runner/)
   assert.equal(calls.filter(call => (call[0] === 'pulumi' || call[4] === 'update')).length, 0)
+})
+
+test('ordinary release with a grant waits for GCE startup without allowing downgrades', async () => {
+  const calls: string[][] = []
+  const result = await drive(['--stage', 'dev2', '--version', '1.2.4'], gcpFleet(calls), 'gcp', true)
+  assert.equal(result, 0)
+  assert.deepEqual(calls.filter(call => call[0] === 'pulumi').map(call => call[1]), ['up', 'up', 'boot', 'confirm', 'confirm'])
+  for (const call of calls.filter(call => call[1] === 'confirm')) {
+    const { validate, enforce } = publishedPolicy(call).osPolicies[0].resourceGroups[0].resources.at(-1).exec
+    for (const { script } of [validate, enforce]) {
+      assert.match(script, /google-startup-scripts\.service/)
+      assert.match(script, /ALLOW_DOWNGRADE=""/)
+    }
+  }
 })
 
 test('manual rollback publishes its selected boot target after policy compliance through the stage stack', async () => {

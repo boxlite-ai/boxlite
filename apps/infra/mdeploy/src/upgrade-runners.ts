@@ -2,31 +2,13 @@
 // Copyright (c) 2026 BoxLite AI
 
 /*
- * Lands one host's runner binary, over whichever channel its cloud offers.
+ * AWS updates one host per SSM command and polls for the terminal result.
+ * An accepted command can outlive the deployer, so the supervision window
+ * must cover downloads, installation and readiness checks.
  *
- * `stack/runner-upgrade.ts` says why this exists and renders what the host runs;
- * this is the deployer's half — reach the host, run the payload, and report a
- * verdict the engine can fail on. One host per invocation: each provider creates
- * one command per host and chains them, so sequencing is the dependency graph's
- * job and not this file's.
- *
- * The two channels are not equivalent and the difference is worth stating:
- *
- *   aws → `ssm send-command`, which is asynchronous. SSM accepts the command and
- *         the deployer polls for a terminal status. Nothing cancels an accepted
- *         command, so the supervision window has to stay above what the payload
- *         can actually take — giving up first would report failure while the host
- *         went on to swap the unit anyway.
- *   gcp → `gcloud compute ssh --tunnel-through-iap`, which is synchronous: the
- *         remote exit status is the verdict and there is nothing to poll.
- *
- * IAP rather than a startup script, and the reasoning is the opposite of
- * `providers/gcp/clickhouse.ts`'s. There the reconcile could live in the startup
- * script and pay "applied at boot" as its cost. Here it cannot: the runner's
- * script is in `ignoreChanges` and the instance is `protect: true`, so a host
- * that exists never boots into a new script — "at boot" would mean "never". A
- * tunnelled ssh needs no inbound port and no key of ours (gcloud mints and
- * propagates one), which is what makes it the smaller cost of the two.
+ * GCP publishes the next boot target through metadata. OS Config converges
+ * running hosts and reports each assignment revision. The direct IAP command
+ * returns the remote process status for callers selecting that transport.
  *
  * Env:
  *   RUNNER_UPGRADE_CLOUD     aws | gcp — which channel reaches the host
@@ -39,6 +21,7 @@
  */
 
 import { spawnSync } from 'node:child_process'
+import { ENROLLED_RUNNER_POLICY } from '../stack/runner-enrollment.ts'
 import { ON_HOST } from '../stack/runner-upgrade.ts'
 
 /** ~5 min at 10s apart, which covers an agent registering on a fresh instance. */
@@ -265,7 +248,7 @@ export const waitForPolicyCompliance = ({
   project: string
   zone: string
   assignment: string
-  osPolicies: { id: string }[]
+  osPolicies: { id: string }[] | 'binary'
   revision: string
   deadlineSeconds?: number
   run: RunCommand
@@ -297,11 +280,12 @@ export const waitForPolicyCompliance = ({
         const report = JSON.parse(reported.stdout)
         if (
           report.osPolicyAssignment?.endsWith(`/${assignment}@${revision}`) &&
-          osPolicies.every((expected) =>
-            report.osPolicyCompliances?.some(
-              (item: any) => item.osPolicyId === expected.id && item.complianceState === 'COMPLIANT',
-            ),
-          )
+          (osPolicies === 'binary'
+            ? report.osPolicyCompliances?.some((item: any) =>
+                [ENROLLED_RUNNER_POLICY, 'runner-binary'].includes(item.osPolicyId) && item.complianceState === 'COMPLIANT')
+            : osPolicies.every(expected => report.osPolicyCompliances?.some(
+                (item: any) => item.osPolicyId === expected.id && item.complianceState === 'COMPLIANT',
+              )))
         ) {
           log(`    ${host}: compliant`)
           remaining.delete(host)

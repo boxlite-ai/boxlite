@@ -241,17 +241,19 @@ GCP workflow preflight rejects an API-only candidate that cannot read the instal
 New API secret references and a Runner release-to-build transition include their required read grants, even when absent from old state.
 Shared infrastructure changes require a full deployment; scoped updates skip the unrelated DNS/certificate preflight.
 
-On GCP, a Runner-only release validates the Runner manifest and archive digests. It publishes the existing canary and fleet assignments, then writes the same artifact into each VM's `metadata["startup-script"]`. The guest agent applies the running-service upgrade asynchronously.
+On GCP, a Runner-only release validates the Runner manifest and archive digests. It publishes the existing canary and fleet assignments, then writes the same artifact into each VM's `metadata["startup-script"]`. The guest agent applies the running-service upgrade asynchronously. OS Config verifies the running executable even for a release with the same version and a matching disk record.
 
 When a boot script requests a release, the installer verifies the installed binary against its SHA-256-bound version receipt. A newer executable or one whose version cannot be verified stays in place while startup continues. Fresh hosts and verified forward upgrades install the selected release. Intentional downgrades use `runner:update --allow-downgrade`.
 
 A VM with the creation-time `metadataStartupScript` field is adopted automatically using its exact recorded script. The next update publishes the candidate script in place. A new VM receives the mutable key at creation, including its own registration token and disk settings.
 
-During a build-to-release transition, API-only preserves the recorded grant and VM dependencies until boot metadata catches up. A failed policy update stops boot publication. Retry a failed or interrupted deployment from the checkpoint.
+API-only preserves the recorded grant and VM dependencies. During a GCS build-to-release switch, Runner-only and combined updates retain `RunnerArtifactsRead` through boot publication. A failed policy update stops boot publication.
+
+Before revoking access, mdeploy publishes a fresh OS Config revision that waits for any in-flight GCE startup scripts. It requires a compliant binary policy report at that revision for every host, then rechecks live and checkpoint revisions before removing only the grant. A timeout keeps the grant available for retry.
 
 A preview with existing legacy fields shows the field adoption and identifies VMs awaiting candidate scripts. During combined reconciliation, existing VMs keep their boot scripts until the canary and remaining assignments finish. New VMs use the candidate at first boot.
 
-For an existing fleet, mdeploy writes startup metadata in a separate Pulumi update after policy publication. It adds an engine operation, with one canary observation window for the rollout. The final Runner preview includes policies, VMs and their artifact grant so an obsolete grant appears as a deletion.
+For an existing fleet, mdeploy writes startup metadata in a separate Pulumi update after policy publication. Grant retirement adds another assignment rollout and a separate Pulumi update for the grant. The final Runner preview includes policies, VMs and their artifact grant so an obsolete grant appears as a deletion.
 
 Before boot publication, mdeploy checks the preceding Pulumi update and compares each assignment’s live OS Config revision with its checkpoint revision. A missing or changed revision stops publication. After a direct cloud edit, refresh the checkpoint and reconcile the selected Runner release before relying on its boot target.
 A Runner-only deployment can use a release that predates the Secret Server image when the selected infrastructure revision supports boot updates.
@@ -269,9 +271,9 @@ The command publishes the canary and then each zonal fleet policy. It waits for 
 
 Each manual batch retains the kernel pin and health port from its deployed binary policy. Pending stage configuration takes effect through a standard Runner deployment.
 
-With `--allow-downgrade`, the command confirms every host again after boot publication. Each batch needs a fresh assignment revision, and its hosts must finish any in-flight GCE startup script before checking the installed executable and release records. This covers an old script still waiting for APT when boot metadata changes.
+The command confirms every host again after boot publication for explicit rollbacks and for any release that retires a GCS grant. Each batch needs a fresh assignment revision, and its hosts must finish any in-flight GCE startup script before checking the installed executable and release records. This covers an old script still waiting for APT when boot metadata changes.
 
-An explicit rollback to a release keeps an existing `RunnerArtifactsRead` grant through every confirmation. After all hosts confirm, one additional Pulumi update targets only that grant. If confirmation fails, retry the explicit rollback to finish verification and cleanup.
+An ordinary update without an existing grant uses a single policy rollout. Only `--allow-downgrade` permits replacing a newer release with an older one. Retry a failed update with the same target to complete verification and cleanup.
 
 An explicit rollback checks the installed executable’s version, SHA-256 and release digest record on a stopped, disabled host. If verification fails, the batch stays unconfirmed and the timeout names the outstanding hosts.
 

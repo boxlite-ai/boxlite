@@ -77,7 +77,7 @@ export function readRunnerState({ app, stage, resources, environment }: ScopedSt
     const vm = byUrn.get(`${prefix}${INSTANCE}::${slot.resourceName}`)
     const labels = labelsKey({ 'boxlite-runner': runnerLabelValue(slot.controlPlaneRunnerName), 'boxlite-stage': stage })
     if (!vm?.inputs?.zone || labelsKey(vm.inputs.labels) !== labels) throw fullDeployment('runner')
-    return { zone: vm.inputs.zone, labels }
+    return { zone: vm.inputs.zone, labels, name: slot.nameTag }
   })
 
   const base = `${prefix}${POLICY}::RunnerBinary`
@@ -99,7 +99,7 @@ export function readRunnerState({ app, stage, resources, environment }: ScopedSt
   })
   const grant = grantUrn(app, stage)
   return {
-    instances, policies, grant,
+    instances, policies, grant, batches,
     hasGrant: resources.some(r => !r.delete && r.urn === grant),
     // A release-to-build transition may create the grant for the first time.
     policyTargets: [...policies.map(p => p.urn), grant + '*'],
