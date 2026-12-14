@@ -82,19 +82,37 @@ Global backoff honors GitHub retry deadlines, while a single delivery's 400/404/
 does not cool down other targets. Bounded repository job scans remain the fallback
 outside the delivery-history window. See [the controller](src/replay/recovery.ts).
 
-`ListenerCredentials` owns per-purpose App or pinned-repository PAT borrows. App
-issuance records its intent before the token POST, retains known handles until retirement
-succeeds and defers an immediate remint after an uncertain issuance. Replacement
-starts after retiring the previous handle. A stale borrower cannot revoke its
-replacement or release the replacement's purpose lock; concurrent retirement
-shares one operation. Tokens remain private and failed/unknown issuance records
-contain metadata only. PAT retirement closes the local handle without revoking
-the user's token. Hosts must close borrows and the provider during shutdown.
-After successful revocation, metadata deletion still uses the captured execution
-lease. Ordinary deletion failures retain the handle and retry without repeating
-revocation. If that write loses its lease, local retirement finishes and leaves
-the metadata to the current scheduler; remote revocation failures still retain
-the handle. This grants no stale owner permission to modify execution state.
+`ListenerCredentials` owns per-purpose App or pinned-repository PAT borrows.
+App issuance records its intent before the token POST, retains known handles
+until retirement succeeds and defers an immediate remint after an uncertain
+issuance. Tokens remain private and issuance records contain only metadata.
+
+Replacement starts after retiring the previous handle. A stale borrower cannot
+revoke its replacement or release the replacement's purpose lock. Concurrent
+callers share one retirement operation.
+
+Hosts must close borrows and the provider during shutdown. PAT retirement
+closes the local handle without revoking the user's token.
+
+If shutdown overlaps the write that marks a credential as issued, the listener
+closes the handle first. Metadata deletion waits for that write to settle and
+uses the last acknowledged version under the captured execution lease.
+The opener reports any write failure.
+
+```text
+open()                              close()
+  │ Mark version A as issued
+  │ Database commits version B
+  │ Reply still pending               │ Close the credential handle
+  │                                   │ Wait for the same write
+  ▼ Store version B in memory ───────▶│
+                                      ▼ Delete metadata if version B still matches
+```
+
+Remote revocation failures retain the handle for retry. Ordinary deletion
+failures also retain the handle, but retries skip successful revocation.
+If deletion loses its lease, the stale owner finishes local cleanup and
+leaves the metadata to the current scheduler without modifying execution state.
 
 ## Credential metadata collection
 

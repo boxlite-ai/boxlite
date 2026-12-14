@@ -14,6 +14,7 @@ export interface CredentialBorrow {
 interface Entry {
   record: StateRecord
   credential: GitHubCredential
+  publishing?: Promise<void>
   retiring?: Promise<void>
 }
 
@@ -105,14 +106,12 @@ export class ListenerCredentials {
       if (!intent) throw new Error('Missing GitHub credential issuance intent')
       created = { record: intent, credential }
       this.held.set(key, created)
-      const [issued] = await this.state.commit(this.lease, [
-        {
-          key: recordKey,
-          expected: intent.version,
-          payload: { ...payload, phase: 'issued', expiresAt: credential.expiresAt },
-        },
-      ])
-      created.record = issued
+      created.publishing = this.publish(created, payload)
+      try {
+        await created.publishing
+      } finally {
+        created.publishing = undefined
+      }
       if (this.closed || !credential.usable) throw new Error('GitHub credential is unavailable or provider is closed')
       const owned = created
       let released = false
@@ -158,12 +157,24 @@ export class ListenerCredentials {
     fork.retryAt = this.retryAt
     return fork
   }
+  private async publish(entry: Entry, payload: Record<string, Json>): Promise<void> {
+    const [issued] = await this.state.commit(this.lease, [
+      {
+        key: entry.record.key,
+        expected: entry.record.version,
+        payload: { ...payload, phase: 'issued', expiresAt: entry.credential.expiresAt },
+      },
+    ])
+    entry.record = issued
+  }
   private async retire(key: string, expected?: Entry): Promise<void> {
     const entry = this.held.get(key)
     if (!entry || (expected && entry !== expected)) return
     if (entry.retiring) return entry.retiring
     const retirement = (async () => {
       await entry.credential.close()
+      // open() reports write failures. Delete against the last acknowledged version after the write settles.
+      if (entry.publishing) await Promise.allSettled([entry.publishing])
       try {
         await this.state.commit(this.lease, [{ key: entry.record.key, expected: entry.record.version }])
       } catch (error) {

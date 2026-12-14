@@ -139,6 +139,26 @@ for (const backend of ['sqlite', 'postgres'] as const) {
         ])
       )[0]
     }
+    it.each(['app', 'pat'] as const)('closes %s credentials while the issued write returns', async (kind) => {
+      const commit = state.commit.bind(state)
+      let closing: Promise<unknown> | undefined
+      const writes = jest.spyOn(state, 'commit').mockImplementation(async (...args) => {
+        const records = await commit(...args)
+        if ((records[0]?.payload as { phase?: string })?.phase === 'issued') {
+          // The database has the new version. Let shutdown run before open receives it.
+          closing = providers[0]
+            .close()
+            .catch((error: unknown) => (error instanceof AggregateError ? error.errors : error))
+          await new Promise<void>((resolve) => setImmediate(resolve))
+        }
+        return records
+      })
+      const opening = await issue(kind).catch((error: unknown) => error)
+      await expect(closing).resolves.toBeUndefined()
+      expect(opening).toEqual(expect.objectContaining({ message: expect.stringContaining('provider is closed') }))
+      expect(writes).toHaveBeenCalledTimes(3)
+      expect(await state.scan(lease, { prefix: 'credential/' })).toEqual([])
+    })
     it('observes deployment retirement without mutating ownership or retiring same-generation followers', async () => {
       const roots = () =>
         database.transaction(namespace, async (tx) => [await tx.get('@owner'), await tx.get('@lease')])
