@@ -18,45 +18,14 @@ const describeIfDatabase = process.env.DB_HOST ? describe : describe.skip
 // a migration and the entity disagree, so this spec compares the
 // migration-built schema against the entity metadata — a synchronize()-built
 // schema would agree by construction and prove nothing.
-describeIfDatabase('Box column defaults agree between migrations and entity metadata (integration, real Postgres)', () => {
-  let dataSource: DataSource
-  let databaseName: string
+describeIfDatabase(
+  'Box column defaults agree between migrations and entity metadata (integration, real Postgres)',
+  () => {
+    let dataSource: DataSource
+    let databaseName: string
 
-  beforeAll(async () => {
-    databaseName = `box_defaults_${process.pid}_${randomUUID().replaceAll('-', '')}`
-    const admin = await new DataSource({
-      type: 'postgres',
-      host: process.env.DB_HOST,
-      port: Number(process.env.DB_PORT || 5432),
-      username: process.env.DB_USERNAME,
-      password: process.env.DB_PASSWORD,
-      database: process.env.DB_DATABASE,
-    }).initialize()
-    try {
-      await admin.query(`CREATE DATABASE "${databaseName}"`)
-    } finally {
-      await admin.destroy()
-    }
-    dataSource = await new DataSource({
-      type: 'postgres',
-      host: process.env.DB_HOST,
-      port: Number(process.env.DB_PORT || 5432),
-      username: process.env.DB_USERNAME,
-      password: process.env.DB_PASSWORD,
-      database: databaseName,
-      // BoxLastActivity joins the metadata graph through Box's relation.
-      entities: [Box, BoxLastActivity],
-      migrations: [join(__dirname, '../../migrations/**/*-migration.{ts,js}')],
-      migrationsTransactionMode: 'each',
-      migrationsRun: true,
-      namingStrategy: new CustomNamingStrategy(),
-      entitySkipConstructor: true,
-    }).initialize()
-  }, 180_000)
-
-  afterAll(async () => {
-    if (dataSource?.isInitialized) await dataSource.destroy()
-    if (databaseName) {
+    beforeAll(async () => {
+      databaseName = `box_defaults_${process.pid}_${randomUUID().replaceAll('-', '')}`
       const admin = await new DataSource({
         type: 'postgres',
         host: process.env.DB_HOST,
@@ -66,48 +35,85 @@ describeIfDatabase('Box column defaults agree between migrations and entity meta
         database: process.env.DB_DATABASE,
       }).initialize()
       try {
-        await admin.query(`DROP DATABASE IF EXISTS "${databaseName}"`)
+        await admin.query(`CREATE DATABASE "${databaseName}"`)
       } finally {
         await admin.destroy()
       }
-    }
-  }, 60_000)
+      dataSource = await new DataSource({
+        type: 'postgres',
+        host: process.env.DB_HOST,
+        port: Number(process.env.DB_PORT || 5432),
+        username: process.env.DB_USERNAME,
+        password: process.env.DB_PASSWORD,
+        database: databaseName,
+        // BoxLastActivity joins the metadata graph through Box's relation.
+        entities: [Box, BoxLastActivity],
+        migrations: [join(__dirname, '../../migrations/**/*-migration.{ts,js}')],
+        migrationsTransactionMode: 'each',
+        migrationsRun: true,
+        namingStrategy: new CustomNamingStrategy(),
+        entitySkipConstructor: true,
+      }).initialize()
+    }, 180_000)
 
-  it('gives every Box decorator default the table default the migrations built', async () => {
-    const tableRows = (await dataSource.query(
-      `SELECT column_name, column_default FROM information_schema.columns
+    afterAll(async () => {
+      if (dataSource?.isInitialized) await dataSource.destroy()
+      if (databaseName) {
+        const admin = await new DataSource({
+          type: 'postgres',
+          host: process.env.DB_HOST,
+          port: Number(process.env.DB_PORT || 5432),
+          username: process.env.DB_USERNAME,
+          password: process.env.DB_PASSWORD,
+          database: process.env.DB_DATABASE,
+        }).initialize()
+        try {
+          await admin.query(`DROP DATABASE IF EXISTS "${databaseName}"`)
+        } finally {
+          await admin.destroy()
+        }
+      }
+    }, 60_000)
+
+    it('gives every Box decorator default the table default the migrations built', async () => {
+      const tableRows = (await dataSource.query(
+        `SELECT column_name, column_default FROM information_schema.columns
        WHERE table_schema = current_schema() AND table_name = 'box'`,
-    )) as Array<{ column_name: string; column_default: string | null }>
-    const tableDefaults = new Map(tableRows.map((row) => [row.column_name, row.column_default ?? null]))
-    const mismatches: string[] = []
+      )) as Array<{ column_name: string; column_default: string | null }>
+      const tableDefaults = new Map(tableRows.map((row) => [row.column_name, row.column_default ?? null]))
+      const mismatches: string[] = []
 
-    for (const column of dataSource.getMetadata(Box).columns) {
-      // Create/update timestamp columns are always bound as parameters by
-      // insert(), never as DEFAULT tokens.
-      if (column.isCreateDate || column.isUpdateDate || column.isVersion) continue
-      const tableDefault = tableDefaults.get(column.databaseName) ?? null
-      if (column.default === undefined || column.default === null) {
-        // The insert gate maps such DEFAULT tokens to NULL, so a table
-        // default here would make the two insert paths disagree.
-        if (tableDefault !== null) mismatches.push(`${column.databaseName}: no decorator default but table default ${tableDefault}`)
-        continue
+      for (const column of dataSource.getMetadata(Box).columns) {
+        // Create/update timestamp columns are always bound as parameters by
+        // insert(), never as DEFAULT tokens.
+        if (column.isCreateDate || column.isUpdateDate || column.isVersion) continue
+        const tableDefault = tableDefaults.get(column.databaseName) ?? null
+        if (column.default === undefined || column.default === null) {
+          // The insert gate maps such DEFAULT tokens to NULL, so a table
+          // default here would make the two insert paths disagree.
+          if (tableDefault !== null)
+            mismatches.push(`${column.databaseName}: no decorator default but table default ${tableDefault}`)
+          continue
+        }
+        if (
+          typeof column.default === 'function' ||
+          (typeof column.default === 'string' && /\(\s*\)\s*$/.test(column.default.trim()))
+        ) {
+          mismatches.push(`${column.databaseName}: declares an SQL-expression default the insert gate cannot express`)
+          continue
+        }
+        // information_schema appends the column type's cast ('900'::integer).
+        const literal = (tableDefault ?? '').replace(/::[^:]+$/, '').trim()
+        if (literal !== expectedLiteral(column.default)) {
+          mismatches.push(
+            `${column.databaseName}: decorator default ${JSON.stringify(column.default)} but table default ${tableDefault}`,
+          )
+        }
       }
-      if (
-        typeof column.default === 'function' ||
-        (typeof column.default === 'string' && /\(\s*\)\s*$/.test(column.default.trim()))
-      ) {
-        mismatches.push(`${column.databaseName}: declares an SQL-expression default the insert gate cannot express`)
-        continue
-      }
-      // information_schema appends the column type's cast ('900'::integer).
-      const literal = (tableDefault ?? '').replace(/::[^:]+$/, '').trim()
-      if (literal !== expectedLiteral(column.default)) {
-        mismatches.push(`${column.databaseName}: decorator default ${JSON.stringify(column.default)} but table default ${tableDefault}`)
-      }
-    }
-    expect(mismatches).toEqual([])
-  })
-})
+      expect(mismatches).toEqual([])
+    })
+  },
+)
 
 function expectedLiteral(value: unknown): string {
   // information_schema prints numeric and boolean defaults bare (900, false)
