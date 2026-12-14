@@ -61,6 +61,7 @@ const { status, data } = await apiInstance.webhookControllerGetAppPortalAccess(
 | Status code | Description | Response headers |
 |-------------|-------------|------------------|
 |**200** | App Portal access generated successfully |  -  |
+|**403** | Requires an organization owner session, a key with write:webhooks, or a system administrator key |  -  |
 |**503** | Webhooks are disabled on this deployment (webhooks_disabled) |  -  |
 
 [[Back to top]](#) [[Back to API list]](../README.md#documentation-for-api-endpoints) [[Back to Model list]](../README.md#documentation-for-models) [[Back to README]](../README.md)
@@ -115,6 +116,7 @@ const { status, data } = await apiInstance.webhookControllerGetInitializationSta
 | Status code | Description | Response headers |
 |-------------|-------------|------------------|
 |**200** | Webhook initialization status |  -  |
+|**403** | Requires an organization owner session, a key with write:webhooks, or a system administrator key |  -  |
 |**404** | Webhook initialization status not found |  -  |
 
 [[Back to top]](#) [[Back to API list]](../README.md#documentation-for-api-endpoints) [[Back to Model list]](../README.md#documentation-for-models) [[Back to README]](../README.md)

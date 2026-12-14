@@ -3963,6 +3963,9 @@ paths:
               schema:
                 $ref: "#/components/schemas/WebhookAppPortalAccess"
           description: App Portal access generated successfully
+        "403":
+          description: "Requires an organization owner session, a key with write:webhooks,\
+            \ or a system administrator key"
         "503":
           description: Webhooks are disabled on this deployment (webhooks_disabled)
       security:
@@ -4096,6 +4099,9 @@ paths:
               schema:
                 $ref: "#/components/schemas/WebhookInitializationStatus"
           description: Webhook initialization status
+        "403":
+          description: "Requires an organization owner session, a key with write:webhooks,\
+            \ or a system administrator key"
         "404":
           description: Webhook initialization status not found
       security:
@@ -7318,9 +7324,10 @@ components:
           example: My API Key
           type: string
         permissions:
-          description: "When omitted, requests all non-App permissions and the App\
-            \ Hosting permissions enabled for the organization. The caller must be\
-            \ allowed to grant every requested permission."
+          description: Omitting permissions requests all standard permissions and
+            enabled App Hosting permissions. Only a signed-in organization owner can
+            explicitly grant write:webhooks. The caller must be allowed to grant every
+            requested permission.
           items:
             enum:
             - write:registries
@@ -7344,6 +7351,7 @@ components:
             - delete:apps
             - write:secrets
             - read:secrets
+            - write:webhooks
             type: string
           type: array
         expiresAt:
@@ -7404,6 +7412,7 @@ components:
             - delete:apps
             - write:secrets
             - read:secrets
+            - write:webhooks
             type: string
           type: array
         expiresAt:
@@ -7470,6 +7479,7 @@ components:
             - delete:apps
             - write:secrets
             - read:secrets
+            - write:webhooks
             type: string
           type: array
         lastUsedAt:

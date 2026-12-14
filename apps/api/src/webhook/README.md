@@ -1,9 +1,8 @@
 # Webhook Service
 
 Every existing and new organization can use webhooks when the deployment has
-[Svix](https://svix.com) configured. Members can open the portal without asking
-an administrator to enable access. They still need to subscribe an endpoint
-to receive events.
+[Svix](https://svix.com) configured. An organization owner can open the
+portal and subscribe an endpoint without administrator setup.
 
 The first portal request or event includes the organization ID as the Svix
 application UID and the organization name as its display name. Svix creates
@@ -28,10 +27,44 @@ SVIX_SERVER_URL=https://your-svix-instance.com
 check Svix connectivity or disclose the token or server URL. Clients should
 hide the portal unless the flag is `true`.
 
-With webhooks disabled, the API skips event delivery. Portal access,
-application initialization and delivery attempt queries return HTTP 503
+With webhooks disabled, the API skips event delivery. Authorized requests
+for portal access, application initialization and delivery attempts return HTTP 503
 with `code: "webhooks_disabled"`. Retrying these calls requires the operator
 to configure Svix first.
+
+## Webhook management access
+
+The portal and the older initialization status route use the same access check.
+Unauthenticated requests receive HTTP 401. Authenticated callers without
+access receive HTTP 403 before the API contacts Svix.
+
+| Credential | Access to the selected organization |
+| --- | --- |
+| Signed-in user, including a system administrator | Must be an owner of the organization. |
+| Organization API key | Must belong to the organization and explicitly hold `write:webhooks`. |
+| System administrator API key | Can access any organization regardless of its scopes. |
+
+Only a signed-in owner can grant `write:webhooks` when creating a key.
+For a dedicated key, send `{"name":"subscriptions","permissions":["write:webhooks"]}`
+to `POST /api/api-keys`. Existing keys retain their grants. Omitting
+`permissions` or sending an empty array excludes this scope. Custom roles
+cannot include it and API keys cannot delegate it. Demoting an owner revokes
+their keys that carry this scope.
+
+**This scope exposes organization-wide event data.** It allows endpoint
+management, access to signing secrets and replay of delivery attempts.
+Subscriptions can include Box and Volume events even without `read:volumes`.
+The scope grants no additional access to the Volume API.
+
+### Deployment and existing integrations
+
+Apply the [pre-deploy migration](../migrations/README.md#migration-scripts)
+`AddWebhookScope1797200000000` before deploying the API, then update the
+Dashboard. The migration extends the API key permission enum without
+backfilling grants. Replace any ordinary key used to open the portal with
+one explicitly granted `write:webhooks`. Existing subscriptions keep working
+without a portal visit. Clients that reject unknown permission values need
+to accept `write:webhooks` in key responses.
 
 ## API Endpoints
 
@@ -41,8 +74,8 @@ to configure Svix first.
 POST /api/webhooks/organizations/{organizationId}/app-portal-access
 ```
 
-The API checks organization access and returns two credentials. Keep both
-values private.
+After checking [webhook management access](#webhook-management-access),
+the API returns two credentials. Keep both values private.
 
 ```json
 {
@@ -55,6 +88,11 @@ Open `url` to manage endpoints and view delivery attempts in the Svix Consumer
 App Portal. The embedded Dashboard client uses `token` and the selected
 organization ID as the application UID.
 
+The API requests the [Svix capabilities](https://docs.svix.com/app-portal#app-portal-capabilities)
+`ViewBase`, `ManageEndpoint` and `CreateAttempts`. Svix sets the default
+credential lifetime of seven days. Revoking a BoxLite key stops new portal
+requests with that key. Already issued portal credentials expire separately.
+
 ### Older SDK clients
 
 Clients can skip both initialization calls. Under
@@ -63,7 +101,7 @@ available for compatibility.
 
 | Route | Behavior |
 | --- | --- |
-| `GET /initialization-status` | Finds or creates the Svix application and returns its ID and timestamps. `retryCount` is zero and `lastError` is null. Returns 404 when Svix is disabled. |
+| `GET /initialization-status` | Requires webhook management access. Finds or creates the Svix application and returns its ID and timestamps. `retryCount` is zero and `lastError` is null. Returns 404 when Svix is disabled. |
 | `POST /initialize` | Lets a system administrator ensure the Svix application exists. This call grants no permission. |
 
 Manual sends, delivery attempt queries and service status also require a system administrator.

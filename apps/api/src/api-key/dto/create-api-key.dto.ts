@@ -22,7 +22,7 @@ export class CreateApiKeyDto {
 
   @ApiPropertyOptional({
     description:
-      'When omitted, requests all non-App permissions and the App Hosting permissions enabled for the organization. The caller must be allowed to grant every requested permission.',
+      'Omitting permissions requests all standard permissions and enabled App Hosting permissions. Only a signed-in organization owner can explicitly grant write:webhooks. The caller must be allowed to grant every requested permission.',
     enum: OrganizationResourcePermission,
     isArray: true,
   })

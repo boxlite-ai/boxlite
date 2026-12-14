@@ -1,11 +1,13 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
 
-import { ExecutionContext, INestApplication } from '@nestjs/common'
+import { INestApplication } from '@nestjs/common'
 import { ConfigService } from '@nestjs/config'
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger'
 import { Test } from '@nestjs/testing'
 import { getRedisConnectionToken } from '@nestjs-modules/ioredis'
-import { CombinedAuthGuard } from '../../auth/combined-auth.guard'
+import passport from 'passport'
+import { Strategy } from 'passport-http-bearer'
+import { ApiKeyStrategy } from '../../auth/api-key.strategy'
 import { BOX_WARM_POOL_UNASSIGNED_ORGANIZATION } from '../../box/constants/box.constants'
 import { AuthenticatedRateLimitGuard } from '../../common/guards/authenticated-rate-limit.guard'
 import { ConfigController } from '../../config/config.controller'
@@ -23,13 +25,23 @@ describe('organization webhooks', () => {
   const application = { uid: organization.id, name: organization.name }
   const provider = 'https://svix.invalid'
   const portal = { token: 'portal-token', url: 'https://portal.invalid/' }
-  const apiFetch = globalThis.fetch
+  const session = 'eyJ0eXAiOiJKV1QifQ.eyJzdWIiOiJ1c2VyIn0.signature'
+  const fetchHttp = globalThis.fetch
+  const apiFetch = (url: string, init?: RequestInit) =>
+    fetchHttp(url, { headers: { authorization: 'Bearer ' + session }, ...init })
+  const keyScopes: Record<string, string[]> = {
+    empty: [],
+    volumes: ['read:volumes'],
+    webhooks: ['write:webhooks'],
+    foreign: ['write:webhooks'],
+    admin: [],
+  }
   const svixFetch = jest.fn()
   const findOne = jest.fn((id: string) => (id?.toLowerCase() === organization.id ? organization : null))
   let app: INestApplication
   let service: WebhookService
   let baseUrl: string
-  let member: boolean
+  let member: 'owner' | 'member' | null
   let role: SystemRole
 
   async function createApp(authToken?: string) {
@@ -42,24 +54,41 @@ describe('organization webhooks', () => {
       dashboardUrl: 'https://dashboard.invalid',
       maintananceMode: false,
     })
+    const redis = { get: () => null, eval: () => 1 }
+    const membership = () => (member ? { role: member } : null)
+    const keys = {
+      getApiKeyByValue: async (token: string) => ({
+        organizationId: token === 'foreign' || token === 'admin' ? 'other-org' : organization.id,
+        userId: token,
+        name: token,
+        permissions: keyScopes[token],
+      }),
+      updateLastUsedAt: async () => undefined,
+    }
+    const users = { findOne: async (id: string) => ({ id, role: id === 'admin' ? SystemRole.ADMIN : SystemRole.USER }) }
     const module = await Test.createTestingModule({
       controllers: [WebhookController, ConfigController],
       providers: [
         WebhookService,
         { provide: OrganizationService, useValue: { findOne } },
-        { provide: OrganizationUserService, useValue: { findOneCached: () => (member ? { role: 'member' } : null) } },
-        { provide: getRedisConnectionToken(), useValue: { get: () => null, eval: () => 0 } },
+        { provide: OrganizationUserService, useValue: { findOneCached: membership, findOne: membership } },
+        { provide: getRedisConnectionToken(), useValue: redis },
+        {
+          provide: ApiKeyStrategy,
+          useFactory: () =>
+            new ApiKeyStrategy(
+              redis as never,
+              keys as never,
+              users as never,
+              new TypedConfigService(config),
+              {} as never,
+              {} as never,
+            ),
+        },
         { provide: TypedConfigService, useValue: new TypedConfigService(config) },
         { provide: OidcMetadataService, useValue: { getEndSessionState: () => 'present' } },
       ],
     })
-      .overrideGuard(CombinedAuthGuard)
-      .useValue({
-        canActivate(context: ExecutionContext) {
-          context.switchToHttp().getRequest().user = { userId: 'member', role }
-          return true
-        },
-      })
       .overrideGuard(AuthenticatedRateLimitGuard)
       .useValue({ canActivate: () => true })
       .compile()
@@ -69,13 +98,14 @@ describe('organization webhooks', () => {
   }
 
   beforeAll(async () => {
+    passport.use('jwt', new Strategy((token, done) => done(null, token === session && { userId: 'user', role })))
     app = await createApp('test-token')
     service = app.get(WebhookService)
     baseUrl = (await app.getUrl()) + '/webhooks/organizations/'
   })
 
   beforeEach(() => {
-    member = true
+    member = 'owner'
     role = SystemRole.USER
     findOne.mockClear()
     svixFetch.mockReset().mockImplementation(async () => Response.json(portal))
@@ -83,7 +113,10 @@ describe('organization webhooks', () => {
   })
 
   afterEach(() => jest.restoreAllMocks())
-  afterAll(async () => app?.close())
+  afterAll(async () => {
+    passport.unuse('jwt')
+    await app?.close()
+  })
 
   function svixRequest(index = 0) {
     const [url, init] = svixFetch.mock.calls[index]
@@ -141,14 +174,54 @@ describe('organization webhooks', () => {
     })
   })
 
-  it('lets a member open the portal on first use with the authorized organization UID', async () => {
+  it.each([
+    ['member session', 'member', session, 403],
+    ['admin session without ownership', 'member', session, 403, SystemRole.ADMIN],
+    ['owner session', 'owner', session, 201],
+    ['admin owner session', 'owner', session, 201, SystemRole.ADMIN],
+    ['member key without permissions', 'member', 'empty', 403],
+    ['owner key without permissions', 'owner', 'empty', 403],
+    ['volume reader', 'owner', 'volumes', 403],
+    ['explicit webhook key', 'owner', 'webhooks', 201],
+    ['key for another organization', 'owner', 'foreign', 403],
+    ['key after member removal', null, 'webhooks', 403],
+    ['system administrator key', null, 'admin', 201],
+  ] as const)(
+    'checks portal and compatibility access for %s',
+    async (_name, membership, token, status, systemRole = SystemRole.USER) => {
+      member = membership
+      role = systemRole
+      const headers = { authorization: 'Bearer ' + token }
+      const url = baseUrl + organization.id
+      const response = await apiFetch(url + '/app-portal-access', { method: 'POST', headers })
+      svixFetch.mockResolvedValueOnce(
+        Response.json({
+          ...application,
+          id: 'app_existing',
+          createdAt: '2026-01-01T00:00:00Z',
+          updatedAt: '2026-02-01T00:00:00Z',
+        }),
+      )
+      const legacy = await apiFetch(url + '/initialization-status', { headers })
+      expect([response.status, legacy.status]).toEqual([status, status === 201 ? 200 : 403])
+      if (status === 201) expect(await response.json()).toEqual(portal)
+      expect(svixFetch).toHaveBeenCalledTimes(status === 201 ? 2 : 0)
+    },
+  )
+
+  it('rejects an unauthenticated portal request', async () => {
+    expect((await fetchHttp(baseUrl + organization.id + '/app-portal-access', { method: 'POST' })).status).toBe(401)
+    expect(svixFetch).not.toHaveBeenCalled()
+  })
+
+  it('gives the owner only the selected portal capabilities with the default expiry', async () => {
     const response = await apiFetch(baseUrl + organization.id.toUpperCase() + '/app-portal-access', { method: 'POST' })
     expect(await response.json()).toEqual(portal)
     expect(svixFetch).toHaveBeenCalledTimes(1)
     expect(svixRequest()).toEqual({
       method: 'POST',
       url: provider + '/api/v1/auth/app-portal-access/' + organization.id,
-      body: { application },
+      body: { application, capabilities: ['ViewBase', 'ManageEndpoint', 'CreateAttempts'] },
     })
   })
 
@@ -207,7 +280,7 @@ describe('organization webhooks', () => {
   it('keeps manual sends and initialization admin-only and denies portal access to nonmembers', async () => {
     expect((await apiFetch(baseUrl + organization.id + '/send', { method: 'POST' })).status).toBe(403)
     expect((await apiFetch(baseUrl + organization.id + '/initialize', { method: 'POST' })).status).toBe(403)
-    member = false
+    member = null
     expect((await apiFetch(baseUrl + organization.id + '/app-portal-access', { method: 'POST' })).status).toBe(403)
     expect(svixFetch).not.toHaveBeenCalled()
   })
@@ -263,7 +336,15 @@ describe('organization webhooks', () => {
       expect(svixFetch).not.toHaveBeenCalled()
     })
 
-    it('returns a specific unavailable response to a member with a stale portal link', async () => {
+    it('rejects unauthorized callers before resolving disabled deployment status', async () => {
+      member = 'member'
+      const path = url + '/webhooks/organizations/' + organization.id
+      expect((await apiFetch(path + '/app-portal-access', { method: 'POST' })).status).toBe(403)
+      expect((await apiFetch(path + '/initialization-status')).status).toBe(403)
+      expect(svixFetch).not.toHaveBeenCalled()
+    })
+
+    it('returns a specific unavailable response to an owner with a stale portal link', async () => {
       const path = url + '/webhooks/organizations/' + organization.id
       const response = await apiFetch(path + '/app-portal-access', { method: 'POST' })
       expect(response.status).toBe(503)

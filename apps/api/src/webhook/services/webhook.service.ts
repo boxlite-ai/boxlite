@@ -5,7 +5,7 @@
  */
 
 import { Injectable, Logger, NotFoundException, OnModuleInit, ServiceUnavailableException } from '@nestjs/common'
-import { ApiException, ApplicationOut, Svix } from 'svix'
+import { ApiException, ApplicationOut, AppPortalCapability, Svix } from 'svix'
 import { BOX_WARM_POOL_UNASSIGNED_ORGANIZATION } from '../../box/constants/box.constants'
 import { TypedConfigService } from '../../config/typed-config.service'
 import { Organization } from '../../organization/entities/organization.entity'
@@ -97,7 +97,16 @@ export class WebhookService implements OnModuleInit {
     const svix = this.requireSvix()
     const application = applicationFor(organization)
     try {
-      return await retryApplicationConflict(() => svix.authentication.appPortalAccess(application.uid, { application }))
+      return await retryApplicationConflict(() =>
+        svix.authentication.appPortalAccess(application.uid, {
+          application,
+          capabilities: [
+            AppPortalCapability.ViewBase,
+            AppPortalCapability.ManageEndpoint,
+            AppPortalCapability.CreateAttempts,
+          ],
+        }),
+      )
     } catch (error) {
       if (error instanceof ApiException && error.code === 404) {
         throw new NotFoundException(`Organization ${organization.id} not found in Svix`)

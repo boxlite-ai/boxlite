@@ -23,6 +23,8 @@ import { ApiKeyService } from './api-key.service'
 import { ApiKeysApi } from '../../../libs/api-client/src/api/api-keys-api'
 
 describe('API key authorization', () => {
+  const webhook = Permission.WRITE_WEBHOOKS
+  const defaults = Object.values(Permission).filter((scope) => scope !== webhook)
   let app: INestApplication
   let principal: Record<string, unknown>
   let organizationPermissions: Permission[]
@@ -47,6 +49,7 @@ describe('API key authorization', () => {
           provide: OrganizationUserService,
           useValue: {
             findOneCached: async (organizationId: string) => (organizationId === 'org-1' ? membership : null),
+            findOne: async (organizationId: string) => (organizationId === 'org-1' ? membership : null),
           },
         },
         { provide: getRedisConnectionToken(), useValue: { get: async () => null, set: async () => 'OK' } },
@@ -96,13 +99,41 @@ describe('API key authorization', () => {
     expect((await create([Permission.WRITE_BOXES, Permission.READ_APPS])).status).toBe(403)
     expect(createApiKey).not.toHaveBeenCalled()
     expect((await create()).status).toBe(201)
-    expect(createApiKey.mock.calls[0][3]).toEqual(Object.values(Permission).filter((scope) => !scope.endsWith(':apps')))
+    expect(createApiKey.mock.calls[0][3]).toEqual(defaults.filter((scope) => !scope.endsWith(':apps')))
     organizationPermissions = [Permission.READ_APPS]
     expect((await create([Permission.READ_APPS])).status).toBe(201)
     expect((await create([Permission.WRITE_APPS])).status).toBe(403)
   })
 
-  it('defaults an owner JWT request to all organization permissions', async () => {
+  it.each([SystemRole.USER, SystemRole.ADMIN])(
+    'requires an owner session to grant webhook access as %s',
+    async (role) => {
+      principal.role = role
+      delete principal.apiKey
+      membership = { role: OrganizationMemberRole.MEMBER, assignedRoles: [{ permissions: [webhook] }] }
+      expect((await create([webhook])).status).toBe(403)
+      expect(createApiKey).not.toHaveBeenCalled()
+
+      membership = { role: OrganizationMemberRole.OWNER, assignedRoles: [] }
+      expect((await create([webhook])).status).toBe(201)
+      expect(createApiKey.mock.calls[0][3]).toEqual([webhook])
+    },
+  )
+
+  it.each([SystemRole.USER, SystemRole.ADMIN])('refuses webhook re-delegation by a %s key', async (role) => {
+    principal.role = role
+    principal.apiKey = { organizationId: 'org-1', permissions: [webhook, Permission.WRITE_BOXES] }
+    expect((await create([Permission.WRITE_BOXES, webhook])).status).toBe(403)
+    expect(createApiKey).not.toHaveBeenCalled()
+  })
+
+  it('preserves an empty request from an owner session', async () => {
+    delete principal.apiKey
+    expect((await create([])).status).toBe(201)
+    expect(createApiKey.mock.calls[0][3]).toEqual([])
+  })
+
+  it('excludes webhook management from implicit owner grants', async () => {
     delete principal.apiKey
 
     expect((await create()).status).toBe(201)
@@ -110,13 +141,13 @@ describe('API key authorization', () => {
       'org-1',
       'owner-1',
       'delegated-key',
-      Object.values(Permission),
+      defaults,
       Context.user({ userId: 'owner-1', authMethod: 'jwt' }),
       undefined,
     )
   })
 
-  it('defaults a full-permission organization key request to all permissions', async () => {
+  it('excludes webhook management from implicit grants by a full-permission key', async () => {
     principal.apiKey = { organizationId: 'org-1', permissions: Object.values(Permission) }
 
     expect((await create()).status).toBe(201)
@@ -124,7 +155,7 @@ describe('API key authorization', () => {
       'org-1',
       'owner-1',
       'delegated-key',
-      Object.values(Permission),
+      defaults,
       Context.user({ userId: 'owner-1', authMethod: 'api_key' }),
       undefined,
     )
@@ -169,10 +200,19 @@ describe('API key authorization', () => {
       'org-1',
       'owner-1',
       'default-client-key',
-      Object.values(Permission),
+      defaults,
       Context.user({ userId: 'owner-1', authMethod: 'jwt' }),
       undefined,
     )
+  })
+
+  it('preserves explicit webhook access over the SDK HTTP boundary', async () => {
+    delete principal.apiKey
+    const address = app.getHttpServer().address() as AddressInfo
+    const client = new ApiKeysApi(undefined, `http://127.0.0.1:${address.port}`)
+    const response = await client.createApiKey({ name: 'portal', permissions: ['write:webhooks'] })
+    expect(response.data.permissions).toEqual([webhook])
+    expect(createApiKey.mock.calls[0][3]).toEqual([webhook])
   })
 
   it.each([SystemRole.USER, SystemRole.ADMIN])(

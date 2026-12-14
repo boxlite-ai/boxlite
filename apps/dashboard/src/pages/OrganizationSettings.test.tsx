@@ -31,6 +31,7 @@ const mocks = vi.hoisted(() => ({
     organizationMembers: [{ userId: 'user-1', email: 'owner@example.com', role: 'owner', isDefaultForUser: true }],
     refreshOrganizationMembers: async () => [],
     authenticatedUserOrganizationMember: { userId: 'user-1', role: 'owner' },
+    organizationMembersStatus: 'ready',
   },
   auth: { user: { profile: { sub: 'user-1' } } },
 }))
@@ -74,6 +75,7 @@ describe('Organization settings', () => {
 
   beforeEach(() => {
     mocks.selection.authenticatedUserOrganizationMember.role = 'owner'
+    mocks.selection.organizationMembersStatus = 'ready'
     mocks.selection.selectedOrganization = { id: 'org-1', name: 'Acme' }
     mocks.config.billingApiUrl = ''
     mocks.config.webhooksEnabled = true
@@ -124,8 +126,20 @@ describe('Organization settings', () => {
     expect(mocks.api.webhooksApi.webhookControllerGetAppPortalAccess).not.toHaveBeenCalled()
   })
 
-  it('lets a member open a fresh Svix link below Privacy Preferences on each click', async () => {
-    mocks.selection.authenticatedUserOrganizationMember.role = 'member'
+  it.each([
+    ['member', 'ready'],
+    ['owner', 'loading'],
+    ['owner', 'error'],
+  ])('hides Webhook settings for a %s with membership %s', async (role, status) => {
+    mocks.selection.authenticatedUserOrganizationMember.role = role
+    mocks.selection.organizationMembersStatus = status
+    await renderPage('/dashboard/settings?tab=settings')
+    expect(document.getElementById('privacy-preferences')).not.toBeNull()
+    expect(document.querySelector('[aria-labelledby="webhook"]')).toBeNull()
+    expect(mocks.api.webhooksApi.webhookControllerGetAppPortalAccess).not.toHaveBeenCalled()
+  })
+
+  it('lets an owner open a fresh Svix link below Privacy Preferences on each click', async () => {
     const request = mocks.api.webhooksApi.webhookControllerGetAppPortalAccess
     const open = vi.spyOn(window, 'open')
     await renderPage('/dashboard/settings?tab=settings')
@@ -173,6 +187,19 @@ describe('Organization settings', () => {
     await act(async () => document.querySelector<HTMLButtonElement>('[aria-labelledby="webhook"] button')?.click())
     expect(request).toHaveBeenLastCalledWith('org-2')
     expect(tab.location.replace).toHaveBeenCalledWith('https://app.svix.com/login#key=new')
+  })
+
+  it('closes the pending tab and removes the action if the owner loses access', async () => {
+    const tab = { close: vi.fn() }
+    vi.spyOn(window, 'open').mockReturnValue(tab as unknown as Window)
+    mocks.api.webhooksApi.webhookControllerGetAppPortalAccess.mockRejectedValueOnce(
+      new BoxliteError('Forbidden', { statusCode: 403 }),
+    )
+    await renderPage('/dashboard/settings?tab=settings')
+    await act(async () => document.querySelector<HTMLButtonElement>('[aria-labelledby="webhook"] button')?.click())
+    expect(tab.close).toHaveBeenCalledOnce()
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain('no longer have access')
+    expect(document.querySelector('[aria-labelledby="webhook"] button')).toBeNull()
   })
 
   it('closes the blank tab and stops offering retries if webhooks were disabled after page load', async () => {

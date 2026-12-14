@@ -292,7 +292,7 @@ function WebhookSettings({ organizationId }: { organizationId: string }) {
   const { webhooksApi } = useApi()
   const pendingTab = React.useRef<Window | null>(null)
   const [opening, setOpening] = useState(false)
-  const [error, setError] = useState<'blocked' | 'disabled' | 'failed' | null>(null)
+  const [error, setError] = useState<'blocked' | 'disabled' | 'forbidden' | 'failed' | null>(null)
 
   useEffect(() => {
     return () => {
@@ -321,17 +321,21 @@ function WebhookSettings({ organizationId }: { organizationId: string }) {
       tab.location.replace(url.href)
     } catch (cause) {
       tab.close()
-      setError(cause instanceof BoxliteError && cause.code === 'webhooks_disabled' ? 'disabled' : 'failed')
+      if (cause instanceof BoxliteError && cause.statusCode === 403) setError('forbidden')
+      else if (cause instanceof BoxliteError && cause.code === 'webhooks_disabled') setError('disabled')
+      else setError('failed')
     } finally {
       pendingTab.current = null
       setOpening(false)
     }
   }
 
-  if (error === 'disabled') {
+  if (error === 'disabled' || error === 'forbidden') {
     return (
       <p role="alert" className="text-meta text-muted-foreground">
-        Webhooks are disabled on this deployment.
+        {error === 'forbidden'
+          ? 'You no longer have access to manage webhooks.'
+          : 'Webhooks are disabled on this deployment.'}
       </p>
     )
   }
@@ -368,7 +372,12 @@ function WebhookSettings({ organizationId }: { organizationId: string }) {
 const OrganizationSettings: React.FC = () => {
   usePageTitle('Organization')
   const { webhooksEnabled } = useConfig()
-  const { selectedOrganization } = useSelectedOrganization()
+  const { selectedOrganization, authenticatedUserOrganizationMember, organizationMembersStatus } =
+    useSelectedOrganization()
+  const canManageWebhooks =
+    webhooksEnabled === true &&
+    organizationMembersStatus === 'ready' &&
+    authenticatedUserOrganizationMember?.role === OrganizationUserRoleEnum.OWNER
   const [searchParams, setSearchParams] = useSearchParams()
   const selectedTab = searchParams.get('tab')
   const tab = selectedTab === 'member' || selectedTab === 'settings' ? selectedTab : 'general'
@@ -409,7 +418,7 @@ const OrganizationSettings: React.FC = () => {
         </TabsContent>
         <TabsContent value="settings" className="space-y-5 pt-6">
           <ProductAnalyticsSettings />
-          {webhooksEnabled === true && (
+          {canManageWebhooks && (
             <WebhookSettings key={selectedOrganization.id} organizationId={selectedOrganization.id} />
           )}
         </TabsContent>

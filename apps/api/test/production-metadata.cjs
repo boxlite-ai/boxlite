@@ -18,7 +18,9 @@ test('production API bundle has valid PostgreSQL entity metadata', { timeout: 15
   process.env.OTEL_ENABLED = 'false'
   delete process.env.CERT_PATH
   delete process.env.CERT_KEY_PATH
-  t.mock.method(Socket.prototype, 'connect', () => assert.fail('Metadata validation must not open a network connection'))
+  t.mock.method(Socket.prototype, 'connect', () =>
+    assert.fail('Metadata validation must not open a network connection'),
+  )
   // Load the shipped entrypoint, but stop before Nest initializes services.
   // An unresolved promise holds bootstrap here without keeping Node alive.
   const create = t.mock.method(NestFactory, 'create', () => new Promise(() => {}))
@@ -38,7 +40,7 @@ test('production API bundle has valid PostgreSQL entity metadata', { timeout: 15
   console.log(`Validated PostgreSQL metadata for ${dataSource.entityMetadatas.length} production entities`)
 })
 
-test('production API discovers the secret permission and lifecycle migrations', async () => {
+test('production API discovers the permission and lifecycle migrations', async () => {
   const dataSource = new DataSource({
     type: 'postgres',
     migrations: [join(__dirname, '../../dist/apps/api/migrations/*-migration.js')],
@@ -49,4 +51,5 @@ test('production API discovers the secret permission and lifecycle migrations', 
   assert.ok(names.includes('OrgSecretRetirement1796169600000'), 'missing organization secret retirement migration')
   assert.ok(names.includes('AddSecretReadScope1796169600001'), 'missing read permission migration')
   assert.ok(names.includes('BoxSecretCleanup1796083200000'), 'missing cleanup migration')
+  assert.ok(names.includes('AddWebhookScope1797200000000'), 'missing webhook permission migration')
 })

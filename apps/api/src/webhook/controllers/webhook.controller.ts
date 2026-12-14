@@ -7,6 +7,7 @@
 import { Controller, Post, Get, Body, Param, UseGuards, HttpStatus, NotFoundException } from '@nestjs/common'
 import { ApiTags, ApiOperation, ApiParam, ApiResponse, ApiBearerAuth, ApiHeader } from '@nestjs/swagger'
 import { WebhookService } from '../services/webhook.service'
+import { WebhookManagementGuard } from '../guards/webhook-management.guard'
 import { SendWebhookDto } from '../dto/send-webhook.dto'
 import { CombinedAuthGuard } from '../../auth/combined-auth.guard'
 import { CustomHeaders } from '../../common/constants/header.constants'
@@ -23,6 +24,11 @@ import { WebhookAppPortalAccessDto } from '../dto/webhook-app-portal-access.dto'
 import { WebhookInitializationStatusDto } from '../dto/webhook-initialization-status.dto'
 import { AuthenticatedRateLimitGuard } from '../../common/guards/authenticated-rate-limit.guard'
 
+const webhookAccessDenied = {
+  status: HttpStatus.FORBIDDEN,
+  description: 'Requires an organization owner session, a key with write:webhooks, or a system administrator key',
+}
+
 const webhooksDisabled = {
   status: HttpStatus.SERVICE_UNAVAILABLE,
   description: 'Webhooks are disabled on this deployment (webhooks_disabled)',
@@ -37,6 +43,8 @@ export class WebhookController {
   constructor(private readonly webhookService: WebhookService) {}
 
   @Post('organizations/:organizationId/app-portal-access')
+  @UseGuards(WebhookManagementGuard)
+  @ApiResponse(webhookAccessDenied)
   @ApiParam({ name: 'organizationId', type: String })
   @ApiOperation({ summary: 'Get Svix Consumer App Portal access for an organization' })
   @ApiResponse({
@@ -120,6 +128,8 @@ export class WebhookController {
   }
 
   @Get('organizations/:organizationId/initialization-status')
+  @UseGuards(WebhookManagementGuard)
+  @ApiResponse(webhookAccessDenied)
   @ApiParam({ name: 'organizationId', type: String })
   @ApiOperation({ summary: 'Resolve the Svix application for older clients', deprecated: true })
   @ApiResponse({
