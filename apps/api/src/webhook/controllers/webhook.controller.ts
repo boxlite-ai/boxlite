@@ -23,6 +23,11 @@ import { WebhookAppPortalAccessDto } from '../dto/webhook-app-portal-access.dto'
 import { WebhookInitializationStatusDto } from '../dto/webhook-initialization-status.dto'
 import { AuthenticatedRateLimitGuard } from '../../common/guards/authenticated-rate-limit.guard'
 
+const webhooksDisabled = {
+  status: HttpStatus.SERVICE_UNAVAILABLE,
+  description: 'Webhooks are disabled on this deployment (webhooks_disabled)',
+}
+
 @ApiTags('webhooks')
 @Controller('webhooks')
 @ApiHeader(CustomHeaders.ORGANIZATION_ID)
@@ -39,6 +44,7 @@ export class WebhookController {
     description: 'App Portal access generated successfully',
     type: WebhookAppPortalAccessDto,
   })
+  @ApiResponse(webhooksDisabled)
   async getAppPortalAccess(@AuthContext() auth: OrganizationAuthContext): Promise<WebhookAppPortalAccessDto> {
     return this.webhookService.getAppPortalAccess(auth.organization)
   }
@@ -76,6 +82,8 @@ export class WebhookController {
   }
 
   @Get('organizations/:organizationId/messages/:messageId/attempts')
+  // Declare both parameters together so generated clients take organizationId first.
+  @ApiParam({ name: 'messageId', type: String })
   @ApiParam({ name: 'organizationId', type: String })
   @ApiOperation({ summary: 'Get delivery attempts for a webhook message' })
   @ApiResponse({
@@ -83,10 +91,11 @@ export class WebhookController {
     description: 'List of delivery attempts',
     type: [Object],
   })
+  @ApiResponse(webhooksDisabled)
   @RequiredSystemRole(SystemRole.ADMIN)
   async getMessageAttempts(
     @AuthContext() auth: OrganizationAuthContext,
-    @Param('messageId') messageId: string,
+    @Param() { messageId }: { messageId: string },
   ): Promise<any[]> {
     return this.webhookService.getMessageAttempts(auth.organization.id, messageId)
   }
@@ -143,6 +152,7 @@ export class WebhookController {
     status: HttpStatus.NOT_FOUND,
     description: 'Organization not found',
   })
+  @ApiResponse(webhooksDisabled)
   @RequiredSystemRole(SystemRole.ADMIN)
   @Audit({
     action: AuditAction.INITIALIZE_WEBHOOKS,

@@ -5,10 +5,10 @@ All URIs are relative to *http://localhost:3000*
 |Method | HTTP request | Description|
 |------------- | ------------- | -------------|
 |[**webhookControllerGetAppPortalAccess**](#webhookcontrollergetappportalaccess) | **POST** /webhooks/organizations/{organizationId}/app-portal-access | Get Svix Consumer App Portal access for an organization|
-|[**webhookControllerGetInitializationStatus**](#webhookcontrollergetinitializationstatus) | **GET** /webhooks/organizations/{organizationId}/initialization-status | Get webhook initialization status for an organization|
+|[**webhookControllerGetInitializationStatus**](#webhookcontrollergetinitializationstatus) | **GET** /webhooks/organizations/{organizationId}/initialization-status | Resolve the Svix application for older clients|
 |[**webhookControllerGetMessageAttempts**](#webhookcontrollergetmessageattempts) | **GET** /webhooks/organizations/{organizationId}/messages/{messageId}/attempts | Get delivery attempts for a webhook message|
 |[**webhookControllerGetStatus**](#webhookcontrollergetstatus) | **GET** /webhooks/status | Get webhook service status|
-|[**webhookControllerInitializeWebhooks**](#webhookcontrollerinitializewebhooks) | **POST** /webhooks/organizations/{organizationId}/initialize | Initialize webhooks for an organization|
+|[**webhookControllerInitializeWebhooks**](#webhookcontrollerinitializewebhooks) | **POST** /webhooks/organizations/{organizationId}/initialize | Ensure a Svix application exists for older clients|
 |[**webhookControllerSendWebhook**](#webhookcontrollersendwebhook) | **POST** /webhooks/organizations/{organizationId}/send | Send a webhook message to an organization|
 
 # **webhookControllerGetAppPortalAccess**
@@ -61,6 +61,7 @@ const { status, data } = await apiInstance.webhookControllerGetAppPortalAccess(
 | Status code | Description | Response headers |
 |-------------|-------------|------------------|
 |**200** | App Portal access generated successfully |  -  |
+|**503** | Webhooks are disabled on this deployment (webhooks_disabled) |  -  |
 
 [[Back to top]](#) [[Back to API list]](../README.md#documentation-for-api-endpoints) [[Back to Model list]](../README.md#documentation-for-models) [[Back to README]](../README.md)
 
@@ -171,6 +172,7 @@ const { status, data } = await apiInstance.webhookControllerGetMessageAttempts(
 | Status code | Description | Response headers |
 |-------------|-------------|------------------|
 |**200** | List of delivery attempts |  -  |
+|**503** | Webhooks are disabled on this deployment (webhooks_disabled) |  -  |
 
 [[Back to top]](#) [[Back to API list]](../README.md#documentation-for-api-endpoints) [[Back to Model list]](../README.md#documentation-for-models) [[Back to README]](../README.md)
 
@@ -276,6 +278,7 @@ void (empty response body)
 |**201** | Webhooks initialized successfully |  -  |
 |**403** | User does not have access to this organization |  -  |
 |**404** | Organization not found |  -  |
+|**503** | Webhooks are disabled on this deployment (webhooks_disabled) |  -  |
 
 [[Back to top]](#) [[Back to API list]](../README.md#documentation-for-api-endpoints) [[Back to Model list]](../README.md#documentation-for-models) [[Back to README]](../README.md)
 

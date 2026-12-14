@@ -1,12 +1,15 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
 
 import { ExecutionContext, INestApplication } from '@nestjs/common'
+import { ConfigService } from '@nestjs/config'
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger'
 import { Test } from '@nestjs/testing'
 import { getRedisConnectionToken } from '@nestjs-modules/ioredis'
 import { CombinedAuthGuard } from '../../auth/combined-auth.guard'
 import { BOX_WARM_POOL_UNASSIGNED_ORGANIZATION } from '../../box/constants/box.constants'
 import { AuthenticatedRateLimitGuard } from '../../common/guards/authenticated-rate-limit.guard'
+import { ConfigController } from '../../config/config.controller'
+import { OidcMetadataService } from '../../config/oidc-metadata.service'
 import { TypedConfigService } from '../../config/typed-config.service'
 import { OrganizationService } from '../../organization/services/organization.service'
 import { OrganizationUserService } from '../../organization/services/organization-user.service'
@@ -29,18 +32,25 @@ describe('organization webhooks', () => {
   let member: boolean
   let role: SystemRole
 
-  beforeAll(async () => {
+  async function createApp(authToken?: string) {
+    const config = new ConfigService({
+      webhook: { authToken, serverUrl: provider },
+      version: 'test',
+      environment: 'test',
+      oidc: { issuer: 'https://id.invalid', clientId: 'test', audience: 'test' },
+      proxy: { templateUrl: 'https://proxy.invalid' },
+      dashboardUrl: 'https://dashboard.invalid',
+      maintananceMode: false,
+    })
     const module = await Test.createTestingModule({
-      controllers: [WebhookController],
+      controllers: [WebhookController, ConfigController],
       providers: [
         WebhookService,
         { provide: OrganizationService, useValue: { findOne } },
         { provide: OrganizationUserService, useValue: { findOneCached: () => (member ? { role: 'member' } : null) } },
         { provide: getRedisConnectionToken(), useValue: { get: () => null, eval: () => 0 } },
-        {
-          provide: TypedConfigService,
-          useValue: { get: (key: string) => (key === 'webhook.serverUrl' ? provider : 'test-token') },
-        },
+        { provide: TypedConfigService, useValue: new TypedConfigService(config) },
+        { provide: OidcMetadataService, useValue: { getEndSessionState: () => 'present' } },
       ],
     })
       .overrideGuard(CombinedAuthGuard)
@@ -53,8 +63,13 @@ describe('organization webhooks', () => {
       .overrideGuard(AuthenticatedRateLimitGuard)
       .useValue({ canActivate: () => true })
       .compile()
-    app = module.createNestApplication()
-    await app.listen(0, '127.0.0.1')
+    const server = module.createNestApplication()
+    await server.listen(0, '127.0.0.1')
+    return server
+  }
+
+  beforeAll(async () => {
+    app = await createApp('test-token')
     service = app.get(WebhookService)
     baseUrl = (await app.getUrl()) + '/webhooks/organizations/'
   })
@@ -94,7 +109,7 @@ describe('organization webhooks', () => {
     ])
   })
 
-  it('preserves the organization path parameter for generated clients', () => {
+  it('preserves positional path arguments for generated clients', () => {
     const { paths } = SwaggerModule.createDocument(app, new DocumentBuilder().build())
     for (const [method, path] of [
       ['post', 'app-portal-access'],
@@ -104,10 +119,26 @@ describe('organization webhooks', () => {
       ['post', 'initialize'],
     ] as const) {
       const operation = paths['/webhooks/organizations/{organizationId}/' + path][method]
-      expect(operation.parameters).toContainEqual(
-        expect.objectContaining({ name: 'organizationId', in: 'path', required: true, schema: { type: 'string' } }),
-      )
+      const params = operation.parameters.filter((param) => 'in' in param && param.in === 'path')
+      const names = path.includes('{messageId}') ? ['organizationId', 'messageId'] : ['organizationId']
+      expect(params).toMatchObject(names.map((name) => ({ name, required: true, schema: { type: 'string' } })))
     }
+  })
+
+  it('exposes webhook availability without publishing the Svix token or provider URL', async () => {
+    const config = await (await apiFetch((await app.getUrl()) + '/config')).json()
+    expect(config).toMatchObject({ webhooksEnabled: true })
+    expect(JSON.stringify(config)).not.toContain('test-token')
+    expect(JSON.stringify(config)).not.toContain(provider)
+    expect(svixFetch).not.toHaveBeenCalled()
+  })
+
+  it('treats a whitespace-only Svix token as unconfigured at startup', () => {
+    jest.replaceProperty(process, 'env', { ...process.env, SVIX_AUTH_TOKEN: '   ' })
+    jest.isolateModules(() => {
+      const { configuration } = require('../../config/configuration') as typeof import('../../config/configuration')
+      expect(configuration.webhook.authToken).toBeFalsy()
+    })
   })
 
   it('lets a member open the portal on first use with the authorized organization UID', async () => {
@@ -213,12 +244,42 @@ describe('organization webhooks', () => {
     expect(svixFetch).toHaveBeenCalledTimes(1)
   })
 
-  it('does not provision or send when Svix is disabled', async () => {
-    const disabled = new WebhookService({ get: () => undefined } as never, { findOne } as never)
-    await disabled.onModuleInit()
-    expect(disabled.isEnabled()).toBe(false)
-    await disabled.sendWebhook(organization.id, 'box.created', {})
-    expect(findOne).not.toHaveBeenCalled()
-    expect(svixFetch).not.toHaveBeenCalled()
+  describe('without a Svix token', () => {
+    let disabled: INestApplication
+    let url: string
+
+    beforeAll(async () => {
+      disabled = await createApp()
+      url = await disabled.getUrl()
+    })
+    afterAll(async () => disabled?.close())
+
+    it('reports that webhooks are off and skips event delivery', async () => {
+      const webhooks = disabled.get(WebhookService)
+      expect(webhooks.isEnabled()).toBe(false)
+      await webhooks.sendWebhook(organization.id, 'box.created', {})
+      expect(findOne).not.toHaveBeenCalled()
+      expect(await (await apiFetch(url + '/config')).json()).toMatchObject({ webhooksEnabled: false })
+      expect(svixFetch).not.toHaveBeenCalled()
+    })
+
+    it('returns a specific unavailable response to a member with a stale portal link', async () => {
+      const path = url + '/webhooks/organizations/' + organization.id
+      const response = await apiFetch(path + '/app-portal-access', { method: 'POST' })
+      expect(response.status).toBe(503)
+      expect(await response.json()).toMatchObject({ code: 'webhooks_disabled' })
+      expect((await apiFetch(path + '/initialization-status')).status).toBe(404)
+      expect(svixFetch).not.toHaveBeenCalled()
+    })
+
+    it.each([
+      ['POST', '/initialize'],
+      ['GET', '/messages/msg_1/attempts'],
+    ])('reports unavailable for admin %s %s without Svix', async (method, endpoint) => {
+      role = SystemRole.ADMIN
+      const path = url + '/webhooks/organizations/' + organization.id
+      expect((await apiFetch(path + endpoint, { method })).status).toBe(503)
+      expect(svixFetch).not.toHaveBeenCalled()
+    })
   })
 })

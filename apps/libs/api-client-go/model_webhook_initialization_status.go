@@ -25,13 +25,13 @@ type WebhookInitializationStatus struct {
 	OrganizationId string `json:"organizationId"`
 	// The ID of the Svix application
 	SvixApplicationId NullableString `json:"svixApplicationId"`
-	// The error reason for the last initialization attempt
+	// Compatibility field, always null
 	LastError NullableString `json:"lastError"`
-	// The number of times the initialization has been attempted
+	// Compatibility field, always zero
 	RetryCount float32 `json:"retryCount"`
-	// When the webhook initialization was created
+	// When the Svix application was created
 	CreatedAt string `json:"createdAt"`
-	// When the webhook initialization was last updated
+	// When the Svix application was last updated
 	UpdatedAt string `json:"updatedAt"`
 	AdditionalProperties map[string]interface{}
 }

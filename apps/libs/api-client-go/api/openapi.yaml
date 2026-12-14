@@ -3963,6 +3963,8 @@ paths:
               schema:
                 $ref: "#/components/schemas/WebhookAppPortalAccess"
           description: App Portal access generated successfully
+        "503":
+          description: Webhooks are disabled on this deployment (webhooks_disabled)
       security:
       - bearer: []
       summary: Get Svix Consumer App Portal access for an organization
@@ -4036,6 +4038,8 @@ paths:
                   type: object
                 type: array
           description: List of delivery attempts
+        "503":
+          description: Webhooks are disabled on this deployment (webhooks_disabled)
       security:
       - bearer: []
       summary: Get delivery attempts for a webhook message
@@ -4067,6 +4071,7 @@ paths:
       - webhooks
   /webhooks/organizations/{organizationId}/initialization-status:
     get:
+      deprecated: true
       operationId: WebhookController_getInitializationStatus
       parameters:
       - description: Use with JWT to specify the organization ID
@@ -4095,11 +4100,12 @@ paths:
           description: Webhook initialization status not found
       security:
       - bearer: []
-      summary: Get webhook initialization status for an organization
+      summary: Resolve the Svix application for older clients
       tags:
       - webhooks
   /webhooks/organizations/{organizationId}/initialize:
     post:
+      deprecated: true
       operationId: WebhookController_initializeWebhooks
       parameters:
       - description: Use with JWT to specify the organization ID
@@ -4124,9 +4130,11 @@ paths:
           description: User does not have access to this organization
         "404":
           description: Organization not found
+        "503":
+          description: Webhooks are disabled on this deployment (webhooks_disabled)
       security:
       - bearer: []
-      summary: Initialize webhooks for an organization
+      summary: Ensure a Svix application exists for older clients
       tags:
       - webhooks
   /health:
@@ -7210,6 +7218,7 @@ components:
         posthog: ""
         oidc: ""
         linkedAccountsEnabled: true
+        webhooksEnabled: true
         announcements:
           feature-update:
             text: New feature available!
@@ -7239,6 +7248,10 @@ components:
           description: OIDC configuration
         linkedAccountsEnabled:
           description: Whether linked accounts are enabled
+          example: true
+          type: boolean
+        webhooksEnabled:
+          description: Whether webhooks are enabled on this deployment
           example: true
           type: boolean
         announcements:
@@ -9137,8 +9150,8 @@ components:
       example:
         organizationId: 123e4567-e89b-12d3-a456-426614174000
         svixApplicationId: app_1234567890
-        lastError: Failed to create Svix application
-        retryCount: 3
+        lastError: lastError
+        retryCount: 0
         createdAt: 2023-01-01T00:00:00.000Z
         updatedAt: 2023-01-01T00:00:00.000Z
       properties:
@@ -9152,20 +9165,19 @@ components:
           nullable: true
           type: string
         lastError:
-          description: The error reason for the last initialization attempt
-          example: Failed to create Svix application
+          description: "Compatibility field, always null"
           nullable: true
           type: string
         retryCount:
-          description: The number of times the initialization has been attempted
-          example: 3
+          description: "Compatibility field, always zero"
+          example: 0
           type: number
         createdAt:
-          description: When the webhook initialization was created
+          description: When the Svix application was created
           example: 2023-01-01T00:00:00.000Z
           type: string
         updatedAt:
-          description: When the webhook initialization was last updated
+          description: When the Svix application was last updated
           example: 2023-01-01T00:00:00.000Z
           type: string
       required:

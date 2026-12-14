@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { BoxliteError } from '@/api/errors'
 import { Logo } from '@/assets/Logo'
 import { ProductAnalyticsSettings } from '@/components/ProductAnalyticsPreferences'
 import { TabIcon } from '@/components/ui/TabIcon'
@@ -291,7 +292,7 @@ function WebhookSettings({ organizationId }: { organizationId: string }) {
   const { webhooksApi } = useApi()
   const pendingTab = React.useRef<Window | null>(null)
   const [opening, setOpening] = useState(false)
-  const [error, setError] = useState<string | null>(null)
+  const [error, setError] = useState<'blocked' | 'disabled' | 'failed' | null>(null)
 
   useEffect(() => {
     return () => {
@@ -305,7 +306,7 @@ function WebhookSettings({ organizationId }: { organizationId: string }) {
     // Open during the click so the browser allows the tab while we fetch a single-use link.
     const tab = window.open('about:blank', '_blank')
     if (!tab) {
-      setError('Allow pop-ups for this site and try again.')
+      setError('blocked')
       return
     }
     pendingTab.current = tab
@@ -318,13 +319,21 @@ function WebhookSettings({ organizationId }: { organizationId: string }) {
       const url = new URL(data.url)
       if (url.protocol !== 'https:') throw new Error('Invalid portal URL')
       tab.location.replace(url.href)
-    } catch {
+    } catch (cause) {
       tab.close()
-      setError('Could not open the Svix portal. Please try again.')
+      setError(cause instanceof BoxliteError && cause.code === 'webhooks_disabled' ? 'disabled' : 'failed')
     } finally {
       pendingTab.current = null
       setOpening(false)
     }
+  }
+
+  if (error === 'disabled') {
+    return (
+      <p role="alert" className="text-meta text-muted-foreground">
+        Webhooks are disabled on this deployment.
+      </p>
+    )
   }
 
   return (
@@ -347,7 +356,9 @@ function WebhookSettings({ organizationId }: { organizationId: string }) {
       </div>
       {error && (
         <p role="alert" className="mt-2 text-meta text-destructive">
-          {error}
+          {error === 'blocked'
+            ? 'Allow pop-ups for this site and try again.'
+            : 'Could not open the Svix portal. Please try again.'}
         </p>
       )}
     </section>
@@ -356,6 +367,7 @@ function WebhookSettings({ organizationId }: { organizationId: string }) {
 
 const OrganizationSettings: React.FC = () => {
   usePageTitle('Organization')
+  const { webhooksEnabled } = useConfig()
   const { selectedOrganization } = useSelectedOrganization()
   const [searchParams, setSearchParams] = useSearchParams()
   const selectedTab = searchParams.get('tab')
@@ -397,7 +409,9 @@ const OrganizationSettings: React.FC = () => {
         </TabsContent>
         <TabsContent value="settings" className="space-y-5 pt-6">
           <ProductAnalyticsSettings />
-          <WebhookSettings key={selectedOrganization.id} organizationId={selectedOrganization.id} />
+          {webhooksEnabled === true && (
+            <WebhookSettings key={selectedOrganization.id} organizationId={selectedOrganization.id} />
+          )}
         </TabsContent>
         <TabsContent value="member" className="pt-6">
           <OrganizationMembers key={selectedOrganization.id} />

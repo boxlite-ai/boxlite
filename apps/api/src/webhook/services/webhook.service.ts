@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { Injectable, Logger, NotFoundException, OnModuleInit } from '@nestjs/common'
+import { Injectable, Logger, NotFoundException, OnModuleInit, ServiceUnavailableException } from '@nestjs/common'
 import { ApiException, ApplicationOut, Svix } from 'svix'
 import { BOX_WARM_POOL_UNASSIGNED_ORGANIZATION } from '../../box/constants/box.constants'
 import { TypedConfigService } from '../../config/typed-config.service'
@@ -53,10 +53,19 @@ export class WebhookService implements OnModuleInit {
     return this.svix !== null
   }
 
+  private requireSvix(): Svix {
+    if (!this.svix) {
+      throw new ServiceUnavailableException({
+        code: 'webhooks_disabled',
+        message: 'Webhooks are disabled on this deployment.',
+      })
+    }
+    return this.svix
+  }
+
   // Compatibility for clients that request application metadata separately.
   async getOrCreateApplication(organization: Organization): Promise<ApplicationOut> {
-    const svix = this.svix
-    if (!svix) throw new Error('Svix not configured')
+    const svix = this.requireSvix()
     return retryApplicationConflict(() => svix.application.getOrCreate(applicationFor(organization)))
   }
 
@@ -74,12 +83,9 @@ export class WebhookService implements OnModuleInit {
   }
 
   async getMessageAttempts(organizationId: string, messageId: string): Promise<any[]> {
-    if (!this.svix) {
-      throw new Error('Svix not configured')
-    }
-
+    const svix = this.requireSvix()
     try {
-      const attempts = await this.svix.messageAttempt.listByMsg(organizationId, messageId)
+      const attempts = await svix.messageAttempt.listByMsg(organizationId, messageId)
       return attempts.data
     } catch (error) {
       this.logger.error(`Failed to get message attempts for message ${messageId}:`, error)
@@ -88,9 +94,7 @@ export class WebhookService implements OnModuleInit {
   }
 
   async getAppPortalAccess(organization: Organization): Promise<{ token: string; url: string }> {
-    const svix = this.svix
-    if (!svix) throw new Error('Svix not configured')
-
+    const svix = this.requireSvix()
     const application = applicationFor(organization)
     try {
       return await retryApplicationConflict(() => svix.authentication.appPortalAccess(application.uid, { application }))

@@ -201,6 +201,11 @@ See the [Settings switch](review-assets/product-analytics/settings.png).
 
 ### Webhook
 
+The Dashboard shows this section only when the API reports
+`webhooksEnabled: true` in `GET /api/config`. For self-hosted deployments,
+[configure Svix on the API](../api/src/webhook/README.md#configuration)
+and reload the Dashboard.
+
 Under **Organization → Settings → Webhook**, select **Open Svix Portal** to
 manage endpoints and review delivery attempts for the selected organization.
 Each click requests a fresh single-use link and opens the portal in a new tab.

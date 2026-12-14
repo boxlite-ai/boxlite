@@ -23,6 +23,16 @@ SVIX_AUTH_TOKEN=your_svix_auth_token_here
 SVIX_SERVER_URL=https://your-svix-instance.com
 ```
 
+`GET /api/config` returns `webhooksEnabled: true` when the API has a nonblank
+`SVIX_AUTH_TOKEN`. This flag reports deployment configuration. It does not
+check Svix connectivity or disclose the token or server URL. Clients should
+hide the portal unless the flag is `true`.
+
+With webhooks disabled, the API skips event delivery. Portal access,
+application initialization and delivery attempt queries return HTTP 503
+with `code: "webhooks_disabled"`. Retrying these calls requires the operator
+to configure Svix first.
+
 ## API Endpoints
 
 ### Get App Portal Access
@@ -114,7 +124,8 @@ GET /api/webhooks/status
 }
 ```
 
-Returns the current status of the webhook service, indicating whether it's properly configured and enabled.
+Returns whether the webhook service has a configured Svix client. This route
+requires a system administrator.
 
 ## Automatic Events
 
@@ -239,7 +250,7 @@ For local development without Svix:
 1. Leave `SVIX_AUTH_TOKEN` unset or empty
 2. The service will log warnings but continue to function
 3. Event handlers will skip webhook delivery when disabled
-4. Use the status endpoint to verify configuration
+4. Check that `GET /api/config` returns `webhooksEnabled: false`
 
 ## Dependencies
 
