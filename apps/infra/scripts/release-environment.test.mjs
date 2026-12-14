@@ -150,8 +150,9 @@ test('commit and PR callbacks require successful builds and final deployment app
       if (!callback || (id === 'deploy' && !approved)) continue
       const github = { ref: 'refs/heads/main', job: id }
       const inputs = { stage: 'dev' }
-      const evaluate = code => new Function('needs', 'github', 'inputs', 'cancelled', 'failure', 'return (' + expr(code) + ')')(
-        needs, github, inputs, () => plan === 'cancelled', () => false)
+      const vars = { BOXLITE_MSTAGE_BOXLITE_APP_CONFIG: JSON.stringify({ dev: { home: 'gcp' } }) }
+      const evaluate = code => new Function('needs', 'github', 'inputs', 'cancelled', 'failure', 'vars', 'fromJSON', 'return (' + expr(code) + ')')(
+        needs, github, inputs, () => plan === 'cancelled', () => false, vars, JSON.parse)
       if (evaluate(job.if) && (!callback.if || evaluate(callback.if))) eligible.push(id)
     }
     assert.deepEqual(eligible, plan === 'success' && approved ? ['deploy'] : [], plan + '/approved=' + approved)
@@ -319,7 +320,7 @@ test('protected stages must be confirmed before env can be written', () => {
   }
 })
 
-test('an unsupported single component cannot reach either stage callback', () => {
+test('both clouds accept scoped deployments and reject unknown components before stage preparation', () => {
   const { jobs } = load(readFileSync(new URL('../../../.github/workflows/mdeploy-all.yml', import.meta.url)))
   const planSteps = jobs.plan.steps
   const cli = planSteps.findIndex(step => step.name === 'Check component deployment support')
@@ -333,8 +334,21 @@ test('an unsupported single component cannot reach either stage callback', () =>
       for (const components of ['api', 'runner', 'api+runner', 'unknown']) {
         const { status } = spawnSync('bash', ['-c', guard.run], { env: { ...process.env, STAGE: 'dev',
           STAGE_CONFIG: JSON.stringify({ dev: { home } }), CONFIRMED: 'true', COMPONENTS: components } })
-        assert.equal(status === 0, components === 'api+runner' || (home === 'gcp' && components !== 'unknown'), home + '/' + components)
+        assert.equal(status === 0, components !== 'unknown', home + '/' + components)
       }
+    }
+  }
+})
+
+test('only GCP stages call Backoffice for approved builds and stable releases', () => {
+  const { jobs } = load(readFileSync(new URL('../../../.github/workflows/mdeploy-all.yml', import.meta.url)))
+  for (const job of ['deploy', 'plan']) {
+    const callback = jobs[job].steps.find(step => step.id === 'release_env')
+    const evaluate = new Function('github', 'needs', 'inputs', 'vars', 'fromJSON', 'return (' + callback.if + ')')
+    const vars = { BOXLITE_MSTAGE_BOXLITE_APP_CONFIG: JSON.stringify({ east: { home: 'aws' }, west: { home: 'gcp' } }) }
+    const needs = { resolve: { outputs: { version: job === 'plan' ? 'v1.2.3' : '' } } }
+    for (const stage of ['east', 'west']) {
+      assert.equal(evaluate({ job }, needs, { stage }, vars, JSON.parse), stage === 'west', job + '/' + stage)
     }
   }
 })

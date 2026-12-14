@@ -174,7 +174,7 @@ individual registration tokens.
 
 Machine size and root disk size come from `deploy.runners` in the stage declaration.
 
-On GCP, `runnerZone` sets the zone for new slots, and `dataDiskGb` sets their data disk capacity.
+On both clouds, `dataDiskGb` sets the data disk capacity for new hosts. On GCP, `runnerZone` sets their zone.
 Existing hosts retain their placement, machine types and disk sizes. See [runner placement](gcp/runners.md#runner-placement) and [sizing defaults](configuration.md#runner-sizing).
 
 Scale-in is a separate retirement operation: reducing a count attempts to delete a protected host,

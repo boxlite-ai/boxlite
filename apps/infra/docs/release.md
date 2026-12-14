@@ -58,11 +58,13 @@ Both entry points prepare the selected GitHub Environment while holding the stag
 
 For a commit or PR, the selected image and Runner builds must succeed before the final deployment job requests Environment approval. That job prepares mstage after approval. If a build fails or the final approval is rejected or cancelled, the callback never starts.
 
-A stable tag checks the release manifest against the images selected for the stage, cloud and component scope before calling Backoffice. The same protected job imports those images and deploys with the workflow commit’s CLI.
+A stable tag checks the release manifest against the images selected for the stage, cloud and component scope before preparing the stage. The same protected job imports those images and deploys with the workflow commit’s CLI.
 
 For a GCP single-component request, the workflow checks the resolved CLI with the requested component and preview/apply flags before the callback. The check stops before cloud target creation.
 
-Set the Actions variable `BACKOFFICE_ADMIN_API_URL` on each deployment GitHub Environment to its Backoffice console’s HTTPS admin API base, including `/api/admin`. The callback appends `/v1/environment/release`. If the variable is missing or invalid, the job skips token issuance, sends the usual Slack advisory and continues with latest.
+AWS deployments read the latest mstage snapshot directly and skip the Backoffice callback.
+
+Set the Actions variable `BACKOFFICE_ADMIN_API_URL` on each GCP deployment GitHub Environment to its Backoffice console’s HTTPS admin API base, including `/api/admin`. The callback appends `/v1/environment/release`. If the variable is missing or invalid, the job skips token issuance, sends the usual Slack advisory and continues with latest.
 
 The callback job name records the stage, canonical selector and pinned infrastructure SHA. It uses the workflow checkout to obtain a stage-scoped OIDC token and sends an empty POST to Backoffice. An independent deployment selects the most recently approved exact-name application in that stage. A Backoffice dispatch can acknowledge its prepared version with `already_set`.
 

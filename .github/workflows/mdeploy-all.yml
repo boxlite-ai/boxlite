@@ -578,9 +578,11 @@ jobs:
         run: |
           set -euo pipefail
           if ! jq -e --arg stage "$STAGE" --arg components "$COMPONENTS" '
-            $components == "api+runner" or (.[$stage].home == "gcp" and ($components == "api" or $components == "runner"))
+            .[$stage].home as $home |
+            $components == "api+runner" or
+            (($home == "aws" or $home == "gcp") and ($components == "api" or $components == "runner"))
           ' <<< "$STAGE_CONFIG" >/dev/null; then
-            echo '::error title=components::Select api+runner, or api or runner on a GCP stage'
+            echo '::error title=components::Select api+runner, api or runner on an AWS or GCP stage'
             exit 1
           fi
           if ! jq -e --arg stage "$STAGE" --arg confirmed "$CONFIRMED" '
@@ -618,15 +620,10 @@ jobs:
         env:
           COMPONENTS: ${{ inputs.components }}
           STAGE: ${{ inputs.stage }}
-          KIND: ${{ steps.config.outputs.kind }}
           APPLY: ${{ inputs.apply }}
           CONFIRMED: ${{ inputs.confirm }}
         run: |
           set -euo pipefail
-          if [[ "$KIND" != artifact-registry ]]; then
-            echo '::error title=components::AWS/SST does not support independent API/Runner deployment; select api+runner'
-            exit 1
-          fi
           args=(--stage "$STAGE" --components "$COMPONENTS")
           if [[ "$APPLY" != true ]]; then args+=(--diff)
           elif [[ "$CONFIRMED" == true ]]; then args+=(--confirm); fi
@@ -654,7 +651,9 @@ jobs:
       - &prepare-environment
         name: Prepare the deployment environment
         id: release_env
-        if: github.job == 'deploy' || needs.resolve.outputs.version != ''
+        if: >-
+          (github.job == 'deploy' || needs.resolve.outputs.version != '')
+          && fromJSON(vars.BOXLITE_MSTAGE_BOXLITE_APP_CONFIG)[inputs.stage].home == 'gcp'
         continue-on-error: true
         uses: actions/github-script@v8
         env:
@@ -694,7 +693,7 @@ jobs:
         if: steps.config.outputs.kind == 'ecr'
         uses: aws-actions/configure-aws-credentials@v4
         with:
-          role-to-assume: arn:aws:iam::${{ vars.AWS_ACCOUNT_ID }}:role/boxlite-${{ inputs.stage }}-github-deploy
+          role-to-assume: ${{ vars.AWS_PULUMI_DEPLOY_ROLE_ARN }}
           aws-region: ${{ steps.config.outputs.region }}
           role-session-name: mdeploy-all-plan-${{ github.run_id }}
 
@@ -793,7 +792,7 @@ jobs:
         uses: ./.github/actions/mbuild
         with:
           stage-config: ${{ vars.BOXLITE_MSTAGE_BOXLITE_APP_CONFIG }}
-          aws-account-id: ${{ vars.AWS_ACCOUNT_ID }}
+          aws-pulumi-deploy-role-arn: ${{ vars.AWS_PULUMI_DEPLOY_ROLE_ARN }}
           gcp-workload-identity-provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
           gcp-image-publisher: ${{ vars.GCP_IMAGE_PUBLISHER }}
           command: publish
@@ -806,7 +805,7 @@ jobs:
         uses: ./.github/actions/build-staged-runner
         with:
           stage-config: ${{ vars.BOXLITE_MSTAGE_BOXLITE_APP_CONFIG }}
-          aws-account-id: ${{ vars.AWS_ACCOUNT_ID }}
+          aws-pulumi-deploy-role-arn: ${{ vars.AWS_PULUMI_DEPLOY_ROLE_ARN }}
           gcp-workload-identity-provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
           gcp-deployer: ${{ vars.GCP_DEPLOYER }}
           stage: ${{ inputs.stage }}
@@ -819,7 +818,7 @@ jobs:
           mstage-version: ${{ steps.release_env.outputs.version }}
           slack-webhook: ${{ case(inputs.release_sha != '' || inputs.stage == 'prod', secrets.SLACK_WEBHOOK_URL, secrets.SLACK_DEV_DEPLOYMENT_WEBHOOK_URL) }}
           stage-config: ${{ vars.BOXLITE_MSTAGE_BOXLITE_APP_CONFIG }}
-          aws-account-id: ${{ vars.AWS_ACCOUNT_ID }}
+          aws-pulumi-deploy-role-arn: ${{ vars.AWS_PULUMI_DEPLOY_ROLE_ARN }}
           gcp-workload-identity-provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
           gcp-deployer: ${{ vars.GCP_DEPLOYER }}
           gcp-image-publisher: ${{ vars.GCP_IMAGE_PUBLISHER }}
@@ -883,7 +882,7 @@ jobs:
           mstage-version: ${{ steps.release_env.outputs.version }}
           slack-webhook: ${{ case(inputs.release_sha != '' || inputs.stage == 'prod', secrets.SLACK_WEBHOOK_URL, secrets.SLACK_DEV_DEPLOYMENT_WEBHOOK_URL) }}
           stage-config: ${{ vars.BOXLITE_MSTAGE_BOXLITE_APP_CONFIG }}
-          aws-account-id: ${{ vars.AWS_ACCOUNT_ID }}
+          aws-pulumi-deploy-role-arn: ${{ vars.AWS_PULUMI_DEPLOY_ROLE_ARN }}
           gcp-workload-identity-provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
           gcp-deployer: ${{ vars.GCP_DEPLOYER }}
           gcp-image-publisher: ${{ vars.GCP_IMAGE_PUBLISHER }}

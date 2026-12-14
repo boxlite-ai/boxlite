@@ -1,5 +1,5 @@
 /** Public API and dashboard origin traffic must not reach unauthenticated internal routes. */
-export function denyPublicInternalRoutes(albArn: $util.Input<string>): void {
+export function denyPublicInternalRoutes(albArn: $util.Input<string>) {
   const acl = new aws.wafv2.WebAcl('ApiInternalRoutePolicy', {
     name: `boxlite-${$app.stage}-internal-routes`,
     scope: 'REGIONAL',
@@ -32,5 +32,5 @@ export function denyPublicInternalRoutes(albArn: $util.Input<string>): void {
       },
     ],
   })
-  new aws.wafv2.WebAclAssociation('ApiInternalRoutePolicyAssociation', { resourceArn: albArn, webAclArn: acl.arn })
+  return new aws.wafv2.WebAclAssociation('ApiInternalRoutePolicyAssociation', { resourceArn: albArn, webAclArn: acl.arn })
 }

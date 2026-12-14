@@ -16,7 +16,7 @@
  * Idempotent by design: a 409 means the row is already there, which is the
  * ordinary case on every redeploy after the first. A 429 or 5xx is transient —
  * the API answered `/api/health` but a single request can still blip — so it is
- * retried with a growing pause. GCP registration retries HTTP 401 within
+ * retried with a growing pause. Registration retries HTTP 401 within
  * a five-minute window. Other denials fail immediately.
  *
  * Env:
@@ -44,7 +44,7 @@ const base = API_URL.replace(/\/+$/, '')
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 const REQUEST_TIMEOUT_MS = 10_000
 const MAX_ATTEMPTS = 4
-const GCP_401_WINDOW_MS = 300_000
+const AUTH_RETRY_WINDOW_MS = 300_000
 const isRetryable = (status: number) => status === 429 || status >= 500
 
 /*
@@ -103,11 +103,11 @@ const register = async ({ name, apiKey }: Registration): Promise<void> => {
       console.log(`register-extra-runners: ${name} already registered`)
       return
     }
-    if (answer.status === 401 && process.env.REGISTRATION_CLOUD === 'gcp') {
-      deadline = started + GCP_401_WINDOW_MS
+    if (answer.status === 401) {
+      deadline = started + AUTH_RETRY_WINDOW_MS
       const elapsed = Math.round(performance.now() - started)
       if (performance.now() >= deadline) throw deadlineError()
-      console.warn(`register-extra-runners: ${name} attempt ${attempt} got 401 after ${elapsed}ms; waiting`)
+      console.warn(`register-extra-runners: ${name} attempt ${attempt} got 401 after ${elapsed}ms; waiting on ${process.env.REGISTRATION_CLOUD}`)
       await wait(authRetryDelay)
       authRetryDelay = Math.min(authRetryDelay * 2, 30_000)
       continue

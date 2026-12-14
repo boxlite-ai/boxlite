@@ -20,7 +20,7 @@ Stage names do not select a cloud; the ignored declaration's `home` field does.
 ## Bootstrap a stage
 
 Use the separate [GCP bootstrap procedure](gcp/deployment.md#bootstrap-a-stage) or
-[AWS bootstrap and compatibility check](aws/deployment.md#bootstrap-and-choose-the-deployment-path).
+[AWS bootstrap and preview](aws/deployment.md#bootstrap-and-preview).
 `npm run bootstrap` prepares prerequisites; it does not prove application readiness.
 Required application values include `OIDC_CLIENT_ID`; set and verify them using [configuration](configuration.md).
 
@@ -58,7 +58,11 @@ gh workflow run mdeploy-all.yml --ref main -f stage=stage -f ref='#123' -f compo
 Run a preview of the chosen ref first. On GCP, `components=api` deploys the API image and environment
 to both the API and App Worker Cloud Run services; `components=runner` converges the binary and Runner environment through OS Policies.
 Both include the workload's required read grants and leave unrelated infrastructure outside the targets.
-The default `api+runner` retains full-stack deployment; AWS/SST supports only that selection for now.
+
+On AWS, `api` updates the existing ECS API and Cloud Apps worker together. The `runner` selection uses SSM readiness checks and batched updates.
+On both clouds, a scoped preview checks the selected targets. Use a full preview to inspect shared resources.
+The default `api+runner` retains full-stack deployment.
+
 Individual selection requires existing workloads; Runner fleet changes require a full deployment.
 The first Cloud Apps deployment requires `api+runner` to create its worker and source-storage grants.
 Existing stage protection, configuration checks and per-stage queuing still apply; do not cancel a healthy apply to start another.
@@ -71,7 +75,10 @@ gh workflow run mdeploy-all.yml --ref main -f stage=dev -f ref='<full-main-sha>'
 ```
 
 For environment changes alone, reuse the deployed component's ref; its existing env group remains the configuration source.
-Single-component runs pass `--components api` or `--components runner` to the deployment CLI. Full deployments use the CLI default, including when selecting a historical infrastructure SHA. AWS rejects single-component requests before the Backoffice callback.
+Single-component runs pass `--components api` or `--components runner` to the deployment CLI. Full deployments use the CLI default, including when selecting a historical infrastructure SHA.
+
+On AWS and GCP, an API release changes the API image and retains the deployed Runner binary and other images. A Runner release retains all deployed container images. A scoped release requires an existing stack whose deployed versions can be read from its checkpoint.
+
 
 Image releases are published to GHCR through [mbuild-release](../../../.github/workflows/mbuild-release.yml).
 Release deployment imports these existing images into the target stage's AR/ECR repository,
@@ -94,7 +101,7 @@ Both paths retain stage concurrency, image verification, scan policy, configurat
 The shared deployment action owns the apply checks; the shared image action also backs the reusable `mbuild` workflow.
 
 1. **Approve the builds.** Image and Runner builds use separate jobs in the target Environment. When both are selected, wait for both to appear in **Review deployments** to approve them together.
-2. **Approve deployment.** After all selected builds succeed, the final job requests its own Environment approval. Once approved, it calls Backoffice to prepare mstage, then runs preview or apply.
+2. **Approve deployment.** After all selected builds succeed, the final job requests its own Environment approval. Once approved, it reads mstage directly on AWS or calls Backoffice to prepare mstage on GCP, then runs preview or apply.
 
 If a build fails or the final approval is rejected or cancelled, the mstage callback never runs. A stable tag uses one protected deployment job and one target Environment approval.
 
@@ -114,11 +121,10 @@ Automation callers may supply the optional string inputs `requested_by` (a publi
 These fields provide display and correlation metadata; they do not grant reviewer authority.
 Keep email addresses and credentials out of both inputs. Existing `apply`, `confirm` and Environment approval requirements still apply.
 
-## Retained legacy AWS deployment
+## First AWS deployment
 
-The [AWS deployment guide](aws/deployment.md#retained-legacy-aws-deployment) owns the retained SST path
-and its compatibility boundary. Its [runner update launcher](../scripts/runner-update-binary.mjs)
-is separate from current mdeploy orchestration.
+Bootstrap the stage, then select both API and Runner to create shared infrastructure.
+Subsequent deployments can select either component. See the [AWS deployment guide](aws/deployment.md#deployment-scope).
 
 ## Deploy an existing stack
 
