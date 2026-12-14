@@ -108,19 +108,20 @@ it('restores a stale Box subscription and delivers new events after real Redis r
     publisher.disconnect()
     await stopRedis(server)
     server = await startRedis(socketPath)
-    publisher = new Redis({ path: socketPath })
-    expect(await publisher.ping()).toBe('PONG')
+    const restartedPublisher = new Redis({ path: socketPath })
+    publisher = restartedPublisher
+    expect(await restartedPublisher.ping()).toBe('PONG')
     expect(subscriber.status).toBe('ready')
-    expect(await publisher.pubsub('NUMSUB', BOX_EVENT_CHANNEL)).toEqual([BOX_EVENT_CHANNEL, 0])
+    expect(await restartedPublisher.pubsub('NUMSUB', BOX_EVENT_CHANNEL)).toEqual([BOX_EVENT_CHANNEL, 0])
     const recoveredAt = performance.now()
     const publish = (id: string) =>
-      publisher!.publish(BOX_EVENT_CHANNEL, JSON.stringify({ box: { id, state: BoxState.STARTED } }))
+      restartedPublisher.publish(BOX_EVENT_CHANNEL, JSON.stringify({ box: { id, state: BoxState.STARTED } }))
 
     // The Box starts during the outage after the early PostgreSQL read.
     expect(await Promise.race([missedFreshRead, delay(3_500, false)])).toBe(true)
     states.set('missed', BoxState.STARTED)
     expect(await publish('missed')).toBe(0)
-    await waitForSubscription(publisher, recoveredAt + 7000)
+    await waitForSubscription(restartedPublisher, recoveredAt + 7000)
     expect(await publish('fresh')).toBe(1)
     await expect(fresh).resolves.toMatchObject({ id: 'fresh', state: BoxState.STARTED })
     const deliveryMs = performance.now() - recoveredAt
