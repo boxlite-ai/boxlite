@@ -102,7 +102,7 @@ impl JsBox {
         Ok(JsBoxInfo::from(info))
     }
 
-    /// Get the live execution namespace without starting the box.
+    /// Get the execution namespace without starting the box.
     ///
     /// Usage: `await box.executions().list()`, `await box.executions().get(id)`.
     #[napi]

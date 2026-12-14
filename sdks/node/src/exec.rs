@@ -12,7 +12,7 @@ const ERR_STDIN_UNAVAILABLE: &str = "stdin stream not available";
 const ERR_STDOUT_UNAVAILABLE: &str = "stdout stream not available";
 const ERR_STDERR_UNAVAILABLE: &str = "stderr stream not available";
 
-/// Metadata for a live execution in the guest, including its main process.
+/// Metadata for a running or retained completed guest execution, including its main process.
 #[napi(object)]
 #[derive(Debug)]
 pub struct JsExecutionInfo {
@@ -22,6 +22,8 @@ pub struct JsExecutionInfo {
     pub started_at: f64,
     pub tty: bool,
     pub is_main_session: bool,
+    /// Execution state: `running` or `completed`.
+    pub status: String,
 }
 
 impl From<boxlite::litebox::ExecutionInfo> for JsExecutionInfo {
@@ -32,6 +34,7 @@ impl From<boxlite::litebox::ExecutionInfo> for JsExecutionInfo {
             started_at: info.started_at as f64,
             tty: info.tty,
             is_main_session: info.is_main_session,
+            status: info.status,
         }
     }
 }

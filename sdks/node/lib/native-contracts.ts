@@ -556,7 +556,7 @@ export interface JsExecStdin {
   close(): Promise<void>;
 }
 
-/** Live guest execution metadata. IDs are canonical guest IDs. */
+/** Running or retained completed guest execution metadata. IDs are canonical guest IDs. */
 export interface ExecutionInfo {
   executionId: string;
   argv: string[];
@@ -564,6 +564,8 @@ export interface ExecutionInfo {
   startedAt: number;
   tty: boolean;
   isMainSession: boolean;
+  /** Execution state: `running` or `completed`. */
+  status: string;
 }
 
 export interface JsExecution {
@@ -633,7 +635,7 @@ export interface JsSshStatus {
 /** Internal contract implemented by the native N-API executions namespace.
  *  Reached as `box.executions()`; creating it never starts the box. */
 export interface JsExecutionsHandle {
-  /** Snapshot live guest sessions; a created or stopped box lists none. */
+  /** Snapshot running and retained completed sessions; a created or stopped box lists none. */
   list(): Promise<ExecutionInfo[]>;
   /** Recover control without claiming the session's output reader. */
   get(executionId: string): Promise<JsExecution>;

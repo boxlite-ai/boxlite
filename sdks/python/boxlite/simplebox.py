@@ -102,7 +102,7 @@ class NetworkHandle:
 
 
 class Executions:
-    """Live execution sessions of a ``SimpleBox``.
+    """Execution inventory and recovery for a ``SimpleBox``.
 
     Every operation reads the owner's box when it runs, so holding this wrapper
     never creates or starts anything. An uncreated box lists nothing and cannot
@@ -113,7 +113,7 @@ class Executions:
         self._owner = box
 
     async def list(self) -> "list[ExecutionInfo]":
-        """List live guest executions without creating or starting a box."""
+        """List running and retained completed executions without creating or starting a box."""
         if self._owner._box is None:
             return []
         return await self._owner._box.executions().list()
@@ -125,7 +125,7 @@ class Executions:
         return await self._owner._box.executions().get(execution_id)
 
     async def attach(self, execution_id: str, *, stdin: bool = True) -> "Execution":
-        """Attach to a listed live session without starting the box."""
+        """Attach available output to a listed session without starting the box."""
         if self._owner._box is None:
             raise RuntimeError("Box not started. Call 'await box.start()' first.")
         return await self._owner._box.executions().attach(execution_id, stdin=stdin)
@@ -327,7 +327,7 @@ class SimpleBox:
         return self._network
 
     def executions(self) -> Executions:
-        """Get the live execution namespace without creating or starting the box.
+        """Get the execution namespace without creating or starting the box.
 
         Usage: ``await box.executions().list()``, ``await box.executions().get(id)``.
         """

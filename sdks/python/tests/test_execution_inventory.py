@@ -1,4 +1,4 @@
-"""Live execution inventory and non-booting convenience API."""
+"""Running and retained completed execution inventory and non-booting convenience API."""
 
 import asyncio
 
@@ -31,13 +31,16 @@ async def test_native_inventory_includes_main_and_exec_without_boot(shared_runti
         await box.start()
         execution = await box.exec("sleep", ["300"], tty=True)
         inventory = await box.executions().list()
-        assert any(info.is_main_session for info in inventory)
+        assert any(
+            info.is_main_session and info.status == "running" for info in inventory
+        )
         info = next(info for info in inventory if info.execution_id == execution.id())
         assert isinstance(info, boxlite.ExecutionInfo)
         assert info.argv == ["sleep", "300"]
         assert info.started_at > 0
         assert info.tty is True
         assert info.is_main_session is False
+        assert info.status == "running"
         with pytest.raises(AttributeError):
             info.started_at = 0
         control = await box.executions().get(info.execution_id)
@@ -46,10 +49,16 @@ async def test_native_inventory_includes_main_and_exec_without_boot(shared_runti
                 stream()
         await control.kill()
         await control.wait()
-        assert all(
-            item.execution_id != execution.id()
+        completed = next(
+            item
             for item in await box.executions().list()
+            if item.execution_id == execution.id()
         )
+        assert completed.status == "completed"
+        assert completed.argv == info.argv
+        assert completed.started_at == info.started_at
+        assert completed.tty == info.tty
+        assert completed.is_main_session == info.is_main_session
     finally:
         await shared_runtime.remove(box.id, force=True)
 
@@ -83,6 +92,11 @@ async def test_simplebox_inventory_recovers_main_output(shared_runtime):
         control = await box.executions().get(main.execution_id)
         await control.kill()
         await reader.wait()
-        assert await box.executions().list() == []
+        # Until the guest's shutdown clears its registry, the killed main
+        # session stays listed as completed rather than running.
+        remaining = await box.executions().list()
+        assert [
+            item.status for item in remaining if item.execution_id == main.execution_id
+        ] in ([], ["completed"])
     finally:
         await shared_runtime.remove(box.id, force=True)

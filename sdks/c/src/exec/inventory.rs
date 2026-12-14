@@ -1,4 +1,4 @@
-//! Live guest execution inventory. Listing never starts the box.
+//! Guest execution inventory. Listing never starts the box.
 
 use std::ffi::CString;
 use std::os::raw::{c_char, c_int, c_void};
@@ -10,7 +10,7 @@ use crate::event_queue::{CExecutionInfoListCb, OwnedFfiPtr, RuntimeEvent, push_e
 use crate::info::{free_raw_slice, into_raw_slice};
 use crate::{CBoxHandle, CBoxliteError};
 
-/// Owned metadata for one live guest execution, including the main process.
+/// Owned metadata for one running or retained completed guest execution, including the main process.
 #[repr(C)]
 pub struct CExecutionInfo {
     pub execution_id: *mut c_char,
@@ -20,6 +20,8 @@ pub struct CExecutionInfo {
     pub started_at: u64,
     pub tty: bool,
     pub is_main_session: bool,
+    /// Owned execution state: `running` or `completed`. Freed with the list.
+    pub status: *mut c_char,
 }
 
 /// Owned list. Release it with `boxlite_free_execution_info_list`.
@@ -48,12 +50,16 @@ impl CExecutionInfo {
             .collect::<Result<Vec<_>, _>>()?;
         let execution_id = CString::new(info.execution_id)
             .map_err(|_| BoxliteError::Internal("guest execution ID contains a NUL byte".into()))?;
+        let status = CString::new(info.status).map_err(|_| {
+            BoxliteError::Internal("guest execution status contains a NUL byte".into())
+        })?;
         Ok(StagedExecutionInfo {
             argv,
             execution_id,
             started_at: info.started_at,
             tty: info.tty,
             is_main_session: info.is_main_session,
+            status,
         })
     }
 
@@ -70,6 +76,7 @@ struct StagedExecutionInfo {
     started_at: u64,
     tty: bool,
     is_main_session: bool,
+    status: CString,
 }
 
 impl From<StagedExecutionInfo> for CExecutionInfo {
@@ -82,6 +89,7 @@ impl From<StagedExecutionInfo> for CExecutionInfo {
             started_at: staged.started_at,
             tty: staged.tty,
             is_main_session: staged.is_main_session,
+            status: staged.status.into_raw(),
         }
     }
 }
@@ -134,7 +142,7 @@ pub unsafe extern "C" fn boxlite_box_executions_list(
     }
 }
 
-/// Free the list and all IDs/argv strings. Null is accepted.
+/// Free the list and all ID, argv, and status strings. Null is accepted.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn boxlite_free_execution_info_list(list: *mut CExecutionInfoList) {
     unsafe { free_execution_info_list(list) }
@@ -149,6 +157,7 @@ pub(crate) unsafe fn free_execution_info_list(list: *mut CExecutionInfoList) {
         if !list.items.is_null() && list.count > 0 {
             for info in std::slice::from_raw_parts_mut(list.items, list.count as usize) {
                 crate::util::free_c_string(info.execution_id);
+                crate::util::free_c_string(info.status);
                 if !info.argv.is_null() && info.argc > 0 {
                     for arg in std::slice::from_raw_parts(info.argv, info.argc as usize) {
                         crate::util::free_c_string(*arg);
@@ -174,6 +183,7 @@ mod tests {
             started_at: 1,
             tty: false,
             is_main_session: false,
+            status: "completed".to_string(),
         }
     }
 
@@ -199,6 +209,10 @@ mod tests {
                 CStr::from_ptr(converted.execution_id).to_str().unwrap(),
                 "exec-1"
             );
+            assert_eq!(
+                CStr::from_ptr(converted.status).to_str().unwrap(),
+                "completed"
+            );
             let arg = *converted.argv.add(2);
             assert_eq!(CStr::from_ptr(arg).to_str().unwrap(), "echo hi");
             let list = Box::into_raw(Box::new(CExecutionInfoList {
@@ -207,6 +221,22 @@ mod tests {
             }));
             boxlite_free_execution_info_list(list);
         }
+    }
+
+    #[test]
+    fn nul_in_listed_status_rejects_the_whole_list_before_transfer() {
+        let mut malformed = info(vec![]);
+        malformed.status = "completed\0suffix".to_string();
+        let entries = vec![info(vec!["sleep", "1"]), malformed];
+        let staged = entries
+            .into_iter()
+            .map(CExecutionInfo::stage)
+            .collect::<Result<Vec<_>, _>>();
+        let error = match staged {
+            Ok(_) => panic!("a NUL byte in status must fail before ownership transfers"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("status contains a NUL byte"));
     }
 
     #[test]

@@ -56,7 +56,13 @@ pub async fn execute(args: TopArgs, global: &GlobalFlags) -> anyhow::Result<()> 
         .get(&args.target_box)
         .await?
         .ok_or_else(|| anyhow::anyhow!("No such box: {}", args.target_box))?;
-    let executions = bx.executions().list().await?;
+    let executions: Vec<_> = bx
+        .executions()
+        .list()
+        .await?
+        .into_iter()
+        .filter(|execution| execution.status == "running")
+        .collect();
     if args.quiet {
         for execution in executions {
             println!("{}", execution.execution_id);

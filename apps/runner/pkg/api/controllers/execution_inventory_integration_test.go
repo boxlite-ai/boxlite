@@ -106,13 +106,13 @@ func TestIntegrationExecutionInventoryRecoveryHTTP(t *testing.T) {
 	for _, info := range inventory() {
 		if info.IsMainSession {
 			mainID = info.ExecutionID
-			if info.StartedAt == 0 || len(info.Argv) == 0 {
+			if info.StartedAt == 0 || len(info.Argv) == 0 || info.Status != "running" {
 				t.Fatalf("missing main metadata: %+v", info)
 			}
 		}
 		if info.ExecutionID == execution.ID() {
 			found = true
-			if info.TTY || strings.Join(info.Argv, " ") != "sleep 300" {
+			if info.TTY || strings.Join(info.Argv, " ") != "sleep 300" || info.Status != "running" {
 				t.Fatalf("wrong metadata: %+v", info)
 			}
 		}
@@ -135,10 +135,17 @@ func TestIntegrationExecutionInventoryRecoveryHTTP(t *testing.T) {
 	if _, err := execution.Wait(ctx); err != nil {
 		t.Fatal(err)
 	}
+	found = false
 	for _, info := range inventory() {
 		if info.ExecutionID == execution.ID() {
-			t.Fatal("killed execution remained live")
+			found = true
+			if info.Status != "completed" || strings.Join(info.Argv, " ") != "sleep 300" {
+				t.Fatalf("killed execution lost its terminal metadata: %+v", info)
+			}
 		}
+	}
+	if !found {
+		t.Fatal("killed execution missing from retained inventory")
 	}
 	wsURL := strings.Replace(server.URL, "http://", "ws://", 1) + base + "/" + mainID + "/attach"
 	connection, _, err := websocket.DefaultDialer.DialContext(ctx, wsURL, nil)

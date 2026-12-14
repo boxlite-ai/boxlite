@@ -415,7 +415,7 @@ typedef void (*CExecutionSignalCb)(CBoxliteError*, void*);
 // Execution PTY resize completion.
 typedef void (*CExecutionResizeCb)(CBoxliteError*, void*);
 
-// Owned metadata for one live guest execution, including the main process.
+// Owned metadata for one running or retained completed guest execution, including the main process.
 typedef struct CExecutionInfo {
   char *execution_id;
   char **argv;
@@ -424,6 +424,8 @@ typedef struct CExecutionInfo {
   uint64_t started_at;
   bool tty;
   bool is_main_session;
+  // Owned execution state: `running` or `completed`. Freed with the list.
+  char *status;
 } CExecutionInfo;
 
 // Owned list. Release it with `boxlite_free_execution_info_list`.
@@ -432,7 +434,7 @@ typedef struct CExecutionInfoList {
   int count;
 } CExecutionInfoList;
 
-// Live execution inventory completion. The caller owns the returned list and
+// Execution inventory completion. The caller owns the returned list and
 // must release it with `boxlite_free_execution_info_list`.
 typedef void (*CExecutionInfoListCb)(struct CExecutionInfoList*, CBoxliteError*, void*);
 
@@ -1452,14 +1454,14 @@ void boxlite_free_domain_list(struct CDomainList *list);
 
 void boxlite_error_free(CBoxliteError *error);
 
-// Recover control of a live execution without claiming its output reader.
+// Recover control of a running or retained completed execution without claiming its output reader.
 // Freeing this handle releases control only; it never kills the process.
 enum BoxliteErrorCode boxlite_box_executions_get(CBoxHandle *handle,
                                                  const char *execution_id,
                                                  CExecutionHandle **out_execution,
                                                  CBoxliteError *out_error);
 
-// Attach live streams to an existing guest execution. A current reader causes
+// Attach available streams to an existing guest execution. A current reader causes
 // an immediate conflict error rather than stealing output. This never boots
 // the box; freeing the attached handle does not kill the guest process.
 enum BoxliteErrorCode boxlite_box_executions_attach(CBoxHandle *handle,
@@ -1552,7 +1554,7 @@ enum BoxliteErrorCode boxlite_box_executions_list(CBoxHandle *handle,
                                                   void *user_data,
                                                   CBoxliteError *out_error);
 
-// Free the list and all IDs/argv strings. Null is accepted.
+// Free the list and all ID, argv, and status strings. Null is accepted.
 void boxlite_free_execution_info_list(struct CExecutionInfoList *list);
 
 enum BoxliteErrorCode boxlite_simple_new(const char *image,

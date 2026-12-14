@@ -1061,8 +1061,8 @@ for storage and lifecycle details.
 | Method   | Path                                                          | What it does                                            |
 | -------- | ------------------------------------------------------------- | ------------------------------------------------------- |
 | `POST`   | `/v1[/{prefix}]/boxes/{boxId}/exec`                       | Starts a command execution through the assigned runner; supports `sync: true` (`200` `SyncExecResponse`, `408` timeout) with a 360s proxy timeout. |
-| `GET`    | `/v1[/{prefix}]/boxes/{boxId}/executions`                 | Lists live guest executions, including the main session, without resuming the box or recording activity. |
-| `GET`    | `/v1[/{prefix}]/boxes/{boxId}/executions/{execId}`        | Gets execution status and exit information.             |
+| `GET`    | `/v1[/{prefix}]/boxes/{boxId}/executions`                 | Lists pending, running and retained completed guest executions with `status`, including the main session, without resuming the box or recording activity. |
+| `GET`    | `/v1[/{prefix}]/boxes/{boxId}/executions/{execId}`        | Gets execution status and exit information; `pending` until the process starts. |
 | `DELETE` | `/v1[/{prefix}]/boxes/{boxId}/executions/{execId}`        | Kills an execution.                                     |
 | `WS`     | `/v1[/{prefix}]/boxes/{boxId}/executions/{execId}/attach` | Attaches a bidirectional WebSocket to an execution; a browser authenticates with `?ticket=`. |
 | `POST`   | `/v1[/{prefix}]/boxes/{boxId}/executions/{execId}/signal` | Sends a signal to an execution.                         |
@@ -1644,7 +1644,7 @@ runtime and its microVMs.
 | Method    | Path                                           | What it does                                          |
 | --------- | ---------------------------------------------- | ----------------------------------------------------- |
 | `POST`    | `/v1/boxes/{boxId}/exec`                       | Starts a command inside the local box.                |
-| `GET`     | `/v1/boxes/{boxId}/executions`                 | Lists live guest execution IDs, including main; stopped boxes return an empty list without booting. |
+| `GET`     | `/v1/boxes/{boxId}/executions`                 | Lists running and retained guest execution IDs with `status`, including main; stopped boxes return an empty list without booting. |
 | `GET`     | `/v1/boxes/{boxId}/executions/{execId}`        | Gets local execution status.                          |
 | `DELETE`  | `/v1/boxes/{boxId}/executions/{execId}`        | Kills a local execution.                              |
 | `WS`      | `/v1/boxes/{boxId}/executions/{execId}/attach` | Attaches a WebSocket to local execution I/O.          |

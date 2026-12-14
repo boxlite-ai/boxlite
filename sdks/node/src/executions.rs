@@ -1,4 +1,4 @@
-//! Node.js bindings for the live execution namespace of one box.
+//! Node.js bindings for the execution namespace of one box.
 //!
 //! Mirrors `boxlite::ExecutionsHandle`: listing and recovery never start the
 //! box, and attaching output stays on `box.attach()`'s contract.
@@ -12,7 +12,7 @@ use napi_derive::napi;
 use crate::exec::{JsExecution, JsExecutionInfo};
 use crate::util::map_err;
 
-/// Live execution sessions of one box, reached as `box.executions()`.
+/// Execution inventory and recovery for one box, reached as `box.executions()`.
 ///
 /// Discovering and recovering sessions never starts or restarts the box.
 #[napi]
@@ -22,7 +22,7 @@ pub struct JsExecutions {
 
 #[napi]
 impl JsExecutions {
-    /// List live guest executions without starting a stopped box.
+    /// List running and retained completed executions without starting a stopped box.
     #[napi]
     pub async fn list(&self) -> Result<Vec<JsExecutionInfo>> {
         let executions = self.handle.executions().list().await.map_err(map_err)?;
@@ -43,7 +43,7 @@ impl JsExecutions {
         })
     }
 
-    /// Attach to a discovered live execution without starting the box.
+    /// Attach available output to a discovered execution without starting the box.
     #[napi]
     pub async fn attach(&self, execution_id: String, stdin: Option<bool>) -> Result<JsExecution> {
         let mut options = boxlite::AttachOptions::execution(execution_id);

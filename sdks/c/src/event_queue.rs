@@ -267,7 +267,7 @@ pub type CBoxInfoListCb =
 pub(crate) type CBoxInfoListFn =
     extern "C" fn(*mut CBoxInfoList, *mut crate::CBoxliteError, *mut c_void);
 
-/// Live execution inventory completion. The caller owns the returned list and
+/// Execution inventory completion. The caller owns the returned list and
 /// must release it with `boxlite_free_execution_info_list`.
 pub type CExecutionInfoListCb =
     Option<extern "C" fn(*mut CExecutionInfoList, *mut crate::CBoxliteError, *mut c_void)>;

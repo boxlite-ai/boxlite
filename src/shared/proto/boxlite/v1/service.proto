@@ -105,7 +105,7 @@ service Execution {
   // Start execution, stream its output, and report its exit status.
   rpc ExecStream(ExecRequest) returns (stream ExecStreamResponse);
 
-  // Snapshot of live registered sessions, including the container init.
+  // Snapshot of published running and retained completed sessions, including init.
   rpc ListExecutions(ListExecutionsRequest) returns (ListExecutionsResponse);
 
   // Attach to stdout/stderr (output only).
@@ -134,6 +134,7 @@ message ExecutionInfo {
   uint64 started_at = 4; // Unix epoch milliseconds
   bool tty = 5;
   bool is_main_session = 6;
+  string status = 7; // "running" or "completed"
 }
 
 message ListExecutionsRequest {}

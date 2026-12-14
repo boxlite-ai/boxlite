@@ -1,4 +1,4 @@
-//! Live inventory and independent control against a real guest.
+//! Retained inventory and independent control against a real guest.
 mod common;
 
 use boxlite::runtime::options::BoxliteOptions;
@@ -40,6 +40,7 @@ async fn live_inventory_includes_init_and_recovers_controls_without_reader() {
         .unwrap();
     assert_eq!(info.argv, ["sleep", "3600"]);
     assert!(!info.tty);
+    assert_eq!(info.status, "running");
     assert!(
         live.iter()
             .find(|info| &info.execution_id == second.id())
@@ -50,12 +51,27 @@ async fn live_inventory_includes_init_and_recovers_controls_without_reader() {
     let recovered = handle.executions().get(first.id()).await.unwrap();
     assert_eq!(recovered.id(), first.id());
     recovered.kill().await.unwrap();
-    tokio::time::timeout(Duration::from_secs(10), recovered.wait())
+    let terminal = tokio::time::timeout(Duration::from_secs(10), recovered.wait())
         .await
         .unwrap()
         .unwrap();
     let live = handle.executions().list().await.unwrap();
-    assert!(!live.iter().any(|info| &info.execution_id == first.id()));
+    let completed = live
+        .iter()
+        .find(|info| &info.execution_id == first.id())
+        .unwrap();
+    assert_eq!(completed.status, "completed");
+    assert_eq!(completed.argv, ["sleep", "3600"]);
+    let repeated = handle
+        .executions()
+        .get(first.id())
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(repeated.exit_code, terminal.exit_code);
+    assert_eq!(repeated.error_message, terminal.error_message);
     assert!(live.iter().any(|info| &info.execution_id == second.id()));
     assert!(live.iter().any(|info| info.is_main_session));
 
@@ -93,5 +109,11 @@ async fn live_inventory_includes_init_and_recovers_controls_without_reader() {
             .is_err()
     );
     assert_eq!(handle.info().await.unwrap().status, BoxStatus::Stopped);
+    let handle = runtime.get(handle.id().as_str()).await.unwrap().unwrap();
+    handle.start().await.unwrap();
+    let restarted = handle.executions().list().await.unwrap();
+    assert_eq!(restarted.len(), 1);
+    assert!(restarted[0].is_main_session);
+    assert_eq!(restarted[0].status, "running");
     runtime.remove(handle.id().as_str(), true).await.unwrap();
 }

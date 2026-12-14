@@ -515,13 +515,18 @@ def execution_not_found(exec_id: str) -> HTTPException:
     )
 
 
+async def settle_execution(active: ActiveExecution) -> None:
+    """Obtain the retained result before publishing completed recovery."""
+    result = await active.the_execution.wait()
+    active.exit_code = result.exit_code
+    active.error_message = result.error_message
+    active.status = "completed" if result.exit_code is not None else "killed"
+
+
 async def watch_execution(active: ActiveExecution) -> None:
     """Record a session's terminal status without blocking the request path."""
     try:
-        result = await active.the_execution.wait()
-        active.exit_code = result.exit_code
-        active.error_message = result.error_message
-        active.status = "completed" if result.exit_code is not None else "killed"
+        await settle_execution(active)
     except Exception as err:
         active.status = "killed"
         active.error_message = str(err)
@@ -534,8 +539,8 @@ async def get_active_execution_or_recover(
 
     The local map only holds handles this server started or recovered. The
     guest registry is authoritative, so a miss there falls through to it: the
-    main command and sessions started before a server restart are live but have
-    no local handle.
+    main command and sessions started before a server restart have no local
+    handle, including completed sessions within the guest's retention window.
     """
     active = state.active_executions.get(exec_id)
     if active is not None and active.box_id == box_id:
@@ -554,6 +559,21 @@ async def get_active_execution_or_recover(
     if info is None:
         raise execution_not_found(exec_id)
 
+    started_at = datetime.fromtimestamp(info.started_at / 1000, tz=timezone.utc)
+    if info.status == "pending":
+        # The guest has not started the process, so there is nothing to control
+        # or watch yet. The entry stays uncached: every request reads the
+        # inventory again until the guest lists it running or completed.
+        return ActiveExecution(
+            the_execution=None,
+            box_id=canonical,
+            stdout=None,
+            stderr=None,
+            stdin=None,
+            status="pending",
+            started_at=started_at,
+        )
+
     # Control-only: status/signal/resize do not claim the output reader.
     execution = await box_handle.executions().get(exec_id)
     active = ActiveExecution(
@@ -562,14 +582,17 @@ async def get_active_execution_or_recover(
         stdout=None,
         stderr=None,
         stdin=None,
-        started_at=datetime.fromtimestamp(
-            info.started_at / 1000, tz=timezone.utc
-        ),
+        started_at=started_at,
     )
+    if info.status == "completed":
+        await settle_execution(active)
     existing = state.active_executions.setdefault(exec_id, active)
     if existing is not active:
+        if existing.box_id != canonical:
+            raise execution_not_found(exec_id)
         return existing
-    asyncio.create_task(watch_execution(active))
+    if info.status == "running":
+        asyncio.create_task(watch_execution(active))
     return active
 
 
@@ -1135,6 +1158,7 @@ async def list_executions(
                 "started_at": info.started_at,
                 "tty": info.tty,
                 "is_main_session": info.is_main_session,
+                "status": info.status,
             }
             for info in executions
         ]
@@ -1155,7 +1179,9 @@ async def get_execution(
         "status": active.status,
         "exit_code": active.exit_code,
         "started_at": active.started_at.isoformat(),
-        "duration_ms": int(elapsed * 1000) if active.status != "running" else None,
+        "duration_ms": (
+            int(elapsed * 1000) if active.status not in ("running", "pending") else None
+        ),
         "error_message": active.error_message,
     }
 

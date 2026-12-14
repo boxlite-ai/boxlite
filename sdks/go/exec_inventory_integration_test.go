@@ -32,10 +32,10 @@ func TestIntegrationExecutionInventoryControlsDoNotClaimOutput(t *testing.T) {
 	}
 	found, foundMain := false, false
 	for _, info := range inventory {
-		foundMain = foundMain || info.IsMainSession
+		foundMain = foundMain || (info.IsMainSession && info.Status == "running")
 		if info.ExecutionID == execution.ID() {
 			found = true
-			if info.StartedAt == 0 || !info.TTY || info.IsMainSession || len(info.Argv) != 1 || info.Argv[0] != "cat" {
+			if info.Status != "running" || info.StartedAt == 0 || !info.TTY || info.IsMainSession || len(info.Argv) != 1 || info.Argv[0] != "cat" {
 				t.Fatalf("incorrect execution metadata: %+v", info)
 			}
 		}
@@ -85,6 +85,19 @@ func TestIntegrationExecutionInventoryControlsDoNotClaimOutput(t *testing.T) {
 	if _, err := execution.Wait(ctx); err != nil {
 		t.Fatal(err)
 	}
+	inventory, err = box.Executions().List(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, info := range inventory {
+		if info.ExecutionID == execution.ID() {
+			if info.Status != "completed" || info.StartedAt == 0 || !info.TTY || info.IsMainSession || len(info.Argv) != 1 || info.Argv[0] != "cat" {
+				t.Fatalf("incorrect completed execution metadata: %+v", info)
+			}
+			return
+		}
+	}
+	t.Fatalf("completed execution absent from inventory: %+v", inventory)
 }
 
 func TestIntegrationAttachExecutionReaderRecovery(t *testing.T) {

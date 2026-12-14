@@ -120,7 +120,7 @@ impl ExecutionHandle {
     }
 }
 
-/// Recover control of a live execution without claiming its output reader.
+/// Recover control of a running or retained completed execution without claiming its output reader.
 /// Freeing this handle releases control only; it never kills the process.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn boxlite_box_executions_get(
@@ -140,7 +140,7 @@ pub unsafe extern "C" fn boxlite_box_executions_get(
     }
 }
 
-/// Attach live streams to an existing guest execution. A current reader causes
+/// Attach available streams to an existing guest execution. A current reader causes
 /// an immediate conflict error rather than stealing output. This never boots
 /// the box; freeing the attached handle does not kill the guest process.
 #[unsafe(no_mangle)]

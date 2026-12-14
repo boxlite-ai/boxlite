@@ -745,7 +745,7 @@ impl BoxImpl {
         .with_output_drops(components.output_drops))
     }
 
-    /// Live sessions in the box. Inactive boxes have none; paused boxes reject
+    /// Retained sessions in the box. Inactive boxes have none; paused boxes reject
     /// discovery until resumed. Listing never starts or resumes a VM.
     pub(crate) async fn list_executions(&self) -> BoxliteResult<Vec<crate::ExecutionInfo>> {
         if self.shutdown_token.is_cancelled() || !self.state.read().status.is_active() {
@@ -769,7 +769,7 @@ impl BoxImpl {
             .any(|info| info.execution_id == execution_id)
         {
             return Err(BoxliteError::NotFound(format!(
-                "Live execution {execution_id} not found in box {}",
+                "Execution {execution_id} not found in box {}",
                 self.config.id
             )));
         }

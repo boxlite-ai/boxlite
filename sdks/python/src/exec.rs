@@ -4,7 +4,7 @@ use pyo3::{Bound, PyAny, PyRef, PyResult, Python, pyclass, pymethods};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
-/// A live guest execution, including the container's main process.
+/// A running or retained completed guest execution, including the main process.
 #[pyclass(name = "ExecutionInfo", get_all, frozen)]
 pub(crate) struct PyExecutionInfo {
     pub(crate) execution_id: String,
@@ -13,6 +13,8 @@ pub(crate) struct PyExecutionInfo {
     pub(crate) started_at: u64,
     pub(crate) tty: bool,
     pub(crate) is_main_session: bool,
+    /// Execution state: `running` or `completed`.
+    pub(crate) status: String,
 }
 
 impl From<boxlite::litebox::ExecutionInfo> for PyExecutionInfo {
@@ -23,6 +25,7 @@ impl From<boxlite::litebox::ExecutionInfo> for PyExecutionInfo {
             started_at: info.started_at,
             tty: info.tty,
             is_main_session: info.is_main_session,
+            status: info.status,
         }
     }
 }

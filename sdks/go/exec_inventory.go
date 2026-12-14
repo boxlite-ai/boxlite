@@ -12,8 +12,9 @@ import (
 	"unsafe"
 )
 
-// ExecutionInfo describes a live guest execution, including the main process.
-// ExecutionID is the canonical guest ID accepted by Executions.Get.
+// ExecutionInfo describes a pending, running or retained completed guest
+// execution, including the main process.
+// ExecutionID is the canonical guest ID accepted by Executions.Get while retained.
 type ExecutionInfo struct {
 	ExecutionID string   `json:"execution_id"`
 	Argv        []string `json:"argv"`
@@ -21,6 +22,9 @@ type ExecutionInfo struct {
 	StartedAt     uint64 `json:"started_at"`
 	TTY           bool   `json:"tty"`
 	IsMainSession bool   `json:"is_main_session"`
+	// Status is "pending" until the process starts, then "running" or
+	// "completed"; completed includes failed and signaled exits.
+	Status string `json:"status"`
 }
 
 type executionInfoListResult struct {
@@ -28,7 +32,7 @@ type executionInfoListResult struct {
 	err   error
 }
 
-// Executions namespaces the live execution sessions of one box. It refers to
+// Executions namespaces the execution inventory and recovery operations of one box. It refers to
 // its Box, so it stays usable until the box is closed and has no Close of its
 // own. Listing and recovery never start or restart the box; attaching output
 // still fails on a box that is not running.
@@ -36,10 +40,10 @@ type Executions struct {
 	box *Box
 }
 
-// Executions returns the live execution namespace without starting the box.
+// Executions returns the execution namespace without starting the box.
 func (b *Box) Executions() *Executions { return &Executions{box: b} }
 
-// List queries live guest state without starting a stopped box.
+// List queries running and retained completed guest executions without starting a stopped box.
 func (e *Executions) List(ctx context.Context) ([]ExecutionInfo, error) {
 	b := e.box
 	if b == nil {
@@ -74,7 +78,7 @@ func (e *Executions) List(ctx context.Context) ([]ExecutionInfo, error) {
 	}
 }
 
-// Get recovers a control-only handle for a live execution in this box.
+// Get recovers a control-only handle for a running or retained completed execution in this box.
 // It does not claim stdout/stderr or stdin. Wait, Signal, Kill, and ResizeTTY
 // remain available while another handle consumes output. Close only releases
 // the recovered handle and does not terminate the process.
@@ -82,10 +86,10 @@ func (e *Executions) Get(ctx context.Context, executionID string) (*Execution, e
 	return e.box.recoverExecution(ctx, executionID, nil, false)
 }
 
-// Attach opens live stdin/output streams for an existing execution.
+// Attach opens available stdin/output streams for an existing execution.
 // It never starts a stopped box and fails if another output reader is active.
 // Only the Stdout/Stderr/OnStdout/OnStderr fields of opts configure attachment;
-// process launch options do not apply to an already-running execution.
+// process launch options do not apply to an existing execution.
 // Closing this handle releases its reader without killing the process.
 func (e *Executions) Attach(ctx context.Context, executionID string, opts *ExecutionOptions) (*Execution, error) {
 	return e.box.recoverExecution(ctx, executionID, opts, true)
@@ -168,6 +172,7 @@ func convertExecutionInfoList(list *C.CExecutionInfoList) []ExecutionInfo {
 			StartedAt:     uint64(info.started_at),
 			TTY:           bool(info.tty),
 			IsMainSession: bool(info.is_main_session),
+			Status:        cString(info.status),
 		}
 	}
 	return out

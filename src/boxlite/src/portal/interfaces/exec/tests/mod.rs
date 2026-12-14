@@ -11,6 +11,8 @@ use tokio::sync::oneshot;
 use tokio_stream::StreamExt;
 use tonic::{Request, Response, Status, Streaming};
 
+mod inventory;
+
 #[derive(Debug)]
 struct WaitCall {
     execution_id: String,
@@ -42,6 +44,7 @@ struct RecordingExecutionService {
     send_input_frames: mpsc::UnboundedSender<ExecStdin>,
     send_input_stream_ended: mpsc::UnboundedSender<()>,
     fail_send_input: Arc<AtomicBool>,
+    inventory: Arc<std::sync::Mutex<Vec<boxlite_shared::ExecutionInfo>>>,
 }
 
 #[tonic::async_trait]
@@ -77,7 +80,9 @@ impl ExecutionService for RecordingExecutionService {
         &self,
         _: Request<ListExecutionsRequest>,
     ) -> Result<Response<ListExecutionsResponse>, Status> {
-        Err(Status::unimplemented("list is not used by these tests"))
+        Ok(Response::new(ListExecutionsResponse {
+            executions: self.inventory.lock().unwrap().clone(),
+        }))
     }
 
     type AttachStream =
@@ -164,6 +169,7 @@ struct RpcFixture {
     send_input_frames: mpsc::UnboundedReceiver<ExecStdin>,
     send_input_stream_ended: mpsc::UnboundedReceiver<()>,
     fail_send_input: Arc<AtomicBool>,
+    inventory: Arc<std::sync::Mutex<Vec<boxlite_shared::ExecutionInfo>>>,
     server: tokio::task::JoinHandle<()>,
 }
 
@@ -185,6 +191,7 @@ impl RpcFixture {
         let attach_pending = Arc::new(AtomicBool::new(true));
         let send_input_calls = Arc::new(AtomicUsize::new(0));
         let fail_send_input = Arc::new(AtomicBool::new(false));
+        let inventory = Arc::new(std::sync::Mutex::new(Vec::new()));
         let service = RecordingExecutionService {
             execs: execs_tx,
             streams: exec_stream.then_some(streams_tx),
@@ -196,6 +203,7 @@ impl RpcFixture {
             send_input_frames: send_input_frames_tx,
             send_input_stream_ended: send_input_stream_ended_tx,
             fail_send_input: Arc::clone(&fail_send_input),
+            inventory: Arc::clone(&inventory),
         };
         let incoming = futures::stream::unfold(listener, |listener| async move {
             let connection = listener.accept().await.map(|(socket, _)| socket);
@@ -225,6 +233,7 @@ impl RpcFixture {
             send_input_frames,
             send_input_stream_ended,
             fail_send_input,
+            inventory,
             server,
         }
     }

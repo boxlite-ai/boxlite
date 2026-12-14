@@ -377,11 +377,24 @@ func BoxliteExecKill(ctx *gin.Context) {
 
 // BoxliteGetExecution returns the current status of an execution without
 // streaming. The response shape matches the OpenAPI ExecutionInfo schema:
-// while still running, only execution_id and status are populated; once
-// Done has fired, exit_code (and error_message when present) are filled in.
+// an entry the guest has not started yet answers pending; while still running,
+// only execution_id and status are populated; once Done has fired, exit_code
+// (and error_message when present) are filled in.
 func BoxliteGetExecution(ctx *gin.Context) {
 	boxId := ctx.Param("boxId")
 	execId := ctx.Param("execId")
+
+	if _, err := execManager.GetForBox(execId, boxId); errors.Is(err, boxlite.ErrExecNotFound) {
+		status, err := listedExecutionStatus(ctx, boxId, execId)
+		if err != nil {
+			ctx.JSON(classifyExecError(err), gin.H{"error": err.Error()})
+			return
+		}
+		if status == "pending" {
+			ctx.JSON(http.StatusOK, ExecutionInfoResponse{ExecutionID: execId, Status: "pending"})
+			return
+		}
+	}
 
 	exec, err := resolveManagedExecution(ctx, boxId, execId, false)
 	if err != nil {
@@ -392,12 +405,32 @@ func BoxliteGetExecution(ctx *gin.Context) {
 	ctx.JSON(http.StatusOK, executionInfoFromManagedExec(exec))
 }
 
+// listedExecutionStatus returns the guest's status for an execution this
+// Runner did not start, or "" when the guest does not list it. Such an
+// execution is pending between its reservation and its process starting.
+var listedExecutionStatus = func(ctx *gin.Context, boxID, execID string) (string, error) {
+	bx, err := getExecutionBox(ctx, boxID)
+	if err != nil {
+		return "", fmt.Errorf("box not found: %w", err)
+	}
+	entries, err := bx.Executions().List(ctx.Request.Context())
+	if err != nil {
+		return "", err
+	}
+	for i := range entries {
+		if entries[i].ExecutionID == execID {
+			return entries[i].Status, nil
+		}
+	}
+	return "", nil
+}
+
 // ExecutionInfoResponse describes an execution's current state.
 // Field names match the OpenAPI ExecutionInfo schema:
 // execution_id, status, exit_code, error_message. Statuses are
-// running | completed | killed | timed_out per spec; today we only
-// emit running and completed (the latter covers any non-running state
-// the kernel surfaced — exit-code semantics distinguish them).
+// pending | running | completed | killed | timed_out per spec; this Runner
+// emits pending, running and completed (the latter covers any finished
+// state the kernel surfaced — exit-code semantics distinguish them).
 // exit_code and error_message are populated only after Done fires so
 // callers can distinguish "still running" from "exited cleanly with
 // code 0".

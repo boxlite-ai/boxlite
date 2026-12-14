@@ -160,7 +160,7 @@ impl LiteBox {
             .await
     }
 
-    /// Get the live execution namespace without starting the box.
+    /// Get the retained execution namespace without starting the box.
     /// See [`ExecutionsHandle`].
     pub fn executions(&self) -> ExecutionsHandle {
         ExecutionsHandle::new(Arc::clone(&self.box_backend))

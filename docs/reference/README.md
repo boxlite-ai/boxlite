@@ -114,16 +114,29 @@ Rejection of the box's init command during `start()` remains an error, so
 `boxlite run` prints an error and exits `1`. See
 [execution error handling](errors.md#executionstring).
 
-### Unreleased: execution inventory (POL-485, additive)
+### Unreleased: retained execution inventory
 
-Boxes expose live executions through the SDK `executions` namespace
-(`box.executions().list()` in Python, Node, and Rust; `box.Executions().List(ctx)`
-in Go; `boxlite_box_executions_list(box, cb, user_data, &error)` in C), CLI
-`boxlite top BOX`, and REST `GET /{prefix}/boxes/{box_id}/executions`. The main
-command is included.
-Discovered IDs work with attach and control operations; listing never starts
-a box and retains no completed-session history. Existing status schemas and
-request defaults are unchanged.
+Boxes expose pending, running and retained completed executions through the SDK `executions`
+namespace (`box.executions().list()` in Python, Node, and Rust;
+`box.Executions().List(ctx)` in Go; `boxlite_box_executions_list` in C) and REST
+`GET /{prefix}/boxes/{box_id}/executions`. Each item adds `status: pending | running | completed`
+while preserving its ID and spawn metadata. `boxlite top BOX` displays running entries.
+
+An execution is `pending` from the moment the guest accepts its start request
+until its process starts. `GET …/executions/{exec_id}` answers `pending` for it,
+and attach, kill, signal, and TTY resize answer `404` until it runs. A start that
+fails or is cancelled still completes, so a client that saw the entry pending
+finds it settled rather than gone; `wait()` reports exit code `125`.
+
+After terminal output settles, output normally remains for five minutes, then
+terminal metadata for fifty-five minutes. Capacity pressure can evict sooner,
+active readers can delay retirement, and guest shutdown clears records. Listing
+never starts a box or renews retention; absence does not prove non-execution.
+Retrieve terminal results through existing get/wait operations. Over REST, attach,
+kill, signal, and TTY resize answer `404` for a completed entry, so read its
+result from `GET …/executions/{exec_id}` instead. Adding the public
+Rust field changes struct construction; the C inventory layout requires matching
+headers/libraries and rebuilt C/Go consumers. Request parameters remain unchanged.
 
 REST main-session attachment accepts a box name or ID. Session ownership uses
 the canonical box ID, so status queries work with either spelling.

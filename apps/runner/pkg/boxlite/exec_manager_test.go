@@ -115,17 +115,40 @@ func TestInventoryRecoveryDoesNotReapAnExistingSession(t *testing.T) {
 
 type inventoryExecHandle struct {
 	stubExecHandle
-	done chan struct{}
+	done       chan struct{}
+	waitErr    error
+	waitFn     func(context.Context) (int, error)
+	closeCalls int
 }
 
-func (h *inventoryExecHandle) Wait(context.Context) (int, error) {
+func (h *inventoryExecHandle) Wait(ctx context.Context) (int, error) {
+	if h.waitFn != nil {
+		return h.waitFn(ctx)
+	}
 	<-h.done
-	return 42, nil
+	return 42, h.waitErr
+}
+
+func (h *inventoryExecHandle) Close() error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.closeCalls++
+	return nil
+}
+
+func (h *inventoryExecHandle) closeCount() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.closeCalls
 }
 
 type inventoryExecutionSource struct {
-	entries []sdk.ExecutionInfo
-	handle  *inventoryExecHandle
+	entries  []sdk.ExecutionInfo
+	handle   *inventoryExecHandle
+	getErr   error
+	gets     int
+	attaches int
+	attachFn func(io.Writer, io.Writer) (execHandle, io.Writer, error)
 }
 
 func (s *inventoryExecutionSource) list(context.Context) ([]sdk.ExecutionInfo, error) {
@@ -133,10 +156,15 @@ func (s *inventoryExecutionSource) list(context.Context) ([]sdk.ExecutionInfo, e
 }
 
 func (s *inventoryExecutionSource) get(context.Context, string) (execHandle, error) {
-	return s.handle, nil
+	s.gets++
+	return s.handle, s.getErr
 }
 
-func (s *inventoryExecutionSource) attach(context.Context, string, io.Writer, io.Writer) (execHandle, io.Writer, error) {
+func (s *inventoryExecutionSource) attach(_ context.Context, _ string, stdout, stderr io.Writer) (execHandle, io.Writer, error) {
+	s.attaches++
+	if s.attachFn != nil {
+		return s.attachFn(stdout, stderr)
+	}
 	return nil, nil, errors.New("control recovery must not acquire output")
 }
 
@@ -172,7 +200,7 @@ func TestResolveReplacesRetainedMainOnlyWhenLiveAgain(t *testing.T) {
 	manager := newQuietManager(t)
 	first := &inventoryExecHandle{done: make(chan struct{})}
 	source := &inventoryExecutionSource{
-		entries: []sdk.ExecutionInfo{{ExecutionID: "main", IsMainSession: true}},
+		entries: []sdk.ExecutionInfo{{ExecutionID: "main", IsMainSession: true, Status: "running"}},
 		handle:  first,
 	}
 	retained, err := manager.resolve(context.Background(), source, "main", "api-box")
@@ -181,13 +209,18 @@ func TestResolveReplacesRetainedMainOnlyWhenLiveAgain(t *testing.T) {
 	}
 	close(first.done)
 	<-retained.Done
-	source.entries = nil
+	source.entries[0].Status = "completed"
 	completed, err := manager.resolve(context.Background(), source, "main", "api-box")
 	if err != nil || completed != retained || completed.ExitCode != 42 {
 		t.Fatalf("terminal status was not retained: execution=%v, err=%v", completed, err)
 	}
+	source.entries = nil
+	completed, err = manager.resolve(context.Background(), source, "main", "api-box")
+	if err != nil || completed != retained {
+		t.Fatalf("terminal status was lost without a guest session: execution=%v, err=%v", completed, err)
+	}
 
-	source.entries = []sdk.ExecutionInfo{{ExecutionID: "main", IsMainSession: true}}
+	source.entries = []sdk.ExecutionInfo{{ExecutionID: "main", IsMainSession: true, Status: "running"}}
 	next := &inventoryExecHandle{done: make(chan struct{})}
 	source.handle = next
 	t.Cleanup(func() { close(next.done) })
@@ -209,6 +242,67 @@ func TestResolveReplacesRetainedMainOnlyWhenLiveAgain(t *testing.T) {
 	}
 }
 
+func TestResolveFetchesARestartedMainThatAlreadyExited(t *testing.T) {
+	manager := newQuietManager(t)
+	retained := registerStub(t, manager, "main", &stubExecHandle{})
+	retained.BoxID, retained.recovered = "api-box", true
+	retained.created = time.UnixMilli(1_000)
+	close(retained.Done)
+	restarted := &inventoryExecHandle{waitFn: func(context.Context) (int, error) { return 7, nil }}
+	source := &inventoryExecutionSource{
+		entries: []sdk.ExecutionInfo{{ExecutionID: "main", IsMainSession: true, Status: "completed", StartedAt: 2_000}},
+		handle:  restarted,
+	}
+
+	current, err := manager.resolve(context.Background(), source, "main", "api-box")
+	if err != nil || current == retained || current.ExitCode != 7 {
+		t.Fatalf("restarted main reused the previous exit result: execution=%v, err=%v", current, err)
+	}
+	if !retained.outputClosed {
+		t.Fatal("replaced main kept its output open")
+	}
+}
+
+// A listed pending entry has no process yet. Recovery leaves it with the guest
+// instead of settling for a cached result, and adopts it once it runs.
+func TestResolveLeavesAPendingExecutionUnadopted(t *testing.T) {
+	manager := newQuietManager(t)
+	retained := registerStub(t, manager, "starting", &stubExecHandle{})
+	retained.BoxID, retained.recovered = "api-box", true
+	retained.created = time.UnixMilli(1_000)
+	close(retained.Done)
+	starting := &inventoryExecHandle{done: make(chan struct{})}
+	source := &inventoryExecutionSource{
+		entries: []sdk.ExecutionInfo{{ExecutionID: "starting", Status: "pending", StartedAt: 1_000}},
+		handle:  starting,
+	}
+	var settle sync.Once
+	t.Cleanup(func() { settle.Do(func() { close(starting.done) }) })
+
+	_, err := manager.resolve(context.Background(), source, "starting", "api-box")
+	if !errors.Is(err, ErrExecNotFound) {
+		t.Fatalf("a pending entry was adopted or reused: %v", err)
+	}
+	if source.gets != 0 {
+		t.Fatalf("a pending entry acquired a control handle: gets=%d", source.gets)
+	}
+
+	source.entries[0].Status = "running"
+	current, err := manager.resolve(context.Background(), source, "starting", "api-box")
+	if err != nil || current == retained {
+		t.Fatalf("a running entry was not recovered: execution=%v, err=%v", current, err)
+	}
+	settle.Do(func() { close(starting.done) })
+	select {
+	case <-current.Done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the recovered entry was not watched for its exit")
+	}
+	if current.ExitCode != 42 {
+		t.Fatalf("recovered exit was not recorded: %d", current.ExitCode)
+	}
+}
+
 func TestRetainedMainCleanupDoesNotEvictItsReplacement(t *testing.T) {
 	manager := newQuietManager(t)
 	retained := registerStub(t, manager, "main", &stubExecHandle{})
@@ -223,6 +317,115 @@ func TestRetainedMainCleanupDoesNotEvictItsReplacement(t *testing.T) {
 	}
 	if signals, killed := handle.snapshot(); len(signals) != 1 || killed != 0 {
 		t.Fatalf("replacement was reaped: signals=%v kills=%d", signals, killed)
+	}
+}
+
+func retainedOutputSource(status string) (*inventoryExecutionSource, *inventoryExecHandle) {
+	control := &inventoryExecHandle{done: make(chan struct{})}
+	if status == "completed" {
+		close(control.done)
+	}
+	stream := &inventoryExecHandle{}
+	source := &inventoryExecutionSource{
+		entries: []sdk.ExecutionInfo{{ExecutionID: "retained-output", Status: status}},
+		handle:  control,
+		attachFn: func(stdout, stderr io.Writer) (execHandle, io.Writer, error) {
+			stream.waitFn = func(context.Context) (int, error) {
+				if _, err := io.WriteString(stdout, "retained stdout"); err != nil {
+					return 0, err
+				}
+				if _, err := io.WriteString(stderr, "retained stderr"); err != nil {
+					return 0, err
+				}
+				return 42, nil
+			}
+			return stream, &trackedStdin{}, nil
+		},
+	}
+	return source, stream
+}
+
+// blockingRetainedSource serves a completed entry whose attached output drains
+// only after release closes. started closes once that drain begins.
+func blockingRetainedSource() (source *inventoryExecutionSource, stream *inventoryExecHandle, started, release chan struct{}) {
+	source, stream = retainedOutputSource("completed")
+	started, release = make(chan struct{}), make(chan struct{})
+	attach := source.attachFn
+	source.attachFn = func(stdout, stderr io.Writer) (execHandle, io.Writer, error) {
+		handle, stdin, err := attach(stdout, stderr)
+		stream.waitFn = func(context.Context) (int, error) {
+			close(started)
+			<-release
+			return 42, nil
+		}
+		return handle, stdin, err
+	}
+	return source, stream, started, release
+}
+
+// completes runs op and releases the drain if op stays blocked: control and
+// cleanup must not wait for a completed execution's output to end.
+func completes(t *testing.T, release chan struct{}, what string, op func() error) error {
+	t.Helper()
+	result := make(chan error, 1)
+	go func() { result <- op() }()
+	select {
+	case err := <-result:
+		return err
+	case <-time.After(2 * time.Second):
+		close(release)
+		<-result
+		t.Fatalf("%s waited for a completed execution's output to end", what)
+		return nil
+	}
+}
+
+func attachResult(t *testing.T, result <-chan error, what string) {
+	t.Helper()
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatalf("%s: %v", what, err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("%s did not return after the retained output drained", what)
+	}
+}
+
+func TestAttachCompletedDrainKeepsControlAndCleanupAvailable(t *testing.T) {
+	manager := newQuietManager(t)
+	source, stream, started, release := blockingRetainedSource()
+	execution, err := manager.resolve(context.Background(), source, "retained-output", "api-box")
+	if err != nil {
+		t.Fatal(err)
+	}
+	attached := make(chan error, 1)
+	go func() {
+		_, err := manager.attach(context.Background(), source, execution)
+		attached <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("completed attachment did not begin draining")
+	}
+	manager.runCleanupOnce(time.Now())
+
+	err = completes(t, release, "signal", func() error {
+		return manager.Signal(execution.ID, int(syscall.SIGTERM))
+	})
+	if !errors.Is(err, ErrExecClosed) {
+		t.Fatalf("signal reached a completed execution: %v", err)
+	}
+	completes(t, release, "cleanup", func() error {
+		manager.runCleanupOnce(time.Now().Add(6 * time.Minute))
+		return nil
+	})
+
+	close(release)
+	attachResult(t, attached, "completed attachment")
+	if stream.closeCount() != 1 {
+		t.Fatalf("drained stream closed %d times", stream.closeCount())
 	}
 }
 

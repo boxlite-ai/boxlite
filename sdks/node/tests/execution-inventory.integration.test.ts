@@ -7,7 +7,7 @@ class InventoryBox extends SimpleBox {
   }
 }
 
-describe("live execution inventory integration", { timeout: 120_000 }, () => {
+describe("execution inventory integration", { timeout: 120_000 }, () => {
   test("native and convenience inventory share canonical guest IDs", async () => {
     const box = new InventoryBox({ image: "alpine:latest" });
     try {
@@ -19,23 +19,27 @@ describe("live execution inventory integration", { timeout: 120_000 }, () => {
       const execution = await native.exec("sleep", ["300"], undefined, true);
       const id = await execution.id();
       const inventory = await box.executions().list();
-      expect(inventory.some((info) => info.isMainSession)).toBe(true);
+      expect(
+        inventory.some(
+          (info) => info.isMainSession && info.status === "running",
+        ),
+      ).toBe(true);
       const info = inventory.find((item) => item.executionId === id);
       expect(info).toMatchObject({
         executionId: id,
         argv: ["sleep", "300"],
         tty: true,
         isMainSession: false,
+        status: "running",
       });
       expect(info!.startedAt).toBeGreaterThan(0);
       const control = await box.executions().get(id);
       await control.kill();
       await control.wait();
-      expect(
-        (await native.executions().list()).some(
-          (item) => item.executionId === id,
-        ),
-      ).toBe(false);
+      const completed = (await native.executions().list()).find(
+        (item) => item.executionId === id,
+      );
+      expect(completed).toEqual({ ...info, status: "completed" });
     } finally {
       await box.stop();
     }
@@ -68,7 +72,14 @@ describe("live execution inventory integration", { timeout: 120_000 }, () => {
       const control = await box.executions().get(main.executionId);
       await control.kill();
       await control.wait();
-      await expect(box.executions().list()).resolves.toEqual([]);
+      // Until the guest's shutdown clears its registry, the killed main
+      // session stays listed as completed rather than running.
+      const mainStatuses = (await box.executions().list())
+        .filter((info) => info.executionId === main.executionId)
+        .map((info) => info.status);
+      expect(mainStatuses.length === 0 || mainStatuses[0] === "completed").toBe(
+        true,
+      );
     } finally {
       await box.stop();
     }

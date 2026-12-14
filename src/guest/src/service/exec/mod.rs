@@ -117,12 +117,18 @@ impl GuestServer {
     }
 
     /// Wait for exit, already classified — see [`ExecutionState::wait_exit`].
+    /// Accepts an accepted execution whose process has not started yet.
     pub(crate) async fn wait_execution(
         &self,
         exec_id: &str,
     ) -> Result<ExecutionExit, ExecutionError> {
         debug!(execution_id = %exec_id, "wait request");
-        Ok(wait_for_execution(self.execution_lookup(exec_id).await?, exec_id).await)
+        let lookup = self
+            .registry
+            .lookup_settled(exec_id)
+            .await
+            .ok_or_else(|| ExecutionError::NotFound(exec_id.to_string()))?;
+        Ok(wait_for_execution(lookup, exec_id).await)
     }
 
     /// Signal the execution. `false` means the process had already exited.
@@ -448,6 +454,7 @@ async fn start_execution(
                 );
             }
         };
+    let started_at_ms = now_ms();
 
     let reservation = if ssh_workload.is_some() {
         if server
@@ -466,7 +473,13 @@ async fn start_execution(
         }
         None
     } else {
-        match server.registry.reserve(execution_id.clone()).await {
+        // Listed as pending until the state below is published.
+        let metadata = spawn_metadata(&req, &execution_id, started_at_ms, "pending");
+        match server
+            .registry
+            .reserve(execution_id.clone(), metadata)
+            .await
+        {
             Some(reservation) => Some(reservation),
             None => {
                 return error_response(
@@ -484,16 +497,41 @@ async fn start_execution(
         req,
         ssh_workload,
         reservation.as_ref(),
+        started_at_ms,
     )
     .await
     {
         Ok(response) => response,
         Err(response) => {
             if let Some(reservation) = reservation {
-                server.registry.release_reservation(&reservation).await;
+                let detail = response.error.as_ref().map_or_else(
+                    || "Execution did not start".to_owned(),
+                    |error| error.detail.clone(),
+                );
+                server.registry.fail_reservation(&reservation, detail).await;
             }
             response
         }
+    }
+}
+
+/// Inventory metadata of one start. The reservation lists it as `pending`;
+/// the published state reports `running` until the guest records the exit.
+fn spawn_metadata(
+    req: &ExecRequest,
+    execution_id: &str,
+    started_at: u64,
+    status: &str,
+) -> boxlite_shared::ExecutionInfo {
+    boxlite_shared::ExecutionInfo {
+        execution_id: execution_id.to_owned(),
+        argv: std::iter::once(req.program.clone())
+            .chain(req.args.iter().cloned())
+            .collect(),
+        started_at,
+        tty: req.tty.is_some(),
+        is_main_session: false,
+        status: status.to_owned(),
     }
 }
 
@@ -512,9 +550,8 @@ async fn spawn_execution(
     req: ExecRequest,
     ssh_workload: Option<crate::service::ssh::SshWorkload>,
     reservation: Option<&registry::ExecutionReservation>,
+    started_at_ms: u64,
 ) -> Result<ExecResponse, ExecResponse> {
-    let started_at_ms = now_ms();
-
     let spawned_at = std::time::Instant::now();
 
     let (state, pid, process) = match spawn_with_executor(server, &req, &execution_id, ssh_workload)
@@ -537,6 +574,9 @@ async fn spawn_execution(
                 .expect("reaper installed at startup")
                 .register(leader_pid, spawned_at)
                 .await;
+            if let (Some(reservation), Some(process)) = (reservation, process) {
+                reservation.observe(process, &exit);
+            }
             let state = match container_ref {
                 Some(container) => {
                     let health: std::sync::Arc<tokio::sync::Mutex<dyn InitHealthCheck>> = container;
@@ -547,15 +587,12 @@ async fn spawn_execution(
             (state, pid, process)
         }
     };
-    let state = state.with_metadata(boxlite_shared::ExecutionInfo {
-        execution_id: execution_id.clone(),
-        argv: std::iter::once(req.program.clone())
-            .chain(req.args.iter().cloned())
-            .collect(),
-        started_at: started_at_ms,
-        tty: req.tty.is_some(),
-        is_main_session: false,
-    });
+    let state = state.with_metadata(spawn_metadata(
+        &req,
+        &execution_id,
+        started_at_ms,
+        "running",
+    ));
     if let Some(reservation) = reservation {
         if !server.registry.publish(reservation, state.clone()).await {
             state.abort_unpublished().await;
@@ -1025,6 +1062,39 @@ mod container_id_path_tests {
 
         let error = response.error.expect("a spawn failure must stay an error");
         assert_eq!(error.reason, "spawn_failed", "{}", error.detail);
+    }
+
+    /// A start that fails reaches its caller as an error, and leaves the
+    /// listed entry completed with the failure for anyone who saw it pending.
+    #[tokio::test]
+    async fn guest_executor_spawn_failure_leaves_a_completed_record() {
+        use super::registry::FAILED_START_EXIT_CODE;
+        use boxlite_shared::ExecRequest;
+        use std::collections::HashMap;
+
+        let server = GuestServer::new(GuestLayout::new());
+        let req = ExecRequest {
+            execution_id: None,
+            program: "sh".to_string(),
+            args: Vec::new(),
+            env: HashMap::from([("BOXLITE_EXECUTOR".to_string(), "guest".to_string())]),
+            workdir: "/pol55/no-such-directory".to_string(),
+            timeout_ms: 0,
+            tty: None,
+            user: None,
+        };
+
+        let response = start_execution(&server, req, None).await;
+
+        let error = response.error.expect("a spawn failure must stay an error");
+        let listed = server.registry.list_executions().await;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].execution_id, response.execution_id);
+        assert_eq!(listed[0].status, "completed");
+        assert_eq!(listed[0].argv, ["sh"]);
+        let exit = server.wait_execution(&response.execution_id).await.unwrap();
+        assert_eq!(exit.exit_code, FAILED_START_EXIT_CODE);
+        assert_eq!(exit.error_message, error.detail);
     }
 
     /// `BOXLITE_EXECUTOR=guest` runs the command directly in the guest. A

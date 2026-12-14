@@ -190,6 +190,44 @@ func TestBoxliteGetExecutionNotFound(t *testing.T) {
 	}
 }
 
+// An execution the guest listed without starting its process answers pending.
+// Any other listed status resolves the execution itself.
+func TestBoxliteGetExecutionAnswersPendingBeforeTheProcessStarts(t *testing.T) {
+	withFreshExecManager(t)
+	listed := ""
+	previousStatus, previousBox := listedExecutionStatus, getExecutionBox
+	listedExecutionStatus = func(_ *gin.Context, _, _ string) (string, error) { return listed, nil }
+	getExecutionBox = func(_ *gin.Context, _ string) (*sdkboxlite.Box, error) {
+		return nil, &sdkboxlite.Error{Code: sdkboxlite.ErrNotFound, Message: "box not found"}
+	}
+	defer func() {
+		listedExecutionStatus, getExecutionBox = previousStatus, previousBox
+	}()
+
+	for _, tc := range []struct {
+		listed string
+		want   int
+		body   string
+	}{
+		{listed: "pending", want: http.StatusOK, body: `{"execution_id":"exec-1","status":"pending"}`},
+		{listed: "running", want: http.StatusNotFound},
+		{listed: "completed", want: http.StatusNotFound},
+		{listed: "", want: http.StatusNotFound},
+	} {
+		listed = tc.listed
+		w := runHandler(http.MethodGet,
+			"/v1/boxes/:boxId/executions/:execId",
+			"/v1/boxes/box/executions/exec-1",
+			nil, BoxliteGetExecution)
+		if w.Code != tc.want {
+			t.Fatalf("listed %q: expected %d, got %d body=%s", listed, tc.want, w.Code, w.Body.String())
+		}
+		if tc.body != "" && strings.TrimSpace(w.Body.String()) != tc.body {
+			t.Fatalf("listed %q: expected body %s, got %s", listed, tc.body, w.Body.String())
+		}
+	}
+}
+
 // Phase 2.3: SIGKILL (9) and STOP/CONT variants must be rejected with 400
 // while a whitelisted signal (15) succeeds with 204.
 func TestBoxliteExecSignalRejectsKILL(t *testing.T) {

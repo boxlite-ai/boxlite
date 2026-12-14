@@ -102,6 +102,14 @@ class BoxRoute {
     return { execution_id: 'exec-1' }
   }
 
+  /** The REST route `getExecution` reaches. A pending box's process has not started yet. */
+  @Get(':boxId/executions/:execId')
+  getExecution(@Param('boxId') boxId: string, @Param('execId') execId: string) {
+    return boxId === 'pending-box'
+      ? { execution_id: execId, status: 'pending' }
+      : { execution_id: execId, status: 'completed', exit_code: 3 }
+  }
+
   @Post(':boxId/ssh')
   configureSsh(@Param('boxId') boxId: string) {
     return { ssh: boxId }
@@ -152,6 +160,11 @@ const wsProxy = {
       socket.end(
         'HTTP/1.1 403 Forbidden\r\nX-BoxLite-Error-Code: insufficient_balance\r\nConnection: close\r\nContent-Length: 0\r\n\r\n',
       )
+      return
+    }
+    if (req.url?.includes('/pending-box/') || req.url?.includes('/done-box/')) {
+      // Nothing to attach to: the tool falls back to the execution's status.
+      socket.end('HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n')
       return
     }
     attachSockets.handleUpgrade(req, socket, head, (ws) => {
@@ -522,6 +535,20 @@ describe('/mcp', () => {
       else process.env.CERT_PATH = certPath
     }
   })
+
+  it.each([
+    ['pending-box', true, { complete: false, error: expect.any(String) }],
+    ['done-box', false, { complete: true, exit_code: 3 }],
+  ] as const)(
+    'reads the status of an execution of %s when its attach ends without an exit frame',
+    async (boxId, isError, expected) => {
+      const run = await call('startExecution', { box_id: boxId, body: { command: 'echo 2' } }, 'Bearer good')
+
+      expect(run.json.result.isError).toBe(isError)
+      expect(run.json.result.structuredContent).toMatchObject(expected)
+      expect('error' in run.json.result.structuredContent).toBe(isError)
+    },
+  )
 
   it('reads no body before authentication: an oversized unauthenticated call gets the counted 401', async () => {
     failedAuth.incrementFailedAuth.mockClear()

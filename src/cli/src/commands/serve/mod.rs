@@ -204,24 +204,29 @@ impl AppState {
         SyncExecGuard(Arc::clone(activity))
     }
 
-    /// Start one wait observer without claiming an output reader.
+    /// Observe exit without an output reader; settle known completion inline.
     pub(in crate::commands::serve) async fn watch_recovered(
         &self,
         box_id: &str,
         exec_id: &str,
         execution: boxlite::Execution,
+        completed: bool,
     ) {
         let key = (box_id.to_string(), exec_id.to_string());
         let slot = {
             let mut terminals = self.recovered_terminals.write().await;
-            if terminals.contains_key(&key) {
-                return;
+            if let Some(slot) = terminals.get(&key) {
+                if !completed || slot.get().is_some() {
+                    return;
+                }
+                Arc::clone(slot)
+            } else {
+                let slot = Arc::new(OnceCell::new());
+                terminals.insert(key, Arc::clone(&slot));
+                slot
             }
-            let slot = Arc::new(OnceCell::new());
-            terminals.insert(key, Arc::clone(&slot));
-            slot
         };
-        tokio::spawn(async move {
+        let record = async move {
             let terminal = match execution.wait().await {
                 Ok(result) => RecoveredTerminal {
                     exit_code: Some(result.code()),
@@ -235,7 +240,12 @@ impl AppState {
                 },
             };
             let _ = slot.set(terminal);
-        });
+        };
+        if completed {
+            record.await;
+        } else {
+            tokio::spawn(record);
+        }
     }
 
     /// The terminal status of a previously recovered execution, if it ended.

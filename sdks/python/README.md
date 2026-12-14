@@ -509,15 +509,24 @@ print(f"Box {info.id}: {info.state.status}")
 await box.stop()
 ```
 
-### Live Execution Inventory
+### Execution Inventory
 
 `await box.executions().list()` returns `list[boxlite.ExecutionInfo]` from the
-guest's live process inventory, including the main command (`is_main_session=True`).
+guest's execution inventory, including the main command (`is_main_session=True`).
 Each record has `execution_id` (canonical guest ID), `argv`, `started_at`
-(Unix milliseconds), `tty`, and `is_main_session`. Completed commands are not history
-entries and disappear from this list. Listing never starts a box: a stopped
-or not-yet-started native box returns an empty list, and a paused box returns
-an invalid-state error.
+(Unix milliseconds), `tty`, `is_main_session`, and `status` (`"running"` or
+`"completed"`). Completed includes successful, failed, and signaled executions;
+use `get(id)` and `wait()` for the terminal result. Listing never starts a box:
+a stopped or not-yet-started native box returns an empty list, and a paused box
+returns an invalid-state error.
+
+Completed output normally remains for five minutes after output settles, followed
+by fifty-five minutes of terminal metadata. The output cache is bounded to
+64 entries / 8 MiB, and terminal metadata to 1,024 entries / 5 MiB. Pressure can
+evict earlier; active readers can extend retention. These are normal windows,
+not guaranteed minimums. Polling does not renew them, and guest shutdown clears
+the inventory. A listed ID does not guarantee available output; absence does not
+prove that a command never ran.
 
 `SimpleBox.executions()` exposes the same async operations without creating a
 box. `SyncBox.executions()` and `SyncSimpleBox.executions()` return the same
@@ -534,7 +543,7 @@ because it has no streams; synchronous handles behave the same way.
 
 ```python
 for execution in await box.executions().list():
-    print(execution.execution_id, execution.argv, execution.is_main_session)
+    print(execution.execution_id, execution.status, execution.argv)
 ```
 
 ### Command Execution

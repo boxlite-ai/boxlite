@@ -280,7 +280,7 @@ export class McpTools {
         if (refusal.structuredContent?.code === INSUFFICIENT_BALANCE_CODE) return refusal
       }
       const info = status?.json as { status?: string; exit_code?: number | null } | undefined
-      if (info?.status && info.status !== 'running') {
+      if (info?.status && info.status !== 'running' && info.status !== 'pending') {
         return jsonResult({ ...result, error: undefined, complete: true, exit_code: info.exit_code ?? null })
       }
       return { ...jsonResult(result as unknown as Record<string, unknown>), isError: true }

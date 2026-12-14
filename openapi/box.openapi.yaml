@@ -95,14 +95,16 @@ info:
        WebSocket carrying stdin, stdout, stderr, and in-band control
        (resize, signal, exit). One attach at a time per session; the exec
        continues running across WebSocket close so a client can reattach.
-    3. `GET /executions` lists current live sessions from the guest registry,
-       including the main command. Use their IDs with the existing attach and
-       control endpoints to recover a session after losing a client handle.
+    3. `GET /executions` lists pending, running and retained completed
+       sessions from the guest registry, each with `status`, including the
+       main command. Use a running session's ID with the existing attach and
+       control endpoints to recover it after losing a client handle, and a
+       completed session's ID with `GET /executions/{exec_id}` for its result.
 
-    Finished sessions disappear from the live list once the guest reaper
-    records their exit. Wait status and output may remain available in the
-    guest's bounded retention window, but this API does not promise durable
-    execution history.
+    A completed session stays listed while the guest retains it: output
+    normally for five minutes after it settles, then terminal metadata for
+    fifty-five minutes. Capacity pressure can shorten these windows, and this
+    API does not promise durable execution history.
     Listing does not start or restart a box. Configured and stopped boxes
     answer `{"executions": []}`; paused boxes return an invalid-state error.
 
@@ -1018,9 +1020,10 @@ paths:
         - Kill: `DELETE /executions/{exec_id}`
 
         An `execution_id` is not the only way back in: `GET
-        /executions` enumerates the sessions that are still running, so a
-        client that lost its handle — a crashed process, a dropped
-        connection — can recover the id and attach or kill it.
+        /executions` lists pending, running and retained completed sessions
+        with their `status`, so a client that lost its handle — a crashed
+        process, a dropped connection — can recover the id, then attach or
+        kill a running session or read a completed session's result.
 
         When `sync` is `true`, waits for the command to complete without a
         WebSocket and returns `200` with `SyncExecResponse`. Stdin receives EOF
@@ -1075,15 +1078,22 @@ paths:
       - $ref: "#/components/parameters/boxId"
     get:
       operationId: listExecutions
-      summary: List live executions
+      summary: List retained executions
       description: |
-        Returns the guest registry's live-session snapshot, not a parsed
-        process listing. The main command session is included with
-        `is_main_session: true`; each returned guest execution ID is usable with the
-        existing attach and control endpoints. Sessions are excluded once the
-        guest reaper records their exit, which can lag process exit briefly, and
-        before registry cleanup. Existing wait status/output retention is bounded
-        and is not durable history.
+        Returns the guest registry's executions with immutable spawn
+        metadata and `status: pending | running | completed`, oldest first.
+        The main command session is included with `is_main_session: true`.
+        Pending lasts from the accepted request until the process starts; a
+        start that fails or is cancelled completes. Completed includes
+        nonzero and signal exits; use get/wait for the terminal result.
+
+        Completed output is normally retained for five minutes after output
+        settles, followed by fifty-five minutes of terminal metadata. Capacity
+        pressure can shorten these windows and active readers can extend them.
+        Polling does not renew retention, and guest shutdown clears records.
+        List membership does not guarantee attachable output; attach keeps its
+        existing output-unavailable behavior after output retirement. This
+        bounded inventory is not durable execution history.
 
         Listing never starts or resumes a box. Configured and stopped boxes
         answer `{"executions": []}`; paused boxes return an invalid-state
@@ -1091,7 +1101,7 @@ paths:
       tags: [Execution]
       responses:
         "200":
-          description: Live executions, oldest first
+          description: Running and retained completed executions, oldest first
           content:
             application/json:
               schema:
@@ -1135,6 +1145,10 @@ paths:
         On success, any attached WebSocket on `/attach` is closed; the
         client observes an `{"type":"exit","exit_code":...}` text frame
         followed by a normal close.
+
+        An execution that has already completed keeps its recorded result: a
+        kill cannot change it, and its inventory entry stays until guest
+        retention ends.
       tags: [Execution]
       parameters:
         - $ref: "#/components/parameters/idempotencyKey"
@@ -4502,15 +4516,18 @@ components:
           type: string
         status:
           type: string
-          description: Current execution status
+          description: |
+            Pending until the guest starts the process, then running until it
+            exits.
           enum:
+            - pending
             - running
             - completed
             - killed
             - timed_out
         exit_code:
           type: [integer, "null"]
-          description: Process exit code (null while running)
+          description: Process exit code (null while pending or running)
         started_at:
           type: string
           format: date-time
@@ -4533,15 +4550,25 @@ components:
     ExecutionSummary:
       type: object
       description: |
-        Metadata captured when a session was spawned. The SDKs expose this same
-        object as `ExecutionInfo`; the wire schema keeps a distinct name
-        because `ExecutionInfo` here is the status shape returned by
-        `GET /executions/{exec_id}`.
-      required: [execution_id, argv, started_at, tty, is_main_session]
+        Metadata captured when the guest accepted the start request. The SDKs
+        expose this same object as `ExecutionInfo`; the wire schema keeps a
+        distinct name because `ExecutionInfo` here is the status shape
+        returned by `GET /executions/{exec_id}`.
+        Includes pending, running and retained completed sessions;
+        completion does not guarantee that output remains available to attach.
+      required: [execution_id, argv, started_at, tty, is_main_session, status]
       properties:
         execution_id:
           type: string
           description: Identifier accepted by attach and kill
+        status:
+          type: string
+          enum: [pending, running, completed]
+          description: |
+            Pending from the accepted request until the process starts; a
+            start that fails or is cancelled completes. Running until the
+            guest records exit; completed for every terminal outcome, including
+            nonzero and signal exits. Get/wait returns the result.
         argv:
           type: array
           items:
@@ -4550,7 +4577,8 @@ components:
         started_at:
           type: integer
           format: int64
-          description: Spawn time, Unix epoch milliseconds
+          description: |
+            Time the guest accepted the start request, Unix epoch milliseconds
         tty:
           type: boolean
           description: Whether the session owns a PTY

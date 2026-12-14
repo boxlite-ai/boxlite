@@ -46,6 +46,9 @@ pub(crate) struct Reaper {
 /// on a stale slot is caught by the spawn-timestamp check in `register`.
 const REAPED_TTL: Duration = Duration::from_secs(60);
 
+/// How long [`ExitSlot::await_killed`] waits for a killed process to exit.
+pub(crate) const KILLED_EXIT_WAIT: Duration = Duration::from_secs(1);
+
 /// Serializes our `waitpid(-1)` sweep against callers that wait for their *own*
 /// child.
 ///
@@ -125,6 +128,13 @@ impl ExitSlot {
                 ExitStatus::Code(-1)
             }
         }
+    }
+
+    /// Wait for the exit of a process the caller has just killed, so a record
+    /// written next does not precede it. Bounded: a failed kill produces no
+    /// exit.
+    pub(crate) async fn await_killed(&self) {
+        let _ = tokio::time::timeout(KILLED_EXIT_WAIT, self.get()).await;
     }
 
     pub(crate) fn settled(status: ExitStatus) -> Self {

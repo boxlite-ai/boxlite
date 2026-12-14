@@ -3,7 +3,10 @@
 //! Manages the state of all active executions, providing thread-safe access
 //! to execution metadata, I/O channels, and completion status.
 
-use crate::service::exec::state::{ExecutionState, TerminalSnapshot};
+use crate::reaper::ExitSlot;
+use crate::service::exec::output::{OutputStreamSummary, OutputTerminalSummary};
+use crate::service::exec::process_instance::ProcessInstance;
+use crate::service::exec::state::{ExecutionExit, ExecutionState, TerminalSnapshot};
 use nix::sys::signal::Signal;
 
 /// How long [`ExecutionRegistry::shutdown_all`] gives execs to die between
@@ -14,13 +17,21 @@ use nix::sys::signal::Signal;
 /// command exits — drain the same execs and should wait the same amount.
 pub(crate) const SHUTDOWN_TIMEOUT_MS: u64 = 1000;
 const RETAIN_GRACE: Duration = Duration::from_secs(5 * 60);
-const TOMBSTONE_TTL: Duration = Duration::from_secs(15 * 60);
+const TOMBSTONE_TTL: Duration = Duration::from_secs(55 * 60);
 const MAX_RETAINED_ENTRIES: usize = 64;
 const MAX_RETAINED_BYTES: usize = 8 * 1024 * 1024;
 const MAX_TOMBSTONE_ENTRIES: usize = 1024;
 const MAX_TOMBSTONE_METADATA_BYTES: usize = 5 * 1024 * 1024;
 const MAX_TOMBSTONE_DIAGNOSTIC_BYTES: usize = 4 * 1024;
 const TOMBSTONE_TRUNCATION_SUFFIX: &str = "…[truncated]";
+
+/// Exit status of a start the runtime did not complete: the spawn failed, or
+/// the request was cancelled first. It joins `126` and `127`, the statuses of
+/// a command the guest refused to start.
+pub(crate) const FAILED_START_EXIT_CODE: i32 = 125;
+const CANCELLED_START_DETAIL: &str =
+    "Execution request was cancelled before the process was published";
+
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -32,14 +43,25 @@ use tracing::{info, warn};
 /// Holds an execution id from before its process is spawned until the state is
 /// published.
 ///
-/// Releases on drop, not on the error path alone: tonic drops the whole request
-/// future when a client disconnects, and nothing prunes a `Reserved` entry, so a
-/// cancelled Exec would otherwise hold its id for the life of the guest.
+/// Settles on drop, not on the error path alone: tonic drops the whole request
+/// future when a client disconnects, and nothing prunes a `Reserved` entry, so
+/// a cancelled Exec would otherwise stay listed as pending for the life of the
+/// guest. The drop records a cancelled start instead. Once the process has
+/// spawned, a start that does not publish kills it and waits for its exit
+/// before settling.
 pub(crate) struct ExecutionReservation {
     registry: ExecutionRegistry,
     execution_id: String,
     ticket: u64,
+    metadata: Arc<boxlite_shared::ExecutionInfo>,
+    /// The spawned process and where the reaper reports its exit.
+    spawned: std::sync::Mutex<Option<Spawned>>,
     released: AtomicBool,
+}
+
+struct Spawned {
+    process: ProcessInstance,
+    exit: ExitSlot,
 }
 
 impl Drop for ExecutionReservation {
@@ -55,15 +77,44 @@ impl Drop for ExecutionReservation {
         let registry = self.registry.clone();
         let execution_id = std::mem::take(&mut self.execution_id);
         let ticket = self.ticket;
+        let metadata = Arc::clone(&self.metadata);
+        let spawned = self.take_spawned();
         runtime.spawn(async move {
-            registry.release_reserved_id(&execution_id, ticket).await;
+            registry
+                .abandon_reserved_id(&execution_id, ticket, &metadata, spawned)
+                .await;
         });
+    }
+}
+
+impl ExecutionReservation {
+    /// The process spawned: a start that does not publish from here on kills
+    /// it, and the record waits for its exit.
+    pub(super) fn observe(&self, process: ProcessInstance, exit: &ExitSlot) {
+        let spawned = Spawned {
+            process,
+            exit: exit.clone(),
+        };
+        *self
+            .spawned
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(spawned);
+    }
+
+    fn take_spawned(&self) -> Option<Spawned> {
+        self.spawned
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
     }
 }
 
 enum ExecutionEntry {
     Reserved {
         ticket: u64,
+        metadata: Arc<boxlite_shared::ExecutionInfo>,
+        /// Dropped with the entry, which wakes [`ExecutionRegistry::lookup_settled`].
+        settled: watch::Sender<()>,
     },
     Live(ExecutionState),
     Retained {
@@ -75,6 +126,7 @@ enum ExecutionEntry {
     },
     Tombstone {
         snapshot: TerminalSnapshot,
+        metadata: Option<Arc<boxlite_shared::ExecutionInfo>>,
         expires_at: Instant,
         metadata_bytes: usize,
         last_access: u64,
@@ -137,6 +189,8 @@ fn truncate_diagnostic(message: &str) -> String {
 
 fn tombstone_entry(
     snapshot: TerminalSnapshot,
+    metadata: Option<Arc<boxlite_shared::ExecutionInfo>>,
+    execution_id_capacity: usize,
     expires_at: Instant,
     last_access: u64,
 ) -> ExecutionEntry {
@@ -147,14 +201,26 @@ fn tombstone_entry(
         .reader_failure
         .as_deref()
         .map(truncate_diagnostic);
-    let metadata_bytes = snapshot.exit.error_message.len()
+    // Charge owned buffers and fixed records, excluding allocator/map overhead.
+    // State and tombstone share one immutable metadata allocation per entry.
+    let metadata_bytes = std::mem::size_of::<(String, ExecutionEntry)>()
+        + execution_id_capacity
+        + snapshot.exit.error_message.capacity()
         + snapshot
             .output
             .reader_failure
             .as_ref()
-            .map_or(0, String::len);
+            .map_or(0, String::capacity)
+        + metadata.as_deref().map_or(0, |metadata| {
+            std::mem::size_of::<boxlite_shared::ExecutionInfo>()
+                + metadata.execution_id.capacity()
+                + metadata.status.capacity()
+                + metadata.argv.capacity() * std::mem::size_of::<String>()
+                + metadata.argv.iter().map(String::capacity).sum::<usize>()
+        });
     ExecutionEntry::Tombstone {
         snapshot,
+        metadata,
         expires_at,
         metadata_bytes,
         last_access,
@@ -183,6 +249,48 @@ fn enforce_tombstone_limits(inner: &mut RegistryInner) {
     }
 }
 
+fn lookup_entry(inner: &mut RegistryInner, exec_id: &str, access: u64) -> Option<ExecutionLookup> {
+    match inner.entries.get_mut(exec_id) {
+        Some(ExecutionEntry::Live(state)) => Some(ExecutionLookup::Live(state.clone())),
+        Some(ExecutionEntry::Retained {
+            state,
+            snapshot,
+            last_access,
+            ..
+        }) => {
+            *last_access = access;
+            Some(ExecutionLookup::Retained {
+                state: state.clone(),
+                snapshot: snapshot.clone(),
+            })
+        }
+        Some(ExecutionEntry::Tombstone {
+            snapshot,
+            last_access,
+            ..
+        }) => {
+            *last_access = access;
+            Some(ExecutionLookup::Tombstone(snapshot.clone()))
+        }
+        Some(ExecutionEntry::Reserved { .. }) | None => None,
+    }
+}
+
+/// Output of a start that never produced a process.
+fn unstarted_output() -> OutputTerminalSummary {
+    OutputTerminalSummary {
+        stdout: OutputStreamSummary {
+            enabled: false,
+            total_bytes: 0,
+        },
+        stderr: OutputStreamSummary {
+            enabled: false,
+            total_bytes: 0,
+        },
+        reader_failure: None,
+    }
+}
+
 /// Registry of active executions.
 ///
 /// Thread-safe registry that stores execution state and provides
@@ -200,16 +308,27 @@ impl ExecutionRegistry {
         }
     }
 
-    /// A readonly live snapshot. No per-session lock or await is taken while
-    /// holding the registry lock, including the exit-to-retention race window.
+    /// Published running and completed sessions, without taking per-session
+    /// locks, claiming output readers, or renewing retention deadlines or LRU.
     pub(crate) async fn list_executions(&self) -> Vec<boxlite_shared::ExecutionInfo> {
         let inner = self.inner.lock().await;
         let mut executions: Vec<_> = inner
             .entries
             .values()
             .filter_map(|entry| match entry {
-                ExecutionEntry::Live(state) => state.live_metadata(),
-                _ => None,
+                ExecutionEntry::Live(state) | ExecutionEntry::Retained { state, .. } => {
+                    state.inventory_metadata()
+                }
+                ExecutionEntry::Tombstone { metadata, .. } => {
+                    let mut metadata = metadata.as_deref()?.clone();
+                    metadata.status = "completed".into();
+                    Some(metadata)
+                }
+                ExecutionEntry::Reserved { metadata, .. } => {
+                    let mut metadata = (**metadata).clone();
+                    metadata.status = "pending".into();
+                    Some(metadata)
+                }
             })
             .collect();
         executions
@@ -240,29 +359,25 @@ impl ExecutionRegistry {
     pub async fn lookup(&self, exec_id: &str) -> Option<ExecutionLookup> {
         let mut inner = self.inner.lock().await;
         let access = next_access(&mut inner);
-        match inner.entries.get_mut(exec_id) {
-            Some(ExecutionEntry::Live(state)) => Some(ExecutionLookup::Live(state.clone())),
-            Some(ExecutionEntry::Retained {
-                state,
-                snapshot,
-                last_access,
-                ..
-            }) => {
-                *last_access = access;
-                Some(ExecutionLookup::Retained {
-                    state: state.clone(),
-                    snapshot: snapshot.clone(),
-                })
-            }
-            Some(ExecutionEntry::Tombstone {
-                snapshot,
-                last_access,
-                ..
-            }) => {
-                *last_access = access;
-                Some(ExecutionLookup::Tombstone(snapshot.clone()))
-            }
-            Some(ExecutionEntry::Reserved { .. }) | None => None,
+        lookup_entry(&mut inner, exec_id, access)
+    }
+
+    /// Resolve an id as [`Self::lookup`] does, after waiting for a reservation
+    /// to settle: wait accepts an execution whose process has not started yet.
+    pub async fn lookup_settled(&self, exec_id: &str) -> Option<ExecutionLookup> {
+        let mut inner = self.inner.lock().await;
+        loop {
+            let mut settle = match inner.entries.get(exec_id) {
+                Some(ExecutionEntry::Reserved { settled, .. }) => settled.subscribe(),
+                _ => {
+                    let access = next_access(&mut inner);
+                    return lookup_entry(&mut inner, exec_id, access);
+                }
+            };
+            drop(inner);
+            // The sender is dropped with its entry, whether replaced or removed.
+            let _ = settle.changed().await;
+            inner = self.inner.lock().await;
         }
     }
 
@@ -276,42 +391,125 @@ impl ExecutionRegistry {
         true
     }
 
-    pub async fn reserve(&self, execution_id: String) -> Option<ExecutionReservation> {
+    pub async fn reserve(
+        &self,
+        execution_id: String,
+        metadata: boxlite_shared::ExecutionInfo,
+    ) -> Option<ExecutionReservation> {
         let mut inner = self.inner.lock().await;
         if inner.is_shutting_down || inner.entries.contains_key(&execution_id) {
             return None;
         }
         inner.next_ticket = inner.next_ticket.wrapping_add(1).max(1);
         let ticket = inner.next_ticket;
-        inner
-            .entries
-            .insert(execution_id.clone(), ExecutionEntry::Reserved { ticket });
+        let metadata = Arc::new(metadata);
+        inner.entries.insert(
+            execution_id.clone(),
+            ExecutionEntry::Reserved {
+                ticket,
+                metadata: Arc::clone(&metadata),
+                settled: watch::channel(()).0,
+            },
+        );
         Some(ExecutionReservation {
             registry: self.clone(),
             execution_id,
             ticket,
+            metadata,
+            spawned: std::sync::Mutex::new(None),
             released: AtomicBool::new(false),
         })
     }
 
-    pub async fn release_reservation(&self, reservation: &ExecutionReservation) -> bool {
+    /// Settle a reservation whose start failed, so a client that saw it listed
+    /// as pending reads the failure instead of finding the entry gone.
+    ///
+    /// The reservation's own drop is disarmed only once the record is in
+    /// place: a request cancelled on the way still settles as a cancelled
+    /// start.
+    pub async fn fail_reservation(
+        &self,
+        reservation: &ExecutionReservation,
+        detail: String,
+    ) -> bool {
+        let settled = self
+            .settle_reserved_id(
+                &reservation.execution_id,
+                reservation.ticket,
+                &reservation.metadata,
+                detail,
+            )
+            .await;
         reservation.released.store(true, Ordering::Release);
-        self.release_reserved_id(&reservation.execution_id, reservation.ticket)
-            .await
+        settled
     }
 
-    /// Remove a reservation only while this exact ticket still owns the id, so a
-    /// late release cannot evict the entry that replaced it.
-    async fn release_reserved_id(&self, execution_id: &str, ticket: u64) -> bool {
-        let mut inner = self.inner.lock().await;
-        if inner.entries.get(execution_id).is_some_and(
-            |entry| matches!(entry, ExecutionEntry::Reserved { ticket: held } if *held == ticket),
-        ) {
-            inner.entries.remove(execution_id);
-            true
-        } else {
-            false
+    /// A dropped, unpublished reservation belongs to a cancelled Exec. A
+    /// process that already spawned is killed first; the record waits for its
+    /// exit.
+    async fn abandon_reserved_id(
+        &self,
+        execution_id: &str,
+        ticket: u64,
+        metadata: &Arc<boxlite_shared::ExecutionInfo>,
+        spawned: Option<Spawned>,
+    ) -> bool {
+        if let Some(spawned) = spawned {
+            let _ = spawned.process.signal(Signal::SIGKILL, false);
+            spawned.exit.await_killed().await;
         }
+        self.settle_reserved_id(
+            execution_id,
+            ticket,
+            metadata,
+            CANCELLED_START_DETAIL.to_owned(),
+        )
+        .await
+    }
+
+    /// Replace a reservation with its terminal record only while this exact
+    /// ticket still owns the id, so a late failure cannot overwrite the entry
+    /// that replaced it.
+    async fn settle_reserved_id(
+        &self,
+        execution_id: &str,
+        ticket: u64,
+        metadata: &Arc<boxlite_shared::ExecutionInfo>,
+        detail: String,
+    ) -> bool {
+        let mut inner = self.inner.lock().await;
+        if !inner.entries.get(execution_id).is_some_and(
+            |entry| matches!(entry, ExecutionEntry::Reserved { ticket: held, .. } if *held == ticket),
+        ) {
+            return false;
+        }
+        let access = next_access(&mut inner);
+        let id_capacity = inner
+            .entries
+            .get_key_value(execution_id)
+            .unwrap()
+            .0
+            .capacity();
+        let snapshot = TerminalSnapshot {
+            exit: ExecutionExit {
+                exit_code: FAILED_START_EXIT_CODE,
+                signal: 0,
+                error_message: detail,
+            },
+            output: unstarted_output(),
+        };
+        inner.entries.insert(
+            execution_id.to_string(),
+            tombstone_entry(
+                snapshot,
+                Some(Arc::clone(metadata)),
+                id_capacity,
+                Instant::now() + TOMBSTONE_TTL,
+                access,
+            ),
+        );
+        enforce_tombstone_limits(&mut inner);
+        true
     }
 
     pub async fn publish(&self, reservation: &ExecutionReservation, state: ExecutionState) -> bool {
@@ -322,7 +520,8 @@ impl ExecutionRegistry {
         let Some(entry) = inner.entries.get_mut(&reservation.execution_id) else {
             return false;
         };
-        if !matches!(entry, ExecutionEntry::Reserved { ticket } if *ticket == reservation.ticket) {
+        if !matches!(entry, ExecutionEntry::Reserved { ticket, .. } if *ticket == reservation.ticket)
+        {
             return false;
         }
         *entry = ExecutionEntry::Live(state);
@@ -334,9 +533,16 @@ impl ExecutionRegistry {
     pub async fn store_tombstone(&self, execution_id: String, snapshot: TerminalSnapshot) {
         let mut inner = self.inner.lock().await;
         let access = next_access(&mut inner);
+        let id_capacity = execution_id.capacity();
         inner.entries.insert(
             execution_id,
-            tombstone_entry(snapshot, Instant::now() + TOMBSTONE_TTL, access),
+            tombstone_entry(
+                snapshot,
+                None,
+                id_capacity,
+                Instant::now() + TOMBSTONE_TTL,
+                access,
+            ),
         );
         enforce_tombstone_limits(&mut inner);
     }
@@ -374,15 +580,23 @@ impl ExecutionRegistry {
             if inner.is_shutting_down {
                 return false;
             }
-            let Some(ExecutionEntry::Live(state)) = inner.entries.get(execution_id) else {
+            let Some((id, ExecutionEntry::Live(state))) = inner.entries.get_key_value(execution_id)
+            else {
                 return false;
             };
+            let id_capacity = id.capacity();
             let state = state.clone();
             if snapshot.output.reader_failure.is_some() {
                 let access = next_access(&mut inner);
                 inner.entries.insert(
                     execution_id.to_string(),
-                    tombstone_entry(snapshot, Instant::now() + TOMBSTONE_TTL, access),
+                    tombstone_entry(
+                        snapshot,
+                        state.metadata().cloned(),
+                        id_capacity,
+                        Instant::now() + TOMBSTONE_TTL,
+                        access,
+                    ),
                 );
                 enforce_tombstone_limits(&mut inner);
                 vec![state]
@@ -441,9 +655,16 @@ impl ExecutionRegistry {
                     let (id, state, snapshot, bytes, _) = retained.remove(oldest_idle);
                     total_bytes -= bytes;
                     let access = next_access(&mut inner);
+                    let id_capacity = inner.entries.get_key_value(&id).unwrap().0.capacity();
                     inner.entries.insert(
                         id,
-                        tombstone_entry(snapshot, Instant::now() + TOMBSTONE_TTL, access),
+                        tombstone_entry(
+                            snapshot,
+                            state.metadata().cloned(),
+                            id_capacity,
+                            Instant::now() + TOMBSTONE_TTL,
+                            access,
+                        ),
                     );
                     evicted.push(state);
                 }
@@ -484,11 +705,18 @@ impl ExecutionRegistry {
                     _ => None,
                 })
                 .collect();
-            for (id, _, snapshot) in &expired {
+            for (id, state, snapshot) in &expired {
                 let access = next_access(&mut inner);
+                let id_capacity = inner.entries.get_key_value(id).unwrap().0.capacity();
                 inner.entries.insert(
                     id.clone(),
-                    tombstone_entry(snapshot.clone(), now + TOMBSTONE_TTL, access),
+                    tombstone_entry(
+                        snapshot.clone(),
+                        state.metadata().cloned(),
+                        id_capacity,
+                        now + TOMBSTONE_TTL,
+                        access,
+                    ),
                 );
             }
             inner.entries.retain(|_, entry| {
@@ -730,103 +958,64 @@ mod release_tests {
         ExecutionState::new(handle, exit, None)
     }
 
-    #[tokio::test]
-    async fn inventory_is_live_only_and_keeps_spawn_metadata() {
-        let registry = ExecutionRegistry::new();
-        let _reservation = registry.reserve("not-spawned".into()).await.unwrap();
-        let mut exits = Vec::new();
-        for (index, id, tty, is_main_session) in [
-            (0, "container-init", false, true),
-            (1, "sleep-one", false, false),
-            (2, "sleep-two", true, false),
-        ] {
-            let (_stdin_peer, stdin) = pipe().unwrap();
-            let (stdout, _stdout_peer) = pipe().unwrap();
-            let (stderr, _stderr_peer) = pipe().unwrap();
-            let handle =
-                ExecHandle::new(Pid::from_raw(20_000 + index), stdin, stdout, Some(stderr))
-                    .unwrap();
-            let (exit, tx) = ExitSlot::pending_for_test();
-            let state = ExecutionState::new_for_test(handle, exit).with_metadata(
-                boxlite_shared::ExecutionInfo {
-                    execution_id: id.into(),
-                    argv: vec!["sleep".into(), "3600".into()],
-                    started_at: 1000 + index as u64,
-                    tty,
-                    is_main_session,
-                },
-            );
-            assert!(registry.register(id.into(), state).await);
-            exits.push(tx);
+    fn reserved_metadata(id: &str) -> boxlite_shared::ExecutionInfo {
+        boxlite_shared::ExecutionInfo {
+            execution_id: id.into(),
+            argv: vec!["sleep".into(), "3600".into()],
+            started_at: 1000,
+            tty: false,
+            is_main_session: false,
+            status: "pending".into(),
         }
-        let live = tokio::time::timeout(
-            std::time::Duration::from_millis(100),
-            registry.list_executions(),
-        )
-        .await
-        .expect("listing must not await any process exit");
-        assert_eq!(
-            live.iter()
-                .map(|info| info.execution_id.as_str())
-                .collect::<Vec<_>>(),
-            ["container-init", "sleep-one", "sleep-two"]
-        );
-        assert!(live[0].is_main_session);
-        assert!(live[2].tty);
-        assert_eq!(live[1].argv, ["sleep", "3600"]);
-        assert_eq!(live[1].started_at, 1001);
-
-        // Deliberately leave the entry in Live: the lifecycle observer has
-        // not yet transitioned it to retention when the reaper reports exit.
-        exits[1].send(Some(ExitStatus::Code(137))).unwrap();
-        let after_exit = registry.list_executions().await;
-        assert_eq!(after_exit.len(), 2);
-        assert!(!after_exit
-            .iter()
-            .any(|info| info.execution_id == "sleep-one"));
-
-        let snapshot = TerminalSnapshot {
-            exit: ExecutionExit {
-                exit_code: 0,
-                signal: 0,
-                error_message: String::new(),
-            },
-            output: OutputTerminalSummary {
-                stdout: OutputStreamSummary {
-                    enabled: true,
-                    total_bytes: 0,
-                },
-                stderr: OutputStreamSummary {
-                    enabled: true,
-                    total_bytes: 0,
-                },
-                reader_failure: None,
-            },
-        };
-        assert!(registry.retain("sleep-one", snapshot.clone(), 0).await);
-        registry.store_tombstone("finished".into(), snapshot).await;
-        assert_eq!(registry.list_executions().await.len(), 2);
-        assert!(matches!(
-            registry.lookup("sleep-one").await,
-            Some(ExecutionLookup::Retained { .. })
-        ));
-        assert!(matches!(
-            registry.lookup("finished").await,
-            Some(ExecutionLookup::Tombstone(_))
-        ));
     }
 
     #[tokio::test]
-    async fn releasing_a_reservation_returns_its_id_to_absent() {
+    async fn a_reservation_is_listed_as_pending_until_it_is_published() {
         let registry = ExecutionRegistry::new();
-        let first = registry
-            .reserve("reserved-exec".into())
+        let reservation = registry
+            .reserve("reserved-exec".into(), reserved_metadata("reserved-exec"))
             .await
-            .expect("first reservation must succeed");
+            .expect("reservation must succeed");
+        let listed = registry.list_executions().await;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].status, "pending");
+        assert_eq!(listed[0].argv, ["sleep", "3600"]);
+        assert!(registry.get("reserved-exec").await.is_none());
 
-        assert!(registry.reserve("reserved-exec".into()).await.is_none());
-        assert!(registry.release_reservation(&first).await);
-        assert!(registry.reserve("reserved-exec".into()).await.is_some());
+        assert!(
+            registry
+                .publish(&reservation, settled_state(11_004, false))
+                .await
+        );
+        assert!(registry.get("reserved-exec").await.is_some());
+    }
+
+    /// A client that saw a pending entry reads why the start failed instead of
+    /// finding the entry gone.
+    #[tokio::test]
+    async fn a_failed_reservation_keeps_a_terminal_record() {
+        let registry = ExecutionRegistry::new();
+        let reservation = registry
+            .reserve("reserved-exec".into(), reserved_metadata("reserved-exec"))
+            .await
+            .expect("reservation must succeed");
+
+        assert!(
+            registry
+                .fail_reservation(&reservation, "spawn failed".to_owned())
+                .await
+        );
+        assert!(registry
+            .reserve("reserved-exec".into(), reserved_metadata("reserved-exec"))
+            .await
+            .is_none());
+        assert_eq!(registry.list_executions().await[0].status, "completed");
+        let Some(ExecutionLookup::Tombstone(snapshot)) = registry.lookup("reserved-exec").await
+        else {
+            panic!("a failed start must stay resolvable");
+        };
+        assert_eq!(snapshot.exit.exit_code, FAILED_START_EXIT_CODE);
+        assert_eq!(snapshot.exit.error_message, "spawn failed");
     }
 
     #[tokio::test]
@@ -847,7 +1036,7 @@ mod release_tests {
     async fn only_the_matching_reservation_can_publish_a_live_state() {
         let registry = ExecutionRegistry::new();
         let reservation = registry
-            .reserve("reserved-exec".into())
+            .reserve("reserved-exec".into(), reserved_metadata("reserved-exec"))
             .await
             .expect("reservation must succeed");
 
@@ -857,7 +1046,15 @@ mod release_tests {
                 .await
         );
         assert!(registry.get("reserved-exec").await.is_some());
-        assert!(!registry.release_reservation(&reservation).await);
+        assert!(
+            !registry
+                .fail_reservation(&reservation, "late failure".to_owned())
+                .await
+        );
+        assert!(matches!(
+            registry.lookup("reserved-exec").await,
+            Some(ExecutionLookup::Live(_))
+        ));
     }
 
     #[tokio::test]
@@ -1441,25 +1638,247 @@ mod release_tests {
     }
 
     /// A cancelled Exec RPC drops its reservation without ever publishing. The
-    /// id must not stay reserved for the life of the guest: `prune_inner` never
-    /// touches `Reserved`, so nothing else would ever free it.
+    /// entry must not stay pending for the life of the guest: `prune_inner`
+    /// never touches `Reserved`. It settles as a cancelled start instead.
     #[tokio::test]
-    async fn dropping_an_unpublished_reservation_frees_its_execution_id() {
+    async fn dropping_an_unpublished_reservation_records_a_cancelled_start() {
         let registry = ExecutionRegistry::new();
         drop(
             registry
-                .reserve("cancelled-exec".into())
+                .reserve("cancelled-exec".into(), reserved_metadata("cancelled-exec"))
                 .await
                 .expect("reservation must succeed"),
         );
 
-        tokio::time::timeout(Duration::from_secs(1), async {
-            while registry.exists("cancelled-exec").await {
+        let settled = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if let Some(lookup) = registry.lookup("cancelled-exec").await {
+                    break lookup;
+                }
                 tokio::task::yield_now().await;
             }
         })
         .await
-        .expect("a dropped reservation must free its execution id");
+        .expect("a dropped reservation must settle its execution id");
+        let ExecutionLookup::Tombstone(snapshot) = settled else {
+            panic!("a cancelled start must leave a terminal record");
+        };
+        assert_eq!(snapshot.exit.exit_code, FAILED_START_EXIT_CODE);
+        assert_eq!(snapshot.exit.error_message, CANCELLED_START_DETAIL);
+    }
+
+    /// A failed start whose request is cancelled while it waits for the
+    /// registry must still settle its reservation.
+    #[tokio::test]
+    async fn a_cancelled_failure_still_settles_its_reservation() {
+        let registry = ExecutionRegistry::new();
+        let reservation = registry
+            .reserve(
+                "cancelled-failure".into(),
+                reserved_metadata("cancelled-failure"),
+            )
+            .await
+            .expect("reservation must succeed");
+        {
+            let _held = registry.inner.lock().await;
+            let failure = registry.fail_reservation(&reservation, "spawn failed".to_owned());
+            tokio::pin!(failure);
+            assert!(futures::poll!(&mut failure).is_pending());
+        }
+        // Cancelling the request drops the failure together with its reservation.
+        drop(reservation);
+
+        let settled = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if let Some(lookup) = registry.lookup("cancelled-failure").await {
+                    break lookup;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("a cancelled failure must settle its execution id");
+        let ExecutionLookup::Tombstone(snapshot) = settled else {
+            panic!("a cancelled failure must leave a terminal record");
+        };
+        assert_eq!(snapshot.exit.exit_code, FAILED_START_EXIT_CODE);
+        assert_eq!(snapshot.exit.error_message, CANCELLED_START_DETAIL);
+    }
+
+    /// A request cancelled after its process spawned but before the registry
+    /// published it kills that process, and its record of a cancelled start
+    /// follows the exit instead of racing it.
+    #[tokio::test]
+    async fn a_cancelled_request_does_not_leave_an_unpublished_process_running() {
+        use super::super::{spawn_execution, spawn_metadata};
+        use crate::layout::GuestLayout;
+        use crate::service::server::GuestServer;
+        use boxlite_shared::ExecRequest;
+        use std::collections::HashMap;
+
+        let server = GuestServer::new(GuestLayout::new());
+        let _test_guard = crate::reaper::reap_test_guard().await;
+        // Only the guest's main installs the reaper that a spawn registers with.
+        let _ = crate::reaper::REAPER.set(crate::reaper::Reaper::install());
+        let pid_file =
+            std::env::temp_dir().join(format!("unpublished-{}.pid", uuid::Uuid::new_v4()));
+        let request = ExecRequest {
+            execution_id: None,
+            program: "sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                format!("echo $$ > {} && exec sleep 30", pid_file.display()),
+            ],
+            env: HashMap::from([("BOXLITE_EXECUTOR".to_string(), "guest".to_string())]),
+            workdir: String::new(),
+            timeout_ms: 0,
+            tty: None,
+            user: None,
+        };
+        let reservation = server
+            .registry
+            .reserve(
+                "unpublished-exec".to_owned(),
+                spawn_metadata(&request, "unpublished-exec", 0, "pending"),
+            )
+            .await
+            .expect("reservation must succeed");
+        let registry = server.registry.clone();
+        // Held across the start, so the start can only be waiting to publish.
+        let held = registry.inner.lock().await;
+        let start = tokio::spawn(async move {
+            spawn_execution(
+                &server,
+                "unpublished-exec".to_owned(),
+                request,
+                None,
+                Some(&reservation),
+                0,
+            )
+            .await
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let pid = loop {
+            if let Ok(pid) = std::fs::read_to_string(&pid_file) {
+                break pid
+                    .trim()
+                    .parse::<i32>()
+                    .expect("the process reports its pid");
+            }
+            assert!(Instant::now() < deadline, "the process did not start");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert!(!start.is_finished());
+
+        start.abort();
+        drop(held);
+
+        let record = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(lookup) = registry.lookup("unpublished-exec").await {
+                    break lookup;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("a cancelled start must leave a terminal record");
+        let _ = std::fs::remove_file(&pid_file);
+        assert!(
+            !std::path::Path::new(&format!("/proc/{pid}/stat")).exists(),
+            "the record was written before the process was reaped"
+        );
+        let ExecutionLookup::Tombstone(snapshot) = record else {
+            panic!("a cancelled start must leave a terminal record");
+        };
+        assert_eq!(snapshot.exit.exit_code, FAILED_START_EXIT_CODE);
+        assert_eq!(snapshot.exit.error_message, CANCELLED_START_DETAIL);
+    }
+
+    /// The wait for a spawned process's exit is bounded: when no exit ever
+    /// arrives, the cancelled start is still recorded.
+    #[tokio::test]
+    async fn an_unobserved_exit_still_records_a_cancelled_start() {
+        let _test_guard = crate::reaper::reap_test_guard().await;
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn sleep");
+        let process = super::super::process_instance::ProcessInstance::capture(Pid::from_raw(
+            child.id() as i32,
+        ))
+        .expect("read child identity");
+        let (exit, _never_reported) = ExitSlot::pending_for_test();
+        let registry = ExecutionRegistry::new();
+        let reservation = registry
+            .reserve("cancelled-exec".into(), reserved_metadata("cancelled-exec"))
+            .await
+            .expect("reservation must succeed");
+
+        let settled = tokio::time::timeout(
+            crate::reaper::KILLED_EXIT_WAIT + Duration::from_secs(5),
+            registry.abandon_reserved_id(
+                "cancelled-exec",
+                reservation.ticket,
+                &reservation.metadata,
+                Some(Spawned { process, exit }),
+            ),
+        )
+        .await
+        .expect("the wait for an unobserved exit must be bounded");
+        assert!(settled);
+        let Some(ExecutionLookup::Tombstone(snapshot)) = registry.lookup("cancelled-exec").await
+        else {
+            panic!("a cancelled start must leave a terminal record");
+        };
+        assert_eq!(snapshot.exit.error_message, CANCELLED_START_DETAIL);
+        // Reap the killed child here; this test installs no reaper.
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    /// Wait accepts a listed pending entry and answers once it settles.
+    #[tokio::test]
+    async fn settled_lookup_waits_for_the_reservation_to_settle() {
+        let registry = ExecutionRegistry::new();
+        let reservation = registry
+            .reserve("reserved-exec".into(), reserved_metadata("reserved-exec"))
+            .await
+            .expect("reservation must succeed");
+        let waiter = {
+            let registry = registry.clone();
+            tokio::spawn(async move { registry.lookup_settled("reserved-exec").await })
+        };
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished());
+
+        assert!(
+            registry
+                .publish(&reservation, settled_state(11_004, false))
+                .await
+        );
+        assert!(matches!(
+            waiter.await.unwrap(),
+            Some(ExecutionLookup::Live(_))
+        ));
+
+        let reservation = registry
+            .reserve("failed-exec".into(), reserved_metadata("failed-exec"))
+            .await
+            .expect("reservation must succeed");
+        let waiter = {
+            let registry = registry.clone();
+            tokio::spawn(async move { registry.lookup_settled("failed-exec").await })
+        };
+        assert!(
+            registry
+                .fail_reservation(&reservation, "spawn failed".to_owned())
+                .await
+        );
+        let Some(ExecutionLookup::Tombstone(snapshot)) = waiter.await.unwrap() else {
+            panic!("a failed start must resolve for wait");
+        };
+        assert_eq!(snapshot.exit.exit_code, FAILED_START_EXIT_CODE);
     }
 
     /// A reader attached to a retained session holds its output lease. Evicting
@@ -1544,3 +1963,7 @@ mod release_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "tests/inventory.rs"]
+mod inventory_tests;

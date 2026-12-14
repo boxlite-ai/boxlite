@@ -464,7 +464,7 @@ function validateNetworkReplacement(
 }
 
 /**
- * Box-scoped live executions for a SimpleBox.
+ * Box-scoped execution inventory and recovery for a SimpleBox.
  *
  * The wrapper resolves the box only when an operation runs, so holding it never
  * creates or starts anything. An uncreated box lists nothing and cannot recover
@@ -474,7 +474,7 @@ export class Executions {
   /** @internal */
   constructor(private readonly existingBox: () => Promise<BoxLike | null>) {}
 
-  /** List live executions without creating or starting a box. */
+  /** List running and retained completed executions without creating or starting a box. */
   async list(): Promise<ExecutionInfo[]> {
     const box = await this.existingBox();
     return box ? box.executions().list() : [];
@@ -487,7 +487,7 @@ export class Executions {
     return box.executions().get(executionId);
   }
 
-  /** Attach to a discovered live session; never creates or starts a box. */
+  /** Attach available output to a discovered session; never creates or starts a box. */
   async attach(executionId: string, stdin = true): Promise<JsExecution> {
     const box = await this.existingBox();
     if (!box) throw new Error("Box has not been created");
@@ -735,7 +735,7 @@ export class SimpleBox {
   }
 
   /**
-   * Get the live execution namespace without creating or starting the box.
+   * Get the execution namespace without creating or starting the box.
    *
    * Usage: `await box.executions().list()`, `await box.executions().get(id)`.
    */
