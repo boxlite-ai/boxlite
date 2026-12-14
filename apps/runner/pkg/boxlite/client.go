@@ -727,9 +727,7 @@ func (c *Client) Create(ctx context.Context, boxDto dto.CreateBoxDTO) (string, s
 		return "", "", fmt.Errorf("failed to create box: %w", err)
 	}
 
-	c.mu.Lock()
-	c.boxes[boxDto.Id] = bx
-	c.mu.Unlock()
+	c.cacheBox(boxDto.Id, bx)
 
 	c.logger.Info(
 		"created box",
@@ -1141,11 +1139,19 @@ func (c *Client) getOrFetchBox(ctx context.Context, boxId string) (*boxlite.Box,
 		return nil, fmt.Errorf("box %s not found: %w", boxId, err)
 	}
 
-	c.mu.Lock()
-	c.boxes[boxId] = bx
-	c.mu.Unlock()
-
+	c.cacheBox(boxId, bx)
 	return bx, nil
+}
+
+// Upload leases follow the handle, even when a replay adopts the same VM.
+// Drain commits and revoke the old lease before publishing its replacement.
+func (c *Client) cacheBox(boxID string, bx *boxlite.Box) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.boxes[boxID] != bx {
+		c.revokeFileUploadLocked(boxID)
+		c.boxes[boxID] = bx
+	}
 }
 
 // forgetBox drops everything this client still holds for a box that is being
