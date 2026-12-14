@@ -5,6 +5,7 @@ package boxlite
 import (
 	"context"
 	"errors"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -32,6 +33,12 @@ func TestOpenCodeEnv(t *testing.T) {
 		if env["HOME"] != "/home/boxlite" || !strings.HasPrefix(env["PATH"], openCodeTarget+":") {
 			t.Fatalf("missing service environment for %s", image)
 		}
+		for _, user := range []string{"root", "0"} {
+			box.RunAsUser = user
+			if got := openCodeEnv(box)["HOME"]; got != "/root" {
+				t.Fatalf("HOME for %s on %s = %q", user, image, got)
+			}
+		}
 		box.RunAsUser = "other"
 		if _, ok := openCodeEnv(box)["HOME"]; ok {
 			t.Fatal("overrode a custom user's home")
@@ -46,6 +53,57 @@ func TestOpenCodeEnv(t *testing.T) {
 	if env["PATH"] != openCodeTarget+":/tools:/bin" || env["HOME"] != "/mine" || env["XDG_STATE_HOME"] != "/state" || box.Env["PATH"] != "/tools:/bin" {
 		t.Fatal("lost explicit settings or mutated the request")
 	}
+}
+
+func TestOpenCodeUnprovisionedRunner(t *testing.T) {
+	if _, err := os.Lstat(openCodeTarget); !os.IsNotExist(err) {
+		t.Skip("requires a Runner without managed OpenCode")
+	}
+	// The unmanaged path must return before trying to execute in a Box.
+	if err := PrepareOpenCode(t.Context(), &boxlite.Box{}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestOpenCodeCanceledBeforeSetup(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	box := serviceBox{id: t.Name(), exec: func(context.Context, string, ...string) (*boxlite.ExecResult, error) {
+		t.Fatal("canceled request executed a guest command")
+		return nil, nil
+	}}
+	if err := prepareOpenCode(ctx, box); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected cancellation, got %v", err)
+	}
+}
+
+func TestOpenCodeStartTimeoutRechecksService(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var scripts []string
+		box := serviceBox{id: t.Name(), exec: func(ctx context.Context, cmd string, args ...string) (*boxlite.ExecResult, error) {
+			scripts = append(scripts, args[0])
+			switch len(scripts) {
+			case 1:
+				return &boxlite.ExecResult{Stdout: "stopped"}, nil
+			case 2:
+				<-ctx.Done()
+				return nil, ctx.Err()
+			default:
+				// The service started even though the launcher reply timed out.
+				return &boxlite.ExecResult{Stdout: "live"}, nil
+			}
+		}}
+		if err := prepareOpenCode(t.Context(), box); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected start timeout, got %v", err)
+		}
+		if err := prepareOpenCode(t.Context(), box); err != nil {
+			t.Fatal(err)
+		}
+		setup := openCodeTarget + "/setup.sh"
+		if !slices.Equal(scripts, []string{setup, openCodeTarget + "/start.sh", setup}) {
+			t.Fatalf("unexpected scripts after retry: %v", scripts)
+		}
+	})
 }
 
 func TestOpenCodeService(t *testing.T) {
