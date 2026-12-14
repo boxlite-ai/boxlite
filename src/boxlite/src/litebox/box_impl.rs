@@ -937,16 +937,19 @@ impl BoxImpl {
         }
 
         let commit = self.finish_stop(StopReason::Requested)?;
-        if let Some(run) = run {
+        let watcher_exit = run.and_then(|run| {
             if !stopped_by_handler {
                 // A shim that exited before attach can still be our waitable child.
                 self.runtime.watchers.reap_committed_exit(self.id(), run);
             }
-            self.runtime.watchers.cancel(self.id(), run);
-        }
+            self.runtime.watchers.begin_cancel(self.id(), run)
+        });
         if matches!(commit, StopCommit::Remove) {
             self.runtime.remove_box_locked(self.id(), false)?;
             self.auto_removed.store(true, Ordering::Release);
+        }
+        if let Some(exit) = watcher_exit {
+            exit.wait().await;
         }
         tracing::info!(box_id = %self.id(), elapsed_ms = t0.elapsed().as_millis() as u64, "Box stopped");
         Ok(())

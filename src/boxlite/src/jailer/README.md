@@ -145,7 +145,10 @@ child stack and raw syscalls (`src/boxlite/src/vmm/controller/linux_spawn.rs`),
 avoiding `fork()` page-table duplication, `mmap_lock` contention, and TLB
 shootdowns under concurrent box startup. The spawn path introduces no symbols
 newer than `GLIBC_2.28` (matching the `manylinux_2_28` distribution floor, with
-zero `posix_spawn`, `close_range`, or `clone3` libc symbol dependencies).
+zero `posix_spawn`, `close_range`, or `clone3` libc symbol dependencies). Inside
+`linux_spawn::child_entry`, the child calls `close_extra_fds()` before
+`write_pid_file()` so inherited parent file descriptors are released before
+opening the PID file under high concurrency or tight `RLIMIT_NOFILE` limits.
 
 Kernel and cgroup behavior by case:
 

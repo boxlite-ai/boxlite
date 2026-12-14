@@ -21,7 +21,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use boxlite_shared::errors::BoxliteResult;
+use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 use serde::{Deserialize, Serialize};
 
 use crate::db::base_disk::BaseDiskStore;
@@ -200,57 +200,107 @@ impl BaseDiskManager {
     /// leaf is collected on this pass and its parent on the next, so the sweep
     /// still converges.
     ///
-    /// `read_backing_chain` returns partial results on a read error and caps at
-    /// `MAX_BACKING_CHAIN_DEPTH`, so this can under-report. It is one of two
-    /// independent guards in [`Self::gc_orphans`], never the sole authority.
-    pub(crate) fn referenced_backing_paths(&self, boxes_dir: &Path) -> HashSet<PathBuf> {
+    /// Returns `Err` if a directory or backing chain cannot be inspected, so GC
+    /// aborts rather than under-reporting references and deleting a live base.
+    /// Chains deeper than `MAX_BACKING_CHAIN_DEPTH` are capped at that depth;
+    /// this remains one of two independent guards in [`Self::gc_orphans`].
+    pub(crate) fn referenced_backing_paths(
+        &self,
+        boxes_dir: &Path,
+    ) -> BoxliteResult<HashSet<PathBuf>> {
         let mut referenced = HashSet::new();
 
         match fs::read_dir(boxes_dir) {
             Ok(entries) => {
-                for entry in entries.flatten() {
+                for entry in entries {
+                    let entry = entry.map_err(|e| {
+                        BoxliteError::Storage(format!(
+                            "GC: failed to read entry in boxes dir {}: {}",
+                            boxes_dir.display(),
+                            e
+                        ))
+                    })?;
+                    let is_dir = entry
+                        .file_type()
+                        .map_err(|e| {
+                            BoxliteError::Storage(format!(
+                                "GC: failed to inspect {}: {}",
+                                entry.path().display(),
+                                e
+                            ))
+                        })?
+                        .is_dir();
+                    if !is_dir {
+                        continue;
+                    }
                     let disks_dir = entry.path().join("disks");
                     for overlay in [
                         disk_filenames::CONTAINER_DISK,
                         disk_filenames::GUEST_ROOTFS_DISK,
                     ] {
                         let overlay_path = disks_dir.join(overlay);
-                        if overlay_path.exists() {
-                            referenced.extend(super::read_backing_chain(&overlay_path));
+                        let exists = overlay_path.try_exists().map_err(|e| {
+                            BoxliteError::Storage(format!(
+                                "GC: failed to inspect overlay {}: {}",
+                                overlay_path.display(),
+                                e
+                            ))
+                        })?;
+                        if exists {
+                            referenced.extend(super::read_backing_chain(&overlay_path)?);
                         }
                     }
                 }
             }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
-                if boxes_dir.exists() {
-                    tracing::warn!(
-                        "GC: failed to read boxes dir {}: {}",
-                        boxes_dir.display(),
-                        e
-                    );
-                }
+                return Err(BoxliteError::Storage(format!(
+                    "GC: failed to read boxes dir {}: {}",
+                    boxes_dir.display(),
+                    e
+                )));
             }
         }
 
         // Ancestry between bases themselves.
         match fs::read_dir(&self.bases_dir) {
             Ok(entries) => {
-                for entry in entries.flatten() {
-                    referenced.extend(super::read_backing_chain(&entry.path()));
+                for entry in entries {
+                    let entry = entry.map_err(|e| {
+                        BoxliteError::Storage(format!(
+                            "GC: failed to read entry in bases dir {}: {}",
+                            self.bases_dir.display(),
+                            e
+                        ))
+                    })?;
+                    let path = entry.path();
+                    let is_dir = entry
+                        .file_type()
+                        .map_err(|e| {
+                            BoxliteError::Storage(format!(
+                                "GC: failed to inspect {}: {}",
+                                path.display(),
+                                e
+                            ))
+                        })?
+                        .is_dir();
+                    if is_dir {
+                        continue;
+                    }
+                    referenced.extend(super::read_backing_chain(&path)?);
                 }
             }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
-                if self.bases_dir.exists() {
-                    tracing::warn!(
-                        "GC: failed to read bases dir {}: {}",
-                        self.bases_dir.display(),
-                        e
-                    );
-                }
+                return Err(BoxliteError::Storage(format!(
+                    "GC: failed to read bases dir {}: {}",
+                    self.bases_dir.display(),
+                    e
+                )));
             }
         }
 
-        referenced
+        Ok(referenced)
     }
 
     /// Delete base files that nothing claims.
@@ -266,9 +316,9 @@ impl BaseDiskManager {
     /// - nothing backs onto it — see [`Self::referenced_backing_paths`], which
     ///   covers box overlays and base-to-base ancestry alike.
     ///
-    /// The two guards are independent on purpose: each can miss (a lost row, an
-    /// unreadable qcow2 header, a chain deeper than the walk), so a file has to
-    /// look unclaimed to *both* before it is removed.
+    /// The two guards are independent on purpose: each can miss (a lost row, a
+    /// chain deeper than the walk), so a file has to look unclaimed to *both*
+    /// before it is removed. Unreadable overlays abort the sweep fail-closed.
     ///
     /// Files younger than [`Self::ORPHAN_GRACE`] are skipped: `install` renames a
     /// file into place before inserting its row, so a fresh entry looks unclaimed
@@ -288,7 +338,7 @@ impl BaseDiskManager {
                 return Ok(0);
             }
         };
-        let referenced = self.referenced_backing_paths(boxes_dir);
+        let referenced = self.referenced_backing_paths(boxes_dir)?;
         let now = SystemTime::now();
 
         let mut removed = 0;
@@ -469,7 +519,17 @@ impl BaseDiskManager {
     ///
     /// Returns the backing file path directly (flat file, not a directory).
     pub(crate) fn find_parent_base(&self, qcow2_path: &Path) -> Option<PathBuf> {
-        let chain = super::read_backing_chain(qcow2_path);
+        let chain = match super::read_backing_chain(qcow2_path) {
+            Ok(chain) => chain,
+            Err(e) => {
+                tracing::warn!(
+                    path = %qcow2_path.display(),
+                    error = %e,
+                    "Failed to read backing chain while finding parent base"
+                );
+                return None;
+            }
+        };
         let bases_dir_str = self.bases_dir.to_string_lossy();
 
         for backing in chain {
@@ -1093,5 +1153,88 @@ mod tests {
 
         assert_eq!(removed, 0);
         assert!(stray.exists());
+    }
+
+    #[test]
+    fn referenced_backing_paths_skips_non_directory_entries_in_boxes_dir() {
+        let (dir, mgr) = setup();
+        let boxes_dir = dir.path().join("boxes");
+
+        std::fs::write(boxes_dir.join(".DS_Store"), b"finder metadata").unwrap();
+
+        let backed = mgr.bases_dir.join("livebase.ext4");
+        std::fs::write(&backed, b"live base").unwrap();
+        let box_disks = boxes_dir.join("box-1").join("disks");
+        std::fs::create_dir_all(&box_disks).unwrap();
+        write_qcow2_with_backing(
+            &box_disks.join(disk_filenames::CONTAINER_DISK),
+            Some(&backed.to_string_lossy()),
+        );
+
+        let referenced = mgr
+            .referenced_backing_paths(&boxes_dir)
+            .expect("regular files in boxes_dir must be skipped instead of failing with ENOTDIR");
+        assert!(referenced.contains(&backed));
+    }
+
+    #[test]
+    fn gc_orphans_aborts_when_overlay_header_is_truncated() {
+        let (dir, mgr) = setup();
+        let boxes_dir = dir.path().join("boxes");
+
+        let backed = mgr.bases_dir.join("livebase.ext4");
+        std::fs::write(&backed, b"in use by truncated overlay").unwrap();
+        age(&backed);
+
+        let box_disks = boxes_dir.join("box-1").join("disks");
+        std::fs::create_dir_all(&box_disks).unwrap();
+        let overlay = box_disks.join(disk_filenames::CONTAINER_DISK);
+        std::fs::write(&overlay, b"QFI\xfb").unwrap();
+
+        let result = mgr.gc_orphans(&boxes_dir);
+
+        assert!(
+            result.is_err(),
+            "truncated overlay header must abort GC rather than risk deleting a live base"
+        );
+        assert!(
+            backed.exists(),
+            "live base disk must survive when overlay header cannot be parsed"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gc_orphans_aborts_when_overlay_is_unreadable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+
+        let (dir, mgr) = setup();
+        let boxes_dir = dir.path().join("boxes");
+
+        let backed = mgr.bases_dir.join("livebase.ext4");
+        std::fs::write(&backed, b"in use by unreadable overlay").unwrap();
+        age(&backed);
+
+        let box_disks = boxes_dir.join("box-1").join("disks");
+        std::fs::create_dir_all(&box_disks).unwrap();
+        let overlay = box_disks.join(disk_filenames::CONTAINER_DISK);
+        write_qcow2_with_backing(&overlay, Some(&backed.to_string_lossy()));
+
+        std::fs::set_permissions(&overlay, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let result = mgr.gc_orphans(&boxes_dir);
+        std::fs::set_permissions(&overlay, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        assert!(
+            result.is_err(),
+            "unreadable overlay must abort GC rather than risk deleting a live base"
+        );
+        assert!(
+            backed.exists(),
+            "live base disk must survive when overlay cannot be read"
+        );
     }
 }

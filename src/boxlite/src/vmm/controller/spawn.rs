@@ -419,7 +419,7 @@ impl<'a> ShimSpawner<'a> {
             return Ok(spawned);
         }
 
-        self.spawn_command_child(jail.command(self.binary_path, no_args), stderr_file)
+        self.spawn_command_child(jail.try_command(self.binary_path, no_args)?, stderr_file)
     }
 
     fn finish_spawn(
@@ -508,7 +508,7 @@ impl<'a> ShimSpawner<'a> {
         args: &[String],
         stderr_file: &std::fs::File,
     ) -> BoxliteResult<Option<(ChildGuard, Option<ChildStdinHandle>)>> {
-        let Some(mut plan) = jail.build_linux_spawn_plan(self.binary_path, args) else {
+        let Some(mut plan) = jail.build_linux_spawn_plan(self.binary_path, args)? else {
             return Ok(None);
         };
         self.configure_env(&mut plan.cmd);
