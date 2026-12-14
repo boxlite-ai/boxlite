@@ -285,7 +285,7 @@ cpus=2    # 2 guest vCPUs, 2 CPUs of aggregate time on Linux
 ```
 
 The runtime checks cgroup membership and `cpu.max` on Linux. Missing CPU delegation or a failed quota check is logged and allows startup.
-Fractional allocations require the Linux jailer.
+With the jailer disabled, both integer and fractional allocations can start on Linux without a host CPU quota.
 
 Local macOS accepts integers. A macOS REST client can request fractional values from a Linux server.
 

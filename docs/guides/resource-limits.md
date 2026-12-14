@@ -124,7 +124,8 @@ Parallel work can exhaust the budget early and wait for the next period. Boot an
 
 | Condition | Behavior |
 | --- | --- |
-| Fractional CPUs | Require a Linux execution host with the jailer enabled |
+| Fractional CPUs | Require a Linux execution host. The guest sees `ceil(cpus)` vCPUs. |
+| Jailer disabled | All allocations can start without a host CPU quota. The runtime records `degraded` with `reason="jailer_disabled"`. |
 | Host enforcement | Requires a writable cgroup v2 CPU controller and successful membership. Rootless users need CPU delegation. |
 | Quota unavailable or mismatched | Startup continues. The runtime records `degraded` with the reason. |
 | Verification | `verified` means the launch PID belongs to the Box cgroup and its `cpu.max` matches. A read failure produces `unverified` and allows startup. |

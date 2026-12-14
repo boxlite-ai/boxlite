@@ -46,6 +46,23 @@ async fn assert_quota(bx: &boxlite::LiteBox, cpus: f64, quota_us: u64) {
 }
 
 #[tokio::test]
+#[ignore = "requires KVM"]
+async fn fractional_cpus_without_jailer_survive_restart() {
+    let mut options = common::alpine_opts();
+    options.cpus = Some(0.5);
+    options.advanced.security.jailer_enabled = false;
+    let t = BoxTestBase::with_options(options).await;
+    t.bx.start().await.unwrap();
+    assert_eq!(t.exec_stdout("nproc", &[]).await.trim(), "1");
+    t.bx.stop().await.unwrap();
+
+    let restarted = t.runtime.get(t.bx.id().as_str()).await.unwrap().unwrap();
+    restarted.start().await.unwrap();
+    assert_eq!(restarted.info().await.unwrap().cpus, 0.5);
+    restarted.stop().await.unwrap();
+}
+
+#[tokio::test]
 #[ignore = "requires KVM and a writable delegated cgroup v2 CPU controller"]
 async fn fractional_cpus_enforces_shared_budget_and_survives_restart_snapshot_clone_import() {
     let t = BoxTestBase::with_options(BoxOptions {

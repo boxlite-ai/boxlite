@@ -274,9 +274,6 @@ impl<'a> ShimSpawner<'a> {
         let cpus = CpuCount::new(self.options.cpus.unwrap_or(f64::from(DEFAULT_CPUS)))?;
         let security = &self.options.advanced.security;
         if !security.jailer_enabled {
-            if cpus.is_fractional() {
-                return Err(BoxliteError::Engine("CPU limit requires the jailer".into()));
-            }
             tracing::info!(
                 box_id = self.box_id,
                 cpus = cpus.cores(),
@@ -761,22 +758,35 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn fractional_cpus_quota_write_failure_does_not_block_start() {
+    fn fractional_cpus_disabled_jailer_skips_host_quota() {
         let layout = test_layout();
         let mut options = BoxOptions::default();
         options.advanced.security.jailer_enabled = false;
-        let unlimited = ShimSpawner::new(Path::new("/unused"), &layout, "test-box", &options);
-        assert!(unlimited.apply_cpu_quota().is_ok());
-        options.cpus = Some(2.0);
-        let integer = ShimSpawner::new(Path::new("/unused"), &layout, "test-box", &options);
-        assert!(integer.apply_cpu_quota().is_ok());
-        options.cpus = Some(0.125);
-        let limited = ShimSpawner::new(Path::new("/unused"), &layout, "test-box", &options);
-        assert!(
-            limited.apply_cpu_quota().is_err(),
-            "disabled jailer still rejects a fractional allocation"
-        );
-        options.advanced.security.jailer_enabled = true;
+        for cpus in [None, Some(2.0), Some(0.125), Some(1.5)] {
+            options.cpus = cpus;
+            let spawner = ShimSpawner::new(Path::new("/unused"), &layout, "test-box", &options);
+            let log = tempfile::NamedTempFile::new().unwrap();
+            let subscriber = tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(log.reopen().unwrap())
+                .finish();
+            let quota = tracing::subscriber::with_default(subscriber, || spawner.apply_cpu_quota());
+            assert_eq!(quota.unwrap(), None);
+            let event = std::fs::read_to_string(log.path()).unwrap();
+            assert!(event.contains("Box CPU quota"), "{event}");
+            assert!(event.contains(r#"result="degraded""#), "{event}");
+            assert!(event.contains(r#"reason="jailer_disabled""#), "{event}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fractional_cpus_quota_write_failure_does_not_block_start() {
+        let layout = test_layout();
+        let options = BoxOptions {
+            cpus: Some(0.125),
+            ..Default::default()
+        };
         let limited = ShimSpawner::new(
             Path::new("/unused"),
             &layout,

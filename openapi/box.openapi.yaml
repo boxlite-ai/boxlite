@@ -3738,13 +3738,11 @@ components:
           multipleOf: 0.001
           description: |
             Creation-only CPU allocation; omitted values retain the server default.
-            Integers (including 2.0) configure vCPU topology without an additional bandwidth quota.
-            Fractional values use ceil(cpus) guest vCPUs and require a Linux execution host,
-            the jailer, and a writable cgroup v2 CPU quota with a 100 ms period.
-            These host requirements apply to the server; a macOS REST client can request
-            fractional CPUs from a supporting Linux server.
-            Quota-write errors prevent startup; cgroup joining remains best-effort,
-            so membership failure can leave a running Box without enforcement.
+            The guest sees ceil(cpus) vCPUs. Fractional values require a Linux execution
+            host. A macOS REST client can request them from a Linux server.
+            The Linux jailer attempts a cgroup v2 host CPU quota with a 100 ms period
+            for all allocations. A disabled jailer or unavailable CPU controller allows
+            startup without that quota. Quota verification failures also allow startup.
             Clients POST directly without a CPU capability probe and verify that successful
             fractional responses report exactly the requested cpus; they never retry by rounding
             or dropping it. Integer request JSON remains integral for older servers.
