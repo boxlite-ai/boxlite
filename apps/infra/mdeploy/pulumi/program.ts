@@ -270,7 +270,7 @@ export const gcpProgram =
      * stage staged for one commit, which is `gs://` here and `s3://` there.
      */
     const runnerBinary = manualBinary ?? resolveRunnerBinary({
-      installed: installedRunner,
+      installed: components === 'api' ? installedRunner : undefined,
       environment,
       configRoot: config.root,
       staging: { cloud: 'gcp', bucket: artifactsBucket },
@@ -279,8 +279,8 @@ export const gcpProgram =
     const { legacyFleetZoneFromState, runnerZonesFromState } = await import('../stack/providers/gcp/runner-zones.ts')
     const resources = await readResources()
     if (phase === 'boot' && !preview) {
-      const { installedRunnerSelector } = await import('../src/components.ts')
-      const published = installedRunnerSelector({ app, stage, resources, environment })
+      const published = installedRunner
+      if (!published) throw new Error('Missing checkpoint Runner identity before publishing boot metadata')
       const identity = published.kind === 'build' ? `${published.version}+${published.ref}` : published.version
       if (identity !== runnerBinary.identity) throw new Error('Runner policy and boot artifact differ; retry the deployment')
     }
@@ -293,7 +293,7 @@ export const gcpProgram =
     })
     const outputs = deployStack({
       providers: gcpStackProviders({
-        // A Runner-only update targets OS policies and their grant. Those resources consume the Runner archive.
+        // Runner-only updates publish policies and boot metadata independently of API image selection.
         apiOnly: components === 'api',
         releaseImageManifest: components === 'runner' ? undefined : environment.BOXLITE_RELEASE_DIGESTS,
         stage,

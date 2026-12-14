@@ -84,7 +84,7 @@ ${writeInstalledRunnerVersion}`
 
 export const recordRunnerDigest = `installed_identity=\${RUNNER_TAG#v}
 ${recordInstalledRunnerVersion}
-printf '%s\\n' "$RUNNER_MANIFEST $RUNNER_ARCHIVE" > ${runnerDigestFile}.new
+printf '%s %s %s\\n' "$RUNNER_MANIFEST" "$RUNNER_ARCHIVE" "\${binary_sha%% *}" > ${runnerDigestFile}.new
 mv -f ${runnerDigestFile}.new ${runnerDigestFile}`
 
 // Release precedence for the requested stable target; commit builds have no release ordering.

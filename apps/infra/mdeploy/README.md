@@ -218,7 +218,7 @@ AWS/SST supports only `api+runner`; individual API/Runner selection fails before
 GCP scoped updates require an existing workload and do not bootstrap a new stack.
 
 The first Cloud Apps deployment requires `api+runner` to create its worker and source-storage grants.
-Runner selection refuses changed host counts, labels or policy membership; reconcile those through a full deployment.
+Runner-only preview and apply check the full set of active canary and zonal assignments before writing stack configuration. Missing or extra assignments, changed host counts, labels or policy membership require a full deployment. The locked update repeats the check against a fresh checkpoint.
 
 Component routing handles each selection explicitly and checks exhaustiveness at compile time.
 Adding a scoped component requires its own target mapping; unknown runtime selections are rejected.

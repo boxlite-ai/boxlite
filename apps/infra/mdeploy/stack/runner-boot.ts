@@ -140,10 +140,17 @@ boot_install_allowed() {
 if boot_install_allowed; then` : ''}
 ${binary.release ? registrySetup(binary.release) : ''}
 ${fetchVerifiedRunner(binary, 'boot', region)}
-rm -f ${runnerDigestFile}
-tar -xzf /tmp/boxlite-runner.tar.gz -C /usr/local/bin/
-rm -f /tmp/boxlite-runner.tar.gz /tmp/boxlite-runner.sha256
-chmod +x /usr/local/bin/boxlite-runner
+(
+  set -e
+  staging=$(mktemp -d /usr/local/bin/.boxlite-runner.XXXXXXXX)
+  trap 'rm -rf "$staging"; rm -f /tmp/boxlite-runner.tar.gz /tmp/boxlite-runner.sha256' EXIT
+  tar -xzf /tmp/boxlite-runner.tar.gz -C "$staging"
+  candidate="$staging/boxlite-runner"
+  [[ -f "$candidate" && ! -L "$candidate" && -s "$candidate" ]] || { echo 'Invalid Runner archive' >&2; exit 1; }
+  chmod 0755 "$candidate"
+  rm -f ${runnerDigestFile}
+  mv -f "$candidate" /usr/local/bin/boxlite-runner
+)
 ${binary.release ? recordRunnerDigest : `installed_identity='${binary.identity}'\n${recordInstalledRunnerVersion}`}
 ${binary.transport === 'https' ? 'fi' : ''}`
 }

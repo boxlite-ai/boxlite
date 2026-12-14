@@ -553,9 +553,8 @@ test('a disk not provably blank, a missing disk and a populated home are refused
 
 test('a host booted before the stage ran a registry proxy is given its host once', () => {
   /*
-   * Its boot script is never run again, so without this the host holds no key
-   * for the proxy and every private image it is handed is refused. Everything
-   * else in its file is already current, which is the case this converges.
+   * A running host needs the proxy key before its next boot. All other
+   * settings in its environment file are already current.
    */
   const work = mkdtempSync(join(tmpdir(), 'runner-unit-env-proxy-'))
   const current =

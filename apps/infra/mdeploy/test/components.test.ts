@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import test, { type TestContext } from 'node:test'
 import { execFileSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -18,7 +18,7 @@ import { gcpRunnerProvider } from '../stack/providers/gcp/runners.ts'
 import { resolveRunnerBinary } from '../stack/runner-binary.ts'
 import { awsImages, gcpImages } from '../stack/image.ts'
 import { waitForPolicyCompliance } from '../src/upgrade-runners.ts'
-import { gcpTarget, pulumiDeploy } from '../src/pulumi.ts'
+import { gcpTarget, pulumiDeploy, type PulumiDeployInput } from '../src/pulumi.ts'
 import { gcpProgram, type ProgramInput } from '../pulumi/program.ts'
 import type { StackOutputs } from '../stack/index.ts'
 import type { RunnerBinary as StackRunnerBinary } from '../stack/runners.ts'
@@ -239,6 +239,30 @@ test('Runner-only updates refuse fleet expansion, contraction and renamed member
     /full --components api\+runner/,
   )
 })
+
+for (const intent of ['diff', 'deploy'] as const) {
+  test('Runner-only ' + intent + ' rejects an extra policy zone before writing stack configuration', async () => {
+    const zone = scope.region! + '-b'
+    const zones = new Map([['Runner', scope.region! + '-a'], ['Runner-runner-2', zone]])
+    const orphan = runnerState(2, false, { runnerZones: zones }).find(r => r.name === 'RunnerBinaryFleet-' + zone)!
+    const current = runnerState(1, false, { runnerZones: zones })
+    const resources = [...current, orphan]
+    const calls: string[] = []
+    const record = async () => { calls.push('operation') }
+    await assert.rejects(pulumiDeploy({
+      components: 'runner', intent, config, scope, identity, state: { bucket: 'test-state' },
+      stageEnvironment: { RUNNERS: '1', PULUMI_CONFIG_PASSPHRASE: 'fixture' }, log: () => {},
+      createStackWith: async () => ({
+        exportStack: async () => ({ deployment: { resources } }), info: async () => undefined,
+        setAllConfig: record, up: record, preview: record, refresh: record, destroy: record,
+      }),
+    }), /full --components api\+runner/)
+    assert.deepEqual(calls, [])
+    const targets = componentTargets({ components: 'runner', app, stage, environment: { RUNNERS: '1' },
+      resources: [...current, { ...orphan, delete: true }] })
+    assert.equal(targets.length, 2)
+  })
+}
 
 test('missing, deleted and foreign-stack workloads never become empty or full target sets', () => {
   for (const resources of [
@@ -1014,173 +1038,225 @@ test('combined rollout keeps existing boot inputs through a failed canary and gi
 })
 
 
-for (const outcome of ['recovered canary', 'rebooted canary', 'reused revision', 'success', 'release with pending configuration', 'pinned release', 'unknown boot script', 'modified installer', 'intervening writer', 'stale preflight', 'canary failure'] as const) {
-  test(`manual GCP rollback through the existing stack: ${outcome}`, async t => {
-    const originalConfig = process.env.MSTAGE_CONFIG
-    process.env.MSTAGE_CONFIG = environment.MSTAGE_CONFIG
-    t.after(() => {
-      if (originalConfig === undefined) delete process.env.MSTAGE_CONFIG
-      else process.env.MSTAGE_CONFIG = originalConfig
-    })
-    const stageEnvironment: Record<string, string> = {
-      RUNNERS: '2', VERSION: '1.2.3', BOXLITE_IMAGE_TAG: 'b'.repeat(40), DEFAULT_RUNNER_NAME: 'default', STACK_DOMAIN: 'dev.example.test',
-      PROXY_DOMAIN: 'proxy.dev.example.test', PULUMI_CONFIG_PASSPHRASE: 'fixture',
+type Checkpoint = ReturnType<typeof runnerState>
+
+function manualStage(t: TestContext) {
+  const originalConfig = process.env.MSTAGE_CONFIG
+  process.env.MSTAGE_CONFIG = environment.MSTAGE_CONFIG
+  t.after(() => {
+    if (originalConfig === undefined) delete process.env.MSTAGE_CONFIG
+    else process.env.MSTAGE_CONFIG = originalConfig
+  })
+  const stageEnvironment: Record<string, string> = {
+    RUNNERS: '2', VERSION: '1.2.3', BOXLITE_IMAGE_TAG: 'b'.repeat(40), DEFAULT_RUNNER_NAME: 'default', STACK_DOMAIN: 'dev.example.test',
+    PROXY_DOMAIN: 'proxy.dev.example.test', PULUMI_CONFIG_PASSPHRASE: 'fixture',
+  }
+  for (const [group, keys] of Object.entries(config.envSelectGroup)) {
+    for (const key of keys.filter(k => !config.envOptional[group]?.includes(k))) {
+      stageEnvironment[key] ??= config.envSelectGroup.secret?.includes(key)
+        ? JSON.stringify({ address: `projects/${scope.project}/secrets/${key}/versions/1` }) : 'fixture'
     }
-    for (const [group, keys] of Object.entries(config.envSelectGroup)) {
-      for (const key of keys.filter(k => !config.envOptional[group]?.includes(k))) {
-        stageEnvironment[key] ??= config.envSelectGroup.secret?.includes(key)
-          ? JSON.stringify({ address: `projects/${scope.project}/secrets/${key}/versions/1` }) : 'fixture'
-      }
-    }
-    const publishedEnv = JSON.stringify({ KRUN_USE_THP: '0' })
-    const pendingEnv = JSON.stringify({ KRUN_USE_THP: '1' })
-    stageEnvironment.BOXLITE_RUNNER_ENV = pendingEnv
-    const pinned = outcome === 'pinned release' ? resolveRunnerBinary({ configRoot: config.root, environment: {
-      VERSION: '1.2.3', BOXLITE_RELEASE_DIGESTS: JSON.stringify({ tag: 'v1.2.3', sha: 'c'.repeat(40), runner: runnerPins }),
-    } }) : undefined
-    const explicitRollback = outcome === 'recovered canary' || outcome === 'rebooted canary' || outcome === 'reused revision'
-    let checkpoint = runnerState(2, !explicitRollback && outcome !== 'release with pending configuration', { installed: pinned, runnerEnv: publishedEnv })
-    const publishedSuffix = (name: string) => `\n# local settings for ${name}\n`
-    for (const vm of checkpoint.filter(r => r.type.endsWith(':Instance'))) {
-      const metadata = vm.inputs!.metadata as Record<string, string>
-      metadata['startup-script'] += publishedSuffix(vm.name)
-    }
-    const invalidScript = outcome === 'unknown boot script' || outcome === 'modified installer'
-    if (invalidScript) {
-      const vm = checkpoint.find(r => r.name === 'Runner-runner-2')!
-      const metadata = vm.inputs!.metadata as Record<string, string>
-      metadata['startup-script'] = outcome === 'unknown boot script' ? '#!/bin/bash\ncustom script\n'
-        : metadata['startup-script']!.replace('tar -xzf /tmp/boxlite-runner.tar.gz', 'export HOST_SETTING=1\ntar -xzf /tmp/boxlite-runner.tar.gz')
-    }
-    const originalBoots = checkpoint.filter(r => r.type.endsWith(':Instance')).map(r => (r.inputs!.metadata as any)['startup-script'])
-    const binary = resolveRunnerBinary({ configRoot: config.root, environment: { VERSION: '1.2.1' } })
-    const assignments = checkpoint.filter(r => r.type.endsWith(':OsPolicyAssignment'))
-    let desired = checkpoint
-    let last = ''
-    const writes: string[] = []
-    const reports: string[] = []
-    const logs: string[] = []
-    let canaryVersion = '1.2.1'
-    const batches = assignments.map((policy, i) => ({
-      resourceName: policy.name, name: policy.outputs!.name!, zone: policy.outputs!.location!,
-      revision: outcome === 'stale preflight' && i === 1 ? 'another-revision' : policy.outputs!.revisionId!,
-      osPolicies: [{ id: 'manual-policy', mode: 'ENFORCEMENT', resourceGroups: [] }],
-      rolloutPolicies: explicitRollback ? [{ id: 'manual-policy', mode: 'ENFORCEMENT', description: 'first revision', resourceGroups: [] }] : undefined,
-      waitForCompliance: (revision: string) => {
-        const afterBoot = writes.includes('Runner')
-        assert.equal(revision, (afterBoot ? 'confirmed-' : 'published-') + policy.name)
-        if (explicitRollback && !afterBoot && i === 1) {
-          // Reboot the canary while its metadata still selects the previous release.
-          canaryVersion = (checkpoint.find(r => r.name === 'Runner')!.inputs!.metadata as any)['startup-script']
-            .match(/RUNNER_TAG='v([^']+)'/)?.[1]
-          assert.equal(canaryVersion, '1.2.3')
-        }
-        if (afterBoot && i === 0) {
-          let polls = 0
-          waitForPolicyCompliance({
-            targets: ['Runner'], assignment: policy.name, project: scope.project!, zone: policy.outputs!.location!,
-            identity: binary.identity, revision, osPolicies: [{ id: 'manual-policy' }], deadlineSeconds: 90,
-            run: () => {
-              const cached = ++polls === 1
-              if (polls === 3 && outcome === 'recovered canary') canaryVersion = binary.identity
-              const report = {
-                osPolicyAssignment: 'assignments/' + policy.name + '@' + (cached ? 'published-' + policy.name : revision),
-                osPolicyCompliances: [{ osPolicyId: 'manual-policy', complianceState: cached || canaryVersion === binary.identity ? 'COMPLIANT' : 'NON_COMPLIANT' }],
-              }
-              return { ok: true, status: 0, stdout: JSON.stringify(report), stderr: '' }
-            },
-            sleep: () => {}, log: line => logs.push(line),
-          })
-        }
-        reports.push(policy.name)
-        if (outcome === 'intervening writer') last = 'competing mdeploy update'
-        if (outcome === 'canary failure') throw new Error('canary non-compliant')
-      },
-    }))
-    const result = await pulumiDeploy({
-      components: 'runner', config, scope, identity, state: { bucket: 'test-state' },
-      stageEnvironment, log: line => logs.push(line), manual: { binary, batches },
-      lookupPolicyRevision: (name, location) =>
-        checkpoint.find(r => r.outputs?.name === name && r.outputs?.location === location)!.outputs!.revisionId!,
-      programWith: options => async () => {
-        const prior = await options.readResources!()
-        return gcpProgram({
-          ...options,
-          loadModules: async () => ({
-            pulumi: { output, interpolate: undefined, jsonStringify: JSON.stringify, all: undefined, secret: output },
-            gcp: {}, random: {}, cloudflare: {}, command: {}, kubernetes: {},
-          }),
-          deployStackWith: ({ inputs }) => {
-            desired = runnerState(2, false, { prior, phase: options.phase, manualPolicy: options.manualPolicy,
-              manualBoot: options.manualBoot, runnerEnv: unwrap(inputs.runnerEnvironment.BOXLITE_RUNNER_ENV), installed: inputs.runnerBinary })
-            return {} as StackOutputs
-          },
-        })()
-      },
-      createStackWith: async ({ backendUrl, projectName, stackName, selectOnly, program }) => {
-        assert.deepEqual([backendUrl, projectName, stackName, selectOnly], ['gs://test-state', app, stage, true])
-        return {
-          info: async () => ({ message: last, result: 'succeeded' }), setAllConfig: async () => {},
-          exportStack: async () => ({ deployment: { resources: checkpoint } }),
-          up: async ({ target, message }) => {
-            await program()
-            for (const urn of target!) {
-              const name = urn.split('::').at(-1)!
-              if (urn.endsWith('*')) {
-                if (!desired.some(r => r.name === 'RunnerArtifactsRead')) checkpoint = checkpoint.filter(r => r.name !== 'RunnerArtifactsRead')
-                continue
-              }
-              const entry = desired.find(r => r.urn === urn)!
-              if (entry.outputs) {
-                entry.outputs.revisionId = (writes.includes('Runner') && outcome !== 'reused revision' ? 'confirmed-' : 'published-') + name
-              }
-              checkpoint = checkpoint.map(r => r.urn === urn ? entry : r)
-              writes.push(name)
+  }
+  stageEnvironment.BOXLITE_RUNNER_ENV = JSON.stringify({ KRUN_USE_THP: '1' })
+  return stageEnvironment
+}
+
+function manualStack(initial: Checkpoint, reuseRevision = false) {
+  let checkpoint = initial
+  let desired = initial
+  let last = ''
+  const writes: string[] = []
+  const adapter: Pick<PulumiDeployInput, 'programWith' | 'createStackWith' | 'lookupPolicyRevision'> = {
+    lookupPolicyRevision: (name, location) =>
+      checkpoint.find(r => r.outputs?.name === name && r.outputs?.location === location)!.outputs!.revisionId!,
+    programWith: options => async () => {
+      const prior = await options.readResources!()
+      return gcpProgram({
+        ...options,
+        loadModules: async () => ({
+          pulumi: { output, interpolate: undefined, jsonStringify: JSON.stringify, all: undefined, secret: output },
+          gcp: {}, random: {}, cloudflare: {}, command: {}, kubernetes: {},
+        }),
+        deployStackWith: ({ inputs }) => {
+          desired = runnerState(2, false, { prior, phase: options.phase, manualPolicy: options.manualPolicy,
+            manualBoot: options.manualBoot, runnerEnv: unwrap(inputs.runnerEnvironment.BOXLITE_RUNNER_ENV), installed: inputs.runnerBinary })
+          return {} as StackOutputs
+        },
+      })()
+    },
+    createStackWith: async ({ backendUrl, projectName, stackName, selectOnly, program }) => {
+      assert.deepEqual([backendUrl, projectName, stackName, selectOnly], ['gs://test-state', app, stage, true])
+      return {
+        info: async () => ({ message: last, result: 'succeeded' }), setAllConfig: async () => {},
+        exportStack: async () => ({ deployment: { resources: checkpoint } }),
+        up: async ({ target, message }) => {
+          await program()
+          for (const urn of target!) {
+            const name = urn.split('::').at(-1)!
+            if (urn.endsWith('*')) {
+              if (!desired.some(r => r.name === 'RunnerArtifactsRead')) checkpoint = checkpoint.filter(r => r.name !== 'RunnerArtifactsRead')
+              continue
             }
-            last = message!
-          },
-          preview: async () => assert.fail(), destroy: async () => assert.fail(), refresh: async () => assert.fail(),
-        }
-      },
-    })
-    const policyNames = assignments.map(r => r.name)
-    const vms = checkpoint.filter(r => r.type.endsWith(':Instance'))
-    if (explicitRollback) {
-      if (outcome === 'recovered canary') {
-        assert.equal(result, 0, logs.join('\n'))
-        assert.equal(canaryVersion, '1.2.1', 'success requires a new observation after the canary reboot')
-        assert.deepEqual(reports, [...policyNames, ...policyNames])
-        assert.deepEqual(writes, [...policyNames, ...vms.map(vm => vm.name).sort(), ...policyNames])
-      } else {
-        assert.equal(result, 1, 'a cached report cannot confirm the post-boot host')
-        assert.match(logs.join('\n'), outcome === 'reused revision' ? /new.*revision/i : /Runner did not report compliant with/)
+            const entry = desired.find(r => r.urn === urn)!
+            if (entry.outputs) {
+              entry.outputs.revisionId = (writes.includes('Runner') && !reuseRevision ? 'confirmed-' : 'published-') + name
+            }
+            checkpoint = checkpoint.map(r => r.urn === urn ? entry : r)
+            writes.push(name)
+          }
+          last = message!
+        },
+        preview: async () => assert.fail(), destroy: async () => assert.fail(), refresh: async () => assert.fail(),
       }
-    } else if (outcome === 'success' || outcome === 'release with pending configuration' || outcome === 'pinned release') {
-      assert.equal(result, 0, logs.join('\n'))
-      for (const batch of batches) {
-        const policy = checkpoint.find(r => r.name === batch.resourceName)!
-        assert.deepEqual((policy.inputs as any).osPolicies, batch.osPolicies)
-        assert.equal(policy.inputs?.description, 'BoxLite runner binary 1.2.1')
+    },
+  }
+  return {
+    adapter, writes,
+    get checkpoint() { return checkpoint },
+    intervene() { last = 'competing mdeploy update' },
+  }
+}
+
+function canaryRecovery(identity: string, recover: boolean) {
+  let canaryVersion = identity
+  return {
+    version: () => canaryVersion,
+    reboot(script: string) {
+      canaryVersion = script.match(/RUNNER_TAG='v([^']+)'/)![1]!
+      assert.equal(canaryVersion, '1.2.3')
+    },
+    confirm(policy: Checkpoint[number], revision: string, logs: string[]) {
+      let polls = 0
+      waitForPolicyCompliance({
+        targets: ['Runner'], assignment: policy.name, project: scope.project!, zone: policy.outputs!.location!,
+        identity, revision, osPolicies: [{ id: 'manual-policy' }], deadlineSeconds: 90,
+        run: () => {
+          const cached = ++polls === 1
+          if (polls === 3 && recover) canaryVersion = identity
+          const report = {
+            osPolicyAssignment: 'assignments/' + policy.name + '@' + (cached ? 'published-' + policy.name : revision),
+            osPolicyCompliances: [{ osPolicyId: 'manual-policy', complianceState: cached || canaryVersion === identity ? 'COMPLIANT' : 'NON_COMPLIANT' }],
+          }
+          return { ok: true, status: 0, stdout: JSON.stringify(report), stderr: '' }
+        },
+        sleep: () => {}, log: line => logs.push(line),
+      })
+    },
+  }
+}
+
+type RolloutOptions = {
+  from?: 'build' | 'release' | 'pinned'
+  rollback?: 'recover' | 'reboot' | 'reuse'
+  fault?: 'unknown boot script' | 'modified installer' | 'intervening writer' | 'stale preflight' | 'canary failure'
+}
+
+async function manualRollout(t: TestContext, { from = 'build', rollback, fault }: RolloutOptions) {
+  const stageEnvironment = manualStage(t)
+  const publishedEnv = JSON.stringify({ KRUN_USE_THP: '0' })
+  const publishedSuffix = (name: string) => `\n# local settings for ${name}\n`
+  const pinned = from === 'pinned' ? resolveRunnerBinary({ configRoot: config.root, environment: {
+    VERSION: '1.2.3', BOXLITE_RELEASE_DIGESTS: JSON.stringify({ tag: 'v1.2.3', sha: 'c'.repeat(40), runner: runnerPins }),
+  } }) : undefined
+  const initial = runnerState(2, from === 'build', { installed: pinned, runnerEnv: publishedEnv })
+  const initialVMs = initial.filter(r => r.type.endsWith(':Instance'))
+  for (const vm of initialVMs) {
+    const metadata = vm.inputs!.metadata as Record<string, string>
+    metadata['startup-script'] += publishedSuffix(vm.name)
+    if (vm.name === 'Runner-runner-2') {
+      if (fault === 'unknown boot script') metadata['startup-script'] = '#!/bin/bash\ncustom script\n'
+      if (fault === 'modified installer') {
+        metadata['startup-script'] = metadata['startup-script']!.replace('tar -xzf', 'export HOST_SETTING=1\ntar -xzf')
       }
-      assert.deepEqual(reports, policyNames)
-      assert.deepEqual(writes, [...policyNames, ...vms.map(r => r.name).sort()])
-      const expected = runnerState(2, false, { installed: binary, runnerEnv: publishedEnv })
-      for (const vm of vms) {
-        const script = (vm.inputs!.metadata as any)['startup-script']
-        assert.match(script, /RUNNER_TAG='v1\.2\.1'/)
-        const sameHost = expected.find(r => r.urn === vm.urn)!
-        assert.equal(script, (sameHost.inputs!.metadata as any)['startup-script'] + publishedSuffix(vm.name), 'only the artifact may change on ' + vm.name)
-      }
-      assert.ok(!checkpoint.some(r => r.name === 'RunnerArtifactsRead'))
-    } else {
-      assert.equal(result, 1, logs.join('\n'))
-      const reason = { 'stale preflight': /Preflight revision differs/, 'intervening writer': /Another stack update intervened/,
-        'canary failure': /canary non-compliant/, 'unknown boot script': /startup.*Runner-runner-2/i,
-        'modified installer': /startup.*Runner-runner-2/i }[outcome]
-      assert.match(logs.join('\n'), reason)
-      assert.deepEqual(writes, outcome === 'stale preflight' || invalidScript ? [] : policyNames.slice(0, 1))
-      assert.deepEqual(vms.map(vm => (vm.inputs!.metadata as any)['startup-script']), originalBoots)
-      assert.ok(checkpoint.some(r => r.name === 'RunnerArtifactsRead'))
     }
+  }
+  const originalBoots = initialVMs.map(vm => (vm.inputs!.metadata as any)['startup-script'])
+  const binary = resolveRunnerBinary({ configRoot: config.root, environment: { VERSION: '1.2.1' } })
+  const stack = manualStack(initial, rollback === 'reuse')
+  const canary = canaryRecovery(binary.identity, rollback === 'recover')
+  const assignments = initial.filter(r => r.type.endsWith(':OsPolicyAssignment'))
+  const logs: string[] = []
+  const reports: string[] = []
+  const batches = assignments.map((policy, i) => ({
+    resourceName: policy.name, name: policy.outputs!.name!, zone: policy.outputs!.location!,
+    revision: fault === 'stale preflight' && i === 1 ? 'another-revision' : policy.outputs!.revisionId!,
+    osPolicies: [{ id: 'manual-policy', mode: 'ENFORCEMENT', resourceGroups: [] }],
+    rolloutPolicies: rollback ? [{ id: 'manual-policy', mode: 'ENFORCEMENT', description: 'first revision', resourceGroups: [] }] : undefined,
+    waitForCompliance: (revision: string) => {
+      const afterBoot = stack.writes.includes('Runner')
+      assert.equal(revision, (afterBoot ? 'confirmed-' : 'published-') + policy.name)
+      if (rollback && !afterBoot && i === 1) {
+        const vm = stack.checkpoint.find(r => r.name === 'Runner')!
+        canary.reboot((vm.inputs!.metadata as any)['startup-script'])
+      }
+      if (afterBoot && i === 0) canary.confirm(policy, revision, logs)
+      reports.push(policy.name)
+      if (fault === 'intervening writer') stack.intervene()
+      if (fault === 'canary failure') throw new Error('canary non-compliant')
+    },
+  }))
+  const result = await pulumiDeploy({
+    components: 'runner', config, scope, identity, state: { bucket: 'test-state' },
+    stageEnvironment, log: line => logs.push(line), manual: { binary, batches }, ...stack.adapter,
+  })
+  const { checkpoint, writes } = stack
+  const vms = checkpoint.filter(r => r.type.endsWith(':Instance'))
+  return { result, logs, reports, canary, checkpoint, writes, vms, batches, binary, originalBoots,
+    publishedEnv, publishedSuffix, policyNames: assignments.map(r => r.name) }
+}
+
+test('manual rollback requires new observations after a canary reboot', async t => {
+  const { result, logs, reports, canary, writes, policyNames, vms } = await manualRollout(t, { from: 'release', rollback: 'recover' })
+  assert.equal(result, 0, logs.join('\n'))
+  assert.equal(canary.version(), '1.2.1')
+  assert.deepEqual(reports, [...policyNames, ...policyNames])
+  assert.deepEqual(writes, [...policyNames, ...vms.map(vm => vm.name).sort(), ...policyNames])
+})
+
+for (const rollback of ['reboot', 'reuse'] as const) {
+  test('manual rollback rejects stale confirmation after ' + rollback, async t => {
+    const { result, logs } = await manualRollout(t, { from: 'release', rollback })
+    assert.equal(result, 1, 'a cached report cannot confirm the post-boot host')
+    assert.match(logs.join('\n'), rollback === 'reuse' ? /new.*revision/i : /Runner did not report compliant with/)
+  })
+}
+
+for (const from of ['build', 'release', 'pinned'] as const) {
+  test('manual GCP update preserves the published VM configuration from ' + from, async t => {
+    const { result, logs, batches, binary, checkpoint, policyNames, reports, writes, vms, publishedEnv, publishedSuffix } =
+      await manualRollout(t, { from })
+    assert.equal(result, 0, logs.join('\n'))
+    for (const batch of batches) {
+      const policy = checkpoint.find(r => r.name === batch.resourceName)!
+      assert.deepEqual((policy.inputs as any).osPolicies, batch.osPolicies)
+      assert.equal(policy.inputs?.description, 'BoxLite runner binary 1.2.1')
+    }
+    assert.deepEqual(reports, policyNames)
+    assert.deepEqual(writes, [...policyNames, ...vms.map(r => r.name).sort()])
+    const expected = runnerState(2, false, { installed: binary, runnerEnv: publishedEnv })
+    for (const vm of vms) {
+      const script = (vm.inputs!.metadata as any)['startup-script']
+      assert.match(script, /RUNNER_TAG='v1\.2\.1'/)
+      const sameHost = expected.find(r => r.urn === vm.urn)!
+      assert.equal(script, (sameHost.inputs!.metadata as any)['startup-script'] + publishedSuffix(vm.name), 'only the artifact may change on ' + vm.name)
+    }
+    assert.ok(!checkpoint.some(r => r.name === 'RunnerArtifactsRead'))
+  })
+}
+
+for (const [fault, reason, written] of [
+  ['stale preflight', /Preflight revision differs/, 0],
+  ['intervening writer', /Another stack update intervened/, 1],
+  ['canary failure', /canary non-compliant/, 1],
+  ['unknown boot script', /startup.*Runner-runner-2/i, 0],
+  ['modified installer', /startup.*Runner-runner-2/i, 0],
+] as const) {
+  test('manual GCP update preserves the original boot scripts on ' + fault, async t => {
+    const { result, logs, checkpoint, writes, vms, policyNames, originalBoots } = await manualRollout(t, { fault })
+    assert.equal(result, 1, logs.join('\n'))
+    assert.match(logs.join('\n'), reason)
+    assert.deepEqual(writes, policyNames.slice(0, written))
+    assert.deepEqual(vms.map(vm => (vm.inputs!.metadata as any)['startup-script']), originalBoots)
+    assert.ok(checkpoint.some(r => r.name === 'RunnerArtifactsRead'))
   })
 }

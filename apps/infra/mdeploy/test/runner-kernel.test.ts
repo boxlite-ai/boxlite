@@ -81,6 +81,10 @@ exit 2
     `#!/bin/bash
 echo "$*" >> "$TEST_ROOT/events"
 if [[ "$*" == *google-startup-scripts.service* ]]; then cat "$TEST_ROOT/startup-state"; exit; fi
+if [[ "$*" == *ActiveState,UnitFileState* && -e "$TEST_ROOT/disabled" && -e "$TEST_ROOT/inactive" ]]; then
+  printf '%s\\n' ActiveState=inactive UnitFileState=disabled
+  exit 0
+fi
 if [ "$1" = is-enabled ] && [ -e "$TEST_ROOT/disabled" ]; then exit 1; fi
 if [ "$1" = is-active ] && [ -e "$TEST_ROOT/inactive" ]; then exit 3; fi
 if [ -e "$TEST_ROOT/rollback-started" ] && [ -e "$TEST_ROOT/fail-rollback-$1" ]; then exit 1; fi
@@ -710,12 +714,13 @@ test('explicit GCP rollback verifies an inactive Runner on disk before reporting
   const executable = 'fixture runner executable'
   writeFileSync(path, executable, { mode: 0o755 })
   const hash = createHash('sha256').update(executable).digest('hex')
-  const digests = pins.manifest + ' ' + pins.archive
+  const digests = pins.manifest + ' ' + pins.archive + ' ' + hash
   for (const [receipt, storedDigests, confirmed] of [
     ['1.2.3 ' + hash, digests, false],
     ['', digests, false],
     ['1.2.1 ' + '0'.repeat(64), digests, false],
     ['1.2.1 ' + hash, 'wrong archive', false],
+    ['1.2.1 ' + hash, pins.manifest + ' ' + pins.archive, false],
     ['1.2.1 ' + hash, digests, true],
   ] as const) {
     writeFileSync(path + '.installed-version', receipt + '\n')

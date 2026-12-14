@@ -286,7 +286,9 @@ export const gcpRunnerProvider =
       // real request from a browser that wandered onto the address.
       hostAddress: `HOST_IP=$(curl -s -H "Metadata-Flavor: Google" http://metadata.google.internal/computeMetadata/v1/instance/network-interfaces/0/ip)`,
       installVolumeMount: `# gcsfuse, which is what mounts a box volume here.
-curl -fsSL https://packages.cloud.google.com/apt/doc/apt-key.gpg | gpg --dearmor -o /usr/share/keyrings/cloud.google.gpg
+curl -fsSL https://packages.cloud.google.com/apt/doc/apt-key.gpg | gpg --batch --yes --dearmor > /usr/share/keyrings/cloud.google.gpg.new
+chmod 0644 /usr/share/keyrings/cloud.google.gpg.new
+mv -f /usr/share/keyrings/cloud.google.gpg.new /usr/share/keyrings/cloud.google.gpg
 echo "deb [signed-by=/usr/share/keyrings/cloud.google.gpg] https://packages.cloud.google.com/apt gcsfuse-noble main" > /etc/apt/sources.list.d/gcsfuse.list
 apt_with_lock_retry update
 apt_with_lock_retry install -y gcsfuse`,
