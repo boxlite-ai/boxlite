@@ -237,13 +237,16 @@ impl Agents {
             .map_err(|_| BoxliteError::Unsupported("agents require a local runtime".into()))
     }
 
-    /// Reach OpenCode, using the installed copy when one is recorded and the
-    /// image's `opencode` otherwise.
+    /// A provisioned bind takes precedence over local installs and PATH.
     async fn opencode_server(&self) -> BoxliteResult<Arc<opencode::Server>> {
         let local = self.require_local_runtime()?;
-        let bin_dir = install::AgentInstaller::new(local)
-            .installed(opencode::IMPLEMENTATION)
-            .await?;
+        let bin_dir = if opencode::has_service_bind(&local.config.options) {
+            Some(opencode::MANAGED_DIRECTORY.to_owned())
+        } else {
+            install::AgentInstaller::new(local)
+                .installed(opencode::IMPLEMENTATION)
+                .await?
+        };
         opencode::Server::attach(
             Arc::clone(&self.box_backend),
             Arc::clone(&self.network_backend),

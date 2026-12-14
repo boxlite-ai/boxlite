@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
@@ -52,6 +52,41 @@ const fixture = (t: TestContext) => {
   return { archive, bin, bytes, destination, executable, run }
 }
 
+test('mounted scripts use only the adjacent CLI and keep state in the Box', (t) => {
+  const f = fixture(t)
+  mkdirSync(f.destination)
+  for (const name of ['setup.sh', 'common.sh', 'start.sh']) {
+    writeFileSync(join(f.destination, name), readFileSync(new URL(`../runner-opencode/${name}`, import.meta.url)))
+  }
+  const imageCli = join(f.bin, 'opencode')
+  const cli = join(f.destination, 'opencode')
+  writeFileSync(imageCli, '#!/bin/sh\necho image-cli\n', { mode: 0o755 })
+  writeFileSync(cli, `#!/bin/sh
+case "$*" in
+  'service get remote') echo "$REMOTE" ;;
+  'service get hostname') echo 0.0.0.0 ;;
+  'service get port') echo 47096 ;;
+  'service get password') echo fixture ;;
+  'service start') echo started ;;
+  *) exit 98 ;;
+esac
+`, { mode: 0o755 })
+  const run = (name: string, remote = 'false') =>
+    spawnSync('sh', [join(f.destination, name), '47096'], {
+      encoding: 'utf8',
+      env: { PATH: `${f.bin}:${process.env.PATH}`, HOME: f.bin, REMOTE: remote },
+    })
+  assert.equal(run('setup.sh', 'true').stdout, 'remote\n')
+  assert.equal(run('setup.sh').stdout, 'stopped\nfixture\n')
+  assert.equal(run('start.sh').stdout, 'started\n')
+  rmSync(cli)
+  for (const name of ['setup.sh', 'start.sh']) {
+    const result = run(name)
+    assert.notEqual(result.status, 0)
+    assert.doesNotMatch(result.stdout, /image-cli/)
+  }
+})
+
 test('the staged archive installs a read-only executable, receipt and license', checksumTools, (t) => {
   const f = fixture(t)
   const build = f.run()
@@ -88,14 +123,13 @@ test('dev host policy retries an unavailable archive and reuses the verified ins
   const f = fixture(t)
   const bucket = 'boxlite-dev-artifacts'
   const scripts = renderStagedOpenCodePolicy(bucket)
-  const mountDir = join(f.destination, 'mounts')
-  const mount = join(mountDir, 'opencode.json')
+  const current = join(f.destination, 'current')
+  const release = join(f.destination, openCode.version, openCode.platform)
   const archiveHash = digest(readFileSync(f.archive))
   const policy = (phase: 'validate' | 'enforce') =>
     scripts[phase]
       .replaceAll('/opt/boxlite/agents/opencode/', `${f.destination}/`)
       .replaceAll("bash \"$work/install.sh\" '/opt/boxlite/agents/opencode'", `bash "$work/install.sh" '${f.destination}'`)
-      .replaceAll('/opt/boxlite/readonly-mounts.d', mountDir)
       .replaceAll(openCode.archiveSha256, archiveHash)
       .replaceAll(openCode.executableSha256, digest(f.bytes))
   writeFileSync(
@@ -118,24 +152,28 @@ cp -- "$ARCHIVE_FIXTURE" "$4"
   const failed = runPolicy('enforce', missing)
   assert.equal(failed.status, 1, failed.stderr)
   assert.match(failed.stdout, /unavailable.*retry/)
-  assert.throws(() => statSync(mount), { code: 'ENOENT' })
+  assert.throws(() => statSync(current), { code: 'ENOENT' })
   assert.equal(runPolicy('validate').status, 101)
 
   const installed = runPolicy('enforce')
   assert.equal(installed.status, 100, installed.stderr)
   assert.match(installed.stdout, /Installed managed OpenCode/, installed.stderr)
-  const descriptor = readFileSync(mount, 'utf8')
-  assert.deepEqual(JSON.parse(descriptor), {
-    source: join(f.destination, openCode.version, openCode.platform),
-    target: '/opt/boxlite/agents/opencode',
-    executable: 'opencode',
-    sha256: digest(f.bytes),
-  })
-  assert.equal(statSync(mount).mode & 0o777, 0o444)
-  rmSync(mount)
+  assert.equal(readlinkSync(current), release)
+  for (const name of ['setup.sh', 'common.sh', 'start.sh']) {
+    const file = join(current, name)
+    const expected = readFileSync(new URL(`../runner-opencode/${name}`, import.meta.url))
+    assert.deepEqual(readFileSync(file), expected)
+    assert.equal(statSync(file).mode & 0o777, 0o555)
+    rmSync(file)
+    writeFileSync(file, 'damaged')
+    assert.equal(runPolicy('validate').status, 101)
+    assert.equal(runPolicy('enforce', missing).status, 100)
+    assert.deepEqual(readFileSync(file), expected)
+  }
+  rmSync(current)
   assert.equal(runPolicy('validate').status, 101)
   assert.equal(runPolicy('enforce', missing).status, 100)
-  assert.equal(readFileSync(mount, 'utf8'), descriptor)
+  assert.equal(readlinkSync(current), release)
   assert.deepEqual(readFileSync(f.executable), f.bytes)
   assert.equal(statSync(f.executable).mode & 0o777, 0o555)
   assert.equal(runPolicy('validate').status, 100)

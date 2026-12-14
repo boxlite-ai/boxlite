@@ -48,22 +48,34 @@ The build fails if staging fails. A Runner must pass the runner-opencode OS
 policy before rollout advances. Check the boxlite-opencode journal tag for
 installation errors. OS Config retries on a later policy check.
 
-After installation the Runner policy atomically publishes `/opt/boxlite/readonly-mounts.d/opencode.json`. It selects the host directory, executable, pinned digest and stable destination `/opt/boxlite/agents/opencode`. The filename identifies the share. The runtime accepts only root-owned configuration and sources protected against group and other writes.
-
-Each libkrun VM, including privileged Boxes and Docker-in-Docker Boxes, reads the current host's read-only mounts at startup. The Box record stores no Runner paths for these mounts. Cold starts pick up changes on the current Runner, including after migration. Reconnecting to a running VM keeps its existing mounts.
+The policy publishes a root-owned link at `/opt/boxlite/agents/opencode/current`
+after checking the CLI, license and guest scripts. Every eligible Runner
+must provide this path. The Go Runner reserves `/opt/boxlite/agents/opencode`
+in the Box and passes the link as a read-only host bind at creation. User
+volumes must not overlap that destination. The bind is independent of user
+volume accounting and applies to both ordinary and privileged Boxes.
 
 ```text
-Runner policy → verified directory and mount descriptor
-              → VM startup → Guest.Init → read-only container bind
-              → first Agent call → Box-local OpenCode service
+Runner OS policy → verified CLI, license and scripts
+Go Runner → WithBindMountReadOnly → normal VM and container mounts
+agents.create("opencode") → setup.sh → start.sh if needed → Box-local service
 ```
 
-Guest.Init mounts the share alongside required volumes. Reserve the destination for the Runner. An overlapping user volume or a mount failure stops Box startup. Privileged processes can change the mount view inside their own Box. The host export remains read-only.
+A cold start reuses the saved bind. A replacement Runner needs the same path
+before recovery. A running VM keeps its mount. Boxes created without this bind
+need to be recreated to receive it. An invalid bind fails like other volumes.
+Privileged processes can change the mount view in their own Box. The host
+export remains read-only. Configuration, session data and credentials stay
+outside the shared directory.
 
-The first Agent call uses the mounted executable even if the image supplies OpenCode on PATH. The image still needs a compatible Linux x64 environment, sh and the service utilities.
-Run `make test:integration:managed-opencode` on a provisioned Linux x64 Runner to test the bind, a model turn, its event stream and cold restart in both ordinary and privileged Debian Boxes without preinstalled OpenCode.
-
-The shared directory contains the executable and its license. Each Box stores its own configuration, sessions and workspace.
+The adapter invokes the mounted scripts through sh and checks the endpoint
+and version. A broken setup or start fails Agent creation without executing a
+CLI from the image. Linux x64, compatible glibc, sh, sed, tr and rm are required.
+Run `make test:integration:managed-opencode` on a provisioned Linux x64 host to
+exercise ordinary and privileged Debian Boxes, a model turn and a cold restart.
+For a local VM, set `BOXLITE_TEST_OPENCODE_RELEASE` to a directory containing
+the guest architecture's verified `opencode`, `LICENSE` and the three guest
+scripts from [runner-opencode](../mdeploy/runner-opencode/).
 
 ## Build and promote
 

@@ -21,7 +21,7 @@ use boxlite::agents::{
     Agent, AgentCreateOptions, AgentEventsOptions, AgentSendOptions, AgentTurnStatus,
     AgentWaitOptions,
 };
-use boxlite::runtime::options::{BoxOptions, RootfsSpec};
+use boxlite::runtime::options::{BoxOptions, RootfsSpec, VolumeSpec};
 use boxlite::{BoxCommand, BoxliteError, BoxliteOptions, BoxliteRuntime, CopyOptions, LiteBox};
 use futures::StreamExt;
 use std::time::Duration;
@@ -57,6 +57,14 @@ async fn configured_box(
         auto_delete: Some(0),
         ..Default::default()
     };
+    if binary.is_none() {
+        let target = "/opt/boxlite/agents/opencode";
+        let source = std::env::var("BOXLITE_TEST_OPENCODE_RELEASE")
+            .unwrap_or_else(|_| format!("{target}/current"));
+        let mut bind = VolumeSpec::bind_mount(source, target);
+        bind.read_only = true;
+        options.volumes.push(bind);
+    }
     options.advanced.set_privileged(privileged);
     let sandbox = runtime.create(options, None).await.unwrap();
     sandbox.start().await.unwrap();
@@ -175,7 +183,7 @@ async fn exercise_opencode(managed: bool, privileged: bool) {
     let (runtime, sandbox, _) = if managed {
         let fixture = configured_box(&home, None, privileged).await;
         let directory = "/opt/boxlite/agents/opencode";
-        run(&fixture.1, &format!("! command -v opencode && test -x {directory}/opencode && ! ( : >> {directory}/LICENSE )")).await;
+        run(&fixture.1, &format!("! command -v opencode && test -x {directory}/opencode && test -r {directory}/setup.sh && test -r {directory}/start.sh && ! ( : >> {directory}/LICENSE )")).await;
         if privileged {
             run(&fixture.1, r#"printf '%s\n' '#!/bin/sh' 'if [ "$1" = --version ]; then echo 2.2.2; else exit 99; fi' > /usr/local/bin/opencode && chmod +x /usr/local/bin/opencode && command -v opencode"#).await;
         }

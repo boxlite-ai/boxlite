@@ -257,16 +257,6 @@ async fn build_config(
             payload,
         );
     }
-    let mut runner_access = Vec::new();
-    if *engine_kind == VmmKind::Libkrun {
-        for mount in crate::volumes::runner_mounts().await {
-            runner_access.push(mount.attach(
-                &mut container_mgr,
-                container_id.as_str(),
-                user_volumes.iter().map(|volume| volume.guest_path.as_str()),
-            )?);
-        }
-    }
     let mut container_mounts = container_mgr.build_container_mounts();
     let confirmed = declared
         .as_ref()
@@ -297,7 +287,7 @@ async fn build_config(
         build_network_backend(options, layout, runtime, outbound_policy.as_ref())?;
     let network_backend_spec = network_backend.as_ref().map(|backend| backend.spec());
 
-    let mut volume_access: Vec<_> = user_volumes
+    let volume_access = user_volumes
         .iter()
         .filter(|volume| {
             matches!(
@@ -311,7 +301,6 @@ async fn build_config(
             writable: !volume.read_only,
         })
         .collect();
-    volume_access.extend(runner_access);
 
     // Assemble VMM instance spec
     let instance_spec = InstanceSpec {

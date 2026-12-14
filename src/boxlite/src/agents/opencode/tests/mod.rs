@@ -1071,40 +1071,33 @@ fn only_verified_versions_are_accepted() {
     }
 }
 
-#[tokio::test]
-async fn managed_directory_requires_a_read_only_runner_mount_without_probing_path() {
-    use super::MANAGED_DIRECTORY as DIR;
-    let tools = tempfile::tempdir().unwrap();
-    let mountinfo = tools.path().join("mountinfo");
-    let tag = "opencode";
-    for (path, options, fs, source, expected) in [
-        (DIR, "ro", "virtiofs", tag, Some(DIR)),
-        (DIR, "rw", "virtiofs", tag, None),
-        (DIR, "ro", "virtiofs", "other", None),
-        (DIR, "ro", "tmpfs", tag, None),
-        ("/other", "ro", "virtiofs", tag, None),
+#[test]
+fn only_read_only_host_binds_select_mounted_service_scripts() {
+    use crate::runtime::options::{BoxOptions, VolumeSpec};
+    let mut options = BoxOptions::default();
+    assert!(!has_service_bind(&options));
+    options
+        .volumes
+        .push(VolumeSpec::bind_mount("/host/current", MANAGED_DIRECTORY));
+    assert!(!has_service_bind(&options));
+    options.volumes[0].read_only = true;
+    assert!(has_service_bind(&options));
+    options.volumes[0].guest_path = "/other".into();
+    assert!(!has_service_bind(&options));
+
+    let shell = Shell {
+        bin_dir: Some(MANAGED_DIRECTORY),
+    };
+    for (action, file) in [
+        (ServiceAction::Setup, "setup.sh"),
+        (ServiceAction::Start, "start.sh"),
     ] {
-        std::fs::write(
-            &mountinfo,
-            format!("1 2 0:3 / {path} {options},relatime - {fs} {source} rw\n"),
-        )
-        .unwrap();
-        let selected = managed_binary_directory(|command: BoxCommand| {
-            assert!(command.args[1].contains("/proc/self/mountinfo"));
-            let script = command.args[1].replace("/proc/self/mountinfo", "\"$MOUNTINFO\"");
-            let output = std::process::Command::new(&command.command)
-                .args(["-c", &script])
-                .env("MOUNTINFO", &mountinfo)
-                .output()
-                .unwrap();
-            std::future::ready(Ok((
-                output.status.code().unwrap(),
-                String::from_utf8(output.stdout).unwrap(),
-            )))
-        })
-        .await
-        .unwrap();
-        assert_eq!(selected, expected, "{path} {options} {fs} {source}");
+        let command = shell.service_command(action);
+        assert_eq!(command.command, "sh");
+        assert_eq!(
+            command.args,
+            [format!("{MANAGED_DIRECTORY}/{file}"), PORT.to_string()]
+        );
     }
 }
 

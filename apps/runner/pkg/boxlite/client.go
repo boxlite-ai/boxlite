@@ -594,6 +594,15 @@ func (c *Client) Create(ctx context.Context, boxDto dto.CreateBoxDTO) (string, s
 		opts = append(opts, boxlite.WithAdvancedOptions(advanced))
 	}
 
+	// Internal binds have no user volume record or Filestore lifecycle.
+	openCode, err := openCodeMount("/", 0, boxDto.Volumes)
+	if err != nil {
+		return "", "", err
+	}
+	if openCode != nil {
+		opts = append(opts, openCode)
+	}
+
 	var priorVolumeRecord *boxVolumeMountRecord
 	if hasFilestoreRef(boxDto.Volumes) {
 		priorVolumeRecord, err = c.readBoxVolumeMountRecord(boxDto.Id)

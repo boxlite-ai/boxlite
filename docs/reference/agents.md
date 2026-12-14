@@ -56,8 +56,10 @@ on failure.
 ### OpenCode on a provisioned Runner
 
 On [GCP dev Runners](../../apps/infra/docs/runners.md#managed-opencode-on-gcp-dev),
-ordinary and privileged libkrun Boxes mount OpenCode read-only at startup.
-`agents.create("opencode")` uses that copy ahead of any image installation.
+the Runner adds a read-only bind for the CLI and service scripts when creating
+ordinary and privileged Boxes. Recreate older Boxes to receive the bind.
+`agents.create("opencode")` runs the mounted setup script and starts the service
+only when needed. A broken script fails the call even when the image has its own CLI.
 The image still needs compatible Linux x64 libraries, `sh`, `sed`, `tr` and `rm`.
 Provide model configuration, credentials and network access as usual.
 

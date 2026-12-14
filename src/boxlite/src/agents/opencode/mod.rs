@@ -44,7 +44,7 @@ use http::Client;
 
 /// Implementation name accepted by `agents.create`.
 pub(super) const IMPLEMENTATION: &str = "opencode";
-const MANAGED_DIRECTORY: &str = "/opt/boxlite/agents/opencode";
+pub(super) const MANAGED_DIRECTORY: &str = "/opt/boxlite/agents/opencode";
 /// Adapter name used in errors for unsupported operations and options.
 pub(super) const ADAPTER: &str = "OpenCode 2.2";
 /// The only native version this adapter was verified against.
@@ -119,15 +119,6 @@ impl Server {
         network: Arc<dyn BoxNetworkBackend>,
         bin_dir: Option<&str>,
     ) -> BoxliteResult<Arc<Self>> {
-        let managed = managed_binary_directory(|command| commands.execute(command)).await?;
-        if managed.is_none()
-            && std::path::Path::new(crate::volumes::RUNNER_MOUNT_DIR).try_exists()?
-        {
-            return Err(BoxliteError::InvalidState(
-                "Runner OpenCode mount is missing or not read-only".into(),
-            ));
-        }
-        let bin_dir = managed.or(bin_dir);
         let shell = Shell { bin_dir };
         let (state, password) = setup(commands, &shell).await?;
         let server = Self::new(network, &password);
@@ -160,7 +151,7 @@ impl Server {
     /// detached and returns once it answers, then wait for the tunnel.
     async fn start(&self, commands: &dyn ServiceCommands, shell: &Shell<'_>) -> BoxliteResult<()> {
         let (exit_code, output) = shell
-            .run(commands, "opencode service start 2>&1", START_TIMEOUT)
+            .run(commands, ServiceAction::Start, START_TIMEOUT)
             .await?;
         if exit_code != 0 {
             return Err(BoxliteError::Execution(format!(
@@ -1002,45 +993,24 @@ enum ServiceState {
     Stopped,
 }
 
-async fn managed_binary_directory<Fut>(
-    execute: impl Fn(BoxCommand) -> Fut,
-) -> BoxliteResult<Option<&'static str>>
-where
-    Fut: Future<Output = BoxliteResult<(i32, String)>> + Send,
-{
-    let directory = MANAGED_DIRECTORY;
-    let script = format!(
-        r#"while IFS=' ' read -r id parent device root path options rest; do
-  [ "$path" = '{directory}' ] || continue
-  case ",$options," in *,ro,*) ;; *) continue ;; esac
-  case " $rest " in
-    *' - virtiofs {IMPLEMENTATION} '*) echo managed; break ;;
-  esac
-done </proc/self/mountinfo"#,
-    );
-    let mount = execute(
-        BoxCommand::new("sh")
-            .args(["-c", &script])
-            .timeout(READY_TIMEOUT),
-    )
-    .await?;
-    Ok((mount.0 == 0 && mount.1.trim() == "managed").then_some(directory))
+pub(super) fn has_service_bind(options: &crate::runtime::options::BoxOptions) -> bool {
+    options.volumes.iter().any(|volume| {
+        volume.read_only
+            && volume.guest_path == MANAGED_DIRECTORY
+            && volume.managed_volume.is_none()
+            && !volume.cloud_volume
+    })
 }
 
-/// Prepare the Box's OpenCode service and read its password.
-///
-/// A registration (URL, pid) outlives an unclean exit, and after a restart its
-/// pid can belong to another process, which `opencode service set` would
-/// signal. So a pid counts only while it runs `opencode serve --service`, and a
-/// stale registration is deleted before any setting changes. A live service at
-/// another address is left alone and reported.
-async fn setup(
-    commands: &dyn ServiceCommands,
-    shell: &Shell<'_>,
-) -> BoxliteResult<(ServiceState, String)> {
+enum ServiceAction {
+    Setup,
+    Start,
+}
+
+fn local_setup_script() -> String {
     // Assignments let `set -e` stop on a failing `opencode`; a pid that exits
     // before its cmdline is read counts as not running.
-    let script = format!(
+    format!(
         r#"set -eu
 remote="$(opencode service get remote)"
 if [ "$remote" != false ]; then echo remote; exit 0; fi
@@ -1067,8 +1037,23 @@ else
   echo stopped
 fi
 opencode service get password"#
-    );
-    let (exit_code, reply) = shell.run(commands, &script, SETUP_TIMEOUT).await?;
+    )
+}
+
+/// Prepare the Box's OpenCode service and read its password.
+///
+/// A registration (URL, pid) outlives an unclean exit, and after a restart its
+/// pid can belong to another process, which `opencode service set` would
+/// signal. So a pid counts only while it runs `opencode serve --service`, and a
+/// stale registration is deleted before any setting changes. A live service at
+/// another address is left alone and reported.
+async fn setup(
+    commands: &dyn ServiceCommands,
+    shell: &Shell<'_>,
+) -> BoxliteResult<(ServiceState, String)> {
+    let (exit_code, reply) = shell
+        .run(commands, ServiceAction::Setup, SETUP_TIMEOUT)
+        .await?;
     if exit_code != 0 {
         return Err(BoxliteError::Execution(format!(
             "could not prepare the OpenCode service (exit code {exit_code}); check the managed OpenCode mount, or install OpenCode {SUPPORTED_VERSION} on PATH with sh, sed, tr and rm"
@@ -1085,23 +1070,35 @@ struct Shell<'a> {
 impl Shell<'_> {
     fn command(&self, script: &str) -> BoxCommand {
         let script = match self.bin_dir {
-            Some(MANAGED_DIRECTORY) => format!(
-                "{SERVICE_HOME}\ntest -x {MANAGED_DIRECTORY}/opencode || exit 1\nPATH={MANAGED_DIRECTORY}:$PATH; export PATH\n{script}"
-            ),
             Some(dir) => format!("{SERVICE_HOME}\nPATH={dir}:$PATH; export PATH\n{script}"),
             None => format!("{SERVICE_HOME}\n{script}"),
         };
         BoxCommand::new("sh").args(["-c", script.as_str()])
     }
 
+    fn service_command(&self, action: ServiceAction) -> BoxCommand {
+        if self.bin_dir == Some(MANAGED_DIRECTORY) {
+            let file = match action {
+                ServiceAction::Setup => "setup.sh",
+                ServiceAction::Start => "start.sh",
+            };
+            return BoxCommand::new("sh")
+                .args([format!("{MANAGED_DIRECTORY}/{file}"), PORT.to_string()]);
+        }
+        match action {
+            ServiceAction::Setup => self.command(&local_setup_script()),
+            ServiceAction::Start => self.command("opencode service start 2>&1"),
+        }
+    }
+
     async fn run(
         &self,
         commands: &dyn ServiceCommands,
-        script: &str,
+        action: ServiceAction,
         timeout: Duration,
     ) -> BoxliteResult<(i32, String)> {
         let (exit_code, reply) = commands
-            .execute(self.command(script).timeout(timeout))
+            .execute(self.service_command(action).timeout(timeout))
             .await?;
         if exit_code == 78 && reply.trim() == "missing-home" {
             return Err(BoxliteError::InvalidState(
