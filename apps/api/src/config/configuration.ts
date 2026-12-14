@@ -42,6 +42,51 @@ function databaseAcquisitionTimeout(): number {
   return timeout
 }
 
+/**
+ * Like `requiredCount` but for knobs that may legitimately stay unset, and
+ * whose unset state must stay distinguishable from a configured value. Zero is
+ * a valid setting for the floor (no retained idle connections) and for the
+ * idle timeout (pg-pool arms its idle-eviction timer only for a positive
+ * timeout, so zero leaves idle clients connected).
+ */
+function optionalCount(value: string | undefined, name: string, minimum: number): number | undefined {
+  const raw = value?.trim()
+  if (!raw) {
+    return undefined
+  }
+  if (!/^\d+$/.test(raw)) {
+    throw new Error(`${name} must be a whole number, got "${value}"`)
+  }
+  const parsed = Number(raw)
+  if (!Number.isSafeInteger(parsed) || parsed < minimum) {
+    throw new Error(`${name} must be a whole number of at least ${minimum}, got "${value}"`)
+  }
+  return parsed
+}
+
+function databasePool(): { max: number; min: number; idleTimeoutMillis: number } {
+  const max = optionalCount(process.env.DB_POOL_MAX, 'DB_POOL_MAX', 1)
+  // The floor stays 0 unless a deployment opts in: stages on small tiers
+  // (a 25-50 connection default) cannot afford an accidental 20-connection
+  // floor, and pg's own ceiling default is 10. Sized stages raise both knobs
+  // through their stage store (for example DB_POOL_MIN=20, DB_POOL_MAX=25).
+  const min = optionalCount(process.env.DB_POOL_MIN, 'DB_POOL_MIN', 0) ?? 0
+  const effectiveMax = max ?? Math.max(10, min)
+  const idleTimeoutMillis = optionalCount(process.env.DB_POOL_IDLE_TIMEOUT_MS, 'DB_POOL_IDLE_TIMEOUT_MS', 0) ?? 30_000
+  // The idle timeout parks clients on a setTimeout, and Node clamps delays
+  // past the 32-bit timer limit down to 1ms — a huge configured timeout would
+  // evict immediately instead of never, so fail the boot like the acquisition
+  // timeout above does.
+  if (idleTimeoutMillis > 2_147_483_647) {
+    throw new Error('DB_POOL_IDLE_TIMEOUT_MS exceeds the Node.js timer limit')
+  }
+  return {
+    max: effectiveMax,
+    min: Math.min(min, effectiveMax),
+    idleTimeoutMillis,
+  }
+}
+
 function organizationInvitationTtlSeconds(): number {
   const name = 'ORGANIZATION_INVITATION_TTL_SECONDS'
   const seconds = requiredCount(process.env[name], 604800, name)
@@ -641,9 +686,7 @@ const configuration = {
       rejectUnauthorized: process.env.DB_TLS_REJECT_UNAUTHORIZED !== 'false',
     },
     pool: {
-      max: process.env.DB_POOL_MAX && parseInt(process.env.DB_POOL_MAX, 10),
-      min: process.env.DB_POOL_MIN && parseInt(process.env.DB_POOL_MIN, 10),
-      idleTimeoutMillis: process.env.DB_POOL_IDLE_TIMEOUT_MS && parseInt(process.env.DB_POOL_IDLE_TIMEOUT_MS, 10),
+      ...databasePool(),
       connectionTimeoutMillis: databaseAcquisitionTimeout(),
     },
   },

@@ -7,7 +7,6 @@
 import { Controller, Get, Post, Body, Param, Query, UseGuards, Logger, Req, NotFoundException } from '@nestjs/common'
 import { Request } from 'express'
 import { ApiOAuth2, ApiTags, ApiOperation, ApiBearerAuth, ApiResponse, ApiParam, ApiQuery } from '@nestjs/swagger'
-import { CombinedAuthGuard } from '../../auth/combined-auth.guard'
 import { RunnerAuthGuard } from '../../auth/runner-auth.guard'
 import { RunnerContextDecorator } from '../../common/decorators/runner-context.decorator'
 import { RunnerContext } from '../../common/interfaces/runner-context.interface'
@@ -24,7 +23,7 @@ import { JobAccessGuard } from '../guards/job-access.guard'
 
 @ApiTags('jobs')
 @Controller('jobs')
-@UseGuards(CombinedAuthGuard, RunnerAuthGuard)
+@UseGuards(RunnerAuthGuard)
 @ApiOAuth2(['openid', 'profile', 'email'])
 @ApiBearerAuth()
 export class JobController {

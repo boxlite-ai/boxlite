@@ -1,6 +1,6 @@
 mod binary_finder;
 mod diagnostic;
-mod pid_file;
+pub(crate) mod pid_file;
 pub mod process;
 
 pub(crate) use binary_finder::configured_runtime_dirs;

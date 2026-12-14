@@ -503,6 +503,40 @@ impl<S: Sandbox> Jail for Jailer<S> {
     }
 
     fn command(&self, binary: &Path, args: &[String]) -> Command {
+        let (ctx, mut cmd) = self.prepare_base_command(binary, args);
+
+        if self.security.jailer_enabled && self.sandbox.is_available() {
+            tracing::info!(sandbox = self.sandbox.name(), "Applying sandbox isolation");
+            self.sandbox.apply(&ctx, &mut cmd);
+        } else if self.security.jailer_enabled {
+            tracing::warn!("Sandbox not available, falling back to direct command");
+        } else {
+            tracing::info!("Jailer disabled, running shim without sandbox isolation");
+        }
+
+        // Pre-exec hook: PID file, FD preservation, FD cleanup, rlimits. The
+        // PID file goes first on purpose — see `pre_exec`'s module docs.
+        // Sandbox-specific pre_exec hooks (cgroup, Landlock) are already added
+        // by sandbox.apply() above — Command supports multiple pre_exec closures.
+        let resource_limits = self.security.resource_limits.clone();
+        let pid_writer = self.pid_file_writer();
+        pre_exec::add_pre_exec_hook(
+            &mut cmd,
+            resource_limits,
+            pid_writer,
+            self.preserved_fds.clone(),
+            self.detach,
+        );
+        cmd
+    }
+}
+
+impl<S: Sandbox> Jailer<S> {
+    fn prepare_base_command(
+        &self,
+        binary: &Path,
+        args: &[String],
+    ) -> (SandboxContext<'_>, Command) {
         // Pre-create writable files + dirs for sandbox bind-mounting
         if self.security.jailer_enabled {
             let _ = std::fs::create_dir_all(self.layout.logs_dir());
@@ -608,30 +642,62 @@ impl<S: Sandbox> Jail for Jailer<S> {
         // Start with a bare command. Sandbox.apply() modifies it in-place.
         let mut cmd = Command::new(&effective_binary);
         cmd.args(args);
+        (ctx, cmd)
+    }
+}
 
-        if self.security.jailer_enabled && self.sandbox.is_available() {
-            tracing::info!(sandbox = self.sandbox.name(), "Applying sandbox isolation");
-            self.sandbox.apply(&ctx, &mut cmd);
-        } else if self.security.jailer_enabled {
-            tracing::warn!("Sandbox not available, falling back to direct command");
-        } else {
-            tracing::info!("Jailer disabled, running shim without sandbox isolation");
+/// Inputs for the Linux no-fork `clone3` spawn path.
+///
+/// `cmd` carries the program, argv, working directory, and incremental env
+/// overrides (`Command::env` / `Command::env_remove`) applied on top of the
+/// current process environment. `cmd.env_clear()` is not supported because
+/// `std::process::Command` does not expose whether the environment was cleared
+/// (matching current `Jailer` / `BwrapSandbox` behavior).
+#[cfg(target_os = "linux")]
+pub(crate) struct LinuxSpawnPlan {
+    pub cmd: Command,
+    pub resource_limits: ResourceLimits,
+    pub pid_file_path: PathBuf,
+    pub preserved_fds: Vec<(std::os::fd::RawFd, std::os::fd::RawFd)>,
+    pub detach: bool,
+    pub cgroup_dir: Option<PathBuf>,
+}
+
+#[cfg(target_os = "linux")]
+impl Jailer<PlatformSandbox> {
+    pub(crate) fn build_linux_spawn_plan(
+        &self,
+        binary: &Path,
+        args: &[String],
+    ) -> Option<LinuxSpawnPlan> {
+        if !self.sandbox.is_bwrap_only() {
+            return None;
         }
 
-        // Pre-exec hook: PID file, FD preservation, FD cleanup, rlimits. The
-        // PID file goes first on purpose — see `pre_exec`'s module docs.
-        // Sandbox-specific pre_exec hooks (cgroup, Landlock) are already added
-        // by sandbox.apply() above — Command supports multiple pre_exec closures.
-        let resource_limits = self.security.resource_limits.clone();
-        let pid_writer = self.pid_file_writer();
-        pre_exec::add_pre_exec_hook(
-            &mut cmd,
-            resource_limits,
-            pid_writer,
-            self.preserved_fds.clone(),
-            self.detach,
-        );
-        cmd
+        let (ctx, mut cmd) = self.prepare_base_command(binary, args);
+
+        let cgroup_dir = if self.security.jailer_enabled {
+            if self.sandbox.is_available() {
+                tracing::info!(sandbox = self.sandbox.name(), "Applying sandbox isolation");
+                self.sandbox.wrap_bwrap_command(&ctx, &mut cmd);
+                cgroup::is_cgroup_v2_available().then(|| cgroup::cgroup_path(&self.box_id))
+            } else {
+                tracing::warn!("Sandbox not available, falling back to direct command");
+                None
+            }
+        } else {
+            tracing::info!("Jailer disabled, running shim without sandbox isolation");
+            None
+        };
+
+        Some(LinuxSpawnPlan {
+            cmd,
+            resource_limits: self.security.resource_limits.clone(),
+            pid_file_path: self.layout.pid_file_path(),
+            preserved_fds: self.preserved_fds.clone(),
+            detach: self.detach,
+            cgroup_dir,
+        })
     }
 }
 
