@@ -966,6 +966,19 @@ seconds, the four 30-second waits `ensureReady` can make before the runner
 answers. On expiry the client receives `504 Gateway Timeout` and both
 connections close; the deadline ends as soon as the runner answers.
 
+## Redis client timeouts
+
+Ordinary Redis commands, including TypeORM query-cache reads and writes, have a
+one-second command timeout. Connection attempts use the ioredis default of ten
+seconds. Dedicated clients can override these timeouts.
+
+The Socket.IO adapter and notification emitter keep their dedicated connections
+without a command deadline because their libraries do not handle rejected
+Redis command promises.
+
+A timed-out TypeORM cache read falls back to PostgreSQL. A timed-out cache write
+still returns the PostgreSQL result.
+
 ## Box startup timeouts
 
 REST creation persists the Box before starting its 30-second wait for `STARTED`.

@@ -9,9 +9,11 @@ jest.mock('uuid', () => ({
 }))
 
 import { Logger } from '@nestjs/common'
+import Redis from 'ioredis'
 import type { Server, Socket } from 'socket.io'
 import { NotificationGateway } from './notification.gateway'
 import { SOCKET_IO_REDIS_CLIENT_OPTIONS } from './socket-io-redis-options'
+import { NotificationRedisEmitter } from '../emitters/notification-redis.emitter'
 import { NotificationService } from '../services/notification.service'
 import { OrganizationUserRemovedEvent } from '../../organization/events/organization-user-removed.event'
 import { SystemRole } from '../../user/enums/system-role.enum'
@@ -130,6 +132,33 @@ describe('NotificationGateway connection rooms', () => {
 
     expect(socket.joined).toEqual(['user-1'])
     expect(socket.next).toHaveBeenCalledWith()
+  })
+})
+
+describe('Socket.IO Redis connections', () => {
+  it.each([
+    ['gateway', [undefined, undefined]],
+    ['emitter', [undefined]],
+  ])('keeps the ordinary command timeout off the %s clients', (transport, expectedTimeouts) => {
+    const redis = new Redis({ lazyConnect: true, commandTimeout: 1_000 })
+    const duplicate = jest.spyOn(Redis.prototype, 'duplicate')
+    try {
+      if (transport === 'gateway') {
+        const gateway = new NotificationGateway({} as never, {} as never, {} as never, redis, {} as never)
+        gateway.server = { adapter: jest.fn() } as unknown as Server
+        gateway.onModuleInit()
+      } else {
+        new NotificationRedisEmitter(redis).onModuleInit()
+      }
+
+      expect(duplicate.mock.results.map(({ value }) => value.options.commandTimeout)).toEqual(expectedTimeouts)
+    } finally {
+      for (const { type, value } of duplicate.mock.results) {
+        if (type === 'return') value.disconnect()
+      }
+      duplicate.mockRestore()
+      redis.disconnect()
+    }
   })
 })
 

@@ -186,6 +186,7 @@ export class TypedConfigService {
       lazyConnect: this.get('skipConnections'),
       keepAlive: 10_000,
       maxRetriesPerRequest: 8,
+      commandTimeout: 1_000,
       ...overrides,
     }
   }

@@ -51,6 +51,26 @@ describe('TypedConfigService', () => {
     expect(options.maxRetriesPerRequest).toBe(8)
   })
 
+  it('limits ordinary commands and TypeORM query caching while using the client connection default', () => {
+    const service = buildService({ 'redis.host': 'redis.test', 'redis.port': 6379 })
+    const redisConfig = service.getRedisConfig()
+    const cacheConfig = service.getRedisConfig({ keyPrefix: 'typeorm:' })
+
+    expect(redisConfig.commandTimeout).toBe(1_000)
+    expect(redisConfig).not.toHaveProperty('connectTimeout')
+    expect(cacheConfig).toMatchObject({ commandTimeout: 1_000, keyPrefix: 'typeorm:' })
+    expect(cacheConfig).not.toHaveProperty('connectTimeout')
+  })
+
+  it('keeps explicit Redis timeout overrides for dedicated clients', () => {
+    const service = buildService({ 'redis.host': 'redis.test', 'redis.port': 6379 })
+
+    expect(service.getRedisConfig({ commandTimeout: 8_000, connectTimeout: 1_000 })).toMatchObject({
+      commandTimeout: 8_000,
+      connectTimeout: 1_000,
+    })
+  })
+
   it('returns null when ClickHouse is not configured', () => {
     const service = buildService({
       'clickhouse.url': undefined,
