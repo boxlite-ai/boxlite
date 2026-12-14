@@ -95,9 +95,8 @@ Hosts must close borrows and the provider during shutdown. PAT retirement
 closes the local handle without revoking the user's token.
 
 If shutdown overlaps the write that marks a credential as issued, the listener
-closes the handle first. Metadata deletion waits for that write to settle and
-uses the last acknowledged version under the captured execution lease.
-The opener reports any write failure.
+closes the handle first. Metadata deletion waits for that write to settle.
+The opener reports any write failure even when cleanup succeeds.
 
 ```text
 open()                              close()
@@ -108,6 +107,24 @@ open()                              close()
   ▼ Store version B in memory ───────▶│
                                       ▼ Delete metadata if version B still matches
 ```
+
+The listener generates a fresh UUID for each record version. Both the scheduler
+and repository scanner remember the proposed issued version B before the
+transaction returns. A lost reply leaves the requested version A as the last
+acknowledged version.
+
+```text
+Write B returns an error → close handle → delete only A
+  ├─ A matched → done
+  ├─ Same key conflicts and B is known → delete only B
+  │                                       ├─ B matched → done
+  │                                       └─ C present → preserve C and report conflict
+  └─ Other failure → no version retry
+```
+
+Each delete still checks the original key, version and cleanup authority.
+The second attempt never adopts another writer's version, even if the metadata
+is identical. A successful write needs no extra database call.
 
 Remote revocation failures retain the handle for retry. Ordinary deletion
 failures also retain the handle, but retries skip successful revocation.

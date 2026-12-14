@@ -9,6 +9,16 @@ export interface StateRecord {
   payload: Json
 }
 
+/** A single update can retain its proposed version for conditional cleanup if the commit reply is lost. */
+export class TrackedUpdate {
+  attemptedVersion?: string
+  constructor(
+    readonly key: string,
+    readonly expected: string,
+    readonly payload: Json,
+  ) {}
+}
+
 /** Internal storage port; transactions contain no GitHub or Box network calls. */
 export interface StateTransaction {
   /** Serialize a logical ingress target, including its first absent row. */
