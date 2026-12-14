@@ -65,7 +65,7 @@ import { WarmPoolTopUpRequested } from '../events/warmpool-topup-requested.event
 import { Runner } from '../entities/runner.entity'
 import { Organization } from '../../organization/entities/organization.entity'
 import { BoxEvents } from '../constants/box-events.constants'
-import { BoxStateUpdatedEvent } from '../events/box-state-updated.event'
+import { BoxStateRequest, BoxStateUpdatedEvent } from '../events/box-state-updated.event'
 import { BoxDestroyedEvent } from '../events/box-destroyed.event'
 import { BoxStartedEvent } from '../events/box-started.event'
 import { BoxDesiredStateUpdatedEvent } from '../events/box-desired-state-updated.event'
@@ -646,7 +646,14 @@ export class BoxService {
       recordBoxRequested('box.create', insertedBox, ctx)
 
       this.eventEmitter
-        .emitAsync(BoxEvents.CREATED, new BoxCreatedEvent(copyEntity(insertedBox), { checkpointState: null }))
+        .emitAsync(
+          BoxEvents.CREATED,
+          new BoxCreatedEvent(
+            copyEntity(insertedBox),
+            { checkpointState: null },
+            new BoxStateRequest(insertedBox, ctx),
+          ),
+        )
         .catch((err) => this.logger.error('Failed to emit BoxCreatedEvent', err))
 
       if (insertedBox.state === BoxState.STARTED) options.onStarted?.()
@@ -816,7 +823,10 @@ export class BoxService {
     // Treat this as a newly started box
     this.eventEmitter.emit(
       BoxEvents.STATE_UPDATED,
-      new BoxStateUpdatedEvent(updatedBox, BoxState.STARTED, BoxState.STARTED),
+      new BoxStateUpdatedEvent(updatedBox, BoxState.STARTED, BoxState.STARTED, {
+        reason: 'warm_pool_claim',
+        actorKind: ctx.actorKind,
+      }),
     )
     if (updatedBox.state === BoxState.STARTED) onStarted?.()
     return this.toBoxDto(updatedBox, { lastActivityAt: updatedBox.updatedAt, preparingImage: false })
@@ -1365,7 +1375,7 @@ export class BoxService {
     }
 
     const updatedBox = checkpointState?.activeJobId
-      ? await this.boxRepository.deleteCheckpointTarget(box, checkpointState)
+      ? await this.boxRepository.deleteCheckpointTarget(box, checkpointState, ctx.actorKind)
       : await this.boxRepository.requestDestroy(box)
 
     recordBoxRequested('box.delete', updatedBox, ctx)
@@ -1375,7 +1385,11 @@ export class BoxService {
       : checkpointState
     this.eventEmitter.emit(
       BoxEvents.DESTROYED,
-      new BoxDestroyedEvent(updatedBox, { checkpointState: committedCheckpointState }),
+      new BoxDestroyedEvent(
+        updatedBox,
+        { checkpointState: committedCheckpointState },
+        new BoxStateRequest(updatedBox, ctx),
+      ),
     )
     return updatedBox
   }
@@ -1432,7 +1446,7 @@ export class BoxService {
 
     recordBoxRequested('box.start', updatedBox, ctx)
 
-    this.eventEmitter.emit(BoxEvents.STARTED, new BoxStartedEvent(updatedBox))
+    this.eventEmitter.emit(BoxEvents.STARTED, new BoxStartedEvent(updatedBox, new BoxStateRequest(updatedBox, ctx)))
 
     return updatedBox
   }
@@ -1467,9 +1481,10 @@ export class BoxService {
       return this.findOneByIdOrName(box.id, organization.id, undefined, undefined, false)
     }
 
-    recordBoxRequested('box.start', updated, Context.platform(PlatformReason.AUTO_RESUME))
+    const ctx = Context.platform(PlatformReason.AUTO_RESUME)
+    recordBoxRequested('box.start', updated, ctx)
 
-    this.eventEmitter.emit(BoxEvents.STARTED, new BoxStartedEvent(updated))
+    this.eventEmitter.emit(BoxEvents.STARTED, new BoxStartedEvent(updated, new BoxStateRequest(updated, ctx)))
     this.eventEmitter.emit(
       BoxEvents.DESIRED_STATE_UPDATED,
       new BoxDesiredStateUpdatedEvent(updated, BoxDesiredState.STOPPED, BoxDesiredState.STARTED),
@@ -1514,7 +1529,10 @@ export class BoxService {
 
     recordBoxRequested('box.stop', updatedBox, ctx)
 
-    this.eventEmitter.emit(BoxEvents.STOPPED, new BoxStoppedEvent(updatedBox, force))
+    this.eventEmitter.emit(
+      BoxEvents.STOPPED,
+      new BoxStoppedEvent(updatedBox, force, new BoxStateRequest(updatedBox, ctx)),
+    )
 
     return updatedBox
   }
@@ -1590,6 +1608,7 @@ export class BoxService {
     await this.boxRepository.updateWhere(box.id, {
       updateData,
       whereCondition: { state: BoxState.ERROR },
+      cause: { actorKind: ctx.actorKind, reason: ctx.reason },
     })
 
     // Now that box is in STOPPED state, use the normal start flow

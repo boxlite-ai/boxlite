@@ -327,7 +327,9 @@ export class CheckpointJobReceiver {
       if (changed.previousState !== changed.box.state)
         this.events?.emit(
           BoxEvents.STATE_UPDATED,
-          new BoxStateUpdatedEvent(changed.box, changed.previousState, changed.box.state),
+          new BoxStateUpdatedEvent(changed.box, changed.previousState, changed.box.state, {
+            reason: changed.outcome === JobStatus.COMPLETED ? 'checkpoint_restored' : 'checkpoint_import_failed',
+          }),
         )
     }
   }

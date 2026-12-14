@@ -459,6 +459,16 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
         )
         await receiver.handleJobCompletion(job)
         await receiver.reconcile()
+        expect(events.emit.mock.calls.filter(([name]) => name === BoxEvents.STATE_UPDATED)).toEqual([
+          [
+            BoxEvents.STATE_UPDATED,
+            expect.objectContaining({
+              oldState: BoxState.RESTORING,
+              newState: outcome === 'success' ? BoxState.STOPPED : BoxState.ERROR,
+              cause: { reason: outcome === 'success' ? 'checkpoint_restored' : 'checkpoint_import_failed' },
+            }),
+          ],
+        ])
         expect(observed.filter((event) => event['event.name'] === 'box.create')).toEqual([
           expect.objectContaining({
             'event.name': 'box.create',
@@ -1025,6 +1035,14 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
     const deleted = await lifecycleService()
       .destroy(created.id, organizationId, Context.user())
       .then(withCheckpointState)
+    expect(events.emit).toHaveBeenCalledWith(
+      BoxEvents.STATE_UPDATED,
+      expect.objectContaining({
+        oldState: BoxState.RESTORING,
+        newState: BoxState.ERROR,
+        cause: { actorKind: 'user', reason: 'checkpoint_cancelled' },
+      }),
+    )
     expect(await credentials.consume(issued.token, created.runnerId)).toEqual({ active: false })
     expect(deleted).toMatchObject({
       desiredState: BoxDesiredState.DESTROYED,

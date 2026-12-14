@@ -128,15 +128,37 @@ All webhooks include event-specific data relevant to the resource being updated.
 
 ### Example Box State Updated Payload
 
+An idle timeout starts a stop operation. The first notification can identify
+the platform and its reason.
+
 ```json
 {
+  "event": "box.state.updated",
+  "timestamp": "2025-01-01T00:00:01.000Z",
   "id": "box-uuid",
   "organizationId": "org-uuid",
-  "oldState": "STOPPED",
-  "newState": "STARTED",
+  "oldState": "started",
+  "newState": "stopping",
+  "actorKind": "platform",
+  "reason": "auto_stop",
   "updatedAt": "2025-01-01T00:00:00.000Z"
 }
 ```
+
+Both fields are optional. A user stop can carry only `actorKind: "user"`.
+A creation timeout can carry only `reason: "create_timeout"`. A later Runner
+report for `stopping` → `stopped` can omit both. Treat each notification
+independently and allow new reason codes.
+
+| Field | Known values |
+| --- | --- |
+| `actorKind` | `user`, `admin`, `platform` |
+| `reason` for platform operations | `auto_stop`, `auto_delete`, `auto_resume`, `org_suspension`, `billing_negative`, `warm_pool`, `ci_runner` |
+| `reason` for specific transitions | `create_timeout`, `warm_pool_claim`, `checkpoint_restored`, `checkpoint_import_failed`, `checkpoint_cancelled` |
+
+Claiming a running Box from the warm pool produces a `started` → `started`
+notification with `warm_pool_claim`. Deleting a Box during checkpoint import
+can produce `checkpoint_cancelled` before destruction begins.
 
 ### Example Snapshot Created Payload
 
