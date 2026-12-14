@@ -108,9 +108,10 @@ impl Drop for Peer {
 
 #[test]
 fn outbound_ffi_reads_owned_snapshot_and_status_json() {
-    for (suffix, body) in [
-        ("", r#"{"mode":"enabled"}"#),
+    for (mode, suffix, body) in [
+        (2, "", r#"{"mode":"enabled"}"#),
         (
+            0,
             "/status",
             r#"{"persisted":{"policy":{"mode":"enabled"},"revision":"rev-a"},"observed":{"policy":{"mode":"enabled"},"revision":"rev-a","application_state":"confirmed"},"application_state":"confirmed","boot_id":"runner-boot"}"#,
         ),
@@ -119,13 +120,9 @@ fn outbound_ffi_reads_owned_snapshot_and_status_json() {
         let (_runtime, mut network) = network_at(&peer.url);
         let mut json = ptr::null_mut();
         let mut error = CBoxliteError::default();
-        let code = unsafe {
-            if suffix.is_empty() {
-                boxlite_network_outbound_snapshot(&mut network, &mut json, &mut error)
-            } else {
-                boxlite_network_outbound_status(&mut network, 0, &mut json, &mut error)
-            }
-        };
+        let baseline = peer.total.load(Ordering::SeqCst);
+        let code =
+            unsafe { boxlite_network_outbound_status(&mut network, mode, &mut json, &mut error) };
         assert_eq!(code, BoxliteErrorCode::Ok);
         assert!(!json.is_null());
         let value: serde_json::Value =
@@ -134,12 +131,21 @@ fn outbound_ffi_reads_owned_snapshot_and_status_json() {
         unsafe {
             crate::util::boxlite_free_string(json);
         }
-        let revision = if suffix.is_empty() {
-            &value["revision"]
+        let policy = serde_json::json!({"mode": "enabled", "allow_net": []});
+        let saved = serde_json::json!({"policy": policy, "revision": "rev-a"});
+        if suffix.is_empty() {
+            assert_eq!(value, saved);
         } else {
-            &value["persisted"]["revision"]
-        };
-        assert_eq!(revision, "rev-a");
+            assert_eq!(
+                value,
+                serde_json::json!({
+                    "persisted": saved,
+                    "observed": {"policy": policy, "revision": "rev-a", "application_state": "confirmed"},
+                    "application_state": "confirmed"
+                })
+            );
+        }
+        assert_eq!(peer.total.load(Ordering::SeqCst), baseline + 1);
         assert!(
             peer.request()
                 .0
@@ -225,14 +231,16 @@ fn outbound_ffi_rejects_invalid_inputs_before_dispatch_and_initializes_outputs()
             crate::error::boxlite_error_free(&mut error);
         }
     }
-    for (handle, include_boot) in [
+    for (handle, mode) in [
         (ptr::null_mut(), 0),
-        (&mut network as *mut CBoxNetworkHandle, 2),
+        (ptr::null_mut(), 2),
+        (&mut network as *mut CBoxNetworkHandle, 3),
+        (&mut network as *mut CBoxNetworkHandle, 255),
     ] {
         let mut json = std::ptr::dangling_mut();
         let mut error = CBoxliteError::default();
         assert_eq!(
-            unsafe { boxlite_network_outbound_status(handle, include_boot, &mut json, &mut error) },
+            unsafe { boxlite_network_outbound_status(handle, mode, &mut json, &mut error) },
             BoxliteErrorCode::InvalidArgument
         );
         assert!(json.is_null());

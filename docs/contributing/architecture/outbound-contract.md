@@ -270,9 +270,13 @@ They cover exact request metadata, matching and rejected acknowledgements, old p
 
 ### Internal native revision boundary
 
-Go and Runner share three private native functions for snapshot, status, and replacement.
+The Runner build of the Go SDK uses one private native reader and one private replacement function.
 The C SDK checks their declarations against the Rust signatures and omits them from the public `boxlite.h`.
-Build the Go SDK and Runner against the native archive from the same revision.
+Build and roll back the Go binding, native archive and Runner together.
+
+Force a relink when replacing an archive at the same path.
+A binding that imports a separate snapshot symbol cannot link against the two-function archive.
+A library that accepts only modes 0 and 1 rejects mode 2 with `InvalidArgument`.
 
 ```mermaid
 flowchart LR
@@ -285,7 +289,17 @@ flowchart LR
   c_client["C SDK consumer"] -->|includes| public_header
 ```
 
-The status selector returns ordinary policy state at zero and requests boot-aware status at one.
+The Go binding calls `boxlite_network_outbound_status` with a byte selecting the result.
+
+| Mode | Result |
+| --- | --- |
+| 0 | Status comparing saved and observed state, without an explicit boot identifier |
+| 1 | Status with the boot identifier when available on a supported backend |
+| 2 | Policy and revision from one committed record, including for a stopped Box |
+
+Mode 2 skips live observation. Do not substitute a status request when the saved read fails.
+Other modes return `InvalidArgument` before backend dispatch.
+
 Read calls initialize the output pointer to NULL and allocate JSON on success.
 Release the returned string with `boxlite_free_string`.
 
@@ -324,7 +338,14 @@ Omitting the optional argument selects status without a boot identifier or repla
 An empty boot identifier cannot authorize recovery and must never select an ordinary write.
 
 The private C binding calls the Rust bridge selected by `runner-outbound-control`.
-The initial committed row supplies the boot identifier. A failed or timed-out live observation can leave that identifier in an uncertain response, even across a restart.
+An SDK error clears the supplied boot identifier.
+
+A successful call can report an uncertain observation and retain the identifier from the initial committed row, even across a restart.
+The identifier alone cannot confirm application.
+
+Rust consumers can construct `OutboundStatus` with its five public fields in ordinary builds.
+Enabling `runner-outbound-control`, even through a dependency, adds a private field and breaks external struct literals that compiled with 0.16.4.
+For fixtures shared across both builds, deserialize ordinary status JSON and read the public fields.
 
 Recovery checks the boot under the Box operation lock before any backend replacement.
 A restart blocks delayed boot-bound recovery even if the policy revision stays the same.

@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -53,11 +54,27 @@ func countedOutboundNetwork(t *testing.T, handler http.HandlerFunc) (*Network, f
 }
 
 func TestOutboundRevisionCrossFFI(t *testing.T) {
-	requests := make(chan string, 3)
+	var mu sync.Mutex
+	var requests []string
+	want := []string{
+		"GET /v1/boxes/box1/network/outbound",
+		"GET /v1/boxes/box1/network/outbound/status",
+		"PUT /v1/boxes/box1/network/outbound/snapshot",
+	}
+	checkRequests := func(count int) {
+		t.Helper()
+		mu.Lock()
+		defer mu.Unlock()
+		if !slices.Equal(requests, want[:count]) {
+			t.Fatalf("requests: %q, want %q", requests, want[:count])
+		}
+	}
 	policy := OutboundPolicy{Mode: NetworkModeEnabled, AllowNet: []string{}}
 	snapshot := OutboundSnapshot{Policy: policy, Revision: "rev-a"}
 	network := outboundNetwork(t, func(w http.ResponseWriter, r *http.Request) {
-		requests <- r.Method + " " + r.URL.Path
+		mu.Lock()
+		requests = append(requests, r.Method+" "+r.URL.Path)
+		mu.Unlock()
 		switch r.URL.Path {
 		case "/v1/boxes/box1/network/outbound":
 			w.Header().Set("ETag", `"rev-a"`)
@@ -83,10 +100,12 @@ func TestOutboundRevisionCrossFFI(t *testing.T) {
 		}
 	})
 	current, err := network.OutboundSnapshot(context.Background())
+	checkRequests(1)
 	if err != nil || current.Revision != "rev-a" || current.Policy.Mode != NetworkModeEnabled {
 		t.Fatalf("snapshot: %+v, %v", current, err)
 	}
 	status, err := network.OutboundStatus(context.Background())
+	checkRequests(2)
 	if err != nil || status.ApplicationState != OutboundConfirmed || status.Observed == nil || status.Observed.Revision != "rev-a" {
 		t.Fatalf("status: %+v, %v", status, err)
 	}
@@ -95,11 +114,7 @@ func TestOutboundRevisionCrossFFI(t *testing.T) {
 	if err != nil || outcome != OutboundApplied {
 		t.Fatalf("replacement: %s, %v", outcome, err)
 	}
-	for _, expected := range []string{"GET /v1/boxes/box1/network/outbound", "GET /v1/boxes/box1/network/outbound/status", "PUT /v1/boxes/box1/network/outbound/snapshot"} {
-		if actual := <-requests; actual != expected {
-			t.Fatalf("request: %q, want %q", actual, expected)
-		}
-	}
+	checkRequests(3)
 }
 
 func TestOutboundRevisionRefusalsCrossFFI(t *testing.T) {

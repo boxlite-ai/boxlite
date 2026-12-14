@@ -11,11 +11,12 @@ type RunnerOutboundStatus struct {
 }
 
 // OutboundStatus optionally returns the boot observed with the policy.
-// A failed read or a stopped Box clears the supplied boot identifier.
+// A returned error clears the supplied boot identifier. An uncertain status
+// can retain the original boot even when live observation failed.
 func (n *Network) OutboundStatus(ctx context.Context, bootID ...*string) (OutboundStatus, error) {
 	if len(bootID) == 0 {
 		var result OutboundStatus
-		err := n.readOutboundStatus(ctx, 0, &result)
+		err := n.readOutbound(ctx, readStatus, &result)
 		return result, err
 	}
 	if len(bootID) != 1 || bootID[0] == nil {
@@ -23,7 +24,7 @@ func (n *Network) OutboundStatus(ctx context.Context, bootID ...*string) (Outbou
 	}
 	*bootID[0] = ""
 	var result RunnerOutboundStatus
-	if err := n.readOutboundStatus(ctx, 1, &result); err != nil {
+	if err := n.readOutbound(ctx, readRecoveryStatus, &result); err != nil {
 		return OutboundStatus{}, err
 	}
 	*bootID[0] = result.BootID

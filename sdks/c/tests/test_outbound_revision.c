@@ -6,7 +6,7 @@ int main(void) {
   CBoxliteError error = {0};
   char sentinel = 'x';
   char *json = &sentinel;
-  assert(boxlite_network_outbound_snapshot(NULL, &json, &error) ==
+  assert(boxlite_network_outbound_status(NULL, 2, &json, &error) ==
          InvalidArgument);
   assert(json == NULL);
   boxlite_error_free(&error);

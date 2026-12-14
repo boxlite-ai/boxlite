@@ -4,10 +4,8 @@
 #include "boxlite.h"
 
 // The C SDK build checks these prototypes against the Rust FFI definitions.
-enum BoxliteErrorCode boxlite_network_outbound_snapshot(
-    CBoxNetworkHandle *network, char **out_json, CBoxliteError *out_error);
 enum BoxliteErrorCode boxlite_network_outbound_status(
-    CBoxNetworkHandle *network, uint8_t include_boot, char **out_json,
+    CBoxNetworkHandle *network, uint8_t read_mode, char **out_json,
     CBoxliteError *out_error);
 enum BoxliteErrorCode boxlite_network_replace_outbound_snapshot(
     CBoxNetworkHandle *network, const char *boot_id,

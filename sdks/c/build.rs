@@ -2,8 +2,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const OUTBOUND_FUNCTIONS: [&str; 3] = [
-    "boxlite_network_outbound_snapshot",
+const OUTBOUND_FUNCTIONS: [&str; 2] = [
     "boxlite_network_outbound_status",
     "boxlite_network_replace_outbound_snapshot",
 ];

@@ -9,41 +9,25 @@ use boxlite::net::{
 #[path = "../tests/outbound_revision.rs"]
 mod tests;
 
-/// Read persisted policy and revision as JSON, without claiming live confirmation.
-/// On success, release *out_json with boxlite_free_string. On error it is NULL.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn boxlite_network_outbound_snapshot(
-    network: *mut CBoxNetworkHandle,
-    out_json: *mut *mut c_char,
-    out_error: *mut CBoxliteError,
-) -> BoxliteErrorCode {
-    unsafe {
-        read_json(network, out_json, out_error, |network| {
-            network
-                .tokio_rt
-                .block_on(outbound_control::read(&network.handle, ReadMode::Snapshot))
-        })
-    }
-}
-
-/// Read durable/live status and pending evidence without changing policy or booting a VM.
-/// Set include_boot to 1 for boot-bound Runner status or 0 for ordinary status.
+/// Mode 0 reads status, 1 reads boot-bound Runner status and 2 reads only the
+/// saved policy and revision. Mode 2 never queries the live network backend.
 /// On success, release *out_json with boxlite_free_string. On error it is NULL.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn boxlite_network_outbound_status(
     network: *mut CBoxNetworkHandle,
-    include_boot: u8,
+    read_mode: u8,
     out_json: *mut *mut c_char,
     out_error: *mut CBoxliteError,
 ) -> BoxliteErrorCode {
     unsafe {
         read_json(network, out_json, out_error, |network| {
-            let mode = match include_boot {
+            let mode = match read_mode {
                 0 => ReadMode::Status,
                 1 => ReadMode::Recovery,
+                2 => ReadMode::Snapshot,
                 _ => {
                     return Err(BoxliteError::InvalidArgument(
-                        "include_boot must be 0 or 1".into(),
+                        "read_mode must be 0, 1 or 2".into(),
                     ));
                 }
             };

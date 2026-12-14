@@ -58,22 +58,21 @@ const (
 	OutboundPreconditionFailed OutboundReplaceOutcome = "precondition_failed"
 )
 
+// Read modes are part of the private native ABI.
+const (
+	readStatus         C.uint8_t = 0
+	readRecoveryStatus C.uint8_t = 1
+	readSavedSnapshot  C.uint8_t = 2
+)
+
 // OutboundSnapshot reads durable policy and revision without starting a VM.
 func (n *Network) OutboundSnapshot(ctx context.Context) (OutboundSnapshot, error) {
 	var result OutboundSnapshot
-	err := n.readOutbound(ctx, &result, func(handle *C.CBoxNetworkHandle, value **C.char, failure *C.CBoxliteError) C.enum_BoxliteErrorCode {
-		return C.boxlite_network_outbound_snapshot(handle, value, failure)
-	})
+	err := n.readOutbound(ctx, readSavedSnapshot, &result)
 	return result, err
 }
 
-func (n *Network) readOutboundStatus(ctx context.Context, includeBoot C.uint8_t, result any) error {
-	return n.readOutbound(ctx, result, func(handle *C.CBoxNetworkHandle, value **C.char, failure *C.CBoxliteError) C.enum_BoxliteErrorCode {
-		return C.boxlite_network_outbound_status(handle, includeBoot, value, failure)
-	})
-}
-
-func (n *Network) readOutbound(ctx context.Context, result any, read func(*C.CBoxNetworkHandle, **C.char, *C.CBoxliteError) C.enum_BoxliteErrorCode) error {
+func (n *Network) readOutbound(ctx context.Context, mode C.uint8_t, result any) error {
 	if n == nil {
 		return ErrRuntimeClosed
 	}
@@ -88,7 +87,7 @@ func (n *Network) readOutbound(ctx context.Context, result any, read func(*C.CBo
 	var value *C.char
 	var failure C.CBoxliteError
 	defer runtime.KeepAlive(n)
-	code := read(n.handle, &value, &failure)
+	code := C.boxlite_network_outbound_status(n.handle, mode, &value, &failure)
 	defer C.boxlite_free_string(value)
 	if code != C.Ok {
 		return freeError(&failure)
