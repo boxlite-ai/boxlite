@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { DataSource, QueryRunner } from 'typeorm'
 import { Migration1741087887225 } from '../1741087887225-migration'
+import { RetireRegionRunnerScopes1796601600000 } from '../post-deploy/1796601600000-retire-region-runner-scopes-migration'
 import { AddImageCatalog1787100000000 } from './1787100000000-add-image-catalog-migration'
 import { AddImageCatalogApi1787400000000 } from './1787400000000-add-image-catalog-api-migration'
 import { AddRegistryReadScope1790500000000 } from './1790500000000-add-registry-read-scope-migration'
@@ -167,12 +168,16 @@ describeIfDatabase('AddTenantScopes1792497600000 (integration, real Postgres)', 
     }
   })
 
-  it('adds webhook management only to the key enum and rolls it back without changing other grants', async () => {
+  it.each(['before', 'after'])('rolls back webhooks %s Region/Runner scope retirement', async (when) => {
     await migrate('up')
     await new RenameMemberScopes1792728000000().up(queryRunner)
     await new AddCloudAppScopes1793780000000().up(queryRunner)
     await new AddSecretScope1795996800000().up(queryRunner)
     await new AddSecretReadScope1796169600001().up(queryRunner)
+    const retirement = new RetireRegionRunnerScopes1796601600000()
+    const original = await scopes('api_key')
+    if (when === 'after') await retirement.up(queryRunner)
+
     const before = await scopes('api_key')
     const previous = await grants('api_key')
     const webhooks = new AddWebhookScope1797200000000()
@@ -190,8 +195,14 @@ describeIfDatabase('AddTenantScopes1792497600000 (integration, real Postgres)', 
     })
     await webhooks.down(queryRunner)
     expect(await scopes('api_key')).toEqual(before)
+    expect(await scopes('organization_role')).toEqual(before)
     expect(await grants('api_key')).toEqual([previous[0], { name: 'unscoped', permissions: ['read:secrets'] }])
     expect(await grants('organization_role')).toEqual(previous)
+
+    if (when === 'after') {
+      await retirement.down(queryRunner)
+      for (const table of tables) expect(await scopes(table)).toEqual(original)
+    }
   })
 
   it('upgrades write-only secret grants and rolls back read without removing write', async () => {

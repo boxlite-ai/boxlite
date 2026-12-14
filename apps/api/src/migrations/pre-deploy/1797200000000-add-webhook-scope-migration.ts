@@ -8,16 +8,13 @@ export class AddWebhookScope1797200000000 implements MigrationInterface {
   }
 
   async down(runner: QueryRunner): Promise<void> {
-    // PostgreSQL cannot remove one enum label. Preserve the previous order,
-    // including retired labels that can still be present on existing keys.
-    await runner.query(`CREATE TYPE "public"."api_key_permissions_enum_before_webhooks" AS ENUM (
-      'write:registries', 'delete:registries', 'write:templates', 'delete:templates',
-      'write:boxes', 'delete:boxes', 'read:volumes', 'write:volumes', 'delete:volumes',
-      'write:regions', 'delete:regions', 'read:runners', 'write:runners', 'delete:runners',
-      'read:audit_logs', 'read:images', 'delete:images', 'read:registries', 'write:images',
-      'read:members', 'write:members', 'read:apps', 'write:apps', 'delete:apps',
-      'write:secrets', 'read:secrets'
-    )`)
+    // Region and Runner scopes may already be retired by a post-deploy migration.
+    const [{ labels }] = await runner.query(`
+      SELECT string_agg(quote_literal(enumlabel), ', ' ORDER BY enumsortorder) AS labels
+      FROM pg_enum
+      WHERE enumtypid = 'public.api_key_permissions_enum'::regtype AND enumlabel <> 'write:webhooks'
+    `)
+    await runner.query(`CREATE TYPE "public"."api_key_permissions_enum_before_webhooks" AS ENUM (${labels})`)
     await runner.query(`ALTER TABLE "public"."api_key" ALTER COLUMN permissions
       TYPE "public"."api_key_permissions_enum_before_webhooks"[]
       USING array_remove(permissions, 'write:webhooks')::text[]::"public"."api_key_permissions_enum_before_webhooks"[]`)

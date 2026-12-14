@@ -40,6 +40,11 @@ Reverting the pre-deploy migration drops the attribution column and its partial 
 ### Organization webhooks
 
 Every organization uses its ID as the Svix application UID. No backfill is required.
+
+Rolling back pre-deploy migration `1797200000000` removes `write:webhooks` from
+API keys and their permission enum. It preserves all other labels in their
+current order, even if the Region and Runner scopes have already been retired.
+
 Run the post-deploy migration `1797033600000` after all old API instances have
 stopped reading `webhook_initialization`. Dropping this table leaves Svix
 applications and subscriptions intact. Reverting recreates an empty table.
