@@ -4,15 +4,6 @@ One runner service manages many BoxLite VMs and exposes their lifecycle, executi
 
 # BoxLite Runner
 
-## Managed OpenCode
-
-On [provisioned Runners](../infra/docs/runners.md#managed-opencode-on-gcp-dev),
-create adds one read-only host bind for the CLI and service scripts. The Runner
-reserves `/opt/boxlite/agents/opencode` and rejects overlapping user volumes
-before allocating them. A missing installation directory disables provisioning.
-An incomplete installation fails creation. Restore the verified release and
-its `current` link before returning a Runner to service.
-
 ## Memory quotas
 
 Create and recovery `memoryQuota` values are GiB numbers, including exact fractions:
@@ -24,6 +15,17 @@ historical 128 MiB default; HTTP requests must supply at least `0.125` GiB.
 Cloud enforces the same 128 MiB minimum and its organization quotas.
 Upgrade Runners before Cloud starts sending fractional-GiB quotas; older Runners
 decode this field as an integer and reject them.
+
+## Managed OpenCode
+
+On [provisioned Runners](../infra/docs/runners.md#managed-opencode-on-gcp-dev),
+create reserves `/opt/boxlite/agents/opencode` for a read-only host bind.
+Overlapping user volumes and incomplete installs fail creation. A host without
+the installation directory keeps the SDK's image CLI behavior.
+
+The Agent routes call `PrepareOpenCode` before SDK create and lookup.
+Concurrent callers share one preparation per Box. Later calls check again
+so a restarted Box can recover. The SDK handles authentication and sessions.
 
 ## Nested virtualization capability
 

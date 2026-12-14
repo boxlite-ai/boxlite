@@ -66,18 +66,19 @@ case "$*" in
   'service get remote') echo "$REMOTE" ;;
   'service get hostname') echo 0.0.0.0 ;;
   'service get port') echo 47096 ;;
-  'service get password') echo fixture ;;
   'service start') echo started ;;
   *) exit 98 ;;
 esac
 `, { mode: 0o755 })
-  const run = (name: string, remote = 'false') =>
+  const run = (name: string, remote = 'false', home = f.bin, first = f.destination) =>
     spawnSync('sh', [join(f.destination, name), '47096'], {
       encoding: 'utf8',
-      env: { PATH: `${f.bin}:${process.env.PATH}`, HOME: f.bin, REMOTE: remote },
+      env: { PATH: `${first}:${f.bin}:${process.env.PATH}`, HOME: home, REMOTE: remote },
     })
   assert.equal(run('setup.sh', 'true').stdout, 'remote\n')
-  assert.equal(run('setup.sh').stdout, 'stopped\nfixture\n')
+  assert.equal(run('setup.sh').stdout, 'stopped\n')
+  assert.equal(run('setup.sh', 'false', '').status, 78)
+  assert.equal(run('setup.sh', 'false', f.bin, f.bin).status, 78)
   assert.equal(run('start.sh').stdout, 'started\n')
   rmSync(cli)
   for (const name of ['setup.sh', 'start.sh']) {

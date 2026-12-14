@@ -58,7 +58,8 @@ volume accounting and applies to both ordinary and privileged Boxes.
 ```text
 Runner OS policy → verified CLI, license and scripts
 Go Runner → WithBindMountReadOnly → normal VM and container mounts
-agents.create("opencode") → setup.sh → start.sh if needed → Box-local service
+Hosted Create/Get → Go Runner → Box.Exec → setup.sh → start.sh if stopped
+                  → SDK → OpenCode adapter → session
 ```
 
 A cold start reuses the saved bind. A replacement Runner needs the same path
@@ -68,14 +69,16 @@ Privileged processes can change the mount view in their own Box. The host
 export remains read-only. Configuration, session data and credentials stay
 outside the shared directory.
 
-The adapter invokes the mounted scripts through sh and checks the endpoint
-and version. A broken setup or start fails Agent creation without executing a
-CLI from the image. Linux x64, compatible glibc, sh, sed, tr and rm are required.
-Run `make test:integration:managed-opencode` on a provisioned Linux x64 host to
-exercise ordinary and privileged Debian Boxes, a model turn and a cold restart.
-For a local VM, set `BOXLITE_TEST_OPENCODE_RELEASE` to a directory containing
-the guest architecture's verified `opencode`, `LICENSE` and the three guest
-scripts from [runner-opencode](../mdeploy/runner-opencode/).
+The [Runner Agent routes](https://github.com/boxlite-ai/boxlite/pull/3287)
+must call `PrepareOpenCode` before SDK creation and lookup. The Runner runs
+the scripts in the Box and checks the launch address. The SDK uses its own
+shell to read the password, verify the service version and manage sessions.
+A broken script fails preparation before the SDK can use an image CLI.
+
+Run `make test:apps:runner FILTER=OpenCode` for the preparation checks.
+On a provisioned Linux x64 host run
+`BOXLITE_TEST_RUNNER_OPENCODE=1 make test:integration:runner FILTER=TestManagedOpenCode`
+to check the bind, service and SDK session creation before and after a cold start.
 
 ## Build and promote
 

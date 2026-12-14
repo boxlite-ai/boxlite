@@ -1,4 +1,7 @@
 #!/bin/sh
 set -eu
-. "${0%/*}/common.sh"
+dir=${0%/*}
+# shellcheck source=common.sh
+. "$dir/common.sh"
+check_service_env "$dir"
 exec "$dir/opencode" service start 2>&1

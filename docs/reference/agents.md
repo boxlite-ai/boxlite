@@ -58,9 +58,15 @@ on failure.
 On [GCP dev Runners](../../apps/infra/docs/runners.md#managed-opencode-on-gcp-dev),
 the Runner adds a read-only bind for the CLI and service scripts when creating
 ordinary and privileged Boxes. Recreate older Boxes to receive the bind.
-`agents.create("opencode")` runs the mounted setup script and starts the service
-only when needed. A broken script fails the call even when the image has its own CLI.
-The image still needs compatible Linux x64 libraries, `sh`, `sed`, `tr` and `rm`.
+With the hosted Agent routes, the Runner checks the service on create and
+lookup and starts it when needed. A broken script fails the call before the
+SDK attaches. The SDK uses a separate shell to connect.
+
+The default base, Python and Node images get the managed CLI first on PATH.
+For a custom image, provide a writable `HOME` or `XDG_STATE_HOME` and set
+`PATH` in the Box environment so the Runner can prepend the managed directory.
+If omitted, the custom image's own PATH must already resolve the mounted CLI.
+The image needs Linux x64 glibc, AVX2, `sh`, `sed`, `tr`, `rm` and readable `/proc`.
 Provide model configuration, credentials and network access as usual.
 
 ### OpenCode on a local runtime

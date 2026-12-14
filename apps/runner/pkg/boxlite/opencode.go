@@ -4,6 +4,7 @@ package boxlite
 
 import (
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,6 +16,36 @@ import (
 )
 
 const openCodeTarget = "/opt/boxlite/agents/opencode"
+
+// The SDK opens a new shell after preparation. Both shells must resolve
+// the same CLI and service registration. Only supply image defaults we know.
+func openCodeEnv(box dto.CreateBoxDTO) map[string]string {
+	env := make(map[string]string)
+	maps.Copy(env, box.Env)
+	image, _, _ := strings.Cut(box.Image, "@")
+	image, _, _ = strings.Cut(image, ":")
+	switch image {
+	case "ghcr.io/boxlite-ai/boxlite-agent-base", "ghcr.io/boxlite-ai/boxlite-agent-python", "ghcr.io/boxlite-ai/boxlite-agent-node":
+		if _, supplied := env["PATH"]; !supplied {
+			env["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+		}
+		if _, supplied := env["HOME"]; !supplied {
+			switch box.RunAsUser {
+			case "", "boxlite":
+				env["HOME"] = "/home/boxlite"
+			case "root", "0":
+				env["HOME"] = "/root"
+			}
+		}
+	}
+	if path, supplied := env["PATH"]; supplied && !strings.HasPrefix(path+":", openCodeTarget+":") {
+		env["PATH"] = openCodeTarget
+		if path != "" {
+			env["PATH"] += ":" + path
+		}
+	}
+	return env
+}
 
 // OS policy verifies the bytes. Only root may replace the release or its link.
 // Save the stable path so a cold start can use a replacement Runner's release.
