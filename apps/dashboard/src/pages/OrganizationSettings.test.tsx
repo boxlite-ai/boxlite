@@ -223,6 +223,7 @@ describe('Organization settings', () => {
     const request = mocks.api.webhooksApi.webhookControllerGetAppPortalAccess
     request
       .mockRejectedValueOnce(new BoxliteError('Unavailable', { statusCode: 503 }))
+      // eslint-disable-next-line no-script-url -- Verify the portal rejects a script URL before navigating the tab.
       .mockResolvedValueOnce({ data: { url: 'javascript:void(0)' } })
     await renderPage('/dashboard/settings?tab=settings')
     const button = document.querySelector<HTMLButtonElement>('[aria-labelledby="webhook"] button')
