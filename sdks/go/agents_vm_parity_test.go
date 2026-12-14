@@ -145,6 +145,32 @@ func (f *goAgentVMFixture) get(a *Agent, id string) *AgentTurn {
 	}
 	return turn
 }
+func (f *goAgentVMFixture) waitForStatus(a *Agent, id string, want AgentTurnStatus) *AgentTurnState {
+	f.t.Helper()
+	ctx, cancel := context.WithTimeout(f.ctx, 30*time.Second)
+	defer cancel()
+	poll := time.NewTicker(250 * time.Millisecond)
+	defer poll.Stop()
+	for {
+		turn, err := a.GetTurn(ctx, id)
+		if err != nil {
+			f.t.Fatalf("read turn %s waiting for %s: %v", id, want, err)
+		}
+		state := f.snapshot(turn)
+		turn.native.release()
+		if state.Status == want {
+			return state
+		}
+		if state.Result != nil {
+			f.t.Fatalf("turn %s finished before %s: %+v", id, want, state.Result)
+		}
+		select {
+		case <-ctx.Done():
+			f.t.Fatalf("turn %s stayed at %s while waiting for %s: %v", id, state.Status, want, ctx.Err())
+		case <-poll.C:
+		}
+	}
+}
 func (f *goAgentVMFixture) pid() string {
 	f.t.Helper()
 	pid := f.shell("sed -n 's/.*\"pid\":\\([0-9][0-9]*\\).*/\\1/p' " + goAgentServiceRecord)
@@ -372,9 +398,41 @@ func goAgentPermissionBoundaries(f *goAgentVMFixture) {
 			f.t.Fatalf("denied read %s leaked: %q", file, text)
 		}
 	}
-	f.wait(f.send(a, "ASK please"))
+	questionID := f.snapshot(f.send(a, "ASK please")).ID
+	question := f.waitForStatus(a, questionID, AgentTurnWaitingInput)
+	var requestID string
+	for _, request := range question.Requests {
+		if _, ok := request.Kind.(AgentQuestion); ok {
+			requestID = request.ID
+			break
+		}
+	}
+	if requestID == "" {
+		f.t.Fatalf("turn %s has no question: %+v", questionID, question.Requests)
+	}
+	answered, err := a.Respond(f.ctx, requestID, AgentAnswer{Text: "A"}, AgentControlOptions{})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	if got := f.snapshot(answered).ID; got != questionID {
+		f.t.Fatalf("answer returned turn %s, want %s", got, questionID)
+	}
+	if text := f.wait(answered).Text; text != "after tool" {
+		f.t.Fatalf("answered turn result=%q", text)
+	}
 	if text := f.wait(f.send(a, "and then")).Text; text != "pong: and then" {
 		f.t.Fatalf("question blocked later work: %q", text)
+	}
+
+	slow := f.send(a, "SLOW")
+	slowID := f.snapshot(slow).ID
+	f.waitForStatus(a, slowID, AgentTurnRunning)
+	receipt, err := slow.Steer(f.ctx, "SLOW with the new direction", AgentControlOptions{})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	if receipt.Status != AgentSteeringAccepted || receipt.TurnID != slowID {
+		f.t.Fatalf("steering receipt for turn %s: %+v", slowID, receipt)
 	}
 }
 func goAgentFrozenService(f *goAgentVMFixture) {
