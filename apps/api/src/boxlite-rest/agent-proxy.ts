@@ -1,6 +1,6 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
 
-import type { Agent } from 'node:http'
+import type { Agent, IncomingMessage } from 'node:http'
 import { applyDecorators, Get, Post, type RawBodyRequest } from '@nestjs/common'
 import type { NextFunction, Request, Response } from 'express'
 import { createProxyMiddleware, fixRequestBody } from 'http-proxy-middleware'
@@ -37,6 +37,18 @@ interface AgentRunner {
 
 const runner = Symbol('agent runner')
 
+function rewriteCreatedLocation(upstream: IncomingMessage, req: Request) {
+  const location = upstream.headers.location
+  if (req.method !== 'POST' || upstream.statusCode !== 201 || !location) return
+
+  const member = /^\/v1\/boxes\/[^/]+\/agents\/(?:[^/]+\/turns\/)?([^/?#\\]+)$/.exec(location)?.[1]
+  const collection = /\/(agents|turns)(\/?)$/i.exec(req.originalUrl.split('?', 1)[0])
+  if (!member || !collection || /^(?:\.|%2e){1,2}$/i.test(member)) return
+
+  // The requester resolves this reference under its own API prefix and Box path.
+  upstream.headers.location = collection[2] ? './' + member : collection[1] + '/' + member
+}
+
 export function createAgentProxy() {
   const proxy = createProxyMiddleware<RawBodyRequest<Request> & { [runner]: AgentRunner }, Response>({
     router(req, _res, options) {
@@ -62,7 +74,8 @@ export function createAgentProxy() {
         }
         fixRequestBody(upstream, req)
       },
-      proxyRes(upstream, _req, res) {
+      proxyRes(upstream, req, res) {
+        rewriteCreatedLocation(upstream, req)
         const mediaType = upstream.headers['content-type']?.split(';', 1)[0].trim().toLowerCase()
         if (mediaType !== 'text/event-stream') return
         // httpxy copies the upstream status and headers synchronously after this event.

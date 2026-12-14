@@ -13,6 +13,7 @@ import { getRedisConnectionToken } from '@nestjs-modules/ioredis'
 import { AUDIT_CONTEXT_KEY } from '../audit/decorators/audit.decorator'
 import { CombinedAuthGuard } from '../auth/combined-auth.guard'
 import { BoxAutoResumeService } from '../box/services/box-auto-resume.service'
+import { billingAdmission } from '../box/services/billing-admission'
 import { BoxService } from '../box/services/box.service'
 import { RunnerService } from '../box/services/runner.service'
 import { BodyParserErrorModule } from '../common/modules/body-parser-error.module'
@@ -46,6 +47,7 @@ describe('hosted Agent proxy', () => {
   let calls: number
   const running = {
     id: 'real-box',
+    organizationId: 'org',
     runnerId: 'runner',
     state: 'started',
     desiredState: 'started',
@@ -120,6 +122,78 @@ describe('hosted Agent proxy', () => {
     await app?.close()
     runner?.closeAllConnections()
     if (runner?.listening) await new Promise<void>((resolve) => runner.close(() => resolve()))
+  })
+  afterEach(() => billingAdmission.replace([]))
+
+  it.each(['', '/a/turns', '/a/turns/t/steer', '/a/requests/r/respond'])(
+    'refuses new Agent work on a billing-blocked Box at agents%s',
+    async (suffix) => {
+      billingAdmission.replace(['org'])
+      const result = await fetch(base + suffix, { method: 'POST' })
+      expect(result.status).toBe(403)
+      expect(calls).toBe(0)
+    },
+  )
+
+  it('refuses new Agent work when billing blocks during Box readiness', async () => {
+    lookup.mockResolvedValue({ ...running, state: 'stopped', desiredState: 'stopped', autoResume: true })
+    const entered = deferred<void>()
+    const ready = deferred<void>()
+    resume.mockImplementationOnce(() => {
+      entered.resolve()
+      return ready.promise
+    })
+    const result = fetch(base + '/a/turns', { method: 'POST', signal: AbortSignal.timeout(5000) })
+    await entered.promise
+    billingAdmission.replace(['org'])
+    ready.resolve()
+    expect((await result).status).toBe(403)
+    expect(calls).toBe(0)
+  })
+
+  it('allows Agent cleanup on a running Box when billing is blocked', async () => {
+    billingAdmission.replace(['org'])
+    for (const suffix of ['/a/close', '/a/turns/t/interrupt']) {
+      expect((await fetch(base + suffix, { method: 'POST' })).status).toBe(200)
+    }
+    expect(calls).toBe(2)
+    expect(activity).not.toHaveBeenCalled()
+  })
+
+  it('preserves insufficient balance when automatic resume is blocked', async () => {
+    billingAdmission.replace(['org'])
+    lookup.mockResolvedValue({ ...running, state: 'stopped', desiredState: 'stopped', autoResume: true })
+    const blocked = await fetch(base + '/a')
+    expect(blocked.status).toBe(403)
+    expect(await blocked.json()).toMatchObject({
+      error: { type: 'InsufficientBalanceError', code: 'insufficient_balance' },
+    })
+    expect(resume).not.toHaveBeenCalled()
+    expect(calls).toBe(0)
+  })
+
+  it.each([
+    ['', '/a%2Bb'],
+    ['/a%2Bb/turns', '/a%2Bb/turns/t%25'],
+    ['/a%2Bb/turns/', '/a%2Bb/turns/t%25'],
+  ])('returns a followable Location after creating at agents%s', async (suffix, member) => {
+    const runnerLocation = '/v1/boxes/real-box/agents' + member
+    reply = (req, res) => {
+      if (req.method === 'POST') res.writeHead(201, { location: runnerLocation })
+      res.end(req.url)
+    }
+    const created = await fetch(base + suffix + '?trace=create', { method: 'POST' })
+    expect(created.status).toBe(201)
+    const location = created.headers.get('location')
+    assert(location)
+    const target = new URL(location, created.url)
+    const followed = await fetch(target)
+    expect(followed.status).toBe(200)
+    expect(await followed.text()).toBe(runnerLocation)
+    expect(target.href).toBe(base + member)
+    const externalRequest = new URL(created.url)
+    externalRequest.pathname = externalRequest.pathname.replace(/^\/api/, '')
+    expect(new URL(location, externalRequest).pathname).toBe(target.pathname.replace(/^\/api/, ''))
   })
 
   it('keeps event streams off the connection pool used for Agent control requests', async () => {

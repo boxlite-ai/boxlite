@@ -21,6 +21,14 @@ Cloud JSON requests have a 100 KB limit.
 
 Agent requests wait for automatic resume when enabled. A stopped Box with
 automatic resume disabled returns HTTP 409 before the Runner receives the call.
+Creating an agent, sending or steering a turn, and responding to a request
+require billing admission. A billing block returns HTTP 403 with
+`insufficient_balance` before the API forwards the operation. A running Box
+still accepts requests to close an agent or interrupt a turn.
+
+For a created agent or turn, resolve the `Location` header against the request
+URL. For example, a POST to the Box's `/agents` collection can return
+`agents/ses_example` as the new resource's relative path.
 
 Keep the events subscription open
 while a turn runs to keep the Box active for AutoStop. Disconnecting stops

@@ -298,8 +298,9 @@ export class BoxliteProxyController {
   ) {}
 
   @AgentRoute(Post, '', AuditAction.CREATE_AGENT)
+  @UseGuards(BillingAdmissionGuard)
   createAgent(@Req() req: Request, @Res() res: Response, @Next() next: NextFunction) {
-    return this.proxyAgent(req, res, next)
+    return this.proxyAgent(req, res, next, { policy: GUEST_WORK })
   }
 
   @AgentRoute(Get, '/:agentId')
@@ -313,8 +314,9 @@ export class BoxliteProxyController {
   }
 
   @AgentRoute(Post, '/:agentId/turns', AuditAction.SEND_AGENT_TURN)
+  @UseGuards(BillingAdmissionGuard)
   sendAgentTurn(@Req() req: Request, @Res() res: Response, @Next() next: NextFunction) {
-    return this.proxyAgent(req, res, next)
+    return this.proxyAgent(req, res, next, { policy: GUEST_WORK })
   }
 
   @AgentRoute(Get, '/:agentId/turns/:turnId')
@@ -324,17 +326,19 @@ export class BoxliteProxyController {
 
   @AgentRoute(Get, '/:agentId/events')
   getAgentEvents(@Req() req: Request, @Res() res: Response, @Next() next: NextFunction) {
-    return this.proxyAgent(req, res, next, true)
+    return this.proxyAgent(req, res, next, { transfer: true })
   }
 
   @AgentRoute(Post, '/:agentId/requests/:requestId/respond', AuditAction.RESPOND_AGENT_REQUEST)
+  @UseGuards(BillingAdmissionGuard)
   respondAgentRequest(@Req() req: Request, @Res() res: Response, @Next() next: NextFunction) {
-    return this.proxyAgent(req, res, next)
+    return this.proxyAgent(req, res, next, { policy: GUEST_WORK })
   }
 
   @AgentRoute(Post, '/:agentId/turns/:turnId/steer', AuditAction.STEER_AGENT_TURN)
+  @UseGuards(BillingAdmissionGuard)
   steerAgentTurn(@Req() req: Request, @Res() res: Response, @Next() next: NextFunction) {
-    return this.proxyAgent(req, res, next)
+    return this.proxyAgent(req, res, next, { policy: GUEST_WORK })
   }
 
   @AgentRoute(Post, '/:agentId/turns/:turnId/interrupt', AuditAction.INTERRUPT_AGENT_TURN)
@@ -342,7 +346,12 @@ export class BoxliteProxyController {
     return this.proxyAgent(req, res, next)
   }
 
-  private proxyAgent(req: Request, res: Response, next: NextFunction, stream = false) {
+  private proxyAgent(
+    req: Request,
+    res: Response,
+    next: NextFunction,
+    { policy = USER_OPERATION, transfer = false }: { policy?: ProxyActivityPolicy; transfer?: boolean } = {},
+  ) {
     // Express supplies the registered template and decoded path parameters.
     const template: string = req.route.path
     const suffix = template.slice(template.lastIndexOf('/:boxId/agents') + '/:boxId'.length)
@@ -355,8 +364,8 @@ export class BoxliteProxyController {
       req,
       res,
       next,
-      USER_OPERATION,
-      { agent: true, admit: requireExecReady, transfer: stream },
+      policy,
+      { agent: true, admit: requireExecReady, transfer },
     )
   }
 

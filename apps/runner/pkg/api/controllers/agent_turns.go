@@ -57,11 +57,12 @@ func (lookup agentBoxLookup) respond(c *gin.Context) {
 func invalidAgentInput(c *gin.Context, err error) {
 	closeUnreadAgentBody(c)
 	var limit *http.MaxBytesError
-	if errors.As(err, &limit) {
-		writeAgentError(c, err)
-		return
+	if !errors.As(err, &limit) {
+		err = &boxlite.Error{Code: boxlite.ErrInvalidArgument, Message: err.Error()}
 	}
-	writeAgentError(c, &boxlite.Error{Code: boxlite.ErrInvalidArgument, Message: err.Error()})
+	// The read deadline can cancel the request before we write the validation response.
+	status, body := agentError(err, c.GetHeader("X-Request-Id"))
+	c.JSON(status, body)
 }
 
 func (lookup agentBoxLookup) writeTurn(c *gin.Context, status int, operation func(context.Context, *boxlite.Agent) (*boxlite.AgentTurn, error)) {

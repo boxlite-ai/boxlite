@@ -19,6 +19,7 @@ import {
 } from '@nestjs/common'
 import { ThrottlerException } from '@nestjs/throttler'
 import { FailedAuthTrackerService } from '../auth/failed-auth-tracker.service'
+import { INSUFFICIENT_BALANCE_CODE } from '../box/errors/insufficient-balance.error'
 import { isAgentApiPath } from '../boxlite-rest/agent-path'
 
 const API_ERRORS: Record<number, [string, string]> = {
@@ -115,11 +116,14 @@ export class AllExceptionsFilter implements ExceptionFilter {
     }
 
     if (isAdminApi || isAgentApi) {
-      const [type, code] = API_ERRORS[statusCode] ?? ['InternalError', 'internal']
+      const [type, apiCode] =
+        isAgentApi && code === INSUFFICIENT_BALANCE_CODE
+          ? ['InsufficientBalanceError', code]
+          : (API_ERRORS[statusCode] ?? ['InternalError', 'internal'])
       const requestId = response.getHeader('X-Request-Id') ?? (isAgentApi ? request.get('X-Request-Id') : undefined)
-      response
-        .status(statusCode)
-        .json({ error: { message, type, code, ...(typeof requestId === 'string' ? { request_id: requestId } : {}) } })
+      response.status(statusCode).json({
+        error: { message, type, code: apiCode, ...(typeof requestId === 'string' ? { request_id: requestId } : {}) },
+      })
       return
     }
 
