@@ -85,17 +85,6 @@ export class McpCatalog {
     return [...this.operations.values()]
   }
 
-  /** Operations whose id, path or summary contains `search` (case-insensitive). */
-  search(search?: string): McpOperation[] {
-    const needle = search?.trim().toLowerCase()
-    if (!needle) {
-      return this.all()
-    }
-    return this.all().filter((op) =>
-      [op.operationId, op.path, op.summary].some((field) => field.toLowerCase().includes(needle)),
-    )
-  }
-
   private addDocument(doc: OpenApiDocument, toRoute: (path: string) => string, admit: (id: string) => boolean): void {
     const resolve = refResolver(doc, { 'box.openapi.yaml': this.sources.box, 'admin.openapi.yaml': this.sources.admin })
     for (const [path, item] of Object.entries((doc.paths ?? {}) as Record<string, Record<string, unknown>>)) {

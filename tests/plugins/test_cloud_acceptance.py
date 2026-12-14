@@ -21,6 +21,24 @@ class CloudAcceptanceTests(unittest.TestCase):
     def setUp(self):
         self.client = acceptance.McpClient('synthetic-test-key')
 
+    def test_inventory_is_checked_before_creating_a_box(self):
+        names = ['createBox', 'listBoxes', 'getBox', 'startBox', 'stopBox', 'removeBox',
+                 'startExecution', 'getExecution', 'uploadFiles', 'downloadFiles']
+        generic = ['list_api_endpoints', 'get_api_endpoint_schema', 'read_api_endpoint', 'write_api_endpoint']
+        for inventory in (names, names + generic, names[:-1], names + ['getBox']):
+            with self.subTest(inventory=inventory):
+                tools = [{'name': name, 'title': name} for name in inventory]
+                with patch.object(self.client, 'connect', return_value=tools), patch.object(
+                    self.client, 'call', side_effect=RuntimeError('creation reached')
+                ) as call:
+                    valid = inventory == names
+                    with self.assertRaisesRegex(RuntimeError, 'creation reached' if valid else 'Unexpected MCP tools'):
+                        acceptance.exercise(self.client, {})
+                    if valid:
+                        self.assertEqual(call.call_args.args[0], 'createBox')
+                    else:
+                        call.assert_not_called()
+
     def test_empty_or_header_injected_key_is_rejected_before_network(self):
         for key in ('', None, 'key\r\nInjected: value', ' '):
             with self.assertRaises(ValueError):
