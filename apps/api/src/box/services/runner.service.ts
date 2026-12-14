@@ -96,12 +96,9 @@ export class RunnerService {
   // A global epoch bounds memory and prevents any invalidated in-flight read
   // from repopulating a local cache. Unrelated loads may merely lose one fill.
   private runnerLookupGeneration = 0
-  /**
-   * POC: per-process monotonic counter for deterministic round-robin selection.
-   * Never reset on eligible-set changes; `% candidates.length` is taken at use
-   * time, so a counter value keeps stepping evenly over whatever set is current.
-   * Seeded lazily on first use from the instance identity.
-   */
+  // Each deployment serves one region. A shared counter can skip runners
+  // when different candidate sets interleave. Revisit counter sharing once
+  // the multi-region routing and deployment strategy is defined.
   private rrCounter: number | undefined
 
   constructor(
@@ -949,11 +946,8 @@ export class RunnerService {
   }
 
   /**
-   * Picks one runner from the eligible set via per-process round-robin (POC):
-   * candidates are ordered by id — a stable key, so the counter's index keeps
-   * pointing at the same runner while the eligible set is unchanged — and a
-   * monotonic counter steps through them, spreading assignment evenly within
-   * one API replica. The seeded start offset decorrelates replicas.
+   * Ordering by ID keeps score changes from disrupting round-robin selection
+   * while consecutive calls on this replica have the same candidate set.
    */
   @WithInstrumentation('box.runner_select')
   async getRandomAvailableRunner(params: GetRunnerParams): Promise<Runner> {

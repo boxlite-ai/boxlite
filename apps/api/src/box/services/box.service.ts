@@ -521,7 +521,9 @@ export class BoxService {
 
           if (warmPoolBox) {
             checkBillingAdmission()
-            return await this.assignWarmPoolBox(warmPoolBox, createBoxDto, organization, ctx, resolvedOptions)
+            const claimed = await this.assignWarmPoolBox(warmPoolBox, createBoxDto, organization, ctx, resolvedOptions)
+            if (claimed.runnerId) otelTrace.getActiveSpan()?.setAttribute('box.runner_id', claimed.runnerId)
+            return claimed
           }
         }
       }

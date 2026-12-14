@@ -3094,12 +3094,6 @@ Timing boundaries matter:
 - `box_state_notification_publish_duration` records when the Redis publish Promise settles, although the notification handler does not await it.
 - `secret_store_auth_duration` applies only to Google identity acquisition, not a configured development token. Secret Server spans retain operation status but suppress raw exception messages and stack traces.
 - `filestore_lookup_duration` covers the actual Filestore lookup, rather than a cache hit.
-
-### Runner selection attribution
-
-Runner selection (`box.runner_select`), assignment persistence (`box.persist_available_runner`), and the create roots (`box.service_create`, `box.warm_pool_claim`) tag a `box.runner_id` span attribute, so per-runner assignment counts are queryable directly from traces.
-
-Selection is deterministic round-robin: `findAvailableRunners` still gates membership by availability score, the gated candidates are ordered by `id` — a stable key, so a counter step keeps pointing at the same runner while the eligible set is unchanged — and a per-process monotonic counter steps through them. Consecutive creates within one replica therefore spread evenly across the eligible set, and the seeded start offsets decorrelate replicas for the same effect across instances. Each replica seeds its counter start from its instance identity (`CLOUDRUN_INSTANCE_ID`, else a generated UUID); restarts reseed. The counter is per-process and never reset when the eligible set changes: the modulo is taken per selection over the current set, and a shrinking or growing set keeps distributing consecutive picks evenly.
 - `secret_credential_issue_duration` records one issuance once, including when the public method opens its own transaction.
 
 Create entry tracing also covers `auth.api_key_validate`, `auth.organization_access`, `audit.request_prepare`, warm-pool work, `box.repository_insert`, Region lookup, organization nested-virtualization lookup, and Commerce resource-limit resolution. `DatabaseTelemetry` exposes PostgreSQL pool counts as `db_pool_connections_total`, `db_pool_connections_idle`, and `db_pool_requests_waiting`, plus `db_pool_connection_wait_duration` for pool acquisition. TypeORM query-cache reads use `typeorm.query_cache_read` and report `hit`, `miss`, or `stale`; these metrics observe the existing main-branch storage behavior without changing transaction or insert boundaries.
@@ -3109,3 +3103,17 @@ With `OTEL_ENABLED=true`, the API starts its SDK before importing Nest and creat
 Run `make test:apps:api TEST_FILES='create-box-instrumentation|api-timing-traces|proxy-telemetry|boxlite-proxy.controller|boxlite-ws-proxy.service|database-telemetry|cache-metrics|api-request-telemetry|tracing-startup'` to verify the real in-memory OpenTelemetry histogram contracts, including asynchronous publish, transaction recursion, create/exec parentage, response completion, upstream connection/TTFB/error/timeout, WebSocket denial/handshake/socket termination, trace propagation, client disconnects, database pool/cache/transaction behavior, and HTTP request roots.
 
 The Backoffice OpenAPI reader is intentionally restricted to `otel_logs`; the added spans and histograms do not become queryable through that account. Querying them requires Backoffice support and a separately approved least-privilege reader for `otel_traces` and `otel_metrics_histogram`. See [the ClickHouse access guide](../infra/docs/clickhouse.md#query-scope-for-latency-measurements). A `503` from `/v1/telemetry/query` is an external Backoffice capability/configuration issue, not something the API's OTLP exporter can enable.
+
+### Runner selection attribution
+
+To count successful creates per runner, group successful `box.service_create` spans by `box.runner_id`.
+This includes warm-pool claims. Count `box.runner_select` separately: it records a selection before
+persistence, and a warm-pool hit reuses a runner without selecting one. The `box.persist_available_runner`
+and `box.warm_pool_claim` child spans identify the runner involved in each attempt.
+
+`findAvailableRunners` returns up to ten eligible runners ranked by availability score.
+Each API replica sorts them by ID and cycles through them from a randomized starting position.
+Consecutive selections on one replica rotate evenly while the candidate set stays the same.
+Interleaving different sets can skip runners because they share a counter.
+The current deployment uses a single region. Revisit counter sharing when the multi-region
+routing and deployment strategy is defined.
