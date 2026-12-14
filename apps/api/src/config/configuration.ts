@@ -744,9 +744,7 @@ const configuration = {
     // interval for liveness visibility in structured logs. Do not enable in
     // tests or with skipConnections=true: a ping on a lazy client triggers a
     // real connect.
-    pingIntervalMs: process.env.REDIS_PING_INTERVAL_MS
-      ? parseInt(process.env.REDIS_PING_INTERVAL_MS, 10)
-      : 0,
+    pingIntervalMs: process.env.REDIS_PING_INTERVAL_MS ? parseInt(process.env.REDIS_PING_INTERVAL_MS, 10) : 0,
   },
   posthog: {
     apiKey: process.env.POSTHOG_API_KEY,

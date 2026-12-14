@@ -379,9 +379,7 @@ describe('BoxliteBoxController creation diagnostics', () => {
     )
     const auth = { role: 'admin', organization: { id: 'org-1' }, organizationId: 'org-1' } as any
 
-    await expect(
-      controller.createBox(auth, { image: 'alpine:latest' } as any, Context.user()),
-    ).rejects.toBeDefined()
+    await expect(controller.createBox(auth, { image: 'alpine:latest' } as any, Context.user())).rejects.toBeDefined()
 
     expect(boxStateWaiter.waitForStarted).toHaveBeenCalledTimes(1)
     const initialBox = boxStateWaiter.waitForStarted.mock.calls[0][4]

@@ -61,7 +61,9 @@ describe('RunnerService.findAvailableRunners lookup write-through', () => {
   it('skips the backfill when an invalidation raced the candidate read', async () => {
     const service = serviceWithRunners(rows)
     let resolveFind!: (rows: Runner[]) => void
-    service.runnerRepository.find = jest.fn().mockImplementation(() => new Promise((resolve) => (resolveFind = resolve)))
+    service.runnerRepository.find = jest
+      .fn()
+      .mockImplementation(() => new Promise((resolve) => (resolveFind = resolve)))
 
     const pending = service.findAvailableRunners({ availabilityScoreThreshold: 1 })
     await new Promise((resolve) => setImmediate(resolve))
