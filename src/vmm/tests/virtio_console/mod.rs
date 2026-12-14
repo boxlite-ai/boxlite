@@ -16,10 +16,10 @@ use std::{
     time::Duration,
 };
 
-use virtio_queue::{Queue, QueueT, desc::split::Descriptor};
+use virtio_queue::{Queue, QueueState, QueueT, desc::split::Descriptor};
 use vm_memory::{Bytes, GuestAddress};
 
-use super::{ConsoleSnapshot, VirtioConsole};
+use super::{SPEC, VirtioConsole};
 use crate::{
     devices::console::ConsoleWorker,
     events::EventLoop,
@@ -27,7 +27,8 @@ use crate::{
     virtio::{
         ActivationContext, DeviceError, DeviceEvent, DeviceSnapshot, EventError, EventRegistrar,
         EventSource, FeatureError, RestoreContext, SnapshotError, SnapshotSupport, SourceId,
-        VirtioDevice, VirtioInterrupt, queue::VirtQueues,
+        VirtioDevice, VirtioDeviceSnapshot, VirtioInterrupt,
+        queue::{QueueSnapshot, VirtQueues},
     },
 };
 
@@ -291,15 +292,23 @@ fn kick(device: &mut VirtioConsole) -> Result<(), DeviceError> {
     device.on_event(DeviceEvent::QueueKick(1))
 }
 
-fn restore_context(guest: &Guest, event_idx: bool) -> RestoreContext {
+fn restore_context(guest: &Guest, queues: &[QueueSnapshot], event_idx: bool) -> RestoreContext {
+    let states: Vec<QueueState> = queues.iter().cloned().map(QueueState::from).collect();
+    let queues = VirtQueues::restore(
+        &states,
+        SPEC.queue_max,
+        event_idx,
+        false,
+        Arc::clone(&guest.memory).into(),
+    )
+    .unwrap();
     RestoreContext {
         memory: Arc::clone(&guest.memory).into(),
+        queues,
         interrupt: guest.interrupt.clone(),
         events: Arc::new(Registrar),
         waker: Arc::new(|| {}),
         sender: EventLoop::new().unwrap().sender(),
-        event_idx,
-        indirect: false,
     }
 }
 
@@ -852,9 +861,10 @@ fn snapshot_round_trips_queue_cursors_and_continues_tx_on_the_restored_port() {
     source.quiesce().unwrap();
 
     let saved = source.save_state().unwrap();
-    assert_eq!(saved.format, u32::from_le_bytes(*b"VCON"));
-    assert_eq!(saved.version, 1);
-    let decoded: DeviceSnapshot =
+    assert_eq!(saved.device.format, u32::from_le_bytes(*b"VCON"));
+    assert_eq!(saved.device.version, 1);
+    assert!(saved.device.payload.is_empty());
+    let decoded: VirtioDeviceSnapshot =
         postcard::from_bytes(&postcard::to_allocvec(&saved).unwrap()).unwrap();
     source_worker.finish();
     let one_port = Arc::strong_count(&guest.memory);
@@ -865,7 +875,10 @@ fn snapshot_round_trips_queue_cursors_and_continues_tx_on_the_restored_port() {
     let (writer, mut restored_worker) = ConsoleWorker::spawn(Box::new(taken.clone()), 64).unwrap();
     let mut restored = VirtioConsole::new(writer);
     restored
-        .restore_state(decoded, restore_context(&guest, false))
+        .restore_state(
+            decoded.device,
+            restore_context(&guest, &decoded.queues, false),
+        )
         .unwrap();
     assert!(Arc::strong_count(&guest.memory) > 2);
 
@@ -935,63 +948,79 @@ fn restore_state_rejects_bad_envelopes_and_keeps_the_port_inactive() {
     let event_idx_valid = event_idx_source.save_state().unwrap();
     event_idx_worker.finish();
 
-    let (mut unready, _) = postcard::take_from_bytes::<ConsoleSnapshot>(&valid.payload).unwrap();
-    unready.queues[1].ready = false;
+    let mut unready_queues = valid.queues.clone();
+    unready_queues[1].ready = false;
 
-    for (bad, event_idx, expected_reason) in [
+    for (bad, queues, expected_reason) in [
         (
             DeviceSnapshot {
                 format: u32::from_le_bytes(*b"BAD!"),
-                ..valid.clone()
+                ..valid.device.clone()
             },
-            false,
+            &valid.queues,
             "invalid virtio-console snapshot format",
         ),
         (
             DeviceSnapshot {
-                version: valid.version + 1,
-                ..valid.clone()
+                version: valid.device.version + 1,
+                ..valid.device.clone()
             },
-            false,
+            &valid.queues,
             "unsupported virtio-console snapshot version",
         ),
         (
             DeviceSnapshot {
                 payload: vec![0; 257],
-                ..valid.clone()
+                ..valid.device.clone()
             },
-            false,
+            &valid.queues,
             "oversized virtio-console snapshot payload",
         ),
         (
             DeviceSnapshot {
-                payload: [valid.payload.clone(), vec![0x99]].concat(),
-                ..valid.clone()
+                payload: [valid.device.payload.clone(), vec![0x99]].concat(),
+                ..valid.device.clone()
             },
-            false,
+            &valid.queues,
             "trailing bytes in virtio-console snapshot",
         ),
         (
-            DeviceSnapshot {
-                payload: postcard::to_allocvec(&unready).unwrap(),
-                ..valid.clone()
-            },
-            false,
+            valid.device.clone(),
+            &unready_queues,
             "virtio-console snapshot TX queue is not ready",
         ),
-        // A restore context without EVENT_IDX must not rebuild rings that
-        // were saved with it.
-        (event_idx_valid, false, "virtio queue event_idx mismatch"),
     ] {
         let (writer, mut sink) = ConsoleWorker::spawn(Box::new(Taken::default()), 64).unwrap();
         let mut target = VirtioConsole::new(writer);
         assert_eq!(
-            target.restore_state(bad, restore_context(&guest, event_idx)),
+            target.restore_state(bad, restore_context(&guest, queues, false)),
             Err(DeviceError::NeedsReset(expected_reason))
         );
         assert!(target.activation.is_none());
         sink.finish();
     }
+
+    // A restore context without EVENT_IDX must not rebuild rings that were
+    // saved with it (enforced at the transport/queue restore boundary).
+    let event_idx_states: Vec<QueueState> = event_idx_valid
+        .queues
+        .iter()
+        .cloned()
+        .map(QueueState::from)
+        .collect();
+    assert_eq!(
+        VirtQueues::restore(
+            &event_idx_states,
+            SPEC.queue_max,
+            false,
+            false,
+            Arc::clone(&guest.memory).into(),
+        )
+        .err(),
+        Some(SnapshotError::InvalidState(
+            "virtio queue event_idx mismatch"
+        ))
+    );
 
     // An active port refuses a restore and keeps its own queues.
     let (writer, mut sink) = ConsoleWorker::spawn(Box::new(Taken::default()), 64).unwrap();
@@ -1000,7 +1029,7 @@ fn restore_state_rejects_bad_envelopes_and_keeps_the_port_inactive() {
         .activate(guest.activation(false, true, false))
         .unwrap();
     assert_eq!(
-        active.restore_state(valid, restore_context(&guest, true)),
+        active.restore_state(valid.device, restore_context(&guest, &valid.queues, false)),
         Err(DeviceError::NeedsReset(
             "virtio-console device is already active"
         ))
