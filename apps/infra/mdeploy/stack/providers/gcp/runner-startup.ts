@@ -12,7 +12,7 @@ export type StartupContext = {
   phase: RunnerPhase
   resources: DeployedResource[]
   preview?: boolean
-  manualBoot?: ReadonlyMap<string, string>
+  manualBoot?: { scripts: ReadonlyMap<string, string>; retainGrant: boolean }
   manualPolicy?: ManualPolicy
 }
 
@@ -89,7 +89,7 @@ export function startupScript(vm: DeployedResource | undefined, context: Startup
   const publishing = context.phase === 'boot' || context.phase === 'full'
   if (publishing && legacy === undefined) {
     if (!context.manualBoot) return $util.secret(candidate())
-    const script = context.manualBoot.get(vm.urn)
+    const script = context.manualBoot.scripts.get(vm.urn)
     if (!script) throw new Error(`Missing manual startup target for ${vm.urn}`)
     return $util.secret(script)
   }

@@ -22,7 +22,7 @@
  * credentials to deploy at all.
  */
 
-import type { ManualPolicy, RunnerPhase } from '../stack/providers/gcp/runner-startup.ts'
+import type { StartupContext } from '../stack/providers/gcp/runner-startup.ts'
 import type { Components } from '../src/components.ts'
 import { readStackEnvironment } from '../src/stack-env.ts'
 import { gcpRunnerArtifactsBucket, resolveRunnerBinary, type ResolvedRunnerBinary, type RunnerBinarySelector } from '../stack/runner-binary.ts'
@@ -155,11 +155,11 @@ export const installGlobals = ({
 }
 
 export type ProgramInput = {
-  phase?: RunnerPhase
+  phase?: StartupContext['phase']
   preview?: boolean
-  manualBoot?: ReadonlyMap<string, string>
+  manualBoot?: StartupContext['manualBoot']
   manualBinary?: ResolvedRunnerBinary
-  manualPolicy?: ManualPolicy
+  manualPolicy?: StartupContext['manualPolicy']
   installedRunner?: RunnerBinarySelector
   components: Components
   /** The app and stage this deploy is for. Both name the state it adopts. */

@@ -300,6 +300,7 @@ export const pulumiDeploy = async ({
   }
   type Step =
     | { phase: 'confirm'; targets: string[]; batch: ManualBatch }
+    | { phase: 'retire-grant'; targets: string[]; batch?: never }
     | { phase: 'policy'; targets: string[]; batch?: ManualBatch }
     | { phase: Exclude<RunnerPhase, 'policy'>; targets?: string[]; batch?: never }
   const rolloutRevisions = new Map<ManualBatch, string>()
@@ -354,14 +355,19 @@ export const pulumiDeploy = async ({
     if (!batches.length || JSON.stringify(targets) !== JSON.stringify(policyTargets)) {
       throw new PulumiDeployError('Live Runner batches differ from the stage checkpoint; reconcile the fleet through mdeploy')
     }
-    return [
+    const confirmations = batches.flatMap(({ batch, urn }): Step[] => batch.rolloutPolicies
+      ? [{ phase: 'confirm', batch, targets: [urn] }] : [])
+    // A host can fetch its old GCS script before publication and start the download afterwards.
+    const deferGrant = runner.hasGrant && manual.binary.transport === 'https' && confirmations.length > 0
+    const steps: Step[] = [
       ...batches.map(({ batch, urn }, i): Step => ({
         phase: 'policy', batch, targets: [urn, grant, ...(i === 0 ? legacy : [])],
       })),
-      { phase: 'boot', targets: bootTargets },
-      ...batches.flatMap(({ batch, urn }): Step[] => batch.rolloutPolicies
-        ? [{ phase: 'confirm', batch, targets: [urn] }] : []),
+      { phase: 'boot', targets: deferGrant ? bootTargets.filter(target => target !== grant) : bootTargets },
+      ...confirmations,
     ]
+    if (deferGrant) steps.push({ phase: 'retire-grant', targets: [runner.grant] })
+    return steps
   }
 
   let step: Step = { phase: 'full' }
@@ -374,7 +380,7 @@ export const pulumiDeploy = async ({
     }
   }
 
-  function validateDeploymentStep(resources: DeployedResource[]) {
+  function validateDeploymentStep(resources: DeployedResource[], phase: RunnerPhase) {
     const { steps, legacy, runner } = planDeployment(resources)
     const current = steps.find(s => s.phase === step.phase && s.batch === step.batch)
     if (!current || JSON.stringify(current.targets) !== JSON.stringify(step.targets)) {
@@ -394,11 +400,11 @@ export const pulumiDeploy = async ({
       }
     }
 
-    if (legacy.length && (step.phase === 'full' || step.phase === 'boot')) {
+    if (legacy.length && (phase === 'full' || phase === 'boot')) {
       if (intent === 'deploy') throw new Error('Runner startup field still needs adoption; retry the deployment')
       log(`After adoption, publish the candidate startup script to: ${legacy.join(', ')}`)
     }
-    const boot = step.phase === 'boot' && intent === 'deploy'
+    const boot = phase === 'boot' && intent === 'deploy'
     let installedRunner
     if (boot || components === 'api') {
       const fleet = runner ?? readRunnerState({ app, stage, resources, environment })
@@ -408,9 +414,10 @@ export const pulumiDeploy = async ({
     if (!manual) return { installedRunner }
     if (!runner) throw new PulumiDeployError('Manual updates require the Runner component')
     // Check every host before the first policy write, then read again under the boot update's lock.
-    const manualBoot = new Map(
-      runner.instances.map(vm => [vm.urn, manualRunnerBoot(vm, manual.binary)]),
-    )
+    const manualBoot = {
+      scripts: new Map(runner.instances.map(vm => [vm.urn, manualRunnerBoot(vm, manual.binary)])),
+      retainGrant: step.phase === 'boot' && steps.some(s => s.phase === 'retire-grant'),
+    }
     const manualPolicy = step.phase === 'policy' && step.batch?.rolloutPolicies
       ? { resourceName: step.batch.resourceName, osPolicies: step.batch.rolloutPolicies } : step.batch
     return { installedRunner, manualBoot, manualPolicy }
@@ -424,10 +431,10 @@ export const pulumiDeploy = async ({
       if (!publishing) return programWith({ ...programInput, phase: 'adopt' })()
       await checkPrecedingUpdate()
       const resources = await readResources()
-      const validated = validateDeploymentStep(resources)
+      const phase = step.phase === 'confirm' ? 'policy' : step.phase === 'retire-grant' ? 'boot' : step.phase
+      const validated = validateDeploymentStep(resources, phase)
       return programWith({
-        ...programInput, ...validated, manualBinary: manual?.binary,
-        phase: step.phase === 'confirm' ? 'policy' : step.phase, preview: intent === 'diff',
+        ...programInput, ...validated, manualBinary: manual?.binary, phase, preview: intent === 'diff',
         readResources: async () => resources,
       })()
     },

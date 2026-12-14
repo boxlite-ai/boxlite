@@ -104,6 +104,14 @@ After the final batch, the stack changes only the artifact installer in each VM�
 
 With `--allow-downgrade`, boot publication starts a second OS Config rollout. Each batch must report compliance at the new assignment revision before the command returns success. A canary that reinstalls the old version during a reboot must converge again.
 
+An explicit rollback from a GCS build keeps `RunnerArtifactsRead` while any batch awaits confirmation. A VM may have fetched its previous startup script before the metadata update and still need to download the build.
+
+```text
+Publish release boot scripts → confirm canary → confirm fleet → remove GCS grant
+```
+
+With an existing grant, the last step runs one extra Pulumi update scoped to that grant. An intervening stack update or a changed live policy revision stops cleanup. Check the current rollout before retrying.
+
 Allow time for the extra canary and fleet rollouts, including up to 900 seconds per batch waiting for host reports after its assignment update. If confirmation fails, the boot target may already have changed. Retry the explicit rollback to confirm the selected release.
 
 Repair a canary THP failure before retrying, even if the binary swap finished.

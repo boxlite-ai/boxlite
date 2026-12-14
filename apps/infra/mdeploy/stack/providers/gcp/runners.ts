@@ -358,7 +358,7 @@ udevadm trigger --name-match=kvm || true`,
     const consumers = new Set(recorded.filter(r => r.dependencies?.includes(artifactGrant)).map(r => r.urn))
     const hasGrant = recorded.some(r => r.urn === artifactGrant)
     const staged =
-      (preserveBootGrant && hasGrant) || (!preservePolicyGrant && build)
+      ((preserveBootGrant || startup.manualBoot?.retainGrant) && hasGrant) || (!preservePolicyGrant && build)
         ? [
             new gcp.storage.BucketIAMMember('RunnerArtifactsRead', {
               bucket: artifactsBucket,

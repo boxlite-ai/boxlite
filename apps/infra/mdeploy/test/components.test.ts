@@ -61,7 +61,7 @@ const unwrap = (input: any): any =>
 /** Capture real provider constructor calls, taking resource types from the installed SDK. */
 const runnerState = (count: number, build = false, {
   runnerZones, prior = [], targetStage = stage, installed, manualPolicy, manualBoot, runnerEnv, phase = 'full',
-}: { runnerZones?: Map<string, string>; prior?: DeployedResource[]; targetStage?: string; installed?: StackRunnerBinary; manualPolicy?: ProgramInput['manualPolicy']; manualBoot?: ReadonlyMap<string, string>; runnerEnv?: string; phase?: 'full' | 'full-policy' | 'api' | 'policy' | 'boot' | 'adopt' } = {}) => {
+}: { runnerZones?: Map<string, string>; prior?: DeployedResource[]; targetStage?: string; installed?: StackRunnerBinary; manualPolicy?: ProgramInput['manualPolicy']; manualBoot?: ProgramInput['manualBoot']; runnerEnv?: string; phase?: ProgramInput['phase'] } = {}) => {
   const prefix = `urn:pulumi:${targetStage}::${app}::`
   const resources: (DeployedResource & { name: string; options: any })[] = []
   const namespace = (sdk: object, path: string[] = []): any =>
@@ -1111,12 +1111,14 @@ function manualStack(initial: Checkpoint, reuseRevision = false) {
   let desired = initial
   let last = ''
   const writes: string[] = []
+  const updates: string[][] = []
+  let changedPolicy = false
   const adapter: Pick<PulumiDeployInput, 'programWith' | 'createStackWith' | 'lookupPolicyRevision'> = {
     lookupPolicyRevision: (name, location) => {
       const policy = checkpoint.find(r => r.outputs?.name === name && r.outputs?.location === location)
       const revision = policy?.outputs?.revisionId
       assert.ok(revision, `Missing revision for ${name} in ${location}`)
-      return revision
+      return changedPolicy ? 'external-revision' : revision
     },
     programWith: options => async () => {
       assert.ok(options.readResources)
@@ -1142,8 +1144,9 @@ function manualStack(initial: Checkpoint, reuseRevision = false) {
         up: async ({ target, message }) => {
           await program()
           assert.ok(target && message)
+          updates.push(target)
           for (const urn of target) {
-            if (urn.endsWith('*')) {
+            if (urn.endsWith('*') || urn.endsWith('::RunnerArtifactsRead')) {
               if (!desired.some(r => r.name === 'RunnerArtifactsRead')) checkpoint = checkpoint.filter(r => r.name !== 'RunnerArtifactsRead')
               continue
             }
@@ -1163,9 +1166,10 @@ function manualStack(initial: Checkpoint, reuseRevision = false) {
     },
   }
   return {
-    adapter, writes,
+    adapter, writes, updates,
     get checkpoint() { return checkpoint },
     intervene() { last = 'competing mdeploy update' },
+    changeLivePolicy() { changedPolicy = true },
   }
 }
 
@@ -1174,7 +1178,7 @@ function canaryRecovery(identity: string, recover: boolean) {
   return {
     version: () => canaryVersion,
     reboot(script: string) {
-      const version = script.match(/RUNNER_TAG='v([^']+)'/)?.[1]
+      const version = script.match(/RUNNER_TAG='v([^']+)'/)?.[1] ?? script.match(/^installed_identity='([0-9.]+)\+/m)?.[1]
       assert.ok(version)
       canaryVersion = version
       assert.equal(canaryVersion, '1.2.3')
@@ -1205,6 +1209,7 @@ type RolloutOptions = {
   from?: 'build' | 'release' | 'pinned'
   rollback?: 'recover' | 'reboot' | 'reuse'
   fault?: 'unknown boot script' | 'modified installer' | 'intervening writer' | 'stale preflight' | 'canary failure'
+    | 'fleet confirmation' | 'writer before cleanup' | 'policy drift before cleanup'
 }
 
 async function manualRollout(t: TestContext, { from = 'build', rollback, fault }: RolloutOptions) {
@@ -1233,6 +1238,7 @@ async function manualRollout(t: TestContext, { from = 'build', rollback, fault }
   const assignments = initial.filter(r => r.type.endsWith(':OsPolicyAssignment'))
   const logs: string[] = []
   const reports: string[] = []
+  const grantAtConfirmation: boolean[] = []
   const batches = assignments.map((policy, i) => {
     const { name, location, revisionId } = policy.outputs ?? {}
     assert.ok(name && location && revisionId, `Incomplete assignment ${policy.name}`)
@@ -1248,7 +1254,13 @@ async function manualRollout(t: TestContext, { from = 'build', rollback, fault }
           const vm = resourceNamed(stack.checkpoint, 'Runner')
           canary.reboot(startupMetadata(vm)['startup-script'])
         }
-        if (afterBoot && i === 0) canary.confirm(policy, revision, logs)
+        if (afterBoot) {
+          grantAtConfirmation.push(stack.checkpoint.some(r => r.name === 'RunnerArtifactsRead'))
+          if (i === 0) canary.confirm(policy, revision, logs)
+          if (i === 1 && fault === 'fleet confirmation') throw new Error('fleet still starting')
+          if (i === 1 && fault === 'writer before cleanup') stack.intervene()
+          if (i === 1 && fault === 'policy drift before cleanup') stack.changeLivePolicy()
+        }
         reports.push(policy.name)
         if (fault === 'intervening writer') stack.intervene()
         if (fault === 'canary failure') throw new Error('canary non-compliant')
@@ -1262,13 +1274,42 @@ async function manualRollout(t: TestContext, { from = 'build', rollback, fault }
   const { checkpoint, writes } = stack
   const vms = checkpoint.filter(r => r.type.endsWith(':Instance'))
   return { result, logs, reports, canary, checkpoint, writes, vms, batches, binary, originalBoots,
-    publishedEnv, publishedSuffix, policyNames: assignments.map(r => r.name) }
+    updates: stack.updates, grantAtConfirmation, publishedEnv, publishedSuffix, policyNames: assignments.map(r => r.name) }
+}
+
+test('rollback from a GCS build retires the read grant only after every host confirms', async t => {
+  const { result, logs, originalBoots, grantAtConfirmation, updates, checkpoint, policyNames, reports } =
+    await manualRollout(t, { from: 'build', rollback: 'recover' })
+  assert.equal(result, 0, logs.join('\n'))
+  assert.match(originalBoots[0], /gcloud storage cp "gs:\/\//)
+  assert.deepEqual(reports, [...policyNames, ...policyNames])
+  assert.deepEqual(grantAtConfirmation, [true, true], 'an in-flight GCS boot may still be waiting for APT')
+  assert.equal(updates.length, 2 * policyNames.length + 2)
+  const vms = checkpoint.filter(r => r.type.endsWith(':Instance'))
+  assert.deepEqual(updates[policyNames.length], vms.map(vm => vm.urn).sort())
+  assert.deepEqual(updates.at(-1), [prefix + 'gcp:storage/bucketIAMMember:BucketIAMMember::RunnerArtifactsRead'])
+  assert.ok(!checkpoint.some(r => r.name === 'RunnerArtifactsRead'))
+})
+
+for (const [fault, reason] of [
+  ['fleet confirmation', /fleet still starting/],
+  ['writer before cleanup', /Another stack update intervened/],
+  ['policy drift before cleanup', /Cannot confirm the live OS Config revision/],
+] as const) {
+  test('rollback retains the GCS read grant on ' + fault, async t => {
+    const { result, logs, checkpoint, vms } = await manualRollout(t, { from: 'build', rollback: 'recover', fault })
+    assert.equal(result, 1)
+    assert.match(logs.join('\n'), reason)
+    for (const vm of vms) assert.match(startupMetadata(vm)['startup-script'], /RUNNER_TAG='v1\.2\.1'/)
+    assert.ok(checkpoint.some(r => r.name === 'RunnerArtifactsRead'), 'grant removed before safe cleanup')
+  })
 }
 
 test('manual rollback requires new observations after a canary reboot', async t => {
-  const { result, logs, reports, canary, writes, policyNames, vms } = await manualRollout(t, { from: 'release', rollback: 'recover' })
+  const { result, logs, reports, canary, writes, policyNames, vms, updates } = await manualRollout(t, { from: 'release', rollback: 'recover' })
   assert.equal(result, 0, logs.join('\n'))
   assert.equal(canary.version(), '1.2.1')
+  assert.equal(updates.length, 2 * policyNames.length + 1, 'no grant cleanup for a release-only rollback')
   assert.deepEqual(reports, [...policyNames, ...policyNames])
   assert.deepEqual(writes, [...policyNames, ...vms.map(vm => vm.name).sort(), ...policyNames])
 })
@@ -1283,7 +1324,7 @@ for (const rollback of ['reboot', 'reuse'] as const) {
 
 for (const from of ['build', 'release', 'pinned'] as const) {
   test('manual GCP update preserves the published VM configuration from ' + from, async t => {
-    const { result, logs, batches, binary, checkpoint, policyNames, reports, writes, vms, publishedEnv, publishedSuffix } =
+    const { result, logs, batches, binary, checkpoint, policyNames, reports, writes, updates, vms, publishedEnv, publishedSuffix } =
       await manualRollout(t, { from })
     assert.equal(result, 0, logs.join('\n'))
     for (const batch of batches) {
@@ -1292,6 +1333,7 @@ for (const from of ['build', 'release', 'pinned'] as const) {
       assert.equal(policy.inputs?.description, 'BoxLite runner binary 1.2.1')
     }
     assert.deepEqual(reports, policyNames)
+    assert.equal(updates.length, policyNames.length + 1, 'ordinary update needs no confirmation or cleanup pass')
     assert.deepEqual(writes, [...policyNames, ...vms.map(r => r.name).sort()])
     const expected = runnerState(2, false, { installed: binary, runnerEnv: publishedEnv })
     for (const vm of vms) {

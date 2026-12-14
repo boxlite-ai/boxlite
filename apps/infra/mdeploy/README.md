@@ -251,7 +251,7 @@ During a build-to-release transition, API-only preserves the recorded grant and 
 
 A preview with existing legacy fields shows the field adoption and identifies VMs awaiting candidate scripts. During combined reconciliation, existing VMs keep their boot scripts until the canary and remaining assignments finish. New VMs use the candidate at first boot.
 
-For an existing fleet, the final Pulumi update writes startup metadata after policy publication. It adds an engine operation, with one canary observation window for the rollout. The final Runner preview includes policies, VMs and their artifact grant so an obsolete grant appears as a deletion.
+For an existing fleet, mdeploy writes startup metadata in a separate Pulumi update after policy publication. It adds an engine operation, with one canary observation window for the rollout. The final Runner preview includes policies, VMs and their artifact grant so an obsolete grant appears as a deletion.
 
 Before boot publication, mdeploy checks the preceding Pulumi update and compares each assignment’s live OS Config revision with its checkpoint revision. A missing or changed revision stops publication. After a direct cloud edit, refresh the checkpoint and reconcile the selected Runner release before relying on its boot target.
 A Runner-only deployment can use a release that predates the Secret Server image when the selected infrastructure revision supports boot updates.
@@ -270,6 +270,8 @@ The command publishes the canary and then each zonal fleet policy. It waits for 
 Each manual batch retains the kernel pin and health port from its deployed binary policy. Pending stage configuration takes effect through a standard Runner deployment.
 
 With `--allow-downgrade`, the command confirms every host again after boot publication. Each batch needs a fresh assignment revision, and its hosts must finish any in-flight GCE startup script before checking the installed executable and release records. This covers an old script still waiting for APT when boot metadata changes.
+
+An explicit rollback to a release keeps an existing `RunnerArtifactsRead` grant through every confirmation. After all hosts confirm, one additional Pulumi update targets only that grant. If confirmation fails, retry the explicit rollback to finish verification and cleanup.
 
 An explicit rollback checks the installed executable’s version, SHA-256 and release digest record on a stopped, disabled host. If verification fails, the batch stays unconfirmed and the timeout names the outstanding hosts.
 
