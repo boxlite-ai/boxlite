@@ -9,7 +9,9 @@ jest.mock('uuid', () => ({
 }))
 
 import { Logger } from '@nestjs/common'
+import { ConfigService } from '@nestjs/config'
 import Redis from 'ioredis'
+import { TypedConfigService } from '../../config/typed-config.service'
 import type { Server, Socket } from 'socket.io'
 import { NotificationGateway } from './notification.gateway'
 import { SOCKET_IO_REDIS_CLIENT_OPTIONS } from './socket-io-redis-options'
@@ -137,10 +139,11 @@ describe('NotificationGateway connection rooms', () => {
 
 describe('Socket.IO Redis connections', () => {
   it.each([
-    ['gateway', [undefined, undefined]],
-    ['emitter', [undefined]],
-  ])('keeps the ordinary command timeout off the %s clients', (transport, expectedTimeouts) => {
-    const redis = new Redis({ lazyConnect: true, commandTimeout: 1_000 })
+    ['gateway', 2],
+    ['emitter', 1],
+  ])('leaves command timeouts disabled for the %s clients', (transport, count) => {
+    const config = new TypedConfigService(new ConfigService({ redis: { host: 'localhost', port: 6379 } }))
+    const redis = new Redis(config.getRedisConfig({ lazyConnect: true }))
     const duplicate = jest.spyOn(Redis.prototype, 'duplicate')
     try {
       if (transport === 'gateway') {
@@ -151,7 +154,10 @@ describe('Socket.IO Redis connections', () => {
         new NotificationRedisEmitter(redis).onModuleInit()
       }
 
-      expect(duplicate.mock.results.map(({ value }) => value.options.commandTimeout)).toEqual(expectedTimeouts)
+      expect(duplicate).toHaveBeenCalledTimes(count)
+      for (const { value } of duplicate.mock.results) {
+        expect(value.options.commandTimeout).toBeUndefined()
+      }
     } finally {
       for (const { type, value } of duplicate.mock.results) {
         if (type === 'return') value.disconnect()

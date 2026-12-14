@@ -51,15 +51,12 @@ describe('TypedConfigService', () => {
     expect(options.maxRetriesPerRequest).toBe(8)
   })
 
-  it('limits ordinary commands and TypeORM query caching while using the client connection default', () => {
+  it('leaves command deadlines to callers of the shared Redis client', () => {
     const service = buildService({ 'redis.host': 'redis.test', 'redis.port': 6379 })
     const redisConfig = service.getRedisConfig()
-    const cacheConfig = service.getRedisConfig({ keyPrefix: 'typeorm:' })
 
-    expect(redisConfig.commandTimeout).toBe(1_000)
+    expect(redisConfig.commandTimeout).toBeUndefined()
     expect(redisConfig).not.toHaveProperty('connectTimeout')
-    expect(cacheConfig).toMatchObject({ commandTimeout: 1_000, keyPrefix: 'typeorm:' })
-    expect(cacheConfig).not.toHaveProperty('connectTimeout')
   })
 
   it('keeps explicit Redis timeout overrides for dedicated clients', () => {

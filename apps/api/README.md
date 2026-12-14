@@ -968,16 +968,15 @@ connections close; the deadline ends as soon as the runner answers.
 
 ## Redis client timeouts
 
-Ordinary Redis commands, including TypeORM query-cache reads and writes, have a
-one-second command timeout. Connection attempts use the ioredis default of ten
-seconds. Dedicated clients can override these timeouts.
+The shared Redis client leaves command deadlines to each operation. When a
+quota request times out, the service releases its reservation by token.
+If a repair lock arrives after cancellation, the service releases it too.
 
-The Socket.IO adapter and notification emitter keep their dedicated connections
-without a command deadline because their libraries do not handle rejected
-Redis command promises.
+Socket.IO keeps command timeouts disabled on its dedicated connections.
 
-A timed-out TypeORM cache read falls back to PostgreSQL. A timed-out cache write
-still returns the PostgreSQL result.
+The TypeORM query cache gives each read and write one second. A timed-out
+read falls back to PostgreSQL. A timed-out write still returns the PostgreSQL
+result.
 
 ## Box startup timeouts
 
@@ -987,6 +986,11 @@ At the notification deadline, the shared waiter stops listening for that request
 and uses the existing organization-scoped Box lookup. This lookup uses the
 normal query cache and shared PostgreSQL pool. REST gives the lookup and response
 enrichment 2 seconds to finish before returning HTTP 408.
+
+When the deadline lookup confirms the target state, strict waits use the Box
+update time for `lastActivityAt` to avoid another Redis read. Dashboard recovery
+still reads the activity timestamp. If admission cancels a create during the
+lookup, the waiter skips the readiness callback.
 
 The waiter matches the stored Box state against the target for both notifications
 and lookups. Response DTOs use the public state mapping, which can show a

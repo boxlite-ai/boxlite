@@ -24,6 +24,5 @@ import type { RedisOptions } from 'ioredis'
  */
 export const SOCKET_IO_REDIS_CLIENT_OPTIONS: Partial<RedisOptions> = {
   maxRetriesPerRequest: null,
-  commandTimeout: undefined,
   enableAutoPipelining: false,
 }

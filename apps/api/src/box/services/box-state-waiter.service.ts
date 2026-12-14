@@ -286,7 +286,7 @@ export class BoxStateWaiterService implements OnModuleInit, OnModuleDestroy {
     boxId: string,
     organizationId: string,
     targetState: BoxState,
-    { onReached, recoveryBox }: WaitOptions,
+    { onReached, recoveryBox, signal }: WaitOptions,
     latestBox?: Box,
   ): Promise<BoxDto> {
     const observation = this.readDeadlineState(boxId, organizationId, targetState, recoveryBox, latestBox)
@@ -309,7 +309,7 @@ export class BoxStateWaiterService implements OnModuleInit, OnModuleDestroy {
           }, TIMED_OUT_DIAGNOSTIC_READ_DEADLINE_MS)
         }),
       ])
-      if (result.reached) onReached?.()
+      if (result.reached && !signal?.aborted) onReached?.()
       return result.dto
     } finally {
       clearTimeout(deadline)
@@ -333,7 +333,8 @@ export class BoxStateWaiterService implements OnModuleInit, OnModuleDestroy {
 
     if (box) {
       if (box.state === targetState) {
-        return { dto: await this.toBoxDto(box), reached: true }
+        const dto = await this.toBoxDto(box, { lastActivityAt: recoveryBox ? undefined : box.updatedAt })
+        return { dto, reached: true }
       }
       this.assertNotFailed(box.id, box.state, box.errorReason, Boolean(recoveryBox))
     }
