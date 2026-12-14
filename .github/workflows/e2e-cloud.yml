@@ -681,6 +681,10 @@ jobs:
           if-no-files-found: error
           overwrite: true
 
+      - name: Release E2E receipt ${{ steps.verdict.outputs.result }} ${{ github.run_attempt }} ${{ inputs.candidate_id }} ${{ inputs.candidate_digest }} ${{ steps.receipt.outputs.artifact-id }}
+        if: success() && inputs.candidate_id && steps.receipt.outputs.artifact-id
+        run: ':'
+
       - name: Summarize release acceptance
         id: acceptance
         if: always() && inputs.deployment_attempt
