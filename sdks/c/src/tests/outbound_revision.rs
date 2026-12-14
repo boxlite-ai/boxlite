@@ -2,13 +2,14 @@ use super::*;
 use crate::network::tests::network_at;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     mpsc,
 };
 use std::time::{Duration, Instant};
 
 struct Peer {
     url: String,
+    total: Arc<AtomicUsize>,
     requests: mpsc::Receiver<(String, String)>,
     stop: Arc<AtomicBool>,
     worker: Option<std::thread::JoinHandle<()>>,
@@ -22,6 +23,8 @@ impl Peer {
         let (send, requests) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = stop.clone();
+        let total = Arc::new(AtomicUsize::new(0));
+        let count = total.clone();
         let reply = format!(
             "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n{body}",
             body.len()
@@ -37,6 +40,8 @@ impl Peer {
                     }
                     Err(error) => panic!("accept: {error}"),
                 };
+                // Accepted sockets can inherit the listener's nonblocking mode.
+                stream.set_nonblocking(false).unwrap();
                 stream
                     .set_read_timeout(Some(Duration::from_secs(2)))
                     .unwrap();
@@ -65,6 +70,7 @@ impl Peer {
                 assert!(length < 64 << 10);
                 let mut body = vec![0; length];
                 reader.read_exact(&mut body).unwrap();
+                count.fetch_add(1, Ordering::SeqCst);
                 if head.starts_with("GET /v1/boxes/box1 ") {
                     let info = r#"{"box_id":"box1","status":"running","created_at":"2026-07-14T00:00:00Z","updated_at":"2026-07-14T00:00:00Z","image":"alpine","cpus":1,"memory_mib":256}"#;
                     write!(
@@ -81,6 +87,7 @@ impl Peer {
         });
         Self {
             url,
+            total,
             requests,
             stop,
             worker: Some(worker),
@@ -184,6 +191,7 @@ fn outbound_ffi_distinguishes_applied_precondition_failure_and_uncertain_ack() {
 fn outbound_ffi_rejects_invalid_inputs_before_dispatch_and_initializes_outputs() {
     let peer = Peer::new(500, "", "unexpected request");
     let (_runtime, mut network) = network_at(&peer.url);
+    let baseline = peer.total.load(Ordering::SeqCst);
     let invalid_utf8 = c"\xff";
     for (expected, candidate, body) in [
         (ptr::null(), c"rev-b".as_ptr(), c"{}".as_ptr()),
@@ -232,6 +240,7 @@ fn outbound_ffi_rejects_invalid_inputs_before_dispatch_and_initializes_outputs()
             crate::error::boxlite_error_free(&mut error);
         }
     }
+    assert_eq!(peer.total.load(Ordering::SeqCst), baseline);
     assert!(matches!(
         peer.requests.try_recv(),
         Err(mpsc::TryRecvError::Empty)
@@ -242,6 +251,8 @@ fn outbound_ffi_rejects_invalid_inputs_before_dispatch_and_initializes_outputs()
 fn outbound_recovery_ffi_keeps_remote_backend_unsupported() {
     let peer = Peer::new(500, "", "unexpected request");
     let (_runtime, mut network) = network_at(&peer.url);
+    let baseline = peer.total.load(Ordering::SeqCst);
+    assert!(baseline > 0);
     let mut json = ptr::dangling_mut();
     let mut error = CBoxliteError::default();
     assert_eq!(
@@ -249,6 +260,7 @@ fn outbound_recovery_ffi_keeps_remote_backend_unsupported() {
         BoxliteErrorCode::Unsupported
     );
     assert!(json.is_null());
+    assert_eq!(peer.total.load(Ordering::SeqCst), baseline);
     unsafe { crate::error::boxlite_error_free(&mut error) };
 
     let mut error = CBoxliteError::default();
@@ -280,6 +292,7 @@ fn outbound_recovery_ffi_keeps_remote_backend_unsupported() {
             expected
         );
         assert_eq!(applied, 0);
+        assert_eq!(peer.total.load(Ordering::SeqCst), baseline);
         unsafe { crate::error::boxlite_error_free(&mut error) };
     }
 
@@ -300,6 +313,7 @@ fn outbound_recovery_ffi_keeps_remote_backend_unsupported() {
     );
     unsafe { crate::error::boxlite_error_free(&mut error) };
 
+    assert_eq!(peer.total.load(Ordering::SeqCst), baseline);
     assert!(matches!(
         peer.requests.try_recv(),
         Err(mpsc::TryRecvError::Empty)

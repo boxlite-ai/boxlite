@@ -1378,6 +1378,12 @@ unaffected.
 
 Guest egress policy — unchanged by the outbound/inbound split.
 
+**Migrating from Rust 0.16.4.** Code calling `NetworkHandle::outbound_snapshot`, `outbound_status` or `replace_outbound_snapshot` will fail to compile.
+Read configured rules with `box_handle.info().await?` and inspect `network.outbound` when the optional network information is present.
+
+Use `box_handle.network().update_outbound(config).await?` for unconditional replacement on a running Box.
+These calls cannot confirm live application or reject a stale revision. Coordinators needing those guarantees should stay on a compatible release until migrated.
+
 ```rust
 pub enum NetworkSpec {
     Enabled {

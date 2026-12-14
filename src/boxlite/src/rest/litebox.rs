@@ -801,14 +801,17 @@ fn mount_path<'a>(path: &'a Path, field: &str) -> BoxliteResult<&'a str> {
 
 #[async_trait]
 impl BoxNetworkBackend for RestBox {
+    #[cfg(any(test, feature = "runner-outbound-control"))]
     async fn outbound_snapshot(&self) -> BoxliteResult<crate::net::OutboundSnapshot> {
         self.client.read_outbound_snapshot(&self.box_id_str()).await
     }
 
+    #[cfg(any(test, feature = "runner-outbound-control"))]
     async fn outbound_status(&self) -> BoxliteResult<crate::net::OutboundStatus> {
         self.client.read_outbound_status(&self.box_id_str()).await
     }
 
+    #[cfg(any(test, feature = "runner-outbound-control"))]
     async fn replace_outbound_snapshot(
         &self,
         replacement: crate::net::OutboundReplacement,

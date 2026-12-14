@@ -373,6 +373,7 @@ impl ApiClient {
     }
 
     /// Revision control uses a short total bound, including the response body.
+    #[cfg(any(test, feature = "runner-outbound-control"))]
     pub(super) async fn outbound_request(
         &self,
         method: Method,

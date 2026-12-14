@@ -1,4 +1,4 @@
-//go:build unix
+//go:build unix && boxlite_runner
 
 package boxlite
 
@@ -11,13 +11,22 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
 
 func outboundNetwork(t *testing.T, handler http.HandlerFunc) *Network {
 	t.Helper()
+	network, _ := countedOutboundNetwork(t, handler)
+	return network
+}
+
+func countedOutboundNetwork(t *testing.T, handler http.HandlerFunc) (*Network, func() int64) {
+	t.Helper()
+	var count atomic.Int64
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		count.Add(1)
 		if r.Method == http.MethodGet && r.URL.Path == "/v1/boxes/box1" {
 			_, _ = io.WriteString(w, `{"box_id":"box1","status":"running","created_at":"2026-07-14T00:00:00Z","updated_at":"2026-07-14T00:00:00Z","image":"alpine","cpus":1,"memory_mib":256}`)
 			return
@@ -40,7 +49,7 @@ func outboundNetwork(t *testing.T, handler http.HandlerFunc) *Network {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = network.Close() })
-	return network
+	return network, count.Load
 }
 
 func TestOutboundRevisionCrossFFI(t *testing.T) {
@@ -188,7 +197,13 @@ func TestOutboundStatusDoesNotWaitForWriterCrossFFI(t *testing.T) {
 
 func TestOutboundRevisionInvalidInputsDoNotDispatch(t *testing.T) {
 	requests := make(chan struct{}, 16)
-	network := outboundNetwork(t, func(w http.ResponseWriter, r *http.Request) { requests <- struct{}{}; http.Error(w, "unexpected", 500) })
+	network, count := countedOutboundNetwork(t, func(w http.ResponseWriter, r *http.Request) { requests <- struct{}{}; http.Error(w, "unexpected", 500) })
+	baseline := count()
+	defer func() {
+		if count() != baseline {
+			t.Fatal("invalid calls triggered HTTP requests")
+		}
+	}()
 	for _, expected := range []string{"", "rev-a\x00suffix", "bad value", "bad\nvalue", "中文", strings.Repeat("a", 129)} {
 		outcome, err := network.ReplaceOutboundSnapshot(context.Background(), expected, OutboundSnapshot{Revision: "rev-b"})
 		if !networkErrorCode(err, ErrInvalidArgument) || outcome != "" {

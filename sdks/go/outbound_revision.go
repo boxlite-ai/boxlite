@@ -1,4 +1,4 @@
-//go:build unix
+//go:build unix && boxlite_runner
 
 package boxlite
 

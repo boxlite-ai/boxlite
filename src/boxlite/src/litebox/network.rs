@@ -1,5 +1,8 @@
 //! Network sub-resource on LiteBox.
 
+#[cfg(any(test, feature = "runner-outbound-control"))]
+pub mod outbound_control;
+
 use std::io::ErrorKind;
 use std::net::{IpAddr, SocketAddr};
 use std::os::fd::OwnedFd;
@@ -410,37 +413,6 @@ impl NetworkHandle {
     pub async fn update_outbound(&self, config: OutboundNetworkConfig) -> BoxliteResult<()> {
         config.validate()?;
         self.network_backend.update_outbound(config).await
-    }
-
-    /// Read persisted policy and identity; this does not prove live application.
-    pub async fn outbound_snapshot(&self) -> BoxliteResult<crate::net::OutboundSnapshot> {
-        self.network_backend.outbound_snapshot().await
-    }
-
-    /// Compare persisted and observed state without booting a VM or changing policy.
-    pub async fn outbound_status(&self) -> BoxliteResult<crate::net::OutboundStatus> {
-        self.network_backend.outbound_status().await
-    }
-
-    /// Boot-bound operations must never fall back to the public REST routes.
-    #[cfg(feature = "runner-outbound-control")]
-    #[doc(hidden)]
-    pub fn require_outbound_recovery(&self) -> BoxliteResult<()> {
-        self.network_backend.require_outbound_recovery()
-    }
-
-    /// Apply a trusted coordinator's complete candidate with a revision precondition.
-    pub async fn replace_outbound_snapshot(
-        &self,
-        replacement: crate::net::OutboundReplacement,
-    ) -> BoxliteResult<crate::net::OutboundReplaceOutcome> {
-        #[cfg(feature = "runner-outbound-control")]
-        if replacement.boot_id.is_some() {
-            self.require_outbound_recovery()?;
-        }
-        self.network_backend
-            .replace_outbound_snapshot(replacement)
-            .await
     }
 
     /// Prepare a one-shot tunnel to a service inside the box under `options`;

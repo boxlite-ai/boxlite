@@ -1,8 +1,8 @@
 //! Internal revision control ABI for the Go coordinator and Runner.
 use super::*;
+use boxlite::litebox::outbound_control::{self, ReadMode};
 use boxlite::net::{
-    OutboundRecoveryStatus, OutboundReplaceOutcome, OutboundReplacement, OutboundRevision,
-    OutboundSnapshot,
+    OutboundReplaceOutcome, OutboundReplacement, OutboundRevision, OutboundSnapshot,
 };
 
 #[cfg(test)]
@@ -21,7 +21,7 @@ pub unsafe extern "C" fn boxlite_network_outbound_snapshot(
         read_json(network, out_json, out_error, |network| {
             network
                 .tokio_rt
-                .block_on(network.handle.outbound_snapshot())
+                .block_on(outbound_control::read(&network.handle, ReadMode::Snapshot))
         })
     }
 }
@@ -38,29 +38,18 @@ pub unsafe extern "C" fn boxlite_network_outbound_status(
 ) -> BoxliteErrorCode {
     unsafe {
         read_json(network, out_json, out_error, |network| {
-            let include_boot = match include_boot {
-                0 => false,
-                1 => true,
+            let mode = match include_boot {
+                0 => ReadMode::Status,
+                1 => ReadMode::Recovery,
                 _ => {
                     return Err(BoxliteError::InvalidArgument(
                         "include_boot must be 0 or 1".into(),
                     ));
                 }
             };
-            if include_boot {
-                network.handle.require_outbound_recovery()?;
-            }
-            let status = network
+            network
                 .tokio_rt
-                .block_on(network.handle.outbound_status())?;
-            Ok(if include_boot {
-                OutboundRecoveryStatus::from(status)
-            } else {
-                OutboundRecoveryStatus {
-                    status,
-                    boot_id: None,
-                }
-            })
+                .block_on(outbound_control::read(&network.handle, mode))
         })
     }
 }
@@ -100,7 +89,7 @@ pub unsafe extern "C" fn boxlite_network_replace_outbound_snapshot(
         }
         let outcome = network
             .tokio_rt
-            .block_on(network.handle.replace_outbound_snapshot(replacement))?;
+            .block_on(outbound_control::replace(&network.handle, replacement))?;
         unsafe {
             *out_applied = u8::from(outcome == OutboundReplaceOutcome::Applied);
         }

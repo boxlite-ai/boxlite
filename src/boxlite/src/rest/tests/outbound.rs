@@ -1,5 +1,6 @@
 use super::*;
 use crate::litebox::NetworkHandle;
+use crate::litebox::outbound_control::{read_snapshot, read_status, replace};
 use crate::rest::{litebox::RestBox, options::BoxliteRestOptions, types::BoxResponse};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -131,7 +132,7 @@ async fn outbound_rest_total_timeout_includes_a_stalled_acknowledgement_body() {
     });
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(13),
-        handle.replace_outbound_snapshot(replacement()),
+        replace(&handle, replacement()),
     )
     .await;
     server.abort();
@@ -152,7 +153,7 @@ async fn outbound_rest_replacement_sends_metadata_outside_unchanged_policy_body(
     let body = serde_json::to_string(&candidate.candidate().policy).unwrap();
     let (handle, server) = peer(200, "ETag: \"rev-b\"\r\n", &body).await;
     assert_eq!(
-        handle.replace_outbound_snapshot(candidate).await.unwrap(),
+        replace(&handle, candidate).await.unwrap(),
         OutboundReplaceOutcome::Applied
     );
     let (head, body) = server.await.unwrap();
@@ -183,10 +184,7 @@ async fn outbound_rest_rejects_unconfirmed_acknowledgements_and_old_peers() {
     ] {
         let (handle, server) = peer(status, headers, body).await;
         assert!(
-            handle
-                .replace_outbound_snapshot(replacement())
-                .await
-                .is_err(),
+            replace(&handle, replacement()).await.is_err(),
             "accepted {status} / {headers} / {body}"
         );
         assert!(
@@ -200,17 +198,14 @@ async fn outbound_rest_rejects_unconfirmed_acknowledgements_and_old_peers() {
     for status in [404, 405, 501] {
         let (handle, server) = peer(status, "", "old server").await;
         assert!(matches!(
-            handle.replace_outbound_snapshot(replacement()).await,
+            replace(&handle, replacement()).await,
             Err(BoxliteError::Unsupported(_))
         ));
         server.await.unwrap();
     }
     let (handle, server) = peer(412, "", "stale").await;
     assert_eq!(
-        handle
-            .replace_outbound_snapshot(replacement())
-            .await
-            .unwrap(),
+        replace(&handle, replacement()).await.unwrap(),
         OutboundReplaceOutcome::PreconditionFailed
     );
     server.await.unwrap();
@@ -229,7 +224,7 @@ async fn outbound_rest_distinguishes_unavailable_reads_from_a_missing_box() {
         ),
     ] {
         let (handle, server) = peer(404, "Content-Type: application/json\r\n", body).await;
-        let snapshot_error = handle.outbound_snapshot().await.unwrap_err();
+        let snapshot_error = read_snapshot(&handle).await.unwrap_err();
         assert_eq!(
             matches!(snapshot_error, BoxliteError::NotFound(_)),
             missing_box
@@ -247,7 +242,7 @@ async fn outbound_rest_distinguishes_unavailable_reads_from_a_missing_box() {
         );
 
         let (handle, server) = peer(404, "Content-Type: application/json\r\n", body).await;
-        let status_error = handle.outbound_status().await.unwrap_err();
+        let status_error = read_status(&handle).await.unwrap_err();
         assert_eq!(
             matches!(status_error, BoxliteError::NotFound(_)),
             missing_box
@@ -274,7 +269,7 @@ async fn outbound_rest_snapshot_reads_policy_and_strong_etag() {
         r#"{"mode":"enabled","allow_net":["example.com"]}"#,
     )
     .await;
-    let snapshot = handle.outbound_snapshot().await.unwrap();
+    let snapshot = read_snapshot(&handle).await.unwrap();
     assert_eq!(snapshot.revision.as_str(), "rev-a");
     assert_eq!(snapshot.policy.allow_net, ["example.com"]);
     assert!(
@@ -290,7 +285,7 @@ async fn outbound_rest_snapshot_reads_policy_and_strong_etag() {
         r#"{"mode":"disabled","allow_net":["example.com"]}"#,
     )
     .await;
-    assert!(handle.outbound_snapshot().await.is_err());
+    assert!(read_snapshot(&handle).await.is_err());
     server.await.unwrap();
 }
 
@@ -302,7 +297,7 @@ async fn outbound_rest_snapshot_preserves_installed_hostname_spelling() {
         r#"{"mode":"enabled","allow_net":["example.com."]}"#,
     )
     .await;
-    let snapshot = handle.outbound_snapshot().await.unwrap();
+    let snapshot = read_snapshot(&handle).await.unwrap();
     assert_eq!(snapshot.revision.as_str(), "rev-a");
     assert_eq!(snapshot.policy.allow_net, ["example.com."]);
     assert!(snapshot.policy.validate().is_err());
@@ -319,7 +314,7 @@ async fn outbound_rest_status_preserves_installed_hostname_spelling() {
     })
     .to_string();
     let (handle, server) = peer(200, "", &body).await;
-    let status = handle.outbound_status().await.unwrap();
+    let status = read_status(&handle).await.unwrap();
     assert_eq!(
         status.application_state,
         OutboundApplicationState::Confirmed
@@ -346,7 +341,7 @@ async fn outbound_rest_status_preserves_uncertainty_and_validates_confirmation()
             "application_state":phase,"pending_revision":pending
         }).to_string();
         let (handle, server) = peer(200, "", &body).await;
-        let status = handle.outbound_status().await;
+        let status = read_status(&handle).await;
         assert_eq!(status.is_ok(), succeeds, "{body}: {status:?}");
         if let Ok(status) = status {
             assert_eq!(
@@ -364,7 +359,7 @@ async fn outbound_rest_status_preserves_uncertainty_and_validates_confirmation()
     }
     let (handle, server) = peer(200, "", r#"{"mode":"enabled"}"#).await;
     assert!(
-        handle.outbound_status().await.is_err(),
+        read_status(&handle).await.is_err(),
         "old policy body is not versioned status"
     );
     server.await.unwrap();

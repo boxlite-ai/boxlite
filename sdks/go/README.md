@@ -409,6 +409,14 @@ A macOS REST client can request fractional CPUs from a supporting Linux server.
 Rebuild against the matching C header/library because CPU fields and parameters now use `double`.
 See [fractional CPUs](../../docs/guides/resource-limits.md#fractional-cpus-linux) for validation, cgroup delegation, and REST support.
 
+## Outbound policy updates
+
+Read the configured policy with `box.Info(ctx)`. Check that `info.Network` is present before using `info.Network.Outbound`.
+Use `network.UpdateOutbound(ctx, spec)` to replace the full policy on a running Box.
+
+The `boxlite_runner` build tag selects the private revision operations and their supporting types.
+An ordinary policy read cannot confirm live application. Callers that require a revision precondition must keep a compatible binding until they migrate.
+
 ## Runtime directory mounts (release candidate)
 
 `box.Mount()` exposes `Add`, `Remove`, `List`, and `Get` for a Linux x86_64

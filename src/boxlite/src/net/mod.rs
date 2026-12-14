@@ -30,7 +30,7 @@ pub mod socket_path;
 pub mod gvproxy;
 mod outbound;
 
-#[cfg(feature = "runner-outbound-control")]
+#[cfg(any(test, feature = "runner-outbound-control"))]
 #[doc(hidden)]
 pub use outbound::OutboundRecoveryStatus;
 pub use outbound::{

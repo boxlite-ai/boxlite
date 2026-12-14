@@ -93,7 +93,7 @@ pub struct OutboundStatus {
     pub(crate) boot_id: Option<String>,
 }
 
-#[cfg(feature = "runner-outbound-control")]
+#[cfg(any(test, feature = "runner-outbound-control"))]
 /// Private Runner readback binding an observed policy to the current Box boot.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutboundRecoveryStatus {
@@ -103,7 +103,7 @@ pub struct OutboundRecoveryStatus {
     pub boot_id: Option<String>,
 }
 
-#[cfg(feature = "runner-outbound-control")]
+#[cfg(any(test, feature = "runner-outbound-control"))]
 impl From<OutboundStatus> for OutboundRecoveryStatus {
     fn from(mut status: OutboundStatus) -> Self {
         Self {
@@ -118,6 +118,7 @@ impl From<OutboundStatus> for OutboundRecoveryStatus {
 pub struct OutboundReplacement {
     expected: OutboundRevision,
     candidate: OutboundSnapshot,
+    #[cfg(any(test, feature = "runner-outbound-control"))]
     pub(crate) boot_id: Option<OutboundRevision>,
 }
 
@@ -134,6 +135,7 @@ impl OutboundReplacement {
         Ok(Self {
             expected,
             candidate,
+            #[cfg(any(test, feature = "runner-outbound-control"))]
             boot_id: None,
         })
     }

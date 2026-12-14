@@ -187,6 +187,7 @@ async fn outbound_serve_reads_details_and_replaces_the_whole_policy() {
 
 #[tokio::test]
 async fn outbound_serve_reports_revision_operations_as_unsupported() {
+    use boxlite::litebox::outbound_control::{self, ReadMode};
     use boxlite::net::{OutboundReplacement, OutboundRevision, OutboundSnapshot};
 
     let peer = outbound_peer(None, None).await;
@@ -204,15 +205,15 @@ async fn outbound_serve_reports_revision_operations_as_unsupported() {
     .unwrap();
 
     assert!(matches!(
-        network.outbound_snapshot().await,
+        outbound_control::read(&network, ReadMode::Snapshot).await,
         Err(boxlite::BoxliteError::Unsupported(_))
     ));
     assert!(matches!(
-        network.outbound_status().await,
+        outbound_control::read(&network, ReadMode::Status).await,
         Err(boxlite::BoxliteError::Unsupported(_))
     ));
     assert!(matches!(
-        network.replace_outbound_snapshot(replacement).await,
+        outbound_control::replace(&network, replacement).await,
         Err(boxlite::BoxliteError::Unsupported(_))
     ));
     assert_eq!(peer.state.lock().await.writes, 0);

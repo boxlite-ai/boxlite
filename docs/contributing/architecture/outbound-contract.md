@@ -241,15 +241,18 @@ A rejected restoration or failed restoration persistence leaves explicit uncerta
 An ambiguous timeout never causes an unchecked replay or compensation.
 A newly requested unconditional complete replacement may use the observed revision for a fresh CAS, fencing a queued older request once acknowledged.
 
-`NetworkHandle::outbound_snapshot` reads persisted policy and identity without claiming live confirmation.
-`replace_outbound_snapshot` applies a trusted coordinator's validated candidate and returns the explicit precondition outcome.
+Rust callers read configured rules through `LiteBox::info` and replace the policy through `NetworkHandle::update_outbound`.
+The internal Runner bridge reads committed policy and revision together, even when the Box is stopped.
+Its conditional write preserves the coordinator's candidate and returns an explicit precondition outcome.
+
 The existing unconditional setter retains its old-backend path only while no versioned control metadata exists.
 A versioned call, or a Box already using versioned state, cannot silently fall back to that path.
 
 ### Revision-aware REST transport
 
-The Rust REST backend carries `outbound_snapshot`, `outbound_status`, and conditional replacement through the same typed NetworkHandle API.
-The policy GET decodes user policy and one strong ETag; the separate status GET retains durable/live comparison and pending evidence.
+The private Runner bridge supports snapshot reads, status reads and revision-only replacements over the Rust REST backend.
+The policy GET decodes user policy and one strong ETag. The status GET retains the durable/live comparison and pending evidence.
+
 A response claiming confirmation must contain matching durable and completed live snapshots with no pending attempt.
 
 Both reads accept the installed policy forms understood by gvproxy and return the original rule spelling. For example, an installed `example.com.` survives a snapshot or status read. New writes still require the standard hostname form `example.com`.
@@ -290,7 +293,7 @@ Replacement takes separate expected revision, fresh candidate revision, and comp
 Only a NULL boot pointer selects ordinary replacement.
 A supplied boot token binds recovery to that boot and must be nonempty and valid.
 
-For example, expected `rev-a`, candidate `rev-b`, and `{"mode":"disabled"}` preserve the same identity through NetworkHandle and its selected local or REST backend.
+For example, expected `rev-a`, candidate `rev-b`, and `{"mode":"disabled"}` preserve the same identity through the bridge and its selected local or REST backend.
 `Ok` with `out_applied=1` confirms application; `Ok` with `out_applied=0` reports a failed precondition.
 
 Errors also initialize `out_applied` to zero and keep the existing error-code ABI.
@@ -302,27 +305,30 @@ They free returned strings and check output initialization and rejection without
 
 ### Go coordinator API
 
+Only builds with the `boxlite_runner` tag include the revision methods, types, constants and `ValidOutboundRevision`.
+Ordinary Go applications read the configured policy with `Box.Info` and replace it with `Network.UpdateOutbound`.
+
 `Network.OutboundSnapshot` reads durable intent; `Network.OutboundStatus` reads the durable/live comparison and pending evidence.
 `ReplaceOutboundSnapshot(ctx, expected, candidate)` preserves the coordinator's fresh candidate across the C ABI and selected Runtime backend.
 Check both its error and `OutboundReplaceOutcome`: `OutboundPreconditionFailed` with a nil error is a rejected update, not application.
 
 `OutboundPolicy` supplies explicit wire field names without changing the existing `OutboundNetworkSpec` structure or setter request shapes.
 
-Default Go and Rust outbound status APIs expose policy state without an explicit `boot_id`.
+Ordinary Go and Rust policy reads omit an explicit `boot_id`.
 Public lifecycle metadata still includes the PID and start time, so local Rust clients can derive the identifier from those fields.
 
-The Go SDK keeps the ordinary method signatures in default builds.
 With `boxlite_runner`, call `OutboundStatus(ctx, &bootID)` to read the policy and its boot together.
 Pass that identifier to `ReplaceOutboundSnapshot(ctx, expected, candidate, bootID)` for recovery.
 
-Omitting the optional argument keeps ordinary behavior in a Runner build.
+Omitting the optional argument selects status without a boot identifier or replacement with a revision precondition alone.
 An empty boot identifier cannot authorize recovery and must never select an ordinary write.
 
-The private C binding uses the same Rust `outbound_status()` and `replace_outbound_snapshot()` calls as ordinary clients.
-Runner reads include the boot identifier from the same observation as the policy.
-Recovery writes check that identifier and the expected revision under the Box operation lock.
+The private C binding calls the Rust bridge selected by `runner-outbound-control`.
+The initial committed row supplies the boot identifier. A failed or timed-out live observation can leave that identifier in an uncertain response, even across a restart.
 
-After a restart, the new boot identifier blocks delayed writes even when the policy revision stays the same.
+Recovery checks the boot under the Box operation lock before any backend replacement.
+A restart blocks delayed boot-bound recovery even if the policy revision stays the same.
+A revision-only write can still succeed when the revision matches, live and persisted snapshots agree, and no attempt is pending.
 
 Boot-bound calls require a local backend and fail before sending any REST request.
 Only a null boot pointer selects an ordinary replacement, and an empty string is invalid.
@@ -562,10 +568,11 @@ When a Box returns to a former Runner, reservations for a verified earlier boot 
 
 ### Runtime readback and coordinator recovery
 
-`NetworkHandle::outbound_status` compares a durable snapshot with the backend's observed snapshot and installation phase.
+The internal status read compares a durable snapshot with the backend's observed snapshot and installation phase.
 It reports `persisted`, optional `observed`, overall `application_state`, optional `pending_revision`, and optional `observation_error` outside user policy JSON.
 The durable policy, revision, pending attempts, and VM identity come from one SQLite row version.
-Neither this status call nor `outbound_snapshot` acquires the mutating Box operation lock, so reads remain available during a pending update.
+
+Status and saved snapshot reads remain available during a pending update because they do not acquire the mutating Box operation lock.
 Both calls leave pending records and policy unchanged.
 
 Both calls read committed state through a separate SQLite connection. Status discards a backend reply when its VM run changed or the watcher observed its exit, including before the stop state commits.

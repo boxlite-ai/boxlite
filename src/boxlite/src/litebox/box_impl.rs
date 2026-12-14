@@ -2078,19 +2078,22 @@ impl crate::runtime::backend::BoxBackend for BoxImpl {
 
 #[async_trait::async_trait]
 impl crate::runtime::backend::BoxNetworkBackend for BoxImpl {
+    #[cfg(any(test, feature = "runner-outbound-control"))]
     async fn outbound_status(&self) -> BoxliteResult<crate::net::OutboundStatus> {
         self.read_outbound_status().await
     }
 
+    #[cfg(any(test, feature = "runner-outbound-control"))]
     async fn outbound_snapshot(&self) -> BoxliteResult<crate::net::OutboundSnapshot> {
         self.persisted_outbound().await
     }
 
-    #[cfg(feature = "runner-outbound-control")]
+    #[cfg(any(test, feature = "runner-outbound-control"))]
     fn require_outbound_recovery(&self) -> BoxliteResult<()> {
         Ok(())
     }
 
+    #[cfg(any(test, feature = "runner-outbound-control"))]
     async fn replace_outbound_snapshot(
         &self,
         replacement: crate::net::OutboundReplacement,
