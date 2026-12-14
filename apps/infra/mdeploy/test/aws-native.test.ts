@@ -21,6 +21,12 @@ import type { Network } from '../stack/network.ts'
 import * as commandSdk from '@pulumi/command'
 
 const resources: { type: string; name: string; inputs: Record<string, any>; id: string }[] = []
+function resourceNamed<T extends { name: string }>(graph: T[], name: string): T {
+  const resource = graph.find((item) => item.name === name)
+  assert.ok(resource, `expected Pulumi to register ${name}`)
+  return resource
+}
+
 pulumi.runtime.setMocks(
   {
     newResource(args) {
@@ -117,13 +123,13 @@ test('Fargate keeps secret values out of definitions and waits for bounded execu
     secrets: { CREDENTIAL: pulumi.output(secret) } as any,
   })
   await resolved(deployed.service.urn)
-  const task = resources.find((resource) => resource.name === 'FixtureApiTask')!
+  const task = resourceNamed(resources, 'FixtureApiTask')
   const [container] = JSON.parse(task.inputs.containerDefinitions)
   assert.deepEqual(container.secrets, [{ name: 'CREDENTIAL', valueFrom: secret }])
   assert.deepEqual(container.environment, [{ name: 'ORDINARY', value: 'value' }])
-  const grant = resources.find((resource) => resource.name === 'FixtureApiExecutionSecrets')!
+  const grant = resourceNamed(resources, 'FixtureApiExecutionSecrets')
   assert.deepEqual(JSON.parse(grant.inputs.policy).Statement[0].Resource, [secret])
-  const service = resources.find((resource) => resource.name === 'FixtureApiService')!
+  const service = resourceNamed(resources, 'FixtureApiService')
   assert.equal(service.inputs.networkConfiguration.assignPublicIp, false)
   assert.deepEqual(service.inputs.networkConfiguration.subnets, ['private-a', 'private-b'])
 })
@@ -137,7 +143,7 @@ test('the platform certificate covers proxy and application names with one valid
     }),
   )
   await resolved(certificate.urn)
-  const requested = resources.find((resource) => resource.name === 'FixtureProxy')!
+  const requested = resourceNamed(resources, 'FixtureProxy')
   assert.deepEqual([requested.inputs.domainName, ...requested.inputs.subjectAlternativeNames].sort(), [
     '*.apps.example.net',
     '*.proxy.example.com',
@@ -215,7 +221,7 @@ test('native AWS connects checkpoint, credential and disk capabilities at real p
       await resolved(storage.checkpoints.archivePrefix),
       's3://bl-123456789012-11-boxlite-app-dev-checkpoints/checkpoints/',
     )
-  const task = resources.find((resource) => resource.name === 'ApiTask')!
+  const task = resourceNamed(resources, 'ApiTask')
   const [container] = JSON.parse(task.inputs.containerDefinitions)
   const environment = Object.fromEntries(container.environment.map((item: any) => [item.name, item.value]))
   assert.deepEqual(
@@ -227,16 +233,16 @@ test('native AWS connects checkpoint, credential and disk capabilities at real p
   assert.equal(environment.S3_STS_ENDPOINT, 'https://sts.us-east-1.amazonaws.com')
   assert.equal(environment.S3_ROLE_NAME, 'boxlite-app-dev-s3-access')
   assert.equal(environment.S3_ACCOUNT_ID, '123456789012')
-  const acl = resources.find((r) => r.name === 'ApiInternalRoutePolicy')!
+  const acl = resourceNamed(resources, 'ApiInternalRoutePolicy')
   assert.deepEqual(acl.inputs.rules[0].action, { block: {} })
-  const association = resources.find((r) => r.name === 'ApiInternalRoutePolicyAssociation')!
+  const association = resourceNamed(resources, 'ApiInternalRoutePolicyAssociation')
   assert.equal(association.inputs.resourceArn, 'arn:aws:fixture:us-east-1:123456789012:ApiLoadBalancer')
   assert.equal(association.inputs.webAclArn, 'arn:aws:fixture:us-east-1:123456789012:ApiInternalRoutePolicy')
   const worker = resources.find((r) => r.name === 'CloudAppWorkerService')
   assert.ok(worker, 'full AWS deployments must provision the Cloud Apps worker')
   assert.equal(worker.inputs.desiredCount, 1)
   assert.deepEqual(worker.inputs.loadBalancers, [])
-  const workerTask = resources.find((r) => r.name === 'CloudAppWorkerTask')!
+  const workerTask = resourceNamed(resources, 'CloudAppWorkerTask')
   const [workerContainer] = JSON.parse(workerTask.inputs.containerDefinitions)
   const workerEnv = Object.fromEntries(workerContainer.environment.map((item: any) => [item.name, item.value]))
   assert.equal(workerContainer.image, container.image)
@@ -248,37 +254,37 @@ test('native AWS connects checkpoint, credential and disk capabilities at real p
   assert.equal(workerEnv.CLOUD_APP_PROCESS_ROLE, 'worker')
   assert.equal(workerEnv.RUN_MIGRATIONS, 'false')
   assert.notEqual(workerTask.inputs.taskRoleArn, task.inputs.taskRoleArn)
-  const trust = JSON.parse(resources.find((r) => r.name === 'S3AccessRole')!.inputs.assumeRolePolicy)
+  const trust = JSON.parse(resourceNamed(resources, 'S3AccessRole').inputs.assumeRolePolicy)
   assert.deepEqual(trust.Statement[0].Principal.AWS, [task.inputs.taskRoleArn, workerTask.inputs.taskRoleArn])
   for (const name of ['Api', 'CloudAppWorker']) {
-    const grant = resources.find((r) => r.name === name + 'Capability3')!
+    const grant = resourceNamed(resources, name + 'Capability3')
     assert.deepEqual(JSON.parse(grant.inputs.policy).Statement[0].Resource, [
       'arn:aws:fixture:us-east-1:123456789012:Storage/cloud-apps/*',
     ])
   }
-  const proxyTask = resources.find((resource) => resource.name === 'RegistryProxyService')!
+  const proxyTask = resourceNamed(resources, 'RegistryProxyService')
   assert.deepEqual(proxyTask.inputs.networkConfiguration.securityGroups, ['RegistryProxySecurityGroup'])
   assert.ok(!proxyTask.inputs.networkConfiguration.securityGroups.includes('db-client'))
-  const ingress = resources.find((resource) => resource.name === 'RegistryProxyBalancerSecurityGroup')!
+  const ingress = resourceNamed(resources, 'RegistryProxyBalancerSecurityGroup')
   assert.deepEqual(ingress.inputs.ingress[0].securityGroups, ['RunnerSecurityGroup'])
   assert.equal(ingress.inputs.ingress[0].cidrBlocks, undefined)
-  const checkpointBucket = resources.find((resource) => resource.name === 'Checkpoints')!
+  const checkpointBucket = resourceNamed(resources, 'Checkpoints')
   assert.equal(checkpointBucket.inputs.forceDestroy, undefined)
   assert.equal(checkpointBucket.inputs.bucket, 'bl-123456789012-11-boxlite-app-dev-checkpoints')
-  assert.equal(resources.find((r) => r.name === 'Storage')!.inputs.bucket, 'bl-123456789012-11-boxlite-app-dev-storage')
-  const read = JSON.parse(resources.find((resource) => resource.name === 'RegistryProxySecretRead')!.inputs.policy)
+  assert.equal(resourceNamed(resources, 'Storage').inputs.bucket, 'bl-123456789012-11-boxlite-app-dev-storage')
+  const read = JSON.parse(resourceNamed(resources, 'RegistryProxySecretRead').inputs.policy)
   assert.ok(
     read.Statement.some(
       (statement: any) => statement.Effect === 'Deny' && statement.Action.includes('secretsmanager:PutSecretValue'),
     ),
   )
-  const write = JSON.parse(resources.find((resource) => resource.name === 'ApiCapability0')!.inputs.policy)
+  const write = JSON.parse(resourceNamed(resources, 'ApiCapability0').inputs.policy)
   assert.ok(
     write.Statement.some(
       (statement: any) => statement.Effect === 'Deny' && statement.Action.includes('secretsmanager:GetSecretValue'),
     ),
   )
-  const growth = JSON.parse(resources.find((resource) => resource.name === 'ApiCapability2')!.inputs.policy)
+  const growth = JSON.parse(resourceNamed(resources, 'ApiCapability2').inputs.policy)
     .Statement[0]
   assert.equal(growth.Condition.StringEquals['ec2:ResourceTag/boxlite:stage'], 'dev')
   const prefix = 'urn:pulumi:dev::boxlite-app::'
@@ -356,7 +362,7 @@ test('AWS scoped Runner targets require the emitted host, disk and attachment in
   const targets = componentTargets(request)
   assert.ok(targets.includes(prefix + 'command:local:Command::CheckRunnerHealth'))
   assert.ok(targets.includes(prefix + 'command:local:Command::UpgradeRunnerBinary'))
-  assert.equal(resources.find((resource) => resource.name === 'RunnerDataDisk')!.inputs.size, 200)
+  assert.equal(resourceNamed(resources, 'RunnerDataDisk').inputs.size, 200)
   for (const intent of ['diff', 'deploy'] as const) {
     const operations: string[] = []
     const inspect = async (
@@ -398,7 +404,7 @@ test('AWS scoped Runner targets require the emitted host, disk and attachment in
       }),
     /full --components/,
   )
-  const disk = exported.find((resource) => resource.name === 'RunnerDataDisk')!
+  const disk = resourceNamed(exported, 'RunnerDataDisk')
   disk.inputs.tags['boxlite:control-plane-runner-name'] = 'another-runner'
   assert.throws(() => componentTargets(request), /full --components/)
 })
@@ -410,8 +416,9 @@ test('multi-node AWS Redis preserves database selection and uses a primary with 
     encryptInTransit: true,
   })
   await Promise.all(cache.ready.map((resource) => resolved(resource.urn)))
-  const group = resources.find((r) => r.name === 'CacheCluster')!
-  const params = resources.find((r) => r.type === 'aws:elasticache/parameterGroup:ParameterGroup')!
+  const group = resourceNamed(resources, 'CacheCluster')
+  const params = resources.find((r) => r.type === 'aws:elasticache/parameterGroup:ParameterGroup')
+  assert.ok(params)
   assert.deepEqual(params.inputs.parameters, [
     { name: 'cluster-enabled', value: 'no' },
     { name: 'maxmemory-policy', value: 'noeviction' },
@@ -600,27 +607,28 @@ test('native Pulumi program composes every AWS service with the requested images
     ['desiredCount'],
     'the autoscaler owns the running ECS service count',
   )
-  const clickHouse = graph.find((r) => r.name === 'ClickHouse' && r.type === 'aws:ec2/instance:Instance')!
+  const clickHouse = graph.find((r) => r.name === 'ClickHouse' && r.type === 'aws:ec2/instance:Instance')
+  assert.ok(clickHouse)
   assert.equal(clickHouse.inputs.instanceType, 'm6a.xlarge', 'a new medium host uses the configured size')
   assert.deepEqual(observedOptions.get('ClickHouse'), ['ami', 'instanceType'], 'preserve external resizes after refresh')
   assert.deepEqual(observedOptions.get('ApiTask'), [], 'task definitions do not own a replica count')
   assert.deepEqual(observedOptions.get('ProxyService'), [], 'fixed-size services retain Pulumi ownership')
-  const apiContainer = JSON.parse(graph.find((r) => r.name === 'ApiTask')!.inputs.containerDefinitions)[0]
+  const apiContainer = JSON.parse(resourceNamed(graph, 'ApiTask').inputs.containerDefinitions)[0]
   assert.ok(apiContainer.secrets.some((s: any) => s.name === 'TURNSTILE_SECRET_KEY' && s.valueFrom === parameter))
-  const upgradeEnv = graph.find((r) => r.name === 'UpgradeRunnerBinary')!.inputs.environment
+  const upgradeEnv = resourceNamed(graph, 'UpgradeRunnerBinary').inputs.environment
   assert.deepEqual(
     [upgradeEnv.RUNNER_UPGRADE_STATE_BUCKET, upgradeEnv.RUNNER_UPGRADE_APP, upgradeEnv.RUNNER_UPGRADE_STAGE],
     ['fixture-state', 'boxlite-app', 'dev'],
   )
   assert.equal(
-    graph.find((r) => r.name === 'CheckRunnerHealth')!.inputs.environment.RUNNER_UPGRADE_STATE_BUCKET,
+    resourceNamed(graph, 'CheckRunnerHealth').inputs.environment.RUNNER_UPGRADE_STATE_BUCKET,
     undefined,
   )
   const taskImage = (name: string) =>
-    JSON.parse(graph.find((r) => r.name === name + 'Task')!.inputs.containerDefinitions)[0].image
+    JSON.parse(resourceNamed(graph, name + 'Task').inputs.containerDefinitions)[0].image
   assert.match(taskImage('Api'), /b{40}/)
   assert.match(taskImage('Proxy'), /proxy/)
   assert.match(taskImage('OtelCollector'), /otel-collector/)
   assert.match(taskImage('RegistryProxy'), /registry-proxy/)
-  assert.equal(graph.find((r) => r.name === 'DatabaseInstance')!.inputs.publiclyAccessible, false)
+  assert.equal(resourceNamed(graph, 'DatabaseInstance').inputs.publiclyAccessible, false)
 })

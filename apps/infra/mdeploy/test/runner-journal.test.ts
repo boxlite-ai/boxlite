@@ -16,7 +16,12 @@ const fixture = (firstError: string | CommandResult = 'connection closed after a
   let onPut: (() => void) | undefined
   let onPoll: (() => void) | undefined
   const run: RunCommand = (file, args) => {
-    const arg = (flag: string) => args[args.indexOf(flag) + 1]!
+    const arg = (flag: string) => {
+      const index = args.indexOf(flag)
+      const value = args[index + 1]
+      assert.ok(index >= 0 && value, `missing command argument ${flag}`)
+      return value
+    }
     if (args[0] === 's3api') {
       if (args[1] === 'put-object') {
         const callback = onPut
@@ -64,7 +69,7 @@ const fixture = (firstError: string | CommandResult = 'connection closed after a
     const item = store.objects.get('rollouts/aws/boxlite-app/dev/ap-southeast-1/' + instance + '.json')
     return item && JSON.parse(item.body)
   }
-  const operate = (args: string[], log = (_: string) => {}) =>
+  const operate = (args: string[], log: (line: string) => void = () => {}) =>
     updateRunners({
       argv: ['--stage', 'dev', '--host', host, ...args],
       environment: { MSTAGE_CONFIG: new URL('../../.mstage.config.example.json', import.meta.url).pathname },
@@ -260,7 +265,9 @@ test('an existing mixed-case AWS app and stage address the same exact instance f
     /connection closed after acceptance/,
   )
   const journal = runnerJournal(scope, 'ap-southeast-1', host, f.run)
-  const id = journal.read()!.entry.operationId
+  const current = journal.read()
+  assert.ok(current)
+  const id = current.entry.operationId
   assert.equal(journal.release(id, 'isolate QA host').entry.status, 'superseded')
   assert.ok(f.store.objects.has('rollouts/aws/BoxLite/QA/ap-southeast-1/' + host + '.json'))
   assert.equal(runnerJournal({ ...scope, stage: 'qa' }, 'ap-southeast-1', host, f.run).read(), null)

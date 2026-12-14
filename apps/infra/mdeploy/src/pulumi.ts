@@ -225,8 +225,8 @@ export const pulumiDeploy = async ({
    * credentials reach, and a GCP client cannot be built without a project
    * anyway (`mstage/src/config/load.ts`).
    */
-  const project = scope.project
-  if (scope.home === 'gcp' && !project) {
+  const project = scope.home === 'aws' ? null : scope.project
+  if (scope.home !== 'aws' && !project) {
     throw new PulumiDeployError(
       `Stage "${scope.stage}" declares no project. A GCP stage declares it as project in mstage.config.json.`,
     )
@@ -291,11 +291,11 @@ export const pulumiDeploy = async ({
     projectName: app,
     stackName: stage,
     program:
-      scope.home === 'aws'
+      !project
         ? awsProgram({ ...common, stateBucket: state.bucket, protectedStage: scope.protect })
         : programWith({
             ...common,
-            project: project!,
+            project,
             zone: scope.zone,
             // Read inside the inline program so an apply observes state under its stack lock.
             readResources: async () => {
@@ -352,13 +352,13 @@ export const pulumiDeploy = async ({
   // environment: an inline program is not a subprocess, so what the engine is
   // told is what it uses.
   await stack.setAllConfig(
-    scope.home === 'aws'
+    !project
       ? {
           'aws:region': { value: scope.region },
           'aws:defaultTags': { value: JSON.stringify({ tags: { 'boxlite:app': app, 'boxlite:stage': stage } }) },
         }
       : {
-          'gcp:project': { value: project! },
+          'gcp:project': { value: project },
           'gcp:region': { value: scope.region },
         },
   )

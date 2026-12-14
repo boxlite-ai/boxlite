@@ -192,7 +192,7 @@ export const awsRunnerProvider =
               const segments = (qualified ? path.slice(5) : path).split('/')
               if (!segments.every((segment: string) => /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(segment)))
                 throw new Error('Invalid BOX_MIGRATION_ARCHIVE_PREFIX for the Runner archive grant')
-              const archiveBucket = qualified ? segments.shift()! : bucket
+              const archiveBucket = qualified ? segments.shift() : bucket
               // An externally owned bucket needs a separately authorized role/bucket policy.
               const paths = new Set(['checkpoints/*', 'box-migrations/*'])
               if (archiveBucket === bucket) paths.add([...segments, '*'].join('/'))

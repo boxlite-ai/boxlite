@@ -15,7 +15,11 @@ export const awsMailProvider =
       configurationSetName: configuration.configurationSetName,
     })
     const records = [0, 1, 2].map((index) => {
-      const token = identity.dkimSigningAttributes.tokens.apply((tokens: string[]) => tokens[index]!)
+      const token = identity.dkimSigningAttributes.tokens.apply((tokens: string[]) => {
+        const value = tokens[index]
+        if (!value) throw new Error('Missing SES DKIM token for the sender domain')
+        return value
+      })
       return awsDnsName(
         `MailDkim${index}`,
         $interpolate`${token}._domainkey.${request.senderDomain}`,

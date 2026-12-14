@@ -100,7 +100,7 @@ export const componentTargets = ({
         !resource.delete &&
         resource.type === instanceType &&
         resource.urn.startsWith(prefix) &&
-        /^Runner(?:-runner-[0-9]+)?$/.test(resource.urn.split('::').at(-1)!),
+        /::Runner(?:-runner-[0-9]+)?$/.test(resource.urn),
     )
     if (instances.length !== fleet.length) throw fullDeployment()
     const targets: string[] = []

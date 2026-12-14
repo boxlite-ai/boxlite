@@ -1892,11 +1892,6 @@
       "count": 1
     }
   },
-  "infra/mdeploy/test/runner-sizing.test.ts": {
-    "@typescript-eslint/no-non-null-assertion": {
-      "count": 7
-    }
-  },
   "infra/mdeploy/test/runner-update.test.ts": {
     "@typescript-eslint/no-non-null-assertion": {
       "count": 10

@@ -36,6 +36,12 @@ const asyncOutput = (promise: Promise<any>): any => {
   }
 }
 
+function recorded<T>(resources: Map<string, T>, name: string): T {
+  const resource = resources.get(name)
+  assert.ok(resource, `expected the provider to declare ${name}`)
+  return resource
+}
+
 // Record actual provider declarations; this does not simulate Pulumi state reconciliation.
 const captureResources = (t: TestContext) => {
   const resources = new Map<string, { args: any; options: any; resource: any }>()
@@ -129,7 +135,7 @@ test('GCP checkpoint object access names only the configured archive bucket', (t
   const bucket = output('boxlite-app-dev-checkpoints')
   provider({ ...requestFor(), checkpointBucket: bucket })
 
-  const grant = resources.get('RunnerCheckpointObjects')!
+  const grant = recorded(resources, 'RunnerCheckpointObjects')
   assert.ok(grant)
   assert.equal(grant.args.bucket, bucket)
   assert.equal(grant.args.role, 'roles/storage.objectUser')
@@ -151,14 +157,14 @@ test('GCP keeps existing machine types while supplying the requested size for ne
     ['2xlarge', 'n4-standard-64'],
   ] as const) {
     provider(requestFor(size))
-    const host = resources.get('Runner')!
+    const host = recorded(resources, 'Runner')
     assert.equal(host.args.machineType, machineType)
     assert.deepEqual(host.options.ignoreChanges, ['machineType', 'bootDisk', 'metadataStartupScript', 'attachedDisks'])
     assert.equal(host.args.deletionProtection, true)
     assert.equal(host.options.protect, true)
   }
   provider({ ...requestFor('small'), machineTypes: { small: 'n4-standard-8' } })
-  assert.equal(resources.get('Runner')!.args.machineType, 'n4-standard-8')
+  assert.equal(recorded(resources, 'Runner').args.machineType, 'n4-standard-8')
 })
 
 test('GCP honors an explicit data disk capacity and retains the default and disk protections', (t) => {
@@ -166,7 +172,7 @@ test('GCP honors an explicit data disk capacity and retains the default and disk
   const provider = gcpProvider(output)
   const request = { ...requestFor(), dataDiskGb: 2048 }
   provider(request)
-  const disk = resources.get('RunnerData')!
+  const disk = recorded(resources, 'RunnerData')
   assert.equal(disk.args.size, 2048)
   assert.equal(disk.args.provisionedIops, 3600)
   assert.equal(disk.args.provisionedThroughput, 290)
@@ -174,7 +180,7 @@ test('GCP honors an explicit data disk capacity and retains the default and disk
   assert.equal(disk.options.protect, true)
   for (const size of ['small', 'medium', 'large'] as const) {
     provider(requestFor(size))
-    assert.equal(resources.get('RunnerData')!.args.size, 200)
+    assert.equal(recorded(resources, 'RunnerData').args.size, 200)
   }
 })
 
@@ -360,17 +366,17 @@ test('AWS provisions an independently retained encrypted gp3 disk for each host'
   const { resources } = captureResources(t)
   const provider = awsProvider()
   provider({ ...requestFor('2xlarge'), machineTypes: { '2xlarge': 'c8i.12xlarge' }, dataDiskGb: 2048 })
-  const disk = resources.get('RunnerDataDisk')!
+  const disk = recorded(resources, 'RunnerDataDisk')
   assert.equal(disk.args.size, 2048)
   assert.equal(disk.args.type, 'gp3')
   assert.equal(disk.args.encrypted, true)
   assert.deepEqual(disk.options.ignoreChanges, ['size', 'iops', 'throughput'])
   assert.equal(disk.options.protect, true)
   assert.equal(disk.options.retainOnDelete, true)
-  const attachment = resources.get('RunnerDataAttachment')!
+  const attachment = recorded(resources, 'RunnerDataAttachment')
   assert.equal(attachment.args.volumeId, disk.resource.id)
   assert.equal(attachment.options.protect, true)
-  const host = resources.get('Runner')!
+  const host = recorded(resources, 'Runner')
   assert.equal(host.args.instanceType, 'c8i.12xlarge')
   assert.equal(host.args.rootBlockDevice.volumeSize, 100)
   const boot = Buffer.from(host.args.userDataBase64.value, 'base64').toString()
@@ -425,9 +431,9 @@ test('AWS supplies the registry proxy and checkpoint bucket to boot and update t
       BOXLITE_RUNNER_ENV: '{"BOXLITE_EXPERIMENTAL":"nested-virtualization"}',
     },
   })
-  const boot = Buffer.from(resources.get('Runner')!.args.userDataBase64.value, 'base64').toString()
+  const boot = Buffer.from(recorded(resources, 'Runner').args.userDataBase64.value, 'base64').toString()
   const update = Buffer.from(
-    resources.get('UpgradeRunnerBinary')!.args.environment.RUNNER_UPGRADE_PAYLOAD.value,
+    recorded(resources, 'UpgradeRunnerBinary').args.environment.RUNNER_UPGRADE_PAYLOAD.value,
     'base64',
   ).toString()
   for (const value of ['AWS_DEFAULT_BUCKET=checkpoint-bucket', 'REGISTRY_PROXY_HOST=registry.example.com']) {
@@ -438,10 +444,10 @@ test('AWS supplies the registry proxy and checkpoint bucket to boot and update t
   const managedBlock = update.match(/UNIT_ENV_CUSTOM=.*printf '%s' '([^']+)'/)?.[1]
   assert.ok(managedBlock, 'the update carries the managed environment block')
   assert.ok(Buffer.from(managedBlock, 'base64').toString().includes('BOXLITE_EXPERIMENTAL="nested-virtualization"'))
-  const triggers = resources.get('UpgradeRunnerBinary')!.args.triggers
+  const triggers = recorded(resources, 'UpgradeRunnerBinary').args.triggers
   assert.ok(triggers.includes(requestFor().apiUrl))
   assert.ok(triggers.includes(requestFor().otlpUrl))
-  const grant = JSON.parse(resources.get('RunnerCheckpoints')!.args.policy.value)
+  const grant = JSON.parse(recorded(resources, 'RunnerCheckpoints').args.policy.value)
   assert.deepEqual(
     grant.Statement.map((statement: any) => statement.Resource),
     [
@@ -463,7 +469,7 @@ for (const [configured, granted] of [
       checkpointBucket: output('checkpoint-bucket'),
       migrationArchivePrefix: configured,
     })
-    const policy = JSON.parse(resources.get('RunnerCheckpoints')!.args.policy.value)
+    const policy = JSON.parse(recorded(resources, 'RunnerCheckpoints').args.policy.value)
     assert.equal(policy.Statement[1].Resource.includes('arn:aws:s3:::checkpoint-bucket/moving/boxes/*'), granted)
     assert.doesNotMatch(JSON.stringify(policy), /external-bucket/)
   })

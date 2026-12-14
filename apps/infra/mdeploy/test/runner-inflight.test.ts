@@ -189,7 +189,8 @@ test("SSM bounds remote execution and ignores another host's active command", ()
     }),
     0,
   )
-  const sent = calls.find((args) => args[1] === 'send-command')!
+  const sent = calls.find((args) => args[1] === 'send-command')
+  assert.ok(sent)
   assert.match(sent[sent.indexOf('--parameters') + 1], /executionTimeout=\["1800"\]/)
   assert.equal(sent[sent.indexOf('--timeout-seconds') + 1], '60')
   assert.ok(sent[sent.indexOf('--comment') + 1].length <= 100)

@@ -1,4 +1,4 @@
-import { stageDataBucketName } from './bucket-names.ts'
+import { stageDataBucketName } from 'naming'
 /*
  * The control plane's own bucket, and the two grants that bound what it may do
  * to the volume buckets it creates.

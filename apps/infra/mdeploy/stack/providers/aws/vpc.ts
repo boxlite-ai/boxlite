@@ -37,8 +37,8 @@ export const awsVpc = (region: string, internetEgress: boolean) => {
   for (let index = 0; index < 2; index++) {
     const suffix = index + 1
     const zone = zones.names.apply((names: string[]) => {
-      if (names.length < 2) throw new Error(`${region} needs two available zones for the application network`)
-      return names[index]!
+      if (names.length < 2 || !names[index]) throw new Error(`${region} needs two available zones for the application network`)
+      return names[index]
     })
     const publicSubnet = new aws.ec2.Subnet(`VpcPublicSubnet${suffix}`, {
       vpcId: network.id,
@@ -62,17 +62,17 @@ export const awsVpc = (region: string, internetEgress: boolean) => {
       }),
     )
     let nat: CloudResource | undefined
-    if (internetEgress) {
+    if (ami && natSecurityGroup && profile) {
       const label = instanceFor({ app: $app.name, stage: $app.stage, artifact: `nat-${suffix}` })
       const address = new aws.ec2.Eip(`VpcElasticIp${suffix}`, { domain: 'vpc' })
       nat = new aws.ec2.Instance(
         `VpcNatInstance${suffix}`,
         {
           instanceType: 't4g.nano',
-          ami: ami!.id,
+          ami: ami.id,
           subnetId: publicSubnet.id,
-          vpcSecurityGroupIds: [natSecurityGroup!.id],
-          iamInstanceProfile: profile!.name,
+          vpcSecurityGroupIds: [natSecurityGroup.id],
+          iamInstanceProfile: profile.name,
           sourceDestCheck: false,
           tags: { Name: $interpolate`${label}-${zone}` },
         },

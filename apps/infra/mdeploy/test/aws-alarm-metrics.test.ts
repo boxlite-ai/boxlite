@@ -39,13 +39,16 @@ test('AWS application alarms consume extracted metrics from this API log group',
     assert.equal(filter.args.metricTransformation.namespace, 'BoxLite/fixture-app/dev')
     assert.equal(filter.args.metricTransformation.value, '1')
     assert.equal(filter.args.metricTransformation.defaultValue, '0')
-    const alarm = application.find((item) => item.args.metricName === filter.args.metricTransformation.name)!
+    const alarm = application.find((item) => item.args.metricName === filter.args.metricTransformation.name)
+    assert.ok(alarm)
     assert.equal(alarm.args.namespace, filter.args.metricTransformation.namespace)
   }
-  const failing = extracted.find((item) => item.args.metricTransformation.name === 'RunnerDiskExpansionFailing')!
+  const failing = extracted.find((item) => item.args.metricTransformation.name === 'RunnerDiskExpansionFailing')
+  assert.ok(failing)
   assert.match(failing.args.pattern, /runner\.disk_expansion/)
   assert.match(failing.args.pattern, /level >= 50/)
-  const critical = extracted.find((item) => item.args.metricTransformation.name === 'RunnerDiskPressureCritical')!
+  const critical = extracted.find((item) => item.args.metricTransformation.name === 'RunnerDiskPressureCritical')
+  assert.ok(critical)
   assert.match(critical.args.pattern, /runner\.disk_pressure/)
   assert.match(critical.args.pattern, /critical/)
 })

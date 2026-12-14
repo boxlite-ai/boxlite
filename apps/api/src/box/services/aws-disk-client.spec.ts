@@ -49,8 +49,8 @@ const setup = () => {
 it('grows only the assigned capacity without resetting IOPS, throughput or type', async () => {
   const { client, send } = setup()
   expect(await client.resizeDisk(ref, 400, owner)).toEqual({ operation: ref.diskName + ':400' })
-  const command = send.mock.calls.find(([command]) => command instanceof ModifyVolumeCommand)![0]
-  expect(command.input).toEqual({ VolumeId: ref.diskName, Size: 400 })
+  const command = send.mock.calls.find(([command]) => command instanceof ModifyVolumeCommand)?.[0]
+  expect(command?.input).toEqual({ VolumeId: ref.diskName, Size: 400 })
 })
 it.each([
   { ...ref, project: '999999999999' },
@@ -70,7 +70,9 @@ it('refuses another stage, root-volume role or runner before any mutation', asyn
     ['boxlite:control-plane-runner-name', 'another'],
   ]) {
     const { client, send, volume } = setup()
-    volume.Tags.find((tag) => tag.Key === key)!.Value = value
+    const tag = volume.Tags.find((tag) => tag.Key === key)
+    if (!tag) throw new Error(`Missing fixture tag ${key}`)
+    tag.Value = value
     await expect(client.resizeDisk(ref, 400, owner)).rejects.toThrow('does not belong')
     expect(send.mock.calls.some(([command]) => command instanceof ModifyVolumeCommand)).toBe(false)
   }

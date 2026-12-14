@@ -62,6 +62,7 @@ export class AwsDiskClient {
       volume.VolumeId !== ref.diskName ||
       volume.AvailabilityZone !== ref.zone ||
       volume.VolumeType !== 'gp3' ||
+      volume.Size === undefined ||
       !Number.isSafeInteger(volume.Size) ||
       tags['boxlite:app'] !== scope.app ||
       tags['boxlite:stage'] !== scope.stage ||
@@ -70,20 +71,20 @@ export class AwsDiskClient {
     ) {
       throw new Error('AWS data disk does not belong to this stage and runner')
     }
-    return volume
+    return { client: this.client, size: volume.Size }
   }
 
   async resizeDisk(ref: RunnerDataDiskRef, sizeGb: number, runnerName?: string): Promise<{ operation: string }> {
     if (!Number.isSafeInteger(sizeGb) || sizeGb < 1) throw new Error('AWS disk size must be a positive integer')
     try {
-      const volume = await this.volume(ref, runnerName)
-      if (volume.Size! < sizeGb) {
-        const current = await this.client!.send(new DescribeVolumesModificationsCommand({ VolumeIds: [ref.diskName] }))
+      const { client, size } = await this.volume(ref, runnerName)
+      if (size < sizeGb) {
+        const current = await client.send(new DescribeVolumesModificationsCommand({ VolumeIds: [ref.diskName] }))
         const state = current.VolumesModifications?.[0]?.ModificationState
         if (state && state !== 'completed' && state !== 'failed') {
           throw new DiskRateLimitedError('The previous EBS modification has not completed')
         }
-        await this.client!.send(new ModifyVolumeCommand({ VolumeId: ref.diskName, Size: sizeGb }))
+        await client.send(new ModifyVolumeCommand({ VolumeId: ref.diskName, Size: sizeGb }))
       }
       return { operation: `${ref.diskName}:${sizeGb}` }
     } catch (error) {
@@ -103,8 +104,8 @@ export class AwsDiskClient {
       throw new Error('AWS modification operation does not identify this data disk')
     }
     try {
-      const volume = await this.volume(ref, runnerName)
-      const result = await this.client!.send(new DescribeVolumesModificationsCommand({ VolumeIds: [ref.diskName] }))
+      const { client, size: currentSize } = await this.volume(ref, runnerName)
+      const result = await client.send(new DescribeVolumesModificationsCommand({ VolumeIds: [ref.diskName] }))
       const modification = result.VolumesModifications?.[0]
       if (modification?.VolumeId && modification.VolumeId !== ref.diskName)
         throw new Error('AWS returned another disk modification')
@@ -112,7 +113,7 @@ export class AwsDiskClient {
         return { status: 'DONE', error: modification.StatusMessage ?? 'EBS modification failed' }
       }
       const usable = !modification || ['optimizing', 'completed'].includes(modification.ModificationState ?? '')
-      return { status: usable && volume.Size! >= size ? 'DONE' : 'RUNNING' }
+      return { status: usable && currentSize >= size ? 'DONE' : 'RUNNING' }
     } catch (error) {
       throw toAwsDiskClientError(error)
     }

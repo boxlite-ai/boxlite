@@ -281,6 +281,7 @@ export const updateRunners = async ({
   // repository declares while doing it.
   const scope = resolveScope({ options: options as Options, config, environment })
 
+  if (!scope.stage || !scope.region) throw new RunnerUpdateError('Runner updates require a stage and region')
   const inspect = options['rollout-status'] === true
   const unlock = options['force-unlock'] as string | undefined
   if (inspect || unlock !== undefined || options.reason !== undefined) {
@@ -299,8 +300,8 @@ export const updateRunners = async ({
     const { env: credentials } = await home.identity.childEnvironment()
     const run = injectedRun ?? spawnWith({ ...environment, ...credentials })
     const journal = runnerJournal(
-      { app: config.app, stage: scope.stage!, bucket: await home.stateBucket() },
-      scope.region!,
+      { app: config.app, stage: scope.stage, bucket: await home.stateBucket() },
+      scope.region,
       options.host as string,
       run,
     )
@@ -488,7 +489,7 @@ export const updateRunners = async ({
     return 0
   }
 
-  const journal = { app: config.app, stage: scope.stage!, bucket: await home.stateBucket() }
+  const journal = { app: config.app, stage: scope.stage, bucket: await home.stateBucket() }
   for (const [index, host] of hosts.entries()) {
     log(`==> [${index + 1}/${hosts.length}]`)
     const request = {

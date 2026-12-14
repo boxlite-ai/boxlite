@@ -4,11 +4,11 @@ type CertificateDomain = { domain: string; zoneId: string }
 
 /** ACM owns renewal; Cloudflare owns the validation records and public names. */
 export const awsCertificate = (name: string, domains: CertificateDomain[], options: Record<string, unknown> = {}) => {
-  if (!domains.length) throw new Error('An AWS certificate needs at least one domain')
+  if (!domains[0]) throw new Error('An AWS certificate needs at least one domain')
   const certificate = new aws.acm.Certificate(
     name,
     {
-      domainName: domains[0]!.domain,
+      domainName: domains[0].domain,
       subjectAlternativeNames: domains.slice(1).map(({ domain }) => domain),
       validationMethod: 'DNS',
       tags: { 'boxlite:certificate-owner': 'platform', 'boxlite:stage': $app.stage },

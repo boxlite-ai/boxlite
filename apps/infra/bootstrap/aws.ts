@@ -3,8 +3,8 @@
 
 /** Bootstrap provisions the GitHub deploy role, the boundary applied by native Pulumi and the stage's artifact stores. */
 
-import { stageDataBucketName } from '../mdeploy/stack/providers/aws/bucket-names.ts'
-import { runnerArtifactsBucket } from '../mdeploy/stack/runner-binary.ts'
+import { stageDataBucketName } from 'naming'
+import { runnerArtifactsBucket } from 'mdeploy/runner-binary'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'

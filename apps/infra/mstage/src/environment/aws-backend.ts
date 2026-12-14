@@ -253,10 +253,10 @@ export const awsBackend = (clients: AwsClients): StoreBackend => ({
 
     async readLock({ app, stage }) {
       const held = await lockFiles(clients, app, stage)
-      if (!held.length) return null
+      if (held[0] === undefined) return null
       if (held.length > 1)
         throw new EnvError(`${app}/${stage} has ${held.length} locks; inspect the bucket before dropping any`)
-      return readObject(clients, held[0]!)
+      return readObject(clients, held[0])
     },
 
     async removeLock({ app, stage }) {

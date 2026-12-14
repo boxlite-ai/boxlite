@@ -65,7 +65,8 @@ for (const home of ['aws', 'gcp'] as const) {
         calls.map((call) => call.kind),
         intent === 'diff' ? ['preview'] : ['up'],
       )
-      const { options } = calls.at(-1)!
+      const options = calls.at(-1)?.options
+      assert.ok(options)
       assert.ok(options.target.includes(api.urn))
       assert.ok(options.target.includes(worker.urn))
       assert.equal(
