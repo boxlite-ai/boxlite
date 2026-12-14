@@ -3112,8 +3112,13 @@ persistence, and a warm-pool hit reuses a runner without selecting one. The `box
 and `box.warm_pool_claim` child spans identify the runner involved in each attempt.
 
 `findAvailableRunners` returns up to ten eligible runners ranked by availability score.
-Each API replica sorts them by ID and cycles through them from a randomized starting position.
-Consecutive selections on one replica rotate evenly while the candidate set stays the same.
-Interleaving different sets can skip runners because they share a counter.
-The current deployment uses a single region. Revisit counter sharing when the multi-region
+Each API replica sorts them by ID and keeps separate round-robin counters for ordinary
+and privileged requests. Both start from the same randomized seed, with the privileged
+counter one step ahead. Each selection advances only its own counter.
+
+For example, suppose ordinary requests can use four runners and privileged requests can use two.
+Even when requests alternate, four ordinary selections visit all four runners and two privileged
+selections visit both eligible runners. This holds while each group has a stable candidate set.
+Different candidate sets within the same group still share a counter and can skip runners.
+The current deployment uses a single region. Revisit counter scope when the multi-region
 routing and deployment strategy is defined.

@@ -51,6 +51,44 @@ describe('RunnerService.getRandomAvailableRunner round-robin selection', () => {
     expect(new Set(picked)).toEqual(new Set(['a', 'b', 'c', 'd', 'e']))
   })
 
+  it('rotates through all four ordinary and both privileged candidates when requests alternate', async () => {
+    const all = [runner('r0', 90), runner('r1', 80), runner('r2', 70), runner('r3', 60)]
+    const find = jest.fn(async ({ requiresPrivileged }) => (requiresPrivileged ? [all[0], all[2]] : [...all]))
+    const service = serviceWithFinder(find)
+    const ordinary: string[] = []
+    const privileged: string[] = []
+
+    for (let i = 0; i < 4; i++) {
+      ordinary.push((await service.getRandomAvailableRunner({})).id)
+      privileged.push((await service.getRandomAvailableRunner({ requiresPrivileged: true })).id)
+    }
+
+    expect(ordinary.sort()).toEqual(['r0', 'r1', 'r2', 'r3'])
+    expect(privileged.slice(0, 2).sort()).toEqual(['r0', 'r2'])
+    expect(privileged.slice(2)).toEqual(privileged.slice(0, 2))
+  })
+
+  it.each([false, true])(
+    'starts privileged one step ahead on the same four runners (privileged first: %s)',
+    async (privilegedFirst) => {
+      const all = [runner('r0', 90), runner('r1', 80), runner('r2', 70), runner('r3', 60)]
+      const service = serviceWithFinder(jest.fn(async () => [...all]))
+      const ordinary: string[] = []
+      const privileged: string[] = []
+
+      for (let i = 0; i < 4; i++) {
+        for (const requiresPrivileged of [privilegedFirst, !privilegedFirst]) {
+          const picked = await service.getRandomAvailableRunner({ requiresPrivileged })
+          const ids = requiresPrivileged ? privileged : ordinary
+          ids.push(picked.id)
+        }
+      }
+
+      expect(new Set(ordinary).size).toBe(4)
+      expect(privileged).toEqual([...ordinary.slice(1), ordinary[0]])
+    },
+  )
+
   it('maps a step to the same runner regardless of score reshuffles between calls', async () => {
     const candidates = [runner('a', 90), runner('b', 80), runner('c', 70), runner('d', 60)]
     // Each call reports a different score order, as live health updates would.

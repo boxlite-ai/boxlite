@@ -96,10 +96,10 @@ export class RunnerService {
   // A global epoch bounds memory and prevents any invalidated in-flight read
   // from repopulating a local cache. Unrelated loads may merely lose one fill.
   private runnerLookupGeneration = 0
-  // Each deployment serves one region. A shared counter can skip runners
-  // when different candidate sets interleave. Revisit counter sharing once
+  // Alternating ordinary and privileged requests must not advance each other's
+  // counters. Each deployment serves one region; revisit counter scope once
   // the multi-region routing and deployment strategy is defined.
-  private rrCounter: number | undefined
+  private roundRobinCounters?: { ordinary: number; privileged: number }
 
   constructor(
     @InjectRepository(Runner)
@@ -947,7 +947,7 @@ export class RunnerService {
 
   /**
    * Ordering by ID keeps score changes from disrupting round-robin selection
-   * while consecutive calls on this replica have the same candidate set.
+   * while the candidate set for each privilege mode stays the same.
    */
   @WithInstrumentation('box.runner_select')
   async getRandomAvailableRunner(params: GetRunnerParams): Promise<Runner> {
@@ -958,24 +958,22 @@ export class RunnerService {
     }
 
     const candidates = availableRunners.sort((a, b) => (a.id < b.id ? -1 : 1))
-    const runner = candidates[this.nextRoundRobinIndex(candidates.length)]
+    const runner = candidates[this.nextRoundRobinIndex(candidates.length, params.requiresPrivileged)]
     trace.getActiveSpan()?.setAttribute('box.runner_id', runner.id)
 
     return runner
   }
 
-  /**
-   * First use seeds the counter from the instance identity, so replicas start
-   * at different offsets of the id-ordered candidate ring instead of all
-   * beginning on the same runner.
-   */
-  private nextRoundRobinIndex(size: number): number {
-    this.rrCounter ??=
-      (fnv1a32(process.env.CLOUDRUN_INSTANCE_ID ?? randomUUID()) ^ Math.floor(Math.random() * 0x100000000)) >>> 0
-    const index = this.rrCounter % size
-    this.rrCounter = (this.rrCounter + 1) >>> 0
+  private nextRoundRobinIndex(size: number, requiresPrivileged = false): number {
+    if (!this.roundRobinCounters) {
+      // Offset the first picks even when both modes see the same runners.
+      const seed =
+        (fnv1a32(process.env.CLOUDRUN_INSTANCE_ID ?? randomUUID()) ^ Math.floor(Math.random() * 0x100000000)) >>> 0
+      this.roundRobinCounters = { ordinary: seed, privileged: seed + 1 }
+    }
 
-    return index
+    const mode = requiresPrivileged ? 'privileged' : 'ordinary'
+    return this.roundRobinCounters[mode]++ % size
   }
 
   async getRunnerApiVersion(runnerId: string): Promise<string> {
