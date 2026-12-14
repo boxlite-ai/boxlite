@@ -102,12 +102,9 @@ export class RunnerAdapterV2 implements RunnerAdapter {
     throw new Error('healthCheck is not supported for V2 runners')
   }
 
-  // One bounded-staleness read per runner per replica feeds both capability
-  // gates. A revocation observed by this replica retires the entry at once
-  // (RunnerService.invalidateRunnerCache); the worst case elsewhere is the 3s
-  // cache TTL, inside the 60s healthcheck freshness the callers already gate
-  // on. The loader bypasses the TypeORM query-result cache so a shared cached
-  // row can never extend the window.
+  // Both checks share the local TTL (default 3s). The loader bypasses the
+  // TypeORM cache so a shared cached row cannot extend that window.
+  // runnerInfo checks heartbeat age separately, without expiring the entry.
   private loadRunnerReport(): Promise<Runner | null> {
     const loader = () => this.runnerRepository.findOne({ where: { id: this.runner.id }, cache: false })
     return this.capabilityCache ? this.capabilityCache.get(this.runner.id, loader) : loader()
@@ -192,9 +189,7 @@ export class RunnerAdapterV2 implements RunnerAdapter {
   async assertFilestoreVolumeSupport(box: Box): Promise<void> {
     if (!box.volumes?.some((volume) => volume.filestore)) return
 
-    // Runner lookup caching is local to an API replica; this read is bounded
-    // to a 3s snapshot so a heartbeat received by another replica cannot leave
-    // this one rejecting a capable runner for longer than that window.
+    // Filestore support uses the cached capability list directly.
     const runner = await this.loadRunnerReport()
     if (runner?.capabilities?.includes('filestore')) return
 

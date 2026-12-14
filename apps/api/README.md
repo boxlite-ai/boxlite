@@ -354,24 +354,30 @@ admission write is the row's last write, and every later write re-bumps
 `updatedAt` alone and fences the insert again. An admitted or rejected
 snapshot, and the DESTROY_BOX fence, keep the exact-version predicate.
 
-`RunnerAdapterV2` instances live for one dispatch, so their runner-report
-reads (`runnerInfo`, filestore support) go through `RunnerCapabilityCacheService`,
-a process-local 3s singleflighted cache (`RUNNER_CAPABILITY_CACHE_TTL_MS`
-accepts a nonnegative safe integer in milliseconds; `0` disables the cache
-and invalid values use the 3s default). A revocation learned by this replica
-retires only that runner's entry and pending read via `RunnerService.invalidateRunnerCache`;
-other replicas catch up within the TTL, inside the 60s healthcheck freshness
-the callers already gate on.
+`RunnerCapabilityCacheService` shares concurrent report reads for the same
+runner within one API replica. `RUNNER_CAPABILITY_CACHE_TTL_MS` accepts a
+nonnegative safe integer in milliseconds; `0` disables the cache and invalid
+values use the 3s default. `RunnerService.invalidateRunnerCache` retires that
+runner's entry and pending read locally. Other replicas can keep a report
+for the configured TTL, which can exceed 60 seconds. For example, with a
+five-minute TTL, `runnerInfo` rejects a heartbeat older than 60 seconds
+without evicting the report. The filestore check reads the cached capability
+list directly.
 
 Startup migrations run inside the `dataSourceFactory` registered on `TypeOrmModule.forRootAsync`
 (`advisory-locked-migrations.ts`) under a session-level
 `pg_advisory_lock('BOXL','MIGR')`, so concurrent Cloud Run instances serialize
 instead of racing `CREATE INDEX CONCURRENTLY` against each other. The lock
-waits up to `MIGRATION_LOCK_TIMEOUT_MS` (default 120s) on a dedicated pg
-connection. Each probe and retry delay shares that deadline. The API closes
-the session on timeout, and PostgreSQL releases the lock if the holder dies. The hot-path
-index migration keeps the previous indexes until every replacement is
-`indisvalid`, so an aborted build fails loudly and the failed (unrecorded)
+wait budget (`MIGRATION_LOCK_TIMEOUT_MS`, default 120s) covers the dedicated
+PostgreSQL connection handshake, probes and retry delays. The handshake is
+also limited by `DB_POOL_CONNECTION_TIMEOUT_MS` (default 5s). Neither timeout
+limits migration execution. Ending the session releases the lock. On failure
+the API disconnects immediately. After successful migrations, it allows the
+same time as the handshake for a graceful close, then forces a disconnect
+and fails startup if the server stays silent.
+
+The hot-path index migration keeps the previous indexes until every
+replacement is `indisvalid`, so an aborted build fails loudly and the failed (unrecorded)
 migration safely rebuilds on the next boot; one-off repairs of a broken
 deployment are a manual ops runbook, not a migration. A summary log line under
 the `StartupMigrations` context reports the boot's pool-setup, lock-wait and
@@ -2349,7 +2355,8 @@ PostgreSQL pool. The default worker consumer owns a separate one-connection pool
 instance, so it does not consume `DB_POOL_MAX` slots and adds one database connection.
 `DB_POOL_CONNECTION_TIMEOUT_MS` defaults to 5000 and accepts integers from 1 through
 2147483647; zero cannot disable the acquisition deadline. This setting applies to the shared
-pool and the audit worker. Shared-pool size remains controlled by `DB_POOL_MAX`.
+pool, the audit worker and the dedicated migration lock connection. Shared-pool
+size remains controlled by `DB_POOL_MAX`.
 The driver removes expired queued acquisitions even while every connection is occupied.
 The acquisition timer starts when each connection is requested, independently of the
 shared HTTP audit deadline: driver cleanup can finish after the caller has timed out.

@@ -7,13 +7,9 @@ import { Injectable } from '@nestjs/common'
 import { Runner } from '../entities/runner.entity'
 import { TtlLruCache } from '../../common/utils/ttl-lru-cache.util'
 
-// The capability report only feeds admission gates (nested virtualization,
-// filestore mount support), whose freshness is already bounded by the 60s
-// healthcheck staleness the callers enforce on `lastChecked`. A 3s local layer
-// therefore adds at most 3s to the worst-case revocation window while turning
-// a burst's per-create `cache: false` reads into one read per runner per
-// replica. `invalidateRunnerCache` retires entries immediately on the replica
-// that learns about a change; the other replicas catch up within the TTL.
+// `invalidateRunnerCache` retires entries on the replica that learns about
+// a change. Other replicas can serve the cached report until its configured
+// TTL expires, independently of runnerInfo's heartbeat age check.
 // `RUNNER_CAPABILITY_CACHE_TTL_MS` overrides the window; 0 disables the cache
 // as a kill-switch.
 const CAPABILITY_CACHE_CAPACITY = 10_000

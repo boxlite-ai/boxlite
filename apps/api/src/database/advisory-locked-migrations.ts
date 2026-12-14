@@ -15,6 +15,7 @@ const MIGRATION_LOCK_KEY = [0x424f584c, 0x4d494752] as const
 const MIGRATION_LOCK_POLL_INTERVAL_MS = 250
 const MIGRATION_LOCK_WARN_INTERVAL_MS = 30_000
 const DEFAULT_MIGRATION_LOCK_TIMEOUT_MS = 120_000
+const DEFAULT_CONNECTION_TIMEOUT_MS = 5_000
 
 const logger = new Logger('StartupMigrations')
 
@@ -74,12 +75,14 @@ async function runMigrationsUnderAdvisoryLock(
   // A dedicated pg client, not a pool checkout: `runMigrations` draws its own
   // connections from the pool, so with a max-1 pool the lock holder would
   // starve it into a self-deadlock.
-  const lockClient = new pg.Client(await lockClientConfig(dataSource))
-  await lockClient.connect()
-  let locked = false
+  const lockTimeoutMs = readMigrationLockTimeoutMs()
+  const config = lockClientConfig(dataSource, lockTimeoutMs)
+  const lockClient = new pg.Client(config)
+  const lockStartedAt = Date.now()
+  let completed = false
   try {
-    const lockStartedAt = Date.now()
-    locked = await acquireMigrationLock(lockClient)
+    await lockClient.connect()
+    const locked = await acquireMigrationLock(lockClient, lockStartedAt, lockTimeoutMs)
     if (!locked) {
       throw new Error(
         'Timed out waiting for the migration advisory lock; another instance is still migrating or holds a stale connection',
@@ -88,18 +91,40 @@ async function runMigrationsUnderAdvisoryLock(
     const lockWaitMs = Date.now() - lockStartedAt
     const migrationsStartedAt = Date.now()
     const executed = await dataSource.runMigrations({ transaction: 'each' })
+    completed = true
     return { lockWaitMs, migrationsMs: Date.now() - migrationsStartedAt, executed }
   } finally {
-    if (locked) {
-      await lockClient.query('SELECT pg_advisory_unlock($1, $2)', [...MIGRATION_LOCK_KEY]).catch(() => undefined)
+    // This session is never reused. Disconnecting releases its advisory lock
+    // without waiting for a separate unlock query.
+    if (completed) {
+      await closeLockSession(lockClient, config.connectionTimeoutMillis)
+    } else {
+      // Preserve the original failure without adding another wait on timeout.
+      void lockClient.end().catch(() => undefined)
+      lockClient.connection.stream.destroy()
     }
-    await lockClient.end().catch(() => undefined)
   }
 }
 
-async function acquireMigrationLock(client: pg.Client): Promise<boolean> {
-  const startedAt = Date.now()
-  const deadline = startedAt + readMigrationLockTimeoutMs()
+async function closeLockSession(client: pg.Client, timeoutMs: number): Promise<void> {
+  let timer: NodeJS.Timeout | undefined
+  try {
+    await Promise.race([
+      client.end(),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('Timed out closing the migration lock session')), timeoutMs)
+      }),
+    ])
+  } catch (error) {
+    client.connection.stream.destroy()
+    throw error
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+async function acquireMigrationLock(client: pg.Client, startedAt: number, timeoutMs: number): Promise<boolean> {
+  const deadline = startedAt + timeoutMs
   let lastWarnedAt = startedAt
   for (;;) {
     const remaining = deadline - Date.now()
@@ -125,9 +150,12 @@ async function acquireMigrationLock(client: pg.Client): Promise<boolean> {
   }
 }
 
-async function lockClientConfig(dataSource: DataSource): Promise<pg.ClientConfig> {
+function lockClientConfig(dataSource: DataSource, lockTimeoutMs: number) {
   const options = dataSource.options as Extract<DataSourceOptions, { type: 'postgres' }>
+  const configured = options.extra?.connectionTimeoutMillis
+  const timeout = Number.isSafeInteger(configured) && configured > 0 ? configured : DEFAULT_CONNECTION_TIMEOUT_MS
   return {
+    connectionTimeoutMillis: Math.min(timeout, lockTimeoutMs),
     host: options.host,
     port: options.port,
     user: options.username,
