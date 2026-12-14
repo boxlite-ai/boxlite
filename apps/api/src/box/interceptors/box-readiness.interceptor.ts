@@ -59,7 +59,7 @@ export class BoxReadinessInterceptor implements NestInterceptor {
       organizationId: request.user.organizationId,
       ctx: requestContext(request),
       scope: 'rest_api',
-      boxSpec: requestedBoxSpec(request.body),
+      boxSpec: kind === 'create' ? requestedBoxSpec(request.body) : undefined,
       timing: requestTiming(request),
     })
     let confirmedAt: number | undefined
