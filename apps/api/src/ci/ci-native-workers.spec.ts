@@ -905,7 +905,8 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
           }),
         )
         const signature = 'sha256=' + createHmac('sha256', secret).update(raw).digest('hex')
-        const verified = verifyWebhook({ raw, signature, delivery: randomUUID(), event: 'workflow_job' }, secret)!
+        const verified = verifyWebhook({ raw, signature, delivery: randomUUID(), event: 'workflow_job' }, secret)
+        if (!verified) throw Error('Expected a verified workflow job')
         return { ...verified, application }
       }
       await host.accept(deliver('queued', first.config.name, 71, 1000))

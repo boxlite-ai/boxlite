@@ -406,7 +406,8 @@ describe('CI page', () => {
       capacity,
     })
     await render()
-    const link = document.querySelector<HTMLAnchorElement>('tbody tr td:nth-child(3) a')!
+    const link = document.querySelector<HTMLAnchorElement>('tbody tr td:nth-child(3) a')
+    if (!link) throw Error('Expected a GitHub Actions run link in the runner row')
     expect(link.textContent).toBe('octo/project:42')
     expect(link.href).toBe('https://github.com/octo/project/actions/runs/42')
     expect(link.target).toBe('_blank')
