@@ -25,9 +25,9 @@ use kvm_ioctls::{VcpuFd, VmFd};
 use super::{
     KvmVcpuHandle,
     features::{
-        MSR_IA32_TSC, check_written, extra_cpuid_gated_msr_indices, order_msrs_for_restore,
-        snapshot_cpuid, snapshot_msrs, validate_cpuid_count, validate_restore_msrs,
-        validate_snapshot_cpuid_features,
+        MAX_MSR_BATCH_ENTRIES, MSR_IA32_TSC, check_written, extra_cpuid_gated_msr_indices,
+        order_msrs_for_restore, snapshot_cpuid, snapshot_msrs, validate_cpuid_count,
+        validate_restore_msrs, validate_snapshot_cpuid_features,
     },
     kick::WorkerSignal,
 };
@@ -39,10 +39,6 @@ use crate::{
 
 /// Number of u32 words in kvm_xsave.region, before its flexible-array tail.
 const XSAVE_REGION_WORDS: usize = 1024;
-
-/// KVM_SET_MSRS returns E2BIG when nmsrs >= KVM_MAX_MSR_ENTRIES;
-/// each ioctl can write at most 255 entries.
-const MAX_MSR_BATCH_ENTRIES: usize = kvm_bindings::KVM_MAX_MSR_ENTRIES - 1;
 
 pub(super) const MSR_KVM_WALL_CLOCK: u32 = 0x11;
 pub(super) const MSR_KVM_WALL_CLOCK_NEW: u32 = 0x4b56_4d00;
