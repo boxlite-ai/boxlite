@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use crate::runtime::advanced_options::AdvancedBoxOptions;
 use crate::runtime::constants::vm_defaults::MAX_CPUS;
@@ -55,6 +56,66 @@ pub struct BoxliteOptions {
     /// and `NO_PROXY` from the process environment. Box traffic never uses it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_registry_proxy: Option<ImageRegistryProxy>,
+    /// Maximum number of boxes in this runtime that may concurrently execute
+    /// the VM startup/readiness critical section (`VmmSpawnTask` -> `GuestConnectTask`).
+    ///
+    /// `None` (default) derives the limit from host CPU count clamped to `1..=32`
+    /// (falling back to `4` if host parallelism cannot be queried).
+    /// Setting `Some(0)` or a value above [`tokio::sync::Semaphore::MAX_PERMITS`]
+    /// is invalid and fails runtime initialization with [`BoxliteError::Config`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent_starts: Option<usize>,
+    /// Timeout waiting for a newly spawned guest VM to signal readiness.
+    ///
+    /// `None` (default) uses [`DEFAULT_GUEST_READY_TIMEOUT`] (30 seconds).
+    /// Time spent queued behind `max_concurrent_starts` is not counted toward
+    /// this timeout. Setting `Some(Duration::ZERO)` is invalid and fails runtime
+    /// initialization with [`BoxliteError::Config`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest_ready_timeout: Option<Duration>,
+}
+
+/// Default timeout waiting for a guest VM to signal readiness after spawn.
+pub const DEFAULT_GUEST_READY_TIMEOUT: Duration = Duration::from_secs(30);
+
+impl BoxliteOptions {
+    /// Default concurrency limit for simultaneous VM starts when
+    /// `max_concurrent_starts` is `None`.
+    pub fn default_max_concurrent_starts() -> usize {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, 32)
+    }
+
+    /// Resolve `max_concurrent_starts`, returning [`BoxliteError::Config`] if set to `Some(0)`
+    /// or above [`tokio::sync::Semaphore::MAX_PERMITS`].
+    pub fn resolve_max_concurrent_starts(&self) -> BoxliteResult<usize> {
+        match self.max_concurrent_starts {
+            Some(0) => Err(BoxliteError::Config(
+                "max_concurrent_starts must be at least 1".into(),
+            )),
+            Some(n) if n > tokio::sync::Semaphore::MAX_PERMITS => {
+                Err(BoxliteError::Config(format!(
+                    "max_concurrent_starts ({n}) exceeds maximum supported limit ({})",
+                    tokio::sync::Semaphore::MAX_PERMITS
+                )))
+            }
+            Some(n) => Ok(n),
+            None => Ok(Self::default_max_concurrent_starts()),
+        }
+    }
+
+    /// Resolve `guest_ready_timeout`, returning [`BoxliteError::Config`] if set to zero.
+    pub fn resolve_guest_ready_timeout(&self) -> BoxliteResult<Duration> {
+        match self.guest_ready_timeout {
+            Some(timeout) if timeout.is_zero() => Err(BoxliteError::Config(
+                "guest_ready_timeout must be greater than zero".into(),
+            )),
+            Some(timeout) => Ok(timeout),
+            None => Ok(DEFAULT_GUEST_READY_TIMEOUT),
+        }
+    }
 }
 
 /// Proxy settings for the registry requests made while pulling images.
@@ -216,6 +277,8 @@ impl Default for BoxliteOptions {
             home_dir: default_home_dir(),
             image_registries: Vec::new(),
             image_registry_proxy: None,
+            max_concurrent_starts: None,
+            guest_ready_timeout: None,
         }
     }
 }
@@ -373,6 +436,152 @@ mod registry_options_tests {
         assert!(basic.contains("alice"));
         assert!(!basic.contains(&password));
         assert!(!bearer.contains(&token));
+    }
+
+    #[test]
+    fn startup_options_defaults_and_serde_roundtrip() {
+        let default_opts = BoxliteOptions::default();
+        assert_eq!(default_opts.max_concurrent_starts, None);
+        assert_eq!(default_opts.guest_ready_timeout, None);
+
+        let expected_default_concurrency = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, 32);
+        assert_eq!(
+            default_opts.resolve_max_concurrent_starts().unwrap(),
+            expected_default_concurrency
+        );
+        assert!((1..=32).contains(&BoxliteOptions::default_max_concurrent_starts()));
+        assert_eq!(
+            default_opts.resolve_guest_ready_timeout().unwrap(),
+            DEFAULT_GUEST_READY_TIMEOUT
+        );
+        assert_eq!(DEFAULT_GUEST_READY_TIMEOUT, Duration::from_secs(30));
+
+        // None fields must be omitted when serializing.
+        let serialized_default = serde_json::to_value(&default_opts).unwrap();
+        assert!(serialized_default.get("max_concurrent_starts").is_none());
+        assert!(serialized_default.get("guest_ready_timeout").is_none());
+
+        // Explicit non-zero values serialize and deserialize cleanly.
+        let custom_opts = BoxliteOptions {
+            max_concurrent_starts: Some(8),
+            guest_ready_timeout: Some(Duration::from_secs(90)),
+            ..Default::default()
+        };
+        assert_eq!(custom_opts.resolve_max_concurrent_starts().unwrap(), 8);
+        assert_eq!(
+            custom_opts.resolve_guest_ready_timeout().unwrap(),
+            Duration::from_secs(90)
+        );
+        let serialized_custom = serde_json::to_value(&custom_opts).unwrap();
+        assert_eq!(serialized_custom["max_concurrent_starts"], json!(8));
+        assert!(serialized_custom.get("guest_ready_timeout").is_some());
+
+        let roundtrip: BoxliteOptions = serde_json::from_value(serialized_custom).unwrap();
+        assert_eq!(roundtrip.max_concurrent_starts, Some(8));
+        assert_eq!(roundtrip.guest_ready_timeout, Some(Duration::from_secs(90)));
+    }
+
+    #[test]
+    fn startup_options_reject_zero_values() {
+        let zero_concurrency = BoxliteOptions {
+            max_concurrent_starts: Some(0),
+            ..Default::default()
+        };
+        assert!(matches!(
+            zero_concurrency.resolve_max_concurrent_starts(),
+            Err(BoxliteError::Config(_))
+        ));
+
+        let zero_timeout = BoxliteOptions {
+            guest_ready_timeout: Some(Duration::ZERO),
+            ..Default::default()
+        };
+        assert!(matches!(
+            zero_timeout.resolve_guest_ready_timeout(),
+            Err(BoxliteError::Config(_))
+        ));
+
+        // RuntimeImpl::new_for_test must also reject invalid startup options early.
+        let dir = tempfile::tempdir().unwrap();
+        let bad_concurrency_rt =
+            crate::runtime::rt_impl::RuntimeImpl::new_for_test(BoxliteOptions {
+                home_dir: dir.path().join("bad-concurrency"),
+                max_concurrent_starts: Some(0),
+                ..Default::default()
+            });
+        assert!(matches!(bad_concurrency_rt, Err(BoxliteError::Config(_))));
+
+        let bad_timeout_rt = crate::runtime::rt_impl::RuntimeImpl::new_for_test(BoxliteOptions {
+            home_dir: dir.path().join("bad-timeout"),
+            guest_ready_timeout: Some(Duration::ZERO),
+            ..Default::default()
+        });
+        assert!(matches!(bad_timeout_rt, Err(BoxliteError::Config(_))));
+
+        // Custom valid values propagate to RuntimeImpl.
+        let good_rt = crate::runtime::rt_impl::RuntimeImpl::new_for_test(BoxliteOptions {
+            home_dir: dir.path().join("good-rt"),
+            max_concurrent_starts: Some(5),
+            guest_ready_timeout: Some(Duration::from_secs(45)),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(good_rt.startup_semaphore.available_permits(), 5);
+        assert_eq!(good_rt.guest_ready_timeout, Duration::from_secs(45));
+    }
+
+    #[test]
+    fn startup_options_enforce_semaphore_max_permits_bound() {
+        let max_permits = tokio::sync::Semaphore::MAX_PERMITS;
+
+        let at_limit = BoxliteOptions {
+            max_concurrent_starts: Some(max_permits),
+            ..Default::default()
+        };
+        assert_eq!(
+            at_limit.resolve_max_concurrent_starts().unwrap(),
+            max_permits
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let at_limit_rt = crate::runtime::rt_impl::RuntimeImpl::new_for_test(BoxliteOptions {
+            home_dir: dir.path().join("at-limit"),
+            max_concurrent_starts: Some(max_permits),
+            ..Default::default()
+        })
+        .expect("Semaphore::MAX_PERMITS must initialize RuntimeImpl cleanly");
+        assert_eq!(
+            at_limit_rt.startup_semaphore.available_permits(),
+            max_permits
+        );
+
+        for invalid in [max_permits + 1, usize::MAX] {
+            let over_limit = BoxliteOptions {
+                max_concurrent_starts: Some(invalid),
+                ..Default::default()
+            };
+            assert!(
+                matches!(
+                    over_limit.resolve_max_concurrent_starts(),
+                    Err(BoxliteError::Config(_))
+                ),
+                "expected Config error for max_concurrent_starts={invalid}"
+            );
+
+            let over_limit_rt =
+                crate::runtime::rt_impl::RuntimeImpl::new_for_test(BoxliteOptions {
+                    home_dir: dir.path().join(format!("over-limit-{invalid}")),
+                    max_concurrent_starts: Some(invalid),
+                    ..Default::default()
+                });
+            assert!(
+                matches!(over_limit_rt, Err(BoxliteError::Config(_))),
+                "RuntimeImpl must return Config error (not panic) for max_concurrent_starts={invalid}"
+            );
+        }
     }
 }
 

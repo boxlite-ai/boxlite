@@ -114,12 +114,30 @@ impl PipelineTask<InitCtx> for VmmSpawnTask {
                 .await
                 .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
 
+        // Acquire startup admission permit before spawning VM (without holding ctx lock).
+        // Non-detached starts abort promptly when runtime shutdown is signalled;
+        // detached starts preserve PR #3470 semantics and ignore shutdown_token.
+        // If spawn_vm fails or is cancelled, the local permit drops immediately.
+        let startup_permit = acquire_startup_permit(
+            &box_id,
+            &inputs.runtime.startup_semaphore,
+            &inputs.runtime.shutdown_token,
+            inputs.options.detach,
+        )
+        .await
+        .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
+
+        // Lock ctx before spawn_vm so there is no .await cancellation window
+        // between spawn_vm returning handler and registering both startup_permit
+        // and handler on ctx.guard (VmmSpawnTask runs in its own sequential stage).
+        let mut ctx = ctx.lock().await;
+
         // Spawn VM
         let handler = spawn_vm(&box_id, &instance_spec, &inputs)
             .await
             .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
 
-        let mut ctx = ctx.lock().await;
+        ctx.guard.set_startup_permit(startup_permit);
         ctx.guard.set_handler(handler);
         ctx.volume_mgr = Some(volume_mgr);
         ctx.rootfs_init = Some(rootfs_init);
@@ -138,6 +156,40 @@ impl PipelineTask<InitCtx> for VmmSpawnTask {
 
     fn name(&self) -> &str {
         "vmm_spawn"
+    }
+}
+
+/// Acquire a runtime-wide startup admission permit.
+///
+/// Non-detached boots listen for `shutdown_token` while queued so runtime
+/// shutdown cancels waiting boots instead of spawning VMs after shutdown.
+/// Detached boots ignore `shutdown_token` so they can finish starting and
+/// persist `Running` for later `runtime.get()` adoption.
+async fn acquire_startup_permit(
+    box_id: &BoxID,
+    semaphore: &std::sync::Arc<tokio::sync::Semaphore>,
+    shutdown_token: &tokio_util::sync::CancellationToken,
+    detach: bool,
+) -> BoxliteResult<tokio::sync::OwnedSemaphorePermit> {
+    let acquire = semaphore.clone().acquire_owned();
+    if detach {
+        acquire
+            .await
+            .map_err(|e| BoxliteError::Internal(format!("startup admission semaphore closed: {e}")))
+    } else {
+        tokio::select! {
+            biased;
+            _ = shutdown_token.cancelled() => {
+                Err(BoxliteError::Stopped(format!(
+                    "VM start cancelled during runtime shutdown for box {box_id}"
+                )))
+            }
+            permit = acquire => {
+                permit.map_err(|e| {
+                    BoxliteError::Internal(format!("startup admission semaphore closed: {e}"))
+                })
+            }
+        }
     }
 }
 
@@ -758,5 +810,152 @@ mod tests {
             matches!(err, BoxliteError::InvalidState(_)),
             "expected InvalidState when declared source is a file, got {err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn vmm_spawn_task_aborts_startup_queue_wait_on_runtime_shutdown_for_non_detached() {
+        use crate::disk::{Disk, DiskFormat};
+        use crate::litebox::config::{BoxConfig, ContainerRuntimeConfig};
+        use crate::litebox::init::types::PreparedBootAssets;
+        use crate::runtime::id::BoxIDMint;
+        use crate::runtime::layout::FsLayoutConfig;
+        use crate::runtime::options::BoxliteOptions;
+        use crate::runtime::rt_impl::RuntimeImpl;
+        use std::sync::Arc;
+        use std::time::Duration;
+        use tokio::sync::Mutex;
+
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let runtime = RuntimeImpl::new_for_test(BoxliteOptions {
+            home_dir: dir.path().join("home"),
+            max_concurrent_starts: Some(1),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let guest_disk_path = dir.path().join("guest-rootfs.ext4");
+        std::fs::write(&guest_disk_path, b"guest").unwrap();
+        let guest_rootfs = GuestRootfs::new(
+            guest_disk_path.clone(),
+            Strategy::Disk {
+                disk_path: guest_disk_path,
+                device_path: None,
+            },
+            None,
+            None,
+            vec![],
+        )
+        .unwrap();
+        runtime
+            .guest_rootfs
+            .set(guest_rootfs)
+            .expect("initialize guest_rootfs for test");
+
+        // Occupy the only startup admission permit so VmmSpawnTask queues.
+        let held_permit = runtime
+            .startup_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .unwrap();
+
+        let id = BoxIDMint::mint();
+        let box_home = dir.path().join("boxes").join(id.as_str());
+        let layout = BoxFilesystemLayout::new(
+            box_home.clone(),
+            FsLayoutConfig::without_bind_mount(),
+            false,
+        );
+        layout.prepare().unwrap();
+        let container_disk_path = box_home.join("container.qcow2");
+        std::fs::write(&container_disk_path, b"disk").unwrap();
+
+        let config = BoxConfig {
+            id,
+            name: None,
+            created_at: chrono::Utc::now(),
+            container: ContainerRuntimeConfig {
+                id: ContainerID::new(),
+            },
+            options: BoxOptions {
+                detach: false,
+                network: NetworkSpec::Disabled,
+                ..Default::default()
+            },
+            engine_kind: VmmKind::Libkrun,
+            box_home,
+        };
+        let mut ctx = InitPipelineContext::new(config, runtime.clone(), false, false, None);
+        ctx.layout = Some(layout);
+        ctx.boot_assets = Some(PreparedBootAssets::default());
+        ctx.container_image_config = Some(ContainerImageConfig::default());
+        ctx.container_disk = Some(Disk::new(container_disk_path, DiskFormat::Qcow2, true));
+        ctx.guard.disarm();
+        let ctx = Arc::new(Mutex::new(ctx));
+
+        let mut spawn_handle = tokio::spawn(async move { Box::new(VmmSpawnTask).run(ctx).await });
+
+        // Give VmmSpawnTask time to pass build_config and park on startup_semaphore.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), &mut spawn_handle)
+                .await
+                .is_err(),
+            "VmmSpawnTask should still be waiting for startup_semaphore"
+        );
+
+        // Trigger runtime shutdown while the permit is still held.
+        runtime.shutdown_token.cancel();
+
+        let err = tokio::time::timeout(Duration::from_secs(1), spawn_handle)
+            .await
+            .expect("non-detached VmmSpawnTask must abort promptly on runtime shutdown")
+            .expect("task should not panic")
+            .expect_err("non-detached VmmSpawnTask must fail with Stopped on shutdown");
+        assert!(
+            matches!(err, BoxliteError::Stopped(_)),
+            "expected Stopped error on runtime shutdown, got: {err:?}"
+        );
+
+        drop(held_permit);
+        assert_eq!(runtime.startup_semaphore.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn acquire_startup_permit_detached_ignores_runtime_shutdown() {
+        use crate::runtime::id::BoxIDMint;
+        use std::sync::Arc;
+        use std::time::Duration;
+        use tokio::sync::Semaphore;
+        use tokio_util::sync::CancellationToken;
+
+        let semaphore = Arc::new(Semaphore::new(1));
+        let shutdown = CancellationToken::new();
+        let held_permit = semaphore.clone().acquire_owned().await.unwrap();
+        let box_id = BoxIDMint::mint();
+
+        // Cancel shutdown before the detached start even acquires the permit.
+        shutdown.cancel();
+
+        let sem_for_task = Arc::clone(&semaphore);
+        let token_for_task = shutdown.clone();
+        let mut handle = tokio::spawn(async move {
+            acquire_startup_permit(&box_id, &sem_for_task, &token_for_task, true).await
+        });
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut handle)
+                .await
+                .is_err(),
+            "detached acquire should wait for the semaphore instead of aborting on shutdown"
+        );
+
+        drop(held_permit);
+        let permit = tokio::time::timeout(Duration::from_secs(1), handle)
+            .await
+            .expect("detached acquire must complete once permit is released")
+            .expect("task should not panic")
+            .expect("detached acquire must succeed despite cancelled shutdown token");
+        drop(permit);
+        assert_eq!(semaphore.available_permits(), 1);
     }
 }

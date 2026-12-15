@@ -381,6 +381,9 @@ pub struct CleanupGuard {
     handler: Option<SharedVmmHandler>,
     box_state: Option<std::sync::Arc<parking_lot::RwLock<crate::runtime::types::BoxState>>>,
     resolved_image: Option<crate::images::ResolvedImage>,
+    /// Runtime-wide startup admission permit held across VM spawn and readiness
+    /// wait, and retained across rollback until the VM handler has stopped.
+    startup_permit: Option<tokio::sync::OwnedSemaphorePermit>,
     armed: bool,
     /// Captured cause for the eventual `Failed` state. Populated by the init
     /// pipeline caller via `set_last_error()` before the error propagates.
@@ -398,6 +401,7 @@ impl CleanupGuard {
             handler: None,
             box_state: None,
             resolved_image: None,
+            startup_permit: None,
             armed: true,
             last_error: None,
         }
@@ -436,6 +440,23 @@ impl CleanupGuard {
         self.resolved_image = resolved_image;
     }
 
+    /// Attach the runtime-wide startup admission permit so failure/cancellation
+    /// cleanup holds the slot until the VM handler has stopped.
+    pub fn set_startup_permit(&mut self, permit: tokio::sync::OwnedSemaphorePermit) {
+        self.startup_permit = Some(permit);
+    }
+
+    /// Release and return the startup admission permit once the guest is ready.
+    pub fn take_startup_permit(&mut self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.startup_permit.take()
+    }
+
+    /// Return whether this guard currently holds a startup admission permit.
+    #[cfg(test)]
+    pub fn has_startup_permit(&self) -> bool {
+        self.startup_permit.is_some()
+    }
+
     /// Hand the live state its controller while retaining rollback authority.
     pub fn handler(&self) -> Option<SharedVmmHandler> {
         self.handler.clone()
@@ -453,6 +474,7 @@ impl CleanupGuard {
     /// After disarming, Drop will not perform cleanup.
     pub fn disarm(&mut self) {
         self.armed = false;
+        self.startup_permit = None;
     }
 }
 
@@ -475,6 +497,10 @@ impl Drop for CleanupGuard {
         {
             tracing::warn!("Failed to stop handler during cleanup: {}", e);
         }
+
+        // Release startup permit only after handler.stop() finishes so queued
+        // waiters cannot spawn a replacement VM while this VM is still stopping.
+        self.startup_permit = None;
 
         // DON'T cleanup filesystem - preserve diagnostic files for debugging
         if let Some(ref layout) = self.layout {

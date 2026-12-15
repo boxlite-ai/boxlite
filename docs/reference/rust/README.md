@@ -296,6 +296,18 @@ pub struct BoxliteOptions {
 
     /// Proxy for image pulls; `None` reads the proxy environment variables
     pub image_registry_proxy: Option<ImageRegistryProxy>,
+
+    /// Maximum number of boxes that may concurrently execute VM spawn and guest
+    /// readiness (`None` derives `available_parallelism().clamp(1, 32)`,
+    /// falling back to `4`; `Some(0)` or `> tokio::sync::Semaphore::MAX_PERMITS`
+    /// fails runtime creation with `BoxliteError::Config`).
+    pub max_concurrent_starts: Option<usize>,
+
+    /// Timeout waiting for a newly spawned guest VM to signal readiness
+    /// (`None` uses `DEFAULT_GUEST_READY_TIMEOUT` = 30s; `Some(Duration::ZERO)`
+    /// fails runtime creation with `BoxliteError::Config`; time spent queued
+    /// behind `max_concurrent_starts` is not counted toward this timeout).
+    pub guest_ready_timeout: Option<Duration>,
 }
 
 pub struct ImageRegistryProxy {
@@ -326,6 +338,7 @@ pub struct ImageRegistry {
 ```rust
 use boxlite::{BoxliteOptions, ImageRegistry, ImageRegistryProxy};
 use std::path::PathBuf;
+use std::time::Duration;
 
 let options = BoxliteOptions {
     home_dir: PathBuf::from("/var/lib/boxlite"),
@@ -341,6 +354,8 @@ let options = BoxliteOptions {
         https_proxy: Some("http://proxy.corp.example:3128".into()),
         ..Default::default()
     }),
+    max_concurrent_starts: Some(8),
+    guest_ready_timeout: Some(Duration::from_secs(45)),
 };
 // "alpine" tries ghcr.io/myorg/alpine, then docker.io/alpine,
 // then registry.local:5000/library/alpine.
