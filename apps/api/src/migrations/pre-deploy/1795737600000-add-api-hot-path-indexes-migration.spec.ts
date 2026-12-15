@@ -1,14 +1,30 @@
 import { AddApiHotPathIndexes1795737600000 } from './1795737600000-add-api-hot-path-indexes-migration'
 
 describe('AddApiHotPathIndexes1795737600000', () => {
-  function queryRunner() {
+  function queryRunner(neverValid: string[] = []) {
     const options: { schema?: string } = {}
+    // A catalog probe answers invalid until this mock session has seen the
+    // concurrent build succeed for that index, mirroring real PostgreSQL.
+    const built = new Set<string>()
     return {
       connection: { options },
       query: jest.fn().mockImplementation(async (sql: string, params: string[] = []) => {
         const schema = options.schema ?? 'public'
+        if (sql.includes('CREATE INDEX CONCURRENTLY')) {
+          for (const name of [
+            'idx_runner_api_key',
+            'idx_job_runner_status_created_at',
+            'idx_job_in_progress_updated_at',
+            'idx_job_resource_created_at',
+          ]) {
+            if (sql.includes(name)) built.add(name)
+          }
+          return []
+        }
         if (sql.includes('indisvalid FROM pg_index')) {
-          return params.some((param) => param?.includes('idx_runner_api_key')) ? [{ indisvalid: false }] : []
+          const name =
+            (params.find((param) => typeof param === 'string' && param.includes('idx_')) ?? '').split('.').pop() ?? ''
+          return [{ indisvalid: built.has(name) && !neverValid.includes(name) }]
         }
         if (sql.includes("THEN 'runner'")) {
           return [{ qualified: `"${schema}".runner`, schemaname: schema }]
@@ -47,6 +63,26 @@ describe('AddApiHotPathIndexes1795737600000', () => {
         sql.includes('DROP INDEX CONCURRENTLY IF EXISTS "public"."job_resourceType_resourceId_index"'),
       ),
     ).toBe(true)
+  })
+
+  // The production incident: an aborted concurrent build followed by the old
+  // indexes being dropped anyway. The guard must fail the migration loudly and
+  // leave the redundant-but-working indexes in place for the next boot.
+  it('keeps the previous indexes when a concurrent build does not become valid', async () => {
+    const runner = queryRunner(['idx_job_resource_created_at'])
+    const migration = new AddApiHotPathIndexes1795737600000()
+
+    await expect(migration.up(runner as never)).rejects.toThrow('idx_job_resource_created_at')
+
+    const statements = runner.query.mock.calls.map(([sql]) => sql)
+    expect(
+      statements.some((sql) =>
+        sql.includes('DROP INDEX CONCURRENTLY IF EXISTS "public"."job_resourceType_resourceId_index"'),
+      ),
+    ).toBe(false)
+    expect(
+      statements.some((sql) => sql.includes('DROP INDEX CONCURRENTLY IF EXISTS "public"."job_runnerId_status_index"')),
+    ).toBe(false)
   })
 
   it('restores the original indexes before removing their replacements', async () => {

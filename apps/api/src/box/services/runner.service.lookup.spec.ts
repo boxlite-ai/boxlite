@@ -9,7 +9,7 @@ import { RunnerService } from './runner.service'
 import { RunnerState } from '../enums/runner-state.enum'
 
 describe('RunnerService lookup caching', () => {
-  function makeService() {
+  function makeService(capabilityCache?: { invalidate: jest.Mock }) {
     const runner = { id: 'runner-1', apiVersion: '2', state: 'ready', availabilityScore: 50 }
     const runnerRepository = {
       findOne: jest.fn().mockResolvedValue(runner),
@@ -29,8 +29,18 @@ describe('RunnerService lookup caching', () => {
       { queryResultCache: queryCache } as any,
       {} as any,
     )
+    if (capabilityCache) (service as any).capabilityCache = capabilityCache
     return { service, runner, runnerRepository, queryCache }
   }
+
+  it('retires the capability cache alongside the runner snapshot', () => {
+    const capabilityCache = { invalidate: jest.fn() }
+    const { service } = makeService(capabilityCache)
+
+    service.invalidateRunnerCache('runner-1')
+
+    expect(capabilityCache.invalidate).toHaveBeenCalledWith('runner-1')
+  })
 
   it('coalesces cold reads, reuses the local snapshot and returns independent entities', async () => {
     const { service, runner, runnerRepository } = makeService()

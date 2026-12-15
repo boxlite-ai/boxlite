@@ -41,6 +41,23 @@ export class AddApiHotPathIndexes1795737600000 implements MigrationInterface {
       }
       await queryRunner.query(`CREATE INDEX CONCURRENTLY IF NOT EXISTS ${target.index} ${target.definition}`)
     }
+    // The previous indexes stay redundant only once every replacement is
+    // valid. A CREATE INDEX CONCURRENTLY aborted by concurrent DDL — the
+    // deployment deadlock that left public.job unindexed in production — must
+    // not take the old indexes down with it, so this migration can safely
+    // rebuild on its next run (a failed migration is not recorded).
+    for (const target of targets) {
+      const [built] = await queryRunner.query(
+        "SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass(format('%I.%I', $1::text, $2::text))",
+        [target.schema, target.index],
+      )
+      if (built?.indisvalid !== true) {
+        const state = built === undefined ? 'missing' : 'invalid'
+        throw new Error(
+          `Index ${target.schema}.${target.index} is ${state} after its concurrent build; keeping the previous indexes in place`,
+        )
+      }
+    }
     for (const index of ['job_runnerId_status_index', 'job_resourceType_resourceId_index']) {
       await queryRunner.query(`DROP INDEX CONCURRENTLY IF EXISTS ${this.qualifiedIndex(jobTable.schema, index)}`)
     }

@@ -342,6 +342,72 @@ rollout is incomplete (old pods do not delete snapshot keys on STOP/DELETE).
 Run `make test:apps:api TEST_FILES='box-lookup-cache|checkpoint\.service|box\.service'`
 to exercise the write-through, the read guard and the admission lookup.
 
+### Create-path fencing, capability reads, migrations and credential locks
+
+The CREATE_BOX job fence (`JobService.insertJobAtSnapshot`) pins the insert to
+the committed Box version it was dispatched from. A speculative first dispatch
+snapshots the Box while its admission is still pending, so that fence accepts
+one legitimate race: the `pending -> admitted` transition. `transitionCreationAdmission`
+locks the eligible Box row before computing a timestamp at least 1 ms past its
+latest `updatedAt`, even if startup committed while admission waited. It writes
+that value to `updatedAt` and `creationAdmissionUpdatedAt`. They match only while the
+admission write is the row's last write, and every later write re-bumps
+`updatedAt` alone and fences the insert again. An admitted or rejected
+snapshot, and the DESTROY_BOX fence, keep the exact-version predicate.
+
+`RunnerCapabilityCacheService` shares concurrent report reads for the same
+runner within one API replica. `RUNNER_CAPABILITY_CACHE_TTL_MS` accepts a
+nonnegative safe integer in milliseconds; `0` disables the cache and invalid
+values use the 3s default. `RunnerService.invalidateRunnerCache` retires that
+runner's entry and pending read locally. Other replicas can keep a report
+for the configured TTL, which can exceed 60 seconds. For example, with a
+five-minute TTL, `runnerInfo` rejects a heartbeat older than 60 seconds
+without evicting the report. The v2 adapter reads the latest committed runner
+report from PostgreSQL for each Filestore or read-only mount check. Nested
+virtualization probes still share the cache. A cached report can
+miss a heartbeat handled by another replica and wrongly put a Box in `ERROR`.
+
+Startup migrations run inside the `dataSourceFactory` registered on `TypeOrmModule.forRootAsync`
+(`advisory-locked-migrations.ts`) under a session-level
+`pg_advisory_lock('BOXL','MIGR')`, so concurrent Cloud Run instances serialize
+instead of racing `CREATE INDEX CONCURRENTLY` against each other. The lock
+wait budget (`MIGRATION_LOCK_TIMEOUT_MS`, default 120s) covers the dedicated
+PostgreSQL connection handshake, probes and retry delays. The handshake is
+also limited by `DB_POOL_CONNECTION_TIMEOUT_MS` (default 5s). Neither timeout
+limits migration execution. TCP keepalive probes start after 60 seconds of
+inactivity on the lock connection. Losing that session releases the lock.
+If the client reports a disconnect during migration, startup fails when the
+executor returns. This cannot cancel migrations running on a separate connection.
+On failure
+the API disconnects immediately. After successful migrations, it allows the
+same time as the handshake for a graceful close, then forces a disconnect
+and fails startup if the server stays silent.
+
+The hot-path index migration keeps the previous indexes until every
+replacement is `indisvalid`, so an aborted build fails loudly and the failed (unrecorded)
+migration safely rebuilds on the next boot; one-off repairs of a broken
+deployment are a manual ops runbook
+([repairing the API hot-path indexes](./docs/repair-hot-path-indexes.md)), not a
+migration. A summary log line under
+the `StartupMigrations` context reports the boot's pool-setup, lock-wait and
+executor durations plus the executed migration names. Two boundaries: the lock
+is cooperative within one image version — a rollback or an old-image scale-up
+runs the previous boot path without it (recorded migrations make that a
+millisecond no-op), and the ops CLI (`migrations/data-source.ts
+migration:run`) bypasses it entirely, so manual repairs during a running
+deployment should respect that. A migration slower than
+`MIGRATION_LOCK_TIMEOUT_MS` makes the other replicas fail their boot and retry
+until it finishes; raise the knob for deliberately long index builds.
+
+A speculative create whose image is proxy-routed still owes the registry
+credential its shared lock while the Box is invisible. That insert runs as one
+autocommit statement (`BoxRepository.insertBoxWithCredentialLock`): the
+statement takes `FOR SHARE NOWAIT` on every credential for the organization
+and registry host before writing the Box and its activity marker in one round
+trip. For example, when both `acme/` and `acme/team/` match, neither can be
+deleted during the insert. After commit, only the longest matching prefix
+is required by that Box.
+
 ## HTTP forwarding to runners
 
 The REST controller owns one HTTP proxy for execution, file, metrics and SSH
@@ -2300,7 +2366,8 @@ PostgreSQL pool. The default worker consumer owns a separate one-connection pool
 instance, so it does not consume `DB_POOL_MAX` slots and adds one database connection.
 `DB_POOL_CONNECTION_TIMEOUT_MS` defaults to 5000 and accepts integers from 1 through
 2147483647; zero cannot disable the acquisition deadline. This setting applies to the shared
-pool and the audit worker. Shared-pool size remains controlled by `DB_POOL_MAX`.
+pool, the audit worker and the dedicated migration lock connection. Shared-pool
+size remains controlled by `DB_POOL_MAX`.
 The driver removes expired queued acquisitions even while every connection is occupied.
 The acquisition timer starts when each connection is requested, independently of the
 shared HTTP audit deadline: driver cleanup can finish after the caller has timed out.

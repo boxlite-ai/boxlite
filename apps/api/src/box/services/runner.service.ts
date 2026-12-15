@@ -13,6 +13,7 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  Optional,
 } from '@nestjs/common'
 import { InjectRepository } from '@nestjs/typeorm'
 import { Cron, CronExpression } from '@nestjs/schedule'
@@ -51,6 +52,7 @@ import { RunnerDataDiskRef } from '../common/runner-data-disk-ref'
 import { Singleflight } from '../../common/utils/singleflight.util'
 import { TtlLruCache } from '../../common/utils/ttl-lru-cache.util'
 import { copyEntity } from '../../common/utils/entity-copy.util'
+import { RunnerCapabilityCacheService } from './runner-capability-cache.service'
 
 /** Disk usage at or above this percentage is logged as critical pressure. */
 const RUNNER_DISK_CRITICAL_THRESHOLD = 90
@@ -100,6 +102,11 @@ export class RunnerService {
   // counters. Each deployment serves one region; revisit counter scope once
   // the multi-region routing and deployment strategy is defined.
   private roundRobinCounters?: { ordinary: number; privileged: number }
+  // Retires the v2 capability-report entries this instance serves to adapter
+  // dispatches. Optional so direct constructions (unit tests) keep working.
+  @Optional()
+  @Inject(RunnerCapabilityCacheService)
+  private readonly capabilityCache?: RunnerCapabilityCacheService
 
   constructor(
     @InjectRepository(Runner)
@@ -1057,6 +1064,7 @@ export class RunnerService {
   invalidateRunnerCache(runnerId: string, includeApiVersion = false, includeCandidates = false): void {
     this.runnerLookupGeneration += 1
     this.runnerLookupCache.delete(runnerId)
+    this.capabilityCache?.invalidate(runnerId)
     if (includeCandidates) {
       this.runnerSelectionGeneration += 1
       this.topScoreRunnersCache.clear()

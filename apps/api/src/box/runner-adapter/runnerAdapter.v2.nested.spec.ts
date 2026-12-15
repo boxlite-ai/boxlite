@@ -2,6 +2,8 @@ import { RunnerAdapterV2 } from './runnerAdapter.v2'
 import { JobType } from '../enums/job-type.enum'
 import { resolveNestedVirtualization } from './nested-virtualization-policy'
 import { RunnerState } from '../enums/runner-state.enum'
+import { RunnerCapabilityCacheService } from '../services/runner-capability-cache.service'
+import { probeVolumeMountOptions, VOLUME_MOUNT_OPTIONS_CAPABILITY } from '../utils/runner-volume-mount-options'
 
 describe('V2 optional nesting contract', () => {
   function fixture(report: Record<string, unknown> = {}) {
@@ -56,5 +58,65 @@ describe('V2 optional nesting contract', () => {
     await adapter.startBox('box', 'token', {})
     expect(repository.findOne).not.toHaveBeenCalled()
     for (const call of jobs.createJob.mock.calls) expect(call[5]).not.toHaveProperty('nestedVirtualization')
+  })
+
+  // Production adapters come from ModuleRef.create with the capability cache
+  // injected; a burst must then read the runner report once per replica, not
+  // once per dispatch.
+  it('serves a concurrent burst of capability reads from one report lookup', async () => {
+    const { adapter, repository } = fixture()
+    Object.assign(adapter, { capabilityCache: new RunnerCapabilityCacheService() })
+
+    const reports = await Promise.all(Array.from({ length: 10 }, () => adapter.runnerInfo()))
+
+    expect(reports.every((info) => info.nestedVirtualizationEnabled === true)).toBe(true)
+    expect(repository.findOne).toHaveBeenCalledTimes(1)
+  })
+
+  it.each([
+    { before: [], after: [VOLUME_MOUNT_OPTIONS_CAPABILITY], status: 'supported' },
+    { before: [VOLUME_MOUNT_OPTIONS_CAPABILITY], after: [], status: 'unsupported' },
+  ])('reads $status mount options after a heartbeat on another replica', async ({ before, after, status }) => {
+    const { adapter: replicaA, repository } = fixture({ capabilities: before })
+    const { adapter: replicaB } = fixture()
+    const cacheB = new RunnerCapabilityCacheService()
+    Object.assign(replicaA, { capabilityCache: new RunnerCapabilityCacheService() })
+    Object.assign(replicaB, { capabilityCache: cacheB, runnerRepository: repository })
+    await Promise.all([replicaA.runnerInfo(), replicaB.runnerInfo()])
+
+    repository.findOne.mockResolvedValue({
+      id: 'runner',
+      state: RunnerState.READY,
+      lastChecked: new Date(),
+      capabilities: after,
+    })
+    cacheB.invalidate('runner')
+    expect((await replicaB.runnerInfo()).capabilities).toEqual(after)
+    expect((await replicaA.runnerInfo()).capabilities).toEqual(before)
+
+    repository.findOne.mockClear()
+    await expect(probeVolumeMountOptions(replicaA)).resolves.toEqual({ status })
+    expect(repository.findOne).toHaveBeenCalledWith({ where: { id: 'runner' }, cache: false })
+    await replicaA.runnerInfo()
+    expect(repository.findOne).toHaveBeenCalledTimes(1)
+  })
+
+  it.each([true, false])('checks the database for filestore support when cached support is %s', async (cached) => {
+    const { adapter, repository } = fixture({ capabilities: cached ? ['filestore'] : [] })
+    Object.assign(adapter, { capabilityCache: new RunnerCapabilityCacheService() })
+    const box = { id: 'box', volumes: [{ volumeId: 'v', filestore: { instance: 'i' } }] } as any
+    await adapter.runnerInfo()
+    repository.findOne.mockResolvedValue({
+      id: 'runner',
+      state: RunnerState.READY,
+      lastChecked: new Date(),
+      capabilities: cached ? [] : ['filestore'],
+    })
+
+    const check = adapter.assertFilestoreVolumeSupport(box)
+    if (cached) await expect(check).rejects.toMatchObject({ code: 'FILESTORE_CAPABILITY_MISSING' })
+    else await expect(check).resolves.toBeUndefined()
+    expect(repository.findOne).toHaveBeenLastCalledWith({ where: { id: 'runner' }, cache: false })
+    expect(repository.findOne).toHaveBeenCalledTimes(2)
   })
 })

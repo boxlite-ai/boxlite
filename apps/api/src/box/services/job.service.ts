@@ -20,6 +20,9 @@ import { Box } from '../entities/box.entity'
 import { Job } from '../entities/job.entity'
 import { JobDto, JobStatus, JobType, ResourceType } from '../dto/job.dto'
 import { ResourceTypeForJobType } from '../dto/job-type-map.dto'
+import { BoxCreationAdmission } from '../enums/box-creation-admission.enum'
+import { BoxDesiredState } from '../enums/box-desired-state.enum'
+import { BoxState } from '../enums/box-state.enum'
 import { InjectRedis } from '@nestjs-modules/ioredis'
 import { Redis } from 'ioredis'
 import { Cron, CronExpression } from '@nestjs/schedule'
@@ -179,6 +182,31 @@ export class JobService implements OnModuleDestroy {
     job: Job,
     snapshot: NonNullable<CreateJobOptions['boxSnapshot']>,
   ): Promise<void> {
+    // A speculative first dispatch snapshots the Box while it is still pending,
+    // so the admission transition racing it (pending → admitted, which stamps
+    // both columns with one shared DB timestamp) is the only concurrent write
+    // that must not fence the insert. Every other path — an admitted or
+    // rejected snapshot, a retry that re-read the row, a committed destroy —
+    // keeps the exact-version predicate below.
+    const allowAdmittedAdmission =
+      job.type === JobType.CREATE_BOX &&
+      snapshot.state === BoxState.UNKNOWN &&
+      snapshot.desiredState === BoxDesiredState.STARTED &&
+      snapshot.pending === true &&
+      snapshot.creationAdmission === BoxCreationAdmission.PENDING
+    const admissionPredicate = allowAdmittedAdmission
+      ? `AND (
+           ("creationAdmission" = $22
+             AND "updatedAt" >= $23::timestamptz
+             AND "updatedAt" < ($23::timestamptz + interval '1 millisecond'))
+           OR ("creationAdmission" = 'admitted'
+             AND "creationAdmissionUpdatedAt" IS NOT NULL
+             AND "updatedAt" = "creationAdmissionUpdatedAt"
+             AND "updatedAt" >= $23::timestamptz)
+         )`
+      : `AND "creationAdmission" = $22
+         AND "updatedAt" >= $23::timestamptz
+         AND "updatedAt" < ($23::timestamptz + interval '1 millisecond')`
     const rows = (await repo.query(
       `INSERT INTO job (
          id, version, type, status, "runnerId", "resourceType", "resourceId",
@@ -193,9 +221,7 @@ export class JobService implements OnModuleDestroy {
            AND "desiredState" = $19
            AND pending = $20
            AND "runnerId" = $21
-           AND "creationAdmission" = $22
-           AND "updatedAt" >= $23::timestamptz
-           AND "updatedAt" < ($23::timestamptz + interval '1 millisecond')
+           ${admissionPredicate}
        )
        RETURNING *`,
       [
@@ -228,6 +254,17 @@ export class JobService implements OnModuleDestroy {
     // PostgreSQL stores microseconds while Date carries milliseconds. Monotonic
     // Box writes advance by at least 1ms, so the half-open range above identifies
     // the committed snapshot without losing versions to timestamp truncation.
+    // The admitted branch matches the admission transition itself, which stamps
+    // "updatedAt" and "creationAdmissionUpdatedAt" from one DB-computed value.
+    // The transition computes that stamp from the locked row, so it advances
+    // past every write committed before it took the lock. Any later write
+    // re-bumps updatedAt alone and breaks the equality, so the branch can
+    // never admit past a destructive change. What it deliberately accepts:
+    // concurrent writes to fields the predicate does not pin (autoStop,
+    // autoDelete, autoResume, ...) that commit between the snapshot read and
+    // the admission leave the job's copied values milliseconds stale — the
+    // pinned lifecycle columns and the box row itself are current, and the
+    // next sync corrects the rest.
     Object.assign(job, rows[0])
   }
 

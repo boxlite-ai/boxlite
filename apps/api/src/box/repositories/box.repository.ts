@@ -280,11 +280,9 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
     // runs inside the same transaction. The ADMITTED commit additionally
     // refuses Boxes a concurrent delete or failure already moved past
     // recovery — quota must not be granted to a Box that can no longer serve.
-    // The UPDATE also carries the DB-monotonic stamp every other Box write
-    // uses, and RETURNING * answers the row as of this statement: the
-    // post-commit invalidation below writes that admitted projection through,
-    // so the stale pending snapshot (which the read side rejects and would
-    // otherwise survive its TTL) is replaced instead of merely invalidated.
+    // After waiting for startup, READ COMMITTED rechecks eligibility on the
+    // locked row. Compute the shared stamp from that version so both writers
+    // cannot pick the same 1 ms floor. CREATE_BOX relies on exact equality.
     const admittedGuard =
       to === BoxCreationAdmission.ADMITTED
         ? `AND state NOT IN ('error', 'destroying', 'destroyed', 'archiving', 'archived')
@@ -293,13 +291,21 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
     const box = await this.manager.transaction(async (manager) => {
       await manager.query("SELECT set_config('lock_timeout', $1, true)", [`${CREATION_ADMISSION_LOCK_TIMEOUT_MS}ms`])
       const [rows] = (await manager.query(
-        `UPDATE box
+        `WITH eligible AS (
+           SELECT "updatedAt" FROM box
+           WHERE box.id = $1 AND "creationAdmission" = $2 ${admittedGuard}
+           FOR NO KEY UPDATE
+         ), stamp AS (
+           SELECT ${BOX_MONOTONIC_UPDATED_AT_SQL} AS stamp FROM eligible
+         )
+         UPDATE box
          SET "creationAdmission" = $3,
              "creationAdmissionReason" = $4,
-             "creationAdmissionUpdatedAt" = now(),
-             "updatedAt" = ${BOX_MONOTONIC_UPDATED_AT_SQL}
-         WHERE id = $1 AND "creationAdmission" = $2 ${admittedGuard}
-         RETURNING *`,
+             "creationAdmissionUpdatedAt" = stamp.stamp,
+             "updatedAt" = stamp.stamp
+         FROM stamp
+         WHERE box.id = $1 AND box."updatedAt" < stamp.stamp
+         RETURNING box.*`,
         [id, from, to, reason ?? null],
       )) as [Record<string, unknown>[], number]
       if (rows.length !== 1) throw new BoxConflictError()
@@ -371,28 +377,35 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
     // A bare insert needs neither callbacks nor the registry credential lock, so
     // the row and its activity marker go in as one statement and one round trip.
     const combinedInsert = onPersist === undefined && initialize === undefined && afterInsert === undefined
-    await this.withCreationAdmission(
-      box.organizationId,
-      box.id,
-      maxCreatedBoxes,
-      async (entityManager) => {
-        // Provisioning work and ownership must commit with the new Box. Run
-        // initialization before insertion so checkpoint use can hold its row lock.
-        await initialize?.(entityManager)
-        await this.lockRegistryCredential(box, entityManager)
-        if (combinedInsert) {
-          await this.insertBoxWithActivity(entityManager, box)
-        } else {
-          await entityManager.insert(Box, box)
-        }
-        // Resource ownership and admission must commit with the Box itself.
-        await onPersist?.(entityManager, box)
-        await afterInsert?.(entityManager)
-        if (!combinedInsert) await this.upsertLastActivity(entityManager, box.id, box.createdAt)
-      },
-      combinedInsert,
-      combinedInsert && !this.requiresRegistryCredentialLock(box),
-    )
+    if (combinedInsert && maxCreatedBoxes === undefined && this.requiresRegistryCredentialLock(box)) {
+      // A speculative create with a proxy-routed image still needs the
+      // credential guarantee; fold it into a single autocommit statement
+      // (insertBoxWithCredentialLock) instead of paying a transaction.
+      await this.insertBoxWithCredentialLock(box)
+    } else {
+      await this.withCreationAdmission(
+        box.organizationId,
+        box.id,
+        maxCreatedBoxes,
+        async (entityManager) => {
+          // Provisioning work and ownership must commit with the new Box. Run
+          // initialization before insertion so checkpoint use can hold its row lock.
+          await initialize?.(entityManager)
+          await this.lockRegistryCredential(box, entityManager)
+          if (combinedInsert) {
+            await this.insertBoxWithActivity(entityManager, box)
+          } else {
+            await entityManager.insert(Box, box)
+          }
+          // Resource ownership and admission must commit with the Box itself.
+          await onPersist?.(entityManager, box)
+          await afterInsert?.(entityManager)
+          if (!combinedInsert) await this.upsertLastActivity(entityManager, box.id, box.createdAt)
+        },
+        combinedInsert,
+        combinedInsert && !this.requiresRegistryCredentialLock(box),
+      )
+    }
     if (
       maxCreatedBoxes === undefined &&
       box.creationAdmission === BoxCreationAdmission.ADMITTED &&
@@ -453,6 +466,137 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
        ON CONFLICT ("boxId") DO UPDATE SET "lastActivityAt"=EXCLUDED."lastActivityAt"`,
       parameters,
     )
+  }
+
+  // A proxy-routed image needs the organization's credential present for as
+  // long as the Box it authors is invisible: deletion must fail while the
+  // statement runs, and a credential deleted between resolve and insert must
+  // not create the Box. Folding the shared lock, the Box row and its activity
+  // marker into one autocommit statement keeps both guarantees while holding
+  // the lock only for the statement's own duration — the speculative create
+  // previously paid a four-round-trip transaction for the same guarantee.
+  // bool_or consumes all candidates before insertion. Stopping at the first
+  // match could leave the more specific credential unlocked during deletion.
+  // The prefix test mirrors matchingCredential(): a credential prefix is ''
+  // or ends in '/' (enforced by registry_credential_prefix_shape), so
+  // starts_with() is the exact SQL counterpart of String.startsWith and
+  // cannot be widened by wildcard characters in a prefix.
+  private async insertBoxWithCredentialLock(box: Box): Promise<void> {
+    const manager = this.dataSource.manager
+    const [insert, parameters] = await manager
+      .createQueryBuilder()
+      .insert()
+      .into(Box)
+      .values(box)
+      .returning(['id', 'createdAt'])
+      .getQueryAndParameters()
+    // The builder answers `INSERT INTO "box"("c1",...) VALUES ($1, ..., DEFAULT, $k) RETURNING ...`:
+    // entity-declared columns left undefined carry the DEFAULT token, so the
+    // SELECT rewrite maps each token back to its metadata default (bound as a
+    // parameter — PostgreSQL casts it to the column type) instead of parsing
+    // the column list into one flat placeholder per column. The unit spec
+    // below pins this rewrite against representative statements; the
+    // integration suites (`registry-credential-deletion.integration.spec.ts`,
+    // `box.column-defaults.integration.spec.ts`) build the real builder output
+    // and compare both insert paths, so a TypeORM upgrade that changes the
+    // shape or the defaults fails CI before production.
+    const valuesAt = insert.indexOf(' VALUES (')
+    if (valuesAt < 0) throw new Error('Unexpected Box insert statement shape')
+    const columns = insert
+      .slice(insert.indexOf('(') + 1, insert.indexOf(')'))
+      .split(',')
+      .map((name) => name.trim().replaceAll('"', ''))
+    const valueTokens = insert
+      .slice(valuesAt + ' VALUES ('.length, insert.indexOf(')', valuesAt))
+      .split(',')
+      .map((token) => token.trim())
+    const boxMetadata = manager.connection.getMetadata(Box)
+    const gatedParameters = [...parameters]
+    const selectValues = valueTokens.map((token, index) => {
+      if (token.toUpperCase() !== 'DEFAULT') return token
+      const column = boxMetadata.columns.find((candidate) => candidate.databaseName === columns[index])
+      const fallback = column?.default
+      if (fallback === undefined || fallback === null) {
+        // Columns declared without a decorator default carry the table's own
+        // DEFAULT (NULL for the nullable bookkeeping columns); anything else
+        // is a schema the gate cannot express and fails loudly.
+        if (!column?.isNullable) {
+          throw new Error(`Box insert gating needs a known default for column ${columns[index]}`)
+        }
+        gatedParameters.push(null)
+        return `$${gatedParameters.length}`
+      }
+      // Scalar defaults bind as parameters (PostgreSQL casts them to the
+      // column type); object defaults ride as their JSON text, the same value
+      // the transactional path's table DEFAULT stores for jsonb columns — a
+      // bare JS array would otherwise reach pg, which serializes it as a
+      // Postgres array literal (`{}`) that jsonb reads as an empty object. An
+      // SQL-expression default would go in as its literal text, so it fails
+      // loudly instead of writing a wrong value.
+      if (typeof fallback === 'function' || (typeof fallback === 'string' && /\(\s*\)\s*$/.test(fallback.trim()))) {
+        throw new Error(`Box insert gating cannot bind the SQL-expression default of column ${columns[index]}`)
+      }
+      gatedParameters.push(typeof fallback === 'object' ? JSON.stringify(fallback) : fallback)
+      return `$${gatedParameters.length}`
+    })
+    const gatedInsert = `${insert.slice(0, valuesAt)} SELECT ${selectValues.join(', ')}`
+    const { host, repository } = parseImageRef(upstreamRefOf(box.image))
+    const credentialPath = `${repository}/`
+    const [orgParam, hostParam, pathParam] = [
+      gatedParameters.length + 1,
+      gatedParameters.length + 2,
+      gatedParameters.length + 3,
+    ].map((i) => `$${i}`)
+    let rows: Array<{ id: string }>
+    try {
+      rows = (await manager.query(
+        `WITH locked_creds AS (
+           SELECT "repositoryPrefix"
+           FROM "registry_credential"
+           WHERE "organizationId" = ${orgParam}
+             AND "registryHost" = ${hostParam}
+           FOR SHARE NOWAIT
+         ),
+         inserted_box AS (
+           ${gatedInsert}
+           WHERE (SELECT bool_or(starts_with(${pathParam}::text, "repositoryPrefix")) FROM locked_creds)
+           RETURNING id, "createdAt"
+         ),
+         activity AS (
+           INSERT INTO box_last_activity ("boxId", "lastActivityAt")
+           SELECT id, "createdAt" FROM inserted_box
+           ON CONFLICT ("boxId") DO UPDATE SET "lastActivityAt"=EXCLUDED."lastActivityAt"
+         )
+         SELECT id FROM inserted_box`,
+        [...gatedParameters, box.organizationId, host, credentialPath],
+      )) as Array<{ id: string }>
+    } catch (error) {
+      if ((error as { code?: string }).code === PG_LOCK_TIMEOUT_CODE) {
+        this.logger.warn(
+          {
+            event: 'box.create.credential_lock_timeout',
+            boxId: box.id,
+            organizationId: box.organizationId,
+            registryHost: host,
+          },
+          'Registry credential lock timed out during the speculative insert',
+        )
+        throw new ConflictException('Registry credential is being removed; retry box creation')
+      }
+      throw error
+    }
+    if (!rows.length) {
+      this.logger.warn(
+        {
+          event: 'box.create.credential_missing',
+          boxId: box.id,
+          organizationId: box.organizationId,
+          registryHost: host,
+        },
+        'Registry credential vanished between resolve and insert',
+      )
+      throw new ConflictException('Registry credential was removed during box creation; retry the request')
+    }
   }
 
   /**

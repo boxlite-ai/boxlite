@@ -4,6 +4,7 @@
  */
 
 import { randomUUID } from 'node:crypto'
+import { setTimeout as delay } from 'node:timers/promises'
 import { DataSource, Repository } from 'typeorm'
 import { CustomNamingStrategy } from '../../common/utils/naming-strategy.util'
 import { JobStatus, JobType, ResourceType } from '../dto/job.dto'
@@ -15,6 +16,8 @@ import { BoxConflictError } from '../errors/box-conflict.error'
 import { BoxCheckpointState } from '../entities/box-checkpoint-state.entity'
 import { BoxLastActivity } from '../entities/box-last-activity.entity'
 import { Job } from '../entities/job.entity'
+import { BoxRepository } from '../repositories/box.repository'
+import { BOX_MONOTONIC_UPDATED_AT_SQL } from '../utils/box-monotonic-updated-at'
 import { JobService } from './job.service'
 
 const describeIfDatabase = process.env.DB_HOST ? describe : describe.skip
@@ -110,6 +113,12 @@ describeIfDatabase('JobService.claimPendingJobs (integration, real Postgres)', (
     Object.assign(box, overrides)
     await boxRepository.insert(box)
     return boxRepository.findOneByOrFail({ id: box.id })
+  }
+
+  // A speculative first dispatch snapshots the Box while its admission is
+  // still pending: the shape the relaxed fence branch is scoped to.
+  async function pendingBox(name: string): Promise<Box> {
+    return committedBox(name, { creationAdmission: BoxCreationAdmission.PENDING })
   }
 
   it('claims a persisted job without reconstructing the returned database row', async () => {
@@ -252,5 +261,156 @@ describeIfDatabase('JobService.claimPendingJobs (integration, real Postgres)', (
     ).rejects.toBeInstanceOf(BoxConflictError)
 
     expect(await repository.count()).toBe(0)
+  })
+
+  // The speculative dispatch races the admission transition; the fence must
+  // accept the row exactly as the real transitionCreationAdmission leaves it
+  // (both stamps from one DB-computed value) and never accept anything that
+  // wrote after it.
+  describe('pending speculative snapshot racing the admission transition', () => {
+    let boxDb: BoxRepository
+
+    beforeAll(() => {
+      boxDb = new BoxRepository(
+        dataSource,
+        { emit: () => undefined } as any,
+        { invalidate: () => undefined, invalidateAndWait: jest.fn().mockResolvedValue(undefined) } as any,
+      )
+    })
+
+    it('advances both admission stamps past a concurrent startup write', async () => {
+      const box = await pendingBox('admit-behind-startup')
+      // Force both writers onto the 1 ms floor without depending on machine speed.
+      await dataSource.query(`UPDATE box SET "updatedAt" = clock_timestamp() + interval '1 minute' WHERE id = $1`, [
+        box.id,
+      ])
+      const { admission, startupStamp } = await dataSource.transaction(async (startup) => {
+        const [[row]] = await startup.query(
+          `UPDATE box SET state = 'creating', "updatedAt" = ${BOX_MONOTONIC_UPDATED_AT_SQL}
+           WHERE id = $1 RETURNING "updatedAt"::text AS stamp`,
+          [box.id],
+        )
+        const admission = boxDb.transitionCreationAdmission(
+          box.id,
+          BoxCreationAdmission.PENDING,
+          BoxCreationAdmission.ADMITTED,
+        )
+        // Commit startup only once the second connection is waiting for this transaction.
+        const deadline = Date.now() + 3000
+        while (Date.now() < deadline) {
+          const [waiter] = await startup.query(
+            `SELECT 1 FROM pg_locks WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))`,
+          )
+          if (waiter) return { admission, startupStamp: row.stamp }
+          if (await Promise.race([admission, delay(10)])) break
+        }
+        throw new Error('Admission did not wait for the startup row lock')
+      })
+
+      await expect(admission).resolves.toMatchObject({
+        creationAdmission: BoxCreationAdmission.ADMITTED,
+        state: BoxState.CREATING,
+      })
+      const [result] = await dataSource.query(
+        `SELECT "updatedAt" = "creationAdmissionUpdatedAt" AS equal,
+                "updatedAt" >= $2::timestamptz + interval '1 millisecond' AS advanced
+         FROM box WHERE id = $1`,
+        [box.id, startupStamp],
+      )
+      expect(result).toEqual({ equal: true, advanced: true })
+    })
+
+    it('accepts the snapshot once the admission committed', async () => {
+      const box = await pendingBox('fenced-admit-race')
+      const snapshot = await boxRepository.findOneByOrFail({ id: box.id })
+      expect(snapshot.creationAdmission).toBe(BoxCreationAdmission.PENDING)
+
+      await boxDb.transitionCreationAdmission(box.id, BoxCreationAdmission.PENDING, BoxCreationAdmission.ADMITTED)
+
+      const job = await service.createJob(null, JobType.CREATE_BOX, box.runnerId, ResourceType.BOX, box.id, undefined, {
+        direct: true,
+        boxSnapshot: snapshot,
+      })
+      expect(await repository.findOneByOrFail({ id: job.id })).toMatchObject({
+        type: JobType.CREATE_BOX,
+        status: JobStatus.IN_PROGRESS,
+      })
+    })
+
+    it('fences the snapshot once any write follows the admission', async () => {
+      const box = await pendingBox('fenced-admit-then-write')
+      const snapshot = await boxRepository.findOneByOrFail({ id: box.id })
+      await boxDb.transitionCreationAdmission(box.id, BoxCreationAdmission.PENDING, BoxCreationAdmission.ADMITTED)
+      // The dispatch's own state write (unknown → creating) re-stamps updatedAt.
+      await dataSource.query(`UPDATE box SET "state" = 'creating', "updatedAt" = clock_timestamp() WHERE id = $1`, [
+        box.id,
+      ])
+
+      await expect(
+        service.createJob(null, JobType.CREATE_BOX, box.runnerId, ResourceType.BOX, box.id, undefined, {
+          direct: true,
+          boxSnapshot: snapshot,
+        }),
+      ).rejects.toBeInstanceOf(BoxConflictError)
+      expect(await repository.count()).toBe(0)
+    })
+
+    // A pre-fix replica writes the two stamps from two independent clocks
+    // (now() vs clock_timestamp()), so they differ by microseconds. The
+    // relaxed branch must then fall back to the plain conflict-retry path,
+    // never admit.
+    it('fences the snapshot against an old-replica split-stamp admission', async () => {
+      const box = await pendingBox('fenced-admit-legacy-stamp')
+      const snapshot = await boxRepository.findOneByOrFail({ id: box.id })
+      await dataSource.query(
+        `UPDATE box
+         SET "creationAdmission" = 'admitted',
+             "creationAdmissionUpdatedAt" = clock_timestamp(),
+             "updatedAt" = clock_timestamp() + interval '1 millisecond'
+         WHERE id = $1`,
+        [box.id],
+      )
+
+      await expect(
+        service.createJob(null, JobType.CREATE_BOX, box.runnerId, ResourceType.BOX, box.id, undefined, {
+          direct: true,
+          boxSnapshot: snapshot,
+        }),
+      ).rejects.toBeInstanceOf(BoxConflictError)
+      expect(await repository.count()).toBe(0)
+    })
+
+    it('fences the snapshot when the admission is rejected', async () => {
+      const box = await pendingBox('fenced-admit-rejected')
+      const snapshot = await boxRepository.findOneByOrFail({ id: box.id })
+
+      await boxDb.transitionCreationAdmission(
+        box.id,
+        BoxCreationAdmission.PENDING,
+        BoxCreationAdmission.REJECTED,
+        'quota',
+      )
+
+      await expect(
+        service.createJob(null, JobType.CREATE_BOX, box.runnerId, ResourceType.BOX, box.id, undefined, {
+          direct: true,
+          boxSnapshot: snapshot,
+        }),
+      ).rejects.toBeInstanceOf(BoxConflictError)
+      expect(await repository.count()).toBe(0)
+    })
+
+    it('keeps the destroy fence strict against an admitted row', async () => {
+      const box = await pendingBox('fenced-destroy-strict')
+      const snapshot = await boxRepository.findOneByOrFail({ id: box.id })
+      await boxDb.transitionCreationAdmission(box.id, BoxCreationAdmission.PENDING, BoxCreationAdmission.ADMITTED)
+
+      await expect(
+        service.createJob(null, JobType.DESTROY_BOX, box.runnerId, ResourceType.BOX, box.id, undefined, {
+          boxSnapshot: snapshot,
+        }),
+      ).rejects.toBeInstanceOf(BoxConflictError)
+      expect(await repository.count()).toBe(0)
+    })
   })
 })
