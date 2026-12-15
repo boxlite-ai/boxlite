@@ -459,6 +459,27 @@ moves to another target during the test is left intact and reported as a failure
 
 ## Filestore volume cases
 
+### Local NFS-Ganesha
+
+Start [standalone NFS](../infra-local/README.md#standalone-nfs) on the Linux
+runner host first. The runner must be able to mount as root. Leave
+`FILESTORE_INSTANCES` empty or unset, then run:
+
+```bash
+FILESTORE_LOCAL_MOCK=true make test:e2e E2E_ARGS='cases/test_filestore.py cases/test_volumes.py -k filestore'
+make test:e2e:down
+```
+
+`test_volumes.py` runs eight mount cases against both object storage and
+Filestore. `-k filestore` selects the NFS variants plus a first-mount check:
+two consecutive read-only attempts must both reject an uninitialized volume.
+The missing-subpath case first provisions the root with a writable mount, so a
+missing root cannot satisfy the same diagnostic. With the local mock enabled,
+missing Filestore configuration or a different instance fails the test.
+E2E does not stop Ganesha. Release all mounts before stopping it separately.
+
+### Instance selection and coverage
+
 `cases/test_filestore.py` covers **Filestore volumes** — Volume rows whose
 data directory lives on a Filestore NFS instance, created through
 `POST /volumes` with `storageBackend: "performance"` and an optional
@@ -478,9 +499,7 @@ only honest probe). The gate's outcome decides the whole file:
   prove data sharing (write in one, read in the other, read again after the
   first is destroyed), and the lifecycle rules are pinned (in-use refusal →
   409, free removal → 204, force re-delete → 204).
-- **No configured instance** → one warning —
-  `GCP FileStore instance=[auto-assignment] not available. Skip
-  test_filestore.py .` — and the entire module skips.
+- **No configured cloud instance**: the module skips with the API refusal.
 
 An explicitly exported `FILESTORE_E2E_INSTANCE` only pins which name the
 gate probes; a missing or unknown instance skips the module the same way —
@@ -494,7 +513,7 @@ the gate's skip conditions.
 
 All cases skip when the API key cannot attach volumes (403 without
 READ_VOLUMES + WRITE_VOLUMES), like the managed-volume cases. None is marked
-`smoke` because a real GCP instance and mount are deployment dependencies, not
+`smoke` because a working NFS instance and mount are deployment dependencies, not
 unit-test fixtures.
 
 The gate normally omits `instance` and lets the API hash-assign one of its

@@ -44,11 +44,8 @@ real though: attaching any volume requires the key to hold volume permissions
 (boxlite-box.controller.ts::assertCanAttachVolumes), and that 403 names a
 skip, mirroring test_volumes.
 
-Deployment reality, so nobody mistakes a green local run for coverage: the
-FILESTORE_INSTANCES configuration is deployment runtime state. A local
-single-machine stack must set it empty to opt out of the temporary default, so
-its normal skip path only proves the gate works — the four cases need an
-environment whose API config declares an instance and whose runner can reach it.
+The local Linux stack can use FILESTORE_LOCAL_MOCK=true with the standalone
+Ganesha service (see apps/e2e/README.md). The runner still mounts real NFSv4.1.
 """
 
 from __future__ import annotations
@@ -58,11 +55,9 @@ import json
 import os
 import time
 import uuid
-import warnings
 from typing import Any
 
 import pytest
-
 from conftest import (
     DEFAULT_IMAGE,
     drain,
@@ -71,46 +66,17 @@ from conftest import (
     with_bounded_lifetime,
 )
 from e2e_auth import auth_context, request_json
-
+from filestore import UNKNOWN_INSTANCE_MARKER, check_filestore_create
 
 GUEST_PATH = "/filestore"
 
-# The API's words for an instance name its configuration does not know,
-# pinned verbatim so a softened or reworded refusal cannot pass silently
-# (apps/api/src/box/services/filestore-instance.resolver.ts).
-UNKNOWN_INSTANCE_MARKER = "unknown Filestore instance"
-
-# The API's words for a deployment that cannot accept a Filestore create at
-# all (empty FILESTORE_INSTANCES), pinned verbatim from
-# apps/api/src/box/services/volume.service.ts:134.
-NO_INSTANCE_MARKER = "Filestore is not configured"
 VOLUME_PERMISSION_MARKER = "Attaching a volume requires: read:volumes, write:volumes"
 
 
 @pytest.fixture(scope="module")
 def filestore_instance():
-    """Module gate: prove the stage runner holds a Filestore instance BEFORE
-    any test runs.
-
-    The configuration is deployment-side env config with no listing API, so
-    the only honest probe is one create attempt: the volume create IS the
-    probe, and the box create proves the runner mount chain behind it. An
-    empty instance list, an explicitly requested missing instance, or a
-    configured-but-missing auto-selected instance means the environment is
-    not provisioned — the
-    whole module skips with a warning naming what was tried. Anything else
-    that fails is a defect, not a precondition. On success the probe box is
-    deleted immediately and the proven instance name is returned for the
-    tests to reuse.
-    """
-    # FILESTORE_E2E_INSTANCE pins one configured instance for API
-    # compatibility checks. When unset, let the API's early deterministic
-    # hash assignment choose from its configured instances.
+    """Create a probe volume and Box to verify instance lookup and runner mount."""
     candidate = os.environ.get("FILESTORE_E2E_INSTANCE")
-    # An unavailable instance always skips, never fails — including an
-    # explicitly exported name: the test instance can be recycled at any
-    # time, so its absence is an unprovisioned environment, not a broken
-    # run. The env var only pins WHICH name the gate probes.
     probe_volume_name = f"e2e-fs-probe-{uuid.uuid4().hex[:10]}"
     probe_box_name = f"e2e-fs-probe-box-{uuid.uuid4().hex[:10]}"
 
@@ -128,42 +94,10 @@ def filestore_instance():
             ),
         )
         _skip_when_key_cannot_attach_volumes(status, body)
-        body_str = json.dumps(body) if body else ""
-        expected_refusal = status in (400, 503)
-        not_configured = expected_refusal and NO_INSTANCE_MARKER in body_str
-        unknown_instance = expected_refusal and UNKNOWN_INSTANCE_MARKER in body_str
-        not_found = expected_refusal and "was not found" in body_str
-        # Only unprovisioned-environment refusals skip; a configured instance
-        # that is present but unusable ("is not ready") is a real defect and
-        # must fail loudly below. Keep the two classes apart.
-        environment_not_provisioned = unknown_instance or not_configured or not_found
-        if not (200 <= status < 300) and environment_not_provisioned:
-            warnings.warn(
-                "GCP FileStore "
-                f"instance=[{candidate or 'auto-assignment'}] not available. "
-                "Skip test_filestore.py ."
-            )
-            pytest.skip(
-                f"GCP FileStore instance=[{candidate or 'auto-assignment'}] not existed — add it to the "
-                "API's FILESTORE_INSTANCES configuration to enable"
-            )
-        assert 200 <= status < 300, (
-            f"filestore volume create failed: HTTP {status}: {body}"
-        )
-        assert body is not None and body.get("id"), (
-            f"volume create response has no id: {body}"
-        )
-        volume_id = body["id"]
-        assert body.get("state") == "ready", (
-            f"a filestore volume must be ready at once (the runner provisions the data "
-            f"directory lazily at first mount), got {body}"
-        )
-        candidate = body.get("instance")
-        assert candidate, f"volume response lost the instance: {body}"
-        if os.environ.get("FILESTORE_E2E_INSTANCE"):
-            assert candidate == os.environ["FILESTORE_E2E_INSTANCE"], (
-                f"API returned {candidate}; requested {os.environ['FILESTORE_E2E_INSTANCE']}"
-            )
+        if status in (200, 201) and body:
+            volume_id = body.get("id")
+        check_filestore_create(status, body)
+        candidate = body["instance"]
 
         status, body = _create_box_with_volume(volume_id, name=probe_box_name)
         _skip_when_key_cannot_attach_volumes(status, body)

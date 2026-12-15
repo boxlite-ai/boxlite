@@ -899,6 +899,13 @@ to historical boxes.
 
 ### Instance configuration (API side)
 
+For local testing, start [standalone NFS](../infra-local/README.md#standalone-nfs)
+on the Linux runner host. Start the API with `NODE_ENV=development FILESTORE_LOCAL_MOCK=true`
+and create a volume with `{"name":"scratch","storageBackend":"performance"}`.
+The API selects `local-ganesha` and sends `127.0.0.1:/boxlite` to the runner
+without calling GCP. The switch requires development or test mode and empty
+or unset `FILESTORE_INSTANCES`. It does not emulate cloud IAM or provisioning.
+
 `FILESTORE_INSTANCES` is an environment variable of the **API** deployment —
 a JSON object list declaring which GCP Filestore instances a create may
 auto-assign to or a mount dispatch may resolve to:
@@ -909,17 +916,16 @@ FILESTORE_INSTANCES='[{"instance":"boxlite-filestore-stage","project_id":"boxlit
 
 Validation runs when the API starts: invalid JSON, a duplicate instance, a name
 outside `^[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$`, or invalid project/zone values refuse to
-start the API. Until removed, an unset variable temporarily defaults to
-`boxlite-dev-shared` in `boxlite-dev-project`, zone `us-east5-a`; stage deployments
-instead default to `boxlite-filestore-stage`, zone `us-east4-a`. An explicit
-empty value disables Filestore. A volume create naming an instance outside the
+start the API. Without the local mock, an unset or empty value disables
+Filestore. A volume create naming an instance outside the
 list fails loudly; the runner configures no instances of its own and mounts the
 resolved target the dispatch carries.
 
 `instance` is the logical mount identity, while `server` and `export` identify
 the NFS target. The runner validates all three on every reference before
 per-call mount deduplication, requires one target per instance within a request,
-and rejects Filestore `subpath` instead of silently ignoring it.
+and passes `subpath` and `readOnly` through for each Box mount. A first
+read-only mount cannot create the volume directory.
 
 ### How it mounts
 

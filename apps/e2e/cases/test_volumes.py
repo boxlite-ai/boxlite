@@ -1,20 +1,19 @@
-"""Managed object-storage volumes over REST and a real guest VM.
+"""Managed object-storage and Filestore volumes over REST and a real guest VM.
 
 The base cases cover volume CRUD and data that outlives a Box. The mount-option
 cases cover the cloud behavior that cannot be safely inferred from mocked DTOs:
 whole-volume read-only, subpath selection, RW auto-create, RO fail-closed,
 sibling isolation, per-Box RO/RW sharing, and stop/start persistence.
 
-The same cases run against the local S3-compatible stack and a cloud profile.
-They are skipped only when volume permissions or object storage are absent, so
-a missing backend cannot look like a passing feature. Filestore is out of scope
-for this PR.
+Mount cases exercise both backends independently. An unavailable cloud backend
+does not suppress tests for the other one.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
+import os
 import uuid
 from contextlib import asynccontextmanager
 
@@ -27,10 +26,14 @@ from conftest import (
     with_bounded_lifetime,
 )
 from e2e_auth import auth_context, request_json
+from filestore import check_filestore_create
 
 import boxlite
 
 GUEST_PATH = "/mnt/e2e-volume"
+mount_backends = pytest.mark.parametrize(
+    "managed_volume", ["object_storage", "filestore"], indirect=True
+)
 
 
 def _volume_path(suffix: str = "") -> str:
@@ -46,7 +49,7 @@ async def _exec_ok(box, script: str) -> str:
 
 
 @pytest.fixture
-def managed_volume():
+def managed_volume(request):
     """One volume per test, removed on teardown.
 
     Raw REST rather than the SDK: a 403 and a 503 have to be told apart from a
@@ -54,15 +57,34 @@ def managed_volume():
     unambiguous.
     """
     name = f"e2e-vol-{uuid.uuid4().hex[:8]}"
-    status, body = request_json("POST", _volume_path(), {"name": name})
-    if status == 403:
+    filestore = getattr(request, "param", "object_storage") == "filestore"
+    payload = {"name": name}
+    if filestore:
+        payload["storageBackend"] = "performance"
+        if instance := os.environ.get("FILESTORE_E2E_INSTANCE"):
+            payload["instance"] = instance
+    status, body = request_json("POST", _volume_path(), payload)
+    if status == 403 and not (
+        filestore and os.getenv("FILESTORE_LOCAL_MOCK", "").strip() == "true"
+    ):
         pytest.skip("API key lacks volume permissions (WRITE_VOLUMES)")
-    if status == 503:
+    if not filestore and status == 503:
         pytest.skip("stage has no object storage configured for volumes")
-    assert status in (200, 201), f"volume create returned {status}: {body}"
-    assert body is not None
-    yield body
-    request_json("DELETE", _volume_path(f"/{body['id']}?force=true"))
+    try:
+        if filestore:
+            check_filestore_create(status, body)
+        assert status in (200, 201) and body and body.get("id"), (
+            f"volume create returned {status}: {body}"
+        )
+        yield body
+    finally:
+        if status in (200, 201) and body and body.get("id"):
+            deleted, detail = request_json(
+                "DELETE", _volume_path(f"/{body['id']}?force=true")
+            )
+            assert deleted in (200, 202, 204, 404), (
+                f"volume cleanup: {deleted}: {detail}"
+            )
 
 
 @pytest.mark.asyncio
@@ -196,7 +218,7 @@ async def _seed_mount(
             )
         ],
     ) as box:
-        rc, _out, err = await _exec_failed(box, "; ".join(commands))
+        rc, _out, err = await _exec_failed(box, " && ".join(commands))
         if rc != 0:
             raise AssertionError(f"failed to seed volume ({rc}): {err}")
 
@@ -226,6 +248,7 @@ def _volume_request(volume_id: str, *, read_only: bool):
 
 
 @pytest.mark.asyncio
+@mount_backends
 async def test_read_only_mount_is_accepted_and_enforced(rt, image, managed_volume):
     """A RO request starts, reads seeded data, and cannot mutate the volume."""
     seed = f"whole-volume-{uuid.uuid4().hex}"
@@ -309,6 +332,7 @@ async def test_mount_request_rejects_invalid_contract(managed_volume):
 
 
 @pytest.mark.asyncio
+@mount_backends
 async def test_rw_subpath_is_created_and_persistent(rt, managed_volume):
     """Cloud RW creates missing nested directories and their data survives."""
     token = uuid.uuid4().hex
@@ -341,6 +365,7 @@ async def test_rw_subpath_is_created_and_persistent(rt, managed_volume):
 
 
 @pytest.mark.asyncio
+@mount_backends
 async def test_rw_existing_subpath_hides_its_sibling(rt, managed_volume):
     """Mounting one existing directory must not expose another directory."""
     token = uuid.uuid4().hex
@@ -367,7 +392,11 @@ async def test_rw_existing_subpath_hides_its_sibling(rt, managed_volume):
     ) as box:
         out = await _exec_ok(box, f"cat {GUEST_PATH}/marker")
         assert out.strip() == f"backend-{token}"
-        await _exec_ok(box, f"test ! -e {GUEST_PATH}/sibling-marker")
+        await _exec_ok(
+            box,
+            f"test ! -e {GUEST_PATH}/sibling-marker && "
+            f"test ! -e {GUEST_PATH}/../other/sibling-marker",
+        )
         rc, _out, err = await _exec_failed(
             box, f"printf rw-{token} > {GUEST_PATH}/writable"
         )
@@ -375,6 +404,7 @@ async def test_rw_existing_subpath_hides_its_sibling(rt, managed_volume):
 
 
 @pytest.mark.asyncio
+@mount_backends
 async def test_ro_existing_subpath_is_read_only(rt, managed_volume):
     """An existing RO subpath is visible; destructive operations fail unchanged."""
     token = uuid.uuid4().hex
@@ -416,11 +446,29 @@ async def test_ro_existing_subpath_is_read_only(rt, managed_volume):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("managed_volume", ["filestore"], indirect=True)
+async def test_first_ro_mount_refuses_uninitialized_volume(managed_volume):
+    """A second RO attempt must still fail: the first must not create the root."""
+    for _ in range(2):
+        await _expect_mount_create_failure(
+            [_volume_mount(managed_volume["id"], read_only=True)],
+            expected_code="VOLUME_SUBPATH_NOT_FOUND",
+        )
+
+
+@pytest.mark.asyncio
+@mount_backends
 async def test_ro_missing_subpath_fails_without_creating_dirs(rt, managed_volume):
     """RO must fail closed and leave every missing directory uncreated."""
     token = uuid.uuid4().hex
     backend = f"e2e/{token}/backend"
 
+    # Filestore provisions the volume root on its first RW mount. A missing
+    # root has the same error code as a missing subpath.
+    if managed_volume["storage_backend"] == "performance":
+        await _seed_mount(
+            rt, volume_id=managed_volume["id"], commands=[f"test -d {GUEST_PATH}"]
+        )
     await _expect_mount_create_failure(
         [_volume_mount(managed_volume["id"], read_only=True, sub_path=backend)],
         expected_code="VOLUME_SUBPATH_NOT_FOUND",
@@ -436,6 +484,7 @@ async def test_ro_missing_subpath_fails_without_creating_dirs(rt, managed_volume
 
 
 @pytest.mark.asyncio
+@mount_backends
 async def test_subpath_pointing_at_a_file_fails(rt, managed_volume):
     """A file is not a mountable directory; Runner/guest must fail closed."""
     token = uuid.uuid4().hex
@@ -462,6 +511,7 @@ async def test_subpath_pointing_at_a_file_fails(rt, managed_volume):
 
 
 @pytest.mark.asyncio
+@mount_backends
 async def test_ro_and_rw_boxes_on_one_volume_are_isolated(rt, image, managed_volume):
     """One RO mount must not turn the shared backend read-only for another Box."""
     token = uuid.uuid4().hex
@@ -510,6 +560,7 @@ async def test_ro_and_rw_boxes_on_one_volume_are_isolated(rt, image, managed_vol
 
 
 @pytest.mark.asyncio
+@mount_backends
 async def test_ro_subpath_survives_stop_start(rt, managed_volume):
     """Restart must restore both target and RO semantics from persisted config."""
     token = uuid.uuid4().hex
