@@ -86,10 +86,8 @@ type Client struct {
 	// check, before it fetches a handle. Tests use it to land a stop in that
 	// window; nil in production.
 	afterGuestStateCheck func(boxID string)
-	// uploadBoxFetcher and uploadGuestChecker replace handle lookup and guest
-	// capability probing in PrepareFileUpload tests; nil in production.
-	uploadBoxFetcher   func(ctx context.Context, boxID string) (*boxlite.Box, error)
-	uploadGuestChecker func(ctx context.Context, box *boxlite.Box) error
+	// uploadBoxFetcher replaces handle lookup in PrepareFileUpload tests; nil in production.
+	uploadBoxFetcher func(ctx context.Context, boxID string) (*boxlite.Box, error)
 }
 
 // ClientConfig holds configuration for the BoxLite client.

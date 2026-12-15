@@ -34,9 +34,6 @@ func TestPrepareFileUploadCreatesReusesAndReplacesIncarnation(t *testing.T) {
 		uploadBoxFetcher: func(context.Context, string) (*sdk.Box, error) {
 			return current, nil
 		},
-		uploadGuestChecker: func(context.Context, *sdk.Box) error {
-			return nil
-		},
 	}
 
 	gotBox, firstInc, err := client.PrepareFileUpload(context.Background(), "box-1")
@@ -119,7 +116,6 @@ func TestUploadLeaseOnCacheReplacement(t *testing.T) {
 					http.Error(w, "unexpected request", http.StatusBadRequest)
 				}
 			})
-			client.uploadGuestChecker = func(context.Context, *sdk.Box) error { return nil }
 			archive := filepath.Join(client.homeDir, "box.boxlite")
 			if scenario == "import after disappearance" {
 				if err := os.WriteFile(archive, []byte("archive"), 0600); err != nil {
@@ -210,18 +206,15 @@ func waitForUploadRevocation(t *testing.T, ctx context.Context, lease *UploadInc
 	}
 }
 
-func TestPrepareFileUploadRejectsGuestErrorBoxChangeAndShutdown(t *testing.T) {
-	t.Run("guest probe failure does not register incarnation", func(t *testing.T) {
+func TestPrepareFileUploadRejectsFetchErrorBoxChangeAndShutdown(t *testing.T) {
+	t.Run("box fetch failure does not register incarnation", func(t *testing.T) {
 		bx := &sdk.Box{}
-		wantErr := &sdk.Error{Code: sdk.ErrUnsupported, Message: "guest too old"}
+		wantErr := &sdk.Error{Code: sdk.ErrNotFound, Message: "box not found"}
 		client := &Client{
 			homeDir: t.TempDir(),
 			boxes:   map[string]*sdk.Box{"box-1": bx},
 			uploadBoxFetcher: func(context.Context, string) (*sdk.Box, error) {
-				return bx, nil
-			},
-			uploadGuestChecker: func(context.Context, *sdk.Box) error {
-				return wantErr
+				return nil, wantErr
 			},
 		}
 
@@ -234,7 +227,7 @@ func TestPrepareFileUploadRejectsGuestErrorBoxChangeAndShutdown(t *testing.T) {
 		}
 	})
 
-	t.Run("box replaced during guest probe returns stopped", func(t *testing.T) {
+	t.Run("box replaced during handle fetch returns stopped", func(t *testing.T) {
 		bx := &sdk.Box{}
 		replacement := &sdk.Box{}
 		var client *Client
@@ -242,13 +235,10 @@ func TestPrepareFileUploadRejectsGuestErrorBoxChangeAndShutdown(t *testing.T) {
 			homeDir: t.TempDir(),
 			boxes:   map[string]*sdk.Box{"box-1": bx},
 			uploadBoxFetcher: func(context.Context, string) (*sdk.Box, error) {
-				return bx, nil
-			},
-			uploadGuestChecker: func(context.Context, *sdk.Box) error {
 				client.mu.Lock()
 				client.boxes["box-1"] = replacement
 				client.mu.Unlock()
-				return nil
+				return bx, nil
 			},
 		}
 
@@ -270,9 +260,6 @@ func TestPrepareFileUploadRejectsGuestErrorBoxChangeAndShutdown(t *testing.T) {
 			uploadAdmissionsClosed: true,
 			uploadBoxFetcher: func(context.Context, string) (*sdk.Box, error) {
 				return bx, nil
-			},
-			uploadGuestChecker: func(context.Context, *sdk.Box) error {
-				return nil
 			},
 		}
 
@@ -297,7 +284,6 @@ func TestUploadIncarnationRevokedOnLifecycleAndClose(t *testing.T) {
 				}
 				return bx2, nil
 			},
-			uploadGuestChecker: func(context.Context, *sdk.Box) error { return nil },
 		}
 		_, inc1, err := client.PrepareFileUpload(context.Background(), "box-1")
 		if err != nil {
@@ -366,9 +352,6 @@ func TestUploadIncarnationLockCommitOrdersRevocation(t *testing.T) {
 		uploadBoxFetcher: func(context.Context, string) (*sdk.Box, error) {
 			return bx, nil
 		},
-		uploadGuestChecker: func(context.Context, *sdk.Box) error {
-			return nil
-		},
 	}
 
 	_, inc, err := client.PrepareFileUpload(context.Background(), "box-1")
@@ -413,9 +396,6 @@ func TestPrepareFileUploadSerializesWithCheckpointOperations(t *testing.T) {
 			uploadBoxFetcher: func(context.Context, string) (*sdk.Box, error) {
 				fetches.Add(1)
 				return bx, nil
-			},
-			uploadGuestChecker: func(context.Context, *sdk.Box) error {
-				return nil
 			},
 		}
 
@@ -474,9 +454,6 @@ func TestPrepareFileUploadSerializesWithCheckpointOperations(t *testing.T) {
 				fetches.Add(1)
 				return bx, nil
 			},
-			uploadGuestChecker: func(context.Context, *sdk.Box) error {
-				return nil
-			},
 		}
 
 		opsRoot := client.checkpointOperations().Root
@@ -528,9 +505,6 @@ func TestStopAndCheckpointRecoveryRemoveRevokeIncarnation(t *testing.T) {
 		homeDir: t.TempDir(),
 		logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
 		boxes:   make(map[string]*sdk.Box),
-		uploadGuestChecker: func(context.Context, *sdk.Box) error {
-			return nil
-		},
 	}
 	defer client.Close()
 

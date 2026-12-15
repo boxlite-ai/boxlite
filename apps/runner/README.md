@@ -706,10 +706,9 @@ since older runners ignore the query parameter.
 #### Upload incarnation leases
 
 [`Client.PrepareFileUpload`](pkg/boxlite/upload.go) serializes chunked upload
-preparation with checkpoint and lifecycle operations on the target box, probes
-live guest chunked-upload support without booting a stopped VM, and returns an
-[`UploadIncarnation`](pkg/boxlite/upload.go) lease bound to the running box
-handle.
+preparation with checkpoint and lifecycle operations on the target box,
+resolves the current box handle, and returns an
+[`UploadIncarnation`](pkg/boxlite/upload.go) lease bound to that handle.
 
 `UploadIncarnation.Context()` is canceled when that VM handle is stopped,
 evicted, forgotten, removed by checkpoint recovery, replaced by a new handle,

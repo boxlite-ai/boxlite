@@ -29,8 +29,8 @@ func (i *UploadIncarnation) LockCommit() func() {
 	return i.commit.RUnlock
 }
 
-// PrepareFileUpload checks the current Guest while serialized with hosted
-// lifecycle operations and returns a lease for this VM incarnation.
+// PrepareFileUpload resolves the current box handle while serialized with
+// checkpoint and lifecycle operations and returns a lease for this VM incarnation.
 func (c *Client) PrepareFileUpload(ctx context.Context, boxID string) (*sdk.Box, *UploadIncarnation, error) {
 	operation, err := c.lockCheckpointTarget(ctx, boxID)
 	if err != nil {
@@ -43,15 +43,6 @@ func (c *Client) PrepareFileUpload(ctx context.Context, boxID string) (*sdk.Box,
 	}
 	box, err := fetchBox(ctx, boxID)
 	if err != nil {
-		return nil, nil, err
-	}
-	checkGuest := func(ctx context.Context, bx *sdk.Box) error {
-		return bx.RequireChunkedUploadGuest(ctx)
-	}
-	if c.uploadGuestChecker != nil {
-		checkGuest = c.uploadGuestChecker
-	}
-	if err := checkGuest(ctx, box); err != nil {
 		return nil, nil, err
 	}
 	c.mu.Lock()
