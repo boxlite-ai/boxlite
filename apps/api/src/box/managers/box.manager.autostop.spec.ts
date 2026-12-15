@@ -17,6 +17,7 @@ const BOX_ID = 'box-1'
 const ORGANIZATION_ID = 'org-1'
 const RUNNER_ID = 'runner-1'
 const AUTO_STOP_SECONDS = 900
+const AUTO_DELETE_SECONDS = 1800
 
 function makeCandidate(): Box {
   const box = new Box('us-east')
@@ -27,6 +28,7 @@ function makeCandidate(): Box {
   box.desiredState = BoxDesiredState.STARTED
   box.pending = false
   box.autoStop = AUTO_STOP_SECONDS
+  box.autoDelete = AUTO_DELETE_SECONDS
   return box
 }
 
@@ -127,5 +129,31 @@ describe('BoxManager.autoDeleteCheck', () => {
       expect.objectContaining({ id: BOX_ID, organizationId: ORGANIZATION_ID }),
       Context.platform(PlatformReason.AUTO_DELETE),
     )
+  })
+
+  it('leaves a stopped box alone while its Redis-buffered activity is inside autoDelete', async () => {
+    // The SQL row can lag the Redis buffer by one flush interval; the sweeper
+    // must re-read the buffered activity under the state lock before it
+    // commits the destroy intent, the same guard autostopCheck applies.
+    const { manager, updateWhere } = makeHarness(new Date(Date.now() - 5 * 1000))
+
+    await manager.autoDeleteCheck()
+
+    expect(updateWhere).not.toHaveBeenCalled()
+    expect(recordBoxRequested).not.toHaveBeenCalled()
+  })
+
+  it('deletes once the Redis-buffered activity is older than autoDelete', async () => {
+    const { manager, updateWhere } = makeHarness(new Date(Date.now() - (AUTO_DELETE_SECONDS + 1) * 1000))
+
+    await manager.autoDeleteCheck()
+
+    expect(updateWhere).toHaveBeenCalledWith(
+      BOX_ID,
+      expect.objectContaining({
+        updateData: expect.objectContaining({ desiredState: BoxDesiredState.DESTROYED }),
+      }),
+    )
+    expect(recordBoxRequested).toHaveBeenCalledWith('box.delete', expect.anything(), expect.anything())
   })
 })
