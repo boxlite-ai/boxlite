@@ -12,7 +12,7 @@ import { BoxState } from '../../enums/box-state.enum'
 import { BoxDesiredState } from '../../enums/box-desired-state.enum'
 import { BoxCreationAdmission } from '../../enums/box-creation-admission.enum'
 import { Runner } from '../../entities/runner.entity'
-import { DONT_SYNC_AGAIN, BoxAction, BoxActionContext, SYNC_AGAIN, SyncState } from './box.action'
+import { DONT_SYNC_AGAIN, BoxAction, BoxActionContext, CreateLockReadError, SYNC_AGAIN, SyncState } from './box.action'
 import { RunnerState } from '../../enums/runner-state.enum'
 import { RunnerService } from '../../services/runner.service'
 import { RunnerAdapterFactory } from '../../runner-adapter/runnerAdapter'
@@ -146,7 +146,16 @@ export class BoxStartAction extends BoxAction {
       await runnerAdapter.createBox(dispatchBox, image, metadata, nestedVirtualization)
     }
 
-    await this.updateBoxState(box, BoxState.CREATING, context)
+    try {
+      await this.updateBoxState(box, BoxState.CREATING, context)
+    } catch (error) {
+      if (!(error instanceof CreateLockReadError)) throw error
+      if (runner.apiVersion !== '2') throw error.cause
+      // The v2 job is already committed. Completion accepts UNKNOWN and CREATING
+      // in the same guarded update, so retrying the GET cannot save a query.
+      this.logger.warn(`${error.message}; leaving the transition to CREATE_BOX completion`)
+      return DONT_SYNC_AGAIN
+    }
     return SYNC_AGAIN
   }
 

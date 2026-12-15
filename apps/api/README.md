@@ -449,9 +449,14 @@ semantics:
   (`BUSINESS_REDIS_AUTOPYPELINING_IGNORED_COMMANDS`): a pipelined batch that
   loses the connection after a partial reply aborts its remaining commands
   instead of re-sending them, and the readiness waiters settle on that
-  publish — a standalone `PUBLISH` rides the reconnect queue and is
-  delivered when the connection returns. Publishes are low-frequency, so the
+  publish. A standalone `PUBLISH` can be replayed if the connection returns
+  before the retry budget runs out. Publishes are low-frequency, so the
   batching win on the create path (DELs and EVALs) is untouched.
+
+After a v2 `CREATE_BOX` job commits, a failed Redis lock read skips the
+intermediate `CREATING` write. The API cannot assume it still owns the lock,
+and a failed read says nothing about the runner's result. Job completion
+accepts a pending Box in either `UNKNOWN` or `CREATING` without an extra query.
 
 ### Redis connection management
 
