@@ -4,10 +4,34 @@
  */
 
 import { PaginatedAuditLogs } from '@boxlite-ai/api-client'
-import { keepPreviousData, useQuery } from '@tanstack/react-query'
+import { useQuery } from '@tanstack/react-query'
 import { useApi } from '../useApi'
 import { useSelectedOrganization } from '../useSelectedOrganization'
 import { queryKeys } from './queryKeys'
+
+type AuditLogsQueryKey = ReturnType<typeof queryKeys.audit.logs>
+
+/** Reuse previous rows only when paging within the same organization and filter scope. */
+function isSameAuditLogScope(currentKey: AuditLogsQueryKey, previousKey: readonly unknown[] | undefined): boolean {
+  if (
+    !previousKey ||
+    previousKey[0] !== currentKey[0] ||
+    previousKey[1] !== currentKey[1] ||
+    previousKey[2] !== currentKey[2]
+  ) {
+    return false
+  }
+  const prev = previousKey[3] as Partial<AuditLogsQueryKey[3]> | undefined
+  if (!prev) return false
+  const curr = currentKey[3]
+  return (
+    prev.from === curr.from &&
+    prev.to === curr.to &&
+    prev.targetType === curr.targetType &&
+    prev.targetId === curr.targetId &&
+    prev.action === curr.action
+  )
+}
 
 export interface AuditLogsQueryParams {
   page: number
@@ -15,20 +39,24 @@ export interface AuditLogsQueryParams {
   from?: Date
   to?: Date
   cursor?: string
+  /** Limit the logs to one resource type, or with `id` to one resource such as a single Box. */
+  target?: { type: string; id?: string }
+  /** Limit the logs to one action, such as delete. */
+  action?: string
 }
 
 export function useAuditLogsQuery(
   params: AuditLogsQueryParams,
   options?: {
     enabled?: boolean
-    refetchInterval?: number | false
   },
 ) {
   const { auditApi } = useApi()
   const { selectedOrganization } = useSelectedOrganization()
+  const queryKey = queryKeys.audit.logs(selectedOrganization?.id ?? '', params)
 
   return useQuery<PaginatedAuditLogs>({
-    queryKey: queryKeys.audit.logs(selectedOrganization?.id ?? '', params),
+    queryKey,
     queryFn: async () => {
       if (!selectedOrganization) {
         throw new Error('No organization selected')
@@ -41,12 +69,16 @@ export function useAuditLogsQuery(
         params.from,
         params.to,
         params.cursor,
+        true,
+        params.target?.type,
+        params.target?.id,
+        params.action,
       )
 
       return response.data
     },
     enabled: Boolean(selectedOrganization && options?.enabled !== false),
-    placeholderData: keepPreviousData,
-    refetchInterval: options?.refetchInterval,
+    placeholderData: (previousData, previousQuery) =>
+      isSameAuditLogScope(queryKey, previousQuery?.queryKey) ? previousData : undefined,
   })
 }

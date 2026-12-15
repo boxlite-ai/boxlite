@@ -11,7 +11,14 @@ afterEach(() => {
   act(() => root.unmount())
   document.body.innerHTML = ''
 })
-function render(pageIndex: number, pageCount: number, totalItems: number, locked = false, showPageSizeSelector = true) {
+function render(
+  pageIndex: number,
+  pageCount: number,
+  totalItems: number,
+  locked = false,
+  showPageSizeSelector = true,
+  canGoLast = true,
+) {
   const host = document.createElement('div')
   document.body.append(host)
   const change = vi.fn()
@@ -26,12 +33,19 @@ function render(pageIndex: number, pageCount: number, totalItems: number, locked
         isPagingLocked={locked}
         itemRangeLabel="Records"
         showPageSizeSelector={showPageSizeSelector}
+        canGoLast={canGoLast}
         onPaginationChange={change}
       />,
     )
   })
   return { host, change }
 }
+function queryButton(host: HTMLElement, title: string): HTMLButtonElement {
+  const button = host.querySelector<HTMLButtonElement>(`[title="${title}"]`)
+  if (!button) throw new Error(`Missing ${title} button`)
+  return button
+}
+
 it('omits pagination for a confirmed empty first page', () => {
   expect(render(0, 0, 0).host.textContent).toBe('')
 })
@@ -44,17 +58,28 @@ it('can recover from an empty later page even when page count is unavailable', (
   const { host, change } = render(2, 0, 0)
   expect(host.textContent).toContain('Page 3')
   expect(host.textContent).not.toContain('of 1')
-  act(() => host.querySelector<HTMLButtonElement>('[title="Previous"]')!.click())
+  act(() => queryButton(host, 'Previous').click())
   expect(change).toHaveBeenCalledWith({ pageIndex: 1, pageSize: 25 })
 })
 it('locks pagination during replacement requests', () => {
   const { host, change } = render(1, 3, 60, true)
-  act(() => host.querySelector<HTMLButtonElement>('[title="Next"]')!.click())
+  act(() => queryButton(host, 'Next').click())
   expect(change).not.toHaveBeenCalled()
 })
 it('keeps fixed-size paging without offering unsupported page sizes', () => {
   const { host, change } = render(0, 2, 26, false, false)
   expect(host.querySelector('[aria-label="Rows per page"]')).toBeNull()
-  act(() => host.querySelector<HTMLButtonElement>('[title="Next"]')!.click())
+  act(() => queryButton(host, 'Next').click())
+  expect(change).toHaveBeenCalledWith({ pageIndex: 1, pageSize: 25 })
+})
+it('disables jumping to Last when canGoLast is false while keeping Next active', () => {
+  const { host, change } = render(0, 400, 10_000, false, false, false)
+  const last = queryButton(host, 'Last')
+  const next = queryButton(host, 'Next')
+  expect(last.disabled).toBe(true)
+  expect(next.disabled).toBe(false)
+  act(() => last.click())
+  expect(change).not.toHaveBeenCalled()
+  act(() => next.click())
   expect(change).toHaveBeenCalledWith({ pageIndex: 1, pageSize: 25 })
 })

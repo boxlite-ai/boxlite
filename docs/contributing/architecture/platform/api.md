@@ -553,7 +553,7 @@ Platform operators register and manage runners through the administrator API. Ru
 | `GET`  | `/webhooks/organizations/{organizationId}/initialization-status`         | Finds or creates the Svix app for older SDK clients.       |
 | `POST` | `/webhooks/organizations/{organizationId}/initialize`                    | Ensures the Svix app exists for older admin clients.       |
 | `GET`  | `/audit`                                                                 | Lists audit records available to the caller.               |
-| `GET`  | `/audit/organizations/{organizationId}`                                  | Lists one organization's audit records.                    |
+| `GET`  | `/audit/organizations/{organizationId}`                                  | Lists one organization's audit records; `userVisible=true` keeps the console's events; `targetType`, `targetId` and `action` narrow them to one resource type, resource or action. |
 
 With Svix configured, every organization has webhook access by default.
 Portal access and initialization status require an owner session, a key from

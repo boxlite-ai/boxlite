@@ -3109,6 +3109,38 @@ paths:
         schema:
           type: string
         style: form
+      - description: Return only the events shown in the console Audit Logs
+        explode: true
+        in: query
+        name: userVisible
+        required: false
+        schema:
+          type: boolean
+        style: form
+      - description: "Return only events on this target type, such as box"
+        explode: true
+        in: query
+        name: targetType
+        required: false
+        schema:
+          type: string
+        style: form
+      - description: Return only events on this target ID
+        explode: true
+        in: query
+        name: targetId
+        required: false
+        schema:
+          type: string
+        style: form
+      - description: "Return only events with this action, such as delete"
+        explode: true
+        in: query
+        name: action
+        required: false
+        schema:
+          type: string
+        style: form
       responses:
         "200":
           content:
