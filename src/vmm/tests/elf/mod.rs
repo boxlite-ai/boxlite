@@ -80,7 +80,7 @@ fn read(ram: &GuestMemoryMmap, address: u64, len: usize) -> Vec<u8> {
 
 /// Loads an in-memory image through the reader a kernel file also goes through.
 fn load(ram: &GuestMemoryMmap, image: &[u8]) -> io::Result<LoadedKernel> {
-    load_elf(ram, &mut Cursor::new(image))
+    load_elf(ram, &mut Cursor::new(image), &[(GuestAddress(0), RAM_SIZE)])
 }
 
 #[test]
@@ -114,11 +114,13 @@ fn loads_physical_bytes_and_returns_the_kernel_entry() {
 fn reports_the_lowest_loadable_physical_address_not_the_entry() {
     let ram = ram(RAM_SIZE);
     let mut image = fixture();
-    let lowest_paddr = 0xf_f000;
+    let lowest_paddr = 0x10_0000;
+    put64(&mut image, header(0) + 24, 0x10_1000);
+    put64(&mut image, 24, 0x10_1000);
     put64(&mut image, header(1) + 24, lowest_paddr);
 
     let kernel = load(ram.boot_memory().as_ref(), &image).unwrap();
-    assert_eq!(kernel.entry, ENTRY);
+    assert_eq!(kernel.entry, 0x10_1000);
     assert_eq!(kernel.start, lowest_paddr);
 }
 
@@ -246,7 +248,7 @@ fn native_vmlinux_bytes_are_visible_to_a_kvm_vcpu() {
     let memory = ram.memory().memory();
     let memory = &*memory;
     let mut kernel = std::fs::File::open(&path).expect("open VMM_KERNEL");
-    let kernel = load_elf(memory, &mut kernel).unwrap();
+    let kernel = load_elf(memory, &mut kernel, &[(GuestAddress(0), RAM_SIZE)]).unwrap();
     assert_eq!(kernel.entry, expected_entry);
     assert_eq!(kernel.end, end);
     let mut checksum = 0u32;

@@ -1509,9 +1509,7 @@ impl KernelFlags {
                 format: self.kernel_format.map(Into::into).unwrap_or_default(),
                 initramfs: self.initramfs.clone(),
                 command_line: self.kernel_args.clone(),
-                load_address: None,
-                entry_address: None,
-                memory_size: None,
+                raw_layout: None,
             },
         );
     }

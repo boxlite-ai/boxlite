@@ -160,24 +160,13 @@ pub(crate) fn build_config(spec: &InstanceSpec) -> BoxliteResult<VmConfig> {
         KernelFormat::ImageBz2 => boxlite_vmm::KernelFormat::ImageBz2,
         KernelFormat::ImageZstd => boxlite_vmm::KernelFormat::ImageZstd,
         KernelFormat::Raw => {
-            let missing: Vec<_> = [
-                (kernel.load_address.is_none(), "load_address"),
-                (kernel.entry_address.is_none(), "entry_address"),
-                (kernel.memory_size.is_none(), "memory_size"),
-            ]
-            .into_iter()
-            .filter_map(|(absent, name)| absent.then_some(name))
-            .collect();
-            if !missing.is_empty() {
-                return Err(BoxliteError::Config(format!(
-                    "native raw kernel requires: {}",
-                    missing.join(", ")
-                )));
-            }
+            let layout = kernel.raw_layout.ok_or_else(|| {
+                BoxliteError::Config("native raw kernel requires a raw layout".to_string())
+            })?;
             boxlite_vmm::KernelFormat::Raw {
-                load_address: kernel.load_address.unwrap(),
-                entry_address: kernel.entry_address.unwrap(),
-                memory_size: kernel.memory_size.unwrap(),
+                load_address: layout.load_address,
+                entry_address: layout.entry_address,
+                memory_size: layout.memory_size,
             }
         }
         KernelFormat::PeGz => return Err(unsupported(&["pe-gz kernels"])),

@@ -13,24 +13,10 @@ use crate::x86_boot_layout::validate_kernel_span;
 #[derive(Debug)]
 pub(crate) struct LoadedKernel {
     pub entry: u64,
-    /// Lowest physical address of the loadable segments, or zero if none.
+    /// Lowest physical address of the loadable segments.
     /// Used to keep the boot page tables clear of the kernel's memory.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "boot layout is planned in preflight; tests assert bounds"
-        )
-    )]
     pub start: u64,
     /// Exclusive physical end of the loadable segments, including BSS.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "boot layout is planned in preflight; tests assert bounds"
-        )
-    )]
     pub end: u64,
 }
 
@@ -41,12 +27,16 @@ pub(crate) struct LoadedKernel {
 ///
 /// BSS relies on the initial zeroes. A failed load may have written RAM;
 /// discard that RAM before retrying.
-pub(crate) fn load_elf<M, K>(ram: &M, kernel: &mut K) -> io::Result<LoadedKernel>
+pub(crate) fn load_elf<M, K>(
+    ram: &M,
+    kernel: &mut K,
+    ranges: &[(GuestAddress, usize)],
+) -> io::Result<LoadedKernel>
 where
     M: GuestMemoryBackend,
     K: Read + ReadVolatile + Seek,
 {
-    let (start, end) = kernel_bounds(kernel, None)?;
+    let (start, end) = kernel_bounds(kernel, ranges)?;
     let loaded = Elf::load(ram, None, kernel, None).map_err(io::Error::other)?;
     Ok(LoadedKernel {
         entry: loaded.kernel_load.0,
@@ -55,29 +45,15 @@ where
     })
 }
 
-/// Validates ELF64 headers and verifies every loadable segment (including pure
-/// BSS) fits inside a single contiguous guest RAM range.
-pub(crate) fn validate_elf(
-    kernel: &mut (impl Read + Seek),
-    ranges: &[(GuestAddress, usize)],
-) -> io::Result<(u64, u64)> {
-    kernel_bounds(kernel, Some(ranges))
-}
-
 fn kernel_bounds(
     kernel: &mut (impl Read + Seek),
-    ranges: Option<&[(GuestAddress, usize)]>,
+    ranges: &[(GuestAddress, usize)],
 ) -> io::Result<(u64, u64)> {
     const ELF64_HEADER_SIZE: usize = 64;
     const ELF64_PROGRAM_HEADER_SIZE: usize = 56;
     const PT_LOAD: u32 = 1;
 
     let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
-    let file_len = if ranges.is_some() {
-        Some(kernel.seek(SeekFrom::End(0))?)
-    } else {
-        None
-    };
     kernel.seek(SeekFrom::Start(0))?;
     let mut header = [0; ELF64_HEADER_SIZE];
     kernel.read_exact(&mut header)?;
@@ -100,21 +76,11 @@ fn kernel_bounds(
         let mut program = [0; ELF64_PROGRAM_HEADER_SIZE];
         kernel.read_exact(&mut program)?;
         if u32::from_le_bytes(program[..4].try_into().unwrap()) == PT_LOAD {
-            let offset = u64::from_le_bytes(program[8..16].try_into().unwrap());
             let paddr = u64::from_le_bytes(program[24..32].try_into().unwrap());
             let filesz = u64::from_le_bytes(program[32..40].try_into().unwrap());
             let memsz = u64::from_le_bytes(program[40..48].try_into().unwrap());
             if filesz > memsz {
                 return Err(invalid("ELF64 segment file size exceeds memory size"));
-            }
-            if let Some(len) = file_len
-                && filesz > 0
-                && offset.checked_add(filesz).is_none_or(|end| end > len)
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "ELF64 segment extends past end of file",
-                ));
             }
             let segment_end = paddr
                 .checked_add(memsz)
@@ -122,20 +88,13 @@ fn kernel_bounds(
             if memsz == 0 {
                 continue;
             }
-            if let Some(ranges) = ranges {
-                validate_kernel_span(ranges, paddr, segment_end)?;
-            }
             start = Some(start.map_or(paddr, |start| start.min(paddr)));
             end = end.max(segment_end);
         }
     }
-    if ranges.is_some() && start.is_none() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "ELF64 kernel has no loadable segments",
-        ));
-    }
-    Ok((start.unwrap_or(0), end))
+    let start = start.ok_or_else(|| invalid("ELF64 kernel has no loadable segments"))?;
+    validate_kernel_span(ranges, start, end)?;
+    Ok((start, end))
 }
 
 #[cfg(test)]

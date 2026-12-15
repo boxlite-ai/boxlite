@@ -50,14 +50,9 @@ custom_kernel::configure(
 let box_ = runtime.create(options, None).await?;
 ```
 
-For x86_64 `KernelFormat::Raw` kernels on the Native VMM engine, specify the
-64-bit physical load layout on `KernelOptions` with `.with_load_address(...)`,
-`.with_entry_address(...)`, and `.with_memory_size(...)`; all three fields are
-persisted in box configuration across restarts, and Native accepts `initramfs`
-and `command_line` with `raw` kernels. On libkrun, x86_64 `raw` kernels use
-libkrun's raw firmware mode, which rejects `initramfs`, `command_line`, and
-Native raw layout fields. Non-`raw` formats reject raw layout fields on every
-engine.
+On x86_64, the [Native engine](native-vmm.md) requires `with_raw_layout`
+for flat kernels and accepts a command line and initramfs with them. Libkrun
+rejects Native layouts and does not accept either option for x86_64 Raw.
 
 The local runtime checks the opt-in again when it consumes persisted box
 configuration. A later CLI `start` or `restart` therefore also needs

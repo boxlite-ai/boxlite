@@ -149,15 +149,13 @@ impl Vm<boxlite_hypervisor::KvmVm> {
 
         config.validate_device_less()?;
         let prepared = boxlite_hypervisor::KvmVm::prepare()?;
-        let (boot_plan, _) = boot::preflight(&config, &prepared)?;
+        let (leaf, _) = boot::preflight(&config, &prepared)?;
         let vm = Self::build(
             config,
             move || boxlite_hypervisor::KvmVm::from_prepared(prepared),
             true,
             VirtioWorkers::new,
-            move |ram, config| {
-                boot::prepare_with(ram, config, boot_plan).map(|setup| setup.boot_regs)
-            },
+            move |ram, config| boot::prepare(ram, config, leaf).map(|setup| setup.boot_regs),
             |_, _, _, _| Ok(()),
         )?;
         debug_assert!(vm.chipset.as_ref().is_some_and(Chipset::is_empty));
@@ -177,7 +175,7 @@ impl Vm<boxlite_hypervisor::KvmVm> {
 
         config.validate()?;
         let prepared = boxlite_hypervisor::KvmVm::prepare()?;
-        let (boot_plan, hotplug_window) = boot::preflight(&config, &prepared)?;
+        let (leaf, hotplug_window) = boot::preflight(&config, &prepared)?;
         let (writer, worker) =
             ConsoleWorker::spawn(console, DEFAULT_QUEUE_BYTES).map_err(Error::SpawnConsole)?;
         let mut vm = Self::build(
@@ -185,9 +183,7 @@ impl Vm<boxlite_hypervisor::KvmVm> {
             move || boxlite_hypervisor::KvmVm::from_prepared(prepared),
             true,
             VirtioWorkers::new,
-            move |ram, config| {
-                boot::prepare_with(ram, config, boot_plan).map(|setup| setup.boot_regs)
-            },
+            move |ram, config| boot::prepare(ram, config, leaf).map(|setup| setup.boot_regs),
             |chipset, ctx, config, host_vm| {
                 crate::devices::add_all(chipset, ctx, config, writer, host_vm, hotplug_window)
             },

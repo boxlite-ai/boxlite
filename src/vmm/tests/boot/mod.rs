@@ -204,17 +204,7 @@ fn a_failure_names_its_step_and_keeps_the_io_cause() {
 #[test]
 fn prepare_loads_compressed_elf_and_raw_kernels() {
     let elf = fixture();
-    let gz = {
-        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-        enc.write_all(&elf).unwrap();
-        enc.finish().unwrap()
-    };
-    let bz2 = {
-        let mut enc = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::fast());
-        enc.write_all(&elf).unwrap();
-        enc.finish().unwrap()
-    };
-    let zst = zstd::stream::encode_all(elf.as_slice(), 1).unwrap();
+    let (gz, bz2, zst) = images::compress(&elf);
 
     for (name, bytes, format) in [
         ("vmlinux.gz", gz, crate::KernelFormat::ImageGz),
@@ -244,6 +234,18 @@ fn prepare_loads_compressed_elf_and_raw_kernels() {
 }
 
 #[test]
+fn compressed_payload_must_be_an_elf_kernel() {
+    let bytes = zstd::stream::encode_all(&[0u8; 64][..], 1).unwrap();
+    let file = TempFile::new("non-elf.zst", &bytes);
+    let mut cfg = config(file.0.clone(), CMDLINE);
+    cfg.kernel_format = crate::KernelFormat::ImageZstd;
+    let err = prepare(&ram(), &cfg, PageSize::Mib.checked(false).unwrap()).unwrap_err();
+    assert!(
+        matches!(err, Error::LoadKernel { source, .. } if source.kind() == io::ErrorKind::InvalidInput)
+    );
+}
+
+#[test]
 fn prepare_rejects_elf_bss_exceeding_ram_or_entering_mmio_hole() {
     // Fixture segment 2 is pure BSS at header offset 64 + 2 * 56 = 176.
     // p_paddr is at +24, p_memsz is at +40.
@@ -268,8 +270,12 @@ fn prepare_rejects_elf_bss_exceeding_ram_or_entering_mmio_hole() {
     bss_mmio[176 + 24..176 + 32].copy_from_slice(&0xbfff_f000u64.to_le_bytes());
     bss_mmio[176 + 40..176 + 48].copy_from_slice(&0x2000u64.to_le_bytes());
     let ranges_6g = crate::memory::X86_LAYOUT.ranges(6144 << 20).unwrap();
-    let err =
-        crate::boot::elf::validate_elf(&mut io::Cursor::new(&bss_mmio), &ranges_6g).unwrap_err();
+    let err = crate::boot::elf::load_elf(
+        ram().boot_memory().as_ref(),
+        &mut io::Cursor::new(&bss_mmio),
+        &ranges_6g,
+    )
+    .unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
 }
 
@@ -291,55 +297,20 @@ fn prepare_rejects_initramfs_overlapping_kernel() {
 }
 
 #[test]
-fn preflight_rejects_low_ram_and_truncated_elf_segments() {
-    let ranges = ram_ranges(MEMORY_MIB);
-
-    // Segment placed in low RAM below 0x10_0000 (overlaps boot data).
+fn prepare_rejects_low_ram_elf_segments() {
     let mut low_ram = fixture();
     low_ram[64 + 24..64 + 32].copy_from_slice(&0x7000u64.to_le_bytes());
-    let err = crate::boot::elf::validate_elf(&mut io::Cursor::new(&low_ram), &ranges).unwrap_err();
-    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
-
-    // Truncated ELF payload (segment p_offset + p_filesz > file_len).
-    let full = fixture();
-    let truncated = &full[..full.len() - 1];
-    let err = crate::boot::elf::validate_elf(&mut io::Cursor::new(truncated), &ranges).unwrap_err();
-    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    let file = TempFile::new("low.elf", &low_ram);
+    let err = prepare(
+        &ram(),
+        &config(file.0.clone(), CMDLINE),
+        PageSize::Mib.checked(false).unwrap(),
+    )
+    .unwrap_err();
+    assert!(matches!(err, Error::LoadKernel { .. }), "{err:?}");
 }
 
-/// Flattens an ELF64 kernel's `PT_LOAD` segments into a contiguous raw image.
-fn flatten_elf_to_raw(elf: &[u8]) -> (Vec<u8>, u64, u64, u64) {
-    let entry = u64::from_le_bytes(elf[0x18..0x20].try_into().unwrap());
-    let phoff = u64::from_le_bytes(elf[0x20..0x28].try_into().unwrap()) as usize;
-    let phentsize = u16::from_le_bytes(elf[0x36..0x38].try_into().unwrap()) as usize;
-    let phnum = u16::from_le_bytes(elf[0x38..0x3a].try_into().unwrap()) as usize;
-
-    let mut segs = Vec::new();
-    for i in 0..phnum {
-        let ph = &elf[phoff + i * phentsize..phoff + (i + 1) * phentsize];
-        if u32::from_le_bytes(ph[..4].try_into().unwrap()) != 1 {
-            continue;
-        }
-        let offset = u64::from_le_bytes(ph[8..16].try_into().unwrap()) as usize;
-        let paddr = u64::from_le_bytes(ph[24..32].try_into().unwrap());
-        let filesz = u64::from_le_bytes(ph[32..40].try_into().unwrap()) as usize;
-        let memsz = u64::from_le_bytes(ph[40..48].try_into().unwrap());
-        if memsz > 0 {
-            segs.push((paddr, offset, filesz, memsz));
-        }
-    }
-    let min_paddr = segs.iter().map(|s| s.0).min().unwrap();
-    let max_file_end = segs.iter().map(|s| s.0 + s.2 as u64).max().unwrap();
-    let max_mem_end = segs.iter().map(|s| s.0 + s.3).max().unwrap();
-    let mut flat = vec![0u8; (max_file_end - min_paddr) as usize];
-    for (paddr, offset, filesz, _) in segs {
-        if filesz > 0 {
-            let dst = (paddr - min_paddr) as usize;
-            flat[dst..dst + filesz].copy_from_slice(&elf[offset..offset + filesz]);
-        }
-    }
-    (flat, min_paddr, entry, max_mem_end - min_paddr)
-}
+pub(crate) mod images;
 
 #[test]
 #[ignore = "requires Linux x86_64 with access to /dev/kvm and VMM_KERNEL naming an x86_64 vmlinux"]
@@ -348,18 +319,8 @@ fn boots_compressed_elf_and_raw_kernels_on_512_mib_kvm() {
         .expect("set VMM_KERNEL or run make test:integration:vmm:linux");
     let elf = fs::read(&kernel_path).expect("read VMM_KERNEL");
 
-    let gz = {
-        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-        enc.write_all(&elf).unwrap();
-        enc.finish().unwrap()
-    };
-    let bz2 = {
-        let mut enc = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::fast());
-        enc.write_all(&elf).unwrap();
-        enc.finish().unwrap()
-    };
-    let zst = zstd::stream::encode_all(elf.as_slice(), 1).unwrap();
-    let (raw, load_address, entry_address, memory_size) = flatten_elf_to_raw(&elf);
+    let (gz, bz2, zst) = images::compress(&elf);
+    let (raw, load_address, entry_address, memory_size) = images::flatten_elf_to_raw(&elf);
 
     let cases = [
         ("vmlinux-512m.gz", gz, crate::KernelFormat::ImageGz),

@@ -1,130 +1,62 @@
 // Copyright 2026 BoxLite Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Bounded decompression of embedded gzip/bzip2/zstd ELF64 kernel payloads.
+//! Decompression of gzip/bzip2/zstd ELF64 kernel images; `super::elf`
+//! validates what they decode to.
 
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
 
-pub(crate) const HEADER_SCAN_LIMIT: usize = 1024 * 1024;
-pub(crate) const MAX_MAGIC_CANDIDATES: usize = 8;
-pub(crate) const MAX_DECOMPRESSED_KERNEL_BYTES: usize = 256 * 1024 * 1024;
-pub(crate) const ZSTD_WINDOW_LOG_MAX: u32 = 27;
+use crate::KernelFormat;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Compression {
-    Gzip,
-    Bzip2,
-    Zstd,
-}
+/// Bytes read per pass while searching an image for its stream signature.
+const SCAN_CHUNK: usize = 64 * 1024;
 
-pub(crate) fn decompress_elf<R: Read + Seek>(r: &mut R, kind: Compression) -> io::Result<Vec<u8>> {
-    decompress_elf_with_limit(r, kind, MAX_DECOMPRESSED_KERNEL_BYTES)
-}
-
-pub(crate) fn decompress_elf_with_limit<R: Read + Seek>(
+/// Decode only the first stream. Embedded kernels may have trailing data.
+pub(super) fn decompress_elf<R: Read + Seek>(
     reader: &mut R,
-    kind: Compression,
-    max_bytes: usize,
+    format: KernelFormat,
 ) -> io::Result<Vec<u8>> {
-    reader.seek(SeekFrom::Start(0))?;
-    let mut header = Vec::new();
-    reader
-        .by_ref()
-        .take(HEADER_SCAN_LIMIT as u64 + 3)
-        .read_to_end(&mut header)?;
-    let offsets = magic_offsets(&header, kind);
-    if offsets.is_empty() {
-        return Err(invalid_data(
-            "no compressed kernel header found within 1 MiB",
-        ));
-    }
-    let mut last_err = invalid_data("no compressed ELF payload found");
-    for offset in offsets {
-        reader.seek(SeekFrom::Start(offset as u64))?;
-        match decode_candidate(reader, kind, max_bytes) {
-            Ok(bytes) => return Ok(bytes),
-            Err((true, err)) => return Err(err),
-            Err((false, err)) => last_err = err,
+    let mut image = Vec::new();
+    match format {
+        KernelFormat::ImageGz => {
+            seek_stream(reader, &[0x1f, 0x8b, 0x08])?;
+            flate2::read::GzDecoder::new(reader).read_to_end(&mut image)?;
         }
-    }
-    Err(last_err)
-}
-
-fn decode_candidate<R: Read>(
-    reader: &mut R,
-    kind: Compression,
-    max_bytes: usize,
-) -> Result<Vec<u8>, (bool, io::Error)> {
-    match kind {
-        Compression::Gzip => read_elf_payload(flate2::read::GzDecoder::new(reader), max_bytes),
-        Compression::Bzip2 => read_elf_payload(bzip2::read::BzDecoder::new(reader), max_bytes),
-        Compression::Zstd => {
-            let mut dec = zstd::stream::read::Decoder::new(reader)
-                .map_err(|e| (false, invalid_data(e)))?
-                .single_frame();
-            dec.window_log_max(ZSTD_WINDOW_LOG_MAX)
-                .map_err(|e| (false, invalid_data(e)))?;
-            read_elf_payload(dec, max_bytes)
+        KernelFormat::ImageBz2 => {
+            seek_stream(reader, b"BZh")?;
+            bzip2::read::BzDecoder::new(reader).read_to_end(&mut image)?;
         }
+        KernelFormat::ImageZstd => {
+            seek_stream(reader, &[0x28, 0xb5, 0x2f, 0xfd])?;
+            zstd::stream::read::Decoder::new(reader)?
+                .single_frame()
+                .read_to_end(&mut image)?;
+        }
+        _ => unreachable!("expected a compressed kernel"),
     }
+    Ok(image)
 }
 
-fn read_elf_payload(mut dec: impl Read, max_bytes: usize) -> Result<Vec<u8>, (bool, io::Error)> {
-    if max_bytes < 4 {
-        return Err((
-            true,
-            invalid_data(format!(
-                "decompressed kernel exceeds {max_bytes} byte limit"
-            )),
-        ));
+fn seek_stream(reader: &mut (impl Read + Seek), magic: &[u8]) -> io::Result<()> {
+    let mut buf = [0; SCAN_CHUNK];
+    let mut kept = 0;
+    loop {
+        let read = reader.read(&mut buf[kept..])?;
+        if read == 0 {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "missing kernel compression signature",
+            ));
+        }
+        let len = kept + read;
+        if let Some(pos) = buf[..len].windows(magic.len()).position(|w| w == magic) {
+            reader.seek(SeekFrom::Current(-((len - pos) as i64)))?;
+            return Ok(());
+        }
+        // A signature can straddle two reads.
+        kept = len.min(magic.len() - 1);
+        buf.copy_within(len - kept..len, 0);
     }
-    let mut out = Vec::new();
-    dec.by_ref()
-        .take(4)
-        .read_to_end(&mut out)
-        .map_err(|e| (false, invalid_data(e)))?;
-    if out != b"\x7fELF" {
-        return Err((
-            false,
-            invalid_data("decompressed payload is not an ELF image"),
-        ));
-    }
-    let remaining = (max_bytes - 4) as u64 + 1;
-    dec.by_ref()
-        .take(remaining)
-        .read_to_end(&mut out)
-        .map_err(|e| (false, invalid_data(e)))?;
-    if out.len() > max_bytes {
-        return Err((
-            true,
-            invalid_data(format!(
-                "decompressed kernel exceeds {max_bytes} byte limit"
-            )),
-        ));
-    }
-    Ok(out)
-}
-
-fn magic_offsets(header: &[u8], kind: Compression) -> Vec<usize> {
-    let len = if kind == Compression::Gzip { 3 } else { 4 };
-    header
-        .windows(len)
-        .enumerate()
-        .take(HEADER_SCAN_LIMIT)
-        .filter_map(|(i, w)| {
-            let hit = match kind {
-                Compression::Gzip => w == [0x1f, 0x8b, 0x08],
-                Compression::Bzip2 => w[..3] == *b"BZh" && (b'1'..=b'9').contains(&w[3]),
-                Compression::Zstd => w == [0x28, 0xb5, 0x2f, 0xfd],
-            };
-            hit.then_some(i)
-        })
-        .take(MAX_MAGIC_CANDIDATES)
-        .collect()
-}
-
-fn invalid_data(msg: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
-    io::Error::new(ErrorKind::InvalidData, msg)
 }
 
 #[cfg(test)]

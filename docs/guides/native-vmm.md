@@ -39,22 +39,24 @@ native_vmm::configure(&mut options);
 let box_ = runtime.create(options, None).await?;
 ```
 
-Compressed ELF images (`KernelFormat::ImageGz`, `ImageBz2`, `ImageZstd`, or
-`Auto`) are decompressed during VMM preflight before guest RAM allocation.
-Flat x86_64 `KernelFormat::Raw` kernels boot with the 64-bit Linux protocol and
-require all three layout fields (`with_load_address`, `with_entry_address`,
-`with_memory_size`); omitting any field fails with a configuration error naming
-every missing parameter:
+`KernelOptions::new(path)` detects compressed ELF within the first MiB.
+For a later payload, use `with_format` with `ImageGz`, `ImageBz2` or `ImageZstd`.
+Native decodes one stream or frame at the first matching signature. Use trusted
+images because the decoded ELF is buffered in host memory without a size limit.
+
+For a flat kernel, pass the physical addresses and memory span in bytes from
+the linked image. The layout selects Raw with `Auto` and persists across restarts.
+An explicit non-Raw format conflicts with the layout.
 
 ```rust
-custom_kernel::configure(
-    &mut options,
-    KernelOptions::new("/absolute/path/to/kernel.raw")
-        .with_format(KernelFormat::Raw)
-        .with_load_address(0x10_0000)
-        .with_entry_address(0x10_0000)
-        .with_memory_size(0x200_0000),
-);
+use boxlite::experimental::custom_kernel::RawLayout;
+
+let kernel = KernelOptions::new("/absolute/path/to/kernel.raw").with_raw_layout(RawLayout {
+    load_address: 0x100_0000,
+    entry_address: 0x100_0123,
+    memory_size: 24 * 1024 * 1024, // Include trailing BSS. Values are illustrative.
+});
+custom_kernel::configure(&mut options, kernel);
 ```
 
 The engine choice is persisted with the box and rechecked on every start, so a

@@ -339,6 +339,7 @@ pub(crate) fn low_ram_end(ranges: &[(GuestAddress, usize)]) -> io::Result<u64> {
 /// Linux warns about an unaligned initramfs start when freeing its pages.
 pub(crate) fn initramfs_slot(
     ranges: &[(GuestAddress, usize)],
+    kernel: (u64, u64),
     size: usize,
 ) -> io::Result<GuestAddress> {
     if size == 0 {
@@ -354,7 +355,14 @@ pub(crate) fn initramfs_slot(
             format!("an initramfs of {size} bytes does not fit in {len:#x} bytes of RAM"),
         )
     })?;
-    Ok(GuestAddress(start & !(PAGE_SIZE - 1)))
+    let start = start & !(PAGE_SIZE - 1);
+    if start < HIGH_RAM_START || (start < kernel.1 && start + size as u64 > kernel.0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "initramfs overlaps boot data or kernel",
+        ));
+    }
+    Ok(GuestAddress(start))
 }
 
 /// Checks that `[start, end)` lies in one contiguous RAM range at or above `HIGH_RAM_START`.
@@ -363,61 +371,18 @@ pub(crate) fn validate_kernel_span(
     start: u64,
     end: u64,
 ) -> io::Result<()> {
-    let invalid = |msg: String| io::Error::new(io::ErrorKind::InvalidInput, msg);
-    if start > end {
-        return Err(invalid(format!(
-            "kernel span [{start:#x}, {end:#x}) is inverted"
-        )));
-    }
-    if start == end {
-        return Ok(());
-    }
-    let in_one = ranges.iter().any(|&(base, len)| {
-        base.0 <= start
-            && base
-                .0
-                .checked_add(len as u64)
-                .is_some_and(|limit| end <= limit)
-    });
-    if !in_one {
-        return Err(invalid(format!(
-            "kernel [{start:#x}, {end:#x}) exceeds guest RAM range"
-        )));
-    }
-    if start < HIGH_RAM_START {
-        return Err(invalid(format!(
-            "kernel [{start:#x}, {end:#x}) overlaps low RAM below {HIGH_RAM_START:#x}"
-        )));
+    if start < HIGH_RAM_START
+        || start >= end
+        || !ranges
+            .iter()
+            .any(|&(base, len)| base.0 <= start && end - base.0 <= len as u64)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("kernel [{start:#x}, {end:#x}) must fit in contiguous RAM above 1 MiB"),
+        ));
     }
     Ok(())
-}
-
-/// Checks that an initramfs fits at `>= HIGH_RAM_START` without overlapping `kernel`.
-pub(crate) fn checked_initramfs_slot(
-    ranges: &[(GuestAddress, usize)],
-    kernel: (u64, u64),
-    size: usize,
-) -> io::Result<GuestAddress> {
-    let invalid = |msg: String| io::Error::new(io::ErrorKind::InvalidInput, msg);
-    let start = initramfs_slot(ranges, size)?;
-    let end = start
-        .0
-        .checked_add(size as u64)
-        .ok_or_else(|| invalid("initramfs overflows".into()))?;
-    if start.0 < HIGH_RAM_START {
-        return Err(invalid(format!(
-            "initramfs [{:#x}, {end:#x}) overlaps low RAM",
-            start.0
-        )));
-    }
-    if kernel.0 < kernel.1 && !(end <= kernel.0 || start.0 >= kernel.1) {
-        let (ks, ke) = kernel;
-        return Err(invalid(format!(
-            "initramfs [{:#x}, {end:#x}) overlaps kernel [{ks:#x}, {ke:#x})",
-            start.0
-        )));
-    }
-    Ok(start)
 }
 
 #[cfg(test)]

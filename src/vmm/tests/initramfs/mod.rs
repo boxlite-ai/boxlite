@@ -43,7 +43,14 @@ fn places_the_archive_in_the_top_page_aligned_slot() {
     let ram = ram();
     let archive = archive(5000);
 
-    let start = load_initramfs(&ram, &RAM_RANGES, &mut &archive[..], archive.len()).unwrap();
+    let start = load_initramfs(
+        &ram,
+        &RAM_RANGES,
+        (0x10_0000, 0x20_0000),
+        &mut &archive[..],
+        archive.len(),
+    )
+    .unwrap();
 
     // 4 MiB minus 5000 bytes, rounded down to a page.
     assert_eq!(start, GuestAddress(0x3f_e000));
@@ -56,19 +63,18 @@ fn places_the_archive_in_the_top_page_aligned_slot() {
 }
 
 #[test]
-fn fits_an_archive_that_fills_the_ram_region() {
-    let ram = ram();
-
-    let start = load_initramfs(&ram, &RAM_RANGES, &mut &archive(RAM_SIZE)[..], RAM_SIZE).unwrap();
-    assert_eq!(start, GuestAddress(0));
-}
-
-#[test]
 fn refuses_an_empty_or_oversized_archive_before_writing() {
     let ram = ram();
     // Empty, and one byte larger than the region.
     for size in [0, RAM_SIZE + 1] {
-        let error = load_initramfs(&ram, &RAM_RANGES, &mut &archive(size)[..], size).unwrap_err();
+        let error = load_initramfs(
+            &ram,
+            &RAM_RANGES,
+            (0x10_0000, 0x20_0000),
+            &mut &archive(size)[..],
+            size,
+        )
+        .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{size} bytes");
     }
     assert!(
@@ -82,7 +88,7 @@ fn checked_load_rejects_kernel_overlap_and_low_ram_before_writing() {
     let ram = ram();
     // 4 MiB RAM: a 5000-byte archive lands at [0x3f_e000, 0x3f_f388).
     let archive = archive(5000);
-    let err = super::load_initramfs_checked(
+    let err = load_initramfs(
         &ram,
         &RAM_RANGES,
         (0x10_0000, 0x3f_e001),
@@ -97,16 +103,11 @@ fn checked_load_rejects_kernel_overlap_and_low_ram_before_writing() {
     );
 
     // An archive that reaches below HIGH_RAM_START (0x10_0000) is also rejected.
-    let huge = archive_sized(RAM_SIZE - 0x8_0000);
-    let err = super::load_initramfs_checked(&ram, &RAM_RANGES, (0, 0), &mut &huge[..], huge.len())
-        .unwrap_err();
+    let huge = vec![0xab; RAM_SIZE - 0x8_0000];
+    let err = load_initramfs(&ram, &RAM_RANGES, (0, 0), &mut &huge[..], huge.len()).unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     assert!(
         read(&ram, 0, RAM_SIZE).iter().all(|&byte| byte == 0xff),
         "RAM untouched on low-RAM overlap"
     );
-}
-
-fn archive_sized(size: usize) -> Vec<u8> {
-    vec![0xab; size]
 }

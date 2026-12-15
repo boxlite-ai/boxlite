@@ -37,7 +37,7 @@ boxlite-vmm
 | `vm` | `Vm<H>`: validate the configuration, allocate and register RAM on host backend `H`, compose the devices through `build` and `devices::add_all`, load the boot data, and run the vCPUs until the first event; `with_backend` is the test seam |
 | `control` | `VmControl` provides runtime controls for VM status, pause, resume, export, stop, and `resize_disk` by configured ID |
 | `lifecycle` | `Lifecycle` coordinates the one-shot run, pause epochs, the control mailbox, and the shared stop latch |
-| `boot` | Linux x86_64 boot: `preflight` validates guest RAM limits, decompresses compressed ELF payloads (`image-gz`, `image-bz2`, `image-zstd`), checks ELF/raw kernel bounds, preflights optional initramfs placement and plans boot page tables before VM creation; `prepare_with` loads them into guest RAM, writes the zero page, E820 map, command line and MP table, and sets up the 64-bit entry state (GDT, identity page tables, registers) |
+| `boot` | Linux x86_64 boot: `prepare` loads the selected kernel, places an optional initramfs at the top of low RAM, writes the zero page, E820 map, command line and MP table, and sets up the 64-bit entry state (GDT, identity page tables, registers) |
 | `config` | `VmConfig`: CPU, RAM, kernel and initramfs, disks, optional filesystem/vsock/network, and virtio console; 1..=64 vCPUs, nonzero `u32` MiB of RAM whose layout must pass host and boot address checks, a printable-ASCII command line under 2048 bytes, and at most 8 disks |
 | `error` | VMM errors that keep the hypervisor's cause chain, including a virtio device that cannot continue |
 | `memory` | `GuestRam`: owned guest RAM, the RAM layout, and the registration lifetime rules |
@@ -344,30 +344,22 @@ Reset discards queued commands. After VM exit, both operations return
 
 ## Kernel loading
 
-On Linux x86_64, `VmConfig::kernel_format` selects `KernelFormat::Elf`,
-`ImageGz`, `ImageBz2`, `ImageZstd`, or `Raw { load_address, entry_address, memory_size }`.
-`boot::preflight` validates (and, for compressed formats, decompresses once) the
-kernel before KVM VM creation or `GuestRam` allocation, passing the result to
-`boot::prepare_with` and dropping any decompressed buffer immediately after
-`load_elf`:
+`VmConfig::kernel_format` selects the loader. For `ImageGz`, `ImageBz2` and
+`ImageZstd`, the VMM scans for the first matching compression signature and
+passes one decoded stream or frame to the ELF loader. It ignores trailing data.
+The decoded image is buffered in host memory without a size limit.
 
-- **ELF (`Elf`, `ImageGz`, `ImageBz2`, `ImageZstd`)**: `boot::compressed` scans
-  up to `1 MiB` (`HEADER_SCAN_LIMIT`), trying at most `8` magic candidates until
-  a single-stream decoder (`GzDecoder`, `BzDecoder`, or `zstd::Decoder::single_frame()`
-  with `window_log_max(27)` / 128 MiB) yields an `\x7fELF` payload capped at
-  `256 MiB` (`ErrorKind::InvalidData` on corrupt, missing, or oversized
-  streams). `boot::elf::validate_elf` checks every nonzero `PT_LOAD` segment
-  (including pure BSS) fits in a single contiguous `ram_ranges(memory_mib)`
-  region at or above `0x10_0000` (1 MiB) and outside the `[3 GiB, 4 GiB)` MMIO
-  hole (`ErrorKind::InvalidInput`), then `boot::elf::load_elf` loads segments
-  through linux-loader.
-- **Flat binary (`Raw`)**: `boot::raw` requires `file_len > 0`,
-  `memory_size >= file_len`, `load_address >= 0x10_0000`,
-  `load_address <= entry_address < load_address + file_len`, and a single
-  contiguous RAM range for `[load_address, load_address + memory_size)`
-  (`ErrorKind::InvalidInput`). Bytes are read into fresh zero-filled guest RAM
-  with an EOF check so BSS stays demand-zeroed and concurrently grown files fail
-  with `ErrorKind::InvalidData`.
+`Raw` copies a flat image to `load_address` and starts the boot CPU at
+`entry_address` within the file data. `memory_size` includes zero-filled BSS.
+The entire kernel span must fit in one RAM region at or above 1 MiB.
+
+On Linux x86_64, `boot::elf::load_elf` delegates ELF parsing and
+segment loading to rust-vmm's linux-loader and returns `io::Result<LoadedKernel>`
+with `entry` and the physical bounds (`start`/`end`, including BSS) so the boot
+page tables can stay clear of the kernel. It reads `kernel` through a seekable
+reader, usually the kernel file, so segments go straight into guest RAM without
+buffering the whole image. It uses vm-memory 0.18 and linux-loader 0.14 with
+only the ELF feature. `boot::prepare` calls it for `Vm::new`.
 
 Pass the pinned `vmlinux` from `make vmm:boot` and fresh zero-filled guest
 RAM before guest execution. BSS relies on that initial zero state. Validation
@@ -414,14 +406,12 @@ shorter than 2048 bytes, the kernel's `COMMAND_LINE_SIZE` with the NUL.
 linux-loader's `Cmdline` refuses the same lines, after trimming surrounding
 whitespace.
 
-`Vm::new` runs `boot::preflight` before host VM creation or `GuestRam`
-allocation to validate RAM capabilities, the kernel image, optional initramfs
-placement, and boot page tables. Once RAM is registered, `boot::prepare_with`
-loads the preflighted kernel and initramfs, writes the boot parameters and MP
-table, and sets up long-mode entry on fresh RAM, returning a `BootSetup` with
-the boot vCPU registers. A failure names its step, `LoadKernel`, `LoadInitramfs`
-or `WriteBootData`, and keeps the I/O cause. (`boot::prepare` is a `#[cfg(test)]`
-shorthand that combines both steps.)
+`boot::prepare(ram, config, leaf)` loads `config.kernel`,
+loads the optional initramfs, and plans the boot tables using the checked
+`leaf`. It then writes the boot parameters and MP table and sets up long-mode
+entry on fresh RAM, returning a `BootSetup` with the boot vCPU registers. A
+failure names its step, `LoadKernel`, `LoadInitramfs` or `WriteBootData`, and
+keeps the I/O cause. `Vm::new` calls `prepare` once RAM is registered.
 
 ## MP table
 
@@ -447,19 +437,13 @@ SIPI; on KVM each waiting vCPU's `run` returns `Interrupted` once, for the
 
 ## Initramfs
 
-`boot::initramfs::load_initramfs(ram, image, size)` reads the archive into the
+`boot::initramfs::load_initramfs` reads the archive into the
 highest 4 KiB-aligned slot of the RAM region at 0, as Firecracker and
 cloud-hypervisor do, and returns its start. An empty archive, or one larger
 than that region, fails with `InvalidInput` before anything is written.
 
-`boot::preflight` validates initramfs placement with
-`x86_boot_layout::checked_initramfs_slot`, verifying that the placed slot starts
-at or above `0x10_0000` and is disjoint from the kernel span
-`[kernel.start, kernel.end)` before allocating guest RAM (`ErrorKind::InvalidInput`
-on overlap). `boot::prepare_with` then copies the opened file into guest RAM via
-`boot::initramfs::load_initramfs_at`, checking EOF so a concurrently grown file
-fails with `ErrorKind::InvalidData`. The `load_initramfs` and
-`load_initramfs_checked` helpers remain `#[cfg(test)]` for unit tests.
+The loader rejects a slot below 1 MiB or overlapping the kernel, including BSS,
+before copying any archive bytes.
 
 Linux ignores `initrd_addr_max`, so
 the archive may sit anywhere in RAM; it must be uncompressed newc, since the

@@ -7,7 +7,7 @@ use std::io::{self, Cursor};
 
 use vm_memory::{Bytes, GuestAddress};
 
-use super::{load_raw, validate_raw_layout};
+use super::load_raw;
 use crate::memory::{GuestRam, X86_LAYOUT};
 
 #[test]
@@ -19,23 +19,13 @@ fn loads_raw_binary_and_preserves_zero_bss_bounds() {
     let entry_address = 0x10_0004;
     let memory_size = 0x4000;
 
-    let file_size = validate_raw_layout(
-        payload.len() as u64,
+    let loaded = load_raw(
+        ram.boot_memory().as_ref(),
+        &mut Cursor::new(payload.as_slice()),
         &ranges,
         load_address,
         entry_address,
         memory_size,
-    )
-    .unwrap();
-    assert_eq!(file_size, payload.len());
-
-    let loaded = load_raw(
-        ram.boot_memory().as_ref(),
-        &mut Cursor::new(payload.as_slice()),
-        load_address,
-        entry_address,
-        memory_size,
-        file_size,
     )
     .unwrap();
     assert_eq!(loaded.entry, entry_address);
@@ -60,89 +50,33 @@ fn rejects_invalid_raw_layouts_with_invalid_input() {
     let ranges_4m = X86_LAYOUT.ranges(4 << 20).unwrap();
     let ranges_6g = X86_LAYOUT.ranges(6144 << 20).unwrap();
 
-    struct RawCase<'a> {
-        label: &'a str,
-        file_len: u64,
-        ranges: &'a [(GuestAddress, usize)],
-        load: u64,
-        entry: u64,
-        mem: u64,
-    }
-
-    let cases = [
-        RawCase {
-            label: "empty file",
-            file_len: 0,
-            ranges: &ranges_4m,
-            load: 0x10_0000,
-            entry: 0x10_0000,
-            mem: 0x1000,
-        },
-        RawCase {
-            label: "memory_size < file_len",
-            file_len: 0x2000,
-            ranges: &ranges_4m,
-            load: 0x10_0000,
-            entry: 0x10_0000,
-            mem: 0x1000,
-        },
-        RawCase {
-            label: "load_address + memory_size u64 overflow",
-            file_len: 0x1000,
-            ranges: &ranges_4m,
-            load: u64::MAX - 0x100,
-            entry: u64::MAX - 0x100,
-            mem: 0x1000,
-        },
-        RawCase {
-            label: "entry_address < load_address",
-            file_len: 0x1000,
-            ranges: &ranges_4m,
-            load: 0x20_0000,
-            entry: 0x10_0000,
-            mem: 0x2000,
-        },
-        RawCase {
-            label: "entry_address == load_address + file_len (in BSS)",
-            file_len: 0x1000,
-            ranges: &ranges_4m,
-            load: 0x10_0000,
-            entry: 0x10_1000,
-            mem: 0x2000,
-        },
-        RawCase {
-            label: "load_address < HIGH_RAM_START (0x10_0000)",
-            file_len: 0x1000,
-            ranges: &ranges_4m,
-            load: 0x9_f000,
-            entry: 0x9_f000,
-            mem: 0x1000,
-        },
-        RawCase {
-            label: "exceeds memory_mib",
-            file_len: 0x1000,
-            ranges: &ranges_4m,
-            load: 0x3f_f800,
-            entry: 0x3f_f800,
-            mem: 0x2000,
-        },
-        RawCase {
-            label: "straddles 32-bit MMIO hole [0xC000_0000, 0x1_0000_0000)",
-            file_len: 0x1000,
-            ranges: &ranges_6g,
-            load: 0xbfff_f800,
-            entry: 0xbfff_f800,
-            mem: 0x2000,
-        },
-    ];
-
-    for c in cases {
-        let err = validate_raw_layout(c.file_len, c.ranges, c.load, c.entry, c.mem).unwrap_err();
+    let ram = GuestRam::new(&ranges_4m).unwrap();
+    let start = 0x10_0000;
+    let high = u64::MAX - 0x100;
+    for (len, load, entry, size, ranges) in [
+        (0, start, start, 0x1000, &ranges_4m),
+        (0x2000, start, start, 0x1000, &ranges_4m),
+        (0x1000, high, high, 0x1000, &ranges_4m),
+        (0x1000, start, start - 1, 0x2000, &ranges_4m),
+        (0x1000, start, start + 0x1000, 0x2000, &ranges_4m),
+        (0x1000, 0x9_f000, 0x9_f000, 0x1000, &ranges_4m),
+        (0x1000, 0x3f_f800, 0x3f_f800, 0x2000, &ranges_4m),
+        (0x1000, 0xbfff_f800, 0xbfff_f800, 0x2000, &ranges_6g),
+    ] {
+        let mut file = Cursor::new(vec![1; len]);
+        let err = load_raw(
+            ram.boot_memory().as_ref(),
+            &mut file,
+            ranges,
+            load,
+            entry,
+            size,
+        )
+        .unwrap_err();
         assert_eq!(
             err.kind(),
             io::ErrorKind::InvalidInput,
-            "{}: {err}",
-            c.label
+            "{load:#x} {entry:#x}: {err}"
         );
     }
 }
