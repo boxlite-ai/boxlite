@@ -611,7 +611,7 @@ impl BusyBackoff {
     }
 }
 
-fn remove_dir_retrying_busy(path: &Path) -> io::Result<()> {
+pub(crate) fn remove_dir_retrying_busy(path: &Path) -> io::Result<()> {
     remove_dir_retrying_busy_with(
         path,
         CGROUP_REMOVE_MAX_WAIT,
@@ -739,7 +739,14 @@ pub(crate) fn set_cpu_max(
         &mut generation,
         &parent.join(box_id).join("cpu.max"),
         &format!("{quota} {CPU_PERIOD_US}"),
-    )
+    )?;
+    tracing::info!(
+        box_id,
+        quota_us = quota,
+        period_us = CPU_PERIOD_US,
+        "CPU quota written"
+    );
+    Ok(())
 }
 
 fn cpu_quota_us(cpus: crate::runtime::cpu_count::CpuCount, limits: &ResourceLimits) -> u64 {

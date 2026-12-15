@@ -22,8 +22,12 @@ describe('RunnerService.findAvailableRunners capability filtering', () => {
     // singleflight are supplied by hand for the top-score fast path.
     return Object.assign(service, {
       runnerRepository: { find: jest.fn().mockResolvedValue(runners) },
-      topScoreRunnersCache: new TtlLruCache<string, Runner[]>(1_000, 1_000),
+      topScoreRunnersCache: new TtlLruCache<string, Runner[]>(1_000, 2_000),
+      runnerLookupCache: new TtlLruCache<string, Runner>(10_000, 5_000),
+      runnerApiVersionCache: new TtlLruCache<string, string>(10_000, 3_600_000),
       lookupSingleflight: new Singleflight(),
+      runnerSelectionGeneration: 0,
+      runnerLookupGeneration: 0,
       logger: { warn: jest.fn() },
     })
   }

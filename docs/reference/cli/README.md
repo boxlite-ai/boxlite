@@ -1458,7 +1458,7 @@ Used by `run` and `create` (defined in `src/cli/src/cli.rs`).
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--cpus N` | f64 | CPU allocation, 0.125–16 with the bundled kernel, step 0.001; fractions require a Linux execution host and round guest vCPUs up, while integers add no bandwidth quota; creation validates numeric values |
+| `--cpus N` | f64 | CPU allocation, 0.125–16 with the bundled kernel, step 0.001. Fractions require a Linux execution host with the jailer enabled and round guest vCPUs up. The Linux jailer attempts a host CPU quota for all allocations. |
 | `--memory MiB` | u32 | Memory limit in mebibytes |
 | `--disk-size GB` | u64 | Sparse root filesystem disk size in gigabytes |
 

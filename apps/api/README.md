@@ -371,6 +371,151 @@ rollout is incomplete (old pods do not delete snapshot keys on STOP/DELETE).
 Run `make test:apps:api TEST_FILES='box-lookup-cache|checkpoint\.service|box\.service'`
 to exercise the write-through, the read guard and the admission lookup.
 
+### Create-path fencing, capability reads, migrations and credential locks
+
+The CREATE_BOX job fence (`JobService.insertJobAtSnapshot`) pins the insert to
+the committed Box version it was dispatched from. A speculative first dispatch
+snapshots the Box while its admission is still pending, so that fence accepts
+one legitimate race: the `pending -> admitted` transition. `transitionCreationAdmission`
+locks the eligible Box row before computing a timestamp at least 1 ms past its
+latest `updatedAt`, even if startup committed while admission waited. It writes
+that value to `updatedAt` and `creationAdmissionUpdatedAt`. They match only while the
+admission write is the row's last write, and every later write re-bumps
+`updatedAt` alone and fences the insert again. An admitted or rejected
+snapshot, and the DESTROY_BOX fence, keep the exact-version predicate.
+
+`RunnerCapabilityCacheService` shares concurrent report reads for the same
+runner within one API replica. `RUNNER_CAPABILITY_CACHE_TTL_MS` accepts a
+nonnegative safe integer in milliseconds; `0` disables the cache and invalid
+values use the 3s default. `RunnerService.invalidateRunnerCache` retires that
+runner's entry and pending read locally. Other replicas can keep a report
+for the configured TTL, which can exceed 60 seconds. For example, with a
+five-minute TTL, `runnerInfo` rejects a heartbeat older than 60 seconds
+without evicting the report. The v2 adapter reads the latest committed runner
+report from PostgreSQL for each Filestore or read-only mount check. Nested
+virtualization probes still share the cache. A cached report can
+miss a heartbeat handled by another replica and wrongly put a Box in `ERROR`.
+
+Startup migrations run inside the `dataSourceFactory` registered on `TypeOrmModule.forRootAsync`
+(`advisory-locked-migrations.ts`) under a session-level
+`pg_advisory_lock('BOXL','MIGR')`, so concurrent Cloud Run instances serialize
+instead of racing `CREATE INDEX CONCURRENTLY` against each other. The lock
+wait budget (`MIGRATION_LOCK_TIMEOUT_MS`, default 120s) covers the dedicated
+PostgreSQL connection handshake, probes and retry delays. The handshake is
+also limited by `DB_POOL_CONNECTION_TIMEOUT_MS` (default 5s). Neither timeout
+limits migration execution. TCP keepalive probes start after 60 seconds of
+inactivity on the lock connection. Losing that session releases the lock.
+If the client reports a disconnect during migration, startup fails when the
+executor returns. This cannot cancel migrations running on a separate connection.
+On failure
+the API disconnects immediately. After successful migrations, it allows the
+same time as the handshake for a graceful close, then forces a disconnect
+and fails startup if the server stays silent.
+
+The hot-path index migration keeps the previous indexes until every
+replacement is `indisvalid`, so an aborted build fails loudly and the failed (unrecorded)
+migration safely rebuilds on the next boot; one-off repairs of a broken
+deployment are a manual ops runbook
+([repairing the API hot-path indexes](./docs/repair-hot-path-indexes.md)), not a
+migration. A summary log line under
+the `StartupMigrations` context reports the boot's pool-setup, lock-wait and
+executor durations plus the executed migration names. Two boundaries: the lock
+is cooperative within one image version — a rollback or an old-image scale-up
+runs the previous boot path without it (recorded migrations make that a
+millisecond no-op), and the ops CLI (`migrations/data-source.ts
+migration:run`) bypasses it entirely, so manual repairs during a running
+deployment should respect that. A migration slower than
+`MIGRATION_LOCK_TIMEOUT_MS` makes the other replicas fail their boot and retry
+until it finishes; raise the knob for deliberately long index builds.
+
+A speculative create whose image is proxy-routed still owes the registry
+credential its shared lock while the Box is invisible. That insert runs as one
+autocommit statement (`BoxRepository.insertBoxWithCredentialLock`): the
+statement takes `FOR SHARE NOWAIT` on every credential for the organization
+and registry host before writing the Box and its activity marker in one round
+trip. For example, when both `acme/` and `acme/team/` match, neither can be
+deleted during the insert. After commit, only the longest matching prefix
+is required by that Box.
+
+### Create-path Redis command budget
+
+The create request historically issued ~52 Redis commands (per-key invalidation
+DELs across three state transitions, a guaranteed TypeORM cache miss re-read
+for the just-inserted Box, and per-command socket writes). Four coordinated
+changes bring that to ~21 without changing any invalidation target or read
+semantics:
+
+- `BoxLookupCacheInvalidationService.remove` issues one multi-key DEL naming
+  every variant key (same key set as before, one server-side command instead
+  of N). Redis Cluster rejects multi-key DELs spanning slots with CROSSSLOT;
+  the first such rejection latches the instance back onto the per-key pipeline
+  for the process lifetime. Other failures also fall back to per-key DELs while
+  time remains. If the multi-key DEL uses the entire 1s budget, the API
+  logs the failure without sending another batch.
+- The state waiter skips its post-subscribe cached re-read when the caller
+  passes an `initialBox` stamped `freshFromInsert` (the create flow's just
+  INSERTed row) and the event subscription was already established when the
+  wait began: no cache entry can exist yet, and a warm subscription receives
+  every event published after the snapshot. When the subscription still has
+  to be set up — the first wait after boot, or after a failed subscription —
+  the re-read runs, because pub/sub loses events published before its
+  SUBSCRIBE acknowledgement lands. The checkpoint-restore flow never stamps
+  the snapshot at all: it notifies the runner before the wait begins, so a
+  fast import failure can publish ERROR before the waiter registers its
+  callback. The 2-second fresh-read timer stays armed as the backstop, so
+  correctness never depends on the skip.
+- `RunnerService.findAvailableRunners` writes the candidate rows through to
+  the per-id lookup and apiVersion caches (same anti-stale generation guard
+  `findOne` uses), so BoxStartAction's re-read is served locally instead of a
+  shared-cache GET. The lookup TTL is 5s and the candidate-list TTL is 2s —
+  freshness is event-driven (eligibility and runner-reported writes
+  invalidate immediately), the TTLs are only the lost-invalidation backstop.
+- The business Redis client (not the throttler instance) enables ioredis
+  `enableAutoPipelining`, merging same-tick commands into one socket flush;
+  subscribe/multi/auth-class commands keep their direct path and manual
+  pipelines are unaffected. `PUBLISH` is additionally pinned out of batching
+  (`BUSINESS_REDIS_AUTOPYPELINING_IGNORED_COMMANDS`): a pipelined batch that
+  loses the connection after a partial reply aborts its remaining commands
+  instead of re-sending them, and the readiness waiters settle on that
+  publish. A standalone `PUBLISH` can be replayed if the connection returns
+  before the retry budget runs out. Publishes are low-frequency, so the
+  batching win on the create path (DELs and EVALs) is untouched.
+
+`RedisLockProvider.getCode` sends the lock `GET` separately on the same
+connection. After a partial reply and disconnect, ioredis can replay the
+read within the reconnect budget without replaying the runner operation.
+State changes still require the same lock owner. In particular, `CREATING`
+lets reconciliation check progress rather than dispatch another create.
+The read uses the same Redis key prefix as the lock write. Other `GET`
+commands retain automatic batching. If the periodic sync cannot check a
+Box's lock, it skips that Box for this pass and continues with the others.
+
+### Redis connection management
+
+`TypedConfigService.getRedisConfig` sets `keepAlive: 10000` to enable TCP
+probes after 10 seconds of idle time. Detection of a dead peer depends on
+the platform. `maxRetriesPerRequest: 8` limits reconnect attempts, not
+elapsed time. If Redis stops processing commands but the kernel still
+answers TCP probes, neither setting bounds the wait. Callers need an
+application-level deadline for that case. The throttler client keeps an explicit
+`maxRetriesPerRequest: 20` — rate-limited endpoints have no catch around the
+storage INCR, so they stay slow-but-successful across a failover window
+instead of failing to 500s. `RedisConnectionManager` attaches
+structured error handlers (one warn per failure streak, reset on reconnect)
+to the two long-lived clients; the pub/sub subscribers created through
+`duplicate()` carry their own handlers at the creation sites. An
+application-level PING is available behind `REDIS_PING_INTERVAL_MS`
+(unset or `0` disables it; `1` through `2147483647` sends one PING per
+client per interval in milliseconds). The socket.io gateway/emitter duplicates
+override `maxRetriesPerRequest: null` and `enableAutoPipelining: false`
+(`SOCKET_IO_REDIS_CLIENT_OPTIONS`): their publishes are fire-and-forget, and
+a rejected publish would be an unhandled rejection (fatal on Node >= 15) —
+broadcasts queue across failovers and drain on reconnect instead.
+Auto-pipelining stays a business-client-only change: a pipelined batch that
+loses the connection after a partial reply rejects its remaining commands
+with `AbortError` immediately, a path no retry limit covers, and publishes
+are low-volume enough that one socket write each costs nothing.
+
 ## HTTP forwarding to runners
 
 The REST controller owns one HTTP proxy for execution, file, metrics and SSH
@@ -2330,7 +2475,8 @@ PostgreSQL pool. The default worker consumer owns a separate one-connection pool
 instance, so it does not consume `DB_POOL_MAX` slots and adds one database connection.
 `DB_POOL_CONNECTION_TIMEOUT_MS` defaults to 5000 and accepts integers from 1 through
 2147483647; zero cannot disable the acquisition deadline. This setting applies to the shared
-pool and the audit worker. Shared-pool size remains controlled by `DB_POOL_MAX`.
+pool, the audit worker and the dedicated migration lock connection. Shared-pool
+size remains controlled by `DB_POOL_MAX`.
 The driver removes expired queued acquisitions even while every connection is occupied.
 The acquisition timer starts when each connection is requested, independently of the
 shared HTTP audit deadline: driver cleanup can finish after the caller has timed out.

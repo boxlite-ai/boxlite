@@ -19,6 +19,7 @@ import { TypeOrmModule } from '@nestjs/typeorm'
 import { Box } from './entities/box.entity'
 import { UserModule } from '../user/user.module'
 import { RunnerService } from './services/runner.service'
+import { RunnerCapabilityCacheService } from './services/runner-capability-cache.service'
 import { Runner } from './entities/runner.entity'
 import { RunnerController } from './controllers/runner.controller'
 import { BoxManager } from './managers/box.manager'
@@ -142,6 +143,7 @@ import { BoxCreationCompensationService } from './services/box-creation-compensa
     BoxManager,
     BoxWarmPoolService,
     RunnerService,
+    RunnerCapabilityCacheService,
     BoxLookupCacheInvalidationService,
     BoxCreationQuotaService,
     BoxCreationCompensationService,

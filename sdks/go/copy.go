@@ -9,6 +9,7 @@ import (
 	"context"
 	"io"
 	"runtime/cgo"
+	"sync"
 	"unsafe"
 )
 
@@ -222,7 +223,12 @@ func WithCopyOverwrite(overwrite bool) CopyInOption {
 // An archive led by one directory becomes a guestDst that does not exist.
 // Every later entry must then lie under that directory, or the copy fails
 // with ErrInvalidArgument and keeps the entries written before it.
+// A reader implementing ReportCopyInFailure(error) can unblock a pending Read
+// when the guest fails before the reader reaches EOF.
 func (b *Box) CopyInStream(ctx context.Context, guestDst string, r io.Reader, options ...CopyInOption) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	overwrite := true
 	for _, option := range options {
 		option(&overwrite)
@@ -253,6 +259,61 @@ func (b *Box) CopyInStream(ctx context.Context, guestDst string, r io.Reader, op
 	if stream == nil {
 		deleteHandleForDispatch(h)
 		return freeError(&cerr)
+	}
+	stopCancel := make(chan struct{})
+	cancelDone := make(chan struct{})
+	go func() {
+		defer close(cancelDone)
+		select {
+		case <-ctx.Done():
+			C.boxlite_copy_in_cancel(stream)
+		case <-b.runtime.closing:
+			C.boxlite_copy_in_cancel(stream)
+		case <-stopCancel:
+		}
+	}()
+	defer func() {
+		close(stopCancel)
+		<-cancelDone
+		if ctx.Err() != nil {
+			C.boxlite_copy_in_cancel(stream)
+		} else {
+			select {
+			case <-b.runtime.closing:
+				C.boxlite_copy_in_cancel(stream)
+			default:
+			}
+		}
+		C.boxlite_copy_in_free(stream)
+	}()
+	result := ch
+	var observed chan error
+	stopObserver := func() {}
+	if observer, ok := r.(interface{ ReportCopyInFailure(error) }); ok {
+		observed = make(chan error, 1)
+		stopCh := make(chan struct{})
+		doneCh := make(chan struct{})
+		var once sync.Once
+		stopObserver = func() {
+			once.Do(func() {
+				close(stopCh)
+				<-doneCh
+			})
+		}
+		defer stopObserver()
+		go func() {
+			defer close(doneCh)
+			select {
+			case err := <-ch:
+				if err != nil {
+					observer.ReportCopyInFailure(err)
+				}
+				observed <- err
+			case <-b.runtime.closing:
+				observer.ReportCopyInFailure(ErrRuntimeClosed)
+			case <-stopCh:
+			}
+		}()
 	}
 
 	var writeErr error
@@ -291,6 +352,11 @@ func (b *Box) CopyInStream(ctx context.Context, guestDst string, r io.Reader, op
 		}
 	}
 
+	stopObserver()
+	if len(observed) > 0 {
+		result = observed
+	}
+
 	var cerrClose C.CBoxliteError
 	if writeErr != nil {
 		// The source failed mid-transfer: abort rather than close so the
@@ -304,7 +370,16 @@ func (b *Box) CopyInStream(ctx context.Context, guestDst string, r io.Reader, op
 	} else if code := C.boxlite_copy_in_close(stream, &cerrClose); code != C.Ok {
 		writeErr = freeError(&cerrClose)
 	}
-	C.boxlite_copy_in_free(stream)
+	if err := ctx.Err(); err != nil {
+		abandonAsyncErr(result, h, b.runtime.closing)
+		return err
+	}
+	select {
+	case <-b.runtime.closing:
+		abandonAsyncErr(result, h, b.runtime.closing)
+		return ErrRuntimeClosed
+	default:
+	}
 
 	if writeErr != nil && !consumerClosed {
 		deleteHandleForDispatch(h)
@@ -314,16 +389,16 @@ func (b *Box) CopyInStream(ctx context.Context, guestDst string, r io.Reader, op
 	// A closed consumer can mean the guest already rejected an entry. Its
 	// completion carries the typed conflict; the channel write only says closed.
 	select {
-	case err := <-ch:
+	case err := <-result:
 		if err != nil {
 			return err
 		}
 		return writeErr
 	case <-ctx.Done():
-		abandonAsyncErr(ch, h, b.runtime.closing)
+		abandonAsyncErr(result, h, b.runtime.closing)
 		return ctx.Err()
 	case <-b.runtime.closing:
-		abandonAsyncErr(ch, h, b.runtime.closing)
+		abandonAsyncErr(result, h, b.runtime.closing)
 		return ErrRuntimeClosed
 	}
 }

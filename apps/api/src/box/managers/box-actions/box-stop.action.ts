@@ -7,12 +7,12 @@
 import { Injectable } from '@nestjs/common'
 import { Box } from '../../entities/box.entity'
 import { BoxState } from '../../enums/box-state.enum'
-import { DONT_SYNC_AGAIN, BoxAction, SyncState, SYNC_AGAIN } from './box.action'
+import { DONT_SYNC_AGAIN, BoxAction, BoxActionContext, SyncState, SYNC_AGAIN } from './box.action'
 import { RunnerState } from '../../enums/runner-state.enum'
 import { RunnerService } from '../../services/runner.service'
 import { RunnerAdapterFactory } from '../../runner-adapter/runnerAdapter'
 import { BoxRepository } from '../../repositories/box.repository'
-import { LockCode, RedisLockProvider } from '../../common/redis-lock.provider'
+import { RedisLockProvider } from '../../common/redis-lock.provider'
 import { WithSpan } from '../../../common/decorators/otel.decorator'
 
 @Injectable()
@@ -27,7 +27,7 @@ export class BoxStopAction extends BoxAction {
   }
 
   @WithSpan()
-  async run(box: Box, lockCode: LockCode, force?: boolean): Promise<SyncState> {
+  async run(box: Box, context: BoxActionContext, force?: boolean): Promise<SyncState> {
     const runner = await this.runnerService.findOneOrFail(box.runnerId)
     if (runner.state !== RunnerState.READY) {
       return DONT_SYNC_AGAIN
@@ -38,7 +38,7 @@ export class BoxStopAction extends BoxAction {
     if (box.state === BoxState.STARTED) {
       // stop box
       await runnerAdapter.stopBox(box.id, force)
-      await this.updateBoxState(box, BoxState.STOPPING, lockCode)
+      await this.updateBoxState(box, BoxState.STOPPING, context)
 
       //  sync states again immediately for box
       return SYNC_AGAIN
@@ -51,10 +51,10 @@ export class BoxStopAction extends BoxAction {
     const boxInfo = await runnerAdapter.boxInfo(box.id)
 
     if (boxInfo.state === BoxState.STOPPED) {
-      await this.updateBoxState(box, BoxState.STOPPED, lockCode)
+      await this.updateBoxState(box, BoxState.STOPPED, context)
       return DONT_SYNC_AGAIN
     } else if (boxInfo.state === BoxState.ERROR) {
-      await this.updateBoxState(box, BoxState.ERROR, lockCode, undefined, 'Box is in error state on runner')
+      await this.updateBoxState(box, BoxState.ERROR, context, undefined, 'Box is in error state on runner')
       return DONT_SYNC_AGAIN
     }
 

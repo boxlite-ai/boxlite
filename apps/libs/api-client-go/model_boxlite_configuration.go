@@ -31,6 +31,8 @@ type BoxliteConfiguration struct {
 	Oidc OidcConfig `json:"oidc"`
 	// Whether linked accounts are enabled
 	LinkedAccountsEnabled bool `json:"linkedAccountsEnabled"`
+	// Whether webhooks are enabled on this deployment
+	WebhooksEnabled *bool `json:"webhooksEnabled,omitempty"`
 	// System announcements
 	Announcements map[string]Announcement `json:"announcements"`
 	// Pylon application ID
@@ -245,6 +247,38 @@ func (o *BoxliteConfiguration) GetLinkedAccountsEnabledOk() (*bool, bool) {
 // SetLinkedAccountsEnabled sets field value
 func (o *BoxliteConfiguration) SetLinkedAccountsEnabled(v bool) {
 	o.LinkedAccountsEnabled = v
+}
+
+// GetWebhooksEnabled returns the WebhooksEnabled field value if set, zero value otherwise.
+func (o *BoxliteConfiguration) GetWebhooksEnabled() bool {
+	if o == nil || IsNil(o.WebhooksEnabled) {
+		var ret bool
+		return ret
+	}
+	return *o.WebhooksEnabled
+}
+
+// GetWebhooksEnabledOk returns a tuple with the WebhooksEnabled field value if set, nil otherwise
+// and a boolean to check if the value has been set.
+func (o *BoxliteConfiguration) GetWebhooksEnabledOk() (*bool, bool) {
+	if o == nil || IsNil(o.WebhooksEnabled) {
+		return nil, false
+	}
+	return o.WebhooksEnabled, true
+}
+
+// HasWebhooksEnabled returns a boolean if a field has been set.
+func (o *BoxliteConfiguration) HasWebhooksEnabled() bool {
+	if o != nil && !IsNil(o.WebhooksEnabled) {
+		return true
+	}
+
+	return false
+}
+
+// SetWebhooksEnabled gets a reference to the given bool and assigns it to the WebhooksEnabled field.
+func (o *BoxliteConfiguration) SetWebhooksEnabled(v bool) {
+	o.WebhooksEnabled = &v
 }
 
 // GetAnnouncements returns the Announcements field value
@@ -517,6 +551,9 @@ func (o BoxliteConfiguration) ToMap() (map[string]interface{}, error) {
 	}
 	toSerialize["oidc"] = o.Oidc
 	toSerialize["linkedAccountsEnabled"] = o.LinkedAccountsEnabled
+	if !IsNil(o.WebhooksEnabled) {
+		toSerialize["webhooksEnabled"] = o.WebhooksEnabled
+	}
 	toSerialize["announcements"] = o.Announcements
 	if !IsNil(o.PylonAppId) {
 		toSerialize["pylonAppId"] = o.PylonAppId
@@ -590,6 +627,7 @@ func (o *BoxliteConfiguration) UnmarshalJSON(data []byte) (err error) {
 		delete(additionalProperties, "posthog")
 		delete(additionalProperties, "oidc")
 		delete(additionalProperties, "linkedAccountsEnabled")
+		delete(additionalProperties, "webhooksEnabled")
 		delete(additionalProperties, "announcements")
 		delete(additionalProperties, "pylonAppId")
 		delete(additionalProperties, "proxyTemplateUrl")

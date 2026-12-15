@@ -5,8 +5,9 @@
  */
 
 import { Controller, Post, Get, Body, Param, UseGuards, HttpStatus, NotFoundException } from '@nestjs/common'
-import { ApiTags, ApiOperation, ApiResponse, ApiBearerAuth, ApiHeader } from '@nestjs/swagger'
+import { ApiTags, ApiOperation, ApiParam, ApiResponse, ApiBearerAuth, ApiHeader } from '@nestjs/swagger'
 import { WebhookService } from '../services/webhook.service'
+import { WebhookManagementGuard } from '../guards/webhook-management.guard'
 import { SendWebhookDto } from '../dto/send-webhook.dto'
 import { CombinedAuthGuard } from '../../auth/combined-auth.guard'
 import { CustomHeaders } from '../../common/constants/header.constants'
@@ -17,10 +18,21 @@ import { SystemRole } from '../../user/enums/system-role.enum'
 import { Audit, TypedRequest } from '../../audit/decorators/audit.decorator'
 import { AuditAction } from '../../audit/enums/audit-action.enum'
 import { AuditTarget } from '../../audit/enums/audit-target.enum'
-import { OrganizationService } from '../../organization/services/organization.service'
+import { AuthContext } from '../../common/decorators/auth-context.decorator'
+import { OrganizationAuthContext } from '../../common/interfaces/auth-context.interface'
 import { WebhookAppPortalAccessDto } from '../dto/webhook-app-portal-access.dto'
 import { WebhookInitializationStatusDto } from '../dto/webhook-initialization-status.dto'
 import { AuthenticatedRateLimitGuard } from '../../common/guards/authenticated-rate-limit.guard'
+
+const webhookAccessDenied = {
+  status: HttpStatus.FORBIDDEN,
+  description: 'Requires an organization owner session, a key with write:webhooks, or a system administrator key',
+}
+
+const webhooksDisabled = {
+  status: HttpStatus.SERVICE_UNAVAILABLE,
+  description: 'Webhooks are disabled on this deployment (webhooks_disabled)',
+}
 
 @ApiTags('webhooks')
 @Controller('webhooks')
@@ -28,23 +40,25 @@ import { AuthenticatedRateLimitGuard } from '../../common/guards/authenticated-r
 @UseGuards(CombinedAuthGuard, SystemActionGuard, OrganizationAccessGuard, AuthenticatedRateLimitGuard)
 @ApiBearerAuth()
 export class WebhookController {
-  constructor(
-    private readonly organizationService: OrganizationService,
-    private readonly webhookService: WebhookService,
-  ) {}
+  constructor(private readonly webhookService: WebhookService) {}
 
   @Post('organizations/:organizationId/app-portal-access')
+  @UseGuards(WebhookManagementGuard)
+  @ApiResponse(webhookAccessDenied)
+  @ApiParam({ name: 'organizationId', type: String })
   @ApiOperation({ summary: 'Get Svix Consumer App Portal access for an organization' })
   @ApiResponse({
     status: HttpStatus.OK,
     description: 'App Portal access generated successfully',
     type: WebhookAppPortalAccessDto,
   })
-  async getAppPortalAccess(@Param('organizationId') organizationId: string): Promise<WebhookAppPortalAccessDto> {
-    return this.webhookService.getAppPortalAccess(organizationId)
+  @ApiResponse(webhooksDisabled)
+  async getAppPortalAccess(@AuthContext() auth: OrganizationAuthContext): Promise<WebhookAppPortalAccessDto> {
+    return this.webhookService.getAppPortalAccess(auth.organization)
   }
 
   @Post('organizations/:organizationId/send')
+  @ApiParam({ name: 'organizationId', type: String })
   @ApiOperation({ summary: 'Send a webhook message to an organization' })
   @ApiResponse({
     status: HttpStatus.OK,
@@ -64,11 +78,11 @@ export class WebhookController {
     },
   })
   async sendWebhook(
-    @Param('organizationId') organizationId: string,
+    @AuthContext() auth: OrganizationAuthContext,
     @Body() sendWebhookDto: SendWebhookDto,
   ): Promise<void> {
     await this.webhookService.sendWebhook(
-      organizationId,
+      auth.organization.id,
       sendWebhookDto.eventType,
       sendWebhookDto.payload,
       sendWebhookDto.eventId,
@@ -76,18 +90,22 @@ export class WebhookController {
   }
 
   @Get('organizations/:organizationId/messages/:messageId/attempts')
+  // Declare both parameters together so generated clients take organizationId first.
+  @ApiParam({ name: 'messageId', type: String })
+  @ApiParam({ name: 'organizationId', type: String })
   @ApiOperation({ summary: 'Get delivery attempts for a webhook message' })
   @ApiResponse({
     status: HttpStatus.OK,
     description: 'List of delivery attempts',
     type: [Object],
   })
+  @ApiResponse(webhooksDisabled)
   @RequiredSystemRole(SystemRole.ADMIN)
   async getMessageAttempts(
-    @Param('organizationId') organizationId: string,
-    @Param('messageId') messageId: string,
+    @AuthContext() auth: OrganizationAuthContext,
+    @Param() { messageId }: { messageId: string },
   ): Promise<any[]> {
-    return this.webhookService.getMessageAttempts(organizationId, messageId)
+    return this.webhookService.getMessageAttempts(auth.organization.id, messageId)
   }
 
   @Get('status')
@@ -110,7 +128,10 @@ export class WebhookController {
   }
 
   @Get('organizations/:organizationId/initialization-status')
-  @ApiOperation({ summary: 'Get webhook initialization status for an organization' })
+  @UseGuards(WebhookManagementGuard)
+  @ApiResponse(webhookAccessDenied)
+  @ApiParam({ name: 'organizationId', type: String })
+  @ApiOperation({ summary: 'Resolve the Svix application for older clients', deprecated: true })
   @ApiResponse({
     status: HttpStatus.OK,
     description: 'Webhook initialization status',
@@ -120,18 +141,15 @@ export class WebhookController {
     status: HttpStatus.NOT_FOUND,
     description: 'Webhook initialization status not found',
   })
-  async getInitializationStatus(
-    @Param('organizationId') organizationId: string,
-  ): Promise<WebhookInitializationStatusDto> {
-    const status = await this.webhookService.getInitializationStatus(organizationId)
-    if (!status) {
-      throw new NotFoundException('Webhook initialization status not found')
-    }
-    return WebhookInitializationStatusDto.fromWebhookInitialization(status)
+  async getInitializationStatus(@AuthContext() auth: OrganizationAuthContext): Promise<WebhookInitializationStatusDto> {
+    if (!this.webhookService.isEnabled()) throw new NotFoundException('Webhook initialization status not found')
+    const application = await this.webhookService.getOrCreateApplication(auth.organization)
+    return WebhookInitializationStatusDto.fromApplication(auth.organization.id, application)
   }
 
   @Post('organizations/:organizationId/initialize')
-  @ApiOperation({ summary: 'Initialize webhooks for an organization' })
+  @ApiParam({ name: 'organizationId', type: String })
+  @ApiOperation({ summary: 'Ensure a Svix application exists for older clients', deprecated: true })
   @ApiResponse({
     status: HttpStatus.CREATED,
     description: 'Webhooks initialized successfully',
@@ -144,18 +162,14 @@ export class WebhookController {
     status: HttpStatus.NOT_FOUND,
     description: 'Organization not found',
   })
+  @ApiResponse(webhooksDisabled)
   @RequiredSystemRole(SystemRole.ADMIN)
   @Audit({
     action: AuditAction.INITIALIZE_WEBHOOKS,
     targetType: AuditTarget.ORGANIZATION,
     targetIdFromRequest: (req) => req.params.organizationId,
   })
-  async initializeWebhooks(@Param('organizationId') organizationId: string): Promise<void> {
-    const organization = await this.organizationService.findOne(organizationId)
-    if (!organization) {
-      throw new NotFoundException('Organization not found')
-    }
-
-    await this.webhookService.createSvixApplication(organization)
+  async initializeWebhooks(@AuthContext() auth: OrganizationAuthContext): Promise<void> {
+    await this.webhookService.getOrCreateApplication(auth.organization)
   }
 }

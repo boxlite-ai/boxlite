@@ -69,16 +69,19 @@ describe('BoxRepository creation admission', () => {
     expect(lockSql).toContain('set_config')
     expect(lockParameters).toEqual(['5000ms'])
     const [sql, parameters] = query.mock.calls[1]
-    expect(sql).toContain('WHERE id = $1 AND "creationAdmission" = $2')
+    expect(sql).toContain('WHERE box.id = $1 AND "creationAdmission" = $2')
     // The ADMITTED commit refuses Boxes a concurrent delete or failure already
     // moved past recovery.
     expect(sql).toContain(`AND state NOT IN ('error', 'destroying', 'destroyed', 'archiving', 'archived')`)
     expect(sql).toContain(`AND "desiredState" <> 'destroyed'`)
     expect(sql).not.toContain('"state" =')
-    // The write carries the same DB-monotonic stamp as every other Box write,
-    // so the write-through below is strictly newer than the snapshot it
-    // replaces.
-    expect(sql).toContain('"updatedAt" = GREATEST(clock_timestamp(), "updatedAt" + interval')
+    expect(sql).toContain('FOR NO KEY UPDATE')
+    expect(sql).toContain('"creationAdmissionUpdatedAt" = stamp.stamp')
+    expect(sql).toContain('"updatedAt" = stamp.stamp')
+    expect(sql).toContain('AND box."updatedAt" < stamp.stamp')
+    expect(sql).toContain(
+      `SELECT GREATEST(clock_timestamp(), "updatedAt" + interval '1 millisecond') AS stamp FROM eligible`,
+    )
     expect(parameters).toEqual(['box-1', 'pending', 'admitted', null])
     // The cache invalidation runs after the commit, awaited, and carries the
     // full exec projection of the committed row so the write-through replaces

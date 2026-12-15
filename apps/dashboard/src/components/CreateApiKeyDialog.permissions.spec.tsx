@@ -53,19 +53,31 @@ afterEach(() => {
   document.body.innerHTML = ''
 })
 describe('API key permission contract', () => {
-  it('selects all available permissions in the dropdown and submits the full supported set', async () => {
+  it('excludes webhook management when returning to the standard preset after manual opt-in', async () => {
     await render(Object.values(P))
     await open()
-    expect(document.querySelector('[aria-label="Access preset"]')!.textContent).toBe('All available permissions')
-    await openAccessMenu()
-    const allPermissions = accessOption('All available permissions')
-    expect(allPermissions?.dataset.state).toBe('checked')
-    await act(async () => allPermissions!.click())
-
+    expect(document.querySelector('[aria-label="Access preset"]')?.textContent).toBe('All standard permissions')
+    await act(async () => button('Adjust permissions').click())
+    const webhook = document.querySelector<HTMLButtonElement>('[id$="-write:webhooks"]')
+    await act(async () => webhook?.click())
+    expect(webhook?.getAttribute('aria-checked')).toBe('true')
+    await chooseAccess('All standard permissions')
     await submit()
     expect(mocks.create.mock.calls[0][0].permissions).toEqual(
-      Object.values(P).filter((permission) => permission !== P.UNKNOWN_DEFAULT_OPEN_API),
+      SUPPORTED_API_KEY_PERMISSIONS.filter((p) => p !== 'write:webhooks'),
     )
+  })
+  it('clears an explicit webhook selection when the owner loses grant access', async () => {
+    await render([P.WRITE_BOXES, P.WRITE_WEBHOOKS])
+    await open()
+    await act(async () => button('Adjust permissions').click())
+    const webhook = document.querySelector<HTMLButtonElement>('[id$="-write:webhooks"]')!
+    await act(async () => webhook.click())
+    expect(webhook.getAttribute('aria-checked')).toBe('true')
+    await render([P.WRITE_BOXES])
+    expect(document.querySelector('[aria-label="Webhooks"]')).toBeNull()
+    await submit()
+    expect(mocks.create.mock.calls[0][0].permissions).toEqual([P.WRITE_BOXES])
   })
   it('labels each previously hidden grant and lets the owner remove it before creation', async () => {
     await render(Object.values(P))
@@ -91,7 +103,7 @@ describe('API key permission contract', () => {
     await submit()
     const removedPermissions = new Set<P>(newlyVisibleGrants.map(([, permission]) => permission))
     expect(mocks.create.mock.calls[0][0].permissions).toEqual(
-      SUPPORTED_API_KEY_PERMISSIONS.filter((permission) => !removedPermissions.has(permission)),
+      SUPPORTED_API_KEY_PERMISSIONS.filter((p) => !removedPermissions.has(p) && p !== 'write:webhooks'),
     )
   })
   it('sets a finite thirty-day expiry', async () => {
@@ -217,7 +229,7 @@ async function chooseAccess(label: string) {
   await act(async () => option!.click())
 }
 describe('API key selection completeness', () => {
-  const supported = SUPPORTED_API_KEY_PERMISSIONS
+  const supported = SUPPORTED_API_KEY_PERMISSIONS.filter((p) => p !== 'write:webhooks')
   const summary = () => document.querySelector('[aria-live="polite"]')!.textContent
   async function toggle(label: string) {
     const field = [...document.querySelectorAll('label')].find((item) => item.textContent?.startsWith(label))!

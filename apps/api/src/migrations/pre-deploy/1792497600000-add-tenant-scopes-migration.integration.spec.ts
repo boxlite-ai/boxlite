@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { DataSource, QueryRunner } from 'typeorm'
 import { Migration1741087887225 } from '../1741087887225-migration'
+import { RetireRegionRunnerScopes1796601600000 } from '../post-deploy/1796601600000-retire-region-runner-scopes-migration'
 import { AddImageCatalog1787100000000 } from './1787100000000-add-image-catalog-migration'
 import { AddImageCatalogApi1787400000000 } from './1787400000000-add-image-catalog-api-migration'
 import { AddRegistryReadScope1790500000000 } from './1790500000000-add-registry-read-scope-migration'
@@ -10,6 +11,7 @@ import { AddCloudAppScopes1793780000000 } from './1793780000000-add-cloud-app-sc
 import { AddSecretScope1795996800000 } from './1795996800000-add-secret-scope-migration'
 import { AddSecretReadScope1796169600001 } from './1796169600001-add-secret-read-scope-migration'
 import { AddTenantScopes1792497600000 } from './1792497600000-add-tenant-scopes-migration'
+import { AddWebhookScope1797200000000 } from './1797200000000-add-webhook-scope-migration'
 
 const describeIfDatabase = process.env.DB_HOST ? describe : describe.skip
 const tables = ['api_key', 'organization_role'] as const
@@ -163,6 +165,43 @@ describeIfDatabase('AddTenantScopes1792497600000 (integration, real Postgres)', 
         { name: 'tenant', permissions: ['write:tenant'] },
         { name: 'unscoped', permissions: [] },
       ])
+    }
+  })
+
+  it.each(['before', 'after'])('rolls back webhooks %s Region/Runner scope retirement', async (when) => {
+    await migrate('up')
+    await new RenameMemberScopes1792728000000().up(queryRunner)
+    await new AddCloudAppScopes1793780000000().up(queryRunner)
+    await new AddSecretScope1795996800000().up(queryRunner)
+    await new AddSecretReadScope1796169600001().up(queryRunner)
+    const retirement = new RetireRegionRunnerScopes1796601600000()
+    const original = await scopes('api_key')
+    if (when === 'after') await retirement.up(queryRunner)
+
+    const before = await scopes('api_key')
+    const previous = await grants('api_key')
+    const webhooks = new AddWebhookScope1797200000000()
+    await webhooks.up(queryRunner)
+    await webhooks.up(queryRunner)
+    expect(await scopes('api_key')).toEqual([...before, 'write:webhooks'])
+    expect(await scopes('organization_role')).toEqual(before)
+    expect(await grants('api_key')).toEqual(previous)
+    await queryRunner.query(`UPDATE api_key SET permissions = $1 WHERE name = 'unscoped'`, [
+      ['write:webhooks', 'read:secrets'],
+    ])
+    expect(await grants('api_key')).toContainEqual({
+      name: 'unscoped',
+      permissions: ['write:webhooks', 'read:secrets'],
+    })
+    await webhooks.down(queryRunner)
+    expect(await scopes('api_key')).toEqual(before)
+    expect(await scopes('organization_role')).toEqual(before)
+    expect(await grants('api_key')).toEqual([previous[0], { name: 'unscoped', permissions: ['read:secrets'] }])
+    expect(await grants('organization_role')).toEqual(previous)
+
+    if (when === 'after') {
+      await retirement.down(queryRunner)
+      for (const table of tables) expect(await scopes(table)).toEqual(original)
     }
   })
 

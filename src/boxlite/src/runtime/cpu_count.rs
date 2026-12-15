@@ -3,7 +3,7 @@
 use boxlite_shared::{BoxliteError, BoxliteResult};
 use serde::{Deserialize, Serialize, Serializer};
 
-/// Validated CPU allocation. Only fractional allocations enable bandwidth limits.
+/// Validated CPU allocation used for guest topology and bandwidth limits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CpuCount(u32);
 

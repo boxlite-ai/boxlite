@@ -7,10 +7,10 @@ Name | Type | Description | Notes
 ------------ | ------------- | ------------- | -------------
 **organizationId** | **string** | Organization ID | [default to undefined]
 **svixApplicationId** | **string** | The ID of the Svix application | [default to undefined]
-**lastError** | **string** | The error reason for the last initialization attempt | [default to undefined]
-**retryCount** | **number** | The number of times the initialization has been attempted | [default to undefined]
-**createdAt** | **string** | When the webhook initialization was created | [default to undefined]
-**updatedAt** | **string** | When the webhook initialization was last updated | [default to undefined]
+**lastError** | **string** | Compatibility field, always null | [default to undefined]
+**retryCount** | **number** | Compatibility field, always zero | [default to undefined]
+**createdAt** | **string** | When the Svix application was created | [default to undefined]
+**updatedAt** | **string** | When the Svix application was last updated | [default to undefined]
 
 ## Example
 

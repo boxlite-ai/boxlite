@@ -47,7 +47,7 @@ describe('Cloud create-only nesting', () => {
     const f = fixture(true, supported)
     f.box.state = BoxState.UNKNOWN
     f.box.image = 'alpine'
-    await f.action.run(f.box, f.lock)
+    await f.action.run(f.box, { lockCode: f.lock })
     expect(f.createBox).toHaveBeenCalledWith(f.box, 'alpine', {}, supported === true)
     expect(f.box.state).toBe(BoxState.CREATING)
     expect(f.box).not.toHaveProperty('nestedVirtualization')
@@ -55,7 +55,7 @@ describe('Cloud create-only nesting', () => {
 
   it.each([true, false])('keeps start independent of current organization policy %p', async (allowed) => {
     const f = fixture(allowed, true)
-    await f.action.run(f.box, f.lock)
+    await f.action.run(f.box, { lockCode: f.lock })
     expect(f.startBox).toHaveBeenCalledWith('box', f.box.authToken, {})
     expect(f.policy).not.toHaveBeenCalled()
     expect(f.runnerInfo).not.toHaveBeenCalled()
@@ -68,7 +68,7 @@ describe('Cloud create-only nesting', () => {
     f.box.image = 'alpine'
     if (mode === 'error') f.runnerInfo.mockRejectedValue(new Error('unavailable'))
     else f.runnerInfo.mockImplementation(() => new Promise(() => {}))
-    await f.action.run(f.box, f.lock)
+    await f.action.run(f.box, { lockCode: f.lock })
     expect(f.createBox).toHaveBeenCalledWith(f.box, 'alpine', {}, false)
   })
 })

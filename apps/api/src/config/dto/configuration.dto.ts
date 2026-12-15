@@ -187,6 +187,14 @@ export class ConfigurationDto {
   @IsBoolean()
   linkedAccountsEnabled: boolean
 
+  @ApiPropertyOptional({
+    description: 'Whether webhooks are enabled on this deployment',
+    example: true,
+  })
+  @IsBoolean()
+  @IsOptional()
+  webhooksEnabled?: boolean
+
   @ApiProperty({
     description: 'System announcements',
     type: 'object',
@@ -281,6 +289,7 @@ export class ConfigurationDto {
           : undefined,
     }
     this.linkedAccountsEnabled = configService.get('oidc.managementApi.enabled')
+    this.webhooksEnabled = Boolean(configService.get('webhook.authToken'))
     this.proxyTemplateUrl = configService.getOrThrow('proxy.templateUrl')
     this.dashboardUrl = configService.getOrThrow('dashboardUrl')
     this.maintananceMode = configService.getOrThrow('maintananceMode')

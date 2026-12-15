@@ -120,6 +120,7 @@ describe('audit targets at HTTP boundaries', () => {
             id: box.id,
             state: box.state,
             errorReason: box.errorReason,
+            freshFromInsert: true,
           })
         else expect(waitForStarted).not.toHaveBeenCalled()
       }
@@ -139,6 +140,7 @@ describe('audit targets at HTTP boundaries', () => {
       id: box.id,
       state: box.state,
       errorReason: box.errorReason,
+      freshFromInsert: true,
     })
     expect(audit.updateLog).toHaveBeenCalledWith(
       'audit',

@@ -268,12 +268,22 @@ impl<'a> ShimSpawner<'a> {
 
     #[cfg(target_os = "linux")]
     fn apply_cpu_quota(&self) -> BoxliteResult<()> {
-        let Some(limit) = self.options.cpu_count()?.filter(|cpu| cpu.is_fractional()) else {
-            return Ok(());
-        };
+        use crate::runtime::constants::vm_defaults::DEFAULT_CPUS;
+        use crate::runtime::cpu_count::CpuCount;
+
+        let limit = CpuCount::new(self.options.cpus.unwrap_or(f64::from(DEFAULT_CPUS)))?;
         let security = &self.options.advanced.security;
         if !security.jailer_enabled {
-            return Err(BoxliteError::Engine("CPU limit requires the jailer".into()));
+            if limit.is_fractional() {
+                return Err(BoxliteError::Engine("CPU limit requires the jailer".into()));
+            }
+            tracing::info!(
+                box_id = self.box_id,
+                cpus = limit.cores(),
+                reason = "jailer_disabled",
+                "CPU quota skipped"
+            );
+            return Ok(());
         }
         // Best-effort, like cgroup setup and membership: a host without a
         // delegated CPU controller must still be able to start the Box.

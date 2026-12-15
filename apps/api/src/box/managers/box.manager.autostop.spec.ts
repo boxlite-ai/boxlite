@@ -38,6 +38,7 @@ function makeCandidate(): Box {
  */
 function makeHarness(lastActivityAt: Date) {
   const candidate = makeCandidate()
+  const committed = Object.assign(new Box(candidate.region), candidate, { updatedAt: new Date() })
 
   // The candidate query chains .leftJoin/.where/…/.getMany(); only getMany's
   // result matters to the decision below it.
@@ -53,7 +54,7 @@ function makeHarness(lastActivityAt: Date) {
 
   const boxRepository = {
     createQueryBuilder: jest.fn(() => queryBuilder),
-    updateWhere: jest.fn().mockResolvedValue(candidate),
+    updateWhere: jest.fn().mockResolvedValue(committed),
   }
   const runnerService = {
     findAllReady: jest.fn().mockResolvedValue([{ id: RUNNER_ID }]),
@@ -77,16 +78,29 @@ function makeHarness(lastActivityAt: Date) {
     {} as never,
     { get: () => undefined } as never,
   )
-  jest.spyOn(manager, 'syncInstanceState').mockResolvedValue(undefined)
+  const sync = jest.spyOn(manager, 'syncInstanceState').mockResolvedValue(undefined)
 
-  return { manager, updateWhere: boxRepository.updateWhere }
+  return { manager, updateWhere: boxRepository.updateWhere, sync, unlock: redisLockProvider.unlock, committed }
 }
 
 beforeEach(() => jest.mocked(recordBoxRequested).mockClear())
 
+it.each(['autostopCheck', 'autoDeleteCheck'] as const)(
+  '%s releases the Box lock before sync tries to take it',
+  async (check) => {
+    const { manager, sync, unlock } = makeHarness(new Date(0))
+
+    await manager[check]()
+
+    expect(sync).toHaveBeenCalledTimes(1)
+    expect(unlock.mock.calls[0][0]).toBe(`box:${BOX_ID}:state-change`)
+    expect(unlock.mock.invocationCallOrder[0]).toBeLessThan(sync.mock.invocationCallOrder[0])
+  },
+)
+
 describe('BoxManager.autostopCheck', () => {
   it('stops a box whose last activity is older than autoStop', async () => {
-    const { manager, updateWhere } = makeHarness(new Date(Date.now() - (AUTO_STOP_SECONDS + 1) * 1000))
+    const { manager, updateWhere, sync, committed } = makeHarness(new Date(Date.now() - (AUTO_STOP_SECONDS + 1) * 1000))
 
     await manager.autostopCheck()
 
@@ -104,6 +118,7 @@ describe('BoxManager.autostopCheck', () => {
       expect.objectContaining({ id: BOX_ID, organizationId: ORGANIZATION_ID }),
       Context.platform(PlatformReason.AUTO_STOP),
     )
+    expect(sync.mock.calls[0][1]?.request?.causeFor(committed)).toEqual({ actorKind: 'platform', reason: 'auto_stop' })
   })
 
   it('leaves a box running while its activity is fresh', async () => {
@@ -118,7 +133,7 @@ describe('BoxManager.autostopCheck', () => {
 
 describe('BoxManager.autoDeleteCheck', () => {
   it('records the delete request as the platform, for auto-delete', async () => {
-    const { manager } = makeHarness(new Date(0))
+    const { manager, sync, committed } = makeHarness(new Date(0))
 
     await manager.autoDeleteCheck()
 
@@ -127,5 +142,9 @@ describe('BoxManager.autoDeleteCheck', () => {
       expect.objectContaining({ id: BOX_ID, organizationId: ORGANIZATION_ID }),
       Context.platform(PlatformReason.AUTO_DELETE),
     )
+    expect(sync.mock.calls[0][1]?.request?.causeFor(committed)).toEqual({
+      actorKind: 'platform',
+      reason: 'auto_delete',
+    })
   })
 })

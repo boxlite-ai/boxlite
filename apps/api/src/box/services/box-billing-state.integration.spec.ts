@@ -840,6 +840,10 @@ describeIfServices('Commerce billing-state acceptance (real Postgres, Redis and 
 
     await expectStopIntent(eligible)
     expect(stopped.map((event) => event.box.id)).toEqual([eligible.id])
+    expect(stopped[0].request?.causeFor(await boxes.findOneByOrFail({ id: eligible.id }))).toEqual({
+      actorKind: 'platform',
+      reason: 'billing_negative',
+    })
     for (const box of unchanged) {
       expect(await boxes.findOneByOrFail({ id: box.id })).toMatchObject({
         state: BoxState.STARTED,

@@ -11,6 +11,7 @@ Name | Type | Description | Notes
 **posthog** | [**PosthogConfig**](PosthogConfig.md) | PostHog configuration | [optional] [default to undefined]
 **oidc** | [**OidcConfig**](OidcConfig.md) | OIDC configuration | [default to undefined]
 **linkedAccountsEnabled** | **boolean** | Whether linked accounts are enabled | [default to undefined]
+**webhooksEnabled** | **boolean** | Whether webhooks are enabled on this deployment | [optional] [default to undefined]
 **announcements** | [**{ [key: string]: Announcement; }**](Announcement.md) | System announcements | [default to undefined]
 **pylonAppId** | **string** | Pylon application ID | [optional] [default to undefined]
 **proxyTemplateUrl** | **string** | Proxy template URL | [default to undefined]
@@ -33,6 +34,7 @@ const instance: BoxliteConfiguration = {
     posthog,
     oidc,
     linkedAccountsEnabled,
+    webhooksEnabled,
     announcements,
     pylonAppId,
     proxyTemplateUrl,
