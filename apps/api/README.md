@@ -408,6 +408,85 @@ trip. For example, when both `acme/` and `acme/team/` match, neither can be
 deleted during the insert. After commit, only the longest matching prefix
 is required by that Box.
 
+### Create-path Redis command budget
+
+The create request historically issued ~52 Redis commands (per-key invalidation
+DELs across three state transitions, a guaranteed TypeORM cache miss re-read
+for the just-inserted Box, and per-command socket writes). Four coordinated
+changes bring that to ~21 without changing any invalidation target or read
+semantics:
+
+- `BoxLookupCacheInvalidationService.remove` issues one multi-key DEL naming
+  every variant key (same key set as before, one server-side command instead
+  of N). Redis Cluster rejects multi-key DELs spanning slots with CROSSSLOT;
+  the first such rejection latches the instance back onto the per-key pipeline
+  for the process lifetime. Other failures also fall back to per-key DELs while
+  time remains. If the multi-key DEL uses the entire 1s budget, the API
+  logs the failure without sending another batch.
+- The state waiter skips its post-subscribe cached re-read when the caller
+  passes an `initialBox` stamped `freshFromInsert` (the create flow's just
+  INSERTed row) and the event subscription was already established when the
+  wait began: no cache entry can exist yet, and a warm subscription receives
+  every event published after the snapshot. When the subscription still has
+  to be set up — the first wait after boot, or after a failed subscription —
+  the re-read runs, because pub/sub loses events published before its
+  SUBSCRIBE acknowledgement lands. The checkpoint-restore flow never stamps
+  the snapshot at all: it notifies the runner before the wait begins, so a
+  fast import failure can publish ERROR before the waiter registers its
+  callback. The 2-second fresh-read timer stays armed as the backstop, so
+  correctness never depends on the skip.
+- `RunnerService.findAvailableRunners` writes the candidate rows through to
+  the per-id lookup and apiVersion caches (same anti-stale generation guard
+  `findOne` uses), so BoxStartAction's re-read is served locally instead of a
+  shared-cache GET. The lookup TTL is 5s and the candidate-list TTL is 2s —
+  freshness is event-driven (eligibility and runner-reported writes
+  invalidate immediately), the TTLs are only the lost-invalidation backstop.
+- The business Redis client (not the throttler instance) enables ioredis
+  `enableAutoPipelining`, merging same-tick commands into one socket flush;
+  subscribe/multi/auth-class commands keep their direct path and manual
+  pipelines are unaffected. `PUBLISH` is additionally pinned out of batching
+  (`BUSINESS_REDIS_AUTOPYPELINING_IGNORED_COMMANDS`): a pipelined batch that
+  loses the connection after a partial reply aborts its remaining commands
+  instead of re-sending them, and the readiness waiters settle on that
+  publish. A standalone `PUBLISH` can be replayed if the connection returns
+  before the retry budget runs out. Publishes are low-frequency, so the
+  batching win on the create path (DELs and EVALs) is untouched.
+
+`RedisLockProvider.getCode` sends the lock `GET` separately on the same
+connection. After a partial reply and disconnect, ioredis can replay the
+read within the reconnect budget without replaying the runner operation.
+State changes still require the same lock owner. In particular, `CREATING`
+lets reconciliation check progress rather than dispatch another create.
+The read uses the same Redis key prefix as the lock write. Other `GET`
+commands retain automatic batching. If the periodic sync cannot check a
+Box's lock, it skips that Box for this pass and continues with the others.
+
+### Redis connection management
+
+`TypedConfigService.getRedisConfig` sets `keepAlive: 10000` to enable TCP
+probes after 10 seconds of idle time. Detection of a dead peer depends on
+the platform. `maxRetriesPerRequest: 8` limits reconnect attempts, not
+elapsed time. If Redis stops processing commands but the kernel still
+answers TCP probes, neither setting bounds the wait. Callers need an
+application-level deadline for that case. The throttler client keeps an explicit
+`maxRetriesPerRequest: 20` — rate-limited endpoints have no catch around the
+storage INCR, so they stay slow-but-successful across a failover window
+instead of failing to 500s. `RedisConnectionManager` attaches
+structured error handlers (one warn per failure streak, reset on reconnect)
+to the two long-lived clients; the pub/sub subscribers created through
+`duplicate()` carry their own handlers at the creation sites. An
+application-level PING is available behind `REDIS_PING_INTERVAL_MS`
+(unset or `0` disables it; `1` through `2147483647` sends one PING per
+client per interval in milliseconds). The socket.io gateway/emitter duplicates
+override `maxRetriesPerRequest: null` and `enableAutoPipelining: false`
+(`SOCKET_IO_REDIS_CLIENT_OPTIONS`): their publishes are fire-and-forget, and
+a rejected publish would be an unhandled rejection (fatal on Node >= 15) —
+broadcasts queue across failovers and drain on reconnect instead.
+Auto-pipelining stays a business-client-only change: a pipelined batch that
+loses the connection after a partial reply rejects its remaining commands
+with `AbortError` immediately, a path no retry limit covers, and publishes
+are low-volume enough that one socket write each costs nothing.
+
 ## HTTP forwarding to runners
 
 The REST controller owns one HTTP proxy for execution, file, metrics and SSH

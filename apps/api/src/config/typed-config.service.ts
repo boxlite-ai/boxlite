@@ -164,6 +164,15 @@ export class TypedConfigService {
 
   /**
    * Get the Redis configuration
+   *
+   * Connection-management defaults (inherited by every instance built from
+   * this — business, throttler, the TypeORM cache client and `duplicate()`s):
+   * `keepAlive` probes the TCP peer. Detection of a dead link depends on
+   * the platform. `maxRetriesPerRequest` limits reconnect attempts, not
+   * elapsed time. If the peer still acknowledges TCP traffic but Redis
+   * stops answering commands, callers need an application-level deadline.
+   * Callers override per need — the throttler keeps 20, the socket.io
+   * duplicates take null (they must never reject) and drop auto-pipelining.
    * @param overrides Optional overrides for the Redis configuration
    * @returns The Redis configuration
    */
@@ -175,6 +184,8 @@ export class TypedConfigService {
       password: this.get('redis.password'),
       tls: this.get('redis.tls'),
       lazyConnect: this.get('skipConnections'),
+      keepAlive: 10_000,
+      maxRetriesPerRequest: 8,
       ...overrides,
     }
   }

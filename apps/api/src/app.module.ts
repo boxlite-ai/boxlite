@@ -8,6 +8,8 @@ import { Module, NestModule, MiddlewareConsumer, RequestMethod, ExecutionContext
 import { VersionHeaderMiddleware } from './common/middleware/version-header.middleware'
 import { FailedAuthRateLimitMiddleware } from './common/middleware/failed-auth-rate-limit.middleware'
 import { AppService } from './app.service'
+import { RedisConnectionManager } from './common/redis-connection-manager'
+import { BUSINESS_REDIS_AUTOPYPELINING_IGNORED_COMMANDS } from './common/business-redis-options'
 import { DatabaseTelemetry } from './common/utils/database-telemetry'
 import { DatabasePoolWarmup, poolClientOptions } from './common/utils/database-pool-warmup'
 import { UserModule } from './user/user.module'
@@ -138,7 +140,22 @@ function typeOrmModuleOptions(configService: TypedConfigService) {
       inject: [TypedConfigService],
       useFactory: (configService: TypedConfigService) => ({
         type: 'single',
-        options: configService.getRedisConfig(),
+        // Commands issued in the same event-loop tick share one socket flush
+        // instead of one write per command: on the create path the invalidation
+        // DELs and write-through EVALs land together, which is what a
+        // saturated Redis queue actually feels. Excluded commands
+        // (subscribe/multi/auth/…) keep their direct path, and manual
+        // pipelines bypass auto-pipelining entirely. PUBLISH is additionally
+        // pinned out of batching (BUSINESS_REDIS_AUTOPYPELINING_IGNORED_
+        // COMMANDS): a batch aborted on a partial-reply disconnect drops its
+        // remaining commands, and the readiness waiters settle on that
+        // publish — a standalone PUBLISH re-sends across the reconnect
+        // instead. The throttler instance below stays without batching to
+        // keep that change scoped.
+        options: configService.getRedisConfig({
+          enableAutoPipelining: true,
+          autoPipeliningIgnoredCommands: BUSINESS_REDIS_AUTOPYPELINING_IGNORED_COMMANDS,
+        }),
       }),
     }),
     RedisModule.forRootAsync(
@@ -146,7 +163,11 @@ function typeOrmModuleOptions(configService: TypedConfigService) {
         inject: [TypedConfigService],
         useFactory: (configService: TypedConfigService) => ({
           type: 'single',
-          options: configService.getRedisConfig({ db: 1 }),
+          // Rate-limited endpoints have no catch around the storage INCR: the
+          // default 20-retry bound keeps them "slow but successful" across a
+          // failover window instead of failing fast to 500s (the business
+          // client's fast-fail tradeoff does not apply here).
+          options: configService.getRedisConfig({ db: 1, maxRetriesPerRequest: 20 }),
         }),
       },
       'throttler',
@@ -224,7 +245,7 @@ function typeOrmModuleOptions(configService: TypedConfigService) {
     }),
   ],
   controllers: [],
-  providers: [AppService, DatabaseTelemetry, DatabasePoolWarmup],
+  providers: [AppService, DatabaseTelemetry, DatabasePoolWarmup, RedisConnectionManager],
 })
 export class AppModule implements NestModule {
   constructor(analytics: AnalyticsService) {

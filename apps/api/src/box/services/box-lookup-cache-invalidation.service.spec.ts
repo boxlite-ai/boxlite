@@ -53,7 +53,7 @@ describe('BoxLookupCacheInvalidationService exec snapshots', () => {
   }
 
   it('writes the exec snapshot through and invalidates the lookup cache ids', async () => {
-    const { service, pipeline } = makeSnapshotService()
+    const { service, pipeline, del } = makeSnapshotService()
     await service.invalidateAndWait({ ...snapshot(), updatedAt: new Date(snapshot().updatedAt) })
 
     expect(pipeline.eval).toHaveBeenCalledTimes(1)
@@ -70,13 +70,18 @@ describe('BoxLookupCacheInvalidationService exec snapshots', () => {
     expect(JSON.parse(raw)).toEqual(snapshot())
     expect(ttl).toBe(10_000)
     expect(wmTtl).toBe(3_600_000)
-    // One exec for the snapshot script pipeline, one for the key-DEL pipeline.
-    expect(pipeline.exec).toHaveBeenCalledTimes(2)
-    expect(pipeline.del).toHaveBeenCalledWith(
+    // One exec for the snapshot script pipeline; the lookup keys ride a single
+    // multi-key DEL (one server-side command) instead of a per-key pipeline.
+    expect(pipeline.exec).toHaveBeenCalledTimes(1)
+    expect(pipeline.del).not.toHaveBeenCalled()
+    const [firstDelKey, ...restDelKeys] = del.mock.calls[0]
+    expect(firstDelKey).toBe(
       `typeorm:${boxLookupCacheKeyById({ organizationId: 'org-1', returnDestroyed: false, id: 'box-1' })}`,
     )
-    expect(pipeline.del).toHaveBeenCalledWith(
-      `typeorm:${boxLookupCacheKeyByName({ organizationId: 'org-1', returnDestroyed: false, boxName: 'my-box' })}`,
+    expect(restDelKeys).toEqual(
+      expect.arrayContaining([
+        `typeorm:${boxLookupCacheKeyByName({ organizationId: 'org-1', returnDestroyed: false, boxName: 'my-box' })}`,
+      ]),
     )
   })
 
@@ -175,15 +180,23 @@ describe('BoxLookupCacheInvalidationService exec snapshots', () => {
 })
 
 describe('BoxLookupCacheInvalidationService', () => {
-  // One DEL per key through a pipeline: multi-key DEL cannot cross Redis
-  // Cluster slots, so the assertions key on the pipeline's per-key DEL commands
-  // and a single exec per invalidation.
-  function makeService() {
+  // Multi-key DEL first: one command names all keys, so the server executes one
+  // command instead of N. Redis Cluster rejects it with CROSSSLOT when the keys
+  // span slots; the service then latches off and falls back to the per-key
+  // pipeline (the pre-existing shape this file also covers). `mode` picks which
+  // behavior the variadic DEL mock exhibits.
+  function makeService(mode: 'ok' | 'crossslot' | 'transient' | 'silent' = 'ok') {
     const del = jest.fn()
     const exec = jest.fn().mockResolvedValue([[null, 1]])
-    const redis = { pipeline: jest.fn(() => ({ del, exec })), del: jest.fn().mockResolvedValue(1) }
+    const crossslot = new Error("CROSSSLOT Keys in request don't hash to the same slot")
+    const redisDel = jest.fn()
+    if (mode === 'ok') redisDel.mockResolvedValue(1)
+    if (mode === 'crossslot') redisDel.mockRejectedValue(crossslot)
+    if (mode === 'transient') redisDel.mockRejectedValue(new Error('Redis unavailable'))
+    if (mode === 'silent') redisDel.mockImplementation(() => new Promise<number>(() => undefined))
+    const redis = { pipeline: jest.fn(() => ({ del, exec })), del: redisDel }
     const service = new BoxLookupCacheInvalidationService({ queryResultCache: {} } as any, redis as any)
-    return { service, redis, del, exec }
+    return { service, redis, del, exec, redisDel }
   }
 
   it('deletes the exact auth-token key without a Redis key scan', async () => {
@@ -199,9 +212,10 @@ describe('BoxLookupCacheInvalidationService', () => {
 
   // A full Box entity always carries its authToken, so this shape — what the
   // checkpoint transition callers pass — must delete the lookup keys AND the
-  // token key, not bail out after the token alone.
-  it('deletes lookup keys and the token key when a full box is passed', async () => {
-    const { service, del, exec } = makeService()
+  // token key, not bail out after the token alone. One multi-key DEL names them
+  // all in a single server-side command.
+  it('deletes lookup keys and the token key in one multi-key DEL when a full box is passed', async () => {
+    const { service, redisDel, del, exec } = makeService()
 
     void service.invalidateAndWait({
       id: 'box-1',
@@ -211,8 +225,8 @@ describe('BoxLookupCacheInvalidationService', () => {
     })
     await Promise.resolve()
 
-    expect(exec).toHaveBeenCalledTimes(1)
-    const keys = del.mock.calls.map(([key]) => key)
+    expect(redisDel).toHaveBeenCalledTimes(1)
+    const keys = redisDel.mock.calls[0]
     expect(keys).toEqual(
       expect.arrayContaining([
         `typeorm:${boxLookupCacheKeyById({ organizationId: 'org-1', returnDestroyed: false, id: 'box-1' })}`,
@@ -220,13 +234,65 @@ describe('BoxLookupCacheInvalidationService', () => {
         `typeorm:${boxLookupCacheKeyByAuthToken({ authToken: 'token-1' })}`,
       ]),
     )
+    expect(del).not.toHaveBeenCalled()
+    expect(exec).not.toHaveBeenCalled()
+  })
+
+  // Redis Cluster rejects the multi-key DEL with CROSSSLOT when the keys span
+  // slots. The service must latch off after the first rejection — no repeated
+  // failing attempts — and serve every later invalidation through the per-key
+  // pipeline.
+  it('latches off after a CROSSSLOT rejection and issues only per-key DELs afterwards', async () => {
+    const { service, redisDel, del } = makeService('crossslot')
+
+    void service.invalidateAndWait({ id: 'box-1', organizationId: 'org-1', name: 'name-1' })
+    await new Promise((resolve) => setImmediate(resolve))
+    const perKeyAfterFirst = del.mock.calls.length
+
+    void service.invalidateAndWait({ id: 'box-2', organizationId: 'org-1', name: 'name-2' })
+    await new Promise((resolve) => setImmediate(resolve))
+
+    expect(redisDel).toHaveBeenCalledTimes(1)
+    expect(del.mock.calls.length).toBeGreaterThan(perKeyAfterFirst)
+  })
+
+  // A transient multi-key failure (timeout, network blip) is not a capability
+  // signal: DEL is idempotent, so the fallback re-issues per key for this round
+  // but the next invalidation tries the multi-key DEL again.
+  it('falls back per key on a transient failure without latching', async () => {
+    const { service, redisDel } = makeService('transient')
+
+    void service.invalidateAndWait({ id: 'box-1', organizationId: 'org-1', name: 'name-1' })
+    await new Promise((resolve) => setImmediate(resolve))
+    void service.invalidateAndWait({ id: 'box-2', organizationId: 'org-1', name: 'name-2' })
+    await new Promise((resolve) => setImmediate(resolve))
+
+    expect(redisDel).toHaveBeenCalledTimes(2)
+  })
+
+  it('does not send a fallback pipeline when the multi-key DEL exhausts the deadline', async () => {
+    jest.useFakeTimers()
+    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined)
+    try {
+      const { service, redisDel, exec } = makeService('silent')
+      const settled = service.invalidateAndWait({ id: 'box-1', organizationId: 'org-1', name: 'name-1' })
+
+      await jest.advanceTimersByTimeAsync(1_000)
+      await settled
+      expect(redisDel).toHaveBeenCalledTimes(1)
+      expect(exec).not.toHaveBeenCalled()
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('Box lookup cache invalidation'))
+    } finally {
+      jest.useRealTimers()
+      jest.restoreAllMocks()
+    }
   })
 
   it('never logs the bearer token, on success or on failure', async () => {
     const debug = jest.spyOn(Logger.prototype, 'debug').mockImplementation(() => undefined)
     const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined)
     try {
-      const { service, exec } = makeService()
+      const { service, exec } = makeService('crossslot')
 
       void service.invalidateAndWait({
         id: 'box-1',
@@ -255,8 +321,8 @@ describe('BoxLookupCacheInvalidationService', () => {
     }
   })
 
-  it('invalidates current and previous ID/name variants in one pipeline', async () => {
-    const { service, del, exec } = makeService()
+  it('invalidates current and previous ID/name variants in one multi-key DEL', async () => {
+    const { service, redisDel, del } = makeService()
 
     void service.invalidateAndWait({
       id: 'box-1',
@@ -267,8 +333,8 @@ describe('BoxLookupCacheInvalidationService', () => {
     })
     await Promise.resolve()
 
-    expect(exec).toHaveBeenCalledTimes(1)
-    const keys = del.mock.calls.map(([key]) => key)
+    expect(redisDel).toHaveBeenCalledTimes(1)
+    const keys = redisDel.mock.calls[0]
     expect(keys).toEqual(
       expect.arrayContaining([
         `typeorm:${boxLookupCacheKeyById({ organizationId: 'org-new', returnDestroyed: false, id: 'box-1' })}`,
@@ -278,6 +344,7 @@ describe('BoxLookupCacheInvalidationService', () => {
         `typeorm:${boxLookupCacheKeyByName({ organizationId: 'org-new', returnDestroyed: false, boxName: 'old-name' })}`,
       ]),
     )
+    expect(del).not.toHaveBeenCalled()
   })
 
   it('does nothing when TypeORM caching is disabled', () => {
@@ -318,7 +385,7 @@ describe('BoxLookupCacheInvalidationService', () => {
   it('bounds the write-through snapshot and the trailing DEL when a silent Redis stalls the pipelines', async () => {
     jest.useFakeTimers()
     try {
-      const { service, redis, exec } = makeService()
+      const { service, redis, exec } = makeService('crossslot')
       exec.mockReturnValue(new Promise(() => undefined))
       const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined)
 
@@ -376,7 +443,7 @@ describe('BoxLookupCacheInvalidationService', () => {
     const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined)
     const debug = jest.spyOn(Logger.prototype, 'debug').mockImplementation(() => undefined)
     try {
-      const { service, exec, del } = makeService()
+      const { service, exec, del } = makeService('crossslot')
       const readonly = new Error('READONLY You cannot write against a read only replica')
       exec.mockResolvedValue([
         [null, 1],
@@ -406,7 +473,7 @@ describe('BoxLookupCacheInvalidationService', () => {
     const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined)
     const debug = jest.spyOn(Logger.prototype, 'debug').mockImplementation(() => undefined)
     try {
-      const { service, exec, del } = makeService()
+      const { service, exec, del } = makeService('crossslot')
       const readonly = new Error('READONLY You cannot write against a read only replica')
       // The token key rides last in the pipeline and is the one that failed.
       exec.mockResolvedValue([...Array.from({ length: 8 }, () => [null, 1] as [null, number]), [readonly, null]])
@@ -433,13 +500,16 @@ describe('BoxLookupCacheInvalidationService', () => {
     const debug = jest.spyOn(Logger.prototype, 'debug').mockImplementation(() => undefined)
     const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined)
     try {
-      const { service, exec } = makeService()
+      const { service, exec } = makeService('crossslot')
       exec.mockResolvedValue(Array.from({ length: 8 }, () => [null, 1] as [null, number]))
 
       void service.invalidateAndWait({ id: 'box-1', organizationId: 'org-1', name: 'name-1' })
       await new Promise((resolve) => setImmediate(resolve))
 
-      expect(warn).not.toHaveBeenCalled()
+      // The CROSSSLOT-mode latch warn is expected noise; what must never
+      // happen is a failure warn for this invalidation.
+      const failureWarns = warn.mock.calls.filter(([message]) => String(message).includes('Failed to invalidate'))
+      expect(failureWarns).toHaveLength(0)
       expect(debug).toHaveBeenCalledWith('Invalidated box lookup cache for box-1')
     } finally {
       jest.restoreAllMocks()
@@ -451,7 +521,10 @@ describe('BoxLookupCacheInvalidationService orgId cache', () => {
   function makeService() {
     const del = jest.fn()
     const exec = jest.fn().mockResolvedValue([[null, 1]])
-    const redis = { pipeline: jest.fn(() => ({ del, exec })) }
+    // The multi-key DEL is rejected the way a Redis Cluster would; the latch
+    // then falls back to the per-key pipeline these assertions key on.
+    const redisDel = jest.fn().mockRejectedValue(new Error("CROSSSLOT Keys in request don't hash to the same slot"))
+    const redis = { pipeline: jest.fn(() => ({ del, exec })), del: redisDel }
     const service = new BoxLookupCacheInvalidationService({ queryResultCache: {} } as any, redis as any)
     return { service, redis, del, exec }
   }
@@ -466,7 +539,7 @@ describe('BoxLookupCacheInvalidationService orgId cache', () => {
       name: 'new-name',
       previousName: 'old-name',
     })
-    await Promise.resolve()
+    await new Promise((resolve) => setImmediate(resolve))
 
     expect(exec).toHaveBeenCalledTimes(1)
     expect(del).toHaveBeenCalledTimes(9)
@@ -487,7 +560,7 @@ describe('BoxLookupCacheInvalidationService orgId cache', () => {
     const { service, del } = makeService()
 
     service.invalidateOrgId({ id: 'box-1', organizationId: 'org-1', name: 'name-1', previousOrganizationId: '   ' })
-    await Promise.resolve()
+    await new Promise((resolve) => setImmediate(resolve))
 
     expect(del.mock.calls.map(([key]) => key)).toEqual([
       `typeorm:${boxOrgIdCacheKeyById({ organizationId: 'org-1', id: 'box-1' })}`,

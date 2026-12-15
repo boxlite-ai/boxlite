@@ -584,7 +584,7 @@ describe('BoxStartAction.handleRunnerBoxUnknownStateOnDesiredStateStart', () => 
     expect(box.volumes[0].filestore.server).toBe('10.0.0.7')
   })
 
-  it('boots an unknown box via runnerAdapter.createBox and moves it to CREATING', async () => {
+  function createFixture(apiVersion: '0' | '2') {
     const runnerId = 'runner-boot-1'
 
     const box = new Box('region-1', 'fresh-box')
@@ -594,7 +594,7 @@ describe('BoxStartAction.handleRunnerBoxUnknownStateOnDesiredStateStart', () => 
     box.desiredState = BoxDesiredState.STARTED
     box.pending = true
 
-    const runner = { id: runnerId, state: RunnerState.READY } as Runner
+    const runner = { id: runnerId, state: RunnerState.READY, apiVersion } as Runner
     const runnerService = { findOneOrFail: jest.fn(async () => runner) }
 
     const createBox = jest.fn(async () => undefined)
@@ -626,11 +626,35 @@ describe('BoxStartAction.handleRunnerBoxUnknownStateOnDesiredStateStart', () => 
       {} as any,
     )
 
-    const result = await (action as BoxAction).run(box, { lockCode })
+    return { action, box, lockCode, createBox, updatedFields, boxRepository, redisLockProvider }
+  }
 
+  it('boots an unknown box via runnerAdapter.createBox and moves it to CREATING', async () => {
+    const { action, box, lockCode, createBox, updatedFields } = createFixture('2')
+    const result = await action.run(box, { lockCode })
     expect(createBox).toHaveBeenCalledWith(box, 'boxlite/base', expect.any(Object), false)
     expect(result).toBe(SYNC_AGAIN)
     expect(updatedFields.some((u) => u.state === BoxState.CREATING)).toBe(true)
+  })
+
+  it('does not write CREATING if the lock changed owners during reconnect', async () => {
+    const { action, box, lockCode, createBox, boxRepository, redisLockProvider } = createFixture('2')
+    redisLockProvider.getCode.mockResolvedValue(new LockCode('new-owner'))
+    await action.run(box, { lockCode }, true)
+    expect(createBox).toHaveBeenCalledTimes(1)
+    expect(boxRepository.update).not.toHaveBeenCalled()
+  })
+
+  it.each(['0', '2'] as const)('propagates a terminal lock read failure on v%s', async (version) => {
+    const { action, box, lockCode, redisLockProvider } = createFixture(version)
+    redisLockProvider.getCode.mockRejectedValue(new Error('lock read failed'))
+    await expect(action.run(box, { lockCode })).rejects.toThrow('lock read failed')
+  })
+
+  it('propagates a CREATING write failure after a successful lock check', async () => {
+    const { action, box, lockCode, boxRepository } = createFixture('2')
+    boxRepository.update.mockRejectedValue(new Error('write failed'))
+    await expect(action.run(box, { lockCode })).rejects.toThrow('write failed')
   })
 
   it('moves an unknown box with no image to ERROR without calling createBox', async () => {

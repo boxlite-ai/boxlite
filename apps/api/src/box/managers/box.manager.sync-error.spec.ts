@@ -4,6 +4,7 @@
  */
 
 import { Logger } from '@nestjs/common'
+import { Readable } from 'node:stream'
 import { QueryFailedError } from 'typeorm'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
 import { BoxState } from '../enums/box-state.enum'
@@ -25,6 +26,7 @@ const BOX = {
 
 function makeManager(startFailure: Error) {
   const boxRepository = {
+    createQueryBuilder: jest.fn(),
     findWithCheckpointState: jest.fn().mockResolvedValue({ box: { ...BOX }, checkpointState: null }),
     updateWhere: jest.fn().mockResolvedValue(undefined),
   }
@@ -32,21 +34,47 @@ function makeManager(startFailure: Error) {
   const start = { run: jest.fn().mockRejectedValue(startFailure) }
   const destroy = { run: jest.fn().mockResolvedValue(DONT_SYNC_AGAIN) }
   const runnerService = { getRunnerApiVersion: jest.fn().mockResolvedValue('0') }
+  const locks = { lock: jest.fn().mockResolvedValue(true), unlock: jest.fn(), isLocked: jest.fn() }
   const manager = new BoxManager(
     boxRepository as never,
     runnerService as never,
     {} as never,
-    { lock: jest.fn().mockResolvedValue(true), unlock: jest.fn().mockResolvedValue(undefined) } as never,
+    locks as never,
     start as never,
     {} as never,
     destroy as never,
     imagePullFailureService as never,
     { get: () => undefined } as never,
   )
-  return { manager, boxRepository, imagePullFailureService, start, destroy, runnerService }
+  return { manager, boxRepository, imagePullFailureService, start, destroy, runnerService, locks }
 }
 
 describe('BoxManager sync errors', () => {
+  it('skips a failed lock check and continues syncing unlocked boxes', async () => {
+    const { manager, boxRepository, locks } = makeManager(new Error('must not start'))
+    const rows = Readable.from([{ box_id: 'unknown' }, { box_id: 'locked' }, { box_id: 'free' }])
+    boxRepository.createQueryBuilder.mockReturnValue({
+      select: jest.fn().mockReturnThis(),
+      leftJoin: jest.fn().mockReturnThis(),
+      where: jest.fn().mockReturnThis(),
+      andWhere: jest.fn().mockReturnThis(),
+      orderBy: jest.fn().mockReturnThis(),
+      stream: jest.fn().mockResolvedValue(rows),
+    })
+    locks.isLocked
+      .mockRejectedValueOnce(new Error('Redis disconnected'))
+      .mockResolvedValueOnce(true)
+      .mockResolvedValueOnce(false)
+    const sync = jest.spyOn(manager, 'syncInstanceState').mockResolvedValue()
+
+    await manager.syncStates()
+    await new Promise<void>((resolve) => setImmediate(resolve))
+
+    expect(sync).toHaveBeenCalledTimes(1)
+    expect(sync).toHaveBeenCalledWith('free')
+    expect(locks.unlock).toHaveBeenCalledWith('sync-states')
+  })
+
   it('does not start a replacement while checkpoint coordination owns the Box', async () => {
     const { manager, boxRepository, start } = makeManager(new Error('must not start'))
     boxRepository.findWithCheckpointState.mockResolvedValue({

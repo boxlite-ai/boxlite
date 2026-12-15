@@ -306,8 +306,10 @@ export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown
             }
 
             const lockKey = getStateChangeLockKey(row.box_id)
-            if (await this.redisLockProvider.isLocked(lockKey)) {
-              // Box is already being processed, skip it
+            try {
+              if (await this.redisLockProvider.isLocked(lockKey)) return
+            } catch (error) {
+              this.logger.warn(`Skipping box ${row.box_id} this sync: lock check failed`, error)
               return
             }
 

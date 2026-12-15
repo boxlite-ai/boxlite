@@ -235,6 +235,9 @@ export class BoxliteBoxController {
                   id: box.id,
                   state: box.state,
                   errorReason: box.errorReason,
+                  // Same INSERT this request made — the freshFromInsert skip
+                  // applies here too (identical contract to the branch below).
+                  freshFromInsert: true,
                 },
                 abort.signal,
               )
@@ -333,6 +336,7 @@ export class BoxliteBoxController {
           id: box.id,
           state: box.state,
           errorReason: box.errorReason,
+          freshFromInsert: true,
         })
       }
       return boxToBoxResponse(box)
@@ -465,7 +469,19 @@ export class BoxliteBoxController {
           authContext.organizationId,
           30,
           request?.[ON_BOX_STARTED],
-          box.state === BoxState.STARTED ? undefined : { id: box.id, state: box.state, errorReason: box.errorReason },
+          box.state === BoxState.STARTED
+            ? undefined
+            : {
+                id: box.id,
+                state: box.state,
+                errorReason: box.errorReason,
+                // No freshFromInsert here, unlike the create flow: createBox
+                // notifies the runner before this wait begins, so a fast
+                // import failure can publish ERROR before the waiter
+                // registers its callback — pub/sub drops an event with no
+                // listener, and the post-subscribe re-read is the only prompt
+                // recovery.
+              },
         ),
       )
     } catch (error) {

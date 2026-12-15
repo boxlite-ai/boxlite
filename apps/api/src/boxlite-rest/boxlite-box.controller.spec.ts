@@ -361,6 +361,57 @@ describe('BoxliteBoxController creation diagnostics', () => {
     )
     expect(log.mock.calls[0][0]).not.toHaveProperty('err')
   })
+
+  // Pin the C1 anchor: the create snapshot must be marked freshFromInsert so
+  // the waiter skips its post-subscribe cached re-read. Dropping the flag
+  // would silently restore a guaranteed cache-miss read on every create.
+  it('hands the create snapshot to the waiter as a freshFromInsert box', async () => {
+    const boxService = {
+      create: jest.fn().mockResolvedValue({ id: 'box-1', state: 'creating' }),
+    }
+    const boxStateWaiter = { waitForStarted: jest.fn().mockRejectedValue(new Error('stop')) }
+    const controller = new BoxliteBoxController(
+      boxService as any,
+      boxStateWaiter as any,
+      { resolveMaxCreatedBoxes: jest.fn().mockResolvedValue(10) } as any,
+      {} as any,
+      {} as any,
+    )
+    const auth = { role: 'admin', organization: { id: 'org-1' }, organizationId: 'org-1' } as any
+
+    await expect(controller.createBox(auth, { image: 'alpine:latest' } as any, Context.user())).rejects.toBeDefined()
+
+    expect(boxStateWaiter.waitForStarted).toHaveBeenCalledTimes(1)
+    const initialBox = boxStateWaiter.waitForStarted.mock.calls[0][4]
+    expect(initialBox).toMatchObject({ id: 'box-1', freshFromInsert: true })
+  })
+
+  // The checkpoint flow is the opposite of create on purpose: createBox
+  // notifies the runner before the wait begins, so a fast import failure can
+  // publish ERROR before the waiter registers its callback and pub/sub drops
+  // it. The snapshot must stay unmarked so the post-subscribe re-read — not
+  // the 2s backstop — surfaces that failure.
+  it('hands the checkpoint snapshot to the waiter unmarked so the re-read runs', async () => {
+    const boxStateWaiter = { waitForStarted: jest.fn().mockRejectedValue(new Error('stop')) }
+    const checkpointRecoverService = {
+      createBox: jest.fn().mockResolvedValue({ id: 'box-9', state: BoxState.RESTORING }),
+    }
+    const controller = new BoxliteBoxController(
+      {} as any,
+      boxStateWaiter as any,
+      { resolveMaxCreatedBoxes: jest.fn().mockResolvedValue(10) } as any,
+      checkpointRecoverService as any,
+      {} as any,
+    )
+    const auth = { role: 'admin', organization: { id: 'org-1' }, organizationId: 'org-1' } as any
+
+    await expect(controller.createBox(auth, { checkpoint_id: 'cp-1' } as any, Context.user())).rejects.toBeDefined()
+
+    expect(boxStateWaiter.waitForStarted).toHaveBeenCalledTimes(1)
+    const initialBox = boxStateWaiter.waitForStarted.mock.calls[0][4]
+    expect(initialBox).toMatchObject({ id: 'box-9', state: BoxState.RESTORING })
+    expect(initialBox).not.toHaveProperty('freshFromInsert')
+  })
 })
 
 // Both settled outcomes can be artifacts of the deferred-admission race: the

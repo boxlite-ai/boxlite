@@ -15,6 +15,7 @@ import { MODULE_METADATA } from '@nestjs/common/constants'
 import { Test } from '@nestjs/testing'
 import { TypeOrmModule } from '@nestjs/typeorm'
 import { DataSource } from 'typeorm'
+import { getRedisOptionsToken } from '@nestjs-modules/ioredis'
 import { AppModule } from './app.module'
 import { createAdvisoryLockedDataSource } from './database/advisory-locked-migrations'
 import { UsageModule } from './usage/usage.module'
@@ -52,6 +53,38 @@ describe('AppModule registrations', () => {
     const providers = Reflect.getMetadata(MODULE_METADATA.PROVIDERS, AppModule) as Array<unknown>
 
     expect(providers).toContain(DatabasePoolWarmup)
+  })
+
+  // Auto-pipelining merges same-tick commands into one socket flush: the
+  // create path's invalidation DELs, write-through EVALs and notification
+  // PUBLISHes then share a flush instead of paying one write each. It must be
+  // on for the business client and off for the throttler instance so the
+  // change stays scoped to the data-layer path.
+  it('enables auto-pipelining on the business redis client only', async () => {
+    const imports = Reflect.getMetadata(MODULE_METADATA.IMPORTS, AppModule) as Array<any>
+    const optionsFactory = (name?: string) => {
+      const token = getRedisOptionsToken(name)
+      // RedisModule.forRootAsync nests the core module (which holds the
+      // options provider) one import level down.
+      for (const mod of imports) {
+        for (const candidate of [mod, ...(mod?.imports ?? [])]) {
+          for (const provider of candidate?.providers ?? []) {
+            if (provider?.provide === token) return provider
+          }
+        }
+      }
+      throw new Error(`redis options provider not registered: ${token}`)
+    }
+    const stubConfig = { getRedisConfig: (overrides?: Record<string, unknown>) => ({ ...overrides }) }
+
+    const businessOptions = await optionsFactory().useFactory(stubConfig)
+    const throttlerOptions = await optionsFactory('throttler').useFactory(stubConfig)
+
+    expect(businessOptions.options.enableAutoPipelining).toBe(true)
+    // PUBLISH must stay out of the batching: an aborted batch drops it, and
+    // the readiness waiters settle on that publish.
+    expect(businessOptions.options.autoPipeliningIgnoredCommands).toEqual(['publish'])
+    expect(throttlerOptions.options?.enableAutoPipelining).toBeUndefined()
   })
 })
 
