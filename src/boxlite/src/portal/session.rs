@@ -24,6 +24,10 @@ impl GuestSession {
         }
     }
 
+    pub(crate) async fn log_channel(&self) -> BoxliteResult<tonic::transport::Channel> {
+        self.connection.independent_channel().await
+    }
+
     /// Get execution interface.
     pub async fn execution(&self) -> BoxliteResult<ExecutionInterface> {
         let channel = self.connection.channel().await?;

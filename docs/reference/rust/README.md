@@ -30,6 +30,7 @@ The Rust SDK is the core implementation of BoxLite. It provides async-first APIs
 - [Network Tunnels](#network-tunnels)
 - [Agent API](../agents.md) — Box-owned agents, turns, events and interaction.
 - [Command Execution](#command-execution)
+  - [Runtime logs](#runtime-logs)
   - [BoxCommand](#boxcommand)
   - [Execution](#execution)
   - [ExecStdin](#execstdin)
@@ -958,6 +959,51 @@ Dropping the final handle requests cancellation.
 ---
 
 ## Command execution
+
+### Runtime logs
+
+Call `LiteBox::configure_runtime_logs(true)` on a fresh local handle before starting it.
+The call arms one receiver for the next boot through that handle, including implicit
+boot by `exec`. It does not start the VM. Passing `false` cancels a pending subscription
+and returns `None`. Logging defaults to off.
+
+For example, given a configured box whose main command prints a message and exits,
+count its stdout bytes without attaching.
+
+```rust
+use boxlite::litebox::logs::{LogOutput, LogRecord};
+
+let mut logs = handle.configure_runtime_logs(true).await?.unwrap();
+handle.start().await?;
+let mut bytes = 0;
+while let Some(frame) = logs.recv().await {
+    let frame = frame?;
+    if frame.main
+        && let Some(LogRecord::Output(output)) = frame.event
+        && let Some(LogOutput::Stdout(chunk)) = output.event
+    {
+        bytes += chunk.data.len();
+    }
+}
+println!("Received {bytes} stdout bytes");
+```
+
+The receiver includes non-TTY main, ordinary exec and SSH command output.
+PTYs, SSH shells, SFTP and Unix socket forwarding are excluded.
+The stream omits argument and environment metadata. Treat output as sensitive.
+
+- Track byte offsets separately for each execution ID and stream. A jump from 4 to 12 indicates eight missing bytes.
+- Each open stream ends with an empty frame carrying `total_bytes`. Check this value even when no data arrived.
+- `Exit` reports shell status, elapsed milliseconds and read failure. `Skipped` counts executions omitted at the concurrent reader limit.
+
+Each cursor reads the existing 1 MiB execution ring. A stalled consumer can lose old bytes.
+The guest waits up to two seconds for the host to accept the final frames during shutdown.
+A successful handoff means local queue delivery. Persist data separately if needed.
+
+A second pending subscription or configuration after boot returns an error.
+An unsupported guest reports an error through the receiver and boot continues.
+Dropping the receiver stops observation. Reconfigure on a fresh handle for each restart,
+restore or clone. A live snapshot leaves the source receiver intact.
 
 ### BoxCommand
 

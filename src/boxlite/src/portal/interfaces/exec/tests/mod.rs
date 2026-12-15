@@ -80,6 +80,14 @@ impl ExecutionService for RecordingExecutionService {
         Err(Status::unimplemented("list is not used by these tests"))
     }
 
+    type SubscribeLogsStream = futures::stream::Empty<Result<boxlite_shared::LogEvent, Status>>;
+    async fn subscribe_logs(
+        &self,
+        _: Request<tonic::Streaming<boxlite_shared::LogRequest>>,
+    ) -> Result<Response<Self::SubscribeLogsStream>, Status> {
+        Err(Status::unimplemented("guest has no log subscription"))
+    }
+
     type AttachStream =
         Pin<Box<dyn futures::Stream<Item = Result<ExecOutput, Status>> + Send + 'static>>;
 
@@ -152,7 +160,23 @@ impl ExecutionService for RecordingExecutionService {
     }
 }
 
+#[tokio::test]
+async fn runtime_logs_unsupported_guest_reports_error_without_attaching() {
+    let mut fixture = RpcFixture::new().await;
+    let session =
+        crate::portal::GuestSession::new(boxlite_shared::BoxTransport::Tcp { port: fixture.port });
+    let (tx, mut logs) = mpsc::channel(1);
+    crate::litebox::logs::subscribe(&session, tx).await;
+    assert!(matches!(
+        logs.recv().await,
+        Some(Err(BoxliteError::Unsupported(_)))
+    ));
+    assert!(logs.recv().await.is_none());
+    assert!(fixture.attaches.try_recv().is_err());
+}
+
 struct RpcFixture {
+    port: u16,
     interface: ExecutionInterface,
     execs: mpsc::UnboundedReceiver<ExecRequest>,
     streams: mpsc::UnboundedReceiver<StreamCall>,
@@ -214,6 +238,7 @@ impl RpcFixture {
             .await
             .unwrap();
         Self {
+            port: address.port(),
             interface: ExecutionInterface::new(channel),
             execs,
             streams,

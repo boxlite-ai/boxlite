@@ -308,6 +308,10 @@ impl ExecutionState {
         self.exit.get().await
     }
 
+    pub(super) async fn log_stream(&self) -> super::output::AttachStream {
+        self.inner.lock().await.output.log_stream()
+    }
+
     pub(crate) async fn wait_terminal_output_summary(&self) -> OutputTerminalSummary {
         let output = self.inner.lock().await.output.clone();
         let summary = output.wait_terminal_summary().await;

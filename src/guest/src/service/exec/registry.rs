@@ -189,6 +189,7 @@ fn enforce_tombstone_limits(inner: &mut RegistryInner) {
 /// methods for registration, lookup, and lifecycle management.
 #[derive(Clone)]
 pub(crate) struct ExecutionRegistry {
+    pub(crate) logs: super::logs::Logs,
     inner: Arc<Mutex<RegistryInner>>,
 }
 
@@ -197,6 +198,7 @@ impl ExecutionRegistry {
     pub fn new() -> Self {
         Self {
             inner: Arc::new(Mutex::new(RegistryInner::default())),
+            logs: Default::default(),
         }
     }
 
@@ -688,6 +690,21 @@ impl ExecutionRegistry {
                 })
                 .collect::<Vec<_>>()
         };
+        // release_resources aborts pipe reads. Give exiting commands one shared
+        // grace period to reach EOF even when a descendant inherited a pipe.
+        if self.logs.active() {
+            let drains = futures::future::join_all(
+                states
+                    .iter()
+                    .map(ExecutionState::wait_terminal_output_summary),
+            );
+            if tokio::time::timeout(Duration::from_millis(500), drains)
+                .await
+                .is_err()
+            {
+                warn!("incomplete execution output during log drain");
+            }
+        }
         for state in states {
             state.release_resources().await;
         }

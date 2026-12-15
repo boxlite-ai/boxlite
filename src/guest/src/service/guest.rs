@@ -251,6 +251,8 @@ impl GuestService for GuestServer {
                 }
             }
 
+            registry.logs.finish().await;
+
             // Step 3: Sync all filesystems to ensure data is flushed to disk.
             // This is critical for COW disks to be in consistent state on restart.
             info!("Syncing filesystems...");

@@ -163,13 +163,13 @@ impl OutputManager {
                 "execution output is finalizing",
             ));
         }
-        Ok(self.attach_stream(lease))
+        Ok(self.read_stream(Some(lease)))
     }
 
     #[allow(clippy::result_large_err)]
     pub(crate) async fn attach_retained(&self) -> Result<AttachStream, Status> {
         let lease = self.claim_consumer().await?;
-        Ok(self.attach_stream(lease))
+        Ok(self.read_stream(Some(lease)))
     }
 
     /// The lease flag itself, so a holder can test it without taking any lock.
@@ -194,7 +194,11 @@ impl OutputManager {
         Ok(lease)
     }
 
-    fn attach_stream(&self, lease: ConsumerLease) -> AttachStream {
+    pub(super) fn log_stream(&self) -> AttachStream {
+        self.read_stream(None)
+    }
+
+    fn read_stream(&self, lease: Option<ConsumerLease>) -> AttachStream {
         let manager = self.clone();
         let output = stream! {
             let _lease = lease;

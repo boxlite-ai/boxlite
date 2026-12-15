@@ -156,6 +156,7 @@ pub(crate) struct BoxImpl {
     /// When cancelled (via stop() or runtime shutdown), all operations abort gracefully.
     pub(crate) shutdown_token: CancellationToken,
     auto_removed: AtomicBool,
+    pub(super) pending_logs: parking_lot::Mutex<Option<super::logs::LogSender>>,
 
     /// Event listeners (from runtime options).
     pub(crate) event_listeners: Vec<Arc<dyn EventListener>>,
@@ -212,6 +213,7 @@ impl BoxImpl {
             layout,
             shutdown_token,
             auto_removed: AtomicBool::new(false),
+            pending_logs: Default::default(),
             event_listeners: Vec::new(), // populated from runtime options
             live: OnceCell::new(),
             container_start: Arc::new(OnceCell::new()),
@@ -1524,12 +1526,13 @@ impl BoxImpl {
         state.outbound_policy = persisted.outbound_policy;
         let mut config = self.config.clone();
         config.options.disk_size_gb = persisted.disk_size_gb.or(config.options.disk_size_gb);
-        let builder = BoxBuilder::new(
+        let mut builder = BoxBuilder::new(
             Arc::clone(&self.runtime),
             config,
             state,
             Some(Arc::clone(&self.state)),
         )?;
+        builder.logs = self.pending_logs.lock().take();
         let auto_start = start_container && !self.has_user_main_command();
         let built = builder
             .build(auto_start, self.bootstrap_shutdown_token())

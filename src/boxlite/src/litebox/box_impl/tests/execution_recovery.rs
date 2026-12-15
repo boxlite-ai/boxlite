@@ -46,6 +46,14 @@ impl ExecutionService for ExitRecoveryGuest {
         }))
     }
 
+    type SubscribeLogsStream = futures::stream::Empty<Result<boxlite_shared::LogEvent, Status>>;
+    async fn subscribe_logs(
+        &self,
+        _: Request<tonic::Streaming<boxlite_shared::LogRequest>>,
+    ) -> Result<Response<Self::SubscribeLogsStream>, Status> {
+        panic!("logging is disabled by default")
+    }
+
     type AttachStream =
         Pin<Box<dyn futures::Stream<Item = Result<ExecOutput, Status>> + Send + 'static>>;
 

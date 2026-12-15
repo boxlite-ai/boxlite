@@ -568,6 +568,7 @@ pub struct InitPipelineContext {
     /// The mounts a new VM confirmed at start, published with its live state.
     pub confirmed: std::collections::BTreeMap<String, crate::litebox::mounts::MountProgress>,
     pub guest_session: Option<GuestSession>,
+    pub logs: Option<crate::litebox::logs::LogSender>,
     /// The box's one network backend (set by vmm_spawn on first start/restart, or
     /// by vmm_attach on reattach; moved into LiveState for runtime control).
     pub network_backend: Option<Box<dyn crate::net::NetworkBackend>>,
@@ -613,6 +614,7 @@ impl InitPipelineContext {
             declared: None,
             confirmed: std::collections::BTreeMap::new(),
             guest_session: None,
+            logs: None,
             network_backend: None,
             published_ports: None,
             ca_cert_pem: None,
