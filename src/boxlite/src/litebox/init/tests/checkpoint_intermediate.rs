@@ -138,6 +138,44 @@ async fn checkpoint_reopen_live_delivery_before_running_commit() {
 }
 
 #[tokio::test]
+async fn checkpoint_reopen_cancelled_ready_after_stop_commit() {
+    let home = tempfile::tempdir().unwrap();
+    let runtime = open(home.path());
+    let other = fixture(&runtime, false).await.id().clone();
+    let bx = fixture(&runtime, true).await;
+    let id = bx.id().clone();
+    let dir = bx.layout.checkpoint_dir();
+    let disk = bx.layout.disk_path();
+    drop(CleanupGuard::new(runtime.clone(), id.clone()));
+    assert_eq!(
+        runtime.box_manager.update_box(&id).unwrap().status,
+        BoxStatus::Failed
+    );
+    let staged = [READY, VMSTATE_FILENAME, GUEST_ROOTFS_FILENAME]
+        .map(|name| (name, fs::read(dir.join(name)).unwrap()));
+    bx.stop().await.unwrap();
+    let stopped = runtime.box_manager.update_box(&id).unwrap();
+    assert_eq!(stopped.status, BoxStatus::Stopped);
+    assert!(!stopped.pending_memory_restore);
+    drop((bx, runtime));
+    // Crash boundary: stop committed its DB row but hadn't removed the files.
+    fs::create_dir_all(&dir).unwrap();
+    for (name, bytes) in staged {
+        fs::write(dir.join(name), bytes).unwrap();
+    }
+    let reopened = open(home.path());
+    assert_eq!(
+        reopened.box_manager.update_box(&other).unwrap().status,
+        BoxStatus::Stopped
+    );
+    let state = reopened.box_manager.update_box(&id).unwrap();
+    assert_eq!(state.status, BoxStatus::Stopped);
+    assert!(!state.pending_memory_restore);
+    assert!(!dir.join(READY).exists());
+    assert!(disk.is_file());
+}
+
+#[tokio::test]
 async fn checkpoint_failed_stop_cannot_publish_offline_disk_export() {
     struct Unconfirmed(u32);
     impl VmmHandler for Unconfirmed {

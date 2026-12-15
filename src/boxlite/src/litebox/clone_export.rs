@@ -44,15 +44,26 @@ impl BoxImpl {
     }
 
     pub(super) fn ensure_disk_mutable(&self) -> BoxliteResult<()> {
-        if self.state.read().pending_memory_restore
-            || super::checkpoint::RestoreOwner::read(self.layout.root())?
-                != super::checkpoint::RestoreOwner::None
-        {
+        let (pending_memory_restore, status, pid) = {
+            let state = self.state.read();
+            (state.pending_memory_restore, state.status, state.pid)
+        };
+        if pending_memory_restore {
             return Err(BoxliteError::InvalidState(
                 "disk belongs to a pending checkpoint restore".into(),
             ));
         }
-        Ok(())
+        match super::checkpoint::RestoreOwner::read(self.layout.root())? {
+            super::checkpoint::RestoreOwner::None => Ok(()),
+            super::checkpoint::RestoreOwner::Live(owner)
+                if status == BoxStatus::Running && pid == Some(owner.pid) =>
+            {
+                Ok(())
+            }
+            _ => Err(BoxliteError::InvalidState(
+                "disk belongs to a pending checkpoint restore".into(),
+            )),
+        }
     }
 
     /// Refuse a copy that cannot boot before the caller changes any disk.
