@@ -226,6 +226,24 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
     SUBMIT_BUDGET_MS,
   )
 
+  it('leaves the target unclaimed while a checkpoint owns its sequence', async () => {
+    const box = await parked()
+    const manager = makeManager()
+    await exportBox(manager, box)
+    const checkpoints = dataSource.getRepository(BoxCheckpointState)
+    await checkpoints.insert({ boxId: box.id, activeJobId: randomUUID(), sequence: 7 })
+    await manager.submitMigrationJobs()
+    expect(await jobs.countBy({ type: JobType.IMPORT_BOX })).toBe(0)
+    expect(await migrations.findOneByOrFail({ boxId: box.id })).toMatchObject({
+      runnerId: null,
+      blockReason: 'Box has an active checkpoint job',
+    })
+    await checkpoints.update(box.id, { activeJobId: null })
+    await manager.submitMigrationJobs()
+    const job = await jobs.findOneByOrFail({ type: JobType.IMPORT_BOX })
+    expect(job.getPayload().targetSequence).toBe(8)
+  })
+
   it('pins retry to the same target, archive and sequence and rolls back after a user deletes the source', async () => {
     const box = await parked()
     const manager = makeManager()
@@ -260,6 +278,10 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
     const cleanup = await jobs.findOneByOrFail({ type: JobType.ROLLBACK_EXPORT_BOX })
     expect(cleanup.runnerId).toBe(drainingRunnerId)
     expect(cleanup.getPayload().arcPath).toBe(req.archive.arcPath)
+    await jobs.update(cleanup.id, { status: JobStatus.COMPLETED, completedAt: new Date() })
+    await manager.submitRollbackJobs()
+    await manager.submitRollbackJobs()
+    expect(await migrations.findOneBy({ boxId: box.id })).toBeNull()
   })
 
   it('reclaims the pinned target when an import fails after drain cancellation', async () => {

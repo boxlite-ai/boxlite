@@ -42,7 +42,10 @@ function sourceBox() {
     update: jest.fn(),
     findOneByOrFail: async () => ({ id: m.activeJobId }),
   }
-  const db = { getRepository: () => ({ find: async () => [m] }), transaction: async (f: Function) => f(em) }
+  const db = {
+    getRepository: () => ({ find: async () => [m] }),
+    transaction: <T>(run: (manager: typeof em) => Promise<T>) => run(em),
+  }
   const jobs = { createJob: jest.fn(async () => ({ id: 'export', runnerId: 'a' })), notifyRunner: jest.fn() }
   const receiver = { handleJobCompletion: jest.fn() }
   const config = { get: jest.fn(() => 'gs://test-bucket/captures/') }

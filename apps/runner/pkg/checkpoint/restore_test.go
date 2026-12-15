@@ -503,6 +503,57 @@ func TestCheckpointRestoreCreateAndInputBoundaries(t *testing.T) {
 	}
 }
 
+func TestMigrationCancellationPreservesPublishedDiskAndRejectsConflictingDelivery(t *testing.T) {
+	restorer, req, native, _ := recoveryHarness(t)
+	native.current = nil
+	req.Mode, req.OperationID = "create", req.Archive.CheckpointID
+	accepted, err := restorer.Restore(t.Context(), req, uuid.NewString())
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease, err := restorer.Operations.Lock(t.Context(), req.Target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Close()
+
+	for _, change := range []string{"sequence", "mode", "operation", "collision"} {
+		invalid := req
+		switch change {
+		case "sequence":
+			invalid.Sequence = 0
+		case "mode":
+			invalid.Mode = "recover"
+		case "operation":
+			invalid.OperationID = uuid.NewString()
+		case "collision":
+			invalid.OperationID = uuid.NewString()
+			invalid.Archive.CheckpointID = invalid.OperationID
+		}
+		if err := lease.CancelMigration(invalid); err == nil {
+			t.Fatalf("accepted invalid cancellation: %s", change)
+		}
+	}
+	next := req
+	next.Sequence++
+	next.OperationID = uuid.NewString()
+	next.Archive.CheckpointID = next.OperationID
+	for _, cancel := range []RestoreRequest{next, next, req} {
+		if err := lease.CancelMigration(cancel); err != nil {
+			t.Fatal(err)
+		}
+		if id, err := restorer.Operations.Resolve(req.Target); err != nil || id != accepted.NativeID {
+			t.Fatalf("cancellation lost the published disk: %s %v", id, err)
+		}
+	}
+	if err := os.WriteFile(lease.path, []byte("corrupt"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := lease.CancelMigration(next); err == nil {
+		t.Fatal("cancellation replaced a corrupt journal")
+	}
+}
+
 func TestMigrationRollbackFencesDelayedCreateBeforeItReachesTheRunner(t *testing.T) {
 	restorer, req, native, _ := recoveryHarness(t)
 	native.current = nil

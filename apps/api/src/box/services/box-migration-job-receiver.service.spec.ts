@@ -58,7 +58,8 @@ function importReceipt() {
     save: jest.fn(),
   }
   const cache = { invalidateAndWait: jest.fn() }
-  const receiver = new BoxMigrationJobReceiver({ transaction: (f: Function) => f(manager) } as any, cache as any)
+  const db = { transaction: <T>(run: (em: typeof manager) => Promise<T>) => run(manager) }
+  const receiver = new BoxMigrationJobReceiver(db as any, cache as any)
   const job = new Job({
     id: 'job',
     type: JobType.IMPORT_BOX,

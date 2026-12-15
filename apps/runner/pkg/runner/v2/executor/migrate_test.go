@@ -123,7 +123,7 @@ func (f *fakeBackend) Ping(context.Context) error {
 	return fmt.Errorf("Ping must not be called by a migration job")
 }
 
-// fakeArchiveStore stands in for the S3 bucket the archive travels through.
+// fakeArchiveStore records transfers without contacting cloud storage.
 type fakeArchiveStore struct {
 	calls *callLog
 
@@ -380,5 +380,60 @@ func TestMigrationRollbackFencesExportThatHasNotArrived(t *testing.T) {
 	}
 	if _, err := h.executor.exportBox(t.Context(), job); err == nil {
 		t.Fatal("delayed export recreated the archive")
+	}
+}
+
+func TestMigrationRejectsInvalidJobsBeforeSideEffects(t *testing.T) {
+	for _, kind := range []apiclient.JobType{
+		apiclient.JOBTYPE_EXPORT_BOX, apiclient.JOBTYPE_IMPORT_BOX,
+		apiclient.JOBTYPE_ROLLBACK_IMPORT_BOX, apiclient.JOBTYPE_ROLLBACK_EXPORT_BOX,
+		apiclient.JOBTYPE_DISCARD_EXPORTED_BOX,
+	} {
+		t.Run(string(kind), func(t *testing.T) {
+			h, backend, _ := checkpointHarness(t)
+			ref := checkpoint.Reference{CheckpointID: uuid.NewString(), ExportJobID: uuid.NewString(), SourceBoxID: testBoxId, ArcPath: "gs://bucket/migrations/capture.boxlite"}
+			var payload any = ref
+			if kind == apiclient.JOBTYPE_IMPORT_BOX || kind == apiclient.JOBTYPE_ROLLBACK_IMPORT_BOX {
+				payload = checkpoint.RestoreRequest{OperationID: ref.CheckpointID, Sequence: 1, Target: testBoxId, Mode: "create", Archive: checkpoint.Artifact{Reference: ref}}
+			}
+			backend.restore = func(context.Context, checkpoint.RestoreRequest, string, checkpoint.Artifacts, storage.ArchiveStore) (checkpoint.RestoreResult, error) {
+				t.Fatal("invalid request reached the restorer")
+				return checkpoint.RestoreResult{}, nil
+			}
+			reject := func(job *apiclient.Job, reason string) {
+				t.Helper()
+				if _, err := h.executor.executeJob(t.Context(), job); err == nil || !strings.Contains(err.Error(), reason) {
+					t.Fatalf("expected %q, got %v", reason, err)
+				}
+				if calls := h.calls.snapshot(); len(calls) != 0 {
+					t.Fatalf("rejected job had side effects: %v", calls)
+				}
+			}
+			job := migrationJob(t, kind, payload)
+			job.SetPayload("{")
+			reject(job, "unmarshal")
+			job = migrationJob(t, kind, payload)
+			job.ResourceType = "BOX"
+			reject(job, "invalid migration")
+			job.ResourceType = "BACKUP"
+			if kind != apiclient.JOBTYPE_ROLLBACK_IMPORT_BOX {
+				h.executor.archiveStore = nil
+				reject(job, "must be configured")
+				h.executor.archiveStore = h.store
+			}
+			if kind != apiclient.JOBTYPE_DISCARD_EXPORTED_BOX && kind != apiclient.JOBTYPE_ROLLBACK_EXPORT_BOX {
+				h.executor.backend = h.backend
+				reject(job, "backend cannot")
+			}
+		})
+	}
+}
+
+func TestMigrationRequiresNativeIdentityBeforeUpload(t *testing.T) {
+	h, _, _ := checkpointHarness(t)
+	ref := checkpoint.Reference{CheckpointID: uuid.NewString(), SourceBoxID: testBoxId, ArcPath: "gs://bucket/migrations/capture.boxlite"}
+	_, err := h.executor.exportBox(t.Context(), migrationJob(t, apiclient.JOBTYPE_EXPORT_BOX, ref))
+	if err == nil || !strings.Contains(err.Error(), "native box ID") || h.store.uploadedKey != "" {
+		t.Fatalf("export without identity: upload=%q err=%v", h.store.uploadedKey, err)
 	}
 }

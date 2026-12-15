@@ -1410,8 +1410,17 @@ the checkpoint restore journal in create mode and returns the operation ID,
 sequence and target native ID. Both jobs require the `checkpoint-migration`
 poll capability.
 
-The source retains its archive until migration cleanup. A
-rollback fences delayed exports and imports before removing their artifacts.
+The source retains its archive until migration cleanup. Rollback blocks late
+exports and imports before removing their artifacts.
+
+Cleanup looks up the
+captured native ID on the source and the operation-specific candidate name on
+the target. A retry must leave any newer disk for the same public Box intact.
+
+Run `make test:integration:runner FILTER='^TestMigrationNativeDiskAcrossIndependentRunners$'`
+from the repository root on a host that supports the native runtime. The test
+compares disk digests across two Runner homes, replays the import, then checks
+source cleanup and target rollback without starting a guest.
 
 Checkpoint downloads stay under the fixed
 `<BOXLITE_HOME_DIR>/work/checkpoints/<checkpoint-id>/` root, in a private

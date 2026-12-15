@@ -22,6 +22,7 @@ import (
 	sdk "github.com/boxlite-ai/boxlite/sdks/go"
 	"github.com/boxlite-ai/runner/pkg/api/dto"
 	"github.com/boxlite-ai/runner/pkg/checkpoint"
+	"github.com/google/uuid"
 )
 
 func checkpointRESTClient(t *testing.T, handler http.HandlerFunc) *Client {
@@ -228,6 +229,69 @@ func TestCheckpointClientLifecycleUsesNativeRESTUnderTargetLease(t *testing.T) {
 
 func checkpointWireBox(id, name, state, image string) string {
 	return fmt.Sprintf(`{"box_id":%q,"name":%q,"status":%q,"image":%q,"cpus":1,"memory_mib":128,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"}`, id, name, state, image)
+}
+
+func TestMigrationCleanupRemovesOnlyTheIdentifiedDisk(t *testing.T) {
+	ctx := t.Context()
+	operation := uuid.NewString()
+	target := uuid.NewString()
+	req := checkpoint.RestoreRequest{
+		Target: target, OperationID: operation, Sequence: 1, Mode: "create",
+		PlatformEnv: map[string]string{"BOXLITE_BOX_ID": target},
+		Archive: checkpoint.Artifact{
+			Reference: checkpoint.Reference{CheckpointID: operation, ExportJobID: uuid.NewString(), SourceBoxID: target, ArcPath: "gs://bucket/disk"},
+			SizeBytes: 1, SHA256: strings.Repeat("a", 64), PinnedImage: "app@sha256:" + strings.Repeat("b", 64),
+		},
+	}
+	var removed atomic.Int32
+	client := checkpointRESTClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Method + " " + r.URL.Path {
+		case "GET /v1/boxes/checkpoint-" + operation:
+			_, _ = io.WriteString(w, checkpointWireBox("candidate", "checkpoint-"+operation, "stopped", "app"))
+		case "DELETE /v1/boxes/candidate":
+			removed.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+		case "GET /v1/boxes/" + target:
+			_, _ = io.WriteString(w, checkpointWireBox(target, "source", "stopped", "app"))
+		case "DELETE /v1/boxes/" + target:
+			removed.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+		case "GET /v1/boxes/absent":
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, `{"error":{"code":"not_found","message":"gone"}}`)
+		case "GET /v1/boxes/unavailable":
+			w.WriteHeader(http.StatusConflict)
+			_, _ = io.WriteString(w, `{"error":{"code":"invalid_state","message":"lookup failed"}}`)
+		default:
+			t.Errorf("unexpected cleanup request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	})
+	if err := client.CancelMigration(ctx, req); err != nil || removed.Load() != 1 {
+		t.Fatalf("candidate cleanup: removed=%d, err=%v", removed.Load(), err)
+	}
+	if err := client.DiscardMigrationSource(ctx, target, "absent"); err != nil {
+		t.Fatalf("repeated discard: %v", err)
+	}
+	if err := client.DiscardMigrationSource(ctx, target, "unavailable"); err == nil {
+		t.Fatal("lookup failure was treated as absence")
+	}
+	req.Sequence = 0
+	if err := client.CancelMigration(ctx, req); err == nil || removed.Load() != 1 {
+		t.Fatalf("invalid cancellation: removed=%d, err=%v", removed.Load(), err)
+	}
+	if err := client.DiscardMigrationSource(ctx, target, target); err != nil || removed.Load() != 2 {
+		t.Fatalf("source cleanup: removed=%d, err=%v", removed.Load(), err)
+	}
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := client.CancelMigration(cancelled, req); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled rollback: %v", err)
+	}
+	if err := client.DiscardMigrationSource(cancelled, target, "candidate"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled discard: %v", err)
+	}
 }
 
 func TestCheckpointNativeAdapterLookupAndRemoval(t *testing.T) {
