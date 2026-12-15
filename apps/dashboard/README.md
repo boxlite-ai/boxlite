@@ -368,21 +368,29 @@ Box delete and stop record the Box's ID even when the caller names the Box.
 Rows show time, actor, a verb such as **Created** or **Invited**, the target type and ID,
 and **Succeeded**, **Failed**, or **Unknown** for a request still running or one that ended
 without a recorded status. Targets are plain text, not links: a deleted Box has no page,
-and its history stays readable here by ID. Clicking a row opens a side panel with the
-event's details: source, IP address, user agent, copyable target and event IDs, the error for a
-failure, and the request fields the API recorded, with secret values already masked.
+and its history stays readable here by ID. Clicking a row or its **View details** button opens
+a side panel with the event's details: source, IP address, user agent, copyable target
+identifier (**API key name** for API key events, **Target ID** otherwise) and event ID, the
+error for a failure, and the request fields the API recorded, with secret values already masked.
+Empty permission or assigned-role lists are shown as **None**, and API key creation without an
+explicit `permissions` field is labeled **Default** when request metadata is present.
 Both entries need the `read:audit_logs` permission; members without it see neither, and
 opening either URL directly shows a request to ask an administrator instead of a failed read.
 
 Filters narrow from a time range to a resource type, then to that type's actions and one
 resource ID (or key name for API keys), all drawn from the same list and sent as `targetType`,
-`action` and `targetId`. Changing the filter scope drops previous rows while the new query loads
-and closes any open event details; paging within the same scope keeps the current rows until the
-next page arrives. Changing the type clears its action and ID; the ID applies after typing pauses.
-The Box tab fixes the type and ID, so it offers only actions, and the Box's Refresh button reloads
-its events. Pages hold 25 events; the table scrolls inside the page so the pager stays in view,
-and a new page or filter returns it to the first row. `start:mock` serves events of every shown
-type across several pages.
+`action` and `targetId`. API key names are unique per user within an organization rather than
+organization-wide, so filtering by a key name can combine events from different members' keys.
+Historical name-based Box deletes and failed stops stored the supplied Box name instead of the
+Box ID; exact Box ID searches omit those older records, which can still be found by searching
+their stored name in the organization Audit view. Changing the filter scope drops previous rows
+while the new query loads and closes any open event details; paging within the same scope keeps
+the current rows until the next page arrives. Changing the type clears its action and ID; the ID
+applies after typing pauses. The Box tab fixes the type and ID, so it offers only actions, and
+the Box's Refresh button reloads its events. Pages hold 25 events; the table scrolls inside the
+page so the pager stays in view, and a new page or filter returns it to the first row. Direct
+jumps past OpenSearch's 10,000-hit offset window are disabled until cursor pagination reaches
+the adjacent page. `start:mock` serves events of every shown type across several pages.
 
 ## ASCII action buttons
 

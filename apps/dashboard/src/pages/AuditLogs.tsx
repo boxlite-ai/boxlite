@@ -39,6 +39,12 @@ const AUDIT_LOG_QUICK_RANGES: QuickRangesConfig = {
 
 const ALL = 'all'
 const TARGET_ID_DEBOUNCE_MS = 300
+const MAX_OFFSET_PAGINATION_LIMIT = 10_000
+
+/** Matches the OpenSearch adapter's offset window, including its +1 lookahead hit. */
+function isWithinOffsetWindow(pageIndex: number, pageSize: number): boolean {
+  return pageIndex * pageSize + pageSize + 1 <= MAX_OFFSET_PAGINATION_LIMIT
+}
 
 function getTargetFilterInput(type: ConsoleAuditTarget) {
   const kind = type === 'api_key' ? 'name' : 'ID'
@@ -234,6 +240,9 @@ function AuditLogsContent({ target, refreshSignal = 0 }: AuditLogsViewProps) {
       }
 
       if (Math.abs(pageDelta) > 1) {
+        if (!isWithinOffsetWindow(pageIndex, pageSize)) {
+          return
+        }
         setOffsetPage(pageIndex, pageSize)
         return
       }
@@ -303,6 +312,11 @@ function AuditLogsContent({ target, refreshSignal = 0 }: AuditLogsViewProps) {
     },
     [resetPagination],
   )
+
+  const lastPageIndex = Math.max(0, data.totalPages - 1)
+  const canGoLast =
+    isWithinOffsetWindow(lastPageIndex, pagination.pageSize) ||
+    (lastPageIndex === pagination.pageIndex + 1 && Boolean(data.nextToken))
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-4">
@@ -388,6 +402,7 @@ function AuditLogsContent({ target, refreshSignal = 0 }: AuditLogsViewProps) {
         showTarget={!target}
         resetScrollKey={JSON.stringify(queryParams)}
         filterScopeKey={filterScopeKey}
+        canGoLast={canGoLast}
       />
     </div>
   )

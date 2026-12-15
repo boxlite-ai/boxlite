@@ -75,13 +75,22 @@ describe('AuditLogsView', () => {
     expect(state.getOrganizationAuditLogs).not.toHaveBeenCalled()
   })
 
+  function requireElement<T>(value: T | null | undefined, description: string): T {
+    if (value == null) throw new Error(`Missing ${description}`)
+    return value
+  }
+
   it('narrows the organization logs to the chosen resource type', async () => {
     await render()
-    const trigger = document.querySelector<HTMLElement>('[role="combobox"][aria-label="Resource type"]')!
+    const trigger = requireElement(
+      document.querySelector<HTMLElement>('[role="combobox"][aria-label="Resource type"]'),
+      'Resource type combobox',
+    )
     await act(async () => trigger.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true })))
-    const option = [...document.querySelectorAll<HTMLElement>('[role="option"]')].find(
-      (item) => item.textContent === 'API key',
-    )!
+    const option = requireElement(
+      [...document.querySelectorAll<HTMLElement>('[role="option"]')].find((item) => item.textContent === 'API key'),
+      'API key option',
+    )
     await act(async () => option.click())
     await act(async () => vi.waitFor(() => expect(state.getOrganizationAuditLogs).toHaveBeenCalledTimes(2)))
     expect(state.getOrganizationAuditLogs).toHaveBeenLastCalledWith(
@@ -99,11 +108,15 @@ describe('AuditLogsView', () => {
   })
 
   async function choose(label: string, option: string) {
-    const trigger = document.querySelector<HTMLElement>(`[role="combobox"][aria-label="${label}"]`)!
+    const trigger = requireElement(
+      document.querySelector<HTMLElement>(`[role="combobox"][aria-label="${label}"]`),
+      `${label} combobox`,
+    )
     await act(async () => trigger.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true })))
-    const item = [...document.querySelectorAll<HTMLElement>('[role="option"]')].find(
-      (node) => node.textContent === option,
-    )!
+    const item = requireElement(
+      [...document.querySelectorAll<HTMLElement>('[role="option"]')].find((node) => node.textContent === option),
+      `${option} option`,
+    )
     await act(async () => item.click())
   }
 
@@ -114,10 +127,17 @@ describe('AuditLogsView', () => {
 
     await choose('Resource type', 'Box')
     await choose('Action', 'Deleted')
-    const input = document.querySelector<HTMLInputElement>('input[aria-label="Resource ID"]')!
+    const input = requireElement(
+      document.querySelector<HTMLInputElement>('input[aria-label="Resource ID"]'),
+      'Resource ID input',
+    )
     expect(input.placeholder).toBe('Box ID')
+    const setValue = requireElement(
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set,
+      'HTMLInputElement value setter',
+    )
     await act(async () => {
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, ' box-9 ')
+      setValue.call(input, ' box-9 ')
       input.dispatchEvent(new Event('input', { bubbles: true }))
     })
     await act(async () => new Promise((resolve) => setTimeout(resolve, 400)))
@@ -199,9 +219,12 @@ describe('AuditLogsView', () => {
     await choose('Resource type', 'Box')
     await act(async () => vi.waitFor(() => expect(state.getOrganizationAuditLogs).toHaveBeenCalledTimes(2)))
 
-    const refreshButton = document.querySelector<HTMLButtonElement>('button[aria-label="Refresh"]')
-    expect(refreshButton).not.toBeNull()
-    await act(async () => refreshButton!.click())
+    const refreshButton = requireElement(
+      document.querySelector<HTMLButtonElement>('button[aria-label="Refresh"]'),
+      'Refresh button',
+    )
+    await act(async () => vi.waitFor(() => expect(refreshButton.disabled).toBe(false)))
+    await act(async () => refreshButton.click())
     await act(async () => vi.waitFor(() => expect(state.getOrganizationAuditLogs).toHaveBeenCalledTimes(3)))
     expect(state.getOrganizationAuditLogs).toHaveBeenLastCalledWith(
       'org-1',
@@ -292,5 +315,140 @@ describe('AuditLogsView', () => {
       'box-1',
       undefined,
     )
+  })
+
+  it('disables Last beyond the 10,000-hit offset window and steps with cursor on Next', async () => {
+    const makeItem = (n: number) => ({
+      id: `evt-${n}`,
+      actorId: 'user-1',
+      actorEmail: 'alice@example.com',
+      action: 'create',
+      targetType: 'box',
+      targetId: `box-${n}`,
+      statusCode: 201,
+      createdAt: '2026-12-01T00:00:00.000Z',
+    })
+    state.getOrganizationAuditLogs
+      .mockReset()
+      .mockResolvedValueOnce({
+        data: { items: [makeItem(1)], total: 10_000, page: 1, totalPages: 400 },
+      })
+      .mockResolvedValueOnce({
+        data: { items: [makeItem(2)], total: 10_000, page: 2, totalPages: 400, nextToken: 'cursor-page-3' },
+      })
+      .mockResolvedValueOnce({
+        data: { items: [makeItem(3)], total: 10_000, page: 3, totalPages: 400 },
+      })
+
+    await render()
+    await act(async () => vi.waitFor(() => expect(host.textContent).toContain('box-1')))
+    expect(host.textContent).toContain('Page 1 of 400')
+
+    const lastButton = requireElement(host.querySelector<HTMLButtonElement>('button[title="Last"]'), 'Last button')
+    const nextButton = requireElement(host.querySelector<HTMLButtonElement>('button[title="Next"]'), 'Next button')
+    expect(lastButton.disabled).toBe(true)
+    expect(nextButton.disabled).toBe(false)
+
+    await act(async () => nextButton.click())
+    await act(async () => vi.waitFor(() => expect(host.textContent).toContain('box-2')))
+    expect(state.getOrganizationAuditLogs).toHaveBeenLastCalledWith(
+      'org-1',
+      2,
+      25,
+      undefined,
+      undefined,
+      undefined,
+      true,
+      undefined,
+      undefined,
+      undefined,
+    )
+
+    await act(async () =>
+      requireElement(host.querySelector<HTMLButtonElement>('button[title="Next"]'), 'Next button').click(),
+    )
+    await act(async () => vi.waitFor(() => expect(host.textContent).toContain('box-3')))
+    expect(state.getOrganizationAuditLogs).toHaveBeenLastCalledWith(
+      'org-1',
+      3,
+      25,
+      undefined,
+      undefined,
+      'cursor-page-3',
+      true,
+      undefined,
+      undefined,
+      undefined,
+    )
+  })
+
+  it('allows Last up to page 399 when the last page still fits in the 10,000-hit window', async () => {
+    const sampleItem = {
+      id: 'evt-1',
+      actorId: 'user-1',
+      actorEmail: 'alice@example.com',
+      action: 'create',
+      targetType: 'box',
+      targetId: 'box-1',
+      statusCode: 201,
+      createdAt: '2026-12-01T00:00:00.000Z',
+    }
+    state.getOrganizationAuditLogs
+      .mockReset()
+      .mockResolvedValueOnce({
+        data: { items: [sampleItem], total: 9_975, page: 1, totalPages: 399 },
+      })
+      .mockResolvedValueOnce({
+        data: { items: [sampleItem], total: 9_975, page: 399, totalPages: 399 },
+      })
+
+    await render()
+    await act(async () => vi.waitFor(() => expect(host.textContent).toContain('Page 1 of 399')))
+
+    const lastButton = requireElement(host.querySelector<HTMLButtonElement>('button[title="Last"]'), 'Last button')
+    expect(lastButton.disabled).toBe(false)
+
+    await act(async () => lastButton.click())
+    await act(async () => vi.waitFor(() => expect(state.getOrganizationAuditLogs).toHaveBeenCalledTimes(2)))
+    expect(state.getOrganizationAuditLogs).toHaveBeenLastCalledWith(
+      'org-1',
+      399,
+      25,
+      undefined,
+      undefined,
+      undefined,
+      true,
+      undefined,
+      undefined,
+      undefined,
+    )
+  })
+
+  it('opens event details from a focusable View details button on each row', async () => {
+    const boxEvent = {
+      id: 'evt-kbd-1',
+      actorId: 'user-1',
+      actorEmail: 'alice@example.com',
+      action: 'create',
+      targetType: 'box',
+      targetId: 'box-7',
+      statusCode: 201,
+      createdAt: '2026-12-02T00:00:00.000Z',
+    }
+    state.getOrganizationAuditLogs
+      .mockReset()
+      .mockResolvedValueOnce({ data: { items: [boxEvent], total: 1, page: 1, totalPages: 1 } })
+
+    await render()
+    await act(async () => vi.waitFor(() => expect(host.textContent).toContain('box-7')))
+
+    const viewButton = requireElement(
+      [...host.querySelectorAll<HTMLButtonElement>('tbody button')].find((button) =>
+        button.textContent?.includes('View details'),
+      ),
+      'View details button',
+    )
+    await act(async () => viewButton.click())
+    expect(document.body.textContent).toContain('evt-kbd-1')
   })
 })

@@ -405,10 +405,11 @@ export class AuditOpenSearchStorageAdapter implements AuditLogStorageAdapter, On
     nextToken?: string,
   ): Search_RequestBody {
     const size = limit
+    const requestedSize = size + 1 // Request one extra to check if there are more results
     const searchBody: Search_RequestBody = {
       query,
       sort: [{ createdAt: { order: 'desc' } }, { id: { order: 'desc' } }],
-      size: size + 1, // Request one extra to check if there are more results
+      size: requestedSize,
     }
 
     if (nextToken) {
@@ -421,11 +422,11 @@ export class AuditOpenSearchStorageAdapter implements AuditLogStorageAdapter, On
         throw new BadRequestException(`Invalid nextToken provided: ${nextToken}`)
       }
     } else {
-      // Offset-based pagination - only use when within safe limits
+      // Offset-based pagination - only use when within safe limits (including the lookahead hit)
       const from = (page - 1) * limit
-      if (from + size <= MAX_OFFSET_PAGINATION_LIMIT) {
+      if (from + requestedSize <= MAX_OFFSET_PAGINATION_LIMIT) {
         searchBody.from = from
-        this.logger.debug(`Using offset-based pagination: from=${from}, size=${size + 1}`)
+        this.logger.debug(`Using offset-based pagination: from=${from}, size=${requestedSize}`)
       } else {
         throw new BadRequestException(
           `Offset-based pagination not supported for page ${page} with limit ${limit}. Please use cursor-based pagination with nextToken parameter instead.`,
@@ -461,7 +462,7 @@ export class AuditOpenSearchStorageAdapter implements AuditLogStorageAdapter, On
     let nextTokenResult: string | undefined
     const currentOffset = nextToken ? 0 : (page - 1) * limit // If using cursor, we don't know the exact offset
     const nextPageOffset = currentOffset + limit
-    const wouldExceedLimit = nextPageOffset >= MAX_OFFSET_PAGINATION_LIMIT
+    const wouldExceedLimit = nextPageOffset + limit + 1 > MAX_OFFSET_PAGINATION_LIMIT
 
     // Only generate nextToken if we're already using cursor pagination OR if the next page would exceed the limit
     if (hasMore && items.length > 0 && (nextToken || wouldExceedLimit)) {

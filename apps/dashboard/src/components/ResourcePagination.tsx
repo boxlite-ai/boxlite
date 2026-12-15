@@ -17,6 +17,7 @@ export function ResourcePagination({
   isPageFetching = false,
   itemRangeLabel,
   showPageSizeSelector = true,
+  canGoLast = true,
   onPaginationChange,
 }: {
   pageIndex: number
@@ -27,6 +28,7 @@ export function ResourcePagination({
   isPageFetching?: boolean
   itemRangeLabel: ReactNode
   showPageSizeSelector?: boolean
+  canGoLast?: boolean
   onPaginationChange: (pagination: { pageIndex: number; pageSize: number }) => void
 }) {
   const canPrev = pageIndex > 0
@@ -91,7 +93,11 @@ export function ResourcePagination({
             <PagerButton disabled={isPagingLocked || !canNext} title="Next" onClick={() => goTo(pageIndex + 1)}>
               <ChevronRight className="size-3.5" />
             </PagerButton>
-            <PagerButton disabled={isPagingLocked || !canNext} title="Last" onClick={() => goTo(pageCount - 1)}>
+            <PagerButton
+              disabled={isPagingLocked || !canNext || !canGoLast}
+              title="Last"
+              onClick={() => goTo(pageCount - 1)}
+            >
               <ChevronsRight className="size-3.5" />
             </PagerButton>
           </>

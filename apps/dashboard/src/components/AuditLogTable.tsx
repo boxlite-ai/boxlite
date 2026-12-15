@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { AsciiButton } from '@/components/ascii'
 import { Pagination } from '@/components/Pagination'
 import { TableEmptyState } from '@/components/TableEmptyState'
 import { Skeleton } from '@/components/ui/skeleton'
@@ -33,6 +34,8 @@ interface Props {
   resetScrollKey?: string
   /** Clear any open event details whenever the filter scope changes. */
   filterScopeKey?: string
+  /** Disable jumping directly to the last page when it lies past the offset pagination window. */
+  canGoLast?: boolean
 }
 
 export function AuditLogTable({
@@ -46,9 +49,10 @@ export function AuditLogTable({
   showTarget = true,
   resetScrollKey,
   filterScopeKey,
+  canGoLast,
 }: Props) {
-  const columns = getColumns(showTarget)
   const [selectedLog, setSelectedLog] = useState<AuditLog | null>(null)
+  const columns = getColumns(showTarget, setSelectedLog)
   useEffect(() => {
     setSelectedLog(null)
   }, [filterScopeKey])
@@ -147,6 +151,7 @@ export function AuditLogTable({
         entityName="Events"
         totalItems={totalItems}
         showPageSizeSelector={false}
+        canGoLast={canGoLast}
       />
       <AuditLogDetailsSheet log={selectedLog} onOpenChange={(open) => !open && setSelectedLog(null)} />
     </div>
@@ -194,7 +199,7 @@ function TargetCell({ log }: { log: AuditLog }) {
   )
 }
 
-const getColumns = (showTarget: boolean): ColumnDef<AuditLog>[] => {
+const getColumns = (showTarget: boolean, onViewDetails: (log: AuditLog) => void): ColumnDef<AuditLog>[] => {
   const columns: ColumnDef<AuditLog>[] = [
     {
       header: 'Time',
@@ -248,6 +253,26 @@ const getColumns = (showTarget: boolean): ColumnDef<AuditLog>[] => {
       header: 'Result',
       size: 110,
       cell: ({ row }) => <ResultLabel log={row.original} className="font-medium" />,
+    },
+    {
+      id: 'details',
+      header: '',
+      size: 108,
+      cell: ({ row }) => (
+        <div className="flex justify-end">
+          <AsciiButton
+            type="button"
+            variant="quiet"
+            size="sm"
+            onClick={(event) => {
+              event.stopPropagation()
+              onViewDetails(row.original)
+            }}
+          >
+            View details
+          </AsciiButton>
+        </div>
+      ),
     },
   ]
 

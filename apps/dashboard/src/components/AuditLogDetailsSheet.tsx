@@ -34,10 +34,14 @@ function humanize(key: string): string {
   return words.charAt(0).toUpperCase() + words.slice(1)
 }
 
+const EMPTY_LIST_LABEL_KEYS = new Set(['permissions', 'assignedRoleIds'])
+
 function formatDetail(key: string, value: unknown): string | undefined {
-  if (value === null || value === undefined || (Array.isArray(value) && value.length === 0)) return undefined
-  if (Array.isArray(value))
+  if (value === null || value === undefined) return undefined
+  if (Array.isArray(value)) {
+    if (value.length === 0) return EMPTY_LIST_LABEL_KEYS.has(key) ? 'None' : undefined
     return value.map((item) => (typeof item === 'object' ? JSON.stringify(item) : String(item))).join(', ')
+  }
   // Masked maps such as env only carry meaningful keys.
   if (key === 'env' && typeof value === 'object') return Object.keys(value).join(', ')
   if (typeof value === 'object')
@@ -50,14 +54,22 @@ function formatDetail(key: string, value: unknown): string | undefined {
 /** Request fields the AuditInterceptor stored, flattened into label/value rows. */
 function getDetails(log: AuditLog): [string, string][] {
   const metadata = (log.metadata ?? {}) as Record<string, unknown>
-  const fields = (metadata.body && typeof metadata.body === 'object' ? metadata.body : metadata) as Record<
-    string,
-    unknown
-  >
-  return Object.entries(fields).flatMap(([key, value]) => {
+  const hasBody = Boolean(metadata.body && typeof metadata.body === 'object' && !Array.isArray(metadata.body))
+  const fields = (hasBody ? metadata.body : metadata) as Record<string, unknown>
+  const hasRequestMetadata = hasBody || Object.keys(fields).length > 0
+  const rows: [string, string][] = Object.entries(fields).flatMap(([key, value]) => {
     const formatted = formatDetail(key, value)
     return formatted === undefined ? [] : [[DETAIL_LABELS[key] ?? humanize(key), formatted]]
   })
+  if (
+    log.targetType === 'api_key' &&
+    log.action === 'create' &&
+    hasRequestMetadata &&
+    fields.permissions === undefined
+  ) {
+    rows.push(['Permissions', 'Default'])
+  }
+  return rows
 }
 
 function consoleEvent(log: AuditLog) {
@@ -122,6 +134,8 @@ export function AuditLogDetailsSheet({
   if (!log) return null
 
   const details = getDetails(log)
+  const targetIdentifierLabel = log.targetType === 'api_key' ? 'API key name' : 'Target ID'
+  const targetIdentifierCopyLabel = log.targetType === 'api_key' ? 'API key name' : 'target ID'
 
   return (
     <Sheet open onOpenChange={onOpenChange}>
@@ -146,8 +160,8 @@ export function AuditLogDetailsSheet({
             {log.userAgent && <Field label="User agent">{log.userAgent}</Field>}
             {log.targetType && <Field label="Target">{getTargetLabel(log)}</Field>}
             {log.targetId && (
-              <Field label="Target ID">
-                <CopyableValue value={log.targetId} label="target ID" />
+              <Field label={targetIdentifierLabel}>
+                <CopyableValue value={log.targetId} label={targetIdentifierCopyLabel} />
               </Field>
             )}
             <Field label="Result">
