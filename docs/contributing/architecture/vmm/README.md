@@ -710,7 +710,7 @@ exercise the same restore paths under coverage.
 - **The native adapter** (`src/boxlite/src/vmm/native/`, Linux x86_64, feature
   `native`, registered through `inventory` like `krun/`) is strict like libkrun:
   a request it cannot serve fails `create` with `Unsupported` (no kernel, a
-  non-ELF kernel, a virtio-fs root, checkpoint restore). It converts filesystem
+  non-ELF kernel, a virtio-fs root). It converts filesystem
   shares, the Linux gvproxy endpoint and host Unix RPC/ready sockets into device
   configuration. It takes its kernel from `InstanceSpec.kernel`, preserves disk
   attach order (`vda` container, `vdb` guest root), and defaults to `console=hvc0`.
