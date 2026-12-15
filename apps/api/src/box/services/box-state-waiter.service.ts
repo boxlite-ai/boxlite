@@ -278,7 +278,7 @@ export class BoxStateWaiterService implements OnModuleInit, OnModuleDestroy {
   }
 
   @WithInstrumentation('box.state_wait_dto')
-  private async toBoxDto(box: Box, options: { lastActivityAt?: Date } = {}): Promise<BoxDto> {
+  private async toBoxDto(box: Box, options: { lastActivityAt?: Date | null } = {}): Promise<BoxDto> {
     return this.boxService.toBoxDto(box, options)
   }
 
@@ -331,21 +331,22 @@ export class BoxStateWaiterService implements OnModuleInit, OnModuleDestroy {
       this.logger.warn(`Failed to read box ${boxId} at the state wait deadline: ${error}`)
     }
 
-    if (box) {
-      if (box.state === targetState) {
-        const dto = await this.toBoxDto(box, { lastActivityAt: recoveryBox ? undefined : box.updatedAt })
-        return { dto, reached: true }
-      }
-      this.assertNotFailed(box.id, box.state, box.errorReason, Boolean(recoveryBox))
-    }
+    const reached = box?.state === targetState
+    if (box && !reached) this.assertNotFailed(box.id, box.state, box.errorReason, Boolean(recoveryBox))
+
     if (recoveryBox) {
       const observed = box ?? latestBox
-      return { dto: observed ? await this.toBoxDto(observed) : recoveryBox, reached: false }
+      if (!observed) return { dto: recoveryBox, reached: false }
+      const lastActivityAt = recoveryBox.lastActivityAt ? new Date(recoveryBox.lastActivityAt) : null
+      return { dto: await this.toBoxDto(observed, { lastActivityAt }), reached }
     }
 
     const message = `Timed out waiting for box ${boxId} to reach ${targetState}`
     if (box) {
-      const dto = await this.toBoxDto(box).catch((error) => {
+      const options = { lastActivityAt: box.updatedAt }
+      if (reached) return { dto: await this.toBoxDto(box, options), reached }
+
+      const dto = await this.toBoxDto(box, options).catch((error) => {
         this.logger.warn(`Failed to read what box ${boxId} was waiting on at timeout: ${error}`)
         return undefined
       })

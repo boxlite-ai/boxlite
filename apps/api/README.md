@@ -987,9 +987,14 @@ and uses the existing organization-scoped Box lookup. This lookup uses the
 normal query cache and shared PostgreSQL pool. REST gives the lookup and response
 enrichment 2 seconds to finish before returning HTTP 408.
 
-When the deadline lookup confirms the target state, strict waits use the Box
-update time for `lastActivityAt` to avoid another Redis read. Dashboard recovery
-still reads the activity timestamp. If admission cancels a create during the
+At the deadline, Dashboard recovery reuses `lastActivityAt` from the initial
+response snapshot. The timestamp can be stale and stays absent if the snapshot
+had no activity. Dashboard still fetches current activity when it receives a
+startup notification.
+
+Strict waits use the Box update time for `lastActivityAt` at the deadline.
+This keeps a slow Redis activity read from delaying success or hiding image
+progress in a timeout response. If admission cancels a create during the
 lookup, the waiter skips the readiness callback.
 
 The waiter matches the stored Box state against the target for both notifications

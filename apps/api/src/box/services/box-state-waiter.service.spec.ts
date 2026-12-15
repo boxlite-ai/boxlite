@@ -8,6 +8,7 @@ import { getRedisConnectionToken } from '@nestjs-modules/ioredis'
 import { HttpStatus, Logger, RequestTimeoutException } from '@nestjs/common'
 import { Test } from '@nestjs/testing'
 import { TypedConfigService } from '../../config/typed-config.service'
+import { BoxDto } from '../dto/box.dto'
 import { BoxProgressPhase } from '../enums/box-progress-phase.enum'
 import { BoxState } from '../enums/box-state.enum'
 import { BoxPreparingImageTimeoutError } from '../errors/box-preparing-image-timeout.error'
@@ -42,6 +43,17 @@ function makeWaiter(initialState = BoxState.STARTING, toBoxDto?: (box: any) => P
   } as any
   const config = { get: () => false } as never
   return { waiter: new BoxStateWaiterService(boxService, redis, config), subscriber, boxService, redis }
+}
+
+function makeWaiterWithStalledActivity() {
+  const harness = makeWaiter()
+  const getLastActivityAt = jest.fn(() => new Promise(() => undefined))
+  const service = Object.assign(Object.create(BoxService.prototype), {
+    boxActivityService: { getLastActivityAt },
+    imagePreparationService: { preparingImage: async () => new Set(['box-1']) },
+  })
+  harness.boxService.toBoxDto.mockImplementation(service.toBoxDto.bind(service))
+  return { ...harness, getLastActivityAt }
 }
 
 describe('BoxStateWaiterService', () => {
@@ -532,35 +544,99 @@ describe('BoxStateWaiterService', () => {
     }
   })
 
-  it.each(['strict', 'dashboard'])('selects the activity timestamp for a %s deadline success', async (mode) => {
+  it('uses the update time for strict deadline success without waiting for activity', async () => {
     jest.useFakeTimers()
-    const { waiter, boxService } = makeWaiter()
+    const { waiter, boxService, getLastActivityAt } = makeWaiterWithStalledActivity()
     try {
       const updatedAt = new Date('2026-01-01T00:00:00Z')
-      const activity = new Date('2026-01-01T00:01:00Z')
-      const getLastActivityAt = jest
-        .fn()
-        .mockImplementation(() => (mode === 'strict' ? new Promise(() => undefined) : Promise.resolve(activity)))
-      const service = Object.assign(Object.create(BoxService.prototype), {
-        boxActivityService: { getLastActivityAt },
-        imagePreparationService: { preparingImage: async () => new Set() },
-      })
-      boxService.toBoxDto.mockImplementation(service.toBoxDto.bind(service))
-      const initial = { id: 'box-1', state: BoxState.STARTING }
-      const pending =
-        mode === 'strict'
-          ? waiter.waitForStarted(initial.id, 'org-1', 30)
-          : waiter.waitForStartedOrCurrent(initial as never, 'org-1', 30)
+      const pending = waiter.waitForStarted('box-1', 'org-1', 30).catch((error: unknown) => error)
       await jest.advanceTimersByTimeAsync(2_000)
-      const result = pending.catch((error: unknown) => error)
-      boxService.findOneByIdOrName.mockResolvedValue({ ...initial, state: BoxState.STARTED, updatedAt })
+      boxService.findOneByIdOrName.mockResolvedValue({ id: 'box-1', state: BoxState.STARTED, updatedAt })
       await jest.advanceTimersByTimeAsync(30_000)
 
-      await expect(result).resolves.toMatchObject({
-        state: BoxState.STARTED,
-        lastActivityAt: (mode === 'strict' ? updatedAt : activity).toISOString(),
+      await expect(pending).resolves.toMatchObject({ state: BoxState.STARTED, lastActivityAt: updatedAt.toISOString() })
+      expect(getLastActivityAt).not.toHaveBeenCalled()
+    } finally {
+      waiter.onModuleDestroy()
+      jest.useRealTimers()
+    }
+  })
+
+  it.each([
+    { state: BoxState.STARTED, lastActivityAt: '2026-01-01T00:01:00.000Z' },
+    { state: BoxState.STARTED, lastActivityAt: undefined },
+    { state: BoxState.STARTING, lastActivityAt: '2026-01-01T00:01:00.000Z' },
+  ])('reuses Dashboard activity $lastActivityAt at the $state deadline', async ({ state, lastActivityAt }) => {
+    jest.useFakeTimers()
+    const { waiter, boxService, getLastActivityAt } = makeWaiterWithStalledActivity()
+    try {
+      const initial = { id: 'box-1', state: BoxState.STOPPED, lastActivityAt } as BoxDto
+      boxService.findOneByIdOrName.mockResolvedValue({ id: initial.id, state, updatedAt: new Date() })
+      const result = waiter.waitForStartedOrCurrent(initial, 'org-1', 30)
+      await jest.advanceTimersByTimeAsync(30_000)
+
+      expect(getLastActivityAt).not.toHaveBeenCalled()
+      await expect(result).resolves.toMatchObject({ state, lastActivityAt })
+    } finally {
+      waiter.onModuleDestroy()
+      jest.useRealTimers()
+    }
+  })
+
+  it('still reads current activity when Dashboard receives a startup event', async () => {
+    const { waiter, subscriber, getLastActivityAt } = makeWaiterWithStalledActivity()
+    try {
+      const initial = { id: 'box-1', state: BoxState.STARTING, lastActivityAt: '2026-01-01T00:00:00.000Z' } as BoxDto
+      const activity = new Date('2026-01-01T00:01:00Z')
+      getLastActivityAt.mockResolvedValueOnce(activity)
+      const result = waiter.waitForStartedOrCurrent(initial, 'org-1', 30)
+      const box = { id: initial.id, state: BoxState.STARTED, updatedAt: new Date() }
+      subscriber.emit('message', BOX_EVENT_CHANNEL, JSON.stringify({ box }))
+
+      await expect(result).resolves.toMatchObject({ state: BoxState.STARTED, lastActivityAt: activity.toISOString() })
+      expect(getLastActivityAt).toHaveBeenCalledTimes(1)
+    } finally {
+      waiter.onModuleDestroy()
+    }
+  })
+
+  it('rejects a failed Dashboard recovery before reading activity at the deadline', async () => {
+    jest.useFakeTimers()
+    const { waiter, boxService, getLastActivityAt } = makeWaiterWithStalledActivity()
+    try {
+      const initial = { id: 'box-1', state: BoxState.STARTING } as BoxDto
+      boxService.findOneByIdOrName.mockResolvedValue({
+        id: initial.id,
+        state: BoxState.ERROR,
+        errorReason: 'runner lost',
       })
-      expect(getLastActivityAt).toHaveBeenCalledTimes(mode === 'strict' ? 0 : 1)
+      const result = expect(waiter.waitForStartedOrCurrent(initial, 'org-1', 30)).rejects.toMatchObject({
+        status: HttpStatus.BAD_REQUEST,
+        message: 'Box failed to start: runner lost',
+      })
+      await jest.advanceTimersByTimeAsync(30_000)
+      await result
+      expect(getLastActivityAt).not.toHaveBeenCalled()
+    } finally {
+      waiter.onModuleDestroy()
+      jest.useRealTimers()
+    }
+  })
+
+  it('keeps the initial activity when Dashboard falls back to the latest event', async () => {
+    jest.useFakeTimers()
+    const { waiter, boxService, subscriber, getLastActivityAt } = makeWaiterWithStalledActivity()
+    try {
+      const lastActivityAt = '2026-01-01T00:01:00.000Z'
+      const initial = { id: 'box-1', state: BoxState.STOPPED, lastActivityAt } as BoxDto
+      boxService.findOneByIdOrName.mockRejectedValue(new Error('lookup failed'))
+      const result = waiter.waitForStartedOrCurrent(initial, 'org-1', 30)
+      const box = { id: initial.id, state: BoxState.STARTING, updatedAt: new Date() }
+      subscriber.emit('message', BOX_EVENT_CHANNEL, JSON.stringify({ box }))
+      await jest.advanceTimersByTimeAsync(30_000)
+
+      expect(getLastActivityAt).not.toHaveBeenCalled()
+      await expect(result).resolves.toMatchObject({ state: BoxState.STARTING, lastActivityAt })
     } finally {
       waiter.onModuleDestroy()
       jest.useRealTimers()
@@ -708,24 +784,30 @@ describe('BoxStateWaiterService', () => {
    * request is answered. A caller told only "timed out" would read that as a
    * stuck box and retry straight into the same wait.
    */
-  it('says what the box was waiting on when the wait ends mid-pull', async () => {
+  it('keeps image progress and Retry-After when the activity store stalls', async () => {
     jest.useFakeTimers()
-    const progress = { phase: BoxProgressPhase.PREPARING_IMAGE, retryAfterMs: 5000 }
-    const { waiter } = makeWaiter(BoxState.CREATING, async (box: any) => ({ ...box, progress }))
-    const pending = waiter.waitForStarted('box-1', 'org-1', 1).catch((error) => error)
-    await Promise.resolve()
-    await jest.advanceTimersByTimeAsync(1000)
+    const { waiter, boxService, getLastActivityAt } = makeWaiterWithStalledActivity()
+    try {
+      const box = { id: 'box-1', state: BoxState.CREATING, updatedAt: new Date() }
+      boxService.findOneByIdOrName.mockResolvedValue(box)
+      const pending = waiter.waitForStarted(box.id, 'org-1', 1).catch((error) => error)
+      await jest.advanceTimersByTimeAsync(3_000)
 
-    const error = await pending
-    expect(error).toBeInstanceOf(BoxPreparingImageTimeoutError)
-    expect(error.getStatus()).toBe(HttpStatus.REQUEST_TIMEOUT)
-    expect(error.getResponse()).toEqual({
-      message: 'Timed out waiting for box box-1 to reach started',
-      progress,
-      boxId: 'box-1',
-    })
-    expect(error.retryAfterSeconds).toBe(5)
-    jest.useRealTimers()
+      const error = await pending
+      expect(error).toBeInstanceOf(BoxPreparingImageTimeoutError)
+      expect(error.getStatus()).toBe(HttpStatus.REQUEST_TIMEOUT)
+      expect(error.getResponse()).toEqual({
+        message: 'Timed out waiting for box box-1 to reach started',
+        progress: { phase: BoxProgressPhase.PREPARING_IMAGE, retryAfterMs: 5000 },
+        boxId: box.id,
+      })
+      expect(error.retryAfterSeconds).toBe(5)
+      expect(getLastActivityAt).not.toHaveBeenCalled()
+      expect(boxService.toBoxDto).toHaveBeenCalledWith(box, { lastActivityAt: box.updatedAt })
+    } finally {
+      waiter.onModuleDestroy()
+      jest.useRealTimers()
+    }
   })
 
   it('keeps the plain timeout when the box was not waiting on an image', async () => {
