@@ -142,6 +142,8 @@ async fn prepare_bootstrap(ctx: &InitCtx) -> BoxliteResult<GuestBootstrapConfig>
         .clone()
         .ok_or_else(|| BoxliteError::Internal("vmm_spawn task must run first".into()))?;
 
+    warn_unpublished_exposed_ports(&image, &ctx.config.options);
+
     let network = match &ctx.config.options.network {
         crate::runtime::options::NetworkSpec::Enabled { .. } => Some(NetworkInitConfig {
             interface: GUEST_INTERFACE.to_string(),
@@ -382,12 +384,90 @@ fn kvm_device() -> ContainerDevice {
     }
 }
 
+fn unpublished_exposed_tcp_ports(
+    image_config: &crate::images::ContainerImageConfig,
+    options: &BoxOptions,
+) -> Vec<u16> {
+    if matches!(
+        options.network,
+        crate::runtime::options::NetworkSpec::Disabled
+    ) {
+        return Vec::new();
+    }
+
+    let published_guest_ports = options
+        .ports
+        .iter()
+        .map(|mapping| mapping.guest_port)
+        .collect::<std::collections::HashSet<_>>();
+    let mut unpublished_ports = image_config
+        .tcp_ports()
+        .into_iter()
+        .filter(|port| !published_guest_ports.contains(port))
+        .collect::<Vec<_>>();
+    unpublished_ports.sort_unstable();
+    unpublished_ports.dedup();
+    unpublished_ports
+}
+
+fn warn_unpublished_exposed_ports(
+    image_config: &crate::images::ContainerImageConfig,
+    options: &BoxOptions,
+) {
+    let guest_ports = unpublished_exposed_tcp_ports(image_config, options);
+    if !guest_ports.is_empty() {
+        tracing::warn!(
+            ?guest_ports,
+            "Image EXPOSE declarations are metadata only; publish these guest ports explicitly \
+             with BoxOptions.ports (CLI: -p GUEST_PORT) or use a network tunnel"
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::Arc;
 
     mod watcher_health;
+
+    #[test]
+    fn reports_only_exposed_tcp_ports_without_explicit_publication() {
+        use crate::images::ContainerImageConfig;
+        use crate::runtime::options::{PortProtocol, PortSpec};
+
+        let image_config = ContainerImageConfig {
+            exposed_ports: vec![
+                "3000/tcp".to_string(),
+                "8080".to_string(),
+                "53/udp".to_string(),
+            ],
+            ..Default::default()
+        };
+        let options = BoxOptions {
+            ports: vec![PortSpec {
+                host_port: None,
+                guest_port: 8080,
+                protocol: PortProtocol::Tcp,
+                host_ip: None,
+            }],
+            ..Default::default()
+        };
+
+        assert_eq!(
+            unpublished_exposed_tcp_ports(&image_config, &options),
+            vec![3000]
+        );
+
+        let disabled_options = BoxOptions {
+            network: crate::runtime::options::NetworkSpec::Disabled,
+            ..Default::default()
+        };
+        assert!(
+            unpublished_exposed_tcp_ports(&image_config, &disabled_options).is_empty(),
+            "disabled networking never created implicit EXPOSE listeners"
+        );
+    }
 
     fn limits_for(cpus: Option<f64>, memory_mib: Option<u32>, cap: Option<u64>) -> (i64, u64, i64) {
         let mut options = BoxOptions {

@@ -422,6 +422,12 @@ impl CleanupGuard {
         self.handler = Some(std::sync::Arc::new(std::sync::Mutex::new(handler)));
     }
 
+    /// Register an already-shared handler for cleanup on failure (e.g. Stage 2).
+    #[allow(dead_code, reason = "wired to LiteBox/BoxImpl in PR4")]
+    pub fn set_shared_handler(&mut self, handler: SharedVmmHandler) {
+        self.handler = Some(handler);
+    }
+
     /// Register the owning box's cached state so Drop can sync `Failed` after DB save.
     pub fn set_box_state(
         &mut self,
@@ -536,6 +542,11 @@ impl Drop for CleanupGuard {
 pub struct InitPipelineContext {
     pub outbound_policy: Option<crate::runtime::options::OutboundNetworkConfig>,
     pub outbound_revision: Option<crate::net::OutboundRevision>,
+    /// When true, `VmmSpawnTask` boots gvproxy with `outbound_disabled = true`
+    /// and empty `allow_net` so outbound traffic stays silent until Stage 2.
+    pub silent_outbound: bool,
+    /// Outbound revision anchored in gvproxy by Stage 1 when `silent_outbound` is active.
+    pub stage1_outbound_revision: Option<crate::net::OutboundRevision>,
     pub config: BoxConfig,
     pub runtime: SharedRuntimeImpl,
     pub guard: CleanupGuard,
@@ -547,6 +558,7 @@ pub struct InitPipelineContext {
 
     pub layout: Option<BoxFilesystemLayout>,
     pub boot_assets: Option<PreparedBootAssets>,
+    pub prepared_rootfs: Option<crate::litebox::init::rootfs_binder::PreparedRootfs>,
     pub container_image_config: Option<ContainerImageConfig>,
     /// Set by the container-rootfs task when this build made a new disk from a
     /// registry image. Absent on a restart, which reuses the disk, and when the
@@ -594,6 +606,8 @@ impl InitPipelineContext {
         Self {
             outbound_policy: None,
             outbound_revision: None,
+            silent_outbound: false,
+            stage1_outbound_revision: None,
             config,
             runtime,
             guard,
@@ -602,6 +616,7 @@ impl InitPipelineContext {
             skip_guest_wait,
             layout: None,
             boot_assets: None,
+            prepared_rootfs: None,
             container_image_config: None,
             resolved_image: None,
             built_from,

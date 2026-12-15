@@ -196,7 +196,17 @@ Tokio runtime leaves both the shim observer and the health connection running.
 The startup guard (`CleanupGuard`) keeps the VM controller until registration
 succeeds, so a registration error or failed/cancelled initialization stops the VM,
 persists `Failed` (preserving any `resolved_image` recorded when a fresh rootfs
-disk was created), and syncs the in-memory `BoxImpl.state`. Retrying a `Failed`
+disk was created), and syncs the in-memory `BoxImpl.state`. In the internal
+two-stage pipeline (`src/boxlite/src/litebox/init/`), `BoxBuilder::boot_vm`
+returns a `BuiltVm` holding an armed `CleanupGuard` until the caller persists
+`VmReady` and calls `BuiltVm::disarm_into_prepared_vm` to extract `PreparedVm`.
+In Stage 2 (`BoxBuilder::start_container`), Phase A failures before any guest
+RPC or outbound/port mutation return `Stage2Failure::PreGuest` with the
+caller's `PreparedVm` slot intact; right before `replace_outbound_snapshot().await`,
+`PreparedVm` is moved out of the slot and a Stage 2 `CleanupGuard` is armed (via
+`set_shared_handler`) so cancellation or transport errors destroy the VM and
+persist `Failed` (`Stage2Failure::Destroyed`), while an explicit
+`PreconditionFailed` disarms the guard and restores `PreparedVm` into the slot. Retrying a `Failed`
 box reuses its existing rootfs disk and pinned image provenance when the disk
 already exists (still resizing on the first successful boot if `started_at` is
 unset), and clears `error_reason` when transitioning back to `Running`. Under
@@ -739,6 +749,21 @@ cancellable worker runs `Container.Start`) only when `Guest.Bootstrap` returns
 `Unimplemented`; it uses `Ping` on that path only if it needs to check a guest
 version or capability. Other bootstrap errors are reported without replaying
 initialization.
+
+`src/boxlite/src/litebox/init/` also provides an internal two-stage pipeline
+(`BoxBuilder::boot_vm` and `BoxBuilder::start_container`):
+
+- **Stage 1 (`BoxBuilder::boot_vm`)** runs `FilesystemTask`, `BootAssetsTask`,
+  `ContainerRootfsTask`, `GuestRootfsTask`, `VmmSpawnTask { silent_outbound: true }`,
+  and `GuestConnectTask`. `VmmSpawnTask` starts the network backend with outbound
+  traffic silenced (no guest kernel cmdline `BoxOptions.env` injection) and
+  yields `BuiltVm` / `PreparedVm` once the guest gRPC endpoint is ready.
+- **Stage 2 (`BoxBuilder::start_container`)** takes `&mut Option<PreparedVm>`
+  and optional `ContainerStartOptions`, runs `RootfsBinder::bind_rootfs` to
+  validate rootfs identity and apply `BoxOptions` + `ContainerStartOptions`
+  overrides, activates the outbound network policy via CAS, and then runs
+  `GuestInitTask` and `PortPublishTask` in parallel (warning on any
+  unpublished exposed container TCP ports).
 
 ## SDK architecture
 

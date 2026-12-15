@@ -6,7 +6,6 @@
 use super::guest_entrypoint::GuestEntrypointBuilder;
 use super::{InitCtx, log_task_error, task_start};
 use crate::disk::DiskFormat;
-use crate::images::ContainerImageConfig;
 use crate::litebox::init::types::{InitPipelineContext, resolve_user_volumes};
 use crate::net::{NetworkBackend, NetworkBackendConfig};
 use crate::pipeline::PipelineTask;
@@ -28,27 +27,31 @@ use boxlite_shared::BoxTransport;
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 use std::path::PathBuf;
 
-pub struct VmmSpawnTask;
+#[derive(Default)]
+pub struct VmmSpawnTask {
+    pub silent_outbound: bool,
+}
 
 #[cfg(test)]
 impl VmmSpawnTask {
     pub(crate) async fn build_rootfs_init_for_test(
         ctx: &InitPipelineContext,
     ) -> BoxliteResult<crate::portal::interfaces::ContainerRootfsInitConfig> {
-        let inputs = VmmSpawnInputs::from_context(ctx)?;
+        let inputs = VmmSpawnInputs::from_context(ctx, ctx.silent_outbound)?;
         let (_, _, rootfs_init, _, _, _) = build_config(&ctx.config.id, &inputs, None).await?;
-        Ok(rootfs_init)
+        rootfs_init
+            .ok_or_else(|| BoxliteError::Internal("container rootfs disk was not attached".into()))
     }
 }
 
 struct VmmSpawnInputs {
     outbound_policy: Option<crate::runtime::options::OutboundNetworkConfig>,
     outbound_revision: Option<crate::net::OutboundRevision>,
+    silent_outbound: bool,
     options: BoxOptions,
     layout: BoxFilesystemLayout,
-    container_image_config: ContainerImageConfig,
     prepared_kernel: Option<PreparedKernel>,
-    container_disk_path: PathBuf,
+    container_disk_path: Option<PathBuf>,
     container_id: ContainerID,
     engine_kind: VmmKind,
     runtime: SharedRuntimeImpl,
@@ -57,15 +60,11 @@ struct VmmSpawnInputs {
 }
 
 impl VmmSpawnInputs {
-    fn from_context(ctx: &InitPipelineContext) -> BoxliteResult<Self> {
+    fn from_context(ctx: &InitPipelineContext, task_silent_outbound: bool) -> BoxliteResult<Self> {
         let layout = ctx
             .layout
             .clone()
             .ok_or_else(|| BoxliteError::Internal("filesystem task must run first".into()))?;
-        let container_image_config = ctx
-            .container_image_config
-            .clone()
-            .ok_or_else(|| BoxliteError::Internal("rootfs task must run first".into()))?;
         let prepared_kernel = ctx
             .boot_assets
             .as_ref()
@@ -75,16 +74,27 @@ impl VmmSpawnInputs {
         let container_disk_path = ctx
             .container_disk
             .as_ref()
-            .ok_or_else(|| BoxliteError::Internal("rootfs task must run first".into()))?
-            .path()
-            .to_path_buf();
+            .or_else(|| ctx.prepared_rootfs.as_ref().and_then(|p| p.disk.as_ref()))
+            .map(|d| d.path().to_path_buf());
+        let silent_outbound = task_silent_outbound || ctx.silent_outbound;
+        let outbound_revision = if silent_outbound
+            && matches!(ctx.config.options.network, NetworkSpec::Enabled { .. })
+        {
+            Some(
+                ctx.outbound_revision
+                    .clone()
+                    .unwrap_or_else(crate::net::OutboundRevision::initial),
+            )
+        } else {
+            ctx.outbound_revision.clone()
+        };
 
         Ok(Self {
             outbound_policy: ctx.outbound_policy.clone(),
-            outbound_revision: ctx.outbound_revision.clone(),
+            outbound_revision,
+            silent_outbound,
             options: ctx.config.options.clone(),
             layout,
-            container_image_config,
             prepared_kernel,
             container_disk_path,
             container_id: ctx.config.container.id.clone(),
@@ -105,7 +115,10 @@ impl PipelineTask<InitCtx> for VmmSpawnTask {
         // Gather all inputs from previous tasks, and the declared directories of this start
         let (inputs, declared) = {
             let mut ctx = ctx.lock().await;
-            (VmmSpawnInputs::from_context(&ctx)?, ctx.declared.take())
+            (
+                VmmSpawnInputs::from_context(&ctx, self.silent_outbound)?,
+                ctx.declared.take(),
+            )
         };
 
         // Build config and get outputs
@@ -122,10 +135,15 @@ impl PipelineTask<InitCtx> for VmmSpawnTask {
         let mut ctx = ctx.lock().await;
         ctx.guard.set_handler(handler);
         ctx.volume_mgr = Some(volume_mgr);
-        ctx.rootfs_init = Some(rootfs_init);
+        ctx.rootfs_init = rootfs_init;
         ctx.container_mounts = Some(container_mounts);
         // What the guest records for the declared directories, published once the box is up.
         ctx.confirmed = confirmed;
+        ctx.stage1_outbound_revision = if network_backend.is_some() && inputs.silent_outbound {
+            inputs.outbound_revision.clone()
+        } else {
+            None
+        };
         // Hand the box's one network backend to LiveState assembly (init/mod.rs).
         ctx.network_backend = network_backend;
         // Store CA cert PEM for Container.Init gRPC (passed as CACert proto field)
@@ -149,7 +167,7 @@ async fn build_config(
 ) -> BoxliteResult<(
     InstanceSpec,
     GuestVolumeManager,
-    crate::portal::interfaces::ContainerRootfsInitConfig,
+    Option<crate::portal::interfaces::ContainerRootfsInitConfig>,
     Vec<ContainerMount>,
     Option<Box<dyn NetworkBackend>>,
     std::collections::BTreeMap<String, crate::litebox::mounts::MountProgress>,
@@ -157,9 +175,9 @@ async fn build_config(
     let VmmSpawnInputs {
         outbound_policy,
         outbound_revision: _,
+        silent_outbound,
         options,
         layout,
-        container_image_config,
         prepared_kernel,
         container_disk_path,
         container_id,
@@ -186,30 +204,28 @@ async fn build_config(
     // SHARED virtiofs - needed by all strategies
     volume_mgr.add_fs_share(mount_tags::SHARED, layout.shared_dir(), None, false, None);
 
-    // Add container rootfs disk (COW overlay workflow):
-    // 1. Base disk: Pre-built ext4 image with container layers merged
-    // 2. COW disk: QCOW2 overlay with copy-on-write semantics
-    //    - Inherits formatted ext4 from base (need_format=false)
-    //    - May have larger virtual size if disk_size_gb specified
-    // 3. Guest mount: Resize on fresh start or when retrying a box that has
-    //    never reached Running yet (e.g. first start failed after creating disk)
-    //    - Fresh start / never-started retry with custom size: resize2fs expands filesystem
-    //    - Restart of a previously started box: filesystem already resized, skip resize
-    let need_resize = options.disk_size_gb.is_some() && (!reuse_rootfs || *never_started);
-    let rootfs_device = volume_mgr.add_block_device(
-        container_disk_path,
-        DiskFormat::Qcow2,
-        false,
-        None,
-        false,       // need_format: COW child inherits formatted base
-        need_resize, // need_resize: only on fresh start with custom disk size
-    );
+    // Add container rootfs disk (COW overlay workflow) when prepared in Stage 1.
+    // Future hotplug backends may defer disk attachment to Stage 2.
+    let rootfs_init = if let Some(container_disk_path) = container_disk_path {
+        let need_resize = options.disk_size_gb.is_some() && (!reuse_rootfs || *never_started);
+        let rootfs_device = volume_mgr.add_block_device(
+            container_disk_path,
+            DiskFormat::Qcow2,
+            false,
+            None,
+            false,       // need_format: COW child inherits formatted base
+            need_resize, // need_resize: only on fresh start with custom disk size
+        );
 
-    // Update rootfs_init with actual device path and resize flag
-    let rootfs_init = crate::portal::interfaces::ContainerRootfsInitConfig::DiskImage {
-        device: rootfs_device,
-        need_format: false, // COW child uses pre-formatted base
-        need_resize,        // Only on fresh start with custom disk size
+        Some(
+            crate::portal::interfaces::ContainerRootfsInitConfig::DiskImage {
+                device: rootfs_device,
+                need_format: false, // COW child uses pre-formatted base
+                need_resize,        // Only on fresh start with custom disk size
+            },
+        )
+    } else {
+        None
     };
 
     // Add user volumes via ContainerVolumeManager
@@ -275,16 +291,19 @@ async fn build_config(
     // Build VMM config from volume manager
     let vmm_config = volume_mgr.build_vmm_config();
 
-    // Guest entrypoint
-    let guest_entrypoint =
-        build_guest_entrypoint(&transport, &ready_transport, &guest_rootfs, options)?;
+    // Guest entrypoint (container env is delivered via Stage 2 Container.Init RPC only)
+    let guest_entrypoint = build_guest_entrypoint(&transport, &ready_transport, &guest_rootfs)?;
 
     // The box's one network backend: it produces the wire spec now, and is
     // threaded on to LiveState (via the init ctx) for runtime control.
-    warn_unpublished_exposed_ports(container_image_config, options);
     warn_cpus_beyond_guest_kernel(options);
-    let network_backend =
-        build_network_backend(options, layout, runtime, outbound_policy.as_ref())?;
+    let network_backend = build_network_backend(
+        options,
+        layout,
+        runtime,
+        outbound_policy.as_ref(),
+        *silent_outbound,
+    )?;
     let network_backend_spec = network_backend.as_ref().map(|backend| backend.spec());
 
     let volume_access = user_volumes
@@ -419,7 +438,6 @@ fn build_guest_entrypoint(
     transport: &BoxTransport,
     ready_transport: &BoxTransport,
     guest_rootfs: &GuestRootfs,
-    options: &crate::runtime::options::BoxOptions,
 ) -> BoxliteResult<Entrypoint> {
     let listen_uri = transport.to_uri();
     let ready_notify_uri = ready_transport.to_uri();
@@ -439,18 +457,46 @@ fn build_guest_entrypoint(
         builder.with_env("RUST_BACKTRACE", &v);
     }
 
-    // FILO order: image → user (later overrides earlier)
+    // Guest-rootfs environment only; container env and secret placeholders are
+    // delivered exclusively via Stage 2 Container.Init RPC.
     for (key, value) in &guest_rootfs.env {
         builder.with_env(key, value);
     }
-    for (key, value) in &options.env {
-        builder.with_env(key, value);
-    }
-
-    // Secret placeholder env vars are injected in container_rootfs.rs (single source of truth).
-    // The guest init process inherits them from the container environment.
 
     Ok(builder.build())
+}
+
+fn build_network_backend_config(
+    options: &crate::runtime::options::BoxOptions,
+    layout: &BoxFilesystemLayout,
+    outbound_policy: Option<&crate::runtime::options::OutboundNetworkConfig>,
+    silent_outbound: bool,
+) -> Option<NetworkBackendConfig> {
+    // Disabled = no network at all.
+    let allow_net = match &options.network {
+        NetworkSpec::Enabled { allow_net } => allow_net.clone(),
+        NetworkSpec::Disabled => return None,
+    };
+
+    let (outbound_disabled, effective_allow_net) = if silent_outbound {
+        (true, Vec::new())
+    } else {
+        (
+            outbound_policy.is_some_and(|policy| {
+                policy.mode == crate::runtime::options::NetworkMode::Disabled
+            }),
+            outbound_policy.map_or(allow_net, |policy| policy.allow_net.clone()),
+        )
+    };
+
+    Some(NetworkBackendConfig {
+        outbound_disabled,
+        socket_path: layout.net_backend_socket_path(),
+        allow_net: effective_allow_net,
+        secrets: options.secrets.clone(),
+        ca_dir: layout.ca_dir(),
+        rate_limit: options.advanced.network_rate_limit,
+    })
 }
 
 /// Create the box's **one** network backend by routing box-level policy through
@@ -464,59 +510,16 @@ fn build_network_backend(
     layout: &BoxFilesystemLayout,
     runtime: &SharedRuntimeImpl,
     outbound_policy: Option<&crate::runtime::options::OutboundNetworkConfig>,
+    silent_outbound: bool,
 ) -> BoxliteResult<Option<Box<dyn NetworkBackend>>> {
-    // Disabled = no network at all.
-    let allow_net = match &options.network {
-        NetworkSpec::Enabled { allow_net } => allow_net.clone(),
-        NetworkSpec::Disabled => return Ok(None),
-    };
-
-    let config = NetworkBackendConfig {
-        outbound_disabled: outbound_policy
-            .is_some_and(|policy| policy.mode == crate::runtime::options::NetworkMode::Disabled),
-        socket_path: layout.net_backend_socket_path(),
-        allow_net: outbound_policy.map_or(allow_net, |policy| policy.allow_net.clone()),
-        secrets: options.secrets.clone(),
-        ca_dir: layout.ca_dir(),
-        rate_limit: options.advanced.network_rate_limit,
+    let Some(config) =
+        build_network_backend_config(options, layout, outbound_policy, silent_outbound)
+    else {
+        return Ok(None);
     };
 
     // Hand the config to the backend abstraction — the one backend for this box.
     Ok(runtime.network_factory.create(&config))
-}
-
-fn unpublished_exposed_tcp_ports(
-    image_config: &ContainerImageConfig,
-    options: &BoxOptions,
-) -> Vec<u16> {
-    if matches!(options.network, NetworkSpec::Disabled) {
-        return Vec::new();
-    }
-
-    let published_guest_ports = options
-        .ports
-        .iter()
-        .map(|mapping| mapping.guest_port)
-        .collect::<std::collections::HashSet<_>>();
-    let mut unpublished_ports = image_config
-        .tcp_ports()
-        .into_iter()
-        .filter(|port| !published_guest_ports.contains(port))
-        .collect::<Vec<_>>();
-    unpublished_ports.sort_unstable();
-    unpublished_ports.dedup();
-    unpublished_ports
-}
-
-fn warn_unpublished_exposed_ports(image_config: &ContainerImageConfig, options: &BoxOptions) {
-    let guest_ports = unpublished_exposed_tcp_ports(image_config, options);
-    if !guest_ports.is_empty() {
-        tracing::warn!(
-            ?guest_ports,
-            "Image EXPOSE declarations are metadata only; publish these guest ports explicitly \
-             with BoxOptions.ports (CLI: -p GUEST_PORT) or use a network tunnel"
-        );
-    }
 }
 
 /// Create rejects these counts, but a box persisted before that check (or an
@@ -552,42 +555,158 @@ async fn spawn_vm(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::images::ContainerImageConfig;
-    use crate::runtime::options::{PortProtocol, PortSpec};
+    use crate::runtime::advanced_options::NetworkRateLimit;
+    use crate::runtime::layout::FsLayoutConfig;
+    use crate::runtime::options::Secret;
 
-    #[test]
-    fn reports_only_exposed_tcp_ports_without_explicit_publication() {
-        let image_config = ContainerImageConfig {
-            exposed_ports: vec![
-                "3000/tcp".to_string(),
-                "8080".to_string(),
-                "53/udp".to_string(),
-            ],
+    #[tokio::test]
+    async fn guest_entrypoint_excludes_container_options_env() {
+        use crate::runtime::id::BoxIDMint;
+        use crate::runtime::options::BoxliteOptions;
+        use crate::runtime::rt_impl::RuntimeImpl;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime = RuntimeImpl::new_for_test(BoxliteOptions {
+            home_dir: tmp.path().join("runtime"),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let disk_path = tmp.path().join("fake-guest-rootfs.ext4");
+        let rootfs = GuestRootfs::new(
+            disk_path.clone(),
+            Strategy::Disk {
+                disk_path,
+                device_path: None,
+            },
+            None,
+            None,
+            vec![("GUEST_ONLY".to_string(), "1".to_string())],
+        )
+        .unwrap();
+        runtime
+            .guest_rootfs
+            .set(rootfs)
+            .expect("set guest_rootfs for test");
+
+        let box_id = BoxIDMint::mint();
+        let layout = BoxFilesystemLayout::new(
+            tmp.path().join("box"),
+            FsLayoutConfig::without_bind_mount(),
+            false,
+        );
+        layout.prepare().unwrap();
+
+        let options = BoxOptions {
+            env: vec![(
+                "CONTAINER_SECRET".to_string(),
+                "top-secret-value".to_string(),
+            )],
+            secrets: vec![Secret {
+                name: "openai".to_string(),
+                hosts: vec!["api.openai.com".to_string()],
+                placeholder: "<BOXLITE_SECRET:openai>".to_string(),
+                value: "real-api-key".to_string(),
+                headers: Some(std::collections::BTreeMap::from([(
+                    "Authorization".to_string(),
+                    "Bearer {value}".to_string(),
+                )])),
+            }],
+            network: NetworkSpec::Disabled,
             ..Default::default()
         };
-        let options = BoxOptions {
-            ports: vec![PortSpec {
-                host_port: None,
-                guest_port: 8080,
-                protocol: PortProtocol::Tcp,
-                host_ip: None,
+        let inputs = VmmSpawnInputs {
+            outbound_policy: None,
+            outbound_revision: None,
+            silent_outbound: true,
+            options,
+            layout,
+            prepared_kernel: None,
+            container_disk_path: None,
+            container_id: ContainerID::new(),
+            engine_kind: VmmKind::Libkrun,
+            runtime,
+            reuse_rootfs: false,
+            never_started: true,
+        };
+
+        let (instance_spec, ..) = build_config(&box_id, &inputs, None).await.unwrap();
+        let entrypoint = instance_spec.guest_entrypoint;
+
+        assert!(
+            entrypoint
+                .env
+                .iter()
+                .any(|(k, v)| k == "GUEST_ONLY" && v == "1"),
+            "guest_rootfs.env must still be passed to guest entrypoint"
+        );
+        assert!(
+            !entrypoint
+                .env
+                .iter()
+                .any(|(k, v)| k == "CONTAINER_SECRET" || v == "top-secret-value"),
+            "BoxOptions.env must not be injected into guest kernel cmdline: {:?}",
+            entrypoint.env
+        );
+        assert!(
+            !entrypoint
+                .env
+                .iter()
+                .any(|(k, v)| k.contains("BOXLITE_SECRET") || v.contains("BOXLITE_SECRET")),
+            "secret placeholders must not be injected into guest kernel cmdline: {:?}",
+            entrypoint.env
+        );
+    }
+
+    #[test]
+    fn silent_outbound_config_disables_outbound_and_preserves_proxy_settings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = BoxFilesystemLayout::new(
+            tmp.path().join("box"),
+            FsLayoutConfig::without_bind_mount(),
+            false,
+        );
+        let mut options = BoxOptions {
+            network: NetworkSpec::Enabled {
+                allow_net: vec!["example.com".to_string()],
+            },
+            secrets: vec![Secret {
+                name: "openai".to_string(),
+                hosts: vec!["api.openai.com".to_string()],
+                placeholder: "<BOXLITE_SECRET:openai>".to_string(),
+                value: "secret-val".to_string(),
+                headers: Some(std::collections::BTreeMap::from([(
+                    "Authorization".to_string(),
+                    "Bearer {value}".to_string(),
+                )])),
             }],
             ..Default::default()
         };
+        options.advanced.network_rate_limit = NetworkRateLimit {
+            tx_kbps: Some(1_000),
+            rx_kbps: Some(2_000),
+        };
 
-        assert_eq!(
-            unpublished_exposed_tcp_ports(&image_config, &options),
-            vec![3000]
+        let cfg = build_network_backend_config(&options, &layout, None, true)
+            .expect("NetworkSpec::Enabled must produce NetworkBackendConfig");
+        assert!(
+            cfg.outbound_disabled,
+            "silent_outbound must set outbound_disabled=true"
         );
+        assert!(
+            cfg.allow_net.is_empty(),
+            "silent_outbound must clear allow_net"
+        );
+        assert_eq!(cfg.socket_path, layout.net_backend_socket_path());
+        assert_eq!(cfg.ca_dir, layout.ca_dir());
+        assert_eq!(cfg.secrets.len(), 1);
+        assert_eq!(cfg.rate_limit, options.advanced.network_rate_limit);
 
-        let disabled_options = BoxOptions {
-            network: crate::runtime::options::NetworkSpec::Disabled,
+        let disabled = BoxOptions {
+            network: NetworkSpec::Disabled,
             ..Default::default()
         };
-        assert!(
-            unpublished_exposed_tcp_ports(&image_config, &disabled_options).is_empty(),
-            "disabled networking never created implicit EXPOSE listeners"
-        );
+        assert!(build_network_backend_config(&disabled, &layout, None, true).is_none());
     }
 
     #[test]

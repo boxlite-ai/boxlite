@@ -11,11 +11,11 @@ use super::{InitCtx, log_task_error, task_start};
 use crate::disk::Disk;
 #[cfg(test)]
 use crate::images::{ContainerImageConfig, ResolvedImage};
-use crate::litebox::init::rootfs_binder::{VmRootfsRequest, apply_user_overrides};
+use crate::litebox::init::rootfs_binder::{VmRootfsRequest, apply_box_and_start_overrides};
 #[cfg(test)]
 use crate::litebox::init::rootfs_binder::{
-    create_cow_disk, image_for_new_disk, image_for_restart, names_one_build, pinned_ref,
-    prepare_disk_rootfs, records_resolved_image,
+    apply_user_overrides, create_cow_disk, image_for_new_disk, image_for_restart, names_one_build,
+    pinned_ref, prepare_disk_rootfs, records_resolved_image,
 };
 #[cfg(test)]
 use crate::litebox::init::types::ContainerRootfsPrepResult;
@@ -67,35 +67,19 @@ impl PipelineTask<InitCtx> for ContainerRootfsTask {
             .await
             .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
 
-        let mut container_image_config = prepared.base_image_config.take().ok_or_else(|| {
-            BoxliteError::Internal("prepared rootfs missing base image config".into())
-        })?;
-        let mut env = box_options.env.clone();
-        // Inject secret placeholder env vars (e.g., BOXLITE_SECRET_OPENAI=<BOXLITE_SECRET:openai>).
-        // The MITM proxy injects real values into request headers on the host.
-        env.extend(box_options.secrets.iter().map(|s| s.env_pair()));
-        if !env.is_empty() {
-            container_image_config.merge_env(env);
-        }
-        apply_user_overrides(
-            &mut container_image_config,
-            box_options.entrypoint.as_deref(),
-            box_options.cmd.as_deref(),
-            box_options.user.as_deref(),
-            box_options.working_dir.as_deref(),
-        );
-
-        let disk = prepared
-            .disk
-            .take()
-            .ok_or_else(|| BoxliteError::Internal("prepared rootfs missing disk".into()))?;
-        let resolved_image = prepared.resolved_image;
+        let container_image_config = prepared.base_image_config.clone().map(|mut cfg| {
+            apply_box_and_start_overrides(&mut cfg, &box_options, None);
+            cfg
+        });
+        let disk = prepared.disk.take();
+        let resolved_image = prepared.resolved_image.clone();
 
         let mut ctx = ctx.lock().await;
-        ctx.container_image_config = Some(container_image_config);
-        ctx.container_disk = Some(disk);
+        ctx.container_image_config = container_image_config;
+        ctx.container_disk = disk;
         ctx.guard.set_resolved_image(resolved_image.clone());
         ctx.resolved_image = resolved_image;
+        ctx.prepared_rootfs = Some(prepared);
 
         Ok(())
     }

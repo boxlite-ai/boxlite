@@ -38,6 +38,7 @@ mod tasks;
 mod types;
 
 pub(crate) use crate::litebox::box_impl::LiveState;
+pub use rootfs_binder::ContainerStartOptions;
 
 /// What a completed build hands back.
 ///
@@ -161,6 +162,140 @@ impl BuiltBox {
     }
 }
 
+/// Stage 1 VM state held across the `VmReady` pause until Stage 2
+/// (`start_container`) or `stop()`.
+#[allow(dead_code, reason = "wired to LiteBox/BoxImpl in PR4")]
+pub(crate) struct PreparedVm {
+    pub(crate) handler: crate::vmm::controller::SharedVmmHandler,
+    pub(crate) guest_session: crate::portal::GuestSession,
+    pub(crate) network_backend: Option<Box<dyn crate::net::NetworkBackend>>,
+    pub(crate) stage1_outbound_revision: Option<crate::net::OutboundRevision>,
+    pub(crate) layout: crate::runtime::layout::BoxFilesystemLayout,
+    pub(crate) volume_mgr: crate::volumes::GuestVolumeManager,
+    pub(crate) rootfs_init: Option<crate::portal::interfaces::ContainerRootfsInitConfig>,
+    pub(crate) container_mounts: Vec<crate::volumes::ContainerMount>,
+    pub(crate) confirmed: std::collections::BTreeMap<String, crate::litebox::mounts::MountProgress>,
+    pub(crate) ca_cert_pem: Option<String>,
+    pub(crate) prepared_rootfs: rootfs_binder::PreparedRootfs,
+    pub(crate) guest_disk: Option<crate::disk::Disk>,
+    #[cfg(target_os = "linux")]
+    pub(crate) bind_mount: Option<crate::fs::BindMountHandle>,
+    pub(crate) metrics: BoxMetricsStorage,
+    pub(crate) reuse_rootfs: bool,
+    pub(crate) never_started: bool,
+}
+
+/// What Stage 1 (`BoxBuilder::boot_vm`) hands back.
+///
+/// Retains the armed `CleanupGuard` until the caller finishes persisting
+/// `BoxStatus::VmReady` and calls [`Self::disarm_into_prepared_vm`].
+#[allow(dead_code, reason = "wired to LiteBox/BoxImpl in PR4")]
+pub(crate) struct BuiltVm {
+    guard: types::CleanupGuard,
+    prepared: PreparedVm,
+}
+
+#[allow(dead_code, reason = "wired to LiteBox/BoxImpl in PR4")]
+impl BuiltVm {
+    fn from_context(
+        ctx: &mut types::InitPipelineContext,
+        metrics: BoxMetricsStorage,
+    ) -> BoxliteResult<Self> {
+        let handler = ctx
+            .guard
+            .handler()
+            .ok_or_else(|| BoxliteError::Internal("handler was not set".into()))?;
+        let guest_session = ctx
+            .guest_session
+            .take()
+            .ok_or_else(|| BoxliteError::Internal("guest_connect task must run first".into()))?;
+        let layout = ctx
+            .layout
+            .take()
+            .ok_or_else(|| BoxliteError::Internal("filesystem task must run first".into()))?;
+        let volume_mgr = ctx
+            .volume_mgr
+            .take()
+            .ok_or_else(|| BoxliteError::Internal("vmm_spawn task must run first".into()))?;
+        let container_mounts = ctx
+            .container_mounts
+            .take()
+            .ok_or_else(|| BoxliteError::Internal("vmm_spawn task must run first".into()))?;
+        let mut prepared_rootfs = ctx
+            .prepared_rootfs
+            .take()
+            .ok_or_else(|| BoxliteError::Internal("rootfs task must run first".into()))?;
+        if prepared_rootfs.disk.is_none() {
+            prepared_rootfs.disk = ctx.container_disk.take();
+        }
+        let guest_disk = ctx.guest_disk.take();
+        #[cfg(target_os = "linux")]
+        let bind_mount = ctx.bind_mount.take();
+        let network_backend = ctx.network_backend.take();
+        let stage1_outbound_revision = ctx.stage1_outbound_revision.take();
+        let rootfs_init = ctx.rootfs_init.take();
+        let confirmed = std::mem::take(&mut ctx.confirmed);
+        let ca_cert_pem = ctx.ca_cert_pem.take();
+        let reuse_rootfs = ctx.reuse_rootfs;
+        let never_started = ctx.never_started;
+
+        // Transfer the armed guard out of context only after all fallible
+        // extractions succeed, replacing ctx.guard with a disarmed placeholder.
+        let mut placeholder = types::CleanupGuard::new(ctx.runtime.clone(), ctx.config.id.clone());
+        placeholder.disarm();
+        let guard = std::mem::replace(&mut ctx.guard, placeholder);
+
+        Ok(Self {
+            guard,
+            prepared: PreparedVm {
+                handler,
+                guest_session,
+                network_backend,
+                stage1_outbound_revision,
+                layout,
+                volume_mgr,
+                rootfs_init,
+                container_mounts,
+                confirmed,
+                ca_cert_pem,
+                prepared_rootfs,
+                guest_disk,
+                #[cfg(target_os = "linux")]
+                bind_mount,
+                metrics,
+                reuse_rootfs,
+                never_started,
+            },
+        })
+    }
+
+    pub(crate) fn resolved_image(&self) -> Option<&crate::images::ResolvedImage> {
+        self.prepared.prepared_rootfs.resolved_image.as_ref()
+    }
+
+    pub(crate) fn set_last_error(&mut self, err: &BoxliteError) {
+        self.guard.set_last_error(err);
+    }
+
+    pub(crate) fn disarm_into_prepared_vm(mut self) -> PreparedVm {
+        self.guard.disarm();
+        self.prepared
+    }
+}
+
+/// Failure classification for Stage 2 (`BoxBuilder::start_container`).
+#[allow(dead_code, reason = "wired to LiteBox/BoxImpl in PR4")]
+pub(crate) enum Stage2Failure {
+    /// Phase A failure: occurred before any guest RPC or outbound/port mutation.
+    /// The live VM is untouched and remains in `VmReady` with its `PreparedVm`
+    /// still stored in the caller's slot so the caller can retry `start_container()`
+    /// or call `stop()`.
+    PreGuest { error: BoxliteError },
+    /// Phase B failure: occurred after outbound activation or guest interaction.
+    /// The Stage 2 `CleanupGuard` has stopped the VM and persisted `Failed`.
+    Destroyed { error: BoxliteError },
+}
+
 use crate::litebox::BoxStatus;
 use crate::litebox::config::BoxConfig;
 use crate::metrics::BoxMetricsStorage;
@@ -210,7 +345,9 @@ fn get_execution_plan(
                 Box::new(GuestRootfsTask),
             ]),
             // Phase 3: Build config and spawn VM
-            Stage::sequential(vec![Box::new(VmmSpawnTask)]),
+            Stage::sequential(vec![Box::new(VmmSpawnTask {
+                silent_outbound: false,
+            })]),
             Stage::sequential(vec![Box::new(GuestConnectTask)]),
             Stage::parallel(vec![Box::new(guest_init), Box::new(PortPublishTask)]),
         ],
@@ -226,7 +363,9 @@ fn get_execution_plan(
                 Box::new(ContainerRootfsTask),
                 Box::new(GuestRootfsTask),
             ]),
-            Stage::sequential(vec![Box::new(VmmSpawnTask)]),
+            Stage::sequential(vec![Box::new(VmmSpawnTask {
+                silent_outbound: false,
+            })]),
             Stage::sequential(vec![Box::new(GuestConnectTask)]),
             // GuestInit must run - new VM process has fresh guest daemon
             Stage::parallel(vec![Box::new(guest_init), Box::new(PortPublishTask)]),
@@ -247,6 +386,43 @@ fn get_execution_plan(
     };
 
     Ok(ExecutionPlan::new(stages))
+}
+
+/// Stage 1 execution plan: boot the VM up to guest-ready (`VmReady`) with
+/// outbound traffic silenced and without initializing the container.
+#[allow(dead_code, reason = "wired to LiteBox/BoxImpl in PR4")]
+fn get_vm_boot_plan(status: BoxStatus) -> BoxliteResult<ExecutionPlan<InitCtx>> {
+    let stages: Vec<Stage<BoxedTask<InitCtx>>> = match status {
+        BoxStatus::Configured | BoxStatus::Stopped | BoxStatus::Failed => vec![
+            Stage::sequential(vec![Box::new(FilesystemTask)]),
+            Stage::parallel(vec![
+                Box::new(BootAssetsTask),
+                Box::new(ContainerRootfsTask),
+                Box::new(GuestRootfsTask),
+            ]),
+            Stage::sequential(vec![Box::new(VmmSpawnTask {
+                silent_outbound: true,
+            })]),
+            Stage::sequential(vec![Box::new(GuestConnectTask)]),
+        ],
+        other => {
+            return Err(BoxliteError::InvalidState(format!(
+                "Cannot boot VM in {other} state"
+            )));
+        }
+    };
+
+    Ok(ExecutionPlan::new(stages))
+}
+
+/// Stage 2 execution plan: initialize the container in an already-booted VM
+/// and publish host ports in parallel.
+#[allow(dead_code, reason = "wired to LiteBox/BoxImpl in PR4")]
+fn get_container_start_plan(guest_init: GuestInitTask) -> ExecutionPlan<InitCtx> {
+    ExecutionPlan::new(vec![Stage::parallel(vec![
+        Box::new(guest_init),
+        Box::new(PortPublishTask),
+    ])])
 }
 
 fn box_metrics_from_pipeline(pipeline_metrics: &PipelineMetrics) -> BoxMetricsStorage {
@@ -476,6 +652,292 @@ impl BoxBuilder {
                 // Armed start guards persist the initialization failure cause.
                 ctx_for_cleanup.lock().await.guard.set_last_error(&e);
                 Err(e)
+            }
+        }
+    }
+
+    /// Stage 1: boot the VM to guest-ready (`VmReady`) with outbound traffic
+    /// silenced and without running `GuestInitTask` or `PortPublishTask`.
+    ///
+    /// The returned [`BuiltVm`] keeps its `CleanupGuard` armed until the caller
+    /// persists `VmReady` and calls [`BuiltVm::disarm_into_prepared_vm`].
+    #[allow(dead_code, reason = "wired to LiteBox/BoxImpl in PR4")]
+    pub(crate) async fn boot_vm(self, shutdown_token: CancellationToken) -> BoxliteResult<BuiltVm> {
+        use std::time::Instant;
+
+        if !matches!(
+            self.state.status,
+            BoxStatus::Configured | BoxStatus::Stopped | BoxStatus::Failed
+        ) {
+            return Err(BoxliteError::InvalidState(format!(
+                "Cannot boot VM in {} state",
+                self.state.status
+            )));
+        }
+
+        self.config.options.validate_secret_headers()?;
+        if shutdown_token.is_cancelled() {
+            return Err(BoxliteError::Stopped(format!(
+                "VM boot cancelled for box {}",
+                self.config.id
+            )));
+        }
+
+        let total_start = Instant::now();
+        let (status, mut ctx) = self.prepare_context()?;
+        ctx.silent_outbound = true;
+
+        let ctx = Arc::new(Mutex::new(ctx));
+        let ctx_for_cleanup = Arc::clone(&ctx);
+
+        let inner = async move {
+            let plan = get_vm_boot_plan(status)?;
+            let pipeline = PipelineBuilder::from_plan(plan);
+            let pipeline_metrics = PipelineExecutor::execute(pipeline, Arc::clone(&ctx)).await?;
+
+            let mut ctx = ctx.lock().await;
+            let mut metrics = box_metrics_from_pipeline(&pipeline_metrics);
+            metrics.set_total_create_duration(total_start.elapsed().as_millis());
+            BuiltVm::from_context(&mut ctx, metrics)
+        };
+
+        match inner.await {
+            Ok(built_vm) => Ok(built_vm),
+            Err(e) => {
+                ctx_for_cleanup.lock().await.guard.set_last_error(&e);
+                Err(e)
+            }
+        }
+    }
+
+    /// Stage 2: bind rootfs, activate outbound network via CAS, and run
+    /// `GuestInitTask` + `PortPublishTask` against an already-booted [`PreparedVm`].
+    ///
+    /// Phase A (`bind_rootfs` and synchronous outbound request construction)
+    /// borrows `prepared_slot` in place so cancelling or failing before outbound
+    /// CAS never drops `PreparedVm`. Right before `replace_outbound_snapshot().await`,
+    /// ownership is moved out of `prepared_slot` and `CleanupGuard` is armed so
+    /// a cancellation or transport/ambiguous CAS error destroys the VM instead of
+    /// leaving an unknown outbound state in `prepared_slot`. Only an explicit
+    /// `PreconditionFailed` disarms `CleanupGuard` and restores `PreparedVm` into
+    /// `prepared_slot`, returning [`Stage2Failure::PreGuest`] with `VmReady`
+    /// intact. Failures after that point stop the VM, persist `Failed`, and
+    /// return [`Stage2Failure::Destroyed`].
+    #[allow(dead_code, reason = "wired to LiteBox/BoxImpl in PR4")]
+    pub(crate) async fn start_container(
+        self,
+        prepared_slot: &mut Option<PreparedVm>,
+        options: Option<ContainerStartOptions>,
+        auto_start: bool,
+        shutdown_token: CancellationToken,
+    ) -> Result<BuiltBox, Stage2Failure> {
+        use crate::net::{
+            OutboundReplaceOutcome, OutboundReplacement, OutboundRevision, OutboundSnapshot,
+        };
+        use crate::runtime::options::{NetworkMode, OutboundNetworkConfig};
+        use rootfs_binder::BindRootfsRequest;
+        use std::time::Instant;
+
+        let auto_start = auto_start && self.config.options.ports.is_empty();
+        if auto_start && shutdown_token.is_cancelled() {
+            return Err(Stage2Failure::PreGuest {
+                error: BoxliteError::Stopped(format!(
+                    "Container start cancelled for box {}",
+                    self.config.id
+                )),
+            });
+        }
+
+        // --- Phase A: host-only validation & outbound CAS request construction ---
+        let (bound, pending_outbound) = {
+            let prepared = prepared_slot
+                .as_ref()
+                .ok_or_else(|| Stage2Failure::PreGuest {
+                    error: BoxliteError::InvalidState(format!(
+                        "Box {} is missing PreparedVm during Stage 2",
+                        self.config.id
+                    )),
+                })?;
+
+            let bind_req = BindRootfsRequest {
+                runtime: &self.runtime,
+                box_options: &self.config.options,
+                start_options: options.as_ref(),
+                prepared: &prepared.prepared_rootfs,
+                rootfs_init: prepared.rootfs_init.as_ref(),
+            };
+            let bound = self
+                .runtime
+                .rootfs_binder
+                .bind_rootfs(&bind_req)
+                .await
+                .map_err(|error| Stage2Failure::PreGuest { error })?;
+
+            let pending_outbound = if prepared.network_backend.is_some() {
+                let target_policy =
+                    self.state.outbound_policy.clone().unwrap_or_else(|| {
+                        OutboundNetworkConfig::from(&self.config.options.network)
+                    });
+
+                if target_policy.mode == NetworkMode::Enabled {
+                    let expected_rev = prepared
+                        .stage1_outbound_revision
+                        .clone()
+                        .unwrap_or_else(OutboundRevision::initial);
+                    let candidate = OutboundSnapshot {
+                        policy: target_policy,
+                        revision: OutboundRevision::fresh(),
+                    };
+                    let replacement = OutboundReplacement::new(expected_rev, candidate.clone())
+                        .map_err(|error| Stage2Failure::PreGuest { error })?;
+                    Some((replacement, candidate))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            (bound, pending_outbound)
+        };
+
+        // --- Outbound CAS & Phase B: take PreparedVm and arm CleanupGuard before .await ---
+        // Move PreparedVm out of prepared_slot and arm CleanupGuard before
+        // replace_outbound_snapshot().await so cancellation or transport errors
+        // never leave a VM with unknown outbound state in prepared_slot.
+        let mut prepared = prepared_slot
+            .take()
+            .ok_or_else(|| Stage2Failure::PreGuest {
+                error: BoxliteError::InvalidState(format!(
+                    "Box {} is missing PreparedVm when entering Stage 2 Phase B",
+                    self.config.id
+                )),
+            })?;
+        let mut guard = types::CleanupGuard::new(self.runtime.clone(), self.config.id.clone());
+        guard.set_layout(prepared.layout.clone());
+        guard.set_shared_handler(Arc::clone(&prepared.handler));
+        if let Some(ref box_state) = self.box_state {
+            guard.set_box_state(Arc::clone(box_state));
+        }
+        guard.set_resolved_image(bound.resolved_image.clone());
+
+        let mut activated_outbound: Option<OutboundSnapshot> = None;
+        if let Some((replacement, candidate)) = pending_outbound
+            && let Some(network_backend) = prepared.network_backend.as_ref()
+        {
+            match network_backend
+                .replace_outbound_snapshot(&replacement)
+                .await
+            {
+                Ok(OutboundReplaceOutcome::Applied) => {
+                    activated_outbound = Some(candidate);
+                }
+                Ok(OutboundReplaceOutcome::PreconditionFailed) => {
+                    // Outbound was not mutated; disarm guard and return PreparedVm intact.
+                    guard.disarm();
+                    *prepared_slot = Some(prepared);
+                    return Err(Stage2Failure::PreGuest {
+                        error: BoxliteError::InvalidState(format!(
+                            "Outbound precondition failed while activating box {}",
+                            self.config.id
+                        )),
+                    });
+                }
+                Err(error) => {
+                    // Transport/ambiguous CAS error: outbound state is uncertain,
+                    // so destroy the VM via the armed CleanupGuard rather than reusing it.
+                    guard.set_last_error(&error);
+                    drop(guard);
+                    return Err(Stage2Failure::Destroyed { error });
+                }
+            }
+        }
+
+        let stage2_start = Instant::now();
+        let runtime = self.runtime;
+        let box_id = self.config.id.clone();
+        let box_state_for_outbound = self.box_state.clone();
+
+        let mut ctx = InitPipelineContext::new(
+            self.config,
+            runtime.clone(),
+            prepared.reuse_rootfs,
+            false,
+            self.state.resolved_image,
+        );
+        ctx.never_started = prepared.never_started;
+        ctx.guard.disarm();
+        ctx.guard = guard;
+        ctx.layout = Some(prepared.layout);
+        ctx.guest_session = Some(prepared.guest_session);
+        ctx.network_backend = prepared.network_backend;
+        ctx.volume_mgr = Some(prepared.volume_mgr);
+        ctx.rootfs_init = Some(bound.rootfs_init);
+        ctx.container_mounts = Some(prepared.container_mounts);
+        ctx.confirmed = prepared.confirmed;
+        ctx.ca_cert_pem = prepared.ca_cert_pem;
+        ctx.container_image_config = Some(bound.container_image_config);
+        ctx.container_disk = bound
+            .newly_attached_disk
+            .or_else(|| prepared.prepared_rootfs.disk.take());
+        ctx.guest_disk = prepared.guest_disk;
+        #[cfg(target_os = "linux")]
+        {
+            ctx.bind_mount = prepared.bind_mount;
+        }
+        ctx.resolved_image = bound.resolved_image;
+
+        let mut stage1_metrics = prepared.metrics;
+        let ctx = Arc::new(Mutex::new(ctx));
+        let ctx_for_cleanup = Arc::clone(&ctx);
+
+        let inner = async move {
+            if let Some(snapshot) = activated_outbound {
+                let control = crate::litebox::box_impl::outbound::OutboundControl::settled(
+                    snapshot.revision.clone(),
+                );
+                runtime
+                    .box_manager
+                    .save_outbound_control(&box_id, Some(&control), Some(&snapshot.policy))
+                    .await?;
+                if let Some(ref box_state) = box_state_for_outbound {
+                    box_state.write().outbound_policy = Some(snapshot.policy);
+                }
+            }
+
+            let started = Arc::new(AtomicBool::new(false));
+            let plan = get_container_start_plan(GuestInitTask {
+                auto_start,
+                started: Arc::clone(&started),
+                shutdown_token,
+            });
+            let pipeline = PipelineBuilder::from_plan(plan);
+            let pipeline_metrics = PipelineExecutor::execute(pipeline, Arc::clone(&ctx)).await?;
+
+            if let Some(duration_ms) = pipeline_metrics.task_duration_ms("guest_init") {
+                stage1_metrics.set_stage_container_init(duration_ms);
+            }
+            let total_ms = stage1_metrics
+                .total_create_duration_ms
+                .unwrap_or(0)
+                .saturating_add(stage2_start.elapsed().as_millis());
+            stage1_metrics.set_total_create_duration(total_ms);
+            stage1_metrics.log_init_stages();
+
+            let mut ctx = ctx.lock().await;
+            BuiltBox::from_context(
+                &mut ctx,
+                BoxStatus::VmReady,
+                stage1_metrics,
+                started.load(Ordering::Relaxed),
+            )
+        };
+
+        match inner.await {
+            Ok(built) => Ok(built),
+            Err(error) => {
+                ctx_for_cleanup.lock().await.guard.set_last_error(&error);
+                Err(Stage2Failure::Destroyed { error })
             }
         }
     }
@@ -739,6 +1201,573 @@ mod plan_tests {
         let enabled = ExperimentalFeatures::parse("native-vmm").unwrap();
         validate_persisted_options(&enabled, &options).unwrap();
     }
+
+    #[test]
+    fn vm_boot_plan_runs_stage1_only_for_valid_entry_states() {
+        let expected = vec![
+            (
+                ExecutionMode::Sequential,
+                vec!["filesystem_setup".to_string()],
+            ),
+            (
+                ExecutionMode::Parallel,
+                vec![
+                    "boot_assets_prepare".to_string(),
+                    "container_rootfs_prep".to_string(),
+                    "guest_rootfs_init".to_string(),
+                ],
+            ),
+            (ExecutionMode::Sequential, vec!["vmm_spawn".to_string()]),
+            (ExecutionMode::Sequential, vec!["guest_connect".to_string()]),
+        ];
+
+        for status in [BoxStatus::Configured, BoxStatus::Stopped, BoxStatus::Failed] {
+            let actual: Vec<_> = get_vm_boot_plan(status)
+                .unwrap()
+                .stages()
+                .into_iter()
+                .map(|stage| {
+                    (
+                        stage.execution,
+                        stage
+                            .tasks
+                            .into_iter()
+                            .map(|task| task.name().to_string())
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .collect();
+            assert_eq!(actual, expected, "status={status:?}");
+        }
+
+        for rejected in [BoxStatus::Running, BoxStatus::VmReady, BoxStatus::Paused] {
+            let err = get_vm_boot_plan(rejected)
+                .err()
+                .expect("invalid status must be rejected");
+            assert!(
+                matches!(err, BoxliteError::InvalidState(_)),
+                "status={rejected:?} err={err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn container_start_plan_runs_guest_init_and_port_publish_in_parallel() {
+        let plan = get_container_start_plan(GuestInitTask {
+            auto_start: true,
+            started: Arc::default(),
+            shutdown_token: CancellationToken::new(),
+        });
+        let actual: Vec<_> = plan
+            .stages()
+            .into_iter()
+            .map(|stage| {
+                (
+                    stage.execution,
+                    stage
+                        .tasks
+                        .into_iter()
+                        .map(|task| task.name().to_string())
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            actual,
+            vec![(
+                ExecutionMode::Parallel,
+                vec!["guest_init".to_string(), "port_publish".to_string()],
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn start_container_phase_a_mismatch_returns_pre_guest_without_stopping_vm() {
+        use crate::images::ContainerImageConfig;
+        use crate::images::test_support::{registry_answering, seed_cached_build};
+        use crate::litebox::config::ContainerRuntimeConfig;
+        use crate::litebox::init::rootfs_binder::{BoundRootfsIdentity, PreparedRootfs};
+        use crate::portal::GuestSession;
+        use crate::portal::interfaces::ContainerRootfsInitConfig;
+        use crate::runtime::id::BoxIDMint;
+        use crate::runtime::layout::{BoxFilesystemLayout, FsLayoutConfig};
+        use crate::runtime::options::{BoxOptions, BoxliteOptions, ImageRegistry, RootfsSpec};
+        use crate::runtime::rt_impl::RuntimeImpl;
+        use crate::runtime::types::ContainerID;
+        use crate::vmm::controller::VmmHandler;
+        use crate::volumes::GuestVolumeManager;
+
+        struct StubHandler {
+            stopped: Arc<AtomicBool>,
+        }
+        impl VmmHandler for StubHandler {
+            fn stop(&mut self) -> BoxliteResult<()> {
+                self.stopped.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+            fn metrics(&self) -> BoxliteResult<crate::vmm::controller::VmmMetrics> {
+                Ok(crate::vmm::controller::VmmMetrics::default())
+            }
+            fn is_running(&self) -> bool {
+                !self.stopped.load(Ordering::SeqCst)
+            }
+            fn pid(&self) -> u32 {
+                424242
+            }
+        }
+
+        const DIGEST_A: &str =
+            "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+        const DIGEST_B: &str =
+            "sha256:2222222222222222222222222222222222222222222222222222222222222222";
+
+        let host = registry_answering(404).await;
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime = RuntimeImpl::new_for_test(BoxliteOptions {
+            home_dir: tmp.path().join("runtime"),
+            image_registries: vec![ImageRegistry::http(&host)],
+            ..Default::default()
+        })
+        .unwrap();
+
+        let ref_b = format!("{host}/acme/app@{DIGEST_B}");
+        seed_cached_build(&runtime.image_manager, &ref_b, DIGEST_B).await;
+
+        let id = BoxIDMint::mint();
+        let config = BoxConfig {
+            id: id.clone(),
+            name: None,
+            created_at: chrono::Utc::now(),
+            container: ContainerRuntimeConfig {
+                id: ContainerID::new(),
+            },
+            options: BoxOptions {
+                rootfs: RootfsSpec::Image(format!("{host}/acme/app@{DIGEST_A}")),
+                detach: true,
+                auto_delete: Some(0),
+                ..Default::default()
+            },
+            engine_kind: crate::vmm::VmmKind::Libkrun,
+            box_home: runtime.layout.boxes_dir().join(id.as_str()),
+        };
+        let mut state = BoxState::new();
+        state.status = BoxStatus::VmReady;
+        runtime.box_manager.add_box(&config, &state).unwrap();
+
+        let stopped = Arc::new(AtomicBool::new(false));
+        let handler: crate::vmm::controller::SharedVmmHandler =
+            Arc::new(std::sync::Mutex::new(Box::new(StubHandler {
+                stopped: Arc::clone(&stopped),
+            })));
+        let layout = BoxFilesystemLayout::new(
+            config.box_home.clone(),
+            FsLayoutConfig::without_bind_mount(),
+            false,
+        );
+        let prepared = PreparedVm {
+            handler,
+            guest_session: GuestSession::new(boxlite_shared::BoxTransport::unix(
+                layout.socket_path(),
+            )),
+            network_backend: None,
+            stage1_outbound_revision: None,
+            layout,
+            volume_mgr: GuestVolumeManager::new(),
+            rootfs_init: Some(ContainerRootfsInitConfig::DiskImage {
+                device: "/dev/vda".to_string(),
+                need_format: false,
+                need_resize: false,
+            }),
+            container_mounts: vec![],
+            confirmed: std::collections::BTreeMap::new(),
+            ca_cert_pem: None,
+            prepared_rootfs: PreparedRootfs {
+                disk: None,
+                base_image_config: Some(ContainerImageConfig::default()),
+                resolved_image: None,
+                bound_identity: Some(BoundRootfsIdentity::Image {
+                    reference: format!("{host}/acme/app@{DIGEST_A}"),
+                    manifest_digest: DIGEST_A.to_string(),
+                    layer_digest: "sha256:layer".to_string(),
+                }),
+            },
+            guest_disk: None,
+            #[cfg(target_os = "linux")]
+            bind_mount: None,
+            metrics: BoxMetricsStorage::new(),
+            reuse_rootfs: false,
+            never_started: true,
+        };
+
+        let mut prepared_slot = Some(prepared);
+        let builder = BoxBuilder::new(runtime.clone(), config, state, None).unwrap();
+        let result = builder
+            .start_container(
+                &mut prepared_slot,
+                Some(ContainerStartOptions {
+                    rootfs: Some(RootfsSpec::Image(ref_b)),
+                    ..Default::default()
+                }),
+                true,
+                CancellationToken::new(),
+            )
+            .await;
+
+        match result {
+            Err(Stage2Failure::PreGuest { error }) => {
+                assert!(matches!(error, BoxliteError::Unsupported(_)));
+                assert!(
+                    !stopped.load(Ordering::SeqCst),
+                    "Phase A failure must not stop the VM"
+                );
+                let prepared = prepared_slot
+                    .as_ref()
+                    .expect("Phase A failure must leave PreparedVm in slot");
+                assert_eq!(prepared.handler.lock().unwrap().pid(), 424242);
+            }
+            Ok(_) => panic!("expected Phase A failure on mismatched image"),
+            Err(Stage2Failure::Destroyed { error }) => {
+                panic!("expected PreGuest failure, got Destroyed: {error}")
+            }
+        }
+
+        let (_, persisted) = runtime.box_manager.box_by_id(&id).unwrap().unwrap();
+        assert_eq!(
+            persisted.status,
+            BoxStatus::VmReady,
+            "Phase A failure must leave persisted status in VmReady"
+        );
+    }
+
+    #[tokio::test]
+    async fn start_container_outbound_precondition_failed_restores_slot_and_keeps_vm_ready() {
+        run_outbound_cas_stage2_test(OutboundCasCase::PreconditionFailed).await;
+    }
+
+    #[tokio::test]
+    async fn start_container_outbound_error_destroys_vm_and_clears_slot() {
+        run_outbound_cas_stage2_test(OutboundCasCase::TransportError).await;
+    }
+
+    #[tokio::test]
+    async fn start_container_outbound_cancelled_destroys_vm_and_clears_slot() {
+        run_outbound_cas_stage2_test(OutboundCasCase::Cancelled).await;
+    }
+
+    enum OutboundCasCase {
+        PreconditionFailed,
+        TransportError,
+        Cancelled,
+    }
+
+    async fn run_outbound_cas_stage2_test(case: OutboundCasCase) {
+        use crate::images::ContainerImageConfig;
+        use crate::litebox::config::ContainerRuntimeConfig;
+        use crate::litebox::init::rootfs_binder::{BoundRootfsIdentity, PreparedRootfs};
+        use crate::net::{
+            NetworkBackend, NetworkBackendSpec, OutboundReplaceOutcome, OutboundReplacement,
+            OutboundRevision,
+        };
+        use crate::portal::GuestSession;
+        use crate::portal::interfaces::ContainerRootfsInitConfig;
+        use crate::runtime::id::BoxIDMint;
+        use crate::runtime::layout::{BoxFilesystemLayout, FsLayoutConfig};
+        use crate::runtime::options::{BoxOptions, BoxliteOptions, NetworkSpec, RootfsSpec};
+        use crate::runtime::rt_impl::RuntimeImpl;
+        use crate::runtime::types::ContainerID;
+        use crate::vmm::controller::VmmHandler;
+        use crate::volumes::GuestVolumeManager;
+
+        struct StubHandler {
+            stopped: Arc<AtomicBool>,
+        }
+        impl VmmHandler for StubHandler {
+            fn stop(&mut self) -> BoxliteResult<()> {
+                self.stopped.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+            fn metrics(&self) -> BoxliteResult<crate::vmm::controller::VmmMetrics> {
+                Ok(crate::vmm::controller::VmmMetrics::default())
+            }
+            fn is_running(&self) -> bool {
+                !self.stopped.load(Ordering::SeqCst)
+            }
+            fn pid(&self) -> u32 {
+                424242
+            }
+        }
+
+        #[derive(Debug)]
+        enum StubCasOutcome {
+            PreconditionFailed,
+            Error,
+            Hang(Arc<tokio::sync::Notify>),
+        }
+
+        #[derive(Debug)]
+        struct StubNetworkBackend {
+            outcome: StubCasOutcome,
+        }
+
+        #[async_trait::async_trait]
+        impl NetworkBackend for StubNetworkBackend {
+            fn name(&self) -> &'static str {
+                "stub-cas"
+            }
+
+            fn spec(&self) -> NetworkBackendSpec {
+                NetworkBackendSpec {
+                    outbound_disabled: true,
+                    socket_path: std::path::PathBuf::from("/tmp/stub-net.sock"),
+                    allow_net: Vec::new(),
+                    secrets: Vec::new(),
+                    ca_cert_pem: None,
+                    ca_key_pem: None,
+                    rate_limit: Default::default(),
+                }
+            }
+
+            async fn replace_outbound_snapshot(
+                &self,
+                _replacement: &OutboundReplacement,
+            ) -> BoxliteResult<OutboundReplaceOutcome> {
+                match &self.outcome {
+                    StubCasOutcome::PreconditionFailed => {
+                        Ok(OutboundReplaceOutcome::PreconditionFailed)
+                    }
+                    StubCasOutcome::Error => Err(BoxliteError::Internal(
+                        "outbound CAS transport failure".into(),
+                    )),
+                    StubCasOutcome::Hang(entered) => {
+                        entered.notify_one();
+                        std::future::pending::<()>().await;
+                        unreachable!()
+                    }
+                }
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime = RuntimeImpl::new_for_test(BoxliteOptions {
+            home_dir: tmp.path().join("runtime"),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let id = BoxIDMint::mint();
+        let config = BoxConfig {
+            id: id.clone(),
+            name: None,
+            created_at: chrono::Utc::now(),
+            container: ContainerRuntimeConfig {
+                id: ContainerID::new(),
+            },
+            options: BoxOptions {
+                rootfs: RootfsSpec::Image("alpine:latest".to_string()),
+                network: NetworkSpec::Enabled { allow_net: vec![] },
+                detach: true,
+                auto_delete: Some(0),
+                ..Default::default()
+            },
+            engine_kind: crate::vmm::VmmKind::Libkrun,
+            box_home: runtime.layout.boxes_dir().join(id.as_str()),
+        };
+        let mut state = BoxState::new();
+        state.set_status(BoxStatus::VmReady);
+        state.set_pid(Some(424242));
+        runtime.box_manager.add_box(&config, &state).unwrap();
+        let cached_state = Arc::new(parking_lot::RwLock::new(state.clone()));
+
+        let stopped = Arc::new(AtomicBool::new(false));
+        let handler: crate::vmm::controller::SharedVmmHandler =
+            Arc::new(std::sync::Mutex::new(Box::new(StubHandler {
+                stopped: Arc::clone(&stopped),
+            })));
+        let layout = BoxFilesystemLayout::new(
+            config.box_home.clone(),
+            FsLayoutConfig::without_bind_mount(),
+            false,
+        );
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let outcome = match case {
+            OutboundCasCase::PreconditionFailed => StubCasOutcome::PreconditionFailed,
+            OutboundCasCase::TransportError => StubCasOutcome::Error,
+            OutboundCasCase::Cancelled => StubCasOutcome::Hang(Arc::clone(&entered)),
+        };
+        let prepared = PreparedVm {
+            handler,
+            guest_session: GuestSession::new(boxlite_shared::BoxTransport::unix(
+                layout.socket_path(),
+            )),
+            network_backend: Some(Box::new(StubNetworkBackend { outcome })),
+            stage1_outbound_revision: Some(OutboundRevision::initial()),
+            layout,
+            volume_mgr: GuestVolumeManager::new(),
+            rootfs_init: Some(ContainerRootfsInitConfig::DiskImage {
+                device: "/dev/vda".to_string(),
+                need_format: false,
+                need_resize: false,
+            }),
+            container_mounts: vec![],
+            confirmed: std::collections::BTreeMap::new(),
+            ca_cert_pem: None,
+            prepared_rootfs: PreparedRootfs {
+                disk: None,
+                base_image_config: Some(ContainerImageConfig::default()),
+                resolved_image: None,
+                bound_identity: Some(BoundRootfsIdentity::Image {
+                    reference: "alpine:latest".to_string(),
+                    manifest_digest:
+                        "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+                            .to_string(),
+                    layer_digest: "sha256:layer".to_string(),
+                }),
+            },
+            guest_disk: None,
+            #[cfg(target_os = "linux")]
+            bind_mount: None,
+            metrics: BoxMetricsStorage::new(),
+            reuse_rootfs: false,
+            never_started: true,
+        };
+
+        let mut prepared_slot = Some(prepared);
+        let builder = BoxBuilder::new(
+            runtime.clone(),
+            config,
+            state,
+            Some(Arc::clone(&cached_state)),
+        )
+        .unwrap();
+
+        match case {
+            OutboundCasCase::PreconditionFailed => {
+                let result = builder
+                    .start_container(&mut prepared_slot, None, true, CancellationToken::new())
+                    .await;
+                assert!(
+                    matches!(result, Err(Stage2Failure::PreGuest { .. })),
+                    "PreconditionFailed must return PreGuest"
+                );
+                assert!(
+                    !stopped.load(Ordering::SeqCst),
+                    "PreconditionFailed must not stop the VM"
+                );
+                let restored = prepared_slot
+                    .as_ref()
+                    .expect("PreconditionFailed must restore PreparedVm to slot");
+                assert!(restored.network_backend.is_some());
+                let (_, persisted) = runtime.box_manager.box_by_id(&id).unwrap().unwrap();
+                assert_eq!(persisted.status, BoxStatus::VmReady);
+                assert_eq!(cached_state.read().status, BoxStatus::VmReady);
+            }
+            OutboundCasCase::TransportError => {
+                let result = builder
+                    .start_container(&mut prepared_slot, None, true, CancellationToken::new())
+                    .await;
+                assert!(
+                    matches!(result, Err(Stage2Failure::Destroyed { .. })),
+                    "CAS transport error must return Destroyed"
+                );
+                assert!(
+                    stopped.load(Ordering::SeqCst),
+                    "CAS transport error must stop the VM via CleanupGuard"
+                );
+                assert!(
+                    prepared_slot.is_none(),
+                    "CAS transport error must not restore PreparedVm to slot"
+                );
+                let (_, persisted) = runtime.box_manager.box_by_id(&id).unwrap().unwrap();
+                assert_eq!(persisted.status, BoxStatus::Failed);
+                assert_eq!(cached_state.read().status, BoxStatus::Failed);
+            }
+            OutboundCasCase::Cancelled => {
+                {
+                    let fut = builder.start_container(
+                        &mut prepared_slot,
+                        None,
+                        true,
+                        CancellationToken::new(),
+                    );
+                    tokio::pin!(fut);
+                    tokio::select! {
+                        _ = &mut fut => panic!("hanging CAS future must not resolve"),
+                        _ = entered.notified() => {}
+                    }
+                }
+                assert!(
+                    stopped.load(Ordering::SeqCst),
+                    "cancelling during outbound CAS must stop the VM via CleanupGuard"
+                );
+                assert!(
+                    prepared_slot.is_none(),
+                    "cancelling during outbound CAS must not leave PreparedVm in slot"
+                );
+                let (_, persisted) = runtime.box_manager.box_by_id(&id).unwrap().unwrap();
+                assert_eq!(persisted.status, BoxStatus::Failed);
+                assert_eq!(cached_state.read().status, BoxStatus::Failed);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn build_rejects_vm_ready_without_marking_failed() {
+        use crate::litebox::config::ContainerRuntimeConfig;
+        use crate::runtime::{
+            id::BoxIDMint,
+            options::{BoxOptions, BoxliteOptions, RootfsSpec},
+            rt_impl::RuntimeImpl,
+            types::ContainerID,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime = RuntimeImpl::new_for_test(BoxliteOptions {
+            home_dir: tmp.path().join("runtime"),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let id = BoxIDMint::mint();
+        let config = BoxConfig {
+            id: id.clone(),
+            name: None,
+            created_at: chrono::Utc::now(),
+            container: ContainerRuntimeConfig {
+                id: ContainerID::new(),
+            },
+            options: BoxOptions {
+                rootfs: RootfsSpec::Image("alpine:latest".to_string()),
+                detach: true,
+                auto_delete: Some(0),
+                ..Default::default()
+            },
+            engine_kind: crate::vmm::VmmKind::Libkrun,
+            box_home: runtime.layout.boxes_dir().join(id.as_str()),
+        };
+        let mut state = BoxState::new();
+        state.set_status(BoxStatus::VmReady);
+        state.set_pid(Some(424242));
+        runtime.box_manager.add_box(&config, &state).unwrap();
+
+        let cached_state = Arc::new(parking_lot::RwLock::new(state.clone()));
+        let builder =
+            BoxBuilder::new(runtime.clone(), config, state, Some(cached_state.clone())).unwrap();
+        let err = builder
+            .build(false, CancellationToken::new())
+            .await
+            .err()
+            .expect("BoxBuilder::build must reject VmReady");
+        assert!(
+            matches!(err, BoxliteError::InvalidState(_)),
+            "expected InvalidState, got: {err:?}"
+        );
+
+        let (_, persisted) = runtime.box_manager.box_by_id(&id).unwrap().unwrap();
+        assert_eq!(persisted.status, BoxStatus::VmReady);
+        assert_eq!(persisted.pid, Some(424242));
+        assert_eq!(cached_state.read().status, BoxStatus::VmReady);
+        assert_eq!(cached_state.read().pid, Some(424242));
+    }
 }
 
 #[cfg(test)]
@@ -823,65 +1852,6 @@ mod required_start_safety_tests {
                 "{status:?}: {message}"
             );
         }
-    }
-
-    #[tokio::test]
-    async fn build_rejects_vm_ready_without_marking_failed() {
-        use crate::litebox::config::ContainerRuntimeConfig;
-        use crate::runtime::{
-            id::BoxIDMint,
-            options::{BoxOptions, BoxliteOptions, RootfsSpec},
-            rt_impl::RuntimeImpl,
-            types::ContainerID,
-        };
-
-        let tmp = tempfile::tempdir().unwrap();
-        let runtime = RuntimeImpl::new_for_test(BoxliteOptions {
-            home_dir: tmp.path().join("runtime"),
-            ..Default::default()
-        })
-        .unwrap();
-
-        let id = BoxIDMint::mint();
-        let config = BoxConfig {
-            id: id.clone(),
-            name: None,
-            created_at: chrono::Utc::now(),
-            container: ContainerRuntimeConfig {
-                id: ContainerID::new(),
-            },
-            options: BoxOptions {
-                rootfs: RootfsSpec::Image("alpine:latest".to_string()),
-                detach: true,
-                auto_delete: Some(0),
-                ..Default::default()
-            },
-            engine_kind: crate::vmm::VmmKind::Libkrun,
-            box_home: runtime.layout.boxes_dir().join(id.as_str()),
-        };
-        let mut state = BoxState::new();
-        state.set_status(BoxStatus::VmReady);
-        state.set_pid(Some(424242));
-        runtime.box_manager.add_box(&config, &state).unwrap();
-
-        let cached_state = Arc::new(parking_lot::RwLock::new(state.clone()));
-        let builder =
-            BoxBuilder::new(runtime.clone(), config, state, Some(cached_state.clone())).unwrap();
-        let err = builder
-            .build(false, CancellationToken::new())
-            .await
-            .err()
-            .expect("BoxBuilder::build must reject VmReady");
-        assert!(
-            matches!(err, BoxliteError::InvalidState(_)),
-            "expected InvalidState, got: {err:?}"
-        );
-
-        let (_, persisted) = runtime.box_manager.box_by_id(&id).unwrap().unwrap();
-        assert_eq!(persisted.status, BoxStatus::VmReady);
-        assert_eq!(persisted.pid, Some(424242));
-        assert_eq!(cached_state.read().status, BoxStatus::VmReady);
-        assert_eq!(cached_state.read().pid, Some(424242));
     }
 }
 
