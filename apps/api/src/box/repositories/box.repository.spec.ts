@@ -944,7 +944,7 @@ describe('BoxRepository.updateWhere', () => {
   )
 })
 
-describe('BoxRepository lifecycle activity exclusions', () => {
+describe('BoxRepository lifecycle activity', () => {
   function pendingDestroyBox() {
     return Object.assign(new Box('region-1', 'box-name'), {
       organizationId: 'org-1',
@@ -956,11 +956,6 @@ describe('BoxRepository lifecycle activity exclusions', () => {
     })
   }
 
-  // The shapes the auto-stop chain writes: the stop action moves a pending
-  // STARTED row to STOPPING, and the STOP_BOX completion moves a pending
-  // STOPPING row to STOPPED. Neither is tenant activity — if either bumped
-  // box_last_activity, the auto-stop completion would restart the auto-delete
-  // window and the Box would outlive autoDelete by the stop's own duration.
   function pendingStopBox(state: BoxState) {
     return Object.assign(new Box('region-1', 'box-name'), {
       organizationId: 'org-1',
@@ -988,20 +983,34 @@ describe('BoxRepository lifecycle activity exclusions', () => {
     },
   )
 
-  it.each([
-    { enters: BoxState.STOPPING, from: BoxState.STARTED },
-    { enters: BoxState.STOPPED, from: BoxState.STOPPING },
-  ])('does not upsert lifecycle activity when updateWhere enters $enters', async ({ enters, from }) => {
-    const { repo, findOne, entityManager } = makeRepository(jest.fn())
-    const box = pendingStopBox(from)
+  it('does not start retention when updateWhere enters STOPPING', async () => {
+    const { repo, findOne, entityManager } = makeRepository()
+    const box = pendingStopBox(BoxState.STARTED)
     findOne.mockResolvedValue(box)
 
     await repo.updateWhere(box.id, {
-      updateData: { state: enters },
-      whereCondition: { state: from, pending: true },
+      updateData: { state: BoxState.STOPPING },
+      whereCondition: { state: BoxState.STARTED, pending: true },
     })
 
     expect(entityManager.upsert).not.toHaveBeenCalled()
+  })
+
+  it('starts retention at the database stop timestamp when updateWhere enters STOPPED', async () => {
+    const { repo, findOne, entityManager } = makeRepository()
+    const box = pendingStopBox(BoxState.STOPPING)
+    findOne.mockResolvedValue(box)
+
+    await repo.updateWhere(box.id, {
+      updateData: { state: BoxState.STOPPED },
+      whereCondition: { state: BoxState.STOPPING, pending: true },
+    })
+
+    expect(entityManager.upsert).toHaveBeenCalledWith(
+      expect.anything(),
+      { boxId: box.id, lastActivityAt: new Date('2026-12-09T00:00:00Z') },
+      ['boxId'],
+    )
   })
 
   it('does not upsert lifecycle activity when update enters DESTROYED', async () => {
@@ -1013,17 +1022,27 @@ describe('BoxRepository lifecycle activity exclusions', () => {
     expect(entityManager.upsert).not.toHaveBeenCalled()
   })
 
-  it.each([
-    { enters: BoxState.STOPPING, from: BoxState.STARTED },
-    { enters: BoxState.STOPPED, from: BoxState.STOPPING },
-  ])('does not bump lifecycle activity when update enters $enters', async ({ enters, from }) => {
+  it('does not start retention when update enters STOPPING', async () => {
     const { repo, query, entityManager } = makeRepository()
-    const box = pendingStopBox(from)
+    const box = pendingStopBox(BoxState.STARTED)
 
-    await repo.update(box.id, { updateData: { state: enters }, entity: box })
+    await repo.update(box.id, { updateData: { state: BoxState.STOPPING }, entity: box })
 
     expect(entityManager.upsert).not.toHaveBeenCalled()
     expect(query).not.toHaveBeenCalled()
+  })
+
+  it('starts retention atomically with the STOP_BOX completion in update', async () => {
+    const { repo, query } = makeRepository()
+    const box = pendingStopBox(BoxState.STOPPING)
+    query.mockResolvedValue([{ id: box.id, updatedAt: new Date() }])
+
+    await repo.update(box.id, { updateData: { state: BoxState.STOPPED, errorReason: null }, entity: box })
+
+    expect(query).toHaveBeenCalledWith(
+      expect.stringMatching(/INSERT INTO box_last_activity.*\s+SELECT id, "updatedAt" FROM updated_box/),
+      expect.any(Array),
+    )
   })
 
   it('still bumps lifecycle activity when update enters STARTED', async () => {

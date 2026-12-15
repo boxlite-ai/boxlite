@@ -105,19 +105,9 @@ type OrganizationActivity = { createdAt: Date | null; modifiedAt: Date | null }
 type PendingOrganizationActivity = OrganizationActivity & { organizationId: string }
 type AdmissionLockBudget = { remainingMs: number }
 
-// A lifecycle transition is the control plane's bookkeeping, not tenant
-// activity: box_last_activity anchors the idle windows (auto stop, auto
-// delete), so advancing it on a transition restarts the window that write
-// serves — an auto-stop completion would defer the auto-delete by the stop's
-// own duration. Destroy transitions were excluded first (#3234); stopping
-// transitions follow the same rule. Entering STARTED still counts: a proxy
-// auto-resume is traffic and must re-arm the auto-stop window.
-const LIFECYCLE_STATES_THAT_ARE_NOT_ACTIVITY = [
-  BoxState.DESTROYING,
-  BoxState.DESTROYED,
-  BoxState.STOPPING,
-  BoxState.STOPPED,
-]
+// STARTED arms the idle timer. STOPPED starts the full auto-delete interval
+// for both manual and automatic stops, using the successful stop's timestamp.
+const STATES_WITHOUT_ACTIVITY_UPDATE = [BoxState.DESTROYING, BoxState.DESTROYED, BoxState.STOPPING]
 
 @Injectable()
 export class BoxRepository extends BaseRepository<Box> implements OnModuleDestroy {
@@ -542,7 +532,7 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
 
     const activityChanged =
       (previousBox.state !== box.state || previousBox.organizationId !== box.organizationId) &&
-      !LIFECYCLE_STATES_THAT_ARE_NOT_ACTIVITY.includes(box.state)
+      !STATES_WITHOUT_ACTIVITY_UPDATE.includes(box.state)
     const hasWhereOverrides = whereOrganizationId !== undefined || whereLifecycle !== undefined
     if (maxCreatedBoxes === undefined && !hasWhereOverrides && activityChanged) {
       // No admission budget, no pinned-lifecycle overrides, and an activity
@@ -916,7 +906,7 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
 
       if (
         (previousBox.state !== box.state || previousBox.organizationId !== box.organizationId) &&
-        !LIFECYCLE_STATES_THAT_ARE_NOT_ACTIVITY.includes(box.state)
+        !STATES_WITHOUT_ACTIVITY_UPDATE.includes(box.state)
       ) {
         await this.upsertLastActivity(entityManager, id, box.updatedAt)
       }

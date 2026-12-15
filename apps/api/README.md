@@ -2023,11 +2023,13 @@ targets retain their separate multi-row locking and cancellation transaction. Th
 snapshot, which the manager uses after acquiring the lifecycle Redis lock.
 Events without that marker and periodic reconciliation still read fresh Box and
 checkpoint state. Conditional state writes and the lock-code check remain in
-force. Entering `DESTROYING`, `DESTROYED`, `STOPPING`, or `STOPPED` does not advance
-`box_last_activity`; existing activity rows are retained for other readers. A stop is the
-control plane's own transition, so the idle anchor the auto-delete window measures from
-stays at the last tenant activity rather than restarting at the moment the box finished
-stopping. The destroy action returns
+force. Entering `STOPPING`, `DESTROYING`, or `DESTROYED` leaves `box_last_activity`
+unchanged. Entering `STOPPED` records the successful stop time in the same database
+write or transaction. For both manual and automatic stops, `auto_delete=120`
+keeps the box for at least 120 seconds after it stops. The delete sweep also
+checks Redis for recent activity under the state lock before requesting deletion.
+
+The destroy action returns
 the API version from the Runner it already loaded, so the manager does not issue
 a second Runner query; other lifecycle actions retain their existing cache.
 
