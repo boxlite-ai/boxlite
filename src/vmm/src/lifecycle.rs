@@ -117,6 +117,7 @@ impl LifecycleState {
 
 #[derive(Debug)]
 pub(crate) struct Lifecycle {
+    #[cfg(target_arch = "x86_64")]
     pub(crate) nesting: Nesting,
     can_snapshot: bool,
     state: Mutex<LifecycleState>,
@@ -140,7 +141,10 @@ impl Lifecycle {
     }
 
     pub(crate) fn with_nesting(sender: EventSender, can_snapshot: bool, nesting: Nesting) -> Self {
+        #[cfg(not(target_arch = "x86_64"))]
+        let Nesting::Disabled = nesting;
         Self {
+            #[cfg(target_arch = "x86_64")]
             nesting,
             can_snapshot,
             state: Mutex::new(LifecycleState {

@@ -55,11 +55,9 @@ above and keep these permissions on restart. Before creating the box, call
 
 The host must enable nested KVM and expose VMX or SVM in its supported guest
 CPUID. Build KVM and the matching vendor driver into the guest kernel.
-Use a guest agent that advertises the KVM probe.
 
-The agent checks KVM API 12, creates and closes a test VM and verifies the
-device after all startup mounts. Mounts over `/dev` or `/dev/kvm` fail startup.
-Only the guest's own `/dev/kvm` reaches the workload.
+Native uses the same device mapping as libkrun. The workload receives the
+guest's `/dev/kvm` and opens it with its own credentials and resource limits.
 
 Native hides VMX and SVM and omits the device by default.
 Nested boxes cannot export memory snapshots.

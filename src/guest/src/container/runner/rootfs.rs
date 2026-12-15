@@ -366,7 +366,6 @@ fn populate_dev(root: &OwnedFd, spec: &InitSpec) -> io::Result<()> {
             make_device(
                 root,
                 &Device {
-                    require_kvm: false,
                     path,
                     block: false,
                     major,
@@ -408,37 +407,7 @@ fn mount_private_cgroup(root: &OwnedFd, spec: &MountSpec, cgroup: &File) -> io::
     remount(&proc_path(&mounted), options(spec)?.flags)
 }
 
-// Open each component separately so neither symlinks nor later mounts can
-// redirect a lookup through a previously resolved /dev.
-fn kvm_node(root: &OwnedFd, device: &Device) -> io::Result<OwnedFd> {
-    let dev = open_path(Some(root.as_raw_fd()), Path::new("dev"))?;
-    let node = open_path(Some(dev.as_raw_fd()), Path::new("kvm"))?;
-    let stat = fstat(node.as_raw_fd())?;
-    if file_type(&node)? != SFlag::S_IFCHR
-        || stat.st_rdev != nix::sys::stat::makedev(device.major, device.minor)
-    {
-        return Err(io::Error::other("unexpected KVM device"));
-    }
-    Ok(node)
-}
-
-fn identity(node: &OwnedFd) -> io::Result<(u64, u64, u64)> {
-    use rustix::fs::{statx, AtFlags, StatxFlags};
-    let stat = fstat(node.as_raw_fd())?;
-    let mount = statx(node, "", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID)?;
-    if !StatxFlags::from_bits_retain(mount.stx_mask).contains(StatxFlags::MNT_ID) {
-        return Err(io::Error::other("mount identity unavailable"));
-    }
-    Ok((stat.st_dev, stat.st_ino, mount.stx_mnt_id))
-}
-
-fn kvm_error(error: io::Error) -> super::RunError {
-    super::RunError::Unsupported(format!("cannot verify workload /dev/kvm: {error}"))
-}
-
-pub(super) fn prepare(spec: &InitSpec, cgroup: Option<&File>) -> Result<(), super::RunError> {
-    let required = spec.devices.0.iter().find(|d| d.require_kvm);
-    let mut pinned = None;
+pub(super) fn prepare(spec: &InitSpec, cgroup: Option<&File>) -> io::Result<()> {
     // No propagation back to guest mounts (including volume attach paths).
     mount_fs(
         None,
@@ -470,9 +439,6 @@ pub(super) fn prepare(spec: &InitSpec, cgroup: Option<&File>) -> Result<(), supe
         })?;
         if spec_mount.destination == Path::new("/dev/shm") && spec_mount.kind.is_some() {
             populate_dev(&root, spec)?;
-            if let Some(device) = required {
-                pinned = Some(kvm_node(&root, device).map_err(kvm_error)?);
-            }
         }
     }
     nix::sys::stat::umask(old_umask);
@@ -516,17 +482,10 @@ pub(super) fn prepare(spec: &InitSpec, cgroup: Option<&File>) -> Result<(), supe
     }
     // Stack the old root over the new one and detach it; no put_old dir is
     // written to the image or left behind in the container.
-    fchdir(root.as_raw_fd()).map_err(io::Error::from)?;
-    pivot_root(".", ".").map_err(io::Error::from)?;
-    umount2(".", MntFlags::MNT_DETACH).map_err(io::Error::from)?;
-    chdir("/").map_err(io::Error::from)?;
-    if let Some(device) = required {
-        let pinned = pinned.ok_or_else(|| kvm_error(io::Error::other("missing device mount")))?;
-        let visible = kvm_node(&root, device).map_err(kvm_error)?;
-        if identity(&pinned).map_err(kvm_error)? != identity(&visible).map_err(kvm_error)? {
-            return Err(kvm_error(io::Error::other("device replaced during setup")));
-        }
-    }
+    fchdir(root.as_raw_fd())?;
+    pivot_root(".", ".")?;
+    umount2(".", MntFlags::MNT_DETACH)?;
+    chdir("/")?;
     Ok(())
 }
 

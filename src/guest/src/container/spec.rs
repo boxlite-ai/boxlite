@@ -77,8 +77,6 @@ pub struct UserMount {
 /// against the guest VM's own `/dev` and validated on the way in.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Device {
-    #[serde(default)]
-    pub require_kvm: bool,
     pub path: PathBuf,
     pub block: bool,
     pub major: u64,
@@ -90,33 +88,10 @@ pub(super) struct Device {
 pub struct ContainerDevices(pub(super) Vec<Device>);
 
 impl ContainerDevices {
-    pub fn for_init(
-        mut devices: Vec<ProtoContainerDevice>,
-        require_kvm: bool,
-        mounts: &[boxlite_shared::BindMount],
-    ) -> BoxliteResult<Self> {
-        if !require_kvm {
-            return Self::from_proto(devices);
-        }
-        const KVM: &str = "/dev/kvm";
-        if devices.len() != 1
-            || devices[0].source != KVM
-            || devices[0].destination != KVM
-            || mounts
-                .iter()
-                .any(|mount| Path::new(KVM).starts_with(&mount.destination))
-        {
-            return Err(BoxliteError::Unsupported(
-                "nested virtualization requires an unobstructed /dev/kvm mapping".into(),
-            ));
-        }
-        resolve_device(devices.remove(0), true).map(|device| Self(vec![device]))
-    }
-
     pub fn from_proto(devices: Vec<ProtoContainerDevice>) -> BoxliteResult<Self> {
         devices
             .into_iter()
-            .map(|device| resolve_device(device, false))
+            .map(resolve_device)
             .collect::<BoxliteResult<Vec<_>>>()
             .map(Self)
     }
@@ -128,35 +103,7 @@ impl ContainerDevices {
 
 /// Read a guest device node's type and numbers, and describe it as the OCI
 /// device the container should get.
-fn probe_kvm(path: &Path) -> std::io::Result<std::fs::Metadata> {
-    use nix::libc;
-    use std::os::{
-        fd::{AsRawFd, FromRawFd, OwnedFd},
-        unix::fs::OpenOptionsExt,
-    };
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path)?;
-    let metadata = file.metadata()?;
-    // SAFETY: KVM_GET_API_VERSION and KVM_CREATE_VM take scalar arguments.
-    if !metadata.file_type().is_char_device()
-        || unsafe { libc::ioctl(file.as_raw_fd(), 0xae00, 0) } != 12
-    {
-        return Err(std::io::Error::other("expected KVM API 12"));
-    }
-    // SAFETY: zero selects the default machine type.
-    let vm = unsafe { libc::ioctl(file.as_raw_fd(), 0xae01, 0) };
-    if vm < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: KVM_CREATE_VM returned a fresh descriptor owned by this probe.
-    drop(unsafe { OwnedFd::from_raw_fd(vm) });
-    Ok(metadata)
-}
-
-fn resolve_device(device: ProtoContainerDevice, require_kvm: bool) -> BoxliteResult<Device> {
+fn resolve_device(device: ProtoContainerDevice) -> BoxliteResult<Device> {
     // Both ends are confined: the source names a node this guest already
     // publishes under /dev, and the destination names where the workload sees
     // it. Confining only one end would let a caller read a device node from
@@ -172,12 +119,8 @@ fn resolve_device(device: ProtoContainerDevice, require_kvm: bool) -> BoxliteRes
         }
     }
 
-    let metadata = if require_kvm {
-        probe_kvm(&source)
-    } else {
-        std::fs::symlink_metadata(&source)
-    }
-    .map_err(|error| unsupported_device(&source, format!("is unavailable: {error}")))?;
+    let metadata = std::fs::symlink_metadata(&source)
+        .map_err(|error| unsupported_device(&source, format!("is unavailable: {error}")))?;
     let block = metadata.file_type().is_block_device();
     if !block && !metadata.file_type().is_char_device() {
         return Err(unsupported_device(
@@ -186,7 +129,6 @@ fn resolve_device(device: ProtoContainerDevice, require_kvm: bool) -> BoxliteRes
         ));
     }
     Ok(Device {
-        require_kvm,
         path: destination,
         block,
         major: nix::sys::stat::major(metadata.rdev()),
@@ -1106,7 +1048,3 @@ mod tests {
         }
     }
 }
-
-#[cfg(test)]
-#[path = "tests/nested_devices.rs"]
-mod nested_devices;

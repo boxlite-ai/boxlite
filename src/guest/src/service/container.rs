@@ -510,11 +510,7 @@ impl ContainerService for GuestServer {
 
         // Resolve device nodes now: this reads the guest's own /dev, and must
         // fail before rootfs or bundle setup performs side effects.
-        let devices = match ContainerDevices::for_init(
-            init_req.devices,
-            init_req.require_kvm,
-            &init_req.mounts,
-        ) {
+        let devices = match ContainerDevices::from_proto(init_req.devices) {
             Ok(devices) => devices,
             Err(error) => {
                 error!("Invalid container device mapping: {error}");
@@ -1574,7 +1570,6 @@ mod tests {
         strategy: Option<rootfs_init::Strategy>,
     ) -> ContainerInitRequest {
         ContainerInitRequest {
-            require_kvm: false,
             container_id: container_id.to_string(),
             execution_id: container_id.to_string(),
             container_config: Some(boxlite_shared::ContainerConfig {

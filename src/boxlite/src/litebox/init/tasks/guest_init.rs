@@ -59,7 +59,6 @@ pub struct GuestInitTask {
 }
 
 struct GuestBootstrapConfig {
-    require_kvm: bool,
     guest: GuestInitConfig,
     container: ContainerInitConfig,
 }
@@ -153,8 +152,6 @@ async fn prepare_bootstrap(ctx: &InitCtx) -> BoxliteResult<GuestBootstrapConfig>
     };
     let advanced = ctx.config.options.advanced.resolve_container_security()?;
     Ok(GuestBootstrapConfig {
-        require_kvm: ctx.config.engine_kind == crate::vmm::VmmKind::Native
-            && ctx.config.options.advanced.nested_virtualization,
         guest: GuestInitConfig {
             volumes: if ctx.config.engine_kind == crate::vmm::VmmKind::Native {
                 volume_mgr
@@ -278,12 +275,7 @@ async fn run_guest_init_rpc(
     .into_iter()
     .flatten()
     .max();
-    if bootstrap.require_kvm {
-        guest_interface
-            .require_kvm_probe(minimum.unwrap_or_default().max(MIN_DEVICE_GUEST_VERSION))
-            .await?;
-    } else if let Some(minimum) = minimum.filter(|&version| version > FIRST_BOOTSTRAP_GUEST_VERSION)
-    {
+    if let Some(minimum) = minimum.filter(|&version| version > FIRST_BOOTSTRAP_GUEST_VERSION) {
         guest_interface.require_min_version(minimum).await?;
     }
     let needs_safe_subpaths = requires_safe_volume_sub_path(&bootstrap.container.mounts);
@@ -319,8 +311,7 @@ async fn run_guest_init_rpc(
     };
 
     let guest_init = GuestInitRequest::from(bootstrap.guest);
-    let mut container_init = ContainerInitRequest::from(bootstrap.container);
-    container_init.require_kvm = bootstrap.require_kvm;
+    let container_init = ContainerInitRequest::from(bootstrap.container);
     let container_id = container_init.container_id.clone();
     let bootstrap_req = GuestBootstrapRequest {
         guest_init: Some(guest_init.clone()),
@@ -470,7 +461,6 @@ mod tests {
 
     #[derive(Clone)]
     pub(super) struct VersionedGuest {
-        pub(super) supports_kvm_probe: bool,
         pub(super) version: &'static str,
         pub(super) safe_managed_volume_sub_path: bool,
         pub(super) records_boot_mounts: bool,
@@ -504,7 +494,6 @@ mod tests {
             let request = request.into_inner();
             assert!(request.guest_init.is_some());
             let container_init = request.container_init.unwrap();
-            assert_eq!(container_init.require_kvm, self.supports_kvm_probe);
             *self.container_mounts.lock().unwrap() = container_init.mounts;
             let container_id = container_init.container_id;
             Ok(tonic::Response::new(
@@ -541,7 +530,6 @@ mod tests {
             self.ping_calls
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(tonic::Response::new(boxlite_shared::PingResponse {
-                supports_kvm_probe: self.supports_kvm_probe,
                 version: self.version.to_string(),
                 safe_managed_volume_sub_path: self.safe_managed_volume_sub_path,
                 records_boot_mounts: self.records_boot_mounts,
@@ -597,7 +585,6 @@ mod tests {
         ) -> Result<tonic::Response<boxlite_shared::ContainerInitResponse>, tonic::Status> {
             *self.container_init_calls.lock().unwrap() += 1;
             let request = request.into_inner();
-            assert_eq!(request.require_kvm, self.supports_kvm_probe);
             *self.container_mounts.lock().unwrap() = request.mounts;
             let container_id = request.container_id;
             Ok(tonic::Response::new(
@@ -643,7 +630,6 @@ mod tests {
 
     pub(super) fn bootstrap_for_version_gate() -> GuestBootstrapConfig {
         GuestBootstrapConfig {
-            require_kvm: false,
             guest: GuestInitConfig {
                 volumes: vec![],
                 network: None,
@@ -683,7 +669,6 @@ mod tests {
         bootstrap_status: tonic::Code,
     ) -> VersionedGuest {
         VersionedGuest {
-            supports_kvm_probe: false,
             version,
             safe_managed_volume_sub_path,
             records_boot_mounts: true,
@@ -697,7 +682,7 @@ mod tests {
         }
     }
 
-    pub(super) async fn run_with_served_guest(
+    async fn run_with_served_guest(
         guest: VersionedGuest,
         bootstrap: GuestBootstrapConfig,
         auto_start: bool,
@@ -981,7 +966,3 @@ mod bootstrap_tests;
 #[cfg(test)]
 #[path = "tests/guest_init_concurrent.rs"]
 mod concurrent_tests;
-
-#[cfg(test)]
-#[path = "tests/guest_init_nested.rs"]
-mod nested_tests;

@@ -12,10 +12,8 @@ starting without the feature.
 
 For the [Native engine](native-vmm.md#nested-kvm), enable the Native and
 custom kernel features as well. Use a Linux x86_64 host, a disk root and an ELF
-kernel with the matching KVM driver built in. The guest must verify KVM before
-starting the workload.
-
-Nested VMs cannot export memory snapshots.
+kernel with the matching KVM driver built in. Native boxes with nesting enabled
+cannot export memory snapshots.
 
 Enable only this capability for every process that creates, starts, or restarts
 the box:

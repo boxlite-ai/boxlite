@@ -172,7 +172,6 @@ impl boxlite_shared::Guest for BootstrapRegressionGuest {
         _: Request<boxlite_shared::PingRequest>,
     ) -> Result<Response<boxlite_shared::PingResponse>, Status> {
         Ok(Response::new(boxlite_shared::PingResponse {
-            supports_kvm_probe: false,
             version: "0.14.0".to_string(),
             safe_managed_volume_sub_path: true,
             records_boot_mounts: true,

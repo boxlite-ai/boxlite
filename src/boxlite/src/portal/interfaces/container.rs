@@ -217,7 +217,6 @@ impl From<ContainerInitConfig> for ContainerInitRequest {
             // `LiteBox::attach()` can address the main command with the same id
             // it sent, instead of both sides separately hard-coding it.
             execution_id: container_id,
-            require_kvm: false,
             devices,
             resources: Some(resources),
         }

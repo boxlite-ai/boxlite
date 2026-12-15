@@ -41,27 +41,6 @@ async fn nested_virtualization_runs_a_child_vcpu() {
         native_vmm::configure(&mut options);
         if mode == "on" {
             nested_virtualization::configure(&mut options);
-            let source = tempfile::tempdir().unwrap();
-            for (path, expected) in [
-                ("/dev", "unobstructed"),
-                ("/dev/kvm", "unobstructed"),
-                ("/device-alias", "cannot verify workload /dev/kvm"),
-            ] {
-                let mut obstructed = options.clone();
-                obstructed
-                    .volumes
-                    .push(boxlite::runtime::options::VolumeSpec::bind_mount(
-                        source.path().to_str().unwrap(),
-                        path,
-                    ));
-                let rejected = runtime.create(obstructed, None).await.unwrap();
-                let error = rejected.start().await.unwrap_err();
-                assert!(
-                    matches!(&error, boxlite::BoxliteError::Unsupported(message) if message.contains(expected)),
-                    "{path}: {error:?}"
-                );
-                runtime.remove(rejected.id().as_str(), true).await.unwrap();
-            }
         }
         let bx = runtime.create(options, None).await.unwrap();
         let log = home

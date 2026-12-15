@@ -17,7 +17,6 @@ use tracing::{debug, error, info, warn};
 
 fn guest_info() -> PingResponse {
     PingResponse {
-        supports_kvm_probe: true,
         version: env!("CARGO_PKG_VERSION").to_string(),
         safe_managed_volume_sub_path: true,
         records_boot_mounts: crate::storage::attach::identifies_namespaces(),

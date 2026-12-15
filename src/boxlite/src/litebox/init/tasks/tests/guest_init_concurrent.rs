@@ -31,7 +31,6 @@ fn test_init_ctx(home: &std::path::Path) -> InitCtx {
 
 async fn spawn_versioned_guest() -> (u16, VersionedGuest, tokio::task::JoinHandle<()>) {
     let guest = VersionedGuest {
-        supports_kvm_probe: false,
         version: "0.15.0",
         safe_managed_volume_sub_path: true,
         records_boot_mounts: true,

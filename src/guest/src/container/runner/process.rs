@@ -154,9 +154,6 @@ fn parse_report(bytes: &[u8], stage: &str) -> Result<(), RunError> {
                 Ok(super::super::zygote::BuildResult::Rejected { message, exit_code }) => {
                     Err(RunError::Rejected(CommandRejection { message, exit_code }))
                 }
-                Ok(super::super::zygote::BuildResult::Unsupported { error }) => {
-                    Err(RunError::Unsupported(error))
-                }
                 Ok(super::super::zygote::BuildResult::Failed { error }) => {
                     Err(RunError::Failed(error))
                 }

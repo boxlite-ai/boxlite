@@ -110,30 +110,6 @@ impl GuestInterface {
         Ok(())
     }
 
-    pub(crate) async fn require_kvm_probe(&mut self, minimum: GuestVersion) -> BoxliteResult<()> {
-        let response = match self.client.ping(PingRequest {}).await {
-            Ok(reply) => reply.into_inner(),
-            Err(status) if status.code() == tonic::Code::Unimplemented => {
-                return Err(BoxliteError::Unsupported(
-                    "guest cannot negotiate KVM support".into(),
-                ));
-            }
-            Err(status) => return Err(status.into()),
-        };
-        ensure_guest_version(&response.version, minimum)?;
-        if !response.supports_kvm_probe {
-            return Err(BoxliteError::Unsupported(
-                "guest cannot verify KVM before workload startup".into(),
-            ));
-        }
-        self.bootstrap_info = Some(BootstrapInfo {
-            version: response.version,
-            safe_managed_volume_sub_path: response.safe_managed_volume_sub_path,
-            records_boot_mounts: Some(response.records_boot_mounts),
-        });
-        Ok(())
-    }
-
     async fn bootstrap_info(&mut self) -> BoxliteResult<&BootstrapInfo> {
         if self.bootstrap_info.is_none() {
             let response = self.client.ping(PingRequest {}).await?.into_inner();

@@ -71,7 +71,6 @@ pub(super) struct Spawned {
 }
 
 pub(super) enum RunError {
-    Unsupported(String),
     Failed(String),
     Rejected(CommandRejection),
 }
@@ -85,7 +84,6 @@ impl From<io::Error> for RunError {
 impl From<RunError> for BuildResult {
     fn from(error: RunError) -> Self {
         match error {
-            RunError::Unsupported(error) => Self::Unsupported { error },
             RunError::Failed(error) => Self::Failed { error },
             RunError::Rejected(CommandRejection { message, exit_code }) => {
                 Self::Rejected { message, exit_code }

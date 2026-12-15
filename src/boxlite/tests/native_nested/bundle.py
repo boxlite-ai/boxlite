@@ -22,11 +22,6 @@ def blob(kind, value):
 
 layer = io.BytesIO()
 with tarfile.open(fileobj=layer, mode="w") as archive:
-    # A mount at this alias reaches /dev only when the guest resolves it.
-    alias = tarfile.TarInfo("device-alias")
-    alias.type = tarfile.SYMTYPE
-    alias.linkname = "/dev"
-    archive.addfile(alias)
     archive.add(probe, arcname="probe")
     archive.add(child, arcname="child")
     archive.add(kernel, arcname="vmlinux")
