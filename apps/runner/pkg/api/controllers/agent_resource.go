@@ -9,6 +9,7 @@ import (
 	"runtime"
 
 	boxlite "github.com/boxlite-ai/boxlite/sdks/go"
+	managed "github.com/boxlite-ai/runner/pkg/boxlite"
 	"github.com/gin-gonic/gin"
 )
 
@@ -42,6 +43,12 @@ func (sdk agentResourceSDK) register(group *gin.RouterGroup, lookup agentBoxLook
 		defer runtime.KeepAlive(box)
 		options := boxlite.AgentCreateOptionsWithPresence{
 			Cwd: request.Cwd, Config: request.Config, IdempotencyKey: control.IdempotencyKey,
+		}
+		if request.Agent == "codex" {
+			if err := managed.PrepareCodex(ctx, box); err != nil {
+				writeAgentError(c, err)
+				return
+			}
 		}
 		agent, err := box.Agents().CreateWithPresence(ctx, request.Agent, options)
 		if err != nil {
