@@ -397,8 +397,8 @@ export class CheckpointJobReceiver {
     return merged
       .sort(
         (a, b) =>
-          (a.completedAt?.getTime() ?? Number.NEGATIVE_INFINITY) -
-          (b.completedAt?.getTime() ?? Number.NEGATIVE_INFINITY),
+          (a.completedAt?.getTime() ?? Number.POSITIVE_INFINITY) -
+          (b.completedAt?.getTime() ?? Number.POSITIVE_INFINITY),
       )
       .slice(0, limit)
   }

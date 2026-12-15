@@ -186,7 +186,7 @@ describe('CheckpointJobReceiver box snapshot invalidation', () => {
   })
 })
 
-function terminalJob(id: string, completedAt: string): Job {
+function terminalJob(id: string, completedAt: string | null): Job {
   const job = new Job({
     type: JobType.EXPORT_CHECKPOINT,
     runnerId: 'runner-1',
@@ -195,7 +195,7 @@ function terminalJob(id: string, completedAt: string): Job {
     status: JobStatus.COMPLETED,
   })
   job.id = id
-  job.completedAt = new Date(completedAt)
+  job.completedAt = completedAt === null ? null : new Date(completedAt)
   return job
 }
 
@@ -204,7 +204,8 @@ describe('CheckpointJobReceiver reconcile sweep', () => {
     const oldest = terminalJob('job-old', '2026-12-14T00:00:00Z')
     const middle = terminalJob('job-mid', '2026-12-14T01:00:00Z')
     const newest = terminalJob('job-new', '2026-12-14T02:00:00Z')
-    const { service, builders } = makeHarness([[oldest, newest], [middle]])
+    const undated = terminalJob('job-undated', null)
+    const { service, builders } = makeHarness([[oldest, newest, undated], [middle]])
 
     const replay = jest.spyOn(service as any, 'handleJobCompletion').mockResolvedValue(undefined)
     await service.reconcile()
@@ -219,8 +220,8 @@ describe('CheckpointJobReceiver reconcile sweep', () => {
     expect(builders[1].where).toHaveBeenCalledWith('operation.state = :useState', { useState: 'pending' })
     expect(builders[1].limit).toHaveBeenCalledWith(100)
     expect(builders[0].orderBy).toHaveBeenCalledWith('job.completedAt', 'ASC')
-    // The merged replay keeps the completedAt ASC contract of the old query.
-    expect(replay.mock.calls.map(([job]) => (job as Job).id)).toEqual(['job-old', 'job-mid', 'job-new'])
+    // Match PostgreSQL's completedAt ASC NULLS LAST across both arms.
+    expect(replay.mock.calls.map(([job]) => (job as Job).id)).toEqual(['job-old', 'job-mid', 'job-new', 'job-undated'])
   })
 
   it('dedupes a job that both arms return and caps the replay at the batch size', async () => {
