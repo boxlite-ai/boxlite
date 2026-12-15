@@ -61,9 +61,10 @@ type Client struct {
 	// the readiness probe reads a host binary (mountpoint) a dev machine may
 	// not have. nil means the real exec runs — every production path lands
 	// there because NewClient sets neither.
-	testMountRunner func(*exec.Cmd) error
-	testProbeRunner func(context.Context, string) (bool, error)
-	testAgentRoot   string // Local fixtures use the current UID instead of the host's root-owned releases.
+	testMountRunner  func(*exec.Cmd) error
+	testProbeRunner  func(context.Context, string) (bool, error)
+	testAgentRoot    string // Local fixtures use the current UID instead of the host's root-owned releases.
+	testRemoveNewBox func(context.Context, string) error
 	// writeRecordSeam replaces the box volume mount record write when set —
 	// the same posture as testMountRunner replacing the mount exec: a test uses
 	// it to fail one specific record write without touching the filesystem.
@@ -683,6 +684,7 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 		return "", "", err
 	}
 	var bx *boxlite.Box
+	var created bool
 	if boxDto.RequireExisting || id != boxDto.Id {
 		bx, err = c.runtime.Get(ctx, id)
 	}
@@ -709,12 +711,15 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 		}
 		ctx, getOrCreateSpan := otel.Tracer("runner").Start(ctx, "box.get_or_create")
 		getOrCreateSpan.SetAttributes(attribute.String("box_id", boxDto.Id))
-		var created bool
 		bx, created, err = c.runtime.GetOrCreate(ctx, boxDto.Image, opts...)
 		if err == nil && created && mounts.codex != "" {
 			if recordErr := recordCodexMount(mounts.root, bx.ID(), mounts.codex); recordErr != nil {
 				err = fmt.Errorf("record Codex bind: %w", recordErr)
-				removeErr := c.runtime.ForceRemove(ctx, bx.ID())
+				remove := c.runtime.ForceRemove
+				if c.testRemoveNewBox != nil {
+					remove = c.testRemoveNewBox
+				}
+				removeErr := remove(ctx, bx.ID())
 				bx.Close()
 				if removeErr != nil && !boxlite.IsNotFound(removeErr) {
 					// The native Box may still reference these volumes.
@@ -736,6 +741,13 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 			c.rollbackVolumeMountRecord(ctx, boxDto.Id, boxDto.Volumes, priorVolumeRecord)
 		}
 		return "", "", fmt.Errorf("failed to create box: %w", err)
+	}
+
+	// Failed rollback can leave a configured Box behind. Neither lookup path
+	// may start it or infer a trusted bind from the current host release.
+	if !created && mounts.codex != "" && !hasCodexReceipt(mounts.root, mounts.owner, bx.ID()) {
+		bx.Close()
+		return "", "", codexUnavailable()
 	}
 
 	c.mu.Lock()

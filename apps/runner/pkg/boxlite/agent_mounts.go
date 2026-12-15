@@ -11,6 +11,7 @@ import (
 
 type agentMounts struct {
 	root     string
+	owner    uint32
 	openCode sdk.BoxOption
 	codex    string
 }
@@ -28,5 +29,5 @@ func (c *Client) planAgentMounts(volumes []dto.VolumeDTO) (agentMounts, error) {
 	if err != nil {
 		return agentMounts{}, err
 	}
-	return agentMounts{root: root, openCode: openCode, codex: codex}, nil
+	return agentMounts{root: root, owner: owner, openCode: openCode, codex: codex}, nil
 }

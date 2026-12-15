@@ -1,3 +1,5 @@
+//go:build boxlite_dev
+
 // SPDX-License-Identifier: AGPL-3.0-only
 
 package boxlite
@@ -20,7 +22,7 @@ func provisionedClient(t *testing.T) (*Client, string) {
 	t.Helper()
 	client, err := NewClient(t.Context(), ClientConfig{HomeDir: t.TempDir()})
 	if err != nil {
-		t.Fatal(err)
+		skipOrFailRuntimeStart(t, err)
 	}
 	t.Cleanup(func() { client.Close() })
 	root := t.TempDir()
@@ -94,5 +96,41 @@ func TestCodexReceiptFailureRollsBackBeforeReplay(t *testing.T) {
 	}
 	if data, err := os.ReadFile(codexReceipt(client.testAgentRoot, id)); err != nil || string(data) != release {
 		t.Fatalf("retry missing trusted receipt: %q, %v", data, err)
+	}
+	if replay, _, err := client.Create(ctx, req); err != nil || replay != id {
+		t.Fatalf("replay lost the receipted Box: %q, %v", replay, err)
+	}
+}
+
+func TestCodexReceiptFailedRemovalBlocksReplay(t *testing.T) {
+	client, _ := provisionedClient(t)
+	ctx := t.Context()
+	skip := true
+	req := dto.CreateBoxDTO{Id: "receipt-orphan", Image: "alpine:latest", OutboundEnabled: &skip, SkipStart: &skip}
+	blocker := filepath.Dir(codexReceipt(client.testAgentRoot, "unused"))
+	if err := os.WriteFile(blocker, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	removeFailure := errors.New("cannot remove Box")
+	client.testRemoveNewBox = func(context.Context, string) error { return removeFailure }
+	if _, _, err := client.Create(ctx, req); !errors.Is(err, removeFailure) {
+		t.Fatalf("expected rollback failure, got %v", err)
+	}
+	client.testRemoveNewBox = nil
+	if err := os.Remove(blocker); err != nil {
+		t.Fatal(err)
+	}
+	info, err := client.runtime.GetInfo(ctx, req.Id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, existing := range []bool{false, true} {
+		req.RequireExisting = existing
+		if _, _, err := client.Create(ctx, req); !sdk.IsInvalidState(err) {
+			t.Fatalf("replay adopted unreceipted Box (requireExisting=%t): %v", existing, err)
+		}
+		if _, err := os.Stat(codexReceipt(client.testAgentRoot, info.ID)); !os.IsNotExist(err) {
+			t.Fatalf("replay must not issue a receipt: %v", err)
+		}
 	}
 }

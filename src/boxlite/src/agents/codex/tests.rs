@@ -1,3 +1,4 @@
+mod connection;
 use super::*;
 use futures::{SinkExt, StreamExt};
 use tokio::io::DuplexStream;
@@ -119,7 +120,10 @@ fn capture_params(method: &str, params: &Value) {
     std::fs::write(path, serde_json::to_vec(params).unwrap()).unwrap();
 }
 
-async fn receive(socket: &mut Socket, method: &str) -> Value {
+async fn receive<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    socket: &mut WebSocketStream<S>,
+    method: &str,
+) -> Value {
     let msg = socket.next().await.unwrap().unwrap();
     let request: Value = serde_json::from_slice(&msg.into_data()).unwrap();
     assert_eq!(request["method"], method);
@@ -127,7 +131,10 @@ async fn receive(socket: &mut Socket, method: &str) -> Value {
     request
 }
 
-async fn write(socket: &mut Socket, msg: Value) {
+async fn write<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    socket: &mut WebSocketStream<S>,
+    msg: Value,
+) {
     socket.send(Message::Text(msg.to_string())).await.unwrap();
 }
 
@@ -374,4 +381,98 @@ async fn out_of_order_replies_and_provider_errors_are_isolated() {
     let message = send.unwrap_err().to_string();
     assert!(message.contains("authentication"));
     assert!(!message.contains("secret"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_session_is_retained_until_the_last_subscriber_leaves() {
+    let (client, _socket) = pair().await;
+    let receiver = client.subscribe().unwrap();
+    let session = Session::new(
+        client,
+        json!({"thread":{"id":THREAD}}),
+        None,
+        Default::default(),
+        permit().unwrap(),
+    )
+    .unwrap();
+    *session.last_access.lock() = Instant::now() - RETENTION;
+    let key = Key {
+        box_id: crate::BoxIDMint::mint(),
+        started: None,
+        agent: AGENT.into(),
+    };
+    let slot = Slot::default();
+    slot.set(Arc::new(session)).unwrap();
+    SESSIONS.lock().insert(key.clone(), slot.clone());
+    retain_until_idle(key.clone(), slot);
+    tokio::task::yield_now().await;
+    tokio::time::advance(RETENTION + Duration::from_secs(1)).await;
+    tokio::task::yield_now().await;
+    assert!(SESSIONS.lock().contains_key(&key));
+    drop(receiver);
+    tokio::time::advance(RETENTION + Duration::from_secs(1)).await;
+    tokio::task::yield_now().await;
+    assert!(!SESSIONS.lock().contains_key(&key));
+}
+
+#[tokio::test]
+async fn slow_subscriber_gets_an_error_and_interactive_requests_are_denied() {
+    let (client, mut socket) = pair().await;
+    let agent = session(client);
+    let mut events = agent.events(Default::default()).await.unwrap();
+    for thread in ["01950123-4567-7890-aaaa-0123456789ac", THREAD] {
+        write(&mut socket, json!({"method":"turn/started","params":{"threadId":thread,"turn":{"id":"u","status":"inProgress"}}})).await;
+    }
+    assert_eq!(events.next().await.unwrap().unwrap().agent_id, AGENT);
+    let delta = json!({"method":"item/agentMessage/delta","params":{"threadId":THREAD,"turnId":"u","itemId":"i","delta":"x"}});
+    for _ in 0..257 {
+        write(&mut socket, delta.clone()).await;
+    }
+    // The reply also confirms the driver processed all preceding frames.
+    write(
+        &mut socket,
+        json!({"id":42,"method":"item/commandExecution/requestApproval","params":{}}),
+    )
+    .await;
+    let frame = socket.next().await.unwrap().unwrap();
+    let reply: Value = serde_json::from_slice(&frame.into_data()).unwrap();
+    assert_eq!(reply["id"], 42);
+    assert_eq!(reply["error"]["code"], -32601);
+    assert!(matches!(
+        events.next().await,
+        Some(Err(BoxliteError::ResourceExhausted(_)))
+    ));
+}
+
+#[tokio::test]
+async fn unsupported_retry_and_replay_options_do_not_reach_codex() {
+    let (client, mut socket) = pair().await;
+    let agent = session(client);
+    let control = AgentControlOptions {
+        idempotency_key: Some("key".into()),
+    };
+    assert!(agent.backend.interrupt("u", &control).await.is_err());
+    assert!(agent.backend.steer("u", "next", &control).await.is_err());
+    assert!(
+        agent
+            .events(AgentEventsOptions {
+                after: Some("cursor".into())
+            })
+            .await
+            .is_err()
+    );
+    assert!(
+        agent
+            .send(
+                "test",
+                AgentSendOptions {
+                    idempotency_key: Some("key".into()),
+                    ..Default::default()
+                }
+            )
+            .await
+            .is_err()
+    );
+    drop(agent);
+    assert!(!matches!(socket.next().await, Some(Ok(Message::Text(_)))));
 }

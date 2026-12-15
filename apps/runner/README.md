@@ -123,7 +123,10 @@ The Runner binds the versioned directory at `/opt/boxlite/agents/codex`
 read-only for ordinary and privileged Boxes. It records the native Box ID
 outside the bind only on fresh creation. Adopting an existing Box cannot
 add this receipt. If the Runner cannot save a required receipt, it fails
-creation and rolls back the new Box before starting it. Missing provisioning
+creation and attempts to remove the new Box before starting it. On a
+provisioned Runner, a creation retry can reuse a Box only if its native ID
+has a valid receipt. This prevents a failed cleanup from leaving a Box
+that a retry could start without a verified bind. Missing provisioning
 permits ordinary Box creation but fails Codex requests before any guest
 script runs.
 

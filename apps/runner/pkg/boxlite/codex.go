@@ -92,15 +92,20 @@ func PrepareCodex(ctx context.Context, box *boxlite.Box) error {
 }
 
 func prepareCodex(ctx context.Context, box serviceGuest, root string, owner uint32) error {
-	receipt := codexReceipt(root, box.ID())
-	if checkAgentPath(filepath.Dir(receipt), owner, os.ModeDir) != nil ||
-		checkAgentPath(receipt, owner, 0) != nil {
-		return codexUnavailable()
-	}
-	if data, err := os.ReadFile(receipt); err != nil || !codexReady(root, owner, string(data)) {
+	if !hasCodexReceipt(root, owner, box.ID()) {
 		return codexUnavailable()
 	}
 	return prepareService(ctx, box, "codex", ensureCodexService)
+}
+
+func hasCodexReceipt(root string, owner uint32, id string) bool {
+	receipt := codexReceipt(root, id)
+	if checkAgentPath(filepath.Dir(receipt), owner, os.ModeDir) != nil ||
+		checkAgentPath(receipt, owner, 0) != nil {
+		return false
+	}
+	data, err := os.ReadFile(receipt)
+	return err == nil && codexReady(root, owner, string(data))
 }
 
 func codexUnavailable() error {
