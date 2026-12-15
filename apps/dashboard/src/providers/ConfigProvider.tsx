@@ -37,8 +37,8 @@ type Props = {
 export function ConfigProvider(props: Props) {
   const { data: config } = useSuspenseQuery({
     queryKey: queryKeys.config.all,
-    queryFn: async () => {
-      const res = await fetch(`${apiUrl}/config`)
+    queryFn: async ({ signal }) => {
+      const res = await fetch(`${apiUrl}/config`, { signal })
       if (!res.ok) {
         throw res
       }

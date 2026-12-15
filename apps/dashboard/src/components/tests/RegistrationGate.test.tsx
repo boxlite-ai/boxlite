@@ -83,8 +83,8 @@ function CachedConfig({ fetchConfig }: { fetchConfig: () => Promise<unknown> }) 
   return null
 }
 
-async function render(input?: string | (() => Promise<unknown>)) {
-  const fetchConfig = typeof input === 'function' ? input : undefined
+async function render(input?: string | (() => Promise<unknown>), configLoader?: () => Promise<unknown>) {
+  const fetchConfig = typeof input === 'function' ? input : configLoader
   await act(async () => {
     root.render(
       <QueryClientProvider client={client}>
@@ -186,8 +186,10 @@ describe('RegistrationGate', () => {
     'waits for an explicit decision when a referral is rejected (%s)',
     async (code) => {
       config.turnstileEnabled = false
-      api.userApi.getAuthenticatedUser.mockRejectedValue(
-        new RegistrationError('Code not found', 'invalid_referral_code'),
+      api.userApi.getAuthenticatedUser.mockImplementation(({ headers }) =>
+        headers
+          ? Promise.reject(new RegistrationError('Code not found', 'invalid_referral_code'))
+          : Promise.resolve(userResponse),
       )
       await render(`/dashboard?referral-code=${code}`)
 
@@ -199,6 +201,72 @@ describe('RegistrationGate', () => {
       expect(document.body.textContent).not.toContain('referral-code')
     },
   )
+
+  it('loads Turnstile after a consent-only submission and submits the challenge token', async () => {
+    const fetchConfig = vi
+      .fn()
+      .mockResolvedValueOnce({ legal })
+      .mockResolvedValue({ legal, ...widgetConfig })
+    api.register.mockRejectedValueOnce(new RegistrationError('Complete verification', 'turnstile_token_required'))
+    await render(fetchConfig)
+    await act(async () => consentCheckbox().click())
+    await click('Continue')
+    await flush()
+    expect(widgetMount).toHaveBeenCalledTimes(1)
+    expect(button('Continue').disabled).toBe(true)
+    await click('Complete challenge')
+    expect(consentCheckbox().getAttribute('aria-checked')).toBe('false')
+    await act(async () => consentCheckbox().click())
+    api.userApi.getAuthenticatedUser.mockResolvedValue(userResponse)
+    await click('Continue')
+    expect(api.register).toHaveBeenLastCalledWith('token-1', undefined, {
+      accepted: true,
+      tosVersion: legal.tosVersion,
+      privacyVersion: legal.privacyVersion,
+    })
+    expect(businessMount).toHaveBeenCalledTimes(1)
+  })
+
+  it('admits an existing account without a second config request when both checks are off', async () => {
+    const fetchConfig = vi.fn().mockRejectedValue(new Error('Config unavailable'))
+    api.userApi.getAuthenticatedUser.mockResolvedValue(userResponse)
+    await render(fetchConfig)
+    expect(fetchConfig).not.toHaveBeenCalled()
+    expect(businessMount).toHaveBeenCalledTimes(1)
+  })
+
+  it('offers retry when the required config refresh stalls for ten seconds', async () => {
+    vi.useFakeTimers()
+    client.setQueryData(queryKeys.config.all, widgetConfig)
+    const fetchConfig = vi
+      .fn()
+      .mockImplementationOnce(() => new Promise(() => {}))
+      .mockResolvedValue({ legal })
+    await render(fetchConfig)
+    expect(fetchConfig).toHaveBeenCalledTimes(1)
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_001)
+    })
+    await flush()
+    expect(button('Try again').disabled).toBe(false)
+    expect(businessMount).not.toHaveBeenCalled()
+    await click('Try again')
+    await flush()
+    expect(consentCheckbox().getAttribute('aria-checked')).toBe('false')
+    expect(fetchConfig).toHaveBeenCalledTimes(2)
+  })
+
+  it('rechecks registration after removing a malformed referral when legal was enabled meanwhile', async () => {
+    const fetchConfig = vi.fn().mockResolvedValue({ legal })
+    await render('/dashboard?referral-code=bad-code', fetchConfig)
+    expect(api.userApi.getAuthenticatedUser).not.toHaveBeenCalled()
+    await click('Continue without referral')
+    await flush()
+    await flush()
+    expect(businessMount).not.toHaveBeenCalled()
+    expect(consentCheckbox().getAttribute('aria-checked')).toBe('false')
+    expect(api.userApi.getAuthenticatedUser.mock.calls[0][0]).not.toHaveProperty('headers')
+  })
 
   it('refreshes config from a tab that cached neither flag, and sends the accepted versions without a challenge', async () => {
     const fetchConfig = vi.fn().mockResolvedValue({ legal })

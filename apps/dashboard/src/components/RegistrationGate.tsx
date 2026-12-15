@@ -49,12 +49,23 @@ export function RegistrationGate({ children }: { children: ReactNode }) {
     : null
   const accepted = legalKey !== null && acceptedLegal === legalKey
   const confirmedReferral = useRef<string | undefined>(undefined)
-  const [enteredWithReferral] = useState(hasReferral)
-  const requiresAccountCheck = Boolean(legal || turnstile?.sitekey || hasReferral)
-  // A tab opened before enforcement may still have neither setting.
+  // A cached config can predate enforcement. Check the account before trusting it.
+  const requiresAccountCheck = Boolean(legal || turnstile?.sitekey || hasReferral || (identity && !admitted))
   const refreshConfig = async () => {
-    await queryClient.refetchQueries({ queryKey: queryKeys.config.all, exact: true }, { throwOnError: true })
-    return true
+    const filter = { queryKey: queryKeys.config.all, exact: true }
+    let timedOut = false
+    const timeout = setTimeout(() => {
+      timedOut = true
+      void queryClient.cancelQueries(filter)
+    }, 10_000)
+    try {
+      await queryClient.refetchQueries(filter, { throwOnError: true })
+      // Cancellation restores the previous cache value, which cannot authorize this form.
+      if (timedOut) throw new Error('Registration settings timed out')
+      return true
+    } finally {
+      clearTimeout(timeout)
+    }
   }
   const account = useQuery({
     queryKey: ['users', 'registration', user?.profile.sub, ...(referralCode ? [referralCode] : [])],
@@ -81,10 +92,9 @@ export function RegistrationGate({ children }: { children: ReactNode }) {
     malformedReferral ||
     (hasReferral &&
       (accountError?.code === 'invalid_referral_code' || registrationFailure?.code === 'invalid_referral_code'))
-  // An already-open tab can still hold config from before registration was enabled.
   const registrationConfig = useQuery({
     queryKey: ['users', 'registration', identity, 'config'],
-    enabled: needsRegistration || (Boolean(identity) && !enteredWithReferral && !requiresAccountCheck),
+    enabled: needsRegistration,
     staleTime: Infinity,
     refetchOnMount: 'always',
     queryFn: refreshConfig,
@@ -121,7 +131,11 @@ export function RegistrationGate({ children }: { children: ReactNode }) {
         setEmailError(error)
       } else if (error instanceof RegistrationError) {
         setRegistrationFailure(error)
-        if (error.code === 'consent_required' || error.code === 'legal_version_mismatch') {
+        if (
+          error.code === 'consent_required' ||
+          error.code === 'legal_version_mismatch' ||
+          error.code === 'turnstile_token_required'
+        ) {
           setAcceptedLegal(null)
           await registrationConfig.refetch()
         }
@@ -150,11 +164,7 @@ export function RegistrationGate({ children }: { children: ReactNode }) {
     }
   }
 
-  if (!requiresAccountCheck) {
-    if (identity && !enteredWithReferral && registrationConfig.isPending) return <LoadingFallback />
-    if (registrationConfig.isError) throw registrationConfig.error
-    return children
-  }
+  if (!requiresAccountCheck) return children
   if (emailError) throw emailError
   if (account.error instanceof RegistrationEmailError) throw account.error
   if (hasReferral && accountConfirmed) return <Navigate to={withoutReferral} replace />

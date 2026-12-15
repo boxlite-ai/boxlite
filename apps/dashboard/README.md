@@ -140,7 +140,10 @@ Service and Privacy Policy links before starting sign-in. After OIDC sign-in,
 the console checks `GET /users/me` before loading organization features.
 A `registration_required` response refreshes the API configuration and opens
 the registration form at the current URL, including in a tab opened before
-the API enabled the requirement.
+the API enabled the requirement. Ordinary sign-in uses the account check without
+a second configuration request. Removing an invalid referral checks the account
+again before loading organization features. If a required configuration refresh
+stalls for ten seconds, select **Try again** to retry.
 
 New users must tick the checkbox before submitting. The console sends the
 versions shown on the form, and a version mismatch refreshes the links and
@@ -149,7 +152,9 @@ without submitting registration. Existing accounts enter without a checkbox.
 The welcome dialog does not record acceptance.
 
 Turnstile is a separate check enabled by `TURNSTILE_SITEKEY`. The console
-includes a single-use challenge when configured. With neither requirement,
+includes a single-use challenge when configured. If the server starts requiring
+a challenge while the form is open, the console refreshes the form and asks
+the user to complete verification before resubmitting. With neither requirement,
 new OIDC users still register automatically. Email ownership verification
 remains in the Auth0 login Action.
 
