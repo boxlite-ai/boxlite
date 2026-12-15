@@ -1472,7 +1472,8 @@ Create and recovery requests accept `cpuQuota` as a number of cores from `0.125`
 Omission retains the one-core default; explicit zero, non-finite values, and excess precision are rejected.
 The HTTP and v2 job paths preserve the number through the Go SDK; recovery validates it before destroying the old Box.
 On Linux the runtime attempts to cap total host CPU time on each launch, including the one-core default. Fractional allocations round up the guest vCPU count.
-Use the Runner's `created box` log to map `boxId` to the runtime `id`. Look for that `box_id` in `$BOXLITE_HOME_DIR/logs/boxlite.log.*`.
+Use the Runner's `created box` log to map `boxId` to the runtime `id`. Look for that `box_id` in `logs/boxlite.log.*` under the Runner's runtime home.
+The Runner uses the first nonempty value of `BOXLITE_HOME_DIR` and `BOXLITE_HOME`, then falls back to `$HOME/.boxlite`. If `HOME` is empty or unset, it uses `.boxlite` under the user's home directory from the passwd entry.
 `CPU quota written` records `quota_us` and `period_us`. `Process joined cgroup` records the PID when `clone3` creates the process in the target group. The command fallback cannot confirm membership. Neither event verifies continuing enforcement.
 With the jailer disabled, integer and default allocations log `CPU quota skipped`. Fractional allocations require the jailer.
 The Runner's Go OTLP logger exports its own events when enabled. It does not read the Rust log files.
