@@ -71,6 +71,8 @@ pub(crate) struct LiveState {
     // VM process control
     handler: SharedVmmHandler,
     pub(super) guest_session: GuestSession,
+    #[allow(dead_code, reason = "read in L5 confirm_restore / L6 capture")]
+    pub(super) checkpoint_disks: std::sync::OnceLock<Arc<super::checkpoint::RunningDisks>>,
 
     /// Host-side network control backend (gvproxy ServicesMux client), owned
     /// beside `guest_session`. `None` when the box was created network-disabled.
@@ -124,6 +126,7 @@ impl LiveState {
         Self {
             handler,
             guest_session,
+            checkpoint_disks: Default::default(),
             network: network.map(Arc::from),
             published_ports,
             metrics,
@@ -1843,6 +1846,9 @@ impl BoxImpl {
                     "Box is running but has no PID".to_string(),
                 ));
             }
+            // A quarantined restore can still be writing despite a non-Running
+            // DB row. Check ownership under the same admission as the copy.
+            super::checkpoint::RestoreOwner::require_inactive(self.layout.root())?;
             // Not running — execute directly, no quiesce needed.
             return fut.await;
         };

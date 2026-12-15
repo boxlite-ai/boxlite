@@ -85,7 +85,7 @@ fn staged_checkpoint(runtime: &RuntimeImpl) -> (BoxConfig, BoxState, BoxFilesyst
         .unwrap();
     let mut state = BoxState::new();
     state.pending_memory_restore = true;
-    state.rootfs_initialized = true;
+    state.rootfs_initialized = Some(true);
     let lock = runtime.lock_manager.allocate().unwrap();
     runtime
         .disk_lock_manager

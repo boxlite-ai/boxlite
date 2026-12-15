@@ -1144,6 +1144,11 @@ and the shim controller:
   `SIG_IGN` so file-size limits surface as write errors, writes to
   `{box_tmp_dir}/.vmstate.tmp`, atomically renames it to
   `{box_tmp_dir}/vmstate`, and removes the temporary file on failure.
+- **Restore delivery:** only a direct child can use the private Runtime permit.
+  A wrapped launch is refused rather than inferring whole-tree exit from the
+  launcher's PID. The controller supplies the child PID and invokes the permit
+  once with stdin still empty. The Runtime owns persistence; the controller
+  cannot roll back a claim on write failure. This does not enable the engine.
 - **`InstanceSpec.checkpoint_restore` and shim RO forwarding:**
   `InstanceSpec.checkpoint_restore: Option<PathBuf>` (`#[serde(default)]`)
   carries an optional saved vmstate file path from the host launcher into

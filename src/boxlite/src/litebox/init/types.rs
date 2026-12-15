@@ -382,6 +382,9 @@ pub struct CleanupGuard {
     box_state: Option<std::sync::Arc<parking_lot::RwLock<crate::runtime::types::BoxState>>>,
     resolved_image: Option<crate::images::ResolvedImage>,
     armed: bool,
+    /// Set before a restore can deliver writable disk access to a new shim.
+    checkpoint_restore_spawned: bool,
+    pub(crate) checkpoint_disks: Option<crate::litebox::checkpoint::RunningDisks>,
     /// Captured cause for the eventual `Failed` state. Populated by the init
     /// pipeline caller via `set_last_error()` before the error propagates.
     /// `None` if Drop fires without an explicit cause — falls back to a
@@ -399,6 +402,8 @@ impl CleanupGuard {
             box_state: None,
             resolved_image: None,
             armed: true,
+            checkpoint_restore_spawned: false,
+            checkpoint_disks: None,
             last_error: None,
         }
     }
@@ -420,6 +425,11 @@ impl CleanupGuard {
     /// Register handler for cleanup on failure.
     pub fn set_handler(&mut self, handler: Box<dyn VmmHandler>) {
         self.handler = Some(std::sync::Arc::new(std::sync::Mutex::new(handler)));
+    }
+
+    /// The single-use restore has crossed its durable delivery boundary.
+    pub fn mark_checkpoint_restore_spawned(&mut self) {
+        self.checkpoint_restore_spawned = true;
     }
 
     /// Register the owning box's cached state so Drop can sync `Failed` after DB save.
@@ -469,12 +479,39 @@ impl Drop for CleanupGuard {
 
         tracing::warn!(box_id = %self.box_id, reason = %reason, "Box initialization failed, cleaning up");
 
-        // Stop handler if started
-        if let Some(handler) = &self.handler
-            && let Err(e) = handler.lock().unwrap_or_else(|e| e.into_inner()).stop()
-        {
-            tracing::warn!("Failed to stop handler during cleanup: {}", e);
-        }
+        let (stopped, paused_pid) = if let Some(handler) = self.handler.as_ref() {
+            let handler_stopped = handler
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .stop()
+                .inspect_err(|e| {
+                    tracing::warn!("Failed to stop handler during cleanup: {}", e);
+                })
+                .is_ok();
+            // An unconfirmed shim may not even have opened vmstate yet. The
+            // durable claim forbids replay independently of artifact cleanup.
+            let stopped = handler_stopped
+                && (!self.checkpoint_restore_spawned
+                    || self.layout.as_ref().is_some_and(|layout| {
+                        crate::litebox::checkpoint::RestoreOwner::require_inactive(layout.root())
+                            .is_ok()
+                    }));
+            (stopped, self.handler_pid())
+        } else if self.checkpoint_restore_spawned {
+            match self
+                .layout
+                .as_ref()
+                .map(|layout| crate::litebox::checkpoint::RestoreOwner::read(layout.root()))
+            {
+                Some(Ok(crate::litebox::checkpoint::RestoreOwner::Exited)) => (true, None),
+                Some(Ok(crate::litebox::checkpoint::RestoreOwner::Live(owner))) => {
+                    (false, Some(owner.pid))
+                }
+                _ => (false, None),
+            }
+        } else {
+            (false, None)
+        };
 
         // DON'T cleanup filesystem - preserve diagnostic files for debugging
         if let Some(ref layout) = self.layout {
@@ -493,7 +530,16 @@ impl Drop for CleanupGuard {
         // orphaned on-disk state and lost the user's sandbox.
         let synced_failed_state = match self.runtime.box_manager.update_box(&self.box_id) {
             Ok(mut state) => {
-                state.mark_failed(reason);
+                if self.checkpoint_restore_spawned {
+                    state.pending_memory_restore = false;
+                }
+                if self.checkpoint_restore_spawned && !stopped {
+                    state.set_status(crate::runtime::types::BoxStatus::Paused);
+                    state.set_pid(paused_pid);
+                    state.error_reason = Some(reason.to_owned());
+                } else {
+                    state.mark_failed(reason);
+                }
                 state.record_resolved_image(self.resolved_image.take());
                 match self.runtime.box_manager.save_box(&self.box_id, &state) {
                     Ok(()) => Some(state),
@@ -514,6 +560,17 @@ impl Drop for CleanupGuard {
                 None
             }
         };
+
+        // Keep the durable fence if persistence failed, even after a successful stop.
+        if self.checkpoint_restore_spawned
+            && stopped
+            && synced_failed_state.is_some()
+            && let Some(layout) = &self.layout
+            && let Err(error) = std::fs::remove_dir_all(layout.checkpoint_dir())
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(box_id = %self.box_id, %error, "failed to clean stopped restore");
+        }
 
         // Update cached in-memory state only after DB persistence succeeds and
         // its lock is released, keeping DB and memory aligned without nested locks.
@@ -543,6 +600,8 @@ pub struct InitPipelineContext {
     pub never_started: bool,
     /// Skip waiting for guest ready signal (for reattach to running box).
     pub skip_guest_wait: bool,
+    /// Restore from box-staged memory checkpoint artifacts instead of cold booting.
+    pub checkpoint_restore: bool,
 
     pub layout: Option<BoxFilesystemLayout>,
     pub boot_assets: Option<PreparedBootAssets>,
@@ -598,6 +657,7 @@ impl InitPipelineContext {
             reuse_rootfs,
             never_started: false,
             skip_guest_wait,
+            checkpoint_restore: false,
             layout: None,
             boot_assets: None,
             container_image_config: None,

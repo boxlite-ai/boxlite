@@ -296,8 +296,10 @@ pub struct BoxState {
     pub pending_memory_restore: bool,
     /// The container disk was initialized in this box or supplied by clone or
     /// import. A failed cold start may leave a disk without setting this flag.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub(crate) rootfs_initialized: bool,
+    /// `None` on legacy DB rows means the box predates this field and is treated
+    /// as initialized on `Failed` retry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) rootfs_initialized: Option<bool>,
 }
 
 /// Health status of a box.
@@ -402,7 +404,7 @@ impl BoxState {
             started_at: None,
             resolved_image: None,
             pending_memory_restore: false,
-            rootfs_initialized: false,
+            rootfs_initialized: Some(false),
         }
     }
 
@@ -422,7 +424,7 @@ impl BoxState {
     pub fn mark_started(&mut self) {
         let now = Utc::now();
         self.started_at = Some(now);
-        self.rootfs_initialized = true;
+        self.rootfs_initialized = Some(true);
         self.last_updated = now;
     }
 
