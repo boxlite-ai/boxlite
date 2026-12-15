@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { httpFailureFixture } from '../../../test/http-failure'
 import { HttpException } from '@nestjs/common'
 import { MaintenanceMiddleware } from './maintenance.middleware'
 
@@ -22,7 +23,7 @@ describe('MaintenanceMiddleware', () => {
 
   // The 503 is often the only thing a caller sees during maintenance, so it
   // must carry the one place that says what is going on.
-  it('rejects with a 503 that points at the status page while maintenance is on', () => {
+  it('rejects with a 503 that points at the status page while maintenance is on', async () => {
     const next = jest.fn()
 
     let thrown: HttpException | undefined
@@ -35,7 +36,9 @@ describe('MaintenanceMiddleware', () => {
     expect(next).not.toHaveBeenCalled()
     expect(thrown).toBeInstanceOf(HttpException)
     expect(thrown?.getStatus()).toBe(503)
-    expect(thrown?.getResponse()).toEqual(
+    const { filter, host, json } = httpFailureFixture()
+    await filter.catch(thrown, host)
+    expect(json).toHaveBeenCalledWith(
       expect.objectContaining({
         statusCode: 503,
         error: 'Service Unavailable',

@@ -66,39 +66,32 @@ func readAPIError(response *http.Response) common_errors.ErrorResponse {
 	return body
 }
 
+var previewAPIErrorStatus = map[string]int{
+	"engine_unavailable":   http.StatusServiceUnavailable,
+	"database_error":       http.StatusServiceUnavailable,
+	"internal":             http.StatusInternalServerError,
+	"config_error":         http.StatusInternalServerError,
+	"upstream_unavailable": http.StatusBadGateway,
+	"permission_denied":    http.StatusForbidden,
+	"invalid_state":        http.StatusConflict,
+	"stopped":              http.StatusConflict,
+	"not_found":            http.StatusNotFound,
+	"invalid_argument":     http.StatusBadRequest,
+	"resource_exhausted":   http.StatusTooManyRequests,
+	"image_pull_failed":    http.StatusUnprocessableEntity,
+	"timeout":              http.StatusGatewayTimeout,
+}
+
 // Preview endpoints report Box failures in the API response body. The HTTP
 // status still distinguishes a temporary dependency outage from a bad gateway.
 func classifyPreviewAPIError(status int, body common_errors.ErrorResponse, retryAfter string) *common_errors.CustomError {
-	var clientStatus int
-	switch body.Code {
-	case "engine_unavailable", "database_error":
-		clientStatus = http.StatusServiceUnavailable
-	case "internal", "config_error":
-		clientStatus = http.StatusInternalServerError
-	case "upstream_unavailable":
-		clientStatus = http.StatusBadGateway
-		if status == http.StatusServiceUnavailable {
-			clientStatus = status
-		}
-	case "permission_denied":
-		clientStatus = http.StatusForbidden
-	case "invalid_state", "stopped":
-		clientStatus = http.StatusConflict
-	case "not_found":
-		clientStatus = http.StatusNotFound
-	case "invalid_argument":
-		clientStatus = http.StatusBadRequest
-	case "resource_exhausted":
-		clientStatus = http.StatusTooManyRequests
-	case "image_pull_failed":
-		clientStatus = http.StatusUnprocessableEntity
-	case "timeout":
-		clientStatus = http.StatusGatewayTimeout
-		if status == http.StatusRequestTimeout {
-			clientStatus = status
-		}
-	default:
+	clientStatus, ok := previewAPIErrorStatus[body.Code]
+	if !ok {
 		return nil
+	}
+	if (body.Code == "upstream_unavailable" && status == http.StatusServiceUnavailable) ||
+		(body.Code == "timeout" && status == http.StatusRequestTimeout) {
+		clientStatus = status
 	}
 	if body.Message == "" {
 		body.Message = http.StatusText(clientStatus)

@@ -72,10 +72,7 @@ export class CheckpointRecoverService {
       ...(selected.kind === 'full' ? { requiredCapability: 'memory_checkpoint' } : {}),
     })
     if (runner.apiVersion !== '2') {
-      throw new ServiceUnavailableException({
-        message: 'Checkpoint creation requires a v2 runner',
-        code: 'upstream_unavailable',
-      })
+      throw new ServiceUnavailableException('Checkpoint creation requires a v2 runner')
     }
     const box = Object.assign(new Box(selected.environment.region, name), selected.environment, {
       memoryMib: memoryMibOf(selected.environment),
@@ -100,7 +97,7 @@ export class CheckpointRecoverService {
             lock: { mode: 'pessimistic_write' },
           })
           if (!currentCheckpoint || currentCheckpoint.state !== 'ready' || !currentCheckpoint.archive) {
-            throw new ConflictException({ message: 'Checkpoint is not ready', code: 'invalid_state' })
+            throw new ConflictException('Checkpoint is not ready')
           }
           checkpoint = currentCheckpoint
           const currentRunner = await manager.findOne(Runner, {
@@ -128,10 +125,7 @@ export class CheckpointRecoverService {
         throw new ConflictException({ message: 'Box name already exists', code: 'already_exists' })
       }
       if (error?.code === '23505' || error instanceof JobConflictError) {
-        throw new ServiceUnavailableException({
-          message: 'Could not schedule checkpoint recovery, please retry',
-          code: 'upstream_unavailable',
-        })
+        throw new ServiceUnavailableException('Could not schedule checkpoint recovery, please retry')
       }
       throw error
     }
@@ -142,9 +136,7 @@ export class CheckpointRecoverService {
     this.organizations.assertOrganizationIsNotSuspended(organization)
     const checkpoint = await this.checkpoints.get(organization.id, key)
     if (checkpoint.kind === 'full') this.checkpoints.assertMemoryEnabled()
-    if (checkpoint.state !== 'ready') {
-      throw new ConflictException({ message: 'Checkpoint is not ready', code: 'invalid_state' })
-    }
+    if (checkpoint.state !== 'ready') throw new ConflictException('Checkpoint is not ready')
     this.assertCheckpointMetadata(checkpoint)
     const limits = await this.limits.resolve(organization, { forCreation: true })
     assertWithinPerBoxLimits(
@@ -160,11 +152,11 @@ export class CheckpointRecoverService {
   private assertCheckpointMetadata(checkpoint: Checkpoint): void {
     if (!checkpoint.archive) {
       this.logger.error(`Ready Checkpoint ${checkpoint.id} is missing its archive`)
-      throw new InternalServerErrorException({ message: 'Checkpoint metadata is incomplete', code: 'internal' })
+      throw new InternalServerErrorException('Checkpoint metadata is incomplete')
     }
     if (!checkpoint.environment?.image) {
       this.logger.error(`Ready Checkpoint ${checkpoint.id} is missing its OCI image`)
-      throw new InternalServerErrorException({ message: 'Checkpoint has no OCI image', code: 'internal' })
+      throw new InternalServerErrorException('Checkpoint has no OCI image')
     }
   }
 

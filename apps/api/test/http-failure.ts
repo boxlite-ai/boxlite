@@ -26,3 +26,16 @@ export function httpFailureFixture(path = '/api/v1/org/boxes', challenge?: strin
   } as ArgumentsHost
   return { filter, host, json, status, setHeader, sendFile, incrementFailedAuth }
 }
+
+/** Exercise the Box HTTP filter on an actual service or controller rejection. */
+export async function boxApiFailure(request: Promise<unknown>) {
+  const error = await request.then(
+    () => {
+      throw new Error('Expected the operation to reject')
+    },
+    (failure: unknown) => failure,
+  )
+  const { filter, host, status, json } = httpFailureFixture()
+  await filter.catch(error, host)
+  return { status: status.mock.calls[0][0], response: json.mock.calls[0][0] }
+}

@@ -19,6 +19,7 @@ import { STATUS_CODES, type Agent, type ClientRequest, type IncomingMessage } fr
 import type { Socket } from 'node:net'
 import { createProxyMiddleware, type RequestHandler } from 'http-proxy-middleware'
 import { BoxState } from '../box/enums/box-state.enum'
+import { RunnerErrorBody } from './runner-error-body'
 import {
   errorCodeForStatus,
   isUnreachable,
@@ -104,9 +105,7 @@ function respondToRunnerWsError(response: IncomingMessage, socket: Socket): void
     finish()
     return
   }
-  const chunks: Buffer[] = []
-  let size = 0
-  const limit = 64 * 1024
+  const body = new RunnerErrorBody()
   let settled = false
   const abortUpstream = () => {
     if (!response.destroyed) response.destroy()
@@ -124,37 +123,10 @@ function respondToRunnerWsError(response: IncomingMessage, socket: Socket): void
   }, REUSED_RUNNER_HANDSHAKE_TIMEOUT_MS)
   bodyTimer.unref()
   socket.once('close', abortUpstream)
-  response.on('data', (chunk: Buffer | string) => {
-    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
-    size += buf.length
-    if (size <= limit) chunks.push(buf)
-  })
+  response.on('data', (chunk: Buffer | string) => body.append(chunk))
   response.once('end', () => {
-    let bodyCode: unknown
-    let bodyMessage: string | undefined
-    if (size > 0 && size <= limit) {
-      try {
-        const payload = JSON.parse(Buffer.concat(chunks, size).toString()) as {
-          message?: unknown
-          code?: unknown
-          error?: unknown
-        }
-        const envelope =
-          typeof payload?.error === 'object' && payload.error !== null && !Array.isArray(payload.error)
-            ? (payload.error as { message?: unknown; code?: unknown })
-            : undefined
-        const detail = envelope ?? payload
-        bodyCode = detail?.code
-        if (typeof detail?.message === 'string' && detail.message) {
-          bodyMessage = detail.message
-        } else if (typeof payload?.error === 'string' && payload.error) {
-          bodyMessage = payload.error
-        }
-      } catch {
-        // Non-JSON or legacy Runner body falls back to status text.
-      }
-    }
-    settle(bodyCode, bodyMessage)
+    const { detail, message, legacy } = body.parse()
+    settle(detail.code, message || legacy)
   })
   response.once('error', () => settle())
   response.once('close', () => settle())
@@ -450,9 +422,9 @@ export class BoxliteWsProxyService {
     const match = this.matchAttachPath(req.url)
     if (!match) {
       if (this.isMalformedAttachPath(req.url)) {
-        respondAndClose(socket, 400, { message: 'Invalid attach path', code: 'invalid_argument' })
+        respondAndClose(socket, 400, { message: 'Invalid attach path' })
       } else {
-        respondAndClose(socket, 404, { message: 'WebSocket route not found', code: 'not_found' })
+        respondAndClose(socket, 404, { message: 'WebSocket route not found' })
       }
       return
     }
@@ -518,7 +490,7 @@ export class BoxliteWsProxyService {
       return
     }
     if (req.headers['idempotency-key'] !== undefined) {
-      respondAndClose(socket, 400, { message: 'Idempotency-Key is not supported for attach', code: 'invalid_argument' })
+      respondAndClose(socket, 400, { message: 'Idempotency-Key is not supported for attach' })
       return
     }
     // Node removes the HTTP server's socket `error` listener before emitting `upgrade`,
@@ -582,7 +554,7 @@ export class BoxliteWsProxyService {
         const error = new Error('box not commercially admitted')
         lookup.finish('error', error)
         root.finish('error', error)
-        respondAndClose(socket, 409, { message: 'Box is not commercially admitted', code: 'invalid_state' })
+        respondAndClose(socket, 409, { message: 'Box is not commercially admitted' })
         return
       }
       root.setAttributes({ box_id: box.id })
@@ -597,7 +569,7 @@ export class BoxliteWsProxyService {
         if (refusal) throw refusal
       }
       if (!box.runnerId) {
-        throw new HttpException({ message: 'No Runner is assigned to the Box', code: 'upstream_unavailable' }, 503)
+        throw new ServiceUnavailableException('No Runner is assigned to the Box')
       }
       if (box.autoResume) {
         await context.with(lookup.ctx, () => this.autoResume.ensureReady(box, auth.organization, undefined, timing))
@@ -719,10 +691,7 @@ export class BoxliteWsProxyService {
     const verified = await this.jwtStrategy.verifyToken(token).catch((error: unknown) => {
       const { code } = reportedBy(error)
       if (isUnreachable(error) || ['ERR_JWKS_TIMEOUT', 'ERR_JWKS_INVALID', 'ERR_JOSE_GENERIC'].includes(code)) {
-        throw new ServiceUnavailableException({
-          message: 'The JWT verification provider is unavailable',
-          code: 'upstream_unavailable',
-        })
+        throw new ServiceUnavailableException('The JWT verification provider is unavailable')
       }
       if (code === 'ERR_JOSE_ALG_NOT_ALLOWED' || /^ERR_(JWS_|JWT_|JWKS_NO_MATCHING_KEY)/.test(code)) return undefined
       throw error
@@ -734,7 +703,7 @@ export class BoxliteWsProxyService {
     if (!user) return null
     const organization = await this.resolveAttachOrganization(user, urlTenant).catch((error) => {
       if (reportedBy(error).code !== '22P02') throw error
-      throw new BadRequestException({ message: 'Invalid organization ID', code: 'invalid_argument' })
+      throw new BadRequestException('Invalid organization ID')
     })
     return { organization, user }
   }
@@ -792,7 +761,7 @@ export class BoxliteWsProxyService {
     const [resolvedOrganization, resolvedMembership] = await Promise.all([organization, membership])
     if (!resolvedOrganization) {
       if (boundOrganization) throw new HttpException(internalError, 500)
-      throw new HttpException({ message: 'Organization not found', code: 'not_found' }, 404)
+      throw new NotFoundException('Organization not found')
     }
     if (
       user.role !== SystemRole.ADMIN &&
@@ -820,11 +789,9 @@ export class BoxliteWsProxyService {
     if (!ticket) return null
     const grant = await this.attachTickets.consume(ticket)
     if (!grant) return null
-    if (grant.execId !== match.execId) {
-      throw new NotFoundException({ message: 'Execution not found', code: 'not_found' })
-    }
+    if (grant.execId !== match.execId) throw new NotFoundException('Execution not found')
     if (match.tenant && match.tenant !== 'default' && grant.organizationId !== match.tenant) {
-      throw new NotFoundException({ message: 'Organization not found', code: 'not_found' })
+      throw new NotFoundException('Organization not found')
     }
     const user = await this.findUser(grant.userId)
     if (!user) return null

@@ -84,10 +84,32 @@ func TestInboundAndMissingBoxErrors(t *testing.T) {
 	}
 }
 
-func TestWakeFailureMappings(t *testing.T) {
+func setWakeBudget(t *testing.T, budget time.Duration) {
+	t.Helper()
 	previous := guestWakeBudget
-	guestWakeBudget = 600 * time.Millisecond
+	guestWakeBudget = budget
 	t.Cleanup(func() { guestWakeBudget = previous })
+}
+
+func newReadinessProxy(t *testing.T, ensureReady http.HandlerFunc) (*Proxy, *fakeRunner) {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/ensure-ready"):
+			ensureReady(w, r)
+		case strings.HasSuffix(r.URL.Path, "/tunnels/3000/access"):
+			serveTunnelGrant(w)
+		default:
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}))
+	t.Cleanup(server.Close)
+	runner := newFakeRunner(t)
+	return newWakeTestProxy(t, runner, &fakeAPI{server: server}), runner
+}
+
+func TestWakeFailureMappings(t *testing.T) {
+	setWakeBudget(t, 600*time.Millisecond)
 
 	for _, tc := range []struct {
 		name       string
@@ -105,24 +127,14 @@ func TestWakeFailureMappings(t *testing.T) {
 		{"Proxy credentials required", 403, "permission_denied", 503, "upstream_unavailable"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				switch {
-				case strings.HasSuffix(r.URL.Path, "/ensure-ready"):
-					w.Header().Set("Content-Type", "application/json")
-					w.Header().Set("Retry-After", "7")
-					w.WriteHeader(tc.apiStatus)
-					_ = json.NewEncoder(w).Encode(common_errors.ErrorResponse{
-						Code: tc.apiCode, Message: tc.name, BoxID: wakeTestBoxID, JobStatus: "FAILED",
-					})
-				case strings.HasSuffix(r.URL.Path, "/tunnels/3000/access"):
-					serveTunnelGrant(w)
-				default:
-					w.WriteHeader(http.StatusNoContent)
-				}
-			}))
-			t.Cleanup(server.Close)
-			runner := newFakeRunner(t)
-			p := newWakeTestProxy(t, runner, &fakeAPI{server: server})
+			p, runner := newReadinessProxy(t, func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Retry-After", "7")
+				w.WriteHeader(tc.apiStatus)
+				_ = json.NewEncoder(w).Encode(common_errors.ErrorResponse{
+					Code: tc.apiCode, Message: tc.name, BoxID: wakeTestBoxID, JobStatus: "FAILED",
+				})
+			})
 			response := previewGet(t, p)
 			if (tc.apiStatus == 422 || tc.apiStatus == 429) && runner.notRunningHit.Load() != 1 {
 				t.Fatal("polled a terminal readiness refusal")
@@ -234,9 +246,7 @@ func TestProxyAbortsFailedConnect(t *testing.T) {
 }
 
 func TestReadinessRecordedFailureEndsTheWake(t *testing.T) {
-	previous := guestWakeBudget
-	guestWakeBudget = 600 * time.Millisecond
-	t.Cleanup(func() { guestWakeBudget = previous })
+	setWakeBudget(t, 600*time.Millisecond)
 	for _, tc := range []struct {
 		name       string
 		status     int
@@ -296,69 +306,28 @@ func TestReadinessRecordedFailureEndsTheWake(t *testing.T) {
 	}
 }
 
-// The ensure-ready HTTP request gets a short grace past guestWakeBudget so an
-// API 408 arriving right after the shared 30s wait is preserved rather than
-// truncated to a client-side 504.
-func TestReadinessPreservesAPITimeoutAtWakeBudget(t *testing.T) {
-	previous := guestWakeBudget
-	guestWakeBudget = 200 * time.Millisecond
-	t.Cleanup(func() { guestWakeBudget = previous })
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case strings.HasSuffix(r.URL.Path, "/ensure-ready"):
-			time.Sleep(240 * time.Millisecond)
-			w.Header().Set("Retry-After", "4")
-			w.WriteHeader(http.StatusRequestTimeout)
-			_ = json.NewEncoder(w).Encode(common_errors.ErrorResponse{
-				StatusCode: http.StatusRequestTimeout,
-				Message:    "Timed out waiting for box",
-				Code:       "timeout",
-				BoxID:      wakeTestBoxID,
-				Progress:   json.RawMessage(`{"phase":"PREPARING_IMAGE","retryAfterMs":4000}`),
-			})
-		case strings.HasSuffix(r.URL.Path, "/tunnels/3000/access"):
-			serveTunnelGrant(w)
-		default:
-			w.WriteHeader(http.StatusNoContent)
-		}
-	}))
-	t.Cleanup(server.Close)
-	runner := newFakeRunner(t)
-	response := previewGet(t, newWakeTestProxy(t, runner, &fakeAPI{server: server}))
-
-	assertErrorResponse(t, response, http.StatusRequestTimeout, "timeout")
-	if hits := runner.notRunningHit.Load(); hits != 1 {
-		t.Fatalf("runner dials = %d, want 1 (no polling after API 408)", hits)
-	}
-	var body common_errors.ErrorResponse
-	if err := json.Unmarshal([]byte(response.Body), &body); err != nil {
+func TestReadinessSharesWakeDeadline(t *testing.T) {
+	p, _ := newReadinessProxy(t, nil)
+	deadline := time.Now().Add(guestWakeBudget)
+	var observed time.Time
+	transport := previewRoundTripper(func(req *http.Request) (*http.Response, error) {
+		observed, _ = req.Context().Deadline()
+		return &http.Response{StatusCode: http.StatusNoContent, Body: http.NoBody}, nil
+	})
+	p.apiclient.GetConfig().HTTPClient = &http.Client{Transport: transport}
+	if err := p.wakeBox(context.Background(), wakeTestBoxID, deadline); err != nil {
 		t.Fatal(err)
 	}
-	if body.BoxID != wakeTestBoxID || string(body.Progress) != `{"phase":"PREPARING_IMAGE","retryAfterMs":4000}` || response.Header.Get("Retry-After") != "4" {
-		t.Fatalf("lost API 408 details: %s %s", response.Header, response.Body)
+	if !observed.Equal(deadline) {
+		t.Fatalf("readiness deadline = %v, want wake deadline %v", observed, deadline)
 	}
 }
 
-// A readiness call that times out past the wake budget and grace is answered
-// as a timeout to retry, not as an unavailable dependency.
 func TestReadinessTimeoutKeepsItsCause(t *testing.T) {
-	previous := guestWakeBudget
-	guestWakeBudget = 200 * time.Millisecond
-	t.Cleanup(func() { guestWakeBudget = previous })
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasSuffix(r.URL.Path, "/ensure-ready") {
-			<-r.Context().Done() // the API answers no sooner than the budget ends
-			return
-		}
-		if strings.HasSuffix(r.URL.Path, "/tunnels/3000/access") {
-			serveTunnelGrant(w)
-			return
-		}
-		w.WriteHeader(http.StatusNoContent)
-	}))
-	t.Cleanup(server.Close)
-	runner := newFakeRunner(t)
-	p := newWakeTestProxy(t, runner, &fakeAPI{server: server})
+	setWakeBudget(t, 200*time.Millisecond)
+	p, _ := newReadinessProxy(t, func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done() // the API answers no sooner than the budget ends
+	})
 
 	response := previewGet(t, p)
 
@@ -371,25 +340,13 @@ func TestReadinessTimeoutKeepsItsCause(t *testing.T) {
 // The API refusing the proxy's own credential ends the wake at once whatever
 // status it uses, without passing the refusal's details to the visitor.
 func TestReadinessProxyCredentialRefusalEndsTheWake(t *testing.T) {
-	previous := guestWakeBudget
-	guestWakeBudget = 600 * time.Millisecond
-	t.Cleanup(func() { guestWakeBudget = previous })
+	setWakeBudget(t, 600*time.Millisecond)
 	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden} {
 		t.Run(http.StatusText(status), func(t *testing.T) {
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				switch {
-				case strings.HasSuffix(r.URL.Path, "/ensure-ready"):
-					w.Header().Set("Retry-After", "7")
-					apiFailure(w, status, "unauthenticated", "Proxy credentials required")
-				case strings.HasSuffix(r.URL.Path, "/tunnels/3000/access"):
-					serveTunnelGrant(w)
-				default:
-					w.WriteHeader(http.StatusNoContent)
-				}
-			}))
-			t.Cleanup(server.Close)
-			runner := newFakeRunner(t)
-			p := newWakeTestProxy(t, runner, &fakeAPI{server: server})
+			p, runner := newReadinessProxy(t, func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Retry-After", "7")
+				apiFailure(w, status, "unauthenticated", "Proxy credentials required")
+			})
 
 			response := previewGet(t, p)
 
@@ -412,33 +369,21 @@ func TestReadinessProxyCredentialRefusalEndsTheWake(t *testing.T) {
 // Box details it carries, over HTTP and CONNECT and across a body longer than
 // 4 KiB.
 func TestReadinessFailureForwardsBoxDetails(t *testing.T) {
-	previous := guestWakeBudget
-	guestWakeBudget = 600 * time.Millisecond
-	t.Cleanup(func() { guestWakeBudget = previous })
+	setWakeBudget(t, 600*time.Millisecond)
 	recoverable := true
 	reason := strings.Repeat("layer digest mismatch; ", 200)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case strings.HasSuffix(r.URL.Path, "/ensure-ready"):
-			w.Header().Set("Retry-After", "7")
-			w.WriteHeader(http.StatusRequestTimeout)
-			_ = json.NewEncoder(w).Encode(common_errors.ErrorResponse{
-				StatusCode:  http.StatusRequestTimeout,
-				Message:     "Timed out waiting for box: " + reason,
-				Code:        "timeout",
-				BoxID:       wakeTestBoxID,
-				Recoverable: &recoverable,
-				Progress:    json.RawMessage(`{"phase":"PREPARING_IMAGE","retryAfterMs":3000}`),
-			})
-		case strings.HasSuffix(r.URL.Path, "/tunnels/3000/access"):
-			serveTunnelGrant(w)
-		default:
-			w.WriteHeader(http.StatusNoContent)
-		}
-	}))
-	t.Cleanup(server.Close)
-	runner := newFakeRunner(t)
-	p := newWakeTestProxy(t, runner, &fakeAPI{server: server})
+	p, runner := newReadinessProxy(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Retry-After", "7")
+		w.WriteHeader(http.StatusRequestTimeout)
+		_ = json.NewEncoder(w).Encode(common_errors.ErrorResponse{
+			StatusCode:  http.StatusRequestTimeout,
+			Message:     "Timed out waiting for box: " + reason,
+			Code:        "timeout",
+			BoxID:       wakeTestBoxID,
+			Recoverable: &recoverable,
+			Progress:    json.RawMessage(`{"phase":"PREPARING_IMAGE","retryAfterMs":3000}`),
+		})
+	})
 	check := func(t *testing.T, response previewResponse) {
 		t.Helper()
 		assertErrorResponse(t, response, http.StatusRequestTimeout, "timeout")
@@ -474,9 +419,7 @@ func TestReadinessFailureForwardsBoxDetails(t *testing.T) {
 // A readiness error body exceeding apiErrorReadLimit is bounded and falls back
 // cleanly to HTTP-status classification.
 func TestReadinessOversizedErrorBodyFallsBackToStatus(t *testing.T) {
-	previous := guestWakeBudget
-	guestWakeBudget = 200 * time.Millisecond
-	t.Cleanup(func() { guestWakeBudget = previous })
+	setWakeBudget(t, 200*time.Millisecond)
 	oversized := strings.Repeat("x", apiErrorReadLimit+1024)
 	for _, tc := range []struct {
 		name       string

@@ -7,7 +7,7 @@ import { Logger } from '@nestjs/common'
 import type { ClientRequest } from 'node:http'
 import type { Socket } from 'node:net'
 import { STATUS_CODES } from 'node:http'
-import { runnerTransportError } from '../exceptions/dependency-outage.exception'
+import { errorCodeForStatus, runnerTransportError } from '../exceptions/dependency-outage.exception'
 
 // `ensureReady` can wait for the state lock, for STOPPED, for the lock again and for
 // STARTED, `AUTO_RESUME_TIMEOUT_SECONDS` each, before the runner answers the upgrade.
@@ -15,7 +15,13 @@ export const ATTACH_HANDSHAKE_TIMEOUT_MS = 120_000
 
 const logger = new Logger('AttachHandshake')
 
-export type AttachError = { message: string; code: string; boxId?: string; recoverable?: boolean; jobStatus?: string }
+export type AttachError = {
+  message: string
+  code?: string
+  boxId?: string
+  recoverable?: boolean
+  jobStatus?: string
+}
 
 /** Send the HTTP refusal before closing the raw socket. */
 export function respondAndClose(
@@ -25,11 +31,12 @@ export function respondAndClose(
   retryAfter?: number,
 ): void {
   if (socket.destroyed || socket.writableEnded) return
+  const code = error.code ?? errorCodeForStatus(status)
   const reason = STATUS_CODES[status] ?? 'WebSocket upgrade refused'
-  const body = JSON.stringify({ ...error, error: reason })
+  const body = JSON.stringify({ ...error, code, error: reason })
   const headers = [
     `HTTP/1.1 ${status} ${reason}`,
-    `X-BoxLite-Error-Code: ${error.code}`,
+    `X-BoxLite-Error-Code: ${code}`,
     'Content-Type: application/json',
     `Content-Length: ${Buffer.byteLength(body)}`,
     'Connection: close',

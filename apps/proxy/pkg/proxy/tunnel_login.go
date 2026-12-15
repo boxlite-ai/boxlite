@@ -94,12 +94,16 @@ func (p *Proxy) readLoginState(value, callbackHost string) (*loginState, error) 
 	return &state, nil
 }
 
+func writeLoginError(ctx *gin.Context, status int, message string) {
+	common_errors.WriteError(ctx.Writer, proxyFailure(status, message))
+}
+
 func (p *Proxy) StartTunnelLogin(ctx *gin.Context) {
 	ctx.Header("Cache-Control", "no-store")
 	ctx.Header("Referrer-Policy", "no-referrer")
 	stateValue := ctx.Query("state")
 	if _, err := p.readLoginState(stateValue, ctx.Request.Host); err != nil {
-		common_errors.WriteError(ctx.Writer, proxyFailure(http.StatusBadRequest, "invalid login state"))
+		writeLoginError(ctx, http.StatusBadRequest, "invalid login state")
 		return
 	}
 	_, endpoint, err := p.getOidcEndpoint(ctx.Request.Context())
@@ -110,7 +114,7 @@ func (p *Proxy) StartTunnelLogin(ctx *gin.Context) {
 	verifier := oauth2.GenerateVerifier()
 	value, err := p.sessionCodec().Encode(oidcCookie, oidcBrowserState{StateHash: loginDigest(stateValue), Verifier: verifier, IssuedAt: time.Now().Unix()})
 	if err != nil {
-		common_errors.WriteError(ctx.Writer, proxyFailure(http.StatusInternalServerError, "cannot start login"))
+		writeLoginError(ctx, http.StatusInternalServerError, "cannot start login")
 		return
 	}
 	setLoginCookie(ctx.Writer, oidcCookie, value, 300)
@@ -129,13 +133,13 @@ func (p *Proxy) AuthCallback(ctx *gin.Context) {
 	stateValue := ctx.Query("state")
 	state, err := p.readLoginState(stateValue, ctx.Request.Host)
 	if err != nil || ctx.Query("code") == "" || ctx.Query("error") != "" {
-		common_errors.WriteError(ctx.Writer, proxyFailure(http.StatusBadRequest, "invalid login callback"))
+		writeLoginError(ctx, http.StatusBadRequest, "invalid login callback")
 		return
 	}
 	cookie, err := ctx.Cookie(oidcCookie)
 	var browser oidcBrowserState
 	if err != nil || p.sessionCodec().Decode(oidcCookie, cookie, &browser) != nil || browser.StateHash != loginDigest(stateValue) || time.Now().Unix()-browser.IssuedAt > 300 {
-		common_errors.WriteError(ctx.Writer, proxyFailure(http.StatusUnauthorized, "login browser state mismatch"))
+		writeLoginError(ctx, http.StatusUnauthorized, "login browser state mismatch")
 		return
 	}
 	setLoginCookie(ctx.Writer, oidcCookie, "", -1)
@@ -206,7 +210,7 @@ func (p *Proxy) FinishTunnelLogin(ctx *gin.Context) {
 		Grant string `json:"grant"`
 	}
 	if ticket == "" {
-		common_errors.WriteError(ctx.Writer, proxyFailure(http.StatusUnauthorized, "invalid or expired login handoff"))
+		writeLoginError(ctx, http.StatusUnauthorized, "invalid or expired login handoff")
 		return
 	}
 	if failure := p.loginAPI(ctx.Request.Context(), http.MethodPost, "preview/tunnel-handoff", map[string]string{"ticket": ticket}, "", &result); failure != nil {
@@ -215,13 +219,13 @@ func (p *Proxy) FinishTunnelLogin(ctx *gin.Context) {
 	}
 	var handoff loginHandoff
 	if p.sessionCodec().Decode("boxlite-login-handoff", result.Grant, &handoff) != nil {
-		common_errors.WriteError(ctx.Writer, proxyFailure(http.StatusBadGateway, "invalid login handoff"))
+		writeLoginError(ctx, http.StatusBadGateway, "invalid login handoff")
 		return
 	}
 	nonce, err := ctx.Cookie(loginCookie)
 	target, parseErr := url.Parse(handoff.State.ReturnTo)
 	if err != nil || parseErr != nil || target.Host != ctx.Request.Host || target.Scheme != p.config.ProxyProtocol || loginDigest(nonce) != handoff.State.NonceHash {
-		common_errors.WriteError(ctx.Writer, proxyFailure(http.StatusUnauthorized, "login destination mismatch"))
+		writeLoginError(ctx, http.StatusUnauthorized, "login destination mismatch")
 		return
 	}
 	grant, accessErr := p.tunnelAccess(ctx.Request.Context(), handoff.State.Grant.BoxID, handoff.State.Grant.Port, nil, handoff.UserID)
@@ -230,11 +234,11 @@ func (p *Proxy) FinishTunnelLogin(ctx *gin.Context) {
 		return
 	}
 	if grant.tunnelGrant != handoff.State.Grant {
-		common_errors.WriteError(ctx.Writer, proxyFailure(http.StatusForbidden, "tunnel access changed"))
+		writeLoginError(ctx, http.StatusForbidden, "tunnel access changed")
 		return
 	}
 	if p.issueTunnelSession(ctx.Writer, &grant.tunnelGrant, time.Now(), handoff.UserID) != nil {
-		common_errors.WriteError(ctx.Writer, proxyFailure(http.StatusInternalServerError, "cannot create tunnel session"))
+		writeLoginError(ctx, http.StatusInternalServerError, "cannot create tunnel session")
 		return
 	}
 	setLoginCookie(ctx.Writer, loginCookie, "", -1)

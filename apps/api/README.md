@@ -2857,7 +2857,13 @@ only gets a missed `daemonVersion` backfilled; destroy intent, stop intent, and
 a box reassigned to another runner keep the plain warn. A failure the runner
 itself reported never recovers: the box row carries the runner's words
 (`runnerReported` true, its own `recoverable` claim verbatim), and no completion
-rewrites a create the runner said failed. TypeORM uses Redis key prefix
+rewrites a create the runner said failed. The API recognizes a Runner report by
+its boolean `recoverable` and string `errorReason`. It ignores any `runnerReported`
+field in the report. The stale-job monitor stores its plain timeout message so a
+late completion remains eligible for recovery. The API classifies that timeout
+as `engine_unavailable`.
+
+TypeORM uses Redis key prefix
 `typeorm:`; direct Box-cache invalidation must preserve that prefix and delete
 every current and previous lookup-key variant, one DEL per key through a
 pipeline so the batch stays Redis-Cluster safe.

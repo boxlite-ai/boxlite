@@ -145,17 +145,10 @@ under `apps/infra/mdeploy/`) forward the host to the process unchanged, so a
 stage they serve is called at `https://api.<domain>/api`. Local stacks have no
 load balancer either: see [Local development stack](#local-development-stack).
 
-Three timeouts belong to the gateway, not the API: a request that outlives the
-Cloud Run limit (3600 s), a CloudFront origin that sends nothing for 60 s between
-packets, and an idle ALB target. The gateway answers each with `504` without the
-request passing through the API, so that answer carries no `code`; an upgraded
-WebSocket that reaches its limit is closed instead.
-
-The hosted Box API uses the recorded failure code to classify an errored Box.
-For example, a failed platform job can produce `503 engine_unavailable`.
-When the code is absent, an explained image pull failure gives `422 image_pull_failed`,
-a recoverable failure gives `429 resource_exhausted`, and other failures give `500 internal`.
-The codes are listed in [Error codes and handling](../../../reference/errors.md).
+A Cloud Run request limit (3600 s), a CloudFront origin idle for 60 s between packets,
+or an idle ALB target can produce a gateway `504` without an API error code. An upgraded
+WebSocket closes when it reaches its limit. See [Cloud request failures](../../../reference/errors.md#cloud-request-failures)
+for API responses and the fallback when a Box has no recorded failure code.
 
 ## Admin organization metadata
 

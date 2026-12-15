@@ -38,6 +38,11 @@ async function startRunner(id: string) {
   const server = createServer(async (req, res) => {
     if (req.url?.endsWith('/executions/reset')) return req.socket.destroy()
     if (req.url?.endsWith('/executions/invalid-response')) return req.socket.end('invalid HTTP response')
+    if (req.url?.endsWith('/executions/empty-message')) {
+      res.writeHead(409, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ message: '', error: 'legacy text' }))
+      return
+    }
     if (req.url?.endsWith('/executions/no-resize/resize')) {
       res.writeHead(400, { 'content-type': 'application/json' })
       res.end(JSON.stringify({ error: { message: 'TTY resize is unavailable', code: 'unsupported' } }))
@@ -204,6 +209,12 @@ describe('HTTP runner proxy isolation', () => {
     expect(result.status).toBe(status)
     expect(result.headers.get('x-test-runner')).toBe('a')
     expect(await result.json()).toEqual({ error: result.statusText, message: 'Runner failed', code })
+  })
+
+  it('keeps an explicit empty message ahead of the legacy error string', async () => {
+    const result = await fetch(root + 'a/executions/empty-message')
+    expect(result.status).toBe(409)
+    expect(await result.json()).toMatchObject({ message: '', code: 'invalid_state' })
   })
 
   it('answers a Runner that refuses the platform credential as 502', async () => {

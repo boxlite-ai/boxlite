@@ -211,7 +211,8 @@ func TestGetProxyTargetReportsOutOfRangePublicPortAsBadRequest(t *testing.T) {
 	}
 	request := httptest.NewRequest(http.MethodGet, "http://proxy.test/", nil)
 	request.Host = "70000-d-35334d4f5a336a70355a7531.proxy.test"
-	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	response := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(response)
 	ctx.Request = request
 
 	target, err := proxy.GetProxyTarget(ctx)
@@ -222,9 +223,8 @@ func TestGetProxyTargetReportsOutOfRangePublicPortAsBadRequest(t *testing.T) {
 	if len(ctx.Errors) != 1 {
 		t.Fatalf("context errors = %d, want 1", len(ctx.Errors))
 	}
-	if got, ok := ctx.Errors.Last().Err.(*common_errors.CustomError); !ok || got.StatusCode != http.StatusBadRequest || got.Code != "invalid_argument" {
-		t.Fatalf("context error = %#v, want 400 invalid_argument", ctx.Errors.Last().Err)
-	}
+	common_errors.NewErrorMiddleware(nil)(ctx)
+	assertErrorResponse(t, previewResponse{Code: response.Code, Body: response.Body.String()}, http.StatusBadRequest, "invalid_argument")
 }
 
 func TestGuestPortTransportCarriesHTTPOverRunnerConnect(t *testing.T) {

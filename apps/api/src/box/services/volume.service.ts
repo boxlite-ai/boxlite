@@ -78,10 +78,7 @@ export class VolumeService {
   ): Promise<Volume> {
     const isFilestore = createVolumeDto.storageBackend === 'performance'
     if (isFilestore && this.configService.get('volume.filestoreSupported') === false) {
-      throw new NotImplementedException({
-        message: 'Filestore volumes are not supported in this deployment',
-        code: 'unsupported',
-      })
+      throw new NotImplementedException('Filestore volumes are not supported in this deployment')
     }
     if (!isFilestore && createVolumeDto.instance !== undefined) {
       throw new BadRequestError('instance is valid only when storageBackend is "performance"')
@@ -324,7 +321,7 @@ export class VolumeService {
     for (const selector of volumeIdOrNames) {
       const volume = byId.get(selector) ?? byName.get(selector)
       if (!volume) {
-        throw new NotFoundException({ message: `Volume '${selector}' not found`, code: 'not_found' })
+        throw new NotFoundException(`Volume '${selector}' not found`)
       }
       selected.set(selector, volume)
     }
@@ -350,7 +347,7 @@ export class VolumeService {
         if (volume.state === VolumeState.ERROR) {
           throw new ServiceUnavailableException({ message, code: 'engine_unavailable' })
         }
-        throw new ConflictException({ message, code: 'invalid_state' })
+        throw new ConflictException(message)
       }
     }
 

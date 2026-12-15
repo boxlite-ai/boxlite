@@ -105,20 +105,6 @@ func TestTunnelSessionLookup(t *testing.T) {
 	}
 }
 
-func TestOversizedLoginHandoff(t *testing.T) {
-	p, grant := privateAuthProxy(t)
-	address, pkce := loginTestCallback(t, p, nil)
-	apiFixture(t, p, func(w http.ResponseWriter, r *http.Request) {
-		if !strings.HasSuffix(r.URL.Path, "/session") {
-			t.Errorf("unexpected API request %s", r.URL.Path)
-		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"grant": grant, "userId": strings.Repeat("u", 4000)})
-	})
-	ctx, w := loginContext(address, pkce)
-	p.AuthCallback(ctx)
-	checkLoginError(t, w, 500, "internal")
-}
-
 func TestHandoffConsumptionFailure(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
@@ -184,7 +170,7 @@ func TestFinalAccessRecheck(t *testing.T) {
 // The session lookup answers a valid grant other than the one the login
 // started with: the tunnel changed under the login, which is a refusal. A
 // missing user or malformed grant is a bad gateway.
-func TestLoginSessionGrantChanged(t *testing.T) {
+func TestLoginSessionResponse(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		change func(*tunnelGrant)
@@ -194,6 +180,7 @@ func TestLoginSessionGrantChanged(t *testing.T) {
 	}{
 		{"changed grant", func(grant *tunnelGrant) { grant.Generation++ }, "owner", http.StatusForbidden, "permission_denied"},
 		{"changed grant id", func(grant *tunnelGrant) { grant.ID = "other-grant" }, "owner", http.StatusForbidden, "permission_denied"},
+		{"oversized handoff", func(*tunnelGrant) {}, strings.Repeat("u", 4000), http.StatusInternalServerError, "internal"},
 		{"no user", func(*tunnelGrant) {}, "", http.StatusBadGateway, "upstream_unavailable"},
 		{"missing grant id", func(grant *tunnelGrant) { grant.ID = "" }, "owner", http.StatusBadGateway, "upstream_unavailable"},
 		{"invalid generation", func(grant *tunnelGrant) { grant.Generation = 0 }, "owner", http.StatusBadGateway, "upstream_unavailable"},
@@ -205,7 +192,10 @@ func TestLoginSessionGrantChanged(t *testing.T) {
 			address, pkce := loginTestCallback(t, p, nil)
 			answered := *grant
 			tc.change(&answered)
-			apiFixture(t, p, func(w http.ResponseWriter, _ *http.Request) {
+			apiFixture(t, p, func(w http.ResponseWriter, r *http.Request) {
+				if !strings.HasSuffix(r.URL.Path, "/session") {
+					t.Errorf("unexpected API request %s", r.URL.Path)
+				}
 				_ = json.NewEncoder(w).Encode(map[string]any{"grant": answered, "userId": tc.user})
 			})
 			ctx, w := loginContext(address, pkce)

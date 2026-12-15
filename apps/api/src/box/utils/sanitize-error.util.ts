@@ -5,6 +5,7 @@
  */
 
 import { reportedOutage } from '../../exceptions/dependency-outage.exception'
+import { STALE_JOB_ERROR_REASON } from '../constants/box.constants'
 import { withoutRegistryProxy } from '../../image/utils/image-ref.util'
 
 const FILESTORE_PREPARE_PREFIX =
@@ -52,7 +53,7 @@ export function sanitizeBoxError(error: any): BoxFailure {
     recoverable,
     errorReason:
       typeof errorReason === 'string' ? withoutFilestoreMountTarget(withoutRegistryProxy(errorReason)) : errorReason,
-    code,
+    code: error === STALE_JOB_ERROR_REASON ? 'engine_unavailable' : code,
     runnerReported,
   }
 }
@@ -92,7 +93,7 @@ function parseBoxError(error: any): BoxFailure {
       recoverable: report.recoverable,
       errorReason: report.errorReason,
       code: typeof report.code === 'string' ? report.code : undefined,
-      runnerReported: typeof report.runnerReported === 'boolean' ? report.runnerReported : true,
+      runnerReported: true,
     }
   }
   // Preserve unrecognized JSON verbatim, including gateway bodies with a message.

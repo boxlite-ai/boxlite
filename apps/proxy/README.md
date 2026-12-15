@@ -174,17 +174,14 @@ when the box and its service come up within 30 seconds
    that arrives during this window gets `502` on its first dial, not `box_not_running`, so it
    joins the wake in progress for that box rather than failing. The wake lasts as long as the
    shared poll, so it stays joinable even after the request that started it hangs up.
-5. A readiness response of 400, 403, 404, 408, 409, 422, or 429 stops the wake immediately, and so
-   does a refusal of the proxy's own credential, a typed 500 server failure, or a classified failure
-   attributed to a Box (`boxId` or `recoverable` present). For other ambiguous failures, the
-   proxy keeps polling because the start may have succeeded. If the port stays closed, the proxy
-   returns the readiness error when available. The readiness HTTP request allows a short grace past
-   the 30-second wake budget so an API `408 timeout` arrives instead of being cut off early.
-6. If the guest port opens within the budget, the proxy serves the request. If startup is still
-   in progress after 30 seconds, the proxy returns `503 box_starting` with `Retry-After: 3`.
-   If the readiness request failed unexpectedly and the port stayed closed, it returns
-   `503 upstream_unavailable`, or `504 timeout` when that request ran out of time, with the
-   same retry header.
+5. A readiness response of 400, 403, 404, 408, 409, 422, or 429 stops the wake immediately.
+   So does a proxy credential refusal, a classified internal error, or a classified failure
+   with `boxId` or `recoverable`. Otherwise the proxy keeps polling because the start may
+   have succeeded. Readiness and port polling share a 30-second deadline. The proxy forwards
+   an API `408 timeout` received before that deadline, including progress and `Retry-After`.
+   If the API never answers, the proxy returns `504 timeout`.
+6. If the port opens, the proxy serves the request. If it stays closed, the proxy returns
+   the readiness error when available. See [Failure responses](#failure-responses) for retries.
 
 Only a port that passed the tunnel check reaches this path, so an undeclared port never wakes a
 box.
@@ -252,55 +249,37 @@ cannot change logs already written by the edge.
 
 ## Failure responses
 
-| Situation                                                  | HTTP or WebSocket                                                   | `CONNECT`                    |
-| ---------------------------------------------------------- | ------------------------------------------------------------------- | ---------------------------- |
-| The API refuses the Box owner for a negative balance | `403 insufficient_balance` · `Insufficient balance. Top up your organization to continue.` | Same response |
-| The preview authority, port, or encoded Box ID is malformed | `400 invalid_argument` · message describes the invalid input | `400 invalid_argument` · `invalid tunnel host` or `invalid tunnel box ID` |
-| The Box has inbound access disabled | `403 permission_denied` · `box inbound access is disabled` | Same response |
-| The Box is missing or hidden from the caller | `404 not_found` · `box not found` or the API's message | Same response |
-| The domain has no reachable binding or the port has no active tunnel | `404 not_found` · `not found: domain not found` or `tunnel not found` | `404 not_found` · `tunnel not found` |
-| A private tunnel receives no usable credential | `302` to OIDC for HTML navigation when OIDC is configured, otherwise `401 unauthenticated` · `private tunnel requires an API key, JWT, or access token` | `401 unauthenticated` · `private tunnel requires an API key, JWT, or access token` |
-| A private tunnel receives an invalid credential or a rechecked session grant has changed | `401 unauthenticated` · `invalid tunnel token`, `invalid platform credential`, or `tunnel session changed` | Same response |
-| An access token parameter is malformed or the caller supplies conflicting credentials | `400 invalid_argument` · `invalid tunnel token parameter`, `invalid tunnel token`, or `ambiguous tunnel credentials` | Same response |
-| A cookie-authenticated cross-origin request is denied | `403 permission_denied` · `cross-origin tunnel session denied` | Same response |
-| The inbound mode lookup is unavailable after retries | `503 upstream_unavailable` · `box inbound mode unavailable` or the API's message | Same response |
-| The API rejects the proxy's credential during inbound, Runner, or readiness lookup | `503 upstream_unavailable` · `box inbound mode unavailable`, `runner lookup unavailable`, or `box readiness unavailable` | Same response, without `Retry-After` on the readiness path |
-| The inbound lookup returns an unreadable or invalid mode | `502 upstream_unavailable` · `invalid box inbound mode response`, or `504 timeout` with that message on a read deadline | Same response |
-| The domain, tunnel access, or bearer validation lookup fails | `502 upstream_unavailable` · the domain lookup error, `tunnel access unavailable`, `invalid tunnel access response`, or `platform authorization unavailable`. A typed deadline returns `504 timeout` with the same message | Same status and code. A domain lookup error uses `tunnel access unavailable` |
-| A readiness request reports a suspended organization | `403 permission_denied` · `Organization is suspended` | Same response |
-| The Box is stopped with auto-resume disabled or is in a state that prevents resume | `409 invalid_state` or `409 stopped` · the API's message, such as `Box <id> has auto-resume disabled` | Same response |
-| The API reports an engine or internal Box failure | `503 engine_unavailable` for a temporary engine failure or `500 internal` for an internal or unclassified failure · the API's message and `boxId` when supplied | Same response |
-| The API reports a customer-attributed Box failure | `400 invalid_argument`, `409 invalid_state`, `422 image_pull_failed`, or `429 resource_exhausted` · the API's message and `boxId` when supplied | Same response |
-| The API reports a non-initializing `UNKNOWN` state | `503 upstream_unavailable` · `Box <id> cannot be resumed (state: unknown)` | Same response |
-| The API finishes its readiness wait before the Box is ready | `408 timeout` · the API's message and `boxId` when supplied | Same response |
-| The readiness request fails unexpectedly and the port stays closed until the wake budget ends | `503 upstream_unavailable` · `box readiness unavailable`, with `Retry-After: 3` | Same response |
-| The readiness request runs out of time within the wake budget and the port stays closed | `504 timeout` · `box readiness unavailable`, with `Retry-After: 3` | Same response |
-| The wake budget ends while startup is still in progress | `503 box_starting` · `box is starting; retry shortly`, with `Retry-After: 3` | Same response |
-| The runner or a running Box's port is unreachable | `502 upstream_unavailable` · `box unreachable` | Same response |
-| The proxy times out opening the Runner tunnel | `504 timeout` · `box unreachable` | Same response |
-| The proxy times out waiting for guest HTTP response headers | `504 timeout` · `box unreachable` | Guest HTTP headers are carried inside the open tunnel |
-| The proxy cannot create or renew a browser tunnel session | `500 internal` · `cannot create tunnel session` or `cannot renew tunnel session` | `CONNECT` does not issue or renew browser sessions |
-| The server cannot hand the HTTP connection to the tunnel handler | Not applicable | `500 internal` · `connection hijacking unavailable` |
-| Client connection takeover or the opening handshake fails during transport | Not applicable | The connection closes and the proxy logs a transport failure event without an HTTP status |
+HTTP, WebSocket upgrades and `CONNECT` return JSON with `message` and `code` on refusal.
+`CONNECT` also sends `X-BoxLite-Error-Code` before opening the tunnel. After takeover,
+a transport failure closes the connection and the proxy logs the failure. A guest HTTP
+header timeout returns `504 timeout` on the HTTP path. With `CONNECT`, the client reads
+those headers inside the open tunnel.
 
-HTTP and WebSocket refusals and pre-tunnel `CONNECT` refusals carry a JSON body with `message`
-and `code`. Before the tunnel opens, `CONNECT` refusals also include the code in the
-`X-BoxLite-Error-Code` header. Once the tunnel opens,
-the proxy passes bytes through the tunnel. Inbound and tunnel authorization refusals occur before
-the proxy wakes the Box or records activity.
+See [Cloud request failures](../../docs/reference/errors.md#cloud-request-failures) for
+Box failure codes, readiness details and recovery steps. The proxy forwards the API's
+`Retry-After` on classified readiness failures. Access checks precede wake and activity recording.
 
-The proxy forwards the API's `Retry-After`, `recoverable`, and `progress` on typed readiness failures and `jobStatus` on failed deletions.
+| Situation | Response |
+| --- | --- |
+| Malformed host, port, Box ID or conflicting credentials | `400 invalid_argument` |
+| Missing private tunnel credentials | `401 unauthenticated`, except HTML navigation redirects to OIDC when configured |
+| Invalid token, invalid platform credential or changed session | `401 unauthenticated` |
+| Disabled inbound access, suspended organization or cross-origin cookie request | `403 permission_denied` |
+| Missing or hidden Box, unbound domain or undeclared port | `404 not_found` |
+| Auto-resume disabled or current state prevents resume | `409 invalid_state` or `409 stopped` |
+| Inbound lookup exhausted its retries or the API rejected the proxy's credential | `503 upstream_unavailable` without a retry hint for readiness credential refusals |
+| Invalid inbound mode, failed domain, tunnel or bearer lookup, or unreachable guest | `502 upstream_unavailable`, or `504 timeout` on a deadline |
+| Wake budget exhausted with the guest port closed | `503 box_starting` while starting, `503 upstream_unavailable` on an unclassified readiness failure, or `504 timeout` on a readiness deadline. Each carries `Retry-After: 3`. |
+| Browser session creation or renewal fails, or the server cannot take over a `CONNECT` socket | `500 internal` |
 
-The proxy distinguishes ProxyGuard's service-credential rejection from a
-suspended organization by matching the API message `Proxy credentials required`.
+The proxy recognizes the API message `Proxy credentials required` as a service credential
+failure. A visitor cannot fix it by signing in again.
 
-The browser login routes use the same JSON fields. Invalid login arguments return
-`400 invalid_argument`. Browser-state mismatches, rejected authorization codes, and missing or
-expired handoff tickets return `401 unauthenticated`. A session lookup that answers a grant
-other than the one the login started with returns `403 permission_denied`, and a final access
-check can return `403 permission_denied` or `404 not_found`. OIDC and handoff dependency failures
-return `502 upstream_unavailable`, explicit deadlines return `504 timeout`, and encoding failures
-return `500 internal`.
+Browser login returns `400` for invalid arguments and `403` for changed grants.
+Browser-state mismatches, rejected authorization codes and missing or expired handoff
+tickets return `401`.
+The final access check can also return `404`. OIDC and handoff failures return `502`,
+explicit deadlines return `504`, and encoding failures return `500`.
 
 ## Organization billing admission
 

@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { boxApiFailure } from '../../../test/http-failure'
 import { ForbiddenException, NotFoundException } from '@nestjs/common'
 import { plainToInstance } from 'class-transformer'
 import { BoxService } from './box.service'
@@ -631,7 +632,7 @@ describe('BoxService inbound defaults', () => {
       }),
     )
 
-    await expect(service.create({ name, image: 'alpine' }, activeOrg, Context.user())).rejects.toMatchObject({
+    expect(await boxApiFailure(service.create({ name, image: 'alpine' }, activeOrg, Context.user()))).toMatchObject({
       status,
       response: { code },
     })
@@ -2759,7 +2760,7 @@ describe('BoxService lifecycle errors', () => {
     [{ pending: true }, 409, 'invalid_state'],
     [{ state: BoxState.ERROR, failureCode: 'engine_unavailable' }, 503, 'engine_unavailable'],
   ])('distinguishes corrupt, pending and failed starts for %p', async (state, status, code) => {
-    await expect(serviceFor({ ...box, ...state }).start(box.id, activeOrg, ctx)).rejects.toMatchObject({
+    expect(await boxApiFailure(serviceFor({ ...box, ...state }).start(box.id, activeOrg, ctx))).toMatchObject({
       status,
       response: { code },
     })
@@ -2826,7 +2827,7 @@ describe('BoxService lifecycle errors', () => {
 
   it('answers a destroyed Box as not found, whatever its deletion job says', async () => {
     const service = serviceFor({ ...box, state: BoxState.DESTROYED }, { status: JobStatus.FAILED })
-    await expect(service.destroy(box.id, activeOrg.id, ctx, 'id')).rejects.toMatchObject({
+    expect(await boxApiFailure(service.destroy(box.id, activeOrg.id, ctx, 'id'))).toMatchObject({
       status: 404,
       response: { code: 'not_found' },
     })

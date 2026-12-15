@@ -1,3 +1,4 @@
+import { boxApiFailure } from '../../../test/http-failure'
 import { BadRequestError } from '../../exceptions/bad-request.exception'
 import { Logger, ServiceUnavailableException } from '@nestjs/common'
 import { FilestoreInstanceResolver, type FilestoreInstanceLookup } from './filestore-instance.resolver'
@@ -45,7 +46,7 @@ describe('FilestoreInstanceResolver', () => {
     const resolution = resolver.resolve('other', 'request')
 
     await expect(resolution).rejects.toBeInstanceOf(BadRequestError)
-    await expect(resolution).rejects.toMatchObject({ status: 400 })
+    expect(await boxApiFailure(resolution)).toMatchObject({ status: 400, response: { code: 'invalid_argument' } })
   })
 
   it('maps an unknown configured instance to 503', async () => {
@@ -53,7 +54,7 @@ describe('FilestoreInstanceResolver', () => {
     const resolution = resolver.resolve('other', 'configured')
 
     await expect(resolution).rejects.toBeInstanceOf(ServiceUnavailableException)
-    await expect(resolution).rejects.toMatchObject({ status: 503, response: { code: 'upstream_unavailable' } })
+    expect(await boxApiFailure(resolution)).toMatchObject({ status: 503, response: { code: 'upstream_unavailable' } })
   })
 
   it('logs unknown and unusable instances with stable error codes', async () => {
@@ -189,11 +190,9 @@ describe('FilestoreInstanceResolver', () => {
     const configService = { getOrThrow: jest.fn().mockReturnValue(config) }
     const resolver = new FilestoreInstanceResolver(configService as never, clientFactory)
 
-    await expect(resolver.resolve('ml-scratch', 'configured')).rejects.toMatchObject({
-      status: 503,
-      response: { code: 'upstream_unavailable' },
-      cause: credentialFailure,
-    })
+    const resolution = resolver.resolve('ml-scratch', 'configured')
+    await expect(resolution).rejects.toMatchObject({ cause: credentialFailure })
+    expect(await boxApiFailure(resolution)).toMatchObject({ status: 503, response: { code: 'upstream_unavailable' } })
     expect(failedClient.getInstance).not.toHaveBeenCalled()
 
     await expect(resolver.resolve('ml-scratch', 'configured')).resolves.toEqual({

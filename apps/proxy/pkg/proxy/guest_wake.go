@@ -24,10 +24,6 @@ const (
 	guestDialRetryInterval = 500 * time.Millisecond
 	boxStartingRetryAfter  = "3"
 	runnerBoxNotRunning    = "box_not_running"
-	// ensureReadyMaxGrace gives the API's readiness call headroom beyond
-	// guestWakeBudget so its 408 timeout (with boxId/progress) arrives instead
-	// of being cut off by a proxy-side deadline race.
-	ensureReadyMaxGrace = 5 * time.Second
 )
 
 var (
@@ -190,11 +186,8 @@ func (p *Proxy) wakeBox(ctx context.Context, boxID string, deadline time.Time) e
 		key += ":replacement"
 	}
 	result := p.wakeGroup.DoChan(key, func() (any, error) {
-		// Detached so one client hanging up does not fail the others. Allow a
-		// short grace past deadline so the API's own readiness timeout (408)
-		// can arrive before the proxy cancels the HTTP call.
-		grace := min(ensureReadyMaxGrace, guestWakeBudget/2)
-		wakeCtx, cancel := context.WithDeadline(context.WithoutCancel(ctx), deadline.Add(grace))
+		// Detached so one client hanging up does not fail the others.
+		wakeCtx, cancel := context.WithDeadline(context.WithoutCancel(ctx), deadline)
 		defer cancel()
 		return nil, p.requestEnsureReady(wakeCtx, boxID)
 	})

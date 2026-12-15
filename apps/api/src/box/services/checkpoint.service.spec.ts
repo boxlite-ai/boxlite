@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+import { boxApiFailure } from '../../../test/http-failure'
 import { CheckpointService } from './checkpoint.service'
 import { Box } from '../entities/box.entity'
 import { BoxState } from '../enums/box-state.enum'
@@ -110,8 +111,6 @@ it.each([
     {} as never,
   )
 
-  await expect(service.createBox({ id: 'org-1' } as Organization, 'cp-1', undefined, undefined)).rejects.toMatchObject({
-    status,
-    response: { code },
-  })
+  const creation = service.createBox({ id: 'org-1' } as Organization, 'cp-1', undefined, undefined)
+  expect(await boxApiFailure(creation)).toMatchObject({ status, response: { code } })
 })

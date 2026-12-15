@@ -55,9 +55,7 @@ export class FilestoreInstanceResolver {
 
   select(volumeId: string): FilestoreInstanceConfig {
     const instances = this.configService.getOrThrow('volume.filestoreInstances').instances
-    if (!instances.length) {
-      throw new ServiceUnavailableException({ message: 'Filestore is not configured', code: 'upstream_unavailable' })
-    }
+    if (!instances.length) throw new ServiceUnavailableException('Filestore is not configured')
 
     const sorted = [...instances].sort((left, right) =>
       left.instance === right.instance ? 0 : left.instance < right.instance ? -1 : 1,
@@ -72,9 +70,7 @@ export class FilestoreInstanceResolver {
     if (!configured) {
       const reason = `unknown Filestore instance '${instanceName}'`
       this.logResolutionFailure('FILESTORE_INSTANCE_UNKNOWN', instanceName, source, undefined, reason)
-      throw source === 'request'
-        ? new BadRequestError(reason)
-        : new ServiceUnavailableException({ message: reason, code: 'upstream_unavailable' })
+      throw source === 'request' ? new BadRequestError(reason) : new ServiceUnavailableException(reason)
     }
 
     const resourceName = `projects/${configured.projectId}/locations/${configured.zone}/instances/${instanceName}`
@@ -108,13 +104,9 @@ export class FilestoreInstanceResolver {
       if (this.isNotFound(error)) {
         throw source === 'request'
           ? new BadRequestError(`Filestore instance '${resourceName}' was not found`, { cause: error })
-          : new ServiceUnavailableException(
-              {
-                message: `Configured Filestore instance '${resourceName}' was not found`,
-                code: 'upstream_unavailable',
-              },
-              { cause: error },
-            )
+          : new ServiceUnavailableException(`Configured Filestore instance '${resourceName}' was not found`, {
+              cause: error,
+            })
       }
       this.logger.error({
         event: 'filestore_lookup_failed',
@@ -125,11 +117,10 @@ export class FilestoreInstanceResolver {
         message: error instanceof Error ? error.message : String(error),
       })
       throw new ServiceUnavailableException(
+        `Could not look up Filestore instance '${instanceName}' (${resourceName}): ${this.gcpErrorDetail(error)}`,
         {
-          message: `Could not look up Filestore instance '${instanceName}' (${resourceName}): ${this.gcpErrorDetail(error)}`,
-          code: 'upstream_unavailable',
+          cause: error,
         },
-        { cause: error },
       )
     }
     return this.mountTarget(instance, source, resourceName)
@@ -179,9 +170,7 @@ export class FilestoreInstanceResolver {
     const message = `Filestore instance ${resourceName} ${reason}`
     const instanceName = resourceName.split('/').at(-1) ?? resourceName
     this.logResolutionFailure('FILESTORE_INSTANCE_UNUSABLE', instanceName, source, resourceName, message)
-    return source === 'request'
-      ? new BadRequestError(message)
-      : new ServiceUnavailableException({ message, code: 'upstream_unavailable' })
+    return source === 'request' ? new BadRequestError(message) : new ServiceUnavailableException(message)
   }
 
   private logResolutionFailure(

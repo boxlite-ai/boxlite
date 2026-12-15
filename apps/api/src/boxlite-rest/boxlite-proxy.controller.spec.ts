@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { boxApiFailure } from '../../test/http-failure'
 import { billingAdmission } from '../box/services/billing-admission'
 import { EventEmitter } from 'node:events'
 import { ForbiddenException, HttpStatus, Logger, NotFoundException, RequestMethod } from '@nestjs/common'
@@ -88,10 +89,14 @@ describe('BoxliteProxyController', () => {
       const { controller, boxService, autoResume, proxyHandler } = makeHarness()
       const res = Object.assign(new EventEmitter(), { setHeader: jest.fn() })
 
-      const refusal = controller
-        .proxyExec(activeAuth as never, 'public-box', { url: '/exec', method } as never, res as never, jest.fn())
-        .catch((error: unknown) => error)
-      await expect(refusal).resolves.toMatchObject({
+      const refusal = controller.proxyExec(
+        activeAuth as never,
+        'public-box',
+        { url: '/exec', method } as never,
+        res as never,
+        jest.fn(),
+      )
+      expect(await boxApiFailure(refusal)).toMatchObject({
         status: 405,
         response: { message: `Exec accepts POST only, not ${method}`, code: 'invalid_argument' },
       })
@@ -108,7 +113,7 @@ describe('BoxliteProxyController', () => {
     const { controller, boxService, autoResume, proxyHandler } = makeHarness()
     boxService.findOneByIdOrName.mockResolvedValue(undefined)
 
-    await expect(postExec(controller, 'missing-box')).rejects.toMatchObject({
+    expect(await boxApiFailure(postExec(controller, 'missing-box'))).toMatchObject({
       status: 404,
       response: { code: 'not_found' },
     })
@@ -193,10 +198,9 @@ describe('BoxliteProxyController', () => {
       desiredState: 'stopped',
     } as never)
 
-    await expect(postExec(controller, 'mybox')).rejects.toMatchObject({
+    expect(await boxApiFailure(postExec(controller, 'mybox'))).toMatchObject({
       status: 409,
-      response: { code: 'invalid_state' },
-      message: expect.stringContaining('auto-resume is disabled'),
+      response: { code: 'invalid_state', message: expect.stringContaining('auto-resume is disabled') },
     })
     expect(autoResume.ensureReady).not.toHaveBeenCalled()
     expect(proxyHandler).not.toHaveBeenCalled()
@@ -237,7 +241,7 @@ describe('BoxliteProxyController', () => {
     async (runner) => {
       const h = makeHarness()
       h.runnerService.findOne.mockResolvedValue(runner as never)
-      await expect(postExec(h.controller, 'mybox')).rejects.toMatchObject({
+      expect(await boxApiFailure(postExec(h.controller, 'mybox'))).toMatchObject({
         status: 500,
         response: { code: 'internal' },
       })
@@ -821,15 +825,14 @@ describe('BoxliteProxyController', () => {
         capabilities,
       })
 
-      await expect(
-        controller.proxyExec(
-          activeAuth as never,
-          'mybox',
-          { method: 'POST', body: { sync: true } } as never,
-          new EventEmitter() as never,
-          jest.fn(),
-        ),
-      ).rejects.toMatchObject({ status: 501, response: expect.objectContaining({ code: 'unsupported' }) })
+      const refusal = controller.proxyExec(
+        activeAuth as never,
+        'mybox',
+        { method: 'POST', body: { sync: true } } as never,
+        new EventEmitter() as never,
+        jest.fn(),
+      )
+      expect(await boxApiFailure(refusal)).toMatchObject({ status: 501, response: { code: 'unsupported' } })
       expect(proxyHandler).not.toHaveBeenCalled()
     },
   )

@@ -69,6 +69,7 @@ import { trackReplayUpstream } from './request-replay-response'
 import { AgentRoute, createAgentProxy } from './agent-proxy'
 import { startTimedOperation, TimedOperation, withResponseInstrumentation } from '../common/decorators/otel.decorator'
 import { BoxReadinessError } from '../box/errors/box-readiness.error'
+import { RunnerErrorBody } from './runner-error-body'
 import {
   runnerResponseError,
   runnerTransportError,
@@ -76,6 +77,7 @@ import {
 } from '../exceptions/dependency-outage.exception'
 
 const RUNNER_ROUTE = Symbol('runnerRoute')
+const EXECUTION_RUNNER_PATH = /^\/v1\/boxes\/[^/]+\/(?:exec|executions)(?:\/|$)/
 type RunnerProxyRequest = Request & {
   [RUNNER_ROUTE]: {
     target: string
@@ -85,7 +87,6 @@ type RunnerProxyRequest = Request & {
     timeout: number
     boxId: string
     context: TelemetryContext
-    keepRunnerEnvelope: boolean
   }
 }
 
@@ -103,10 +104,7 @@ function isSyncExecRequest(body: unknown): boolean {
 
 function requireSyncExecCapability(runner: Runner, boxId: string): void {
   if (!runner.capabilities?.includes(SYNC_EXEC_CAPABILITY)) {
-    throw new NotImplementedException({
-      message: `Runner for box ${boxId} does not support synchronous exec`,
-      code: 'unsupported',
-    })
+    throw new NotImplementedException(`Runner for box ${boxId} does not support synchronous exec`)
   }
 }
 
@@ -115,15 +113,8 @@ function requireSyncExecCapability(runner: Runner, boxId: string): void {
 function requireExecReady(box: Box, boxId: string): void {
   if (!box.autoResume && (reportedBoxState(box) !== BoxState.STARTED || box.desiredState !== BoxDesiredState.STARTED)) {
     if (box.state === BoxState.ERROR) throw new BoxReadinessError(box, box.id)
-    throw new ConflictException({
-      message: `Box ${boxId} is not running and auto-resume is disabled; start it first`,
-      code: 'invalid_state',
-    })
+    throw new ConflictException(`Box ${boxId} is not running and auto-resume is disabled; start it first`)
   }
-}
-
-function isErrorRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
 async function respondToRunnerError(
@@ -132,17 +123,14 @@ async function respondToRunnerError(
   syncExec: boolean,
   keepRunnerEnvelope: boolean,
 ): Promise<void> {
-  const chunks: Buffer[] = []
-  let size = 0
-  const limit = 64 * 1024
+  const body = new RunnerErrorBody()
   const abortUpstream = () => {
     if (!upstream.destroyed) upstream.destroy()
   }
   response.once('close', abortUpstream)
   try {
     for await (const chunk of upstream as AsyncIterable<Buffer>) {
-      size += chunk.length
-      if (size <= limit) chunks.push(chunk)
+      body.append(chunk)
     }
   } catch (error) {
     if (!response.headersSent && !response.destroyed) {
@@ -154,16 +142,7 @@ async function respondToRunnerError(
     response.off('close', abortUpstream)
   }
   if (response.headersSent || response.destroyed) return
-  let payload: { message?: unknown; code?: unknown; boxId?: unknown; error?: unknown } = {}
-  if (size <= limit) {
-    try {
-      payload = JSON.parse(Buffer.concat(chunks, size).toString()) ?? {}
-    } catch {
-      // A legacy Runner may send a text error body.
-    }
-  }
-  const envelope = isErrorRecord(payload.error) ? payload.error : undefined
-  const detail = envelope ?? payload
+  const { payload, envelope, detail, message, legacy } = body.parse()
   const failure = runnerResponseError(upstream.statusCode ?? 502, detail.code)
   const { code } = failure
   const status = syncExec && failure.status === 400 && code === 'unsupported' ? 501 : failure.status
@@ -185,14 +164,12 @@ async function respondToRunnerError(
   // File, metrics and SSH routes declare the Runner's envelope, which names the class where clients
   // read it. A valid one is answered as given; exec routes and every other answer take the hosted shape.
   if (keepRunnerEnvelope && envelope && code === detail.code && typeof detail.message === 'string') {
-    response.status(status).json({ ...payload, error: envelope })
+    response.status(status).json(payload)
     return
   }
-  const message =
-    typeof detail.message === 'string' ? detail.message : typeof payload.error === 'string' ? payload.error : fallback
   response.status(status).json({
     error: fallback,
-    message,
+    message: message ?? legacy ?? fallback,
     code,
     ...(typeof detail.boxId === 'string' ? { boxId: detail.boxId } : {}),
   })
@@ -348,7 +325,7 @@ export class BoxliteProxyController {
             upstream,
             res,
             req[RUNNER_ROUTE].path.endsWith('/exec') && isSyncExecRequest(req.body),
-            req[RUNNER_ROUTE].keepRunnerEnvelope,
+            !EXECUTION_RUNNER_PATH.test(req[RUNNER_ROUTE].path),
           )
         })
         const apiKey = req[RUNNER_ROUTE].apiKey
@@ -518,12 +495,7 @@ export class BoxliteProxyController {
     // Whatever the verb, the Runner would start the command and wake the Box: refuse before any guest work.
     if (req.method !== 'POST') {
       res.setHeader('Allow', 'POST')
-      throw noEffect(
-        new MethodNotAllowedException({
-          message: `Exec accepts POST only, not ${req.method}`,
-          code: 'invalid_argument',
-        }),
-      )
+      throw noEffect(new MethodNotAllowedException(`Exec accepts POST only, not ${req.method}`))
     }
     return withResponseInstrumentation(
       'box.exec.http',
@@ -698,12 +670,7 @@ export class BoxliteProxyController {
       res,
       next,
       GUEST_WORK,
-      {
-        proxyTimeoutMs: 0,
-        transfer: true,
-        operation: req.method === 'PUT' ? 'box.file_upload' : undefined,
-        keepRunnerEnvelope: true,
-      },
+      { proxyTimeoutMs: 0, transfer: true, operation: req.method === 'PUT' ? 'box.file_upload' : undefined },
     )
   }
 
@@ -723,7 +690,6 @@ export class BoxliteProxyController {
       res,
       next,
       OBSERVATION_ONLY,
-      { keepRunnerEnvelope: true },
     )
   }
 
@@ -753,7 +719,7 @@ export class BoxliteProxyController {
       res,
       next,
       USER_OPERATION,
-      { admit: refuseImplicitSshStart, keepRunnerEnvelope: true },
+      { admit: refuseImplicitSshStart },
     )
   }
 
@@ -773,7 +739,7 @@ export class BoxliteProxyController {
       res,
       next,
       OBSERVATION_ONLY,
-      { admit: requireSshObservable, keepRunnerEnvelope: true },
+      { admit: requireSshObservable },
     )
   }
 
@@ -801,7 +767,7 @@ export class BoxliteProxyController {
       res,
       next,
       OBSERVATION_ONLY,
-      { admit: requireSshRunning, keepRunnerEnvelope: true },
+      { admit: requireSshRunning },
     )
   }
 
@@ -829,7 +795,7 @@ export class BoxliteProxyController {
       res,
       next,
       OBSERVATION_ONLY,
-      { admit: requireSshRunning, keepRunnerEnvelope: true },
+      { admit: requireSshRunning },
     )
   }
 
@@ -934,7 +900,6 @@ export class BoxliteProxyController {
       admitRunner?: (runner: Runner, boxId: string) => void
       operation?: ProxiedOperation
       transfer?: boolean
-      keepRunnerEnvelope?: boolean
     },
   ) {
     if (res.destroyed || res.writableEnded) return
@@ -983,7 +948,6 @@ export class BoxliteProxyController {
       operation?: ProxiedOperation
       transfer?: boolean
       agent?: boolean
-      keepRunnerEnvelope?: boolean
     },
   ) {
     let fromExecSnapshot = false
@@ -999,7 +963,7 @@ export class BoxliteProxyController {
       return this.boxService.findOneByIdOrName(boxId, authContext.organizationId)
     })()
     if (!box) {
-      throw noEffect(new NotFoundException({ message: `Box ${boxId} not found`, code: 'not_found' }))
+      throw noEffect(new NotFoundException(`Box ${boxId} not found`))
     }
     // Before resume or dispatch: the refusal is no effect, so a keyed request
     // can retry once the Box is admitted.
@@ -1008,7 +972,7 @@ export class BoxliteProxyController {
     }
 
     const path = targetPathForRunnerBox(box.id)
-    const execution = /^\/v1\/boxes\/[^/]+\/(?:exec|executions)(?:\/|$)/.test(path)
+    const execution = EXECUTION_RUNNER_PATH.test(path)
 
     req[AUDIT_TARGET_ID] = box.id
     if (policy.guestWork) billingAdmission.assertAllowed(box.organizationId)
@@ -1092,15 +1056,12 @@ export class BoxliteProxyController {
     const runner = await runnerLookup
     if (opts?.agent && res.destroyed) return
     if (!runner) {
-      throw new InternalServerErrorException({ message: `Runner for box ${boxId} not found`, code: 'internal' })
+      throw new InternalServerErrorException(`Runner for box ${boxId} not found`)
     }
 
     const targetUrl = runner.apiUrl || runner.proxyUrl
     if (!targetUrl) {
-      throw new InternalServerErrorException({
-        message: `Runner endpoint for box ${boxId} not found`,
-        code: 'internal',
-      })
+      throw new InternalServerErrorException(`Runner endpoint for box ${boxId} not found`)
     }
     opts?.admitRunner?.(runner, boxId)
 
@@ -1114,7 +1075,6 @@ export class BoxliteProxyController {
         timeout: opts?.proxyTimeoutMs ?? 5 * 60 * 1000,
         boxId: box.id,
         context: parentContext,
-        keepRunnerEnvelope: opts?.keepRunnerEnvelope === true,
       },
     })
     return request

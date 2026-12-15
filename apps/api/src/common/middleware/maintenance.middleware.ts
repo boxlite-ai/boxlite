@@ -23,7 +23,6 @@ export class MaintenanceMiddleware implements NestMiddleware {
           statusCode: HttpStatus.SERVICE_UNAVAILABLE,
           message: `Service is currently under maintenance. Check ${STATUS_PAGE_URL} for updates, or try again later.`,
           error: 'Service Unavailable',
-          code: 'upstream_unavailable',
         },
         HttpStatus.SERVICE_UNAVAILABLE,
       )

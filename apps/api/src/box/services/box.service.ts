@@ -392,7 +392,7 @@ export class BoxService {
 
   private assertLifecycleStatesValid(box: Box): void {
     if (!Object.values(BoxState).includes(box.state) || !Object.values(BoxDesiredState).includes(box.desiredState)) {
-      throw new InternalServerErrorException({ message: 'Box has an invalid stored lifecycle state', code: 'internal' })
+      throw new InternalServerErrorException('Box has an invalid stored lifecycle state')
     }
   }
 
@@ -744,12 +744,7 @@ export class BoxService {
       if (insertedBox.state === BoxState.STARTED) options.onStarted?.()
       return this.toBoxDto(insertedBox, { lastActivityAt: insertedBox.updatedAt, preparingImage: false })
     } catch (error) {
-      if (error.code === 'BS001') {
-        throw new ConflictException({
-          message: 'Referenced secret is being deleted or has been deleted',
-          code: 'invalid_state',
-        })
-      }
+      if (error.code === 'BS001') throw new ConflictException('Referenced secret is being deleted or has been deleted')
       if (createBoxDto.name && isBoxNameConflict(error)) {
         throw new ConflictException({
           message: `Box with name ${createBoxDto.name} already exists`,
@@ -757,10 +752,7 @@ export class BoxService {
         })
       }
       if (error.code === '23505') {
-        throw new ServiceUnavailableException({
-          message: 'Could not allocate a unique box name, please retry',
-          code: 'upstream_unavailable',
-        })
+        throw new ServiceUnavailableException('Could not allocate a unique box name, please retry')
       }
 
       throw error
@@ -787,7 +779,7 @@ export class BoxService {
     if (!warmPoolBox.runnerId) {
       // Pure check on the picked entity; before the reservation below so a
       // malformed pick cannot orphan its own quota reservation for a minute.
-      throw new InternalServerErrorException({ message: 'Runner not found for warm pool box', code: 'internal' })
+      throw new InternalServerErrorException('Runner not found for warm pool box')
     }
     otelTrace.getActiveSpan()?.setAttribute('box.runner_id', warmPoolBox.runnerId)
     let reservedLimit: number | undefined
@@ -956,7 +948,7 @@ export class BoxService {
    * refusal precedes every effect, so a keyed request may retry it. */
   assertCommerciallyAdmitted(box: Pick<Box, 'creationAdmission'>): void {
     if (!isBoxCommerciallyAdmitted(box)) {
-      throw noEffect(new ConflictException({ message: 'Box is not commercially admitted', code: 'invalid_state' }))
+      throw noEffect(new ConflictException('Box is not commercially admitted'))
     }
   }
 
@@ -1334,7 +1326,7 @@ export class BoxService {
     }
 
     if (!box) {
-      throw new NotFoundException({ message: `Box with ID or name ${boxIdOrName} not found`, code: 'not_found' })
+      throw new NotFoundException(`Box with ID or name ${boxIdOrName} not found`)
     }
     if (!returnDestroyed) await this.assertDeletionNotFailed(box)
 
@@ -1350,7 +1342,7 @@ export class BoxService {
     })
 
     if (!box) {
-      throw new NotFoundException({ message: `Box with ID ${boxId} not found`, code: 'not_found' })
+      throw new NotFoundException(`Box with ID ${boxId} not found`)
     }
     if (!returnDestroyed) await this.assertDeletionNotFailed(box)
 
@@ -1448,7 +1440,7 @@ export class BoxService {
     if (lookup === 'id-or-name') return this.findOneByIdOrName(id, organizationId, undefined, lockTimeoutMs)
     const box = await this.findOne(id, true)
     if (!organizationId || box.organizationId !== organizationId || box.state === BoxState.DESTROYED) {
-      throw new NotFoundException({ message: `Box with ID ${id} not found`, code: 'not_found' })
+      throw new NotFoundException(`Box with ID ${id} not found`)
     }
     await this.assertDeletionNotFailed(box)
     return box
@@ -1466,7 +1458,7 @@ export class BoxService {
       selected.organizationId,
     )
     if (box.state === BoxState.DESTROYED) {
-      throw new NotFoundException({ message: `Box with ID ${selected.id} not found`, code: 'not_found' })
+      throw new NotFoundException(`Box with ID ${selected.id} not found`)
     }
     await this.assertDeletionNotFailed(box)
 
@@ -1475,7 +1467,7 @@ export class BoxService {
       box.desiredState === BoxDesiredState.STARTED &&
       box.volumes?.some((volume) => volume.filestore)
     if (box.pending && !checkpointState?.activeJobId && !waitingFilestoreRestart) {
-      throw new ConflictException({ message: 'Box state change in progress', code: 'invalid_state' })
+      throw new ConflictException('Box state change in progress')
     }
 
     const updatedBox = checkpointState?.activeJobId
@@ -1510,7 +1502,7 @@ export class BoxService {
     const region = await this.regionService.findOne(box.region)
     if (!region) {
       this.logger.error(`Region ${box.region} for Box ${box.id} not found`)
-      throw new InternalServerErrorException({ message: 'Box region not found', code: 'internal' })
+      throw new InternalServerErrorException('Box region not found')
     }
 
     this.assertLifecycleStatesValid(box)
@@ -1522,15 +1514,15 @@ export class BoxService {
     this.assertBoxNotErrored(box)
 
     if (String(box.state) !== String(box.desiredState)) {
-      throw new ConflictException({ message: 'State change in progress', code: 'invalid_state' })
+      throw new ConflictException('State change in progress')
     }
 
     if (box.state !== BoxState.STOPPED) {
-      throw new ConflictException({ message: 'Box is not in valid state', code: 'invalid_state' })
+      throw new ConflictException('Box is not in valid state')
     }
 
     if (box.pending) {
-      throw new ConflictException({ message: 'Box state change in progress', code: 'invalid_state' })
+      throw new ConflictException('Box state change in progress')
     }
 
     this.organizationService.assertOrganizationIsNotSuspended(organization)
@@ -1610,15 +1602,15 @@ export class BoxService {
     this.assertBoxNotErrored(box)
 
     if (String(box.state) !== String(box.desiredState)) {
-      throw new ConflictException({ message: 'State change in progress', code: 'invalid_state' })
+      throw new ConflictException('State change in progress')
     }
 
     if (box.state !== BoxState.STARTED) {
-      throw new ConflictException({ message: 'Box is not started', code: 'invalid_state' })
+      throw new ConflictException('Box is not started')
     }
 
     if (box.pending) {
-      throw new ConflictException({ message: 'Box state change in progress', code: 'invalid_state' })
+      throw new ConflictException('Box state change in progress')
     }
 
     const updateData: Partial<Box> = {
@@ -1689,10 +1681,7 @@ export class BoxService {
         this.logger.warn(
           `Runner ${runner.id} mount-options probe failed; recovery remains retryable: ${probe.error.message}`,
         )
-        throw new ServiceUnavailableException({
-          message: 'VOLUME_MOUNT_OPTIONS_PROBE_UNAVAILABLE',
-          code: 'upstream_unavailable',
-        })
+        throw new ServiceUnavailableException('VOLUME_MOUNT_OPTIONS_PROBE_UNAVAILABLE')
       }
     }
 
@@ -1893,7 +1882,7 @@ export class BoxService {
       const region = await this.regionService.findOne(defaultRegionId)
       if (!region) {
         this.logger.error(`Default Region ${defaultRegionId} for organization ${organization.id} not found`)
-        throw new InternalServerErrorException({ message: 'Default region not found', code: 'internal' })
+        throw new InternalServerErrorException('Default region not found')
       }
       return region
     }

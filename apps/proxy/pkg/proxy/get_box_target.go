@@ -60,7 +60,7 @@ func (p *Proxy) GetProxyTarget(ctx *gin.Context) (*common_proxy.RequestTarget, e
 			return nil, err
 		}
 		if errors.Is(err, errAppDomainNotFound) {
-			ctx.Error(proxyFailure(http.StatusNotFound, "not found: "+err.Error()))
+			ctx.Error(common_errors.NewNotFoundError(err))
 			return nil, err
 		}
 		if err != nil {
@@ -87,18 +87,18 @@ func (p *Proxy) GetProxyTarget(ctx *gin.Context) (*common_proxy.RequestTarget, e
 	// Expected format: 1234-<boxId>.proxy.domain
 	targetPort, boxId, _, err := p.parseHost(ctx.Request.Host)
 	if err != nil {
-		ctx.Error(proxyFailure(http.StatusBadRequest, "bad request: "+err.Error()))
+		ctx.Error(common_errors.NewBadRequestError(err))
 		return nil, err
 	}
 
 	if boxId == "" {
-		err := proxyFailure(http.StatusBadRequest, "bad request: box ID is required")
+		err := common_errors.NewBadRequestError(errors.New("box ID is required"))
 		ctx.Error(err)
 		return nil, err
 	}
 
 	if decodedBoxId, ok, decodeErr := decodeDirectPreviewBoxID(boxId); decodeErr != nil {
-		ctx.Error(proxyFailure(http.StatusBadRequest, "bad request: "+decodeErr.Error()))
+		ctx.Error(common_errors.NewBadRequestError(decodeErr))
 		return nil, decodeErr
 	} else if ok {
 		boxId = decodedBoxId

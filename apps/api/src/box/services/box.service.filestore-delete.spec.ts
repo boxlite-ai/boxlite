@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { boxApiFailure } from '../../../test/http-failure'
 import { BoxService } from './box.service'
 import { BoxState } from '../enums/box-state.enum'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
@@ -63,7 +64,7 @@ describe('BoxService Filestore restart deletion', () => {
       volumes: [{ volumeId: 'volume-1', mountPath: '/data' }],
     })
 
-    await expect(service.destroy('box-1', 'org-1', Context.user())).rejects.toMatchObject({
+    expect(await boxApiFailure(service.destroy('box-1', 'org-1', Context.user()))).toMatchObject({
       status: 409,
       response: { code: 'invalid_state', message: 'Box state change in progress' },
     })

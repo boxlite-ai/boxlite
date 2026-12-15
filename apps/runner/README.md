@@ -438,34 +438,22 @@ process inside a VM. The endpoints below split create / status / kill
 
 #### Runner error responses
 
-| Lifecycle route | HTTP | Code | When |
-| --- | --- | --- | --- |
-| `start`, `stop`, `destroy` | 400 | `invalid_argument` | The runner rejects an argument. |
-| `start`, `stop` | 404 | `not_found` | The runner cannot find the Box. |
-| `start`, `stop`, `destroy` | 409 | `invalid_state` | The request conflicts with current state, such as an unfinished checkpoint during start or stop. |
-| `create`, `start`, `stop`, `recover` | 429 | `resource_exhausted` | The runtime reports a resource limit such as Box disk exhaustion or registry rate limiting (only disk exhaustion sets `recoverable: true`). |
-| `create`, `start`, `stop`, `destroy`, `recover` | 503 | `upstream_unavailable` | The runner reports a temporary host or engine failure and includes `Retry-After`. |
+See [Cloud request failures](../../docs/reference/errors.md#cloud-request-failures) for
+shared codes and recovery steps. Before a WebSocket upgrade, attach refusals include
+`X-BoxLite-Error-Code`. The following distinctions matter when tracing a Runner response.
 
-Exec and control include `exec`, execution list and status, signal, resize, and kill.
-Every pre-upgrade attach refusal carries its code in `X-BoxLite-Error-Code`.
-
-| Route | HTTP | Code | When |
-| --- | --- | --- | --- |
-| Exec, control, attach | 400 | `invalid_argument` | The request is invalid, a signal is disallowed, or a resize targets a non-TTY execution. |
-| Control, attach | 404 | `not_found` | The execution is unavailable in this Box. |
-| Sync exec | 408 | `timeout` | The command reaches its execution time limit. |
-| Exec, control, attach | 409 | `invalid_state` | The operation conflicts with current state, including an occupied attach slot. |
-| Exec, control, attach | 409 | `stopped` | The runtime reports a stopped Box. |
-| Control | 409 | `already_exists` | The runtime reports that the resource already exists. |
-| Exec, control, attach | 410 | `session_reaped` | The runtime reports that the session has been reaped. |
-| Exec, control, attach | 429 | `resource_exhausted` | The runtime reports a resource limit such as the Box's disk quota. |
-| Exec, control, attach | 500 | `internal` | An internal failure occurs. |
-| Exec, control, attach | 501 | `unsupported` | The runtime does not support the requested operation. |
-| Exec, control, attach | 502 | `upstream_unavailable` | The assigned Box is missing. The hosted API also returns this error when the Runner rejects its credentials with `401 unauthenticated` and `X-BoxLite-Error-Code: upstream_unavailable`. |
-| Exec, control, attach | 503 | `database_error` | The runtime reports a database failure. |
-| Exec, control, attach | 503 | `upstream_unavailable` | The runtime closes, a dependency fails, or a confirmed lost attach transport still holds the slot. Confirmed host capacity failures include `Retry-After`. |
-| Exec, control, attach | 503 | `engine_unavailable` | The runtime reports an engine failure. |
-| Exec, control, attach | 504 | `timeout` | A dependency call reaches its deadline. |
+| Situation | Runner behavior |
+| --- | --- |
+| Start or stop encounters an unfinished checkpoint | `409 invalid_state` |
+| A lifecycle operation hits a runtime limit | `429 resource_exhausted`. Only disk exhaustion sets `recoverable: true`. |
+| A lifecycle operation hits a temporary host or engine failure | `503 upstream_unavailable` with `Retry-After` |
+| A Box is missing | Start and stop return `404 not_found`. Exec, control and attach return `502 upstream_unavailable` for a missing assigned Box. |
+| The Runner rejects the platform credential | `401 unauthenticated` with `X-BoxLite-Error-Code: upstream_unavailable`. The hosted API reports `502 upstream_unavailable`. |
+| Invalid signal or non-TTY resize | `400 invalid_argument` |
+| A command reaches its synchronous execution limit | `408 timeout`. An upstream deadline returns `504 timeout`. |
+| The runtime reports a stopped Box | `409 stopped` |
+| An attach slot is occupied | `409 invalid_state` for a live client, `503 upstream_unavailable` while a lost transport still holds the slot |
+| The runtime closes or the host runs out of capacity | `503 upstream_unavailable` with `Retry-After` for confirmed host capacity failures |
 
 Inventory returns the guest's real `execution_id`, `argv`, `started_at` (Unix
 milliseconds), `tty`, and `is_main_session`. Status, signal, resize, kill, and

@@ -223,7 +223,12 @@ describe('JobService.updateJobStatus transaction boundary', () => {
 
     const saved = entityManager.save.mock.calls[0][1]
     expect(saved.status).toBe(JobStatus.FAILED)
-    expect(sanitizeBoxError(saved.errorMessage)).toMatchObject({ code: 'engine_unavailable', recoverable: false })
+    expect(saved.errorMessage).toBe('Job timed out - no update received for 10 minutes')
+    expect(sanitizeBoxError(saved.errorMessage)).toMatchObject({
+      code: 'engine_unavailable',
+      recoverable: false,
+      runnerReported: false,
+    })
   })
 
   it('locks, validates, and saves the Job in one transaction before completion handling', async () => {

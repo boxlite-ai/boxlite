@@ -114,10 +114,8 @@ export class SecretServerClient {
       if (error instanceof BadGatewayException) throw error
       if (error instanceof SecretResponseError) {
         if (error.status === 409) throw new ConflictException('Secret name is already in use')
-        if (error.status === 404) throw new NotFoundException({ message: 'Secret not found', code: 'not_found' })
-        if (error.status === 422) {
-          throw new BadRequestException({ message: 'Invalid organization secret', code: 'invalid_argument' })
-        }
+        if (error.status === 404) throw new NotFoundException('Secret not found')
+        if (error.status === 422) throw new BadRequestException('Invalid organization secret')
       }
       throw new ServiceUnavailableException({ code: 'upstream_unavailable', message: 'Secret store unavailable' })
     } finally {
@@ -147,7 +145,7 @@ export class SecretServerClient {
           return await response.json()
         } catch (error) {
           if (error instanceof SyntaxError) {
-            throw new BadGatewayException({ message: 'Invalid secret store response', code: 'upstream_unavailable' })
+            throw new BadGatewayException('Invalid secret store response')
           }
           throw error
         }
@@ -248,7 +246,7 @@ export class SecretServerClient {
       !Array.isArray(body.secrets) ||
       body.secrets.length !== names.length
     )
-      throw new BadGatewayException({ message: 'Invalid secret store response', code: 'upstream_unavailable' })
+      throw new BadGatewayException('Invalid secret store response')
     const resolved = new Map<string, BoxSecret>()
     const ids = new Set<string>()
     for (const [i, item] of body.secrets.entries()) {
@@ -266,7 +264,7 @@ export class SecretServerClient {
         !item.headers ||
         typeof item.headers !== 'object'
       )
-        throw new BadGatewayException({ message: 'Invalid secret store response', code: 'upstream_unavailable' })
+        throw new BadGatewayException('Invalid secret store response')
       ids.add(item.id.toLowerCase())
       resolved.set(names[i].secret, {
         name: item.name,

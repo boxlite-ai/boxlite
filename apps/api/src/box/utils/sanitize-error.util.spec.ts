@@ -114,12 +114,12 @@ describe('Runner failure metadata', () => {
     expect(failureCodeOf(failure, true)).toBe('engine_unavailable')
   })
 
-  it('ignores a code that is not text and honors explicit runnerReported=false', () => {
+  it('ignores a non-text code and refuses a Runner override of failure attribution', () => {
     expect(sanitizeBoxError('{"errorReason":"failed","recoverable":false,"code":500}').code).toBeUndefined()
     expect(
       sanitizeBoxError(
         '{"errorReason":"Job timed out","recoverable":false,"code":"engine_unavailable","runnerReported":false}',
       ),
-    ).toMatchObject({ code: 'engine_unavailable', runnerReported: false })
+    ).toMatchObject({ code: 'engine_unavailable', recoverable: false, runnerReported: true })
   })
 })
