@@ -1,17 +1,14 @@
 //! Runtime ownership of revision publication and durable pending attempts.
 
 use super::*;
-#[cfg(any(test, feature = "runner-outbound-control"))]
-use crate::net::OutboundStatus;
 use crate::net::constants::OUTBOUND_REQUIRES_RUNNING;
 use crate::net::{
-    OutboundApplicationState, OutboundReplaceOutcome, OutboundReplacement, OutboundRevision,
-    OutboundSnapshot, OutboundSnapshotStatus,
+    OutboundApplicationState, OutboundRecoveryStatus, OutboundReplaceOutcome, OutboundReplacement,
+    OutboundRevision, OutboundSnapshot, OutboundSnapshotStatus, OutboundStatus,
 };
 use crate::runtime::options::OutboundNetworkConfig;
 
 // Bound observation independently of an updater and of custom backend behavior.
-#[cfg(any(test, feature = "runner-outbound-control"))]
 const STATUS_READBACK_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_OUTBOUND_DISPATCHES: usize = 16;
 const GVPROXY_REPLACEMENT_BODY_LIMIT: usize = 64 * 1024;
@@ -65,13 +62,6 @@ impl OutboundProcess {
     }
 }
 
-#[cfg_attr(
-    not(any(test, feature = "runner-outbound-control")),
-    expect(
-        dead_code,
-        reason = "only the Runner constructs conditional and recovery writes"
-    )
-)]
 pub(super) enum OutboundWrite<'a> {
     Complete,
     Conditional(OutboundRevision),
@@ -154,7 +144,6 @@ impl PendingOutbound {
 }
 
 impl BoxImpl {
-    #[cfg(any(test, feature = "runner-outbound-control"))]
     pub(super) async fn persisted_outbound(&self) -> BoxliteResult<OutboundSnapshot> {
         let (state, control) = self.read_committed_outbound().await?;
         Ok(self.snapshot_from_state(&state, control.as_ref()))
@@ -170,7 +159,6 @@ impl BoxImpl {
             })?
     }
 
-    #[cfg(any(test, feature = "runner-outbound-control"))]
     async fn read_outbound_observation_state(
         &self,
         run: Option<BoxRun>,
@@ -212,8 +200,7 @@ impl BoxImpl {
         }
     }
 
-    #[cfg(any(test, feature = "runner-outbound-control"))]
-    pub(super) async fn read_outbound_status(&self) -> BoxliteResult<OutboundStatus> {
+    pub(super) async fn read_outbound_status(&self) -> BoxliteResult<OutboundRecoveryStatus> {
         // GET must remain readable while an updater owns the operation lock.
         // Policy/control come from one SQLite row version; no reconciliation occurs here.
         let (state, control) = self.read_committed_outbound().await?;
@@ -227,7 +214,7 @@ impl BoxImpl {
             else {
                 status = self.durable_outbound_status(&state, control.as_ref());
                 status.observation_error = Some("box run ended during outbound observation".into());
-                return Ok(status);
+                return Ok(status.into());
             };
             if current.status != BoxStatus::Running
                 || current.pid != state.pid
@@ -237,14 +224,15 @@ impl BoxImpl {
             {
                 status = self.durable_outbound_status(&current, current_control.as_ref());
                 status.observation_error = Some("outbound state changed during observation".into());
-                return Ok(status);
+                return Ok(status.into());
             }
         }
-        status.boot_id = OutboundProcess::running(&state).map(OutboundProcess::boot_id);
-        Ok(status)
+        Ok(OutboundRecoveryStatus {
+            status,
+            boot_id: OutboundProcess::running(&state).map(OutboundProcess::boot_id),
+        })
     }
 
-    #[cfg(any(test, feature = "runner-outbound-control"))]
     fn durable_outbound_status(
         &self,
         state: &BoxState,
@@ -258,11 +246,9 @@ impl BoxImpl {
             observed: None,
             application_state: OutboundApplicationState::Uncertain,
             observation_error: None,
-            boot_id: None,
         }
     }
 
-    #[cfg(any(test, feature = "runner-outbound-control"))]
     async fn observe_outbound_status(
         &self,
         state: &BoxState,

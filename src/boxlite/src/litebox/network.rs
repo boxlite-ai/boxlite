@@ -1,6 +1,5 @@
 //! Network sub-resource on LiteBox.
 
-#[cfg(any(test, feature = "runner-outbound-control"))]
 pub mod outbound_control;
 
 use std::io::ErrorKind;

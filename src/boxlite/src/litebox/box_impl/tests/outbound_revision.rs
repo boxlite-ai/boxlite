@@ -1,7 +1,9 @@
 //! Controlled backend outcomes with the real Runtime lock and SQLite store.
 use super::*;
 use crate::litebox::box_impl::outbound::{OutboundControl, OutboundWrite};
-use crate::litebox::outbound_control::{read_snapshot, read_status, replace};
+use crate::litebox::outbound_control::{
+    ReadMode, Readback, read, read_snapshot, read_status, replace,
+};
 use crate::net::{
     OutboundApplicationState, OutboundReplaceOutcome, OutboundReplacement, OutboundRevision,
     OutboundSnapshot, OutboundSnapshotStatus,
@@ -229,6 +231,15 @@ async fn fixture(reply: Reply) -> (StartFixture, RevisionBackend) {
     (fixture, backend)
 }
 
+async fn read_recovery(
+    handle: &crate::litebox::NetworkHandle,
+) -> crate::net::OutboundRecoveryStatus {
+    let Readback::Recovery(status) = read(handle, ReadMode::Recovery).await.unwrap() else {
+        panic!("expected recovery status");
+    };
+    status
+}
+
 fn control(bx: &BoxImpl) -> Option<OutboundControl> {
     bx.runtime.box_manager.outbound_control(bx.id()).unwrap()
 }
@@ -260,24 +271,40 @@ async fn outbound_recovery_refuses_an_earlier_boot_with_the_same_revision() {
     let bridge = crate::litebox::NetworkHandle::new(bx.clone());
     let started_at = chrono::Utc::now();
     set_fixture_boot(bx, started_at);
-    let earlier_boot = read_status(&bridge).await.unwrap().boot_id.unwrap();
-    set_fixture_boot(bx, started_at + chrono::Duration::seconds(1));
+    let earlier_boot = read_recovery(&bridge).await.boot_id.unwrap();
+    let mut current = bx.runtime.box_manager.update_box(bx.id()).unwrap();
+    current.started_at = Some(started_at + chrono::Duration::seconds(1));
+    bx.runtime.box_manager.save_box(bx.id(), &current).unwrap();
+    let stale = replacement("initial", snapshot("rev-other-boot", NetworkMode::Disabled))
+        .with_boot(OutboundRevision::parse(&earlier_boot).unwrap());
+    assert!(matches!(
+        replace(&bridge, stale.clone()).await,
+        Err(BoxliteError::Stopped(_))
+    ));
+    assert!(backend.calls.lock().unwrap().is_empty());
+
+    let restarted = Arc::new(BoxImpl::new(
+        bx.config.clone(),
+        current,
+        bx.runtime.clone(),
+        bx.runtime.shutdown_token.child_token(),
+    ));
+    let bridge = crate::litebox::NetworkHandle::new(restarted.clone());
     assert_eq!(
-        bx.outbound_snapshot().await.unwrap().revision.as_str(),
+        restarted
+            .outbound_snapshot()
+            .await
+            .unwrap()
+            .revision
+            .as_str(),
         "initial"
     );
 
-    let result = replace(
-        &bridge,
-        replacement("initial", snapshot("rev-other-boot", NetworkMode::Disabled))
-            .with_boot(OutboundRevision::parse(&earlier_boot).unwrap()),
-    )
-    .await
-    .unwrap();
+    let result = replace(&bridge, stale).await.unwrap();
 
     assert_eq!(result, OutboundReplaceOutcome::PreconditionFailed);
     assert!(backend.calls.lock().unwrap().is_empty());
-    let current_boot = read_status(&bridge).await.unwrap().boot_id.unwrap();
+    let current_boot = read_recovery(&bridge).await.boot_id.unwrap();
     assert_ne!(current_boot, earlier_boot);
     assert_eq!(
         replace(
@@ -302,17 +329,19 @@ async fn outbound_restart_preserves_revision_only_and_unconditional_writes() {
         let network = crate::litebox::NetworkHandle::new(bx.clone());
         let started = chrono::Utc::now();
         set_fixture_boot(bx, started);
-        let before = read_status(&network).await.unwrap();
+        let before = read_recovery(&network).await;
         set_fixture_boot(bx, started + chrono::Duration::seconds(1));
-        let after = read_status(&network).await.unwrap();
+        let after = read_recovery(&network).await;
         assert_ne!(before.boot_id, after.boot_id);
-        assert_eq!(before.persisted, after.persisted);
+        assert_eq!(before.status.persisted, after.status.persisted);
 
         let candidate = snapshot("rev-after-restart", NetworkMode::Disabled);
         if conditional {
-            let request =
-                OutboundReplacement::new(before.persisted.revision.clone(), candidate.clone())
-                    .unwrap();
+            let request = OutboundReplacement::new(
+                before.status.persisted.revision.clone(),
+                candidate.clone(),
+            )
+            .unwrap();
             assert_eq!(
                 replace(&network, request).await.unwrap(),
                 OutboundReplaceOutcome::Applied
@@ -325,7 +354,7 @@ async fn outbound_restart_preserves_revision_only_and_unconditional_writes() {
         }
         let saved = read_snapshot(&network).await.unwrap();
         assert_eq!(saved.policy, candidate.policy);
-        assert_ne!(saved.revision, before.persisted.revision);
+        assert_ne!(saved.revision, before.status.persisted.revision);
         if conditional {
             assert_eq!(saved.revision, candidate.revision);
         }
@@ -336,7 +365,6 @@ async fn outbound_restart_preserves_revision_only_and_unconditional_writes() {
 
 #[tokio::test]
 async fn outbound_runner_bridge_reuses_only_the_exact_retained_attempt() {
-    use crate::litebox::outbound_control::{ReadMode, read};
     let (fixture, backend) = fixture(Reply::BeforeApply).await;
     let bx = &fixture.box_impl;
     let bridge = crate::litebox::NetworkHandle::new(bx.clone());
@@ -345,6 +373,11 @@ async fn outbound_runner_bridge_reuses_only_the_exact_retained_attempt() {
     let status = read_status(&bridge).await.unwrap();
     let ordinary = serde_json::to_value(&status).unwrap();
     assert!(ordinary.get("boot_id").is_none());
+    let decoded: crate::net::OutboundStatus = serde_json::from_value(ordinary.clone()).unwrap();
+    assert_eq!(
+        status, decoded,
+        "ordinary status must round-trip without a boot identity"
+    );
     let runner = read(&bridge, ReadMode::Recovery).await.unwrap();
     let mut wire = serde_json::to_value(runner).unwrap();
     let boot = wire.as_object_mut().unwrap().remove("boot_id").unwrap();
@@ -401,7 +434,7 @@ async fn outbound_recovery_confirms_a_reserved_candidate_already_live() {
     backend.observed.lock().unwrap().snapshot = candidate.clone();
 
     let handle = crate::litebox::NetworkHandle::new(bx.clone());
-    let boot = read_status(&handle).await.unwrap().boot_id.unwrap();
+    let boot = read_recovery(&handle).await.boot_id.unwrap();
     let recovery = request
         .clone()
         .with_boot(OutboundRevision::parse(boot).unwrap());
@@ -536,6 +569,7 @@ async fn outbound_revision_new_complete_intent_fences_a_late_old_request() {
 async fn outbound_revision_does_not_apply_when_pending_marker_cannot_be_written() {
     let (fixture, backend) = fixture(Reply::Ack).await;
     let bx = &fixture.box_impl;
+    let previous = bx.outbound_snapshot().await.unwrap();
     let db = database(bx);
     db.execute_batch("CREATE TRIGGER reject_pending BEFORE UPDATE ON box_state WHEN json_extract(NEW.json, '$.outbound_control.pending') IS NOT NULL BEGIN SELECT RAISE(ABORT, 'pending write rejected'); END;").unwrap();
     assert!(
@@ -549,6 +583,7 @@ async fn outbound_revision_does_not_apply_when_pending_marker_cannot_be_written(
     db.execute_batch("DROP TRIGGER reject_pending").unwrap();
     assert!(backend.calls.lock().unwrap().is_empty());
     assert!(control(bx).is_none());
+    assert_eq!(bx.outbound_snapshot().await.unwrap(), previous);
     assert_eq!(
         backend
             .outbound_snapshot()
@@ -591,7 +626,7 @@ async fn outbound_recovery_keeps_live_candidate_pending_if_confirmation_fails() 
     let bx = &fixture.box_impl;
     let handle = crate::litebox::NetworkHandle::new(bx.clone());
     set_fixture_boot(bx, chrono::Utc::now());
-    let before = read_status(&handle).await.unwrap();
+    let before = read_recovery(&handle).await;
     let boot = OutboundRevision::parse(before.boot_id.unwrap()).unwrap();
     let candidate = snapshot("rev-b", NetworkMode::Disabled);
     let request = replacement("initial", candidate.clone()).with_boot(boot);
@@ -601,7 +636,10 @@ async fn outbound_recovery_keeps_live_candidate_pending_if_confirmation_fails() 
         replace(&handle, request).await,
         Err(BoxliteError::InvalidState(_))
     ));
-    assert_eq!(read_snapshot(&handle).await.unwrap(), before.persisted);
+    assert_eq!(
+        read_snapshot(&handle).await.unwrap(),
+        before.status.persisted
+    );
     assert_eq!(control(bx).unwrap().pending.unwrap().candidate, candidate);
     assert_eq!(backend.observed.lock().unwrap().snapshot, candidate);
     assert_eq!(backend.calls.lock().unwrap().len(), 1);
@@ -1342,12 +1380,12 @@ async fn outbound_status_reports_confirmed_candidate_as_uncertain_until_persiste
         .await
         .is_err()
     );
-    let status = bx.outbound_status().await.unwrap();
+    let status = bx.outbound_status().await.unwrap().status;
     assert_eq!(status.application_state, OutboundApplicationState::Pending);
     backend.observed.lock().unwrap().application_state = OutboundApplicationState::Confirmed;
     let db = database(bx);
     db.execute_batch("CREATE TRIGGER reject_status_writes BEFORE UPDATE ON box_state BEGIN SELECT RAISE(ABORT, 'GET changed state'); END;").unwrap();
-    let status = bx.outbound_status().await.unwrap();
+    let status = bx.outbound_status().await.unwrap().status;
     let persisted = bx.outbound_snapshot().await.unwrap();
     db.execute_batch("DROP TRIGGER reject_status_writes")
         .unwrap();
@@ -1368,7 +1406,7 @@ async fn outbound_status_reports_confirmed_candidate_as_uncertain_until_persiste
 async fn outbound_status_preserves_failures_and_does_not_confirm_stored_configuration_alone() {
     let (fixture, backend) = fixture(Reply::ReadError).await;
     let bx = &fixture.box_impl;
-    let status = bx.outbound_status().await.unwrap();
+    let status = bx.outbound_status().await.unwrap().status;
     assert_eq!(
         status.application_state,
         OutboundApplicationState::Uncertain
@@ -1388,7 +1426,7 @@ async fn outbound_status_preserves_failures_and_does_not_confirm_stored_configur
     *backend.reply.lock().unwrap() = Reply::Ack;
     backend.observed.lock().unwrap().snapshot = snapshot("divergent", NetworkMode::Disabled);
     assert_eq!(
-        bx.outbound_status().await.unwrap().application_state,
+        bx.outbound_status().await.unwrap().status.application_state,
         OutboundApplicationState::Uncertain
     );
 }
@@ -1402,7 +1440,7 @@ async fn outbound_status_does_not_boot_a_stopped_handle_or_use_an_older_live_epo
         .started_at
         .map(|value| value + chrono::Duration::seconds(1));
     bx.runtime.box_manager.save_box(bx.id(), &state).unwrap();
-    let status = bx.outbound_status().await.unwrap();
+    let status = bx.outbound_status().await.unwrap().status;
     assert!(status.observed.is_none());
     assert!(status.observation_error.unwrap().contains("earlier VM"));
     state.force_status(BoxStatus::Stopped);
@@ -1414,8 +1452,15 @@ async fn outbound_status_does_not_boot_a_stopped_handle_or_use_an_older_live_epo
         bx.runtime.shutdown_token.child_token(),
     );
     assert!(!recovered.live.initialized());
-    let status = recovered.outbound_status().await.unwrap();
-    assert!(status.boot_id.is_none());
+    let recovery = recovered.outbound_status().await.unwrap();
+    assert!(recovery.boot_id.is_none());
+    assert!(
+        serde_json::to_value(&recovery)
+            .unwrap()
+            .get("boot_id")
+            .is_none()
+    );
+    let status = recovery.status;
     assert_eq!(
         status.application_state,
         OutboundApplicationState::Uncertain
@@ -1443,13 +1488,46 @@ async fn outbound_status_discards_a_reply_after_the_vm_run_changes() {
     bx.runtime.box_manager.save_box(bx.id(), &state).unwrap();
     backend.release.add_permits(1);
 
-    let status = read.await.unwrap();
-    assert!(status.boot_id.is_none());
+    let recovery = read.await.unwrap();
+    assert!(recovery.boot_id.is_none());
+    let status = recovery.status;
     assert_eq!(
         status.application_state,
         OutboundApplicationState::Uncertain
     );
     assert!(status.observed.is_none());
+}
+
+#[tokio::test]
+async fn outbound_status_discards_observation_when_same_boot_gains_pending_write() {
+    let (fixture, backend) = fixture(Reply::HeldStatus).await;
+    let bx = &fixture.box_impl;
+    set_fixture_boot(bx, chrono::Utc::now());
+    let network = crate::litebox::NetworkHandle::new(bx.clone());
+    let read = read_recovery(&network);
+    tokio::pin!(read);
+    tokio::select! {
+        _ = backend.entered.notified() => {}
+        result = &mut read => panic!("expected an in-flight read: {result:?}"),
+    }
+
+    *backend.reply.lock().unwrap() = Reply::BeforeApply;
+    let candidate = snapshot("rev-b", NetworkMode::Disabled);
+    let request = replacement("initial", candidate.clone());
+    assert!(replace(&network, request).await.is_err());
+    assert_eq!(control(bx).unwrap().pending.unwrap().candidate, candidate);
+    backend.release.add_permits(1);
+
+    let recovery = read.await;
+    assert!(recovery.boot_id.is_none());
+    let status = recovery.status;
+    assert!(status.observed.is_none());
+    assert_eq!(
+        status.application_state,
+        OutboundApplicationState::Uncertain
+    );
+    assert_eq!(status.persisted.revision.as_str(), "initial");
+    assert_eq!(status.pending_revision, Some(candidate.revision));
 }
 
 #[tokio::test]
@@ -1461,9 +1539,9 @@ async fn outbound_failed_observation_across_restart_cannot_confirm_the_new_boot(
         let network = crate::litebox::NetworkHandle::new(bx.clone());
         let started = chrono::Utc::now();
         set_fixture_boot(bx, started);
-        let original = read_status(&network).await.unwrap().boot_id.unwrap();
+        let original = read_recovery(&network).await.boot_id.unwrap();
         *backend.reply.lock().unwrap() = reply;
-        let pending = read_status(&network);
+        let pending = read_recovery(&network);
         tokio::pin!(pending);
         tokio::select! {
             _ = backend.entered.notified() => {}
@@ -1471,13 +1549,14 @@ async fn outbound_failed_observation_across_restart_cannot_confirm_the_new_boot(
         }
         set_fixture_boot(bx, started + chrono::Duration::seconds(1));
         backend.release.add_permits(1);
-        let status = pending.await.unwrap();
+        let recovery = pending.await;
+        let status = recovery.status;
         assert_eq!(
             status.application_state,
             OutboundApplicationState::Uncertain
         );
         assert!(status.observed.is_none());
-        assert_eq!(status.boot_id.as_deref(), Some(original.as_str()));
+        assert_eq!(recovery.boot_id.as_deref(), Some(original.as_str()));
         let cause = if matches!(reply, Reply::NoStatus) {
             "timed out"
         } else {
@@ -1485,7 +1564,7 @@ async fn outbound_failed_observation_across_restart_cannot_confirm_the_new_boot(
         };
         assert!(status.observation_error.unwrap().contains(cause));
         *backend.reply.lock().unwrap() = Reply::Ack;
-        let current = read_status(&network).await.unwrap().boot_id.unwrap();
+        let current = read_recovery(&network).await.boot_id.unwrap();
         assert_ne!(current, original);
         assert!(backend.calls.lock().unwrap().is_empty());
     }
@@ -1533,7 +1612,9 @@ async fn outbound_status_omits_observation_when_exit_is_seen_before_the_stop_com
     );
 
     backend.release.add_permits(1);
-    let status = read.await.unwrap();
+    let recovery = read.await.unwrap();
+    assert!(recovery.boot_id.is_none());
+    let status = recovery.status;
     drop(admission);
     assert_eq!(
         status.application_state,
@@ -1640,6 +1721,7 @@ async fn outbound_revision_retries_busy_reservation_without_blocking_readback() 
         bx.outbound_status()
             .await
             .unwrap()
+            .status
             .persisted
             .revision
             .as_str(),
@@ -1777,7 +1859,8 @@ async fn outbound_status_returns_committed_policy_while_sqlite_rejects_a_busy_up
     );
     let observed = observed
         .expect("committed read should complete within one second")
-        .unwrap();
+        .unwrap()
+        .status;
     assert_eq!(
         observed.application_state,
         OutboundApplicationState::Confirmed
@@ -1860,7 +1943,7 @@ async fn outbound_status_bounds_a_backend_that_never_returns() {
     tokio::time::advance(Duration::from_secs(9)).await;
     assert!(futures::poll!(&mut status).is_pending());
     tokio::time::advance(Duration::from_secs(1)).await;
-    let status = status.await.unwrap();
+    let status = status.await.unwrap().status;
     assert_eq!(
         status.application_state,
         OutboundApplicationState::Uncertain

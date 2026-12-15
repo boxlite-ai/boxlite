@@ -21,10 +21,10 @@ pub async fn read(handle: &NetworkHandle, mode: ReadMode) -> BoxliteResult<Readb
     let backend = &handle.network_backend;
     match mode {
         ReadMode::Snapshot => backend.outbound_snapshot().await.map(Readback::Snapshot),
-        ReadMode::Status => backend.outbound_status().await.map(Readback::Status),
+        ReadMode::Status => Ok(Readback::Status(backend.outbound_status().await?.status)),
         ReadMode::Recovery => {
             backend.require_outbound_recovery()?;
-            Ok(Readback::Recovery(backend.outbound_status().await?.into()))
+            backend.outbound_status().await.map(Readback::Recovery)
         }
     }
 }

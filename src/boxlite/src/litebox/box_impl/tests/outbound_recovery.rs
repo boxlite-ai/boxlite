@@ -104,7 +104,7 @@ async fn replace_installed_rules(rules: Vec<String>, valid_new_rules: bool) {
     let coordinator = reacquire(original);
     attach_test_vm(&coordinator, original, &backend);
 
-    let status = coordinator.outbound_status().await.unwrap();
+    let status = coordinator.outbound_status().await.unwrap().status;
     let observed = status.observed.unwrap_or_else(|| {
         panic!(
             "reading an installed policy failed: {:?}",
@@ -119,7 +119,7 @@ async fn replace_installed_rules(rules: Vec<String>, valid_new_rules: bool) {
         .update_outbound(disabled.policy.clone())
         .await
         .unwrap();
-    let status = coordinator.outbound_status().await.unwrap();
+    let status = coordinator.outbound_status().await.unwrap().status;
     assert_eq!(
         status.application_state,
         OutboundApplicationState::Confirmed
@@ -178,7 +178,7 @@ async fn recovery_after_ack(restart_backend: bool) {
     };
     let recovered = reacquire(original);
     assert!(!recovered.live.initialized());
-    let status = recovered.outbound_status().await.unwrap();
+    let status = recovered.outbound_status().await.unwrap().status;
     assert!(
         !recovered.live.initialized(),
         "status must not boot or attach a VM"
@@ -240,7 +240,7 @@ async fn recovery_after_ack(restart_backend: bool) {
         );
         assert_eq!(recovered.outbound_snapshot().await.unwrap(), applied);
     }
-    let status = recovered.outbound_status().await.unwrap();
+    let status = recovered.outbound_status().await.unwrap().status;
     assert_eq!(
         status.application_state,
         OutboundApplicationState::Confirmed

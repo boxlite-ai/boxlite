@@ -136,6 +136,15 @@ fn outbound_ffi_reads_owned_snapshot_and_status_json() {
         if suffix.is_empty() {
             assert_eq!(value, saved);
         } else {
+            // The binding shares Cargo features with ordinary Rust callers.
+            let status = boxlite::net::OutboundStatus {
+                persisted: serde_json::from_value(saved.clone()).unwrap(),
+                observed: serde_json::from_value(value["observed"].clone()).unwrap(),
+                application_state: boxlite::net::OutboundApplicationState::Confirmed,
+                pending_revision: None,
+                observation_error: None,
+            };
+            assert_eq!(serde_json::to_value(status).unwrap(), value);
             assert_eq!(
                 value,
                 serde_json::json!({

@@ -337,15 +337,15 @@ Pass that identifier to `ReplaceOutboundSnapshot(ctx, expected, candidate, bootI
 Omitting the optional argument selects status without a boot identifier or replacement with a revision precondition alone.
 An empty boot identifier cannot authorize recovery and must never select an ordinary write.
 
-The private C binding calls the Rust bridge selected by `runner-outbound-control`.
-An SDK error clears the supplied boot identifier.
+The private C binding uses the Rust bridge compiled into every build.
+The bridge is hidden from generated documentation but callable across crates. Backend checks enforce recovery support.
 
+An SDK error clears the supplied boot identifier.
 A successful call can report an uncertain observation and retain the identifier from the initial committed row, even across a restart.
 The identifier alone cannot confirm application.
 
-Rust consumers can construct `OutboundStatus` with its five public fields in ordinary builds.
-Enabling `runner-outbound-control`, even through a dependency, adds a private field and breaks external struct literals that compiled with 0.16.4.
-For fixtures shared across both builds, deserialize ordinary status JSON and read the public fields.
+Rust callers can construct `OutboundStatus` with its five public fields in every build, including when another dependency enables REST or test support.
+The backend returns the boot identifier alongside the status from the same observation. Only recovery reads include that identifier in the response.
 
 Recovery checks the boot under the Box operation lock before any backend replacement.
 A restart blocks delayed boot-bound recovery even if the policy revision stays the same.

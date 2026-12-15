@@ -36,11 +36,8 @@ pub use exec::{
 pub use executions::ExecutionsHandle;
 pub(crate) use manager::BoxManager;
 pub use mounts::{MountHandle, MountInfo, MountOptions, MountState};
-#[cfg(feature = "runner-outbound-control")]
 #[doc(hidden)]
 pub use network::outbound_control;
-#[cfg(all(test, not(feature = "runner-outbound-control")))]
-pub(crate) use network::outbound_control;
 pub use network::{
     BoxConnection, BoxReader, BoxTunnel, BoxWriter, NetworkHandle, SocketAddress, TunnelForwarder,
     TunnelOptions,
