@@ -50,8 +50,9 @@ installation errors. OS Config retries on a later policy check.
 
 The policy publishes a root-owned link at `/opt/boxlite/agents/opencode/current`
 after checking the CLI, license and guest scripts. Every eligible Runner
-must provide this path. The Go Runner reserves `/opt/boxlite/agents/opencode`
-in the Box and passes the link as a read-only host bind at creation. User
+must provide this path. At creation the Go Runner reads the link, validates
+the versioned directory and binds that directory read-only at
+`/opt/boxlite/agents/opencode` in the Box. User
 volumes must not overlap that destination. The bind is independent of user
 volume accounting and applies to both ordinary and privileged Boxes.
 
@@ -61,8 +62,9 @@ Go Runner → WithBindMountReadOnly → normal VM and container mounts
 Hosted Create/Get → Go Runner → SDK → OpenCode adapter → service check and session
 ```
 
-A cold start reuses the saved bind. A replacement Runner needs the same path
-before recovery. A running VM keeps its mount. Boxes created without this bind
+A cold start reuses the saved versioned directory, even if `current` changes.
+Keep that directory on the original and replacement Runners while Boxes
+reference it. Boxes created without this bind
 need to be recreated to receive it. An invalid bind fails like other volumes.
 Privileged processes can change the mount view in their own Box. The host
 export remains read-only. Configuration, session data and credentials stay
@@ -73,6 +75,9 @@ the password, starts the service when needed and checks its version.
 The Runner integration test also exercises `PrepareOpenCode` explicitly.
 
 Run `make test:apps:runner FILTER=OpenCode` for the preparation checks.
+Run `make test:integration:runner FILTER=TestManagedAgentMountsVM` on a VM-capable
+host to check both managed mounts at first boot and restart with fixture files.
+This check needs no installed agent or model credentials.
 On a provisioned Linux x64 host run
 `BOXLITE_TEST_RUNNER_OPENCODE=1 make test:integration:runner FILTER=TestManagedOpenCode`
 to check the bind, service and SDK session creation before and after a cold start.

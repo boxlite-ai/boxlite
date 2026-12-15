@@ -8,12 +8,84 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	boxlite "github.com/boxlite-ai/boxlite/sdks/go"
 	"github.com/boxlite-ai/runner/pkg/api/dto"
 )
+
+// Exercise the Runner's real bind options without installing either CLI on the host.
+func TestManagedAgentMountsVM(t *testing.T) {
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	must(err)
+	stage := func(target, version, binary string) {
+		dir := filepath.Join(root, target)
+		release := filepath.Join(dir, version)
+		must(os.MkdirAll(release, 0o755))
+		for _, file := range []string{binary, "LICENSE", "NOTICE", "common.sh", "setup.sh", "start.sh"} {
+			must(os.WriteFile(filepath.Join(release, file), []byte(binary), 0o755))
+		}
+		must(os.Symlink(release, filepath.Join(dir, "current")))
+	}
+	stage(openCodeTarget, "2.2.2/linux-amd64", "opencode")
+	stage(codexTarget, codexRelease+"-"+strings.Repeat("a", 64), "codex")
+	owner := uint32(os.Getuid())
+	openCode, err := openCodeMount(root, owner, nil)
+	must(err)
+	codex, err := codexMount(root, owner, nil)
+	must(err)
+	if openCode == nil || codex == "" {
+		t.Fatal("missing managed release")
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
+	defer cancel()
+	cfg := ClientConfig{HomeDir: t.TempDir()}
+	image := "debian:bookworm-slim"
+	if registry := os.Getenv("BOXLITE_TEST_REGISTRY"); registry != "" {
+		cfg.InsecureRegistries = []string{registry}
+		image = registry + "/library/" + image
+	}
+	client, err := NewClient(ctx, cfg)
+	must(err)
+	defer client.Close()
+	box, err := client.runtime.Create(ctx, image, boxlite.WithAutoRemove(false),
+		boxlite.WithBindMountReadOnly(codex, codexTarget), openCode,
+		boxlite.WithEntrypoint("sleep"), boxlite.WithCmd("infinity"))
+	must(err)
+	defer box.Close()
+	id := box.ID()
+	defer func() { must(client.runtime.ForceRemove(ctx, id)) }()
+	for boot := range 2 {
+		if boot == 1 {
+			must(box.Stop(ctx))
+			// Existing Boxes keep the verified release when the selector changes.
+			must(os.Remove(filepath.Join(root, openCodeTarget, "current")))
+			box, err = client.runtime.Get(ctx, id)
+			must(err)
+			defer box.Close()
+		}
+		must(box.Start(ctx))
+		result, err := box.Exec(ctx, "sh", "-c", `for agent in codex opencode; do
+  dir=/opt/boxlite/agents/$agent
+  test "$(cat "$dir/$agent")" = "$agent" || exit 1
+  if touch "$dir/write-test"; then exit 2; fi
+done`)
+		must(err)
+		if result.ExitCode != 0 {
+			t.Fatalf("boot %d: managed mount check failed: %s", boot, result.Stderr)
+		}
+	}
+}
 
 func TestManagedOpenCode(t *testing.T) {
 	if os.Getenv("BOXLITE_TEST_RUNNER_OPENCODE") != "1" {

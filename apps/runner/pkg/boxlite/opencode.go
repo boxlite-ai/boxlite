@@ -48,7 +48,7 @@ func openCodeEnv(box dto.CreateBoxDTO) map[string]string {
 }
 
 // OS policy verifies the bytes. Only root may replace the release or its link.
-// Save the stable path so a cold start can use a replacement Runner's release.
+// Bind the verified directory so the sandbox and VM use the same host path.
 func openCodeMount(root string, owner uint32, volumes []dto.VolumeDTO) (boxlite.BoxOption, error) {
 	dir := filepath.Join(root, openCodeTarget)
 	if _, err := os.Lstat(dir); os.IsNotExist(err) {
@@ -87,7 +87,7 @@ func openCodeMount(root string, owner uint32, volumes []dto.VolumeDTO) (boxlite.
 			return nil, errdefs.ErrInvalidArgument.WithMessage("volume overlaps reserved OpenCode path " + openCodeTarget)
 		}
 	}
-	return boxlite.WithBindMountReadOnly(current, openCodeTarget), nil
+	return boxlite.WithBindMountReadOnly(release, openCodeTarget), nil
 }
 
 func checkAgentPath(path string, owner uint32, kind os.FileMode) error {
