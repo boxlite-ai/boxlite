@@ -205,7 +205,7 @@ describe('BoxStateWaiterService', () => {
     expect(boxService.findOneByIdOrName).toHaveBeenCalledWith('box-1', 'org-1')
     const error = await pending
     expect(error).toBeInstanceOf(BoxReadinessError)
-    expect(error.getResponse()).toMatchObject({ code: 'BOX_STATE_TRANSITION_FAILED' })
+    expect(error.getResponse()).toMatchObject({ code: 'internal', boxId: 'box-1' })
     jest.useRealTimers()
   })
 
