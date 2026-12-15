@@ -996,8 +996,8 @@ The stream omits argument and environment metadata. Treat output as sensitive.
 - Each open stream ends with an empty frame carrying `total_bytes`. Check this value even when no data arrived.
 - `Exit` reports shell status, elapsed milliseconds and read failure. `Skipped` counts executions omitted at the concurrent reader limit.
 
-Each cursor reads the existing 1 MiB execution ring. A stalled consumer can lose old bytes.
-The guest waits up to two seconds for the host to accept the final frames during shutdown.
+Each cursor reads the existing 1 MiB execution ring and feeds a bounded drop-oldest local queue, so a stalled consumer can lose old data frames without blocking shutdown or losing exit records.
+After a process exits, the guest waits up to 500 ms for open inherited pipes to reach EOF before reporting `output_failed = true`, and waits up to two seconds for the host to accept the final frames during shutdown.
 A successful handoff means local queue delivery. Persist data separately if needed.
 
 A second pending subscription or configuration after boot returns an error.

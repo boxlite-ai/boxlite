@@ -84,3 +84,114 @@ async fn unresponsive_log_observer_cannot_hold_shutdown_open() {
         Some(Event::Drained(true))
     );
 }
+
+#[tokio::test]
+async fn shutdown_drains_wakes_log_reader_and_unblocks_finish() {
+    use crate::reaper::ExitSlot;
+    use crate::service::exec::exec_handle::{ExecHandle, ExitStatus};
+    use nix::unistd::{pipe, Pid};
+
+    let (_stdin_peer, stdin) = pipe().unwrap();
+    let (stdout, _stdout_peer) = pipe().unwrap();
+    let (stderr, _stderr_peer) = pipe().unwrap();
+    let handle = ExecHandle::new(Pid::from_raw(999_001), stdin, stdout, Some(stderr)).unwrap();
+    let state = ExecutionState::new_for_test(handle, ExitSlot::settled(ExitStatus::Code(0)));
+
+    let logs = Logs::default();
+    let (ack_tx, ack_rx) = mpsc::channel(1);
+    let mut stream = logs.subscribe(ReceiverStream::new(ack_rx)).unwrap();
+    let reader = logs.reader(false, None).unwrap();
+    reader.follow_with_grace(
+        state.clone(),
+        "stuck-pipe".into(),
+        false,
+        Instant::now(),
+        Duration::from_secs(10),
+    );
+
+    // Aborting pipe drains while write ends are still held must wake the log cursor.
+    state.release_resources().await;
+
+    let exit = tokio::time::timeout(Duration::from_secs(1), stream.next())
+        .await
+        .expect("reader must wake after shutdown_drains")
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        exit.event,
+        Some(Event::Exit(LogExit {
+            exit_code: 0,
+            output_failed: true,
+            ..
+        }))
+    ));
+
+    let ((), drained) = tokio::join!(logs.finish(), async {
+        let ev = tokio::time::timeout(Duration::from_secs(1), stream.next())
+            .await
+            .expect("Drained must arrive promptly")
+            .unwrap()
+            .unwrap()
+            .event;
+        ack_tx
+            .send(Ok(LogRequest { acknowledge: true }))
+            .await
+            .unwrap();
+        ev
+    });
+    assert_eq!(drained, Some(Event::Drained(true)));
+}
+
+#[tokio::test]
+async fn exited_process_with_inherited_open_pipe_emits_exit_after_grace() {
+    use crate::reaper::ExitSlot;
+    use crate::service::exec::exec_handle::{ExecHandle, ExitStatus};
+    use nix::unistd::{pipe, Pid};
+
+    let (_stdin_peer, stdin) = pipe().unwrap();
+    let (stdout, _stdout_peer) = pipe().unwrap();
+    let (stderr, _stderr_peer) = pipe().unwrap();
+    let handle = ExecHandle::new(Pid::from_raw(999_002), stdin, stdout, Some(stderr)).unwrap();
+    let state = ExecutionState::new_for_test(handle, ExitSlot::settled(ExitStatus::Code(7)));
+
+    let logs = Logs::default();
+    let (ack_tx, ack_rx) = mpsc::channel(1);
+    let mut stream = logs.subscribe(ReceiverStream::new(ack_rx)).unwrap();
+    let reader = logs.reader(false, None).unwrap();
+    reader.follow_with_grace(
+        state,
+        "orphan-pipe".into(),
+        true,
+        Instant::now(),
+        Duration::from_millis(50),
+    );
+
+    let exit = tokio::time::timeout(Duration::from_secs(1), stream.next())
+        .await
+        .expect("reader must emit Exit after post-exit pipe grace")
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        exit.event,
+        Some(Event::Exit(LogExit {
+            exit_code: 7,
+            output_failed: true,
+            ..
+        }))
+    ));
+
+    let ((), drained) = tokio::join!(logs.finish(), async {
+        let ev = tokio::time::timeout(Duration::from_secs(1), stream.next())
+            .await
+            .expect("Drained must arrive after reader exits")
+            .unwrap()
+            .unwrap()
+            .event;
+        ack_tx
+            .send(Ok(LogRequest { acknowledge: true }))
+            .await
+            .unwrap();
+        ev
+    });
+    assert_eq!(drained, Some(Event::Drained(true)));
+}

@@ -150,6 +150,19 @@ impl OutputManager {
         for task in tasks {
             let _ = task.await;
         }
+        let mut state = self.inner.lock().await;
+        if !state.stdout.finished || !state.stderr.finished {
+            state.stdout.finished = true;
+            state.stderr.finished = true;
+            if state.failure.is_none() {
+                state.failure = Some(ReaderFailure {
+                    sequence: state.next_sequence,
+                    message: "execution output drain aborted".to_string(),
+                });
+            }
+            drop(state);
+            self.updated.send_replace(());
+        }
     }
 
     // `tonic::Status` is the guest's gRPC error type and is wide enough to trip

@@ -160,7 +160,7 @@ async fn runtime_logs_implicit_start_and_exec() {
             .contains("normal")
     );
     assert_eq!(exec.wait().await.unwrap().exit_code, 0);
-    let (out, err) = collect(&mut logs, false, Some(&exec.id().to_string()), 0).await;
+    let (out, err) = collect(&mut logs, false, Some(exec.id().as_str()), 0).await;
     assert_eq!(out, b"normal\n");
     assert_eq!(err, [255]);
     f.teardown().await;
@@ -182,7 +182,7 @@ async fn runtime_logs_exclude_ttys() {
         .exec(BoxCommand::new("echo").arg("visible"))
         .await
         .unwrap();
-    let (out, _) = collect(&mut logs, false, Some(&visible.id().to_string()), 0).await;
+    let (out, _) = collect(&mut logs, false, Some(visible.id().as_str()), 0).await;
     assert_eq!(out, b"visible\n");
     f.teardown().await;
 }
@@ -235,7 +235,7 @@ async fn runtime_logs_slow_reader_observes_loss_without_blocking_exec() {
     let mut tail = Vec::new();
     loop {
         let frame = next(&mut logs).await;
-        if frame.execution_id != writer.id().to_string() {
+        if frame.execution_id != *writer.id() {
             continue;
         }
         match frame.event.unwrap() {
@@ -269,7 +269,7 @@ async fn verify_exec(handle: &LiteBox, logs: &mut RuntimeLogs, text: &str) {
         .exec(BoxCommand::new("echo").arg(text))
         .await
         .unwrap();
-    let (out, _) = collect(logs, false, Some(&exec.id().to_string()), 0).await;
+    let (out, _) = collect(logs, false, Some(exec.id().as_str()), 0).await;
     assert_eq!(out, format!("{text}\n").as_bytes());
 }
 

@@ -36,7 +36,7 @@ impl Logs {
         if slot.as_ref().is_some_and(|s| !s.events.is_closed()) {
             return Err(Status::already_exists("log observer already connected"));
         }
-        let (events, mut rx) = mpsc::channel(8);
+        let (events, mut rx) = mpsc::channel(32);
         let (done, ack) = oneshot::channel();
         let skipped = Arc::new(AtomicU64::new(0));
         *slot = Some(Session {
@@ -106,6 +106,8 @@ impl Logs {
     }
 }
 
+const EXIT_OUTPUT_GRACE: Duration = Duration::from_millis(500);
+
 impl Reader {
     pub(crate) fn follow(
         self,
@@ -114,32 +116,82 @@ impl Reader {
         main: bool,
         started: Instant,
     ) {
+        self.follow_with_grace(state, execution_id, main, started, EXIT_OUTPUT_GRACE);
+    }
+
+    pub(super) fn follow_with_grace(
+        self,
+        state: ExecutionState,
+        execution_id: String,
+        main: bool,
+        started: Instant,
+        grace_period: Duration,
+    ) {
         tokio::spawn(async move {
             let frame = |event| LogEvent {
                 execution_id: execution_id.clone(),
                 main,
                 event: Some(event),
             };
-            let output = async {
-                let mut stream = state.log_stream().await;
-                while let Some(item) = stream.next().await {
-                    let Ok(chunk) = item else { return true };
-                    if self.0.send(frame(Event::Output(chunk))).await.is_err() {
-                        return true;
-                    }
-                }
-                false
-            };
-            // A descendant may keep a pipe open after the process exits.
+            let mut stream = state.log_stream().await;
             let exit = async {
                 let code = state.wait_process().await.shell_code();
                 (code, started.elapsed().as_millis() as u64)
             };
-            tokio::select! {
-                _ = self.0.closed() => {}
-                result = async { tokio::join!(exit, output) } => {
-                    let ((exit_code, duration_ms), output_failed) = result;
-                    let _ = self.0.send(frame(Event::Exit(LogExit { exit_code, duration_ms, output_failed }))).await;
+            tokio::pin!(exit);
+            let mut exit_result = None;
+            let mut output_done = false;
+            let mut output_failed = false;
+            let mut grace: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
+
+            loop {
+                tokio::select! {
+                    _ = self.0.closed() => return,
+                    res = &mut exit, if exit_result.is_none() => {
+                        exit_result = Some(res);
+                        if !output_done {
+                            grace = Some(Box::pin(tokio::time::sleep(grace_period)));
+                        }
+                    }
+                    item = stream.next(), if !output_done => match item {
+                        Some(Ok(chunk)) => {
+                            if self.0.send(frame(Event::Output(chunk))).await.is_err() {
+                                return;
+                            }
+                            tokio::task::yield_now().await;
+                        }
+                        Some(Err(_)) => {
+                            output_failed = true;
+                            output_done = true;
+                            grace = None;
+                        }
+                        None => {
+                            output_done = true;
+                            grace = None;
+                        }
+                    },
+                    _ = async { grace.as_mut().expect("grace armed").await }, if grace.is_some() => {
+                        grace = None;
+                        // Stop waiting if a descendant keeps a pipe open after process exit;
+                        // if both pipes already hit EOF, finish draining buffered ring chunks.
+                        if !state.output_finished().await {
+                            output_failed = true;
+                            output_done = true;
+                        }
+                    }
+                }
+                if output_done {
+                    if let Some((exit_code, duration_ms)) = exit_result {
+                        let _ = self
+                            .0
+                            .send(frame(Event::Exit(LogExit {
+                                exit_code,
+                                duration_ms,
+                                output_failed,
+                            })))
+                            .await;
+                        return;
+                    }
                 }
             }
         });

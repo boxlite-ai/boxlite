@@ -2,17 +2,145 @@
 use super::{BoxStatus, LiteBox, box_impl::BoxImpl};
 use crate::portal::GuestSession;
 use boxlite_shared::{BoxliteError, BoxliteResult, ExecutionClient, LogRequest};
+use parking_lot::Mutex;
+use std::collections::VecDeque;
+use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 
 pub use boxlite_shared::{
     LogEvent, LogExit, exec_output::Event as LogOutput, log_event::Event as LogRecord,
 };
 
+const HOST_QUEUE_CAPACITY: usize = 64;
+const HOST_QUEUE_HARD_LIMIT: usize = 256;
+
+struct QueueState {
+    items: VecDeque<BoxliteResult<LogEvent>>,
+    receiver_closed: bool,
+    sender_closed: bool,
+}
+
+struct QueueInner {
+    state: Mutex<QueueState>,
+    item_ready: Notify,
+    receiver_gone: Notify,
+}
+
 /// Frames in guest delivery order. An error indicates incomplete collection.
-pub type RuntimeLogs = mpsc::Receiver<BoxliteResult<LogEvent>>;
-pub(crate) type LogSender = mpsc::Sender<BoxliteResult<LogEvent>>;
+pub struct RuntimeLogs {
+    inner: Arc<QueueInner>,
+}
+
+pub(crate) struct LogSender {
+    inner: Arc<QueueInner>,
+}
+
+pub(crate) fn channel() -> (LogSender, RuntimeLogs) {
+    let inner = Arc::new(QueueInner {
+        state: Mutex::new(QueueState {
+            items: VecDeque::with_capacity(HOST_QUEUE_CAPACITY),
+            receiver_closed: false,
+            sender_closed: false,
+        }),
+        item_ready: Notify::new(),
+        receiver_gone: Notify::new(),
+    });
+    (
+        LogSender {
+            inner: Arc::clone(&inner),
+        },
+        RuntimeLogs { inner },
+    )
+}
+
+impl RuntimeLogs {
+    /// Receive the next log event, or `None` after the guest finishes draining.
+    pub async fn recv(&mut self) -> Option<BoxliteResult<LogEvent>> {
+        loop {
+            {
+                let mut state = self.inner.state.lock();
+                if let Some(item) = state.items.pop_front() {
+                    return Some(item);
+                }
+                if state.sender_closed {
+                    return None;
+                }
+            }
+            self.inner.item_ready.notified().await;
+        }
+    }
+}
+
+impl Drop for RuntimeLogs {
+    fn drop(&mut self) {
+        let mut state = self.inner.state.lock();
+        state.receiver_closed = true;
+        state.items.clear();
+        drop(state);
+        self.inner.receiver_gone.notify_one();
+    }
+}
+
+impl LogSender {
+    pub(crate) fn is_closed(&self) -> bool {
+        self.inner.state.lock().receiver_closed
+    }
+
+    async fn closed(&self) {
+        loop {
+            if self.is_closed() {
+                return;
+            }
+            self.inner.receiver_gone.notified().await;
+        }
+    }
+
+    /// Enqueue without blocking gRPC reads, dropping the oldest data frame when full.
+    fn push(&self, item: BoxliteResult<LogEvent>) -> bool {
+        let mut state = self.inner.state.lock();
+        if state.receiver_closed {
+            return false;
+        }
+        if state.items.len() >= HOST_QUEUE_CAPACITY {
+            if let Some(idx) = state.items.iter().position(is_droppable_data) {
+                state.items.remove(idx);
+            } else if is_droppable_data(&item) {
+                return true;
+            } else if state.items.len() >= HOST_QUEUE_HARD_LIMIT {
+                state.items.pop_front();
+            }
+        }
+        state.items.push_back(item);
+        drop(state);
+        self.inner.item_ready.notify_one();
+        true
+    }
+}
+
+impl Drop for LogSender {
+    fn drop(&mut self) {
+        self.inner.state.lock().sender_closed = true;
+        self.inner.item_ready.notify_one();
+    }
+}
+
+fn is_droppable_data(item: &BoxliteResult<LogEvent>) -> bool {
+    matches!(
+        item,
+        Ok(LogEvent {
+            event: Some(LogRecord::Output(output)),
+            ..
+        }) if matches!(
+            output.event,
+            Some(LogOutput::Stdout(ref s)) if s.total_bytes.is_none()
+        ) || matches!(
+            output.event,
+            Some(LogOutput::Stderr(ref s)) if s.total_bytes.is_none()
+        )
+    )
+}
 
 impl LiteBox {
     /// Arm one non-terminal output receiver before the next local boot on this handle.
@@ -48,7 +176,7 @@ impl LiteBox {
                         "runtime logs already configured".into(),
                     ));
                 }
-                let (tx, rx) = mpsc::channel(64);
+                let (tx, rx) = channel();
                 *pending = Some(tx);
                 Ok(Some(rx))
             })
@@ -87,7 +215,7 @@ pub(crate) async fn subscribe(session: &GuestSession, tx: LogSender) {
     let mut stream = match result {
         Ok(stream) => stream,
         Err(error) => {
-            let _ = tx.try_send(Err(error));
+            let _ = tx.push(Err(error));
             return;
         }
     };
@@ -105,20 +233,24 @@ pub(crate) async fn subscribe(session: &GuestSession, tx: LogSender) {
                     return;
                 }
                 Ok(Some(frame)) => {
-                    if tx.send(Ok(frame)).await.is_err() {
+                    if !tx.push(Ok(frame)) {
                         return;
                     }
                 }
                 Ok(None) => {
                     let error = BoxliteError::Internal("guest closed before log drain".into());
-                    let _ = tx.send(Err(error)).await;
+                    let _ = tx.push(Err(error));
                     return;
                 }
                 Err(status) => {
-                    let _ = tx.send(Err(status.into())).await;
+                    let _ = tx.push(Err(status.into()));
                     return;
                 }
             }
         }
     });
 }
+
+#[cfg(test)]
+#[path = "tests/logs.rs"]
+mod tests;

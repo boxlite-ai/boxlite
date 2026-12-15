@@ -312,6 +312,11 @@ impl ExecutionState {
         self.inner.lock().await.output.log_stream()
     }
 
+    pub(super) async fn output_finished(&self) -> bool {
+        let output = self.inner.lock().await.output.clone();
+        output.terminal_summary().await.is_some()
+    }
+
     pub(crate) async fn wait_terminal_output_summary(&self) -> OutputTerminalSummary {
         let output = self.inner.lock().await.output.clone();
         let summary = output.wait_terminal_summary().await;
