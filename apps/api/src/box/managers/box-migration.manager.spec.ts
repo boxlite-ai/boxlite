@@ -79,6 +79,23 @@ it('replays the existing job on a second tick and retains its export identity', 
   expect(receiver.handleJobCompletion).toHaveBeenCalledWith({ id: 'export' })
 })
 
+it('skips a migration that disappears between the sweep and the row lock', async () => {
+  const { manager, em, jobs } = sourceBox()
+  jest.spyOn(em, 'findOne').mockResolvedValueOnce(null)
+  await manager.submitMigrationJobs()
+  expect(jobs.createJob).not.toHaveBeenCalled()
+  expect(em.save).not.toHaveBeenCalled()
+})
+
+it('reclaims the export when the archive receipt is missing', async () => {
+  const { manager, m, jobs, em } = sourceBox()
+  m.state = State.PENDING_IMPORT
+  m.arcPath = 'gs://test-bucket/archive'
+  await manager.submitMigrationJobs()
+  expect(em.save).toHaveBeenCalledWith(BoxMigration, expect.objectContaining({ state: State.PENDING_ROLLBACK }))
+  expect(jobs.createJob).not.toHaveBeenCalled()
+})
+
 it('keeps the source when there is no compatible target', async () => {
   const { manager, m, jobs } = sourceBox()
   Object.assign(m, {

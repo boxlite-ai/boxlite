@@ -54,6 +54,7 @@ function importReceipt() {
   }
   const manager = {
     findOne: async (entity: unknown) => (entity === Box ? box : entity === Runner ? target : migration),
+    findOneBy: jest.fn().mockResolvedValue({ draining: true }),
     createQueryBuilder: () => query,
     save: jest.fn(),
   }
@@ -69,10 +70,88 @@ function importReceipt() {
     resourceId: box.id,
     payload: JSON.stringify({ operationId: 'move' }),
   })
-  return { receiver, job, migration, manager, query, cache, stampedAt }
+  return { receiver, job, migration, manager, query, cache, stampedAt, box, target }
 }
 
 describe('migration ownership', () => {
+  it.each([
+    [JobType.EXPORT_BOX, 'A'],
+    [JobType.IMPORT_BOX, 'B'],
+    [JobType.ROLLBACK_IMPORT_BOX, 'B'],
+    [JobType.ROLLBACK_EXPORT_BOX, 'A'],
+    [JobType.DISCARD_EXPORTED_BOX, 'A'],
+    [JobType.EXPORT_CHECKPOINT, 'A'],
+  ] as const)('ignores a late %s callback after completion', async (type, runnerId) => {
+    const { receiver, job, migration, manager, query } = importReceipt()
+    Object.assign(job, { type, runnerId })
+    migration.state = State.COMPLETED
+    await receiver.handleJobCompletion(job)
+    expect(manager.save).not.toHaveBeenCalled()
+    expect(query.update).not.toHaveBeenCalled()
+  })
+
+  it.each(['pending', 'lifecycle', 'removed'])('ignores a %s job without consuming the import', async (scenario) => {
+    const { receiver, job, migration, manager } = importReceipt()
+    if (scenario === 'pending') job.status = JobStatus.IN_PROGRESS
+    if (scenario === 'lifecycle') job.resourceType = ResourceType.BOX
+    if (scenario === 'removed') jest.spyOn(manager, 'findOne').mockResolvedValueOnce(null)
+    await receiver.handleJobCompletion(job)
+    expect(manager.save).not.toHaveBeenCalled()
+    expect(migration.activeJobId).toBe(job.id)
+  })
+
+  it('rolls back a captured disk when the export receipt lacks its native identity', async () => {
+    const { receiver, job, migration, manager } = importReceipt()
+    const arcPath = 'gs://bucket/migrations/move/archive.boxlite'
+    Object.assign(migration, { state: State.PENDING_EXPORT, exportJobId: job.id, runnerId: null, arcPath })
+    job.type = JobType.EXPORT_BOX
+    job.runnerId = 'A'
+    job.resultMetadata = JSON.stringify({
+      checkpointId: migration.operationId,
+      exportJobId: job.id,
+      sourceBoxId: job.resourceId,
+      arcPath,
+      kind: 'disk',
+      sizeBytes: 17,
+      sha256: 'a'.repeat(64),
+      pinnedImage: 'app@sha256:' + 'b'.repeat(64),
+    })
+    await receiver.handleJobCompletion(job)
+    expect(manager.save).toHaveBeenCalledWith(
+      BoxMigration,
+      expect.objectContaining({ state: State.PENDING_ROLLBACK, activeJobId: null, arcPath }),
+    )
+    expect(migration.archive).toBeFalsy()
+  })
+
+  it.each([
+    [JobType.ROLLBACK_IMPORT_BOX, 'B', State.PENDING_ROLLBACK],
+    [JobType.ROLLBACK_EXPORT_BOX, 'A', State.PENDING_ROLLBACK],
+    [JobType.DISCARD_EXPORTED_BOX, 'A', State.PENDING_DISCARD_EXPORTED],
+  ] as const)('retains cleanup work when %s fails', async (type, runnerId, state) => {
+    const { receiver, job, migration, manager, cache } = importReceipt()
+    const arcPath = 'gs://bucket/migrations/move/archive.boxlite'
+    const target = type === JobType.ROLLBACK_EXPORT_BOX ? null : 'B'
+    Object.assign(migration, { state, arcPath, runnerId: target })
+    Object.assign(job, { type, runnerId, status: JobStatus.FAILED, errorMessage: 'cleanup failed' })
+    await receiver.handleJobCompletion(job)
+    expect(manager.save).toHaveBeenCalledWith(
+      BoxMigration,
+      expect.objectContaining({ state, arcPath, runnerId: target, activeJobId: null, blockReason: 'cleanup failed' }),
+    )
+    expect(cache.invalidateAndWait).not.toHaveBeenCalled()
+  })
+
+  it('rejects a valid receipt if the target lost privileged Box support', async () => {
+    const { receiver, job, migration, query, box, target } = importReceipt()
+    box.privileged = true
+    target.supportsPrivileged = false
+    job.resultMetadata = JSON.stringify({ operationId: 'move', targetSequence: 2, nativeId: 'disk' })
+    await receiver.handleJobCompletion(job)
+    expect(query.update).not.toHaveBeenCalled()
+    expect(migration.state).toBe(State.PENDING_ROLLBACK)
+  })
+
   it('keeps ownership on the source when the target reports success without an import receipt', async () => {
     const { receiver, job, query, migration } = importReceipt()
     await receiver.handleJobCompletion(job)
