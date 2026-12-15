@@ -19,6 +19,7 @@ import type { TurnstileService } from '../auth/turnstile.service'
 import { RedisLockProvider } from '../box/common/redis-lock.provider'
 import { BoxRepository } from '../box/repositories/box.repository'
 import { CommerceInternalClient } from '../commerce/commerce-internal.client'
+import { CommerceConflictError, CommerceUnavailableError } from '../commerce/commerce.errors'
 import { Context } from '../common/context/context'
 import { CustomNamingStrategy } from '../common/utils/naming-strategy.util'
 import { TypedConfigService } from '../config/typed-config.service'
@@ -48,6 +49,7 @@ integration.each(['user_id_pk', 'PK_cace4a159ff9f2512dd42373760'])(
     let events: EventEmitter2
     let createDefaultOrganization: jest.SpyInstance
     const resolveReferralCode = jest.fn<Promise<string>, [string]>()
+    const publishReferralNewer = jest.fn<Promise<void>, [string, User]>()
 
     beforeAll(async () => {
       db = await new DataSource({
@@ -86,7 +88,15 @@ integration.each(['user_id_pk', 'PK_cace4a159ff9f2512dd42373760'])(
         imports: [EventEmitterModule.forRoot()],
         providers: [
           UserService,
-          { provide: CommerceInternalClient, useValue: { isConfigured: () => true, resolveReferralCode } },
+          {
+            provide: CommerceInternalClient,
+            useValue: {
+              isConfigured: () => true,
+              acceptsInviteeEmail: () => true,
+              resolveReferralCode,
+              publishReferralNewer,
+            },
+          },
           OrganizationService,
           { provide: DataSource, useValue: db },
           { provide: getRepositoryToken(User), useValue: db.getRepository(User) },
@@ -108,6 +118,7 @@ integration.each(['user_id_pk', 'PK_cace4a159ff9f2512dd42373760'])(
     afterEach(async () => {
       await module?.close()
       resolveReferralCode.mockReset()
+      publishReferralNewer.mockReset()
       jest.restoreAllMocks()
     })
 
@@ -129,6 +140,7 @@ integration.each(['user_id_pk', 'PK_cace4a159ff9f2512dd42373760'])(
       })
       expect(await organizations.findOneByOrFail({ id: other.id })).toMatchObject({ referredByOrganizationId: null })
       expect(invitingOrganization).toMatchObject({ referredByOrganizationId: null })
+      expect(publishReferralNewer).toHaveBeenCalledTimes(1)
     })
 
     it.each([
@@ -194,6 +206,50 @@ integration.each(['user_id_pk', 'PK_cace4a159ff9f2512dd42373760'])(
         referredByOrganizationId: invitingOrganization.id,
       })
     })
+    it('publishes to the inviter recorded on the saved default organization using the persisted invitee', async () => {
+      const inviterId = randomUUID()
+      resolveReferralCode.mockResolvedValueOnce(inviterId)
+      const organizationCreated = jest.fn()
+      events.once(OrganizationEvents.CREATED, organizationCreated)
+
+      const dto = { id: 'referred', name: 'Referred', email: 'referred@gmail.com' }
+      await service.create(dto, Context.user(), 'ABCD2345EF')
+
+      const owner = await db.getRepository(OrganizationUser).findOneByOrFail({ userId: dto.id, isDefaultForUser: true })
+      const storedUser = await db.getRepository(User).findOneByOrFail({ id: dto.id })
+      expect(publishReferralNewer).toHaveBeenCalledTimes(1)
+      const [[recipient, invitee]] = publishReferralNewer.mock.calls
+      expect(recipient).toBe(inviterId)
+      expect(organizationCreated).toHaveBeenCalledWith(
+        expect.objectContaining({ id: owner.organizationId, referredByOrganizationId: recipient }),
+      )
+      expect(organizationCreated.mock.invocationCallOrder[0]).toBeLessThan(
+        publishReferralNewer.mock.invocationCallOrder[0],
+      )
+      expect(invitee).toMatchObject({ id: dto.id, email: dto.email, createdAt: storedUser.createdAt })
+    })
+
+    it.each([
+      [CommerceConflictError, 409, 'referral_conflict'],
+      [CommerceUnavailableError, 503, 'referral_unavailable'],
+    ] as const)(
+      'rolls back the user, default organization and owner when Commerce returns %p',
+      async (ErrorType, status, code) => {
+        resolveReferralCode.mockResolvedValueOnce(randomUUID())
+        publishReferralNewer.mockRejectedValueOnce(new ErrorType('Commerce refused the event'))
+        const dto = { id: 'declined', name: 'Declined', email: 'declined@gmail.com' }
+
+        await expect(service.create(dto, Context.user(), 'ABCD2345EF')).rejects.toMatchObject({
+          status,
+          response: { code },
+        })
+
+        expect(publishReferralNewer).toHaveBeenCalledTimes(1)
+        expect(await db.getRepository(User).countBy({ id: dto.id })).toBe(0)
+        expect(await db.getRepository(Organization).countBy({ createdBy: dto.id })).toBe(0)
+        expect(await db.getRepository(OrganizationUser).countBy({ userId: dto.id })).toBe(0)
+      },
+    )
 
     it('rejects a duplicate ID with 409 without changing the user or emitting another creation event', async () => {
       const original = await service.create(

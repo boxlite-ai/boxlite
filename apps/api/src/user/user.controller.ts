@@ -87,7 +87,11 @@ export class UserController {
     operationId: 'getAuthenticatedUser',
   })
   @ApiHeader(CustomHeaders.REFERRAL_CODE)
-  @ApiReferralErrors(HttpStatus.UNPROCESSABLE_ENTITY, 'Use a different referral code or continue without one.')
+  @ApiReferralErrors(HttpStatus.CONFLICT, 'Continue without the conflicting referral code.')
+  @ApiReferralErrors(
+    HttpStatus.UNPROCESSABLE_ENTITY,
+    'Use a valid referral code and an eligible email, or continue without a code.',
+  )
   @ApiReferralErrors(HttpStatus.SERVICE_UNAVAILABLE, 'Retry with the same referral code later.')
   @ApiResponse({
     status: 200,
