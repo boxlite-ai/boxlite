@@ -339,6 +339,7 @@ pub(crate) fn low_ram_end(ranges: &[(GuestAddress, usize)]) -> io::Result<u64> {
 /// Linux warns about an unaligned initramfs start when freeing its pages.
 pub(crate) fn initramfs_slot(
     ranges: &[(GuestAddress, usize)],
+    kernel: (u64, u64),
     size: usize,
 ) -> io::Result<GuestAddress> {
     if size == 0 {
@@ -354,7 +355,34 @@ pub(crate) fn initramfs_slot(
             format!("an initramfs of {size} bytes does not fit in {len:#x} bytes of RAM"),
         )
     })?;
-    Ok(GuestAddress(start & !(PAGE_SIZE - 1)))
+    let start = start & !(PAGE_SIZE - 1);
+    if start < HIGH_RAM_START || (start < kernel.1 && start + size as u64 > kernel.0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "initramfs overlaps boot data or kernel",
+        ));
+    }
+    Ok(GuestAddress(start))
+}
+
+/// Checks that `[start, end)` lies in one contiguous RAM range at or above `HIGH_RAM_START`.
+pub(crate) fn validate_kernel_span(
+    ranges: &[(GuestAddress, usize)],
+    start: u64,
+    end: u64,
+) -> io::Result<()> {
+    if start < HIGH_RAM_START
+        || start >= end
+        || !ranges
+            .iter()
+            .any(|&(base, len)| base.0 <= start && end - base.0 <= len as u64)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("kernel [{start:#x}, {end:#x}) must fit in contiguous RAM above 1 MiB"),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

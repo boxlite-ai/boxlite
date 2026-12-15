@@ -38,7 +38,7 @@ pub mod registry;
 #[cfg(unix)]
 pub(crate) mod vmm_socket;
 
-use crate::experimental::custom_kernel::{KernelFormat, KernelOptions};
+use crate::experimental::custom_kernel::{KernelFormat, KernelOptions, RawLayout};
 use crate::jailer::SecurityOptions;
 use crate::rootfs::guest::GuestRootfs;
 pub use engine::{Vmm, VmmConfig, VmmInstance};
@@ -56,6 +56,8 @@ pub struct PreparedKernel {
     pub(crate) format: KernelFormat,
     pub(crate) initramfs: Option<PathBuf>,
     pub(crate) command_line: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) raw_layout: Option<RawLayout>,
 }
 
 impl PreparedKernel {
@@ -64,6 +66,7 @@ impl PreparedKernel {
         format: KernelFormat,
         initramfs: Option<PathBuf>,
         command_line: Option<String>,
+        raw_layout: Option<RawLayout>,
     ) -> BoxliteResult<Self> {
         if format == KernelFormat::Auto {
             return Err(BoxliteError::Config(
@@ -72,22 +75,23 @@ impl PreparedKernel {
         }
 
         let staged = KernelOptions {
-            path: path.clone(),
-            format,
-            initramfs: initramfs.clone(),
-            command_line: command_line.clone(),
-        };
-        staged.sanitize()?;
-
-        Ok(Self {
             path,
             format,
             initramfs,
             command_line,
+            raw_layout,
+        };
+        staged.sanitize()?;
+
+        Ok(Self {
+            path: staged.path,
+            format,
+            initramfs: staged.initramfs,
+            command_line: staged.command_line,
+            raw_layout,
         })
     }
 }
-
 /// Available sandbox engine implementations.
 #[derive(
     Clone, Copy, Debug, Default, Eq, PartialEq, Hash, serde::Serialize, serde::Deserialize,

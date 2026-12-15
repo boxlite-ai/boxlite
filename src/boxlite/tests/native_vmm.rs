@@ -2,9 +2,11 @@
 //! Run with `make test:integration:vmm:native` on Linux x86_64 with /dev/kvm.
 
 mod common;
+#[path = "../../vmm/tests/boot/images.rs"]
+mod images;
 
 use anyhow::{Context, ensure};
-use boxlite::experimental::custom_kernel::{self, KernelFormat, KernelOptions};
+use boxlite::experimental::custom_kernel::{self, KernelFormat, KernelOptions, RawLayout};
 use boxlite::experimental::{ExperimentalFeature, RuntimeBuilder, native_vmm};
 use boxlite::runtime::layout::{BoxFilesystemLayout, FilesystemLayout};
 use boxlite::runtime::options::BoxliteOptions;
@@ -761,5 +763,69 @@ async fn assert_native_boot_disk(scenario: BootDisk) {
     );
     if let Some(marker) = marker {
         assert_eq!(marker, "preserved");
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Linux x86_64 with /dev/kvm, VMM_KERNEL and a boxlite-shim built with native"]
+async fn boots_execs_and_restarts_all_five_kernel_formats() {
+    let kernel_path = std::env::var_os("VMM_KERNEL").expect("set VMM_KERNEL or run make vmm:boot");
+    let elf = std::fs::read(&kernel_path).expect("read VMM_KERNEL");
+    let (gz, bz2, zst) = images::compress(&elf);
+    let (raw, load_address, entry_address, memory_size) = images::flatten_elf_to_raw(&elf);
+
+    // `Auto` detects the compressed images; the layout alone makes the flat one `Raw`.
+    let cases = [
+        ("elf", KernelFormat::Elf, elf, None),
+        ("gz", KernelFormat::Auto, gz, None),
+        ("bz2", KernelFormat::Auto, bz2, None),
+        ("zst", KernelFormat::Auto, zst, None),
+        (
+            "raw",
+            KernelFormat::Auto,
+            raw,
+            Some(RawLayout {
+                load_address,
+                entry_address,
+                memory_size,
+            }),
+        ),
+    ];
+
+    for (label, format, bytes, raw_layout) in cases {
+        let home = PerTestBoxHome::new();
+        let runtime = native_runtime(&home);
+        let src_dir = tempfile::tempdir().unwrap();
+        let src_kernel = src_dir.path().join(format!("kernel.{label}"));
+        std::fs::write(&src_kernel, &bytes).unwrap();
+
+        let mut kopts = KernelOptions::new(&src_kernel).with_format(format);
+        if let Some(raw_layout) = raw_layout {
+            kopts = kopts.with_raw_layout(raw_layout);
+        }
+        let mut options = common::alpine_opts();
+        // The raw layout must fit in guest RAM next to the running system.
+        options.memory_mib = Some(512);
+        custom_kernel::configure(&mut options, kopts);
+        native_vmm::configure(&mut options);
+
+        let bx = runtime.create(options, None).await.unwrap();
+        bx.start().await.unwrap();
+        // Remove original source file to prove restart uses staged assets + persisted layout.
+        std::fs::remove_file(&src_kernel).unwrap();
+
+        let out = shell_output(&bx, "printf first-boot").await;
+        assert_eq!(out, "first-boot", "{label}");
+
+        let id = bx.id().to_string();
+        bx.stop().await.unwrap();
+        drop(bx);
+        let bx = runtime.get(&id).await.unwrap().unwrap();
+        bx.start().await.unwrap();
+        let out_after = shell_output(&bx, "printf restarted").await;
+        assert_eq!(out_after, "restarted", "{label}");
+
+        bx.stop().await.unwrap();
+        runtime.remove(&id, true).await.unwrap();
     }
 }

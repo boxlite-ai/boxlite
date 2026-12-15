@@ -1,5 +1,6 @@
 //! Release-candidate direct Linux boot configuration.
 
+use crate::vmm::VmmKind;
 use crate::{BoxliteError, BoxliteResult};
 use serde::{Deserialize, Serialize};
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
@@ -41,6 +42,25 @@ impl KernelFormat {
             Self::ImageGz => "image-gz",
             Self::ImageZstd => "image-zstd",
         }
+    }
+
+    pub(crate) fn validate_krun(
+        self,
+        layout: Option<RawLayout>,
+        has_boot_options: bool,
+    ) -> BoxliteResult<()> {
+        if layout.is_some() {
+            return Err(BoxliteError::Unsupported(
+                "raw kernel layout requires the native engine".into(),
+            ));
+        }
+        if cfg!(target_arch = "x86_64") && self == Self::Raw && has_boot_options {
+            return Err(BoxliteError::Config(
+                "raw custom kernels on x86_64 do not support an initramfs or custom command line"
+                    .into(),
+            ));
+        }
+        Ok(())
     }
 
     fn detect(path: &Path) -> BoxliteResult<Self> {
@@ -139,6 +159,15 @@ impl KernelFormat {
     }
 }
 
+/// Guest physical addresses and byte span for a flat x86_64 kernel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RawLayout {
+    pub load_address: u64,
+    pub entry_address: u64,
+    /// Bytes from the load address through the end of BSS.
+    pub memory_size: u64,
+}
+
 /// Release-candidate direct Linux boot configuration for a box.
 ///
 /// The kernel and optional initramfs are copied into the box's private boot
@@ -153,6 +182,9 @@ pub struct KernelOptions {
     pub initramfs: Option<PathBuf>,
     #[serde(default)]
     pub command_line: Option<String>,
+    /// Required for Native Raw. With `Auto`, a layout selects Raw without probing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_layout: Option<RawLayout>,
 }
 
 impl KernelOptions {
@@ -162,6 +194,7 @@ impl KernelOptions {
             format: KernelFormat::Auto,
             initramfs: None,
             command_line: None,
+            raw_layout: None,
         }
     }
 
@@ -180,23 +213,38 @@ impl KernelOptions {
         self
     }
 
+    /// Boot a flat kernel image placed by `raw_layout`.
+    pub fn with_raw_layout(mut self, raw_layout: RawLayout) -> Self {
+        self.raw_layout = Some(raw_layout);
+        self
+    }
+
+    /// The resolved format when it does not depend on the kernel file: an
+    /// explicit format, or `Raw` for a layout under `Auto`.
+    fn format_without_detection(&self) -> Option<KernelFormat> {
+        match self.format {
+            KernelFormat::Auto => self.raw_layout.map(|_| KernelFormat::Raw),
+            format => Some(format),
+        }
+    }
+
     pub(crate) fn resolve_format(&self) -> BoxliteResult<KernelFormat> {
-        if self.format == KernelFormat::Auto {
-            KernelFormat::detect(&self.path)
-        } else {
-            Ok(self.format)
+        match self.format_without_detection() {
+            Some(format) => Ok(format),
+            None => KernelFormat::detect(&self.path),
         }
     }
 
     /// Validate persisted configuration without reopening host source files.
-    pub(crate) fn sanitize_persisted(&self) -> BoxliteResult<()> {
+    pub(crate) fn sanitize_persisted_for_engine(&self, engine: VmmKind) -> BoxliteResult<()> {
         self.sanitize_shape()?;
-
-        if self.format != KernelFormat::Auto {
-            self.validate_resolved_format(self.format)?;
+        match self.format_without_detection() {
+            Some(resolved) => {
+                self.validate_for_engine(resolved, engine)?;
+                self.validate_resolved_format(resolved)
+            }
+            None => Ok(()),
         }
-
-        Ok(())
     }
 
     fn sanitize_shape(&self) -> BoxliteResult<()> {
@@ -229,8 +277,22 @@ impl KernelOptions {
         Ok(())
     }
 
-    /// Validate the caller-owned source files at the ingestion boundary.
+    /// Validate the caller-owned source files at the ingestion boundary for `engine`.
+    pub(crate) fn sanitize_for_engine(&self, engine: VmmKind) -> BoxliteResult<()> {
+        self.sanitize_files()?;
+        let resolved = self.resolve_format()?;
+        self.validate_for_engine(resolved, engine)?;
+        self.validate_resolved_format(resolved)
+    }
+
+    /// Engine-agnostic validation used by `PreparedKernel::new`.
     pub(crate) fn sanitize(&self) -> BoxliteResult<()> {
+        self.sanitize_files()?;
+        let resolved = self.resolve_format()?;
+        self.validate_resolved_format(resolved)
+    }
+
+    fn sanitize_files(&self) -> BoxliteResult<()> {
         self.sanitize_shape()?;
 
         if !self.path.is_file() {
@@ -247,9 +309,30 @@ impl KernelOptions {
                 initramfs.display()
             )));
         }
+        Ok(())
+    }
 
-        let resolved = self.resolve_format()?;
-        self.validate_resolved_format(resolved)
+    fn validate_for_engine(&self, resolved: KernelFormat, engine: VmmKind) -> BoxliteResult<()> {
+        if engine == VmmKind::Native {
+            #[cfg(target_arch = "x86_64")]
+            if resolved == KernelFormat::PeGz {
+                return Err(BoxliteError::Unsupported(
+                    "native engine does not support: pe-gz kernels".to_string(),
+                ));
+            }
+            if resolved == KernelFormat::Raw && self.raw_layout.is_none() {
+                return Err(BoxliteError::Config(
+                    "native raw kernel requires a raw layout (load_address, entry_address, memory_size)"
+                        .to_string(),
+                ));
+            }
+        } else {
+            resolved.validate_krun(
+                self.raw_layout,
+                self.initramfs.is_some() || self.command_line.is_some(),
+            )?;
+        }
+        Ok(())
     }
 
     fn validate_resolved_format(&self, resolved: KernelFormat) -> BoxliteResult<()> {
@@ -281,14 +364,11 @@ impl KernelOptions {
             std::env::consts::ARCH
         )));
 
-        #[cfg(target_arch = "x86_64")]
-        if resolved == KernelFormat::Raw
-            && (self.initramfs.is_some() || self.command_line.is_some())
-        {
-            return Err(BoxliteError::Config(
-                "raw custom kernels on x86_64 do not support an initramfs or custom command line"
-                    .to_string(),
-            ));
+        if self.raw_layout.is_some() && resolved != KernelFormat::Raw {
+            return Err(BoxliteError::Config(format!(
+                "raw kernel layout is only valid for 'raw' kernels, not '{}'",
+                resolved.as_str()
+            )));
         }
 
         Ok(())

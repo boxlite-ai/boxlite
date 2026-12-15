@@ -24,6 +24,7 @@ fn config(disks: Vec<DiskConfig>) -> VmConfig {
         vcpu_count: 1,
         memory_mib: 2,
         kernel: "unused".into(),
+        kernel_format: crate::KernelFormat::Elf,
         cmdline: String::new(),
         initramfs: None,
         disks,

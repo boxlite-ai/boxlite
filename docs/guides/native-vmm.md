@@ -9,9 +9,10 @@ API. It has no CLI flag yet.
 The experimental integration attaches virtio-blk, reporting balloon, vsock,
 aggregate virtio-fs, Linux gvproxy networking and virtio-console. It boots the
 pinned kernel and guest root, receives the guest ready notification and can
-initialize and execute an Alpine box. Unsupported requests fail explicitly:
-missing/non-ELF kernels, a virtio-fs root, nested virtualization and datagram
-network backends.
+initialize and execute an Alpine box. Supported x86_64 kernel formats are
+`elf`, `image-gz`, `image-bz2`, `image-zstd`, and `raw` (with explicit layout
+fields). Unsupported requests fail explicitly: missing kernels, `pe-gz`
+kernels, a virtio-fs root, nested virtualization and datagram network backends.
 
 The engine takes its kernel from the custom-kernel RC until the runtime bundles
 one: build it with `make vmm:boot` and pass `target/vmm/boot/x86_64/vmlinux`.
@@ -36,6 +37,26 @@ custom_kernel::configure(
 native_vmm::configure(&mut options);
 
 let box_ = runtime.create(options, None).await?;
+```
+
+`KernelOptions::new(path)` detects compressed ELF within the first MiB.
+For a later payload, use `with_format` with `ImageGz`, `ImageBz2` or `ImageZstd`.
+Native decodes one stream or frame at the first matching signature. Use trusted
+images because the decoded ELF is buffered in host memory without a size limit.
+
+For a flat kernel, pass the physical addresses and memory span in bytes from
+the linked image. The layout selects Raw with `Auto` and persists across restarts.
+An explicit non-Raw format conflicts with the layout.
+
+```rust
+use boxlite::experimental::custom_kernel::RawLayout;
+
+let kernel = KernelOptions::new("/absolute/path/to/kernel.raw").with_raw_layout(RawLayout {
+    load_address: 0x100_0000,
+    entry_address: 0x100_0123,
+    memory_size: 24 * 1024 * 1024, // Include trailing BSS. Values are illustrative.
+});
+custom_kernel::configure(&mut options, kernel);
 ```
 
 The engine choice is persisted with the box and rechecked on every start, so a

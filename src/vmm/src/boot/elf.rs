@@ -6,12 +6,14 @@
 use std::io::{self, Read, Seek, SeekFrom};
 
 use linux_loader::loader::{Elf, KernelLoader};
-use vm_memory::{GuestMemoryBackend, ReadVolatile};
+use vm_memory::{GuestAddress, GuestMemoryBackend, ReadVolatile};
+
+use crate::x86_boot_layout::validate_kernel_span;
 
 #[derive(Debug)]
 pub(crate) struct LoadedKernel {
     pub entry: u64,
-    /// Lowest physical address of the loadable segments, or zero if none.
+    /// Lowest physical address of the loadable segments.
     /// Used to keep the boot page tables clear of the kernel's memory.
     pub start: u64,
     /// Exclusive physical end of the loadable segments, including BSS.
@@ -25,12 +27,16 @@ pub(crate) struct LoadedKernel {
 ///
 /// BSS relies on the initial zeroes. A failed load may have written RAM;
 /// discard that RAM before retrying.
-pub(crate) fn load_elf<M, K>(ram: &M, kernel: &mut K) -> io::Result<LoadedKernel>
+pub(crate) fn load_elf<M, K>(
+    ram: &M,
+    kernel: &mut K,
+    ranges: &[(GuestAddress, usize)],
+) -> io::Result<LoadedKernel>
 where
     M: GuestMemoryBackend,
     K: Read + ReadVolatile + Seek,
 {
-    let (start, end) = kernel_bounds(kernel)?;
+    let (start, end) = kernel_bounds(kernel, ranges)?;
     let loaded = Elf::load(ram, None, kernel, None).map_err(io::Error::other)?;
     Ok(LoadedKernel {
         entry: loaded.kernel_load.0,
@@ -39,7 +45,10 @@ where
     })
 }
 
-fn kernel_bounds(kernel: &mut (impl Read + Seek)) -> io::Result<(u64, u64)> {
+fn kernel_bounds(
+    kernel: &mut (impl Read + Seek),
+    ranges: &[(GuestAddress, usize)],
+) -> io::Result<(u64, u64)> {
     const ELF64_HEADER_SIZE: usize = 64;
     const ELF64_PROGRAM_HEADER_SIZE: usize = 56;
     const PT_LOAD: u32 = 1;
@@ -83,7 +92,9 @@ fn kernel_bounds(kernel: &mut (impl Read + Seek)) -> io::Result<(u64, u64)> {
             end = end.max(segment_end);
         }
     }
-    Ok((start.unwrap_or(0), end))
+    let start = start.ok_or_else(|| invalid("ELF64 kernel has no loadable segments"))?;
+    validate_kernel_span(ranges, start, end)?;
+    Ok((start, end))
 }
 
 #[cfg(test)]

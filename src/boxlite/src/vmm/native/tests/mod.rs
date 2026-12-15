@@ -8,7 +8,7 @@ use boxlite_shared::{BoxTransport, errors::BoxliteError};
 use super::engine::{
     build_cmdline, build_config, map_vmm_error, needs_vsock_bridge, unsupported_requests,
 };
-use crate::experimental::custom_kernel::KernelFormat;
+use crate::experimental::custom_kernel::{KernelFormat, RawLayout};
 use crate::jailer::SecurityOptions;
 use crate::rootfs::guest::{GuestRootfs, Strategy};
 use crate::runtime::id::BoxIDMint;
@@ -71,6 +71,7 @@ impl TestBox {
             KernelFormat::Elf,
             initramfs_path,
             Some(CONSOLE_CMDLINE.to_string()),
+            None,
         )
         .unwrap()
     }
@@ -206,17 +207,211 @@ fn a_missing_kernel_and_a_virtiofs_root_are_unsupported() {
 }
 
 #[test]
-fn a_non_elf_kernel_is_unsupported() {
+fn pe_gz_kernel_is_unsupported_on_x86_64() {
     let test_box = TestBox::new();
     let generation = test_box.layout.boot_dir();
     fs::create_dir_all(&generation).unwrap();
-    let path = generation.join("bzImage");
+    let path = generation.join("vmlinuz.pe.gz");
     fs::write(&path, b"MZ").unwrap();
-    let kernel = PreparedKernel::new(path, KernelFormat::ImageGz, None, None).unwrap();
+    let kernel = PreparedKernel {
+        path,
+        format: KernelFormat::PeGz,
+        initramfs: None,
+        command_line: None,
+        raw_layout: None,
+    };
 
-    let requests = unsupported_requests(&test_box.spec(Some(kernel)));
+    let spec = test_box.spec(Some(kernel));
+    assert_eq!(unsupported_requests(&spec), ["pe-gz kernels"]);
+    let error = Native.create(spec).err().expect("create fails");
+    assert!(
+        matches!(&error, BoxliteError::Unsupported(msg) if msg.contains("pe-gz")),
+        "{error:?}"
+    );
+}
 
-    assert_eq!(requests, ["non-ELF kernels"]);
+#[test]
+fn compressed_elf_and_raw_kernels_map_to_vmm_kernel_format() {
+    let test_box = TestBox::new();
+    let generation = test_box.layout.boot_dir();
+    fs::create_dir_all(&generation).unwrap();
+    let initramfs = generation.join("initramfs.cpio");
+    fs::write(&initramfs, b"070701").unwrap();
+
+    for (name, format, expected) in [
+        (
+            "vmlinux.gz",
+            KernelFormat::ImageGz,
+            boxlite_vmm::KernelFormat::ImageGz,
+        ),
+        (
+            "vmlinux.bz2",
+            KernelFormat::ImageBz2,
+            boxlite_vmm::KernelFormat::ImageBz2,
+        ),
+        (
+            "vmlinux.zst",
+            KernelFormat::ImageZstd,
+            boxlite_vmm::KernelFormat::ImageZstd,
+        ),
+    ] {
+        let path = generation.join(name);
+        fs::write(&path, b"compressed-stand-in").unwrap();
+        let kernel = PreparedKernel::new(path, format, None, None, None).unwrap();
+        let spec = test_box.spec(Some(kernel));
+        assert!(unsupported_requests(&spec).is_empty(), "{name}");
+        let cfg = build_config(&spec).unwrap();
+        assert_eq!(cfg.kernel_format, expected, "{name}");
+    }
+
+    let raw_path = generation.join("kernel.raw");
+    fs::write(&raw_path, b"flat-binary").unwrap();
+    let layout = RawLayout {
+        load_address: 0x10_0000,
+        entry_address: 0x10_0200,
+        memory_size: 0x80_0000,
+    };
+    let raw_kernel = PreparedKernel::new(
+        raw_path,
+        KernelFormat::Raw,
+        Some(initramfs),
+        Some(CONSOLE_CMDLINE.to_string()),
+        Some(layout),
+    )
+    .unwrap();
+    let spec = test_box.spec(Some(raw_kernel));
+    assert!(unsupported_requests(&spec).is_empty());
+    let cfg = build_config(&spec).unwrap();
+    assert_eq!(
+        cfg.kernel_format,
+        boxlite_vmm::KernelFormat::Raw {
+            load_address: 0x10_0000,
+            entry_address: 0x10_0200,
+            memory_size: 0x80_0000,
+        }
+    );
+}
+
+#[test]
+fn a_raw_kernel_without_a_layout_fails_before_the_vm_starts() {
+    let test_box = TestBox::new();
+    let generation = test_box.layout.boot_dir();
+    fs::create_dir_all(&generation).unwrap();
+    let path = generation.join("flat.bin");
+    fs::write(&path, b"flat-binary").unwrap();
+    let kernel = PreparedKernel::new(path, KernelFormat::Raw, None, None, None).unwrap();
+
+    let error = build_config(&test_box.spec(Some(kernel))).unwrap_err();
+
+    assert!(
+        matches!(&error, BoxliteError::Config(m) if m.contains("requires a raw layout")),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn box_options_json_roundtrip_preserves_raw_kernel_layout() {
+    use crate::experimental::custom_kernel::{self, KernelOptions};
+
+    let layout = RawLayout {
+        load_address: 0x10_0000,
+        entry_address: 0x10_0200,
+        memory_size: 0x80_0000,
+    };
+    let mut options = BoxOptions::default();
+    custom_kernel::configure(
+        &mut options,
+        KernelOptions::new("/opt/kernel.raw").with_raw_layout(layout),
+    );
+    let json = serde_json::to_string(&options).unwrap();
+    let decoded: BoxOptions = serde_json::from_str(&json).unwrap();
+    assert_eq!(decoded.advanced.kernel.unwrap().raw_layout, Some(layout));
+
+    // Configs persisted before layouts existed still deserialize.
+    let legacy = r#"{"path":"/opt/vmlinux","format":"elf"}"#;
+    let decoded_legacy: KernelOptions = serde_json::from_str(legacy).unwrap();
+    assert_eq!(decoded_legacy.raw_layout, None);
+}
+
+#[test]
+fn box_options_sanitize_applies_the_engine_specific_kernel_rules() {
+    use crate::experimental::custom_kernel::{self, KernelOptions};
+
+    let dir = tempfile::tempdir().unwrap();
+    let raw_path = dir.path().join("kernel.raw");
+    let initramfs = dir.path().join("initramfs.cpio");
+    fs::write(&raw_path, b"flat-raw-kernel").unwrap();
+    fs::write(&initramfs, b"070701").unwrap();
+    let layout = RawLayout {
+        load_address: 0x10_0000,
+        entry_address: 0x10_0000,
+        memory_size: 0x40_0000,
+    };
+    let raw = KernelOptions::new(&raw_path).with_format(KernelFormat::Raw);
+    let native = Some(VmmKind::Native);
+    let sanitize = |engine: Option<VmmKind>, kernel: KernelOptions| {
+        let mut options = BoxOptions::default();
+        options.advanced.engine = engine;
+        custom_kernel::configure(&mut options, kernel);
+        options.sanitize()
+    };
+
+    let auto = KernelOptions::new(&raw_path);
+    assert!(matches!(
+        sanitize(native, auto.clone()),
+        Err(BoxliteError::Config(_))
+    ));
+    let with_layout = auto.clone().with_raw_layout(layout);
+    for conflict in [
+        auto.with_format(KernelFormat::Elf).with_raw_layout(layout),
+        with_layout.clone().with_format(KernelFormat::Elf),
+    ] {
+        assert!(matches!(
+            sanitize(native, conflict),
+            Err(BoxliteError::Config(_))
+        ));
+    }
+    // The layout must bypass detection even when raw bytes resemble another format.
+    fs::write(&raw_path, b"\x7fELF").unwrap();
+    assert_eq!(with_layout.resolve_format().unwrap(), KernelFormat::Raw);
+    sanitize(native, with_layout.clone()).unwrap();
+    with_layout
+        .sanitize_persisted_for_engine(VmmKind::Native)
+        .unwrap();
+    assert!(matches!(
+        with_layout.sanitize_persisted_for_engine(VmmKind::Libkrun),
+        Err(BoxliteError::Unsupported(_))
+    ));
+
+    // Libkrun: a raw kernel takes neither a command line nor a layout.
+    assert!(matches!(
+        sanitize(None, raw.clone().with_command_line("console=ttyS0")),
+        Err(BoxliteError::Config(_))
+    ));
+    assert!(matches!(
+        sanitize(None, raw.clone().with_raw_layout(layout)),
+        Err(BoxliteError::Unsupported(_))
+    ));
+    // Native: pe-gz stays unsupported and raw needs the layout.
+    assert!(matches!(
+        sanitize(
+            native,
+            KernelOptions::new(&raw_path).with_format(KernelFormat::PeGz)
+        ),
+        Err(BoxliteError::Unsupported(_))
+    ));
+    let error = sanitize(native, raw.clone()).unwrap_err();
+    assert!(
+        matches!(&error, BoxliteError::Config(m) if m.contains("requires a raw layout")),
+        "{error:?}"
+    );
+    sanitize(
+        native,
+        raw.with_raw_layout(layout)
+            .with_initramfs(&initramfs)
+            .with_command_line("console=hvc0"),
+    )
+    .unwrap();
 }
 
 #[test]

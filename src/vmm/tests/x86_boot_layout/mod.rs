@@ -47,7 +47,7 @@ fn e820_reports_two_ranges_below_the_mmio_hole() {
 #[test]
 fn slots_the_archive_in_the_low_ram_band_when_high_ram_exists() {
     let ranges = X86_LAYOUT.ranges(6144 << 20).unwrap();
-    let start = initramfs_slot(&ranges, 5000).unwrap();
+    let start = initramfs_slot(&ranges, (0, 0), 5000).unwrap();
 
     assert_eq!(start, GuestAddress(0xBFFF_E000));
     assert!(start.0 < 0x1_0000_0000);
@@ -58,16 +58,18 @@ fn refuses_an_archive_larger_than_the_low_ram_band() {
     let ranges = X86_LAYOUT.ranges(6144 << 20).unwrap();
 
     assert_eq!(
-        initramfs_slot(&ranges, 0xC000_0000 + 1).unwrap_err().kind(),
+        initramfs_slot(&ranges, (0, 0), 0xC000_0000 + 1)
+            .unwrap_err()
+            .kind(),
         io::ErrorKind::InvalidInput
     );
     assert_eq!(
-        initramfs_slot(&[], 1).unwrap_err().kind(),
+        initramfs_slot(&[], (0, 0), 1).unwrap_err().kind(),
         io::ErrorKind::InvalidInput
     );
     // The slot must be in the low band containing GPA 0, even if high RAM is large enough.
     assert_eq!(
-        initramfs_slot(&ranges[1..], 1).unwrap_err().kind(),
+        initramfs_slot(&ranges[1..], (0, 0), 1).unwrap_err().kind(),
         io::ErrorKind::InvalidInput
     );
 }
@@ -259,7 +261,7 @@ mod windows {
     fn large_ram_places_the_tables_after_elf_bss_and_before_the_initramfs() {
         let ranges = X86_LAYOUT.ranges(24 * GIB).unwrap();
         let kernel = (0x10_0000, 0x10_3080);
-        let archive = initramfs_slot(&ranges, 5000).unwrap();
+        let archive = initramfs_slot(&ranges, kernel, 5000).unwrap();
         let with_archive =
             plan_boot_tables(&ranges, kernel, Some((archive, 5000)), PageSize::Mib).unwrap();
         assert_eq!(with_archive.tables().0, 0x10_4000);
@@ -331,5 +333,29 @@ mod windows {
             .err()
             .unwrap();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn validates_kernel_spans() {
+        use crate::x86_boot_layout::validate_kernel_span;
+
+        let ranges = X86_LAYOUT.ranges(6 * GIB).unwrap();
+        validate_kernel_span(&ranges, 0x10_0000, 0x20_0000).unwrap();
+        for (start, end) in [
+            (0x10_0000, 0x10_0000),         // empty
+            (0x20_0000, 0x10_0000),         // inverted
+            (0x7000, 0x8000),               // below HIGH_RAM_START
+            (0x9_fc00, 0x10_0000),          // BIOS hole
+            (0xbfff_f000, 0xc000_1000),     // straddles 32-bit MMIO hole
+            (0x1_bfff_f000, 0x1_c000_1000), // exceeds high RAM
+        ] {
+            assert_eq!(
+                validate_kernel_span(&ranges, start, end)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidInput,
+                "[{start:#x}, {end:#x})"
+            );
+        }
     }
 }

@@ -29,6 +29,7 @@ pub(super) fn config(vcpu_count: u8) -> VmConfig {
         vcpu_count,
         memory_mib: 1,
         kernel: "unused".into(),
+        kernel_format: crate::KernelFormat::Elf,
         cmdline: String::new(),
         initramfs: None,
         disks: vec![],

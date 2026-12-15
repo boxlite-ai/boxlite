@@ -50,6 +50,10 @@ custom_kernel::configure(
 let box_ = runtime.create(options, None).await?;
 ```
 
+On x86_64, the [Native engine](native-vmm.md) requires `with_raw_layout`
+for flat kernels and accepts a command line and initramfs with them. Libkrun
+rejects Native layouts and does not accept either option for x86_64 Raw.
+
 The local runtime checks the opt-in again when it consumes persisted box
 configuration. A later CLI `start` or `restart` therefore also needs
 `BOXLITE_EXPERIMENTAL=custom-kernel`; an SDK process must construct its runtime

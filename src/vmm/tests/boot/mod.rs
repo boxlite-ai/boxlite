@@ -78,6 +78,7 @@ fn config(kernel: PathBuf, cmdline: &str) -> VmConfig {
         vcpu_count: 1,
         memory_mib: MEMORY_MIB,
         kernel,
+        kernel_format: crate::KernelFormat::Elf,
         cmdline: cmdline.into(),
         initramfs: None,
         disks: Vec::new(),
@@ -200,6 +201,161 @@ fn a_failure_names_its_step_and_keeps_the_io_cause() {
     }
 }
 
+#[test]
+fn prepare_loads_compressed_elf_and_raw_kernels() {
+    let elf = fixture();
+    let (gz, bz2, zst) = images::compress(&elf);
+
+    for (name, bytes, format) in [
+        ("vmlinux.gz", gz, crate::KernelFormat::ImageGz),
+        ("vmlinux.bz2", bz2, crate::KernelFormat::ImageBz2),
+        ("vmlinux.zst", zst, crate::KernelFormat::ImageZstd),
+    ] {
+        let file = TempFile::new(name, &bytes);
+        let mut cfg = config(file.0.clone(), CMDLINE);
+        cfg.kernel_format = format;
+        let ram = ram();
+        let leaf = PageSize::Mib.checked(false).unwrap();
+        let regs = prepare(&ram, &cfg, leaf).unwrap().boot_regs;
+        assert_eq!(regs.rip, ENTRY, "{name}");
+    }
+
+    let raw_file = TempFile::new("kernel.raw", b"RAW_CODE_1234567");
+    let mut raw_cfg = config(raw_file.0.clone(), CMDLINE);
+    raw_cfg.kernel_format = crate::KernelFormat::Raw {
+        load_address: 0x10_0000,
+        entry_address: 0x10_0000,
+        memory_size: 0x4000,
+    };
+    let ram = ram();
+    let leaf = PageSize::Mib.checked(false).unwrap();
+    let regs = prepare(&ram, &raw_cfg, leaf).unwrap().boot_regs;
+    assert_eq!(regs.rip, 0x10_0000);
+}
+
+#[test]
+fn compressed_payload_must_be_an_elf_kernel() {
+    let bytes = zstd::stream::encode_all(&[0u8; 64][..], 1).unwrap();
+    let file = TempFile::new("non-elf.zst", &bytes);
+    let mut cfg = config(file.0.clone(), CMDLINE);
+    cfg.kernel_format = crate::KernelFormat::ImageZstd;
+    let err = prepare(&ram(), &cfg, PageSize::Mib.checked(false).unwrap()).unwrap_err();
+    assert!(
+        matches!(err, Error::LoadKernel { source, .. } if source.kind() == io::ErrorKind::InvalidInput)
+    );
+}
+
+#[test]
+fn prepare_rejects_elf_bss_exceeding_ram_or_entering_mmio_hole() {
+    // Fixture segment 2 is pure BSS at header offset 64 + 2 * 56 = 176.
+    // p_paddr is at +24, p_memsz is at +40.
+    let mut bss_over_ram = fixture();
+    bss_over_ram[176 + 40..176 + 48].copy_from_slice(&(4u64 << 20).to_le_bytes());
+    let file = TempFile::new("bss-over-ram.elf", &bss_over_ram);
+    let err = prepare(
+        &ram(),
+        &config(file.0.clone(), CMDLINE),
+        PageSize::Mib.checked(false).unwrap(),
+    )
+    .unwrap_err();
+    assert!(matches!(err, Error::LoadKernel { .. }), "{err:?}");
+    let cause = err
+        .source()
+        .and_then(|s| s.downcast_ref::<io::Error>())
+        .unwrap();
+    assert_eq!(cause.kind(), io::ErrorKind::InvalidInput);
+
+    // Pure BSS straddling [0xC000_0000, 0x1_0000_0000) in 6 GiB layout.
+    let mut bss_mmio = fixture();
+    bss_mmio[176 + 24..176 + 32].copy_from_slice(&0xbfff_f000u64.to_le_bytes());
+    bss_mmio[176 + 40..176 + 48].copy_from_slice(&0x2000u64.to_le_bytes());
+    let ranges_6g = crate::memory::X86_LAYOUT.ranges(6144 << 20).unwrap();
+    let err = crate::boot::elf::load_elf(
+        ram().boot_memory().as_ref(),
+        &mut io::Cursor::new(&bss_mmio),
+        &ranges_6g,
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+}
+
+#[test]
+fn prepare_rejects_initramfs_overlapping_kernel() {
+    let kernel = TempFile::new("overlap.elf", &fixture());
+    // 2 MiB RAM, fixture ends at 0x10_3080; an archive of 0x10_0000 bytes lands at 0x10_0000.
+    let archive = vec![0x5au8; 0x10_0000];
+    let initramfs = TempFile::new("overlap.cpio", &archive);
+    let mut cfg = config(kernel.0.clone(), CMDLINE);
+    cfg.initramfs = Some(initramfs.0.clone());
+    let err = prepare(&ram(), &cfg, PageSize::Mib.checked(false).unwrap()).unwrap_err();
+    assert!(matches!(err, Error::LoadInitramfs { .. }), "{err:?}");
+    let cause = err
+        .source()
+        .and_then(|s| s.downcast_ref::<io::Error>())
+        .unwrap();
+    assert_eq!(cause.kind(), io::ErrorKind::InvalidInput);
+}
+
+#[test]
+fn prepare_rejects_low_ram_elf_segments() {
+    let mut low_ram = fixture();
+    low_ram[64 + 24..64 + 32].copy_from_slice(&0x7000u64.to_le_bytes());
+    let file = TempFile::new("low.elf", &low_ram);
+    let err = prepare(
+        &ram(),
+        &config(file.0.clone(), CMDLINE),
+        PageSize::Mib.checked(false).unwrap(),
+    )
+    .unwrap_err();
+    assert!(matches!(err, Error::LoadKernel { .. }), "{err:?}");
+}
+
+pub(crate) mod images;
+
+#[test]
+#[ignore = "requires Linux x86_64 with access to /dev/kvm and VMM_KERNEL naming an x86_64 vmlinux"]
+fn boots_compressed_elf_and_raw_kernels_on_512_mib_kvm() {
+    let kernel_path = std::env::var_os("VMM_KERNEL")
+        .expect("set VMM_KERNEL or run make test:integration:vmm:linux");
+    let elf = fs::read(&kernel_path).expect("read VMM_KERNEL");
+
+    let (gz, bz2, zst) = images::compress(&elf);
+    let (raw, load_address, entry_address, memory_size) = images::flatten_elf_to_raw(&elf);
+
+    let cases = [
+        ("vmlinux-512m.gz", gz, crate::KernelFormat::ImageGz),
+        ("vmlinux-512m.bz2", bz2, crate::KernelFormat::ImageBz2),
+        ("vmlinux-512m.zst", zst, crate::KernelFormat::ImageZstd),
+        (
+            "vmlinux-512m.raw",
+            raw,
+            crate::KernelFormat::Raw {
+                load_address,
+                entry_address,
+                memory_size,
+            },
+        ),
+    ];
+
+    for (name, bytes, format) in cases {
+        let file = TempFile::new(name, &bytes);
+        let mut cfg = linux_config(1, LINUX_CMDLINE, None);
+        cfg.memory_mib = 512;
+        cfg.kernel = file.0.clone();
+        cfg.kernel_format = format;
+        let log = SerialLog::default();
+        let mut run = run_linux(&cfg, true, BOOT_TIMEOUT, Console::to(&log));
+        run.console.finish();
+        let text = log.text();
+        assert_reset(&run, &text);
+        assert!(text.contains("Linux version "), "{name}:\n{text}");
+        assert!(
+            text.contains("VFS: Unable to mount root fs"),
+            "{name}:\n{text}"
+        );
+    }
+}
+
 /// The real-kernel tests boot `VMM_KERNEL` with one of these command lines:
 /// the early console, which polls the UART, or the 8250 driver's console.
 const LINUX_CMDLINE: &str = "earlycon=uart8250,io,0x3f8 keep_bootcon panic=-1 reboot=k";
@@ -219,6 +375,7 @@ fn linux_config(vcpu_count: u8, cmdline: &str, initramfs: Option<PathBuf>) -> Vm
         vcpu_count,
         memory_mib: 256,
         kernel: kernel.into(),
+        kernel_format: crate::KernelFormat::Elf,
         cmdline: cmdline.into(),
         initramfs,
         disks: Vec::new(),

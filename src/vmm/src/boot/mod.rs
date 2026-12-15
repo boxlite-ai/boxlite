@@ -3,7 +3,7 @@
 
 //! Guest boot loading. The VMM is the boot loader: it writes the boot data into
 //! guest RAM itself and starts the boot vCPU at the kernel entry. [`prepare`]
-//! loads the kernel with `elf` and the initramfs with `initramfs`, writes the
+//! loads the selected kernel and the initramfs with `initramfs`, writes the
 //! zero page and command line with `params`, describes the vCPUs and the IOAPIC
 //! with `mptable`, and sets up the x86_64 64-bit entry state with `entry`.
 
@@ -13,7 +13,7 @@ use boxlite_hypervisor::X86BootRegisters;
 use vm_memory::GuestAddress;
 
 use crate::{
-    config::VmConfig,
+    config::{KernelFormat, VmConfig},
     error::{Error, Result},
     memory::{GuestMemoryMmap, GuestRam},
     x86_boot_layout::{self, CheckedBootLeaf, PageSize},
@@ -21,11 +21,13 @@ use crate::{
 #[cfg(target_os = "linux")]
 use crate::{cpu_features::X86MemoryCaps, hotplug::HotplugWindow, memory::ram_ranges};
 
+mod compressed;
 pub(crate) mod elf;
 pub(crate) mod entry;
 pub(crate) mod initramfs;
 pub(crate) mod mptable;
 pub(crate) mod params;
+mod raw;
 
 /// Internal leaf-size switch; any selected size must pass host preflight before use.
 pub(crate) const BOOT_LEAF: PageSize = PageSize::Mib;
@@ -84,15 +86,35 @@ pub(crate) fn prepare(
         path: config.kernel.clone(),
         source,
     };
-    let mut kernel = File::open(&config.kernel).map_err(load_kernel)?;
-    let kernel = elf::load_elf(memory, &mut kernel).map_err(load_kernel)?;
+    let mut file = File::open(&config.kernel).map_err(load_kernel)?;
+    let kernel = match config.kernel_format {
+        KernelFormat::Elf => elf::load_elf(memory, &mut file, &ranges),
+        KernelFormat::Raw {
+            load_address,
+            entry_address,
+            memory_size,
+        } => raw::load_raw(
+            memory,
+            &mut file,
+            &ranges,
+            load_address,
+            entry_address,
+            memory_size,
+        ),
+        format => compressed::decompress_elf(&mut file, format)
+            .and_then(|bytes| elf::load_elf(memory, &mut io::Cursor::new(bytes), &ranges)),
+    }
+    .map_err(load_kernel)?;
+    let bounds = (kernel.start, kernel.end);
     let initramfs = config
         .initramfs
         .as_ref()
         .map(|path| {
-            load_initramfs_file(memory, &ranges, path).map_err(|source| Error::LoadInitramfs {
-                path: path.clone(),
-                source,
+            load_initramfs_file(memory, &ranges, bounds, path).map_err(|source| {
+                Error::LoadInitramfs {
+                    path: path.clone(),
+                    source,
+                }
             })
         })
         .transpose()?;
@@ -100,13 +122,8 @@ pub(crate) fn prepare(
         what: "boot GDT and page tables",
         source,
     };
-    let plan = x86_boot_layout::plan_boot_tables(
-        &ranges,
-        (kernel.start, kernel.end),
-        initramfs,
-        leaf.page_size(),
-    )
-    .map_err(table_error)?;
+    let plan = x86_boot_layout::plan_boot_tables(&ranges, bounds, initramfs, leaf.page_size())
+        .map_err(table_error)?;
     let fast = plan.tables().0 == x86_boot_layout::TABLES_BASE;
     let reserved = plan.reserved(fast);
     let zero_page =
@@ -130,11 +147,12 @@ pub(crate) fn prepare(
 fn load_initramfs_file(
     memory: &GuestMemoryMmap,
     ranges: &[(GuestAddress, usize)],
+    kernel: (u64, u64),
     path: &Path,
 ) -> io::Result<(GuestAddress, usize)> {
     let mut file = File::open(path)?;
     let size = usize::try_from(file.metadata()?.len()).map_err(io::Error::other)?;
-    let start = initramfs::load_initramfs(memory, ranges, &mut file, size)?;
+    let start = initramfs::load_initramfs(memory, ranges, kernel, &mut file, size)?;
     Ok((start, size))
 }
 

@@ -171,6 +171,7 @@ impl BootAssetStore {
             manifest.format,
             initramfs_path,
             configured.command_line.clone(),
+            configured.raw_layout,
         )
         .map(Some)
     }
@@ -197,6 +198,7 @@ impl BootAssetStore {
             format: configured.format,
             initramfs,
             command_line: configured.command_line.clone(),
+            raw_layout: configured.raw_layout,
         })
     }
 
@@ -258,6 +260,7 @@ impl BootAssetStore {
                     .as_ref()
                     .map(|_| generation_dir.join(LEGACY_INITRAMFS_FILE)),
                 configured.command_line.clone(),
+                configured.raw_layout,
             )?;
             let manifest = BootAssetsManifest {
                 version: MANIFEST_VERSION,
@@ -443,6 +446,7 @@ fn validate_generation_name(generation: &str) -> BoxliteResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::experimental::custom_kernel::RawLayout;
     use crate::runtime::layout::FsLayoutConfig;
 
     fn valid_format() -> KernelFormat {
@@ -528,6 +532,27 @@ mod tests {
         let staged = store.stage(&configured).unwrap();
         std::fs::remove_file(kernel).unwrap();
         std::fs::remove_file(initramfs).unwrap();
+
+        let reused = store.prepare(&configured).unwrap();
+
+        assert_eq!(reused, staged);
+    }
+
+    #[test]
+    fn restart_reuses_a_raw_generation_with_its_layout() {
+        let (temp, layout, ..) = fixture();
+        let raw = temp.path().join("kernel.raw");
+        std::fs::write(&raw, b"flat kernel").unwrap();
+        let configured = KernelOptions::new(&raw).with_raw_layout(RawLayout {
+            load_address: 0x10_0000,
+            entry_address: 0x10_0004,
+            memory_size: 0x80_0000,
+        });
+        let store = BootAssetStore::new(layout);
+        let staged = store.stage(&configured).unwrap();
+        assert_eq!(staged.format, KernelFormat::Raw);
+        assert_eq!(staged.raw_layout, configured.raw_layout);
+        std::fs::remove_file(raw).unwrap();
 
         let reused = store.prepare(&configured).unwrap();
 

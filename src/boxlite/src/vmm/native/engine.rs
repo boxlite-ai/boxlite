@@ -107,7 +107,10 @@ pub(crate) fn unsupported_requests(spec: &InstanceSpec) -> Vec<&'static str> {
     let mut requests = Vec::new();
     match &spec.kernel {
         None => requests.push("booting without advanced.kernel"),
-        Some(kernel) if kernel.format != KernelFormat::Elf => requests.push("non-ELF kernels"),
+        Some(kernel) if kernel.format == KernelFormat::PeGz => requests.push("pe-gz kernels"),
+        Some(kernel) if kernel.format == KernelFormat::Auto => {
+            requests.push("unresolved kernel format");
+        }
         Some(_) => {}
     }
     if !matches!(spec.guest_rootfs.strategy, Strategy::Disk { .. }) {
@@ -151,6 +154,24 @@ pub(crate) fn build_config(spec: &InstanceSpec) -> BoxliteResult<VmConfig> {
         .kernel
         .as_ref()
         .ok_or_else(|| unsupported(&["booting without advanced.kernel"]))?;
+    let kernel_format = match kernel.format {
+        KernelFormat::Elf => boxlite_vmm::KernelFormat::Elf,
+        KernelFormat::ImageGz => boxlite_vmm::KernelFormat::ImageGz,
+        KernelFormat::ImageBz2 => boxlite_vmm::KernelFormat::ImageBz2,
+        KernelFormat::ImageZstd => boxlite_vmm::KernelFormat::ImageZstd,
+        KernelFormat::Raw => {
+            let layout = kernel.raw_layout.ok_or_else(|| {
+                BoxliteError::Config("native raw kernel requires a raw layout".to_string())
+            })?;
+            boxlite_vmm::KernelFormat::Raw {
+                load_address: layout.load_address,
+                entry_address: layout.entry_address,
+                memory_size: layout.memory_size,
+            }
+        }
+        KernelFormat::PeGz => return Err(unsupported(&["pe-gz kernels"])),
+        KernelFormat::Auto => return Err(unsupported(&["unresolved kernel format"])),
+    };
     let disks = spec
         .block_devices
         .devices()
@@ -169,6 +190,7 @@ pub(crate) fn build_config(spec: &InstanceSpec) -> BoxliteResult<VmConfig> {
         vcpu_count: spec.cpus.unwrap_or(DEFAULT_CPUS),
         memory_mib: spec.memory_mib.unwrap_or(DEFAULT_MEMORY_MIB),
         kernel: kernel.path.clone(),
+        kernel_format,
         cmdline: build_cmdline(spec, kernel.command_line.as_deref()),
         initramfs: kernel.initramfs.clone(),
         disks,

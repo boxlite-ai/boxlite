@@ -9,7 +9,7 @@ It returns how the VM ended (see [Lifecycle](#lifecycle)).
 [VMM design](../../docs/contributing/architecture/vmm/README.md) specifies the
 lifecycle API, memory layout, buses, interrupts, and threads.
 
-`Vm`, `VmConfig`, `RestoreConfig`, `ReclaimPolicy`, `VmExit`, `VmControl`,
+`Vm`, `VmConfig`, `KernelFormat`, `RestoreConfig`, `ReclaimPolicy`, `VmExit`, `VmControl`,
 `VmStatus`, `StopHandle`, `ControlReason`, `Error`, and `Result` are public.
 So are `BusKind` and `Conflict`, which `Error::ChipsetConflicts` carries.
 `Vm::new(config, console)` adds COM1, the CMOS RTC, the i8042 and virtio-balloon; COM1
@@ -37,7 +37,7 @@ boxlite-vmm
 | `vm` | `Vm<H>`: validate the configuration, allocate and register RAM on host backend `H`, compose the devices through `build` and `devices::add_all`, load the boot data, and run the vCPUs until the first event; `with_backend` is the test seam |
 | `control` | `VmControl` provides runtime controls for VM status, pause, resume, export, stop, and `resize_disk` by configured ID |
 | `lifecycle` | `Lifecycle` coordinates the one-shot run, pause epochs, the control mailbox, and the shared stop latch |
-| `boot` | Linux x86_64 boot: `prepare` loads the pinned ELF kernel through linux-loader, places an optional initramfs at the top of low RAM, writes the zero page, E820 map, command line and MP table, and sets up the 64-bit entry state (GDT, identity page tables, registers) |
+| `boot` | Linux x86_64 boot: `prepare` loads the selected kernel, places an optional initramfs at the top of low RAM, writes the zero page, E820 map, command line and MP table, and sets up the 64-bit entry state (GDT, identity page tables, registers) |
 | `config` | `VmConfig`: CPU, RAM, kernel and initramfs, disks, optional filesystem/vsock/network, and virtio console; 1..=64 vCPUs, nonzero `u32` MiB of RAM whose layout must pass host and boot address checks, a printable-ASCII command line under 2048 bytes, and at most 8 disks |
 | `error` | VMM errors that keep the hypervisor's cause chain, including a virtio device that cannot continue |
 | `memory` | `GuestRam`: owned guest RAM, the RAM layout, and the registration lifetime rules |
@@ -345,7 +345,16 @@ Reset discards queued commands. After VM exit, both operations return
 
 ## Kernel loading
 
-On Linux x86_64, `boot::elf::load_elf(ram, kernel)` delegates ELF parsing and
+`VmConfig::kernel_format` selects the loader. For `ImageGz`, `ImageBz2` and
+`ImageZstd`, the VMM scans for the first matching compression signature and
+passes one decoded stream or frame to the ELF loader. It ignores trailing data.
+The decoded image is buffered in host memory without a size limit.
+
+`Raw` copies a flat image to `load_address` and starts the boot CPU at
+`entry_address` within the file data. `memory_size` includes zero-filled BSS.
+The entire kernel span must fit in one RAM region at or above 1 MiB.
+
+On Linux x86_64, `boot::elf::load_elf` delegates ELF parsing and
 segment loading to rust-vmm's linux-loader and returns `io::Result<LoadedKernel>`
 with `entry` and the physical bounds (`start`/`end`, including BSS) so the boot
 page tables can stay clear of the kernel. It reads `kernel` through a seekable
@@ -398,7 +407,7 @@ shorter than 2048 bytes, the kernel's `COMMAND_LINE_SIZE` with the NUL.
 linux-loader's `Cmdline` refuses the same lines, after trimming surrounding
 whitespace.
 
-`boot::prepare(ram, config, leaf)` opens `config.kernel` and runs `load_elf`,
+`boot::prepare(ram, config, leaf)` loads `config.kernel`,
 loads the optional initramfs, and plans the boot tables using the checked
 `leaf`. It then writes the boot parameters and MP table and sets up long-mode
 entry on fresh RAM, returning a `BootSetup` with the boot vCPU registers. A
@@ -429,15 +438,13 @@ SIPI; on KVM each waiting vCPU's `run` returns `Interrupted` once, for the
 
 ## Initramfs
 
-`boot::initramfs::load_initramfs(ram, image, size)` reads the archive into the
+`boot::initramfs::load_initramfs` reads the archive into the
 highest 4 KiB-aligned slot of the RAM region at 0, as Firecracker and
 cloud-hypervisor do, and returns its start. An empty archive, or one larger
 than that region, fails with `InvalidInput` before anything is written.
 
-Like those VMMs, it does not check that the slot stays clear of the kernel.
-Only tests boot an initramfs; production boots from a disk. Their inputs are
-fixed, and the KVM boot test below fails if the archive overwrites the kernel.
-Accepting an initramfs from production configuration would need that check.
+The loader rejects a slot below 1 MiB or overlapping the kernel, including BSS,
+before copying any archive bytes.
 
 Linux ignores `initrd_addr_max`, so
 the archive may sit anywhere in RAM; it must be uncompressed newc, since the

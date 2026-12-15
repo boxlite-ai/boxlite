@@ -57,6 +57,7 @@ fn config(vcpu_count: u8, memory_mib: u32) -> VmConfig {
         vcpu_count,
         memory_mib,
         kernel: "vmlinux".into(),
+        kernel_format: crate::KernelFormat::Elf,
         cmdline: "console=ttyS0".into(),
         initramfs: None,
         disks: Vec::new(),

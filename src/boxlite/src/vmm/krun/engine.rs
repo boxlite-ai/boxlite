@@ -96,6 +96,10 @@ impl Krun {
             return Ok(());
         };
 
+        kernel.format.validate_krun(
+            kernel.raw_layout,
+            kernel.initramfs.is_some() || kernel.command_line.is_some(),
+        )?;
         let format = match kernel.format {
             KernelFormat::Auto => {
                 return Err(BoxliteError::Engine(
