@@ -1126,9 +1126,31 @@ and the shim controller:
 - **Per-box checkpoint staging layout and path derivation:** `BoxFilesystemLayout::checkpoint_dir()`
   and `checkpoint_dir_for()` (`src/boxlite/src/runtime/layout.rs`) define the
   per-box `checkpoint/` staging directory. `vmm::checkpoint::resolve_vmm_paths()`
-  derives `VmmRuntimePaths` (`vmm_socket_path`, `box_tmp_dir`,
-  `container_disk_path` from `vda`, and `guest_rootfs_path` from `vdb` with
-  fallback to `Strategy::Disk`) from an `InstanceSpec`.
+  derives the control socket and per-box tmp directory, and
+  `vmm::checkpoint::vmstate_capture_path()` resolves the fixed single-slot
+  capture path `{box_tmp_dir}/vmstate.krun`. The Runtime owns the launch disk
+  set and [archive transaction](../../../concepts/storage.md).
+- **Serialized pause/save/resume owner:** `vmm::checkpoint::owner::Owner<V>`
+  guards a single shim's VM backend behind a `Mutex` state machine
+  (`Running`, `Paused`, `Terminated`) with non-blocking `try_lock` admission to
+  reject concurrent control requests. `Pause` transitions `Running -> Paused`
+  (`ShimShutdown` transitions to `Terminated`; recoverable errors keep
+  `Running`). `Save` is valid only in `Paused`: it verifies `box_tmp_dir` is a
+  real, current-UID-owned, non-group/world-writable directory via
+  `O_NOFOLLOW | O_DIRECTORY`, rejects symlinked target or temporary paths,
+  ignores `SIGXFSZ` so file limits surface as write errors, writes to
+  `{box_tmp_dir}/.vmstate.krun.tmp`, and atomically renames it to
+  `{box_tmp_dir}/vmstate.krun` while remaining `Paused`. Non-fatal `Save`
+  errors clean up the temporary file and keep `Paused` so the host RAII guard
+  can issue `Resume`; `ShimShutdown` cleans up the temporary file and enters
+  `Terminated`. `Resume` transitions `Paused -> Running`; any `Resume` failure
+  enters `Terminated` and returns `ControlError::ShimShutdown` so the control
+  socket flushes HTTP 500 and exits the shim. Backend calls run under an
+  abort-on-unwind guard.
+- **Activation requirements:** a backend must guarantee `pause` drains
+  outstanding writes and `save_vm_state` writes to the provided temporary path
+  without resuming the VM. The generic owner is registered once a production
+  backend's sandbox and FFI support land.
 - **`InstanceSpec.checkpoint_restore` and shim RO forwarding:**
   `InstanceSpec.checkpoint_restore: Option<PathBuf>` (`#[serde(default)]`)
   carries an optional saved vmstate file path from the host launcher into

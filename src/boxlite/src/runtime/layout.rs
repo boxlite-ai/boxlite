@@ -669,8 +669,16 @@ impl BoxFilesystemLayout {
         // it must exist BEFORE anything binds, or boot fails on ENOENT.
         self.sockets().ensure()?;
 
-        std::fs::create_dir_all(self.tmp_dir())
+        let tmp_dir = self.tmp_dir();
+        std::fs::create_dir_all(&tmp_dir)
             .map_err(|e| BoxliteError::Storage(format!("failed to create tmp dir: {e}")))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp_dir, std::fs::Permissions::from_mode(0o700)).map_err(
+                |e| BoxliteError::Storage(format!("failed to set tmp dir permissions: {e}")),
+            )?;
+        }
 
         std::fs::create_dir_all(self.disks_dir())
             .map_err(|e| BoxliteError::Storage(format!("failed to create disks dir: {e}")))?;
@@ -1176,5 +1184,25 @@ mod tests {
         layout.prepare().unwrap();
 
         assert!(layout.tmp_dir().exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_box_layout_prepare_enforces_tmp_dir_0700() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let box_dir = dir.path().join("box-tmp-perm-test");
+        let layout = BoxFilesystemLayout::new(box_dir, FsLayoutConfig::without_bind_mount(), false);
+
+        let tmp_dir = layout.tmp_dir();
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        std::fs::set_permissions(&tmp_dir, std::fs::Permissions::from_mode(0o775)).unwrap();
+
+        layout.prepare().unwrap();
+
+        let mode = std::fs::metadata(&tmp_dir).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        assert_eq!(mode & 0o022, 0);
     }
 }
