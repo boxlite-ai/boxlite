@@ -284,6 +284,25 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
     expect(await migrations.findOneBy({ boxId: box.id })).toBeNull()
   })
 
+  it('rolls back instead of retrying on a pinned runner that becomes unavailable', async () => {
+    const box = await parked()
+    const manager = makeManager()
+    await exportBox(manager, box)
+    await manager.submitMigrationJobs()
+    const first = await jobs.findOneByOrFail({ type: JobType.IMPORT_BOX })
+    await jobs.update(first.id, { status: JobStatus.FAILED, completedAt: new Date() })
+    await manager.submitMigrationJobs()
+    await dataSource.getRepository(Runner).update(targetRunnerId, { unschedulable: true })
+    await manager.submitMigrationJobs()
+    expect(await jobs.countBy({ type: JobType.IMPORT_BOX })).toBe(1)
+    expect(await migrations.findOneByOrFail({ boxId: box.id })).toMatchObject({
+      state: BoxMigrationState.PENDING_ROLLBACK,
+      runnerId: targetRunnerId,
+    })
+    await manager.submitRollbackJobs()
+    expect((await jobs.findOneByOrFail({ type: JobType.ROLLBACK_IMPORT_BOX })).runnerId).toBe(targetRunnerId)
+  })
+
   it('reclaims the pinned target when an import fails after drain cancellation', async () => {
     const box = await parked()
     const manager = makeManager()

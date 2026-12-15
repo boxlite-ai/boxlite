@@ -335,6 +335,11 @@ func TestMigrationJobsUseOneSealedCaptureAndDiscardItsNativeDisk(t *testing.T) {
 		t.Fatal("discard must wait for remote cleanup")
 	}
 	h.store.removeErr = nil
+	h.executor.backend = h.backend
+	if _, err := h.executor.discardExportedBox(t.Context(), discard); err == nil || !strings.Contains(err.Error(), "backend cannot discard") {
+		t.Fatalf("discard without migration support: %v", err)
+	}
+	h.executor.backend = b
 	if _, err := h.executor.discardExportedBox(t.Context(), discard); err != nil {
 		t.Fatal(err)
 	}
