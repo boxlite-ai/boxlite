@@ -15,13 +15,14 @@ use serde::{Deserialize, Serialize};
 ///
 /// State machine:
 /// ```text
-/// create()  → Configured (persisted to DB, no VM)
-///             Configured → VmReady (VM booted, container not yet started; two-phase boot API pending)
-/// start()   → Running (VM initialized)
-/// SIGSTOP   → Paused (VM frozen, used during export/snapshot)
-/// SIGCONT   → Running (VM resumed)
-/// stop()    → Stopped (VM terminated, can restart)
-/// init err  → Failed (record preserved with error_reason)
+/// create()          → Configured (persisted to DB, no VM)
+/// boot_vm()         → VmReady (VM booted, container not yet started)
+/// start_container() → Running (container started from VmReady)
+/// start()           → Running (VM initialized; also transitions VmReady → Running)
+/// SIGSTOP           → Paused (VM frozen, used during export/snapshot)
+/// SIGCONT           → Running (VM resumed)
+/// stop()            → Stopped (VM terminated, can restart)
+/// init err          → Failed (record preserved with error_reason)
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -34,7 +35,7 @@ pub enum BoxStatus {
     Configured,
 
     /// Box VM is booted and guest is ready, but container has not yet started.
-    /// Outbound network is silent; container start is not yet wired in this state.
+    /// Outbound network is silent until `start_container()` or `start()` transitions it to `Running`.
     #[serde(rename = "vm_ready")]
     VmReady,
 
@@ -94,11 +95,12 @@ impl BoxStatus {
     }
 
     /// Check if start() can be called from this state.
-    /// Configured boxes need first start, and Stopped and Failed boxes can be retried.
+    /// Configured boxes need first start, VmReady boxes can finish container start,
+    /// and Stopped and Failed boxes can be retried.
     pub fn can_start(&self) -> bool {
         matches!(
             self,
-            BoxStatus::Configured | BoxStatus::Stopped | BoxStatus::Failed
+            BoxStatus::Configured | BoxStatus::VmReady | BoxStatus::Stopped | BoxStatus::Failed
         )
     }
 
@@ -605,7 +607,7 @@ mod tests {
     #[test]
     fn test_status_can_start() {
         assert!(BoxStatus::Configured.can_start());
-        assert!(!BoxStatus::VmReady.can_start());
+        assert!(BoxStatus::VmReady.can_start());
         assert!(!BoxStatus::Running.can_start());
         assert!(!BoxStatus::Stopping.can_start());
         assert!(BoxStatus::Stopped.can_start());
@@ -1279,7 +1281,7 @@ mod tests {
         assert!(!BoxStatus::Configured.is_vm_ready());
         assert!(BoxStatus::VmReady.is_active());
         assert!(!BoxStatus::VmReady.is_running());
-        assert!(!BoxStatus::VmReady.can_start());
+        assert!(BoxStatus::VmReady.can_start());
         assert!(BoxStatus::VmReady.can_stop());
         assert!(!BoxStatus::VmReady.can_remove());
         assert!(!BoxStatus::VmReady.can_exec());

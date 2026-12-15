@@ -94,6 +94,9 @@ pub(crate) struct LiveState {
     #[allow(dead_code)]
     guest_rootfs_disk: Option<Disk>,
 
+    /// Stage 2 working_dir override from `ContainerStartOptions`, if provided.
+    working_dir: Option<String>,
+
     // Platform-specific
     #[cfg(target_os = "linux")]
     #[allow(dead_code)]
@@ -132,6 +135,7 @@ impl LiveState {
             metrics,
             _container_rootfs_disk: container_rootfs_disk,
             guest_rootfs_disk,
+            working_dir: None,
             #[cfg(target_os = "linux")]
             bind_mount,
             agent_installs: tokio::sync::Mutex::new(()),
@@ -163,6 +167,13 @@ pub(crate) struct BoxImpl {
 
     // --- Lazily initialized ---
     live: OnceCell<LiveState>,
+    /// Set once this handle commits a Stage 1 `VmReady` VM, before `live` is
+    /// initialized on Stage 2. Prevents a spent `VmReady` handle from acting on
+    /// a later VM lifecycle after an external stop + restart.
+    vm_owned: AtomicBool,
+    /// Stage 1 VM resources held across `BoxStatus::VmReady` until Stage 2
+    /// (`start_container`) or `stop()`.
+    prepared_vm: tokio::sync::Mutex<Option<crate::litebox::init::PreparedVm>>,
 
     /// Single-flights Container.Start across implicit and explicit callers.
     /// Bootstrap and reattach pre-set the cell when init is already running.
@@ -215,6 +226,8 @@ impl BoxImpl {
             auto_removed: AtomicBool::new(false),
             event_listeners: Vec::new(), // populated from runtime options
             live: OnceCell::new(),
+            vm_owned: AtomicBool::new(false),
+            prepared_vm: tokio::sync::Mutex::new(None),
             container_start: Arc::new(OnceCell::new()),
             started_rx: Mutex::new(None),
             #[cfg(test)]
@@ -333,15 +346,177 @@ impl BoxImpl {
     // OPERATIONS (require LiveState)
     // ========================================================================
 
-    /// Start the box (initialize VM).
-    ///
-    /// For Configured boxes: full pipeline (filesystem, rootfs, spawn, connect, init)
-    /// For Stopped boxes: restart pipeline (reuse rootfs, spawn, connect, init)
-    ///
-    /// A Running VM may still have an unstarted container; this starts its main command once.
-    pub(crate) async fn start(&self) -> BoxliteResult<()> {
+    /// Boot the VM up to guest-ready (`BoxStatus::VmReady`) without starting
+    /// the container or activating outbound network traffic.
+    pub(crate) async fn boot_vm(&self) -> BoxliteResult<()> {
         let t0 = Instant::now();
-        match self.with_operation(self.start_inner(t0)).await {
+        match self.with_operation(self.boot_vm_inner()).await {
+            Ok(()) => {
+                tracing::info!(
+                    box_id = %self.config.id,
+                    elapsed_ms = t0.elapsed().as_millis() as u64,
+                    "Box VM booted (VmReady)"
+                );
+                Ok(())
+            }
+            Err(BoxliteError::NotFound(_)) if self.shutdown_token.is_cancelled() => {
+                Err(BoxliteError::Stopped(
+                    "Handle invalidated after stop(). Use runtime.get() to get a new handle."
+                        .into(),
+                ))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn boot_vm_inner(&self) -> BoxliteResult<()> {
+        if self.shutdown_token.is_cancelled() {
+            return Err(BoxliteError::Stopped(
+                "Handle invalidated after stop(). Use runtime.get() to get a new handle.".into(),
+            ));
+        }
+
+        let state = self.state.read().clone();
+        if state.status == BoxStatus::VmReady {
+            let guard = self.prepared_vm.lock().await;
+            let Some(prepared) = guard.as_ref() else {
+                return Err(BoxliteError::InvalidState(format!(
+                    "Box {} is in VmReady state without an in-memory PreparedVm handle; call stop() before rebooting",
+                    self.config.id
+                )));
+            };
+            let alive = prepared
+                .handler
+                .lock()
+                .map(|handler| handler.is_running())
+                .unwrap_or(false);
+            if alive {
+                return Ok(());
+            }
+            return Err(BoxliteError::InvalidState(format!(
+                "Box {} VM process is no longer running in VmReady state",
+                self.config.id
+            )));
+        }
+
+        if !matches!(
+            state.status,
+            BoxStatus::Configured | BoxStatus::Stopped | BoxStatus::Failed
+        ) {
+            return Err(BoxliteError::InvalidState(format!(
+                "Cannot boot VM for box {} in {} state",
+                self.config.id, state.status
+            )));
+        }
+
+        if self.live.initialized() || self.vm_owned.load(Ordering::Acquire) {
+            return Err(BoxliteError::Stopped(format!(
+                "Box {} is no longer running and this handle is spent — drop it and call runtime.get() for a fresh one.",
+                self.config.id
+            )));
+        }
+
+        // Release any stale PreparedVm (e.g. from a prior abnormal exit on this
+        // handle) before FilesystemTask sets up mounts for the new Stage 1 boot.
+        let _ = self.prepared_vm.lock().await.take();
+
+        let persisted = self.runtime.box_manager.update_box(self.id())?;
+        let mut state = state;
+        state.outbound_policy = persisted.outbound_policy;
+        let mut config = self.config.clone();
+        config.options.disk_size_gb = persisted.disk_size_gb.or(config.options.disk_size_gb);
+        let builder = super::BoxBuilder::new(
+            Arc::clone(&self.runtime),
+            config,
+            state,
+            Some(Arc::clone(&self.state)),
+        )?;
+        let built_vm = builder.boot_vm(self.bootstrap_shutdown_token()).await?;
+        self.commit_vm_ready(built_vm).await
+    }
+
+    async fn commit_vm_ready(
+        &self,
+        mut built_vm: crate::litebox::init::BuiltVm,
+    ) -> BoxliteResult<()> {
+        let commit_result: BoxliteResult<()> = (|| {
+            if !self.config.options.detach && self.shutdown_token.is_cancelled() {
+                return Err(BoxliteError::Stopped(format!(
+                    "VM boot cancelled for box {}",
+                    self.config.id
+                )));
+            }
+
+            let pid_path = self.layout.pid_file_path();
+            let record = crate::util::PidFileReader::at(&pid_path).read()?;
+            let pid = record.pid;
+
+            let mut state = self.state.write();
+            let mut next_state = state.clone();
+            next_state.set_pid(Some(pid));
+            next_state.set_status(BoxStatus::VmReady);
+            next_state.started_at = None;
+            next_state.error_reason = None;
+            next_state.exit_code = None;
+            next_state.clear_health_status();
+            next_state.record_resolved_image(built_vm.resolved_image().cloned());
+
+            self.runtime
+                .box_manager
+                .save_box(&self.config.id, &next_state)?;
+            *state = next_state;
+
+            // Stage 1 watcher is exit-only (health = None, started_at = None).
+            self.runtime
+                .watchers
+                .arm(self, &state, None, Some(record))?;
+
+            tracing::debug!(
+                box_id = %self.config.id,
+                pid = pid,
+                "Saved VmReady state and armed exit-only watcher"
+            );
+
+            Ok(())
+        })();
+
+        if let Err(err) = commit_result {
+            built_vm.set_last_error(&err);
+            return Err(err);
+        }
+
+        let prepared = built_vm.disarm_into_prepared_vm();
+        crate::runtime::rt_impl::stash_exit_file(&self.layout);
+        // Clear any prior run's container exit file so stopping directly from
+        // VmReady (or recovering after a crash in VmReady) cannot inherit a
+        // previous lifecycle's exit code.
+        let container_exit_file = self.layout.container_exit_file(self.container_id());
+        match std::fs::remove_file(&container_exit_file) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => tracing::warn!(
+                box_id = %self.config.id,
+                path = %container_exit_file.display(),
+                error = %e,
+                "Failed to remove stale container exit file"
+            ),
+        }
+        *self.prepared_vm.lock().await = Some(prepared);
+        self.vm_owned.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// Start the container inside an already-booted (`BoxStatus::VmReady`) VM,
+    /// transitioning it to `BoxStatus::Running`.
+    pub(crate) async fn start_container(
+        &self,
+        options: Option<crate::litebox::ContainerStartOptions>,
+    ) -> BoxliteResult<()> {
+        let t0 = Instant::now();
+        match self
+            .with_operation(self.start_container_inner(options, t0))
+            .await
+        {
             Ok(bootstrapped) => {
                 if bootstrapped {
                     for listener in &self.event_listeners {
@@ -365,41 +540,222 @@ impl BoxImpl {
         }
     }
 
-    /// Returns true if this call started init as part of Bootstrap.
-    async fn start_inner(&self, t0: Instant) -> BoxliteResult<bool> {
-        // Check if already shutdown (via stop() or runtime shutdown)
+    /// Returns true if this call started container init during Stage 2 Bootstrap.
+    async fn start_container_inner(
+        &self,
+        options: Option<crate::litebox::ContainerStartOptions>,
+        t0: Instant,
+    ) -> BoxliteResult<bool> {
         if self.shutdown_token.is_cancelled() {
             return Err(BoxliteError::Stopped(
                 "Handle invalidated after stop(). Use runtime.get() to get a new handle.".into(),
             ));
         }
 
-        let status = self.state.read().status;
-
-        // `Running` is admitted alongside `can_start()` on purpose: a box brought
-        // up by a bare `attach()` reports Running with its container *created but
-        // not started*, and this call is what runs it. A spent handle (initialized
-        // but no longer Running) is still refused, by `ensure_booted` below.
-        if status != BoxStatus::Running && !status.can_start() {
+        let state = self.state.read().clone();
+        if state.status != BoxStatus::VmReady {
             return Err(BoxliteError::InvalidState(format!(
-                "Cannot start box in {} state",
-                status
+                "Cannot start container for box {} in {} state; call boot_vm() first",
+                self.config.id, state.status
             )));
         }
 
-        // A fresh default-command boot can start init inside Bootstrap. User
-        // commands and containers already created by attach use Container.Start.
-        let (live, started_here) = self.ensure_booted_with_start_locked(true).await?;
-        if started_here || self.is_started() {
-            return Ok(started_here);
+        if self.live.initialized() {
+            return Err(BoxliteError::InvalidState(format!(
+                "Box {} LiveState is already initialized",
+                self.config.id
+            )));
         }
+
+        let prev_run = BoxRun::from_state(&state);
+        let persisted = self.runtime.box_manager.update_box(self.id())?;
+        let mut state = state;
+        state.outbound_policy = persisted.outbound_policy;
+        let mut config = self.config.clone();
+        config.options.disk_size_gb = persisted.disk_size_gb.or(config.options.disk_size_gb);
+        let builder = super::BoxBuilder::new(
+            Arc::clone(&self.runtime),
+            config,
+            state,
+            Some(Arc::clone(&self.state)),
+        )?;
+
+        let mut prepared_guard = self.prepared_vm.lock().await;
+        {
+            let prepared = prepared_guard.as_ref().ok_or_else(|| {
+                BoxliteError::InvalidState(format!(
+                    "Box {} is in VmReady state without an in-memory PreparedVm handle; call stop() and restart it",
+                    self.config.id
+                ))
+            })?;
+
+            let is_running = prepared
+                .handler
+                .lock()
+                .map(|handler| handler.is_running())
+                .unwrap_or(false);
+            if !is_running {
+                return Err(BoxliteError::InvalidState(format!(
+                    "Box {} VM process is no longer running in VmReady state",
+                    self.config.id
+                )));
+            }
+        }
+
+        let stage2_working_dir = options.as_ref().and_then(|o| o.working_dir.clone());
+        let effective_has_user_main_command = self.has_user_main_command()
+            || options
+                .as_ref()
+                .is_some_and(|o| o.cmd.is_some() || o.entrypoint.is_some());
+        let auto_start = !effective_has_user_main_command && self.config.options.ports.is_empty();
+
+        let start_result = builder
+            .start_container(
+                &mut prepared_guard,
+                options,
+                auto_start,
+                self.bootstrap_shutdown_token(),
+            )
+            .await;
+        drop(prepared_guard);
+
+        match start_result {
+            Ok(built_box) => {
+                let (mut live_state, container_started) =
+                    self.commit_running_from_vm_ready(built_box, prev_run)?;
+                live_state.working_dir = stage2_working_dir;
+                self.live.set(live_state).map_err(|_| {
+                    BoxliteError::Internal(format!(
+                        "Box {} LiveState was already initialized during Stage 2",
+                        self.config.id
+                    ))
+                })?;
+                let live = self.live.get().expect("LiveState was just initialized");
+                if container_started || self.is_started() {
+                    return Ok(container_started);
+                }
+                self.spawn_background_container_start(live, t0);
+                Ok(false)
+            }
+            Err(crate::litebox::init::Stage2Failure::PreGuest { error }) => Err(error),
+            Err(crate::litebox::init::Stage2Failure::Destroyed { error }) => {
+                if let Some(prev_run) = prev_run {
+                    self.runtime.watchers.cancel(self.id(), prev_run);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn commit_running_from_vm_ready(
+        &self,
+        mut built: crate::litebox::init::BuiltBox,
+        prev_run: Option<BoxRun>,
+    ) -> BoxliteResult<(LiveState, bool)> {
+        let container_started = built.container_started;
+
+        let commit_result: BoxliteResult<()> = (|| {
+            if !self.config.options.detach
+                && container_started
+                && self.shutdown_token.is_cancelled()
+            {
+                return Err(BoxliteError::Stopped(format!(
+                    "Container start cancelled for container {}",
+                    self.container_id()
+                )));
+            }
+
+            let pid_path = self.layout.pid_file_path();
+            let record = crate::util::PidFileReader::at(&pid_path).read()?;
+            let pid = record.pid;
+
+            let mut state = self.state.write();
+            if state.status != BoxStatus::VmReady {
+                return Err(BoxliteError::InvalidState(format!(
+                    "Box {} left VmReady state before container commit ({})",
+                    self.config.id, state.status
+                )));
+            }
+
+            let mut next_state = state.clone();
+            next_state.set_pid(Some(pid));
+            next_state.set_status(BoxStatus::Running);
+            next_state.error_reason = None;
+            next_state.mark_started();
+            next_state.exit_code = None;
+            next_state.record_resolved_image(built.resolved_image.take());
+
+            if self.config.options.advanced.health_check.is_some() {
+                next_state.init_health_status();
+            }
+
+            if self.config.engine_kind != crate::vmm::VmmKind::Native {
+                self.runtime
+                    .box_manager
+                    .save_box(&self.config.id, &next_state)?;
+            } else {
+                let mounts = std::mem::take(&mut built.mounts);
+                self.runtime.box_manager.store().update_mounts(
+                    self.config.id.as_str(),
+                    |recorded| {
+                        recorded.state = next_state.clone();
+                        recorded.progress = mounts;
+                        Ok(())
+                    },
+                )?;
+            }
+            *state = next_state;
+
+            // Replace Stage 1 exit-only watcher (started_at = None) with Stage 2
+            // watcher (started_at = Some(now), optional health probe).
+            if let Some(prev_run) = prev_run {
+                self.runtime.watchers.cancel(self.id(), prev_run);
+            }
+            let health = self
+                .config
+                .options
+                .advanced
+                .health_check
+                .as_ref()
+                .map(|options| {
+                    super::watcher::HealthProbe::new(self.config.transport(), options.clone())
+                });
+            self.runtime
+                .watchers
+                .arm(self, &state, health, Some(record))?;
+
+            Ok(())
+        })();
+
+        if let Err(err) = commit_result {
+            if let Some(prev_run) = prev_run {
+                self.runtime.watchers.cancel(self.id(), prev_run);
+            }
+            built.set_last_error(&err);
+            return Err(err);
+        }
+
+        let live_state = built.disarm_into_live_state();
+        crate::runtime::rt_impl::stash_exit_file(&self.layout);
+        if container_started {
+            let _ = self.container_start.set(());
+        }
+
+        tracing::info!(
+            box_id = %self.config.id,
+            "Box transitioned from VmReady to Running"
+        );
+        Ok((live_state, container_started))
+    }
+
+    fn spawn_background_container_start(&self, live: &LiveState, t0: Instant) {
         let mut started_rx = self.started_rx.lock();
         if started_rx
             .as_mut()
             .is_some_and(|rx| matches!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)))
             || self.is_started()
         {
-            return Ok(false);
+            return;
         }
         // A completed or cancelled worker may be replaced on retry. Only the
         // caller that actually runs Container.Start can emit the started event.
@@ -460,6 +816,73 @@ impl BoxImpl {
                 background_start_finished.notify_waiters();
             }
         });
+    }
+
+    /// Start the box (initialize VM).
+    ///
+    /// For Configured boxes: full pipeline (filesystem, rootfs, spawn, connect, init)
+    /// For Stopped boxes: restart pipeline (reuse rootfs, spawn, connect, init)
+    ///
+    /// A Running VM may still have an unstarted container; this starts its main command once.
+    pub(crate) async fn start(&self) -> BoxliteResult<()> {
+        let t0 = Instant::now();
+        match self.with_operation(self.start_inner(t0)).await {
+            Ok(bootstrapped) => {
+                if bootstrapped {
+                    for listener in &self.event_listeners {
+                        listener.on_box_started(&self.config.id);
+                    }
+                    tracing::info!(
+                        box_id = %self.config.id,
+                        elapsed_ms = t0.elapsed().as_millis() as u64,
+                        "Box started"
+                    );
+                }
+                Ok(())
+            }
+            Err(BoxliteError::NotFound(_)) if self.shutdown_token.is_cancelled() => {
+                Err(BoxliteError::Stopped(
+                    "Handle invalidated after stop(). Use runtime.get() to get a new handle."
+                        .into(),
+                ))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Returns true if this call started init as part of Bootstrap.
+    async fn start_inner(&self, t0: Instant) -> BoxliteResult<bool> {
+        // Check if already shutdown (via stop() or runtime shutdown)
+        if self.shutdown_token.is_cancelled() {
+            return Err(BoxliteError::Stopped(
+                "Handle invalidated after stop(). Use runtime.get() to get a new handle.".into(),
+            ));
+        }
+
+        let status = self.state.read().status;
+
+        if status == BoxStatus::VmReady {
+            return self.start_container_inner(None, t0).await;
+        }
+
+        // `Running` is admitted alongside `can_start()` on purpose: a box brought
+        // up by a bare `attach()` reports Running with its container *created but
+        // not started*, and this call is what runs it. A spent handle (initialized
+        // but no longer Running) is still refused, by `ensure_booted` below.
+        if status != BoxStatus::Running && !status.can_start() {
+            return Err(BoxliteError::InvalidState(format!(
+                "Cannot start box in {} state",
+                status
+            )));
+        }
+
+        // A fresh default-command boot can start init inside Bootstrap. User
+        // commands and containers already created by attach use Container.Start.
+        let (live, started_here) = self.ensure_booted_with_start_locked(true).await?;
+        if started_here || self.is_started() {
+            return Ok(started_here);
+        }
+        self.spawn_background_container_start(live, t0);
         Ok(false)
     }
 
@@ -575,8 +998,12 @@ impl BoxImpl {
             )
         };
 
-        // Set working directory from BoxOptions if not set in command
-        let command = match (&command.working_dir, &self.config.options.working_dir) {
+        // Set working directory from Stage 2 override or BoxOptions if not set in command
+        let default_working_dir =
+            live.working_dir
+                .as_deref()
+                .or(self.config.options.working_dir.as_deref());
+        let command = match (&command.working_dir, default_working_dir) {
             (None, Some(dir)) => command.working_dir(dir),
             _ => command,
         };
@@ -907,113 +1334,132 @@ impl BoxImpl {
             run.is_some_and(|run| self.runtime.watchers.exit_observed(self.id(), run));
         let mut stopped_by_handler = false;
         if exit_observed {
+            let _ = self.prepared_vm.lock().await.take();
             crate::jailer::reap_box(self.id());
         } else if status == BoxStatus::VmReady {
-            // Recovered VmReady (or VmReady without PreparedVm in PR1): require a
-            // verified start-time fingerprint matching state.pid before signalling so
-            // a legacy/corrupt PID file or recycled PID is never killed, and refuse
-            // to mark a potentially live VM as Stopped when identity cannot be proven.
-            let pid_path = self.layout.pid_file_path();
-            let record = match crate::util::PidFileReader::at(&pid_path).read_shim_if_exists() {
-                Ok(record) => record,
-                Err(e) => {
-                    if state_pid.is_some_and(crate::util::is_process_alive) {
-                        return Err(e);
+            if let Some(prepared) = self.prepared_vm.lock().await.take() {
+                let guest_shutdown = async {
+                    if let Ok(mut guest) = prepared.guest_session.guest().await {
+                        let _ = guest.shutdown().await;
                     }
-                    None
+                };
+                if tokio::time::timeout(Duration::from_secs(10), guest_shutdown)
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!(box_id = %self.config.id, "Guest shutdown timed out after 10s");
                 }
-            };
-
-            if let Some(record) = record {
-                let identity = record.identity();
-                match identity.start_time {
-                    None => {
-                        if state_pid.is_some_and(crate::util::is_process_alive)
-                            || crate::util::is_process_alive(identity.pid)
-                        {
-                            return Err(BoxliteError::Internal(format!(
-                                "Cannot verify VmReady shim identity for box {}: PID file lacks start_time fingerprint",
-                                self.config.id
-                            )));
+                if let Ok(mut handler) = prepared.handler.lock() {
+                    handler.stop()?;
+                    stopped_by_handler = true;
+                }
+            } else {
+                // Recovered VmReady (no in-memory PreparedVm): require a
+                // verified start-time fingerprint matching state.pid before signalling so
+                // a legacy/corrupt PID file or recycled PID is never killed, and refuse
+                // to mark a potentially live VM as Stopped when identity cannot be proven.
+                let pid_path = self.layout.pid_file_path();
+                let record = match crate::util::PidFileReader::at(&pid_path).read_shim_if_exists() {
+                    Ok(record) => record,
+                    Err(e) => {
+                        if state_pid.is_some_and(crate::util::is_process_alive) {
+                            return Err(e);
                         }
-                        // Process is dead; safe to proceed with cleanup.
+                        None
                     }
-                    Some(expected_st) => {
-                        if state_pid != Some(identity.pid) {
+                };
+
+                if let Some(record) = record {
+                    let identity = record.identity();
+                    match identity.start_time {
+                        None => {
                             if state_pid.is_some_and(crate::util::is_process_alive)
                                 || crate::util::is_process_alive(identity.pid)
                             {
                                 return Err(BoxliteError::Internal(format!(
-                                    "Cannot verify VmReady shim identity for box {}: PID file PID {} does not match state PID {:?}",
-                                    self.config.id, identity.pid, state_pid
+                                    "Cannot verify VmReady shim identity for box {}: PID file lacks start_time fingerprint",
+                                    self.config.id
                                 )));
                             }
-                        } else {
-                            let pid = identity.pid;
-                            if crate::util::is_process_alive(pid) {
-                                match crate::util::process_start_time(pid) {
-                                    Some(cur) if cur == expected_st => {
-                                        let guest_session =
-                                            GuestSession::new(self.config.transport());
-                                        let guest_shutdown = async {
-                                            if let Ok(mut guest) = guest_session.guest().await {
-                                                let _ = guest.shutdown().await;
+                            // Process is dead; safe to proceed with cleanup.
+                        }
+                        Some(expected_st) => {
+                            if state_pid != Some(identity.pid) {
+                                if state_pid.is_some_and(crate::util::is_process_alive)
+                                    || crate::util::is_process_alive(identity.pid)
+                                {
+                                    return Err(BoxliteError::Internal(format!(
+                                        "Cannot verify VmReady shim identity for box {}: PID file PID {} does not match state PID {:?}",
+                                        self.config.id, identity.pid, state_pid
+                                    )));
+                                }
+                            } else {
+                                let pid = identity.pid;
+                                if crate::util::is_process_alive(pid) {
+                                    match crate::util::process_start_time(pid) {
+                                        Some(cur) if cur == expected_st => {
+                                            let guest_session =
+                                                GuestSession::new(self.config.transport());
+                                            let guest_shutdown = async {
+                                                if let Ok(mut guest) = guest_session.guest().await {
+                                                    let _ = guest.shutdown().await;
+                                                }
+                                            };
+                                            if tokio::time::timeout(
+                                                Duration::from_secs(10),
+                                                guest_shutdown,
+                                            )
+                                            .await
+                                            .is_err()
+                                            {
+                                                tracing::warn!(
+                                                    box_id = %self.config.id,
+                                                    "Guest shutdown timed out after 10s"
+                                                );
                                             }
-                                        };
-                                        if tokio::time::timeout(
-                                            Duration::from_secs(10),
-                                            guest_shutdown,
-                                        )
-                                        .await
-                                        .is_err()
-                                        {
-                                            tracing::warn!(
-                                                box_id = %self.config.id,
-                                                "Guest shutdown timed out after 10s"
-                                            );
-                                        }
-                                        // Re-verify against the in-memory (pid, expected_st)
-                                        // without re-reading the PID file from disk.
-                                        if crate::util::is_process_alive(pid) {
-                                            match crate::util::process_start_time(pid) {
-                                                Some(cur) if cur == expected_st => {
-                                                    let mut handler =
+                                            // Re-verify against the in-memory (pid, expected_st)
+                                            // without re-reading the PID file from disk.
+                                            if crate::util::is_process_alive(pid) {
+                                                match crate::util::process_start_time(pid) {
+                                                    Some(cur) if cur == expected_st => {
+                                                        let mut handler =
                                                             crate::vmm::controller::ShimHandler::from_pid(
                                                                 pid,
                                                                 self.config.id.clone(),
                                                             );
-                                                    crate::vmm::controller::VmmHandler::stop(
-                                                        &mut handler,
-                                                    )?;
-                                                    stopped_by_handler = true;
-                                                }
-                                                Some(_) => {
-                                                    // Original shim exited and OS reused the PID;
-                                                    // do not signal and proceed with cleanup.
-                                                }
-                                                None => {
-                                                    if crate::util::is_process_alive(pid) {
-                                                        return Err(BoxliteError::Internal(
-                                                            format!(
-                                                                "Cannot verify VmReady shim process identity (pid={pid}) for box {} after guest shutdown",
-                                                                self.config.id
-                                                            ),
-                                                        ));
+                                                        crate::vmm::controller::VmmHandler::stop(
+                                                            &mut handler,
+                                                        )?;
+                                                        stopped_by_handler = true;
+                                                    }
+                                                    Some(_) => {
+                                                        // Original shim exited and OS reused the PID;
+                                                        // do not signal and proceed with cleanup.
+                                                    }
+                                                    None => {
+                                                        if crate::util::is_process_alive(pid) {
+                                                            return Err(BoxliteError::Internal(
+                                                                format!(
+                                                                    "Cannot verify VmReady shim process identity (pid={pid}) for box {} after guest shutdown",
+                                                                    self.config.id
+                                                                ),
+                                                            ));
+                                                        }
                                                     }
                                                 }
                                             }
                                         }
-                                    }
-                                    Some(_) => {
-                                        // Original shim exited and OS reused the PID;
-                                        // do not signal and proceed with cleanup.
-                                    }
-                                    None => {
-                                        if crate::util::is_process_alive(pid) {
-                                            return Err(BoxliteError::Internal(format!(
-                                                "Cannot verify VmReady shim process identity (pid={pid}) for box {}",
-                                                self.config.id
-                                            )));
+                                        Some(_) => {
+                                            // Original shim exited and OS reused the PID;
+                                            // do not signal and proceed with cleanup.
+                                        }
+                                        None => {
+                                            if crate::util::is_process_alive(pid) {
+                                                return Err(BoxliteError::Internal(format!(
+                                                    "Cannot verify VmReady shim process identity (pid={pid}) for box {}",
+                                                    self.config.id
+                                                )));
+                                            }
                                         }
                                     }
                                 }
@@ -1111,6 +1557,9 @@ impl BoxImpl {
                     {
                         state.exit_code = Some(record.exit_code);
                     } else {
+                        if let Ok(mut guard) = self.prepared_vm.try_lock() {
+                            guard.take();
+                        }
                         return Ok(StopCommit::Settled);
                     }
                     if health_checked {
@@ -1139,6 +1588,9 @@ impl BoxImpl {
                             "Box already removed from DB during stop (likely cleanup after init failure)"
                         );
                         *current = state;
+                        if let Ok(mut guard) = self.prepared_vm.try_lock() {
+                            guard.take();
+                        }
                         return Ok(StopCommit::Settled);
                     }
                     Err(e) => return Err(e),
@@ -1148,6 +1600,12 @@ impl BoxImpl {
                 self.runtime.box_manager.add_box(&self.config, &state)?;
             }
             *current = state;
+        }
+
+        // Drop any Stage 1 PreparedVm (including Linux BindMountHandle) once
+        // the terminal state is persisted.
+        if let Ok(mut guard) = self.prepared_vm.try_lock() {
+            guard.take();
         }
 
         // Invalidate cache so new handles get fresh BoxImpl
@@ -1400,7 +1858,9 @@ impl BoxImpl {
                     // Recovered handles have a transport but no cached LiveState.
                     .unwrap_or_else(|| GuestSession::new(self.config.transport())),
             )),
-            BoxStatus::Configured | BoxStatus::Stopped if self.live.initialized() => {
+            BoxStatus::Configured | BoxStatus::Stopped
+                if self.live.initialized() || self.vm_owned.load(Ordering::Acquire) =>
+            {
                 Err(BoxliteError::Stopped(format!(
                     "Box {} SSH handle still holds a stopped VM; drop it and call runtime.get()",
                     self.config.id
@@ -1469,7 +1929,9 @@ impl BoxImpl {
         start_container: bool,
     ) -> BoxliteResult<(&LiveState, bool)> {
         let status = self.state.read().status;
-        if self.live.initialized() && status != BoxStatus::Running {
+        if (self.live.initialized() || self.vm_owned.load(Ordering::Acquire))
+            && status != BoxStatus::Running
+        {
             return Err(BoxliteError::Stopped(format!(
                 "Box {} is no longer running and this handle is spent — it still holds the \
                  stopped VM, and cannot boot another. Drop it and call runtime.get() for a \
@@ -1480,7 +1942,7 @@ impl BoxImpl {
         }
         if status == BoxStatus::VmReady {
             return Err(BoxliteError::InvalidState(format!(
-                "Box {} is in VmReady state, which cannot be booted or started directly yet",
+                "Box {} is in VmReady state; call start_container() or start() to start the container",
                 self.config.id
             )));
         }
@@ -1878,7 +2340,7 @@ impl BoxImpl {
             let state = self.state.read();
             if state.status == BoxStatus::VmReady {
                 return Err(BoxliteError::InvalidState(format!(
-                    "cannot quiesce a box in state {}; stop the box first",
+                    "cannot quiesce a box in state {}; start the container or stop the box first",
                     state.status
                 )));
             }
@@ -2051,6 +2513,17 @@ impl crate::runtime::backend::BoxBackend for BoxImpl {
 
     async fn start(&self) -> BoxliteResult<()> {
         self.start().await
+    }
+
+    async fn boot_vm(&self) -> BoxliteResult<()> {
+        self.boot_vm().await
+    }
+
+    async fn start_container(
+        &self,
+        options: Option<crate::litebox::ContainerStartOptions>,
+    ) -> BoxliteResult<()> {
+        self.start_container(options).await
     }
 
     async fn resize(&self, options: crate::ResizeOptions) -> BoxliteResult<crate::BoxResources> {
@@ -3772,10 +4245,13 @@ mod tests {
             runtime.clone(),
             runtime.shutdown_token.child_token(),
         );
+        // Recovered VmReady (without an in-memory PreparedVm) delegates
+        // start() -> start_container_inner(), which still returns InvalidState
+        // and preserves the persisted state.
         let err = box_impl
             .start()
             .await
-            .expect_err("start() must reject VmReady in PR1");
+            .expect_err("start() must reject recovered VmReady without PreparedVm");
         assert!(
             matches!(err, BoxliteError::InvalidState(_)),
             "expected InvalidState, got: {err:?}"
@@ -3784,6 +4260,136 @@ mod tests {
         let (_, persisted) = runtime.box_manager.box_by_id(&id).unwrap().unwrap();
         assert_eq!(persisted.status, BoxStatus::VmReady);
         assert_eq!(persisted.pid, Some(54322));
+    }
+
+    #[tokio::test]
+    async fn spent_vm_ready_handle_does_not_stop_restarted_vm() {
+        let temp_dir = TempDir::new_in("/tmp").expect("create temp dir");
+        let runtime = RuntimeImpl::new_for_test(BoxliteOptions {
+            home_dir: temp_dir.path().to_path_buf(),
+            image_registries: vec![],
+            ..Default::default()
+        })
+        .expect("create runtime");
+
+        let mut new_child = ChildGuard(
+            std::process::Command::new("sleep")
+                .arg("60")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("spawn replacement process"),
+        );
+        let new_pid = new_child.0.id();
+        let new_start_time = crate::util::process_start_time(new_pid).unwrap();
+
+        let id = BoxIDMint::mint();
+        let container_id = ContainerID::new();
+        let config = BoxConfig {
+            id: id.clone(),
+            name: None,
+            created_at: chrono::Utc::now(),
+            container: ContainerRuntimeConfig {
+                id: container_id.clone(),
+            },
+            options: BoxOptions {
+                rootfs: RootfsSpec::Image("alpine:latest".to_string()),
+                auto_delete: Some(0),
+                ..Default::default()
+            },
+            engine_kind: crate::vmm::VmmKind::Libkrun,
+            box_home: runtime.layout.boxes_dir().join(id.as_str()),
+        };
+        let layout = runtime.layout.box_layout(id.as_str(), false).unwrap();
+        layout.prepare().unwrap();
+        layout
+            .shared_layout()
+            .container(container_id.as_str())
+            .prepare()
+            .unwrap();
+
+        let mut old_state = BoxState::new();
+        old_state.set_status(BoxStatus::VmReady);
+        old_state.set_pid(Some(11111));
+        old_state.set_lock_id(runtime.lock_manager.allocate().unwrap());
+        runtime.box_manager.add_box(&config, &old_state).unwrap();
+
+        // Simulate handle A having committed Stage 1 VmReady for pid 11111.
+        let stale_handle = BoxImpl::new(
+            config,
+            old_state.clone(),
+            runtime.clone(),
+            runtime.shutdown_token.child_token(),
+        );
+        stale_handle.vm_owned.store(true, Ordering::Release);
+
+        // Simulate external stop() + reboot into a new VmReady lifecycle with new_pid.
+        std::fs::write(
+            layout.pid_file_path(),
+            format!("{new_pid}\n{new_start_time}\n"),
+        )
+        .unwrap();
+        let mut restarted_vm_ready = old_state.clone();
+        restarted_vm_ready.set_status(BoxStatus::VmReady);
+        restarted_vm_ready.set_pid(Some(new_pid));
+        runtime
+            .box_manager
+            .save_box(&id, &restarted_vm_ready)
+            .unwrap();
+
+        let err = stale_handle
+            .stop()
+            .await
+            .expect_err("stale VmReady handle must not stop restarted VmReady VM");
+        assert!(
+            matches!(err, BoxliteError::Stopped(_)),
+            "expected Stopped, got: {err:?}"
+        );
+        assert!(
+            new_child.0.try_wait().unwrap().is_none(),
+            "restarted VmReady process must still be alive"
+        );
+        let (_, persisted) = runtime.box_manager.box_by_id(&id).unwrap().unwrap();
+        assert_eq!(persisted.status, BoxStatus::VmReady);
+        assert_eq!(persisted.pid, Some(new_pid));
+
+        // Also verify when the restarted box has transitioned to Running.
+        let mut restarted_running = restarted_vm_ready.clone();
+        restarted_running.set_status(BoxStatus::Running);
+        restarted_running.mark_started();
+        runtime
+            .box_manager
+            .save_box(&id, &restarted_running)
+            .unwrap();
+
+        let err = stale_handle
+            .stop()
+            .await
+            .expect_err("stale VmReady handle must not stop restarted Running VM");
+        assert!(
+            matches!(err, BoxliteError::Stopped(_)),
+            "expected Stopped, got: {err:?}"
+        );
+        assert!(
+            new_child.0.try_wait().unwrap().is_none(),
+            "restarted Running process must still be alive"
+        );
+        let (_, persisted) = runtime.box_manager.box_by_id(&id).unwrap().unwrap();
+        assert_eq!(persisted.status, BoxStatus::Running);
+        assert_eq!(persisted.pid, Some(new_pid));
+
+        // Verify idempotent stop() -> stop() still succeeds when box is Stopped.
+        let mut stopped_state = restarted_running;
+        stopped_state.set_status(BoxStatus::Stopped);
+        stopped_state.set_pid(None);
+        runtime.box_manager.save_box(&id, &stopped_state).unwrap();
+        stale_handle
+            .stop()
+            .await
+            .expect("stop() on already-Stopped box must remain idempotent");
+
+        drop(new_child);
     }
 
     #[tokio::test]
@@ -3876,6 +4482,8 @@ mod tests {
             persisted.exit_code, None,
             "stopping from VmReady must not inherit a stale container exit code"
         );
+
+        drop(unrelated);
     }
 
     #[tokio::test]

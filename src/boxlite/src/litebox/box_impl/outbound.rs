@@ -191,7 +191,7 @@ impl BoxImpl {
             status.observation_error = Some("box is not running".into());
             return Ok(status);
         }
-        if self.live.initialized() {
+        if self.live.initialized() || self.vm_owned.load(Ordering::Acquire) {
             let cached = self.state.read();
             if cached.status != BoxStatus::Running
                 || cached.pid != state.pid

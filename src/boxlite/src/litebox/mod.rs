@@ -34,6 +34,7 @@ pub use exec::{
     MIN_SYNC_EXEC_TIMEOUT_SECS, SyncExecResult, collect_sync_execution, validate_sync_exec,
 };
 pub use executions::ExecutionsHandle;
+pub use init::ContainerStartOptions;
 pub(crate) use manager::BoxManager;
 pub use mounts::{MountHandle, MountInfo, MountOptions, MountState};
 pub use network::{
@@ -121,6 +122,32 @@ impl LiteBox {
     /// Also called implicitly by exec() if the box is not running.
     pub async fn start(&self) -> BoxliteResult<()> {
         self.box_backend.start().await
+    }
+
+    /// Boot the VM up to guest-ready (`BoxStatus::VmReady`) without starting
+    /// the container or activating outbound network traffic.
+    ///
+    /// Idempotent only when called on the same `LiteBox` handle that already
+    /// holds a live in-memory `PreparedVm` whose shim process is still running.
+    /// Calling `boot_vm()` on a recovered `VmReady` box (without an in-memory
+    /// `PreparedVm`) or when the shim has exited returns
+    /// `BoxliteError::InvalidState`.
+    pub async fn boot_vm(&self) -> BoxliteResult<()> {
+        self.box_backend.boot_vm().await
+    }
+
+    /// Start the container inside an already-booted (`BoxStatus::VmReady`) VM,
+    /// transitioning it to `BoxStatus::Running`.
+    ///
+    /// `exec()` and `run()` are not allowed while the box is in `VmReady`
+    /// (`BoxStatus::can_exec()` is `Configured | Running | Stopped`) and return
+    /// `BoxliteError::InvalidState` until `start_container()` or `start()`
+    /// completes Stage 2.
+    pub async fn start_container(
+        &self,
+        options: Option<ContainerStartOptions>,
+    ) -> BoxliteResult<()> {
+        self.box_backend.start_container(options).await
     }
 
     /// Grow a running native Linux box's root disk, or query its allocation.

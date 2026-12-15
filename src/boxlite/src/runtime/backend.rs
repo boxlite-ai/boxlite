@@ -106,6 +106,28 @@ pub(crate) trait BoxBackend: Send + Sync + Any {
 
     async fn start(&self) -> BoxliteResult<()>;
 
+    /// Boot the VM to `BoxStatus::VmReady` without starting the container.
+    ///
+    /// Idempotent only on the same handle holding a live in-memory
+    /// `PreparedVm` whose shim is still running; recovered `VmReady` (no
+    /// `PreparedVm`) or an exited shim returns `BoxliteError::InvalidState`.
+    async fn boot_vm(&self) -> BoxliteResult<()> {
+        Err(BoxliteError::Unsupported(
+            "this backend does not support two-phase VM boot".into(),
+        ))
+    }
+
+    /// Start the container inside a `BoxStatus::VmReady` VM, transitioning it
+    /// to `BoxStatus::Running` (which `exec()`/`can_exec()` require).
+    async fn start_container(
+        &self,
+        _options: Option<crate::litebox::ContainerStartOptions>,
+    ) -> BoxliteResult<()> {
+        Err(BoxliteError::Unsupported(
+            "this backend does not support two-phase container start".into(),
+        ))
+    }
+
     async fn resize(&self, _options: crate::ResizeOptions) -> BoxliteResult<crate::BoxResources> {
         Err(BoxliteError::Unsupported(
             "this backend does not support online disk resize".into(),

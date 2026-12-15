@@ -423,7 +423,6 @@ impl CleanupGuard {
     }
 
     /// Register an already-shared handler for cleanup on failure (e.g. Stage 2).
-    #[allow(dead_code, reason = "wired to LiteBox/BoxImpl in PR4")]
     pub fn set_shared_handler(&mut self, handler: SharedVmmHandler) {
         self.handler = Some(handler);
     }

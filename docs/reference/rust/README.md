@@ -455,6 +455,8 @@ HTTP contract, reconfiguration, disable, and generation semantics.
 | `ssh` | `fn ssh(&self) -> SshHandle` | Control SSH (local or REST-backed); only configure may implicitly start or resume the box |
 | `network` | `fn network(&self) -> NetworkHandle` | Get box-scoped policy and tunnel operations |
 | `start` | `async fn start(&self) -> BoxliteResult<()>` | Start the box |
+| `boot_vm` | `async fn boot_vm(&self) -> BoxliteResult<()>` | Boot the VM to `VmReady` without starting the container or activating outbound traffic |
+| `start_container` | `async fn start_container(&self, options: Option<ContainerStartOptions>) -> BoxliteResult<()>` | Start the container inside a `VmReady` VM, transitioning it to `Running` |
 | `resize` | `async fn resize(&self, options: ResizeOptions) -> BoxliteResult<BoxResources>` | Query or grow a running native Linux box's root disk |
 | `run` | `async fn run(&self, command: BoxCommand) -> BoxliteResult<Execution>` | Run command |
 | `metrics` | `async fn metrics(&self) -> BoxliteResult<BoxMetrics>` | Get box metrics |
@@ -754,10 +756,12 @@ assert_eq!(info.state, MountState::Mounted);
 
 #### Lifecycle
 
-- `start()` initializes VM for `Configured` or `Stopped` boxes
-- Idempotent: calling on `Running` box is a no-op
-- `run()` implicitly calls `start()` if needed
-- `stop()` terminates the VM. With default options a local runtime then removes the box;
+- `start()` initializes VM for `Configured` or `Stopped` boxes (and completes container startup if called on a `VmReady` box)
+- `boot_vm()` boots the VM up to guest-ready (`BoxStatus::VmReady`) with outbound network traffic silenced and without initializing the container (idempotent only on the same `LiteBox` handle holding a live in-memory `PreparedVm` whose shim is still running; calling `boot_vm()` on a recovered `VmReady` box without `PreparedVm` or when the shim has exited returns `BoxliteError::InvalidState`)
+- `start_container(options)` starts the container inside a `VmReady` VM, activates outbound network policy, and transitions the box to `BoxStatus::Running`. `ContainerStartOptions` supports per-container overrides (`rootfs`, `env`, `entrypoint`, `cmd`, `working_dir`, `user`); `None` fields inherit from `BoxOptions` and the image config. Under the fixed-image VMM backend, supplying a `rootfs` resolving to a different image or local bundle than Stage 1 returns `BoxliteError::Unsupported`.
+- Idempotent: calling `start()` on `Running` box is a no-op
+- `run()` (and `exec()`) implicitly start `Configured` or `Stopped` boxes when allowed, but `BoxStatus::can_exec()` is `Configured | Running | Stopped` (excludes `VmReady`); calling `exec()` or `run()` on a `VmReady` box returns `BoxliteError::InvalidState` until `start_container()` or `start()` is called
+- `stop()` terminates the VM (works from both `Running` and `VmReady`). With default options a local runtime then removes the box;
   `auto_delete: Some(0)` keeps it
 
 #### Example
@@ -765,7 +769,7 @@ assert_eq!(info.state, MountState::Mounted);
 ```rust
 let litebox = runtime.create(BoxOptions::default(), None).await?;
 
-// Start explicitly (optional, run does this automatically)
+// Single-phase start (optional, run does this automatically)
 litebox.start().await?;
 
 // Check metrics
@@ -773,6 +777,28 @@ let metrics = litebox.metrics().await?;
 println!("CPU: {:?}%", metrics.cpu_percent());
 
 // Stop when done
+litebox.stop().await?;
+```
+
+Two-phase boot example:
+
+```rust
+use boxlite::{BoxOptions, ContainerStartOptions};
+
+let litebox = runtime.create(BoxOptions::default(), None).await?;
+
+// Stage 1: boot VM to VmReady (outbound traffic silenced, no container yet)
+litebox.boot_vm().await?;
+
+// Stage 2: start container with per-launch overrides, transitioning to Running
+litebox
+    .start_container(Some(ContainerStartOptions {
+        env: vec![("APP_ENV".to_string(), "prod".to_string())],
+        working_dir: Some("/workspace".to_string()),
+        ..Default::default()
+    }))
+    .await?;
+
 litebox.stop().await?;
 ```
 
@@ -892,18 +918,19 @@ pub enum BoxStatus {
 | `is_configured` | `fn is_configured(&self) -> bool` | True if Configured |
 | `is_stopped` | `fn is_stopped(&self) -> bool` | True if Stopped |
 | `is_transient` | `fn is_transient(&self) -> bool` | True if Stopping |
-| `can_start` | `fn can_start(&self) -> bool` | True if Configured, Stopped, or Failed |
+| `can_start` | `fn can_start(&self) -> bool` | True if Configured, VmReady, Stopped, or Failed |
 | `can_stop` | `fn can_stop(&self) -> bool` | True if Running, Paused, or VmReady |
 | `can_remove` | `fn can_remove(&self) -> bool` | True if Configured, Stopped, or Unknown |
-| `can_run` | `fn can_run(&self) -> bool` | True if Configured, Running, or Stopped |
+| `can_run` | `fn can_run(&self) -> bool` | True if Configured, Running, or Stopped (excludes VmReady; `exec()`/`run()` return `InvalidState` in VmReady) |
 
 #### State machine
 
 ```text
-create()  → Configured (persisted to DB, no VM)
-            Configured → VmReady (reserved for two-phase VM boot; container not yet started)
-start()   → Running (VM initialized)
-stop()    → Stopped (VM terminated); a local runtime removes it unless auto_delete is Some(0)
+create()          → Configured (persisted to DB, no VM)
+boot_vm()         → VmReady (VM booted, container not yet started)
+start_container() → Running (container started from VmReady)
+start()           → Running (VM initialized; also transitions VmReady → Running)
+stop()            → Stopped (VM terminated); a local runtime removes it unless auto_delete is Some(0)
 ```
 
 ### BoxState

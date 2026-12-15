@@ -164,7 +164,6 @@ impl BuiltBox {
 
 /// Stage 1 VM state held across the `VmReady` pause until Stage 2
 /// (`start_container`) or `stop()`.
-#[allow(dead_code, reason = "wired to LiteBox/BoxImpl in PR4")]
 pub(crate) struct PreparedVm {
     pub(crate) handler: crate::vmm::controller::SharedVmmHandler,
     pub(crate) guest_session: crate::portal::GuestSession,
@@ -189,13 +188,11 @@ pub(crate) struct PreparedVm {
 ///
 /// Retains the armed `CleanupGuard` until the caller finishes persisting
 /// `BoxStatus::VmReady` and calls [`Self::disarm_into_prepared_vm`].
-#[allow(dead_code, reason = "wired to LiteBox/BoxImpl in PR4")]
 pub(crate) struct BuiltVm {
     guard: types::CleanupGuard,
     prepared: PreparedVm,
 }
 
-#[allow(dead_code, reason = "wired to LiteBox/BoxImpl in PR4")]
 impl BuiltVm {
     fn from_context(
         ctx: &mut types::InitPipelineContext,
@@ -284,7 +281,6 @@ impl BuiltVm {
 }
 
 /// Failure classification for Stage 2 (`BoxBuilder::start_container`).
-#[allow(dead_code, reason = "wired to LiteBox/BoxImpl in PR4")]
 pub(crate) enum Stage2Failure {
     /// Phase A failure: occurred before any guest RPC or outbound/port mutation.
     /// The live VM is untouched and remains in `VmReady` with its `PreparedVm`
@@ -390,7 +386,6 @@ fn get_execution_plan(
 
 /// Stage 1 execution plan: boot the VM up to guest-ready (`VmReady`) with
 /// outbound traffic silenced and without initializing the container.
-#[allow(dead_code, reason = "wired to LiteBox/BoxImpl in PR4")]
 fn get_vm_boot_plan(status: BoxStatus) -> BoxliteResult<ExecutionPlan<InitCtx>> {
     let stages: Vec<Stage<BoxedTask<InitCtx>>> = match status {
         BoxStatus::Configured | BoxStatus::Stopped | BoxStatus::Failed => vec![
@@ -417,7 +412,6 @@ fn get_vm_boot_plan(status: BoxStatus) -> BoxliteResult<ExecutionPlan<InitCtx>> 
 
 /// Stage 2 execution plan: initialize the container in an already-booted VM
 /// and publish host ports in parallel.
-#[allow(dead_code, reason = "wired to LiteBox/BoxImpl in PR4")]
 fn get_container_start_plan(guest_init: GuestInitTask) -> ExecutionPlan<InitCtx> {
     ExecutionPlan::new(vec![Stage::parallel(vec![
         Box::new(guest_init),
@@ -661,7 +655,6 @@ impl BoxBuilder {
     ///
     /// The returned [`BuiltVm`] keeps its `CleanupGuard` armed until the caller
     /// persists `VmReady` and calls [`BuiltVm::disarm_into_prepared_vm`].
-    #[allow(dead_code, reason = "wired to LiteBox/BoxImpl in PR4")]
     pub(crate) async fn boot_vm(self, shutdown_token: CancellationToken) -> BoxliteResult<BuiltVm> {
         use std::time::Instant;
 
@@ -723,7 +716,6 @@ impl BoxBuilder {
     /// `prepared_slot`, returning [`Stage2Failure::PreGuest`] with `VmReady`
     /// intact. Failures after that point stop the VM, persist `Failed`, and
     /// return [`Stage2Failure::Destroyed`].
-    #[allow(dead_code, reason = "wired to LiteBox/BoxImpl in PR4")]
     pub(crate) async fn start_container(
         self,
         prepared_slot: &mut Option<PreparedVm>,

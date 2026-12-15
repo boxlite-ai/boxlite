@@ -28,7 +28,6 @@ pub struct ContainerStartOptions {
     /// Under the fixed-image VMM backend, supplying a rootfs that resolves to a
     /// different image or local bundle than Stage 1 returns
     /// [`BoxliteError::Unsupported`].
-    #[allow(dead_code, reason = "wired to LiteBox/BoxImpl in PR4")]
     pub rootfs: Option<RootfsSpec>,
     /// Extra container environment variables overlaid on top of `BoxOptions.env`.
     /// Passed only via Stage 2 `Container.Init` RPC (never guest kernel cmdline).
@@ -66,12 +65,10 @@ pub(crate) struct PreparedRootfs {
     /// Stage 1 rootfs provenance used by Stage 2 `bind_rootfs` to validate
     /// explicit `ContainerStartOptions::rootfs` overrides. `None` when reusing
     /// a legacy image disk whose `built_from` metadata is absent.
-    #[allow(dead_code, reason = "wired to LiteBox/BoxImpl in PR4")]
     pub(crate) bound_identity: Option<BoundRootfsIdentity>,
 }
 
 /// Stage 2 bound rootfs output consumed by `GuestInitTask` and `BuiltBox`.
-#[allow(dead_code, reason = "wired to LiteBox/BoxImpl in PR4")]
 pub(crate) struct BoundRootfs {
     pub(crate) container_image_config: ContainerImageConfig,
     pub(crate) rootfs_init: ContainerRootfsInitConfig,
@@ -104,7 +101,6 @@ pub(crate) struct VmRootfsRequest<'a> {
 }
 
 /// Inputs to [`RootfsBinder::bind_rootfs`].
-#[allow(dead_code, reason = "wired to LiteBox/BoxImpl in PR4")]
 pub(crate) struct BindRootfsRequest<'a> {
     pub(crate) runtime: &'a SharedRuntimeImpl,
     pub(crate) box_options: &'a BoxOptions,
@@ -121,7 +117,6 @@ pub(crate) struct BindRootfsRequest<'a> {
 #[async_trait]
 pub(crate) trait RootfsBinder: Send + Sync {
     async fn prepare_vm_rootfs(&self, req: &VmRootfsRequest<'_>) -> BoxliteResult<PreparedRootfs>;
-    #[allow(dead_code, reason = "wired to LiteBox/BoxImpl in PR4")]
     async fn bind_rootfs(&self, req: &BindRootfsRequest<'_>) -> BoxliteResult<BoundRootfs>;
 }
 

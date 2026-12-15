@@ -77,8 +77,13 @@ impl BoxImpl {
 
     pub(super) fn refresh_cached_state(&self, current: &BoxState) -> BoxliteResult<()> {
         let mut state = self.state.write();
-        if self.live.initialized()
-            && (current.status == BoxStatus::VmReady
+        let live_initialized = self.live.initialized();
+        let vm_owned = live_initialized || self.vm_owned.load(Ordering::Acquire);
+        if vm_owned
+            && ((current.status == BoxStatus::VmReady
+                && (live_initialized
+                    || state.status != BoxStatus::VmReady
+                    || state.pid != current.pid))
                 || (current.status == BoxStatus::Running
                     && (state.status != BoxStatus::Running
                         || state.pid != current.pid
@@ -134,6 +139,9 @@ impl BoxImpl {
                     return Ok(None);
                 }
                 let commit = self.finish_stop(StopReason::Exited { health_checked })?;
+                // Drop any Stage 1 PreparedVm (including Linux BindMountHandle)
+                // before releasing admission and running auto-remove cleanup.
+                let _ = self.prepared_vm.lock().await.take();
                 if current.status.is_active() {
                     self.runtime.watchers.reap_committed_exit(self.id(), run);
                 }

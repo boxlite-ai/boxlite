@@ -240,3 +240,107 @@ async fn boot_timing_profile_no_jailer() {
     runtime.remove(box_id.as_str(), false).await.unwrap();
     let _ = runtime.shutdown(Some(common::TEST_SHUTDOWN_TIMEOUT)).await;
 }
+
+/// Compare cold `start()` against two-phase `boot_vm()` (Stage 1) + `start_container(None)` (Stage 2)
+/// + first `exec_sync("true")` under the same pre-warmed image cache.
+#[tokio::test]
+#[ignore = "manual boot timing benchmark; run with cargo test -p boxlite --test timing_profile split_boot_timing_profile -- --ignored --nocapture"]
+async fn split_boot_timing_profile() {
+    let home = boxlite_test_utils::home::PerTestBoxHome::new();
+    let runtime = BoxliteRuntime::new(BoxliteOptions {
+        home_dir: home.path.clone(),
+        image_registries: common::test_registries(),
+        ..Default::default()
+    })
+    .expect("create runtime");
+
+    // Pre-warm image cache so both cold and split runs measure steady-state boot latency.
+    let warmup = runtime.create(common::alpine_opts(), None).await.unwrap();
+    let warmup_id = warmup.id().clone();
+    warmup.start().await.unwrap();
+    warmup.stop().await.unwrap();
+    runtime.remove(warmup_id.as_str(), false).await.unwrap();
+
+    // 1. Cold single-phase start() + first exec_sync("true")
+    let cold = runtime.create(common::alpine_opts(), None).await.unwrap();
+    let cold_id = cold.id().clone();
+    let cold_t0 = Instant::now();
+    cold.start().await.unwrap();
+    let cold_start_ms = cold_t0.elapsed().as_millis();
+    let cold_exec_t0 = Instant::now();
+    let cold_exec = cold
+        .exec_sync(boxlite::BoxCommand::new("true"))
+        .await
+        .unwrap();
+    assert_eq!(cold_exec.exit_code, 0);
+    let cold_first_exec_ms = cold_exec_t0.elapsed().as_millis();
+    let cold_metrics = cold.metrics().await.unwrap();
+    cold.stop().await.unwrap();
+    runtime.remove(cold_id.as_str(), false).await.unwrap();
+
+    // 2. Two-phase split boot: Stage 1 boot_vm() + Stage 2 start_container(None) + first exec_sync("true")
+    let split = runtime.create(common::alpine_opts(), None).await.unwrap();
+    let split_id = split.id().clone();
+    let stage1_t0 = Instant::now();
+    split.boot_vm().await.unwrap();
+    let stage1_boot_vm_ms = stage1_t0.elapsed().as_millis();
+
+    let stage2_t0 = Instant::now();
+    split.start_container(None).await.unwrap();
+    let stage2_start_container_ms = stage2_t0.elapsed().as_millis();
+
+    let split_exec_t0 = Instant::now();
+    let split_exec = split
+        .exec_sync(boxlite::BoxCommand::new("true"))
+        .await
+        .unwrap();
+    assert_eq!(split_exec.exit_code, 0);
+    let split_first_exec_ms = split_exec_t0.elapsed().as_millis();
+    let split_metrics = split.metrics().await.unwrap();
+
+    split.stop().await.unwrap();
+    runtime.remove(split_id.as_str(), false).await.unwrap();
+    let _ = runtime.shutdown(Some(common::TEST_SHUTDOWN_TIMEOUT)).await;
+
+    let saved_ms: i128 = cold_start_ms as i128 - stage2_start_container_ms as i128;
+    let speedup_str = if stage2_start_container_ms > 0 {
+        format!(
+            "{:.2}x speedup",
+            cold_start_ms as f64 / stage2_start_container_ms as f64
+        )
+    } else {
+        "N/A (0ms Stage 2)".to_string()
+    };
+
+    println!("\n============================================================");
+    println!("  SPLIT BOOT TIMING PROFILE (WARM IMAGE CACHE)");
+    println!("============================================================");
+    println!(
+        "  Cold start() total:                {:>6}ms (guest_boot: {:>6}ms, first exec: {:>4}ms)",
+        cold_start_ms,
+        cold_metrics.guest_boot_duration_ms.unwrap_or(0),
+        cold_first_exec_ms
+    );
+    println!(
+        "    cold stages: image_prepare={}ms, box_spawn={}ms, guest_boot={}ms, container_init={}ms",
+        cold_metrics.stage_image_prepare_ms.unwrap_or(0),
+        cold_metrics.stage_box_spawn_ms.unwrap_or(0),
+        cold_metrics.guest_boot_duration_ms.unwrap_or(0),
+        cold_metrics.stage_container_init_ms.unwrap_or(0),
+    );
+    println!(
+        "  Split Stage 1 boot_vm():           {:>6}ms (guest_boot: {:>6}ms)",
+        stage1_boot_vm_ms,
+        split_metrics.guest_boot_duration_ms.unwrap_or(0)
+    );
+    println!(
+        "  Split Stage 2 start_container():   {:>6}ms (first exec: {:>4}ms)",
+        stage2_start_container_ms, split_first_exec_ms
+    );
+    println!("  ------------------------------------------------------------");
+    println!(
+        "  Net latency saved at Stage 2:      {:>+6}ms ({})",
+        saved_ms, speedup_str
+    );
+    println!("============================================================\n");
+}

@@ -82,6 +82,22 @@ image pulling, Box startup) is deferred until first use.
 2. First API call triggers initialization pipeline
 3. Pipeline: filesystem layout → boot assets + rootfs prep → Box spawn → guest ready
 
+**Two-phase lifecycle public API:**
+
+`LiteBox::boot_vm()` and `LiteBox::start_container(options: Option<ContainerStartOptions>)`
+expose the two-stage boot pipeline through `BoxBackend` (`src/boxlite/src/runtime/backend.rs`)
+and `BoxImpl` (`src/boxlite/src/litebox/box_impl.rs`). `boot_vm()` runs Stage 1
+and holds the resulting `PreparedVm` in `BoxImpl.prepared_vm` while persisting
+`BoxStatus::VmReady` (idempotent only on the same `LiteBox` handle holding a
+live in-memory `PreparedVm` with a running shim; recovered `VmReady` without
+`PreparedVm` or an exited shim returns `InvalidState`). `start_container()`
+consumes `PreparedVm`, applies `ContainerStartOptions` overrides, initializes
+`LiveState`, and transitions to `BoxStatus::Running` (calling `start()` on a
+`VmReady` box also delegates to Stage 2 with `None`). `BoxStatus::can_exec()` is
+`Configured | Running | Stopped` and excludes `VmReady`, so `exec()` (and
+`run()`) return `InvalidState` in `VmReady` until `start_container()` or
+`start()` transitions the box to `Running`.
+
 Container rootfs preparation is decoupled behind the `RootfsBinder` trait
 (`src/boxlite/src/litebox/init/rootfs_binder.rs`), held on
 `RuntimeImpl.rootfs_binder` and invoked by `ContainerRootfsTask` via
