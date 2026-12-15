@@ -206,9 +206,18 @@ export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown
                 return
               }
 
-              this.logger.log(`Auto-deleting box ${box.id}: autoDelete=${box.autoDelete}s`)
-
               try {
+                // Activity is buffered in Redis before the periodic DB flush.
+                // Recheck after taking the state lock so recent tenant traffic
+                // cannot be deleted on a stale SQL timestamp — the same guard
+                // autostopCheck applies before stopping.
+                const lastActivityAt = await this.boxActivityService.getLastActivityAt(box.id)
+                if (lastActivityAt && Date.now() - lastActivityAt.getTime() < box.autoDelete * 1000) {
+                  return
+                }
+
+                this.logger.log(`Auto-deleting box ${box.id}: autoDelete=${box.autoDelete}s`)
+
                 const updateData = Box.getSoftDeleteUpdate(box)
                 await this.boxRepository.updateWhere(box.id, {
                   updateData,

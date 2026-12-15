@@ -105,6 +105,10 @@ type OrganizationActivity = { createdAt: Date | null; modifiedAt: Date | null }
 type PendingOrganizationActivity = OrganizationActivity & { organizationId: string }
 type AdmissionLockBudget = { remainingMs: number }
 
+// STARTED arms the idle timer. STOPPED starts the full auto-delete interval
+// for both manual and automatic stops, using the successful stop's timestamp.
+const STATES_WITHOUT_ACTIVITY_UPDATE = [BoxState.DESTROYING, BoxState.DESTROYED, BoxState.STOPPING]
+
 @Injectable()
 export class BoxRepository extends BaseRepository<Box> implements OnModuleDestroy {
   private readonly logger = new Logger(BoxRepository.name)
@@ -528,7 +532,7 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
 
     const activityChanged =
       (previousBox.state !== box.state || previousBox.organizationId !== box.organizationId) &&
-      ![BoxState.DESTROYING, BoxState.DESTROYED].includes(box.state)
+      !STATES_WITHOUT_ACTIVITY_UPDATE.includes(box.state)
     const hasWhereOverrides = whereOrganizationId !== undefined || whereLifecycle !== undefined
     if (maxCreatedBoxes === undefined && !hasWhereOverrides && activityChanged) {
       // No admission budget, no pinned-lifecycle overrides, and an activity
@@ -902,7 +906,7 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
 
       if (
         (previousBox.state !== box.state || previousBox.organizationId !== box.organizationId) &&
-        ![BoxState.DESTROYING, BoxState.DESTROYED].includes(box.state)
+        !STATES_WITHOUT_ACTIVITY_UPDATE.includes(box.state)
       ) {
         await this.upsertLastActivity(entityManager, id, box.updatedAt)
       }

@@ -944,12 +944,23 @@ describe('BoxRepository.updateWhere', () => {
   )
 })
 
-describe('BoxRepository terminal activity', () => {
+describe('BoxRepository lifecycle activity', () => {
   function pendingDestroyBox() {
     return Object.assign(new Box('region-1', 'box-name'), {
       organizationId: 'org-1',
       state: BoxState.STARTED,
       desiredState: BoxDesiredState.DESTROYED,
+      pending: true,
+      createdAt: new Date('2026-01-01T00:00:00Z'),
+      updatedAt: new Date('2026-01-01T00:00:00Z'),
+    })
+  }
+
+  function pendingStopBox(state: BoxState) {
+    return Object.assign(new Box('region-1', 'box-name'), {
+      organizationId: 'org-1',
+      state,
+      desiredState: BoxDesiredState.STOPPED,
       pending: true,
       createdAt: new Date('2026-01-01T00:00:00Z'),
       updatedAt: new Date('2026-01-01T00:00:00Z'),
@@ -972,6 +983,36 @@ describe('BoxRepository terminal activity', () => {
     },
   )
 
+  it('does not start retention when updateWhere enters STOPPING', async () => {
+    const { repo, findOne, entityManager } = makeRepository()
+    const box = pendingStopBox(BoxState.STARTED)
+    findOne.mockResolvedValue(box)
+
+    await repo.updateWhere(box.id, {
+      updateData: { state: BoxState.STOPPING },
+      whereCondition: { state: BoxState.STARTED, pending: true },
+    })
+
+    expect(entityManager.upsert).not.toHaveBeenCalled()
+  })
+
+  it('starts retention at the database stop timestamp when updateWhere enters STOPPED', async () => {
+    const { repo, findOne, entityManager } = makeRepository()
+    const box = pendingStopBox(BoxState.STOPPING)
+    findOne.mockResolvedValue(box)
+
+    await repo.updateWhere(box.id, {
+      updateData: { state: BoxState.STOPPED },
+      whereCondition: { state: BoxState.STOPPING, pending: true },
+    })
+
+    expect(entityManager.upsert).toHaveBeenCalledWith(
+      expect.anything(),
+      { boxId: box.id, lastActivityAt: new Date('2026-12-09T00:00:00Z') },
+      ['boxId'],
+    )
+  })
+
   it('does not upsert lifecycle activity when update enters DESTROYED', async () => {
     const { repo, entityManager } = makeRepository()
     const box = pendingDestroyBox()
@@ -979,6 +1020,41 @@ describe('BoxRepository terminal activity', () => {
     await repo.update(box.id, { updateData: { state: BoxState.DESTROYED }, entity: box })
 
     expect(entityManager.upsert).not.toHaveBeenCalled()
+  })
+
+  it('does not start retention when update enters STOPPING', async () => {
+    const { repo, query, entityManager } = makeRepository()
+    const box = pendingStopBox(BoxState.STARTED)
+
+    await repo.update(box.id, { updateData: { state: BoxState.STOPPING }, entity: box })
+
+    expect(entityManager.upsert).not.toHaveBeenCalled()
+    expect(query).not.toHaveBeenCalled()
+  })
+
+  it('starts retention atomically with the STOP_BOX completion in update', async () => {
+    const { repo, query } = makeRepository()
+    const box = pendingStopBox(BoxState.STOPPING)
+    query.mockResolvedValue([{ id: box.id, updatedAt: new Date() }])
+
+    await repo.update(box.id, { updateData: { state: BoxState.STOPPED, errorReason: null }, entity: box })
+
+    expect(query).toHaveBeenCalledWith(
+      expect.stringMatching(/INSERT INTO box_last_activity.*\s+SELECT id, "updatedAt" FROM updated_box/),
+      expect.any(Array),
+    )
+  })
+
+  it('still bumps lifecycle activity when update enters STARTED', async () => {
+    const { repo, query } = makeRepository()
+    query.mockResolvedValue([{ id: 'box-name', updatedAt: new Date() }])
+    const box = pendingStopBox(BoxState.STARTING)
+    box.desiredState = BoxDesiredState.STARTED
+
+    await repo.update(box.id, { updateData: { state: BoxState.STARTED, errorReason: null }, entity: box })
+
+    expect(query).toHaveBeenCalledTimes(1)
+    expect(query.mock.calls[0][0]).toContain('INSERT INTO box_last_activity')
   })
 })
 
