@@ -38,7 +38,7 @@ name: E2E local
 on:
   push:
     branches: [main]
-    paths:
+    paths: &local_paths
       - 'src/boxlite/**'
       - 'src/shared/**'
       - 'src/cli/**'
@@ -53,27 +53,27 @@ on:
       - 'Cargo.lock'
       - '.gitmodules'
       - '.github/workflows/e2e-local.yml'
+      - 'apps/infra-local/nfs/**'
+      - 'apps/api/src/**/*filestore*.ts'
+      - 'apps/api/src/**/*volume*.ts'
+      - 'apps/shared/filestore-instances.ts'
+      - 'apps/runner/**/*volume*.go'
+      - 'apps/e2e/cases/test_volumes.py'
+      - 'apps/e2e/cases/test_filestore.py'
+      - 'apps/e2e/lib/filestore.py'
+      - 'apps/e2e/local.py'
       - '!**/*.md'
   pull_request_target:
     types: [labeled, synchronize]
     branches: [main]
-    paths:
-      - 'src/boxlite/**'
-      - 'src/shared/**'
-      - 'src/cli/**'
-      - 'src/guest/**'
-      - 'src/shim/**'
-      - 'src/deps/**'
-      - 'src/vmm/**'
-      - 'src/hypervisor/**'
-      - 'scripts/build/build-vmm-boot.sh'
-      - 'sdks/**'
-      - '**/Cargo.toml'
-      - 'Cargo.lock'
-      - '.gitmodules'
-      - '!**/*.md'
+    paths: *local_paths
   workflow_dispatch:
     inputs:
+      suite:
+        description: Test suite to run
+        type: choice
+        options: [integration, filestore]
+        default: integration
       debug:
         description: 'Open SSH session on failure (via tmate)'
         type: boolean
@@ -119,8 +119,13 @@ jobs:
   # =========================================================================
   should-run:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
       run: ${{ steps.check.outputs.run }}
+      filestore: ${{ inputs.suite == 'filestore' || steps.paths.outputs.filestore == 'true' }}
+      integration: ${{ (github.event_name == 'workflow_dispatch' && inputs.suite != 'filestore') || steps.paths.outputs.integration == 'true' }}
     steps:
       - name: Check trigger conditions
         id: check
@@ -147,6 +152,40 @@ jobs:
             echo "run=false" >> "$GITHUB_OUTPUT"
             echo "::notice::Fork PR changed since its e2e-local approval. Remove and re-add the label to re-run e2e."
           fi
+
+      # Push comparisons use git. PRs use the read-only API, never PR code here.
+      - uses: actions/checkout@v5
+        if: github.event_name == 'push'
+        with:
+          fetch-depth: 2
+      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4
+        id: paths
+        if: steps.check.outputs.run == 'true' && github.event_name != 'workflow_dispatch'
+        with:
+          filters: |
+            integration:
+              - 'src/**'
+              - 'sdks/**'
+              - 'scripts/build/build-vmm-boot.sh'
+              - '**/Cargo.toml'
+              - 'Cargo.lock'
+              - '.gitmodules'
+              - '.github/workflows/e2e-local.yml'
+            filestore:
+              - 'apps/infra-local/nfs/**'
+              - 'apps/api/src/**/*filestore*.ts'
+              - 'apps/api/src/**/*volume*.ts'
+              - 'apps/shared/filestore-instances.ts'
+              - 'apps/runner/**/*volume*.go'
+              - 'apps/e2e/cases/test_volumes.py'
+              - 'apps/e2e/cases/test_filestore.py'
+              - 'apps/e2e/lib/filestore.py'
+              - 'apps/e2e/local.py'
+              - 'src/guest/src/storage/**'
+              - 'src/guest/src/**/*mount*.rs'
+              - 'src/boxlite/src/**/*volume*.rs'
+              - 'src/boxlite/src/**/*mount*.rs'
+              - '.github/workflows/e2e-local.yml'
 
   # =========================================================================
   # Job 1: Start the persistent VM and wait for runner
@@ -244,12 +283,12 @@ jobs:
   # =========================================================================
   e2e-tests:
     name: E2E Integration Tests
-    needs: start-runner
+    needs: [should-run, start-runner]
     runs-on:
       - self-hosted
       - gcp-e2e
       - ${{ needs.start-runner.outputs.instance }}
-    timeout-minutes: 50
+    timeout-minutes: ${{ needs.should-run.outputs.filestore == 'true' && 95 || 50 }}
     env:
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: '0'
@@ -257,6 +296,11 @@ jobs:
     steps:
       - name: Clean workspace (persistent runner)
         run: |
+          # A terminated run can leave a hard NFS mount under /tmp.
+          if findmnt -rn -M /tmp/boxlite-filestore-local-ganesha >/dev/null; then
+            echo '::error::Release the previous Filestore mount before cleaning the runner.'
+            exit 1
+          fi
           rm -rf /tmp/boxlite-* 2>/dev/null || true
           if [ -d "$GITHUB_WORKSPACE/.git" ]; then
             cd "$GITHUB_WORKSPACE"
@@ -435,6 +479,7 @@ jobs:
           echo "::warning::Runner does not report nested KVM; nested_virtualization_can_create_kvm_vm will not run."
 
       - name: Run integration tests
+        if: needs.should-run.outputs.integration == 'true'
         env:
           GH_RUN_ID: ${{ github.run_id }}
           GH_RUN_ATTEMPT: ${{ github.run_attempt }}
@@ -449,6 +494,61 @@ jobs:
           # The next run's Stage step rescues + uploads "$LOG_DIR".
           set -o pipefail
           make test:integration 2>&1 | tee "${LOG_DIR}/integration.log"
+
+      - uses: actions/setup-node@v5
+        if: needs.should-run.outputs.filestore == 'true'
+        with:
+          node-version: '24'
+
+      - name: Prepare local Filestore dependencies
+        if: needs.should-run.outputs.filestore == 'true'
+        run: |
+          packages=(nfs-common postgresql-client redis-tools)
+          command -v docker >/dev/null || packages+=(docker.io)
+          docker compose version >/dev/null 2>&1 || packages+=(docker-compose-v2)
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${packages[@]}"
+          systemctl start docker
+          docker compose version
+          corepack enable
+
+      - name: Mount NFSv4.1 and test Filestore through the local API and runner
+        id: filestore
+        if: needs.should-run.outputs.filestore == 'true'
+        timeout-minutes: 40
+        env:
+          FILESTORE_LOCAL_MOCK: 'true'
+          FILESTORE_INSTANCES: '[]'
+          FILESTORE_E2E_INSTANCE: local-ganesha
+        run: |
+          set -euo pipefail
+          source "$HOME/.cargo/env" 2>/dev/null || true
+          export PATH="/usr/local/go/bin:$HOME/go/bin:$PATH"
+          docker compose -p boxlite-ci-nfs -f apps/infra-local/nfs/compose.yaml up --build --wait --wait-timeout 60
+          unshare --mount --propagation private sh apps/infra-local/nfs/smoke.sh
+          export PYTEST_ADDOPTS="--junitxml=$RUNNER_TEMP/filestore.xml"
+          make test:e2e E2E_ARGS='cases/test_filestore.py cases/test_volumes.py -k filestore'
+          python3 - "$RUNNER_TEMP/filestore.xml" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+          cases = ET.parse(sys.argv[1]).findall('.//testcase')
+          for module, minimum in [('test_filestore', 4), ('test_volumes', 9)]:
+              selected = [c for c in cases if c.get('classname', '').split('.')[-1] == module]
+              if len(selected) < minimum or any(c.find('skipped') is not None for c in selected):
+                  sys.exit(f'{module}: expected at least {minimum} tests and no skips')
+          PY
+
+      - name: Stop Boxes and release mounts before removing the CI export
+        if: always() && steps.filestore.outcome != 'skipped' && steps.filestore.outcome != ''
+        timeout-minutes: 4
+        run: |
+          status=0
+          make test:e2e:down || status=$?
+          root=/tmp/boxlite-filestore-local-ganesha
+          if findmnt -rn -M "$root" -t nfs4 -S 127.0.0.1:/boxlite >/dev/null; then
+            umount "$root"
+          fi
+          docker compose -p boxlite-ci-nfs -f apps/infra-local/nfs/compose.yaml down -v
+          exit "$status"
 
       - name: Upload test logs on failure or cancellation
         # `failure()` alone misses cancelled jobs (concurrency cancellation,

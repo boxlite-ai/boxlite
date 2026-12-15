@@ -310,6 +310,29 @@ test('the nix job reports without blocking the required conclusion', () => {
   }
 })
 
+for (const event of ['push', 'pull_request_target']) {
+  test(`E2E local includes Filestore dependencies on ${event}`, () => {
+    const gate = workflow('e2e-local.yml').jobs['should-run']
+    const paths = gate.steps.find((step: any) => step.id === 'paths')
+    const filters = loadYaml(paths.with.filters) as Record<string, string[]>
+    const selectsNfs = (path: string) => filters.filestore.some(pattern => matches(pattern, path))
+    for (const file of [
+      'apps/infra-local/nfs/ganesha.conf',
+      'apps/api/src/config/filestore-instances.ts',
+      'apps/runner/pkg/boxlite/volumes.go',
+      'apps/e2e/cases/test_volumes.py',
+      'apps/e2e/cases/test_filestore.py',
+      'src/guest/src/storage/volume.rs',
+    ]) {
+      assert.equal(acceptsFiles('e2e-local.yml', event, [file]), true, file)
+      assert.equal(selectsNfs(file), true, file)
+    }
+    assert.equal(acceptsFiles('e2e-local.yml', event, ['apps/e2e/cases/test_images.py']), false)
+    assert.equal(selectsNfs('sdks/go/options.go'), false)
+    assert.equal(filters.integration.some(pattern => matches(pattern, 'sdks/go/options.go')), true)
+  })
+}
+
 for (const [name, events] of [
   ['codeql.yml', ['pull_request', 'push']],
   ['e2e-local.yml', ['pull_request_target', 'push']],

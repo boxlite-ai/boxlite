@@ -40,10 +40,30 @@ flowchart LR
   quota, network, or metadata errors fail without fallback, as does a boot still pending
   after five minutes.
 - **e2e-tests** — runs on the selected self-hosted runner (`gcp-e2e` and instance-name
-  labels, 50-minute timeout):
-  verifies `/dev/kvm`, installs build dependencies, then runs `make test:integration`.
+  labels). It verifies `/dev/kvm` and installs build dependencies. Core and SDK
+  changes run `make test:integration`. Volume changes select the Filestore suite
+  below. Mixed changes run both. The job timeout is 50 minutes, or 95 minutes
+  when Filestore is selected.
 - **stop-runner** — always runs at the end and stops the VM so it stops costing money,
   except when a `debug` dispatch fails and leaves the VM running for the SSH session.
+
+### Filestore without a cloud instance
+
+The `filestore` suite runs for changes to the local NFS service, volume API,
+Runner volume handling, guest storage and mounts, the Filestore cases, or
+the workflow itself. PRs still need the `e2e-local` label. To run just this
+suite on a trusted branch, select `filestore` under **Run workflow** or run:
+
+```bash
+gh workflow run e2e-local.yml --ref main -f suite=filestore
+```
+
+The VM starts [Ganesha](../../../apps/infra-local/README.md#standalone-nfs)
+on loopback, checks NFSv4.1 reads and writes across a remount, then runs the
+[local API and Runner tests](../../../apps/e2e/README.md#local-nfs-ganesha).
+The job requires at least four lifecycle and nine mount cases with no skips.
+Cleanup stops the application stack and releases the NFS mount before removing
+the CI export. Manual dispatch defaults to the original `integration` suite.
 
 ### Runner registration
 
