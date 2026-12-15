@@ -142,7 +142,10 @@ two independent formats and version namespaces:
    - `memory_checkpoint` records `memory_size_bytes`, lowercase `engine` (e.g.
      `"libkrun"`), checkpoint `platform`, `container_id`, `vmstate_checksum`,
      `vmstate_size_bytes`, and `guest_rootfs_checksum`, plus an optional
-     `outbound_disabled` flag (defaulting to `false`). The `format: "full"`
+     `outbound_disabled` flag (defaulting to `false`). Both
+     `memory_size_bytes` and `vmstate_size_bytes` record the non-zero logical
+     file size of `vmstate.krun` (`memory_size_bytes == vmstate_size_bytes > 0`),
+     not guest RAM capacity or allocated disk blocks. The `format: "full"`
      archive payload includes `vmstate.krun` and `guest-rootfs.ext4` alongside
      `disk.qcow2` after the leading `manifest.json`.
    - `vmstate_checksum` uses a 64 KiB block-aligned canonical sparse digest
@@ -153,12 +156,28 @@ two independent formats and version namespaces:
      all-zero blocks so sparse files with holes and solid zero-filled files of
      the same length produce identical digests. `container_disk_checksum` and
      `guest_rootfs_checksum` use `sha256:<hex>`.
-   - The current local VMM backend does not enable full checkpoint export or
-     import. The disk-only importer rejects `"format": "full"` manifests—as
-     well as legacy draft bare `"version": 8` manifests or legacy
-     `version`-based manifests carrying a non-null `"memory_checkpoint"`—with
-     `Unsupported` during preflight (`"format": "disk"` manifests with any
-     `"memory_checkpoint"`, including `null`, are rejected as a format error).
+   - **Trusted import preflight and staging:** During import, `manifest.json` is
+     preflighted in memory before extracting payload members. Legacy draft bare
+     `"version": 8` manifests or legacy `version`-based manifests carrying a
+     non-null `"memory_checkpoint"` are rejected fail-closed with `Unsupported`
+     (and `"format": "disk"` manifests with any `"memory_checkpoint"`, including
+     `null`, are rejected as a format error). For `"format": "full"` archives,
+     import verifies non-empty `container_disk_checksum`,
+     `vmstate_size_bytes > 0` and `memory_size_bytes == vmstate_size_bytes`,
+     `ArchiveImportPolicy::Trusted` (untrusted uploads are rejected with
+     `Unsupported`), engine/platform compatibility (currently fail-closed when
+     the local VMM backend does not enable memory checkpoints), and the
+     `sparse-sha256:` prefix before extracting and verifying checksums in parallel.
+   - **Isolated staging, restore receipts, and offline fencing:** Extracted
+     `disk.qcow2`, `vmstate.krun`, and `guest-rootfs.ext4` are staged inside an
+     isolated `import-staging-*` directory under the runtime `temp_dir` so
+     extra archive members cannot leak into `box_home`. The validated
+     `FullCheckpointManifest` is persisted to `checkpoint/restore.ready`
+     (`create_new` + `sync_all`) and the box is provisioned in `Configured`
+     status with `pending_memory_restore = true`. Until the restore is claimed
+     (`checkpoint/restore.claimed`) and committed or cleared, `RestoreOwner`
+     fences lifecycle recovery, orphan cleanup, and box removal, and offline
+     disk mutations (snapshots and clones) are rejected.
 
 **Fail-closed rejection rules:**
 

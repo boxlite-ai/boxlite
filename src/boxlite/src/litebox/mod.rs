@@ -5,6 +5,7 @@
 pub(crate) mod archive;
 mod attach;
 pub(crate) mod box_impl;
+pub(crate) mod checkpoint;
 mod clone_export;
 pub(crate) mod config;
 pub mod copy;

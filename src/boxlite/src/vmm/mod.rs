@@ -101,10 +101,6 @@ pub enum VmmKind {
     Native,
 }
 
-#[allow(
-    dead_code,
-    reason = "used by memory checkpoint capability checks in subsequent PRs"
-)]
 impl VmmKind {
     /// Stable lowercase identifier for checkpoint metadata and diagnostics.
     pub(crate) fn as_checkpoint_engine_id(self) -> &'static str {

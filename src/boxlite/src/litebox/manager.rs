@@ -248,15 +248,18 @@ impl BoxManager {
     // Recovery helpers
     // ========================================================================
 
-    /// Check and handle system reboot.
+    /// Check and handle system reboot, skipping any quarantined IDs in `excluded_ids`.
     ///
     /// Returns true if a reboot was detected.
-    pub fn check_and_handle_reboot(&self) -> BoxliteResult<bool> {
+    pub fn check_and_handle_reboot(
+        &self,
+        excluded_ids: &std::collections::HashSet<String>,
+    ) -> BoxliteResult<bool> {
         let is_reboot = self.store.check_and_update_boot()?;
 
         if is_reboot {
             tracing::info!("Detected system reboot, resetting active boxes to stopped");
-            let reset_ids = self.store.reset_active_boxes_after_reboot()?;
+            let reset_ids = self.store.reset_active_boxes_after_reboot(excluded_ids)?;
             for id in &reset_ids {
                 tracing::info!(box_id = %id, "Reset box to stopped after reboot");
             }

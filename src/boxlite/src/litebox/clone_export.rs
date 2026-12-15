@@ -43,6 +43,18 @@ impl BoxImpl {
         .map_err(|error| BoxliteError::Internal(format!("copy options task: {error}")))?
     }
 
+    pub(super) fn ensure_disk_mutable(&self) -> BoxliteResult<()> {
+        if self.state.read().pending_memory_restore
+            || super::checkpoint::RestoreOwner::read(self.layout.root())?
+                != super::checkpoint::RestoreOwner::None
+        {
+            return Err(BoxliteError::InvalidState(
+                "disk belongs to a pending checkpoint restore".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Refuse a copy that cannot boot before the caller changes any disk.
     async fn check_copy_options(&self) -> BoxliteResult<()> {
         self.options_for_copy().await.map(drop)
@@ -107,6 +119,7 @@ impl BoxImpl {
 
             let layer = self
                 .with_operation(async {
+                    self.ensure_disk_mutable()?;
                     let status = self.state.read().status;
                     let base_manager = &rt.base_disk_mgr;
                     match status {
