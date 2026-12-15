@@ -3,7 +3,7 @@ import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { CreateApiKeyPermissionsEnum as P } from '@boxlite-ai/api-client'
-import { SUPPORTED_API_KEY_PERMISSIONS } from '@/lib/api-key-permissions'
+import { API_KEY_PERMISSION_LABELS, SUPPORTED_API_KEY_PERMISSIONS } from '@/lib/api-key-permissions'
 import { CreateApiKeyDialog } from './CreateApiKeyDialog'
 
 const mocks = vi.hoisted(() => ({ create: vi.fn() }))
@@ -223,6 +223,38 @@ describe('API key selection completeness', () => {
     const field = [...document.querySelectorAll('label')].find((item) => item.textContent?.startsWith(label))!
     await act(async () => document.getElementById(field.htmlFor)!.click())
   }
+  it.each([
+    { scenario: 'adds list access', grants: [P.READ_SECRETS, P.WRITE_SECRETS], clearRead: true },
+    { scenario: 'keeps list access selected once', grants: [P.READ_SECRETS, P.WRITE_SECRETS], clearRead: false },
+    { scenario: 'respects a write-only member', grants: [P.WRITE_SECRETS], clearRead: false },
+  ])('checking Secrets write $scenario', async ({ grants, clearRead }) => {
+    await render(grants)
+    await open()
+    await act(async () => button('Adjust permissions').click())
+    await toggle('Create and delete secrets')
+    if (clearRead) await toggle(API_KEY_PERMISSION_LABELS[P.READ_SECRETS])
+    await toggle('Create and delete secrets')
+
+    const read = document.querySelector('[role="checkbox"][id$="read:secrets"]')
+    if (grants.includes(P.READ_SECRETS)) expect(read?.getAttribute('aria-checked')).toBe('true')
+    else expect(read).toBeNull()
+    await submit()
+    expect(mocks.create.mock.calls[0][0].permissions.sort()).toEqual([...grants].sort())
+  })
+  it.each([
+    [API_KEY_PERMISSION_LABELS[P.READ_SECRETS], P.WRITE_SECRETS],
+    ['Create and delete secrets', P.READ_SECRETS],
+  ])('allows removing %s after choosing Secrets write', async (label, remaining) => {
+    await render([P.READ_SECRETS, P.WRITE_SECRETS])
+    await open()
+    await act(async () => button('Adjust permissions').click())
+    await toggle('Create and delete secrets')
+    await toggle(API_KEY_PERMISSION_LABELS[P.READ_SECRETS])
+    await toggle('Create and delete secrets')
+    await toggle(label)
+    await submit()
+    expect(mocks.create.mock.calls[0][0].permissions).toEqual([remaining])
+  })
   it('shows selected/available counts globally and in resource groups', async () => {
     await render()
     await open()

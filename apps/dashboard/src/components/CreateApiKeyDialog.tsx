@@ -425,9 +425,17 @@ function ApiKeyForm({
                               disabled={submitting || permissionsStatus !== 'ready'}
                               onCheckedChange={(checked) => {
                                 setPresetId('custom')
-                                setSelected((previous) =>
-                                  checked ? [...previous, permission] : previous.filter((p) => p !== permission),
-                                )
+                                setSelected((previous) => {
+                                  if (!checked) return previous.filter((p) => p !== permission)
+                                  const next = new Set(previous).add(permission)
+                                  if (
+                                    permission === Permission.WRITE_SECRETS &&
+                                    availablePermissions.includes(Permission.READ_SECRETS)
+                                  ) {
+                                    next.add(Permission.READ_SECRETS)
+                                  }
+                                  return [...next]
+                                })
                               }}
                             />
                             <label htmlFor={`${id}-${permission}`} className="min-w-0 cursor-pointer text-body">
