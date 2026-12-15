@@ -12,6 +12,7 @@ import { type ExecutionContext, type INestApplication } from '@nestjs/common'
 import { Test } from '@nestjs/testing'
 import { CombinedAuthGuard } from '../auth/combined-auth.guard'
 import { OrganizationResourceActionGuard } from '../organization/guards/organization-resource-action.guard'
+import { AllExceptionsFilter } from '../filters/all-exceptions.filter'
 import { BoxService } from '../box/services/box.service'
 import { RunnerService } from '../box/services/runner.service'
 import { BoxAutoResumeService } from '../box/services/box-auto-resume.service'
@@ -24,6 +25,10 @@ jest.mock('http-proxy-middleware', () =>
   process.getBuiltinModule('node:module').createRequire(__filename)('http-proxy-middleware'),
 )
 
+// The Runner's files route names the class of a failure in a nested envelope, `NotFoundError` style.
+const errorType = (code: string) =>
+  code[0].toUpperCase() + code.slice(1).replace(/_([a-z])/g, (_match, letter: string) => letter.toUpperCase()) + 'Error'
+
 async function startRunner(id: string) {
   const uploading = Promise.withResolvers<void>()
   const waiting = Promise.withResolvers<void>()
@@ -31,6 +36,34 @@ async function startRunner(id: string) {
   const received: { method: string; path: string; authorization?: string; body: Buffer }[] = []
   const download = Buffer.from([0xff, id.charCodeAt(0), 0])
   const server = createServer(async (req, res) => {
+    if (req.url?.endsWith('/executions/reset')) return req.socket.destroy()
+    if (req.url?.endsWith('/executions/invalid-response')) return req.socket.end('invalid HTTP response')
+    if (req.url?.endsWith('/executions/no-resize/resize')) {
+      res.writeHead(400, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ error: { message: 'TTY resize is unavailable', code: 'unsupported' } }))
+      return
+    }
+    // Unanchored: the box id is part of every Runner path, so `a-error-401` stages an answer where the route has
+    // no free segment. A suffix is the code a nested envelope names, as given, valid or not.
+    const failure = /error-(\d+)(?:-([A-Za-z_]+))?/.exec(req.url ?? '')
+    if (failure) {
+      res.writeHead(Number(failure[1]), { 'content-type': 'application/json', 'x-test-runner': id })
+      res.end(
+        JSON.stringify(
+          failure[2]
+            ? {
+                error: {
+                  message: 'Runner failed',
+                  type: errorType(failure[2]),
+                  code: failure[2],
+                  request_id: 'request-' + id,
+                },
+              }
+            : { error: 'Runner failed' },
+        ),
+      )
+      return
+    }
     if (req.method === 'PUT') req.once('data', uploading.resolve)
     if (req.url?.endsWith('/executions/cancel')) {
       res.once('close', cancelled.resolve)
@@ -92,11 +125,19 @@ function operations(id: string): [method: string, path: string, body?: object][]
 describe('HTTP runner proxy isolation', () => {
   let app: INestApplication
   let root: string
+  let findBox: jest.Mock
   const ids = ['a', 'b'] as const
   let runners: Record<string, Awaited<ReturnType<typeof startRunner>>>
 
   beforeEach(async () => {
     runners = { a: await startRunner('a'), b: await startRunner('b') }
+    findBox = jest.fn(async (id: string) => ({
+      id: 'internal-' + id,
+      runnerId: id[0],
+      state: 'started',
+      desiredState: 'started',
+      autoResume: false,
+    }))
     const module = await Test.createTestingModule({
       controllers: [BoxliteProxyController],
       providers: [
@@ -104,13 +145,7 @@ describe('HTTP runner proxy isolation', () => {
           provide: BoxService,
           useValue: {
             findStartedExecAdmissionById: async () => null,
-            findOneByIdOrName: async (id: string) => ({
-              id: 'internal-' + id,
-              runnerId: id,
-              state: 'started',
-              desiredState: 'started',
-              autoResume: false,
-            }),
+            findOneByIdOrName: findBox,
             updateLastActivityAt: async () => undefined,
           },
         },
@@ -138,6 +173,7 @@ describe('HTTP runner proxy isolation', () => {
       .compile()
     app = module.createNestApplication()
     app.setGlobalPrefix('api')
+    app.useGlobalFilters(new AllExceptionsFilter({ incrementFailedAuth: jest.fn() } as never))
     await app.listen(0, '127.0.0.1')
     root = (await app.getUrl()) + '/api/v1/boxes/'
   })
@@ -157,6 +193,120 @@ describe('HTTP runner proxy isolation', () => {
       }),
     )
   })
+
+  it.each([
+    [500, '', 500, 'internal'],
+    [500, '-upstream_unavailable', 503, 'upstream_unavailable'],
+    [503, '', 503, 'upstream_unavailable'],
+    [504, '', 504, 'timeout'],
+  ] as const)('normalizes Runner %s%s to %s with code %s', async (upstream, suffix, status, code) => {
+    const result = await fetch(root + 'a/executions/error-' + upstream + suffix)
+    expect(result.status).toBe(status)
+    expect(result.headers.get('x-test-runner')).toBe('a')
+    expect(await result.json()).toEqual({ error: result.statusText, message: 'Runner failed', code })
+  })
+
+  it('answers a Runner that refuses the platform credential as 502', async () => {
+    const result = await fetch(root + 'a/executions/error-401')
+    expect(result.status).toBe(502)
+    expect(result.headers.get('x-test-runner')).toBe('a')
+    expect(await result.json()).toMatchObject({ message: expect.any(String), code: 'upstream_unavailable' })
+  })
+
+  it.each(['reset', 'invalid-response'])('returns a JSON upstream error for %s', async (fault) => {
+    const result = await fetch(root + 'a/executions/' + fault)
+    expect(result.status).toBe(502)
+    expect(await result.json()).toMatchObject({ error: 'Bad Gateway', code: 'upstream_unavailable' })
+  })
+
+  // Exec control keeps the hosted shape, whatever envelope the Runner used.
+  it('preserves a Runner 400 refusal for resize', async () => {
+    const result = await fetch(root + 'a/executions/no-resize/resize', { method: 'POST' })
+    expect(result.status).toBe(400)
+    expect(await result.json()).toEqual({
+      error: 'Bad Request',
+      message: 'TTY resize is unavailable',
+      code: 'unsupported',
+    })
+  })
+
+  it.each([
+    ['PUT', '/files', ''],
+    ['GET', '/files?path=%2Fsrc', '-unauthenticated'],
+    ['GET', '/metrics', ''],
+    ['POST', '/ssh', '-unauthenticated'],
+    ['POST', '/ssh/enable', ''],
+    ['DELETE', '/ssh', '-unauthenticated'],
+  ])('answers a Runner that refuses the platform credential on %s %s%s as 502', async (method, path, code) => {
+    const result = await fetch(root + 'a-error-401' + code + path, {
+      method,
+      ...(method === 'PUT' && { body: 'archive' }),
+    })
+    expect(result.status).toBe(502)
+    expect(result.headers.get('x-test-runner')).toBe('a')
+    // The Runner's own sentence ("Runner failed") stays with the platform, bare or in a valid envelope.
+    const body = await result.text()
+    expect(result.headers.get('content-length')).toBe(String(Buffer.byteLength(body)))
+    expect(JSON.parse(body)).toEqual({ error: 'Bad Gateway', message: 'Bad Gateway', code: 'upstream_unavailable' })
+  })
+
+  // Files, metrics and SSH keep the envelope the Runner declared, where SDKs read the class of a copy
+  // refusal, a reaped session or an unavailable Runner. A transient 503 still carries Retry-After.
+  it.each([
+    ['GET', '/files?path=%2Fsrc', 'error-400-unsupported', 400, 'unsupported', null],
+    ['GET', '/files?path=%2Fsrc', 'error-409-already_exists', 409, 'already_exists', null],
+    ['GET', '/files?path=%2Fsrc', 'error-410-session_reaped', 410, 'session_reaped', null],
+    ['GET', '/metrics', 'error-503-upstream_unavailable', 503, 'upstream_unavailable', '5'],
+    ['POST', '/ssh', 'error-503-upstream_unavailable', 503, 'upstream_unavailable', '5'],
+    ['DELETE', '/ssh', 'error-409-already_exists', 409, 'already_exists', null],
+  ])(
+    'keeps the Runner envelope for %s %s %s as %s %s with Retry-After %s',
+    async (method, path, staged, status, code, retryAfter) => {
+      const result = await fetch(root + 'a-' + staged + path, { method })
+      expect(result.status).toBe(status)
+      expect(result.headers.get('x-test-runner')).toBe('a')
+      expect(result.headers.get('retry-after')).toBe(retryAfter)
+      expect(await result.json()).toEqual({
+        error: { message: 'Runner failed', type: errorType(code), code, request_id: 'request-a' },
+      })
+    },
+  )
+
+  // A sentence, or an envelope naming no valid class, takes the hosted shape: the status supplies its
+  // code, and a transient 503 its Retry-After.
+  it.each([
+    ['GET', '/metrics', 'error-404', 404, 'not_found', null],
+    ['GET', '/files?path=%2Fsrc', 'error-503', 503, 'upstream_unavailable', '5'],
+    ['GET', '/files?path=%2Fsrc', 'error-404-BadCode', 404, 'not_found', null],
+  ])('answers Runner %s %s %s as %s %s with Retry-After %s', async (method, path, staged, status, code, retryAfter) => {
+    const result = await fetch(root + 'a-' + staged + path)
+    expect(result.status).toBe(status)
+    expect(result.headers.get('retry-after')).toBe(retryAfter)
+    expect(await result.json()).toEqual({ error: result.statusText, message: 'Runner failed', code })
+  })
+
+  it.each(['GET', 'PUT', 'DELETE', 'OPTIONS'])('refuses %s exec before any guest work', async (method) => {
+    const result = await fetch(root + 'a/exec', { method })
+    expect(result.status).toBe(405)
+    expect(result.headers.get('allow')).toBe('POST')
+    expect(await result.json()).toMatchObject({
+      statusCode: 405,
+      error: 'Method Not Allowed',
+      message: `Exec accepts POST only, not ${method}`,
+      code: 'invalid_argument',
+    })
+    expect(findBox).not.toHaveBeenCalled()
+    expect(runners.a.received).toEqual([])
+  })
+
+  it.each(['/executions/exec-a/signal', '/executions/exec-a/resize'])(
+    'forwards GET %s to the Runner without changing the method',
+    async (path) => {
+      const result = await fetch(root + 'a' + path)
+      expect(result.status).toBe(200)
+      expect(await result.text()).toBe('a GET /v1/boxes/internal-a' + path)
+    },
+  )
 
   it('keeps the server close-listener count stable across 100 completed forwards', async () => {
     let first = 0
@@ -230,8 +380,8 @@ describe('HTTP runner proxy isolation', () => {
       await runners.b.waiting.promise
       const failure = await fetch(root + 'b/executions/unavailable')
       expect(failure.status).toBe(503)
-      expect(failure.headers.get('content-type')).toBe('text/plain; charset=utf-8')
-      expect(await failure.text()).toBe('b GET /v1/boxes/internal-b/executions/unavailable')
+      expect(failure.headers.get('content-type')).toContain('application/json')
+      expect(await failure.json()).toMatchObject({ code: 'upstream_unavailable' })
       controller.abort()
       await expect(pending).rejects.toMatchObject({ name: 'AbortError' })
       await runners.b.cancelled.promise

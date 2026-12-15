@@ -13,14 +13,20 @@ import {
   ArgumentsHost,
   HttpException,
   Logger,
-  HttpStatus,
   NotFoundException,
+  ServiceUnavailableException,
   UnauthorizedException,
+  InternalServerErrorException,
 } from '@nestjs/common'
 import { ThrottlerException } from '@nestjs/throttler'
 import { FailedAuthTrackerService } from '../auth/failed-auth-tracker.service'
 import { INSUFFICIENT_BALANCE_CODE } from '../box/errors/insufficient-balance.error'
 import { isAgentApiPath } from '../boxlite-rest/agent-path'
+import {
+  errorCodeForStatus,
+  reportedOutage,
+  transientRetryAfterSeconds,
+} from '../exceptions/dependency-outage.exception'
 
 const API_ERRORS: Record<number, [string, string]> = {
   400: ['InvalidArgumentError', 'invalid_argument'],
@@ -47,16 +53,6 @@ export class AllExceptionsFilter implements ExceptionFilter {
     const isAdminApi = /^\/(?:api\/)?v1\/organizations(?:\/|$)/.test(request.path)
     const isAgentApi = isAgentApiPath(request.path)
 
-    let statusCode: number
-    let error: string
-    let message: string
-    let code: string | undefined
-    let boxId: string | undefined
-    // Image progress is forwarded rather than
-    // flattened because it is the same shape a successful box response
-    // publishes, and a caller that parses one should not need a second parser.
-    let progress: Record<string, unknown> | undefined
-
     // A NotFoundException outside the API serves the dashboard, which routes on
     // the client. `/.well-known/` documents are machine-read (RFC 9728 metadata,
     // for one), so a missing one stays a 404 rather than a 200 HTML page. Express
@@ -64,7 +60,6 @@ export class AllExceptionsFilter implements ExceptionFilter {
     const path = request.path.toLowerCase()
     const servesDashboard = !path.startsWith('/api/') && !path.startsWith('/.well-known/')
     if (exception instanceof NotFoundException && servesDashboard && !isAdminApi && !isAgentApi) {
-      const response = ctx.getResponse()
       response.sendFile(join(__dirname, '..', 'dashboard', 'index.html'))
       return
     }
@@ -82,40 +77,45 @@ export class AllExceptionsFilter implements ExceptionFilter {
       }
     }
 
+    // Whatever is not an HTTP answer is an outage some dependency reported or a
+    // defect. Both are answered as an HTTP error from here on.
+    let httpException: HttpException
     if (exception instanceof HttpException) {
-      statusCode = exception.getStatus()
-      error = STATUS_CODES[statusCode]
-      const exceptionResponse = exception.getResponse()
-      if (typeof exceptionResponse === 'string') {
-        message = exceptionResponse
-      } else {
-        const responseMessage = (exceptionResponse as Record<string, unknown>).message
-        message = Array.isArray(responseMessage)
-          ? responseMessage.join(', ')
-          : (responseMessage as string) || exception.message
-        const responseCode = (exceptionResponse as Record<string, unknown>).code
-        code = typeof responseCode === 'string' ? responseCode : undefined
-        const responseBoxId = (exceptionResponse as Record<string, unknown>).boxId
-        boxId = typeof responseBoxId === 'string' && responseBoxId.length > 0 ? responseBoxId : undefined
-        const responseProgress = (exceptionResponse as Record<string, unknown>).progress
-        progress =
-          typeof responseProgress === 'object' && responseProgress !== null && !Array.isArray(responseProgress)
-            ? (responseProgress as Record<string, unknown>)
-            : undefined
-      }
-
-      const retryAfterSeconds = (exception as { retryAfterSeconds?: unknown }).retryAfterSeconds
-      if (typeof retryAfterSeconds === 'number' && Number.isSafeInteger(retryAfterSeconds) && retryAfterSeconds > 0) {
-        response.setHeader('Retry-After', retryAfterSeconds.toString())
-      }
+      httpException = exception
     } else {
       this.logger.error(exception)
-      error = STATUS_CODES[HttpStatus.INTERNAL_SERVER_ERROR]
-      message = 'An unexpected error occurred.'
-      statusCode = HttpStatus.INTERNAL_SERVER_ERROR
+      const outage = reportedOutage(exception)
+      httpException = outage
+        ? new ServiceUnavailableException({ message: 'A dependency is temporarily unavailable.', code: outage })
+        : new InternalServerErrorException({ message: 'An unexpected error occurred.', code: 'internal' })
     }
 
-    if (isAdminApi || isAgentApi) {
+    const isNestedApi = isAdminApi || isAgentApi
+    const statusCode = httpException.getStatus()
+    if (!isNestedApi && statusCode === 401 && !response.hasHeader('WWW-Authenticate')) {
+      response.setHeader('WWW-Authenticate', 'Bearer')
+    }
+    const body = httpException.getResponse()
+    const {
+      message: detail,
+      code: reportedCode,
+      boxId,
+      recoverable,
+      jobStatus,
+      progress,
+    } = typeof body === 'string' ? {} : (body as Record<string, unknown>)
+    const message =
+      typeof body === 'string' ? body : Array.isArray(detail) ? detail.join(', ') : detail || httpException.message
+    const code = typeof reportedCode === 'string' && reportedCode ? reportedCode : errorCodeForStatus(statusCode)
+    const retryAfter = transientRetryAfterSeconds(
+      statusCode,
+      isNestedApi ? undefined : code,
+      'retryAfterSeconds' in httpException ? httpException.retryAfterSeconds : undefined,
+    )
+    if (retryAfter !== undefined) {
+      response.setHeader('Retry-After', retryAfter.toString())
+    }
+    if (isNestedApi) {
       const [type, apiCode] =
         isAgentApi && code === INSUFFICIENT_BALANCE_CODE
           ? ['InsufficientBalanceError', code]
@@ -131,11 +131,13 @@ export class AllExceptionsFilter implements ExceptionFilter {
       path: request.url,
       timestamp: new Date().toISOString(),
       statusCode,
-      error,
+      error: STATUS_CODES[statusCode],
       message,
-      ...(code ? { code } : {}),
-      ...(boxId ? { boxId } : {}),
-      ...(progress ? { progress } : {}),
+      code,
+      ...(typeof boxId === 'string' && boxId ? { boxId } : {}),
+      ...(progress && typeof progress === 'object' && !Array.isArray(progress) ? { progress } : {}),
+      ...(typeof recoverable === 'boolean' ? { recoverable } : {}),
+      ...(typeof jobStatus === 'string' && jobStatus ? { jobStatus } : {}),
     })
   }
 }

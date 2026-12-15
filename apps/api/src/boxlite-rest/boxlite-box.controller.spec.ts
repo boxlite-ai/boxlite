@@ -42,6 +42,13 @@ describe('BoxliteBoxController existing box lookup', () => {
     expect(boxService.findOneByIdOrName).toHaveBeenCalledWith(box.name, organization.id)
     expect(boxService.toBoxDtoWithExitCode).toHaveBeenCalledWith(box)
   })
+
+  it('requires an organization for an unkeyed create', async () => {
+    const controller = new BoxliteBoxController({} as never, {} as never, {} as never, {} as never, {} as never)
+    await expect(
+      controller.createBox({ role: 'admin' } as never, { image: 'alpine' } as CreateBoxDto, {} as Context),
+    ).rejects.toMatchObject({ status: 400, response: { code: 'invalid_argument' } })
+  })
 })
 
 // `openapi/box.openapi.yaml` declares `additionalProperties: false` on
@@ -68,7 +75,7 @@ describe('BoxliteBoxController request validation', () => {
     ['privileged mode', { privileged: true }],
     ['an unrecognised field', { totally_made_up: 1 }],
   ])('rejects %s', async (_label, extra) => {
-    await expect(pipe!.transform({ image: 'alpine:latest', ...extra }, meta)).rejects.toThrow()
+    await expect(pipe!.transform({ image: 'alpine:latest', ...extra }, meta)).rejects.toThrow(BadRequestException)
   })
 
   // Fields the spec declares and the other two servers implement, but this one
@@ -289,11 +296,10 @@ describe('Box volume attachment permission guard', () => {
 
 describe('BoxliteBoxController creation diagnostics', () => {
   it('logs non-sensitive context when an admitted Box fails while starting', async () => {
-    const failure = new BadRequestException({
-      message: 'runner has not declared filestore',
-      code: 'BOX_STATE_TRANSITION_FAILED',
-      boxId: 'box-1',
-    })
+    const failure = new BoxReadinessError(
+      { errorReason: 'runner has not declared filestore', failureCode: 'engine_unavailable' },
+      'box-1',
+    )
     const boxService = {
       create: jest.fn().mockResolvedValue({ id: 'box-1', state: 'creating' }),
     }
@@ -315,12 +321,12 @@ describe('BoxliteBoxController creation diagnostics', () => {
         event: 'box.create.failed',
         boxId: 'box-1',
         organizationId: 'org-1',
-        statusCode: 400,
-        code: 'BOX_STATE_TRANSITION_FAILED',
+        statusCode: 503,
+        code: 'engine_unavailable',
         volumeCount: 1,
         volumeIds: ['vol-1'],
         mountPaths: ['/data'],
-        errorName: 'BadRequestException',
+        errorName: 'BoxReadinessError',
       }),
       'Box creation failed',
     )
@@ -486,7 +492,7 @@ describe('BoxliteBoxController deferred admission race', () => {
     expect(error).not.toBeInstanceOf(BoxConflictError)
     expect(error.getResponse()).toMatchObject({
       message: 'Box state transition failed: runner exploded during pull',
-      code: 'BOX_STATE_TRANSITION_FAILED',
+      code: 'internal',
       boxId: 'box-1',
     })
     // The artifact pair pays its one error-path read, cache-off.
@@ -506,7 +512,7 @@ describe('BoxliteBoxController deferred admission race', () => {
     expect(error).not.toBeInstanceOf(BoxConflictError)
     expect(error.getResponse()).toMatchObject({
       message: 'Box state transition failed: runner exploded after commit',
-      code: 'BOX_STATE_TRANSITION_FAILED',
+      code: 'internal',
       boxId: 'box-1',
     })
     expect(boxService.findOneByIdOrName).toHaveBeenCalledWith('box-1', 'org-1', undefined, undefined, false)

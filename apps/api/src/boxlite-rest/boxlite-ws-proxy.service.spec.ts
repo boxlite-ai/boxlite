@@ -9,7 +9,7 @@ import { billingAdmission } from '../box/services/billing-admission'
 import { createProxyMiddleware } from 'http-proxy-middleware'
 import type { IncomingMessage } from 'http'
 import { EventEmitter, once } from 'node:events'
-import { createServer, request } from 'node:http'
+import { createServer, request, STATUS_CODES } from 'node:http'
 import { connect, createServer as createTcpServer, type AddressInfo, type Socket } from 'node:net'
 import { context, SpanStatusCode, trace } from '@opentelemetry/api'
 import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-hooks'
@@ -27,6 +27,11 @@ import {
   organizationAccessLocalCache,
   organizationMembershipCacheKey,
 } from '../organization/services/organization-access-cache.service'
+import { BoxReadinessError } from '../box/errors/box-readiness.error'
+import { ConflictException, NotFoundException, RequestTimeoutException } from '@nestjs/common'
+import { OrganizationService } from '../organization/services/organization.service'
+
+const jwtTenant = '34924b60-2fd2-4ae2-ac1d-c934a5d55cc6'
 
 jest.mock('http-proxy-middleware', () => ({
   createProxyMiddleware: jest.fn(() => ({
@@ -79,18 +84,30 @@ function fakeRedis() {
 function fakeSocket() {
   const socket = new EventEmitter() as EventEmitter & {
     destroyed: boolean
-    write: jest.Mock
     end: jest.Mock
     destroy: jest.Mock
   }
   socket.destroyed = false
-  socket.write = jest.fn()
   socket.end = jest.fn((_body, done) => done())
   socket.destroy = jest.fn(() => {
     socket.destroyed = true
     socket.emit('close')
   })
   return socket
+}
+
+function expectRefusal(socket: { end: jest.Mock }, status: number, code: string) {
+  expect(socket.end).toHaveBeenCalledTimes(1)
+  const wire = String(socket.end.mock.calls[0][0])
+  const [headers, body] = wire.split('\r\n\r\n')
+  expect(headers.startsWith(`HTTP/1.1 ${status} `)).toBe(true)
+  expect(headers).toContain('Content-Type: application/json')
+  expect(headers).toContain(`X-BoxLite-Error-Code: ${code}`)
+  if (status === 401) expect(headers).toContain('WWW-Authenticate: Bearer')
+  else expect(headers).not.toContain('WWW-Authenticate:')
+  const error = JSON.parse(body)
+  expect(error).toMatchObject({ error: STATUS_CODES[status], message: expect.any(String), code })
+  return error
 }
 
 // The proxy's spans go through the global OTel API, so a spec-local provider
@@ -112,19 +129,34 @@ describe('BoxliteWsProxyService', () => {
     spanExporter.reset()
   })
 
+  const jwt = 'eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ1c2VyXzEifQ.signature'
+
   function authRequest(token: string, url = '/api/v1/org-1/boxes/public-box/executions/exec-1/attach') {
     return {
+      method: 'GET',
       url,
       headers: {
+        upgrade: 'websocket',
+        connection: 'Upgrade',
         authorization: `Bearer ${token}`,
       },
     } as IncomingMessage
   }
 
+  function admitWriteKey(harness: ReturnType<typeof buildAuthHarness>) {
+    harness.apiKeyService.getApiKeyByValue.mockResolvedValue({
+      organizationId: 'org-1',
+      userId: 'user-1',
+      expiresAt: null,
+      permissions: [OrganizationResourcePermission.WRITE_BOXES],
+    })
+    harness.organizationUserService.findOne.mockResolvedValue({ organizationId: 'org-1', userId: 'user-1' })
+  }
+
   function buildAuthHarness() {
     const apiKeyService = {
-      getApiKeyByValue: jest.fn().mockRejectedValue(new Error('api key not found')),
-      getApiKeyByHash: jest.fn().mockRejectedValue(new Error('api key not found')),
+      getApiKeyByValue: jest.fn().mockRejectedValue(new NotFoundException('api key not found')),
+      getApiKeyByHash: jest.fn().mockRejectedValue(new NotFoundException('api key not found')),
       updateLastUsedAt: jest.fn().mockResolvedValue(undefined),
     }
     const organizationUserService = {
@@ -132,6 +164,7 @@ describe('BoxliteWsProxyService', () => {
     }
     const organizationService = {
       findOne: jest.fn().mockImplementation(async (id) => ({ id, suspended: false })),
+      assertOrganizationIsNotSuspended: OrganizationService.prototype.assertOrganizationIsNotSuspended,
     }
     const boxService = {
       findOneByIdOrName: jest.fn().mockResolvedValue({ id: 'box-uuid', runnerId: 'runner-1' }),
@@ -177,6 +210,7 @@ describe('BoxliteWsProxyService', () => {
 
     return {
       service: service as unknown as {
+        upgrade: BoxliteWsProxyService['upgrade']
         authenticate: (req: IncomingMessage, urlTenant?: string) => Promise<{ organization: { id: string } } | null>
       },
       redis,
@@ -194,20 +228,20 @@ describe('BoxliteWsProxyService', () => {
     }
   }
 
-  it('rewrites public box ids to internal box ids before proxying attach upgrades to the runner', () => {
-    new BoxliteWsProxyService(
-      {} as never,
-      {} as never,
-      {} as never,
-      {} as never,
-      {} as never,
-      {} as never,
-      {} as never,
-      {} as never,
-      {} as never,
-      { http: {}, https: {} } as never,
-    )
+  async function expectUpgradeRefusal(
+    h: { service: Pick<BoxliteWsProxyService, 'upgrade'> },
+    status: number,
+    code: string,
+    req = authRequest('blk_live_test'),
+  ) {
+    const socket = fakeSocket()
+    await h.service.upgrade(req, socket as never, Buffer.alloc(0))
+    expect(socket.destroy).toHaveBeenCalled()
+    return expectRefusal(socket, status, code)
+  }
 
+  it('rewrites public box ids to internal box ids before proxying attach upgrades to the runner', () => {
+    buildAuthHarness()
     const proxyOptions = jest.mocked(createProxyMiddleware).mock.calls[0][0]
     const pathRewrite = proxyOptions.pathRewrite as (path: string, req: unknown) => string
     const req = { __boxliteRunnerBoxId: 'box-uuid' }
@@ -230,9 +264,9 @@ describe('BoxliteWsProxyService', () => {
       const proxyHandler = jest.mocked(createProxyMiddleware).mock.results.at(-1)?.value
       const consume = jest.spyOn(harness.attachTickets, 'consume')
 
-      await (harness.service as unknown as BoxliteWsProxyService).upgrade(req, socket as never, Buffer.alloc(0))
+      await harness.service.upgrade(req, socket as never, Buffer.alloc(0))
 
-      expect(socket.write).toHaveBeenCalledWith(expect.stringContaining('400 Bad Request'))
+      expectRefusal(socket, 400, 'invalid_argument')
       expect(socket.destroy).toHaveBeenCalled()
       expect(harness.apiKeyService.getApiKeyByValue).not.toHaveBeenCalled()
       expect(consume).not.toHaveBeenCalled()
@@ -245,29 +279,14 @@ describe('BoxliteWsProxyService', () => {
 
   it('rejects an authenticated attach before upgrade, reports only the path and closes the handshake', async () => {
     const h = buildAuthHarness()
-    h.apiKeyService.getApiKeyByValue.mockResolvedValue({
-      organizationId: 'org-1',
-      userId: 'user-1',
-      expiresAt: null,
-      permissions: [OrganizationResourcePermission.WRITE_BOXES],
-    })
-    h.organizationUserService.findOne.mockResolvedValue({ organizationId: 'org-1', userId: 'user-1' })
-    h.boxService.findOneByIdOrName.mockResolvedValue(null)
-    const socket = fakeSocket()
+    admitWriteKey(h)
     billingAdmission.replace(['org-1'])
     try {
       const path = '/api/v1/org-1/boxes/public-box/executions/exec-1/attach'
-      await (h.service as unknown as BoxliteWsProxyService).upgrade(
-        authRequest('blk_live_test', path + '?query=private'),
-        socket as never,
-        Buffer.alloc(0),
-      )
+      const req = authRequest('blk_live_test', path + '?query=private')
+      const error = await expectUpgradeRefusal(h, 403, 'insufficient_balance', req)
       expect(h.boxService.findOneByIdOrName).not.toHaveBeenCalled()
-      const [headers, body] = socket.end.mock.calls[0][0].toString().split('\r\n\r\n')
-      expect(headers).toContain('403 Forbidden')
-      expect(headers).toContain('X-BoxLite-Error-Code: insufficient_balance')
-      expect(JSON.parse(body)).toMatchObject({
-        code: 'insufficient_balance',
+      expect(error).toMatchObject({
         message: 'Insufficient balance. Top up your organization to continue.',
         path,
       })
@@ -280,29 +299,15 @@ describe('BoxliteWsProxyService', () => {
 
   it.each(['pending', 'rejected'])('refuses a %s Box before WebSocket runner effects', async (creationAdmission) => {
     const harness = buildAuthHarness()
-    harness.apiKeyService.getApiKeyByValue.mockResolvedValue({
-      organizationId: 'org-1',
-      userId: 'user-1',
-      expiresAt: null,
-      permissions: [OrganizationResourcePermission.WRITE_BOXES],
-    })
-    harness.organizationUserService.findOne.mockResolvedValue({ organizationId: 'org-1', userId: 'user-1' })
+    admitWriteKey(harness)
     harness.boxService.findOneByIdOrName.mockResolvedValue({
       id: 'box-uuid',
       runnerId: 'runner-1',
       autoResume: true,
       creationAdmission,
     })
-    const socket = fakeSocket()
     const proxyHandler = jest.mocked(createProxyMiddleware).mock.results.at(-1)?.value
-
-    await (harness.service as unknown as BoxliteWsProxyService).upgrade(
-      authRequest('blk_live_test'),
-      socket as never,
-      Buffer.alloc(0),
-    )
-
-    expect(socket.write).toHaveBeenCalledWith(expect.stringContaining('409 Conflict'))
+    await expectUpgradeRefusal(harness, 409, 'invalid_state')
     expect(harness.autoResume.ensureReady).not.toHaveBeenCalled()
     expect(harness.audit.createLog).not.toHaveBeenCalled()
     expect(proxyHandler.upgrade).not.toHaveBeenCalled()
@@ -320,29 +325,16 @@ describe('BoxliteWsProxyService', () => {
 
   it('does not upgrade the websocket when strict AutoResume fails', async () => {
     const harness = buildAuthHarness()
-    const { service, apiKeyService, organizationUserService, autoResume } = harness
-    apiKeyService.getApiKeyByValue.mockResolvedValue({
-      organizationId: 'org-1',
-      userId: 'user-1',
-      expiresAt: null,
-      permissions: [OrganizationResourcePermission.WRITE_BOXES],
-    })
-    organizationUserService.findOne.mockResolvedValue({ organizationId: 'org-1', userId: 'user-1' })
+    const { autoResume } = harness
+    admitWriteKey(harness)
     harness.boxService.findOneByIdOrName.mockResolvedValue({
       id: 'box-uuid',
       runnerId: 'runner-1',
       autoResume: true,
     })
     autoResume.ensureReady.mockRejectedValue(new Error('start failed'))
-    const socket = fakeSocket()
     const proxyHandler = jest.mocked(createProxyMiddleware).mock.results.at(-1)?.value
-
-    await (service as unknown as BoxliteWsProxyService).upgrade(
-      authRequest('blk_live_test'),
-      socket as never,
-      Buffer.alloc(0),
-    )
-
+    await expectUpgradeRefusal(harness, 500, 'internal')
     expect(autoResume.ensureReady).toHaveBeenCalledWith(
       expect.objectContaining({ id: 'box-uuid' }),
       expect.objectContaining({ id: 'org-1' }),
@@ -353,33 +345,27 @@ describe('BoxliteWsProxyService', () => {
       },
     )
     expect(proxyHandler.upgrade).not.toHaveBeenCalled()
-    expect(socket.destroy).toHaveBeenCalled()
   })
 
-  it.each([null, { id: 'box-uuid', organizationId: 'org-1', runnerId: null }])(
-    'returns 404 before recording activity for an unavailable attach target %j',
-    async (box) => {
-      const h = buildAuthHarness()
-      h.apiKeyService.getApiKeyByValue.mockResolvedValue({
+  it.each([
+    ['missing', 404, 'not_found'],
+    ['stopped', 503, 'upstream_unavailable'],
+    ['archived', 409, 'invalid_state'],
+  ] as const)('refuses a %s Box without a Runner before recording activity', async (state, status, code) => {
+    const h = buildAuthHarness()
+    admitWriteKey(h)
+    if (state === 'missing') h.boxService.findOneByIdOrName.mockRejectedValue(new NotFoundException())
+    else
+      h.boxService.findOneByIdOrName.mockResolvedValue({
+        id: 'box-uuid',
         organizationId: 'org-1',
-        userId: 'user-1',
-        expiresAt: null,
-        permissions: [OrganizationResourcePermission.WRITE_BOXES],
+        runnerId: null,
+        state,
       })
-      h.organizationUserService.findOne.mockResolvedValue({ organizationId: 'org-1', userId: 'user-1' })
-      h.boxService.findOneByIdOrName.mockResolvedValue(box)
-      const socket = fakeSocket()
-      await (h.service as unknown as BoxliteWsProxyService).upgrade(
-        authRequest('blk_live_test'),
-        socket as never,
-        Buffer.alloc(0),
-      )
-      expect(socket.write).toHaveBeenCalledWith(expect.stringContaining('404 Not Found'))
-      expect(socket.destroy).toHaveBeenCalled()
-      expect(h.boxService.updateLastActivityAt).not.toHaveBeenCalled()
-      expect(h.runnerService.findOne).not.toHaveBeenCalled()
-    },
-  )
+    await expectUpgradeRefusal(h, status, code)
+    expect(h.boxService.updateLastActivityAt).not.toHaveBeenCalled()
+    expect(h.runnerService.findOne).not.toHaveBeenCalled()
+  })
 
   it('authenticates API key bearer tokens for websocket attach', async () => {
     const { service, apiKeyService, organizationUserService, jwtStrategy } = buildAuthHarness()
@@ -462,7 +448,6 @@ describe('BoxliteWsProxyService', () => {
   it('authenticates JWT bearer tokens for websocket attach without an API key lookup', async () => {
     const { service, organizationUserService, jwtStrategy, apiKeyService, redis } = buildAuthHarness()
     const redisGet = jest.spyOn(redis, 'get')
-    const jwt = 'eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ1c2VyXzEifQ.signature'
     jwtStrategy.verifyToken.mockResolvedValue({ sub: 'user-1', email: 'dev@acme.test' })
     organizationUserService.findOne.mockResolvedValue({
       organizationId: 'org-1',
@@ -471,12 +456,12 @@ describe('BoxliteWsProxyService', () => {
       assignedRoles: [{ permissions: [OrganizationResourcePermission.WRITE_BOXES] }],
     })
 
-    await expect(service.authenticate(authRequest(jwt), 'org-1')).resolves.toEqual({
-      organization: { id: 'org-1', suspended: false },
+    await expect(service.authenticate(authRequest(jwt), jwtTenant)).resolves.toEqual({
+      organization: { id: jwtTenant, suspended: false },
       user: { id: 'user-1', role: 'user', email: 'dev@acme.test' },
     })
     expect(jwtStrategy.verifyToken).toHaveBeenCalledWith(jwt)
-    expect(organizationUserService.findOne).toHaveBeenCalledWith('org-1', 'user-1')
+    expect(organizationUserService.findOne).toHaveBeenCalledWith(jwtTenant, 'user-1')
     // A JWT is never an API key: no Redis read and no PostgreSQL miss before the JWT path.
     expect(redisGet).not.toHaveBeenCalledWith(expect.stringMatching(/^api-key:validation:/))
     expect(apiKeyService.getApiKeyByValue).not.toHaveBeenCalled()
@@ -484,21 +469,24 @@ describe('BoxliteWsProxyService', () => {
 
   it('rejects invalid JWT bearer tokens for websocket attach', async () => {
     const { service, organizationUserService, jwtStrategy } = buildAuthHarness()
-    const jwt = 'eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ1c2VyXzEifQ.signature'
-    jwtStrategy.verifyToken.mockRejectedValue(new Error('bad jwt'))
+    jwtStrategy.verifyToken.mockRejectedValue(
+      Object.assign(new Error('bad jwt'), { code: 'ERR_JWS_SIGNATURE_VERIFICATION_FAILED' }),
+    )
 
-    await expect(service.authenticate(authRequest(jwt), 'org-1')).resolves.toBeNull()
+    await expect(service.authenticate(authRequest(jwt), jwtTenant)).resolves.toBeNull()
     expect(organizationUserService.findOne).not.toHaveBeenCalled()
   })
 
   it('rejects JWT attach when organization membership has been removed', async () => {
     const { service, organizationUserService, jwtStrategy } = buildAuthHarness()
-    const jwt = 'eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ1c2VyXzEifQ.signature'
     jwtStrategy.verifyToken.mockResolvedValue({ sub: 'user-1', email: 'dev@acme.test' })
     organizationUserService.findOne.mockResolvedValue(null)
 
-    await expect(service.authenticate(authRequest(jwt), 'org-1')).resolves.toBeNull()
-    expect(organizationUserService.findOne).toHaveBeenCalledWith('org-1', 'user-1')
+    await expect(service.authenticate(authRequest(jwt), jwtTenant)).rejects.toMatchObject({
+      status: 403,
+      response: { code: 'permission_denied' },
+    })
+    expect(organizationUserService.findOne).toHaveBeenCalledWith(jwtTenant, 'user-1')
   })
 
   // GHSA-2qqv-7cwv-mj8h / POL-845: WS upgrades never pass through the Nest
@@ -515,7 +503,7 @@ describe('BoxliteWsProxyService', () => {
     })
     organizationUserService.findOne.mockResolvedValue({ organizationId: 'org-1', userId: 'user-1' })
 
-    await expect(service.authenticate(authRequest('blk_live_test'))).resolves.toBeNull()
+    await expect(service.authenticate(authRequest('blk_live_test'))).rejects.toMatchObject({ status: 403 })
   })
 
   it('allows a system admin to attach without write:boxes or org membership', async () => {
@@ -555,7 +543,7 @@ describe('BoxliteWsProxyService', () => {
     userService.findOne.mockResolvedValue({ id: 'user-1', role: 'user', email: 'demoted@acme.test' })
     organizationUserService.findOne.mockResolvedValue(null)
 
-    await expect(service.authenticate(authRequest('cached-admin'))).resolves.toBeNull()
+    await expect(service.authenticate(authRequest('cached-admin'))).rejects.toMatchObject({ status: 403 })
     expect(userService.findOne).toHaveBeenCalledWith('user-1')
   })
 
@@ -570,7 +558,6 @@ describe('BoxliteWsProxyService', () => {
   it('continues a demoted administrator as an ordinary member with the live role', async () => {
     const { service, redis, userService, organizationUserService, jwtStrategy } = buildAuthHarness()
     seedCachedAdministrator(redis)
-    const jwt = 'eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ1c2VyXzEifQ.signature'
     jwtStrategy.verifyToken.mockResolvedValue({ sub: 'user_1', email: 'admin@acme.test' })
     // JWTs carry no role; the cached user does, and it still says administrator.
     redis.values.set(
@@ -585,15 +572,14 @@ describe('BoxliteWsProxyService', () => {
       assignedRoles: [],
     })
 
-    await expect(service.authenticate(authRequest(jwt), 'org-1')).resolves.toMatchObject({
+    await expect(service.authenticate(authRequest(jwt), jwtTenant)).resolves.toMatchObject({
       user: { id: 'user_1', role: 'user', email: 'demoted@acme.test' },
     })
-    expect(organizationUserService.findOne).toHaveBeenCalledWith('org-1', 'user_1')
+    expect(organizationUserService.findOne).toHaveBeenCalledWith(jwtTenant, 'user_1')
   })
 
   it('rejects a JWT member whose roles lack write:boxes for websocket attach', async () => {
     const { service, organizationUserService, jwtStrategy } = buildAuthHarness()
-    const jwt = 'eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ1c2VyXzEifQ.signature'
     jwtStrategy.verifyToken.mockResolvedValue({ sub: 'user-1', email: 'dev@acme.test' })
     organizationUserService.findOne.mockResolvedValue({
       organizationId: 'org-1',
@@ -602,12 +588,14 @@ describe('BoxliteWsProxyService', () => {
       assignedRoles: [],
     })
 
-    await expect(service.authenticate(authRequest(jwt), 'org-1')).resolves.toBeNull()
+    await expect(service.authenticate(authRequest(jwt), jwtTenant)).rejects.toMatchObject({
+      status: 403,
+      response: { code: 'permission_denied' },
+    })
   })
 
   it('allows an org owner over JWT without an explicit box permission', async () => {
     const { service, organizationUserService, jwtStrategy } = buildAuthHarness()
-    const jwt = 'eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ1c2VyXzEifQ.signature'
     jwtStrategy.verifyToken.mockResolvedValue({ sub: 'user-1', email: 'dev@acme.test' })
     organizationUserService.findOne.mockResolvedValue({
       organizationId: 'org-1',
@@ -616,8 +604,8 @@ describe('BoxliteWsProxyService', () => {
       assignedRoles: [],
     })
 
-    await expect(service.authenticate(authRequest(jwt), 'org-1')).resolves.toEqual({
-      organization: { id: 'org-1', suspended: false },
+    await expect(service.authenticate(authRequest(jwt), jwtTenant)).resolves.toEqual({
+      organization: { id: jwtTenant, suspended: false },
       user: { id: 'user-1', role: 'user', email: 'dev@acme.test' },
     })
   })
@@ -643,24 +631,12 @@ describe('BoxliteWsProxyService', () => {
     jwtStrategy.verifyToken.mockResolvedValue({ sub: 'user-1', email: 'dev@acme.test' })
     userService.findOne.mockResolvedValue(null)
 
-    await expect(
-      service.authenticate(authRequest('eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ1c2VyXzEifQ.signature'), 'org-1'),
-    ).resolves.toBeNull()
+    await expect(service.authenticate(authRequest(jwt), jwtTenant)).resolves.toBeNull()
     expect(organizationUserService.findOne).not.toHaveBeenCalled()
   })
 
   describe('the client socket', () => {
     const proxyHandlerOf = () => jest.mocked(createProxyMiddleware).mock.results.at(-1)?.value
-
-    const admitWriteKey = (harness: ReturnType<typeof buildAuthHarness>) => {
-      harness.apiKeyService.getApiKeyByValue.mockResolvedValue({
-        organizationId: 'org-1',
-        userId: 'user-1',
-        expiresAt: null,
-        permissions: [OrganizationResourcePermission.WRITE_BOXES],
-      })
-      harness.organizationUserService.findOne.mockResolvedValue({ organizationId: 'org-1', userId: 'user-1' })
-    }
 
     /** A Box whose resume stays pending until `resolve()`; `ensureReady` is its 30 s budget. */
     const resumingBox = (harness: ReturnType<typeof buildAuthHarness>) => {
@@ -674,12 +650,125 @@ describe('BoxliteWsProxyService', () => {
       return resume
     }
 
+    it.each([true, false])('forwards resource exhaustion with recoverable=%s', async (recoverable) => {
+      const h = buildAuthHarness()
+      admitWriteKey(h)
+      h.boxService.findOneByIdOrName.mockResolvedValue({ id: 'box-uuid', runnerId: 'runner-1', autoResume: true })
+      const failureCode = 'resource_exhausted'
+      h.autoResume.ensureReady.mockRejectedValue(new BoxReadinessError({ failureCode, recoverable }, 'box-uuid'))
+      const error = await expectUpgradeRefusal(h, 429, failureCode)
+      expect(error).toMatchObject({ recoverable, boxId: 'box-uuid' })
+      expect(proxyHandlerOf().upgrade).not.toHaveBeenCalled()
+    })
+
+    it('identifies a database failure during the live administrator check', async () => {
+      const h = buildAuthHarness()
+      seedCachedAdministrator(h.redis)
+      h.userService.findOne.mockRejectedValue(Object.assign(new Error('database unavailable'), { code: '57P01' }))
+      await expectUpgradeRefusal(h, 503, 'database_error', authRequest('cached-admin'))
+    })
+
+    it.each([
+      ['unrelated WS path', { url: '/ws/unknown' }, 404, 'not_found'],
+      ['malformed attach typo', { url: '/api/v1/boxes/box/executions/exec/attac' }, 400, 'invalid_argument'],
+      ['empty attach box segment', { url: '/api/v1/boxes//executions/exec/attach' }, 400, 'invalid_argument'],
+      ['extra attach segment', { url: '/api/v1/boxes/box/executions/exec/attach/extra' }, 400, 'invalid_argument'],
+      ['wrong method', { method: 'POST' }, 400, 'invalid_argument'],
+      ['wrong Upgrade header', { headers: { upgrade: 'h2c' } }, 400, 'invalid_argument'],
+    ] as const)('rejects %s before authentication', async (_reason, invalid, status, code) => {
+      const h = buildAuthHarness()
+      admitWriteKey(h)
+      await expectUpgradeRefusal(h, status, code, Object.assign(authRequest('valid'), invalid))
+      expect(h.apiKeyService.getApiKeyByValue).not.toHaveBeenCalled()
+    })
+
+    it.each([
+      [
+        'lock contention',
+        new ConflictException({ message: 'Box box-uuid state change is already in progress', code: 'invalid_state' }),
+        409,
+        'invalid_state',
+      ],
+      [
+        'lock dependency outage',
+        Object.assign(new Error('Redis retries exhausted'), { name: 'MaxRetriesPerRequestError' }),
+        503,
+        'upstream_unavailable',
+      ],
+      [
+        'actual state wait timeout',
+        new RequestTimeoutException({
+          message: 'Timed out waiting for box box-uuid to reach started',
+          code: 'timeout',
+        }),
+        504,
+        'timeout',
+      ],
+    ] as const)('maps auto-resume %s to %i %s', async (_kind, failure, status, code) => {
+      const h = buildAuthHarness()
+      admitWriteKey(h)
+      h.boxService.findOneByIdOrName.mockResolvedValue({ id: 'box-uuid', runnerId: 'runner-1', autoResume: true })
+      h.autoResume.ensureReady.mockRejectedValue(failure)
+      await expectUpgradeRefusal(h, status, code)
+      expect(proxyHandlerOf().upgrade).not.toHaveBeenCalled()
+    })
+
+    it('reports a JWT tenant rejected by the organization lookup as invalid input', async () => {
+      const h = buildAuthHarness()
+      h.jwtStrategy.verifyToken.mockResolvedValue({ sub: 'user-1' })
+      h.organizationService.findOne.mockRejectedValue(Object.assign(new Error('invalid UUID'), { code: '22P02' }))
+      await expectUpgradeRefusal(h, 400, 'invalid_argument', authRequest(jwt))
+      expect(h.organizationService.findOne).toHaveBeenCalledWith('org-1')
+    })
+
+    it('checks membership for a non-UUID JWT tenant', async () => {
+      const h = buildAuthHarness()
+      h.jwtStrategy.verifyToken.mockResolvedValue({ sub: 'user-1' })
+      h.organizationUserService.findOne.mockResolvedValue(null)
+      await expectUpgradeRefusal(h, 403, 'permission_denied', authRequest(jwt))
+      expect(h.organizationUserService.findOne).toHaveBeenCalledWith('org-1', 'user-1')
+    })
+
+    it.each([
+      ['verification outage', 503, 'upstream_unavailable'],
+      ['dangling organization', 500, 'internal'],
+    ] as const)('distinguishes %s from an invalid bearer', async (fault, status, code) => {
+      const h = buildAuthHarness()
+      admitWriteKey(h)
+      if (fault === 'verification outage')
+        h.userService.findOne.mockRejectedValue(
+          Object.assign(new Error('connection refused'), { code: 'ECONNREFUSED' }),
+        )
+      else h.organizationService.findOne.mockResolvedValue(null)
+      await expectUpgradeRefusal(h, status, code)
+      expect(h.boxService.findOneByIdOrName).not.toHaveBeenCalled()
+    })
+
+    it('reports a JWT verification timeout as a dependency outage', async () => {
+      const h = buildAuthHarness()
+      h.jwtStrategy.verifyToken.mockRejectedValue(
+        Object.assign(new Error('JWKS timed out'), { code: 'ERR_JWKS_TIMEOUT' }),
+      )
+      const req = authRequest(jwt, `/api/v1/${jwtTenant}/boxes/public-box/executions/exec-1/attach`)
+      await expectUpgradeRefusal(h, 503, 'upstream_unavailable', req)
+      expect(h.organizationService.findOne).not.toHaveBeenCalled()
+    })
+
+    it('names the database when a credential lookup cannot reach it', async () => {
+      const h = buildAuthHarness()
+      h.apiKeyService.getApiKeyByValue.mockRejectedValue(
+        Object.assign(new Error('too many connections'), { code: '53300' }),
+      )
+      await expectUpgradeRefusal(h, 503, 'database_error')
+      expect(h.organizationService.findOne).not.toHaveBeenCalled()
+    })
+
     /** The API's side of a real attach upgrade, routed as `main.ts` routes it. */
     async function openUpgrade(harness: ReturnType<typeof buildAuthHarness>) {
       const server = createServer()
       const upgrades: Promise<void>[] = []
       server.on('upgrade', (req: IncomingMessage, socket: Socket, head: Buffer) => {
-        upgrades.push((harness.service as unknown as BoxliteWsProxyService).upgrade(req, socket, head))
+        upgrades.push(harness.service.upgrade(req, socket, head))
       })
       server.listen(0, '127.0.0.1')
       await once(server, 'listening')
@@ -762,16 +851,12 @@ describe('BoxliteWsProxyService', () => {
         const socket = fakeSocket()
         const proxyHandler = proxyHandlerOf()
 
-        const pending = (harness.service as unknown as BoxliteWsProxyService).upgrade(
-          authRequest('blk_live_test'),
-          socket as never,
-          Buffer.alloc(0),
-        )
+        const pending = harness.service.upgrade(authRequest('blk_live_test'), socket as never, Buffer.alloc(0))
         await jest.advanceTimersByTimeAsync(119_999)
-        expect(socket.write).not.toHaveBeenCalled()
+        expect(socket.end).not.toHaveBeenCalled()
 
         await jest.advanceTimersByTimeAsync(1)
-        expect(socket.write).toHaveBeenCalledWith(expect.stringContaining('HTTP/1.1 504 Gateway Timeout'))
+        expectRefusal(socket, 504, 'timeout')
         expect(socket.destroy).toHaveBeenCalled()
         resume.resolve()
         await pending
@@ -784,10 +869,16 @@ describe('BoxliteWsProxyService', () => {
 
     describe('once the runner request is sent', () => {
       const fakeProxyReq = () => {
-        const proxyReq = new EventEmitter() as EventEmitter & { destroy: jest.Mock; setHeader: jest.Mock }
-        proxyReq.destroy = jest.fn()
-        proxyReq.setHeader = jest.fn()
-        return proxyReq
+        const proxyReq = Object.assign(new EventEmitter(), {
+          destroyed: false,
+          setHeader: jest.fn(),
+          removeHeader: jest.fn(),
+        })
+        return Object.assign(proxyReq, {
+          destroy: jest.fn<void, [error?: Error]>(() => {
+            proxyReq.destroyed = true
+          }),
+        })
       }
 
       /** What httpxy does once it installed its socket handler: emit `proxyReqWs`. */
@@ -797,8 +888,15 @@ describe('BoxliteWsProxyService', () => {
         const req = authRequest('blk_live_test')
         const proxyReqWs = jest.mocked(createProxyMiddleware).mock.calls[0][0].on?.proxyReqWs
         if (!proxyReqWs) throw new Error('the proxy has no proxyReqWs hook')
-        await (harness.service as unknown as BoxliteWsProxyService).upgrade(req, socket as never, Buffer.alloc(0))
+        await harness.service.upgrade(req, socket as never, Buffer.alloc(0))
         return { socket, req, proxyReqWs }
+      }
+
+      async function startHandshake() {
+        const { socket, req, proxyReqWs } = await handOff(buildAuthHarness())
+        const proxyReq = fakeProxyReq()
+        proxyReqWs(proxyReq as never, req, socket as never, {} as never, Buffer.alloc(0))
+        return { socket, proxyReq }
       }
 
       // Only the deadline is faked; Node's networking keeps its own scheduling.
@@ -829,12 +927,10 @@ describe('BoxliteWsProxyService', () => {
       it('answers 504 and destroys the runner request when the runner never answers', async () => {
         jest.useFakeTimers()
         try {
-          const { socket, req, proxyReqWs } = await handOff(buildAuthHarness())
-          const proxyReq = fakeProxyReq()
-          proxyReqWs(proxyReq as never, req, socket as never, {} as never, Buffer.alloc(0))
+          const { socket, proxyReq } = await startHandshake()
           await jest.advanceTimersByTimeAsync(120_000)
 
-          expect(socket.write).toHaveBeenCalledWith(expect.stringContaining('504 Gateway Timeout'))
+          expectRefusal(socket, 504, 'timeout')
           expect(socket.destroy).toHaveBeenCalled()
           expect(proxyReq.destroy).toHaveBeenCalledWith(expect.any(Error))
         } finally {
@@ -845,13 +941,11 @@ describe('BoxliteWsProxyService', () => {
       it('drops the deadline once the runner answers 101', async () => {
         jest.useFakeTimers()
         try {
-          const { socket, req, proxyReqWs } = await handOff(buildAuthHarness())
-          const proxyReq = fakeProxyReq()
-          proxyReqWs(proxyReq as never, req, socket as never, {} as never, Buffer.alloc(0))
+          const { socket, proxyReq } = await startHandshake()
           proxyReq.emit('upgrade', undefined, fakeSocket(), Buffer.alloc(0))
           await jest.advanceTimersByTimeAsync(120_000)
 
-          expect(socket.write).not.toHaveBeenCalled()
+          expect(socket.end).not.toHaveBeenCalled()
           expect(socket.destroy).not.toHaveBeenCalled()
           expect(proxyReq.destroy).not.toHaveBeenCalled()
         } finally {
@@ -859,35 +953,38 @@ describe('BoxliteWsProxyService', () => {
         }
       })
 
-      it('destroys a reused runner socket that has not upgraded after 10 seconds', async () => {
+      it('rejects a reused runner socket that has not upgraded after 10 seconds', async () => {
         jest.useFakeTimers()
         try {
-          const { socket, req, proxyReqWs } = await handOff(buildAuthHarness())
-          const proxyReq = fakeProxyReq()
-          proxyReqWs(proxyReq as never, req, socket as never, {} as never, Buffer.alloc(0))
+          const { socket, proxyReq } = await startHandshake()
           Object.assign(proxyReq, { reusedSocket: true })
           proxyReq.emit('socket', new EventEmitter())
           await jest.advanceTimersByTimeAsync(10_000)
 
           expect(proxyReq.destroy).toHaveBeenCalledTimes(1)
-          expect(proxyReq.destroy.mock.calls[0][0].message).toBe('runner websocket handshake timed out')
-          // The runner leg is cut; the client socket is left to AttachHandshake.
-          expect(socket.destroy).not.toHaveBeenCalled()
+          expect(proxyReq.destroy.mock.calls[0][0]?.message).toBe('runner websocket handshake timed out')
+          expectRefusal(socket, 504, 'timeout')
+          expect(socket.destroy).toHaveBeenCalled()
         } finally {
           jest.useRealTimers()
         }
       })
 
+      it('answers a Runner connection timeout before closing', async () => {
+        const { socket, proxyReq } = await startHandshake()
+        proxyReq.emit('error', Object.assign(new Error('connect ETIMEDOUT'), { code: 'ETIMEDOUT' }))
+        expectRefusal(socket, 504, 'timeout')
+      })
+
       it('leaves a fresh runner socket to the client-facing handshake deadline', async () => {
         jest.useFakeTimers()
         try {
-          const { socket, req, proxyReqWs } = await handOff(buildAuthHarness())
-          const proxyReq = fakeProxyReq()
-          proxyReqWs(proxyReq as never, req, socket as never, {} as never, Buffer.alloc(0))
+          const { socket, proxyReq } = await startHandshake()
           Object.assign(proxyReq, { reusedSocket: false })
           proxyReq.emit('socket', new EventEmitter())
           await jest.advanceTimersByTimeAsync(10_000)
 
+          expect(socket.end).not.toHaveBeenCalled()
           expect(proxyReq.destroy).not.toHaveBeenCalled()
           proxyReq.emit('upgrade', undefined, fakeSocket(), Buffer.alloc(0))
           await jest.advanceTimersByTimeAsync(120_000)
@@ -912,7 +1009,7 @@ describe('BoxliteWsProxyService', () => {
           await jest.advanceTimersByTimeAsync(120_000)
           await runnerClosed
 
-          expect(socket.write).toHaveBeenCalledWith(expect.stringContaining('504 Gateway Timeout'))
+          expectRefusal(socket, 504, 'timeout')
           expect(errors.map((error) => error.message)).toEqual(['attach handshake timed out'])
           expect(harness.audit.updateLog).toHaveBeenCalledWith('audit-1', { statusCode: 0 }, 5000)
         } finally {
@@ -938,7 +1035,7 @@ describe('BoxliteWsProxyService', () => {
 
           await jest.advanceTimersByTimeAsync(120_000)
 
-          expect(socket.write).not.toHaveBeenCalled()
+          expect(socket.end).not.toHaveBeenCalled()
           expect(connection.destroyed).toBe(false)
         } finally {
           sockets.forEach((socket) => socket.destroy())
@@ -955,8 +1052,8 @@ describe('BoxliteWsProxyService', () => {
 
     async function upgradeWithTicket(harness: ReturnType<typeof buildAuthHarness>, url: string) {
       const socket = fakeSocket()
-      const req = { url, headers: {} } as IncomingMessage
-      await (harness.service as unknown as BoxliteWsProxyService).upgrade(req, socket as never, Buffer.alloc(0))
+      const req = { url, method: 'GET', headers: { upgrade: 'websocket', connection: 'Upgrade' } } as IncomingMessage
+      await harness.service.upgrade(req, socket as never, Buffer.alloc(0))
       return { req, socket }
     }
 
@@ -985,7 +1082,7 @@ describe('BoxliteWsProxyService', () => {
 
         const other = await harness.attachTickets.issue({ ...grant, boxId: 'another-box' })
         const wrongBox = await upgradeWithTicket(harness, attachUrl(other))
-        expect(wrongBox.socket.write).toHaveBeenCalledWith(expect.stringContaining('401 Unauthorized'))
+        expectRefusal(wrongBox.socket, 404, 'not_found')
       } finally {
         billingAdmission.replace([])
       }
@@ -998,10 +1095,23 @@ describe('BoxliteWsProxyService', () => {
 
       const { req, socket } = await upgradeWithTicket(harness, attachUrl(ticket))
 
-      expect(socket.write).not.toHaveBeenCalled()
+      expect(socket.end).not.toHaveBeenCalled()
       expect(proxyHandler.upgrade).toHaveBeenCalledTimes(1)
       expect(req.url).toBe('/api/v1/org-1/boxes/public-box/executions/exec-1/attach?stdin=1')
       expect(harness.organizationUserService.findOne).toHaveBeenCalledWith('org-1', 'user-1')
+    })
+
+    it('treats an unknown ticket as invalid credentials', async () => {
+      const { socket } = await upgradeWithTicket(ticketHarness(), attachUrl('malformed'))
+      expectRefusal(socket, 401, 'unauthenticated')
+    })
+
+    it('uses the first ticket and strips all tickets before forwarding', async () => {
+      const harness = ticketHarness()
+      const ticket = await harness.attachTickets.issue(grant)
+      const { req, socket } = await upgradeWithTicket(harness, attachUrl(ticket) + '&ticket=other')
+      expect(socket.end).not.toHaveBeenCalled()
+      expect(req.url).toBe('/api/v1/org-1/boxes/public-box/executions/exec-1/attach?stdin=1')
     })
 
     it('refuses a ticket the second time', async () => {
@@ -1013,7 +1123,7 @@ describe('BoxliteWsProxyService', () => {
       const { socket } = await upgradeWithTicket(harness, attachUrl(ticket))
 
       expect(proxyHandler.upgrade).toHaveBeenCalledTimes(1)
-      expect(socket.write).toHaveBeenCalledWith(expect.stringContaining('401'))
+      expectRefusal(socket, 401, 'unauthenticated')
     })
 
     it.each([
@@ -1028,7 +1138,7 @@ describe('BoxliteWsProxyService', () => {
       const { socket } = await upgradeWithTicket(harness, attachUrl(ticket))
 
       expect(proxyHandler.upgrade).not.toHaveBeenCalled()
-      expect(socket.write).toHaveBeenCalledWith(expect.stringContaining('401'))
+      expectRefusal(socket, 404, 'not_found')
     })
 
     it('refuses a ticket whose user no longer has write:boxes', async () => {
@@ -1045,7 +1155,7 @@ describe('BoxliteWsProxyService', () => {
       const { socket } = await upgradeWithTicket(harness, attachUrl(ticket))
 
       expect(proxyHandler.upgrade).not.toHaveBeenCalled()
-      expect(socket.write).toHaveBeenCalledWith(expect.stringContaining('401'))
+      expectRefusal(socket, 403, 'permission_denied')
     })
 
     // The issue route resolves a prefix-less or `default` URL to the caller's
@@ -1060,7 +1170,7 @@ describe('BoxliteWsProxyService', () => {
 
       const { socket } = await upgradeWithTicket(harness, `${path}?ticket=${ticket}`)
 
-      expect(socket.write).not.toHaveBeenCalled()
+      expect(socket.end).not.toHaveBeenCalled()
       expect(proxyHandler.upgrade).toHaveBeenCalledTimes(1)
       expect(harness.boxService.findOneByIdOrName).toHaveBeenCalledWith('public-box', 'org-1')
     })
@@ -1074,9 +1184,28 @@ describe('BoxliteWsProxyService', () => {
 
       const { socket } = await upgradeWithTicket(harness, attachUrl(ticket))
 
-      expect(socket.write).toHaveBeenCalledWith(expect.stringContaining('404'))
+      expectRefusal(socket, 500, 'internal')
       expect(warn).toHaveBeenCalled()
       expect(warn.mock.calls.flat().join(' ')).not.toContain(ticket)
+    })
+
+    it('keeps the ticket out of the log when consuming the ticket fails', async () => {
+      const harness = ticketHarness()
+      jest
+        .spyOn(harness.attachTickets, 'consume')
+        .mockRejectedValue(Object.assign(new Error('redis unreachable'), { code: 'ECONNREFUSED' }))
+      const service = harness.service as unknown as BoxliteWsProxyService
+      const warn = jest.spyOn((service as unknown as { logger: { warn: (m: string) => void } }).logger, 'warn')
+      const ticket = await harness.attachTickets.issue(grant)
+
+      const { socket } = await upgradeWithTicket(harness, attachUrl(ticket))
+
+      expectRefusal(socket, 503, 'upstream_unavailable')
+      expect(warn).toHaveBeenCalled()
+      const logged = warn.mock.calls.flat().join(' ')
+      expect(logged).toContain('/api/v1/org-1/boxes/public-box/executions/exec-1/attach')
+      expect(logged).not.toContain(ticket)
+      expect(logged).not.toContain('ticket=')
     })
 
     // A ticket bought with an API key carries that key's authority, not the
@@ -1105,7 +1234,7 @@ describe('BoxliteWsProxyService', () => {
 
         const { socket } = await upgradeWithTicket(harness, attachUrl(ticket))
 
-        expect(socket.write).not.toHaveBeenCalled()
+        expect(socket.end).not.toHaveBeenCalled()
         expect(proxyHandler.upgrade).toHaveBeenCalledTimes(1)
         expect(harness.apiKeyService.getApiKeyByHash).not.toHaveBeenCalled()
       })
@@ -1124,13 +1253,13 @@ describe('BoxliteWsProxyService', () => {
 
         const { socket } = await upgradeWithTicket(harness, attachUrl(ticket))
 
-        expect(socket.write).not.toHaveBeenCalled()
+        expect(socket.end).not.toHaveBeenCalled()
         expect(proxyHandler.upgrade).toHaveBeenCalledTimes(1)
         expect(harness.apiKeyService.getApiKeyByHash).toHaveBeenCalledWith('key-hash-1')
       })
 
       it.each([
-        ['has been revoked', () => Promise.reject(new Error('api key not found'))],
+        ['has been revoked', () => Promise.reject(new NotFoundException('api key not found'))],
         ['has expired', () => Promise.resolve(apiKey({ expiresAt: new Date(Date.now() - 1000) }))],
         ['lacks write:boxes', () => Promise.resolve(apiKey({ permissions: [] }))],
         ['belongs to another user', () => Promise.resolve(apiKey({ userId: 'user-2' }))],
@@ -1144,7 +1273,8 @@ describe('BoxliteWsProxyService', () => {
         const { socket } = await upgradeWithTicket(harness, attachUrl(ticket))
 
         expect(proxyHandler.upgrade).not.toHaveBeenCalled()
-        expect(socket.write).toHaveBeenCalledWith(expect.stringContaining('401'))
+        if (_case === 'lacks write:boxes') expectRefusal(socket, 403, 'permission_denied')
+        else expectRefusal(socket, 401, 'unauthenticated')
       })
     })
 
@@ -1157,7 +1287,7 @@ describe('BoxliteWsProxyService', () => {
       const { socket } = await upgradeWithTicket(harness, attachUrl(ticket))
 
       expect(proxyHandler.upgrade).not.toHaveBeenCalled()
-      expect(socket.write).toHaveBeenCalledWith(expect.stringContaining('401'))
+      expectRefusal(socket, 403, 'permission_denied')
     })
   })
 })

@@ -294,7 +294,7 @@ async function bootstrap() {
         // Handled by NotificationGateway's socket.io upgrade listener.
         return
       }
-      socket.destroy()
+      void wsProxy.upgrade(req, socket, head)
     })
     await app.get(CiListenerService).start()
   } else {

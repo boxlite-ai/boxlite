@@ -17,22 +17,32 @@ import (
 )
 
 // A stopped box's first request should succeed when the box and its service
-// come up within guestWakeBudget. Past that, the client gets 503 + Retry-After
-// while the start continues in the background. It matches the API's
-// AUTO_RESUME_TIMEOUT_SECONDS, the time the API waits for a box to start.
+// come up within guestWakeBudget. The readiness call and port polling share it.
 var guestWakeBudget = 30 * time.Second
 
 const (
 	guestDialRetryInterval = 500 * time.Millisecond
 	boxStartingRetryAfter  = "3"
 	runnerBoxNotRunning    = "box_not_running"
+	// ensureReadyMaxGrace gives the API's readiness call headroom beyond
+	// guestWakeBudget so its 408 timeout (with boxId/progress) arrives instead
+	// of being cut off by a proxy-side deadline race.
+	ensureReadyMaxGrace = 5 * time.Second
 )
 
 var (
-	errBoxStarting    = common_errors.NewCustomError(http.StatusServiceUnavailable, "box is starting; retry shortly", "BOX_STARTING")
-	errBoxStopped     = common_errors.NewCustomError(http.StatusServiceUnavailable, "box is stopped and auto-resume is disabled", "BOX_STOPPED")
-	errBoxUnavailable = common_errors.NewCustomError(http.StatusConflict, "box cannot be started", "BOX_UNAVAILABLE")
+	errBoxStarting = common_errors.NewCustomError(http.StatusServiceUnavailable, "box is starting; retry shortly", "box_starting")
+	// A readiness call that failed leaves the start possibly under way.
+	errWakeDependency = proxyFailure(http.StatusServiceUnavailable, "box readiness unavailable")
+	errWakeTimeout    = proxyFailure(http.StatusGatewayTimeout, "box readiness unavailable")
 )
+
+// wakeMayStillStart reports whether a failed readiness call can still end with
+// the Box running. Such a failure is answered only after the port never opens;
+// any other stops the wake at once.
+func wakeMayStillStart(err error) bool {
+	return errors.Is(err, errWakeDependency) || errors.Is(err, errWakeTimeout)
+}
 
 // runnerTunnelError is a non-200 answer to the runner CONNECT.
 type runnerTunnelError struct {
@@ -59,6 +69,7 @@ func (p *Proxy) dialGuestPortWithWake(ctx context.Context, boxID string, port ui
 		return conn, nil
 	}
 	var deadline time.Time
+	var wakeErr error
 	switch {
 	case isBoxNotRunning(err):
 		// The wake outlives this request: the shared poll clears the entry
@@ -66,17 +77,21 @@ func (p *Proxy) dialGuestPortWithWake(ctx context.Context, boxID string, port ui
 		// leaves the wake joinable for the ones still to come. Requests that
 		// start it together share its deadline, so that clearing ends it.
 		deadline = p.startWake(boxID)
-		if err := p.wakeBox(ctx, boxID, deadline); err != nil {
+		wakeErr = p.wakeBox(ctx, boxID, deadline)
+		if wakeErr != nil && !wakeMayStillStart(wakeErr) {
 			if ctx.Err() == nil {
 				p.wakeDeadlines.CompareAndDelete(boxID, deadline) // the box will not start
 			}
-			return nil, err
+			return nil, wakeErr
 		}
 	case p.waking(boxID, &deadline):
 	default:
 		return nil, err
 	}
 	if err := p.waitForGuestPort(ctx, runnerInfo, boxID, port, deadline); err != nil {
+		if errors.Is(err, errBoxStarting) && wakeErr != nil {
+			return nil, wakeErr
+		}
 		return nil, err
 	}
 	return dialRunnerTunnel(ctx, runnerInfo, boxID, port)
@@ -167,51 +182,47 @@ func pollGuestPort(ctx context.Context, runnerInfo *RunnerInfo, boxID string, po
 	}
 }
 
-// wakeBox asks the API to start the box. Concurrent requests for one box share
-// a call; the API's state-change lock dedupes across proxy replicas. Only an
-// answer that retrying cannot change is returned; anything else is logged and
-// the caller keeps polling the dial.
+// wakeBox shares one API call per Box. The API's state-change lock dedupes
+// across proxy replicas.
 func (p *Proxy) wakeBox(ctx context.Context, boxID string, deadline time.Time) error {
 	key := boxID
 	if replacement, _ := ctx.Value(activeReplacementKey{}).(bool); replacement {
 		key += ":replacement"
 	}
 	result := p.wakeGroup.DoChan(key, func() (any, error) {
-		// Detached so one client hanging up does not fail the others.
-		wakeCtx, cancel := context.WithDeadline(context.WithoutCancel(ctx), deadline)
+		// Detached so one client hanging up does not fail the others. Allow a
+		// short grace past deadline so the API's own readiness timeout (408)
+		// can arrive before the proxy cancels the HTTP call.
+		grace := min(ensureReadyMaxGrace, guestWakeBudget/2)
+		wakeCtx, cancel := context.WithDeadline(context.WithoutCancel(ctx), deadline.Add(grace))
 		defer cancel()
 		return nil, p.requestEnsureReady(wakeCtx, boxID)
 	})
-	var err error
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
 	case r := <-result:
-		err = r.Err
+		return r.Err
 	}
-	var notFound *common_errors.NotFoundError
-	switch {
-	case err == nil:
-		return nil
-	case errors.Is(err, errInsufficientBalance), errors.Is(err, errBoxStopped), errors.Is(err, errBoxUnavailable), errors.As(err, &notFound):
-		return err
-	case errors.Is(err, context.DeadlineExceeded):
-		slog.WarnContext(ctx, "box did not start within the wake budget", "box", boxID)
-	default:
-		slog.ErrorContext(ctx, "failed to wake box", "box", boxID, "error", err)
-	}
-	return nil
 }
 
+// requestEnsureReady asks the API to start the Box. It returns nil once the API
+// accepted, the refusal itself when nothing a retry can change is left (the
+// Box's recorded failure, a policy that forbids the start, or the proxy's own
+// credential refused), or a failure wrapping errWakeDependency or errWakeTimeout
+// when the start may already be under way: the caller keeps polling and reports
+// that failure only if the port never opens.
 func (p *Proxy) requestEnsureReady(ctx context.Context, boxID string) error {
 	configuration := p.apiclient.GetConfig()
 	endpoint, err := url.JoinPath(configuration.Servers[0].URL, "preview", boxID, "ensure-ready")
 	if err != nil {
-		return fmt.Errorf("build ensure-ready endpoint: %w", err)
+		slog.ErrorContext(ctx, "invalid ensure-ready endpoint", "box", boxID)
+		return errWakeDependency
 	}
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, nil)
 	if err != nil {
-		return fmt.Errorf("build ensure-ready request: %w", err)
+		slog.ErrorContext(ctx, "invalid ensure-ready request", "box", boxID)
+		return errWakeDependency
 	}
 	if replacement, _ := ctx.Value(activeReplacementKey{}).(bool); replacement {
 		request.Header.Set(activeReplacementHeader, "1")
@@ -223,26 +234,46 @@ func (p *Proxy) requestEnsureReady(ctx context.Context, boxID string) error {
 	}
 	response, err := client.Do(request)
 	if err != nil {
-		return fmt.Errorf("ensure-ready for box %s: %w", boxID, err)
+		timeout := timedOut(err)
+		slog.WarnContext(ctx, "ensure-ready request failed", "box", boxID, "timeout", timeout)
+		if timeout {
+			return errWakeTimeout
+		}
+		return errWakeDependency
 	}
 	defer response.Body.Close()
 	switch response.StatusCode {
-	case http.StatusNoContent, http.StatusOK:
+	case http.StatusNoContent, http.StatusOK, http.StatusAccepted:
 		return nil
-	case http.StatusConflict:
-		return errBoxStopped
-	case http.StatusForbidden:
-		if billingRefusal(response) {
-			return errInsufficientBalance
-		}
-		fallthrough
-	case http.StatusBadRequest:
-		return errBoxUnavailable
-	case http.StatusNotFound:
-		return common_errors.NewNotFoundError(fmt.Errorf("box %s not found", boxID))
-	default:
-		return fmt.Errorf("ensure-ready for box %s: API returned %d", boxID, response.StatusCode)
 	}
+	body := readAPIError(response)
+	if response.StatusCode == http.StatusForbidden && body.Code == errInsufficientBalance.Code {
+		return errInsufficientBalance
+	}
+	if proxyCredentialRejected(response.StatusCode, body) {
+		return proxyFailure(http.StatusServiceUnavailable, "box readiness unavailable")
+	}
+	failure := classifyPreviewAPIError(response.StatusCode, body, response.Header.Get("Retry-After"))
+	switch response.StatusCode {
+	case http.StatusBadRequest, http.StatusForbidden, http.StatusNotFound, http.StatusRequestTimeout,
+		http.StatusConflict, http.StatusUnprocessableEntity, http.StatusTooManyRequests:
+		if failure == nil {
+			return proxyFailure(response.StatusCode, http.StatusText(response.StatusCode))
+		}
+		return failure
+	}
+	// A typed server failure or any failure attributed to a Box (boxId or
+	// recoverable present) is a deterministic refusal, not an ambiguous start.
+	if failure != nil && (failure.StatusCode == http.StatusInternalServerError || failure.BoxID != "" || failure.Recoverable != nil) {
+		return failure
+	}
+	// An ambiguous dependency failure can follow a successful start. Keep
+	// polling and report the API failure only if the guest port never opens.
+	if failure != nil {
+		return errors.Join(failure, errWakeDependency)
+	}
+	slog.WarnContext(ctx, "unexpected ensure-ready response", "box", boxID, "status", response.StatusCode)
+	return errWakeDependency
 }
 
 // guestDialFailure turns a dial error into the response the client gets, and
@@ -250,14 +281,14 @@ func (p *Proxy) requestEnsureReady(ctx context.Context, boxID string) error {
 func guestDialFailure(header http.Header, err error) *common_errors.CustomError {
 	var custom *common_errors.CustomError
 	if errors.As(err, &custom) {
-		if errors.Is(err, errBoxStarting) {
+		if header != nil && (custom == errBoxStarting || wakeMayStillStart(custom)) {
 			header.Set("Retry-After", boxStartingRetryAfter)
 		}
 		return custom
 	}
 	var notFound *common_errors.NotFoundError
 	if errors.As(err, &notFound) {
-		return &common_errors.CustomError{StatusCode: http.StatusNotFound, Message: notFound.Error(), Code: "NOT_FOUND"}
+		return proxyFailure(http.StatusNotFound, notFound.Error())
 	}
-	return &common_errors.CustomError{StatusCode: http.StatusBadGateway, Message: "box unreachable", Code: "BAD_GATEWAY"}
+	return dependencyFailure(err, http.StatusBadGateway, "box unreachable")
 }

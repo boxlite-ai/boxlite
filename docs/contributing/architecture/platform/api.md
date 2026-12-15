@@ -145,6 +145,18 @@ under `apps/infra/mdeploy/`) forward the host to the process unchanged, so a
 stage they serve is called at `https://api.<domain>/api`. Local stacks have no
 load balancer either: see [Local development stack](#local-development-stack).
 
+Three timeouts belong to the gateway, not the API: a request that outlives the
+Cloud Run limit (3600 s), a CloudFront origin that sends nothing for 60 s between
+packets, and an idle ALB target. The gateway answers each with `504` without the
+request passing through the API, so that answer carries no `code`; an upgraded
+WebSocket that reaches its limit is closed instead.
+
+The hosted Box API uses the recorded failure code to classify an errored Box.
+For example, a failed platform job can produce `503 engine_unavailable`.
+When the code is absent, an explained image pull failure gives `422 image_pull_failed`,
+a recoverable failure gives `429 resource_exhausted`, and other failures give `500 internal`.
+The codes are listed in [Error codes and handling](../../../reference/errors.md).
+
 ## Admin organization metadata
 
 These read-only views require system administrator authorization. Registration filters,
@@ -744,7 +756,7 @@ as audience. `SECRET_SERVER_DEV_TOKEN` selects a static bearer for local/dev onl
 A six-second deadline covers identity acquisition, POST, and response parsing.
 There are no automatic transfer retries or redirects. Transfer, authentication,
 timeout, and invalid-response failures return HTTP 503 with
-`code: secret_store_unavailable` before any box insertion; plaintext fallback is
+`code: upstream_unavailable` before any box insertion; plaintext fallback is
 never attempted. Logs contain box ID, count, result, and latency, without bodies
 or upstream errors.
 
@@ -1004,7 +1016,7 @@ and are excluded from the delegated business request.
 | Original success recorded | Replays original status, bytes, Content-Type and Location, including empty 204 responses |
 | Original execution active | `409 idempotency_in_progress`; no second dispatch |
 | Business input changed | `409 idempotency_request_mismatch` |
-| Outcome cannot be confirmed | `422 idempotency_outcome_unknown`; never automatically bypass with a new key |
+| Outcome cannot be confirmed | `503 idempotency_outcome_unknown` when a platform failure caused it, `422 idempotency_outcome_unknown` otherwise; never automatically bypass with a new key |
 | Proven rejection before effects | Allows another attempt with the same key and input |
 
 Every attempt checks current authentication and permissions. Keys are scoped to

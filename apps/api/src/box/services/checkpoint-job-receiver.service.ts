@@ -26,6 +26,7 @@ import { BoxLookupCacheInvalidationService } from './box-lookup-cache-invalidati
 import { runnerJobQueueKey } from '../constants/runner-job-queue'
 import { recordBoxJobOutcome } from '../utils/box-business-event.util'
 import { BOX_MONOTONIC_UPDATED_AT_SQL, EXEC_SNAPSHOT_PROJECTION } from '../utils/box-monotonic-updated-at'
+import { failureCodeOf, sanitizeBoxError } from '../utils/sanitize-error.util'
 
 export function isCheckpointJobType(type: JobType): boolean {
   return type === JobType.EXPORT_CHECKPOINT || type === JobType.UPLOAD_CHECKPOINT || type === JobType.IMPORT_CHECKPOINT
@@ -259,6 +260,7 @@ export class CheckpointJobReceiver {
           state: BoxState.STOPPED,
           pending: false,
           errorReason: null,
+          failureCode: null,
           recoverable: false,
         })
         box.assertValid()
@@ -279,6 +281,8 @@ export class CheckpointJobReceiver {
         operation.errorReason = 'Checkpoint import failed; delete the Box and create another from the checkpoint'
         box.state = BoxState.ERROR
         box.errorReason = operation.errorReason
+        box.failureCode =
+          job.status === JobStatus.FAILED ? (failureCodeOf(sanitizeBoxError(job.errorMessage)) ?? null) : null
         box.recoverable = false
         setValues = {}
       }
@@ -290,6 +294,7 @@ export class CheckpointJobReceiver {
         state: box.state,
         pending: box.pending,
         errorReason: box.errorReason,
+        failureCode: box.failureCode,
         recoverable: box.recoverable,
       }
       for (const key of Object.keys(setValues)) {

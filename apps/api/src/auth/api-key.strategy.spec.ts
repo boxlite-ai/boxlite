@@ -14,6 +14,7 @@ jest.mock('../common/utils/cache-metrics.util', () => ({
   recordApiModuleCacheAccess: jest.fn(),
 }))
 
+import { NotFoundException } from '@nestjs/common'
 import { ApiKeyStrategy } from './api-key.strategy'
 import { CombinedAuthGuard } from './combined-auth.guard'
 import { recordApiModuleCacheAccess } from '../common/utils/cache-metrics.util'
@@ -32,7 +33,7 @@ function createStrategy() {
     eval: jest.fn().mockResolvedValue(1),
   }
   const apiKeyService = {
-    getApiKeyByValue: jest.fn().mockRejectedValue(new Error('not found')),
+    getApiKeyByValue: jest.fn().mockRejectedValue(new NotFoundException('API key not found')),
     updateLastUsedAt: jest.fn(),
   }
   const userService = {
@@ -199,6 +200,14 @@ describe('ApiKeyStrategy', () => {
     expect(mocks.regionService.findOneByProxyApiKey).toHaveBeenCalledTimes(1)
   })
 
+  it('does not fall through to other credentials on a failed key lookup', async () => {
+    const { strategy, mocks } = createStrategy()
+    const failure = new Error('database unavailable')
+    mocks.apiKeyService.getApiKeyByValue.mockRejectedValue(failure)
+    await expect(strategy.validate('valid-key')).rejects.toBe(failure)
+    expect(mocks.runnerService.findByApiKey).not.toHaveBeenCalled()
+  })
+
   it('rejects a cached key that expired since it was cached', async () => {
     const { strategy, mocks } = createStrategy()
     const key = `api-key:validation:v2:${generateApiKeyHash('stale-key')}`
@@ -308,11 +317,11 @@ describe('ApiKeyStrategy', () => {
     ])
   })
 
-  it('reports no runner identity when the runner lookup fails', async () => {
+  it('propagates a failed runner credential lookup', async () => {
     const { strategy, mocks } = createStrategy()
     mocks.runnerService.findByApiKey.mockRejectedValue(new Error('runner store down'))
 
-    await expect(strategy.validateRunner('runner-token')).resolves.toBeNull()
+    await expect(strategy.validateRunner('runner-token')).rejects.toThrow('runner store down')
 
     expect(jest.mocked(recordApiModuleCacheAccess).mock.calls).toEqual([['runner_auth', 'miss']])
   })

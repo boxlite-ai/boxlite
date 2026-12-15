@@ -343,7 +343,7 @@ func TestReattachResetsEscalationFlags(t *testing.T) {
 	}
 	exec.attachMu.Unlock()
 
-	if !exec.MarkConnected() {
+	if connected, _ := exec.MarkConnected(); !connected {
 		t.Fatalf("MarkConnected: expected to claim attach slot, got false")
 	}
 

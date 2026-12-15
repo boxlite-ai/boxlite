@@ -362,6 +362,13 @@ describe('BoxRepository.requestDestroy', () => {
     })
   }
 
+  it('refuses deletion during a known lifecycle transition', async () => {
+    const { repo } = makeRepository()
+    const box = Object.assign(destroyableBox(), { state: BoxState.STARTING })
+
+    await expect(repo.requestDestroy(box)).rejects.toMatchObject({ status: 409, response: { code: 'invalid_state' } })
+  })
+
   it('marks the Box and deletes its credentials in one statement', async () => {
     const { repo, query } = makeRepository(jest.fn())
     const box = destroyableBox()
@@ -383,6 +390,33 @@ describe('BoxRepository.requestDestroy', () => {
       desiredState: BoxDesiredState.DESTROYED,
       pending: true,
       updatedAt: dbUpdatedAt,
+    })
+  })
+
+  it('keeps the cause of an earlier failure on the Box it asks to destroy', async () => {
+    // A Box that failed to start keeps that cause while its deletion runs: the
+    // service tells a deletion still in progress from a failed one by the
+    // deletion job alone, never by the reason the row still carries.
+    const { repo, query } = makeRepository(jest.fn())
+    const box = Object.assign(destroyableBox(), {
+      state: BoxState.ERROR,
+      failureCode: 'engine_unavailable',
+      errorReason: 'Runner never answered the start',
+      recoverable: false,
+    })
+    query.mockResolvedValue([{ id: box.id, updatedAt: new Date('2026-12-09T00:00:00Z') }])
+    jest.spyOn(repo as any, 'afterBoxWrite').mockResolvedValue(undefined)
+
+    const updated = await repo.requestDestroy(box)
+
+    const [sql, parameters] = query.mock.calls[0]
+    expect(sql).not.toMatch(/errorReason|failureCode|recoverable/)
+    expect(parameters).toEqual([box.id, updated.name, BoxDesiredState.DESTROYED, BoxState.ERROR, false, true])
+    expect(updated).toMatchObject({
+      state: BoxState.ERROR,
+      desiredState: BoxDesiredState.DESTROYED,
+      failureCode: 'engine_unavailable',
+      errorReason: 'Runner never answered the start',
     })
   })
 

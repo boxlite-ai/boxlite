@@ -18,6 +18,7 @@ import {
 } from '@nestjs/common'
 import { Reflector } from '@nestjs/core'
 import { Request, Response } from 'express'
+import { STATUS_CODES } from 'node:http'
 import { Observable, Subscriber, firstValueFrom } from 'rxjs'
 import {
   AUDIT_CONTEXT_KEY,
@@ -32,6 +33,7 @@ import { AuthContextType, isAuthContext } from '../../common/interfaces/auth-con
 import { CustomHeaders } from '../../common/constants/header.constants'
 import { AUDIT_WRITE_TIMEOUT_MS, remainingAuditTime } from '../audit-write-deadline'
 import { startTimedOperation } from '../../common/decorators/otel.decorator'
+import { DEPENDENCY_OUTAGE_RETRY_AFTER_SECONDS, isPostgresOutage } from '../../exceptions/dependency-outage.exception'
 
 type RequestWithUser = Request & {
   user?: AuthContextType
@@ -125,7 +127,7 @@ export class AuditInterceptor implements NestInterceptor {
       }
       try {
         // A client can disconnect while the initial audit insert is pending.
-        if (completeResponse && response.destroyed) {
+        if (completeResponse && (response.destroyed || response.writableEnded)) {
           completeResponse(0, 'Response closed before completion.')
           observer.next(undefined)
           observer.complete()
@@ -179,9 +181,13 @@ export class AuditInterceptor implements NestInterceptor {
     } catch (createLogError) {
       preparation?.finish('error', createLogError)
       this.logger.error('Failed to create audit log:', createLogError)
-      observer.error(
-        createLogError instanceof ServiceUnavailableException ? createLogError : new InternalServerErrorException(),
-      )
+      if (createLogError instanceof ServiceUnavailableException || isPostgresOutage(createLogError)) {
+        const message =
+          createLogError instanceof ServiceUnavailableException ? createLogError.message : 'Audit database unavailable'
+        observer.error(new ServiceUnavailableException({ message, code: 'database_error' }))
+      } else {
+        observer.error(new InternalServerErrorException({ message: 'Internal Server Error', code: 'internal' }))
+      }
     }
   }
 
@@ -202,8 +208,19 @@ export class AuditInterceptor implements NestInterceptor {
       )
     const error = () => complete(0, 'Response failed before completion.')
     const abort = () => {
-      complete(0, 'Response audit lease lost.')
-      if (destroyOnLeaseLoss) response.destroy()
+      if (!destroyOnLeaseLoss || response.headersSent || response.destroyed) {
+        complete(0, 'Response audit lease lost.')
+        if (destroyOnLeaseLoss) response.destroy()
+        return
+      }
+      complete(HttpStatus.SERVICE_UNAVAILABLE, 'Response audit lease lost.')
+      response.setHeader('Retry-After', DEPENDENCY_OUTAGE_RETRY_AFTER_SECONDS.toString())
+      response.status(HttpStatus.SERVICE_UNAVAILABLE).json({
+        statusCode: HttpStatus.SERVICE_UNAVAILABLE,
+        error: STATUS_CODES[HttpStatus.SERVICE_UNAVAILABLE],
+        message: 'Response audit lease lost.',
+        code: 'database_error',
+      })
     }
     const complete = (statusCode: number, errorMessage?: string) => {
       if (completed) return

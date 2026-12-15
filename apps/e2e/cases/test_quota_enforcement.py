@@ -1,110 +1,42 @@
-"""Per-box quota enforcement at the API boundary.
-
-The admin org's per-box quotas are set by `fixture_setup.py::patch_admin_quota`:
-
-  max_cpu_per_box    = 4
-  max_memory_per_box = 8 (GiB)
-  max_disk_per_box   = 20 (GiB)
-
-Quota violations must surface as 429 ResourceExhausted (or 400 if the API
-treats it as a validation error). 500 means the runner accepted a doomed
-job and crashed it later; that's the bug class this case covers.
-"""
-
-from __future__ import annotations
+"""Reject invalid Box sizes before allocating a Box."""
 
 import json
-from typing import Any
 
 import pytest
-
 from conftest import DEFAULT_IMAGE, with_bounded_lifetime
-from e2e_auth import auth_context, request_json
+from preview import api
 
 
-def _post_box(spec: dict) -> tuple[int, dict[str, Any] | None]:
-    # Bounded even though every spec here is meant to be rejected: a 4xx is not
-    # proof that no box was created — test_invalid_argument_negative_memory_returns_400
-    # documents a rejection path that creates one anyway.
-    return request_json("POST", auth_context().v1("boxes"), with_bounded_lifetime(spec))
-
-
-def _delete_box(box_id: str) -> None:
-    try:
-        request_json("DELETE", auth_context().v1(f"boxes/{box_id}"))
-    except Exception:
-        pass
+async def _post_box(ctx, size):
+    spec = {
+        "image": DEFAULT_IMAGE,
+        "cpus": 1,
+        "memory_mib": 256,
+        "disk_size_gb": 4,
+        **size,
+    }
+    return await api(ctx, "POST", "boxes", with_bounded_lifetime(spec))
 
 
 @pytest.mark.asyncio
-async def test_cpus_above_per_box_limit_returns_4xx():
-    """cpus far above max_cpu_per_box (4) → 429 or 400, not 5xx."""
-    status, body = _post_box(
-        {"image": DEFAULT_IMAGE, "cpus": 999, "memory_mib": 256, "disk_size_gb": 4}
-    )
-    body_str = json.dumps(body) if body else ""
-    assert 400 <= status < 500, f"cpus=999 leaked HTTP {status}: {body_str}"
-
-
-@pytest.mark.asyncio
-async def test_memory_above_per_box_limit_returns_4xx():
-    """memory far above max_memory_per_box (8 GiB) → 4xx, not 5xx."""
-    status, body = _post_box(
-        {
-            "image": DEFAULT_IMAGE,
-            "cpus": 1,
-            "memory_mib": 8_192_000_000,
-            "disk_size_gb": 4,
-        }
-    )
-    body_str = json.dumps(body) if body else ""
-    assert 400 <= status < 500, f"memory=99999 leaked HTTP {status}: {body_str}"
-
-
-@pytest.mark.asyncio
-async def test_disk_above_per_box_limit_returns_4xx():
-    """disk far above max_disk_per_box (20 GiB) → 4xx, not 5xx."""
-    status, body = _post_box(
-        {
-            "image": DEFAULT_IMAGE,
-            "cpus": 1,
-            "memory_mib": 256,
-            "disk_size_gb": 99_999_999,
-        }
-    )
-    body_str = json.dumps(body) if body else ""
-    assert 400 <= status < 500, f"disk=99999999 leaked HTTP {status}: {body_str}"
-
-
-@pytest.mark.asyncio
-async def test_quota_violation_does_not_silently_create_box(rt):
-    """A 4xx quota response must NOT have created a box. If we list
-    immediately and find an orphan with cpus=999, the runner accepted the
-    doomed request and the quota check is decorative."""
-    status, body = _post_box(
-        {"image": DEFAULT_IMAGE, "cpus": 999, "memory_mib": 256, "disk_size_gb": 4}
-    )
-    if 200 <= status < 300:
-        pytest.fail(f"cpus=999 unexpectedly succeeded: HTTP {status}, body={body}")
-
-    # If a box id was returned in the error body (e.g. partial-create + rollback
-    # leak), surface it and ensure it doesn't actually exist.
-    body_str = json.dumps(body) if body else ""
-    if body and isinstance(body, dict) and "id" in body:
-        leaked_id = body["id"]
-        _delete_box(leaked_id)
-        pytest.fail(f"quota-rejected POST leaked a box id in response: {leaked_id}")
-    assert "999" not in body_str or "cpu" in body_str.lower(), (
-        f"error body doesn't explain the quota miss: {body_str}"
-    )
-
-
-@pytest.mark.asyncio
-async def test_quota_zero_cpus_returns_4xx():
-    """cpus=0 — boundary at the other end. Must be 4xx, not 500 or a box
-    that immediately crashes."""
-    status, body = _post_box(
-        {"image": DEFAULT_IMAGE, "cpus": 0, "memory_mib": 256, "disk_size_gb": 4}
-    )
-    body_str = json.dumps(body) if body else ""
-    assert 400 <= status < 500, f"cpus=0 leaked HTTP {status}: {body_str}"
+@pytest.mark.parametrize(
+    "size",
+    [
+        {"cpus": 0},
+        {"cpus": 999},
+        {"memory_mib": -1},
+        {"memory_mib": 8_192_000_000},
+        {"disk_size_gb": 99_999_999},
+    ],
+    ids=["zero-cpu", "cpu", "negative-memory", "memory", "disk"],
+)
+async def test_invalid_box_size(rt, e2e_auth, size):
+    reply = await _post_box(e2e_auth, size)
+    body = json.loads(reply.body)
+    if body and (box_id := body.get("box_id") or body.get("boxId") or body.get("id")):
+        await rt.remove(box_id, force=True)
+        pytest.fail(f"invalid size created a Box: {box_id}")
+    assert reply.status == 400, body
+    assert body and body["code"] == "invalid_argument", body
+    if "cpus" in size:
+        assert "cpu" in body["message"].lower(), body

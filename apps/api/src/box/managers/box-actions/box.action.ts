@@ -37,11 +37,15 @@ export abstract class BoxAction {
     box: Box,
     state: BoxState,
     { lockCode, request }: BoxActionContext,
-    runnerId?: string | null | undefined,
-    errorReason?: string,
-    daemonVersion?: string,
-    recoverable?: boolean,
+    options: {
+      runnerId?: string | null
+      errorReason?: string
+      daemonVersion?: string
+      recoverable?: boolean
+      failureCode?: string | null
+    } = {},
   ) {
+    const { runnerId, errorReason, daemonVersion, recoverable, failureCode = null } = options
     //  check if the lock code is still valid
     const lockKey = getStateChangeLockKey(box.id)
     const currentLockCode = await this.redisLockProvider.getCode(lockKey)
@@ -74,13 +78,14 @@ export abstract class BoxAction {
       updateData.runnerId = runnerId
     }
 
-    if (errorReason !== undefined) {
-      updateData.errorReason = errorReason
-      if (state === BoxState.ERROR) {
-        updateData.recoverable = recoverable ?? false
-      }
+    if (state === BoxState.ERROR) {
+      updateData.recoverable = recoverable ?? false
+      updateData.failureCode = failureCode
     }
 
+    if (errorReason !== undefined) {
+      updateData.errorReason = errorReason
+    }
     if (box.state === BoxState.ERROR && !box.errorReason) {
       updateData.errorReason = 'Box is in error state during update'
       updateData.recoverable = false

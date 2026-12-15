@@ -193,10 +193,9 @@ export async function forward(ctx: Ctx, app: AppRow, env: EnvRow, req: ForwardRe
   if (res.status === 502 || res.status === 503 || res.status === 504) {
     let text = ''
     if (res.status === 503) text = await res.text().catch(() => '')
-    // BOX_STARTING/BOX_STOPPED come from the BoxLite proxy; service_unavailable from the supervisor
-    // while the exposed service is (re)starting after a wake or restart.
+    // During rolling upgrades the proxy can still send the uppercase startup code.
     const starting =
-      /BOX_STARTING|BOX_STOPPED|service_unavailable/.test(text) ||
+      /box_starting|BOX_STARTING|BOX_STOPPED|service_unavailable/.test(text) ||
       ctx.resources.recentlyWoken(env.active_box_id) ||
       status !== 'running'
     if (starting) {

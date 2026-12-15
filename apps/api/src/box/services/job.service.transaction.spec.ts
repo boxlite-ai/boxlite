@@ -7,6 +7,7 @@ import { ConflictException, Logger, ServiceUnavailableException } from '@nestjs/
 import { Job } from '../entities/job.entity'
 import { JobStatus, JobType, ResourceType } from '../dto/job.dto'
 import { JobService } from './job.service'
+import { sanitizeBoxError } from '../utils/sanitize-error.util'
 
 function makeJob(status: JobStatus): Job {
   return {
@@ -36,6 +37,7 @@ function makeService(transactionalJob: Job) {
       }),
     },
     findOneBy: jest.fn(),
+    find: jest.fn().mockResolvedValue([transactionalJob]),
     save: jest.fn(async (job: Job) => job),
   }
   const jobStateHandlerService = {
@@ -213,6 +215,17 @@ describe('JobService creation diagnostics', () => {
 })
 
 describe('JobService.updateJobStatus transaction boundary', () => {
+  it('records a lost Runner job as a platform failure before notifying completion', async () => {
+    const job = makeJob(JobStatus.IN_PROGRESS)
+    const { entityManager, service } = makeService(job)
+
+    await service.handleStaleJobs()
+
+    const saved = entityManager.save.mock.calls[0][1]
+    expect(saved.status).toBe(JobStatus.FAILED)
+    expect(sanitizeBoxError(saved.errorMessage)).toMatchObject({ code: 'engine_unavailable', recoverable: false })
+  })
+
   it('locks, validates, and saves the Job in one transaction before completion handling', async () => {
     const job = makeJob(JobStatus.IN_PROGRESS)
     const { entityManager, jobRepository, jobStateHandlerService, service } = makeService(job)

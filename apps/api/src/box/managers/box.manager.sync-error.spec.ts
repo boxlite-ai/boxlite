@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { Logger } from '@nestjs/common'
+import { Logger, ServiceUnavailableException } from '@nestjs/common'
 import { Readable } from 'node:stream'
 import { QueryFailedError } from 'typeorm'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
@@ -11,6 +11,7 @@ import { BoxState } from '../enums/box-state.enum'
 import { BoxCreationAdmission } from '../enums/box-creation-admission.enum'
 import { BoxConflictError } from '../errors/box-conflict.error'
 import { BoxManager } from './box.manager'
+import { RunnerApiError } from '../errors/runner-api-error'
 import { BoxDestroyedEvent } from '../events/box-destroyed.event'
 import { BoxCreatedEvent } from '../events/box-create.event'
 import { DONT_SYNC_AGAIN, SYNC_AGAIN } from './box-actions/box.action'
@@ -101,92 +102,60 @@ describe('BoxManager sync errors', () => {
     expect(boxRepository.updateWhere).toHaveBeenCalledWith(
       BOX.id,
       expect.objectContaining({
-        updateData: expect.objectContaining({ state: BoxState.ERROR, errorReason: 'explained' }),
-      }),
-    )
-  })
-
-  /**
-   * A failure the control plane hit while reconciling — the transport or store
-   * error answering the runner — is not a runner's recoverability claim: it is
-   * recorded as the control plane's own words (`recoverable` false with
-   * `runnerReported` false), and a CREATE_BOX job that still finishes outlives
-   * the row — the completion cold path identifies it by `runnerReported`
-   * false.
-   */
-  it('marks a control-plane sync failure with the control plane’s own words', async () => {
-    const { manager, boxRepository } = makeManager(new Error('connect ECONNREFUSED 10.0.0.8:443'))
-
-    await manager.syncInstanceState(BOX.id)
-
-    expect(boxRepository.updateWhere).toHaveBeenCalledWith(
-      BOX.id,
-      expect.objectContaining({
         updateData: expect.objectContaining({
           state: BoxState.ERROR,
-          recoverable: false,
-          runnerReported: false,
-        }),
-      }),
-    )
-  })
-
-  it('keeps a runner-reported failure on the claim the runner itself recorded', async () => {
-    const runnerFailure = Object.assign(new Error('ignored'), { recoverable: false, errorReason: 'runner said so' })
-    const { manager, boxRepository } = makeManager(runnerFailure)
-
-    await manager.syncInstanceState(BOX.id)
-
-    expect(boxRepository.updateWhere).toHaveBeenCalledWith(
-      BOX.id,
-      expect.objectContaining({
-        updateData: expect.objectContaining({
-          state: BoxState.ERROR,
-          recoverable: false,
-          runnerReported: true,
           errorReason: 'explained',
+          failureCode: 'image_pull_failed',
         }),
       }),
     )
   })
 
-  it('keeps a runner’s JSON report on the claim it carried', async () => {
-    const runnerFailure = new Error(JSON.stringify({ recoverable: true, errorReason: 'runner said retry me' }))
-    const { manager, boxRepository } = makeManager(runnerFailure)
-
+  it.each([
+    new RunnerApiError('box not found', 404),
+    new ServiceUnavailableException({ message: 'Could not create box job', code: 'upstream_unavailable' }),
+  ])('records %s as a platform failure', async (failure) => {
+    const { manager, boxRepository, imagePullFailureService } = makeManager(failure)
+    imagePullFailureService.reasonFor.mockImplementation(async (_box: unknown, reason: string) => reason)
     await manager.syncInstanceState(BOX.id)
-
-    expect(boxRepository.updateWhere).toHaveBeenCalledWith(
+    expect(boxRepository.updateWhere.mock.calls[0]).toMatchObject([
       BOX.id,
-      expect.objectContaining({
-        updateData: expect.objectContaining({
-          state: BoxState.ERROR,
-          recoverable: true,
-          runnerReported: true,
-        }),
-      }),
-    )
+      { updateData: { state: BoxState.ERROR, failureCode: 'engine_unavailable' } },
+    ])
   })
 
-  // A gateway's JSON — anything that parses but is not a runner's
-  // `{ recoverable, errorReason }` report — is control-plane words: it must
-  // not inherit `recoverable` from nowhere nor look runner-reported, or the
-  // completion cold path would treat the create as the runner's own failure.
-  it('records a JSON body that is not a runner report as control-plane words', async () => {
-    const { manager, boxRepository } = makeManager(new Error('{"error":"bad gateway"}'))
+  it.each([
+    [new Error('connect ECONNREFUSED 10.0.0.8:443'), { runnerReported: false, recoverable: false }],
+    [new Error('{"error":"bad gateway"}'), { runnerReported: false, recoverable: false }],
+    [new Error('{"recoverable":true,"errorReason":"retry me"}'), { runnerReported: true, recoverable: true }],
+    [
+      Object.assign(new Error('ignored'), { recoverable: false, errorReason: 'runner said so' }),
+      { runnerReported: true, recoverable: false, errorReason: 'explained' },
+    ],
+  ] as const)('preserves the source and recoverability of %s', async (failure, expected) => {
+    const { manager, boxRepository } = makeManager(failure)
+    await manager.syncInstanceState(BOX.id)
+    expect(boxRepository.updateWhere.mock.calls[0]).toMatchObject([
+      BOX.id,
+      { updateData: { state: BoxState.ERROR, ...expected } },
+    ])
+  })
+
+  it.each([
+    ['57P01', 'The database is temporarily unavailable.'],
+    ['ECONNREFUSED', 'A dependency is temporarily unavailable.'],
+  ])('keeps connection details out of the tenant-visible reason for %s', async (code, errorReason) => {
+    const failure = Object.assign(new Error('connection failed at pg.internal:5432'), { code })
+    const { manager, boxRepository, imagePullFailureService } = makeManager(failure)
+    imagePullFailureService.reasonFor.mockImplementation((_, reason) => reason)
 
     await manager.syncInstanceState(BOX.id)
 
-    expect(boxRepository.updateWhere).toHaveBeenCalledWith(
-      BOX.id,
-      expect.objectContaining({
-        updateData: expect.objectContaining({
-          state: BoxState.ERROR,
-          recoverable: false,
-          runnerReported: false,
-        }),
-      }),
-    )
+    expect(boxRepository.updateWhere.mock.calls[0][1].updateData).toMatchObject({
+      errorReason,
+      failureCode: 'engine_unavailable',
+      runnerReported: false,
+    })
   })
 
   it('keeps database query parameters out of the final sync error log', async () => {

@@ -4,24 +4,43 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { ArgumentsHost, HttpStatus, NotFoundException, RequestTimeoutException } from '@nestjs/common'
-import { AllExceptionsFilter } from './all-exceptions.filter'
+import { HttpStatus, NotFoundException, RequestTimeoutException, UnauthorizedException } from '@nestjs/common'
+import { ThrottlerException } from '@nestjs/throttler'
+import { QueryFailedError } from 'typeorm'
+import { httpFailureFixture as setup } from '../../test/http-failure'
 import { RunnerApiError } from '../box/errors/runner-api-error'
 import { BoxCreationAdmissionUnavailableError } from '../box/errors/box-creation-limit.error'
 import { BoxPreparingImageTimeoutError } from '../box/errors/box-preparing-image-timeout.error'
 import { BoxProgressPhase } from '../box/enums/box-progress-phase.enum'
 
 describe('AllExceptionsFilter', () => {
+  it('challenges missing or invalid credentials without replacing a route challenge', async () => {
+    const api = setup()
+    await api.filter.catch(new UnauthorizedException(), api.host)
+    expect(api.status).toHaveBeenCalledWith(401)
+    expect(api.setHeader).toHaveBeenCalledWith('WWW-Authenticate', 'Bearer')
+
+    const mcp = setup('/api/mcp', 'Bearer realm="mcp"')
+    await mcp.filter.catch(new UnauthorizedException(), mcp.host)
+    expect(mcp.setHeader).not.toHaveBeenCalledWith('WWW-Authenticate', expect.anything())
+  })
+
+  it('keeps the Admin error envelope for unmapped statuses', async () => {
+    const { filter, host, json } = setup('/api/v1/organizations')
+    await filter.catch(new RequestTimeoutException('timeout'), host)
+    expect(json).toHaveBeenCalledWith({ error: { type: 'InternalError', code: 'internal', message: 'timeout' } })
+  })
+
+  it('reports the failed-auth limit instead of a credential rejection', async () => {
+    const { filter, host, incrementFailedAuth, status, json } = setup()
+    incrementFailedAuth.mockRejectedValue(new ThrottlerException())
+    await filter.catch(new UnauthorizedException(), host)
+    expect(status).toHaveBeenCalledWith(429)
+    expect(json).toHaveBeenCalledWith(expect.objectContaining({ code: 'resource_exhausted' }))
+  })
+
   it.each(['box-1', undefined, '', 123, { id: 'box-1' }])('only forwards a valid timeout Box ID: %p', async (boxId) => {
-    const json = jest.fn()
-    const status = jest.fn().mockReturnValue({ json })
-    const filter = new AllExceptionsFilter({ incrementFailedAuth: jest.fn() } as never)
-    const host = {
-      switchToHttp: () => ({
-        getResponse: () => ({ status }),
-        getRequest: () => ({ path: '/api/v1/org/boxes', url: '/api/v1/org/boxes' }),
-      }),
-    } as ArgumentsHost
+    const { filter, host, json, status } = setup()
 
     await filter.catch(new RequestTimeoutException({ message: 'Startup is still pending', boxId }), host)
 
@@ -33,22 +52,25 @@ describe('AllExceptionsFilter', () => {
     }
   })
 
+  it.each([true, false, 'yes', undefined])('only forwards a boolean recoverable flag: %p', async (recoverable) => {
+    const { filter, host, json } = setup()
+
+    await filter.catch(new RequestTimeoutException({ message: 'Startup is still pending', recoverable }), host)
+
+    if (typeof recoverable === 'boolean') {
+      expect(json).toHaveBeenCalledWith(expect.objectContaining({ recoverable }))
+    } else {
+      expect(json.mock.calls[0][0]).not.toHaveProperty('recoverable')
+    }
+  })
+
   it.each([
     ['/.well-known/oauth-protected-resource/mcp', false],
     // Express routes ignore case, so this reaches the metadata route too.
     ['/.WELL-KNOWN/oauth-protected-resource/mcp', false],
     ['/boxes/some-client-route', true],
   ])('answers a missing %s with the dashboard: %p', async (path, dashboard) => {
-    const json = jest.fn()
-    const status = jest.fn().mockReturnValue({ json })
-    const sendFile = jest.fn()
-    const filter = new AllExceptionsFilter({ incrementFailedAuth: jest.fn() } as never)
-    const host = {
-      switchToHttp: () => ({
-        getResponse: () => ({ status, sendFile }),
-        getRequest: () => ({ path, url: path }),
-      }),
-    } as ArgumentsHost
+    const { filter, host, status, sendFile } = setup(path)
 
     await filter.catch(new NotFoundException(), host)
 
@@ -57,15 +79,7 @@ describe('AllExceptionsFilter', () => {
   })
 
   it('serializes HttpException code fields into the JSON response', async () => {
-    const json = jest.fn()
-    const status = jest.fn().mockReturnValue({ json })
-    const filter = new AllExceptionsFilter({ incrementFailedAuth: jest.fn() } as never)
-    const host = {
-      switchToHttp: () => ({
-        getResponse: () => ({ status }),
-        getRequest: () => ({ path: '/api/v1/org/boxes', url: '/api/v1/org/boxes' }),
-      }),
-    } as ArgumentsHost
+    const { filter, host, json, status } = setup()
 
     await filter.catch(
       new RunnerApiError('Runner API returned a non-JSON error response', 503, 'runner_non_json_error'),
@@ -79,22 +93,13 @@ describe('AllExceptionsFilter', () => {
         statusCode: HttpStatus.BAD_GATEWAY,
         error: 'Bad Gateway',
         message: 'Runner API returned a non-JSON error response',
-        code: 'runner_non_json_error',
+        code: 'upstream_unavailable',
       }),
     )
   })
 
   it('sets Retry-After for a temporarily contended creation admission', async () => {
-    const json = jest.fn()
-    const status = jest.fn().mockReturnValue({ json })
-    const setHeader = jest.fn()
-    const filter = new AllExceptionsFilter({ incrementFailedAuth: jest.fn() } as never)
-    const host = {
-      switchToHttp: () => ({
-        getResponse: () => ({ setHeader, status }),
-        getRequest: () => ({ path: '/api/v1/org/boxes', url: '/api/v1/org/boxes' }),
-      }),
-    } as ArgumentsHost
+    const { filter, host, status, setHeader } = setup()
     const exception = new BoxCreationAdmissionUnavailableError('Box creation admission remained contended', 5)
 
     await filter.catch(exception, host)
@@ -109,16 +114,7 @@ describe('AllExceptionsFilter', () => {
    * response stays flat — the structured field is the exception, not the rule.
    */
   it('forwards a failure’s progress and derives its Retry-After', async () => {
-    const json = jest.fn()
-    const status = jest.fn().mockReturnValue({ json })
-    const setHeader = jest.fn()
-    const filter = new AllExceptionsFilter({ incrementFailedAuth: jest.fn() } as never)
-    const host = {
-      switchToHttp: () => ({
-        getResponse: () => ({ setHeader, status }),
-        getRequest: () => ({ path: '/api/v1/boxes', url: '/api/v1/boxes' }),
-      }),
-    } as ArgumentsHost
+    const { filter, host, json, status, setHeader } = setup('/api/v1/boxes')
     const exception = new BoxPreparingImageTimeoutError('Timed out waiting for box box-1 to reach started', {
       phase: BoxProgressPhase.PREPARING_IMAGE,
       retryAfterMs: 5000,
@@ -138,18 +134,40 @@ describe('AllExceptionsFilter', () => {
   })
 
   it('leaves the body flat when a failure carries no progress', async () => {
-    const json = jest.fn()
-    const status = jest.fn().mockReturnValue({ json })
-    const filter = new AllExceptionsFilter({ incrementFailedAuth: jest.fn() } as never)
-    const host = {
-      switchToHttp: () => ({
-        getResponse: () => ({ status }),
-        getRequest: () => ({ path: '/api/v1/boxes', url: '/api/v1/boxes' }),
-      }),
-    } as ArgumentsHost
+    const { filter, host, json } = setup('/api/v1/boxes')
 
     await filter.catch(new RequestTimeoutException('Timed out waiting for box box-1 to reach started'), host)
 
     expect(json).toHaveBeenCalledWith(expect.not.objectContaining({ progress: expect.anything() }))
+  })
+
+  const refused = Object.assign(new Error('connection refused'), { code: 'ECONNREFUSED' })
+  it.each([
+    [Object.assign(new Error('connection closed'), { code: '57P01' }), 'database_error'],
+    [new QueryFailedError('select 1', [], refused), 'database_error'],
+    [
+      Object.assign(new Error('Redis retries exhausted'), { name: 'MaxRetriesPerRequestError' }),
+      'upstream_unavailable',
+    ],
+    [refused, 'upstream_unavailable'],
+  ] as const)('answers %s with 503 %s', async (failure, code) => {
+    const { filter, host, json, status, setHeader, incrementFailedAuth } = setup()
+    await filter.catch(failure, host)
+    expect(incrementFailedAuth).not.toHaveBeenCalled()
+    expect(status).toHaveBeenCalledWith(HttpStatus.SERVICE_UNAVAILABLE)
+    expect(setHeader).toHaveBeenCalledWith('Retry-After', expect.stringMatching(/^[1-9]\d*$/))
+    expect(json).toHaveBeenCalledWith(expect.objectContaining({ statusCode: HttpStatus.SERVICE_UNAVAILABLE, code }))
+  })
+
+  it('labels a failure it cannot classify as internal', async () => {
+    const { filter, host, json, status, setHeader } = setup()
+
+    await filter.catch(new TypeError('Cannot read properties of undefined'), host)
+
+    expect(status).toHaveBeenCalledWith(HttpStatus.INTERNAL_SERVER_ERROR)
+    expect(setHeader).not.toHaveBeenCalledWith('Retry-After', expect.anything())
+    expect(json).toHaveBeenCalledWith(
+      expect.objectContaining({ statusCode: HttpStatus.INTERNAL_SERVER_ERROR, code: 'internal' }),
+    )
   })
 })

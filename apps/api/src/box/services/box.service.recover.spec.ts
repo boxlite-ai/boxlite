@@ -68,6 +68,10 @@ describe('BoxService.recover volume mount options', () => {
 
     await expect(service.recover('box-1', { id: 'org-1' } as any, Context.user())).resolves.toBeDefined()
     expect(runnerAdapterFactory.create).toHaveBeenCalledWith(runner)
+    expect(boxRepository.updateWhere).toHaveBeenCalledWith('box-1', {
+      updateData: expect.objectContaining({ state: BoxState.STOPPED, failureCode: null }),
+      whereCondition: { state: BoxState.ERROR },
+    })
     expect(recoverBox).toHaveBeenCalledWith(expect.objectContaining({ id: 'box-1' }))
   })
 

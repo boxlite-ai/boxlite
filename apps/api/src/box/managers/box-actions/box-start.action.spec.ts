@@ -415,6 +415,7 @@ describe('BoxStartAction.handleRunnerBoxStoppedStateOnDesiredStateStart', () => 
     expect(startBox).not.toHaveBeenCalled()
     expect(box.state).toBe(BoxState.ERROR)
     expect(update.mock.calls[0][1].updateData.errorReason).toContain('VOLUME_MOUNT_OPTIONS_UNSUPPORTED')
+    expect(box.failureCode).toBe('engine_unavailable')
   })
 
   it('keeps a read-only restart retryable when the v2 capability report is stale', async () => {

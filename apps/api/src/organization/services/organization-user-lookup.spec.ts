@@ -51,6 +51,14 @@ describe('OrganizationUserService membership lookups', () => {
     expect(repository.findOne).not.toHaveBeenCalled()
   })
 
+  it('propagates a database outage after Redis fails', async () => {
+    const { service, repository, redis } = serviceOverOneMember()
+    const failure = new Error('database unavailable')
+    redis.get.mockRejectedValue(new Error('Redis unavailable'))
+    repository.findOne.mockRejectedValue(failure)
+    await expect(service.findOneCached(organizationId, userId)).rejects.toBe(failure)
+  })
+
   it('reads the membership from the database when Redis cannot serve the cache', async () => {
     const { service, repository, redis, member } = serviceOverOneMember()
     redis.get.mockRejectedValue(new Error('Redis unavailable'))

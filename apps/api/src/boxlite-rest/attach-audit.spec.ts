@@ -4,6 +4,7 @@
  */
 
 import { EventEmitter, once } from 'node:events'
+import { json } from 'node:stream/consumers'
 import { createServer, type IncomingMessage, type Server } from 'node:http'
 import type { AddressInfo, Socket } from 'node:net'
 import { performance } from 'node:perf_hooks'
@@ -14,6 +15,9 @@ import { RunnerProxyAgents } from './runner-proxy-agents'
 import { AuditService } from '../audit/services/audit.service'
 import { AuditLog } from '../audit/entities/audit-log.entity'
 import { AuditAction } from '../audit/enums/audit-action.enum'
+import { OrganizationService } from '../organization/services/organization.service'
+
+const jwtTenant = '34924b60-2fd2-4ae2-ac1d-c934a5d55cc6'
 
 // Keep the installed proxy's actual upgrade and error handling.
 jest.mock('http-proxy-middleware', () =>
@@ -39,7 +43,13 @@ describe('attach audit over real WebSocket connections', () => {
   let proxyAgents: RunnerProxyAgents
   let upgrades: IncomingMessage[]
   let downstream: Socket[]
-  let refusal: number | 'reset' | 'hold' | undefined
+  let refusal:
+    | number
+    | 'reset'
+    | 'hold'
+    | { status: number; body: string; code?: string; truncate?: boolean }
+    | undefined
+  let retryAfter: string | undefined
   let authorized: boolean
   let base: string
 
@@ -51,11 +61,15 @@ describe('attach audit over real WebSocket connections', () => {
     while (!condition()) await once(changed, 'change')
   }
 
-  function openClient(mode = 'key', executionId = 'exec-1') {
-    const query = mode === 'ticket' ? '?ticket=ticket-secret' : ''
-    const client = new WebSocket(`${base}/api/v1/org-1/boxes/public-name/executions/${executionId}/attach${query}`, {
-      headers: mode === 'ticket' ? {} : { authorization: `Bearer ${mode}-secret` },
-    })
+  function openClient(mode = 'key', executionId = 'exec-1', extraHeaders = {}) {
+    const query = mode === 'ticket' ? `?ticket=${'a'.repeat(43)}` : ''
+    const tenant = mode === 'jwt' ? jwtTenant : 'org-1'
+    const client = new WebSocket(
+      `${base}/api/v1/${tenant}/boxes/public-name/executions/${executionId}/attach${query}`,
+      {
+        headers: mode === 'ticket' ? extraHeaders : { ...extraHeaders, authorization: `Bearer ${mode}-secret` },
+      },
+    )
     client.on('error', () => undefined)
     clients.push(client)
     return client
@@ -71,6 +85,7 @@ describe('attach audit over real WebSocket connections', () => {
     upgrades = []
     downstream = []
     refusal = undefined
+    retryAfter = undefined
     authorized = true
     // Late writes from a previous test's session must land in that test's rows,
     // not in the fresh map the next test is asserting on.
@@ -115,7 +130,23 @@ describe('attach audit over real WebSocket connections', () => {
       changed.emit('change')
       if (refusal === 'reset') return socket.destroy()
       if (refusal === 'hold') return
-      if (refusal) return socket.end(`HTTP/1.1 ${refusal} Rejected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`)
+      if (refusal) {
+        const retry = retryAfter ? `Retry-After: ${retryAfter}\r\n` : ''
+        if (typeof refusal === 'object') {
+          const payload = Buffer.from(refusal.body)
+          const codeHeader = refusal.code ? `X-BoxLite-Error-Code: ${refusal.code}\r\n` : ''
+          if (refusal.truncate) {
+            socket.write(
+              `HTTP/1.1 ${refusal.status} Rejected\r\n${retry}${codeHeader}Content-Type: application/json\r\nContent-Length: ${payload.length + 32}\r\nConnection: close\r\n\r\n${refusal.body}`,
+            )
+            return socket.destroy()
+          }
+          return socket.end(
+            `HTTP/1.1 ${refusal.status} Rejected\r\n${retry}${codeHeader}Content-Type: application/json\r\nContent-Length: ${payload.length}\r\nConnection: close\r\n\r\n${refusal.body}`,
+          )
+        }
+        return socket.end(`HTTP/1.1 ${refusal} Rejected\r\n${retry}Content-Length: 0\r\nConnection: close\r\n\r\n`)
+      }
       runnerWs.handleUpgrade(req, socket, head, (ws) => {
         ws.on('message', (message) => ws.send(message))
         runnerWs.emit('connection', ws, req)
@@ -131,7 +162,10 @@ describe('attach audit over real WebSocket connections', () => {
         findUser: async (id: string) => ({ userId: id, email: `${id}@example.test`, role: 'user' }),
       } as never,
       { findOne: async () => (authorized ? { role: 'owner' } : null) } as never,
-      { findOne: async () => ({ id: 'org-1' }) } as never,
+      {
+        findOne: async (id: string) => ({ id }),
+        assertOrganizationIsNotSuspended: OrganizationService.prototype.assertOrganizationIsNotSuspended,
+      } as never,
       {
         findOneByIdOrName: async () => ({ id: 'canonical-box', runnerId: 'runner' }),
         updateLastActivityAt: async () => undefined,
@@ -184,7 +218,7 @@ describe('attach audit over real WebSocket connections', () => {
       expect(attach).toMatchObject({
         actorId: `${mode}-user`,
         actorEmail: `${mode}-user@example.test`,
-        organizationId: 'org-1',
+        organizationId: mode === 'jwt' ? jwtTenant : 'org-1',
         targetId: 'canonical-box',
         targetType: 'box',
         metadata: { executionId: 'exec-1', connectedAt: expect.any(String) },
@@ -229,18 +263,74 @@ describe('attach audit over real WebSocket connections', () => {
     expect(JSON.stringify([...rows.values()])).not.toContain('transport-secret')
   })
 
-  it.each([403, 'reset', 'invalid-url'] as const)(
-    'finishes a refused upgrade (%s) without a detach',
-    async (failure) => {
-      if (failure === 'invalid-url') runnerConfig.apiUrl = 'not a valid URL'
-      else refusal = failure
-      const client = openClient()
-      await closed(client)
-      await until(() => attached()[0]?.statusCode !== undefined)
-      expect(attached()[0].statusCode).toBe(failure === 403 ? 403 : 0)
-      expect(detached()).toHaveLength(0)
-    },
-  )
+  it.each([
+    [404, 404, 'not_found', undefined],
+    [403, 403, 'permission_denied', undefined],
+    [401, 502, 'upstream_unavailable', undefined],
+    ['reset', 502, 'upstream_unavailable', undefined],
+    ['invalid-url', 500, 'internal', undefined],
+    ['empty-url', 500, 'internal', undefined],
+    [410, 410, 'session_reaped', undefined],
+    [503, 503, 'upstream_unavailable', '12'],
+    [503, 503, 'upstream_unavailable', undefined],
+  ] as const)('exposes a typed refusal for %s (case %#)', async (failure, status, code, hint) => {
+    retryAfter = hint
+    if (failure === 'invalid-url') runnerConfig.apiUrl = 'not a valid URL'
+    else if (failure === 'empty-url') runnerConfig.apiUrl = ''
+    else refusal = failure
+    const client = openClient('key', 'exec-1', { 'x-boxlite-authorization': 'caller-only' })
+    const [, response] = (await once(client, 'unexpected-response')) as [unknown, IncomingMessage]
+    expect(response.statusCode).toBe(status)
+    expect(response.headers['x-boxlite-error-code']).toBe(code)
+    if (failure === 503) expect(response.headers['retry-after']).toBe(hint ?? '5')
+    expect(await json(response)).toMatchObject({
+      message: failure === 404 ? 'Execution not found' : expect.any(String),
+      code,
+    })
+
+    await until(() => attached()[0]?.statusCode !== undefined)
+    expect(attached()[0].statusCode).toBe(typeof failure === 'number' ? failure : 0)
+    expect(detached()).toHaveLength(0)
+    if (failure === 401) {
+      expect(upgrades[0].headers.authorization).toBe('Bearer runner-secret')
+      expect(upgrades[0].headers['x-boxlite-authorization']).toBeUndefined()
+    }
+  })
+
+  it('preserves Runner error message and code on non-101 attach conflicts', async () => {
+    refusal = {
+      status: 409,
+      code: 'invalid_state',
+      body: JSON.stringify({ message: 'execution exec-1 already attached', code: 'invalid_state' }),
+    }
+    const client = openClient('key', 'exec-1')
+    const [, response] = (await once(client, 'unexpected-response')) as [unknown, IncomingMessage]
+    expect(response.statusCode).toBe(409)
+    expect(response.headers['x-boxlite-error-code']).toBe('invalid_state')
+    expect(await json(response)).toEqual({
+      error: 'Conflict',
+      message: 'execution exec-1 already attached',
+      code: 'invalid_state',
+    })
+  })
+
+  it('settles cleanly when the Runner closes mid-body on a non-101 refusal', async () => {
+    refusal = {
+      status: 409,
+      code: 'invalid_state',
+      body: '{"message":"partial',
+      truncate: true,
+    }
+    const client = openClient('key', 'exec-1')
+    const [, response] = (await once(client, 'unexpected-response')) as [unknown, IncomingMessage]
+    expect(response.statusCode).toBe(409)
+    expect(response.headers['x-boxlite-error-code']).toBe('invalid_state')
+    expect(await json(response)).toEqual({
+      error: 'Conflict',
+      message: 'Conflict',
+      code: 'invalid_state',
+    })
+  })
 
   it('continues forwarding when the initial audit insert fails', async () => {
     jest.spyOn(audit, 'createLog').mockRejectedValueOnce(new Error('database-secret'))

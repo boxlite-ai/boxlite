@@ -95,7 +95,7 @@ describe('SpeculativeCreateAdmissionService', () => {
 
     await expect(
       service.finalize({ id: 'box-1', organizationId: 'org-1' }, work, { cpu: 8, mem: 1, disk: 1 }),
-    ).rejects.toThrow()
+    ).rejects.toMatchObject({ status: 400, response: { code: 'invalid_argument' } })
 
     expect(quota.reserveExisting).not.toHaveBeenCalled()
   })

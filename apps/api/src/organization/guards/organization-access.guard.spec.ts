@@ -45,6 +45,20 @@ function createGuard() {
 }
 
 describe('OrganizationAccessGuard', () => {
+  it.each([false, true])('translates only malformed UUIDs (current permissions: %s)', async (current) => {
+    const { guard, mocks } = createGuard()
+    const request = () =>
+      httpContext({ params: { organizationId: 'bad-uuid' }, user: { userId: 'user-1', role: SystemRole.USER } })
+    const outage = Object.assign(new Error('database unavailable'), { code: '57P01' })
+    mocks.organizationService.findOne.mockRejectedValueOnce({ code: '22P02' }).mockRejectedValueOnce(outage)
+    await expect(guard.canActivate(request(), current)).rejects.toMatchObject({
+      status: 400,
+      response: { code: 'invalid_argument' },
+    })
+    await expect(guard.canActivate(request(), current)).rejects.toBe(outage)
+    expect(mocks.organizationUserService.findOneCached).not.toHaveBeenCalled()
+  })
+
   it('resolves the legacy REST default prefix to the authenticated API-key organization', async () => {
     const { guard, mocks } = createGuard()
     const request = {

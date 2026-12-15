@@ -149,6 +149,12 @@ describe('App origin gateway', () => {
     expect(await reported.json()).toMatchObject({ error: { code: 'insufficient_balance' } })
     expect(resources.wake).toHaveBeenCalledTimes(2)
   })
+  it.each(['box_starting', 'BOX_STARTING'])('shows startup without waking again on proxy %s', async (code) => {
+    const { request, resources } = site()
+    jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(Response.json({ code }, { status: 503 }))
+    expect(await (await request()).json()).toMatchObject({ error: { code: 'starting' } })
+    expect(resources.wake).not.toHaveBeenCalled()
+  })
   it('distinguishes wake-up responses, an App-provided 503, a gateway failure and a timeout', async () => {
     const { request, resources } = site()
     const upstream = jest.spyOn(globalThis, 'fetch')

@@ -8,6 +8,7 @@ import {
   CallHandler,
   ExecutionContext,
   ForbiddenException,
+  HttpException,
   Injectable,
   Logger,
   NestInterceptor,
@@ -134,8 +135,8 @@ export class RequestReplayInterceptor implements NestInterceptor, OnModuleDestro
           .catch(logFailure)
         this.active.delete(cleanup)
       },
-      () => {
-        void session.markUnknown().catch(logFailure)
+      (platformFailure) => {
+        void session.markUnknown(platformFailure).catch(logFailure)
       },
       stop,
     )
@@ -149,7 +150,7 @@ export class RequestReplayInterceptor implements NestInterceptor, OnModuleDestro
         cleanup()
         try {
           if (hasNoEffect(error)) await session.markRetryable()
-          else await session.markUnknown()
+          else await session.markUnknown(!(error instanceof HttpException) || error.getStatus() >= 500)
         } catch (storageError) {
           logFailure(storageError)
         }

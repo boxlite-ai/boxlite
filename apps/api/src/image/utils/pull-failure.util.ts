@@ -11,6 +11,17 @@ export type PullFailure = {
   codes: string[]
 }
 
+/**
+ * How a pull failure the control plane explained starts. `ImagePullFailureService.reasonFor`
+ * writes it, and a Box that failed before its cause was kept is recognised by it.
+ */
+export const EXPLAINED_PULL = "Failed to pull image '"
+
+/** Whether a recorded reason is a pull failure the control plane explained. */
+export function isExplainedPullFailure(reason: string | null | undefined): boolean {
+  return typeof reason === 'string' && reason.startsWith(EXPLAINED_PULL)
+}
+
 // The runtime writes the registry's error codes into a failed pull's message,
 // `failed to pull manifest [MANIFEST_UNKNOWN]: …`, and nothing else in that
 // message is stable: what follows the colon is each registry's own wording.

@@ -423,7 +423,7 @@ describe('Hosted Box and Checkpoint REST authentication and request admission', 
     expect(await result.json()).toMatchObject({ code: 'invalid_state', message })
   })
 
-  it('preserves a duplicate checkpoint name conflict without adding a code', async () => {
+  it('preserves the checkpoint conflict message with the default conflict code', async () => {
     const message = 'Checkpoint name already exists'
     checkpoints.create.mockRejectedValueOnce(new ConflictException(message))
     const result = await request('/v1/checkpoints', 'checkpoint-write-key', {
@@ -431,9 +431,7 @@ describe('Hosted Box and Checkpoint REST authentication and request admission', 
       name: 'base',
     })
     expect(result.status).toBe(409)
-    const body = await result.json()
-    expect(body).toMatchObject({ message })
-    expect(body).not.toHaveProperty('code')
+    expect(await result.json()).toMatchObject({ message, code: 'invalid_state' })
   })
 
   it('passes full capture to the service and preserves its unsupported error', async () => {
@@ -544,7 +542,9 @@ describe('Hosted Box and Checkpoint REST authentication and request admission', 
       { source_box_id: 'source', name: '../escape' },
       { source_box_id: 'source', name: 42 },
     ]) {
-      expect((await request('/v1/checkpoints', 'checkpoint-write-key', body)).status).toBe(400)
+      const result = await request('/v1/checkpoints', 'checkpoint-write-key', body)
+      expect(result.status).toBe(400)
+      expect(await result.json()).toMatchObject({ code: 'invalid_argument' })
     }
     expect(checkpoints.create).not.toHaveBeenCalled()
   })
@@ -567,6 +567,7 @@ describe('Hosted Box and Checkpoint REST authentication and request admission', 
     }
     expect(limits.resolveMaxCreatedBoxes.mock.calls).toEqual([[organizationId], [organizationId], [organizationId]])
     expect(waiter.waitForStarted).toHaveBeenCalledWith('target-id', organizationId, 30, expect.any(Function), {
+      admitted: true,
       id: 'target-id',
       state: undefined,
       errorReason: undefined,

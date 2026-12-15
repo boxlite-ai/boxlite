@@ -3,6 +3,9 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { once } from 'node:events'
+import { createServer } from 'node:http'
+import { AddressInfo } from 'node:net'
 import { RunnerAdapterV0 } from './runnerAdapter.v0'
 
 describe('RunnerAdapterV0 createBox', () => {
@@ -303,5 +306,50 @@ describe('RunnerAdapterV0 filestore guard', () => {
     await adapter.init({ id: 'runner-1', apiUrl: 'http://runner.invalid', supportsPrivileged: true } as any)
 
     await expect(adapter.recoverBox(filestoreBox)).rejects.toThrow(/requires a v2 runner/)
+  })
+})
+
+describe('RunnerAdapterV0 lifecycle errors', () => {
+  it.each([
+    [503, { message: 'Storage full', code: 'upstream_unavailable' }, 503, 'upstream_unavailable', 5],
+    [504, { message: 'gateway timed out', statusCode: 500 }, 504, 'timeout'],
+    [503, 'upstream error', 502, 'upstream_unavailable'],
+    [undefined, undefined, 502, 'upstream_unavailable'],
+  ] as const)(
+    'maps Runner %s %j to %i %s',
+    async (http, body, status, code, retryAfter: number | undefined = undefined) => {
+      const server = createServer((_request, response) => {
+        if (http === undefined) {
+          response.destroy()
+          return
+        }
+        const json = typeof body !== 'string'
+        response.setHeader('Content-Type', json ? 'application/json' : 'text/plain')
+        if (retryAfter) response.setHeader('Retry-After', retryAfter)
+        response.writeHead(http).end(json ? JSON.stringify(body) : body)
+      })
+      const listening = once(server, 'listening')
+      server.listen(0, '127.0.0.1')
+      await listening
+      const adapter = new RunnerAdapterV0()
+      try {
+        await adapter.init({ apiUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}` } as never)
+        const error = await adapter.boxInfo('assigned-box').catch((error) => error)
+        expect(error.getStatus()).toBe(status)
+        expect(error.getResponse()).toMatchObject({ code })
+        expect(error.retryAfterSeconds).toBe(retryAfter)
+      } finally {
+        const closed = once(server, 'close')
+        server.close()
+        server.closeAllConnections()
+        await closed
+      }
+    },
+  )
+
+  it('identifies a missing Runner URL as configuration failure', async () => {
+    const adapter = new RunnerAdapterV0()
+
+    await expect(adapter.init({} as never)).rejects.toMatchObject({ status: 500, response: { code: 'config_error' } })
   })
 })

@@ -14,6 +14,7 @@ import {
   Logger,
   NotFoundException,
   ConflictException,
+  InternalServerErrorException,
   BadRequestException,
   UseGuards,
   Req,
@@ -42,7 +43,7 @@ import { DomainService } from '../services/domain.service'
 import { ProxyGuard } from '../guards/proxy.guard'
 import { OrganizationService } from '../../organization/services/organization.service'
 import { requestTiming } from '../../common/utils/request-timing.util'
-import { AUTO_RESUMABLE_STATES, BoxAutoResumeService } from '../services/box-auto-resume.service'
+import { boxResumeRefusal, BoxAutoResumeService } from '../services/box-auto-resume.service'
 import { BoxState } from '../enums/box-state.enum'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
 import { NetworkMode } from '../enums/network-mode.enum'
@@ -170,19 +171,21 @@ export class PreviewController {
     const box = await this.boxService.findOne(boxId)
     const organization = await this.organizationService.findOne(box.organizationId)
     if (!organization) {
-      throw new NotFoundException(`Box with ID ${boxId} not found`)
+      throw new InternalServerErrorException({
+        message: `Organization for Box ${boxId} not found`,
+        code: 'internal',
+        boxId,
+      })
     }
 
     if (!box.autoResume) {
       // A box paused for a snapshot is STARTED and meant to stay so: the proxy
       // keeps polling until it thaws. Auto-resume boxes go on below.
       if (box.state === BoxState.STARTED && box.desiredState === BoxDesiredState.STARTED) return
-      throw new ConflictException(`Box ${boxId} has auto-resume disabled`)
+      throw new ConflictException({ message: `Box ${boxId} has auto-resume disabled`, code: 'invalid_state', boxId })
     }
-    // Refuse at once a state (archived, resizing, ...) that never reaches STARTED.
-    if (box.state !== BoxState.STARTED && !AUTO_RESUMABLE_STATES.includes(box.state)) {
-      throw new BadRequestException(`Box ${boxId} cannot be resumed (state: ${box.state})`)
-    }
+    const refusal = boxResumeRefusal(box)
+    if (refusal) throw refusal
 
     const replacement =
       (request as { headers?: Record<string, string> })?.headers?.['x-boxlite-active-replacement'] === '1'
@@ -262,8 +265,16 @@ export class PreviewController {
   @ApiBearerAuth()
   async hasBoxAccess(@Req() req: Request, @Param('boxId') boxId: string): Promise<boolean> {
     const subject = (req as Request & { user?: AuthContextType }).user
-    const box = await this.boxService.findOne(boxId)
-    if (!subject || !isAuthContext(subject) || (subject.apiKey && subject.organizationId !== box.organizationId)) {
+    // The row is read without a readiness refusal: a caller who may not see the
+    // Box gets the same 404 whatever its state, so every access check precedes
+    // the diagnostics of a deletion in progress or failed.
+    const box = await this.boxService.findOne(boxId, true)
+    if (
+      box.state === BoxState.DESTROYED ||
+      !subject ||
+      !isAuthContext(subject) ||
+      (subject.apiKey && subject.organizationId !== box.organizationId)
+    ) {
       throw new NotFoundException(`Box with ID ${boxId} not found`)
     }
     // Reaching a tunnel needs membership only; declaring one needs write:boxes.
@@ -271,6 +282,7 @@ export class PreviewController {
     if (!(await this.organizationUserService.exists(box.organizationId, subject.userId))) {
       throw new NotFoundException(`Box with ID ${boxId} not found`)
     }
+    await this.boxService.assertDeletionNotFailed(box)
     return true
   }
 }

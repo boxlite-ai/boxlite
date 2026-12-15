@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { reportedOutage } from '../../exceptions/dependency-outage.exception'
 import { withoutRegistryProxy } from '../../image/utils/image-ref.util'
 
 const FILESTORE_PREPARE_PREFIX =
@@ -32,54 +33,69 @@ function withoutFilestoreMountTarget(errorReason: string): string {
  * transport, store, or lookup error the control plane hit while reaching the
  * runner — is this API's failure, not the box's.
  */
-export function sanitizeBoxError(error: any): {
-  recoverable: boolean
-  errorReason: string
-  runnerReported: boolean
-} {
-  const { recoverable, errorReason, runnerReported } = parseBoxError(error)
+export function sanitizeBoxError(error: any): BoxFailure {
+  const outage = error instanceof Error && reportedOutage(error)
+  if (outage) {
+    return {
+      recoverable: false,
+      errorReason:
+        outage === 'database_error'
+          ? 'The database is temporarily unavailable.'
+          : 'A dependency is temporarily unavailable.',
+      code: 'engine_unavailable',
+      runnerReported: false,
+    }
+  }
+  const { recoverable, errorReason, code, runnerReported } = parseBoxError(error)
   // JSON a runner did not write can carry anything as its reason.
   return {
     recoverable,
     errorReason:
       typeof errorReason === 'string' ? withoutFilestoreMountTarget(withoutRegistryProxy(errorReason)) : errorReason,
+    code,
     runnerReported,
   }
 }
 
-function parseBoxError(error: any): { recoverable: boolean; errorReason: string; runnerReported: boolean } {
+/**
+ * The code a failed lifecycle step is recorded under. A runner that sent one
+ * is believed. What only this service knows comes next: a failed image pull,
+ * then a disk the customer can recover. Anything else stays unknown.
+ */
+export function failureCodeOf(
+  failure: { code?: string; recoverable: boolean },
+  imagePullFailed = false,
+): string | undefined {
+  return (
+    failure.code ?? (imagePullFailed ? 'image_pull_failed' : failure.recoverable ? 'resource_exhausted' : undefined)
+  )
+}
+
+type BoxFailure = { recoverable: boolean; errorReason: string; code?: string; runnerReported: boolean }
+
+function parseBoxError(error: any): BoxFailure {
+  let report = error
   if (typeof error === 'string') {
     try {
-      const errObj = JSON.parse(error) as Record<string, unknown> | null
-      // A runner's own report travels shaped `{ recoverable, errorReason }`.
-      // Any other JSON the transport handed over — a gateway's
-      // `{"error":"bad gateway"}` — is this control plane's words, not the
-      // runner's, and keeps the raw body as its reason.
-      if (
-        errObj !== null &&
-        typeof errObj === 'object' &&
-        typeof errObj.recoverable === 'boolean' &&
-        typeof errObj.errorReason === 'string'
-      ) {
-        return { recoverable: errObj.recoverable, errorReason: errObj.errorReason, runnerReported: true }
-      }
+      report = JSON.parse(error)
     } catch {
-      // Not JSON: the plain-error path below records the string as sent.
+      // Plain text is a control-plane failure.
     }
-    return { recoverable: false, errorReason: error, runnerReported: false }
-  } else if (
-    error !== null &&
-    typeof error === 'object' &&
-    typeof error.recoverable === 'boolean' &&
-    typeof error.errorReason === 'string'
-  ) {
-    // The in-process shape is the same report without the JSON envelope, so
-    // the marker fields must carry the same types before the words count as
-    // the runner's — a half-written object keeps the plain path below.
-    return { recoverable: error.recoverable, errorReason: error.errorReason, runnerReported: true }
-  } else if (typeof error === 'object' && error !== null && error.message) {
-    return parseBoxError(error.message)
   }
-
+  // A JSON envelope and an in-process report must carry the same typed markers.
+  if (
+    typeof report === 'object' &&
+    typeof report?.recoverable === 'boolean' &&
+    typeof report.errorReason === 'string'
+  ) {
+    return {
+      recoverable: report.recoverable,
+      errorReason: report.errorReason,
+      code: typeof report.code === 'string' ? report.code : undefined,
+      runnerReported: typeof report.runnerReported === 'boolean' ? report.runnerReported : true,
+    }
+  }
+  // Preserve unrecognized JSON verbatim, including gateway bodies with a message.
+  if (typeof error === 'object' && error?.message) return parseBoxError(error.message)
   return { recoverable: false, errorReason: String(error), runnerReported: false }
 }

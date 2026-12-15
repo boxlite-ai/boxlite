@@ -27,6 +27,64 @@ An ordinary 403 continues to indicate insufficient permissions.
 The Dashboard terminal shows the server's message when the balance refuses a
 new session, or when an open session ends while the organization is blocked.
 
+## Cloud request failures
+
+Hosted Box API errors carry a `code`. Gateway timeouts can arrive without one.
+Check the code before retrying a write. A `503 idempotency_outcome_unknown`
+means the operation may have taken effect. Keep the original key and check the
+resource before trying again. Temporary dependency outages carry `Retry-After`.
+
+A request for a Box in the error state (start, resume, command execution or
+attach) is answered by the cause recorded with the failure, not by the error
+state itself:
+
+| Recorded cause                                                                 | Status | `code`               | What to do                                        |
+| ------------------------------------------------------------------------------ | ------ | -------------------- | ------------------------------------------------- |
+| The platform job that moved the Box failed or timed out                        | 503    | `engine_unavailable` | Retry later; recover the Box if it stays in error |
+| The image could not be pulled because it is missing or private without a login | 422    | `image_pull_failed`  | Fix the image reference or add a registry login   |
+| The Box's own disk is full                                                     | 429    | `resource_exhausted` | Expand the disk or free space, then recover       |
+| A value the runtime refused                                                    | 400    | `invalid_argument`   | Read the message; it names the input              |
+| A state the caller must resolve first                                          | 409    | `invalid_state`      | Resolve the conflict, then retry                  |
+| Anything else                                                                  | 500    | `internal`           | Report it with the `request_id`                   |
+
+A failure recorded before causes were kept is read by what it has: an explained
+image pull failure is `image_pull_failed`, a failure marked recoverable is
+`resource_exhausted`, and anything else is `internal`.
+The API's answer, and the attach entry's refusal before the upgrade, also carry the
+Box's `recoverable` flag and its `boxId`. Preview forwards these fields, `progress`
+and `jobStatus` when supplied by the API. A failed deletion includes its job status
+when known. An active deletion returns `409 invalid_state` and a deleted Box returns
+`404 not_found`.
+
+Other codes keep one meaning everywhere:
+
+- `unauthenticated` (401) and `permission_denied` (403) are about credentials.
+  `not_found` (404) is also the answer for a resource the caller may not see.
+- `invalid_state` (409) also covers a change still in progress, an unsupported
+  state, a Box that has not cleared admission, or an active attach on the same
+  session. `already_exists` (409) is a name or key that is taken.
+- `timeout` (408 for a Box readiness wait, 504 for an upstream or attach deadline),
+  `upstream_unavailable` (502 or 503), `database_error` (503)
+  and `engine_unavailable` (503) mean a dependency of the platform did not
+  answer in time, answered invalidly or is down. A connection failure with
+  no identifiable source returns `503 upstream_unavailable`.
+- `internal` (500) is a defect, and `config_error` (500) a wrong server setting.
+- `invalid_argument` also covers malformed JSON (400) and bodies above the parser limit (413).
+  Use POST for exec, signal and resize. Hosted exec rejects unsupported methods
+  with `405 invalid_argument` and `Allow: POST` before waking the Box.
+- `unsupported` means the parser cannot read the charset or content encoding
+  (415), or the Runner lacks a capability such as synchronous execution or TTY
+  resize (501). File transfers return `400 unsupported` when a container mount
+  hides the requested path. Choose a path outside the mount.
+
+Hosted Attach refusals before the upgrade use the same `ErrorResponse` as HTTP
+proxy failures. For example, a missing execution returns HTTP 404 with
+`{"error":"Not Found","message":"Execution not found","code":"not_found"}`.
+Clients that cannot read the body can use `X-BoxLite-Error-Code`.
+A reaped session is `410 session_reaped` and needs a new
+session. A request or an upgraded connection that outlives a gateway limit is
+answered `504` or closed by the gateway itself, so it carries no `code`.
+
 ## Error types
 
 BoxLite uses a centralized error enum with specific variants for different error categories.

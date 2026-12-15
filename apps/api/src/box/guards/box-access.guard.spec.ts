@@ -5,7 +5,19 @@
 
 import { BoxAccessGuard, BOX_ACCESS_SNAPSHOT } from './box-access.guard'
 
-describe('BoxAccessGuard runner snapshot', () => {
+describe('BoxAccessGuard', () => {
+  it('propagates lookup failures instead of hiding them behind a 404', async () => {
+    const failure = new Error('database unavailable')
+    const guard = new BoxAccessGuard({ getOrganizationId: jest.fn().mockRejectedValue(failure) } as never)
+    const request = { params: { boxId: 'box-1' }, user: { role: 'user', organizationId: 'org-1' } }
+    await expect(
+      guard.canActivate({
+        getHandler: () => jest.fn(),
+        switchToHttp: () => ({ getRequest: () => request }),
+      } as never),
+    ).rejects.toBe(failure)
+  })
+
   it('reuses the Box read for runner ownership and state reporting', async () => {
     const box = { id: 'box-1', runnerId: 'runner-1' }
     const boxService = {

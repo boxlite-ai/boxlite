@@ -87,8 +87,12 @@ func privateAuthProxyWithMembers(t *testing.T, members map[string]bool) (*Proxy,
 			if r.Header.Get("X-Forwarded-For") == "" {
 				t.Error("visitor IP missing from platform credential check")
 			}
+			if r.Header.Get("Authorization") == "Bearer invalid" {
+				apiFailure(w, 401, "unauthenticated", "invalid credential")
+				return
+			}
 			if r.Header.Get("Authorization") != "Bearer owner-key" {
-				w.WriteHeader(404)
+				apiFailure(w, 404, "not_found", "box not found")
 				return
 			}
 			_, _ = w.Write([]byte("true"))
@@ -111,11 +115,11 @@ func privateAuthProxyWithMembers(t *testing.T, members map[string]bool) (*Proxy,
 			return
 		}
 		if body.UserID != "" && members != nil && !members[body.UserID] {
-			w.WriteHeader(403)
+			apiFailure(w, 404, "not_found", "box not found")
 			return
 		}
 		if body.Token != nil && !grant.IsPublic && *body.Token != privateTestToken {
-			w.WriteHeader(403)
+			apiFailure(w, 403, "", "Invalid tunnel token")
 			return
 		}
 		_ = json.NewEncoder(w).Encode(tunnelAccessGrant{*grant, boxBillingOwner{OrganizationID: "org-1"}})
@@ -194,12 +198,12 @@ func TestPrivateTunnelSessionScopeRenewalAndRevocation(t *testing.T) {
 		func() { grant.ID = session.Grant.ID; grant.Generation++ },
 	} {
 		mutate()
-		if err := p.authorizeTunnel(httptest.NewRecorder(), request(), grant.BoxID, grant.Port); err == nil || err.status != 401 {
+		if err := p.authorizeTunnel(httptest.NewRecorder(), request(), grant.BoxID, grant.Port); err == nil || err.StatusCode != 401 {
 			t.Fatalf("old session accepted: %v", err)
 		}
 	}
 	grant.Generation = 0
-	if err := p.authorizeTunnel(httptest.NewRecorder(), request(), grant.BoxID, grant.Port); err == nil || err.status != 404 {
+	if err := p.authorizeTunnel(httptest.NewRecorder(), request(), grant.BoxID, grant.Port); err == nil || err.StatusCode != 404 {
 		t.Fatalf("revoked tunnel accepted: %v", err)
 	}
 }
@@ -224,7 +228,7 @@ func TestPrivateTunnelRejectsInvalidExplicitCredentialsAndForeignOrigins(t *test
 			r := httptest.NewRequest(http.MethodGet, privateTestURL, nil)
 			r.AddCookie(cookie)
 			r.Header.Set(test.header, test.value)
-			if err := p.authorizeTunnel(httptest.NewRecorder(), r, grant.BoxID, grant.Port); err == nil || err.status != test.status {
+			if err := p.authorizeTunnel(httptest.NewRecorder(), r, grant.BoxID, grant.Port); err == nil || err.StatusCode != test.status {
 				t.Fatalf("expected %d, got %v", test.status, err)
 			}
 		})
@@ -233,7 +237,7 @@ func TestPrivateTunnelRejectsInvalidExplicitCredentialsAndForeignOrigins(t *test
 	grant.BoxID = "OtherBox1234"
 	r := httptest.NewRequest(http.MethodGet, "https://3000-OtherBox1234.proxy.test/", nil)
 	r.AddCookie(cookie)
-	if err := p.authorizeTunnel(httptest.NewRecorder(), r, grant.BoxID, grant.Port); err == nil || err.status != 401 {
+	if err := p.authorizeTunnel(httptest.NewRecorder(), r, grant.BoxID, grant.Port); err == nil || err.StatusCode != 401 {
 		t.Fatalf("cross-box session accepted: %v", err)
 	}
 }
@@ -320,7 +324,7 @@ func TestPrivateTunnelUserSessionRechecksMembershipOnEveryRequest(t *testing.T) 
 		t.Fatalf("member session rejected: %v", err)
 	}
 	delete(members, "member-user")
-	if err := p.authorizeTunnel(httptest.NewRecorder(), request(), grant.BoxID, grant.Port); err == nil || err.status != 401 {
+	if err := p.authorizeTunnel(httptest.NewRecorder(), request(), grant.BoxID, grant.Port); err == nil || err.StatusCode != 404 {
 		t.Fatalf("removed member kept access: %v", err)
 	}
 }
@@ -378,9 +382,78 @@ func TestPublicTunnelIgnoresAccessTokensAndPlatformCredentials(t *testing.T) {
 	}
 	grant.IsPublic = false
 	r := httptest.NewRequest(http.MethodGet, privateTestURL+repeated, nil)
-	if err := p.authorizeTunnel(httptest.NewRecorder(), r, grant.BoxID, grant.Port); err == nil || err.status != 400 {
+	if err := p.authorizeTunnel(httptest.NewRecorder(), r, grant.BoxID, grant.Port); err == nil || err.StatusCode != 400 {
 		t.Fatalf("private tunnel accepted a repeated token: %v", err)
 	}
+}
+
+func TestPlatformCredentialRefusalKeepsItsCategoryWhileCached(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		code   string
+	}{
+		{"invalid", http.StatusUnauthorized, "unauthenticated"},
+		{"hidden box", http.StatusNotFound, "not_found"},
+		{"denied", http.StatusForbidden, "permission_denied"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checks := 0
+			p := platformCheckProxy(t, func(w http.ResponseWriter, _ *http.Request) {
+				checks++
+				apiFailure(w, tc.status, tc.code, "refused")
+			})
+			for attempt := 1; attempt <= 2; attempt++ {
+				refusal := p.authorizeTunnelBearer(httptest.NewRequest(http.MethodGet, privateTestURL, nil), "AbCdEf123456", "Bearer revoked-key")
+				if refusal == nil || refusal.StatusCode != tc.status || refusal.Code != tc.code {
+					t.Fatalf("attempt %d: refusal = %+v, want %d %s", attempt, refusal, tc.status, tc.code)
+				}
+			}
+			if checks != 1 {
+				t.Fatalf("access check reached the API %d times, want 1: the refusal is cached", checks)
+			}
+		})
+	}
+}
+
+func TestPlatformCredentialCheckRetryBudget(t *testing.T) {
+	for _, tc := range []struct{ status, attempts int }{
+		{400, 1}, {429, 1}, {500, 1}, {503, 1}, {502, 3}, {504, 3},
+	} {
+		t.Run(http.StatusText(tc.status), func(t *testing.T) {
+			checks := 0
+			p := platformCheckProxy(t, func(w http.ResponseWriter, _ *http.Request) {
+				checks++
+				apiFailure(w, tc.status, "upstream_unavailable", "access unavailable")
+			})
+			refusal := p.authorizeTunnelBearer(httptest.NewRequest(http.MethodGet, privateTestURL, nil), "AbCdEf123456", "Bearer owner-key")
+			if refusal == nil || checks != tc.attempts {
+				t.Fatalf("HTTP %d: refusal %v after %d attempts, want %d", tc.status, refusal, checks, tc.attempts)
+			}
+		})
+	}
+}
+
+// platformCheckProxy fakes an API that declares the tunnel and answers the
+// platform credential check with check.
+func platformCheckProxy(t *testing.T, check http.HandlerFunc) *Proxy {
+	t.Helper()
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/access"):
+			check(w, r)
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/tunnels/3000/access"):
+			_ = json.NewEncoder(w).Encode(tunnelAccessGrant{tunnelGrant{ID: "private", BoxID: "AbCdEf123456", Port: 3000, Generation: 1}, boxBillingOwner{OrganizationID: "org-1"}})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(api.Close)
+	p := newTunnelProxy(t, http.StatusOK)
+	cfg := apiclient.NewConfiguration()
+	cfg.Servers[0].URL = api.URL
+	p.apiclient = apiclient.NewAPIClient(cfg)
+	return p
 }
 
 func TestRepeatedAccessTokenIsLeftToTunnelPolicy(t *testing.T) {

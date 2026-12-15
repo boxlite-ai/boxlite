@@ -267,16 +267,21 @@ describe('VolumeService validateVolumes query safety', () => {
     )
   })
 
-  it('still rejects a selected volume that is not ready', async () => {
-    const { service } = createService([{ id: 'uuid-1', name: 'my-data', state: VolumeState.PENDING_CREATE }])
-
-    await expect(service.validateVolumes('org-1', ['my-data'])).rejects.toThrow('not in a ready state')
+  it.each([
+    [VolumeState.PENDING_CREATE, 409, 'invalid_state'],
+    [VolumeState.ERROR, 503, 'engine_unavailable'],
+  ] as const)('rejects a selected volume in %s', async (state, status, code) => {
+    const { service } = createService([{ id: 'uuid-1', name: 'my-data', state }])
+    await expect(service.validateVolumes('org-1', ['my-data'])).rejects.toMatchObject({ status, response: { code } })
   })
 
   it('rejects a selector that matches nothing', async () => {
     const { service } = createService([])
 
-    await expect(service.validateVolumes('org-1', ['missing'])).rejects.toThrow("Volume 'missing' not found")
+    await expect(service.validateVolumes('org-1', ['missing'])).rejects.toMatchObject({
+      status: 404,
+      response: { code: 'not_found', message: "Volume 'missing' not found" },
+    })
   })
 })
 

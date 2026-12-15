@@ -39,6 +39,7 @@ describe('MaintenanceMiddleware', () => {
       expect.objectContaining({
         statusCode: 503,
         error: 'Service Unavailable',
+        code: 'upstream_unavailable',
         message: expect.stringContaining('https://status.boxlite.ai'),
       }),
     )

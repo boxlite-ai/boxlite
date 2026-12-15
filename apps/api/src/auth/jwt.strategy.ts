@@ -4,14 +4,21 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { ForbiddenException, Injectable, Logger, UnauthorizedException } from '@nestjs/common'
+import {
+  ForbiddenException,
+  Injectable,
+  Logger,
+  ServiceUnavailableException,
+  UnauthorizedException,
+} from '@nestjs/common'
 import { PassportStrategy } from '@nestjs/passport'
 import { ExtractJwt, Strategy } from 'passport-jwt'
-import { passportJwtSecret } from 'jwks-rsa'
+import { JwksError, passportJwtSecret } from 'jwks-rsa'
 import { createRemoteJWKSet, JWTPayload, jwtVerify } from 'jose'
 import { UserService } from '../user/user.service'
 import { AuthContext } from '../common/interfaces/auth-context.interface'
 import { Request } from 'express'
+import { isUnreachable } from '../exceptions/dependency-outage.exception'
 import { CustomHeaders } from '../common/constants/header.constants'
 import { LoginEventRecorder } from './login-event.recorder'
 import { TypedConfigService } from '../config/typed-config.service'
@@ -50,6 +57,18 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
         rateLimit: true,
         jwksRequestsPerMinute: 5,
         jwksUri: options.jwksUri,
+        // passport-jwt passes signing-key provider failures to the guard as strategy info.
+        handleSigningKeyError: (error, cb) => {
+          if (error?.name === 'SigningKeyNotFoundError') return cb(null)
+          cb(
+            error instanceof JwksError || error instanceof SyntaxError || isUnreachable(error)
+              ? new ServiceUnavailableException({
+                  message: 'The identity provider is unavailable.',
+                  code: 'upstream_unavailable',
+                })
+              : error,
+          )
+        },
       }),
       jwtFromRequest: ExtractJwt.fromAuthHeaderAsBearerToken(),
       audience: options.audience,

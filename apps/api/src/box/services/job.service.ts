@@ -171,7 +171,7 @@ export class JobService implements OnModuleDestroy {
         'Job creation failed',
       )
       if (type === JobType.CREATE_BOX) {
-        throw new ServiceUnavailableException('Could not create box job')
+        throw new ServiceUnavailableException({ message: 'Could not create box job', code: 'upstream_unavailable' })
       }
       throw error
     }
@@ -600,7 +600,10 @@ export class JobService implements OnModuleDestroy {
     if (this.destroyed) {
       // No flush will ever run again: settle immediately instead of queueing a
       // waiter that onModuleDestroy would otherwise have to reject.
-      throw new ServiceUnavailableException(`Job status flush stopped for job ${rawJobId}`)
+      throw new ServiceUnavailableException({
+        message: `Job status flush stopped for job ${rawJobId}`,
+        code: 'upstream_unavailable',
+      })
     }
     if (!isUUID(rawJobId)) {
       throw new NotFoundException(`Job with ID ${rawJobId} not found`)
@@ -692,7 +695,12 @@ export class JobService implements OnModuleDestroy {
     // them instead of leaving their HTTP requests and spans open forever.
     for (const [jobId, waiters] of this.pendingRunnerStatusUpdates) {
       for (const waiter of waiters) {
-        waiter.reject(new ServiceUnavailableException(`Job status flush stopped for job ${jobId}`))
+        waiter.reject(
+          new ServiceUnavailableException({
+            message: `Job status flush stopped for job ${jobId}`,
+            code: 'upstream_unavailable',
+          }),
+        )
       }
     }
     this.pendingRunnerStatusUpdates.clear()
@@ -1068,7 +1076,12 @@ export class JobService implements OnModuleDestroy {
           await this.updateJobStatus(
             job.id,
             JobStatus.FAILED,
-            `Job timed out - no update received for ${DEFAULT_STALE_TIMEOUT_MINUTES} minutes`,
+            JSON.stringify({
+              errorReason: `Job timed out - no update received for ${DEFAULT_STALE_TIMEOUT_MINUTES} minutes`,
+              recoverable: false,
+              code: 'engine_unavailable',
+              runnerReported: false,
+            }),
           )
 
           this.logger.warn(
