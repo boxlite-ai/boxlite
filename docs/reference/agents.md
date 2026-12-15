@@ -123,15 +123,21 @@ or `turn.interrupt()` to request cancellation, then wait for the outcome.
 
 To resume, use `await box.agents.get(agent_id)` on the original Box.
 The `codex_` prefix selects the service. The native thread must exist in
-that Box. A missing thread returns 404. An empty thread may not survive
+that Box. If the thread is missing, Python raises `boxlite.errors.NotFoundError`
+and the REST endpoint returns HTTP 404. An empty thread may not survive
 a restart. Managed Codex access after migration or checkpoint restore is
 [unsupported](https://github.com/boxlite-ai/boxlite/issues/3548).
 
 If a Codex protocol request times out after 30 seconds, the adapter closes
-the connection and its event streams. Get the agent again by ID and open a
-new stream. The task may already have run. Check the turn by ID if known
-before deciding whether to send again. A caller's shorter wait timeout
-does not retire the connection.
+the connection and its event streams. A shorter caller-side wait timeout
+leaves the connection open.
+
+- If `thread/start` times out during `box.agents.create("codex")`, creation
+  may have succeeded. The SDK received no Agent ID, so it cannot reopen
+  that thread by ID. Retrying Create may create a second thread.
+- If you already have the Agent ID, call `await box.agents.get(agent_id)`
+  and open a new stream. The task may already have run. Check the turn by
+  ID if known before deciding whether to send again.
 
 The internal WebSocket accepts up to 64 MiB per frame and per message.
 Reading or resuming a long thread can exceed that limit because Codex

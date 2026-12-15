@@ -136,3 +136,65 @@ fn incomplete_history_and_unknown_notifications_are_not_answers() {
     assert_eq!(state.result.unwrap().text.as_deref(), Some("answer"));
     assert!(protocol::event(&json!({"method":"unknown","params":{"threadId":THREAD}})).is_none());
 }
+
+#[tokio::test]
+async fn historical_lookup_cannot_reactivate_a_completed_turn() {
+    let (client, mut socket) = pair().await;
+    let session = Session::new(
+        client,
+        json!({"thread":{"id":THREAD}}),
+        None,
+        Default::default(),
+    )
+    .unwrap();
+    let mut events = session.client.subscribe().unwrap();
+    session.client.started("recent");
+    write(
+        &mut socket,
+        json!({"method":"turn/completed","params":{
+        "threadId":THREAD,"turn":{"id":"recent","status":"completed"}}}),
+    )
+    .await;
+    assert_eq!(events.recv().await.unwrap().kind, "turn/completed");
+    assert_eq!(session.client.active(), None);
+
+    let history = async {
+        let read = receive(&mut socket, "thread/read").await;
+        write(
+            &mut socket,
+            json!({"id":read["id"],"result":{"thread":{"id":THREAD,
+            "turns":[{"id":"older","status":"completed","items":[]}]}}}),
+        )
+        .await;
+    };
+    let (old, ()) = tokio::join!(session.turn("older"), history);
+    assert_eq!(old.unwrap().status, AgentTurnStatus::Completed);
+
+    // Apply the stale in-progress snapshot after the completion and history read.
+    session.client.started("recent");
+    assert_eq!(session.client.active(), None);
+    session.client.started("next");
+    session.client.started("recent");
+    assert_eq!(session.client.active().as_deref(), Some("next"));
+}
+
+#[tokio::test]
+async fn late_starts_ignore_multiple_completions_and_duplicate_notifications() {
+    let (client, mut socket) = pair().await;
+    client.bind(THREAD);
+    let mut events = client.subscribe().unwrap();
+    for id in ["first", "second", "second"] {
+        write(
+            &mut socket,
+            json!({"method":"turn/completed","params":{
+            "threadId":THREAD,"turn":{"id":id,"status":"completed"}}}),
+        )
+        .await;
+        assert_eq!(events.recv().await.unwrap().turn_id.as_deref(), Some(id));
+    }
+    client.started("first");
+    assert_eq!(client.active(), None);
+    client.started("third");
+    client.started("second");
+    assert_eq!(client.active().as_deref(), Some("third"));
+}

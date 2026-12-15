@@ -342,7 +342,7 @@ impl AgentBackend for Session {
             .await?;
         let state = protocol::lookup(&self.agent, &result["thread"], id)?;
         if state.result.is_some() {
-            self.client.finished(id);
+            self.client.reconcile_finished_turn(id);
         }
         Ok(state)
     }

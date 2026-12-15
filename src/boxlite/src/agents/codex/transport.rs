@@ -1,7 +1,7 @@
 //! One authenticated JSON-RPC connection. The reader stays live while a Send
 //! waits for admission, so deltas can precede the turn/start response.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -25,6 +25,7 @@ use crate::{BoxliteError, BoxliteResult};
 const PORT: u16 = 47098;
 const TIMEOUT: Duration = Duration::from_secs(30);
 const LIMIT: usize = 64;
+const RECENT_COMPLETIONS: usize = 64;
 const MAX_MESSAGE_BYTES: usize = 64 << 20;
 
 type Reply = oneshot::Sender<BoxliteResult<Value>>;
@@ -47,12 +48,12 @@ pub(super) struct Client {
 struct Activity {
     thread: Option<String>,
     active: Option<String>,
-    completed: Option<String>,
+    completed: VecDeque<String>,
 }
 
 impl Activity {
     fn started(&mut self, id: &str) {
-        if self.completed.as_deref() != Some(id) {
+        if !self.completed.iter().any(|done| done == id) {
             self.active = Some(id.to_owned());
         }
     }
@@ -61,7 +62,15 @@ impl Activity {
         if self.active.as_deref() == Some(id) {
             self.active = None;
         }
-        self.completed = Some(id.to_owned());
+        // Late start replies and resume snapshots can trail completion events.
+        // Keep a bounded window without letting duplicate events evict other IDs.
+        if self.completed.iter().any(|done| done == id) {
+            return;
+        }
+        if self.completed.len() == RECENT_COMPLETIONS {
+            self.completed.pop_front();
+        }
+        self.completed.push_back(id.to_owned());
     }
 }
 
@@ -154,8 +163,12 @@ impl Client {
         self.activity.lock().started(id);
     }
 
-    pub(super) fn finished(&self, id: &str) {
-        self.activity.lock().finished(id);
+    pub(super) fn reconcile_finished_turn(&self, id: &str) {
+        let mut activity = self.activity.lock();
+        // Reading unrelated history must not displace live completion events.
+        if activity.active.as_deref() == Some(id) {
+            activity.finished(id);
+        }
     }
 
     pub(super) fn subscribed(&self) -> bool {
