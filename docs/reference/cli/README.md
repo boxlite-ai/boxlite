@@ -45,6 +45,7 @@ For a quick start, see [`src/cli/README.md`](../../../src/cli/README.md).
   - [`boxlite ssh`](#boxlite-ssh)
   - [`boxlite agent`](#boxlite-agent)
   - [`boxlite serve`](#boxlite-serve)
+  - [`boxlite mount`](#boxlite-mount)
   - [`boxlite volume`](#boxlite-volume)
   - [`boxlite domain`](#boxlite-domain)
   - [`boxlite completion`](#boxlite-completion)
@@ -180,7 +181,7 @@ Commands without shared options omit the global section.
 | `OIDC_CLIENT_ID` | `auth login` | OIDC client-id fallback after an explicit flag and server discovery |
 | `OIDC_AUDIENCE` | `auth login` | OIDC audience fallback after an explicit flag and server discovery |
 | `BOXLITE_LOG_FILE` | logging | Explicit JSON log-file path for any command; a bare filename is relative to the current directory. `serve` otherwise logs to `<BOXLITE_HOME>/logs/serve.log`. |
-| `BOXLITE_EXPERIMENTAL` | `run`, `create` | Comma-separated RC features: `custom-kernel`, `nested-virtualization`, `native-vmm` |
+| `BOXLITE_EXPERIMENTAL` | `run`, `create`, `mount`, `serve` | Comma-separated RC features: `custom-kernel`, `nested-virtualization`, `native-vmm`; mounts require `native-vmm` |
 | `BOXLITE_RECONNECT_GRACE` | `serve` | Reconnect grace before SIGHUP; default `5m` |
 | `BOXLITE_SHUTDOWN_GRACE` | `serve` | Grace between shutdown escalation stages; default `30s` |
 | `BOXLITE_MAX_SESSION_LIFETIME` | `serve` | Session hard cap; default `24h` |
@@ -1263,6 +1264,61 @@ BOXLITE_SERVE_API_KEY="$KEY" boxlite serve --host 0.0.0.0
 
 ---
 
+### `boxlite mount`
+
+**Synopsis:** `boxlite mount <add|rm|ls|inspect> BOX [OPTIONS]`
+
+Manage directory mounts on a Linux x86_64 native Box with
+`BOXLITE_EXPERIMENTAL=native-vmm`. The command is hidden from help and
+completion until opted in.
+
+```bash
+export BOXLITE_EXPERIMENTAL=native-vmm,custom-kernel
+boxlite mount add mybox --type bind --source /srv/project --box-path /work --read-only
+boxlite mount add mybox --type volume --source data --box-path /data
+boxlite mount ls mybox --format json
+boxlite mount inspect mybox --box-path /work --format json
+boxlite mount rm mybox --box-path /work
+```
+
+`add` requires `--type TYPE`, `--source SOURCE` and a `--target CONTAINER_PATH`
+(`--box-path` is also accepted). `--type volume` takes a local volume's ID or name
+in `--source`; `--type bind` takes a host directory. `--sub-path SUB_PATH` mounts
+one directory of the volume instead of the whole volume. It needs `--type volume`,
+so `--type bind` with `--sub-path` fails before any Box is resolved. The directory
+must be relative and contain neither `..` nor a
+symbolic link; a malformed one fails with `InvalidArgument`. A missing directory
+fails with `NotFound`, a symbolic link or a non-directory component with
+`InvalidArgument`, and any other filesystem error, such as an unreadable
+directory, with `Storage`. A volume mounts at one target of a Box: a second
+mount of it fails with `InvalidState` until the first is removed, so mount one
+of its directories in place of the whole-volume mount:
+
+```bash
+boxlite exec mybox -- mkdir -p /data/team/backend
+boxlite mount rm mybox --box-path /data
+boxlite mount add mybox --type volume --source data --sub-path team/backend --target /backend
+```
+
+Mounts are writable by default; `--read-only` denies writes. `rm` and `inspect`
+require `--target` or its `--box-path` alias. `ls` and `inspect` accept `--format table|json|yaml`
+(default `table`). The table's SOURCE column shows `volume:<id>` for a volume;
+JSON retains `managed_volume`, its `sub_path`, and an empty `source`. JSON inspection of a missing
+target returns `null`; removal of a missing target fails with `NotFound`.
+
+All four operations leave a stopped Box stopped. An add saves `configured` for
+its next start; a running add returns `mounted` after guest confirmation.
+Other current-run progress is `preparing` or `detaching`. Removal drops the
+declaration and, on a running Box, lazily detaches the directory while keeping
+open references usable.
+
+Local and `--url` connections use the same commands. For REST, `--source`
+names a directory on the server host and `--volume` selects a volume in the
+server's local volume store. The server runtime must enable `native-vmm`.
+See the [CLI example](../../../src/cli/README.md#runtime-directory-mounts-release-candidate).
+
+---
+
 ### `boxlite volume`
 
 **Synopsis:** `boxlite volume <create|ls|get|rm>`
@@ -1425,9 +1481,10 @@ Used by `run` and `create` (defined in `src/cli/src/cli.rs`).
 | `--volume VOLUME` | `-v` | Mount a volume; repeatable (see [Volume Mount Syntax](#volume-mount-syntax)) |
 | `--mount type=volume,source=NAME,target=PATH[,readonly][,sub_path=DIR]` | — | Typed managed-volume mount; mutually exclusive with `-v` |
 
-`sub_path` selects an existing directory inside the volume and rejects absolute paths, `..`, and
-symlinks. Reusing the same canonical volume id twice in one box is rejected; use a different box or
-volume for each mount declaration.
+`sub_path` rejects absolute paths, `..`, and symlinks. Local `boxlite serve` requires the directory
+to exist; cloud read-write mounts create it, while cloud read-only mounts require it and never
+write to the volume. Reusing the same canonical volume id twice in one box is rejected; use a
+different box or volume for each mount declaration.
 
 ### `NetworkFlags`
 

@@ -22,23 +22,15 @@ use std::sync::{Arc, RwLock, Weak};
 use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 
-fn litebox_from_impl(box_impl: SharedBoxImpl) -> LiteBox {
-    // Every handle this runtime hands out starts following its box's main
-    // command, if the box is running and nobody is following it yet.
-    //
-    // `start()` arms the watcher for boxes *we* start. This covers the ones we
-    // merely adopt — recovered from a previous process, already Running with a
-    // live shim. That is what a long-lived runtime meets on every restart
-    // (`boxlite serve`, the cloud), and without it such a box would run to
-    // completion entirely unobserved and be reported Running forever: exactly
-    // the lie the watcher exists to stop telling.
-    box_impl.arm_watcher(None);
+fn litebox_from_impl(box_impl: SharedBoxImpl) -> BoxliteResult<LiteBox> {
+    // Startup recovery, fresh boot and handle handout share one watcher per run.
+    box_impl.watch_running_box()?;
 
     let box_backend: Arc<dyn crate::runtime::backend::BoxBackend> = box_impl.clone();
     let network_backend: Arc<dyn crate::runtime::backend::BoxNetworkBackend> = box_impl.clone();
     let snapshot_backend: Arc<dyn crate::runtime::backend::SnapshotBackend> =
         Arc::new(LocalSnapshotBackend::new(box_impl));
-    LiteBox::new(box_backend, network_backend, snapshot_backend)
+    Ok(LiteBox::new(box_backend, network_backend, snapshot_backend))
 }
 
 /// Record that the box's main command is over, taking its exit code from the
@@ -126,6 +118,7 @@ pub struct RuntimeImpl {
     /// Acquire this BEFORE accessing box_manager/image_manager
     /// when you need atomicity across multiple operations.
     pub(crate) sync_state: RwLock<SynchronizedState>,
+    pub(crate) watchers: Arc<crate::litebox::BoxWatchers>,
 
     // ========================================================================
     // COORDINATION REQUIRED: Acquire sync_state lock for multi-step operations
@@ -320,10 +313,11 @@ impl RuntimeImpl {
         // that per-box removal never saw).
         crate::net::socket_path::BoxSockets::sweep_stale();
 
-        let db = Database::open(&layout.db_dir().join("boxlite.db")).map_err(|e| {
+        let db_path = layout.db_path();
+        let db = Database::open(&db_path).map_err(|e| {
             BoxliteError::Storage(format!(
                 "Failed to initialize database at {}: {}",
-                layout.db_dir().join("boxlite.db").display(),
+                db_path.display(),
                 e
             ))
         })?;
@@ -394,6 +388,7 @@ impl RuntimeImpl {
                 active_boxes_by_id: HashMap::new(),
                 active_boxes_by_name: HashMap::new(),
             }),
+            watchers: Default::default(),
             box_manager,
             local_volume_store,
             image_manager,
@@ -416,7 +411,11 @@ impl RuntimeImpl {
         tracing::debug!("initialized runtime");
 
         // Recover boxes from database
-        inner.recover_boxes()?;
+        for (bx, shim) in inner.recover_boxes()? {
+            inner
+                .watchers
+                .arm(&bx, &bx.state.read(), None, Some(shim))?;
+        }
 
         Ok(inner)
     }
@@ -573,7 +572,7 @@ impl RuntimeImpl {
             .boxes_created
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
-        Ok((litebox_from_impl(box_impl), true))
+        Ok((litebox_from_impl(box_impl)?, true))
     }
 
     /// Adopt a box found either by the initial lookup or duplicate-create recovery.
@@ -585,7 +584,7 @@ impl RuntimeImpl {
     ) -> BoxliteResult<(LiteBox, bool)> {
         Self::check_options_compatibility(requested, &config)?;
         let (box_impl, _) = self.get_or_create_box_impl(config, state);
-        Ok((litebox_from_impl(box_impl), false))
+        Ok((litebox_from_impl(box_impl)?, false))
     }
 
     /// Reject reuse when the request disagrees with the box's stored options.
@@ -668,7 +667,7 @@ impl RuntimeImpl {
                 && let Some(strong) = weak.upgrade()
             {
                 tracing::trace!(box_id = %box_id, "Found box in cache by ID");
-                return Ok(Some(litebox_from_impl(strong)));
+                return Ok(Some(litebox_from_impl(strong)?));
             }
 
             // Try as name
@@ -676,7 +675,7 @@ impl RuntimeImpl {
                 && let Some(strong) = weak.upgrade()
             {
                 tracing::trace!(name = %id_or_name, "Found box in cache by name");
-                return Ok(Some(litebox_from_impl(strong)));
+                return Ok(Some(litebox_from_impl(strong)?));
             }
         }
 
@@ -697,7 +696,7 @@ impl RuntimeImpl {
 
             let (box_impl, _) = self.get_or_create_box_impl(config, state);
             tracing::trace!(id_or_name = %id_or_name, "LiteBox created successfully");
-            return Ok(Some(litebox_from_impl(box_impl)));
+            return Ok(Some(litebox_from_impl(box_impl)?));
         }
 
         tracing::trace!(id_or_name = %id_or_name, "Box not found");
@@ -864,6 +863,7 @@ impl RuntimeImpl {
 
         // Cancel the shutdown token - marks shutdown and signals all in-flight operations
         self.shutdown_token.cancel();
+        self.watchers.reap_pending_exits();
 
         // Collect all active non-detached boxes
         let active_boxes: Vec<SharedBoxImpl> = {
@@ -947,6 +947,7 @@ impl RuntimeImpl {
             return;
         }
         self.shutdown_token.cancel();
+        self.watchers.reap_pending_exits();
         self.sync_cleanup_pending.store(false, Ordering::Release);
 
         let boxes = match self.box_manager.all_boxes(true) {
@@ -1005,8 +1006,11 @@ impl RuntimeImpl {
             if state.status != BoxStatus::Running {
                 continue;
             }
-            let Some(pid) = state.pid else { continue };
-            if !crate::util::is_process_alive(pid) {
+            let Some(run) = BoxRun::from_state(&state) else {
+                continue;
+            };
+            let pid = run.pid;
+            if self.watchers.exit_observed(&config.id, run) || !crate::util::is_process_alive(pid) {
                 continue;
             }
 
@@ -1127,7 +1131,7 @@ impl RuntimeImpl {
         self: &Arc<Self>,
         id: &BoxID,
         run: BoxRun,
-        event: BoxEvent,
+        event: BoxEvent<'_>,
     ) -> BoxliteResult<Option<crate::litebox::HealthStatus>> {
         if let Some(box_impl) = self.cached_box_impl(id) {
             // The facade owns its config and state; update_box still refreshes state
@@ -1220,7 +1224,7 @@ impl RuntimeImpl {
 
             // 4. GC each affected base (may cascade to parents)
             for base_id in affected_base_ids {
-                self.base_disk_mgr.try_gc_base(&base_id);
+                self.gc_removed_box_base(id, &base_id);
             }
 
             // Invalidate cache (removes from in-memory maps)
@@ -1248,6 +1252,62 @@ impl RuntimeImpl {
         Err(BoxliteError::NotFound(id.to_string()))
     }
 
+    /// Other boxes can fork or move a backing file between directories. Keep their
+    /// disk admissions stable from the first header read through the final unlink.
+    /// Removal owns the victim's admission; a busy clone keeps its creator's admission
+    /// through registration, even if its client has dropped the request.
+    fn gc_removed_box_base(&self, removed: &BoxID, base_id: &crate::BaseDiskID) {
+        let store = self.base_disk_mgr.store();
+        if store.has_dependents(base_id).unwrap_or(true) {
+            return;
+        }
+        let Ok(Some(base)) = store.find_by_id(base_id) else {
+            return;
+        };
+
+        let disk_admissions = || -> Option<Vec<_>> {
+            let mut admissions: Vec<_> = self
+                .box_manager
+                .all_boxes(true)
+                .ok()?
+                .into_iter()
+                .filter(|(config, _)| &config.id != removed)
+                .map(|(config, state)| Some((config.id, state.lock_id?)))
+                .collect::<Option<_>>()?;
+            if let Some(creator) = admissions
+                .iter()
+                .position(|(id, _)| id.as_str() == base.source_box_id())
+            {
+                admissions.swap(0, creator);
+            }
+            Some(admissions)
+        };
+        let Some(admissions) = disk_admissions() else {
+            return;
+        };
+        let Some(lockers) = admissions
+            .iter()
+            .map(|(_, id)| self.disk_lock_manager.retrieve(*id).ok())
+            .collect::<Option<Vec<_>>>()
+        else {
+            return;
+        };
+        let Some(_guards) = lockers
+            .iter()
+            .map(|locker| crate::lock::ReadLockGuard::try_new(locker.as_ref()))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return;
+        };
+
+        // A clone can commit or a lock ID can be recycled while acquiring the guards.
+        if disk_admissions().as_ref() != Some(&admissions) {
+            return;
+        }
+        let boxes_dir = self.layout.boxes_dir();
+        self.base_disk_mgr.try_gc_base(base_id, &boxes_dir);
+    }
+
     /// Caller must hold this box's lifecycle and disk write admissions and pass
     /// its refreshed config/state and the admitted lock ID.
     pub(crate) fn remove_box_holding_admissions(
@@ -1267,15 +1327,28 @@ impl RuntimeImpl {
                 // detached box's inner pid-ns tree (inner bwrap + shim + VM) —
                 // which a single-pid kill misses, since #851 stopped tying
                 // detached boxes to the launcher's lifetime.
-                if let Some(pid) = state.pid {
+                let run = BoxRun::from_state(&state);
+                let observed = run.filter(|&run| self.watchers.exit_observed(id, run));
+                let stopped = if observed.is_some() {
+                    crate::jailer::reap_box(id);
+                    true
+                } else if let Some(pid) = state.pid {
                     tracing::info!(box_id = %id, pid = pid, "Force stopping box process tree");
                     let mut handler = ShimHandler::from_pid(pid, config.id.clone());
-                    let _ = handler.stop();
-                }
+                    handler.stop().is_ok()
+                } else {
+                    false
+                };
                 // Update status to stopped and save
                 state.set_status(BoxStatus::Stopped);
                 state.set_pid(None);
                 self.box_manager.save_box(id, &state)?;
+                if let Some(run) = observed {
+                    self.watchers.reap_committed_exit(id, run);
+                }
+                if stopped && let Some(run) = run {
+                    self.watchers.cancel(id, run);
+                }
             } else {
                 // Non-force mode: error on active box
                 return Err(BoxliteError::InvalidState(format!(
@@ -1318,7 +1391,7 @@ impl RuntimeImpl {
 
         // 4. GC each affected base (may cascade to parents)
         for base_id in affected_base_ids {
-            self.base_disk_mgr.try_gc_base(&base_id);
+            self.gc_removed_box_base(id, &base_id);
         }
 
         // Delete box directory + its socket binding symlink
@@ -1541,8 +1614,10 @@ impl RuntimeImpl {
     }
 
     /// Recover boxes from persistent storage on runtime startup.
-    fn recover_boxes(&self) -> BoxliteResult<()> {
-        use crate::util::{PidFileReader, ProcessIdentity};
+    fn recover_boxes(
+        self: &Arc<Self>,
+    ) -> BoxliteResult<Vec<(SharedBoxImpl, crate::util::PidRecord)>> {
+        use crate::util::PidFileReader;
 
         // Check for system reboot and reset active boxes
         self.box_manager.check_and_handle_reboot()?;
@@ -1661,6 +1736,7 @@ impl RuntimeImpl {
             }
         }
 
+        let mut watchers = Vec::new();
         for (config, mut state) in persisted {
             let box_id = &config.id;
             let original_status = state.status;
@@ -1677,50 +1753,23 @@ impl RuntimeImpl {
             let exit_path = box_layout.exit_file_path();
             let had_stale_exit = exit_path.exists();
 
-            // Truth-source precedence: a live shim (ProcessIdentity) is
-            // ground truth. The exit file is at-best an artifact of a past
-            // lifecycle, so it only matters when no shim is alive.
-            match PidFileReader::at(&pid_path).process_identity() {
-                ProcessIdentity::Verified(pid) => {
-                    state.adopt_recovered_shim(pid);
-                    // Live shim wins — archive any prior-lifecycle exit
-                    // file so the next crash gets the canonical slot.
+            let shim = PidFileReader::at(&pid_path)
+                .live_shim()
+                .map(|record| record.identity());
+            match shim {
+                Some(record) => {
+                    state.adopt_recovered_shim(record.pid);
                     if had_stale_exit {
                         stash_exit_file(&box_layout);
-                        tracing::warn!(
-                            box_id = %box_id,
-                            pid,
-                            "Stale exit file alongside live shim; stashed to exit.previous \
-                             (post-start cleanup may have been skipped or external interference)"
-                        );
+                        tracing::warn!(box_id = %box_id, pid = record.pid, "Stashed exit file from an earlier lifecycle");
                     }
-                    tracing::info!(
-                        box_id = %box_id,
-                        pid,
-                        "Recovered running box from PID file"
-                    );
-                }
-                ProcessIdentity::Legacy(pid) => {
-                    // Pre-fingerprint PID file. Adopt the live PID so VMs
-                    // aren't lost on upgrade; the next stop/start writes a
-                    // two-line file and the fingerprint check takes over.
-                    state.adopt_recovered_shim(pid);
-                    if had_stale_exit {
-                        stash_exit_file(&box_layout);
-                        tracing::warn!(
-                            box_id = %box_id,
-                            pid,
-                            "Stale exit file alongside live (legacy) shim; stashed to exit.previous"
-                        );
+                    if record.start_time.is_none() {
+                        tracing::warn!(box_id = %box_id, pid = record.pid, "Recovered legacy shim without a start-time fingerprint");
+                    } else {
+                        tracing::info!(box_id = %box_id, pid = record.pid, "Recovered running box from PID file");
                     }
-                    tracing::warn!(
-                        box_id = %box_id,
-                        pid,
-                        "Recovered legacy box without start-time fingerprint; \
-                         restart to upgrade"
-                    );
                 }
-                ProcessIdentity::Absent => {
+                None => {
                     // PID is dead or missing — clean the stale PID file.
                     let _ = std::fs::remove_file(&pid_path);
 
@@ -1775,6 +1824,10 @@ impl RuntimeImpl {
             {
                 self.box_manager.save_box(box_id, &state)?;
             }
+            if let Some(shim) = shim {
+                let (bx, _) = self.get_or_create_box_impl(config, state);
+                watchers.push((bx, shim));
+            }
         }
 
         // GC unreferenced guest rootfs entries
@@ -1790,7 +1843,7 @@ impl RuntimeImpl {
         }
 
         tracing::info!("Box recovery complete");
-        Ok(())
+        Ok(watchers)
     }
 
     /// Scan filesystem for orphaned box directories and remove them.
@@ -2041,17 +2094,23 @@ async fn sanitize_local_options(
 
 #[async_trait::async_trait]
 impl super::backend::RuntimeBackend for LocalRuntime {
-    async fn create(&self, options: BoxOptions, name: Option<String>) -> BoxliteResult<LiteBox> {
-        let options = sanitize_local_options(&self.0.experimental_features, options).await?;
+    async fn create(
+        &self,
+        options: crate::CreateBoxOptions,
+        name: Option<String>,
+    ) -> BoxliteResult<LiteBox> {
+        let options =
+            sanitize_local_options(&self.0.experimental_features, options.try_into()?).await?;
         self.0.create(options, name).await
     }
 
     async fn get_or_create(
         &self,
-        options: BoxOptions,
+        options: crate::CreateBoxOptions,
         name: Option<String>,
     ) -> BoxliteResult<(LiteBox, bool)> {
-        let options = sanitize_local_options(&self.0.experimental_features, options).await?;
+        let options =
+            sanitize_local_options(&self.0.experimental_features, options.try_into()?).await?;
         self.0.get_or_create(options, name).await
     }
 
@@ -2232,6 +2291,7 @@ impl Drop for RuntimeImpl {
         // The synchronous path also retries cleanup deferred by a busy box.
         // shutdown_sync() logs per-box when it actually stops something.
         self.shutdown_sync();
+        self.watchers.runtime_dropped.cancel();
     }
 }
 
@@ -2241,6 +2301,8 @@ impl Drop for RuntimeImpl {
 
 #[cfg(test)]
 mod tests {
+    mod watcher_recovery;
+
     use super::*;
     use crate::experimental::custom_kernel::KernelOptions;
     use crate::litebox::config::{BoxConfig, ContainerRuntimeConfig};
@@ -2351,7 +2413,7 @@ mod tests {
                 cpus: Some(cpus),
                 ..Default::default()
             };
-            let error = RuntimeBackend::create(&local, options, Some(name.clone()))
+            let error = RuntimeBackend::create(&local, options.into_entries(), Some(name.clone()))
                 .await
                 .err()
                 .expect("cpus outside 0.125..=16 must be rejected at create");
@@ -2376,7 +2438,7 @@ mod tests {
                 cpus,
                 ..Default::default()
             };
-            RuntimeBackend::create(&local, options, None)
+            RuntimeBackend::create(&local, options.into_entries(), None)
                 .await
                 .unwrap_or_else(|error| panic!("cpus {cpus:?} must be accepted: {error}"));
         }
@@ -2401,16 +2463,23 @@ mod tests {
             ..Default::default()
         };
 
-        let (_, created) =
-            RuntimeBackend::get_or_create(&local, request(), Some("legacy".to_string()))
-                .await
-                .expect("an existing box is reused whatever cpus it was created with");
+        let (_, created) = RuntimeBackend::get_or_create(
+            &local,
+            request().into_entries(),
+            Some("legacy".to_string()),
+        )
+        .await
+        .expect("an existing box is reused whatever cpus it was created with");
         assert!(!created);
 
-        let error = RuntimeBackend::get_or_create(&local, request(), Some("fresh".to_string()))
-            .await
-            .err()
-            .expect("a new box beyond the guest kernel's vCPUs must be rejected");
+        let error = RuntimeBackend::get_or_create(
+            &local,
+            request().into_entries(),
+            Some("fresh".to_string()),
+        )
+        .await
+        .err()
+        .expect("a new box beyond the guest kernel's vCPUs must be rejected");
         assert!(
             matches!(error, BoxliteError::InvalidArgument(_)),
             "{error:?}"
@@ -2720,7 +2789,8 @@ mod tests {
                 volumes: vec![VolumeSpec::managed_volume("workspace", "/workspace")],
                 auto_delete: Some(0),
                 ..Default::default()
-            },
+            }
+            .into_entries(),
             None,
         )
         .await
@@ -2746,7 +2816,8 @@ mod tests {
                 ],
                 auto_delete: Some(0),
                 ..Default::default()
-            },
+            }
+            .into_entries(),
             None,
         )
         .await
@@ -2765,7 +2836,8 @@ mod tests {
                 ],
                 auto_delete: Some(0),
                 ..Default::default()
-            },
+            }
+            .into_entries(),
             None,
         )
         .await
@@ -2797,17 +2869,22 @@ mod tests {
     async fn get_or_create_adopts_an_existing_box_despite_a_pre_rule_secret() {
         let (runtime, _dir) = create_test_runtime();
         let local = LocalRuntime(Arc::clone(&runtime));
-        RuntimeBackend::create(&local, BoxOptions::default(), Some("replayed".into()))
-            .await
-            .expect("create a box without secrets");
+        RuntimeBackend::create(
+            &local,
+            BoxOptions::default().into_entries(),
+            Some("replayed".into()),
+        )
+        .await
+        .expect("create a box without secrets");
 
         let options = BoxOptions {
             secrets: vec![secret_without_hosts()],
             ..Default::default()
         };
-        let (_, created) = RuntimeBackend::get_or_create(&local, options, Some("replayed".into()))
-            .await
-            .expect("adopting an existing box must not validate the request's secrets");
+        let (_, created) =
+            RuntimeBackend::get_or_create(&local, options.into_entries(), Some("replayed".into()))
+                .await
+                .expect("adopting an existing box must not validate the request's secrets");
         assert!(!created);
     }
 
@@ -2819,10 +2896,11 @@ mod tests {
             secrets: vec![secret_without_hosts()],
             ..Default::default()
         };
-        let error = RuntimeBackend::get_or_create(&local, options, Some("new-box".into()))
-            .await
-            .err()
-            .expect("a new box must hold to the secret rules");
+        let error =
+            RuntimeBackend::get_or_create(&local, options.into_entries(), Some("new-box".into()))
+                .await
+                .err()
+                .expect("a new box must hold to the secret rules");
         assert!(
             matches!(error, BoxliteError::InvalidArgument(_)),
             "{error:?}"
@@ -4376,10 +4454,13 @@ mod tests {
                 cpus: Some(saved_cpus),
                 ..Default::default()
             };
-            let (created, is_new) =
-                RuntimeBackend::get_or_create(&local, options.clone(), Some("fractional".into()))
-                    .await
-                    .unwrap();
+            let (created, is_new) = RuntimeBackend::get_or_create(
+                &local,
+                options.clone().into_entries(),
+                Some("fractional".into()),
+            )
+            .await
+            .unwrap();
             assert!(is_new);
             assert_eq!(created.info().await.unwrap().cpus, saved_cpus);
 
@@ -4389,7 +4470,8 @@ mod tests {
                     BoxOptions {
                         cpus,
                         ..options.clone()
-                    },
+                    }
+                    .into_entries(),
                     Some("fractional".into()),
                 )
                 .await
@@ -4410,7 +4492,8 @@ mod tests {
                 BoxOptions {
                     cpus: Some(1.5),
                     ..options
-                },
+                }
+                .into_entries(),
                 Some("fractional".into()),
             )
             .await

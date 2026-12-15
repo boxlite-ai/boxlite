@@ -18,22 +18,12 @@ import (
 	"github.com/boxlite-ai/runner/cmd/runner/config"
 )
 
-type sshEvidence struct {
-	inventoryRead chan struct{}
-}
+type sshEvidence struct{}
 
-func (s sshEvidence) ListInfo(context.Context) ([]boxlite.BoxInfo, error) {
-	if s.inventoryRead != nil {
-		select {
-		case s.inventoryRead <- struct{}{}:
-		default:
-		}
-		return nil, nil
-	}
-	return []boxlite.BoxInfo{{ID: "native", Name: "CloudBox1234", Running: true}}, nil
-}
-func (sshEvidence) TakeSSHUsage(context.Context, string) (*boxlite.SSHUsageBatch, error) {
-	return &boxlite.SSHUsageBatch{Events: []boxlite.SSHUsageEvent{{ID: "event-1", OccurredAtMS: 1234}}}, nil
+func (sshEvidence) WatchSSHUsage(ctx context.Context, _ string, receive func(*boxlite.SSHUsageBatch)) error {
+	receive(&boxlite.SSHUsageBatch{Events: []boxlite.SSHUsageEvent{{ID: "event-1", OccurredAtMS: 1234}}})
+	<-ctx.Done()
+	return ctx.Err()
 }
 
 func TestSSHUsageStartupDeliversEvidenceThroughReporter(t *testing.T) {
@@ -51,8 +41,9 @@ func TestSSHUsageStartupDeliversEvidenceThroughReporter(t *testing.T) {
 	}))
 	defer server.Close()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	stop := startSSHUsage(context.Background(), &config.Config{BoxliteApiUrl: server.URL, ApiToken: "test-token", SSHUsageEnabled: true}, sshEvidence{}, logger)
+	observe, stop := startSSHUsage(context.Background(), &config.Config{BoxliteApiUrl: server.URL, ApiToken: "test-token", SSHUsageEnabled: true}, sshEvidence{}, logger)
 	defer stop()
+	observe([]boxlite.BoxInfo{{ID: "native", Name: "CloudBox1234", Running: true}})
 	select {
 	case events := <-received:
 		if len(events) != 1 || events[0].ID != "event-1" || events[0].BoxID != "CloudBox1234" || events[0].Kind != featureusage.SSH || events[0].OccurredAt.UnixMilli() != 1234 {
@@ -68,20 +59,19 @@ func TestSSHUsageStartupDisablesInvalidOrAbsentConfiguration(t *testing.T) {
 		{SSHUsageEnabled: true},
 		{BoxliteApiUrl: "invalid", ApiToken: "test-token", SSHUsageEnabled: true},
 	} {
-		stop := startSSHUsage(context.Background(), &cfg, nil, slog.Default())
+		observe, stop := startSSHUsage(context.Background(), &cfg, nil, slog.Default())
+		if observe != nil {
+			t.Fatal("SSH usage enabled without valid configuration")
+		}
 		stop()
 	}
 }
 
 func TestSSHUsageStartupSkipsCollectionByDefault(t *testing.T) {
-	inventoryRead := make(chan struct{}, 1)
 	cfg := &config.Config{BoxliteApiUrl: "http://127.0.0.1", ApiToken: "test-token"}
-	stop := startSSHUsage(t.Context(), cfg, sshEvidence{inventoryRead: inventoryRead}, slog.Default())
+	observe, stop := startSSHUsage(t.Context(), cfg, sshEvidence{}, slog.Default())
 	defer stop()
-
-	select {
-	case <-inventoryRead:
-		t.Fatal("SSH usage collector read Box inventory without an explicit opt-in")
-	case <-time.After(time.Second):
+	if observe != nil {
+		t.Fatal("SSH usage enabled without opt-in")
 	}
 }

@@ -10,6 +10,7 @@ import { MCP_STRATEGY, type McpStrategy } from '@rekog/mcp-nest'
 import type { Request } from 'express'
 import { CombinedAuthGuard } from '../auth/combined-auth.guard'
 import { RunnerAuthGuard } from '../auth/runner-auth.guard'
+import { INSUFFICIENT_BALANCE_CODE } from '../box/errors/insufficient-balance.error'
 import { ProxyGuard } from '../box/guards/proxy.guard'
 import { RequiredOrganizationResourcePermissions } from '../organization/decorators/required-organization-resource-permissions.decorator'
 import { collectAttach } from './mcp-attach'
@@ -99,11 +100,7 @@ const DIRECT_TOOLS: Record<string, { title: string; description: string; annotat
   },
 }
 
-/**
- * Registers the MCP tools: the {@link DIRECT_TOOLS} plus four meta-tools that
- * reach every catalog operation by `operationId` (the Stainless "dynamic tools"
- * pattern), so `tools/list` stays small however many routes the API has.
- */
+/** Only DIRECT_TOOLS are callable. The catalog also supplies schemas and internal attach operations. */
 @Injectable()
 export class McpTools {
   private readonly logger = new Logger(McpTools.name)
@@ -149,94 +146,12 @@ export class McpTools {
         handler: (args, _ctx, request: Request) => this.invoke(op, args, request),
       })
     }
-    this.registerMetaTools(catalog)
     this.logger.log(`MCP catalog: ${catalog.all().length} operations`)
     return catalog
   }
 
-  private registerMetaTools(catalog: McpCatalog): void {
-    this.strategy.registerTool({
-      name: 'list_api_endpoints',
-      title: 'Find BoxLite API operations',
-      description:
-        'List BoxLite API operations, their invocation tool and summary, optionally filtered by a search string. API reference: https://github.com/boxlite-ai/boxlite/tree/main/openapi.',
-      parameters: { type: 'object', properties: { search: { type: 'string' } }, additionalProperties: false },
-      annotations: { ...READ, openWorldHint: false },
-      handler: (args) =>
-        jsonResult({
-          endpoints: catalog.search(args.search as string | undefined).map((op) => ({
-            operationId: op.operationId,
-            method: op.method,
-            path: op.path,
-            summary: op.summary,
-            invocationTool: invocationTool(op),
-          })),
-        }),
-    })
-    this.strategy.registerTool({
-      name: 'get_api_endpoint_schema',
-      title: 'Describe a BoxLite API operation',
-      description: 'Get the description and argument JSON Schema of one BoxLite API operation.',
-      parameters: {
-        type: 'object',
-        properties: { operationId: { type: 'string' } },
-        required: ['operationId'],
-        additionalProperties: false,
-      },
-      annotations: { ...READ, openWorldHint: false },
-      handler: (args) => {
-        const op = catalog.get(args.operationId as string)
-        if (!op) return errorResult(`Unknown operationId: ${args.operationId}`)
-        const { operationId, method, path, summary, description, inputSchema } = op
-        return jsonResult({
-          operationId,
-          method,
-          path,
-          summary,
-          description,
-          inputSchema,
-          invocationTool: invocationTool(op),
-        })
-      },
-    })
-    for (const kind of ['read', 'write'] as const) {
-      const name = `${kind}_api_endpoint`
-      this.strategy.registerTool({
-        name,
-        title: kind === 'read' ? 'Read from the BoxLite API' : 'Change data through the BoxLite API',
-        description:
-          kind === 'read'
-            ? 'Call a GET, HEAD or OPTIONS operation in the BoxLite REST API. Arguments follow get_api_endpoint_schema. API reference: https://github.com/boxlite-ai/boxlite/tree/main/openapi.'
-            : 'Call a modifying operation in the BoxLite REST API. May create, replace or delete data. Arguments follow get_api_endpoint_schema. API reference: https://github.com/boxlite-ai/boxlite/tree/main/openapi.',
-        annotations:
-          kind === 'read'
-            ? { ...READ, openWorldHint: true }
-            : { ...WRITE, destructiveHint: true, idempotentHint: false },
-        parameters: {
-          type: 'object',
-          properties: { operationId: { type: 'string' }, arguments: { type: 'object' } },
-          required: ['operationId'],
-          additionalProperties: false,
-        },
-        handler: (args, _ctx, request: Request) => {
-          const op = catalog.get(args.operationId as string)
-          if (!op) return errorResult(`Unknown operationId: ${args.operationId}`)
-          if (invocationTool(op) !== name) {
-            return errorResult(`${op.operationId} requires ${invocationTool(op)}`)
-          }
-          return this.invoke(op, (args.arguments as Record<string, unknown>) ?? {}, request)
-        },
-      })
-    }
-  }
-
   private async invoke(op: McpOperation, args: Record<string, unknown>, request: Request): Promise<ToolResult> {
     try {
-      if (op.webSocket) {
-        return op.operationId === 'attachExecution'
-          ? await this.attach(String(args.box_id), String(args.exec_id), args, request)
-          : errorResult(`${op.operationId} is not served by this API; run a command with startExecution instead`)
-      }
       const { wait, wait_timeout_seconds, ...rest } = args
       const response = await this.dispatcher.call(op, rest, request)
       if (op.operationId === 'startExecution' && wait !== false && response.status < 300) {
@@ -266,12 +181,18 @@ export class McpTools {
     )
     const seconds = Math.min(Number(args.wait_timeout_seconds) || WAIT_DEFAULT_SECONDS, WAIT_MAX_SECONDS)
     const result = await collectAttach(url, executionId, seconds * 1000)
+    if (result.code === INSUFFICIENT_BALANCE_CODE)
+      return jsonResult({ code: result.code, message: result.message }, true)
     if (result.error) {
       // The socket closed without an exit frame, as it can when the process ended
       // before the attach: the execution's status still has the exit code.
       const statusOp = this.catalog?.get('getExecution')
       const status =
         statusOp && (await this.dispatcher.call(statusOp, { box_id: boxId, exec_id: executionId }, request))
+      if (status?.status === 403) {
+        const refusal = restResult(status)
+        if (refusal.structuredContent?.code === INSUFFICIENT_BALANCE_CODE) return refusal
+      }
       const info = status?.json as { status?: string; exit_code?: number | null } | undefined
       if (info?.status && info.status !== 'running') {
         return jsonResult({ ...result, error: undefined, complete: true, exit_code: info.exit_code ?? null })
@@ -332,10 +253,6 @@ export class McpTools {
   }
 }
 
-function invocationTool(op: McpOperation): string {
-  return ['get', 'head', 'options'].includes(op.method) ? 'read_api_endpoint' : 'write_api_endpoint'
-}
-
 function withWait(schema: Record<string, unknown>): Record<string, unknown> {
   const properties = (schema.properties ?? {}) as Record<string, unknown>
   return {
@@ -357,11 +274,13 @@ function withWait(schema: Record<string, unknown>): Record<string, unknown> {
 function restResult(response: McpRestResponse): ToolResult {
   const isError = response.status >= 400
   if (response.json !== undefined) {
-    const structured =
+    const structured: Record<string, unknown> =
       response.json && typeof response.json === 'object' && !Array.isArray(response.json)
         ? (response.json as Record<string, unknown>)
         : { items: response.json }
-    return { content: [{ type: 'text', text: JSON.stringify(response.json) }], structuredContent: structured, isError }
+    const nested = structured.error as { code?: string; message?: string } | undefined
+    const reason = isError && nested?.code === INSUFFICIENT_BALANCE_CODE ? { ...structured, ...nested } : structured
+    return { content: [{ type: 'text', text: JSON.stringify(response.json) }], structuredContent: reason, isError }
   }
   if (response.body.length === 0) {
     return { content: [{ type: 'text', text: `HTTP ${response.status}` }], isError }

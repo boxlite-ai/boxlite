@@ -22,6 +22,7 @@
 import type { Database, DatabaseProvider, DatabaseRequest } from '../../database.ts'
 import type { NetworkBinding } from '../../network.ts'
 import { instanceFor } from 'naming'
+import { secretServerVersion } from './secret-server.ts'
 
 /**
  * What each requested size answers to, and the edition that tier is legal in.
@@ -52,6 +53,7 @@ export const gcpDatabaseProvider =
     project,
     region,
     clientAccount,
+    deploySecretServer = false,
     dependsOn,
   }: {
     network: Extract<NetworkBinding, { cloud: 'gcp' }>
@@ -59,6 +61,7 @@ export const gcpDatabaseProvider =
     region: string
     /** The identity granted `cloudsql.client`, from the network's own accounts. */
     clientAccount: $util.Output<string>
+    deploySecretServer?: boolean
     /**
      * The network's own resources, the peering among them. An instance created
      * before Private Service Access exists fails with an error about the
@@ -179,6 +182,26 @@ export const gcpDatabaseProvider =
       member: clientAccount.apply((email: string) => `serviceAccount:${email}`),
     })
 
+    let secretServerUrlRef: $util.Output<string> | undefined
+    if (deploySecretServer) {
+      const schema = new gcp.sql.Database(
+        'SecretServerDatabase',
+        {
+          project,
+          instance: instance.name,
+          name: 'boxlite_secrets',
+        },
+        { protect: true },
+      )
+      const url = $util
+        .all([schema.name, instance.connectionName, password.result])
+        .apply(
+          ([db, socket, pass]) =>
+            `postgresql:///${db}?${new URLSearchParams({ host: `/cloudsql/${socket}`, user: USERNAME, password: pass, sslmode: 'disable' })}`,
+        )
+      secretServerUrlRef = secretServerVersion(project, 'DatabaseUrl', 'secret-database-url', url)
+    }
+
     return {
       connection: {
         /*
@@ -211,6 +234,7 @@ export const gcpDatabaseProvider =
         passwordRef: version.name,
         clientGrant: clientAccount,
         connectionName: instance.connectionName,
+        secretServerUrlRef,
       },
       id: instance.id,
       ready: [database, user, version, client],

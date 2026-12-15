@@ -1,16 +1,7 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
 import { ApiProperty } from '@nestjs/swagger'
 import { IsIn, IsInt, IsString, IsUUID, Matches, Max, MaxLength, Min } from 'class-validator'
-
-export const ONBOARDING_USE_CASES = [
-  'coding-agent',
-  'code-execution',
-  'browser-agent',
-  'long-running-agent',
-  'application-deployments',
-  'reinforcement-learning',
-  'exploring',
-] as const
+import { ONBOARDING_USE_CASES } from '../../../../shared/onboarding-use-cases'
 
 export class SaveOnboardingDto {
   @ApiProperty({ enum: ONBOARDING_USE_CASES })

@@ -10,7 +10,7 @@ import { CreateAppDialog } from '@/components/apps/CreateAppDialog'
 import { RecentlyDeleted } from '@/components/apps/RecentlyDeleted'
 import { OrganizationScope } from '@/components/apps/OrganizationScope'
 import { deleteAppBody, toastDeleted } from '@/components/apps/deleteCopy'
-import { SearchField } from '@/components/apps/spec'
+import { AppletAgentGuideLink, SearchField } from '@/components/apps/spec'
 import {
   AlertDialog,
   AlertDialogAction,
@@ -69,7 +69,8 @@ const Apps: React.FC = () => {
       <header className="space-y-2">
         <h1 className="resource-title">Applet</h1>
         <p className="text-body text-muted-foreground">
-          Applet is BoxLite’s app hosting platform. Build with your coding agent, and let BoxLite keep your apps running.
+          Applet is BoxLite’s app hosting platform. Share the <AppletAgentGuideLink /> with your coding agent to build
+          and deploy an app.
         </p>
       </header>
 

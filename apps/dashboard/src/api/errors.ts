@@ -47,12 +47,14 @@ export class BoxliteError extends Error {
   }
 }
 
+export function isInsufficientBalance(error: unknown): error is BoxliteError {
+  return error instanceof BoxliteError && error.code === 'insufficient_balance'
+}
+
 export class OrganizationSuspendedError extends BoxliteError {}
 
 const registrationCodes = [
   'registration_required',
-  'account_link_pending',
-  'account_link_superseded',
   'consent_required',
   'legal_version_mismatch',
   'turnstile_token_required',
@@ -61,6 +63,8 @@ const registrationCodes = [
   'turnstile_unavailable',
   'registration_rate_limited',
   'registration_rate_limit_unavailable',
+  'invalid_referral_code',
+  'referral_unavailable',
 ]
 
 export class RegistrationError extends BoxliteError {

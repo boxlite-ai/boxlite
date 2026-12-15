@@ -9,7 +9,7 @@ export interface OAuthState {
   env: string
   next: string
   provider: string
-  /** sha256 of the PKCE verifier, which waits in a cookie on the API origin's /auth/ path. */
+  /** sha256 of the PKCE verifier in the public API's sign-in cookie. */
   vh: string
   /** sha256 of the app-origin login nonce (`bxl_login`), checked again by /.boxlite/auth/complete. */
   bh?: string

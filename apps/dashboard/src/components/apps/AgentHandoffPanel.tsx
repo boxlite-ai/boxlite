@@ -8,7 +8,7 @@ import type { AppDetail } from '@/lib/apps/types'
 import { useState } from 'react'
 import { Link } from 'react-router-dom'
 import { AgentLogos } from './AgentLogos'
-import { PromptBlock, SectionTitle } from './spec'
+import { AppletAgentGuideLink, PromptBlock, SectionTitle } from './spec'
 import { ToolButton } from './SubNav'
 
 export function AgentHandoffPanel({ app }: { app: AppDetail }) {
@@ -40,7 +40,8 @@ export function AgentHandoffPanel({ app }: { app: AppDetail }) {
           <div className="space-y-2">
             <h3 className="font-medium">2. {draft ? 'Start building' : 'Keep building'}</h3>
             <p className="text-muted-foreground">
-              Copy the prompt to your agent and tell it what you want to {draft ? 'build' : 'change'}.
+              The prompt includes the <AppletAgentGuideLink />. Copy it to your coding agent and describe what you want
+              to {draft ? 'build' : 'change'}.
             </p>
             <PromptBlock text={app.handoffPrompt} compact={!draft} />
           </div>

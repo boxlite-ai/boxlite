@@ -71,6 +71,7 @@ export class BoxWarmPoolService {
     //  await this.adHocBackupCheck()
   }
 
+  @WithInstrumentation('box.warm_pool_fetch')
   async fetchWarmPoolBox(params: FetchWarmPoolBoxParams): Promise<Box | null> {
     // Existing pool specifications are integer GiB; a fractional request must
     // neither claim a larger Box nor poison the shared image miss cache.
@@ -96,6 +97,12 @@ export class BoxWarmPoolService {
           organizationId: BOX_WARM_POOL_UNASSIGNED_ORGANIZATION,
         })
         .andWhere('box.state = :state', { state: BoxState.STARTED })
+        // Cleanup tombstones a pool Box in place — pending=true,
+        // desiredState=destroyed — and the destroy takes a moment to finish;
+        // such a row must not be handed out, or the claim resurrects a box
+        // that is being torn down.
+        .andWhere('box.pending = false')
+        .andWhere('box."desiredState" = :desiredState', { desiredState: BoxDesiredState.STARTED })
         .andWhere(`box.runnerId NOT IN (${excludedRunnersSubquery.getQuery()})`)
         // The subquery reads `:region` too, and it names that parameter rather
         // than building it from the tuple. The loop below binds it as well —

@@ -11,7 +11,8 @@ use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 
 use crate::disk::constants::filenames as disk_filenames;
 use crate::litebox::box_impl::BoxImpl;
-use crate::litebox::snapshot_mgr::{SnapshotInfo, validate_snapshot_name};
+use crate::litebox::snapshot_mgr::{SnapshotInfo, SnapshotManager, validate_snapshot_name};
+use crate::litebox::state::BoxStatus;
 use crate::runtime::options::SnapshotOptions;
 
 pub(crate) struct LocalSnapshotBackend {
@@ -31,7 +32,7 @@ impl LocalSnapshotBackend {
         validate_snapshot_name(name)?;
         let t0 = Instant::now();
         self.inner
-            .with_disk_admission(async {
+            .with_disk_admission(self.inner.with_operation(async {
                 let box_id = self.inner.id().as_str();
                 let snap_mgr = &self.inner.runtime.snapshot_mgr;
 
@@ -43,30 +44,23 @@ impl LocalSnapshotBackend {
                     )));
                 }
 
-                // Write crash-recovery marker before moving disks (point of no return).
-                let box_home = &self.inner.config.box_home;
-                let disks_dir = box_home.join("disks");
-                let container_disk = disks_dir.join(disk_filenames::CONTAINER_DISK);
-                let pending_marker = box_home.join(".snapshot_pending");
-                let snapshot_dir = box_home.join("snapshots").join(name);
-                let marker_data = serde_json::json!({
-                    "snapshot_dir": snapshot_dir.to_string_lossy(),
-                    "container_disk": container_disk.to_string_lossy(),
-                });
-                std::fs::write(&pending_marker, marker_data.to_string()).map_err(|e| {
-                    BoxliteError::Storage(format!("Failed to write snapshot marker: {}", e))
-                })?;
-
-                // Quiesce VM for point-in-time snapshot consistency.
-                let result = self
-                    .inner
-                    .with_quiesce_async(async { snap_mgr.create(box_home, name, box_id) })
-                    .await;
-
-                // Remove marker on success.
-                let _ = std::fs::remove_file(&pending_marker);
-
-                let info = result?;
+                let status = self.inner.state.read().status;
+                let info = match status {
+                    BoxStatus::Running
+                        if self.inner.config.engine_kind == crate::vmm::VmmKind::Libkrun =>
+                    {
+                        self.create_online(name).await?
+                    }
+                    BoxStatus::Running
+                    | BoxStatus::Paused
+                    | BoxStatus::Stopping
+                    | BoxStatus::Unknown => {
+                        return Err(BoxliteError::InvalidState(format!(
+                            "cannot snapshot a box in state {status}; stop the box first"
+                        )));
+                    }
+                    _ => self.create_offline(name)?,
+                };
 
                 tracing::info!(
                     box_id = %self.inner.id(),
@@ -75,10 +69,58 @@ impl LocalSnapshotBackend {
                     elapsed_ms = t0.elapsed().as_millis() as u64,
                     "Created snapshot"
                 );
-
                 Ok(info)
-            })
+            }))
             .await
+    }
+
+    async fn create_online(&self, name: &str) -> BoxliteResult<SnapshotInfo> {
+        let manager = &self.inner.runtime.snapshot_mgr;
+        let copy =
+            manager.prepare_copy(&self.inner.config.box_home, name, self.inner.id().as_str())?;
+        let copy = self
+            .inner
+            .copy_with_quiesce(|| SnapshotManager::copy_disk(copy))
+            .await?;
+        manager.publish_copy(copy)
+    }
+
+    fn create_offline(&self, name: &str) -> BoxliteResult<SnapshotInfo> {
+        let box_id = self.inner.id().as_str();
+        let snap_mgr = &self.inner.runtime.snapshot_mgr;
+        let box_home = &self.inner.config.box_home;
+        if crate::util::PidFileReader::at(box_home.join("shim.pid")).process_identity()
+            != crate::util::ProcessIdentity::Absent
+        {
+            return Err(BoxliteError::InvalidState(
+                "disk snapshot requires a stopped shim".into(),
+            ));
+        }
+
+        let snapshot_dir = SnapshotManager::reserve_directory(box_home, name)?;
+        // Write the recovery marker before moving the disk into the reserved directory.
+        let disks_dir = box_home.join("disks");
+        let container_disk = disks_dir.join(disk_filenames::CONTAINER_DISK);
+        let pending_marker = box_home.join(".snapshot_pending");
+        let marker_data = serde_json::json!({
+            "snapshot_dir": snapshot_dir.path().to_string_lossy(),
+            "container_disk": container_disk.to_string_lossy(),
+        });
+        std::fs::write(&pending_marker, marker_data.to_string()).map_err(|e| {
+            BoxliteError::Storage(format!("Failed to write snapshot marker: {}", e))
+        })?;
+
+        // A partially completed fork can leave the original disk in this directory.
+        let snapshot_dir = snapshot_dir.keep();
+        let result = snap_mgr.create(box_home, &snapshot_dir, name, box_id);
+        if result.is_err() {
+            let _ = std::fs::remove_dir(&snapshot_dir);
+        }
+
+        // The stopped snapshot call has returned.
+        let _ = std::fs::remove_file(&pending_marker);
+
+        result
     }
 
     async fn snapshot_list(&self) -> BoxliteResult<Vec<SnapshotInfo>> {
@@ -347,6 +389,8 @@ pub(crate) fn recover_pending_snapshot(box_home: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod marker;
 
     // ── recover_pending_snapshot tests ────────────────────────────────
 

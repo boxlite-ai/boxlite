@@ -139,6 +139,68 @@ for (const backend of ['sqlite', 'postgres'] as const) {
         ])
       )[0]
     }
+    it.each(['app', 'pat'] as const)('closes %s credentials while the issued write returns', async (kind) => {
+      const commit = state.commit.bind(state)
+      let closing: Promise<unknown> | undefined
+      const writes = jest.spyOn(state, 'commit').mockImplementation(async (...args) => {
+        const records = await commit(...args)
+        if ((records[0]?.payload as { phase?: string })?.phase === 'issued') {
+          // The database has the new version. Let shutdown run before open receives it.
+          closing = providers[0]
+            .close()
+            .catch((error: unknown) => (error instanceof AggregateError ? error.errors : error))
+          await new Promise<void>((resolve) => setImmediate(resolve))
+        }
+        return records
+      })
+      const opening = await issue(kind).catch((error: unknown) => error)
+      await expect(closing).resolves.toBeUndefined()
+      expect(opening).toEqual(expect.objectContaining({ message: expect.stringContaining('provider is closed') }))
+      expect(writes).toHaveBeenCalledTimes(3)
+      expect(await state.scan(lease, { prefix: 'credential/' })).toEqual([])
+    })
+    it.each(['app', 'pat'] as const)('reopens %s credentials after a lost issued reply', async (kind) => {
+      const lost = new Error('issued reply lost')
+      const commit = state.commit.bind(state)
+      const writes = jest
+        .spyOn(state, 'commit')
+        .mockImplementationOnce(commit)
+        .mockImplementationOnce(async (...args) => {
+          await commit(...args)
+          throw lost
+        })
+      const failure = await issue(kind).catch((cause: unknown) => cause)
+      expect(await state.scan(lease, { prefix: 'credential/' })).toEqual([])
+      expect(failure).toBe(lost)
+      const revocations = jest
+        .mocked(global.fetch)
+        .mock.calls.filter(([url]) => String(url).endsWith('/installation/token'))
+      expect(revocations).toHaveLength(kind === 'app' ? 1 : 0)
+
+      writes.mockClear()
+      const next = await providers[0].open({ kind: 'jobs', repository: 11 })
+      await next.close()
+      expect(writes).toHaveBeenCalledTimes(3)
+      await providers[0].close()
+    })
+    it('keeps a later version with identical metadata after a lost issued reply', async () => {
+      const lost = new Error('issued reply lost')
+      const commit = state.commit.bind(state)
+      let replacement: StateRecord | undefined
+      jest
+        .spyOn(state, 'commit')
+        .mockImplementationOnce(commit)
+        .mockImplementationOnce(async (...args) => {
+          const [issued] = await commit(...args)
+          const [next] = await commit(lease, [{ key: issued.key, expected: issued.version, payload: issued.payload }])
+          replacement = next
+          throw lost
+        })
+      const error = await issue().catch((cause: unknown) => cause)
+      expect(error).toMatchObject({ errors: [lost, expect.any(StateConflict)] })
+      await expect(providers[0].close()).rejects.toThrow('retirement remains pending')
+      expect(await state.scan(lease, { prefix: 'credential/' })).toEqual([replacement])
+    })
     it('observes deployment retirement without mutating ownership or retiring same-generation followers', async () => {
       const roots = () =>
         database.transaction(namespace, async (tx) => [await tx.get('@owner'), await tx.get('@lease')])

@@ -173,8 +173,8 @@ Go information/list calls obtain CPUs from the existing callback without supplem
 
 Persistence stores numeric `cpus`; calculations normalize it to integer millicpu.
 Main-branch integer data remains readable, but experimental non-null `cpu_limit` or `cpu_limit_millicpu` records are rejected rather than silently converted.
-Fractional archives use version 6; integer exports retain the existing version 3/4/5 selection.
-Import supports versions 1–6 and rejects newer archive versions.
+Fractional CPU archives require at least version 6; integer exports use the lowest version required by the box configuration.
+Disk-only import supports versions 1–7 and rejects unsupported or newer archive formats; see [Box archive formats](../concepts/storage.md#box-archive-formats).
 Downgrading a local database containing fractional CPUs is unsupported.
 
 Monitor consumption with `box.metrics().cpu_time_ms`.
@@ -210,6 +210,25 @@ print(f"Memory: {memory_mb:.2f} MB")
 - Box process is killed
 - Check stderr for OOM messages
 - Increase `memory_mib` if needed
+
+## Host cgroup setup (Linux)
+
+The jailer applies host limits to a separate cgroup for each Box. It caches
+successful cgroup v2 controller delegation in-process, keyed by the parent
+cgroup path, so later launches under the same parent skip the delegation check.
+If creating a child cgroup or writing a controller file returns `ENOENT` (not
+found), the jailer refreshes delegation and retries once. During cgroup setup, if
+an `ENOENT` or concurrent delegation change occurs while applying a Box's
+limits, the jailer replays all configured limits for that Box once so any
+earlier limits reset by the kernel are preserved, and returns an error if the
+replay fails or delegation changes again. Concurrent callers that observed the
+same stale entry can share the refresh. Other errors do not trigger a retry, and
+limits are still written per Box.
+
+Jailer preparation uses a lightweight `SandboxContext` containing launch
+metadata such as resource limits. It does not build the filesystem or Unix
+socket policy. The jailer builds that policy once when constructing the launch
+command, after socket paths are prepared and writable files are created.
 
 ## Limits visible inside the container
 

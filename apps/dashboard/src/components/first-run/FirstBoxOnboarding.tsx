@@ -46,6 +46,8 @@ export function FirstBoxQuickstart() {
             type="button"
             aria-label={title}
             aria-pressed={method === id}
+            data-console-action="quickstart_deploy_mode_selected"
+            data-console-selection={id === 'sdk' ? 'sdk_cli' : id}
             onClick={() => setMethod(id)}
             className={`group flex items-center gap-3 rounded-none px-4 py-3.5 text-left transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-brand ${method === id ? 'bg-accent' : 'bg-card hover:bg-accent'}`}
           >

@@ -3,6 +3,7 @@ import { PreviewController } from './preview.controller'
 import { CombinedAuthGuard } from '../../auth/combined-auth.guard'
 import { ProxyGuard } from '../guards/proxy.guard'
 import { BoxState } from '../enums/box-state.enum'
+import { billingAdmission } from '../services/billing-admission'
 
 describe('PreviewController private tunnel credential scope', () => {
   function fixture(membership: object | null = { role: 'owner', assignedRoles: [] }) {
@@ -66,7 +67,7 @@ describe('PreviewController public tunnel check', () => {
     null as never,
     null as never,
     null as never,
-    { isPublicAccessAllowed: access } as never,
+    { isPublicAccessAllowed: access, publicTunnelOwner: access } as never,
     null as never,
     null as never,
     null as never,
@@ -83,11 +84,16 @@ describe('PreviewController public tunnel check', () => {
     expect(Reflect.getMetadata('swagger/apiExcludeEndpoint', controller.resolveDomain)).toEqual({ disable: true })
     expect(Reflect.getMetadata('__guards__', controller.resolveDomain)).toEqual([CombinedAuthGuard, ProxyGuard])
     resolve.mockResolvedValueOnce(null).mockResolvedValueOnce({ type: 'box', box: 'box-1', port: 3000 })
-    access.mockResolvedValue(true)
+    access.mockResolvedValue({ organizationId: 'org-1', activityExtendsLifetime: true })
 
     await expect(controller.resolveDomain('demo.app.test')).rejects.toBeInstanceOf(NotFoundException)
     expect(access).not.toHaveBeenCalled()
-    await expect(controller.resolveDomain('demo.app.test')).resolves.toEqual({ boxId: 'box-1', port: 3000 })
+    await expect(controller.resolveDomain('demo.app.test')).resolves.toEqual({
+      boxId: 'box-1',
+      port: 3000,
+      organizationId: 'org-1',
+      activityExtendsLifetime: true,
+    })
     expect(resolve).toHaveBeenCalledWith('demo.app.test')
     expect(access).toHaveBeenCalledWith('box-1', 3000)
   })
@@ -220,6 +226,32 @@ describe('PreviewController ensure-ready', () => {
         monotonicStart: expect.any(Number),
       },
     )
+  })
+
+  describe('with a negative organization balance', () => {
+    beforeEach(() => billingAdmission.replace([organization.id]))
+    afterEach(() => billingAdmission.replace([]))
+
+    it.each([
+      [BoxState.STOPPED, 'started'],
+      [BoxState.STARTED, 'stopped'],
+    ])('refuses to wake a %s Box with desired state %s', async (state, desiredState) => {
+      boxService.findOne.mockResolvedValue({ ...box, state, desiredState })
+      await expect(controller.ensureReady(box.id)).rejects.toMatchObject({ response: { code: 'insufficient_balance' } })
+      expect(calls).toEqual([])
+    })
+
+    it('reports a running Box ready without extending its lifetime', async () => {
+      boxService.findOne.mockResolvedValue({ ...box, state: BoxState.STARTED, desiredState: 'started' })
+      await expect(controller.ensureReady(box.id)).resolves.toBeUndefined()
+      expect(calls).toEqual([])
+    })
+
+    it('finishes an active replacement without recording visitor activity', async () => {
+      await controller.ensureReady(box.id, { headers: { 'x-boxlite-active-replacement': '1' } })
+      expect(autoResume.ensureReady).toHaveBeenCalledWith(box, organization, undefined, expect.any(Object), true)
+      expect(boxService.updateLastActivityAt).not.toHaveBeenCalled()
+    })
   })
 
   it('refuses to wake a box that disabled auto-resume, without recording activity', async () => {

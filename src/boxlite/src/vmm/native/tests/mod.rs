@@ -113,6 +113,7 @@ impl TestBox {
             console_output: Some(self.layout.console_output_path()),
             exit_file: self.layout.exit_file_path(),
             detach: false,
+            checkpoint_restore: None,
         }
     }
 
@@ -216,6 +217,21 @@ fn a_non_elf_kernel_is_unsupported() {
     let requests = unsupported_requests(&test_box.spec(Some(kernel)));
 
     assert_eq!(requests, ["non-ELF kernels"]);
+}
+
+#[test]
+fn checkpoint_restore_is_unsupported() {
+    let test_box = TestBox::new();
+    let kernel = test_box.stage_kernel(&fake_kernel(), None);
+    let mut spec = test_box.spec(Some(kernel));
+    spec.checkpoint_restore = Some(PathBuf::from("/tmp/vmstate.krun"));
+
+    assert_eq!(unsupported_requests(&spec), ["checkpoint restore"]);
+    let error = Native.create(spec).err().expect("create fails");
+    assert!(
+        matches!(&error, BoxliteError::Unsupported(message) if message.contains("checkpoint restore")),
+        "{error:?}"
+    );
 }
 
 #[test]
@@ -339,6 +355,59 @@ fn each_environment_entry_stays_one_kernel_parameter() {
          init=/boxlite/bin/boxlite-guest \"FOO=hello root=/dev/vda\" \
          -- --listen vsock://2695 --notify vsock://2696"
     );
+}
+
+#[test]
+fn custom_cmdline_env_vars_override_entrypoint_env() {
+    let test_box = TestBox::new();
+    let mut spec = runtime_like_spec(&test_box, None);
+    spec.guest_entrypoint.env = vec![
+        ("RUST_LOG".to_string(), "info".to_string()),
+        ("FOO".to_string(), "bar".to_string()),
+        ("QUOTED".to_string(), "default".to_string()),
+        ("AFTER_SEP".to_string(), "kept".to_string()),
+    ];
+
+    let cmdline = build_cmdline(
+        &spec,
+        Some(
+            "console=hvc0 panic=-1 reboot=k \
+             RUST_LOG=warn,boxlite_guest::storage::block_device=debug \
+             \"QUOTED=hello world\" -- AFTER_SEP=ignored",
+        ),
+    );
+
+    assert!(
+        cmdline.contains("RUST_LOG=warn,boxlite_guest::storage::block_device=debug"),
+        "{cmdline}"
+    );
+    assert!(
+        !cmdline.contains("\"RUST_LOG=info\""),
+        "custom RUST_LOG should suppress forwarded RUST_LOG=info: {cmdline}"
+    );
+    assert!(
+        !cmdline.contains("\"QUOTED=default\""),
+        "quoted custom env should suppress forwarded QUOTED=default: {cmdline}"
+    );
+    assert!(
+        cmdline.contains("\"FOO=bar\""),
+        "non-conflicting env should be kept: {cmdline}"
+    );
+    assert!(
+        cmdline.contains("\"AFTER_SEP=kept\""),
+        "tokens after `--` must not be treated as env overrides: {cmdline}"
+    );
+
+    let quoted_rust_log = build_cmdline(&spec, Some("console=hvc0 \"RUST_LOG=debug a b\""));
+    assert!(
+        quoted_rust_log.contains("\"RUST_LOG=debug a b\""),
+        "{quoted_rust_log}"
+    );
+    assert!(
+        !quoted_rust_log.contains("\"RUST_LOG=info\""),
+        "{quoted_rust_log}"
+    );
+    assert!(quoted_rust_log.contains("\"FOO=bar\""), "{quoted_rust_log}");
 }
 
 #[test]

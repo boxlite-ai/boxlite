@@ -6,12 +6,13 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useAuth } from 'react-oidc-context'
-import { useNavigate } from 'react-router-dom'
+import { Navigate, useLocation, useNavigate } from 'react-router-dom'
 import { RegistrationEmailError, RegistrationError } from '@/api/errors'
 import { RoutePath } from '@/enums/RoutePath'
 import { queryKeys } from '@/hooks/queries/queryKeys'
 import { useApi } from '@/hooks/useApi'
 import { useConfig } from '@/hooks/useConfig'
+import { readReferralCode, REFERRAL_CODE_HEADER, REFERRAL_CODE_PARAM } from '@/lib/referral'
 import { LegalDocumentLinks } from './LegalDocumentLinks'
 import { SetupLayout } from './SetupLayout'
 import LoadingFallback from './LoadingFallback'
@@ -23,12 +24,19 @@ export function RegistrationGate({ children }: { children: ReactNode }) {
   const api = useApi()
   const { turnstile, legal } = useConfig()
   const { user } = useAuth()
-  const queryClient = useQueryClient()
+  const location = useLocation()
   const navigate = useNavigate()
+  const params = new URLSearchParams(location.search)
+  const hasReferral = params.has(REFERRAL_CODE_PARAM)
+  const referralCode = readReferralCode(params)
+  const malformedReferral = hasReferral && !referralCode
+  params.delete(REFERRAL_CODE_PARAM)
+  const withoutReferral = { pathname: location.pathname, search: params.toString(), hash: location.hash }
+
   const [token, setToken] = useState<string | null>(null)
+  const [registrationFailure, setRegistrationFailure] = useState<{ message: string; code?: string } | null>(null)
+  const queryClient = useQueryClient()
   const [acceptedLegal, setAcceptedLegal] = useState<string | null>(null)
-  const [message, setMessage] = useState('')
-  const [superseded, setSuperseded] = useState<{ identity: string | undefined; message: string } | null>(null)
   const [emailError, setEmailError] = useState<RegistrationEmailError | null>(null)
   const [challenge, setChallenge] = useState(0)
   const [submitting, setSubmitting] = useState(false)
@@ -40,67 +48,79 @@ export function RegistrationGate({ children }: { children: ReactNode }) {
     ? JSON.stringify([legal.tosVersion, legal.privacyVersion, legal.tosUrl, legal.privacyUrl])
     : null
   const accepted = legalKey !== null && acceptedLegal === legalKey
+  const confirmedReferral = useRef<string | undefined>(undefined)
+  const [enteredWithReferral] = useState(hasReferral)
+  const requiresAccountCheck = Boolean(legal || turnstile?.sitekey || hasReferral)
+  // A tab opened before enforcement may still have neither setting.
+  const refreshConfig = async () => {
+    await queryClient.refetchQueries({ queryKey: queryKeys.config.all, exact: true }, { throwOnError: true })
+    return true
+  }
   const account = useQuery({
-    queryKey: ['users', 'registration', identity],
-    enabled: Boolean(identity),
-    queryFn: ({ signal }) =>
-      api.userApi.getAuthenticatedUser({ signal, timeout: 10_000 }).then((response) => response.data),
+    queryKey: ['users', 'registration', user?.profile.sub, ...(referralCode ? [referralCode] : [])],
+    enabled: requiresAccountCheck && !malformedReferral,
+    queryFn: async ({ signal }) => {
+      const code = referralCode === confirmedReferral.current ? undefined : referralCode
+      const { data } = await api.userApi.getAuthenticatedUser({
+        signal,
+        timeout: 10_000,
+        ...(code && { headers: { [REFERRAL_CODE_HEADER]: code } }),
+      })
+      if (code) confirmedReferral.current = code
+      return data
+    },
     retry: false,
     placeholderData: undefined,
     refetchOnWindowFocus: false,
     staleTime: 0,
   })
-  const needsRegistration = account.error instanceof RegistrationError && account.error.code === 'registration_required'
+  const accountError = account.error instanceof RegistrationError ? account.error : undefined
+  const needsRegistration = accountError?.code === 'registration_required'
+  const accountConfirmed = account.isSuccess && account.isFetchedAfterMount
+  const referralRejected =
+    malformedReferral ||
+    (hasReferral &&
+      (accountError?.code === 'invalid_referral_code' || registrationFailure?.code === 'invalid_referral_code'))
   // An already-open tab can still hold config from before registration was enabled.
   const registrationConfig = useQuery({
     queryKey: ['users', 'registration', identity, 'config'],
-    enabled: needsRegistration,
-    queryFn: async () => {
-      await queryClient.refetchQueries({ queryKey: queryKeys.config.all, exact: true }, { throwOnError: true })
-      return true
-    },
+    enabled: needsRegistration || (Boolean(identity) && !enteredWithReferral && !requiresAccountCheck),
+    staleTime: Infinity,
+    refetchOnMount: 'always',
+    queryFn: refreshConfig,
     retry: false,
     refetchOnWindowFocus: false,
   })
-  const supersededMessage = superseded?.identity === identity ? superseded?.message : undefined
-  const canRegister =
-    supersededMessage === undefined &&
-    needsRegistration &&
-    registrationConfig.isSuccess &&
-    Boolean(legal || turnstile?.sitekey)
+  const canRegister = needsRegistration && registrationConfig.isSuccess && Boolean(legal || turnstile?.sitekey)
   const canSubmit = canRegister && (!legal || accepted) && (!turnstile?.sitekey || Boolean(token))
 
   useEffect(() => {
     if (needsRegistration) setAdmitted(false)
-    else if (account.isSuccess && account.isFetchedAfterMount) setAdmitted(true)
-  }, [needsRegistration, account.isSuccess, account.isFetchedAfterMount])
+    else if (accountConfirmed) setAdmitted(true)
+  }, [needsRegistration, accountConfirmed])
 
   async function register() {
     if (!canSubmit || pending.current) return
     pending.current = true
     setSubmitting(true)
-    setMessage('')
+    setRegistrationFailure(null)
     try {
       if (legal) {
-        await api.register(token ?? undefined, {
+        await api.register(token ?? undefined, referralCode, {
           accepted: true,
           tosVersion: legal.tosVersion,
           privacyVersion: legal.privacyVersion,
         })
       } else {
-        await api.register(token ?? undefined)
+        await api.register(token ?? undefined, referralCode)
       }
+      confirmedReferral.current = referralCode
       await account.refetch()
     } catch (error) {
       if (error instanceof RegistrationEmailError) {
         setEmailError(error)
       } else if (error instanceof RegistrationError) {
-        if (error.code === 'account_link_superseded') {
-          setSuperseded({ identity, message: error.message })
-          setAcceptedLegal(null)
-        } else {
-          setMessage(error.message)
-        }
+        setRegistrationFailure(error)
         if (error.code === 'consent_required' || error.code === 'legal_version_mismatch') {
           setAcceptedLegal(null)
           await registrationConfig.refetch()
@@ -108,7 +128,8 @@ export function RegistrationGate({ children }: { children: ReactNode }) {
       } else {
         // A lost response can follow a committed registration. Read before asking for another challenge.
         const result = await account.refetch()
-        if (!result.isSuccess) setMessage('Registration could not be confirmed. Please try again.')
+        if (!result.isSuccess)
+          setRegistrationFailure({ message: 'Registration could not be confirmed. Please try again.' })
       }
     } finally {
       setToken(null)
@@ -129,11 +150,33 @@ export function RegistrationGate({ children }: { children: ReactNode }) {
     }
   }
 
-  if (!identity) return children
+  if (!requiresAccountCheck) {
+    if (identity && !enteredWithReferral && registrationConfig.isPending) return <LoadingFallback />
+    if (registrationConfig.isError) throw registrationConfig.error
+    return children
+  }
   if (emailError) throw emailError
   if (account.error instanceof RegistrationEmailError) throw account.error
+  if (hasReferral && accountConfirmed) return <Navigate to={withoutReferral} replace />
   // Background revalidation must not tear down live terminals for an admitted identity.
   if (admitted && !needsRegistration) return children
+  if (referralRejected) {
+    return (
+      <SetupLayout
+        title="Referral link is invalid"
+        description="Open a new referral link or continue without a referral."
+      >
+        <Button
+          onClick={() => {
+            setRegistrationFailure(null)
+            navigate(withoutReferral, { replace: true })
+          }}
+        >
+          Continue without referral
+        </Button>
+      </SetupLayout>
+    )
+  }
   if (!account.isFetchedAfterMount || account.isPending || account.isFetching) return <LoadingFallback />
   if (account.isSuccess) return children
   if (needsRegistration && (registrationConfig.isPending || registrationConfig.isFetching)) return <LoadingFallback />
@@ -142,19 +185,14 @@ export function RegistrationGate({ children }: { children: ReactNode }) {
   const description = legal
     ? 'Review the terms to create your BoxLite account.'
     : 'Complete the security check to create your BoxLite account. Next, we’ll help you set up your organization.'
-  const accountRetryMessage =
-    account.error instanceof RegistrationError &&
-    (account.error.code === 'account_link_pending' || account.error.code === 'account_link_superseded')
-      ? account.error.message
-      : 'We couldn’t confirm your account. Try again to continue.'
-  const signInAgain =
-    supersededMessage !== undefined ||
-    (account.error instanceof RegistrationError && account.error.code === 'account_link_superseded')
+
+  const message =
+    registrationFailure?.message ?? (accountError?.code === 'referral_unavailable' ? accountError.message : undefined)
 
   return (
     <SetupLayout
       title={canRegister ? title : 'Let’s try that again'}
-      description={canRegister ? description : (supersededMessage ?? accountRetryMessage)}
+      description={canRegister ? description : 'We couldn’t confirm your account. Try again to continue.'}
       compactFooter={canRegister && Boolean(legal)}
     >
       {message && (
@@ -183,6 +221,13 @@ export function RegistrationGate({ children }: { children: ReactNode }) {
             <Button className="h-10 w-full" onClick={() => void register()} disabled={!canSubmit || submitting}>
               {submitting ? 'Creating account…' : legal ? 'Continue' : 'Create account'}
             </Button>
+            {!legal && (
+              <p className="text-center text-meta text-muted-foreground">
+                <LegalDocumentLinks
+                  legal={{ tosUrl: 'https://boxlite.ai/legal/terms', privacyUrl: 'https://boxlite.ai/legal/privacy' }}
+                />
+              </p>
+            )}
             {legal && (
               <Button
                 variant="quiet"
@@ -194,25 +239,7 @@ export function RegistrationGate({ children }: { children: ReactNode }) {
               </Button>
             )}
           </div>
-          {!legal && (
-            <p className="mt-2 text-center text-meta text-muted-foreground">
-              <a className="underline" href="https://boxlite.ai/legal/terms" target="_blank" rel="noopener noreferrer">
-                Terms of Service
-              </a>
-              {' · '}
-              <a
-                className="underline"
-                href="https://boxlite.ai/legal/privacy"
-                target="_blank"
-                rel="noopener noreferrer"
-              >
-                Privacy Policy
-              </a>
-            </p>
-          )}
         </div>
-      ) : signInAgain ? (
-        <Button onClick={() => navigate(RoutePath.LOGOUT, { replace: true })}>Sign in again</Button>
       ) : (
         <Button onClick={() => void retryAccount()}>Try again</Button>
       )}

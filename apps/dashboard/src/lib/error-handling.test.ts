@@ -18,8 +18,7 @@ describe('handleApiError', () => {
     handleApiError(error, 'Failed to create box')
 
     expect(toast.error).toHaveBeenCalledWith('Failed to create box', {
-      description:
-        'runner has not declared filestore · HTTP 400 · Code: BOX_STATE_TRANSITION_FAILED · Box ID: box-1',
+      description: 'runner has not declared filestore · HTTP 400 · Code: BOX_STATE_TRANSITION_FAILED · Box ID: box-1',
       action: undefined,
     })
   })

@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
-	"fmt"
 	"net"
 	"net/http"
 	"net/url"
@@ -52,45 +51,36 @@ func TestWrongKeyDoesNotStartServer(t *testing.T) {
 	if err := database.Initialize(ctx, pool, cipher); err != nil {
 		t.Fatal(err)
 	}
-	for name, value := range map[string]string{"DATABASE_URL": databaseURL, "ENVIRONMENT": "local", "SECRET_SERVER_ROLE": "write", "SECRET_SERVER_AUTH_MODE": "dev", "SECRET_SERVER_DEV_TOKEN": "integration-token", "SECRET_MASTER_KEY_ID": "env:test", "SECRET_MASTER_KEY_BASE64": originalKey, "PORT": "8080", "SHUTDOWN_TIMEOUT_SEC": "5"} {
+	for name, value := range map[string]string{
+		"DATABASE_URL":                         databaseURL,
+		"SECRET_MASTER_KEY_ID":                 "env:test",
+		"SECRET_MASTER_KEY_BASE64":             originalKey,
+		"SECRET_SERVER_ROLE":                   "write",
+		"PORT":                                 "8080",
+		"SHUTDOWN_TIMEOUT_SEC":                 "5",
+		"ENVIRONMENT":                          "production",
+		"SECRET_SERVER_AUTH_MODE":              "google",
+		"SECRET_SERVER_AUDIENCE":               "https://secrets.example.invalid",
+		"SECRET_SERVER_ALLOWED_CALLERS":        "api@example.invalid",
+		"SECRET_SERVER_ATTESTORS":              "gcp_iit",
+		"SECRET_SERVER_GCP_PROJECT":            "test-project",
+		"SECRET_SERVER_RUNNER_SERVICE_ACCOUNT": "runner@example.invalid",
+		"SECRET_SERVER_RUNNER_REGISTRY":        "{}",
+		"SECRET_SERVER_INTROSPECTION_URL":      "https://api.example.invalid/internal/v1/credentials/introspect",
+	} {
 		t.Setenv(name, value)
 	}
 
-	t.Run("original key restarts against existing canary", func(t *testing.T) {
-		runCtx, stop := context.WithCancel(ctx)
-		defer stop()
-		probe := make(chan error, 1)
-		err := runWithListener(runCtx, nil, func(network, _ string) (net.Listener, error) {
-			listener, err := net.Listen(network, "127.0.0.1:0")
-			if err != nil {
-				return nil, err
+	for _, role := range []string{"write", "fetch"} {
+		t.Run(role, func(t *testing.T) {
+			t.Setenv("SECRET_SERVER_ROLE", role)
+			server := startRuntime(t, ctx)
+			address := server.awaitAddress(t, ctx)
+			if got := runtimeStatus(t, address, "/ready", ""); got != http.StatusOK {
+				t.Fatalf("production %s /ready = %d", role, got)
 			}
-			go func() {
-				defer stop()
-				client := &http.Client{Timeout: 3 * time.Second}
-				response, err := client.Get("http://" + listener.Addr().String() + "/ready")
-				if err == nil {
-					response.Body.Close()
-					if response.StatusCode != http.StatusOK {
-						err = fmt.Errorf("/ready returned %d", response.StatusCode)
-					}
-				}
-				probe <- err
-			}()
-			return listener, nil
 		})
-		if err != nil {
-			t.Fatalf("restart with original key: %v", err)
-		}
-		select {
-		case err := <-probe:
-			if err != nil {
-				t.Fatal(err)
-			}
-		default:
-			t.Fatal("restart did not serve readiness")
-		}
-	})
+	}
 
 	t.Run("different valid key never listens", func(t *testing.T) {
 		wrong := make([]byte, 32)

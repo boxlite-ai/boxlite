@@ -42,6 +42,9 @@ use crate::{
 
 mod balloon;
 mod hotplug;
+mod initramfs;
+
+use initramfs::{PROGRAM_BASE, PROGRAM_HEADERS, newc_archive, static_program};
 #[cfg(target_os = "linux")]
 #[path = "virtio_blk.rs"]
 mod virtio_blk;
@@ -631,37 +634,6 @@ fn boots_linux_with_six_gib_of_ram() {
     assert!(log.contains("VFS: Unable to mount root fs"), "{log}");
 }
 
-/// Where `static_program` loads its one segment, and the length of the ELF
-/// and program headers in front of the code.
-const PROGRAM_BASE: u64 = 0x40_0000;
-const PROGRAM_HEADERS: u64 = 64 + 56;
-
-/// A static x86_64 executable: one read-only, executable `PT_LOAD` at
-/// `PROGRAM_BASE` holding the headers and then `text`, its entry point.
-fn static_program(text: &[u8]) -> Vec<u8> {
-    let size = PROGRAM_HEADERS + text.len() as u64;
-    let mut elf = vec![0x7f, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-    elf.extend_from_slice(&2u16.to_le_bytes()); // ET_EXEC
-    elf.extend_from_slice(&62u16.to_le_bytes()); // EM_X86_64
-    elf.extend_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
-    elf.extend_from_slice(&(PROGRAM_BASE + PROGRAM_HEADERS).to_le_bytes()); // entry
-    elf.extend_from_slice(&64u64.to_le_bytes()); // program headers
-    elf.extend_from_slice(&0u64.to_le_bytes()); // no section headers
-    elf.extend_from_slice(&0u32.to_le_bytes()); // flags
-    for half in [64u16, 56, 1, 0, 0, 0] {
-        // header size, program header size and count, no sections
-        elf.extend_from_slice(&half.to_le_bytes());
-    }
-    elf.extend_from_slice(&1u32.to_le_bytes()); // PT_LOAD
-    elf.extend_from_slice(&5u32.to_le_bytes()); // R and X
-    for word in [0, PROGRAM_BASE, PROGRAM_BASE, size, size, 0x1000] {
-        // offset, virtual and physical address, file and memory size, alignment
-        elf.extend_from_slice(&word.to_le_bytes());
-    }
-    elf.extend_from_slice(text);
-    elf
-}
-
 /// A static executable that calls `exit_group(code)`.
 fn exit_program(code: u8) -> Vec<u8> {
     // mov edi, code; mov eax, 231 (exit_group); syscall
@@ -812,42 +784,6 @@ fn affinity_program(count: u8) -> Vec<u8> {
     ];
     text[7] = count;
     static_program(&text)
-}
-
-/// An uncompressed newc archive holding one executable file, `name`
-/// (`Documentation/driver-api/early-userspace/buffer-format.rst`).
-fn newc_archive(name: &str, data: &[u8]) -> Vec<u8> {
-    fn entry(archive: &mut Vec<u8>, ino: u32, mode: u32, name: &str, data: &[u8]) {
-        let fields = [
-            ino,
-            mode,
-            0,
-            0,
-            1,
-            0,
-            data.len() as u32,
-            0,
-            0,
-            0,
-            0,
-            name.len() as u32 + 1,
-            0,
-        ];
-        archive.extend_from_slice(b"070701");
-        for field in fields {
-            archive.extend_from_slice(format!("{field:08X}").as_bytes());
-        }
-        archive.extend_from_slice(name.as_bytes());
-        archive.push(0);
-        archive.resize(archive.len().next_multiple_of(4), 0);
-        archive.extend_from_slice(data);
-        archive.resize(archive.len().next_multiple_of(4), 0);
-    }
-
-    let mut archive = Vec::new();
-    entry(&mut archive, 1, 0o100_755, name, data);
-    entry(&mut archive, 0, 0, "TRAILER!!!", &[]);
-    archive
 }
 
 /// Asserts that each of `steps` is a line of `log`, in that order.
@@ -1247,34 +1183,31 @@ fn filesystem_init(
         code.extend_from_slice(&[0; 4]);
         code.extend_from_slice(&[0x4c, 0x89, 0xe8]); // restore input fd
     }
-    // Direct-I/O exports do not negotiate shared mmap support. Check the
-    // driver's error rather than treating shared mappings as coherent access.
+    // Both a shared and a private read-only mapping of a direct-I/O file work.
+    // Map the input, fault its first byte into r14 or r15, then unmap it.
     code.extend_from_slice(&[0x49, 0x89, 0xc5]); // input fd in r13
-    immediate(&mut code, 0xb8, 9); // mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, 0)
-    immediate(&mut code, 0xbf, 0);
-    immediate(&mut code, 0xbe, 4096);
-    immediate(&mut code, 0xba, 1);
-    code.extend_from_slice(&[0x41, 0xba, 1, 0, 0, 0, 0x4d, 0x89, 0xe8]);
-    code.extend_from_slice(&[0x45, 0x31, 0xc9, 0x0f, 0x05]);
-    code.extend_from_slice(&[0x48, 0x83, 0xf8, 0xed, 0x0f, 0x85]); // -ENODEV
-    failures.push(code.len());
-    code.extend_from_slice(&[0; 4]);
-    // Linux permits a private, read-only mapping of a direct-I/O file. Fault
-    // the first byte and compare it with the following read, then unmap it.
-    immediate(&mut code, 0xb8, 9);
-    immediate(&mut code, 0xbf, 0);
-    immediate(&mut code, 0xbe, 4096);
-    immediate(&mut code, 0xba, 1);
-    code.extend_from_slice(&[0x41, 0xba, 2, 0, 0, 0, 0x4d, 0x89, 0xe8]);
-    code.extend_from_slice(&[0x45, 0x31, 0xc9, 0x0f, 0x05]);
-    code.extend_from_slice(&[0x48, 0x85, 0xc0, 0x0f, 0x88]);
-    failures.push(code.len());
-    code.extend_from_slice(&[0; 4]);
-    code.extend_from_slice(&[0x44, 0x0f, 0xb6, 0x30, 0x48, 0x89, 0xc7]); // byte in r14
-    immediate(&mut code, 0xb8, 11); // munmap(address, 4096)
-    code.extend_from_slice(&[0x0f, 0x05, 0x48, 0x85, 0xc0, 0x0f, 0x88]);
-    failures.push(code.len());
-    code.extend_from_slice(&[0; 4]);
+    let mut compares = Vec::new();
+    for (flag, load, compare) in [(1u32, 0x30u8, 0x34u8), (2, 0x38, 0x3c)] {
+        immediate(&mut code, 0xb8, 9); // mmap(NULL, 4096, PROT_READ, flag, fd, 0)
+        immediate(&mut code, 0xbf, 0);
+        immediate(&mut code, 0xbe, 4096);
+        immediate(&mut code, 0xba, 1);
+        code.extend_from_slice(&[0x41, 0xba]);
+        code.extend_from_slice(&flag.to_le_bytes());
+        code.extend_from_slice(&[0x4d, 0x89, 0xe8, 0x45, 0x31, 0xc9, 0x0f, 0x05]);
+        // mmap answers an error in [-4095, -1]; a mapping never lies that low.
+        code.extend_from_slice(&[
+            0x48, 0x89, 0xc7, 0x48, 0xc1, 0xff, 0x08, 0x48, 0x85, 0xff, 0x0f, 0x88,
+        ]);
+        failures.push(code.len());
+        code.extend_from_slice(&[0; 4]);
+        code.extend_from_slice(&[0x44, 0x0f, 0xb6, load, 0x48, 0x89, 0xc7]);
+        immediate(&mut code, 0xb8, 11); // munmap(address, 4096)
+        code.extend_from_slice(&[0x0f, 0x05, 0x48, 0x85, 0xc0, 0x0f, 0x88]);
+        failures.push(code.len());
+        code.extend_from_slice(&[0; 4]);
+        compares.push(compare);
+    }
     // Read the host input into the stack; retain the actual byte count in r12.
     code.extend_from_slice(&[0x4c, 0x89, 0xe8]); // restore input fd
     code.extend_from_slice(&[0x89, 0xc7, 0x31, 0xc0, 0x48, 0x89, 0xe6]);
@@ -1283,9 +1216,11 @@ fn filesystem_init(
     code.extend_from_slice(&[0x48, 0x85, 0xc0, 0x0f, 0x8e]);
     failures.push(code.len());
     code.extend_from_slice(&[0; 4]);
-    code.extend_from_slice(&[0x44, 0x38, 0x34, 0x24, 0x0f, 0x85]); // mapped byte == read byte
-    failures.push(code.len());
-    code.extend_from_slice(&[0; 4]);
+    for compare in compares {
+        code.extend_from_slice(&[0x44, 0x38, compare, 0x24, 0x0f, 0x85]); // mapped byte == read byte
+        failures.push(code.len());
+        code.extend_from_slice(&[0; 4]);
+    }
     if let Some(expected) = await_host_byte {
         // Publishing ready after the first read lets the host update the source
         // without racing that read. Keep using the same fd and positioned reads.

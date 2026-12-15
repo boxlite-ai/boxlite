@@ -772,8 +772,8 @@ func TestFilestoreVolumeIdIsPathGuarded(t *testing.T) {
 		if err == nil {
 			t.Fatalf("volume id %q: expected the path guard to refuse it, got nil", id)
 		}
-		if !strings.Contains(err.Error(), "invalid filestore volume id") {
-			t.Fatalf("volume id %q: expected the volume id guard error, got %q", id, err)
+		if !strings.Contains(err.Error(), "invalid volume id") {
+			t.Fatalf("volume id %q: expected the volume shape guard error, got %q", id, err)
 		}
 	}
 
@@ -808,7 +808,7 @@ func TestFilestoreInstanceIsPathGuarded(t *testing.T) {
 	}
 }
 
-func TestFilestoreVolumeRejectsSubpath(t *testing.T) {
+func TestFilestoreVolumePlansSubpathWithoutCreatingIt(t *testing.T) {
 	ctx := context.Background()
 	base := t.TempDir()
 	useVolumeMountBasePath(t, base)
@@ -816,18 +816,25 @@ func TestFilestoreVolumeRejectsSubpath(t *testing.T) {
 	c := filestoreTestClient(t)
 	fake := installFakeFilestoreMounts(t, c)
 	subpath := "nested"
+	readonly := false
 
-	_, err := c.getVolumeMounts(ctx, "box1", []dto.VolumeDTO{
-		{VolumeId: "vol-1", MountPath: "/data", Subpath: &subpath, Filestore: &dto.FilestoreRef{Instance: "ml-scratch", Server: "10.0.0.7", Export: "/vol1"}},
+	mount, err := c.getVolumeMounts(ctx, "box1", []dto.VolumeDTO{
+		{VolumeId: "vol-1", MountPath: "/data", Subpath: &subpath, ReadOnly: readonly, Filestore: &dto.FilestoreRef{Instance: "ml-scratch", Server: "10.0.0.7", Export: "/vol1"}},
 	})
-	if err == nil {
-		t.Fatal("expected filestore plus subpath to be refused, got nil")
+	if err != nil {
+		t.Fatalf("getVolumeMounts failed: %v", err)
 	}
-	if !strings.Contains(err.Error(), "subpath is not supported for filestore volumes") {
-		t.Fatalf("expected the filestore subpath error, got %q", err)
+	if mount[0].hostPath != filestoreDataDir(filepath.Join(base, filestoreMountPrefix+"ml-scratch"), "vol-1") {
+		t.Fatalf("hostPath = %q, want the Filestore volume root", mount[0].hostPath)
 	}
-	if fake.mounts.Load() != 0 {
-		t.Errorf("mount command ran %d times; subpath rejection must precede mount work", fake.mounts.Load())
+	if mount[0].subPath != subpath || mount[0].readOnly != readonly {
+		t.Fatalf("mount = %#v, want subPath=%q readOnly=%t", mount[0], subpath, readonly)
+	}
+	if _, err := os.Lstat(filepath.Join(mount[0].hostPath, subpath)); !os.IsNotExist(err) {
+		t.Fatalf("Runner created subpath before guest resolution (stat err: %v)", err)
+	}
+	if fake.mounts.Load() != 1 {
+		t.Errorf("mount command ran %d times; a valid Filestore volume must mount its NFS root once", fake.mounts.Load())
 	}
 }
 
@@ -882,7 +889,7 @@ func TestCreateRollsBackTheRecordWhenALaterVolumeFails(t *testing.T) {
 	outbound := true
 	volumes := []dto.VolumeDTO{
 		{VolumeId: "vol-ok", MountPath: "/a", Filestore: &dto.FilestoreRef{Instance: "ml-scratch", Server: "10.0.0.7", Export: "/vol1"}},
-		{VolumeId: "../escape", MountPath: "/b", Filestore: &dto.FilestoreRef{Instance: "ml-scratch", Server: "10.0.0.7", Export: "/vol1"}},
+		{VolumeId: "vol-clash", MountPath: "/b", Filestore: &dto.FilestoreRef{Instance: "ml-scratch", Server: "10.0.0.8", Export: "/vol2"}},
 	}
 
 	_, _, err := c.Create(ctx, dto.CreateBoxDTO{
@@ -891,10 +898,10 @@ func TestCreateRollsBackTheRecordWhenALaterVolumeFails(t *testing.T) {
 		Volumes:         volumes,
 	})
 	if err == nil {
-		t.Fatal("expected the volume-id guard failure from the second volume, got nil")
+		t.Fatal("expected the conflicting-target failure from the second volume, got nil")
 	}
-	if !strings.Contains(err.Error(), "invalid filestore volume id") {
-		t.Fatalf("expected the volume-id guard error, got %q", err)
+	if !strings.Contains(err.Error(), "conflicting filestore target") {
+		t.Fatalf("expected the conflicting-target error, got %q", err)
 	}
 
 	recordPath := filepath.Join(getVolumeMountRecordDir(), boxID+".json")
@@ -920,8 +927,8 @@ func TestCreateRollsBackTheRecordWhenALaterVolumeFails(t *testing.T) {
 		OutboundEnabled: &outbound,
 		Volumes:         volumes,
 	})
-	if err == nil || !strings.Contains(err.Error(), "invalid filestore volume id") {
-		t.Fatalf("Create with an existing reference returned %v, want volume-id failure", err)
+	if err == nil || !strings.Contains(err.Error(), "conflicting filestore target") {
+		t.Fatalf("Create with an existing reference returned %v, want conflicting-target failure", err)
 	}
 	if got := commandLog(t, umountLogPath); got != nil {
 		t.Errorf("rollback unmounted %v despite another box's reference", got)
@@ -1155,8 +1162,8 @@ func TestFilestoreValidatesTargetForEveryReference(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "requires both server and export") {
 		t.Fatalf("second reference returned %v, want missing-target error", err)
 	}
-	if got := fake.mounts.Load(); got != 1 {
-		t.Fatalf("mount command ran %d times, want only the first valid reference to mount", got)
+	if got := fake.mounts.Load(); got != 0 {
+		t.Fatalf("mount command ran %d times, want upfront validation to refuse before any mount work", got)
 	}
 }
 
@@ -1229,11 +1236,11 @@ func TestCreateRollbackReclaimsAfterCancellation(t *testing.T) {
 		Id: "abc123def456", OutboundEnabled: &outbound,
 		Volumes: []dto.VolumeDTO{
 			{VolumeId: "vol-ok", MountPath: "/a", Filestore: &dto.FilestoreRef{Instance: "ml-scratch", Server: "10.0.0.7", Export: "/vol1"}},
-			{VolumeId: "../escape", MountPath: "/b", Filestore: &dto.FilestoreRef{Instance: "ml-scratch", Server: "10.0.0.7", Export: "/vol1"}},
+			{VolumeId: "vol-clash", MountPath: "/b", Filestore: &dto.FilestoreRef{Instance: "ml-scratch", Server: "10.0.0.8", Export: "/vol2"}},
 		},
 	})
-	if err == nil || !strings.Contains(err.Error(), "invalid filestore volume id") {
-		t.Fatalf("Create returned %v, want the second volume's guard failure", err)
+	if err == nil || !strings.Contains(err.Error(), "conflicting filestore target") {
+		t.Fatalf("Create returned %v, want the second volume's conflicting-target failure", err)
 	}
 	root := filepath.Join(getVolumeMountBasePath(), filestoreMountPrefix+"ml-scratch")
 	if got, want := commandLog(t, umountLogPath), []string{root}; !reflect.DeepEqual(got, want) {
@@ -1671,8 +1678,8 @@ func TestCreateReplayRestoresPriorRecordOnFailure(t *testing.T) {
 			{VolumeId: "../escape", MountPath: "/b", Filestore: &dto.FilestoreRef{Instance: "ml-scratch", Server: "10.0.0.7", Export: "/vol1"}},
 		},
 	})
-	if err == nil || !strings.Contains(err.Error(), "invalid filestore volume id") {
-		t.Fatalf("replay returned %v, want volume-id failure", err)
+	if err == nil || !strings.Contains(err.Error(), "invalid volume id") {
+		t.Fatalf("replay returned %v, want volume shape failure", err)
 	}
 
 	record, readErr := c.readBoxVolumeMountRecord(boxID)
@@ -1732,11 +1739,11 @@ func TestCreateReplayDoesNotReclaimWhenRecordRollbackFails(t *testing.T) {
 		Id: boxID, OutboundEnabled: &outbound,
 		Volumes: []dto.VolumeDTO{
 			{VolumeId: "vol-ok", MountPath: "/a", Filestore: &dto.FilestoreRef{Instance: "ml-scratch", Server: "10.0.0.7", Export: "/vol1"}},
-			{VolumeId: "../escape", MountPath: "/b", Filestore: &dto.FilestoreRef{Instance: "ml-scratch", Server: "10.0.0.7", Export: "/vol1"}},
+			{VolumeId: "vol-clash", MountPath: "/b", Filestore: &dto.FilestoreRef{Instance: "ml-scratch", Server: "10.0.0.8", Export: "/vol2"}},
 		},
 	})
-	if err == nil || !strings.Contains(err.Error(), "invalid filestore volume id") {
-		t.Fatalf("replay returned %v, want volume-id failure", err)
+	if err == nil || !strings.Contains(err.Error(), "conflicting filestore target") {
+		t.Fatalf("replay returned %v, want conflicting-target failure", err)
 	}
 	if !restoreLost {
 		t.Fatal("test did not reach the lost prior-record rollback failure")

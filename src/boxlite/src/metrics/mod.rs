@@ -25,7 +25,9 @@
 //! // Level 2: Per-box metrics
 //! let (box_id, litebox) = runtime.create(Default::default()).await?;
 //! let box_metrics = litebox.metrics().await?;
-//! println!("Box boot time: {}ms", box_metrics.guest_boot_duration_ms().unwrap_or(0));
+//! if let Some(ms) = box_metrics.guest_boot_duration_ms() {
+//!     println!("Guest connect duration: {ms}ms");
+//! }
 //! # Ok(())
 //! # }
 //! ```

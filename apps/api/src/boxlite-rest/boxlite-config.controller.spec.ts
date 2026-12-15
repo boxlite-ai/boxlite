@@ -77,3 +77,19 @@ describe('volume storage capability discovery', () => {
     },
   )
 })
+
+describe('volume mount option capability discovery', () => {
+  it('advertises mount options on every deployment: the rollout switches are gone', () => {
+    const controller = new BoxliteConfigController(createConfig({}))
+
+    expect(controller.getConfig().capabilities.volume_read_only_enabled).toBe(true)
+    expect(controller.getConfig().capabilities.typed_mounts_enabled).toBe(true)
+  })
+})
+
+describe('exec capability discovery', () => {
+  it('advertises sync_exec_enabled: true', () => {
+    const controller = new BoxliteConfigController(createConfig({}))
+    expect(controller.getConfig().capabilities.sync_exec_enabled).toBe(true)
+  })
+})

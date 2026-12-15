@@ -163,7 +163,7 @@ build_guest() {
 
 # Build the guest e2fsprogs tools (mke2fs, resize2fs).
 #
-# These are required by GuestArtifacts::get() on the default boot path, so they
+# These are required by minimal guest rootfs initialization on the default boot path, so they
 # must always be produced here rather than treated as optional — a runtime
 # missing them builds fine but fails on the first Box start.
 

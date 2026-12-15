@@ -10,6 +10,7 @@ let requestedUrls: string[] = []
 let requestedMethod = ''
 let requestedData: unknown
 let requestedTimeout: number | undefined
+let requestedAuthorization: unknown
 function serve(data: unknown | ((url: string) => unknown)): BillingApiClient {
   requestedUrls = []
   axios.defaults.adapter = (async (cfg: {
@@ -18,12 +19,14 @@ function serve(data: unknown | ((url: string) => unknown)): BillingApiClient {
     method?: string
     data?: unknown
     timeout?: number
+    headers?: { Authorization?: unknown }
   }) => {
     requestedUrl = `${cfg.baseURL ?? ''}${cfg.url ?? ''}`
     requestedUrls.push(requestedUrl)
     requestedMethod = cfg.method ?? ''
     requestedData = cfg.data
     requestedTimeout = cfg.timeout
+    requestedAuthorization = cfg.headers?.Authorization
     const responseData = typeof data === 'function' ? data(requestedUrl) : data
     return { data: responseData, status: 200, statusText: 'OK', headers: {}, config: cfg }
   }) as never
@@ -32,6 +35,18 @@ function serve(data: unknown | ((url: string) => unknown)): BillingApiClient {
 
 afterEach(() => {
   axios.defaults.adapter = undefined as never
+})
+
+describe('getOrganizationReferralCode', () => {
+  it('reads the code from the authenticated organization endpoint', async () => {
+    const api = serve({ organizationId: 'org-1', code: '7KMNP4XZQ2', reward: null })
+
+    await expect(api.getOrganizationReferralCode('org-1')).resolves.toBe('7KMNP4XZQ2')
+    expect(requestedUrls).toEqual(['http://billing.test/api/billing/organization/org-1/referral-code'])
+    expect(requestedMethod).toBe('get')
+    expect(requestedAuthorization).toBe('Bearer tok')
+    expect(requestedData).toBeUndefined()
+  })
 })
 
 describe('redeemCoupon', () => {

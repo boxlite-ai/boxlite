@@ -22,6 +22,7 @@ import { Organization } from '../../organization/entities/organization.entity'
 import { OrganizationEvents } from '../../organization/constants/organization-events.constant'
 import { TypedConfigService } from '../../config/typed-config.service'
 import { subscribeBusinessEvents } from '../../common/utils/business-event.util'
+import { logSignupAttributionSkip, signupAttributionEvent } from '../signup-attribution-log'
 
 @Injectable()
 export class AnalyticsService implements OnApplicationShutdown {
@@ -82,15 +83,22 @@ export class AnalyticsService implements OnApplicationShutdown {
 
   capture(event: Parameters<PostHog['capture']>[0], subjects: AnalyticsSubjects, consentSince?: Date): void {
     const client = this.posthog
-    if (!client || this.closing || (!subjects.users.length && !subjects.organizations.length)) return
+    const onSkip = event.event === signupAttributionEvent ? logSignupAttributionSkip : undefined
+    if (!client) return onSkip?.('analytics_disabled')
+    if (this.closing) return onSkip?.('shutdown_in_progress')
+    if (!subjects.users.length && !subjects.organizations.length) return onSkip?.('no_subjects')
     const occurredAt = event.timestamp ?? new Date()
     const delivery = this.consent
-      .dispatch(subjects, consentSince ?? occurredAt, () =>
-        client.deliver({
-          ...event,
-          timestamp: occurredAt,
-          properties: { ...event.properties, environment: this.configService.get('posthog.environment') },
-        }),
+      .dispatch(
+        subjects,
+        consentSince ?? occurredAt,
+        () =>
+          client.deliver({
+            ...event,
+            timestamp: occurredAt,
+            properties: { ...event.properties, environment: this.configService.get('posthog.environment') },
+          }),
+        onSkip,
       )
       .catch(() => this.logger.warn('PostHog analytics capture failed'))
     this.pending.add(delivery)

@@ -35,7 +35,7 @@ pub use exec::{
 };
 pub use executions::ExecutionsHandle;
 pub(crate) use manager::BoxManager;
-pub use mounts::{MountHandle, MountInfo, MountRequest, MountState};
+pub use mounts::{MountHandle, MountInfo, MountOptions, MountState};
 pub use network::{
     BoxConnection, BoxReader, BoxTunnel, BoxWriter, NetworkHandle, SocketAddress, TunnelForwarder,
     TunnelOptions,
@@ -50,6 +50,7 @@ pub use state::{BoxResources, BoxState, BoxStatus, HealthState, HealthStatus};
 pub(crate) use box_impl::SharedBoxImpl;
 pub(crate) use init::BoxBuilder;
 pub(crate) use local_snapshot::LocalSnapshotBackend;
+pub(crate) use watcher::BoxWatchers;
 
 use std::path::Path;
 use std::sync::Arc;

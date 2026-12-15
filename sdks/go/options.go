@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"unicode/utf8"
 	"unsafe"
 )
 
@@ -234,6 +235,11 @@ type Secret struct {
 	Headers map[string]string
 }
 
+type createSecret struct {
+	Secret
+	named bool
+}
+
 type boxConfig struct {
 	checkpointSet      bool
 	checkpointOverride bool
@@ -257,7 +263,7 @@ type boxConfig struct {
 	detach             *bool
 	network            *NetworkSpec
 	networkErr         error // deferred WithNetwork validation error, surfaced at conversion
-	secrets            []Secret
+	secrets            []createSecret
 	advanced           *AdvancedBoxOptions // nil = runtime defaults; non-nil = caller-owned advanced opts applied via boxlite_options_set_advanced
 }
 
@@ -267,7 +273,9 @@ type volumeEntry struct {
 	managedVolume string
 	hostPath      string
 	guestPath     string
+	subPath       string
 	readOnly      bool
+	cloudVolume   bool
 }
 
 // WithName sets a human-readable name for the box.
@@ -357,6 +365,67 @@ func WithBindMountReadOnly(hostPath, guestPath string) BoxOption {
 
 		c.volumes = append(c.volumes, volumeEntry{hostPath: hostPath, guestPath: guestPath, readOnly: true})
 	}
+}
+
+// WithBindMountSubPath binds one relative directory from a cloud-managed
+// volume root. An empty subPath selects the whole root.
+//
+// A read-only mount never creates anything. A read-write mount asks the guest
+// to create missing subpath components only inside hostRoot.
+func WithBindMountSubPath(hostRoot, guestTarget, subPath string, readOnly bool) BoxOption {
+	return func(c *boxConfig) {
+		c.checkpointOverride = true
+
+		c.volumes = append(c.volumes, volumeEntry{
+			hostPath:    hostRoot,
+			guestPath:   guestTarget,
+			subPath:     normalizeLegacyCloudSubPath(subPath),
+			readOnly:    readOnly,
+			cloudVolume: true,
+		})
+	}
+}
+
+// normalizeLegacyCloudSubPath canonicalizes spellings the old Runner
+// filepath.Join accepted: one trailing slash and "." components. Empty
+// components and ".." are preserved for validation; an all-dot path selects
+// the whole volume.
+func normalizeLegacyCloudSubPath(subPath string) string {
+	if subPath == "" || strings.HasPrefix(subPath, "/") || strings.HasSuffix(subPath, "//") {
+		return subPath
+	}
+
+	value := strings.TrimSuffix(subPath, "/")
+	parts := strings.Split(value, "/")
+	cleaned := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if part == "." {
+			continue
+		}
+		cleaned = append(cleaned, part)
+	}
+	return strings.Join(cleaned, "/")
+}
+
+// validateCloudBindSubPath applies the same component rules as the Runner and
+// guest. The C ABI cannot return a validation error, so rejecting here keeps a
+// malformed option from disappearing into a later guest-start failure.
+func validateCloudBindSubPath(subPath string) error {
+	if subPath == "" {
+		return nil
+	}
+	if strings.ContainsRune(subPath, 0) ||
+		strings.HasPrefix(subPath, "/") ||
+		strings.HasSuffix(subPath, "/") ||
+		len(subPath) > 4096 {
+		return fmt.Errorf("VOLUME_SUBPATH_INVALID: invalid subpath %q", subPath)
+	}
+	for _, component := range strings.Split(subPath, "/") {
+		if component == "" || component == "." || component == ".." || len(component) > 255 {
+			return fmt.Errorf("VOLUME_SUBPATH_INVALID: invalid subpath %q", subPath)
+		}
+	}
+	return nil
 }
 
 // WithManagedVolume mounts a managed volume into the box.
@@ -455,7 +524,15 @@ func WithSecret(secret Secret) BoxOption {
 	return func(c *boxConfig) {
 		c.checkpointOverride = true
 
-		c.secrets = append(c.secrets, secret)
+		c.secrets = append(c.secrets, createSecret{Secret: secret})
+	}
+}
+
+// WithSecretReference adds an organization secret to a hosted Box.
+func WithSecretReference(name string) BoxOption {
+	return func(c *boxConfig) {
+		c.checkpointOverride = true
+		c.secrets = append(c.secrets, createSecret{Secret: Secret{Name: name}, named: true})
 	}
 }
 
@@ -548,6 +625,12 @@ func buildCOptions(image string, cfg *boxConfig) (*C.CBoxliteOptions, error) {
 	}
 	// C strings cannot carry NUL; reject it before conversion can hide it from Rust.
 	for _, secret := range cfg.secrets {
+		if secret.named {
+			if secret.Name == "" || strings.ContainsRune(secret.Name, 0) || !utf8.ValidString(secret.Name) {
+				return nil, &Error{Code: ErrInvalidArgument, Message: "invalid organization secret name"}
+			}
+			continue
+		}
 		if len(secret.Headers) == 0 {
 			return nil, &Error{Code: ErrInvalidArgument, Message: fmt.Sprintf("secret %q has no headers; recreate the box with headers", secret.Name)}
 		}
@@ -639,7 +722,19 @@ func buildCOptions(image string, cfg *boxConfig) (*C.CBoxliteOptions, error) {
 			C.free(unsafe.Pointer(cVolume))
 		} else {
 			cHost := toCString(volume.hostPath)
-			C.boxlite_options_add_bind_mount(cOpts, cHost, cGuest, readOnly)
+			if volume.cloudVolume {
+				if err := validateCloudBindSubPath(volume.subPath); err != nil {
+					C.free(unsafe.Pointer(cHost))
+					C.free(unsafe.Pointer(cGuest))
+					C.boxlite_options_free(cOpts)
+					return nil, err
+				}
+				cSub := toCString(volume.subPath)
+				C.boxlite_options_add_bind_mount_subdir(cOpts, cHost, cGuest, cSub, readOnly)
+				C.free(unsafe.Pointer(cSub))
+			} else {
+				C.boxlite_options_add_bind_mount(cOpts, cHost, cGuest, readOnly)
+			}
 			C.free(unsafe.Pointer(cHost))
 		}
 		C.free(unsafe.Pointer(cGuest))
@@ -711,6 +806,15 @@ func buildCOptions(image string, cfg *boxConfig) (*C.CBoxliteOptions, error) {
 	}
 	for _, secret := range cfg.secrets {
 		cName := toCString(secret.Name)
+		if secret.named {
+			result := C.boxlite_options_add_secret_reference(cOpts, cName)
+			C.free(unsafe.Pointer(cName))
+			if result != C.Ok {
+				C.boxlite_options_free(cOpts)
+				return nil, &Error{Code: ErrInvalidArgument, Message: "invalid organization secret name"}
+			}
+			continue
+		}
 		cValue := toCString(secret.Value)
 		placeholder := secret.Placeholder
 		if placeholder == "" {

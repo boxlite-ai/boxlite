@@ -47,9 +47,9 @@ import {
   type UpgradeOneRequest,
 } from './upgrade-runners.ts'
 import { encodeUpgradePayload, renderPolicyScripts } from '../stack/runner-upgrade.ts'
+import { ENROLLED_RUNNER_POLICY } from '../stack/runner-enrollment.ts'
 import { RUNNER_PORT, runnerNamePrefix, runnerPolicyBatches } from '../stack/runners.ts'
 import { resolveRunnerBinary } from '../stack/runner-binary.ts'
-import { zoneIn } from '../stack/providers/gcp/index.ts'
 
 export class RunnerUpdateError extends Error {
   constructor(message: string) {
@@ -89,7 +89,7 @@ const OWN_OPTIONS = { flags: ['allow-downgrade'], values: ['host'] }
 // the stack names a host with — one definition, so discovery cannot drift from
 // creation, and a roll in one stage never sees another stage's hosts.
 
-export type Host = { target: string; label: string; policyLabel?: string }
+export type Host = { target: string; label: string; policyLabel?: string; zone?: string }
 
 /**
  * The order the fleet was created in, which is the order to visit it in.
@@ -150,13 +150,13 @@ const awsHosts = (region: string, run: RunCommand, prefix: string): Host[] => {
 
 const gcpHosts = ({
   project,
-  zone,
+  region,
   run,
   prefix,
   stage,
 }: {
   project: string
-  zone: string
+  region: string
   run: RunCommand
   prefix: string
   stage: string
@@ -166,19 +166,53 @@ const gcpHosts = ({
     'instances',
     'list',
     `--project=${project}`,
-    `--zones=${zone}`,
-    `--filter=name~^${prefix} AND status=RUNNING`,
-    '--format=json(name,labels)',
+    `--filter=name~^${prefix} AND zone~/${region}-[a-z]$`,
+    '--format=json(name,labels,zone,status)',
   ])
   if (!listed.ok) throw new RunnerUpdateError(`could not list the fleet: ${listed.stderr || '(no stderr)'}`)
-  return (JSON.parse(listed.stdout) as { name: string; labels?: Record<string, string> }[])
-    .map(({ name, labels }) => {
+  return (JSON.parse(listed.stdout) as { name: string; zone: string; status: string; labels?: Record<string, string> }[])
+    .map(({ name, labels, status, zone: location }) => {
       if (labels?.['boxlite-stage'] !== stage) {
         throw new RunnerUpdateError(`${name} has no matching stage label; reconcile the fleet through mdeploy`)
       }
-      return { target: name, label: name, policyLabel: labels['boxlite-runner'] }
+      if (status !== 'RUNNING') throw new RunnerUpdateError(`${name} must be running before rolling the fleet`)
+      const zone = location?.split('/').at(-1)
+      if (!zone || zone.slice(0, -2) !== region || !/^[a-z]+-[a-z]+[0-9]+-[a-z]$/.test(zone)) {
+        throw new RunnerUpdateError(`Invalid runner location for ${name}`)
+      }
+      return { zone, target: name, label: name, policyLabel: labels['boxlite-runner'] }
     })
     .sort(compareHostsIn(prefix))
+}
+
+/** Zone inventory is independent of the VMs: a policy can survive its last host. */
+function verifyAssignmentInventory(
+  batches: readonly { name: string; zone: string }[],
+  project: string,
+  region: string,
+  run: RunCommand,
+): void {
+  const inventory = run('gcloud', ['compute', 'regions', 'describe', region, `--project=${project}`, '--format=json(zones)'])
+  if (!inventory.ok) throw new RunnerUpdateError(`Could not discover zones in ${region}`)
+  const { zones } = JSON.parse(inventory.stdout) as { zones: string[] }
+  const canary = batches[0]!.name
+  const expected = new Set(batches.map(batch => `${batch.zone}/${batch.name}`))
+  for (const location of zones) {
+    const zone = location.split('/').at(-1)!
+    const listed = run('gcloud', [
+      'compute', 'os-config', 'os-policy-assignments', 'list',
+      `--project=${project}`, `--location=${zone}`, '--format=json(name)',
+    ])
+    if (!listed.ok) throw new RunnerUpdateError(`Could not read runner assignments in ${zone}`)
+    for (const policy of JSON.parse(listed.stdout) as { name: string }[]) {
+      const name = policy.name.split('/').at(-1)
+      if (name !== canary && name !== canary + '-fleet') continue
+      if (!expected.delete(`${zone}/${name}`)) {
+        throw new RunnerUpdateError(`Assignment ${zone}/${name} has no matching runner; reconcile through mdeploy`)
+      }
+    }
+  }
+  if (expected.size) throw new RunnerUpdateError(`Missing runner assignments: ${[...expected].join(', ')}; run mdeploy`)
 }
 
 /** The subset an operator named, or all of them. Naming one that is not there is a mistake, not a filter. */
@@ -291,7 +325,7 @@ export const updateRunners = async ({
       ? awsHosts(scope.region as string, run, prefix)
       : gcpHosts({
           project: scope.project as string,
-          zone: zoneIn(scope.region as string, scope.zone ?? null),
+          region: scope.region as string,
           run,
           prefix,
           stage: scope.stage as string,
@@ -329,14 +363,14 @@ export const updateRunners = async ({
           'the assignment pointing at a single machine after the roll',
       )
     }
-    const zone = zoneIn(scope.region as string, scope.zone ?? null)
     if (hosts[0]!.target !== prefix)
       throw new RunnerUpdateError(`the canary ${prefix} must be running before rolling the fleet`)
     const labels = hosts.map((host) => host.policyLabel)
     if (labels.some((label) => !label) || new Set(labels).size !== labels.length) {
       throw new RunnerUpdateError('GCP runner labels must be present and unique; reconcile the fleet through mdeploy')
     }
-    const batches = runnerPolicyBatches({ app: config.app, stage: scope.stage as string }, hosts)
+    const batches = runnerPolicyBatches({ app: config.app, stage: scope.stage as string }, hosts, host => host.zone!)
+    verifyAssignmentInventory(batches, scope.project as string, scope.region as string, run)
     // Preflight every batch before the first write, including migration from
     // the original assignment that selected the entire fleet.
     const deployed = batches.map((batch) => {
@@ -347,7 +381,7 @@ export const updateRunners = async ({
         'describe',
         batch.name,
         `--project=${scope.project}`,
-        `--location=${zone}`,
+        `--location=${batch.zone}`,
         '--format=json',
       ])
       if (!result.ok) throw new RunnerUpdateError(`could not read ${batch.name}; run mdeploy before runner:update`)
@@ -371,8 +405,30 @@ export const updateRunners = async ({
       ) {
         throw new RunnerUpdateError(`${batch.name} does not match the canary rollout; run mdeploy before runner:update`)
       }
-      if (!Array.isArray(policy.osPolicies) || !policy.osPolicies.some((item: any) => item.id === 'runner-binary')) {
-        throw new RunnerUpdateError(`${batch.name} has no runner-binary policy; run mdeploy before runner:update`)
+      const binaryPolicies = policy.osPolicies?.filter(
+        (item: { id: string }) => item.id === ENROLLED_RUNNER_POLICY || item.id === 'runner-binary',
+      )
+      const binaryPolicy = binaryPolicies?.length === 1 ? binaryPolicies[0] : undefined
+      const resources = binaryPolicy?.resourceGroups?.flatMap(
+        (group: { resources: { id: string }[] }) => group.resources,
+      )
+      const swaps = resources?.filter((resource: { id: string }) => resource.id === 'swap-binary')
+      if (swaps?.length !== 1) {
+        throw new RunnerUpdateError(`${batch.name} needs exactly one swap-binary resource; run mdeploy before runner:update`)
+      }
+      // The deployed group may also enroll the host before starting the binary.
+      const scripts = renderPolicyScripts({
+        identity: binary.identity,
+        binary,
+        port: RUNNER_PORT,
+        allowDowngrade,
+        requireServingVersion: resources.some(
+          (resource: { id: string }) => resource.id === 'converge-unit-environment',
+        ),
+      })
+      swaps[0].exec = {
+        validate: { interpreter: 'NONE', script: scripts.validate },
+        enforce: { interpreter: 'NONE', script: scripts.enforce },
       }
       return policy.osPolicies
     })
@@ -381,16 +437,10 @@ export const updateRunners = async ({
       upgradeFleetOverPolicy({
         targets: batch.hosts.map((host) => host.target),
         identity: binary.identity,
-        scripts: renderPolicyScripts({
-          identity: binary.identity,
-          binary,
-          port: RUNNER_PORT,
-          allowDowngrade,
-        }),
         project: scope.project as string,
-        zone,
+        zone: batch.zone,
         assignment: batch.name,
-        existingPolicies: deployed[index],
+        osPolicies: deployed[index],
         run,
         sleep,
         log,
@@ -407,14 +457,9 @@ export const updateRunners = async ({
       identity: binary.identity,
       payload,
       label: host.label,
-      ...(home.identity.home === 'aws'
-        ? { cloud: 'aws' as const, target: host.target, region: scope.region as string }
-        : {
-            cloud: 'gcp' as const,
-            target: host.target,
-            project: scope.project as string,
-            zone: zoneIn(scope.region as string, scope.zone ?? null),
-          }),
+      cloud: 'aws',
+      target: host.target,
+      region: scope.region as string,
     } satisfies UpgradeOneRequest
     // Sequential, and a failure stops the roll: the hosts not yet visited keep
     // serving what they were serving. The same property the deploy gets from

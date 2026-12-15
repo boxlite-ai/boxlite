@@ -38,15 +38,15 @@ func TestSSHUsageBorrowsAnIndependentHandle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = client.TakeSSHUsage(t.Context(), "native")
+	err = client.WatchSSHUsage(t.Context(), "native", func(*boxlite.SSHUsageBatch) { t.Error("unexpected event") })
 	var sdkErr *boxlite.Error
 	if !errors.As(err, &sdkErr) || sdkErr.Code != boxlite.ErrUnsupported {
-		t.Fatalf("native-only drain on REST: %v", err)
+		t.Fatalf("native-only subscription on REST: %v", err)
 	}
 	if _, err := cached.Info(t.Context()); err != nil {
-		t.Fatalf("usage drain invalidated the business handle: %v", err)
+		t.Fatalf("usage subscription invalidated the business handle: %v", err)
 	}
-	if _, err := client.TakeSSHUsage(t.Context(), "missing"); !boxlite.IsNotFound(err) {
+	if err := client.WatchSSHUsage(t.Context(), "missing", func(*boxlite.SSHUsageBatch) {}); !boxlite.IsNotFound(err) {
 		t.Fatalf("missing native box: %v", err)
 	}
 }

@@ -11,9 +11,10 @@ import { TypeOrmModule } from '@nestjs/typeorm'
 import { User } from './user.entity'
 import { RegistrationConsent } from './registration-consent.entity'
 import { LinkedIdentityService } from './linked-identity.service'
+import { CommerceModule } from '../commerce/commerce.module'
 
 @Module({
-  imports: [TypeOrmModule.forFeature([User, RegistrationConsent])],
+  imports: [TypeOrmModule.forFeature([User, RegistrationConsent]), CommerceModule],
   controllers: [UserController],
   providers: [UserService, LinkedIdentityService],
   exports: [UserService, LinkedIdentityService],

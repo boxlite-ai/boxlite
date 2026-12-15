@@ -38,7 +38,6 @@ const storedUser = {
   createdAt,
   role: 'user',
   emailVerified: true,
-  registrationConsentPending: false,
   keyPair: { privateKey: 'private-key', publicKey: 'public-key' },
 } as User
 
@@ -51,7 +50,7 @@ describe('POST /api/auth/register', () => {
   let validate: jest.SpyInstance
   let jwks: Server
   let signingKey: jose.KeyLike
-  const users = { findOne: jest.fn(), create: jest.fn(), completePendingRegistration: jest.fn() }
+  const users = { findOne: jest.fn(), create: jest.fn() }
   const loginEvents = { recordFirstUse: jest.fn() }
   const settings = { secretKey: SECRET, expectedHostnames: ['console.example.com'], action: 'signup', timeoutMs: 5000 }
   const legal = {
@@ -118,7 +117,6 @@ describe('POST /api/auth/register', () => {
     identity = { sub: storedUser.id, name: 'Token User', email: '  Token@GMAIL.COM  ', email_verified: true }
     users.findOne.mockReset().mockResolvedValue(null)
     users.create.mockReset().mockImplementation(async (dto) => ({ ...storedUser, ...dto }))
-    users.completePendingRegistration.mockReset()
     loginEvents.recordFirstUse.mockReset().mockResolvedValue(undefined)
     config.getOrThrow.mockClear()
     verifyJwt = jest.spyOn(jose, 'jwtVerify')
@@ -144,10 +142,14 @@ describe('POST /api/auth/register', () => {
       .setProtectedHeader({ alg: 'RS256', kid: 'registration-test-key' })
       .sign(signingKey)
 
-  const post = async (body: unknown = { turnstileToken: CHALLENGE }, authorization?: string | null) => {
+  const post = async (
+    body: unknown = { turnstileToken: CHALLENGE },
+    authorization?: string | null,
+    referralCode?: string,
+  ) => {
     const header = authorization === undefined ? `Bearer ${await sign(identity)}` : authorization
     return axios.post(endpoint, body, {
-      headers: header ? { Authorization: header } : {},
+      headers: { Authorization: header, 'X-BoxLite-Referral-Code': referralCode },
       validateStatus: () => true,
       proxy: false,
     })
@@ -167,8 +169,11 @@ describe('POST /api/auth/register', () => {
     expect(users.create).not.toHaveBeenCalled()
     expect(fetchMock).not.toHaveBeenCalled()
 
-    expect((await post({ ...challenge, ...versions, accepted: true, acceptedAt: '1999-01-01' })).status).toBe(201)
-    expect(users.create).toHaveBeenCalledWith(expect.anything(), expect.anything(), versions)
+    expect(
+      (await post({ ...challenge, ...versions, accepted: true, acceptedAt: '1999-01-01' }, undefined, 'ABCD2345EF'))
+        .status,
+    ).toBe(201)
+    expect(users.create).toHaveBeenCalledWith(expect.anything(), expect.anything(), 'ABCD2345EF', versions)
     expect(fetchMock).toHaveBeenCalledTimes(enabled ? 1 : 0)
 
     users.findOne.mockResolvedValue(storedUser)
@@ -176,28 +181,12 @@ describe('POST /api/auth/register', () => {
     expect(users.create).toHaveBeenCalledTimes(1)
   })
 
-  it('requires valid consent for an adopted target and submits it without creating a second user', async () => {
-    currentLegal = legal
-    turnstileEnabled = false
-    users.findOne.mockResolvedValue({ ...storedUser, registrationConsentPending: true })
-    users.completePendingRegistration.mockResolvedValue({ user: storedUser, completed: true })
-
-    expect(await post({})).toMatchObject({ status: 400, data: { code: 'consent_required' } })
-    expect(users.completePendingRegistration).not.toHaveBeenCalled()
-
-    const versions = { tosVersion: legal.tosVersion, privacyVersion: legal.privacyVersion }
-    expect(await post({ accepted: true, ...versions })).toMatchObject({ status: 200 })
-    expect(users.completePendingRegistration).toHaveBeenCalledWith(
-      storedUser.id,
-      versions,
-      'platform-default-region',
-      undefined,
-    )
-    expect(users.create).not.toHaveBeenCalled()
-  })
-
   it('creates a user from verified JWT claims and returns only UserDto with 201', async () => {
-    const response = await post({ turnstileToken: CHALLENGE, id: 'spoofed', email: 'spoofed@gmail.com', role: 'admin' })
+    const response = await post(
+      { turnstileToken: CHALLENGE, id: 'spoofed', email: 'spoofed@gmail.com', role: 'admin' },
+      undefined,
+      'ABCD2345EF',
+    )
 
     expect(response.status).toBe(201)
     expect(response.data).toEqual({
@@ -216,6 +205,7 @@ describe('POST /api/auth/register', () => {
         defaultOrganizationDefaultRegionId: 'platform-default-region',
       },
       Context.user({ userId: storedUser.id, authMethod: 'jwt' }),
+      'ABCD2345EF',
       undefined,
     )
     expect(verifyJwt).toHaveBeenCalledWith(expect.any(String), expect.any(Function), {
@@ -313,6 +303,7 @@ describe('POST /api/auth/register', () => {
       }),
       Context.user({ userId: 'okta-user', authMethod: 'jwt' }),
       undefined,
+      undefined,
     )
   })
 
@@ -322,6 +313,7 @@ describe('POST /api/auth/register', () => {
     expect(users.create).toHaveBeenCalledWith(
       expect.objectContaining({ name: 'Unknown' }),
       Context.user({ userId: storedUser.id, authMethod: 'jwt' }),
+      undefined,
       undefined,
     )
   })
@@ -373,12 +365,12 @@ describe('POST /api/auth/register', () => {
         {
           transaction: async (work) =>
             work({
-              query: async () => [],
               insert: async () => {
                 throw conflict
               },
             }),
         } as never,
+        {} as never,
       )
       users.create.mockImplementation((dto, ctx) => creator.create(dto, ctx))
       const response = await post()

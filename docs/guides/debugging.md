@@ -30,6 +30,22 @@ RUST_LOG=debug cargo run
 - `warn` - Warnings
 - `error` - Errors only
 
+The guest agent defaults to `WARN` when `RUST_LOG` is unset in the guest.
+Set `RUST_LOG` in the guest agent's environment to override it.
+
+## Measure startup time
+
+- Set `BOXLITE_SHIM_TIMING=1` in the host environment before starting BoxLite.
+  Look for `[shim] T+…ms` lines in `shim.stderr` under the box directory.
+- Set `BOXLITE_GUEST_BOOT_TIMING=1` in the guest agent's environment to emit
+  `[guest] T+…ms` milestones in the guest console (`logs/console.log` under the
+  box directory). For the native VMM with a custom kernel, append
+  `BOXLITE_GUEST_BOOT_TIMING=1` to the kernel command line before any `--`
+  separator so Linux passes it to PID 1. Setting it only in the host environment
+  does not enable guest timing.
+
+Timing output is independent of `RUST_LOG`.
+
 ## Inspect box state
 
 **Get Box Information:**

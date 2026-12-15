@@ -13,6 +13,7 @@ import { ErrorBoundaryFallback } from '../ErrorBoundaryFallback'
 const api = vi.hoisted(() => ({ userApi: { getAuthenticatedUser: vi.fn() }, register: vi.fn() }))
 const widgetMount = vi.hoisted(() => vi.fn())
 const auth = vi.hoisted(() => ({ user: { profile: { sub: 'auth0|user' } } }))
+const config = vi.hoisted(() => ({ turnstileEnabled: true }))
 const businessMount = vi.fn()
 const businessUnmount = vi.fn()
 vi.mock('@/hooks/useApi', () => ({ useApi: () => api }))
@@ -24,7 +25,7 @@ const legal = {
 }
 const widgetConfig = { turnstile: { sitekey: 'sitekey', action: 'signup' } }
 vi.mock('@/hooks/useConfig', () => ({
-  useConfig: () => useQueryClient().getQueryData(queryKeys.config.all) ?? widgetConfig,
+  useConfig: () => useQueryClient().getQueryData(queryKeys.config.all) ?? (config.turnstileEnabled ? widgetConfig : {}),
 }))
 vi.mock('react-oidc-context', () => ({ useAuth: () => auth }))
 vi.mock('../Turnstile', () => ({
@@ -42,7 +43,7 @@ function Business() {
     businessMount()
     return () => businessUnmount()
   }, [])
-  return <p>Business at {location.pathname + location.search}</p>
+  return <p>Business at {location.pathname + location.search + location.hash}</p>
 }
 
 const required = () => new RegistrationError('Complete registration to continue', 'registration_required')
@@ -54,6 +55,7 @@ beforeEach(() => {
   globalThis.IS_REACT_ACT_ENVIRONMENT = true
   vi.clearAllMocks()
   auth.user.profile.sub = 'auth0|user'
+  config.turnstileEnabled = true
   onlineManager.setOnline(true)
   api.register.mockReset()
   api.userApi.getAuthenticatedUser.mockReset().mockRejectedValue(required())
@@ -81,11 +83,12 @@ function CachedConfig({ fetchConfig }: { fetchConfig: () => Promise<unknown> }) 
   return null
 }
 
-async function render(fetchConfig?: () => Promise<unknown>) {
+async function render(input?: string | (() => Promise<unknown>)) {
+  const fetchConfig = typeof input === 'function' ? input : undefined
   await act(async () => {
     root.render(
       <QueryClientProvider client={client}>
-        <MemoryRouter initialEntries={['/dashboard/boxes?template=python']}>
+        <MemoryRouter initialEntries={[typeof input === 'string' ? input : '/dashboard/boxes?template=python']}>
           {fetchConfig && <CachedConfig fetchConfig={fetchConfig} />}
           <Routes>
             <Route path="/logout" element={<p>Sign-out route</p>} />
@@ -105,6 +108,7 @@ async function render(fetchConfig?: () => Promise<unknown>) {
     )
   })
   await flush()
+  if (fetchConfig) await flush()
 }
 function button(text: string) {
   const found = [...document.querySelectorAll<HTMLButtonElement>('button')].find((node) => node.textContent === text)
@@ -119,6 +123,78 @@ async function click(text: string) {
 }
 
 describe('RegistrationGate', () => {
+  it('checks an invited account before mounting business even without Turnstile', async () => {
+    config.turnstileEnabled = false
+    let resolve!: (value: typeof userResponse) => void
+    api.userApi.getAuthenticatedUser.mockReturnValue(
+      new Promise((done) => {
+        resolve = done
+      }),
+    )
+    await render('/dashboard/boxes?template=python&referral-code=7KMNP4XZQ2#details')
+
+    expect(api.userApi.getAuthenticatedUser).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ headers: { 'X-BoxLite-Referral-Code': '7KMNP4XZQ2' } }),
+    )
+    expect(businessMount).not.toHaveBeenCalled()
+    await act(async () => resolve(userResponse))
+    await flush()
+    expect(businessMount).toHaveBeenCalledTimes(1)
+    expect(document.body.textContent).toContain('Business at /dashboard/boxes?template=python#details')
+    expect(api.register).not.toHaveBeenCalled()
+  })
+
+  it('keeps the referral for the Turnstile submission and clears it after confirmation', async () => {
+    api.register.mockResolvedValue(userResponse.data)
+    await render('/dashboard?referral-code=7KMNP4XZQ2')
+    expect(api.userApi.getAuthenticatedUser).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ headers: { 'X-BoxLite-Referral-Code': '7KMNP4XZQ2' } }),
+    )
+    expect(businessMount).not.toHaveBeenCalled()
+    await click('Complete challenge')
+    api.userApi.getAuthenticatedUser.mockResolvedValue(userResponse)
+    await click('Create account')
+
+    expect(api.register).toHaveBeenCalledExactlyOnceWith('token-1', '7KMNP4XZQ2')
+    expect(api.userApi.getAuthenticatedUser.mock.calls[1][0]).not.toHaveProperty('headers')
+    expect(businessMount).toHaveBeenCalledTimes(1)
+    expect(document.body.textContent).not.toContain('referral-code')
+  })
+
+  it('retries a temporary Commerce error with the same referral', async () => {
+    config.turnstileEnabled = false
+    api.userApi.getAuthenticatedUser
+      .mockRejectedValueOnce(new RegistrationError('Retry the lookup', 'referral_unavailable'))
+      .mockResolvedValueOnce(userResponse)
+    await render('/dashboard?referral-code=7KMNP4XZQ2')
+    expect(document.querySelector('[role="alert"]')?.textContent).toBe('Retry the lookup')
+    expect(businessMount).not.toHaveBeenCalled()
+    await click('Try again')
+    expect(api.userApi.getAuthenticatedUser.mock.calls.map(([options]) => options.headers)).toEqual([
+      { 'X-BoxLite-Referral-Code': '7KMNP4XZQ2' },
+      { 'X-BoxLite-Referral-Code': '7KMNP4XZQ2' },
+    ])
+    expect(businessMount).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(['bad-code', '7KMNP4XZQ2'])(
+    'waits for an explicit decision when a referral is rejected (%s)',
+    async (code) => {
+      config.turnstileEnabled = false
+      api.userApi.getAuthenticatedUser.mockRejectedValue(
+        new RegistrationError('Code not found', 'invalid_referral_code'),
+      )
+      await render(`/dashboard?referral-code=${code}`)
+
+      expect(api.userApi.getAuthenticatedUser).toHaveBeenCalledTimes(code === 'bad-code' ? 0 : 1)
+      expect(businessMount).not.toHaveBeenCalled()
+      expect(document.body.textContent).toContain('Referral link is invalid')
+      await click('Continue without referral')
+      expect(businessMount).toHaveBeenCalledTimes(1)
+      expect(document.body.textContent).not.toContain('referral-code')
+    },
+  )
+
   it('refreshes config from a tab that cached neither flag, and sends the accepted versions without a challenge', async () => {
     const fetchConfig = vi.fn().mockResolvedValue({ legal })
     await render(fetchConfig)
@@ -132,7 +208,7 @@ describe('RegistrationGate', () => {
     expect(checkbox.querySelector('[data-slot="checkbox-indicator"]')).not.toBeNull()
     api.userApi.getAuthenticatedUser.mockResolvedValue(userResponse)
     await click('Continue')
-    expect(api.register).toHaveBeenCalledWith(undefined, {
+    expect(api.register).toHaveBeenCalledWith(undefined, undefined, {
       accepted: true,
       tosVersion: legal.tosVersion,
       privacyVersion: legal.privacyVersion,
@@ -149,8 +225,13 @@ describe('RegistrationGate', () => {
   })
 
   it('refreshes a Turnstile-only form when registration starts requiring consent', async () => {
-    const fetchConfig = vi.fn().mockResolvedValueOnce(widgetConfig).mockResolvedValue({ ...widgetConfig, legal })
-    api.register.mockRejectedValueOnce(new RegistrationError('Accept the terms to continue registration', 'consent_required'))
+    const fetchConfig = vi
+      .fn()
+      .mockResolvedValueOnce(widgetConfig)
+      .mockResolvedValue({ ...widgetConfig, legal })
+    api.register.mockRejectedValueOnce(
+      new RegistrationError('Accept the terms to continue registration', 'consent_required'),
+    )
     await render(fetchConfig)
     expect(document.querySelector('[role="checkbox"]')).toBeNull()
     await click('Complete challenge')
@@ -228,44 +309,6 @@ describe('RegistrationGate', () => {
       expect(button('Create account').disabled).toBe(true)
     },
   )
-
-  it('retries account lookup when the account link is still being confirmed', async () => {
-    const message = 'Your account link is still being confirmed. Try again shortly.'
-    api.userApi.getAuthenticatedUser.mockRejectedValueOnce(new RegistrationError(message, 'account_link_pending'))
-    await render()
-
-    expect(document.body.textContent).toContain(message)
-    expect(businessMount).not.toHaveBeenCalled()
-    api.userApi.getAuthenticatedUser.mockResolvedValueOnce(userResponse)
-    await click('Try again')
-
-    expect(businessMount).toHaveBeenCalledTimes(1)
-    expect(api.register).not.toHaveBeenCalled()
-  })
-
-  it('sends a superseded sign-in to logout to start a new session', async () => {
-    const message = 'This sign-in predates an account link. Please sign in again.'
-    api.userApi.getAuthenticatedUser.mockRejectedValueOnce(new RegistrationError(message, 'account_link_superseded'))
-    await render()
-
-    expect(document.body.textContent).toContain(message)
-    expect(businessMount).not.toHaveBeenCalled()
-    await click('Sign in again')
-    expect(document.body.textContent).toContain('Sign-out route')
-    expect(api.register).not.toHaveBeenCalled()
-  })
-
-  it('offers a fresh sign-in when the registration POST rejects an old session', async () => {
-    api.register.mockRejectedValueOnce(new RegistrationError('Please sign in again.', 'account_link_superseded'))
-    await render(async () => ({ legal }))
-    await act(async () => document.querySelector<HTMLButtonElement>('[role="checkbox"]')!.click())
-    await click('Continue')
-
-    expect(document.querySelector('[role="checkbox"]')).toBeNull()
-    await click('Sign in again')
-    expect(document.body.textContent).toContain('Sign-out route')
-    expect(api.register).toHaveBeenCalledTimes(1)
-  })
 
   it.each(['reconnect', 'invalidation'])(
     'keeps admitted business mounted during %s and transient failure',
@@ -395,7 +438,7 @@ describe('RegistrationGate', () => {
       button('Create account').click()
     })
     expect(api.register).toHaveBeenCalledTimes(1)
-    expect(api.register).toHaveBeenCalledWith('token-1')
+    expect(api.register).toHaveBeenCalledWith('token-1', undefined)
     expect(button('Creating account…').disabled).toBe(true)
     api.userApi.getAuthenticatedUser.mockResolvedValue(userResponse)
     await act(async () => complete(userResponse.data))

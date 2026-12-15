@@ -123,6 +123,7 @@ export const awsRunnerProvider =
     dependsOn: any[]
   }): RunnerProvider =>
   (request: RunnerRequest): Runners => {
+    if (request.runnerZone !== undefined) throw new Error('runnerZone applies only to GCP runners')
     if (request.dataDiskGb !== undefined) {
       throw new Error('AWS runners do not support dataDiskGb; configure rootDiskGb instead')
     }
@@ -418,6 +419,7 @@ rm -rf /tmp/awscliv2.zip /tmp/aws`,
           create: REGISTER_RUNNERS_COMMAND,
           update: REGISTER_RUNNERS_COMMAND,
           environment: {
+            REGISTRATION_CLOUD: 'aws',
             API_URL: request.apiUrl,
             // Sealed in state rather than handed over plain. `local.Command`
             // marks nothing on this resource secret, so an admin-scoped

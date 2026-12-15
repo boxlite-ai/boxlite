@@ -22,16 +22,7 @@ import { toast } from 'sonner'
 import { EmailSenderDialog } from '../EmailSenderDialog'
 import { OAuthClientDialog } from '../OAuthClientDialog'
 import { ProviderLogo } from '../ProviderLogo'
-import {
-  copyText,
-  DIALOG_FRAME,
-  EmptyNote,
-  GridHeader,
-  GridRow,
-  HoverActions,
-  MoreButton,
-  SearchField,
-} from '../spec'
+import { copyText, DIALOG_FRAME, EmptyNote, GridHeader, GridRow, HoverActions, MoreButton, SearchField } from '../spec'
 import { Screen, ToolButton, Workbench } from '../SubNav'
 import { Tag } from '../viz'
 

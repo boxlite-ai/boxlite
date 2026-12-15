@@ -321,6 +321,146 @@ func TestBoxOptions(t *testing.T) {
 	}
 }
 
+func TestBindMountSubPathRejectsInvalidPathBeforeFFI(t *testing.T) {
+	cfg := &boxConfig{}
+	WithBindMountSubPath("/volume-root", "/workspace", "team/../backend", false)(cfg)
+
+	if _, err := buildCOptions("alpine:latest", cfg); err == nil ||
+		!strings.Contains(err.Error(), "VOLUME_SUBPATH_INVALID") {
+		t.Fatalf("buildCOptions error = %v, want VOLUME_SUBPATH_INVALID", err)
+	}
+}
+
+func TestWithBindMountSubPathNormalizesLegacyJoinSpelling(t *testing.T) {
+	cfg := &boxConfig{}
+	WithBindMountSubPath("/volume-root", "/workspace", "team/./backend/", false)(cfg)
+
+	if len(cfg.volumes) != 1 {
+		t.Fatalf("volumes: got %d, want one", len(cfg.volumes))
+	}
+	if got := cfg.volumes[0].subPath; got != "team/backend" {
+		t.Fatalf("normalized subPath = %q, want team/backend", got)
+	}
+}
+
+func TestWithBindMountSubPathKeepsCloudVolumeOptions(t *testing.T) {
+	cfg := &boxConfig{}
+	WithBindMountSubPath("/volume-root", "/workspace", "team/backend", true)(cfg)
+	whole := &boxConfig{}
+	WithBindMountSubPath("/volume-root", "/data", "", false)(whole)
+
+	if len(cfg.volumes) != 1 || len(whole.volumes) != 1 {
+		t.Fatalf("volumes: got %d and %d, want one each", len(cfg.volumes), len(whole.volumes))
+	}
+	ro := cfg.volumes[0]
+	rw := whole.volumes[0]
+	if ro.hostPath != "/volume-root" || ro.guestPath != "/workspace" || ro.subPath != "team/backend" ||
+		!ro.readOnly || !ro.cloudVolume {
+		t.Errorf("subpath read-only option: got %#v", ro)
+	}
+	if rw.hostPath != "/volume-root" || rw.guestPath != "/data" || rw.subPath != "" ||
+		rw.readOnly || !rw.cloudVolume {
+		t.Errorf("whole-volume read-write option: got %#v", rw)
+	}
+}
+
+// validateCloudBindSubPath is the SDK's last line of defense before the C ABI
+// (which cannot return a validation error). Every stable error class must be
+// rejected here, and the accepted spellings must pass, so a malformed option
+// fails at construction time instead of at guest start.
+func TestValidateCloudBindSubPathErrorClasses(t *testing.T) {
+	for input, label := range map[string]string{
+		"a\x00b":                        "NUL byte",
+		"/team":                         "absolute path",
+		"team/":                         "trailing slash",
+		strings.Repeat("a", 4097):       "over-length path",
+		"a//b":                          "empty component",
+		"a/./b":                         "dot component",
+		"team/../backend":               "dot-dot component",
+		"a/" + strings.Repeat("b", 256): "over-length component",
+	} {
+		err := validateCloudBindSubPath(input)
+		if err == nil || !strings.Contains(err.Error(), "VOLUME_SUBPATH_INVALID") {
+			t.Errorf("%s (%q): error = %v, want VOLUME_SUBPATH_INVALID", label, input, err)
+		}
+	}
+
+	for _, accepted := range []string{
+		"",
+		"team/backend",
+		strings.Repeat("a", 255),
+		path4095(),
+	} {
+		if err := validateCloudBindSubPath(accepted); err != nil {
+			t.Errorf("validateCloudBindSubPath(%q) = %v, want nil", accepted, err)
+		}
+	}
+}
+
+// path4095 builds the longest accepted subpath: 16 components of 255 joined by
+// slashes, exactly one character under the 4096-character overall limit.
+func path4095() string {
+	component := strings.Repeat("a", 255)
+	parts := make([]string, 16)
+	for i := range parts {
+		parts[i] = component
+	}
+	return strings.Join(parts, "/")
+}
+
+// A valid cloud bind must survive full FFI option construction: the runner
+// receives add-bind-mount-subdir, not a dropped or silently bent entry.
+func TestBuildCOptionsEncodesValidCloudBindSubDir(t *testing.T) {
+	cfg := &boxConfig{}
+	WithBindMountSubPath("/volume-root", "/workspace", "team/backend", true)(cfg)
+
+	if _, err := buildCOptions("alpine:latest", cfg); err != nil {
+		t.Fatalf("buildCOptions with a valid cloud subpath failed: %v", err)
+	}
+}
+
+// normalizeLegacyCloudSubPath only canonicalizes what the old runner
+// filepath.Join accepted; spellings it cannot repair stay verbatim so the
+// shared validation rejects them with the server's exact vocabulary.
+func TestNormalizeLegacyCloudSubPathKeepsUnrepairableSpellings(t *testing.T) {
+	for input, want := range map[string]string{
+		"/team":  "/team",
+		"team//": "team//",
+		"a//b":   "a//b",
+		"team/.": "team",
+		"a/./b":  "a/b",
+		"team":   "team",
+		"":       "",
+	} {
+		if got := normalizeLegacyCloudSubPath(input); got != want {
+			t.Errorf("normalizeLegacyCloudSubPath(%q) = %q, want %q", input, got, want)
+		}
+	}
+}
+
+// The runner persists whole-volume read-write cloud mounts through
+// WithBindMount exactly so a rolled-back runtime can restart them: the legacy
+// volume entry stays off the typed cloud contract, which is what an old
+// runtime's persisted-config validation rejects.
+func TestWithBindMountKeepsTheLegacyPersistedShape(t *testing.T) {
+	cfg := &boxConfig{}
+	WithBindMount("/volume-root", "/data")(cfg)
+
+	if len(cfg.volumes) != 1 {
+		t.Fatalf("volumes: got %d, want one", len(cfg.volumes))
+	}
+	vol := cfg.volumes[0]
+	if vol.cloudVolume {
+		t.Errorf("plain bind must stay off the typed cloud contract: %#v", vol)
+	}
+	if vol.hostPath != "/volume-root" || vol.guestPath != "/data" || vol.subPath != "" || vol.readOnly {
+		t.Errorf("plain bind option: got %#v", vol)
+	}
+	if !cfg.checkpointOverride {
+		t.Error("plain bind must still override the checkpoint, got checkpointOverride=false")
+	}
+}
+
 func TestWithSecretPreservesHeaders(t *testing.T) {
 	secret := Secret{Name: "test", Value: "value", Hosts: []string{"api.example.com"}, Headers: map[string]string{"x-goog-api-key": "{value}"}}
 	config := &boxConfig{}

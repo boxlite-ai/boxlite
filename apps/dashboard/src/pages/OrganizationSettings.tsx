@@ -4,17 +4,35 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { Logo } from '@/assets/Logo'
 import { ProductAnalyticsSettings } from '@/components/ProductAnalyticsPreferences'
 import { TabIcon } from '@/components/ui/TabIcon'
 import { AsciiButton } from '@/components/ascii'
 import { ResourceSectionHeading } from '@/components/ResourceLayout'
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
+import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
 import { useApi } from '@/hooks/useApi'
+import { useConfig } from '@/hooks/useConfig'
 import { useOrganizations } from '@/hooks/useOrganizations'
 import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
+import { queryKeys } from '@/hooks/queries/queryKeys'
 import { handleApiError } from '@/lib/error-handling'
+import { REFERRAL_CODE_PARAM } from '@/lib/referral'
 import { OrganizationUserRoleEnum } from '@boxlite-ai/api-client'
+import {
+  DiscordLogoIcon,
+  LinkedinLogoIcon,
+  RedditLogoIcon,
+  TelegramLogoIcon,
+  ThreadsLogoIcon,
+  XLogoIcon,
+  YoutubeLogoIcon,
+} from '@phosphor-icons/react'
+import { useQuery } from '@tanstack/react-query'
 import { Check, Copy } from '@/components/ui/icon'
+import { Button } from '@/components/ui/button'
 import React, { useEffect, useState } from 'react'
+import { useAuth } from 'react-oidc-context'
 import { toast } from 'sonner'
 import { useCopyToClipboard } from 'usehooks-ts'
 import { useSearchParams } from 'react-router-dom'
@@ -26,19 +44,165 @@ import { usePageTitle } from '@/hooks/usePageTitle'
 
 const DEFAULT_ORGANIZATION_DISPLAY_NAME = 'Default Organization'
 
+const DEFAULT_REFERRAL_CHANNEL = 'boxlite'
+const REFERRAL_CHANNELS = [
+  { value: DEFAULT_REFERRAL_CHANNEL, label: 'BoxLite', Icon: null },
+  { value: 'x', label: 'X', Icon: XLogoIcon },
+  { value: 'youtube', label: 'YouTube', Icon: YoutubeLogoIcon },
+  { value: 'discord', label: 'Discord', Icon: DiscordLogoIcon },
+  { value: 'linkedin', label: 'LinkedIn', Icon: LinkedinLogoIcon },
+  { value: 'threads', label: 'Threads', Icon: ThreadsLogoIcon },
+  { value: 'telegram', label: 'Telegram', Icon: TelegramLogoIcon },
+  { value: 'reddit', label: 'Reddit', Icon: RedditLogoIcon },
+] as const
+
+type ReferralChannel = (typeof REFERRAL_CHANNELS)[number]['value']
+
 const getOrganizationDisplayName = (name?: string) => {
   if (!name) return DEFAULT_ORGANIZATION_DISPLAY_NAME
   return name
 }
 
+function CopyableOrganizationValue({ label, value }: { label: string; value: string }) {
+  const [copied, copyToClipboard] = useCopyToClipboard()
+
+  return (
+    <div className="flex min-w-0 items-center border border-border bg-card pr-1">
+      <input
+        aria-label={label}
+        title={value}
+        value={value}
+        readOnly
+        className="min-w-0 w-full truncate bg-transparent px-[14px] py-[11px] font-mono text-body text-foreground outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
+      />
+      <button
+        type="button"
+        title="Copy"
+        aria-label={`Copy ${label}`}
+        onClick={async () => {
+          if (await copyToClipboard(value)) toast.success('Copied to clipboard')
+          else toast.error('Could not copy to clipboard')
+        }}
+        className="flex-none px-2 text-muted-foreground hover:text-foreground focus-visible:outline focus-visible:outline-2 focus-visible:outline-ring"
+      >
+        {copied === value ? <Check className="size-4" /> : <Copy className="size-4" />}
+      </button>
+    </div>
+  )
+}
+
+function buildReferralLink(code: string, channel: ReferralChannel): string {
+  const url = new URL(window.location.origin)
+  if (channel !== DEFAULT_REFERRAL_CHANNEL) url.searchParams.set('utm_source', channel)
+  url.searchParams.set('utm_medium', 'referral')
+  url.searchParams.set('utm_campaign', 'ambassador-program')
+  url.searchParams.set('utm_content', code.toLowerCase())
+  url.searchParams.set(REFERRAL_CODE_PARAM, code)
+  return url.href
+}
+
+function ReferralChannelSelector({
+  channel,
+  onChannelChange,
+}: {
+  channel: ReferralChannel
+  onChannelChange: (channel: ReferralChannel) => void
+}) {
+  const selectChannel = (value: string) => {
+    const option = REFERRAL_CHANNELS.find((item) => item.value === value)
+    if (option) onChannelChange(option.value)
+  }
+
+  return (
+    <>
+      <ToggleGroup
+        type="single"
+        role="radiogroup"
+        aria-label="Referral channel"
+        value={channel}
+        onValueChange={selectChannel}
+        variant="outline"
+        spacing={1.5}
+        className="hidden [@container(min-width:21rem)]:flex"
+      >
+        {REFERRAL_CHANNELS.map(({ value, label, Icon }) => (
+          <ToggleGroupItem key={value} value={value} aria-label={label} className="size-9 p-0">
+            {Icon ? <Icon className="size-4" weight="fill" aria-hidden /> : <Logo className="size-4" decorative />}
+          </ToggleGroupItem>
+        ))}
+      </ToggleGroup>
+      <Select value={channel} onValueChange={selectChannel}>
+        <SelectTrigger aria-label="Referral channel" size="sm" className="[@container(min-width:21rem)]:hidden">
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          {REFERRAL_CHANNELS.map(({ value, label }) => (
+            <SelectItem key={value} value={value}>
+              {label}
+            </SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
+    </>
+  )
+}
+
+function OrganizationReferralLink({ organizationId }: { organizationId: string }) {
+  const { billingApi } = useApi()
+  const { user } = useAuth()
+  const [channel, setChannel] = useState<ReferralChannel>(DEFAULT_REFERRAL_CHANNEL)
+  const subject = user?.profile.sub
+  const {
+    data: code,
+    isPending,
+    isFetching,
+    isError,
+    refetch,
+  } = useQuery({
+    queryKey: queryKeys.billing.referralCode(organizationId, subject),
+    queryFn: ({ signal }) => billingApi.getOrganizationReferralCode(organizationId, signal),
+    enabled: Boolean(subject),
+    placeholderData: undefined,
+    retry: false,
+  })
+
+  return (
+    <div className="grid items-center gap-4 border-t border-border px-5 py-5 sm:grid-cols-2">
+      <div>
+        <div className="text-body font-semibold">Referral Link</div>
+        <p className="mt-1 text-meta leading-relaxed text-muted-foreground">
+          Share your organization's referral link to invite others to BoxLite.
+        </p>
+      </div>
+      {code && !isError ? (
+        <div className="min-w-0 space-y-2 [container-type:inline-size]">
+          <CopyableOrganizationValue label="Referral Link" value={buildReferralLink(code, channel)} />
+          <ReferralChannelSelector channel={channel} onChannelChange={setChannel} />
+        </div>
+      ) : (
+        <div className="flex min-w-0 items-center justify-between gap-2 border border-border bg-card py-[11px] pl-[14px] pr-2">
+          <span role="status" className="text-body text-muted-foreground">
+            {isPending || isFetching ? 'Loading referral link…' : 'Could not load referral link.'}
+          </span>
+          {isError && (
+            <Button type="button" variant="ghost" size="sm" disabled={isFetching} onClick={() => void refetch()}>
+              Retry
+            </Button>
+          )}
+        </div>
+      )}
+    </div>
+  )
+}
+
 const OrganizationGeneral: React.FC = () => {
   const { axiosInstance } = useApi()
+  const { billingApiUrl } = useConfig()
   const { refreshOrganizations } = useOrganizations()
   const { selectedOrganization, authenticatedUserOrganizationMember } = useSelectedOrganization()
 
   const [organizationName, setOrganizationName] = useState('')
   const [renamingOrganization, setRenamingOrganization] = useState(false)
-  const [copied, copyToClipboard] = useCopyToClipboard()
 
   useEffect(() => {
     setOrganizationName(getOrganizationDisplayName(selectedOrganization?.name))
@@ -116,25 +280,9 @@ const OrganizationGeneral: React.FC = () => {
             The unique identifier of your organization. Used in CLI and API calls.
           </p>
         </div>
-        <div className="flex items-center border border-border bg-card pr-1">
-          <input
-            value={selectedOrganization.id}
-            readOnly
-            className="w-full bg-transparent px-[14px] py-[11px] font-mono text-body text-foreground outline-none"
-          />
-          <button
-            type="button"
-            title="Copy"
-            onClick={async () => {
-              if (await copyToClipboard(selectedOrganization.id)) toast.success('Copied to clipboard')
-              else toast.error('Could not copy to clipboard')
-            }}
-            className="flex-none px-2 text-muted-foreground hover:text-foreground"
-          >
-            {copied ? <Check className="size-4" /> : <Copy className="size-4" />}
-          </button>
-        </div>
+        <CopyableOrganizationValue label="Organization ID" value={selectedOrganization.id} />
       </div>
+      {isOwner && billingApiUrl && <OrganizationReferralLink organizationId={selectedOrganization.id} />}
     </div>
   )
 }

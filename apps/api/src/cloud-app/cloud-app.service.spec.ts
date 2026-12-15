@@ -51,6 +51,15 @@ describe('hosted App platform contexts', () => {
     return { service, settings, options, query, domains, orgs, resources, acquireLease, lease }
   }
 
+  test('an unknown browser sign-in organization does not allocate a hosted App context', async () => {
+    const h = platform()
+    h.orgs.findOne.mockResolvedValue(null)
+    const org = '487bcad3-a535-4817-8f48-6209dcd73b41'
+    const request = new Request('https://api.example.test/api/apps/auth/start?organization=' + org)
+    await expect(h.service.internal(request, org)).rejects.toThrow(NotFoundException)
+    expect(h.resources.forOrganization).not.toHaveBeenCalled()
+  })
+
   test('caches resources by organization and wires managed URLs, membership, and purge leases', async () => {
     const h = platform()
     await h.service.onModuleInit()

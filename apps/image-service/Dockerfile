@@ -2,19 +2,19 @@ FROM node:22-alpine AS build
 
 ENV CI=true
 
-RUN npm install -g corepack && corepack enable
+RUN npm --fetch-retries=3 install -g corepack && corepack enable
 
 COPY --from=golang:1.25.4-alpine /usr/local/go/ /usr/local/go/
 
 ENV PATH="/usr/local/go/bin:${PATH}"
 
-RUN apk add --no-cache git
+RUN --mount=type=bind,source=scripts/build,target=/build-scripts sh /build-scripts/install-apk.sh git
 
 WORKDIR /boxlite/apps
 
 # Yarn caching layer
 COPY apps/package.json apps/yarn.lock apps/.yarnrc.yml ./
-RUN yarn install --immutable
+RUN YARN_HTTP_RETRY=3 yarn install --immutable
 
 # Nx config
 COPY apps/nx.json ./
@@ -29,7 +29,10 @@ RUN head -1 go.work > go.work.tmp && printf '\nuse (\n\t./image-service\n\t./lib
 ENV NX_DAEMON=false
 ENV GOWORK=/boxlite/apps/go.work
 
-RUN go -C image-service mod download && go -C libs/common-go mod download && go -C libs/api-client-go mod download
+RUN --mount=type=bind,source=scripts/build,target=/build-scripts \
+    for module in image-service libs/common-go libs/api-client-go; do \
+      sh /build-scripts/retry-fetch.sh go -C "$module" mod download || exit $?; \
+    done
 
 # Go source
 COPY apps/image-service/ image-service/
@@ -42,7 +45,7 @@ RUN --mount=type=cache,target=/root/.cache/go-build \
 
 FROM alpine:3.22 AS registry-proxy
 
-RUN apk add --no-cache curl
+RUN --mount=type=bind,source=scripts/build,target=/build-scripts sh /build-scripts/install-apk.sh curl
 
 WORKDIR /usr/local/bin
 

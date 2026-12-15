@@ -11,6 +11,7 @@ pub const SSH_USAGE_CAPACITY: usize = 128;
 pub struct SshUsageBuffer {
     events: Mutex<VecDeque<SshUsageEvent>>,
     dropped: AtomicU64,
+    changed: tokio::sync::Notify,
 }
 
 impl Default for SshUsageBuffer {
@@ -18,6 +19,7 @@ impl Default for SshUsageBuffer {
         Self {
             events: Mutex::new(VecDeque::with_capacity(SSH_USAGE_CAPACITY)),
             dropped: AtomicU64::new(0),
+            changed: Default::default(),
         }
     }
 }
@@ -28,11 +30,26 @@ impl SshUsageBuffer {
         if let Ok(mut events) = self.events.try_lock() {
             if events.len() < SSH_USAGE_CAPACITY {
                 events.push_back(event);
+                drop(events);
+                self.changed.notify_one();
                 return true;
             }
         }
         self.dropped.fetch_add(1, Ordering::Relaxed);
+        self.changed.notify_one();
         false
+    }
+
+    /// Drain buffered evidence, then park until a producer records an event or a loss.
+    /// notify_one retains a permit if the producer races the empty check.
+    pub async fn next_batch(&self, last_dropped: u64) -> SshUsageResponse {
+        loop {
+            let batch = self.take();
+            if !batch.events.is_empty() || batch.dropped_total != last_dropped {
+                return batch;
+            }
+            self.changed.notified().await;
+        }
     }
 
     /// Called by a background collector; retains the allocated queue capacity.
@@ -53,6 +70,28 @@ mod tests {
     use super::*;
     use std::sync::{mpsc, Arc};
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn ssh_usage_subscription_drains_backlog_and_wakes_for_new_events() {
+        use futures::{poll, FutureExt};
+        let queue = SshUsageBuffer::default();
+        queue.try_record(event(1));
+        assert_eq!(queue.next_batch(0).await.events, vec![event(1)]);
+        let mut pending = queue.next_batch(0).boxed();
+        assert!(poll!(&mut pending).is_pending());
+        queue.try_record(event(2));
+        assert_eq!(pending.await.events, vec![event(2)]);
+        let mut pending = queue.next_batch(0).boxed();
+        assert!(poll!(&mut pending).is_pending());
+        {
+            let _busy = queue.events.lock().unwrap();
+            assert!(!queue.try_record(event(3)));
+        }
+        let loss = pending.await;
+        assert!(loss.events.is_empty());
+        assert_eq!(loss.dropped_total, 1);
+        assert!(poll!(queue.next_batch(1).boxed()).is_pending());
+    }
 
     fn event(sequence: u64) -> SshUsageEvent {
         SshUsageEvent {

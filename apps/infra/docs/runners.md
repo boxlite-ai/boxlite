@@ -26,6 +26,60 @@ changing the boot image or startup script does not replace an existing runner du
 
 Use new image tags or digests when box-image bytes change; a runner can retain an already-cached ref.
 
+## Managed OpenCode on GCP dev
+
+A commit-based dev deployment that includes the Runner prepares OpenCode 2.2.2
+even if that commit's Runner package is already in the bucket. CI downloads and
+checks the [pinned upstream archive](../mdeploy/runner-opencode/opencode.json),
+then stages it once in the existing Runner artifact bucket under `runner/opencode/<version>/<archive-sha256>.tar.gz`.
+
+```text
+CI → checked archive in the dev bucket → OS Config on each Runner → read-only share at Box start
+```
+
+The existing dev deployment identity writes the object and each Runner reads it
+with its existing service account. OS Config checks the archive and executable
+digests before installing the program, license and checksum receipt under
+`/opt/boxlite/agents/opencode/2.2.2/`. Running hosts can install it in place.
+See [OS Config policies](https://docs.cloud.google.com/compute/vm-manager/docs/os-policies)
+and [Cloud Storage write preconditions](https://docs.cloud.google.com/storage/docs/request-preconditions).
+
+The build fails if staging fails. A Runner must pass the runner-opencode OS
+policy before rollout advances. Check the boxlite-opencode journal tag for
+installation errors. OS Config retries on a later policy check.
+
+The policy publishes a root-owned link at `/opt/boxlite/agents/opencode/current`
+after checking the CLI, license and guest scripts. Every eligible Runner
+must provide this path. The Go Runner reserves `/opt/boxlite/agents/opencode`
+in the Box and passes the link as a read-only host bind at creation. User
+volumes must not overlap that destination. The bind is independent of user
+volume accounting and applies to both ordinary and privileged Boxes.
+
+```text
+Runner OS policy → verified CLI, license and scripts
+Go Runner → WithBindMountReadOnly → normal VM and container mounts
+Hosted Create/Get → Go Runner → Box.Exec → setup.sh → start.sh if stopped
+                  → SDK → OpenCode adapter → session
+```
+
+A cold start reuses the saved bind. A replacement Runner needs the same path
+before recovery. A running VM keeps its mount. Boxes created without this bind
+need to be recreated to receive it. An invalid bind fails like other volumes.
+Privileged processes can change the mount view in their own Box. The host
+export remains read-only. Configuration, session data and credentials stay
+outside the shared directory.
+
+The [Runner Agent routes](https://github.com/boxlite-ai/boxlite/pull/3287)
+must call `PrepareOpenCode` before SDK creation and lookup. The Runner runs
+the scripts in the Box and checks the launch address. The SDK uses its own
+shell to read the password, verify the service version and manage sessions.
+A broken script fails preparation before the SDK can use an image CLI.
+
+Run `make test:apps:runner FILTER=OpenCode` for the preparation checks.
+On a provisioned Linux x64 host run
+`BOXLITE_TEST_RUNNER_OPENCODE=1 make test:integration:runner FILTER=TestManagedOpenCode`
+to check the bind, service and SDK session creation before and after a cold start.
+
 ## Build and promote
 
 Run from `apps/infra`. The checkout, including submodules, must be clean for a build.
@@ -106,6 +160,47 @@ Custom-kernel selection is a local runtime capability; REST clients cannot suppl
 host kernel paths. See the [custom-kernel guide](../../../docs/guides/custom-kernel.md)
 for SDK opt-in and kernel persistence.
 
+## Host THP
+
+GCP cloud deployment configures Linux Transparent Huge Pages on runner hosts with
+`enabled=madvise` and `defrag=defer` in
+[`mdeploy/stack/runner-thp.ts`](../mdeploy/stack/runner-thp.ts). First boot and
+GCP OS Config (`configure-thp`, grouped with `converge-unit-environment` in
+`runner-unit-env`, or in `runner-enrolled-binary` alongside `swap-binary` when
+Secret Server enrollment is enabled) write `/etc/tmpfiles.d/boxlite-thp.conf`
+(`0644`, replacing any symlink at that path and failing explicitly if a real
+directory exists there) for reboot persistence and apply
+`/sys/kernel/mm/transparent_hugepage/{enabled,defrag}` immediately without
+restarting `boxlite-runner`.
+
+Step order follows the desired `KRUN_USE_THP` setting in `BOXLITE_RUNNER_ENV`:
+when `KRUN_USE_THP` is `"1"`, `configure-thp` runs before
+`converge-unit-environment` so `KRUN_USE_THP=1` is never applied if host THP
+fails; when `KRUN_USE_THP` is unset, removed, or any value other than `"1"`,
+`converge-unit-environment` (and `swap-binary` in `runner-enrolled-binary`) runs
+before `configure-thp` so removing `KRUN_USE_THP=1` during recovery, updating
+unrelated environment keys, and swapping the binary on the current host can
+still finish if host THP fails afterward. However, because `configure-thp`
+remains in the same policy (`runner-unit-env`, or `runner-enrolled-binary` when
+enrolled), its failure still leaves that policy non-compliant on the host:
+during `runner:update`, the updater polls every policy on the canary for
+`COMPLIANT` up to its 900-second deadline and stops at the canary without
+submitting `<app>-<stage>-runner-binary-fleet` even when the canary binary swap
+completed; operators must repair the canary's THP failure before retrying
+`runner:update`. By contrast, `mdeploy` waits only for the canary assignment's
+OS Config rollout LRO rather than verifying policy compliance reports, so
+inspect the assignment compliance reports after `mdeploy`. On an
+existing host where `boxlite-runner` is both disabled and inactive, OS Config
+skips writing THP configuration and reports compliant; the next convergence
+after the service is enabled or active applies it.
+
+`KRUN_USE_THP` is not enabled by default. `BOXLITE_RUNNER_ENV` replaces the entire
+managed runner environment map, so edit the stage's current `BOXLITE_RUNNER_ENV`
+JSON object in `mstage` to add, update, or remove only `KRUN_USE_THP` while
+preserving all existing keys (such as `BOXLITE_EXPERIMENTAL`) instead of
+overwriting the map with a single-key example such as
+`BOXLITE_RUNNER_ENV='{"KRUN_USE_THP":"1"}'` or `BOXLITE_RUNNER_ENV='{"KRUN_USE_THP":"0"}'`.
+
 ## Upgrade or roll back a release
 
 ```bash
@@ -129,9 +224,12 @@ npm run mstage env set -- RUNNERS=2 --stage dev --digest
 
 Review that the diff creates the additional host without replacing existing hosts. Then apply and
 check registration, target version, capacity and a test box on the new host. Extra runners have
-individual registration tokens. Machine size and root disk size come from `deploy.runners` in the stage declaration;
-optional `dataDiskGb` selects a new GCP host's data disk capacity. Existing GCP hosts retain their machine types
-and disk sizes. See [runner sizing](configuration.md#runner-sizing) for defaults and configuration ownership.
+individual registration tokens.
+
+Machine size and root disk size come from `deploy.runners` in the stage declaration.
+
+On GCP, `runnerZone` sets the zone for new slots, and `dataDiskGb` sets their data disk capacity.
+Existing hosts retain their placement, machine types and disk sizes. See [runner placement](gcp/runners.md#runner-placement) and [sizing defaults](configuration.md#runner-sizing).
 
 Scale-in is a separate retirement operation: reducing a count attempts to delete a protected host,
 and on GCP its protected data disk.

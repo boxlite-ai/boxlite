@@ -92,6 +92,14 @@ pub(crate) type CBoxStderrFn = extern "C" fn(*const u8, usize, *mut c_void);
 pub type CBoxExitCb = Option<extern "C" fn(c_int, *mut c_void)>;
 pub(crate) type CBoxExitFn = extern "C" fn(c_int, *mut c_void);
 
+/// Sync exec completion. On success, the callback owns the non-null result
+/// and must release it with `boxlite_free_sync_exec_result`; on failure it is
+/// null. The error pointer is borrowed for callback dispatch only.
+pub type CBoxSyncExecCb =
+    Option<extern "C" fn(*mut crate::CSyncExecResult, *mut crate::CBoxliteError, *mut c_void)>;
+pub(crate) type CBoxSyncExecFn =
+    extern "C" fn(*mut crate::CSyncExecResult, *mut crate::CBoxliteError, *mut c_void);
+
 /// Box creation completion.
 pub type CBoxCreateBoxCb =
     Option<extern "C" fn(*mut crate::CBoxHandle, *mut crate::CBoxliteError, *mut c_void)>;
@@ -405,6 +413,11 @@ impl<T> Drop for OwnedFfiPtr<T> {
 pub enum RuntimeEvent {
     AgentCompletion(Box<dyn FnOnce() + Send>),
     AgentSubscription(Box<dyn FnOnce() + Send>),
+    Mounts {
+        cb: crate::mounts::MountsFn,
+        user_data: usize,
+        result: Result<CString, BoxliteError>,
+    },
     AgentCreate {
         callback: unsafe extern "C" fn(
             *mut crate::agents::CAgent,
@@ -586,6 +599,11 @@ pub enum RuntimeEvent {
         cb: CExecutionInfoListFn,
         user_data: usize,
         result: Result<OwnedFfiPtr<CExecutionInfoList>, BoxliteError>,
+    },
+    SyncExec {
+        cb: CBoxSyncExecFn,
+        user_data: usize,
+        result: Result<OwnedFfiPtr<crate::CSyncExecResult>, BoxliteError>,
     },
     Metrics {
         cb: CBoxMetricsFn,

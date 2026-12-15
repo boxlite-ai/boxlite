@@ -5,6 +5,7 @@
  */
 
 import { CreateApiKeyPermissionsEnum as P } from '@boxlite-ai/api-client'
+import { SUPPORTED_API_KEY_PERMISSIONS } from '@/lib/api-key-permissions'
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -130,10 +131,10 @@ describe('console member key defaults', () => {
     expect(mocks.create).not.toHaveBeenCalled()
   })
 
-  it('defaults to all API key permissions for an owner', async () => {
+  it('defaults to all selectable API key permissions for an owner', async () => {
     const permissions = await createKey()
 
-    expect(permissions).toEqual(Object.values(P).filter((permission) => permission !== P.UNKNOWN_DEFAULT_OPEN_API))
+    expect(permissions).toEqual(SUPPORTED_API_KEY_PERMISSIONS)
   })
 
   it.each([{ scopes: [] as string[] }, { scopes: ['read:apps'] }])(

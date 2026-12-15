@@ -169,8 +169,8 @@ The [removal-release notes](../../../../apps/api/README.md#retired-cloud-operati
 
 The [hosted Apps OpenAPI document](../../../../openapi/apps.openapi.yaml) describes the
 organization-scoped HTTP operations, deployment and log event streams, and PostgreSQL
-WebSocket used by `boxlite app`. Each API server serves the contract at
-`/api/apps.openapi.yaml`. Select **Hosted Apps** in the Swagger UI at `/api` to browse it.
+WebSocket used by `boxlite app`. The platform Swagger UI at `/api` lists these
+operations under **Applet**, alongside the box and volume operations.
 The Rust CLI’s private request builders travel with the
 crate. Run `make generate:app-operations` after changing the contract. CI compares the
 builders with the document and checks each operation against its mounted API route and
@@ -232,8 +232,15 @@ and permanent deletion of the entire App require `delete:apps`.
 | `GET` / WebSocket | `/v1/{organizationId}/apps/{app}/envs/{env}/db/connect` | Opens a read-only PostgreSQL session by default. Writes require `write=1` and write permission. The proxy authenticates to the hosted database over TLS using SCRAM-SHA-256 or password authentication. |
 | HTTP / WebSocket | `/internal/apps/ingress/{environmentId}/...` | Proxy-authenticated App ingress. Validates the preview or bound hostname, then applies App access and end-user authentication. |
 | HTTP | `/internal/apps/sv/v1/...` | Environment-token-authenticated Supervisor callbacks and release data. |
-| HTTP | `/internal/apps/auth/...` | Organization-aware App OAuth flow; independent of the dashboard's OIDC session. |
+| `GET` | `/api/apps/auth/start` | Starts a hosted App sign-in on the public API origin and redirects the browser to its provider. |
+| `GET`, `POST` | `/api/apps/auth/callback/{provider}` | Uses the signed state to select the organization and hands the browser back to the App. Apple returns the authorization code by form POST. |
 | `GET` | `/internal/apps/artifacts/{version}/{file}` | Agent instructions and Supervisor binaries bundled with the API image. |
+
+Register the full callback URL for each stage on both platform-managed and App-owned
+OAuth clients before switching traffic. For example, a GitHub client for
+`https://api.example.com` uses `https://api.example.com/api/apps/auth/callback/github`.
+The API scopes its PKCE verifier cookie to `/api/apps/auth/`. The browser completes
+sign-in on the App's own origin at `/.boxlite/auth/complete`.
 
 An early purge closes the restore window before resource cleanup starts. If cleanup
 fails partway through, retry the same request or let the App worker retry on its
@@ -341,6 +348,32 @@ organization boundaries.
 | `POST`   | `/auth/link/adopt`                                   | Moves a linked account's data for the Action.  |
 | `GET`    | `/auth/link/status`                                  | Tells the Action whether BoxLite knows a user. |
 
+#### Referral attribution at sign-up
+
+Send `X-BoxLite-Referral-Code` on the first JWT-authenticated request that creates
+the account (for example, `GET /api/users/me`). With Turnstile enabled, send it
+on `POST /api/auth/register`.
+
+TypeScript callers can use `usersApi.getAuthenticatedUser({ signal, timeout: 10_000 })`
+for an ordinary sign-up. For a referred sign-up, include the header on that first request.
+
+```ts
+await usersApi.getAuthenticatedUser({
+  signal,
+  timeout: 10_000,
+  headers: { 'X-BoxLite-Referral-Code': code },
+})
+```
+
+- With Commerce configured, the API resolves the code to the inviting organization's
+  ID and writes it to `organization.referredByOrganizationId` on the default
+  organization created at sign-up. Other organizations the user creates or joins
+  keep their own attribution. Case and surrounding spaces are ignored.
+- A malformed or unknown code returns 422 `invalid_referral_code`, and a Commerce
+  failure returns 503 `referral_unavailable`. Neither creates the account.
+- Existing accounts ignore the header. Attribution requires both `BILLING_API_URL`
+  and `USAGE_EXPORT_TOKEN`.
+
 </details>
 
 <details>
@@ -376,7 +409,7 @@ organization boundaries.
 </details>
 
 <details>
-<summary><b>Roles and regions</b> · 10 routes</summary>
+<summary><b>Roles and regions</b> · 5 routes</summary>
 
 All four organization-role routes require OWNER membership, subject to the existing
 system administrator exemption. Custom-role mutations require the role ID to belong
@@ -390,11 +423,6 @@ for metadata precedence and membership-cache timing.
 | `POST`   | `/organizations/{organizationId}/roles`          | Creates an organization role.                |
 | `PUT`    | `/organizations/{organizationId}/roles/{roleId}` | Updates an organization role.                |
 | `DELETE` | `/organizations/{organizationId}/roles/{roleId}` | Deletes an organization role.                |
-| `POST`   | `/regions`                                       | Creates a region.                            |
-| `GET`    | `/regions/{id}`                                  | Gets a region by ID.                         |
-| `PATCH`  | `/regions/{id}`                                  | Updates a region's configuration.            |
-| `DELETE` | `/regions/{id}`                                  | Deletes a region.                            |
-| `POST`   | `/regions/{id}/regenerate-proxy-api-key`         | Regenerates the region proxy's API key.      |
 | `GET`    | `/shared-regions`                                | Lists shared regions.                        |
 
 </details>
@@ -475,22 +503,18 @@ See [rotation ordering and recovery](../../../../apps/api/README.md#registry-cre
 </details>
 
 <details>
-<summary><b>Runners and jobs</b> · 16 routes</summary>
+<summary><b>Runners and jobs</b> · 11 routes</summary>
+
+Platform operators register and manage runners through the administrator API. Runners use the endpoints below to report health and process jobs.
 
 | Method   | Path                                   | What it does                                                   |
 | -------- | -------------------------------------- | -------------------------------------------------------------- |
-| `GET`    | `/runners`                         | Lists runners.                                                 |
-| `POST`   | `/runners`                         | Registers a runner.                                            |
 | `GET`    | `/runners/me`                      | Returns the authenticated runner's identity and configuration. |
 | `POST`   | `/runners/me/cpu-incidents`         | Internal runner-only CPU incident ingestion; excluded from customer OpenAPI and SDKs. |
 | `POST`   | `/runners/me/memory-incidents`      | Internal runner-only top-five memory snapshot ingestion; excluded from customer OpenAPI and SDKs. |
 | `GET`    | `/runners/me/images/registry-credentials` | Internal registry-proxy lookup; excluded from customer OpenAPI and SDKs. |
 | `GET`    | `/runners/by-box/{boxId}`          | Resolves the runner assigned to a box.                         |
-| `GET`    | `/runners/{id}`                    | Gets a runner by ID.                                           |
 | `GET`    | `/runners/{id}/full`               | Gets a runner with its full related data.                      |
-| `DELETE` | `/runners/{id}`                    | Deletes a runner.                                              |
-| `PATCH`  | `/runners/{id}/scheduling`         | Enables or disables scheduling onto a runner.                  |
-| `PATCH`  | `/runners/{id}/draining`           | Enables or disables runner draining.                           |
 | `POST`   | `/runners/healthcheck`             | Records or checks runner health; the optional `dataDiskRef` field refreshes the runner's data-disk identity (never cleared when omitted). |
 | `GET`    | `/jobs`                            | Lists jobs assigned to the authenticated runner.               |
 | `GET`    | `/jobs/poll`                       | Long-polls for work assigned to the runner.                    |
@@ -541,7 +565,7 @@ See [rotation ordering and recovery](../../../../apps/api/README.md#registry-cre
 </details>
 
 <details>
-<summary><b>Health and API documentation</b> · 6 routes</summary>
+<summary><b>Health and API documentation</b> · 5 routes</summary>
 
 | Method | Path                | What it does                                                  |
 | ------ | ------------------- | ------------------------------------------------------------- |
@@ -550,7 +574,6 @@ See [rotation ordering and recovery](../../../../apps/api/README.md#registry-cre
 | `GET`  | `/api`              | Serves the interactive Swagger UI.                            |
 | `GET`  | `/api-json`         | Returns the generated product OpenAPI document as JSON.       |
 | `GET`  | `/api-yaml`         | Returns the generated product OpenAPI document as YAML.       |
-| `GET`  | `/api/apps.openapi.yaml` | Downloads the hosted Apps OpenAPI contract as YAML. |
 
 </details>
 
@@ -713,8 +736,90 @@ There are no automatic transfer retries or redirects. Transfer, authentication,
 timeout, and invalid-response failures return HTTP 503 with
 `code: secret_store_unavailable` before any box insertion; plaintext fallback is
 never attempted. Logs contain box ID, count, result, and latency, without bodies
-or upstream errors. A later insert failure can leave encrypted orphan secrets;
-bounded cleanup requires the separate [lifecycle contract tracked in #2865](https://github.com/boxlite-ai/boxlite/issues/2865).
+or upstream errors.
+
+Use `POST /api/v1/secrets` with the organization's `write:secrets` permission to
+save a named credential. Supply `name`, `value`, `hosts`, `headers` and optionally
+`placeholder`. The response contains the ID and name. Each entry in the Box create
+request's `secrets` array can be an inline secret or a reference such as
+`{"secret":"openai"}`. Resolution uses the authenticated organization and saves the
+ID and routing policy on the new Box. Multiple Boxes can reference the same row.
+
+Use `GET /api/v1/secrets` with `read:secrets` to list the authenticated
+organization's named secrets. Each entry contains `id`, `name`, the stored
+`hosts` list, the `headers` templates with their literal `{value}` marker, and
+the stored `placeholder`. Listing reads these metadata fields without decrypting
+the credential.
+
+Use `pageSize` (1–100, default 100) and pass the returned
+`next_page_token` as `pageToken` for the next page.
+
+Use `DELETE /api/v1/secrets/{secret_id}` with `write:secrets` to delete by ID.
+
+| Condition | HTTP result |
+| --- | --- |
+| A Box still references the ID, including a stopped Box or one awaiting destruction | 409 |
+| The ID is unknown, belongs to another organization, or identifies a Box-owned secret | 404 |
+| Secret Server confirms removal, or the owning organization repeats a completed deletion | 204 |
+
+Once the last referencing Box is destroyed, the API records the ID and requests removal from Secret Server.
+The API retries pending deliveries every 30 seconds. Repeating a deletion preserves any new secret created under the same name.
+
+Deletion reads Box references under `READ COMMITTED` so it sees any Box that committed while it waited for the lock.
+For Box writes under a fixed snapshot, the trigger tests the retirement table's unique key, which also detects newer committed deletions.
+If a stale binding returns 409, retry Box creation to resolve the name again.
+
+```mermaid
+sequenceDiagram
+    participant C as Box creator
+    participant A as Hosted API
+    participant D as API database
+    participant S as Secret Server
+    alt Box binding commits first
+        C->>A: Create Box using the named secret
+        A->>D: Lock secret ID and commit Box binding
+        A->>D: Delete locks the same ID and finds the Box
+        Note over A: Return 409
+    else Deletion commits first
+        A->>D: Lock ID, verify no Box uses it, commit retirement
+        C->>A: Publish a Box with the previously resolved ID
+        A->>D: Acquire lock and check retirement
+        Note over A: Reject the stale Box binding
+        A->>S: Delete by organization and immutable ID
+        alt Response received
+            S-->>A: Removal confirmed
+            A->>D: Record completion
+        else Response lost
+            A->>D: Keep the pending removal
+            A->>S: Retry the same organization and ID
+            S-->>A: Removal confirmed
+            A->>D: Record completion
+        end
+    end
+```
+
+Python and Node callers can put `{"secret": "openai"}` next to inline secrets in
+the existing `secrets` array. Go callers can combine `WithSecretReference("openai")`
+and `WithSecret(...)`. The C options builder provides `boxlite_options_add_secret_reference`.
+
+Rust callers pass inline `Secret` values directly in `BoxOptions.secrets`.
+For hosted creation, `options.with_secret_reference("openai")` appends a reference
+to the saved organization secret. Both `create` and `get_or_create` use the same
+ordered entries when creating the Box.
+
+An inline transfer reserves the Box ID in the API database before writing the
+encrypted values. Box insertion consumes that reservation in its transaction.
+A rolled-back creation leaves a reservation for recovery.
+
+Stop and restart keep the Box's secrets. Confirmed destruction or permanent
+deletion of the API Box row queues cleanup in the same transaction, including
+when the seven-day error sweep removes a Box.
+
+Each API instance checks for cleanup every 30 seconds and claims
+at most one due task per check. Secret Server retires the Box's private records.
+The API retries failed deliveries.
+
+Shared organization secrets remain usable by other Boxes.
 
 Enable only on staging after the BUI-1385 credential handoff is deployed in an
 all-v2 environment. Flipping this flag does not migrate existing inline boxes or
@@ -848,10 +953,19 @@ scopes are `box:delete` and `volume:delete`, corresponding to `delete:boxes` and
 
 | Method | Path             | What it does                                                               |
 | ------ | ---------------- | -------------------------------------------------------------------------- |
-| `GET`  | `/v1/config` | Reports which optional portable API capabilities are enabled.              |
+| `GET`  | `/v1/config` | Reports which optional portable API capabilities are enabled (including `sync_exec_enabled: true`). |
 | `GET`  | `/v1/me`     | Returns the calling principal, path prefix, scopes, and credential expiry. |
 
 </details>
+
+The nine [hosted Agent operations](../../../reference/agents.md#hosted-api)
+use the same Box lookup and runner credentials. Each requires `write:boxes`.
+MCP clients can call eight operations with an API key.
+To subscribe to events, use the REST SSE route `GET /api/v1/{prefix}/boxes/{box_id}/agents/{agent_id}/events`.
+
+The events route streams directly from the runner. Agent POST routes accept one
+optional `Idempotency-Key` of 1–256 visible ASCII characters. The runner validates
+the key and forwards it to the adapter, which handles deduplication and retention.
 
 ### Hosted write request replay
 
@@ -862,10 +976,11 @@ The shared OpenAPI header does not promise support in `boxlite serve` or the
 reference server. Unserved snapshot, clone, export and import operations are
 absent from discovery.
 
-Finite JSON and empty-response hosted writes use the global replay interceptor.
-New writes receive protection without a per-operation opt-in. Supported writes
+The global replay interceptor covers finite JSON and empty-response hosted writes
+outside the Agent API, including new writes in that group. Supported writes
 include Box lifecycle, execution control, volumes, checkpoints, image aliases,
 registry credentials, domains, network updates, tunnel revocation and SSH.
+
 Omitting `Idempotency-Key` preserves ordinary behavior and adds no replay-store
 dependency. Clients and SDKs do not add a key or retry automatically.
 
@@ -955,7 +1070,7 @@ for storage and lifecycle details.
 
 | Method   | Path                                                          | What it does                                            |
 | -------- | ------------------------------------------------------------- | ------------------------------------------------------- |
-| `POST`   | `/v1[/{prefix}]/boxes/{boxId}/exec`                       | Starts a command execution through the assigned runner. |
+| `POST`   | `/v1[/{prefix}]/boxes/{boxId}/exec`                       | Starts a command execution through the assigned runner; supports `sync: true` (`200` `SyncExecResponse`, `408` timeout) with a 360s proxy timeout. |
 | `GET`    | `/v1[/{prefix}]/boxes/{boxId}/executions`                 | Lists live guest executions, including the main session, without resuming the box or recording activity. |
 | `GET`    | `/v1[/{prefix}]/boxes/{boxId}/executions/{execId}`        | Gets execution status and exit information.             |
 | `DELETE` | `/v1[/{prefix}]/boxes/{boxId}/executions/{execId}`        | Kills an execution.                                     |
@@ -1407,11 +1522,9 @@ unchanged:
 | Permissions | The token's `scope` limited to [`MCP_OAUTH_SCOPES`](../../../../apps/api/src/mcp/mcp-oauth-policy.ts) (box, volume, image and template permissions), then to what the user's role holds; an owner holds all |
 
 [`McpScopeGuard`](../../../../apps/api/src/mcp/mcp-scope.guard.ts) checks every `tools/call` from
-an OAuth caller before it runs, for direct tools and both catalog invocation tools alike:
+an OAuth caller by tool name before dispatch.
 
-- An operation off `MCP_OAUTH_OPERATIONS` answers `403`: SSH keys, tunnels, network
-  rules, domains, export and import, registries, members and invitations stay API-key
-  only, since each grants access that outlives the token. New operations are denied
+- A name outside `MCP_OAUTH_OPERATIONS` answers `403`. New operations are denied
   until listed, and a spec fails until each v1 operation is classified.
 - An operation whose route declares a permission the token lacks
   (`RequiredOrganizationResourcePermissions`, read at startup; an `@All` route such
@@ -1419,22 +1532,20 @@ an OAuth caller before it runs, for direct tools and both catalog invocation too
   `WWW-Authenticate: Bearer error="insufficient_scope", scope="<granted> <missing>"`,
   so a client that re-authorizes keeps the scopes it had.
 
-Sign-in requests every MCP scope, as Supabase's MCP server does: the `401` challenge
-names no scope, so clients request the metadata's `scopes_supported`, which lists all
-of `MCP_OAUTH_SCOPES`. One consent then covers every allowlisted operation; step-up
-still covers a client or user that grants fewer. Whether a client completes step-up for the rest is
-checked per client on the dev tenant. API-key callers skip both checks; the key's own
-permissions apply in REST.
+A `401` challenge names no scope, so clients request every scope advertised in
+`scopes_supported`. This covers all registered tools when the user grants every
+scope. Clients with narrower grants may need to request additional scopes.
 
-**Tools.** `tools/list` returns 14 tools, each with a display title and complete behavior hints:
+Check each client's step-up flow on the dev tenant. API-key callers skip both
+OAuth checks and use the key's own REST permissions.
+
+**Tools.** `tools/list` returns 10 tools, each with a display title and complete behavior hints:
 
 | Tools | What they do |
 | --- | --- |
 | `createBox`, `listBoxes`, `getBox`, `startBox`, `stopBox`, `removeBox` | The box operations of the same `operationId` |
 | `startExecution`, `getExecution` | Run a command; with `wait` (default) the result carries `stdout`, `stderr`, `exit_code` and `complete` |
 | `uploadFiles`, `downloadFiles` | Tar archives as base64 (`body_base64`), up to 8 MiB; `/mcp` accepts JSON bodies up to 12 MiB for this, read only after the caller is authenticated, so an unauthenticated call gets its `401` (or `403` if it carries an `Origin` header) before any of the body is buffered; every other route keeps the default limit |
-| `list_api_endpoints`, `get_api_endpoint_schema` | Find and describe catalog operations, including the `invocationTool` for each operation |
-| `read_api_endpoint`, `write_api_endpoint` | Call safe HTTP operations or modifying operations respectively, by `operationId` |
 
 Each box tool sets all four MCP tool annotations in
 [`DIRECT_TOOLS`](../../../../apps/api/src/mcp/mcp-tools.ts), so hosts can prompt before destructive
@@ -1451,15 +1562,11 @@ calls and keep the read-only ones in a read-only mode:
 
 The schema ignores the destructive and idempotent hints on read-only tools. Idempotent
 describes the effect on the box, so a repeated `removeBox` counts even though it answers
-`404`. `list_api_endpoints` and `get_api_endpoint_schema` are read-only;
-`read_api_endpoint` accepts only GET, HEAD and OPTIONS; `write_api_endpoint` refuses those methods.
+`404`.
 
-Both handlers reject an operation in the wrong class before dispatch, and the existing OAuth and REST permission checks still apply.
-Generic writes advertise destructive, non-idempotent behavior because their actual effect depends on the selected operation.
-Reading execution output may mint a short-lived attach ticket inside the existing transport; it does not start a command or change guest data.
-
-The former mixed `invoke_api_endpoint` tool is removed. Clients must rediscover tools and use the catalog's `invocationTool` value;
-keeping a mixed compatibility alias would defeat the read/write boundary. REST operations and schemas are unchanged.
+Only entries in `DIRECT_TOOLS` are callable with either credential. The internal
+catalog supplies schemas for these tools and the attach ticket operation used by
+`startExecution`. Adding a REST route or granting a scope does not register a tool.
 
 The catalog is built at startup from [`openapi/box.openapi.yaml`](../../../../openapi/box.openapi.yaml),
 [`openapi/admin.openapi.yaml`](../../../../openapi/admin.openapi.yaml) and the product Swagger
@@ -1488,12 +1595,14 @@ The caller's token is never forwarded (MCP forbids token passthrough). The nonce
 process's memory; the socket lives in a fresh `0700` temporary directory, so a
 request never reaches another cluster worker. A delegated call is cut off, and the
 tool answers with an error, when its response passes 8 MiB, when it sends nothing
-for five minutes, or when the MCP client disconnects. `startExecution` with `wait`
-and `attachExecution` read output from the read-only attach WebSocket over the same
-Unix socket (so no TLS name or port is involved), authenticated by a one-time
-attach ticket; output printed before the attach is
-replayed from the runner's 256 KiB per-stream backlog. A wait that runs out returns
-`complete: false` with the output so far.
+for five minutes, or when the MCP client disconnects.
+
+With `wait` enabled, `startExecution` reads output over a read-only attach WebSocket
+on the same Unix socket. A one-time ticket authenticates the connection without
+a TLS name or port.
+
+The runner replays earlier output from its 256 KiB per-stream backlog.
+A wait that expires returns `complete: false` with the output so far.
 
 ## Runner API
 
@@ -1775,7 +1884,7 @@ their base URL from `GET /config` and disable the corresponding UI when it
 is unset; the same document carries PostHog's key and host to the browser.
 
 <details>
-<summary><b>External interfaces</b> · 5 APIs, 2 SaaS integrations</summary>
+<summary><b>External interfaces</b> · 6 APIs, 2 SaaS integrations</summary>
 
 | Interface     | Client                                                                                  | Base URL source                  | What it covers                                                                                                                                                                                             |
 | ------------- | --------------------------------------------------------------------------------------- | -------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -1783,6 +1892,7 @@ is unset; the same document carries PostHog's key and host to the browser.
 | Billing API   | [`billingApiClient.ts`](../../../../apps/dashboard/src/billing-api/billingApiClient.ts), hand-written  | `billingApiUrl`                  | 22 routes: wallet and top-ups, signup credit delivery, plans, payment methods, invoices, usage series and prices, coupons, billing emails, portal and checkout URLs.                                                               |
 | Box admission | [`commerce-box-limit.service.ts`](../../../../apps/api/src/boxlite-rest/commerce-box-limit.service.ts) | `billingApiUrl`                  | 2 server-side reads on Commerce: `GET /plan` and `GET /organization/{organizationId}/plan`, bearer `USAGE_EXPORT_TOKEN`, used by hosted CREATE BOX.                                                        |
 | Usage export  | [`api/src/usage/services`](../../../../apps/api/src/usage/services/), hand-written                     | `usageExport.url`                | 2 routes on the same Commerce service, server-side: `POST /internal/usage-events` and `POST /internal/allocation-snapshot`, bearer `USAGE_EXPORT_TOKEN`, which must equal Commerce's `USAGE_INGEST_TOKEN`. |
+| Referral code | [`commerce-internal.client.ts`](../../../../apps/api/src/commerce/commerce-internal.client.ts) | `usageExport.url` | `GET /internal/organization?referral-code=`, authenticated with `USAGE_EXPORT_TOKEN` at account creation. |
 | Internal state reads | [`box-billing-state.service.ts`](../../../../apps/api/src/box/services/box-billing-state.service.ts) | `usageExport.url` | `GET /internal/billing-states`, server-side bearer `USAGE_EXPORT_TOKEN`. |
 | PostHog              | `posthog-js` in the dashboard; `posthog-node` in the API                                               | `posthog.apiKey`, `posthog.host` | Browser analytics; legacy `api_*` captures; shared business and [Cloud readiness events](../../../../apps/api/README.md#cloud-readiness-metrics); organization grouping; feature flags. Shared events also reach OTLP. |
 | Pylon         | [`App.tsx`](../../../../apps/dashboard/src/App.tsx) widget, production builds only                     | `pylonAppId`                     | Outbound support-chat widget; it registers no route here.                                                                                                                                                  |
@@ -1826,6 +1936,69 @@ serves card default/delete, `plan/pay-open-charge`, and a credit admission API
 that nothing in this repository calls.
 
 </details>
+
+### Organization billing admission
+
+The Cloud API reads Commerce once per collection under a renewable Redis lease.
+The request timeout is 10 seconds. The next collection starts 30 seconds after
+the request finishes, including after an HTTP failure. Each accepted result
+publishes a shared negative-organization set and a separate batch for stopping
+running Boxes. The Redis write checks lease ownership.
+
+```text
+Commerce snapshot → Redis publication → API memory (5-second refresh)
+                                      → stop worker → Box lifecycle
+```
+
+A negative balance adds the organization. Zero or positive removes it. A missing,
+invalid or errored row keeps the last admission decision for that organization.
+An unsuccessful collection keeps the previous successful timestamp and snapshot.
+Each process serves its last loaded set during read failures. Every API replica
+loads the Redis baseline at startup, including replicas without Commerce
+credentials. It uses ordinary admission until a baseline is available.
+
+Box, Checkpoint and Volume creation, Box start, tenant recovery, exec and Box
+file transfers use the method-level `BillingAdmissionGuard`. After authentication
+and organization permission checks, it checks the selected organization before
+resource lookup or idempotency replay. A member of both A and B receives
+`403 insufficient_balance` when acting for a blocked A, even for a missing
+Box or source Checkpoint. With B's credentials, the same member can use B's
+Boxes when B is funded. A Box outside B still returns 404.
+
+WebSocket attach checks the authenticated organization during the upgrade.
+A Box-scoped ticket used with a Box name resolves the name to validate the
+grant first. Admin recovery and public tunnel traffic obtain the billing
+organization from the target Box.
+
+Box creation checks the balance again after runner selection, including creates
+with inline secrets, before any secret is written. An exec or file transfer refused after readiness may
+already have started the Box, so its `Idempotency-Key` replays the refusal
+instead of allowing another attempt.
+
+A Volume create that passes the guard can write its record and finish provisioning,
+even if the organization turns negative before either step. When an App deployment
+changes the current Box's image, size or volume mounts, the API checks the balance
+at submission and saves that decision with the deployment. Its worker can
+provision missing volumes, delete the old Box, create the replacement and
+activate the release. A subsequent replacement request checks the current
+balance. The replacement Box is eligible for the normal billing stop scan.
+Initial deployments and CI jobs check again at dispatch.
+
+The Proxy keeps no balance state. Connections that are already open, including
+public tunnel traffic, continue until the stop worker stops the Box. Waking it
+again goes through the API's balance check, and the Proxy relays the refusal.
+
+Apps service-status views read the last stored Supervisor report while an
+organization is blocked. Stored logs and their follow stream remain available.
+An explicit `?box=1` log read requires a connection to the Box and returns
+the billing refusal before contacting the Supervisor.
+
+The stop worker owns a separate lease and keeps its position by creation time
+and Box ID. Each new batch authorizes stops only for organizations it confirms
+as negative. The worker submits each normal platform stop within 30 seconds of
+the **start** of the Commerce request. An accepted stop can finish later.
+For example, an eight-second request leaves 22 seconds for stop submissions.
+The next collection begins at second 38 even if a stop is still running.
 
 ## Services without a first-party API
 

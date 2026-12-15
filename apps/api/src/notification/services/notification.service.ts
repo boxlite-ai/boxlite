@@ -9,7 +9,9 @@ import { OnEvent } from '@nestjs/event-emitter'
 import { NotificationEmitter } from '../gateways/notification-emitter.abstract'
 import { BoxEvents } from '../../box/constants/box-events.constants'
 import { BoxCreatedEvent } from '../../box/events/box-create.event'
+import { isBoxCommerciallyAdmitted } from '../../box/utils/box-admission.util'
 import { BoxStateUpdatedEvent } from '../../box/events/box-state-updated.event'
+import { BoxState } from '../../box/enums/box-state.enum'
 import { VolumeEvents } from '../../box/constants/volume-events'
 import { VolumeCreatedEvent } from '../../box/events/volume-created.event'
 import { VolumeDto } from '../../box/dto/volume.dto'
@@ -25,10 +27,12 @@ import { RegionService } from '../../region/services/region.service'
 import { BoxService } from '../../box/services/box.service'
 import { InjectRedis } from '@nestjs-modules/ioredis'
 import { Redis } from 'ioredis'
+import { context } from '@opentelemetry/api'
 import { BOX_EVENT_CHANNEL } from '../../common/constants/constants'
 import { OnAsyncEvent } from '../../common/decorators/on-async-event.decorator'
 import { OrganizationEvents } from '../../organization/constants/organization-events.constant'
 import { OrganizationUserRemovedEvent } from '../../organization/events/organization-user-removed.event'
+import { startTimedOperation, WithInstrumentation } from '../../common/decorators/otel.decorator'
 
 @Injectable()
 export class NotificationService {
@@ -43,28 +47,60 @@ export class NotificationService {
 
   @OnEvent(BoxEvents.CREATED)
   async handleBoxCreated(event: BoxCreatedEvent) {
+    if (!isBoxCommerciallyAdmitted(event.box)) return
+    await this.publishBoxCreated(event)
+  }
+
+  @OnEvent(BoxEvents.ADMITTED)
+  async handleBoxAdmitted(event: BoxCreatedEvent) {
+    await this.publishBoxCreated(event)
+  }
+
+  private async publishBoxCreated(event: BoxCreatedEvent) {
     const dto = await this.boxService.toBoxDto(event.box)
     this.notificationEmitter.emitBoxCreated(dto)
   }
 
   @OnEvent(BoxEvents.STATE_UPDATED)
+  @WithInstrumentation('box.state_notification')
   async handleBoxStateUpdated(event: BoxStateUpdatedEvent) {
-    this.publishBoxTransition(event)
-    const dto = await this.boxService.toBoxDto(event.box)
+    // Readiness waiters need the event before the dashboard DTO is built.
+    void this.publishBoxTransition(event)
+    // External dashboards must not observe a Box they never received a
+    // created/admitted event for.
+    if (!isBoxCommerciallyAdmitted(event.box)) return
+    const terminal = [BoxState.DESTROYING, BoxState.DESTROYED].includes(event.newState)
+    const dto = terminal
+      ? await this.toBoxDto(event.box)
+      : await this.toBoxDto(event.box, { lastActivityAt: event.box.updatedAt })
     this.notificationEmitter.emitBoxStateUpdated(dto, event.oldState, event.newState)
+  }
+
+  @WithInstrumentation('box.state_notification_dto')
+  private async toBoxDto(box: BoxStateUpdatedEvent['box'], options?: { lastActivityAt?: Date }) {
+    return options === undefined ? this.boxService.toBoxDto(box) : this.boxService.toBoxDto(box, options)
   }
 
   @OnEvent(BoxEvents.DESIRED_STATE_UPDATED)
   async handleBoxDesiredStateUpdated(event: BoxDesiredStateUpdatedEvent) {
-    this.publishBoxTransition(event)
+    void this.publishBoxTransition(event)
+    if (!isBoxCommerciallyAdmitted(event.box)) return
     const dto = await this.boxService.toBoxDto(event.box)
     this.notificationEmitter.emitBoxDesiredStateUpdated(dto, event.oldDesiredState, event.newDesiredState)
   }
 
-  private publishBoxTransition(event: BoxStateUpdatedEvent | BoxDesiredStateUpdatedEvent): void {
+  private async publishBoxTransition(event: BoxStateUpdatedEvent | BoxDesiredStateUpdatedEvent): Promise<void> {
+    const attributes = { component: NotificationService.name, method: 'publishBoxTransition' }
+    const timed = startTimedOperation('box.state_notification_publish', attributes, attributes)
     // Readiness waiters need the state as soon as it is observed, before dashboard metadata is loaded.
-    void this.redis.publish(BOX_EVENT_CHANNEL, JSON.stringify(event)).catch((error) => {
-      this.logger.error('Failed to publish box state for readiness waiters', error)
+    return context.with(timed.ctx, async () => {
+      try {
+        await this.redis.publish(BOX_EVENT_CHANNEL, JSON.stringify(event))
+        timed.finish()
+      } catch (error) {
+        timed.finish('error', error)
+        this.logger.error('Failed to publish box state for readiness waiters', error)
+      }
     })
   }
 

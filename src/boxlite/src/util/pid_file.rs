@@ -36,7 +36,7 @@ use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 pub const PID_RECORD_MAX_BYTES: usize = 48;
 
 const RUNTIME_PORT_CONTROL_CAPABILITY: &[u8] = b"services-mux-v1";
-const SHIM_PID_RECORD_MAX_BYTES: usize =
+pub(crate) const SHIM_PID_RECORD_MAX_BYTES: usize =
     PID_RECORD_MAX_BYTES + RUNTIME_PORT_CONTROL_CAPABILITY.len() + 1;
 
 // ============================================================================
@@ -124,6 +124,14 @@ impl ShimPidRecord {
         }
     }
 
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn from_parts(pid: u32, start_time: Option<u64>) -> Self {
+        Self {
+            identity: PidRecord { pid, start_time },
+            has_runtime_port_control: true,
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn legacy(identity: PidRecord) -> Self {
         Self {
@@ -162,8 +170,10 @@ impl ShimPidRecord {
         })
     }
 
-    fn encode(&self, buf: &mut [u8]) -> usize {
-        debug_assert!(buf.len() >= SHIM_PID_RECORD_MAX_BYTES);
+    pub(crate) fn encode(&self, buf: &mut [u8]) -> Option<usize> {
+        if buf.len() < SHIM_PID_RECORD_MAX_BYTES {
+            return None;
+        }
         let mut pos = self.identity.encode(buf);
         if self.has_runtime_port_control {
             // Capability is always line 3. Preserve the empty start-time line
@@ -178,7 +188,7 @@ impl ShimPidRecord {
             buf[pos] = b'\n';
             pos += 1;
         }
-        pos
+        Some(pos)
     }
 }
 
@@ -212,37 +222,41 @@ impl PidFileReader {
         ShimPidRecord::decode(&bytes)
     }
 
-    /// Return the verified lifecycle together with the shim's capabilities.
-    /// This is the trust boundary for runtime operations that must not attach
-    /// to a recycled PID or attribute resources to the wrong VM lifecycle.
-    pub(crate) fn verified_shim(&self) -> Option<ShimPidRecord> {
+    /// Keep the exact record checked against the OS so a later poll cannot
+    /// silently attach to a different generation of the same PID.
+    pub(crate) fn live_shim(&self) -> Option<ShimPidRecord> {
         let record = self.read_shim().ok()?;
         let identity = record.identity();
-        let expected_start_time = identity.start_time?;
         if !crate::util::is_process_alive(identity.pid)
-            || crate::util::process_start_time(identity.pid) != Some(expected_start_time)
+            || identity.start_time.is_some_and(|expected| {
+                crate::util::process_start_time(identity.pid) != Some(expected)
+            })
         {
             return None;
         }
         Some(record)
     }
 
+    /// Operations that require a verified lifecycle also require a recorded fingerprint.
+    pub(crate) fn verified_shim(&self) -> Option<ShimPidRecord> {
+        self.live_shim()
+            .filter(|shim| shim.identity().start_time.is_some())
+    }
+
     /// Read the PID file and classify the recorded process against the
     /// live OS view. `Absent` collapses three failure modes (file gone,
     /// process dead, fingerprint mismatch) — all map to "nothing to act on".
     pub fn process_identity(&self) -> ProcessIdentity {
-        let Ok(record) = self.read() else {
-            return ProcessIdentity::Absent;
-        };
-        if !crate::util::is_process_alive(record.pid) {
-            return ProcessIdentity::Absent;
-        }
-        match record.start_time {
-            None => ProcessIdentity::Legacy(record.pid),
-            Some(expected) if crate::util::process_start_time(record.pid) == Some(expected) => {
-                ProcessIdentity::Verified(record.pid)
-            }
-            Some(_) => ProcessIdentity::Absent,
+        match self.live_shim().map(|shim| shim.identity()) {
+            Some(PidRecord {
+                pid,
+                start_time: Some(_),
+            }) => ProcessIdentity::Verified(pid),
+            Some(PidRecord {
+                pid,
+                start_time: None,
+            }) => ProcessIdentity::Legacy(pid),
+            None => ProcessIdentity::Absent,
         }
     }
 }
@@ -301,7 +315,7 @@ impl PidFileWriter {
     /// `open`/`write`/`close` syscalls and a stack buffer.
     pub(crate) fn write_shim(&self, record: &ShimPidRecord) -> Result<(), i32> {
         let mut buf = [0u8; SHIM_PID_RECORD_MAX_BYTES];
-        let len = record.encode(&mut buf);
+        let len = record.encode(&mut buf).ok_or(libc::EINVAL)?;
         self.write_bytes(&buf[..len])
     }
 
@@ -411,7 +425,7 @@ fn read_self_start_time_raw() -> Option<u64> {
 }
 
 #[cfg(target_os = "linux")]
-fn parse_start_time_from_stat(slice: &[u8]) -> Option<u64> {
+pub(crate) fn parse_start_time_from_stat(slice: &[u8]) -> Option<u64> {
     // /proc/PID/stat: PID (COMM) STATE PPID ... START_TIME(22) ...
     // COMM may contain spaces/close-parens; split on the LAST `)`.
     let close = slice.iter().rposition(|&b| b == b')')?;
@@ -592,7 +606,7 @@ mod tests {
             start_time: Some(67890),
         });
         let mut buf = [0u8; SHIM_PID_RECORD_MAX_BYTES];
-        let len = record.encode(&mut buf);
+        let len = record.encode(&mut buf).expect("encode");
 
         assert_eq!(&buf[..len], b"12345\n67890\nservices-mux-v1\n");
         assert_eq!(ShimPidRecord::decode(&buf[..len]).unwrap(), record);
@@ -605,7 +619,7 @@ mod tests {
             start_time: None,
         });
         let mut buf = [0u8; SHIM_PID_RECORD_MAX_BYTES];
-        let len = record.encode(&mut buf);
+        let len = record.encode(&mut buf).expect("encode");
 
         assert_eq!(&buf[..len], b"7\n\nservices-mux-v1\n");
         assert_eq!(ShimPidRecord::decode(&buf[..len]).unwrap(), record);

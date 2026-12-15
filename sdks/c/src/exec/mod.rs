@@ -4,8 +4,10 @@ mod command;
 mod execution;
 mod inventory;
 mod simple;
+mod sync;
 
 pub use command::BoxliteCommand;
 pub use execution::*;
 pub use inventory::*;
 pub use simple::*;
+pub use sync::*;

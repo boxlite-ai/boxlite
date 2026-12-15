@@ -534,6 +534,30 @@ BoxliteErrorCode boxlite_runtime_metrics(
 void boxlite_runtime_free(CBoxliteRuntime* runtime);
 ```
 
+#### Runtime directory mounts (release candidate)
+
+Call `boxlite_box_mount_add` for a host directory or
+`boxlite_box_mount_add_managed_volume` for a local volume selected by id or name.
+Its `sub_path` argument mounts one existing directory of the volume; pass NULL
+for the whole volume.
+Use `boxlite_box_mount_remove`, `boxlite_box_mount_list`, and `boxlite_box_mount_get`
+for either source. Drain the runtime for the `CBoxMountCb` result: JSON for add,
+list and get (JSON `null` for an absent target or a completed removal), or a typed
+error. Both pointers are borrowed until the callback returns.
+A NULL callback, NULL input string, or invalid UTF-8 returns `InvalidArgument` without
+a callback; a retained Box handle answers `Stopped` synchronously after runtime
+shutdown or closure.
+Input strings are required and copied before returning. Mount JSON contains
+`source`, `target`, `read_only`, and `state`. Volume entries have an empty `source`
+and `managed_volume` containing the volume id; a mount of one directory of a
+volume also carries `sub_path`.
+
+For a local Box with a custom kernel, pass `"native-vmm,custom-kernel"` to
+`boxlite_runtime_new_experimental`. Mount states, lazy removal and REST sources follow the
+[CLI contract](../../docs/reference/cli/README.md#boxlite-mount); none of these calls
+starts a Box. Ending a caller's wait does not cancel an admitted operation, and callback
+user data must stay valid until completion is delivered or the runtime is freed.
+
 #### Box Lifecycle
 
 Nested virtualization is a creation option:
@@ -615,6 +639,14 @@ BoxliteErrorCode boxlite_execution_resize_tty(CExecutionHandle* execution, int r
 void boxlite_execution_free(CExecutionHandle* execution);
 ```
 
+> **Strict `BoxliteCommand` validation:** Both `boxlite_box_exec` (streaming)
+> and `boxlite_box_exec_sync` (sync) reject `NULL` or invalid UTF-8 `command`,
+> negative `argc`/`env_count` (or positive counts with `NULL` pointers, including
+> `env_count == 1`), any `NULL` or invalid UTF-8 entry in `args[0..argc)` or
+> paired `env_pairs[0..env_count-(env_count%2))` (`env_count` counts string
+> entries, not pairs, and an odd trailing element is not read), and invalid
+> UTF-8 `workdir`/`user` with `InvalidArgument` before starting the command.
+
 **Example: structured command with options**
 
 ```c
@@ -636,6 +668,25 @@ if (boxlite_execute(box, &cmd, my_callback, NULL, &execution, &error) == Ok) {
     boxlite_execution_free(execution);
 }
 ```
+
+#### Synchronous Non-Interactive Execution
+
+`boxlite_box_exec_sync(box, &cmd, max_output_bytes, cb, user_data, &error)` runs a
+non-interactive command to completion and delivers a `CSyncExecResult*` via the
+runtime event queue (`boxlite_runtime_drain`). Pass `0` for `max_output_bytes`
+to use the 1 MiB default (valid non-zero range: `1024..=10485760`), and `0.0`
+for `cmd->timeout_secs` to use the default 30-second timeout (valid non-zero
+range: `0.1..=300.0` seconds; `cmd->tty` must be `0`).
+
+On success, the callback owns `result`, where `stdout_text` and `stderr_text`
+are always non-NULL and NUL-terminated (`len + 1` bytes allocated), while
+`stdout_len` and `stderr_len` store the exact byte lengths of the returned UTF-8
+text (preserving any interior NULs; after lossy UTF-8 conversion this may differ
+from the raw guest byte count); check `stdout_truncated` / `stderr_truncated`
+and `error_message` (NULL when absent), and release `result` with
+`boxlite_free_sync_exec_result` (NULL-safe). On failure (including timeout),
+`result` is `NULL` and `error` is borrowed; check `error` before reading
+`result`.
 
 #### Live Execution Discovery and Recovery
 
@@ -1230,6 +1281,14 @@ After:
 boxlite_options_add_bind_mount(opts, "/host/data", "/data", 0);
 /* managed volume by id or name (REST runtime) */
 boxlite_options_add_managed_volume(opts, "my-data", "/data", 0);
+/* cloud volume root or subdirectory; RW may create a missing subpath */
+boxlite_options_add_bind_mount_subdir(
+    opts, "/mnt/boxlite-volume-id", "/workspace", "team/backend", 0
+);
+/* the same boundary, read-only; never creates or modifies the volume */
+boxlite_options_add_bind_mount_subdir(
+    opts, "/mnt/boxlite-volume-id", "/workspace", "team/backend", 1
+);
 
 boxlite_volume_create(handle, "my-data", on_created, user_data, &err);
 boxlite_volume_create(handle, NULL, on_created, user_data, &err);  /* unnamed */
@@ -1494,8 +1553,9 @@ See `sdks/c/tests/` for the test suite.
 - `make test:unit:ffi` runs the Rust-side FFI tests; `make test:unit:c` and `make test:integration:c` build and run the C tests. `FILTER=<pattern>` narrows each.
 - Rust FFI tests borrowing runtime out-pointers should use `runtime.as_ref().expect(...)` at the borrow site, making the non-null precondition explicit to static analysis. Keep the allocation alive through the reference's last use, then free the runtime; a null check alone does not establish pointer validity.
 - `make test:unit:ffi FILTER=checkpoint` exercises checkpoint create/list/get/import/remove through loopback HTTP and the real post-and-drain queue, including callback-owned metadata, Box handles and errors. Native binding coverage runs these Rust FFI tests alongside the C executable tests; no VM is needed.
+- `make test:unit:ffi FILTER=c_agent_identity` checks that Agent identity getters return strings that outlive the handle and that invalid inputs clear any supplied output. The tests run without a VM.
 - `make test:unit:c FILTER=agents` obtains a live Box handle from a loopback REST server, validates the agent-create POST and JSON body, and checks the successful callback and returned agent ID. It also verifies namespace and agent release and synchronous input errors without starting a VM. Null-handle checks alone cannot cover namespace ownership.
-- `BOXLITE_TEST_OPENCODE_BINARY=/absolute/path/to/opencode make test:integration:c:agents` runs a compiled C caller and Rust agent against the same scripted model in separate local VMs. It compares result fields and the first event, and checks C getter and unsupported-steering behavior. The binary must be OpenCode 2.2.2 for the guest's Linux architecture and glibc.
+- `BOXLITE_TEST_OPENCODE_BINARY=/absolute/path/to/opencode make test:integration:c:agents` runs a compiled C caller and Rust agent against the same scripted model in separate local VMs. It compares result fields and the first event, checks C getters, and verifies that OpenCode steering rejects explicit idempotency keys. The binary must be OpenCode 2.2.2 for the guest's Linux architecture and glibc.
 - C integration tests pin `alpine:3.19`, which avoids drifting to the latest Alpine release line; the tag still receives patch updates, so it does not guarantee an immutable userland. `test_ssh_integration.c` pulls it through the same registry mirrors the Python and Node suites use.
 - `FREE_STR_CALLS` counts string frees across the whole test process. A Rust test that frees a counted FFI payload, or reads the counter, must hold `FREE_STR_LOCK` for as long as it does so, even if it never reads the counter. Without the lock, plain `cargo test` threads count its frees in another test's delta. nextest's process-per-test runs hide this.
 

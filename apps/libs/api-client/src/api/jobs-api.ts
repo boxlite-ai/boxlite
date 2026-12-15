@@ -146,10 +146,11 @@ export const JobsApiAxiosParamCreator = function (configuration?: Configuration)
          * @summary Long poll for jobs
          * @param {number} [timeout] Timeout in seconds for long polling (default: 30, max: 60)
          * @param {number} [limit] Maximum number of jobs to return (default: 10, max: 100)
+         * @param {string} [capabilities] Comma-separated capabilities the polling runner binary itself provides (e.g. filestore,volume-mount-options). Jobs that require a capability only return to a poll that declares it.
          * @param {*} [options] Override http request option.
          * @throws {RequiredError}
          */
-        pollJobs: async (timeout?: number, limit?: number, options: RawAxiosRequestConfig = {}): Promise<RequestArgs> => {
+        pollJobs: async (timeout?: number, limit?: number, capabilities?: string, options: RawAxiosRequestConfig = {}): Promise<RequestArgs> => {
             const localVarPath = `/jobs/poll`;
             // use dummy base URL string because the URL constructor only accepts absolute URLs.
             const localVarUrlObj = new URL(localVarPath, DUMMY_BASE_URL);
@@ -174,6 +175,10 @@ export const JobsApiAxiosParamCreator = function (configuration?: Configuration)
 
             if (limit !== undefined) {
                 localVarQueryParameter['limit'] = limit;
+            }
+
+            if (capabilities !== undefined) {
+                localVarQueryParameter['capabilities'] = capabilities;
             }
 
             localVarHeaderParameter['Accept'] = 'application/json';
@@ -276,11 +281,12 @@ export const JobsApiFp = function(configuration?: Configuration) {
          * @summary Long poll for jobs
          * @param {number} [timeout] Timeout in seconds for long polling (default: 30, max: 60)
          * @param {number} [limit] Maximum number of jobs to return (default: 10, max: 100)
+         * @param {string} [capabilities] Comma-separated capabilities the polling runner binary itself provides (e.g. filestore,volume-mount-options). Jobs that require a capability only return to a poll that declares it.
          * @param {*} [options] Override http request option.
          * @throws {RequiredError}
          */
-        async pollJobs(timeout?: number, limit?: number, options?: RawAxiosRequestConfig): Promise<(axios?: AxiosInstance, basePath?: string) => AxiosPromise<PollJobsResponse>> {
-            const localVarAxiosArgs = await localVarAxiosParamCreator.pollJobs(timeout, limit, options);
+        async pollJobs(timeout?: number, limit?: number, capabilities?: string, options?: RawAxiosRequestConfig): Promise<(axios?: AxiosInstance, basePath?: string) => AxiosPromise<PollJobsResponse>> {
+            const localVarAxiosArgs = await localVarAxiosParamCreator.pollJobs(timeout, limit, capabilities, options);
             const localVarOperationServerIndex = configuration?.serverIndex ?? 0;
             const localVarOperationServerBasePath = operationServerMap['JobsApi.pollJobs']?.[localVarOperationServerIndex]?.url;
             return (axios, basePath) => createRequestFunction(localVarAxiosArgs, globalAxios, BASE_PATH, configuration)(axios, localVarOperationServerBasePath || basePath);
@@ -337,11 +343,12 @@ export const JobsApiFactory = function (configuration?: Configuration, basePath?
          * @summary Long poll for jobs
          * @param {number} [timeout] Timeout in seconds for long polling (default: 30, max: 60)
          * @param {number} [limit] Maximum number of jobs to return (default: 10, max: 100)
+         * @param {string} [capabilities] Comma-separated capabilities the polling runner binary itself provides (e.g. filestore,volume-mount-options). Jobs that require a capability only return to a poll that declares it.
          * @param {*} [options] Override http request option.
          * @throws {RequiredError}
          */
-        pollJobs(timeout?: number, limit?: number, options?: RawAxiosRequestConfig): AxiosPromise<PollJobsResponse> {
-            return localVarFp.pollJobs(timeout, limit, options).then((request) => request(axios, basePath));
+        pollJobs(timeout?: number, limit?: number, capabilities?: string, options?: RawAxiosRequestConfig): AxiosPromise<PollJobsResponse> {
+            return localVarFp.pollJobs(timeout, limit, capabilities, options).then((request) => request(axios, basePath));
         },
         /**
          * 
@@ -392,11 +399,12 @@ export class JobsApi extends BaseAPI {
      * @summary Long poll for jobs
      * @param {number} [timeout] Timeout in seconds for long polling (default: 30, max: 60)
      * @param {number} [limit] Maximum number of jobs to return (default: 10, max: 100)
+     * @param {string} [capabilities] Comma-separated capabilities the polling runner binary itself provides (e.g. filestore,volume-mount-options). Jobs that require a capability only return to a poll that declares it.
      * @param {*} [options] Override http request option.
      * @throws {RequiredError}
      */
-    public pollJobs(timeout?: number, limit?: number, options?: RawAxiosRequestConfig) {
-        return JobsApiFp(this.configuration).pollJobs(timeout, limit, options).then((request) => request(this.axios, this.basePath));
+    public pollJobs(timeout?: number, limit?: number, capabilities?: string, options?: RawAxiosRequestConfig) {
+        return JobsApiFp(this.configuration).pollJobs(timeout, limit, capabilities, options).then((request) => request(this.axios, this.basePath));
     }
 
     /**

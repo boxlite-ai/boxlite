@@ -3,6 +3,9 @@
 use super::VmmMetrics;
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 
+/// The startup guard retains stop authority until the live state is committed.
+pub(crate) type SharedVmmHandler = std::sync::Arc<std::sync::Mutex<Box<dyn VmmHandler>>>;
+
 /// Trait for runtime operations on a running VM.
 ///
 /// Separates runtime operations (stop, metrics) from spawning operations (VmmController).

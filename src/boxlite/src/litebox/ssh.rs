@@ -3,6 +3,7 @@
 use std::{fmt, sync::Arc, time::Duration};
 
 use boxlite_shared::{self as proto, BoxliteError, BoxliteResult, constants::ssh::DRAIN_TIMEOUT};
+use futures::stream::BoxStream;
 use serde::{Deserialize, Serialize};
 
 use super::box_impl::BoxImpl;
@@ -23,6 +24,35 @@ pub struct SshUsageBatch {
 pub struct SshUsageEvent {
     pub id: String,
     pub occurred_at_ms: u64,
+}
+
+impl TryFrom<proto::SshUsageResponse> for SshUsageBatch {
+    type Error = BoxliteError;
+
+    fn try_from(response: proto::SshUsageResponse) -> BoxliteResult<Self> {
+        if response.events.len() > proto::ssh_usage::SSH_USAGE_CAPACITY
+            || response.events.iter().any(|event| {
+                event.id.len() != 36
+                    || uuid::Uuid::parse_str(&event.id).is_err()
+                    || event.occurred_at_ms > i64::MAX as u64
+            })
+        {
+            return Err(BoxliteError::Rpc(
+                "SSH usage: invalid observation batch".into(),
+            ));
+        }
+        Ok(Self {
+            events: response
+                .events
+                .into_iter()
+                .map(|event| SshUsageEvent {
+                    id: event.id,
+                    occurred_at_ms: event.occurred_at_ms,
+                })
+                .collect(),
+            dropped_total: response.dropped_total,
+        })
+    }
 }
 
 enum StartupPolicy {
@@ -124,8 +154,10 @@ pub struct SshStatus {
 /// communication and scheduling, from interface acquisition through the RPC;
 /// VM and container startup do not. Guest `DeadlineExceeded` remains
 /// [`BoxliteError::Rpc`] with the original status context. Runtime shutdown
-/// rejects new operations and cancels interface acquisition and RPCs; in-progress
-/// VM initialization finishes before cancellation is returned. Operations are
+/// rejects new operations and cancels interface acquisition, container startup,
+/// and RPCs; for detached boxes, in-progress VM initialization finishes before
+/// cancellation is returned, while non-detached auto-started boots are
+/// cancelled and rolled back. Operations are
 /// not retried, and timeout or cancellation does not undo a configuration the
 /// guest already applied. REST-backed handles support all four operations
 /// with one HTTP request each. The SSH guide (`docs/guides/ssh.md`) owns the
@@ -150,6 +182,14 @@ impl SshHandle {
     #[doc(hidden)]
     pub async fn runner_take_usage(&self) -> BoxliteResult<SshUsageBatch> {
         self.backend.ssh_take_usage().await
+    }
+
+    /// Receive accepted authentications from the current guest until shutdown.
+    #[doc(hidden)]
+    pub async fn runner_watch_usage(
+        &self,
+    ) -> BoxliteResult<BoxStream<'static, BoxliteResult<SshUsageBatch>>> {
+        self.backend.ssh_watch_usage().await
     }
 
     /// Retain the backend without starting it; the backend decides SSH support.
@@ -183,6 +223,37 @@ impl SshHandle {
 
 /// Local SSH control policy; `BoxBackend` forwards to these verbatim.
 impl BoxImpl {
+    pub(crate) async fn ssh_watch_usage(
+        &self,
+    ) -> BoxliteResult<BoxStream<'static, BoxliteResult<SshUsageBatch>>> {
+        use futures::StreamExt;
+
+        let stopped = || BoxliteError::Stopped("SSH usage: guest is not running".into());
+        let session = self.existing_ssh_session()?.ok_or_else(stopped)?;
+        let open = async {
+            session
+                .ssh()
+                .await?
+                .watch_usage()
+                .await
+                .map_err(|status| map_tonic_err("watch usage", *status))
+        };
+        let stream = tokio::select! {
+            biased;
+            _ = self.shutdown_token.cancelled() => return Err(stopped()),
+            result = tokio::time::timeout(SSH_USAGE_TIMEOUT, open) => result
+                .map_err(|_| BoxliteError::Rpc("SSH usage subscription timed out".into()))??,
+        };
+        Ok(stream
+            .map(|message| {
+                message
+                    .map_err(|s| map_tonic_err("watch usage", s))?
+                    .try_into()
+            })
+            .take_until(self.shutdown_token.clone().cancelled_owned())
+            .boxed())
+    }
+
     pub(crate) async fn ssh_take_usage(&self) -> BoxliteResult<SshUsageBatch> {
         if self.shutdown_token.is_cancelled() {
             return Err(BoxliteError::Stopped(
@@ -203,16 +274,7 @@ impl BoxImpl {
                         map_tonic_err("usage", *status)
                     }
                 })?;
-                if response.events.len() > proto::ssh_usage::SSH_USAGE_CAPACITY ||
-                    response.events.iter().any(|event| event.id.len() != 36 || uuid::Uuid::parse_str(&event.id).is_err() || event.occurred_at_ms > i64::MAX as u64) {
-                    return Err(BoxliteError::Rpc("SSH usage: invalid observation batch".into()));
-                }
-                Ok(SshUsageBatch {
-                    events: response.events.into_iter().map(|event| SshUsageEvent {
-                        id: event.id, occurred_at_ms: event.occurred_at_ms,
-                    }).collect(),
-                    dropped_total: response.dropped_total,
-                })
+                response.try_into()
             }) => result.unwrap_or_else(|_| Err(BoxliteError::Rpc("SSH usage collection timed out".into()))),
         }
     }

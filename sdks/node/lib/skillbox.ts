@@ -73,7 +73,7 @@ export interface SkillBoxOptions {
   /** Structured network configuration. */
   network?: NetworkSpec;
   /** Secrets to inject into outbound HTTPS requests. */
-  secrets?: Secret[];
+  secrets?: (Secret | { secret: string })[];
   /** Optional runtime instance */
   runtime?: JsBoxlite;
 }

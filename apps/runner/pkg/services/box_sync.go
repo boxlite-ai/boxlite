@@ -27,16 +27,18 @@ type boxStateReader interface {
 }
 
 type BoxSyncServiceConfig struct {
-	Logger   *slog.Logger
-	Boxlite  *blclient.Client
-	Interval time.Duration
+	ObserveInventory func([]sdkboxlite.BoxInfo)
+	Logger           *slog.Logger
+	Boxlite          *blclient.Client
+	Interval         time.Duration
 }
 
 type BoxSyncService struct {
-	log      *slog.Logger
-	boxlite  boxStateReader
-	interval time.Duration
-	client   *apiclient.APIClient
+	observeInventory func([]sdkboxlite.BoxInfo)
+	log              *slog.Logger
+	boxlite          boxStateReader
+	interval         time.Duration
+	client           *apiclient.APIClient
 }
 
 // localContainerState pairs a box's local runtime state with its durable
@@ -51,9 +53,10 @@ type localContainerState struct {
 
 func NewBoxSyncService(config BoxSyncServiceConfig) *BoxSyncService {
 	return &BoxSyncService{
-		log:      config.Logger.With(slog.String("component", "box_sync_service")),
-		boxlite:  config.Boxlite,
-		interval: config.Interval,
+		observeInventory: config.ObserveInventory,
+		log:              config.Logger.With(slog.String("component", "box_sync_service")),
+		boxlite:          config.Boxlite,
+		interval:         config.Interval,
 	}
 }
 
@@ -61,6 +64,10 @@ func (s *BoxSyncService) GetLocalContainerStates(ctx context.Context) (map[strin
 	boxes, err := s.boxlite.ListInfo(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list boxes: %w", err)
+	}
+
+	if s.observeInventory != nil {
+		s.observeInventory(boxes)
 	}
 
 	boxStates := make(map[string]localContainerState, len(boxes))
@@ -250,12 +257,20 @@ func (s *BoxSyncService) PerformSync(ctx context.Context) error {
 // local snapshot while keeping state and timestamp tied to the same lifecycle.
 // Every fact comes from one `BoxInfo`, so they cannot describe two lifecycles.
 //
+// A control plane that already shows the box STARTED is never told Creating:
+// a configured-but-never-booted record in a stale snapshot folds into
+// Creating, and reporting it would walk the box backwards and raise a false
+// pending that blocks destroy. A real runtime exit still reports through —
+// Stopped, Stopping, Error carry news even against a remote STARTED.
+//
 // Every other remote state keeps the long-standing behaviour: the local view
 // wins unconditionally.
 func (s *BoxSyncService) canReport(local localContainerState, remoteState apiclient.BoxState) bool {
 	switch remoteState {
 	case apiclient.BOXSTATE_CREATING, apiclient.BOXSTATE_STARTING:
 		return local.state == enums.BoxStateStarted && local.startedAt != nil
+	case apiclient.BOXSTATE_STARTED:
+		return local.state != enums.BoxStateCreating
 	default:
 		return true
 	}

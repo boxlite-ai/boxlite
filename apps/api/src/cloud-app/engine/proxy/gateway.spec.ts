@@ -1,5 +1,7 @@
 import { createServer } from 'node:http'
 import { once } from 'node:events'
+import { json } from 'node:stream/consumers'
+import { billingAdmission } from '../../../box/services/billing-admission'
 import type { AddressInfo } from 'node:net'
 import WebSocket, { WebSocketServer } from 'ws'
 import { forward, type ForwardRequest } from './forward'
@@ -8,7 +10,7 @@ import type { Ctx } from '../ctx'
 import type { AppRow, EnvRow } from '../db'
 
 function site() {
-  const app = { id: 'app-one', name: 'one' } as AppRow
+  const app = { id: 'app-one', name: 'one', org_id: 'org-one' } as AppRow
   const env = {
     id: 'env-one',
     app_id: app.id,
@@ -39,7 +41,29 @@ function site() {
 }
 
 describe('App origin gateway', () => {
-  afterEach(() => jest.restoreAllMocks())
+  afterEach(() => {
+    billingAdmission.replace([])
+    jest.restoreAllMocks()
+  })
+  it('returns the billing error before checking or waking a deployed Box and resumes after recharge', async () => {
+    const { request, resources } = site()
+    const upstream = jest.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('ok'))
+    billingAdmission.replace(['org-one'])
+    const response = await request()
+    expect(response.status).toBe(403)
+    expect(await response.json()).toEqual({
+      error: {
+        code: 'insufficient_balance',
+        message: 'Insufficient balance. Top up your organization to continue.',
+        next: 'Top up the organization, wait for the balance to sync, then retry.',
+      },
+    })
+    expect(resources.boxStatus).not.toHaveBeenCalled()
+    expect(resources.wake).not.toHaveBeenCalled()
+    expect(upstream).not.toHaveBeenCalled()
+    billingAdmission.replace(['org-two'])
+    expect((await request()).status).toBe(200)
+  })
   it('forwards the body, origin and application cookies and rewrites a redirect from the Box', async () => {
     const { request } = site()
     const headers = new Headers({
@@ -67,6 +91,31 @@ describe('App origin gateway', () => {
     expect(response.headers.getSetCookie()).toEqual(['theme=dark; Path=/'])
     expect(response.headers.get('content-encoding')).toBeNull()
   })
+  it.each(['running', 'stopped'])('rechecks billing after resolving a %s Box', async (status) => {
+    const { request, resources } = site()
+    const upstream = jest.spyOn(globalThis, 'fetch')
+    resources.boxStatus.mockImplementationOnce(async () => {
+      billingAdmission.replace(['org-one'])
+      return status
+    })
+    const response = await request()
+    expect(response.status).toBe(403)
+    expect(response.headers.get('X-BoxLite-Error-Code')).toBe('insufficient_balance')
+    expect(resources.wake).not.toHaveBeenCalled()
+    expect(upstream).not.toHaveBeenCalled()
+  })
+
+  it('does not wake a Box if the balance drops before the tunnel reports it stopped', async () => {
+    const { request, resources } = site()
+    jest.spyOn(globalThis, 'fetch').mockImplementationOnce(async () => {
+      billingAdmission.replace(['org-one'])
+      return new Response('BOX_STOPPED', { status: 503 })
+    })
+    const response = await request()
+    expect(response.status).toBe(403)
+    expect(await response.json()).toMatchObject({ error: { code: 'insufficient_balance' } })
+    expect(resources.wake).not.toHaveBeenCalled()
+  })
   it.each(['json', 'html'])('renders unavailable, missing and sleeping App responses as %s', async (format) => {
     const { request, resources, env } = site()
     const headers = new Headers({ accept: format === 'html' ? 'text/html' : 'application/json' })
@@ -85,6 +134,20 @@ describe('App origin gateway', () => {
     await check(503, 'unavailable')
     env.live_deployment = null
     await check(503, 'not_deployed')
+  })
+  it('returns the billing error when the wake itself is refused for balance', async () => {
+    const { request, resources } = site()
+    resources.boxStatus.mockResolvedValue('stopped')
+    resources.wake.mockResolvedValue('insufficient_balance')
+    const stopped = await request()
+    expect(stopped.status).toBe(403)
+    expect(await stopped.json()).toMatchObject({ error: { code: 'insufficient_balance' } })
+    resources.boxStatus.mockResolvedValue('running')
+    jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response('BOX_STOPPED', { status: 503 }))
+    const reported = await request()
+    expect(reported.status).toBe(403)
+    expect(await reported.json()).toMatchObject({ error: { code: 'insufficient_balance' } })
+    expect(resources.wake).toHaveBeenCalledTimes(2)
   })
   it('distinguishes wake-up responses, an App-provided 503, a gateway failure and a timeout', async () => {
     const { request, resources } = site()
@@ -128,6 +191,11 @@ describe('App origin gateway', () => {
         '/socket?room=one',
         expect.objectContaining({ cookie: 'theme=dark', 'x-boxlite-gateway': 'gateway' }),
       )
+      billingAdmission.replace(['org-one'])
+      const refused = new WebSocket(url)
+      expect((await once(refused, 'error'))[0].message).toContain('403')
+      expect(resources.wake).not.toHaveBeenCalled()
+      billingAdmission.replace([])
       resources.boxStatus.mockResolvedValue('stopped')
       const sleeping = new WebSocket(url)
       expect((await once(sleeping, 'error'))[0].message).toContain('503')
@@ -137,6 +205,58 @@ describe('App origin gateway', () => {
       for (const ws of echo.clients) ws.terminate()
       echo.close()
       await Promise.all([upstream, gateway].map((s) => new Promise<void>((resolve) => s.close(() => resolve()))))
+    }
+  })
+
+  it('returns the billing error if admission changes during a WebSocket upgrade', async () => {
+    const { ctx, env, resources } = site()
+    const gateway = createServer()
+    const upstream = createServer()
+    gateway.on('upgrade', (req, socket, head) => void handleUpgrade(ctx, req, socket, head, env.id))
+    upstream.listen(0, '127.0.0.1')
+    gateway.listen(0, '127.0.0.1')
+    await Promise.all([once(upstream, 'listening'), once(gateway, 'listening')])
+    env.box_url = 'http://127.0.0.1:' + (upstream.address() as AddressInfo).port
+    const url = 'ws://127.0.0.1:' + (gateway.address() as AddressInfo).port + '/socket'
+    async function expectDenied() {
+      const client = new WebSocket(url)
+      const [, response] = await once(client, 'unexpected-response')
+      expect(response.statusCode).toBe(403)
+      expect(response.headers['x-boxlite-error-code']).toBe('insufficient_balance')
+      expect(await json(response)).toMatchObject({
+        error: { code: 'insufficient_balance', message: 'Insufficient balance. Top up your organization to continue.' },
+      })
+    }
+    try {
+      for (const state of ['stopped', 'running']) {
+        resources.boxStatus.mockImplementationOnce(async () => {
+          billingAdmission.replace(['org-one'])
+          return state
+        })
+        await expectDenied()
+        billingAdmission.replace([])
+      }
+      expect(resources.wake).not.toHaveBeenCalled()
+
+      resources.boxStatus.mockResolvedValueOnce('stopped')
+      resources.wake.mockResolvedValueOnce('insufficient_balance')
+      await expectDenied()
+      expect(resources.wake).toHaveBeenCalledTimes(1)
+
+      upstream.once('upgrade', (_req, socket) => {
+        socket.end('HTTP/1.1 403 Forbidden\r\nX-BoxLite-Error-Code: insufficient_balance\r\nContent-Length: 0\r\n\r\n')
+      })
+      await expectDenied()
+
+      upstream.once('upgrade', (_req, socket) => {
+        billingAdmission.replace(['org-one'])
+        socket.end('HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n')
+      })
+      await expectDenied()
+    } finally {
+      await Promise.all(
+        [upstream, gateway].map((server) => new Promise<void>((resolve) => server.close(() => resolve()))),
+      )
     }
   })
 })

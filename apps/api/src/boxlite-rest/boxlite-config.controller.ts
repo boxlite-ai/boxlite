@@ -41,8 +41,13 @@ export class BoxliteConfigController {
         inbound_update_enabled: true,
         private_tunnels_enabled: true,
         exec_user_enabled: true,
+        sync_exec_enabled: true,
         idempotency_key_lifetime: REPLAY_LIFETIME,
         idempotency_operations: this.replayPolicy?.operations() ?? [],
+        // Mount options are supported on every deployment. The fields stay in
+        // the advertised contract so SDK preflight checks keep passing.
+        volume_read_only_enabled: true,
+        typed_mounts_enabled: true,
       },
     }
   }

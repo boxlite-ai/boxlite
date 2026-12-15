@@ -54,6 +54,9 @@ for (const [name, job, linuxRunner] of [
 }
 
 for (const [name, job, runner] of [
+  ['start-product-release.yml', 'classify', 'boxlite'],
+  ['start-product-release.yml', 'start', 'boxlite'],
+  ['config.yml', 'config', 'boxlite'],
   ['build-go.yml', 'config', 'boxlite'],
   ['build-plugins.yml', 'build', 'boxlite'],
   ['api-client-drift.yml', 'check-generated-clients', 'boxlite-2vcpu-8gbmem-30gbdisk'],
@@ -65,6 +68,35 @@ for (const [name, job, runner] of [
 ] as const) {
   test(`${name}/${job} requests its qualified BoxLite runner`, () => {
     assert.equal(workflow(name).jobs[job]['runs-on'], runner)
+  })
+}
+
+for (const job of ['resolve', 'request-e2e-override', 'e2e-override', 'report']) {
+  test(`release metadata job ${job} runs its scripts with Node 22 on BoxLite`, () => {
+    const definition = workflow('mbuild-release.yml').jobs[job]
+    assert.equal(definition['runs-on'], 'boxlite')
+    const setup = definition.steps.findIndex((step: any) =>
+      step.uses?.startsWith('actions/setup-node@') && step.with['node-version'] === '22')
+    const script = definition.steps.findIndex((step: any) => /\bnode\s/.test(step.run ?? ''))
+    assert.ok(setup >= 0 && setup < script, 'install Node before the first release script')
+  })
+}
+
+for (const [file, job] of [['build-c.yml', 'resolve-ref'], ['build-runner-binary.yml', 'resolve-ref']]) {
+  test(`shared release preparation ${file}/${job} selects BoxLite only for the main publisher`, () => {
+    const repository = 'boxlite-ai/boxlite'
+    const selection = workflow(file).jobs[job]['runs-on']
+    for (const [caller, expected] of [
+      ['mbuild-release.yml@refs/heads/main', 'boxlite'],
+      ['mbuild-release.yml@refs/heads/feature', 'ubuntu-latest'],
+      ['mdeploy-all.yml@refs/heads/main', 'ubuntu-latest'],
+    ]) {
+      const github = { repository, workflow_ref: `${repository}/.github/workflows/${caller}` }
+      const context = JSON.parse(JSON.stringify({ github }), data.reviver)
+      const ast = new Parser(new Lexer(selection.slice(3, -2).trim()).lex().tokens, ['github'], []).parse()
+      const runner = new Evaluator(ast, context).evaluate().coerceString()
+      assert.equal(runner, expected, caller)
+    }
   })
 }
 
@@ -140,6 +172,15 @@ test('Linux x64 wheel packaging initializes the host Python used by cibuildwheel
   assert.equal(steps[python].with['python-version'], '3.11 - 3.13')
 })
 
+test('CodeQL downloads the official Linux x64 gzip bundle before extraction', () => {
+  const { steps } = workflow('codeql.yml').jobs.analyze
+  const init = steps.find((step: any) => step.uses?.startsWith('github/codeql-action/init@'))
+  assert.ok(init.with.tools, 'select a gzip release asset for download before extraction')
+  const bundle = new URL(init.with.tools)
+  assert.equal(bundle.origin, 'https://github.com')
+  assert.match(bundle.pathname, /^\/github\/codeql-action\/releases\/download\/codeql-bundle-v\d+\.\d+\.\d+\/codeql-bundle-linux64\.tar\.gz$/)
+})
+
 test('CodeQL places every language on its qualified runner and retains its build mode', () => {
   const job = workflow('codeql.yml').jobs.analyze
   assert.equal(job['runs-on'], '${{ matrix.runner }}')
@@ -179,6 +220,10 @@ test('SDK test documentation does not rebuild SDKs: sdks/python/tests/README.md'
   assert.deepEqual(testSuites(['sdks/python/tests/README.md']), [])
 })
 
+test('changing only the Python packaging configuration selects the Python and infra suites', () => {
+  assert.deepEqual(testSuites(['sdks/python/pyproject.toml']), ['python', 'infra'])
+})
+
 // The infra job runs the script tests on any tests/scripts change; that
 // directory's prose still builds no SDK.
 test('script test documentation selects only the infra suite: tests/scripts/README.md', () => {
@@ -189,13 +234,15 @@ for (const [path, expected] of [
   ['sdks/go/options.go', ['rust', 'go']],
   ['sdks/go/integration/archive/checkpoint_test.go', ['rust', 'go']],
   ['apps/runner/cmd/runner/main.go', ['go']],
-  ['apps/secret-server/internal/encryption/cipher.go', ['go']],
+  ['apps/secret-server/internal/encryption/cipher.go', ['go', 'api']],
   ['apps/secret-server/internal/encryption/cipher_test.go', ['go']],
-  ['apps/secret-server/go.mod', ['go']],
+  ['apps/secret-server/go.mod', ['go', 'api']],
+  ['apps/secret-server/tests/secret-list-api.sh', ['go', 'api']],
   ['sdks/python/boxlite/options.py', ['rust', 'python']],
   ['sdks/python/boxlite/sync_api/_ssh.py', ['rust', 'python']],
   ['sdks/python/tests/test_ssh_native_rest.py', ['rust', 'python']],
   ['scripts/test/coverage-bindings.sh', ['rust', 'infra']],
+  ['scripts/release/select-release.sh', ['infra']],
   ['tests/scripts/test_native_coverage.py', ['rust', 'infra']],
   ['sdks/node/lib/options.ts', ['node']],
   ['src/cli/src/main.rs', ['rust']],
@@ -214,7 +261,7 @@ for (const [path, expected] of [
 
 // Anything a suite filter selects on must also reach the workflow that runs
 // the filter, or a push to main changes the suite's inputs and tests nothing.
-for (const path of ['apps/runner/cmd/runner/main.go', 'apps/secret-server/internal/encryption/cipher.go', 'apps/secret-server/internal/encryption/cipher_test.go', 'apps/secret-server/go.mod', 'apps/go.work', 'apps/go.work.sum', 'openapi/box.openapi.yaml', 'openapi/admin.openapi.yaml']) {
+for (const path of ['scripts/release/select-release.sh', 'apps/runner/cmd/runner/main.go', 'apps/secret-server/internal/encryption/cipher.go', 'apps/secret-server/internal/encryption/cipher_test.go', 'apps/secret-server/go.mod', 'apps/go.work', 'apps/go.work.sum', 'openapi/box.openapi.yaml', 'openapi/admin.openapi.yaml']) {
   test(`a push that selects a suite reaches the Test workflow: ${path}`, () => {
     assert.equal(acceptsFiles('test.yml', 'push', [path]), true)
   })
@@ -357,7 +404,7 @@ function checkCoverageJob(suite: string, command: string, report: string) {
     expression.replace(/^\$\{\{\s*|\s*\}\}$/g, ''), context, { timeout: 1000 })
   for (const event of ['pull_request', 'push', 'merge_group', 'schedule', 'workflow_dispatch']) {
     for (const selected of ['true', 'false']) {
-      const github = { event_name: event, event: { pull_request: { draft: true } } }
+      const github = { event_name: event, event: { pull_request: { draft: false } } }
       const output = String(evaluate(jobs.changes.outputs[suite], { github, steps: { filter: { outputs: { [suite]: selected } } } }))
       assert.equal(evaluate(job.if, { github, needs: { changes: { outputs: { [suite]: output } } } }),
         selected === 'true' || event === 'schedule' || event === 'workflow_dispatch')
@@ -385,16 +432,10 @@ function checkCoverageJob(suite: string, command: string, report: string) {
 
 for (const [suite, command, report] of [
   ['plugins', 'make plugin:boxlite:coverage', 'target/coverage/plugins/coverage.xml'],
-  ['infra', 'make coverage:infra', 'target/coverage/infra/lcov.info,target/coverage/auth0-action/lcov.info'],
+  ['infra', 'make coverage:infra', 'target/coverage/infra/lcov.info,target/coverage/infra/runner.lcov'],
 ]) {
-  test(`${suite} coverage runs on drafts and propagates report/upload failures`, () => checkCoverageJob(suite, command, report))
+  test(`${suite} coverage runs when selected and propagates report/upload failures`, () => checkCoverageJob(suite, command, report))
 }
-
-test('account link flow changes run the Action coverage collection', () => {
-  const job = coverageWorkflow.jobs.infra
-  assert.ok(testSuites(['apps/api/src/auth/account-link.flow.spec.ts']).includes('infra'))
-  assert.ok(job.steps.some((step: any) => step.run?.split('\n').includes('make coverage:auth0-action')))
-})
 
 function selectsEmptyCoverage(outputs: Record<string, string>, result = 'success', event = 'pull_request') {
   const job = coverageWorkflow.jobs['coverage-empty']
@@ -402,7 +443,7 @@ function selectsEmptyCoverage(outputs: Record<string, string>, result = 'success
   // This guard uses the common boolean/equality subset of Actions expressions.
   return runInNewContext(job.if.replace(/^\$\{\{\s*|\s*\}\}$/g, ''), {
     github: { event_name: event },
-    needs: { changes: { result, outputs } },
+    needs: { changes: { result, outputs: { 'run-ci': 'true', ...outputs } } },
   }, { timeout: 1000 })
 }
 
@@ -424,8 +465,9 @@ test('documentation-only PRs and merge groups request a validated empty upload',
   assert.equal(upload.with.fail_ci_if_error, true)
 })
 
-test('empty upload cannot replace a selected suite or failed change detection', () => {
+test('empty upload requires successful change detection and no selected coverage suite', () => {
   const outputs = Object.fromEntries(coverageSuites.map((suite) => [suite, 'false']))
+  assert.equal(selectsEmptyCoverage({ ...outputs, 'run-ci': 'false' }, 'success', 'merge_group'), false)
   for (const suite of coverageSuites) {
     for (const value of ['true', '', 'unknown']) {
       assert.equal(selectsEmptyCoverage({ ...outputs, [suite]: value }), false, `${suite}=${value}`)
@@ -490,6 +532,24 @@ test('Linux x64 KVM hardware coverage joins unit profiles before upload', () => 
   }
   assert.equal(steps[hardwareAt]['continue-on-error'], undefined,
     'missing hardware or failed tests must fail CI')
+})
+
+test('Linux x64 delegated cgroup no-fork spawn coverage joins unit profiles before upload', () => {
+  const steps = workflow('test.yml').jobs.rust.steps
+  const installAt = steps.findIndex((step: any) => step.name === 'Install system dependencies (Linux)')
+  const unitAt = steps.findIndex((step: any) => step.run === 'make coverage:lcov NEXTEST_PROFILE=ci')
+  const cgroupAt = steps.findIndex((step: any) => typeof step.run === 'string' && step.run.includes('make coverage:jailer:cgroup'))
+  const uploadAt = steps.findIndex((step: any) => step.uses?.startsWith('codecov/codecov-action'))
+  assert.ok(installAt >= 0 && steps[installAt].run.includes('bubblewrap'),
+    'Linux Rust job must install bubblewrap for delegated cgroup spawn tests')
+  assert.ok(cgroupAt > unitAt && cgroupAt < uploadAt,
+    'ignored delegated cgroup tests must contribute coverage after units and before upload')
+  for (const target of ['linux-x64-gnu', 'linux-arm64-gnu', 'darwin-arm64']) {
+    const expression = steps[cgroupAt].if.replace(/^\$\{\{\s*|\s*\}\}$/g, '')
+    assert.equal(runInNewContext(expression, { matrix: { platform: { target } } }), target === 'linux-x64-gnu')
+  }
+  assert.equal(steps[cgroupAt]['continue-on-error'], undefined,
+    'failed delegated cgroup tests must fail CI')
 })
 
 test('Linux x64 builds the kernel and runs the boot tests only for vmm changes, before upload', () => {
@@ -662,6 +722,35 @@ function workflowConfig(fullMatrix: string) {
   }
 }
 
+test('only ordinary queue entries remove macOS rows from the SDK matrices', t => {
+  const changes = coverageWorkflow.jobs.changes
+  const selection = changes.steps.find((step: any) => step.id === 'native')
+  assert.equal(selection.env.IS_RELEASE, '${{ steps.queue.outputs.is-release }}')
+  const dir = mkdtempSync(join(tmpdir(), 'test-platforms-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  for (const [name, release, full] of [
+    ['routine queue', 'false', 'false'], ['release queue', 'true', 'false'],
+    ['PR or push', '', 'false'], ['weekly or manual', '', 'true'],
+  ]) {
+    const { values, result } = workflowConfig(full)
+    assert.equal(result.status, 0, result.stderr)
+    const output = join(dir, name)
+    const run = spawnSync('bash', ['-ec', selection.run], { encoding: 'utf8', env: { ...process.env,
+      GITHUB_OUTPUT: output, IS_RELEASE: release, PLATFORMS: values.get('platforms'),
+      PYTHON_MATRIX: values.get('python-test-matrix'), NODE_MATRIX: values.get('node-test-matrix'),
+    } })
+    assert.equal(run.status, 0, run.stderr)
+    const matrices = Object.fromEntries(readFileSync(output, 'utf8').trim().split('\n').map(row => row.split('=')))
+    for (const sdk of ['python', 'node']) {
+      const key = sdk + '-test-matrix'
+      assert.equal(changes.outputs[key], `\${{ steps.native.outputs.${key} }}`)
+      const configured = JSON.parse(values.get(key)!)
+      const expected = release === 'false' ? configured.filter((r: any) => r.platform.target !== 'darwin-arm64') : configured
+      assert.deepEqual(JSON.parse(matrices[key]), expected, name + ' ' + sdk)
+    }
+  }
+})
+
 for (const [sdk, compactCount, fullCount] of [['python', 6, 12], ['node', 5, 9]] as const) {
   test(`${sdk} PR matrix covers every version and platform without the full cross product`, () => {
     const { result, values } = workflowConfig('false')
@@ -749,6 +838,15 @@ test('invalid image selections fail before any Docker invocation', () => {
     const { result, builds } = buildImages(selection)
     assert.equal(result.status, 1, selection)
     assert.deepEqual(builds, [], selection)
+  }
+})
+
+test('Linux wheel containers receive the release workflow download retries', () => {
+  const project = parseToml(readFileSync(join(REPO_ROOT, 'sdks/python/pyproject.toml'), 'utf8')) as any
+  const pass = project.tool.cibuildwheel.linux['environment-pass'] as string[]
+  for (const name of ['PIP_RETRIES', 'UV_HTTP_RETRIES']) {
+    assert.equal(workflow('build-wheels.yml').env[name], '3')
+    assert.ok(pass.includes(name), `wheel container must inherit ${name}`)
   }
 })
 

@@ -105,7 +105,7 @@ export type PulumiStack = {
   preview: (options: OperationOptions) => Promise<unknown>
   destroy: (options: { onOutput?: (output: string) => void }) => Promise<unknown>
   refresh: (options: { onOutput?: (output: string) => void }) => Promise<unknown>
-  exportStack: () => Promise<{ deployment?: { resources?: DeployedResource[] } }>
+  exportStack: () => Promise<{ deployment?: { manifest?: unknown; resources?: DeployedResource[]; pending_operations?: { resource: DeployedResource }[] } }>
 }
 
 export type StackFactory = (input: {
@@ -166,6 +166,7 @@ export type PulumiDeployInput = {
   stageEnvironment?: Record<string, string>
   log: (line: string) => void
   createStackWith?: StackFactory
+  programWith?: typeof gcpProgram
   /**
    * Who answers what the project already holds for this stage's API host.
    *
@@ -189,6 +190,7 @@ export const pulumiDeploy = async ({
   stageEnvironment = {},
   log,
   createStackWith = createStack,
+  programWith = gcpProgram,
   lookupAuthorizations,
 }: PulumiDeployInput): Promise<number> => {
   deploymentComponents({ value: components, home: 'gcp', intent })
@@ -256,10 +258,32 @@ export const pulumiDeploy = async ({
     })
   }
 
-  const stack = await createStackWith({
+  const stack: PulumiStack = await createStackWith({
     projectName: app,
     stackName: stage,
-    program: gcpProgram({ app, stage, region: scope.region, project, zone: scope.zone, environment, cwd: config.root }),
+    program: programWith({
+      app,
+      stage,
+      region: scope.region,
+      project,
+      zone: scope.zone,
+      // Read inside the inline program so an apply observes state under its stack lock.
+      readResources: async () => {
+        const { deployment } = await stack.exportStack()
+        if (deployment?.pending_operations?.some(({ resource }) =>
+          /::gcp:compute\/(?:instance:Instance::Runner|disk:Disk::RunnerData)(?:-runner-[0-9]+)?$/.test(resource.urn)
+        )) {
+          throw new PulumiDeployError('Reconcile pending runner VM or disk operations before selecting runner zones')
+        }
+        // A newly initialized Pulumi stack exports a manifest without a resources field.
+        if (deployment?.manifest && deployment.resources === undefined) return []
+        if (!Array.isArray(deployment?.resources)) throw new PulumiDeployError('Cannot read runner placement from stack state')
+        return deployment.resources
+      },
+      components,
+      environment,
+      cwd: config.root,
+    }),
     /*
      * The whole stage environment, not only the credentials and the passphrase.
      * The engine spawns a provider plugin per provider, and those are the

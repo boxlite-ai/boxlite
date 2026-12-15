@@ -9,7 +9,7 @@ import { hostCookieName, readCookie, setCookieValue } from '../http/cookies'
 import { escapeHtml } from '../http/html'
 import { OAUTH_PROVIDERS } from '../oauth-providers'
 import {
-  AUTH_PATH,
+  authBaseUrl,
   SESSION_COOKIE_MAX_AGE_S,
   SESSION_COOKIE_NAME,
   SESSION_TTL_S,
@@ -183,7 +183,7 @@ async function authRoute(
   const custom = await verifiedDomainOf(ctx, env, req.headers.get('x-forwarded-host'))
   if (custom) start.set('host', custom)
   return redirect(
-    `${ctx.config.publicUrl}${AUTH_PATH}start?${start}`,
+    `${authBaseUrl(ctx)}start?${start}`,
     new Headers({ 'set-cookie': setCookieValue(secure, loginNonceName(secure), nonce, '/', STATE_TTL_S) }),
   )
 }

@@ -60,6 +60,15 @@ nix develop -c make cli
 | `make dist:python` | Build portable Python wheels             |
 | `make clean`       | Clean build artifacts                    |
 
+## Release build profile
+
+The workspace's `[profile.release]` in `Cargo.toml` sets `strip = "symbols"`
+to strip debug symbols from release binaries without removing unwind tables.
+Backtraces still work, but may show fewer function names or source locations.
+`lto = "thin"` enables cross-codegen-unit link-time optimization (ThinLTO),
+balancing runtime optimization with build time. The profile keeps Cargo's
+`panic = "unwind"` default.
+
 ## Release version alignment
 
 The runtime, CLI, C bindings, and Python/Node SDKs share the Rust workspace version.
@@ -129,3 +138,13 @@ scripts/
 The Build Runtime workflow packages Cargo's runtime in the build environment,
 including inside manylinux on Linux. It resolves links there and leaves a
 `boxlite-runtime-v<version>-<target>.tar.gz` archive for the runner to upload.
+
+Firmware, prebuilt runtime, libseccomp and kernel-header downloads retry a failed
+transfer up to three times, waiting 1, 2 and 4 seconds between attempts. Each
+attempt starts at the original URL so it can follow a fresh release redirect.
+Firmware, libseccomp and kernel headers must match their pinned SHA-256 before
+extraction. A checksum mismatch stops the build immediately.
+
+An unset or empty `BOXLITE_CACHE` keeps downloaded firmware in the caller's build output directory.
+The build hashes archive contents directly. Cache paths can contain backslashes
+and, on Linux, non-UTF-8 bytes.

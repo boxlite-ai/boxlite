@@ -8,7 +8,7 @@ import (
 
 // EnvKeyProvider is configured once from SECRET_MASTER_KEY_ID and
 // SECRET_MASTER_KEY_BASE64 by the application, not through ambient reads here.
-// It is intended for development/staging; production key custody belongs in KMS.
+// All revisions reading one database must use the same key ID and key material.
 type EnvKeyProvider struct {
 	keyID string
 	key   [32]byte

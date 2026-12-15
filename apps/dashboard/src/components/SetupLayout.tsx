@@ -58,7 +58,12 @@ export function AccountEntryLayout({
   )
 }
 
-export function SetupLayout(props: { title: string; description: string; children?: ReactNode; compactFooter?: boolean }) {
+export function SetupLayout(props: {
+  title: string
+  description: string
+  children?: ReactNode
+  compactFooter?: boolean
+}) {
   return (
     <AccountEntryLayout
       {...props}

@@ -26,11 +26,15 @@ import { RunnerState } from '../../box/enums/runner-state.enum'
 import { RunnerEvents } from '../../box/constants/runner-events'
 import { NotificationEmitter } from './notification-emitter.abstract'
 import { UserService } from '../../user/user.service'
-import { TypedConfigService } from '../../config/typed-config.service'
 
+// The API's HTTP server also carries the exec attach upgrade, whose handshake
+// waits for the Box and the runner. engine.io ends any upgrade outside its own
+// path that has written nothing after one second, so that cleanup stays off;
+// `main.ts` closes upgrades nobody handles.
 @WebSocketGateway({
   path: '/api/socket.io/',
   transports: ['websocket'],
+  destroyUpgrade: false,
 })
 export class NotificationGateway extends NotificationEmitter implements OnGatewayInit, OnModuleInit {
   private readonly logger = new Logger(NotificationGateway.name)
@@ -44,7 +48,6 @@ export class NotificationGateway extends NotificationEmitter implements OnGatewa
     private readonly organizationUserService: OrganizationUserService,
     @InjectRedis() private readonly redis: Redis,
     private readonly userService: UserService,
-    private readonly config?: TypedConfigService,
   ) {
     super()
   }
@@ -72,10 +75,7 @@ export class NotificationGateway extends NotificationEmitter implements OnGatewa
           return next(new UnauthorizedException())
         }
         try {
-          const user = await this.userService.findOne(userId)
-          if (!user || (user.registrationConsentPending && this.config?.get('legal'))) {
-            return next(new UnauthorizedException())
-          }
+          if (!(await this.userService.findOne(userId))) return next(new UnauthorizedException())
         } catch (error) {
           this.logger.error('Notification user lookup failed', error)
           // A transport close triggers Socket.IO's retry; finish middleware to clean up the pending socket.

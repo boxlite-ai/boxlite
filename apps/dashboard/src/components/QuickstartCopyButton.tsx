@@ -14,6 +14,7 @@ export function QuickstartCopyButton({
   className,
   quiet = false,
   label = 'Copy',
+  consoleAction,
 }: {
   copied: boolean
   /** A denied clipboard permission used to look exactly like an unclicked
@@ -23,12 +24,14 @@ export function QuickstartCopyButton({
   className?: string
   quiet?: boolean
   label?: string
+  consoleAction?: string
 }) {
   const accent = failed ? 'destructive' : 'success'
   return (
     <button
       type="button"
       onClick={onClick}
+      data-console-action={consoleAction}
       style={
         quiet
           ? undefined

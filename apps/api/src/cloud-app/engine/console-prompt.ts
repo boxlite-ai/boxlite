@@ -3,9 +3,9 @@ import { existsSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import type { Config } from './config'
 
-type PromptContext = { config: Pick<Config, 'promptTemplatePath' | 'agentMdPath' | 'managementUrl' | 'artifactUrl'> }
+type PromptContext = { config: Pick<Config, 'promptTemplatePath' | 'agentMdPath' | 'managementUrl'> }
 
-const FALLBACK_TEMPLATE = `You are building an app on BoxLite Cloud. First read {{AGENT_URL}} and follow it exactly.
+const FALLBACK_TEMPLATE = `Read the Applet agent guide at {{AGENT_URL}} before building and deploying this app on BoxLite.
 
 export BOXLITE_API_URL={{API_URL}}
 App: {{APP}}
@@ -27,7 +27,7 @@ export function handoffPrompt(ctx: PromptContext, app: string, env = 'main'): st
     promptTemplate(ctx)
       .replaceAll('{{API_URL}}', ctx.config.managementUrl)
       .replaceAll('{{SERVER_URL}}', new URL('..', ctx.config.managementUrl).href.replace(/\/$/, ''))
-      .replaceAll('{{AGENT_URL}}', ctx.config.artifactUrl + '/agent.md')
+      .replaceAll('{{AGENT_URL}}', 'https://boxlite.ai/agent.applet.md')
       .replaceAll('{{APP}}', app)
       .replaceAll('{{ENV}}', env)
       .replace(/^.*\{\{REQUEST\}\}.*$/m, 'What I want: (tell your agent here)')

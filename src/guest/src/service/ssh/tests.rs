@@ -27,6 +27,45 @@ use tokio::sync::oneshot;
 use tonic::transport::Channel;
 
 #[tokio::test]
+async fn ssh_usage_stream_wakes_on_accepted_authentication() {
+    let mut guest = TestGuest::new().await;
+    let host = private_key();
+    let user = Arc::new(private_key());
+    let address = guest.start(config(&host, &[&user], None)).await;
+    let mut stream = tokio::time::timeout(
+        Duration::from_secs(2),
+        guest.ssh.watch_usage(boxlite_shared::SshUsageRequest {}),
+    )
+    .await
+    .expect("idle guest must accept a subscription")
+    .unwrap()
+    .into_inner();
+
+    let mut client = connect(address, &host).await;
+    let refused = client
+        .authenticate_publickey("nobody", PrivateKeyWithHashAlg::new(user.clone(), None))
+        .await
+        .unwrap();
+    assert!(!refused.success());
+    let accepted = client
+        .authenticate_publickey("root", PrivateKeyWithHashAlg::new(user, None))
+        .await
+        .unwrap();
+    assert!(accepted.success());
+    let batch = tokio::time::timeout(Duration::from_secs(2), stream.message())
+        .await
+        .expect("accepted login must wake subscription")
+        .unwrap()
+        .unwrap();
+    assert_eq!(batch.events.len(), 1);
+    assert!(uuid::Uuid::parse_str(&batch.events[0].id).is_ok());
+    assert!(batch.events[0].occurred_at_ms > 0);
+    drop(stream);
+    drop(client);
+    guest.stop().await;
+}
+
+#[tokio::test]
 async fn repeated_configuration_restarts_and_disconnects_old_transport() {
     let mut guest = TestGuest::new().await;
     let host = private_key();

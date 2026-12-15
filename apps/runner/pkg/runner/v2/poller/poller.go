@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 
 	apiclient "github.com/boxlite-ai/boxlite/libs/api-client-go"
@@ -20,17 +21,23 @@ import (
 type PollerServiceConfig struct {
 	PollTimeout time.Duration
 	PollLimit   int
-	Logger      *slog.Logger
-	Executor    *executor.Executor
+	// Capabilities declares what this binary supports on every poll. Jobs
+	// that demand a capability only return to a poll that declares it — the
+	// stored healthcheck report can outlive the binary that wrote it, so a
+	// same-ID rollback must not keep serving it capability-gated work.
+	Capabilities []string
+	Logger       *slog.Logger
+	Executor     *executor.Executor
 }
 
 // Service handles job polling from the API
 type Service struct {
-	log         *slog.Logger
-	pollTimeout time.Duration
-	pollLimit   int
-	executor    *executor.Executor
-	client      *apiclient.APIClient
+	log          *slog.Logger
+	pollTimeout  time.Duration
+	pollLimit    int
+	capabilities []string
+	executor     *executor.Executor
+	client       *apiclient.APIClient
 }
 
 // NewService creates a new poller service
@@ -41,11 +48,12 @@ func NewService(cfg *PollerServiceConfig) (*Service, error) {
 	}
 
 	return &Service{
-		log:         cfg.Logger.With(slog.String("component", "poller")),
-		pollTimeout: cfg.PollTimeout,
-		pollLimit:   cfg.PollLimit,
-		executor:    cfg.Executor,
-		client:      apiClient,
+		log:          cfg.Logger.With(slog.String("component", "poller")),
+		pollTimeout:  cfg.PollTimeout,
+		pollLimit:    cfg.PollLimit,
+		capabilities: cfg.Capabilities,
+		executor:     cfg.Executor,
+		client:       apiClient,
 	}, nil
 }
 
@@ -177,6 +185,13 @@ func (s *Service) pollJobs(ctx context.Context) ([]apiclient.Job, error) {
 	req := s.client.JobsAPI.PollJobs(ctx).
 		Timeout(timeout).
 		Limit(limit)
+
+	// The capabilities travel on every poll rather than only on the stored
+	// healthcheck report: the poll is the claim, so the binary on the other
+	// end must state what it can do at claim time.
+	if len(s.capabilities) > 0 {
+		req = req.Capabilities(strings.Join(s.capabilities, ","))
+	}
 
 	// Execute poll request
 	resp, httpResp, err := req.Execute()

@@ -1,6 +1,9 @@
 name: Build or promote stage images
 description: Run mbuild in the caller target Environment
 inputs:
+  artifact:
+    description: Publish one declared artifact, or all when empty
+    default: ''
   command:
     description: Image operation publish or promote
     required: true
@@ -60,21 +63,13 @@ runs:
     # own ref would tag main's bytes with somebody else's commit — and an
     # immutable tag makes that permanent.
     #
-    # Switching the workspace rather than checking out beside it: the build
-    # context, the lockfiles and the tooling then all come from the commit
-    # being published. What that costs is this file's own actions — a commit
-    # older than `.github/actions/setup-infra` fails on a missing action
-    # rather than on anything about the image.
-    #
-    # A publish only. A promotion builds nothing — it copies a manifest
-    # between registries — so the commit's tree buys it nothing, and moving
-    # onto a commit that predates this tooling would leave it with no mbuild
-    # to run.
+    # Local composite actions resolve from the workflow checkout throughout the build.
     - if: inputs.command == 'publish'
       uses: actions/checkout@v5
       with:
         persist-credentials: false
         ref: ${{ inputs.tag }}
+        path: candidate-source
 
     # apps/infra is not one of the root workspaces and carries its own
     # lockfile, so a root install leaves mstage, mbuild and sst unresolved and
@@ -82,6 +77,7 @@ runs:
     # from cache when the lockfile has not moved.
     - uses: ./.github/actions/setup-infra
       with:
+        source-root: ${{ inputs.command == 'publish' && 'candidate-source' || '.' }}
         # A promotion restores the source declaration as well as the
         # destination's, because it composes both addresses.
         stages: ${{ inputs.command == 'promote' && format('{0} {1}', inputs.from, inputs.to) || inputs.stage }}
@@ -109,7 +105,7 @@ runs:
     # is an edit to mbuild.config.json, not to this file.
     - name: Read mbuild.config.json
       id: config
-      working-directory: apps/infra
+      working-directory: ${{ inputs.command == 'publish' && 'candidate-source' || '.' }}/apps/infra
       shell: bash
       run: |
         set -Eeuo pipefail
@@ -149,7 +145,7 @@ runs:
     # starts. A build that runs ten minutes and then cannot push has wasted
     # the ten minutes and reports the wrong failure.
     - name: Verify the session through mstage
-      working-directory: apps/infra
+      working-directory: ${{ inputs.command == 'publish' && 'candidate-source' || '.' }}/apps/infra
       env:
         # gh is installed on a runner but not signed in, and mstage declares
         # github a required provider — without a token the check fails before
@@ -177,14 +173,18 @@ runs:
     # as well would write the same token to the same file twice.
     - name: Build and upload
       if: inputs.command == 'publish'
-      working-directory: apps/infra
+      working-directory: ${{ inputs.command == 'publish' && 'candidate-source' || '.' }}/apps/infra
+      env:
+        ARTIFACT: ${{ inputs.artifact }}
       shell: bash
       run: |
         set -Eeuo pipefail
+        artifact_args=(--tag "$IMAGE_TAG" --stage "$TARGET_STAGE")
+        if [[ -n "${ARTIFACT:-}" ]]; then artifact_args+=(--artifact "$ARTIFACT"); fi
         # Audit failures (65) and image scan refusals (78) stop immediately.
         # Other publication failures retain retries for transient errors.
         for attempt in 1 2 3; do
-          npm run --silent mbuild publish -- --tag "$IMAGE_TAG" --stage "$TARGET_STAGE" && exit 0
+          npm run --silent mbuild publish -- "${artifact_args[@]}" && exit 0
           status=$?
           if [ "$status" -eq 65 ]; then
             echo "::error title=publish::$IMAGE_TAG failed the dependency audit; details are above"
@@ -202,7 +202,7 @@ runs:
 
     - name: Download and upload
       if: inputs.command == 'promote'
-      working-directory: apps/infra
+      working-directory: ${{ inputs.command == 'publish' && 'candidate-source' || '.' }}/apps/infra
       env:
         FROM_STAGE: ${{ inputs.from }}
       shell: bash
@@ -226,6 +226,8 @@ runs:
     # What was published, so a deploy can be dispatched against exactly these
     # bytes without reading the log above.
     - name: Report what was published
+      env:
+        ARTIFACTS: ${{ inputs.command == 'publish' && inputs.artifact || steps.config.outputs.artifacts }}
       shell: bash
       run: |
         set -Eeuo pipefail
@@ -238,5 +240,5 @@ runs:
           echo "| stage | \`$TARGET_STAGE\` |"
           echo "| registry | \`${{ steps.config.outputs.kind }}\` in \`${{ steps.config.outputs.region }}\` |"
           echo "| repository | \`${{ steps.config.outputs.repository }}\` |"
-          echo "| artifacts | \`${{ steps.config.outputs.artifacts }}\` |"
+          echo "| artifacts | \`$ARTIFACTS\` |"
         } >> "$GITHUB_STEP_SUMMARY"

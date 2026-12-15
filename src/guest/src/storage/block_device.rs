@@ -15,7 +15,7 @@ use nix::mount::{mount, MsFlags};
 pub struct BlockDeviceMount;
 
 impl BlockDeviceMount {
-    /// Mount block device with optional formatting and resizing.
+    /// Mount block device with default durability options.
     ///
     /// # Arguments
     /// * `device` - Block device path (e.g., "/dev/vda")
@@ -30,9 +30,32 @@ impl BlockDeviceMount {
         need_format: bool,
         need_resize: bool,
     ) -> BoxliteResult<()> {
+        Self::mount_with_options(
+            device,
+            mount_point,
+            filesystem,
+            need_format,
+            need_resize,
+            false,
+        )
+    }
+
+    /// Mount block device with optional fast writeback ext4 options.
+    ///
+    /// When `fast_writeback` is true on a writable ext4 filesystem, mounts with
+    /// `commit=60,data=writeback` and falls back to default options if
+    /// the kernel or filesystem rejects them with `EINVAL`.
+    pub fn mount_with_options(
+        device: &Path,
+        mount_point: &Path,
+        filesystem: Filesystem,
+        need_format: bool,
+        need_resize: bool,
+        fast_writeback: bool,
+    ) -> BoxliteResult<()> {
         let fs_name = filesystem_to_str(filesystem);
 
-        tracing::info!(
+        tracing::debug!(
             "Mounting block device: {} → {} (filesystem={:?}, format={}, resize={})",
             device.display(),
             mount_point.display(),
@@ -53,7 +76,7 @@ impl BlockDeviceMount {
         if need_format {
             Self::format(device, fs_name)?;
         } else {
-            tracing::info!("Skipping format - using existing filesystem");
+            tracing::debug!("Skipping format - using existing filesystem");
         }
 
         // Create mount point
@@ -71,15 +94,13 @@ impl BlockDeviceMount {
         // These flags significantly reduce I/O overhead, especially for read-heavy
         // workloads. Access time tracking is rarely needed in container contexts.
         let mount_flags = MsFlags::MS_NOATIME | MsFlags::MS_NODIRATIME;
+        let options = ext4_mount_options(filesystem, mount_flags, fast_writeback);
 
-        // Mount using nix
-        mount(
-            Some(device),
-            mount_point,
-            Some(fs_name),
-            mount_flags,
-            None::<&str>,
-        )
+        // Mount using nix, falling back to default options if the kernel or
+        // filesystem (e.g., journal-less ext4) rejects writeback options.
+        mount_with_einval_fallback(options, |opts| {
+            mount(Some(device), mount_point, Some(fs_name), mount_flags, opts)
+        })
         .map_err(|e| {
             BoxliteError::Storage(format!(
                 "Failed to mount {} to {}: {}",
@@ -94,7 +115,7 @@ impl BlockDeviceMount {
             Self::resize_filesystem(device, filesystem)?;
         }
 
-        tracing::info!(
+        tracing::debug!(
             "Mounted block device: {} → {}",
             device.display(),
             mount_point.display()
@@ -188,7 +209,7 @@ impl BlockDeviceMount {
             )));
         }
 
-        tracing::info!(
+        tracing::debug!(
             "Resizing ext4 filesystem on {} to fill disk",
             device.display()
         );
@@ -213,28 +234,29 @@ impl BlockDeviceMount {
             )));
         }
 
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        tracing::info!("Filesystem resize completed: {}", stdout.trim());
+        tracing::debug!(
+            "Filesystem resize completed: {}",
+            String::from_utf8_lossy(&output.stdout).trim()
+        );
         Ok(())
     }
 
     /// Format device with specified filesystem.
     fn format(device: &Path, filesystem: &str) -> BoxliteResult<()> {
-        // Debug: log user info and device status
-        let uid = unsafe { libc::getuid() };
-        let euid = unsafe { libc::geteuid() };
-        tracing::info!(
+        tracing::debug!(
             "Formatting {} with {} (uid={}, euid={})",
             device.display(),
             filesystem,
-            uid,
-            euid
+            unsafe { libc::getuid() },
+            unsafe { libc::geteuid() }
         );
 
-        // Debug: check device permissions
-        if let Ok(metadata) = std::fs::metadata(device) {
+        let metadata = tracing::enabled!(tracing::Level::DEBUG)
+            .then(|| std::fs::metadata(device).ok())
+            .flatten();
+        if let Some(metadata) = metadata {
             use std::os::unix::fs::MetadataExt;
-            tracing::info!(
+            tracing::debug!(
                 "Device {} mode={:o}, uid={}, gid={}",
                 device.display(),
                 metadata.mode(),
@@ -264,8 +286,42 @@ impl BlockDeviceMount {
             )));
         }
 
-        tracing::info!("Formatted {} successfully", device.display());
+        tracing::debug!("Formatted {} successfully", device.display());
         Ok(())
+    }
+}
+
+/// Longer commit intervals and writeback ordering trade crash durability of
+/// non-fsynced buffered writes for less I/O on writable ext4 container rootfs
+/// disks; block-layer flush barriers still keep fsync'd data durable across
+/// VM stop, clone, and snapshot.
+fn ext4_mount_options(
+    filesystem: Filesystem,
+    mount_flags: MsFlags,
+    fast_writeback: bool,
+) -> Option<&'static str> {
+    (fast_writeback
+        && matches!(filesystem, Filesystem::Ext4 | Filesystem::Unspecified)
+        && !mount_flags.contains(MsFlags::MS_RDONLY))
+    .then_some("commit=60,data=writeback")
+}
+
+fn mount_with_einval_fallback<F>(
+    options: Option<&str>,
+    mut do_mount: F,
+) -> Result<(), nix::errno::Errno>
+where
+    F: FnMut(Option<&str>) -> Result<(), nix::errno::Errno>,
+{
+    match do_mount(options) {
+        Err(nix::errno::Errno::EINVAL) if options.is_some() => {
+            tracing::warn!(
+                "Mount with options {:?} returned EINVAL, retrying with default options",
+                options
+            );
+            do_mount(None)
+        }
+        result => result,
     }
 }
 
@@ -294,3 +350,7 @@ fn human_readable_size(bytes: u64) -> String {
         format!("{:.2} {}", size, UNITS[unit_idx])
     }
 }
+
+#[cfg(test)]
+#[path = "tests/block_device_ext4.rs"]
+mod tests;

@@ -498,8 +498,15 @@ impl PrebuiltRuntime {
     fn download_file(url: &str, dest: &Path) -> io::Result<()> {
         println!("cargo:warning=Downloading {}...", url);
 
-        let output = Command::new("curl")
-            .args(["-fsSL", "-o", dest.to_str().unwrap(), url])
+        let output = Command::new("sh")
+            .args([
+                "-c",
+                include_str!("download-archive.sh"),
+                "download-archive",
+                url,
+            ])
+            .arg(dest)
+            .arg("curl")
             .output()?;
 
         if !output.status.success() {

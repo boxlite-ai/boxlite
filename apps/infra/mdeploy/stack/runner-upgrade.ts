@@ -30,11 +30,12 @@
  */
 
 import { RUNNER_ENV_FILE, runnerApiUrl } from './runner-boot.ts'
+import { enrolledInstanceEnvironment, SECRET_FETCH_INSTANCE_ID } from './runner-enrollment.ts'
 import { CLOUD_RUNNER_KERNEL, kernelDeployment } from './runner-kernel.ts'
 import { renderRunnerEnvironment, RUNNER_ENV_BEGIN, RUNNER_ENV_END } from './runner-environment.ts'
 import { dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { registrySetup, runnerInstallLock, recordRunnerDigest, runnerDigestFile } from './runner-registry.ts'
+import { registrySetup, runnerInstallLock, recordRunnerDigest, runnerDigestFile, installedRunnerVersionFile, recordInstalledRunnerVersion, writeInstalledRunnerVersion } from './runner-registry.ts'
 import { fetchVerifiedRunner } from './runner-binary.ts'
 import { runnerDataDiskNameFor, type RunnerBinary, type RunnerSlot } from './runners.ts'
 
@@ -159,6 +160,8 @@ export type UpgradeTarget = {
    * reasons. Never empty: see `assertUnitEnvironment`.
    */
   otlpUrl?: string | null
+  /** The fetch role's published HTTPS endpoint, when the stage deploys Secret Server. */
+  secretServerUrl?: string | null
   /**
    * Which object store a volume is mounted from, or null where the boot script
    * writes no such key. The cloud's answer: only the GCP hosts carry gcsfuse,
@@ -175,6 +178,8 @@ export type UpgradeTarget = {
   runnerEnv?: string
   /** Force an older binary over a newer one. A real rollback, asked for. */
   allowDowngrade?: boolean
+  /** The preceding policy step can restart the unit before its health endpoint is ready. */
+  requireServingVersion?: boolean
 }
 
 /**
@@ -291,9 +296,10 @@ const assertUpgradeTarget = (target: UpgradeTarget): void => {
 const assertUnitEnvironment = ({
   apiUrl,
   otlpUrl,
+  secretServerUrl,
   volumeBackend,
   registryProxyHost,
-}: Pick<UpgradeTarget, 'apiUrl' | 'otlpUrl' | 'volumeBackend' | 'registryProxyHost'>): void => {
+}: Pick<UpgradeTarget, 'apiUrl' | 'otlpUrl' | 'secretServerUrl' | 'volumeBackend' | 'registryProxyHost'>): void => {
   if (apiUrl != null && !UNIT_ENV_URL.test(apiUrl)) {
     throw new RunnerUpgradeError(
       `the control plane's URL reaches a single-quoted assignment and an awk invocation that run as root, ` +
@@ -305,6 +311,9 @@ const assertUnitEnvironment = ({
       `the collector's URL reaches the same two places, and an empty one would converge the fleet onto ` +
         `the value that silences its exporter; got ${JSON.stringify(otlpUrl)}`,
     )
+  }
+  if (secretServerUrl != null && (!secretServerUrl.startsWith('https://') || !UNIT_ENV_URL.test(secretServerUrl))) {
+    throw new RunnerUpgradeError('the Secret Server fetch URL must be an HTTPS endpoint')
   }
   if (volumeBackend != null && !VOLUME_BACKEND.test(volumeBackend)) {
     throw new RunnerUpgradeError(`the volume backend reaches the same two places; got ${JSON.stringify(volumeBackend)}`)
@@ -400,7 +409,7 @@ probe_identity() {
  * environment after it still runs. Passing the statement rather than a code is
  * what keeps one copy of the checks.
  */
-const guards = (target: UpgradeTarget, satisfied: string, kernelCheck = ''): string => `if [ ! -x /usr/local/bin/boxlite-runner ] ||
+const guards = (target: UpgradeTarget, satisfied: string, validatePolicy = false): string => `if [ ! -x /usr/local/bin/boxlite-runner ] ||
   [ ! -f /etc/systemd/system/boxlite-runner.service ] ||
   { ! systemctl is-enabled --quiet boxlite-runner 2>/dev/null &&
     ! systemctl is-active --quiet boxlite-runner; }; then
@@ -410,8 +419,49 @@ fi
 
 ${target.binary.release ? registrySetup(target.binary.release) : ''}
 CURRENT=$(probe_identity || true)
-echo "current identity: \${CURRENT:-<not serving>}"
-if [ "$CURRENT" = "$TARGET" ]${target.binary.release ? ` && [ "$(cat ${runnerDigestFile} 2>/dev/null)" = "$RUNNER_MANIFEST $RUNNER_ARCHIVE" ]` : ''}${kernelCheck}; then
+${target.requireServingVersion && target.binary.source === 'release' && !target.allowDowngrade ? `for attempt in {1..12}; do
+  [ -z "$CURRENT" ] || break
+  sleep 5
+  CURRENT=$(probe_identity || true)
+done
+if [ -z "$CURRENT" ]; then
+  # A saved version authorizes only a forward repair of the exact installed bytes.
+  if [[ -f ${installedRunnerVersionFile} ]] &&
+     read -r installed checksum < ${installedRunnerVersionFile} &&
+     [[ "$installed" =~ ^[0-9]+\\.[0-9]+\\.[0-9]+(\\+[a-f0-9]{40})?$ && "$checksum" =~ ^[a-f0-9]{64}$ ]] &&
+     actual=$(sha256sum /usr/local/bin/boxlite-runner) && [[ "\${actual%% *}" == "$checksum" ]] &&
+     [[ "\${installed%%+*}" != "$TARGET" && "$(printf '%s\\n' "\${installed%%+*}" "$TARGET" | sort -V | tail -1)" == "$TARGET" ]]; then
+    CURRENT="$installed"
+  else
+    echo "Cannot confirm the running Runner version or verify a forward repair; refusing to replace its binary" >&2
+    exit 1
+  fi
+fi
+` : ''}echo "current identity: \${CURRENT:-<not serving>}"
+if [ "$CURRENT" = "$TARGET" ]${target.binary.release ? ` && [ "$(cat ${runnerDigestFile} 2>/dev/null)" = "$RUNNER_MANIFEST $RUNNER_ARCHIVE" ]` : ''}${validatePolicy ? ' && runner_kernel_matches' : ''}; then
+  ${target.requireServingVersion ? `if [[ ! -f ${installedRunnerVersionFile} ]] ||
+     ! installed_binary_hash=$(sha256sum /usr/local/bin/boxlite-runner) ||
+     [[ "$(cat ${installedRunnerVersionFile} 2>/dev/null)" != "$CURRENT \${installed_binary_hash%% *}" ]]; then
+    ${validatePolicy ? 'exit 101' : `(
+    WORK=$(mktemp -d)
+    trap 'rm -rf "$WORK"' EXIT
+    ${fetchVerifiedRunner(target.binary, 'upgrade', target.region)}
+    tar -xzf "$WORK/runner.tar.gz" -C "$WORK"
+    expected_sha=$(sha256sum "$WORK/boxlite-runner")
+    # Bind the verified archive bytes to the same live MainPID throughout the health check.
+    pid=$(systemctl show --property=MainPID --value boxlite-runner)
+    [[ "$pid" =~ ^[1-9][0-9]*$ ]] || exit 1
+    executable="/proc/$pid/exe"
+    binary_sha=$(sha256sum "$executable")
+    if [[ "\${binary_sha%% *}" != "\${expected_sha%% *}" || "$(probe_identity || true)" != "$TARGET" || "$(systemctl show --property=MainPID --value boxlite-runner)" != "$pid" ||
+          ! "$executable" -ef /usr/local/bin/boxlite-runner ]]; then
+      echo "Cannot verify the serving Runner executable for installation record" >&2
+      exit 1
+    fi
+    installed_identity="$TARGET"
+    ${writeInstalledRunnerVersion}
+    )`}
+  fi` : ''}
   echo "already serving $TARGET; leaving the unit untouched"
   ${satisfied}
 fi
@@ -450,7 +500,7 @@ if install -m 0755 "$WORK/boxlite-runner" /usr/local/bin/boxlite-runner \\
   && systemctl start boxlite-runner \\
   && systemctl is-active --quiet boxlite-runner \\
   && wait_for_target; then
-  ${target.binary.release ? recordRunnerDigest : ''}
+  ${target.binary.release ? recordRunnerDigest : `installed_identity="$TARGET"\n${recordInstalledRunnerVersion}`}
   if [ "$HAD_PREVIOUS" = true ]; then rm -f /usr/local/bin/boxlite-runner.bak; fi
   echo "systemd unit: active"
   echo "new identity: $(probe_identity)"
@@ -500,7 +550,7 @@ const SHEBANG = '#!/bin/bash\n'
 export const renderPolicyScripts = (target: UpgradeTarget): UpgradePolicyScripts => {
   assertUpgradeTarget(target)
   return {
-    validate: `${SHEBANG}${preamble(target)}${kernelDeployment(target.kernel, target.port).setup}${guards(target, 'exit 100', ' && runner_kernel_matches')}echo "runner binary or kernel needs updating"
+    validate: `${SHEBANG}${preamble(target)}${kernelDeployment(target.kernel, target.port).setup}${guards(target, 'exit 100', true)}echo "runner binary or kernel needs updating"
 exit 101
 `,
     /*
@@ -548,11 +598,13 @@ exit 101
 export const unitEnvironmentBlock = ({
   apiUrl,
   otlpUrl,
+  secretServerUrl,
   volumeBackend,
   registryProxyHost,
   runnerEnv,
   dataDiskIdentity = null,
-}: Pick<UpgradeTarget, 'otlpUrl' | 'volumeBackend' | 'registryProxyHost' | 'runnerEnv'> & {
+  secretFetchInstanceIds,
+}: Pick<UpgradeTarget, 'otlpUrl' | 'secretServerUrl' | 'volumeBackend' | 'registryProxyHost' | 'runnerEnv'> & {
   apiUrl: string
   /**
    * The fleet's data-disk identity, or null where the cloud's runners keep box
@@ -561,10 +613,17 @@ export const unitEnvironmentBlock = ({
    * environment, so a host payload has nothing to select the row with.
    */
   dataDiskIdentity?: RunnerDataDiskIdentity | null
+  secretFetchInstanceIds?: readonly string[] | null
 }): string => {
-  assertUnitEnvironment({ apiUrl, otlpUrl, volumeBackend, registryProxyHost })
+  assertUnitEnvironment({ apiUrl, otlpUrl, secretServerUrl, volumeBackend, registryProxyHost })
   if (dataDiskIdentity) assertDataDiskIdentity(dataDiskIdentity)
-  const custom = renderRunnerEnvironment(runnerEnv)
+  if (secretFetchInstanceIds && !secretServerUrl) throw new RunnerUpgradeError('Runner enrollment requires a fetch URL')
+  const enrollment = secretFetchInstanceIds && secretServerUrl
+    ? enrolledInstanceEnvironment(secretFetchInstanceIds, secretServerUrl)
+    : ''
+  const reserved = secretServerUrl ? ['SECRET_SERVER_URL'] : []
+  if (secretFetchInstanceIds) reserved.push(SECRET_FETCH_INSTANCE_ID)
+  const custom = renderRunnerEnvironment(runnerEnv, reserved)
   // An array, so an optional key is absent rather than empty: an AWS host's
   // boot script writes no backend, a caller that supplied no collector has no
   // endpoint to enforce, and a stage without a registry proxy has no host to
@@ -574,6 +633,7 @@ export const unitEnvironmentBlock = ({
   const expected = [
     `'BOXLITE_API_URL=${runnerApiUrl(apiUrl)}'`,
     ...(otlpUrl ? [`'OTEL_EXPORTER_OTLP_ENDPOINT=${otlpUrl}'`] : []),
+    ...(secretServerUrl && !enrollment ? [`'SECRET_SERVER_URL=${secretServerUrl}'`] : []),
     ...(volumeBackend ? [`'VOLUME_STORAGE_BACKEND=${volumeBackend}'`] : []),
     ...(registryProxyHost ? [`'REGISTRY_PROXY_HOST=${registryProxyHost}'`] : []),
     ...(dataDiskIdentity ? [`'GCP_PROJECT_ID=${dataDiskIdentity.project}'`, `'GCP_ZONE=${dataDiskIdentity.zone}'`] : []),
@@ -620,6 +680,7 @@ UNIT_ENV_EXPECTED+=("RUNNER_DATA_DISK_NAME=$runner_data_disk")
     : ''
   return `UNIT_ENV_FILE="\${BOXLITE_RUNNER_ENV_FILE:-${RUNNER_ENV_FILE}}"
 UNIT_ENV_EXPECTED=(${expected})
+${enrollment}
 ${dataDisk}
 UNIT_ENV_CUSTOM="$(printf '%s' '${Buffer.from(custom.block).toString('base64')}' | base64 -d)"
 UNIT_ENV_KEYS='${custom.keys.join(' ')}'
@@ -641,7 +702,6 @@ custom_unit_environment() {
   ' "$UNIT_ENV_FILE"
 }
 
-${dataDisk}
 unit_environment_matches() {
   local line current
   for line in "\${UNIT_ENV_EXPECTED[@]}"; do
@@ -655,10 +715,15 @@ unit_environment_matches() {
 # writes this file itself, and enforcing against a file that does not exist yet
 # would restart a unit that has not started once. A disabled but active runner
 # still needs its environment converged.
-unit_environment_settled() {
-  if [ ! -f "$UNIT_ENV_FILE" ] ||
+unit_bootstrapping() {
+  [ ! -f "$UNIT_ENV_FILE" ] ||
     { ! systemctl is-enabled --quiet boxlite-runner 2>/dev/null &&
-      ! systemctl is-active --quiet boxlite-runner; }; then
+      ! systemctl is-active --quiet boxlite-runner; }
+}
+
+unit_environment_settled() {
+  ${enrollment ? 'enrollment_matches && [ ! -e "$FETCH_FILE.pending" ] || return 1' : ''}
+  if unit_bootstrapping; then
     echo "still bootstrapping; the boot script writes $UNIT_ENV_FILE itself — nothing to do"
     return 0
   fi
@@ -715,6 +780,14 @@ rewrite_unit_environment() {
 
 converge_unit_environment() {
   if unit_environment_settled; then return 0; fi
+  ${enrollment ? `install_enrollment
+  if unit_bootstrapping || { [[ "$(cat "$FETCH_FILE.pending")" = reload ]] &&
+    unit_environment_matches && running_with_fetch_url; }; then
+    rm -f "$FETCH_FILE.pending"
+    return 0
+  fi
+  # A retry must finish activating any changes made to runner.env below.
+  printf 'restart\\n' > "$FETCH_FILE.pending"` : ''}
   # The copy carries BOXLITE_RUNNER_TOKEN, so it is removed on every path out.
   cp -a "$UNIT_ENV_FILE" "$UNIT_ENV_FILE.bak"
   if ! rewrite_unit_environment || ! unit_environment_matches; then
@@ -725,6 +798,7 @@ converge_unit_environment() {
   rm -f "$UNIT_ENV_FILE.bak"
   echo "the unit environment named something this stage no longer serves; rewritten"
   systemctl restart boxlite-runner
+  ${enrollment ? 'rm -f "$FETCH_FILE.pending"' : ''}
 }
 `
 }
@@ -738,20 +812,11 @@ converge_unit_environment() {
  * instance's organization cannot be granted. What it converges, and why a host
  * cannot be told any other way, is above `unitEnvironmentBlock`.
  */
-export const renderUnitEnvironmentPolicyScripts = ({
-  apiUrl,
-  otlpUrl,
-  volumeBackend,
-  registryProxyHost,
-  runnerEnv,
-  dataDiskIdentity = null,
-}: Pick<UpgradeTarget, 'otlpUrl' | 'volumeBackend' | 'registryProxyHost' | 'runnerEnv'> & {
-  apiUrl: string
-  /** See `unitEnvironmentBlock`. The GCP policy names one; nothing else does. */
-  dataDiskIdentity?: RunnerDataDiskIdentity | null
-}): UpgradePolicyScripts => {
+export const renderUnitEnvironmentPolicyScripts = (
+  target: Parameters<typeof unitEnvironmentBlock>[0],
+): UpgradePolicyScripts => {
   const block = `set -euo pipefail
-${unitEnvironmentBlock({ apiUrl, otlpUrl, volumeBackend, registryProxyHost, runnerEnv, dataDiskIdentity })}`
+${unitEnvironmentBlock(target)}`
   return {
     validate: `${SHEBANG}${block}
 if unit_environment_settled; then exit 100; fi
@@ -793,6 +858,7 @@ ${guards(target, 'return 0')}${swapSequence(target, 'return 0')})
     ? `${unitEnvironmentBlock({
         apiUrl: target.apiUrl,
         otlpUrl: target.otlpUrl,
+        secretServerUrl: target.secretServerUrl,
         volumeBackend: target.volumeBackend,
         registryProxyHost: target.registryProxyHost,
         runnerEnv: target.runnerEnv,

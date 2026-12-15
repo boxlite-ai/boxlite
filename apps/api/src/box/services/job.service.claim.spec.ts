@@ -25,7 +25,7 @@ function makePendingJob(id: string): Job {
   } as unknown as Job
 }
 
-function makeService(pendingJobs: Job[], claimMatches: (id: string) => boolean) {
+function makeService(pendingJobs: Job[], claimMatches: (id: string) => boolean, mountOptionsBoxIds: string[] = []) {
   const jobRepository = {
     find: jest.fn().mockResolvedValue(pendingJobs),
     update: jest.fn(async () => ({
@@ -35,14 +35,24 @@ function makeService(pendingJobs: Job[], claimMatches: (id: string) => boolean) 
     create: jest.fn((row: Job) => row),
     save: jest.fn(),
   }
+  const boxRepository = {
+    find: jest.fn().mockResolvedValue(
+      mountOptionsBoxIds.map((id) => ({
+        id,
+        volumes: [{ volumeId: 'vol-1', mountPath: '/data', readOnly: true }],
+      })),
+    ),
+  }
 
-  const service = new JobService(jobRepository as any, {} as any, {} as any)
-  return { service, jobRepository }
+  const service = new JobService(jobRepository as any, boxRepository as any, {} as any, {} as any)
+  return { service, jobRepository, boxRepository }
 }
 
 // claimPendingJobs is private; poll routing is exercised elsewhere.
-function claimPendingJobs(service: JobService, runnerId: string, limit: number) {
-  return (service as any).claimPendingJobs(runnerId, limit) as Promise<Array<{ id: string; status: JobStatus }>>
+function claimPendingJobs(service: JobService, runnerId: string, limit: number, capabilities: string[] = []) {
+  return (service as any).claimPendingJobs(runnerId, limit, capabilities) as Promise<
+    Array<{ id: string; status: JobStatus }>
+  >
 }
 
 describe('JobService.claimPendingJobs', () => {
@@ -93,12 +103,195 @@ describe('JobService.claimPendingJobs', () => {
 
     await expect(claimPendingJobs(service, 'runner-1', 10)).rejects.toThrow('deadlock detected')
   })
+
+  // A runner id survives binary rollbacks, and the stored capability report
+  // can outlive the binary that wrote it. The claim must therefore trust the
+  // poll's own declaration, not the report: a rolled-back binary polls without
+  // declaring volume-mount-options, and its queued read-only creates stay
+  // pending instead of being executed writable.
+  it('leaves a mount-options job pending when the poll does not declare the capability', async () => {
+    const jobs = [makePendingJob('job-1')]
+    const { service, boxRepository } = makeService(jobs, () => true, ['box-job-1'])
+
+    const claimed = await claimPendingJobs(service, 'runner-1', 10)
+
+    expect(claimed).toEqual([])
+    // Classification reads the persisted volumes with a valid query: a
+    // where-clause on the transient `requiresVolumeMountOptions` marker
+    // throws EntityPropertyNotFoundError in TypeORM.
+    expect(boxRepository.find).toHaveBeenCalledWith({
+      where: { id: In(['box-job-1']) },
+      select: ['id', 'volumes'],
+    })
+  })
+
+  it('claims a mount-options job when the poll itself declares the capability', async () => {
+    const jobs = [makePendingJob('job-1')]
+    const { service, boxRepository } = makeService(jobs, () => true, ['box-job-1'])
+
+    const claimed = await claimPendingJobs(service, 'runner-1', 10, ['volume-mount-options'])
+
+    expect(claimed.map((job) => job.id)).toEqual(['job-1'])
+    expect(boxRepository.find).toHaveBeenCalledTimes(1)
+  })
+
+  it('still claims ordinary jobs from a poll that declares no capabilities', async () => {
+    const jobs = [makePendingJob('job-gated'), makePendingJob('job-plain')]
+    const { service, jobRepository } = makeService(jobs, () => true, ['box-job-gated'])
+
+    const claimed = await claimPendingJobs(service, 'runner-1', 10)
+
+    expect(claimed.map((job) => job.id)).toEqual(['job-plain'])
+    expect(jobRepository.update).toHaveBeenCalledWith(
+      { id: In(['job-plain']), status: JobStatus.PENDING },
+      expect.objectContaining({ status: JobStatus.IN_PROGRESS }),
+      { returning: ['id'] },
+    )
+  })
+
+  it('does not let gated jobs starve ordinary jobs queued behind them', async () => {
+    const jobs = [makePendingJob('job-gated-1'), makePendingJob('job-gated-2'), makePendingJob('job-plain')]
+    const { service, boxRepository } = makeService(jobs, () => true, ['box-job-gated-1', 'box-job-gated-2'])
+
+    // limit 2: the two gated jobs sit ahead of the plain job in createdAt
+    // order. Eligibility is applied before the window, so the plain job is
+    // claimed instead of the poll returning nothing forever.
+    const claimed = await claimPendingJobs(service, 'runner-1', 2)
+
+    expect(claimed.map((job) => job.id)).toEqual(['job-plain'])
+    // The classification query covers every BOX job in the batch; gating is
+    // applied to the classified set before the window.
+    expect(boxRepository.find).toHaveBeenCalledWith({
+      where: { id: In(['box-job-gated-1', 'box-job-gated-2', 'box-job-plain']) },
+      select: ['id', 'volumes'],
+    })
+  })
+})
+
+function makeStatusService(job: Partial<Job>) {
+  const stored = {
+    id: 'job-1',
+    runnerId: 'runner-1',
+    resourceType: ResourceType.BOX,
+    resourceId: 'box-job-1',
+    type: JobType.CREATE_BOX,
+    status: JobStatus.FAILED,
+    startedAt: new Date('2026-07-30T04:00:00.000Z'),
+    completedAt: new Date('2026-07-30T04:05:00.000Z'),
+    createdAt: new Date('2026-07-30T04:00:00.000Z'),
+    updatedAt: new Date('2026-07-30T04:05:00.000Z'),
+    getPayload: () => null,
+    ...job,
+  } as unknown as Job
+  const manager = {
+    findOne: jest.fn().mockResolvedValue(stored),
+    save: jest.fn(async (_entity: unknown, value: Job) => value),
+  }
+  const jobRepository = {
+    manager: {
+      transaction: async (operation: (m: typeof manager) => Promise<unknown>) => operation(manager),
+    },
+  }
+  const handlers = { handleJobCompletion: jest.fn().mockResolvedValue(undefined) }
+  const service = new JobService(jobRepository as any, {} as any, {} as any, handlers as any)
+  return { service, handlers }
+}
+
+describe('JobService.updateJobStatus same-status redelivery gate', () => {
+  // The runner batch path exempts a CREATE_BOX terminal callback from the
+  // same-status gate because its handlers write conditionally; the direct
+  // update path answers the same callback family, so its FAILED arm carries
+  // the same at-least-once exemption.
+  it('dispatches a CREATE_BOX FAILED same-status redelivery so a lost handler write can retry', async () => {
+    const { service, handlers } = makeStatusService({ type: JobType.CREATE_BOX })
+
+    await service.updateJobStatus('job-1', JobStatus.FAILED, 'runner reported failure again')
+
+    expect(handlers.handleJobCompletion).toHaveBeenCalledWith(expect.objectContaining({ id: 'job-1' }))
+  })
+
+  it('keeps the gate closed for a same-status terminal update of a type without at-least-once delivery', async () => {
+    const { service, handlers } = makeStatusService({ type: JobType.IMPORT_CHECKPOINT })
+
+    await service.updateJobStatus('job-1', JobStatus.FAILED)
+
+    expect(handlers.handleJobCompletion).not.toHaveBeenCalled()
+  })
+
+  it('dispatches a first-time transition as before', async () => {
+    const { service, handlers } = makeStatusService({ status: JobStatus.IN_PROGRESS, completedAt: null })
+
+    await service.updateJobStatus('job-1', JobStatus.FAILED, 'runner reported failure')
+
+    expect(handlers.handleJobCompletion).toHaveBeenCalledWith(expect.objectContaining({ id: 'job-1' }))
+  })
+})
+
+describe('JobService.flushRunnerStatusUpdateBatch EXPORT_CHECKPOINT redelivery', () => {
+  // The checkpoint receiver guards its effects with the checkpoint's
+  // pessimistic lock and its activeJobId/runnerId checks, so a same-status
+  // terminal redelivery whose first dispatch already landed is a no-op there —
+  // while a lost first dispatch needs this one to retry.
+  it('dispatches a same-status terminal redelivery to the guarded receiver', async () => {
+    const jobRepository = {
+      query: jest.fn().mockResolvedValue([
+        [
+          Object.assign(Object.create(Job.prototype) as Job, {
+            id: 'job-1',
+            runnerId: 'runner-1',
+            type: JobType.EXPORT_CHECKPOINT,
+            status: JobStatus.COMPLETED,
+            previousStatus: JobStatus.COMPLETED,
+          }),
+        ],
+      ]),
+      findBy: jest.fn().mockResolvedValue([]),
+    }
+    const handlers = { handleJobCompletion: jest.fn().mockResolvedValue(undefined) }
+    const service = new JobService(jobRepository as any, {} as any, {} as any, handlers as any)
+    const waiter = { jobId: 'job-1', runnerId: 'runner-1', resolve: jest.fn(), reject: jest.fn() }
+
+    await (service as any).flushRunnerStatusUpdateBatch(
+      [{ jobId: 'job-1', runnerId: 'runner-1', status: JobStatus.COMPLETED }],
+      [waiter],
+    )
+
+    expect(handlers.handleJobCompletion).toHaveBeenCalledWith(expect.objectContaining({ id: 'job-1' }))
+  })
+
+  it('still swallows a same-status terminal row of a gated type', async () => {
+    const jobRepository = {
+      query: jest.fn().mockResolvedValue([
+        [
+          Object.assign(Object.create(Job.prototype) as Job, {
+            id: 'job-1',
+            runnerId: 'runner-1',
+            type: JobType.IMPORT_CHECKPOINT,
+            status: JobStatus.COMPLETED,
+            previousStatus: JobStatus.COMPLETED,
+          }),
+        ],
+      ]),
+      findBy: jest.fn().mockResolvedValue([]),
+    }
+    const handlers = { handleJobCompletion: jest.fn().mockResolvedValue(undefined) }
+    const service = new JobService(jobRepository as any, {} as any, {} as any, handlers as any)
+    const waiter = { jobId: 'job-1', runnerId: 'runner-1', resolve: jest.fn(), reject: jest.fn() }
+
+    await (service as any).flushRunnerStatusUpdateBatch(
+      [{ jobId: 'job-1', runnerId: 'runner-1', status: JobStatus.COMPLETED }],
+      [waiter],
+    )
+
+    expect(handlers.handleJobCompletion).not.toHaveBeenCalled()
+    expect(waiter.resolve).toHaveBeenCalledWith(expect.objectContaining({ id: 'job-1' }))
+  })
 })
 
 describe('JobService.findJobsForRunner', () => {
   it('keeps numbered pages and seeks by immutable ID for cursor requests', async () => {
     const repository = { findAndCount: jest.fn().mockResolvedValue([[], 0]) }
-    const service = new JobService(repository as any, {} as any, {} as any)
+    const service = new JobService(repository as any, { find: async () => [] } as any, {} as any, {} as any)
     const status = JobStatus.IN_PROGRESS
     const runnerId = 'runner-1'
     await service.findJobsForRunner(runnerId)
@@ -108,9 +301,13 @@ describe('JobService.findJobsForRunner', () => {
       skip: 0,
       take: 100,
     })
+    // The IN_PROGRESS listing feeds the startup recovery replay, which must not
+    // claim a direct dispatch whose POST may still be in flight: rows still in
+    // the direct-dispatching state stay invisible, while every claimed row —
+    // however fresh — replays normally after a restart.
     await service.findJobsForRunner(runnerId, status, 2, 100)
     expect(repository.findAndCount).toHaveBeenLastCalledWith({
-      where: { runnerId, status },
+      where: { runnerId, status, directDispatching: false },
       order: { createdAt: 'DESC' },
       skip: 100,
       take: 100,
@@ -124,8 +321,22 @@ describe('JobService.findJobsForRunner', () => {
       status,
     })
     expect(repository.findAndCount).toHaveBeenLastCalledWith({
-      where: { runnerId, status, id: MoreThan(cursor) },
+      where: { runnerId, status, id: MoreThan(cursor), directDispatching: false },
       order: { id: 'ASC' },
+      skip: 0,
+      take: 100,
+    })
+  })
+
+  it('lists other statuses without the direct-dispatching exclusion', async () => {
+    const repository = { findAndCount: jest.fn().mockResolvedValue([[], 0]) }
+    const service = new JobService(repository as any, { find: async () => [] } as any, {} as any, {} as any)
+
+    await service.findJobsForRunner('runner-1', JobStatus.PENDING)
+
+    expect(repository.findAndCount).toHaveBeenLastCalledWith({
+      where: { runnerId: 'runner-1', status: JobStatus.PENDING },
+      order: { createdAt: 'DESC' },
       skip: 0,
       take: 100,
     })

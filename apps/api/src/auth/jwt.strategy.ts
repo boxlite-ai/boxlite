@@ -17,7 +17,6 @@ import { LoginEventRecorder } from './login-event.recorder'
 import { TypedConfigService } from '../config/typed-config.service'
 import { Context } from '../common/context/context'
 import { UserAlreadyExistsException } from '../user/user-already-exists.exception'
-import { jwtRegistrationGeneration } from '../user/account-link-registration'
 
 interface JwtStrategyConfig {
   jwksUri: string
@@ -74,22 +73,6 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
     if (typeof userId !== 'string' || !userId.trim()) throw new UnauthorizedException('Invalid credentials')
     let user = await this.userService.findOne(userId)
 
-    if (user?.registrationConsentPending) {
-      const legal = this.configService.get('legal')
-      if (legal || (await this.userService.wasAccountLinkSource(userId))) {
-        if (legal || this.configService.get('turnstile')) {
-          throw new ForbiddenException({ message: 'Complete registration to continue', code: 'registration_required' })
-        }
-        const restored = await this.userService.completePendingRegistration(
-          userId,
-          undefined,
-          this.configService.getOrThrow('defaultRegion.id'),
-          jwtRegistrationGeneration(payload, userId),
-        )
-        user = restored.user
-      }
-    }
-
     if (user && !user.emailVerified && payload.email_verified) {
       await this.userService.update(user.id, {
         emailVerified: payload.email_verified,
@@ -97,9 +80,13 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
     }
 
     if (!user) {
-      const registrationGeneration = jwtRegistrationGeneration(payload, userId)
-      if (this.configService.get('turnstile') || this.configService.get('legal')) {
-        throw new ForbiddenException({ message: 'Complete registration to continue', code: 'registration_required' })
+      const legal = this.configService.get('legal')
+      if (this.configService.get('turnstile') || legal) {
+        const dashboard = legal && this.configService.get('dashboardUrl')
+        const message = dashboard
+          ? `Complete registration at ${dashboard}, then retry sign-in.`
+          : 'Complete registration to continue'
+        throw new ForbiddenException({ message, code: 'registration_required' })
       }
       if (typeof email !== 'string' || !email.trim()) {
         throw new ForbiddenException({ message: 'Email address required for registration', code: 'email_required' })
@@ -113,11 +100,8 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
             emailVerified: payload.email_verified === true,
             defaultOrganizationDefaultRegionId: this.configService.getOrThrow('defaultRegion.id'),
           },
-          Context.user({
-            userId,
-            authMethod: 'jwt',
-            ...(registrationGeneration === undefined ? {} : { registrationGeneration }),
-          }),
+          Context.user({ userId, authMethod: 'jwt' }),
+          request.get(CustomHeaders.REFERRAL_CODE.name),
         )
       } catch (error) {
         if (!(error instanceof UserAlreadyExistsException)) throw error

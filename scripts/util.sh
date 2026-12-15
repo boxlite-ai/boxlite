@@ -177,11 +177,7 @@ ensure_linux_headers_for_arch() (
     local url="https://github.com/sabotage-linux/kernel-headers/archive/refs/tags/v$headers_version.tar.gz"
 
     echo "  → downloading $url" >&2
-    if command -v curl >/dev/null 2>&1; then
-        curl -fsSL "$url" -o "$tarball"
-    else
-        wget -q "$url" -O "$tarball"
-    fi
+    sh "$script_dir/build/download-archive.sh" "$url" "$tarball" || return $?
 
     local actual_sha256
     if command -v shasum >/dev/null 2>&1; then

@@ -96,6 +96,8 @@ export type DatabaseBinding =
        * opens a TCP connection to a host and there is no platform in between.
        */
       connectionName: $util.Output<string>
+      /** Pinned DSN for the separate Secret Server database on participating stages. */
+      secretServerUrlRef?: $util.Output<string>
     }
 
 export type Database = {

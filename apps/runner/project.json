@@ -21,7 +21,10 @@
       ],
       "configurations": {
         "development": {
-          "flags": ["-tags=boxlite_dev,boxlite_runner", "-ldflags \"-X 'github.com/boxlite-ai/runner/internal.Version=$VERSION'\""]
+          "flags": [
+            "-tags=boxlite_dev,boxlite_runner",
+            "-ldflags \"-X 'github.com/boxlite-ai/runner/internal.Version=$VERSION'\""
+          ]
         }
       }
     },
@@ -68,7 +71,8 @@
       }
     },
     "lint": {
-      "executor": "@nx-go/nx-go:lint"
+      "executor": "@nx-go/nx-go:lint",
+      "options": { "args": ["-tags=boxlite_dev,boxlite_runner"] }
     },
     "openapi": {
       "executor": "nx:run-commands",

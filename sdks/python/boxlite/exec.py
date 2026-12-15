@@ -26,12 +26,16 @@ class ExecResult:
         stderr: Standard error as string
         error_message: Diagnostic message when process died unexpectedly
             (e.g., container init death). None if normal exit.
+        stdout_truncated: Whether stdout was truncated (sync mode).
+        stderr_truncated: Whether stderr was truncated (sync mode).
     """
 
     exit_code: int
     stdout: str
     stderr: str
     error_message: str | None = None
+    stdout_truncated: bool = False
+    stderr_truncated: bool = False
 
 
 async def _close_exec_stdin(execution: "Execution") -> None:

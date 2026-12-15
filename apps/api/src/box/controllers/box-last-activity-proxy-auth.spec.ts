@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+import { billingAdmission } from '../services/billing-admission'
 import { EventEmitter } from 'events'
 import type { ExecutionContext, INestApplication } from '@nestjs/common'
 import { getRedisConnectionToken } from '@nestjs-modules/ioredis'
@@ -42,7 +43,9 @@ describe('BoxController reached by the preview proxy', () => {
     })
     boxService = {
       updateLastActivityAt: jest.fn().mockResolvedValue(undefined),
-      findOneByIdOrName: jest.fn().mockResolvedValue({ id: 'box-1' }),
+      findOneByIdOrName: jest
+        .fn()
+        .mockResolvedValue({ id: 'box-1', organizationId: 'org-1', autoStop: 60, autoDelete: 0 }),
       // RegionBoxAccessGuard admits a region proxy only for a box in its own
       // region, so the box under test has to live in the region the context names.
       getRegionId: jest.fn().mockResolvedValue('region-1'),
@@ -106,6 +109,32 @@ describe('BoxController reached by the preview proxy', () => {
     return fetch(`http://127.0.0.1:${address.port}/api${path}`, { method, headers })
   }
 
+  it('checks a tenant heartbeat against the resolved owner and its idle policy', async () => {
+    await startApp({ role: 'user', userId: 'user-1', organizationId: 'org-1' })
+    billingAdmission.replace(['org-1'])
+    try {
+      const renew = () =>
+        request('/box/box-1/last-activity', 'POST', {
+          'X-BoxLite-Owner-Organization': 'different',
+          'X-BoxLite-Activity-Extends-Lifetime': 'false',
+        })
+      const denial = await renew()
+      expect(denial.status).toBe(403)
+      expect(await denial.json()).toMatchObject({ code: 'insufficient_balance' })
+      expect(boxService.updateLastActivityAt).not.toHaveBeenCalled()
+      boxService.findOneByIdOrName.mockResolvedValue({
+        id: 'box-1',
+        organizationId: 'org-1',
+        autoStop: 0,
+        autoDelete: 0,
+      })
+      expect((await renew()).status).toBe(201)
+      expect(boxService.updateLastActivityAt).toHaveBeenCalledTimes(1)
+    } finally {
+      billingAdmission.replace([])
+    }
+  })
+
   // The proxy authenticates with PROXY_API_KEY, which ApiKeyStrategy maps to a
   // bare `{ role: 'proxy' }` context — no organizationId, no organization user.
   it('accepts the activity renewal, which declares ProxyGuard', async () => {
@@ -126,6 +155,27 @@ describe('BoxController reached by the preview proxy', () => {
     expect(boxService.updateLastActivityAt).toHaveBeenCalledWith('box-1', expect.any(Date))
   })
 
+  it('checks the owner reported by the proxy only for activity that extends a Box lifetime', async () => {
+    await startApp({ role: 'proxy' })
+    const renew = (owner: string, extendsLifetime: string) =>
+      request('/box/box-1/last-activity', 'POST', {
+        'X-BoxLite-Owner-Organization': owner,
+        'X-BoxLite-Activity-Extends-Lifetime': extendsLifetime,
+      })
+    billingAdmission.replace(['org-1'])
+    try {
+      const denied = await renew('org-1', 'true')
+      expect(denied.status).toBe(403)
+      expect(await denied.json()).toMatchObject({ code: 'insufficient_balance' })
+      expect(boxService.updateLastActivityAt).not.toHaveBeenCalled()
+      expect((await renew('org-1', 'false')).status).toBe(201)
+      expect((await renew('org-2', 'true')).status).toBe(201)
+      expect(boxService.updateLastActivityAt).toHaveBeenCalledTimes(2)
+    } finally {
+      billingAdmission.replace([])
+    }
+  })
+
   it.each(['proxy', 'region-proxy'])('only accepts the browser marker from the preview proxy: %s', async (role) => {
     await startApp({ role, regionId: 'region-1' })
     const response = await request('/box/box-1/last-activity', 'POST', { 'X-BoxLite-Preview-Open': '1' })
@@ -139,7 +189,7 @@ describe('BoxController reached by the preview proxy', () => {
     await startApp({ role: 'user', userId: 'user-1', organizationId: 'org-1' })
     const response = await request('/box/box-1/last-activity', 'POST', { 'X-BoxLite-Preview-Open': '1' })
     expect(response.status).toBe(201)
-    expect(boxService.getOrganizationId).toHaveBeenCalled()
+    expect(boxService.findOneByIdOrName).toHaveBeenCalledWith('box-1', 'org-1')
     expect(boxService.updateLastActivityAt.mock.calls).toEqual([['box-1', expect.any(Date)]])
   })
 

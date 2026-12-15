@@ -20,7 +20,7 @@ import (
 //go:embed migrations/*.sql
 var migrationFiles embed.FS
 
-const schemaVersion = 2
+const schemaVersion = 3
 
 type boundedSessionLocker struct{ lock.SessionLocker }
 

@@ -46,6 +46,7 @@ export function organizationSwitchPath(pathname: string, search = ''): string {
     RoutePath.CHECKPOINTS,
     RoutePath.VOLUMES,
     RoutePath.DOMAINS,
+    RoutePath.SECRETS,
     RoutePath.CI,
     RoutePath.CI_CONNECTS,
     RoutePath.APPS,

@@ -647,6 +647,8 @@ const Boxes: React.FC = () => {
     queryFn: async () => (await boxApi.listBoxesPaginated(orgId, 1, 1)).data.total,
     enabled: !!orgId,
     staleTime: 10_000,
+    // Boxes made through the SDK or Quickstart leave no trace in this cache, so recount on every visit.
+    refetchOnMount: 'always',
   })
   const runningBoxesQuery = useQuery({
     queryKey: ['boxesCount', orgId, 'running'],
@@ -671,9 +673,22 @@ const Boxes: React.FC = () => {
     staleTime: 10_000,
   })
 
+  // An organization with no Boxes, running or stopped, gets Quickstart instead of an empty table.
+  // Only a count fetched successfully during this visit decides; a cached zero may predate the first Box.
+  const noBoxes =
+    totalBoxesQuery.isFetchedAfterMount &&
+    totalBoxesQuery.isSuccess &&
+    !totalBoxesQuery.isFetching &&
+    totalBoxesQuery.data === 0
+  useEffect(() => {
+    if (noBoxes) navigate(RoutePath.QUICKSTART, { replace: true })
+  }, [noBoxes, navigate])
+
   const totalBoxesDisplay = totalBoxesQuery.data != null ? totalBoxesQuery.data.toLocaleString('en-US') : '…'
   const runningBoxesDisplay = runningBoxesQuery.data != null ? runningBoxesQuery.data.toLocaleString('en-US') : '…'
   const stoppedBoxesDisplay = stoppedBoxesQuery.data != null ? stoppedBoxesQuery.data.toLocaleString('en-US') : '…'
+
+  if (noBoxes) return null
 
   return (
     <div className="page-container flex h-[var(--app-content-height,calc(100svh_-_60px))] min-h-0 flex-col pt-5 lg:pt-[26px]">
@@ -808,7 +823,6 @@ const Boxes: React.FC = () => {
               filters={filters}
               onFiltersChange={handleFiltersChange}
               handleRecover={handleRecover}
-              onOpenQuickstart={() => navigate(RoutePath.QUICKSTART)}
             />
           </>
         )}

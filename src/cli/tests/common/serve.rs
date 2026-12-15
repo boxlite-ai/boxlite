@@ -2,9 +2,15 @@
 
 #![allow(dead_code)]
 
+use std::ffi::OsString;
 use std::net::TcpStream;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
+
+fn cli_executable() -> OsString {
+    std::env::var_os("NEXTEST_BIN_EXE_boxlite")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_boxlite").into())
+}
 
 /// A `boxlite serve` child, torn down (gracefully) when dropped.
 pub struct ServeChild {
@@ -26,8 +32,20 @@ impl ServeChild {
     /// Start `boxlite serve` with extra `serve` arguments, e.g. `["--api-key",
     /// "k"]`; pass the same key as `api_key` when it authenticates clients.
     pub fn start_with(extra: &[&str], api_key: Option<&str>) -> Self {
-        let home = boxlite_test_utils::home::PerTestBoxHome::new();
+        Self::start_with_home(
+            boxlite_test_utils::home::PerTestBoxHome::new(),
+            extra,
+            api_key,
+            None,
+        )
+    }
 
+    pub fn start_with_home(
+        home: boxlite_test_utils::home::PerTestBoxHome,
+        extra: &[&str],
+        api_key: Option<&str>,
+        experimental_features: Option<&str>,
+    ) -> Self {
         // Ask the OS for a free port, then release it — a small race with
         // whatever binds next, but the standard trick and good enough here.
         let port = std::net::TcpListener::bind("127.0.0.1:0")
@@ -36,7 +54,10 @@ impl ServeChild {
             .unwrap()
             .port();
 
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_boxlite"));
+        let mut cmd = Command::new(cli_executable());
+        if let Some(features) = experimental_features {
+            cmd.env("BOXLITE_EXPERIMENTAL", features);
+        }
         cmd.arg("--home").arg(&home.path);
         cmd.arg("--config")
             .arg(super::write_registry_config(&home.path));
@@ -74,7 +95,7 @@ impl ServeChild {
 
     /// Run a `boxlite --url` client command against this server.
     pub fn client(&self, args: &[&str]) -> std::process::Output {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_boxlite"));
+        let mut cmd = Command::new(cli_executable());
         cmd.args(["--url", &self.url()]).args(args);
         if let Some(key) = &self.api_key {
             cmd.env("BOXLITE_API_KEY", key);
@@ -115,7 +136,7 @@ impl ServeChild {
         let deadline = Instant::now() + Duration::from_secs(45);
         while Instant::now() < deadline {
             if TcpStream::connect(("127.0.0.1", self.port)).is_ok() {
-                let mut probe = Command::new(env!("CARGO_BIN_EXE_boxlite"));
+                let mut probe = Command::new(cli_executable());
                 probe.args(["--url", &self.url(), "ps"]);
                 if let Some(key) = &self.api_key {
                     probe.env("BOXLITE_API_KEY", key);

@@ -2,9 +2,12 @@
 import React, { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { MemoryRouter } from 'react-router-dom'
+import { ConsoleTrackerFixture } from '../tests/ConsoleTrackerFixture'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { FirstBoxQuickstart } from './FirstBoxOnboarding'
-const state = vi.hoisted(() => ({ navigate: vi.fn() }))
+const state = vi.hoisted(() => ({ navigate: vi.fn(), post: vi.fn() }))
+vi.mock('@/hooks/useApi', () => ({ useApi: () => ({ axiosInstance: { post: state.post } }) }))
+vi.mock('@/hooks/useConfig', () => ({ useConfig: () => ({}) }))
 vi.mock('react-router-dom', async () => ({
   ...(await vi.importActual('react-router-dom')),
   useNavigate: () => state.navigate,
@@ -26,16 +29,19 @@ beforeEach(() => {
   document.body.append(host)
   root = createRoot(host)
   vi.clearAllMocks()
+  state.post.mockResolvedValue({})
 })
 afterEach(async () => {
   await act(async () => root.unmount())
   host.remove()
 })
-async function mount(url = '/') {
+async function mount(url = '/dashboard/quickstart') {
   await act(async () =>
     root.render(
       <MemoryRouter initialEntries={[url]}>
-        <FirstBoxQuickstart />
+        <ConsoleTrackerFixture>
+          <FirstBoxQuickstart />
+        </ConsoleTrackerFixture>
       </MemoryRouter>,
     ),
   )
@@ -61,6 +67,18 @@ it('switches between SDK, console and agent prompt without reopening the old mod
   await click('Deploy from SDK / CLI')
   await click('Close guide')
   expect(state.navigate).toHaveBeenCalledWith('/dashboard/boxes')
+  const deployments = state.post.mock.calls.filter(([, body]) => body.event === 'console_onboarding_step')
+  expect(deployments).toEqual(
+    ['console', 'prompt', 'sdk_cli'].map((selection) => [
+      '/analytics/organizations/org-1/console-events',
+      expect.objectContaining({
+        event: 'console_onboarding_step',
+        action: 'quickstart_deploy_mode_selected',
+        selection,
+      }),
+      expect.any(Object),
+    ]),
+  )
 })
 it('opens the console directly from an image catalog deep link', async () => {
   await mount('/?method=console&template=python')

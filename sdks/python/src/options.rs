@@ -5,9 +5,9 @@ use boxlite::litebox::copy::CopyOptions;
 use boxlite::runtime::advanced_options::{HealthCheckOptions, SecurityOptions};
 use boxlite::runtime::constants::images;
 use boxlite::runtime::options::{
-    BoxOptions, BoxliteOptions, ImageRegistry, ImageRegistryAuth, InboundNetworkConfig,
-    NetworkMode, NetworkSpec, OutboundNetworkConfig, PortProtocol, PortSpec, RegistryTransport,
-    RootfsSpec, VolumeSpec,
+    BoxOptions, BoxliteOptions, CreateBoxOptions, ImageRegistry, ImageRegistryAuth,
+    InboundNetworkConfig, MountSpec, NetworkMode, NetworkSpec, OutboundNetworkConfig, PortProtocol,
+    PortSpec, RegistryTransport, RootfsSpec, VolumeSpec,
 };
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -537,6 +537,29 @@ impl PySecret {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(crate) enum PyCreateSecret {
+    Inline(PySecret),
+    Named(String),
+}
+
+impl<'a, 'py> FromPyObject<'a, 'py> for PyCreateSecret {
+    type Error = PyErr;
+    fn extract(obj: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+        if let Ok(dict) = obj.cast::<PyDict>() {
+            if dict.len() == 1
+                && let Some(name) = dict.get_item("secret")?
+            {
+                return Ok(Self::Named(name.extract()?));
+            }
+            return Err(PyValueError::new_err(
+                "a named secret takes only the secret key",
+            ));
+        }
+        Ok(Self::Inline(obj.extract()?))
+    }
+}
+
 // ============================================================================
 // Box Options
 // ============================================================================
@@ -603,8 +626,7 @@ pub(crate) struct PyBoxOptions {
     pub(crate) advanced: Option<PyAdvancedBoxOptions>,
 
     /// Secrets to inject into outbound HTTPS requests via MITM proxy.
-    #[pyo3(get)]
-    pub(crate) secrets: Vec<PySecret>,
+    pub(crate) secrets: Vec<PyCreateSecret>,
     collection_options_supplied: bool,
 }
 
@@ -658,7 +680,7 @@ impl PyBoxOptions {
         user: Option<String>,
         tty: Option<bool>,
         advanced: Option<PyAdvancedBoxOptions>,
-        secrets: Option<Vec<PySecret>>,
+        secrets: Option<Vec<PyCreateSecret>>,
         checkpoint: Option<String>,
     ) -> Self {
         let collection_options_supplied =
@@ -697,9 +719,24 @@ impl PyBoxOptions {
         self.env = env;
     }
 
+    #[getter(secrets)]
+    fn get_secrets(&self, py: Python<'_>) -> PyResult<Vec<Py<PyAny>>> {
+        self.secrets
+            .iter()
+            .map(|entry| match entry {
+                PyCreateSecret::Inline(secret) => Ok(Py::new(py, secret.clone())?.into_any()),
+                PyCreateSecret::Named(name) => {
+                    let reference = PyDict::new(py);
+                    reference.set_item("secret", name)?;
+                    Ok(reference.into_any().unbind())
+                }
+            })
+            .collect()
+    }
+
     /// A supplied empty secret list must not silently inherit checkpoint secrets.
     #[setter]
-    fn set_secrets(&mut self, secrets: Vec<PySecret>) {
+    fn set_secrets(&mut self, secrets: Vec<PyCreateSecret>) {
         self.collection_options_supplied = true;
         self.secrets = secrets;
     }
@@ -716,7 +753,7 @@ impl PyBoxOptions {
     }
 }
 
-impl TryFrom<PyBoxOptions> for BoxOptions {
+impl TryFrom<PyBoxOptions> for CreateBoxOptions {
     type Error = boxlite::BoxliteError;
 
     /// Validate optional input presence before applying the core defaults.
@@ -753,7 +790,7 @@ impl TryFrom<PyBoxOptions> for BoxOptions {
         }
         let auto_remove = py_opts.auto_remove;
         let auto_delete = py_opts.auto_delete;
-        let volumes = py_opts.volumes.into_iter().map(VolumeSpec::from).collect();
+        let (volumes, mounts) = split_py_volumes(py_opts.volumes)?;
 
         let (network, inbound_network) = match py_opts.network {
             Some(spec) => <(NetworkSpec, NetworkSpec)>::try_from(spec)?,
@@ -788,6 +825,7 @@ impl TryFrom<PyBoxOptions> for BoxOptions {
             env: py_opts.env,
             rootfs,
             volumes,
+            mounts,
             network,
             inbound_network,
             ports,
@@ -826,51 +864,111 @@ impl TryFrom<PyBoxOptions> for BoxOptions {
             }
         }
 
-        // Convert Python secrets to Rust secrets
-        opts.secrets = py_opts
-            .secrets
-            .into_iter()
-            .map(|s| boxlite::runtime::options::Secret {
-                name: s.name.clone(),
-                hosts: s.hosts,
-                placeholder: s
-                    .placeholder
-                    .unwrap_or_else(|| format!("<BOXLITE_SECRET:{}>", s.name)),
-                value: s.value,
-                headers: s.headers,
-            })
-            .collect();
-
-        Ok(opts)
+        let mut options = Self::from(opts);
+        for entry in py_opts.secrets {
+            match entry {
+                PyCreateSecret::Named(name) => options.secrets.push_reference(name),
+                PyCreateSecret::Inline(s) => options.secrets.push(boxlite::Secret {
+                    placeholder: s
+                        .placeholder
+                        .unwrap_or_else(|| format!("<BOXLITE_SECRET:{}>", s.name)),
+                    name: s.name,
+                    hosts: s.hosts,
+                    value: s.value,
+                    headers: s.headers,
+                }),
+            }
+        }
+        Ok(options)
     }
 }
 
-/// One entry of the `volumes=` argument, before it becomes a [`VolumeSpec`].
+/// One entry of the `volumes=` argument, before it becomes a core mount.
 ///
 /// `managed_volume` holds a volume id or name from the `managed_volume` key;
 /// `host_path` holds a bind path from a tuple or the `host_path` key. Exactly
 /// one is set. The dict keys are the core field names verbatim, so one
-/// vocabulary spans Python, the Rust core and the wire.
+/// vocabulary spans Python, the Rust core and the wire. `sub_path` promotes a
+/// managed mount to the typed wire form so an older server cannot drop it.
 #[derive(Clone, Debug)]
 pub(crate) struct PyVolumeSpec {
     managed_volume: Option<String>,
     host_path: String,
     guest_path: String,
     read_only: bool,
+    sub_path: Option<String>,
 }
 
-impl From<PyVolumeSpec> for VolumeSpec {
-    fn from(v: PyVolumeSpec) -> Self {
-        let spec = match v.managed_volume {
-            Some(managed_volume) => VolumeSpec::managed_volume(managed_volume, v.guest_path),
-            None => VolumeSpec::bind_mount(v.host_path, v.guest_path),
-        };
+/// The core mount selected by a Python volume's origin and options.
+#[derive(Clone, Debug)]
+pub(crate) enum PyCoreMount {
+    Volume(VolumeSpec),
+    Mount(MountSpec),
+}
 
-        VolumeSpec {
-            read_only: v.read_only,
+impl PyVolumeSpec {
+    fn into_core(self) -> Result<PyCoreMount, boxlite::BoxliteError> {
+        if self.sub_path.is_some() {
+            let Some(managed_volume) = self.managed_volume else {
+                return Err(boxlite::BoxliteError::InvalidArgument(
+                    "volume sub_path requires managed_volume".into(),
+                ));
+            };
+            return Ok(PyCoreMount::Mount(MountSpec {
+                read_only: self.read_only,
+                sub_path: self.sub_path,
+                ..MountSpec::volume_mount(managed_volume, self.guest_path)
+            }));
+        }
+
+        let spec = match self.managed_volume {
+            Some(managed_volume) => VolumeSpec::managed_volume(managed_volume, self.guest_path),
+            None => VolumeSpec::bind_mount(self.host_path, self.guest_path),
+        };
+        Ok(PyCoreMount::Volume(VolumeSpec {
+            read_only: self.read_only,
             ..spec
+        }))
+    }
+}
+
+/// Re-express a plain volume entry under the typed mount contract, keeping its
+/// origin, target, and read-only flag exactly as requested.
+fn typed_mount_from_volume(spec: VolumeSpec) -> MountSpec {
+    let mut mount = match spec.managed_volume {
+        Some(managed_volume) => MountSpec::volume_mount(managed_volume, spec.guest_path.clone()),
+        None => MountSpec::bind_mount(spec.host_path.clone(), spec.guest_path.clone()),
+    };
+    mount.read_only = spec.read_only;
+    mount
+}
+
+/// Split the requested volume entries into the wire's two lists.
+///
+/// The wire rejects requests that fill both lists, so one typed mount entry
+/// promotes every entry to the typed contract: managed volumes keep their id
+/// or name as the mount source and host binds keep their path. A request with
+/// no typed entry stays on the legacy `volumes` list unchanged.
+fn split_py_volumes(
+    entries: Vec<PyVolumeSpec>,
+) -> Result<(Vec<VolumeSpec>, Vec<MountSpec>), boxlite::BoxliteError> {
+    let converted = entries
+        .into_iter()
+        .map(PyVolumeSpec::into_core)
+        .collect::<Result<Vec<_>, _>>()?;
+    let typed = converted
+        .iter()
+        .any(|mount| matches!(mount, PyCoreMount::Mount(_)));
+    let mut volumes = Vec::with_capacity(if typed { 0 } else { converted.len() });
+    let mut mounts = Vec::new();
+    for entry in converted {
+        match entry {
+            PyCoreMount::Mount(spec) => mounts.push(spec),
+            PyCoreMount::Volume(spec) if typed => mounts.push(typed_mount_from_volume(spec)),
+            PyCoreMount::Volume(spec) => volumes.push(spec),
         }
     }
+    Ok((volumes, mounts))
 }
 
 impl<'a, 'py> pyo3::FromPyObject<'a, 'py> for PyVolumeSpec {
@@ -911,6 +1009,7 @@ impl<'a, 'py> pyo3::FromPyObject<'a, 'py> for PyVolumeSpec {
                 host_path,
                 guest_path,
                 read_only,
+                sub_path: None,
             });
         }
 
@@ -918,7 +1017,13 @@ impl<'a, 'py> pyo3::FromPyObject<'a, 'py> for PyVolumeSpec {
             // Unknown keys are an error, not noise. `ro` and `guest` used to be
             // accepted aliases; ignoring them now would silently hand back a
             // read-write mount to a caller who asked for read-only.
-            const KEYS: [&str; 4] = ["managed_volume", "host_path", "guest_path", "read_only"];
+            const KEYS: [&str; 5] = [
+                "managed_volume",
+                "host_path",
+                "guest_path",
+                "read_only",
+                "sub_path",
+            ];
             for key in d.keys() {
                 let key: String = key.extract()?;
                 if !KEYS.contains(&key.as_str()) {
@@ -963,11 +1068,22 @@ impl<'a, 'py> pyo3::FromPyObject<'a, 'py> for PyVolumeSpec {
                 _ => false,
             };
 
+            let sub_path: Option<String> = match d.get_item("sub_path") {
+                Ok(Some(v)) => Some(v.extract()?),
+                _ => None,
+            };
+            if sub_path.is_some() && managed_volume.is_none() {
+                return Err(PyRuntimeError::new_err(
+                    "volume dict sub_path requires managed_volume",
+                ));
+            }
+
             return Ok(PyVolumeSpec {
                 managed_volume,
                 host_path,
                 guest_path,
                 read_only,
+                sub_path,
             });
         }
 
@@ -1338,7 +1454,7 @@ mod tests {
     #[test]
     fn secret_headers_binding_preserves_templates() {
         let mut options = py_box_options_with_tty(None);
-        options.secrets = vec![
+        options.secrets = vec![PyCreateSecret::Inline(
             PySecret::new(
                 "bot".into(),
                 "token".into(),
@@ -1350,9 +1466,12 @@ mod tests {
                 ]),
             )
             .unwrap(),
-        ];
-        let core = BoxOptions::try_from(options).unwrap();
-        let wire = serde_json::to_value(&core.secrets[0]).unwrap();
+        )];
+        let options = BoxOptions::try_from(CreateBoxOptions::try_from(options).unwrap()).unwrap();
+        let [secret] = options.secrets.as_slice() else {
+            panic!("inline expected")
+        };
+        let wire = serde_json::to_value(secret).unwrap();
         assert_eq!(wire["headers"]["Authorization"], "Bot {value}");
         assert_eq!(wire["headers"]["X-Key"], "{value}");
     }
@@ -1373,7 +1492,7 @@ mod tests {
             capabilities: None,
         };
 
-        let opts = BoxOptions::try_from(py_box_options_with_advanced(advanced))
+        let opts = CreateBoxOptions::try_from(py_box_options_with_advanced(advanced))
             .expect("security-only options should convert");
 
         assert!(
@@ -1397,7 +1516,7 @@ mod tests {
             }),
         };
 
-        let opts = BoxOptions::try_from(py_box_options_with_advanced(advanced))
+        let opts = CreateBoxOptions::try_from(py_box_options_with_advanced(advanced))
             .expect("explicit capabilities should convert");
 
         let capabilities = opts
@@ -1415,7 +1534,7 @@ mod tests {
             health_check: None,
             capabilities: None,
         };
-        let opts = BoxOptions::try_from(py_box_options_with_advanced(advanced)).unwrap();
+        let opts = CreateBoxOptions::try_from(py_box_options_with_advanced(advanced)).unwrap();
         assert!(opts.advanced.privileged);
         assert!(opts.advanced.capabilities().is_none());
         assert_eq!(opts.advanced.security, SecurityOptions::default());
@@ -1432,12 +1551,83 @@ mod tests {
                 dict.set_item("guest_path", "/data").unwrap();
                 dict.set_item("read_only", true).unwrap();
 
-                let spec = VolumeSpec::from(dict.extract::<PyVolumeSpec>().unwrap());
+                let PyCoreMount::Volume(spec) =
+                    dict.extract::<PyVolumeSpec>().unwrap().into_core().unwrap()
+                else {
+                    panic!("a managed volume without sub_path stays a legacy volume");
+                };
                 assert_eq!(spec.managed_volume.as_deref(), Some(reference));
                 assert_eq!(spec.host_path, "");
                 assert_eq!(spec.guest_path, "/data");
                 assert!(spec.read_only);
             }
+        });
+    }
+
+    /// A managed volume with `sub_path` promotes to the typed mount wire form;
+    /// otherwise an older server could silently drop the selector and mount
+    /// the whole volume.
+    #[test]
+    fn py_managed_subpath_promotes_to_typed_mount() {
+        let mut options = py_box_options_with_tty(None);
+        options.volumes = vec![PyVolumeSpec {
+            managed_volume: Some("workspace".into()),
+            host_path: String::new(),
+            guest_path: "/workspace".into(),
+            read_only: true,
+            sub_path: Some("team/backend".into()),
+        }];
+
+        let core = BoxOptions::try_from(CreateBoxOptions::try_from(options).unwrap())
+            .expect("typed mount converts");
+        core.mounts[0].validate().expect("typed mount is valid");
+        assert!(core.volumes.is_empty());
+        assert_eq!(
+            serde_json::to_value(&core.mounts).unwrap(),
+            serde_json::json!([{
+                "type": "volume",
+                "source": "workspace",
+                "target": "/workspace",
+                "read_only": true,
+                "sub_path": "team/backend"
+            }])
+        );
+    }
+
+    #[test]
+    fn py_empty_subpath_fails_closed() {
+        let mut options = py_box_options_with_tty(None);
+        options.volumes = vec![PyVolumeSpec {
+            managed_volume: Some("workspace".into()),
+            host_path: String::new(),
+            guest_path: "/workspace".into(),
+            read_only: false,
+            sub_path: Some(String::new()),
+        }];
+
+        let core = BoxOptions::try_from(CreateBoxOptions::try_from(options).unwrap())
+            .expect("the binding preserves the boundary value");
+        let error = core.mounts[0]
+            .validate()
+            .expect_err("an empty sub_path is invalid");
+        assert!(error.to_string().contains("empty sub_path"), "{error}");
+    }
+
+    #[test]
+    fn py_subpath_requires_a_managed_volume() {
+        Python::attach(|py| {
+            let dict = PyDict::new(py);
+            dict.set_item("host_path", "/tmp/data").unwrap();
+            dict.set_item("guest_path", "/data").unwrap();
+            dict.set_item("sub_path", "team/backend").unwrap();
+
+            let error = dict.extract::<PyVolumeSpec>().unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("sub_path requires managed_volume"),
+                "{error}"
+            );
         });
     }
 
@@ -1523,12 +1713,41 @@ mod tests {
     fn py_volume_tuple_stays_a_host_bind() {
         Python::attach(|py| {
             let tuple = PyTuple::new(py, ["/tmp/data", "/data"]).unwrap();
-            let spec = VolumeSpec::from(tuple.extract::<PyVolumeSpec>().unwrap());
+            let PyCoreMount::Volume(spec) = tuple
+                .extract::<PyVolumeSpec>()
+                .unwrap()
+                .into_core()
+                .unwrap()
+            else {
+                panic!("a tuple stays a legacy host bind");
+            };
 
             assert_eq!(spec.managed_volume, None);
             assert_eq!(spec.host_path, "/tmp/data");
             assert_eq!(spec.guest_path, "/data");
         });
+    }
+
+    /// The core-conversion guard is the typed contract's last line of defense:
+    /// a `sub_path` without a managed volume has no server-side selector to
+    /// name, so `into_core` must reject it even when extraction let it through.
+    #[test]
+    fn into_core_rejects_sub_path_without_a_managed_volume() {
+        let spec = PyVolumeSpec {
+            managed_volume: None,
+            host_path: "/tmp/data".to_owned(),
+            guest_path: "/data".to_owned(),
+            read_only: false,
+            sub_path: Some("team/backend".to_owned()),
+        };
+
+        let error = spec.into_core().expect_err("a host bind has no sub_path");
+        assert!(
+            error
+                .to_string()
+                .contains("sub_path requires managed_volume"),
+            "{error}"
+        );
     }
 
     /// `tty` is a concrete `bool` on core `BoxOptions`, not an `Option`, so the
@@ -1538,7 +1757,7 @@ mod tests {
     /// terminal — the same class of silent drop this whole change closes.
     #[test]
     fn explicit_tty_reaches_core_box_options() {
-        let opts = BoxOptions::try_from(py_box_options_with_tty(Some(true)))
+        let opts = CreateBoxOptions::try_from(py_box_options_with_tty(Some(true)))
             .expect("tty=True should convert");
 
         assert!(opts.tty, "expected tty to reach core BoxOptions");
@@ -1548,8 +1767,8 @@ mod tests {
     /// than writing `false` over whatever the core decides.
     #[test]
     fn unset_tty_preserves_the_core_default() {
-        let opts =
-            BoxOptions::try_from(py_box_options_with_tty(None)).expect("tty=None should convert");
+        let opts = CreateBoxOptions::try_from(py_box_options_with_tty(None))
+            .expect("tty=None should convert");
 
         assert_eq!(
             opts.tty,
@@ -1562,13 +1781,95 @@ mod tests {
         for cores in [0.125, 0.126, 1.5, 2.0] {
             let mut options = py_box_options_with_tty(None);
             options.cpus = Some(cores);
-            let core = BoxOptions::try_from(options).unwrap();
+            let core = CreateBoxOptions::try_from(options).unwrap();
             assert_eq!(core.cpus, Some(cores));
         }
         for cores in [0.0, -0.5, 0.124, 0.1255, f64::NAN, f64::INFINITY] {
             let mut options = py_box_options_with_tty(None);
             options.cpus = Some(cores);
-            assert!(BoxOptions::try_from(options).is_err(), "{cores}");
+            assert!(CreateBoxOptions::try_from(options).is_err(), "{cores}");
         }
+    }
+
+    fn py_volume(
+        managed_volume: Option<&str>,
+        host_path: &str,
+        guest_path: &str,
+        read_only: bool,
+        sub_path: Option<&str>,
+    ) -> PyVolumeSpec {
+        PyVolumeSpec {
+            managed_volume: managed_volume.map(str::to_string),
+            host_path: host_path.to_string(),
+            guest_path: guest_path.to_string(),
+            read_only,
+            sub_path: sub_path.map(str::to_string),
+        }
+    }
+
+    /// The documented mixed request — a whole managed volume next to a
+    /// `sub_path` one — must land entirely in the typed contract: the wire
+    /// rejects requests that fill both lists, so the split encoding could
+    /// never reach the server.
+    #[test]
+    fn mixed_managed_volumes_all_reach_the_typed_contract() {
+        let (volumes, mounts) = split_py_volumes(vec![
+            py_volume(Some("my-data"), "", "/data", false, None),
+            py_volume(
+                Some("vol_01K2EXAMPLE"),
+                "",
+                "/workspace",
+                true,
+                Some("team/backend"),
+            ),
+        ])
+        .expect("mixed managed volumes should convert");
+
+        assert!(volumes.is_empty(), "volumes = {volumes:?}");
+        assert_eq!(mounts.len(), 2, "mounts = {mounts:?}");
+        assert_eq!(mounts[0].source.as_deref(), Some("my-data"));
+        assert_eq!(mounts[0].target, "/data");
+        assert!(!mounts[0].read_only);
+        assert_eq!(mounts[0].sub_path, None);
+        assert_eq!(mounts[1].source.as_deref(), Some("vol_01K2EXAMPLE"));
+        assert_eq!(mounts[1].target, "/workspace");
+        assert!(mounts[1].read_only);
+        assert_eq!(mounts[1].sub_path.as_deref(), Some("team/backend"));
+    }
+
+    /// A host bind in a typed request keeps its path as a bind mount source:
+    /// the bind type is the typed contract's spelling for host paths.
+    #[test]
+    fn host_bind_in_a_typed_request_stays_a_bind() {
+        let (volumes, mounts) = split_py_volumes(vec![
+            py_volume(Some("workspace"), "", "/workspace", false, Some("nested")),
+            py_volume(None, "/host/config", "/etc/app/config", false, None),
+        ])
+        .expect("host bind next to a typed mount should convert");
+
+        assert!(volumes.is_empty(), "volumes = {volumes:?}");
+        assert_eq!(mounts.len(), 2, "mounts = {mounts:?}");
+        assert_eq!(mounts[0].source.as_deref(), Some("workspace"));
+        assert_eq!(mounts[0].sub_path.as_deref(), Some("nested"));
+        assert_eq!(mounts[1].source.as_deref(), Some("/host/config"));
+        assert_eq!(mounts[1].target, "/etc/app/config");
+        assert_eq!(mounts[1].sub_path, None);
+    }
+
+    /// Without a typed entry the legacy `volumes` list stays untouched — the
+    /// promotion must not rewrite requests that never needed it.
+    #[test]
+    fn request_without_typed_entries_stays_on_volumes() {
+        let (volumes, mounts) = split_py_volumes(vec![
+            py_volume(Some("my-data"), "", "/data", false, None),
+            py_volume(None, "/host/config", "/etc/app/config", true, None),
+        ])
+        .expect("legacy volumes should convert");
+
+        assert!(mounts.is_empty(), "mounts = {mounts:?}");
+        assert_eq!(volumes.len(), 2, "volumes = {volumes:?}");
+        assert_eq!(volumes[0].managed_volume.as_deref(), Some("my-data"));
+        assert_eq!(volumes[1].host_path, "/host/config");
+        assert!(volumes[1].read_only);
     }
 }

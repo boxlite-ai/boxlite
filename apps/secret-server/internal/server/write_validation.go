@@ -49,6 +49,8 @@ const (
 	secretJSON
 	hostsJSON
 	headersJSON
+	orgCreateJSON
+	orgResolveJSON
 )
 
 // inspectJSON checks duplicates everywhere and exact field names on request objects.
@@ -64,7 +66,7 @@ func inspectJSON(dec *json.Decoder, shape jsonShape) error {
 		return nil
 	}
 	switch shape {
-	case transferJSON, secretJSON, headersJSON:
+	case transferJSON, secretJSON, headersJSON, orgCreateJSON, orgResolveJSON:
 		if token != json.Delim('{') {
 			return fmt.Errorf("expected an object")
 		}
@@ -80,6 +82,19 @@ func inspectJSON(dec *json.Decoder, shape jsonShape) error {
 			}
 			child := stringJSON
 			switch shape {
+			case orgCreateJSON:
+				switch name {
+				case "created_by":
+				case "secret":
+					child = secretJSON
+				default:
+					return fmt.Errorf("unknown organization secret field")
+				}
+			case orgResolveJSON:
+				if name != "names" {
+					return fmt.Errorf("unknown resolution field")
+				}
+				child = hostsJSON
 			case transferJSON:
 				switch name {
 				case "org_id", "created_by":
@@ -167,24 +182,32 @@ func validJSONUnicode(body []byte) bool {
 }
 
 func decodeTransfer(body []byte) (transferRequest, *requestError) {
-	bad := &requestError{status: http.StatusBadRequest, code: "malformed_json"}
-	if !validJSONUnicode(body) {
-		return transferRequest{}, bad
-	}
-	dec := json.NewDecoder(bytes.NewReader(body))
-	if err := inspectJSON(dec, transferJSON); err != nil {
-		return transferRequest{}, bad
-	}
-	if _, err := dec.Token(); err != io.EOF {
-		return transferRequest{}, bad
-	}
-	dec = json.NewDecoder(bytes.NewReader(body))
-	dec.DisallowUnknownFields()
 	var req transferRequest
-	if err := dec.Decode(&req); err != nil || len(req.Secrets) == 0 {
-		return transferRequest{}, bad
+	if failure := decodeWriteJSON(body, transferJSON, &req); failure != nil {
+		return req, failure
+	}
+	if len(req.Secrets) == 0 {
+		return req, &requestError{status: 400, code: "malformed_json"}
 	}
 	return req, nil
+}
+
+func decodeWriteJSON(body []byte, shape jsonShape, target any) *requestError {
+	bad := &requestError{status: 400, code: "malformed_json"}
+	if !validJSONUnicode(body) {
+		return bad
+	}
+	dec := json.NewDecoder(bytes.NewReader(body))
+	if err := inspectJSON(dec, shape); err != nil {
+		return bad
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return bad
+	}
+	if err := json.Unmarshal(body, target); err != nil {
+		return bad
+	}
+	return nil
 }
 
 func isUUID(s string) bool {
@@ -228,6 +251,13 @@ func headerToken(s string) bool {
 }
 
 func validateTransfer(ctx context.Context, boxID string, req *transferRequest) *requestError {
+	if failure := validateBoxID(boxID); failure != nil {
+		return failure
+	}
+	return validateSecretBatch(ctx, req)
+}
+
+func validateBoxID(boxID string) *requestError {
 	if len(boxID) != 12 {
 		return invalid("box_id_invalid", "box_id")
 	}
@@ -236,6 +266,10 @@ func validateTransfer(ctx context.Context, boxID string, req *transferRequest) *
 			return invalid("box_id_invalid", "box_id")
 		}
 	}
+	return nil
+}
+
+func validateSecretBatch(ctx context.Context, req *transferRequest) *requestError {
 	if !isUUID(req.OrgID) {
 		return invalid("org_id_invalid", "org_id")
 	}

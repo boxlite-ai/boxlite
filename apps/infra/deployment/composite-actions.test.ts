@@ -100,7 +100,7 @@ test('every apps/infra step runs a script apps/infra declares', () => {
       const shared = container.defaults?.run?.['working-directory'] ?? document.defaults?.run?.['working-directory']
       for (const step of container.steps ?? []) {
         if (step.run === undefined) continue
-        if ((step['working-directory'] ?? shared) !== 'apps/infra') continue
+        if (!/(^|\/)apps\/infra$/.test(step['working-directory'] ?? shared ?? '')) continue
         for (const [, script] of String(step.run).matchAll(/npm run (?:--silent )?([A-Za-z0-9:_-]+)/g)) {
           assert.ok(scripts.has(script), `${name} runs 'npm run ${script}', which apps/infra does not declare`)
           checked += 1
@@ -275,6 +275,8 @@ for (const cached of [true, false]) {
       const args = readFileSync(join(dir, 'args'), 'utf8').trim().split('\n')
       assert.ok(args.includes(`${dir}:/work`), 'workspace mount must remain a single argument')
       assert.ok(args.includes('quay.io/pypa/manylinux_2_28_aarch64'))
+      assert.ok(args.some((arg, index) => arg === '-e' && args[index + 1] === 'npm_config_fetch_retries'),
+        'forward the host npm download retry setting to the Linux SDK build')
       assert.equal(args.includes('SCCACHE_DIR=/cache/sccache'), cached)
       assert.equal(args.includes('SCCACHE_GHA_ENABLED=false'), cached)
       assert.equal(args.includes('RUSTC_WRAPPER=sccache'), cached)

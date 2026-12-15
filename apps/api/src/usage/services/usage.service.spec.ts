@@ -4,11 +4,12 @@
  */
 
 import { EVENT_LISTENER_METADATA } from '@nestjs/event-emitter/dist/constants'
-import { FindOperator } from 'typeorm'
+import { FindOperator, IsNull } from 'typeorm'
 import { BoxEvents } from '../../box/constants/box-events.constants'
 import { Box } from '../../box/entities/box.entity'
 import { BoxDesiredState } from '../../box/enums/box-desired-state.enum'
 import { BoxState } from '../../box/enums/box-state.enum'
+import { BoxCreatedEvent } from '../../box/events/box-create.event'
 import { BoxDesiredStateUpdatedEvent } from '../../box/events/box-desired-state-updated.event'
 import { BoxStateUpdatedEvent } from '../../box/events/box-state-updated.event'
 import { BoxUsagePeriod } from '../entities/box-usage-period.entity'
@@ -44,11 +45,21 @@ const satisfies = (actual: unknown, condition: unknown): boolean => {
 }
 
 const makeService = (stored: BoxUsagePeriod[] = []) => {
+  const applyUpdate = async (save, args: any[]) => {
+    const [where, updateData] = args.length === 2 ? args : args.slice(1)
+    const period = stored.find((candidate) =>
+      Object.entries(where).every(([column, condition]) => satisfies((candidate as any)[column], condition)),
+    )
+    if (!period) return { affected: 0 }
+    Object.assign(period, updateData)
+    await save(period)
+    return { affected: 1 }
+  }
   const lease = {
     signal: new AbortController().signal,
     release: jest.fn().mockResolvedValue(undefined),
   }
-  const transactionalEntityManager = {
+  const transactionalEntityManager: any = {
     find: jest.fn().mockResolvedValue([]),
     findOne: jest.fn(
       async (_entity, { where }: any): Promise<any> =>
@@ -57,16 +68,19 @@ const makeService = (stored: BoxUsagePeriod[] = []) => {
         ),
     ),
     delete: jest.fn().mockResolvedValue(undefined),
+    update: jest.fn(async (...args) => applyUpdate(transactionalEntityManager.save, args)),
     save: jest.fn().mockImplementation(async (value) => usagePeriodRepository.save(value)),
   }
-  const usagePeriodRepository = {
+  const usagePeriodRepository: any = {
     findOne: jest.fn(async ({ where }: any) =>
       stored.find((period) =>
         Object.entries(where).every(([column, condition]) => satisfies((period as any)[column], condition)),
       ),
     ),
     find: jest.fn().mockResolvedValue([]),
+    update: jest.fn(async (...args) => applyUpdate(usagePeriodRepository.save, args)),
     save: jest.fn().mockImplementation(async (period) => period),
+    createQueryBuilder: jest.fn(),
     manager: {
       transaction: jest.fn(async (callback) => callback(transactionalEntityManager)),
     },
@@ -119,7 +133,51 @@ describe('UsageService event subscriptions', () => {
   })
 })
 
+describe('UsageService.closeUsagePeriod', () => {
+  it('closes an open period with one conditional UPDATE and no SELECT or entity save', async () => {
+    const usagePeriodRepository = {
+      update: jest.fn().mockResolvedValue({ affected: 1 }),
+      findOne: jest.fn(),
+      save: jest.fn(),
+    }
+    const service = new UsageService(usagePeriodRepository as any, {} as any, {} as any, {} as any, {} as any)
+    const endAt = new Date('2026-11-27T00:00:00.000Z')
+
+    await (service as any).closeUsagePeriod('box-1', undefined, endAt)
+
+    expect(usagePeriodRepository.update).toHaveBeenCalledWith({ boxId: 'box-1', endAt: IsNull() }, { endAt })
+    expect(usagePeriodRepository.findOne).not.toHaveBeenCalled()
+    expect(usagePeriodRepository.save).not.toHaveBeenCalled()
+  })
+
+  it('uses the caller transaction for the conditional UPDATE', async () => {
+    const manager = { update: jest.fn().mockResolvedValue({ affected: 1 }), findOne: jest.fn(), save: jest.fn() }
+    const service = new UsageService({} as any, {} as any, {} as any, {} as any, {} as any)
+    const endAt = new Date('2026-11-27T00:00:00.000Z')
+
+    await (service as any).closeUsagePeriod('box-1', manager, endAt)
+
+    expect(manager.update).toHaveBeenCalledWith(BoxUsagePeriod, { boxId: 'box-1', endAt: IsNull() }, { endAt })
+    expect(manager.findOne).not.toHaveBeenCalled()
+    expect(manager.save).not.toHaveBeenCalled()
+  })
+})
+
 describe('UsageService.handleBoxStateUpdate', () => {
+  // Transitions that never change billing (provisioning, resuming from ERROR)
+  // must not touch the lock or the periods at all.
+  it.each([BoxState.UNKNOWN, BoxState.CREATING, BoxState.STARTING, BoxState.ARCHIVING])(
+    'ignores a transition into %s without acquiring the box lease',
+    async (newState) => {
+      const { service, redisLockProvider, usagePeriodRepository } = makeService()
+
+      await service.handleBoxStateUpdate(event(newState))
+
+      expect(redisLockProvider.waitForLease).not.toHaveBeenCalled()
+      expect(usagePeriodRepository.save).not.toHaveBeenCalled()
+    },
+  )
+
   it('cancels a pending lock wait during application shutdown', async () => {
     const { service, redisLockProvider } = makeService()
     redisLockProvider.waitForLease.mockImplementation(
@@ -129,7 +187,7 @@ describe('UsageService.handleBoxStateUpdate', () => {
         }),
     )
 
-    const handling = service.handleBoxStateUpdate(event(BoxState.STARTING)).catch((error) => error)
+    const handling = service.handleBoxStateUpdate(event(BoxState.STARTED)).catch((error) => error)
     await Promise.resolve()
     await service.onApplicationShutdown()
 
@@ -298,12 +356,13 @@ describe('UsageService.handleBoxStateUpdate', () => {
     expect(open.endAt).toBeInstanceOf(Date)
   })
 
-  it('releases the per-box lock even when the transition is not billable', async () => {
-    const { service, lease } = makeService()
+  it.each([BoxState.CREATING, BoxState.STARTING])('does not acquire the per-box lock for %s', async (state) => {
+    const { service, redisLockProvider, lease } = makeService()
 
-    await service.handleBoxStateUpdate(event(BoxState.STARTING))
+    await service.handleBoxStateUpdate(event(state))
 
-    expect(lease.release).toHaveBeenCalledTimes(1)
+    expect(redisLockProvider.waitForLease).not.toHaveBeenCalled()
+    expect(lease.release).not.toHaveBeenCalled()
   })
 
   it('does not reopen a period after lease ownership is lost while closing it', async () => {
@@ -356,6 +415,47 @@ describe('UsageService.handleBoxDesiredStateUpdate', () => {
     )
 
     expect(lease.release).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('UsageService.handleBoxAdmitted', () => {
+  const admittedStarted = () => ({ ...box, state: BoxState.STARTED, creationAdmission: 'admitted' }) as Box
+  // The chain the service builds for its single billing statement.
+  const insertChain = () => ({
+    insert: jest.fn().mockReturnThis(),
+    into: jest.fn().mockReturnThis(),
+    values: jest.fn().mockReturnThis(),
+    onConflict: jest.fn().mockReturnThis(),
+    execute: jest.fn().mockResolvedValue(undefined),
+  })
+
+  it('opens billing with one insert that yields to a period the STARTED handler already opened', async () => {
+    const { service, boxRepository, usagePeriodRepository } = makeService()
+    const chain = insertChain()
+    boxRepository.findOne.mockResolvedValue(admittedStarted())
+    usagePeriodRepository.createQueryBuilder.mockReturnValue(chain)
+
+    await service.handleBoxAdmitted(new BoxCreatedEvent(admittedStarted()))
+
+    expect(chain.into).toHaveBeenCalledWith(BoxUsagePeriod)
+    expect(chain.values).toHaveBeenCalledWith(expect.objectContaining({ boxId: box.id, endAt: null, cpu: box.cpu }))
+    expect(chain.onConflict).toHaveBeenCalledWith('("boxId") WHERE "endAt" IS NULL DO NOTHING')
+    expect(chain.execute).toHaveBeenCalledTimes(1)
+    // No read precedes the insert and no transaction wraps it, so the handler
+    // issues the one statement it always did.
+    expect(usagePeriodRepository.findOne).not.toHaveBeenCalled()
+    expect(usagePeriodRepository.save).not.toHaveBeenCalled()
+    expect(usagePeriodRepository.manager.transaction).not.toHaveBeenCalled()
+  })
+
+  it('leaves billing untouched while the Box is not started', async () => {
+    const { service, redisLockProvider, boxRepository, usagePeriodRepository } = makeService()
+
+    await service.handleBoxAdmitted(new BoxCreatedEvent({ ...box, state: BoxState.CREATING } as Box))
+
+    expect(redisLockProvider.waitForLease).not.toHaveBeenCalled()
+    expect(boxRepository.findOne).not.toHaveBeenCalled()
+    expect(usagePeriodRepository.createQueryBuilder).not.toHaveBeenCalled()
   })
 })
 

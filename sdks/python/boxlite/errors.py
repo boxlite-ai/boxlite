@@ -13,6 +13,7 @@ __all__ = [
     "ExecError",
     "ExecutionError",
     "ImageError",
+    "InsufficientBalanceError",
     "InternalError",
     "InvalidArgumentError",
     "InvalidStateError",
@@ -91,6 +92,12 @@ class NotFoundError(_NativeError):
     """The box, image, volume or other resource named does not exist."""
 
     code = "not_found"
+
+
+class InsufficientBalanceError(_NativeError):
+    """The hosted organization must top up before starting billable work."""
+
+    code = "insufficient_balance"
 
 
 class SessionReapedError(_NativeError):

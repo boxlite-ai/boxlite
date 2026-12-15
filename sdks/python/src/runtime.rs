@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
-use boxlite::{BoxArchive, BoxOptions, BoxliteOptions, BoxliteRuntime};
+use boxlite::experimental::{ExperimentalFeatures, RuntimeBuilder};
+use boxlite::{BoxArchive, BoxliteOptions, BoxliteRuntime};
 use pyo3::prelude::*;
 
 use crate::box_handle::PyBox;
@@ -20,11 +21,16 @@ pub(crate) struct PyBoxlite {
 #[pymethods]
 impl PyBoxlite {
     #[new]
-    fn new(options: PyOptions) -> PyResult<Self> {
+    #[pyo3(signature = (options, *, experimental_features = ""))]
+    fn new(options: PyOptions, experimental_features: &str) -> PyResult<Self> {
+        let features = ExperimentalFeatures::parse(experimental_features).map_err(map_err)?;
         let core_opts = options.into_core()?;
         // Executable-owned logging init (the library no longer auto-installs a subscriber).
         let _ = boxlite::init_logging_for(&core_opts.home_dir);
-        let runtime = BoxliteRuntime::new(core_opts).map_err(map_err)?;
+        let runtime = RuntimeBuilder::new(core_opts)
+            .with_features(features)
+            .build()
+            .map_err(map_err)?;
 
         Ok(Self {
             runtime: Arc::new(runtime),
@@ -78,7 +84,7 @@ impl PyBoxlite {
         name: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let runtime = Arc::clone(&self.runtime);
-        let opts = BoxOptions::try_from(options).map_err(map_err)?;
+        let opts = boxlite::CreateBoxOptions::try_from(options).map_err(map_err)?;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let handle = runtime.create(opts, name).await.map_err(map_err)?;
             Ok(PyBox {
@@ -143,7 +149,7 @@ impl PyBoxlite {
         name: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let runtime = Arc::clone(&self.runtime);
-        let opts = BoxOptions::try_from(options).map_err(map_err)?;
+        let opts = boxlite::CreateBoxOptions::try_from(options).map_err(map_err)?;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let (handle, created) = runtime.get_or_create(opts, name).await.map_err(map_err)?;
             Ok((

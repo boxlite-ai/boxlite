@@ -47,7 +47,8 @@ preview region. Card links open details; open-app and menu actions are independe
 The creation dialog explains the next step: getting setup instructions for your
 coding agent. CLI commands belong in the app overview’s handoff instructions.
 After creating an app, copy the instructions from its overview into your coding
-agent. The instructions select the App and environment for `boxlite app deploy`.
+agent. The prompt includes the [Applet agent guide](https://boxlite.ai/agent.applet.md)
+and selects the App and environment for `boxlite app deploy`.
 The first healthy deployment publishes a stable preview URL with a generated hostname.
 
 ![Create application dialog](review-assets/app-hosting/create-app.png)

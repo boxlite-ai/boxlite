@@ -274,11 +274,10 @@ const upgradeOverSsm = ({
 export const upgradeFleetOverPolicy = ({
   targets,
   identity,
-  scripts,
   project,
   zone,
   assignment,
-  existingPolicies,
+  osPolicies,
   deadlineSeconds = 900,
   run,
   sleep,
@@ -288,41 +287,18 @@ export const upgradeFleetOverPolicy = ({
   /** Instance names, as the reports name them. */
   targets: string[]
   identity: string
-  scripts: { validate: string; enforce: string }
   project: string
   zone: string
   /** The assignment the deploy owns, by name. */
   assignment: string
-  existingPolicies: { id: string; [key: string]: unknown }[]
+  osPolicies: { id: string }[]
   deadlineSeconds?: number
   run: RunCommand
   sleep: (seconds: number) => void
   log: (line: string) => void
   writeFile: (contents: string) => string
 }): number => {
-  const policy = {
-    osPolicies: [
-      {
-        id: 'runner-binary',
-        mode: 'ENFORCEMENT',
-        resourceGroups: [
-          {
-            resources: [
-              {
-                id: 'swap-binary',
-                exec: {
-                  validate: { interpreter: 'NONE', script: scripts.validate },
-                  enforce: { interpreter: 'NONE', script: scripts.enforce },
-                },
-              },
-            ],
-          },
-        ],
-      },
-      ...existingPolicies.filter((policy) => policy.id !== 'runner-binary'),
-    ],
-  }
-  const file = writeFile(JSON.stringify(policy, null, 2))
+  const file = writeFile(JSON.stringify({ osPolicies }, null, 2))
   log(`==> declaring ${identity} on ${assignment}`)
   const written = run('gcloud', [
     'compute',
@@ -367,7 +343,7 @@ export const upgradeFleetOverPolicy = ({
         const report = JSON.parse(reported.stdout)
         if (
           report.osPolicyAssignment?.endsWith(`/${assignment}@${revision}`) &&
-          policy.osPolicies.every((expected) =>
+          osPolicies.every((expected) =>
             report.osPolicyCompliances?.some(
               (item: any) => item.osPolicyId === expected.id && item.complianceState === 'COMPLIANT',
             ),

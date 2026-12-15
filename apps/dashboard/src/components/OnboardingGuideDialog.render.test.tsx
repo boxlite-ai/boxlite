@@ -5,6 +5,8 @@
  */
 
 import { act } from 'react'
+import { MemoryRouter } from 'react-router-dom'
+import { ConsoleTrackerFixture } from './tests/ConsoleTrackerFixture'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { OnboardingGuideDialog } from './OnboardingGuideDialog'
@@ -12,6 +14,7 @@ import { quickstartRecipeFor } from '@/lib/quickstart/recipes'
 
 const mocks = vi.hoisted(() => ({
   orgId: 'org-1',
+  post: vi.fn(async () => ({})),
   saveDraft: vi.fn(async (_org, text, revision) => ({ text, revision: revision + 1 })),
   handoff: vi.fn(async () => ({})),
   markCopied: vi.fn(async () => ({})),
@@ -26,6 +29,7 @@ vi.mock('@/lib/copy-text', () => ({ copyToClipboard: mocks.copy }))
 
 vi.mock('@/hooks/useApi', () => ({
   useApi: () => ({
+    axiosInstance: { post: mocks.post },
     savePromptDraft: mocks.saveDraft,
     preparePromptHandoff: mocks.handoff,
     markPromptCopied: mocks.markCopied,
@@ -103,20 +107,24 @@ describe('OnboardingGuideDialog tabs', () => {
       await act(async () => {
         root ??= createRoot(host)
         root.render(
-          <OnboardingGuideDialog
-            inline
-            open
-            onOpenChange={() => {}}
-            onProgressChange={progress}
-            progress={{ boxCreated: false, sdkConnected: false }}
-            preview={{
-              inline: true,
-              recipe: quickstartRecipeFor(method === 'sdk' ? 'code-execution' : 'application-deployments'),
-              onRecipeChange: () => {},
-              onConsole: () => {},
-              creditCents: 10000,
-            }}
-          />,
+          <MemoryRouter initialEntries={['/dashboard/quickstart']}>
+            <ConsoleTrackerFixture>
+              <OnboardingGuideDialog
+                inline
+                open
+                onOpenChange={() => {}}
+                onProgressChange={progress}
+                progress={{ boxCreated: false, sdkConnected: false }}
+                preview={{
+                  inline: true,
+                  recipe: quickstartRecipeFor(method === 'sdk' ? 'code-execution' : 'application-deployments'),
+                  onRecipeChange: () => {},
+                  onConsole: () => {},
+                  creditCents: 10000,
+                }}
+              />
+            </ConsoleTrackerFixture>
+          </MemoryRouter>,
         )
       })
       await flush()
@@ -131,6 +139,11 @@ describe('OnboardingGuideDialog tabs', () => {
       .closest('section')!
     await click([...installSection.querySelectorAll('button')].find((item) => item.textContent === 'Copy'))
     expect(mocks.copy).toHaveBeenCalledWith('pip install --upgrade boxlite')
+    expect(mocks.post).toHaveBeenLastCalledWith(
+      '/analytics/organizations/org-1/console-events',
+      expect.objectContaining({ event: 'console_onboarding_step', action: 'quickstart_code_copied' }),
+      expect.any(Object),
+    )
     expect(document.body.textContent).toContain('Hello from BoxLite')
     expect([...document.querySelectorAll('h2')].map((item) => item.textContent)).toEqual([
       '1. Get an API key',
@@ -149,6 +162,31 @@ describe('OnboardingGuideDialog tabs', () => {
     expect(document.body.textContent).toContain('boxlite create --name')
     expect(document.body.textContent).toContain('boxlite exec "$box_name"')
     expect(document.body.textContent).not.toContain('Next →')
+    const analyticsPath = '/analytics/organizations/org-1/console-events'
+    expect(mocks.post).toHaveBeenLastCalledWith(
+      analyticsPath,
+      expect.objectContaining({
+        event: 'console_onboarding_step',
+        action: 'quickstart_sdk_tab_selected',
+        selection: 'cli',
+      }),
+      expect.any(Object),
+    )
+    mocks.post.mockClear()
+    await act(async () => {
+      cliButton.focus()
+      cliButton.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }))
+      await vi.advanceTimersByTimeAsync(1)
+    })
+    expect(mocks.post).toHaveBeenCalledExactlyOnceWith(
+      analyticsPath,
+      expect.objectContaining({
+        event: 'console_onboarding_step',
+        action: 'quickstart_sdk_tab_selected',
+        selection: 'rest',
+      }),
+      expect.any(Object),
+    )
     await renderMethod('prompt')
     expect(document.querySelector('[role="dialog"]')).toBeNull()
     const request = document.querySelector<HTMLTextAreaElement>('[aria-label="Application request"]')!
@@ -183,6 +221,18 @@ describe('OnboardingGuideDialog tabs', () => {
     )
     expect(copyButton).toBeDefined()
     await click(copyButton)
+    expect(mocks.post.mock.calls.slice(-2)).toEqual([
+      [
+        analyticsPath,
+        expect.objectContaining({ event: 'console_onboarding_step', action: 'quickstart_prompt_prepared' }),
+        expect.any(Object),
+      ],
+      [
+        analyticsPath,
+        expect.objectContaining({ event: 'console_onboarding_step', action: 'quickstart_prompt_copied' }),
+        expect.any(Object),
+      ],
+    ])
     expect(mocks.copy).toHaveBeenCalledWith(
       expect.stringContaining('Application request: Build an inventory dashboard.'),
     )

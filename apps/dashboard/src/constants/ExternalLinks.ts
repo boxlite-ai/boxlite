@@ -13,6 +13,7 @@ export const BOXLITE_CUSTOM_IMAGE_DOCS_URL = 'https://docs.boxlite.ai/cloud/use-
 export const BOXLITE_VOLUMES_DOCS_URL = 'https://docs.boxlite.ai/cloud/volumes'
 export const BOXLITE_SUBSCRIPTION_DOCS_URL = 'https://docs.boxlite.ai/cloud/plans#the-plans'
 export const BOXLITE_SSH_DOCS_URL = 'https://docs.boxlite.ai/cloud/ssh'
+export const BOXLITE_APPLET_AGENT_GUIDE_URL = 'https://boxlite.ai/agent.applet.md'
 export const BOXLITE_SLACK_URL = 'https://go.boxlite.ai/discord'
 
 export const BOXLITE_CONTACT_URL = 'https://boxlite.ai/contact'

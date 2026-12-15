@@ -31,7 +31,7 @@ func newTunnelProxy(t *testing.T, accessStatus int) *Proxy {
 			parts := strings.Split(request.URL.Path, "/")
 			port, _ := strconv.Atoi(parts[len(parts)-2])
 			if accessStatus == http.StatusOK {
-				_ = json.NewEncoder(writer).Encode(tunnelGrant{ID: "tunnel-1", BoxID: "AbCdEf123456", Port: uint16(port), IsPublic: true, Generation: 1})
+				_ = json.NewEncoder(writer).Encode(tunnelAccessGrant{tunnelGrant{ID: "tunnel-1", BoxID: "AbCdEf123456", Port: uint16(port), IsPublic: true, Generation: 1}, boxBillingOwner{OrganizationID: "org-1"}})
 			}
 			return
 		}
@@ -285,7 +285,7 @@ func TestProxyDoesNotCacheTunnelAccess(t *testing.T) {
 	api := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		writer.WriteHeader(int(status.Load()))
 		if status.Load() == http.StatusOK {
-			_ = json.NewEncoder(writer).Encode(tunnelGrant{ID: "tunnel-1", BoxID: "AbCdEf123456", Port: 3000, IsPublic: true, Generation: 1})
+			_ = json.NewEncoder(writer).Encode(tunnelAccessGrant{tunnelGrant{ID: "tunnel-1", BoxID: "AbCdEf123456", Port: 3000, IsPublic: true, Generation: 1}, boxBillingOwner{OrganizationID: "org-1"}})
 		}
 	}))
 	defer api.Close()

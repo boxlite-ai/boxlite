@@ -20,14 +20,22 @@ has closed.
 | `region.sshGatewayUrl`                               | same                                             | same                                                                           |
 | `region.sshGatewayApiKeyHash` (+ its unique index)   | same                                             | same                                                                           |
 | `organization.template_deactivation_timeout_minutes` | every database                                   | the image catalog, which unmapped it and deferred the drop                     |
-| `organization.referralCode` (and its unique constraint) | databases with migration `1789500000000`       | removal of the organization referral-code endpoint                             |
 
 The SSH objects are absent from fresh databases, so their drop needs `IF EXISTS`.
 The baseline creates the template timeout column with `NOT NULL DEFAULT 20160`,
 so inserts can omit it until a later release drops it.
 
-Older API instances can still read and assign organization referral codes during rollout
-or after an image rollback. New API instances omit the nullable column on reads and writes.
+### Organization referral attribution
+
+The default organization created at signup can reference the organization that invited it.
+The pre-deploy migration adds the nullable UUID `organization.referredByOrganizationId`.
+Existing organizations start with null attribution. The old referral code identified its
+issuer and supplies no information about who invited that issuer.
+
+The post-deploy migration drops `organization.referralCode` and its unique constraint.
+Reverting this migration restores a nullable `varchar(10)` and the original uniqueness
+constraint. Restoring historical code values requires a backup taken before the drop.
+Reverting the pre-deploy migration drops the attribution column and its partial index.
 
 ## Overview
 
@@ -199,6 +207,24 @@ Runs only migrations in the `post-deploy/` folder. Use this:
 - **After** the new API version is fully deployed
 - As part of your CI/CD pipeline, after the rolling update completes
 
+### Speculative create admission
+
+Pre-deploy migration `1796083200000` adds `creationAdmission`, an optional rejection reason, and
+its update timestamp to `box`. Existing and old-writer rows default to `admitted`; the additive
+CHECK accepts `pending`, `admitted`, and `rejected`. A partial index on non-admitted rows orders
+compensation by `creationAdmissionUpdatedAt`. Admission transitions update only these columns —
+they do not overwrite lifecycle columns, but both writes can contend for the same Box row lock.
+Rollback drops the partial index, CHECK, and three columns.
+
+### API hot-path indexes
+
+Pre-deploy migration `1795737600000` builds Runner API-key and Job scheduling,
+stale-job, and resource-history indexes concurrently. The three-column Job
+scheduling and resource-history indexes replace their old two-column versions;
+the new prefixes serve the old predicates, so retaining both would only add write
+amplification. Rollback recreates the original two-column indexes before dropping
+the replacements. All builds and drops require a nontransactional migration run.
+
 ## Member Scopes and Invitation Retries
 
 The historical tenant-scope migration remains in the chain. The Admin migration
@@ -207,9 +233,17 @@ organization roles, preserving existing grants without adding permissions to
 unscoped keys. Rollback restores the old labels. The unmerged Tenant HTTP API is
 replaced directly; no compatibility deployment with that API is required.
 
-API-key validation retains the existing Redis cache namespace. Old cached scope
-labels translate on read, so membership removal, key revocation, and identity
-linking continue to invalidate the same entries across deployment versions.
+API-key validation moved its entries to the versioned `api-key:validation:v2:` name.
+Every fill in this release double-writes the previous release's flat
+`api-key:validation:` payload alongside it, so replicas on both releases read fresh
+data, and every invalidation in this release deletes both names. The previous release
+deletes the flat name only, so while the fleet runs mixed, a v2 entry can outlive a
+change made on an old replica and keep serving the pre-change values until its TTL
+expires: the first rollout therefore runs a short
+`API_KEY_VALIDATION_CACHE_TTL_SECONDS` (see the first-release rollout runbook in
+`apps/api/README.md`) to bound that window. Old cached scope labels still translate
+on read, so membership removal, key revocation, and identity linking need no
+compatibility deployment on the PostgreSQL side.
 
 A separate pre-deploy migration adds `organization_invitation_request`. Creating
 an invite and saving its replay snapshot share a transaction and an advisory lock
@@ -264,3 +298,11 @@ is not a production capacity guarantee.
 - Always test revert scripts in development before relying on them in production
 
 **Recommendation:** After reverting, you may need to also revert the corresponding entity changes and regenerate migrations to keep everything in sync.
+
+## Organization Region and Runner permissions
+
+After the new API is serving traffic, the post-deploy migration removes the five
+Region and Runner grants from API keys and organization roles, and removes their
+labels from both PostgreSQL enums. A key or role with only those grants keeps
+its identity and has an empty permission list. The migration rewrites the two
+permissions columns under table locks. Rollback restores the enum labels only.

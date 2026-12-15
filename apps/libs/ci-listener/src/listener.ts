@@ -1,9 +1,8 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
-import { ScaleSetController, ScaleSetWork } from './scale-set-controller'
+import { SavedScaleSets, ScaleSetController, ScaleSetWork } from './scale-set-controller'
 import type { ScaleSetEvent, ScaleSetFailure } from './scale-set-diagnostics'
 import type { JobObservation } from './job-observation'
 import { ActionsScaleSets } from './scale-set-client'
-import { selectRunnerLabels } from './resource-labels'
 import { randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import { ExecutionJournal } from './execution/journal'
@@ -11,8 +10,9 @@ import { decodeScope, ExecutionScope, object, positive, scopeKey } from './execu
 import { DiscoveryRequest, DiscoverySnapshot } from './directory'
 import { PoolBackend, PoolSettings, WorkerEvent, WorkerPool } from './execution/pool'
 import { LeaseLost, StateConflict, StateCorrupt, StateRecord } from './state/database'
+import { isOwnerSnapshotConflict } from './state/postgres'
 import { ExecutionLease, ListenerState } from './state/store'
-import { matches, pendingJob, repositories } from './scheduling'
+import { matches, noticeLabel, pendingJob, rejectQueuedJob, repositories } from './scheduling'
 import { VerifiedWebhook } from './webhook'
 import type { AppDeliveryRecovery } from './replay/recovery'
 import { CapacityProvider, captureCapacity, closedCapacity } from './capacity'
@@ -23,12 +23,20 @@ import { WorkQueue } from './execution/work-queue'
 
 export interface ListenerBackend extends PoolBackend {
   readonly scaleSets: ActionsScaleSets
-  scaleSetAuthority(signal: AbortSignal): Promise<ReadonlySet<string>>
+  scaleSetAuthority(signal: AbortSignal, purpose?: 'open'): Promise<ReadonlySet<string>>
   close(): Promise<void>
 }
 export type ListenerEvent =
   | WorkerEvent
   | ScaleSetEvent
+  | { event: 'ci-listener-inbox'; level: 'info'; queued: number; elapsedMs: number }
+  | {
+      event: 'ci-listener-discovery'
+      level: 'info'
+      stage: 'index' | 'catalog'
+      installation?: number
+      elapsedMs: number
+    }
   | {
       event: 'ci-job-notification'
       level: 'info'
@@ -52,6 +60,9 @@ export interface ListenerHost {
   /** Permanently retire background discovery/replay and their local handles. */
   close?(): Promise<void>
 }
+function lostOwnership(error: unknown): boolean {
+  return error instanceof LeaseLost || isOwnerSnapshotConflict(error)
+}
 interface Runtime {
   sets?: ScaleSetController
   workersRestored?: boolean
@@ -59,8 +70,9 @@ interface Runtime {
   pool: WorkerPool
 }
 interface Session {
+  reportScaleSet(error: unknown, context: ScaleSetFailure): void
   setWork: ScaleSetWork
-  savedSets?: Map<string, string[]>
+  savedSets?: Map<string, SavedScaleSets>
   planning: WorkQueue
   execution: WorkQueue
   lease: ExecutionLease
@@ -69,6 +81,9 @@ interface Session {
   current: Map<string, ExecutionScope>
   discoveryAt: number
   discoveryPending: boolean
+  discoveryChanged?: boolean
+  waitingForDiscovery?: boolean
+  unresolved?: ReadonlyMap<string, number>
 }
 export interface ListenerOptions {
   state: ListenerState
@@ -88,6 +103,7 @@ export class Listener {
   private running = false
   private readonly retiring = new Set<Runtime>()
   private wake?: () => void
+  private receivedDuringCycle = false
   constructor(private readonly options: ListenerOptions) {
     this.journal = new ExecutionJournal(options.state)
     this.credentials = new CredentialCollector(options.state)
@@ -127,6 +143,7 @@ export class Listener {
         status: captured.observation.status,
         result,
       })
+    if (result === 'stored') this.receivedDuringCycle = true
     this.wake?.()
     return result
   }
@@ -163,11 +180,18 @@ export class Listener {
           )
           await this.retireKnown()
           const lease = await this.options.state.acquire(randomUUID(), this.timing.leaseMs)
-          if (lease) await this.session(lease, signal, retireDeployment)
+          if (lease) {
+            const loss = await this.session(lease, signal, retireDeployment)
+            if (loss && !signal.aborted && !superseded)
+              this.options.host.report(loss.error, 'scale-set-session', loss.context)
+          }
         } catch (error) {
           if (signal.aborted && error instanceof AggregateError) throw error
-          if (!signal.aborted) this.options.host.report(error, 'listener-session')
+          // retireSession checks the deployment in a fresh transaction after the old snapshot rolls back.
+          if (!signal.aborted && !(superseded && lostOwnership(error)))
+            this.options.host.report(error, 'listener-session')
         }
+        if (superseded) break
         if (!signal.aborted) await this.wait(signal)
       }
     } finally {
@@ -216,17 +240,22 @@ export class Listener {
     lease: ExecutionLease,
     external: AbortSignal,
     retireDeployment: () => Promise<void>,
-  ): Promise<void> {
+  ): Promise<{ error: unknown; context: ScaleSetFailure } | void> {
+    let lostSetContext: ScaleSetFailure | undefined
     const stop = new AbortController(),
       signal = AbortSignal.any([external, stop.signal]),
-      report = (operation: string) => (error: unknown) => {
-        if (error instanceof LeaseLost && !signal.aborted) {
-          renewalError = error
+      report = (operation: string) => (error: unknown, context?: ScaleSetFailure) => {
+        if (context && (context.stage === 'close' || !lostOwnership(error)))
+          return this.options.host.report(error, operation, context)
+        if (signal.aborted) return
+        if (lostOwnership(error)) {
+          lostSetContext = context
+          stopError = error
           stop.abort()
-        }
-        if (!signal.aborted || error instanceof LeaseLost) this.options.host.report(error, operation)
+        } else this.options.host.report(error, operation)
       },
       session: Session = {
+        reportScaleSet: report('scale-set-session'),
         setWork: new ScaleSetWork(),
         planning: new WorkQueue(8, report('label-capacity-balance')),
         execution: new WorkQueue(32, report('allocation-work')),
@@ -237,7 +266,7 @@ export class Listener {
         discoveryAt: 0,
         discoveryPending: false,
       }
-    let renewalError: unknown, failure: unknown
+    let stopError: unknown, failure: unknown
     let failed = false
     const renewal = (async () => {
       try {
@@ -247,29 +276,33 @@ export class Listener {
         }
       } catch (error) {
         if (!signal.aborted) {
-          renewalError = error
+          stopError = error
           stop.abort()
-          this.options.host.report(error, 'listener-renewal')
+          if (!lostOwnership(error)) this.options.host.report(error, 'listener-renewal')
         }
       }
     })()
     try {
       while (!signal.aborted) {
         try {
+          this.receivedDuringCycle = false
+          session.discoveryChanged = false
           await this.cycle(session, signal)
           try {
             await this.credentials.step(lease)
           } catch (error) {
-            if (error instanceof LeaseLost) throw error
+            if (lostOwnership(error)) throw error
             this.options.host.report(error, 'credential-collection')
           }
         } catch (error) {
-          if (error instanceof LeaseLost) throw error
+          if (lostOwnership(error)) throw error
           if (!signal.aborted) this.options.host.report(error, 'listener-cycle')
         }
-        if (!signal.aborted) await this.wait(signal)
+        // A webhook or catalog can arrive after the snapshot but before wait installs its callback.
+        if (!signal.aborted && !this.receivedDuringCycle && !(session.waitingForDiscovery && session.discoveryChanged))
+          await this.wait(signal)
       }
-      if (renewalError) throw renewalError
+      if (stopError) throw stopError
     } catch (error) {
       failure = error
       failed = true
@@ -290,6 +323,8 @@ export class Listener {
         failed = true
       }
     }
+    // Retirement checks the generation after the failed transaction has rolled back.
+    if (lostSetContext && failure === stopError) return { error: failure, context: lostSetContext }
     if (failed) throw failure
   }
   private async retireSession(retireDeployment: () => Promise<void>): Promise<void> {
@@ -354,8 +389,12 @@ export class Listener {
     session.recoveryAfter = recovery.after
     signal.throwIfAborted()
     this.options.host.recovery?.step(lease, signal)
-    const records = await this.options.state.recover(lease, 100000, ['notice/', 'wake/'])
+    const first = session.setWork.inboxRead === 0
+    const started = first ? Date.now() : 0
+    if (!first) session.setWork.inboxRead++
+    const records = await this.options.state.recover(lease, 100000, first ? ['wake/'] : ['notice/', 'wake/'])
     const wakes = records.filter((row) => row.key.startsWith('wake/'))
+    const settled = new Set<StateRecord>()
     for (const row of wakes) this.validateWake(row)
     const inventory = wakes.filter((row) => {
         const hint = row.payload as { installationId: number; accountId: number; repositoryId: number }
@@ -374,6 +413,13 @@ export class Listener {
       const discovery = await this.options.host
           .discover({ ...lease }, signal, {
             refresh,
+            onProgress: (stage, elapsedMs, installation) => {
+              if (signal.aborted) return
+              session.discoveryChanged = true
+              if (session.waitingForDiscovery) this.wake?.()
+              if (stage === 'index' || session.waitingForDiscovery)
+                this.observe({ event: 'ci-listener-discovery', level: 'info', stage, elapsedMs, installation })
+            },
             wakes: inventory.map((row) => {
               const hint = row.payload as { installationId: number; accountId: number; repositoryId: number }
               return {
@@ -387,15 +433,14 @@ export class Listener {
           })
           .catch(async (error) => {
             signal.throwIfAborted()
-            if (error instanceof LeaseLost || error instanceof StateConflict || error instanceof StateCorrupt)
-              throw error
+            if (lostOwnership(error) || error instanceof StateConflict || error instanceof StateCorrupt) throw error
             for (const { record, scope } of recovery.rows) {
               let runtime: Runtime
               try {
                 runtime = await this.runtime(session, record.key, scope)
               } catch (failure) {
                 signal.throwIfAborted()
-                if (failure instanceof LeaseLost || failure instanceof StateCorrupt) throw failure
+                if (lostOwnership(failure) || failure instanceof StateCorrupt) throw failure
                 this.options.host.report(failure, 'scope-backend')
                 continue
               }
@@ -447,7 +492,7 @@ export class Listener {
           }
           next.set(key, scope)
         } catch (error) {
-          if (error instanceof LeaseLost || error instanceof StateCorrupt || error instanceof StateConflict) throw error
+          if (lostOwnership(error) || error instanceof StateCorrupt || error instanceof StateConflict) throw error
           rejected.add(scope.binding)
           this.options.host.report(error, 'scope-definition')
         }
@@ -455,6 +500,7 @@ export class Listener {
       for (const [key, scope] of next) if (rejected.has(scope.binding)) next.delete(key)
       session.current = next
       session.discoveryPending = discovery.pending
+      session.unresolved = discovery.ready ? new Map() : discovery.unresolved
       if (refresh) session.discoveryAt = Date.now() + this.timing.discoveryMs
       for (const completed of discovery.completed) {
         const wake = inventory.find((row) => row.key === completed.key && row.version === completed.version)
@@ -467,10 +513,30 @@ export class Listener {
         )
           throw new StateCorrupt()
         await this.settle(lease, wake)
+        settled.add(wake)
       }
     }
     session.savedSets ??= await ScaleSetController.recover(this.options.state, lease)
-    const jobs = records.filter((row) => row.key.startsWith('notice/')).map(pendingJob)
+    // Startup discovery can overlap a queued webhook delivered to another replica.
+    // Take the first job snapshot as late as possible, before opening recovered sessions.
+    let queued = records.filter((row) => row.key.startsWith('notice/'))
+    if (first) {
+      session.setWork.inboxRead++
+      queued = await this.options.state.recover(lease, 100000, ['notice/'])
+      if (wakes.length + queued.length > 100000) throw new StateCorrupt()
+      this.observe({
+        event: 'ci-listener-inbox',
+        level: 'info',
+        queued: queued.length,
+        elapsedMs: Date.now() - started,
+      })
+    }
+    const jobs = queued.map(pendingJob)
+    session.waitingForDiscovery =
+      session.discoveryPending &&
+      (inventory.some(({ payload }) => object(payload) && positive(payload.repositoryId)) ||
+        (jobs.length > 0 && !session.current.size) ||
+        recovery.rows.some(({ record }) => !session.current.has(record.key)))
     const scopes = new Map(recovery.rows.map((row) => [row.record.key, row.scope]))
     const recovering = new Set(scopes.keys())
     for (const key of [...session.savedSets.keys(), ...session.runtimes.keys()]) {
@@ -488,28 +554,24 @@ export class Listener {
           for (const job of jobs) {
             if (!matches(scope, job)) continue
             const row = job.record
-            const labels = object(row.payload) ? row.payload.labels : undefined
-            const selection =
-              Array.isArray(labels) && labels.every((label): label is string => typeof label === 'string')
-                ? selectRunnerLabels(labels, this.worker.labels)
-                : undefined
-            if (selection) notices.push({ row, label: selection.label })
+            const label = noticeLabel(row, this.worker.labels)
+            if (label) notices.push({ row, label })
             else await this.settle(lease, row)
           }
         }
-        const saved = session.savedSets?.get(key) ?? []
-        if (!recovering.has(key) && !saved.length && !notices.length && !session.runtimes.has(key)) continue
+        const saved = session.savedSets?.get(key)
+        if (!recovering.has(key) && !saved && !notices.length && !session.runtimes.has(key)) continue
         const runtime = await this.runtime(session, key, scope)
         await this.scheduleScaleSets(session, key, scope, runtime, notices, saved, signal, recovering.has(key))
       } catch (error) {
         signal.throwIfAborted()
-        if (error instanceof LeaseLost || error instanceof StateCorrupt) throw error
+        if (lostOwnership(error) || error instanceof StateCorrupt) throw error
         this.options.host.report(error, 'scope-backend')
       }
     }
     signal.throwIfAborted()
     for (const wake of wakes)
-      if (object(wake.payload) && positive(wake.payload.repositoryId)) {
+      if (!settled.has(wake) && object(wake.payload) && positive(wake.payload.repositoryId)) {
         const hint = wake.payload
         if (
           [...session.current.values()].some(
@@ -538,11 +600,14 @@ export class Listener {
     scope: ExecutionScope,
     runtime: Runtime,
     notices: readonly { row: StateRecord; label: string }[],
-    saved: readonly string[],
+    saved: SavedScaleSets | undefined,
     signal: AbortSignal,
     recovering: boolean,
   ) {
     const current = session.current.has(key)
+    // An incomplete inventory permits recovery of existing Boxes but cannot prove revocation.
+    const drain =
+      !current && session.unresolved !== undefined && session.unresolved.get(scope.binding) !== scope.generation
     const policy = (signal: AbortSignal) => this.options.capacity.resolve({ scope, lease: session.lease, signal })
     if (current && !runtime.sets) {
       const backend = runtime.backend
@@ -556,12 +621,12 @@ export class Listener {
         {
           service: backend.scaleSets,
           charged: (id) => runtime.pool.chargedInSet(id),
-          creationReady: (label) => runtime.pool.creationReady(label),
+          creationReady: (label) => !backend.creationRejection?.() && runtime.pool.creationReady(label),
           releaseSupply: (row) => runtime.pool.releaseSupply(row),
           authority: backend.scaleSetAuthority.bind(backend),
           policy,
           observe: (event) => this.observe(event),
-          report: (error, context) => this.options.host.report(error, 'scale-set-session', context),
+          report: session.reportScaleSet,
           wake: () => this.wake?.(),
         },
         signal,
@@ -575,13 +640,21 @@ export class Listener {
       session.savedSets = undefined
     }
     if (current && runtime.sets) {
-      for (const label of saved) runtime.sets.restoreLabel(label)
-      session.savedSets?.delete(key)
+      // Observe the first snapshot before opening a recovered session, even if worker recovery blocks.
+      const rejection = runtime.backend.creationRejection?.()
+      runtime.sets.observe(rejection ? [] : notices)
+      for (const label of saved?.active ?? []) runtime.sets.restoreLabel(label)
       if (recovering && !runtime.workersRestored) {
         await runtime.sets.restoreWorkers()
         runtime.workersRestored = true
       }
-      runtime.sets.observe(notices)
+      if (saved) {
+        runtime.sets.restoreIdle(saved.idle)
+        session.savedSets?.delete(key)
+      }
+      if (rejection) {
+        for (const { row } of notices) await rejectQueuedJob(this.options.state, session.lease, row, rejection)
+      }
     }
     const targets = runtime.sets?.targets() ?? []
     const demand = targets.some((target) => target.assigned > 0)
@@ -590,7 +663,7 @@ export class Listener {
     if (!activity.active && !demand) return
     session.planning.enqueue(
       key,
-      JSON.stringify([current, activity.record.version, ...targets.map((target) => target.check.version)]) +
+      JSON.stringify([current, drain, activity.record.version, ...targets.map((target) => target.check.version)]) +
         activity.activity.version,
       async () => {
         let capacity = closedCapacity
@@ -599,7 +672,7 @@ export class Listener {
             capacity = captureCapacity(await policy(signal))
           } catch (error) {
             signal.throwIfAborted()
-            if (error instanceof LeaseLost) throw error
+            if (lostOwnership(error)) throw error
             this.options.host.report(error, 'scale-set-capacity')
           }
         }
@@ -608,7 +681,7 @@ export class Listener {
           targets,
           capacity,
           signal,
-          current ? undefined : { key: activity.record.key, version: activity.record.version },
+          drain ? { key: activity.record.key, version: activity.record.version } : undefined,
         )
       },
     )

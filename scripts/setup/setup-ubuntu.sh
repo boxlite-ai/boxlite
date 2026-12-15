@@ -40,7 +40,7 @@ apt_installed() {
 # successfully after failed index downloads, then package install fails later.
 apt_get() {
     run_with_sudo apt-get \
-        -o Acquire::Retries="${APT_RETRIES:-5}" \
+        -o Acquire::Retries="${APT_RETRIES:-3}" \
         -o Acquire::http::Timeout="${APT_TIMEOUT:-30}" \
         -o Acquire::https::Timeout="${APT_TIMEOUT:-30}" \
         "$@"

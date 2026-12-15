@@ -170,6 +170,7 @@ flowchart LR
     t_imgevent ==>|"fromVersionId, toVersionId"| t_imgver
 
     t_orguser -.->|"userId"| t_user
+    t_org -.->|"referredByOrganizationId"| t_org
     t_apikey -.->|"organizationId, userId"| t_org
     t_webhook -.->|"organizationId"| t_org
     t_audit -.->|"organizationId"| t_org
@@ -202,8 +203,8 @@ the most widely joined column in the system — is a bare `uuid` or
 
 The practical consequence: deleting an `organization` row cascades its roles,
 users, invitations, and role assignments, and leaves its boxes, API
-keys, audit entries, regions, volumes, and usage history pointing at an id
-that no longer resolves.
+keys, audit entries, regions, volumes, usage history, and the organizations it
+referred pointing at an id that no longer resolves.
 
 | From                                     | Column(s)                    | To                             | Enforcement | On delete |
 | ---------------------------------------- | ---------------------------- | ------------------------------ | ----------- | --------- |
@@ -225,6 +226,7 @@ that no longer resolves.
 | `image_tag_event`                        | `fromVersionId`              | `image_version.id`             | foreign key | `RESTRICT` |
 | `image_tag_event`                        | `toVersionId`                | `image_version.id`             | foreign key | `RESTRICT` |
 | `organization_user`                      | `userId`                     | `user.id`                      | application | — |
+| `organization`                           | `referredByOrganizationId`   | `organization.id`              | application | retained |
 | `api_key`                                | `organizationId`, `userId`   | `organization.id`, `user.id`   | application | — |
 | `webhook_initialization`                 | `organizationId`             | `organization.id`              | application | — |
 | `audit_log`                              | `organizationId`             | `organization.id`              | application | — |
@@ -272,7 +274,7 @@ state inline.
 | Column | Type | Notes |
 | ------ | ---- | ----- |
 | `id` | `uuid` | primary key |
-| `referralCode` | `character varying(10)` | nullable, unique (`organization_referral_code_uq`), retained for older API instances through the rollback window |
+| `referredByOrganizationId` | `uuid` | nullable; inviting organization ID resolved from `X-BoxLite-Referral-Code` when sign-up creates the default organization |
 | `name` | `character varying` | |
 | `createdBy` | `character varying` | |
 | `telemetryEnabled` | `boolean` | default `true` |
@@ -296,6 +298,9 @@ state inline.
 | `boxLimitedNetworkEgress` | `boolean` | default `false` |
 | `experimentalConfig` | `jsonb` | nullable |
 | `createdAt` / `updatedAt` | `timestamptz` | |
+
+The partial index `organization_referred_by_organization_idx` covers organizations with
+a non-null `referredByOrganizationId`. Deleting the inviter preserves the recorded ID.
 
 ### `organization_activation_facts`
 
@@ -509,6 +514,13 @@ index instead of a scan. `enforceInvariants()` on the entity re-derives
 `pending` on every write, and nulls `runnerId` once a box reaches `destroyed`
 or `archived`.
 
+`creationAdmission` is independent of lifecycle state. Pending/rejected rows remain
+available for control-plane diagnosis and compensation, but proxy, WebSocket attach,
+and tunnel creation reject them. Admission transitions are conditional UPDATEs and
+invalidate Box lookup variants. Rejected rows are soft-deleted by the compensation
+worker after no PENDING or IN_PROGRESS job remains for the Box (any lifecycle job —
+create, start, checkpoint restore, stop, destroy — holds the soft delete off).
+
 | Column | Type | Notes |
 | ------ | ---- | ----- |
 | `id` | `character varying(12)` | primary key |
@@ -525,8 +537,12 @@ or `archived`.
 | `state` | `enum` | 13 values, default `unknown` |
 | `desiredState` | `enum` | `started` \| `stopped` \| `destroyed` \| `resized` |
 | `pending` | `boolean` | default `false` |
+| `creationAdmission` | `text` | `pending` \| `admitted` \| `rejected`; existing rows default `admitted` |
+| `creationAdmissionReason` | `text` | nullable rejection reason |
+| `creationAdmissionUpdatedAt` | `timestamptz` | nullable; speculative insertion stamps it, admission transitions update it with the PostgreSQL clock (`now()`), other inserts leave it null |
 | `recoverable` | `boolean` | default `false` |
 | `errorReason` | `character varying` | nullable |
+| `runnerReported` | `boolean` | default `false`; whose words `errorReason` carries. `true` marks the runner's own failure report (its `recoverable` claim travels verbatim); `false` marks a failure this control plane hit while answering the runner. The create-completion recovery keys on the false side: a runner-reported failure never recovers |
 | `cpu` | `double precision` | default `2`; CPU allocation in cores, precision `0.001` |
 | `gpu` | `integer` | default `0` |
 | `mem` | `integer` | default `4`; compatibility GiB ceiling |
@@ -574,7 +590,9 @@ after the owning App or environment is purged.
 
 **Partial indexes:** `(runnerId, state, desiredState)` where `pending = false`
 · `(id)` where `pending = true` · `(id)` where
-`state NOT IN ('destroyed','archived')`.
+`state NOT IN ('destroyed','archived')` · `(creationAdmission,
+creationAdmissionUpdatedAt, id)` where `creationAdmission <> 'admitted' AND
+state <> 'destroyed'`, created concurrently and unconditionally.
 
 **GIN indexes:** `labels` and `volumes`, both `jsonb_path_ops`.
 
@@ -937,6 +955,7 @@ A unit of work handed to exactly one runner. Optimistic-locked through
 | `resultMetadata`          | `character varying` | nullable; JSON text                                   |
 | `traceContext`            | `jsonb`             | nullable                                              |
 | `errorMessage`            | `text`              | nullable                                              |
+| `directDispatching`       | `boolean`           | default `false`; a direct CREATE_BOX dispatch is inserted IN_PROGRESS before its POST resolves, and while the flag is set the row stays invisible to the startup recovery listing. Every dispatch exit (the intake's 202, an ambiguous outcome, or the fallback requeue) clears it in the same UPDATE. Polled jobs never set it |
 | `startedAt`               | `timestamptz`       | nullable                                              |
 | `completedAt`             | `timestamptz`       | nullable                                              |
 | `createdAt` / `updatedAt` | `timestamptz`       |                                                       |

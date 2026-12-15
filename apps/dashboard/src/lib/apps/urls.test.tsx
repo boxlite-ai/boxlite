@@ -75,7 +75,7 @@ function detail(url: string | null = null): AppDetail {
           label: 'GitHub',
           status: 'ready',
           declared: true,
-          redirectUri: 'https://api.example.test/auth/callback/github',
+          redirectUri: 'https://api.example.test/api/apps/auth/callback/github',
           keys: 'shared',
           clientId: null,
           managedAvailable: true,
@@ -172,6 +172,8 @@ describe('cloud App URL availability', () => {
     render()
     await settled()
     expect(host.querySelector('h1')?.textContent).toBe('Applet')
+    const guide = host.querySelector('header a[href="https://boxlite.ai/agent.applet.md"]')
+    expect(guide?.textContent).toBe('Applet agent guide')
     expect(host.textContent).toContain('New app')
     const link = host.querySelector<HTMLAnchorElement>('a[aria-label="Open demo"]')!
     expect(link.getAttribute('href')).toBe('/dashboard/apps/demo')

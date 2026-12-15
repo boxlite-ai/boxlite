@@ -114,6 +114,7 @@ struct Delivery {
     code: Option<BoxliteErrorCode>,
     message: String,
     status: Option<StatusSeen>,
+    usage_json: Option<String>,
 }
 
 impl Delivery {
@@ -122,6 +123,7 @@ impl Delivery {
             code: None,
             message: String::new(),
             status: None,
+            usage_json: None,
         }
     }
 }
@@ -161,16 +163,55 @@ extern "C" fn record_status(status: *mut CSshStatus, error: *mut FFIError, user_
     }
 }
 
-extern "C" fn record_unsupported_usage(
-    json: *mut c_char,
-    error: *mut FFIError,
-    user_data: *mut c_void,
-) {
-    assert!(json.is_null());
+extern "C" fn record_usage(json: *mut c_char, error: *mut FFIError, user_data: *mut c_void) {
     unsafe {
         let delivery = &mut *user_data.cast::<Delivery>();
         delivery.code = Some((*error).code);
+        delivery.message = owned_string((*error).message);
+        if !json.is_null() {
+            delivery.usage_json = Some(owned_string(json));
+            boxlite_free_string(json);
+        }
     }
+}
+
+#[test]
+fn ssh_usage_free_cancels_a_native_read_waiting_for_its_first_batch() {
+    use futures::StreamExt;
+
+    let box_ = SshBox::on_rest_server(&[BOX_RUNNING]);
+    let (entered, started) = mpsc::channel();
+    let (alive, dropped) = mpsc::channel::<()>();
+    let stream = futures::stream::once(async move {
+        let _alive = alive;
+        entered.send(()).unwrap();
+        std::future::pending().await
+    });
+    let reader = Box::into_raw(Box::new(crate::ssh::RunnerSshUsageReader::new(
+        stream.boxed(),
+    )));
+    let mut error = FFIError::default();
+    // No batch can complete. The channel closes only when the native stream is dropped.
+    extern "C" fn unused(_: *mut c_char, _: *mut FFIError, _: *mut c_void) {}
+    let code = unsafe {
+        boxlite_internal_runner_ssh_watch_next(
+            box_.box_handle,
+            reader,
+            Some(unused),
+            ptr::null_mut(),
+            &mut error,
+        )
+    };
+    assert_eq!(code, BoxliteErrorCode::Ok);
+    started
+        .recv_timeout(Duration::from_secs(2))
+        .expect("native stream was never polled");
+    unsafe { boxlite_internal_runner_ssh_watch_free(reader) };
+    assert_eq!(
+        dropped.recv_timeout(Duration::from_secs(2)),
+        Err(mpsc::RecvTimeoutError::Disconnected),
+        "free must drop the pending native stream while the runtime is still alive"
+    );
 }
 
 #[test]
@@ -179,17 +220,67 @@ fn ssh_usage_on_rest_reports_unsupported_via_drain() {
     let delivery = box_.deliver(|user_data, error| unsafe {
         boxlite_internal_runner_ssh_take_usage(
             box_.box_handle,
-            Some(record_unsupported_usage),
+            Some(record_usage),
             user_data,
             error,
         )
     });
     assert_eq!(delivery.code, Some(BoxliteErrorCode::Unsupported));
+    assert!(delivery.usage_json.is_none());
     assert_eq!(
         box_.requests_received().len(),
         1,
         "only the initial box lookup reaches REST"
     );
+}
+
+#[test]
+fn ssh_usage_watch_on_rest_delivers_unsupported_to_the_callback() {
+    let box_ = SshBox::on_rest_server(&[BOX_RUNNING]);
+    let reader = unsafe { boxlite_internal_runner_ssh_watch(box_.box_handle) };
+    assert!(!reader.is_null());
+    let delivery = box_.next_usage(reader);
+    unsafe { boxlite_internal_runner_ssh_watch_free(reader) };
+
+    assert_eq!(delivery.code, Some(BoxliteErrorCode::Unsupported));
+    assert!(delivery.usage_json.is_none());
+}
+
+#[test]
+fn ssh_usage_watch_delivers_batch_json_then_reports_end_of_stream() {
+    use futures::StreamExt;
+
+    let box_ = SshBox::on_rest_server(&[BOX_RUNNING]);
+    let id = "12a9cf44-a1a2-4e09-9eb1-44ec192c5d2e";
+    let batch = boxlite::SshUsageBatch {
+        events: vec![boxlite::SshUsageEvent {
+            id: id.into(),
+            occurred_at_ms: 1234,
+        }],
+        dropped_total: 2,
+    };
+    let stream = futures::stream::iter([Ok(batch)]).boxed();
+    let reader = Box::into_raw(Box::new(crate::ssh::RunnerSshUsageReader::new(stream)));
+    let first = box_.next_usage(reader);
+    let end = box_.next_usage(reader);
+    unsafe { boxlite_internal_runner_ssh_watch_free(reader) };
+
+    assert_eq!(first.code, Some(BoxliteErrorCode::Ok));
+    let json: serde_json::Value = serde_json::from_str(&first.usage_json.unwrap()).unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!({
+            "events": [{"id": id, "occurred_at_ms": 1234}],
+            "dropped_total": 2,
+        })
+    );
+    assert_eq!(end.code, Some(BoxliteErrorCode::Rpc));
+    assert!(
+        end.message.contains("SSH usage stream ended"),
+        "{}",
+        end.message
+    );
+    assert!(end.usage_json.is_none());
 }
 
 /// Drain until `ready` holds; panics with `what` after ~20s.
@@ -282,6 +373,18 @@ impl SshBox {
     fn status(&self) -> Delivery {
         self.deliver(|user_data, error| unsafe {
             boxlite_box_ssh_status(self.box_handle, Some(record_status), user_data, error)
+        })
+    }
+
+    fn next_usage(&self, reader: *mut crate::ssh::RunnerSshUsageReader) -> Delivery {
+        self.deliver(|user_data, error| unsafe {
+            boxlite_internal_runner_ssh_watch_next(
+                self.box_handle,
+                reader,
+                Some(record_usage),
+                user_data,
+                error,
+            )
         })
     }
 
@@ -686,7 +789,7 @@ fn null_pointers_and_callbacks_are_refused_before_queueing() {
     let code = unsafe {
         boxlite_internal_runner_ssh_take_usage(
             ptr::null_mut(),
-            Some(record_unsupported_usage),
+            Some(record_usage),
             ptr::null_mut(),
             &mut error,
         )

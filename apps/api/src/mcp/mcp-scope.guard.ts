@@ -10,9 +10,6 @@ import { McpAuthMetadata } from './mcp-auth-metadata'
 import { MCP_OAUTH_OPERATIONS, mcpOAuthScopes } from './mcp-oauth-policy'
 import { McpTools } from './mcp-tools'
 
-/** Tools that run no catalog operation. */
-const CATALOG_READ_TOOLS = new Set(['list_api_endpoints', 'get_api_endpoint_schema'])
-
 /**
  * The one scope check for OAuth callers, before any tool runs. An operation off
  * the OAuth allowlist is refused outright; one whose route needs a permission the
@@ -53,13 +50,8 @@ export class McpScopeGuard implements CanActivate {
 export function calledOperations(body: unknown): string[] {
   const ids: string[] = []
   for (const message of [body].flat()) {
-    const { method, params } = (message ?? {}) as { method?: unknown; params?: { name?: unknown; arguments?: unknown } }
-    if (method !== 'tools/call' || typeof params?.name !== 'string' || CATALOG_READ_TOOLS.has(params.name)) continue
-    if (params.name === 'read_api_endpoint' || params.name === 'write_api_endpoint') {
-      ids.push(String((params.arguments as { operationId?: unknown } | undefined)?.operationId))
-    } else {
-      ids.push(params.name)
-    }
+    const { method, params } = (message ?? {}) as { method?: unknown; params?: { name?: unknown } }
+    if (method === 'tools/call' && typeof params?.name === 'string') ids.push(params.name)
   }
   return ids
 }

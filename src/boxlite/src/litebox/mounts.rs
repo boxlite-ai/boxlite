@@ -1,4 +1,5 @@
-//! Persistent host directory mounts for local Linux x86_64 native boxes.
+//! Persistent mounts for local Linux x86_64 native boxes: host directories
+//! and managed volumes.
 //!
 //! SQLite holds the declarations a box boots with and the last committed
 //! progress of its current VM. A running change also coordinates a shim export
@@ -24,17 +25,29 @@ use crate::runtime::backend::BoxBackend;
 #[cfg(all(test, feature = "native", target_os = "linux", target_arch = "x86_64"))]
 pub(crate) mod tests;
 
-/// A host directory and its destination in the container.
+/// A directory to deliver and its destination in the container: a host
+/// directory, or a managed volume of the local runtime.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MountRequest {
-    /// Host directory to deliver. A symbolic link is refused at open.
+pub struct MountOptions {
+    /// Host directory to deliver. A symbolic link is refused at open. Empty
+    /// when `managed_volume` is set; JSON for a volume may then omit it.
+    #[serde(default)]
     pub source: PathBuf,
     /// Absolute container path below `/`, without `..`. Missing directories
     /// are created; a path that has entries, or one reached through a symbolic
     /// link, is refused.
     pub target: PathBuf,
     /// Whether the container sees the directory read-only.
+    #[serde(default)]
     pub read_only: bool,
+    /// A managed volume instead of `source`, by its id. `add` also takes a
+    /// name and keeps the id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_volume: Option<String>,
+    /// A relative directory inside `managed_volume` instead of all of it.
+    /// Must be non-empty when set and only valid with `managed_volume`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sub_path: Option<String>,
 }
 
 /// Last committed state of a directory mount.
@@ -50,23 +63,51 @@ pub enum MountState {
     Detaching,
 }
 
+impl fmt::Display for MountState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Configured => "configured",
+            Self::Preparing => "preparing",
+            Self::Mounted => "mounted",
+            Self::Detaching => "detaching",
+        })
+    }
+}
+
+// SQLite retains the variant names; public mount details use lowercase states.
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "MountState", rename_all = "snake_case")]
+enum PublicMountState {
+    Configured,
+    Preparing,
+    Mounted,
+    Detaching,
+}
+
 /// A mount as callers see it. The identities the shim and the guest record stay internal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MountInfo {
-    /// Host directory the content comes from.
+    /// Host directory the content comes from. Empty for a managed volume.
     pub source: PathBuf,
     /// Container path the directory is visible at.
     pub target: PathBuf,
     /// Whether the container sees the directory read-only.
     pub read_only: bool,
+    /// The managed volume the content comes from, by its id, instead of `source`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_volume: Option<String>,
+    /// The relative directory inside `managed_volume` when mounted with a `sub_path`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sub_path: Option<String>,
     /// Where the mount is in its lifecycle.
+    #[serde(with = "PublicMountState")]
     pub state: MountState,
 }
 
 /// Last committed progress of one mount in one VM run.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct MountProgress {
-    pub request: MountRequest,
+    pub request: MountOptions,
     pub state: MountState,
     /// The request that owns the entry. A step of any other request leaves it alone.
     pub request_id: [u8; 16],
@@ -77,13 +118,15 @@ pub(crate) struct MountProgress {
     pub delivered_at_start: bool,
 }
 
-impl MountRequest {
+impl MountOptions {
     /// The request as callers see it in `state`.
     pub(crate) fn info(&self, state: MountState) -> MountInfo {
         MountInfo {
             source: self.source.clone(),
             target: self.target.clone(),
             read_only: self.read_only,
+            managed_volume: self.managed_volume.clone(),
+            sub_path: self.sub_path.clone(),
             state,
         }
     }
@@ -121,10 +164,11 @@ impl MountHandle {
         Self { backend }
     }
 
-    /// Save a directory declaration. A stopped box returns [`MountState::Configured`].
-    /// A running box returns [`MountState::Mounted`] after guest confirmation and commit.
-    pub async fn add(&self, request: MountRequest) -> BoxliteResult<MountInfo> {
-        self.backend.mount_add(request).await
+    /// Save a declaration, of a host directory or a managed volume. A stopped box
+    /// returns [`MountState::Configured`]. A running box returns [`MountState::Mounted`]
+    /// after guest confirmation and commit.
+    pub async fn add(&self, options: MountOptions) -> BoxliteResult<MountInfo> {
+        self.backend.mount_add(options).await
     }
 
     /// Remove the declaration at `target`. On a running box the guest detaches the

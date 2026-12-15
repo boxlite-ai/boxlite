@@ -235,3 +235,98 @@ impl PyExecution {
         "Execution(...)".to_string()
     }
 }
+
+/// Result of a synchronous, non-interactive command execution.
+#[pyclass(name = "SyncExecResult", get_all, frozen, eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PySyncExecResult {
+    pub(crate) exit_code: i32,
+    pub(crate) stdout: String,
+    pub(crate) stderr: String,
+    pub(crate) stdout_truncated: bool,
+    pub(crate) stderr_truncated: bool,
+    pub(crate) error_message: Option<String>,
+}
+
+impl From<boxlite::SyncExecResult> for PySyncExecResult {
+    fn from(res: boxlite::SyncExecResult) -> Self {
+        Self {
+            exit_code: res.exit_code,
+            stdout: res.stdout,
+            stderr: res.stderr,
+            stdout_truncated: res.stdout_truncated,
+            stderr_truncated: res.stderr_truncated,
+            error_message: res.error_message,
+        }
+    }
+}
+
+#[pymethods]
+impl PySyncExecResult {
+    #[new]
+    #[pyo3(signature = (exit_code, stdout, stderr, stdout_truncated=false, stderr_truncated=false, error_message=None))]
+    fn new(
+        exit_code: i32,
+        stdout: String,
+        stderr: String,
+        stdout_truncated: bool,
+        stderr_truncated: bool,
+        error_message: Option<String>,
+    ) -> Self {
+        Self {
+            exit_code,
+            stdout,
+            stderr,
+            stdout_truncated,
+            stderr_truncated,
+            error_message,
+        }
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "SyncExecResult(exit_code={}, stdout={:?}, stderr={:?}, stdout_truncated={}, stderr_truncated={}, error_message={:?})",
+            self.exit_code,
+            self.stdout,
+            self.stderr,
+            self.stdout_truncated,
+            self.stderr_truncated,
+            self.error_message
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PySyncExecResult;
+
+    #[test]
+    fn sync_exec_result_from_core_preserves_fields() {
+        let core = boxlite::SyncExecResult {
+            exit_code: 42,
+            stdout: "out".into(),
+            stderr: "err".into(),
+            stdout_truncated: true,
+            stderr_truncated: false,
+            error_message: Some("timed out".into()),
+        };
+
+        let py_res = PySyncExecResult::from(core);
+        assert_eq!(py_res.exit_code, 42);
+        assert_eq!(py_res.stdout, "out");
+        assert_eq!(py_res.stderr, "err");
+        assert!(py_res.stdout_truncated);
+        assert!(!py_res.stderr_truncated);
+        assert_eq!(py_res.error_message.as_deref(), Some("timed out"));
+    }
+
+    #[test]
+    fn sync_exec_result_new_and_equality() {
+        let a = PySyncExecResult::new(0, "ok".into(), "".into(), false, false, None);
+        let b = PySyncExecResult::new(0, "ok".into(), "".into(), false, false, None);
+        let c = PySyncExecResult::new(1, "ok".into(), "".into(), false, false, None);
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+        assert!(a.__repr__().contains("exit_code=0"));
+    }
+}

@@ -16,7 +16,7 @@ pub enum ControlReason {
     Unsupported,
     /// The operation is unavailable in the current lifecycle state.
     InvalidState,
-    /// The operation requires a device-less configuration.
+    /// The VM includes a device that does not support pause or snapshot.
     UnsupportedDevice,
     /// The operation did not complete before its deadline.
     DeadlineTimeout,
@@ -29,7 +29,7 @@ impl fmt::Display for ControlReason {
         f.write_str(match self {
             Self::Unsupported => "operation is unsupported on this host platform",
             Self::InvalidState => "invalid state",
-            Self::UnsupportedDevice => "operation requires a device-less VM",
+            Self::UnsupportedDevice => "the VM includes a device that does not support snapshots",
             Self::DeadlineTimeout => "vCPU acknowledgements are still incomplete",
             Self::TerminalOutcome => "the VM is stopping",
         })
@@ -266,6 +266,25 @@ impl error::Error for Error {
 impl From<boxlite_hypervisor::Error> for Error {
     fn from(source: boxlite_hypervisor::Error) -> Self {
         Self::Hypervisor(source)
+    }
+}
+
+#[cfg(any(test, target_arch = "x86_64"))]
+impl From<crate::virtio::worker::PauseError> for Error {
+    fn from(error: crate::virtio::worker::PauseError) -> Self {
+        use crate::virtio::worker::PauseError;
+        match error {
+            PauseError::Device { device, reason } => Self::VirtioDevice { device, reason },
+            PauseError::Unsupported { .. } => {
+                Self::VirtioWorker(io::Error::new(io::ErrorKind::Unsupported, error))
+            }
+            PauseError::Timeout { .. } => {
+                Self::VirtioWorker(io::Error::new(io::ErrorKind::TimedOut, error))
+            }
+            PauseError::ShutDown | PauseError::InvalidState(_) => {
+                Self::VirtioWorker(io::Error::other(error))
+            }
+        }
     }
 }
 

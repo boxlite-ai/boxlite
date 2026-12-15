@@ -17,7 +17,8 @@
 //! A device processes the descriptors available in its queues. A producer can
 //! replenish a queue while it drains, so queue size alone does not bound a call. The [`VirtQueues`] facade prepares and validates
 //! the queue set, tracks deferred chains and runs the notification drain;
-//! `save` and `restore` return [`SnapshotError::Unsupported`] until M8. Through
+//! `save` and `restore` snapshot and restore the split-virtqueue state via
+//! [`queue::QueueSnapshot`]. Through
 //! [`WorkerControl`] the transport prepares a worker generation before
 //! DRIVER_OK, starts it after activation, kicks it on QueueNotify and stops it
 //! before Status=0 resets the device, and it rejects queue-configuration writes
@@ -25,7 +26,10 @@
 
 use std::{fmt, io, sync::Arc};
 
+use serde::{Deserialize, Serialize};
+
 use self::{queue::VirtQueues, worker::VirtioWorkers};
+pub(crate) use crate::bus::{DeviceSnapshot, SnapshotSupport};
 use crate::{events::EventSender, memory::GuestMemoryView};
 
 pub(crate) mod blk;
@@ -67,15 +71,6 @@ pub(crate) struct DeviceSpec {
     pub(crate) queue_max: &'static [u16],
     /// Whether the host can save the device.
     pub(crate) snapshot: SnapshotSupport,
-}
-
-/// Host snapshot capability, not a guest virtio feature.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SnapshotSupport {
-    /// The device cannot be saved.
-    Unsupported,
-    /// The device can be saved after it is quiesced.
-    Stopped,
 }
 
 /// What a device constructor gets besides the chipset: the guest memory its
@@ -169,6 +164,11 @@ pub(crate) trait WorkerControl: Send + Sync {
 
     /// Closes a prepared generation that will not start.
     fn cancel_prepare(&self);
+
+    /// Returns the bitmap of pending queue notifications not yet consumed by
+    /// the worker, or [`SnapshotError::Unsupported`] if the runtime does not
+    /// expose snapshot kick state.
+    fn pending_kicks(&self) -> Result<u32, SnapshotError>;
 }
 
 /// The transport's interrupt and status handle, shared with the device and
@@ -267,15 +267,36 @@ impl fmt::Display for DeviceError {
 impl std::error::Error for DeviceError {}
 
 /// A snapshot encoding failure.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SnapshotError {
     /// The device does not support snapshots.
     Unsupported,
+    /// A queue still has deferred descriptor chains.
+    DeferredChains { queue: usize, count: usize },
+    /// The snapshot or device state is invalid.
+    InvalidState(&'static str),
+    /// Guest memory access failed during snapshot or restore.
+    Memory,
+    /// A device-level error occurred.
+    Device(DeviceError),
+    /// The device cannot be saved in its current state. The text says what blocks it.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    Refused(String),
 }
 
 impl fmt::Display for SnapshotError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("the device does not support snapshots")
+        match self {
+            Self::Unsupported => f.write_str("the device does not support snapshots"),
+            Self::DeferredChains { queue, count } => {
+                write!(f, "queue {queue} has {count} deferred descriptor chains")
+            }
+            Self::InvalidState(what) => write!(f, "invalid snapshot state: {what}"),
+            Self::Memory => f.write_str("guest memory snapshot error"),
+            Self::Device(err) => err.fmt(f),
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            Self::Refused(reason) => write!(f, "the device cannot be saved: {reason}"),
+        }
     }
 }
 
@@ -301,20 +322,47 @@ impl fmt::Display for EventError {
 
 impl std::error::Error for EventError {}
 
-/// A self-owned, versioned device state.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct DeviceSnapshot {
-    /// The state format identifier.
-    pub(crate) format: u32,
-    /// The state version within `format`.
-    pub(crate) version: u32,
-    /// The device-private payload.
-    pub(crate) payload: Vec<u8>,
+/// Canonical snapshot returned by an active [`VirtioDevice`].
+///
+/// The transport validates and persists `queues` as the single source of truth
+/// for active queue state, so device payloads do not duplicate queue metadata.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct VirtioDeviceSnapshot {
+    /// Canonical per-queue state, one entry per `DeviceSpec::queue_max` slot.
+    pub(crate) queues: Vec<queue::QueueSnapshot>,
+    /// The device-private state.
+    pub(crate) device: DeviceSnapshot,
 }
 
 /// The resources a restored device receives from the transport.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct RestoreContext;
+pub(crate) struct RestoreContext {
+    /// The guest memory view the queues address.
+    pub(crate) memory: GuestMemoryView,
+    /// The canonical queues already validated and restored by the transport.
+    pub(crate) queues: VirtQueues,
+    /// The transport's interrupt and status handle.
+    pub(crate) interrupt: Arc<dyn VirtioInterrupt>,
+    /// The generation's registrar for backend sources; the device stores it.
+    pub(crate) events: Arc<dyn EventRegistrar>,
+    /// The workers' poller waker; the device stores it.
+    pub(crate) waker: Waker,
+    /// The run thread's sender for fatal device failures.
+    pub(crate) sender: EventSender,
+}
+
+impl RestoreContext {
+    /// Builds an [`ActivationContext`] from this restore context.
+    pub(crate) fn into_activation(self) -> ActivationContext {
+        ActivationContext {
+            memory: self.memory,
+            queues: self.queues,
+            interrupt: self.interrupt,
+            events: self.events,
+            waker: self.waker,
+            sender: self.sender,
+        }
+    }
+}
 
 /// One virtio device.
 pub(crate) trait VirtioDevice: Send {
@@ -349,21 +397,51 @@ pub(crate) trait VirtioDevice: Send {
     /// exceed the worker's stop timeout.
     fn on_event(&mut self, event: DeviceEvent) -> Result<(), DeviceError>;
 
+    /// Whether the device supports reversible worker pause and resume.
+    ///
+    /// Defaults to `true` when [`DeviceSpec::snapshot`] is
+    /// [`SnapshotSupport::Stopped`]; devices that support pause/resume without
+    /// snapshot persistence may override this to return `true`.
+    fn supports_pause(&self) -> bool {
+        self.spec().snapshot == SnapshotSupport::Stopped
+    }
+
     /// Performs device-specific cleanup after vCPUs and event dispatch stop,
     /// while guest RAM is still registered. The default succeeds without
     /// draining queues or flushing backends. Repeated calls must be harmless;
     /// activation stays available for [`Self::resume`] until reset or drop.
     /// Success does not establish snapshot support.
+    ///
+    /// Returning [`DeviceError::Unsupported`] during worker pause is non-fatal
+    /// and rolls back earlier slots to running; devices must only return
+    /// `Unsupported` before mutating or partially tearing down state.
     fn quiesce(&mut self) -> Result<(), DeviceError> {
         Ok(())
     }
 
-    /// Returns a stable state; only valid after [`Self::quiesce`].
-    fn save_state(&self) -> Result<DeviceSnapshot, SnapshotError> {
+    /// Returns a stable state and canonical queue snapshot; only valid after
+    /// [`Self::quiesce`].
+    fn save_state(&self) -> Result<VirtioDeviceSnapshot, SnapshotError> {
         Err(SnapshotError::Unsupported)
     }
 
-    /// Restores a device built for this state.
+    /// The largest device payload the transport restores on top of its own
+    /// allowance. A device that accepts large states returns its bound; the
+    /// transport adds the bytes its envelope needs.
+    fn max_snapshot_payload_bytes(&self) -> usize {
+        0
+    }
+
+    /// Whether a snapshot of this device is valid only once the driver has
+    /// activated it. The transport refuses to save or restore such a device
+    /// while it is inactive, because the device keeps resources a cold
+    /// restore must reattach.
+    fn snapshot_requires_activation(&self) -> bool {
+        false
+    }
+
+    /// Restores a device built for this state, using the canonical queues
+    /// already validated and restored by the transport in `ctx.queues`.
     fn restore_state(
         &mut self,
         _state: DeviceSnapshot,
@@ -373,6 +451,9 @@ pub(crate) trait VirtioDevice: Send {
     }
 
     /// Re-arms notification sources after a pause or restore.
+    ///
+    /// Returning [`DeviceError::Unsupported`] after a successful
+    /// [`Self::quiesce`] is fatal because the quiesced device could not re-arm.
     fn resume(&mut self) -> Result<(), DeviceError> {
         Ok(())
     }

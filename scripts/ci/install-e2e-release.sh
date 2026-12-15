@@ -59,7 +59,7 @@ case "$component" in
             # Keep runtime dependencies and the downloaded addon; install only test tools.
             npm pkg delete optionalDependencies devDependencies workspaces --workspaces=false
             npm install --ignore-scripts --workspaces=false --omit=dev --save-prod \
-                --package-lock=false playwright-core@1.58.0 tsx
+                --package-lock=false playwright-core@1.58.0 tsx typescript@5.9.3
             npx --no-install tsx --eval 'const ready: boolean = true; if (!ready) throw Error("tsx unavailable")'
             node --input-type=module -e \
                 'import "playwright-core"; import { JsBoxlite } from "./dist/index.js"; if (typeof JsBoxlite.rest !== "function") throw Error("release REST SDK missing")'

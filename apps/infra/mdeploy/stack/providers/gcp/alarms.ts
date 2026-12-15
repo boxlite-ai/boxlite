@@ -82,6 +82,7 @@ const watch = ({
   notificationChannels,
   windowSeconds = DEFAULT_WINDOW_SECONDS,
   durationSeconds,
+  runnerLabel,
 }: {
   resourceName: string
   project: string
@@ -96,7 +97,8 @@ const watch = ({
   filter: $util.Input<string>
   threshold: AlarmThreshold
   description: string
-  notificationChannels: string[]
+  notificationChannels: $util.Input<string>[]
+  runnerLabel?: string
   /**
    * How long one aggregation window runs, in seconds. The default is the one
    * minute every request-driven alarm here shares; an alarm whose signal is
@@ -119,7 +121,12 @@ const watch = ({
     name: metricName,
     project,
     filter,
-    metricDescriptor: { metricKind: 'DELTA', valueType: 'INT64' },
+    metricDescriptor: {
+      metricKind: 'DELTA',
+      valueType: 'INT64',
+      ...(runnerLabel && { labels: [{ key: 'runner_id', valueType: 'STRING' }] }),
+    },
+    ...(runnerLabel && { labelExtractors: { runner_id: runnerLabel } }),
   })
   const policy = new gcp.monitoring.AlertPolicy(resourceName, {
     project,
@@ -129,19 +136,82 @@ const watch = ({
       {
         displayName: description,
         conditionThreshold: {
-          filter: metric.name.apply((name: string) => alertPolicyFilter({ metricName: name, resourceType: resourceType.monitoring })),
+          filter: metric.name.apply((name: string) =>
+            alertPolicyFilter({ metricName: name, resourceType: resourceType.monitoring }),
+          ),
           comparison: 'COMPARISON_GT',
           // One below the threshold with a strict comparison, so "at least N"
           // means the same thing here as CloudWatch's GreaterThanOrEqual.
           thresholdValue: threshold.threshold - 1,
           duration: `${durationSeconds ?? threshold.periods * windowSeconds}s`,
-          aggregations: [{ alignmentPeriod: `${windowSeconds}s`, perSeriesAligner: 'ALIGN_DELTA' }],
+          aggregations: [
+            {
+              alignmentPeriod: `${windowSeconds}s`,
+              perSeriesAligner: 'ALIGN_DELTA',
+              ...(runnerLabel && { crossSeriesReducer: 'REDUCE_SUM', groupByFields: ['metric.label.runner_id'] }),
+            },
+          ],
         },
       },
     ],
     notificationChannels,
   })
   return [metric, policy]
+}
+
+export function secretServerAlarms({
+  project,
+  api,
+  fetch,
+  channel,
+  limit = '100',
+}: {
+  project: string
+  api: string
+  fetch: $util.Output<string>
+  channel: string
+  limit?: string
+}) {
+  if (!/^[1-9][0-9]*$/.test(limit) || !Number.isSafeInteger(Number(limit))) {
+    throw new Error('SECRET_SERVER_FETCH_LIMIT must be a positive integer')
+  }
+  const prefix = `projects/${project}/notificationChannels/`
+  if (!channel.startsWith(prefix) || !/^[0-9]+$/.test(channel.slice(prefix.length))) {
+    throw new Error('SECRET_SERVER_INCIDENT_CHANNEL must name a notification channel in the stage project')
+  }
+  const from = (service: string) => `resource.type="cloud_run_revision" AND resource.labels.service_name="${service}"`
+  const fetchLog = (result: string) =>
+    fetch.apply(
+      (service) => `${from(service)} AND textPayload:"secret fetch runner_id=" AND textPayload =~ " result=${result} "`,
+    )
+  const common = { project, resourceType: CLOUD_RUN, notificationChannels: [channel], durationSeconds: 0 }
+  const metric = (artifact: string) => instanceFor({ app: $app.name, stage: $app.stage, artifact })
+  watch({
+    ...common,
+    resourceName: 'SecretServerDecryptFailure',
+    metricName: metric('secret-decrypt-failed'),
+    description: `Secret decryption failed (${$app.stage})`,
+    filter: fetchLog('decrypt_failed'),
+    threshold: { threshold: 1, periods: 1 },
+  })
+  watch({
+    ...common,
+    resourceName: 'SecretServerReplay',
+    metricName: metric('secret-credential-replay'),
+    description: `Secret credential reused (${$app.stage})`,
+    filter: `${from(api)} AND (jsonPayload.msg =~ "^Secret credential replay: credential_id=" OR textPayload:"Secret credential replay: credential_id=")`,
+    threshold: { threshold: 1, periods: 1 },
+  })
+  watch({
+    ...common,
+    resourceName: 'SecretServerRunnerVolume',
+    metricName: metric('secret-runner-fetches'),
+    description: `High secret fetch count for one Runner (${$app.stage})`,
+    filter: fetchLog('ok'),
+    runnerLabel: 'REGEXP_EXTRACT(textPayload, "secret fetch runner_id=([^ ]+) ")',
+    threshold: { threshold: Number(limit), periods: 1 },
+    windowSeconds: 300,
+  })
 }
 
 export const gcpAlarmProvider =

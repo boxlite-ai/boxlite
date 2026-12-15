@@ -6,6 +6,7 @@
 import { Body, Controller, Post, Req, Res, UseGuards } from '@nestjs/common'
 import { ApiExcludeController } from '@nestjs/swagger'
 import { Response } from 'express'
+import { CustomHeaders } from '../common/constants/header.constants'
 import { RegistrationJwtGuard, RegistrationRequest } from './registration-jwt.guard'
 import { RegistrationService } from './registration.service'
 
@@ -21,7 +22,11 @@ export class RegistrationController {
     @Body() body: unknown,
     @Res({ passthrough: true }) response: Response,
   ) {
-    const result = await this.registration.register(request.registrationIdentity, body)
+    const result = await this.registration.register(
+      request.registrationIdentity,
+      body,
+      request.get(CustomHeaders.REFERRAL_CODE.name),
+    )
     response.status(result.created ? 201 : 200)
     return result.user
   }

@@ -26,6 +26,20 @@ function makeEntityManager(currentCount = 0) {
     insert: jest.fn().mockResolvedValue(undefined),
     update: jest.fn().mockResolvedValue({ affected: 1 }),
     upsert: jest.fn().mockResolvedValue(undefined),
+    createQueryBuilder: jest.fn(() => {
+      const builder = {
+        insert: () => builder,
+        into: () => builder,
+        values: () => builder,
+        update: jest.fn().mockReturnThis(),
+        set: jest.fn().mockReturnThis(),
+        where: jest.fn().mockReturnThis(),
+        returning: () => builder,
+        getQueryAndParameters: async () => ['INSERT INTO box DEFAULT VALUES RETURNING id, "createdAt"', []],
+        execute: jest.fn(async () => ({ affected: 1, raw: [{ updatedAt: new Date('2026-12-09T00:00:00Z') }] })),
+      }
+      return builder
+    }),
   }
 }
 
@@ -37,6 +51,7 @@ function makeRepository(currentCount = 0) {
   })
   const repository = { update: jest.fn(), manager: {} }
   const dataSource = {
+    manager: entityManager,
     getRepository: jest.fn(() => repository),
     transaction,
   }
@@ -117,8 +132,9 @@ describe('BoxRepository creation admission', () => {
       Box,
       expect.objectContaining({ where: expect.objectContaining({ organizationId: entity.organizationId }) }),
     )
-    expect(entityManager.insert).toHaveBeenCalledWith(Box, entity)
-    expect(entityManager.upsert).toHaveBeenCalledTimes(1)
+    expect(entityManager.query.mock.calls.some(([sql]) => String(sql).includes('WITH inserted_box AS'))).toBe(true)
+    expect(entityManager.insert).not.toHaveBeenCalled()
+    expect(entityManager.upsert).not.toHaveBeenCalled()
     expect(cacheInvalidation.invalidateOrgId).toHaveBeenCalledTimes(1)
 
     const stateFilter = entityManager.count.mock.calls[0][1].where.state as FindOperator<BoxState>
@@ -172,9 +188,9 @@ describe('BoxRepository creation admission', () => {
     const { boxRepository, entityManager, transaction } = makeRepository(count)
     await boxRepository.insert(box(), limit)
     expect(transaction).toHaveBeenCalledTimes(attempts)
-    expect(entityManager.query).toHaveBeenCalledTimes(attempts + 1)
+    expect(entityManager.query).toHaveBeenCalledTimes(attempts + 2)
     expect(entityManager.count).toHaveBeenCalledTimes(attempts)
-    expect(entityManager.insert).toHaveBeenCalledTimes(1)
+    expect(entityManager.query.mock.calls.some(([sql]) => String(sql).includes('WITH inserted_box AS'))).toBe(true)
   })
 
   it.each([Number.NaN, -1, 12.5, Number.MAX_SAFE_INTEGER + 1])(
@@ -226,8 +242,13 @@ describe('BoxRepository creation admission', () => {
   it('shares one lock budget across the lane, shared key, and fallback without charging the count', async () => {
     const { boxRepository, entityManager } = makeRepository(993)
     const random = mockAdmissionLanes(0)
-    const clock = jest.spyOn(performance, 'now')
-    for (const ms of [0, 1200, 1200, 3100, 9000, 9001]) clock.mockReturnValueOnce(ms)
+    let now = 0
+    const clock = jest.spyOn(performance, 'now').mockImplementation(() => now)
+    const lockWaits = [1200, 1900, 7100]
+    entityManager.query.mockImplementation(async () => {
+      now += lockWaits.shift() ?? 0
+      return []
+    })
 
     try {
       await boxRepository.insert(box(), 1000)
@@ -247,7 +268,12 @@ describe('BoxRepository creation admission', () => {
 
   it('does not start another lock wait once the admission budget is exhausted', async () => {
     const { boxRepository, entityManager, transaction } = makeRepository()
-    const clock = jest.spyOn(performance, 'now').mockReturnValueOnce(0).mockReturnValue(5000)
+    let now = 0
+    const clock = jest.spyOn(performance, 'now').mockImplementation(() => now)
+    entityManager.query.mockImplementation(async () => {
+      now = 5000
+      return []
+    })
 
     try {
       await expect(boxRepository.insert(box(), 100)).rejects.toBeInstanceOf(BoxCreationAdmissionUnavailableError)
@@ -293,7 +319,11 @@ describe('BoxRepository creation admission', () => {
       Box,
       expect.objectContaining({ where: expect.objectContaining({ organizationId }) }),
     )
-    expect(entityManager.update).toHaveBeenCalledTimes(1)
+    // The conditional Box update runs through the queryBuilder (monotonic
+    // updatedAt stamp + RETURNING) inside the same admission transaction.
+    const builder = entityManager.createQueryBuilder.mock.results.at(-1)?.value
+    expect(builder.set).toHaveBeenCalled()
+    expect(builder.execute).toHaveBeenCalledTimes(1)
     expect(entityManager.upsert).toHaveBeenCalledTimes(1)
   })
 
@@ -319,7 +349,10 @@ describe('BoxRepository creation admission', () => {
   it.each([3, 100])('propagates a persistence lock timeout at limit %d as the original error', async (limit) => {
     const { boxRepository, entityManager } = makeRepository(0)
     const rowLockTimeout = Object.assign(new Error('canceling statement due to lock timeout'), { code: '55P03' })
-    entityManager.insert.mockRejectedValue(rowLockTimeout)
+    entityManager.query.mockImplementation(async (sql: string) => {
+      if (sql.includes('WITH inserted_box AS')) throw rowLockTimeout
+      return []
+    })
 
     const error = await boxRepository.insert(box(), limit).catch((caught) => caught)
 
@@ -340,8 +373,9 @@ describe('BoxRepository creation admission', () => {
 
     await boxRepository.insert(box())
 
-    expect(transaction).toHaveBeenCalledWith(expect.any(Function))
-    expect(entityManager.query).not.toHaveBeenCalled()
+    expect(transaction).not.toHaveBeenCalled()
+    expect(entityManager.query).toHaveBeenCalledTimes(1)
+    expect(entityManager.query.mock.calls[0][0]).toContain('WITH inserted_box AS')
     expect(entityManager.count).not.toHaveBeenCalled()
   })
 })

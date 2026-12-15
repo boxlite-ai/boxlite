@@ -37,39 +37,87 @@ pub struct ImageIndexStore {
     db: Database,
 }
 
+struct RawCachedImageRow {
+    manifest_digest: String,
+    config_digest: String,
+    layers_json: String,
+    cached_at: String,
+    complete: i32,
+}
+
+impl RawCachedImageRow {
+    fn into_cached_image(self, layers: Vec<String>) -> CachedImage {
+        CachedImage {
+            manifest_digest: self.manifest_digest,
+            config_digest: self.config_digest,
+            layers,
+            cached_at: self.cached_at,
+            complete: self.complete != 0,
+        }
+    }
+}
+
 impl ImageIndexStore {
     /// Create a new ImageIndexStore from a Database.
     pub fn new(db: Database) -> Self {
         Self { db }
     }
 
+    fn get_raw(&self, reference: &str) -> BoxliteResult<Option<RawCachedImageRow>> {
+        let conn = self.db.conn();
+
+        db_err!(
+            conn.query_row(
+                "SELECT manifest_digest, config_digest, layers, cached_at, complete FROM image_index WHERE reference = ?1",
+                params![reference],
+                |row| {
+                    Ok(RawCachedImageRow {
+                        manifest_digest: row.get(0)?,
+                        config_digest: row.get(1)?,
+                        layers_json: row.get(2)?,
+                        cached_at: row.get(3)?,
+                        complete: row.get(4)?,
+                    })
+                },
+            )
+            .optional()
+        )
+    }
+
     /// Get cached image by reference.
     ///
     /// Returns None if image not in index.
     pub fn get(&self, reference: &str) -> BoxliteResult<Option<CachedImage>> {
-        let conn = self.db.conn();
-
-        let row: Option<(String, String, String, String, i32)> = db_err!(
-            conn.query_row(
-                "SELECT manifest_digest, config_digest, layers, cached_at, complete FROM image_index WHERE reference = ?1",
-                params![reference],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
-            )
-            .optional()
-        )?;
-
-        match row {
-            Some((manifest_digest, config_digest, layers_json, cached_at, complete)) => {
-                let layers: Vec<String> = serde_json::from_str(&layers_json).map_err(|e| {
+        match self.get_raw(reference)? {
+            Some(row) => {
+                let layers: Vec<String> = serde_json::from_str(&row.layers_json).map_err(|e| {
                     BoxliteError::Database(format!("Failed to deserialize layers: {}", e))
                 })?;
-                Ok(Some(CachedImage {
-                    manifest_digest,
-                    config_digest,
-                    layers,
-                    cached_at,
-                    complete: complete != 0,
-                }))
+                Ok(Some(row.into_cached_image(layers)))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Get cached image by reference, treating corrupted `layers` JSON as absent.
+    ///
+    /// Propagates SQLite errors unchanged while allowing callers to overwrite rows
+    /// whose `layers` column cannot be deserialized.
+    pub fn get_if_valid(&self, reference: &str) -> BoxliteResult<Option<CachedImage>> {
+        match self.get_raw(reference)? {
+            Some(row) => {
+                let layers: Vec<String> = match serde_json::from_str(&row.layers_json) {
+                    Ok(layers) => layers,
+                    Err(e) => {
+                        tracing::warn!(
+                            reference = %reference,
+                            error = %e,
+                            "Ignoring cached image index row with invalid layers JSON"
+                        );
+                        return Ok(None);
+                    }
+                };
+                Ok(Some(row.into_cached_image(layers)))
             }
             None => Ok(None),
         }
@@ -359,5 +407,41 @@ mod tests {
         assert_eq!(images[0].0, "python:alpine"); // 14:00
         assert_eq!(images[1].0, "alpine:latest"); // 10:00
         assert_eq!(images[2].0, "nginx:latest"); // 08:00
+    }
+
+    #[test]
+    fn test_get_if_valid_ignores_corrupted_layers_json_but_get_errors() {
+        let (store, _dir) = create_test_db();
+        let image = CachedImage {
+            manifest_digest: "sha256:abc123".to_string(),
+            config_digest: "sha256:config123".to_string(),
+            layers: vec!["sha256:layer1".to_string()],
+            cached_at: "2026-01-21T10:00:00Z".to_string(),
+            complete: true,
+        };
+        store.upsert("alpine:latest", &image).unwrap();
+
+        {
+            let conn = store.db.conn();
+            conn.execute(
+                "UPDATE image_index SET layers = 'not-json' WHERE reference = ?1",
+                params!["alpine:latest"],
+            )
+            .unwrap();
+        }
+
+        assert!(store.get("alpine:latest").is_err());
+        assert!(store.get_if_valid("alpine:latest").unwrap().is_none());
+    }
+
+    #[test]
+    fn test_get_if_valid_propagates_sqlite_error() {
+        let (store, _dir) = create_test_db();
+        {
+            let conn = store.db.conn();
+            conn.execute("DROP TABLE image_index", []).unwrap();
+        }
+
+        assert!(store.get_if_valid("alpine:latest").is_err());
     }
 }

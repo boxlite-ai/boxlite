@@ -136,6 +136,52 @@ main();
 
 ## API Reference
 
+### Runtime directory mounts (release candidate)
+
+Directory mounts require a Linux x86_64 native Box and the `native-vmm` experimental feature.
+Reopen an existing Box after its creator releases the runtime home, or connect through REST when `boxlite serve` owns that home; see [creating a native Box](../../docs/guides/native-vmm.md).
+
+```typescript
+import { JsBoxlite, type MountOptions } from "@boxlite-ai/boxlite";
+
+const runtime = new JsBoxlite({}, "native-vmm,custom-kernel");
+const box = await runtime.get("dev");
+if (!box) throw new Error("Native Box 'dev' was not found");
+
+const options: MountOptions = {
+  source: "/srv/projects/demo",
+  target: "/workspace",
+  readOnly: true,
+};
+const mounted = await box.mount.add(options);
+const current = await box.mount.get("/workspace"); // null when absent
+const mounts = await box.mount.list();
+await box.mount.remove("/workspace");
+```
+
+For a local managed volume, set `managedVolume` to its name or id instead of `source`:
+`await box.mount.add({ managedVolume: "my-data", target: "/data" })`.
+Exactly one source is required; the runtime rejects both or neither.
+To mount one directory of a volume, add `subPath`, which must name an existing relative
+directory without `..` or a symbolic link:
+`await box.mount.add({ managedVolume: "my-data", subPath: "team/backend", target: "/work" })`.
+`subPath` is refused without `managedVolume`.
+Returned entries expose `source`, `target`, `readOnly`, `state`, `managedVolume`, and
+`subPath`. A volume entry has an empty `source` and its canonical id in `managedVolume`;
+`subPath` identifies the mounted subdirectory. Both nullable fields are
+`null` when absent. A runtime addition mounts a volume at most once, whatever `subPath` it uses.
+
+No mount operation starts the Box: `add` saves a stopped Box's mount for its next start as
+`configured`, and returns `mounted` on a running Box after guest confirmation. `get` and
+`list` include saved mounts. `remove` drops a saved declaration or lazily detaches a live
+mount, preserving open descriptors, and fails with code `not_found` for an absent target.
+The four states are described in the [CLI reference](../../docs/reference/cli/README.md#boxlite-mount).
+
+`SimpleBox.mount` forwards to its existing Box and throws before that Box exists.
+For REST, enable the feature on the server; source paths and managed volumes refer to that server's filesystem and local volume store.
+Mount methods take no `AbortSignal`; abandoning a Promise only stops waiting, so inspect with
+`get` or `list` before retrying.
+
 ### Remote BoxLite server (REST)
 
 Connect to a remote BoxLite server instead of the local runtime.
@@ -245,7 +291,13 @@ const box = new SimpleBox({
     // A host bind (local runtimes only)...
     { hostPath: '/tmp/data', guestPath: '/data', readOnly: false },
     // ...or a managed volume, by id or by name (REST runtimes).
-    { managedVolume: 'my-data', guestPath: '/cache' }
+    { managedVolume: 'my-data', guestPath: '/cache' },
+    {
+      managedVolume: 'vol_01K2EXAMPLE',
+      guestPath: '/workspace',
+      readOnly: true,
+      subPath: 'team/backend',
+    }
   ],
   ports: [
     { hostPort: 8080, guestPort: 80 }
@@ -275,6 +327,15 @@ const pwdResult = await box.exec('pwd', [], undefined, {
   timeoutSecs: 30,
 });
 console.log(pwdResult.stdout); // "/tmp\n"
+
+// Synchronous command execution with bounded output (non-interactive)
+const syncResult = await box.exec('echo', ['hello'], undefined, {
+  cwd: '/tmp',
+  timeoutSecs: 10,
+  sync: true,
+  maxOutputBytes: 65536,
+});
+console.log(syncResult.exitCode, syncResult.stdout, syncResult.stdoutTruncated);
 
 // Get box info
 console.log(box.id);    // ULID
@@ -646,7 +707,9 @@ import {
   type ComputerBoxOptions,
   type InteractiveBoxOptions,
   type Secret,
+  type ExecOptions,
   type ExecResult,
+  type SyncExecResult,
   type Screenshot,
   type BrowserType
 } from 'boxlite';

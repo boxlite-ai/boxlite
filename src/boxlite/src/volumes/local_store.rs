@@ -241,18 +241,14 @@ impl LocalVolumeStore {
                     Err(BoxliteError::NotFound(format!("volume {id}")))
                 };
             }
-            // Refuse deletion while any box still mounts this volume, in
-            // either the legacy or typed mount format.
+            // Refuse deletion while a box declares this volume or retains it in
+            // delivery or cleanup progress for its current VM run.
             for config in self.box_manager.all_box_configs()? {
-                let legacy_holder = config
-                    .options
-                    .volumes
-                    .iter()
-                    .any(|mount| mount.managed_volume.as_deref() == Some(id));
-                let typed_holder = config.options.mounts.iter().any(|mount| {
-                    mount.mount_type == MountType::Volume && mount.source.as_deref() == Some(id)
-                });
-                if legacy_holder || typed_holder {
+                if self.box_manager.store().declares_volume(
+                    config.id.as_str(),
+                    &config.options,
+                    id,
+                )? {
                     return Err(BoxliteError::InvalidState(format!(
                         "volume {id} is still referenced by box {}",
                         config.id
@@ -315,7 +311,7 @@ impl LocalVolumeStore {
             .options
             .volumes
             .iter()
-            .any(|mount| mount.managed_volume.is_some())
+            .any(|mount| mount.managed_volume.is_some() && !mount.has_cloud_compat_marker())
             || config
                 .options
                 .mounts
@@ -336,6 +332,9 @@ impl LocalVolumeStore {
             }
             let mut volume_ids = std::collections::HashSet::new();
             for mount in &mut config.options.volumes {
+                if mount.has_cloud_compat_marker() {
+                    continue;
+                }
                 if let Some(selector) = mount.managed_volume.clone() {
                     let volume = self.resolve_selector(&selector, mode)?;
                     if !volume_ids.insert(volume.id.clone()) {
@@ -399,7 +398,7 @@ impl LocalVolumeStore {
         let has_managed = options
             .volumes
             .iter()
-            .any(|mount| mount.managed_volume.is_some())
+            .any(|mount| mount.managed_volume.is_some() && !mount.has_cloud_compat_marker())
             || options
                 .mounts
                 .iter()
@@ -411,6 +410,9 @@ impl LocalVolumeStore {
             let mut resolved = Vec::new();
             let mut volume_ids = std::collections::HashSet::new();
             for mount in &options.volumes {
+                if mount.has_cloud_compat_marker() {
+                    continue;
+                }
                 let Some(selector) = mount.managed_volume.as_deref() else {
                     continue;
                 };
@@ -461,6 +463,52 @@ impl LocalVolumeStore {
                 });
             }
             Ok(resolved)
+        })
+    }
+
+    /// Where a volume's payload lives: the directory a mount of it delivers.
+    #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn payload_dir(&self, volume: &str) -> PathBuf {
+        self.root.join(volume).join(PAYLOAD_DIR)
+    }
+
+    /// Resolve a runtime mount selector (id or name) and open its directory
+    /// (the volume payload root, or a validated `sub_path` beneath it) without
+    /// following symlinks. Returns `(canonical_id, opened_dir, payload_root)`.
+    #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn open_mount(
+        &self,
+        selector: &str,
+        sub_path: Option<&str>,
+    ) -> BoxliteResult<(String, std::fs::File, PathBuf)> {
+        if let Some(sub_path) = sub_path {
+            validate_sub_path_syntax(sub_path)?;
+        }
+        self.with_registry_lock(false, || {
+            let volume = self.resolve_selector(selector, VolumeReferenceMode::Selector)?;
+            let payload_dir = self.payload_dir(&volume.id);
+            let directory = match sub_path {
+                Some(sub_path) => open_sub_path(&payload_dir, sub_path)?,
+                None => open_payload_root(&payload_dir, &volume.id)?,
+            };
+            Ok((volume.id, directory, payload_dir))
+        })
+    }
+
+    /// Confirm a resolved volume still exists and commit its reference before
+    /// removal can inspect the registry. Host directories need no registry lock.
+    #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn with_mount_reference<T>(
+        &self,
+        volume: Option<&str>,
+        commit: impl FnOnce() -> BoxliteResult<T>,
+    ) -> BoxliteResult<T> {
+        let Some(id) = volume else {
+            return commit();
+        };
+        self.with_registry_lock(false, || {
+            self.resolve_selector(id, VolumeReferenceMode::CanonicalId)?;
+            commit()
         })
     }
 
@@ -695,9 +743,8 @@ fn validate_name(name: &str) -> BoxliteResult<()> {
     }
 }
 
-/// Reject path traversal up front, then verify every component actually
-/// resolves inside `payload_root` via an O_NOFOLLOW openat walk.
-fn validate_sub_path(payload_root: &Path, sub_path: &str) -> BoxliteResult<()> {
+/// Validate `sub_path` syntax without touching the filesystem.
+pub(crate) fn validate_sub_path_syntax(sub_path: &str) -> BoxliteResult<()> {
     if sub_path.is_empty()
         || sub_path.contains('\0')
         || sub_path.len() > 4096
@@ -713,6 +760,31 @@ fn validate_sub_path(payload_root: &Path, sub_path: &str) -> BoxliteResult<()> {
             "invalid volume sub_path {sub_path:?}"
         )));
     }
+    Ok(())
+}
+
+/// Open `payload_root` itself as a real directory without following symlinks.
+#[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
+fn open_payload_root(payload_root: &Path, volume_id: &str) -> BoxliteResult<std::fs::File> {
+    use nix::fcntl::{OFlag, open};
+    use nix::sys::stat::Mode;
+    let flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW;
+    let fd = open(payload_root, flags, Mode::empty()).map_err(|error| match error {
+        nix::errno::Errno::ENOENT => {
+            BoxliteError::NotFound(format!("volume {volume_id} does not exist"))
+        }
+        nix::errno::Errno::ENOTDIR | nix::errno::Errno::ELOOP => {
+            BoxliteError::InvalidArgument(format!("volume {volume_id} is not a directory"))
+        }
+        _ => BoxliteError::Storage(format!("open volume {volume_id}: {error}")),
+    })?;
+    Ok(std::fs::File::from(fd))
+}
+
+/// Reject path traversal up front, then open every component inside
+/// `payload_root` via an O_NOFOLLOW openat walk and return the final directory.
+fn open_sub_path(payload_root: &Path, sub_path: &str) -> BoxliteResult<std::fs::File> {
+    validate_sub_path_syntax(sub_path)?;
 
     use nix::fcntl::{OFlag, open, openat};
     use nix::sys::stat::Mode;
@@ -723,7 +795,13 @@ fn validate_sub_path(payload_root: &Path, sub_path: &str) -> BoxliteResult<()> {
         directory = openat(&directory, component, flags, Mode::empty())
             .map_err(|error| sub_path_io_error(payload_root, error))?;
     }
-    Ok(())
+    Ok(std::fs::File::from(directory))
+}
+
+/// Reject path traversal up front, then verify every component actually
+/// resolves inside `payload_root` via an O_NOFOLLOW openat walk.
+fn validate_sub_path(payload_root: &Path, sub_path: &str) -> BoxliteResult<()> {
+    open_sub_path(payload_root, sub_path).map(|_| ())
 }
 
 fn sub_path_io_error(_root: &Path, error: nix::errno::Errno) -> BoxliteError {
@@ -1610,10 +1688,11 @@ mod tests {
             ..Default::default()
         };
         let local = crate::runtime::rt_impl::LocalRuntime(Arc::clone(&runtime));
-        let error = crate::runtime::backend::RuntimeBackend::create(&local, options, None)
-            .await
-            .err()
-            .expect("a duplicate name must not select an arbitrary volume");
+        let error =
+            crate::runtime::backend::RuntimeBackend::create(&local, options.into_entries(), None)
+                .await
+                .err()
+                .expect("a duplicate name must not select an arbitrary volume");
         assert!(matches!(error, BoxliteError::MetadataError(_)), "{error:?}");
     }
 
@@ -1671,9 +1750,10 @@ mod tests {
             ..Default::default()
         };
         let local = crate::runtime::rt_impl::LocalRuntime(Arc::clone(&runtime));
-        let box_handle = crate::runtime::backend::RuntimeBackend::create(&local, options, None)
-            .await
-            .expect("resolve a healthy volume by name");
+        let box_handle =
+            crate::runtime::backend::RuntimeBackend::create(&local, options.into_entries(), None)
+                .await
+                .expect("resolve a healthy volume by name");
         let (config, _) = runtime
             .box_manager
             .box_by_id(box_handle.id())
@@ -1688,6 +1768,68 @@ mod tests {
             .get(&bad_id)
             .expect_err("the selected corrupt payload must still fail");
         assert!(matches!(error, BoxliteError::MetadataError(_)), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn cloud_compat_marker_persists_and_boot_resolution_skips_the_registry() {
+        let home = tempfile::tempdir().unwrap();
+        let runtime = RuntimeImpl::new_for_test(BoxliteOptions {
+            home_dir: home.path().to_path_buf(),
+            ..Default::default()
+        })
+        .unwrap();
+        let cloud_root = home.path().join("cloud-root");
+        std::fs::create_dir_all(&cloud_root).unwrap();
+        let box_id = crate::runtime::id::BoxIDMint::mint();
+        let mut config = BoxConfig {
+            id: box_id.clone(),
+            name: None,
+            created_at: chrono::Utc::now(),
+            container: crate::litebox::config::ContainerRuntimeConfig {
+                id: crate::runtime::types::ContainerID::new(),
+            },
+            options: BoxOptions {
+                volumes: vec![VolumeSpec::cloud_bind_mount(
+                    cloud_root.to_string_lossy().to_string(),
+                    "/data",
+                    "team/backend",
+                    false,
+                )],
+                ..Default::default()
+            },
+            engine_kind: crate::vmm::VmmKind::Libkrun,
+            box_home: home.path().join("boxes").join(box_id.as_str()),
+        };
+
+        runtime
+            .local_volume_store
+            .add_box_with_resolved_volumes(
+                &mut config,
+                &BoxState::new(),
+                VolumeReferenceMode::Selector,
+            )
+            .expect("a cloud compat marker must not resolve against the local volume registry");
+        let (saved, _) = runtime
+            .box_manager
+            .box_by_id(&box_id)
+            .unwrap()
+            .expect("persist the cloud-backed box");
+        assert_eq!(
+            saved.options.volumes[0].managed_volume.as_deref(),
+            Some(""),
+            "the rollback sentinel must stay in the persisted contract"
+        );
+
+        let resolved = runtime
+            .local_volume_store
+            .resolve_for_boot(&saved.options)
+            .expect("boot resolution must skip the cloud compat marker");
+        assert!(
+            resolved.is_empty(),
+            "cloud mounts are resolved by the cloud branch, not the local volume registry"
+        );
+
+        runtime.box_manager.remove_box(&box_id).unwrap();
     }
 
     #[tokio::test]

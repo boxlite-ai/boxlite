@@ -199,9 +199,6 @@ const oidcFrom = (environment: Environment, hosts: PublicHosts): Record<string, 
       optional(environment, 'OIDC_END_SESSION_ENDPOINT') ?? `https://${hosts.dashboard}/api/auth/end-session`,
     ...passthrough('PUBLIC_OIDC_DOMAIN'),
     ...passthrough('OIDC_POST_LOGOUT_REDIRECT_ALLOWLIST'),
-    ...passthrough('OIDC_MANAGEMENT_API_BASE_URL'),
-    ...passthrough('OIDC_MANAGEMENT_API_TOKEN_URL'),
-    ...(audience && { OIDC_MANAGEMENT_API_AUDIENCE: audience }),
     // The MCP endpoint's OAuth resource: the URL clients connect to, on the
     // control plane's host as `DASHBOARD_BASE_API_URL` is. Browser sign-in also
     // needs `auth0:configure-mcp` on the tenant; API keys work without it.
@@ -209,6 +206,9 @@ const oidcFrom = (environment: Environment, hosts: PublicHosts): Record<string, 
     ...(management
       ? {
           OIDC_MANAGEMENT_API_ENABLED: 'true',
+          OIDC_MANAGEMENT_API_AUDIENCE: audience as string,
+          ...passthrough('OIDC_MANAGEMENT_API_BASE_URL'),
+          ...passthrough('OIDC_MANAGEMENT_API_TOKEN_URL'),
         }
       : {}),
   }
@@ -324,6 +324,24 @@ const runnerDiskExpansionFrom = (environment: Environment): Record<string, strin
   return {
     ...(enabled ? { RUNNER_DISK_EXPANSION_ENABLED: enabled } : {}),
     ...(cap ? { RUNNER_DISK_EXPANSION_CAP_GIB: cap } : {}),
+  }
+}
+
+/**
+ * The aggressive pool warmup: the API holds every connection up to
+ * `DB_POOL_MAX` instead of only its floor. On for the two traffic-bearing
+ * stages and off everywhere else, unless the stage says otherwise. The API
+ * cannot make that call itself — every deployed stage reports
+ * `ENVIRONMENT=production` — so the default is decided from the stage name
+ * here. A value that is neither true nor false is refused rather than read as
+ * off, which is how a typo'd switch would stay closed forever.
+ */
+const aggressiveWarmupFrom = (environment: Environment, stage: string): Record<string, string> => {
+  const set = optional(environment, 'DB_POOL_AGGRESSIVE_WARMUP_ENABLED')
+  return {
+    DB_POOL_AGGRESSIVE_WARMUP_ENABLED: String(
+      set === null ? stage === 'stage' || stage === 'prod' : flag(environment, 'DB_POOL_AGGRESSIVE_WARMUP_ENABLED'),
+    ),
   }
 }
 
@@ -477,10 +495,13 @@ export const apiEnvironmentFrom = ({
        * says why the host reads it under another name.
        */
       DEFAULT_RUNNER_NAME: optional(environment, 'DEFAULT_RUNNER_NAME') ?? 'default',
-      // The API's own group, as values. Last, so a name the store holds wins
-      // over a default composed above — and `stack/index.ts` refuses any name
-      // that a module also decides.
+      // The API's own group, as values, after the defaults composed above so
+      // a name the store holds wins — and `stack/index.ts` refuses any name
+      // that a module also decides. The warmup follows it for the one case
+      // that rule gets wrong: a blank in the store is unset to the API, which
+      // reads it as off, so the stage default is delivered instead.
       ...apiValues,
+      ...aggressiveWarmupFrom(environment, stage),
     },
     secrets: addresses,
   }

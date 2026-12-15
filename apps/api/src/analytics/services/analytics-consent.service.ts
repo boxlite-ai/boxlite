@@ -160,9 +160,19 @@ export class AnalyticsConsentService {
     return value
   }
 
-  async dispatch(subjects: AnalyticsSubjects, occurredAt: Date, send: () => Promise<void>): Promise<boolean> {
+  async dispatch(
+    subjects: AnalyticsSubjects,
+    occurredAt: Date,
+    send: () => Promise<void>,
+    onSkip?: (reason: string) => void,
+  ): Promise<boolean> {
+    const skip = (reason: string): false => {
+      onSkip?.(reason)
+      return false
+    }
     const at = occurredAt.getTime()
-    if (!Number.isFinite(at) || at > Date.now() || this.redis.status !== 'ready') return false
+    if (!Number.isFinite(at) || at > Date.now()) return skip('invalid_event_time')
+    if (this.redis.status !== 'ready') return skip('redis_unavailable')
     let cold = false
     const admitCold = () => {
       if (cold) return true
@@ -178,13 +188,14 @@ export class AnalyticsConsentService {
       const users = new Set(subjects.users)
       for (const org of new Set(subjects.organizations)) {
         const creator = await this.subject('creator', org, admitCold)
-        if (!creator) return false
+        if (!creator) return skip('organization_creator_unavailable')
         users.add(creator)
       }
-      if (!users.size) return false
+      if (!users.size) return skip('no_subjects')
       for (const user of users) {
         const grant = await this.subject('grant', user, admitCold)
-        if (!/^\d+$/.test(grant) || Number(grant) > at) return false
+        if (!/^\d+$/.test(grant)) return skip('consent_grant_unavailable')
+        if (Number(grant) > at) return skip('consent_after_event')
       }
     } finally {
       if (cold) this.coldEvents--

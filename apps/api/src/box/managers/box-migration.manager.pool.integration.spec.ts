@@ -134,6 +134,7 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
     } as any
     const jobService = new JobService(
       jobs,
+      { find: async () => [] } as any,
       {
         lpush: async (_queue: string, id: string) => {
           const [row] = await observer.query('SELECT EXISTS (SELECT 1 FROM job WHERE id=$1) AS visible', [id])

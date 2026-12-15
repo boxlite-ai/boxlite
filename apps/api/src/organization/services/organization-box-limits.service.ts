@@ -7,6 +7,10 @@ import axios from 'axios'
 import { Redis } from 'ioredis'
 import { TypedConfigService } from '../../config/typed-config.service'
 import { PerBoxLimits } from '../../box/services/per-box-limits'
+import { WithInstrumentation } from '../../common/decorators/otel.decorator'
+import { recordApiModuleCacheAccess } from '../../common/utils/cache-metrics.util'
+import { TtlLruCache } from '../../common/utils/ttl-lru-cache.util'
+import { Singleflight } from '../../common/utils/singleflight.util'
 
 const DEFAULT_LIMITS: PerBoxLimits = { maxCpuPerBox: 4, maxMemoryPerBox: 8, maxDiskPerBox: 10 }
 const CACHE_TTL_SECONDS = 30
@@ -22,7 +26,11 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 export class OrganizationBoxLimitsService {
   private readonly logger = new Logger(OrganizationBoxLimitsService.name)
   // Redis shares completed grants; concurrent misses are coalesced within this process.
-  private readonly inFlightResolutions = new Map<string, Promise<PerBoxLimits>>()
+  private readonly inFlightResolutions = new Singleflight()
+  // Resource grants are more sensitive than soft box-count quota, so each
+  // local and shared cache window stays at 30s. Concurrent cold reads
+  // for one org share the Commerce loader; failures do not become cached grants.
+  private readonly localLimits = new TtlLruCache<string, PerBoxLimits>(10_000, 30_000)
 
   constructor(
     private readonly configService: TypedConfigService,
@@ -45,13 +53,12 @@ export class OrganizationBoxLimitsService {
         throw new Error('Invalid Commerce URL')
       }
       const cacheKey = `${CACHE_KEY_PREFIX}${encodeURIComponent(organization.id)}`
-      let resolution = this.inFlightResolutions.get(cacheKey)
-      if (!resolution) {
-        resolution = this.resolveFromCacheOrCommerce(organization.id, cacheKey, baseUrl, token).finally(() => {
-          this.inFlightResolutions.delete(cacheKey)
-        })
-        this.inFlightResolutions.set(cacheKey, resolution)
-      }
+      const local = this.localLimits.get(organization.id)
+      if (local) return { ...local }
+
+      const resolution = this.inFlightResolutions.run(cacheKey, () =>
+        this.resolveFromCacheOrCommerce(organization.id, cacheKey, baseUrl, token),
+      )
       return { ...(await resolution) }
     } catch {
       // Never inherit the concurrency gate's fail-open policy for a paid resource grant.
@@ -64,6 +71,7 @@ export class OrganizationBoxLimitsService {
     return Object.entries(DEFAULT_LIMITS).every(([key, value]) => limits[key] === value)
   }
 
+  @WithInstrumentation('commerce.box_resource_limits_resolve')
   private async resolveFromCacheOrCommerce(
     organizationId: string,
     cacheKey: string,
@@ -71,28 +79,46 @@ export class OrganizationBoxLimitsService {
     token: string,
   ): Promise<PerBoxLimits> {
     const cached = await this.getCachedLimits(cacheKey)
-    if (cached) return cached
+    if (cached) {
+      // The L1 entry must not outlive the shared grant it came from: it dies
+      // at the cache record's absolute expiry instead of opening a fresh
+      // local TTL (which would serve a grant Commerce may already have
+      // revoked).
+      this.localLimits.setAbsolute(organizationId, cached.limits, cached.expiresAt)
+      return cached.limits
+    }
 
     const { data } = await axios.get<unknown>(
       `${baseUrl.replace(/\/+$/, '')}/organization/${encodeURIComponent(organizationId)}/plan`,
       { timeout: 2_000, maxRedirects: 0, headers: { authorization: `Bearer ${token}` } },
     )
     const limits = this.parseLimits(data) ?? { ...DEFAULT_LIMITS }
+    this.localLimits.set(organizationId, limits)
     await this.cacheLimits(cacheKey, limits)
     return limits
   }
 
-  private async getCachedLimits(cacheKey: string): Promise<PerBoxLimits | undefined> {
+  @WithInstrumentation('commerce.box_resource_limits_cache_read')
+  private async getCachedLimits(cacheKey: string): Promise<{ limits: PerBoxLimits; expiresAt: number } | undefined> {
     try {
       const cached = await this.withCacheTimeout(this.redis.get(cacheKey))
-      if (cached === null) return undefined
+      if (cached === null) {
+        recordApiModuleCacheAccess('commerce_box_resource_limits', 'miss')
+        return undefined
+      }
       const record: unknown = JSON.parse(cached)
       if (!isRecord(record) || typeof record.expiresAt !== 'number' || !Number.isSafeInteger(record.expiresAt)) {
         throw new Error('Invalid cached Box limits')
       }
-      if (record.expiresAt <= Date.now()) return undefined
-      return this.parseLimitValues(record.limits)
+      const limits = this.parseLimitValues(record.limits)
+      if (record.expiresAt <= Date.now() || !limits) {
+        recordApiModuleCacheAccess('commerce_box_resource_limits', 'miss')
+        return undefined
+      }
+      recordApiModuleCacheAccess('commerce_box_resource_limits', 'hit')
+      return { limits, expiresAt: record.expiresAt }
     } catch {
+      recordApiModuleCacheAccess('commerce_box_resource_limits', 'miss')
       this.logger.warn(`Unable to read Box resource limit cache for ${cacheKey}; checking Commerce`)
       return undefined
     }

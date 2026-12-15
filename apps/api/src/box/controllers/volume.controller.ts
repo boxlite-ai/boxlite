@@ -29,6 +29,7 @@ import {
 } from '@nestjs/swagger'
 import { CombinedAuthGuard } from '../../auth/combined-auth.guard'
 import { VolumeService } from '../services/volume.service'
+import { BillingAdmissionGuard } from '../guards/billing-admission.guard'
 import { CreateVolumeDto } from '../dto/create-volume.dto'
 import { ContentTypeInterceptor } from '../../common/interceptors/content-type.interceptors'
 import { CustomHeaders } from '../../common/constants/header.constants'
@@ -83,6 +84,7 @@ export class VolumeController {
   }
 
   @Post()
+  @UseGuards(BillingAdmissionGuard)
   @HttpCode(200)
   @UseInterceptors(ContentTypeInterceptor)
   @ApiOperation({

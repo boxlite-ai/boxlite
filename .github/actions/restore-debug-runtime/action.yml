@@ -1,0 +1,24 @@
+name: Restore native debug runtime
+description: Use the runtime assembled by this Test run for subsequent VM tests.
+inputs:
+  name:
+    description: Artifact name from the successful build job.
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      with:
+        name: ${{ inputs.name }}
+        path: ${{ runner.temp }}
+    - shell: bash
+      run: |
+        runtime=$(mktemp -d "$RUNNER_TEMP/boxlite-runtime.XXXXXXXX")
+        tar --zstd -xf "$RUNNER_TEMP/runtime.tar.zst" -C "$runtime"
+        for tool in boxlite-shim boxlite-guest guest-mke2fs guest-resize2fs; do
+          if [[ ! -s "$runtime/$tool" || ! -x "$runtime/$tool" ]]; then
+            echo "::error::Missing runtime executable: $tool"
+            exit 1
+          fi
+        done
+        printf 'BOXLITE_RUNTIME_DIR=%s\nSETUP_DONE=1\n' "$runtime" >> "$GITHUB_ENV"

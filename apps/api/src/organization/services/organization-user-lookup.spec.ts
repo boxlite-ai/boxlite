@@ -27,7 +27,7 @@ describe('OrganizationUserService membership lookups', () => {
       {} as never,
       redis as never,
     )
-    return { service, repository, redis }
+    return { service, repository, redis, member }
   }
 
   // Machine credentials (runner, proxy, ...) carry no user, and callers such as the
@@ -51,13 +51,15 @@ describe('OrganizationUserService membership lookups', () => {
     expect(repository.findOne).not.toHaveBeenCalled()
   })
 
-  it('returns no membership when Redis cannot read the cached membership', async () => {
-    const { service, repository, redis } = serviceOverOneMember()
-    redis.get.mockRejectedValueOnce(new Error('Redis unavailable'))
+  it('reads the membership from the database when Redis cannot serve the cache', async () => {
+    const { service, repository, redis, member } = serviceOverOneMember()
+    redis.get.mockRejectedValue(new Error('Redis unavailable'))
 
-    await expect(service.findOneCached(organizationId, userId)).resolves.toBeNull()
-
-    expect(redis.get).toHaveBeenCalled()
-    expect(repository.findOne).not.toHaveBeenCalled()
+    // Redis is an accelerator: a transient failure must not deny a current member.
+    await expect(service.findOneCached(organizationId, userId)).resolves.toEqual(member)
+    expect(repository.findOne).toHaveBeenCalledWith({
+      where: { organizationId, userId },
+      relations: { assignedRoles: true },
+    })
   })
 })

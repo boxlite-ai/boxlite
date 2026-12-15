@@ -222,6 +222,11 @@ impl ExecutionRegistry {
         self.inner.lock().await.entries.contains_key(exec_id)
     }
 
+    /// Check if the registry is shutting down.
+    pub async fn is_shutting_down(&self) -> bool {
+        self.inner.lock().await.is_shutting_down
+    }
+
     /// Get execution state.
     pub async fn get(&self, exec_id: &str) -> Option<ExecutionState> {
         match self.lookup(exec_id).await {

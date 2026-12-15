@@ -257,7 +257,7 @@ class InteractiveBox(SimpleBox):
         except asyncio.CancelledError:
             logger.error("Cancelling interactive shell (stdout forwarding).")
         except Exception as e:  # noqa: BLE001 - background forwarder task must not crash silently
-            logger.error(f"\nError forwarding output: {e}", file=sys.stderr)
+            logger.error(f"Error forwarding output: {e}")
 
     async def _forward_stderr(self):
         """Forward PTY stderr to stderr (internal)."""
@@ -279,7 +279,7 @@ class InteractiveBox(SimpleBox):
         except asyncio.CancelledError:
             logger.error("Cancelling interactive shell (stderr forwarding).")
         except Exception as e:  # noqa: BLE001 - background forwarder task must not crash silently
-            logger.error(f"\nError forwarding stderr: {e}", file=sys.stderr)
+            logger.error(f"Error forwarding stderr: {e}")
 
     async def _wait_for_exit(self):
         """Wait for the shell to exit (internal)."""

@@ -52,7 +52,7 @@ else process.exit(9);
     LEDGER: join(dir, 'uploads'),
   }
   const code = new URL('./release-candidate.mjs', import.meta.url)
-  for (const scope of ['', '', 'runtime-distribution']) {
+  for (const scope of ['', '']) {
     const r = spawnSync(process.execPath, [resolve(code.pathname), 'attach'], {
       cwd: dir,
       env: { ...env, REPAIR_GROUP: scope },

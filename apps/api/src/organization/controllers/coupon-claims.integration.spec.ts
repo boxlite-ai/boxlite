@@ -9,6 +9,7 @@ import { AddressInfo } from 'node:net'
 import { INestApplication, ValidationPipe } from '@nestjs/common'
 import { Test } from '@nestjs/testing'
 import { getRedisConnectionToken } from '@nestjs-modules/ioredis'
+import { FakeRedis } from '../../../test/fake-redis'
 import axios from 'axios'
 import { exportJWK, generateKeyPair, SignJWT } from 'jose'
 import { JwtStrategy } from '../../auth/jwt.strategy'
@@ -55,6 +56,7 @@ describe('POST /api/organizations/:organizationId/coupon-claims', () => {
   const deliveries: Delivery[] = []
   const roles = new Map<string, OrganizationMemberRole>()
   const cache = new Map<string, string>()
+  const redis = new FakeRedis(cache)
   const tokens: Record<string, string> = {}
   const settings: Record<string, unknown> = {}
 
@@ -117,7 +119,7 @@ describe('POST /api/organizations/:organizationId/coupon-claims', () => {
         .sign(privateKey)
     }
     const membership = Object.assign(Object.create(OrganizationUserService.prototype), {
-      redis: cache,
+      redis: redis as never,
       organizationUserRepository: {
         findOne: ({ where }: { where: { organizationId: string; userId: string } }) =>
           where.organizationId.toLowerCase() === organizationId && roles.has(where.userId)
@@ -135,7 +137,7 @@ describe('POST /api/organizations/:organizationId/coupon-claims', () => {
         // PostgreSQL UUID lookups return the canonical lowercase ID for either spelling.
         { provide: OrganizationService, useValue: { findOne: (id: string) => ({ id: id.toLowerCase() }) } },
         { provide: OrganizationUserService, useValue: membership },
-        { provide: getRedisConnectionToken(), useValue: cache },
+        { provide: getRedisConnectionToken(), useValue: redis },
       ],
     })
       .overrideGuard(AuthenticatedRateLimitGuard)

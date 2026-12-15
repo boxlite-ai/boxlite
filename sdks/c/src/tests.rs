@@ -249,6 +249,7 @@ fn test_free_functions_null_safe() {
         boxlite_free_string(ptr::null_mut());
         boxlite_error_free(ptr::null_mut());
         boxlite_result_free(ptr::null_mut());
+        boxlite_free_sync_exec_result(ptr::null_mut());
         boxlite_simple_free(ptr::null_mut());
         boxlite_execution_free(ptr::null_mut());
     }
@@ -550,8 +551,8 @@ fn null_capability_element_cannot_weaken_policy() {
             BoxliteErrorCode::InvalidArgument
         );
         boxlite_options_set_advanced(opts, advanced);
-        (*opts)
-            .options
+        boxlite::BoxOptions::try_from((*opts).options.clone())
+            .expect("inline options must convert for local execution")
             .sanitize()
             .expect_err("a null cap_drop element must fail closed");
         boxlite_advanced_options_free(advanced);
@@ -572,8 +573,8 @@ fn invalid_utf8_capability_cannot_weaken_policy() {
             BoxliteErrorCode::InvalidArgument
         );
         boxlite_options_set_advanced(opts, advanced);
-        (*opts)
-            .options
+        boxlite::BoxOptions::try_from((*opts).options.clone())
+            .expect("inline options must convert for local execution")
             .sanitize()
             .expect_err("invalid UTF-8 in cap_add must fail closed");
         boxlite_advanced_options_free(advanced);
@@ -772,6 +773,58 @@ unsafe fn new_test_options() -> *mut CBoxliteOptions {
         "boxlite_options_new returned null options pointer"
     );
     opts
+}
+
+#[test]
+fn secret_reference_setter_rejects_missing_names_and_preserves_order() {
+    use crate::options::{
+        boxlite_options_add_secret_reference, boxlite_options_add_secret_with_headers,
+    };
+
+    unsafe {
+        let mut opts = Box::from_raw(new_test_options());
+        assert_eq!(
+            boxlite_options_add_secret_reference(ptr::null_mut(), c"shared".as_ptr()),
+            BoxliteErrorCode::InvalidArgument
+        );
+        for name in [ptr::null(), c"".as_ptr()] {
+            assert_eq!(
+                boxlite_options_add_secret_reference(&mut *opts, name),
+                BoxliteErrorCode::InvalidArgument
+            );
+        }
+        assert_eq!(
+            serde_json::to_value(&opts.options.secrets).unwrap(),
+            serde_json::json!([])
+        );
+        assert!(!opts.checkpoint_override);
+
+        assert_eq!(
+            boxlite_options_add_secret_reference(&mut *opts, c"first".as_ptr()),
+            BoxliteErrorCode::Ok
+        );
+        assert!(opts.checkpoint_override);
+        boxlite_options_add_secret_with_headers(
+            &mut *opts,
+            c"private".as_ptr(),
+            c"value".as_ptr(),
+            ptr::null(),
+            [c"example.com".as_ptr()].as_ptr(),
+            1,
+            [c"Authorization".as_ptr()].as_ptr(),
+            [c"Bearer {value}".as_ptr()].as_ptr(),
+            1,
+        );
+        assert_eq!(
+            boxlite_options_add_secret_reference(&mut *opts, c"last".as_ptr()),
+            BoxliteErrorCode::Ok
+        );
+        let entries = serde_json::to_value(&opts.options.secrets).unwrap();
+        assert_eq!(entries.as_array().unwrap().len(), 3);
+        assert_eq!(entries[0], serde_json::json!({"secret": "first"}));
+        assert_eq!(entries[1]["name"], "private");
+        assert_eq!(entries[2], serde_json::json!({"secret": "last"}));
+    }
 }
 
 unsafe fn new_test_advanced_options() -> *mut CAdvancedBoxOptions {

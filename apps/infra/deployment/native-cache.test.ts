@@ -18,7 +18,7 @@ const picomatch: (patterns: string[]) => (path: string) => boolean = require('pi
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../../..')
 const yaml = (path: string): any => loadYaml(readFileSync(join(root, path), 'utf8'))
 const action = (name: string) => yaml(`.github/actions/${name}/action.yml`)
-const goJob = () => yaml('.github/workflows/test.yml').jobs.go
+const nativeBuild = () => yaml('.github/workflows/test.yml').jobs['build-test-runtime']
 const moduleCache = () => action('setup-go').runs.steps.find((step: any) => step.uses?.startsWith('actions/cache@'))
 const evaluate = (value: string, context: any): string => value.replace(/\$\{\{\s*(.*?)\s*\}\}/g,
   (_match, expression: string) => String(runInNewContext(
@@ -90,7 +90,7 @@ test('the module cache resolves only GOMODCACHE through the actual action shell'
 })
 
 test('Go native builds cache both the outer Cargo workspace and libkrun workspace', () => {
-  const caller = goJob().steps.find((step: any) => step.uses === './.github/actions/setup-rust')
+  const caller = nativeBuild().steps.find((step: any) => step.uses === './.github/actions/setup-rust')
   const manifest = action('setup-rust')
   const inputs = Object.fromEntries(Object.entries<any>(manifest.inputs).map(([name, spec]) =>
     [name, caller.with?.[name] ?? spec.default ?? '']))
@@ -103,13 +103,15 @@ test('Go native builds cache both the outer Cargo workspace and libkrun workspac
 })
 
 test('libkrun is checked out before Rust caching reads its workspace metadata', () => {
-  const steps = goJob().steps
+  const steps = nativeBuild().steps
   const checkout = steps.findIndex((step: any) => step.uses?.startsWith('actions/checkout@'))
   const submodules = steps.findIndex((step: any) => step.run === 'make setup:submodules')
   const rust = steps.findIndex((step: any) => step.uses === './.github/actions/setup-rust')
   assert.ok(checkout >= 0 && checkout < submodules && submodules < rust,
     'cache metadata needs the pinned libkrun checkout before setup-rust')
-  assert.ok(steps.some((step: any) => step.run === 'make coverage:go'), 'every run must still rebuild as needed and execute coverage')
+  assert.ok(steps.some((step: any) => step.run?.includes('make build:go:archive')))
+  assert.ok(yaml('.github/workflows/test.yml').jobs.go.steps.some((step: any) =>
+    step.run === 'make coverage:go' && step.env.GO_TEST_ARCHIVE_READY === '1'))
 })
 
 // A module whose `go` directive exceeds the installed toolchain makes GOTOOLCHAIN

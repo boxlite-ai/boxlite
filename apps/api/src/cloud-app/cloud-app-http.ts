@@ -3,13 +3,14 @@ import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 
 /** Preserve raw application bodies; management JSON may already have been parsed by Nest. */
-export function cloudAppRequest(request: Request, url: string): globalThis.Request {
+export function cloudAppRequest(request: Request, url: string, body?: BodyInit): globalThis.Request {
   const headers = new Headers()
   for (const [name, value] of Object.entries(request.headers)) {
     if (value !== undefined) headers.set(name, Array.isArray(value) ? value.join(', ') : value)
   }
-  let body: BodyInit | undefined
-  if (request.method !== 'GET' && request.method !== 'HEAD') {
+  if (body !== undefined) {
+    headers.delete('content-length')
+  } else if (request.method !== 'GET' && request.method !== 'HEAD') {
     const raw = (request as Request & { rawBody?: Buffer }).rawBody
     if (raw) body = new Uint8Array(raw)
     else if (request.body !== undefined) body = JSON.stringify(request.body)

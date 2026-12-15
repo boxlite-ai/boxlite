@@ -15,7 +15,7 @@ use std::time::Duration;
 use super::bindings;
 use super::fuse;
 
-pub use super::fuse::FsOptions;
+pub use super::fuse::{BACKEND_OPTIONS, FsOptions};
 pub use fuse::OpenOptions;
 pub use fuse::SetattrValid;
 
@@ -117,13 +117,14 @@ pub enum ListxattrReply {
 
 /// Transfers guest data into a file without an intermediate buffer.
 pub trait ZeroCopyReader {
-    /// Transfer at most `count` bytes at `off`, consuming only the returned count.
-    fn read_to(&mut self, file: &File, count: usize, off: u64) -> io::Result<usize>;
+    /// Transfer at most `count` bytes, consuming only the returned count.
+    /// `append` selects atomic end-of-file placement instead of `off`.
+    fn read_to(&mut self, file: &File, count: usize, off: u64, append: bool) -> io::Result<usize>;
 }
 
 impl<R: ZeroCopyReader> ZeroCopyReader for &mut R {
-    fn read_to(&mut self, file: &File, count: usize, off: u64) -> io::Result<usize> {
-        (**self).read_to(file, count, off)
+    fn read_to(&mut self, file: &File, count: usize, off: u64, append: bool) -> io::Result<usize> {
+        (**self).read_to(file, count, off, append)
     }
 }
 
@@ -608,6 +609,9 @@ pub trait FileSystem {
         datasync: bool,
         handle: Self::Handle,
     ) -> io::Result<()>;
+
+    /// Flush all pending changes of the whole filesystem to stable storage.
+    fn syncfs(&self) -> io::Result<()>;
 
     /// Release an open directory.
     ///

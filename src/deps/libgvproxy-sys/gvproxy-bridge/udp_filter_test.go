@@ -18,6 +18,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"sync/atomic"
 	"testing"
@@ -51,7 +52,7 @@ type guestTap struct {
 }
 
 // startNetwork builds the same virtual network gvproxy_create builds
-// (buildTapConfig → virtualnetwork.New → installAllowNetHandlers) and
+// (buildTapConfig → virtualnetwork.New → installOutboundHandlers) and
 // attaches a test-driven guest link to it.
 func startNetwork(t *testing.T, allowNet []string) *guestTap {
 	t.Helper()
@@ -73,14 +74,14 @@ func startNetworkWith(t *testing.T, cfg GvproxyConfig) *guestTap {
 
 // networkSeams carries what gvproxy_create fills from a box's secrets (the
 // MITM slots) and the two seams that would otherwise reach the outside world:
-// the host resolver and the socket dialer. Both default to refusing, so a
-// test that forgets to script them fails fast instead of touching live DNS
-// or the network.
+// the host resolver, socket dialer, and selected transport. DNS defaults to
+// refusing; unscripted sockets may reach only literal loopback addresses.
 type networkSeams struct {
 	ca            *BoxCA
 	secretMatcher *SecretHostMatcher
 	resolve       resolveFunc
 	dial          dialFunc
+	connect       connectFunc
 }
 
 func refuseResolve(_ context.Context, host string) ([]net.IP, error) {
@@ -93,7 +94,7 @@ func refuseDial(_ context.Context, network, addr string) (net.Conn, error) {
 
 // startNetworkWithSeams is startNetworkWith's body with the seams exposed. It
 // mirrors gvproxy_create: buildTapConfig → virtualnetwork.New →
-// installAllowNetHandlers with the same filter and dialer a box gets.
+// installOutboundHandlers with the same filter and dialer a box gets.
 func startNetworkWithSeams(t *testing.T, cfg GvproxyConfig, seams networkSeams) *guestTap {
 	t.Helper()
 
@@ -101,7 +102,13 @@ func startNetworkWithSeams(t *testing.T, cfg GvproxyConfig, seams networkSeams) 
 		seams.resolve = refuseResolve
 	}
 	if seams.dial == nil {
-		seams.dial = refuseDial
+		seams.dial = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, _, err := net.SplitHostPort(addr)
+			if err != nil || !net.ParseIP(host).IsLoopback() {
+				return refuseDial(ctx, network, addr)
+			}
+			return (&net.Dialer{}).DialContext(ctx, network, addr)
+		}
 	}
 
 	tapConfig := buildTapConfig(cfg, types.QemuProtocol)
@@ -114,35 +121,32 @@ func startNetworkWithSeams(t *testing.T, cfg GvproxyConfig, seams networkSeams) 
 	if err != nil {
 		t.Fatalf("virtualnetwork.New: %v", err)
 	}
-	policy, err := newOutboundPolicyController(vn, tapConfig, cfg.GuestIP, seams.ca, seams.secretMatcher, outboundPolicy{Mode: "enabled", AllowNet: cfg.AllowNet})
+	policy, err := newOutboundPolicyController(vn, tapConfig, cfg.GuestIP, seams.ca, seams.secretMatcher, outboundPolicy{Mode: "enabled", AllowNet: cfg.AllowNet}, cfg.OutboundRevision, egressTransport{resolve: seams.resolve, dial: seams.dial, connect: seams.connect})
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	var filter *AllowNetFilter
-	if len(cfg.AllowNet) > 0 {
-		filter = newAllowNetFilter(cfg)
-	}
-	// Same condition as production: secrets alone are reason enough to
-	// replace the upstream forwarders.
-	if len(cfg.AllowNet) > 0 || seams.secretMatcher != nil {
-		dialer, err := newEgressDialer(filter, cfg.Subnet)
-		if err != nil {
-			t.Fatalf("newEgressDialer: %v", err)
-		}
-		dialer.resolve = seams.resolve
-		dialer.dial = seams.dial
-		if err := installAllowNetHandlers(vn, tapConfig, tapConfig.Ec2MetadataAccess, filter, dialer, seams.ca, seams.secretMatcher); err != nil {
-			t.Fatalf("installAllowNetHandlers: %v", err)
-		}
-	}
-
 	guestSide, stackSide := net.Pipe()
 	ctx, cancel := context.WithCancel(context.Background())
-	go func() { _ = vn.AcceptQemu(ctx, wrapConn(stackSide, 4, cfg.RateLimit)) }()
+	accepted := make(chan struct{})
+	go func() {
+		defer close(accepted)
+		_ = vn.AcceptQemu(ctx, wrapConn(stackSide, 4, cfg.RateLimit))
+	}()
+	nic := policy.nic
 	t.Cleanup(func() {
+		// Stop packet delivery before disconnecting the switch's peer. Closing
+		// endpoints may emit resets, so their routes must already be disabled.
+		_ = policy.stack.DisableNIC(nic)
+		policy.stack.Close()
 		cancel()
 		_ = guestSide.Close()
+		select {
+		case <-accepted:
+		case <-time.After(5 * time.Second):
+			t.Error("guest link did not stop during cleanup")
+		}
+		policy.stack.Wait()
 	})
 
 	tap := &guestTap{conn: guestSide, frames: make(chan []byte, 64), policy: policy}
@@ -453,6 +457,38 @@ func TestAllowNetBlocksHostAliasTCP(t *testing.T) {
 	}
 }
 
+// A real guest connection completes the handshake and exercises relay before
+// the test shuts down the link.
+func assertTCPForwarded(t *testing.T, dial guestDialer, dstIP string, port uint16, accepted <-chan net.Conn) {
+	t.Helper()
+	guest, err := dial(dstIP, port)
+	if err != nil {
+		t.Fatalf("dial guest TCP to %s:%d: %v", dstIP, port, err)
+	}
+	defer guest.Close()
+	var upstream net.Conn
+	select {
+	case upstream = <-accepted:
+	case <-time.After(forwardWindow):
+		t.Fatal("guest TCP connection did not reach its listener")
+	}
+	defer upstream.Close()
+	deadline := time.Now().Add(forwardWindow)
+	if err := guest.SetWriteDeadline(deadline); err != nil {
+		t.Fatal(err)
+	}
+	if err := upstream.SetReadDeadline(deadline); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(guest, probePayload); err != nil {
+		t.Fatal(err)
+	}
+	payload := make([]byte, len(probePayload))
+	if _, err := io.ReadFull(upstream, payload); err != nil || string(payload) != probePayload {
+		t.Fatalf("forwarded TCP payload = %q, error = %v", payload, err)
+	}
+}
+
 // TestAllowNetForwardsListedHostAlias pins the other half of the contract:
 // once the alias is listed, policy still matches the pre-NAT address while the
 // forwarder dials the NAT-translated loopback, so the host stays reachable.
@@ -483,13 +519,7 @@ func TestAllowNetForwardsListedHostAlias(t *testing.T) {
 		t.Fatalf("forwarded payload = %q, want %q", buf[:n], probePayload)
 	}
 
-	tap.send(t, tcpSynFrame(t, cfg.HostIP, tcpPort))
-	select {
-	case c := <-accepted:
-		_ = c.Close()
-	case <-time.After(forwardWindow):
-		t.Fatal("a listed host alias must forward TCP to host loopback")
-	}
+	assertTCPForwarded(t, startGuestStack(t, tap, cfg), cfg.HostIP, tcpPort, accepted)
 }
 
 // TestAllowNetHostnameRulesAlsoBindUDP: a hostname-only allowlist denies all
@@ -555,7 +585,7 @@ func TestStartupPerformsNoDNSLookups(t *testing.T) {
 	// (startNetworkWithSeams) rather than calling it, so a resolution added
 	// directly to gvproxy_create is outside what any test in this package
 	// sees. The pieces it does build — newAllowNetFilter, newEgressDialer,
-	// installAllowNetHandlers — are where such a resolution would naturally
+	// installOutboundHandlers — are where such a resolution would naturally
 	// go, and those are covered.
 	restore := systemResolve
 	systemResolve = counting
@@ -608,12 +638,5 @@ func TestUnfilteredNetworkForwardsUnlistedTCP(t *testing.T) {
 		}
 	}()
 
-	tap.send(t, tcpSynFrame(t, unlistedIP, port))
-
-	select {
-	case conn := <-accepted:
-		_ = conn.Close()
-	case <-time.After(forwardWindow):
-		t.Fatal("default handler did not forward TCP — harness is not delivering frames to the stack")
-	}
+	assertTCPForwarded(t, startGuestStack(t, tap, testGvproxyConfig()), unlistedIP, port, accepted)
 }

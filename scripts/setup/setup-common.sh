@@ -69,11 +69,22 @@ check_rust() {
     fi
 }
 
+# Buffer complete responses before passing downloaded text to a shell or parser.
+fetch_setup_text() (
+    local tmpfile
+    tmpfile=$(mktemp) || exit 1
+    trap 'rm -f "$tmpfile"' EXIT
+    sh "$SCRIPT_DIR/build/retry-fetch.sh" curl --retry 0 -fsSL "$@" -o "$tmpfile" || exit $?
+    cat "$tmpfile"
+)
+
 # Install Rust
 install_rust() {
     echo ""
     print_section "Installing Rust..."
-    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+    local installer
+    installer=$(fetch_setup_text --proto '=https' --tlsv1.2 https://sh.rustup.rs) || return 1
+    sh -s -- -y <<< "$installer" || return 1
     source "${CARGO_HOME:-$HOME/.cargo}/env"
     print_success "Rust installed"
 }
@@ -177,7 +188,8 @@ install_go_from_official() {
 
     print_step "Fetching latest Go version... "
     local go_version
-    go_version=$(curl -sL https://go.dev/VERSION?m=text | head -1)
+    go_version=$(fetch_setup_text 'https://go.dev/VERSION?m=text') || return 1
+    go_version=${go_version%%$'\n'*}
     if [ -z "$go_version" ]; then
         print_error "Failed to fetch Go version from go.dev"
         return 1
@@ -189,7 +201,7 @@ install_go_from_official() {
 
     print_step "Downloading ${tarball}... "
     local tmpfile="/tmp/${tarball}"
-    if ! curl -sSL "$url" -o "$tmpfile"; then
+    if ! sh "$SCRIPT_DIR/build/download-archive.sh" "$url" "$tmpfile"; then
         print_error "Failed to download Go from $url"
         return 1
     fi
@@ -335,7 +347,7 @@ install_nodejs_from_tarball() {
 
     print_step "Downloading ${tarball}... "
     local tmpfile="/tmp/${tarball}"
-    if ! curl -fsSL "$url" -o "$tmpfile"; then
+    if ! sh "$SCRIPT_DIR/build/download-archive.sh" "$url" "$tmpfile"; then
         print_error "Failed to download Node.js from $url"
         return 1
     fi
@@ -360,7 +372,7 @@ install_nodejs_from_nodesource() {
     # apt-get update; pipe through sudo so it has the right privileges, but
     # keep the body in a here-string to avoid shell quoting pitfalls.
     local nodesource_script
-    if ! nodesource_script=$(curl -fsSL "$nodesource_url"); then
+    if ! nodesource_script=$(fetch_setup_text "$nodesource_url"); then
         print_error "Failed to download NodeSource setup script"
         return 1
     fi
@@ -371,7 +383,7 @@ install_nodejs_from_nodesource() {
     print_success "Configured"
 
     print_step "Installing nodejs... "
-    run_with_sudo apt-get install -y -qq nodejs
+    run_with_sudo apt-get install -y -qq -o Acquire::Retries=3 nodejs
     print_success "Installed"
 
     local installed_version

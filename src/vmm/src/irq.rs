@@ -59,6 +59,16 @@ impl IrqLine {
         Ok(())
     }
 
+    /// Synchronizes the software-tracked line level after cold snapshot restore
+    /// without issuing a host `set_line` call.
+    #[cfg_attr(
+        not(any(test, target_arch = "x86_64")),
+        expect(dead_code, reason = "Only x86_64 restores IRQ levels yet.")
+    )]
+    pub(crate) fn restore_level(&self, level: bool) {
+        self.high.store(level, Ordering::SeqCst);
+    }
+
     /// Raises an edge: sets the line, then clears it. A failed set skips the
     /// clear; a failed clear leaves the line set, and the next pulse lowers it
     /// before raising so the next notification still makes an edge.

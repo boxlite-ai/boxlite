@@ -130,13 +130,22 @@ fn execute<F: FileSystem + Sync>(
     writable: &[usize],
 ) -> (Result<usize, FsError>, Vec<u8>) {
     let memory = memory();
+    execute_in(&memory, server, request, writable)
+}
+
+fn execute_in<F: FileSystem + Sync>(
+    memory: &GuestMemoryMmap,
+    server: &Server<F>,
+    request: &[u8],
+    writable: &[usize],
+) -> (Result<usize, FsError>, Vec<u8>) {
     memory.write_slice(request, GuestAddress(INPUT)).unwrap();
     let capacity: usize = writable.iter().sum();
     memory
         .write_slice(&vec![0xa5; capacity], GuestAddress(OUTPUT))
         .unwrap();
-    let chain = chain(&memory, request.len(), writable);
-    let (reader, writer) = request_buffers(&memory, chain).unwrap();
+    let chain = chain(memory, request.len(), writable);
+    let (reader, writer) = request_buffers(memory, chain).unwrap();
     let result = server.handle_message(reader, writer);
     let mut output = vec![0; capacity];
     memory
@@ -426,6 +435,139 @@ fn real_backend_read_and_write_use_disjoint_split_response() {
 }
 
 #[test]
+fn append_handle_mapped_writeback_preserves_offsets_and_open_authority() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for create in [false, true] {
+        let dir = TempDir::new();
+        let path = dir.0.join("file");
+        if !create {
+            drop(dir.file());
+        }
+        let server = dir.server();
+        init(&server);
+        let root = lookup(&server, ROOT_ID, b"shared\0").nodeid;
+        let flags = (libc::O_RDWR | libc::O_APPEND) as u32;
+        let (inode, fh) = if create {
+            let mut body = CreateIn {
+                flags,
+                mode: 0,
+                ..Default::default()
+            }
+            .as_slice()
+            .to_vec();
+            body.extend_from_slice(b"file\0");
+            let (result, reply) = execute(
+                &server,
+                &request(Opcode::Create as u32, root, &body),
+                &[256],
+            );
+            assert!(result.is_ok());
+            assert_eq!(
+                header(&reply).error,
+                0,
+                "CREATE mode 000 must retain its open authority"
+            );
+            (
+                object::<EntryOut>(&reply, size_of::<OutHeader>()).nodeid,
+                object::<OpenOut>(&reply, size_of::<OutHeader>() + size_of::<EntryOut>()).fh,
+            )
+        } else {
+            let inode = lookup(&server, root, b"file\0").nodeid;
+            let (result, reply) = execute(
+                &server,
+                &request(
+                    Opcode::Open as u32,
+                    inode,
+                    OpenIn {
+                        flags,
+                        ..Default::default()
+                    }
+                    .as_slice(),
+                ),
+                &[256],
+            );
+            assert!(result.is_ok());
+            assert_eq!(header(&reply).error, 0);
+            (inode, object::<OpenOut>(&reply, size_of::<OutHeader>()).fh)
+        };
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let host = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        host.write_all_at(&[b'x'; 4096], 0).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o0)).unwrap();
+        fs::remove_file(&path).unwrap();
+
+        let write = |payload: &[u8], cached: bool, append: bool| {
+            let mut body = WriteIn {
+                fh,
+                offset: 0,
+                size: payload.len() as u32,
+                // Linux marks mmap writeback with FUSE_WRITE_CACHE.
+                write_flags: u32::from(cached),
+                flags: if append {
+                    flags
+                } else {
+                    flags & !libc::O_APPEND as u32
+                },
+                ..Default::default()
+            }
+            .as_slice()
+            .to_vec();
+            body.extend_from_slice(payload);
+            let (result, reply) =
+                execute(&server, &request(Opcode::Write as u32, inode, &body), &[64]);
+            assert!(result.is_ok());
+            assert_eq!(header(&reply).error, 0);
+            assert_eq!(
+                object::<WriteOut>(&reply, size_of::<OutHeader>()).size,
+                payload.len() as u32
+            );
+        };
+        write(b"A", false, true);
+        assert_eq!(host.metadata().unwrap().len(), 4097);
+        write(&[b'B'; 4096], true, true);
+        assert_eq!(
+            host.metadata().unwrap().len(),
+            4097,
+            "mapped writeback must overwrite, not append"
+        );
+        write(b"C", false, true);
+        write(b"D", false, false);
+        write(b"E", false, true);
+        let mut actual = [0; 4099];
+        host.read_exact_at(&mut actual, 0).unwrap();
+        assert_eq!(actual[0], b'D');
+        assert_eq!(&actual[1..4096], &[b'B'; 4095]);
+        assert_eq!(&actual[4096..], b"ACE");
+        assert_eq!(host.metadata().unwrap().len(), 4099);
+        let (_, reply) = execute(
+            &server,
+            &request(
+                Opcode::CopyFileRange as u32,
+                inode,
+                CopyfilerangeIn {
+                    fh_in: fh,
+                    off_in: 0,
+                    nodeid_out: inode,
+                    fh_out: fh,
+                    off_out: 4096,
+                    len: 1,
+                    flags: 0,
+                }
+                .as_slice(),
+            ),
+            &[64],
+        );
+        assert_eq!(header(&reply).error, -libc::EBADF);
+        assert_eq!(host.metadata().unwrap().len(), 4099);
+    }
+}
+
+#[test]
 fn positioned_transfers_clamp_count_and_capacity_and_preserve_split_prefix() {
     let dir = TempDir::new();
     let file = dir.file();
@@ -439,7 +581,7 @@ fn positioned_transfers_clamp_count_and_capacity_and_preserve_split_prefix() {
         .unwrap();
     let chain = chain(&memory, 8, &[32]);
     let (mut reader, mut writer) = request_buffers(&memory, chain).unwrap();
-    assert_eq!(reader.read_to_at(&file, 1, 3).unwrap(), 1);
+    assert_eq!(reader.read_to_at(&file, 1, 3, false).unwrap(), 1);
     assert_eq!(fs::read(dir.0.join("file")).unwrap(), b"012a456789");
     assert_eq!(reader.available_bytes(), 7);
     assert!(writer.split_at(33).is_err());
@@ -459,6 +601,122 @@ fn positioned_transfers_clamp_count_and_capacity_and_preserve_split_prefix() {
     let mut rest = [0; 7];
     reader.read_exact(&mut rest).unwrap();
     assert_eq!(&rest, b"bcdefgh");
+}
+
+#[test]
+fn append_transfer_bounds_vectors_and_preserves_unwritten_input() {
+    let dir = TempDir::new();
+    let file = dir.file();
+    file.write_all_at(b"prefix", 0).unwrap();
+    let readonly = File::open(dir.0.join("file")).unwrap();
+    let count = libc::UIO_MAXIOV as usize + 1;
+    let mut regions = Vec::with_capacity(count + 2);
+    regions.push((GuestAddress(0), INPUT as usize));
+    for index in 0..count {
+        regions.push((GuestAddress(INPUT + index as u64), 1));
+    }
+    regions.push((GuestAddress(OUTPUT), 4096));
+    let memory = GuestMemoryMmap::from_ranges(&regions).unwrap();
+    memory
+        .write_slice(&vec![b'a'; count], GuestAddress(INPUT))
+        .unwrap();
+    let (mut reader, _) = request_buffers(&memory, chain(&memory, count, &[32])).unwrap();
+    assert_eq!(
+        reader
+            .read_to_at(&readonly, count, 0, true)
+            .unwrap_err()
+            .raw_os_error(),
+        Some(libc::EBADF)
+    );
+    assert_eq!(reader.available_bytes(), count);
+    assert_eq!(reader.read_to_at(&file, 0, 0, true).unwrap(), 0);
+    assert_eq!(file.metadata().unwrap().len(), 6);
+    assert_eq!(reader.available_bytes(), count);
+    assert_eq!(reader.read_to_at(&file, count, 0, true).unwrap(), count - 1);
+    assert_eq!(reader.available_bytes(), 1);
+    assert_eq!(reader.read_to_at(&file, count, 0, true).unwrap(), 1);
+    assert_eq!(reader.available_bytes(), 0);
+    let actual = fs::read(dir.0.join("file")).unwrap();
+    assert_eq!(&actual[..6], b"prefix");
+    assert_eq!(&actual[6..], vec![b'a'; count]);
+}
+
+#[test]
+fn fragmented_append_keeps_each_request_contiguous_with_host_writers() {
+    const RECORD: usize = 256;
+    const COUNT: usize = 32;
+    let dir = TempDir::new();
+    drop(dir.file());
+    let server = dir.server();
+    init(&server);
+    let root = lookup(&server, ROOT_ID, b"shared\0").nodeid;
+    let inode = lookup(&server, root, b"file\0").nodeid;
+    let flags = (libc::O_RDWR | libc::O_APPEND) as u32;
+    let (_, opened) = execute(
+        &server,
+        &request(
+            Opcode::Open as u32,
+            inode,
+            OpenIn {
+                flags,
+                ..Default::default()
+            }
+            .as_slice(),
+        ),
+        &[256],
+    );
+    assert_eq!(header(&opened).error, 0);
+    let fh = object::<OpenOut>(&opened, size_of::<OutHeader>()).fh;
+    let mut body = WriteIn {
+        fh,
+        size: RECORD as u32,
+        flags,
+        ..Default::default()
+    }
+    .as_slice()
+    .to_vec();
+    body.extend_from_slice(&[b'G'; RECORD]);
+    let write = request(Opcode::Write as u32, inode, &body);
+    let mut host = OpenOptions::new()
+        .append(true)
+        .open(dir.0.join("file"))
+        .unwrap();
+    let split = INPUT as usize + size_of::<InHeader>() + size_of::<WriteIn>() + RECORD / 2;
+    let memory = GuestMemoryMmap::from_ranges(&[
+        (GuestAddress(0), split),
+        (GuestAddress(split as u64), 0x20000 - split),
+    ])
+    .unwrap();
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            barrier.wait();
+            for _ in 0..COUNT {
+                let (result, reply) = execute_in(&memory, &server, &write, &[64]);
+                assert!(result.is_ok());
+                assert_eq!(header(&reply).error, 0);
+                assert_eq!(
+                    object::<WriteOut>(&reply, size_of::<OutHeader>()).size,
+                    RECORD as u32
+                );
+            }
+        });
+        scope.spawn(|| {
+            barrier.wait();
+            for _ in 0..COUNT {
+                host.write_all(&[b'H'; RECORD]).unwrap();
+            }
+        });
+    });
+    let actual = fs::read(dir.0.join("file")).unwrap();
+    assert_eq!(actual.len(), 2 * COUNT * RECORD);
+    let mut guest_records = 0;
+    for record in actual.as_chunks::<RECORD>().0 {
+        assert!(record[0] == b'G' || record[0] == b'H');
+        assert!(record.iter().all(|byte| *byte == record[0]));
+        guest_records += usize::from(record[0] == b'G');
+    }
+    assert_eq!(guest_records, COUNT);
 }
 
 #[test]
@@ -750,6 +1008,45 @@ fn init_version_floor_and_adaptive_readdirplus_dependency_are_explicit() {
     }
 }
 
+#[test]
+fn init_negotiates_extended_flags_only_when_the_guest_offers_them() {
+    for offered in [
+        FsOptions::DIRECT_IO_ALLOW_MMAP | FsOptions::ALLOW_IDMAP,
+        FsOptions::ALLOW_IDMAP,
+        FsOptions::empty(),
+    ] {
+        let dir = TempDir::new();
+        let server = dir.server();
+        let init_ext = FsOptions::INIT_EXT.bits() as u32;
+        let mut body = InitInCompat {
+            major: KERNEL_VERSION,
+            minor: KERNEL_MINOR_VERSION,
+            flags: init_ext,
+            ..Default::default()
+        }
+        .as_slice()
+        .to_vec();
+        body.extend_from_slice(
+            InitInExt {
+                flags2: (offered.bits() >> 32) as u32,
+                ..Default::default()
+            }
+            .as_slice(),
+        );
+        let (result, reply) = execute(&server, &request(Opcode::Init as u32, 0, &body), &[256]);
+        assert_eq!(
+            result.unwrap(),
+            size_of::<OutHeader>() + size_of::<InitOut>()
+        );
+        assert_eq!(header(&reply).error, 0);
+        let out: InitOut = object(&reply, size_of::<OutHeader>());
+        // The kernel reads flags2 only when the reply carries INIT_EXT.
+        assert_ne!(out.flags & init_ext, 0);
+        assert_eq!(u64::from(out.flags2) << 32, offered.bits());
+        lookup(&server, ROOT_ID, b"shared\0");
+    }
+}
+
 // Every operation goes through fragmented guest reply descriptors and checks
 // the used length against the actual FUSE frame, including untouched capacity.
 fn wire(
@@ -1035,6 +1332,20 @@ fn wire_created_objects_keep_data_attributes_names_and_handles_consistent() {
         fs::metadata(dir.0.join("nested/hardlink")).unwrap().ino(),
         fs::metadata(&path).unwrap().ino()
     );
+    wire(
+        &server,
+        Opcode::Rename2,
+        nested,
+        &named(
+            Rename2In {
+                newdir: nested,
+                flags: libc::RENAME_WHITEOUT | libc::RENAME_EXCHANGE,
+                ..Default::default()
+            },
+            b"hardlink\0other\0",
+        ),
+        libc::EINVAL,
+    );
     assert!(path.exists());
     wire(
         &server,
@@ -1093,6 +1404,24 @@ fn wire_created_objects_keep_data_attributes_names_and_handles_consistent() {
     );
     wire(&server, Opcode::Rmdir, root, b"nested\0", 0);
     assert!(!dir.0.join("nested").exists());
+}
+
+#[test]
+fn ioctl_reports_eopnotsupp_instead_of_enosys() {
+    let directory = TempDir::new();
+    let server = directory.server();
+    init(&server);
+    // ENOSYS would reach the guest as ENOTTY; EOPNOTSUPP reports ENOTSUP as
+    // libkrun does.
+    for _ in 0..2 {
+        let (result, reply) = execute(
+            &server,
+            &request(Opcode::Ioctl as u32, ROOT_ID, &[0; 40]),
+            &[16],
+        );
+        assert_eq!(result.unwrap(), 16);
+        assert_eq!(header(&reply).error, -libc::EOPNOTSUPP);
+    }
 }
 
 #[test]
@@ -1292,6 +1621,25 @@ fn wire_xattrs_and_positioned_range_operations_match_host_results() {
         .as_slice(),
         libc::EINVAL,
     );
+    let host = File::open(dir.0.join("target")).unwrap();
+    for whence in [libc::SEEK_DATA, libc::SEEK_HOLE] {
+        // SAFETY: the descriptor is owned by this test.
+        assert!(unsafe { libc::lseek64(host.as_raw_fd(), -1, whence) } < 0);
+        let expected = std::io::Error::last_os_error().raw_os_error().unwrap();
+        wire(
+            &server,
+            Opcode::Lseek,
+            target,
+            LseekIn {
+                fh: output,
+                offset: (-1_i64) as u64,
+                whence: whence as u32,
+                ..Default::default()
+            }
+            .as_slice(),
+            expected,
+        );
+    }
     let copy = CopyfilerangeIn {
         fh_in: input,
         off_in: 2,
@@ -1346,19 +1694,66 @@ fn wire_xattrs_and_positioned_range_operations_match_host_results() {
 }
 
 #[test]
+fn wire_mknod_creates_fifo_and_socket_nodes_but_never_devices() {
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    let dir = TempDir::new();
+    let server = dir.server();
+    init(&server);
+    let root = lookup(&server, ROOT_ID, b"shared\0").nodeid;
+    for (name, kind, mode) in [
+        ("fifo", libc::S_IFIFO, 0o640),
+        ("socket", libc::S_IFSOCK, 0o600),
+    ] {
+        let mknod = named(
+            MknodIn {
+                mode: kind | mode,
+                rdev: 0,
+                umask: 0o022,
+                padding: 0,
+            },
+            &[name.as_bytes(), b"\0"].concat(),
+        );
+        let reply = wire(&server, Opcode::Mknod, root, &mknod, 0);
+        assert_eq!(reply.len(), 16 + size_of::<EntryOut>());
+        let entry: EntryOut = object(&reply, 16);
+        assert_eq!(entry.attr.mode, kind | (mode & !0o022));
+        let metadata = fs::metadata(dir.0.join(name)).unwrap();
+        assert_eq!(metadata.permissions().mode(), kind | (mode & !0o022));
+        assert_eq!(metadata.file_type().is_fifo(), kind == libc::S_IFIFO);
+        assert_eq!(metadata.file_type().is_socket(), kind == libc::S_IFSOCK);
+        wire(&server, Opcode::Mknod, root, &mknod, libc::EEXIST);
+    }
+    for kind in [libc::S_IFCHR, libc::S_IFBLK] {
+        let mknod = named(
+            MknodIn {
+                mode: kind | 0o600,
+                rdev: 0,
+                umask: 0,
+                padding: 0,
+            },
+            b"device\0",
+        );
+        wire(&server, Opcode::Mknod, root, &mknod, libc::EOPNOTSUPP);
+        assert!(!dir.0.join("device").exists());
+    }
+}
+
+#[test]
 fn optional_kernel_requests_preserve_standard_enosys_fallback() {
     let directory = TempDir::new();
     let server = directory.server();
     init(&server);
-    // Only these opt-outs avoid both EPOLLERR and false synchronization success.
-    for (opcode, size) in [(39, 32), (40, 24)] {
-        let (result, reply) = execute(&server, &request(opcode, ROOT_ID, &vec![0; size]), &[16]);
-        assert_eq!(result.unwrap(), 16);
-        assert_eq!(header(&reply).error, -libc::ENOSYS);
-    }
-    for opcode in [37, 48, 31, 50, u32::MAX] {
+    // Optional requests retain the kernel's standard ENOSYS fallback.
+    let (result, reply) = execute(
+        &server,
+        &request(Opcode::Poll as u32, ROOT_ID, &[0; 24]),
+        &[16],
+    );
+    assert_eq!(result.unwrap(), 16);
+    assert_eq!(header(&reply).error, -libc::ENOSYS);
+    for opcode in [37, 48, 31, 52, u32::MAX] {
         let (_, reply) = execute(&server, &request(opcode, ROOT_ID, &[0; 32]), &[16]);
-        assert_eq!(header(&reply).error, -libc::EOPNOTSUPP);
+        assert_eq!(header(&reply).error, -libc::ENOSYS);
     }
     let root = lookup(&server, ROOT_ID, b"shared\0").nodeid;
     let (_, reply) = execute(
@@ -1367,6 +1762,33 @@ fn optional_kernel_requests_preserve_standard_enosys_fallback() {
         &[256],
     );
     assert_eq!(header(&reply).error, -libc::ENOENT);
+}
+
+#[test]
+fn syncfs_replies_after_syncing_and_validates_its_padding_word() {
+    let directory = TempDir::new();
+    let server = directory.server();
+    init(&server);
+    let (result, reply) = execute(
+        &server,
+        &request(
+            Opcode::Syncfs as u32,
+            ROOT_ID,
+            SyncfsIn::default().as_slice(),
+        ),
+        &[16],
+    );
+    assert_eq!(result.unwrap(), 16);
+    assert_eq!(header(&reply).error, 0);
+    // FUSE_SYNCFS carries exactly one padding word.
+    for body in [Vec::new(), vec![0; 4], vec![0; 12]] {
+        let (_, reply) = execute(
+            &server,
+            &request(Opcode::Syncfs as u32, ROOT_ID, &body),
+            &[16],
+        );
+        assert_eq!(header(&reply).error, -libc::EINVAL);
+    }
 }
 
 #[test]
@@ -1423,4 +1845,26 @@ fn readdirplus_returns_accepted_prefix_before_unlinked_directory_error() {
         assert_eq!(result.unwrap(), 16);
         assert_eq!(header(&reply).error, -libc::ENOENT);
     }
+}
+
+#[test]
+fn rename2_whiteout_leaves_character_device_placeholder_over_wire() {
+    let dir = TempDir::new();
+    fs::write(dir.0.join("src"), b"payload").unwrap();
+    let server = dir.server();
+    init(&server);
+    let root = lookup(&server, ROOT_ID, b"shared\0").nodeid;
+    let whiteout = named(
+        Rename2In {
+            newdir: root,
+            flags: libc::RENAME_WHITEOUT,
+            ..Default::default()
+        },
+        b"src\0dst\0",
+    );
+    assert_eq!(wire(&server, Opcode::Rename2, root, &whiteout, 0).len(), 16);
+    let placeholder = lookup(&server, root, b"src\0");
+    assert_eq!(placeholder.attr.mode & libc::S_IFMT, libc::S_IFCHR);
+    assert_eq!(placeholder.attr.rdev, 0);
+    assert_eq!(fs::read(dir.0.join("dst")).unwrap(), b"payload");
 }

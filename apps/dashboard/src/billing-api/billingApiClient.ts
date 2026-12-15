@@ -77,6 +77,14 @@ export class BillingApiClient {
     await this.axiosInstance.put(`/organization/${organizationId}/wallet/automatic-top-up`, automaticTopUp)
   }
 
+  public async getOrganizationReferralCode(organizationId: string, signal?: AbortSignal): Promise<string> {
+    const { data } = await this.axiosInstance.get<{ code: string }>(
+      `/organization/${encodeURIComponent(organizationId)}/referral-code`,
+      { signal },
+    )
+    return data.code
+  }
+
   public async getOrganizationBillingPortalUrl(organizationId: string): Promise<string> {
     const response = await this.axiosInstance.get(`/organization/${organizationId}/portal-url`)
     return response.data

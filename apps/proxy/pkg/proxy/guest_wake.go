@@ -172,7 +172,11 @@ func pollGuestPort(ctx context.Context, runnerInfo *RunnerInfo, boxID string, po
 // answer that retrying cannot change is returned; anything else is logged and
 // the caller keeps polling the dial.
 func (p *Proxy) wakeBox(ctx context.Context, boxID string, deadline time.Time) error {
-	result := p.wakeGroup.DoChan(boxID, func() (any, error) {
+	key := boxID
+	if replacement, _ := ctx.Value(activeReplacementKey{}).(bool); replacement {
+		key += ":replacement"
+	}
+	result := p.wakeGroup.DoChan(key, func() (any, error) {
 		// Detached so one client hanging up does not fail the others.
 		wakeCtx, cancel := context.WithDeadline(context.WithoutCancel(ctx), deadline)
 		defer cancel()
@@ -189,7 +193,7 @@ func (p *Proxy) wakeBox(ctx context.Context, boxID string, deadline time.Time) e
 	switch {
 	case err == nil:
 		return nil
-	case errors.Is(err, errBoxStopped), errors.Is(err, errBoxUnavailable), errors.As(err, &notFound):
+	case errors.Is(err, errInsufficientBalance), errors.Is(err, errBoxStopped), errors.Is(err, errBoxUnavailable), errors.As(err, &notFound):
 		return err
 	case errors.Is(err, context.DeadlineExceeded):
 		slog.WarnContext(ctx, "box did not start within the wake budget", "box", boxID)
@@ -209,6 +213,9 @@ func (p *Proxy) requestEnsureReady(ctx context.Context, boxID string) error {
 	if err != nil {
 		return fmt.Errorf("build ensure-ready request: %w", err)
 	}
+	if replacement, _ := ctx.Value(activeReplacementKey{}).(bool); replacement {
+		request.Header.Set(activeReplacementHeader, "1")
+	}
 	request.Header.Set("Authorization", configuration.DefaultHeader["Authorization"])
 	client := configuration.HTTPClient
 	if client == nil {
@@ -224,7 +231,12 @@ func (p *Proxy) requestEnsureReady(ctx context.Context, boxID string) error {
 		return nil
 	case http.StatusConflict:
 		return errBoxStopped
-	case http.StatusBadRequest, http.StatusForbidden:
+	case http.StatusForbidden:
+		if billingRefusal(response) {
+			return errInsufficientBalance
+		}
+		fallthrough
+	case http.StatusBadRequest:
 		return errBoxUnavailable
 	case http.StatusNotFound:
 		return common_errors.NewNotFoundError(fmt.Errorf("box %s not found", boxID))

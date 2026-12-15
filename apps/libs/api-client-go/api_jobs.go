@@ -344,6 +344,7 @@ type JobsAPIPollJobsRequest struct {
 	ApiService JobsAPI
 	timeout *float32
 	limit *float32
+	capabilities *string
 }
 
 // Timeout in seconds for long polling (default: 30, max: 60)
@@ -355,6 +356,12 @@ func (r JobsAPIPollJobsRequest) Timeout(timeout float32) JobsAPIPollJobsRequest 
 // Maximum number of jobs to return (default: 10, max: 100)
 func (r JobsAPIPollJobsRequest) Limit(limit float32) JobsAPIPollJobsRequest {
 	r.limit = &limit
+	return r
+}
+
+// Comma-separated capabilities the polling runner binary itself provides (e.g. filestore,volume-mount-options). Jobs that require a capability only return to a poll that declares it.
+func (r JobsAPIPollJobsRequest) Capabilities(capabilities string) JobsAPIPollJobsRequest {
+	r.capabilities = &capabilities
 	return r
 }
 
@@ -403,6 +410,9 @@ func (a *JobsAPIService) PollJobsExecute(r JobsAPIPollJobsRequest) (*PollJobsRes
 	}
 	if r.limit != nil {
 		parameterAddToHeaderOrQuery(localVarQueryParams, "limit", r.limit, "form", "")
+	}
+	if r.capabilities != nil {
+		parameterAddToHeaderOrQuery(localVarQueryParams, "capabilities", r.capabilities, "form", "")
 	}
 	// to determine the Content-Type header
 	localVarHTTPContentTypes := []string{}

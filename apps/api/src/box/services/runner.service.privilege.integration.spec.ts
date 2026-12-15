@@ -65,6 +65,9 @@ describeIfDatabase('RunnerService privilege capability (integration, real Postgr
 
   beforeEach(async () => {
     await runners.clear()
+    // Candidate answers may legitimately lag by the 1s TTL; clearing here
+    // emulates the TTL elapsing between tests so each pins fresh semantics.
+    service['topScoreRunnersCache'].clear()
     runnerAdapter.healthCheck.mockReset().mockResolvedValue(undefined)
     runnerAdapter.runnerInfo.mockReset().mockResolvedValue({})
     eventEmitter.emit.mockClear()

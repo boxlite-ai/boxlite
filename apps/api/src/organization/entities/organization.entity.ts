@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { Column, CreateDateColumn, Entity, OneToMany, PrimaryGeneratedColumn, UpdateDateColumn } from 'typeorm'
+import { Column, CreateDateColumn, Entity, Index, OneToMany, PrimaryGeneratedColumn, UpdateDateColumn } from 'typeorm'
 import type { OnboardingDto } from '../dto/onboarding.dto'
 import type { CancellationFeedback } from '../dto/cancellation-feedback'
 import { OrganizationUser } from './organization-user.entity'
@@ -12,6 +12,9 @@ import { OrganizationRole } from './organization-role.entity'
 import { OrganizationInvitation } from './organization-invitation.entity'
 import { OrganizationResourcePermission } from '../enums/organization-resource-permission.enum'
 
+@Index('organization_referred_by_organization_idx', ['referredByOrganizationId'], {
+  where: '"referredByOrganizationId" IS NOT NULL',
+})
 @Entity()
 export class Organization {
   @PrimaryGeneratedColumn('uuid')
@@ -28,6 +31,10 @@ export class Organization {
 
   @Column()
   createdBy: string
+
+  /** Attribution survives deletion of the inviting organization. */
+  @Column({ type: 'uuid', nullable: true })
+  referredByOrganizationId: string | null
 
   @Column({
     default: true,

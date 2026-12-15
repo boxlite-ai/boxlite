@@ -192,8 +192,10 @@ def request_json(
     *,
     timeout: int = 30,
     authorized: bool = True,
+    context: E2EAuthContext | None = None,
+    follow_redirects: bool = True,
 ) -> tuple[int, dict[str, Any] | None]:
-    ctx = auth_context()
+    ctx = context if context is not None else auth_context()
     headers = ctx.auth_headers(content_type=body is not None) if authorized else {}
     req = urllib.request.Request(
         ctx.url_for(path),
@@ -201,8 +203,11 @@ def request_json(
         headers=headers,
         data=json.dumps(body).encode() if body is not None else None,
     )
+    open_request = urllib.request.urlopen
+    if not follow_redirects:
+        open_request = urllib.request.build_opener(_NoIdentityRedirect()).open
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as response:
+        with open_request(req, timeout=timeout) as response:
             raw = response.read()
             return response.status, json.loads(raw) if raw else None
     except urllib.error.HTTPError as exc:

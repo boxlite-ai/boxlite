@@ -19,6 +19,7 @@ import { subscribeBusinessEvents } from '../common/utils/business-event.util'
 import { RunnerService } from '../box/services/runner.service'
 import { BoxAutoResumeService } from '../box/services/box-auto-resume.service'
 import { BoxliteProxyController } from './boxlite-proxy.controller'
+import { RunnerProxyAgents } from './runner-proxy-agents'
 
 jest.mock('http-proxy-middleware', () => ({
   createProxyMiddleware: jest.fn(),
@@ -43,15 +44,17 @@ function makeHarness(box: Record<string, unknown>) {
     runnerService as never,
     autoResume as never,
     {} as never,
+    { forTarget: () => ({}), forTransfer: () => ({}) } as never,
+    { assertOrganizationIsNotSuspended: () => undefined } as never,
   )
   const call = (route: 'configureSsh' | 'enableSsh' | 'getSshStatus' | 'disableSsh') =>
     controller[route](auth, 'my-box', { url: '/ssh' } as never, {} as never, jest.fn())
   return { call, boxService, autoResume, proxyHandler }
 }
 
-function proxiedPath(): string {
+function proxiedPath(req: unknown): string {
   const options = jest.mocked(createProxyMiddleware).mock.calls[0][0]
-  return (options.pathRewrite as (path: string, req: unknown) => string)('/ignored', {})
+  return (options.pathRewrite as (path: string, req: unknown) => string)('/ignored', req)
 }
 
 describe('BoxliteProxyController SSH routes', () => {
@@ -66,16 +69,21 @@ describe('BoxliteProxyController SSH routes', () => {
       expect(boxService.findOneByIdOrName).toHaveBeenCalledWith('my-box', 'org-1')
       expect(boxService.updateLastActivityAt).toHaveBeenCalledWith('box-uuid', expect.any(Date))
       expect(autoResume.ensureReady).toHaveBeenCalledTimes(1)
-      expect(createProxyMiddleware).toHaveBeenCalledTimes(1)
+
       expect(proxyHandler).toHaveBeenCalledTimes(1)
-      expect(proxiedPath()).toBe('/v1/boxes/box-uuid/ssh')
+      expect(proxiedPath(proxyHandler.mock.calls[0][0])).toBe('/v1/boxes/box-uuid/ssh')
     })
 
     it('records a start which finishes between admission and the lifecycle lock', async () => {
       const { call, boxService, autoResume, proxyHandler } = makeHarness({ state: 'starting', desiredState: 'started' })
       const lifecycle = { ensureStartedForProxy: jest.fn().mockResolvedValue({ id: 'box-uuid', ...running }) }
       const lock = { lock: jest.fn().mockResolvedValue(true), unlock: jest.fn().mockResolvedValue(undefined) }
-      const resume = new BoxAutoResumeService(lifecycle as never, {} as never, lock as never)
+      const resume = new BoxAutoResumeService(
+        lifecycle as never,
+        {} as never,
+        { assertOrganizationIsNotSuspended: () => undefined } as never,
+        lock as never,
+      )
       autoResume.ensureReady.mockImplementation(resume.ensureReady.bind(resume))
       const outcomes: string[] = []
       const dispose = subscribeBusinessEvents((event) => {
@@ -133,7 +141,12 @@ describe('BoxliteProxyController SSH routes', () => {
           return started
         })
         const lock = { lock: jest.fn().mockResolvedValue(true), unlock: jest.fn().mockResolvedValue(undefined) }
-        const resume = new BoxAutoResumeService(boxService as never, { waitForStarted } as never, lock as never)
+        const resume = new BoxAutoResumeService(
+          boxService as never,
+          { waitForStarted } as never,
+          { assertOrganizationIsNotSuspended: () => undefined } as never,
+          lock as never,
+        )
         autoResume.ensureReady.mockImplementation(resume.ensureReady.bind(resume))
 
         const request = call('configureSsh')
@@ -143,7 +156,6 @@ describe('BoxliteProxyController SSH routes', () => {
           expect(waitForStarted).toHaveBeenCalledWith('box-uuid', 'org-1', 30, expect.any(Function))
           expect(waitForStarted).toHaveBeenCalledTimes(1)
           expect(boxService.findOneByIdOrName).toHaveBeenCalledTimes(2)
-          expect(createProxyMiddleware).not.toHaveBeenCalled()
           expect(proxyHandler).not.toHaveBeenCalled()
           expect(conditionalStartForProxy).not.toHaveBeenCalled()
         } finally {
@@ -151,21 +163,28 @@ describe('BoxliteProxyController SSH routes', () => {
           await request
         }
 
-        expect(createProxyMiddleware).toHaveBeenCalledTimes(1)
         expect(proxyHandler).toHaveBeenCalledTimes(1)
         expect(conditionalStartForProxy).not.toHaveBeenCalled()
         expect(lock.unlock).toHaveBeenCalledTimes(1)
       })
     })
 
-    it('refuses a custom-command box that stops before the resume lock is acquired', async () => {
+    it('admits a box that already reads as started without a second read; a stop racing the read surfaces at the runner', async () => {
       const { call, boxService, autoResume, proxyHandler } = makeHarness(running)
-      const initial = { id: 'box-uuid', runnerId: 'runner-1', autoResume: true, cmd: ['sleep'], ...running }
-      const stopped = { ...initial, state: 'stopped', desiredState: 'stopped', pending: false }
-      boxService.findOneByIdOrName.mockResolvedValueOnce(initial).mockResolvedValue(stopped)
-      const conditionalStartForProxy = jest
-        .fn()
-        .mockResolvedValue({ ...stopped, desiredState: 'started', pending: true })
+      const stopped = {
+        ...running,
+        id: 'box-uuid',
+        runnerId: 'runner-1',
+        autoResume: true,
+        cmd: ['sleep'],
+        state: 'stopped',
+        desiredState: 'stopped',
+        pending: false,
+      }
+      boxService.findOneByIdOrName
+        .mockResolvedValueOnce({ id: 'box-uuid', runnerId: 'runner-1', autoResume: true, cmd: ['sleep'], ...running })
+        .mockResolvedValue(stopped)
+      const conditionalStartForProxy = jest.fn()
       Object.assign(boxService, {
         organizationService: { assertOrganizationIsNotSuspended: jest.fn() },
         boxRepository: { conditionalStartForProxy },
@@ -176,17 +195,22 @@ describe('BoxliteProxyController SSH routes', () => {
       const resume = new BoxAutoResumeService(
         boxService as never,
         { waitForStarted: jest.fn().mockResolvedValue(undefined) } as never,
+        { assertOrganizationIsNotSuspended: () => undefined } as never,
         lock as never,
       )
       autoResume.ensureReady.mockImplementation(resume.ensureReady.bind(resume))
 
-      await expect(call('configureSsh')).rejects.toMatchObject({
-        status: 409,
-        message: expect.stringContaining('explicit cmd'),
-      })
+      await call('configureSsh')
+
+      // The optimistic path reads once and starts nothing: no lifecycle lock,
+      // no implicit start. A stop that races the read is the runner's
+      // rejection to report, not a local 409 — the config write itself still
+      // cannot reach a stopped box.
+      expect(boxService.findOneByIdOrName).toHaveBeenCalledTimes(1)
       expect(conditionalStartForProxy).not.toHaveBeenCalled()
-      expect(proxyHandler).not.toHaveBeenCalled()
-      expect(lock.unlock).toHaveBeenCalled()
+      expect(lock.lock).not.toHaveBeenCalled()
+      expect(lock.unlock).not.toHaveBeenCalled()
+      expect(proxyHandler).toHaveBeenCalledTimes(1)
     })
 
     it.each([
@@ -256,7 +280,9 @@ describe('BoxliteProxyController SSH routes', () => {
       const { call, boxService, autoResume, proxyHandler } = makeHarness(running)
       await call(route)
       expect(proxyHandler).toHaveBeenCalledTimes(1)
-      expect(proxiedPath()).toBe(`/v1/boxes/box-uuid/ssh${route === 'enableSsh' ? '/enable' : ''}`)
+      expect(proxiedPath(proxyHandler.mock.calls[0][0])).toBe(
+        `/v1/boxes/box-uuid/ssh${route === 'enableSsh' ? '/enable' : ''}`,
+      )
       expect(boxService.updateLastActivityAt).not.toHaveBeenCalled()
       expect(autoResume.ensureReady).not.toHaveBeenCalled()
     })
@@ -284,7 +310,7 @@ describe('BoxliteProxyController SSH routes', () => {
       await call(route)
 
       expect(proxyHandler).toHaveBeenCalledTimes(1)
-      expect(proxiedPath()).toBe('/v1/boxes/box-uuid/ssh')
+      expect(proxiedPath(proxyHandler.mock.calls[0][0])).toBe('/v1/boxes/box-uuid/ssh')
       expect(boxService.updateLastActivityAt).not.toHaveBeenCalled()
       expect(autoResume.ensureReady).not.toHaveBeenCalled()
     })
@@ -311,7 +337,12 @@ describe('BoxliteProxyController SSH routes', () => {
   )
 })
 
-type SshApp = { app: INestApplication; findOneByIdOrName: jest.Mock; updateLastActivityAt: jest.Mock }
+type SshApp = {
+  app: INestApplication
+  findOneByIdOrName: jest.Mock
+  updateLastActivityAt: jest.Mock
+  proxyHandler: jest.Mock
+}
 
 // A Nest app around the proxy controller. With `principal` the real
 // OrganizationResourceActionGuard checks that caller's key; without it every
@@ -323,15 +354,17 @@ async function startSshApp(principal?: Record<string, unknown>): Promise<SshApp>
     .mockResolvedValue({ id: 'box-uuid', runnerId: 'runner-1', autoResume: true, ...running })
   const updateLastActivityAt = jest.fn().mockResolvedValue(undefined)
   // Stand in for the runner: answer with what the proxy would have sent.
-  jest.mocked(createProxyMiddleware).mockImplementation(
-    (options) =>
-      ((req: any, res: any) =>
-        res.status(200).json({
-          method: req.method,
-          path: (options.pathRewrite as (path: string, req: unknown) => string)(req.url, req),
-          body: req.body,
-        })) as never,
-  )
+  const proxyHandler = jest.fn()
+  jest.mocked(createProxyMiddleware).mockImplementation((options) => {
+    proxyHandler.mockImplementation((req: any, res: any) =>
+      res.status(200).json({
+        method: req.method,
+        path: (options.pathRewrite as (path: string, req: unknown) => string)(req.url, req),
+        body: req.body,
+      }),
+    )
+    return proxyHandler as never
+  })
   let builder = Test.createTestingModule({
     imports: [BodyParserErrorModule],
     controllers: [BoxliteProxyController],
@@ -339,6 +372,7 @@ async function startSshApp(principal?: Record<string, unknown>): Promise<SshApp>
       { provide: BoxService, useValue: { findOneByIdOrName, updateLastActivityAt } },
       { provide: RunnerService, useValue: { findOne: jest.fn().mockResolvedValue({ apiUrl: 'http://runner.local' }) } },
       { provide: BoxAutoResumeService, useValue: { ensureReady: jest.fn().mockResolvedValue(undefined) } },
+      { provide: RunnerProxyAgents, useValue: { forTarget: () => ({}), forTransfer: () => ({}) } },
       { provide: OrganizationService, useValue: { findOne: async (id: string) => ({ id }) } },
       {
         provide: OrganizationUserService,
@@ -368,7 +402,7 @@ async function startSshApp(principal?: Record<string, unknown>): Promise<SshApp>
   const app = (await builder.compile()).createNestApplication()
   app.setGlobalPrefix('api')
   await app.listen(0)
-  return { app, findOneByIdOrName, updateLastActivityAt }
+  return { app, findOneByIdOrName, updateLastActivityAt, proxyHandler }
 }
 
 function send(app: INestApplication, method: string, path: string, body?: string): Promise<Response> {
@@ -454,7 +488,7 @@ describe('SSH REST permissions', () => {
     expect(response.status).toBe(403)
     expect(ssh.findOneByIdOrName).not.toHaveBeenCalled()
     expect(ssh.updateLastActivityAt).not.toHaveBeenCalled()
-    expect(createProxyMiddleware).not.toHaveBeenCalled()
+    expect(ssh.proxyHandler).not.toHaveBeenCalled()
   })
 
   it('lets any member read SSH status', async () => {

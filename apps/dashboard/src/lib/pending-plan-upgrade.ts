@@ -8,7 +8,6 @@ export type PendingPlanUpgrade = {
   organizationId: string
   planId: string
   expiresAt: number
-  welcome?: { priceMonthlyCents: number; phase: 'setup' | 'payment' }
 }
 
 export function rememberPlanUpgrade(selection: Omit<PendingPlanUpgrade, 'expiresAt'>) {
@@ -42,10 +41,8 @@ export function readPendingPlanUpgrade(): PendingPlanUpgrade | null {
       typeof value.planId === 'string' &&
       Number.isFinite(value.expiresAt) &&
       value.expiresAt > Date.now() &&
-      (value.welcome === undefined ||
-        (Number.isSafeInteger(value.welcome?.priceMonthlyCents) &&
-          value.welcome.priceMonthlyCents > 0 &&
-          (value.welcome.phase === 'setup' || value.welcome.phase === 'payment')))
+      // The retired Welcome checkout kept its own phase; resuming it here could submit a second upgrade.
+      !('welcome' in value)
     ) {
       return value
     }

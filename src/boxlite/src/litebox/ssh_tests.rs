@@ -60,6 +60,22 @@ struct MockService(Arc<Mock>);
 
 #[tonic::async_trait]
 impl proto::Ssh for MockService {
+    type WatchUsageStream =
+        futures::stream::BoxStream<'static, Result<boxlite_shared::SshUsageResponse, Status>>;
+
+    async fn watch_usage(
+        &self,
+        request: Request<boxlite_shared::SshUsageRequest>,
+    ) -> Result<Response<Self::WatchUsageStream>, Status> {
+        let batch = self.take_usage(request).await?.into_inner();
+        use futures::StreamExt;
+        Ok(Response::new(
+            futures::stream::iter([Ok(batch)])
+                .chain(futures::stream::pending())
+                .boxed(),
+        ))
+    }
+
     async fn take_usage(
         &self,
         _: Request<proto::SshUsageRequest>,
@@ -211,7 +227,7 @@ async fn fixture_with_container(started: bool) -> Fixture {
         runtime.shutdown_token.child_token(),
     ));
     let live = LiveState::new(
-        Box::new(TestHandler),
+        std::sync::Arc::new(std::sync::Mutex::new(Box::new(TestHandler))),
         GuestSession::new(backend.config.transport()),
         None,
         None,
@@ -478,6 +494,27 @@ async fn ssh_usage_source_metadata_and_validation() {
         f.ssh.runner_take_usage().await,
         Err(BoxliteError::Unsupported(_))
     ));
+}
+
+#[tokio::test]
+async fn ssh_usage_stream_validates_batches_and_ends_on_shutdown() {
+    use futures::StreamExt;
+    let f = fixture().await;
+    let event = proto::SshUsageEvent {
+        id: uuid::Uuid::new_v4().to_string(),
+        occurred_at_ms: 1234,
+    };
+    f.mock.usage.lock().unwrap().events = vec![event.clone()];
+    let mut stream = f.ssh.runner_watch_usage().await.unwrap();
+    assert_eq!(stream.next().await.unwrap().unwrap().events[0].id, event.id);
+    f.mock.usage.lock().unwrap().events[0].id.clear();
+    let mut invalid = f.ssh.runner_watch_usage().await.unwrap();
+    assert!(matches!(
+        invalid.next().await,
+        Some(Err(BoxliteError::Rpc(_)))
+    ));
+    f.backend.shutdown_token.cancel();
+    assert!(stream.next().await.is_none());
 }
 
 /// A blocked drain exits on its own budget or runtime shutdown without retry.

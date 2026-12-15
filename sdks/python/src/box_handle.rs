@@ -1,10 +1,11 @@
 use std::sync::Arc;
 
 use crate::agents::PyAgents;
-use crate::exec::PyExecution;
+use crate::exec::{PyExecution, PySyncExecResult};
 use crate::executions::PyExecutions;
 use crate::info::PyBoxInfo;
 use crate::metrics::PyBoxMetrics;
+use crate::mounts::PyMountHandle;
 use crate::network::PyNetworkHandle;
 use crate::snapshot_options::{PyCloneOptions, PyExportOptions};
 use crate::snapshots::PySnapshotHandle;
@@ -80,6 +81,12 @@ impl PyBox {
         PySshHandle::new(self.handle.ssh())
     }
 
+    /// Get runtime directory mounts without starting the box.
+    #[getter]
+    fn mount(&self) -> PyMountHandle {
+        PyMountHandle(self.handle.mount())
+    }
+
     #[pyo3(signature = (command, args=None, env=None, tty=false, user=None, timeout_secs=None, cwd=None))]
     #[allow(clippy::too_many_arguments)]
     fn exec<'a>(
@@ -94,35 +101,44 @@ impl PyBox {
         cwd: Option<String>,
     ) -> PyResult<Bound<'a, PyAny>> {
         let handle = Arc::clone(&self.handle);
-
         let args = args.unwrap_or_default();
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let mut cmd = BoxCommand::new(command);
-            cmd = cmd.args(args);
-            if let Some(env_vars) = env {
-                for (k, v) in env_vars {
-                    cmd = cmd.env(k, v);
-                }
-            }
-            if tty {
-                cmd = cmd.tty(true);
-            }
-            if let Some(user) = user {
-                cmd = cmd.user(user);
-            }
-            if let Some(secs) = timeout_secs {
-                cmd = cmd.timeout_seconds(secs).map_err(map_err)?;
-            }
-            if let Some(cwd) = cwd {
-                cmd = cmd.working_dir(cwd);
-            }
-
+            let cmd = build_box_command(command, args, env, tty, user, timeout_secs, cwd)?;
             let execution = handle.exec(cmd).await.map_err(map_err)?;
 
             Ok(PyExecution {
                 execution: Arc::new(execution),
             })
+        })
+    }
+
+    #[pyo3(signature = (command, args=None, env=None, user=None, timeout_secs=None, cwd=None, max_output_bytes=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn exec_sync<'a>(
+        &self,
+        py: Python<'a>,
+        command: String,
+        args: Option<Vec<String>>,
+        env: Option<Vec<(String, String)>>,
+        user: Option<String>,
+        timeout_secs: Option<f64>,
+        cwd: Option<String>,
+        max_output_bytes: Option<i64>,
+    ) -> PyResult<Bound<'a, PyAny>> {
+        let handle = Arc::clone(&self.handle);
+        let args = args.unwrap_or_default();
+
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let max_output_bytes = parse_max_output_bytes(max_output_bytes)?;
+            let cmd = build_box_command(command, args, env, false, user, timeout_secs, cwd)?;
+            let result = match max_output_bytes {
+                Some(limit) => handle.exec_sync_with_limit(cmd, limit).await,
+                None => handle.exec_sync(cmd).await,
+            }
+            .map_err(map_err)?;
+
+            Ok(PySyncExecResult::from(result))
         })
     }
 
@@ -298,5 +314,103 @@ impl PyBox {
 
     fn __repr__(&self) -> String {
         format!("Box(id={:?})", self.handle.id().to_string())
+    }
+}
+
+fn build_box_command(
+    command: String,
+    args: Vec<String>,
+    env: Option<Vec<(String, String)>>,
+    tty: bool,
+    user: Option<String>,
+    timeout_secs: Option<f64>,
+    cwd: Option<String>,
+) -> PyResult<BoxCommand> {
+    let mut cmd = BoxCommand::new(command);
+    cmd = cmd.args(args);
+    if let Some(env_vars) = env {
+        for (k, v) in env_vars {
+            cmd = cmd.env(k, v);
+        }
+    }
+    if tty {
+        cmd = cmd.tty(true);
+    }
+    if let Some(user) = user {
+        cmd = cmd.user(user);
+    }
+    if let Some(secs) = timeout_secs {
+        cmd = cmd.timeout_seconds(secs).map_err(map_err)?;
+    }
+    if let Some(cwd) = cwd {
+        cmd = cmd.working_dir(cwd);
+    }
+    Ok(cmd)
+}
+
+fn parse_max_output_bytes(value: Option<i64>) -> PyResult<Option<usize>> {
+    match value {
+        None => Ok(None),
+        Some(v) => usize::try_from(v).map(Some).map_err(|_| {
+            map_err(boxlite::BoxliteError::InvalidArgument(
+                "max_output_bytes must be in 1024..=10485760".into(),
+            ))
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{build_box_command, parse_max_output_bytes};
+    use pyo3::types::{PyAnyMethods, PyTypeMethods};
+
+    #[test]
+    fn parse_max_output_bytes_accepts_none_and_non_negative() {
+        pyo3::Python::attach(|_| {
+            assert_eq!(parse_max_output_bytes(None).unwrap(), None);
+            assert_eq!(parse_max_output_bytes(Some(0)).unwrap(), Some(0));
+            assert_eq!(parse_max_output_bytes(Some(1024)).unwrap(), Some(1024));
+            assert_eq!(
+                parse_max_output_bytes(Some(10_485_760)).unwrap(),
+                Some(10_485_760)
+            );
+        });
+    }
+
+    fn put_the_package_on_the_import_path(py: pyo3::Python<'_>) {
+        let path = py.import("sys").unwrap().getattr("path").unwrap();
+        let package_root = env!("CARGO_MANIFEST_DIR");
+        if !path.contains(package_root).unwrap() {
+            path.call_method1("insert", (0, package_root)).unwrap();
+        }
+    }
+
+    #[test]
+    fn parse_max_output_bytes_rejects_negative_as_invalid_argument() {
+        pyo3::Python::attach(|py| {
+            put_the_package_on_the_import_path(py);
+            let err = parse_max_output_bytes(Some(-1)).unwrap_err();
+            let exc_name = err.value(py).get_type().name().unwrap().to_string();
+            assert_eq!(exc_name, "InvalidArgumentError");
+        });
+    }
+
+    #[test]
+    fn build_box_command_rejects_negative_timeout() {
+        pyo3::Python::attach(|py| {
+            put_the_package_on_the_import_path(py);
+            let err = build_box_command(
+                "echo".into(),
+                vec!["hi".into()],
+                None,
+                false,
+                None,
+                Some(-1.0),
+                None,
+            )
+            .unwrap_err();
+            let exc_name = err.value(py).get_type().name().unwrap().to_string();
+            assert_eq!(exc_name, "InvalidArgumentError");
+        });
     }
 }

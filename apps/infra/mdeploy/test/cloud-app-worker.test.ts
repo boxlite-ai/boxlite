@@ -5,7 +5,7 @@ import * as gcp from '@pulumi/gcp'
 import * as cloudflare from '@pulumi/cloudflare'
 import { gcpApiProvider } from '../stack/providers/gcp/api.ts'
 
-test('the deployed App worker has permanent CPU, shared credentials and source-only object grants', async () => {
+test('GCP App hosting provisions the worker and protects public OAuth ingress', async (t) => {
   const created = new Map<string, Record<string, any>>()
   pulumi.runtime.setMocks({
     newResource(args) {
@@ -78,7 +78,15 @@ test('the deployed App worker has permanent CPU, shared credentials and source-o
     image: 'registry/api:commit',
     port: 3000,
     domain: 'dev.example.com',
-    environment: { CLOUD_APP_PROCESS_ROLE: 'api', CLOUD_APP_SOURCE_BUCKET: 'source-bucket', RUN_MIGRATIONS: 'true' },
+    environment: {
+      CLOUD_APP_PROCESS_ROLE: 'api',
+      CLOUD_APP_SOURCE_BUCKET: 'source-bucket',
+      RUN_MIGRATIONS: 'true',
+      // What a stage would set for the API's warm floor and aggressive warmup;
+      // the worker must override both, not inherit them.
+      DB_POOL_MIN: '20',
+      DB_POOL_AGGRESSIVE_WARMUP_ENABLED: 'true',
+    },
     secrets: { NEON_API_KEY: out('projects/cloud-test/secrets/neon/versions/1') },
     capabilities: [{ kind: 'manage-app-source', storage }],
   })
@@ -99,10 +107,40 @@ test('the deployed App worker has permanent CPU, shared credentials and source-o
   const env = Object.fromEntries(container.envs.map((item: any) => [item.name, item]))
   assert.equal(env.CLOUD_APP_PROCESS_ROLE.value, 'worker')
   assert.equal(env.RUN_MIGRATIONS.value, 'false')
+  assert.equal(env.DB_POOL_MIN.value, '0')
+  assert.equal(env.DB_POOL_AGGRESSIVE_WARMUP_ENABLED.value, 'false')
   assert.equal(env.NEON_API_KEY.value, undefined)
   assert.deepEqual(env.NEON_API_KEY.valueSource.secretKeyRef, { secret: 'neon', version: '1' })
   const grant = created.get('ApiCapability0')!
   assert.equal(grant.role, 'roles/storage.objectAdmin')
   assert.equal(grant.bucket, 'source-bucket')
   assert.match(grant.condition.expression, /\/objects\/cloud-apps\//)
+
+  await t.test('throttles both public OAuth path forms by client IP', () => {
+    const policy = created.get('ApiInternalRoutePolicy')!
+    const throttle = policy.rules.find((rule: { action: string }) => rule.action === 'throttle')
+    assert.ok(throttle, 'the public API policy must throttle App OAuth')
+    assert.equal(created.get('ApiBackend')?.securityPolicy, 'ApiInternalRoutePolicy')
+    assert.deepEqual(throttle.rateLimitOptions, {
+      conformAction: 'allow',
+      exceedAction: 'deny(429)',
+      enforceOnKey: 'IP',
+      rateLimitThreshold: { count: 120, intervalSec: 60 },
+    })
+    const pattern = /^request\.path\.urlDecode\(\)\.lower\(\)\.matches\('([^']+)'\)$/.exec(
+      throttle.match.expr.expression,
+    )
+    assert.ok(pattern)
+    const match = new RegExp(pattern[1])
+    for (const [path, limited] of [
+      ['/api/apps/auth/start', true],
+      ['/api/apps/auth/callback/google', true],
+      ['/apps/auth/start', true],
+      ['/apps/auth/callback/apple', true],
+      ['/api/internal/apps/auth/start', false],
+      ['/api/health', false],
+    ] as const) {
+      assert.equal(match.test(path), limited, path)
+    }
+  })
 })

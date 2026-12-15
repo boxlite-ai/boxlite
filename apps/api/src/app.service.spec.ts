@@ -10,7 +10,7 @@ jest.mock('./box/runner-adapter/runnerAdapter', () => ({
 
 const { AppService } = require('./app.service') as typeof import('./app.service')
 
-function makeAppService(existingAdmin: { id: string } | null) {
+function makeAppService(existingAdmin: { id: string } | null, serverVersion: unknown = 17_0001) {
   const configValues: Record<string, unknown> = {
     'admin.apiKey': 'boxlite-local-admin-key',
     'defaultRegion.id': 'us',
@@ -35,21 +35,24 @@ function makeAppService(existingAdmin: { id: string } | null) {
   const apiKeyService = {
     ensureApiKeyValue: jest.fn().mockResolvedValue({ value: 'boxlite-local-admin-key' }),
   }
+  const dataSource = { query: jest.fn().mockResolvedValue([{ version: serverVersion }]) }
 
   const service = new AppService(
     configService as never,
     userService as never,
     organizationService as never,
     apiKeyService as never,
+    { waitUntilReady: jest.fn().mockResolvedValue(undefined) } as never,
+    {} as never,
+    { findOne: jest.fn().mockResolvedValue({ id: 'us' }) } as never,
     {} as never,
     {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
+    dataSource as never,
   ) as unknown as {
     initializeAdminUser: () => Promise<void>
+    onApplicationBootstrap: () => Promise<void>
   }
-  return { service, userService, apiKeyService }
+  return { service, userService, apiKeyService, dataSource }
 }
 
 describe('AppService admin bootstrap', () => {
@@ -78,5 +81,25 @@ describe('AppService admin bootstrap', () => {
       expect.objectContaining({ id: 'boxlite-admin' }),
       Context.platform(PlatformReason.BOOTSTRAP),
     )
+  })
+})
+
+describe('AppService PostgreSQL version gate', () => {
+  it('seeds nothing and refuses to start on PostgreSQL 15', async () => {
+    const { service, userService, dataSource } = makeAppService(null, 15_0014)
+
+    await expect(service.onApplicationBootstrap()).rejects.toThrow(
+      'PostgreSQL 16 or later is required, but server_version_num is 150014',
+    )
+    expect(dataSource.query).toHaveBeenCalledTimes(1)
+    expect(userService.findOne).not.toHaveBeenCalled()
+  })
+
+  it('proceeds to seeding on PostgreSQL 16', async () => {
+    const { service, userService } = makeAppService(null, 16_0000)
+
+    await service.onApplicationBootstrap()
+
+    expect(userService.findOne).toHaveBeenCalledWith('boxlite-admin')
   })
 })

@@ -30,7 +30,7 @@ fn checkpoint_options() -> JsBoxOptions {
 
 #[test]
 fn checkpoint_conversion_rejects_explicit_defaults_and_empty_collections() {
-    let plain = BoxOptions::try_from(checkpoint_options()).unwrap();
+    let plain = CreateBoxOptions::try_from(checkpoint_options()).unwrap();
     assert!(matches!(plain.rootfs, RootfsSpec::Checkpoint(_)));
     let mutations: &[fn(&mut JsBoxOptions)] = &[
         |o| o.auto_remove = Some(true),
@@ -61,7 +61,7 @@ fn checkpoint_conversion_rejects_explicit_defaults_and_empty_collections() {
         let mut options = checkpoint_options();
         mutate(&mut options);
         if !matches!(
-            BoxOptions::try_from(options),
+            CreateBoxOptions::try_from(options),
             Err(boxlite::BoxliteError::InvalidArgument(_))
         ) {
             ignored.push(index);

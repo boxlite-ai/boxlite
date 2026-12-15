@@ -12,11 +12,18 @@ use crate::portal::interfaces::ContainerRootfsInitConfig;
 use crate::runtime::layout::BoxFilesystemLayout;
 use crate::runtime::options::{MountSpec, VolumeSpec};
 use crate::runtime::rt_impl::SharedRuntimeImpl;
-use crate::vmm::{PreparedKernel, controller::VmmHandler};
+use crate::vmm::{
+    PreparedKernel,
+    controller::{SharedVmmHandler, VmmHandler},
+};
 use crate::volumes::{ContainerMount, GuestVolumeManager, VolumeShare, classify_volume_share};
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
+use std::sync::mpsc::{RecvTimeoutError, channel};
+use std::thread;
+use std::time::Duration;
 
 /// Switch between merged and overlayfs rootfs strategies.
 /// - true: overlayfs (allows COW writes, keeps layers separate)
@@ -30,6 +37,10 @@ pub const USE_OVERLAYFS: bool = true;
 /// Disk-based rootfs is faster to start but requires more disk space.
 /// When enabled, USE_OVERLAYFS is ignored.
 pub const USE_DISK_ROOTFS: bool = true;
+
+/// Cloud roots live behind FUSE/NFS. A backend that attaches and then wedges
+/// can leave an uninterruptible stat alive, so the caller must stop waiting.
+const CLOUD_PATH_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone)]
 pub enum ResolvedShareKind {
@@ -51,6 +62,11 @@ pub struct ResolvedVolume {
     /// Owner GID of host directory (for auto-idmap in guest).
     pub owner_gid: u32,
     pub kind: ResolvedShareKind,
+    /// Whether the guest may create missing subpath directories.
+    ///
+    /// Only cloud read-write mounts enable this. It must remain false for
+    /// local named volumes so their existing fail-closed contract is kept.
+    pub create_missing: bool,
 }
 
 fn managed_share_kind(mount: &crate::volumes::ResolvedLocalMount) -> ResolvedShareKind {
@@ -91,7 +107,9 @@ pub fn resolve_user_volumes(
     let mut resolved = Vec::with_capacity(volumes.len() + mounts.len());
 
     for (i, vol) in volumes.iter().enumerate() {
-        if let Some(selector) = &vol.managed_volume {
+        if let Some(selector) = &vol.managed_volume
+            && !vol.has_cloud_compat_marker()
+        {
             let mount = managed_by_id.remove(selector).ok_or_else(|| {
                 BoxliteError::Internal(format!("volume {selector} was not resolved for boot"))
             })?;
@@ -110,41 +128,84 @@ pub fn resolve_user_volumes(
                 owner_uid: metadata.uid(),
                 owner_gid: metadata.gid(),
                 kind,
+                create_missing: false,
             });
             continue;
         }
 
         let host_path = PathBuf::from(&vol.host_path);
 
-        if !host_path.exists() {
+        // Cloud roots are checked by the bounded no-follow probe below. A local
+        // path has no cloud backend, so the cheap existence guard stays here.
+        if !vol.cloud_volume && !host_path.exists() {
             return Err(BoxliteError::Config(format!(
                 "Volume host path does not exist: {}",
                 vol.host_path
             )));
         }
 
-        let resolved_path = host_path.canonicalize().map_err(|e| {
-            BoxliteError::Config(format!(
-                "Failed to resolve volume path '{}': {}",
-                vol.host_path, e
-            ))
-        })?;
-
-        // A directory is shared as-is; a single file keeps its own path here and
-        // is staged into a dedicated share dir later (see vmm_spawn), so virtio-fs
-        // never exposes the file's host siblings.
-        let (source_path, kind) = match classify_volume_share(&resolved_path) {
-            Some(VolumeShare::Dir(dir)) => (dir, ResolvedShareKind::Directory),
-            Some(VolumeShare::File(file_name)) => (
-                resolved_path.clone(),
-                ResolvedShareKind::SingleFile { file_name },
-            ),
-            None => {
-                return Err(BoxliteError::Config(format!(
-                    "Volume host path is not a file or directory: {}",
+        // Cloud volume roots are boundary directories, not caller-owned paths.
+        // lstat intentionally rejects a missing root or a symlink root before
+        // the guest resolver runs. Read-only preparation must not create it.
+        let (source_path, kind, create_missing, owner_metadata) = if vol.cloud_volume {
+            let probe_path = host_path.clone();
+            let metadata =
+                cloud_path_metadata_bounded(&host_path, CLOUD_PATH_PROBE_TIMEOUT, move || {
+                    probe_path.symlink_metadata()
+                })?;
+            if !metadata.is_dir() {
+                return Err(BoxliteError::InvalidArgument(format!(
+                    "Cloud volume host path is not a real directory: {}",
                     vol.host_path
                 )));
             }
+            // Cloud uses the volume-root owner for idmap because a read-write
+            // subpath may not exist until the guest creates it. Local named
+            // volumes stat the selected directory instead; that difference is
+            // intentional and keeps creation independent of host-side races.
+            // Reuse the bounded probe's metadata: a second stat would race the
+            // probe and could hang on a backend that wedged after it returned.
+            let sub_path = vol.sub_path.as_deref().unwrap_or("");
+            let kind = if sub_path.is_empty() {
+                ResolvedShareKind::ManagedDirectory
+            } else {
+                ResolvedShareKind::ManagedSubDirectory {
+                    sub_path: sub_path.to_owned(),
+                }
+            };
+            (host_path.clone(), kind, !vol.read_only, metadata)
+        } else {
+            let resolved_path = host_path.canonicalize().map_err(|e| {
+                BoxliteError::Config(format!(
+                    "Failed to resolve volume path '{}': {}",
+                    vol.host_path, e
+                ))
+            })?;
+
+            // A directory is shared as-is; a single file keeps its own path here and
+            // is staged into a dedicated share dir later (see vmm_spawn), so virtio-fs
+            // never exposes the file's host siblings.
+            let (source_path, kind) = match classify_volume_share(&resolved_path) {
+                Some(VolumeShare::Dir(dir)) => (dir, ResolvedShareKind::Directory),
+                Some(VolumeShare::File(file_name)) => (
+                    resolved_path.clone(),
+                    ResolvedShareKind::SingleFile { file_name },
+                ),
+                None => {
+                    return Err(BoxliteError::Config(format!(
+                        "Volume host path is not a file or directory: {}",
+                        vol.host_path
+                    )));
+                }
+            };
+            let owner_metadata = std::fs::metadata(&source_path).map_err(|e| {
+                BoxliteError::Config(format!(
+                    "Failed to stat volume path '{}': {}",
+                    source_path.display(),
+                    e
+                ))
+            })?;
+            (source_path, kind, false, owner_metadata)
         };
 
         let tag = format!("uservol{}", i);
@@ -152,14 +213,7 @@ pub fn resolve_user_volumes(
         // Owner comes from the mount target itself (file or dir) for guest idmap.
         let (owner_uid, owner_gid) = {
             use std::os::unix::fs::MetadataExt;
-            let meta = std::fs::metadata(&resolved_path).map_err(|e| {
-                BoxliteError::Config(format!(
-                    "Failed to stat volume path '{}': {}",
-                    resolved_path.display(),
-                    e
-                ))
-            })?;
-            (meta.uid(), meta.gid())
+            (owner_metadata.uid(), owner_metadata.gid())
         };
 
         tracing::debug!(
@@ -180,6 +234,7 @@ pub fn resolve_user_volumes(
             owner_uid,
             owner_gid,
             kind,
+            create_missing,
         });
     }
 
@@ -210,6 +265,7 @@ pub fn resolve_user_volumes(
                     owner_uid: metadata.uid(),
                     owner_gid: metadata.gid(),
                     kind,
+                    create_missing: false,
                 });
             }
             crate::runtime::options::MountType::Bind => {
@@ -218,6 +274,8 @@ pub fn resolve_user_volumes(
                     host_path: source.to_owned(),
                     guest_path: mount.target.clone(),
                     read_only: mount.read_only,
+                    sub_path: mount.sub_path.clone(),
+                    cloud_volume: false,
                 };
                 resolved.extend(resolve_user_volumes(&[bind], &[], store)?);
             }
@@ -228,6 +286,49 @@ pub fn resolve_user_volumes(
     }
 
     Ok(resolved)
+}
+
+/// Run a cloud-backed path probe with a caller-visible deadline.
+///
+/// The kernel syscall cannot be interrupted, so on timeout the worker thread
+/// stays parked until FUSE/NFS answers. That leaked thread is preferable to
+/// parking box initialization behind a wedged backend.
+fn cloud_path_metadata_bounded<T>(
+    path: &Path,
+    timeout: Duration,
+    operation: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> BoxliteResult<T>
+where
+    T: Send + 'static,
+{
+    let (sender, receiver) = channel();
+    thread::spawn(move || {
+        let _ = sender.send(operation());
+    });
+
+    match receiver.recv_timeout(timeout) {
+        Ok(result) => result.map_err(|error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                BoxliteError::NotFound(format!(
+                    "Cloud volume host path does not exist: {}",
+                    path.display()
+                ))
+            } else {
+                BoxliteError::Storage(format!(
+                    "VOLUME_ROOT_INVALID: cannot inspect cloud path {}: {error}",
+                    path.display()
+                ))
+            }
+        }),
+        Err(RecvTimeoutError::Timeout) => Err(BoxliteError::Config(format!(
+            "VOLUME_PROBE_TIMEOUT: cannot inspect cloud path {} within {}ms",
+            path.display(),
+            timeout.as_millis()
+        ))),
+        Err(RecvTimeoutError::Disconnected) => Err(BoxliteError::Internal(
+            "cloud path probe worker closed without returning a result".into(),
+        )),
+    }
 }
 
 /// Result of rootfs preparation - either merged, separate layers, or disk image.
@@ -267,7 +368,8 @@ pub struct PreparedBootAssets {
 ///   2. preserves on-disk diagnostic files (intentional — line 201 comment),
 ///   3. marks the box as `Failed` with `error_reason` so the record survives
 ///      for retry/inspection (canonical pattern: Daytona ERROR, Kata startVM
-///      defer, containerd status.ExitCode, Docker SetError+CheckpointTo),
+///      defer, containerd status.ExitCode, Docker SetError+CheckpointTo), and
+///      syncs the owning `BoxImpl` cached state after releasing the DB lock,
 ///   4. increments the failure counter.
 ///
 /// The caller is expected to call `set_last_error()` before the error
@@ -276,7 +378,9 @@ pub struct CleanupGuard {
     runtime: SharedRuntimeImpl,
     box_id: BoxID,
     layout: Option<BoxFilesystemLayout>,
-    handler: Option<Box<dyn VmmHandler>>,
+    handler: Option<SharedVmmHandler>,
+    box_state: Option<std::sync::Arc<parking_lot::RwLock<crate::runtime::types::BoxState>>>,
+    resolved_image: Option<crate::images::ResolvedImage>,
     armed: bool,
     /// Captured cause for the eventual `Failed` state. Populated by the init
     /// pipeline caller via `set_last_error()` before the error propagates.
@@ -292,6 +396,8 @@ impl CleanupGuard {
             box_id,
             layout: None,
             handler: None,
+            box_state: None,
+            resolved_image: None,
             armed: true,
             last_error: None,
         }
@@ -313,17 +419,33 @@ impl CleanupGuard {
 
     /// Register handler for cleanup on failure.
     pub fn set_handler(&mut self, handler: Box<dyn VmmHandler>) {
-        self.handler = Some(handler);
+        self.handler = Some(std::sync::Arc::new(std::sync::Mutex::new(handler)));
     }
 
-    /// Take ownership of handler (for success path).
-    pub fn take_handler(&mut self) -> Option<Box<dyn VmmHandler>> {
-        self.handler.take()
+    /// Register the owning box's cached state so Drop can sync `Failed` after DB save.
+    pub fn set_box_state(
+        &mut self,
+        state: std::sync::Arc<parking_lot::RwLock<crate::runtime::types::BoxState>>,
+    ) {
+        self.box_state = Some(state);
+    }
+
+    /// Record the resolved image provenance created for a fresh rootfs disk so
+    /// Drop preserves it when a later initialization stage fails.
+    pub fn set_resolved_image(&mut self, resolved_image: Option<crate::images::ResolvedImage>) {
+        self.resolved_image = resolved_image;
+    }
+
+    /// Hand the live state its controller while retaining rollback authority.
+    pub fn handler(&self) -> Option<SharedVmmHandler> {
+        self.handler.clone()
     }
 
     /// Get the PID of the VM subprocess, if a handler is registered.
     pub fn handler_pid(&self) -> Option<u32> {
-        self.handler.as_ref().map(|h| h.pid())
+        self.handler
+            .as_ref()
+            .map(|h| h.lock().unwrap_or_else(|e| e.into_inner()).pid())
     }
 
     /// Disarm the guard (call on success).
@@ -348,8 +470,8 @@ impl Drop for CleanupGuard {
         tracing::warn!(box_id = %self.box_id, reason = %reason, "Box initialization failed, cleaning up");
 
         // Stop handler if started
-        if let Some(ref mut handler) = self.handler
-            && let Err(e) = handler.stop()
+        if let Some(handler) = &self.handler
+            && let Err(e) = handler.lock().unwrap_or_else(|e| e.into_inner()).stop()
         {
             tracing::warn!("Failed to stop handler during cleanup: {}", e);
         }
@@ -369,14 +491,19 @@ impl Drop for CleanupGuard {
         //    artifacts are torn down. Deletion is user-initiated."
         // Replaces the previous unconditional remove_box() which silently
         // orphaned on-disk state and lost the user's sandbox.
-        match self.runtime.box_manager.update_box(&self.box_id) {
+        let synced_failed_state = match self.runtime.box_manager.update_box(&self.box_id) {
             Ok(mut state) => {
                 state.mark_failed(reason);
-                if let Err(e) = self.runtime.box_manager.save_box(&self.box_id, &state) {
-                    tracing::warn!(
-                        box_id = %self.box_id,
-                        "Failed to persist Failed state during cleanup: {}", e
-                    );
+                state.record_resolved_image(self.resolved_image.take());
+                match self.runtime.box_manager.save_box(&self.box_id, &state) {
+                    Ok(()) => Some(state),
+                    Err(e) => {
+                        tracing::warn!(
+                            box_id = %self.box_id,
+                            "Failed to persist Failed state during cleanup: {}", e
+                        );
+                        None
+                    }
                 }
             }
             Err(e) => {
@@ -384,7 +511,14 @@ impl Drop for CleanupGuard {
                     box_id = %self.box_id,
                     "Could not load state to mark Failed (record may have been deleted concurrently): {}", e
                 );
+                None
             }
+        };
+
+        // Update cached in-memory state only after DB persistence succeeds and
+        // its lock is released, keeping DB and memory aligned without nested locks.
+        if let (Some(failed_state), Some(box_state)) = (synced_failed_state, &self.box_state) {
+            *box_state.write() = failed_state;
         }
 
         // Increment failure counter (existing Prometheus metric).
@@ -401,10 +535,13 @@ impl Drop for CleanupGuard {
 /// Tasks read from config/runtime and write to Option fields.
 pub struct InitPipelineContext {
     pub outbound_policy: Option<crate::runtime::options::OutboundNetworkConfig>,
+    pub outbound_revision: Option<crate::net::OutboundRevision>,
     pub config: BoxConfig,
     pub runtime: SharedRuntimeImpl,
     pub guard: CleanupGuard,
     pub reuse_rootfs: bool,
+    /// Whether this box has never reached `Running` (`state.started_at.is_none()`).
+    pub never_started: bool,
     /// Skip waiting for guest ready signal (for reattach to running box).
     pub skip_guest_wait: bool,
 
@@ -456,10 +593,12 @@ impl InitPipelineContext {
         let guard = CleanupGuard::new(runtime.clone(), config.id.clone());
         Self {
             outbound_policy: None,
+            outbound_revision: None,
             config,
             runtime,
             guard,
             reuse_rootfs,
+            never_started: false,
             skip_guest_wait,
             layout: None,
             boot_assets: None,
@@ -488,6 +627,8 @@ mod tests {
     use super::*;
     use crate::runtime::options::VolumeSpec;
 
+    mod rollback;
+
     #[test]
     fn resolve_volume_gets_owner_uid() {
         let tmp = tempfile::tempdir().unwrap();
@@ -496,6 +637,7 @@ mod tests {
             host_path: tmp.path().to_str().unwrap().to_string(),
             guest_path: "/data".to_string(),
             read_only: false,
+            ..Default::default()
         }];
         let runtime = crate::runtime::rt_impl::RuntimeImpl::new_for_test(
             crate::runtime::options::BoxliteOptions {
@@ -729,6 +871,7 @@ mod tests {
             host_path: file_path.to_str().unwrap().to_string(),
             guest_path: "/etc/app.conf".to_string(),
             read_only: true,
+            ..Default::default()
         }];
         let runtime = crate::runtime::rt_impl::RuntimeImpl::new_for_test(
             crate::runtime::options::BoxliteOptions {
@@ -825,5 +968,92 @@ mod tests {
             reason.contains(&err_display),
             "error_reason should round-trip BoxliteError::Display; got {reason:?}"
         );
+    }
+    #[test]
+    fn resolve_cloud_compat_marker_through_the_cloud_branch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cloud_root = tmp.path().join("cloud-root");
+        std::fs::create_dir_all(cloud_root.join("team/backend")).unwrap();
+        let volumes = vec![VolumeSpec::cloud_bind_mount(
+            cloud_root.to_string_lossy().to_string(),
+            "/data",
+            "team/backend",
+            false,
+        )];
+        let runtime = crate::runtime::rt_impl::RuntimeImpl::new_for_test(
+            crate::runtime::options::BoxliteOptions {
+                home_dir: tmp.path().to_path_buf(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let resolved = resolve_user_volumes(&volumes, &[], &runtime.local_volume_store)
+            .expect("a cloud compat marker is a cloud mount, not a local selector");
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].host_path, cloud_root);
+        assert_eq!(resolved[0].guest_path, "/data");
+        assert!(!resolved[0].read_only);
+        assert!(resolved[0].create_missing);
+        assert!(matches!(
+            resolved[0].kind,
+            ResolvedShareKind::ManagedSubDirectory { ref sub_path }
+                if sub_path == "team/backend"
+        ));
+    }
+
+    #[test]
+    fn resolve_read_only_cloud_compat_marker_without_creation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cloud_root = tmp.path().join("cloud-root");
+        std::fs::create_dir_all(cloud_root.join("team/backend")).unwrap();
+        let volumes = vec![VolumeSpec::cloud_bind_mount(
+            cloud_root.to_string_lossy().to_string(),
+            "/data",
+            "team/backend",
+            true,
+        )];
+        let runtime = crate::runtime::rt_impl::RuntimeImpl::new_for_test(
+            crate::runtime::options::BoxliteOptions {
+                home_dir: tmp.path().to_path_buf(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let resolved = resolve_user_volumes(&volumes, &[], &runtime.local_volume_store)
+            .expect("resolve a read-only cloud compat marker");
+        assert_eq!(resolved.len(), 1);
+        assert!(resolved[0].read_only);
+        assert!(!resolved[0].create_missing);
+    }
+
+    #[test]
+    fn cloud_path_metadata_preserves_non_not_found_io_errors() {
+        let error = cloud_path_metadata_bounded(
+            Path::new("/mnt/cloud-forbidden"),
+            Duration::from_millis(100),
+            || Err::<std::fs::Metadata, _>(io::Error::from(io::ErrorKind::PermissionDenied)),
+        )
+        .expect_err("a permission failure is not a missing path");
+
+        let message = error.to_string();
+        assert!(message.contains("VOLUME_ROOT_INVALID"), "{message}");
+        assert!(!message.contains("does not exist"), "{message}");
+    }
+
+    #[test]
+    fn cloud_path_metadata_bounded_times_out_a_wedged_backend() {
+        let error = cloud_path_metadata_bounded(
+            Path::new("/mnt/wedged-cloud"),
+            Duration::from_millis(10),
+            || {
+                thread::sleep(Duration::from_millis(50));
+                Ok(())
+            },
+        )
+        .expect_err("a timed-out cloud probe must fail");
+
+        assert!(error.to_string().contains("VOLUME_PROBE_TIMEOUT"));
     }
 }

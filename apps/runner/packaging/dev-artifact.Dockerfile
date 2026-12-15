@@ -11,8 +11,8 @@ ENV CI=true
 ENV DEBIAN_FRONTEND=noninteractive
 ENV PATH=/root/.cargo/bin:/usr/local/go/bin:${PATH}
 
-RUN apt-get update \
-  && apt-get install -y --no-install-recommends ca-certificates curl git make libx11-dev libxtst-dev libxinerama-dev \
+RUN apt-get -o Acquire::Retries=3 -o APT::Update::Error-Mode=any update \
+  && apt-get install -y -o Acquire::Retries=3 --no-install-recommends ca-certificates curl git make libx11-dev libxtst-dev libxinerama-dev \
   && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /work
@@ -49,10 +49,11 @@ RUN SKIP_GUEST_BUILD=1 make runtime \
 
 # Keep the production Runner's deliberately small Go workspace rather than making its build depend
 # on every Go module in apps/.
-RUN printf 'go 1.25.4\n\nuse (\n\t./runner\n\t./libs/common-go\n\t./libs/api-client-go\n\t../sdks/go\n)\n' > apps/go.work \
-  && go -C apps/runner mod download \
-  && go -C apps/libs/common-go mod download \
-  && go -C apps/libs/api-client-go mod download
+RUN printf 'go 1.25.4\n\nuse (\n\t./runner\n\t./libs/common-go\n\t./libs/api-client-go\n\t../sdks/go\n)\n' > apps/go.work
+RUN --mount=type=bind,source=scripts/build,target=/build-scripts \
+    for module in apps/runner apps/libs/common-go apps/libs/api-client-go; do \
+      sh /build-scripts/retry-fetch.sh go -C "$module" mod download || exit $?; \
+    done
 
 ARG BUILD_REF
 ARG VERSION

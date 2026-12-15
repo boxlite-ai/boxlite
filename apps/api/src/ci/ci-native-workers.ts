@@ -1,5 +1,11 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
 import { ConflictException, ForbiddenException, HttpException, Injectable, NotFoundException } from '@nestjs/common'
+import { billingAdmission } from '../box/services/billing-admission'
+import {
+  INSUFFICIENT_BALANCE_CODE,
+  INSUFFICIENT_BALANCE_MESSAGE,
+  InsufficientBalanceError,
+} from '../box/errors/insufficient-balance.error'
 import { EntityManager } from 'typeorm'
 import {
   ConfirmedWorkerAbsent,
@@ -35,6 +41,7 @@ class CreationAdmissionDenied extends ForbiddenException {
   constructor(
     readonly effect: string,
     message: string,
+    readonly code?: string,
   ) {
     super(message)
   }
@@ -94,9 +101,14 @@ export class CiNativeWorkers {
         if (allocation.value.closing) throw new ConflictException('CI allocation is closing')
         try {
           await this.store.admit(tx, scope)
+          if (effect === 'box-create') billingAdmission.assertAllowed(scope.organization)
         } catch (error) {
           if (effect === 'box-create' && error instanceof ForbiddenException)
-            throw new CreationAdmissionDenied(allocation.value.effect!.id, error.message)
+            throw new CreationAdmissionDenied(
+              allocation.value.effect!.id,
+              error.message,
+              error instanceof InsufficientBalanceError ? INSUFFICIENT_BALANCE_CODE : undefined,
+            )
           throw error
         }
       }
@@ -131,18 +143,30 @@ export class CiNativeWorkers {
         )
           throw new ForbiddenException('Original CI Box ledger changed')
       }
-      const payload = record?.payload as { box?: string | null; rejectedCreationEffect?: string } | undefined
+      const payload = record?.payload as
+        | { box?: string | null; rejectedCreationEffect?: string; code?: string; message?: string }
+        | undefined
       return {
         allocation: allocation.value,
         key,
         record,
         box: payload?.box ?? undefined,
+        billingError:
+          payload?.code === INSUFFICIENT_BALANCE_CODE
+            ? { code: INSUFFICIENT_BALANCE_CODE, message: INSUFFICIENT_BALANCE_MESSAGE }
+            : undefined,
         rejected: payload?.box === null ? payload.rejectedCreationEffect : undefined,
       }
     }
     const owned = async (name: string, effect?: Effect, inspected?: Awaited<ReturnType<typeof inspect>>) => {
       const value = inspected ?? (await this.store.transaction((tx, state) => inspect(tx, state, name, effect)))
-      if (value.rejected) throw new ConfirmedWorkerCreationRejected(value.rejected)
+      if (value.rejected)
+        throw new ConfirmedWorkerCreationRejected(
+          value.rejected,
+          'recorded',
+          value.billingError ? 403 : undefined,
+          value.billingError,
+        )
       if (!value.box) {
         if (
           !effect &&
@@ -179,6 +203,11 @@ export class CiNativeWorkers {
       reason: ConfirmedWorkerCreationRejected['reason'] = 'undispatched',
       cause?: unknown,
     ): Promise<never> => {
+      const rejection =
+        (cause instanceof CreationAdmissionDenied && cause.code === INSUFFICIENT_BALANCE_CODE) ||
+        cause instanceof InsufficientBalanceError
+          ? { code: INSUFFICIENT_BALANCE_CODE, message: INSUFFICIENT_BALANCE_MESSAGE }
+          : undefined
       await this.store.transaction(async (tx, state) => {
         // The same expected-null ledger write fences a racing Box persistence transaction.
         const original = await inspect(tx, state, name)
@@ -201,7 +230,7 @@ export class CiNativeWorkers {
           {
             key: original.key,
             expected: null,
-            payload: { scope: originalScope, box: null, rejectedCreationEffect: effect },
+            payload: { scope: originalScope, box: null, rejectedCreationEffect: effect, ...rejection },
           },
         ])
       })
@@ -209,10 +238,12 @@ export class CiNativeWorkers {
         effect,
         reason,
         cause instanceof HttpException ? cause.getStatus() : undefined,
+        rejection,
       )
     }
     const running = async (name: string) => {
       const box = await owned(name, 'jit-deliver')
+      billingAdmission.assertAllowed(scope.organization)
       if (
         box.state !== BoxState.STARTED ||
         box.desiredState !== BoxDesiredState.STARTED ||
@@ -253,6 +284,7 @@ export class CiNativeWorkers {
         throw new ForbiddenException('Original CI runner assignment changed')
       await this.store.transaction(async (tx, state) => {
         const value = await jitRecord(tx, state, name, effect)
+        billingAdmission.assertAllowed(scope.organization)
         const expectedPhase = step === 'retry-ready' ? 'ready' : 'config'
         if (
           value.box !== box ||
@@ -268,6 +300,7 @@ export class CiNativeWorkers {
           ])
       })
       signal?.throwIfAborted()
+      billingAdmission.assertAllowed(scope.organization)
       await uploadJitFile(
         runner.apiUrl || runner.proxyUrl,
         runner.apiKey,
@@ -325,6 +358,7 @@ export class CiNativeWorkers {
         try {
           const organization = await this.organizations.findOne(scope.organization)
           const maxCreatedBoxes = await this.limits.resolveMaxCreatedBoxes(scope.organization)
+          billingAdmission.assertAllowed(scope.organization)
           created = await this.boxes.create(dto, organization, context(), {
             maxCreatedBoxes,
             onPersist: async (tx, box) => {
@@ -367,6 +401,7 @@ export class CiNativeWorkers {
           payload &&
           typeof payload === 'object' &&
           !Array.isArray(payload) &&
+          !(payload.deliveryPhase === 'ready' && billingAdmission.isBlocked(scope.organization)) &&
           (payload.delivery === undefined ||
             (payload.delivery === facts.allocation.effect.id &&
               ['config', 'ready', 'abandoned'].includes(String(payload.deliveryPhase))))
@@ -400,6 +435,7 @@ export class CiNativeWorkers {
         const original = await running(name)
         const effect = await this.store.transaction(async (tx, state) => {
           const value = await jitRecord(tx, state, name)
+          billingAdmission.assertAllowed(scope.organization)
           if (value.payload.delivery !== undefined) throw new ConflictException('CI JIT delivery was already attempted')
           await state.commit(lease, [
             {
@@ -423,8 +459,11 @@ export class CiNativeWorkers {
         const recovery = await this.store.transaction(async (tx, state) => {
           const value = await jitRecord(tx, state, name, effect)
           const { delivery, deliveryPhase, deliveryRunner } = value.payload
-          if (delivery === effect && deliveryPhase === 'ready' && typeof deliveryRunner === 'string')
+          const blocked = billingAdmission.isBlocked(scope.organization)
+          if (delivery === effect && deliveryPhase === 'ready' && typeof deliveryRunner === 'string') {
+            if (blocked) return 'unknown' as const
             return { box: value.box, runnerId: deliveryRunner }
+          }
           if (delivery === effect && deliveryPhase === 'abandoned') return 'replace' as const
           if (delivery !== undefined && (delivery !== effect || deliveryPhase !== 'config')) return 'unknown' as const
           // Seal against both old single-claim writers and a delayed config acknowledgment.
@@ -432,7 +471,12 @@ export class CiNativeWorkers {
             {
               key: value.key,
               expected: value.record.version,
-              payload: { ...value.payload, delivery: effect, deliveryPhase: 'abandoned' },
+              payload: {
+                ...value.payload,
+                delivery: effect,
+                deliveryPhase: 'abandoned',
+                ...(blocked ? { code: INSUFFICIENT_BALANCE_CODE, message: INSUFFICIENT_BALANCE_MESSAGE } : {}),
+              },
             },
           ])
           return 'replace' as const
