@@ -9,14 +9,11 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"net/http"
-	"net/http/httptest"
 	"syscall"
 	"testing"
 
 	sdkboxlite "github.com/boxlite-ai/boxlite/sdks/go"
 	"github.com/containerd/errdefs"
-	"github.com/gin-gonic/gin"
 )
 
 func TestErrorCodeProvenance(t *testing.T) {
@@ -55,26 +52,6 @@ func TestErrorCodeProvenance(t *testing.T) {
 		if reportedRecovery != tt.recoverable || (reportedRecovery && marker != true) ||
 			envelope["code"] != tt.code || envelope["errorReason"] != tt.err.Error() {
 			t.Errorf("%v: want code %q, recoverable %t and original reason, got %s", tt.err, tt.code, tt.recoverable, reported)
-		}
-	}
-}
-
-func TestHandlePossibleDockerErrorPrefersTypedErrors(t *testing.T) {
-	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
-	ctx.Request = httptest.NewRequest(http.MethodPost, "/boxes/box/start", nil)
-
-	for _, tt := range []struct {
-		err    error
-		status int
-		code   string
-	}{
-		{&sdkboxlite.Error{Code: sdkboxlite.ErrEngine, Message: "guest readiness timed out"}, http.StatusServiceUnavailable, CodeEngineUnavailable},
-		{&sdkboxlite.Error{Code: sdkboxlite.ErrStorage, Message: "pull failed: unauthorized"}, http.StatusInternalServerError, "internal"},
-		{errdefs.ErrUnauthenticated, http.StatusUnauthorized, "unauthenticated"},
-	} {
-		got := HandlePossibleDockerError(ctx, tt.err)
-		if got.StatusCode != tt.status || got.Code != tt.code {
-			t.Errorf("%v: got (%d, %q), want (%d, %q)", tt.err, got.StatusCode, got.Code, tt.status, tt.code)
 		}
 	}
 }

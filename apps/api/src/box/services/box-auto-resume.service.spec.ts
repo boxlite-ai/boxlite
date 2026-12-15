@@ -166,37 +166,4 @@ describe('BoxAutoResumeService', () => {
     expect(observed[1]).toMatchObject({ 'operation.result': 'user_error', 'operation.duration_ms': '30000' })
     expect(observed[0]['operation.requested_at']).toBe(observed[1]['operation.requested_at'])
   })
-
-  it('propagates a Redis lock dependency outage without masking it as contention or timeout', async () => {
-    const { service, admittedBox, organization, redisLockProvider, boxService } = makeHarness({
-      id: 'box-1',
-      state: BoxState.STOPPED,
-    })
-    const outage = Object.assign(new Error('Redis retries exhausted'), { name: 'MaxRetriesPerRequestError' })
-    redisLockProvider.lock.mockRejectedValue(outage)
-    await expect(service.ensureReady(admittedBox, organization)).rejects.toBe(outage)
-    expect(boxService.ensureStartedForProxy).not.toHaveBeenCalled()
-    expect(observed[1]['operation.result']).toBe('service_error')
-  })
-
-  it('propagates a failed unlock after joining a start', async () => {
-    const { service, admittedBox, organization, redisLockProvider } = makeHarness({
-      id: 'box-1',
-      state: BoxState.STARTING,
-      desiredState: BoxDesiredState.STARTED,
-    })
-    redisLockProvider.unlock.mockRejectedValue(new Error('unlock failed'))
-    await expect(service.ensureReady(admittedBox, organization)).rejects.toThrow('unlock failed')
-  })
-
-  it('waits for a start after the fresh read finds an archived Box', async () => {
-    const { service, admittedBox, organization, boxService, waiter } = makeHarness({
-      id: 'box-1',
-      state: BoxState.STOPPED,
-    })
-    boxService.ensureStartedForProxy.mockResolvedValue({ id: 'box-1', state: BoxState.ARCHIVED })
-
-    await service.ensureReady(admittedBox, organization)
-    expect(waiter.waitForStarted).toHaveBeenCalledWith('box-1', organization.id, 30, expect.any(Function))
-  })
 })

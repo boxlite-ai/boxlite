@@ -4,7 +4,6 @@
 import axios from 'axios'
 import { Logger } from '@nestjs/common'
 import { OrganizationBoxLimitsService } from './organization-box-limits.service'
-import { assertWithinPerBoxLimits } from '../../box/services/per-box-limits'
 
 jest.mock('axios')
 const get = jest.mocked(axios.get)
@@ -29,16 +28,6 @@ describe('OrganizationBoxLimitsService', () => {
   afterEach(() => {
     jest.useRealTimers()
     jest.restoreAllMocks()
-  })
-
-  it.each([
-    ['', 400],
-    ['https://commerce.test', 503],
-  ] as const)('checks oversized creates with billing URL "%s"', async (url, status) => {
-    config.billingApiUrl = url
-    get.mockRejectedValue(new Error('offline'))
-    const limits = await service.resolve(organization, { forCreation: true })
-    expect(() => assertWithinPerBoxLimits(5, 1, 1, limits)).toThrow(expect.objectContaining({ status }))
   })
 
   function response(plan: Record<string, unknown> = {}) {

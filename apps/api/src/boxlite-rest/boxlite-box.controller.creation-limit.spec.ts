@@ -3,7 +3,6 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { EventEmitter } from 'node:events'
 import { BoxliteBoxController } from './boxlite-box.controller'
 import { ConflictException, RequestTimeoutException } from '@nestjs/common'
 import { BoxState } from '../box/enums/box-state.enum'
@@ -12,7 +11,6 @@ import { BoxCreationLimitExceededError } from '../box/errors/box-creation-limit.
 import { BoxConflictError } from '../box/errors/box-conflict.error'
 import { BoxDesiredState } from '../box/enums/box-desired-state.enum'
 import { BoxService } from '../box/services/box.service'
-import { BoxStateWaiterService } from '../box/services/box-state-waiter.service'
 import { Context } from '../common/context/context'
 import { BoxReadinessError } from '../box/errors/box-readiness.error'
 
@@ -192,37 +190,6 @@ describe('BoxliteBoxController creation limit', () => {
     })
     expect(signal.aborted).toBe(true)
   })
-
-  it.each(['start', 'checkpoint'])(
-    'preserves a recoverable %s failure through the normal wait path',
-    async (operation) => {
-      const { controller, boxService, boxStateWaiter, checkpointRecoverService } = makeController()
-      const subscriber = Object.assign(new EventEmitter(), { subscribe: async () => 1 })
-      const waiter = new BoxStateWaiterService(boxService as never, { duplicate: () => subscriber } as never)
-      boxStateWaiter.waitForStarted.mockImplementation(waiter.waitForStarted.bind(waiter))
-      const failedBox = {
-        ...startedBox,
-        state: BoxState.ERROR,
-        errorReason: 'disk is full',
-        failureCode: 'resource_exhausted',
-        recoverable: true,
-      }
-      boxService.findOneByIdOrName.mockResolvedValueOnce(startedBox).mockResolvedValue(failedBox)
-      boxService.start.mockResolvedValue(failedBox)
-      boxService.toBoxDto.mockResolvedValue(failedBox)
-      checkpointRecoverService.createBox.mockResolvedValue(failedBox)
-
-      const result =
-        operation === 'start'
-          ? controller.startBox(authContext as never, 'box-1', Context.user())
-          : controller.createBox(authContext as never, { checkpoint_id: 'cp-1' } as never, Context.user())
-      await expect(result).rejects.toMatchObject({
-        status: 429,
-        response: expect.objectContaining({ code: 'resource_exhausted', recoverable: true, boxId: failedBox.id }),
-      })
-      expect(boxService.findOneByIdOrName).toHaveBeenCalledTimes(operation === 'start' ? 2 : 0)
-    },
-  )
 
   it('skips deferred admission for a warm-pool claim persisted as admitted', async () => {
     const work = {

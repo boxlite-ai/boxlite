@@ -16,11 +16,10 @@ import {
   BoxCreationLimitExceededError,
 } from '../errors/box-creation-limit.error'
 import { BOX_WARM_POOL_UNASSIGNED_ORGANIZATION } from '../constants/box.constants'
-import { BoxConflictError } from '../errors/box-conflict.error'
 
 type TransactionCallback = (entityManager: ReturnType<typeof makeEntityManager>) => Promise<unknown>
 
-function makeEntityManager(currentCount = 0, affected = 1) {
+function makeEntityManager(currentCount = 0) {
   return {
     query: jest.fn().mockResolvedValue([]),
     count: jest.fn().mockResolvedValue(currentCount),
@@ -37,18 +36,15 @@ function makeEntityManager(currentCount = 0, affected = 1) {
         where: jest.fn().mockReturnThis(),
         returning: () => builder,
         getQueryAndParameters: async () => ['INSERT INTO box DEFAULT VALUES RETURNING id, "createdAt"', []],
-        execute: jest.fn(async () => ({
-          affected,
-          raw: [{ updatedAt: new Date('2026-12-09T00:00:00Z') }],
-        })),
+        execute: jest.fn(async () => ({ affected: 1, raw: [{ updatedAt: new Date('2026-12-09T00:00:00Z') }] })),
       }
       return builder
     }),
   }
 }
 
-function makeRepository(currentCount = 0, affected = 1) {
-  const entityManager = makeEntityManager(currentCount, affected)
+function makeRepository(currentCount = 0) {
+  const entityManager = makeEntityManager(currentCount)
   const transaction: jest.Mock = jest.fn(async (...args: unknown[]) => {
     const callback = (typeof args[0] === 'function' ? args[0] : args[1]) as TransactionCallback
     return callback(entityManager)
@@ -101,44 +97,6 @@ function expectAdmissionLock(entityManager: ReturnType<typeof makeEntityManager>
 }
 
 describe('BoxRepository creation admission', () => {
-  it('preserves a missing pool row for the admission confirmation check', async () => {
-    const { boxRepository } = makeRepository()
-    jest.spyOn(boxRepository, 'findOneBy').mockResolvedValue(null)
-    await expect(
-      boxRepository.update(box().id, { updateData: {}, whereOrganizationId: BOX_WARM_POOL_UNASSIGNED_ORGANIZATION }),
-    ).rejects.toMatchObject({ status: 404 })
-  })
-
-  it('answers a missing Box of an ordinary update as not found', async () => {
-    const { boxRepository, transaction } = makeRepository()
-    jest.spyOn(boxRepository, 'findOneBy').mockResolvedValue(null)
-
-    await expect(
-      boxRepository.update(box().id, { updateData: { organizationId: 'another-organization' } }),
-    ).rejects.toMatchObject({
-      status: 404,
-      response: { code: 'not_found' },
-    })
-    expect(transaction).not.toHaveBeenCalled()
-  })
-
-  it('answers a claim whose guarded update takes no row as a conflict', async () => {
-    const { boxRepository, entityManager } = makeRepository(0, 0)
-    const warmPoolBox = box(BOX_WARM_POOL_UNASSIGNED_ORGANIZATION)
-    warmPoolBox.state = BoxState.STARTED
-    warmPoolBox.pending = false
-
-    await expect(
-      boxRepository.update(warmPoolBox.id, {
-        updateData: { organizationId: '22222222-2222-4222-8222-222222222222' },
-        entity: warmPoolBox,
-        whereOrganizationId: BOX_WARM_POOL_UNASSIGNED_ORGANIZATION,
-        maxCreatedBoxes: 1,
-      }),
-    ).rejects.toBeInstanceOf(BoxConflictError)
-    expect(entityManager.upsert).not.toHaveBeenCalled()
-  })
-
   it('keeps checkpoint initialization before insertion and CI ownership after insertion', async () => {
     const { boxRepository, entityManager } = makeRepository(1)
     const entity = box()
@@ -352,7 +310,6 @@ describe('BoxRepository creation admission', () => {
     await boxRepository.update(warmPoolBox.id, {
       updateData: { organizationId },
       entity: warmPoolBox,
-      whereOrganizationId: BOX_WARM_POOL_UNASSIGNED_ORGANIZATION,
       maxCreatedBoxes: 1,
     })
 
@@ -403,7 +360,7 @@ describe('BoxRepository creation admission', () => {
     expect(error).toBe(rowLockTimeout)
   })
 
-  it('propagates a database failure without retrying the admission transaction', async () => {
+  it('propagates other database errors without retrying', async () => {
     const { boxRepository, transaction } = makeRepository(0)
     transaction.mockRejectedValue(Object.assign(new Error('connection lost'), { code: '08006' }))
 

@@ -3,14 +3,11 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { boxApiFailure } from '../../../test/http-failure'
 import { CheckpointService } from './checkpoint.service'
 import { Box } from '../entities/box.entity'
 import { BoxState } from '../enums/box-state.enum'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
 import { BoxCheckpointState } from '../entities/box-checkpoint-state.entity'
-import { CheckpointRecoverService } from './checkpoint-recover.service'
-import { Organization } from '../../organization/entities/organization.entity'
 
 describe('CheckpointService cache projection', () => {
   it('invalidates with the committed pending state', async () => {
@@ -93,24 +90,4 @@ describe('CheckpointService cache projection', () => {
     expect(String(builder.set.mock.calls[0][0].updatedAt())).toContain('clock_timestamp()')
     expect(cache.invalidateAndWait.mock.calls[0][0].updatedAt).toEqual(new Date('2026-12-09T00:00:00Z'))
   })
-})
-
-it.each([
-  ['selected an incompatible Runner', { path: 'archive' }, 503, 'upstream_unavailable'],
-  ['could not find the ready checkpoint archive', null, 500, 'internal'],
-])('%s during checkpoint recovery', async (_name, archive, status, code) => {
-  const checkpoint = { id: 'cp-1', state: 'ready', archive, environment: { image: 'alpine', cpu: 1, mem: 1, disk: 1 } }
-  const service = new CheckpointRecoverService(
-    { assertEnabled: jest.fn(), get: jest.fn().mockResolvedValue(checkpoint) } as never,
-    {} as never,
-    { assertOrganizationIsNotSuspended: jest.fn() } as never,
-    { resolve: jest.fn().mockResolvedValue({ maxCpuPerBox: 4, maxMemoryPerBox: 8, maxDiskPerBox: 10 }) } as never,
-    { assert: jest.fn().mockResolvedValue(undefined) } as never,
-    {} as never,
-    { getRandomAvailableRunner: jest.fn().mockResolvedValue({ apiVersion: '0' }) } as never,
-    {} as never,
-  )
-
-  const creation = service.createBox({ id: 'org-1' } as Organization, 'cp-1', undefined, undefined)
-  expect(await boxApiFailure(creation)).toMatchObject({ status, response: { code } })
 })

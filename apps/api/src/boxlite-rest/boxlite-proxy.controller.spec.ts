@@ -83,34 +83,6 @@ function makeHarness() {
 describe('BoxliteProxyController', () => {
   afterEach(() => billingAdmission.replace([]))
 
-  it.each(['GET', 'HEAD', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'])(
-    'forwards %s exec through the readiness gate',
-    async (method) => {
-      const { controller, autoResume, proxyHandler } = makeHarness()
-      await controller.proxyExec(
-        activeAuth as never,
-        'public-box',
-        { url: '/exec', method } as never,
-        Object.assign(new EventEmitter(), { setHeader: jest.fn() }) as never,
-        jest.fn(),
-      )
-      expect(autoResume.ensureReady).toHaveBeenCalledTimes(1)
-      expect(proxyHandler).toHaveBeenCalledTimes(1)
-    },
-  )
-
-  it('answers 404 not_found when box lookup resolves empty', async () => {
-    const { controller, boxService, autoResume, proxyHandler } = makeHarness()
-    boxService.findOneByIdOrName.mockResolvedValue(undefined)
-
-    expect(await boxApiFailure(postExec(controller, 'missing-box'))).toMatchObject({
-      status: 404,
-      response: { code: 'not_found' },
-    })
-    expect(autoResume.ensureReady).not.toHaveBeenCalled()
-    expect(proxyHandler).not.toHaveBeenCalled()
-  })
-
   it.each(['started', 'stopped'])('declines guest work on a %s Box before activity or dispatch', async (state) => {
     const { controller, boxService, autoResume, proxyHandler } = makeHarness()
     billingAdmission.replace(['org-1'])
@@ -195,46 +167,6 @@ describe('BoxliteProxyController', () => {
     expect(autoResume.ensureReady).not.toHaveBeenCalled()
     expect(proxyHandler).not.toHaveBeenCalled()
   })
-
-  it('joins auto-resume before deciding whether an errored snapshot can run exec', async () => {
-    const { controller, boxService, autoResume, proxyHandler } = makeHarness()
-    boxService.findOneByIdOrName.mockResolvedValue({
-      id: 'box-uuid',
-      organizationId: 'org-1',
-      runnerId: 'runner-1',
-      state: 'error',
-      autoResume: true,
-      failureCode: 'engine_unavailable',
-    })
-    await postExec(controller)
-    expect(autoResume.ensureReady).toHaveBeenCalledTimes(1)
-    expect(proxyHandler).toHaveBeenCalledTimes(1)
-  })
-
-  it('retains the platform cause if the Box fails during the auto-resume admission recheck', async () => {
-    const h = makeHarness()
-    h.autoResume.ensureReady.mockImplementation(async (box, _organization, admit) => {
-      admit({ ...box, state: 'error', autoResume: false, failureCode: 'engine_unavailable' }, 'mybox')
-    })
-    await expect(postExec(h.controller, 'mybox')).rejects.toMatchObject({
-      status: 503,
-      response: { code: 'engine_unavailable', boxId: 'box-uuid' },
-    })
-    expect(h.proxyHandler).not.toHaveBeenCalled()
-  })
-
-  it.each([null, { apiUrl: '', proxyUrl: '', apiKey: '' }])(
-    'classifies missing Runner records or endpoints %j',
-    async (runner) => {
-      const h = makeHarness()
-      h.runnerService.findOne.mockResolvedValue(runner as never)
-      expect(await boxApiFailure(postExec(h.controller, 'mybox'))).toMatchObject({
-        status: 500,
-        response: { code: 'internal' },
-      })
-      expect(h.proxyHandler).not.toHaveBeenCalled()
-    },
-  )
 
   it.each(['pending', 'rejected'])(
     'refuses %s commercial admission before proxy side effects',

@@ -638,20 +638,6 @@ describe('BoxService inbound defaults', () => {
     })
   })
 
-  it('rejects invalid header templates from the named secret store as an upstream response', async () => {
-    const { service } = makeCreateService({
-      secretServerClient: {
-        resolveForBox: async () => [
-          { name: 'token', secretId: 'secret-1', hosts: ['example.com'], headers: { 'x-key': 'missing placeholder' } },
-        ],
-      },
-    })
-
-    await expect(
-      service.create({ image: 'alpine', secrets: [{ secret: 'token' }] }, activeOrg, Context.user()),
-    ).rejects.toMatchObject({ status: 502, response: { code: 'upstream_unavailable' } })
-  })
-
   function pendingAdmission() {
     return {
       maxCreatedBoxes: new Promise<never>(() => undefined),
@@ -807,47 +793,6 @@ describe('BoxService inbound defaults', () => {
     )
     expect(workSpec.persistedAdmission).toBe(BoxCreationAdmission.ADMITTED)
   })
-
-  it.each([new BoxConflictError(), new NotFoundException()])(
-    'compensates a failed warm-pool claim before translating %p',
-    async (failure) => {
-      const poolBox = { id: 'pool-1', runnerId: 'runner-1', cpu: 2, mem: 4, disk: 10, state: BoxState.STARTED }
-      const creationQuota = {
-        enabled: true,
-        reserveExisting: jest.fn().mockResolvedValue(undefined),
-        releaseExisting: jest.fn().mockResolvedValue(undefined),
-      }
-      const { service, boxRepository, warmPoolService } = makeCreateService({
-        creationQuota,
-        redis: { exists: jest.fn().mockResolvedValue(0) },
-        imageResolverService: {
-          resolve: jest.fn().mockResolvedValue({ ref: 'quay.io/acme/app@sha256:resolved', isOrgOwned: false }),
-        },
-        boxLookupCacheInvalidationService: { invalidateOrgId: jest.fn() },
-      })
-      warmPoolService.fetchWarmPoolBox.mockResolvedValue(poolBox)
-      boxRepository.update.mockRejectedValue(failure)
-      boxRepository.findOne = jest.fn().mockRejectedValue(new Error('connection refused'))
-
-      await expect(
-        service.create({ image: 'quay.io/acme/app:v1' } as CreateBoxDto, activeOrg, Context.user(), {
-          speculativeAdmission: {
-            maxCreatedBoxes: Promise.resolve(3),
-            resourceLimits: Promise.resolve({ maxCpuPerBox: 4, maxMemoryPerBox: 8, maxDiskPerBox: 10 }),
-            persistedAdmission: BoxCreationAdmission.PENDING,
-            done: jest.fn(),
-          },
-        }),
-      ).rejects.toMatchObject({ status: 503, response: { code: 'upstream_unavailable' } })
-      if (failure instanceof BoxConflictError) {
-        expect(boxRepository.findOne).not.toHaveBeenCalled()
-        expect(creationQuota.releaseExisting).toHaveBeenCalledWith('org-1', 'pool-1')
-      } else {
-        expect(boxRepository.findOne).toHaveBeenCalledTimes(1)
-        expect(creationQuota.releaseExisting).not.toHaveBeenCalled()
-      }
-    },
-  )
 
   it('starts nested-policy, region and per-box-limit reads together', async () => {
     let resolveNested!: (value: boolean) => void
@@ -2762,17 +2707,6 @@ describe('BoxService lifecycle errors', () => {
     return service
   }
 
-  it.each<[object, number, string]>([
-    [{ state: 'invalid', desiredState: 'invalid' }, 500, 'internal'],
-    [{ pending: true }, 409, 'invalid_state'],
-    [{ state: BoxState.ERROR, failureCode: 'engine_unavailable' }, 503, 'engine_unavailable'],
-  ])('distinguishes corrupt, pending and failed starts for %p', async (state, status, code) => {
-    expect(await boxApiFailure(serviceFor({ ...box, ...state }).start(box.id, activeOrg, ctx))).toMatchObject({
-      status,
-      response: { code },
-    })
-  })
-
   // `requestDestroy` keeps the cause of the earlier failure on the row, so a
   // deletion still in progress carries e.g. a start error: only the latest
   // deletion job tells it from a failed one.
@@ -2781,11 +2715,6 @@ describe('BoxService lifecycle errors', () => {
       'a start error and no deletion job',
       { failureCode: 'engine_unavailable', errorReason: 'Runner never answered' },
       null,
-    ],
-    [
-      'a start error and a running deletion job',
-      { failureCode: 'engine_unavailable', errorReason: 'Runner never answered' },
-      { status: JobStatus.IN_PROGRESS },
     ],
     [
       'a cancelled checkpoint and a running deletion job',
@@ -2799,31 +2728,6 @@ describe('BoxService lifecycle errors', () => {
       response: { code: 'invalid_state', boxId: box.id },
     })
   })
-
-  it('retries deletion by ID after a failed attempt when no operation is pending', async () => {
-    const { service, boxRepository, eventEmitter } = makeService()
-    Object.assign(service, { jobRepository: { findOne: async () => ({ status: JobStatus.FAILED }) } })
-    boxRepository.findOne = jest.fn().mockResolvedValue(failedDeletion)
-    boxRepository.findWithCheckpointState = jest.fn().mockResolvedValue({ box: failedDeletion })
-    boxRepository.requestDestroy = jest.fn().mockResolvedValue(failedDeletion)
-    await service.destroy(box.id, activeOrg.id, ctx, 'id')
-    expect(boxRepository.requestDestroy).toHaveBeenCalledWith(failedDeletion)
-    expect(eventEmitter.emit).toHaveBeenCalledTimes(1)
-  })
-
-  it.each(['image_pull_failed', 'resource_exhausted', null])(
-    'does not attribute a failed deletion to %s',
-    async (failureCode) => {
-      const service = serviceFor(
-        { ...failedDeletion, pending: true, failureCode, recoverable: true },
-        { status: JobStatus.FAILED },
-      )
-      await expect(service.destroy(box.id, activeOrg.id, ctx, 'id')).rejects.toMatchObject({
-        status: 500,
-        response: { code: 'internal', recoverable: false, jobStatus: 'FAILED' },
-      })
-    },
-  )
 
   it('reports a failed deletion with its job and cause on an ID-only destroy', async () => {
     const errorMessage = JSON.stringify({

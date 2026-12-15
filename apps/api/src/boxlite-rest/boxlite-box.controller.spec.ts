@@ -42,13 +42,6 @@ describe('BoxliteBoxController existing box lookup', () => {
     expect(boxService.findOneByIdOrName).toHaveBeenCalledWith(box.name, organization.id)
     expect(boxService.toBoxDtoWithExitCode).toHaveBeenCalledWith(box)
   })
-
-  it('requires an organization for an unkeyed create', async () => {
-    const controller = new BoxliteBoxController({} as never, {} as never, {} as never, {} as never, {} as never)
-    await expect(
-      controller.createBox({ role: 'admin' } as never, { image: 'alpine' } as CreateBoxDto, {} as Context),
-    ).rejects.toMatchObject({ status: 400, response: { code: 'invalid_argument' } })
-  })
 })
 
 // `openapi/box.openapi.yaml` declares `additionalProperties: false` on

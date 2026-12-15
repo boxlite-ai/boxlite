@@ -150,7 +150,10 @@ async function startupCode(res: Response): Promise<unknown> {
       text += decoder.decode(value, { stream: true })
     }
     const body = (text + decoder.decode()).trim()
-    return body.startsWith('{') ? JSON.parse(body).code : body
+    if (!body.startsWith('{')) return body
+    const { code, error } = JSON.parse(body)
+    if (error === 'service_unavailable' && res.headers.get('retry-after') === '3') return 'box_starting'
+    return code
   } catch {
     cancel()
     return undefined

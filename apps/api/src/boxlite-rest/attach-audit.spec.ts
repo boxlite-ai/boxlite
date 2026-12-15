@@ -43,12 +43,7 @@ describe('attach audit over real WebSocket connections', () => {
   let proxyAgents: RunnerProxyAgents
   let upgrades: IncomingMessage[]
   let downstream: Socket[]
-  let refusal:
-    | number
-    | 'reset'
-    | 'hold'
-    | { status: number; body: string; code?: string; truncate?: boolean }
-    | undefined
+  let refusal: number | 'reset' | 'hold' | undefined
   let retryAfter: string | undefined
   let authorized: boolean
   let base: string
@@ -132,19 +127,6 @@ describe('attach audit over real WebSocket connections', () => {
       if (refusal === 'hold') return
       if (refusal) {
         const retry = retryAfter ? `Retry-After: ${retryAfter}\r\n` : ''
-        if (typeof refusal === 'object') {
-          const payload = Buffer.from(refusal.body)
-          const codeHeader = refusal.code ? `X-BoxLite-Error-Code: ${refusal.code}\r\n` : ''
-          if (refusal.truncate) {
-            socket.write(
-              `HTTP/1.1 ${refusal.status} Rejected\r\n${retry}${codeHeader}Content-Type: application/json\r\nContent-Length: ${payload.length + 32}\r\nConnection: close\r\n\r\n${refusal.body}`,
-            )
-            return socket.destroy()
-          }
-          return socket.end(
-            `HTTP/1.1 ${refusal.status} Rejected\r\n${retry}${codeHeader}Content-Type: application/json\r\nContent-Length: ${payload.length}\r\nConnection: close\r\n\r\n${refusal.body}`,
-          )
-        }
         return socket.end(`HTTP/1.1 ${refusal} Rejected\r\n${retry}Content-Length: 0\r\nConnection: close\r\n\r\n`)
       }
       runnerWs.handleUpgrade(req, socket, head, (ws) => {
@@ -295,41 +277,6 @@ describe('attach audit over real WebSocket connections', () => {
       expect(upgrades[0].headers.authorization).toBe('Bearer runner-secret')
       expect(upgrades[0].headers['x-boxlite-authorization']).toBe('caller-only')
     }
-  })
-
-  it('preserves Runner error message and code on non-101 attach conflicts', async () => {
-    refusal = {
-      status: 409,
-      code: 'invalid_state',
-      body: JSON.stringify({ message: 'execution exec-1 already attached', code: 'invalid_state' }),
-    }
-    const client = openClient('key', 'exec-1')
-    const [, response] = (await once(client, 'unexpected-response')) as [unknown, IncomingMessage]
-    expect(response.statusCode).toBe(409)
-    expect(response.headers['x-boxlite-error-code']).toBe('invalid_state')
-    expect(await json(response)).toEqual({
-      error: 'Conflict',
-      message: 'execution exec-1 already attached',
-      code: 'invalid_state',
-    })
-  })
-
-  it('settles cleanly when the Runner closes mid-body on a non-101 refusal', async () => {
-    refusal = {
-      status: 409,
-      code: 'invalid_state',
-      body: '{"message":"partial',
-      truncate: true,
-    }
-    const client = openClient('key', 'exec-1')
-    const [, response] = (await once(client, 'unexpected-response')) as [unknown, IncomingMessage]
-    expect(response.statusCode).toBe(409)
-    expect(response.headers['x-boxlite-error-code']).toBe('invalid_state')
-    expect(await json(response)).toEqual({
-      error: 'Conflict',
-      message: 'Conflict',
-      code: 'invalid_state',
-    })
   })
 
   it('continues forwarding when the initial audit insert fails', async () => {

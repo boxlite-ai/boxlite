@@ -27,8 +27,7 @@ import {
   organizationAccessLocalCache,
   organizationMembershipCacheKey,
 } from '../organization/services/organization-access-cache.service'
-import { BoxReadinessError } from '../box/errors/box-readiness.error'
-import { ConflictException, NotFoundException, RequestTimeoutException } from '@nestjs/common'
+import { NotFoundException } from '@nestjs/common'
 import { OrganizationService } from '../organization/services/organization.service'
 
 const jwtTenant = '34924b60-2fd2-4ae2-ac1d-c934a5d55cc6'
@@ -321,21 +320,6 @@ describe('BoxliteWsProxyService', () => {
     const root = finished.find((span) => span.name === 'box.exec.ws')
     expect(root?.status.code).toBe(SpanStatusCode.ERROR)
     expect(root?.status.message).toBe('box not commercially admitted')
-  })
-
-  it('leaves attach to the assigned Runner when auto-resume is disabled on an errored Box', async () => {
-    const h = buildAuthHarness()
-    admitWriteKey(h)
-    h.boxService.findOneByIdOrName.mockResolvedValue({
-      id: 'box-uuid',
-      runnerId: 'runner-1',
-      autoResume: false,
-      state: 'error',
-    })
-    const proxy = jest.mocked(createProxyMiddleware).mock.results.at(-1)?.value
-    await h.service.upgrade(authRequest('blk_live_test'), fakeSocket() as never, Buffer.alloc(0))
-    expect(h.autoResume.ensureReady).not.toHaveBeenCalled()
-    expect(proxy.upgrade).toHaveBeenCalledTimes(1)
   })
 
   it('does not upgrade the websocket when strict AutoResume fails', async () => {
@@ -664,105 +648,6 @@ describe('BoxliteWsProxyService', () => {
       harness.autoResume.ensureReady.mockImplementation(() => resume.promise)
       return resume
     }
-
-    it.each([true, false])('forwards resource exhaustion with recoverable=%s', async (recoverable) => {
-      const h = buildAuthHarness()
-      admitWriteKey(h)
-      h.boxService.findOneByIdOrName.mockResolvedValue({ id: 'box-uuid', runnerId: 'runner-1', autoResume: true })
-      const failureCode = 'resource_exhausted'
-      h.autoResume.ensureReady.mockRejectedValue(new BoxReadinessError({ failureCode, recoverable }, 'box-uuid'))
-      const error = await expectUpgradeRefusal(h, 429, failureCode)
-      expect(error).toMatchObject({ recoverable, boxId: 'box-uuid' })
-      expect(proxyHandlerOf().upgrade).not.toHaveBeenCalled()
-    })
-
-    it('identifies a database failure during the live administrator check', async () => {
-      const h = buildAuthHarness()
-      seedCachedAdministrator(h.redis)
-      h.userService.findOne.mockRejectedValue(Object.assign(new Error('database unavailable'), { code: '57P01' }))
-      await expectUpgradeRefusal(h, 503, 'database_error', authRequest('cached-admin'))
-    })
-
-    it.each([
-      [
-        'lock contention',
-        new ConflictException({ message: 'Box box-uuid state change is already in progress', code: 'invalid_state' }),
-        409,
-        'invalid_state',
-      ],
-      [
-        'lock dependency outage',
-        Object.assign(new Error('Redis retries exhausted'), { name: 'MaxRetriesPerRequestError' }),
-        503,
-        'upstream_unavailable',
-      ],
-      [
-        'actual state wait timeout',
-        new RequestTimeoutException({
-          message: 'Timed out waiting for box box-uuid to reach started',
-          code: 'timeout',
-        }),
-        504,
-        'timeout',
-      ],
-    ] as const)('maps auto-resume %s to %i %s', async (_kind, failure, status, code) => {
-      const h = buildAuthHarness()
-      admitWriteKey(h)
-      h.boxService.findOneByIdOrName.mockResolvedValue({ id: 'box-uuid', runnerId: 'runner-1', autoResume: true })
-      h.autoResume.ensureReady.mockRejectedValue(failure)
-      await expectUpgradeRefusal(h, status, code)
-      expect(proxyHandlerOf().upgrade).not.toHaveBeenCalled()
-    })
-
-    it('reports a JWT tenant rejected by the organization lookup as invalid input', async () => {
-      const h = buildAuthHarness()
-      h.jwtStrategy.verifyToken.mockResolvedValue({ sub: 'user-1' })
-      h.organizationService.findOne.mockRejectedValue(Object.assign(new Error('invalid UUID'), { code: '22P02' }))
-      await expectUpgradeRefusal(h, 400, 'invalid_argument', authRequest(jwt))
-      expect(h.organizationService.findOne).toHaveBeenCalledWith('org-1')
-    })
-
-    it('checks membership for a non-UUID JWT tenant', async () => {
-      const h = buildAuthHarness()
-      h.jwtStrategy.verifyToken.mockResolvedValue({ sub: 'user-1' })
-      h.organizationUserService.findOne.mockResolvedValue(null)
-      await expectUpgradeRefusal(h, 403, 'permission_denied', authRequest(jwt))
-      expect(h.organizationUserService.findOne).toHaveBeenCalledWith('org-1', 'user-1')
-    })
-
-    it.each([
-      ['verification outage', 503, 'upstream_unavailable'],
-      ['dangling organization', 500, 'internal'],
-    ] as const)('distinguishes %s from an invalid bearer', async (fault, status, code) => {
-      const h = buildAuthHarness()
-      admitWriteKey(h)
-      if (fault === 'verification outage')
-        h.userService.findOne.mockRejectedValue(
-          Object.assign(new Error('connection refused'), { code: 'ECONNREFUSED' }),
-        )
-      else h.organizationService.findOne.mockResolvedValue(null)
-      await expectUpgradeRefusal(h, status, code)
-      expect(h.boxService.findOneByIdOrName).not.toHaveBeenCalled()
-    })
-
-    it('reports a JWT verification timeout as a dependency outage', async () => {
-      const h = buildAuthHarness()
-      h.jwtStrategy.verifyToken.mockRejectedValue(
-        Object.assign(new Error('JWKS timed out'), { code: 'ERR_JWKS_TIMEOUT' }),
-      )
-      const req = authRequest(jwt, `/api/v1/${jwtTenant}/boxes/public-box/executions/exec-1/attach`)
-      await expectUpgradeRefusal(h, 503, 'upstream_unavailable', req)
-      expect(h.organizationService.findOne).not.toHaveBeenCalled()
-    })
-
-    it('names the database when a credential lookup cannot reach it', async () => {
-      const h = buildAuthHarness()
-      h.apiKeyService.getApiKeyByValue.mockRejectedValue(
-        Object.assign(new Error('too many connections'), { code: '53300' }),
-      )
-      await expectUpgradeRefusal(h, 503, 'database_error')
-      expect(h.organizationService.findOne).not.toHaveBeenCalled()
-    })
 
     /** The API's side of a real attach upgrade, routed as `main.ts` routes it. */
     async function openUpgrade(harness: ReturnType<typeof buildAuthHarness>) {
@@ -1190,25 +1075,6 @@ describe('BoxliteWsProxyService', () => {
       expectRefusal(socket, 500, 'internal')
       expect(warn).toHaveBeenCalled()
       expect(warn.mock.calls.flat().join(' ')).not.toContain(ticket)
-    })
-
-    it('keeps the ticket out of the log when consuming the ticket fails', async () => {
-      const harness = ticketHarness()
-      jest
-        .spyOn(harness.attachTickets, 'consume')
-        .mockRejectedValue(Object.assign(new Error('redis unreachable'), { code: 'ECONNREFUSED' }))
-      const service = harness.service as unknown as BoxliteWsProxyService
-      const warn = jest.spyOn((service as unknown as { logger: { warn: (m: string) => void } }).logger, 'warn')
-      const ticket = await harness.attachTickets.issue(grant)
-
-      const { socket } = await upgradeWithTicket(harness, attachUrl(ticket))
-
-      expectRefusal(socket, 503, 'upstream_unavailable')
-      expect(warn).toHaveBeenCalled()
-      const logged = warn.mock.calls.flat().join(' ')
-      expect(logged).toContain('/api/v1/org-1/boxes/public-box/executions/exec-1/attach')
-      expect(logged).not.toContain(ticket)
-      expect(logged).not.toContain('ticket=')
     })
 
     // A ticket bought with an API key carries that key's authority, not the

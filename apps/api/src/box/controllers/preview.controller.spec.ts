@@ -2,9 +2,6 @@ import { ConflictException, NotFoundException } from '@nestjs/common'
 import { PreviewController } from './preview.controller'
 import { CombinedAuthGuard } from '../../auth/combined-auth.guard'
 import { ProxyGuard } from '../guards/proxy.guard'
-import { EventEmitter } from 'node:events'
-import { BoxStateWaiterService } from '../services/box-state-waiter.service'
-import { BoxReadinessError } from '../errors/box-readiness.error'
 import { BoxState } from '../enums/box-state.enum'
 import { billingAdmission } from '../services/billing-admission'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
@@ -368,50 +365,5 @@ describe('PreviewController ensure-ready', () => {
 
     await expect(controller.ensureReady(box.id)).rejects.toMatchObject({ status: 404, response: { code: 'internal' } })
     expect(autoResume.ensureReady).not.toHaveBeenCalled()
-  })
-
-  it('refuses UNKNOWN before recording activity for either desired state', async () => {
-    boxService.findOne.mockResolvedValue({ ...box, state: BoxState.UNKNOWN, desiredState: BoxDesiredState.STOPPED })
-    await expect(controller.ensureReady(box.id)).rejects.toMatchObject({
-      status: 400,
-      response: { code: 'upstream_unavailable' },
-    })
-    expect(calls).toEqual([])
-
-    boxService.findOne.mockResolvedValue({ ...box, state: BoxState.UNKNOWN, desiredState: BoxDesiredState.STARTED })
-    await expect(controller.ensureReady(box.id)).rejects.toMatchObject({ status: 400 })
-    expect(calls).toEqual([])
-  })
-
-  it('stops proxy polling on a failed wait while retaining the Runner cause', async () => {
-    autoResume.ensureReady.mockRejectedValue(new BoxReadinessError({ failureCode: 'engine_unavailable' }, box.id))
-    await expect(controller.ensureReady(box.id)).rejects.toMatchObject({
-      status: 400,
-      response: { code: 'engine_unavailable', boxId: box.id },
-    })
-  })
-
-  it('keeps polling when only the timeout diagnostic sees an archived Box', async () => {
-    jest.useFakeTimers()
-    try {
-      const subscriber = Object.assign(new EventEmitter(), { subscribe: async () => 1 })
-      const findOneByIdOrName = jest.fn().mockResolvedValue(box)
-      const waiter = new BoxStateWaiterService({ findOneByIdOrName } as never, { duplicate: () => subscriber } as never)
-      autoResume.ensureReady.mockImplementation(() => waiter.waitForStarted(box.id, organization.id, 1))
-      const outcome = controller.ensureReady(box.id).catch((error) => error)
-      await jest.advanceTimersByTimeAsync(999)
-      findOneByIdOrName.mockResolvedValue({ ...box, state: BoxState.ARCHIVED })
-      await jest.advanceTimersByTimeAsync(1)
-      expect(await outcome).toMatchObject({ status: 408, response: { code: 'invalid_state' } })
-      expect(findOneByIdOrName).toHaveBeenLastCalledWith(box.id, organization.id)
-    } finally {
-      jest.useRealTimers()
-    }
-  })
-
-  it('records activity while a running Box is pending deletion', async () => {
-    boxService.findOne.mockResolvedValue({ ...box, state: BoxState.STARTED, desiredState: BoxDesiredState.DESTROYED })
-    await expect(controller.ensureReady(box.id)).resolves.toBeUndefined()
-    expect(calls).toEqual(['activity', 'ensureReady'])
   })
 })

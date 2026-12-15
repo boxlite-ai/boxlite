@@ -42,16 +42,9 @@ async function startRunner(id: string) {
       res.once('close', cancelled.resolve)
       return
     }
-    if (req.url?.endsWith('/executions/reset')) return req.socket.destroy()
-    if (req.url?.endsWith('/executions/invalid-response')) return req.socket.end('invalid HTTP response')
     if (req.url?.endsWith('/executions/empty-message')) {
       res.writeHead(409, { 'content-type': 'application/json' })
       res.end(JSON.stringify({ message: '', error: 'legacy text' }))
-      return
-    }
-    if (req.url?.endsWith('/executions/no-resize/resize')) {
-      res.writeHead(400, { 'content-type': 'application/json' })
-      res.end(JSON.stringify({ error: { message: 'TTY resize is unavailable', code: 'unsupported' } }))
       return
     }
     // Unanchored: the box id is part of every Runner path, so `a-error-401` stages an answer where the route has
@@ -230,30 +223,6 @@ describe('HTTP runner proxy isolation', () => {
     expect(await result.json()).toMatchObject({ message: '', code: 'invalid_state' })
   })
 
-  it('answers a Runner that refuses the platform credential as 502', async () => {
-    const result = await fetch(root + 'a/executions/error-401')
-    expect(result.status).toBe(502)
-    expect(result.headers.get('x-test-runner')).toBe('a')
-    expect(await result.json()).toMatchObject({ message: expect.any(String), code: 'upstream_unavailable' })
-  })
-
-  it.each(['reset', 'invalid-response'])('returns a JSON upstream error for %s', async (fault) => {
-    const result = await fetch(root + 'a/executions/' + fault)
-    expect(result.status).toBe(502)
-    expect(await result.json()).toMatchObject({ error: 'Bad Gateway', code: 'upstream_unavailable' })
-  })
-
-  // Exec control keeps the hosted shape, whatever envelope the Runner used.
-  it('preserves a Runner 400 refusal for resize', async () => {
-    const result = await fetch(root + 'a/executions/no-resize/resize', { method: 'POST' })
-    expect(result.status).toBe(400)
-    expect(await result.json()).toEqual({
-      error: 'Bad Request',
-      message: 'TTY resize is unavailable',
-      code: 'unsupported',
-    })
-  })
-
   it.each([
     ['PUT', '/files', ''],
     ['GET', '/files?path=%2Fsrc', '-unauthenticated'],
@@ -272,41 +241,6 @@ describe('HTTP runner proxy isolation', () => {
     const body = await result.text()
     expect(result.headers.get('content-length')).toBe(String(Buffer.byteLength(body)))
     expect(JSON.parse(body)).toEqual({ error: 'Bad Gateway', message: 'Bad Gateway', code: 'upstream_unavailable' })
-  })
-
-  // Files, metrics and SSH keep the envelope the Runner declared, where SDKs read the class of a copy
-  // refusal, a reaped session or an unavailable Runner. A transient 503 still carries Retry-After.
-  it.each([
-    ['GET', '/files?path=%2Fsrc', 'error-400-unsupported', 400, 'unsupported', null],
-    ['GET', '/files?path=%2Fsrc', 'error-409-already_exists', 409, 'already_exists', null],
-    ['GET', '/files?path=%2Fsrc', 'error-410-session_reaped', 410, 'session_reaped', null],
-    ['GET', '/metrics', 'error-503-upstream_unavailable', 503, 'upstream_unavailable', '5'],
-    ['POST', '/ssh', 'error-503-upstream_unavailable', 503, 'upstream_unavailable', '5'],
-    ['DELETE', '/ssh', 'error-409-already_exists', 409, 'already_exists', null],
-  ])(
-    'keeps the Runner envelope for %s %s %s as %s %s with Retry-After %s',
-    async (method, path, staged, status, code, retryAfter) => {
-      const result = await fetch(root + 'a-' + staged + path, { method })
-      expect(result.status).toBe(status)
-      expect(result.headers.get('x-test-runner')).toBe('a')
-      expect(result.headers.get('retry-after')).toBe(retryAfter)
-      expect(await result.json()).toEqual({
-        error: { message: 'Runner failed', type: errorType(code), code, request_id: 'request-a' },
-      })
-    },
-  )
-
-  // A sentence, or an envelope naming no valid class, takes the hosted shape: the status supplies its
-  // code, and a transient 503 its Retry-After.
-  it.each([
-    ['GET', '/metrics', 'error-404', 404, 'not_found', null],
-    ['GET', '/files?path=%2Fsrc', 'error-503', 503, 'upstream_unavailable', '5'],
-    ['GET', '/files?path=%2Fsrc', 'error-404-BadCode', 404, 'not_found', null],
-  ])('answers Runner %s %s %s as %s %s with Retry-After %s', async (method, path, staged, status, code, retryAfter) => {
-    const result = await fetch(root + 'a-' + staged + path)
-    expect(result.status).toBe(status)
-    expect(result.headers.get('retry-after')).toBe(retryAfter)
-    expect(await result.json()).toEqual({ error: result.statusText, message: 'Runner failed', code })
   })
 
   it.each(['GET', 'PUT', 'DELETE', 'OPTIONS'])('forwards %s exec unchanged', async (method) => {

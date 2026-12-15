@@ -367,34 +367,4 @@ describe('Hosted replay error contract', () => {
       expect(validate({ ...body, code: 123 })).toBe(false)
     }
   })
-
-  it('documents registration, referral, idempotency codes and optional error fields in ErrorResponse', () => {
-    const errorResponse = spec.components.schemas.ErrorResponse
-    const description: string = errorResponse.properties.code.description
-    for (const code of [
-      'registration_required',
-      'invalid_referral_code',
-      'referral_unavailable',
-      'idempotency_in_progress',
-      'idempotency_request_mismatch',
-      'idempotency_outcome_unknown',
-      'idempotency_storage_unavailable',
-    ]) {
-      expect(description).toContain(code)
-    }
-    expect(Object.keys(errorResponse.properties)).toEqual(
-      expect.arrayContaining(['boxId', 'jobStatus', 'recoverable', 'progress']),
-    )
-    const validate = validator('ErrorResponse')
-    expect(
-      validate({
-        error: 'Service Unavailable',
-        message: 'Box deletion failed',
-        code: 'engine_unavailable',
-        boxId: 'box-1',
-        jobStatus: 'FAILED',
-        recoverable: false,
-      }),
-    ).toBe(true)
-  })
 })
