@@ -54,6 +54,7 @@ integration.each(['user_id_pk', 'PK_cace4a159ff9f2512dd42373760'])(
     const resolveReferralCode = jest.fn<Promise<string>, [string]>()
 
     beforeAll(async () => {
+      const entities = [User, Organization, OrganizationUser, OrganizationRole, OrganizationInvitation]
       db = await new DataSource({
         type: 'postgres',
         host: process.env.DB_HOST,
@@ -62,7 +63,7 @@ integration.each(['user_id_pk', 'PK_cace4a159ff9f2512dd42373760'])(
         password: process.env.DB_PASSWORD,
         database: process.env.DB_DATABASE,
         schema,
-        entities: [User, Organization, OrganizationUser, OrganizationRole, OrganizationInvitation],
+        entities,
         namingStrategy: new CustomNamingStrategy(),
         synchronize: false,
         migrations: [AddRegistrationConsent1795392000000],
@@ -71,7 +72,7 @@ integration.each(['user_id_pk', 'PK_cace4a159ff9f2512dd42373760'])(
       await db.query(`CREATE SCHEMA "${schema}"`)
       await db.synchronize()
       await db.runMigrations()
-      db.setOptions({ entities: [...(db.options.entities as Function[]), RegistrationConsent] })
+      db.setOptions({ entities: [...entities, RegistrationConsent] })
       await db.destroy()
       await db.initialize()
       if (primaryKey !== 'user_id_pk') {

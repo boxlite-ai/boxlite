@@ -4,7 +4,7 @@ import { createRoot, type Root } from 'react-dom/client'
 import { onlineManager, QueryClient, QueryClientProvider, useQuery, useQueryClient } from '@tanstack/react-query'
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom'
 import { ErrorBoundary } from 'react-error-boundary'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, assert, beforeEach, describe, expect, it, vi } from 'vitest'
 import { RegistrationEmailError, RegistrationError } from '@/api/errors'
 import { queryKeys } from '@/hooks/queries/queryKeys'
 import { RegistrationGate } from '../RegistrationGate'
@@ -112,8 +112,13 @@ async function render(input?: string | (() => Promise<unknown>)) {
 }
 function button(text: string) {
   const found = [...document.querySelectorAll<HTMLButtonElement>('button')].find((node) => node.textContent === text)
-  expect(found, `button: ${text}`).toBeDefined()
-  return found!
+  assert.isDefined(found, `button: ${text}`)
+  return found
+}
+function consentCheckbox() {
+  const checkbox = document.querySelector<HTMLButtonElement>('[role="checkbox"]')
+  assert.isNotNull(checkbox, 'Expected the registration consent checkbox')
+  return checkbox
 }
 async function click(text: string) {
   await act(async () => {
@@ -200,10 +205,12 @@ describe('RegistrationGate', () => {
     await render(fetchConfig)
     expect(fetchConfig).toHaveBeenCalledTimes(1)
     expect(widgetMount).not.toHaveBeenCalled()
-    const checkbox = document.querySelector<HTMLButtonElement>('[role="checkbox"]')!
+    const checkbox = consentCheckbox()
     expect(checkbox.getAttribute('aria-checked')).toBe('false')
     expect(button('Continue').disabled).toBe(true)
-    await act(async () => checkbox.labels![0].click())
+    const label = checkbox.labels?.[0]
+    assert.isDefined(label, 'Expected a label associated with the consent checkbox')
+    await act(async () => label.click())
     expect(checkbox.getAttribute('aria-checked')).toBe('true')
     expect(checkbox.querySelector('[data-slot="checkbox-indicator"]')).not.toBeNull()
     api.userApi.getAuthenticatedUser.mockResolvedValue(userResponse)
@@ -252,7 +259,7 @@ describe('RegistrationGate', () => {
       new RegistrationError('Review the current terms and try again', 'legal_version_mismatch'),
     )
     await render(fetchConfig)
-    await act(async () => document.querySelector<HTMLButtonElement>('[role="checkbox"]')!.click())
+    await act(async () => consentCheckbox().click())
     await click('Continue')
     expect(fetchConfig).toHaveBeenCalledTimes(2)
     expect(document.querySelector('[role="checkbox"]')?.getAttribute('aria-checked')).toBe('false')
