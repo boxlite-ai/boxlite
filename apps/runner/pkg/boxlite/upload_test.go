@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -88,6 +89,7 @@ func TestUploadLeaseOnCacheReplacement(t *testing.T) {
 			defer cancel()
 			fetching, release := make(chan struct{}), make(chan struct{})
 			var reads atomic.Int32
+			var disappeared atomic.Bool
 			client := checkpointRESTClient(t, func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
 				switch {
@@ -107,7 +109,7 @@ func TestUploadLeaseOnCacheReplacement(t *testing.T) {
 							return
 						}
 					}
-					if !first && scenario == "import after disappearance" {
+					if disappeared.Load() && scenario == "import after disappearance" {
 						http.Error(w, `{"error":{"code":"not_found","message":"missing"}}`, http.StatusNotFound)
 						return
 					}
@@ -161,6 +163,7 @@ func TestUploadLeaseOnCacheReplacement(t *testing.T) {
 				if scenario == "late refill" {
 					close(release)
 				} else {
+					disappeared.Store(true)
 					worker.Go(replace)
 				}
 				waitForUploadRevocation(t, ctx, lease, done)
@@ -462,18 +465,85 @@ func TestPrepareFileUploadSerializesWithCheckpointOperations(t *testing.T) {
 		}
 		sum := sha256.Sum256([]byte("box-1"))
 		recordPath := filepath.Join(opsRoot, hex.EncodeToString(sum[:])+".json")
-		record := `{"request":{"operationId":"op-1","sequence":1,"target":"box-1"},"stage":"publishing"}`
+		record := `{"version":1,"request":{"operationId":"11111111-1111-4111-8111-111111111111","targetSequence":1,"targetBoxId":"box-1","mode":"recover","archive":{"checkpointId":"22222222-2222-4222-8222-222222222222","exportJobId":"33333333-3333-4333-8333-333333333333","sourceBoxId":"box-0","arcPath":"checkpoints/op-1.boxlite","sizeBytes":128,"sha256":"0000000000000000000000000000000000000000000000000000000000000000","pinnedImage":"alpine@sha256:0000000000000000000000000000000000000000000000000000000000000000"},"platformEnv":{"BOXLITE_BOX_ID":"box-1"}},"stage":"removing"}`
 		if err := os.WriteFile(recordPath, []byte(record), 0600); err != nil {
 			t.Fatal(err)
 		}
 
-		if _, _, err := client.PrepareFileUpload(context.Background(), "box-1"); err == nil {
-			t.Fatal("expected error for unfinished checkpoint operation")
+		_, _, err := client.PrepareFileUpload(context.Background(), "box-1")
+		if err == nil || !strings.Contains(err.Error(), "unfinished checkpoint operation") {
+			t.Fatalf("expected unfinished checkpoint operation error, got %v", err)
 		}
 		if fetches.Load() != 0 {
 			t.Fatalf("PrepareFileUpload must not fetch box when checkpoint operation is not idle")
 		}
 	})
+}
+
+func TestPrepareFileUploadRejectsClosedAdmissionsWithoutFetching(t *testing.T) {
+	bx := &sdk.Box{}
+	var fetches atomic.Int32
+	client := &Client{
+		homeDir:                t.TempDir(),
+		boxes:                  map[string]*sdk.Box{"box-1": bx},
+		uploadAdmissionsClosed: true,
+		uploadBoxFetcher: func(context.Context, string) (*sdk.Box, error) {
+			fetches.Add(1)
+			return bx, nil
+		},
+	}
+
+	_, _, err := client.PrepareFileUpload(context.Background(), "box-1")
+	if !sdk.IsStopped(err) {
+		t.Fatalf("expected sdk.IsStopped error after admissions closed, got %v", err)
+	}
+	if fetches.Load() != 0 {
+		t.Fatalf("PrepareFileUpload must not fetch box when upload admissions are closed, got %d fetches", fetches.Load())
+	}
+}
+
+func TestPrepareFileUploadRejectsStoppedBoxWithoutLeakingHandles(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && (r.URL.Path == "/v1/default/boxes" || r.URL.Path == "/v1/boxes"):
+			_, _ = io.WriteString(w, `{"boxes":[{"box_id":"native-1","name":"box-1","status":"stopped","image":"alpine:latest","cpus":1,"memory_mib":128,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"}]}`)
+		case r.Method == http.MethodGet:
+			_, _ = io.WriteString(w, `{"box_id":"native-1","name":"box-1","status":"stopped","image":"alpine:latest","cpus":1,"memory_mib":128,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, `{"error":{"code":"not_found","message":"unexpected path"}}`)
+		}
+	}))
+	defer server.Close()
+
+	rt, err := sdk.NewRest(sdk.BoxliteRestOptions{URL: server.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &Client{
+		runtime: rt,
+		homeDir: t.TempDir(),
+		logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
+		boxes:   make(map[string]*sdk.Box),
+	}
+	defer client.Close()
+
+	for attempt := 1; attempt <= 2; attempt++ {
+		_, _, err := client.PrepareFileUpload(context.Background(), "box-1")
+		if !sdk.IsStopped(err) {
+			t.Fatalf("attempt %d: expected sdk.IsStopped error for stopped box, got %v", attempt, err)
+		}
+	}
+
+	client.mu.RLock()
+	defer client.mu.RUnlock()
+	if len(client.uploadIncarnations) != 0 {
+		t.Fatalf("expected no uploadIncarnations registered for stopped box, got %d", len(client.uploadIncarnations))
+	}
+	if len(client.boxes) != 0 {
+		t.Fatalf("expected no box handles cached for stopped box, got %d", len(client.boxes))
+	}
 }
 
 func TestStopAndCheckpointRecoveryRemoveRevokeIncarnation(t *testing.T) {
@@ -549,7 +619,7 @@ func TestStopAndCheckpointRecoveryRemoveRevokeIncarnation(t *testing.T) {
 	if !errors.Is(incBeforeClose.Context().Err(), context.Canceled) {
 		t.Fatalf("Close must revoke incarnation, got %v", incBeforeClose.Context().Err())
 	}
-	if _, _, err := client.PrepareFileUpload(context.Background(), "box-1"); err == nil {
-		t.Fatal("PrepareFileUpload must reject new admissions after Close")
+	if _, _, err := client.PrepareFileUpload(context.Background(), "box-1"); !sdk.IsStopped(err) {
+		t.Fatalf("PrepareFileUpload must reject new admissions after Close with ErrStopped, got %v", err)
 	}
 }

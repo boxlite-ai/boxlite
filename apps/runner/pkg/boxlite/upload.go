@@ -5,6 +5,7 @@ package boxlite
 
 import (
 	"context"
+	"fmt"
 	"sync"
 
 	sdk "github.com/boxlite-ai/boxlite/sdks/go"
@@ -32,6 +33,12 @@ func (i *UploadIncarnation) LockCommit() func() {
 // PrepareFileUpload resolves the current box handle while serialized with
 // checkpoint and lifecycle operations and returns a lease for this VM incarnation.
 func (c *Client) PrepareFileUpload(ctx context.Context, boxID string) (*sdk.Box, *UploadIncarnation, error) {
+	c.mu.RLock()
+	closed := c.uploadAdmissionsClosed
+	c.mu.RUnlock()
+	if closed {
+		return nil, nil, &sdk.Error{Code: sdk.ErrStopped, Message: "runner is shutting down"}
+	}
 	operation, err := c.lockCheckpointTarget(ctx, boxID)
 	if err != nil {
 		return nil, nil, err
@@ -40,6 +47,14 @@ func (c *Client) PrepareFileUpload(ctx context.Context, boxID string) (*sdk.Box,
 	fetchBox := c.getOrFetchBox
 	if c.uploadBoxFetcher != nil {
 		fetchBox = c.uploadBoxFetcher
+	} else {
+		info, err := c.nativeBoxInfo(ctx, boxID)
+		if err != nil {
+			return nil, nil, err
+		}
+		if info.State != sdk.StateRunning {
+			return nil, nil, &sdk.Error{Code: sdk.ErrStopped, Message: fmt.Sprintf("box %s is %s", boxID, info.State)}
+		}
 	}
 	box, err := fetchBox(ctx, boxID)
 	if err != nil {
