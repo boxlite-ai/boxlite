@@ -40,8 +40,8 @@ fn quiescence_accepts_halt_and_startup_wait_states() {
         (KVM_MP_STATE_HALTED, true),
         (KVM_MP_STATE_RUNNABLE, false),
     ] {
-        ap.state.fd.set_mp_state(kvm_mp_state { mp_state }).unwrap();
-        assert_eq!(ap.state.fd.get_mp_state().unwrap().mp_state, mp_state);
+        ap.fd.set_mp_state(kvm_mp_state { mp_state }).unwrap();
+        assert_eq!(ap.fd.get_mp_state().unwrap().mp_state, mp_state);
         assert_eq!(ap.is_quiescent().unwrap(), quiescent, "MP state {mp_state}");
     }
 }
@@ -297,8 +297,9 @@ fn an_offlined_vcpu_parks_halted_and_boots_again_after_reset() {
         // The stub halts with interrupts off; this run waits in KVM until kicked.
         let (tag, parked) = run_ap(parked);
         assert_eq!(tag, None);
-        assert!(
-            parked.is_halted().unwrap(),
+        assert_eq!(
+            parked.mp_state().unwrap(),
+            KVM_MP_STATE_HALTED,
             "round {round}: offlined vCPU is halted"
         );
         ap = parked;

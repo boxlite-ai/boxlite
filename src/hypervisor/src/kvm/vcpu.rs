@@ -305,13 +305,20 @@ impl VcpuSnapshotShared {
     }
 }
 
+/// KVM descriptor and metadata that move together across worker bindings.
 #[derive(Debug)]
-pub(super) struct SnapshotVcpuFd {
+pub(super) struct KvmVcpuFd {
     inner: VcpuFd,
+    pub(super) id: u32,
+    run_size: usize,
+    entered: bool,
+    restore_started: bool,
+    xsave_size: std::result::Result<usize, CachedIoError>,
+    tsc_offset: Option<bool>,
     snapshot: Arc<VcpuSnapshotShared>,
 }
 
-impl SnapshotVcpuFd {
+impl KvmVcpuFd {
     pub(super) fn set_sregs(
         &self,
         state: &kvm_sregs,
@@ -326,7 +333,7 @@ impl SnapshotVcpuFd {
     }
 }
 
-impl Deref for SnapshotVcpuFd {
+impl Deref for KvmVcpuFd {
     type Target = VcpuFd;
 
     fn deref(&self) -> &VcpuFd {
@@ -334,7 +341,7 @@ impl Deref for SnapshotVcpuFd {
     }
 }
 
-impl DerefMut for SnapshotVcpuFd {
+impl DerefMut for KvmVcpuFd {
     fn deref_mut(&mut self) -> &mut VcpuFd {
         &mut self.inner
     }
@@ -346,28 +353,10 @@ impl DerefMut for SnapshotVcpuFd {
 /// signal on this worker until drop. The caller supplies entry registers.
 #[derive(Debug)]
 pub struct KvmVcpu {
-    pub(super) fd: SnapshotVcpuFd,
-    pub(super) id: u32,
-    run_size: usize,
+    pub(super) fd: KvmVcpuFd,
     pending_io: PendingIo,
-    entered: bool,
-    restore_started: bool,
-    xsave_size: std::result::Result<usize, CachedIoError>,
-    tsc_offset: Option<bool>,
     kick: WorkerSignal,
     _thread_bound: PhantomData<Rc<()>>,
-}
-
-/// State of the same vCPU across worker bindings.
-#[derive(Debug)]
-pub(super) struct UnboundVcpu {
-    pub(super) fd: SnapshotVcpuFd,
-    pub(super) id: u32,
-    run_size: usize,
-    entered: bool,
-    restore_started: bool,
-    xsave_size: std::result::Result<usize, CachedIoError>,
-    tsc_offset: Option<bool>,
 }
 
 impl KvmVcpu {
@@ -380,11 +369,9 @@ impl KvmVcpu {
         snapshot: Arc<VcpuSnapshotShared>,
     ) -> Self {
         Self::bind(
-            UnboundVcpu {
-                fd: SnapshotVcpuFd {
-                    inner: fd,
-                    snapshot,
-                },
+            KvmVcpuFd {
+                inner: fd,
+                snapshot,
                 id,
                 run_size,
                 entered: false,
@@ -405,14 +392,14 @@ impl KvmVcpu {
     /// An idle guest blocks until an interrupt or a cross-thread kick arrives.
     pub fn run(&mut self) -> Result<VcpuExit<'_>> {
         self.fd.clear_tsc_save_anchor();
-        self.entered = true;
+        self.fd.entered = true;
         match self.fd.run().map(|_| ()) {
             Ok(()) => {}
             // A vCPU waiting for INIT or SIPI returns this once it accepts one.
             Err(error) if error.errno() == libc::EAGAIN => return Ok(VcpuExit::Interrupted),
             Err(error) if error.errno() == libc::EINTR => {
                 self.kick.drain().map_err(|source| Error::RunVcpu {
-                    id: self.id,
+                    id: self.fd.id,
                     source,
                 })?;
                 self.pending_io.0 = false;
@@ -420,7 +407,7 @@ impl KvmVcpu {
             }
             Err(error) => {
                 return Err(Error::RunVcpu {
-                    id: self.id,
+                    id: self.fd.id,
                     source: error.into(),
                 });
             }
@@ -431,11 +418,12 @@ impl KvmVcpu {
     fn decode_last_exit(&mut self) -> Result<VcpuExit<'_>> {
         // Reborrow after rust-vmm's exit: its port variants omit the count that
         // distinguishes a single access from a repeated string transfer.
+        let (id, run_size) = (self.fd.id, self.fd.run_size);
         let run = self.fd.get_kvm_run();
         self.pending_io.0 = matches!(run.exit_reason, KVM_EXIT_IO | KVM_EXIT_MMIO);
         // SAFETY: the descriptor owns the complete run_size mapping, KVM_RUN
         // has returned, and &mut self excludes both re-entry and other users.
-        unsafe { decode_exit(self.id, run, self.run_size) }
+        unsafe { decode_exit(id, run, run_size) }
     }
 
     /// Finishes handled I/O without executing another guest instruction.
@@ -451,7 +439,7 @@ impl KvmVcpu {
                 result
             })
             .map_err(|source| Error::CompletePendingIo {
-                id: self.id,
+                id: self.fd.id,
                 source,
             })?;
         match completion {
@@ -464,7 +452,7 @@ impl KvmVcpu {
     pub fn notify_guest_stopped(&mut self) -> Result<()> {
         crate::vcpu::kvmclock_ctrl_result(self.fd.kvmclock_ctrl().map_err(io::Error::from)).map_err(
             |source| Error::ConfigureVcpu {
-                id: self.id,
+                id: self.fd.id,
                 operation: "notify guest stopped",
                 source,
             },
@@ -474,62 +462,24 @@ impl KvmVcpu {
 
 impl KvmVcpu {
     /// Releases this worker's kick reservation after pending I/O has drained.
-    pub(super) fn unbind(self) -> std::result::Result<(UnboundVcpu, i32), (Box<Self>, Error)> {
+    pub(super) fn unbind(self) -> std::result::Result<(KvmVcpuFd, i32), (Box<Self>, Error)> {
         if self.pending_io.0 {
             let error = Error::CompletePendingIo {
-                id: self.id,
+                id: self.fd.id,
                 source: io::Error::new(io::ErrorKind::InvalidInput, "vCPU has pending I/O"),
             };
             return Err((Box::new(self), error));
         }
-        let Self {
-            fd,
-            id,
-            run_size,
-            entered,
-            restore_started,
-            xsave_size,
-            tsc_offset,
-            kick,
-            ..
-        } = self;
-        let signal = kick.signal();
-        // Dropping the reservation drains its signal, restores this worker's
-        // mask and makes earlier handles inert.
-        drop(kick);
-        Ok((
-            UnboundVcpu {
-                fd,
-                id,
-                run_size,
-                entered,
-                restore_started,
-                xsave_size,
-                tsc_offset,
-            },
-            signal,
-        ))
+        let signal = self.kick.signal();
+        // Release the old thread's signal reservation before handing off the vCPU.
+        drop(self.kick);
+        Ok((self.fd, signal))
     }
 
-    pub(super) fn bind(state: UnboundVcpu, kick: WorkerSignal) -> Self {
-        let UnboundVcpu {
-            fd,
-            id,
-            run_size,
-            entered,
-            restore_started,
-            xsave_size,
-            tsc_offset,
-        } = state;
+    pub(super) fn bind(fd: KvmVcpuFd, kick: WorkerSignal) -> Self {
         Self {
             fd,
-            id,
-            run_size,
             pending_io: PendingIo::default(),
-            entered,
-            restore_started,
-            xsave_size,
-            tsc_offset,
             kick,
             _thread_bound: PhantomData,
         }
@@ -680,23 +630,24 @@ fn validate_snapshot_paging(sregs: &kvm_sregs) -> io::Result<()> {
 
 impl KvmVcpu {
     fn xsave_size(&self) -> io::Result<usize> {
-        self.xsave_size
+        self.fd
+            .xsave_size
             .as_ref()
             .copied()
             .map_err(CachedIoError::to_io)
     }
 
     pub(super) fn has_tsc_offset(&mut self) -> io::Result<bool> {
-        if let Some(supported) = self.tsc_offset {
+        if let Some(supported) = self.fd.tsc_offset {
             return Ok(supported);
         }
         let supported = tsc_offset_ioctl(&self.fd, KVM_HAS_DEVICE_ATTR, 0)?;
-        self.tsc_offset = Some(supported);
+        self.fd.tsc_offset = Some(supported);
         Ok(supported)
     }
 
     pub(super) fn get_tsc_offset(&self) -> io::Result<Option<u64>> {
-        if self.tsc_offset != Some(true) {
+        if self.fd.tsc_offset != Some(true) {
             return Ok(None);
         }
         let mut offset = 0u64;
@@ -705,7 +656,7 @@ impl KvmVcpu {
     }
 
     pub(super) fn set_tsc_offset(&self, offset: u64) -> io::Result<bool> {
-        if self.tsc_offset != Some(true) {
+        if self.fd.tsc_offset != Some(true) {
             return Ok(false);
         }
         tsc_offset_ioctl(&self.fd, KVM_SET_DEVICE_ATTR, &raw const offset as u64)
@@ -739,7 +690,7 @@ impl KvmVcpu {
         self.fd
             .snapshot
             .tsc_save_anchor
-            .commit_vcpu_save(self.id, |clock_ns, per_freq| {
+            .commit_vcpu_save(self.fd.id, |clock_ns, per_freq| {
                 let Some(tsc) = msrs.iter_mut().find(|entry| entry.index == MSR_IA32_TSC) else {
                     return Ok(());
                 };
@@ -757,7 +708,7 @@ impl KvmVcpu {
     }
 
     fn restore_tsc(&self, tsc: kvm_msr_entry, tsc_khz: u32) -> io::Result<()> {
-        if self.tsc_offset != Some(true) {
+        if self.fd.tsc_offset != Some(true) {
             return self.write_msr_batches(&[tsc]);
         }
         let mut state = self
@@ -822,7 +773,10 @@ impl KvmVcpu {
             if self.pending_io.0 {
                 return Err(io::Error::other("complete pending I/O before saving"));
             }
-            self.fd.snapshot.tsc_save_anchor.check_vcpu_save(self.id)?;
+            self.fd
+                .snapshot
+                .tsc_save_anchor
+                .check_vcpu_save(self.fd.id)?;
             let read_cpuid = |fd: &VcpuFd| -> io::Result<_> {
                 let cpuid = fd.get_cpuid2(kvm_bindings::KVM_MAX_CPUID_ENTRIES)?;
                 validate_cpuid_count(cpuid.as_slice().len())?;
@@ -880,7 +834,7 @@ impl KvmVcpu {
             Ok(state)
         };
         save().map_err(|source| Error::ConfigureVcpu {
-            id: self.id,
+            id: self.fd.id,
             operation: "save CPU state",
             source,
         })
@@ -916,7 +870,7 @@ impl KvmVcpu {
     pub fn restore_state(&mut self, state: &crate::X86VcpuState) -> Result<()> {
         let mut restore = || -> io::Result<()> {
             let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
-            if self.entered || self.pending_io.0 || self.restore_started {
+            if self.fd.entered || self.pending_io.0 || self.fd.restore_started {
                 return Err(invalid("restore requires a fresh, never-entered vCPU"));
             }
             let cpuid = snapshot_cpuid(&state.cpuid)?;
@@ -951,7 +905,7 @@ impl KvmVcpu {
             let current_khz = get_tsc_khz(&self.fd)?;
             let plan = order_msrs_for_restore(&state.msrs);
             self.fd.clear_tsc_save_anchor();
-            self.restore_started = true;
+            self.fd.restore_started = true;
             self.fd.set_cpuid2(&cpuid)?;
             if current_khz != state.tsc_khz {
                 self.fd.set_tsc_khz(state.tsc_khz)?;
@@ -984,7 +938,7 @@ impl KvmVcpu {
             Ok(())
         };
         restore().map_err(|source| Error::ConfigureVcpu {
-            id: self.id,
+            id: self.fd.id,
             operation: "restore CPU state",
             source,
         })
@@ -1523,7 +1477,7 @@ mod tests {
         let mut state = cpu.save_state().unwrap();
         let original = state.regs;
         state.regs.rax ^= 1;
-        cpu.xsave_size = Err(CachedIoError::from_io(io::Error::from_raw_os_error(
+        cpu.fd.xsave_size = Err(CachedIoError::from_io(io::Error::from_raw_os_error(
             libc::EPERM,
         )));
         vm.save_state().unwrap();
@@ -1534,7 +1488,7 @@ mod tests {
             assert!(matches!(error, Error::ConfigureVcpu { ref source, .. }
                 if source.raw_os_error() == Some(libc::EPERM)));
         }
-        assert!(!cpu.restore_started);
+        assert!(!cpu.fd.restore_started);
         assert_eq!(cpu.fd.get_regs().unwrap(), original);
         cpu.fd.set_kvm_immediate_exit(1);
         assert!(matches!(cpu.run().unwrap(), VcpuExit::Interrupted));
@@ -1594,7 +1548,7 @@ mod tests {
                 if source.kind() == kind && source.to_string() == message),
                 "{error:?}"
             );
-            assert!(!cpu.restore_started);
+            assert!(!cpu.fd.restore_started);
             assert_eq!(cpu.fd.get_regs().unwrap(), valid.regs);
             assert_eq!(
                 cpu.fd
@@ -1605,7 +1559,7 @@ mod tests {
             );
         }
         cpu.restore_state(&valid).unwrap();
-        assert!(cpu.restore_started);
+        assert!(cpu.fd.restore_started);
         let error = cpu.restore_state(&valid).unwrap_err();
         assert!(matches!(error, Error::ConfigureVcpu { ref source, .. }
             if source.kind() == io::ErrorKind::InvalidInput
@@ -1629,7 +1583,7 @@ mod tests {
                 if source.kind() == io::ErrorKind::InvalidInput
                     && source.to_string() == "invalid CPUID count"));
             assert_eq!(cpu.fd.get_regs().unwrap(), original);
-            assert!(!cpu.restore_started);
+            assert!(!cpu.fd.restore_started);
             assert_eq!(
                 cpu.fd
                     .get_cpuid2(kvm_bindings::KVM_MAX_CPUID_ENTRIES)
@@ -1846,7 +1800,7 @@ mod tests {
             matches!(error, Error::ConfigureVcpu { operation: "restore CPU state", ref source, .. }
             if source.to_string() == "KVM wrote 0 of 1 MSRs; first rejected index 0x2ff")
         );
-        assert!(cpu.restore_started);
+        assert!(cpu.fd.restore_started);
         state.msrs.clear();
         let error = cpu.restore_state(&state).unwrap_err();
         assert!(matches!(error, Error::ConfigureVcpu { ref source, .. }
@@ -1910,7 +1864,7 @@ mod tests {
         // Exercise the pre-XSAVE2 fallback on an XSAVE2-capable host too.
         // GET_XSAVE is always the fixed-size ioctl; do not issue SET_XSAVE2
         // with a buffer smaller than the real destination's capability.
-        cpu.xsave_size = Ok(0);
+        cpu.fd.xsave_size = Ok(0);
         let fixed = cpu.fd.get_xsave().unwrap();
         vm.save_state().unwrap();
         let state = cpu.save_state().unwrap();
@@ -1932,7 +1886,7 @@ mod tests {
 
         let vm = KvmVm::new().unwrap();
         let mut cpu = snapshot_cpu(&vm);
-        cpu.tsc_offset = Some(false);
+        cpu.fd.tsc_offset = Some(false);
         cpu.write_msr_batches(&[kvm_msr_entry {
             index: MSR_IA32_TSC,
             data: 1 << 40,
@@ -1960,7 +1914,7 @@ mod tests {
         let vm = KvmVm::new().unwrap();
         vm.restore_before_vcpus(&platform).unwrap();
         let mut cpu = vm.create_vcpu(0).unwrap();
-        cpu.tsc_offset = Some(false);
+        cpu.fd.tsc_offset = Some(false);
         let before_restore = Instant::now();
         cpu.restore_state(&state).unwrap();
         let restored_tsc = read_tsc(&cpu);

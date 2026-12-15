@@ -140,17 +140,19 @@ nonzero architectural PMU version.
 
 `X86Vcpu::detach` releases the thread binding after the VMM completes
 pending I/O. Rejection returns the bound vCPU so its thread can finish I/O.
-The resulting `X86DetachedVcpu` can move between threads.
+The resulting `X86DetachedVcpu` can move between threads. On KVM the
+descriptor, XSAVE metadata and snapshot eligibility move together as a
+single value. The kick reservation belongs to the worker thread.
 
 - `reset` clears latched INIT and SIPI. A read failure before mutation
   allows reuse. If a write was attempted, the caller treats the CPU ID as
   unavailable for this VM.
-- `is_halted` reports whether KVM observes `HALTED`. The revoke diagnostic
-  uses `is_quiescent`, which also accepts `UNINITIALIZED` and `INIT_RECEIVED`.
+- `is_quiescent` reports whether KVM observes `HALTED`, `UNINITIALIZED` or
+  `INIT_RECEIVED`. Use this for revoke diagnostics. Check the guest's CPU
+  online state separately.
 - `bind` installs a new kick reservation on the calling thread. A new
   thread inherits its creator's signal mask, so its creator must hold no
-  kick reservation. The fd, XSAVE metadata and snapshot eligibility stay
-  with the vCPU across bindings.
+  kick reservation.
 
 macOS arm64 exports `HvfVm` and thread-bound `HvfVcpu`, which implement `Vm`,
 `Vcpu` and `Arm64Vcpu` on Hypervisor.framework with the in-kernel GICv3 of

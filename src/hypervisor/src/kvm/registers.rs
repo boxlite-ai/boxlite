@@ -16,7 +16,7 @@ impl KvmVcpu {
     /// CPUID and MSR configuration are separate from these entry registers.
     pub fn set_boot_registers(&mut self, state: &X86BootRegisters) -> Result<()> {
         let failure = |operation, source: kvm_ioctls::Error| Error::ConfigureVcpu {
-            id: self.id,
+            id: self.fd.id,
             operation,
             source: source.into(),
         };
