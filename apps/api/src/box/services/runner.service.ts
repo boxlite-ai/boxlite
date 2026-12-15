@@ -951,13 +951,11 @@ export class RunnerService {
   async drainStatus(id: string) {
     const runner = await this.findOneOrFail(id)
     const [assigned, migrations] = await Promise.all([
-      this.dataSource
-        .getRepository(Box)
-        .find({
-          where: { runnerId: id },
-          select: ['id', 'state', 'desiredState', 'pending'],
-          loadEagerRelations: false,
-        }),
+      this.dataSource.getRepository(Box).find({
+        where: { runnerId: id },
+        select: ['id', 'state', 'desiredState', 'pending'],
+        loadEagerRelations: false,
+      }),
       this.dataSource
         .getRepository(BoxMigration)
         .find({ where: this.pendingMigrationWork(id), loadEagerRelations: false }),

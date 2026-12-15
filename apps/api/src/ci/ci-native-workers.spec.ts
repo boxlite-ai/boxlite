@@ -38,6 +38,7 @@ import { LockCode } from '../box/common/redis-lock.provider'
 import { BoxManager } from '../box/managers/box.manager'
 import { BoxCheckpointState } from '../box/entities/box-checkpoint-state.entity'
 import { BoxLastActivity } from '../box/entities/box-last-activity.entity'
+import { BoxMigration } from '../box/entities/box-migration.entity'
 import { BoxRepository } from '../box/repositories/box.repository'
 import { BoxService } from '../box/services/box.service'
 import { BoxCreationLimitExceededError } from '../box/errors/box-creation-limit.error'
@@ -104,7 +105,7 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
       schema,
       uuidExtension: 'pgcrypto',
       installExtensions: false,
-      entities: [Box, BoxLastActivity, BoxCheckpointState, CheckpointOperation, Job],
+      entities: [Box, BoxLastActivity, BoxMigration, BoxCheckpointState, CheckpointOperation, Job],
       namingStrategy: new CustomNamingStrategy(),
       entitySkipConstructor: true,
       extra: { options: `-c search_path=${schema}` },
@@ -201,7 +202,7 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
   })
   beforeEach(async () => {
     await db.query(
-      'TRUNCATE ci_listener_state,ci_installation_binding,"user",organization_user,box,box_last_activity,box_checkpoint_state,secret_credential',
+      'TRUNCATE ci_listener_state,ci_installation_binding,"user",organization_user,box,box_migration,box_last_activity,box_checkpoint_state,secret_credential',
     )
     await db.query(
       `INSERT INTO ci_installation_binding VALUES($1,1,'github.com',$2,10,20,'owner','User',$3,$4,true,true,'ready')`,

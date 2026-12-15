@@ -19,6 +19,8 @@ jest.mock('uuid', () => ({
 describe('AdminRunnerController', () => {
   function buildController() {
     const runnerService = {
+      updateDrainingStatus: jest.fn(),
+      drainStatus: jest.fn(),
       findOneFullOrFail: jest.fn().mockResolvedValue({
         id: 'runner-1',
         state: 'ready',
@@ -64,6 +66,15 @@ describe('AdminRunnerController', () => {
   it.each([true, false, 'false', null, undefined])('validates the drain switch %p', async (draining) => {
     const errors = await validate(Object.assign(new UpdateDrainDto(), { draining }))
     expect(errors.length === 0).toBe(typeof draining === 'boolean')
+  })
+
+  it('cancels and queries the drain for the requested runner', async () => {
+    const { controller, runnerService } = buildController()
+    runnerService.drainStatus.mockResolvedValue({ draining: false, boxes: [] })
+    await controller.updateDrain('runner-1', { draining: false })
+    expect(runnerService.updateDrainingStatus).toHaveBeenCalledWith('runner-1', false)
+    await expect(controller.drainStatus('runner-1')).resolves.toEqual({ draining: false, boxes: [] })
+    expect(runnerService.drainStatus).toHaveBeenCalledWith('runner-1')
   })
 
   it('redacts runner api keys from list and detail responses', async () => {
