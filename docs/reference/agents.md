@@ -123,11 +123,21 @@ or `turn.interrupt()` to request cancellation, then wait for the outcome.
 
 To resume, use `await box.agents.get(agent_id)` on the original Box.
 The `codex_` prefix selects the service. The native thread must exist in
-that Box. An empty thread may not survive a restart. A lost connection
-does not replay work. If Codex does not acknowledge a Send within 30 seconds
-of dispatch, the adapter retires the connection. Get the agent again by ID
-to reconnect. The task may already have run. Check the turn by ID if known
-before deciding whether to send again.
+that Box. A missing thread returns 404. An empty thread may not survive
+a restart. Managed Codex access after migration or checkpoint restore is
+[unsupported](https://github.com/boxlite-ai/boxlite/issues/3548).
+
+If a Codex protocol request times out after 30 seconds, the adapter closes
+the connection and its event streams. Get the agent again by ID and open a
+new stream. The task may already have run. Check the turn by ID if known
+before deciding whether to send again. A caller's shorter wait timeout
+does not retire the connection.
+
+The internal WebSocket accepts up to 64 MiB per frame and per message.
+Reading or resuming a long thread can exceed that limit because Codex
+returns its history together. This can also prevent steering or interrupting
+a turn. Start a new thread before the history grows that large.
+
 Replay cursors, idempotency keys, interactive approval requests and
 structured Send data are unsupported.
 

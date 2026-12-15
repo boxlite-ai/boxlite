@@ -16,11 +16,15 @@ type agentMounts struct {
 	codex    string
 }
 
-func (c *Client) planAgentMounts(volumes []dto.VolumeDTO) (agentMounts, error) {
-	root, owner := "/", uint32(0)
+func (c *Client) agentRoot() (string, uint32) {
 	if c.testAgentRoot != "" {
-		root, owner = c.testAgentRoot, uint32(os.Getuid())
+		return c.testAgentRoot, uint32(os.Getuid())
 	}
+	return "/", 0
+}
+
+func (c *Client) planAgentMounts(volumes []dto.VolumeDTO) (agentMounts, error) {
+	root, owner := c.agentRoot()
 	openCode, err := openCodeMount(root, owner, volumes)
 	if err != nil {
 		return agentMounts{}, err

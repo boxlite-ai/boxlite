@@ -39,6 +39,9 @@ func (c *Client) RecoverBox(ctx context.Context, boxId string, recoverDto dto.Re
 	if err != nil {
 		return err
 	}
+	if err := mounts.preflightCodexReceipt(); err != nil {
+		return fmt.Errorf("preflight Codex bind receipt: %w", err)
+	}
 	// Volume mount failures must surface before Destroy. A read-only missing
 	// root or malformed subpath is deterministic and must not cost the old Box.
 	if err := c.preflightRecoveryVolumes(ctx, createDto.Volumes); err != nil {

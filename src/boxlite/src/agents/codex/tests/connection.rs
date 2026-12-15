@@ -250,7 +250,7 @@ async fn session_reuse_is_scoped_to_the_box_and_disconnect_requires_lookup() {
         assert_eq!(read["params"]["threadId"], THREAD);
         write(
             &mut ws,
-            json!({"id":read["id"],"error":{"message":"thread not found"}}),
+            json!({"id":read["id"],"error":{"message":format!("thread not loaded: {THREAD}")}}),
         )
         .await;
     };
@@ -287,4 +287,76 @@ async fn session_reuse_is_scoped_to_the_box_and_disconnect_requires_lookup() {
         assert_eq!(turn.state().unwrap().id, "new");
     };
     tokio::join!(consumer, resume);
+}
+
+#[tokio::test]
+async fn disconnected_agents_do_not_consume_the_connection_budget() {
+    let mut retained = Vec::new();
+    for _ in 0..=MAX_CONNECTIONS {
+        let (agents, mut rx) = guest("a".repeat(64));
+        let options = AgentCreateOptions::default();
+        let serve = async {
+            let mut socket = accept(&mut rx).await;
+            let start = receive(&mut socket, "thread/start").await;
+            write(
+                &mut socket,
+                json!({"id":start["id"],"result":{"thread":{"id":THREAD}}}),
+            )
+            .await;
+            socket
+        };
+        let connect = async {
+            attach(&agents, None, &options)
+                .await
+                .expect("disconnected agents consumed connection budget")
+        };
+        let (agent, socket) = tokio::join!(connect, serve);
+        let mut events = agent.events(Default::default()).await.unwrap();
+        drop(socket);
+        assert!(events.next().await.unwrap().is_err());
+        retained.push(agent);
+    }
+}
+
+#[tokio::test]
+async fn stalled_read_closes_the_stream_and_get_reconnects() {
+    let (agents, mut rx) = guest("a".repeat(64));
+    let options = AgentCreateOptions::default();
+    let start = async {
+        let mut socket = accept(&mut rx).await;
+        let request = receive(&mut socket, "thread/start").await;
+        write(
+            &mut socket,
+            json!({"id":request["id"],"result":{"thread":{"id":THREAD}}}),
+        )
+        .await;
+        socket
+    };
+    let (agent, mut socket) = tokio::join!(attach(&agents, None, &options), start);
+    let agent = agent.unwrap();
+    let mut events = agent.events(Default::default()).await.unwrap();
+    let stall = async {
+        receive(&mut socket, "thread/read").await;
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(31)).await;
+    };
+    let (result, _) = tokio::join!(agent.get_turn("pending"), stall);
+    assert!(result.unwrap_err().to_string().contains("timed out"));
+    let lost = tokio::time::timeout(Duration::from_secs(1), events.next())
+        .await
+        .expect("stalled connection kept the stream alive");
+    assert!(lost.unwrap().is_err());
+    tokio::time::resume();
+    let reopen = async {
+        let mut ws = accept(&mut rx).await;
+        let read = receive(&mut ws, "thread/read").await;
+        assert_eq!(read["params"]["threadId"], THREAD);
+        write(
+            &mut ws,
+            json!({"id":read["id"],"result":{"thread":{"id":THREAD}}}),
+        )
+        .await;
+    };
+    let (fresh, ()) = tokio::join!(attach(&agents, Some(AGENT), &options), reopen);
+    assert!(!Arc::ptr_eq(&agent.backend, &fresh.unwrap().backend));
 }

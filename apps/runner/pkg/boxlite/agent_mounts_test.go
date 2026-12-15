@@ -134,3 +134,52 @@ func TestCodexReceiptFailedRemovalBlocksReplay(t *testing.T) {
 		}
 	}
 }
+
+func TestCodexRecoveryPreservesBoxOnReceiptFailure(t *testing.T) {
+	useVolumeMountBasePath(t, t.TempDir())
+	client, _ := provisionedClient(t)
+	ctx := t.Context()
+	const name = "receipt-recovery"
+	old, err := client.runtime.Create(ctx, "alpine:latest", sdk.WithName(name), sdk.WithAutoRemove(false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer old.Close()
+	blocker := filepath.Dir(codexReceipt(client.testAgentRoot, old.ID()))
+	if err := os.WriteFile(blocker, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	enabled := true
+	err = client.RecoverBox(ctx, name, dto.RecoverBoxDTO{OutboundEnabled: &enabled, OsUser: "root"})
+	if err == nil {
+		t.Fatal("recovery accepted unusable receipt storage")
+	}
+	if info, err := client.runtime.GetInfo(ctx, name); err != nil || info == nil || info.ID != old.ID() {
+		t.Fatalf("recovery lost original Box %s: %v, %v", old.ID(), info, err)
+	}
+}
+
+func TestCodexDestroyRemovesNativeReceipt(t *testing.T) {
+	useVolumeMountBasePath(t, t.TempDir())
+	client, _ := provisionedClient(t)
+	ctx := t.Context()
+	enabled, skip := true, true
+	const name = "receipt-destroy"
+	id, _, err := client.Create(ctx, dto.CreateBoxDTO{Id: name, Image: "alpine:latest", OutboundEnabled: &enabled, SkipStart: &skip})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := codexReceipt(client.testAgentRoot, id)
+	if _, err := os.Stat(path); err != nil || id == name {
+		t.Fatalf("missing distinct native receipt: %s, %v", id, err)
+	}
+	if err := client.Destroy(ctx, name); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("native receipt survived destroy: %v", err)
+	}
+	if err := client.Destroy(ctx, name); err != nil {
+		t.Fatalf("repeat destroy: %v", err)
+	}
+}

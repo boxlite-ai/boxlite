@@ -34,6 +34,31 @@ func TestUnprovisionedCodexAllowsOptVolume(t *testing.T) {
 	}
 }
 
+func TestCodexReceiptProbeDoesNotAuthorizeBoxes(t *testing.T) {
+	root := t.TempDir()
+	mounts := agentMounts{root: root, owner: uint32(os.Getuid())}
+	dir := codexReceiptDir(root)
+	if err := mounts.preflightCodexReceipt(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatalf("unprovisioned recovery touched receipt storage: %v", err)
+	}
+	mounts.codex = "release"
+	if err := mounts.preflightCodexReceipt(); err != nil {
+		t.Fatal(err)
+	}
+	if files, err := os.ReadDir(dir); err != nil || len(files) != 0 {
+		t.Fatalf("probe left files: %v, %v", files, err)
+	}
+	if err := os.Chmod(dir, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if err := mounts.preflightCodexReceipt(); err == nil {
+		t.Fatal("unsafe receipt directory passed recovery preflight")
+	}
+}
+
 func TestCodexMountAndPreparation(t *testing.T) {
 	must := func(err error) {
 		t.Helper()

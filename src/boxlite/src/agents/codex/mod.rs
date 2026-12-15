@@ -53,7 +53,6 @@ struct Session {
     admissions: Semaphore,
     send_lock: AsyncMutex<()>,
     last_access: Mutex<Instant>,
-    _permit: tokio::sync::SemaphorePermit<'static>,
 }
 
 impl std::fmt::Debug for Session {
@@ -112,24 +111,25 @@ pub(super) async fn attach(
         started: info.started_at,
         agent: agent.into(),
     };
-    let slot = if let Some(agent) = id {
+    let slot = {
         let mut sessions = SESSIONS.lock();
         sessions.retain(|_, slot| {
             slot.get()
                 .map_or_else(|| Arc::strong_count(slot) > 1, |s| !s.client.closed())
         });
-        if sessions.len() >= MAX_CONNECTIONS && !sessions.contains_key(&key(agent)) {
-            return Err(BoxliteError::ResourceExhausted(
-                "Codex connection limit reached".into(),
-            ));
+        if let Some(agent) = id {
+            if sessions.len() >= MAX_CONNECTIONS && !sessions.contains_key(&key(agent)) {
+                return Err(BoxliteError::ResourceExhausted(
+                    "Codex connection limit reached".into(),
+                ));
+            }
+            sessions.entry(key(agent)).or_default().clone()
+        } else {
+            Slot::default()
         }
-        sessions.entry(key(agent)).or_default().clone()
-    } else {
-        Slot::default()
     };
     let session = slot
         .get_or_try_init(|| async {
-            let lease = permit()?;
             let client =
                 Client::connect(agents.box_backend.as_ref(), agents.network_backend.clone())
                     .await?;
@@ -144,13 +144,7 @@ pub(super) async fn attach(
                 }
                 None => client.call("thread/start", params).await?,
             };
-            let session = Arc::new(Session::new(
-                client,
-                response,
-                id,
-                options.config.clone(),
-                lease,
-            )?);
+            let session = Arc::new(Session::new(client, response, id, options.config.clone())?);
             let cache_key = key(&session.agent);
             if id.is_none() {
                 let mut sessions = SESSIONS.lock();
@@ -169,8 +163,7 @@ pub(super) async fn attach(
 }
 
 fn retain_until_idle(key: Key, slot: Slot) {
-    // The timer must not keep a disconnected session's permit alive after
-    // a new lookup has already evicted it from the registry.
+    // Evicting a slot should also release its session before the timer wakes.
     let weak = Arc::downgrade(&slot);
     tokio::spawn(async move {
         loop {
@@ -203,7 +196,6 @@ impl Session {
         response: Value,
         expected: Option<&str>,
         mut config: AgentConfig,
-        lease: tokio::sync::SemaphorePermit<'static>,
     ) -> BoxliteResult<Self> {
         let thread = protocol::field(&response["thread"], "id")?.to_owned();
         let agent = format!("codex_{thread}");
@@ -227,7 +219,6 @@ impl Session {
             admissions: Semaphore::new(MAX_ADMISSIONS),
             send_lock: AsyncMutex::new(()),
             last_access: Mutex::new(Instant::now()),
-            _permit: lease,
         })
     }
 

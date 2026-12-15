@@ -130,9 +130,18 @@ that a retry could start without a verified bind. Missing provisioning
 permits ordinary Box creation but fails Codex requests before any guest
 script runs.
 
-Recovery checks both managed mount destinations against user volumes before
-deleting the original Box. The replacement uses the releases selected during
-that check, even if the host switches its release links in the meantime.
+Before deleting the original Box, recovery checks both managed mount
+destinations against user volumes and probes the Codex receipt directory
+with a temporary write. The replacement uses the releases selected during
+that check. Destroy resolves the native ID before removing a named Box so
+it can delete the matching receipt.
+
+Keep exact release directories available across Runners. Changing a script
+can change the directory digest even at the same CLI version. An imported
+Box can fail at boot if its original bind source is missing. Migration and
+checkpoint restore assign a new native ID without a Codex receipt, so
+managed Codex access after import is unsupported. See
+[#3548](https://github.com/boxlite-ai/boxlite/issues/3548).
 
 For example, `box.agents.create("codex")` on a fresh Box follows this path.
 

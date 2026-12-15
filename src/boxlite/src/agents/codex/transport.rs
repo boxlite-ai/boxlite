@@ -25,6 +25,7 @@ use crate::{BoxliteError, BoxliteResult};
 const PORT: u16 = 47098;
 const TIMEOUT: Duration = Duration::from_secs(30);
 const LIMIT: usize = 64;
+const MAX_MESSAGE_BYTES: usize = 64 << 20;
 
 type Reply = oneshot::Sender<BoxliteResult<Value>>;
 struct Request {
@@ -34,6 +35,7 @@ struct Request {
 }
 
 pub(super) struct Client {
+    driver: tokio::task::AbortHandle,
     requests: mpsc::Sender<Request>,
     events: broadcast::WeakSender<AgentEvent>,
     activity: Arc<Mutex<Activity>>,
@@ -68,6 +70,7 @@ impl Client {
         backend: &dyn BoxBackend,
         network: Arc<dyn BoxNetworkBackend>,
     ) -> BoxliteResult<Self> {
+        let lease = super::permit()?;
         timeout(TIMEOUT, async {
             let command = BoxCommand::new("sh")
                 .args(["-c", r#"cat "${CODEX_HOME:-$HOME/.codex}/boxlite.token""#]);
@@ -90,13 +93,17 @@ impl Client {
                 .await?
                 .connect()
                 .await?;
-            Self::handshake(socket, token).await
+            Self::handshake(socket, token, lease).await
         })
         .await
         .map_err(|_| invalid("connection timed out"))?
     }
 
-    pub(super) async fn handshake<S>(socket: S, token: &str) -> BoxliteResult<Self>
+    pub(super) async fn handshake<S>(
+        socket: S,
+        token: &str,
+        lease: tokio::sync::SemaphorePermit<'static>,
+    ) -> BoxliteResult<Self>
     where
         S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
     {
@@ -109,7 +116,8 @@ impl Client {
         auth.set_sensitive(true);
         request.headers_mut().insert("authorization", auth);
         let config = WebSocketConfig {
-            max_message_size: Some(16 << 20),
+            max_message_size: Some(MAX_MESSAGE_BYTES),
+            max_frame_size: Some(MAX_MESSAGE_BYTES),
             ..Default::default()
         };
         let (socket, _) = client_async_with_config(request, socket, Some(config))
@@ -117,12 +125,15 @@ impl Client {
             .map_err(|_| invalid("authenticated WebSocket upgrade failed"))?;
         let (requests, rx) = mpsc::channel(LIMIT);
         let (events, _) = broadcast::channel(256);
+        let activity = Arc::default();
+        let subscribers = events.downgrade();
+        let driver = tokio::spawn(drive(socket, rx, events, Arc::clone(&activity), lease));
         let client = Self {
+            driver: driver.abort_handle(),
             requests,
-            events: events.downgrade(),
-            activity: Arc::default(),
+            events: subscribers,
+            activity,
         };
-        tokio::spawn(drive(socket, rx, events, client.activity.clone()));
         client.call("initialize", json!({"clientInfo":{"name":"boxlite","title":"BoxLite","version":env!("CARGO_PKG_VERSION")}})).await?;
         Ok(client)
     }
@@ -172,10 +183,16 @@ impl Client {
                 mpsc::error::TrySendError::Full(_) => exhausted(),
                 mpsc::error::TrySendError::Closed(_) => disconnected(),
             })?;
-        timeout(TIMEOUT, rx)
-            .await
-            .map_err(|_| invalid("request timed out, outcome unknown"))?
-            .map_err(|_| disconnected())?
+        match timeout(TIMEOUT, rx).await {
+            Ok(reply) => reply.map_err(|_| disconnected())?,
+            Err(_) => {
+                // Retire the socket before another Get can reuse it. A dispatched
+                // request may have executed, so never replay it here.
+                self.driver.abort();
+                self.requests.closed().await;
+                Err(invalid("request timed out, outcome unknown"))
+            }
+        }
     }
 }
 
@@ -191,6 +208,7 @@ async fn drive<S: AsyncRead + AsyncWrite + Unpin>(
     mut requests: mpsc::Receiver<Request>,
     events: broadcast::Sender<AgentEvent>,
     activity: Arc<Mutex<Activity>>,
+    _lease: tokio::sync::SemaphorePermit<'static>,
 ) {
     let mut pending: HashMap<u64, (&str, Reply)> = HashMap::new();
     let mut sequence = 0_u64;
@@ -293,15 +311,16 @@ fn response(method: &str, mut message: Value) -> BoxliteResult<Value> {
         .as_str()
         .unwrap_or_default()
         .to_ascii_lowercase();
-    if matches!(method, "thread/read" | "thread/resume")
-        && [
-            "thread not found",
-            "no rollout found",
-            "unknown thread",
-            "thread does not exist",
-        ]
-        .iter()
-        .any(|s| reason.contains(s))
+    if (method == "thread/read" && reason.starts_with("thread not loaded: "))
+        || matches!(method, "thread/read" | "thread/resume")
+            && [
+                "thread not found",
+                "no rollout found",
+                "unknown thread",
+                "thread does not exist",
+            ]
+            .iter()
+            .any(|s| reason.contains(s))
     {
         return Err(BoxliteError::NotFound(
             "Codex thread not found in this Box".into(),

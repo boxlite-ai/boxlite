@@ -140,7 +140,7 @@ async fn write<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
 
 async fn pair() -> (Client, Socket) {
     let (client, server) = tokio::io::duplex(65536);
-    let connect = Client::handshake(client, "test-capability");
+    let connect = Client::handshake(client, "test-capability", permit().unwrap());
     let accept = async {
         // Tungstenite requires an unboxed HTTP error response in this callback.
         #[allow(clippy::result_large_err)]
@@ -169,7 +169,6 @@ fn session(client: Client) -> Agent {
             json!({"thread":{"id":THREAD}}),
             None,
             AgentConfig::default(),
-            permit().unwrap(),
         )
         .unwrap(),
     )
@@ -323,7 +322,6 @@ async fn failed_resume_preserves_history_and_does_not_create_a_thread() {
             json!({"thread":{"id":THREAD}}),
             Some(AGENT),
             AgentConfig::default(),
-            permit().unwrap(),
         )
         .unwrap(),
     );
@@ -392,7 +390,6 @@ async fn idle_session_is_retained_until_the_last_subscriber_leaves() {
         json!({"thread":{"id":THREAD}}),
         None,
         Default::default(),
-        permit().unwrap(),
     )
     .unwrap();
     *session.last_access.lock() = Instant::now() - RETENTION;
@@ -475,4 +472,29 @@ async fn unsupported_retry_and_replay_options_do_not_reach_codex() {
     );
     drop(agent);
     assert!(!matches!(socket.next().await, Some(Ok(Message::Text(_)))));
+}
+
+#[tokio::test]
+async fn large_history_fits_in_one_websocket_frame() {
+    let (client, mut socket) = pair().await;
+    let agent = session(client);
+    let server = async {
+        let request = receive(&mut socket, "thread/read").await;
+        let reply = json!({"id":request["id"],"result":{"thread":{"id":THREAD,"turns":[
+            {"id":"old","status":"completed","items":[{"type":"agentMessage","text":"x".repeat(17 << 20)}]},
+            {"id":"latest","status":"completed","items":[{"type":"agentMessage","text":"done"}]}
+        ]}}});
+        let _ = socket.send(Message::Text(reply.to_string())).await;
+    };
+    let (turn, ()) = tokio::join!(agent.get_turn("latest"), server);
+    assert_eq!(
+        turn.unwrap()
+            .state()
+            .unwrap()
+            .result
+            .unwrap()
+            .text
+            .as_deref(),
+        Some("done")
+    );
 }

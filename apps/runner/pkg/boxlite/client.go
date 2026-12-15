@@ -910,11 +910,20 @@ func (c *Client) Destroy(ctx context.Context, boxId string) error {
 	if err != nil {
 		return err
 	}
+	root, _ := c.agentRoot()
 	for _, id := range ids {
+		// NativeTargets can contain a name. Resolve it before removal drops the mapping.
+		info, lookupErr := c.runtime.GetInfo(ctx, id)
+		if lookupErr != nil && !boxlite.IsNotFound(lookupErr) {
+			c.logger.WarnContext(ctx, "cannot resolve native ID for Codex receipt cleanup", "error", lookupErr)
+		}
 		if err := c.runtime.ForceRemove(ctx, id); err != nil && !boxlite.IsNotFound(err) {
 			return err
 		}
-		if err := os.Remove(codexReceipt("/", id)); err != nil && !os.IsNotExist(err) {
+		if info != nil {
+			id = info.ID
+		}
+		if err := os.Remove(codexReceipt(root, id)); err != nil && !os.IsNotExist(err) {
 			c.logger.WarnContext(ctx, "cannot remove Codex bind receipt", "error", err)
 		}
 	}

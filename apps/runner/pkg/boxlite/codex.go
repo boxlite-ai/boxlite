@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -72,11 +73,35 @@ func codexReady(root string, owner uint32, release string) bool {
 	return err == nil && info.Mode()&0o111 != 0
 }
 
+// A temporary name lets recovery probe the real storage without authorizing a Box.
+func (m agentMounts) preflightCodexReceipt() error {
+	if m.codex == "" {
+		return nil
+	}
+	dir := codexReceiptDir(m.root)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	if err := checkAgentPath(dir, m.owner, os.ModeDir); err != nil {
+		return err
+	}
+	probe, err := os.CreateTemp(dir, ".probe-*")
+	if err != nil {
+		return err
+	}
+	_, writeErr := probe.WriteString(m.codex)
+	return errors.Join(writeErr, probe.Close(), os.Remove(probe.Name()))
+}
+
+func codexReceiptDir(root string) string {
+	return filepath.Join(root, codexTarget, ".boxes")
+}
+
 // A path in the guest cannot prove that this Box got the Runner bind.
 // Keep the receipt outside the exported release, indexed by native Box ID.
 // Only the creator writes it. Adoption must not bless an older unbound Box.
 func codexReceipt(root, id string) string {
-	return filepath.Join(root, codexTarget, ".boxes", fmt.Sprintf("%x", sha256.Sum256([]byte(id))))
+	return filepath.Join(codexReceiptDir(root), fmt.Sprintf("%x", sha256.Sum256([]byte(id))))
 }
 
 func recordCodexMount(root, id, release string) error {
