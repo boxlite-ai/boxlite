@@ -510,6 +510,26 @@ loses the connection after a partial reply rejects its remaining commands
 with `AbortError` immediately, a path no retry limit covers, and publishes
 are low-volume enough that one socket write each costs nothing.
 
+The checkpoint reconciliation sweep replays terminal checkpoint jobs whose
+callback was lost; it runs every 10 seconds. It now drives from the small
+pending sides instead of one LEFT JOIN over both tables. Each side is one
+capped query, and the results merge on completion order.
+
+The partial indexes `checkpoint_creating_job_idx` and
+`checkpoint_operation_pending_job_idx` keep each side a handful of entries
+with job primary-key probes. The pending sets only hold stuck rows, so an
+idle system reads an empty index. Before this change the sweep was the
+database's slowest statement: 1.96s mean over ~113k executions, about 0.8
+of the instance's 2 vCPUs.
+
+The organization usage-window reads (`OrganizationOverviewService`,
+`usage.sql.ts` UNION) filter by organizationId equality plus a startAt
+range. Both tables lacked an org-leading window index; the
+(organizationId, endAt) index is partial on `cpu > 0`, which these reads
+do not filter on. `idx_box_usage_periods_org_window` and
+`idx_box_usage_periods_archive_org_window` add (organizationId, startAt)
+to each table.
+
 ## HTTP forwarding to runners
 
 The REST controller owns one HTTP proxy for execution, file, metrics and SSH
