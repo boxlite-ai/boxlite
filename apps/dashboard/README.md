@@ -191,7 +191,7 @@ identity and organization. Browser storage never decides the entry page.
 
 ### Product analytics preferences
 
-The first-visit welcome dialog offers an unchecked PostHog opt-in beside the Terms of Service and Privacy Policy notice. Checking it saves the account's grant and locks the checkbox; Privacy Preferences in Settings withdraws it later.
+The first-visit welcome dialog offers an unchecked PostHog opt-in beside the Terms of Service and Privacy Policy notice. Checking it saves the account's grant and unchecking it withdraws the grant, as the Privacy Preferences switch in Settings does.
 
 Collection starts after an explicit grant. Earlier visits and interactions are discarded.
 
