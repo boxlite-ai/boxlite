@@ -26,6 +26,10 @@ Its paths are example values; live integration tests use temporary directories t
 - `internal-runner-snapshot` applies the private snapshot revision check. The public Cloud and Serve routes reject `If-Match` before replacement.
 - `flow_cases` gives expected results for the forwarding integrations, including inspection, controlled resolution, platform protections, and registered services.
 
+The Go bridge tests consume the rule, list, match, and decision cases through the compiler and matcher.
+In a decision case, `name_associated` supplies an already verified fact tied to `connection_ip`.
+The forwarding cases separately cover how a caller obtains that evidence.
+
 ### Recovery and forwarding cases
 
 - The superseding-request vectors follow an older ambiguous attempt with a confirmed or refused CAS. Restart the coordinator before testing the next omission.
