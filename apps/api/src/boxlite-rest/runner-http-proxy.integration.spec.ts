@@ -36,6 +36,12 @@ async function startRunner(id: string) {
   const received: { method: string; path: string; authorization?: string; body: Buffer }[] = []
   const download = Buffer.from([0xff, id.charCodeAt(0), 0])
   const server = createServer(async (req, res) => {
+    if (req.url?.endsWith('/files?path=stalled')) {
+      res.writeHead(404, { 'content-type': 'application/json' })
+      res.write('{')
+      res.once('close', cancelled.resolve)
+      return
+    }
     if (req.url?.endsWith('/executions/reset')) return req.socket.destroy()
     if (req.url?.endsWith('/executions/invalid-response')) return req.socket.end('invalid HTTP response')
     if (req.url?.endsWith('/executions/empty-message')) {
@@ -209,6 +215,13 @@ describe('HTTP runner proxy isolation', () => {
     expect(result.status).toBe(status)
     expect(result.headers.get('x-test-runner')).toBe('a')
     expect(await result.json()).toEqual({ error: result.statusText, message: 'Runner failed', code })
+  })
+
+  it('bounds a stalled file error body and closes the Runner response', async () => {
+    const result = await fetch(root + 'a/files?path=stalled', { signal: AbortSignal.timeout(4000) })
+    expect(result.status).toBe(404)
+    expect(await result.json()).toMatchObject({ code: 'not_found' })
+    await runners.a.cancelled.promise
   })
 
   it('keeps an explicit empty message ahead of the legacy error string', async () => {

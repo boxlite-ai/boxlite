@@ -74,7 +74,8 @@ func TestMissingAssignedBox(t *testing.T) {
 	}
 	check(runExecRequest(t, nil, `{"command":"echo"}`))
 	check(runHandler(http.MethodGet, executionsRoute, "/v1/boxes/box/executions", nil, BoxliteListExecutions))
-	check(runHandler(http.MethodGet, executionRoute, executionPath, nil, BoxliteGetExecution))
+	probe := runHandler(http.MethodGet, executionRoute, executionPath, nil, BoxliteGetExecution)
+	assertErrorEnvelope(t, probe, http.StatusNotFound, "NotFoundError", "not_found")
 	srv := newAttachServer(t)
 	defer srv.Close()
 	assertAttachRefusal(t, dialRefusedAttach(t, srv), http.StatusBadGateway, "upstream_unavailable")

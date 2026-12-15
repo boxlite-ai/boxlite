@@ -3,6 +3,8 @@ import { Injectable, NotFoundException } from '@nestjs/common'
 import { DataSource } from 'typeorm'
 import { BoxService } from '../box/services/box.service'
 import type { BoxDto } from '../box/dto/box.dto'
+import { BoxDesiredState } from '../box/enums/box-desired-state.enum'
+import { BoxState } from '../box/enums/box-state.enum'
 import { VolumeService } from '../box/services/volume.service'
 import { TunnelService } from '../box/services/tunnel.service'
 import { BoxStateWaiterService } from '../box/services/box-state-waiter.service'
@@ -55,7 +57,9 @@ export class CloudAppResources {
       },
       getBox: async (id) => {
         try {
-          const box = await this.boxes.findOneByIdOrName(id, organizationId)
+          const box = await this.boxes.findOneByIdOrName(id, organizationId, true)
+          if (box.state === BoxState.DESTROYED) return null
+          if (box.state === BoxState.ERROR && box.desiredState === BoxDesiredState.DESTROYED) return null
           return info(await this.boxes.toBoxDto(box))
         } catch (error) {
           if (error instanceof NotFoundException) return null

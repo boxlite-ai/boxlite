@@ -201,7 +201,12 @@ export class PreviewController {
       // A box paused for a snapshot is STARTED and meant to stay so: the proxy
       // keeps polling until it thaws. Auto-resume boxes go on below.
       if (box.state === BoxState.STARTED && box.desiredState === BoxDesiredState.STARTED) return
-      throw new ConflictException({ message: `Box ${boxId} has auto-resume disabled`, code: 'invalid_state', boxId })
+      const stopped = box.state === BoxState.STOPPED || box.desiredState === BoxDesiredState.STOPPED
+      throw new ConflictException({
+        message: `Box ${boxId} has auto-resume disabled`,
+        code: stopped ? 'stopped' : 'invalid_state',
+        boxId,
+      })
     }
     const refusal = boxResumeRefusal(box)
     if (refusal) throw new BadRequestException(refusal.getResponse())

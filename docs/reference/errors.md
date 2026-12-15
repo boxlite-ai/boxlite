@@ -57,6 +57,12 @@ and `jobStatus` when supplied by the API. A failed deletion includes its job sta
 when known. A request refused because deletion is in progress returns
 `409 invalid_state`. A lookup for a deleted Box returns `404 not_found`.
 
+REST `get_or_create` creates a Box when the name lookup returns `404 not_found`.
+Soft deletion releases the original name. If the lookup itself reports a failed
+deletion (500 or 503), the SDK returns that failure without creating a Box.
+An execution status probe returns `404 not_found` when the Runner has lost the
+assigned Box and has no cached execution. The SDK stops reconnecting in that case.
+
 Other codes keep one meaning everywhere:
 
 - `unauthenticated` (401) and `permission_denied` (403) are about credentials.

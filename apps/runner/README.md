@@ -447,7 +447,7 @@ shared codes and recovery steps. Before a WebSocket upgrade, attach refusals inc
 | Start or stop encounters an unfinished checkpoint | `409 invalid_state` |
 | A lifecycle operation hits a runtime limit | `429 resource_exhausted`. Only disk exhaustion sets `recoverable: true`. |
 | A lifecycle operation hits a temporary host or engine failure | `503 upstream_unavailable` with `Retry-After` |
-| A Box is missing | Start and stop return `404 not_found`. Exec, control and attach return `502 upstream_unavailable` for a missing assigned Box. |
+| A Box is missing | Start, stop and individual execution status probes return `404 not_found`. This ends SDK reconnects. Exec creation, listing, control and attach return `502 upstream_unavailable` for a missing assigned Box. |
 | The Runner rejects the platform credential | `401 unauthenticated` with `X-BoxLite-Error-Code: upstream_unavailable`. The hosted API reports `502 upstream_unavailable`. |
 | Invalid signal or non-TTY resize | `400 invalid_argument` |
 | A command reaches its synchronous execution limit | `408 timeout`. An upstream deadline returns `504 timeout`. |

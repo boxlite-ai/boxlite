@@ -464,6 +464,9 @@ func TestPreviewRequestReportsBoxesThatWillNotStart(t *testing.T) {
 			response := previewGet(t, newWakeTestProxy(t, runner, api))
 
 			assertErrorResponse(t, response, tc.wantStatus, tc.wantCode)
+			if tc.wantCode == "stopped" && response.Header.Get("X-BoxLite-Error-Code") != "stopped" {
+				t.Fatal("missing stopped signal for the App gateway")
+			}
 			if response.Header.Get("Retry-After") != "" {
 				t.Fatal("Retry-After set for a box that retrying cannot start")
 			}

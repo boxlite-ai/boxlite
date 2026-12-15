@@ -117,6 +117,48 @@ export interface ForwardRequest {
  */
 const RESPONSE_TIMEOUT_MS = 100_000
 
+const STARTUP_BODY_LIMIT = 4096
+const STARTUP_PROBE_MS = 250
+
+// Inspect only complete, small proxy errors. The original stream still belongs to the caller.
+async function startupCode(res: Response): Promise<unknown> {
+  if (Number(res.headers.get('content-length')) > STARTUP_BODY_LIMIT) return undefined
+  const reader = res.clone().body?.getReader()
+  if (!reader) return undefined
+  // Cancellation of one tee branch can wait for the other branch to drain.
+  const cancel = () => {
+    void reader.cancel().catch(() => undefined)
+  }
+  let expired = false
+  const timer = setTimeout(() => {
+    expired = true
+    cancel()
+  }, STARTUP_PROBE_MS)
+  try {
+    const decoder = new TextDecoder('utf-8', { fatal: true })
+    let text = ''
+    let size = 0
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (expired) return undefined
+      if (done) break
+      size += value.byteLength
+      if (size > STARTUP_BODY_LIMIT) {
+        cancel()
+        return undefined
+      }
+      text += decoder.decode(value, { stream: true })
+    }
+    const body = (text + decoder.decode()).trim()
+    return body.startsWith('{') ? JSON.parse(body).code : body
+  } catch {
+    cancel()
+    return undefined
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 /**
  * Sends one request to the env's supervisor gateway through the Box tunnel. Also used by the
  * scheduler and the CLI probe, so they wake a sleeping Box the same way a visitor does.
@@ -190,27 +232,23 @@ export async function forward(ctx: Ctx, app: AppRow, env: EnvRow, req: ForwardRe
     clearTimeout(timer)
   }
 
-  if (res.status === 502 || res.status === 503 || res.status === 504) {
-    let text = ''
-    if (res.status === 503) text = await res.text().catch(() => '')
-    // During rolling upgrades the proxy can still send the uppercase startup code.
-    const starting =
-      /box_starting|BOX_STARTING|BOX_STOPPED|service_unavailable/.test(text) ||
-      ctx.resources.recentlyWoken(env.active_box_id) ||
-      status !== 'running'
-    if (starting) {
-      if (/BOX_STOPPED/.test(text)) {
-        if (billingAdmission.isBlocked(app.org_id)) return insufficientBalanceResponse()
-        if (await ctx.resources.wake(env.active_box_id)) {
-          await res.body?.cancel().catch(() => undefined)
-          return insufficientBalanceResponse()
-        }
-      }
+  const stopped = res.status === 409 && res.headers.get('X-BoxLite-Error-Code') === 'stopped'
+  if (stopped || res.status === 502 || res.status === 503 || res.status === 504) {
+    const code = res.status === 503 ? await startupCode(res) : undefined
+    if (stopped || code === 'BOX_STOPPED') {
+      await res.body?.cancel().catch(() => undefined)
+      if (billingAdmission.isBlocked(app.org_id)) return insufficientBalanceResponse()
+      if (await ctx.resources.wake(env.active_box_id)) return insufficientBalanceResponse()
+      return startingPage(app, env, req.headers)
+    }
+    if (
+      code === 'box_starting' ||
+      code === 'BOX_STARTING' ||
+      (res.status !== 503 && (ctx.resources.recentlyWoken(env.active_box_id) || status !== 'running'))
+    ) {
       await res.body?.cancel().catch(() => undefined)
       return startingPage(app, env, req.headers)
     }
-    if (res.status === 503)
-      return new Response(text, { status: 503, headers: responseHeaders(res, env.box_url, appUrl) })
   }
 
   return new Response(req.method === 'HEAD' ? null : res.body, {

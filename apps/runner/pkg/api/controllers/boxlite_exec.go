@@ -373,6 +373,11 @@ func BoxliteGetExecution(ctx *gin.Context) {
 	execId := ctx.Param("execId")
 
 	exec, err := resolveManagedExecution(ctx, boxId, execId, false)
+	// A status probe must end SDK reconnects when the execution is gone.
+	if errors.Is(err, errAssignedBoxMissing) {
+		respondExecError(ctx, boxlite.ErrExecNotFound)
+		return
+	}
 	if err != nil {
 		respondExecError(ctx, err)
 		return

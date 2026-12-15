@@ -116,6 +116,8 @@ function requireExecReady(box: Box, boxId: string): void {
   }
 }
 
+const RUNNER_ERROR_BODY_TIMEOUT_MS = 2_000
+
 async function respondToRunnerError(
   upstream: IncomingMessage,
   response: Response,
@@ -127,20 +129,35 @@ async function respondToRunnerError(
     if (!upstream.destroyed) upstream.destroy()
   }
   response.once('close', abortUpstream)
+  const deadline = setTimeout(() => {
+    // httpxy closes the client if an incomplete upstream closes first.
+    // Flush the status fallback before the response close handler cancels the read.
+    if (!response.headersSent && !response.destroyed) sendRunnerError(upstream, response, syncExec, keepRunnerEnvelope)
+  }, RUNNER_ERROR_BODY_TIMEOUT_MS)
   try {
     for await (const chunk of upstream as AsyncIterable<Buffer>) {
       body.append(chunk)
     }
   } catch (error) {
-    if (!response.headersSent && !response.destroyed) {
-      const { status, code, message } = runnerTransportError(error)
-      response.status(status).json({ error: STATUS_CODES[status], message, code })
-    }
+    if (response.headersSent || response.destroyed) return
+    const { status, code, message } = runnerTransportError(error)
+    response.status(status).json({ error: STATUS_CODES[status], message, code })
     return
   } finally {
+    clearTimeout(deadline)
     response.off('close', abortUpstream)
   }
   if (response.headersSent || response.destroyed) return
+  sendRunnerError(upstream, response, syncExec, keepRunnerEnvelope, body)
+}
+
+function sendRunnerError(
+  upstream: IncomingMessage,
+  response: Response,
+  syncExec: boolean,
+  keepRunnerEnvelope: boolean,
+  body = new RunnerErrorBody(),
+): void {
   const { payload, envelope, detail, message, legacy } = body.parse()
   const failure = runnerResponseError(upstream.statusCode ?? 502, detail.code)
   const { code } = failure

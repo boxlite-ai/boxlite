@@ -310,7 +310,7 @@ describe('PreviewController ensure-ready', () => {
   it('refuses to wake a box that disabled auto-resume, without recording activity', async () => {
     boxService.findOne.mockResolvedValue({ ...box, autoResume: false })
 
-    await expect(controller.ensureReady('box-1')).rejects.toBeInstanceOf(ConflictException)
+    await expect(controller.ensureReady('box-1')).rejects.toMatchObject({ status: 409, response: { code: 'stopped' } })
     expect(calls).toEqual([])
   })
 
