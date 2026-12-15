@@ -637,20 +637,16 @@ describe('BoxStartAction.handleRunnerBoxUnknownStateOnDesiredStateStart', () => 
     expect(updatedFields.some((u) => u.state === BoxState.CREATING)).toBe(true)
   })
 
-  it('leaves a dispatched v2 create pending for job completion when the lock GET is aborted', async () => {
+  it('does not write CREATING if the lock changed owners during reconnect', async () => {
     const { action, box, lockCode, createBox, boxRepository, redisLockProvider } = createFixture('2')
-    redisLockProvider.getCode.mockRejectedValue(Object.assign(new Error('connection closed'), { name: 'AbortError' }))
-
-    await expect(action.run(box, { lockCode }, true)).resolves.toBe(DONT_SYNC_AGAIN)
-
+    redisLockProvider.getCode.mockResolvedValue(new LockCode('new-owner'))
+    await action.run(box, { lockCode }, true)
     expect(createBox).toHaveBeenCalledTimes(1)
-    expect(redisLockProvider.getCode).toHaveBeenCalledTimes(1)
     expect(boxRepository.update).not.toHaveBeenCalled()
-    expect(box).toMatchObject({ state: BoxState.UNKNOWN, pending: true })
   })
 
-  it('propagates a lock read failure without a v2 job to finish the create', async () => {
-    const { action, box, lockCode, redisLockProvider } = createFixture('0')
+  it.each(['0', '2'] as const)('propagates a terminal lock read failure on v%s', async (version) => {
+    const { action, box, lockCode, redisLockProvider } = createFixture(version)
     redisLockProvider.getCode.mockRejectedValue(new Error('lock read failed'))
     await expect(action.run(box, { lockCode })).rejects.toThrow('lock read failed')
   })

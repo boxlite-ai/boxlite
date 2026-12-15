@@ -4,14 +4,13 @@
  */
 
 import * as net from 'node:net'
+import { once } from 'node:events'
 import Redis from 'ioredis'
+import { RedisLockProvider } from '../box/common/redis-lock.provider'
 import { TypedConfigService } from '../config/typed-config.service'
 import { BUSINESS_REDIS_AUTOPYPELINING_IGNORED_COMMANDS } from './business-redis-options'
 
-// Minimal RESP server: reaches `ready` without a handshake (the test client
-// disables the ready check and client info), answers exactly the first
-// command of each connection and goes quiet — the partial-reply state the
-// auto-pipeline abort path needs.
+// TCP may split a command across chunks or deliver several together.
 function tryParseCommand(buffer: Buffer): { command: Buffer[]; rest: Buffer } | null {
   if (buffer.length < 1 || buffer[0] !== 0x2a /* '*' */) return null
   const headerEnd = buffer.indexOf('\r\n')
@@ -34,20 +33,15 @@ function tryParseCommand(buffer: Buffer): { command: Buffer[]; rest: Buffer } | 
   return { command: parts, rest: buffer.subarray(offset) }
 }
 
-describe('BUSINESS_REDIS_AUTOPYPELINING_IGNORED_COMMANDS', () => {
-  // The readiness waiters settle on the BOX_EVENT_CHANNEL publish. If that
-  // publish were pipelined behind another same-tick command, a disconnect
-  // after the first reply would abort it (dropped, only logged) instead of
-  // re-sending it after the reconnect — and a running Box's create wait
-  // would fall through to its timeout. Ignoring PUBLISH keeps it standalone:
-  // dropped from the batch, queued across the reconnect, delivered after.
-  it('re-sends a publish across a partial-reply disconnect instead of aborting it', async () => {
+describe('business Redis reconnects', () => {
+  it.each(['get', 'publish'])('replays the standalone %s after a partial reply', async (name) => {
     const sockets = new Set<net.Socket>()
-    let publishesSeen = 0
+    const connections: string[][][] = []
     const server = net.createServer((socket) => {
       sockets.add(socket)
       socket.on('close', () => sockets.delete(socket))
-      let repliesLeft = 1
+      const commands: string[][] = []
+      const first = connections.push(commands) === 1
       let buffer = Buffer.alloc(0)
       socket.on('data', (chunk) => {
         buffer = Buffer.concat([buffer, chunk])
@@ -55,11 +49,12 @@ describe('BUSINESS_REDIS_AUTOPYPELINING_IGNORED_COMMANDS', () => {
           const parsed = tryParseCommand(buffer)
           if (!parsed) break
           buffer = parsed.rest
-          const name = parsed.command[0]?.toString('utf8').toUpperCase()
-          if (name === 'PUBLISH') publishesSeen += 1
-          if (repliesLeft > 0) {
-            repliesLeft -= 1
-            socket.write(':1\r\n')
+          commands.push(parsed.command.map((part) => part.toString('utf8')))
+          if (first) {
+            // Wait for both commands, then acknowledge only SET.
+            if (commands.length === 2) socket.write('+OK\r\n')
+          } else {
+            socket.write(name === 'get' ? '$9\r\nnew-owner\r\n' : ':1\r\n')
           }
         }
       })
@@ -87,28 +82,29 @@ describe('BUSINESS_REDIS_AUTOPYPELINING_IGNORED_COMMANDS', () => {
       retryStrategy: (times) => Math.min(times * 20, 200),
     })
 
-    // Same tick, the shape the state-transition path produces: a write lands
-    // just before the readiness publish.
-    const seed = redis.set('box-1', 'pending')
-    const publish = redis.publish('box-events', 'started')
-
     try {
-      // Wait until both commands reached the server, then give the client a
-      // beat to process the first reply — the partial-reply precondition.
-      for (let waited = 0; publishesSeen < 1 && waited < 2_000; waited += 20) {
-        await new Promise((resolve) => setTimeout(resolve, 20))
-      }
-      await new Promise((resolve) => setTimeout(resolve, 50))
+      await once(redis, 'ready')
+      // An explicit pipeline flushes SET before the standalone command.
+      const seed = redis.pipeline().set('box-1', 'pending').exec()
+      let settled = false
+      const pending = (
+        name === 'get'
+          ? new RedisLockProvider(redis).getCode('lock-1').then((code) => code?.getCode())
+          : redis.publish('box-events', 'started')
+      ).finally(() => {
+        settled = true
+      })
+      const queued = redis.autoPipelineQueueSize
+      await expect(seed).resolves.toEqual([[null, 'OK']])
+      expect(settled).toBe(false)
       for (const socket of sockets) socket.destroy()
-
-      // With the publish batched, this rejects with AbortError here; with it
-      // ignored, the publish rides the reconnect queue and is re-sent to the
-      // fresh connection, which answers it.
-      await expect(publish).resolves.toBe(1)
+      await expect(pending).resolves.toBe(name === 'get' ? 'new-owner' : 1)
+      const command = name === 'get' ? ['get', 'lock-1'] : ['publish', 'box-events', 'started']
+      expect(connections).toEqual([[['set', 'box-1', 'pending'], command], [command]])
+      expect(queued).toBe(0)
     } finally {
-      seed.catch(() => undefined)
-      publish.catch(() => undefined)
       redis.disconnect()
+      for (const socket of sockets) socket.destroy()
       server.close()
     }
   })

@@ -6,7 +6,7 @@
 
 import { InjectRedis } from '@nestjs-modules/ioredis'
 import { Injectable, Logger } from '@nestjs/common'
-import { Redis } from 'ioredis'
+import { Command, Redis } from 'ioredis'
 import { randomUUID } from 'crypto'
 import { setTimeout as sleep } from 'timers/promises'
 
@@ -333,7 +333,10 @@ export class RedisLockProvider {
   }
 
   async getCode(key: string): Promise<LockCode | null> {
-    const keyValue = await this.redis.get(key)
+    // A partial pipeline reply aborts the remaining commands. Keep this GET
+    // standalone so ioredis can replay the ownership check on reconnect.
+    const command = new Command('get', [key], { replyEncoding: 'utf8' })
+    const keyValue = (await this.redis.sendCommand(command)) as string | null
     return keyValue ? new LockCode(keyValue) : null
   }
 

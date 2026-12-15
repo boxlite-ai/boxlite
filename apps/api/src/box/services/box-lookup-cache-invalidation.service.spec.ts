@@ -270,37 +270,18 @@ describe('BoxLookupCacheInvalidationService', () => {
     expect(redisDel).toHaveBeenCalledTimes(2)
   })
 
-  // Against a connected-but-silent Redis the multi-key DEL burns its whole
-  // deadline. The per-key fallback must inherit what remains of that budget —
-  // a fresh deadline of its own would double the wait every invalidation pays.
-  it('shares one deadline between the multi-key DEL and its per-key fallback', async () => {
+  it('does not send a fallback pipeline when the multi-key DEL exhausts the deadline', async () => {
     jest.useFakeTimers()
     const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined)
     try {
       const { service, redisDel, exec } = makeService('silent')
-      // Both attempts hang: only the deadline can end the wait, so the settle
-      // time distinguishes a shared budget (1s) from a fresh fallback budget
-      // (2s).
-      exec.mockImplementation(() => new Promise(() => undefined))
-      const settled = service
-        .invalidateAndWait({ id: 'box-1', organizationId: 'org-1', name: 'name-1' })
-        .then(() => 'settled-at-1s')
+      const settled = service.invalidateAndWait({ id: 'box-1', organizationId: 'org-1', name: 'name-1' })
 
       await jest.advanceTimersByTimeAsync(1_000)
-      // The wait must be over inside the shared 1s budget: with a fresh
-      // fallback budget the earliest settlement is the 2s mark, outside this
-      // window.
-      const settledWithinBudget = await Promise.race([
-        settled.then(() => true),
-        jest.advanceTimersByTimeAsync(998).then(() => false),
-      ])
-      expect(settledWithinBudget).toBe(true)
-      // The fallback ran on the remaining budget: the multi-key DEL was
-      // attempted once, and the deadline exhaustion surfaced through the
-      // failure log.
+      await settled
       expect(redisDel).toHaveBeenCalledTimes(1)
+      expect(exec).not.toHaveBeenCalled()
       expect(warn).toHaveBeenCalledWith(expect.stringContaining('Box lookup cache invalidation'))
-      jest.useRealTimers()
     } finally {
       jest.useRealTimers()
       jest.restoreAllMocks()

@@ -345,8 +345,13 @@ export class BoxLookupCacheInvalidationService {
         }
       }
     }
+    // bounded() limits the wait, but calling exec() already sends the batch.
+    if (Date.now() >= deadline) {
+      this.logger.warn(`${failureMessage}: Box lookup cache invalidation deadline expired before per-key DEL`)
+      return
+    }
     // One DEL per key through a pipeline: the fallback for the multi-key DEL
-    // above (cluster slot rejection, timeouts, command-level failures) and the
+    // above (cluster slot rejection or command-level failures) and the
     // only path when the latch is off. A pipeline keeps the whole batch at one
     // round trip.
     const pipeline = this.redis.pipeline()

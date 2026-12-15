@@ -420,10 +420,9 @@ semantics:
   every variant key (same key set as before, one server-side command instead
   of N). Redis Cluster rejects multi-key DELs spanning slots with CROSSSLOT;
   the first such rejection latches the instance back onto the per-key pipeline
-  for the process lifetime, and any other failure re-issues per key (DEL is
-  idempotent), which also restores the per-key failure accounting. Both
-  attempts share one 1s deadline, so a connected-but-silent Redis cannot
-  double the wait by burning a fresh budget per attempt.
+  for the process lifetime. Other failures also fall back to per-key DELs while
+  time remains. If the multi-key DEL uses the entire 1s budget, the API
+  logs the failure without sending another batch.
 - The state waiter skips its post-subscribe cached re-read when the caller
   passes an `initialBox` stamped `freshFromInsert` (the create flow's just
   INSERTed row) and the event subscription was already established when the
@@ -453,28 +452,21 @@ semantics:
   before the retry budget runs out. Publishes are low-frequency, so the
   batching win on the create path (DELs and EVALs) is untouched.
 
-After a v2 `CREATE_BOX` job commits, a failed Redis lock read skips the
-intermediate `CREATING` write. The API cannot assume it still owns the lock,
-and a failed read says nothing about the runner's result. Job completion
-accepts a pending Box in either `UNKNOWN` or `CREATING` without an extra query.
+`RedisLockProvider.getCode` sends the lock `GET` separately on the same
+connection. After a partial reply and disconnect, ioredis can replay the
+read within the reconnect budget without replaying the runner operation.
+State changes still require the same lock owner. In particular, `CREATING`
+lets reconciliation check progress rather than dispatch another create.
+Other `GET` commands retain automatic batching.
 
 ### Redis connection management
 
-ioredis defaults leave TCP keepalive off (`keepAlive: 0`) and let a command
-issued during an outage ride the reconnect queue until the 21st reconnect
-attempt — ~11.5s under a reset-type outage, minutes in black-hole scenarios.
-`TypedConfigService.getRedisConfig` overrides both for every client built from
-it (business, throttler, the TypeORM cache client and `duplicate()`s):
-`keepAlive: 10000` arms kernel TCP probes — their traffic keeps LB/NAT flows
-alive (idle drops cannot strand a connection), while detecting a truly
-half-open peer depends on platform probe parameters and can take minutes;
-`maxRetriesPerRequest: 8` bounds a command issued during a reset-type outage
-to ~2.3s of queued waiting — enough to ride a multi-second STANDARD_HA
-failover while converting closed-connection outages into the fast failures
-the existing deadline/catch paths already handle. The bound counts reconnect
-attempts, so it does not apply to a connected-but-silent Redis (LB blackhole,
-hung server): that case generates no reconnects and is bounded by the
-keepalive probes instead. The throttler client keeps an explicit
+`TypedConfigService.getRedisConfig` sets `keepAlive: 10000` to enable TCP
+probes after 10 seconds of idle time. Detection of a dead peer depends on
+the platform. `maxRetriesPerRequest: 8` limits reconnect attempts, not
+elapsed time. If Redis stops processing commands but the kernel still
+answers TCP probes, neither setting bounds the wait. Callers need an
+application-level deadline for that case. The throttler client keeps an explicit
 `maxRetriesPerRequest: 20` — rate-limited endpoints have no catch around the
 storage INCR, so they stay slow-but-successful across a failover window
 instead of failing to 500s. `RedisConnectionManager` attaches
@@ -482,8 +474,8 @@ structured error handlers (one warn per failure streak, reset on reconnect)
 to the two long-lived clients; the pub/sub subscribers created through
 `duplicate()` carry their own handlers at the creation sites. An
 application-level PING is available behind `REDIS_PING_INTERVAL_MS`
-(default off — kernel keepalive already prevents idle drops; enabling adds
-one PING per client per interval). The socket.io gateway/emitter duplicates
+(unset or `0` disables it; `1` through `2147483647` sends one PING per
+client per interval in milliseconds). The socket.io gateway/emitter duplicates
 override `maxRetriesPerRequest: null` and `enableAutoPipelining: false`
 (`SOCKET_IO_REDIS_CLIENT_OPTIONS`): their publishes are fire-and-forget, and
 a rejected publish would be an unhandled rejection (fatal on Node >= 15) —

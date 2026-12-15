@@ -20,8 +20,6 @@ export type SyncState = typeof SYNC_AGAIN | typeof DONT_SYNC_AGAIN
 export type BoxActionResult = { syncState: SyncState; runnerApiVersion?: string }
 export type BoxActionContext = { lockCode: LockCode; request?: BoxStateRequest }
 
-export class CreateLockReadError extends Error {}
-
 @Injectable()
 export abstract class BoxAction {
   protected readonly logger = new Logger(BoxAction.name)
@@ -46,13 +44,7 @@ export abstract class BoxAction {
   ) {
     //  check if the lock code is still valid
     const lockKey = getStateChangeLockKey(box.id)
-    let currentLockCode: LockCode | null
-    try {
-      currentLockCode = await this.redisLockProvider.getCode(lockKey)
-    } catch (error) {
-      if (state !== BoxState.CREATING) throw error
-      throw new CreateLockReadError(`Could not verify the create lock for box ${box.id}`, { cause: error })
-    }
+    const currentLockCode = await this.redisLockProvider.getCode(lockKey)
 
     if (currentLockCode === null) {
       this.logger.warn(

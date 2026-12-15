@@ -6,6 +6,28 @@
 
 import { TypedConfigService } from './typed-config.service'
 
+describe('REDIS_PING_INTERVAL_MS', () => {
+  const original = process.env.REDIS_PING_INTERVAL_MS
+  afterEach(() => {
+    if (original === undefined) delete process.env.REDIS_PING_INTERVAL_MS
+    else process.env.REDIS_PING_INTERVAL_MS = original
+  })
+
+  function interval(value: string): number {
+    process.env.REDIS_PING_INTERVAL_MS = value
+    jest.resetModules()
+    return require('./configuration').configuration.redis.pingIntervalMs
+  }
+
+  it.each([0, 1, 2_147_483_647])('accepts %i', (value) => {
+    expect(interval(String(value))).toBe(value)
+  })
+
+  it.each(['-1', '1.5', '10ms', '2147483648'])('rejects %s before starting the timer', (value) => {
+    expect(() => interval(value)).toThrow('REDIS_PING_INTERVAL_MS')
+  })
+})
+
 describe('TypedConfigService', () => {
   function buildService(values: Record<string, unknown>) {
     const configService = {

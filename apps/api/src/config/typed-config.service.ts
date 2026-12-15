@@ -167,17 +167,10 @@ export class TypedConfigService {
    *
    * Connection-management defaults (inherited by every instance built from
    * this — business, throttler, the TypeORM cache client and `duplicate()`s):
-   * `keepAlive` arms kernel TCP probes so LB/NAT idle drops cannot strand a
-   * silently-dead connection and half-open sockets surface as errors within
-   * ~10-40s instead of on a command's multi-minute retransmission timeout;
-   * `maxRetriesPerRequest` bounds how long a command issued during an outage
-   * rides the reconnect queue before callers' deadline/catch paths see it
-   * (ioredis default 20 first flushes queued commands on the 21st reconnect:
-   * ~11.5s of reset-type outage, minutes in black-hole scenarios). 8 flushes
-   * at ~2.3s — wide enough to ride a multi-second STANDARD_HA failover,
-   * short enough that callers never wait minutes. The bound counts reconnect
-   * attempts, so it applies to reset-type outages; a connected-but-silent
-   * Redis generates none and is bounded by the keepalive probes instead.
+   * `keepAlive` probes the TCP peer. Detection of a dead link depends on
+   * the platform. `maxRetriesPerRequest` limits reconnect attempts, not
+   * elapsed time. If the peer still acknowledges TCP traffic but Redis
+   * stops answering commands, callers need an application-level deadline.
    * Callers override per need — the throttler keeps 20, the socket.io
    * duplicates take null (they must never reject) and drop auto-pipelining.
    * @param overrides Optional overrides for the Redis configuration
