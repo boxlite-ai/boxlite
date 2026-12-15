@@ -1675,21 +1675,38 @@ An idle stopped Box keeps its public ID and organization. The source captures
 a disk archive under `CHECKPOINT_ARCHIVE_PREFIX`. A compatible v2 Runner in
 the same region verifies the archive and restores it under that ID.
 
-The API
-changes ownership after validating the target receipt and the source Box stamp.
+For Box X on Runner A, the API checks the import receipt and the source Box
+stamp before switching ownership to Runner B.
+
+```text
+A owns X when the API starts the migration
+  │
+  ├─ EXPORT_BOX ──▶ A uploads the stopped disk to shared storage
+  │                 A returns the archive receipt to the API
+  └─ IMPORT_BOX ──▶ B downloads, verifies and restores the disk
+                    │
+                    ▼
+            API checks B's result, eligibility and X's source state
+              ├─ Verified success, unchanged source ─▶ Switch X to B
+              │  A discards the old disk and archive, even if drain was canceled
+              ├─ Retryable failure, drain active ────▶ Retry on B
+              └─ Invalid receipt, changed source or failure after cancellation
+                 └─▶ Preserve the user's source state
+                     B removes the candidate, then A removes the archive
+```
 
 Running Boxes wait for their normal stop. Volumes, secrets, unavailable storage
 and a missing target leave the Box on its source.
 
-This internal transfer works
-with the tenant checkpoint endpoint disabled and consumes no checkpoint quota.
+The transfer works with the tenant checkpoint endpoint disabled and consumes
+no checkpoint quota.
 
-Set `draining` to `false` to cancel. An import already dispatched can commit
-after cancellation. If it fails, the API rolls back the candidate.
+Set `draining` to `false` to cancel. If the API already dispatched the import,
+it still accepts a verified success. A failed import after cancellation
+triggers rollback.
 
-Starting or deleting the source Box before cutover causes
-rollback. The source remains assigned until commit and remains available for
-cleanup until its captured disk and archive have been reclaimed.
+Starting or deleting X on A before the switch triggers rollback. After a
+successful switch, A stays available until it reclaims the old disk and archive.
 
 Before switching protocol versions, cancel active drains, let all migration
 jobs and cleanup finish, and stop old migration workers. The schema migration
