@@ -666,6 +666,10 @@ impl WorkerRuntime for StuckRuntime {
 
     fn cancel_prepare(&self, _slot: SlotId) {}
 
+    fn pending_kicks(&self, _slot: SlotId) -> Result<u32, crate::virtio::SnapshotError> {
+        Err(crate::virtio::SnapshotError::Unsupported)
+    }
+
     fn shutdown(&self) -> Result<(), ShutdownError> {
         self.shutdowns.fetch_add(1, Ordering::SeqCst);
         Err(ShutdownError::Join(io::Error::from(

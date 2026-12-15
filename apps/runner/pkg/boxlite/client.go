@@ -535,7 +535,17 @@ func (c *Client) Create(ctx context.Context, boxDto dto.CreateBoxDTO) (string, s
 		opts = append(opts, boxlite.WithDiskSize(int(boxDto.StorageQuota)))
 	}
 
-	for k, v := range boxDto.Env {
+	// Resolve the internal bind before any user volume side effects.
+	openCode, err := openCodeMount("/", 0, boxDto.Volumes)
+	if err != nil {
+		return "", "", err
+	}
+	env := boxDto.Env
+	if openCode != nil {
+		opts = append(opts, openCode)
+		env = openCodeEnv(boxDto)
+	}
+	for k, v := range env {
 		opts = append(opts, boxlite.WithEnv(k, v))
 	}
 	for k, v := range boxRuntimeEnv(ctx, boxDto) {

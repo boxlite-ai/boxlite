@@ -27,19 +27,20 @@
 
 use std::{
     io,
+    panic::{self, AssertUnwindSafe},
     sync::{Arc, Mutex},
 };
 
 use serde::{Deserialize, Serialize};
-use virtio_queue::{Queue, QueueT};
-use vm_memory::{GuestAddress, GuestAddressSpace};
+use virtio_queue::{Queue, QueueState, QueueT};
+use vm_memory::GuestAddress;
 
 use super::{
     ActivationContext, DeviceContext, DeviceError, DeviceSnapshot, DeviceSpec, MAX_CONFIG_LEN,
     MAX_QUEUES, NEEDS_RESET, RestoreContext, SnapshotError, SnapshotSupport, VirtioDevice,
     VirtioInterrupt, WorkerContext, WorkerControl,
     interrupt::{MmioInterrupt, MmioInterruptState},
-    queue::{VIRTIO_F_EVENT_IDX, VIRTIO_F_INDIRECT_DESC, VirtQueues},
+    queue::{QueueSnapshot, VIRTIO_F_EVENT_IDX, VIRTIO_F_INDIRECT_DESC, VirtQueues},
 };
 use crate::{
     bus::BusDevice,
@@ -237,6 +238,15 @@ pub(crate) struct QueueConfig {
     pub(crate) ready: u32,
 }
 
+/// Queue state carried by [`MmioTransportState`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum TransportQueues {
+    /// Staged MMIO queue registers before `DRIVER_OK`.
+    Config(Vec<QueueConfig>),
+    /// Canonical active queue state owned by the device after `DRIVER_OK`.
+    Active(Vec<QueueSnapshot>),
+}
+
 /// Serializable snapshot of [`MmioTransport`] and its active device state.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct MmioTransportState {
@@ -247,7 +257,7 @@ pub(crate) struct MmioTransportState {
     pub(crate) features_ok: bool,
     pub(crate) active: bool,
     pub(crate) queue_sel: u32,
-    pub(crate) queues: Vec<QueueConfig>,
+    pub(crate) queues: TransportQueues,
     pub(crate) interrupt: MmioInterruptState,
     pub(crate) pending_kicks: u32,
     pub(crate) device: Option<DeviceSnapshot>,
@@ -266,6 +276,7 @@ pub(crate) struct MmioTransport {
     driver_features: u64,
     features_ok: bool,
     active: bool,
+    pristine: bool,
     queue_sel: u32,
     queues: Vec<QueueConfig>,
 }
@@ -320,6 +331,7 @@ impl MmioTransport {
             driver_features: 0,
             features_ok: false,
             active: false,
+            pristine: true,
             queue_sel: 0,
             queues,
         })
@@ -337,23 +349,33 @@ impl MmioTransport {
             return Err(SnapshotError::Unsupported);
         }
         let interrupt = self.interrupt.save_state();
-        let device = if !self.active {
+        let (queues, pending_kicks, device) = if self.active {
+            if interrupt.device_status & (FAILED | NEEDS_RESET) != 0 {
+                return Err(SnapshotError::InvalidState(
+                    "active device needs reset or failed",
+                ));
+            }
+            let pending_kicks = self.worker.pending_kicks()?;
+            let saved = {
+                let guard = self
+                    .device
+                    .lock()
+                    .map_err(|_| SnapshotError::InvalidState("virtio device lock is poisoned"))?;
+                guard.save_state()?
+            };
+            self.validate_saved_queues(&saved.queues)?;
+            (
+                TransportQueues::Active(saved.queues),
+                pending_kicks,
+                Some(saved.device),
+            )
+        } else {
             if self.device_requires_activation()? {
                 return Err(SnapshotError::InvalidState(
                     "inactive device requires activation to snapshot",
                 ));
             }
-            None
-        } else if interrupt.device_status & (FAILED | NEEDS_RESET) != 0 {
-            return Err(SnapshotError::InvalidState(
-                "active device needs reset or failed",
-            ));
-        } else {
-            let guard = self
-                .device
-                .lock()
-                .map_err(|_| SnapshotError::InvalidState("virtio device lock is poisoned"))?;
-            Some(guard.save_state()?)
+            (TransportQueues::Config(self.queues.clone()), 0, None)
         };
         Ok(MmioTransportState {
             device_id: self.spec.device_id,
@@ -363,28 +385,25 @@ impl MmioTransport {
             features_ok: self.features_ok,
             active: self.active,
             queue_sel: self.queue_sel,
-            queues: self.queues.clone(),
+            queues,
             interrupt,
-            pending_kicks: if self.active {
-                self.worker.pending_kicks()
-            } else {
-                0
-            },
+            pending_kicks,
             device,
         })
     }
 
     /// Restores the transport (and active device) from a saved snapshot.
     ///
-    /// Requires the transport to be in its cold reset state. If preparation,
-    /// interrupt/device restoration, or worker startup fails, worker preparation
+    /// Requires the transport and its interrupt handle to be in their initial
+    /// unused cold state. If preparation, interrupt/device restoration
+    /// (including a device panic), or worker startup fails, worker preparation
     /// and interrupt registers are rolled back and device reset is attempted on
     /// a best-effort basis.
     pub(crate) fn restore_state(
         &mut self,
         mut state: MmioTransportState,
     ) -> std::result::Result<(), SnapshotError> {
-        self.validate_restore(&state)?;
+        let restored_queues = self.validate_restore(&state)?;
 
         if !state.active {
             if self.device_requires_activation()? {
@@ -400,17 +419,21 @@ impl MmioTransport {
                     .set_features(negotiated)
                     .map_err(|_| SnapshotError::InvalidState("device rejected features"))?;
             }
-            self.interrupt.restore_state(state.interrupt)?;
+            if let Err(error) = self.interrupt.restore_state(state.interrupt) {
+                if state.features_ok {
+                    self.best_effort_device_reset();
+                }
+                return Err(error);
+            }
             self.commit_restored_fields(state, false);
             return Ok(());
         }
 
+        let queues = restored_queues.expect("validated active restore provides queues");
         let snapshot = state.device.take().ok_or(SnapshotError::InvalidState(
             "active transport requires device snapshot",
         ))?;
         let negotiated = state.driver_features & self.spec.features & !VIRTIO_F_VERSION_1;
-        let event_idx = state.driver_features & VIRTIO_F_EVENT_IDX != 0;
-        let indirect = state.driver_features & VIRTIO_F_INDIRECT_DESC != 0;
 
         self.device
             .lock()
@@ -427,6 +450,7 @@ impl MmioTransport {
         };
 
         let prev_interrupt = self.interrupt.save_state();
+        let prev_pristine = self.interrupt.is_pristine();
         if let Err(error) = self.interrupt.restore_state(state.interrupt) {
             self.worker.cancel_prepare();
             self.best_effort_device_reset();
@@ -435,30 +459,34 @@ impl MmioTransport {
 
         let ctx = RestoreContext {
             memory: self.memory.clone(),
+            queues,
             interrupt: Arc::clone(&self.interrupt) as Arc<dyn VirtioInterrupt>,
             events: worker.events,
             waker: worker.waker,
             sender: self.sender.clone(),
-            event_idx,
-            indirect,
         };
 
-        let restore_result = self
-            .device
-            .lock()
-            .map_err(|_| SnapshotError::InvalidState("virtio device lock is poisoned"))
-            .and_then(|mut device| {
-                device
-                    .restore_state(snapshot, ctx)
-                    .map_err(SnapshotError::Device)
-            });
+        // Keep the device lock inside `catch_unwind` so a panic poisons the
+        // lock without bypassing rollback of worker preparation and interrupts.
+        let restore_result = panic::catch_unwind(AssertUnwindSafe(|| {
+            let mut device = self
+                .device
+                .lock()
+                .map_err(|_| SnapshotError::InvalidState("virtio device lock is poisoned"))?;
+            device
+                .restore_state(snapshot, ctx)
+                .map_err(SnapshotError::Device)
+        }))
+        .unwrap_or(Err(SnapshotError::Device(DeviceError::Fatal(
+            "restore_state panicked",
+        ))));
         if let Err(error) = restore_result {
-            self.rollback_active_restore(prev_interrupt);
+            self.rollback_active_restore(prev_interrupt, prev_pristine);
             return Err(error);
         }
 
         if let Err(error) = self.worker.start() {
-            self.rollback_active_restore(prev_interrupt);
+            self.rollback_active_restore(prev_interrupt, prev_pristine);
             return Err(SnapshotError::Device(error));
         }
 
@@ -473,11 +501,58 @@ impl MmioTransport {
         Ok(())
     }
 
+    fn validate_saved_queues(
+        &self,
+        queues: &[QueueSnapshot],
+    ) -> std::result::Result<(), SnapshotError> {
+        if queues.len() != self.spec.queue_max.len() {
+            return Err(SnapshotError::InvalidState(
+                "device queue snapshot count mismatch",
+            ));
+        }
+        let event_idx = self.driver_features & VIRTIO_F_EVENT_IDX != 0;
+        for (slot, (snap, cfg)) in queues.iter().zip(&self.queues).enumerate() {
+            if snap.max_size != self.spec.queue_max[slot] {
+                return Err(SnapshotError::InvalidState(
+                    "device queue snapshot max_size mismatch",
+                ));
+            }
+            if snap.event_idx_enabled != event_idx {
+                return Err(SnapshotError::InvalidState(
+                    "device queue snapshot event_idx mismatch",
+                ));
+            }
+            if snap.ready != (cfg.ready != 0) {
+                return Err(SnapshotError::InvalidState(
+                    "device queue snapshot ready mismatch",
+                ));
+            }
+            if snap.ready
+                && (u32::from(snap.size) != cfg.size
+                    || snap.desc_table != cfg.desc
+                    || snap.avail_ring != cfg.avail
+                    || snap.used_ring != cfg.used)
+            {
+                return Err(SnapshotError::InvalidState(
+                    "device queue snapshot mismatches transport state",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn validate_restore(
         &self,
         state: &MmioTransportState,
-    ) -> std::result::Result<(), SnapshotError> {
-        if self.active || self.status() != 0 || self.features_ok {
+    ) -> std::result::Result<Option<VirtQueues>, SnapshotError> {
+        if self.active
+            || !self.pristine
+            || self.status() != 0
+            || self.features_ok
+            || !self.interrupt.is_pristine()
+            || self.interrupt.interrupt_status() != 0
+            || self.interrupt.config_generation() != 0
+        {
             return Err(SnapshotError::InvalidState(
                 "transport is not in reset state",
             ));
@@ -494,12 +569,6 @@ impl MmioTransport {
         let status = state.interrupt.device_status;
         if status & !(DRIVER_STATUS_BITS | NEEDS_RESET) != 0 {
             return Err(SnapshotError::InvalidState("invalid device status bits"));
-        }
-        if state.queues.len() != self.spec.queue_max.len() {
-            return Err(SnapshotError::InvalidState("queue count mismatch"));
-        }
-        if state.queues.iter().any(|q| q.ready > 1) {
-            return Err(SnapshotError::InvalidState("invalid queue ready value"));
         }
 
         if state.features_ok {
@@ -543,46 +612,42 @@ impl MmioTransport {
                     "active transport requires device snapshot",
                 ));
             }
+            let TransportQueues::Active(ref snapshots) = state.queues else {
+                return Err(SnapshotError::InvalidState(
+                    "active transport requires active queue snapshots",
+                ));
+            };
             let mut pending = state.pending_kicks;
             while pending != 0 {
                 let index = pending.trailing_zeros() as usize;
-                if index >= state.queues.len() {
+                if index >= self.spec.queue_max.len() {
                     return Err(SnapshotError::InvalidState("invalid pending queue kicks"));
                 }
                 pending &= pending - 1;
             }
-            let memory = self.memory.memory();
-            for (slot, &max_size) in self.spec.queue_max.iter().enumerate() {
-                let q = &state.queues[slot];
-                if q.ready == 1 {
-                    let mut queue = Queue::new(max_size)
-                        .map_err(|_| SnapshotError::InvalidState("virtio queue maximum"))?;
-                    let size = u16::try_from(q.size)
-                        .map_err(|_| SnapshotError::InvalidState("virtio queue size"))?;
-                    queue
-                        .try_set_size(size)
-                        .map_err(|_| SnapshotError::InvalidState("virtio queue size"))?;
-                    if q.avail == 0 {
-                        return Err(SnapshotError::InvalidState(
-                            "virtio queue avail_ring is zero",
-                        ));
-                    }
-                    queue
-                        .try_set_desc_table_address(GuestAddress(q.desc))
-                        .map_err(|_| SnapshotError::InvalidState("virtio queue address"))?;
-                    queue
-                        .try_set_avail_ring_address(GuestAddress(q.avail))
-                        .map_err(|_| SnapshotError::InvalidState("virtio queue address"))?;
-                    queue
-                        .try_set_used_ring_address(GuestAddress(q.used))
-                        .map_err(|_| SnapshotError::InvalidState("virtio queue address"))?;
-                    queue.set_ready(true);
-                    if !queue.is_valid(&*memory) {
-                        return Err(SnapshotError::Memory);
-                    }
-                }
-            }
+            let event_idx = state.driver_features & VIRTIO_F_EVENT_IDX != 0;
+            let indirect = state.driver_features & VIRTIO_F_INDIRECT_DESC != 0;
+            let queue_states: Vec<QueueState> = snapshots.iter().copied().map(Into::into).collect();
+            let queues = VirtQueues::restore(
+                &queue_states,
+                self.spec.queue_max,
+                event_idx,
+                indirect,
+                self.memory.clone(),
+            )?;
+            Ok(Some(queues))
         } else {
+            let TransportQueues::Config(ref configs) = state.queues else {
+                return Err(SnapshotError::InvalidState(
+                    "inactive transport requires queue configs",
+                ));
+            };
+            if configs.len() != self.spec.queue_max.len() {
+                return Err(SnapshotError::InvalidState("queue count mismatch"));
+            }
+            if configs.iter().any(|q| q.ready > 1) {
+                return Err(SnapshotError::InvalidState("invalid queue ready value"));
+            }
             if state.device.is_some() {
                 return Err(SnapshotError::InvalidState(
                     "inactive transport must not contain device snapshot",
@@ -596,9 +661,8 @@ impl MmioTransport {
                     "inactive transport cannot have DRIVER_OK without FAILED or NEEDS_RESET",
                 ));
             }
+            Ok(None)
         }
-
-        Ok(())
     }
 
     fn commit_restored_fields(&mut self, state: MmioTransportState, active: bool) {
@@ -607,26 +671,47 @@ impl MmioTransport {
         self.driver_features = state.driver_features;
         self.features_ok = state.features_ok;
         self.active = active;
+        self.pristine = false;
         self.queue_sel = state.queue_sel;
-        self.queues = state.queues;
+        self.queues = match state.queues {
+            TransportQueues::Config(configs) => configs,
+            TransportQueues::Active(snapshots) => snapshots
+                .into_iter()
+                .map(|q| QueueConfig {
+                    size: u32::from(q.size),
+                    desc: q.desc_table,
+                    avail: q.avail_ring,
+                    used: q.used_ring,
+                    ready: u32::from(q.ready),
+                })
+                .collect(),
+        };
     }
 
     fn best_effort_device_reset(&self) {
-        if let Ok(mut device) = self.device.lock()
-            && let Err(error) = device.reset()
-        {
-            tracing::warn!(
-                device = self.spec.name,
-                %error,
-                "best-effort virtio device reset failed during restore rollback"
-            );
+        match self.device.lock() {
+            Ok(mut device) => {
+                if let Err(error) = device.reset() {
+                    tracing::warn!(
+                        device = self.spec.name,
+                        %error,
+                        "best-effort virtio device reset failed during restore rollback"
+                    );
+                }
+            }
+            Err(_) => {
+                tracing::warn!(
+                    device = self.spec.name,
+                    "skipping best-effort virtio device reset during restore rollback because device lock is poisoned"
+                );
+            }
         }
     }
 
-    fn rollback_active_restore(&self, prev_interrupt: MmioInterruptState) {
+    fn rollback_active_restore(&self, prev_interrupt: MmioInterruptState, prev_pristine: bool) {
         self.worker.cancel_prepare();
         self.best_effort_device_reset();
-        let _ = self.interrupt.restore_state(prev_interrupt);
+        self.interrupt.rollback_state(prev_interrupt, prev_pristine);
     }
 
     /// Whether the device must be active for the transport to save or
@@ -694,6 +779,7 @@ impl MmioTransport {
 
     /// Writes one 4-byte control register.
     fn write_control(&mut self, offset: u64, value: u32) {
+        self.pristine = false;
         match offset {
             0x014 => self.device_features_sel = value,
             0x020 => self.write_driver_features(value),

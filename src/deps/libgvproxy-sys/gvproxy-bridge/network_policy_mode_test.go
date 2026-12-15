@@ -59,27 +59,22 @@ func TestOutboundModeNICFailureBlocksTCP(t *testing.T) {
 	cfg := testGvproxyConfig()
 	tap := startNetwork(t, []string{cfg.HostIP})
 	listener, port := listenTCP(t)
-	accepted := make(chan struct{}, 2)
+	accepted := make(chan net.Conn, 2)
 	go func() {
 		for {
 			conn, err := listener.Accept()
 			if err != nil {
 				return
 			}
-			_ = conn.Close()
-			accepted <- struct{}{}
+			accepted <- conn
 		}
 	}()
-	tap.send(t, tcpSynFrame(t, cfg.HostIP, port))
-	select {
-	case <-accepted:
-	case <-time.After(forwardWindow):
-		t.Fatal("allowed TCP control did not reach its listener")
-	}
+	assertTCPForwarded(t, startGuestStack(t, tap, cfg), cfg.HostIP, port, accepted)
 	failDisableNIC(t, tap)
 	tap.send(t, tcpSynFrame(t, unlistedIP, port))
 	select {
-	case <-accepted:
+	case conn := <-accepted:
+		_ = conn.Close()
 		t.Fatal("TCP reached upstream after failed NIC suspension")
 	case <-time.After(forwardWindow):
 	}

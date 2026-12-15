@@ -1150,7 +1150,9 @@ fn activation_requires_three_ready_queues_and_preserves_the_active_backend() {
 
 #[test]
 fn quiesce_keeps_event_buffers_and_a_bad_envelope_cannot_restore() {
-    use crate::virtio::{DeviceSnapshot, RestoreContext, SnapshotError, SnapshotSupport};
+    use crate::virtio::{
+        DeviceSnapshot, RestoreContext, SnapshotError, SnapshotSupport, queue::VirtQueues,
+    };
     let mut h = Harness::new(vec![]);
     let mut event = Driver::new(2);
     event.submit(&h.memory, &[], true, 4);
@@ -1184,12 +1186,22 @@ fn quiesce_keeps_event_buffers_and_a_bad_envelope_cannot_restore() {
                 },
                 RestoreContext {
                     memory: h.memory.clone().into(),
+                    queues: VirtQueues::prepare(
+                        vec![
+                            Queue::new(256).unwrap(),
+                            Queue::new(256).unwrap(),
+                            Queue::new(256).unwrap(),
+                        ],
+                        &[256, 256, 256],
+                        false,
+                        false,
+                        h.memory.clone().into(),
+                    )
+                    .unwrap(),
                     interrupt: h.interrupt.clone(),
                     events: h.registrar.clone(),
                     waker: Arc::new(|| {}),
                     sender: EventLoop::new().unwrap().sender(),
-                    event_idx: false,
-                    indirect: false,
                 },
             ),
             Err(DeviceError::NeedsReset(if active {

@@ -50,6 +50,17 @@ CLI matrix and both authentication modes, is in
 
 ## What the suite verifies
 
+### Managed volume subpath failures
+
+`cases/test_volumes.py` checks that Box creation returns HTTP 400 for
+two invalid volume subpaths. Each case remounts the volume root after
+rejection to check the stored data.
+
+| Subpath | Required diagnostic | Check after remount |
+| --- | --- | --- |
+| Missing directory on a read-only mount | `VOLUME_SUBPATH_NOT_FOUND` | The missing path and its parent remain absent. |
+| Regular file | `VOLUME_SUBPATH_INVALID` | The file still contains the original data. |
+
 ### Managed checkpoints
 
 `cases/test_checkpoints.py` exercises stopped-source export and upload, source deletion and

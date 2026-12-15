@@ -20,7 +20,7 @@ use crate::{
     memory::GuestMemoryMmap,
     virtio::{
         ActivationContext, DeviceError, DeviceEvent, EventError, EventRegistrar, EventSource,
-        SourceId, VirtioDevice, VirtioInterrupt,
+        RestoreContext, SourceId, VirtioDevice, VirtioInterrupt,
         fs::{Share, device::Fs, fuse::*},
         queue::{VIRTIO_F_EVENT_IDX, VirtQueues},
     },
@@ -946,4 +946,39 @@ fn fs_device_successful_batches_still_honor_interrupt_suppression() {
     guest.memory.write_obj(2u16.to_le(), used_event).unwrap();
     guest.lookup(ROOT_ID, b"shared\0");
     assert_eq!(guest.interrupt.interrupt_status(), 1);
+}
+
+#[test]
+fn fs_device_restore_rejects_diverged_queue_cursors() {
+    let mut guest = Guest::new(Vec::new());
+    guest.device.quiesce().unwrap();
+    let mut saved = guest.device.save_state().unwrap();
+    saved.queues[1].next_avail = saved.queues[1].next_avail.wrapping_add(1);
+    let states: Vec<_> = saved.queues.into_iter().map(Into::into).collect();
+    let queues = VirtQueues::restore(
+        &states,
+        &[SIZE, SIZE],
+        false,
+        false,
+        Arc::clone(&guest.memory).into(),
+    )
+    .unwrap();
+    let mut restored = Fs::restoring("boxlite", Vec::new()).unwrap();
+    assert_eq!(
+        restored.restore_state(
+            saved.device,
+            RestoreContext {
+                memory: Arc::clone(&guest.memory).into(),
+                queues,
+                interrupt: guest.interrupt.clone(),
+                events: Arc::new(Registrar),
+                waker: Arc::new(|| {}),
+                sender: EventLoop::new().unwrap().sender(),
+            },
+        ),
+        Err(DeviceError::NeedsReset(
+            "virtio-fs snapshot queue indices diverge"
+        ))
+    );
+    assert!(!restored.filesystem().is_frozen());
 }

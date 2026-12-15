@@ -21,7 +21,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use virtio_queue::{Queue, QueueT};
+use virtio_queue::{Queue, QueueState, QueueT};
 use vm_memory::GuestAddress;
 
 pub(crate) const MACS: [[u8; 6]; 2] = [[0x5a, 0x94, 0xef, 0xe4, 0x0c, 0xee], [0x02, 1, 2, 3, 4, 5]];
@@ -950,6 +950,9 @@ fn upstream_mmio_negotiates_and_queues_net_work_for_later_dispatch() {
             Ok(())
         }
         fn cancel_prepare(&self) {}
+        fn pending_kicks(&self) -> Result<u32, SnapshotError> {
+            Err(SnapshotError::Unsupported)
+        }
     }
     fn write(transport: &mut MmioTransport, offset: u64, value: u32) {
         transport.write(offset, &value.to_le_bytes());
@@ -1098,29 +1101,32 @@ fn restore_refuses_diverged_rx_and_tx_cursors() {
     let (mut h, _peer) = Harness::connected();
     h.rx(0, 100);
     let saved = h.net.save_state().unwrap();
-    let (snapshot, _) = postcard::take_from_bytes::<NetSnapshot>(&saved.payload).unwrap();
     let path = SocketPath::new();
     let _listener = UnixListener::bind(&path.0).unwrap();
 
     let results = [RX, TX].map(|queue| {
-        let mut snapshot = snapshot.clone();
-        snapshot.queues[queue].next_avail = snapshot.queues[queue].next_used.wrapping_add(1);
-        let state = DeviceSnapshot {
-            payload: postcard::to_allocvec(&snapshot).unwrap(),
-            ..saved.clone()
-        };
+        let mut states: Vec<QueueState> =
+            saved.queues.iter().cloned().map(QueueState::from).collect();
+        states[queue].next_avail = states[queue].next_used.wrapping_add(1);
+        let queues = VirtQueues::restore(
+            &states,
+            SPEC.queue_max,
+            false,
+            false,
+            h.memory.clone().into(),
+        )
+        .unwrap();
         let mut target = Net::new(path.0.clone(), MACS[0]);
         target.set_features(FEATURES).unwrap();
         target.restore_state(
-            state,
+            saved.device.clone(),
             RestoreContext {
                 memory: h.memory.clone().into(),
+                queues,
                 interrupt: h.interrupt.clone(),
                 events: Arc::new(Registrar::new()),
                 waker: Arc::new(|| {}),
                 sender: h._event_loop.sender(),
-                event_idx: false,
-                indirect: false,
             },
         )
     });

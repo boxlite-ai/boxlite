@@ -672,7 +672,8 @@ scenario can be traced directly to its source contract.
 | Missing OpenCode binary | `ErrExecution` identifies the required version |
 | User-owned ready or frozen service | Refuse takeover; preserve the service URL and PID |
 | Stale service registration | Recover the service without signalling the unrelated PID |
-| Environment reads and questions | `.env.example` is readable, `.env`/`.env.local` stay secret, denied questions do not block later work |
+| Environment reads and questions | `.env.example` is readable, `.env` and `.env.local` stay secret, and answering a pending question lets the turn finish |
+| Steering | OpenCode accepts default steering on an active turn and rejects an explicit steering idempotency key |
 | Frozen BoxLite service | Report unresponsiveness; after thawing, reuse its PID |
 | Remote service configuration | Refuse local startup and leave no local registration |
 | Delivered binary outside the image PATH | Agent runs from a read-only mount without adding an image executable |

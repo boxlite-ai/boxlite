@@ -21,7 +21,6 @@ use crate::virtio::fs::filesystem::{
 use crate::virtio::fs::{
     AggregateFs, RestoreExport, Share, insert_aggregate, lookup_aggregate, remove_aggregate, state,
 };
-use crate::virtio::queue::QueueSnapshot;
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 struct Directory(PathBuf);
@@ -2218,11 +2217,7 @@ fn snapshot_skips_the_identities_of_a_removed_export() {
     let session = fs
         .export_state("snapshot", (true, FsOptions::DO_READDIRPLUS.bits()))
         .unwrap();
-    state::encode(&state::FsSnapshot {
-        session: session.clone(),
-        queues: vec![QueueSnapshot::default(); 2],
-    })
-    .unwrap();
+    state::encode(&session).unwrap();
     assert!(
         session
             .identities
@@ -2250,14 +2245,10 @@ fn snapshot_accepts_a_new_mount_identity_after_cold_restore() {
     assert_eq!(remembered.identity, child.attr.st_ino);
     // Model a snapshot from another mount without requiring mount privileges.
     remembered.mount_id += 1;
-    let first = state::encode(&state::FsSnapshot {
-        session: saved,
-        queues: vec![QueueSnapshot::default(); 2],
-    })
-    .unwrap();
+    let first = state::encode(&saved).unwrap();
     let saved = state::decode(&first, "snapshot").unwrap();
     let restored = AggregateFs::restore(
-        &saved.session,
+        &saved,
         vec![RestoreExport {
             name: "share".into(),
             directory: File::open(&dir.0).unwrap(),
@@ -2269,7 +2260,7 @@ fn snapshot_accepts_a_new_mount_identity_after_cold_restore() {
     assert_ne!(reopened.attr.st_ino, child.attr.st_ino);
     restored.freeze();
     let session = restored.export_state("snapshot", (true, 0)).unwrap();
-    state::encode(&state::FsSnapshot { session, ..saved }).unwrap();
+    state::encode(&session).unwrap();
 }
 
 #[test]
@@ -2281,16 +2272,12 @@ fn second_snapshot_preserves_stale_and_live_nodes_for_a_renamed_file() {
     let old = fs.lookup(ctx(), root, c"old").unwrap();
     let handle = open(&fs, old.inode, libc::O_RDONLY);
     fs.freeze();
-    let first = state::encode(&state::FsSnapshot {
-        session: fs.export_state("snapshot", (true, 0)).unwrap(),
-        queues: vec![QueueSnapshot::default(); 2],
-    })
-    .unwrap();
+    let first = state::encode(&fs.export_state("snapshot", (true, 0)).unwrap()).unwrap();
 
     fs::rename(dir.0.join("old"), dir.0.join("new")).unwrap();
     let saved = state::decode(&first, "snapshot").unwrap();
     let restored = AggregateFs::restore(
-        &saved.session,
+        &saved,
         vec![RestoreExport {
             name: "seed".into(),
             directory: File::open(&dir.0).unwrap(),
@@ -2305,7 +2292,7 @@ fn second_snapshot_preserves_stale_and_live_nodes_for_a_renamed_file() {
 
     restored.freeze();
     let session = restored.export_state("snapshot", (true, 0)).unwrap();
-    state::encode(&state::FsSnapshot { session, ..saved }).unwrap();
+    state::encode(&session).unwrap();
 }
 
 #[test]
@@ -2320,17 +2307,13 @@ fn second_snapshot_preserves_live_aliases_after_mount_ids_change() {
     let b = fs.lookup(ctx(), root, c"mount-b").unwrap();
     assert_ne!(a.attr.st_ino, b.attr.st_ino);
     fs.freeze();
-    let first = state::encode(&state::FsSnapshot {
-        session: fs.export_state("snapshot", (true, 0)).unwrap(),
-        queues: vec![QueueSnapshot::default(); 2],
-    })
-    .unwrap();
+    let first = state::encode(&fs.export_state("snapshot", (true, 0)).unwrap()).unwrap();
     let saved = state::decode(&first, "snapshot").unwrap();
 
     for mount_b in [102, 100] {
         super::linux_tests::set_mount_ids([("mount-a", 101), ("mount-b", mount_b)]);
         let restored = AggregateFs::restore(
-            &saved.session,
+            &saved,
             vec![RestoreExport {
                 name: "seed".into(),
                 directory: File::open(&dir.0).unwrap(),
@@ -2348,11 +2331,7 @@ fn second_snapshot_preserves_live_aliases_after_mount_ids_change() {
         );
         restored.freeze();
         let session = restored.export_state("snapshot", (true, 0)).unwrap();
-        state::encode(&state::FsSnapshot {
-            session,
-            queues: saved.queues.clone(),
-        })
-        .unwrap();
+        state::encode(&session).unwrap();
     }
 }
 
@@ -2366,12 +2345,8 @@ fn snapshot_rejects_duplicate_visible_inodes_without_identity_rows() {
     let first = fs.lookup(ctx(), root, c"first").unwrap();
     let second = fs.lookup(ctx(), root, c"second").unwrap();
     fs.freeze();
-    let mut session = fs.export_state("snapshot", (true, 0)).unwrap();
-    session.identities.clear();
-    let valid = state::FsSnapshot {
-        session,
-        queues: vec![QueueSnapshot::default(); 2],
-    };
+    let mut valid = fs.export_state("snapshot", (true, 0)).unwrap();
+    valid.identities.clear();
     let envelope = state::encode(&valid).unwrap();
     let root_identity = fs.getattr(ctx(), root, None).unwrap().0.st_ino;
     let mut accepted = Vec::new();
@@ -2382,7 +2357,6 @@ fn snapshot_rejects_duplicate_visible_inodes_without_identity_rows() {
     ] {
         let mut invalid = valid.clone();
         invalid
-            .session
             .nodes
             .iter_mut()
             .find(|node| node.node == node_number)
@@ -2390,7 +2364,6 @@ fn snapshot_rejects_duplicate_visible_inodes_without_identity_rows() {
             .identity = duplicate;
         if export_root {
             invalid
-                .session
                 .exports
                 .iter_mut()
                 .find(|export| export.root == node_number)
@@ -2409,23 +2382,6 @@ fn snapshot_rejects_duplicate_visible_inodes_without_identity_rows() {
         accepted.is_empty(),
         "duplicate identities accepted for {accepted:?}"
     );
-}
-
-#[test]
-fn snapshot_rejects_diverged_queue_cursors() {
-    let fs = AggregateFs::new(Vec::new()).unwrap();
-    fs.freeze();
-    let mut saved = state::FsSnapshot {
-        session: fs.export_state("snapshot", (true, 0)).unwrap(),
-        queues: vec![QueueSnapshot::default(); 2],
-    };
-    let valid = state::encode(&saved).unwrap();
-    saved.queues[1].next_avail += 1;
-    let invalid = crate::virtio::DeviceSnapshot {
-        payload: postcard::to_allocvec(&saved).unwrap(),
-        ..valid
-    };
-    assert!(state::decode(&invalid, "snapshot").is_err());
 }
 
 #[test]
@@ -2460,11 +2416,7 @@ fn snapshot_restore_replaces_a_saved_identity_key_with_the_reopened_one() {
     let restored = AggregateFs::restore(&saved, directories).unwrap();
     restored.freeze();
     let session = restored.export_state("snapshot", handshake).unwrap();
-    state::encode(&state::FsSnapshot {
-        session: session.clone(),
-        queues: vec![QueueSnapshot::default(); 2],
-    })
-    .unwrap();
+    state::encode(&session).unwrap();
     assert_eq!(
         session
             .identities

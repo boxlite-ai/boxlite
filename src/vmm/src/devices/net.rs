@@ -11,7 +11,8 @@
 use crate::virtio::{
     ActivationContext, DeviceError, DeviceEvent, DeviceSnapshot, DeviceSpec, EventSource,
     FeatureError, RestoreContext, SnapshotError, SnapshotSupport, SourceId, VirtioDevice,
-    queue::{Completion, QueueSnapshot, VirtQueues},
+    VirtioDeviceSnapshot,
+    queue::{Completion, QueueSnapshot},
 };
 use mio::{Interest, Registry, Token, event::Source};
 use serde::{Deserialize, Serialize};
@@ -22,7 +23,7 @@ use std::{
     os::unix::net::UnixStream,
     path::PathBuf,
 };
-use virtio_queue::{QueueState, desc::split::Descriptor};
+use virtio_queue::desc::split::Descriptor;
 use vm_memory::{Bytes, GuestAddressSpace, GuestMemory, Permissions};
 
 const RX: usize = 0;
@@ -44,12 +45,11 @@ const SPEC: DeviceSpec = DeviceSpec {
     snapshot: SnapshotSupport::Stopped,
 };
 
-/// The queue cursors and MAC of one activated device. The gvproxy stream, a
-/// frame in flight and a partially read frame are host I/O and never saved.
+/// The MAC of one activated device. The gvproxy stream, a frame in flight
+/// and a partially read frame are host I/O and never saved.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct NetSnapshot {
     mac: [u8; 6],
-    queues: [QueueSnapshot; 2],
 }
 
 pub(crate) struct Net {
@@ -144,7 +144,7 @@ impl VirtioDevice for Net {
     /// in take order, so the pending heads are the consumed tail. A TX frame
     /// still in flight is host I/O, so it refuses the save; a partially read
     /// frame stays with the source.
-    fn save_state(&self) -> Result<DeviceSnapshot, SnapshotError> {
+    fn save_state(&self) -> Result<VirtioDeviceSnapshot, SnapshotError> {
         if self.failed {
             return Err(SnapshotError::InvalidState("net device failed"));
         }
@@ -156,19 +156,20 @@ impl VirtioDevice for Net {
         }
         let heads: Vec<u16> = active.pending[RX].iter().map(|chain| chain.head).collect();
         let states = active.ctx.queues.save_rewound(RX, &heads)?;
-        let Ok(states): Result<[QueueState; 2], _> = states.try_into() else {
+        if states.len() != 2 {
             return Err(SnapshotError::InvalidState("net queue count mismatch"));
-        };
-        let snap = NetSnapshot {
-            mac: self.mac,
-            queues: states.map(QueueSnapshot::from),
-        };
+        }
+        let queues = states.into_iter().map(QueueSnapshot::from).collect();
+        let snap = NetSnapshot { mac: self.mac };
         let payload = postcard::to_allocvec(&snap)
             .map_err(|_| SnapshotError::InvalidState("encoding net snapshot failed"))?;
-        Ok(DeviceSnapshot {
-            format: SNAPSHOT_FORMAT,
-            version: SNAPSHOT_VERSION,
-            payload,
+        Ok(VirtioDeviceSnapshot {
+            queues,
+            device: DeviceSnapshot {
+                format: SNAPSHOT_FORMAT,
+                version: SNAPSHOT_VERSION,
+                payload,
+            },
         })
     }
 
@@ -202,30 +203,16 @@ impl VirtioDevice for Net {
         if snap.mac != self.mac {
             return Err(DeviceError::NeedsReset("net snapshot MAC mismatch"));
         }
-        if snap.queues.iter().any(|q| q.next_avail != q.next_used) {
+        if (0..2).any(|i| {
+            ctx.queues
+                .state(i)
+                .is_none_or(|q| q.next_avail != q.next_used)
+        }) {
             return Err(DeviceError::NeedsReset(
                 "net snapshot queue indices diverge",
             ));
         }
-        let states = snap.queues.map(QueueState::from);
-        let queues = VirtQueues::restore(
-            &states,
-            SPEC.queue_max,
-            ctx.event_idx,
-            ctx.indirect,
-            ctx.memory.clone(),
-        )
-        .map_err(|err| match err {
-            SnapshotError::Memory => DeviceError::NeedsReset("net queue memory"),
-            SnapshotError::InvalidState(reason) => DeviceError::NeedsReset(reason),
-            SnapshotError::Device(device_err) => device_err,
-            SnapshotError::Unsupported | SnapshotError::DeferredChains { .. } => {
-                DeviceError::NeedsReset("net queue restore")
-            }
-            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-            SnapshotError::Refused(_) => DeviceError::NeedsReset("net queue restore"),
-        })?;
-        let ctx = ctx.into_activation(queues);
+        let ctx = ctx.into_activation();
         if !Self::queues_valid(&ctx) {
             return Err(DeviceError::NeedsReset(
                 "net snapshot RX/TX queue is not ready",

@@ -5,16 +5,29 @@
 //! reconnect and re-prefetch, and the refusals around them.
 
 use super::*;
+use crate::virtio::{VirtioDeviceSnapshot, queue::QueueSnapshot};
 
-fn restore_context(h: &Harness, registrar: Arc<Registrar>) -> RestoreContext {
+fn restore_context(
+    h: &Harness,
+    queues: &[QueueSnapshot],
+    registrar: Arc<Registrar>,
+) -> RestoreContext {
+    let states: Vec<QueueState> = queues.iter().cloned().map(QueueState::from).collect();
+    let queues = VirtQueues::restore(
+        &states,
+        SPEC.queue_max,
+        false,
+        false,
+        h.memory.clone().into(),
+    )
+    .unwrap();
     RestoreContext {
         memory: h.memory.clone().into(),
+        queues,
         interrupt: h.interrupt.clone(),
         events: registrar,
         waker: Arc::new(|| {}),
         sender: h._event_loop.sender(),
-        event_idx: false,
-        indirect: false,
     }
 }
 
@@ -22,7 +35,7 @@ fn restore_context(h: &Harness, registrar: Arc<Registrar>) -> RestoreContext {
 /// gvproxy peer that accepted its connection.
 fn restore_peer(
     h: &Harness,
-    saved: DeviceSnapshot,
+    saved: VirtioDeviceSnapshot,
     mac: [u8; 6],
     registrar: Arc<Registrar>,
 ) -> (Net, UnixStream) {
@@ -32,7 +45,7 @@ fn restore_peer(
     let mut device = Net::new(h.path.0.clone(), mac);
     device.set_features(FEATURES).unwrap();
     device
-        .restore_state(saved, restore_context(h, registrar))
+        .restore_state(saved.device, restore_context(h, &saved.queues, registrar))
         .unwrap();
     let peer = listener.accept().unwrap().0;
     peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
@@ -62,12 +75,12 @@ fn snapshot_saves_prefetched_rx_as_never_taken_and_the_restored_device_reconnect
 
     h.net.quiesce().unwrap();
     let saved = h.net.save_state().unwrap();
-    assert_eq!(saved.format, u32::from_le_bytes(*b"VNET"));
-    assert_eq!(saved.version, 1);
-    let (snap, _) = postcard::take_from_bytes::<NetSnapshot>(&saved.payload).unwrap();
+    assert_eq!(saved.device.format, u32::from_le_bytes(*b"VNET"));
+    assert_eq!(saved.device.version, 1);
+    let (snap, _) = postcard::take_from_bytes::<NetSnapshot>(&saved.device.payload).unwrap();
     assert_eq!(snap.mac, MACS[0]);
     assert_eq!(
-        (snap.queues[0].next_avail, snap.queues[0].next_used),
+        (saved.queues[0].next_avail, saved.queues[0].next_used),
         (1, 1)
     );
     // The live queue is untouched.
@@ -147,8 +160,9 @@ fn save_refuses_a_tx_frame_in_flight_until_the_peer_drains() {
     }
     h.net.quiesce().unwrap();
     let saved = h.net.save_state().unwrap();
-    let (snap, _) = postcard::take_from_bytes::<NetSnapshot>(&saved.payload).unwrap();
-    assert_eq!(snap.queues[1].next_avail, 256);
+    let (snap, _) = postcard::take_from_bytes::<NetSnapshot>(&saved.device.payload).unwrap();
+    assert_eq!(snap.mac, MACS[0]);
+    assert_eq!(saved.queues[1].next_avail, 256);
 }
 
 /// An inactive device refuses to save; every envelope, MAC, queue and endpoint
@@ -161,58 +175,58 @@ fn inactive_saves_and_bad_restores_are_refused_without_side_effects() {
         Err(SnapshotError::InvalidState("net device is not active"))
     );
     let valid = h.net.save_state().unwrap();
-    let (snap, _) = postcard::take_from_bytes::<NetSnapshot>(&valid.payload).unwrap();
-    let with = |snap: &NetSnapshot| DeviceSnapshot {
-        payload: postcard::to_allocvec(snap).unwrap(),
-        ..valid.clone()
-    };
-    let mut unready = snap.clone();
-    unready.queues[1].ready = false;
-    unready.queues[1].next_avail = 0;
-    unready.queues[1].next_used = 0;
-    let mut no_avail_ring = snap.clone();
-    no_avail_ring.queues[0].avail_ring = 0;
-    let cases: Vec<(DeviceSnapshot, &str)> = vec![
+    let mut unready_queues = valid.queues.clone();
+    unready_queues[1].ready = false;
+    unready_queues[1].next_avail = 0;
+    unready_queues[1].next_used = 0;
+    let cases: Vec<(DeviceSnapshot, &[QueueSnapshot], &str)> = vec![
         (
             DeviceSnapshot {
                 format: u32::from_le_bytes(*b"BAD!"),
-                ..valid.clone()
+                ..valid.device.clone()
             },
+            &valid.queues,
             "invalid net snapshot format",
         ),
         (
             DeviceSnapshot {
-                version: valid.version + 1,
-                ..valid.clone()
+                version: valid.device.version + 1,
+                ..valid.device.clone()
             },
+            &valid.queues,
             "unsupported net snapshot version",
         ),
         (
             DeviceSnapshot {
                 payload: vec![0; MAX_SNAPSHOT_PAYLOAD_LEN + 1],
-                ..valid.clone()
+                ..valid.device.clone()
             },
+            &valid.queues,
             "oversized net snapshot payload",
         ),
         (
             DeviceSnapshot {
-                payload: [valid.payload.clone(), vec![0x99]].concat(),
-                ..valid.clone()
+                payload: [valid.device.payload.clone(), vec![0x99]].concat(),
+                ..valid.device.clone()
             },
+            &valid.queues,
             "trailing bytes in net snapshot",
         ),
-        (with(&unready), "net snapshot RX/TX queue is not ready"),
-        (with(&no_avail_ring), "virtio queue avail_ring is zero"),
+        (
+            valid.device.clone(),
+            &unready_queues,
+            "net snapshot RX/TX queue is not ready",
+        ),
     ];
     let _ = fs::remove_file(&h.path.0);
     let listener = UnixListener::bind(&h.path.0).unwrap();
     listener.set_nonblocking(true).unwrap();
-    for (bad, expected_reason) in cases {
+    for (bad, queues, expected_reason) in cases {
         let registrar = Arc::new(Registrar::new());
         let mut target = Net::new(h.path.0.clone(), MACS[0]);
         target.set_features(FEATURES).unwrap();
         assert_eq!(
-            target.restore_state(bad, restore_context(&h, registrar.clone())),
+            target.restore_state(bad, restore_context(&h, queues, registrar.clone())),
             Err(DeviceError::NeedsReset(expected_reason))
         );
         assert!(target.active.is_none());
@@ -222,12 +236,32 @@ fn inactive_saves_and_bad_restores_are_refused_without_side_effects() {
         );
         assert!(registrar.state.lock().unwrap().sources.is_empty());
     }
+    // Missing avail_ring is rejected at the transport/queue restore boundary.
+    let mut no_avail_ring: Vec<QueueState> =
+        valid.queues.iter().cloned().map(QueueState::from).collect();
+    no_avail_ring[0].avail_ring = 0;
+    assert_eq!(
+        VirtQueues::restore(
+            &no_avail_ring,
+            SPEC.queue_max,
+            false,
+            false,
+            h.memory.clone().into(),
+        )
+        .err(),
+        Some(SnapshotError::InvalidState(
+            "virtio queue avail_ring is zero"
+        ))
+    );
     // A different MAC never connects to the configured gvproxy.
     let registrar = Arc::new(Registrar::new());
     let mut target = Net::new(h.path.0.clone(), MACS[1]);
     target.set_features(FEATURES).unwrap();
     assert_eq!(
-        target.restore_state(valid.clone(), restore_context(&h, registrar.clone())),
+        target.restore_state(
+            valid.device.clone(),
+            restore_context(&h, &valid.queues, registrar.clone()),
+        ),
         Err(DeviceError::NeedsReset("net snapshot MAC mismatch"))
     );
     assert!(
@@ -239,15 +273,20 @@ fn inactive_saves_and_bad_restores_are_refused_without_side_effects() {
     let mut target = Net::new(missing.0.clone(), MACS[0]);
     target.set_features(FEATURES).unwrap();
     assert_eq!(
-        target.restore_state(valid.clone(), restore_context(&h, registrar.clone())),
+        target.restore_state(
+            valid.device.clone(),
+            restore_context(&h, &valid.queues, registrar.clone()),
+        ),
         Err(DeviceError::NeedsReset("connect gvproxy"))
     );
     assert!(target.active.is_none());
     assert!(registrar.state.lock().unwrap().sources.is_empty());
     // An active device refuses a restore and keeps its own stream.
     assert_eq!(
-        h.net
-            .restore_state(valid, restore_context(&h, h.registrar.clone())),
+        h.net.restore_state(
+            valid.device,
+            restore_context(&h, &valid.queues, h.registrar.clone()),
+        ),
         Err(DeviceError::NeedsReset("net device is already active"))
     );
     assert!(h.net.active.is_some());
