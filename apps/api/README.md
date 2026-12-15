@@ -362,9 +362,9 @@ values use the 3s default. `RunnerService.invalidateRunnerCache` retires that
 runner's entry and pending read locally. Other replicas can keep a report
 for the configured TTL, which can exceed 60 seconds. For example, with a
 five-minute TTL, `runnerInfo` rejects a heartbeat older than 60 seconds
-without evicting the report. The filestore check reads the cached capability
-list directly. For read-only mounts, the v2 adapter reads the latest committed
-runner report from PostgreSQL on each mount-options probe. A cached report can
+without evicting the report. The v2 adapter reads the latest committed runner
+report from PostgreSQL for each Filestore or read-only mount check. Nested
+virtualization probes still share the cache. A cached report can
 miss a heartbeat handled by another replica and wrongly put a Box in `ERROR`.
 
 Startup migrations run inside the `dataSourceFactory` registered on `TypeOrmModule.forRootAsync`
@@ -374,7 +374,11 @@ instead of racing `CREATE INDEX CONCURRENTLY` against each other. The lock
 wait budget (`MIGRATION_LOCK_TIMEOUT_MS`, default 120s) covers the dedicated
 PostgreSQL connection handshake, probes and retry delays. The handshake is
 also limited by `DB_POOL_CONNECTION_TIMEOUT_MS` (default 5s). Neither timeout
-limits migration execution. Ending the session releases the lock. On failure
+limits migration execution. TCP keepalive probes start after 60 seconds of
+inactivity on the lock connection. Losing that session releases the lock.
+If the client reports a disconnect during migration, startup fails when the
+executor returns. This cannot cancel migrations running on a separate connection.
+On failure
 the API disconnects immediately. After successful migrations, it allows the
 same time as the handshake for a graceful close, then forces a disconnect
 and fails startup if the server stays silent.

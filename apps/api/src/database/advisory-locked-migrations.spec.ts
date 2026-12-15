@@ -40,6 +40,26 @@ describe('startup migration lock deadline', () => {
     expect(end).toHaveBeenCalledTimes(1)
     expect(await boot).toEqual(expect.objectContaining({ message: 'timeout expired' }))
     expect(DataSource.prototype.runMigrations).not.toHaveBeenCalled()
+    expect(pg.Client).toHaveBeenCalledWith(
+      expect.objectContaining({ keepAlive: true, keepAliveInitialDelayMillis: 60_000 }),
+    )
+  })
+
+  it('fails startup and closes the pool if the idle lock client disconnects during migrations', async () => {
+    const client = new pg.Client()
+    jest.spyOn(pg, 'Client').mockImplementation(() => client)
+    jest.spyOn(client, 'connect').mockImplementation(() => undefined)
+    jest.spyOn(client, 'query').mockImplementation(async () => ({ rows: [{ locked: true }] }))
+    const end = jest.spyOn(client, 'end').mockImplementation(async () => undefined)
+    const failure = new Error('lock connection lost')
+    jest.mocked(DataSource.prototype.runMigrations).mockImplementation(async () => {
+      expect(() => client.emit('error', failure)).not.toThrow()
+      return []
+    })
+
+    await expect(createAdvisoryLockedDataSource(options)).rejects.toBe(failure)
+    expect(end).toHaveBeenCalledTimes(1)
+    expect(DataSource.prototype.destroy).toHaveBeenCalledTimes(1)
   })
 
   it('forces a stalled session close after migrations without waiting for the peer', async () => {

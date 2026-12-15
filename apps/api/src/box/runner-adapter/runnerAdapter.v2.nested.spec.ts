@@ -101,28 +101,22 @@ describe('V2 optional nesting contract', () => {
     expect(repository.findOne).toHaveBeenCalledTimes(1)
   })
 
-  // The filestore check reads the same cached report, so a revoked capability
-  // becomes visible to it only through the cache retirement path.
-  it('serves assertFilestoreVolumeSupport from the cache and refuses a retired entry', async () => {
-    const { adapter, repository } = fixture({ capabilities: ['filestore'] })
-    const cache = new RunnerCapabilityCacheService()
-    Object.assign(adapter, { capabilityCache: cache })
+  it.each([true, false])('checks the database for filestore support when cached support is %s', async (cached) => {
+    const { adapter, repository } = fixture({ capabilities: cached ? ['filestore'] : [] })
+    Object.assign(adapter, { capabilityCache: new RunnerCapabilityCacheService() })
     const box = { id: 'box', volumes: [{ volumeId: 'v', filestore: { instance: 'i' } }] } as any
-
-    await adapter.assertFilestoreVolumeSupport(box)
-    await adapter.assertFilestoreVolumeSupport(box)
-    expect(repository.findOne).toHaveBeenCalledTimes(1)
-
-    cache.invalidate('runner')
+    await adapter.runnerInfo()
     repository.findOne.mockResolvedValue({
       id: 'runner',
       state: RunnerState.READY,
       lastChecked: new Date(),
-      capabilities: [],
+      capabilities: cached ? [] : ['filestore'],
     })
-    await expect(adapter.assertFilestoreVolumeSupport(box)).rejects.toMatchObject({
-      code: 'FILESTORE_CAPABILITY_MISSING',
-    })
+
+    const check = adapter.assertFilestoreVolumeSupport(box)
+    if (cached) await expect(check).rejects.toMatchObject({ code: 'FILESTORE_CAPABILITY_MISSING' })
+    else await expect(check).resolves.toBeUndefined()
+    expect(repository.findOne).toHaveBeenLastCalledWith({ where: { id: 'runner' }, cache: false })
     expect(repository.findOne).toHaveBeenCalledTimes(2)
   })
 })

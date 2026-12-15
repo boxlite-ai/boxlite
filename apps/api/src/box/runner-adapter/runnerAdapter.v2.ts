@@ -187,8 +187,8 @@ export class RunnerAdapterV2 implements RunnerAdapter {
   async assertFilestoreVolumeSupport(box: Box): Promise<void> {
     if (!box.volumes?.some((volume) => volume.filestore)) return
 
-    // Filestore support uses the cached capability list directly.
-    const runner = await this.loadRunnerReport()
+    // A stale denial can put a new Box in ERROR before any job is dispatched.
+    const runner = await this.loadRunnerReport(false)
     if (runner?.capabilities?.includes('filestore')) return
 
     const filestoreVolumes = box.volumes?.filter((volume) => volume.filestore) ?? []

@@ -80,12 +80,13 @@ CREATE INDEX CONCURRENTLY "idx_job_resource_created_at"
   ON "public"."job" ("resourceType", "resourceId", "createdAt");
 ```
 
-A `CREATE INDEX CONCURRENTLY` that fails leaves an invalid index behind; rerun
-the drop-then-create pair. Do not drop a replacement while any other
-replacement is still invalid — keep the legacy indexes until step 4 succeeds.
+A failed `CREATE INDEX CONCURRENTLY` can leave an invalid index behind. Repeat
+the drop-then-create pair for each invalid replacement, one at a time. Keep
+both legacy indexes throughout these repairs.
 
-Once **all four** replacements are valid, drop the two legacy indexes the
-migration would have removed:
+Rerun the catalog query in step 2. Only when **all four** `idx_` rows are
+present with `indisvalid = true` and `indisready = true`, drop the two legacy
+indexes:
 
 ```sql
 DROP INDEX CONCURRENTLY IF EXISTS "public"."job_runnerId_status_index";
@@ -94,9 +95,13 @@ DROP INDEX CONCURRENTLY IF EXISTS "public"."job_resourceType_resourceId_index";
 
 ## 4. Verify
 
+Rerun the `pg_index` query in step 2 after the drops. Expect exactly four
+rows, one per replacement, with both flags true. A missing replacement or
+either remaining legacy row means the repair is incomplete.
+
+Refresh the statistics and inspect a representative query:
+
 ```sql
--- All four rows must answer indisvalid = true, and the two legacy rows must
--- be gone.
 ANALYZE "public"."job";
 
 EXPLAIN (FORMAT JSON)
@@ -105,5 +110,6 @@ WHERE "resourceType" = 'BOX' AND "resourceId" = '<a-recent-box-id>'
 ORDER BY "createdAt" DESC LIMIT 1;
 ```
 
-The plan must show an index scan on `idx_job_resource_created_at`, not a
-sequential scan of `job`.
+Use the catalog result to verify the repair. PostgreSQL may prefer a sequential
+scan on a small `job` table even when `idx_job_resource_created_at` is valid.
+Evaluate the plan with representative data and current statistics.

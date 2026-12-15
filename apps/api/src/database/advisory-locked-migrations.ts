@@ -6,6 +6,7 @@
 import { Logger } from '@nestjs/common'
 import { DataSource, DataSourceOptions, Migration } from 'typeorm'
 import pg from 'pg'
+import { TCP_KEEPALIVE_IDLE_MS } from '../common/utils/database-pool-warmup'
 
 // Session-level advisory lock serializing TypeORM startup migrations across
 // Cloud Run instances of one deployment. A fresh database must still bootstrap
@@ -78,11 +79,17 @@ async function runMigrationsUnderAdvisoryLock(
   const lockTimeoutMs = readMigrationLockTimeoutMs()
   const config = lockClientConfig(dataSource, lockTimeoutMs)
   const lockClient = new pg.Client(config)
+  // Migrations use a separate connection and can succeed after the lock session dies.
+  let lockError: Error | undefined
+  lockClient.on('error', (error) => {
+    lockError ??= error
+  })
   const lockStartedAt = Date.now()
   let completed = false
   try {
     await lockClient.connect()
     const locked = await acquireMigrationLock(lockClient, lockStartedAt, lockTimeoutMs)
+    if (lockError) throw lockError
     if (!locked) {
       throw new Error(
         'Timed out waiting for the migration advisory lock; another instance is still migrating or holds a stale connection',
@@ -91,6 +98,7 @@ async function runMigrationsUnderAdvisoryLock(
     const lockWaitMs = Date.now() - lockStartedAt
     const migrationsStartedAt = Date.now()
     const executed = await dataSource.runMigrations({ transaction: 'each' })
+    if (lockError) throw lockError
     completed = true
     return { lockWaitMs, migrationsMs: Date.now() - migrationsStartedAt, executed }
   } finally {
@@ -101,7 +109,7 @@ async function runMigrationsUnderAdvisoryLock(
     } else {
       // Preserve the original failure without adding another wait on timeout.
       void lockClient.end().catch(() => undefined)
-      lockClient.connection.stream.destroy()
+      lockClient.connection?.stream?.destroy()
     }
   }
 }
@@ -116,7 +124,7 @@ async function closeLockSession(client: pg.Client, timeoutMs: number): Promise<v
       }),
     ])
   } catch (error) {
-    client.connection.stream.destroy()
+    client.connection?.stream?.destroy()
     throw error
   } finally {
     clearTimeout(timer)
@@ -165,6 +173,7 @@ function lockClientConfig(dataSource: DataSource, lockTimeoutMs: number) {
     // migration window. The pool's warmed connections carry keepAlive for the
     // same reason (database-pool-warmup.ts).
     keepAlive: true,
+    keepAliveInitialDelayMillis: TCP_KEEPALIVE_IDLE_MS,
     host: options.host,
     port: options.port,
     user: options.username,
