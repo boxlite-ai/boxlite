@@ -1054,6 +1054,7 @@ pub(crate) struct BootTimingResponse {
 fn parse_box_status(status: &str) -> BoxStatus {
     match status {
         "configured" => BoxStatus::Configured,
+        "vm_ready" => BoxStatus::VmReady,
         "running" => BoxStatus::Running,
         "stopping" => BoxStatus::Stopping,
         "stopped" => BoxStatus::Stopped,
@@ -1751,6 +1752,8 @@ mod tests {
 
         // Legacy transient statuses map to Unknown (no longer valid)
         assert_eq!(resp.to_box_info().unwrap().status, BoxStatus::Unknown);
+        resp.status = "vm_ready".to_string();
+        assert_eq!(resp.to_box_info().unwrap().status, BoxStatus::VmReady);
         resp.status = "paused".to_string();
         assert_eq!(resp.to_box_info().unwrap().status, BoxStatus::Paused);
     }

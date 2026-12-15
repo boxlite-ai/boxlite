@@ -222,6 +222,24 @@ impl PidFileReader {
         ShimPidRecord::decode(&bytes)
     }
 
+    /// Read and decode the PID file, returning `Ok(None)` only when the file
+    /// does not exist (`NotFound`). Other I/O errors and decode failures are
+    /// surfaced as `Err` so callers can distinguish a missing PID file from an
+    /// unreadable or corrupt one.
+    pub(crate) fn read_shim_if_exists(&self) -> BoxliteResult<Option<ShimPidRecord>> {
+        let bytes = match std::fs::read(&self.path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(BoxliteError::Storage(format!(
+                    "Failed to read PID file {}: {e}",
+                    self.path.display(),
+                )));
+            }
+        };
+        ShimPidRecord::decode(&bytes).map(Some)
+    }
+
     /// Keep the exact record checked against the OS so a later poll cannot
     /// silently attach to a different generation of the same PID.
     pub(crate) fn live_shim(&self) -> Option<ShimPidRecord> {

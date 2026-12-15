@@ -406,6 +406,19 @@ impl BoxBuilder {
     ) -> BoxliteResult<BuiltBox> {
         use std::time::Instant;
 
+        // Reject invalid entry states (including VmReady) before prepare_context()
+        // creates an armed CleanupGuard so a rejected call can never mark a live
+        // VmReady box as Failed or clear its PID.
+        if !matches!(
+            self.state.status,
+            BoxStatus::Configured | BoxStatus::Stopped | BoxStatus::Failed | BoxStatus::Running
+        ) {
+            return Err(BoxliteError::InvalidState(format!(
+                "Cannot initialize box in {} state",
+                self.state.status
+            )));
+        }
+
         // Reattach must remain available to stop a legacy shim. Only a new VM
         // consumes stored headers to build its proxy configuration.
         if self.state.status != BoxStatus::Running {
@@ -810,6 +823,65 @@ mod required_start_safety_tests {
                 "{status:?}: {message}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn build_rejects_vm_ready_without_marking_failed() {
+        use crate::litebox::config::ContainerRuntimeConfig;
+        use crate::runtime::{
+            id::BoxIDMint,
+            options::{BoxOptions, BoxliteOptions, RootfsSpec},
+            rt_impl::RuntimeImpl,
+            types::ContainerID,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime = RuntimeImpl::new_for_test(BoxliteOptions {
+            home_dir: tmp.path().join("runtime"),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let id = BoxIDMint::mint();
+        let config = BoxConfig {
+            id: id.clone(),
+            name: None,
+            created_at: chrono::Utc::now(),
+            container: ContainerRuntimeConfig {
+                id: ContainerID::new(),
+            },
+            options: BoxOptions {
+                rootfs: RootfsSpec::Image("alpine:latest".to_string()),
+                detach: true,
+                auto_delete: Some(0),
+                ..Default::default()
+            },
+            engine_kind: crate::vmm::VmmKind::Libkrun,
+            box_home: runtime.layout.boxes_dir().join(id.as_str()),
+        };
+        let mut state = BoxState::new();
+        state.set_status(BoxStatus::VmReady);
+        state.set_pid(Some(424242));
+        runtime.box_manager.add_box(&config, &state).unwrap();
+
+        let cached_state = Arc::new(parking_lot::RwLock::new(state.clone()));
+        let builder =
+            BoxBuilder::new(runtime.clone(), config, state, Some(cached_state.clone())).unwrap();
+        let err = builder
+            .build(false, CancellationToken::new())
+            .await
+            .err()
+            .expect("BoxBuilder::build must reject VmReady");
+        assert!(
+            matches!(err, BoxliteError::InvalidState(_)),
+            "expected InvalidState, got: {err:?}"
+        );
+
+        let (_, persisted) = runtime.box_manager.box_by_id(&id).unwrap().unwrap();
+        assert_eq!(persisted.status, BoxStatus::VmReady);
+        assert_eq!(persisted.pid, Some(424242));
+        assert_eq!(cached_state.read().status, BoxStatus::VmReady);
+        assert_eq!(cached_state.read().pid, Some(424242));
     }
 }
 

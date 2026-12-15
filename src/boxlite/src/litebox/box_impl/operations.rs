@@ -78,10 +78,11 @@ impl BoxImpl {
     pub(super) fn refresh_cached_state(&self, current: &BoxState) -> BoxliteResult<()> {
         let mut state = self.state.write();
         if self.live.initialized()
-            && current.status == BoxStatus::Running
-            && (state.status != BoxStatus::Running
-                || state.pid != current.pid
-                || state.started_at != current.started_at)
+            && (current.status == BoxStatus::VmReady
+                || (current.status == BoxStatus::Running
+                    && (state.status != BoxStatus::Running
+                        || state.pid != current.pid
+                        || state.started_at != current.started_at)))
         {
             return Err(BoxliteError::Stopped(
                 "Box handle belongs to an earlier VM; use runtime.get()".into(),

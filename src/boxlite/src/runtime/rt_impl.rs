@@ -857,7 +857,7 @@ impl RuntimeImpl {
     ///
     /// # Returns
     /// Ok(()) if all boxes stopped successfully, Err if any box failed to stop.
-    pub async fn shutdown(&self, timeout: Option<i32>) -> BoxliteResult<()> {
+    pub async fn shutdown(self: &Arc<Self>, timeout: Option<i32>) -> BoxliteResult<()> {
         // Check if already shut down (idempotent)
         if self.shutdown_token.is_cancelled() {
             return Ok(());
@@ -870,7 +870,7 @@ impl RuntimeImpl {
         self.watchers.reap_pending_exits();
 
         // Collect all active non-detached boxes
-        let active_boxes: Vec<SharedBoxImpl> = {
+        let mut active_boxes: Vec<SharedBoxImpl> = {
             let sync = self.sync_state.read().unwrap();
             sync.active_boxes_by_id
                 .values()
@@ -878,6 +878,34 @@ impl RuntimeImpl {
                 .filter(|box_impl| !box_impl.config.options.detach)
                 .collect()
         };
+
+        // Also include persisted non-detached VmReady boxes (e.g. recovered
+        // boxes whose handle was never opened or was dropped) so async
+        // shutdown() cleans them up consistently with shutdown_sync().
+        // Keep DB enumeration failures non-fatal (preserving shutdown's
+        // contract when box_state is unavailable, e.g. watcher exit reaping),
+        // while keeping sync_cleanup_pending=true so Drop/shutdown_sync retries.
+        let mut enumeration_failed = false;
+        let seen_ids: std::collections::HashSet<BoxID> =
+            active_boxes.iter().map(|b| b.id().clone()).collect();
+        match self.box_manager.all_boxes(true) {
+            Ok(persisted) => {
+                for (config, state) in persisted {
+                    if !config.options.detach
+                        && state.status == BoxStatus::VmReady
+                        && !seen_ids.contains(&config.id)
+                    {
+                        let (box_impl, _) = self.get_or_create_box_impl(config, state);
+                        active_boxes.push(box_impl);
+                    }
+                }
+            }
+            Err(error) => {
+                enumeration_failed = true;
+                self.sync_cleanup_pending.store(true, Ordering::Release);
+                tracing::warn!(error = %error, "Failed to query persisted boxes during shutdown");
+            }
+        }
 
         if active_boxes.is_empty() {
             tracing::info!("No active boxes to shutdown");
@@ -926,10 +954,13 @@ impl RuntimeImpl {
         }
 
         if errors.is_empty() {
-            self.sync_cleanup_pending.store(false, Ordering::Release);
+            if !enumeration_failed {
+                self.sync_cleanup_pending.store(false, Ordering::Release);
+            }
             tracing::info!("Runtime shutdown complete");
             Ok(())
         } else {
+            self.sync_cleanup_pending.store(true, Ordering::Release);
             Err(BoxliteError::Internal(format!(
                 "Shutdown completed with errors: {}",
                 errors.join(", ")
@@ -1007,7 +1038,7 @@ impl RuntimeImpl {
                     continue;
                 }
             };
-            if state.status != BoxStatus::Running {
+            if !matches!(state.status, BoxStatus::Running | BoxStatus::VmReady) {
                 continue;
             }
             let Some(run) = BoxRun::from_state(&state) else {
@@ -1017,6 +1048,25 @@ impl RuntimeImpl {
             if self.watchers.exit_observed(&config.id, run) || !crate::util::is_process_alive(pid) {
                 continue;
             }
+
+            let box_layout = self
+                .layout
+                .box_layout(config.id.as_str(), false)
+                .expect("box_layout is infallible");
+            let expected_start_time = if state.status == BoxStatus::VmReady {
+                let Some(verified) =
+                    crate::util::PidFileReader::at(box_layout.pid_file_path()).verified_shim()
+                else {
+                    continue;
+                };
+                let identity = verified.identity();
+                if identity.pid != pid {
+                    continue;
+                }
+                identity.start_time
+            } else {
+                None
+            };
 
             eprintln!(
                 "[boxlite] Auto-stopping non-detached box: id={}, pid={pid}",
@@ -1031,11 +1081,43 @@ impl RuntimeImpl {
             // Wait for shim to finish graceful shutdown (3s guest RPC + margin)
             let start = std::time::Instant::now();
             let timeout = std::time::Duration::from_secs(5);
+            let mut skip_cleanup = false;
             loop {
                 if !crate::util::is_process_alive(pid) {
                     break;
                 }
-                if start.elapsed() > timeout {
+                if let Some(expected_st) = expected_start_time {
+                    match crate::util::process_start_time(pid) {
+                        Some(cur) if cur == expected_st => {
+                            if start.elapsed() > timeout {
+                                eprintln!(
+                                    "[boxlite] Shim didn't exit after SIGTERM, force killing: id={}, pid={pid}",
+                                    config.id
+                                );
+                                crate::util::kill_process(pid);
+                                break;
+                            }
+                        }
+                        Some(_) => {
+                            // Original shim exited and OS reused the PID; do not SIGKILL.
+                            break;
+                        }
+                        None => {
+                            if !crate::util::is_process_alive(pid) {
+                                break;
+                            }
+                            if start.elapsed() > timeout {
+                                eprintln!(
+                                    "[boxlite] Cannot verify VmReady shim identity before timeout, skipping SIGKILL and cleanup: id={}, pid={pid}",
+                                    config.id
+                                );
+                                self.sync_cleanup_pending.store(true, Ordering::Release);
+                                skip_cleanup = true;
+                                break;
+                            }
+                        }
+                    }
+                } else if start.elapsed() > timeout {
                     eprintln!(
                         "[boxlite] Shim didn't exit after SIGTERM, force killing: id={}, pid={pid}",
                         config.id
@@ -1045,24 +1127,28 @@ impl RuntimeImpl {
                 }
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
+            if skip_cleanup {
+                continue;
+            }
 
-            let box_layout = self
-                .layout
-                .box_layout(config.id.as_str(), false)
-                .expect("box_layout is infallible");
-
-            // The third way a box dies, and it must report the exit code like the
-            // other two. `stop()` records it, and so does the live watcher — but
-            // this path is the one a *non-detached* box takes when its runtime
-            // goes away, which is every `boxlite create` + `boxlite start`. Left
-            // as a bare `mark_stop()`, it marked the box Stopped with no code, and
-            // `recover_boxes` could not backfill it afterwards (its branch only
-            // fires on a box still marked Running). `inspect .State.ExitCode`
-            // answered 0 for a command that exited 23.
-            record_main_command_exit(
-                &mut state,
-                &box_layout.container_exit_file(config.container.id.as_str()),
-            );
+            if state.status == BoxStatus::VmReady {
+                // A VmReady box has never started a container in this lifecycle,
+                // so mark it Stopped without reading any stale container exit file.
+                state.mark_stop();
+            } else {
+                // The third way a box dies, and it must report the exit code like the
+                // other two. `stop()` records it, and so does the live watcher — but
+                // this path is the one a *non-detached* box takes when its runtime
+                // goes away, which is every `boxlite create` + `boxlite start`. Left
+                // as a bare `mark_stop()`, it marked the box Stopped with no code, and
+                // `recover_boxes` could not backfill it afterwards (its branch only
+                // fires on a box still marked Running). `inspect .State.ExitCode`
+                // answered 0 for a command that exited 23.
+                record_main_command_exit(
+                    &mut state,
+                    &box_layout.container_exit_file(config.container.id.as_str()),
+                );
+            }
             let _ = self.box_manager.save_box(&config.id, &state);
 
             let _ = std::fs::remove_file(box_layout.pid_file_path());
@@ -1337,9 +1423,36 @@ impl RuntimeImpl {
                     crate::jailer::reap_box(id);
                     true
                 } else if let Some(pid) = state.pid {
-                    tracing::info!(box_id = %id, pid = pid, "Force stopping box process tree");
-                    let mut handler = ShimHandler::from_pid(pid, config.id.clone());
-                    handler.stop().is_ok()
+                    if state.status == BoxStatus::VmReady {
+                        let box_layout = self
+                            .layout
+                            .box_layout(config.id.as_str(), false)
+                            .expect("box_layout is infallible");
+                        if let Some(verified) =
+                            crate::util::PidFileReader::at(box_layout.pid_file_path())
+                                .verified_shim()
+                            && verified.identity().pid == pid
+                        {
+                            tracing::info!(
+                                box_id = %id,
+                                pid = pid,
+                                "Force stopping verified VmReady box process tree"
+                            );
+                            let mut handler = ShimHandler::from_pid(pid, config.id.clone());
+                            handler.stop().is_ok()
+                        } else {
+                            tracing::warn!(
+                                box_id = %id,
+                                pid = pid,
+                                "Skipping signal on force remove of VmReady box: shim PID not verified"
+                            );
+                            false
+                        }
+                    } else {
+                        tracing::info!(box_id = %id, pid = pid, "Force stopping box process tree");
+                        let mut handler = ShimHandler::from_pid(pid, config.id.clone());
+                        handler.stop().is_ok()
+                    }
                 } else {
                     false
                 };
@@ -1746,6 +1859,7 @@ impl RuntimeImpl {
             let original_status = state.status;
             let original_pid = state.pid;
             let original_lock_id = state.lock_id;
+            let original_started_at = state.started_at;
             if state.lock_id.is_none() {
                 let lock_id = self.lock_manager.allocate()?;
                 self.disk_lock_manager.allocate_and_retrieve(lock_id)?;
@@ -1798,6 +1912,16 @@ impl RuntimeImpl {
                             box_id = %box_id,
                             "Box crashed; marked Failed with crash report"
                         );
+                    } else if state.status == BoxStatus::VmReady {
+                        // A VmReady box has never started a container in this
+                        // lifecycle, so mark it Stopped without reading any
+                        // stale container exit file.
+                        state.mark_stop();
+                        tracing::warn!(
+                            box_id = %box_id,
+                            "VmReady shim not verifiable (file missing, process dead, or PID reuse); \
+                             marked Stopped"
+                        );
                     } else if state.status == BoxStatus::Running {
                         // A Running box whose shim is gone: the guest powered
                         // off because its main command exited (docker
@@ -1825,6 +1949,7 @@ impl RuntimeImpl {
             if state.status != original_status
                 || state.pid != original_pid
                 || state.lock_id != original_lock_id
+                || state.started_at != original_started_at
             {
                 self.box_manager.save_box(box_id, &state)?;
             }
@@ -3154,6 +3279,313 @@ mod tests {
     }
 
     #[test]
+    fn test_shutdown_sync_stops_non_detached_vm_ready_box() {
+        let (runtime, _dir) = create_test_runtime();
+        let (pid, mut child) = spawn_dummy_process();
+
+        let config = test_box_config_in_layout(false, &runtime);
+        let layout = runtime
+            .layout
+            .box_layout(config.id.as_str(), false)
+            .expect("box_layout is infallible");
+        write_pid_file_with_fingerprint(&layout.pid_file_path(), pid);
+
+        let stale_exit = layout.container_exit_file(config.container.id.as_str());
+        if let Some(parent) = stale_exit.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&stale_exit, r#"{"exit_code":42,"reason":"stale"}"#).unwrap();
+
+        let mut state = BoxState::new();
+        state.status = BoxStatus::VmReady;
+        state.pid = Some(pid);
+        runtime
+            .box_manager
+            .add_box(&config, &state)
+            .expect("Failed to add box");
+
+        runtime.shutdown_sync();
+
+        if child.try_wait().expect("Failed to check child").is_none() {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        assert!(
+            !crate::util::is_process_alive(pid),
+            "Non-detached VmReady process should be killed by shutdown_sync"
+        );
+
+        let (_, updated_state) = runtime
+            .box_manager
+            .box_by_id(&config.id)
+            .expect("Failed to query box")
+            .expect("Box should exist");
+        assert_eq!(updated_state.status, BoxStatus::Stopped);
+        assert!(updated_state.pid.is_none());
+        assert_eq!(
+            updated_state.exit_code, None,
+            "shutdown_sync on VmReady must use mark_stop() and ignore stale container exit files"
+        );
+    }
+
+    #[test]
+    fn test_shutdown_sync_does_not_kill_unrelated_vm_ready_process() {
+        let (runtime, _dir) = create_test_runtime();
+        let (pid, child) = spawn_dummy_process();
+        let mut child = ChildGuard(child);
+
+        let config = test_box_config_in_layout(false, &runtime);
+        let layout = runtime
+            .layout
+            .box_layout(config.id.as_str(), false)
+            .expect("box_layout is infallible");
+        std::fs::create_dir_all(layout.root()).expect("Failed to create box dir");
+        let wrong_start_time = crate::util::process_start_time(pid)
+            .map(|st| st.wrapping_add(1))
+            .unwrap_or(u64::MAX);
+        std::fs::write(
+            layout.pid_file_path(),
+            format!("{pid}\n{wrong_start_time}\n"),
+        )
+        .expect("Failed to write mismatched PID file");
+
+        let mut state = BoxState::new();
+        state.status = BoxStatus::VmReady;
+        state.pid = Some(pid);
+        runtime
+            .box_manager
+            .add_box(&config, &state)
+            .expect("Failed to add box");
+
+        runtime.shutdown_sync();
+
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(
+            child.0.try_wait().unwrap().is_none(),
+            "shutdown_sync on VmReady must not kill a reused PID with mismatched start_time"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_shutdown_async_stops_recovered_non_detached_vm_ready_box() {
+        let (runtime, _dir) = create_test_runtime();
+        let (pid, mut child) = spawn_dummy_process();
+
+        let config = test_box_config_in_layout(false, &runtime);
+        let layout = runtime
+            .layout
+            .box_layout(config.id.as_str(), false)
+            .expect("box_layout is infallible");
+        write_pid_file_with_fingerprint(&layout.pid_file_path(), pid);
+
+        let stale_exit = layout.container_exit_file(config.container.id.as_str());
+        if let Some(parent) = stale_exit.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&stale_exit, r#"{"exit_code":42,"reason":"stale"}"#).unwrap();
+
+        let mut state = BoxState::new();
+        state.set_status(BoxStatus::VmReady);
+        state.set_pid(Some(pid));
+        let lock_id = runtime.lock_manager.allocate().unwrap();
+        runtime
+            .disk_lock_manager
+            .allocate_and_retrieve(lock_id)
+            .unwrap();
+        state.set_lock_id(lock_id);
+        runtime
+            .box_manager
+            .add_box(&config, &state)
+            .expect("Failed to add box");
+
+        runtime.shutdown(Some(15)).await.expect("shutdown failed");
+
+        let _ = child.try_wait();
+        assert!(
+            !crate::util::is_process_alive(pid),
+            "Async shutdown() must stop recovered non-detached VmReady box"
+        );
+
+        let (_, updated_state) = runtime
+            .box_manager
+            .box_by_id(&config.id)
+            .expect("Failed to query box")
+            .expect("Box should exist");
+        assert_eq!(updated_state.status, BoxStatus::Stopped);
+        assert!(updated_state.pid.is_none());
+        assert_eq!(updated_state.exit_code, None);
+    }
+
+    #[tokio::test]
+    async fn test_shutdown_async_skips_reused_pid_on_vm_ready_box() {
+        let (runtime, _dir) = create_test_runtime();
+        let (pid, child) = spawn_dummy_process();
+        let mut child = ChildGuard(child);
+
+        let config = test_box_config_in_layout(false, &runtime);
+        let layout = runtime
+            .layout
+            .box_layout(config.id.as_str(), false)
+            .expect("box_layout is infallible");
+        std::fs::create_dir_all(layout.root()).expect("Failed to create box dir");
+        let wrong_start_time = crate::util::process_start_time(pid)
+            .map(|st| st.wrapping_add(1))
+            .unwrap_or(u64::MAX);
+        std::fs::write(
+            layout.pid_file_path(),
+            format!("{pid}\n{wrong_start_time}\n"),
+        )
+        .expect("Failed to write mismatched PID file");
+
+        let mut state = BoxState::new();
+        state.set_status(BoxStatus::VmReady);
+        state.set_pid(Some(pid));
+        let lock_id = runtime.lock_manager.allocate().unwrap();
+        runtime
+            .disk_lock_manager
+            .allocate_and_retrieve(lock_id)
+            .unwrap();
+        state.set_lock_id(lock_id);
+        runtime
+            .box_manager
+            .add_box(&config, &state)
+            .expect("Failed to add box");
+
+        runtime.shutdown(Some(15)).await.expect("shutdown failed");
+
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(
+            child.0.try_wait().unwrap().is_none(),
+            "Async shutdown() on VmReady must not kill a reused PID with mismatched start_time"
+        );
+
+        let (_, updated_state) = runtime
+            .box_manager
+            .box_by_id(&config.id)
+            .expect("Failed to query box")
+            .expect("Box should exist");
+        assert_eq!(updated_state.status, BoxStatus::Stopped);
+        assert!(updated_state.pid.is_none());
+    }
+
+    #[test]
+    fn test_shutdown_sync_skips_legacy_vm_ready_pid_file() {
+        let (runtime, _dir) = create_test_runtime();
+        let (pid, child) = spawn_dummy_process();
+        let mut child = ChildGuard(child);
+
+        let config = test_box_config_in_layout(false, &runtime);
+        let layout = runtime
+            .layout
+            .box_layout(config.id.as_str(), false)
+            .expect("box_layout is infallible");
+        std::fs::create_dir_all(layout.root()).expect("Failed to create box dir");
+        // Legacy single-line PID file without start_time fingerprint.
+        std::fs::write(layout.pid_file_path(), format!("{pid}\n"))
+            .expect("Failed to write legacy PID file");
+
+        let mut state = BoxState::new();
+        state.status = BoxStatus::VmReady;
+        state.pid = Some(pid);
+        runtime
+            .box_manager
+            .add_box(&config, &state)
+            .expect("Failed to add box");
+
+        runtime.shutdown_sync();
+
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(
+            child.0.try_wait().unwrap().is_none(),
+            "shutdown_sync on VmReady must not kill a process with a legacy PID file"
+        );
+    }
+
+    #[test]
+    fn test_force_remove_vm_ready_skips_unverified_legacy_pid() {
+        let (runtime, _dir) = create_test_runtime();
+        let (pid, child) = spawn_dummy_process();
+        let mut child = ChildGuard(child);
+
+        let config = test_box_config_in_layout(true, &runtime);
+        let layout = runtime
+            .layout
+            .box_layout(config.id.as_str(), false)
+            .expect("box_layout is infallible");
+        std::fs::create_dir_all(layout.root()).expect("Failed to create box dir");
+        std::fs::write(layout.pid_file_path(), format!("{pid}\n"))
+            .expect("Failed to write legacy PID file");
+
+        let mut state = BoxState::new();
+        state.set_status(BoxStatus::VmReady);
+        state.set_pid(Some(pid));
+        let lock_id = runtime.lock_manager.allocate().unwrap();
+        runtime
+            .disk_lock_manager
+            .allocate_and_retrieve(lock_id)
+            .unwrap();
+        state.set_lock_id(lock_id);
+        runtime
+            .box_manager
+            .add_box(&config, &state)
+            .expect("Failed to add box");
+
+        runtime
+            .remove_box_locked(&config.id, true)
+            .expect("force remove should succeed");
+
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(
+            child.0.try_wait().unwrap().is_none(),
+            "force remove on VmReady must not signal an unverified legacy PID"
+        );
+        assert!(
+            runtime.box_manager.box_by_id(&config.id).unwrap().is_none(),
+            "force removed box should be deleted from DB"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_shutdown_async_preserves_sync_cleanup_pending_on_enumeration_error() {
+        let (runtime, _dir) = create_test_runtime();
+
+        // Cache and persist a non-detached Configured box whose stop() succeeds cleanly.
+        let cached_cfg = test_box_config_in_layout(false, &runtime);
+        let mut cached_state = BoxState::new();
+        cached_state.set_status(BoxStatus::Configured);
+        let lock_id = runtime.lock_manager.allocate().unwrap();
+        runtime
+            .disk_lock_manager
+            .allocate_and_retrieve(lock_id)
+            .unwrap();
+        cached_state.set_lock_id(lock_id);
+        runtime
+            .box_manager
+            .add_box(&cached_cfg, &cached_state)
+            .expect("Failed to add cached box");
+        let (_cached_box, _) = runtime.get_or_create_box_impl(cached_cfg, cached_state);
+
+        // Corrupt a separate DB row so all_boxes(true) fails while the cached
+        // box's own stop() still reads and commits cleanly.
+        let db_path = runtime.layout.db_dir().join("boxlite.db");
+        let conn = rusqlite::Connection::open(&db_path).expect("open boxlite.db");
+        conn.execute_batch(
+            "INSERT INTO box_config (id, name, created_at, json) VALUES ('corrupt_row', NULL, 0, '{invalid');\
+             INSERT INTO box_state (id, status, pid, json) VALUES ('corrupt_row', 'vm_ready', NULL, '{invalid');",
+        )
+        .expect("insert corrupt row");
+        drop(conn);
+
+        runtime
+            .shutdown(Some(5))
+            .await
+            .expect("shutdown() should remain non-fatal when DB enumeration fails");
+        assert!(
+            runtime.sync_cleanup_pending.load(Ordering::Acquire),
+            "shutdown() must preserve sync_cleanup_pending=true when all_boxes(true) fails even if cached boxes stop cleanly"
+        );
+    }
+
+    #[test]
     fn test_shutdown_sync_skips_detached_box() {
         let (runtime, _dir) = create_test_runtime();
 
@@ -3605,6 +4037,80 @@ mod tests {
             crate::util::is_process_alive(pid),
             "Recovery must adopt, not stop, the verified live shim"
         );
+
+        drop(child);
+    }
+
+    #[test]
+    fn test_recovery_preserves_vm_ready_with_live_shim_and_stops_dead_vm_ready() {
+        let (runtime, _dir) = create_test_runtime();
+        let (pid, child) = spawn_dummy_process();
+        let child = ChildGuard(child);
+
+        // Live VmReady box stays VmReady and persists cleared started_at = None
+        // even when status, pid, and lock_id are unchanged.
+        let live_cfg = test_box_config_in_layout(false, &runtime);
+        let mut live_state = BoxState::new();
+        live_state.set_status(BoxStatus::VmReady);
+        live_state.set_pid(Some(pid));
+        live_state.set_lock_id(runtime.lock_manager.allocate().unwrap());
+        live_state.started_at = Some(chrono::Utc::now());
+        let live_layout = runtime
+            .layout
+            .box_layout(live_cfg.id.as_str(), false)
+            .expect("box_layout is infallible");
+        write_pid_file_with_fingerprint(&live_layout.pid_file_path(), pid);
+        runtime
+            .box_manager
+            .add_box(&live_cfg, &live_state)
+            .expect("Failed to add live VmReady box");
+
+        // Dead VmReady box (no PID file) transitions to Stopped via mark_stop(),
+        // ignoring any stale container exit file.
+        let dead_cfg = test_box_config_in_layout(true, &runtime);
+        std::fs::create_dir_all(&dead_cfg.box_home).expect("Failed to create dead box dir");
+        let dead_layout = runtime
+            .layout
+            .box_layout(dead_cfg.id.as_str(), false)
+            .expect("box_layout is infallible");
+        let stale_exit = dead_layout.container_exit_file(dead_cfg.container.id.as_str());
+        if let Some(parent) = stale_exit.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&stale_exit, r#"{"exit_code":42,"reason":"stale"}"#).unwrap();
+        let mut dead_state = BoxState::new();
+        dead_state.set_status(BoxStatus::VmReady);
+        dead_state.set_pid(Some(999_999));
+        runtime
+            .box_manager
+            .add_box(&dead_cfg, &dead_state)
+            .expect("Failed to add dead VmReady box");
+
+        let recovered_watchers = runtime.recover_boxes().expect("Failed to recover boxes");
+        assert!(
+            recovered_watchers
+                .iter()
+                .any(|(bx, _)| bx.id() == &live_cfg.id),
+            "Live VmReady box must be returned for exit-only watcher arming"
+        );
+
+        let (_, recovered_live) = runtime
+            .box_manager
+            .box_by_id(&live_cfg.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(recovered_live.status, BoxStatus::VmReady);
+        assert_eq!(recovered_live.pid, Some(pid));
+        assert!(recovered_live.started_at.is_none());
+
+        let (_, recovered_dead) = runtime
+            .box_manager
+            .box_by_id(&dead_cfg.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(recovered_dead.status, BoxStatus::Stopped);
+        assert!(recovered_dead.pid.is_none());
+        assert_eq!(recovered_dead.exit_code, None);
 
         drop(child);
     }
