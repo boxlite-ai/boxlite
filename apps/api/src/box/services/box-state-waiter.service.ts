@@ -18,7 +18,17 @@ import { BoxService } from './box.service'
 import { WithInstrumentation } from '../../common/decorators/otel.decorator'
 import { context } from '@opentelemetry/api'
 
-type InitialWaitBox = Pick<BoxDto, 'id' | 'state' | 'errorReason'>
+// A caller that passes the row it just INSERTed sets freshFromInsert: that box
+// cannot have a cache entry yet, so the waiter skips the post-subscribe cached
+// re-read — on the create path that read is a guaranteed TypeORM cache miss
+// plus a backfill SET. The skip applies only when the event subscription was
+// already established when the wait began: a warm subscription receives
+// everything published after the snapshot, while a subscription that still has
+// to be set up (first wait after boot, or after a failed subscription) loses
+// events published before its SUBSCRIBE lands, and only the re-read recovers
+// those promptly. The 2s fresh-read timer below stays armed as the backstop,
+// so even a mislabeled box settles on its true state.
+type InitialWaitBox = Pick<BoxDto, 'id' | 'state' | 'errorReason'> & { freshFromInsert?: boolean }
 
 // What the timeout's diagnostic read answers: the box row, the enrichment it
 // needed to explain a mid-pull wait, or the error that lost the race.
@@ -43,6 +53,10 @@ export class BoxStateWaiterService implements OnModuleDestroy {
   private readonly callbacks = new Map<string, Set<(event: BoxStateUpdatedEvent) => void>>()
   private redisSubscriber?: Redis
   private subscription?: Promise<void>
+  // Flipped on by the SUBSCRIBE acknowledgement, back off by a failed
+  // subscription. A freshFromInsert wait may only skip its post-subscribe
+  // re-read when this was already true before the wait began.
+  private subscriptionReady = false
 
   constructor(
     private readonly boxService: BoxService,
@@ -57,6 +71,9 @@ export class BoxStateWaiterService implements OnModuleDestroy {
   private ensureSubscribed(): Promise<void> {
     if (this.subscription) return this.subscription
     this.redisSubscriber = this.redis.duplicate()
+    this.redisSubscriber.on('error', (error: Error) =>
+      this.logger.warn(`box state subscriber connection error: ${error.message}`),
+    )
     this.redisSubscriber.on('message', (channel, message) => {
       if (channel !== BOX_EVENT_CHANNEL) return
       try {
@@ -68,9 +85,16 @@ export class BoxStateWaiterService implements OnModuleDestroy {
     })
     this.subscription = this.redisSubscriber
       .subscribe(BOX_EVENT_CHANNEL)
-      .then(() => undefined)
+      .then(() => {
+        this.subscriptionReady = true
+      })
       .catch((error) => {
         this.subscription = undefined
+        this.subscriptionReady = false
+        // The abandoned duplicate keeps its reconnect loop alive forever; tear
+        // it down so a failed subscription doesn't leak a socket per attempt.
+        this.redisSubscriber?.disconnect()
+        this.redisSubscriber = undefined
         throw error
       })
     return this.subscription
@@ -110,6 +134,7 @@ export class BoxStateWaiterService implements OnModuleDestroy {
       const box: Box = initialBox ? await this.boxService.findOneByIdOrName(boxId, organizationId) : (current as Box)
       return this.toBoxDto(box, { lastActivityAt: box.updatedAt })
     }
+    const subscriptionWasReady = this.subscriptionReady
     await this.ensureSubscribed()
     this.assertNotFailed(current.id, current.state, current.errorReason)
 
@@ -174,10 +199,15 @@ export class BoxStateWaiterService implements OnModuleDestroy {
 
       // Re-read from the cache after subscribing so an event between the first
       // read and registration cannot leave this waiter sleeping until timeout.
-      // A stale cache entry can survive that race, so one fresh PG read runs
-      // only after a short grace period: the optimistic path ends by event
-      // without this query, and the stale-cache path trades at most the grace
-      // period of extra latency for skipping the query in the common case.
+      // A box handed over as freshFromInsert skips this read only when the
+      // subscription was already established before the wait: it was INSERTed
+      // by this very request, so the shared cache cannot hold an entry yet,
+      // and a warm subscription receives every event published after the
+      // snapshot. When the subscription still had to be set up, events
+      // published before its SUBSCRIBE acknowledgement are lost for good, so
+      // the read runs — it is the only prompt recovery inside that window.
+      // The fresh-read timer below stays armed as the backstop for either
+      // race.
       //
       // The timer is armed synchronously as an independent settlement path:
       // arming it inside the cache read's `.then` would leave the waiter blind
@@ -207,14 +237,16 @@ export class BoxStateWaiterService implements OnModuleDestroy {
           })
       }, FRESH_STATE_READ_FALLBACK_DELAY_MS)
 
-      this.boxService
-        .findOneByIdOrName(boxId, organizationId)
-        .then((box) => {
-          if (finished) return
-          if (box.state === targetState) return finish(box)
-          this.assertNotFailed(box.id, box.state, box.errorReason)
-        })
-        .catch(fail)
+      if (!initialBox?.freshFromInsert || !subscriptionWasReady) {
+        this.boxService
+          .findOneByIdOrName(boxId, organizationId)
+          .then((box) => {
+            if (finished) return
+            if (box.state === targetState) return finish(box)
+            this.assertNotFailed(box.id, box.state, box.errorReason)
+          })
+          .catch(fail)
+      }
 
       timeout = setTimeout(() => {
         // `.catch` as well as `.then`: this is the last thing that can settle

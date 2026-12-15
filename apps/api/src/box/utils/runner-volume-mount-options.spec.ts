@@ -16,7 +16,7 @@ describe('volume mount option admission', () => {
   it('reports an explicit live capability answer', async () => {
     const runnerInfo = jest.fn().mockResolvedValue({ capabilities: [VOLUME_MOUNT_OPTIONS_CAPABILITY] })
     await expect(probeVolumeMountOptions({ runnerInfo }, 100)).resolves.toEqual({ status: 'supported' })
-    expect(runnerInfo).toHaveBeenCalledWith(expect.any(AbortSignal))
+    expect(runnerInfo).toHaveBeenCalledWith(expect.any(AbortSignal), { cache: false })
 
     runnerInfo.mockResolvedValue({ capabilities: [] })
     await expect(probeVolumeMountOptions({ runnerInfo }, 100)).resolves.toEqual({ status: 'unsupported' })
@@ -35,6 +35,6 @@ describe('volume mount option admission', () => {
     expect(probe.status).toBe('unavailable')
     if (probe.status !== 'unavailable') throw new Error('expected unavailable probe')
     expect(probe.error.message).toContain('timed out')
-    expect(runnerInfo).toHaveBeenCalledWith(expect.any(AbortSignal))
+    expect(runnerInfo).toHaveBeenCalledWith(expect.any(AbortSignal), { cache: false })
   })
 })

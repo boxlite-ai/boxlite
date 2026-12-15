@@ -144,11 +144,16 @@ describeIfDatabase('BoxService runner assignment under concurrency (integration,
       runnerRepository: runners,
       configService: { getOrThrow: jest.fn().mockReturnValue(10) },
       dataSource,
-      // The constructor never runs under Object.create, so the candidate
-      // cache and singleflight must be supplied by hand for the top-score
-      // fast path.
+      // The constructor never runs under Object.create, so the caches, their
+      // singleflight, and the generation counters must be supplied by hand:
+      // findAvailableRunners' write-through reads runnerLookupGeneration and
+      // writes runnerLookupCache/runnerApiVersionCache on the assignment path.
       topScoreRunnersCache: new TtlLruCache<string, any>(1_000, 1_000),
       lookupSingleflight: new Singleflight(),
+      runnerLookupCache: new TtlLruCache<string, Runner>(10_000, 5_000),
+      runnerApiVersionCache: new TtlLruCache<string, string>(10_000, 3_600_000),
+      runnerSelectionGeneration: 0,
+      runnerLookupGeneration: 0,
     })
 
     service = Object.create(BoxService.prototype) as BoxService

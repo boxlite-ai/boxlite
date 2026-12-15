@@ -50,7 +50,7 @@ export interface RunnerAdapter {
 
   healthCheck(signal?: AbortSignal): Promise<void>
 
-  runnerInfo(signal?: AbortSignal): Promise<RunnerInfo>
+  runnerInfo(signal?: AbortSignal, options?: { cache?: boolean }): Promise<RunnerInfo>
 
   boxInfo(boxId: string): Promise<RunnerBoxInfo>
   assertFilestoreVolumeSupport(box: Box): Promise<void>

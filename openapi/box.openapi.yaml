@@ -3588,9 +3588,9 @@ components:
           maximum: 255
           multipleOf: 0.001
           description: |
-            Configured CPU allocation. Fractional values use ceil(cpus) guest vCPUs
-            and an aggregate bandwidth quota on the Linux execution host;
-            integers retain existing topology behavior.
+            Configured CPU allocation. The guest sees ceil(cpus) vCPUs. Fractional
+            values require Linux with the jailer enabled on the execution host.
+            The Linux jailer attempts a host CPU quota for all allocations.
             This reports configuration, not a reservation or proof of enforcement.
           example: 1.5
         memory_mib:
@@ -3810,13 +3810,12 @@ components:
           multipleOf: 0.001
           description: |
             Creation-only CPU allocation; omitted values retain the server default.
-            Integers (including 2.0) configure vCPU topology without an additional bandwidth quota.
-            Fractional values use ceil(cpus) guest vCPUs and require a Linux execution host,
-            the jailer, and a writable cgroup v2 CPU quota with a 100 ms period.
-            These host requirements apply to the server; a macOS REST client can request
-            fractional CPUs from a supporting Linux server.
-            Quota-write errors prevent startup; cgroup joining remains best-effort,
-            so membership failure can leave a running Box without enforcement.
+            The guest sees ceil(cpus) vCPUs. Fractional values require Linux with
+            the jailer enabled on the execution host. A macOS REST client can
+            request them from a supporting Linux server.
+            The Linux jailer attempts a cgroup v2 host CPU quota with a 100 ms period
+            for all allocations. Quota write failures allow startup. Default and
+            integer allocations skip the host quota when the jailer is disabled.
             Clients POST directly without a CPU capability probe and verify that successful
             fractional responses report exactly the requested cpus; they never retry by rounding
             or dropping it. Integer request JSON remains integral for older servers.

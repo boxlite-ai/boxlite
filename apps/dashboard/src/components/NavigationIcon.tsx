@@ -5,6 +5,7 @@ import {
   Building2,
   Container,
   CreditCardIcon,
+  FileText,
   Github,
   Globe,
   HardDrive,
@@ -30,6 +31,7 @@ const GLYPHS = {
   management: Settings,
   billing: CreditCardIcon,
   organization: Building2,
+  audit: FileText,
 }
 
 export type NavigationIconName = keyof typeof GLYPHS | 'checkpoint'

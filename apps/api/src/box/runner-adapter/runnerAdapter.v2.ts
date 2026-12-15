@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { Inject, Injectable, Logger } from '@nestjs/common'
+import { Inject, Injectable, Logger, Optional } from '@nestjs/common'
 import axios from 'axios'
 import { TypedConfigService } from '../../config/typed-config.service'
 import { SecretCredentialService } from '../services/secret-credential.service'
@@ -22,6 +22,7 @@ import { JobType } from '../enums/job-type.enum'
 import { JobStatus } from '../enums/job-status.enum'
 import { ResourceType } from '../enums/resource-type.enum'
 import { JobService } from '../services/job.service'
+import { RunnerCapabilityCacheService } from '../services/runner-capability-cache.service'
 import { BoxRepository } from '../repositories/box.repository'
 import { RunnerState } from '../enums/runner-state.enum'
 import { WithInstrumentation } from '../../common/decorators/otel.decorator'
@@ -80,6 +81,12 @@ export class RunnerAdapterV2 implements RunnerAdapter {
   @InjectRepository(Runner)
   private readonly runnerRepository: Repository<Runner>
 
+  // Optional so direct constructions (unit tests) keep working; production
+  // instances come from ModuleRef.create and always resolve the cache.
+  @Optional()
+  @Inject(RunnerCapabilityCacheService)
+  private readonly capabilityCache?: RunnerCapabilityCacheService
+
   constructor(
     private readonly boxRepository: BoxRepository,
     @InjectRepository(Job)
@@ -95,10 +102,15 @@ export class RunnerAdapterV2 implements RunnerAdapter {
     throw new Error('healthCheck is not supported for V2 runners')
   }
 
-  async runnerInfo(_signal?: AbortSignal): Promise<RunnerInfo> {
-    // Admission must observe a revoked report even if the runner lookup was cached.
-    const report = await this.runnerRepository.findOne({ where: { id: this.runner.id }, cache: false })
-    _signal?.throwIfAborted()
+  // Bypassing the local cache also skips any in-flight read from before a heartbeat.
+  private loadRunnerReport(useCache = true): Promise<Runner | null> {
+    const loader = () => this.runnerRepository.findOne({ where: { id: this.runner.id }, cache: false })
+    return useCache && this.capabilityCache ? this.capabilityCache.get(this.runner.id, loader) : loader()
+  }
+
+  async runnerInfo(signal?: AbortSignal, options?: { cache?: boolean }): Promise<RunnerInfo> {
+    const report = await this.loadRunnerReport(options?.cache)
+    signal?.throwIfAborted()
     const age = Date.now() - (report?.lastChecked?.getTime() ?? NaN)
     const fresh = report?.state === RunnerState.READY && age >= 0 && age <= 60_000
     return {
@@ -175,10 +187,8 @@ export class RunnerAdapterV2 implements RunnerAdapter {
   async assertFilestoreVolumeSupport(box: Box): Promise<void> {
     if (!box.volumes?.some((volume) => volume.filestore)) return
 
-    // Runner lookup caching is local to an API replica. Read the declaration
-    // again so a heartbeat received by another replica cannot leave this one
-    // rejecting a capable runner from an hour-old snapshot.
-    const runner = await this.runnerRepository.findOne({ where: { id: this.runner.id }, cache: false })
+    // A stale denial can put a new Box in ERROR before any job is dispatched.
+    const runner = await this.loadRunnerReport(false)
     if (runner?.capabilities?.includes('filestore')) return
 
     const filestoreVolumes = box.volumes?.filter((volume) => volume.filestore) ?? []

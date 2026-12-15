@@ -93,7 +93,7 @@ coverage\:vmm\:boot: _ensure-kvm _ensure-vmm-kernel $(VMM_BALLOON_INIT) $(VMM_DI
 coverage\:jailer\:cgroup:
 	@cargo llvm-cov nextest --no-report --no-tests=fail --profile ci --retries 0 --status-level pass \
 		$(RUST_UNIT_CORE_ARGS) --run-ignored only --test-threads=1 \
-		-E 'test(no_fork_spawn_tests::cgroup_restart_after_reap_box_succeeds) | test(no_fork_spawn_tests::cgroup_persistent_ebusy_prevents_spawn) | test(no_fork_spawn_tests::cgroup_cancelled_spawn_async_stops_before_removal)'
+		-E 'test(no_fork_spawn_tests::cgroup_atomic_zero_escape_with_bwrap_unshare_pid) | test(no_fork_spawn_tests::cgroup_restart_after_reap_box_succeeds) | test(no_fork_spawn_tests::cgroup_persistent_ebusy_prevents_spawn) | test(no_fork_spawn_tests::cgroup_cancelled_spawn_async_stops_before_removal)'
 	@cargo llvm-cov report $(COVERAGE_REPORT_ARGS) --lcov --output-path target/coverage/lcov.info
 
 GO_SDK_COVERAGE_TAGS ?= boxlite_runner

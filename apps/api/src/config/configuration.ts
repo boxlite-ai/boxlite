@@ -64,6 +64,13 @@ function optionalCount(value: string | undefined, name: string, minimum: number)
   return parsed
 }
 
+function redisPingInterval(): number {
+  const name = 'REDIS_PING_INTERVAL_MS'
+  const interval = optionalCount(process.env[name], name, 0) ?? 0
+  if (interval > 2_147_483_647) throw new Error(`${name} exceeds the Node.js timer limit`)
+  return interval
+}
+
 function databasePool(): {
   max: number
   min: number
@@ -738,6 +745,13 @@ const configuration = {
     username: process.env.REDIS_USERNAME,
     password: process.env.REDIS_PASSWORD,
     tls: process.env.REDIS_TLS === 'true' ? {} : undefined,
+    // Application-level keepalive ping, off by default: kernel TCP keepalive
+    // (see getRedisConfig) already keeps LB/NAT flows alive and surfaces
+    // half-open connections. Enabling this adds one PING per instance per
+    // interval for liveness visibility in structured logs. Do not enable in
+    // tests or with skipConnections=true: a ping on a lazy client triggers a
+    // real connect.
+    pingIntervalMs: redisPingInterval(),
   },
   posthog: {
     apiKey: process.env.POSTHOG_API_KEY,
@@ -882,7 +896,7 @@ const configuration = {
   cronTimeZone: process.env.CRON_TIMEZONE,
   maxConcurrentBackupsPerRunner: parseInt(process.env.MAX_CONCURRENT_BACKUPS_PER_RUNNER || '6', 10),
   webhook: {
-    authToken: process.env.SVIX_AUTH_TOKEN,
+    authToken: process.env.SVIX_AUTH_TOKEN?.trim(),
     serverUrl: process.env.SVIX_SERVER_URL,
   },
   healthCheck: {

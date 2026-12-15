@@ -48,21 +48,17 @@ const Keys: React.FC = () => {
     if (!authenticatedUserOrganizationMember) {
       return []
     }
-    const supported = SUPPORTED_API_KEY_PERMISSIONS.filter((scope) =>
-      organizationAllowsScope(scope, selectedOrganization?.appHostingPermissions),
-    )
-    if (authenticatedUserOrganizationMember.role === OrganizationUserRoleEnum.OWNER) {
-      return supported
-    }
+    const isOwner = authenticatedUserOrganizationMember.role === OrganizationUserRoleEnum.OWNER
     const assignedPermissions = new Set(
       authenticatedUserOrganizationMember.assignedRoles.flatMap((role) => role.permissions),
     )
-    return supported.filter(
-      (permission) =>
-        (permission.endsWith(':apps') && authenticatedUserOrganizationMember.isSystemAdmin) ||
-        (permission !== CreateApiKeyPermissionsEnum.WRITE_MEMBERS && assignedPermissions.has(permission)),
-    )
-  }, [authenticatedUserOrganizationMember, selectedOrganization])
+    return SUPPORTED_API_KEY_PERMISSIONS.filter((scope) => {
+      if (scope === CreateApiKeyPermissionsEnum.WRITE_WEBHOOKS) return isOwner && organizationMembersStatus === 'ready'
+      if (!organizationAllowsScope(scope, selectedOrganization?.appHostingPermissions)) return false
+      if (isOwner || (scope.endsWith(':apps') && authenticatedUserOrganizationMember.isSystemAdmin)) return true
+      return scope !== CreateApiKeyPermissionsEnum.WRITE_MEMBERS && assignedPermissions.has(scope)
+    })
+  }, [authenticatedUserOrganizationMember, organizationMembersStatus, selectedOrganization])
 
   const handleRevoke = async (key: ApiKeyList) => {
     if (!selectedOrganization) {

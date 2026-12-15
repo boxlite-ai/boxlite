@@ -22,6 +22,13 @@ const snapshot = {
   updatedAt: new Date('2026-08-10T10:00:00.123Z'),
 }
 
+// The speculative first dispatch snapshots the Box while it is still pending;
+// only this shape may accept the racing pending → admitted transition.
+const pendingSnapshot = {
+  ...snapshot,
+  creationAdmission: BoxCreationAdmission.PENDING,
+}
+
 function makeService(query: jest.Mock) {
   const repository = { query, insert: jest.fn() }
   const redis = { lpush: jest.fn().mockResolvedValue(1) }
@@ -33,6 +40,13 @@ function create(service: JobService, direct: boolean) {
   return service.createJob(null, JobType.CREATE_BOX, 'runner-1', ResourceType.BOX, 'box-1', undefined, {
     direct,
     boxSnapshot: snapshot,
+  })
+}
+
+function createAtSnapshot(service: JobService, fenceSnapshot: typeof snapshot, type: JobType = JobType.CREATE_BOX) {
+  return service.createJob(null, type, 'runner-1', ResourceType.BOX, fenceSnapshot.id, undefined, {
+    direct: true,
+    boxSnapshot: fenceSnapshot,
   })
 }
 
@@ -55,11 +69,44 @@ describe('JobService committed create snapshot fencing', () => {
     expect(redis.lpush).toHaveBeenCalledTimes(direct ? 0 : 1)
   })
 
+  it('adds the admitted-admission branch only for a pending speculative create snapshot', () => {
+    const query = jest.fn().mockResolvedValue([{ id: 'job-1' }])
+    const { service } = makeService(query)
+
+    createAtSnapshot(service, pendingSnapshot)
+
+    const sql = query.mock.calls[0][0] as string
+    expect(sql).toContain(`"creationAdmission" = 'admitted'`)
+    expect(sql).toContain('"updatedAt" = "creationAdmissionUpdatedAt"')
+    // The relaxed branch must still pin the lifecycle fields to the snapshot.
+    expect(sql).toContain('AND state = $18')
+  })
+
+  it.each([
+    ['an admitted snapshot', snapshot, JobType.CREATE_BOX],
+    ['a destroy fence', pendingSnapshot, JobType.DESTROY_BOX],
+  ])('keeps %s on the exact-version predicate', (_name, fenceSnapshot, type) => {
+    const query = jest.fn().mockResolvedValue([{ id: 'job-1' }])
+    const { service } = makeService(query)
+
+    createAtSnapshot(service, fenceSnapshot, type)
+
+    const sql = query.mock.calls[0][0] as string
+    expect(sql).not.toContain(`"creationAdmission" = 'admitted'`)
+    expect(sql).toContain('AND "creationAdmission" = $22')
+  })
+
   it('turns a superseded snapshot into BoxConflictError without notifying a runner', async () => {
     const { service, redis } = makeService(jest.fn().mockResolvedValue([]))
 
     await expect(create(service, true)).rejects.toBeInstanceOf(BoxConflictError)
     expect(redis.lpush).not.toHaveBeenCalled()
+  })
+
+  it('turns a rejected admission into BoxConflictError for a pending speculative snapshot', async () => {
+    const { service } = makeService(jest.fn().mockResolvedValue([]))
+
+    await expect(createAtSnapshot(service, pendingSnapshot)).rejects.toBeInstanceOf(BoxConflictError)
   })
 
   it('preserves incomplete-job unique conflict mapping', async () => {

@@ -65,7 +65,8 @@ export class NotificationService {
   @WithInstrumentation('box.state_notification')
   async handleBoxStateUpdated(event: BoxStateUpdatedEvent) {
     // Readiness waiters need the event before the dashboard DTO is built.
-    void this.publishBoxTransition(event)
+    const { box, oldState, newState } = event
+    void this.publishBoxTransition({ box, oldState, newState })
     // External dashboards must not observe a Box they never received a
     // created/admitted event for.
     if (!isBoxCommerciallyAdmitted(event.box)) return

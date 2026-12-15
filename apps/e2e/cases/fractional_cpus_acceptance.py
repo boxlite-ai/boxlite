@@ -21,30 +21,32 @@ from conftest import drain
 from network_fixtures import state
 
 
-def runner_pid(box_id: str) -> int:
+def runner_instance(box_id: str) -> tuple[int, str]:
     # This acceptance requires the managed local Runner's actual runtime home.
     # A missing home is a setup failure, never a skipped enforcement assertion.
     home = Path(os.environ["BOXLITE_HOME_DIR"])
     database = home / "db" / "boxlite.db"
     with sqlite3.connect(f"file:{database}?mode=ro", uri=True) as db:
         row = db.execute(
-            "SELECT s.pid FROM box_config c JOIN box_state s ON c.id=s.id WHERE c.name=?",
+            "SELECT s.pid, c.id FROM box_config c JOIN box_state s ON c.id=s.id WHERE c.name=?",
             (box_id,),
         ).fetchone()
     assert row and row[0], f"no running Runner VM for {box_id}"
-    return row[0]
+    return row[0], row[1]
 
 
 def assert_host_quota(box_id: str, cpus: float) -> None:
-    membership = Path(f"/proc/{runner_pid(box_id)}/cgroup").read_text()
+    pid, runtime_id = runner_instance(box_id)
+    membership = Path(f"/proc/{pid}/cgroup").read_text()
     relative = next(line[3:] for line in membership.splitlines() if line.startswith("0::"))
+    assert Path(relative).parts[-2:] == ("boxlite", runtime_id), relative
     quota = (Path("/sys/fs/cgroup") / relative.lstrip("/") / "cpu.max").read_text().strip()
     assert quota == f"{round(cpus * 100_000)} 100000", quota
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("cpus", [0.125, 0.5, 1.5])
-async def test_fractional_cpus_cloud_create_restart(rt, cpus):
+@pytest.mark.parametrize("cpus", [1, 2, 0.125, 0.5, 1.5])
+async def test_cpu_quota_cloud_create_restart(rt, cpus):
     image = "alpine:3.21"
     box = await rt.create(boxlite.BoxOptions(image=image, cpus=cpus, memory_mib=1024))
     try:
@@ -108,14 +110,14 @@ async def test_fractional_cpus_runner_v0_create_and_recover(rt):
         await runner_post(f"/boxes/{box.id}/destroy", {})
         await runner_post("/boxes", body)
         assert_host_quota(box.id, 0.125)
-        pid = runner_pid(box.id)
+        instance = runner_instance(box.id)
         for invalid in (0, 0.124, 0.1251):
             with pytest.raises(HTTPError) as error:
                 await runner_post(f"/boxes/{box.id}/recover", {
                     **body, "cpuQuota": invalid, "errorReason": "acceptance",
                 })
             assert error.value.code == 400
-            assert runner_pid(box.id) == pid
+            assert runner_instance(box.id) == instance
             assert_host_quota(box.id, 0.125)
         await runner_post(f"/boxes/{box.id}/recover", {**body, "errorReason": "acceptance"})
         assert_host_quota(box.id, 0.125)

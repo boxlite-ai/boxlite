@@ -7,10 +7,10 @@ use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 
 use crate::disk::constants::filenames as disk_filenames;
 use crate::litebox::LiteBox;
-use crate::litebox::archive::{
-    ArchiveManifest, MAX_SUPPORTED_VERSION, MEMORY_CHECKPOINT_ARCHIVE_VERSION,
-    PUBLISHED_PORTS_ARCHIVE_VERSION, extract_archive_with_manifest, move_file, sha256_file,
+use crate::litebox::archive::disk::{
+    ArchiveManifest, PUBLISHED_PORTS_ARCHIVE_VERSION, extract_and_verify,
 };
+use crate::litebox::archive::move_file;
 use crate::runtime::advanced_options::SecurityOptions;
 use crate::runtime::options::{
     ArchiveImportPolicy, BoxArchive, BoxOptions, RootfsSpec, normalize_legacy_ports,
@@ -141,48 +141,7 @@ fn extract_and_validate(
     archive_path: &Path,
     layout: &crate::runtime::layout::FilesystemLayout,
 ) -> BoxliteResult<(ArchiveManifest, tempfile::TempDir)> {
-    let (manifest, temp_dir) =
-        extract_archive_with_manifest(archive_path, &layout.temp_dir(), |manifest| {
-            validate_disk_only_manifest(manifest)?;
-            if manifest.version > MAX_SUPPORTED_VERSION {
-                return Err(BoxliteError::Storage(format!(
-                    "Unsupported archive version {} (max supported: {}). Upgrade boxlite.",
-                    manifest.version, MAX_SUPPORTED_VERSION
-                )));
-            }
-            Ok(())
-        })?;
-
-    let extracted_container = temp_dir.path().join(disk_filenames::CONTAINER_DISK);
-    if !extracted_container.exists() {
-        return Err(BoxliteError::Storage(format!(
-            "Invalid archive: {} not found",
-            disk_filenames::CONTAINER_DISK
-        )));
-    }
-
-    // Verify checksums (v2+ archives have non-empty checksums).
-    if !manifest.container_disk_checksum.is_empty() {
-        let actual = sha256_file(&extracted_container)?;
-        if actual != manifest.container_disk_checksum {
-            return Err(BoxliteError::Storage(format!(
-                "Container disk checksum mismatch: expected {}, got {}",
-                manifest.container_disk_checksum, actual
-            )));
-        }
-    }
-
-    Ok((manifest, temp_dir))
-}
-
-fn validate_disk_only_manifest(manifest: &ArchiveManifest) -> BoxliteResult<()> {
-    if manifest.version == MEMORY_CHECKPOINT_ARCHIVE_VERSION || manifest.memory_checkpoint.is_some()
-    {
-        return Err(BoxliteError::Unsupported(
-            "importing full memory checkpoint archives is not supported by this VMM backend".into(),
-        ));
-    }
-    Ok(())
+    extract_and_verify(archive_path, &layout.temp_dir())
 }
 
 /// Validate disk security and move disks into box_home/disks/.
@@ -265,16 +224,14 @@ pub(crate) fn validate_no_backing_references(disk_path: &Path) -> BoxliteResult<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::litebox::archive::MANIFEST_FILENAME;
     use tempfile::TempDir;
 
-    fn v3_manifest(options: BoxOptions) -> ArchiveManifest {
+    pub(super) fn v3_manifest(options: BoxOptions) -> ArchiveManifest {
         ArchiveManifest {
             version: 3,
             box_name: None,
             image: "alpine:latest".to_string(),
             box_options: Some(options),
-            memory_checkpoint: None,
             guest_disk_checksum: String::new(),
             container_disk_checksum: String::new(),
             exported_at: "2026-07-26T00:00:00Z".to_string(),
@@ -544,7 +501,6 @@ mod tests {
                 advanced,
                 ..Default::default()
             }),
-            memory_checkpoint: None,
             guest_disk_checksum: String::new(),
             container_disk_checksum: String::new(),
             exported_at: "2026-01-01T00:00:00Z".into(),
@@ -608,42 +564,40 @@ mod tests {
     }
     #[test]
     fn full_checkpoint_archives_are_unsupported() {
-        use crate::litebox::archive::{MemoryCheckpointMetadata, build_zstd_tar_archive};
+        use crate::litebox::archive::build_zstd_tar_archive;
         use crate::runtime::layout::FilesystemLayout;
-
         let dir = TempDir::new().unwrap();
         let layout = FilesystemLayout::new(dir.path().join("home"), Default::default());
         std::fs::create_dir_all(layout.temp_dir()).unwrap();
-        let manifest_path = dir.path().join(MANIFEST_FILENAME);
-        let disk_path = dir.path().join("disk");
-        let archive_path = dir.path().join("checkpoint.boxlite");
+        let (disk_path, archive_path) = (
+            dir.path().join("disk"),
+            dir.path().join("checkpoint.boxlite"),
+        );
         std::fs::write(&disk_path, b"test disk").unwrap();
-        let metadata = MemoryCheckpointMetadata {
-            memory_size_bytes: 4096,
-            engine: "libkrun".into(),
-            platform: "linux-x86_64-kvm".into(),
-            container_id: "container".into(),
-            vmstate_checksum: "sparse-sha256:vmstate".into(),
-            vmstate_size_bytes: 4096,
-            guest_rootfs_checksum: "sha256:guest".into(),
-            outbound_disabled: false,
-        };
-        for (version, memory_checkpoint) in
-            [(8, Some(metadata.clone())), (8, None), (7, Some(metadata))]
-        {
-            let mut manifest = v3_manifest(BoxOptions::default());
-            manifest.version = version;
-            manifest.memory_checkpoint = memory_checkpoint;
-            std::fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
-            build_zstd_tar_archive(&archive_path, &manifest_path, &disk_path, 1).unwrap();
-            let error = extract_and_validate(&archive_path, &layout).unwrap_err();
-            assert!(matches!(error, BoxliteError::Unsupported(_)), "{error:?}");
+        for json in [
+            serde_json::json!({"version": 8, "image": "alpine:latest", "memory_checkpoint": {"memory_size_bytes": 4096}, "guest_disk_checksum": "", "container_disk_checksum": "", "exported_at": "2026-07-26T00:00:00Z"}),
+            serde_json::json!({"version": 8, "image": "alpine:latest", "guest_disk_checksum": "", "container_disk_checksum": "", "exported_at": "2026-07-26T00:00:00Z"}),
+            serde_json::json!({"version": 7, "image": "alpine:latest", "memory_checkpoint": {"memory_size_bytes": 4096}, "guest_disk_checksum": "", "container_disk_checksum": "", "exported_at": "2026-07-26T00:00:00Z"}),
+            serde_json::json!({"format": "full", "format_version": 1, "image": "alpine:latest", "box_options": {}, "memory_checkpoint": {"memory_size_bytes": 4096}, "container_disk_checksum": "", "exported_at": "2026-07-26T00:00:00Z"}),
+            serde_json::json!({"format": "full", "format_version": 1, "image": "alpine:latest", "box_options": {}, "memory_checkpoint": {"memory_size_bytes": 4096, "engine": "libkrun", "platform": "linux-x86_64-kvm", "container_id": "container", "vmstate_checksum": "sparse-sha256:vmstate", "vmstate_size_bytes": 4096, "guest_rootfs_checksum": "sha256:guest", "outbound_disabled": false}, "container_disk_checksum": "", "exported_at": "2026-07-26T00:00:00Z"}),
+        ] {
+            build_zstd_tar_archive(
+                &archive_path,
+                &serde_json::to_vec(&json).unwrap(),
+                &[(disk_path.as_path(), "disk.qcow2")],
+                1,
+            )
+            .unwrap();
+            assert!(matches!(
+                extract_and_validate(&archive_path, &layout).unwrap_err(),
+                BoxliteError::Unsupported(_)
+            ));
         }
     }
 
     #[test]
     fn full_checkpoint_import_skips_corrupt_member_after_manifest() {
-        use crate::litebox::archive::MemoryCheckpointMetadata;
+        use crate::litebox::archive::MANIFEST_FILENAME;
         use crate::runtime::layout::FilesystemLayout;
 
         let dir = TempDir::new().unwrap();
@@ -651,25 +605,21 @@ mod tests {
         std::fs::create_dir_all(layout.temp_dir()).unwrap();
         let archive_path = dir.path().join("checkpoint.boxlite");
 
-        let metadata = MemoryCheckpointMetadata {
-            memory_size_bytes: 4096,
-            engine: "libkrun".into(),
-            platform: "linux-x86_64-kvm".into(),
-            container_id: "container".into(),
-            vmstate_checksum: "sparse-sha256:vmstate".into(),
-            vmstate_size_bytes: 4096,
-            guest_rootfs_checksum: "sha256:guest".into(),
-            outbound_disabled: false,
-        };
-        for (version, memory_checkpoint, full) in [
-            (MEMORY_CHECKPOINT_ARCHIVE_VERSION, None, true),
-            (7, Some(metadata), true),
-            (7, None, false),
+        for (manifest_json, full) in [
+            (
+                serde_json::json!({"version": 8, "image": "alpine:latest", "guest_disk_checksum": "", "container_disk_checksum": "", "exported_at": "2026-07-26T00:00:00Z"}),
+                true,
+            ),
+            (
+                serde_json::json!({"version": 7, "image": "alpine:latest", "memory_checkpoint": {"memory_size_bytes": 4096}, "guest_disk_checksum": "", "container_disk_checksum": "", "exported_at": "2026-07-26T00:00:00Z"}),
+                true,
+            ),
+            (
+                serde_json::json!({"version": 7, "image": "alpine:latest", "guest_disk_checksum": "", "container_disk_checksum": "", "exported_at": "2026-07-26T00:00:00Z"}),
+                false,
+            ),
         ] {
-            let mut manifest = v3_manifest(BoxOptions::default());
-            manifest.version = version;
-            manifest.memory_checkpoint = memory_checkpoint;
-            let json = serde_json::to_vec(&manifest).unwrap();
+            let json = serde_json::to_vec(&manifest_json).unwrap();
 
             let mut builder = tar::Builder::new(Vec::new());
             let mut header = tar::Header::new_gnu();
@@ -701,25 +651,36 @@ mod tests {
 
     #[test]
     fn fractional_cpus_archive_versions_and_legacy_options() {
-        use crate::litebox::archive::build_zstd_tar_archive;
+        use crate::litebox::archive::{build_zstd_tar_archive, disk::MAX_SUPPORTED_VERSION};
         use crate::runtime::layout::FilesystemLayout;
         let dir = TempDir::new().unwrap();
         let layout = FilesystemLayout::new(dir.path().join("home"), Default::default());
         std::fs::create_dir_all(layout.temp_dir()).unwrap();
-        let container_path = dir.path().join("container");
+        let (container_path, archive_path) =
+            (dir.path().join("container"), dir.path().join("box.boxlite"));
         std::fs::write(&container_path, b"test disk").unwrap();
-        let manifest_path = dir.path().join(MANIFEST_FILENAME);
-        let archive_path = dir.path().join("box.boxlite");
         for version in [1, 2, 3, 4, 5, 6, 7, 9] {
             let mut manifest = v3_manifest(BoxOptions {
                 cpus: Some(if version == 6 { 1.5 } else { 2.0 }),
                 ..Default::default()
             });
-            manifest.version = version;
-            std::fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
-            build_zstd_tar_archive(&archive_path, &manifest_path, &container_path, 1).unwrap();
+            let manifest_bytes = if version <= MAX_SUPPORTED_VERSION {
+                manifest.version = version;
+                serde_json::to_vec(&manifest).unwrap()
+            } else {
+                let mut value = serde_json::to_value(&manifest).unwrap();
+                value["version"] = serde_json::json!(version);
+                serde_json::to_vec(&value).unwrap()
+            };
+            build_zstd_tar_archive(
+                &archive_path,
+                &manifest_bytes,
+                &[(container_path.as_path(), "disk.qcow2")],
+                1,
+            )
+            .unwrap();
             let result = extract_and_validate(&archive_path, &layout);
-            if version > crate::litebox::archive::MAX_SUPPORTED_VERSION {
+            if version > MAX_SUPPORTED_VERSION {
                 let error = result.unwrap_err();
                 assert!(matches!(error, BoxliteError::Storage(_)));
                 assert!(error.to_string().contains(&format!("version {version}")));
@@ -765,24 +726,21 @@ mod required_import_safety_tests {
                 let disk = home.path().join("disk.qcow2");
                 crate::disk::qcow2::write_test_qcow2(&disk, None);
                 let secret = serde_json::from_str(&format!(r#"{{"name":"x","hosts":["api.test.com"],"placeholder":"dummy","value":"token"{extra}}}"#)).unwrap();
-                let manifest = ArchiveManifest {
-                    version: 3,
-                    box_name: None,
-                    image: "alpine:latest".into(),
-                    box_options: Some(BoxOptions {
-                        secrets: vec![secret],
-                        ..Default::default()
-                    }),
-                    memory_checkpoint: None,
-                    guest_disk_checksum: String::new(),
-                    container_disk_checksum: sha256_file(&disk).unwrap(),
-                    exported_at: "2026-11-10T00:00:00Z".into(),
-                };
-                let manifest_path = home.path().join("manifest.json");
-                std::fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+                let mut manifest = super::tests::v3_manifest(BoxOptions {
+                    secrets: vec![secret],
+                    ..Default::default()
+                });
+                manifest.container_disk_checksum =
+                    crate::litebox::archive::sha256_file(&disk).unwrap();
+                manifest.exported_at = "2026-11-10T00:00:00Z".into();
                 let path = home.path().join("saved.boxlite");
-                crate::litebox::archive::build_zstd_tar_archive(&path, &manifest_path, &disk, 1)
-                    .unwrap();
+                crate::litebox::archive::build_zstd_tar_archive(
+                    &path,
+                    &serde_json::to_vec(&manifest).unwrap(),
+                    &[(disk.as_path(), "disk.qcow2")],
+                    1,
+                )
+                .unwrap();
                 let before = std::fs::read(&path).unwrap();
                 let sentinel = runtime.layout.boxes_dir().join("keep");
                 std::fs::create_dir_all(&sentinel).unwrap();
@@ -860,26 +818,23 @@ mod required_import_safety_tests {
         let disk = home.path().join("disk.qcow2");
         crate::disk::qcow2::write_test_qcow2(&disk, None);
         let missing_id = uuid::Uuid::new_v4().to_string();
-        let manifest = ArchiveManifest {
-            version: crate::litebox::archive::MANAGED_MOUNTS_ARCHIVE_VERSION,
-            box_name: None,
-            image: "alpine:latest".into(),
-            box_options: Some(BoxOptions {
-                mounts: vec![crate::runtime::options::MountSpec::volume_mount(
-                    &missing_id,
-                    "/workspace",
-                )],
-                ..Default::default()
-            }),
-            memory_checkpoint: None,
-            guest_disk_checksum: String::new(),
-            container_disk_checksum: sha256_file(&disk).unwrap(),
-            exported_at: "2026-11-15T00:00:00Z".into(),
-        };
-        let manifest_path = home.path().join("manifest.json");
-        std::fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        let mut manifest = super::tests::v3_manifest(BoxOptions {
+            mounts: vec![crate::runtime::options::MountSpec::volume_mount(
+                &missing_id,
+                "/workspace",
+            )],
+            ..Default::default()
+        });
+        manifest.version = crate::litebox::archive::disk::MANAGED_MOUNTS_ARCHIVE_VERSION;
+        manifest.container_disk_checksum = crate::litebox::archive::sha256_file(&disk).unwrap();
         let path = home.path().join("saved.boxlite");
-        crate::litebox::archive::build_zstd_tar_archive(&path, &manifest_path, &disk, 1).unwrap();
+        crate::litebox::archive::build_zstd_tar_archive(
+            &path,
+            &serde_json::to_vec(&manifest).unwrap(),
+            &[(disk.as_path(), "disk.qcow2")],
+            1,
+        )
+        .unwrap();
 
         let error = import_box(&runtime, BoxArchive::new(&path), None)
             .await

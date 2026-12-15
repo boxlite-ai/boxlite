@@ -1075,7 +1075,7 @@
   },
   "dashboard/src/components/CreateApiKeyDialog.permissions.spec.tsx": {
     "@typescript-eslint/no-non-null-assertion": {
-      "count": 36
+      "count": 35
     }
   },
   "dashboard/src/components/CreateApiKeyDialog.render.test.tsx": {
@@ -1116,11 +1116,6 @@
   "dashboard/src/components/QuickstartCopyButton.test.tsx": {
     "@typescript-eslint/no-non-null-assertion": {
       "count": 1
-    }
-  },
-  "dashboard/src/components/ResourcePagination.test.tsx": {
-    "@typescript-eslint/no-non-null-assertion": {
-      "count": 3
     }
   },
   "dashboard/src/components/ResourceStateIcon.test.tsx": {

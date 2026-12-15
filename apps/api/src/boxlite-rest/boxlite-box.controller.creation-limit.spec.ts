@@ -180,7 +180,12 @@ describe('BoxliteBoxController creation limit', () => {
     // The speculative wait gets the same create snapshot as the plain path, so
     // the abort signal follows it instead of occupying its slot.
     const [, , , , snapshot, signal] = boxStateWaiter.waitForStarted.mock.calls[0]
-    expect(snapshot).toEqual({ id: creatingBox.id, state: BoxState.CREATING, errorReason: undefined })
+    expect(snapshot).toEqual({
+      id: creatingBox.id,
+      state: BoxState.CREATING,
+      errorReason: undefined,
+      freshFromInsert: true,
+    })
     expect(signal.aborted).toBe(true)
   })
 

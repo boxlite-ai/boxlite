@@ -37,16 +37,19 @@ type WebhooksAPI interface {
 	WebhookControllerGetAppPortalAccessExecute(r WebhooksAPIWebhookControllerGetAppPortalAccessRequest) (*WebhookAppPortalAccess, *http.Response, error)
 
 	/*
-	WebhookControllerGetInitializationStatus Get webhook initialization status for an organization
+	WebhookControllerGetInitializationStatus Resolve the Svix application for older clients
 
 	@param ctx context.Context - for authentication, logging, cancellation, deadlines, tracing, etc. Passed from http.Request or context.Background().
 	@param organizationId
 	@return WebhooksAPIWebhookControllerGetInitializationStatusRequest
+
+	Deprecated
 	*/
 	WebhookControllerGetInitializationStatus(ctx context.Context, organizationId string) WebhooksAPIWebhookControllerGetInitializationStatusRequest
 
 	// WebhookControllerGetInitializationStatusExecute executes the request
 	//  @return WebhookInitializationStatus
+	// Deprecated
 	WebhookControllerGetInitializationStatusExecute(r WebhooksAPIWebhookControllerGetInitializationStatusRequest) (*WebhookInitializationStatus, *http.Response, error)
 
 	/*
@@ -76,15 +79,18 @@ type WebhooksAPI interface {
 	WebhookControllerGetStatusExecute(r WebhooksAPIWebhookControllerGetStatusRequest) (*WebhookControllerGetStatus200Response, *http.Response, error)
 
 	/*
-	WebhookControllerInitializeWebhooks Initialize webhooks for an organization
+	WebhookControllerInitializeWebhooks Ensure a Svix application exists for older clients
 
 	@param ctx context.Context - for authentication, logging, cancellation, deadlines, tracing, etc. Passed from http.Request or context.Background().
 	@param organizationId
 	@return WebhooksAPIWebhookControllerInitializeWebhooksRequest
+
+	Deprecated
 	*/
 	WebhookControllerInitializeWebhooks(ctx context.Context, organizationId string) WebhooksAPIWebhookControllerInitializeWebhooksRequest
 
 	// WebhookControllerInitializeWebhooksExecute executes the request
+	// Deprecated
 	WebhookControllerInitializeWebhooksExecute(r WebhooksAPIWebhookControllerInitializeWebhooksRequest) (*http.Response, error)
 
 	/*
@@ -232,11 +238,13 @@ func (r WebhooksAPIWebhookControllerGetInitializationStatusRequest) Execute() (*
 }
 
 /*
-WebhookControllerGetInitializationStatus Get webhook initialization status for an organization
+WebhookControllerGetInitializationStatus Resolve the Svix application for older clients
 
  @param ctx context.Context - for authentication, logging, cancellation, deadlines, tracing, etc. Passed from http.Request or context.Background().
  @param organizationId
  @return WebhooksAPIWebhookControllerGetInitializationStatusRequest
+
+Deprecated
 */
 func (a *WebhooksAPIService) WebhookControllerGetInitializationStatus(ctx context.Context, organizationId string) WebhooksAPIWebhookControllerGetInitializationStatusRequest {
 	return WebhooksAPIWebhookControllerGetInitializationStatusRequest{
@@ -248,6 +256,7 @@ func (a *WebhooksAPIService) WebhookControllerGetInitializationStatus(ctx contex
 
 // Execute executes the request
 //  @return WebhookInitializationStatus
+// Deprecated
 func (a *WebhooksAPIService) WebhookControllerGetInitializationStatusExecute(r WebhooksAPIWebhookControllerGetInitializationStatusRequest) (*WebhookInitializationStatus, *http.Response, error) {
 	var (
 		localVarHTTPMethod   = http.MethodGet
@@ -565,11 +574,13 @@ func (r WebhooksAPIWebhookControllerInitializeWebhooksRequest) Execute() (*http.
 }
 
 /*
-WebhookControllerInitializeWebhooks Initialize webhooks for an organization
+WebhookControllerInitializeWebhooks Ensure a Svix application exists for older clients
 
  @param ctx context.Context - for authentication, logging, cancellation, deadlines, tracing, etc. Passed from http.Request or context.Background().
  @param organizationId
  @return WebhooksAPIWebhookControllerInitializeWebhooksRequest
+
+Deprecated
 */
 func (a *WebhooksAPIService) WebhookControllerInitializeWebhooks(ctx context.Context, organizationId string) WebhooksAPIWebhookControllerInitializeWebhooksRequest {
 	return WebhooksAPIWebhookControllerInitializeWebhooksRequest{
@@ -580,6 +591,7 @@ func (a *WebhooksAPIService) WebhookControllerInitializeWebhooks(ctx context.Con
 }
 
 // Execute executes the request
+// Deprecated
 func (a *WebhooksAPIService) WebhookControllerInitializeWebhooksExecute(r WebhooksAPIWebhookControllerInitializeWebhooksRequest) (*http.Response, error) {
 	var (
 		localVarHTTPMethod   = http.MethodPost

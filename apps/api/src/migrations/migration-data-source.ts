@@ -4,8 +4,8 @@
 import { setTimeout } from 'node:timers/promises'
 import type { Client, QueryResultRow } from 'pg'
 import { CannotExecuteNotConnectedError, DataSource, MigrationExecutor } from 'typeorm'
+import { MIGRATION_LOCK_KEY } from '../database/migration-lock-key'
 
-const LOCK_NAME = 'boxlite:typeorm:migrations'
 const LOCK_POLL_MS = 250
 const LOCK_WAIT_MS = 5 * 60_000
 const LOCK_QUERY_MS = 5_000
@@ -23,7 +23,7 @@ function timedQuery<T extends QueryResultRow>(
   session: MigrationSession,
   deadline: number,
   text: string,
-  values: string[] = [],
+  values: (string | number)[] = [],
 ) {
   const query = { text, values, query_timeout: lockQueryBudget(deadline) }
   return session.query<T>(query)
@@ -48,7 +48,7 @@ async function withLockQueryTimeout(
     await timedQuery(session, deadline, setting, [`${limit}ms`])
     const {
       rows: [result],
-    } = await timedQuery<{ acquired: boolean }>(session, deadline, sql, [LOCK_NAME])
+    } = await timedQuery<{ acquired: boolean }>(session, deadline, sql, [...MIGRATION_LOCK_KEY])
     return result.acquired
   })
   // DDL and other users of this pooled connection retain their configured timeout.
@@ -96,7 +96,7 @@ export class MigrationDataSource extends DataSource {
       try {
         await withLockQueryTimeout(session, deadline, async (query) => {
           // A blocking lock query can hold a snapshot needed by CREATE INDEX CONCURRENTLY.
-          while (!(await query('SELECT pg_try_advisory_lock(hashtextextended($1, 0)) AS acquired'))) {
+          while (!(await query('SELECT pg_try_advisory_lock($1, $2) AS acquired'))) {
             await setTimeout(Math.min(LOCK_POLL_MS, lockQueryBudget(deadline)))
           }
         })
@@ -110,7 +110,7 @@ export class MigrationDataSource extends DataSource {
       } finally {
         try {
           await withLockQueryTimeout(session, performance.now() + LOCK_QUERY_MS, async (query) => {
-            if (!(await query('SELECT pg_advisory_unlock(hashtextextended($1, 0)) AS acquired'))) {
+            if (!(await query('SELECT pg_advisory_unlock($1, $2) AS acquired'))) {
               throw new Error('PostgreSQL migration lock release could not be confirmed')
             }
           })

@@ -37,6 +37,20 @@ Reverting this migration restores a nullable `varchar(10)` and the original uniq
 constraint. Restoring historical code values requires a backup taken before the drop.
 Reverting the pre-deploy migration drops the attribution column and its partial index.
 
+### Organization webhooks
+
+Every organization uses its ID as the Svix application UID. No backfill is required.
+
+Rolling back pre-deploy migration `1797200000000` removes `write:webhooks` from
+API keys and their permission enum. It preserves all other labels in their
+current order, even if the Region and Runner scopes have already been retired.
+
+Run the post-deploy migration `1797033600000` after all old API instances have
+stopped reading `webhook_initialization`. Dropping this table leaves Svix
+applications and subscriptions intact. Reverting recreates an empty table.
+To roll back to an API that relies on the rows, restore them from a backup
+taken before the drop.
+
 ## Overview
 
 The expand and contract pattern splits database changes into two phases:
@@ -185,10 +199,14 @@ The new API should read from and write to `display_name` only. The trigger handl
 
 ## Migration Scripts
 
-API startup with `RUN_MIGRATIONS=true` and the migration CLI share the PostgreSQL
-session lock named `boxlite:typeorm:migrations`. A migrator holds one primary
-connection from acquiring the lock through the final journal write. A waiting
-migrator reads the journal only after acquiring the lock.
+API startup with `RUN_MIGRATIONS=true` and the migration CLI use the same exclusive
+PostgreSQL session lock, keyed by the integer pair `BOXL` and `MIGR`.
+Each waits for the lock before reading the migration journal.
+Use a direct or session-pooled PostgreSQL connection.
+
+Before switching builds, let any migrators using the older hashed key
+`boxlite:typeorm:migrations` finish. PostgreSQL treats a single bigint and an
+integer pair as separate lock spaces, so those processes can run concurrently.
 
 ```mermaid
 sequenceDiagram
@@ -203,13 +221,16 @@ sequenceDiagram
     B->>P: Acquire the lock and reread the journal
 ```
 
-Lock acquisition waits up to five minutes. Each lock query has a five-second client
-and server limit.
+API startup holds the lock on a dedicated connection while TypeORM runs migrations
+through the pool. The default startup lock wait is 120 seconds, configurable with
+`MIGRATION_LOCK_TIMEOUT_MS`.
 
-The migrator closes its connection when it cannot confirm acquiring or releasing the
-lock. After the migration commits, a release failure emits a warning and preserves
+The CLI holds the lock on the same connection that executes its migrations.
+It waits up to five minutes, limiting each lock query to five seconds on both client
+and server. If it cannot confirm acquisition or release, it discards the connection.
+
+After a CLI migration commits, a release failure emits a warning and preserves
 the successful result so a caller does not retry a completed revert.
-Use a direct or session-pooled PostgreSQL connection.
 
 Automatic startup migration is the deployment default. For a release with a pending
 post-deploy migration, configure `RUN_MIGRATIONS=false` before deploying.

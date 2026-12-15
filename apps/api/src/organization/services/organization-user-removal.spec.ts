@@ -94,7 +94,7 @@ async function createServices(membership: OrganizationUser, apiKeys: StoredApiKe
   // Registers the @OnEvent listeners, so removal runs through the real event wiring.
   await moduleRef.init()
 
-  return { service: moduleRef.get(OrganizationUserService), removed, timeline, redis }
+  return { service: moduleRef.get(OrganizationUserService), removed, timeline, redis, entityManager }
 }
 
 describe('OrganizationUserService.delete', () => {
@@ -170,9 +170,15 @@ describe('OrganizationUserService.updateAccess', () => {
       isDefaultForUser: false,
     } as unknown as OrganizationUser
     const revokedKey = { organizationId: 'org-1', userId: 'user-2', name: 'ci', keyHash: 'hash-ci' }
-    const { service, timeline } = await createServices(membership, [revokedKey])
+    const { service, timeline, entityManager } = await createServices(membership, [revokedKey])
 
     await service.updateAccess('org-1', 'user-2', OrganizationMemberRole.MEMBER, [])
+
+    expect(entityManager.find).toHaveBeenCalledWith(ApiKey, {
+      where: expect.objectContaining({
+        permissions: expect.objectContaining({ value: expect.arrayContaining(['write:webhooks']) }),
+      }),
+    })
 
     expect(timeline).toEqual([
       'commit',

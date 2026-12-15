@@ -9,7 +9,7 @@ import { RunnerService } from './runner.service'
 import { RunnerState } from '../enums/runner-state.enum'
 
 describe('RunnerService lookup caching', () => {
-  function makeService() {
+  function makeService(capabilityCache?: { invalidate: jest.Mock }) {
     const runner = { id: 'runner-1', apiVersion: '2', state: 'ready', availabilityScore: 50 }
     const runnerRepository = {
       findOne: jest.fn().mockResolvedValue(runner),
@@ -29,8 +29,18 @@ describe('RunnerService lookup caching', () => {
       { queryResultCache: queryCache } as any,
       {} as any,
     )
+    if (capabilityCache) (service as any).capabilityCache = capabilityCache
     return { service, runner, runnerRepository, queryCache }
   }
+
+  it('retires the capability cache alongside the runner snapshot', () => {
+    const capabilityCache = { invalidate: jest.fn() }
+    const { service } = makeService(capabilityCache)
+
+    service.invalidateRunnerCache('runner-1')
+
+    expect(capabilityCache.invalidate).toHaveBeenCalledWith('runner-1')
+  })
 
   it('coalesces cold reads, reuses the local snapshot and returns independent entities', async () => {
     const { service, runner, runnerRepository } = makeService()
@@ -51,12 +61,12 @@ describe('RunnerService lookup caching', () => {
     expect(third).not.toBe(left)
   })
 
-  it('revalidates after the three-second local TTL', async () => {
+  it('revalidates after the five-second local TTL', async () => {
     const { service, runnerRepository } = makeService()
     const now = jest.spyOn(Date, 'now').mockReturnValue(1_000)
     try {
       await service.findOne('runner-1')
-      now.mockReturnValue(5_000)
+      now.mockReturnValue(7_000)
       await service.findOne('runner-1')
       expect(runnerRepository.findOne).toHaveBeenCalledTimes(2)
     } finally {
@@ -219,17 +229,17 @@ describe('RunnerService lookup caching', () => {
     expect(cached[0]).not.toBe(left[0])
   })
 
-  it('expires available-runner results after one second', async () => {
+  it('expires available-runner results after two seconds', async () => {
     const { service, runner, runnerRepository } = makeService()
     runnerRepository.find.mockResolvedValue([runner])
     const now = jest.spyOn(Date, 'now').mockReturnValue(1_000)
     try {
       await service.findAvailableRunners({})
-      now.mockReturnValue(1_999)
+      now.mockReturnValue(2_999)
       await service.findAvailableRunners({})
       expect(runnerRepository.find).toHaveBeenCalledTimes(1)
 
-      now.mockReturnValue(2_000)
+      now.mockReturnValue(3_000)
       await service.findAvailableRunners({})
       expect(runnerRepository.find).toHaveBeenCalledTimes(2)
     } finally {
@@ -450,8 +460,12 @@ describe('RunnerService heartbeat candidate-cache invalidation', () => {
     await service.findAvailableRunners({})
 
     expect(runnerRepository.find).toHaveBeenCalledTimes(1)
-    // Each heartbeat still refreshes the per-runner lookup layer.
-    expect(runnerRepository.findOne).toHaveBeenCalledTimes(2)
+    // Identical healthy heartbeats leave the selection snapshot alone: the
+    // candidate query runs once for the whole flow. The first heartbeat reads
+    // the write-through-warm lookup layer locally; its own write invalidates
+    // that layer, so the second heartbeat re-reads exactly once and the layer
+    // ends invalidated (the next read must see the post-write row).
+    expect(runnerRepository.findOne).toHaveBeenCalledTimes(1)
   })
 
   it('clears the candidates when a heartbeat changes a selection field', async () => {

@@ -8,6 +8,8 @@ import { Module, NestModule, MiddlewareConsumer, RequestMethod, ExecutionContext
 import { VersionHeaderMiddleware } from './common/middleware/version-header.middleware'
 import { FailedAuthRateLimitMiddleware } from './common/middleware/failed-auth-rate-limit.middleware'
 import { AppService } from './app.service'
+import { RedisConnectionManager } from './common/redis-connection-manager'
+import { BUSINESS_REDIS_AUTOPYPELINING_IGNORED_COMMANDS } from './common/business-redis-options'
 import { DatabaseTelemetry } from './common/utils/database-telemetry'
 import { DatabasePoolWarmup, poolClientOptions } from './common/utils/database-pool-warmup'
 import { UserModule } from './user/user.module'
@@ -32,6 +34,7 @@ import { TypedConfigModule } from './config/typed-config.module'
 import { NotificationModule } from './notification/notification.module'
 import { WebhookModule } from './webhook/webhook.module'
 import { CustomNamingStrategy } from './common/utils/naming-strategy.util'
+import { createAdvisoryLockedDataSource } from './database/advisory-locked-migrations'
 import { MaintenanceMiddleware } from './common/middleware/maintenance.middleware'
 import { AuditModule } from './audit/audit.module'
 import { HealthModule } from './health/health.module'
@@ -50,8 +53,38 @@ import { AdminModule } from './admin/admin.module'
 import { ClickHouseModule } from './clickhouse/clickhouse.module'
 import { BoxliteRestModule } from './boxlite-rest/boxlite-rest.module'
 import { McpModule } from './mcp/mcp.module'
-import { MigrationDataSource } from './migrations/migration-data-source'
 import { CloudAppModule } from './cloud-app/cloud-app.module'
+
+function typeOrmModuleOptions(configService: TypedConfigService) {
+  const shouldRunMigrations = configService.get('runMigrations') || !configService.getOrThrow('production')
+  return {
+    type: 'postgres' as const,
+    host: configService.getOrThrow('database.host'),
+    port: configService.getOrThrow('database.port'),
+    username: configService.getOrThrow('database.username'),
+    password: configService.getOrThrow('database.password'),
+    database: configService.getOrThrow('database.database'),
+    autoLoadEntities: true,
+    installExtensions: false,
+    migrations: [join(__dirname, 'migrations/**/*-migration.{ts,js}')],
+    migrationsTransactionMode: 'each' as const,
+    migrationsRun: shouldRunMigrations,
+    namingStrategy: new CustomNamingStrategy(),
+    manualInitialization: configService.get('skipConnections'),
+    ssl: configService.get('database.tls.enabled')
+      ? {
+          rejectUnauthorized: configService.get('database.tls.rejectUnauthorized'),
+        }
+      : undefined,
+    extra: poolClientOptions(configService.get('database.pool')),
+    cache: {
+      type: 'ioredis' as const,
+      ignoreErrors: true,
+      options: configService.getRedisConfig({ keyPrefix: 'typeorm:' }),
+    },
+    entitySkipConstructor: true,
+  }
+}
 
 @Module({
   imports: [
@@ -80,36 +113,8 @@ import { CloudAppModule } from './cloud-app/cloud-app.module'
     }),
     TypeOrmModule.forRootAsync({
       inject: [TypedConfigService],
-      dataSourceFactory: async (options) => new MigrationDataSource(options),
-      useFactory: (configService: TypedConfigService) => {
-        return {
-          type: 'postgres',
-          host: configService.getOrThrow('database.host'),
-          port: configService.getOrThrow('database.port'),
-          username: configService.getOrThrow('database.username'),
-          password: configService.getOrThrow('database.password'),
-          database: configService.getOrThrow('database.database'),
-          autoLoadEntities: true,
-          installExtensions: false,
-          migrations: [join(__dirname, 'migrations/**/*-migration.{ts,js}')],
-          migrationsTransactionMode: 'each',
-          migrationsRun: configService.get('runMigrations') || !configService.getOrThrow('production'),
-          namingStrategy: new CustomNamingStrategy(),
-          manualInitialization: configService.get('skipConnections'),
-          ssl: configService.get('database.tls.enabled')
-            ? {
-                rejectUnauthorized: configService.get('database.tls.rejectUnauthorized'),
-              }
-            : undefined,
-          extra: poolClientOptions(configService.get('database.pool')),
-          cache: {
-            type: 'ioredis',
-            ignoreErrors: true,
-            options: configService.getRedisConfig({ keyPrefix: 'typeorm:' }),
-          },
-          entitySkipConstructor: true,
-        }
-      },
+      useFactory: typeOrmModuleOptions,
+      dataSourceFactory: createAdvisoryLockedDataSource,
     }),
     BodyParserErrorModule,
     ServeStaticModule.forRoot({
@@ -136,7 +141,22 @@ import { CloudAppModule } from './cloud-app/cloud-app.module'
       inject: [TypedConfigService],
       useFactory: (configService: TypedConfigService) => ({
         type: 'single',
-        options: configService.getRedisConfig(),
+        // Commands issued in the same event-loop tick share one socket flush
+        // instead of one write per command: on the create path the invalidation
+        // DELs and write-through EVALs land together, which is what a
+        // saturated Redis queue actually feels. Excluded commands
+        // (subscribe/multi/auth/…) keep their direct path, and manual
+        // pipelines bypass auto-pipelining entirely. PUBLISH is additionally
+        // pinned out of batching (BUSINESS_REDIS_AUTOPYPELINING_IGNORED_
+        // COMMANDS): a batch aborted on a partial-reply disconnect drops its
+        // remaining commands, and the readiness waiters settle on that
+        // publish — a standalone PUBLISH re-sends across the reconnect
+        // instead. The throttler instance below stays without batching to
+        // keep that change scoped.
+        options: configService.getRedisConfig({
+          enableAutoPipelining: true,
+          autoPipeliningIgnoredCommands: BUSINESS_REDIS_AUTOPYPELINING_IGNORED_COMMANDS,
+        }),
       }),
     }),
     RedisModule.forRootAsync(
@@ -144,7 +164,11 @@ import { CloudAppModule } from './cloud-app/cloud-app.module'
         inject: [TypedConfigService],
         useFactory: (configService: TypedConfigService) => ({
           type: 'single',
-          options: configService.getRedisConfig({ db: 1 }),
+          // Rate-limited endpoints have no catch around the storage INCR: the
+          // default 20-retry bound keeps them "slow but successful" across a
+          // failover window instead of failing fast to 500s (the business
+          // client's fast-fail tradeoff does not apply here).
+          options: configService.getRedisConfig({ db: 1, maxRetriesPerRequest: 20 }),
         }),
       },
       'throttler',
@@ -222,7 +246,7 @@ import { CloudAppModule } from './cloud-app/cloud-app.module'
     }),
   ],
   controllers: [],
-  providers: [AppService, DatabaseTelemetry, DatabasePoolWarmup],
+  providers: [AppService, DatabaseTelemetry, DatabasePoolWarmup, RedisConnectionManager],
 })
 export class AppModule implements NestModule {
   constructor(analytics: AnalyticsService) {

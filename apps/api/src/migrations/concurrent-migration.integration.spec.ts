@@ -4,6 +4,8 @@
 import { randomUUID } from 'node:crypto'
 import { setTimeout } from 'node:timers/promises'
 import { DataSource, MigrationInterface, QueryRunner } from 'typeorm'
+import { createAdvisoryLockedDataSource } from '../database/advisory-locked-migrations'
+import { MIGRATION_LOCK_KEY } from '../database/migration-lock-key'
 import cliDataSource, { baseDataSourceOptions } from './data-source'
 
 class CreateMigrationProbe1796096799000 implements MigrationInterface {
@@ -33,10 +35,10 @@ async function waitForActivity(observer: DataSource, name: string, patterns: str
   const deadline = performance.now() + 5_000
   while (performance.now() < deadline) {
     const [activity] = await observer.query(
-      'SELECT 1 FROM pg_stat_activity WHERE application_name = $1 AND query LIKE ANY($2::text[])',
+      'SELECT query FROM pg_stat_activity WHERE application_name = $1 AND query LIKE ANY($2::text[])',
       [name, patterns],
     )
-    if (activity) return
+    if (activity) return activity.query as string
     await setTimeout(20)
   }
   throw new Error(`Did not observe expected activity from ${name}`)
@@ -61,7 +63,7 @@ databaseTest('reports a committed revert as successful when unlock fails', async
     await source.initialize()
     await expect(source.runMigrations()).resolves.toHaveLength(2)
     const [{ pid }] = await source.query('SELECT pg_backend_pid() AS pid')
-    await observer.query(`CREATE FUNCTION "${schema}".pg_advisory_unlock(bigint) RETURNS boolean
+    await observer.query(`CREATE FUNCTION "${schema}".pg_advisory_unlock(integer, integer) RETURNS boolean
       LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'test unlock failure'; END; $$`)
 
     const revert = await source.undoLastMigration({ transaction: 'none' }).then(
@@ -79,7 +81,7 @@ databaseTest('reports a committed revert as successful when unlock fails', async
     expect(replacement).not.toBe(pid)
 
     // The replacement session can enter the lock after cleanup.
-    await observer.query(`DROP FUNCTION "${schema}".pg_advisory_unlock(bigint)`)
+    await observer.query(`DROP FUNCTION "${schema}".pg_advisory_unlock(integer, integer)`)
     await expect(source.showMigrations()).resolves.toBe(true)
   } finally {
     if (source.isInitialized) await source.destroy()
@@ -116,9 +118,9 @@ databaseTest.each([
 
     try {
       await observer.query(`CREATE SCHEMA "${schema}"`)
-      await observer.query(`CREATE FUNCTION "${schema}".pg_try_advisory_lock(bigint) RETURNS boolean
+      await observer.query(`CREATE FUNCTION "${schema}".pg_try_advisory_lock(integer, integer) RETURNS boolean
         LANGUAGE plpgsql AS $$ BEGIN
-          PERFORM pg_catalog.pg_advisory_lock($1);
+          PERFORM pg_catalog.pg_advisory_lock($1, $2);
           PERFORM pg_catalog.pg_sleep(12);
           RETURN true;
         END; $$`)
@@ -144,8 +146,8 @@ databaseTest.each([
       const deadline = performance.now() + 2_000
       let acquired = false
       while (!acquired && performance.now() < deadline) {
-        const [result] = await contender.query('SELECT pg_try_advisory_lock(hashtextextended($1, 0)) AS acquired', [
-          'boxlite:typeorm:migrations',
+        const [result] = await contender.query('SELECT pg_try_advisory_lock($1, $2) AS acquired', [
+          ...MIGRATION_LOCK_KEY,
         ])
         acquired = result.acquired
         if (!acquired) await setTimeout(20)
@@ -177,8 +179,11 @@ databaseTest(
     const startupName = `${schema}_startup`
     const replicaName = `${schema}_replica`
     const cliName = `${schema}_cli`
-    const startup = new MigrationSource({ ...options, applicationName: startupName, migrationsRun: true })
-    const replica = new MigrationSource({ ...options, applicationName: replicaName, migrationsRun: true })
+    const instances: DataSource[] = []
+    const boot = async (applicationName: string) => {
+      const instance = await createAdvisoryLockedDataSource({ ...options, applicationName, migrationsRun: true })
+      instances.push(instance)
+    }
     const cli = new MigrationSource({ ...options, applicationName: cliName })
     const writer = observer.createQueryRunner()
     const migrations: Promise<unknown>[] = []
@@ -189,21 +194,21 @@ databaseTest(
       await writer.startTransaction()
       await writer.query(`INSERT INTO "${schema}".migration_probe VALUES (1)`)
 
-      const start = startup.initialize()
+      const start = boot(startupName)
       migrations.push(start)
       void start.catch(() => undefined)
       await waitForActivity(observer, startupName, ['CREATE INDEX CONCURRENTLY%'])
 
-      const startReplica = replica.initialize()
+      const startReplica = boot(replicaName)
       migrations.push(startReplica)
       void startReplica.catch(() => undefined)
-      await waitForActivity(observer, replicaName, ['%pg_try_advisory_lock%', 'CREATE INDEX CONCURRENTLY%'])
 
       await cli.initialize()
       const apply = cli.runMigrations()
       migrations.push(apply)
       void apply.catch(() => undefined)
-      await waitForActivity(observer, cliName, ['%pg_try_advisory_lock%', 'CREATE INDEX CONCURRENTLY%'])
+      const query = await waitForActivity(observer, cliName, ['%pg_try_advisory_lock%', 'CREATE INDEX CONCURRENTLY%'])
+      expect(query).toContain('pg_try_advisory_lock')
 
       await writer.commitTransaction()
       await expect(Promise.all([start, startReplica, apply]).then(([, , applied]) => applied)).resolves.toEqual([])
@@ -224,8 +229,7 @@ databaseTest(
       if (writer.isTransactionActive) await writer.rollbackTransaction()
       await writer.release()
       await Promise.allSettled(migrations)
-      if (startup.isInitialized) await startup.destroy()
-      if (replica.isInitialized) await replica.destroy()
+      for (const instance of instances) await instance.destroy()
       if (cli.isInitialized) await cli.destroy()
       await observer.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`)
       await observer.destroy()

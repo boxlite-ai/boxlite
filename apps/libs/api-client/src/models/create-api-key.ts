@@ -20,7 +20,7 @@ export interface CreateApiKey {
      */
     'name': string;
     /**
-     * When omitted, requests all non-App permissions and the App Hosting permissions enabled for the organization. The caller must be allowed to grant every requested permission.
+     * Omitting permissions requests all standard permissions and enabled App Hosting permissions. Only a signed-in organization owner can explicitly grant write:webhooks. The caller must be allowed to grant every requested permission.
      */
     'permissions'?: Array<CreateApiKeyPermissionsEnum>;
     /**
@@ -51,6 +51,7 @@ export const CreateApiKeyPermissionsEnum = {
     DELETE_APPS: 'delete:apps',
     WRITE_SECRETS: 'write:secrets',
     READ_SECRETS: 'read:secrets',
+    WRITE_WEBHOOKS: 'write:webhooks',
     UNKNOWN_DEFAULT_OPEN_API: '11184809',
 } as const;
 

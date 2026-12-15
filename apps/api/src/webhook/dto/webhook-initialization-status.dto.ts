@@ -5,7 +5,7 @@
  */
 
 import { ApiProperty, ApiSchema } from '@nestjs/swagger'
-import { WebhookInitialization } from '../entities/webhook-initialization.entity'
+import type { ApplicationOut } from 'svix'
 
 @ApiSchema({ name: 'WebhookInitializationStatus' })
 export class WebhookInitializationStatusDto {
@@ -23,38 +23,37 @@ export class WebhookInitializationStatusDto {
   svixApplicationId?: string
 
   @ApiProperty({
-    description: 'The error reason for the last initialization attempt',
-    example: 'Failed to create Svix application',
+    description: 'Compatibility field, always null',
     nullable: true,
   })
   lastError?: string
 
   @ApiProperty({
-    description: 'The number of times the initialization has been attempted',
-    example: 3,
+    description: 'Compatibility field, always zero',
+    example: 0,
   })
   retryCount: number
 
   @ApiProperty({
-    description: 'When the webhook initialization was created',
+    description: 'When the Svix application was created',
     example: '2023-01-01T00:00:00.000Z',
   })
   createdAt: string
 
   @ApiProperty({
-    description: 'When the webhook initialization was last updated',
+    description: 'When the Svix application was last updated',
     example: '2023-01-01T00:00:00.000Z',
   })
   updatedAt: string
 
-  static fromWebhookInitialization(webhookInitialization: WebhookInitialization): WebhookInitializationStatusDto {
+  static fromApplication(organizationId: string, application: ApplicationOut): WebhookInitializationStatusDto {
     return {
-      organizationId: webhookInitialization.organizationId,
-      svixApplicationId: webhookInitialization.svixApplicationId,
-      lastError: webhookInitialization.lastError,
-      retryCount: webhookInitialization.retryCount,
-      createdAt: webhookInitialization.createdAt.toISOString(),
-      updatedAt: webhookInitialization.updatedAt.toISOString(),
+      organizationId,
+      svixApplicationId: application.id,
+      lastError: null,
+      retryCount: 0,
+      createdAt: application.createdAt.toISOString(),
+      updatedAt: application.updatedAt.toISOString(),
     }
   }
 }

@@ -349,7 +349,7 @@ export async function buildApi(input: ApiInputs) {
         POSTHOG_API_KEY: posthogApiKey.value,
         POSTHOG_HOST: envOr('POSTHOG_HOST', 'https://us.posthog.com'),
 
-        // Svix (webhook delivery; empty token = off → dashboard logs cosmetic errors)
+        // An empty Svix token disables delivery and hides Webhook settings.
         SVIX_AUTH_TOKEN: svixAuthToken.value,
         ...(process.env.SVIX_SERVER_URL && { SVIX_SERVER_URL: process.env.SVIX_SERVER_URL }),
 
