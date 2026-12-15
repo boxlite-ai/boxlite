@@ -13,17 +13,15 @@ use crate::runtime::options::BoxOptions;
 pub(crate) const MAX_SUPPORTED_FULL_VERSION: u32 = FullCheckpointManifest::FORMAT_VERSION;
 
 /// VM state filename inside full checkpoint archives and `box_home/checkpoint/`.
-#[allow(dead_code, reason = "used by checkpoint import/export PRs")]
 pub(crate) const VMSTATE_FILENAME: &str = "vmstate";
 
 /// Guest rootfs disk filename inside full checkpoint archives and `box_home/checkpoint/`.
-#[allow(dead_code, reason = "used by checkpoint import/export PRs")]
 pub(crate) const GUEST_ROOTFS_FILENAME: &str = "guest-rootfs.ext4";
 
 /// Full VM memory and device checkpoint metadata stored in `format: "full"` manifests.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemoryCheckpointMetadata {
-    /// Size of the captured VM memory/state in bytes (Runner #3106 contract).
+    /// Logical file size of `vmstate` in bytes (metadata length, not guest RAM capacity).
     pub memory_size_bytes: u64,
     /// Lowercase VMM engine identifier that captured the checkpoint (e.g. `"libkrun"`).
     pub engine: String,
@@ -33,7 +31,7 @@ pub struct MemoryCheckpointMetadata {
     pub container_id: String,
     /// Canonical sparse SHA-256 checksum of `vmstate` (`sparse-sha256:<hex>`).
     pub vmstate_checksum: String,
-    /// Size of `vmstate` in bytes.
+    /// Logical file size of `vmstate` in bytes (must equal `memory_size_bytes`).
     pub vmstate_size_bytes: u64,
     /// SHA-256 checksum of `guest-rootfs.ext4`.
     pub guest_rootfs_checksum: String,
