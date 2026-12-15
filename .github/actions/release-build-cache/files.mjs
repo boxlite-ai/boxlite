@@ -4,7 +4,8 @@ import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { constants, createReadStream, globSync } from 'node:fs'
 import { copyFile, lstat, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises'
-import { dirname, join, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
+import { selectWheels } from './wheels.mjs'
 import { validUnit } from './record.mjs'
 
 function members(unit) {
@@ -24,7 +25,7 @@ function members(unit) {
   }
 }
 
-async function digest(file) {
+export async function digest(file) {
   const hash = createHash('sha256')
   for await (const chunk of createReadStream(file)) hash.update(chunk)
   return hash.digest('hex')
@@ -64,7 +65,7 @@ export async function saveFiles({ root, unit, dependency }) {
   return digest(join(cache, 'receipt.json'))
 }
 
-export async function restoreFiles({ root, unit, dependency, digest: expected }) {
+export async function restoreFiles({ root, unit, dependency, digest: expected, plan }) {
   const cache = join(root, '.release-build-cache')
   let names
   try {
@@ -76,6 +77,10 @@ export async function restoreFiles({ root, unit, dependency, digest: expected })
     const files = await inventory(join(cache, 'files'), unit)
     assert.deepEqual(files, saved.files)
     names = Object.keys(files)
+    if (unit.startsWith('wheels-')) {
+      const wheels = names.filter(name => name.endsWith('.whl')).map(name => basename(name))
+      assert.deepEqual(selectWheels(plan.tag, unit, plan.wheels[unit], wheels), wheels, 'Cached wheel set differs from the release contract')
+    }
   } catch (error) {
     console.warn('Rebuilding ' + unit + ': ' + error.message)
     return false

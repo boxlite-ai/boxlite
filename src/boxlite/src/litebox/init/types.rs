@@ -368,7 +368,8 @@ pub struct PreparedBootAssets {
 ///   2. preserves on-disk diagnostic files (intentional — line 201 comment),
 ///   3. marks the box as `Failed` with `error_reason` so the record survives
 ///      for retry/inspection (canonical pattern: Daytona ERROR, Kata startVM
-///      defer, containerd status.ExitCode, Docker SetError+CheckpointTo),
+///      defer, containerd status.ExitCode, Docker SetError+CheckpointTo), and
+///      syncs the owning `BoxImpl` cached state after releasing the DB lock,
 ///   4. increments the failure counter.
 ///
 /// The caller is expected to call `set_last_error()` before the error
@@ -378,6 +379,8 @@ pub struct CleanupGuard {
     box_id: BoxID,
     layout: Option<BoxFilesystemLayout>,
     handler: Option<SharedVmmHandler>,
+    box_state: Option<std::sync::Arc<parking_lot::RwLock<crate::runtime::types::BoxState>>>,
+    resolved_image: Option<crate::images::ResolvedImage>,
     armed: bool,
     /// Captured cause for the eventual `Failed` state. Populated by the init
     /// pipeline caller via `set_last_error()` before the error propagates.
@@ -393,6 +396,8 @@ impl CleanupGuard {
             box_id,
             layout: None,
             handler: None,
+            box_state: None,
+            resolved_image: None,
             armed: true,
             last_error: None,
         }
@@ -415,6 +420,20 @@ impl CleanupGuard {
     /// Register handler for cleanup on failure.
     pub fn set_handler(&mut self, handler: Box<dyn VmmHandler>) {
         self.handler = Some(std::sync::Arc::new(std::sync::Mutex::new(handler)));
+    }
+
+    /// Register the owning box's cached state so Drop can sync `Failed` after DB save.
+    pub fn set_box_state(
+        &mut self,
+        state: std::sync::Arc<parking_lot::RwLock<crate::runtime::types::BoxState>>,
+    ) {
+        self.box_state = Some(state);
+    }
+
+    /// Record the resolved image provenance created for a fresh rootfs disk so
+    /// Drop preserves it when a later initialization stage fails.
+    pub fn set_resolved_image(&mut self, resolved_image: Option<crate::images::ResolvedImage>) {
+        self.resolved_image = resolved_image;
     }
 
     /// Hand the live state its controller while retaining rollback authority.
@@ -472,14 +491,19 @@ impl Drop for CleanupGuard {
         //    artifacts are torn down. Deletion is user-initiated."
         // Replaces the previous unconditional remove_box() which silently
         // orphaned on-disk state and lost the user's sandbox.
-        match self.runtime.box_manager.update_box(&self.box_id) {
+        let synced_failed_state = match self.runtime.box_manager.update_box(&self.box_id) {
             Ok(mut state) => {
                 state.mark_failed(reason);
-                if let Err(e) = self.runtime.box_manager.save_box(&self.box_id, &state) {
-                    tracing::warn!(
-                        box_id = %self.box_id,
-                        "Failed to persist Failed state during cleanup: {}", e
-                    );
+                state.record_resolved_image(self.resolved_image.take());
+                match self.runtime.box_manager.save_box(&self.box_id, &state) {
+                    Ok(()) => Some(state),
+                    Err(e) => {
+                        tracing::warn!(
+                            box_id = %self.box_id,
+                            "Failed to persist Failed state during cleanup: {}", e
+                        );
+                        None
+                    }
                 }
             }
             Err(e) => {
@@ -487,7 +511,14 @@ impl Drop for CleanupGuard {
                     box_id = %self.box_id,
                     "Could not load state to mark Failed (record may have been deleted concurrently): {}", e
                 );
+                None
             }
+        };
+
+        // Update cached in-memory state only after DB persistence succeeds and
+        // its lock is released, keeping DB and memory aligned without nested locks.
+        if let (Some(failed_state), Some(box_state)) = (synced_failed_state, &self.box_state) {
+            *box_state.write() = failed_state;
         }
 
         // Increment failure counter (existing Prometheus metric).
@@ -504,10 +535,13 @@ impl Drop for CleanupGuard {
 /// Tasks read from config/runtime and write to Option fields.
 pub struct InitPipelineContext {
     pub outbound_policy: Option<crate::runtime::options::OutboundNetworkConfig>,
+    pub outbound_revision: Option<crate::net::OutboundRevision>,
     pub config: BoxConfig,
     pub runtime: SharedRuntimeImpl,
     pub guard: CleanupGuard,
     pub reuse_rootfs: bool,
+    /// Whether this box has never reached `Running` (`state.started_at.is_none()`).
+    pub never_started: bool,
     /// Skip waiting for guest ready signal (for reattach to running box).
     pub skip_guest_wait: bool,
 
@@ -559,10 +593,12 @@ impl InitPipelineContext {
         let guard = CleanupGuard::new(runtime.clone(), config.id.clone());
         Self {
             outbound_policy: None,
+            outbound_revision: None,
             config,
             runtime,
             guard,
             reuse_rootfs,
+            never_started: false,
             skip_guest_wait,
             layout: None,
             boot_assets: None,

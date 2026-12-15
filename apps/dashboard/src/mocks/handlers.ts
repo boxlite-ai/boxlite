@@ -59,8 +59,18 @@ import {
 
 const BILLING_API_URL = `${window.location.origin}/api/billing`
 const API_URL = import.meta.env.VITE_API_URL
-// Keep the selected billing fixture through client-side onboarding/navigation.
-const billingPreview = new URLSearchParams(window.location.search).get('preview')
+// Keep the selected billing fixture through client-side navigation and refreshes in this tab;
+// open a URL with another `?preview=` value to switch fixtures.
+const previewKey = 'boxlite:mock-billing-preview'
+const billingPreview = (() => {
+  const requested = new URLSearchParams(window.location.search).get('preview')
+  try {
+    if (requested) sessionStorage.setItem(previewKey, requested)
+    return requested ?? sessionStorage.getItem(previewKey)
+  } catch {
+    return requested
+  }
+})()
 const newUserPreview = billingPreview === 'new-user' || billingPreview === 'new-user-unfunded'
 const mockOrganizations =
   import.meta.env.VITE_MOCK_MULTIPLE_ORGANIZATIONS === 'true'
@@ -136,7 +146,10 @@ function planCatalogHandlers(catalog: () => Plan[]) {
   return [
     http.get(`${BILLING_API_URL}/plan`, () => HttpResponse.json(catalog())),
     http.get(`${BILLING_API_URL}/organization/:organizationId/plan/trial-eligibility`, () => {
-      const hasTrial = billingPreview === 'trial-eligible' && MOCK_PAYMENT_METHODS.some((method) => method.isDefault)
+      // `new-user` previews a trial-eligible signup with no card; `new-user-unfunded` has no trial.
+      const hasTrial =
+        billingPreview === 'new-user' ||
+        (billingPreview === 'trial-eligible' && MOCK_PAYMENT_METHODS.some((method) => method.isDefault))
       const plans = catalog().map((plan) => {
         const eligible = hasTrial && plan.selfServe && (plan.priceMonthlyCents ?? 0) > 0
         return { name: plan.name, eligible, durationSeconds: eligible ? 259200 : 0 }
@@ -580,7 +593,8 @@ export const handlers = [
       concurrencyLimit: null,
       selfServe: false,
     }
-    if (billingPreview === 'subscription-cards' || billingPreview === 'trial-eligible') {
+    // These previews, and the new-user ones, use the live tiers: Go (shown as Starter) and Team.
+    if (billingPreview === 'subscription-cards' || billingPreview === 'trial-eligible' || newUserPreview) {
       return [
         {
           id: 'starter',

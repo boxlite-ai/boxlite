@@ -35,7 +35,7 @@ export interface McpAttachResult {
  * ticket, so no credential travels with it. Output printed before the socket
  * opened is not lost: the runner replays each stream's backlog on subscribe.
  * The wait is bounded; on timeout the result says so and the agent can poll
- * `getExecution` or attach again.
+ * `getExecution` for status and exit code.
  */
 export function collectAttach(url: string, executionId: string, timeoutMs: number): Promise<McpAttachResult> {
   const streams = { [STDOUT]: new BoundedText(), [STDERR]: new BoundedText() }

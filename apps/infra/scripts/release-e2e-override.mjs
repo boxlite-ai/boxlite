@@ -71,9 +71,9 @@ export async function reviewHistory(env, request = api) {
 }
 
 export function subject(env) {
-  const { GITHUB_RUN_ID, GITHUB_RUN_ATTEMPT, DEPLOYMENT_ATTEMPT, CANDIDATE, DIGEST, TAG, SHA, EVIDENCE_ID } = env
+  const { GITHUB_RUN_ID, GITHUB_RUN_ATTEMPT, E2E_ATTEMPT, CANDIDATE, DIGEST, TAG, SHA, EVIDENCE_ID } = env
   for (const value of [GITHUB_RUN_ID, GITHUB_RUN_ATTEMPT, CANDIDATE, EVIDENCE_ID]) assert.match(value, /^[1-9]\d*$/)
-  assert.equal(GITHUB_RUN_ATTEMPT, DEPLOYMENT_ATTEMPT, 'Re-run all jobs for fresh deployment and evidence')
+  assert.equal(GITHUB_RUN_ATTEMPT, E2E_ATTEMPT, 'Failure evidence must come from the current attempt')
   assert.match(DIGEST, /^sha256:[a-f0-9]{64}$/)
   assert.match(SHA, /^[a-f0-9]{40}$/)
   assert.match(TAG, /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/)
@@ -84,9 +84,9 @@ export function subject(env) {
 export function approveFailedTests(evidence, history, env, binding) {
   assert.deepEqual(binding.subject, subject(env), 'Waiver belongs to another request')
   assert.equal(binding.environment, history.environment, 'Waiver Environment changed')
-  const { GITHUB_RUN_ID, DEPLOYMENT_ATTEMPT, CANDIDATE, DIGEST, TAG, SHA, PINS, EVIDENCE_ID } = env
+  const { GITHUB_RUN_ID, E2E_ATTEMPT, CANDIDATE, DIGEST, TAG, SHA, PINS, EVIDENCE_ID } = env
   for (const [key, value] of Object.entries({
-    status: 'failed', run: Number(GITHUB_RUN_ID), attempt: Number(DEPLOYMENT_ATTEMPT),
+    status: 'failed', run: Number(GITHUB_RUN_ID), attempt: Number(E2E_ATTEMPT),
     candidate: Number(CANDIDATE), digest: DIGEST, tag: TAG, sha: SHA,
   })) assert.equal(evidence[key], value, 'Failure evidence differs from deployment: ' + key)
 

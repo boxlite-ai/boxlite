@@ -13,6 +13,7 @@ import axios from 'axios'
 import { EventEmitter } from 'node:events'
 import { Box } from '../box/entities/box.entity'
 import { BoxState } from '../box/enums/box-state.enum'
+import { BoxCreationAdmission } from '../box/enums/box-creation-admission.enum'
 import { BOX_EVENT_CHANNEL } from '../common/constants/constants'
 import { Context } from '../common/context/context'
 
@@ -44,7 +45,10 @@ it('audits real attach ticket issuance without leaking its ticket or key hash', 
   } as never)
   const controller = new BoxController(
     {} as never,
-    { findOneByIdOrName: async () => ({ id: 'box-id' }) } as never,
+    {
+      findOneByIdOrName: async () => ({ id: 'box-id', creationAdmission: BoxCreationAdmission.ADMITTED }),
+      assertCommerciallyAdmitted: jest.fn(),
+    } as never,
     { duplicate: () => ({ subscribe: () => undefined, on: () => undefined }) } as never,
     tickets,
   )
@@ -96,7 +100,10 @@ it('retains the resolved box ID when attach ticket persistence fails', async () 
   } as never)
   const controller = new BoxController(
     {} as never,
-    { findOneByIdOrName: async () => ({ id: 'box-id' }) } as never,
+    {
+      findOneByIdOrName: async () => ({ id: 'box-id', creationAdmission: BoxCreationAdmission.ADMITTED }),
+      assertCommerciallyAdmitted: jest.fn(),
+    } as never,
     { duplicate: () => ({ subscribe: () => undefined, on: () => undefined }) } as never,
     tickets,
   )

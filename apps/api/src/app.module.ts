@@ -9,6 +9,7 @@ import { VersionHeaderMiddleware } from './common/middleware/version-header.midd
 import { FailedAuthRateLimitMiddleware } from './common/middleware/failed-auth-rate-limit.middleware'
 import { AppService } from './app.service'
 import { DatabaseTelemetry } from './common/utils/database-telemetry'
+import { DatabasePoolWarmup, poolClientOptions } from './common/utils/database-pool-warmup'
 import { UserModule } from './user/user.module'
 import { TypeOrmModule } from '@nestjs/typeorm'
 import { BoxModule } from './box/box.module'
@@ -97,12 +98,7 @@ import { CloudAppModule } from './cloud-app/cloud-app.module'
                 rejectUnauthorized: configService.get('database.tls.rejectUnauthorized'),
               }
             : undefined,
-          extra: {
-            max: configService.get('database.pool.max'),
-            min: configService.get('database.pool.min'),
-            idleTimeoutMillis: configService.get('database.pool.idleTimeoutMillis'),
-            connectionTimeoutMillis: configService.get('database.pool.connectionTimeoutMillis'),
-          },
+          extra: poolClientOptions(configService.get('database.pool')),
           cache: {
             type: 'ioredis',
             ignoreErrors: true,
@@ -223,7 +219,7 @@ import { CloudAppModule } from './cloud-app/cloud-app.module'
     }),
   ],
   controllers: [],
-  providers: [AppService, DatabaseTelemetry],
+  providers: [AppService, DatabaseTelemetry, DatabasePoolWarmup],
 })
 export class AppModule implements NestModule {
   constructor(analytics: AnalyticsService) {

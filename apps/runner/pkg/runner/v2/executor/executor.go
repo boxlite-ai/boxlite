@@ -54,6 +54,7 @@ type Executor struct {
 	operationMu       sync.Mutex
 	boxOperations     map[string]*boxOperation
 	secretFetcher     *secretFetcher
+	jobcache          *jobCache
 }
 
 type boxOperation struct {
@@ -102,19 +103,100 @@ func NewExecutor(reportCtx context.Context, cfg *ExecutorConfig) (*Executor, err
 		migrateWorkDir:    cfg.MigrateWorkDir,
 		checkpointWorkDir: cfg.CheckpointWorkDir,
 		secretFetcher:     newSecretFetcher(os.Getenv("SECRET_SERVER_URL"), os.Getenv("BOXLITE_RUNNER_ATTESTOR")),
+		jobcache:          newJobCache(defaultJobCacheTTL, defaultJobCacheCapacity, time.Now),
 	}, nil
+}
+
+func (e *Executor) directJobCache() *jobCache {
+	e.operationMu.Lock()
+	defer e.operationMu.Unlock()
+	if e.jobcache == nil {
+		e.jobcache = newJobCache(defaultJobCacheTTL, defaultJobCacheCapacity, time.Now)
+	}
+	return e.jobcache
+}
+
+// AcceptDirectCreate atomically registers a direct CREATE_BOX and returns without waiting for native work.
+// Like the poller, it refuses new work once shutdown has begun; the HTTP listener
+// outlives intake, so the request context alone does not carry that signal.
+func (e *Executor) AcceptDirectCreate(ctx context.Context, job *apiclient.Job) error {
+	if e.reportCtx.Err() != nil {
+		return ErrDirectCreateShuttingDown
+	}
+	ctx = context.WithoutCancel(ctx)
+	cache := e.directJobCache()
+	entry, isNew, err := cache.register(job.GetId())
+	if err != nil {
+		return err
+	}
+	if isNew {
+		go e.execute(ctx, job, entry)
+		return nil
+	}
+
+	done, result, reported := cache.snapshot(entry)
+	if done && !reported {
+		// The retry only reports the cached result; the payload's memory is
+		// no longer needed once the job has finished executing.
+		job.Payload = nil
+		go e.retryDirectReport(ctx, job, entry, result)
+	}
+	return nil
+}
+
+func (e *Executor) retryDirectReport(ctx context.Context, job *apiclient.Job, entry *jobCacheEntry, result *jobResult) {
+	// One report loop per entry: a duplicate accept racing a startup replay
+	// must not send overlapping report attempts for the same result.
+	if !e.directJobCache().beginReport(entry) {
+		return
+	}
+	// The report lives on the executor's context like every other terminal
+	// callback: an HTTP request that already returned, or a startup sequence
+	// that has moved on, must not own the retry's lifetime.
+	ctx = trace.ContextWithSpan(e.reportCtx, trace.SpanFromContext(e.extractTraceContext(ctx, job)))
+	if err := e.updateJobStatus(ctx, job.GetId(), result.status, result.resultMetadata, result.errorMessage); err != nil {
+		e.log.ErrorContext(ctx, "Failed to retry direct job status", "job_id", job.GetId(), "error", err)
+		e.directJobCache().abandonReport(entry)
+		return
+	}
+	e.directJobCache().markReported(entry)
 }
 
 type startupRecoveryKey struct{}
 
 // Recover executes a job listed as in progress on runner startup.
-// The job may have run before the previous process exited.
+// The job may have run before the previous process exited, or it may be a
+// direct dispatch the previous process accepted mid-flight. The replay
+// registers through the same dedupe cache as the HTTP intake, so a job the
+// intake already accepted (or reported) executes — and reports — exactly
+// once; a cache at capacity falls back to the ordinary path rather than
+// strand a mid-flight job.
 func (e *Executor) Recover(ctx context.Context, job *apiclient.Job) {
-	e.Execute(context.WithValue(ctx, startupRecoveryKey{}, true), job)
+	ctx = context.WithValue(ctx, startupRecoveryKey{}, true)
+	cache := e.directJobCache()
+	entry, isNew, err := cache.register(job.GetId())
+	if err != nil {
+		e.log.WarnContext(ctx, "Startup replay could not register in the direct cache", "job_id", job.GetId(), "error", err)
+		go e.execute(ctx, job, nil)
+		return
+	}
+	if !isNew {
+		done, result, reported := cache.snapshot(entry)
+		if done && !reported {
+			job.Payload = nil
+			go e.retryDirectReport(ctx, job, entry, result)
+		}
+		return
+	}
+	go e.execute(ctx, job, entry)
 }
 
 // Execute processes a job and updates its status.
 func (e *Executor) Execute(ctx context.Context, job *apiclient.Job) {
+	e.execute(ctx, job, nil)
+}
+
+func (e *Executor) execute(ctx context.Context, job *apiclient.Job, directEntry *jobCacheEntry) {
 	if job.Type == apiclient.JOBTYPE_EXPORT_CHECKPOINT || job.Type == apiclient.JOBTYPE_UPLOAD_CHECKPOINT || job.Type == apiclient.JOBTYPE_IMPORT_CHECKPOINT {
 		// Native export cancellation stops waiting, not capture. The accepted
 		// job owns its files and BOX slot until native work actually returns.
@@ -183,17 +265,38 @@ func (e *Executor) Execute(ctx context.Context, job *apiclient.Job) {
 		jobLog.InfoContext(ctx, "Job completed successfully")
 	}
 
+	if directEntry != nil {
+		e.directJobCache().complete(directEntry, &jobResult{
+			status:         status,
+			resultMetadata: resultMetadata,
+			errorMessage:   errorMessage,
+		})
+	}
+
 	if e.reportCtx.Err() != nil {
+		return
+	}
+	// The primary report claims the entry's single report loop, the same
+	// claim retryDirectReport uses: a duplicate accept that snapshots the
+	// completed result while this report is in flight must not spawn an
+	// overlapping report attempt for the same job.
+	if directEntry != nil && !e.directJobCache().beginReport(directEntry) {
 		return
 	}
 	reportCtx := trace.ContextWithSpan(e.reportCtx, trace.SpanFromContext(ctx))
 	// Report status to API
 	reportErr := e.updateJobStatus(reportCtx, job.GetId(), status, resultMetadata, errorMessage)
 	if reportErr != nil {
+		if directEntry != nil {
+			e.directJobCache().abandonReport(directEntry)
+		}
 		jobSpan.RecordError(reportErr)
 		jobSpan.SetStatus(codes.Error, "update job status failed")
 		jobLog.ErrorContext(ctx, "Failed to update job status", "error", reportErr)
 	} else {
+		if directEntry != nil {
+			e.directJobCache().markReported(directEntry)
+		}
 		e.acknowledgeCheckpointUpload(ctx, job)
 	}
 }

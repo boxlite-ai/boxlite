@@ -456,7 +456,7 @@ user keeps its own default organization; the moved one becomes its default only
 when it had none. Organizations are never merged.
 
 The API caches a validated key with its owner for
-`API_KEY_VALIDATION_CACHE_TTL_SECONDS` (10 by default). Once the move commits,
+`API_KEY_VALIDATION_CACHE_TTL_SECONDS` (10800 seconds / three hours by default). Once the move commits,
 it drops each moved key from that cache, so the key's next request reads its
 new owner instead of waiting the cache out; a request already reading the
 database during the move can still cache the old owner until it expires. If

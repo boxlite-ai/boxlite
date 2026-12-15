@@ -3,10 +3,12 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+import { Logger } from '@nestjs/common'
 import {
   invalidateMembershipAccessCache,
   invalidateOrganizationAccessCache,
   OrganizationAccessCache,
+  organizationAccessLocalCache,
 } from './organization-access-cache.service'
 import { Organization } from '../entities/organization.entity'
 
@@ -17,6 +19,7 @@ class FakeRedis {
   readonly generationExpirations: Array<{ key: string; seconds: number }> = []
   failReads = false
   failWrites = false
+  failWritesLeft = 0
 
   async get(key: string): Promise<string | null> {
     if (this.failReads) throw new Error('redis unavailable')
@@ -27,6 +30,10 @@ class FakeRedis {
 
   async eval(script: string, _keyCount: number, generationKey: string, valueKey: string, ...args: string[]) {
     if (this.failWrites) throw new Error('redis unavailable')
+    if (this.failWritesLeft > 0) {
+      this.failWritesLeft--
+      throw new Error('redis unavailable')
+    }
     if (args.length === 0) {
       this.generations.set(generationKey, (this.generations.get(generationKey) ?? 0) + 1)
       this.values.delete(valueKey)
@@ -44,7 +51,10 @@ class FakeRedis {
 }
 
 describe('OrganizationAccessCache', () => {
-  it('coalesces organization loads and returns independent objects with a 10-second TTL', async () => {
+  beforeEach(() => {
+    organizationAccessLocalCache.clear()
+  })
+  it('coalesces organization loads and returns independent objects with a 72-hour TTL', async () => {
     const redis = new FakeRedis()
     const cache = new OrganizationAccessCache(redis as any)
     let release!: (value: Record<string, unknown>) => void
@@ -60,7 +70,75 @@ describe('OrganizationAccessCache', () => {
     expect(left).toEqual(right)
     expect(left).not.toBe(right)
     expect(left).toBeInstanceOf(Organization)
-    expect(redis.expirations).toContainEqual({ key: 'organization:org-1', seconds: 10 })
+    expect(redis.expirations).toContainEqual({ key: 'organization:org-1', seconds: 30 * 60 })
+  })
+
+  it('serves a repeated organization read from the local layer without touching Redis', async () => {
+    const redis = new FakeRedis()
+    const cache = new OrganizationAccessCache(redis as any)
+    const loader = jest
+      .fn()
+      .mockResolvedValue(Object.assign(Object.create(Organization.prototype), { id: 'org-1', suspended: false }))
+    const getSpy = jest.spyOn(redis, 'get')
+
+    const first = await cache.getOrganization('org-1', loader as any)
+    const getCallsAfterLoad = getSpy.mock.calls.length
+    const second = await cache.getOrganization('org-1', loader as any)
+
+    expect(loader).toHaveBeenCalledTimes(1)
+    expect(second).toEqual(first)
+    expect(second).not.toBe(first)
+    expect(getSpy.mock.calls.length).toBe(getCallsAfterLoad)
+  })
+
+  it('promotes a shared hit into the local layer so later reads skip Redis', async () => {
+    const redis = new FakeRedis()
+    redis.values.set('organization:org-1', JSON.stringify({ id: 'org-1', suspended: false }))
+    const cache = new OrganizationAccessCache(redis as any)
+    const loader = jest.fn()
+    const getSpy = jest.spyOn(redis, 'get')
+
+    const first = await cache.getOrganization('org-1', loader as any)
+    expect(first).toBeInstanceOf(Organization)
+    expect(loader).not.toHaveBeenCalled()
+    const getCallsAfterSharedHit = getSpy.mock.calls.length
+
+    const second = await cache.getOrganization('org-1', loader as any)
+
+    expect(second).toEqual(first)
+    expect(second).not.toBe(first)
+    expect(getSpy.mock.calls.length).toBe(getCallsAfterSharedHit)
+  })
+
+  it('does not fill the local layer when the shared write fails', async () => {
+    const redis = new FakeRedis()
+    redis.failWrites = true
+    const cache = new OrganizationAccessCache(redis as any)
+    const loader = jest
+      .fn()
+      .mockResolvedValue(Object.assign(Object.create(Organization.prototype), { id: 'org-1', suspended: false }))
+
+    await cache.getOrganization('org-1', loader as any)
+    await cache.getOrganization('org-1', loader as any)
+
+    expect(loader).toHaveBeenCalledTimes(2)
+  })
+
+  it('drops the local entry when the shared invalidation runs', async () => {
+    const redis = new FakeRedis()
+    redis.values.set('organization:org-1', JSON.stringify({ id: 'org-1', suspended: false }))
+    const cache = new OrganizationAccessCache(redis as any)
+    const loader = jest
+      .fn()
+      .mockResolvedValue(Object.assign(Object.create(Organization.prototype), { id: 'org-1', suspended: false }))
+
+    await cache.getOrganization('org-1', loader as any)
+    expect(loader).not.toHaveBeenCalled()
+
+    await invalidateOrganizationAccessCache(redis as any, 'org-1')
+    await cache.getOrganization('org-1', loader as any)
+
+    expect(loader).toHaveBeenCalledTimes(1)
   })
 
   it('does not write an old organization result after invalidation', async () => {
@@ -120,7 +198,25 @@ describe('OrganizationAccessCache', () => {
 })
 
 describe('OrganizationAccessCache degraded Redis', () => {
+  beforeEach(() => {
+    organizationAccessLocalCache.clear()
+  })
+
   const org = (id: string, suspended = false) => Object.assign(new Organization(), { id, suspended })
+
+  // The background repair runs on real timers; polls keep the tests
+  // deterministic about its outcome without pinning its schedule.
+  function waitFor(predicate: () => boolean, timeoutMs = 5_000): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const startedAt = Date.now()
+      const poll = () => {
+        if (predicate()) return resolve()
+        if (Date.now() - startedAt > timeoutMs) return reject(new Error('condition not reached in time'))
+        setTimeout(poll, 10)
+      }
+      poll()
+    })
+  }
 
   it('falls back to the loader when a cache read fails and still returns the loaded value', async () => {
     const redis = new FakeRedis()
@@ -255,5 +351,101 @@ describe('OrganizationAccessCache degraded Redis', () => {
     expect(redis.generationExpirations).toEqual([
       { key: 'organization-access:generation:organization:org-1', seconds: 3600 },
     ])
+  })
+
+  it('retries a failed invalidation with backoff and clears the entry once Redis recovers', async () => {
+    const error = jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined)
+    try {
+      const redis = new FakeRedis()
+      const cache = new OrganizationAccessCache(redis as any)
+      const loader = jest.fn().mockResolvedValue(org('org-1'))
+      await cache.getOrganization('org-1', loader)
+      redis.failWritesLeft = 2
+
+      await cache.invalidateOrganization('org-1')
+
+      // The third attempt landed: the generation moved and the stale entry is gone.
+      expect(redis.values.has('organization:org-1')).toBe(false)
+      expect(redis.generations.get('organization-access:generation:organization:org-1')).toBe(1)
+      expect(error).not.toHaveBeenCalled()
+    } finally {
+      error.mockRestore()
+    }
+  })
+
+  it('logs the cache key when every invalidation attempt fails', async () => {
+    const error = jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined)
+    try {
+      const redis = new FakeRedis()
+      const cache = new OrganizationAccessCache(redis as any)
+      const loader = jest.fn().mockResolvedValue(org('org-1'))
+      await cache.getOrganization('org-1', loader)
+      redis.failWritesLeft = 99
+
+      await cache.invalidateOrganization('org-1')
+
+      // The background repair fails its own attempts too and gives up; wait
+      // for it so no repair timer outlives the test.
+      await waitFor(() => error.mock.calls.some((call) => String(call[0]).includes('Gave up repairing')))
+      expect(error).toHaveBeenCalledWith(expect.stringContaining('organization:org-1'), expect.any(Error))
+    } finally {
+      error.mockRestore()
+    }
+  })
+
+  it('repairs a fully failed invalidation in the background until the shared entry is gone', async () => {
+    const error = jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined)
+    try {
+      const redis = new FakeRedis()
+      const cache = new OrganizationAccessCache(redis as any)
+      const loader = jest.fn().mockResolvedValue(org('org-1'))
+      await cache.getOrganization('org-1', loader)
+      redis.failWritesLeft = 4 // the three awaited attempts fail, and so does the first repair attempt
+
+      await cache.invalidateOrganization('org-1')
+      expect(redis.values.has('organization:org-1')).toBe(true)
+
+      // The repair keeps going on its own: its second attempt clears the
+      // shared entry, bumps the generation and retires the local entry the
+      // failed window may have left standing.
+      await waitFor(() => !redis.values.has('organization:org-1'))
+      expect(redis.generations.get('organization-access:generation:organization:org-1')).toBe(1)
+      expect(organizationAccessLocalCache.get('organization:org-1')).toBeUndefined()
+    } finally {
+      error.mockRestore()
+    }
+  })
+
+  it('clears the local entry only after the shared invalidation lands', async () => {
+    const redis = new FakeRedis()
+    const cache = new OrganizationAccessCache(redis as any)
+    const loader = jest.fn().mockResolvedValue(org('org-1'))
+    await cache.getOrganization('org-1', loader)
+    expect(organizationAccessLocalCache.get('organization:org-1')).toBeDefined()
+
+    const events: string[] = []
+    const originalEval = redis.eval.bind(redis)
+    const evalSpy = jest.spyOn(redis, 'eval').mockImplementation((async (...args: any[]) => {
+      events.push('eval-invalidate')
+      return originalEval(...(args as Parameters<FakeRedis['eval']>))
+    }) as any)
+    const originalDelete = organizationAccessLocalCache.delete.bind(organizationAccessLocalCache)
+    const deleteSpy = jest.spyOn(organizationAccessLocalCache, 'delete').mockImplementation((key: string) => {
+      events.push(`local-delete:${key}`)
+      originalDelete(key)
+    })
+
+    try {
+      redis.failWritesLeft = 1
+      await invalidateOrganizationAccessCache(redis as any, 'org-1')
+
+      // First eval fails, second lands, and only then is the local entry
+      // cleared — never before, so no read inside the retry window can refill
+      // it from the stale shared value.
+      expect(events).toEqual(['eval-invalidate', 'eval-invalidate', 'local-delete:organization:org-1'])
+    } finally {
+      evalSpy.mockRestore()
+      deleteSpy.mockRestore()
+    }
   })
 })

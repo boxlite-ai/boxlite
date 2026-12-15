@@ -305,10 +305,9 @@ volumes=[
 ```
 
 Managed volumes require a REST runtime; host binds are local-runtime only.
-`sub_path` promotes a managed mount to the typed mount contract and requires the
-server to advertise `typed_mounts_enabled`; read-only managed mounts require
-`volume_read_only_enabled`. An empty `sub_path` is rejected rather than treated
-as whole-volume.
+`sub_path` promotes a managed mount to the typed mount contract; read-only
+managed mounts are supported on every deployment. An empty `sub_path` is
+rejected rather than treated as whole-volume.
 
 #### Port forwarding format
 

@@ -196,17 +196,32 @@ impl Qcow2Helper {
         child_path: &Path,
         virtual_size: u64,
     ) -> BoxliteResult<Disk> {
-        Self::create_cow_child_disk_impl(base_disk, backing_format, child_path, virtual_size, true)
+        Self::create_cow_child_disk_impl(
+            base_disk,
+            backing_format,
+            child_path,
+            virtual_size,
+            true,
+            false,
+        )
     }
 
-    /// Create a COW child without waiting for the header to be flushed to disk.
+    /// Create a COW child from an already verified, canonical backing path
+    /// without waiting for disk durability.
     pub(crate) fn create_cow_child_disk_unsynced(
-        base_disk: &Path,
+        canonical_base_disk: &Path,
         backing_format: BackingFormat,
         child_path: &Path,
         virtual_size: u64,
     ) -> BoxliteResult<Disk> {
-        Self::create_cow_child_disk_impl(base_disk, backing_format, child_path, virtual_size, false)
+        Self::create_cow_child_disk_impl(
+            canonical_base_disk,
+            backing_format,
+            child_path,
+            virtual_size,
+            false,
+            true,
+        )
     }
 
     fn create_cow_child_disk_impl(
@@ -215,6 +230,7 @@ impl Qcow2Helper {
         child_path: &Path,
         virtual_size: u64,
         sync: bool,
+        backing_is_canonical: bool,
     ) -> BoxliteResult<Disk> {
         // Ensure parent directory exists
         if let Some(parent) = child_path.parent() {
@@ -243,8 +259,19 @@ impl Qcow2Helper {
             backing_format.as_str()
         );
 
-        // Create COW child with backing file reference
-        Self::write_cow_child_header(child_path, base_disk, backing_format, virtual_size, sync)?;
+        let canonical_path;
+        let backing_path = if backing_is_canonical {
+            base_disk
+        } else {
+            canonical_path = base_disk.canonicalize().map_err(|e| {
+                BoxliteError::Storage(format!(
+                    "Failed to canonicalize backing path {}: {e}",
+                    base_disk.display()
+                ))
+            })?;
+            &canonical_path
+        };
+        Self::write_cow_child_header(child_path, backing_path, backing_format, virtual_size, sync)?;
 
         tracing::info!("Created COW child disk: {}", child_path.display());
         // COW children are per-box, should be cleaned up
@@ -590,20 +617,15 @@ impl Qcow2Helper {
         virtual_size: u64,
         sync: bool,
     ) -> BoxliteResult<()> {
-        use std::io::Write;
+        use std::os::unix::fs::{FileExt, PermissionsExt};
 
-        // Get absolute path for backing file
-        let backing_str = backing_path
-            .canonicalize()
-            .map_err(|e| {
-                BoxliteError::Storage(format!(
-                    "Failed to canonicalize backing path {}: {}",
-                    backing_path.display(),
-                    e
-                ))
-            })?
-            .to_string_lossy()
-            .to_string();
+        if !backing_path.is_absolute() {
+            return Err(BoxliteError::Storage(format!(
+                "COW child backing path must be absolute: {}",
+                backing_path.display()
+            )));
+        }
+        let backing_str = backing_path.to_string_lossy();
 
         let backing_bytes = backing_str.as_bytes();
         let backing_len = backing_bytes.len() as u32;
@@ -644,7 +666,8 @@ impl Qcow2Helper {
         // L1 entries = ceil(virtual_size / bytes_per_l2) where bytes_per_l2 = (cluster_size/8) * cluster_size
         let l2_entries_per_table = cluster_size / 8; // entries per L2 table
         let bytes_per_l2 = l2_entries_per_table * cluster_size; // bytes covered by one L2 table
-        let l1_entries = virtual_size.div_ceil(bytes_per_l2) as u32;
+        let l1_entries = u32::try_from(virtual_size.div_ceil(bytes_per_l2))
+            .map_err(|_| BoxliteError::Storage("COW child virtual_size exceeds L1 limit".into()))?;
         let l1_size = l1_entries;
         let l1_offset = cluster_size;
 
@@ -663,12 +686,27 @@ impl Qcow2Helper {
 
         // Total clusters needed: header(1) + L1(l1_clusters) + refcount_table(1) + refcount_block(1)
         let total_clusters = 1 + l1_clusters + 2;
+        if total_clusters
+            .checked_mul(2)
+            .is_none_or(|bytes| bytes > cluster_size)
+        {
+            return Err(BoxliteError::Storage(
+                "COW child metadata does not fit in one refcount block".into(),
+            ));
+        }
+        let total_bytes = total_clusters * cluster_size;
 
         // Header extension starts at offset 104
         let header_extension_offset = 104usize;
 
-        // Allocate buffer for all structures
-        let mut header = vec![0u8; (cluster_size as usize) * (total_clusters as usize)];
+        // Keep only the prefix containing the header and backing path.
+        let header_len = backing_offset as usize + backing_bytes.len();
+        if header_len > cluster_size as usize {
+            return Err(BoxliteError::Storage(
+                "COW child backing path is too long".into(),
+            ));
+        }
+        let mut header = vec![0u8; header_len];
 
         // Write qcow2 v3 header
         // Magic (QFI\xfb)
@@ -729,55 +767,37 @@ impl Qcow2Helper {
         header[backing_offset as usize..backing_offset as usize + backing_bytes.len()]
             .copy_from_slice(backing_bytes);
 
-        // L1 table at cluster 1 - all zeros means all reads go to backing file
-        // (already zero-initialized)
+        // Refcount block: mark all metadata clusters as used (16-bit refcounts).
+        let refcounts = 1u16.to_be_bytes().repeat(total_clusters as usize);
 
-        // Refcount table - first entry points to refcount block
-        let rt_offset = refcount_offset as usize;
-        header[rt_offset..rt_offset + 8].copy_from_slice(&refcount_block_offset.to_be_bytes());
-
-        // Refcount block: mark all used clusters as used (refcount = 1)
-        // Used clusters: 0 (header), 1..1+l1_clusters (L1 table), refcount_table, refcount_block
-        let rb_offset = refcount_block_offset as usize;
-        for i in 0..total_clusters {
-            // 16-bit refcounts (refcount_order = 4 means 2^4 = 16 bits)
-            let offset = rb_offset + (i as usize) * 2;
-            header[offset..offset + 2].copy_from_slice(&1u16.to_be_bytes());
-        }
-
-        // Write to file
-        let mut file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(child_path)
-            .map_err(|e| {
-                BoxliteError::Storage(format!(
-                    "Failed to create child disk {}: {}",
-                    child_path.display(),
-                    e
-                ))
-            })?;
-
-        file.write_all(&header).map_err(|e| {
+        (|| -> std::io::Result<()> {
+            let parent = child_path
+                .parent()
+                .filter(|path| !path.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let mut temp = tempfile::Builder::new()
+                .prefix(".tmp.")
+                .permissions(std::fs::Permissions::from_mode(0o666))
+                .tempfile_in(parent)?;
+            let file = temp.as_file();
+            // Unwritten regions, including the empty L1 table, read as zeros.
+            file.set_len(total_bytes)?;
+            file.write_all_at(&header, 0)?;
+            file.write_all_at(&refcount_block_offset.to_be_bytes(), refcount_offset)?;
+            file.write_all_at(&refcounts, refcount_block_offset)?;
+            if sync {
+                file.sync_all()?;
+            }
+            std::fs::rename(temp.path(), child_path)?;
+            temp.disable_cleanup(true);
+            Ok(())
+        })()
+        .map_err(|e| {
             BoxliteError::Storage(format!(
-                "Failed to write COW child header to {}: {}",
-                child_path.display(),
-                e
+                "Failed to write COW child disk {}: {e}",
+                child_path.display()
             ))
-        })?;
-
-        if sync {
-            file.sync_all().map_err(|e| {
-                BoxliteError::Storage(format!(
-                    "Failed to sync COW child disk {}: {}",
-                    child_path.display(),
-                    e
-                ))
-            })?;
-        }
-
-        Ok(())
+        })
     }
 
     /// Create COW child disk using external qemu-img binary.
@@ -2279,10 +2299,11 @@ mod tests {
 
         let base = dir.path().join("base.raw");
         write_raw_disk(&base, virtual_size);
+        let canonical_base = base.canonicalize().unwrap();
 
         let child = dir.path().join("child-unsynced.qcow2");
         let disk = Qcow2Helper::create_cow_child_disk_unsynced(
-            &base,
+            &canonical_base,
             BackingFormat::Raw,
             &child,
             virtual_size,
@@ -2323,3 +2344,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "tests/qcow2_cow.rs"]
+mod cow_tests;

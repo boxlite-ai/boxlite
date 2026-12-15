@@ -16,6 +16,7 @@ import { isRegionProxyContext, RegionProxyContext } from '../../common/interface
 
 export const ACTIVITY_BOX = Symbol('activityBox')
 export type ActivityRequest = Request & { [ACTIVITY_BOX]?: Pick<Box, 'organizationId' | 'autoStop' | 'autoDelete'> }
+export const BOX_ACCESS_SNAPSHOT = Symbol('box-access-snapshot')
 
 @Injectable()
 export class BoxAccessGuard implements CanActivate {
@@ -35,10 +36,11 @@ export class BoxAccessGuard implements CanActivate {
         case isRunnerContext(authContext): {
           // For runner authentication, verify that the runner ID matches the box's runner ID
           const runnerContext = authContext as RunnerContext
-          const boxRunnerId = await this.boxService.getRunnerId(boxIdOrName)
-          if (boxRunnerId !== runnerContext.runnerId) {
+          const box = await this.boxService.findOneByIdOrName(boxIdOrName, undefined, true, undefined, false)
+          if (box.runnerId !== runnerContext.runnerId) {
             throw new ForbiddenException('Runner ID does not match box runner ID')
           }
+          request[BOX_ACCESS_SNAPSHOT] = box
           break
         }
         case isRegionProxyContext(authContext): {

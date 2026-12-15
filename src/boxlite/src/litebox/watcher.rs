@@ -215,10 +215,22 @@ impl BoxWatchers {
     }
 
     pub(crate) fn exit_observed(&self, id: &BoxID, run: BoxRun) -> bool {
+        self.with_exit_observation(id, run, |observed| observed)
+    }
+
+    /// A committed-row read can inspect the exit marker and the durable run
+    /// together, even if the watcher finishes reporting the exit concurrently.
+    pub(crate) fn with_exit_observation<T>(
+        &self,
+        id: &BoxID,
+        run: BoxRun,
+        check: impl FnOnce(bool) -> T,
+    ) -> T {
         let registry = self.registry.lock();
         let key = (id.clone(), run);
-        registry.runs.get(&key).is_some_and(|run| run.exit_seen)
-            || registry.observed_exits.contains_key(&key)
+        let observed = registry.runs.get(&key).is_some_and(|run| run.exit_seen)
+            || registry.observed_exits.contains_key(&key);
+        check(observed)
     }
 
     /// A missing or superseded row can settle a report without a stop commit.

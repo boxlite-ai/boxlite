@@ -1,7 +1,7 @@
 import nx from '@nx/eslint-plugin'
-import baseConfig from '../eslint.config.mjs'
+import baseConfig, { warningsAsErrors } from '../eslint.config.mjs'
 
-export default [
+export default warningsAsErrors([
   ...baseConfig,
   ...nx.configs['flat/react'],
   {
@@ -9,4 +9,4 @@ export default [
     // Override or add rules here
     rules: {},
   },
-]
+])

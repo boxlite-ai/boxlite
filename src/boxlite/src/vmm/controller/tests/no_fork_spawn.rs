@@ -9,7 +9,7 @@ use crate::vmm::controller::linux_spawn::{NoForkOutcome, spawn_no_fork};
 use std::fs::{self, File};
 use std::io::Write;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -606,8 +606,55 @@ fn child_guard_reaps_child_on_stdin_epipe() {
         .expect("spawn must fail with EPIPE when child exits before draining 2 MiB stdin");
     assert!(
         err.to_string()
-            .contains("Failed to write config to shim stdin"),
+            .contains("startup process exited while receiving configuration"),
         "unexpected error: {err}"
+    );
+    crate::util::assert_client_safe(&err.to_string(), &env.box_id);
+
+    let pid_text = fs::read_to_string(env.layout.pid_file_path()).unwrap();
+    let child_pid: u32 = pid_text.lines().next().unwrap().parse().unwrap();
+
+    let mut status: i32 = 0;
+    let ret = unsafe { libc::waitpid(child_pid as libc::pid_t, &mut status, libc::WNOHANG) };
+    assert_eq!(
+        ret, -1,
+        "ChildGuard must have already reaped child {child_pid}"
+    );
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ECHILD),
+        "expected ECHILD proving zero zombies"
+    );
+}
+
+#[test]
+fn stdin_epipe_reports_child_exit_status_and_stderr() {
+    let env = TestEnv::new("no-fork-epipe-diag");
+    let script_dir = tempfile::tempdir().unwrap();
+    let binary = write_script(
+        script_dir.path(),
+        "fail_fast.sh",
+        "echo 'shim-fatal-marker' >&2\nexit 42",
+    );
+
+    let mut options = BoxOptions::default();
+    options.advanced.security.jailer_enabled = false;
+
+    let big_config = "a".repeat(2 * 1024 * 1024);
+    let spawner = ShimSpawner::new(&binary, &env.layout, &env.box_id, &options);
+    let err = spawner
+        .spawn(&big_config, true)
+        .err()
+        .expect("spawn must fail with EPIPE when child exits before draining 2 MiB stdin");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("startup process exited while receiving configuration"),
+        "missing startup failure message in error: {msg}"
+    );
+    crate::util::assert_client_safe(&msg, &env.box_id);
+    assert!(
+        !msg.contains("shim-fatal-marker"),
+        "client error leaked operator-only stderr marker: {msg}"
     );
 
     let pid_text = fs::read_to_string(env.layout.pid_file_path()).unwrap();
@@ -623,6 +670,47 @@ fn child_guard_reaps_child_on_stdin_epipe() {
         std::io::Error::last_os_error().raw_os_error(),
         Some(libc::ECHILD),
         "expected ECHILD proving zero zombies"
+    );
+
+    // Verify HostDiagnostic operator output captures both child exit status and shim.stderr.
+    let stderr_file = File::create(env.layout.stderr_file_path()).unwrap();
+    let mut cmd = Command::new(&binary);
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(stderr_file));
+    let mut child = cmd.spawn().unwrap();
+    let status = child.wait().unwrap();
+    assert_eq!(status.code(), Some(42));
+    let mut guard = super::ChildGuard::new(super::SpawnedChild::Std(child));
+    let epipe = std::io::Error::from_raw_os_error(libc::EPIPE);
+    let diagnostic = spawner.diagnose_stdin_failure(&mut guard, &epipe);
+    assert!(
+        diagnostic
+            .operator()
+            .contains("Failed to write config to shim stdin"),
+        "missing stdin write prefix in operator diagnostic: {}",
+        diagnostic.operator()
+    );
+    assert!(
+        diagnostic.operator().contains("exited with status 42"),
+        "missing child exit status in operator diagnostic: {}",
+        diagnostic.operator()
+    );
+    assert!(
+        diagnostic.operator().contains("shim-fatal-marker"),
+        "missing shim stderr in operator diagnostic: {}",
+        diagnostic.operator()
+    );
+    assert!(
+        diagnostic.operator().contains(&env.box_id),
+        "missing box_id in operator diagnostic: {}",
+        diagnostic.operator()
+    );
+    crate::util::assert_client_safe(&diagnostic.client, &env.box_id);
+    assert!(
+        !diagnostic.client.contains("shim-fatal-marker"),
+        "client diagnostic leaked operator-only stderr marker: {}",
+        diagnostic.client
     );
 }
 
@@ -766,6 +854,120 @@ fn cgroup_atomic_zero_escape_with_bwrap_unshare_pid() {
 }
 
 #[test]
+#[ignore = "requires Linux writable cgroup v2 and bubblewrap"]
+fn cgroup_restart_after_reap_box_succeeds() {
+    assert!(
+        crate::jailer::bwrap::is_available(),
+        "test requires bubblewrap"
+    );
+    let box_id = BoxIDMint::mint();
+    let probe_dir = require_writable_cgroup_dir(box_id.as_str());
+    let _ = fs::remove_dir(&probe_dir);
+
+    let env = TestEnv::new(box_id.as_str());
+    let cgroup_dir = crate::jailer::cgroup::cgroup_path(box_id.as_str());
+
+    let script_dir = tempfile::tempdir().unwrap();
+    let stdin_out = env.layout.logs_dir().join("stdin.txt");
+    let cgroup_out = env.layout.logs_dir().join("self_cgroup.txt");
+    let binary = write_script(
+        script_dir.path(),
+        "restart_probe.sh",
+        &format!(
+            "cat > '{}'\ncat /proc/self/cgroup > '{}'\nsleep 30",
+            stdin_out.display(),
+            cgroup_out.display()
+        ),
+    );
+
+    let options = BoxOptions::default();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    // First start: verify stdin is received and child runs inside the box cgroup.
+    let mut spawned1 = rt
+        .block_on(
+            ShimSpawner::new(&binary, &env.layout, box_id.as_str(), &options)
+                .spawn_async("{\"run\":1}", true),
+        )
+        .expect("initial spawn_async must succeed");
+
+    let cg1 = wait_for_file(&cgroup_out, Duration::from_secs(5));
+    assert!(
+        cg1.contains(box_id.as_str()),
+        "first run escaped cgroup: {cg1}"
+    );
+    assert_eq!(fs::read_to_string(&stdin_out).unwrap(), "{\"run\":1}");
+
+    // Stop path: reap_box writes cgroup.kill=1 and leaves cgroup_dir on disk.
+    use std::os::unix::fs::MetadataExt;
+    let ino1 = fs::metadata(&cgroup_dir).unwrap().ino();
+    assert!(
+        crate::jailer::reap_box(&box_id),
+        "reap_box must write cgroup.kill"
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let procs = fs::read_to_string(cgroup_dir.join("cgroup.procs")).unwrap_or_default();
+        if procs.trim().is_empty() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "cgroup.procs not empty after reap_box: {procs}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    spawned1
+        .child
+        .wait()
+        .expect("first child must be reaped after reap_box");
+    // Intentionally do NOT call fs::remove_dir(&cgroup_dir), matching production stop().
+
+    let _ = fs::remove_file(&stdin_out);
+    let _ = fs::remove_file(&cgroup_out);
+
+    // Second start with the same box_id must succeed without kernel kill_seq SIGKILL.
+    let mut spawned2 = rt
+        .block_on(
+            ShimSpawner::new(&binary, &env.layout, box_id.as_str(), &options)
+                .spawn_async("{\"run\":2}", true),
+        )
+        .expect("restart_async after reap_box must succeed");
+
+    let ino2 = fs::metadata(&cgroup_dir).unwrap().ino();
+    assert_ne!(
+        ino2, ino1,
+        "restart must recreate cgroup directory with a fresh inode"
+    );
+
+    let cg2 = wait_for_file(&cgroup_out, Duration::from_secs(5));
+    assert!(
+        cg2.contains(box_id.as_str()),
+        "second run escaped cgroup: {cg2}"
+    );
+    assert_eq!(fs::read_to_string(&stdin_out).unwrap(), "{\"run\":2}");
+
+    crate::jailer::reap_box(&box_id);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let procs = fs::read_to_string(cgroup_dir.join("cgroup.procs")).unwrap_or_default();
+        if procs.trim().is_empty() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "cgroup.procs not empty after second reap_box: {procs}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = spawned2.child.wait();
+    let _ = fs::remove_dir(&cgroup_dir);
+}
+
+#[test]
 #[ignore = "requires Linux writable cgroup v2 with pids controller"]
 fn cgroup_pids_max_not_bypassed_on_eagain() {
     let box_id = BoxIDMint::mint();
@@ -809,4 +1011,156 @@ fn cgroup_pids_max_not_bypassed_on_eagain() {
         !marker.exists(),
         "marker file must not be created when pids.max is exhausted"
     );
+}
+
+struct OccupantGuard {
+    child: Option<std::process::Child>,
+    cgroup_dir: PathBuf,
+}
+
+impl OccupantGuard {
+    fn spawn(cgroup_dir: PathBuf) -> Self {
+        let child = Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let guard = Self {
+            child: Some(child),
+            cgroup_dir,
+        };
+        fs::write(
+            guard.cgroup_dir.join("cgroup.procs"),
+            guard.child.as_ref().unwrap().id().to_string(),
+        )
+        .unwrap();
+        guard
+    }
+
+    fn release_occupant(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for OccupantGuard {
+    fn drop(&mut self) {
+        self.release_occupant();
+        let _ = fs::remove_dir(&self.cgroup_dir);
+    }
+}
+
+#[test]
+#[ignore = "requires Linux writable cgroup v2 and bubblewrap"]
+fn cgroup_persistent_ebusy_prevents_spawn() {
+    assert!(
+        crate::jailer::bwrap::is_available(),
+        "test requires bubblewrap"
+    );
+    let box_id = BoxIDMint::mint();
+    let cgroup_dir = require_writable_cgroup_dir(box_id.as_str());
+    let _guard = OccupantGuard::spawn(cgroup_dir);
+
+    let env = TestEnv::new(box_id.as_str());
+    let script_dir = tempfile::tempdir().unwrap();
+    let ran_marker = env.layout.logs_dir().join("ran_marker");
+    let binary = write_script(
+        script_dir.path(),
+        "ebusy_probe.sh",
+        &format!("touch '{}'", ran_marker.display()),
+    );
+    let options = BoxOptions::default();
+
+    let spawner = ShimSpawner::new(&binary, &env.layout, box_id.as_str(), &options);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (spawn_res, timer_elapsed) = rt.block_on(async {
+        let timer_start = Instant::now();
+        tokio::join!(spawner.spawn_async("{}", true), async {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            timer_start.elapsed()
+        })
+    });
+
+    assert!(
+        timer_elapsed < Duration::from_millis(200),
+        "spawn_async blocked single-worker Tokio runtime for {timer_elapsed:?}"
+    );
+
+    let err = match spawn_res {
+        Ok(mut spawned) => {
+            let _ = spawned.child.kill();
+            let _ = spawned.child.wait();
+            panic!("persistent EBUSY when replacing cgroup must abort spawn");
+        }
+        Err(err) => err,
+    };
+    let err_msg = err.to_string();
+    assert!(
+        err_msg.contains("previous box environment could not be reset"),
+        "unexpected error message: {err_msg}"
+    );
+    crate::util::assert_client_safe(&err_msg, box_id.as_str());
+    assert!(
+        !ran_marker.exists(),
+        "shim script must not be spawned when cgroup replacement fails with EBUSY"
+    );
+}
+
+#[test]
+#[ignore = "requires Linux writable cgroup v2 and bubblewrap"]
+fn cgroup_cancelled_spawn_async_stops_before_removal() {
+    assert!(
+        crate::jailer::bwrap::is_available(),
+        "test requires bubblewrap"
+    );
+    let box_id = BoxIDMint::mint();
+    let cgroup_dir = require_writable_cgroup_dir(box_id.as_str());
+    let mut guard = OccupantGuard::spawn(cgroup_dir.clone());
+    let ino_before = fs::metadata(&cgroup_dir).unwrap().ino();
+
+    let env = TestEnv::new(box_id.as_str());
+    let script_dir = tempfile::tempdir().unwrap();
+    let binary = write_script(script_dir.path(), "cancel_probe.sh", "exit 0");
+    let options = BoxOptions::default();
+
+    let spawner = ShimSpawner::new(&binary, &env.layout, box_id.as_str(), &options);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let timed_out =
+            tokio::time::timeout(Duration::from_millis(25), spawner.spawn_async("{}", true)).await;
+        assert!(
+            timed_out.is_err(),
+            "spawn_async must time out while cgroup is EBUSY"
+        );
+
+        // Release the occupant so the cgroup becomes removable; if a background
+        // retry were still running after cancellation, it would remove/recreate
+        // the cgroup with a new inode and recreate box directories.
+        guard.release_occupant();
+        fs::remove_dir_all(env.layout.root()).unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            fs::metadata(&cgroup_dir).unwrap().ino(),
+            ino_before,
+            "cancelled spawn_async must not replace cgroup after occupant exits"
+        );
+        assert!(
+            !env.layout.root().exists(),
+            "cancelled spawn_async must not recreate box root after removal"
+        );
+        assert!(
+            !env.layout.sockets_dir().exists(),
+            "cancelled spawn_async must not recreate sockets dir after removal"
+        );
+    });
 }

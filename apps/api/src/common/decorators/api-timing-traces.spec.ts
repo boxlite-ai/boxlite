@@ -14,6 +14,8 @@ import {
 import { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base'
 import { EventEmitter } from 'node:events'
 import { Context } from '../context/context'
+import { Singleflight } from '../utils/singleflight.util'
+import { TtlLruCache } from '../utils/ttl-lru-cache.util'
 import { BoxService } from '../../box/services/box.service'
 import { BoxliteBoxController } from '../../boxlite-rest/boxlite-box.controller'
 import { RunnerService } from '../../box/services/runner.service'
@@ -97,11 +99,10 @@ describe('API timing trace relationships', () => {
     context.disable()
   })
 
-  it('nests create orchestration and runner selection under their callers', async () => {
-    const runnerService = {
+  function createBoxFixture() {
+    const runnerService = Object.assign(Object.create(RunnerService.prototype), {
       findAvailableRunners: async () => [{ id: 'runner-1' }],
-      getRandomAvailableRunner: RunnerService.prototype.getRandomAvailableRunner,
-    }
+    })
     const service = {
       organizationService: {
         isNestedVirtualizationEnabled: async () => false,
@@ -117,13 +118,16 @@ describe('API timing trace relationships', () => {
         spendColdPullBudget: async () => undefined,
       },
       imageResolverService: { resolve: ImageResolverService.prototype.resolve },
-      redis: { exists: async () => 1 },
+      redis: { exists: async () => 0 },
+      warmPoolService: { fetchWarmPoolBox: jest.fn() },
+      assignWarmPoolBox: (BoxService.prototype as any).assignWarmPoolBox,
+      boxLookupCacheInvalidationService: { invalidateOrgId: jest.fn() },
       secretServerClient: { storeBoxSecrets: async () => [] },
       resolveLifecyclePolicy: () => ({ autoStop: 0, autoDelete: 0, autoResume: false }),
       runnerService,
       persistOnAvailableRunner: (BoxService.prototype as any).persistOnAvailableRunner,
-      boxRepository: { insert: async (box) => box },
-      eventEmitter: { emitAsync: async () => [] },
+      boxRepository: { insert: async (box) => box, update: jest.fn() },
+      eventEmitter: { emitAsync: async () => [], emit: jest.fn() },
       toBoxDto: async (box) => ({ ...box, state: BoxState.STARTED }),
       create: BoxService.prototype.create,
     }
@@ -135,22 +139,59 @@ describe('API timing trace relationships', () => {
       {} as any,
     )
 
-    await controller.createBox(
-      {
-        organizationId: 'org-1',
-        organization: { id: 'org-1', boxLimitedNetworkEgress: false },
-        userId: 'user-1',
-      } as any,
-      { name: 'timing-test', image: 'base' } as any,
-      Context.user(),
-    )
+    const create = () =>
+      controller.createBox(
+        {
+          organizationId: 'org-1',
+          organization: { id: 'org-1', boxLimitedNetworkEgress: false },
+          userId: 'user-1',
+        } as any,
+        { name: 'timing-test', image: 'base' } as any,
+        Context.user(),
+      )
+    return { service, create }
+  }
 
+  it('nests create orchestration and runner selection under their callers', async () => {
+    const { create } = createBoxFixture()
+    await create()
     await expect(histogramNames()).resolves.toContain('box_create_http_duration')
     expectSpanParent('box.service_create', 'box.create_http')
     expectSpanParent('image.admission', 'box.service_create')
     expectSpanParent('image.resolve', 'box.service_create')
     expectSpanParent('box.persist_available_runner', 'box.service_create')
     expectSpanParent('box.runner_select', 'box.persist_available_runner')
+    for (const name of ['box.service_create', 'box.persist_available_runner', 'box.runner_select']) {
+      expect(finishedSpans().find((span) => span.name === name)?.attributes['box.runner_id']).toBe('runner-1')
+    }
+  })
+
+  it('attributes a warm-pool create to the claimed runner without selecting another runner', async () => {
+    const { service, create } = createBoxFixture()
+    const box = { id: 'pool-box', runnerId: 'pool-runner', state: BoxState.STARTED }
+    service.warmPoolService.fetchWarmPoolBox.mockResolvedValue(box)
+    service.boxRepository.update.mockResolvedValue(box)
+
+    await create()
+
+    expectSpanParent('box.warm_pool_claim', 'box.service_create')
+    expect(finishedSpans().some((span) => span.name === 'box.runner_select')).toBe(false)
+    for (const name of ['box.warm_pool_claim', 'box.service_create']) {
+      expect(finishedSpans().find((span) => span.name === name)?.attributes['box.runner_id']).toBe(box.runnerId)
+    }
+  })
+
+  it('does not attribute a failed warm-pool claim to the create span', async () => {
+    const { service, create } = createBoxFixture()
+    service.warmPoolService.fetchWarmPoolBox.mockResolvedValue({ id: 'pool-box', runnerId: 'pool-runner' })
+    service.boxRepository.update.mockRejectedValue(new Error('claim failed'))
+
+    await expect(create()).rejects.toThrow('claim failed')
+
+    expectSpanParent('box.warm_pool_claim', 'box.service_create')
+    expect(
+      finishedSpans().find((span) => span.name === 'box.service_create')?.attributes['box.runner_id'],
+    ).toBeUndefined()
   })
 
   it('keeps waiter, notification and job children attached to their operations', async () => {
@@ -292,18 +333,23 @@ describe('API timing trace relationships', () => {
       eventEmitter: { emit: jest.fn() },
       findStartedExecAdmissionById: jest.fn().mockResolvedValue(null),
       findOneByIdOrName: BoxService.prototype.findOneByIdOrName,
+      loadOneByIdOrName: (BoxService.prototype as unknown as { loadOneByIdOrName: () => unknown }).loadOneByIdOrName,
       updateLastActivityAt: BoxService.prototype.updateLastActivityAt,
       ensureStartedForProxy: BoxService.prototype.ensureStartedForProxy,
     }
     const autoResume = Object.assign(Object.create(BoxAutoResumeService.prototype), {
       boxService,
       boxStateWaiter: {},
+      organizationService: { assertOrganizationIsNotSuspended: jest.fn() },
       redisLockProvider: { lock: jest.fn().mockResolvedValue(true), unlock: jest.fn().mockResolvedValue(undefined) },
     })
     const runnerService = Object.assign(Object.create(RunnerService.prototype), {
       runnerRepository: {
         findOne: jest.fn().mockResolvedValue({ apiUrl: 'http://runner.local', apiKey: 'runner-key' }),
       },
+      lookupSingleflight: new Singleflight(),
+      runnerLookupCache: new TtlLruCache<string, { apiUrl: string; apiKey: string }>(10_000, 3_000),
+      runnerApiVersionCache: new TtlLruCache<string, string>(10_000, 60 * 60 * 1000),
     })
     const controller = new BoxliteProxyController(
       boxService as any,
@@ -348,8 +394,6 @@ describe('API timing trace relationships', () => {
         'box_exec_http_duration',
         'box_lookup_duration',
         'box_auto_resume_duration',
-        'box_auto_resume_start_duration',
-        'box_proxy_start_duration',
         'box_runner_lookup_duration',
       ]),
     )
@@ -357,9 +401,11 @@ describe('API timing trace relationships', () => {
     expectSpanParent('box.runner_proxy_setup', 'box.exec.http')
     expect(finishedSpans().some((span) => span.name === 'box.activity_update')).toBe(false)
     expect(await histogramPoints('box_activity_update_duration')).toHaveLength(0)
+    // A STARTED box takes the auto-resume fast path: nothing to start, so the
+    // start spans (and their parentage) never exist for this request.
+    expect(finishedSpans().some((span) => span.name === 'box.auto_resume_start')).toBe(false)
+    expect(finishedSpans().some((span) => span.name === 'box.proxy_start')).toBe(false)
     expectSpanParent('box.auto_resume', 'box.runner_proxy_setup')
-    expectSpanParent('box.auto_resume_start', 'box.auto_resume')
-    expectSpanParent('box.proxy_start', 'box.auto_resume_start')
     expectSpanParent('box.runner_lookup', 'box.runner_proxy_setup')
     expect(finishedSpans().find((span) => span.name === 'box.lookup')?.parentSpanContext?.spanId).toBe(
       finishedSpans()

@@ -9,7 +9,6 @@ import { createRoot, type Root } from 'react-dom/client'
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Sidebar } from './Sidebar'
-import { ONBOARDING_OPEN_EVENT } from '@/lib/onboarding-progress'
 
 vi.mock('./billing/SidebarBalance', () => ({ SidebarBalance: () => null }))
 
@@ -497,8 +496,8 @@ describe('Sidebar primary navigation', () => {
   it.each([
     ['Boxes', '[aria-label="Expand navigation"]', '[aria-label="Toggle Images navigation"]'],
     ['Images', '[aria-label="Toggle Boxes navigation"]', 'aside a[href="/dashboard/volumes"]'],
-    // SidebarBalance is omitted by this suite's mock, so onboarding is the next available control.
-    ['Management', 'aside a[href="/dashboard/apps"]', '[aria-label="Open onboarding guide"]'],
+    // SidebarBalance is omitted by this suite's mock, so the header's API Keys link comes next.
+    ['Management', 'aside a[href="/dashboard/apps"]', 'header a[href="/dashboard/keys"]'],
   ])('lets Tab leave both edges of the %s popover', async (label, previous, next) => {
     renderRoute('/dashboard/ci')
     for (const edgeName of ['last', 'first', 'container']) {
@@ -553,29 +552,18 @@ describe('Sidebar primary navigation', () => {
     }
   })
 
-  it('preserves the onboarding event command', () => {
-    const listener = vi.fn((event: Event) => event.preventDefault())
-    window.addEventListener(ONBOARDING_OPEN_EVENT, listener)
-    try {
-      renderRoute('/dashboard/images')
-      act(() => document.querySelector<HTMLButtonElement>('[aria-label="Open onboarding guide"]')!.click())
-      expect(listener).toHaveBeenCalledOnce()
-      act(() => document.querySelector<HTMLButtonElement>('[aria-label="Expand navigation"]')!.click())
-      expect(document.querySelector('nav a[aria-current="page"]')?.getAttribute('href')).toBe('/dashboard/images')
-    } finally {
-      window.removeEventListener(ONBOARDING_OPEN_EVENT, listener)
-    }
+  it('keeps Boxes current on Quickstart, where Boxes sends an empty organization', () => {
+    renderRoute('/dashboard/quickstart')
+    act(() => document.querySelector<HTMLButtonElement>('[aria-label="Expand navigation"]')!.click())
+    expect(document.querySelector('nav a[aria-current="page"]')?.getAttribute('href')).toBe('/dashboard/boxes')
   })
 
-  it('places API Keys in the header and Quickstart last in the rail footer', () => {
+  it('places API Keys in the header and offers no Quickstart entry in the rail or menu', async () => {
     renderRoute('/dashboard/keys')
     expect(document.querySelector('header a[href="/dashboard/keys"]')?.getAttribute('aria-current')).toBe('page')
     expect(document.querySelector('aside a[href="/dashboard/keys"]')).toBeNull()
-    const quickstart = document.querySelector('[aria-label="Open onboarding guide"]')!
-    expect(quickstart.closest('nav')).toBeNull()
-    expect(quickstart.closest('aside')).not.toBeNull()
-    const actions = document.querySelectorAll('aside button')
-    expect(actions[actions.length - 1]).toBe(quickstart)
+    expect(document.querySelector('[aria-label="Open onboarding guide"]')).toBeNull()
+    expect(document.querySelector('aside')!.textContent).not.toContain('Quickstart')
   })
 
   it('groups resource destinations under Infrastructure separately from Management', () => {

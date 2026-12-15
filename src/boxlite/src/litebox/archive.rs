@@ -40,11 +40,19 @@ pub(crate) const FRACTIONAL_CPUS_ARCHIVE_VERSION: u32 = 6;
 /// Managed and typed mounts require a local volume-capable importer.
 pub(crate) const MANAGED_MOUNTS_ARCHIVE_VERSION: u32 = 7;
 
-/// Reserved archive version for full checkpoints that include VM memory.
+/// Archive format version carrying full VM memory and device state checkpoint.
 pub(crate) const MEMORY_CHECKPOINT_ARCHIVE_VERSION: u32 = 8;
 
 /// Maximum archive version this build can import.
 pub(crate) const MAX_SUPPORTED_VERSION: u32 = MANAGED_MOUNTS_ARCHIVE_VERSION;
+
+/// VM state filename inside v8 archives and `box_home/checkpoint/`.
+#[allow(dead_code, reason = "used by checkpoint import/export PRs")]
+pub(crate) const VMSTATE_FILENAME: &str = "vmstate.krun";
+
+/// Guest rootfs disk filename inside v8 archives and `box_home/checkpoint/`.
+#[allow(dead_code, reason = "used by checkpoint import/export PRs")]
+pub(crate) const GUEST_ROOTFS_FILENAME: &str = "guest-rootfs.ext4";
 
 /// Pick the archive format an exported box needs.
 ///
@@ -74,11 +82,27 @@ pub(crate) fn archive_version_for_options(options: &crate::runtime::options::Box
     }
 }
 
-/// VMM-independent metadata for a full memory checkpoint.
+/// Full VM memory and device checkpoint metadata stored in v8 manifests.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemoryCheckpointMetadata {
-    /// Size of the captured VM memory in bytes.
+    /// Size of the captured VM memory/state in bytes (Runner #3106 contract).
     pub memory_size_bytes: u64,
+    /// Lowercase VMM engine identifier that captured the checkpoint (e.g. `"libkrun"`).
+    pub engine: String,
+    /// Host checkpoint platform identifier (e.g. `"macos-aarch64-hvf"`, `"linux-x86_64-kvm"`).
+    pub platform: String,
+    /// Container ID associated with the saved guest state.
+    pub container_id: String,
+    /// Canonical sparse SHA-256 checksum of `vmstate.krun` (`sparse-sha256:<hex>`).
+    pub vmstate_checksum: String,
+    /// Size of `vmstate.krun` in bytes.
+    pub vmstate_size_bytes: u64,
+    /// SHA-256 checksum of `guest-rootfs.ext4`.
+    pub guest_rootfs_checksum: String,
+    /// Preserve a runtime egress block without removing the saved NIC. An empty
+    /// `box_options.network` allowlist alone would allow all outbound traffic.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub outbound_disabled: bool,
 }
 
 /// Archive manifest stored as `manifest.json` inside exported archives.
@@ -103,7 +127,7 @@ pub struct ArchiveManifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde(deserialize_with = "crate::runtime::cpu_count::deserialize_options")]
     pub box_options: Option<crate::runtime::options::BoxOptions>,
-    /// Present only for full memory checkpoints.
+    /// Full VM memory/device checkpoint metadata, required in v8 and absent in v1–v7.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_checkpoint: Option<MemoryCheckpointMetadata>,
     /// SHA-256 checksum of the guest rootfs disk.
@@ -113,7 +137,7 @@ pub struct ArchiveManifest {
     /// importers, which require the field, can deserialize the manifest instead
     /// of failing with "missing field `guest_disk_checksum`".
     pub guest_disk_checksum: String,
-    /// SHA-256 checksum of the container disk.
+    /// SHA-256 checksum of the container disk; required for memory checkpoints.
     pub container_disk_checksum: String,
     /// Timestamp when the archive was created.
     pub exported_at: String,
@@ -128,26 +152,70 @@ pub(crate) fn build_zstd_tar_archive(
     container_disk: &Path,
     compression_level: i32,
 ) -> BoxliteResult<()> {
+    build_zstd_tar_archive_inner(
+        output_path,
+        manifest_path,
+        container_disk,
+        None,
+        compression_level,
+    )
+}
+
+/// Build a zstd-compressed tar archive carrying a full memory/device checkpoint (v8).
+#[allow(dead_code, reason = "used by checkpoint import/export PRs")]
+pub(crate) fn build_zstd_tar_archive_with_memory(
+    output_path: &Path,
+    manifest_path: &Path,
+    container_disk: &Path,
+    vmstate_path: &Path,
+    guest_rootfs_path: &Path,
+    compression_level: i32,
+) -> BoxliteResult<()> {
+    build_zstd_tar_archive_inner(
+        output_path,
+        manifest_path,
+        container_disk,
+        Some((vmstate_path, guest_rootfs_path)),
+        compression_level,
+    )
+}
+
+fn build_zstd_tar_archive_inner(
+    output_path: &Path,
+    manifest_path: &Path,
+    container_disk: &Path,
+    memory_artifacts: Option<(&Path, &Path)>,
+    compression_level: i32,
+) -> BoxliteResult<()> {
+    let manifest_len = std::fs::metadata(manifest_path)
+        .map_err(|e| storage_io("Failed to stat manifest.json", e))?
+        .len();
+    ensure_manifest_size(manifest_len)?;
+
     let file = std::fs::File::create(output_path).map_err(|e| {
-        BoxliteError::Storage(format!(
-            "Failed to create archive file {}: {}",
-            output_path.display(),
-            e
-        ))
+        storage_io(
+            &format!("Failed to create archive {}", output_path.display()),
+            e,
+        )
     })?;
 
     let encoder = zstd::Encoder::new(file, compression_level)
-        .map_err(|e| BoxliteError::Storage(format!("Failed to create zstd encoder: {}", e)))?;
+        .map_err(|e| storage_io("Failed to create zstd encoder", e))?;
 
     let mut builder = tar::Builder::new(encoder);
-    append_archive_files(&mut builder, manifest_path, container_disk)?;
+    append_archive_files(
+        &mut builder,
+        manifest_path,
+        container_disk,
+        memory_artifacts,
+    )?;
 
     let encoder = builder
         .into_inner()
-        .map_err(|e| BoxliteError::Storage(format!("Failed to finalize tar: {}", e)))?;
+        .map_err(|e| storage_io("Failed to finalize tar", e))?;
     encoder
         .finish()
-        .map_err(|e| BoxliteError::Storage(format!("Failed to finish zstd compression: {}", e)))?;
+        .map_err(|e| storage_io("Failed to finish zstd compression", e))?;
 
     Ok(())
 }
@@ -156,17 +224,26 @@ fn append_archive_files<W: Write>(
     builder: &mut tar::Builder<W>,
     manifest_path: &Path,
     container_disk: &Path,
+    memory_artifacts: Option<(&Path, &Path)>,
 ) -> BoxliteResult<()> {
-    builder
-        .append_path_with_name(manifest_path, MANIFEST_FILENAME)
-        .map_err(|e| BoxliteError::Storage(format!("Failed to add manifest to archive: {}", e)))?;
-
-    builder
-        .append_path_with_name(container_disk, disk_filenames::CONTAINER_DISK)
-        .map_err(|e| {
-            BoxliteError::Storage(format!("Failed to add container disk to archive: {}", e))
-        })?;
-
+    for (src, name) in [
+        (manifest_path, MANIFEST_FILENAME),
+        (container_disk, disk_filenames::CONTAINER_DISK),
+    ] {
+        builder
+            .append_path_with_name(src, name)
+            .map_err(|e| storage_io(&format!("Failed to add {name} to archive"), e))?;
+    }
+    if let Some((vmstate_path, guest_rootfs_path)) = memory_artifacts {
+        for (src, name) in [
+            (vmstate_path, VMSTATE_FILENAME),
+            (guest_rootfs_path, GUEST_ROOTFS_FILENAME),
+        ] {
+            builder
+                .append_path_with_name(src, name)
+                .map_err(|e| storage_io(&format!("Failed to add {name} to archive"), e))?;
+        }
+    }
     Ok(())
 }
 
@@ -175,19 +252,99 @@ fn append_archive_files<W: Write>(
 /// Zstd magic bytes: `0x28B52FFD` (little-endian in file).
 const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
 
-#[cfg(test)]
-pub(crate) fn extract_archive(archive_path: &Path, dest_dir: &Path) -> BoxliteResult<()> {
-    extract_archive_with_manifest(archive_path, dest_dir, |_| Ok(()))
+/// Maximum accepted size for the leading `manifest.json` member (1 MiB).
+const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
+
+fn missing_manifest() -> BoxliteError {
+    BoxliteError::Storage("Invalid archive: first member must be manifest.json".into())
 }
 
-/// Extract a zstd or plain tar archive. Validate each top-level manifest as
-/// soon as it is unpacked, before advancing to the next member.
+fn ensure_manifest_size(size: u64) -> BoxliteResult<()> {
+    if size > MAX_MANIFEST_BYTES {
+        return Err(BoxliteError::Storage(format!(
+            "Invalid archive: {MANIFEST_FILENAME} exceeds {MAX_MANIFEST_BYTES} bytes ({size} bytes)"
+        )));
+    }
+    Ok(())
+}
+
+fn storage_io(context: &str, err: std::io::Error) -> BoxliteError {
+    BoxliteError::Storage(format!("{context}: {err}"))
+}
+
+fn parse_archive_manifest(json: &str) -> BoxliteResult<ArchiveManifest> {
+    match serde_json::from_str::<ArchiveManifest>(json) {
+        Ok(manifest) => Ok(manifest),
+        Err(err) => {
+            if let Ok(raw) = serde_json::from_str::<serde_json::Value>(json) {
+                let is_v8 = raw.get("version").and_then(|v| v.as_u64())
+                    == Some(u64::from(MEMORY_CHECKPOINT_ARCHIVE_VERSION));
+                let has_checkpoint = raw.get("memory_checkpoint").is_some_and(|v| !v.is_null());
+                if is_v8 || has_checkpoint {
+                    return Err(BoxliteError::Unsupported(
+                        "importing full memory checkpoint archives is not supported by this VMM backend"
+                            .into(),
+                    ));
+                }
+            }
+            Err(BoxliteError::Storage(format!("Invalid manifest: {err}")))
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn extract_archive(archive_path: &Path, dest_dir: &Path) -> BoxliteResult<()> {
+    let mut archive = open_archive(archive_path)?;
+    let entries = archive
+        .entries()
+        .map_err(|e| storage_io("Failed to read archive", e))?;
+    unpack_file_members(entries, dest_dir, false)
+}
+
+/// Read and validate the leading manifest before creating the extraction directory.
 pub(crate) fn extract_archive_with_manifest(
     archive_path: &Path,
-    dest_dir: &Path,
-    validate_manifest: impl FnMut(&Path) -> BoxliteResult<()>,
-) -> BoxliteResult<()> {
+    temp_root: &Path,
+    validate: impl FnOnce(&ArchiveManifest) -> BoxliteResult<()>,
+) -> BoxliteResult<(ArchiveManifest, tempfile::TempDir)> {
     use std::io::Read;
+
+    let mut archive = open_archive(archive_path)?;
+    let mut entries = archive
+        .entries()
+        .map_err(|e| storage_io("Failed to read archive", e))?;
+    let manifest = {
+        let mut entry = entries
+            .next()
+            .transpose()
+            .map_err(|e| storage_io("Failed to read archive member", e))?
+            .ok_or_else(missing_manifest)?;
+        let entry_path = entry
+            .path()
+            .map_err(|e| storage_io("Failed to read archive member path", e))?;
+        if entry_path.as_ref() != Path::new(MANIFEST_FILENAME)
+            || !carries_file_contents(entry.header().entry_type())
+        {
+            return Err(missing_manifest());
+        }
+        ensure_manifest_size(entry.size())?;
+        let mut json = String::new();
+        entry
+            .read_to_string(&mut json)
+            .map_err(|e| storage_io("Failed to read manifest.json", e))?;
+        parse_archive_manifest(&json)?
+    };
+    validate(&manifest)?;
+
+    let temp_dir = tempfile::tempdir_in(temp_root)
+        .map_err(|e| storage_io("Failed to create temp directory", e))?;
+    unpack_file_members(entries, temp_dir.path(), true)?;
+    Ok((manifest, temp_dir))
+}
+
+/// Open an archive, detecting format via magic bytes (zstd or plain tar).
+fn open_archive(archive_path: &Path) -> BoxliteResult<tar::Archive<Box<dyn std::io::Read>>> {
+    use std::io::{Read, Seek};
 
     let mut file = std::fs::File::open(archive_path).map_err(|e| {
         BoxliteError::Storage(format!(
@@ -205,24 +362,17 @@ pub(crate) fn extract_archive_with_manifest(
             e
         ))
     })?;
-    drop(file);
+    file.rewind()
+        .map_err(|e| storage_io("Failed to rewind archive", e))?;
 
-    // Re-open for extraction (tar/zstd need the file from the beginning).
-    let file = std::fs::File::open(archive_path).map_err(|e| {
-        BoxliteError::Storage(format!(
-            "Failed to reopen archive {}: {}",
-            archive_path.display(),
-            e
-        ))
-    })?;
-
-    if magic == ZSTD_MAGIC {
+    let reader: Box<dyn Read> = if magic == ZSTD_MAGIC {
         let decoder = zstd::Decoder::new(file)
             .map_err(|e| BoxliteError::Storage(format!("Failed to create zstd decoder: {}", e)))?;
-        unpack_file_members(decoder, dest_dir, validate_manifest)
+        Box::new(decoder)
     } else {
-        unpack_file_members(file, dest_dir, validate_manifest)
-    }
+        Box::new(file)
+    };
+    Ok(tar::Archive::new(reader))
 }
 
 /// Member types that carry their own contents rather than a reference to
@@ -258,17 +408,10 @@ fn carries_file_contents(entry_type: tar::EntryType) -> bool {
 /// before the guest rootfs became a shared base image carry a third member that
 /// the importer ignores, and rejecting it would strand them.
 fn unpack_file_members<R: std::io::Read>(
-    reader: R,
+    entries: tar::Entries<'_, R>,
     dest_dir: &Path,
-    mut validate_manifest: impl FnMut(&Path) -> BoxliteResult<()>,
+    reject_manifest: bool,
 ) -> BoxliteResult<()> {
-    use std::path::Component;
-
-    let mut archive = tar::Archive::new(reader);
-    let entries = archive
-        .entries()
-        .map_err(|e| BoxliteError::Storage(format!("Failed to read archive: {}", e)))?;
-
     for entry in entries {
         let mut entry = entry
             .map_err(|e| BoxliteError::Storage(format!("Failed to read archive member: {}", e)))?;
@@ -285,19 +428,32 @@ fn unpack_file_members<R: std::io::Read>(
             )));
         }
 
+        if reject_manifest {
+            let entry_path = entry
+                .path()
+                .map_err(|e| storage_io("Failed to read archive member path", e))?;
+            if entry_path
+                .components()
+                .filter(|part| matches!(part, std::path::Component::Normal(_)))
+                .eq(Path::new(MANIFEST_FILENAME).components())
+            {
+                return Err(BoxliteError::Storage(format!(
+                    "Invalid archive: duplicate {MANIFEST_FILENAME} member"
+                )));
+            }
+        }
+
         let unpacked = entry
             .unpack_in(dest_dir)
             .map_err(|e| BoxliteError::Storage(format!("Failed to extract archive: {}", e)))?;
-        // unpack_in already skips paths with '..' and strips root and '.'
-        // components. Match the resulting name, not the raw tar path.
-        if unpacked
-            && entry
-                .path()?
-                .components()
-                .filter(|part| matches!(part, Component::Normal(_)))
-                .eq(Path::new(MANIFEST_FILENAME).components())
-        {
-            validate_manifest(&dest_dir.join(MANIFEST_FILENAME))?;
+        if !unpacked {
+            let name = entry
+                .path()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|_| "<unreadable>".to_string());
+            return Err(BoxliteError::Storage(format!(
+                "Invalid archive: rejected unsafe member path '{name}'"
+            )));
         }
     }
 
@@ -340,6 +496,74 @@ pub(crate) fn move_file(src: &Path, dst: &Path) -> BoxliteResult<()> {
 
 // ── Checksums ───────────────────────────────────────────────────────────
 
+/// Block size (64 KiB) for canonical sparse file hashing.
+const SPARSE_HASH_BLOCK_SIZE: u64 = 64 * 1024;
+
+/// Domain separation prefix for `sparse-sha256:` digests.
+const SPARSE_HASH_DOMAIN_PREFIX: &[u8] = b"boxlite-sparse-sha256-v1\0";
+
+#[inline]
+#[allow(dead_code, reason = "used by sparse_sha256_file for checkpoint PRs")]
+fn is_all_zero(slice: &[u8]) -> bool {
+    let (chunks, remainder) = slice.as_chunks::<16>();
+    chunks.iter().all(|chunk| u128::from_ne_bytes(*chunk) == 0) && remainder.iter().all(|&b| b == 0)
+}
+
+#[cfg(unix)]
+#[allow(dead_code, reason = "used by sparse_sha256_file for checkpoint PRs")]
+fn lseek_eintr(
+    fd: std::os::unix::io::RawFd,
+    offset: libc::off_t,
+    whence: libc::c_int,
+) -> libc::off_t {
+    loop {
+        // SAFETY: `fd` is an open file descriptor owned by the caller's `File`.
+        let rc = unsafe { libc::lseek(fd, offset, whence) };
+        if rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        return rc;
+    }
+}
+
+/// Find the next block-aligned `[block_start, scan_end)` range containing non-hole data at or after `pos`.
+#[allow(dead_code, reason = "used by sparse_sha256_file for checkpoint PRs")]
+fn next_sparse_scan_range(file: &std::fs::File, pos: u64, file_len: u64) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+
+        if let Ok(pos_off) = libc::off_t::try_from(pos) {
+            let fd = file.as_raw_fd();
+            let data_off = lseek_eintr(fd, pos_off, libc::SEEK_DATA);
+            if data_off == -1 {
+                if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENXIO) {
+                    return None;
+                }
+                return Some((pos, file_len));
+            }
+            let data_start = (data_off as u64).max(pos);
+            let block_start = (data_start / SPARSE_HASH_BLOCK_SIZE) * SPARSE_HASH_BLOCK_SIZE;
+
+            let hole_off = lseek_eintr(fd, data_off, libc::SEEK_HOLE);
+            let scan_end = if hole_off >= 0 {
+                let data_end = (hole_off as u64).max(data_start);
+                data_end
+                    .div_ceil(SPARSE_HASH_BLOCK_SIZE)
+                    .saturating_mul(SPARSE_HASH_BLOCK_SIZE)
+                    .max(block_start.saturating_add(SPARSE_HASH_BLOCK_SIZE))
+                    .min(file_len)
+            } else {
+                file_len
+            };
+            return Some((block_start, scan_end));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = file;
+    Some((pos, file_len))
+}
+
 /// Compute SHA-256 checksum of a file, returning "sha256:<hex>" string.
 pub(crate) fn sha256_file(path: &Path) -> BoxliteResult<String> {
     use std::io::Read;
@@ -371,6 +595,80 @@ pub(crate) fn sha256_file(path: &Path) -> BoxliteResult<String> {
     Ok(format!("sha256:{}", hex::encode(hasher.finalize())))
 }
 
+/// Compute canonical sparse SHA-256 checksum of a file, returning `"sparse-sha256:<hex>"`.
+///
+/// Produces identical digests for sparse files with holes and solid zero-filled files
+/// of the same logical length, independent of filesystem hole granularity.
+#[allow(dead_code, reason = "used by checkpoint import/export PRs")]
+pub(crate) fn sparse_sha256_file(path: &Path) -> BoxliteResult<String> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut file = std::fs::File::open(path).map_err(|e| {
+        storage_io(
+            &format!("Failed to open {} for sparse checksum", path.display()),
+            e,
+        )
+    })?;
+
+    let file_len = file
+        .metadata()
+        .map_err(|e| {
+            storage_io(
+                &format!("Failed to stat {} for sparse checksum", path.display()),
+                e,
+            )
+        })?
+        .len();
+
+    let mut hasher = Sha256::new();
+    hasher.update(SPARSE_HASH_DOMAIN_PREFIX);
+    hasher.update(file_len.to_le_bytes());
+
+    let mut buf = vec![0u8; SPARSE_HASH_BLOCK_SIZE as usize];
+    let mut pos: u64 = 0;
+
+    while pos < file_len {
+        let Some((block_start, scan_end)) = next_sparse_scan_range(&file, pos, file_len) else {
+            break;
+        };
+
+        file.seek(SeekFrom::Start(block_start)).map_err(|e| {
+            storage_io(
+                &format!("Failed to seek {} at offset {block_start}", path.display()),
+                e,
+            )
+        })?;
+
+        let mut cur = block_start;
+        while cur < scan_end {
+            let to_read = (scan_end - cur).min(SPARSE_HASH_BLOCK_SIZE);
+            let slice = &mut buf[..to_read as usize];
+            file.read_exact(slice).map_err(|e| {
+                storage_io(
+                    &format!("Failed to read {} at offset {cur}", path.display()),
+                    e,
+                )
+            })?;
+
+            if !is_all_zero(slice) {
+                hasher.update(cur.to_le_bytes());
+                hasher.update((to_read as u32).to_le_bytes());
+                hasher.update(slice);
+            }
+
+            cur += to_read;
+        }
+
+        pos = scan_end;
+    }
+
+    Ok(format!("sparse-sha256:{}", hex::encode(hasher.finalize())))
+}
+
+#[cfg(test)]
+#[path = "tests/archive_checkpoint.rs"]
+mod archive_checkpoint;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -393,6 +691,13 @@ mod tests {
         manifest.version = MEMORY_CHECKPOINT_ARCHIVE_VERSION;
         manifest.memory_checkpoint = Some(MemoryCheckpointMetadata {
             memory_size_bytes: 512 * 1024 * 1024,
+            engine: "libkrun".into(),
+            platform: "linux-x86_64-kvm".into(),
+            container_id: "a".repeat(64),
+            vmstate_checksum: "sparse-sha256:vmstate".into(),
+            vmstate_size_bytes: 512 * 1024 * 1024,
+            guest_rootfs_checksum: "sha256:guest".into(),
+            outbound_disabled: true,
         });
         let encoded = serde_json::to_value(&manifest).unwrap();
         assert_eq!(encoded["version"], 8);

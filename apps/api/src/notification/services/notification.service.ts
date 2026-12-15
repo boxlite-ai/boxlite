@@ -9,7 +9,9 @@ import { OnEvent } from '@nestjs/event-emitter'
 import { NotificationEmitter } from '../gateways/notification-emitter.abstract'
 import { BoxEvents } from '../../box/constants/box-events.constants'
 import { BoxCreatedEvent } from '../../box/events/box-create.event'
+import { isBoxCommerciallyAdmitted } from '../../box/utils/box-admission.util'
 import { BoxStateUpdatedEvent } from '../../box/events/box-state-updated.event'
+import { BoxState } from '../../box/enums/box-state.enum'
 import { VolumeEvents } from '../../box/constants/volume-events'
 import { VolumeCreatedEvent } from '../../box/events/volume-created.event'
 import { VolumeDto } from '../../box/dto/volume.dto'
@@ -45,6 +47,16 @@ export class NotificationService {
 
   @OnEvent(BoxEvents.CREATED)
   async handleBoxCreated(event: BoxCreatedEvent) {
+    if (!isBoxCommerciallyAdmitted(event.box)) return
+    await this.publishBoxCreated(event)
+  }
+
+  @OnEvent(BoxEvents.ADMITTED)
+  async handleBoxAdmitted(event: BoxCreatedEvent) {
+    await this.publishBoxCreated(event)
+  }
+
+  private async publishBoxCreated(event: BoxCreatedEvent) {
     const dto = await this.boxService.toBoxDto(event.box)
     this.notificationEmitter.emitBoxCreated(dto)
   }
@@ -54,18 +66,25 @@ export class NotificationService {
   async handleBoxStateUpdated(event: BoxStateUpdatedEvent) {
     // Readiness waiters need the event before the dashboard DTO is built.
     void this.publishBoxTransition(event)
-    const dto = await this.toBoxDto(event.box)
+    // External dashboards must not observe a Box they never received a
+    // created/admitted event for.
+    if (!isBoxCommerciallyAdmitted(event.box)) return
+    const terminal = [BoxState.DESTROYING, BoxState.DESTROYED].includes(event.newState)
+    const dto = terminal
+      ? await this.toBoxDto(event.box)
+      : await this.toBoxDto(event.box, { lastActivityAt: event.box.updatedAt })
     this.notificationEmitter.emitBoxStateUpdated(dto, event.oldState, event.newState)
   }
 
   @WithInstrumentation('box.state_notification_dto')
-  private async toBoxDto(box: BoxStateUpdatedEvent['box']) {
-    return this.boxService.toBoxDto(box)
+  private async toBoxDto(box: BoxStateUpdatedEvent['box'], options?: { lastActivityAt?: Date }) {
+    return options === undefined ? this.boxService.toBoxDto(box) : this.boxService.toBoxDto(box, options)
   }
 
   @OnEvent(BoxEvents.DESIRED_STATE_UPDATED)
   async handleBoxDesiredStateUpdated(event: BoxDesiredStateUpdatedEvent) {
     void this.publishBoxTransition(event)
+    if (!isBoxCommerciallyAdmitted(event.box)) return
     const dto = await this.boxService.toBoxDto(event.box)
     this.notificationEmitter.emitBoxDesiredStateUpdated(dto, event.oldDesiredState, event.newDesiredState)
   }
