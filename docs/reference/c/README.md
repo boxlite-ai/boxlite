@@ -1814,5 +1814,5 @@ export LD_LIBRARY_PATH=/path/to/boxlite/target/release:$LD_LIBRARY_PATH
 
 CPU arguments and `CBoxInfo.cpus` use `double`; rebuild callers with the matching header and library.
 
-Fractional allocations require a Linux execution host and round guest vCPUs upward. The Linux jailer attempts a host CPU quota for all allocations. Disabling it allows startup without that quota.
+Fractional allocations require Linux with the jailer enabled and round guest vCPUs upward. The Linux jailer attempts a host CPU quota for all allocations.
 See [CPU configuration](../../guides/resource-limits.md#cpu-configuration) for enforcement and error semantics.

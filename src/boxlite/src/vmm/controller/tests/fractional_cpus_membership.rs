@@ -1,8 +1,8 @@
-//! A missing CPU controller must not prevent delivery of the shim configuration.
+//! Quota and membership failures must not prevent delivery of the shim configuration.
 
 use super::ShimSpawner;
 use crate::BoxOptions;
-use crate::jailer::cgroup::{CpuQuotaError, verify_cpu_quota};
+use crate::jailer::Jail;
 use crate::runtime::id::BoxIDMint;
 use crate::runtime::layout::{BoxFilesystemLayout, FsLayoutConfig};
 use nix::mount::{MsFlags, mount};
@@ -10,22 +10,10 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 
 #[test]
-fn fractional_cpus_detects_wrong_membership_and_unreadable_pid() {
-    let id = BoxIDMint::mint();
-    assert!(matches!(
-        verify_cpu_quota(id.as_str(), std::process::id(), "50000 100000"),
-        Err(CpuQuotaError::Membership)
-    ));
-    assert!(matches!(
-        verify_cpu_quota(id.as_str(), 0, "50000 100000"),
-        Err(CpuQuotaError::Read(..))
-    ));
-}
-
-#[test]
-#[ignore = "requires Linux root and mount namespaces"]
-fn fractional_cpus_cgroup_without_quota_allows_spawn() {
+#[ignore = "requires Linux root, mount namespaces, and bubblewrap"]
+fn fractional_cpus_cgroup_failures_allow_spawn() {
     assert_eq!(unsafe { libc::geteuid() }, 0, "test requires root");
+    assert!(crate::jailer::bwrap::is_available(), "test requires bwrap");
 
     // Isolate this test thread's mounts before replacing the cgroup filesystem.
     // Recursive private propagation prevents any bind from reaching the host.
@@ -44,7 +32,6 @@ fn fractional_cpus_cgroup_without_quota_allows_spawn() {
         fs::write(parent.join("cgroup.controllers"), "cpu memory pids").unwrap();
         fs::write(parent.join("cgroup.subtree_control"), "cpu memory pids").unwrap();
     }
-    // Directories created below carry no control files, so no quota can be written.
     mount(
         Some(cgroups.path()),
         "/sys/fs/cgroup",
@@ -74,7 +61,17 @@ fn fractional_cpus_cgroup_without_quota_allows_spawn() {
     fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
     // On NixOS the sandbox's /bin/sh symlink and its loader live in the store.
     let shell = fs::canonicalize("/bin/sh").unwrap();
-    for cpus in [None, Some(2.0), Some(0.5)] {
+    let quota = cgroups
+        .path()
+        .join("boxlite")
+        .join(id.as_str())
+        .join("cpu.max");
+    for (cpus, expected) in [
+        (None, None),
+        (Some(2.0), None),
+        (Some(0.5), None),
+        (Some(0.5), Some("50000 100000")),
+    ] {
         let options = BoxOptions {
             cpus,
             ..Default::default()
@@ -84,9 +81,19 @@ fn fractional_cpus_cgroup_without_quota_allows_spawn() {
         if shell.starts_with("/nix/store") {
             spawner = spawner.with_extra_ro_paths(vec!["/nix/store".into()]);
         }
+        let (jail, keepalive, child_setup) = spawner.build_jail_and_watchdog(true).unwrap();
+        jail.prepare().unwrap();
+        // A regular directory cannot accept CLONE_INTO_CGROUP. Provide only
+        // cpu.max in the last case to isolate a failed join after a good write.
+        if expected.is_some() {
+            fs::File::create(&quota).unwrap();
+        }
         let mut spawned = spawner
-            .spawn(config, true)
-            .expect("missing cpu.max must not block startup");
+            .finish_spawn(&jail, keepalive, child_setup, config)
+            .expect("a cgroup failure must not block startup");
+        if let Some(expected) = expected {
+            assert_eq!(fs::read_to_string(&quota).unwrap(), expected);
+        }
         assert!(spawned.child.wait().unwrap().success());
         assert_eq!(fs::read_to_string(&marker).unwrap(), config);
         fs::remove_file(&marker).unwrap();

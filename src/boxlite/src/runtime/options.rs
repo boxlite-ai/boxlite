@@ -1076,12 +1076,19 @@ impl BoxOptions {
         Ok(())
     }
 
-    /// Fractional CPU allocations require a Linux execution host.
+    /// Check CPU quota support on the host that will execute the box.
     fn validate_local_cpu_support(&self) -> BoxliteResult<()> {
-        if !cfg!(target_os = "linux") && self.cpu_count()?.is_some_and(|cpu| cpu.is_fractional()) {
-            return Err(BoxliteError::Unsupported(
-                "fractional cpus requires a Linux host".into(),
-            ));
+        if self.cpu_count()?.is_some_and(|cpu| cpu.is_fractional()) {
+            if !cfg!(target_os = "linux") {
+                return Err(BoxliteError::Unsupported(
+                    "fractional cpus requires a Linux host".into(),
+                ));
+            }
+            if !self.advanced.security.jailer_enabled {
+                return Err(BoxliteError::Unsupported(
+                    "fractional cpus requires the jailer and cgroup v2 CPU controller".into(),
+                ));
+            }
         }
         Ok(())
     }
@@ -2656,10 +2663,15 @@ mod tests {
                 options.advanced.security.jailer_enabled = jailer_enabled;
                 let fractional = cpus.is_some_and(|cpus| cpus.fract() != 0.0);
                 for result in [options.sanitize(), options.sanitize_persisted()] {
-                    if fractional && !cfg!(target_os = "linux") {
+                    if fractional && (!cfg!(target_os = "linux") || !jailer_enabled) {
                         let error = result.expect_err("fractional CPUs need local host support");
                         assert!(matches!(error, BoxliteError::Unsupported(_)), "{error}");
-                        assert!(error.to_string().contains("Linux host"), "{error}");
+                        let requirement = if cfg!(target_os = "linux") {
+                            "jailer"
+                        } else {
+                            "Linux host"
+                        };
+                        assert!(error.to_string().contains(requirement), "{error}");
                     } else {
                         result.unwrap();
                     }

@@ -284,8 +284,8 @@ cpus=1.5  # 2 guest vCPUs, 1.5 CPUs of aggregate time
 cpus=2    # 2 guest vCPUs, 2 CPUs of aggregate time on Linux
 ```
 
-The runtime checks cgroup membership and `cpu.max` on Linux. Missing CPU delegation or a failed quota check is logged and allows startup.
-With the jailer disabled, both integer and fractional allocations can start on Linux without a host CPU quota.
+The examples show requested CPU budgets. If the host quota write fails, the runtime logs an error and continues startup.
+Fractional allocations require Linux with the jailer enabled. Default and integer allocations can run without the jailer and skip the host quota in that case.
 
 Local macOS accepts integers. A macOS REST client can request fractional values from a Linux server.
 

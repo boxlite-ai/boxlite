@@ -611,7 +611,7 @@ impl BusyBackoff {
     }
 }
 
-fn remove_dir_retrying_busy(path: &Path) -> io::Result<()> {
+pub(crate) fn remove_dir_retrying_busy(path: &Path) -> io::Result<()> {
     remove_dir_retrying_busy_with(
         path,
         CGROUP_REMOVE_MAX_WAIT,
@@ -730,55 +730,27 @@ pub(crate) fn set_cpu_max(
     box_id: &str,
     cpus: crate::runtime::cpu_count::CpuCount,
     limits: &ResourceLimits,
-) -> Result<String, JailerError> {
+) -> Result<(), JailerError> {
     let quota = cpu_quota_us(cpus, limits);
-    let expected = format!("{quota} {CPU_PERIOD_US}");
     let parent = get_cgroup_base().join(BOXLITE_CGROUP);
     let mut generation = DELEGATION.generation(&parent);
     DELEGATION.write_child_file(
         &parent,
         &mut generation,
         &parent.join(box_id).join("cpu.max"),
-        &expected,
+        &format!("{quota} {CPU_PERIOD_US}"),
     )?;
-    Ok(expected)
+    tracing::info!(
+        box_id,
+        quota_us = quota,
+        period_us = CPU_PERIOD_US,
+        "CPU quota written"
+    );
+    Ok(())
 }
 
 fn cpu_quota_us(cpus: crate::runtime::cpu_count::CpuCount, limits: &ResourceLimits) -> u64 {
     cpus.cfs_quota_us(limits.max_cpu_time)
-}
-
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum CpuQuotaError {
-    #[error("process outside the Box cgroup")]
-    Membership,
-    #[error("unexpected cpu.max: {0:?}")]
-    Mismatch(String),
-    #[error("cannot read {0}: {1}")]
-    Read(&'static str, io::Error),
-}
-
-/// A successful write alone cannot tell whether the launcher joined the group.
-pub(crate) fn verify_cpu_quota(
-    box_id: &str,
-    pid: u32,
-    expected: &str,
-) -> Result<(), CpuQuotaError> {
-    let group = cgroup_path(box_id);
-    let membership = fs::read_to_string(format!("/proc/{pid}/cgroup"))
-        .map_err(|e| CpuQuotaError::Read("process cgroup", e))?;
-    let actual = membership
-        .lines()
-        .find_map(|line| line.strip_prefix("0::/"));
-    if actual.map(Path::new) != group.strip_prefix(CGROUP_ROOT).ok() {
-        return Err(CpuQuotaError::Membership);
-    }
-    let actual =
-        fs::read_to_string(group.join("cpu.max")).map_err(|e| CpuQuotaError::Read("cpu.max", e))?;
-    if actual.trim() != expected {
-        return Err(CpuQuotaError::Mismatch(actual));
-    }
-    Ok(())
 }
 
 /// Apply resource limits to a cgroup.

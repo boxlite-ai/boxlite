@@ -267,30 +267,37 @@ impl<'a> ShimSpawner<'a> {
     }
 
     #[cfg(target_os = "linux")]
-    fn apply_cpu_quota(&self) -> BoxliteResult<Option<(f64, String)>> {
+    fn apply_cpu_quota(&self) -> BoxliteResult<()> {
         use crate::runtime::constants::vm_defaults::DEFAULT_CPUS;
         use crate::runtime::cpu_count::CpuCount;
 
-        let cpus = CpuCount::new(self.options.cpus.unwrap_or(f64::from(DEFAULT_CPUS)))?;
+        let limit = CpuCount::new(self.options.cpus.unwrap_or(f64::from(DEFAULT_CPUS)))?;
         let security = &self.options.advanced.security;
         if !security.jailer_enabled {
+            if limit.is_fractional() {
+                return Err(BoxliteError::Engine("CPU limit requires the jailer".into()));
+            }
             tracing::info!(
                 box_id = self.box_id,
-                cpus = cpus.cores(),
-                result = "degraded",
+                cpus = limit.cores(),
                 reason = "jailer_disabled",
-                "Box CPU quota"
+                "CPU quota skipped"
             );
-            return Ok(None);
+            return Ok(());
         }
-        match crate::jailer::cgroup::set_cpu_max(self.box_id, cpus, &security.resource_limits) {
-            Ok(expected) => Ok(Some((cpus.cores(), expected))),
-            Err(error) => {
-                tracing::warn!(box_id = self.box_id, cpus = cpus.cores(), result = "degraded",
-                    reason = "write", %error, "Box CPU quota");
-                Ok(None)
-            }
+        // Best-effort, like cgroup setup and membership: a host without a
+        // delegated CPU controller must still be able to start the Box.
+        if let Err(error) =
+            crate::jailer::cgroup::set_cpu_max(self.box_id, limit, &security.resource_limits)
+        {
+            tracing::error!(
+                box_id = %self.box_id,
+                cpus = limit.cores(),
+                error = %error,
+                "Cannot apply CPU limit; starting the Box without a CPU bandwidth limit"
+            );
         }
+        Ok(())
     }
 
     /// Grant the confined shim the host files libkrun probes before enabling
@@ -411,36 +418,8 @@ impl<'a> ShimSpawner<'a> {
         jail: &crate::jailer::Jailer<crate::jailer::PlatformSandbox>,
     ) -> BoxliteResult<(ChildGuard, Option<ChildStdinHandle>)> {
         #[cfg(target_os = "linux")]
-        let expected = self.apply_cpu_quota()?;
-        let (guard, stdin) = self.launch_child(jail)?;
+        self.apply_cpu_quota()?;
 
-        #[cfg(target_os = "linux")]
-        if let Some((cpus, cpu_max)) = expected {
-            use crate::jailer::cgroup::{CpuQuotaError, verify_cpu_quota};
-
-            let pid = guard.0.as_ref().expect("new child guard").id();
-            let box_id = self.box_id;
-            match verify_cpu_quota(box_id, pid, &cpu_max) {
-                Ok(()) => {
-                    tracing::info!(box_id, pid, cpus, %cpu_max, result = "verified", "Box CPU quota")
-                }
-                Err(error) => {
-                    let (result, reason) = match error {
-                        CpuQuotaError::Membership => ("degraded", "membership"),
-                        CpuQuotaError::Mismatch(_) => ("degraded", "mismatch"),
-                        CpuQuotaError::Read(..) => ("unverified", "read"),
-                    };
-                    tracing::warn!(box_id, pid, cpus, %cpu_max, result, reason, %error, "Box CPU quota");
-                }
-            }
-        }
-        Ok((guard, stdin))
-    }
-
-    fn launch_child(
-        &self,
-        jail: &crate::jailer::Jailer<crate::jailer::PlatformSandbox>,
-    ) -> BoxliteResult<(ChildGuard, Option<ChildStdinHandle>)> {
         // 4. Build isolated command / Linux no-fork spawn — no CLI args, config sent via stdin pipe
         let no_args: &[String] = &[];
         let stderr_file = self.create_stderr_file()?;
@@ -758,35 +737,22 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn fractional_cpus_disabled_jailer_skips_host_quota() {
+    fn fractional_cpus_quota_write_failure_does_not_block_start() {
         let layout = test_layout();
         let mut options = BoxOptions::default();
         options.advanced.security.jailer_enabled = false;
-        for cpus in [None, Some(2.0), Some(0.125), Some(1.5)] {
-            options.cpus = cpus;
-            let spawner = ShimSpawner::new(Path::new("/unused"), &layout, "test-box", &options);
-            let log = tempfile::NamedTempFile::new().unwrap();
-            let subscriber = tracing_subscriber::fmt()
-                .with_ansi(false)
-                .with_writer(log.reopen().unwrap())
-                .finish();
-            let quota = tracing::subscriber::with_default(subscriber, || spawner.apply_cpu_quota());
-            assert_eq!(quota.unwrap(), None);
-            let event = std::fs::read_to_string(log.path()).unwrap();
-            assert!(event.contains("Box CPU quota"), "{event}");
-            assert!(event.contains(r#"result="degraded""#), "{event}");
-            assert!(event.contains(r#"reason="jailer_disabled""#), "{event}");
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn fractional_cpus_quota_write_failure_does_not_block_start() {
-        let layout = test_layout();
-        let options = BoxOptions {
-            cpus: Some(0.125),
-            ..Default::default()
-        };
+        let unlimited = ShimSpawner::new(Path::new("/unused"), &layout, "test-box", &options);
+        assert!(unlimited.apply_cpu_quota().is_ok());
+        options.cpus = Some(2.0);
+        let integer = ShimSpawner::new(Path::new("/unused"), &layout, "test-box", &options);
+        assert!(integer.apply_cpu_quota().is_ok());
+        options.cpus = Some(0.125);
+        let limited = ShimSpawner::new(Path::new("/unused"), &layout, "test-box", &options);
+        assert!(
+            limited.apply_cpu_quota().is_err(),
+            "disabled jailer still rejects a fractional allocation"
+        );
+        options.advanced.security.jailer_enabled = true;
         let limited = ShimSpawner::new(
             Path::new("/unused"),
             &layout,

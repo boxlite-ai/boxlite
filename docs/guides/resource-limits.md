@@ -124,11 +124,11 @@ Parallel work can exhaust the budget early and wait for the next period. Boot an
 
 | Condition | Behavior |
 | --- | --- |
-| Fractional CPUs | Require a Linux execution host. The guest sees `ceil(cpus)` vCPUs. |
-| Jailer disabled | All allocations can start without a host CPU quota. The runtime records `degraded` with `reason="jailer_disabled"`. |
+| Fractional CPUs | Require Linux and an enabled jailer on the execution host. The guest sees `ceil(cpus)` vCPUs. |
+| Jailer disabled | Default and integer allocations skip the host quota. Fractional allocations are rejected. |
 | Host enforcement | Requires a writable cgroup v2 CPU controller and successful membership. Rootless users need CPU delegation. |
-| Quota unavailable or mismatched | Startup continues. The runtime records `degraded` with the reason. |
-| Verification | `verified` means the launch PID belongs to the Box cgroup and its `cpu.max` matches. A read failure produces `unverified` and allows startup. |
+| Quota write failure | The runtime logs an error and continues startup without the requested host quota. |
+| Runtime logs | `CPU quota written` records a successful write. `Process joined cgroup` records successful placement by `clone3`. The runtime does not read back the quota. |
 | Local macOS execution | Fractional values return `Unsupported` |
 | macOS REST client | Can request fractional CPUs from a supporting Linux server; the client needs no local cgroup support |
 | Existing host limits | A tighter `max_cpu_time` quota still applies; its cumulative `RLIMIT_CPU` behavior is unchanged |
