@@ -335,7 +335,7 @@ export class RedisLockProvider {
   async getCode(key: string): Promise<LockCode | null> {
     // A partial pipeline reply aborts the remaining commands. Keep this GET
     // standalone so ioredis can replay the ownership check on reconnect.
-    const command = new Command('get', [key], { replyEncoding: 'utf8' })
+    const command = new Command('get', [key], { keyPrefix: this.redis.options.keyPrefix, replyEncoding: 'utf8' })
     const keyValue = (await this.redis.sendCommand(command)) as string | null
     return keyValue ? new LockCode(keyValue) : null
   }

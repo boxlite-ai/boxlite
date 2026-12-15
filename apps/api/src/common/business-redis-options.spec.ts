@@ -34,7 +34,11 @@ function tryParseCommand(buffer: Buffer): { command: Buffer[]; rest: Buffer } | 
 }
 
 describe('business Redis reconnects', () => {
-  it.each(['get', 'publish'])('replays the standalone %s after a partial reply', async (name) => {
+  it.each([
+    ['get', ''],
+    ['get', 'tenant:'],
+    ['publish', ''],
+  ])('replays the standalone %s with prefix "%s" after a partial reply', async (name, keyPrefix) => {
     const sockets = new Set<net.Socket>()
     const connections: string[][][] = []
     const server = net.createServer((socket) => {
@@ -77,6 +81,7 @@ describe('business Redis reconnects', () => {
     // applies after the production options and does not touch the contract.
     const redis = new Redis({
       ...businessClientOptions,
+      keyPrefix,
       enableReadyCheck: false,
       disableClientInfo: true,
       retryStrategy: (times) => Math.min(times * 20, 200),
@@ -99,8 +104,8 @@ describe('business Redis reconnects', () => {
       expect(settled).toBe(false)
       for (const socket of sockets) socket.destroy()
       await expect(pending).resolves.toBe(name === 'get' ? 'new-owner' : 1)
-      const command = name === 'get' ? ['get', 'lock-1'] : ['publish', 'box-events', 'started']
-      expect(connections).toEqual([[['set', 'box-1', 'pending'], command], [command]])
+      const command = name === 'get' ? ['get', `${keyPrefix}lock-1`] : ['publish', 'box-events', 'started']
+      expect(connections).toEqual([[['set', `${keyPrefix}box-1`, 'pending'], command], [command]])
       expect(queued).toBe(0)
     } finally {
       redis.disconnect()

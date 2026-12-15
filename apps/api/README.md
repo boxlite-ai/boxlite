@@ -457,7 +457,9 @@ connection. After a partial reply and disconnect, ioredis can replay the
 read within the reconnect budget without replaying the runner operation.
 State changes still require the same lock owner. In particular, `CREATING`
 lets reconciliation check progress rather than dispatch another create.
-Other `GET` commands retain automatic batching.
+The read uses the same Redis key prefix as the lock write. Other `GET`
+commands retain automatic batching. If the periodic sync cannot check a
+Box's lock, it skips that Box for this pass and continues with the others.
 
 ### Redis connection management
 
