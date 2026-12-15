@@ -1,5 +1,5 @@
 //! Opt-in process output for one local VM run.
-use super::{BoxStatus, LiteBox, box_impl::BoxImpl};
+use super::{LiteBox, box_impl::BoxImpl};
 use crate::portal::GuestSession;
 use boxlite_shared::{BoxliteError, BoxliteResult, ExecutionClient, LogRequest};
 use parking_lot::Mutex;
@@ -13,8 +13,16 @@ pub use boxlite_shared::{
     LogEvent, LogExit, exec_output::Event as LogOutput, log_event::Event as LogRecord,
 };
 
+/// Soft cap on buffered host frames before evicting the oldest data frame.
 const HOST_QUEUE_CAPACITY: usize = 64;
+/// Hard cap even when all buffered frames are terminal/control events.
 const HOST_QUEUE_HARD_LIMIT: usize = 256;
+/// Outbound client stream holds at most two protocol messages: open and final ACK.
+const LOG_REQUEST_CHANNEL_CAPACITY: usize = 2;
+/// Bounded setup budget so an unresponsive or older guest cannot stall boot.
+const SUBSCRIBE_OPEN_TIMEOUT: Duration = Duration::from_secs(2);
+/// Bounded wait after sending ACK so the peer can consume it before stream close.
+const DRAIN_ACK_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 
 struct QueueState {
     items: VecDeque<BoxliteResult<LogEvent>>,
@@ -157,11 +165,7 @@ impl LiteBox {
             .map_err(|_| BoxliteError::Unsupported("runtime logs require a local box".into()))?;
         local
             .with_operation(async {
-                if !matches!(
-                    local.state.read().status,
-                    BoxStatus::Configured | BoxStatus::Stopped
-                ) || local.shutdown_token.is_cancelled()
-                {
+                if !local.state.read().status.can_start() || local.shutdown_token.is_cancelled() {
                     return Err(BoxliteError::InvalidState(
                         "configure runtime logs before boot on a fresh handle".into(),
                     ));
@@ -187,7 +191,7 @@ impl LiteBox {
 /// Registration precedes Bootstrap, which can start init in the same RPC.
 /// Transport shutdown, independent of the ordinary stop token, owns the reader.
 pub(crate) async fn subscribe(session: &GuestSession, tx: LogSender) {
-    let (requests, rx) = mpsc::channel(2);
+    let (requests, rx) = mpsc::channel(LOG_REQUEST_CHANNEL_CAPACITY);
     let open = async {
         let mut client = ExecutionClient::new(session.log_channel().await?);
         requests
@@ -205,7 +209,7 @@ pub(crate) async fn subscribe(session: &GuestSession, tx: LogSender) {
                 }
             })
     };
-    let result = tokio::time::timeout(Duration::from_secs(2), open)
+    let result = tokio::time::timeout(SUBSCRIBE_OPEN_TIMEOUT, open)
         .await
         .unwrap_or_else(|_| {
             Err(BoxliteError::Internal(
@@ -229,7 +233,7 @@ pub(crate) async fn subscribe(session: &GuestSession, tx: LogSender) {
                 Ok(Some(frame)) if matches!(frame.event, Some(LogRecord::Drained(true))) => {
                     let _ = requests.send(LogRequest { acknowledge: true }).await;
                     // Keep the request stream alive until the peer consumes the ACK.
-                    let _ = tokio::time::timeout(Duration::from_secs(2), stream.message()).await;
+                    let _ = tokio::time::timeout(DRAIN_ACK_WAIT_TIMEOUT, stream.message()).await;
                     return;
                 }
                 Ok(Some(frame)) => {

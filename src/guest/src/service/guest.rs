@@ -251,14 +251,16 @@ impl GuestService for GuestServer {
                 }
             }
 
-            registry.logs.finish().await;
-
             // Step 3: Sync all filesystems to ensure data is flushed to disk.
             // This is critical for COW disks to be in consistent state on restart.
+            // Run before waiting for the optional log handoff so a stalled observer
+            // cannot push sync past the shim's 3-second shutdown deadline.
             info!("Syncing filesystems...");
             unsafe {
                 nix::libc::sync();
             }
+
+            registry.logs.finish().await;
 
             // Report the degraded quiesce only now that containers are stopped,
             // exit records are written and the filesystems are synced.

@@ -8,7 +8,7 @@ use std::sync::{
     Arc, Mutex,
 };
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tonic::Status;
 
 #[cfg(test)]
@@ -16,7 +16,15 @@ use tonic::Status;
 mod tests;
 
 #[derive(Clone, Default)]
-pub(crate) struct Logs(Arc<Mutex<Option<Session>>>);
+pub(crate) struct Logs(Arc<Mutex<State>>);
+
+#[derive(Default)]
+enum State {
+    #[default]
+    Idle,
+    Active(Session),
+    Finishing(watch::Receiver<bool>),
+}
 
 struct Session {
     events: mpsc::Sender<LogEvent>,
@@ -33,13 +41,19 @@ impl Logs {
         mut requests: impl futures::Stream<Item = Result<LogRequest, Status>> + Send + Unpin + 'static,
     ) -> Result<BoxStream<'static, Result<LogEvent, Status>>, Status> {
         let mut slot = self.0.lock().unwrap();
-        if slot.as_ref().is_some_and(|s| !s.events.is_closed()) {
-            return Err(Status::already_exists("log observer already connected"));
+        match &*slot {
+            State::Active(s) if !s.events.is_closed() => {
+                return Err(Status::already_exists("log observer already connected"));
+            }
+            State::Finishing(_) => {
+                return Err(Status::failed_precondition("log observer is shutting down"));
+            }
+            State::Idle | State::Active(_) => {}
         }
         let (events, mut rx) = mpsc::channel(32);
         let (done, ack) = oneshot::channel();
         let skipped = Arc::new(AtomicU64::new(0));
-        *slot = Some(Session {
+        *slot = State::Active(Session {
             events,
             skipped: skipped.clone(),
             ack,
@@ -74,7 +88,12 @@ impl Logs {
             return None;
         }
         let slot = self.0.lock().unwrap();
-        let session = slot.as_ref().filter(|s| !s.events.is_closed())?;
+        let State::Active(session) = &*slot else {
+            return None;
+        };
+        if session.events.is_closed() {
+            return None;
+        }
         // One sender belongs to the session and one to each active reader.
         const MAX_READERS: usize = 64;
         if session.events.strong_count() > MAX_READERS {
@@ -85,22 +104,48 @@ impl Logs {
     }
 
     pub(crate) fn active(&self) -> bool {
-        self.0
-            .lock()
-            .unwrap()
-            .as_ref()
-            .is_some_and(|s| !s.events.is_closed())
+        matches!(&*self.0.lock().unwrap(), State::Active(s) if !s.events.is_closed())
     }
 
     pub(crate) async fn finish(&self) {
-        let session = self.0.lock().unwrap().take();
-        if let Some(Session { events, ack, .. }) = session {
-            drop(events);
-            if !matches!(
-                tokio::time::timeout(Duration::from_secs(2), ack).await,
-                Ok(Ok(()))
-            ) {
-                tracing::warn!("runtime log handoff incomplete at shutdown");
+        enum Action {
+            None,
+            Wait(watch::Receiver<bool>),
+            Lead {
+                events: mpsc::Sender<LogEvent>,
+                ack: oneshot::Receiver<()>,
+                done: watch::Sender<bool>,
+            },
+        }
+        let action = {
+            let mut slot = self.0.lock().unwrap();
+            match std::mem::replace(&mut *slot, State::Idle) {
+                State::Idle => Action::None,
+                State::Finishing(rx) => {
+                    *slot = State::Finishing(rx.clone());
+                    Action::Wait(rx)
+                }
+                State::Active(Session { events, ack, .. }) => {
+                    let (done, rx) = watch::channel(false);
+                    *slot = State::Finishing(rx);
+                    Action::Lead { events, ack, done }
+                }
+            }
+        };
+        match action {
+            Action::None => {}
+            Action::Wait(mut rx) => {
+                let _ = rx.wait_for(|done| *done).await;
+            }
+            Action::Lead { events, ack, done } => {
+                drop(events);
+                if !matches!(
+                    tokio::time::timeout(Duration::from_secs(2), ack).await,
+                    Ok(Ok(()))
+                ) {
+                    tracing::warn!("runtime log handoff incomplete at shutdown");
+                }
+                let _ = done.send(true);
             }
         }
     }

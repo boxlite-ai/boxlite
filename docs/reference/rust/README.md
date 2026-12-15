@@ -993,7 +993,7 @@ PTYs, SSH shells, SFTP and Unix socket forwarding are excluded.
 The stream omits argument and environment metadata. Treat output as sensitive.
 
 - Track byte offsets separately for each execution ID and stream. A jump from 4 to 12 indicates eight missing bytes.
-- Each open stream ends with an empty frame carrying `total_bytes`. Check this value even when no data arrived.
+- When output capture succeeds, each open stream ends with an empty frame carrying `total_bytes`. Check this value even when no data arrived; if `Exit.output_failed` is set, treat missing totals as incomplete.
 - `Exit` reports shell status, elapsed milliseconds and read failure. `Skipped` counts executions omitted at the concurrent reader limit.
 
 Each cursor reads the existing 1 MiB execution ring and feeds a bounded drop-oldest local queue, so a stalled consumer can lose old data frames without blocking shutdown or losing exit records.

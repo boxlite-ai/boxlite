@@ -53,7 +53,37 @@ async fn drain_waits_for_readers_then_for_acknowledgement() {
     assert!(futures::poll!(&mut finish).is_pending());
     tx.send(Ok(LogRequest { acknowledge: true })).await.unwrap();
     assert!(stream.next().await.is_none());
-    finish.await;
+    assert!(futures::poll!(&mut finish).is_ready());
+}
+
+#[tokio::test]
+async fn concurrent_finish_callers_share_the_same_handoff_completion() {
+    let idle = Logs::default();
+    let idle_finish = idle.finish();
+    tokio::pin!(idle_finish);
+    assert!(futures::poll!(&mut idle_finish).is_ready());
+
+    let logs = Logs::default();
+    let (tx, rx) = mpsc::channel(1);
+    let mut stream = logs.subscribe(ReceiverStream::new(rx)).unwrap();
+
+    let first = logs.finish();
+    let second = logs.finish();
+    tokio::pin!(first);
+    tokio::pin!(second);
+
+    assert!(futures::poll!(&mut first).is_pending());
+    assert!(futures::poll!(&mut second).is_pending());
+    assert_eq!(
+        stream.next().await.unwrap().unwrap().event,
+        Some(Event::Drained(true))
+    );
+    assert!(futures::poll!(&mut second).is_pending());
+
+    tx.send(Ok(LogRequest { acknowledge: true })).await.unwrap();
+    assert!(stream.next().await.is_none());
+    assert!(futures::poll!(&mut first).is_ready());
+    assert!(futures::poll!(&mut second).is_ready());
 }
 
 #[tokio::test]
