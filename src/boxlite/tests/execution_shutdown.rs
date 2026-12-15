@@ -1757,3 +1757,53 @@ async fn test_concurrent_exec_workdir() {
 
     cleanup_concurrent_box(handle, runtime).await;
 }
+
+/// wait() must return immediately (well before the 30s Unix socket reconnect budget)
+/// when a running box is force-removed, even after all LiteBox handles are dropped.
+#[tokio::test]
+async fn test_wait_returns_immediately_on_force_remove() {
+    let home = boxlite_test_utils::home::PerTestBoxHome::new();
+    let runtime = BoxliteRuntime::new(BoxliteOptions {
+        home_dir: home.path.clone(),
+        image_registries: common::test_registries(),
+        ..Default::default()
+    })
+    .expect("create runtime");
+    let handle = runtime.create(common::alpine_opts(), None).await.unwrap();
+    handle.start().await.unwrap();
+
+    let execution = handle
+        .exec(BoxCommand::new("sleep").arg("3600"))
+        .await
+        .unwrap();
+    let wait_handle = tokio::spawn(async move { execution.wait().await });
+
+    let box_id = handle.id().to_string();
+    drop(handle);
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let remove_start = std::time::Instant::now();
+    runtime.remove(&box_id, true).await.unwrap();
+    let remove_elapsed = remove_start.elapsed();
+
+    let wait_after_remove_start = std::time::Instant::now();
+    let exec_result = tokio::time::timeout(Duration::from_secs(5), wait_handle)
+        .await
+        .expect("wait() must not hang on Unix socket reconnect after force remove")
+        .expect("wait task must not panic")
+        .expect("wait() should return Ok(ExecResult)");
+    let wait_after_remove_elapsed = wait_after_remove_start.elapsed();
+    println!(
+        "=== test_wait_returns_immediately_on_force_remove ===\n\
+         remove(force=true) took: {:?}, wait() after remove took: {:?}, result: {:?}",
+        remove_elapsed, wait_after_remove_elapsed, exec_result
+    );
+    assert!(
+        exec_result.exit_code < 0,
+        "expected negative exit code on force remove, got {:?}",
+        exec_result
+    );
+
+    let _ = runtime.shutdown(Some(common::TEST_SHUTDOWN_TIMEOUT)).await;
+}

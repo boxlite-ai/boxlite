@@ -155,6 +155,9 @@ pub(crate) struct BoxImpl {
     /// Cancellation token for this box (child of runtime's token).
     /// When cancelled (via stop() or runtime shutdown), all operations abort gracefully.
     pub(crate) shutdown_token: CancellationToken,
+    /// Cancellation token for execution operations on this handle.
+    /// Cancelled on handle stop() or confirmed box removal (independent of handle lifetime).
+    pub(crate) exec_shutdown_token: CancellationToken,
     auto_removed: AtomicBool,
 
     /// Event listeners (from runtime options).
@@ -205,12 +208,14 @@ impl BoxImpl {
             .expect(
                 "box_layout is structurally infallible — only warns on isolate_mounts mismatch",
             );
+        let exec_shutdown_token = shutdown_token.child_token();
         Self {
             config,
             state: Arc::new(RwLock::new(state)),
             runtime,
             layout,
             shutdown_token,
+            exec_shutdown_token,
             auto_removed: AtomicBool::new(false),
             event_listeners: Vec::new(), // populated from runtime options
             live: OnceCell::new(),
@@ -225,6 +230,24 @@ impl BoxImpl {
             #[cfg(test)]
             outbound_before_persist: None,
         }
+    }
+
+    pub(crate) fn with_exec_shutdown_token(
+        mut self,
+        exec_shutdown_token: CancellationToken,
+    ) -> Self {
+        self.exec_shutdown_token = exec_shutdown_token;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_live_for_test(&self, live: LiveState) -> bool {
+        self.live.set(live).is_ok()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn exec_token_for_test(&self) -> &CancellationToken {
+        &self.exec_shutdown_token
     }
 
     /// Adopted runs need exit observation even after callers release their handles.
@@ -586,7 +609,7 @@ impl BoxImpl {
 
         let mut exec_interface = live.guest_session.execution().await?;
         let result = exec_interface
-            .exec(command, self.shutdown_token.clone())
+            .exec(command, self.exec_shutdown_token.clone())
             .await;
 
         // Instrument metrics
@@ -721,7 +744,7 @@ impl BoxImpl {
                     .as_deref()
                     .unwrap_or_else(|| self.container_id()),
                 options.wants_stdin(),
-                self.shutdown_token.clone(),
+                self.exec_shutdown_token.clone(),
             )
             .await?;
 
@@ -774,10 +797,10 @@ impl BoxImpl {
             )));
         }
         if execution_id != self.container_id() {
-            return Ok(interface.control_existing(execution_id, self.shutdown_token.clone()));
+            return Ok(interface.control_existing(execution_id, self.exec_shutdown_token.clone()));
         }
         let result_rx = self.exit_code_from_file_when_portal_has_none(
-            interface.wait_existing(execution_id, self.shutdown_token.clone()),
+            interface.wait_existing(execution_id, self.exec_shutdown_token.clone()),
         );
         Ok(Execution::new(
             execution_id.to_owned(),
@@ -887,6 +910,7 @@ impl BoxImpl {
 
         let run = BoxRun::from_state(&self.state.read());
         self.shutdown_token.cancel();
+        self.exec_shutdown_token.cancel();
 
         // Only attempt graceful shutdown for boxes that should have a live
         // shim. Calling live_state() on Configured/Failed would route

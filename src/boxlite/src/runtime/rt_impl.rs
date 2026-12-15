@@ -191,6 +191,10 @@ pub struct SynchronizedState {
     active_boxes_by_id: HashMap<BoxID, Weak<crate::litebox::box_impl::BoxImpl>>,
     /// Cache of active BoxImpl instances by name (only for named boxes).
     active_boxes_by_name: HashMap<String, Weak<crate::litebox::box_impl::BoxImpl>>,
+    /// Per-box parent cancellation tokens for execution operations.
+    /// Cancelled only on confirmed box removal so in-flight execution waits
+    /// terminate immediately even after all `LiteBox` handles are dropped.
+    box_exec_tokens: HashMap<BoxID, CancellationToken>,
 }
 
 /// Headroom `ImageDiskManager` reserves in every image disk it builds, for
@@ -387,6 +391,7 @@ impl RuntimeImpl {
             sync_state: RwLock::new(SynchronizedState {
                 active_boxes_by_id: HashMap::new(),
                 active_boxes_by_name: HashMap::new(),
+                box_exec_tokens: HashMap::new(),
             }),
             watchers: Default::default(),
             box_manager,
@@ -1229,6 +1234,7 @@ impl RuntimeImpl {
 
             // Invalidate cache (removes from in-memory maps)
             self.invalidate_box_impl(id, box_impl.config.name.as_deref());
+            self.cancel_box_exec_tokens(id);
 
             // Delete box directory + its socket binding symlink
             box_impl.config.sockets().remove();
@@ -1372,6 +1378,7 @@ impl RuntimeImpl {
 
         // Remove from BoxManager (database-first)
         self.box_manager.remove_box(id)?;
+        self.cancel_box_exec_tokens(id);
 
         // 1. Remove all base disk refs for this box (returns affected base IDs for GC)
         let affected_base_ids = self
@@ -1976,7 +1983,15 @@ impl RuntimeImpl {
         // Create new BoxImpl and cache in both maps
         // Pass a child token so box can be cancelled independently or via runtime shutdown
         let box_token = self.shutdown_token.child_token();
-        let box_impl = Arc::new(BoxImpl::new(config, state, Arc::clone(self), box_token));
+        let exec_token = sync
+            .box_exec_tokens
+            .entry(box_id.clone())
+            .or_insert_with(|| self.shutdown_token.child_token())
+            .child_token();
+        let box_impl = Arc::new(
+            BoxImpl::new(config, state, Arc::clone(self), box_token)
+                .with_exec_shutdown_token(exec_token),
+        );
         let weak = Arc::downgrade(&box_impl);
 
         sync.active_boxes_by_id.insert(box_id.clone(), weak.clone());
@@ -2001,6 +2016,14 @@ impl RuntimeImpl {
             sync.active_boxes_by_name.remove(name);
         }
         tracing::trace!(box_id = %box_id, name = ?box_name, "Invalidated BoxImpl cache");
+    }
+
+    /// Cancel and remove all execution shutdown tokens for a box after confirmed removal.
+    pub(crate) fn cancel_box_exec_tokens(&self, box_id: &BoxID) {
+        let mut sync = self.sync_state.write().unwrap();
+        if let Some(token) = sync.box_exec_tokens.remove(box_id) {
+            token.cancel();
+        }
     }
 
     /// Acquire coordination lock for multi-step atomic operations.
@@ -4528,3 +4551,7 @@ mod tests {
 #[cfg(test)]
 #[path = "tests/disk_lock.rs"]
 mod disk_lock_tests;
+
+#[cfg(test)]
+#[path = "tests/force_remove_exec_wait.rs"]
+mod force_remove_exec_wait_tests;

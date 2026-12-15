@@ -289,7 +289,10 @@ finishes. If automatic removal during `stop()` fails, a subsequent `stop()` or
 `remove()` can complete deletion. A missing disk lock returns `InvalidState`;
 restore the lock or restart the runtime for recovery before retrying removal.
 `stop()` treats `NotFound` as completed cleanup only after confirming that the box
-row is absent.
+row is absent. Confirmed box removal cancels the box's execution shutdown token
+(even after all `LiteBox` handles are dropped) so in-flight execution waits
+terminate immediately rather than exhausting the Unix socket reconnect budget,
+while failed removals leave in-flight waits untouched.
 
 Synchronous shutdown skips detached boxes and defers busy cleanup or lock-retrieval
 failures, including a missing lock file. A missing box row is already gone; a missing
