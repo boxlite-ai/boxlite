@@ -199,12 +199,8 @@ func (p *Proxy) wakeBox(ctx context.Context, boxID string, deadline time.Time) e
 	}
 }
 
-// requestEnsureReady asks the API to start the Box. It returns nil once the API
-// accepted, the refusal itself when nothing a retry can change is left (the
-// Box's recorded failure, a policy that forbids the start, or the proxy's own
-// credential refused), or a failure wrapping errWakeDependency or errWakeTimeout
-// when the start may already be under way: the caller keeps polling and reports
-// that failure only if the port never opens.
+// Only the original terminal statuses stop a wake. The API's explanation
+// accompanies a failed poll, and a successful guest connection takes precedence.
 func (p *Proxy) requestEnsureReady(ctx context.Context, boxID string) error {
 	configuration := p.apiclient.GetConfig()
 	endpoint, err := url.JoinPath(configuration.Servers[0].URL, "preview", boxID, "ensure-ready")
@@ -243,29 +239,29 @@ func (p *Proxy) requestEnsureReady(ctx context.Context, boxID string) error {
 	if response.StatusCode == http.StatusForbidden && body.Code == errInsufficientBalance.Code {
 		return errInsufficientBalance
 	}
-	if proxyCredentialRejected(response.StatusCode, body) {
-		return proxyFailure(http.StatusServiceUnavailable, "box readiness unavailable")
+	status := response.StatusCode
+	failure := classifyPreviewAPIError(status, body, response.Header.Get("Retry-After"))
+	// UNKNOWN is a terminal 400 to the wake protocol and a temporary outage to the visitor.
+	if status == http.StatusBadRequest && body.Code == "upstream_unavailable" {
+		failure.StatusCode = http.StatusServiceUnavailable
 	}
-	failure := classifyPreviewAPIError(response.StatusCode, body, response.Header.Get("Retry-After"))
-	switch response.StatusCode {
-	case http.StatusBadRequest, http.StatusForbidden, http.StatusNotFound, http.StatusRequestTimeout,
-		http.StatusConflict, http.StatusUnprocessableEntity, http.StatusTooManyRequests:
+	if proxyCredentialRejected(status, body) {
+		failure = proxyFailure(http.StatusServiceUnavailable, "box readiness unavailable")
+	}
+	switch status {
+	case http.StatusBadRequest, http.StatusForbidden, http.StatusNotFound, http.StatusConflict:
 		if failure == nil {
-			return proxyFailure(response.StatusCode, http.StatusText(response.StatusCode))
+			return proxyFailure(status, http.StatusText(status))
 		}
 		return failure
+	case http.StatusRequestTimeout, http.StatusUnprocessableEntity, http.StatusTooManyRequests:
+		if failure == nil {
+			failure = proxyFailure(status, http.StatusText(status))
+		}
 	}
-	// A typed server failure or any failure attributed to a Box (boxId or
-	// recoverable present) is a deterministic refusal, not an ambiguous start.
-	if failure != nil && (failure.StatusCode == http.StatusInternalServerError || failure.BoxID != "" || failure.Recoverable != nil) {
-		return failure
-	}
-	// An ambiguous dependency failure can follow a successful start. Keep
-	// polling and report the API failure only if the guest port never opens.
 	if failure != nil {
 		return errors.Join(failure, errWakeDependency)
 	}
-	slog.WarnContext(ctx, "unexpected ensure-ready response", "box", boxID, "status", response.StatusCode)
 	return errWakeDependency
 }
 

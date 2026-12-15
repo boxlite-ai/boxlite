@@ -293,7 +293,7 @@ describe('attach audit over real WebSocket connections', () => {
     expect(detached()).toHaveLength(0)
     if (failure === 401) {
       expect(upgrades[0].headers.authorization).toBe('Bearer runner-secret')
-      expect(upgrades[0].headers['x-boxlite-authorization']).toBeUndefined()
+      expect(upgrades[0].headers['x-boxlite-authorization']).toBe('caller-only')
     }
   })
 

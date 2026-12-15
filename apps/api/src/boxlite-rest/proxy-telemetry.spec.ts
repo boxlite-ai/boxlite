@@ -229,33 +229,6 @@ describe('runner proxy telemetry', () => {
     expect(upstreamReq.destroy).not.toHaveBeenCalled()
   })
 
-  it('cancels the Runner request and records an error when the response ends before it answers', async () => {
-    const { options, req, res } = await httpHarness()
-    const upstreamReq = proxyRequest()
-    options.on?.proxyReq?.(upstreamReq as any, req as any, res as any, {} as any)
-    res.writableFinished = true
-    res.emit('close')
-
-    expect(upstreamReq.destroy).toHaveBeenCalledTimes(1)
-    expect(res.listenerCount('close')).toBe(0)
-    for (const name of ['box.runner_proxy_connect', 'box.runner_proxy_upstream', 'box.runner_proxy_ttfb']) {
-      expect(spans(name)).toHaveLength(1)
-      expect(spans(name)[0].status.code).toBe(SpanStatusCode.ERROR)
-    }
-    const points = await histogramPoints('box_runner_proxy_upstream_duration')
-    expect(points).toHaveLength(1)
-    expect(points[0].attributes).toMatchObject({ status: 'error' })
-
-    // A Runner answer that arrives after the refusal does not replace the recorded outcome.
-    const upstreamRes = Object.assign(new EventEmitter(), { statusCode: 201, readableEnded: false })
-    options.on?.proxyRes?.(upstreamRes as any, req as any, res as any)
-    upstreamRes.readableEnded = true
-    upstreamRes.emit('end')
-    expect(spans('box.runner_proxy_upstream')).toHaveLength(1)
-    expect(spans('box.runner_proxy_upstream')[0].status.code).toBe(SpanStatusCode.ERROR)
-    expect(await histogramPoints('box_runner_proxy_upstream_duration')).toHaveLength(1)
-  })
-
   it('separates a new TCP connection from runner response time', async () => {
     const { options, req, res } = await httpHarness()
     const upstreamReq = proxyRequest()

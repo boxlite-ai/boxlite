@@ -119,6 +119,14 @@ describe('ApiKeyStrategy', () => {
     expect(JSON.parse(call[9] as string)).toMatchObject({ userId: 'owner' })
   })
 
+  it('checks region credentials after earlier key lookups fail', async () => {
+    const { strategy, mocks } = createStrategy()
+    mocks.apiKeyService.getApiKeyByValue.mockRejectedValue(new Error('user lookup failed'))
+    mocks.runnerService.findByApiKey.mockRejectedValue(new Error('runner lookup failed'))
+    mocks.regionService.findOneByProxyApiKey.mockResolvedValue({ id: 'region-1' })
+    await expect(strategy.validate('region-token')).resolves.toEqual({ role: 'region-proxy', regionId: 'region-1' })
+  })
+
   it('caches runner authentication before the user API-key lookup', async () => {
     const { strategy, mocks } = createStrategy()
     mocks.runnerService.findByApiKey.mockResolvedValue({ id: 'runner-1', apiKey: 'runner-token' })
@@ -200,12 +208,13 @@ describe('ApiKeyStrategy', () => {
     expect(mocks.regionService.findOneByProxyApiKey).toHaveBeenCalledTimes(1)
   })
 
-  it('does not fall through to other credentials on a failed key lookup', async () => {
+  it('reports the user key lookup failure when no other credential matches', async () => {
     const { strategy, mocks } = createStrategy()
     const failure = new Error('database unavailable')
     mocks.apiKeyService.getApiKeyByValue.mockRejectedValue(failure)
     await expect(strategy.validate('valid-key')).rejects.toBe(failure)
-    expect(mocks.runnerService.findByApiKey).not.toHaveBeenCalled()
+    expect(mocks.runnerService.findByApiKey).toHaveBeenCalledWith('valid-key')
+    expect(mocks.regionService.findOneByProxyApiKey).toHaveBeenCalledWith('valid-key')
   })
 
   it('rejects a cached key that expired since it was cached', async () => {

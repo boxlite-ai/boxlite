@@ -38,15 +38,15 @@ func TestCachedBoxMissing(t *testing.T) {
 	client.mu.RLock()
 	_, stillCached := client.boxes["box123"]
 	client.mu.RUnlock()
-	if stillCached {
-		t.Fatal("missing cached Box handle was not evicted")
+	if !stillCached {
+		t.Fatal("failed Info evicted the cached handle")
 	}
 	var report map[string]any
 	if err := json.Unmarshal([]byte(common.FormatRecoverableError(err).Error()), &report); err != nil {
 		t.Fatalf("missing cached Box report is not valid JSON: %v", err)
 	}
-	if report["code"] != "engine_unavailable" || report["recoverable"] != false {
-		t.Fatalf("report = %v, want code engine_unavailable and recoverable false", report)
+	if report["code"] != "engine_unavailable" || report["recoverable"] != nil {
+		t.Fatalf("report = %v, want code engine_unavailable without a recovery marker", report)
 	}
 }
 
@@ -72,7 +72,7 @@ func TestStartReportsAMissingBoxAsThePlatformsFailure(t *testing.T) {
 	if err := json.Unmarshal([]byte(common.FormatRecoverableError(startErr).Error()), &report); err != nil {
 		t.Fatalf("the failed job is not reported in the control plane's envelope: %v (%v)", err, startErr)
 	}
-	if report["code"] != "engine_unavailable" || report["recoverable"] != false {
-		t.Fatalf("report = %v, want code engine_unavailable and recoverable false", report)
+	if report["code"] != "engine_unavailable" || report["recoverable"] != nil {
+		t.Fatalf("report = %v, want code engine_unavailable without a recovery marker", report)
 	}
 }

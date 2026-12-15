@@ -1035,8 +1035,7 @@ paths:
       summary: Start a command execution (async by default, or sync when sync is true)
       description: |
         Starts a command in the box. The box is automatically started if not
-        already running. Hosted exec rejects unsupported methods with
-        `405 invalid_argument` and `Allow: POST` before starting the box.
+        already running.
 
         When `sync` is `false` (or omitted), returns `201` with an
         `execution_id` immediately. Use the returned `execution_id` to:

@@ -1,6 +1,7 @@
 package middlewares
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -89,6 +90,18 @@ func TestRunnerCredentialRefusals(t *testing.T) {
 			if got := header.Get("X-BoxLite-Error-Code"); got != "upstream_unavailable" {
 				t.Fatalf("expected platform cause header upstream_unavailable, got %q", got)
 			}
+		})
+	}
+}
+
+func TestRecoveryOutsideLifecycleLeavesFallbackIntact(t *testing.T) {
+	for _, path := range []string{"/info", "/internal/jobs/job/direct-create"} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		checkRunnerError(t, req, 500, "internal", RecoverableErrorsMiddleware(), func(ctx *gin.Context) {
+			_ = ctx.Error(context.DeadlineExceeded)
+		})
+		checkRunnerError(t, req, 400, "BAD_REQUEST", RecoverableErrorsMiddleware(), func(ctx *gin.Context) {
+			_ = ctx.Error(syscall.ENOSPC)
 		})
 	}
 }

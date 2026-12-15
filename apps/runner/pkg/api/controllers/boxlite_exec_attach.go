@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -145,7 +146,7 @@ type attachExec interface {
 
 	// MarkConnected claims the slot or returns the occupant's state at refusal.
 	MarkConnected() (bool, boxlite.AttachState)
-	MarkAttachTransportLost()
+	MarkAttachTransportLost(session int)
 	// MarkDisconnected releases the slot and stamps LastDisconnectAt
 	// for Phase 4 reaping.
 	MarkDisconnected()
@@ -338,7 +339,7 @@ func (e attachWriteError) Unwrap() error { return e.err }
 type attachOutput struct {
 	stream  attachStream
 	channel byte
-	sent    uint64
+	sent    atomic.Uint64
 }
 
 // attachEndRecord keeps the first failure any goroutine of the attach loop
@@ -509,7 +510,7 @@ func runAttachLoop(parentCtx context.Context, conn *websocket.Conn, exec attachE
 	fail := func(err error) {
 		var writeErr attachWriteError
 		if errors.As(err, &writeErr) && (errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) || errors.Is(err, io.EOF)) {
-			exec.MarkAttachTransportLost()
+			exec.MarkAttachTransportLost(slot.Sessions)
 		}
 		end.fail(err)
 		cancel()
@@ -543,10 +544,8 @@ func runAttachLoop(parentCtx context.Context, conn *websocket.Conn, exec attachE
 		// would make it a no-op, and a second Close after a completed handshake
 		// is not something to leave the shape of behind.
 		_ = conn.Close()
-		// Join the output pumps before handing the slot to a new session: a
-		// late write failure must not mark that session's transport lost.
+		// A late output failure carries its own session number and cannot mark a new occupant.
 		unsubscribe()
-		pumpWg.Wait()
 		exec.MarkDisconnected()
 		logAttachSessionEnd(attachSessionReport{
 			boxId:         boxId,
@@ -585,7 +584,7 @@ func runAttachLoop(parentCtx context.Context, conn *websocket.Conn, exec attachE
 	go func() {
 		defer sideWg.Done()
 		defer close(readerDone)
-		readClientFrames(loopCtx, conn, exec, &writeMu, pongWait, fail)
+		readClientFrames(loopCtx, conn, exec, &writeMu, pongWait, fail, slot.Sessions)
 	}()
 
 	// keepalive ping ticker
@@ -724,7 +723,7 @@ func logAttachSessionEnd(r attachSessionReport) {
 	for _, o := range r.outputs {
 		args = append(args,
 			channelName(o.channel)+"ReplayedBytes", o.stream.Replayed(),
-			channelName(o.channel)+"SentBytes", o.sent,
+			channelName(o.channel)+"SentBytes", o.sent.Load(),
 			channelName(o.channel)+"DroppedBytes", o.stream.Dropped(),
 		)
 	}
@@ -757,7 +756,7 @@ func (o *attachOutput) pump(ctx context.Context, conn *websocket.Conn, writeMu *
 				fail(attachWriteError{fmt.Errorf("write %s frame: %w", channelName(o.channel), werr)})
 				return
 			}
-			o.sent += uint64(len(frame))
+			o.sent.Add(uint64(len(frame)))
 		}
 	}
 }
@@ -768,7 +767,7 @@ func (o *attachOutput) pump(ctx context.Context, conn *websocket.Conn, writeMu *
 // runAttachLoop; we additionally bump the deadline on every successful
 // data/control read so an active session stays alive without depending on
 // the pong cadence alone.
-func readClientFrames(ctx context.Context, conn *websocket.Conn, exec attachExec, writeMu *sync.Mutex, pongWait time.Duration, fail func(error)) {
+func readClientFrames(ctx context.Context, conn *websocket.Conn, exec attachExec, writeMu *sync.Mutex, pongWait time.Duration, fail func(error), session int) {
 	for {
 		mt, data, err := conn.ReadMessage()
 		if err != nil {
@@ -777,7 +776,7 @@ func readClientFrames(ctx context.Context, conn *websocket.Conn, exec attachExec
 			}
 			if websocket.IsCloseError(err, websocket.CloseAbnormalClosure) ||
 				errors.Is(err, io.EOF) || errors.Is(err, syscall.ECONNRESET) || classifyAttachEnd(err) == attachEndPongTimeout {
-				exec.MarkAttachTransportLost()
+				exec.MarkAttachTransportLost(session)
 			}
 			fail(fmt.Errorf("read client frame: %w", err))
 			return
@@ -965,6 +964,8 @@ func (m managedExecAttach) CloseStdin() error                   { return m.me.At
 func (m managedExecAttach) MarkConnected() (bool, boxlite.AttachState) {
 	return m.me.MarkConnected()
 }
-func (m managedExecAttach) MarkAttachTransportLost()         { m.me.MarkAttachTransportLost() }
+func (m managedExecAttach) MarkAttachTransportLost(session int) {
+	m.me.MarkAttachTransportLost(session)
+}
 func (m managedExecAttach) MarkDisconnected()                { m.me.MarkDisconnected() }
 func (m managedExecAttach) AttachState() boxlite.AttachState { return m.me.AttachState() }

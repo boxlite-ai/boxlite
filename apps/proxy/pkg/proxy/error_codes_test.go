@@ -136,8 +136,8 @@ func TestWakeFailureMappings(t *testing.T) {
 				})
 			})
 			response := previewGet(t, p)
-			if (tc.apiStatus == 422 || tc.apiStatus == 429) && runner.notRunningHit.Load() != 1 {
-				t.Fatal("polled a terminal readiness refusal")
+			if (tc.apiStatus == 422 || tc.apiStatus == 429) && runner.notRunningHit.Load() < 2 {
+				t.Fatal("did not poll after readiness failure")
 			}
 			checkPreviewError(t, response, tc.wantStatus, tc.wantCode)
 			var body common_errors.ErrorResponse
@@ -201,7 +201,7 @@ func TestUnreadableInbound(t *testing.T) {
 		code   string
 	}{
 		{"unknown mode", strings.NewReader(`"private"`), 502, "upstream_unavailable"},
-		{"malformed json", strings.NewReader(`"enabled`), 502, "upstream_unavailable"},
+		{"malformed json", strings.NewReader(`"invalid`), 502, "upstream_unavailable"},
 		{"body read error", iotest.ErrReader(io.ErrUnexpectedEOF), 502, "upstream_unavailable"},
 		{"body timeout", iotest.ErrReader(context.DeadlineExceeded), 504, "timeout"},
 	} {
@@ -245,7 +245,7 @@ func TestProxyAbortsFailedConnect(t *testing.T) {
 	}
 }
 
-func TestReadinessRecordedFailureEndsTheWake(t *testing.T) {
+func TestReadinessRecordedFailureSurvivesPolling(t *testing.T) {
 	setWakeBudget(t, 600*time.Millisecond)
 	for _, tc := range []struct {
 		name       string
@@ -296,11 +296,11 @@ func TestReadinessRecordedFailureEndsTheWake(t *testing.T) {
 			runner := newFakeRunner(t)
 			response := previewGet(t, newWakeTestProxy(t, runner, &fakeAPI{server: server}))
 			assertErrorResponse(t, response, tc.wantStatus, tc.wantCode)
-			if hits := runner.notRunningHit.Load(); hits != 1 {
-				t.Fatalf("deterministic refusal triggered polling, got %d dials", hits)
+			if hits := runner.notRunningHit.Load(); hits < 2 {
+				t.Fatalf("recorded readiness error stopped polling after %d dials", hits)
 			}
 			if response.Header.Get("Retry-After") != "" {
-				t.Fatalf("Retry-After = %q on deterministic refusal, want empty", response.Header.Get("Retry-After"))
+				t.Fatalf("Retry-After = %q on recorded failure, want empty", response.Header.Get("Retry-After"))
 			}
 		})
 	}
@@ -337,9 +337,8 @@ func TestReadinessTimeoutKeepsItsCause(t *testing.T) {
 	}
 }
 
-// The API refusing the proxy's own credential ends the wake at once whatever
-// status it uses, without passing the refusal's details to the visitor.
-func TestReadinessProxyCredentialRefusalEndsTheWake(t *testing.T) {
+// Hide the proxy credential details for both statuses. Only 403 stops polling.
+func TestReadinessProxyCredentialRefusalUsesStatusForPolling(t *testing.T) {
 	setWakeBudget(t, 600*time.Millisecond)
 	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden} {
 		t.Run(http.StatusText(status), func(t *testing.T) {
@@ -351,8 +350,8 @@ func TestReadinessProxyCredentialRefusalEndsTheWake(t *testing.T) {
 			response := previewGet(t, p)
 
 			assertErrorResponse(t, response, http.StatusServiceUnavailable, "upstream_unavailable")
-			if hits := runner.notRunningHit.Load(); hits != 1 {
-				t.Fatalf("runner dials = %d, want 1 (no polling after a final answer)", hits)
+			if hits := runner.notRunningHit.Load(); (hits == 1) != (status == http.StatusForbidden) {
+				t.Fatalf("runner dials = %d after status %d", hits, status)
 			}
 			var body struct{ Message string }
 			if err := json.Unmarshal([]byte(response.Body), &body); err != nil {
@@ -405,8 +404,8 @@ func TestReadinessFailureForwardsBoxDetails(t *testing.T) {
 	}
 
 	check(t, previewGet(t, p))
-	if hits := runner.notRunningHit.Load(); hits != 1 {
-		t.Fatalf("runner dials = %d, want 1 (408 stops wake without polling)", hits)
+	if hits := runner.notRunningHit.Load(); hits < 2 {
+		t.Fatalf("runner dials = %d, want polling after 408", hits)
 	}
 
 	request := httptest.NewRequest(http.MethodConnect, "http://proxy.test", nil)
@@ -427,7 +426,7 @@ func TestReadinessOversizedErrorBodyFallsBackToStatus(t *testing.T) {
 		wantStatus int
 		wantCode   string
 	}{
-		{"deterministic 422", http.StatusUnprocessableEntity, http.StatusUnprocessableEntity, "invalid_argument"},
+		{"unclassified 422", http.StatusUnprocessableEntity, http.StatusUnprocessableEntity, "invalid_argument"},
 		{"unclassified 503", http.StatusServiceUnavailable, http.StatusServiceUnavailable, "upstream_unavailable"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -448,6 +447,75 @@ func TestReadinessOversizedErrorBodyFallsBackToStatus(t *testing.T) {
 			runner := newFakeRunner(t)
 			response := previewGet(t, newWakeTestProxy(t, runner, &fakeAPI{server: server}))
 			assertErrorResponse(t, response, tc.wantStatus, tc.wantCode)
+		})
+	}
+}
+
+func TestWakeLateSuccessOverridesTypedFailure(t *testing.T) {
+	for _, status := range []int{401, 408, 422, 429, 500, 503} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			runner := newFakeRunner(t)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if !strings.HasSuffix(r.URL.Path, "/ensure-ready") {
+					serveTunnelGrant(w)
+					return
+				}
+				runner.start()
+				w.WriteHeader(status)
+				_, _ = io.WriteString(w, `{"code":"engine_unavailable","boxId":"box"}`)
+			}))
+			t.Cleanup(server.Close)
+			p := newWakeTestProxy(t, runner, &fakeAPI{server: server})
+			if response := previewGet(t, p); response.Code != http.StatusOK || response.Body != "guest-ok" {
+				t.Fatalf("late success lost after %d: %+v", status, response)
+			}
+		})
+	}
+}
+
+func TestInboundRefusalKeepsNegativeCache(t *testing.T) {
+	for _, status := range []int{400, 401, 403, 404, 422} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			p := newTunnelProxy(t, http.StatusOK)
+			p.boxInboundCache = common_cache.NewMapCache[bool](t.Context())
+			checks := 0
+			apiFixture(t, p, func(w http.ResponseWriter, _ *http.Request) {
+				checks++
+				apiFailure(w, status, "not_found", "missing")
+			})
+			if _, err := p.getBoxInboundEnabled(t.Context(), wakeTestBoxID); err == nil {
+				t.Fatal("missing first refusal")
+			}
+			enabled, err := p.getBoxInboundEnabled(t.Context(), wakeTestBoxID)
+			if checks != 1 || err != nil || enabled == nil || *enabled {
+				t.Fatalf("cached refusal = %v, %v after %d calls", enabled, err, checks)
+			}
+		})
+	}
+}
+
+func TestReadinessWireStatusControlsPolling(t *testing.T) {
+	setWakeBudget(t, 200*time.Millisecond)
+	for _, tc := range []struct {
+		wire   int
+		code   string
+		public int
+		poll   bool
+	}{
+		{400, "upstream_unavailable", 503, false},
+		{400, "image_pull_failed", 422, false},
+		{404, "internal", 500, false},
+		{404, "engine_unavailable", 503, false},
+		{408, "invalid_state", 409, true},
+	} {
+		t.Run(tc.code, func(t *testing.T) {
+			p, runner := newReadinessProxy(t, func(w http.ResponseWriter, _ *http.Request) {
+				apiFailure(w, tc.wire, tc.code, "cannot resume")
+			})
+			checkPreviewError(t, previewGet(t, p), tc.public, tc.code)
+			if dials := runner.notRunningHit.Load(); (dials > 1) != tc.poll {
+				t.Fatalf("wire status %d made %d dials, want poll=%t", tc.wire, dials, tc.poll)
+			}
 		})
 	}
 }

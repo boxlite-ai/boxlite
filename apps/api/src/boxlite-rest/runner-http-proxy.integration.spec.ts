@@ -296,18 +296,10 @@ describe('HTTP runner proxy isolation', () => {
     expect(await result.json()).toEqual({ error: result.statusText, message: 'Runner failed', code })
   })
 
-  it.each(['GET', 'PUT', 'DELETE', 'OPTIONS'])('refuses %s exec before any guest work', async (method) => {
+  it.each(['GET', 'PUT', 'DELETE', 'OPTIONS'])('forwards %s exec unchanged', async (method) => {
     const result = await fetch(root + 'a/exec', { method })
-    expect(result.status).toBe(405)
-    expect(result.headers.get('allow')).toBe('POST')
-    expect(await result.json()).toMatchObject({
-      statusCode: 405,
-      error: 'Method Not Allowed',
-      message: `Exec accepts POST only, not ${method}`,
-      code: 'invalid_argument',
-    })
-    expect(findBox).not.toHaveBeenCalled()
-    expect(runners.a.received).toEqual([])
+    expect(result.status).toBe(200)
+    expect(await result.text()).toBe(`a ${method} /v1/boxes/internal-a/exec`)
   })
 
   it.each(['/executions/exec-a/signal', '/executions/exec-a/resize'])(

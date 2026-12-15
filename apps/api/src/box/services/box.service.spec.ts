@@ -545,7 +545,7 @@ describe('BoxService stale runner state reports', () => {
     )
   })
 
-  it('forgets the previous cause when an error report names none', async () => {
+  it('clears the classification without rewriting the reason when the report omits it', async () => {
     const { service, updateWhere } = makeLifecycleService({
       failureCode: 'image_pull_failed',
       errorReason:
@@ -557,7 +557,7 @@ describe('BoxService stale runner state reports', () => {
     expect(updateWhere).toHaveBeenCalledWith(
       'box-1',
       expect.objectContaining({
-        updateData: expect.objectContaining({ state: BoxState.ERROR, failureCode: null, errorReason: null }),
+        updateData: { state: BoxState.ERROR, failureCode: null, runnerReported: true, recoverable: false },
       }),
     )
   })
@@ -808,40 +808,46 @@ describe('BoxService inbound defaults', () => {
     expect(workSpec.persistedAdmission).toBe(BoxCreationAdmission.ADMITTED)
   })
 
-  it('answers a lost warm-pool claim 503 and releases its reservation without a confirmation read', async () => {
-    // The claim lost its row, which proves the rollback: the reservation goes
-    // at once, whether or not the admission could have been read again.
-    const poolBox = { id: 'pool-1', runnerId: 'runner-1', cpu: 2, mem: 4, disk: 10, state: BoxState.STARTED }
-    const creationQuota = {
-      enabled: true,
-      reserveExisting: jest.fn().mockResolvedValue(undefined),
-      releaseExisting: jest.fn().mockResolvedValue(undefined),
-    }
-    const { service, boxRepository, warmPoolService } = makeCreateService({
-      creationQuota,
-      redis: { exists: jest.fn().mockResolvedValue(0) },
-      imageResolverService: {
-        resolve: jest.fn().mockResolvedValue({ ref: 'quay.io/acme/app@sha256:resolved', isOrgOwned: false }),
-      },
-      boxLookupCacheInvalidationService: { invalidateOrgId: jest.fn() },
-    })
-    warmPoolService.fetchWarmPoolBox.mockResolvedValue(poolBox)
-    boxRepository.update.mockRejectedValue(new BoxConflictError())
-    boxRepository.findOne = jest.fn().mockRejectedValue(new Error('connection refused'))
-
-    await expect(
-      service.create({ image: 'quay.io/acme/app:v1' } as CreateBoxDto, activeOrg, Context.user(), {
-        speculativeAdmission: {
-          maxCreatedBoxes: Promise.resolve(3),
-          resourceLimits: Promise.resolve({ maxCpuPerBox: 4, maxMemoryPerBox: 8, maxDiskPerBox: 10 }),
-          persistedAdmission: BoxCreationAdmission.PENDING,
-          done: jest.fn(),
+  it.each([new BoxConflictError(), new NotFoundException()])(
+    'compensates a failed warm-pool claim before translating %p',
+    async (failure) => {
+      const poolBox = { id: 'pool-1', runnerId: 'runner-1', cpu: 2, mem: 4, disk: 10, state: BoxState.STARTED }
+      const creationQuota = {
+        enabled: true,
+        reserveExisting: jest.fn().mockResolvedValue(undefined),
+        releaseExisting: jest.fn().mockResolvedValue(undefined),
+      }
+      const { service, boxRepository, warmPoolService } = makeCreateService({
+        creationQuota,
+        redis: { exists: jest.fn().mockResolvedValue(0) },
+        imageResolverService: {
+          resolve: jest.fn().mockResolvedValue({ ref: 'quay.io/acme/app@sha256:resolved', isOrgOwned: false }),
         },
-      }),
-    ).rejects.toMatchObject({ status: 503, response: { code: 'upstream_unavailable' } })
-    expect(boxRepository.findOne).not.toHaveBeenCalled()
-    expect(creationQuota.releaseExisting).toHaveBeenCalledWith('org-1', 'pool-1')
-  })
+        boxLookupCacheInvalidationService: { invalidateOrgId: jest.fn() },
+      })
+      warmPoolService.fetchWarmPoolBox.mockResolvedValue(poolBox)
+      boxRepository.update.mockRejectedValue(failure)
+      boxRepository.findOne = jest.fn().mockRejectedValue(new Error('connection refused'))
+
+      await expect(
+        service.create({ image: 'quay.io/acme/app:v1' } as CreateBoxDto, activeOrg, Context.user(), {
+          speculativeAdmission: {
+            maxCreatedBoxes: Promise.resolve(3),
+            resourceLimits: Promise.resolve({ maxCpuPerBox: 4, maxMemoryPerBox: 8, maxDiskPerBox: 10 }),
+            persistedAdmission: BoxCreationAdmission.PENDING,
+            done: jest.fn(),
+          },
+        }),
+      ).rejects.toMatchObject({ status: 503, response: { code: 'upstream_unavailable' } })
+      if (failure instanceof BoxConflictError) {
+        expect(boxRepository.findOne).not.toHaveBeenCalled()
+        expect(creationQuota.releaseExisting).toHaveBeenCalledWith('org-1', 'pool-1')
+      } else {
+        expect(boxRepository.findOne).toHaveBeenCalledTimes(1)
+        expect(creationQuota.releaseExisting).not.toHaveBeenCalled()
+      }
+    },
+  )
 
   it('starts nested-policy, region and per-box-limit reads together', async () => {
     let resolveNested!: (value: boolean) => void
@@ -2748,6 +2754,7 @@ describe('BoxService lifecycle errors', () => {
   function serviceFor(selected: object, deletionJob: { status: JobStatus; errorMessage?: string } | null = null) {
     const { service, boxRepository } = makeService()
     boxRepository.findOne = jest.fn().mockResolvedValue(selected)
+    boxRepository.findWithCheckpointState = jest.fn().mockResolvedValue({ box: selected })
     Object.assign(service, {
       regionService: { findOne: async () => ({ id: box.region }) },
       jobRepository: { findOne: async () => deletionJob },
@@ -2793,10 +2800,24 @@ describe('BoxService lifecycle errors', () => {
     })
   })
 
+  it('retries deletion by ID after a failed attempt when no operation is pending', async () => {
+    const { service, boxRepository, eventEmitter } = makeService()
+    Object.assign(service, { jobRepository: { findOne: async () => ({ status: JobStatus.FAILED }) } })
+    boxRepository.findOne = jest.fn().mockResolvedValue(failedDeletion)
+    boxRepository.findWithCheckpointState = jest.fn().mockResolvedValue({ box: failedDeletion })
+    boxRepository.requestDestroy = jest.fn().mockResolvedValue(failedDeletion)
+    await service.destroy(box.id, activeOrg.id, ctx, 'id')
+    expect(boxRepository.requestDestroy).toHaveBeenCalledWith(failedDeletion)
+    expect(eventEmitter.emit).toHaveBeenCalledTimes(1)
+  })
+
   it.each(['image_pull_failed', 'resource_exhausted', null])(
     'does not attribute a failed deletion to %s',
     async (failureCode) => {
-      const service = serviceFor({ ...failedDeletion, failureCode, recoverable: true }, { status: JobStatus.FAILED })
+      const service = serviceFor(
+        { ...failedDeletion, pending: true, failureCode, recoverable: true },
+        { status: JobStatus.FAILED },
+      )
       await expect(service.destroy(box.id, activeOrg.id, ctx, 'id')).rejects.toMatchObject({
         status: 500,
         response: { code: 'internal', recoverable: false, jobStatus: 'FAILED' },
@@ -2811,7 +2832,7 @@ describe('BoxService lifecycle errors', () => {
       recoverable: false,
     })
     const service = serviceFor(
-      { ...failedDeletion, failureCode: 'image_pull_failed' },
+      { ...failedDeletion, pending: true, failureCode: 'image_pull_failed' },
       { status: JobStatus.FAILED, errorMessage },
     )
     await expect(service.destroy(box.id, activeOrg.id, ctx, 'id')).rejects.toMatchObject({

@@ -59,20 +59,23 @@ describe('BoxAutoResumeService', () => {
     jest.restoreAllMocks()
     jest.useRealTimers()
   })
-  it('reuses an already running snapshot without a second Box read or Redis lock', async () => {
-    const { service, admittedBox, organization, boxService, waiter, redisLockProvider } = makeHarness({
-      id: 'box-1',
-      state: BoxState.STARTED,
-      desiredState: BoxDesiredState.STARTED,
-    })
+  it.each([BoxDesiredState.STARTED, BoxDesiredState.DESTROYED])(
+    'reuses a running snapshot targeting %s',
+    async (desiredState) => {
+      const { service, admittedBox, organization, boxService, waiter, redisLockProvider } = makeHarness({
+        id: 'box-1',
+        state: BoxState.STARTED,
+        desiredState,
+      })
 
-    await service.ensureReady(admittedBox, organization)
-    expect(boxService.ensureStartedForProxy).not.toHaveBeenCalled()
-    expect(waiter.waitForStarted).not.toHaveBeenCalled()
-    expect(redisLockProvider.lock).not.toHaveBeenCalled()
-    expect(redisLockProvider.unlock).not.toHaveBeenCalled()
-    expect(observed).toEqual([])
-  })
+      await service.ensureReady(admittedBox, organization)
+      expect(boxService.ensureStartedForProxy).not.toHaveBeenCalled()
+      expect(waiter.waitForStarted).not.toHaveBeenCalled()
+      expect(redisLockProvider.lock).not.toHaveBeenCalled()
+      expect(redisLockProvider.unlock).not.toHaveBeenCalled()
+      expect(observed).toEqual([])
+    },
+  )
 
   // The ready fast path returns before ensureStartedForProxy, where the
   // suspension assertion used to live — a suspended organization with a
@@ -186,17 +189,14 @@ describe('BoxAutoResumeService', () => {
     await expect(service.ensureReady(admittedBox, organization)).rejects.toThrow('unlock failed')
   })
 
-  it('rejects an archived Box immediately after the fresh read', async () => {
+  it('waits for a start after the fresh read finds an archived Box', async () => {
     const { service, admittedBox, organization, boxService, waiter } = makeHarness({
       id: 'box-1',
       state: BoxState.STOPPED,
     })
     boxService.ensureStartedForProxy.mockResolvedValue({ id: 'box-1', state: BoxState.ARCHIVED })
 
-    await expect(service.ensureReady(admittedBox, organization)).rejects.toMatchObject({
-      status: 409,
-      response: { code: 'invalid_state' },
-    })
-    expect(waiter.waitForStarted).not.toHaveBeenCalled()
+    await service.ensureReady(admittedBox, organization)
+    expect(waiter.waitForStarted).toHaveBeenCalledWith('box-1', organization.id, 30, expect.any(Function))
   })
 })

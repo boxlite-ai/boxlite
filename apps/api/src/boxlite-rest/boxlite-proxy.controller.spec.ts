@@ -84,28 +84,18 @@ describe('BoxliteProxyController', () => {
   afterEach(() => billingAdmission.replace([]))
 
   it.each(['GET', 'HEAD', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'])(
-    'refuses %s exec as 405 before any Box lookup, wake or dispatch',
+    'forwards %s exec through the readiness gate',
     async (method) => {
-      const { controller, boxService, autoResume, proxyHandler } = makeHarness()
-      const res = Object.assign(new EventEmitter(), { setHeader: jest.fn() })
-
-      const refusal = controller.proxyExec(
+      const { controller, autoResume, proxyHandler } = makeHarness()
+      await controller.proxyExec(
         activeAuth as never,
         'public-box',
         { url: '/exec', method } as never,
-        res as never,
+        Object.assign(new EventEmitter(), { setHeader: jest.fn() }) as never,
         jest.fn(),
       )
-      expect(await boxApiFailure(refusal)).toMatchObject({
-        status: 405,
-        response: { message: `Exec accepts POST only, not ${method}`, code: 'invalid_argument' },
-      })
-      expect(res.setHeader).toHaveBeenCalledWith('Allow', 'POST')
-      expect(boxService.findStartedExecAdmissionById).not.toHaveBeenCalled()
-      expect(boxService.findOneByIdOrName).not.toHaveBeenCalled()
-      expect(boxService.updateLastActivityAt).not.toHaveBeenCalled()
-      expect(autoResume.ensureReady).not.toHaveBeenCalled()
-      expect(proxyHandler).not.toHaveBeenCalled()
+      expect(autoResume.ensureReady).toHaveBeenCalledTimes(1)
+      expect(proxyHandler).toHaveBeenCalledTimes(1)
     },
   )
 
@@ -206,7 +196,7 @@ describe('BoxliteProxyController', () => {
     expect(proxyHandler).not.toHaveBeenCalled()
   })
 
-  it('rejects exec with the recorded cause before attempting auto-resume', async () => {
+  it('joins auto-resume before deciding whether an errored snapshot can run exec', async () => {
     const { controller, boxService, autoResume, proxyHandler } = makeHarness()
     boxService.findOneByIdOrName.mockResolvedValue({
       id: 'box-uuid',
@@ -216,12 +206,9 @@ describe('BoxliteProxyController', () => {
       autoResume: true,
       failureCode: 'engine_unavailable',
     })
-    await expect(postExec(controller)).rejects.toMatchObject({
-      status: 503,
-      response: { code: 'engine_unavailable', boxId: 'box-uuid' },
-    })
-    expect(autoResume.ensureReady).not.toHaveBeenCalled()
-    expect(proxyHandler).not.toHaveBeenCalled()
+    await postExec(controller)
+    expect(autoResume.ensureReady).toHaveBeenCalledTimes(1)
+    expect(proxyHandler).toHaveBeenCalledTimes(1)
   })
 
   it('retains the platform cause if the Box fails during the auto-resume admission recheck', async () => {
@@ -1071,7 +1058,7 @@ describe('BoxliteProxyController business events', () => {
     ])
   })
 
-  it('records nothing for reads: downloads and a refused exec method', async () => {
+  it('records nothing for reads: downloads and other exec calls', async () => {
     const { controller } = harness()
 
     await controller.proxyFiles(
@@ -1081,9 +1068,13 @@ describe('BoxliteProxyController business events', () => {
       response() as never,
       jest.fn(),
     )
-    await expect(
-      controller.proxyExec(activeAuth as never, 'public-box', request('GET', '/exec'), response() as never, jest.fn()),
-    ).rejects.toMatchObject({ status: 405 })
+    await controller.proxyExec(
+      activeAuth as never,
+      'public-box',
+      request('GET', '/exec'),
+      response() as never,
+      jest.fn(),
+    )
 
     expect(events).toEqual([])
   })

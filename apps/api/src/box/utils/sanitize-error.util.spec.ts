@@ -109,6 +109,15 @@ describe('sanitizeBoxError', () => {
 })
 
 describe('Runner failure metadata', () => {
+  it('keeps a code-only error eligible for late completion without trusting attribution flags', () => {
+    expect(sanitizeBoxError('{"errorReason":"failed","code":"engine_unavailable","runnerReported":true}')).toEqual({
+      errorReason: 'failed',
+      code: 'engine_unavailable',
+      recoverable: false,
+      runnerReported: false,
+    })
+  })
+
   it('prefers the reported cause over inferred disk or image failures', () => {
     const failure = sanitizeBoxError('{"errorReason":"failed","recoverable":true,"code":"engine_unavailable"}')
     expect(failureCodeOf(failure, true)).toBe('engine_unavailable')

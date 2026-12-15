@@ -101,21 +101,13 @@ function expectAdmissionLock(entityManager: ReturnType<typeof makeEntityManager>
 }
 
 describe('BoxRepository creation admission', () => {
-  // Every refusal of a warm-pool claim is the compare-and-set loss the claimant
-  // releases its quota reservation on: a 503 raised here would hide it.
-  it.each([null, box()] as const)(
-    'answers a claim that finds the pool Box gone or taken (%s) as a conflict',
-    async (row) => {
-      const { boxRepository, transaction } = makeRepository()
-      jest.spyOn(boxRepository, 'findOneBy').mockResolvedValue(row)
-      const updateData = { organizationId: 'another-organization' }
-
-      await expect(
-        boxRepository.update(box().id, { updateData, whereOrganizationId: BOX_WARM_POOL_UNASSIGNED_ORGANIZATION }),
-      ).rejects.toBeInstanceOf(BoxConflictError)
-      expect(transaction).not.toHaveBeenCalled()
-    },
-  )
+  it('preserves a missing pool row for the admission confirmation check', async () => {
+    const { boxRepository } = makeRepository()
+    jest.spyOn(boxRepository, 'findOneBy').mockResolvedValue(null)
+    await expect(
+      boxRepository.update(box().id, { updateData: {}, whereOrganizationId: BOX_WARM_POOL_UNASSIGNED_ORGANIZATION }),
+    ).rejects.toMatchObject({ status: 404 })
+  })
 
   it('answers a missing Box of an ordinary update as not found', async () => {
     const { boxRepository, transaction } = makeRepository()
@@ -130,7 +122,7 @@ describe('BoxRepository creation admission', () => {
     expect(transaction).not.toHaveBeenCalled()
   })
 
-  it('answers a claim whose guarded update takes no row as the same conflict', async () => {
+  it('answers a claim whose guarded update takes no row as a conflict', async () => {
     const { boxRepository, entityManager } = makeRepository(0, 0)
     const warmPoolBox = box(BOX_WARM_POOL_UNASSIGNED_ORGANIZATION)
     warmPoolBox.state = BoxState.STARTED

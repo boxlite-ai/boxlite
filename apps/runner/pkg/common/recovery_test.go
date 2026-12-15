@@ -38,7 +38,7 @@ func TestErrorCodeProvenance(t *testing.T) {
 		{&sdkboxlite.Error{Code: sdkboxlite.ErrEngine, Message: "guest readiness timed out"}, "engine_unavailable", false},
 		{ErrBoxMissing, "engine_unavailable", false},
 		{errors.New("write /data/file: disk quota exceeded"), "resource_exhausted", true},
-		{runnerDisk, "engine_unavailable", false},
+		{runnerDisk, "engine_unavailable", true},
 		{&sdkboxlite.Error{Code: sdkboxlite.ErrInvalidState, Message: "box is already started"}, "invalid_state", false},
 		{&sdkboxlite.Error{Code: sdkboxlite.ErrInvalidArgument, Message: "cpu quota must be positive"}, "invalid_argument", false},
 		{fmt.Errorf("invalid box id %q: %w", "../esc", errdefs.ErrInvalidArgument), "invalid_argument", false},
@@ -51,7 +51,9 @@ func TestErrorCodeProvenance(t *testing.T) {
 		if err := json.Unmarshal([]byte(reported.Error()), &envelope); err != nil {
 			t.Fatalf("invalid job error %q: %v", reported, err)
 		}
-		if envelope["code"] != tt.code || envelope["recoverable"] != tt.recoverable || envelope["errorReason"] != tt.err.Error() {
+		marker, reportedRecovery := envelope["recoverable"]
+		if reportedRecovery != tt.recoverable || (reportedRecovery && marker != true) ||
+			envelope["code"] != tt.code || envelope["errorReason"] != tt.err.Error() {
 			t.Errorf("%v: want code %q, recoverable %t and original reason, got %s", tt.err, tt.code, tt.recoverable, reported)
 		}
 	}

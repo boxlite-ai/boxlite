@@ -1170,9 +1170,6 @@ func (c *Client) getOrFetchBox(ctx context.Context, boxId string) (*boxlite.Box,
 		// ask a spent handle.
 		info, err := cached.Info(ctx)
 		if err != nil {
-			if boxlite.IsNotFound(err) {
-				c.evictBox(boxId, cached)
-			}
 			return nil, boxLookupError(err)
 		}
 		// Paused counts as up: the VM is frozen for a snapshot's point-in-time

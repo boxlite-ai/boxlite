@@ -18,7 +18,6 @@ import {
 import { STATUS_CODES, type Agent, type ClientRequest, type IncomingMessage } from 'node:http'
 import type { Socket } from 'node:net'
 import { createProxyMiddleware, type RequestHandler } from 'http-proxy-middleware'
-import { BoxState } from '../box/enums/box-state.enum'
 import { RunnerErrorBody } from './runner-error-body'
 import {
   errorCodeForStatus,
@@ -76,16 +75,10 @@ type RunnerUpgradeRequest = IncomingMessage & {
 const ATTACH_PATH =
   /^\/api\/v1\/(?:(?<tenant>[^/]+)\/)?boxes\/(?<boxId>[^/]+)\/executions\/(?<execId>[^/?]+)\/attach(?:\?.*)?$/
 
-// Matches malformed Box attach upgrade attempts (e.g. missing/extra segments or a typo under
-// `/api/v1/.../boxes/.../executions/...` or `/attach`) while leaving unrelated WebSocket routes as 404.
-const BOX_ATTACH_ATTEMPT = /^\/api\/v1\/(?:[^/?]*\/)*boxes(?:\/|$)/
-const BOX_ATTACH_SEGMENT = /\/(?:executions(?:\/|$)|attach(?:\/|$))/
-
 type AttachMatch = { boxId: string; execId: string; tenant?: string }
 type AttachAuth = { organization: Organization; user: User; ticketBoxId?: string }
 type AttachRefusal = { status: number; error: AttachError; retryAfter?: number }
 
-const invalidUpgrade = { message: 'Invalid WebSocket upgrade', code: 'invalid_argument' }
 const internalError = { message: 'An unexpected error occurred.', code: 'internal' }
 
 function respondToRunnerWsError(response: IncomingMessage, socket: Socket): void {
@@ -244,9 +237,7 @@ export class BoxliteWsProxyService {
         proxyReqWs: (proxyReq: ClientRequest, req: IncomingMessage, socket: Socket) => {
           const upgradeReq = req as RunnerUpgradeRequest
           const runner = upgradeReq.__boxliteRunner
-          proxyReq.removeHeader('X-BoxLite-Authorization')
           if (runner?.apiKey) proxyReq.setHeader('Authorization', `Bearer ${runner.apiKey}`)
-          else proxyReq.removeHeader('Authorization')
           const root = upgradeReq.__boxliteWsRoot
           if (root) {
             upgradeReq.__boxliteWsHandshakeSucceeded = false
@@ -313,7 +304,7 @@ export class BoxliteWsProxyService {
           // upgrade on its own; bound that wait so the client socket is released
           // quickly. A fresh connection is left to AttachHandshake's wider deadline.
           const bindReusedSocketDeadline = () => {
-            if (proxyReq.reusedSocket === true) this.bindRunnerHandshakeDeadline(proxyReq, socket)
+            if (proxyReq.reusedSocket === true) this.bindRunnerHandshakeDeadline(proxyReq)
           }
           if (proxyReq.socket) bindReusedSocketDeadline()
           else proxyReq.once('socket', bindReusedSocketDeadline)
@@ -368,7 +359,7 @@ export class BoxliteWsProxyService {
     })
   }
 
-  private bindRunnerHandshakeDeadline(proxyReq: ClientRequest, socket: Socket): void {
+  private bindRunnerHandshakeDeadline(proxyReq: ClientRequest): void {
     const clear = () => {
       clearTimeout(timer)
       proxyReq.off('upgrade', clear)
@@ -379,7 +370,6 @@ export class BoxliteWsProxyService {
     const timer = setTimeout(() => {
       clear()
       proxyReq.destroy(Object.assign(new Error('runner websocket handshake timed out'), { code: 'ETIMEDOUT' }))
-      respondAndClose(socket, 504, { message: 'Runner WebSocket handshake timed out', code: 'timeout' })
     }, REUSED_RUNNER_HANDSHAKE_TIMEOUT_MS)
     timer.unref()
     proxyReq.once('upgrade', clear)
@@ -406,12 +396,6 @@ export class BoxliteWsProxyService {
     return { boxId: groups.boxId, execId: groups.execId, tenant: groups.tenant }
   }
 
-  private isMalformedAttachPath(url: string | undefined): boolean {
-    if (!url) return false
-    const path = url.split('?')[0]
-    return BOX_ATTACH_ATTEMPT.test(path) && BOX_ATTACH_SEGMENT.test(path)
-  }
-
   /**
    * Resolve auth + box + runner, then hand the upgrade to the shared
    * proxy middleware. Closes the socket cleanly on any failure, and stops
@@ -421,24 +405,10 @@ export class BoxliteWsProxyService {
     const timing = requestTiming(req)
     const match = this.matchAttachPath(req.url)
     if (!match) {
-      if (this.isMalformedAttachPath(req.url)) {
-        respondAndClose(socket, 400, { message: 'Invalid attach path' })
-      } else {
-        respondAndClose(socket, 404, { message: 'WebSocket route not found' })
-      }
+      socket.destroy()
       return
     }
-    if (
-      req.method !== 'GET' ||
-      req.headers.upgrade?.toLowerCase() !== 'websocket' ||
-      !req.headers.connection
-        ?.toLowerCase()
-        .split(',')
-        .some((token) => token.trim() === 'upgrade')
-    ) {
-      respondAndClose(socket, 400, invalidUpgrade)
-      return
-    }
+
     const upgradeReq = req as RunnerUpgradeRequest
     const parent = propagation.extract(context.active(), req.headers)
     const root = startTimedOperation(
@@ -515,7 +485,7 @@ export class BoxliteWsProxyService {
         req.headers['authorization'] ? this.authenticate(req, match.tenant) : this.authenticateTicket(req, match),
       )
 
-      if (socket.destroyed || socket.writableEnded) return
+      if (socket.destroyed) return
       if (!auth) {
         const unauthorized = { message: 'Unauthorized', code: 'unauthenticated' }
         authentication.finish('error', unauthorized)
@@ -548,6 +518,7 @@ export class BoxliteWsProxyService {
         this.boxService.findOneByIdOrName(match.boxId, auth.organization.id),
       )
       if (socket.destroyed) return
+      if (!box) throw new NotFoundException('Box not found')
       if (!isBoxCommerciallyAdmitted(box)) {
         // Every sibling early-return finishes its spans; leaving them open
         // here would strand the trace with an unended lookup.
@@ -564,16 +535,14 @@ export class BoxliteWsProxyService {
         throw new NotFoundException('Box not found')
       }
       billingAdmission.assertAllowed(box.organizationId)
-      if (!box.runnerId || (box.state === BoxState.ERROR && !box.autoResume)) {
+      if (!box.runnerId) {
         const refusal = boxResumeRefusal(box)
         if (refusal) throw refusal
-      }
-      if (!box.runnerId) {
         throw new ServiceUnavailableException('No Runner is assigned to the Box')
       }
       if (box.autoResume) {
         await context.with(lookup.ctx, () => this.autoResume.ensureReady(box, auth.organization, undefined, timing))
-        if (socket.destroyed || socket.writableEnded) return
+        if (socket.destroyed) return
       }
       // Opening a WS attach is user activity,
       // so the autostop cron does not reap a session that's still connected.
@@ -583,7 +552,7 @@ export class BoxliteWsProxyService {
         .updateLastActivityAt(box.id, new Date())
         .catch((err) => this.logger.warn(`updateLastActivityAt failed for ${box.id}: ${err}`))
       const runner = await context.with(lookup.ctx, () => this.runnerService.findOne(box.runnerId))
-      if (socket.destroyed || socket.writableEnded) return
+      if (socket.destroyed) return
       if (!runner) throw new HttpException(internalError, 500)
       lookup.finish()
       upgradeReq.__boxliteRunner = runner
@@ -608,9 +577,7 @@ export class BoxliteWsProxyService {
       billingAdmission.assertAllowed(box.organizationId)
       upgradeReq.__boxliteAttachAudit = session
       upgradeReq.__boxliteAttachHandshake = handshake
-      const target = runner.apiUrl || runner.proxyUrl
-      if (!target || !/^https?:\/\//i.test(target) || !URL.canParse(target)) throw new HttpException(internalError, 500)
-      const proxy = this.proxyFor(target)
+      const proxy = this.proxyFor(runner.apiUrl || runner.proxyUrl || '')
       ;(
         proxy as unknown as {
           upgrade: (req: IncomingMessage, socket: Socket, head: Buffer) => void

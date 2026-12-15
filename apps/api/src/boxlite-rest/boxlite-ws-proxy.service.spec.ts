@@ -323,6 +323,21 @@ describe('BoxliteWsProxyService', () => {
     expect(root?.status.message).toBe('box not commercially admitted')
   })
 
+  it('leaves attach to the assigned Runner when auto-resume is disabled on an errored Box', async () => {
+    const h = buildAuthHarness()
+    admitWriteKey(h)
+    h.boxService.findOneByIdOrName.mockResolvedValue({
+      id: 'box-uuid',
+      runnerId: 'runner-1',
+      autoResume: false,
+      state: 'error',
+    })
+    const proxy = jest.mocked(createProxyMiddleware).mock.results.at(-1)?.value
+    await h.service.upgrade(authRequest('blk_live_test'), fakeSocket() as never, Buffer.alloc(0))
+    expect(h.autoResume.ensureReady).not.toHaveBeenCalled()
+    expect(proxy.upgrade).toHaveBeenCalledTimes(1)
+  })
+
   it('does not upgrade the websocket when strict AutoResume fails', async () => {
     const harness = buildAuthHarness()
     const { autoResume } = harness
@@ -669,20 +684,6 @@ describe('BoxliteWsProxyService', () => {
     })
 
     it.each([
-      ['unrelated WS path', { url: '/ws/unknown' }, 404, 'not_found'],
-      ['malformed attach typo', { url: '/api/v1/boxes/box/executions/exec/attac' }, 400, 'invalid_argument'],
-      ['empty attach box segment', { url: '/api/v1/boxes//executions/exec/attach' }, 400, 'invalid_argument'],
-      ['extra attach segment', { url: '/api/v1/boxes/box/executions/exec/attach/extra' }, 400, 'invalid_argument'],
-      ['wrong method', { method: 'POST' }, 400, 'invalid_argument'],
-      ['wrong Upgrade header', { headers: { upgrade: 'h2c' } }, 400, 'invalid_argument'],
-    ] as const)('rejects %s before authentication', async (_reason, invalid, status, code) => {
-      const h = buildAuthHarness()
-      admitWriteKey(h)
-      await expectUpgradeRefusal(h, status, code, Object.assign(authRequest('valid'), invalid))
-      expect(h.apiKeyService.getApiKeyByValue).not.toHaveBeenCalled()
-    })
-
-    it.each([
       [
         'lock contention',
         new ConflictException({ message: 'Box box-uuid state change is already in progress', code: 'invalid_state' }),
@@ -953,18 +954,20 @@ describe('BoxliteWsProxyService', () => {
         }
       })
 
-      it('rejects a reused runner socket that has not upgraded after 10 seconds', async () => {
+      it('destroys a reused runner socket that has not upgraded after 10 seconds', async () => {
         jest.useFakeTimers()
         try {
-          const { socket, proxyReq } = await startHandshake()
+          const { socket, req, proxyReqWs } = await handOff(buildAuthHarness())
+          const proxyReq = fakeProxyReq()
+          proxyReqWs(proxyReq as never, req, socket as never, {} as never, Buffer.alloc(0))
           Object.assign(proxyReq, { reusedSocket: true })
           proxyReq.emit('socket', new EventEmitter())
           await jest.advanceTimersByTimeAsync(10_000)
 
           expect(proxyReq.destroy).toHaveBeenCalledTimes(1)
-          expect(proxyReq.destroy.mock.calls[0][0]?.message).toBe('runner websocket handshake timed out')
-          expectRefusal(socket, 504, 'timeout')
-          expect(socket.destroy).toHaveBeenCalled()
+          expect(proxyReq.destroy.mock.calls[0][0].message).toBe('runner websocket handshake timed out')
+          // The runner leg is cut; the client socket is left to AttachHandshake.
+          expect(socket.destroy).not.toHaveBeenCalled()
         } finally {
           jest.useRealTimers()
         }

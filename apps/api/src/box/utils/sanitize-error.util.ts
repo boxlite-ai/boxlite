@@ -96,6 +96,11 @@ function parseBoxError(error: any): BoxFailure {
       runnerReported: true,
     }
   }
+  // A code alone describes a plain failure. Only a typed recovery report
+  // changes ownership of the failure for late CREATE_BOX completion.
+  if (typeof report?.errorReason === 'string' && typeof report.code === 'string' && !('recoverable' in report)) {
+    return { errorReason: report.errorReason, code: report.code, recoverable: false, runnerReported: false }
+  }
   // Preserve unrecognized JSON verbatim, including gateway bodies with a message.
   if (typeof error === 'object' && error?.message) return parseBoxError(error.message)
   return { recoverable: false, errorReason: String(error), runnerReported: false }

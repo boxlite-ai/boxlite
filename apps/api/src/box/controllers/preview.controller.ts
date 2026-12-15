@@ -14,7 +14,7 @@ import {
   Logger,
   NotFoundException,
   ConflictException,
-  InternalServerErrorException,
+  RequestTimeoutException,
   BadRequestException,
   UseGuards,
   Req,
@@ -43,7 +43,9 @@ import { DomainService } from '../services/domain.service'
 import { ProxyGuard } from '../guards/proxy.guard'
 import { OrganizationService } from '../../organization/services/organization.service'
 import { requestTiming } from '../../common/utils/request-timing.util'
-import { boxResumeRefusal, BoxAutoResumeService } from '../services/box-auto-resume.service'
+import { WaitTimeoutDiagnosis } from '../services/box-state-waiter.service'
+import { BoxReadinessError } from '../errors/box-readiness.error'
+import { boxResumeRefusal, BoxAutoResumeService, ResumeLockTimeoutError } from '../services/box-auto-resume.service'
 import { BoxState } from '../enums/box-state.enum'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
 import { NetworkMode } from '../enums/network-mode.enum'
@@ -167,11 +169,28 @@ export class PreviewController {
   @UseGuards(CombinedAuthGuard, ProxyGuard)
   @HttpCode(HttpStatus.NO_CONTENT)
   async ensureReady(@Param('boxId') boxId: string, @Req() request?: object): Promise<void> {
+    // The proxy stops polling on a terminal 4xx and uses the code for the public status.
+    try {
+      await this.ensurePreviewReady(boxId, request)
+    } catch (error) {
+      if (error instanceof ResumeLockTimeoutError || error instanceof WaitTimeoutDiagnosis) {
+        throw new RequestTimeoutException(error.getResponse())
+      }
+      if (error instanceof BoxReadinessError) {
+        const detail = error.getResponse()
+        if (typeof detail === 'object' && 'jobStatus' in detail) throw new NotFoundException(detail)
+        throw new BadRequestException(detail)
+      }
+      throw error
+    }
+  }
+
+  private async ensurePreviewReady(boxId: string, request?: object): Promise<void> {
     const timing = requestTiming(request)
     const box = await this.boxService.findOne(boxId)
     const organization = await this.organizationService.findOne(box.organizationId)
     if (!organization) {
-      throw new InternalServerErrorException({
+      throw new NotFoundException({
         message: `Organization for Box ${boxId} not found`,
         code: 'internal',
         boxId,
@@ -185,7 +204,7 @@ export class PreviewController {
       throw new ConflictException({ message: `Box ${boxId} has auto-resume disabled`, code: 'invalid_state', boxId })
     }
     const refusal = boxResumeRefusal(box)
-    if (refusal) throw refusal
+    if (refusal) throw new BadRequestException(refusal.getResponse())
 
     const replacement =
       (request as { headers?: Record<string, string> })?.headers?.['x-boxlite-active-replacement'] === '1'
@@ -265,12 +284,11 @@ export class PreviewController {
   @ApiBearerAuth()
   async hasBoxAccess(@Req() req: Request, @Param('boxId') boxId: string): Promise<boolean> {
     const subject = (req as Request & { user?: AuthContextType }).user
-    // The row is read without a readiness refusal: a caller who may not see the
-    // Box gets the same 404 whatever its state, so every access check precedes
-    // the diagnostics of a deletion in progress or failed.
+    // The proxy caches 404 as a negative access decision. This check never diagnoses deletion jobs.
     const box = await this.boxService.findOne(boxId, true)
     if (
       box.state === BoxState.DESTROYED ||
+      (box.state === BoxState.ERROR && box.desiredState === BoxDesiredState.DESTROYED) ||
       !subject ||
       !isAuthContext(subject) ||
       (subject.apiKey && subject.organizationId !== box.organizationId)
@@ -282,7 +300,6 @@ export class PreviewController {
     if (!(await this.organizationUserService.exists(box.organizationId, subject.userId))) {
       throw new NotFoundException(`Box with ID ${boxId} not found`)
     }
-    await this.boxService.assertDeletionNotFailed(box)
     return true
   }
 }

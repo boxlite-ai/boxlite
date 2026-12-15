@@ -66,7 +66,7 @@ type Proxy struct {
 	runnerCache                common_cache.ICache[RunnerInfo]
 	boxRunnerCache             common_cache.ICache[RunnerInfo]
 	boxInboundCache            common_cache.ICache[bool]
-	boxAuthKeyValidCache       common_cache.ICache[common_errors.CustomError]
+	boxAuthKeyValidCache       common_cache.ICache[bool]
 	boxLastActivityUpdateCache common_cache.ICache[bool]
 	previewOpenCache           common_cache.ICache[bool]
 	previewOpenOnce            sync.Once
@@ -105,7 +105,7 @@ func StartProxy(ctx context.Context, config *config.Config) error {
 		if err != nil {
 			return err
 		}
-		proxy.boxAuthKeyValidCache, err = common_cache.NewRedisCache[common_errors.CustomError](config.Redis, "proxy:box-auth-key-valid:")
+		proxy.boxAuthKeyValidCache, err = common_cache.NewRedisCache[bool](config.Redis, "proxy:box-auth-key-valid:")
 		if err != nil {
 			return err
 		}
@@ -117,7 +117,7 @@ func StartProxy(ctx context.Context, config *config.Config) error {
 		proxy.boxRunnerCache = common_cache.NewMapCache[RunnerInfo](ctx)
 		proxy.runnerCache = common_cache.NewMapCache[RunnerInfo](ctx)
 		proxy.boxInboundCache = common_cache.NewMapCache[bool](ctx)
-		proxy.boxAuthKeyValidCache = common_cache.NewMapCache[common_errors.CustomError](ctx)
+		proxy.boxAuthKeyValidCache = common_cache.NewMapCache[bool](ctx)
 		proxy.boxLastActivityUpdateCache = common_cache.NewMapCache[bool](ctx)
 	}
 

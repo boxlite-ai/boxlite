@@ -24,7 +24,6 @@ import {
   Logger,
   ConflictException,
   InternalServerErrorException,
-  MethodNotAllowedException,
   NotFoundException,
   NotImplementedException,
   HttpCode,
@@ -276,14 +275,9 @@ export class BoxliteProxyController {
           ttfb: startTimedOperation('box.runner_proxy_ttfb', attributes, metricAttributes, parent),
         })
         const onClientClose = () => {
-          // httpxy cancels the Runner request only for a response that never finished. One ended
-          // before the Runner answered (a lost audit lease) leaves that request running.
-          const ended = res.writableFinished
-          if (ended) outgoing.destroy()
+          if (res.writableFinished) return
           res.off('close', onClientClose)
-          const error = new Error(
-            ended ? 'response ended before upstream response' : 'client closed before upstream response',
-          )
+          const error = new Error('client closed before upstream response')
           const timing = this.proxyTimings.get(req)
           timing?.connection.finish('error', error)
           timing?.ttfb.finish('error', error)
@@ -291,7 +285,7 @@ export class BoxliteProxyController {
         }
         this.proxyCloseHandlers.set(req, onClientClose)
         res.once('close', onClientClose)
-        if (res.destroyed || res.writableEnded || res.writableFinished) onClientClose()
+        if (res.destroyed && !res.writableFinished) onClientClose()
         const recordSocket = () => {
           const reused = outgoing.reusedSocket === true
           metricAttributes.reused_socket = String(reused)
@@ -301,7 +295,7 @@ export class BoxliteProxyController {
         }
         outgoing.once('socket', recordSocket)
         if (outgoing.socket) recordSocket()
-        outgoing.removeHeader('X-BoxLite-Authorization')
+        outgoing.setHeader('Authorization', `Bearer ${req[RUNNER_ROUTE].apiKey}`)
         outgoing.prependOnceListener('response', (upstream: IncomingMessage) => {
           if ((upstream.statusCode ?? 502) < 400) return
           // Detach the pre-response close handler before self-handling the error body so
@@ -328,9 +322,6 @@ export class BoxliteProxyController {
             !EXECUTION_RUNNER_PATH.test(req[RUNNER_ROUTE].path),
           )
         })
-        const apiKey = req[RUNNER_ROUTE].apiKey
-        if (apiKey) outgoing.setHeader('Authorization', `Bearer ${apiKey}`)
-        else outgoing.removeHeader('Authorization')
         propagation.inject(upstream.ctx, {}, { set: (_carrier, key, value) => outgoing.setHeader(key, value) })
         outgoing.once('timeout', () => {
           const error = new Error('upstream request timed out')
@@ -492,32 +483,28 @@ export class BoxliteProxyController {
     @Res() res: Response,
     @Next() next: NextFunction,
   ) {
-    // Whatever the verb, the Runner would start the command and wake the Box: refuse before any guest work.
-    if (req.method !== 'POST') {
-      res.setHeader('Allow', 'POST')
-      throw noEffect(new MethodNotAllowedException(`Exec accepts POST only, not ${req.method}`))
-    }
-    return withResponseInstrumentation(
-      'box.exec.http',
-      res,
-      () =>
-        this.proxyToRunner(
-          authContext,
-          boxId,
-          (runnerBoxId) => `/v1/boxes/${runnerBoxId}/exec`,
-          req,
-          res,
-          next,
-          GUEST_WORK,
-          {
-            operation: 'box.exec',
-            admit: requireExecReady,
-            admitRunner: isSyncExecRequest(req.body) ? requireSyncExecCapability : undefined,
-            proxyTimeoutMs: EXEC_PROXY_TIMEOUT_MS,
-          },
-        ),
-      { component: BoxliteProxyController.name, method: 'proxyExec' },
-    )
+    const proxy = () =>
+      this.proxyToRunner(
+        authContext,
+        boxId,
+        (runnerBoxId) => `/v1/boxes/${runnerBoxId}/exec`,
+        req,
+        res,
+        next,
+        GUEST_WORK,
+        {
+          operation: req.method === 'POST' ? 'box.exec' : undefined,
+          admit: req.method === 'POST' ? requireExecReady : undefined,
+          admitRunner: req.method === 'POST' && isSyncExecRequest(req.body) ? requireSyncExecCapability : undefined,
+          proxyTimeoutMs: EXEC_PROXY_TIMEOUT_MS,
+        },
+      )
+    return req.method === 'POST'
+      ? withResponseInstrumentation('box.exec.http', res, proxy, {
+          component: BoxliteProxyController.name,
+          method: 'proxyExec',
+        })
+      : proxy()
   }
 
   @All(':boxId/executions/:execId/signal')
@@ -963,16 +950,13 @@ export class BoxliteProxyController {
       return this.boxService.findOneByIdOrName(boxId, authContext.organizationId)
     })()
     if (!box) {
-      throw noEffect(new NotFoundException(`Box ${boxId} not found`))
+      throw new NotFoundException(`Box ${boxId} not found`)
     }
     // Before resume or dispatch: the refusal is no effect, so a keyed request
     // can retry once the Box is admitted.
     if (!isBoxCommerciallyAdmitted(box)) {
       throw noEffect(new ConflictException(`Box ${boxId} has not completed commercial admission`))
     }
-
-    const path = targetPathForRunnerBox(box.id)
-    const execution = EXECUTION_RUNNER_PATH.test(path)
 
     req[AUDIT_TARGET_ID] = box.id
     if (policy.guestWork) billingAdmission.assertAllowed(box.organizationId)
@@ -1025,7 +1009,6 @@ export class BoxliteProxyController {
     // Only this local admission check proves that neither auto-resume nor
     // runner dispatch has begun. An error after ensureReady may follow a start.
     try {
-      if (execution && policy.autoResume && box.state === BoxState.ERROR) throw new BoxReadinessError(box, box.id)
       opts?.admit?.(box, boxId)
     } catch (error) {
       if (error instanceof Error) throw noEffect(error)
@@ -1050,7 +1033,7 @@ export class BoxliteProxyController {
     // waiting on a lookup that may never answer. Its rejection is consumed up
     // front so one landing after that first throw cannot surface as unhandled;
     // when the resume succeeds, the lookup's own failure is still surfaced here.
-    const runnerLookup = box.runnerId ? this.runnerService.findOne(box.runnerId) : Promise.resolve(null)
+    const runnerLookup = this.runnerService.findOne(box.runnerId)
     void runnerLookup.catch(() => undefined)
     await resume
     const runner = await runnerLookup
@@ -1059,18 +1042,19 @@ export class BoxliteProxyController {
       throw new InternalServerErrorException(`Runner for box ${boxId} not found`)
     }
 
+    opts?.admitRunner?.(runner, boxId)
+
     const targetUrl = runner.apiUrl || runner.proxyUrl
     if (!targetUrl) {
       throw new InternalServerErrorException(`Runner endpoint for box ${boxId} not found`)
     }
-    opts?.admitRunner?.(runner, boxId)
 
     const request = Object.assign(req, {
       [RUNNER_ROUTE]: {
         target: targetUrl,
         // Transfers never share capacity with exec and termination requests.
         agent: opts?.transfer ? this.proxyAgents.forTransfer(targetUrl) : this.proxyAgents.forTarget(targetUrl),
-        path,
+        path: targetPathForRunnerBox(box.id),
         apiKey: runner.apiKey,
         timeout: opts?.proxyTimeoutMs ?? 5 * 60 * 1000,
         boxId: box.id,

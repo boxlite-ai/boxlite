@@ -25,7 +25,8 @@ import { beginBoxOperation } from '../utils/box-operation.util'
 import { RequestTiming, requestTiming } from '../../common/utils/request-timing.util'
 import { WithInstrumentation } from '../../common/decorators/otel.decorator'
 import { BoxReadinessError } from '../errors/box-readiness.error'
-import { reportedBoxState } from '../utils/box-state.util'
+
+export class ResumeLockTimeoutError extends ConflictException {}
 
 export const AUTO_RESUME_TIMEOUT_SECONDS = 30
 
@@ -42,7 +43,7 @@ type ResumeBox = Pick<Box, 'id' | 'state' | 'desiredState' | 'errorReason' | 'fa
 
 export function boxResumeRefusal(box: ResumeBox): HttpException | undefined {
   const boxId = box.id
-  const state = reportedBoxState(box)
+  const state = box.state
   const platformFailure = box.failureCode === 'engine_unavailable' || box.failureCode === 'internal'
   if (state === BoxState.ERROR || (state === BoxState.ARCHIVED && platformFailure)) {
     return new BoxReadinessError(box, boxId)
@@ -57,10 +58,7 @@ export function boxResumeRefusal(box: ResumeBox): HttpException | undefined {
       boxId,
     })
   }
-  if (
-    box.desiredState === BoxDesiredState.DESTROYED ||
-    (state !== BoxState.STARTED && !AUTO_RESUMABLE_STATES.includes(state))
-  ) {
+  if (state !== BoxState.STARTED && !AUTO_RESUMABLE_STATES.includes(state)) {
     return new ConflictException({
       message: `Box ${boxId} cannot be resumed (state: ${state})`,
       code: 'invalid_state',
@@ -70,11 +68,7 @@ export function boxResumeRefusal(box: ResumeBox): HttpException | undefined {
 }
 
 function isReady(box: ResumeBox): boolean {
-  return (
-    box.state === BoxState.STARTED &&
-    box.desiredState !== BoxDesiredState.STOPPED &&
-    box.desiredState !== BoxDesiredState.DESTROYED
-  )
+  return box.state === BoxState.STARTED && box.desiredState !== BoxDesiredState.STOPPED
 }
 
 @Injectable()
@@ -146,7 +140,7 @@ export class BoxAutoResumeService {
     const deadline = Date.now() + AUTO_RESUME_TIMEOUT_SECONDS * 1000
     while (!(await this.redisLockProvider.lock(lockKey, AUTO_RESUME_TIMEOUT_SECONDS))) {
       if (Date.now() >= deadline) {
-        throw new ConflictException({
+        throw new ResumeLockTimeoutError({
           message: `Box ${boxId} state change is already in progress`,
           code: 'invalid_state',
           boxId,
@@ -159,8 +153,6 @@ export class BoxAutoResumeService {
       const box = activeReplacement
         ? await this.boxService.ensureStartedForProxy(boxId, organization, admit, true)
         : await this.boxService.ensureStartedForProxy(boxId, organization, admit)
-      const refusal = boxResumeRefusal(box)
-      if (refusal) throw refusal
       if (isReady(box)) onStarted()
       return box
     } finally {

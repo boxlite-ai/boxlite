@@ -1073,10 +1073,12 @@ func (e *ManagedExec) attachStateLocked() AttachState {
 }
 
 // MarkAttachTransportLost records a failed transport while teardown still owns the slot.
-func (e *ManagedExec) MarkAttachTransportLost() {
+func (e *ManagedExec) MarkAttachTransportLost(session int) {
 	e.attachMu.Lock()
 	defer e.attachMu.Unlock()
-	e.attachTransportLost = true
+	if e.Connected && e.AttachSessions == session {
+		e.attachTransportLost = true
+	}
 }
 
 // FinishEscalation clears the Escalating flag after signal delivery so

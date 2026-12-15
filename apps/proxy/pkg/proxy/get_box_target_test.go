@@ -59,7 +59,7 @@ func TestCacheErrorsDoNotLogPreviewCredentials(t *testing.T) {
 	proxy := &Proxy{
 		apiclient:            apiclient.NewAPIClient(clientConfig),
 		boxInboundCache:      failingSetCache[bool]{},
-		boxAuthKeyValidCache: failingSetCache[common_errors.CustomError]{},
+		boxAuthKeyValidCache: failingSetCache[bool]{},
 	}
 	boxID := "AbCdEf123456"
 	authKey := "auth-key-secret"
@@ -345,7 +345,7 @@ func (*recordingCache[T]) Has(context.Context, string) (bool, error) {
 func cacheAuthResult(t *testing.T, refusal *common_errors.CustomError) []recordedCacheWrite {
 	t.Helper()
 
-	cache := &recordingCache[common_errors.CustomError]{}
+	cache := &recordingCache[bool]{}
 	proxy := &Proxy{boxAuthKeyValidCache: cache}
 
 	if _, err := proxy.validateAndCache(context.Background(), "AbCdEf123456", "blk_live_secret", func() (*common_errors.CustomError, error) {
@@ -389,7 +389,7 @@ func TestInvalidAuthResultIsCached(t *testing.T) {
 // what bounds how long a deleted credential keeps reaching the box.
 func TestValidAuthResultIsRevalidatedOnEveryRequest(t *testing.T) {
 	ctx := context.Background()
-	proxy := &Proxy{boxAuthKeyValidCache: common_cache.NewMapCache[common_errors.CustomError](ctx)}
+	proxy := &Proxy{boxAuthKeyValidCache: common_cache.NewMapCache[bool](ctx)}
 
 	validations := 0
 	validate := func() (*common_errors.CustomError, error) {
@@ -415,7 +415,7 @@ func TestValidAuthResultIsRevalidatedOnEveryRequest(t *testing.T) {
 // not get to spend an API round trip on every retry.
 func TestCachedInvalidAuthResultIsServedWithoutRevalidating(t *testing.T) {
 	ctx := context.Background()
-	proxy := &Proxy{boxAuthKeyValidCache: common_cache.NewMapCache[common_errors.CustomError](ctx)}
+	proxy := &Proxy{boxAuthKeyValidCache: common_cache.NewMapCache[bool](ctx)}
 
 	validations := 0
 	refused := proxyFailure(http.StatusUnauthorized, "invalid platform credential")
@@ -450,6 +450,7 @@ func TestGetBoxInboundEnabledParsesMode(t *testing.T) {
 	}{
 		{name: "enabled", status: http.StatusOK, body: `"enabled"`, want: true},
 		{name: "disabled", status: http.StatusOK, body: `"disabled"`, want: false},
+		{name: "enabled with unmatched quote", status: http.StatusOK, body: `"enabled`, want: true},
 		{name: "enabled plain text", status: http.StatusOK, body: `enabled`, want: true},
 	}
 	for _, tc := range cases {

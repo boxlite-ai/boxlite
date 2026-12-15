@@ -174,11 +174,14 @@ when the box and its service come up within 30 seconds
    that arrives during this window gets `502` on its first dial, not `box_not_running`, so it
    joins the wake in progress for that box rather than failing. The wake lasts as long as the
    shared poll, so it stays joinable even after the request that started it hangs up.
-5. A readiness response of 400, 403, 404, 408, 409, 422, or 429 stops the wake immediately.
-   So does a proxy credential refusal, a classified internal error, or a classified failure
-   with `boxId` or `recoverable`. Otherwise the proxy keeps polling because the start may
-   have succeeded. Readiness and port polling share a 30-second deadline. The proxy forwards
-   an API `408 timeout` received before that deadline, including progress and `Retry-After`.
+5. Only HTTP 400, 403, 404 and 409 from the readiness API stop the wake immediately.
+   Other failures still allow the port to open within the shared 30-second deadline.
+   The API status governs polling and the error code determines the public response.
+   For example, a lock timeout (408 with `invalid_state`) allows polling and returns
+   409 only if the port stays closed. A missing organization (404 with `internal`)
+   stops polling and returns 500.
+   If polling expires, the proxy forwards the readiness error, including progress and
+   `Retry-After` from an API `408 timeout` received before that deadline.
    If the API never answers, the proxy returns `504 timeout`.
 6. If the port opens, the proxy serves the request. If it stays closed, the proxy returns
    the readiness error when available. See [Failure responses](#failure-responses) for retries.
@@ -311,6 +314,10 @@ per-box cache drops reports made within the previous 45 seconds.
 | Runner URL and API key    | box ID              | 2 min |
 | Rejected credential       | box ID + credential hash | 2 min |
 | Activity already reported | box ID              | 45 s  |
+
+Inbound and credential checks cache 4xx refusals except 408 and 429. The request that
+consulted the API can return the specific reason. A cached boolean refusal returns
+`403 permission_denied` for inbound access or `401 unauthenticated` for a credential.
 
 The caches live in Redis when `REDIS_HOST` is set, as in the local stack
 ([`native.py`](../infra-local/compose/native.py)). Otherwise each process keeps its own caches in

@@ -112,7 +112,7 @@ func (e gatedAttachPump) MarkDisconnected() {
 	close(e.disconnected)
 }
 
-func TestAttachDoesNotReleaseSlotBeforePumpsExit(t *testing.T) {
+func TestAttachReleaseDoesNotWaitForOutputPump(t *testing.T) {
 	execution := gatedAttachPump{
 		managedExecAttach: managedExecAttach{me: &boxlite.ManagedExec{Done: make(chan struct{})}},
 		stdout:            &gatedAttachStream{entered: make(chan struct{}), resume: make(chan struct{})},
@@ -145,15 +145,14 @@ func TestAttachDoesNotReleaseSlotBeforePumpsExit(t *testing.T) {
 	await(execution.stdout.entered, "stdout pump did not start")
 	first.Close()
 	await(execution.unsubscribed, "attach did not begin teardown")
-	select {
-	case <-execution.cleaning:
-		t.Fatal("attach began releasing its slot while the stdout pump was still running")
-	case <-time.After(50 * time.Millisecond):
-	}
-	assertAttachRefusal(t, dialRefusedAttach(t, srv), http.StatusServiceUnavailable, "upstream_unavailable")
-	resume()
-	await(execution.cleaning, "attach did not reach MarkDisconnected after the stdout pump exited")
+	await(execution.cleaning, "disconnected session retained its slot waiting for an output pump")
 	assertAttachRefusal(t, dialRefusedAttach(t, srv), http.StatusServiceUnavailable, "upstream_unavailable")
 	release()
 	await(execution.disconnected, "attach did not release its slot")
+	if ok, _ := execution.MarkConnected(); !ok {
+		t.Fatal("reattach refused while old output pump was still running")
+	}
+	defer execution.managedExecAttach.MarkDisconnected()
+	resume()
+	assertAttachRefusal(t, dialRefusedAttach(t, srv), http.StatusConflict, "invalid_state")
 }

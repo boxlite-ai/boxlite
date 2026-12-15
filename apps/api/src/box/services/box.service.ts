@@ -343,7 +343,12 @@ export class BoxService {
     return persist(runner)
   }
 
-  // The cause recorded with the failure decides between a 4xx, a 503 and a 500.
+  private assertLifecycleStatesValid(box: Box): void {
+    if (!Object.values(BoxState).includes(box.state) || !Object.values(BoxDesiredState).includes(box.desiredState)) {
+      throw new InternalServerErrorException('Box has an invalid stored lifecycle state')
+    }
+  }
+
   private assertBoxNotErrored(box: Box): void {
     if (box.state === BoxState.ERROR) {
       throw new BoxReadinessError(box, box.id)
@@ -388,12 +393,6 @@ export class BoxService {
   /** Refuses a Box whose deletion is still due or failed; a caller who must not learn that reads the row without this check and hides the Box first. */
   async assertDeletionNotFailed(box: Box): Promise<void> {
     if (this.deletionPending(box)) throw await this.readinessError(box)
-  }
-
-  private assertLifecycleStatesValid(box: Box): void {
-    if (!Object.values(BoxState).includes(box.state) || !Object.values(BoxDesiredState).includes(box.desiredState)) {
-      throw new InternalServerErrorException('Box has an invalid stored lifecycle state')
-    }
   }
 
   async createForWarmPool(warmPoolItem: WarmPool): Promise<Box> {
@@ -599,7 +598,7 @@ export class BoxService {
               if (claimed.runnerId) otelTrace.getActiveSpan()?.setAttribute('box.runner_id', claimed.runnerId)
               return claimed
             } catch (error) {
-              if (!(error instanceof BoxConflictError)) throw error
+              if (!(error instanceof BoxConflictError || error instanceof NotFoundException)) throw error
               throw new ServiceUnavailableException({
                 message: 'Warm pool Box is unavailable',
                 code: 'upstream_unavailable',
@@ -1442,7 +1441,6 @@ export class BoxService {
     if (!organizationId || box.organizationId !== organizationId || box.state === BoxState.DESTROYED) {
       throw new NotFoundException(`Box with ID ${id} not found`)
     }
-    await this.assertDeletionNotFailed(box)
     return box
   }
 
@@ -1457,16 +1455,12 @@ export class BoxService {
       selected.id,
       selected.organizationId,
     )
-    if (box.state === BoxState.DESTROYED) {
-      throw new NotFoundException(`Box with ID ${selected.id} not found`)
-    }
-    await this.assertDeletionNotFailed(box)
-
     const waitingFilestoreRestart =
       box.state === BoxState.STOPPED &&
       box.desiredState === BoxDesiredState.STARTED &&
       box.volumes?.some((volume) => volume.filestore)
     if (box.pending && !checkpointState?.activeJobId && !waitingFilestoreRestart) {
+      await this.assertDeletionNotFailed(box)
       throw new ConflictException('Box state change in progress')
     }
 
@@ -1496,7 +1490,11 @@ export class BoxService {
     ctx: Context,
     options?: { idOnly?: boolean; checkBillingAdmission?: () => void },
   ): Promise<Box> {
-    const box = await this.lifecycleBox(boxIdOrName, organization.id, options?.idOnly ? 'id' : 'id-or-name')
+    const box = options?.idOnly
+      ? await this.lifecycleBox(boxIdOrName, organization.id, 'id')
+      : await this.findOneByIdOrName(boxIdOrName, organization.id)
+    if (box.organizationId !== organization.id) throw new NotFoundException('Box not found')
+    if (options?.idOnly) await this.assertDeletionNotFailed(box)
     this.assertCommerciallyAdmitted(box)
 
     const region = await this.regionService.findOne(box.region)
@@ -1505,8 +1503,6 @@ export class BoxService {
       throw new InternalServerErrorException('Box region not found')
     }
 
-    this.assertLifecycleStatesValid(box)
-
     if (box.state === BoxState.STARTED && box.desiredState === BoxDesiredState.STARTED) {
       return box
     }
@@ -1514,10 +1510,12 @@ export class BoxService {
     this.assertBoxNotErrored(box)
 
     if (String(box.state) !== String(box.desiredState)) {
+      this.assertLifecycleStatesValid(box)
       throw new ConflictException('State change in progress')
     }
 
     if (box.state !== BoxState.STOPPED) {
+      this.assertLifecycleStatesValid(box)
       throw new ConflictException('Box is not in valid state')
     }
 
@@ -1597,15 +1595,17 @@ export class BoxService {
   ): Promise<Box> {
     const box = await this.lifecycleBox(boxIdOrName, organizationId, lookup, ctx.lockTimeoutMs)
 
-    this.assertLifecycleStatesValid(box)
     this.assertCommerciallyAdmitted(box)
+    await this.assertDeletionNotFailed(box)
     this.assertBoxNotErrored(box)
 
     if (String(box.state) !== String(box.desiredState)) {
+      this.assertLifecycleStatesValid(box)
       throw new ConflictException('State change in progress')
     }
 
     if (box.state !== BoxState.STARTED) {
+      this.assertLifecycleStatesValid(box)
       throw new ConflictException('Box is not started')
     }
 
@@ -2126,8 +2126,6 @@ export class BoxService {
         updateData.failureCode = failureCodeOf({ recoverable }, Boolean(reason) && reason !== reported) ?? null
       }
     } else if (newState === BoxState.ERROR) {
-      // A report that names no cause leaves none behind: the previous reason and cause belong to an earlier failure.
-      updateData.errorReason = null
       updateData.failureCode = null
     }
 

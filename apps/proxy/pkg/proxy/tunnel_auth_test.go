@@ -387,7 +387,7 @@ func TestPublicTunnelIgnoresAccessTokensAndPlatformCredentials(t *testing.T) {
 	}
 }
 
-func TestPlatformCredentialRefusalKeepsItsCategoryWhileCached(t *testing.T) {
+func TestPlatformCredentialRefusalUsesBooleanCache(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		status int
@@ -396,6 +396,7 @@ func TestPlatformCredentialRefusalKeepsItsCategoryWhileCached(t *testing.T) {
 		{"invalid", http.StatusUnauthorized, "unauthenticated"},
 		{"hidden box", http.StatusNotFound, "not_found"},
 		{"denied", http.StatusForbidden, "permission_denied"},
+		{"invalid request", http.StatusBadRequest, "invalid_argument"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			checks := 0
@@ -404,9 +405,13 @@ func TestPlatformCredentialRefusalKeepsItsCategoryWhileCached(t *testing.T) {
 				apiFailure(w, tc.status, tc.code, "refused")
 			})
 			for attempt := 1; attempt <= 2; attempt++ {
+				wantStatus, wantCode := tc.status, tc.code
+				if attempt == 2 {
+					wantStatus, wantCode = http.StatusUnauthorized, "unauthenticated"
+				}
 				refusal := p.authorizeTunnelBearer(httptest.NewRequest(http.MethodGet, privateTestURL, nil), "AbCdEf123456", "Bearer revoked-key")
-				if refusal == nil || refusal.StatusCode != tc.status || refusal.Code != tc.code {
-					t.Fatalf("attempt %d: refusal = %+v, want %d %s", attempt, refusal, tc.status, tc.code)
+				if refusal == nil || refusal.StatusCode != wantStatus || refusal.Code != wantCode {
+					t.Fatalf("attempt %d: refusal = %+v, want %d %s", attempt, refusal, wantStatus, wantCode)
 				}
 			}
 			if checks != 1 {

@@ -41,6 +41,12 @@ func (p *Proxy) hasBoxAccess(ctx context.Context, boxId string, authToken string
 		case http.StatusNotFound:
 			return proxyFailure(http.StatusNotFound, "box not found"), nil
 		}
+		if cacheableRefusal(res.StatusCode) {
+			if res.StatusCode == http.StatusBadRequest {
+				return proxyFailure(http.StatusBadRequest, "invalid authorization request"), nil
+			}
+			return proxyFailure(http.StatusUnauthorized, "invalid platform credential"), nil
+		}
 	}
 	failure := common_errors.ConvertOpenAPIError(err)
 	if failure == nil {

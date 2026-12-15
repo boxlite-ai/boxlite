@@ -518,6 +518,11 @@ The destination, internal Box path, credential and timeout belong to that reques
 File transfers disable the upstream timeout, `POST /exec` allows six minutes (360s) — and `sync: true` requests verify that the target runner advertises the `sync-exec` capability before forwarding — while other routes use five minutes.
 Overlapping operations can complete or disconnect independently.
 
+The internal preview `ensure-ready` endpoint uses HTTP status to control polling.
+A refused Box state returns `400` with a specific cause. The preview proxy stops
+polling and maps that cause to the public HTTP status. A lock wait that times
+out returns `408` internally so the proxy can continue its normal polling.
+
 ## Request idempotency and replay
 
 Hosted `/api/v1` writes returning finite JSON or empty responses honour an optional
@@ -2859,7 +2864,9 @@ itself reported never recovers: the box row carries the runner's words
 (`runnerReported` true, its own `recoverable` claim verbatim), and no completion
 rewrites a create the runner said failed. The API recognizes a Runner report by
 its boolean `recoverable` and string `errorReason`. It ignores any `runnerReported`
-field in the report. The stale-job monitor stores its plain timeout message so a
+field in the report. A report with `code` and `errorReason` alone carries a
+diagnostic code without claiming recovery or blocking late completion.
+The stale-job monitor stores its plain timeout message so a
 late completion remains eligible for recovery. The API classifies that timeout
 as `engine_unavailable`.
 

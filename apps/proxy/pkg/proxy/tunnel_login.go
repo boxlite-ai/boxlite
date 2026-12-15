@@ -99,8 +99,6 @@ func writeLoginError(ctx *gin.Context, status int, message string) {
 }
 
 func (p *Proxy) StartTunnelLogin(ctx *gin.Context) {
-	ctx.Header("Cache-Control", "no-store")
-	ctx.Header("Referrer-Policy", "no-referrer")
 	stateValue := ctx.Query("state")
 	if _, err := p.readLoginState(stateValue, ctx.Request.Host); err != nil {
 		writeLoginError(ctx, http.StatusBadRequest, "invalid login state")
@@ -119,6 +117,8 @@ func (p *Proxy) StartTunnelLogin(ctx *gin.Context) {
 	}
 	setLoginCookie(ctx.Writer, oidcCookie, value, 300)
 	config := p.loginOAuthConfig(ctx.Request.Host, endpoint)
+	ctx.Header("Cache-Control", "no-store")
+	ctx.Header("Referrer-Policy", "no-referrer")
 	ctx.Redirect(http.StatusFound, config.AuthCodeURL(stateValue, oauth2.SetAuthURLParam("audience", p.config.Oidc.Audience), oauth2.S256ChallengeOption(verifier)))
 }
 
@@ -168,12 +168,12 @@ func (p *Proxy) AuthCallback(ctx *gin.Context) {
 		common_errors.WriteError(ctx.Writer, failure)
 		return
 	}
-	if identity.UserID == "" || identity.Grant.ID == "" || identity.Grant.BoxID != state.Grant.BoxID || identity.Grant.Port != state.Grant.Port || identity.Grant.Generation < 1 {
-		common_errors.WriteError(ctx.Writer, proxyFailure(http.StatusBadGateway, "invalid tunnel session response"))
-		return
-	}
-	if identity.Grant != state.Grant {
-		common_errors.WriteError(ctx.Writer, proxyFailure(http.StatusForbidden, "tunnel access changed"))
+	if identity.Grant != state.Grant || identity.UserID == "" {
+		if identity.UserID == "" || identity.Grant.ID == "" || identity.Grant.BoxID != state.Grant.BoxID || identity.Grant.Port != state.Grant.Port || identity.Grant.Generation < 1 {
+			common_errors.WriteError(ctx.Writer, proxyFailure(http.StatusBadGateway, "invalid tunnel session response"))
+		} else {
+			common_errors.WriteError(ctx.Writer, proxyFailure(http.StatusForbidden, "tunnel access changed"))
+		}
 		return
 	}
 	encoded, err := p.sessionCodec().Encode("boxlite-login-handoff", loginHandoff{State: *state, UserID: identity.UserID})

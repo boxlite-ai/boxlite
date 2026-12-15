@@ -30,7 +30,7 @@ func proxyFailure(status int, message string) *common_errors.CustomError {
 		code = "resource_exhausted"
 	case http.StatusInternalServerError:
 		code = "internal"
-	case http.StatusGatewayTimeout:
+	case http.StatusRequestTimeout, http.StatusGatewayTimeout:
 		code = "timeout"
 	case http.StatusBadGateway, http.StatusServiceUnavailable:
 		code = "upstream_unavailable"
@@ -112,4 +112,10 @@ func proxyCredentialRejected(status int, body common_errors.ErrorResponse) bool 
 	// ProxyGuard and organization suspension both use 403/permission_denied.
 	return status == http.StatusUnauthorized || status == http.StatusForbidden &&
 		(body.Code == "" || body.Code == "unauthenticated" || body.Message == "Proxy credentials required")
+}
+
+// Both preview checks cache definitive 4xx refusals. A timeout or rate limit
+// leaves the next request free to consult the API again.
+func cacheableRefusal(status int) bool {
+	return status >= 400 && status < 500 && status != http.StatusRequestTimeout && status != http.StatusTooManyRequests
 }

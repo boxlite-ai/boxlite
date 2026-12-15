@@ -157,6 +157,7 @@ export class ApiKeyStrategy extends PassportStrategy(Strategy, 'api-key') implem
       return cachedRunner
     }
 
+    let lookupFailure: unknown
     try {
       const keyHash = generateApiKeyHash(token)
       const cachedPrincipal = await this.getPrincipalCache(keyHash)
@@ -191,13 +192,18 @@ export class ApiKeyStrategy extends PassportStrategy(Strategy, 'api-key') implem
       this.logger.debug('Authentication successful', result)
       return result
     } catch (error) {
-      if (!(error instanceof NotFoundException || error instanceof UnauthorizedException)) throw error
+      if (!(error instanceof NotFoundException || error instanceof UnauthorizedException)) lookupFailure = error
     }
 
-    const runner = await this.findRunner(token)
+    // A failed lookup only explains a refusal once every credential type has been tried.
+    const runner = await this.findRunner(token).catch((error) => {
+      lookupFailure ??= error
+      return null
+    })
     if (runner) return runner
 
     const region = await this.regionService.findOneByProxyApiKey(token)
+    if (!region && lookupFailure) throw lookupFailure
     if (!region) return null
     this.logger.debug(`Region proxy API key found for region: ${region.id}`)
     return { role: 'region-proxy', regionId: region.id }

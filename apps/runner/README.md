@@ -455,6 +455,12 @@ shared codes and recovery steps. Before a WebSocket upgrade, attach refusals inc
 | An attach slot is occupied | `409 invalid_state` for a live client, `503 upstream_unavailable` while a lost transport still holds the slot |
 | The runtime closes or the host runs out of capacity | `503 upstream_unavailable` with `Retry-After` for confirmed host capacity failures |
 
+Background jobs send `errorReason` and `code` for classified failures. Only the
+storage recovery patterns add `recoverable: true`. A host write returning ENOSPC keeps
+that marker and reports `engine_unavailable`. A registry rate limit reports
+`resource_exhausted` without a storage recovery marker. The API uses the marker
+independently of the code when reconciling a late creation result.
+
 Inventory returns the guest's real `execution_id`, `argv`, `started_at` (Unix
 milliseconds), `tty`, and `is_main_session`. Status, signal, resize, kill, and
 attach can recover an execution absent from the runner's local manager using

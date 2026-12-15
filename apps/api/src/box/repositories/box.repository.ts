@@ -664,12 +664,6 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
     }
 
     const box = entity ?? (await this.findOneBy({ id }))
-    // A claim that finds its pool Box gone or already taken lost it before
-    // writing: the same signal as a lost compare-and-set below, which the
-    // claimant releases its quota reservation on without a further read.
-    if (whereOrganizationId !== undefined && box?.organizationId !== whereOrganizationId) {
-      throw new BoxConflictError()
-    }
     if (!box) {
       throw new NotFoundException({ message: 'Box not found', code: 'not_found' })
     }

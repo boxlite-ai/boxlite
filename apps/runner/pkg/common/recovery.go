@@ -107,20 +107,20 @@ func FailureCode(err error) string {
 	return ""
 }
 
-// FormatRecoverableError describes a failed box job for the control plane:
-// the runtime's words, whether the customer can recover from it, and the code
-// the next request for the box is answered with. A failure that names no code
-// is passed on as it came.
+// FormatRecoverableError adds a classification without turning an ordinary
+// failure into a recovery report. The API uses the presence of recoverable
+// to decide whether a late CREATE_BOX completion can reconcile the Box.
 func FormatRecoverableError(err error) error {
 	code := FailureCode(err)
 	if code == "" {
 		return err
 	}
-	b, marshalErr := json.Marshal(map[string]any{
-		"errorReason": err.Error(),
-		"recoverable": code == CodeResourceExhausted && IsRecoverable(err.Error()),
-		"code":        code,
-	})
+	report := struct {
+		Reason      string `json:"errorReason"`
+		Code        string `json:"code"`
+		Recoverable bool   `json:"recoverable,omitempty"`
+	}{err.Error(), code, IsRecoverable(err.Error())}
+	b, marshalErr := json.Marshal(report)
 	if marshalErr != nil {
 		return err
 	}

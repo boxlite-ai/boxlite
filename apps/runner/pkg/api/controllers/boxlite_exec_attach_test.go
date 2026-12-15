@@ -240,10 +240,12 @@ func (s *stubAttachExec) attachStateLocked() boxlite.AttachState {
 	}
 }
 
-func (s *stubAttachExec) MarkAttachTransportLost() {
+func (s *stubAttachExec) MarkAttachTransportLost(session int) {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
-	s.transportLost = true
+	if s.connected.Load() && s.sessions == session {
+		s.transportLost = true
+	}
 }
 
 func (s *stubAttachExec) MarkDisconnected() {

@@ -162,17 +162,11 @@ export class BoxliteBoxController {
     @UserContext() ctx: Context,
     @Req() request?: Request,
   ): Promise<BoxResponseDto> {
-    const organization = authContext.organization
-    if (!organization?.id) {
-      throw noEffect(
-        new BadRequestException({ message: 'An organization is required to create a box', code: 'invalid_argument' }),
-      )
-    }
-
     if (dto.checkpoint_id !== undefined) {
       return this.createBoxFromCheckpoint(authContext, dto, ctx, request)
     }
 
+    const organization = authContext.organization
     const createBoxDto = createBoxToCreateBox(dto)
     let speculativeWork: SpeculativeAdmissionWork | undefined
     let boxId: string | undefined
@@ -353,6 +347,11 @@ export class BoxliteBoxController {
       }
       return boxToBoxResponse(box)
     } catch (error) {
+      if (!organization)
+        throw new BadRequestException({
+          message: 'An organization is required to create a box',
+          code: 'invalid_argument',
+        })
       this.logCreateFailure(error, dto, organization.id, boxId)
       throw error
     } finally {
@@ -628,7 +627,7 @@ export class BoxliteBoxController {
         authContext.organizationId,
         30,
         request?.[ON_BOX_STARTED],
-        box.state === BoxState.ERROR ? admittedBox(box) : { id: box.id, admitted: true as const },
+        { id: box.id, admitted: true as const },
       )
       return boxToBoxResponse(dto)
     }
@@ -642,7 +641,7 @@ export class BoxliteBoxController {
         authContext.organizationId,
         30,
         request?.[ON_BOX_STARTED],
-        box.state === BoxState.ERROR ? admittedBox(box) : { id: box.id, admitted: true as const },
+        { id: box.id, admitted: true as const },
       )
     }
     return boxToBoxResponse(dto)

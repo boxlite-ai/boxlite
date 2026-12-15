@@ -42,25 +42,14 @@ describe('audit refinement contracts', () => {
   let releaseResponse: (() => void) | undefined
   let upstreamStarted: Promise<void>
   let started: () => void
-  let upstreamClosed: Promise<void>
-  let closed: () => void
-  let holdUpstreamHeaders: boolean
   let serverResponse: ServerResponse
 
   beforeEach(async () => {
     proxyAgents = new RunnerProxyAgents()
-    holdUpstreamHeaders = false
     upstreamStarted = new Promise((resolve) => (started = resolve))
-    upstreamClosed = new Promise((resolve) => (closed = resolve))
     upstream = createServer((req, res) => {
       req.resume()
       if (req.url?.endsWith('/exec')) {
-        if (holdUpstreamHeaders) {
-          releaseResponse = () => res.end('done\n')
-          res.once('close', closed)
-          started()
-          return
-        }
         res.writeHead(202)
         res.write('running\n')
         releaseResponse = () => res.end('done\n')
@@ -328,7 +317,7 @@ describe('audit refinement contracts', () => {
     expect(JSON.stringify(audit.createLog.mock.calls)).not.toContain('runner-secret')
   })
 
-  it('closes the stream and completes once when its audit lease fails after headers', async () => {
+  it('closes the stream and completes once when its audit lease fails', async () => {
     const lease = new AbortController()
     const remove = jest.spyOn(lease.signal, 'removeEventListener')
     audit.keepPendingLogAlive.mockResolvedValue({
@@ -345,31 +334,6 @@ describe('audit refinement contracts', () => {
     expect(remove).toHaveBeenCalledWith('abort', expect.any(Function))
     expect(audit.updateLog).toHaveBeenCalledTimes(1)
     expect(audit.updateLog).toHaveBeenCalledWith('audit-1', expect.objectContaining({ statusCode: 0 }))
-  })
-
-  it('answers with 503 before headers when an active audit lease is lost, cancelling the Runner request', async () => {
-    holdUpstreamHeaders = true
-    const lease = new AbortController()
-    audit.keepPendingLogAlive.mockResolvedValue({
-      signal: lease.signal,
-      complete: (result) => audit.updateLog('audit-1', result),
-    })
-    const request = fetch(base + '/v1/boxes/mybox/exec', { method: 'POST' }).catch((error) => error)
-    await upstreamStarted
-    lease.abort(new Error('renewal failed'))
-
-    const response = await request
-    expect(response).toMatchObject({ status: 503 })
-    expect(response.headers.get('Retry-After')).toMatch(/^[1-9]\d*$/)
-    expect(await response.json()).toMatchObject({
-      statusCode: 503,
-      error: 'Service Unavailable',
-      code: 'database_error',
-      message: 'Response audit lease lost.',
-    })
-    expect(audit.updateLog).toHaveBeenCalledTimes(1)
-    // The refusal cancels the command itself; nothing is left for teardown to end.
-    await upstreamClosed
   })
 
   it('refuses forwarding if the response audit lease cannot be acquired', async () => {
