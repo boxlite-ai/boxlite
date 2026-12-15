@@ -110,8 +110,11 @@ Restore into an identically configured VM with fresh, never-entered vCPUs.
 2. Call `X86Vm::restore_before_vcpus` to set the guest clock in nanoseconds.
    By default, KVM receives `flags: 0` to maintain kernel compatibility
    and exclude the time the VM was stopped.
-   When `clock_realtime: true` is enabled in `X86RestoreOptions`,
-   KVM advances the restored clock to account for the time the VM was stopped.
+   To include the time the VM was stopped, call
+   `X86Vm::restore_before_vcpus_with_options` with
+   `X86RestoreOptions { clock_realtime: true }` instead. KVM then advances
+   the restored clock by the wall-clock time elapsed since capture, using the
+   host `CLOCK_REALTIME` timestamp saved in `state.clock.realtime`.
    This option requires both the snapshot and the host to support
    `KVM_CLOCK_REALTIME`. BoxLite checks both before restoring the clock
    and returns a clear error if either check fails.

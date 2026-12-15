@@ -59,6 +59,7 @@ pub struct X86BootRegisters {
 }
 
 /// Adjusts how a paused x86 VM snapshot is restored.
+#[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct X86RestoreOptions {
     /// Pass `KVM_CLOCK_REALTIME` to `KVM_SET_CLOCK`, advancing the restored
