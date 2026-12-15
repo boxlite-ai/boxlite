@@ -52,6 +52,7 @@ impl LocalSnapshotBackend {
                         self.create_online(name).await?
                     }
                     BoxStatus::Running
+                    | BoxStatus::VmReady
                     | BoxStatus::Paused
                     | BoxStatus::Stopping
                     | BoxStatus::Unknown => {

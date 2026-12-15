@@ -119,11 +119,12 @@ impl BoxImpl {
                                 .await?;
                             base_manager.publish_clone_base(id, file, disk_info, self.id().as_str())
                         }
-                        BoxStatus::Paused | BoxStatus::Stopping | BoxStatus::Unknown => {
-                            Err(BoxliteError::InvalidState(format!(
-                                "cannot clone a box in state {status}; stop the box first"
-                            )))
-                        }
+                        BoxStatus::VmReady
+                        | BoxStatus::Paused
+                        | BoxStatus::Stopping
+                        | BoxStatus::Unknown => Err(BoxliteError::InvalidState(format!(
+                            "cannot clone a box in state {status}; stop the box first"
+                        ))),
                         _ => base_manager.create_base_disk(
                             &src_disks,
                             BaseDiskKind::CloneBase,

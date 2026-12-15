@@ -461,6 +461,7 @@ Detailed state information for a box.
 |-------|-------------|
 | `Created` | Box created but not yet started |
 | `Starting` | Box is initializing |
+| `vm_ready` | VM is booted and guest is ready; container not yet started |
 | `Running` | Box is running and ready |
 | `Stopping` | Box is shutting down |
 | `Stopped` | Box is stopped |

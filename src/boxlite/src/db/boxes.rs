@@ -471,7 +471,7 @@ impl BoxStore {
         Ok(result)
     }
 
-    /// List active boxes (Starting, Running, Detached).
+    /// List active boxes (Starting, VmReady, Running, Detached).
     pub fn list_active(&self) -> BoxliteResult<Vec<(BoxConfig, BoxState)>> {
         let conn = self.db.conn();
 
@@ -480,7 +480,7 @@ impl BoxStore {
             SELECT c.json as config_json, s.json as state_json
             FROM box_config c
             JOIN box_state s ON c.id = s.id
-            WHERE s.status IN ('starting', 'running', 'detached')
+            WHERE s.status IN ('starting', 'vm_ready', 'running', 'detached')
             ORDER BY c.created_at DESC, c.rowid DESC
             "#
         ))?;
@@ -1006,9 +1006,18 @@ mod tests {
         state2.set_status(BoxStatus::Stopped);
         store.save(&config2, &state2).unwrap();
 
+        // Create VmReady box
+        let config3 = create_test_config(TEST_ID_3);
+        let mut state3 = BoxState::new();
+        state3.set_status(BoxStatus::VmReady);
+        store.save(&config3, &state3).unwrap();
+
         let active = store.list_active().unwrap();
-        assert_eq!(active.len(), 1);
-        assert_eq!(active[0].0.id.as_str(), TEST_ID_1);
+        assert_eq!(active.len(), 2);
+        let active_ids: Vec<&str> = active.iter().map(|(c, _)| c.id.as_str()).collect();
+        assert!(active_ids.contains(&TEST_ID_1));
+        assert!(active_ids.contains(&TEST_ID_3));
+        assert!(!active_ids.contains(&TEST_ID_2));
     }
 
     #[test]

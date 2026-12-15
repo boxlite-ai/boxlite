@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 /// State machine:
 /// ```text
 /// create()  → Configured (persisted to DB, no VM)
+///             Configured → VmReady (VM booted, container not yet started; two-phase boot API pending)
 /// start()   → Running (VM initialized)
 /// SIGSTOP   → Paused (VM frozen, used during export/snapshot)
 /// SIGCONT   → Running (VM resumed)
@@ -31,6 +32,11 @@ pub enum BoxStatus {
     /// Box is created and persisted, but VM not yet started.
     /// No VM process allocated. Call start() or exec() to initialize.
     Configured,
+
+    /// Box VM is booted and guest is ready, but container has not yet started.
+    /// Outbound network is silent; container start is not yet wired in this state.
+    #[serde(rename = "vm_ready")]
+    VmReady,
 
     /// Box is running and guest server is accepting commands.
     Running,
@@ -54,9 +60,16 @@ pub enum BoxStatus {
 }
 
 impl BoxStatus {
-    /// Check if this status represents an active VM (process is running or paused).
+    /// Check if this status represents an active VM (process is running, paused, or VM-ready).
     pub fn is_active(&self) -> bool {
-        matches!(self, BoxStatus::Running | BoxStatus::Paused)
+        matches!(
+            self,
+            BoxStatus::Running | BoxStatus::Paused | BoxStatus::VmReady
+        )
+    }
+
+    pub fn is_vm_ready(&self) -> bool {
+        matches!(self, BoxStatus::VmReady)
     }
 
     pub fn is_running(&self) -> bool {
@@ -81,7 +94,7 @@ impl BoxStatus {
     }
 
     /// Check if start() can be called from this state.
-    /// Configured boxes need first start, Stopped and Failed boxes can be retried.
+    /// Configured boxes need first start, and Stopped and Failed boxes can be retried.
     pub fn can_start(&self) -> bool {
         matches!(
             self,
@@ -90,9 +103,12 @@ impl BoxStatus {
     }
 
     /// Check if stop() can be called from this state.
-    /// Running and Paused boxes can be stopped.
+    /// Running, Paused, and VmReady boxes can be stopped.
     pub fn can_stop(&self) -> bool {
-        matches!(self, BoxStatus::Running | BoxStatus::Paused)
+        matches!(
+            self,
+            BoxStatus::Running | BoxStatus::Paused | BoxStatus::VmReady
+        )
     }
 
     /// Check if remove() can be called from this state.
@@ -131,11 +147,18 @@ impl BoxStatus {
             (self, target),
             // Unknown can transition to any state (recovery)
             (Unknown, _) |
-            // Configured → Running (start success), Stopped (clean stop), or Failed (init err)
+            // Configured → VmReady (boot_vm), Running (start success), Stopped (clean stop), or Failed (init err)
+            (Configured, VmReady) |
             (Configured, Running) |
             (Configured, Stopped) |
             (Configured, Failed) |
             (Configured, Unknown) |
+            // VmReady → Running (start_container), Stopping (graceful), Stopped (stop/crash), Failed, or Unknown
+            (VmReady, Running) |
+            (VmReady, Stopping) |
+            (VmReady, Stopped) |
+            (VmReady, Failed) |
+            (VmReady, Unknown) |
             // Running → Stopping (graceful), Stopped (crash), Paused (SIGSTOP), or Failed (runtime crash)
             (Running, Stopping) |
             (Running, Stopped) |
@@ -146,7 +169,8 @@ impl BoxStatus {
             (Stopping, Stopped) |
             (Stopping, Failed) |
             (Stopping, Unknown) |
-            // Stopped → Running (restart) or Failed (restart attempt failed)
+            // Stopped → VmReady (boot_vm), Running (restart), or Failed (restart attempt failed)
+            (Stopped, VmReady) |
             (Stopped, Running) |
             (Stopped, Failed) |
             (Stopped, Unknown) |
@@ -154,7 +178,8 @@ impl BoxStatus {
             (Paused, Running) |
             (Paused, Stopped) |
             (Paused, Unknown) |
-            // Failed → Running (control-plane retry), Stopped (manual reset), or Unknown (recovery)
+            // Failed → VmReady (boot_vm retry), Running (control-plane retry), Stopped (manual reset), or Unknown (recovery)
+            (Failed, VmReady) |
             (Failed, Running) |
             (Failed, Stopped) |
             (Failed, Unknown)
@@ -166,6 +191,7 @@ impl BoxStatus {
         match self {
             BoxStatus::Unknown => "unknown",
             BoxStatus::Configured => "configured",
+            BoxStatus::VmReady => "vm_ready",
             BoxStatus::Running => "running",
             BoxStatus::Stopping => "stopping",
             BoxStatus::Stopped => "stopped",
@@ -184,6 +210,7 @@ impl std::str::FromStr for BoxStatus {
             "configured" => Ok(BoxStatus::Configured),
             // Legacy: support "starting" for backward compatibility with existing databases
             "starting" => Ok(BoxStatus::Configured),
+            "vm_ready" => Ok(BoxStatus::VmReady),
             "running" => Ok(BoxStatus::Running),
             "stopping" => Ok(BoxStatus::Stopping),
             "stopped" => Ok(BoxStatus::Stopped),
@@ -424,6 +451,11 @@ impl BoxState {
     /// clears it. This keeps the PID and timestamp safe to read together as one
     /// snapshot.
     pub fn adopt_recovered_shim(&mut self, pid: u32) {
+        if self.status == BoxStatus::VmReady {
+            self.started_at = None;
+            self.set_pid(Some(pid));
+            return;
+        }
         if self.pid != Some(pid) {
             self.started_at = None;
         }
@@ -548,6 +580,7 @@ mod tests {
     #[test]
     fn test_status_is_active() {
         assert!(!BoxStatus::Configured.is_active());
+        assert!(BoxStatus::VmReady.is_active());
         assert!(BoxStatus::Running.is_active());
         assert!(!BoxStatus::Stopping.is_active());
         assert!(!BoxStatus::Stopped.is_active());
@@ -572,6 +605,7 @@ mod tests {
     #[test]
     fn test_status_can_start() {
         assert!(BoxStatus::Configured.can_start());
+        assert!(!BoxStatus::VmReady.can_start());
         assert!(!BoxStatus::Running.can_start());
         assert!(!BoxStatus::Stopping.can_start());
         assert!(BoxStatus::Stopped.can_start());
@@ -582,6 +616,7 @@ mod tests {
     #[test]
     fn test_status_can_stop() {
         assert!(!BoxStatus::Configured.can_stop());
+        assert!(BoxStatus::VmReady.can_stop());
         assert!(BoxStatus::Running.can_stop());
         assert!(!BoxStatus::Stopping.can_stop());
         assert!(!BoxStatus::Stopped.can_stop());
@@ -592,6 +627,7 @@ mod tests {
     #[test]
     fn test_status_can_exec() {
         assert!(BoxStatus::Configured.can_exec());
+        assert!(!BoxStatus::VmReady.can_exec());
         assert!(BoxStatus::Running.can_exec());
 
         // Stopped stays exec-able at the *status* level: the cloud stops idle
@@ -712,6 +748,7 @@ mod tests {
     fn test_status_as_str() {
         assert_eq!(BoxStatus::Unknown.as_str(), "unknown");
         assert_eq!(BoxStatus::Configured.as_str(), "configured");
+        assert_eq!(BoxStatus::VmReady.as_str(), "vm_ready");
         assert_eq!(BoxStatus::Running.as_str(), "running");
         assert_eq!(BoxStatus::Stopping.as_str(), "stopping");
         assert_eq!(BoxStatus::Stopped.as_str(), "stopped");
@@ -724,6 +761,7 @@ mod tests {
         assert_eq!("unknown".parse(), Ok(BoxStatus::Unknown));
         assert_eq!("configured".parse(), Ok(BoxStatus::Configured));
         assert_eq!("starting".parse(), Ok(BoxStatus::Configured));
+        assert_eq!("vm_ready".parse(), Ok(BoxStatus::VmReady));
         assert_eq!("running".parse(), Ok(BoxStatus::Running));
         assert_eq!("stopping".parse(), Ok(BoxStatus::Stopping));
         assert_eq!("stopped".parse(), Ok(BoxStatus::Stopped));
@@ -1228,5 +1266,87 @@ mod tests {
                 "{name} must leave the box inactive"
             );
         }
+    }
+
+    // ========================================================================
+    // BoxStatus::VmReady — two-phase VM boot state
+    // ========================================================================
+
+    #[test]
+    fn test_status_vm_ready_predicates() {
+        assert!(BoxStatus::VmReady.is_vm_ready());
+        assert!(!BoxStatus::Running.is_vm_ready());
+        assert!(!BoxStatus::Configured.is_vm_ready());
+        assert!(BoxStatus::VmReady.is_active());
+        assert!(!BoxStatus::VmReady.is_running());
+        assert!(!BoxStatus::VmReady.can_start());
+        assert!(BoxStatus::VmReady.can_stop());
+        assert!(!BoxStatus::VmReady.can_remove());
+        assert!(!BoxStatus::VmReady.can_exec());
+        assert!(!BoxStatus::VmReady.is_transient());
+    }
+
+    #[test]
+    fn test_status_vm_ready_serde_roundtrip() {
+        let json = serde_json::to_string(&BoxStatus::VmReady).unwrap();
+        assert_eq!(json, "\"vm_ready\"");
+        let parsed: BoxStatus = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, BoxStatus::VmReady);
+    }
+
+    #[test]
+    fn test_transitions_into_and_out_of_vm_ready() {
+        // Valid transitions into VmReady
+        assert!(BoxStatus::Configured.can_transition_to(BoxStatus::VmReady));
+        assert!(BoxStatus::Stopped.can_transition_to(BoxStatus::VmReady));
+        assert!(BoxStatus::Failed.can_transition_to(BoxStatus::VmReady));
+        assert!(BoxStatus::Unknown.can_transition_to(BoxStatus::VmReady));
+        // Invalid transitions into VmReady
+        assert!(!BoxStatus::Running.can_transition_to(BoxStatus::VmReady));
+        assert!(!BoxStatus::Stopping.can_transition_to(BoxStatus::VmReady));
+        assert!(!BoxStatus::Paused.can_transition_to(BoxStatus::VmReady));
+        assert!(!BoxStatus::VmReady.can_transition_to(BoxStatus::VmReady));
+
+        // Valid transitions out of VmReady
+        assert!(BoxStatus::VmReady.can_transition_to(BoxStatus::Running));
+        assert!(BoxStatus::VmReady.can_transition_to(BoxStatus::Stopping));
+        assert!(BoxStatus::VmReady.can_transition_to(BoxStatus::Stopped));
+        assert!(BoxStatus::VmReady.can_transition_to(BoxStatus::Failed));
+        assert!(BoxStatus::VmReady.can_transition_to(BoxStatus::Unknown));
+        // Invalid transitions out of VmReady
+        assert!(!BoxStatus::VmReady.can_transition_to(BoxStatus::Configured));
+        assert!(!BoxStatus::VmReady.can_transition_to(BoxStatus::Paused));
+    }
+
+    #[test]
+    fn test_reset_for_reboot_vm_ready() {
+        let mut state = BoxState::new();
+        state.status = BoxStatus::VmReady;
+        state.pid = Some(12345);
+        state.reset_for_reboot();
+        assert_eq!(state.status, BoxStatus::Stopped);
+        assert_eq!(state.pid, None);
+    }
+
+    #[test]
+    fn adopting_recovered_shim_preserves_vm_ready() {
+        let mut state = BoxState::new();
+        state.set_status(BoxStatus::VmReady);
+        state.set_pid(Some(4242));
+        state.started_at = Some(Utc::now());
+
+        state.adopt_recovered_shim(4242);
+
+        assert_eq!(state.status, BoxStatus::VmReady);
+        assert_eq!(state.pid, Some(4242));
+        assert!(
+            state.started_at.is_none(),
+            "VmReady box has not entered Running; started_at must be cleared"
+        );
+
+        state.adopt_recovered_shim(4243);
+        assert_eq!(state.status, BoxStatus::VmReady);
+        assert_eq!(state.pid, Some(4243));
+        assert!(state.started_at.is_none());
     }
 }

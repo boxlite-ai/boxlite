@@ -311,6 +311,7 @@ fn status_to_str(status: BoxStatus) -> &'static str {
     match status {
         BoxStatus::Unknown => "unknown",
         BoxStatus::Configured => "configured",
+        BoxStatus::VmReady => "vm_ready",
         BoxStatus::Running => "running",
         BoxStatus::Stopping => "stopping",
         BoxStatus::Stopped => "stopped",

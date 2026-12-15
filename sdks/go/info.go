@@ -22,6 +22,7 @@ type State string
 const (
 	StateUnknown    State = "unknown"
 	StateConfigured State = "configured"
+	StateVmReady    State = "vm_ready"
 	StateRunning    State = "running"
 	StateStopping   State = "stopping"
 	StateStopped    State = "stopped"

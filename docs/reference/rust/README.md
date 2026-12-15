@@ -868,6 +868,9 @@ pub enum BoxStatus {
     /// Created and persisted, VM not started
     Configured,
 
+    /// VM is booted and guest is ready, container not yet started
+    VmReady,
+
     /// Running and accepting commands
     Running,
 
@@ -883,22 +886,24 @@ pub enum BoxStatus {
 
 | Method | Signature | Description |
 |--------|-----------|-------------|
-| `is_active` | `fn is_active(&self) -> bool` | True if VM process running |
+| `is_active` | `fn is_active(&self) -> bool` | True if VM process is running, paused, or VM-ready |
+| `is_vm_ready` | `fn is_vm_ready(&self) -> bool` | True if VmReady |
 | `is_running` | `fn is_running(&self) -> bool` | True if Running |
 | `is_configured` | `fn is_configured(&self) -> bool` | True if Configured |
 | `is_stopped` | `fn is_stopped(&self) -> bool` | True if Stopped |
 | `is_transient` | `fn is_transient(&self) -> bool` | True if Stopping |
-| `can_start` | `fn can_start(&self) -> bool` | True if Configured or Stopped |
-| `can_stop` | `fn can_stop(&self) -> bool` | True if Running |
+| `can_start` | `fn can_start(&self) -> bool` | True if Configured, Stopped, or Failed |
+| `can_stop` | `fn can_stop(&self) -> bool` | True if Running, Paused, or VmReady |
 | `can_remove` | `fn can_remove(&self) -> bool` | True if Configured, Stopped, or Unknown |
 | `can_run` | `fn can_run(&self) -> bool` | True if Configured, Running, or Stopped |
 
 #### State machine
 
 ```text
-create() → Configured (persisted to DB, no VM)
-start()  → Running (VM initialized)
-stop()   → Stopped (VM terminated); a local runtime removes it unless auto_delete is Some(0)
+create()  → Configured (persisted to DB, no VM)
+            Configured → VmReady (reserved for two-phase VM boot; container not yet started)
+start()   → Running (VM initialized)
+stop()    → Stopped (VM terminated); a local runtime removes it unless auto_delete is Some(0)
 ```
 
 ### BoxState

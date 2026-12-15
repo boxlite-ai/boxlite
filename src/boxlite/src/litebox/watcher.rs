@@ -117,7 +117,9 @@ impl BoxWatchers {
         health: Option<HealthProbe>,
         verified_shim: Option<PidRecord>,
     ) -> BoxliteResult<()> {
-        if state.status != BoxStatus::Running || bx.runtime.shutdown_token.is_cancelled() {
+        if !matches!(state.status, BoxStatus::Running | BoxStatus::VmReady)
+            || bx.runtime.shutdown_token.is_cancelled()
+        {
             return Ok(());
         }
         let Some(run) = BoxRun::from_state(state) else {

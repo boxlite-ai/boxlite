@@ -331,6 +331,7 @@ fn status_to_string(status: BoxStatus) -> String {
     match status {
         BoxStatus::Unknown => "unknown",
         BoxStatus::Configured => "configured",
+        BoxStatus::VmReady => "vm_ready",
         BoxStatus::Running => "running",
         BoxStatus::Stopping => "stopping",
         BoxStatus::Stopped => "stopped",
