@@ -146,7 +146,8 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
    */
   function makeManager(): BoxMigrationManager {
     const runnerService = {
-      findAvailableRunners: async () => dataSource.getRepository(Runner).findBy({ id: targetRunnerId }),
+      findAvailableRunners: async () =>
+        dataSource.getRepository(Runner).find({ where: { draining: false }, order: { id: 'ASC' } }),
     } as any
     const jobService = new JobService(
       jobs,
@@ -166,7 +167,7 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
 
   async function exportBox(manager: BoxMigrationManager, box: Box) {
     await manager.submitMigrationJobs()
-    const job = await jobs.findOneByOrFail({ resourceId: box.id, type: JobType.EXPORT_BOX })
+    const job = await jobs.findOneByOrFail({ resourceId: box.id, type: JobType.EXPORT_BOX, status: JobStatus.PENDING })
     const ref = job.getPayload()
     expect(ref.arcPath).toBe(
       `gs://test-bucket/checkpoints/migrations/${organizationId}/${ref.checkpointId}/archive.boxlite`,
@@ -282,6 +283,57 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
     await manager.submitRollbackJobs()
     await manager.submitRollbackJobs()
     expect(await migrations.findOneBy({ boxId: box.id })).toBeNull()
+  })
+
+  it('reclaims a persistently failing target before a fresh operation can select another runner', async () => {
+    const box = await parked()
+    const repo = new BoxRepository(dataSource, {} as any, {} as any)
+    const runners = dataSource.getRepository(Runner)
+    const alternative = '00000000-0000-4000-8000-00000000000c'
+    const target = await runners.findOneByOrFail({ id: targetRunnerId })
+    await runners.insert({ ...target, id: alternative, name: alternative, apiKey: alternative })
+    const manager = makeManager()
+    await exportBox(manager, box)
+    const original = await migrations.findOneByOrFail({ boxId: box.id })
+    // The stale-job timer has no Runner result. The next attempt must reconcile on B.
+    const failedRestore = JSON.stringify({ operationId: original.operationId, targetSequence: 1, nativeId: '' })
+    for (const resultMetadata of [failedRestore, failedRestore, null, failedRestore, failedRestore, failedRestore]) {
+      await makeManager().submitMigrationJobs()
+      const job = await jobs.findOneByOrFail({ type: JobType.IMPORT_BOX, status: JobStatus.PENDING })
+      expect(job.runnerId).toBe(targetRunnerId)
+      expect(job.getPayload()).toMatchObject({ operationId: original.operationId, targetSequence: 1 })
+      await jobs.update(job.id, {
+        status: JobStatus.FAILED,
+        completedAt: new Date(),
+        errorMessage: resultMetadata ? 'no space left on device' : 'Job timed out',
+        resultMetadata,
+      })
+      await manager.submitMigrationJobs()
+    }
+    expect(await migrations.findOneByOrFail({ boxId: box.id })).toMatchObject({
+      state: BoxMigrationState.PENDING_ROLLBACK,
+      runnerId: targetRunnerId,
+    })
+    for (const [type, runnerId] of [
+      [JobType.ROLLBACK_IMPORT_BOX, targetRunnerId],
+      [JobType.ROLLBACK_EXPORT_BOX, drainingRunnerId],
+    ] as const) {
+      await manager.submitRollbackJobs()
+      const cleanup = await jobs.findOneByOrFail({ type, status: JobStatus.PENDING })
+      expect(cleanup.runnerId).toBe(runnerId)
+      expect(await repo.markParkedBoxesForExport([drainingRunnerId])).toBe(0)
+      await jobs.update(cleanup.id, { status: JobStatus.COMPLETED, completedAt: new Date() })
+      await manager.submitRollbackJobs()
+    }
+    await manager.submitRollbackJobs()
+    expect((await boxes.findOneByOrFail({ id: box.id })).runnerId).toBe(drainingRunnerId)
+    expect(await repo.markParkedBoxesForExport([drainingRunnerId])).toBe(1)
+    await exportBox(manager, box)
+    await makeManager().submitMigrationJobs()
+    const next = await jobs.findOneByOrFail({ type: JobType.IMPORT_BOX, status: JobStatus.PENDING })
+    expect(next.runnerId).toBe(alternative)
+    expect(next.getPayload().operationId).not.toBe(original.operationId)
+    expect(next.getPayload().targetSequence).toBe(2)
   })
 
   it('rolls back instead of retrying on a pinned runner that becomes unavailable', async () => {

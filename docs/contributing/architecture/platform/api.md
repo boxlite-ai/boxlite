@@ -1689,11 +1689,21 @@ A owns X when the API starts the migration
             API checks B's result, eligibility and X's source state
               ├─ Verified success, unchanged source ─▶ Switch X to B
               │  A discards the old disk and archive, even if drain was canceled
-              ├─ Retryable failure, drain active ────▶ Retry on B
+              ├─ Missing receipt or transient error ─▶ Retry on B during drain
+              ├─ Three consecutive failed restores ──▶ Clean B, then the archive on A
               └─ Invalid receipt, changed source or failure after cancellation
                  └─▶ Preserve the user's source state
                      B removes the candidate, then A removes the archive
 ```
+
+The API counts consecutive failure receipts for the same operation and
+target sequence. A timeout or lost receipt breaks the streak and keeps
+the import on B. After three failures, A keeps ownership while B removes
+the candidate and A removes the archive.
+
+Only after both cleanups succeed can the next drain cycle start a fresh
+operation. It prefers compatible Runners that have not recently rolled back
+this Box version. If B is the only candidate, it can be selected again.
 
 Running Boxes wait for their normal stop. Volumes, secrets, unavailable storage
 and a missing target leave the Box on its source.

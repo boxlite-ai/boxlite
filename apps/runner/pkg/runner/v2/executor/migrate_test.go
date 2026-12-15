@@ -375,6 +375,52 @@ func TestMigrationImportPassesOriginalBoxAndOperationToCheckpointRestore(t *test
 	}
 }
 
+func TestMigrationImportFailureReceipt(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		err      error
+		nativeID string
+		receipt  bool
+	}{
+		{name: "staging", err: errors.New("no space left on device"), receipt: true},
+		{name: "timeout", err: context.DeadlineExceeded},
+		{name: "canceled", err: context.Canceled},
+		{name: "published", err: errors.New("download cleanup failed"), nativeID: "restored"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, b, _ := checkpointHarness(t)
+			id := uuid.NewString()
+			req := checkpoint.RestoreRequest{
+				OperationID: id, Sequence: 7, Target: testBoxId, Mode: "create",
+				Archive: checkpoint.Artifact{Reference: checkpoint.Reference{
+					CheckpointID: id, SourceBoxID: testBoxId, ArcPath: "gs://bucket/migrations/one.boxlite",
+				}},
+			}
+			b.restore = func(context.Context, checkpoint.RestoreRequest, string, checkpoint.Artifacts, storage.ArchiveStore) (checkpoint.RestoreResult, error) {
+				return checkpoint.RestoreResult{NativeID: tc.nativeID}, fmt.Errorf("restore: %w", tc.err)
+			}
+			h.executor.Execute(t.Context(), migrationJob(t, apiclient.JOBTYPE_IMPORT_BOX, req))
+			report := h.lastReport(t).body
+			if report.Status != apiclient.JOBSTATUS_FAILED {
+				t.Fatalf("expected failed import, got %s", report.Status)
+			}
+			if !tc.receipt {
+				if report.HasResultMetadata() {
+					t.Fatalf("ambiguous import returned a failure receipt: %s", report.GetResultMetadata())
+				}
+				return
+			}
+			var receipt checkpoint.RestoreResult
+			if err := json.Unmarshal([]byte(report.GetResultMetadata()), &receipt); err != nil {
+				t.Fatal(err)
+			}
+			if receipt.OperationID != id || receipt.Sequence != req.Sequence || receipt.NativeID != "" {
+				t.Fatalf("failed import did not identify its operation: %+v", receipt)
+			}
+		})
+	}
+}
+
 func TestMigrationRollbackFencesExportThatHasNotArrived(t *testing.T) {
 	h, _, _ := checkpointHarness(t)
 	ref := checkpoint.Reference{CheckpointID: uuid.NewString(), SourceBoxID: testBoxId, ArcPath: "gs://bucket/migrations/test.boxlite"}

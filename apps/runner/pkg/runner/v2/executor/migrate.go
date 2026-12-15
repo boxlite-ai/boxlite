@@ -5,6 +5,7 @@ package executor
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -70,15 +71,25 @@ func (e *Executor) importBox(ctx context.Context, job *apiclient.Job) (any, erro
 	if err != nil {
 		return nil, err
 	}
+	failed := checkpoint.RestoreResult{OperationID: req.OperationID, Sequence: req.Sequence}
 	artifacts, err := e.checkpointSetup(req.Archive.ArcPath)
 	if err != nil {
-		return nil, err
+		return failed, err
 	}
 	restorer, ok := e.backend.(backend.CheckpointRestorer)
 	if !ok {
-		return nil, fmt.Errorf("backend cannot restore a migration")
+		return failed, fmt.Errorf("backend cannot restore a migration")
 	}
-	return restorer.RestoreCheckpoint(ctx, req, job.Id, artifacts, e.archiveStore)
+	result, err := restorer.RestoreCheckpoint(ctx, req, job.Id, artifacts, e.archiveStore)
+	if err == nil {
+		return result, nil
+	}
+	// The restore worker may still publish after cancellation. An accepted
+	// disk with a cleanup error also needs reconciliation on this target.
+	if result.NativeID != "" || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return nil, err
+	}
+	return failed, err
 }
 
 func (e *Executor) rollbackImportBox(ctx context.Context, job *apiclient.Job) (any, error) {
