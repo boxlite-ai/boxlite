@@ -5,6 +5,7 @@ package boxlite
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -31,31 +32,32 @@ func IsCodexAgent(id string) bool {
 	return err == nil && native.String() == suffix
 }
 
-func codexMount(root string, owner uint32, volumes []dto.VolumeDTO) (boxlite.BoxOption, error) {
+func codexMount(root string, owner uint32, volumes []dto.VolumeDTO) (string, error) {
+	current := filepath.Join(root, codexTarget, "current")
+	if checkAgentPath(current, owner, os.ModeSymlink) != nil {
+		return "", nil
+	}
+	release, err := os.Readlink(current)
+	if err != nil || !codexReady(root, owner, release) {
+		return "", nil
+	}
 	for _, volume := range volumes {
 		target := filepath.Join("/", volume.MountPath)
 		if target == "/" || strings.HasPrefix(target+"/", codexTarget+"/") || strings.HasPrefix(codexTarget+"/", target+"/") {
-			return nil, errdefs.ErrInvalidArgument.WithMessage("volume overlaps reserved Codex path " + codexTarget)
+			return "", errdefs.ErrInvalidArgument.WithMessage("volume overlaps reserved Codex path " + codexTarget)
 		}
 	}
-	dir := filepath.Join(root, codexTarget)
-	release := filepath.Join(dir, codexRelease)
-	// A missing or incomplete deployment must not prevent ordinary Box use.
-	if !codexReady(root, owner, release) {
-		return nil, nil
-	}
-	current := filepath.Join(dir, "current")
-	if checkAgentPath(current, owner, os.ModeSymlink) != nil {
-		return nil, nil
-	}
-	if target, err := os.Readlink(current); err != nil || target != release {
-		return nil, nil
-	}
-	// Keep existing Boxes on their immutable release across policy changes.
-	return boxlite.WithBindMountReadOnly(release, codexTarget), nil
+	return release, nil
 }
 
 func codexReady(root string, owner uint32, release string) bool {
+	digest, ok := strings.CutPrefix(release, filepath.Join(root, codexTarget, codexRelease)+"-")
+	if !ok || len(digest) != sha256.Size*2 {
+		return false
+	}
+	if _, err := hex.DecodeString(digest); err != nil {
+		return false
+	}
 	for path := release; path != root; path = filepath.Dir(path) {
 		if path == filepath.Dir(path) || checkAgentPath(path, owner, os.ModeDir) != nil {
 			return false
@@ -77,12 +79,12 @@ func codexReceipt(root, id string) string {
 	return filepath.Join(root, codexTarget, ".boxes", fmt.Sprintf("%x", sha256.Sum256([]byte(id))))
 }
 
-func recordCodexMount(root, id string) error {
+func recordCodexMount(root, id, release string) error {
 	path := codexReceipt(root, id)
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
-	return os.WriteFile(path, []byte(codexRelease), 0o600)
+	return os.WriteFile(path, []byte(release), 0o600)
 }
 
 func PrepareCodex(ctx context.Context, box *boxlite.Box) error {
@@ -91,12 +93,11 @@ func PrepareCodex(ctx context.Context, box *boxlite.Box) error {
 
 func prepareCodex(ctx context.Context, box serviceGuest, root string, owner uint32) error {
 	receipt := codexReceipt(root, box.ID())
-	release := filepath.Join(root, codexTarget, codexRelease)
-	if !codexReady(root, owner, release) || checkAgentPath(filepath.Dir(receipt), owner, os.ModeDir) != nil ||
+	if checkAgentPath(filepath.Dir(receipt), owner, os.ModeDir) != nil ||
 		checkAgentPath(receipt, owner, 0) != nil {
 		return codexUnavailable()
 	}
-	if data, err := os.ReadFile(receipt); err != nil || string(data) != codexRelease {
+	if data, err := os.ReadFile(receipt); err != nil || !codexReady(root, owner, string(data)) {
 		return codexUnavailable()
 	}
 	return prepareService(ctx, box, "codex", ensureCodexService)

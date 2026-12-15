@@ -45,7 +45,8 @@ test('real Codex release is verified, atomically published and reusable offline'
   const { root, run } = fixture(t)
   assert.equal(run('enforce', archive), 100)
   const release = readlinkSync(join(root, 'current'))
-  assert.equal(release, join(root, codex.version, codex.platform))
+  assert.equal(release.slice(0, -65), join(root, codex.version, codex.platform))
+  assert.match(release, /-[a-f0-9]{64}$/)
   assert.equal(run('validate'), 100)
   assert.equal(run('enforce'), 100)
   for (const name of ['common.sh', 'setup.sh', 'start.sh']) {
@@ -53,6 +54,21 @@ test('real Codex release is verified, atomically published and reusable offline'
     assert.deepEqual(actual, readFileSync(new URL(`../runner-codex/${name}`, import.meta.url)))
     assert.equal(spawnSync('sh', ['-n', join(release, name)]).status, 0)
   }
+})
+
+test('a script upgrade keeps the previous Box bind intact', {
+  skip: !gnu || !archive ? 'requires GNU coreutils and BOXLITE_TEST_CODEX_ARCHIVE' : false,
+}, t => {
+  const { root, run } = fixture(t)
+  const bound = join(root, codex.version, codex.platform)
+  mkdirSync(bound, { recursive: true })
+  writeFileSync(join(bound, 'setup.sh'), 'previous setup')
+  symlinkSync(bound, join(root, 'current'))
+  const inode = statSync(bound).ino
+  assert.equal(run('enforce', archive), 100)
+  assert.equal(statSync(bound).ino, inode, 'existing guest bind was replaced')
+  assert.equal(readFileSync(join(bound, 'setup.sh'), 'utf8'), 'previous setup')
+  assert.notEqual(readlinkSync(join(root, 'current')), bound)
 })
 
 test('guest setup isolates Box tokens, reuses them and rejects foreign listeners', t => {

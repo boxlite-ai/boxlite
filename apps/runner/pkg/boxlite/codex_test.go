@@ -27,6 +27,13 @@ func TestCodexRouting(t *testing.T) {
 	}
 }
 
+func TestUnprovisionedCodexAllowsOptVolume(t *testing.T) {
+	mount, err := codexMount(t.TempDir(), uint32(os.Getuid()), []dto.VolumeDTO{{MountPath: "/opt"}})
+	if err != nil || mount != "" {
+		t.Fatalf("unprovisioned Runner reserved /opt: %v", err)
+	}
+}
+
 func TestCodexMountAndPreparation(t *testing.T) {
 	must := func(err error) {
 		t.Helper()
@@ -37,13 +44,13 @@ func TestCodexMountAndPreparation(t *testing.T) {
 	root := t.TempDir()
 	owner := uint32(os.Getuid())
 	dir := filepath.Join(root, codexTarget)
-	release := filepath.Join(dir, codexRelease)
+	release := filepath.Join(dir, codexRelease+"-"+strings.Repeat("a", 64))
 	check := func(want bool) {
 		t.Helper()
 		mount, err := codexMount(root, owner, nil)
 		must(err)
-		if (mount != nil) != want {
-			t.Fatalf("bind present=%t, want %t", mount != nil, want)
+		if (mount != "") != want || (want && mount != release) {
+			t.Fatalf("bind=%q, want present=%t", mount, want)
 		}
 	}
 	check(false)
@@ -77,13 +84,17 @@ func TestCodexMountAndPreparation(t *testing.T) {
 	prepare := func() error { return prepareCodex(t.Context(), box, root, owner) }
 	// The release appeared after this Box was created. Even valid scripts on
 	// the host and another Box's receipt must not authorize guest execution.
-	must(recordCodexMount(root, "other"))
+	must(recordCodexMount(root, "other", release))
 	if !boxlite.IsInvalidState(prepare()) || len(calls) != 0 {
 		t.Fatal("ran a guest script without a Box-specific receipt")
 	}
-	must(recordCodexMount(root, box.id))
+	must(recordCodexMount(root, box.id, release))
 	must(prepare())
+	// After a rollout the old Box must still resolve its original bind.
+	must(os.Remove(filepath.Join(dir, "current")))
+	check(false)
 	must(prepare())
+	must(os.Symlink(release, filepath.Join(dir, "current")))
 	want := codexTarget + "/setup.sh," + codexTarget + "/start.sh," + codexTarget + "/setup.sh"
 	if strings.Join(calls, ",") != want {
 		t.Fatalf("unexpected launch sequence: %v", calls)

@@ -554,7 +554,7 @@ test\:integration\:lifecycle-race: $(if $(SETUP_DONE),,runtime\:debug)
 # each Box needs the OpenCode 2.2.2 release binary named by BOXLITE_TEST_OPENCODE_BINARY.
 PHONY_TARGETS += test\:integration\:codex test\:integration\:codex-cloud test\:unit\:codex-schema
 test\:integration\:codex-cloud:
-	@test -n "$BOXLITE_E2E_URL" && test -n "$BOXLITE_E2E_PREFIX" && test -n "$BOXLITE_E2E_API_KEY" || { echo "Set BOXLITE_E2E_URL, BOXLITE_E2E_PREFIX and BOXLITE_E2E_API_KEY for dev"; exit 1; }
+	@test -n "$$BOXLITE_E2E_URL" && test -n "$$BOXLITE_E2E_PREFIX" && test -n "$$BOXLITE_E2E_API_KEY" || { echo "Set BOXLITE_E2E_URL, BOXLITE_E2E_PREFIX and BOXLITE_E2E_API_KEY for dev"; exit 1; }
 	@cargo test -p boxlite --features rest,test-support --test agents_codex managed_codex_over_rest -- --ignored --exact
 
 test\:unit\:codex-schema:

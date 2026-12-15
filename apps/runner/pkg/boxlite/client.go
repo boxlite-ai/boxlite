@@ -544,8 +544,8 @@ func (c *Client) Create(ctx context.Context, boxDto dto.CreateBoxDTO) (string, s
 	if err != nil {
 		return "", "", err
 	}
-	if codex != nil {
-		opts = append(opts, codex)
+	if codex != "" {
+		opts = append(opts, boxlite.WithBindMountReadOnly(codex, codexTarget))
 	}
 	env := boxDto.Env
 	if openCode != nil {
@@ -711,8 +711,8 @@ func (c *Client) Create(ctx context.Context, boxDto dto.CreateBoxDTO) (string, s
 		getOrCreateSpan.SetAttributes(attribute.String("box_id", boxDto.Id))
 		var created bool
 		bx, created, err = c.runtime.GetOrCreate(ctx, boxDto.Image, opts...)
-		if err == nil && created && codex != nil {
-			if recordErr := recordCodexMount("/", bx.ID()); recordErr != nil {
+		if err == nil && created && codex != "" {
+			if recordErr := recordCodexMount("/", bx.ID(), codex); recordErr != nil {
 				c.logger.WarnContext(ctx, "Codex unavailable: cannot record read-only bind", "error", recordErr)
 			}
 		}

@@ -82,9 +82,13 @@ to check the bind, service and SDK session creation before and after a cold star
 The same build stages the Linux amd64 archive pinned in
 [`codex.json`](../mdeploy/runner-codex/codex.json). The `runner-codex`
 OS policy checks the archive, executable, scripts and license files before
-switching `/opt/boxlite/agents/codex/current`. Keep versioned directories
-available while Boxes still reference them. The Box receives only the
-selected release, mounted read-only at `/opt/boxlite/agents/codex`.
+switching `/opt/boxlite/agents/codex/current`. The directory name includes
+a digest of the executable, scripts and notices. Even a script-only change
+publishes a separate directory. Existing Boxes keep their original bind
+at `/opt/boxlite/agents/codex` until deletion. If a published directory
+fails verification, the policy stops. Drain its Boxes before removing the
+damaged copy and reapplying the policy. A Runner without a valid release
+leaves user volume paths available to ordinary Boxes.
 
 On Create and lookup the Runner checks the native Box's bind receipt
 under `.boxes` outside the release. A replacement host needs that trusted
