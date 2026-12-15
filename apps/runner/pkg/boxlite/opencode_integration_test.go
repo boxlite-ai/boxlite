@@ -38,15 +38,6 @@ func TestManagedAgentMountsVM(t *testing.T) {
 	}
 	stage(openCodeTarget, "2.2.2/linux-amd64", "opencode")
 	stage(codexTarget, codexRelease+"-"+strings.Repeat("a", 64), "codex")
-	owner := uint32(os.Getuid())
-	openCode, err := openCodeMount(root, owner, nil)
-	must(err)
-	codex, err := codexMount(root, owner, nil)
-	must(err)
-	if openCode == nil || codex == "" {
-		t.Fatal("missing managed release")
-	}
-
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 	defer cancel()
 	cfg := ClientConfig{HomeDir: t.TempDir()}
@@ -58,8 +49,12 @@ func TestManagedAgentMountsVM(t *testing.T) {
 	client, err := NewClient(ctx, cfg)
 	must(err)
 	defer client.Close()
+	client.testAgentRoot = root
+	mounts, err := client.planAgentMounts(nil)
+	must(err)
 	box, err := client.runtime.Create(ctx, image, boxlite.WithAutoRemove(false),
-		boxlite.WithBindMountReadOnly(codex, codexTarget), openCode,
+		mounts.bind(),
+		boxlite.WithBindMount(t.TempDir(), "/data"),
 		boxlite.WithEntrypoint("sleep"), boxlite.WithCmd("infinity"))
 	must(err)
 	defer box.Close()
@@ -75,7 +70,10 @@ func TestManagedAgentMountsVM(t *testing.T) {
 			defer box.Close()
 		}
 		must(box.Start(ctx))
-		result, err := box.Exec(ctx, "sh", "-c", `for agent in codex opencode; do
+		result, err := box.Exec(ctx, "sh", "-ec", `awk '$5 ~ /^\/opt\/boxlite\/agents(\/|$)/ { n++; if ($5 == "/opt/boxlite/agents" && $6 ~ /^ro,/) ok=1 } END { exit !(n == 1 && ok) }' /proc/self/mountinfo || { echo "expected one read-only agents mount" >&2; exit 3; }
+echo writable > /data/probe
+test "$(cat /data/probe)" = writable
+for agent in codex opencode; do
   dir=/opt/boxlite/agents/$agent
   test "$(cat "$dir/$agent")" = "$agent" || exit 1
   if touch "$dir/write-test"; then exit 2; fi

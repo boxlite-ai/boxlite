@@ -28,8 +28,9 @@ func TestCodexRouting(t *testing.T) {
 }
 
 func TestUnprovisionedCodexAllowsOptVolume(t *testing.T) {
-	mount, err := codexMount(t.TempDir(), uint32(os.Getuid()), []dto.VolumeDTO{{MountPath: "/opt"}})
-	if err != nil || mount != "" {
+	client := &Client{testAgentRoot: t.TempDir()}
+	mount, err := client.planAgentMounts([]dto.VolumeDTO{{MountPath: "/opt"}})
+	if err != nil || mount.bundle != "" {
 		t.Fatalf("unprovisioned Runner reserved /opt: %v", err)
 	}
 }
@@ -72,8 +73,7 @@ func TestCodexMountAndPreparation(t *testing.T) {
 	release := filepath.Join(dir, codexRelease+"-"+strings.Repeat("a", 64))
 	check := func(want bool) {
 		t.Helper()
-		mount, err := codexMount(root, owner, nil)
-		must(err)
+		mount := currentCodexRelease(root, owner)
 		if (mount != "") != want || (want && mount != release) {
 			t.Fatalf("bind=%q, want present=%t", mount, want)
 		}
@@ -89,7 +89,7 @@ func TestCodexMountAndPreparation(t *testing.T) {
 	must(os.WriteFile(filepath.Join(release, "NOTICE"), []byte("fixture"), 0o444))
 	check(true)
 	for _, path := range []string{"/", "/opt/boxlite", codexTarget, codexTarget + "/setup.sh", "/opt/x/../boxlite/agents"} {
-		_, err := codexMount(root, owner, []dto.VolumeDTO{{MountPath: path}})
+		_, err := (&Client{testAgentRoot: root}).planAgentMounts([]dto.VolumeDTO{{MountPath: path}})
 		if !errors.Is(err, errdefs.ErrInvalidArgument) {
 			t.Fatalf("accepted volume at %s: %v", path, err)
 		}
@@ -198,7 +198,7 @@ func TestAgentMountPlanRejectsConflictsBeforeRuntimeLookup(t *testing.T) {
 		}
 	}
 	plan, err := client.planAgentMounts([]dto.VolumeDTO{{MountPath: "/work"}})
-	if err != nil || plan.openCode == nil || plan.codex == "" {
+	if err != nil || plan.openCode == "" || plan.codex == "" {
 		t.Fatalf("compatible mounts rejected: %+v, %v", plan, err)
 	}
 }

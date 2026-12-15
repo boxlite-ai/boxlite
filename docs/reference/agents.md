@@ -84,7 +84,11 @@ on failure.
 
 On a GCP dev Runner with managed Codex installed, create a fresh Linux
 amd64 Box using the BoxLite agent base image. The Runner mounts Codex
-0.177.4 and its launch scripts read-only when it creates the Box. An
+0.177.4 and its launch scripts read-only when it creates the Box.
+Managed OpenCode and Codex share one mount at `/opt/boxlite/agents`.
+Keep user volumes outside this directory and its ancestors. On x86_64
+libkrun Runners with nine baseline devices and eleven MMIO slots, this
+leaves room for one user directory volume. An
 existing Box without this mount must be recreated. The image needs a
 writable home, a CA trust store, `sh`, `curl`, standard core utilities
 and readable `/proc`. A Codex installation on PATH does not override the

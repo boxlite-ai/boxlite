@@ -107,7 +107,13 @@ decode this field as an integer and reject them.
 ## Managed OpenCode
 
 On [provisioned Runners](../infra/docs/runners.md#managed-opencode-on-gcp-dev),
-create reserves `/opt/boxlite/agents/opencode` for a read-only host bind.
+creation reserves `/opt/boxlite/agents` for one read-only bind. The Runner
+hard-links the approved files of each available release into a private staging
+directory on the same filesystem, then publishes it by atomic rename under
+`/opt/boxlite/agents/.bundles` on the host. Only the selected snapshot is
+exported. Each Box sees the CLIs and scripts under `opencode/` and `codex/`.
+A concurrent creator verifies the published file identities before reuse.
+Replace release files atomically. In-place writes also change hard links.
 Overlapping user volumes and incomplete installs fail creation. A host without
 the installation directory keeps the SDK's image CLI behavior.
 
@@ -119,7 +125,7 @@ adapter checks the service and starts it as needed.
 GCP dev stages the pinned Linux amd64 release from
 `apps/infra/mdeploy/runner-codex/codex.json`. The OS policy verifies the
 archive, executable, scripts and notices before publishing the release.
-The Runner binds the versioned directory at `/opt/boxlite/agents/codex`
+The shared mount exposes Codex at `/opt/boxlite/agents/codex`
 read-only for ordinary and privileged Boxes. It records the native Box ID
 outside the bind only on fresh creation. Adopting an existing Box cannot
 add this receipt. If the Runner cannot save a required receipt, it fails
@@ -130,14 +136,16 @@ that a retry could start without a verified bind. Missing provisioning
 permits ordinary Box creation but fails Codex requests before any guest
 script runs.
 
-Before deleting the original Box, recovery checks both managed mount
-destinations against user volumes and probes the Codex receipt directory
+Before deleting the original Box, recovery checks the shared mount
+destination against user volumes and probes the Codex receipt directory
 with a temporary write. The replacement uses the releases selected during
 that check. Destroy resolves the native ID before removing a named Box so
 it can delete the matching receipt.
 
-Keep exact release directories available across Runners. Changing a script
-can change the directory digest even at the same CLI version. An imported
+Keep each original bind source while any Box references it, including
+individual releases for Boxes created with separate mounts. Snapshot paths
+depend on host file identities. Reinstalling the same version on a different
+host does not recreate an existing snapshot path. An imported
 Box can fail at boot if its original bind source is missing. Migration and
 checkpoint restore assign a new native ID without a Codex receipt, so
 managed Codex access after import is unsupported. See

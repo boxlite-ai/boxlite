@@ -10,9 +10,7 @@ import (
 	"strings"
 	"syscall"
 
-	boxlite "github.com/boxlite-ai/boxlite/sdks/go"
 	"github.com/boxlite-ai/runner/pkg/api/dto"
-	"github.com/containerd/errdefs"
 )
 
 const openCodeTarget = "/opt/boxlite/agents/opencode"
@@ -48,46 +46,39 @@ func openCodeEnv(box dto.CreateBoxDTO) map[string]string {
 }
 
 // OS policy verifies the bytes. Only root may replace the release or its link.
-// Bind the verified directory so the sandbox and VM use the same host path.
-func openCodeMount(root string, owner uint32, volumes []dto.VolumeDTO) (boxlite.BoxOption, error) {
+func openCodeRelease(root string, owner uint32) (string, error) {
 	dir := filepath.Join(root, openCodeTarget)
 	if _, err := os.Lstat(dir); os.IsNotExist(err) {
-		return nil, nil // Runner without OpenCode provisioning.
+		return "", nil // Runner without OpenCode provisioning.
 	}
 	for parent := dir; parent != root; parent = filepath.Dir(parent) {
 		if err := checkAgentPath(parent, owner, os.ModeDir); err != nil {
-			return nil, err
+			return "", err
 		}
 	}
 	current := filepath.Join(dir, "current")
 	if err := checkAgentPath(current, owner, os.ModeSymlink); err != nil {
-		return nil, err
+		return "", err
 	}
 	release, err := os.Readlink(current)
 	if err != nil {
-		return nil, err
+		return "", err
 	}
 	version := filepath.Dir(release)
 	if filepath.Clean(release) != release || filepath.Dir(version) != dir || filepath.Base(release) != "linux-amd64" {
-		return nil, fmt.Errorf("invalid OpenCode release at %s", current)
+		return "", fmt.Errorf("invalid OpenCode release at %s", current)
 	}
 	for _, path := range []string{version, release} {
 		if err := checkAgentPath(path, owner, os.ModeDir); err != nil {
-			return nil, err
+			return "", err
 		}
 	}
-	for _, name := range []string{"opencode", "LICENSE", "common.sh", "setup.sh", "start.sh"} {
+	for _, name := range openCodeFiles {
 		if err := checkAgentPath(filepath.Join(release, name), owner, 0); err != nil {
-			return nil, err
+			return "", err
 		}
 	}
-	for _, volume := range volumes {
-		target := filepath.Join("/", volume.MountPath)
-		if target == "/" || strings.HasPrefix(target+"/", openCodeTarget+"/") || strings.HasPrefix(openCodeTarget+"/", target+"/") {
-			return nil, errdefs.ErrInvalidArgument.WithMessage("volume overlaps reserved OpenCode path " + openCodeTarget)
-		}
-	}
-	return boxlite.WithBindMountReadOnly(release, openCodeTarget), nil
+	return release, nil
 }
 
 func checkAgentPath(path string, owner uint32, kind os.FileMode) error {

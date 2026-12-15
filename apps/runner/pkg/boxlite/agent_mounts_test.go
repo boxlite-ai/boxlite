@@ -64,7 +64,7 @@ func TestCodexRecoveryConflictKeepsOriginalBox(t *testing.T) {
 		OutboundEnabled: &enabled, OsUser: "root",
 		Volumes: []dto.VolumeDTO{{VolumeId: "vol-1", MountPath: codexTarget}},
 	})
-	if !errdefs.IsInvalidArgument(err) || !strings.Contains(err.Error(), "reserved Codex") {
+	if !errdefs.IsInvalidArgument(err) || !strings.Contains(err.Error(), "reserved agent") {
 		t.Fatalf("expected Codex path conflict, got %v", err)
 	}
 	if info, err := client.runtime.GetInfo(ctx, name); err != nil || info == nil || info.ID != old.ID() {

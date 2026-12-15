@@ -51,9 +51,10 @@ installation errors. OS Config retries on a later policy check.
 The policy publishes a root-owned link at `/opt/boxlite/agents/opencode/current`
 after checking the CLI, license and guest scripts. Every eligible Runner
 must provide this path. At creation the Go Runner reads the link, validates
-the versioned directory and binds that directory read-only at
-`/opt/boxlite/agents/opencode` in the Box. User
-volumes must not overlap that destination. The bind is independent of user
+the versioned directory and publishes its approved files under `opencode/`
+in a snapshot shared with any managed Codex release. User volumes must
+not overlap the read-only mount at `/opt/boxlite/agents`. Keep both releases
+and the snapshot directory on the same filesystem for hard links. The bind is independent of user
 volume accounting and applies to both ordinary and privileged Boxes.
 
 ```text
@@ -76,7 +77,7 @@ The Runner integration test also exercises `PrepareOpenCode` explicitly.
 
 Run `make test:apps:runner FILTER=OpenCode` for the preparation checks.
 Run `make test:integration:runner FILTER=TestManagedAgentMountsVM` on a VM-capable
-host to check both managed mounts at first boot and restart with fixture files.
+host to check both agents in one read-only mount alongside a writable volume at first boot and restart with fixture files.
 This check needs no installed agent or model credentials.
 On a provisioned Linux x64 host run
 `BOXLITE_TEST_RUNNER_OPENCODE=1 make test:integration:runner FILTER=TestManagedOpenCode`
@@ -89,15 +90,15 @@ The same build stages the Linux amd64 archive pinned in
 OS policy checks the archive, executable, scripts and license files before
 switching `/opt/boxlite/agents/codex/current`. The directory name includes
 a digest of the executable, scripts and notices. Even a script-only change
-publishes a separate directory. Existing Boxes keep their original bind
-at `/opt/boxlite/agents/codex` until deletion. If a published directory
+publishes a separate directory. Existing Boxes keep their original bind source
+until deletion. New Boxes see Codex under `/opt/boxlite/agents/codex`. If a published directory
 fails verification, the policy stops. Drain its Boxes before removing the
-damaged copy and reapplying the policy. A Runner without a valid release
-leaves user volume paths available to ordinary Boxes.
+damaged copy and reapplying the policy. Only Runners without either managed agent leave the agents path available
+for user volumes.
 
 On Create and lookup the Runner checks the native Box's bind receipt
 under `.boxes` outside the release. A replacement host needs that trusted
-receipt and the original release. If either is absent, recreate the Box.
+receipt, the original release and the exact bind source. If either is absent, recreate the Box.
 Never infer a mount from a file in the guest. The Runner invokes setup
 and conditional startup over Box.Exec. The Rust adapter connects over
 the private tunnel without publishing port 47098.

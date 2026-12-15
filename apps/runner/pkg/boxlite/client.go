@@ -545,12 +545,11 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 		opts = append(opts, boxlite.WithDiskSize(int(boxDto.StorageQuota)))
 	}
 
-	if mounts.codex != "" {
-		opts = append(opts, boxlite.WithBindMountReadOnly(mounts.codex, codexTarget))
+	if mounts.bundle != "" {
+		opts = append(opts, mounts.bind())
 	}
 	env := boxDto.Env
-	if mounts.openCode != nil {
-		opts = append(opts, mounts.openCode)
+	if mounts.openCode != "" {
 		env = openCodeEnv(boxDto)
 	}
 	for k, v := range env {

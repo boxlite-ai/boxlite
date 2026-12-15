@@ -14,8 +14,6 @@ import (
 	"time"
 
 	boxlite "github.com/boxlite-ai/boxlite/sdks/go"
-	"github.com/boxlite-ai/runner/pkg/api/dto"
-	"github.com/containerd/errdefs"
 	"github.com/google/uuid"
 )
 
@@ -33,22 +31,16 @@ func IsCodexAgent(id string) bool {
 	return err == nil && native.String() == suffix
 }
 
-func codexMount(root string, owner uint32, volumes []dto.VolumeDTO) (string, error) {
+func currentCodexRelease(root string, owner uint32) string {
 	current := filepath.Join(root, codexTarget, "current")
 	if checkAgentPath(current, owner, os.ModeSymlink) != nil {
-		return "", nil
+		return ""
 	}
 	release, err := os.Readlink(current)
 	if err != nil || !codexReady(root, owner, release) {
-		return "", nil
+		return ""
 	}
-	for _, volume := range volumes {
-		target := filepath.Join("/", volume.MountPath)
-		if target == "/" || strings.HasPrefix(target+"/", codexTarget+"/") || strings.HasPrefix(codexTarget+"/", target+"/") {
-			return "", errdefs.ErrInvalidArgument.WithMessage("volume overlaps reserved Codex path " + codexTarget)
-		}
-	}
-	return release, nil
+	return release
 }
 
 func codexReady(root string, owner uint32, release string) bool {
@@ -64,7 +56,7 @@ func codexReady(root string, owner uint32, release string) bool {
 			return false
 		}
 	}
-	for _, name := range []string{"codex", "LICENSE", "NOTICE", "common.sh", "setup.sh", "start.sh"} {
+	for _, name := range codexFiles {
 		if checkAgentPath(filepath.Join(release, name), owner, 0) != nil {
 			return false
 		}
