@@ -306,6 +306,7 @@ fn with_fresh_backend<H: HostVm + 'static>(
         config,
         || Ok(backend),
         true,
+        Default::default(),
         VirtioWorkers::new,
         boot,
         |chipset, ctx, _, _| devices(chipset, ctx),
@@ -698,6 +699,7 @@ fn failed_boot_keeps_registration_and_backing_when_workers_fail_to_join() {
             config(1, 16),
             || Ok(backend),
             true,
+            Default::default(),
             |_| Ok(VirtioWorkers::with_runtime(runtime.clone())),
             failed_boot,
             |_, ctx, _, _| {
@@ -1005,7 +1007,7 @@ fn a_kvm_guest_runs_64_bit_code_with_the_boot_cpu_state() {
     .unwrap();
     let regs = long_mode_entry(&*memory, ENTRY, BOOT_PARAMS, &plan).unwrap();
     let host_vm = vm.host_vm.as_deref().unwrap();
-    let cpuid = vcpu_cpuid(host_vm.supported_cpuid(), 0, 2);
+    let cpuid = vcpu_cpuid(host_vm.supported_cpuid(), 0, 2, Default::default());
 
     let mut vcpu = host_vm.create_vcpu(0).unwrap();
     vcpu.set_cpu_features(&cpuid, &BOOT_MSRS).unwrap();

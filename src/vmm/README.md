@@ -904,6 +904,10 @@ and KVM environment.
 
 ### Restoring a snapshot
 
+Restore rejects any vCPU advertising VMX or SVM before host preparation
+or RAM loading. These experimental images lack nested execution state.
+Cold boot from a disk copy if available, losing any unsaved memory.
+
 On Linux x86_64,
 `Vm::from_state(state_path, memory_path, config: RestoreConfig, console)`
 imports the files written by `control.export(state_path, memory_path)`. The
@@ -981,7 +985,13 @@ not used. These EAX fields are separate from the AMD topology in ECX. Missing
 or invalid width data fails preflight. `pdpe1gb` is `0x8000_0001` EDX bit 26;
 its absence rejects only a request for 1 GiB boot leaves.
 
-`cpu_features::vcpu_cpuid(supported, index, count)` turns KVM's supported
+`Vm::new` masks VMX, SVM and the SVM feature leaf on cold boot.
+`Vm::new_nested(config, console)` first requires
+nested KVM and the vendor extension in the supported CPUID. It retains the
+extension on each vCPU and rejects `VmControl::export` because the CPU image
+omits nested state.
+
+`cpu_features::vcpu_cpuid(supported, index, count, nesting)` turns KVM's supported
 CPUID into vCPU `index`'s. KVM passes the host's APIC ID through and reports
 no topology, so it sets:
 

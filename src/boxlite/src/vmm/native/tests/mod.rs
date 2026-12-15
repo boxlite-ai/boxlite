@@ -186,23 +186,26 @@ fn a_missing_kernel_and_a_virtiofs_root_are_unsupported() {
     let test_box = TestBox::new();
     let mut spec = test_box.spec(None);
     spec.guest_rootfs.strategy = Strategy::Direct;
-    spec.nested_virtualization = true;
 
     let requests = unsupported_requests(&spec);
 
     assert_eq!(
         requests,
-        [
-            "booting without advanced.kernel",
-            "a virtio-fs root",
-            "nested virtualization"
-        ]
+        ["booting without advanced.kernel", "a virtio-fs root"]
     );
     let error = Native.create(spec).err().expect("create fails");
     assert!(
         matches!(&error, BoxliteError::Unsupported(message) if message.contains("advanced.kernel")),
         "{error:?}"
     );
+}
+
+#[test]
+fn nested_virtualization_reaches_native_boot() {
+    let test_box = TestBox::new();
+    let mut spec = runtime_like_spec(&test_box, Some(test_box.stage_kernel(&fake_kernel(), None)));
+    spec.nested_virtualization = true;
+    assert!(Native.create(spec).is_ok());
 }
 
 #[test]

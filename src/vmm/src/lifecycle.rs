@@ -117,14 +117,31 @@ impl LifecycleState {
 
 #[derive(Debug)]
 pub(crate) struct Lifecycle {
+    pub(crate) nesting: Nesting,
     can_snapshot: bool,
     state: Mutex<LifecycleState>,
     changed: Condvar,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Nesting {
+    #[default]
+    Disabled,
+    #[cfg(target_arch = "x86_64")]
+    Vmx,
+    #[cfg(target_arch = "x86_64")]
+    Svm,
+}
+
 impl Lifecycle {
+    #[cfg(test)]
     pub(crate) fn new(sender: EventSender, can_snapshot: bool) -> Self {
+        Self::with_nesting(sender, can_snapshot, Nesting::Disabled)
+    }
+
+    pub(crate) fn with_nesting(sender: EventSender, can_snapshot: bool, nesting: Nesting) -> Self {
         Self {
+            nesting,
             can_snapshot,
             state: Mutex::new(LifecycleState {
                 status: VmStatus::Created,
@@ -213,6 +230,9 @@ impl Lifecycle {
         let mut state = self.state();
         if state.is_terminal() {
             return Err(control_error("export", ControlReason::InvalidState));
+        }
+        if self.nesting != Nesting::Disabled {
+            return Err(control_error("export", ControlReason::NestedVirtualization));
         }
         if !self.can_snapshot {
             return Err(control_error("export", ControlReason::UnsupportedDevice));

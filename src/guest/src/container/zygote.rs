@@ -40,6 +40,7 @@ pub(super) struct InitBuildSpec {
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub(super) enum BuildResult {
+    Unsupported { error: String },
     Spawned { pid: i32 },
     Failed { error: String },
     Rejected { message: String, exit_code: i32 },
@@ -189,6 +190,7 @@ fn protocol(response: Response) -> BoxliteError {
 
 fn build_failure(result: BuildResult) -> SpawnFailure {
     match result {
+        BuildResult::Unsupported { error } => BoxliteError::Unsupported(error).into(),
         BuildResult::Failed { error } => BoxliteError::Internal(error).into(),
         BuildResult::Rejected { message, exit_code } => {
             SpawnFailure::Rejected(CommandRejection { message, exit_code })
@@ -243,7 +245,8 @@ fn serve(sock: OwnedFd, mut registry: RunnerRegistry) {
                     BuildResult::Spawned { pid } => {
                         eprintln!("[zygote] init build: container_id={id} pid={pid}");
                     }
-                    BuildResult::Failed { error }
+                    BuildResult::Unsupported { error }
+                    | BuildResult::Failed { error }
                     | BuildResult::Rejected { message: error, .. } => {
                         eprintln!("[zygote] init build failed: container_id={id} error={error}");
                     }
