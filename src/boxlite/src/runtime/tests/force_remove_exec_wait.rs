@@ -225,6 +225,22 @@ fn send_exit(frames: &mpsc::UnboundedSender<ExecFrame>, exit_code: i32) {
         .unwrap();
 }
 
+fn send_stdout(frames: &mpsc::UnboundedSender<ExecFrame>, text: &str) {
+    frames
+        .send(Ok(ExecStreamResponse {
+            event: Some(ExecStreamEvent::Output(ExecOutput {
+                event: Some(boxlite_shared::exec_output::Event::Stdout(
+                    boxlite_shared::Stdout {
+                        data: text.as_bytes().to_vec(),
+                        offset: None,
+                        total_bytes: None,
+                    },
+                )),
+            })),
+        }))
+        .unwrap();
+}
+
 #[tokio::test]
 async fn force_remove_cancels_in_flight_exec_wait_with_retained_handle() {
     let home = TempDir::new_in("/tmp").unwrap();
@@ -387,4 +403,164 @@ async fn stop_then_get_yields_uncancelled_exec_shutdown_token() {
     drop(new_box_impl);
     drop(new_handle);
     runtime.remove_box(&box_id, true).unwrap();
+}
+
+#[tokio::test]
+async fn non_force_remove_preserves_trailing_stdout_and_exit_code() {
+    use futures::StreamExt;
+
+    let home = TempDir::new_in("/tmp").unwrap();
+    let (runtime, handle, box_id, mut streams_rx, server) =
+        setup_running_box_with_mock_exec(&home).await;
+    let box_impl = runtime.cached_box_impl(&box_id).unwrap();
+
+    let exec_fut = handle.exec(BoxCommand::new("echo").arg("done"));
+    let (execution, frames) = tokio::join!(exec_fut, async {
+        let frames = streams_rx.recv().await.unwrap();
+        send_started(&frames, "exec-non-force");
+        frames
+    });
+    let mut execution = execution.unwrap();
+    let mut stdout = execution.stdout().unwrap();
+    let wait_task = tokio::spawn(async move { execution.wait().await });
+
+    // Simulate natural exit before non-force removal (same path as complete_exit_cleanup).
+    {
+        let mut state = box_impl.state.write();
+        state.set_status(BoxStatus::Stopped);
+        state.set_pid(None);
+        runtime.box_manager.save_box(&box_id, &state).unwrap();
+    }
+
+    runtime.remove_box(&box_id, false).unwrap();
+
+    assert!(
+        !box_impl.exec_token_for_test().is_cancelled(),
+        "non-force removal must not cancel exec_shutdown_token"
+    );
+    assert!(
+        !runtime
+            .sync_state
+            .read()
+            .unwrap()
+            .box_exec_tokens
+            .contains_key(&box_id),
+        "non-force removal must remove box_exec_tokens entry"
+    );
+
+    // Deliver trailing stdout and exit status after removal.
+    send_stdout(&frames, "trailing-output\n");
+    send_exit(&frames, 23);
+    drop(frames);
+
+    let mut collected = String::new();
+    while let Some(chunk) = tokio::time::timeout(Duration::from_secs(2), stdout.next())
+        .await
+        .expect("stdout should drain without hanging")
+    {
+        collected.push_str(&chunk);
+    }
+    assert_eq!(collected, "trailing-output\n");
+
+    let result = tokio::time::timeout(Duration::from_secs(2), wait_task)
+        .await
+        .expect("exec.wait() must receive exit status after non-force remove")
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.exit_code, 23);
+    assert_eq!(result.error_message, None);
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn force_remove_after_stopped_state_still_cancels_in_flight_exec_wait() {
+    let home = TempDir::new_in("/tmp").unwrap();
+    let (runtime, handle, box_id, mut streams_rx, server) =
+        setup_running_box_with_mock_exec(&home).await;
+    let box_impl = runtime.cached_box_impl(&box_id).unwrap();
+
+    let exec_fut = handle.exec(BoxCommand::new("sleep").arg("3600"));
+    let (execution, frames) = tokio::join!(exec_fut, async {
+        let frames = streams_rx.recv().await.unwrap();
+        send_started(&frames, "exec-stopped-force");
+        frames
+    });
+    let execution = execution.unwrap();
+    let wait_task = tokio::spawn(async move { execution.wait().await });
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Simulate watcher racing ahead and marking the box Stopped before explicit force removal.
+    {
+        let mut state = box_impl.state.write();
+        state.set_status(BoxStatus::Stopped);
+        state.set_pid(None);
+        runtime.box_manager.save_box(&box_id, &state).unwrap();
+    }
+
+    server.abort();
+    drop(frames);
+    runtime.remove_box(&box_id, true).unwrap();
+
+    let result = tokio::time::timeout(Duration::from_secs(2), wait_task)
+        .await
+        .expect("exec.wait() must terminate immediately on force=true even after Stopped")
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.exit_code, -1);
+    assert_eq!(result.error_message, None);
+}
+
+#[tokio::test]
+async fn non_force_remove_after_db_delete_does_not_steal_force_remove_exec_token() {
+    let home = TempDir::new_in("/tmp").unwrap();
+    let (runtime, handle, box_id, mut streams_rx, server) =
+        setup_running_box_with_mock_exec(&home).await;
+    let box_impl = runtime.cached_box_impl(&box_id).unwrap();
+
+    let exec_fut = handle.exec(BoxCommand::new("sleep").arg("3600"));
+    let (execution, frames) = tokio::join!(exec_fut, async {
+        let frames = streams_rx.recv().await.unwrap();
+        send_started(&frames, "exec-db-delete-race");
+        frames
+    });
+    let execution = execution.unwrap();
+    let wait_task = tokio::spawn(async move { execution.wait().await });
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Transition persisted box (with lock_id) to Stopped while handle keeps it in active_boxes_by_id.
+    {
+        let mut state = box_impl.state.write();
+        assert!(state.lock_id.is_some());
+        state.set_status(BoxStatus::Stopped);
+        state.set_pid(None);
+        runtime.box_manager.save_box(&box_id, &state).unwrap();
+    }
+
+    // Simulate concurrent force-remove having deleted the DB row before finishing exec tokens.
+    runtime.box_manager.remove_box(&box_id).unwrap();
+
+    // Concurrent non-force remove must treat the persisted box as NotFound and not steal the token.
+    let err = runtime
+        .remove_box(&box_id, false)
+        .expect_err("persisted box missing from DB must return NotFound");
+    assert!(
+        matches!(err, BoxliteError::NotFound(_)),
+        "expected NotFound, got {err:?}"
+    );
+
+    // Force-remove resuming at finish_removed_box_state must still cancel the in-flight exec wait.
+    server.abort();
+    drop(frames);
+    runtime.finish_removed_box_state(&box_id, box_impl.config.name.as_deref(), true);
+
+    let result = tokio::time::timeout(Duration::from_secs(2), wait_task)
+        .await
+        .expect("exec.wait() must terminate immediately when force-remove finishes exec tokens")
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.exit_code, -1);
+    assert_eq!(result.error_message, None);
 }

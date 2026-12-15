@@ -192,8 +192,10 @@ pub struct SynchronizedState {
     /// Cache of active BoxImpl instances by name (only for named boxes).
     active_boxes_by_name: HashMap<String, Weak<crate::litebox::box_impl::BoxImpl>>,
     /// Per-box parent cancellation tokens for execution operations.
-    /// Cancelled only on confirmed box removal so in-flight execution waits
-    /// terminate immediately even after all `LiteBox` handles are dropped.
+    /// Cancelled on confirmed force removal so in-flight execution waits terminate
+    /// immediately even after all `LiteBox` handles are dropped; non-force removals
+    /// (including natural-exit auto-removal) drop the map entry without cancelling
+    /// so buffered output and exit status can drain.
     box_exec_tokens: HashMap<BoxID, CancellationToken>,
 }
 
@@ -1203,6 +1205,11 @@ impl RuntimeImpl {
         if let Some(box_impl) = box_impl {
             // Box exists in-memory only (not yet started/persisted)
             let state = box_impl.state.read();
+            if state.lock_id.is_some() {
+                // Persisted box missing from DB: a concurrent removal already deleted the DB row
+                // and owns cleanup and exec token termination.
+                return Err(BoxliteError::NotFound(id.to_string()));
+            }
             if state.status.is_active() && !force {
                 return Err(BoxliteError::InvalidState(format!(
                     "cannot remove active box {} (status: {:?}). Use force=true to stop first",
@@ -1232,9 +1239,8 @@ impl RuntimeImpl {
                 self.gc_removed_box_base(id, &base_id);
             }
 
-            // Invalidate cache (removes from in-memory maps)
-            self.invalidate_box_impl(id, box_impl.config.name.as_deref());
-            self.cancel_box_exec_tokens(id);
+            // Invalidate cache and finish exec tokens atomically
+            self.finish_removed_box_state(id, box_impl.config.name.as_deref(), force);
 
             // Delete box directory + its socket binding symlink
             box_impl.config.sockets().remove();
@@ -1376,9 +1382,9 @@ impl RuntimeImpl {
             }
         }
 
-        // Remove from BoxManager (database-first)
+        // Remove from BoxManager (database-first), then invalidate cache and finish exec tokens atomically
         self.box_manager.remove_box(id)?;
-        self.cancel_box_exec_tokens(id);
+        self.finish_removed_box_state(id, config.name.as_deref(), force);
 
         // 1. Remove all base disk refs for this box (returns affected base IDs for GC)
         let affected_base_ids = self
@@ -1415,8 +1421,6 @@ impl RuntimeImpl {
             );
         }
 
-        // Invalidate cache
-        self.invalidate_box_impl(id, config.name.as_deref());
         self.free_box_locks(lock_id);
 
         tracing::info!(box_id = %id, "Removed box");
@@ -2018,10 +2022,25 @@ impl RuntimeImpl {
         tracing::trace!(box_id = %box_id, name = ?box_name, "Invalidated BoxImpl cache");
     }
 
-    /// Cancel and remove all execution shutdown tokens for a box after confirmed removal.
-    pub(crate) fn cancel_box_exec_tokens(&self, box_id: &BoxID) {
-        let mut sync = self.sync_state.write().unwrap();
-        if let Some(token) = sync.box_exec_tokens.remove(box_id) {
+    /// Invalidate cached `BoxImpl` entries and remove the box's execution shutdown token
+    /// under a single `sync_state` write lock, cancelling the token after releasing the lock
+    /// when `cancel` is true.
+    pub(crate) fn finish_removed_box_state(
+        &self,
+        box_id: &BoxID,
+        box_name: Option<&str>,
+        cancel: bool,
+    ) {
+        let token = {
+            let mut sync = self.sync_state.write().unwrap();
+            sync.active_boxes_by_id.remove(box_id);
+            if let Some(name) = box_name {
+                sync.active_boxes_by_name.remove(name);
+            }
+            sync.box_exec_tokens.remove(box_id)
+        };
+        tracing::trace!(box_id = %box_id, name = ?box_name, "Invalidated BoxImpl cache");
+        if cancel && let Some(token) = token {
             token.cancel();
         }
     }
