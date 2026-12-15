@@ -33,17 +33,17 @@ func (i *UploadIncarnation) LockCommit() func() {
 // PrepareFileUpload resolves the current box handle while serialized with
 // checkpoint and lifecycle operations and returns a lease for this VM incarnation.
 func (c *Client) PrepareFileUpload(ctx context.Context, boxID string) (*sdk.Box, *UploadIncarnation, error) {
-	c.mu.RLock()
-	closed := c.uploadAdmissionsClosed
-	c.mu.RUnlock()
-	if closed {
-		return nil, nil, &sdk.Error{Code: sdk.ErrStopped, Message: "runner is shutting down"}
+	if err := c.checkUploadAdmissionsOpen(); err != nil {
+		return nil, nil, err
 	}
 	operation, err := c.lockCheckpointTarget(ctx, boxID)
 	if err != nil {
 		return nil, nil, err
 	}
 	defer operation.Close()
+	if err := c.checkUploadAdmissionsOpen(); err != nil {
+		return nil, nil, err
+	}
 	fetchBox := c.getOrFetchBox
 	if c.uploadBoxFetcher != nil {
 		fetchBox = c.uploadBoxFetcher
@@ -53,6 +53,11 @@ func (c *Client) PrepareFileUpload(ctx context.Context, boxID string) (*sdk.Box,
 			return nil, nil, err
 		}
 		if info.State != sdk.StateRunning {
+			if info.State != sdk.StatePaused {
+				c.mu.Lock()
+				c.revokeFileUploadLocked(boxID)
+				c.mu.Unlock()
+			}
 			return nil, nil, &sdk.Error{Code: sdk.ErrStopped, Message: fmt.Sprintf("box %s is %s", boxID, info.State)}
 		}
 	}
@@ -79,6 +84,16 @@ func (c *Client) PrepareFileUpload(ctx context.Context, boxID string) (*sdk.Box,
 	incarnation := &UploadIncarnation{box: box, live: live, cancel: cancel}
 	c.uploadIncarnations[boxID] = incarnation
 	return box, incarnation, nil
+}
+
+func (c *Client) checkUploadAdmissionsOpen() error {
+	c.mu.RLock()
+	closed := c.uploadAdmissionsClosed
+	c.mu.RUnlock()
+	if closed {
+		return &sdk.Error{Code: sdk.ErrStopped, Message: "runner is shutting down"}
+	}
+	return nil
 }
 
 func (c *Client) closeUploadIncarnationsLocked() {

@@ -623,3 +623,236 @@ func TestStopAndCheckpointRecoveryRemoveRevokeIncarnation(t *testing.T) {
 		t.Fatalf("PrepareFileUpload must reject new admissions after Close with ErrStopped, got %v", err)
 	}
 }
+
+func TestPrepareFileUploadRevokesStaleLeaseOnStoppedButPreservesPaused(t *testing.T) {
+	t.Run("stopped VM revokes stale lease without evicting handle", func(t *testing.T) {
+		var status atomic.Value
+		status.Store("running")
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			curStatus := status.Load().(string)
+			switch {
+			case r.Method == http.MethodGet && (r.URL.Path == "/v1/default/boxes" || r.URL.Path == "/v1/boxes"):
+				_, _ = io.WriteString(w, `{"boxes":[{"box_id":"native-1","name":"box-1","status":"`+curStatus+`","image":"alpine:latest","cpus":1,"memory_mib":128,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"}]}`)
+			case r.Method == http.MethodGet:
+				_, _ = io.WriteString(w, `{"box_id":"native-1","name":"box-1","status":"`+curStatus+`","image":"alpine:latest","cpus":1,"memory_mib":128,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"}`)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = io.WriteString(w, `{"error":{"code":"not_found","message":"unexpected path"}}`)
+			}
+		}))
+		defer server.Close()
+
+		rt, err := sdk.NewRest(sdk.BoxliteRestOptions{URL: server.URL})
+		if err != nil {
+			t.Fatal(err)
+		}
+		client := &Client{
+			runtime: rt,
+			homeDir: t.TempDir(),
+			logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
+			boxes:   make(map[string]*sdk.Box),
+		}
+		defer client.Close()
+
+		bx, lease, err := client.PrepareFileUpload(context.Background(), "box-1")
+		if err != nil {
+			t.Fatalf("initial PrepareFileUpload: %v", err)
+		}
+
+		status.Store("stopped")
+		if _, _, err := client.PrepareFileUpload(context.Background(), "box-1"); !sdk.IsStopped(err) {
+			t.Fatalf("PrepareFileUpload on stopped box: got %v, want sdk.IsStopped", err)
+		}
+		if !errors.Is(lease.Context().Err(), context.Canceled) {
+			t.Fatalf("stale lease must be canceled when VM stops, got %v", lease.Context().Err())
+		}
+		client.mu.RLock()
+		cached := client.boxes["box-1"]
+		client.mu.RUnlock()
+		if cached != bx {
+			t.Fatalf("client.boxes[box-1] = %p, want %p (must not evict handle)", cached, bx)
+		}
+	})
+
+	t.Run("paused VM rejects new admission without revoking existing lease", func(t *testing.T) {
+		var status atomic.Value
+		status.Store("running")
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			curStatus := status.Load().(string)
+			switch {
+			case r.Method == http.MethodGet && (r.URL.Path == "/v1/default/boxes" || r.URL.Path == "/v1/boxes"):
+				_, _ = io.WriteString(w, `{"boxes":[{"box_id":"native-1","name":"box-1","status":"`+curStatus+`","image":"alpine:latest","cpus":1,"memory_mib":128,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"}]}`)
+			case r.Method == http.MethodGet:
+				_, _ = io.WriteString(w, `{"box_id":"native-1","name":"box-1","status":"`+curStatus+`","image":"alpine:latest","cpus":1,"memory_mib":128,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"}`)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = io.WriteString(w, `{"error":{"code":"not_found","message":"unexpected path"}}`)
+			}
+		}))
+		defer server.Close()
+
+		rt, err := sdk.NewRest(sdk.BoxliteRestOptions{URL: server.URL})
+		if err != nil {
+			t.Fatal(err)
+		}
+		client := &Client{
+			runtime: rt,
+			homeDir: t.TempDir(),
+			logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
+			boxes:   make(map[string]*sdk.Box),
+		}
+		defer client.Close()
+
+		_, lease, err := client.PrepareFileUpload(context.Background(), "box-1")
+		if err != nil {
+			t.Fatalf("initial PrepareFileUpload: %v", err)
+		}
+
+		status.Store("paused")
+		if _, _, err := client.PrepareFileUpload(context.Background(), "box-1"); !sdk.IsStopped(err) {
+			t.Fatalf("PrepareFileUpload on paused box: got %v, want sdk.IsStopped", err)
+		}
+		if lease.Context().Err() != nil {
+			t.Fatalf("existing lease must remain live when VM is temporarily paused, got %v", lease.Context().Err())
+		}
+	})
+}
+
+type lockWaitSignalContext struct {
+	context.Context
+	once    sync.Once
+	waiting chan struct{}
+}
+
+func newLockWaitSignalContext(parent context.Context) *lockWaitSignalContext {
+	return &lockWaitSignalContext{
+		Context: parent,
+		waiting: make(chan struct{}),
+	}
+}
+
+func (c *lockWaitSignalContext) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.waiting) })
+	return c.Context.Done()
+}
+
+func TestPrepareFileUploadRejectsShutdownAfterCheckpointLockWait(t *testing.T) {
+	t.Run("client close", func(t *testing.T) {
+		var boxInfoCalls atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			boxInfoCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"box_id":"native-1","name":"box-1","status":"running","image":"alpine:latest","cpus":1,"memory_mib":128,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"}`)
+		}))
+		defer server.Close()
+
+		rt, err := sdk.NewRest(sdk.BoxliteRestOptions{URL: server.URL})
+		if err != nil {
+			t.Fatal(err)
+		}
+		client := &Client{
+			runtime: rt,
+			homeDir: t.TempDir(),
+			logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
+			boxes:   make(map[string]*sdk.Box),
+		}
+
+		lease, err := client.checkpointOperations().Lock(context.Background(), "box-1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer lease.Close()
+
+		ctx := newLockWaitSignalContext(context.Background())
+		errCh := make(chan error, 1)
+		go func() {
+			_, _, err := client.PrepareFileUpload(ctx, "box-1")
+			errCh <- err
+		}()
+
+		select {
+		case err := <-errCh:
+			t.Fatalf("PrepareFileUpload returned before checkpoint lock wait: %v", err)
+		case <-ctx.waiting:
+		case <-time.After(time.Second):
+			t.Fatal("PrepareFileUpload did not enter checkpoint lock wait")
+		}
+
+		if err := client.Close(); err != nil {
+			t.Fatalf("client.Close: %v", err)
+		}
+		if err := lease.Close(); err != nil {
+			t.Fatalf("lease.Close: %v", err)
+		}
+
+		select {
+		case err := <-errCh:
+			if !sdk.IsStopped(err) {
+				t.Fatalf("PrepareFileUpload after Close while waiting on checkpoint lock: got %v, want sdk.IsStopped", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("PrepareFileUpload did not finish after checkpoint lock release")
+		}
+
+		if boxInfoCalls.Load() != 0 {
+			t.Fatalf("nativeBoxInfo/fetchBox must not be called when runner closed during lock wait, got %d HTTP calls", boxInfoCalls.Load())
+		}
+	})
+
+	t.Run("uploadBoxFetcher count", func(t *testing.T) {
+		var fetchCalls atomic.Int32
+		box := &sdk.Box{}
+		client := &Client{
+			homeDir: t.TempDir(),
+			boxes:   map[string]*sdk.Box{"box-1": box},
+			uploadBoxFetcher: func(context.Context, string) (*sdk.Box, error) {
+				fetchCalls.Add(1)
+				return box, nil
+			},
+		}
+
+		lease, err := client.checkpointOperations().Lock(context.Background(), "box-1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer lease.Close()
+
+		ctx := newLockWaitSignalContext(context.Background())
+		errCh := make(chan error, 1)
+		go func() {
+			_, _, err := client.PrepareFileUpload(ctx, "box-1")
+			errCh <- err
+		}()
+
+		select {
+		case err := <-errCh:
+			t.Fatalf("PrepareFileUpload returned before checkpoint lock wait: %v", err)
+		case <-ctx.waiting:
+		case <-time.After(time.Second):
+			t.Fatal("PrepareFileUpload did not enter checkpoint lock wait")
+		}
+
+		client.mu.Lock()
+		client.uploadAdmissionsClosed = true
+		client.mu.Unlock()
+
+		if err := lease.Close(); err != nil {
+			t.Fatalf("lease.Close: %v", err)
+		}
+
+		select {
+		case err := <-errCh:
+			if !sdk.IsStopped(err) {
+				t.Fatalf("PrepareFileUpload after uploadAdmissionsClosed while waiting on checkpoint lock: got %v, want sdk.IsStopped", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("PrepareFileUpload did not finish after checkpoint lock release")
+		}
+
+		if fetchCalls.Load() != 0 {
+			t.Fatalf("uploadBoxFetcher must not be called when runner closed during lock wait, got %d calls", fetchCalls.Load())
+		}
+	})
+}

@@ -58,9 +58,23 @@ func bindBoxUploadTarget(
 		lifetime:   lifetime,
 		lockCommit: lockCommit,
 		copy: func(ctx context.Context, stream io.Reader) error {
-			return box.CopyInStream(ctx, path, stream, boxlite.WithCopyOverwrite(overwrite))
+			if lifetime != nil && lifetime.Err() != nil {
+				return errUploadBoxStopped
+			}
+			copyCtx := ctx
+			if lifetime != nil {
+				var cancel context.CancelFunc
+				copyCtx, cancel = context.WithCancel(ctx)
+				defer cancel()
+				stop := context.AfterFunc(lifetime, cancel)
+				defer stop()
+			}
+			return box.CopyInStream(copyCtx, path, stream, boxlite.WithCopyOverwrite(overwrite))
 		},
 		checkLive: func(ctx context.Context) error {
+			if lifetime != nil && lifetime.Err() != nil {
+				return errUploadBoxStopped
+			}
 			current, err := box.Info(ctx)
 			if boxlite.IsNotFound(err) || boxlite.IsStopped(err) {
 				return errUploadBoxStopped

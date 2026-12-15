@@ -223,4 +223,100 @@ func TestBindBoxUploadTargetChecksLiveIncarnation(t *testing.T) {
 			t.Fatalf("copy forwarded (%q, %q, opts=%d), want (%q, %q, opts=1)", box.copiedPath, box.copiedBytes, box.copiedOptionCnt, "/workspace/out", "payload")
 		}
 	})
+
+	t.Run("checkLive rejects canceled lifetime even when box Info matches", func(t *testing.T) {
+		box := &stubUploadBox{
+			info: func(context.Context) (*boxlite.BoxInfo, error) {
+				return &boxlite.BoxInfo{State: boxlite.StateRunning, PID: 42, StartedAt: startedAt}, nil
+			},
+		}
+		lifetime, cancelLifetime := context.WithCancel(context.Background())
+		target, err := bindBoxUploadTarget(context.Background(), box, lifetime, nil, "/workspace/out", true)
+		if err != nil {
+			t.Fatalf("bindBoxUploadTarget: %v", err)
+		}
+		cancelLifetime()
+
+		if err := target.checkLive(context.Background()); !errors.Is(err, errUploadBoxStopped) {
+			t.Fatalf("checkLive after lifetime cancel: got %v, want errUploadBoxStopped", err)
+		}
+	})
+
+	t.Run("copy rejects canceled lifetime without calling CopyInStream", func(t *testing.T) {
+		var copyCalls int
+		box := &stubUploadBox{
+			info: func(context.Context) (*boxlite.BoxInfo, error) {
+				return &boxlite.BoxInfo{State: boxlite.StateRunning, PID: 42, StartedAt: startedAt}, nil
+			},
+			copyIn: func(context.Context, string, io.Reader, ...boxlite.CopyInOption) error {
+				copyCalls++
+				return nil
+			},
+		}
+		lifetime, cancelLifetime := context.WithCancel(context.Background())
+		target, err := bindBoxUploadTarget(context.Background(), box, lifetime, nil, "/workspace/out", true)
+		if err != nil {
+			t.Fatalf("bindBoxUploadTarget: %v", err)
+		}
+		cancelLifetime()
+
+		if err := target.copy(context.Background(), strings.NewReader("payload")); !errors.Is(err, errUploadBoxStopped) {
+			t.Fatalf("copy after lifetime cancel: got %v, want errUploadBoxStopped", err)
+		}
+		if copyCalls != 0 {
+			t.Fatalf("CopyInStream called %d times after lifetime cancel, want 0", copyCalls)
+		}
+	})
+
+	t.Run("canceling lifetime mid-copy cancels CopyInStream context", func(t *testing.T) {
+		copyStarted := make(chan struct{})
+		copyCtxDone := make(chan error, 1)
+		box := &stubUploadBox{
+			info: func(context.Context) (*boxlite.BoxInfo, error) {
+				return &boxlite.BoxInfo{State: boxlite.StateRunning, PID: 42, StartedAt: startedAt}, nil
+			},
+			copyIn: func(ctx context.Context, _ string, _ io.Reader, _ ...boxlite.CopyInOption) error {
+				close(copyStarted)
+				<-ctx.Done()
+				copyCtxDone <- ctx.Err()
+				return ctx.Err()
+			},
+		}
+		lifetime, cancelLifetime := context.WithCancel(context.Background())
+		target, err := bindBoxUploadTarget(context.Background(), box, lifetime, nil, "/workspace/out", true)
+		if err != nil {
+			t.Fatalf("bindBoxUploadTarget: %v", err)
+		}
+
+		copyErrCh := make(chan error, 1)
+		go func() {
+			copyErrCh <- target.copy(context.Background(), strings.NewReader("payload"))
+		}()
+
+		select {
+		case <-copyStarted:
+		case <-time.After(time.Second):
+			t.Fatal("CopyInStream did not start")
+		}
+
+		cancelLifetime()
+
+		select {
+		case ctxErr := <-copyCtxDone:
+			if !errors.Is(ctxErr, context.Canceled) {
+				t.Fatalf("CopyInStream ctx.Err() = %v, want context.Canceled", ctxErr)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("CopyInStream context was not canceled when lifetime was canceled mid-copy")
+		}
+
+		select {
+		case err := <-copyErrCh:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("target.copy returned %v, want context.Canceled", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("target.copy did not return after lifetime cancel")
+		}
+	})
 }
