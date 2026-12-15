@@ -322,6 +322,13 @@ describe('BoxliteWsProxyService', () => {
     expect(root?.status.message).toBe('box not commercially admitted')
   })
 
+  it('reports pool acquisition timeout during Box lookup as a database outage', async () => {
+    const h = buildAuthHarness()
+    admitWriteKey(h)
+    h.boxService.findOneByIdOrName.mockRejectedValue(new Error('timeout exceeded when trying to connect'))
+    await expectUpgradeRefusal(h, 503, 'database_error')
+  })
+
   it('does not upgrade the websocket when strict AutoResume fails', async () => {
     const harness = buildAuthHarness()
     const { autoResume } = harness
@@ -464,6 +471,12 @@ describe('BoxliteWsProxyService', () => {
     // A JWT is never an API key: no Redis read and no PostgreSQL miss before the JWT path.
     expect(redisGet).not.toHaveBeenCalledWith(expect.stringMatching(/^api-key:validation:/))
     expect(apiKeyService.getApiKeyByValue).not.toHaveBeenCalled()
+  })
+
+  it('reports temporary signing key DNS failures as an attach outage', async () => {
+    const { service, jwtStrategy } = buildAuthHarness()
+    jwtStrategy.verifyToken.mockRejectedValue(Object.assign(new Error('DNS'), { code: 'EAI_AGAIN' }))
+    await expect(service.authenticate(authRequest(jwt), jwtTenant)).rejects.toMatchObject({ status: 503 })
   })
 
   it('rejects invalid JWT bearer tokens for websocket attach', async () => {
@@ -778,8 +791,8 @@ describe('BoxliteWsProxyService', () => {
         return { socket, req, proxyReqWs }
       }
 
-      async function startHandshake() {
-        const { socket, req, proxyReqWs } = await handOff(buildAuthHarness())
+      async function startHandshake(harness = buildAuthHarness()) {
+        const { socket, req, proxyReqWs } = await handOff(harness)
         const proxyReq = fakeProxyReq()
         proxyReqWs(proxyReq as never, req, socket as never, {} as never, Buffer.alloc(0))
         return { socket, proxyReq }
@@ -858,6 +871,20 @@ describe('BoxliteWsProxyService', () => {
         }
       })
 
+      it('reports the recorded Box failure when the Runner lost the Box during attach', async () => {
+        const h = buildAuthHarness()
+        h.boxService.findOneByIdOrName.mockResolvedValue({
+          id: 'box-uuid',
+          runnerId: 'runner-1',
+          autoResume: false,
+          state: 'error',
+          failureCode: 'engine_unavailable',
+        })
+        const { socket, proxyReq } = await startHandshake(h)
+        proxyReq.emit('response', { statusCode: 502, headers: { 'x-boxlite-error-code': 'upstream_unavailable' } })
+        expect(expectRefusal(socket, 503, 'engine_unavailable').boxId).toBe('box-uuid')
+      })
+
       it('answers a Runner connection timeout before closing', async () => {
         const { socket, proxyReq } = await startHandshake()
         proxyReq.emit('error', Object.assign(new Error('connect ETIMEDOUT'), { code: 'ETIMEDOUT' }))
@@ -914,7 +941,15 @@ describe('BoxliteWsProxyService', () => {
         // After the upgrade Node marks the request destroyed, so only its two sockets end the connection.
         const sockets: Socket[] = []
         try {
-          const { socket, proxyReq } = await requestRunner(buildAuthHarness(), (runner.address() as AddressInfo).port)
+          const harness = buildAuthHarness()
+          harness.boxService.findOneByIdOrName.mockResolvedValue({
+            id: 'box-uuid',
+            runnerId: 'runner-1',
+            autoResume: false,
+            state: 'error',
+            failureCode: 'internal',
+          })
+          const { socket, proxyReq } = await requestRunner(harness, (runner.address() as AddressInfo).port)
           const [runnerSocket] = await once(runner, 'connection')
           sockets.push(runnerSocket)
           runnerSocket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n')

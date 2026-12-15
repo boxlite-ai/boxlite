@@ -71,12 +71,7 @@ const (
 // platform's failure to whoever asks why.
 var ErrBoxMissing = fmt.Errorf("box missing from runner: %w", errdefs.ErrNotFound)
 
-// FailureCode is what a failed box job says about who can fix it. The
-// runtime's typed errors name the caller's part, and so does a full disk the
-// runtime reported: that is the box's own quota. A write the runner itself
-// made running out of space is the runner's disk instead. A box the runner
-// lost, a job out of time and a runtime that closed are the platform's.
-// Anything else names nothing.
+// FailureCode distinguishes host storage failures from the Box's own quota.
 func FailureCode(err error) string {
 	if err == nil {
 		return ""
@@ -97,6 +92,11 @@ func FailureCode(err error) string {
 		switch runtimeErr.Code {
 		case sdkboxlite.ErrEngine:
 			return CodeEngineUnavailable
+		case sdkboxlite.ErrStorage:
+			// The FFI preserves the host storage class but renders ENOSPC as text.
+			if strings.Contains(strings.ToLower(runtimeErr.Message), syscall.ENOSPC.Error()) {
+				return CodeEngineUnavailable
+			}
 		case sdkboxlite.ErrResourceExhausted:
 			return CodeResourceExhausted
 		}

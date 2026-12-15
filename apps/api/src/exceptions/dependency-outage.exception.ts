@@ -83,15 +83,20 @@ export function isUnreachable(error: unknown): boolean {
   return SOCKET_OUTAGE.test(reportedBy(error).code)
 }
 
+// pg-pool rejects queued acquisitions with a plain Error without a SQLSTATE.
+function isPoolTimeout(error: unknown): boolean {
+  return error instanceof Error && error.message === 'timeout exceeded when trying to connect'
+}
+
 /** Use when the caller knows the operation failed in Postgres. */
 export function isPostgresOutage(error: unknown): boolean {
   const { code } = reportedBy(error)
-  return SOCKET_OUTAGE.test(code) || POSTGRES_OUTAGE.test(code)
+  return SOCKET_OUTAGE.test(code) || POSTGRES_OUTAGE.test(code) || isPoolTimeout(error)
 }
 
 export function reportedOutage(error: unknown): 'database_error' | 'upstream_unavailable' | undefined {
   if (error instanceof TypeORMError) return isPostgresOutage(error) ? 'database_error' : undefined
   const { name, code } = reportedBy(error)
-  if (POSTGRES_OUTAGE.test(code)) return 'database_error'
+  if (POSTGRES_OUTAGE.test(code) || isPoolTimeout(error)) return 'database_error'
   return REDIS_OUTAGE.test(name) || SOCKET_OUTAGE.test(code) ? 'upstream_unavailable' : undefined
 }

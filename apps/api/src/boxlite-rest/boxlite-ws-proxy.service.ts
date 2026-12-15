@@ -41,6 +41,8 @@ import { OrganizationAccessCache } from '../organization/services/organization-a
 import { RunnerProxyAgents } from './runner-proxy-agents'
 import { SystemRole } from '../user/enums/system-role.enum'
 import type { ApiKey } from '../api-key/api-key.entity'
+import { BoxState } from '../box/enums/box-state.enum'
+import { BoxReadinessError, type BoxFailure } from '../box/errors/box-readiness.error'
 import { BoxService } from '../box/services/box.service'
 import { isBoxCommerciallyAdmitted } from '../box/utils/box-admission.util'
 import { RunnerService } from '../box/services/runner.service'
@@ -60,6 +62,7 @@ import { startRunnerConnectionInstrumentation } from './runner-connection-teleme
 type RunnerUpgradeRequest = IncomingMessage & {
   __boxliteRunner?: Runner
   __boxliteRunnerBoxId?: string
+  __boxliteFailedBox?: BoxFailure & { id: string }
   __boxliteAttachAudit?: AttachAuditSession
   __boxliteAttachHandshake?: AttachHandshake
   __boxliteExecutionId?: string
@@ -81,12 +84,22 @@ type AttachRefusal = { status: number; error: AttachError; retryAfter?: number }
 
 const internalError = { message: 'An unexpected error occurred.', code: 'internal' }
 
-function respondToRunnerWsError(response: IncomingMessage, socket: Socket): void {
+function respondToRunnerWsError(
+  response: IncomingMessage,
+  socket: Socket,
+  failedBox?: RunnerUpgradeRequest['__boxliteFailedBox'],
+): void {
   const rawStatus = response.statusCode ?? 502
   const headerCode = response.headers['x-boxlite-error-code']
   const headerRetryAfter = parseRetryAfterSeconds(response.headers['retry-after'])
   const finish = (bodyCode?: unknown, bodyMessage?: string) => {
-    const { status, code } = runnerResponseError(rawStatus, headerCode ?? bodyCode)
+    const reportedCode = headerCode ?? bodyCode
+    if (failedBox && rawStatus === 502 && reportedCode === 'upstream_unavailable') {
+      const refusal = attachRefusal(new BoxReadinessError(failedBox, failedBox.id))
+      respondAndClose(socket, refusal.status, refusal.error, refusal.retryAfter)
+      return
+    }
+    const { status, code } = runnerResponseError(rawStatus, reportedCode)
     const retryAfter = transientRetryAfterSeconds(status, code, headerRetryAfter)
     const fallback =
       code === 'not_found' ? 'Execution not found' : (STATUS_CODES[status] ?? 'Runner refused WebSocket upgrade')
@@ -296,7 +309,7 @@ export class BoxliteWsProxyService {
             proxyReq.once('response', onResponse)
             proxyReq.once('upgrade', onUpgrade)
             proxyReq.prependOnceListener('response', (response: IncomingMessage) => {
-              respondToRunnerWsError(response, socket)
+              respondToRunnerWsError(response, socket, upgradeReq.__boxliteFailedBox)
             })
             propagation.inject(handshake.ctx, {}, { set: (_carrier, key, value) => proxyReq.setHeader(key, value) })
           }
@@ -543,6 +556,9 @@ export class BoxliteWsProxyService {
       if (box.autoResume) {
         await context.with(lookup.ctx, () => this.autoResume.ensureReady(box, auth.organization, undefined, timing))
         if (socket.destroyed) return
+      } else if (box.state === BoxState.ERROR) {
+        // The Runner may still have a live session. Only use the cause if it refuses the upgrade.
+        upgradeReq.__boxliteFailedBox = box
       }
       // Opening a WS attach is user activity,
       // so the autostop cron does not reap a session that's still connected.
@@ -657,7 +673,10 @@ export class BoxliteWsProxyService {
     if (!this.jwtStrategy || !urlTenant || urlTenant === 'default') return null
     const verified = await this.jwtStrategy.verifyToken(token).catch((error: unknown) => {
       const { code } = reportedBy(error)
-      if (isUnreachable(error) || ['ERR_JWKS_TIMEOUT', 'ERR_JWKS_INVALID', 'ERR_JOSE_GENERIC'].includes(code)) {
+      if (
+        isUnreachable(error) ||
+        ['EAI_AGAIN', 'ERR_JWKS_TIMEOUT', 'ERR_JWKS_INVALID', 'ERR_JOSE_GENERIC'].includes(code)
+      ) {
         throw new ServiceUnavailableException('The JWT verification provider is unavailable')
       }
       if (code === 'ERR_JOSE_ALG_NOT_ALLOWED' || /^ERR_(JWS_|JWT_|JWKS_NO_MATCHING_KEY)/.test(code)) return undefined

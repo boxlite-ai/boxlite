@@ -13,12 +13,12 @@ import {
 } from '@nestjs/common'
 import { PassportStrategy } from '@nestjs/passport'
 import { ExtractJwt, Strategy } from 'passport-jwt'
-import { JwksError, passportJwtSecret } from 'jwks-rsa'
+import { JwksError, JwksRateLimitError, passportJwtSecret } from 'jwks-rsa'
 import { createRemoteJWKSet, JWTPayload, jwtVerify } from 'jose'
 import { UserService } from '../user/user.service'
 import { AuthContext } from '../common/interfaces/auth-context.interface'
 import { Request } from 'express'
-import { isUnreachable } from '../exceptions/dependency-outage.exception'
+import { isUnreachable, reportedBy } from '../exceptions/dependency-outage.exception'
 import { CustomHeaders } from '../common/constants/header.constants'
 import { LoginEventRecorder } from './login-event.recorder'
 import { TypedConfigService } from '../config/typed-config.service'
@@ -61,7 +61,11 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
         handleSigningKeyError: (error, cb) => {
           if (error?.name === 'SigningKeyNotFoundError') return cb(null)
           cb(
-            error instanceof JwksError || error instanceof SyntaxError || isUnreachable(error)
+            error instanceof JwksError ||
+              error instanceof JwksRateLimitError ||
+              error instanceof SyntaxError ||
+              reportedBy(error).code === 'EAI_AGAIN' ||
+              isUnreachable(error)
               ? new ServiceUnavailableException({
                   message: 'The identity provider is unavailable.',
                   code: 'upstream_unavailable',

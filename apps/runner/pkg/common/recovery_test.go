@@ -36,6 +36,7 @@ func TestErrorCodeProvenance(t *testing.T) {
 		{ErrBoxMissing, "engine_unavailable", false},
 		{errors.New("write /data/file: disk quota exceeded"), "resource_exhausted", true},
 		{runnerDisk, "engine_unavailable", true},
+		{&sdkboxlite.Error{Code: sdkboxlite.ErrStorage, Message: "Failed to write manifest to /cache/manifest: No space left on device (os error 28)"}, "engine_unavailable", true},
 		{&sdkboxlite.Error{Code: sdkboxlite.ErrInvalidState, Message: "box is already started"}, "invalid_state", false},
 		{&sdkboxlite.Error{Code: sdkboxlite.ErrInvalidArgument, Message: "cpu quota must be positive"}, "invalid_argument", false},
 		{fmt.Errorf("invalid box id %q: %w", "../esc", errdefs.ErrInvalidArgument), "invalid_argument", false},

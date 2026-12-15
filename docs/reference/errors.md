@@ -36,6 +36,9 @@ resource before trying again. Temporary dependency outages carry `Retry-After`.
 
 When start, resume, command execution or attach fails because the Box is in
 the error state, the recorded cause determines the response.
+With auto-resume disabled, attach still tries the assigned Runner because a
+live session can survive a Box failure. If the Runner reports the Box missing,
+attach returns the recorded Box failure. A missing execution still returns `404`.
 
 | Recorded cause                                                                 | Status | `code`               | What to do                                        |
 | ------------------------------------------------------------------------------ | ------ | -------------------- | ------------------------------------------------- |
