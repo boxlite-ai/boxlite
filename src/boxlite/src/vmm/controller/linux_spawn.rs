@@ -347,11 +347,16 @@ mod arch {
             expected = expected.max(d + 1);
             gap
         });
+        let box_id = plan
+            .cgroup_dir
+            .as_deref()
+            .and_then(|dir| dir.file_name())
+            .and_then(|id| id.to_str());
         let cg_fd = plan.cgroup_dir.as_ref().and_then(|dir| {
             let cd = CString::new(dir.as_os_str().as_bytes()).ok()?;
             let r = unsafe { open_at(cd.as_ptr(), O_PATH | O_DIRECTORY | O_CLOEXEC, 0) };
             if r < 0 {
-                tracing::debug!(dir = %dir.display(), errno = (-r) as i32, "open cgroup failed");
+                tracing::warn!(box_id, dir = %dir.display(), errno = (-r) as i32, "open cgroup failed");
                 None
             } else {
                 Some(unsafe { OwnedFd::from_raw_fd(r as i32) })
@@ -413,6 +418,7 @@ mod arch {
         drop((sigmask, stdin_r, devnull, stderr_src, tmp_fds, cg_fd, stack));
         if let Some(e) = cgroup_retry_errno {
             tracing::warn!(
+                box_id,
                 errno = e,
                 "clone3(CLONE_INTO_CGROUP) failed; retried without cgroup"
             );
@@ -441,6 +447,9 @@ mod arch {
                 "child {stage_name}: {}",
                 os_err(errno)
             )));
+        }
+        if args.flags & CLONE_INTO_CGROUP != 0 {
+            tracing::info!(box_id, pid, "Process joined cgroup");
         }
         Ok(NoForkOutcome::Spawned {
             pid: pid as u32,
