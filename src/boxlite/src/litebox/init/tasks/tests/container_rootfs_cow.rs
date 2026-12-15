@@ -3,7 +3,7 @@ use super::{
     run_container_rootfs,
 };
 use crate::db::Database;
-use crate::disk::DiskFormat;
+use crate::disk::{DiskFormat, read_backing_file_path};
 use crate::images::test_support::{registry_answering, registry_serving, seed_cached_build};
 use crate::images::{ImageDiskManager, ImageManager};
 use crate::runtime::layout::{BoxFilesystemLayout, FsLayoutConfig};
@@ -165,4 +165,69 @@ async fn run_container_rootfs_offloads_cow_disk_creation() {
     assert!(disk.path().exists());
     assert!(resolved.is_some());
     let _ = disk.leak();
+}
+
+#[test]
+fn create_cow_disk_replaces_stale_disk_with_new_base() {
+    let dir = tempfile::tempdir().unwrap();
+    let base_v1_raw = dir.path().join("base_v1.qcow2");
+    let base_v2_raw = dir.path().join("base_v2.qcow2");
+    std::fs::write(&base_v1_raw, vec![0u8; 64 * 1024]).unwrap();
+    std::fs::write(&base_v2_raw, vec![0u8; 64 * 1024]).unwrap();
+    let base_v1 = base_v1_raw.canonicalize().unwrap();
+    let base_v2 = base_v2_raw.canonicalize().unwrap();
+
+    let layout = BoxFilesystemLayout::new(
+        dir.path().join("box"),
+        FsLayoutConfig::without_bind_mount(),
+        false,
+    );
+    std::fs::create_dir_all(layout.root()).unwrap();
+
+    // Simulate a leftover COW disk from a failed first cold start pointing to base_v1.
+    let prep_v1 = ContainerRootfsPrepResult::DiskImage {
+        base_disk_path: base_v1.clone(),
+        disk_size: 64 * 1024,
+    };
+    let stale_disk = create_cow_disk(&prep_v1, &layout, None).unwrap();
+    let _ = stale_disk.leak();
+    assert_eq!(
+        read_backing_file_path(&layout.disk_path())
+            .unwrap()
+            .as_deref(),
+        Some(base_v1.to_str().unwrap())
+    );
+
+    // Retry with !reuse_rootfs enters create_cow_disk with base_v2 and must atomically replace it.
+    let prep_v2 = ContainerRootfsPrepResult::DiskImage {
+        base_disk_path: base_v2.clone(),
+        disk_size: 64 * 1024,
+    };
+    let rebuilt_disk = create_cow_disk(&prep_v2, &layout, None).unwrap();
+    assert_eq!(rebuilt_disk.path(), layout.disk_path());
+    assert_eq!(rebuilt_disk.format(), DiskFormat::Qcow2);
+    let _ = rebuilt_disk.leak();
+
+    assert_eq!(
+        read_backing_file_path(&layout.disk_path())
+            .unwrap()
+            .as_deref(),
+        Some(base_v2.to_str().unwrap())
+    );
+
+    let entries: Vec<_> = std::fs::read_dir(layout.disk_path().parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        entries,
+        vec![
+            layout
+                .disk_path()
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        ]
+    );
 }

@@ -1030,6 +1030,11 @@ and the shim controller:
   outstanding writes and `save_vm_state` writes to the provided temporary path
   without resuming the VM. The generic owner is registered once a production
   backend's sandbox and FFI support land.
+- **Restore delivery:** only a direct child can use the private Runtime permit.
+  A wrapped launch is refused rather than inferring whole-tree exit from the
+  launcher's PID. The controller supplies the child PID and invokes the permit
+  once with stdin still empty. The Runtime owns persistence; the controller
+  cannot roll back a claim on write failure. This does not enable the engine.
 - **`InstanceSpec.checkpoint_restore` and shim RO forwarding:**
   `InstanceSpec.checkpoint_restore: Option<PathBuf>` (`#[serde(default)]`)
   carries an optional saved vmstate file path from the host launcher into

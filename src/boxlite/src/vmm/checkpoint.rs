@@ -23,7 +23,6 @@ pub(crate) struct VmmRuntimePaths {
         allow(dead_code)
     )]
     pub(crate) vmm_socket_path: PathBuf,
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) box_tmp_dir: PathBuf,
 }
 

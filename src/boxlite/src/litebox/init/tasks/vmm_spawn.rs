@@ -18,7 +18,7 @@ use crate::runtime::options::{BoxOptions, NetworkSpec};
 use crate::runtime::rt_impl::SharedRuntimeImpl;
 use crate::runtime::types::ContainerID;
 use crate::util::find_binary;
-use crate::vmm::controller::{ShimController, VmmController, VmmHandler};
+use crate::vmm::controller::{ShimController, VmmController};
 use crate::vmm::{Entrypoint, InstanceSpec, PreparedKernel, VmmKind};
 use crate::volumes::{
     ContainerMount, ContainerVolumeManager, GuestVolumeManager, stage_single_file,
@@ -46,13 +46,14 @@ struct VmmSpawnInputs {
     outbound_revision: Option<crate::net::OutboundRevision>,
     options: BoxOptions,
     layout: BoxFilesystemLayout,
-    container_image_config: ContainerImageConfig,
+    container_image_config: Option<ContainerImageConfig>,
     prepared_kernel: Option<PreparedKernel>,
     container_disk_path: PathBuf,
     container_id: ContainerID,
     engine_kind: VmmKind,
     runtime: SharedRuntimeImpl,
     reuse_rootfs: bool,
+    checkpoint_restore: bool,
     never_started: bool,
 }
 
@@ -62,22 +63,32 @@ impl VmmSpawnInputs {
             .layout
             .clone()
             .ok_or_else(|| BoxliteError::Internal("filesystem task must run first".into()))?;
-        let container_image_config = ctx
-            .container_image_config
-            .clone()
-            .ok_or_else(|| BoxliteError::Internal("rootfs task must run first".into()))?;
-        let prepared_kernel = ctx
-            .boot_assets
-            .as_ref()
-            .ok_or_else(|| BoxliteError::Internal("boot assets task must run first".into()))?
-            .kernel
-            .clone();
-        let container_disk_path = ctx
-            .container_disk
-            .as_ref()
-            .ok_or_else(|| BoxliteError::Internal("rootfs task must run first".into()))?
-            .path()
-            .to_path_buf();
+        let checkpoint_restore = ctx.checkpoint_restore;
+        let (container_image_config, prepared_kernel, container_disk_path) = if checkpoint_restore {
+            (None, None, layout.disk_path())
+        } else {
+            let container_image_config = ctx
+                .container_image_config
+                .clone()
+                .ok_or_else(|| BoxliteError::Internal("rootfs task must run first".into()))?;
+            let prepared_kernel = ctx
+                .boot_assets
+                .as_ref()
+                .ok_or_else(|| BoxliteError::Internal("boot assets task must run first".into()))?
+                .kernel
+                .clone();
+            let container_disk_path = ctx
+                .container_disk
+                .as_ref()
+                .ok_or_else(|| BoxliteError::Internal("rootfs task must run first".into()))?
+                .path()
+                .to_path_buf();
+            (
+                Some(container_image_config),
+                prepared_kernel,
+                container_disk_path,
+            )
+        };
 
         Ok(Self {
             outbound_policy: ctx.outbound_policy.clone(),
@@ -91,6 +102,7 @@ impl VmmSpawnInputs {
             engine_kind: ctx.config.engine_kind,
             runtime: ctx.runtime.clone(),
             reuse_rootfs: ctx.reuse_rootfs,
+            checkpoint_restore,
             never_started: ctx.never_started,
         })
     }
@@ -108,19 +120,105 @@ impl PipelineTask<InitCtx> for VmmSpawnTask {
             (VmmSpawnInputs::from_context(&ctx)?, ctx.declared.take())
         };
 
+        if inputs.checkpoint_restore && !inputs.container_disk_path.exists() {
+            let err = BoxliteError::Storage(format!(
+                "Checkpoint container disk not found at {}",
+                inputs.container_disk_path.display()
+            ));
+            log_task_error(&box_id, task_name, &err);
+            return Err(err);
+        }
+
         // Build config and get outputs
         let (instance_spec, volume_mgr, rootfs_init, container_mounts, network_backend, confirmed) =
             build_config(&box_id, &inputs, declared)
                 .await
                 .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
 
-        // Spawn VM
-        let handler = spawn_vm(&box_id, &instance_spec, &inputs)
+        use crate::litebox::checkpoint::{LaunchDisks, verify_restore};
+        let eligible = inputs
+            .engine_kind
+            .validate_memory_checkpoint("restore", instance_spec.nested_virtualization);
+        let private = inputs.options.volumes.is_empty() && inputs.options.mounts.is_empty();
+        let verified = if inputs.checkpoint_restore {
+            let platform = *eligible
+                .as_ref()
+                .map_err(|e| BoxliteError::Unsupported(e.to_string()))?;
+            if !private {
+                return Err(BoxliteError::Unsupported(
+                    "checkpoint requires private disk paths".into(),
+                ));
+            }
+            let layout = inputs.layout.clone();
+            let container = inputs.container_id.as_str().to_owned();
+            let engine = inputs.engine_kind.as_checkpoint_engine_id();
+            let proof = tokio::task::spawn_blocking(move || {
+                verify_restore(&layout, &container, engine, platform)
+            })
             .await
-            .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
-
+            .map_err(|e| BoxliteError::Internal(e.to_string()))??;
+            Some(proof)
+        } else {
+            None
+        };
+        let mut disks = if eligible.is_ok() && private {
+            let pin = LaunchDisks::pin(
+                &instance_spec,
+                &inputs.layout,
+                &inputs.runtime.layout.bases_dir(),
+            );
+            if inputs.checkpoint_restore {
+                Some(pin?)
+            } else {
+                pin.ok()
+            }
+        } else {
+            None
+        };
+        let mut controller = controller(&box_id, &inputs)?;
+        // Never introduce a cancellation point between receiving the handler
+        // and giving cleanup authority to the guard.
         let mut ctx = ctx.lock().await;
+        let handler = if let Some(proof) = verified {
+            let pinned = disks.take().ok_or_else(|| {
+                BoxliteError::InvalidState("missing restore disk generation".into())
+            })?;
+            controller
+                .start_restore(&instance_spec, |pid| {
+                    let mut state = inputs.runtime.box_manager.update_box(&box_id)?;
+                    if !state.pending_memory_restore
+                        || state.pid.is_some()
+                        || state.status.is_active()
+                    {
+                        return Err(BoxliteError::InvalidState(
+                            "restore already consumed".into(),
+                        ));
+                    }
+                    let running = proof.deliver(&inputs.layout, pinned, pid)?;
+                    ctx.guard.mark_checkpoint_restore_spawned();
+                    ctx.guard.checkpoint_disks = Some(running);
+                    state.pending_memory_restore = false;
+                    state.rootfs_initialized = Some(true);
+                    inputs.runtime.box_manager.save_box(&box_id, &state)?;
+                    Ok(())
+                })
+                .await
+        } else {
+            controller.start(&instance_spec).await
+        }
+        .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
+        let pid = handler.pid();
         ctx.guard.set_handler(handler);
+        if let Some(disks) = disks {
+            ctx.guard.checkpoint_disks = disks.bind(&inputs.layout, pid).ok();
+        }
+        if inputs.checkpoint_restore {
+            ctx.container_disk = Some(crate::disk::Disk::new(
+                inputs.container_disk_path.clone(),
+                crate::disk::DiskFormat::Qcow2,
+                true,
+            ));
+        }
         ctx.volume_mgr = Some(volume_mgr);
         ctx.rootfs_init = Some(rootfs_init);
         ctx.container_mounts = Some(container_mounts);
@@ -166,6 +264,7 @@ async fn build_config(
         engine_kind,
         runtime,
         reuse_rootfs,
+        checkpoint_restore,
         never_started,
     } = inputs;
 
@@ -179,6 +278,11 @@ async fn build_config(
     // Prepare container directories (image/, rw/, rootfs/)
     let container_layout = layout.shared_layout().container(container_id.as_str());
     container_layout.prepare()?;
+    if *checkpoint_restore {
+        boxlite_shared::layout::SharedGuestLayout::new(layout.mounts_dir())
+            .container(container_id.as_str())
+            .prepare()?;
+    }
 
     // Create GuestVolumeManager and configure volumes
     let mut volume_mgr = GuestVolumeManager::new();
@@ -192,10 +296,12 @@ async fn build_config(
     //    - Inherits formatted ext4 from base (need_format=false)
     //    - May have larger virtual size if disk_size_gb specified
     // 3. Guest mount: Resize on fresh start or when retrying a box that has
-    //    never reached Running yet (e.g. first start failed after creating disk)
+    //    never reached Running yet (e.g. first start failed after creating disk),
+    //    unless restoring from a memory checkpoint.
     //    - Fresh start / never-started retry with custom size: resize2fs expands filesystem
-    //    - Restart of a previously started box: filesystem already resized, skip resize
-    let need_resize = options.disk_size_gb.is_some() && (!reuse_rootfs || *never_started);
+    //    - Restart of a previously started box / checkpoint restore: filesystem already resized, skip resize
+    let need_resize =
+        options.disk_size_gb.is_some() && (!reuse_rootfs || *never_started) && !*checkpoint_restore;
     let rootfs_device = volume_mgr.add_block_device(
         container_disk_path,
         DiskFormat::Qcow2,
@@ -263,14 +369,43 @@ async fn build_config(
         .map(|declared| declared.record(&mut container_mounts, &options.advanced))
         .unwrap_or_default();
 
-    // Get guest rootfs from runtime cache and configure with disk
-    let guest_rootfs = runtime
-        .guest_rootfs
-        .get()
-        .ok_or_else(|| BoxliteError::Internal("guest_rootfs not initialized".into()))?
-        .clone();
-
-    let guest_rootfs = configure_guest_rootfs(guest_rootfs, &mut volume_mgr)?;
+    let (guest_rootfs, checkpoint_restore) = if *checkpoint_restore {
+        let checkpoint_dir = layout.checkpoint_dir();
+        let vmstate_path = checkpoint_dir.join(crate::litebox::archive::VMSTATE_FILENAME);
+        let guest_rootfs_path = checkpoint_dir.join(crate::litebox::archive::GUEST_ROOTFS_FILENAME);
+        for (label, path) in [
+            ("vmstate", &vmstate_path),
+            ("guest rootfs", &guest_rootfs_path),
+        ] {
+            if !path.exists() {
+                return Err(BoxliteError::Storage(format!(
+                    "Checkpoint {label} not found at {}",
+                    path.display()
+                )));
+            }
+        }
+        let guest_rootfs = GuestRootfs::new(
+            guest_rootfs_path.clone(),
+            Strategy::Disk {
+                disk_path: guest_rootfs_path,
+                device_path: None,
+            },
+            None,
+            None,
+            Vec::new(),
+        )?;
+        (
+            configure_guest_rootfs(guest_rootfs, &mut volume_mgr)?,
+            Some(vmstate_path),
+        )
+    } else {
+        let guest_rootfs = runtime
+            .guest_rootfs
+            .get()
+            .ok_or_else(|| BoxliteError::Internal("guest_rootfs not initialized".into()))?
+            .clone();
+        (configure_guest_rootfs(guest_rootfs, &mut volume_mgr)?, None)
+    };
 
     // Build VMM config from volume manager
     let vmm_config = volume_mgr.build_vmm_config();
@@ -281,7 +416,9 @@ async fn build_config(
 
     // The box's one network backend: it produces the wire spec now, and is
     // threaded on to LiveState (via the init ctx) for runtime control.
-    warn_unpublished_exposed_ports(container_image_config, options);
+    if let Some(container_image_config) = container_image_config {
+        warn_unpublished_exposed_ports(container_image_config, options);
+    }
     warn_cpus_beyond_guest_kernel(options);
     let network_backend =
         build_network_backend(options, layout, runtime, outbound_policy.as_ref())?;
@@ -329,7 +466,7 @@ async fn build_config(
         console_output: Some(layout.console_output_path()),
         exit_file: layout.exit_file_path(),
         detach: options.detach,
-        checkpoint_restore: None,
+        checkpoint_restore,
     };
 
     Ok((
@@ -532,12 +669,8 @@ fn warn_cpus_beyond_guest_kernel(options: &BoxOptions) {
 }
 
 /// Spawn VM subprocess and return handler.
-async fn spawn_vm(
-    box_id: &BoxID,
-    config: &InstanceSpec,
-    inputs: &VmmSpawnInputs,
-) -> BoxliteResult<Box<dyn VmmHandler>> {
-    let mut controller = ShimController::new(
+fn controller(box_id: &BoxID, inputs: &VmmSpawnInputs) -> BoxliteResult<ShimController> {
+    let controller = ShimController::new(
         find_binary("boxlite-shim")?,
         inputs.engine_kind,
         box_id.clone(),
@@ -545,8 +678,7 @@ async fn spawn_vm(
         inputs.layout.clone(),
     )?;
 
-    controller = controller.with_outbound_revision(inputs.outbound_revision.clone());
-    controller.start(config).await
+    Ok(controller.with_outbound_revision(inputs.outbound_revision.clone()))
 }
 
 #[cfg(test)]
