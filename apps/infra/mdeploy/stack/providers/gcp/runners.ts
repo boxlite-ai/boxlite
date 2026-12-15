@@ -48,6 +48,7 @@ import {
   registrationPayload,
 } from '../../runner-registration.ts'
 import { renderPolicyScripts, renderUnitEnvironmentPolicyScripts } from '../../runner-upgrade.ts'
+import { renderStagedCodexPolicy } from '../../runner-codex.ts'
 import { renderStagedOpenCodePolicy } from '../../runner-opencode.ts'
 import { thpDeployment } from '../../runner-thp.ts'
 import { REGISTRY_PROXY_HOST_VARIABLE } from '../../registry-proxy.ts'
@@ -811,8 +812,11 @@ udevadm trigger --name-match=kvm || true`,
       )
       return [zone, { enrolledResources, unitEnvResources }] as const
     }))
-    const openCode = $app.stage === 'dev' && request.binary.transport === 'gcs'
-      ? renderStagedOpenCodePolicy(artifactsBucket)
+    const agentPolicies = $app.stage === 'dev' && request.binary.transport === 'gcs'
+      ? [
+          { name: 'opencode', ...renderStagedOpenCodePolicy(artifactsBucket) },
+          { name: 'codex', ...renderStagedCodexPolicy(artifactsBucket) },
+        ]
       : null
     let previousBatch: any
     for (const batch of runnerPolicyBatches({ app: $app.name, stage: $app.stage }, assignments, host => host.zone)) {
@@ -857,19 +861,19 @@ udevadm trigger --name-match=kvm || true`,
                 },
               ],
             },
-            ...(openCode ? [{
-              id: 'runner-opencode',
+            ...(agentPolicies ?? []).map(policy => ({
+              id: `runner-${policy.name}`,
               mode: 'ENFORCEMENT',
               resourceGroups: [{
                 resources: [{
-                  id: 'install-opencode',
+                  id: `install-${policy.name}`,
                   exec: {
-                    validate: { interpreter: 'NONE', script: openCode.validate },
-                    enforce: { interpreter: 'NONE', script: openCode.enforce },
+                    validate: { interpreter: 'NONE', script: policy.validate },
+                    enforce: { interpreter: 'NONE', script: policy.enforce },
                   },
                 }],
               }],
-            }] : []),
+            })),
             ...(request.deploySecretFetch
               ? []
               : [

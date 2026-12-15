@@ -552,6 +552,18 @@ test\:integration\:lifecycle-race: $(if $(SETUP_DONE),,runtime\:debug)
 
 # OpenCode agent adapter and `boxlite agent` CLI tests (requires VM). Ignored by the suites above:
 # each Box needs the OpenCode 2.2.2 release binary named by BOXLITE_TEST_OPENCODE_BINARY.
+PHONY_TARGETS += test\:integration\:codex test\:integration\:codex-cloud test\:unit\:codex-schema
+test\:integration\:codex-cloud:
+	@test -n "$BOXLITE_E2E_URL" && test -n "$BOXLITE_E2E_PREFIX" && test -n "$BOXLITE_E2E_API_KEY" || { echo "Set BOXLITE_E2E_URL, BOXLITE_E2E_PREFIX and BOXLITE_E2E_API_KEY for dev"; exit 1; }
+	@cargo test -p boxlite --features rest,test-support --test agents_codex managed_codex_over_rest -- --ignored --exact
+
+test\:unit\:codex-schema:
+	@uv run --no-project --with jsonschema python src/boxlite/tests/common/codex_schema.py "$(MAKE)"
+
+test\:integration\:codex: $(if $(SETUP_DONE),,runtime\:debug)
+	@test -x "$$BOXLITE_TEST_CODEX_BINARY" || { echo "Set BOXLITE_TEST_CODEX_BINARY to the Linux Codex 0.177.4 executable"; exit 1; }
+	@cargo test -p boxlite --features krun,gvproxy,test-support,native --test agents_codex -- --ignored --test-threads=1 --nocapture
+
 test\:integration\:agents: $(if $(SETUP_DONE),,runtime\:debug)
 	@test -n "$$BOXLITE_TEST_OPENCODE_BINARY" || { \
 		echo "❌ Set BOXLITE_TEST_OPENCODE_BINARY to the OpenCode 2.2.2 glibc Linux binary"; exit 1; }

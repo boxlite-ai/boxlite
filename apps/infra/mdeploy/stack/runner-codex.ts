@@ -1,0 +1,73 @@
+import { createHash } from 'node:crypto'
+import { readFileSync } from 'node:fs'
+import { gzipSync } from 'node:zlib'
+import codex from '../runner-codex/codex.json' with { type: 'json' }
+import { artifactFetchCommand } from './runner-binary.ts'
+
+const root = '/opt/boxlite/agents/codex'
+const release = `${root}/${codex.version}/${codex.platform}`
+export const CODEX_ARTIFACT = {
+  prefix: `runner/codex/${codex.version}`,
+  name: `${codex.archiveSha256}.tar.gz`,
+}
+
+const files = ['common.sh', 'setup.sh', 'start.sh', 'LICENSE', 'NOTICE'].map(name => {
+  const source = name.endsWith('.sh') ? name : `codex.${name}`
+  const bytes = readFileSync(new URL(`../runner-codex/${source}`, import.meta.url))
+  return { name, hash: createHash('sha256').update(bytes).digest('hex'), bytes: gzipSync(bytes).toString('base64') }
+})
+
+// The OS policy is the trust anchor for both the release digests and guest scripts.
+// Build a private directory on the same filesystem before publishing the bind.
+export function renderStagedCodexPolicy(bucket: string) {
+  const url = `gs://${bucket}/${CODEX_ARTIFACT.prefix}/${CODEX_ARTIFACT.name}`
+  const fetch = artifactFetchCommand({ artifact: { transport: 'gcs' }, url, destination: '$work/archive' })
+  const sums = [{ name: 'codex', hash: codex.executableSha256 }, ...files]
+    .map(({ name, hash }) => `${hash}  ${name}`).join('\n')
+  const unpack = files.map(({ name, bytes }) =>
+    `printf '%s' '${bytes}' | base64 -d | gzip -d > "$work/bundle/${name}"`).join('\n')
+  const verify = `verify() (
+  cd "$1" || exit 1
+  for file in codex common.sh setup.sh start.sh LICENSE NOTICE; do
+    [ -f "$file" ] && [ ! -L "$file" ] || exit 1
+  done
+  [ -x codex ] || exit 1
+  printf '%s\\n' '${sums}' | sha256sum --check --status
+)
+ready() {
+  [ "$(readlink '${root}/current')" = '${release}' ] && verify '${release}'
+}`
+  return {
+    validate: `#!/bin/bash
+${verify}
+if ready; then exit 100; fi
+exit 101`,
+    enforce: `#!/bin/bash
+set -euo pipefail
+${verify}
+if ready; then exit 100; fi
+[[ $(uname -s)/$(uname -m) == Linux/x86_64 ]]
+install -d -m 0755 '${root}/${codex.version}'
+work=$(mktemp -d '${root}/.publish.XXXXXX')
+trap 'rm -rf -- "$work"' EXIT
+if ! verify '${release}' 2>/dev/null; then
+  timeout --kill-after=5s 120s ${fetch}
+  printf '%s  %s\\n' '${codex.archiveSha256}' "$work/archive" | sha256sum --check --status
+  mkdir "$work/bundle"
+  tar -xOzf "$work/archive" codex-x86_64-unknown-linux-musl > "$work/bundle/codex"
+  ${unpack}
+  chmod 0755 "$work/bundle"
+  chmod 0555 "$work/bundle/codex" "$work/bundle/"*.sh
+  chmod 0444 "$work/bundle/LICENSE" "$work/bundle/NOTICE"
+  verify "$work/bundle"
+  if [ -e '${release}' ]; then
+    mv -T -- '${release}' "$work/invalid"
+  fi
+  mv -T -- "$work/bundle" '${release}'
+fi
+ln -s -- '${release}' "$work/current"
+mv -Tf -- "$work/current" '${root}/current'
+ready
+exit 100`,
+  }
+}

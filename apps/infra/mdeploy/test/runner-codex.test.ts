@@ -1,0 +1,86 @@
+import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import test, { type TestContext } from 'node:test'
+import codex from '../runner-codex/codex.json' with { type: 'json' }
+import { renderStagedCodexPolicy } from '../stack/runner-codex.ts'
+
+const archive = process.env.BOXLITE_TEST_CODEX_ARCHIVE
+const gnu = spawnSync('sha256sum', ['--version'], { encoding: 'utf8' }).stdout?.includes('GNU coreutils')
+
+function fixture(t: TestContext) {
+  const work = mkdtempSync(join(tmpdir(), 'runner-codex-'))
+  t.after(() => rmSync(work, { recursive: true, force: true }))
+  const root = join(work, 'install')
+  const bin = join(work, 'bin')
+  mkdirSync(bin)
+  writeFileSync(join(bin, 'uname'), '#!/bin/sh\ncase "$1" in -s) echo Linux ;; -m) echo x86_64 ;; esac\n', { mode: 0o755 })
+  writeFileSync(join(bin, 'gcloud'), '#!/bin/sh\ncp "$ARCHIVE" "$4"\n', { mode: 0o755 })
+  const policy = renderStagedCodexPolicy('test-bucket')
+  const run = (phase: 'validate' | 'enforce', source?: string) => {
+    const script = policy[phase].replaceAll('/opt/boxlite/agents/codex', root)
+    const result = spawnSync('bash', ['-c', script], {
+      env: { PATH: `${bin}:${process.env.PATH}`, ARCHIVE: source },
+      encoding: 'utf8',
+    })
+    return result.status
+  }
+  return { root, run, work }
+}
+
+test('Codex rejects corrupt downloads without publishing a current release', { skip: !gnu }, t => {
+  const { root, run, work } = fixture(t)
+  const corrupt = join(work, 'corrupt')
+  writeFileSync(corrupt, 'not a release')
+  assert.equal(run('validate'), 101)
+  assert.notEqual(run('enforce', corrupt), 100)
+  assert.throws(() => readlinkSync(join(root, 'current')), { code: 'ENOENT' })
+})
+
+test('real Codex release is verified, atomically published and reusable offline', {
+  skip: !gnu || !archive ? 'requires GNU coreutils and BOXLITE_TEST_CODEX_ARCHIVE' : false,
+}, t => {
+  const { root, run } = fixture(t)
+  assert.equal(run('enforce', archive), 100)
+  const release = readlinkSync(join(root, 'current'))
+  assert.equal(release, join(root, codex.version, codex.platform))
+  assert.equal(run('validate'), 100)
+  assert.equal(run('enforce'), 100)
+  for (const name of ['common.sh', 'setup.sh', 'start.sh']) {
+    const actual = readFileSync(join(release, name))
+    assert.deepEqual(actual, readFileSync(new URL(`../runner-codex/${name}`, import.meta.url)))
+    assert.equal(spawnSync('sh', ['-n', join(release, name)]).status, 0)
+  }
+})
+
+test('guest setup isolates Box tokens, reuses them and rejects foreign listeners', t => {
+  const { root, work } = fixture(t)
+  mkdirSync(root)
+  const bin = join(work, 'bin')
+  for (const script of ['setup.sh', 'common.sh']) {
+    copyFileSync(new URL(`../runner-codex/${script}`, import.meta.url), join(root, script))
+  }
+  writeFileSync(join(root, 'codex'), '#!/bin/sh\necho "codex-cli $VERSION"\n', { mode: 0o755 })
+  writeFileSync(join(bin, 'curl'), '#!/bin/sh\nexit "$HEALTH"\n', { mode: 0o755 })
+  const setup = (box: string, health = '1', version = codex.version) =>
+    spawnSync('sh', [join(root, 'setup.sh')], {
+      env: { PATH: `${bin}:${process.env.PATH}`, CODEX_HOME: join(work, box), HEALTH: health, VERSION: version },
+      encoding: 'utf8',
+    })
+  const token = (box: string) => join(work, box, 'boxlite.token')
+  assert.equal(setup('first').stdout, 'stopped\n')
+  const first = readFileSync(token('first'), 'utf8')
+  assert.match(first.trim(), /^[a-f0-9]{64}$/)
+  assert.equal(statSync(token('first')).mode & 0o777, 0o600)
+  assert.equal(setup('first').status, 0)
+  assert.equal(readFileSync(token('first'), 'utf8'), first)
+  assert.equal(setup('second').status, 0)
+  assert.notEqual(readFileSync(token('second'), 'utf8'), first)
+  assert.notEqual(setup('foreign', '0').status, 0)
+  assert.notEqual(setup('wrong-version', '1', '0.0.1').status, 0)
+  mkdirSync(join(work, 'symlink'))
+  symlinkSync(token('first'), token('symlink'))
+  assert.notEqual(setup('symlink').status, 0)
+})

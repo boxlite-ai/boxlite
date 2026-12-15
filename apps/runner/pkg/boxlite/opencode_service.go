@@ -14,7 +14,7 @@ import (
 
 const openCodePort = "47096"
 
-type openCodeBox interface {
+type serviceGuest interface {
 	ID() string
 	Exec(context.Context, string, ...string) (*boxlite.ExecResult, error)
 }
@@ -31,21 +31,25 @@ func PrepareOpenCode(ctx context.Context, box *boxlite.Box) error {
 }
 
 // Only share in-flight work. A later lookup may follow a restart or crash.
-type openCodePreparation struct {
+type agentPreparation struct {
 	done chan struct{}
 	err  error
 }
 
-var openCodePreparations sync.Map
+var agentPreparations sync.Map
 
-func prepareOpenCode(ctx context.Context, box openCodeBox) error {
+func prepareOpenCode(ctx context.Context, box serviceGuest) error {
+	return prepareService(ctx, box, "opencode", ensureOpenCodeService)
+}
+
+func prepareService(ctx context.Context, box serviceGuest, name string, ensure func(context.Context, serviceGuest) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	id := box.ID()
-	call := &openCodePreparation{done: make(chan struct{})}
-	if active, loaded := openCodePreparations.LoadOrStore(id, call); loaded {
-		pending := active.(*openCodePreparation)
+	id := [2]string{box.ID(), name}
+	call := &agentPreparation{done: make(chan struct{})}
+	if active, loaded := agentPreparations.LoadOrStore(id, call); loaded {
+		pending := active.(*agentPreparation)
 		select {
 		case <-pending.done:
 			return pending.err
@@ -53,13 +57,13 @@ func prepareOpenCode(ctx context.Context, box openCodeBox) error {
 			return ctx.Err()
 		}
 	}
-	defer openCodePreparations.Delete(id)
+	defer agentPreparations.Delete(id)
 	defer close(call.done)
-	call.err = ensureOpenCodeService(ctx, box)
+	call.err = ensure(ctx, box)
 	return call.err
 }
 
-func ensureOpenCodeService(ctx context.Context, box openCodeBox) error {
+func ensureOpenCodeService(ctx context.Context, box serviceGuest) error {
 	setup, cancel := context.WithTimeout(ctx, 30*time.Second)
 	result, err := box.Exec(setup, "sh", openCodeTarget+"/setup.sh", openCodePort)
 	cancel()

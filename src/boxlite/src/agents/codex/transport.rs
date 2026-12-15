@@ -1,0 +1,305 @@
+//! One authenticated JSON-RPC connection. The reader stays live while a Send
+//! waits for admission, so deltas can precede the turn/start response.
+
+use std::collections::HashMap;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures::{SinkExt, StreamExt};
+use parking_lot::Mutex;
+use serde_json::{Value, json};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::time::timeout;
+use tokio_tungstenite::tungstenite::{
+    Message, client::IntoClientRequest, protocol::WebSocketConfig,
+};
+use tokio_tungstenite::{WebSocketStream, client_async_with_config};
+
+use super::{AgentEvent, invalid, protocol};
+use crate::litebox::{BoxCommand, NetworkHandle, TunnelOptions};
+use crate::runtime::backend::{BoxBackend, BoxNetworkBackend};
+use crate::{BoxliteError, BoxliteResult};
+
+const PORT: u16 = 47098;
+const TIMEOUT: Duration = Duration::from_secs(30);
+const LIMIT: usize = 64;
+
+type Reply = oneshot::Sender<BoxliteResult<Value>>;
+struct Request {
+    method: &'static str,
+    params: Value,
+    reply: Reply,
+}
+
+pub(super) struct Client {
+    requests: mpsc::Sender<Request>,
+    events: broadcast::WeakSender<AgentEvent>,
+    activity: Arc<Mutex<Activity>>,
+}
+
+// Admission belongs to the socket, not the task awaiting the reply. Dropping
+// a Send future after dispatch must not let a second Send steer the first.
+#[derive(Default)]
+struct Activity {
+    thread: Option<String>,
+    active: Option<String>,
+    completed: Option<String>,
+}
+
+impl Activity {
+    fn started(&mut self, id: &str) {
+        if self.completed.as_deref() != Some(id) {
+            self.active = Some(id.to_owned());
+        }
+    }
+
+    fn finished(&mut self, id: &str) {
+        if self.active.as_deref() == Some(id) {
+            self.active = None;
+        }
+        self.completed = Some(id.to_owned());
+    }
+}
+
+impl Client {
+    pub(super) async fn connect(
+        backend: &dyn BoxBackend,
+        network: Arc<dyn BoxNetworkBackend>,
+    ) -> BoxliteResult<Self> {
+        timeout(TIMEOUT, async {
+            let command = BoxCommand::new("sh")
+                .args(["-c", r#"cat "${CODEX_HOME:-$HOME/.codex}/boxlite.token""#]);
+            let mut execution = backend.exec(command).await?;
+            let mut output = execution
+                .stdout()
+                .ok_or_else(|| invalid("missing token file"))?;
+            let token = output.next().await.unwrap_or_default();
+            let token = token.trim();
+            if token.len() != 64
+                || !token.bytes().all(|b| b.is_ascii_hexdigit())
+                || output.next().await.is_some()
+                || execution.wait().await?.exit_code != 0
+            {
+                return Err(invalid("missing or invalid service token"));
+            }
+            let target = SocketAddr::from((Ipv4Addr::LOCALHOST, PORT));
+            let socket = NetworkHandle::new(network)
+                .tunnel(target, TunnelOptions::default())
+                .await?
+                .connect()
+                .await?;
+            Self::handshake(socket, token).await
+        })
+        .await
+        .map_err(|_| invalid("connection timed out"))?
+    }
+
+    pub(super) async fn handshake<S>(socket: S, token: &str) -> BoxliteResult<Self>
+    where
+        S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    {
+        let mut request = format!("ws://127.0.0.1:{PORT}/")
+            .into_client_request()
+            .map_err(|_| invalid("invalid service address"))?;
+        let mut auth = format!("Bearer {token}")
+            .parse::<tokio_tungstenite::tungstenite::http::HeaderValue>()
+            .map_err(|_| invalid("invalid service token"))?;
+        auth.set_sensitive(true);
+        request.headers_mut().insert("authorization", auth);
+        let config = WebSocketConfig {
+            max_message_size: Some(16 << 20),
+            ..Default::default()
+        };
+        let (socket, _) = client_async_with_config(request, socket, Some(config))
+            .await
+            .map_err(|_| invalid("authenticated WebSocket upgrade failed"))?;
+        let (requests, rx) = mpsc::channel(LIMIT);
+        let (events, _) = broadcast::channel(256);
+        let client = Self {
+            requests,
+            events: events.downgrade(),
+            activity: Arc::default(),
+        };
+        tokio::spawn(drive(socket, rx, events, client.activity.clone()));
+        client.call("initialize", json!({"clientInfo":{"name":"boxlite","title":"BoxLite","version":env!("CARGO_PKG_VERSION")}})).await?;
+        Ok(client)
+    }
+
+    pub(super) fn closed(&self) -> bool {
+        self.requests.is_closed()
+    }
+
+    pub(super) fn bind(&self, thread: &str) {
+        self.activity.lock().thread = Some(thread.to_owned());
+    }
+
+    pub(super) fn active(&self) -> Option<String> {
+        self.activity.lock().active.clone()
+    }
+
+    pub(super) fn started(&self, id: &str) {
+        self.activity.lock().started(id);
+    }
+
+    pub(super) fn finished(&self, id: &str) {
+        self.activity.lock().finished(id);
+    }
+
+    pub(super) fn subscribed(&self) -> bool {
+        self.events
+            .upgrade()
+            .is_some_and(|events| events.receiver_count() > 0)
+    }
+
+    pub(super) fn subscribe(&self) -> BoxliteResult<broadcast::Receiver<AgentEvent>> {
+        self.events
+            .upgrade()
+            .map(|tx| tx.subscribe())
+            .ok_or_else(disconnected)
+    }
+
+    pub(super) async fn call(&self, method: &'static str, params: Value) -> BoxliteResult<Value> {
+        let (reply, rx) = oneshot::channel();
+        self.requests
+            .try_send(Request {
+                method,
+                params,
+                reply,
+            })
+            .map_err(|err| match err {
+                mpsc::error::TrySendError::Full(_) => exhausted(),
+                mpsc::error::TrySendError::Closed(_) => disconnected(),
+            })?;
+        timeout(TIMEOUT, rx)
+            .await
+            .map_err(|_| invalid("request timed out, outcome unknown"))?
+            .map_err(|_| disconnected())?
+    }
+}
+
+fn disconnected() -> BoxliteError {
+    invalid("connection lost, outstanding requests may have executed")
+}
+fn exhausted() -> BoxliteError {
+    BoxliteError::ResourceExhausted("too many pending Codex requests".into())
+}
+
+async fn drive<S: AsyncRead + AsyncWrite + Unpin>(
+    mut socket: WebSocketStream<S>,
+    mut requests: mpsc::Receiver<Request>,
+    events: broadcast::Sender<AgentEvent>,
+    activity: Arc<Mutex<Activity>>,
+) {
+    let mut pending: HashMap<u64, (&str, Reply)> = HashMap::new();
+    let mut sequence = 0_u64;
+    loop {
+        let outgoing = tokio::select! {
+            next = requests.recv() => {
+                let Some(Request { method, params, reply }) = next else { break };
+                if reply.is_closed() { continue; }
+                pending.retain(|_, (name, tx)| *name == "turn/start" || !tx.is_closed());
+                if method == "turn/start" && (activity.lock().active.is_some()
+                    || pending.values().any(|(name, _)| *name == "turn/start")) {
+                    let _ = reply.send(Err(invalid("previous turn still active or admission unknown")));
+                    continue;
+                }
+                if pending.len() >= LIMIT {
+                    let _ = reply.send(Err(exhausted()));
+                    continue;
+                }
+                sequence += 1;
+                pending.insert(sequence, (method, reply));
+                json!({"id":sequence,"method":method,"params":params})
+            }
+            incoming = socket.next() => {
+                let Some(Ok(frame)) = incoming else { break };
+                let text = match frame {
+                    Message::Text(text) => text,
+                    Message::Ping(_) | Message::Pong(_) => continue,
+                    _ => break,
+                };
+                let Ok(msg) = serde_json::from_str::<Value>(&text) else { break };
+                if msg.get("method").is_some() {
+                    if let Some(id) = msg.get("id") {
+                        // No interactive approvals or client tools on this connection.
+                        json!({"id":id,"error":{"code":-32601,"message":"Unsupported client request"}})
+                    } else {
+                        if let Some(event) = protocol::event(&msg) {
+                            let mut state = activity.lock();
+                            if state.thread.as_deref() != protocol::thread_id(&event.agent_id) { continue; }
+                            if let Some(id) = event.turn_id.as_deref() {
+                                match event.kind.as_str() {
+                                    "turn/started" => state.started(id),
+                                    "turn/completed" => state.finished(id),
+                                    _ => {}
+                                }
+                            }
+                            let _ = events.send(event);
+                        }
+                        continue;
+                    }
+                } else {
+                    let Some(id) = msg["id"].as_u64() else { break };
+                    let Some((method, reply)) = pending.remove(&id) else { continue };
+                    let result = response(method, msg);
+                    if method == "turn/start" && let Ok(value) = &result {
+                        let turn = &value["turn"];
+                        if turn["status"] == "inProgress" && let Some(id) = turn["id"].as_str() {
+                            activity.lock().started(id);
+                        }
+                    }
+                    let initialize = method == "initialize" && result.is_ok();
+                    let _ = reply.send(result);
+                    if !initialize { continue; }
+                    json!({"method":"initialized"})
+                }
+            }
+        };
+        if !matches!(
+            timeout(TIMEOUT, socket.send(Message::Text(outgoing.to_string()))).await,
+            Ok(Ok(()))
+        ) {
+            break;
+        }
+    }
+}
+
+fn response(method: &str, mut message: Value) -> BoxliteResult<Value> {
+    if let Some(result) = message.get_mut("result") {
+        return Ok(result.take());
+    }
+    let error = &message["error"];
+    let reason = error["message"]
+        .as_str()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if matches!(method, "thread/read" | "thread/resume")
+        && [
+            "thread not found",
+            "no rollout found",
+            "unknown thread",
+            "thread does not exist",
+        ]
+        .iter()
+        .any(|s| reason.contains(s))
+    {
+        return Err(BoxliteError::NotFound(
+            "Codex thread not found in this Box".into(),
+        ));
+    }
+    let detail = if reason.contains("unauthorized")
+        || reason.contains("api key")
+        || reason.contains("not logged in")
+    {
+        "authentication failed. Configure a provider key or log in to Codex in this Box"
+    } else if reason.contains("quota") || reason.contains("usage limit") {
+        "provider quota exhausted"
+    } else if reason.contains("writer") {
+        "thread already has an active writer"
+    } else {
+        "request rejected"
+    };
+    Err(invalid(&format!("{method}: {detail}")))
+}

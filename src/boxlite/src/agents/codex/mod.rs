@@ -1,0 +1,418 @@
+//! Codex 0.177.4. The Runner owns provisioning and startup. Only the
+//! app-server protocol crosses the Box tunnel.
+
+mod protocol;
+#[cfg(test)]
+mod tests;
+mod transport;
+
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use parking_lot::Mutex;
+use serde_json::{Value, json};
+use tokio::sync::{Mutex as AsyncMutex, OnceCell, Semaphore, broadcast};
+
+use super::*;
+use crate::BoxID;
+use transport::Client;
+
+pub(super) const IMPLEMENTATION: &str = "codex";
+const ADAPTER: &str = "Codex 0.177.4";
+const MAX_CONNECTIONS: usize = 256;
+const MAX_ADMISSIONS: usize = 32;
+const RETENTION: Duration = Duration::from_secs(600);
+
+pub(super) fn is_agent_id(id: &str) -> bool {
+    protocol::thread_id(id).is_some()
+}
+
+fn invalid(detail: &str) -> BoxliteError {
+    BoxliteError::InvalidState(format!("{ADAPTER}: {detail}"))
+}
+
+#[derive(Hash, PartialEq, Eq, Clone)]
+struct Key {
+    box_id: BoxID,
+    started: Option<chrono::DateTime<chrono::Utc>>,
+    agent: String,
+}
+
+type Slot = Arc<OnceCell<Arc<Session>>>;
+static SESSIONS: LazyLock<Mutex<HashMap<Key, Slot>>> = LazyLock::new(Default::default);
+static PERMITS: Semaphore = Semaphore::const_new(MAX_CONNECTIONS);
+
+struct Session {
+    agent: String,
+    thread: String,
+    config: AgentConfig,
+    client: Client,
+    live: OnceCell<()>,
+    admissions: Semaphore,
+    send_lock: AsyncMutex<()>,
+    last_access: Mutex<Instant>,
+    _permit: tokio::sync::SemaphorePermit<'static>,
+}
+
+impl std::fmt::Debug for Session {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Codex")
+            .field("agent", &self.agent)
+            .finish_non_exhaustive()
+    }
+}
+
+fn start_params(options: &AgentCreateOptions) -> BoxliteResult<Value> {
+    let config = &options.config;
+    if options.idempotency_key.is_some()
+        || !config.tools.is_empty()
+        || !config.mcp.is_empty()
+        || config.limits.is_some()
+        || config.output_schema.is_some()
+        || config.permissions.is_some()
+    {
+        return unsupported(
+            ADAPTER,
+            "custom tools, MCP, permissions, limits, output schema or retry keys",
+        );
+    }
+    let mut params = json!({"approvalPolicy":"never","sandbox":"workspace-write"});
+    if let Some(cwd) = &options.cwd {
+        params["cwd"] = json!(cwd);
+    }
+    if let Some(model) = &config.model {
+        params["model"] = json!(model);
+    }
+    if let Some(instructions) = &config.instructions {
+        params["developerInstructions"] = json!(instructions);
+    }
+    if let Some(effort) = &config.reasoning {
+        params["config"] = json!({"model_reasoning_effort":effort});
+    }
+    Ok(params)
+}
+
+fn permit() -> BoxliteResult<tokio::sync::SemaphorePermit<'static>> {
+    PERMITS
+        .try_acquire()
+        .map_err(|_| BoxliteError::ResourceExhausted("Codex connection limit reached".into()))
+}
+
+pub(super) async fn attach(
+    agents: &Agents,
+    id: Option<&str>,
+    options: &AgentCreateOptions,
+) -> BoxliteResult<Agent> {
+    let params = start_params(options)?;
+    let info = agents.box_backend.info().await?;
+    let key = |agent: &str| Key {
+        box_id: info.id.clone(),
+        started: info.started_at,
+        agent: agent.into(),
+    };
+    let slot = if let Some(agent) = id {
+        let mut sessions = SESSIONS.lock();
+        sessions.retain(|_, slot| {
+            slot.get()
+                .map_or_else(|| Arc::strong_count(slot) > 1, |s| !s.client.closed())
+        });
+        if sessions.len() >= MAX_CONNECTIONS && !sessions.contains_key(&key(agent)) {
+            return Err(BoxliteError::ResourceExhausted(
+                "Codex connection limit reached".into(),
+            ));
+        }
+        sessions.entry(key(agent)).or_default().clone()
+    } else {
+        Slot::default()
+    };
+    let session = slot
+        .get_or_try_init(|| async {
+            let lease = permit()?;
+            let client =
+                Client::connect(agents.box_backend.as_ref(), agents.network_backend.clone())
+                    .await?;
+            let response = match id {
+                Some(agent) => {
+                    client
+                        .call(
+                            "thread/read",
+                            json!({"threadId":protocol::thread_id(agent),"includeTurns":false}),
+                        )
+                        .await?
+                }
+                None => client.call("thread/start", params).await?,
+            };
+            let session = Arc::new(Session::new(
+                client,
+                response,
+                id,
+                options.config.clone(),
+                lease,
+            )?);
+            let cache_key = key(&session.agent);
+            if id.is_none() {
+                let mut sessions = SESSIONS.lock();
+                if sessions.contains_key(&cache_key) {
+                    return Err(invalid("duplicate thread ID"));
+                }
+                sessions.insert(cache_key.clone(), slot.clone());
+            }
+            retain_until_idle(cache_key, slot.clone());
+            Ok::<_, BoxliteError>(session)
+        })
+        .await?
+        .clone();
+    *session.last_access.lock() = Instant::now();
+    Ok(Agent { backend: session })
+}
+
+fn retain_until_idle(key: Key, slot: Slot) {
+    // The timer must not keep a disconnected session's permit alive after
+    // a new lookup has already evicted it from the registry.
+    let weak = Arc::downgrade(&slot);
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(RETENTION).await;
+            let Some(slot) = weak.upgrade() else { return };
+            let Some(session) = slot.get() else { return };
+            let mut sessions = SESSIONS.lock();
+            if !sessions
+                .get(&key)
+                .is_some_and(|entry| Arc::ptr_eq(entry, &slot))
+            {
+                return;
+            }
+            if session.client.closed()
+                || (Arc::strong_count(session) == 1
+                    && session.last_access.lock().elapsed() >= RETENTION
+                    && session.client.active().is_none()
+                    && !session.client.subscribed())
+            {
+                sessions.remove(&key);
+                return;
+            }
+        }
+    });
+}
+
+impl Session {
+    fn new(
+        client: Client,
+        response: Value,
+        expected: Option<&str>,
+        mut config: AgentConfig,
+        lease: tokio::sync::SemaphorePermit<'static>,
+    ) -> BoxliteResult<Self> {
+        let thread = protocol::field(&response["thread"], "id")?.to_owned();
+        let agent = format!("codex_{thread}");
+        if protocol::thread_id(&agent).is_none() || expected.is_some_and(|id| id != agent) {
+            return Err(invalid("invalid or mismatched thread ID"));
+        }
+        if let Some(model) = response["model"].as_str() {
+            config.model = Some(model.into());
+        }
+        let live = OnceCell::new();
+        client.bind(&thread);
+        if expected.is_none() {
+            let _ = live.set(());
+        }
+        Ok(Self {
+            agent,
+            thread,
+            config,
+            client,
+            live,
+            admissions: Semaphore::new(MAX_ADMISSIONS),
+            send_lock: AsyncMutex::new(()),
+            last_access: Mutex::new(Instant::now()),
+            _permit: lease,
+        })
+    }
+
+    async fn resume(&self) -> BoxliteResult<()> {
+        self.live
+            .get_or_try_init(|| async {
+                let params = json!({
+                    "threadId": self.thread,
+                    "approvalPolicy": "never",
+                    "sandbox": "workspace-write",
+                });
+                let result = self.client.call("thread/resume", params).await?;
+                if result["thread"]["id"] != self.thread {
+                    return Err(invalid("resume returned a different thread"));
+                }
+                let turns = result["thread"]["turns"]
+                    .as_array()
+                    .ok_or_else(|| invalid("missing turn history"))?;
+                if let Some(turn) = turns.iter().rev().find(|t| t["status"] == "inProgress") {
+                    self.client.started(protocol::field(turn, "id")?);
+                }
+                Ok(())
+            })
+            .await
+            .copied()
+    }
+
+    async fn wait_idle(&self, mode: AgentSendMode) -> BoxliteResult<()> {
+        loop {
+            let Some(id) = self.client.active() else {
+                return Ok(());
+            };
+            let state = self.turn(&id).await?;
+            if state.result.is_some() {
+                continue;
+            }
+            if mode == AgentSendMode::Reject {
+                return Err(invalid("thread is busy"));
+            }
+            tokio::time::sleep(TURN_POLL_INTERVAL).await;
+        }
+    }
+}
+
+fn input(text: &str) -> Value {
+    json!([{"type":"text","text":text,"text_elements":[]}])
+}
+
+#[async_trait]
+impl AgentBackend for Session {
+    fn adapter(&self) -> &str {
+        ADAPTER
+    }
+    fn implementation(&self) -> &str {
+        IMPLEMENTATION
+    }
+    fn id(&self) -> &str {
+        &self.agent
+    }
+    fn config(&self) -> &AgentConfig {
+        &self.config
+    }
+    fn capabilities(&self) -> AgentCapabilities {
+        AgentCapabilities {
+            operations: [
+                "agents.create",
+                "agents.get",
+                "agent.send",
+                "agent.get_turn",
+                "agent.events",
+                "agent.config",
+                "agent.capabilities",
+                "turn.wait",
+                "turn.state",
+                "turn.steer",
+                "turn.interrupt",
+            ]
+            .map(String::from)
+            .to_vec(),
+            input_kinds: vec!["text".into()],
+            max_queued_turns: None,
+            max_pending_steering: None,
+            idempotency_retention: None,
+        }
+    }
+
+    async fn send(&self, text: &str, options: &AgentSendOptions) -> BoxliteResult<AgentTurnState> {
+        if options.data.is_some() || options.idempotency_key.is_some() {
+            return unsupported(ADAPTER, "data or retry keys");
+        }
+        let _admission = self
+            .admissions
+            .try_acquire()
+            .map_err(|_| BoxliteError::ResourceExhausted("Codex Send queue full".into()))?;
+        let _guard = match options.mode {
+            AgentSendMode::Queue => self.send_lock.lock().await,
+            AgentSendMode::Reject => self
+                .send_lock
+                .try_lock()
+                .map_err(|_| invalid("thread is busy"))?,
+        };
+        self.resume().await?;
+        self.wait_idle(options.mode).await?;
+        let result = self
+            .client
+            .call(
+                "turn/start",
+                json!({"threadId":self.thread,"input":input(text)}),
+            )
+            .await?;
+        protocol::turn_state(&self.agent, &result["turn"])
+    }
+
+    async fn turn(&self, id: &str) -> BoxliteResult<AgentTurnState> {
+        let result = self
+            .client
+            .call(
+                "thread/read",
+                json!({"threadId":self.thread,"includeTurns":true}),
+            )
+            .await?;
+        let state = protocol::lookup(&self.agent, &result["thread"], id)?;
+        if state.result.is_some() {
+            self.client.finished(id);
+        }
+        Ok(state)
+    }
+
+    async fn events(&self, options: &AgentEventsOptions) -> BoxliteResult<AgentEventStream> {
+        if options.after.is_some() {
+            return unsupported(ADAPTER, "event replay");
+        }
+        let mut rx = self.client.subscribe()?;
+        self.resume().await?;
+        let agent = self.agent.clone();
+        Ok(Box::pin(async_stream::try_stream! {
+            loop {
+                match rx.recv().await {
+                    Ok(event) if event.agent_id == agent => yield event,
+                    Ok(_) => continue,
+                    Err(broadcast::error::RecvError::Lagged(_)) => Err(BoxliteError::ResourceExhausted("Codex event stream overflow".into()))?,
+                    Err(broadcast::error::RecvError::Closed) => Err(invalid("event connection lost"))?,
+                }
+            }
+        }))
+    }
+
+    async fn steer(
+        &self,
+        id: &str,
+        text: &str,
+        options: &AgentControlOptions,
+    ) -> BoxliteResult<AgentSteeringReceipt> {
+        if options.idempotency_key.is_some() {
+            return unsupported(ADAPTER, "retry keys");
+        }
+        self.resume().await?;
+        let reply = self
+            .client
+            .call(
+                "turn/steer",
+                json!({"threadId":self.thread,"expectedTurnId":id,"input":input(text)}),
+            )
+            .await?;
+        if reply["turnId"] != id {
+            return Err(invalid("steering turn mismatch"));
+        }
+        Ok(AgentSteeringReceipt {
+            id: uuid::Uuid::new_v4().to_string(),
+            turn_id: id.to_owned(),
+            status: AgentSteeringStatus::Accepted,
+        })
+    }
+
+    async fn interrupt(&self, id: &str, options: &AgentControlOptions) -> BoxliteResult<()> {
+        if options.idempotency_key.is_some() {
+            return unsupported(ADAPTER, "retry keys");
+        }
+        self.resume().await?;
+        self.client
+            .call(
+                "turn/interrupt",
+                json!({"threadId":self.thread,"turnId":id}),
+            )
+            .await?;
+        Ok(())
+    }
+}

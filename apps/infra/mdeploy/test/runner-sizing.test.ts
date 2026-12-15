@@ -4,6 +4,7 @@ import * as pulumi from '@pulumi/pulumi'
 import { awsRunnerProvider } from '../stack/providers/aws/runners.ts'
 import { gcpRunnerProvider } from '../stack/providers/gcp/runners.ts'
 import { OPEN_CODE_ARTIFACT } from '../stack/runner-opencode.ts'
+import { CODEX_ARTIFACT } from '../stack/runner-codex.ts'
 import type { RunnerRequest } from '../stack/runners.ts'
 
 const isDeferred = (value: any): boolean =>
@@ -132,6 +133,9 @@ test('GCP dev stages OpenCode through the Runner assignment and existing bucket 
   const policy = assignment.args.osPolicies.find((policy: any) => policy.id === 'runner-opencode')
   const script = policy.resourceGroups[0].resources[0].exec.enforce.script
   assert.ok(script.includes(`gs://artifacts/${OPEN_CODE_ARTIFACT.prefix}/${OPEN_CODE_ARTIFACT.name}`))
+  const codex = assignment.args.osPolicies.find((item: any) => item.id === 'runner-codex')
+  const launch = codex.resourceGroups[0].resources[0].exec.enforce.script
+  assert.ok(launch.includes(`gs://artifacts/${CODEX_ARTIFACT.prefix}/${CODEX_ARTIFACT.name}`))
   assert.equal(grant.args.role, 'roles/storage.objectViewer')
   assert.ok(grant.args.condition.expression.includes('/objects/runner/'))
   assert.ok(assignment.options.dependsOn.some((dependency: any) => dependency.id.value === 'RunnerArtifactsRead'))

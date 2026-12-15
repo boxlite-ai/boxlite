@@ -55,12 +55,12 @@ func openCodeMount(root string, owner uint32, volumes []dto.VolumeDTO) (boxlite.
 		return nil, nil // Runner without OpenCode provisioning.
 	}
 	for parent := dir; parent != root; parent = filepath.Dir(parent) {
-		if err := checkOpenCodePath(parent, owner, os.ModeDir); err != nil {
+		if err := checkAgentPath(parent, owner, os.ModeDir); err != nil {
 			return nil, err
 		}
 	}
 	current := filepath.Join(dir, "current")
-	if err := checkOpenCodePath(current, owner, os.ModeSymlink); err != nil {
+	if err := checkAgentPath(current, owner, os.ModeSymlink); err != nil {
 		return nil, err
 	}
 	release, err := os.Readlink(current)
@@ -72,12 +72,12 @@ func openCodeMount(root string, owner uint32, volumes []dto.VolumeDTO) (boxlite.
 		return nil, fmt.Errorf("invalid OpenCode release at %s", current)
 	}
 	for _, path := range []string{version, release} {
-		if err := checkOpenCodePath(path, owner, os.ModeDir); err != nil {
+		if err := checkAgentPath(path, owner, os.ModeDir); err != nil {
 			return nil, err
 		}
 	}
 	for _, name := range []string{"opencode", "LICENSE", "common.sh", "setup.sh", "start.sh"} {
-		if err := checkOpenCodePath(filepath.Join(release, name), owner, 0); err != nil {
+		if err := checkAgentPath(filepath.Join(release, name), owner, 0); err != nil {
 			return nil, err
 		}
 	}
@@ -90,14 +90,14 @@ func openCodeMount(root string, owner uint32, volumes []dto.VolumeDTO) (boxlite.
 	return boxlite.WithBindMountReadOnly(current, openCodeTarget), nil
 }
 
-func checkOpenCodePath(path string, owner uint32, kind os.FileMode) error {
+func checkAgentPath(path string, owner uint32, kind os.FileMode) error {
 	info, err := os.Lstat(path)
 	if err != nil {
-		return fmt.Errorf("check OpenCode installation: %w", err)
+		return fmt.Errorf("check agent installation: %w", err)
 	}
 	stat, ok := info.Sys().(*syscall.Stat_t)
 	if !ok || stat.Uid != owner || info.Mode().Type() != kind || (kind != os.ModeSymlink && info.Mode()&0o022 != 0) {
-		return fmt.Errorf("unsafe OpenCode installation at %s", path)
+		return fmt.Errorf("unsafe agent installation at %s", path)
 	}
 	return nil
 }

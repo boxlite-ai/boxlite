@@ -540,6 +540,13 @@ func (c *Client) Create(ctx context.Context, boxDto dto.CreateBoxDTO) (string, s
 	if err != nil {
 		return "", "", err
 	}
+	codex, err := codexMount("/", 0, boxDto.Volumes)
+	if err != nil {
+		return "", "", err
+	}
+	if codex != nil {
+		opts = append(opts, codex)
+	}
 	env := boxDto.Env
 	if openCode != nil {
 		opts = append(opts, openCode)
@@ -667,8 +674,7 @@ func (c *Client) Create(ctx context.Context, boxDto dto.CreateBoxDTO) (string, s
 	// the host rebooted before the job was marked COMPLETED and the poller is
 	// replaying the still-IN_PROGRESS job), the core adopts it instead of
 	// failing with "already exists", which the API would surface as a 400.
-	// The created flag (new vs adopted) is irrelevant here: either way the box
-	// now exists locally and the job can proceed, so it is discarded.
+	// Only a newly allocated Box is known to have received this call's binds.
 	id, err := c.nativeBoxID(boxDto.Id)
 	if err != nil {
 		if len(volumeMounts) > 0 && hasFilestoreRef(boxDto.Volumes) {
@@ -703,7 +709,13 @@ func (c *Client) Create(ctx context.Context, boxDto dto.CreateBoxDTO) (string, s
 		}
 		ctx, getOrCreateSpan := otel.Tracer("runner").Start(ctx, "box.get_or_create")
 		getOrCreateSpan.SetAttributes(attribute.String("box_id", boxDto.Id))
-		bx, _, err = c.runtime.GetOrCreate(ctx, boxDto.Image, opts...)
+		var created bool
+		bx, created, err = c.runtime.GetOrCreate(ctx, boxDto.Image, opts...)
+		if err == nil && created && codex != nil {
+			if recordErr := recordCodexMount("/", bx.ID()); recordErr != nil {
+				c.logger.WarnContext(ctx, "Codex unavailable: cannot record read-only bind", "error", recordErr)
+			}
+		}
 		if err != nil {
 			getOrCreateSpan.RecordError(err)
 			getOrCreateSpan.SetStatus(codes.Error, "GetOrCreate failed")
@@ -880,6 +892,9 @@ func (c *Client) Destroy(ctx context.Context, boxId string) error {
 	for _, id := range ids {
 		if err := c.runtime.ForceRemove(ctx, id); err != nil && !boxlite.IsNotFound(err) {
 			return err
+		}
+		if err := os.Remove(codexReceipt("/", id)); err != nil && !os.IsNotExist(err) {
+			c.logger.WarnContext(ctx, "cannot remove Codex bind receipt", "error", err)
 		}
 	}
 

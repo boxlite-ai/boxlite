@@ -111,9 +111,35 @@ create reserves `/opt/boxlite/agents/opencode` for a read-only host bind.
 Overlapping user volumes and incomplete installs fail creation. A host without
 the installation directory keeps the SDK's image CLI behavior.
 
-The Agent routes call `PrepareOpenCode` before SDK create and lookup.
-Concurrent callers share one preparation per Box. Later calls check again
-so a restarted Box can recover. The SDK handles authentication and sessions.
+The hosted routes call SDK Create and Get directly for OpenCode. Its Rust
+adapter checks the service and starts it as needed.
+
+## Managed Codex
+
+GCP dev stages the pinned Linux amd64 release from
+`apps/infra/mdeploy/runner-codex/codex.json`. The OS policy verifies the
+archive, executable, scripts and notices before publishing the release.
+The Runner binds the versioned directory at `/opt/boxlite/agents/codex`
+read-only for ordinary and privileged Boxes. It records the native Box ID
+outside the bind only on fresh creation. Adopting an existing Box cannot
+add this receipt. Missing provisioning permits ordinary Box creation but
+fails Codex requests before any guest script runs.
+
+For example, `box.agents.create("codex")` on a fresh Box follows this path.
+
+```text
+SDK → API → Runner (authorized Box lookup and bind receipt)
+             ├─ Box.Exec → setup.sh → start.sh only if stopped
+             └─ Rust adapter → authenticated Box tunnel → Codex thread/start
+SDK ← API ← Runner ← thread ID exposed as codex_<uuid>
+```
+
+After Box lookup, Create with `codex` and lookups of `codex_<uuid>` share
+in-flight preparation by Box and implementation. The Runner uses Box.Exec
+for setup and conditional startup. The SDK authenticates over the internal
+tunnel to port 47098. Never publish this port. Keep `CODEX_HOME` private
+to the Box, including the service token and conversation history.
+See [the SDK contract](../../docs/reference/agents.md#codex-on-a-provisioned-runner).
 
 ## Nested virtualization capability
 

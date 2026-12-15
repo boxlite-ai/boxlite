@@ -237,7 +237,7 @@ It can use a release that predates the Secret Server image. API-only checks the 
 For example, a full GCP `stage` deployment requires the Secret Server digest, which is absent from `v0.16.1`. The same version passes the API-only image check.
 On the dev/prod release path, API-only runs require a published release and can proceed without Runner attachments.
 For a commit, API-only runs verify and, when necessary, build the single API image shared by the API and CloudAppWorker.
-GCP dev Runner builds require the verified OpenCode archive. The rollout waits for the runner-opencode policy alongside the Runner binary and other required policies.
+GCP dev Runner builds require verified OpenCode and Codex archives. The rollout waits for both agent policies alongside the Runner binary and other required policies.
 
 For an intentional host downgrade, use `runner:update --allow-downgrade` from a checkout that understands the deployed policy.
 Local provider/target tests do not prove live Cloud Run health or OS Config host compliance.
