@@ -33,6 +33,7 @@
 //!
 //! `CleanupGuard` cleans up failed starts; reconnect failures leave the live VM intact.
 
+pub(crate) mod rootfs_binder;
 mod tasks;
 mod types;
 

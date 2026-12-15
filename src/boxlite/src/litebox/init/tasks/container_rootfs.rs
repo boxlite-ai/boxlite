@@ -7,12 +7,24 @@
 //! For restart (reuse_rootfs=true), opens existing COW disk instead of creating new.
 
 use super::{InitCtx, log_task_error, task_start};
-use crate::disk::{BackingFormat, Disk, DiskFormat, Qcow2Helper};
-use crate::images::{ContainerImageConfig, ImageDiskManager, ImageManager, ResolvedImage};
-use crate::litebox::init::types::{ContainerRootfsPrepResult, USE_DISK_ROOTFS, USE_OVERLAYFS};
+#[cfg(test)]
+use crate::disk::Disk;
+#[cfg(test)]
+use crate::images::{ContainerImageConfig, ResolvedImage};
+use crate::litebox::init::rootfs_binder::{VmRootfsRequest, apply_user_overrides};
+#[cfg(test)]
+use crate::litebox::init::rootfs_binder::{
+    create_cow_disk, image_for_new_disk, image_for_restart, names_one_build, pinned_ref,
+    prepare_disk_rootfs, records_resolved_image,
+};
+#[cfg(test)]
+use crate::litebox::init::types::ContainerRootfsPrepResult;
 use crate::pipeline::PipelineTask;
+#[cfg(test)]
 use crate::runtime::layout::BoxFilesystemLayout;
+#[cfg(test)]
 use crate::runtime::options::RootfsSpec;
+#[cfg(test)]
 use crate::runtime::rt_impl::SharedRuntimeImpl;
 use async_trait::async_trait;
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
@@ -25,59 +37,59 @@ impl PipelineTask<InitCtx> for ContainerRootfsTask {
         let task_name = self.name();
         let box_id = task_start(&ctx, task_name).await;
 
-        let (
-            rootfs_spec,
-            env,
-            runtime,
-            layout,
-            reuse_rootfs,
-            disk_size_gb,
-            entrypoint_override,
-            cmd_override,
-            user_override,
-            working_dir_override,
-            built_from,
-        ) = {
+        let (box_options, runtime, layout, reuse_rootfs, built_from) = {
             let ctx = ctx.lock().await;
             let layout = ctx
                 .layout
                 .clone()
                 .ok_or_else(|| BoxliteError::Internal("filesystem task must run first".into()))?;
-            let mut env = ctx.config.options.env.clone();
-            // Inject secret placeholder env vars (e.g., BOXLITE_SECRET_OPENAI=<BOXLITE_SECRET:openai>).
-            // The MITM proxy injects real values into request headers on the host.
-            env.extend(ctx.config.options.secrets.iter().map(|s| s.env_pair()));
-
             (
-                ctx.config.options.rootfs.clone(),
-                env,
+                ctx.config.options.clone(),
                 ctx.runtime.clone(),
                 layout,
                 ctx.reuse_rootfs,
-                ctx.config.options.disk_size_gb,
-                ctx.config.options.entrypoint.clone(),
-                ctx.config.options.cmd.clone(),
-                ctx.config.options.user.clone(),
-                ctx.config.options.working_dir.clone(),
                 ctx.built_from.clone(),
             )
         };
 
-        let (container_image_config, disk, resolved_image) = run_container_rootfs(
-            &rootfs_spec,
-            &env,
-            &runtime,
-            &layout,
+        let req = VmRootfsRequest {
+            rootfs_spec: &box_options.rootfs,
+            runtime: &runtime,
+            layout: &layout,
             reuse_rootfs,
-            disk_size_gb,
-            entrypoint_override.as_deref(),
-            cmd_override.as_deref(),
-            user_override.as_deref(),
-            working_dir_override.as_deref(),
-            built_from.as_ref(),
-        )
-        .await
-        .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
+            disk_size_gb: box_options.disk_size_gb,
+            built_from: built_from.as_ref(),
+        };
+
+        let mut prepared = runtime
+            .rootfs_binder
+            .prepare_vm_rootfs(&req)
+            .await
+            .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
+
+        let mut container_image_config = prepared.base_image_config.take().ok_or_else(|| {
+            BoxliteError::Internal("prepared rootfs missing base image config".into())
+        })?;
+        let mut env = box_options.env.clone();
+        // Inject secret placeholder env vars (e.g., BOXLITE_SECRET_OPENAI=<BOXLITE_SECRET:openai>).
+        // The MITM proxy injects real values into request headers on the host.
+        env.extend(box_options.secrets.iter().map(|s| s.env_pair()));
+        if !env.is_empty() {
+            container_image_config.merge_env(env);
+        }
+        apply_user_overrides(
+            &mut container_image_config,
+            box_options.entrypoint.as_deref(),
+            box_options.cmd.as_deref(),
+            box_options.user.as_deref(),
+            box_options.working_dir.as_deref(),
+        );
+
+        let disk = prepared
+            .disk
+            .take()
+            .ok_or_else(|| BoxliteError::Internal("prepared rootfs missing disk".into()))?;
+        let resolved_image = prepared.resolved_image;
 
         let mut ctx = ctx.lock().await;
         ctx.container_image_config = Some(container_image_config);
@@ -93,7 +105,8 @@ impl PipelineTask<InitCtx> for ContainerRootfsTask {
     }
 }
 
-/// Pull image and prepare rootfs, then create or reuse COW disk.
+/// Pull image and prepare rootfs, then create or reuse COW disk (test helper).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn run_container_rootfs(
     rootfs_spec: &RootfsSpec,
@@ -108,101 +121,18 @@ async fn run_container_rootfs(
     working_dir_override: Option<&str>,
     built_from: Option<&ResolvedImage>,
 ) -> BoxliteResult<(ContainerImageConfig, Disk, Option<ResolvedImage>)> {
-    let disk_path = layout.disk_path();
-
-    // For restart, reuse existing COW disk
-    if reuse_rootfs {
-        tracing::info!(
-            disk_path = %disk_path.display(),
-            "Restart mode: reusing existing container rootfs disk"
-        );
-
-        if !disk_path.exists() {
-            return Err(BoxliteError::Storage(format!(
-                "Cannot restart: container rootfs disk not found at {}",
-                disk_path.display()
-            )));
-        }
-
-        let disk = Disk::new(disk_path.clone(), DiskFormat::Qcow2, true);
-
-        // Load container config
-        let image = match rootfs_spec {
-            RootfsSpec::Image(r) => {
-                image_for_restart(&runtime.image_manager, r, built_from).await?
-            }
-            RootfsSpec::RootfsPath(path) => {
-                let bundle_dir = std::path::Path::new(path);
-
-                if !bundle_dir.exists() {
-                    return Err(BoxliteError::Storage(format!(
-                        "Rootfs path does not exist: {}",
-                        path
-                    )));
-                }
-
-                runtime
-                    .image_manager
-                    .load_from_local(bundle_dir.to_path_buf(), format!("local:{}", path))
-                    .await?
-            }
-            RootfsSpec::Checkpoint(_) => return Err(checkpoint_unsupported()),
-        };
-        let image_config = image.load_config_shared().await?;
-        let mut container_image_config = ContainerImageConfig::from_oci_config(&image_config)?;
-        if !env.is_empty() {
-            container_image_config.merge_env(env.to_vec());
-        }
-        apply_user_overrides(
-            &mut container_image_config,
-            entrypoint_override,
-            cmd_override,
-            user_override,
-            working_dir_override,
-        );
-
-        return Ok((
-            container_image_config,
-            disk,
-            resolved_image_of(rootfs_spec, reuse_rootfs, &image),
-        ));
-    }
-
-    // Fresh start: pull or load image
-    let image = match rootfs_spec {
-        RootfsSpec::Image(r) => image_for_new_disk(&runtime.image_manager, r).await?,
-        RootfsSpec::RootfsPath(path) => {
-            let bundle_dir = std::path::Path::new(path);
-
-            if !bundle_dir.exists() {
-                return Err(BoxliteError::Storage(format!(
-                    "Rootfs path does not exist: {}",
-                    path
-                )));
-            }
-
-            runtime
-                .image_manager
-                .load_from_local(bundle_dir.to_path_buf(), format!("local:{}", path))
-                .await?
-        }
-        RootfsSpec::Checkpoint(_) => return Err(checkpoint_unsupported()),
+    let req = VmRootfsRequest {
+        rootfs_spec,
+        runtime,
+        layout,
+        reuse_rootfs,
+        disk_size_gb,
+        built_from,
     };
-
-    // Prepare rootfs from image
-    let rootfs_result = if USE_DISK_ROOTFS {
-        prepare_disk_rootfs(&runtime.image_disk_mgr, &image).await?
-    } else if USE_OVERLAYFS {
-        prepare_overlayfs_layers(&image).await?
-    } else {
-        return Err(BoxliteError::Storage(
-            "Merged rootfs not supported. Use overlayfs or disk rootfs.".into(),
-        ));
-    };
-
-    let image_config = image.load_config_shared().await?;
-    let mut container_image_config = ContainerImageConfig::from_oci_config(&image_config)?;
-
+    let mut prepared = runtime.rootfs_binder.prepare_vm_rootfs(&req).await?;
+    let mut container_image_config = prepared.base_image_config.take().ok_or_else(|| {
+        BoxliteError::Internal("prepared rootfs missing base image config".into())
+    })?;
     if !env.is_empty() {
         container_image_config.merge_env(env.to_vec());
     }
@@ -213,259 +143,11 @@ async fn run_container_rootfs(
         user_override,
         working_dir_override,
     );
-
-    let layout_clone = layout.clone();
-    let span = tracing::Span::current();
-    let disk = tokio::task::spawn_blocking(move || {
-        span.in_scope(|| create_cow_disk(&rootfs_result, &layout_clone, disk_size_gb))
-    })
-    .await
-    .map_err(|e| BoxliteError::Internal(format!("COW disk creation task failed: {e}")))??;
-
-    Ok((
-        container_image_config,
-        disk,
-        resolved_image_of(rootfs_spec, reuse_rootfs, &image),
-    ))
-}
-
-/// Create COW disk from base rootfs.
-///
-/// # Arguments
-/// * `rootfs_result` - Result of rootfs preparation (disk image or layers)
-/// * `layout` - Box filesystem layout for disk paths
-/// * `disk_size_gb` - Optional user-specified disk size in GB. If set, the COW disk
-///   will have this virtual size (or the base disk size, whichever is larger).
-fn create_cow_disk(
-    rootfs_result: &ContainerRootfsPrepResult,
-    layout: &crate::runtime::layout::BoxFilesystemLayout,
-    disk_size_gb: Option<u64>,
-) -> BoxliteResult<Disk> {
-    match rootfs_result {
-        ContainerRootfsPrepResult::DiskImage {
-            base_disk_path,
-            disk_size: base_disk_size,
-        } => {
-            // Calculate target disk size: use max of user-specified size and base disk size
-            let target_disk_size = if let Some(size_gb) = disk_size_gb {
-                let user_size_bytes = size_gb * 1024 * 1024 * 1024;
-                std::cmp::max(user_size_bytes, *base_disk_size)
-            } else {
-                *base_disk_size
-            };
-
-            let cow_disk_path = layout.disk_path();
-            let temp_disk = Qcow2Helper::create_cow_child_disk_unsynced(
-                base_disk_path,
-                BackingFormat::Raw,
-                &cow_disk_path,
-                target_disk_size,
-            )?;
-
-            // Keep the COW disk across box restarts; delete it only when the box is removed.
-            let disk_path = temp_disk.leak(); // Prevent cleanup
-            let disk = Disk::new(disk_path, DiskFormat::Qcow2, true); // persistent=true
-
-            tracing::info!(
-                cow_disk = %cow_disk_path.display(),
-                base_disk = %base_disk_path.display(),
-                virtual_size_mb = target_disk_size / (1024 * 1024),
-                "Created container rootfs COW overlay (persistent)"
-            );
-
-            Ok(disk)
-        }
-        ContainerRootfsPrepResult::Layers { .. } => Err(BoxliteError::Internal(
-            "Layers mode requires overlayfs - disk creation not applicable".into(),
-        )),
-        ContainerRootfsPrepResult::Merged(_) => {
-            Err(BoxliteError::Internal("Merged mode not supported".into()))
-        }
-    }
-}
-
-/// Apply entrypoint, CMD, user, and working directory overrides to the
-/// container's init process configuration.
-fn apply_user_overrides(
-    config: &mut ContainerImageConfig,
-    entrypoint_override: Option<&[String]>,
-    cmd_override: Option<&[String]>,
-    user_override: Option<&str>,
-    working_dir_override: Option<&str>,
-) {
-    if let Some(ep) = entrypoint_override {
-        config.entrypoint = ep.to_vec();
-        if !ep.is_empty() {
-            config.cmd.clear();
-        }
-    }
-    if let Some(cmd) = cmd_override.filter(|cmd| !cmd.is_empty()) {
-        config.cmd = cmd.to_vec();
-    }
-    if let Some(user) = user_override {
-        config.user = user.to_string();
-    }
-    if let Some(wd) = working_dir_override {
-        config.working_dir = wd.to_string();
-    }
-}
-
-/// The image a new disk is built from.
-///
-/// The one pull that decides what a box runs, so the one that asks the
-/// registry: the cache is keyed by the ref string, and a tag cached here may
-/// have moved since, or have been cached by someone else's box. A digest names
-/// one build, so the cache is already the answer. `refresh` still starts from
-/// the cache when the registry gives no answer, so an offline host behaves as
-/// it did before.
-///
-/// A restart never comes here: it reads the build its disk was made from, see
-/// [`image_for_restart`].
-async fn image_for_new_disk(
-    images: &ImageManager,
-    image_ref: &str,
-) -> BoxliteResult<crate::images::ImageObject> {
-    if names_one_build(image_ref) {
-        images.pull(image_ref).await
-    } else {
-        images.refresh(image_ref).await
-    }
-}
-
-/// The image a restart reads its config from: the build its disk was made from.
-///
-/// A restart keeps its disk, so the entrypoint, env and user must come from
-/// that same build. The ref alone does not say which one: a new box built from
-/// a tag gets whatever the tag points to now, while the ref's cache entry keeps
-/// the build this host first cached for it. The digest recorded when the disk
-/// was built names the build, and the store indexes every pull under that
-/// digest too, so this is still answered from the cache. A box with nothing
-/// recorded — imported, or made by a release that recorded no build — reads by
-/// ref, which for a box made here names the build this host first cached, the
-/// one that release built its disk from. So does a box whose recorded build
-/// cannot be read.
-async fn image_for_restart(
-    images: &ImageManager,
-    image_ref: &str,
-    built_from: Option<&ResolvedImage>,
-) -> BoxliteResult<crate::images::ImageObject> {
-    if let Some(pinned) = built_from.map(|build| pinned_ref(image_ref, &build.manifest_digest)) {
-        match images.pull(&pinned).await {
-            Ok(image) => return Ok(image),
-            Err(e) => tracing::warn!(
-                image_ref,
-                pinned = %pinned,
-                error = %e,
-                "cannot read the build this box's disk was made from; reading the image by reference"
-            ),
-        }
-    }
-    images.pull(image_ref).await
-}
-
-/// `image_ref` pinned to `digest`: its registry and repository, any tag or
-/// digest it carried replaced. Kept as written rather than normalised, so an
-/// unqualified ref still resolves through the configured search registries.
-fn pinned_ref(image_ref: &str, digest: &str) -> String {
-    let name = image_ref
-        .split_once('@')
-        .map_or(image_ref, |(name, _)| name);
-    // A colon after the last slash is a tag; one before it is a registry port.
-    let name = match name.rsplit_once(':') {
-        Some((repository, tag)) if !tag.contains('/') => repository,
-        _ => name,
-    };
-    format!("{name}@{digest}")
-}
-
-/// Whether `image_ref` is pinned to a digest, and so names one build wherever
-/// it is resolved. A ref that does not parse is left to the pull to reject.
-fn names_one_build(image_ref: &str) -> bool {
-    image_ref
-        .parse::<oci_client::Reference>()
-        .is_ok_and(|reference| reference.digest().is_some())
-}
-
-/// What to record about the image this start read, if anything.
-fn resolved_image_of(
-    rootfs_spec: &RootfsSpec,
-    reuse_rootfs: bool,
-    image: &crate::images::ImageObject,
-) -> Option<ResolvedImage> {
-    records_resolved_image(rootfs_spec, reuse_rootfs).then(|| ResolvedImage {
-        manifest_digest: image.manifest_digest().to_string(),
-        total_layer_size: image.total_layer_size(),
-    })
-}
-
-/// Whether the image this start read is the one the box's disk was built from.
-///
-/// Only when this start built the disk. A restart keeps the disk an earlier
-/// start made but reads the image again by reference, and a moving tag may by
-/// then resolve to a different build — so what it read says nothing about what
-/// the box runs, and recording it would overwrite the record that does.
-///
-/// And only for a registry pull. A local bundle's manifest digest is computed on
-/// this host and names nothing a registry could resolve.
-/// Local create refuses a checkpoint source, so no local box carries one.
-fn checkpoint_unsupported() -> BoxliteError {
-    BoxliteError::Unsupported(crate::runtime::checkpoints::UNSUPPORTED_ON_LOCAL.into())
-}
-
-fn records_resolved_image(rootfs_spec: &RootfsSpec, reuse_rootfs: bool) -> bool {
-    matches!(rootfs_spec, RootfsSpec::Image(_)) && !reuse_rootfs
-}
-
-async fn prepare_overlayfs_layers(
-    image: &crate::images::ImageObject,
-) -> BoxliteResult<ContainerRootfsPrepResult> {
-    let layer_paths = image.layer_extracted().await?;
-
-    if layer_paths.is_empty() {
-        return Err(BoxliteError::Storage(
-            "No layers found for overlayfs".into(),
-        ));
-    }
-
-    let layers_dir = layer_paths[0]
-        .parent()
-        .ok_or_else(|| BoxliteError::Storage("Layer path has no parent directory".into()))?
-        .to_path_buf();
-
-    let layer_names: Vec<String> = layer_paths
-        .iter()
-        .map(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("unknown")
-                .to_string()
-        })
-        .collect();
-
-    tracing::info!(
-        "Prepared {} layers for guest-side overlayfs",
-        layer_names.len()
-    );
-
-    Ok(ContainerRootfsPrepResult::Layers {
-        layers_dir,
-        layer_names,
-    })
-}
-
-/// Prepare disk-based rootfs from image via ImageDiskManager.
-///
-/// Delegates to ImageDiskManager which handles caching, layer merging,
-/// and ext4 creation with staged atomic install.
-async fn prepare_disk_rootfs(
-    image_disk_mgr: &ImageDiskManager,
-    image: &crate::images::ImageObject,
-) -> BoxliteResult<ContainerRootfsPrepResult> {
-    let (base_disk_path, disk_size) = image_disk_mgr.get_or_create_info(image).await?;
-    Ok(ContainerRootfsPrepResult::DiskImage {
-        base_disk_path,
-        disk_size,
-    })
+    let disk = prepared
+        .disk
+        .take()
+        .ok_or_else(|| BoxliteError::Internal("prepared rootfs missing disk".into()))?;
+    Ok((container_image_config, disk, prepared.resolved_image))
 }
 
 #[cfg(test)]

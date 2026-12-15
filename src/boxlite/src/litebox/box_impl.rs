@@ -47,6 +47,7 @@ use crate::{BoxID, BoxInfo};
 pub(super) mod mounts;
 mod operations;
 pub(crate) mod outbound;
+pub(crate) use super::init::rootfs_binder::{FixedImageRootfsBinder, RootfsBinder};
 pub(crate) use operations::{BoxEvent, BoxRun};
 use operations::{StopCommit, StopReason};
 

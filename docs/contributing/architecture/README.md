@@ -24,6 +24,7 @@ How BoxLite's code fits together, for contributors: the runtime, and the hosted 
 | Runtime     | `src/boxlite/src/runtime/`                      | [Concepts](../../concepts/README.md)          |
 | Box handle  | `src/boxlite/src/litebox/`                      | [Concepts](../../concepts/README.md)          |
 | Images      | `src/boxlite/src/images/`                       | [Images](../../concepts/images.md)            |
+| Rootfs binder | `src/boxlite/src/litebox/init/rootfs_binder.rs` | [Storage](../../concepts/storage.md)        |
 | Storage     | `src/boxlite/src/rootfs/`, `src/boxlite/src/volumes/` | [Storage](../../concepts/storage.md)    |
 | Networking  | `src/boxlite/src/net/`                          | [Networking](../../concepts/networking.md)    |
 | Jailer      | `src/boxlite/src/jailer/`                       | [Security](../../concepts/security.md)        |
@@ -80,6 +81,18 @@ image pulling, Box startup) is deferred until first use.
 1. `runtime.create()` returns immediately with handle
 2. First API call triggers initialization pipeline
 3. Pipeline: filesystem layout → boot assets + rootfs prep → Box spawn → guest ready
+
+Container rootfs preparation is decoupled behind the `RootfsBinder` trait
+(`src/boxlite/src/litebox/init/rootfs_binder.rs`), held on
+`RuntimeImpl.rootfs_binder` and invoked by `ContainerRootfsTask` via
+`prepare_vm_rootfs`. The default `FixedImageRootfsBinder` pulls or loads the OCI
+image, creates or reuses `boxes/{box_id}/disks/disk.qcow2`, and returns the
+unmodified base `ContainerImageConfig` alongside `ResolvedImage` provenance
+before `ContainerRootfsTask` applies `BoxOptions` overrides (`env`, `secrets`,
+`entrypoint`, `cmd`, `user`, `working_dir`). Isolating disk and image
+preparation behind this single seam keeps `ContainerRootfsTask` independent of
+the underlying rootfs attachment strategy so future rootfs backends can swap only
+the binder.
 
 Custom kernels are an [RC feature](../../guides/custom-kernel.md). They are
 prepared by the initialization pipeline, not by the VMM controller. The pipeline

@@ -167,6 +167,9 @@ pub struct RuntimeImpl {
     /// no call site names a concrete backend — see [`crate::net::NetworkBackendFactory`].
     pub(crate) network_factory: Arc<dyn crate::net::NetworkBackendFactory>,
 
+    /// Single replacement seam for container rootfs preparation.
+    pub(crate) rootfs_binder: Arc<dyn crate::litebox::box_impl::RootfsBinder>,
+
     /// Runtime filesystem lock (held for lifetime). Prevent from multiple process run on same
     /// BOXLITE_HOME directory
     pub(crate) _runtime_lock: RuntimeLock,
@@ -404,6 +407,7 @@ impl RuntimeImpl {
             disk_lock_manager,
             sync_cleanup_pending: AtomicBool::new(false),
             network_factory: crate::net::default_factory(),
+            rootfs_binder: Arc::new(crate::litebox::box_impl::FixedImageRootfsBinder),
             _runtime_lock: runtime_lock,
             shutdown_token: CancellationToken::new(),
         });
