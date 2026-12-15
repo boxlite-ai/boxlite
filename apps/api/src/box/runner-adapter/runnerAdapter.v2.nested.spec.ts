@@ -3,6 +3,7 @@ import { JobType } from '../enums/job-type.enum'
 import { resolveNestedVirtualization } from './nested-virtualization-policy'
 import { RunnerState } from '../enums/runner-state.enum'
 import { RunnerCapabilityCacheService } from '../services/runner-capability-cache.service'
+import { probeVolumeMountOptions, VOLUME_MOUNT_OPTIONS_CAPABILITY } from '../utils/runner-volume-mount-options'
 
 describe('V2 optional nesting contract', () => {
   function fixture(report: Record<string, unknown> = {}) {
@@ -69,6 +70,34 @@ describe('V2 optional nesting contract', () => {
     const reports = await Promise.all(Array.from({ length: 10 }, () => adapter.runnerInfo()))
 
     expect(reports.every((info) => info.nestedVirtualizationEnabled === true)).toBe(true)
+    expect(repository.findOne).toHaveBeenCalledTimes(1)
+  })
+
+  it.each([
+    { before: [], after: [VOLUME_MOUNT_OPTIONS_CAPABILITY], status: 'supported' },
+    { before: [VOLUME_MOUNT_OPTIONS_CAPABILITY], after: [], status: 'unsupported' },
+  ])('reads $status mount options after a heartbeat on another replica', async ({ before, after, status }) => {
+    const { adapter: replicaA, repository } = fixture({ capabilities: before })
+    const { adapter: replicaB } = fixture()
+    const cacheB = new RunnerCapabilityCacheService()
+    Object.assign(replicaA, { capabilityCache: new RunnerCapabilityCacheService() })
+    Object.assign(replicaB, { capabilityCache: cacheB, runnerRepository: repository })
+    await Promise.all([replicaA.runnerInfo(), replicaB.runnerInfo()])
+
+    repository.findOne.mockResolvedValue({
+      id: 'runner',
+      state: RunnerState.READY,
+      lastChecked: new Date(),
+      capabilities: after,
+    })
+    cacheB.invalidate('runner')
+    expect((await replicaB.runnerInfo()).capabilities).toEqual(after)
+    expect((await replicaA.runnerInfo()).capabilities).toEqual(before)
+
+    repository.findOne.mockClear()
+    await expect(probeVolumeMountOptions(replicaA)).resolves.toEqual({ status })
+    expect(repository.findOne).toHaveBeenCalledWith({ where: { id: 'runner' }, cache: false })
+    await replicaA.runnerInfo()
     expect(repository.findOne).toHaveBeenCalledTimes(1)
   })
 

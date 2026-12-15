@@ -347,9 +347,10 @@ to exercise the write-through, the read guard and the admission lookup.
 The CREATE_BOX job fence (`JobService.insertJobAtSnapshot`) pins the insert to
 the committed Box version it was dispatched from. A speculative first dispatch
 snapshots the Box while its admission is still pending, so that fence accepts
-one legitimate race: the `pending -> admitted` transition. This works because
-`transitionCreationAdmission` stamps `updatedAt` and `creationAdmissionUpdatedAt`
-from one DB-computed value — the exact-equality branch matches only while the
+one legitimate race: the `pending -> admitted` transition. `transitionCreationAdmission`
+locks the eligible Box row before computing a timestamp at least 1 ms past its
+latest `updatedAt`, even if startup committed while admission waited. It writes
+that value to `updatedAt` and `creationAdmissionUpdatedAt`. They match only while the
 admission write is the row's last write, and every later write re-bumps
 `updatedAt` alone and fences the insert again. An admitted or rejected
 snapshot, and the DESTROY_BOX fence, keep the exact-version predicate.
@@ -362,7 +363,9 @@ runner's entry and pending read locally. Other replicas can keep a report
 for the configured TTL, which can exceed 60 seconds. For example, with a
 five-minute TTL, `runnerInfo` rejects a heartbeat older than 60 seconds
 without evicting the report. The filestore check reads the cached capability
-list directly.
+list directly. For read-only mounts, the v2 adapter reads the latest committed
+runner report from PostgreSQL on each mount-options probe. A cached report can
+miss a heartbeat handled by another replica and wrongly put a Box in `ERROR`.
 
 Startup migrations run inside the `dataSourceFactory` registered on `TypeOrmModule.forRootAsync`
 (`advisory-locked-migrations.ts`) under a session-level

@@ -75,18 +75,13 @@ describe('BoxRepository creation admission', () => {
     expect(sql).toContain(`AND state NOT IN ('error', 'destroying', 'destroyed', 'archiving', 'archived')`)
     expect(sql).toContain(`AND "desiredState" <> 'destroyed'`)
     expect(sql).not.toContain('"state" =')
-    // Both stamps come from one DB-computed value: the subquery evaluates the
-    // same DB-monotonic expression every other Box write uses exactly once, so
-    // the committed row answers "updatedAt" = "creationAdmissionUpdatedAt" —
-    // the equality the CREATE_BOX job fence's admitted branch matches on. The
-    // staleness guard refuses the row when a concurrent write this statement's
-    // snapshot cannot see already committed with a newer stamp (EvalPlanQual
-    // rechecks the WHERE against the newer row but does not rerun the
-    // subquery), which is what keeps the written stamp from regressing.
+    expect(sql).toContain('FOR NO KEY UPDATE')
     expect(sql).toContain('"creationAdmissionUpdatedAt" = stamp.stamp')
     expect(sql).toContain('"updatedAt" = stamp.stamp')
     expect(sql).toContain('AND box."updatedAt" < stamp.stamp')
-    expect(sql).toContain(`SELECT GREATEST(clock_timestamp(), "updatedAt" + interval '1 millisecond') AS stamp`)
+    expect(sql).toContain(
+      `SELECT GREATEST(clock_timestamp(), "updatedAt" + interval '1 millisecond') AS stamp FROM eligible`,
+    )
     expect(parameters).toEqual(['box-1', 'pending', 'admitted', null])
     // The cache invalidation runs after the commit, awaited, and carries the
     // full exec projection of the committed row so the write-through replaces

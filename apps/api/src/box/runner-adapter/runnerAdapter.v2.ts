@@ -102,17 +102,15 @@ export class RunnerAdapterV2 implements RunnerAdapter {
     throw new Error('healthCheck is not supported for V2 runners')
   }
 
-  // Both checks share the local TTL (default 3s). The loader bypasses the
-  // TypeORM cache so a shared cached row cannot extend that window.
-  // runnerInfo checks heartbeat age separately, without expiring the entry.
-  private loadRunnerReport(): Promise<Runner | null> {
+  // Bypassing the local cache also skips any in-flight read from before a heartbeat.
+  private loadRunnerReport(useCache = true): Promise<Runner | null> {
     const loader = () => this.runnerRepository.findOne({ where: { id: this.runner.id }, cache: false })
-    return this.capabilityCache ? this.capabilityCache.get(this.runner.id, loader) : loader()
+    return useCache && this.capabilityCache ? this.capabilityCache.get(this.runner.id, loader) : loader()
   }
 
-  async runnerInfo(_signal?: AbortSignal): Promise<RunnerInfo> {
-    const report = await this.loadRunnerReport()
-    _signal?.throwIfAborted()
+  async runnerInfo(signal?: AbortSignal, options?: { cache?: boolean }): Promise<RunnerInfo> {
+    const report = await this.loadRunnerReport(options?.cache)
+    signal?.throwIfAborted()
     const age = Date.now() - (report?.lastChecked?.getTime() ?? NaN)
     const fresh = report?.state === RunnerState.READY && age >= 0 && age <= 60_000
     return {

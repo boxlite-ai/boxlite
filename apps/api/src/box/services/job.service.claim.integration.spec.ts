@@ -4,6 +4,7 @@
  */
 
 import { randomUUID } from 'node:crypto'
+import { setTimeout as delay } from 'node:timers/promises'
 import { DataSource, Repository } from 'typeorm'
 import { CustomNamingStrategy } from '../../common/utils/naming-strategy.util'
 import { JobStatus, JobType, ResourceType } from '../dto/job.dto'
@@ -16,6 +17,7 @@ import { BoxCheckpointState } from '../entities/box-checkpoint-state.entity'
 import { BoxLastActivity } from '../entities/box-last-activity.entity'
 import { Job } from '../entities/job.entity'
 import { BoxRepository } from '../repositories/box.repository'
+import { BOX_MONOTONIC_UPDATED_AT_SQL } from '../utils/box-monotonic-updated-at'
 import { JobService } from './job.service'
 
 const describeIfDatabase = process.env.DB_HOST ? describe : describe.skip
@@ -274,6 +276,48 @@ describeIfDatabase('JobService.claimPendingJobs (integration, real Postgres)', (
         { emit: () => undefined } as any,
         { invalidate: () => undefined, invalidateAndWait: jest.fn().mockResolvedValue(undefined) } as any,
       )
+    })
+
+    it('advances both admission stamps past a concurrent startup write', async () => {
+      const box = await pendingBox('admit-behind-startup')
+      // Force both writers onto the 1 ms floor without depending on machine speed.
+      await dataSource.query(`UPDATE box SET "updatedAt" = clock_timestamp() + interval '1 minute' WHERE id = $1`, [
+        box.id,
+      ])
+      const { admission, startupStamp } = await dataSource.transaction(async (startup) => {
+        const [[row]] = await startup.query(
+          `UPDATE box SET state = 'creating', "updatedAt" = ${BOX_MONOTONIC_UPDATED_AT_SQL}
+           WHERE id = $1 RETURNING "updatedAt"::text AS stamp`,
+          [box.id],
+        )
+        const admission = boxDb.transitionCreationAdmission(
+          box.id,
+          BoxCreationAdmission.PENDING,
+          BoxCreationAdmission.ADMITTED,
+        )
+        // Commit startup only once the second connection is waiting for this transaction.
+        const deadline = Date.now() + 3000
+        while (Date.now() < deadline) {
+          const [waiter] = await startup.query(
+            `SELECT 1 FROM pg_locks WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))`,
+          )
+          if (waiter) return { admission, startupStamp: row.stamp }
+          if (await Promise.race([admission, delay(10)])) break
+        }
+        throw new Error('Admission did not wait for the startup row lock')
+      })
+
+      await expect(admission).resolves.toMatchObject({
+        creationAdmission: BoxCreationAdmission.ADMITTED,
+        state: BoxState.CREATING,
+      })
+      const [result] = await dataSource.query(
+        `SELECT "updatedAt" = "creationAdmissionUpdatedAt" AS equal,
+                "updatedAt" >= $2::timestamptz + interval '1 millisecond' AS advanced
+         FROM box WHERE id = $1`,
+        [box.id, startupStamp],
+      )
+      expect(result).toEqual({ equal: true, advanced: true })
     })
 
     it('accepts the snapshot once the admission committed', async () => {

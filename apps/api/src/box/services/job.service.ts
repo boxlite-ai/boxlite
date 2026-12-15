@@ -256,8 +256,8 @@ export class JobService implements OnModuleDestroy {
     // the committed snapshot without losing versions to timestamp truncation.
     // The admitted branch matches the admission transition itself, which stamps
     // "updatedAt" and "creationAdmissionUpdatedAt" from one DB-computed value.
-    // The transition's staleness guard keeps that stamp strictly newer than
-    // every write committed before it took the row lock, and any later write
+    // The transition computes that stamp from the locked row, so it advances
+    // past every write committed before it took the lock. Any later write
     // re-bumps updatedAt alone and breaks the equality, so the branch can
     // never admit past a destructive change. What it deliberately accepts:
     // concurrent writes to fields the predicate does not pin (autoStop,

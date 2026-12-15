@@ -280,23 +280,9 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
     // runs inside the same transaction. The ADMITTED commit additionally
     // refuses Boxes a concurrent delete or failure already moved past
     // recovery — quota must not be granted to a Box that can no longer serve.
-    // The UPDATE stamps "updatedAt" and "creationAdmissionUpdatedAt" from one
-    // DB-computed value (the subquery evaluates the DB-monotonic stamp — same
-    // expression as every other Box write — exactly once, against the
-    // statement's view of the row), so the two columns are byte-identical on
-    // commit. The staleness guard in the WHERE refuses the row when a write
-    // this statement cannot see at its snapshot already committed with a newer
-    // stamp: under READ COMMITTED, EvalPlanQual rechecks the WHERE against
-    // that newer row but does not rerun the subquery, so without the guard the
-    // statement would write a regressed stamp over it and break the
-    // box-monotonic-updated-at invariant. The CREATE_BOX job fence's admitted
-    // branch relies on the equality: it proves the admission write is strictly
-    // newer than every write committed before it took the row lock, since any
-    // later write re-bumps "updatedAt" alone. RETURNING * answers the row
-    // as of this statement: the post-commit invalidation below writes that
-    // admitted projection through, so the stale pending snapshot (which the
-    // read side rejects and would otherwise survive its TTL) is replaced
-    // instead of merely invalidated.
+    // After waiting for startup, READ COMMITTED rechecks eligibility on the
+    // locked row. Compute the shared stamp from that version so both writers
+    // cannot pick the same 1 ms floor. CREATE_BOX relies on exact equality.
     const admittedGuard =
       to === BoxCreationAdmission.ADMITTED
         ? `AND state NOT IN ('error', 'destroying', 'destroyed', 'archiving', 'archived')
@@ -305,18 +291,21 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
     const box = await this.manager.transaction(async (manager) => {
       await manager.query("SELECT set_config('lock_timeout', $1, true)", [`${CREATION_ADMISSION_LOCK_TIMEOUT_MS}ms`])
       const [rows] = (await manager.query(
-        `UPDATE box
+        `WITH eligible AS (
+           SELECT "updatedAt" FROM box
+           WHERE box.id = $1 AND "creationAdmission" = $2 ${admittedGuard}
+           FOR NO KEY UPDATE
+         ), stamp AS (
+           SELECT ${BOX_MONOTONIC_UPDATED_AT_SQL} AS stamp FROM eligible
+         )
+         UPDATE box
          SET "creationAdmission" = $3,
              "creationAdmissionReason" = $4,
              "creationAdmissionUpdatedAt" = stamp.stamp,
              "updatedAt" = stamp.stamp
-         FROM (
-           SELECT ${BOX_MONOTONIC_UPDATED_AT_SQL} AS stamp
-           FROM box prior
-           WHERE prior.id = $1
-         ) stamp
-         WHERE box.id = $1 AND "creationAdmission" = $2 AND box."updatedAt" < stamp.stamp ${admittedGuard}
-         RETURNING *`,
+         FROM stamp
+         WHERE box.id = $1 AND box."updatedAt" < stamp.stamp
+         RETURNING box.*`,
         [id, from, to, reason ?? null],
       )) as [Record<string, unknown>[], number]
       if (rows.length !== 1) throw new BoxConflictError()
