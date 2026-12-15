@@ -52,7 +52,7 @@ func (c *Client) RecoverBox(ctx context.Context, boxId string, recoverDto dto.Re
 		c.logger.Warn("failed to destroy during recover", "error", err)
 	}
 
-	_, _, err = c.createWithMounts(ctx, createDto, mounts)
+	_, _, err = c.createWithMounts(ctx, createDto, &mounts)
 	return err
 }
 

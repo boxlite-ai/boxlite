@@ -525,6 +525,7 @@ success-path logs or per-output-frame telemetry:
 | `job.wait` | Job `createdAt` → runner `Execute` starts; invalid/future timestamps are skipped | Inherited job context |
 | `job.prepare` | CREATE_BOX payload decoding start → backend create begins | `box_id` |
 | `box.create_prepare` | `Client.Create` validation/options/volume preparation → native lookup begins | `box_id` |
+| `box.plan_agent_mounts` | Child of `box.create_prepare` covering release checks and shared directory publication or reuse. Recovery reuses its preflight plan and skips this step. | `box_id` |
 | `box.get_or_create` | Immediately around `Runtime.GetOrCreate` | `box_id` |
 | `box.start` | Immediately around `Box.Start`; includes image pull and total VM startup | `box_id` |
 | `update_job_status` | Job status report → API response/retry outcome | `job.id`, `job.status` |

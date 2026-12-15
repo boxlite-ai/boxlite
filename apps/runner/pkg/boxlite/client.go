@@ -466,14 +466,10 @@ func (c *Client) NestedVirtualizationEnabled() bool {
 // Create creates a new box (VM) from the given image and configuration.
 // Returns the box ID and runtime version.
 func (c *Client) Create(ctx context.Context, boxDto dto.CreateBoxDTO) (string, string, error) {
-	mounts, err := c.planAgentMounts(boxDto.Volumes)
-	if err != nil {
-		return "", "", err
-	}
-	return c.createWithMounts(ctx, boxDto, mounts)
+	return c.createWithMounts(ctx, boxDto, nil)
 }
 
-func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, mounts agentMounts) (string, string, error) {
+func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, mounts *agentMounts) (string, string, error) {
 	parentCtx := ctx
 	ctx, prepareSpan := otel.Tracer("runner").Start(ctx, "box.create_prepare")
 	prepareSpan.SetAttributes(attribute.String("box_id", boxDto.Id))
@@ -484,6 +480,20 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 			prepareSpan.End()
 		}
 	}()
+	// Recovery already selected and checked the releases before destroying the old Box.
+	if mounts == nil {
+		_, span := otel.Tracer("runner").Start(ctx, "box.plan_agent_mounts")
+		span.SetAttributes(attribute.String("box_id", boxDto.Id))
+		plan, err := c.planAgentMounts(boxDto.Volumes)
+		if err != nil {
+			span.SetStatus(codes.Error, "agent mount planning failed")
+		}
+		span.End()
+		if err != nil {
+			return "", "", err
+		}
+		mounts = &plan
+	}
 	cpus, err := dto.CPUAllocation(boxDto.CpuQuota)
 	if err != nil {
 		return "", "", errdefs.ErrInvalidArgument.WithMessage(err.Error())
