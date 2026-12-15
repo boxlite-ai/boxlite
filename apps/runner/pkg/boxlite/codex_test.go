@@ -145,3 +145,73 @@ func TestCodexLaunchErrorsAreSanitized(t *testing.T) {
 		}
 	}
 }
+
+func TestCodexRejectsUntrustedReleasePaths(t *testing.T) {
+	root := t.TempDir()
+	owner := uint32(os.Getuid())
+	dir := filepath.Join(root, codexTarget)
+	valid := filepath.Join(dir, codexRelease+"-"+strings.Repeat("a", 64))
+	for _, path := range []string{valid, valid[:len(valid)-1], valid[:len(valid)-1] + "z", filepath.Join(root, "other")} {
+		writeAgentFixture(t, path, "codex", "NOTICE", "LICENSE", "common.sh", "setup.sh", "start.sh")
+		if got := codexReady(root, owner, path); got != (path == valid) {
+			t.Fatalf("unexpected readiness for %q: %v", path, got)
+		}
+	}
+	if err := os.Chmod(filepath.Dir(valid), 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if codexReady(root, owner, valid) {
+		t.Fatal("accepted writable release parent")
+	}
+}
+
+func writeAgentFixture(t *testing.T, release string, files ...string) {
+	t.Helper()
+	if err := os.MkdirAll(release, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range files {
+		if err := os.WriteFile(filepath.Join(release, name), nil, 0o555); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestAgentMountPlanRejectsConflictsBeforeRuntimeLookup(t *testing.T) {
+	root := t.TempDir()
+	client := &Client{testAgentRoot: root}
+	for _, target := range []string{codexTarget, openCodeTarget} {
+		dir := filepath.Join(root, target)
+		release := filepath.Join(dir, codexRelease+"-"+strings.Repeat("c", 64))
+		files := []string{"codex", "NOTICE", "LICENSE", "common.sh", "setup.sh", "start.sh"}
+		if target == openCodeTarget {
+			release = filepath.Join(dir, "2.2.2", "linux-amd64")
+			files = []string{"opencode", "LICENSE", "common.sh", "setup.sh", "start.sh"}
+		}
+		writeAgentFixture(t, release, files...)
+		if err := os.Symlink(release, filepath.Join(dir, "current")); err != nil {
+			t.Fatal(err)
+		}
+		req := dto.CreateBoxDTO{Id: "conflict", Volumes: []dto.VolumeDTO{{MountPath: target}}}
+		if _, _, err := client.Create(t.Context(), req); !errdefs.IsInvalidArgument(err) || !strings.Contains(err.Error(), target) {
+			t.Fatalf("expected %s conflict, got %v", target, err)
+		}
+	}
+	plan, err := client.planAgentMounts([]dto.VolumeDTO{{MountPath: "/work"}})
+	if err != nil || plan.openCode == nil || plan.codex == "" {
+		t.Fatalf("compatible mounts rejected: %+v, %v", plan, err)
+	}
+}
+
+func TestCodexSetupExecFailureStopsStartup(t *testing.T) {
+	failure := errors.New("guest unavailable")
+	box := serviceBox{id: "offline", exec: func(_ context.Context, _ string, args ...string) (*boxlite.ExecResult, error) {
+		if args[0] != codexTarget+"/setup.sh" {
+			t.Fatal("start ran after setup failed")
+		}
+		return nil, failure
+	}}
+	if err := ensureCodexService(t.Context(), box); !errors.Is(err, failure) || !strings.Contains(err.Error(), "setup") {
+		t.Fatalf("lost setup error: %v", err)
+	}
+}

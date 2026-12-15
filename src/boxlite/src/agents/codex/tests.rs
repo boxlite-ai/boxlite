@@ -1,4 +1,5 @@
 mod connection;
+mod limits;
 use super::*;
 use futures::{SinkExt, StreamExt};
 use tokio::io::DuplexStream;
@@ -86,10 +87,14 @@ fn only_supported_create_options_reach_the_server() {
         ..Default::default()
     };
     options.config.model = Some("test-model".into());
+    options.config.reasoning = Some("high".into());
+    options.config.instructions = Some("Review only".into());
     let params = start_params(&options).unwrap();
     capture_params("thread/start", &params);
     assert_eq!(params["model"], "test-model");
     assert_eq!(params["cwd"], "/work");
+    assert_eq!(params["developerInstructions"], "Review only");
+    assert_eq!(params["config"]["model_reasoning_effort"], "high");
     assert_eq!(params["approvalPolicy"], "never");
     options.config.permissions = Some(json!({"mode":"interactive"}));
     assert!(matches!(
@@ -313,10 +318,8 @@ async fn cancelled_admission_cannot_replay_or_steer_an_existing_turn() {
     assert!(busy.unwrap_err().to_string().contains("busy"));
 }
 
-#[tokio::test]
-async fn failed_resume_preserves_history_and_does_not_create_a_thread() {
-    let (client, mut socket) = pair().await;
-    let agent = Agent::new(
+fn session_for_lookup(client: Client) -> Agent {
+    Agent::new(
         Session::new(
             client,
             json!({"thread":{"id":THREAD}}),
@@ -324,7 +327,13 @@ async fn failed_resume_preserves_history_and_does_not_create_a_thread() {
             AgentConfig::default(),
         )
         .unwrap(),
-    );
+    )
+}
+
+#[tokio::test]
+async fn failed_resume_preserves_history_and_does_not_create_a_thread() {
+    let (client, mut socket) = pair().await;
+    let agent = session_for_lookup(client);
     let server = async {
         let request = receive(&mut socket, "thread/resume").await;
         assert_eq!(request["params"]["threadId"], THREAD);
