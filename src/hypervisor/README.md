@@ -138,9 +138,10 @@ nonzero architectural PMU version.
 
 ## Host execution
 
+Every x86 backend must support moving a vCPU between worker threads.
 `X86Vcpu::detach` releases the thread binding after the VMM completes
 pending I/O. Rejection returns the bound vCPU so its thread can finish I/O.
-The resulting `X86DetachedVcpu` can move between threads. On KVM the
+On success, `X86DetachedVcpu::bind` attaches it to the calling thread. On KVM the
 descriptor, XSAVE metadata and snapshot eligibility move together as a
 single value. The kick reservation belongs to the worker thread.
 

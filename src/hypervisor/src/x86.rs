@@ -60,11 +60,6 @@ pub struct X86BootRegisters {
 
 /// Boot configuration and paused platform-state transfer for an x86 VM.
 pub trait X86Vm: Vm<Vcpu: X86Vcpu> {
-    /// Whether this backend supports moving vCPUs between worker threads.
-    fn supports_vcpu_parking(&self) -> bool {
-        false
-    }
-
     /// Captures VM-global state and starts a snapshot round with all vCPUs and
     /// IRQ producers stopped. Complete pending userspace I/O first, then save
     /// the VM and call [`X86Vcpu::save_state`] once per vCPU in the round.
@@ -107,20 +102,11 @@ pub trait X86Vm: Vm<Vcpu: X86Vcpu> {
 /// Boot configuration and paused-state transfer for an x86 vCPU.
 pub trait X86Vcpu: Vcpu {
     /// Releases the worker binding after the caller completes pending device I/O.
+    /// Every x86 backend must allow the detached vCPU to bind to another thread.
     /// A rejection returns the still-bound vCPU to the caller.
     fn detach(self) -> VcpuDetach<Self>
     where
-        Self: Sized,
-    {
-        Err((
-            Box::new(self),
-            crate::Error::ConfigureVcpu {
-                id: 0,
-                operation: "detach CPU (unsupported backend)",
-                source: std::io::ErrorKind::Unsupported.into(),
-            },
-        ))
-    }
+        Self: Sized;
 
     /// Captures a stopped CPU without entering the guest. Complete I/O first.
     /// Start each snapshot round with [`X86Vm::save_state`]. KVM rejects saves

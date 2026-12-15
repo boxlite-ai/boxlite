@@ -295,6 +295,10 @@ fn snapshot_defaults_fail_closed_for_an_unsnapshotable_backend() {
         }
     }
     impl X86Vcpu for Cpu {
+        fn detach(self) -> crate::VcpuDetach<Self> {
+            panic!("unexpected vCPU detach")
+        }
+
         fn set_cpu_features(
             &mut self,
             _: &[crate::X86CpuidEntry],
