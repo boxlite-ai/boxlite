@@ -52,14 +52,25 @@ describe('NotificationService box state events', () => {
     const box = Object.assign(new Box('us', 'box-1'), { id: 'box-id-1', updatedAt })
     const notificationEmitter = { emitBoxStateUpdated: jest.fn(), emitBoxDesiredStateUpdated: jest.fn() }
     const boxService = { toBoxDto: jest.fn().mockResolvedValue({ id: 'box-id-1' }) }
+    const publish = jest.fn().mockResolvedValue(1)
     const service = new NotificationService(
       notificationEmitter as never,
       {} as never,
       boxService as never,
-      { publish: jest.fn().mockResolvedValue(1) } as never,
+      { publish } as never,
     )
-    return { service, box, updatedAt, notificationEmitter, boxService }
+    return { service, box, updatedAt, notificationEmitter, boxService, publish }
   }
+
+  it('keeps webhook attribution out of the readiness and dashboard payloads', async () => {
+    const { service, box, publish, notificationEmitter } = makeService()
+    const event = new BoxStateUpdatedEvent(box, BoxState.CREATING, BoxState.ERROR, { reason: 'create_timeout' })
+
+    await service.handleBoxStateUpdated(event)
+
+    expect(Object.keys(JSON.parse(publish.mock.calls[0][1])).sort()).toEqual(['box', 'newState', 'oldState'])
+    expect(notificationEmitter.emitBoxStateUpdated).toHaveBeenCalledWith({ id: box.id }, 'creating', 'error')
+  })
 
   it.each([BoxState.DESTROYING, BoxState.DESTROYED])(
     'enriches a terminal %s event from a full DTO read without activity options',

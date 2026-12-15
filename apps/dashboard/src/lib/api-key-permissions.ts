@@ -21,6 +21,7 @@ export const API_KEY_PERMISSION_LABELS: Record<string, string> = {
   'write:secrets': 'Create and delete secrets',
   'read:members': 'View members',
   'write:members': 'Manage members and invitations',
+  'write:webhooks': 'Manage webhooks',
   'write:templates': 'Manage legacy templates',
   'delete:templates': 'Delete legacy templates',
   'read:audit_logs': 'View audit logs',
@@ -33,9 +34,14 @@ export const API_KEY_PERMISSION_HELP: Record<string, string> = {
   'delete:apps': 'Allows deleting Apps in this organization.',
   'write:images': 'Includes creating and deleting image aliases.',
   'write:members': 'Includes member and invitation management, and API key revocation.',
+  'write:webhooks':
+    'Manage endpoints and signing secrets, replay deliveries, and receive organization-wide Box and Volume events even without the corresponding read permissions.',
 }
 export const SUPPORTED_API_KEY_PERMISSIONS = Object.values(Permission).filter(
   (permission) => permission !== Permission.UNKNOWN_DEFAULT_OPEN_API,
+)
+export const STANDARD_API_KEY_PERMISSIONS = SUPPORTED_API_KEY_PERMISSIONS.filter(
+  (permission) => permission !== Permission.WRITE_WEBHOOKS,
 )
 
 const primaryGroupNames = ['Boxes', 'Apps', 'Volumes', 'Images', 'Registries', 'Members', 'Secrets']

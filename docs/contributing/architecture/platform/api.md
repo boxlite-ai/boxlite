@@ -313,8 +313,10 @@ serves and the events it emits are catalogued below alongside its routes.
 | `DELETE` | `/api-keys/{name}`          | Deletes the caller's API key by name.                          |
 | `DELETE` | `/api-keys/{userId}/{name}` | Deletes a named API key belonging to a specified user.         |
 
-Omitting `permissions` requests all supported non-App scopes and the App scopes enabled for the
-organization. Explicit arrays retain their meaning, including `[]` for a key with no permissions.
+Omitting `permissions` requests all standard scopes, including only the App scopes enabled
+for the organization. An empty array `[]` creates a key with no permissions. Only a signed-in
+owner can explicitly request `write:webhooks` for a key. The default set excludes it.
+API keys cannot delegate this scope, and custom roles cannot include it.
 The Go constructor `NewCreateApiKey(name, permissions)` omits the field for a nil slice and sends
 `[]` for an empty slice.
 
@@ -544,14 +546,22 @@ Platform operators register and manage runners through the administrator API. Ru
 
 | Method | Path                                                                         | What it does                                               |
 | ------ | ---------------------------------------------------------------------------- | ---------------------------------------------------------- |
-| `POST` | `/webhooks/organizations/{organizationId}/app-portal-access`             | Creates access to the organization's Svix consumer portal. |
+| `POST` | `/webhooks/organizations/{organizationId}/app-portal-access`             | Returns a Svix portal token and URL to an authorized caller. |
 | `POST` | `/webhooks/organizations/{organizationId}/send`                          | Sends a webhook event to the organization.                 |
 | `GET`  | `/webhooks/organizations/{organizationId}/messages/{messageId}/attempts` | Lists delivery attempts for a webhook message.             |
 | `GET`  | `/webhooks/status`                                                       | Reports webhook service status.                            |
-| `GET`  | `/webhooks/organizations/{organizationId}/initialization-status`         | Reports whether organization webhooks are initialized.     |
-| `POST` | `/webhooks/organizations/{organizationId}/initialize`                    | Initializes webhooks for an organization.                  |
+| `GET`  | `/webhooks/organizations/{organizationId}/initialization-status`         | Finds or creates the Svix app for older SDK clients.       |
+| `POST` | `/webhooks/organizations/{organizationId}/initialize`                    | Ensures the Svix app exists for older admin clients.       |
 | `GET`  | `/audit`                                                                 | Lists audit records available to the caller.               |
 | `GET`  | `/audit/organizations/{organizationId}`                                  | Lists one organization's audit records.                    |
+
+With Svix configured, every organization has webhook access by default.
+Portal access and initialization status require an owner session, a key from
+the organization with `write:webhooks`, or a system administrator key.
+The scope allows subscriptions to Box and Volume events without separate read scopes.
+The first portal request or event creates the application if needed, using
+the organization ID as its UID. Existing subscriptions keep the same UID.
+See [webhook access and compatibility](../../../../apps/api/src/webhook/README.md).
 
 </details>
 

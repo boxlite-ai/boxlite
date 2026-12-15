@@ -37,6 +37,20 @@ Reverting this migration restores a nullable `varchar(10)` and the original uniq
 constraint. Restoring historical code values requires a backup taken before the drop.
 Reverting the pre-deploy migration drops the attribution column and its partial index.
 
+### Organization webhooks
+
+Every organization uses its ID as the Svix application UID. No backfill is required.
+
+Rolling back pre-deploy migration `1797200000000` removes `write:webhooks` from
+API keys and their permission enum. It preserves all other labels in their
+current order, even if the Region and Runner scopes have already been retired.
+
+Run the post-deploy migration `1797033600000` after all old API instances have
+stopped reading `webhook_initialization`. Dropping this table leaves Svix
+applications and subscriptions intact. Reverting recreates an empty table.
+To roll back to an API that relies on the rows, restore them from a backup
+taken before the drop.
+
 ## Overview
 
 The expand and contract pattern splits database changes into two phases:

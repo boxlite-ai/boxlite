@@ -777,6 +777,14 @@ describe('BoxService inbound defaults', () => {
     // already ADMITTED (the pool Box is STARTED — there is no startup race),
     // guarded on the row still being pool stock.
     expect(quotaStub.reserveExisting).toHaveBeenCalledTimes(1)
+    expect(service['eventEmitter'].emit).toHaveBeenCalledWith(
+      BoxEvents.STATE_UPDATED,
+      expect.objectContaining({
+        oldState: BoxState.STARTED,
+        newState: BoxState.STARTED,
+        cause: { actorKind: 'user', reason: 'warm_pool_claim' },
+      }),
+    )
     expect(quotaStub.releaseExisting).not.toHaveBeenCalled()
     expect(boxRepository.update).toHaveBeenCalledWith(
       'pool-1',

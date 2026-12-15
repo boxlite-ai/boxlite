@@ -37,8 +37,6 @@ export const queryKeys = {
     all: ['webhooks'] as const,
     appPortalAccess: (organizationId: string) =>
       [...queryKeys.webhooks.all, organizationId, 'app-portal-access'] as const,
-    initializationStatus: (organizationId: string) =>
-      [...queryKeys.webhooks.all, organizationId, 'initialization-status'] as const,
   },
   organization: {
     all: ['organization'] as const,

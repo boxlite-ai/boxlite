@@ -1075,7 +1075,7 @@
   },
   "dashboard/src/components/CreateApiKeyDialog.permissions.spec.tsx": {
     "@typescript-eslint/no-non-null-assertion": {
-      "count": 36
+      "count": 35
     }
   },
   "dashboard/src/components/CreateApiKeyDialog.render.test.tsx": {

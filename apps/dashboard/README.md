@@ -221,6 +221,19 @@ Error reports keep the route template, drop referrers, session-entry fields and 
 
 Withdrawal, an organization switch or sign-out stops recording and error capture and returns posthog-js to the PostHog host. PostHog storage stays in memory, so each page load starts a new recording.
 
+### Webhook
+
+The Dashboard shows this section only after it confirms you own the selected
+organization and the API reports `webhooksEnabled: true` in `GET /api/config`.
+For self-hosted deployments,
+[configure Svix on the API](../api/src/webhook/README.md#configuration)
+and reload the Dashboard.
+
+Under **Organization → Settings → Webhook**, select **Open Svix Portal** to
+manage endpoints and review delivery attempts for the selected organization.
+Each click requests a fresh single-use link and opens the portal in a new tab.
+If the session expires, open the portal again from Settings.
+
 ## Managed checkpoints
 
 **Boxes → Checkpoints** lists reusable disk archives captured from eligible stopped Boxes.
@@ -751,9 +764,15 @@ duplicates, updates with fixed scope, write permissions, and refusals named by b
 
 ## Console API key permissions and expiration
 
-**New API key** defaults to **All available permissions** and **30 days**.
-This selects every grant the signed-in member can choose in the current
-organization.
+**New API key** defaults to **30 days**. Owners start with **All standard
+permissions**. Other members start with **All available permissions**.
+Every preset excludes webhook management.
+
+Only owners can select **Adjust permissions → Webhooks → Manage webhooks**
+to grant `write:webhooks`. The key can manage endpoints and signing secrets,
+replay deliveries and subscribe to organization-wide Box and Volume events
+even without `read:volumes`. To issue a dedicated webhook key, clear the other
+permissions. See [webhook management access](../api/src/webhook/README.md#webhook-management-access).
 
 The Console includes new schema permissions when it is built with the updated
 API client.
@@ -767,8 +786,9 @@ without a dedicated group appear under **Other permissions**. Manual changes
 select **Custom access**, and technical scope identifiers are available in
 expandable details.
 
-A permissions refresh keeps the draft grants. If the available set changes,
-reselect **All available permissions** to update the selection.
+A permissions refresh preserves the draft without adding new grants. Losing
+owner access clears a pending webhook grant. Reselecting the default preset
+also clears it.
 
 Empty and revoked selections block creation. Creation also waits for permissions
 to load, and a refresh is available after a failure.
@@ -783,14 +803,14 @@ the selected bundle; it does not accumulate permissions from earlier choices.
 Preset previews: [desktop](../../docs/contributing/investigations/assets/api-key-access-presets/desktop.png)
 and [390px viewport](../../docs/contributing/investigations/assets/api-key-access-presets/narrow.png).
 
-Custom access and All available permissions summaries, plus resource groups, show selected/available counts, such as
+Custom access, default presets and resource groups show selected/available counts, such as
 **13/13 permissions selected** and **3/3 selected**. Implicit Box reading is excluded.
 
 Manual complete selections also show **All available permissions selected**.
-Selecting All takes a snapshot: later grants are not automatically added, and a
-changed grant set changes the effective choice to Custom access. Revoked selections
-remain removable and block creation, but are excluded from available counts and
-prevent the all-selected indication.
+When the available set changes, the form switches to **Custom access** if
+the draft differs from the default preset. The form drops revoked App and
+webhook permissions. Other unavailable selections block creation until you
+remove them and do not count toward the available total.
 
 Loading and errors hide stale counts.
 Selection completeness previews: [before](../../docs/contributing/investigations/assets/api-key-all-permissions/before.png),
@@ -808,8 +828,8 @@ Users can explicitly select **No expiration**, 90 days or one year. Existing key
 and Quickstart defaults are unchanged. A successful creation displays the returned
 permissions and expiration with a one-time secret. Absolute expiration dates use English formatting while retaining the browser’s local timezone. The secret is a selectable, horizontally scrollable single line with a fixed copy icon on its right; copy success is announced and failure preserves manual selection and retry. Copy is explicit and does not
 close the result. Closing the dialog or switching organization discards the secret
-and ignores late responses. Unavailable selected permissions remain visible until
-removed; permission changes invalidate in-flight results. Background membership refreshes
+and ignores late responses. Permission changes invalidate in-flight results.
+Background membership refreshes
 preserve the open draft and completed secret when the granted scopes remain unchanged.
 Overlapping membership requests apply only the latest response or failure. Known request failures
 retain the draft; uncertain network/server outcomes require checking the list
