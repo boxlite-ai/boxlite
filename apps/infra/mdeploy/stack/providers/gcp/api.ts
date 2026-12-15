@@ -585,7 +585,11 @@ export const gcpApiProvider =
         ],
       },
     }
-    const service = new gcp.cloudrunv2.Service('Api', serviceArgs, {
+    const apiArgs =
+      $app.stage === 'stage'
+        ? { ...serviceArgs, template: { ...serviceArgs.template, executionEnvironment: 'EXECUTION_ENVIRONMENT_GEN2' } }
+        : serviceArgs
+    const service = new gcp.cloudrunv2.Service('Api', apiArgs, {
       /*
        * The grants above among them. Cloud Run resolves every `secretKeyRef`
        * while creating the revision, so a binding that lands a moment later is

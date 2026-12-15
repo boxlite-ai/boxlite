@@ -89,6 +89,18 @@ for (const stage of ['dev', 'prod', 'preview', 'stage']) {
   })
 }
 
+test('only the stage API pins the Cloud Run execution environment to Gen2', () => {
+  for (const stage of ['dev', 'stage', 'prod', 'preview']) {
+    const services = platformServices(stage).filter((resource) => resource.kind === 'gcp.cloudrunv2.Service')
+    const pinned = services.filter((service) => service.args.template.executionEnvironment !== undefined)
+    assert.deepEqual(
+      pinned.map((service) => [service.logical, service.args.template.executionEnvironment]),
+      stage === 'stage' ? [['Api', 'EXECUTION_ENVIRONMENT_GEN2']] : [],
+      stage,
+    )
+  }
+})
+
 for (const stage of ['dev', 'prod', 'stage']) {
   for (const [logical, port, protocol] of [
     ['Api', 3000, 'http1'],

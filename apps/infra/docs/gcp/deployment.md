@@ -109,6 +109,9 @@ requests 2 vCPU and 2 GiB for each API container. Set both fields together, or o
 to leave container limits unspecified. CPU and memory must fit the
 [Cloud Run service limits](https://cloud.google.com/run/docs/configuring/services/memory-limits).
 
+For `boxlite-app-stage-api`, mdeploy sets the Cloud Run revision's execution environment to Gen2
+(`--execution-environment=gen2`). Other environments leave this choice to Cloud Run.
+
 Set `deploy.api.minInstances` in the mstage declaration to override the service-level minimum (for example, `5`).
 An explicit `0` allows scale-to-zero even with hosted CI. When omitted, hosted CI sets a minimum of one; otherwise the minimum is omitted.
 
