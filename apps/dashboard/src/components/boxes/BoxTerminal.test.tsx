@@ -7,6 +7,7 @@
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { BoxliteError } from '@/api/errors'
 import { BoxTerminal } from './BoxTerminal'
 
 const mocks = vi.hoisted(() => ({
@@ -290,6 +291,55 @@ describe('BoxTerminal', () => {
     act(() => open().onclose?.())
     expect(container.textContent).toContain('Connection lost')
     expect(mocks.api.killTerminalExec).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(['exec', 'upgrade'])('shows the server balance message on %s refusal', async (phase) => {
+    const error = BoxliteError.fromString('Server balance reason', { statusCode: 403, code: 'insufficient_balance' })
+    if (phase === 'exec') mocks.api.startTerminalExec.mockRejectedValue(error)
+    render()
+    await settle()
+    if (phase === 'upgrade') {
+      mocks.api.terminalAttachUrl.mockRejectedValue(error)
+      act(() => FakeSocket.instances[0].onerror?.())
+      await settle()
+    }
+    expect(container.textContent).toContain('Server balance reason')
+  })
+
+  it('explains an open session closed for insufficient balance', async () => {
+    render()
+    await settle()
+    const socket = open()
+    mocks.api.terminalAttachUrl.mockRejectedValue(
+      BoxliteError.fromString('Server balance reason', { statusCode: 403, code: 'insufficient_balance' }),
+    )
+    act(() => socket.onclose?.())
+    await settle()
+    expect(container.textContent).toContain('Server balance reason')
+    expect(mocks.api.killTerminalExec).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps a reconnected terminal connected when the timed-out attempt is refused late', async () => {
+    vi.useFakeTimers()
+    let refuse!: (error: Error) => void
+    mocks.api.startTerminalExec.mockReturnValueOnce(
+      new Promise<string>((_resolve, reject) => {
+        refuse = reject
+      }),
+    )
+    render()
+    await settle()
+    act(() => vi.advanceTimersByTime(30_000))
+    expect(container.textContent).toContain('Connection timed out')
+
+    reconnect()
+    await settle()
+    open()
+    refuse(BoxliteError.fromString('Server balance reason', { statusCode: 403, code: 'insufficient_balance' }))
+    await settle()
+
+    expect(container.textContent).toContain('Connected')
+    expect(container.textContent).not.toContain('Server balance reason')
   })
 
   it('releases the shell when attach-ticket acquisition fails', async () => {

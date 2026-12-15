@@ -81,7 +81,7 @@ async fn assert_mounts(home: &Path, url: Option<&str>, id: &str, source: &Path, 
 #[ignore = "requires native runtime, KVM and VMM_KERNEL"]
 async fn runtime_mounts_round_trip_across_cli_processes() {
     let home = PerTestBoxHome::new();
-    let id = {
+    let (id, volume) = {
         let runtime = RuntimeBuilder::new(BoxliteOptions {
             home_dir: home.path.clone(),
             image_registries: boxlite_test_utils::test_registries(),
@@ -90,6 +90,14 @@ async fn runtime_mounts_round_trip_across_cli_processes() {
         .with_features(ExperimentalFeatures::parse(FEATURES).unwrap())
         .build()
         .unwrap();
+        let volume = runtime
+            .volumes()
+            .unwrap()
+            .create(Some("data"))
+            .await
+            .unwrap();
+        let payload = home.path.join("volumes").join(&volume.id).join("_data");
+        std::fs::write(payload.join("probe"), "from volume\n").unwrap();
         let mut options = BoxOptions {
             rootfs: RootfsSpec::Image("alpine:latest".into()),
             network: NetworkSpec::Disabled,
@@ -104,12 +112,13 @@ async fn runtime_mounts_round_trip_across_cli_processes() {
             custom_kernel::KernelOptions::new(std::env::var_os("VMM_KERNEL").expect("VMM_KERNEL"))
                 .with_format(custom_kernel::KernelFormat::Elf),
         );
-        runtime
+        let id = runtime
             .create(options, None)
             .await
             .unwrap()
             .id()
-            .to_string()
+            .to_string();
+        (id, volume.id)
     };
     let scratch = tempfile::tempdir().unwrap();
     let source = scratch.path().canonicalize().unwrap().join("source");
@@ -119,6 +128,8 @@ async fn runtime_mounts_round_trip_across_cli_processes() {
         "mount",
         "add",
         &id,
+        "--type",
+        "bind",
         "--source",
         source.to_str().unwrap(),
         "--box-path",
@@ -143,6 +154,31 @@ async fn runtime_mounts_round_trip_across_cli_processes() {
     output(&home.path, None, &remove).await;
     assert_eq!(output(&home.path, None, &inspect).await, b"null\n");
 
+    // Managed volume add/list/rm through the embedded CLI before the server
+    // acquires the home lock.
+    let added = output(
+        &home.path,
+        None,
+        &[
+            "mount", "add", &id, "--type", "volume", "--source", "data", "--target", "/data",
+        ],
+    )
+    .await;
+    let added = String::from_utf8(added).unwrap();
+    assert!(added.contains("configured"));
+    assert!(added.contains(&format!("volume:{volume}")));
+    let listed: Value = serde_json::from_slice(
+        &output(&home.path, None, &["mount", "ls", &id, "--format", "json"]).await,
+    )
+    .unwrap();
+    assert_eq!(listed[0]["managed_volume"], volume);
+    assert_eq!(listed[0]["target"], "/data");
+    assert_eq!(listed[0]["state"], "configured");
+    output(&home.path, None, &["mount", "rm", &id, "--target", "/data"]).await;
+    assert_eq!(
+        output(&home.path, None, &["mount", "ls", &id, "--format", "json"]).await,
+        b"[]\n"
+    );
     let home_path = home.path.clone();
     let mut serve = ServeChild::start_with_home(home, &[], None, Some(FEATURES));
     let url = serve.url();
@@ -206,5 +242,63 @@ async fn runtime_mounts_round_trip_across_cli_processes() {
     .unwrap();
     assert_eq!(listed, json!([]));
     assert!(!run(&home_path, remote, &remove).await.status.success());
+
+    let added = output(
+        &home_path,
+        remote,
+        &[
+            "mount", "add", &id, "--type", "volume", "--source", "data", "--target", "/data",
+        ],
+    )
+    .await;
+    let added = String::from_utf8(added).unwrap();
+    assert!(added.contains("mounted"));
+    assert!(added.contains(&format!("volume:{volume}")));
+    let listed: Value = serde_json::from_slice(
+        &output(
+            &home_path,
+            remote,
+            &["mount", "ls", &id, "--format", "json"],
+        )
+        .await,
+    )
+    .unwrap();
+    assert_eq!(listed[0]["managed_volume"], volume);
+    assert_eq!(listed[0]["target"], "/data");
+    assert_eq!(listed[0]["state"], "mounted");
+    assert_eq!(
+        output(
+            &home_path,
+            remote,
+            &["exec", &id, "--", "cat", "/data/probe"],
+        )
+        .await,
+        b"from volume\n"
+    );
+    output(
+        &home_path,
+        remote,
+        &["mount", "rm", &id, "--target", "/data"],
+    )
+    .await;
+    assert_eq!(
+        output(
+            &home_path,
+            remote,
+            &["mount", "ls", &id, "--format", "json"]
+        )
+        .await,
+        b"[]\n"
+    );
+    assert!(
+        !run(
+            &home_path,
+            remote,
+            &["exec", &id, "--", "cat", "/data/probe"],
+        )
+        .await
+        .status
+        .success()
+    );
     output(&home_path, remote, &["rm", "--force", &id]).await;
 }

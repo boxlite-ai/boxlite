@@ -28,14 +28,19 @@ static NEXT: AtomicU64 = AtomicU64::new(0);
 thread_local! {
     static OMIT_MOUNT_ID: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static BEFORE_STATX: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    static MOUNT_IDS: std::cell::Cell<Option<[(&'static str, u64); 2]>> = const { std::cell::Cell::new(None) };
 }
 
 pub(super) fn before_next_statx(callback: impl FnOnce() + 'static) {
     BEFORE_STATX.with(|hook| *hook.borrow_mut() = Some(Box::new(callback)));
 }
 
-// Interpose only in the test binary, preserving real host results except for a
-// thread-local old-kernel response. Production still calls libc::statx directly.
+pub(super) fn set_mount_ids(ids: [(&'static str, u64); 2]) {
+    MOUNT_IDS.set(Some(ids));
+}
+
+// Interpose only in the test binary, with thread-local overrides for old
+// kernels and mount IDs. Production still calls libc::statx directly.
 #[unsafe(export_name = "statx")]
 unsafe extern "C" fn host_statx(
     dirfd: libc::c_int,
@@ -59,6 +64,14 @@ unsafe extern "C" fn host_statx(
             (*out).stx_mask &= !libc::STATX_MNT_ID;
             (*out).stx_mnt_id = 0;
         }
+    }
+    if result == 0
+        && let Ok(Some(ids)) = MOUNT_IDS.try_with(std::cell::Cell::get)
+        && let Ok(path) = fs::read_link(format!("/proc/self/fd/{dirfd}"))
+        && let Some((_, id)) = ids.iter().find(|(name, _)| path.ends_with(name))
+    {
+        // SAFETY: a successful statx initialized the caller-provided output.
+        unsafe { (*out).stx_mnt_id = *id };
     }
     result as libc::c_int
 }

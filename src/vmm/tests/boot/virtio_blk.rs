@@ -320,7 +320,11 @@ fn boots_linux_and_drives_virtio_blk_through_the_workers() {
     let observed = Observed::default();
     let backend = ImagoBackend::open(&image.0, DiskFormat::Raw, false).expect("open the image");
     let device: Arc<Mutex<dyn VirtioDevice>> = Arc::new(Mutex::new(Recording {
-        inner: VirtioBlk::new(Box::new(backend), control::channel().unwrap().1),
+        inner: VirtioBlk::new(
+            "boot-disk".into(),
+            Box::new(backend),
+            control::channel().unwrap().1,
+        ),
         observed: observed.clone(),
     }));
     let edges = Arc::new(Mutex::new(Vec::new()));

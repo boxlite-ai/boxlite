@@ -43,7 +43,6 @@ const Secrets = React.lazy(() => import('./pages/Secrets'))
 const Domains = React.lazy(() => import('./pages/Domains'))
 const Apps = React.lazy(() => import('./pages/Apps'))
 const AppDetails = React.lazy(() => import('./components/apps/AppDetails'))
-const FirstBoxWelcome = React.lazy(() => import('./components/first-run/FirstBoxWelcome'))
 const FirstBoxQuickstart = React.lazy(() =>
   import('./components/first-run/FirstBoxOnboarding').then((m) => ({ default: m.FirstBoxQuickstart })),
 )
@@ -161,7 +160,7 @@ function App() {
         <Route path={getRouteSubPath(RoutePath.BOXES)} element={<Boxes />} />
         <Route path={getRouteSubPath(RoutePath.APPS)} element={<Apps />} />
         <Route path={getRouteSubPath(RoutePath.APP_DETAILS)} element={<AppDetails />} />
-        <Route path={getRouteSubPath(RoutePath.WELCOME)} element={<FirstBoxWelcome />} />
+        <Route path={getRouteSubPath(RoutePath.WELCOME)} element={<Navigate to={RoutePath.QUICKSTART} replace />} />
         <Route path={getRouteSubPath(RoutePath.QUICKSTART)} element={<FirstBoxQuickstart />} />
         <Route path={getRouteSubPath(RoutePath.VOLUMES)} element={<Volumes />} />
         <Route path={getRouteSubPath(RoutePath.SECRETS)} element={<Secrets />} />

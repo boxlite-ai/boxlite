@@ -40,6 +40,7 @@ describe('BoxStartAction.handleRunnerBoxStoppedStateOnDesiredStateStart', () => 
     const filestoreInstanceResolver = {
       resolve: jest.fn().mockResolvedValue({ server: '10.0.0.9', export: '/vol2' }),
     }
+    const organizationService = { findOne: jest.fn(async () => ({ boxMetadata: {} })) }
     const action = new BoxStartAction(
       {
         findOneOrFail: jest.fn(async () => ({
@@ -50,15 +51,27 @@ describe('BoxStartAction.handleRunnerBoxStoppedStateOnDesiredStateStart', () => 
       } as any,
       { create: jest.fn(async () => adapter) } as any,
       { update } as any,
-      { findOne: jest.fn(async () => ({ boxMetadata: {} })) } as any,
+      organizationService as any,
       { getOrThrow: () => 1 } as any,
       { getCode: jest.fn(async () => lockCode) } as any,
       {} as any,
       {} as any,
       filestoreInstanceResolver as any,
     )
-    return { box, lockCode, action, update, filestoreInstanceResolver }
+    return { box, lockCode, action, update, filestoreInstanceResolver, organizationService }
   }
+
+  it('uses the shared organization cache for start metadata', async () => {
+    const startBox = jest.fn(async () => undefined)
+    const { box, lockCode, action, organizationService } = stoppedFilestoreFixture({
+      startBox,
+      assertFilestoreVolumeSupport: jest.fn(async () => undefined),
+    })
+
+    await action.run(box, lockCode)
+
+    expect(organizationService.findOne).toHaveBeenCalledWith(box.organizationId, true)
+  })
 
   it('keeps a stopped box retryable until the runner regains Filestore capability', async () => {
     const capabilityError = Object.assign(new Error('FILESTORE_CAPABILITY_MISSING'), {

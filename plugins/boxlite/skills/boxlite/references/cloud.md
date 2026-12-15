@@ -6,15 +6,11 @@ The selected credential determines the granted permissions. Lifecycle and execut
 ## Create and execute
 
 Discover lifecycle, execution, and file tools and read their live schemas before calling them.
-Use catalog discovery for additional operations; the following is an example shape, not a successful-call claim:
+For example, pass this body to `createBox`:
 
 ```json
 {"body":{"name":"hello-demo","image":"python","cpus":1,"memory_mib":512}}
 ```
-
-Catalog discovery names an `invocationTool` for each operation: use `read_api_endpoint` for GET/HEAD/OPTIONS and `write_api_endpoint` for modifying operations.
-Use only the tool actually advertised by the connected server; a class mismatch is an error, never a reason to switch credentials.
-The old mixed catalog invoker is superseded; report an outdated server if the required split tools are unavailable.
 
 Use the ID returned by `createBox` in `startExecution`:
 
@@ -99,13 +95,9 @@ Verify build success before replacing the app; retain the previous release and e
 Start with explicit argv, record the execution ID, and verify guest health and a real feature.
 Updates reuse the same Box and data; restore the previous known app when safe after a failed replacement, and still report failure.
 
-Public access is separate: discover the tunnel operation and schema before calling it for the app port.
-OAuth forbids tunnel creation and network configuration; report the denial and block a new-public-URL claim without switching credentials.
-API-key mode may register a tunnel only if its existing permissions allow it; use the returned URL, never an invented hostname.
-
-Verify public health and a feature externally; guest health or tunnel registration alone is insufficient.
+Neither cloud connection provides a tool for creating a public tunnel.
+For an existing public URL, verify authorization, reachability and a feature externally before reporting success.
 Keep database/admin/debug ports private and explain running-resource costs and idle-stop behavior.
-Verify authorization and reachability even for an existing URL.
 
 ## Diagnose and clean up
 

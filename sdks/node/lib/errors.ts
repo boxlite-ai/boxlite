@@ -118,6 +118,7 @@ export type BoxliteErrorCode =
   | "invalid_argument"
   | "unsupported"
   | "not_found"
+  | "insufficient_balance"
   | "session_reaped"
   | "already_exists"
   | "invalid_state"
@@ -158,6 +159,7 @@ const DISPLAY_PREFIXES: ReadonlyArray<readonly [string, BoxliteErrorCode]> = [
   ["invalid argument: ", "invalid_argument"],
   ["stopped: ", "stopped"],
   ["resource exhausted: ", "resource_exhausted"],
+  ["insufficient_balance: ", "insufficient_balance"],
   ["session reaped: ", "session_reaped"],
 ];
 

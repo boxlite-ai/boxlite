@@ -1,5 +1,6 @@
 use super::*;
 use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 
 const GROW: &[u8] = br#"{"block_id":"container","bytes":4096}"#;
@@ -451,6 +452,167 @@ fn http_runs_under_the_production_vmm_filter() {
     let reply = raw_http(&path, "POST", RESIZE_PATH, GROW);
     assert!(reply.starts_with("HTTP/1.1 200 "), "{reply}");
     println!("{DONE}");
+}
+
+#[test]
+fn exchange_resize_roundtrips_across_platforms() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vmm.sock");
+    serve(&path, echo_resize).unwrap();
+
+    let reply = exchange(
+        &path,
+        ControlOp::ResizeDisk {
+            block_id: "container".into(),
+            bytes: 8192,
+        },
+        None,
+        TEST_TIMEOUT,
+    )
+    .unwrap();
+    assert_eq!(reply, Ok(ControlReply::DiskSize(8192)));
+}
+
+#[test]
+fn same_user_accepts_owner_and_rejects_foreign_uid() {
+    let (client, server) = UnixStream::pair().unwrap();
+    assert!(transport::same_user(&server, owner_uid()).unwrap());
+    assert!(!transport::same_user(&server, owner_uid() + 1).unwrap());
+    drop(client);
+}
+
+#[test]
+fn resize_request_rejects_an_attached_descriptor() {
+    let (mut client, server) = UnixStream::pair().unwrap();
+    transport::prepare_stream(&client).unwrap();
+    let file = tempfile::tempfile().unwrap();
+    let request = http_request("POST", RESIZE_PATH, GROW);
+    assert_eq!(
+        transport::send_with_file(client.as_raw_fd(), &request[..1], file.as_raw_fd()).unwrap(),
+        1
+    );
+    client.write_all(&request[1..]).unwrap();
+    client.set_nonblocking(false).unwrap();
+    set_response_timeout(&client);
+    answer(&runtime(), server, owner_uid(), &mut |_, _| {
+        panic!("descriptor must not dispatch")
+    })
+    .unwrap();
+    let reply = read_http(&client);
+    assert!(reply.starts_with("HTTP/1.1 400 "), "{reply}");
+}
+
+#[test]
+fn large_ancillary_write_times_out_when_peer_does_not_read() {
+    let (sender, peer) = UnixStream::pair().unwrap();
+    transport::prepare_stream(&sender).unwrap();
+    let buffer: libc::c_int = 8 * 1024;
+    // SAFETY: buffer is a live c_int, and sender owns the socket.
+    assert_eq!(
+        unsafe {
+            libc::setsockopt(
+                sender.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUF,
+                (&buffer as *const libc::c_int).cast(),
+                size_of_val(&buffer) as libc::socklen_t,
+            )
+        },
+        0
+    );
+
+    let timeout = Duration::from_millis(100);
+    let (done, result) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        runtime().block_on(async {
+            use tokio::io::AsyncWriteExt;
+            let sender = tokio::net::UnixStream::from_std(sender).unwrap();
+            let file = tempfile::tempfile().unwrap();
+            let (mut sender, _) = transport::AncillaryIo::new(sender, Some(file));
+            let start = std::time::Instant::now();
+            let result = tokio::time::timeout(timeout, sender.write_all(&[0; 32 * 1024])).await;
+            let _ = done.send((result, start.elapsed()));
+        });
+    });
+    // Bound the test even on a transport that blocks indefinitely in sendmsg.
+    let result = result.recv_timeout(Duration::from_secs(1));
+    drop(peer);
+    let (result, elapsed) = result.expect("sendmsg blocked beyond the frame deadline");
+    assert!(
+        result.is_err(),
+        "the peer has not drained the socket buffer: {result:?}"
+    );
+    assert!(
+        elapsed >= timeout,
+        "send timed out before the deadline: {elapsed:?}"
+    );
+}
+
+#[test]
+fn truncated_ancillary_fds_are_rejected_without_out_of_bounds_read() {
+    use std::mem::zeroed;
+    use std::os::fd::{FromRawFd, RawFd};
+
+    let (client, server) = UnixStream::pair().unwrap();
+    let mut pipe_fds = [0 as RawFd; 2];
+    // SAFETY: `pipe_fds` is a valid 2-element array for `pipe`.
+    assert_eq!(unsafe { libc::pipe(pipe_fds.as_mut_ptr()) }, 0);
+    // SAFETY: `pipe` returned fresh owned read/write descriptors.
+    let mut pipe_read = unsafe { File::from_raw_fd(pipe_fds[0]) };
+    // SAFETY: `pipe` returned fresh owned read/write descriptors.
+    let pipe_write = unsafe { File::from_raw_fd(pipe_fds[1]) };
+    let fds = [pipe_write.as_raw_fd(); 20];
+    let request = http_request("POST", RESIZE_PATH, GROW);
+
+    #[repr(C)]
+    struct LargeAncillary {
+        alignment: [libc::cmsghdr; 0],
+        bytes: [u8; 256],
+    }
+    let mut control = LargeAncillary {
+        alignment: [],
+        bytes: [0; 256],
+    };
+    let mut iov = libc::iovec {
+        iov_base: request.as_ptr().cast_mut().cast(),
+        iov_len: request.len(),
+    };
+    // SAFETY: a zeroed msghdr has no optional address pointers.
+    let mut msg: libc::msghdr = unsafe { zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control.bytes.as_mut_ptr().cast();
+    // SAFETY: `control` is 256 bytes and fits 20 RawFds.
+    let sent = unsafe {
+        msg.msg_controllen = libc::CMSG_SPACE(std::mem::size_of_val(&fds) as _) as _;
+        let header = libc::CMSG_FIRSTHDR(&msg);
+        (*header).cmsg_level = libc::SOL_SOCKET;
+        (*header).cmsg_type = libc::SCM_RIGHTS;
+        (*header).cmsg_len = libc::CMSG_LEN(std::mem::size_of_val(&fds) as _) as _;
+        let data = libc::CMSG_DATA(header).cast::<RawFd>();
+        for (i, fd) in fds.iter().enumerate() {
+            std::ptr::write_unaligned(data.add(i), *fd);
+        }
+        libc::sendmsg(client.as_raw_fd(), &msg, 0)
+    };
+    assert_eq!(sent as usize, request.len());
+    drop(pipe_write);
+
+    // Direct AncillaryIo read must fail with InvalidData without out-of-bounds read or FD leaks.
+    runtime().block_on(async {
+        use tokio::io::AsyncReadExt;
+        transport::prepare_stream(&server).unwrap();
+        let server = tokio::net::UnixStream::from_std(server).unwrap();
+        let (mut io, received) = transport::AncillaryIo::new(server, None);
+        let mut buf = [0u8; 64];
+        let err = io.read(&mut buf).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(received.take().is_none());
+    });
+    drop(client);
+
+    let mut eof_buf = [0u8; 1];
+    assert_eq!(pipe_read.read(&mut eof_buf).unwrap(), 0);
 }
 
 #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]

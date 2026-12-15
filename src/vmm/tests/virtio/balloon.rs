@@ -13,7 +13,8 @@ use super::*;
 use crate::{
     events::EventLoop,
     virtio::{
-        EventError, EventRegistrar, EventSource, SourceId, VirtioInterrupt, queue::VirtQueues,
+        EventError, EventRegistrar, EventSource, SourceId, VirtioInterrupt,
+        queue::{QueueSnapshot, VirtQueues},
     },
 };
 
@@ -874,4 +875,264 @@ fn activation_rejects_a_control_table_spanning_adjacent_regions() {
         Err(DeviceError::NeedsReset(_))
     ));
     assert!(balloon.context.is_none());
+}
+
+fn restore_context_for_balloon(
+    memory: &Arc<GuestMemoryMmap>,
+    interrupt: Arc<Interrupt>,
+    queues: &[QueueSnapshot],
+    event_idx: bool,
+    indirect: bool,
+) -> RestoreContext {
+    let states: Vec<QueueState> = queues
+        .iter()
+        .copied()
+        .map(|q| {
+            let mut state = QueueState::from(q);
+            state.event_idx_enabled = event_idx;
+            state
+        })
+        .collect();
+    let restored_queues = VirtQueues::restore(
+        &states,
+        SPEC.queue_max,
+        event_idx,
+        indirect,
+        Arc::clone(memory).into(),
+    )
+    .unwrap();
+    RestoreContext {
+        memory: Arc::clone(memory).into(),
+        queues: restored_queues,
+        interrupt,
+        events: Arc::new(NoSources),
+        waker: Arc::new(|| {}),
+        sender: EventLoop::new().unwrap().sender(),
+    }
+}
+
+#[test]
+fn snapshot_restore_preserves_actual_and_recomputes_control_ranges_for_new_memory() {
+    let mem1 = memory();
+    let (mut b1, _) = activated(&mem1);
+    b1.write_config(4, &123u32.to_le_bytes()).unwrap();
+
+    let page = host_page_size().unwrap();
+    touch(&mem1, DATA, 1);
+    write_desc(&mem1, 2, 0, DATA, page as u32, WRITE, 0);
+    submit(&mem1, 2, 0);
+    b1.on_event(DeviceEvent::QueueKick(2)).unwrap();
+    assert_eq!(read_u16(&mem1, used(2) + 2), 1);
+
+    let saved = b1.save_state().unwrap();
+    assert_eq!(saved.queues.len(), 3);
+    assert_eq!(saved.device.format, SNAPSHOT_FORMAT);
+    assert_eq!(saved.device.version, SNAPSHOT_VERSION);
+    let encoded = postcard::to_allocvec(&saved).unwrap();
+    let decoded: VirtioDeviceSnapshot = postcard::from_bytes(&encoded).unwrap();
+
+    let mem2 = memory();
+    let interrupt2 = Arc::new(Interrupt::default());
+    let mut b2 = VirtioBalloon::new(ReclaimPolicy::Immediate).unwrap();
+    b2.set_features(REPORTING).unwrap();
+    let restore_ctx = restore_context_for_balloon(
+        &mem2,
+        Arc::clone(&interrupt2),
+        &decoded.queues,
+        false,
+        false,
+    );
+    b2.restore_state(decoded.device, restore_ctx).unwrap();
+
+    let mut actual_bytes = [0u8; 4];
+    b2.read_config(4, &mut actual_bytes).unwrap();
+    assert_eq!(u32::from_le_bytes(actual_bytes), 123);
+
+    // Control ranges must point into mem2's host mapping, not mem1's.
+    let mem2_snap = vm_memory::GuestAddressSpace::memory(&mem2);
+    let expected_q2_desc_hva =
+        vm_memory::GuestMemoryBackend::get_slice(&*mem2_snap, GuestAddress(desc(2)), 16)
+            .unwrap()
+            .ptr_guard()
+            .as_ptr() as usize;
+    assert!(
+        b2.control_ranges[..b2.control_count]
+            .iter()
+            .any(|(gpa, _, hva)| *gpa == GuestAddress(desc(2)) && *hva == expected_q2_desc_hva)
+    );
+
+    // Continue q2 reporting after cold restore (avail idx 1 -> used idx 2).
+    touch(&mem2, DATA, 1);
+    write_desc(&mem2, 2, 1, DATA, page as u32, WRITE, 0);
+    mem2.write_obj(1u16.to_le(), GuestAddress(avail(2) + 4 + 2))
+        .unwrap();
+    mem2.write_obj(2u16.to_le(), GuestAddress(avail(2) + 2))
+        .unwrap();
+    b2.on_event(DeviceEvent::QueueKick(2)).unwrap();
+    assert_eq!(read_u16(&mem2, used(2) + 2), 2);
+}
+
+#[test]
+fn snapshot_restore_rejects_invalid_envelope_features_and_diverged_indices() {
+    let mem = memory();
+    let (b1, _) = activated(&mem);
+    let valid = b1.save_state().unwrap();
+
+    let bad_format = DeviceSnapshot {
+        format: u32::from_le_bytes(*b"BAD!"),
+        ..valid.device.clone()
+    };
+    let bad_version = DeviceSnapshot {
+        version: SNAPSHOT_VERSION + 1,
+        ..valid.device.clone()
+    };
+    let oversized = DeviceSnapshot {
+        payload: vec![0; MAX_SNAPSHOT_PAYLOAD_LEN + 1],
+        ..valid.device.clone()
+    };
+    let trailing = DeviceSnapshot {
+        payload: [valid.device.payload.clone(), vec![0x99]].concat(),
+        ..valid.device.clone()
+    };
+
+    for (bad, expected_reason) in [
+        (bad_format, "invalid balloon snapshot format"),
+        (bad_version, "unsupported balloon snapshot version"),
+        (oversized, "oversized balloon snapshot payload"),
+        (trailing, "trailing bytes in balloon snapshot"),
+    ] {
+        let mut target = VirtioBalloon::new(ReclaimPolicy::Immediate).unwrap();
+        target.set_features(REPORTING).unwrap();
+        let ctx = restore_context_for_balloon(
+            &mem,
+            Arc::new(Interrupt::default()),
+            &valid.queues,
+            false,
+            false,
+        );
+        assert_eq!(
+            target.restore_state(bad, ctx),
+            Err(DeviceError::NeedsReset(expected_reason))
+        );
+        assert!(target.context.is_none());
+        assert_eq!(target.actual, 0);
+        assert_eq!(target.control_count, 0);
+    }
+
+    // Diverged queue indices rejected with zero side effects.
+    {
+        let mut diverged_queues = valid.queues.clone();
+        diverged_queues[2].next_avail = diverged_queues[2].next_used.wrapping_add(1);
+        let mut target = VirtioBalloon::new(ReclaimPolicy::Immediate).unwrap();
+        target.set_features(REPORTING).unwrap();
+        let ctx = restore_context_for_balloon(
+            &mem,
+            Arc::new(Interrupt::default()),
+            &diverged_queues,
+            false,
+            false,
+        );
+        assert_eq!(
+            target.restore_state(valid.device.clone(), ctx),
+            Err(DeviceError::NeedsReset(
+                "balloon snapshot queue indices diverge"
+            ))
+        );
+        assert!(target.context.is_none());
+        assert_eq!(target.actual, 0);
+        assert_eq!(target.control_count, 0);
+    }
+
+    // Feature mismatch rejected with zero side effects.
+    let mut target = VirtioBalloon::new(ReclaimPolicy::Immediate).unwrap();
+    target.set_features(0).unwrap();
+    let ctx = restore_context_for_balloon(
+        &mem,
+        Arc::new(Interrupt::default()),
+        &valid.queues,
+        false,
+        false,
+    );
+    assert_eq!(
+        target.restore_state(valid.device.clone(), ctx),
+        Err(DeviceError::NeedsReset("balloon snapshot feature mismatch"))
+    );
+    assert!(target.context.is_none());
+
+    // event_idx = true, indirect = true rejected with zero side effects.
+    for (event_idx, indirect, expected_reason) in [
+        (true, false, "balloon snapshot event_idx unsupported"),
+        (false, true, "balloon snapshot indirect unsupported"),
+    ] {
+        let mut target = VirtioBalloon::new(ReclaimPolicy::Immediate).unwrap();
+        target.set_features(REPORTING).unwrap();
+        let ctx = restore_context_for_balloon(
+            &mem,
+            Arc::new(Interrupt::default()),
+            &valid.queues,
+            event_idx,
+            indirect,
+        );
+        assert_eq!(
+            target.restore_state(valid.device.clone(), ctx),
+            Err(DeviceError::NeedsReset(expected_reason))
+        );
+        assert!(target.context.is_none());
+        assert_eq!(target.actual, 0);
+        assert_eq!(target.control_count, 0);
+    }
+
+    // Already-active device rejects restore_state without mutating active state.
+    let (mut active, _) = activated(&mem);
+    active.write_config(4, &77u32.to_le_bytes()).unwrap();
+    let prev_control_count = active.control_count;
+    let ctx = restore_context_for_balloon(
+        &mem,
+        Arc::new(Interrupt::default()),
+        &valid.queues,
+        false,
+        false,
+    );
+    assert_eq!(
+        active.restore_state(valid.device, ctx),
+        Err(DeviceError::NeedsReset("balloon device is already active"))
+    );
+    assert!(active.context.is_some());
+    assert_eq!(active.actual, 77);
+    assert_eq!(active.control_count, prev_control_count);
+}
+
+#[test]
+fn snapshot_round_trips_without_reporting_feature_and_unready_q2() {
+    let mem1 = memory();
+    let mut b1 = VirtioBalloon::new(ReclaimPolicy::Immediate).unwrap();
+    b1.set_features(0).unwrap();
+    b1.activate(context(
+        &mem1,
+        [true, true, false],
+        SIZE,
+        Arc::new(Interrupt::default()),
+    ))
+    .unwrap();
+    b1.write_config(4, &42u32.to_le_bytes()).unwrap();
+
+    let saved = b1.save_state().unwrap();
+    let mem2 = memory();
+    let mut b2 = VirtioBalloon::new(ReclaimPolicy::Immediate).unwrap();
+    b2.set_features(0).unwrap();
+    let ctx = restore_context_for_balloon(
+        &mem2,
+        Arc::new(Interrupt::default()),
+        &saved.queues,
+        false,
+        false,
+    );
+    b2.restore_state(saved.device, ctx).unwrap();
+
+    assert!(b2.context.is_some());
+    let mut actual = [0u8; 4];
+    b2.read_config(4, &mut actual).unwrap();
+    assert_eq!(u32::from_le_bytes(actual), 42);
+    // q2 is unready when REPORTING was not negotiated; kicks on q2 are ignored.
+    b2.on_event(DeviceEvent::QueueKick(2)).unwrap();
 }

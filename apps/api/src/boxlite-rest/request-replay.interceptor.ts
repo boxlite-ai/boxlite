@@ -2,6 +2,7 @@
  * Copyright 2026 BoxLite AI
  * SPDX-License-Identifier: AGPL-3.0
  */
+import { billingAdmission } from '../box/services/billing-admission'
 import {
   BadRequestException,
   CallHandler,
@@ -19,8 +20,6 @@ import { BoxRequestReplayService, ReplayResource, REPLAY_HEARTBEAT_MS } from './
 import { replayIdentity, replayPolicy, REPLAY_ONLY, REPLAY_RESOURCE, validateReplayKey } from './request-replay-policy'
 import { captureReplayResponse } from './request-replay-response'
 import { OrganizationAuthContext } from '../common/interfaces/auth-context.interface'
-import { hasOrganizationResourcePermissions } from '../organization/guards/organization-resource-action.guard'
-import { OrganizationResourcePermission } from '../organization/enums/organization-resource-permission.enum'
 import { hasNoEffect } from '../common/replay-no-effect'
 import { AUDIT_TARGET_ID } from '../audit/decorators/audit.decorator'
 import { RESPONSE_PASSTHROUGH_METADATA, ROUTE_ARGS_METADATA } from '@nestjs/common/constants'
@@ -59,17 +58,6 @@ export class RequestReplayInterceptor implements NestInterceptor, OnModuleDestro
       throw new ForbiddenException('Request prefix does not match organization')
     const identity = replayIdentity(req)
     if (
-      identity.operation === 'createBox' &&
-      Array.isArray(req.body?.volumes) &&
-      req.body.volumes.length &&
-      !hasOrganizationResourcePermissions(user, [
-        OrganizationResourcePermission.READ_VOLUMES,
-        OrganizationResourcePermission.WRITE_VOLUMES,
-      ])
-    ) {
-      throw new ForbiddenException('Attaching a managed volume requires: read:volumes, write:volumes')
-    }
-    if (
       (Number(req.headers['content-length']) > 0 || req.headers['transfer-encoding']) &&
       req.headers['content-type']?.split(';')[0] !== 'application/json'
     )
@@ -85,6 +73,11 @@ export class RequestReplayInterceptor implements NestInterceptor, OnModuleDestro
     const response = context.switchToHttp().getResponse<Response>()
     if (session.response) {
       const stored = session.response
+      const recheckBalance = ['startExecution', 'POST /api/v1/boxes/*/start', 'POST /api/v1/checkpoints'].includes(
+        identity.operation,
+      )
+      if (stored.status >= 200 && stored.status < 300 && recheckBalance)
+        billingAdmission.assertAllowed(user.organizationId)
       if (stored.auditTargetId) req[AUDIT_TARGET_ID] = stored.auditTargetId
       response.status(stored.status)
       for (const [name, value] of Object.entries(stored.headers ?? { 'content-type': 'application/json' }))

@@ -290,10 +290,25 @@ Follow the [Rust style guide](./docs/contributing/development/rust-style.md), wh
 
 - `make fmt` / `make fmt:check` for formatting checks
 - `make lint` / `make lint:fix` for lint checks and safe autofix
-- The `lint-fix` pre-commit hook runs `make lint:fix`, which formats the whole apps workspace when any `apps/` file changes and fails the commit if the formatter rewrites any file
+- The `lint-fix` pre-commit hook runs `make lint:fix`. When any `apps/` file changes, it autofixes apps lint and formats the whole apps workspace. The commit fails if either rewrites a file
 - Keep functions focused (single responsibility)
 - Add tests for new functionality
 - Update documentation in the same pull request, in the place [Documentation](#documentation) assigns
+
+**Apps checks and hooks:**
+
+- CI repeats the apps checks for any `apps/` change, so a skipped hook still fails the PR.
+- `make fmt:check:apps` runs `make fmt:apps` and fails if it reformatted any apps file.
+- `make lint:apps` builds the Nx project graph first, because `@nx/enforce-module-boundaries` skips itself without one.
+- Make recipes unexport the variables `git rev-parse --local-env-vars` lists. A hook-run test that calls `git init` in a temporary directory then cannot write into this repository.
+- Apps lint has one severity: every rule runs as an error, and each file uses its nearest `eslint.config.mjs`, so the dashboard and API configs apply.
+
+**Apps lint suppressions:**
+
+- `apps/eslint-suppressions.json` records violations that predate a rule, counted per file and rule. Lint fails on a new violation, including one more in a file that already has some.
+- Fixing a recorded violation leaves a stale entry, and lint fails until the entry is pruned. `make lint:fix` runs `eslint --fix --prune-suppressions` before formatting; stage the updated file and commit again.
+- Never add entries by hand or to land new code. Fix the violation, or disable the rule on that line with a reason.
+- `nx run <project>:lint` runs from the project folder, cannot see the suppressions file and reports recorded violations; use `make lint:apps`.
 
 ## Project Structure
 

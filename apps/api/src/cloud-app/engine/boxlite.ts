@@ -33,7 +33,7 @@ export interface VolumeInfo {
 export interface BoxliteClient {
   createBox(req: CreateBoxRequest, environmentId: string): Promise<BoxInfo>
   getBox(idOrName: string): Promise<BoxInfo | null>
-  startBox(id: string): Promise<void>
+  startBox(id: string, environmentId?: string): Promise<void>
   stopBox(id: string): Promise<void>
   deleteBox(id: string): Promise<void>
   /** Registers the public tunnel for `port` and returns its URL. */

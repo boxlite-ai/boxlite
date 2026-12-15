@@ -11,6 +11,7 @@ import pytest
 
 import boxlite
 from boxlite import (
+    AgentControlOptions,
     AgentCreateOptions,
     AgentSendOptions,
     AgentWaitOptions,
@@ -184,18 +185,21 @@ async def test_python_agent_opencode_flow(tmp_path, test_registries):
         for timeout in (-1, float("inf"), float("nan")):
             with pytest.raises(InvalidArgumentError):
                 await turn.wait(AgentWaitOptions(timeout=timeout))
-        with pytest.raises(UnsupportedError):
-            await turn.steer("unsupported")
-        with pytest.raises(UnsupportedError):
-            await turn.interrupt()
+        unsupported_key = AgentControlOptions(idempotency_key="control-key")
+        with pytest.raises(UnsupportedError, match="idempotency_key"):
+            await turn.steer("continue", unsupported_key)
+        with pytest.raises(UnsupportedError, match="idempotency_key"):
+            await turn.interrupt(unsupported_key)
         with pytest.raises(UnsupportedError):
             await agent.requests()
-        with pytest.raises(UnsupportedError):
-            await agent.respond("request", {"type": "answer", "text": "yes"})
+        with pytest.raises(UnsupportedError, match="idempotency_key"):
+            await agent.respond(
+                "frm_test", {"type": "answer", "text": "yes"}, unsupported_key
+            )
         with pytest.raises(InvalidArgumentError):
             await agent.respond("request", {"type": "invalid"})
-        with pytest.raises(UnsupportedError):
-            await agent.close()
+        with pytest.raises(UnsupportedError, match="idempotency_key"):
+            await agent.close(unsupported_key)
 
         event = await asyncio.wait_for(anext(events), 30)
         assert event["kind"] == "session.inbox.enqueued"

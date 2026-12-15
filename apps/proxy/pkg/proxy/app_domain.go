@@ -84,6 +84,7 @@ func bareHost(host string) string {
 }
 
 type appDomainTarget struct {
+	boxBillingOwner
 	Type          string `json:"type"`
 	BoxID         string `json:"boxId"`
 	Port          uint16 `json:"port"`
@@ -94,7 +95,7 @@ type appDomainTarget struct {
 // Both platform and customer names use exact lookup. Not cached: a released
 // name must not forward again.
 func (p *Proxy) resolveAppDomain(ctx context.Context, hostname string) (appDomainTarget, error) {
-	response, err := p.previewGet(ctx, "preview", "domains", hostname)
+	response, err := p.serviceRequest(ctx, http.MethodGet, nil, "preview", "domains", hostname)
 	if err != nil {
 		return appDomainTarget{}, fmt.Errorf("resolve domain %s: %w", hostname, err)
 	}
@@ -108,12 +109,17 @@ func (p *Proxy) resolveAppDomain(ctx context.Context, hostname string) (appDomai
 		if target.Type == "app" && target.EnvironmentID != "" {
 			return target, nil
 		}
-		if (target.Type != "" && target.Type != "box") || target.BoxID == "" || target.Port == 0 {
+		if (target.Type != "" && target.Type != "box") || target.BoxID == "" || target.Port == 0 || target.OrganizationID == "" {
 			return appDomainTarget{}, fmt.Errorf("resolve domain %s: incomplete answer", hostname)
 		}
 		return target, nil
 	case http.StatusNotFound:
 		return appDomainTarget{}, errAppDomainNotFound
+	case http.StatusForbidden:
+		if billingRefusal(response) {
+			return appDomainTarget{}, errInsufficientBalance
+		}
+		fallthrough
 	default:
 		return appDomainTarget{}, fmt.Errorf("resolve domain %s: API returned %d", hostname, response.StatusCode)
 	}
@@ -143,19 +149,21 @@ func (p *Proxy) appGatewayTarget(ctx *gin.Context, environmentID, escapedPath st
 	}, nil
 }
 
-// previewGet issues one authenticated GET to the API's preview routes, which
-// the generated client does not expose. The caller closes the body.
-func (p *Proxy) previewGet(ctx context.Context, segments ...string) (*http.Response, error) {
+// serviceRequest uses the Proxy service identity. The caller closes the body.
+func (p *Proxy) serviceRequest(ctx context.Context, method string, headers http.Header, segments ...string) (*http.Response, error) {
 	configuration := p.apiclient.GetConfig()
 	endpoint, err := url.JoinPath(configuration.Servers[0].URL, segments...)
 	if err != nil {
-		return nil, fmt.Errorf("build preview endpoint: %w", err)
+		return nil, fmt.Errorf("build service endpoint: %w", err)
 	}
 	checkCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	request, err := http.NewRequestWithContext(checkCtx, http.MethodGet, endpoint, nil)
+	request, err := http.NewRequestWithContext(checkCtx, method, endpoint, nil)
 	if err != nil {
 		cancel()
-		return nil, fmt.Errorf("build preview request: %w", err)
+		return nil, fmt.Errorf("build service request: %w", err)
+	}
+	if headers != nil {
+		request.Header = headers.Clone()
 	}
 	request.Header.Set("Authorization", configuration.DefaultHeader["Authorization"])
 	client := configuration.HTTPClient

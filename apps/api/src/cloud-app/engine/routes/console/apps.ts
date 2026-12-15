@@ -1,3 +1,4 @@
+import { assertAppComputeAllowed } from '../../billing'
 /** Console API: App lifecycle, agent handoff, environments and runtime operations. */
 import type { Hono } from 'hono'
 import { z } from 'zod'
@@ -95,6 +96,7 @@ export function consoleAppRoutes(api: Hono, k: ConsoleKit): void {
     const app = await appOf(c)
     const env = await envOf(c, app)
     if (!env.live_deployment) throw fail('conflict', `${app.name} · ${env.name} has nothing live to take a picture of`)
+    assertAppComputeAllowed(app.org_id)
     capturePreview(ctx, app.id, env.id, env.live_deployment)
     return c.json({ capturing: true }, 202)
   })

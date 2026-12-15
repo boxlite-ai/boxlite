@@ -305,10 +305,9 @@ volumes=[
 ```
 
 Managed volumes require a REST runtime; host binds are local-runtime only.
-`sub_path` promotes a managed mount to the typed mount contract and requires the
-server to advertise `typed_mounts_enabled`; read-only managed mounts require
-`volume_read_only_enabled`. An empty `sub_path` is rejected rather than treated
-as whole-volume.
+`sub_path` promotes a managed mount to the typed mount contract; read-only
+managed mounts are supported on every deployment. An empty `sub_path` is
+rejected rather than treated as whole-volume.
 
 #### Port forwarding format
 
@@ -1047,6 +1046,9 @@ InteractiveBox(
 | `True` | Force TTY mode with I/O forwarding |
 | `False` | No I/O forwarding (programmatic control) |
 
+Stdout/stderr forwarding failures are logged at `ERROR` level by the
+`boxlite.interactivebox` logger.
+
 #### Methods
 
 | Method | Signature | Description |
@@ -1210,6 +1212,7 @@ answers the same failure with the same `code`. Every class is also a
 | `UnsupportedError` | `unsupported` | The operation is not available on this runtime |
 | `ResourceExhaustedError` | `resource_exhausted` | A limit was reached |
 | `StoppedError` | `stopped` | The box has stopped |
+| `InsufficientBalanceError` | `insufficient_balance` | The hosted organization must top up |
 | `SessionReapedError` | `session_reaped` | The session was reaped |
 | `ImageError` | `image_pull_failed` | An image could not be pulled or read |
 | `ExecutionError` | `execution_failed` | A process could not be run |

@@ -958,6 +958,15 @@ scopes are `box:delete` and `volume:delete`, corresponding to `delete:boxes` and
 
 </details>
 
+The nine [hosted Agent operations](../../../reference/agents.md#hosted-api)
+use the same Box lookup and runner credentials. Each requires `write:boxes`.
+MCP clients can call eight operations with an API key.
+To subscribe to events, use the REST SSE route `GET /api/v1/{prefix}/boxes/{box_id}/agents/{agent_id}/events`.
+
+The events route streams directly from the runner. Agent POST routes accept one
+optional `Idempotency-Key` of 1–256 visible ASCII characters. The runner validates
+the key and forwards it to the adapter, which handles deduplication and retention.
+
 ### Hosted write request replay
 
 `GET /api/v1/config` advertises `capabilities.idempotency_key_lifetime: "PT24H"`
@@ -967,10 +976,11 @@ The shared OpenAPI header does not promise support in `boxlite serve` or the
 reference server. Unserved snapshot, clone, export and import operations are
 absent from discovery.
 
-Finite JSON and empty-response hosted writes use the global replay interceptor.
-New writes receive protection without a per-operation opt-in. Supported writes
+The global replay interceptor covers finite JSON and empty-response hosted writes
+outside the Agent API, including new writes in that group. Supported writes
 include Box lifecycle, execution control, volumes, checkpoints, image aliases,
 registry credentials, domains, network updates, tunnel revocation and SSH.
+
 Omitting `Idempotency-Key` preserves ordinary behavior and adds no replay-store
 dependency. Clients and SDKs do not add a key or retry automatically.
 
@@ -1512,11 +1522,9 @@ unchanged:
 | Permissions | The token's `scope` limited to [`MCP_OAUTH_SCOPES`](../../../../apps/api/src/mcp/mcp-oauth-policy.ts) (box, volume, image and template permissions), then to what the user's role holds; an owner holds all |
 
 [`McpScopeGuard`](../../../../apps/api/src/mcp/mcp-scope.guard.ts) checks every `tools/call` from
-an OAuth caller before it runs, for direct tools and both catalog invocation tools alike:
+an OAuth caller by tool name before dispatch.
 
-- An operation off `MCP_OAUTH_OPERATIONS` answers `403`: SSH keys, tunnels, network
-  rules, domains, export and import, registries, members and invitations stay API-key
-  only, since each grants access that outlives the token. New operations are denied
+- A name outside `MCP_OAUTH_OPERATIONS` answers `403`. New operations are denied
   until listed, and a spec fails until each v1 operation is classified.
 - An operation whose route declares a permission the token lacks
   (`RequiredOrganizationResourcePermissions`, read at startup; an `@All` route such
@@ -1524,22 +1532,20 @@ an OAuth caller before it runs, for direct tools and both catalog invocation too
   `WWW-Authenticate: Bearer error="insufficient_scope", scope="<granted> <missing>"`,
   so a client that re-authorizes keeps the scopes it had.
 
-Sign-in requests every MCP scope, as Supabase's MCP server does: the `401` challenge
-names no scope, so clients request the metadata's `scopes_supported`, which lists all
-of `MCP_OAUTH_SCOPES`. One consent then covers every allowlisted operation; step-up
-still covers a client or user that grants fewer. Whether a client completes step-up for the rest is
-checked per client on the dev tenant. API-key callers skip both checks; the key's own
-permissions apply in REST.
+A `401` challenge names no scope, so clients request every scope advertised in
+`scopes_supported`. This covers all registered tools when the user grants every
+scope. Clients with narrower grants may need to request additional scopes.
 
-**Tools.** `tools/list` returns 14 tools, each with a display title and complete behavior hints:
+Check each client's step-up flow on the dev tenant. API-key callers skip both
+OAuth checks and use the key's own REST permissions.
+
+**Tools.** `tools/list` returns 10 tools, each with a display title and complete behavior hints:
 
 | Tools | What they do |
 | --- | --- |
 | `createBox`, `listBoxes`, `getBox`, `startBox`, `stopBox`, `removeBox` | The box operations of the same `operationId` |
 | `startExecution`, `getExecution` | Run a command; with `wait` (default) the result carries `stdout`, `stderr`, `exit_code` and `complete` |
 | `uploadFiles`, `downloadFiles` | Tar archives as base64 (`body_base64`), up to 8 MiB; `/mcp` accepts JSON bodies up to 12 MiB for this, read only after the caller is authenticated, so an unauthenticated call gets its `401` (or `403` if it carries an `Origin` header) before any of the body is buffered; every other route keeps the default limit |
-| `list_api_endpoints`, `get_api_endpoint_schema` | Find and describe catalog operations, including the `invocationTool` for each operation |
-| `read_api_endpoint`, `write_api_endpoint` | Call safe HTTP operations or modifying operations respectively, by `operationId` |
 
 Each box tool sets all four MCP tool annotations in
 [`DIRECT_TOOLS`](../../../../apps/api/src/mcp/mcp-tools.ts), so hosts can prompt before destructive
@@ -1556,15 +1562,11 @@ calls and keep the read-only ones in a read-only mode:
 
 The schema ignores the destructive and idempotent hints on read-only tools. Idempotent
 describes the effect on the box, so a repeated `removeBox` counts even though it answers
-`404`. `list_api_endpoints` and `get_api_endpoint_schema` are read-only;
-`read_api_endpoint` accepts only GET, HEAD and OPTIONS; `write_api_endpoint` refuses those methods.
+`404`.
 
-Both handlers reject an operation in the wrong class before dispatch, and the existing OAuth and REST permission checks still apply.
-Generic writes advertise destructive, non-idempotent behavior because their actual effect depends on the selected operation.
-Reading execution output may mint a short-lived attach ticket inside the existing transport; it does not start a command or change guest data.
-
-The former mixed `invoke_api_endpoint` tool is removed. Clients must rediscover tools and use the catalog's `invocationTool` value;
-keeping a mixed compatibility alias would defeat the read/write boundary. REST operations and schemas are unchanged.
+Only entries in `DIRECT_TOOLS` are callable with either credential. The internal
+catalog supplies schemas for these tools and the attach ticket operation used by
+`startExecution`. Adding a REST route or granting a scope does not register a tool.
 
 The catalog is built at startup from [`openapi/box.openapi.yaml`](../../../../openapi/box.openapi.yaml),
 [`openapi/admin.openapi.yaml`](../../../../openapi/admin.openapi.yaml) and the product Swagger
@@ -1593,12 +1595,14 @@ The caller's token is never forwarded (MCP forbids token passthrough). The nonce
 process's memory; the socket lives in a fresh `0700` temporary directory, so a
 request never reaches another cluster worker. A delegated call is cut off, and the
 tool answers with an error, when its response passes 8 MiB, when it sends nothing
-for five minutes, or when the MCP client disconnects. `startExecution` with `wait`
-and `attachExecution` read output from the read-only attach WebSocket over the same
-Unix socket (so no TLS name or port is involved), authenticated by a one-time
-attach ticket; output printed before the attach is
-replayed from the runner's 256 KiB per-stream backlog. A wait that runs out returns
-`complete: false` with the output so far.
+for five minutes, or when the MCP client disconnects.
+
+With `wait` enabled, `startExecution` reads output over a read-only attach WebSocket
+on the same Unix socket. A one-time ticket authenticates the connection without
+a TLS name or port.
+
+The runner replays earlier output from its 256 KiB per-stream backlog.
+A wait that expires returns `complete: false` with the output so far.
 
 ## Runner API
 
@@ -1932,6 +1936,69 @@ serves card default/delete, `plan/pay-open-charge`, and a credit admission API
 that nothing in this repository calls.
 
 </details>
+
+### Organization billing admission
+
+The Cloud API reads Commerce once per collection under a renewable Redis lease.
+The request timeout is 10 seconds. The next collection starts 30 seconds after
+the request finishes, including after an HTTP failure. Each accepted result
+publishes a shared negative-organization set and a separate batch for stopping
+running Boxes. The Redis write checks lease ownership.
+
+```text
+Commerce snapshot → Redis publication → API memory (5-second refresh)
+                                      → stop worker → Box lifecycle
+```
+
+A negative balance adds the organization. Zero or positive removes it. A missing,
+invalid or errored row keeps the last admission decision for that organization.
+An unsuccessful collection keeps the previous successful timestamp and snapshot.
+Each process serves its last loaded set during read failures. Every API replica
+loads the Redis baseline at startup, including replicas without Commerce
+credentials. It uses ordinary admission until a baseline is available.
+
+Box, Checkpoint and Volume creation, Box start, tenant recovery, exec and Box
+file transfers use the method-level `BillingAdmissionGuard`. After authentication
+and organization permission checks, it checks the selected organization before
+resource lookup or idempotency replay. A member of both A and B receives
+`403 insufficient_balance` when acting for a blocked A, even for a missing
+Box or source Checkpoint. With B's credentials, the same member can use B's
+Boxes when B is funded. A Box outside B still returns 404.
+
+WebSocket attach checks the authenticated organization during the upgrade.
+A Box-scoped ticket used with a Box name resolves the name to validate the
+grant first. Admin recovery and public tunnel traffic obtain the billing
+organization from the target Box.
+
+Box creation checks the balance again after runner selection, including creates
+with inline secrets, before any secret is written. An exec or file transfer refused after readiness may
+already have started the Box, so its `Idempotency-Key` replays the refusal
+instead of allowing another attempt.
+
+A Volume create that passes the guard can write its record and finish provisioning,
+even if the organization turns negative before either step. When an App deployment
+changes the current Box's image, size or volume mounts, the API checks the balance
+at submission and saves that decision with the deployment. Its worker can
+provision missing volumes, delete the old Box, create the replacement and
+activate the release. A subsequent replacement request checks the current
+balance. The replacement Box is eligible for the normal billing stop scan.
+Initial deployments and CI jobs check again at dispatch.
+
+The Proxy keeps no balance state. Connections that are already open, including
+public tunnel traffic, continue until the stop worker stops the Box. Waking it
+again goes through the API's balance check, and the Proxy relays the refusal.
+
+Apps service-status views read the last stored Supervisor report while an
+organization is blocked. Stored logs and their follow stream remain available.
+An explicit `?box=1` log read requires a connection to the Box and returns
+the billing refusal before contacting the Supervisor.
+
+The stop worker owns a separate lease and keeps its position by creation time
+and Box ID. Each new batch authorizes stops only for organizations it confirms
+as negative. The worker submits each normal platform stop within 30 seconds of
+the **start** of the Commerce request. An accepted stop can finish later.
+For example, an eight-second request leaves 22 seconds for stop submissions.
+The next collection begins at second 38 even if a stop is still running.
 
 ## Services without a first-party API
 

@@ -9,6 +9,8 @@ import { act, createElement, type ReactNode } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { CostOverTime } from './CostOverTime'
+
 const mocks = vi.hoisted(() => ({
   usageSeriesQuery: vi.fn(),
 }))
@@ -55,8 +57,6 @@ vi.mock('recharts', () => ({
   XAxis: () => null,
   YAxis: () => null,
 }))
-
-import { CostOverTime } from './CostOverTime'
 
 describe('CostOverTime', () => {
   let root: Root | null = null

@@ -12,8 +12,8 @@ outputs:
     description: JSON provenance recorded in the successful build job
     value: ${{ steps.pack.outputs.record }}
   hit:
-    description: All files and the optional input digest matched
-    value: ${{ steps.verify.outputs.hit == 'true' && (inputs.registry-ref == '' || steps.registry.outputs.hit == 'true') }}
+    description: A draft asset group, published image, or cached build was restored
+    value: ${{ steps.registry.outputs.hit == 'true' || steps.verify.outputs.hit == 'true' }}
 runs:
   using: composite
   steps:
@@ -27,13 +27,48 @@ runs:
         script: |
           const plan = JSON.parse(process.env.PLAN)
           const unit = process.env.UNIT
-          if (plan.attempt !== Number(process.env.GITHUB_RUN_ATTEMPT) || !Object.hasOwn(plan.sources, unit)) return
-          const { key, receipt, manifest } = plan.sources[unit]
+          if (plan.attempt !== Number(process.env.GITHUB_RUN_ATTEMPT)) return
+          core.setOutput('active', 'true')
+          if (!Object.hasOwn(plan.sources, unit)) return
+          const { key, receipt } = plan.sources[unit]
           core.setOutput('key', key)
           core.setOutput('receipt', receipt)
-          core.setOutput('manifest', manifest)
+    - id: oras
+      if: inputs.registry-ref != '' && steps.select.outputs.active == 'true'
+      uses: oras-project/setup-oras@5e2f2482b30b0cb3e14e67f89a80c88c659a7c63 # v2.0.3
+      continue-on-error: true
+      with:
+        version: 1.3.6
+    - id: registry
+      if: steps.oras.outcome == 'success'
+      continue-on-error: true
+      shell: bash
+      env:
+        REGISTRY_REF: ${{ inputs.registry-ref }}
+        DEPENDENCY: ${{ inputs.dependency }}
+        UNIT: ${{ inputs.unit }}
+        SOURCE_SHA: ${{ fromJSON(inputs.plan).sha }}
+        TAG: ${{ fromJSON(inputs.plan).tag }}
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        config="$RUNNER_TEMP/verify-ghcr-cache.json"
+        printf '%s' "$GH_TOKEN" | oras login ghcr.io --username "$GITHUB_ACTOR" --password-stdin --registry-config "$config"
+        manifest=$(oras resolve --registry-config "$config" "$REGISTRY_REF") || exit 0
+        if [[ "$UNIT" == ghcr-runner ]]; then
+          local_digest=$(sha256sum -- "$DEPENDENCY")
+          archive="sha256:${local_digest%% *}"
+          oras manifest fetch --registry-config "$config" "${REGISTRY_REF%:*}@$manifest" |
+            jq -e --arg archive "$archive" --arg tag "$TAG" --arg sha "$SOURCE_SHA" -f "$GITHUB_ACTION_PATH/runner-manifest.jq" >/dev/null || exit 0
+          jq -n --arg manifest "$manifest" --arg archive "$archive" '{manifest: $manifest, archive: $archive}' > runner.json
+        else
+          jq -n --arg artifact "${UNIT#ghcr-}" --arg digest "$manifest" '[{artifact: $artifact, digest: $digest}]' > image.json
+        fi
+        jq -n --arg sha "$SOURCE_SHA" --argjson run "$GITHUB_RUN_ID" --argjson attempt "$GITHUB_RUN_ATTEMPT" \
+          '{sha: $sha, run: $run, attempt: $attempt}' > producer.json
+        echo 'hit=true' >> "$GITHUB_OUTPUT"
     - id: restore
-      if: steps.select.outputs.key != ''
+      if: inputs.registry-ref == '' && steps.select.outputs.key != ''
       continue-on-error: true
       uses: actions/cache/restore@v4
       with:
@@ -43,6 +78,7 @@ runs:
       if: inputs.mode == 'restore' && steps.restore.outputs.cache-hit == 'true'
       uses: actions/github-script@v8
       env:
+        PLAN: ${{ inputs.plan }}
         RECEIPT: ${{ steps.select.outputs.receipt }}
         UNIT: ${{ inputs.unit }}
         DEPENDENCY: ${{ inputs.dependency }}
@@ -51,29 +87,8 @@ runs:
         script: |
           const { restoreFiles } = await import(require('node:url').pathToFileURL(process.env.ACTION_DIR + '/files.mjs').href)
           const { UNIT, RECEIPT, DEPENDENCY, GITHUB_WORKSPACE } = process.env
-          const hit = await restoreFiles({ root: GITHUB_WORKSPACE, unit: UNIT, dependency: DEPENDENCY, digest: RECEIPT })
+          const hit = await restoreFiles({ root: GITHUB_WORKSPACE, unit: UNIT, dependency: DEPENDENCY, digest: RECEIPT, plan: JSON.parse(process.env.PLAN) })
           core.setOutput('hit', hit)
-    - uses: oras-project/setup-oras@5e2f2482b30b0cb3e14e67f89a80c88c659a7c63 # v2.0.3
-      if: steps.verify.outputs.hit == 'true' && inputs.registry-ref != ''
-      with:
-        version: 1.3.6
-    - id: registry
-      if: steps.verify.outputs.hit == 'true' && inputs.registry-ref != ''
-      shell: bash
-      env:
-        REGISTRY_REF: ${{ inputs.registry-ref }}
-        MANIFEST: ${{ steps.select.outputs.manifest }}
-        GH_TOKEN: ${{ github.token }}
-      run: |
-        set -euo pipefail
-        config="$RUNNER_TEMP/verify-ghcr-cache.json"
-        printf '%s' "$GH_TOKEN" | oras login ghcr.io --username "$GITHUB_ACTOR" --password-stdin --registry-config "$config"
-        expected="sha256:$MANIFEST"
-        if current=$(oras resolve --registry-config "$config" "$REGISTRY_REF") && [[ "$current" == "$expected" ]]; then
-          echo "hit=true" >> "$GITHUB_OUTPUT"
-        else
-          echo "hit=false" >> "$GITHUB_OUTPUT"
-        fi
     - id: pack
       if: inputs.mode == 'save'
       uses: actions/github-script@v8

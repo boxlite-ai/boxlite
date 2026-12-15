@@ -140,3 +140,22 @@ fn a_failed_level_leaves_the_line_as_it_was() {
         "nothing to lower after a failed set"
     );
 }
+
+#[test]
+fn restore_level_syncs_mirror_without_host_call_and_allows_lowering() {
+    let vm = Arc::new(MockVm::new());
+
+    let line = IrqLine::new(vm.clone(), 12);
+    line.restore_level(true);
+    assert!(
+        vm.calls().is_empty(),
+        "restore_level must not issue a host ioctl"
+    );
+
+    line.set_level(false).unwrap();
+    assert_eq!(
+        vm.calls(),
+        [set(12, false)],
+        "set_level(false) must lower the restored high line"
+    );
+}

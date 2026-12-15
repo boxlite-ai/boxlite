@@ -60,6 +60,7 @@ import { BoxActivityService } from './services/box-activity.service'
 import { BoxStateWaiterService } from './services/box-state-waiter.service'
 import { BoxAutoResumeService } from './services/box-auto-resume.service'
 import { BoxMigrationService } from './services/box-migration.service'
+import { BillingSnapshots } from './services/billing-snapshots'
 import { BoxBillingStateService } from './services/box-billing-state.service'
 import { BoxMigrationJobReceiver } from './services/box-migration-job-receiver.service'
 import { Tunnel } from './entities/tunnel.entity'
@@ -84,10 +85,12 @@ import { CheckpointOperation } from './entities/checkpoint-operation.entity'
 import { BoxCheckpointState } from './entities/box-checkpoint-state.entity'
 import { CheckpointRecoverService } from './services/checkpoint-recover.service'
 import { CheckpointArchiveStore } from './stores/checkpoint-archive.store'
+import { BoxCreationQuotaService } from './services/box-creation-quota.service'
 import { RunnerDiskExpansion } from './entities/runner-disk-expansion.entity'
 import { RunnerDiskUsageSample } from './entities/runner-disk-usage-sample.entity'
 import { RunnerDiskExpansionService } from './services/runner-disk-expansion.service'
 import { GcpDiskClient } from './services/gcp-disk-client'
+import { BoxCreationCompensationService } from './services/box-creation-compensation.service'
 
 @Module({
   imports: [
@@ -140,6 +143,8 @@ import { GcpDiskClient } from './services/gcp-disk-client'
     BoxWarmPoolService,
     RunnerService,
     BoxLookupCacheInvalidationService,
+    BoxCreationQuotaService,
+    BoxCreationCompensationService,
     RedisLockProvider,
     VolumeService,
     FilestoreInstanceResolver,
@@ -158,6 +163,7 @@ import { GcpDiskClient } from './services/gcp-disk-client'
     BoxAutoResumeService,
     BoxMigrationService,
     BoxBillingStateService,
+    BillingSnapshots,
     BoxMigrationManager,
     BoxMigrationJobReceiver,
     TunnelService,
@@ -177,13 +183,20 @@ import { GcpDiskClient } from './services/gcp-disk-client'
     ProxyGuard,
     {
       provide: BoxRepository,
-      inject: [DataSource, EventEmitter2, BoxLookupCacheInvalidationService, TypedConfigService],
+      inject: [
+        DataSource,
+        EventEmitter2,
+        BoxLookupCacheInvalidationService,
+        TypedConfigService,
+        BoxCreationQuotaService,
+      ],
       useFactory: (
         dataSource: DataSource,
         eventEmitter: EventEmitter2,
         boxLookupCacheInvalidationService: BoxLookupCacheInvalidationService,
         configService: TypedConfigService,
-      ) => new BoxRepository(dataSource, eventEmitter, boxLookupCacheInvalidationService, configService),
+        creationQuota: BoxCreationQuotaService,
+      ) => new BoxRepository(dataSource, eventEmitter, boxLookupCacheInvalidationService, configService, creationQuota),
     },
   ],
   exports: [
@@ -204,6 +217,8 @@ import { GcpDiskClient } from './services/gcp-disk-client'
     BoxActivityService,
     BoxStateWaiterService,
     BoxAutoResumeService,
+    BoxCreationQuotaService,
+    BoxCreationCompensationService,
   ],
 })
 export class BoxModule {}

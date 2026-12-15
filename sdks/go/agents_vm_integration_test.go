@@ -110,9 +110,9 @@ func TestGoAgentVMDriver(t *testing.T) {
 	}
 	printVMRecord(t, "EVENT", map[string]any{"agent_id": first.AgentID, "turn_id": nullable(first.TurnID), "kind": first.Kind, "data": first.Data})
 	printVMRecord(t, "RESULT", map[string]any{"turn_id": result.TurnID, "status": result.Status, "outcome": nullable(string(result.Outcome)), "text": nullable(result.Text), "data": result.Data, "artifacts": result.Artifacts, "usage": result.Usage, "error": nullable(result.Error)})
-	receipt, err := turn.Steer(ctx, "continue", AgentControlOptions{})
+	receipt, err := turn.Steer(ctx, "continue", AgentControlOptions{IdempotencyKey: "steer-once"})
 	checkAgentError(t, receipt, err, ErrUnsupported)
-	if !strings.Contains(err.Error(), "OpenCode 2.2") {
+	if !strings.Contains(err.Error(), "idempotency_key") {
 		t.Fatal(err)
 	}
 	adopted, err := box.Agents().Get(ctx, ts.AgentID)

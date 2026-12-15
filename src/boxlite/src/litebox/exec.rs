@@ -222,12 +222,31 @@ pub(crate) struct ExecutionInner {
 /// Independent lock domain for `Execution::wait`. Held only by waiters; never
 /// contended with `interface`-using ops (`kill`, `signal`, `resize_tty`).
 ///
-/// `OnceCell::get_or_try_init` ensures the result channel is read at most
+/// `OnceCell::get_or_init` ensures the result channel is read at most
 /// once; concurrent waiters past the first one observe the cached value
 /// without ever locking `rx`.
 struct WaitState {
-    cached: tokio::sync::OnceCell<ExecResult>,
-    rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<ExecResult>>,
+    cached: tokio::sync::OnceCell<BoxliteResult<ExecResult>>,
+    rx: tokio::sync::Mutex<WaitReceiver>,
+}
+
+pub(crate) enum WaitReceiver {
+    Process(mpsc::UnboundedReceiver<ExecResult>),
+    #[cfg(feature = "rest")]
+    Remote(mpsc::UnboundedReceiver<BoxliteResult<ExecResult>>),
+}
+
+impl From<mpsc::UnboundedReceiver<ExecResult>> for WaitReceiver {
+    fn from(rx: mpsc::UnboundedReceiver<ExecResult>) -> Self {
+        Self::Process(rx)
+    }
+}
+
+#[cfg(feature = "rest")]
+impl From<mpsc::UnboundedReceiver<BoxliteResult<ExecResult>>> for WaitReceiver {
+    fn from(rx: mpsc::UnboundedReceiver<BoxliteResult<ExecResult>>) -> Self {
+        Self::Remote(rx)
+    }
 }
 
 /// Immutable metadata for a currently live guest session.
@@ -252,7 +271,7 @@ impl Execution {
     pub(crate) fn new(
         execution_id: ExecutionId,
         interface: Box<dyn ExecBackend>,
-        result_rx: mpsc::UnboundedReceiver<ExecResult>,
+        result_rx: impl Into<WaitReceiver>,
         stdin: Option<ExecStdin>,
         stdout: Option<ExecStdout>,
         stderr: Option<ExecStderr>,
@@ -265,7 +284,7 @@ impl Execution {
         };
         let wait_state = WaitState {
             cached: tokio::sync::OnceCell::new(),
-            rx: tokio::sync::Mutex::new(result_rx),
+            rx: tokio::sync::Mutex::new(result_rx.into()),
         };
 
         Self {
@@ -321,16 +340,18 @@ impl Execution {
     pub async fn wait(&self) -> BoxliteResult<ExecResult> {
         self.wait_state
             .cached
-            .get_or_try_init(|| async {
-                let mut rx = self.wait_state.rx.lock().await;
-                rx.recv().await.ok_or_else(|| {
-                    boxlite_shared::BoxliteError::Internal(
-                        "execution status is no longer observable (the session ended or the connection was lost)".into(),
-                    )
-                })
+            .get_or_init(|| async {
+                let received = match &mut *self.wait_state.rx.lock().await {
+                    WaitReceiver::Process(rx) => rx.recv().await.map(Ok),
+                    #[cfg(feature = "rest")]
+                    WaitReceiver::Remote(rx) => rx.recv().await,
+                };
+                received.unwrap_or_else(|| Err(BoxliteError::Internal(
+                    "execution status is no longer observable (the session ended or the connection was lost)".into(),
+                )))
             })
             .await
-            .cloned()
+            .clone()
     }
 
     /// Terminate the execution and release server-side resources. For the

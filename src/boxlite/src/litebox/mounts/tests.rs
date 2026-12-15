@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use boxlite_shared::errors::BoxliteError;
+use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 use chrono::Utc;
 
 use crate::BoxID;
@@ -13,7 +13,9 @@ use crate::litebox::box_impl::BoxImpl;
 use crate::litebox::config::{BoxConfig, ContainerRuntimeConfig};
 use crate::litebox::state::{BoxState, BoxStatus};
 use crate::runtime::id::BoxIDMint;
-use crate::runtime::options::{BoxOptions, BoxliteOptions, MountSpec, RootfsSpec};
+use crate::runtime::options::{
+    BoxOptions, BoxliteOptions, MountSpec, MountType, RootfsSpec, VolumeSpec,
+};
 use crate::runtime::rt_impl::{RuntimeImpl, SharedRuntimeImpl};
 use crate::runtime::types::ContainerID;
 use crate::vmm::VmmKind;
@@ -38,6 +40,17 @@ impl Fixture {
 
     /// A native box with its locks allocated, created with `mounts`.
     pub(crate) fn with_mounts(status: BoxStatus, mounts: Vec<MountSpec>) -> Self {
+        Self::with_options(status, |options| options.mounts = mounts)
+    }
+
+    /// A native box with its locks allocated, created with legacy `volumes`.
+    pub(crate) fn with_legacy_volumes(status: BoxStatus, volumes: Vec<VolumeSpec>) -> Self {
+        Self::with_options(status, |options| options.volumes = volumes)
+    }
+
+    /// A native box with its locks allocated, created with the options that
+    /// `customize` sets on the defaults.
+    fn with_options(status: BoxStatus, customize: impl FnOnce(&mut BoxOptions)) -> Self {
         let home = tempfile::tempdir_in("/tmp").unwrap();
         let runtime = RuntimeImpl::new_for_test_with_features(
             BoxliteOptions {
@@ -62,6 +75,11 @@ impl Fixture {
             state.set_pid(Some(4242));
         }
         let id = BoxIDMint::mint();
+        let mut options = BoxOptions {
+            rootfs: RootfsSpec::Image("alpine:latest".into()),
+            ..Default::default()
+        };
+        customize(&mut options);
         let config = BoxConfig {
             id: id.clone(),
             name: None,
@@ -69,11 +87,7 @@ impl Fixture {
             container: ContainerRuntimeConfig {
                 id: ContainerID::new(),
             },
-            options: BoxOptions {
-                rootfs: RootfsSpec::Image("alpine:latest".into()),
-                mounts,
-                ..Default::default()
-            },
+            options,
             engine_kind: VmmKind::Native,
             box_home: runtime.layout.boxes_dir().join(id.as_str()),
         };
@@ -106,19 +120,41 @@ impl Fixture {
             source: self.source.clone(),
             target: WORK.into(),
             read_only: false,
+            managed_volume: None,
+            sub_path: None,
         }
     }
 
     /// Whether the options of the next start carry a declaration at `WORK`.
     fn boots_with(&self, mounts: &Mounts) -> bool {
         let mut options = self.config.options.clone();
-        mounts.apply_to_boot(&mut options);
+        mounts.apply_to_boot(&mut options).unwrap();
         options.mounts.iter().any(|mount| mount.target == WORK)
             || options
                 .volumes
                 .iter()
                 .any(|volume| volume.guest_path == WORK)
     }
+}
+
+/// A managed volume at `target`, instead of a host directory.
+fn volume_request(selector: &str, target: &str) -> MountOptions {
+    MountOptions {
+        source: PathBuf::new(),
+        target: target.into(),
+        read_only: false,
+        managed_volume: Some(selector.into()),
+        sub_path: None,
+    }
+}
+
+/// The options the box's next start boots with, or its refusal.
+fn next_options(fx: &Fixture) -> BoxliteResult<BoxOptions> {
+    let mut options = fx.config.options.clone();
+    fx.reopened()
+        .mounts(fx.id.as_str())?
+        .apply_to_boot(&mut options)?;
+    Ok(options)
 }
 
 #[tokio::test]
@@ -246,6 +282,8 @@ async fn a_source_that_overlaps_a_delivered_directory_is_refused() {
         source: source.into(),
         target: target.into(),
         read_only: false,
+        managed_volume: None,
+        sub_path: None,
     };
     bx.mount_add(add(&parent, "/parent")).await.unwrap();
 
@@ -368,4 +406,220 @@ async fn a_target_below_a_file_the_box_was_created_with_is_refused() {
         bx.mount_add(request).await.unwrap().state,
         MountState::Configured
     );
+}
+
+#[tokio::test]
+async fn a_volume_request_is_checked_before_anything_is_declared() {
+    let fx = Fixture::new(BoxStatus::Stopped);
+    let bx = fx.handle();
+    let volumes = &fx.runtime.local_volume_store;
+    let volume = volumes.create(Some("data")).unwrap();
+    let request = volume_request("data", "/data");
+    for invalid in [
+        MountOptions {
+            source: fx.source.clone(),
+            ..request.clone()
+        },
+        MountOptions {
+            managed_volume: None,
+            ..request.clone()
+        },
+        MountOptions {
+            sub_path: Some("team".into()),
+            ..fx.request()
+        },
+        MountOptions {
+            sub_path: Some(String::new()),
+            ..request.clone()
+        },
+        MountOptions {
+            sub_path: Some("../escape".into()),
+            ..request.clone()
+        },
+    ] {
+        assert!(matches!(
+            bx.mount_add(invalid).await,
+            Err(BoxliteError::InvalidArgument(_))
+        ));
+    }
+    assert!(matches!(
+        bx.mount_add(volume_request("missing-volume", "/data"))
+            .await,
+        Err(BoxliteError::NotFound(_))
+    ));
+    assert!(bx.mount_list().await.unwrap().is_empty());
+
+    let added = bx.mount_add(request).await.unwrap();
+    assert_eq!(added.managed_volume.as_deref(), Some(volume.id.as_str()));
+    assert_eq!(added.state, MountState::Configured);
+    let boot = next_options(&fx).unwrap();
+    assert_eq!(boot.mounts[0].mount_type, MountType::Volume);
+    assert_eq!(boot.mounts[0].source.as_deref(), Some(volume.id.as_str()));
+    assert!(matches!(
+        bx.mount_add(volume_request(&volume.id, "/again")).await,
+        Err(BoxliteError::InvalidState(_))
+    ));
+    assert!(matches!(
+        volumes.remove(&volume.id, false),
+        Err(BoxliteError::InvalidState(_))
+    ));
+    bx.mount_remove(Path::new("/data")).await.unwrap();
+    assert!(next_options(&fx).unwrap().mounts.is_empty());
+    volumes.remove(&volume.id, false).unwrap();
+}
+
+#[tokio::test]
+async fn duplicate_creation_binds_keep_last_source() {
+    let first = tempfile::tempdir_in("/tmp").unwrap();
+    let second = tempfile::tempdir_in("/tmp").unwrap();
+    let fx = Fixture::with_mounts(
+        BoxStatus::Stopped,
+        vec![
+            MountSpec::bind_mount(first.path().to_str().unwrap(), WORK),
+            MountSpec::bind_mount(second.path().to_str().unwrap(), WORK),
+        ],
+    );
+    let entry = fx
+        .handle()
+        .mount_get(Path::new(WORK))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(entry.source, second.path());
+}
+
+#[tokio::test]
+async fn a_volume_sub_path_validates_symlinks_existence_and_promotes_legacy_boot() {
+    use std::os::unix::fs::symlink;
+
+    let bind_dir = tempfile::tempdir_in("/tmp").unwrap();
+    let fx = Fixture::new(BoxStatus::Stopped);
+    let volumes = &fx.runtime.local_volume_store;
+    let volume = volumes.create(Some("workspace")).unwrap();
+    let payload = volumes.payload_dir(&volume.id);
+    std::fs::create_dir_all(payload.join("team/backend")).unwrap();
+    std::fs::write(payload.join("team/file"), b"not-a-dir").unwrap();
+    symlink(bind_dir.path(), payload.join("team/escape")).unwrap();
+
+    let bx = fx.handle();
+    let with_sub = |sub: &str, target: &str| MountOptions {
+        sub_path: Some(sub.into()),
+        ..volume_request("workspace", target)
+    };
+    assert!(matches!(
+        bx.mount_add(with_sub("team/missing", "/work")).await,
+        Err(BoxliteError::NotFound(_))
+    ));
+    for bad in [
+        "team/escape",
+        "team/file",
+        "/abs",
+        "team/",
+        "team/../backend",
+    ] {
+        assert!(
+            matches!(
+                bx.mount_add(with_sub(bad, "/work")).await,
+                Err(BoxliteError::InvalidArgument(_))
+            ),
+            "expected InvalidArgument for sub_path {bad:?}"
+        );
+    }
+    assert!(bx.mount_list().await.unwrap().is_empty());
+
+    let added = bx
+        .mount_add(with_sub("team/backend", "/work"))
+        .await
+        .unwrap();
+    assert_eq!(added.managed_volume.as_deref(), Some(volume.id.as_str()));
+    assert_eq!(added.sub_path.as_deref(), Some("team/backend"));
+    assert_eq!(added.state, MountState::Configured);
+
+    // A second mount of the same volume (even at a different sub_path) is refused.
+    std::fs::create_dir_all(payload.join("team/other")).unwrap();
+    assert!(matches!(
+        bx.mount_add(with_sub("team/other", "/other")).await,
+        Err(BoxliteError::InvalidState(_))
+    ));
+
+    // Typed boot keeps sub_path on the MountSpec.
+    let boot = next_options(&fx).unwrap();
+    assert_eq!(boot.mounts.len(), 1);
+    assert_eq!(boot.mounts[0].mount_type, MountType::Volume);
+    assert_eq!(boot.mounts[0].source.as_deref(), Some(volume.id.as_str()));
+    assert_eq!(boot.mounts[0].sub_path.as_deref(), Some("team/backend"));
+
+    // Legacy `-v` box options promote to MountSpec in memory so sub_path survives restart.
+    let mut legacy_options = BoxOptions {
+        volumes: vec![crate::runtime::options::VolumeSpec::bind_mount(
+            bind_dir.path().to_str().unwrap(),
+            "/legacy",
+        )],
+        ..Default::default()
+    };
+    fx.reopened()
+        .mounts(fx.id.as_str())
+        .unwrap()
+        .apply_to_boot(&mut legacy_options)
+        .unwrap();
+    assert!(legacy_options.volumes.is_empty());
+    assert_eq!(legacy_options.mounts.len(), 2);
+    let promoted_vol = legacy_options
+        .mounts
+        .iter()
+        .find(|m| m.target == "/work")
+        .unwrap();
+    assert_eq!(promoted_vol.mount_type, MountType::Volume);
+    assert_eq!(promoted_vol.source.as_deref(), Some(volume.id.as_str()));
+    assert_eq!(promoted_vol.sub_path.as_deref(), Some("team/backend"));
+}
+
+#[tokio::test]
+async fn a_sub_path_mount_cannot_boot_beside_a_cloud_volume_of_a_legacy_box() {
+    let cloud_root = tempfile::tempdir_in("/tmp").unwrap();
+    let fx = Fixture::with_legacy_volumes(
+        BoxStatus::Stopped,
+        vec![VolumeSpec::cloud_bind_mount(
+            cloud_root.path().to_str().unwrap(),
+            "/cloud",
+            "team",
+            true,
+        )],
+    );
+    let volumes = &fx.runtime.local_volume_store;
+    let volume = volumes.create(Some("data")).unwrap();
+    std::fs::create_dir_all(volumes.payload_dir(&volume.id).join("team/backend")).unwrap();
+    let bx = fx.handle();
+    let request = MountOptions {
+        sub_path: Some("team/backend".into()),
+        ..volume_request("data", WORK)
+    };
+    bx.mount_add(request.clone()).await.unwrap();
+
+    // Typed mounts cannot deliver a cloud volume: the next start refuses
+    // rather than promote the cloud bind into a mount of the volume "".
+    let refused = next_options(&fx).unwrap_err();
+    assert!(
+        matches!(refused, BoxliteError::InvalidState(_)),
+        "{refused}"
+    );
+
+    // Removing the saved mount leaves the cloud bind as the box was created.
+    bx.mount_remove(Path::new(WORK)).await.unwrap();
+    let boot = next_options(&fx).unwrap();
+    assert!(boot.mounts.is_empty());
+    assert_eq!(boot.volumes.len(), 1);
+    assert!(boot.volumes[0].has_cloud_compat_marker());
+    assert_eq!(boot.volumes[0].guest_path, "/cloud");
+    assert_eq!(boot.volumes[0].sub_path.as_deref(), Some("team"));
+
+    // Removing the cloud bind instead leaves nothing that needs the legacy format.
+    bx.mount_add(request).await.unwrap();
+    bx.mount_remove(Path::new("/cloud")).await.unwrap();
+    let boot = next_options(&fx).unwrap();
+    assert!(boot.volumes.is_empty());
+    assert_eq!(boot.mounts.len(), 1);
+    assert_eq!(boot.mounts[0].mount_type, MountType::Volume);
+    assert_eq!(boot.mounts[0].source.as_deref(), Some(volume.id.as_str()));
+    assert_eq!(boot.mounts[0].sub_path.as_deref(), Some("team/backend"));
 }

@@ -26,6 +26,60 @@ changing the boot image or startup script does not replace an existing runner du
 
 Use new image tags or digests when box-image bytes change; a runner can retain an already-cached ref.
 
+## Managed OpenCode on GCP dev
+
+A commit-based dev deployment that includes the Runner prepares OpenCode 2.2.2
+even if that commit's Runner package is already in the bucket. CI downloads and
+checks the [pinned upstream archive](../mdeploy/runner-opencode/opencode.json),
+then stages it once in the existing Runner artifact bucket under `runner/opencode/<version>/<archive-sha256>.tar.gz`.
+
+```text
+CI → checked archive in the dev bucket → OS Config on each Runner → read-only share at Box start
+```
+
+The existing dev deployment identity writes the object and each Runner reads it
+with its existing service account. OS Config checks the archive and executable
+digests before installing the program, license and checksum receipt under
+`/opt/boxlite/agents/opencode/2.2.2/`. Running hosts can install it in place.
+See [OS Config policies](https://docs.cloud.google.com/compute/vm-manager/docs/os-policies)
+and [Cloud Storage write preconditions](https://docs.cloud.google.com/storage/docs/request-preconditions).
+
+The build fails if staging fails. A Runner must pass the runner-opencode OS
+policy before rollout advances. Check the boxlite-opencode journal tag for
+installation errors. OS Config retries on a later policy check.
+
+The policy publishes a root-owned link at `/opt/boxlite/agents/opencode/current`
+after checking the CLI, license and guest scripts. Every eligible Runner
+must provide this path. The Go Runner reserves `/opt/boxlite/agents/opencode`
+in the Box and passes the link as a read-only host bind at creation. User
+volumes must not overlap that destination. The bind is independent of user
+volume accounting and applies to both ordinary and privileged Boxes.
+
+```text
+Runner OS policy → verified CLI, license and scripts
+Go Runner → WithBindMountReadOnly → normal VM and container mounts
+Hosted Create/Get → Go Runner → Box.Exec → setup.sh → start.sh if stopped
+                  → SDK → OpenCode adapter → session
+```
+
+A cold start reuses the saved bind. A replacement Runner needs the same path
+before recovery. A running VM keeps its mount. Boxes created without this bind
+need to be recreated to receive it. An invalid bind fails like other volumes.
+Privileged processes can change the mount view in their own Box. The host
+export remains read-only. Configuration, session data and credentials stay
+outside the shared directory.
+
+The [Runner Agent routes](https://github.com/boxlite-ai/boxlite/pull/3287)
+must call `PrepareOpenCode` before SDK creation and lookup. The Runner runs
+the scripts in the Box and checks the launch address. The SDK uses its own
+shell to read the password, verify the service version and manage sessions.
+A broken script fails preparation before the SDK can use an image CLI.
+
+Run `make test:apps:runner FILTER=OpenCode` for the preparation checks.
+On a provisioned Linux x64 host run
+`BOXLITE_TEST_RUNNER_OPENCODE=1 make test:integration:runner FILTER=TestManagedOpenCode`
+to check the bind, service and SDK session creation before and after a cold start.
+
 ## Build and promote
 
 Run from `apps/infra`. The checkout, including submodules, must be clean for a build.
@@ -170,9 +224,12 @@ npm run mstage env set -- RUNNERS=2 --stage dev --digest
 
 Review that the diff creates the additional host without replacing existing hosts. Then apply and
 check registration, target version, capacity and a test box on the new host. Extra runners have
-individual registration tokens. Machine size and root disk size come from `deploy.runners` in the stage declaration;
-optional `dataDiskGb` selects a new GCP host's data disk capacity. Existing GCP hosts retain their machine types
-and disk sizes. See [runner sizing](configuration.md#runner-sizing) for defaults and configuration ownership.
+individual registration tokens.
+
+Machine size and root disk size come from `deploy.runners` in the stage declaration.
+
+On GCP, `runnerZone` sets the zone for new slots, and `dataDiskGb` sets their data disk capacity.
+Existing hosts retain their placement, machine types and disk sizes. See [runner placement](gcp/runners.md#runner-placement) and [sizing defaults](configuration.md#runner-sizing).
 
 Scale-in is a separate retirement operation: reducing a count attempts to delete a protected host,
 and on GCP its protected data disk.

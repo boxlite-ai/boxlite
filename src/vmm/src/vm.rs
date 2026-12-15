@@ -11,6 +11,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use boxlite_hypervisor::Vm as HostVm;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use crate::config::RestoreConfig;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use crate::snapshot::{export, restore, state::MachineState};
 use crate::{
     chipset::{Chipset, ChipsetBuilder},
@@ -78,6 +80,7 @@ pub struct Vm<H: HostVm> {
     restore: Option<Box<MachineState>>,
     vcpu_count: u8,
     lifecycle: Arc<Lifecycle>,
+    devices_paused: bool,
     fresh_vm: bool,
     host_vm: Option<Arc<H>>,
     ram: GuestRam,
@@ -95,17 +98,47 @@ impl<H: HostVm> std::fmt::Debug for Vm<H> {
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 impl Vm<boxlite_hypervisor::KvmVm> {
-    /// Imports the state and RAM files of a device-less snapshot into a VM in `Created`.
+    /// Imports the state and RAM files of a snapshot into a VM in `Created`.
     ///
     /// `state_path` and `memory_path` must come from the same successful export and
-    /// remain unchanged during import.
+    /// remain unchanged during import. `config.disks` must match the snapshot's
+    /// disk slot order, using copies of the disk images (or qcow2 overlays)
+    /// captured while the source VM was paused. Restore verifies each active
+    /// block slot's `block_id` and disk geometry, while verifying that the
+    /// underlying image bytes belong to the same checkpoint is the caller's
+    /// responsibility (to avoid hashing multi-GiB images and to allow CoW
+    /// overlays). A snapshot that holds a virtio-console port restores it, and
+    /// the port writes hvc0 output to
+    /// `console`, the same sink as COM1.
+    /// `config.network` must repeat the source's MAC over a fresh gvproxy
+    /// instance: gvproxy serves one VM, so the source's path refuses a second
+    /// connection.
+    /// `config.vsock` must repeat the source's CID and connect
+    /// mappings; its listen paths must be free, so a restore beside the running
+    /// source needs different ones.
     /// Import allocates and fills anonymous host RAM sized by the snapshot header's
     /// logical `ram_len`, so callers should check their memory budget before importing.
     ///
-    /// Call [`Self::run`] to install saved CPU and platform state and execute it.
-    /// Reserve a pause through [`Self::control`] before running to hold guest entry.
-    pub fn from_state(state_path: impl AsRef<Path>, memory_path: impl AsRef<Path>) -> Result<Self> {
-        restore::from_paths(state_path.as_ref(), memory_path.as_ref())
+    /// Call [`Self::run`] to install saved CPU and platform state, resume devices,
+    /// and execute the guest. Reserve a pause through [`Self::control`] before
+    /// running to hold guest entry and keep devices paused.
+    pub fn from_state(
+        state_path: impl AsRef<Path>,
+        memory_path: impl AsRef<Path>,
+        config: RestoreConfig,
+        console: Box<dyn std::io::Write + Send>,
+    ) -> Result<Self> {
+        restore::from_paths(state_path.as_ref(), memory_path.as_ref(), config, console)
+    }
+
+    /// Test-only counterpart to [`Self::new_device_less`] for device-less
+    /// snapshots.
+    #[cfg(test)]
+    pub(crate) fn from_state_device_less(
+        state_path: impl AsRef<Path>,
+        memory_path: impl AsRef<Path>,
+    ) -> Result<Self> {
+        restore::from_paths_device_less(state_path.as_ref(), memory_path.as_ref())
     }
 
     /// Builds a KVM VM with an empty chipset and no console worker.
@@ -252,14 +285,46 @@ impl<H: HostVm> Vm<H> {
     where
         H: 'static,
     {
+        Self::with_restored_ram_with_devices(ram, machine, create, None, |_, _, _| Ok(()))
+    }
+
+    /// Builds a VM around a validated snapshot image, optional console worker,
+    /// and device builder, restoring any saved device states in paused state.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn with_restored_ram_with_devices(
+        ram: GuestRam,
+        mut machine: MachineState,
+        create: impl FnOnce() -> boxlite_hypervisor::Result<H>,
+        console: Option<ConsoleWorker>,
+        devices: impl FnOnce(&mut ChipsetBuilder, DeviceContext<'_>, &Arc<H>) -> Result<()>,
+    ) -> Result<Self>
+    where
+        H: 'static,
+    {
+        let device_states = std::mem::take(&mut machine.devices);
         let mut vm = Self::with_ram(
             ram,
             machine.vcpus.len() as u8,
             create,
             true,
             VirtioWorkers::new,
-            |_, _, _| Ok(()),
+            devices,
         )?;
+        vm.console = Mutex::new(console);
+        let chipset = vm.chipset.as_ref().expect("live VM has a chipset");
+        if !chipset.is_empty() || !device_states.is_empty() {
+            if !chipset.is_empty() {
+                vm.workers
+                    .as_ref()
+                    .expect("live VM has virtio workers")
+                    .pause()
+                    .map_err(Error::from)?;
+            }
+            chipset.restore_state(device_states)?;
+            if !chipset.is_empty() {
+                vm.devices_paused = true;
+            }
+        }
         vm.restore = Some(Box::new(machine));
         Ok(vm)
     }
@@ -295,10 +360,10 @@ impl<H: HostVm> Vm<H> {
         )?;
         let chipset = chipset.build()?;
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        let device_less = chipset.is_empty();
+        let can_snapshot = chipset.supports_snapshot();
         // Public VM constructors and chipset inspection are Linux x86_64-only.
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-        let device_less = false;
+        let can_snapshot = false;
         if let Err(error) = ram.map(&*host_vm) {
             drop(chipset);
             drop(workers);
@@ -311,7 +376,7 @@ impl<H: HostVm> Vm<H> {
             return Err(error);
         }
 
-        let lifecycle = Arc::new(Lifecycle::new(sender.clone(), device_less));
+        let lifecycle = Arc::new(Lifecycle::new(sender.clone(), can_snapshot));
         Ok(Self {
             chipset: Some(chipset),
             workers: Some(workers),
@@ -319,6 +384,7 @@ impl<H: HostVm> Vm<H> {
             events: Mutex::new(events),
             control: controls.finish(Arc::clone(&lifecycle)),
             lifecycle,
+            devices_paused: false,
             sender,
             boot_regs: BootRegisters::default(),
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -361,7 +427,7 @@ impl<H: boxlite_hypervisor::X86Vm> Vm<H> {
 
         use crate::{
             events::{Event, RECHECK},
-            lifecycle::VmStatus,
+            lifecycle::{DriveAction, VmStatus},
             vcpu::{StartGate, Startup, Workers},
         };
 
@@ -465,6 +531,7 @@ impl<H: boxlite_hypervisor::X86Vm> Vm<H> {
             }
             let mut pending_kicks = 0u64;
             let mut gate_settled = false;
+            let mut devices_paused = self.devices_paused;
             loop {
                 let wait = if pending_kicks != 0 {
                     KICK_RETRY
@@ -476,7 +543,34 @@ impl<H: boxlite_hypervisor::X86Vm> Vm<H> {
                     Err(error) => break Err(Error::EventLoop(error)),
                     Ok(None) => {}
                 }
-                let kick_all = self.lifecycle.drive(self.vcpu_count);
+                let mut kick_all = false;
+                match self.lifecycle.poll_drive(self.vcpu_count) {
+                    DriveAction::Idle => {}
+                    DriveAction::KickVcpus => kick_all = true,
+                    DriveAction::PauseDevices(epoch) => {
+                        let workers = self.workers.as_ref().expect("live VM has virtio workers");
+                        match pause_devices_if_needed(&mut devices_paused, workers, vcpus.chipset) {
+                            Ok(()) => self.lifecycle.complete_pause(epoch),
+                            Err(error) => {
+                                if !vcpus.sender.is_stopping() {
+                                    vcpus.sender.send(Event::DeviceFailed(error));
+                                }
+                            }
+                        }
+                    }
+                    DriveAction::ResumeDevices(epoch) => {
+                        let workers = self.workers.as_ref().expect("live VM has virtio workers");
+                        match resume_devices_if_needed(&mut devices_paused, workers, vcpus.chipset)
+                        {
+                            Ok(()) => self.lifecycle.complete_resume(epoch),
+                            Err(error) => {
+                                if !vcpus.sender.is_stopping() {
+                                    vcpus.sender.send(Event::DeviceFailed(error));
+                                }
+                            }
+                        }
+                    }
+                }
                 if kick_all || pending_kicks != 0 {
                     if self.lifecycle.status() != VmStatus::Pausing || vcpus.sender.is_stopping() {
                         pending_kicks = 0;
@@ -512,6 +606,16 @@ impl<H: boxlite_hypervisor::X86Vm> Vm<H> {
                             install_platform(|| host_vm.restore_after_vcpus(&machine.platform))
                         }
                     };
+                    #[cfg(target_os = "linux")]
+                    let installed = installed.and_then(|()| {
+                        if devices_paused && self.lifecycle.status() == VmStatus::Running {
+                            let workers =
+                                self.workers.as_ref().expect("live VM has virtio workers");
+                            resume_devices_if_needed(&mut devices_paused, workers, vcpus.chipset)
+                        } else {
+                            Ok(())
+                        }
+                    });
                     match installed {
                         Ok(()) => gate.release(),
                         Err(error) => {
@@ -521,7 +625,13 @@ impl<H: boxlite_hypervisor::X86Vm> Vm<H> {
                     }
                 }
                 #[cfg(target_os = "linux")]
-                export::drive(vcpus.lifecycle, vcpus.host_vm, &self.ram, self.vcpu_count);
+                export::drive(
+                    vcpus.lifecycle,
+                    vcpus.chipset,
+                    vcpus.host_vm,
+                    &self.ram,
+                    self.vcpu_count,
+                );
             }
         })?;
         exit_from_event(event)
@@ -571,6 +681,39 @@ impl<H: boxlite_hypervisor::X86Vm> Vm<H> {
             }
         }
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn pause_devices_if_needed(
+    devices_paused: &mut bool,
+    workers: &VirtioWorkers,
+    chipset: &Chipset,
+) -> Result<()> {
+    if *devices_paused {
+        return Ok(());
+    }
+    workers.pause().map_err(Error::from)?;
+    if let Err(error) = chipset.pause_devices() {
+        let _ = workers.resume();
+        return Err(error);
+    }
+    *devices_paused = true;
+    Ok(())
+}
+
+#[cfg(target_arch = "x86_64")]
+fn resume_devices_if_needed(
+    devices_paused: &mut bool,
+    workers: &VirtioWorkers,
+    chipset: &Chipset,
+) -> Result<()> {
+    if !*devices_paused {
+        return Ok(());
+    }
+    chipset.resume_devices()?;
+    workers.resume().map_err(Error::from)?;
+    *devices_paused = false;
+    Ok(())
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

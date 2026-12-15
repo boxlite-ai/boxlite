@@ -4,6 +4,8 @@ import { act, createElement, type ReactNode } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { ConcurrencyTimeline, concurrencyAxisMaximum } from './ConcurrencyTimeline'
+
 const mocks = vi.hoisted(() => ({
   concurrencyQuery: vi.fn(),
   ownerPlanQuery: vi.fn(),
@@ -35,8 +37,6 @@ vi.mock('recharts', () => ({
   YAxis: ({ domain }: { domain: [number, number] }) =>
     createElement('div', { 'data-testid': 'y-axis', 'data-domain': JSON.stringify(domain) }),
 }))
-
-import { ConcurrencyTimeline, concurrencyAxisMaximum } from './ConcurrencyTimeline'
 
 describe('concurrencyAxisMaximum', () => {
   it('adds readable headroom above the observed peak', () => {

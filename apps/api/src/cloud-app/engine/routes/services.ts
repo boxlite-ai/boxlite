@@ -1,3 +1,4 @@
+import { assertAppComputeAllowed } from '../billing'
 import { Hono } from 'hono'
 import { requireAppScope } from '../platform-principal'
 import { dbCoordinates } from '../services/db'
@@ -43,7 +44,9 @@ export function serviceRoutes(ctx: Ctx) {
     const name = c.req.param('name')
     const spec = await ctx.resources.currentSpec(env)
     if (name !== 'all' && !spec?.services.some((s) => s.name === name)) throw fail('not_found', `no service "${name}"`)
+    assertAppComputeAllowed(c.get('app').org_id)
     await ctx.resources.ensureRunning(env.id, () => undefined)
+    assertAppComputeAllowed(c.get('app').org_id)
     await ctx.supervisor.restart(env.box_url, env.control_secret, name === 'all' ? null : name)
     return c.json({ restarted: name }, 202)
   })

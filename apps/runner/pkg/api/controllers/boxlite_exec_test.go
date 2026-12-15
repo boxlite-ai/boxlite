@@ -94,6 +94,35 @@ func seedManagedExecForBox(mgr *boxlite.ExecManager, id, boxID string, handle bo
 	return exec
 }
 
+func TestResolveManagedExecutionAttachReusesLiveExecutionWithoutBoxLookup(t *testing.T) {
+	mgr := withFreshExecManager(t)
+	execution := seedManagedExec(mgr, "exec-live", &signalCapturingExec{})
+	lookups := 0
+	previous := getExecutionBox
+	getExecutionBox = func(_ *gin.Context, _ string) (*sdkboxlite.Box, error) {
+		lookups++
+		return nil, errors.New("live attach must not resolve the box")
+	}
+	t.Cleanup(func() { getExecutionBox = previous })
+
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ctx.Request = httptest.NewRequest(http.MethodGet, "/attach", nil)
+	got, err := resolveManagedExecution(ctx, "box", "exec-live", true)
+	if err != nil || got != execution {
+		t.Fatalf("expected the live execution, got=%p err=%v", got, err)
+	}
+	if lookups != 0 {
+		t.Fatalf("live attach performed %d box lookups", lookups)
+	}
+
+	if _, err = resolveManagedExecution(ctx, "other-box", "exec-live", true); !errors.Is(err, boxlite.ErrBoxMismatch) {
+		t.Fatalf("box mismatch must be preserved, got %v", err)
+	}
+	if lookups != 0 {
+		t.Fatalf("box mismatch performed %d box lookups", lookups)
+	}
+}
+
 // Phase 2.1: GET /executions/{id} reports running, then exited+exit_code
 // after Done fires, with no other state surgery.
 func TestBoxliteGetExecutionReturnsRunningThenExited(t *testing.T) {

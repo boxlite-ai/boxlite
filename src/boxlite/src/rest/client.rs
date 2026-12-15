@@ -9,14 +9,14 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::sync::RwLock;
 
-use boxlite_shared::errors::{BoxliteError, BoxliteResult};
+use boxlite_shared::errors::{BoxliteError, BoxliteResult, INSUFFICIENT_BALANCE_MESSAGE};
 
 use super::credential::{AccessToken, Credential};
 use super::error::{map_http_body, map_plain_reply};
 use super::options::BoxliteRestOptions;
 use super::types::{
-    BoxResponse, CreateBoxRequest, ExecRequest, ExecResponse, ServerCapabilities, ServerConfig,
-    SyncExecResponse,
+    BoxResponse, CreateBoxRequest, ErrorModel, ExecRequest, ExecResponse, ServerCapabilities,
+    ServerConfig, SyncExecResponse,
 };
 use crate::runtime::auth::Principal;
 use crate::runtime::cpu_count::CpuCount;
@@ -66,6 +66,28 @@ const CONNECT_REFUSAL_MAX_BYTES: usize = 512;
 /// `apps/proxy` (`http.Error` flushes the body with the headers); this bound
 /// only covers a peer that stalls mid-body, and a refusal should fail fast.
 const CONNECT_REFUSAL_READ_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// A handshake refusal names its billing cause in a header, because the
+/// client may not receive the body. A readable body still carries the
+/// server's own message.
+fn handshake_refusal(
+    status: StatusCode,
+    headers: &reqwest::header::HeaderMap,
+    body: Option<&ErrorModel>,
+) -> Option<BoxliteError> {
+    let balance = status == StatusCode::FORBIDDEN
+        && (headers
+            .get("x-boxlite-error-code")
+            .is_some_and(|code| code == "insufficient_balance")
+            || body.is_some_and(|body| body.code == "insufficient_balance"));
+    balance.then(|| {
+        BoxliteError::InsufficientBalance(
+            body.map(|body| body.message.clone())
+                .filter(|message| !message.is_empty())
+                .unwrap_or_else(|| INSUFFICIENT_BALANCE_MESSAGE.into()),
+        )
+    })
+}
 
 /// Read the sentence a peer sent with its non-2xx CONNECT reply.
 async fn read_connect_refusal(response: hyper::Response<hyper::body::Incoming>) -> String {
@@ -703,11 +725,16 @@ impl ApiClient {
             .map_err(|e| BoxliteError::Network(format!("CONNECT request failed: {e}")))?;
         let status = response.status();
         if !status.is_success() {
-            // Our own proxy answers this handshake with a verdict of its own,
-            // in plain text rather than our envelope. Carry its sentence and
-            // read the class off the status; a refusal it wrote is never an
-            // intermediary's fault.
+            let headers = response.headers().clone();
+            // A structured refusal names the cause. Older plain-text proxy replies use the status.
             let detail = read_connect_refusal(response).await;
+            let body = super::error::decode_envelope(&detail);
+            if let Some(error) = handshake_refusal(status, &headers, body.as_ref()) {
+                return Err(error);
+            }
+            if let Some(body) = body {
+                return Err(super::error::map_enveloped(status, &body));
+            }
             return Err(map_plain_reply(status, &detail));
         }
         let upgraded = hyper::upgrade::on(response)
@@ -1009,6 +1036,11 @@ fn map_ws_error(err: tokio_tungstenite::tungstenite::Error) -> BoxliteError {
             .as_ref()
             .map(|b| String::from_utf8_lossy(b).into_owned())
             .unwrap_or_default();
+        // Tungstenite only returns body bytes received with the handshake headers.
+        let envelope = super::error::decode_envelope(&raw);
+        if let Some(error) = handshake_refusal(status, resp.headers(), envelope.as_ref()) {
+            return error;
+        }
         // `serve` rejects the upgrade with the same envelope every REST
         // route answers with; carry its sentence, never the JSON itself.
         let body = super::error::envelope_message(&raw).unwrap_or_else(|| raw.clone());
@@ -1407,6 +1439,21 @@ mod tests {
                 "box inbound access is disabled",
                 |e| matches!(e, BoxliteError::Config(msg) if msg.starts_with("auth:")),
             ),
+            (
+                "403 Forbidden",
+                r#"{"statusCode":403,"code":"insufficient_balance","message":"Insufficient balance. Top up your organization to continue."}"#,
+                |e| matches!(e, BoxliteError::InsufficientBalance(msg) if msg == "Insufficient balance. Top up your organization to continue."),
+            ),
+            (
+                "403 Forbidden\r\nX-BoxLite-Error-Code: insufficient_balance",
+                r#"{"code":"insufficient_balance","message":"Server balance reason"}"#,
+                |e| matches!(e, BoxliteError::InsufficientBalance(msg) if msg == "Server balance reason"),
+            ),
+            (
+                "403 Forbidden\r\nX-BoxLite-Error-Code: insufficient_balance",
+                "",
+                |e| matches!(e, BoxliteError::InsufficientBalance(msg) if msg == INSUFFICIENT_BALANCE_MESSAGE),
+            ),
             ("502 Bad Gateway", "runner unavailable", |e| {
                 matches!(e, BoxliteError::Network(_))
             }),
@@ -1442,7 +1489,10 @@ mod tests {
             );
             let rendered = err.to_string();
             assert!(
-                rendered.contains(body),
+                rendered.contains(
+                    &super::super::error::envelope_message(body)
+                        .unwrap_or_else(|| body.to_string())
+                ),
                 "the proxy's own sentence must survive {status_line}: {rendered}"
             );
             assert!(
@@ -1519,6 +1569,40 @@ mod tests {
                     .unwrap(),
             )
         };
+
+        let body = r#"{"code":"insufficient_balance","message":"Insufficient balance. Top up your organization to continue."}"#;
+        assert!(
+            matches!(map_ws_error(http_reject(403, body)), BoxliteError::InsufficientBalance(msg) if msg == "Insufficient balance. Top up your organization to continue.")
+        );
+        let without_body = TgErr::Http(
+            tokio_tungstenite::tungstenite::http::Response::builder()
+                .status(403)
+                .header("X-BoxLite-Error-Code", "insufficient_balance")
+                .body(None)
+                .unwrap(),
+        );
+        assert!(matches!(
+            map_ws_error(without_body),
+            BoxliteError::InsufficientBalance(msg) if msg == INSUFFICIENT_BALANCE_MESSAGE
+        ));
+        let with_server_message = TgErr::Http(
+            tokio_tungstenite::tungstenite::http::Response::builder()
+                .status(403)
+                .header("X-BoxLite-Error-Code", "insufficient_balance")
+                .body(Some(
+                    br#"{"code":"insufficient_balance","message":"Server balance reason"}"#
+                        .to_vec(),
+                ))
+                .unwrap(),
+        );
+        assert!(matches!(
+            map_ws_error(with_server_message),
+            BoxliteError::InsufficientBalance(msg) if msg == "Server balance reason"
+        ));
+        assert!(matches!(
+            map_ws_error(http_reject(403, "no scope")),
+            BoxliteError::Config(_)
+        ));
 
         // 409 keeps the attach contract's AlreadyExists, with the sentence.
         let err = map_ws_error(http_reject(

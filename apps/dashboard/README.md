@@ -174,22 +174,26 @@ Other authorization failures keep their existing error handling.
 
 See the [interaction walkthrough and screenshots](docs/onboarding-entry/README.md).
 
-Verification and organization preparation share the Welcome header, neutral surfaces,
+Verification and organization preparation share the setup header, neutral surfaces,
 and visible status text. The explicit **Create account** action submits the challenge;
 Turnstile uses the application theme and a flexible width. Account confirmation and
 read failures retain the setup context, with retry and an alternate-account exit.
 
-The Dashboard/Boxes entry resolves owner eligibility and account resource signals
-before mounting the Console shell. New owners with no keys or Boxes enter Welcome;
-existing accounts enter Boxes. Explicit resource deep links retain their destination.
-Decision read failures remain in setup with retry. Admitted views are preserved during
-background refresh; decisions are scoped to identity and organization. Local dismissal
-still uses the existing policy. Cross-browser completion remains a separate server
-contract and is not inferred from a saved use case.
+The Dashboard/Boxes entry resolves owner eligibility and the organization's Box count
+before mounting the Console shell. An owner whose organization has no Boxes, running
+or stopped, enters Quickstart; everyone else enters Boxes.
+
+Explicit resource deep links retain their destination, and `/dashboard/welcome`
+redirects to Quickstart. Decision read failures remain in setup with retry.
+
+Admitted views are preserved during background refresh, and decisions are scoped to
+identity and organization. Browser storage never decides the entry page.
 
 ### Product analytics preferences
 
-The Welcome organization form offers an optional PostHog analytics checkbox next to the Terms of Service and Privacy Policy acknowledgment. A user without an existing grant can leave it unchecked and continue. Checking it saves the account's grant and locks the Welcome checkbox. To withdraw consent, use Privacy Preferences in Settings. Collection starts after an explicit grant. Earlier visits and interactions are discarded.
+The first-visit welcome dialog offers an unchecked PostHog opt-in beside the Terms of Service and Privacy Policy notice. Checking it saves the account's grant and locks the checkbox; Privacy Preferences in Settings withdraws it later.
+
+Collection starts after an explicit grant. Earlier visits and interactions are discarded.
 
 Open **Org → Management → Settings → Privacy Preferences** at `/dashboard/settings?tab=settings` to change **Product analytics**. Each choice covers the signed-in account and organizations it created. A member’s interaction also requires the organization creator’s grant. The Console submits route templates and recognized control actions to the Cloud API. Raw URLs, referral parameters, terminal contents and control text are excluded. Functional feature flags remain available for every choice.
 
@@ -198,6 +202,24 @@ Console analytics sends up to two requests at once and holds up to 16 additional
 The Dashboard uses the last confirmed consent while a preference is saving. If the save fails, the preference control shows an error. Once the API confirms a withdrawal, collection stops across the account’s organizations in the Console.
 
 See the [Settings switch](review-assets/product-analytics/settings.png).
+
+#### Session recordings and error reports
+
+The same grant covers masked session recordings and unhandled browser errors. The notice is version 2, so a grant saved under version 1 is asked again; a saved refusal still applies.
+
+Recording starts only after the API confirms the scoped grant, not on the pending checkbox. The Console then loads the bundled posthog-js recorder and error capture and routes every posthog-js request, flags included, through the API relay at `/api/analytics/organizations/<id>/posthog/`. The relay checks membership and both grants before forwarding (see the [API relay](../api/README.md#console-recordings-relay)).
+
+A recording keeps page layout and element attributes:
+
+- Every text node and input is masked; terminals (`.xterm`), iframes, canvases and videos are blocked.
+- Page URLs become the route template, such as `https://<console>/dashboard/apps/:appId`.
+- Element attributes are recorded as rendered, because posthog-js 1.373.5 cannot mask them: a `title` such as an API key's name, or a link `href` with a Box ID.
+- The recorder's copy of the SDK configuration, which holds the relay's bearer header, and the first-visit person properties are removed before sending.
+- Console logs, network headers and bodies are never recorded. The options are pinned in `src/lib/console-recording.ts`, so PostHog project settings cannot widen them. Sampling and minimum duration follow the PostHog project.
+
+Error reports keep the route template, drop referrers, session-entry fields and breadcrumb steps, and strip query strings and fragments from URLs in error messages.
+
+Withdrawal, an organization switch or sign-out stops recording and error capture and returns posthog-js to the PostHog host. PostHog storage stays in memory, so each page load starts a new recording.
 
 ## Managed checkpoints
 
@@ -368,8 +390,8 @@ Apply it once to a page root, or use `PageHeader` and `PageContent`, which share
 the same rule. Keep banners, tabs, tables, and Quickstart panels aligned to
 those edges; do not add another page-level width or horizontal padding inside
 them. Individual inputs and explanatory text can retain readable width limits.
-The initial welcome form, dialogs, and dedicated fullscreen terminal have their
-own sizing because they are separate surfaces.
+Dialogs and the dedicated fullscreen terminal have their own sizing because they
+are separate surfaces.
 
 ## SDK and CLI quickstart readability
 
@@ -512,13 +534,11 @@ Invoices and credit activity use separate, paginated tabs.
 
 ## Card setup and promo redemption share one billing flow
 
-Wallet and Welcome use the same card setup operation: open a tab, request the
-organization's Checkout URL, and navigate to Stripe. Returning to Welcome or
-choosing Check card status refreshes the wallet and saved payment methods.
-A connected card allows the user to continue without waiting for reward delivery.
-Both entry points tell the user that adding a card places a temporary $0.50
-verification hold: Welcome below **Verify card**, Wallet in the last row of the
-Payment Method panel, next to **Add payment method**.
+Wallet and the Console welcome dialog use the same card setup operation: open
+a tab, request the organization's Checkout URL, and navigate to Stripe. Choosing
+Check card status refreshes the wallet and saved payment methods. Both entry
+points tell the user that adding a card places a temporary $0.50 verification
+hold, next to **Add payment method**.
 
 ### Managing saved cards
 
@@ -541,10 +561,9 @@ endpoints are idempotent, so the menu does not lock while a request runs.
 The mock preview keeps its saved cards in memory, so both actions work there
 until the page reloads.
 
-Codes entered independently on either page redeem through `useRedeemCouponMutation`. Success invalidates
+Codes entered in Wallet redeem through `useRedeemCouponMutation`. Success invalidates
 wallet, transactions, invoices, plan, and usage so the next view reflects the
-server's result. Welcome shows the returned message and offers Quickstart;
-Explore with BoxLite is available without a card or coupon.
+server's result.
 
 ### Coupon links
 
@@ -862,8 +881,12 @@ ID as a confirmed selection. See [Organization context](#organization-context).
 
 ## New-user onboarding
 
-The welcome flow saves organization intent, then offers live subscriptions through
-Billing, card setup, promo redemption, or direct entry to Quickstart.
+An owner whose organization has no Boxes lands on Quickstart, and the Boxes page forwards
+there whenever the organization has none. On entry, owners see a dialog with a one-time
+welcome and an optional use case.
+
+On every page load until the organization has a card, the dialog asks for one and leads to
+an eligible plan trial. Plans, cards and promo codes stay in Billing.
 [Onboarding](onboarding.md) describes the dedicated Quickstart page, public image templates,
 server-backed prompt drafts, completion state, and deployment requirements.
 
@@ -946,20 +969,14 @@ Run `make test:apps:dashboard` for page/client tests and
 
 ## Sidebar billing summary
 
-The desktop sidebar shows one funding summary above Quickstart: remaining plan
-allowance while funded, otherwise the wallet balance. Subscription-only accounts
-do not see an empty wallet row. When allowance is exhausted and the wallet has
-funds, a short note explains the switch. Exhausted or canceled plans fall back
-to Wallet even when its balance is zero. Overdrawn wallets take priority.
-Unsubscribed accounts show the actual wallet balance, including a new account
-with no funds. The summary does not infer separate promotional credit totals,
-remaining grant amounts, or a registration reward. Finite allowance usage uses the shared
-ASCII segmented bar without decorative brackets; wallet-only accounts have
-no progress bar because the balance has no fixed allowance denominator. It shares the existing owner-only billing queries and
-opens the existing Billing page. Compact navigation uses a billing icon with a
-balance tooltip. Missing billing configuration and non-owner membership hide the
-summary; loading and failed requests do not display a fabricated zero balance.
-Wallet warnings reuse the Billing page's existing allowance and auto-reload rules.
+The desktop sidebar shows one funding summary at the foot of the rail.
+
+- Amount: remaining plan allowance while funded, otherwise the wallet balance. Subscription-only accounts do not see an empty wallet row.
+- Fallbacks: when allowance is exhausted and the wallet has funds, a short note explains the switch. Exhausted or canceled plans fall back to Wallet even when its balance is zero. Overdrawn wallets take priority.
+- Unsubscribed accounts: they show the actual wallet balance, including a new account with no funds. The summary does not infer separate promotional credit totals, remaining grant amounts, or a registration reward.
+- Progress: finite allowance usage uses the shared ASCII segmented bar without decorative brackets. Wallet-only accounts have no progress bar, because the balance has no fixed allowance denominator.
+- Navigation: the summary shares the existing owner-only billing queries and opens the existing Billing page. Compact navigation uses a billing icon with a balance tooltip.
+- Hidden states: missing billing configuration and non-owner membership hide the summary. Loading and failed requests do not display a fabricated zero balance. Wallet warnings reuse the Billing page's existing allowance and auto-reload rules.
 
 The summary reads `GET /organization/:id/wallet` (`ongoingBalanceCents`,
 `automaticTopUp`) and `GET /organization/:id/plan` (`planName`, `status`,
@@ -968,10 +985,12 @@ subscription; a null allowance means unlimited. Both queries are scoped to the
 selected organization and owner membership. Previous-organization placeholder
 responses stay hidden until both current-organization reads finish.
 
-Use `/dashboard/boxes?preview=new-user` for an unsubscribed new account with
-zero wallet balance and no Boxes. Existing onboarding and payment flows are unchanged.
-These billing fixtures persist through client-side navigation; reload a URL without
-a preview parameter to restore defaults.
+Use `/dashboard/boxes?preview=new-user` for an unsubscribed new account with no wallet
+balance, card or Boxes, and an eligible plan trial. `?preview=new-user-unfunded` is the
+same account without a trial.
+
+These billing fixtures persist through navigation and reloads in the same tab. Open a new
+tab, or a URL with another `preview` value, to switch fixtures.
 
 In the local mock preview, use `?preview=balance-subscription` for subscription-only,
 `?preview=balance-wallet` for wallet-only, or `?preview=balance-wallet-fallback`
@@ -1011,8 +1030,8 @@ change its absolute vertical position without changing the empty-state anatomy.
 
 For local mock review, `localStorage['desktop-review-empty'] = '1'` empties Boxes,
 Images, Registries, Volumes, Domains, billing documents, credit activity and cost
-series. API Keys are already empty by default. Set `SkipOnboarding_mock-user-00000000`
-to `'true'` to inspect the returning-user empty Boxes list. Use the separate
+series. API Keys are already empty by default. An empty Boxes list forwards to
+Quickstart, so it has no empty state to inspect. Use the separate
 `desktop-review-empty-members = '1'` only to inspect an unavailable membership list:
 this also removes the mock user's membership and correctly hides owner actions.
 Reset the two `desktop-review-empty*` values to `'0'` and reload for normal fixtures.
@@ -1054,11 +1073,16 @@ full-width selection; primary icons remain 18px. Navigation data accepts
 second-level children without adding speculative destinations. Entering a child route reveals its group; the active
 route remains highlighted when the whole sidebar collapses.
 
+Quickstart has no entry in the sidebar or the mobile menu. The Boxes page forwards an
+organization with no Boxes, running or stopped, to Quickstart, and the sidebar keeps
+Boxes current there.
+
 The desktop sidebar spans the viewport height (minus any announcement). Its logo
-shows the full wordmark when expanded and the icon when compact. The right column
-contains a 64px header and route content; API Keys is separated from the account
-by 32px on desktop. Below 768px the header prioritizes organization context and the mobile menu.
-Welcome keeps its simplified header.
+shows the full wordmark when expanded and the icon when compact.
+
+The right column contains a 64px header and route content; API Keys is separated from the
+account by 32px on desktop. Below 768px the header prioritizes organization context and the
+mobile menu.
 
 Management is a primary disclosure after Applications, with Billing and Organization
 children. Clicking it in compact mode expands the sidebar and reveals the group;
@@ -1074,7 +1098,7 @@ accessible name and keyboard behavior.
 
 Links retain accessible names in compact mode and show right-side tooltips on
 hover/focus. The middle navigation scrolls on short screens; the footer pins the
-Quickstart as the last action. Collapse sits beside the logo in pinned expansion; Pin occupies that position in
+funding summary. Collapse sits beside the logo in pinned expansion; Pin occupies that position in
 hover preview. Both are hidden in the compact rail without a preview.
 Clicking the compact logo expands navigation without changing the route.
 Keyboard focus moves to the replacement toggle. Selected navigation uses a quiet neutral surface with icon feedback,
@@ -1082,7 +1106,7 @@ distinct from transient hover.
 
 Dashboard owns `--app-header-height`, `--app-banner-height` and
 `--app-content-height`. List/detail/fullscreen layouts consume these variables
-to reserve the actual header (48px desktop, 60px mobile/Welcome) and announcement
+to reserve the actual header (48px desktop, 60px mobile) and announcement
 height consistently. Preserve `min-w-0` on the content region when adding routes.
 
 Infrastructure groups Boxes, Images, Volumes and Domains, with an expanded-only
@@ -1135,7 +1159,7 @@ These rules came out of a full crawl of the console. Each has a check that keeps
 **Type scale.** Text uses `text-label`, `text-meta`, `text-body`, `text-em`, `text-section` or
 `text-page`. Tailwind's stock sizes (`text-sm`, `text-xs`, …) and arbitrary `text-[Npx]` sizes are
 not allowed; the ratchet test counts both. The only exception is display numerals of 32px and over
-on the welcome screens and the stat tile. Line heights in the scale are whole pixels (page 32px,
+on the stat tile. Line heights in the scale are whole pixels (page 32px,
 body 20px, meta 18px): a ratio such as 1.15 made the title 32.2px tall and blurred every 1px rule
 below it.
 
@@ -1770,14 +1794,6 @@ A failed detail refresh retains the last known values with a retry message;
 initial failures continue to offer Retry. The mock preview's `web-api` demonstrates
 15-minute auto-stop and a 75-minute auto-delete threshold; `batch-worker` has all
 three options disabled, and other existing fixtures exercise missing fields.
-
-## Local trial discovery preview
-
-Run the mock Dashboard and open `/dashboard/welcome?preview=trial-onboarding`. The entry starts at organization naming, continues through the existing use-case selection, then offers Starter/Team selection, simulated card verification, explicit activation confirmation and immediate navigation to the existing Quickstart. Add `&step=plans` to inspect the third step directly. Returning from plan choice preserves the use-case selection. Use `&scenario=ineligible` or `&scenario=unavailable` to review alternative fixtures; the default is eligible. Product UI contains no preview tooling or simulation labels. Refresh resets the prototype.
-
-This entry requires development mode and `VITE_ENABLE_MOCKING=true`. The prototype module is excluded from production builds. It never invokes payment APIs or writes simulated subscription results to the Billing cache. Prices and plan concurrency reuse the prototype's presentation data. The production flow uses [Billing confirmation before card setup](onboarding.md#choosing-a-subscription).
-
-The choice step also offers “Explore console — no card required”, completing Welcome without verifying a card or activating a plan. “Have a coupon? Redeem code” expands an independent form: use `ACME50` for simulated success, an empty code for required-field feedback, or another code for invalid/expired feedback. Successful trial confirmation and coupon redemption complete Welcome immediately and enter Quickstart, without a separate success screen or another click. Coupon balances are not persisted to the shared mock wallet. Both alternative paths use existing Welcome completion and lead to Quickstart.
 
 ### Box detail workspace sizing
 

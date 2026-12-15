@@ -61,6 +61,7 @@ model_admin_usage_values.go
 model_announcement.go
 model_api_key_list.go
 model_api_key_response.go
+model_attach_error.go
 model_attach_ticket.go
 model_audit_log.go
 model_box.go
