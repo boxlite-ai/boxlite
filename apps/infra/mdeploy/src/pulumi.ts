@@ -27,7 +27,7 @@ import {
 } from './dns-authorization.ts'
 import { sleepSeconds, spawnWith, waitForPolicyCompliance } from './upgrade-runners.ts'
 import { randomUUID } from 'node:crypto'
-import { grantUrn, manualRunnerBoot, runnerInstances, type ManualPolicy, type RunnerPhase } from '../stack/providers/gcp/runner-startup.ts'
+import { grantUrn, manualRunnerBoot, runnerInstances, usesStagedOpenCode, type ManualPolicy, type RunnerPhase } from '../stack/providers/gcp/runner-startup.ts'
 import type { ResolvedRunnerBinary } from '../stack/runner-binary.ts'
 import type { Identity } from 'mstage/identity'
 import type { MstageConfig } from 'mstage/config'
@@ -351,7 +351,10 @@ export const pulumiDeploy = async ({
         { phase: 'boot', targets: intent === 'diff' ? [...new Set([...policyTargets, ...bootTargets])] : bootTargets },
       ]
     }
-    const selected = runner.hasGrant ? manual.batchesWithGrant : manual.batches
+    // The first policy update can create the grant. Plan the same batches on both sides of that write.
+    const keepGrant = manual.batches.some(usesStagedOpenCode)
+    const needsGrant = runner.hasGrant || keepGrant
+    const selected = needsGrant ? manual.batchesWithGrant : manual.batches
     const batches = selected.map(batch => ({ batch, urn: assignment(runner.policies, batch).urn }))
     const grant = runner.grant + '*'
     const targets = [...batches.map(({ urn }) => urn), grant]
@@ -361,7 +364,7 @@ export const pulumiDeploy = async ({
     const confirmations = batches.flatMap(({ batch, urn }): Step[] => batch.rolloutPolicies
       ? [{ phase: 'confirm', batch, targets: [urn] }] : [])
     // A host can fetch its old GCS script before publication and start the download afterwards.
-    const deferGrant = runner.hasGrant && manual.binary.transport === 'https'
+    const deferGrant = needsGrant && manual.binary.transport === 'https'
     if (deferGrant && confirmations.length !== batches.length) {
       throw new PulumiDeployError('Every batch must confirm startup before removing Runner artifact access')
     }
@@ -372,7 +375,7 @@ export const pulumiDeploy = async ({
       { phase: 'boot', targets: deferGrant ? bootTargets.filter(target => target !== grant) : bootTargets },
       ...confirmations,
     ]
-    if (deferGrant) steps.push({ phase: 'retire-grant', targets: [runner.grant] })
+    if (deferGrant && !keepGrant) steps.push({ phase: 'retire-grant', targets: [runner.grant] })
     return steps
   }
 

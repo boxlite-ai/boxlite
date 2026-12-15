@@ -80,7 +80,7 @@ The command uses the same Pulumi stack as mdeploy to update the canary first, th
 For each rollout it waits up to 900 seconds for every targeted host to report every policy as `COMPLIANT` at the updated revision.
 A failed update, non-compliant policy, missing report or stale revision stops progression.
 
-During explicit rollback or retirement of a GCS grant, the confirmation policy checks the GCE startup service before validating or installing the binary. If a fetched startup script is still running, the host waits up to ten minutes without holding the installation lock. A failed or unreadable startup service leaves the host unconfirmed.
+For explicit rollbacks and releases involving a GCS grant, the confirmation policy checks GCE startup before validating or installing the binary. If a fetched startup script is still running, the host waits up to ten minutes without holding the installation lock. A failed or unreadable startup service leaves the host unconfirmed.
 
 Ordinary releases and explicit rollbacks check the serving version and release digests under the installation lock. Even when the installation record matches the disk file, both policy phases hash the executable of the systemd MainPID and recheck the PID and health response.
 
@@ -108,15 +108,17 @@ A manual release also checks the recorded startup installer for every VM. An unr
 
 After the final batch, the stack changes only the artifact installer in each VM’s startup metadata. For example, a host deployed with `KRUN_USE_THP=0` retains that setting even if the stage store already requests `1`. Direct console edits and older tools can bypass the stack lock.
 
-An explicit rollback or a release that retires GCS access starts a second OS Config rollout after boot publication. Each batch must report compliance at the new assignment revision before the command returns success. A canary that reinstalls the old version during a reboot must converge again.
+An explicit rollback or a release that retains, restores or retires a GCS grant starts a second OS Config rollout after boot publication. Each batch must report compliance at the new assignment revision before the command returns success. A canary that reinstalls the old version during a reboot must converge again.
 
 Both `runner:update` and `mdeploy` keep `RunnerArtifactsRead` while any batch awaits confirmation. A VM may have fetched its previous startup script before the metadata update and still need to download the build.
 
 ```text
-Publish release boot scripts → confirm canary → confirm fleet → remove GCS grant
+Publish release boot scripts → confirm canary → confirm fleet → remove unused grant
 ```
 
-With an existing grant, the last step runs one extra Pulumi update scoped to that grant. An intervening stack update or a changed live policy revision stops cleanup. Check the current rollout before retrying.
+If any batch retains `runner-opencode`, `runner:update` keeps or restores the grant so OS Config can repair OpenCode from the staged archive. Otherwise, retiring the grant takes one extra Pulumi update scoped to that grant.
+
+An intervening stack update or a changed live policy revision stops cleanup. Check the current rollout before retrying.
 
 Allow time for the extra canary and fleet rollouts, including up to 900 seconds per batch waiting for host reports after its assignment update. If confirmation fails, the boot target may already have changed. Retry the command with the intended release. Ordinary releases without a grant keep a single rollout.
 

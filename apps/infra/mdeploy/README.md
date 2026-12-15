@@ -271,9 +271,11 @@ The command publishes the canary and then each zonal fleet policy. It waits for 
 
 Each manual batch retains the kernel pin and health port from its deployed binary policy. Pending stage configuration takes effect through a standard Runner deployment.
 
-The command confirms every host again after boot publication for explicit rollbacks and for any release that retires a GCS grant. Each batch needs a fresh assignment revision, and its hosts must finish any in-flight GCE startup script before checking the installed executable and release records. This covers an old script still waiting for APT when boot metadata changes.
+When a batch retains `runner-opencode`, its policy still needs `RunnerArtifactsRead` to repair OpenCode from GCS. The command restores a missing grant with the policy. The release boot script fetches the Runner over HTTPS, so only the policy keeps that dependency.
 
-An ordinary update without an existing grant uses a single policy rollout. Only `--allow-downgrade` permits replacing a newer release with an older one. Retry a failed update with the same target to complete verification and cleanup.
+The command confirms every host again after boot publication for explicit rollbacks and for releases that retain, restore or retire a GCS grant. Each batch needs a fresh assignment revision, and its hosts must finish any in-flight GCE startup script before checking the installed executable and release records. This covers an old script still waiting for APT when boot metadata changes.
+
+An ordinary update without any GCS grant uses a single policy rollout. Only `--allow-downgrade` permits replacing a newer release with an older one. Retry a failed update with the same target to complete verification and cleanup.
 
 An explicit rollback checks the installed executable’s version, SHA-256 and release digest record on a stopped, disabled host. If verification fails, the batch stays unconfirmed and the timeout names the outstanding hosts.
 

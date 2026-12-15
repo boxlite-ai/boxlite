@@ -1194,7 +1194,9 @@ function manualStack(initial: Checkpoint, reuseRevision = false) {
           updates.push(target)
           for (const urn of target) {
             if (urn.endsWith('*') || urn.endsWith('::RunnerArtifactsRead')) {
-              if (!desired.some(r => r.name === 'RunnerArtifactsRead')) checkpoint = checkpoint.filter(r => r.name !== 'RunnerArtifactsRead')
+              const grant = desired.find(r => r.name === 'RunnerArtifactsRead')
+              checkpoint = checkpoint.filter(r => r.name !== 'RunnerArtifactsRead')
+              if (grant) checkpoint.unshift(grant)
               continue
             }
             const entry = desired.find(r => r.urn === urn)
@@ -1253,13 +1255,14 @@ function canaryRecovery(identity: string, recover: boolean) {
 }
 
 type RolloutOptions = {
+  extraPolicies?: NonNullable<ProgramInput['manualPolicy']>['osPolicies']
   from?: 'build' | 'release' | 'pinned'
   rollback?: 'recover' | 'reboot' | 'reuse'
   fault?: 'unknown boot script' | 'modified installer' | 'intervening writer' | 'stale preflight' | 'canary failure'
     | 'fleet confirmation' | 'writer before cleanup' | 'policy drift before cleanup'
 }
 
-async function manualRollout(t: TestContext, { from = 'build', rollback, fault }: RolloutOptions) {
+async function manualRollout(t: TestContext, { from = 'build', rollback, fault, extraPolicies = [] }: RolloutOptions) {
   const stageEnvironment = manualStage(t)
   const publishedEnv = JSON.stringify({ KRUN_USE_THP: '0' })
   const publishedSuffix = (name: string) => `\n# local settings for ${name}\n`
@@ -1292,8 +1295,8 @@ async function manualRollout(t: TestContext, { from = 'build', rollback, fault }
     return {
       resourceName: policy.name, name, zone: location,
       revision: fault === 'stale preflight' && i === 1 ? 'another-revision' : revisionId,
-      osPolicies: [{ id: 'manual-policy', mode: 'ENFORCEMENT', resourceGroups: [] }],
-      rolloutPolicies: rollback ? [{ id: 'manual-policy', mode: 'ENFORCEMENT', description: 'first revision', resourceGroups: [] }] : undefined,
+      osPolicies: [{ id: 'manual-policy', mode: 'ENFORCEMENT', resourceGroups: [] }, ...extraPolicies],
+      rolloutPolicies: rollback ? [{ id: 'manual-policy', mode: 'ENFORCEMENT', description: 'first revision', resourceGroups: [] }, ...extraPolicies] : undefined,
       waitForCompliance: (revision: string) => {
         const afterBoot = stack.writes.includes('Runner')
         assert.equal(revision, (afterBoot ? 'confirmed-' : 'published-') + policy.name)
@@ -1335,6 +1338,24 @@ test('ordinary release keeps GCS access for in-flight startup scripts through bo
   assert.deepEqual(reports, [...policyNames, ...policyNames])
   assert.deepEqual(updates.at(-1), [prefix + 'gcp:storage/bucketIAMMember:BucketIAMMember::RunnerArtifactsRead'])
 })
+
+for (const from of ['build', 'release'] as const) {
+  test(`manual Runner update from ${from} ensures artifact access for the deployed OpenCode policy`, async t => {
+    const build = resourceNamed(runnerState(1, true, { targetStage: 'dev' }), 'RunnerBinary')
+    const openCode = (build.inputs as any).osPolicies.find((policy: { id: string }) => policy.id === 'runner-opencode')
+    assert.match(openCode.resourceGroups[0].resources[0].exec.enforce.script, /gs:\/\/test-artifacts\/runner\/opencode\//)
+
+    const { result, logs, checkpoint, policyNames, vms, reports, grantAtConfirmation } =
+      await manualRollout(t, { from, extraPolicies: [openCode] })
+    assert.equal(result, 0, logs.join('\n'))
+    assert.deepEqual(reports, [...policyNames, ...policyNames])
+    assert.deepEqual(grantAtConfirmation, [true, true])
+    const grant = resourceNamed(checkpoint, 'RunnerArtifactsRead')
+    const consumers = checkpoint.filter(r => r.dependencies?.includes(grant.urn))
+    assert.deepEqual(consumers.map(r => r.name), policyNames)
+    for (const vm of vms) assert.doesNotMatch(startupMetadata(vm)['startup-script'], /gcloud storage cp "gs:\/\//)
+  })
+}
 
 test('ordinary release retains the grant when a fleet startup has not finished', async t => {
   const { result, logs, checkpoint } = await manualRollout(t, { from: 'build', fault: 'fleet confirmation' })

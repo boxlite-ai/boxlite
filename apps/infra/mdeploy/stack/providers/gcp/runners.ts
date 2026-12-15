@@ -31,7 +31,7 @@
  * one with it would take every box running on it.
  */
 
-import { grantUrn, ignoreInstanceChanges, runnerInstances, startupScript, type StartupContext } from './runner-startup.ts'
+import { grantUrn, ignoreInstanceChanges, runnerInstances, startupScript, usesStagedOpenCode, type StartupContext } from './runner-startup.ts'
 import { randomUUID } from 'node:crypto'
 import {
   checkSecretFetchEnrollment,
@@ -355,12 +355,14 @@ udevadm trigger --name-match=kvm || true`,
     const preservePolicyGrant = startup.phase === 'api' || startup.phase === 'adopt'
     const preserveBootGrant = preservePolicyGrant || startup.phase === 'policy' || startup.phase === 'full-policy'
     const build = request.binary.transport === 'gcs'
+    const manual = startup.manualPolicy
+    const policyNeedsGrant = build || (manual && usesStagedOpenCode(manual))
     const consumers = new Set(recorded.filter(r => r.dependencies?.includes(artifactGrant)).map(r => r.urn))
     const hasGrant = recorded.some(r => r.urn === artifactGrant)
     // A VM may still be running a script fetched before the metadata write.
     const awaitingStartup = startup.phase === 'confirm-startup' || (startup.phase === 'boot' && !startup.preview)
     const staged =
-      ((preserveBootGrant || awaitingStartup) && hasGrant) || (!preservePolicyGrant && build)
+      ((preserveBootGrant || awaitingStartup) && hasGrant) || (!preservePolicyGrant && policyNeedsGrant)
         ? [
             new gcp.storage.BucketIAMMember('RunnerArtifactsRead', {
               bucket: artifactsBucket,
@@ -805,10 +807,9 @@ udevadm trigger --name-match=kvm || true`,
       if (!zoneResources) throw new Error(`Missing Runner policy resources for zone ${batch.zone}`)
       const { enrolledResources, unitEnvResources } = zoneResources
       const policyUrn = `urn:pulumi:${$app.stage}::${$app.name}::gcp:osconfig/osPolicyAssignment:OsPolicyAssignment::${batch.resourceName}`
-      const manual = startup.manualPolicy
       const selected = manual?.resourceName === batch.resourceName
-      const retainGrant = preservePolicyGrant || (manual !== undefined && !selected)
-      const policyGrant = (retainGrant ? consumers.has(policyUrn) : build) ? staged : []
+      const retainGrant = preservePolicyGrant || (!selected && (manual !== undefined || startup.manualBoot !== undefined))
+      const policyGrant = (retainGrant ? consumers.has(policyUrn) : policyNeedsGrant) ? staged : []
       previousBatch = new gcp.osconfig.OsPolicyAssignment(
         batch.resourceName,
         {
