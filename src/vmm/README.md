@@ -985,11 +985,13 @@ not used. These EAX fields are separate from the AMD topology in ECX. Missing
 or invalid width data fails preflight. `pdpe1gb` is `0x8000_0001` EDX bit 26;
 its absence rejects only a request for 1 GiB boot leaves.
 
-`Vm::new` masks VMX, SVM and the SVM feature leaf on cold boot.
-`Vm::new_nested(config, console)` first requires
-nested KVM and the vendor extension in the supported CPUID. It retains the
-extension on each vCPU and rejects `VmControl::export` because the CPU image
-omits nested state.
+Use `Vm::new(config, console)` for both boot modes. Set
+`VmConfig::nested_virtualization` to `false` to mask VMX, SVM and the SVM
+feature leaf on every vCPU.
+
+Set the field to `true` to require nested KVM and the matching vendor
+extension in the supported CPUID. The VM exposes that extension on each vCPU
+and rejects `VmControl::export` because the CPU image omits nested state.
 
 `cpu_features::vcpu_cpuid(supported, index, count, nesting)` turns KVM's supported
 CPUID into vCPU `index`'s. KVM passes the host's APIC ID through and reports

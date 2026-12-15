@@ -48,6 +48,9 @@ pub struct DiskConfig {
 pub struct VmConfig {
     /// Number of vCPUs, `1..=MAX_VCPUS`.
     pub vcpu_count: u8,
+    /// Require nested KVM on cold boot. Set to false for ordinary guests.
+    /// Nested VMs cannot export memory snapshots.
+    pub nested_virtualization: bool,
     /// Guest RAM in MiB; must be nonzero and fit the host and boot layout.
     pub memory_mib: u32,
     /// The ELF kernel image to load.
@@ -227,6 +230,7 @@ mod tests {
             vsock: None,
             network: None,
             virtio_console: false,
+            nested_virtualization: false,
             hotplug_mib: 0,
         }
     }

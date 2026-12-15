@@ -172,25 +172,11 @@ impl Vm<boxlite_hypervisor::KvmVm> {
     /// COM1 output goes to `console` through a queue, so a slow sink never
     /// stalls the guest.
     pub fn new(config: VmConfig, console: Box<dyn std::io::Write + Send>) -> Result<Self> {
-        Self::cold_boot(config, console, false)
-    }
-
-    /// Cold boot with an explicit nested KVM policy. A requested extension
-    /// must be available on this host. Nested CPU state cannot be exported.
-    pub fn new_nested(config: VmConfig, console: Box<dyn std::io::Write + Send>) -> Result<Self> {
-        Self::cold_boot(config, console, true)
-    }
-
-    fn cold_boot(
-        config: VmConfig,
-        console: Box<dyn std::io::Write + Send>,
-        nested_virtualization: bool,
-    ) -> Result<Self> {
         use crate::{boot, devices::console::DEFAULT_QUEUE_BYTES};
 
         config.validate()?;
         let prepared = boxlite_hypervisor::KvmVm::prepare()?;
-        let nesting = if nested_virtualization {
+        let nesting = if config.nested_virtualization {
             crate::cpu_features::check_nested_virtualization(prepared.supported_cpuid())
                 .map_err(Error::NestedVirtualization)?
         } else {

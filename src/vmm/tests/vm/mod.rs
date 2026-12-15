@@ -64,6 +64,7 @@ fn config(vcpu_count: u8, memory_mib: u32) -> VmConfig {
         vsock: None,
         network: None,
         virtio_console: false,
+        nested_virtualization: false,
         hotplug_mib: 0,
     }
 }

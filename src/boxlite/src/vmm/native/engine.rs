@@ -37,7 +37,6 @@ impl Native {
 /// A configured native VM, ready to run on `enter`.
 struct NativeVmmInstance {
     config: VmConfig,
-    nested_virtualization: bool,
     console: Option<PathBuf>,
     /// Where the host reaches this VM's control channel.
     vmm_socket_path: PathBuf,
@@ -55,12 +54,7 @@ impl VmmInstanceImpl for NativeVmmInstance {
             None => Box::new(io::sink()),
         };
         let mut mounts = self.config.vsock.is_some().then(Registry::default);
-        let mut vm = if self.nested_virtualization {
-            Vm::new_nested(self.config, sink)
-        } else {
-            Vm::new(self.config, sink)
-        }
-        .map_err(map_vmm_error)?;
+        let mut vm = Vm::new(self.config, sink).map_err(map_vmm_error)?;
         let vm_control = vm.control();
         if let Err(error) = vmm_socket::serve(&self.vmm_socket_path, move |op, directory| {
             handle_control_op(&vm_control, mounts.as_mut(), op, directory)
@@ -170,6 +164,7 @@ pub(crate) fn build_config(spec: &InstanceSpec) -> BoxliteResult<VmConfig> {
         .collect();
     Ok(VmConfig {
         vcpu_count: spec.cpus.unwrap_or(DEFAULT_CPUS),
+        nested_virtualization: spec.nested_virtualization,
         memory_mib: spec.memory_mib.unwrap_or(DEFAULT_MEMORY_MIB),
         kernel: kernel.path.clone(),
         cmdline: build_cmdline(spec, kernel.command_line.as_deref()),
@@ -364,7 +359,6 @@ impl Vmm for Native {
         let paths = crate::vmm::checkpoint::resolve_vmm_paths(&config)?;
         Ok(VmmInstance::new(Box::new(NativeVmmInstance {
             config: vm_config,
-            nested_virtualization: config.nested_virtualization,
             console: config.console_output,
             vmm_socket_path: paths.vmm_socket_path,
         })))

@@ -106,9 +106,10 @@ fn nested_virtualization_rejects_incomplete_memory_export() {
         vsock: None,
         network: None,
         virtio_console: false,
+        nested_virtualization: true,
         hotplug_mib: 0,
     };
-    let mut vm = Vm::new_nested(config, Box::new(std::io::sink())).unwrap();
+    let mut vm = Vm::new(config, Box::new(std::io::sink())).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let control = vm.control();
     let export = || control.export(dir.path().join("state"), dir.path().join("ram"));

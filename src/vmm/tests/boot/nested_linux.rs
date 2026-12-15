@@ -23,6 +23,7 @@ fn main() {
         vsock: None,
         network: None,
         virtio_console: false,
+        nested_virtualization: false,
         hotplug_mib: 0,
     };
     let mut vm = Vm::new(config, Box::new(std::io::stdout())).unwrap();

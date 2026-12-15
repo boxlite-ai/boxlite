@@ -663,6 +663,7 @@ fn device_less_validation_rejects_each_userspace_device() {
         vsock: None,
         network: None,
         virtio_console: false,
+        nested_virtualization: false,
         hotplug_mib: 0,
     };
     empty.validate_device_less().unwrap();

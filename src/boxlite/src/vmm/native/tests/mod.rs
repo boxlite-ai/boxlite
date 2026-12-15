@@ -204,7 +204,9 @@ fn a_missing_kernel_and_a_virtiofs_root_are_unsupported() {
 fn nested_virtualization_reaches_native_boot() {
     let test_box = TestBox::new();
     let mut spec = runtime_like_spec(&test_box, Some(test_box.stage_kernel(&fake_kernel(), None)));
+    assert!(!build_config(&spec).unwrap().nested_virtualization);
     spec.nested_virtualization = true;
+    assert!(build_config(&spec).unwrap().nested_virtualization);
     assert!(Native.create(spec).is_ok());
 }
 
