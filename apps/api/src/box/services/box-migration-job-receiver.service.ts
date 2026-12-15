@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0
 
 import { Injectable } from '@nestjs/common'
-import { DataSource } from 'typeorm'
+import { DataSource, EntityManager } from 'typeorm'
 import { Box } from '../entities/box.entity'
 import { BoxMigration } from '../entities/box-migration.entity'
 import { Job } from '../entities/job.entity'
@@ -16,6 +16,8 @@ import { validateArchive } from '../utils/checkpoint-archive'
 import { canReceive, lockMigration, migrationJobs } from '../utils/runner-migration'
 import { BoxLookupCacheInvalidationService } from './box-lookup-cache-invalidation.service'
 
+const MAX_CONSECUTIVE_IMPORT_FAILURES = 3
+
 export function isMigrationJobType(type: JobType): boolean {
   return migrationJobs.has(type)
 }
@@ -26,6 +28,32 @@ export class BoxMigrationJobReceiver {
     private readonly dataSource: DataSource,
     private readonly cache: BoxLookupCacheInvalidationService,
   ) {}
+
+  private async importFailedRepeatedly(em: EntityManager, m: BoxMigration): Promise<boolean> {
+    const attempts = await em.find(Job, {
+      select: { resultMetadata: true },
+      where: {
+        resourceType: ResourceType.BACKUP,
+        resourceId: m.boxId,
+        runnerId: m.runnerId,
+        type: JobType.IMPORT_BOX,
+        status: JobStatus.FAILED,
+      },
+      order: { createdAt: 'DESC' },
+      take: MAX_CONSECUTIVE_IMPORT_FAILURES,
+    })
+    // A timeout may hide a successful restore. Only matching failure
+    // receipts count towards the limit for this operation.
+    return (
+      attempts.length === MAX_CONSECUTIVE_IMPORT_FAILURES &&
+      attempts.every((attempt) => {
+        const receipt = attempt.getResultMetadata()
+        return (
+          receipt?.operationId === m.operationId && receipt.targetSequence === m.targetSequence && !receipt.nativeId
+        )
+      })
+    )
+  }
 
   async handleJobCompletion(job: Job): Promise<void> {
     if (
@@ -82,6 +110,8 @@ export class BoxMigrationJobReceiver {
             box.updatedAt = stamped.raw[0].updatedAt
             m.state = State.PENDING_DISCARD_EXPORTED
             moved = true
+          } else if (result && (await this.importFailedRepeatedly(em, m))) {
+            m.state = State.PENDING_ROLLBACK
           }
           break
         }

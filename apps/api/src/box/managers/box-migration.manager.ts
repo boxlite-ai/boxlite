@@ -3,7 +3,7 @@
 
 import { Injectable, Logger, OnApplicationShutdown } from '@nestjs/common'
 import { Cron, CronExpression } from '@nestjs/schedule'
-import { DataSource, EntityManager, In } from 'typeorm'
+import { DataSource, EntityManager, In, MoreThanOrEqual } from 'typeorm'
 import { setTimeout } from 'timers/promises'
 import { TrackJobExecution } from '../../common/decorators/track-job-execution.decorator'
 import { TrackableJobExecutions } from '../../common/interfaces/trackable-job-executions'
@@ -14,6 +14,7 @@ import { BoxCheckpointState } from '../entities/box-checkpoint-state.entity'
 import { Job } from '../entities/job.entity'
 import { Runner } from '../entities/runner.entity'
 import { BoxMigrationState as State } from '../enums/box-migration-state.enum'
+import { JobStatus } from '../enums/job-status.enum'
 import { JobType } from '../enums/job-type.enum'
 import { ResourceType } from '../enums/resource-type.enum'
 import { JobService } from '../services/job.service'
@@ -79,6 +80,27 @@ export class BoxMigrationManager implements TrackableJobExecutions, OnApplicatio
     }
   }
 
+  private async chooseTarget(row: BoxMigration, runners: Runner[]): Promise<string | null> {
+    if (runners.length < 2) return runners[0]?.id ?? null
+    // Skip recently reclaimed targets for this Box version. Looking back at
+    // most N - 1 cleanups leaves at least one of the N candidates available.
+    const reclaimed = await this.dataSource.getRepository(Job).find({
+      select: { runnerId: true },
+      where: {
+        resourceType: ResourceType.BACKUP,
+        resourceId: row.boxId,
+        runnerId: In(runners.map((runner) => runner.id)),
+        type: JobType.ROLLBACK_IMPORT_BOX,
+        status: JobStatus.COMPLETED,
+        createdAt: MoreThanOrEqual(row.updatedAt),
+      },
+      order: { createdAt: 'DESC' },
+      take: runners.length - 1,
+    })
+    const recent = new Set(reclaimed.map((job) => job.runnerId))
+    return runners.find((runner) => !recent.has(runner.id))?.id ?? null
+  }
+
   private async advance(row: BoxMigration) {
     // Scheduling uses its own repository connection. Resolve candidates before
     // opening the transaction, then recheck the chosen runner under its lock.
@@ -92,7 +114,7 @@ export class BoxMigrationManager implements TrackableJobExecutions, OnApplicatio
         requiredCapability: MIGRATION_CAPABILITY,
         accepts: (runner) => canReceive(row.box, runner),
       })
-      targetId = runners[0]?.id
+      targetId = await this.chooseTarget(row, runners)
     }
     const next = await this.dataSource.transaction(async (em) => {
       const locked = await lockMigration(em, row.boxId)
