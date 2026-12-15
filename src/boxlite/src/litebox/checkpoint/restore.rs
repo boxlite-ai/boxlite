@@ -75,13 +75,9 @@ impl VerifiedRestore {
     }
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(serde::Serialize, serde::Deserialize, PartialEq)]
 enum Claim {
-    DirectV1 {
-        #[allow(dead_code, reason = "verified by RunningDisks::confirm in later PR")]
-        run: Token,
-        process: PidRecord,
-    },
+    DirectV1 { run: Token, process: PidRecord },
 }
 
 impl RunningDisks {
@@ -90,6 +86,17 @@ impl RunningDisks {
             run: self.disks.run,
             process: self.record,
         }
+    }
+
+    pub(crate) fn confirm(&self, layout: &BoxFilesystemLayout, pid: u32) -> BoxliteResult<()> {
+        self.verify(layout, pid)?;
+        directory(&layout.checkpoint_dir())?;
+        if identity(&regular(&self.disks.guest)?)? != identity(&self.disks.vdb)?
+            || read_claim(&layout.checkpoint_dir())? != self.claim()
+        {
+            return Err(invalid());
+        }
+        Ok(())
     }
 }
 

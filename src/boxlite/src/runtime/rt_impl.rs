@@ -97,6 +97,50 @@ fn litebox_from_impl(box_impl: SharedBoxImpl) -> BoxliteResult<LiteBox> {
     Ok(LiteBox::new(box_backend, network_backend, snapshot_backend))
 }
 
+fn confirmed_restore_pid(
+    box_home: &std::path::Path,
+    state: &BoxState,
+) -> BoxliteResult<Option<u32>> {
+    if !matches!(state.status, BoxStatus::Running | BoxStatus::Paused) {
+        return Ok(None);
+    }
+    let RestoreOwner::Live(owner) = RestoreOwner::read(box_home)? else {
+        return Ok(None);
+    };
+    let pid_path = BoxFilesystemLayout::new(
+        box_home.to_path_buf(),
+        FsLayoutConfig::without_bind_mount(),
+        false,
+    )
+    .pid_file_path();
+    let confirmed = state.pid == Some(owner.pid)
+        && crate::util::PidFileReader::at(pid_path)
+            .verified_shim()
+            .is_some_and(|shim| shim.identity() == owner);
+    Ok(confirmed.then_some(owner.pid))
+}
+
+fn confirmed_checkpoint_exited(
+    box_home: &std::path::Path,
+    state_pid: Option<u32>,
+) -> BoxliteResult<bool> {
+    if RestoreOwner::read(box_home)? != RestoreOwner::Exited {
+        return Ok(false);
+    }
+    if state_pid.is_some_and(crate::util::is_process_alive) {
+        return Ok(false);
+    }
+    let pid_path = BoxFilesystemLayout::new(
+        box_home.to_path_buf(),
+        FsLayoutConfig::without_bind_mount(),
+        false,
+    )
+    .pid_file_path();
+    Ok(crate::util::PidFileReader::at(pid_path)
+        .verified_shim()
+        .is_none())
+}
+
 /// Record that the box's main command is over, taking its exit code from the
 /// guest-written exit file.
 ///
@@ -1457,20 +1501,57 @@ impl RuntimeImpl {
 
         if let Some(box_impl) = box_impl {
             // Box exists in-memory only (not yet started/persisted)
-            RestoreOwner::require_inactive(&box_impl.config.box_home)?;
-            let state = box_impl.state.read();
-            if state.lock_id.is_some() {
-                // Persisted box missing from DB: a concurrent removal already deleted the DB row
-                // and owns cleanup and exec token termination.
-                return Err(BoxliteError::NotFound(id.to_string()));
-            }
-            if state.status.is_active() && !force {
+            let (is_active, status, state_pid, restore_pid) = {
+                let state = box_impl.state.read();
+                if state.lock_id.is_some() {
+                    // Persisted box missing from DB: a concurrent removal already deleted the DB row
+                    // and owns cleanup and exec token termination.
+                    return Err(BoxliteError::NotFound(id.to_string()));
+                }
+                let restore_pid = if force {
+                    confirmed_restore_pid(&box_impl.config.box_home, &state)?
+                } else {
+                    None
+                };
+                (
+                    state.status.is_active(),
+                    state.status,
+                    state.pid,
+                    restore_pid,
+                )
+            };
+            if is_active && !force {
                 return Err(BoxliteError::InvalidState(format!(
                     "cannot remove active box {} (status: {:?}). Use force=true to stop first",
-                    id, state.status
+                    id, status
                 )));
             }
-            drop(state);
+            let is_paused_checkpoint = status == BoxStatus::Paused
+                && BoxFilesystemLayout::checkpoint_dir_for(&box_impl.config.box_home)
+                    .try_exists()?;
+            if is_paused_checkpoint && restore_pid.is_none() {
+                if state_pid.is_some_and(crate::util::is_process_alive) {
+                    return Err(BoxliteError::InvalidState(
+                        "cannot force-remove paused checkpoint restore box without confirmed owner identity"
+                            .into(),
+                    ));
+                }
+                if !confirmed_checkpoint_exited(&box_impl.config.box_home, state_pid)? {
+                    return Err(BoxliteError::InvalidState(
+                        "cannot remove checkpoint until shim exit is confirmed".into(),
+                    ));
+                }
+            }
+            if let Some(pid) = restore_pid {
+                tracing::info!(
+                    box_id = %id,
+                    pid = pid,
+                    "Force stopping in-memory active restore box process tree"
+                );
+                let mut handler = ShimHandler::from_pid(pid, box_impl.config.id.clone());
+                handler.stop()?;
+            }
+            RestoreOwner::require_inactive(&box_impl.config.box_home)?;
 
             // 1. Remove all base disk refs for this box (returns affected base IDs for GC)
             let affected_base_ids = self
@@ -1601,14 +1682,45 @@ impl RuntimeImpl {
     {
         // A stale Configured/None DB row is not permission to remove a
         // delivered disk. Stop the identified owner before retrying removal.
-        RestoreOwner::require_inactive(&config.box_home)?;
+        let is_paused_checkpoint = state.status == BoxStatus::Paused
+            && BoxFilesystemLayout::checkpoint_dir_for(&config.box_home).try_exists()?;
+        let restore_pid = if force {
+            confirmed_restore_pid(&config.box_home, &state)?
+        } else {
+            None
+        };
+        if restore_pid.is_none() {
+            RestoreOwner::require_inactive(&config.box_home)?;
+        }
         let mut state = state;
         if state.status.is_active() || state.pid.is_some() {
             if force {
                 // An identity refusal must leave the running box's handles usable.
                 let run = BoxRun::from_state(&state);
                 let observed = run.filter(|&run| self.watchers.exit_observed(id, run));
-                let verified = if let Some(pid) = state.pid.filter(|_| observed.is_none()) {
+                let paused_checkpoint_exited = if observed.is_none()
+                    && is_paused_checkpoint
+                    && restore_pid.is_none()
+                {
+                    if state.pid.is_some_and(crate::util::is_process_alive) {
+                        return Err(BoxliteError::InvalidState(
+                                "cannot force-remove paused checkpoint restore box without confirmed owner identity"
+                                    .into(),
+                            ));
+                    }
+                    if !confirmed_checkpoint_exited(&config.box_home, state.pid)? {
+                        return Err(BoxliteError::InvalidState(
+                            "cannot remove checkpoint until shim exit is confirmed".into(),
+                        ));
+                    }
+                    true
+                } else {
+                    false
+                };
+                let verified = if let Some(pid) = state
+                    .pid
+                    .filter(|_| observed.is_none() && !paused_checkpoint_exited)
+                {
                     let layout = self.layout.box_layout(id.as_str(), false)?;
                     reconnect_for_cleanup(&config, &layout, pid)?
                 } else {
@@ -1641,7 +1753,13 @@ impl RuntimeImpl {
                 let stopped = if observed.is_some() {
                     crate::jailer::reap_box(id);
                     true
-                } else if let Some(pid) = state.pid {
+                } else if paused_checkpoint_exited {
+                    true
+                } else if let Some(pid) = if is_paused_checkpoint {
+                    restore_pid
+                } else {
+                    restore_pid.or(state.pid)
+                } {
                     tracing::info!(box_id = %id, pid = pid, "Force stopping box process tree");
                     if let Some(vm) = verified {
                         vm.stop_with_timeout(std::time::Duration::from_secs(2))?;
@@ -1659,6 +1777,9 @@ impl RuntimeImpl {
                     return Err(BoxliteError::InvalidState(
                         "cannot remove checkpoint until shim exit is confirmed".into(),
                     ));
+                }
+                if restore_pid.is_some() {
+                    RestoreOwner::require_inactive(&config.box_home)?;
                 }
                 // Update status to stopped and save
                 state.set_status(BoxStatus::Stopped);

@@ -67,6 +67,8 @@ pub(crate) struct BuiltBox {
     bind_mount: Option<crate::fs::BindMountHandle>,
     /// Whether Bootstrap also ran the container's init.
     pub(crate) container_started: bool,
+    /// Whether this build restored a VM from a memory checkpoint.
+    pub(crate) restoring_checkpoint: bool,
     /// Present when this build made a new disk from a registry image; see
     /// [`crate::litebox::state::BoxState::resolved_image`].
     pub(crate) resolved_image: Option<crate::images::ResolvedImage>,
@@ -138,6 +140,7 @@ impl BuiltBox {
             #[cfg(target_os = "linux")]
             bind_mount,
             container_started,
+            restoring_checkpoint: ctx.checkpoint_restore,
             resolved_image: ctx.resolved_image.take(),
             mounts: std::mem::take(&mut ctx.confirmed),
         })
@@ -145,6 +148,23 @@ impl BuiltBox {
 
     pub(crate) fn set_last_error(&mut self, err: &BoxliteError) {
         self.guard.set_last_error(err);
+    }
+
+    pub(crate) fn confirm_restore(
+        &self,
+        layout: &crate::runtime::layout::BoxFilesystemLayout,
+        pid: u32,
+    ) -> BoxliteResult<()> {
+        if !self.restoring_checkpoint || self.guard.handler_pid() != Some(pid) {
+            return Err(BoxliteError::InvalidState(
+                "restore handler mismatch".into(),
+            ));
+        }
+        self.guard
+            .checkpoint_disks
+            .as_ref()
+            .ok_or_else(|| BoxliteError::InvalidState("missing restore generation".into()))?
+            .confirm(layout, pid)
     }
 
     pub(crate) fn disarm_into_live_state(mut self) -> LiveState {
