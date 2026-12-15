@@ -169,6 +169,118 @@ async fn ci_list_uses_the_context_inventory_for_table_and_structured_output() {
 }
 
 #[tokio::test]
+async fn ci_repo_list_groups_installation_pages_and_filters_before_fetching() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let org = "eb95031a-adac-4d27-b81c-62ed1f601e22";
+    let user = "795d457f-54b7-4072-9d62-22719677be98";
+    let settings = get(move || async move {
+        Json(json!({"connections": [
+            {"binding_id": org, "github_account": "octo", "account_type": "Organization",
+             "listener_status": "ready", "allow_private_repositories": false},
+            {"binding_id": user, "github_account": "alice", "account_type": "User",
+             "listener_status": "ready", "allow_private_repositories": true}
+        ]}))
+    });
+    let pages = get(
+        |headers: HeaderMap, Query(query): Query<HashMap<String, u64>>| async move {
+            assert_eq!(headers["authorization"], "Bearer fixture-key");
+            assert_eq!(query["limit"], 100);
+            let page = query["page"];
+            let repository = |id: u64, name: &str, private: bool| json!({"id": id, "name": name, "private": private, "owner": {"id": 3, "login": "octo"}});
+            let server = repository(101, "server", false);
+            let (repos, next) = match page {
+                1 => (vec![server], Some(2)),
+                2 => (vec![server, repository(102, "client", true)], None),
+                _ => panic!("unexpected page {page}"),
+            };
+            Json(json!({"page": page, "next_page": next, "repositories": repos}))
+        },
+    );
+    let deny_user = Arc::new(AtomicBool::new(false));
+    let denied = deny_user.clone();
+    let empty = get(move || {
+        let deny = denied.load(Ordering::SeqCst);
+        async move {
+            if deny {
+                return Err(StatusCode::FORBIDDEN);
+            }
+            Ok(Json(
+                json!({"page": 1, "next_page": null, "repositories": []}),
+            ))
+        }
+    });
+    let router = Router::new()
+        .route("/v1/team/ci/settings", settings)
+        .route(
+            &format!("/v1/team/ci/connections/{org}/repositories"),
+            pages,
+        )
+        .route(
+            &format!("/v1/team/ci/connections/{user}/repositories"),
+            empty,
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let home = tempfile::tempdir().unwrap();
+    let cli = |args: &[&str]| {
+        let mut cmd = Command::from(isolated_cli(home.path()));
+        cmd.args(["--url", &url, "--path-prefix", "team", "ci", "repo", "list"])
+            .args(args);
+        cmd
+    };
+    let table = cli(&[]).output().await.unwrap();
+    assert!(
+        table.status.success(),
+        "{}",
+        String::from_utf8_lossy(&table.stderr)
+    );
+    let table = String::from_utf8(table.stdout).unwrap();
+    for column in [
+        "GITHUB ACCOUNT",
+        "ACCOUNT TYPE",
+        "REPOSITORIES",
+        "server",
+        "client",
+        "alice",
+        "—",
+    ] {
+        assert!(table.contains(column), "{table}");
+    }
+    let expected = json!([
+        {"github_account": "octo", "account_type": "Organization", "repositories": ["server", "client"]},
+        {"github_account": "alice", "account_type": "User", "repositories": []}
+    ]);
+    let json = cli(&["--format", "json"]).output().await.unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&json.stdout).unwrap(),
+        expected
+    );
+    let yaml = cli(&["--format", "yaml"]).output().await.unwrap();
+    assert_eq!(
+        serde_yaml::from_slice::<Value>(&yaml.stdout).unwrap(),
+        expected
+    );
+    deny_user.store(true, Ordering::SeqCst);
+    let denied = cli(&[]).output().await.unwrap();
+    assert!(!denied.status.success());
+    assert!(denied.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("403"));
+    let quiet = cli(&["--account", "OCTO", "-q"]).output().await.unwrap();
+    assert!(quiet.status.success());
+    assert_eq!(quiet.stdout, b"octo/server\nocto/client\n");
+    for args in [
+        ["--account", "oct"].as_slice(),
+        &["--quiet", "--format", "json"],
+    ] {
+        assert!(!cli(args).output().await.unwrap().status.success());
+    }
+    server.abort();
+}
+
+#[tokio::test]
 async fn ci_management_uses_dashboard_routes_and_reports_confirmed_changes() {
     use axum::routing::delete;
     use std::sync::{Arc, Mutex};

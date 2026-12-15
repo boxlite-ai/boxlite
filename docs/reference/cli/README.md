@@ -280,7 +280,9 @@ use `boxlite app request PATH` against the selected App environment.
 
 Use `boxlite ci list` to find an assigned job, then query it with `boxlite ci job JOB_ID --repo OWNER/REPO`.
 
-Use `boxlite ci connection list` to see the GitHub accounts connected to the selected BoxLite organization. To disconnect one, run `boxlite ci connection remove ACCOUNT` with the exact GitHub account name. [CI commands, permissions and limits](../../../src/cli/README.md#github-ci-in-development)
+Use `boxlite ci connection list` to see the GitHub accounts connected to the selected BoxLite organization. To disconnect one, run `boxlite ci connection remove ACCOUNT` with the exact GitHub account name.
+
+`boxlite ci repo list` groups GitHub App repositories by account. For one account, run `boxlite ci repo list --account ACCOUNT -q` to print one `OWNER/REPO` per line. [CI commands, permissions and limits](../../../src/cli/README.md#github-ci-in-development)
 
 ### `boxlite context`
 

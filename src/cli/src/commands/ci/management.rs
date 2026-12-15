@@ -1,12 +1,15 @@
 //! Read hosted CI management data with the same organization context as CI connect.
-use anyhow::{Context, bail};
+use std::collections::HashSet;
+use std::io::Write;
+
+use anyhow::{Context, ensure};
 use clap::{Args, Subcommand};
 use reqwest::Method;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tabled::Tabled;
 
 use crate::commands::app::{Api, send};
-use crate::formatter::create_table;
+use crate::formatter::{OutputFormat, create_table, print_output};
 
 const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
 
@@ -28,6 +31,23 @@ pub(super) enum ConnectionCommand {
     Remove {
         /// Exact GitHub account or organization name.
         account: String,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub(super) enum RepoCommand {
+    /// List GitHub App repositories by connected account.
+    #[command(visible_alias = "ls")]
+    List {
+        /// Only query this GitHub account or organization.
+        #[arg(long)]
+        account: Option<String>,
+        /// Print one OWNER/REPO per line.
+        #[arg(short, long, conflicts_with = "format")]
+        quiet: bool,
+        /// Output format.
+        #[arg(long, value_enum, default_value = "table")]
+        format: OutputFormat,
     },
 }
 
@@ -150,13 +170,40 @@ struct Connections {
     connections: Vec<Connection>,
 }
 
+impl Connections {
+    async fn load(api: &Api) -> anyhow::Result<Self> {
+        send(api.request(Method::GET, &["ci", "settings"])?)
+            .await?
+            .json()
+            .await
+            .context("Invalid CI connections")
+    }
+
+    fn named(&self, account: &str) -> anyhow::Result<&Connection> {
+        let mut matches = self
+            .connections
+            .iter()
+            .filter(|c| c.github_account.eq_ignore_ascii_case(account));
+        let connection = matches
+            .next()
+            .context("No CI connection matches this account")?;
+        ensure!(
+            matches.next().is_none(),
+            "Multiple CI connections match this account"
+        );
+        Ok(connection)
+    }
+}
+
+impl Connection {
+    fn id(&self) -> anyhow::Result<&str> {
+        uuid::Uuid::parse_str(&self.binding_id).context("Invalid CI connection ID")?;
+        Ok(&self.binding_id)
+    }
+}
+
 pub(super) async fn connection(command: ConnectionCommand, api: &Api) -> anyhow::Result<()> {
-    let request = api.request(Method::GET, &["ci", "settings"])?;
-    let settings: Connections = send(request)
-        .await?
-        .json()
-        .await
-        .context("Invalid CI connections")?;
+    let settings = Connections::load(api).await?;
     let account = match command {
         ConnectionCommand::List => {
             println!("{}", create_table(settings.connections));
@@ -164,24 +211,102 @@ pub(super) async fn connection(command: ConnectionCommand, api: &Api) -> anyhow:
         }
         ConnectionCommand::Remove { account } => account,
     };
-    let mut matches = settings
-        .connections
-        .iter()
-        .filter(|c| c.github_account.eq_ignore_ascii_case(&account));
-    let connection = matches
-        .next()
-        .context("No CI connection matches this account")?;
-    if matches.next().is_some() {
-        bail!("Multiple CI connections match this account");
-    }
-    uuid::Uuid::parse_str(&connection.binding_id).context("Invalid CI connection ID")?;
-    send(api.request(
-        Method::DELETE,
-        &["ci", "connections", &connection.binding_id],
-    )?)
-    .await?;
+    let id = settings.named(&account)?.id()?;
+    send(api.request(Method::DELETE, &["ci", "connections", id])?).await?;
     println!("Disconnected.");
     Ok(())
+}
+
+#[derive(Deserialize)]
+struct RepositoryPage {
+    page: u64,
+    next_page: Option<u64>,
+    repositories: Vec<Repository>,
+}
+
+#[derive(Deserialize)]
+struct Repository {
+    id: u64,
+    name: String,
+}
+
+#[derive(Serialize, Tabled)]
+struct RepoRow<'a> {
+    #[tabled(rename = "GITHUB ACCOUNT")]
+    github_account: &'a str,
+    #[tabled(rename = "ACCOUNT TYPE")]
+    account_type: &'a str,
+    #[tabled(rename = "REPOSITORIES", display_with = "display_repositories")]
+    repositories: Vec<String>,
+}
+
+fn display_repositories(names: &[String]) -> String {
+    if names.is_empty() {
+        "—".into()
+    } else {
+        names.join("\n")
+    }
+}
+
+async fn repositories(api: &Api, connection: &Connection) -> anyhow::Result<Vec<String>> {
+    let path = ["ci", "connections", connection.id()?, "repositories"];
+    let mut names = Vec::new();
+    let mut seen = HashSet::new();
+    let mut page = 1;
+    loop {
+        let request = api
+            .request(Method::GET, &path)?
+            .query(&[("page", page), ("limit", 100)]);
+        let result: RepositoryPage = send(request)
+            .await?
+            .json()
+            .await
+            .context("Invalid CI repository page")?;
+        ensure!(result.page == page, "Unexpected CI repository page");
+        for repo in result.repositories {
+            if seen.insert(repo.id) {
+                names.push(repo.name);
+            }
+        }
+        let Some(next) = result.next_page else { break };
+        ensure!(next == page + 1, "Unexpected next CI repository page");
+        page = next;
+    }
+    Ok(names)
+}
+
+pub(super) async fn repo(command: RepoCommand, api: &Api) -> anyhow::Result<()> {
+    let RepoCommand::List {
+        account,
+        quiet,
+        format,
+    } = command;
+    let settings = Connections::load(api).await?;
+    let selected = match account {
+        Some(account) => std::slice::from_ref(settings.named(&account)?),
+        None => &settings.connections,
+    };
+    let mut rows = Vec::new();
+    for connection in selected {
+        rows.push(RepoRow {
+            github_account: &connection.github_account,
+            account_type: &connection.account_type,
+            repositories: repositories(api, connection).await?,
+        });
+    }
+    let mut out = std::io::stdout().lock();
+    if quiet {
+        for row in rows {
+            for name in row.repositories {
+                writeln!(out, "{}/{name}", row.github_account)?;
+            }
+        }
+        return Ok(());
+    }
+    print_output(&mut out, &rows, format, |out, rows| {
+        writeln!(out, "{}", create_table(rows))?;
+        Ok(())
+    })
 }
 
 #[derive(Deserialize)]

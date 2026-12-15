@@ -70,6 +70,7 @@ Use the current BoxLite organization's REST context for CI commands. Remote endp
 | `boxlite ci job 149425331404 --repo boxlite-ai/boxlite` | Latest local job status, labels, run ID and confirmed Box ID. |
 | `boxlite ci status` | CI availability, occupied slots and effective slot limit. |
 | `boxlite ci connection list` | List saved GitHub accounts, listener status and private-repository policy. |
+| `boxlite ci repo list` | List repositories authorized for the GitHub App, grouped by connected account. |
 | `boxlite ci connection remove boxlite-ai` | Disconnect the named GitHub account from this BoxLite organization. |
 | `boxlite ci limit` | Configured and effective CI limits. |
 
@@ -77,7 +78,9 @@ Use `ci ls` as an alias for `ci list` and `--format json` or `--format yaml` for
 
 Organization CI readers can inspect public and private jobs belonging to their organization. Job lookups use BoxLite's saved records. If those records cannot identify the organization and repository, the API returns 404.
 
-Owners with `write:boxes` and `delete:boxes` can inspect connections and change limits. Use `boxlite ci limit 4` to set four slots, `boxlite ci limit 0` to pause new admissions, and `boxlite ci limit --reset` to inherit the account allowance.
+Owners with `write:boxes` and `delete:boxes` can inspect connections, list repositories and change limits. Use `boxlite ci limit 4` to set four slots, `boxlite ci limit 0` to pause new admissions, and `boxlite ci limit --reset` to inherit the account allowance.
+
+`boxlite ci repo list` (alias `ci repo ls`) follows all pages for each connected account. Use `--account boxlite-ai` to query one account, `-q` to print one `OWNER/REPO` per line, or `--format json` or `--format yaml` for grouped results. A private repository can appear here even when the connection policy prevents its jobs from running.
 
 Disconnecting stops new jobs for the binding and lets running jobs finish. The server cancels pending browser authorizations in the organization and pending device authorizations for that CI App. On success, the CLI prints `Disconnected.` to stdout.
 

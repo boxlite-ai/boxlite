@@ -31,6 +31,9 @@ enum CiCommand {
     /// Manage GitHub connections for the selected BoxLite organization.
     #[command(subcommand)]
     Connection(management::ConnectionCommand),
+    /// Inspect repositories authorized for the connected GitHub Apps.
+    #[command(subcommand)]
+    Repo(management::RepoCommand),
     /// Show, set or reset the CI concurrency limit.
     Limit(management::LimitArgs),
 }
@@ -56,6 +59,7 @@ pub async fn execute(args: CiArgs, global: &GlobalFlags) -> anyhow::Result<()> {
         CiCommand::Connection(command) => {
             management::connection(command, &management_api(global).await?).await
         }
+        CiCommand::Repo(command) => management::repo(command, &management_api(global).await?).await,
         CiCommand::Limit(args) => management::limit(args, &management_api(global).await?).await,
     }
 }
