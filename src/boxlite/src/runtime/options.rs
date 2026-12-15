@@ -1900,7 +1900,10 @@ pub struct SnapshotOptions {}
 /// Options for exporting a box archive. The default exports disks only.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExportOptions {
-    /// Request a full checkpoint including VM memory. Currently unsupported.
+    /// Include live VM memory and device state (full checkpoint archive, `format: "full"`).
+    ///
+    /// Requires a running `libkrun` box on macOS arm64 (HVF) or Linux x86_64 (KVM)
+    /// without nested virtualization.
     pub include_memory: bool,
 }
 

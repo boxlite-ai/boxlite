@@ -876,19 +876,6 @@ impl BoxImpl {
             .await
     }
 
-    /// Caller holds lifecycle admission. Reattach to a running VM if needed, never boot one.
-    pub(super) async fn capture_memory_checkpoint(
-        &self,
-        dest_dir: &std::path::Path,
-    ) -> BoxliteResult<()> {
-        let live = self.existing_live_state_locked().await?;
-        let handler = live
-            .handler
-            .lock()
-            .map_err(|e| BoxliteError::Internal(format!("handler lock poisoned: {e}")))?;
-        handler.capture_memory_checkpoint(dest_dir)
-    }
-
     pub(crate) async fn metrics(&self) -> BoxliteResult<BoxMetrics> {
         // Check if box is stopped before proceeding (via stop() or runtime shutdown)
         if self.shutdown_token.is_cancelled() {
@@ -1991,6 +1978,138 @@ impl BoxImpl {
     }
 }
 
+/// Captured full checkpoint artifacts staged outside the box directory.
+///
+/// Produced under disk and lifecycle admission while the VM was atomically
+/// paused and resumed; callers finalize checksums and archive packaging
+/// after the VM has already resumed.
+pub(crate) struct CapturedFullCheckpoint {
+    pub(crate) _staging_dir: tempfile::TempDir,
+    pub(crate) disk_path: std::path::PathBuf,
+    pub(crate) vmstate_path: std::path::PathBuf,
+    pub(crate) options: crate::runtime::options::BoxOptions,
+    pub(crate) guest_rootfs_path: std::path::PathBuf,
+    pub(crate) platform: &'static str,
+    pub(crate) outbound_policy: Option<crate::runtime::options::OutboundNetworkConfig>,
+}
+
+impl BoxImpl {
+    /// Capture a full (disk + memory + VM state) checkpoint of this running box
+    /// into an isolated runtime staging directory.
+    pub(crate) async fn capture_full_checkpoint_to_dir(
+        &self,
+    ) -> BoxliteResult<CapturedFullCheckpoint> {
+        let platform = self.config.engine_kind.validate_memory_checkpoint(
+            "export",
+            self.config.options.advanced.nested_virtualization,
+        )?;
+        self.capture_full_checkpoint_with_platform(platform).await
+    }
+
+    /// Coordinate disk and lifecycle admission so no concurrent stop, snapshot,
+    /// or remove races with the pause transaction over `vmm.sock`.
+    pub(super) async fn capture_full_checkpoint_with_platform(
+        &self,
+        platform: &'static str,
+    ) -> BoxliteResult<CapturedFullCheckpoint> {
+        use crate::disk::constants::filenames as disk_filenames;
+        use crate::litebox::archive::{GUEST_ROOTFS_FILENAME, VMSTATE_FILENAME};
+
+        let disk_locker = self.disk_locker()?;
+        let disk_guard = OwnedLockGuard::new_async(disk_locker).await;
+        self.ensure_box_exists()?;
+
+        let op_lock_id = self.state.read().lock_id.ok_or_else(|| {
+            BoxliteError::Internal(format!("box {} is missing lock_id", self.id()))
+        })?;
+        let op_locker = self.runtime.lock_manager.retrieve(op_lock_id)?;
+        let op_guard = OwnedLockGuard::new_async(op_locker).await;
+        self.refresh_state()?;
+
+        if self.shutdown_token.is_cancelled() {
+            return Err(BoxliteError::Stopped(
+                "Handle invalidated after stop(). Use runtime.get() to get a new handle.".into(),
+            ));
+        }
+
+        let (status, pid) = {
+            let state = self.state.read();
+            (state.status, state.pid)
+        };
+        if status != BoxStatus::Running {
+            return Err(BoxliteError::InvalidState(format!(
+                "full memory checkpoint export requires a running box (box {} is {})",
+                self.id(),
+                status
+            )));
+        }
+        let pid = pid.ok_or_else(|| {
+            BoxliteError::InvalidState(format!("box {} is running without a shim PID", self.id()))
+        })?;
+        if !crate::util::is_process_alive(pid) {
+            return Err(BoxliteError::InvalidState(format!(
+                "box {} shim process {pid} is not alive",
+                self.id()
+            )));
+        }
+        // Read persisted outbound policy and control under admission so
+        // cross-process or interrupted updates cannot export an uncommitted transition.
+        let (persisted_state, _) = {
+            let store = self.runtime.box_manager.store().clone();
+            let id = self.id().to_string();
+            tokio::task::spawn_blocking(move || store.prepare_outbound(&id, false))
+                .await
+                .map_err(|e| BoxliteError::Internal(format!("outbound state read failed: {e}")))??
+        };
+        let outbound_policy = persisted_state.outbound_policy;
+
+        let live = self.live.get().ok_or_else(|| {
+            BoxliteError::Unsupported("checkpoint needs the original VM launch".into())
+        })?;
+        let disks = live.checkpoint_disks.get().cloned().ok_or_else(|| {
+            BoxliteError::Unsupported("checkpoint disk generation unavailable".into())
+        })?;
+        self.ensure_container_started(live).await?;
+        let options = self.options_for_copy().await?;
+        let guest = live.guest_session.clone();
+        let handler = live.handler.clone();
+        let runtime = self.runtime.clone();
+        let layout = self.layout.clone();
+        let cancel = self.shutdown_token.child_token();
+        let _cancel_on_drop = cancel.clone().drop_guard();
+
+        // Executor shutdown can drop async tasks during an exchange or copy.
+        // The blocking owner itself retains both admissions and the home lock.
+        tokio::task::spawn_blocking(move || {
+            let _disk_guard = disk_guard;
+            let _op_guard = op_guard;
+            let _handler = handler;
+            let staging_dir = tempfile::Builder::new()
+                .prefix("export-ckpt-")
+                .tempdir_in(runtime.layout.temp_dir())?;
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                disks.capture(&layout, pid, staging_dir.path(), &cancel)
+            }));
+
+            // libkrun's pause/resume closes and rebinds host vsock connections.
+            // Reset the cached H2 channel so subsequent RPCs on this handle reconnect.
+            tokio::runtime::Handle::current().block_on(guest.reset());
+            result.map_err(|_| BoxliteError::Engine("checkpoint worker panicked".into()))??;
+            Ok(CapturedFullCheckpoint {
+                disk_path: staging_dir.path().join(disk_filenames::CONTAINER_DISK),
+                vmstate_path: staging_dir.path().join(VMSTATE_FILENAME),
+                guest_rootfs_path: staging_dir.path().join(GUEST_ROOTFS_FILENAME),
+                _staging_dir: staging_dir,
+                options,
+                platform,
+                outbound_policy,
+            })
+        })
+        .await
+        .map_err(|e| BoxliteError::Internal(format!("checkpoint capture task panicked: {e}")))?
+    }
+}
+
 // ============================================================================
 // QUIESCE / THAW (QEMU+libvirt style bracket pattern)
 // ============================================================================
@@ -2048,7 +2167,6 @@ impl BoxImpl {
             // A quarantined restore can still be writing despite a non-Running
             // DB row. Check ownership under the same admission as the copy.
             super::checkpoint::RestoreOwner::require_inactive(self.layout.root())?;
-            // Not running — execute directly, no quiesce needed.
             return fut.await;
         };
 
@@ -2409,9 +2527,7 @@ mod tests {
     use crate::litebox::config::ContainerRuntimeConfig;
     use crate::net::{NetworkBackendConfig, NetworkBackendFactory};
     use crate::runtime::id::BoxIDMint;
-    use crate::runtime::options::{
-        BoxOptions, BoxliteOptions, ExportOptions, PortProtocol, PortSpec, RootfsSpec,
-    };
+    use crate::runtime::options::{BoxOptions, BoxliteOptions, PortProtocol, PortSpec, RootfsSpec};
     use crate::runtime::rt_impl::RuntimeImpl;
     use crate::runtime::types::{ContainerID, PublishedPort};
     use crate::util::{PidFileWriter, PidRecord, ShimPidRecord, is_process_alive};
@@ -2484,141 +2600,11 @@ mod tests {
         }
     }
 
-    #[test]
-    fn default_vmm_memory_checkpoint_is_unsupported() {
-        let error = InfoTestHandler(0)
-            .capture_memory_checkpoint(std::path::Path::new("unused"))
-            .unwrap_err();
-        assert!(matches!(error, BoxliteError::Unsupported(message)
-            if message == "full memory checkpoint capture is not supported by this VMM backend"));
-    }
-
-    struct CheckpointTestHandler {
-        expected_temp_root: std::path::PathBuf,
-        captured_dir: Arc<std::sync::Mutex<Option<std::path::PathBuf>>>,
-        succeeds: bool,
-    }
-
-    impl CheckpointTestHandler {
-        fn install(
-            fixture: &mut StartFixture,
-            succeeds: bool,
-        ) -> Arc<std::sync::Mutex<Option<std::path::PathBuf>>> {
-            let box_impl = Arc::get_mut(&mut fixture.box_impl).unwrap();
-            let captured_dir = Arc::new(std::sync::Mutex::new(None));
-            *box_impl.live.get().unwrap().handler.lock().unwrap() = Box::new(Self {
-                expected_temp_root: box_impl.runtime.layout.temp_dir(),
-                captured_dir: Arc::clone(&captured_dir),
-                succeeds,
-            });
-            captured_dir
-        }
-    }
-
-    impl VmmHandler for CheckpointTestHandler {
-        fn stop(&mut self) -> BoxliteResult<()> {
-            Ok(())
-        }
-
-        fn metrics(&self) -> BoxliteResult<VmmMetrics> {
-            Ok(VmmMetrics::default())
-        }
-
-        fn is_running(&self) -> bool {
-            true
-        }
-
-        fn pid(&self) -> u32 {
-            0
-        }
-
-        fn capture_memory_checkpoint(&self, dest_dir: &std::path::Path) -> BoxliteResult<()> {
-            assert!(dest_dir.is_dir());
-            assert!(dest_dir.starts_with(&self.expected_temp_root));
-            *self.captured_dir.lock().unwrap() = Some(dest_dir.to_path_buf());
-            if self.succeeds {
-                std::fs::write(dest_dir.join("memory"), b"checkpoint").unwrap();
-                Ok(())
-            } else {
-                Err(BoxliteError::Unsupported("checkpoint test handler".into()))
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn full_checkpoint_export_requires_running_box() {
-        let fixture = running_box_for_start_test(Arc::new(StartGate::default())).await;
-        let mut state = fixture.box_impl.state.read().clone();
-        state.status = BoxStatus::Stopped;
-        fixture
-            .box_impl
-            .runtime
-            .box_manager
-            .save_box(fixture.box_impl.id(), &state)
-            .unwrap();
-        let error = fixture
-            .box_impl
-            .export_box(ExportOptions::full(), fixture._temp_dir.path())
-            .await
-            .unwrap_err();
-        assert!(matches!(error, BoxliteError::InvalidState(message)
-            if message == "full checkpoint export requires a running box"));
-    }
-
-    #[tokio::test]
-    async fn full_checkpoint_export_routes_to_vmm_handler() {
-        let mut fixture = running_box_for_start_test(Arc::new(StartGate::default())).await;
-        CheckpointTestHandler::install(&mut fixture, false);
-        let dest = fixture._temp_dir.path().join("checkpoint.boxlite");
-        let error = fixture
-            .box_impl
-            .export_box(ExportOptions::full(), &dest)
-            .await
-            .unwrap_err();
-        assert!(matches!(error, BoxliteError::Unsupported(message)
-            if message == "checkpoint test handler"));
-    }
-
-    #[tokio::test]
-    async fn full_checkpoint_export_rejects_cancelled_shutdown_token() {
-        let mut fixture = running_box_for_start_test(Arc::new(StartGate::default())).await;
-        let captured_dir = CheckpointTestHandler::install(&mut fixture, false);
-        fixture.box_impl.shutdown_token.cancel();
-        let dest = fixture.box_impl.runtime.layout.temp_dir();
-        let error = fixture
-            .box_impl
-            .export_box(ExportOptions::full(), &dest)
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(&error, BoxliteError::Stopped(message)
-                if message == "Handle invalidated after stop(). Use runtime.get() to get a new handle."),
-            "unexpected error: {error:?}"
-        );
-        assert!(captured_dir.lock().unwrap().is_none());
-    }
-
-    #[tokio::test]
-    async fn full_checkpoint_export_fails_closed_when_handler_succeeds() {
-        let mut fixture = running_box_for_start_test(Arc::new(StartGate::default())).await;
-        let captured_dir = CheckpointTestHandler::install(&mut fixture, true);
-        let dest = fixture._temp_dir.path().join("checkpoint.boxlite");
-        let error = fixture
-            .box_impl
-            .export_box(ExportOptions::full(), &dest)
-            .await
-            .unwrap_err();
-        assert!(matches!(error, BoxliteError::Unsupported(message)
-            if message == "full memory checkpoint archive creation is not supported"));
-        let captured_dir = captured_dir.lock().unwrap().take().expect("handler called");
-        assert!(!captured_dir.exists());
-    }
-
-    struct StartGate {
-        calls: AtomicUsize,
+    pub(super) struct StartGate {
+        pub(super) calls: AtomicUsize,
         should_fail: AtomicBool,
         entered: Semaphore,
-        release: Semaphore,
+        pub(super) release: Semaphore,
     }
 
     impl Default for StartGate {
@@ -2751,11 +2737,11 @@ mod tests {
         (GuestSession::new(BoxTransport::tcp(address.port())), server)
     }
 
-    struct StartFixture {
-        box_impl: Arc<BoxImpl>,
+    pub(super) struct StartFixture {
+        pub(super) box_impl: Arc<BoxImpl>,
         listener: Arc<StartedCounter>,
         _temp_dir: TempDir,
-        server: JoinHandle<()>,
+        pub(super) server: JoinHandle<()>,
     }
 
     impl Drop for StartFixture {
@@ -2764,7 +2750,7 @@ mod tests {
         }
     }
 
-    async fn running_box_for_start_test(gate: Arc<StartGate>) -> StartFixture {
+    pub(super) async fn running_box_for_start_test(gate: Arc<StartGate>) -> StartFixture {
         running_box_for_start_test_with_live(gate, |_| {}).await
     }
 
@@ -3753,6 +3739,10 @@ mod bootstrap_shutdown_tests;
 #[cfg(test)]
 #[path = "ssh_tests.rs"]
 mod ssh_tests;
+
+#[cfg(test)]
+#[path = "tests/checkpoint_box_impl.rs"]
+mod checkpoint_box_impl_tests;
 
 #[cfg(test)]
 #[path = "tests/checkpoint_restore_commit.rs"]
