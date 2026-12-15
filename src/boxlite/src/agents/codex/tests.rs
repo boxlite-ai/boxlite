@@ -222,6 +222,42 @@ async fn early_delta_and_controls_keep_the_native_turn_identity() {
     assert!(events.next().await.unwrap().is_err());
 }
 
+#[tokio::test(start_paused = true)]
+async fn missing_admission_reply_retires_the_connection_without_replaying() {
+    let (client, mut socket) = pair().await;
+    client.bind(THREAD);
+    let mut first = Box::pin(client.call("turn/start", json!({"threadId":THREAD,"input":[]})));
+    tokio::select! {
+        _ = &mut first => panic!("server has not replied"),
+        _ = receive(&mut socket, "turn/start") => {}
+    }
+    drop(first);
+    write(
+        &mut socket,
+        json!({"method":"turn/completed","params":{"threadId":THREAD,"turn":{"id":"u","status":"completed"}}}),
+    )
+    .await;
+    let server = async {
+        let read = receive(&mut socket, "thread/read").await;
+        write(&mut socket, json!({"id":read["id"],"result":{}})).await;
+    };
+    let (_, read) = tokio::join!(
+        server,
+        client.call(
+            "thread/read",
+            json!({"threadId":THREAD,"includeTurns":true})
+        )
+    );
+    read.unwrap();
+    tokio::time::advance(std::time::Duration::from_secs(31)).await;
+    tokio::task::yield_now().await;
+    assert!(
+        client.closed(),
+        "unanswered turn/start kept the session wedged"
+    );
+    assert!(!matches!(socket.next().await, Some(Ok(Message::Text(_)))));
+}
+
 #[tokio::test]
 async fn cancelled_admission_cannot_replay_or_steer_an_existing_turn() {
     let (client, mut socket) = pair().await;

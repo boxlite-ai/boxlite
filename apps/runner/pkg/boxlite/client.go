@@ -63,6 +63,7 @@ type Client struct {
 	// there because NewClient sets neither.
 	testMountRunner func(*exec.Cmd) error
 	testProbeRunner func(context.Context, string) (bool, error)
+	testAgentRoot   string // Local fixtures use the current UID instead of the host's root-owned releases.
 	// writeRecordSeam replaces the box volume mount record write when set —
 	// the same posture as testMountRunner replacing the mount exec: a test uses
 	// it to fail one specific record write without touching the filesystem.
@@ -464,6 +465,14 @@ func (c *Client) NestedVirtualizationEnabled() bool {
 // Create creates a new box (VM) from the given image and configuration.
 // Returns the box ID and runtime version.
 func (c *Client) Create(ctx context.Context, boxDto dto.CreateBoxDTO) (string, string, error) {
+	mounts, err := c.planAgentMounts(boxDto.Volumes)
+	if err != nil {
+		return "", "", err
+	}
+	return c.createWithMounts(ctx, boxDto, mounts)
+}
+
+func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, mounts agentMounts) (string, string, error) {
 	parentCtx := ctx
 	ctx, prepareSpan := otel.Tracer("runner").Start(ctx, "box.create_prepare")
 	prepareSpan.SetAttributes(attribute.String("box_id", boxDto.Id))
@@ -535,21 +544,12 @@ func (c *Client) Create(ctx context.Context, boxDto dto.CreateBoxDTO) (string, s
 		opts = append(opts, boxlite.WithDiskSize(int(boxDto.StorageQuota)))
 	}
 
-	// Resolve the internal bind before any user volume side effects.
-	openCode, err := openCodeMount("/", 0, boxDto.Volumes)
-	if err != nil {
-		return "", "", err
-	}
-	codex, err := codexMount("/", 0, boxDto.Volumes)
-	if err != nil {
-		return "", "", err
-	}
-	if codex != "" {
-		opts = append(opts, boxlite.WithBindMountReadOnly(codex, codexTarget))
+	if mounts.codex != "" {
+		opts = append(opts, boxlite.WithBindMountReadOnly(mounts.codex, codexTarget))
 	}
 	env := boxDto.Env
-	if openCode != nil {
-		opts = append(opts, openCode)
+	if mounts.openCode != nil {
+		opts = append(opts, mounts.openCode)
 		env = openCodeEnv(boxDto)
 	}
 	for k, v := range env {
@@ -711,9 +711,18 @@ func (c *Client) Create(ctx context.Context, boxDto dto.CreateBoxDTO) (string, s
 		getOrCreateSpan.SetAttributes(attribute.String("box_id", boxDto.Id))
 		var created bool
 		bx, created, err = c.runtime.GetOrCreate(ctx, boxDto.Image, opts...)
-		if err == nil && created && codex != "" {
-			if recordErr := recordCodexMount("/", bx.ID(), codex); recordErr != nil {
-				c.logger.WarnContext(ctx, "Codex unavailable: cannot record read-only bind", "error", recordErr)
+		if err == nil && created && mounts.codex != "" {
+			if recordErr := recordCodexMount(mounts.root, bx.ID(), mounts.codex); recordErr != nil {
+				err = fmt.Errorf("record Codex bind: %w", recordErr)
+				removeErr := c.runtime.ForceRemove(ctx, bx.ID())
+				bx.Close()
+				if removeErr != nil && !boxlite.IsNotFound(removeErr) {
+					// The native Box may still reference these volumes.
+					getOrCreateSpan.RecordError(err)
+					getOrCreateSpan.SetStatus(codes.Error, "Codex bind rollback failed")
+					getOrCreateSpan.End()
+					return "", "", fmt.Errorf("%w; remove new Box: %w", err, removeErr)
+				}
 			}
 		}
 		if err != nil {

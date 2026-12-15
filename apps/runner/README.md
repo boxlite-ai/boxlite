@@ -122,8 +122,14 @@ archive, executable, scripts and notices before publishing the release.
 The Runner binds the versioned directory at `/opt/boxlite/agents/codex`
 read-only for ordinary and privileged Boxes. It records the native Box ID
 outside the bind only on fresh creation. Adopting an existing Box cannot
-add this receipt. Missing provisioning permits ordinary Box creation but
-fails Codex requests before any guest script runs.
+add this receipt. If the Runner cannot save a required receipt, it fails
+creation and rolls back the new Box before starting it. Missing provisioning
+permits ordinary Box creation but fails Codex requests before any guest
+script runs.
+
+Recovery checks both managed mount destinations against user volumes before
+deleting the original Box. The replacement uses the releases selected during
+that check, even if the host switches its release links in the meantime.
 
 For example, `box.agents.create("codex")` on a fresh Box follows this path.
 

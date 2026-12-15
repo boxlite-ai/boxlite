@@ -124,7 +124,10 @@ or `turn.interrupt()` to request cancellation, then wait for the outcome.
 To resume, use `await box.agents.get(agent_id)` on the original Box.
 The `codex_` prefix selects the service. The native thread must exist in
 that Box. An empty thread may not survive a restart. A lost connection
-does not replay work. Look up an admitted turn by ID before retrying.
+does not replay work. If Codex does not acknowledge a Send within 30 seconds
+of dispatch, the adapter retires the connection. Get the agent again by ID
+to reconnect. The task may already have run. Check the turn by ID if known
+before deciding whether to send again.
 Replay cursors, idempotency keys, interactive approval requests and
 structured Send data are unsupported.
 

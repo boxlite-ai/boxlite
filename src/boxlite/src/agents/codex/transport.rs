@@ -11,7 +11,7 @@ use parking_lot::Mutex;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{broadcast, mpsc, oneshot};
-use tokio::time::timeout;
+use tokio::time::{Instant, sleep, timeout, timeout_at};
 use tokio_tungstenite::tungstenite::{
     Message, client::IntoClientRequest, protocol::WebSocketConfig,
 };
@@ -194,20 +194,29 @@ async fn drive<S: AsyncRead + AsyncWrite + Unpin>(
 ) {
     let mut pending: HashMap<u64, (&str, Reply)> = HashMap::new();
     let mut sequence = 0_u64;
+    // The caller may disappear after dispatch. Only the matching reply resolves
+    // admission. On expiry retire the socket, never replay the request.
+    let admission = sleep(TIMEOUT);
+    tokio::pin!(admission);
+    let mut awaiting_start = false;
     loop {
         let outgoing = tokio::select! {
+            _ = &mut admission, if awaiting_start => break,
             next = requests.recv() => {
                 let Some(Request { method, params, reply }) = next else { break };
                 if reply.is_closed() { continue; }
                 pending.retain(|_, (name, tx)| *name == "turn/start" || !tx.is_closed());
-                if method == "turn/start" && (activity.lock().active.is_some()
-                    || pending.values().any(|(name, _)| *name == "turn/start")) {
+                if method == "turn/start" && (activity.lock().active.is_some() || awaiting_start) {
                     let _ = reply.send(Err(invalid("previous turn still active or admission unknown")));
                     continue;
                 }
                 if pending.len() >= LIMIT {
                     let _ = reply.send(Err(exhausted()));
                     continue;
+                }
+                if method == "turn/start" {
+                    awaiting_start = true;
+                    admission.as_mut().reset(Instant::now() + TIMEOUT);
                 }
                 sequence += 1;
                 pending.insert(sequence, (method, reply));
@@ -243,6 +252,9 @@ async fn drive<S: AsyncRead + AsyncWrite + Unpin>(
                 } else {
                     let Some(id) = msg["id"].as_u64() else { break };
                     let Some((method, reply)) = pending.remove(&id) else { continue };
+                    if method == "turn/start" {
+                        awaiting_start = false;
+                    }
                     let result = response(method, msg);
                     if method == "turn/start" && let Ok(value) = &result {
                         let turn = &value["turn"];
@@ -257,8 +269,14 @@ async fn drive<S: AsyncRead + AsyncWrite + Unpin>(
                 }
             }
         };
+        // Backpressure on a later write must not extend the admission window.
+        let deadline = if awaiting_start {
+            admission.deadline()
+        } else {
+            Instant::now() + TIMEOUT
+        };
         if !matches!(
-            timeout(TIMEOUT, socket.send(Message::Text(outgoing.to_string()))).await,
+            timeout_at(deadline, socket.send(Message::Text(outgoing.to_string()))).await,
             Ok(Ok(()))
         ) {
             break;
