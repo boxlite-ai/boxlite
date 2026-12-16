@@ -447,10 +447,11 @@ async def test_filestore_volume_lifecycle_rules(rt, filestore_instance):
         await asyncio.to_thread(_wait_for_volume_deleted, volume_id)
 
         status, body = request_json("GET", _volumes_path())
-        assert status == 200 and body is not None, (
+        assert status == 200 and isinstance(body, dict), (
             f"listing volumes after deletion failed: HTTP {status}: {body}"
         )
-        assert volume_id not in {volume.get("id") for volume in body}, (
+        assert isinstance(body.get("volumes"), list), body
+        assert volume_id not in {volume["id"] for volume in body["volumes"]}, (
             f"deleted volume {volume_id} remains in the default list"
         )
 
