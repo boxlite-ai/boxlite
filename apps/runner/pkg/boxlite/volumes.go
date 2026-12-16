@@ -960,10 +960,6 @@ func (c *Client) runMount(ctx context.Context, mountKey string, cmd *exec.Cmd, m
 // the commands are context-bound. Running them cannot show that: mountpoint
 // and umount fail on an ordinary directory whatever the context says.
 func mountProbeCmd(ctx context.Context, path string) *exec.Cmd {
-	// Check the exact mount table entry even if the NFS root is stale.
-	if strings.HasPrefix(filepath.Base(path), filestoreMountPrefix) {
-		return exec.CommandContext(ctx, "findmnt", "--noheadings", "--raw", "--mountpoint", path, "--output", "TARGET")
-	}
 	return exec.CommandContext(ctx, "mountpoint", path)
 }
 
@@ -1037,8 +1033,7 @@ func (c *Client) isDirectoryMounted(ctx context.Context, path string) (bool, err
 	probeCtx, cancel := context.WithTimeout(ctx, volumeProbeTimeout)
 	defer cancel()
 
-	cmd := mountProbeCmd(probeCtx, path)
-	_, err := cmd.Output()
+	_, err := mountProbeCmd(probeCtx, path).Output()
 	if probeCtx.Err() != nil {
 		return false, fmt.Errorf("mount probe on %s did not complete: %w", path, probeCtx.Err())
 	}
@@ -1049,12 +1044,6 @@ func (c *Client) isDirectoryMounted(ctx context.Context, path string) (bool, err
 	// A non-zero exit is mountpoint's way of saying "not a mountpoint"; any
 	// other failure means we never got an answer.
 	var exitErr *exec.ExitError
-	if filepath.Base(cmd.Path) == "findmnt" {
-		if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 && len(exitErr.Stderr) == 0 {
-			return false, nil
-		}
-		return false, fmt.Errorf("findmnt probe on %s failed: %w", path, err)
-	}
 	if errors.As(err, &exitErr) {
 		return false, nil
 	}

@@ -86,7 +86,7 @@ on:
 # the newest pending run, so intermediate queued pushes are superseded.
 concurrency:
   # Unapproved PRs must not displace a pending run in the VM pool.
-  group: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name != github.repository || !contains(github.event.pull_request.labels.*.name, 'e2e-local')) && github.run_id || 'e2e-runner' }}
+  group: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name != github.repository || !contains(github.event.pull_request.labels.*.name, 'e2e-local')) && format('unapproved-{0}', github.run_id) || 'e2e-runner' }}
   cancel-in-progress: false
 
 # Only VM management jobs need id-token permissions.
@@ -501,7 +501,7 @@ jobs:
         run: |
           status=0
           if [[ '${{ steps.filestore.outcome }}' == failure ]]; then
-            grep -ioE 'cannot verify existing filestore|mount target mismatch|failed to (mount filestore|[[:alpha:]]+ filestore data directory)|VOLUME_[A-Z_]+|invalid argument|stale file handle|permission denied|still in flight|mount disappeared|not ready after mounting|already mounted|mount is ready|mounting filestore instance|volume mount record|cannot determine whether filestore|not a directory|file exists|no such file or directory|device or resource busy|operation not permitted' target/e2e/logs/runner.log | sort | uniq -c || true
+            grep -oE 'VOLUME_ROOT_INVALID: [a-z ]+ /tmp/boxlite-filestore-local-ganesha(: lstat /tmp/boxlite-filestore-local-ganesha: [a-z ]+| is a symlink or not a directory)?|VOLUME_[A-Z_]+: [a-z ]+|[Mm]ount is ready|[Mm]ounting filestore instance|[Ff]ailed to unmount directory|[Ss]tale file handle|[Ii]nvalid argument|[Ii]nput/output error|[Rr]emote I/O error|[Tt]ransport endpoint is not connected|[Pp]ermission denied' target/e2e/logs/runner.log | sort | uniq -c || true
             findmnt -rn -M /tmp/boxlite-filestore-local-ganesha -o FSTYPE,FSROOT || true
           fi
           make test:e2e:down || status=$?

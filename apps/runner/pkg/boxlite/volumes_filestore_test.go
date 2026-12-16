@@ -60,10 +60,6 @@ func installFakeMountpoint(t *testing.T, exitCode int) string {
 	if err := os.WriteFile(filepath.Join(binDir, "mountpoint"), []byte(script), 0755); err != nil {
 		t.Fatalf("failed to write fake mountpoint: %v", err)
 	}
-	findmnt := strings.Replace(script, `"$1"`, `"$4"`, 1)
-	if err := os.WriteFile(filepath.Join(binDir, "findmnt"), []byte(findmnt), 0755); err != nil {
-		t.Fatal(err)
-	}
 
 	t.Setenv("PATH", binDir)
 	t.Setenv("FAKE_MOUNTPOINT_LOG", logPath)
