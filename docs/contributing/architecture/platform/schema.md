@@ -541,18 +541,30 @@ create, start, checkpoint restore, stop, destroy — holds the soft delete off).
 | `volumes` | `jsonb` | array of `{ volumeId, mountPath }` |
 | `inboundEnabled` | `boolean` | default `false`; `true` lets the proxy serve exposed services under each tunnel's access policy (public: no sign-in; private: tunnel token or member) |
 | `outboundEnabled` | `boolean` | default `true`; `false` blocks all egress |
-| `outboundAllowNet` | `text[]` | nullable egress allowlist (hosts, wildcards, IPv4, CIDRs); null = full egress |
+| `outboundAllowNet` | `text[]` | nullable destination allowlist. A null or empty list leaves denials in effect. |
+| `outboundDenyNet` | `text[]` | nullable exclusions. Null preserves historical allow rules. An empty array marks port or IPv6 allows without exclusions. |
+| `warmPolicyClaimedAt` | `timestamptz(3)` | nullable reservation timestamp while a warm Box waits for the Runner to apply its outbound policy |
 | `authToken` | `character varying` | `nanoid(32)`, lowercased |
 | `daemonVersion` | `character varying` | nullable |
 | `createdAt` / `updatedAt` | `timestamptz` | |
 
-The network policy columns store the `/v1` NetworkSpec's `enabled` / `disabled`
-modes as booleans (`true` = `enabled`); the API converts `mode` strings at its
-edges, and its internal create input and the runner create, recover and
-network-settings bodies carry the same `outboundEnabled` / `outboundAllowNet`.
-The control-plane `Box` DTO reports them as `network.outbound {mode, allow_net}`
-and `network.inbound {mode, allow_net}`, the same `NetworkInfo` schema the `/v1`
-box read returns, and nothing else.
+**Network policy.** The control plane and `/v1` Box details map each enabled
+flag to `mode` (`enabled` or `disabled`). They return `network.inbound.allow_net`
+as `[]` and `network.outbound.allow_net` as the stored list or `[]` for null.
+They include `network.outbound.deny_net` whenever `outboundDenyNet` is non-null,
+including an empty array.
+
+With outbound enabled, a matching denial takes precedence over any allow.
+For example, a Box with a null allowlist and `deny_net: ["192.0.2.8:443"]`
+still blocks new connections to that address on port 443.
+
+**Warm Box reservation.** The `warm_policy_unassigned` constraint permits
+a non-null timestamp only for the unassigned organization
+(`00000000-0000-0000-0000-000000000000`). After Runner acknowledgment, the API
+checks the reservation, clears the timestamp, assigns the Box and stores the
+policy in one update. See
+[Cloud placement and recovery](../outbound-contract.md#cloud-placement-and-recovery)
+for expiration and retry behavior.
 
 **Unique:** `(organizationId, name)`.
 
