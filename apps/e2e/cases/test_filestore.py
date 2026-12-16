@@ -143,7 +143,7 @@ def _create_box_with_volume(
     }
     if name is not None:
         body["name"] = name
-    return request_json("POST", _boxes_path(), with_bounded_lifetime(body))
+    return request_json("POST", _boxes_path(), with_bounded_lifetime(body), timeout=60)
 
 
 def _skip_when_key_cannot_attach_volumes(status: int, body: Any) -> None:
@@ -157,15 +157,9 @@ def _skip_when_key_cannot_attach_volumes(status: int, body: Any) -> None:
 
 def _delete_box_by_name(name: str) -> None:
     """Remove a Box returned by either a successful or a refused create."""
-    status, body = request_json("GET", _boxes_path(f"/{name}"))
-    if status == 404:
-        return
-    assert status == 200 and body and body.get("box_id"), (
-        f"GET box {name} for cleanup failed: HTTP {status}: {body}"
-    )
-    status, body = request_json("DELETE", _boxes_path(f"/{body['box_id']}?force=true"))
+    status, body = request_json("DELETE", _boxes_path(f"/{name}?force=true"))
     assert 200 <= status < 300 or status == 404, (
-        f"DELETE box {body['box_id']} failed: HTTP {status}: {body}"
+        f"DELETE box {name} failed: HTTP {status}: {body}"
     )
 
 
