@@ -255,16 +255,29 @@ fn create_cow_disk(
             };
 
             let cow_disk_path = layout.disk_path();
+            let temp_path = temp_cow_disk_path(&cow_disk_path)?;
             let temp_disk = Qcow2Helper::create_cow_child_disk_unsynced(
                 base_disk_path,
                 BackingFormat::Raw,
-                &cow_disk_path,
+                &temp_path,
                 target_disk_size,
-            )?;
+            )
+            .inspect_err(|_| {
+                let _ = std::fs::remove_file(&temp_path);
+            })?;
+
+            std::fs::rename(&temp_path, &cow_disk_path).map_err(|e| {
+                BoxliteError::Storage(format!(
+                    "Failed to replace COW disk {} from {}: {}",
+                    cow_disk_path.display(),
+                    temp_path.display(),
+                    e
+                ))
+            })?;
 
             // Keep the COW disk across box restarts; delete it only when the box is removed.
-            let disk_path = temp_disk.leak(); // Prevent cleanup
-            let disk = Disk::new(disk_path, DiskFormat::Qcow2, true); // persistent=true
+            let _ = temp_disk.leak(); // Already moved to cow_disk_path
+            let disk = Disk::new(cow_disk_path.clone(), DiskFormat::Qcow2, true); // persistent=true
 
             tracing::info!(
                 cow_disk = %cow_disk_path.display(),
@@ -282,6 +295,28 @@ fn create_cow_disk(
             Err(BoxliteError::Internal("Merged mode not supported".into()))
         }
     }
+}
+
+fn temp_cow_disk_path(cow_disk_path: &std::path::Path) -> BoxliteResult<std::path::PathBuf> {
+    let parent = cow_disk_path.parent().ok_or_else(|| {
+        BoxliteError::Storage(format!(
+            "COW disk path has no parent directory: {}",
+            cow_disk_path.display()
+        ))
+    })?;
+    let file_name = cow_disk_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| {
+            BoxliteError::Storage(format!(
+                "Invalid COW disk file name: {}",
+                cow_disk_path.display()
+            ))
+        })?;
+    Ok(parent.join(format!(
+        ".{file_name}.rebuild-{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    )))
 }
 
 /// Apply entrypoint, CMD, user, and working directory overrides to the

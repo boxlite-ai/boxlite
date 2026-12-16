@@ -1,17 +1,96 @@
-//! Restore receipt ownership and lifecycle fencing.
-use super::{CLAIMED, READY, Token, directory, invalid, regular};
-use crate::runtime::layout::BoxFilesystemLayout;
-use crate::util::PidRecord;
-use boxlite_shared::errors::BoxliteResult;
-use std::path::Path;
+//! Single-use delivery authority. Only a direct child can be represented by
+//! this record. Older claims carry no process-tree evidence and stay fenced.
+use super::*;
 
-#[derive(serde::Deserialize)]
+struct Generation {
+    path: PathBuf,
+    file: File,
+    len: u64,
+    modified: SystemTime,
+}
+
+pub(crate) struct VerifiedRestore(Vec<Generation>);
+
+impl VerifiedRestore {
+    pub(super) fn pin(layout: &BoxFilesystemLayout) -> BoxliteResult<Self> {
+        let dir = layout.checkpoint_dir();
+        if RestoreOwner::read(layout.root())? != RestoreOwner::Ready {
+            return Err(invalid());
+        }
+        let mut files = Vec::new();
+        for path in [
+            dir.join(READY),
+            dir.join(VMSTATE_FILENAME),
+            dir.join(GUEST_ROOTFS_FILENAME),
+            layout.disk_path(),
+        ] {
+            let file = regular(&path)?;
+            let metadata = file.metadata()?;
+            files.push(Generation {
+                path,
+                file,
+                len: metadata.len(),
+                modified: metadata.modified()?,
+            });
+        }
+        Ok(Self(files))
+    }
+
+    pub(super) fn check(&self) -> BoxliteResult<()> {
+        for generation in &self.0 {
+            let current = regular(&generation.path)?;
+            let metadata = current.metadata()?;
+            if identity(&current)? != identity(&generation.file)?
+                || metadata.len() != generation.len
+                || metadata.modified()? != generation.modified
+            {
+                return Err(invalid());
+            }
+        }
+        Ok(())
+    }
+
+    /// Called synchronously with an open, still empty config pipe. The
+    /// no-clobber claim takes precedence over READY, even after a DB failure.
+    pub(crate) fn deliver(
+        self,
+        layout: &BoxFilesystemLayout,
+        disks: LaunchDisks,
+        pid: u32,
+    ) -> BoxliteResult<RunningDisks> {
+        let dir = layout.checkpoint_dir();
+        directory(&dir)?;
+        self.check()?;
+        if disks.guest != dir.join(GUEST_ROOTFS_FILENAME) || !disks.bases.is_empty() {
+            return Err(invalid());
+        }
+        let running = disks.bind(layout, pid)?;
+        let tmp = tempfile::NamedTempFile::new_in(&dir)?;
+        serde_json::to_writer(tmp.as_file(), &running.claim()).map_err(|_| invalid())?;
+        tmp.as_file().sync_all()?;
+        tmp.persist_noclobber(dir.join(CLAIMED))
+            .map_err(|e| e.error)?;
+        File::open(dir)?.sync_all()?;
+        Ok(running)
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
 enum Claim {
     DirectV1 {
         #[allow(dead_code, reason = "verified by RunningDisks::confirm in later PR")]
         run: Token,
         process: PidRecord,
     },
+}
+
+impl RunningDisks {
+    fn claim(&self) -> Claim {
+        Claim::DirectV1 {
+            run: self.disks.run,
+            process: self.record,
+        }
+    }
 }
 
 fn read_claim(dir: &Path) -> BoxliteResult<Claim> {
