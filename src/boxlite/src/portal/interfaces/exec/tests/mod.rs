@@ -363,6 +363,27 @@ async fn wait_rpc_failure_returns_error_without_terminal_result() {
 }
 
 #[tokio::test]
+async fn wait_returns_shutdown_sentinel_when_cancelled_concurrently_with_unavailable_rpc() {
+    for _ in 0..16 {
+        let mut fixture = RpcFixture::new().await;
+        let shutdown = CancellationToken::new();
+        let execution = fixture
+            .interface
+            .control_existing("shutdown-race", shutdown.clone());
+        let call = fixture.next_wait().await;
+
+        shutdown.cancel();
+        let _ = call.result.send(Err(Status::unavailable("VM stopped")));
+
+        let result = within_deadline(execution.wait())
+            .await
+            .expect("cancelled Wait RPC returning Unavailable must yield shutdown sentinel");
+        assert_eq!(result.exit_code, -1);
+        assert_eq!(result.error_message, None);
+    }
+}
+
+#[tokio::test]
 async fn wait_shutdown_preserves_exit_file_fallback_status() {
     let mut fixture = RpcFixture::new().await;
     let shutdown = CancellationToken::new();

@@ -526,12 +526,24 @@ impl ExecProtocol {
                     }
                 },
                 Ok(None) => {
+                    if shutdown_token.is_cancelled() {
+                        if !exit_seen {
+                            Self::send_shutdown_result(&result_tx);
+                        }
+                        break (None, false);
+                    }
                     break (
                         Some("ExecStream ended without a final exit frame".into()),
                         true,
                     );
                 }
                 Err(error) => {
+                    if shutdown_token.is_cancelled() {
+                        if !exit_seen {
+                            Self::send_shutdown_result(&result_tx);
+                        }
+                        break (None, false);
+                    }
                     // Unimplemented after Started is a protocol error, not a reset.
                     break (
                         Some(format!("ExecStream failed: {error}")),
@@ -792,7 +804,11 @@ impl ExecProtocol {
                 let _ = result_tx.send(Self::map_wait_response(resp.into_inner()));
             }
             Err(error) => {
-                tracing::warn!(%execution_id, %error, "Wait failed");
+                if shutdown_token.is_cancelled() {
+                    Self::send_shutdown_result(&result_tx);
+                } else {
+                    tracing::warn!(%execution_id, %error, "Wait failed");
+                }
             }
         }
     }

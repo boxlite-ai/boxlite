@@ -42,9 +42,12 @@ impl VmmHandler for DummyVmmHandler {
 }
 
 type ExecFrame = Result<ExecStreamResponse, Status>;
+type WaitResponder = tokio::sync::oneshot::Sender<Result<WaitResponse, Status>>;
 
 struct MockExecService {
     streams: mpsc::UnboundedSender<mpsc::UnboundedSender<ExecFrame>>,
+    wait_entered: mpsc::UnboundedSender<String>,
+    wait_responders: mpsc::UnboundedSender<WaitResponder>,
 }
 
 #[tonic::async_trait]
@@ -93,8 +96,15 @@ impl ExecutionService for MockExecService {
         Err(Status::unimplemented("not used"))
     }
 
-    async fn wait(&self, _: Request<WaitRequest>) -> Result<Response<WaitResponse>, Status> {
-        // Keep wait pending if called after stream disconnect.
+    async fn wait(&self, req: Request<WaitRequest>) -> Result<Response<WaitResponse>, Status> {
+        let _ = self.wait_entered.send(req.into_inner().execution_id);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        if self.wait_responders.send(tx).is_ok()
+            && let Ok(outcome) = rx.await
+        {
+            return outcome.map(Response::new);
+        }
+        // Keep wait pending if called after stream disconnect without a responder.
         std::future::pending::<()>().await;
         unreachable!()
     }
@@ -115,6 +125,8 @@ fn spawn_mock_exec_server(
     socket_path: &Path,
 ) -> (
     mpsc::UnboundedReceiver<mpsc::UnboundedSender<ExecFrame>>,
+    mpsc::UnboundedReceiver<String>,
+    mpsc::UnboundedReceiver<WaitResponder>,
     JoinHandle<()>,
 ) {
     if let Some(parent) = socket_path.parent() {
@@ -129,24 +141,30 @@ fn spawn_mock_exec_server(
         Some((item, listener))
     });
     let (streams_tx, streams_rx) = mpsc::unbounded_channel();
+    let (wait_entered_tx, wait_entered_rx) = mpsc::unbounded_channel();
+    let (wait_responders_tx, wait_responders_rx) = mpsc::unbounded_channel();
     let server = tokio::spawn(async move {
         let _ = tonic::transport::Server::builder()
             .add_service(ExecutionServer::new(MockExecService {
                 streams: streams_tx,
+                wait_entered: wait_entered_tx,
+                wait_responders: wait_responders_tx,
             }))
             .serve_with_incoming(incoming)
             .await;
     });
-    (streams_rx, server)
+    (streams_rx, wait_entered_rx, wait_responders_rx, server)
 }
 
-async fn setup_running_box_with_mock_exec(
+async fn setup_running_box_with_mock_exec_and_wait_control(
     home: &TempDir,
 ) -> (
     Arc<RuntimeImpl>,
     LiteBox,
     BoxID,
     mpsc::UnboundedReceiver<mpsc::UnboundedSender<ExecFrame>>,
+    mpsc::UnboundedReceiver<String>,
+    mpsc::UnboundedReceiver<WaitResponder>,
     JoinHandle<()>,
 ) {
     let runtime = RuntimeImpl::new_for_test(BoxliteOptions {
@@ -172,7 +190,8 @@ async fn setup_running_box_with_mock_exec(
         .expect("created box must be cached");
 
     let sock_path = box_impl.config.box_home.join("exec.sock");
-    let (streams_rx, server) = spawn_mock_exec_server(&sock_path);
+    let (streams_rx, wait_entered_rx, wait_responders_rx, server) =
+        spawn_mock_exec_server(&sock_path);
 
     {
         let mut state = box_impl.state.write();
@@ -198,6 +217,43 @@ async fn setup_running_box_with_mock_exec(
     );
     assert!(box_impl.set_live_for_test(live));
 
+    (
+        runtime,
+        handle,
+        box_id,
+        streams_rx,
+        wait_entered_rx,
+        wait_responders_rx,
+        server,
+    )
+}
+
+async fn setup_running_box_with_mock_exec_and_wait_signal(
+    home: &TempDir,
+) -> (
+    Arc<RuntimeImpl>,
+    LiteBox,
+    BoxID,
+    mpsc::UnboundedReceiver<mpsc::UnboundedSender<ExecFrame>>,
+    mpsc::UnboundedReceiver<String>,
+    JoinHandle<()>,
+) {
+    let (runtime, handle, box_id, streams_rx, wait_entered_rx, _wait_responders_rx, server) =
+        setup_running_box_with_mock_exec_and_wait_control(home).await;
+    (runtime, handle, box_id, streams_rx, wait_entered_rx, server)
+}
+
+async fn setup_running_box_with_mock_exec(
+    home: &TempDir,
+) -> (
+    Arc<RuntimeImpl>,
+    LiteBox,
+    BoxID,
+    mpsc::UnboundedReceiver<mpsc::UnboundedSender<ExecFrame>>,
+    JoinHandle<()>,
+) {
+    let (runtime, handle, box_id, streams_rx, _wait_entered_rx, server) =
+        setup_running_box_with_mock_exec_and_wait_signal(home).await;
     (runtime, handle, box_id, streams_rx, server)
 }
 
@@ -563,4 +619,285 @@ async fn non_force_remove_after_db_delete_does_not_steal_force_remove_exec_token
         .unwrap();
     assert_eq!(result.exit_code, -1);
     assert_eq!(result.error_message, None);
+}
+
+#[tokio::test]
+async fn get_does_not_resurrect_box_removed_between_db_lookup_and_cache_insert() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let home = TempDir::new_in("/tmp").unwrap();
+    let runtime = RuntimeImpl::new_for_test(BoxliteOptions {
+        home_dir: home.path().to_owned(),
+        ..Default::default()
+    })
+    .unwrap();
+
+    let name = "p1-concurrent-remove-target";
+    let handle = runtime
+        .create(
+            BoxOptions {
+                auto_delete: Some(0),
+                ..Default::default()
+            },
+            Some(name.to_string()),
+        )
+        .await
+        .unwrap();
+    let box_id = handle.id().clone();
+    drop(handle);
+
+    assert!(
+        runtime.cached_box_impl(&box_id).is_none(),
+        "box must only exist in DB before get()"
+    );
+
+    let removed_once = Arc::new(AtomicBool::new(false));
+    let runtime_for_hook = Arc::clone(&runtime);
+    let box_id_for_hook = box_id.clone();
+    let removed_flag = Arc::clone(&removed_once);
+
+    let fetched = runtime
+        .get_with_post_lookup_hook(box_id.as_str(), move || {
+            let runtime = Arc::clone(&runtime_for_hook);
+            let box_id = box_id_for_hook.clone();
+            let removed_flag = Arc::clone(&removed_flag);
+            async move {
+                if !removed_flag.swap(true, Ordering::SeqCst) {
+                    runtime.remove(box_id.as_str(), true).unwrap();
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+    assert!(
+        fetched.is_none(),
+        "get() must return None when the box is removed after DB lookup"
+    );
+    assert!(!runtime.exists(box_id.as_str()).await.unwrap());
+    assert!(!runtime.exists(name).await.unwrap());
+    assert!(
+        !runtime
+            .sync_state
+            .read()
+            .unwrap()
+            .box_exec_tokens
+            .contains_key(&box_id),
+        "box_exec_tokens must not retain a token for a removed box"
+    );
+
+    let recreated = runtime
+        .create(
+            BoxOptions {
+                auto_delete: Some(0),
+                ..Default::default()
+            },
+            Some(name.to_string()),
+        )
+        .await
+        .unwrap();
+    assert_ne!(recreated.id(), &box_id);
+
+    let rows = runtime.box_manager.all_box_configs().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(&rows[0].id, recreated.id());
+
+    drop(recreated);
+    runtime.remove_box(&rows[0].id, true).unwrap();
+}
+
+#[tokio::test]
+async fn get_retries_and_returns_target_when_unrelated_box_is_removed_during_lookup() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let home = TempDir::new_in("/tmp").unwrap();
+    let runtime = RuntimeImpl::new_for_test(BoxliteOptions {
+        home_dir: home.path().to_owned(),
+        ..Default::default()
+    })
+    .unwrap();
+
+    let target = runtime
+        .create(
+            BoxOptions {
+                auto_delete: Some(0),
+                ..Default::default()
+            },
+            Some("p1-target-box".to_string()),
+        )
+        .await
+        .unwrap();
+    let target_id = target.id().clone();
+    drop(target);
+
+    let unrelated = runtime
+        .create(
+            BoxOptions {
+                auto_delete: Some(0),
+                ..Default::default()
+            },
+            Some("p1-unrelated-box".to_string()),
+        )
+        .await
+        .unwrap();
+    let unrelated_id = unrelated.id().clone();
+    drop(unrelated);
+
+    let removed_once = Arc::new(AtomicBool::new(false));
+    let runtime_for_hook = Arc::clone(&runtime);
+    let unrelated_for_hook = unrelated_id.clone();
+    let removed_flag = Arc::clone(&removed_once);
+
+    let fetched = runtime
+        .get_with_post_lookup_hook(target_id.as_str(), move || {
+            let runtime = Arc::clone(&runtime_for_hook);
+            let unrelated_id = unrelated_for_hook.clone();
+            let removed_flag = Arc::clone(&removed_flag);
+            async move {
+                if !removed_flag.swap(true, Ordering::SeqCst) {
+                    runtime.remove(unrelated_id.as_str(), true).unwrap();
+                }
+            }
+        })
+        .await
+        .unwrap()
+        .expect("get() must retry and return the surviving target box");
+
+    assert_eq!(fetched.id(), &target_id);
+    assert!(!runtime.exists(unrelated_id.as_str()).await.unwrap());
+
+    drop(fetched);
+    runtime.remove_box(&target_id, true).unwrap();
+}
+
+#[tokio::test]
+async fn force_remove_cancels_pending_recovery_wait_rpc() {
+    let home = TempDir::new_in("/tmp").unwrap();
+    let (runtime, handle, box_id, mut streams_rx, mut wait_entered_rx, server) =
+        setup_running_box_with_mock_exec_and_wait_signal(&home).await;
+
+    let execution_id = "exec-pending-recovery-wait";
+    let exec_fut = handle.exec(BoxCommand::new("sleep").arg("3600"));
+    let (execution, frames) = tokio::join!(exec_fut, async {
+        let frames = streams_rx.recv().await.unwrap();
+        send_started(&frames, execution_id);
+        frames
+    });
+    let execution = execution.unwrap();
+    let wait_task = tokio::spawn(async move { execution.wait().await });
+
+    // Close only the active stream while keeping the mock server alive so execution.wait()
+    // falls back to the recovery Wait RPC.
+    drop(frames);
+    let entered_id = tokio::time::timeout(Duration::from_secs(2), wait_entered_rx.recv())
+        .await
+        .expect("recovery Wait RPC should enter MockExecService::wait")
+        .expect("wait_entered channel should yield execution_id");
+    assert_eq!(entered_id, execution_id);
+
+    runtime.remove_box(&box_id, true).unwrap();
+
+    let result = tokio::time::timeout(Duration::from_secs(2), wait_task)
+        .await
+        .expect("exec.wait() must cancel pending recovery Wait RPC on force remove")
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.exit_code, -1);
+    assert_eq!(result.error_message, None);
+
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn force_remove_cancels_exec_token_before_vm_stop_causes_wait_unavailable() {
+    let home = TempDir::new_in("/tmp").unwrap();
+    let (
+        runtime,
+        handle,
+        box_id,
+        mut streams_rx,
+        mut wait_entered_rx,
+        mut wait_responders_rx,
+        server,
+    ) = setup_running_box_with_mock_exec_and_wait_control(&home).await;
+
+    let execution_id = "exec-p2-vm-stop-unavailable";
+    let exec_fut = handle.exec(BoxCommand::new("sleep").arg("3600"));
+    let (execution, frames) = tokio::join!(exec_fut, async {
+        let frames = streams_rx.recv().await.unwrap();
+        send_started(&frames, execution_id);
+        frames
+    });
+    let execution = execution.unwrap();
+    let (wait_done_tx, wait_done_rx) = std::sync::mpsc::channel();
+    let wait_task = tokio::spawn(async move {
+        let result = execution.wait().await;
+        let _ = wait_done_tx.send(result.is_ok());
+        (execution, result)
+    });
+
+    // Close the stream so execution.wait() enters the recovery Wait RPC.
+    drop(frames);
+    let entered_id = tokio::time::timeout(Duration::from_secs(2), wait_entered_rx.recv())
+        .await
+        .expect("recovery Wait RPC should enter MockExecService::wait")
+        .expect("wait_entered channel should yield execution_id");
+    assert_eq!(entered_id, execution_id);
+    let mut wait_responder = Some(
+        tokio::time::timeout(Duration::from_secs(2), wait_responders_rx.recv())
+            .await
+            .expect("wait_responders should yield responder")
+            .expect("wait_responders channel should remain open"),
+    );
+
+    // Simulate VM stop tearing down the guest transport with Status::unavailable
+    // BEFORE box_manager.remove_box() / finish_removed_box_state() runs.
+    let runtime_for_hook = Arc::clone(&runtime);
+    let box_id_for_hook = box_id.clone();
+    runtime
+        .remove_box_with_post_stop_hook(&box_id, true, move || {
+            assert!(
+                !runtime_for_hook
+                    .sync_state
+                    .read()
+                    .unwrap()
+                    .box_exec_tokens
+                    .contains_key(&box_id_for_hook),
+                "force remove must remove box_exec_tokens entry before VM stop"
+            );
+            assert!(
+                runtime_for_hook.cached_box_impl(&box_id_for_hook).is_none(),
+                "force remove must evict cached BoxImpl before VM stop"
+            );
+            if let Some(responder) = wait_responder.take() {
+                let _ = responder.send(Err(Status::unavailable("VM stopped")));
+            }
+            let wait_succeeded = wait_done_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("execution.wait() must complete during post_stop before DB removal");
+            assert!(
+                wait_succeeded,
+                "execution.wait() must succeed with shutdown sentinel during post_stop"
+            );
+        })
+        .unwrap();
+
+    let (execution, first_result) = tokio::time::timeout(Duration::from_secs(2), wait_task)
+        .await
+        .expect("exec.wait() must complete without hanging")
+        .unwrap();
+    let first_result = first_result.expect(
+        "force remove must cancel exec token before VM stop so Unavailable does not cache Internal error",
+    );
+    assert_eq!(first_result.exit_code, -1);
+    assert_eq!(first_result.error_message, None);
+
+    let cached_result = execution
+        .wait()
+        .await
+        .expect("subsequent execution.wait() must not return a cached Internal error");
+    assert_eq!(cached_result.exit_code, -1);
+    assert_eq!(cached_result.error_message, None);
+
+    server.abort();
 }
