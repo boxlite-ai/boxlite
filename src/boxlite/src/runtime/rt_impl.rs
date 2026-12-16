@@ -16,7 +16,7 @@ use crate::runtime::types::{BoxInfo, BoxState, BoxStatus, ContainerID};
 use crate::vmm::controller::{ShimHandler, VmmHandler};
 use boxlite_shared::{BoxliteError, BoxliteResult};
 use chrono::Utc;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock, Weak};
 use tokio::sync::OnceCell;
@@ -203,7 +203,12 @@ pub struct SynchronizedState {
     /// box's cache entry and execution token are cleared, used to detect removals
     /// that raced with an unlocked DB lookup.
     removal_epoch: u64,
+    /// Bounded history of `(removal_epoch, BoxID)` pairs for recent removals so
+    /// unrelated removals do not force DB lookup retries.
+    recent_removals: VecDeque<(u64, BoxID)>,
 }
+
+const MAX_RECENT_REMOVALS: usize = 256;
 
 /// Headroom `ImageDiskManager` reserves in every image disk it builds, for
 /// the `boxlite-guest` binary `GuestRootfsManager` injects into a copy of it
@@ -401,6 +406,7 @@ impl RuntimeImpl {
                 active_boxes_by_name: HashMap::new(),
                 box_exec_tokens: HashMap::new(),
                 removal_epoch: 0,
+                recent_removals: VecDeque::new(),
             }),
             watchers: Default::default(),
             box_manager,
@@ -449,7 +455,26 @@ impl RuntimeImpl {
         options: BoxOptions,
         name: Option<String>,
     ) -> BoxliteResult<LiteBox> {
-        let (litebox, _created) = self.create_inner(options, name, false).await?;
+        let (litebox, _created) = self
+            .create_inner(options, name, false, |_| std::future::ready(()))
+            .await?;
+        Ok(litebox)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn create_with_post_persist_hook<F, Fut>(
+        self: &Arc<Self>,
+        options: BoxOptions,
+        name: Option<String>,
+        post_persist: F,
+    ) -> BoxliteResult<LiteBox>
+    where
+        F: FnMut(&BoxID) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        let (litebox, _created) = self
+            .create_inner(options, name, false, post_persist)
+            .await?;
         Ok(litebox)
     }
 
@@ -466,7 +491,8 @@ impl RuntimeImpl {
         options: BoxOptions,
         name: Option<String>,
     ) -> BoxliteResult<(LiteBox, bool)> {
-        self.create_inner(options, name, true).await
+        self.create_inner(options, name, true, |_| std::future::ready(()))
+            .await
     }
 
     /// Import a box from a `.boxlite` archive.
@@ -491,12 +517,17 @@ impl RuntimeImpl {
     /// When `reuse_existing` is false, returns an error if a box with the same
     /// name already exists (standard create behavior). When true, returns the
     /// existing box with `created=false`.
-    async fn create_inner(
+    async fn create_inner<F, Fut>(
         self: &Arc<Self>,
         options: BoxOptions,
         name: Option<String>,
         reuse_existing: bool,
-    ) -> BoxliteResult<(LiteBox, bool)> {
+        mut post_persist: F,
+    ) -> BoxliteResult<(LiteBox, bool)>
+    where
+        F: FnMut(&BoxID) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
         // Check if runtime has been shut down
         if self.shutdown_token.is_cancelled() {
             return Err(BoxliteError::Stopped(
@@ -545,6 +576,8 @@ impl RuntimeImpl {
             // Initialize box variables with defaults
             let (mut config, mut state) = self.init_box_variables(&options, name.clone());
 
+            let mut persist_epoch = self.sync_state.read().unwrap().removal_epoch;
+
             // Persist Configured state only after both lock namespaces are allocated.
             // Persisting a new box also registers its selected volume holders.
             // Clone/import re-registers volume holders before the new box persists.
@@ -590,10 +623,27 @@ impl RuntimeImpl {
                 "Created box with Configured status"
             );
 
+            post_persist(&config.id).await;
+
             // Create LiteBox handle with shared BoxImpl
-            // This also checks in-memory cache for duplicate names
+            // This also checks in-memory cache for duplicate names, while guarding
+            // against a concurrent removal between persist and cache insertion.
             let box_id = config.id.clone();
-            let (box_impl, inserted) = self.get_or_create_box_impl(config, state);
+            let (box_impl, inserted) = loop {
+                match self.try_get_or_create_box_impl_if_epoch(config, state, persist_epoch) {
+                    Some(pair) => break pair,
+                    None => {
+                        persist_epoch = self.sync_state.read().unwrap().removal_epoch;
+                        let Some((fresh_config, fresh_state)) =
+                            self.box_manager.box_by_id(&box_id)?
+                        else {
+                            return Err(BoxliteError::NotFound(box_id.to_string()));
+                        };
+                        config = fresh_config;
+                        state = fresh_state;
+                    }
+                }
+            };
             if !inserted && box_impl.id() != &box_id {
                 return Err(BoxliteError::InvalidArgument(
                     "box with this name already exists".into(),
@@ -2188,8 +2238,20 @@ impl RuntimeImpl {
         expected_epoch: u64,
     ) -> Option<(SharedBoxImpl, bool)> {
         let mut sync = self.sync_state.write().unwrap();
-        if sync.removal_epoch != expected_epoch {
-            return None;
+        let delta = sync.removal_epoch.wrapping_sub(expected_epoch);
+        if delta != 0 {
+            if delta > sync.recent_removals.len() as u64 {
+                return None;
+            }
+            if sync
+                .recent_removals
+                .iter()
+                .rev()
+                .take(delta as usize)
+                .any(|(_, removed_id)| removed_id == &config.id)
+            {
+                return None;
+            }
         }
         Some(self.get_or_create_box_impl_locked(&mut sync, config, state))
     }
@@ -2222,7 +2284,13 @@ impl RuntimeImpl {
             if let Some(name) = box_name {
                 sync.active_boxes_by_name.remove(name);
             }
-            sync.removal_epoch = sync.removal_epoch.wrapping_add(1);
+            let removal_epoch = sync.removal_epoch.wrapping_add(1);
+            sync.removal_epoch = removal_epoch;
+            if sync.recent_removals.len() == MAX_RECENT_REMOVALS {
+                sync.recent_removals.pop_front();
+            }
+            sync.recent_removals
+                .push_back((removal_epoch, box_id.clone()));
             sync.box_exec_tokens.remove(box_id)
         };
         tracing::trace!(box_id = %box_id, name = ?box_name, "Invalidated BoxImpl cache");
@@ -4360,6 +4428,7 @@ mod tests {
                 },
                 Some("test-box".into()),
                 false,
+                |_| std::future::ready(()),
             )
             .await;
 

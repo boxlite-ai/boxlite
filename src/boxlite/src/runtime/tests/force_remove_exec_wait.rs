@@ -708,7 +708,7 @@ async fn get_does_not_resurrect_box_removed_between_db_lookup_and_cache_insert()
 
 #[tokio::test]
 async fn get_retries_and_returns_target_when_unrelated_box_is_removed_during_lookup() {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     let home = TempDir::new_in("/tmp").unwrap();
     let runtime = RuntimeImpl::new_for_test(BoxliteOptions {
@@ -730,41 +730,53 @@ async fn get_retries_and_returns_target_when_unrelated_box_is_removed_during_loo
     let target_id = target.id().clone();
     drop(target);
 
-    let unrelated = runtime
-        .create(
-            BoxOptions {
-                auto_delete: Some(0),
-                ..Default::default()
-            },
-            Some("p1-unrelated-box".to_string()),
-        )
-        .await
-        .unwrap();
-    let unrelated_id = unrelated.id().clone();
-    drop(unrelated);
+    let mut unrelated_ids = Vec::with_capacity(32);
+    for idx in 0..32 {
+        let unrelated = runtime
+            .create(
+                BoxOptions {
+                    auto_delete: Some(0),
+                    ..Default::default()
+                },
+                Some(format!("p1-unrelated-box-{idx}")),
+            )
+            .await
+            .unwrap();
+        unrelated_ids.push(unrelated.id().clone());
+        drop(unrelated);
+    }
 
-    let removed_once = Arc::new(AtomicBool::new(false));
+    let lookup_calls = Arc::new(AtomicUsize::new(0));
     let runtime_for_hook = Arc::clone(&runtime);
-    let unrelated_for_hook = unrelated_id.clone();
-    let removed_flag = Arc::clone(&removed_once);
+    let unrelated_for_hook = unrelated_ids.clone();
+    let calls_for_hook = Arc::clone(&lookup_calls);
 
     let fetched = runtime
         .get_with_post_lookup_hook(target_id.as_str(), move || {
             let runtime = Arc::clone(&runtime_for_hook);
-            let unrelated_id = unrelated_for_hook.clone();
-            let removed_flag = Arc::clone(&removed_flag);
+            let unrelated_ids = unrelated_for_hook.clone();
+            let calls = Arc::clone(&calls_for_hook);
             async move {
-                if !removed_flag.swap(true, Ordering::SeqCst) {
-                    runtime.remove(unrelated_id.as_str(), true).unwrap();
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    for unrelated_id in unrelated_ids {
+                        runtime.remove(unrelated_id.as_str(), true).unwrap();
+                    }
                 }
             }
         })
         .await
         .unwrap()
-        .expect("get() must retry and return the surviving target box");
+        .expect("get() must return the surviving target box");
 
     assert_eq!(fetched.id(), &target_id);
-    assert!(!runtime.exists(unrelated_id.as_str()).await.unwrap());
+    assert_eq!(
+        lookup_calls.load(Ordering::SeqCst),
+        1,
+        "unrelated removals must not force get() to retry DB lookup"
+    );
+    for unrelated_id in unrelated_ids {
+        assert!(!runtime.exists(unrelated_id.as_str()).await.unwrap());
+    }
 
     drop(fetched);
     runtime.remove_box(&target_id, true).unwrap();
@@ -1162,4 +1174,209 @@ async fn attach_rechecks_exec_token_under_lifecycle_lock_before_implicit_boot() 
     drop(box_impl);
     drop(handle);
     runtime.remove_box(&box_id, true).unwrap();
+}
+
+#[tokio::test]
+async fn create_does_not_resurrect_box_removed_between_persist_and_cache_insert() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let home = TempDir::new_in("/tmp").unwrap();
+    let runtime = RuntimeImpl::new_for_test(BoxliteOptions {
+        home_dir: home.path().to_owned(),
+        ..Default::default()
+    })
+    .unwrap();
+
+    let name = "demo";
+    let removed_once = Arc::new(AtomicBool::new(false));
+    let removed_id_slot: Arc<Mutex<Option<BoxID>>> = Arc::new(Mutex::new(None));
+    let runtime_for_hook = Arc::clone(&runtime);
+    let removed_flag = Arc::clone(&removed_once);
+    let removed_id_for_hook = Arc::clone(&removed_id_slot);
+
+    let err = runtime
+        .create_with_post_persist_hook(
+            BoxOptions {
+                auto_delete: Some(0),
+                ..Default::default()
+            },
+            Some(name.to_string()),
+            move |box_id| {
+                let runtime = Arc::clone(&runtime_for_hook);
+                let removed_flag = Arc::clone(&removed_flag);
+                let removed_id_slot = Arc::clone(&removed_id_for_hook);
+                let box_id = box_id.clone();
+                async move {
+                    if !removed_flag.swap(true, Ordering::SeqCst) {
+                        *removed_id_slot.lock().unwrap() = Some(box_id);
+                        runtime.remove(name, true).unwrap();
+                    }
+                }
+            },
+        )
+        .await
+        .err()
+        .expect(
+            "create() must return NotFound when box is removed between persist and cache insert",
+        );
+
+    assert!(
+        matches!(err, BoxliteError::NotFound(_)),
+        "expected NotFound error, got: {err:?}"
+    );
+
+    let removed_id = removed_id_slot
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("post_persist hook must have recorded removed box ID");
+    assert!(!runtime.exists(name).await.unwrap());
+    assert!(!runtime.exists(removed_id.as_str()).await.unwrap());
+    assert!(
+        !runtime
+            .sync_state
+            .read()
+            .unwrap()
+            .box_exec_tokens
+            .contains_key(&removed_id),
+        "box_exec_tokens must not retain a token for a box removed before cache insert"
+    );
+    assert!(runtime.cached_box_impl(&removed_id).is_none());
+
+    let recreated = runtime
+        .create(
+            BoxOptions {
+                auto_delete: Some(0),
+                ..Default::default()
+            },
+            Some(name.to_string()),
+        )
+        .await
+        .unwrap();
+    assert_ne!(recreated.id(), &removed_id);
+
+    let rows = runtime.box_manager.all_box_configs().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(&rows[0].id, recreated.id());
+
+    drop(recreated);
+    runtime.remove_box(&rows[0].id, true).unwrap();
+}
+
+#[tokio::test]
+async fn force_remove_post_teardown_db_delete_failure_cancels_wait_without_poisoning_tokens() {
+    let home = TempDir::new_in("/tmp").unwrap();
+    let (runtime, handle, box_id, mut streams_rx, server) =
+        setup_running_box_with_mock_exec(&home).await;
+
+    let exec_fut = handle.exec(BoxCommand::new("sleep").arg("3600"));
+    let (execution, frames) = tokio::join!(exec_fut, async {
+        let frames = streams_rx.recv().await.unwrap();
+        send_started(&frames, "exec-db-delete-failure");
+        frames
+    });
+    let execution = execution.unwrap();
+    let wait_task = tokio::spawn(async move { execution.wait().await });
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    server.abort();
+    drop(frames);
+
+    runtime
+        .box_manager
+        .db()
+        .conn()
+        .execute_batch(
+            "CREATE TRIGGER fail_box_delete BEFORE DELETE ON box_config
+             BEGIN
+                 SELECT RAISE(ABORT, 'injected delete failure');
+             END;",
+        )
+        .unwrap();
+
+    let err = runtime.remove_box(&box_id, true).unwrap_err();
+    assert!(
+        matches!(err, BoxliteError::Database(_)),
+        "expected Database error from injected trigger, got: {err:?}"
+    );
+
+    // 1. In-flight execution.wait() must have returned promptly with shutdown sentinel.
+    let result = tokio::time::timeout(Duration::from_secs(2), wait_task)
+        .await
+        .expect("exec.wait() must complete promptly even when post-teardown DB delete fails")
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.exit_code, -1);
+    assert_eq!(result.error_message, None);
+
+    // 2. DB row is saved as Stopped, exec token removed, and cache invalidated.
+    assert_eq!(
+        runtime
+            .box_manager
+            .box_by_id(&box_id)
+            .unwrap()
+            .unwrap()
+            .1
+            .status,
+        BoxStatus::Stopped
+    );
+    assert!(
+        !runtime
+            .sync_state
+            .read()
+            .unwrap()
+            .box_exec_tokens
+            .contains_key(&box_id),
+        "box_exec_tokens must be evicted even when DB delete fails"
+    );
+    assert!(runtime.cached_box_impl(&box_id).is_none());
+
+    // 4. Old handle must reject exec() with Stopped.
+    let old_exec_err = handle
+        .exec(BoxCommand::new("true"))
+        .await
+        .err()
+        .expect("old handle exec() must fail with Stopped");
+    assert!(
+        matches!(old_exec_err, BoxliteError::Stopped(_)),
+        "old handle exec() must fail with Stopped, got: {old_exec_err:?}"
+    );
+
+    // 3. Re-fetching via runtime.get() yields a fresh uncancelled exec_shutdown_token,
+    //    and retrying remove_box() after dropping the trigger succeeds cleanly.
+    let fresh = runtime
+        .get(box_id.as_str())
+        .await
+        .unwrap()
+        .expect("box row still exists in DB after failed delete");
+    let fresh_impl = runtime
+        .cached_box_impl(&box_id)
+        .expect("fresh handle must populate cached BoxImpl");
+    assert!(
+        !fresh_impl.exec_token_for_test().is_cancelled(),
+        "fresh handle from runtime.get() must receive an uncancelled exec_shutdown_token"
+    );
+
+    drop(fresh_impl);
+    drop(fresh);
+    drop(handle);
+
+    runtime
+        .box_manager
+        .db()
+        .conn()
+        .execute_batch("DROP TRIGGER fail_box_delete;")
+        .unwrap();
+
+    runtime.remove_box(&box_id, true).unwrap();
+    assert!(!runtime.exists(box_id.as_str()).await.unwrap());
+    assert!(
+        !runtime
+            .sync_state
+            .read()
+            .unwrap()
+            .box_exec_tokens
+            .contains_key(&box_id)
+    );
 }
