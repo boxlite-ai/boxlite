@@ -1466,7 +1466,7 @@ test('cloud E2E requires the dev identity lane and forwards its scoped credentia
   assertShellLine(identity.run, /unset BOXLITE_E2E_API_URL BOXLITE_E2E_API_KEY BOXLITE_E2E_PREFIX/)
   assert.equal(
     identity['continue-on-error'],
-    "${{ inputs.allow_e2e_override && inputs.stage == 'dev' && inputs.candidate_id != '' && inputs.deployment_attempt != '' }}",
+    "${{ inputs.allow_e2e_override == true && inputs.stage == 'dev' && inputs.candidate_id != '' && inputs.deployment_attempt != '' }}",
   )
   assert.equal(workflow.on.workflow_call.inputs.allow_e2e_override.default, false)
   assert.equal(steps.find((step: any) => step.id === 'verdict').env.IDENTITY_RESULT, '${{ steps.identity.outcome }}')
