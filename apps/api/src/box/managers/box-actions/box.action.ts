@@ -11,7 +11,7 @@ import { Box } from '../../entities/box.entity'
 import { BoxRepository } from '../../repositories/box.repository'
 import { BoxState } from '../../enums/box-state.enum'
 import { getStateChangeLockKey } from '../../utils/lock-key.util'
-import { LockCode, RedisLockProvider } from '../../common/redis-lock.provider'
+import { LockCode, RedisLockProvider, withRedisTimeout } from '../../common/redis-lock.provider'
 import type { BoxStateRequest } from '../../events/box-state-updated.event'
 
 export const SYNC_AGAIN = 'sync-again'
@@ -33,38 +33,46 @@ export abstract class BoxAction {
 
   abstract run(box: Box, context: BoxActionContext): Promise<SyncState | BoxActionResult>
 
-  protected async canDispatch(box: Box, { lockCode, leaseSignal }: BoxActionContext): Promise<boolean> {
-    if (!leaseSignal) return true
-    if (leaseSignal.aborted) return false
+  protected async canDispatch(box: Box, context: BoxActionContext): Promise<boolean> {
     // A paused process can miss renewal and resume before its timer fires.
-    const owner = await this.redisLockProvider.getCode(getStateChangeLockKey(box.id))
-    return !leaseSignal.aborted && owner?.getCode() === lockCode.getCode()
+    return !context.leaseSignal || this.ownsLock(box.id, context)
+  }
+
+  private async ownsLock(boxId: string, { lockCode, leaseSignal }: BoxActionContext): Promise<boolean> {
+    if (leaseSignal?.aborted) return false
+    const key = getStateChangeLockKey(boxId)
+    let owner: LockCode | null
+    if (leaseSignal) {
+      try {
+        owner = await withRedisTimeout(
+          this.redisLockProvider.getCode(key),
+          1_000,
+          'Box ownership read timed out',
+          leaseSignal,
+        )
+      } catch {
+        // An unavailable lease check says nothing about the Box or its runner.
+        if (!leaseSignal.aborted)
+          this.logger.warn(`Cannot verify restore lock for Box ${boxId}, skipping reconciliation`)
+        return false
+      }
+      if (leaseSignal.aborted) return false
+    } else {
+      owner = await this.redisLockProvider.getCode(key)
+    }
+
+    if (owner?.getCode() === lockCode.getCode()) return true
+    this.logger.warn(`Box ${boxId} lock expired or changed owners, skipping action`)
+    return false
   }
 
   protected async updateBoxState(
     box: Box,
     state: BoxState,
-    { lockCode, request, leaseSignal }: BoxActionContext,
+    context: BoxActionContext,
     options: { errorReason?: string; daemonVersion?: string; failureCode?: string } = {},
   ) {
-    //  check if the lock code is still valid
-    const lockKey = getStateChangeLockKey(box.id)
-    const currentLockCode = await this.redisLockProvider.getCode(lockKey)
-    if (leaseSignal?.aborted) return
-
-    if (currentLockCode === null) {
-      this.logger.warn(
-        `no lock code found - state update action expired - skipping - boxId: ${box.id} - state: ${state}`,
-      )
-      return
-    }
-
-    if (lockCode.getCode() !== currentLockCode.getCode()) {
-      this.logger.warn(
-        `lock code mismatch - state update action expired - skipping - boxId: ${box.id} - state: ${state}`,
-      )
-      return
-    }
+    if (!(await this.ownsLock(box.id, context))) return
 
     if (!box.pending) {
       const err = new Error(`box ${box.id} is not in a pending state`)
@@ -84,6 +92,6 @@ export abstract class BoxAction {
     }
     if (options.daemonVersion !== undefined) updateData.daemonVersion = options.daemonVersion
 
-    await this.boxRepository.update(box.id, { updateData, entity: box, cause: request?.causeFor(box) })
+    await this.boxRepository.update(box.id, { updateData, entity: box, cause: context.request?.causeFor(box) })
   }
 }

@@ -873,14 +873,25 @@ The restore listener starts its ten-second sync budget after obtaining a
 renewable lease. Ordinary sync includes the Redis lock request in that budget.
 Both release only the lock they own.
 
-If renewal exhausts its retries or the
-Redis owner changes, the listener skips dispatch. The v2 job insert also
-checks the Box version and desired state that the listener read.
+The restore listener checks Redis ownership before dispatch and again before
+writing the Box state. Each read has a one-second deadline. Lease cancellation
+ends the wait immediately, even when Redis never replies.
+
+An unavailable ownership check leaves the Box state unchanged. Before dispatch,
+the listener skips the job so periodic reconciliation can retry. After dispatch,
+the accepted job's completion handler can still update the Box.
+
+The v2 job insert checks the Box version and desired state that the listener read.
 
 ```text
 Restore listener    read STOPPED → check owner ─────────────→ insert with snapshot
 Another sync                        lock expires → STARTED ─→ stale insert rejected
 ```
+
+The snapshot check only sees changes committed to the Box row. A runner can
+finish a start before the completion handler writes `started`. If the Box
+still reads `stopped` in that interval, the snapshot alone cannot rule out a
+second start.
 
 Late or replayed callbacks cannot commit an older attempt. If the transaction
 fails after native import, reconciliation replays the durable success receipt

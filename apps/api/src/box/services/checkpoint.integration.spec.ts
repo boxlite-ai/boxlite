@@ -887,7 +887,7 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
       start,
       {} as never,
       new BoxDestroyAction(runners, adapters, repository, locks),
-      {} as never,
+      { reasonFor: async (_box: Box, reason: string) => reason } as never,
       {} as never,
     )
     const moduleRef = await Test.createTestingModule({
@@ -995,6 +995,98 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
         } finally {
           await holder.release()
         }
+      },
+    )
+
+    it.each([JobType.START_BOX, JobType.DESTROY_BOX])(
+      'leaves %s retryable when the ownership lookup fails',
+      async (expectedJob) => {
+        const { target, key, complete, lifecycleJobs } = await pendingImport(await readyCheckpoint())
+        const holder = await locks.acquireLease(key, 30)
+        if (!holder) throw new Error('Could not hold the Box lock')
+        const lookup = jest.spyOn(locks, 'getCode').mockRejectedValueOnce(new Error('Redis unavailable'))
+        try {
+          await complete()
+          if (expectedJob === JobType.DESTROY_BOX) {
+            await repository.requestDestroy(await boxes.findOneByOrFail({ id: target.id }))
+          }
+        } finally {
+          await holder.release()
+        }
+        await Promise.all(deliveries)
+        expect(lookup).toHaveBeenCalledWith(key)
+        expect(await lifecycleJobs()).toHaveLength(0)
+        expect(await boxes.findOneByOrFail({ id: target.id })).toMatchObject({ state: BoxState.STOPPED, pending: true })
+        expect(await locks.isLocked(key)).toBe(false)
+
+        await lifecycle.manager.syncInstanceState(target.id)
+        expect((await lifecycleJobs()).map((job) => job.type)).toEqual([expectedJob])
+      },
+    )
+
+    it('leaves an accepted start to its completion handler on a failed ownership recheck', async () => {
+      const { target, complete, lifecycleJobs } = await pendingImport(await readyCheckpoint())
+      const getCode = locks.getCode.bind(locks)
+      jest.spyOn(locks, 'getCode').mockImplementationOnce(getCode).mockRejectedValueOnce(new Error('Redis unavailable'))
+      await complete()
+      await Promise.all(deliveries)
+      const accepted = await lifecycleJobs()
+      expect(accepted.map((job) => job.type)).toEqual([JobType.START_BOX])
+      expect((await boxes.findOneByOrFail({ id: target.id })).state).toBe(BoxState.STOPPED)
+      const handler = new JobStateHandlerService(repository, locks, {} as never, {} as never, receiver)
+      await handler.handleJobCompletion(await finish(accepted[0].id))
+      expect((await boxes.findOneByOrFail({ id: target.id })).state).toBe(BoxState.STARTED)
+    })
+
+    it.each(['lease abort', 'deadline', 'abort after dispatch'])(
+      'finishes a stalled ownership lookup on %s',
+      async (boundary) => {
+        const { target, key, complete, lifecycleJobs } = await pendingImport(await readyCheckpoint())
+        const controller = new AbortController()
+        const acquire = locks.waitForLease.bind(locks)
+        jest.spyOn(locks, 'waitForLease').mockImplementationOnce(async (...args) => {
+          const lease = await acquire(...args)
+          jest.spyOn(lease, 'signal', 'get').mockReturnValue(controller.signal)
+          return lease
+        })
+        let entered!: () => void
+        let resume!: () => void
+        const reading = new Promise<void>((resolve) => {
+          entered = resolve
+        })
+        const stalled = new Promise<void>((resolve) => {
+          resume = resolve
+        })
+        const getCode = locks.getCode.bind(locks)
+        const lookup = jest.spyOn(locks, 'getCode')
+        const accepted = boundary === 'abort after dispatch'
+        if (accepted) lookup.mockImplementationOnce(getCode)
+        lookup.mockImplementationOnce(async (key) => {
+          const original = await getCode(key)
+          entered()
+          await stalled
+          return original
+        })
+        await complete()
+        await reading
+        const done = Promise.all(deliveries)
+        let timer: ReturnType<typeof setTimeout> | undefined
+        try {
+          expect(lifecycle.manager.activeJobs.size).toBe(1)
+          if (boundary !== 'deadline') controller.abort()
+          const guard = new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, boundary === 'deadline' ? 2500 : 500)
+          })
+          await Promise.race([done, guard])
+          expect(lifecycle.manager.activeJobs.size).toBe(0)
+          expect(await locks.isLocked(key)).toBe(false)
+        } finally {
+          clearTimeout(timer)
+          resume()
+          await done
+        }
+        expect((await lifecycleJobs()).map((job) => job.type)).toEqual(accepted ? [JobType.START_BOX] : [])
+        expect((await boxes.findOneByOrFail({ id: target.id })).state).toBe(BoxState.STOPPED)
       },
     )
 
