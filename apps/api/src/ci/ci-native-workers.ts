@@ -121,10 +121,14 @@ export class CiNativeWorkers {
     const job = notification.hint.job
     const worker = parseJitRunnerName(run?.runnerName)
     if (!run || !worker || !job || job.runId !== run.runId) return
-    // Verify the actual allocation while it exists. Its Box ledger survives release.
+    // Keep the first assignment and each distinct competing job on the original Box.
+    // A later completion can omit the runner or name a different one.
     await tx.query(
       `UPDATE ci_listener_state ledger SET
-        payload=ledger.payload || $1::jsonb,
+        payload=CASE WHEN ledger.payload ? 'githubRun' THEN
+          jsonb_set(ledger.payload, '{githubJob,conflicts}',
+            coalesce(ledger.payload#>'{githubJob,conflicts}', '[]'::jsonb) || jsonb_build_array($13::text))
+          ELSE ledger.payload || $1::jsonb END,
         record_version=gen_random_uuid(), updated_at=clock_timestamp()
       FROM ci_listener_state allocation JOIN ci_listener_state scope
         ON scope.namespace=allocation.namespace AND scope.record_key=allocation.payload->>'scope'
@@ -137,7 +141,13 @@ export class CiNativeWorkers {
         AND scope.payload#>>'{scope,installation,id}'=$11
         AND (scope.payload#>>'{scope,runners,repository,id}'=$12
           OR scope.payload#>'{scope,runners,repositories}' @> jsonb_build_array($12::bigint))
-        AND NOT ledger.payload ? 'githubRun'`,
+        AND (NOT ledger.payload ? 'githubRun' OR (
+          ledger.payload#>>'{githubRun,id}'=$14
+          AND ledger.payload#>>'{githubJob,repositoryId}'=$12
+          AND ledger.payload#>>'{githubJob,runnerId}'=$6
+          AND ledger.payload#>>'{githubJob,id}'<>$13
+          AND NOT coalesce(ledger.payload#>'{githubJob,conflicts}', '[]'::jsonb) ? $13
+        ))`,
       [
         JSON.stringify({
           githubRun: { repository: run.repository, id: run.runId },
@@ -154,6 +164,8 @@ export class CiNativeWorkers {
         notification.application,
         String(binding.installation.id),
         String(notification.hint.repositoryId),
+        String(job.id),
+        String(job.runId),
       ],
     )
   }

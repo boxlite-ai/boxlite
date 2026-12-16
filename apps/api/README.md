@@ -3064,6 +3064,12 @@ the job endpoint returns the job status with a null Box ID. The runner list
 also leaves the disputed job ID null. Both checks include released Boxes and
 Boxes outside the requested page or name filter.
 
+The Box ledger keeps the first verified job ID and records each additional
+verified job ID for that runner in the same repository and run. A completion
+that omits the runner or names a different one cannot erase a recorded
+conflict. A job that only queued and never claimed the runner leaves the
+assignment intact.
+
 For a created Box, the native adapter
 requires the original ID and organization on a row in the `DESTROYED` state
 before returning physical capacity. A missing row leaves destruction unconfirmed.

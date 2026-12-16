@@ -1022,6 +1022,59 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
         await expect(workers.job(org, 'owner/other', 1103)).rejects.toBeInstanceOf(NotFoundException)
       },
     )
+    describe.each(['before', 'after'] as const)('when the competing job completes %s worker release', (order) => {
+      it.each(['omitted', 'changed', 'another Box'] as const)(
+        'keeps both jobs unlinked when the completion runner is %s',
+        async (runner) => {
+          const { original, host, deliver } = await privateJobs()
+          const first = await forDelivery(71, original)
+          const sibling = await forDelivery(73, original)
+          const replacement = runner === 'another Box' ? await forDelivery(74, original) : undefined
+          const name = first.config.name
+          await host.accept(deliver('in_progress', name, 71, 1003))
+          await host.accept(deliver('in_progress', sibling.config.name, 73, 1003, 'repo', 2203))
+          const claim = deliver('in_progress', name, 71, 1003, 'repo', 2103)
+          await host.accept(claim)
+          expect((await workers.list(org, 1, 1, name)).items).toMatchObject([{ jobId: null }])
+          const key = 'box-native/' + name.slice(7)
+          const [ledger] = await store.state.read([key])
+          expect(await host.accept(claim)).toBe('duplicate')
+          await host.accept(deliver('in_progress', name, 71, 1003, 'repo', 2103))
+          expect((await store.state.read([key]))[0].version).toBe(ledger.version)
+
+          if (order === 'after') await releaseWorker(first)
+          const completion =
+            runner === 'omitted'
+              ? deliver('completed', undefined, undefined, 1003, 'repo', 2103)
+              : deliver('completed', replacement?.config.name ?? 'another-runner', 74, 1003, 'repo', 2103)
+          await host.accept(completion)
+
+          const linked = (await workers.list(org, 1, 25)).items.filter((item) => item.jobId !== null)
+          if (order === 'before') await releaseWorker(first)
+          if (replacement) await releaseWorker(replacement)
+          const jobs = await Promise.all([1103, 2103, 2203].map((id) => workers.job(org, 'owner/repo', id)))
+          expect({ linked, jobs }).toMatchObject({
+            linked: [{ id: sibling.box.box_id, jobId: 2203 }],
+            jobs: [
+              { jobId: 1103, status: 'in_progress', boxId: null },
+              { jobId: 2103, status: 'completed', boxId: null },
+              { jobId: 2203, status: 'in_progress', boxId: sibling.box.box_id },
+            ],
+          })
+        },
+      )
+    })
+    it('keeps a unique link when a queued sibling completes without claiming the runner', async () => {
+      const { original, host, deliver } = await privateJobs()
+      const worker = await forDelivery(71, original)
+      await host.accept(deliver('in_progress', worker.config.name, 71, 1003))
+      await host.accept(deliver('queued', undefined, undefined, 1003, 'repo', 2103))
+      await host.accept(deliver('completed', undefined, undefined, 1003, 'repo', 2103))
+      expect((await workers.list(org, 1, 25)).items).toMatchObject([{ jobId: 1103 }])
+      await releaseWorker(worker)
+      expect(await workers.job(org, 'owner/repo', 1103)).toMatchObject({ boxId: worker.box.box_id })
+      expect(await workers.job(org, 'owner/repo', 2103)).toMatchObject({ status: 'completed', boxId: null })
+    })
     it('checks both claims even when only one Box is on the requested page', async () => {
       const { original, host, deliver } = await privateJobs()
       const a = await forDelivery(71, original)

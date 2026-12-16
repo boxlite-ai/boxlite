@@ -21,14 +21,19 @@ export async function assignedJobs(
 ): Promise<CiJob[]> {
   if (!jobIds.length) return []
   return tx.query(
-    `WITH candidates AS (
+    `WITH ledgers AS (
+    SELECT namespace,record_key,payload, payload#>>'{githubJob,id}' AS first_job,
+      payload#>'{githubJob,conflicts}' AS conflicts
+    FROM ci_listener_state
+    WHERE namespace=$1 AND record_key LIKE 'box-native/%' AND payload ? 'githubRun'
+  ), candidates AS (
     SELECT ledger.payload#>>'{githubRun,repository}' AS repository, fact.payload#>'{hint,job,id}' AS "jobId",
       fact.payload#>'{hint,job,runId}' AS "runId", fact.payload->>'status' AS status, fact.payload->'labels' AS labels,
-      ledger.payload->>'box' AS box_id, ledger.payload#>'{githubJob,id}' AS claimed_job, fact.record_key AS job_key,
+      ledger.payload->>'box' AS box_id, ledger.first_job, ledger.conflicts, fact.record_key AS job_key,
       (fact.payload->'runner'=ledger.payload#>'{githubJob,runnerId}'
         OR (fact.payload->>'status'='completed' AND fact.payload->'runner'='null'::jsonb)) AS runner_matches,
       count(*) OVER (PARTITION BY ledger.record_key) AS jobs_per_box
-    FROM ci_listener_state ledger
+    FROM ledgers ledger
     JOIN ci_listener_state scope ON scope.namespace=ledger.namespace AND scope.record_key=ledger.payload->>'scope'
     JOIN ci_listener_state fact ON fact.namespace=ledger.namespace AND fact.record_key LIKE 'job-fact/%'
       AND fact.record_key='job-fact/'||(scope.payload#>>'{scope,installation,id}')||'/'||(fact.payload#>>'{hint,job,id}')
@@ -39,17 +44,19 @@ export async function assignedJobs(
       AND fact.payload#>'{hint,repositoryId}'=ledger.payload#>'{githubJob,repositoryId}'
       AND fact.payload#>'{hint,job,runId}'=ledger.payload#>'{githubRun,id}'
       AND (fact.payload->'runner'=ledger.payload#>'{githubJob,runnerId}'
-        OR fact.payload#>'{hint,job,id}'=ledger.payload#>'{githubJob,id}')
+        OR fact.payload#>>'{hint,job,id}'=ledger.first_job
+        OR ledger.conflicts ? (fact.payload#>>'{hint,job,id}'))
       AND fact.payload->>'status' IN ('in_progress','completed')
-    WHERE ledger.namespace=$1 AND ledger.record_key LIKE 'box-native/%' AND ledger.payload ? 'githubRun'
-      AND scope.payload#>>'{scope,organization}'=$2 AND ledger.payload#>>'{githubJob,id}'=ANY($3::text[])
+    WHERE scope.payload#>>'{scope,organization}'=$2
+      AND (ledger.first_job=ANY($3::text[]) OR ledger.conflicts ?| $3::text[])
   ), claims AS (
     -- Count every Box that claimed the job before checking the final runner or filtering by name.
     SELECT *, count(*) OVER (PARTITION BY job_key) AS boxes_per_job
-    FROM candidates WHERE "jobId"=claimed_job
+    FROM candidates WHERE "jobId"::text=ANY($3::text[])
+      AND ("jobId"::text=first_job OR conflicts ? "jobId"::text)
   )
   SELECT DISTINCT ON (job_key) repository,"jobId","runId",status,labels,
-    CASE WHEN jobs_per_box=1 AND boxes_per_job=1 AND runner_matches THEN box_id END AS "boxId"
+    CASE WHEN conflicts IS NULL AND jobs_per_box=1 AND boxes_per_job=1 AND runner_matches THEN box_id END AS "boxId"
   FROM claims WHERE $4::text IS NULL OR lower(repository)=lower($4)
   ORDER BY job_key,repository`,
     [namespace, organization, jobIds, repository ?? null],

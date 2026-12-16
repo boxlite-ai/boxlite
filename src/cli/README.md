@@ -78,7 +78,7 @@ Use `ci ls` as an alias for `ci list` and `--format json` or `--format yaml` for
 
 After cleanup, `ci list` omits the destroyed Box. Use `ci job` to look up its original Box ID while BoxLite retains the verified assignment and job records.
 
-If two Boxes claim the same job, `ci job` still shows the job status and displays `—` for the Box ID. The `ci list` table displays `—` for the job ID on both runners, even if a filter shows only one of them.
+If two Boxes claim the same job or two jobs in one run claim the same runner, `ci job` still shows each job's status and displays `—` for the disputed Box ID. The `ci list` table shows `—` for the disputed job ID. Filtering the list or receiving a completion event without a runner leaves the conflict unresolved.
 
 Organization CI readers can inspect public and private jobs belonging to their organization. If the saved records cannot identify the organization and repository, the API returns 404.
 
