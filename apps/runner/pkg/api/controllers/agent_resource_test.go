@@ -18,6 +18,36 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+func TestCodexPreparationPrecedesSDKDispatch(t *testing.T) {
+	const box = "/v1/boxes/box1"
+	const agents = box + "/agents"
+	const member = agents + "/codex_01950123-4567-7890-aaaa-0123456789ab"
+	for _, tc := range []struct{ method, path, body string }{
+		{"POST", agents, `{"agent":"codex"}`},
+		{"GET", member, ""},
+		{"POST", member + "/turns", `{"text":"hello"}`},
+		{"GET", member + "/events", ""},
+	} {
+		t.Run(tc.method+tc.path, func(t *testing.T) {
+			router, group, lookup, _ := agentSDKTestGroup(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != box {
+					t.Errorf("request reached SDK before provisioning: %s", r.URL.Path)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				io.WriteString(w, sdkBoxRecord)
+			})
+			registerAgentRoutes(group, t.Context(), lookup)
+			out := httptest.NewRecorder()
+			req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+			req.Header.Set("Authorization", "Bearer secret")
+			router.ServeHTTP(out, req)
+			if out.Code != http.StatusConflict || !strings.Contains(out.Body.String(), "managed Codex") {
+				t.Fatalf("unprovisioned Box returned %d: %s", out.Code, out.Body.String())
+			}
+		})
+	}
+}
+
 func TestAgentCreateInput(t *testing.T) {
 	omitted, err := readAgentCreate(strings.NewReader(`{"agent":"opencode"}`))
 	if err != nil || omitted.Cwd != nil || omitted.Config.Model != nil {

@@ -100,7 +100,7 @@ GO_SDK_COVERAGE_TAGS ?= boxlite_runner
 
 # These tests need a real local runtime. CI defers them until KVM is available.
 GO_SDK_KVM_TESTS := ^Test(NestedVirtualizationCreate(Authorization|PersistsAcrossRuntimeReopen)|SSHUsageConfiguredLocalBoxReturnsOwnedEmptyBatchWithoutBoot)$$
-GO_RUNNER_KVM_TESTS := ^Test(NestedVirtualization(RunnerCreateAndReplay|UnavailableFallsBackOnCreate|RunnerCombinesKernelAndNesting)|RunnerDrainsPollOnSIGTERM)$$
+GO_RUNNER_KVM_TESTS := ^Test(Codex(RecoveryConflictKeepsOriginalBox|RecoveryPreservesBoxOnReceiptFailure|DestroyRemovesNativeReceipt|ReceiptFailureRollsBackBeforeReplay|ReceiptFailedRemovalBlocksReplay)|NestedVirtualization(RunnerCreateAndReplay|UnavailableFallsBackOnCreate|RunnerCombinesKernelAndNesting)|RunnerDrainsPollOnSIGTERM)$$
 # Go's reports include every package, including packages with no tests.
 coverage\:go:
 ifeq ($(GO_TEST_ARCHIVE_READY),1)

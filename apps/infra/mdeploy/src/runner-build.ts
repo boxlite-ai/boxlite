@@ -50,6 +50,8 @@ import { run as mstage } from 'mstage/run'
 import { resolveScope } from 'mstage/scope'
 import { deployRoot } from './config.ts'
 import { spawnWith, type RunCommand } from './upgrade-runners.ts'
+import codex from '../runner-codex/codex.json' with { type: 'json' }
+import { CODEX_ARTIFACT } from '../stack/runner-codex.ts'
 import openCode from '../runner-opencode/opencode.json' with { type: 'json' }
 import { OPEN_CODE_ARTIFACT } from '../stack/runner-opencode.ts'
 import { gcpRunnerArtifactsBucket, readWorkspaceVersion, runnerArtifactsBucket } from '../stack/runner-binary.ts'
@@ -67,7 +69,7 @@ const USAGE = [
   '',
   'Builds a runner from this checkout and stages it for its commit, so a deploy',
   'can install an unreleased change. The checkout must be clean.',
-  'GCP dev also stages the required managed OpenCode archive.',
+  'GCP dev also stages the managed OpenCode and Codex archives.',
   '',
   '--check answers whether that commit is staged already and builds nothing:',
   '`staged=complete|absent` and `address=<prefix>` on stdout, for a caller that',
@@ -409,9 +411,10 @@ const projectOf = (scope: { project?: string | null }, stage: string): string =>
   return project
 }
 
-// The existing workflow runs runner:build for a missing artifact. Include OpenCode
+// The existing workflow runs runner:build for a missing artifact. Include both agents
 // in that check so a failed upload is retried even with a cached binary.
-const stageManagedOpenCode = ({
+const stageManagedAgent = ({
+  label, manifest,
   destination,
   checking,
   run,
@@ -419,6 +422,8 @@ const stageManagedOpenCode = ({
   makeWorkDirectory,
   removeWorkDirectory,
 }: {
+  label: string
+  manifest: typeof openCode
   destination: Destination
   checking: boolean
   run: RunCommand
@@ -429,7 +434,7 @@ const stageManagedOpenCode = ({
   if (destination.publishedAlready() === 'complete') return true
   if (checking) return false
 
-  const { name } = OPEN_CODE_ARTIFACT
+  const name = `${manifest.archiveSha256}.tar.gz`
   const work = makeWorkDirectory()
   try {
     const archive = join(work, name)
@@ -438,12 +443,12 @@ const stageManagedOpenCode = ({
       '--fail', '--silent', '--show-error', '--location',
       '--proto', '=https', '--proto-redir', '=https',
       '--connect-timeout', '10', '--max-time', '90', '--max-filesize', '134217728',
-      '--retry', '2', '--output', archive, openCode.url,
-    ], `downloading OpenCode ${openCode.version}`)
-    const sha256 = must(run, 'sha256sum', [archive], 'checking the OpenCode archive').split(/\s/, 1)[0]
-    if (sha256 !== openCode.archiveSha256) throw new RunnerBuildError('OpenCode archive SHA-256 mismatch')
+      '--retry', '2', '--output', archive, manifest.url,
+    ], `downloading ${label} ${manifest.version}`)
+    const sha256 = must(run, 'sha256sum', [archive], `checking the ${label} archive`).split(/\s/, 1)[0]
+    if (sha256 !== manifest.archiveSha256) throw new RunnerBuildError(`${label} archive SHA-256 mismatch`)
     destination.put(name, archive)
-    log(`Staged verified OpenCode ${openCode.version} at ${destination.address}/${name}`)
+    log(`Staged verified ${label} ${manifest.version} at ${destination.address}/${name}`)
     return true
   } finally {
     removeWorkDirectory(work)
@@ -547,23 +552,27 @@ export const buildRunner = async ({
    * state anything downstream can act on.
    */
   const binaryStaged = destination.publishedAlready()
-  const openCodeStaged = cloud !== 'gcp' || stage !== 'dev' || stageManagedOpenCode({
+  const agentsStaged = cloud !== 'gcp' || stage !== 'dev' || [
+    { label: 'OpenCode', manifest: openCode, artifact: OPEN_CODE_ARTIFACT },
+    { label: 'Codex', manifest: codex, artifact: CODEX_ARTIFACT },
+  ].every(({ label, manifest, artifact }) => stageManagedAgent({
+    label, manifest,
     destination: gcpDestination({
       run,
       app: config.app,
       stage,
       project: projectOf(scope, stage),
-      prefix: OPEN_CODE_ARTIFACT.prefix,
-      names: [OPEN_CODE_ARTIFACT.name],
+      prefix: artifact.prefix,
+      names: [artifact.name],
     }),
     checking,
     run,
     log,
     makeWorkDirectory,
     removeWorkDirectory,
-  })
+  }))
   if (checking) {
-    log(`staged=${openCodeStaged ? binaryStaged : 'absent'}`)
+    log(`staged=${agentsStaged ? binaryStaged : 'absent'}`)
     log(`address=${destination.address}`)
     return 0
   }

@@ -80,14 +80,84 @@ failure through `on_open` with a null handle.
 Unsupported calls do not return an agent or turn. C getters clear output pointers
 on failure.
 
+### Codex on a provisioned Runner
+
+On a GCP dev Runner with managed Codex installed, create a fresh Linux
+amd64 Box using the BoxLite agent base image. The Runner mounts Codex
+0.177.4 and its launch scripts read-only when it creates the Box.
+Managed OpenCode and Codex share one mount at `/opt/boxlite/agents`.
+Keep user volumes outside this directory and its ancestors. On x86_64
+libkrun Runners with nine baseline devices and eleven MMIO slots, this
+leaves room for one user directory volume. An
+existing Box without this mount must be recreated. The image needs a
+writable home, a CA trust store, `sh`, `curl`, standard core utilities
+and readable `/proc`. A Codex installation on PATH does not override the
+managed release.
+
+Configure the model and credentials inside the Box before starting work.
+Codex can use an existing login or a configured provider. For Secret
+forwarding, configure a Responses provider with `env_key` naming the Box
+variable that contains the placeholder and allow outbound access to that
+provider. Creating an Agent does not check the provider balance or login.
+
+```python
+agent = await box.agents.create("codex")
+events = agent.events()
+try:
+    await events.opened()
+    turn = await agent.send("Summarize this project")
+    agent_id = turn.state["agent_id"]
+    async for event in events:
+        if event["turn_id"] != turn.state["id"]:
+            continue
+        if event["kind"] == "item/agentMessage/delta":
+            print(event["data"]["delta"], end="", flush=True)
+        if event["kind"] == "turn/completed":
+            break
+    result = await turn.wait()
+finally:
+    await events.aclose()
+```
+
+The stream can include intermediate commentary. Read `result["text"]` for
+the final answer and check `result["status"]` and `result["error"]` for a
+failed turn. A rejected request fails Create or Send directly. A timeout
+while waiting leaves the turn running. Use `turn.steer(text)` to add input
+or `turn.interrupt()` to request cancellation, then wait for the outcome.
+
+To resume, use `await box.agents.get(agent_id)` on the original Box.
+The `codex_` prefix selects the service. The native thread must exist in
+that Box. If the thread is missing, Python raises `boxlite.errors.NotFoundError`
+and the REST endpoint returns HTTP 404. An empty thread may not survive
+a restart. Managed Codex access after migration or checkpoint restore is
+[unsupported](https://github.com/boxlite-ai/boxlite/issues/3548).
+
+If a Codex protocol request times out after 30 seconds, the adapter closes
+the connection and its event streams. A shorter caller-side wait timeout
+leaves the connection open.
+
+- If `thread/start` times out during `box.agents.create("codex")`, creation
+  may have succeeded. The SDK received no Agent ID, so it cannot reopen
+  that thread by ID. Retrying Create may create a second thread.
+- If you already have the Agent ID, call `await box.agents.get(agent_id)`
+  and open a new stream. The task may already have run. Check the turn by
+  ID if known before deciding whether to send again.
+
+The internal WebSocket accepts up to 64 MiB per frame and per message.
+Reading or resuming a long thread can exceed that limit because Codex
+returns its history together. This can also prevent steering or interrupting
+a turn. Start a new thread before the history grows that large.
+
+Replay cursors, idempotency keys, interactive approval requests and
+structured Send data are unsupported.
+
 ### OpenCode on a provisioned Runner
 
 On [GCP dev Runners](../../apps/infra/docs/runners.md#managed-opencode-on-gcp-dev),
 the Runner adds a read-only bind for the CLI and service scripts when creating
 ordinary and privileged Boxes. Recreate older Boxes to receive the bind.
-With the hosted Agent routes, the Runner checks the service on create and
-lookup and starts it when needed. A broken script fails the call before the
-SDK attaches. The SDK uses a separate shell to connect.
+On hosted Create and Get the SDK's OpenCode adapter checks the service
+and starts it inside the Box when needed.
 
 The default base, Python and Node images get the managed CLI first on PATH.
 For a custom image, provide a writable `HOME` or `XDG_STATE_HOME` and set
