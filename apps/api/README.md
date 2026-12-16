@@ -2458,6 +2458,10 @@ the original request identifier, or no target for creation. Recovery still retur
 current DTO on timeout; a reported error remains a failed operation.
 Startup uses the first resolved Box ID for its mutation, with an ID-only lookup and
 organization check, so reusing the original name cannot redirect the operation.
+
+The TypeORM audit list read caps its reported total at 10,000 instead of counting
+every matching row first. Totals within the bound stay exact. The dashboard's
+offset pagination never addresses rows past that window, so nothing reads further.
 Leaving an organization targets that organization; linking or unlinking an account
 targets the secondary `provider|userId`. Invalid identity fields leave the target empty.
 
