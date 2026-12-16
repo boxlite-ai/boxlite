@@ -105,6 +105,7 @@ function admittedBox({ id, state, errorReason, failureCode, recoverable }: Box) 
 @ApiBearerAuth()
 export class BoxliteBoxController {
   private readonly logger = new Logger(BoxliteBoxController.name)
+  private readonly createWaitSeconds = process.env.BOX_CREATE_WAIT_SECONDS === '120' ? 120 : 30
 
   constructor(
     private readonly boxService: BoxService,
@@ -233,7 +234,7 @@ export class BoxliteBoxController {
             : this.boxStateWaiter.waitForStarted(
                 box.id,
                 organization.id,
-                30,
+                this.createWaitSeconds,
                 request?.[ON_BOX_STARTED],
                 {
                   id: box.id,
@@ -341,7 +342,7 @@ export class BoxliteBoxController {
         box = await this.boxStateWaiter.waitForStarted(
           box.id,
           organization.id,
-          30,
+          this.createWaitSeconds,
           request?.[ON_BOX_STARTED],
           { id: box.id, state: box.state, errorReason: box.errorReason, freshFromInsert: true, admitted: true },
           undefined,
