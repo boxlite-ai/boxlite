@@ -6,7 +6,8 @@ import { Injectable, Logger } from '@nestjs/common'
 import axios from 'axios'
 import { Redis } from 'ioredis'
 import { TypedConfigService } from '../../config/typed-config.service'
-import { PerBoxLimits } from '../../box/services/per-box-limits'
+import { isB2000Stage } from '../../box/services/b2000-stage'
+import { MAX_CPU_PER_BOX, MAX_MEMORY_PER_BOX_GB, MAX_DISK_PER_BOX_GB, PerBoxLimits } from '../../box/services/per-box-limits'
 import { WithInstrumentation } from '../../common/decorators/otel.decorator'
 import { recordApiModuleCacheAccess } from '../../common/utils/cache-metrics.util'
 import { TtlLruCache } from '../../common/utils/ttl-lru-cache.util'
@@ -41,6 +42,13 @@ export class OrganizationBoxLimitsService {
     organization: PerBoxLimits & { id: string },
     options?: { forCreation: true },
   ): Promise<PerBoxLimits & { unverified?: boolean }> {
+    if (options?.forCreation && isB2000Stage()) {
+      return {
+        maxCpuPerBox: MAX_CPU_PER_BOX,
+        maxMemoryPerBox: MAX_MEMORY_PER_BOX_GB,
+        maxDiskPerBox: MAX_DISK_PER_BOX_GB,
+      }
+    }
     const { maxCpuPerBox, maxMemoryPerBox, maxDiskPerBox } = organization
     const stored = { maxCpuPerBox, maxMemoryPerBox, maxDiskPerBox }
     if (!this.hasDefaultLimits(stored)) return stored

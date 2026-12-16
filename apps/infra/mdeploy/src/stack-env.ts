@@ -285,7 +285,7 @@ const channels = ({
   const api = apiEnvironmentFrom({ environment, declaration, region, stage, home })
   const benchmark = stage === 'stage' && home === 'gcp'
   if (benchmark) {
-    api.environment.BOX_CREATION_SPECULATIVE_INFLIGHT_LIMIT = '2000'
+    api.environment.BOX_CREATION_QUOTA_REDIS_ENABLED = 'true'
     api.environment.BOX_CREATE_WAIT_SECONDS = '120'
   }
   // Invocation metadata bypasses stored stage groups, like the image tag.

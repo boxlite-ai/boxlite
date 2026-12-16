@@ -4,13 +4,14 @@
  */
 import { InsufficientBalanceError } from '../errors/insufficient-balance.error'
 import { noEffect } from '../../common/replay-no-effect'
+import { isB2000Stage } from './b2000-stage'
 
 /** One snapshot per API process. Request admission is synchronous. */
 export class BillingAdmission {
   private blocked = new Set<string>()
 
   isBlocked(organizationId: string): boolean {
-    return this.blocked.has(organizationId)
+    return !isB2000Stage() && this.blocked.has(organizationId)
   }
 
   assertAllowed(organizationId: string): void {

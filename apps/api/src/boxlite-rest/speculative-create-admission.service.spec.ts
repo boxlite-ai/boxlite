@@ -52,6 +52,25 @@ function makeService() {
 }
 
 describe('SpeculativeCreateAdmissionService', () => {
+  it('passes the count-only mode only for Stage, without dropping token accounting', async () => {
+    const env = jest.replaceProperty(process, 'env', { ...process.env, K_SERVICE: 'boxlite-app-stage-api' })
+    try {
+      const { service, redis } = makeService()
+      redis.eval.mockResolvedValue([1, 2001])
+      const work = await service.start({ id: 'org-1' } as any)
+      const [, , key, , , mode, token] = redis.eval.mock.calls[0]
+      expect(mode).toBe('count-only')
+      await work.done()
+      expect(redis.zrem).toHaveBeenCalledWith(key, token)
+      env.replaceValue({ ...process.env, K_SERVICE: 'boxlite-app-prod-api' })
+      redis.eval.mockResolvedValue([0, 2])
+      await expect(service.start({ id: 'org-1' } as any)).rejects.toThrow('Too many speculative')
+      expect(redis.eval.mock.calls[1][5]).toBe('2')
+    } finally {
+      env.restore()
+    }
+  })
+
   it('marks the in-flight Commerce reads handled before awaiting Redis admission', async () => {
     // A fast-failing Commerce read rejects while the Redis admission below is
     // still in flight. An unhandled rejection here would take the replica
