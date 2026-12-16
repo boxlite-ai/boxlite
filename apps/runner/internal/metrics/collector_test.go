@@ -16,6 +16,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	blclient "github.com/boxlite-ai/runner/pkg/boxlite"
 	"github.com/shirou/gopsutil/v4/disk"
 	"github.com/shirou/gopsutil/v4/mem"
 )
@@ -37,6 +38,136 @@ func newTestCollector(home string, usage disk.UsageStat, askedPath *string) *Col
 	}
 	c.cpuRing.Value = CPUSnapshot{timestamp: time.Now(), cpuPercent: 1}
 	return c
+}
+
+func TestCPUWindowIncludesCutoffAndIgnoresStaleOrInvalidSamples(t *testing.T) {
+	cutoff := time.Unix(1700000000, 0)
+	c := &Collector{cpuRing: ring.New(5)}
+	c.cpuRing.Value = CPUSnapshot{cutoff.Add(-time.Nanosecond), 99}
+	c.cpuRing.Next().Value = "invalid"
+	c.cpuRing.Move(2).Value = CPUSnapshot{cutoff, 60}
+	c.cpuRing.Move(3).Value = CPUSnapshot{cutoff.Add(time.Second), 0}
+	if avg, err := c.collectCPUUsageSince(cutoff); err != nil || avg != 30 {
+		t.Fatalf("window mean = %v, %v", avg, err)
+	}
+	if peak, err := c.collectCPUUsageMaxSince(cutoff.Add(time.Second)); err != nil || peak != 0 {
+		t.Fatalf("zero CPU must count as a sample: %v, %v", peak, err)
+	}
+	if _, err := c.collectCPUUsageSince(cutoff.Add(2 * time.Second)); err == nil {
+		t.Fatal("reported a mean for an empty window")
+	}
+}
+
+func TestCollectRetriesWithFreshReadingsUntilSuccess(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := NewCollector(CollectorConfig{Logger: quietLogger(), WindowSize: 1})
+		c.cpuRing.Value = CPUSnapshot{time.Now(), 10}
+		memoryReads, diskReads := 0, 0
+		c.memoryUsage = func(context.Context) (*mem.VirtualMemoryStat, error) {
+			memoryReads++
+			if memoryReads == 1 {
+				return nil, errors.New("memory unavailable")
+			}
+			return &mem.VirtualMemoryStat{Total: 8 * bytesPerGiB, UsedPercent: float64(memoryReads * 10)}, nil
+		}
+		c.diskUsage = func(context.Context, string) (*disk.UsageStat, error) {
+			diskReads++
+			if diskReads == 1 {
+				return nil, errors.New("disk unavailable")
+			}
+			return &disk.UsageStat{Total: 2 * bytesPerGiB}, nil
+		}
+		start := time.Now()
+		got, err := c.Collect(t.Context())
+		if err != nil || time.Since(start) != 2*time.Second || memoryReads != 3 || diskReads != 2 {
+			t.Fatalf("elapsed=%v memory=%d disk=%d err=%v", time.Since(start), memoryReads, diskReads, err)
+		}
+		if got.MemoryUsagePercentage != 30 || got.TotalRAMGiB != 8 || got.TotalDiskGiB != 2 {
+			t.Fatalf("incorrect final readings: %+v", got)
+		}
+	})
+}
+
+func TestCollectStopsRetryingWhenParentExpires(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := NewCollector(CollectorConfig{Logger: quietLogger(), WindowSize: 1})
+		ctx, cancel := context.WithTimeout(t.Context(), 1500*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		got, err := c.Collect(ctx)
+		if err == nil || got != nil || time.Since(start) != 2*time.Second {
+			t.Fatalf("collect with no CPU readings: %v, %v after %v", got, err, time.Since(start))
+		}
+	})
+}
+
+func TestEmptyInventoryClearsPreviousAllocation(t *testing.T) {
+	client, err := blclient.NewClient(t.Context(), blclient.ClientConfig{HomeDir: t.TempDir(), Logger: quietLogger()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	c := NewCollector(CollectorConfig{Logger: quietLogger(), Boxlite: client, AllocatedResourcesSnapshotInterval: time.Millisecond})
+	c.allocatedCPU, c.allocatedMemoryGiB, c.startedBoxCount = 4, 1.5, 2
+	// Native completions run outside synctest. Wait for publication, not a fixed delay.
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	done := make(chan struct{})
+	go func() { defer close(done); c.snapshotAllocatedResources(ctx) }()
+	defer func() { cancel(); <-done }()
+	check := time.NewTicker(time.Millisecond)
+	defer check.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			t.Fatal("empty inventory did not clear stale allocation")
+		case <-check.C:
+			c.resourcesMutex.RLock()
+			cleared := c.allocatedCPU == 0 && c.allocatedMemoryGiB == 0 && c.startedBoxCount == 0
+			c.resourcesMutex.RUnlock()
+			if cleared {
+				return
+			}
+		}
+	}
+}
+
+func TestCollectorKeepsLastAllocationWhenRuntimeCloses(t *testing.T) {
+	client, err := blclient.NewClient(t.Context(), blclient.ClientConfig{HomeDir: t.TempDir(), Logger: quietLogger()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reset(t)
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var logs bytes.Buffer
+		var observed []float64
+		c := NewCollector(CollectorConfig{
+			Logger: slog.New(slog.NewTextHandler(&logs, nil)), Boxlite: client, WindowSize: 2,
+			CPUUsageSnapshotInterval:           10 * time.Second,
+			AllocatedResourcesSnapshotInterval: 10 * time.Second,
+			ObserveCPU:                         func(_ time.Time, value float64) { observed = append(observed, value) },
+		})
+		c.allocatedCPU, c.allocatedMemoryGiB, c.startedBoxCount = 4, 1.5, 2
+		c.Start(ctx)
+		synctest.Wait()
+		time.Sleep(runtimeMetricsSnapshotInterval)
+		synctest.Wait()
+		cancel()
+		synctest.Wait()
+		if !strings.Contains(logs.String(), "Error listing boxes") || runtimeSampleFailures.Load() != 1 {
+			t.Fatalf("expected allocation and runtime read failures: %s", logs.String())
+		}
+		if c.allocatedCPU != 4 || c.allocatedMemoryGiB != 1.5 || c.startedBoxCount != 2 {
+			t.Fatal("failed list discarded the last usable allocation")
+		}
+		if avg, err := c.collectCPUUsageAverage(); err != nil || len(observed) != 1 || avg != observed[0] {
+			t.Fatalf("CPU sampler: mean=%v observations=%v err=%v", avg, observed, err)
+		}
+	})
 }
 
 func TestRunnerResourceLogUsesMinuteCPUMaximumAndHomeDisk(t *testing.T) {

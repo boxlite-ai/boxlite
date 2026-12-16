@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	boxlite "github.com/boxlite-ai/boxlite/sdks/go"
@@ -125,6 +126,62 @@ func TestSSHUsageUnsupportedGuestStaysSkippedUntilNewRun(t *testing.T) {
 	if len(attempts) != 2 {
 		t.Fatal("new run was skipped")
 	}
+}
+
+func TestSSHUsageRejectsLateBatchFromReplacedRun(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var events []featureusage.Event
+		watches := 0
+		src := watchFunc(func(ctx context.Context, _ string, receive func(*boxlite.SSHUsageBatch)) error {
+			watches++
+			if watches == 1 {
+				<-ctx.Done()
+				receive(&boxlite.SSHUsageBatch{Events: []boxlite.SSHUsageEvent{{ID: "stale"}}})
+				return ctx.Err()
+			}
+			receive(&boxlite.SSHUsageBatch{Events: []boxlite.SSHUsageEvent{{ID: "current"}}})
+			<-ctx.Done()
+			return ctx.Err()
+		})
+		c := New(t.Context(), src, func(e featureusage.Event) bool { events = append(events, e); return true }, logger())
+		defer c.Close()
+		box := boxlite.BoxInfo{ID: "native", Name: "CloudBox1234", Running: true, PID: 77}
+		c.Reconcile([]boxlite.BoxInfo{box})
+		synctest.Wait()
+		box.PID++
+		c.Reconcile([]boxlite.BoxInfo{box})
+		synctest.Wait()
+		if watches != 2 || len(events) != 1 || events[0].ID != "current" {
+			t.Fatalf("watches=%d events=%+v", watches, events)
+		}
+	})
+}
+
+func TestSSHUsageCloseInterruptsBackoffAndPreventsRestart(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		attempts := 0
+		src := watchFunc(func(context.Context, string, func(*boxlite.SSHUsageBatch)) error {
+			attempts++
+			return errors.New("disconnected")
+		})
+		c := New(t.Context(), src, nil, logger())
+		boxes := []boxlite.BoxInfo{
+			{ID: "invalid", Name: "CloudBox-234", Running: true},
+			{ID: "native", Name: "CloudBox1234", Running: true},
+		}
+		c.Reconcile(boxes)
+		synctest.Wait()
+		start := time.Now()
+		c.Close()
+		if time.Since(start) != 0 || attempts != 1 {
+			t.Fatalf("close took %v after %d attempts", time.Since(start), attempts)
+		}
+		c.Reconcile(boxes)
+		synctest.Wait()
+		if attempts != 1 || c.wanted != nil {
+			t.Fatal("reconciled inventory after close")
+		}
+	})
 }
 
 func TestSSHUsageWaitsForReaderAfterInventoryOmission(t *testing.T) {

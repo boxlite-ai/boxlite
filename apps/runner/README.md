@@ -1536,6 +1536,13 @@ development against the Rust SDK directly, see `boxlite serve` at
 
 ## Tests
 
+Run `make test:apps:runner FILTER=TestIntegrationBoxLifecycleHTTP` on a host
+with virtualization to exercise the HTTP handlers against a real Box. The
+test checks that a rejected recovery leaves the Box running, an asynchronous
+command reports its exit code, and a tunnel request cannot restart a stopped Box.
+Use `make test:apps:runner GOTEST_FILTER='-shuffle=on'` to check test isolation.
+To replay a failure, replace `on` with the seed printed after `-test.shuffle`.
+
 Lifecycle test clients use test-owned temporary homes for checkpoint state.
 Shared fixtures allocate `t.TempDir()`; standalone runtime probes use a separate
 temporary home from clients whose persistence is under test.
