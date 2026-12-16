@@ -14,6 +14,8 @@ use std::str::FromStr;
     allow(dead_code)
 )]
 pub(crate) mod checkpoint;
+mod contracts;
+pub use contracts::*;
 pub mod controller;
 pub mod engine;
 pub mod exit_info;
@@ -284,6 +286,9 @@ pub struct InstanceSpec {
     pub nested_virtualization: bool,
     pub cpus: Option<u8>,
     pub memory_mib: Option<u32>,
+    /// Additional memory capacity reserved at boot, in MiB.
+    #[serde(default)]
+    pub hotplug_mib: u32,
     /// Optional direct Linux boot configuration prepared inside the box before
     /// this specification is assembled.
     #[serde(default)]

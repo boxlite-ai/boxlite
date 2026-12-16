@@ -1,0 +1,374 @@
+use super::*;
+
+struct Empty;
+impl VmControl for Empty {}
+
+struct Reporting;
+impl VmControl for Reporting {
+    fn memory_status(&self, _: Duration) -> VmmResult<MemoryStatus> {
+        Ok(MemoryStatus {
+            boot_mib: 512,
+            max_mib: 2048,
+            target_mib: 1024,
+            plugged_mib: Some(768),
+            mapped_mib: None,
+        })
+    }
+}
+
+fn registration() -> MountRegistration {
+    MountRegistration {
+        source: "/host".into(),
+        target: "/guest".into(),
+        request_id: [7; 16],
+        read_only: true,
+    }
+}
+
+fn unsupported<T>(result: VmmResult<T>) {
+    assert!(matches!(result, Err(VmmError::Unsupported(_))));
+}
+
+#[test]
+fn vm_contract_all_controls_are_optional() {
+    let vm: &dyn VmControl = &Empty;
+    let timeout = Duration::ZERO;
+    unsupported(vm.status());
+    unsupported(vm.pause(timeout));
+    unsupported(vm.resume());
+    unsupported(vm.stop());
+    unsupported(vm.resize_disk("vda", 4096, timeout));
+    unsupported(vm.register_mount(registration(), File::open(".").unwrap()));
+    unsupported(vm.find_registered_mount([7; 16]));
+    unsupported(vm.list_mounts());
+    unsupported(vm.remove_mount("export"));
+    unsupported(vm.set_memory_target_mib(1024, timeout));
+    unsupported(vm.memory_status(timeout));
+    unsupported(vm.set_vcpu_count(2, timeout));
+    unsupported(vm.vcpu_status());
+    unsupported(vm.save_checkpoint(&CheckpointTarget("checkpoint".into())));
+    let reporting: &dyn VmControl = &Reporting;
+    unsupported(reporting.stop());
+    let status = reporting.memory_status(timeout).unwrap();
+    assert_eq!(status.target_mib, 1024);
+    assert_eq!(status.plugged_mib, Some(768));
+    assert_eq!(status.mapped_mib, None);
+}
+
+use std::sync::mpsc;
+
+struct Stop(mpsc::Sender<()>);
+impl VmControl for Stop {
+    fn stop(&self) -> VmmResult<()> {
+        self.0.send(()).unwrap();
+        Ok(())
+    }
+}
+
+fn spec() -> InstanceSpec {
+    serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/fixtures/outbound/bootstrap-v1.json"
+    )))
+    .unwrap()
+}
+
+struct Blocking;
+impl VmInstance for Blocking {
+    fn create(_: InstanceSpec) -> VmmResult<Self> {
+        Ok(Self)
+    }
+    fn run(self: Box<Self>, ctx: RunContext) -> VmmResult<VmExitReason> {
+        let (tx, rx) = mpsc::channel();
+        ctx.register_control(Arc::new(Stop(tx)))?;
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        Ok(VmExitReason::StopRequested)
+    }
+}
+
+#[test]
+fn vm_contract_shared_stop_while_instance_is_running() {
+    let vm: Box<dyn VmInstance> = Box::new(Blocking::create(spec()).unwrap());
+    let (tx, rx) = mpsc::channel::<Arc<dyn VmControl>>();
+    let thread = std::thread::spawn(move || rx.recv().unwrap().stop().unwrap());
+    let reason = vm
+        .run(RunContext::new(move |control| {
+            tx.send(control).unwrap();
+            Ok(())
+        }))
+        .unwrap();
+    thread.join().unwrap();
+    assert_eq!(reason, VmExitReason::StopRequested);
+}
+
+#[test]
+fn vm_contract_listener_failure_preserves_signal_control() {
+    let (tx, rx) = mpsc::channel();
+    let (signal, retained) = mpsc::channel();
+    let ctx = RunContext::new(move |control| {
+        signal.send(control).unwrap();
+        Err(io::Error::from_raw_os_error(libc::EADDRINUSE).into())
+    });
+    assert!(
+        matches!(ctx.register_control(Arc::new(Stop(tx))), Err(VmmError::Io(error)) if error.raw_os_error() == Some(libc::EADDRINUSE))
+    );
+    retained.recv().unwrap().stop().unwrap();
+    rx.try_recv().unwrap();
+}
+
+#[test]
+fn vm_contract_control_registration_is_optional() {
+    struct Passive;
+    impl VmInstance for Passive {
+        fn create(_: InstanceSpec) -> VmmResult<Self> {
+            Ok(Self)
+        }
+        fn run(self: Box<Self>, _: RunContext) -> VmmResult<VmExitReason> {
+            Ok(VmExitReason::GuestShutdown)
+        }
+    }
+    let vm: Box<dyn VmInstance> = Box::new(Passive::create(spec()).unwrap());
+    assert_eq!(
+        vm.run(RunContext::new(|_| panic!("unexpected registration")))
+            .unwrap(),
+        VmExitReason::GuestShutdown
+    );
+}
+
+use crate::{
+    BoxID, BoxIDMint,
+    runtime::{
+        layout::{BoxFilesystemLayout, FsLayoutConfig},
+        options::BoxOptions,
+    },
+    util::{PidFileReader, PidRecord},
+    vmm::controller::ShimController,
+};
+
+fn test_layout() -> (tempfile::TempDir, BoxID, BoxFilesystemLayout) {
+    let dir = tempfile::tempdir().unwrap();
+    let id = BoxIDMint::mint();
+    let layout = BoxFilesystemLayout::new(
+        dir.path().join(id.as_str()),
+        FsLayoutConfig::without_bind_mount(),
+        false,
+    );
+    layout.prepare().unwrap();
+    (dir, id, layout)
+}
+
+async fn reconnect_process(
+    id: BoxID,
+    layout: &BoxFilesystemLayout,
+    engine: VmmKind,
+    process: PidRecord,
+) -> VmHandle {
+    let mut buf = [0; 128];
+    let len = process.encode(&mut buf);
+    std::fs::write(layout.pid_file_path(), &buf[..len]).unwrap();
+    VmHandle::reconnect(VmIdentity {
+        box_id: id,
+        layout: layout.clone(),
+        engine,
+        process,
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn vm_contract_start_and_reconnect() {
+    let (dir, id, layout) = test_layout();
+    let mut options = BoxOptions::default();
+    options.advanced.security = crate::jailer::SecurityOptions::disabled();
+    let binary = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|d| d.join("yes"))
+        .find(|p| p.is_file())
+        .unwrap();
+    let ctx = ShimController::new(
+        binary,
+        VmmKind::Libkrun,
+        id.clone(),
+        options,
+        layout.clone(),
+    )
+    .unwrap();
+    assert!(VmHandle::start(&ctx, spec()).await.is_err());
+    let mut boot = spec();
+    boot.box_id = id.to_string();
+    boot.hotplug_mib = 128;
+    unsupported(VmHandle::start(&ctx, boot).await);
+    let mut boot = spec();
+    boot.box_id = id.to_string();
+    boot.home_dir = dir.path().to_owned();
+    boot.transport = boxlite_shared::BoxTransport::Unix {
+        socket_path: dir.path().join("guest.sock"),
+    };
+    let vm = VmHandle::start(&ctx, boot).await.unwrap();
+    let process = PidFileReader::at(layout.pid_file_path()).read().unwrap();
+    let mut identity = VmIdentity {
+        box_id: id,
+        layout: layout.clone(),
+        engine: VmmKind::Libkrun,
+        process,
+    };
+    let attached = VmHandle::reconnect(identity.clone()).await.unwrap();
+    assert_eq!(attached.pid(), vm.pid());
+    assert!(attached.metrics().await.unwrap().memory_bytes.is_some());
+    identity.process.start_time = None;
+    assert!(VmHandle::reconnect(identity.clone()).await.is_err());
+    identity.process.start_time = Some(process.start_time.unwrap().wrapping_add(1));
+    assert!(VmHandle::reconnect(identity.clone()).await.is_err());
+    identity.process = process;
+    identity.box_id = BoxIDMint::mint();
+    assert!(VmHandle::reconnect(identity).await.is_err());
+    let pid_path = layout.pid_file_path();
+    let original = std::fs::read(&pid_path).unwrap();
+    std::fs::write(&pid_path, b"invalid").unwrap();
+    assert!(attached.stop().await.is_err());
+    std::fs::write(&pid_path, original).unwrap();
+    drop(attached);
+    let timeout = Duration::from_millis(10);
+    assert!(tokio::time::timeout(timeout, vm.wait_exit()).await.is_err());
+    assert!(crate::util::is_process_alive(vm.pid()));
+    unsupported(vm.pause(timeout).await);
+    unsupported(vm.resume().await);
+    unsupported(vm.set_memory_target_mib(1024, timeout).await);
+    unsupported(vm.memory_status(timeout).await);
+    unsupported(vm.set_vcpu_count(2, timeout).await);
+    unsupported(vm.vcpu_status().await);
+    unsupported(
+        vm.save_checkpoint(&CheckpointTarget(dir.path().to_owned()), timeout)
+            .await,
+    );
+    unsupported(vm.resize_disk(4096, timeout).await);
+    unsupported(vm.list_mounts().await);
+    let (exit, stop) = tokio::join!(vm.wait_exit(), vm.stop());
+    stop.unwrap();
+    assert_eq!(exit.unwrap(), VmExitReason::Unknown);
+    assert!(crate::util::process_start_time(vm.pid()).is_none());
+    vm.stop().await.unwrap();
+    layout.cleanup().unwrap();
+}
+
+#[tokio::test]
+async fn vm_contract_reconnected_stop_reaps_a_naturally_exited_child() {
+    check_reconnected_stop(true).await;
+}
+
+#[tokio::test]
+async fn vm_contract_reconnected_stop_reaps_a_live_child() {
+    check_reconnected_stop(false).await;
+}
+
+async fn check_reconnected_stop(natural_exit: bool) {
+    let (_dir, id, layout) = test_layout();
+    let mut child = std::process::Command::new("cat")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let process = PidRecord {
+        pid: child.id(),
+        start_time: crate::util::process_start_time(child.id()),
+    };
+    let vm = reconnect_process(id, &layout, VmmKind::Libkrun, process).await;
+    if natural_exit {
+        drop(child.stdin.take());
+        assert_eq!(vm.wait_exit().await.unwrap(), VmExitReason::Unknown);
+    }
+    vm.stop().await.unwrap();
+    assert_eq!(child.wait().unwrap_err().raw_os_error(), Some(libc::ECHILD));
+    vm.clone().stop().await.unwrap();
+    layout.cleanup().unwrap();
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[tokio::test]
+async fn vm_contract_device_roundtrip() {
+    use crate::vmm::vmm_socket::{ControlError, ControlOp, ControlReply, serve};
+    let (dir, id, layout) = test_layout();
+    let process = PidRecord::current();
+    let vm = reconnect_process(id, &layout, VmmKind::Native, process).await;
+    let timeout = Duration::from_secs(5);
+    assert!(matches!(
+        vm.resize_disk(4096, timeout).await,
+        Err(VmmError::Unavailable(_))
+    ));
+    #[cfg(feature = "native")]
+    assert!(matches!(
+        vm.list_mounts().await,
+        Err(VmmError::Unavailable(_))
+    ));
+    let path = layout.sockets().vmm_sock();
+    #[cfg(feature = "native")]
+    let mut stored: Option<ControlMount> = None;
+    serve(&path, move |op, _directory| match op {
+        ControlOp::ResizeDisk { bytes: 16384, .. } => Err(ControlError::Unsupported("test".into())),
+        ControlOp::ResizeDisk { block_id, .. } if block_id == "vda" => {
+            Ok(ControlReply::DiskSize(4096))
+        }
+        #[cfg(feature = "native")]
+        ControlOp::RegisterMount {
+            source,
+            target,
+            read_only,
+            request_id,
+        } if request_id == [7; 16] && _directory.unwrap().metadata().unwrap().is_dir() => {
+            let mount = ControlMount {
+                source,
+                target,
+                read_only,
+                export: "export".into(),
+            };
+            stored = Some(mount.clone());
+            Ok(ControlReply::MountRegistered(mount))
+        }
+        #[cfg(feature = "native")]
+        ControlOp::FindRegisteredMount { request_id } if request_id == [7; 16] => {
+            Ok(ControlReply::RegisteredMount(stored.clone()))
+        }
+        #[cfg(feature = "native")]
+        ControlOp::FindRegisteredMount { .. } => Err(ControlError::Mount(libc::ENOENT)),
+        #[cfg(feature = "native")]
+        ControlOp::ListMounts => Ok(ControlReply::Mounts(stored.clone().into_iter().collect())),
+        #[cfg(feature = "native")]
+        ControlOp::RemoveMount { export } if export == "export" => {
+            stored = None;
+            Ok(ControlReply::MountUpdated)
+        }
+        _ => Err(ControlError::Failed("unexpected request".into())),
+    })
+    .unwrap();
+    assert!(matches!(
+        vm.resize_disk(4096, Duration::MAX).await,
+        Err(VmmError::Runtime(
+            boxlite_shared::BoxliteError::InvalidArgument(_)
+        ))
+    ));
+    assert_eq!(vm.resize_disk(4096, timeout).await.unwrap(), 4096);
+    assert_eq!(vm.resize_disk(8192, timeout).await.unwrap(), 4096);
+    unsupported(vm.resize_disk(16384, timeout).await);
+    #[cfg(feature = "native")]
+    {
+        let mount = vm
+            .register_mount(registration(), File::open(dir.path()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(mount.source, "/host");
+        assert_eq!(mount.target, "/guest");
+        assert!(mount.read_only);
+        assert_eq!(
+            vm.find_registered_mount([7; 16]).await.unwrap(),
+            Some(mount.clone())
+        );
+        assert_eq!(vm.list_mounts().await.unwrap(), vec![mount]);
+        assert!(
+            matches!(vm.find_registered_mount([9;16]).await, Err(VmmError::Io(err)) if err.raw_os_error()==Some(libc::ENOENT))
+        );
+        vm.remove_mount("export").await.unwrap();
+        assert_eq!(vm.find_registered_mount([7; 16]).await.unwrap(), None);
+    }
+    #[cfg(not(feature = "native"))]
+    unsupported(vm.list_mounts().await);
+    layout.cleanup().unwrap();
+}
