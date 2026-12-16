@@ -465,7 +465,6 @@ impl RollbackTarget {
 }
 
 struct CleanupPayload {
-    runtime: SharedRuntimeImpl,
     box_id: BoxID,
     layout: Option<BoxFilesystemLayout>,
     target: Option<RollbackTarget>,
@@ -475,6 +474,10 @@ struct CleanupPayload {
     bind_mount: Option<BindMountHandle>,
     post_stop_drop: Option<Box<dyn Send>>,
     op_lock: Option<crate::lock::OwnedLockGuard>,
+    // Dropped after bind_mount/post_stop_drop/op_lock and before runtime so
+    // shutdown waiters observe full release and RuntimeImpl::drop cannot self-wait.
+    pending_rollback: Option<crate::runtime::rt_impl::PendingRollbackGuard>,
+    runtime: SharedRuntimeImpl,
     last_error: Option<String>,
     /// Set once cleanup has finished (or been handed off to a blocking task/thread)
     /// so `CleanupPayload::drop` does not re-trigger fallback cleanup.
@@ -554,7 +557,6 @@ impl CleanupPayload {
     fn take_remaining(&mut self) -> Self {
         self.completed = true;
         Self {
-            runtime: self.runtime.clone(),
             box_id: self.box_id.clone(),
             layout: self.layout.take(),
             target: self.target.take(),
@@ -564,6 +566,8 @@ impl CleanupPayload {
             bind_mount: self.bind_mount.take(),
             post_stop_drop: self.post_stop_drop.take(),
             op_lock: self.op_lock.take(),
+            pending_rollback: self.pending_rollback.take(),
+            runtime: self.runtime.clone(),
             last_error: self.last_error.take(),
             completed: false,
         }
@@ -595,12 +599,14 @@ impl CleanupPayload {
         drop(self.bind_mount.take());
         drop(self.post_stop_drop.take());
 
-        if return_op_lock {
+        let result = if return_op_lock {
             self.op_lock.take()
         } else {
             drop(self.op_lock.take());
             None
-        }
+        };
+        drop(self.pending_rollback.take());
+        result
     }
 
     fn run_blocking(self) {
@@ -689,7 +695,6 @@ impl Drop for CleanupPayload {
         // runtime drops (OwnedTasks.closed drops spawned futures unpolled) or
         // when `cleanup().await` is cancelled mid-wait.
         let remaining = CleanupPayload {
-            runtime: self.runtime.clone(),
             box_id: self.box_id.clone(),
             layout: self.layout.take(),
             target: self.target.take(),
@@ -699,6 +704,8 @@ impl Drop for CleanupPayload {
             bind_mount: self.bind_mount.take(),
             post_stop_drop: self.post_stop_drop.take(),
             op_lock: self.op_lock.take(),
+            pending_rollback: self.pending_rollback.take(),
+            runtime: self.runtime.clone(),
             last_error: self.last_error.take(),
             completed: true,
         };
@@ -864,7 +871,6 @@ impl CleanupGuard {
             }
         };
         Some(CleanupPayload {
-            runtime: self.runtime.clone(),
             box_id: self.box_id.clone(),
             layout: self.layout.take(),
             target,
@@ -877,6 +883,8 @@ impl CleanupGuard {
             #[cfg(not(test))]
             post_stop_drop: None,
             op_lock: self.op_lock.take(),
+            pending_rollback: Some(self.runtime.begin_rollback()),
+            runtime: self.runtime.clone(),
             last_error: self.last_error.take(),
             completed: false,
         })
