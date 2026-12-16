@@ -112,6 +112,17 @@ where
         .ranges(header.ram_len)
         .map_err(|error| Error::Snapshot(io::Error::new(io::ErrorKind::InvalidData, error)))?;
     let machine = header.read_machine(state_reader)?;
+    if machine
+        .vcpus
+        .iter()
+        .flat_map(|cpu| &cpu.state.cpuid)
+        .any(|e| crate::cpu_features::advertises_nesting(e.function, e.ecx))
+    {
+        return Err(Error::Snapshot(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "snapshot lacks nested CPU state; cold boot from disk instead",
+        )));
+    }
     if let Some((config, _)) = &devices {
         config.validate()?;
     }

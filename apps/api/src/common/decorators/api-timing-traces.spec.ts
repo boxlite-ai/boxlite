@@ -196,18 +196,24 @@ describe('API timing trace relationships', () => {
 
   it('keeps waiter, notification and job children attached to their operations', async () => {
     const subscriber = new EventEmitter() as any
+    subscriber.status = 'ready'
+    subscriber.connect = jest.fn().mockResolvedValue(undefined)
     subscriber.subscribe = jest.fn().mockResolvedValue(1)
+    subscriber.ping = jest.fn().mockResolvedValue('PONG')
+    subscriber.disconnect = jest.fn()
     const waiter = new BoxStateWaiterService(
       {
         findOneByIdOrName: jest.fn().mockResolvedValue({ id: 'box-1', state: BoxState.STARTING }),
         toBoxDto: jest.fn(async (box) => box),
       } as any,
       { duplicate: () => subscriber } as any,
+      { get: () => false } as never,
     )
     const waiting = waiter.waitForStarted('box-1', 'org-1', 5)
     await new Promise((resolve) => setImmediate(resolve))
     subscriber.emit('message', BOX_EVENT_CHANNEL, JSON.stringify({ box: { id: 'box-1', state: BoxState.STARTED } }))
     await waiting
+    waiter.onModuleDestroy()
 
     expectSpanParent('box.state_subscription', 'box.state_wait')
     expectSpanParent('box.state_wait_dto', 'box.state_wait')
@@ -294,13 +300,18 @@ describe('API timing trace relationships', () => {
     jest.useFakeTimers()
     try {
       const subscriber = new EventEmitter() as any
+      subscriber.status = 'ready'
+      subscriber.connect = jest.fn().mockResolvedValue(undefined)
       subscriber.subscribe = jest.fn().mockResolvedValue(1)
+      subscriber.ping = jest.fn().mockResolvedValue('PONG')
+      subscriber.disconnect = jest.fn()
       const waiter = new BoxStateWaiterService(
         {
           findOneByIdOrName: jest.fn().mockResolvedValue({ id: 'box-1', state: BoxState.CREATING }),
           toBoxDto: jest.fn(async (box) => box),
         } as any,
         { duplicate: () => subscriber } as any,
+        { get: () => false } as never,
       )
       const waiting = expect(waiter.waitForStarted('box-1', 'org-1', 1)).rejects.toThrow(
         'Timed out waiting for box box-1 to reach started',
@@ -308,6 +319,7 @@ describe('API timing trace relationships', () => {
       await Promise.resolve()
       await jest.advanceTimersByTimeAsync(1000)
       await waiting
+      waiter.onModuleDestroy()
 
       expectSpanParent('box.state_wait_dto', 'box.state_wait')
     } finally {

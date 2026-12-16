@@ -4,7 +4,6 @@
  */
 
 import { billingAdmission } from '../services/billing-admission'
-import { EventEmitter } from 'events'
 import type { ExecutionContext, INestApplication } from '@nestjs/common'
 import { getRedisConnectionToken } from '@nestjs-modules/ioredis'
 import { Test } from '@nestjs/testing'
@@ -20,6 +19,7 @@ import { RegionBoxAccessGuard } from '../guards/region-box-access.guard'
 import { RunnerService } from '../services/runner.service'
 import { BoxService } from '../services/box.service'
 import { AttachTicketService } from '../services/attach-ticket.service'
+import { BoxStateWaiterService } from '../services/box-state-waiter.service'
 import { BoxController } from './box.controller'
 import { getOpenApiConfig } from '../../openapi.config'
 
@@ -38,9 +38,6 @@ describe('BoxController reached by the preview proxy', () => {
   }
 
   async function startApp(user: Record<string, unknown>): Promise<void> {
-    const subscriber = Object.assign(new EventEmitter(), {
-      subscribe: jest.fn().mockResolvedValue(1),
-    })
     boxService = {
       updateLastActivityAt: jest.fn().mockResolvedValue(undefined),
       findOneByIdOrName: jest
@@ -61,6 +58,7 @@ describe('BoxController reached by the preview proxy', () => {
         RegionBoxAccessGuard,
         { provide: RunnerService, useValue: {} },
         { provide: AttachTicketService, useValue: {} },
+        { provide: BoxStateWaiterService, useValue: {} },
         { provide: BoxService, useValue: boxService },
         { provide: OrganizationService, useValue: { findOne: jest.fn().mockResolvedValue({ id: 'org-1' }) } },
         {
@@ -76,7 +74,6 @@ describe('BoxController reached by the preview proxy', () => {
         {
           provide: getRedisConnectionToken(),
           useValue: {
-            duplicate: jest.fn(() => subscriber),
             get: jest.fn().mockResolvedValue(null),
             set: jest.fn().mockResolvedValue('OK'),
           },

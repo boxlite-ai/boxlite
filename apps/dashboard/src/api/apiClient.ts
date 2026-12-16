@@ -153,12 +153,16 @@ export class ApiClient {
     if (response.status !== 204) throw new BoxliteError('Feature request was not confirmed')
   }
 
-  public async register(turnstileToken: string, referralCode?: string): Promise<User> {
+  public async register(
+    turnstileToken: string | undefined,
+    referralCode?: string,
+    consent?: { accepted: true; tosVersion: string; privacyVersion: string },
+  ): Promise<User> {
     const config = this.v1Config()
     return (
       await this.http.post<User>(
         '/auth/register',
-        { turnstileToken },
+        { turnstileToken, ...consent },
         {
           ...config,
           headers: { ...config.headers, ...(referralCode && { [REFERRAL_CODE_HEADER]: referralCode }) },

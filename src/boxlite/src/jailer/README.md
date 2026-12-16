@@ -145,7 +145,10 @@ child stack and raw syscalls (`src/boxlite/src/vmm/controller/linux_spawn.rs`),
 avoiding `fork()` page-table duplication, `mmap_lock` contention, and TLB
 shootdowns under concurrent box startup. The spawn path introduces no symbols
 newer than `GLIBC_2.28` (matching the `manylinux_2_28` distribution floor, with
-zero `posix_spawn`, `close_range`, or `clone3` libc symbol dependencies).
+zero `posix_spawn`, `close_range`, or `clone3` libc symbol dependencies). Inside
+`linux_spawn::child_entry`, the child calls `close_extra_fds()` before
+`write_pid_file()` so inherited parent file descriptors are released before
+opening the PID file under high concurrency or tight `RLIMIT_NOFILE` limits.
 
 Kernel and cgroup behavior by case:
 
@@ -167,8 +170,14 @@ Kernel and cgroup behavior by case:
   warning.
 - **Other fallbacks**: seccomp-blocked `clone3` (`ENOSYS`/`EPERM`),
   non-`x86_64`/`aarch64` architectures, and custom composite sandboxes fall
-  back seamlessly to `std::process::Command`. The public `Jail::command()`
-  contract and its `pre_exec` hook remain unchanged for direct callers.
+  back seamlessly to `std::process::Command`. `Jail::try_command()` is the
+  recoverable failure entry point for building confined commands, while
+  `Jail::command()` preserves its signature for compatibility: if
+  `try_command()` returns an error, it logs the full `BoxliteError` and returns
+  a fail-closed `Command` whose `spawn()` fails with `EIO` via an
+  async-signal-safe `pre_exec` hook without executing the target binary (callers
+  that need the error value or inspect the `Command` without spawning should
+  use `Jail::try_command()`).
 - **Restart after `cgroup.kill` and stdin failure diagnostics**: `reap_box`
   terminates the box process tree via `cgroup.kill`, which increments the
   cgroup's kernel `kill_seq`; on affected Linux kernels lacking upstream commit

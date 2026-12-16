@@ -4,26 +4,56 @@
  */
 
 import { EventEmitter } from 'events'
-import { HttpStatus, RequestTimeoutException } from '@nestjs/common'
+import { getRedisConnectionToken } from '@nestjs-modules/ioredis'
+import { HttpStatus, Logger, RequestTimeoutException } from '@nestjs/common'
+import { Test } from '@nestjs/testing'
+import { TypedConfigService } from '../../config/typed-config.service'
+import { BoxDto } from '../dto/box.dto'
 import { BoxProgressPhase } from '../enums/box-progress-phase.enum'
 import { BoxState } from '../enums/box-state.enum'
 import { BoxPreparingImageTimeoutError } from '../errors/box-preparing-image-timeout.error'
 import { BoxReadinessError } from '../errors/box-readiness.error'
 import { BoxStateWaiterService } from './box-state-waiter.service'
+import { BoxService } from './box.service'
 import { BOX_EVENT_CHANNEL } from '../../common/constants/constants'
 import { NotificationService } from '../../notification/services/notification.service'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
 
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  let reject!: (error: Error) => void
+  const promise = new Promise<T>((done, fail) => {
+    resolve = done
+    reject = fail
+  })
+  return { promise, resolve, reject }
+}
+
 function makeWaiter(initialState = BoxState.STARTING, toBoxDto?: (box: any) => Promise<any>) {
   const subscriber = new EventEmitter() as any
+  subscriber.status = 'ready'
+  subscriber.connect = jest.fn().mockResolvedValue(undefined)
   subscriber.subscribe = jest.fn().mockResolvedValue(1)
-  subscriber.quit = jest.fn().mockResolvedValue(undefined)
+  subscriber.ping = jest.fn().mockResolvedValue('PONG')
+  subscriber.disconnect = jest.fn()
   const redis = { duplicate: jest.fn(() => subscriber) } as any
   const boxService = {
     findOneByIdOrName: jest.fn().mockResolvedValue({ id: 'box-1', state: initialState }),
     toBoxDto: jest.fn(toBoxDto ?? (async (box: any) => box)),
   } as any
-  return { waiter: new BoxStateWaiterService(boxService, redis), subscriber, boxService }
+  const config = { get: () => false } as never
+  return { waiter: new BoxStateWaiterService(boxService, redis, config), subscriber, boxService, redis }
+}
+
+function makeWaiterWithStalledActivity() {
+  const harness = makeWaiter()
+  const getLastActivityAt = jest.fn(() => new Promise(() => undefined))
+  const service = Object.assign(Object.create(BoxService.prototype), {
+    boxActivityService: { getLastActivityAt },
+    imagePreparationService: { preparingImage: async () => new Set(['box-1']) },
+  })
+  harness.boxService.toBoxDto.mockImplementation(service.toBoxDto.bind(service))
+  return { ...harness, getLastActivityAt }
 }
 
 describe('BoxStateWaiterService', () => {
@@ -184,6 +214,71 @@ describe('BoxStateWaiterService', () => {
     await waiter.waitForStarted('box-1', 'org-1', 1).catch(() => undefined)
 
     expect(subscriber.listenerCount('error')).toBeGreaterThan(0)
+    waiter.onModuleDestroy()
+  })
+
+  it.each([1, 3])('resubscribes after %i failed boot subscription attempts', async (failures) => {
+    jest.useFakeTimers()
+    const { waiter, subscriber, redis } = makeWaiter()
+    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined)
+    const destroy = jest.fn(() => subscriber.emit('close'))
+    subscriber.stream = { destroy }
+    for (let i = 0; i < failures; i++) subscriber.subscribe.mockRejectedValueOnce(new Error('connection refused'))
+    try {
+      waiter.onModuleInit()
+      for (let i = 0; i < failures; i++) {
+        await jest.advanceTimersByTimeAsync(0)
+        expect(destroy).toHaveBeenCalledTimes(i + 1)
+        subscriber.stream = { destroy }
+        subscriber.emit('ready')
+      }
+      await jest.advanceTimersByTimeAsync(5_000)
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('connection refused'))
+      expect(subscriber.subscribe).toHaveBeenCalledTimes(failures + 1)
+      expect(subscriber.ping).toHaveBeenCalledTimes(1)
+      expect(redis.duplicate).toHaveBeenCalledTimes(1)
+    } finally {
+      waiter.onModuleDestroy()
+      warn.mockRestore()
+      jest.useRealTimers()
+    }
+  })
+
+  it.each([false, true])('configures the startup subscription with SKIP_CONNECTIONS=%s', async (skipConnections) => {
+    const { subscriber, boxService, redis } = makeWaiter()
+    const connection = deferred<void>()
+    subscriber.connect.mockReturnValue(connection.promise)
+    const module = await Test.createTestingModule({
+      providers: [
+        BoxStateWaiterService,
+        { provide: BoxService, useValue: boxService },
+        { provide: getRedisConnectionToken(), useValue: redis },
+        { provide: TypedConfigService, useValue: { get: () => skipConnections } },
+      ],
+    }).compile()
+    try {
+      await module.init()
+      expect(subscriber.connect).toHaveBeenCalledTimes(skipConnections ? 0 : 1)
+      if (skipConnections) return
+      expect(redis.duplicate).toHaveBeenCalledWith(
+        expect.objectContaining({ commandTimeout: 1_000, enableAutoPipelining: false }),
+      )
+
+      connection.resolve()
+      await new Promise((resolve) => setImmediate(resolve))
+      expect(subscriber.subscribe).toHaveBeenCalledWith(BOX_EVENT_CHANNEL)
+
+      const waiter = module.get(BoxStateWaiterService)
+      const pending = waiter.waitForStartedOrCurrent({ id: 'box-1', state: BoxState.STARTING } as never, 'org-1', 1)
+      const started = { id: 'box-1', state: BoxState.STARTED }
+      subscriber.emit('message', BOX_EVENT_CHANNEL, JSON.stringify({ box: started }))
+
+      await expect(pending).resolves.toEqual(started)
+      expect(redis.duplicate).toHaveBeenCalledTimes(1)
+    } finally {
+      connection.resolve()
+      await module.close()
+    }
   })
 
   it('resolves concurrent waiters for the same box from one state event', async () => {
@@ -423,6 +518,254 @@ describe('BoxStateWaiterService', () => {
     expect(started).toHaveBeenCalledWith({ id: 'box-1', state: BoxState.STARTED })
   })
 
+  it.each([
+    [BoxState.STARTED, BoxDesiredState.STOPPED],
+    [BoxState.STOPPED, BoxDesiredState.STARTED],
+  ])('uses the stored %s state from the deadline lookup', async (state, desiredState) => {
+    jest.useFakeTimers()
+    try {
+      const { waiter, boxService } = makeWaiter()
+      const onStarted = jest.fn()
+      const pending =
+        state === BoxState.STARTED
+          ? waiter.waitForStarted('box-1', 'org-1', 30, onStarted)
+          : waiter.waitForStopped('box-1', 'org-1', 30)
+      const result = pending.catch((error: unknown) => error)
+      await jest.advanceTimersByTimeAsync(2_000)
+
+      boxService.findOneByIdOrName.mockResolvedValue({ id: 'box-1', state, desiredState })
+      await jest.advanceTimersByTimeAsync(28_000)
+
+      await expect(result).resolves.toMatchObject({ id: 'box-1', state })
+      expect(boxService.findOneByIdOrName).toHaveBeenLastCalledWith('box-1', 'org-1', true)
+      expect(onStarted).toHaveBeenCalledTimes(state === BoxState.STARTED ? 1 : 0)
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+
+  it('uses the update time for strict deadline success without waiting for activity', async () => {
+    jest.useFakeTimers()
+    const { waiter, boxService, getLastActivityAt } = makeWaiterWithStalledActivity()
+    try {
+      const updatedAt = new Date('2026-01-01T00:00:00Z')
+      const pending = waiter.waitForStarted('box-1', 'org-1', 30).catch((error: unknown) => error)
+      await jest.advanceTimersByTimeAsync(2_000)
+      boxService.findOneByIdOrName.mockResolvedValue({ id: 'box-1', state: BoxState.STARTED, updatedAt })
+      await jest.advanceTimersByTimeAsync(30_000)
+
+      await expect(pending).resolves.toMatchObject({ state: BoxState.STARTED, lastActivityAt: updatedAt.toISOString() })
+      expect(getLastActivityAt).not.toHaveBeenCalled()
+    } finally {
+      waiter.onModuleDestroy()
+      jest.useRealTimers()
+    }
+  })
+
+  it.each([
+    { state: BoxState.STARTED, lastActivityAt: '2026-01-01T00:01:00.000Z' },
+    { state: BoxState.STARTED, lastActivityAt: undefined },
+    { state: BoxState.STARTING, lastActivityAt: '2026-01-01T00:01:00.000Z' },
+  ])('reuses Dashboard activity $lastActivityAt at the $state deadline', async ({ state, lastActivityAt }) => {
+    jest.useFakeTimers()
+    const { waiter, boxService, getLastActivityAt } = makeWaiterWithStalledActivity()
+    try {
+      const initial = { id: 'box-1', state: BoxState.STOPPED, lastActivityAt } as BoxDto
+      boxService.findOneByIdOrName.mockResolvedValue({ id: initial.id, state, updatedAt: new Date() })
+      const result = waiter.waitForStartedOrCurrent(initial, 'org-1', 30)
+      await jest.advanceTimersByTimeAsync(30_000)
+
+      expect(getLastActivityAt).not.toHaveBeenCalled()
+      await expect(result).resolves.toMatchObject({ state, lastActivityAt })
+    } finally {
+      waiter.onModuleDestroy()
+      jest.useRealTimers()
+    }
+  })
+
+  it('still reads current activity when Dashboard receives a startup event', async () => {
+    const { waiter, subscriber, getLastActivityAt } = makeWaiterWithStalledActivity()
+    try {
+      const initial = { id: 'box-1', state: BoxState.STARTING, lastActivityAt: '2026-01-01T00:00:00.000Z' } as BoxDto
+      const activity = new Date('2026-01-01T00:01:00Z')
+      getLastActivityAt.mockResolvedValueOnce(activity)
+      const result = waiter.waitForStartedOrCurrent(initial, 'org-1', 30)
+      const box = { id: initial.id, state: BoxState.STARTED, updatedAt: new Date() }
+      subscriber.emit('message', BOX_EVENT_CHANNEL, JSON.stringify({ box }))
+
+      await expect(result).resolves.toMatchObject({ state: BoxState.STARTED, lastActivityAt: activity.toISOString() })
+      expect(getLastActivityAt).toHaveBeenCalledTimes(1)
+    } finally {
+      waiter.onModuleDestroy()
+    }
+  })
+
+  it('rejects a failed Dashboard recovery before reading activity at the deadline', async () => {
+    jest.useFakeTimers()
+    const { waiter, boxService, getLastActivityAt } = makeWaiterWithStalledActivity()
+    try {
+      const initial = { id: 'box-1', state: BoxState.STARTING } as BoxDto
+      boxService.findOneByIdOrName.mockResolvedValue({
+        id: initial.id,
+        state: BoxState.ERROR,
+        errorReason: 'runner lost',
+      })
+      const result = expect(waiter.waitForStartedOrCurrent(initial, 'org-1', 30)).rejects.toMatchObject({
+        status: HttpStatus.BAD_REQUEST,
+        message: 'Box failed to start: runner lost',
+      })
+      await jest.advanceTimersByTimeAsync(30_000)
+      await result
+      expect(getLastActivityAt).not.toHaveBeenCalled()
+    } finally {
+      waiter.onModuleDestroy()
+      jest.useRealTimers()
+    }
+  })
+
+  it('keeps the initial activity when Dashboard falls back to the latest event', async () => {
+    jest.useFakeTimers()
+    const { waiter, boxService, subscriber, getLastActivityAt } = makeWaiterWithStalledActivity()
+    try {
+      const lastActivityAt = '2026-01-01T00:01:00.000Z'
+      const initial = { id: 'box-1', state: BoxState.STOPPED, lastActivityAt } as BoxDto
+      boxService.findOneByIdOrName.mockRejectedValue(new Error('lookup failed'))
+      const result = waiter.waitForStartedOrCurrent(initial, 'org-1', 30)
+      const box = { id: initial.id, state: BoxState.STARTING, updatedAt: new Date() }
+      subscriber.emit('message', BOX_EVENT_CHANNEL, JSON.stringify({ box }))
+      await jest.advanceTimersByTimeAsync(30_000)
+
+      expect(getLastActivityAt).not.toHaveBeenCalled()
+      await expect(result).resolves.toMatchObject({ state: BoxState.STARTING, lastActivityAt })
+    } finally {
+      waiter.onModuleDestroy()
+      jest.useRealTimers()
+    }
+  })
+
+  it('skips the readiness callback if admission aborts during the deadline lookup', async () => {
+    jest.useFakeTimers()
+    const { waiter, boxService } = makeWaiter()
+    try {
+      const controller = new AbortController()
+      const onStarted = jest.fn()
+      const pending = waiter.waitForStarted('box-1', 'org-1', 30, onStarted, undefined, controller.signal)
+      await jest.advanceTimersByTimeAsync(2_000)
+      const lookup = deferred<{ id: string; state: BoxState }>()
+      boxService.findOneByIdOrName.mockReturnValueOnce(lookup.promise)
+      await jest.advanceTimersByTimeAsync(28_000)
+      expect(boxService.findOneByIdOrName).toHaveBeenLastCalledWith('box-1', 'org-1', true)
+
+      controller.abort()
+      lookup.resolve({ id: 'box-1', state: BoxState.STARTED })
+      await expect(pending).resolves.toMatchObject({ state: BoxState.STARTED })
+      expect(onStarted).not.toHaveBeenCalled()
+    } finally {
+      waiter.onModuleDestroy()
+      jest.useRealTimers()
+    }
+  })
+
+  it('lets the deadline lookup settle a wait even when the first subscription is pending', async () => {
+    jest.useFakeTimers()
+    try {
+      const { waiter, subscriber, boxService } = makeWaiter()
+      const subscription = deferred<number>()
+      subscriber.subscribe.mockReturnValue(subscription.promise)
+      const settled = jest.fn()
+      const pending = waiter.waitForStarted('box-1', 'org-1', 30).then(settled, settled)
+      try {
+        await jest.advanceTimersByTimeAsync(2_000)
+        boxService.findOneByIdOrName.mockResolvedValue({ id: 'box-1', state: BoxState.STARTED })
+        await jest.advanceTimersByTimeAsync(28_000)
+
+        expect(settled).toHaveBeenCalledWith({ id: 'box-1', state: BoxState.STARTED })
+        expect(boxService.findOneByIdOrName).toHaveBeenLastCalledWith('box-1', 'org-1', true)
+      } finally {
+        subscription.resolve(1)
+        await jest.advanceTimersByTimeAsync(30_000)
+        await pending
+      }
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+
+  it.each(['event', 'read success', 'read failure'])(
+    'ignores a late %s once the deadline lookup has started',
+    async (lateObservation) => {
+      jest.useFakeTimers()
+      try {
+        const { waiter, subscriber, boxService } = makeWaiter()
+        const afterSubscription = deferred<{ id: string; state: BoxState }>()
+        boxService.findOneByIdOrName
+          .mockResolvedValueOnce({ id: 'box-1', state: BoxState.STARTING })
+          .mockReturnValueOnce(afterSubscription.promise)
+        const onStarted = jest.fn()
+        const result = waiter.waitForStarted('box-1', 'org-1', 30, onStarted).catch((error: unknown) => error)
+        await jest.advanceTimersByTimeAsync(2_000)
+
+        const deadlineLookup = deferred<{ id: string; state: BoxState; errorReason: string }>()
+        boxService.findOneByIdOrName.mockReturnValueOnce(deadlineLookup.promise)
+        await jest.advanceTimersByTimeAsync(28_000)
+        expect(boxService.findOneByIdOrName).toHaveBeenLastCalledWith('box-1', 'org-1', true)
+
+        const started = { id: 'box-1', state: BoxState.STARTED }
+        if (lateObservation === 'event') {
+          subscriber.emit('message', BOX_EVENT_CHANNEL, JSON.stringify({ box: started }))
+          afterSubscription.resolve({ ...started, state: BoxState.STARTING })
+        } else if (lateObservation === 'read success') {
+          afterSubscription.resolve(started)
+        } else {
+          afterSubscription.reject(new Error('earlier lookup failed'))
+        }
+        await jest.advanceTimersByTimeAsync(0)
+        deadlineLookup.resolve({ id: 'box-1', state: BoxState.ERROR, errorReason: 'runner lost' })
+
+        const error = (await result) as BoxReadinessError
+        expect(error).toBeInstanceOf(BoxReadinessError)
+        expect(error.getResponse()).toMatchObject({ code: 'BOX_STATE_TRANSITION_FAILED', boxId: 'box-1' })
+        expect(onStarted).not.toHaveBeenCalled()
+      } finally {
+        jest.useRealTimers()
+      }
+    },
+  )
+
+  it.each(['initial read', 'post-subscription read', 'event'])(
+    'completes the stop wait from the %s when another request has already submitted Start',
+    async (observation) => {
+      jest.useFakeTimers()
+      const { waiter, subscriber, boxService } = makeWaiter(BoxState.STOPPING)
+      try {
+        const stopped = { id: 'box-1', state: BoxState.STOPPED, desiredState: BoxDesiredState.STARTED }
+        if (observation === 'initial read') boxService.findOneByIdOrName.mockResolvedValueOnce(stopped)
+        if (observation === 'post-subscription read') {
+          boxService.findOneByIdOrName
+            .mockResolvedValueOnce({ id: 'box-1', state: BoxState.STOPPING })
+            .mockResolvedValueOnce(stopped)
+        }
+        const completed = jest.fn()
+        const pending = waiter.waitForStopped('box-1', 'org-1', 30).then(completed, completed)
+        await jest.advanceTimersByTimeAsync(0)
+        if (observation === 'event') {
+          subscriber.emit('message', BOX_EVENT_CHANNEL, JSON.stringify({ box: stopped }))
+          await jest.advanceTimersByTimeAsync(0)
+        }
+
+        try {
+          expect(completed).toHaveBeenCalledWith(stopped)
+        } finally {
+          await jest.advanceTimersByTimeAsync(30_000)
+          await pending
+        }
+      } finally {
+        waiter.onModuleDestroy()
+        jest.useRealTimers()
+      }
+    },
+  )
+
   it('rejects instead of returning a non-target state on timeout', async () => {
     jest.useFakeTimers()
     const { waiter } = makeWaiter()
@@ -441,24 +784,30 @@ describe('BoxStateWaiterService', () => {
    * request is answered. A caller told only "timed out" would read that as a
    * stuck box and retry straight into the same wait.
    */
-  it('says what the box was waiting on when the wait ends mid-pull', async () => {
+  it('keeps image progress and Retry-After when the activity store stalls', async () => {
     jest.useFakeTimers()
-    const progress = { phase: BoxProgressPhase.PREPARING_IMAGE, retryAfterMs: 5000 }
-    const { waiter } = makeWaiter(BoxState.CREATING, async (box: any) => ({ ...box, progress }))
-    const pending = waiter.waitForStarted('box-1', 'org-1', 1).catch((error) => error)
-    await Promise.resolve()
-    await jest.advanceTimersByTimeAsync(1000)
+    const { waiter, boxService, getLastActivityAt } = makeWaiterWithStalledActivity()
+    try {
+      const box = { id: 'box-1', state: BoxState.CREATING, updatedAt: new Date() }
+      boxService.findOneByIdOrName.mockResolvedValue(box)
+      const pending = waiter.waitForStarted(box.id, 'org-1', 1).catch((error) => error)
+      await jest.advanceTimersByTimeAsync(3_000)
 
-    const error = await pending
-    expect(error).toBeInstanceOf(BoxPreparingImageTimeoutError)
-    expect(error.getStatus()).toBe(HttpStatus.REQUEST_TIMEOUT)
-    expect(error.getResponse()).toEqual({
-      message: 'Timed out waiting for box box-1 to reach started',
-      progress,
-      boxId: 'box-1',
-    })
-    expect(error.retryAfterSeconds).toBe(5)
-    jest.useRealTimers()
+      const error = await pending
+      expect(error).toBeInstanceOf(BoxPreparingImageTimeoutError)
+      expect(error.getStatus()).toBe(HttpStatus.REQUEST_TIMEOUT)
+      expect(error.getResponse()).toEqual({
+        message: 'Timed out waiting for box box-1 to reach started',
+        progress: { phase: BoxProgressPhase.PREPARING_IMAGE, retryAfterMs: 5000 },
+        boxId: box.id,
+      })
+      expect(error.retryAfterSeconds).toBe(5)
+      expect(getLastActivityAt).not.toHaveBeenCalled()
+      expect(boxService.toBoxDto).toHaveBeenCalledWith(box, { lastActivityAt: box.updatedAt })
+    } finally {
+      waiter.onModuleDestroy()
+      jest.useRealTimers()
+    }
   })
 
   it('keeps the plain timeout when the box was not waiting on an image', async () => {

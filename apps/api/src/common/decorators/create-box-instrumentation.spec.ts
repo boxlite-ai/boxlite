@@ -88,17 +88,28 @@ describe('create box instrumentation contracts', () => {
 
   it('records the state wait, subscription and waiter DTO stages', async () => {
     const subscriber = new EventEmitter() as any
+    subscriber.status = 'ready'
+    subscriber.connect = jest.fn().mockResolvedValue(undefined)
     subscriber.subscribe = jest.fn().mockResolvedValue(1)
+    subscriber.ping = jest.fn().mockResolvedValue('PONG')
+    subscriber.disconnect = jest.fn()
     const boxService = {
       findOneByIdOrName: jest.fn().mockResolvedValue({ id: 'box-1', state: BoxState.STARTING }),
       toBoxDto: jest.fn(async (box) => box),
     }
-    const waiter = new BoxStateWaiterService(boxService as any, { duplicate: () => subscriber } as any)
+    const waiter = new BoxStateWaiterService(
+      boxService as any,
+      { duplicate: () => subscriber } as any,
+      {
+        get: () => false,
+      } as never,
+    )
 
     const waiting = waiter.waitForStarted('box-1', 'org-1', 5)
     await new Promise((resolve) => setImmediate(resolve))
     subscriber.emit('message', BOX_EVENT_CHANNEL, JSON.stringify({ box: { id: 'box-1', state: BoxState.STARTED } }))
     await waiting
+    waiter.onModuleDestroy()
 
     await expectHistograms('box_state_wait_duration', 'box_state_subscription_duration', 'box_state_wait_dto_duration')
   })

@@ -37,15 +37,15 @@ type Props = {
 export function ConfigProvider(props: Props) {
   const { data: config } = useSuspenseQuery({
     queryKey: queryKeys.config.all,
-    queryFn: async () => {
-      const res = await fetch(`${apiUrl}/config`)
+    queryFn: async ({ signal }) => {
+      const res = await fetch(`${apiUrl}/config`, { signal })
       if (!res.ok) {
         throw res
       }
       return res.json() as Promise<BoxliteConfiguration>
     },
     // App config (OIDC issuer, feature flags, domains) is fixed for a deploy.
-    // Never refetch it on navigation — it gates AuthProvider construction.
+    // Keep it fresh for ordinary navigation; registration explicitly refreshes it.
     staleTime: Infinity,
     gcTime: Infinity,
   })

@@ -1703,8 +1703,10 @@ export class BoxService {
    * to the client as a failed creation and invite a duplicate on retry. The
    * auto-lifecycle paths keep reading it directly, where the distinction
    * between "unknown" and "idle" decides whether a box is stopped.
+   * Pass null to preserve a missing activity timestamp from a snapshot.
+   * An undefined timestamp triggers a fresh activity read.
    */
-  async toBoxDto(box: Box, options: { lastActivityAt?: Date; preparingImage?: boolean } = {}): Promise<BoxDto> {
+  async toBoxDto(box: Box, options: Pick<BoxDtoReads, 'lastActivityAt' | 'preparingImage'> = {}): Promise<BoxDto> {
     const reads = await this.resolveDtoMetadata(box, options.lastActivityAt, options.preparingImage)
     return BoxDto.fromBox(box, reads)
   }
@@ -1715,7 +1717,7 @@ export class BoxService {
    * a caller polling a creating box reads it through
    * {@link toBoxDtoWithExitCode}, and that is the caller progress is for.
    */
-  private async resolveDtoMetadata(box: Box, activityAt?: Date, preparingImage?: boolean): Promise<BoxDtoReads> {
+  private async resolveDtoMetadata(box: Box, activityAt?: Date | null, preparingImage?: boolean): Promise<BoxDtoReads> {
     const [lastActivityAt, preparing] = await Promise.all([
       activityAt === undefined
         ? this.boxActivityService.getLastActivityAt(box.id).catch((err) => {

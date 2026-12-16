@@ -1122,59 +1122,66 @@ pub fn set_backing_file_path(qcow2_path: &Path, new_backing: &Path) -> BoxliteRe
 }
 
 /// Maximum depth for backing chain walks (prevents infinite loops from circular refs).
-const MAX_BACKING_CHAIN_DEPTH: usize = 8;
+pub(super) const MAX_BACKING_CHAIN_DEPTH: usize = 8;
+
+/// Read the next verified backing file in a qcow2 chain.
+///
+/// Returns `Ok(None)` when `current` is a raw (non-qcow2) file or a standalone
+/// qcow2 with no backing file. Returns `Err` if `current` cannot be read, has an
+/// invalid qcow2 header, or its referenced backing file is missing/uninspectable.
+pub(super) fn read_next_backing_path(current: &Path) -> BoxliteResult<Option<PathBuf>> {
+    if !has_qcow2_magic(current)? {
+        tracing::debug!(
+            path = %current.display(),
+            "Reached non-qcow2 backing file; ending backing chain"
+        );
+        return Ok(None);
+    }
+
+    let Some(backing) = read_backing_file_path(current)? else {
+        return Ok(None);
+    };
+
+    let backing_path = PathBuf::from(backing);
+    if !backing_path.try_exists().map_err(|e| {
+        BoxliteError::Storage(format!(
+            "Failed to inspect backing path {}: {}",
+            backing_path.display(),
+            e
+        ))
+    })? {
+        return Err(BoxliteError::Storage(format!(
+            "Missing backing file {} referenced by {}",
+            backing_path.display(),
+            current.display()
+        )));
+    }
+    Ok(Some(backing_path))
+}
 
 /// Walk a qcow2 backing chain, returning all backing file paths.
 ///
-/// Follows backing references from `path` until: no backing, file missing,
-/// read error, or depth limit. Returns partial results on error.
+/// Follows backing references from `path` until reaching a raw (non-qcow2) file,
+/// a standalone qcow2 with no backing file, or `MAX_BACKING_CHAIN_DEPTH`.
+/// Returns `Ok(vec![])` for raw files and standalone qcow2 images.
+/// Returns `Err` if any visited file in the chain cannot be opened/read, has an
+/// invalid qcow2 header, or references a missing backing file.
 /// Does NOT include `path` itself.
-pub fn read_backing_chain(path: &Path) -> Vec<PathBuf> {
+pub fn read_backing_chain(path: &Path) -> BoxliteResult<Vec<PathBuf>> {
     let mut chain = Vec::new();
     let mut current = path.to_path_buf();
 
     for _ in 0..MAX_BACKING_CHAIN_DEPTH {
-        match has_qcow2_magic(&current) {
-            Ok(true) => {}
-            Ok(false) => {
-                tracing::debug!(
-                    path = %current.display(),
-                    "Reached non-qcow2 backing file; ending backing chain"
-                );
-                break;
-            }
-            Err(e) => {
-                tracing::warn!(
-                    path = %current.display(),
-                    error = %e,
-                    "Failed to inspect qcow2 backing path — returning partial chain"
-                );
-                break;
-            }
-        }
-
-        match read_backing_file_path(&current) {
-            Ok(Some(backing)) => {
-                let backing_path = PathBuf::from(backing);
-                if !backing_path.exists() {
-                    break;
-                }
+        match read_next_backing_path(&current)? {
+            Some(backing_path) => {
                 chain.push(backing_path.clone());
                 current = backing_path;
             }
-            Ok(None) => break,
-            Err(e) => {
-                tracing::warn!(
-                    path = %current.display(),
-                    error = %e,
-                    "Failed to read qcow2 backing path — returning partial chain"
-                );
-                break;
-            }
+            None => break,
         }
     }
 
-    chain
+    Ok(chain)
 }
 
 /// Return true when `path` starts with the QCOW2 magic (`QFI\xfb`).
@@ -1234,20 +1241,32 @@ pub(super) fn chain_references(root: &Path, candidate: &Path) -> BoxliteResult<b
 /// Used by snapshot removal to ensure no other disk depends on the snapshot
 /// being deleted — including other snapshot disks, clone bases, and the
 /// box's current container disk.
-pub fn is_backing_dependency(target: &Path, chain_root: &Path) -> bool {
+pub fn is_backing_dependency(target: &Path, chain_root: &Path) -> BoxliteResult<bool> {
     let target_canonical = match target.canonicalize() {
         Ok(p) => p,
-        Err(_) => return false,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(e) => {
+            return Err(BoxliteError::Storage(format!(
+                "Failed to canonicalize target {}: {}",
+                target.display(),
+                e
+            )));
+        }
     };
 
-    for backing in read_backing_chain(chain_root) {
-        if let Ok(canonical) = backing.canonicalize()
-            && canonical == target_canonical
-        {
-            return true;
+    for backing in read_backing_chain(chain_root)? {
+        let canonical = backing.canonicalize().map_err(|e| {
+            BoxliteError::Storage(format!(
+                "Failed to canonicalize backing file {}: {}",
+                backing.display(),
+                e
+            ))
+        })?;
+        if canonical == target_canonical {
+            return Ok(true);
         }
     }
-    false
+    Ok(false)
 }
 
 /// QCOW2 magic number: "QFI\xfb".
@@ -1641,6 +1660,21 @@ mod tests {
         assert!(!has_qcow2_magic(&raw_path).unwrap());
     }
 
+    #[cfg(unix)]
+    struct RestorePermissions {
+        path: PathBuf,
+        mode: u32,
+    }
+
+    #[cfg(unix)]
+    impl Drop for RestorePermissions {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ =
+                std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(self.mode));
+        }
+    }
+
     #[test]
     fn test_read_backing_chain_stops_at_raw_backing_file() {
         let dir = TempDir::new().unwrap();
@@ -1649,9 +1683,156 @@ mod tests {
         std::fs::write(&raw_path, vec![0u8; 4096]).unwrap();
         write_qcow2_with_backing(&qcow2_path, Some(&raw_path.to_string_lossy()));
 
-        let chain = read_backing_chain(&qcow2_path);
+        let chain = read_backing_chain(&qcow2_path).unwrap();
 
         assert_eq!(chain, vec![raw_path]);
+    }
+
+    #[test]
+    fn test_read_backing_chain_standalone_and_raw_return_empty() {
+        let dir = TempDir::new().unwrap();
+        let raw_path = dir.path().join("base.ext4");
+        std::fs::write(&raw_path, vec![0u8; 4096]).unwrap();
+        assert_eq!(
+            read_backing_chain(&raw_path).unwrap(),
+            Vec::<PathBuf>::new()
+        );
+
+        let standalone = dir.path().join("standalone.qcow2");
+        write_qcow2_with_backing(&standalone, None);
+        assert_eq!(
+            read_backing_chain(&standalone).unwrap(),
+            Vec::<PathBuf>::new()
+        );
+    }
+
+    #[test]
+    fn test_read_backing_chain_multi_level_chain() {
+        let dir = TempDir::new().unwrap();
+        let base_path = dir.path().join("base.ext4");
+        let mid_path = dir.path().join("mid.qcow2");
+        let leaf_path = dir.path().join("leaf.qcow2");
+        std::fs::write(&base_path, vec![0u8; 4096]).unwrap();
+        write_qcow2_with_backing(&mid_path, Some(&base_path.to_string_lossy()));
+        write_qcow2_with_backing(&leaf_path, Some(&mid_path.to_string_lossy()));
+
+        let chain = read_backing_chain(&leaf_path).unwrap();
+
+        assert_eq!(chain, vec![mid_path, base_path]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_read_backing_chain_errors_on_unreadable_qcow2() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+
+        let dir = TempDir::new().unwrap();
+        let qcow2_path = dir.path().join("child.qcow2");
+        let raw_path = dir.path().join("base.ext4");
+        std::fs::write(&raw_path, vec![0u8; 4096]).unwrap();
+        write_qcow2_with_backing(&qcow2_path, Some(&raw_path.to_string_lossy()));
+
+        std::fs::set_permissions(&qcow2_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let _guard = RestorePermissions {
+            path: qcow2_path.clone(),
+            mode: 0o644,
+        };
+
+        let err = read_backing_chain(&qcow2_path)
+            .expect_err("unreadable qcow2 must return Err instead of silently returning empty Vec");
+        assert!(
+            err.to_string().contains("Failed to open"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_read_backing_chain_errors_on_unreadable_intermediate_backing() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+
+        let dir = TempDir::new().unwrap();
+        let base_path = dir.path().join("base.ext4");
+        let mid_path = dir.path().join("mid.qcow2");
+        let leaf_path = dir.path().join("leaf.qcow2");
+        std::fs::write(&base_path, vec![0u8; 4096]).unwrap();
+        write_qcow2_with_backing(&mid_path, Some(&base_path.to_string_lossy()));
+        write_qcow2_with_backing(&leaf_path, Some(&mid_path.to_string_lossy()));
+
+        std::fs::set_permissions(&mid_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let _guard = RestorePermissions {
+            path: mid_path.clone(),
+            mode: 0o644,
+        };
+
+        let err = read_backing_chain(&leaf_path)
+            .expect_err("unreadable intermediate backing must return Err instead of partial chain");
+        assert!(
+            err.to_string().contains("Failed to open"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_read_backing_chain_errors_on_missing_backing_file() {
+        let dir = TempDir::new().unwrap();
+        let missing = dir.path().join("missing.ext4");
+        let qcow2_path = dir.path().join("child.qcow2");
+        write_qcow2_with_backing(&qcow2_path, Some(&missing.to_string_lossy()));
+
+        let err = read_backing_chain(&qcow2_path)
+            .expect_err("missing backing file must return Err instead of silently truncating");
+        assert!(
+            err.to_string().contains("Missing backing file"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_read_backing_chain_errors_on_truncated_qcow2_header() {
+        let dir = TempDir::new().unwrap();
+        let qcow2_path = dir.path().join("truncated.qcow2");
+        std::fs::write(&qcow2_path, b"QFI\xfb").unwrap();
+
+        assert!(
+            read_backing_chain(&qcow2_path).is_err(),
+            "truncated qcow2 header must return Err"
+        );
+    }
+
+    #[test]
+    fn test_read_backing_chain_caps_at_max_depth() {
+        let dir = TempDir::new().unwrap();
+        let base = dir.path().join("layer-0.qcow2");
+        write_qcow2_with_backing(&base, None);
+
+        let mut prev = base.clone();
+        for depth in 1..=MAX_BACKING_CHAIN_DEPTH {
+            let next = dir.path().join(format!("layer-{depth}.qcow2"));
+            write_qcow2_with_backing(&next, Some(&prev.to_string_lossy()));
+            prev = next;
+        }
+
+        // Exactly MAX_BACKING_CHAIN_DEPTH backing links returns all links.
+        let at_limit = read_backing_chain(&prev).unwrap();
+        assert_eq!(at_limit.len(), MAX_BACKING_CHAIN_DEPTH);
+        assert_eq!(at_limit.last(), Some(&base));
+
+        // Deeper chains are bounded/truncated at MAX_BACKING_CHAIN_DEPTH.
+        let deeper = dir.path().join("layer-deeper.qcow2");
+        write_qcow2_with_backing(&deeper, Some(&prev.to_string_lossy()));
+        let capped = read_backing_chain(&deeper).unwrap();
+        assert_eq!(capped.len(), MAX_BACKING_CHAIN_DEPTH);
+        assert_eq!(capped.first(), Some(&prev));
+        assert!(!capped.contains(&base));
     }
 
     #[test]

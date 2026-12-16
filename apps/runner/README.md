@@ -813,6 +813,7 @@ a bounded `4 × 1 MiB` queue (`fileUploadSlots = 4`, `fileUploadChunkBytes = 1 M
   the box's `lifetime` upload context. Canceling `lifetime` or a failed
   `checkBox` identity check cancels a `receiving` session or fails a
   `completing` session with `errUploadBoxStopped`.
+
 ### 5. Per-box metrics
 
 `GET /v1/boxes/:boxId/metrics` returns the JSON shape in
@@ -1500,6 +1501,15 @@ development against the Rust SDK directly, see `boxlite serve` at
 ---
 
 ## Tests
+
+Lifecycle test clients use test-owned temporary homes for checkpoint state.
+Shared fixtures allocate `t.TempDir()`; standalone runtime probes use a separate
+temporary home from clients whose persistence is under test.
+
+Checkpoint lock files persist after lease release so waiters share the same
+inode. Go test cleanup removes each temporary home after its test and subtests
+finish. Tests that inspect relative writes run serially in an isolated working
+directory.
 
 SSH control boundary tests run without a VM using
 `make test:apps:runner FILTER=TestSSHControlLifecycle`. They verify that enable

@@ -133,18 +133,29 @@ response refreshes only that scope. Source archives, exports and previews use
 the platform bearer, and opening a private App uses a one-time browser ticket.
 No separate console login, cookie client or production mock backend is required.
 
-## New-account email policy
+## New-account registration
 
-First-account verification is enabled by the API's `TURNSTILE_SITEKEY`. The
-console loads business providers directly for ordinary sign-ins when no public
-`turnstile` settings are present. The API then handles automatic local registration.
+When the API publishes `legal` in `/api/config`, the console shows the Terms of
+Service and Privacy Policy links before starting sign-in. After OIDC sign-in,
+the console checks `GET /users/me` before loading organization features.
+A `registration_required` response refreshes the API configuration and opens
+the registration form at the current URL, including in a tab opened before
+the API enabled the requirement. Ordinary sign-in uses the account check without
+a second configuration request. Removing an invalid referral checks the account
+again before loading organization features. If a required configuration refresh
+stalls for ten seconds, select **Try again** to retry.
 
-With verification enabled, the console checks `GET /users/me` after OIDC sign-in,
-before loading organizations or connecting notifications. A `registration_required`
-response opens the first-account verification screen at the current URL. Turnstile
-produces a single-use challenge;
-`POST /auth/register` validates it on the server before creating the local account.
-Existing accounts enter the console without a challenge. Email ownership verification
+New users must tick the checkbox before submitting. The console sends the
+versions shown on the form, and a version mismatch refreshes the links and
+requires the user to tick again. Cancel uses the existing sign-out flow
+without submitting registration. Existing accounts enter without a checkbox.
+The welcome dialog does not record acceptance.
+
+Turnstile is a separate check enabled by `TURNSTILE_SITEKEY`. The console
+includes a single-use challenge when configured. If the server starts requiring
+a challenge while the form is open, the console refreshes the form and asks
+the user to complete verification before resubmitting. With neither requirement,
+new OIDC users still register automatically. Email ownership verification
 remains in the Auth0 login Action.
 
 The console reads the public widget sitekey and `signup` action from `/config`.

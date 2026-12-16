@@ -18,6 +18,8 @@ pub enum ControlReason {
     InvalidState,
     /// The VM includes a device that does not support pause or snapshot.
     UnsupportedDevice,
+    /// Memory export cannot capture nested CPU state.
+    NestedVirtualization,
     /// The operation did not complete before its deadline.
     DeadlineTimeout,
     /// A terminal event interrupted the operation.
@@ -29,6 +31,7 @@ impl fmt::Display for ControlReason {
         f.write_str(match self {
             Self::Unsupported => "operation is unsupported on this host platform",
             Self::InvalidState => "invalid state",
+            Self::NestedVirtualization => "cannot export nested CPU state",
             Self::UnsupportedDevice => "the VM includes a device that does not support snapshots",
             Self::DeadlineTimeout => "vCPU acknowledgements are still incomplete",
             Self::TerminalOutcome => "the VM is stopping",
@@ -67,6 +70,8 @@ pub enum Error {
     },
     /// The host's guest-memory capabilities are invalid or insufficient.
     HostMemoryCapability(io::Error),
+    /// Nested KVM was requested but the host cannot provide it.
+    NestedVirtualization(io::Error),
     /// A hotplug capacity or target in MiB is not a multiple of 128 MiB, or
     /// does not fit the configured capacity.
     InvalidHotplugSize(u32),
@@ -154,6 +159,7 @@ impl fmt::Display for Error {
                 f,
                 "guest RAM request of {memory_mib} MiB ends at GPA {end:#x}, beyond {limit} exclusive limit {limit_end:#x}"
             ),
+            Self::NestedVirtualization(source) => write!(f, "nested virtualization: {source}"),
             Self::HostMemoryCapability(source) => {
                 write!(f, "guest memory capability check failed: {source}")
             }
@@ -243,6 +249,7 @@ impl error::Error for Error {
             Self::Vsock(source)
             | Self::Snapshot(source)
             | Self::Filesystem(source)
+            | Self::NestedVirtualization(source)
             | Self::HostMemoryCapability(source)
             | Self::PlanHotplugMemory { source, .. }
             | Self::AllocateMemory { source, .. }

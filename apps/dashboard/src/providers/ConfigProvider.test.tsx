@@ -37,7 +37,9 @@ it('uses the same-origin API prefix when the preview launcher clears the API URL
       )
     })
 
-    expect(fetchConfig).toHaveBeenCalledWith(`${window.location.origin}/api/config`)
+    expect(fetchConfig).toHaveBeenCalledWith(`${window.location.origin}/api/config`, {
+      signal: expect.any(AbortSignal),
+    })
   } finally {
     act(() => root.unmount())
     client.clear()

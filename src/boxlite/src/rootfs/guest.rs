@@ -608,7 +608,7 @@ impl GuestRootfsManager {
         }
 
         // Collect all referenced backing file paths from box qcow2 overlays.
-        let referenced = self.base_disk_mgr.referenced_backing_paths(boxes_dir);
+        let referenced = self.base_disk_mgr.referenced_backing_paths(boxes_dir)?;
 
         tracing::info!(
             referenced_count = referenced.len(),
