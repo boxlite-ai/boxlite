@@ -243,7 +243,8 @@ async fn vm_contract_start_and_reconnect() {
     );
     unsupported(vm.resize_disk(4096, timeout).await);
     unsupported(vm.list_mounts().await);
-    let (exit, stop) = tokio::join!(vm.wait_exit(), vm.stop());
+    let waiter = vm.clone();
+    let (exit, stop) = tokio::join!(waiter.wait_exit(), vm.stop());
     stop.unwrap();
     assert_eq!(exit.unwrap(), VmExitReason::Unknown);
     assert!(crate::util::process_start_time(vm.pid()).is_none());

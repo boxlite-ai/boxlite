@@ -98,14 +98,73 @@ impl VmHandle {
         self.with_handler(ShimHandler::stop_run).await
     }
 
-    optional_controls!(pub async);
-    unsupported_controls!([pub async] save_checkpoint(_target: &CheckpointTarget, _timeout: Duration) -> ());
+    pub async fn pause(&self, _timeout: Duration) -> VmmResult<()> {
+        Err(VmmError::Unsupported("pause"))
+    }
+
+    pub async fn resume(&self) -> VmmResult<()> {
+        Err(VmmError::Unsupported("resume"))
+    }
+
+    pub async fn set_memory_target_mib(
+        &self,
+        _total_mib: u32,
+        _timeout: Duration,
+    ) -> VmmResult<()> {
+        Err(VmmError::Unsupported("set_memory_target_mib"))
+    }
+
+    pub async fn memory_status(&self, _timeout: Duration) -> VmmResult<MemoryStatus> {
+        Err(VmmError::Unsupported("memory_status"))
+    }
+
+    pub async fn set_vcpu_count(&self, _count: u32, _timeout: Duration) -> VmmResult<()> {
+        Err(VmmError::Unsupported("set_vcpu_count"))
+    }
+
+    pub async fn vcpu_status(&self) -> VmmResult<VcpuStatus> {
+        Err(VmmError::Unsupported("vcpu_status"))
+    }
+
+    pub async fn save_checkpoint(
+        &self,
+        _target: &CheckpointTarget,
+        _timeout: Duration,
+    ) -> VmmResult<()> {
+        Err(VmmError::Unsupported("save_checkpoint"))
+    }
 
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-    unsupported_controls!([pub async] resize_disk(_bytes: u64, _timeout: Duration) -> u64);
+    pub async fn resize_disk(&self, _bytes: u64, _timeout: Duration) -> VmmResult<u64> {
+        Err(VmmError::Unsupported("resize_disk"))
+    }
 
     #[cfg(not(all(feature = "native", target_os = "linux", target_arch = "x86_64")))]
-    unsupported_mounts!(pub async);
+    pub async fn register_mount(
+        &self,
+        _request: MountRegistration,
+        _directory: File,
+    ) -> VmmResult<ControlMount> {
+        Err(VmmError::Unsupported("register_mount"))
+    }
+
+    #[cfg(not(all(feature = "native", target_os = "linux", target_arch = "x86_64")))]
+    pub async fn find_registered_mount(
+        &self,
+        _request_id: MountRequestId,
+    ) -> VmmResult<Option<ControlMount>> {
+        Err(VmmError::Unsupported("find_registered_mount"))
+    }
+
+    #[cfg(not(all(feature = "native", target_os = "linux", target_arch = "x86_64")))]
+    pub async fn list_mounts(&self) -> VmmResult<Vec<ControlMount>> {
+        Err(VmmError::Unsupported("list_mounts"))
+    }
+
+    #[cfg(not(all(feature = "native", target_os = "linux", target_arch = "x86_64")))]
+    pub async fn remove_mount(&self, _export: &str) -> VmmResult<()> {
+        Err(VmmError::Unsupported("remove_mount"))
+    }
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

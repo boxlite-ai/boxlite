@@ -36,7 +36,7 @@ pub struct EngineCapabilities {
 }
 
 impl EngineCapabilities {
-    pub fn for_engine(kind: VmmKind) -> Self {
+    fn for_engine(kind: VmmKind) -> Self {
         let krun = kind == VmmKind::Libkrun;
         let native =
             kind == VmmKind::Native && cfg!(all(target_os = "linux", target_arch = "x86_64"));
@@ -117,43 +117,72 @@ pub struct VcpuStatus {
 
 /// An exclusive staging directory allocated by the host for one export.
 pub struct CheckpointTarget(pub PathBuf);
-/// A missing implementation must never acknowledge a control request.
-macro_rules! unsupported_controls {
-    ([$($mode:ident)*] $name:ident($($arg:ident: $ty:ty),*) -> $out:ty) => {
-        $($mode)* fn $name(&self, $($arg: $ty),*) -> VmmResult<$out> {
-            Err(VmmError::Unsupported(stringify!($name)))
-        }
-    };
-}
-
-macro_rules! optional_controls {
-    ($($mode:ident)*) => {
-        unsupported_controls!([$($mode)*] pause(_timeout: Duration) -> ());
-        unsupported_controls!([$($mode)*] resume() -> ());
-        unsupported_controls!([$($mode)*] set_memory_target_mib(_total_mib: u32, _timeout: Duration) -> ());
-        unsupported_controls!([$($mode)*] memory_status(_timeout: Duration) -> MemoryStatus);
-        unsupported_controls!([$($mode)*] set_vcpu_count(_count: u32, _timeout: Duration) -> ());
-        unsupported_controls!([$($mode)*] vcpu_status() -> VcpuStatus);
-    };
-}
-
-macro_rules! unsupported_mounts {
-    ($($mode:ident)*) => {
-        unsupported_controls!([$($mode)*] register_mount(_request: MountRegistration, _directory: File) -> ControlMount);
-        unsupported_controls!([$($mode)*] find_registered_mount(_id: MountRequestId) -> Option<ControlMount>);
-        unsupported_controls!([$($mode)*] list_mounts() -> Vec<ControlMount>);
-        unsupported_controls!([$($mode)*] remove_mount(_export: &str) -> ());
-    };
-}
 
 /// Shared across the shim's control and signal threads. Stop submits a request.
+/// Each operation returns `Unsupported` unless the engine implements it.
 pub trait VmControl: Send + Sync {
-    optional_controls!();
-    unsupported_mounts!();
-    unsupported_controls!([] status() -> VmStatus);
-    unsupported_controls!([] stop() -> ());
-    unsupported_controls!([] resize_disk(_block_id: &str, _bytes: u64, _timeout: Duration) -> u64);
-    unsupported_controls!([] save_checkpoint(_target: &CheckpointTarget) -> ());
+    fn status(&self) -> VmmResult<VmStatus> {
+        Err(VmmError::Unsupported("status"))
+    }
+
+    fn pause(&self, _timeout: Duration) -> VmmResult<()> {
+        Err(VmmError::Unsupported("pause"))
+    }
+
+    fn resume(&self) -> VmmResult<()> {
+        Err(VmmError::Unsupported("resume"))
+    }
+
+    fn stop(&self) -> VmmResult<()> {
+        Err(VmmError::Unsupported("stop"))
+    }
+
+    fn resize_disk(&self, _block_id: &str, _bytes: u64, _timeout: Duration) -> VmmResult<u64> {
+        Err(VmmError::Unsupported("resize_disk"))
+    }
+
+    fn register_mount(
+        &self,
+        _request: MountRegistration,
+        _directory: File,
+    ) -> VmmResult<ControlMount> {
+        Err(VmmError::Unsupported("register_mount"))
+    }
+
+    fn find_registered_mount(
+        &self,
+        _request_id: MountRequestId,
+    ) -> VmmResult<Option<ControlMount>> {
+        Err(VmmError::Unsupported("find_registered_mount"))
+    }
+
+    fn list_mounts(&self) -> VmmResult<Vec<ControlMount>> {
+        Err(VmmError::Unsupported("list_mounts"))
+    }
+
+    fn remove_mount(&self, _export: &str) -> VmmResult<()> {
+        Err(VmmError::Unsupported("remove_mount"))
+    }
+
+    fn set_memory_target_mib(&self, _total_mib: u32, _timeout: Duration) -> VmmResult<()> {
+        Err(VmmError::Unsupported("set_memory_target_mib"))
+    }
+
+    fn memory_status(&self, _timeout: Duration) -> VmmResult<MemoryStatus> {
+        Err(VmmError::Unsupported("memory_status"))
+    }
+
+    fn set_vcpu_count(&self, _count: u32, _timeout: Duration) -> VmmResult<()> {
+        Err(VmmError::Unsupported("set_vcpu_count"))
+    }
+
+    fn vcpu_status(&self) -> VmmResult<VcpuStatus> {
+        Err(VmmError::Unsupported("vcpu_status"))
+    }
+
+    fn save_checkpoint(&self, _target: &CheckpointTarget) -> VmmResult<()> {
+        Err(VmmError::Unsupported("save_checkpoint"))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

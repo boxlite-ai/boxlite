@@ -181,7 +181,7 @@ fn vm_contract_boot_inputs_survive_the_shim_boundary() {
 fn vm_contract_capabilities_describe_wired_operations() {
     use crate::vmm::EngineCapabilities;
     let krun = VmHandle::engine_capabilities(VmmKind::Libkrun);
-    let native = EngineCapabilities::for_engine(VmmKind::Native);
+    let native = VmHandle::engine_capabilities(VmmKind::Native);
     assert!(
         krun.builtin_kernel && krun.shared_rootfs && krun.disk_rootfs && krun.online_disk_snapshot
     );
@@ -210,7 +210,7 @@ fn vm_contract_capabilities_describe_wired_operations() {
         );
     }
     assert_eq!(
-        EngineCapabilities::for_engine(VmmKind::Firecracker),
+        VmHandle::engine_capabilities(VmmKind::Firecracker),
         EngineCapabilities::default()
     );
 }

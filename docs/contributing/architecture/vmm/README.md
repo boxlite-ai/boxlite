@@ -43,7 +43,10 @@ and THP backing depends on the host kernel (on managed hosts, pairing it with
 ## Host and engine contracts
 
 The opt-in [host handle](../../../../src/boxlite/src/vmm/handle.rs) manages one
-shim generation. `VmHandle::start(&controller, spec)` returns after spawn.
+shim generation. Query `VmHandle::engine_capabilities(kind)` before preparing
+boot resources. `VmHandle::start(&controller, spec)` returns after spawn.
+Clone the handle to wait for exit in one task while another calls `stop()`.
+Both handles refer to the same run and share its shutdown state.
 `GuestConnectTask` still checks guest readiness. To reconnect, supply the box
 ID, layout, engine and saved PID record from the same run. The handle checks
 that the box directory, live PID and start time match. A PID alone is
@@ -55,7 +58,7 @@ Cancelling `wait_exit()` leaves the process and its wait status alone. The
 shim's crash file supplies diagnostics but cannot identify a guest shutdown
 or reset, so process exit alone yields `Unknown`. Call `stop()` to terminate
 and reap the shim. A concurrent waiter does not hold the handler lock.
-Clones share a completed stop. Reconnected handlers check the original start
+Reconnected handlers check the original start
 time before each signal. Cleanup after a natural exit checks the saved record
 before sweeping the box cgroup.
 
@@ -64,7 +67,8 @@ adapter consume its `VmInstance` on the execution thread. Before blocking,
 it can give `RunContext` an `Arc<dyn VmControl>` once. The shim can retain a
 clone for signals if its listener fails. A control-side `stop()` only requests
 shutdown. Process takeover may skip registration entirely. The current engines
-still use their existing entry points.
+still use their existing entry points. Engine authors can implement individual
+`VmControl` methods. Every other method returns `VmmError::Unsupported`.
 
 `InstanceSpec::network()` distinguishes a configured backend, explicit disable
 and default selection. `hotplug_mib` requests extra boot capacity in MiB and
