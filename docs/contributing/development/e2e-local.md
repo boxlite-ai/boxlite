@@ -51,7 +51,8 @@ flowchart LR
 
 The `filestore` suite runs for changes to the local NFS service, volume API,
 Runner volume handling, guest storage and mounts, the Filestore cases, or
-the workflow itself. PRs still need the `e2e-local` label. To run just this
+the workflow itself. The Filestore suite runs on same-repository PRs with the
+`e2e-local` label, not on fork checkouts. To run just this
 suite on a trusted branch, select `filestore` under **Run workflow** or run:
 
 ```bash

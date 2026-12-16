@@ -124,7 +124,7 @@ jobs:
       pull-requests: read
     outputs:
       run: ${{ steps.check.outputs.run }}
-      filestore: ${{ inputs.suite == 'filestore' || steps.paths.outputs.filestore == 'true' }}
+      filestore: ${{ inputs.suite == 'filestore' || (steps.paths.outputs.filestore == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)) }}
       integration: ${{ (github.event_name == 'workflow_dispatch' && inputs.suite != 'filestore') || steps.paths.outputs.integration == 'true' }}
     steps:
       - name: Check trigger conditions
@@ -193,7 +193,7 @@ jobs:
   start-runner:
     name: Start E2E Runner
     needs: should-run
-    if: needs.should-run.outputs.run == 'true'
+    if: needs.should-run.outputs.run == 'true' && (needs.should-run.outputs.integration == 'true' || needs.should-run.outputs.filestore == 'true')
     runs-on: ubuntu-latest
     permissions:
       id-token: write
@@ -294,6 +294,15 @@ jobs:
       CARGO_INCREMENTAL: '0'
       HOME: /root
     steps:
+      - name: Resume interrupted package configuration on the fallback once
+        if: >-
+          github.event_name == 'workflow_dispatch' && inputs.suite == 'filestore' &&
+          github.ref == 'refs/heads/test/filestore-local-nfs' && github.actor == 'Lhfcws' &&
+          github.run_number == 3788 && github.run_attempt == 1 && runner.name == 'ci-gha-e2e-2'
+        run: |
+          dpkg --audit
+          DEBIAN_FRONTEND=noninteractive dpkg --configure -a
+
       - name: Clean workspace (persistent runner)
         run: |
           # A terminated run can leave a hard NFS mount under /tmp.
@@ -499,6 +508,7 @@ jobs:
         if: needs.should-run.outputs.filestore == 'true'
         with:
           node-version: '24'
+          package-manager-cache: false
 
       - name: Prepare local Filestore dependencies
         if: needs.should-run.outputs.filestore == 'true'
@@ -513,7 +523,7 @@ jobs:
 
       - name: Mount NFSv4.1 and test Filestore through the local API and runner
         id: filestore
-        if: needs.should-run.outputs.filestore == 'true'
+        if: needs.should-run.outputs.filestore == 'true' && (github.event_name != 'pull_request_target' || github.event.pull_request.head.repo.full_name == github.repository)
         timeout-minutes: 40
         env:
           FILESTORE_LOCAL_MOCK: 'true'
@@ -538,7 +548,7 @@ jobs:
           PY
 
       - name: Stop Boxes and release mounts before removing the CI export
-        if: always() && steps.filestore.outcome != 'skipped' && steps.filestore.outcome != ''
+        if: always() && steps.filestore.outcome != 'skipped' && steps.filestore.outcome != '' && (github.event_name != 'pull_request_target' || github.event.pull_request.head.repo.full_name == github.repository)
         timeout-minutes: 4
         run: |
           status=0
