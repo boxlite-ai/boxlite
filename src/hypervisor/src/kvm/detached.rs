@@ -4,18 +4,14 @@
 //! Parked KVM vCPUs: a vCPU the host has not granted keeps its descriptor but
 //! has no worker thread, so no thread can enter the guest on its behalf.
 //!
-//! KVM still accepts INIT and SIPI for a parked vCPU and latches them; a
-//! thread that later resumes it would run from that stale SIPI vector.
-//! [`DetachedKvmVcpu::reset`] drops them first.
+//! KVM can latch INIT and SIPI while a vCPU is parked. The next worker
+//! can process those events when it enters the guest.
 
-use kvm_bindings::{
-    KVM_MP_STATE_HALTED, KVM_MP_STATE_INIT_RECEIVED, KVM_MP_STATE_UNINITIALIZED,
-    KVM_VCPUEVENT_VALID_SMM,
-};
+use kvm_bindings::{KVM_MP_STATE_HALTED, KVM_MP_STATE_INIT_RECEIVED, KVM_MP_STATE_UNINITIALIZED};
 use std::os::fd::AsRawFd;
 
 use super::{KvmVcpu, kick::WorkerSignal, vcpu::KvmVcpuFd};
-use crate::{Error, Result, VcpuResetError};
+use crate::{Error, Result};
 
 /// A KVM vCPU with no worker thread. It can move to the thread that resumes it.
 #[derive(Debug)]
@@ -25,45 +21,6 @@ pub struct DetachedKvmVcpu {
 }
 
 impl DetachedKvmVcpu {
-    fn failure(&self, operation: &'static str) -> impl Fn(kvm_ioctls::Error) -> Error + '_ {
-        move |source| Error::ConfigureVcpu {
-            id: self.fd.id,
-            operation,
-            source: source.into(),
-        }
-    }
-
-    fn mp_state(&self) -> Result<u32> {
-        self.fd
-            .get_mp_state()
-            .map(|state| state.mp_state)
-            .map_err(self.failure("read MP state"))
-    }
-
-    /// Clears a latched INIT, then returns the vCPU to waiting for INIT, which
-    /// also drops a pending SIPI: KVM accepts a SIPI only after an INIT.
-    pub fn reset(&mut self) -> std::result::Result<(), VcpuResetError> {
-        let mut events = self.fd.get_vcpu_events().map_err(|source| {
-            VcpuResetError::Unchanged(self.failure("read vCPU events")(source))
-        })?;
-        let mut state = self
-            .fd
-            .get_mp_state()
-            .map_err(|source| VcpuResetError::Unchanged(self.failure("read MP state")(source)))?;
-        // Only the SMM group carries the latched INIT; the rest stays as read.
-        events.flags = KVM_VCPUEVENT_VALID_SMM;
-        events.smi.latched_init = 0;
-        state.mp_state = KVM_MP_STATE_UNINITIALIZED;
-
-        self.fd.clear_tsc_save_anchor();
-        self.fd.set_vcpu_events(&events).map_err(|source| {
-            VcpuResetError::Unavailable(self.failure("clear latched INIT")(source))
-        })?;
-        self.fd
-            .set_mp_state(state)
-            .map_err(|source| VcpuResetError::Unavailable(self.failure("wait for INIT")(source)))
-    }
-
     /// Reserves the kick signal on the calling thread and binds the vCPU to it.
     pub fn bind(self) -> Result<KvmVcpu> {
         let bind = || {
@@ -91,14 +48,18 @@ impl crate::X86DetachedVcpu for DetachedKvmVcpu {
     type Vcpu = KvmVcpu;
 
     fn is_quiescent(&self) -> Result<bool> {
+        let state = self
+            .fd
+            .get_mp_state()
+            .map_err(|source| Error::ConfigureVcpu {
+                id: self.fd.id,
+                operation: "read MP state",
+                source: source.into(),
+            })?;
         Ok(matches!(
-            self.mp_state()?,
+            state.mp_state,
             KVM_MP_STATE_HALTED | KVM_MP_STATE_UNINITIALIZED | KVM_MP_STATE_INIT_RECEIVED
         ))
-    }
-
-    fn reset(&mut self) -> std::result::Result<(), VcpuResetError> {
-        Self::reset(self)
     }
 
     fn bind(self: Box<Self>) -> Result<KvmVcpu> {

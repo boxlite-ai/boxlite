@@ -717,17 +717,7 @@ mod codec_tests;
 pub type VcpuDetach<V> =
     std::result::Result<Box<dyn X86DetachedVcpu<Vcpu = V>>, (Box<V>, crate::Error)>;
 
-/// Whether a failed startup reset left the detached vCPU reusable.
-#[derive(Debug)]
-pub enum VcpuResetError {
-    /// No mutation was attempted and the detached vCPU may be retried.
-    Unchanged(crate::Error),
-    /// A write was attempted, so this CPU ID cannot be granted again.
-    Unavailable(crate::Error),
-}
-
 /// An x86 vCPU with no worker binding. The guest can still send it INIT and SIPI.
-/// A host grant uses [`reset`](Self::reset) to discard those startup events.
 pub trait X86DetachedVcpu: Send {
     /// The thread-bound vCPU that [`bind`](Self::bind) returns.
     type Vcpu;
@@ -736,10 +726,6 @@ pub trait X86DetachedVcpu: Send {
     /// Use the guest CPU operation to confirm the CPU's online state.
     fn is_quiescent(&self) -> Result<bool>;
 
-    /// Drops any INIT and SIPI received while parked; the vCPU then waits for
-    /// a fresh INIT, as a CPU that never ran does.
-    fn reset(&mut self) -> std::result::Result<(), VcpuResetError>;
-
-    /// Binds the vCPU to the calling thread.
+    /// Binds the vCPU to the calling thread, preserving pending startup events.
     fn bind(self: Box<Self>) -> Result<Self::Vcpu>;
 }

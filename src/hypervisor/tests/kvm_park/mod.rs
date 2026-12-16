@@ -214,6 +214,7 @@ fn boot_cpu(vm: &KvmVm, vectors: &mpsc::Receiver<u8>, sent: &mpsc::Sender<()>) {
                 exit => panic!("unexpected boot vCPU exit: {exit:?}"),
             }
         }
+        assert!(bsp.complete_pending_io().unwrap().is_done());
         sent.send(()).unwrap();
     }
 }
@@ -260,55 +261,20 @@ fn run_ap(ap: DetachedKvmVcpu) -> (Option<u8>, DetachedKvmVcpu) {
 
 #[test]
 #[ignore = "requires Linux x86_64 with access to /dev/kvm"]
-fn a_parked_vcpu_runs_a_stale_sipi_unless_reset() {
-    let mut machine = Machine::new();
-    let ap = machine.park_new_ap();
-    machine.send(1);
-    let (tag, _) = run_ap(ap);
-    assert_eq!(
-        tag,
-        Some(0xaa),
-        "KVM latches INIT and SIPI for a parked vCPU"
-    );
-
+fn rebinding_preserves_startup_events_queued_while_parked() {
     let mut machine = Machine::new();
     let mut ap = machine.park_new_ap();
-    machine.send(1);
-    ap.reset().unwrap();
-    let (tag, ap) = run_ap(ap);
-    assert_eq!(tag, None, "reset drops the stale INIT and SIPI");
-    machine.send(2);
-    assert_eq!(
-        run_ap(ap).0,
-        Some(0xbb),
-        "a fresh INIT and SIPI still boot it"
-    );
-}
-
-#[test]
-#[ignore = "requires Linux x86_64 with access to /dev/kvm"]
-fn an_offlined_vcpu_parks_halted_and_boots_again_after_reset() {
-    let mut machine = Machine::new();
-    let mut ap = machine.park_new_ap();
-    for round in 0..3 {
-        machine.send(2);
+    for (vector, expected) in [(1, 0xaa), (2, 0xbb)] {
+        machine.send(vector);
         let (tag, parked) = run_ap(ap);
-        assert_eq!(tag, Some(0xbb), "round {round}: SIPI boots the vCPU");
-        // The stub halts with interrupts off; this run waits in KVM until kicked.
+        assert_eq!(tag, Some(expected), "queued SIPI vector {vector}");
+
+        // Resume past the port write and wait for the stub to halt.
         let (tag, parked) = run_ap(parked);
         assert_eq!(tag, None);
         assert_eq!(
-            parked.mp_state().unwrap(),
-            KVM_MP_STATE_HALTED,
-            "round {round}: offlined vCPU is halted"
-        );
-        ap = parked;
-        machine.send(1);
-        ap.reset().unwrap();
-        let (tag, parked) = run_ap(ap);
-        assert_eq!(
-            tag, None,
-            "round {round}: a stale SIPI after parking runs nothing"
+            parked.fd.get_mp_state().unwrap().mp_state,
+            KVM_MP_STATE_HALTED
         );
         ap = parked;
     }

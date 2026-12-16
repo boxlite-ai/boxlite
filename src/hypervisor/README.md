@@ -145,9 +145,8 @@ On success, `X86DetachedVcpu::bind` attaches it to the calling thread. On KVM th
 descriptor, XSAVE metadata and snapshot eligibility move together as a
 single value. The kick reservation belongs to the worker thread.
 
-- `reset` clears latched INIT and SIPI. A read failure before mutation
-  allows reuse. If a write was attempted, the caller treats the CPU ID as
-  unavailable for this VM.
+- KVM can queue INIT and SIPI while a vCPU has no worker. The next worker
+  can run the queued startup vector on its first guest entry.
 - `is_quiescent` reports whether KVM observes `HALTED`, `UNINITIALIZED` or
   `INIT_RECEIVED`. Use this for revoke diagnostics. Check the guest's CPU
   online state separately.
