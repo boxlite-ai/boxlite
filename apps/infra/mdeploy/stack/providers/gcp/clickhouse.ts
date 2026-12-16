@@ -72,23 +72,31 @@ const clickHouseSecret = (resourceName: string, project: string, secretId: strin
  * script replaces the VM when it changes, so the configured value must never
  * appear in it. The policy below carries that value instead.
  */
-const BOOTSTRAP_SCHEMA_BASE64 = Buffer.from(renderClickHouseSchema()).toString('base64')
+// Keep the internal table identical to the pinned exporter schema, including indexes and TTL.
+function gcpSchema(hours?: number) {
+  const schema = renderClickHouseSchema(hours)
+  const logs = schema.match(/CREATE TABLE IF NOT EXISTS `otel`\.`otel_logs`[^;]+;/)?.[0]
+  if (!logs) throw new Error('Missing ClickHouse log schema')
+  return schema + '\n' + logs.replace('`otel_logs`', '`otel_internal_logs`') + '\n'
+}
+
+const BOOTSTRAP_SCHEMA_BASE64 = Buffer.from(gcpSchema()).toString('base64')
 
 /**
- * The OS Config policy that keeps the seven table TTLs at the configured
+ * The OS Config policy that keeps the table TTLs at the configured
  * retention. Tables and their TTL expressions come from the schema itself, so
  * the policy cannot drift from the bundled definitions.
  *
  * Compliance is judged by the `toIntervalHour(N)` marker ClickHouse prints
  * into `create_table_query` — the same check the AWS readiness command makes.
  * Matching the whole clause would tie the policy to the server's formatting,
- * and a permanent mismatch would re-run all seven ALTERs every agent cycle.
+ * and a permanent mismatch would re-run all ALTERs every agent cycle.
  */
 export const clickHouseRetentionPolicy = (retentionHours: number, adminRef: string) => {
-  const tables = [...renderClickHouseSchema(retentionHours).matchAll(
+  const tables = [...gcpSchema(retentionHours).matchAll(
     /CREATE TABLE IF NOT EXISTS [`"]otel[`"]\.[`"](\w+)[`"].*?\bTTL ([^\n]+)/gs,
   )]
-  if (tables.length !== 7) throw new Error('ClickHouse retention requires all seven telemetry tables')
+  if (tables.length !== 8) throw new Error('ClickHouse retention requires all eight telemetry tables')
   const names = tables.map(([, table]) => `'${table}'`).join(', ')
   const auth = `#!/bin/bash
 set -euo pipefail
@@ -100,12 +108,12 @@ check_ttl() {
 `
   return {
     validate: `${auth}count=$(check_ttl)
-if [ "$count" = 7 ]; then exit 100; else exit 101; fi
+if [ "$count" = ${tables.length} ]; then exit 100; else exit 101; fi
 `,
     enforce: `${auth}clickhouse-client --receive_timeout=60 --multiquery <<'SQL'
 ${tables.map(([, table, ttl]) => `ALTER TABLE otel.${table} MODIFY TTL ${ttl.trim()};`).join('\n')}
 SQL
-test "$(check_ttl)" = 7
+test "$(check_ttl)" = ${tables.length}
 exit 100
 `,
   }

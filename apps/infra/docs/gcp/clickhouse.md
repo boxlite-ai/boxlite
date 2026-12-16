@@ -49,3 +49,43 @@ See [retained data precautions](../clickhouse.md#retained-data) before changing 
 
 Sources: [ClickHouse provider](../../mdeploy/stack/providers/gcp/clickhouse.ts),
 [ClickStack publication](../../mdeploy/stack/providers/gcp/clickstack.ts).
+
+## Runtime and shim diagnostics
+
+GCP stages with ClickHouse enabled install `boxlite-runner-logs.service` after Runner startup.
+OS Config reconciles existing hosts and disables the service when the stage disables ClickHouse.
+The installer verifies the pinned Linux amd64 Collector archive. Allow HTTPS access to GitHub
+release downloads. Check `systemctl status boxlite-runner-logs` and
+`journalctl -u boxlite-runner-logs` independently of the Runner.
+
+Before activating a managed backend, provision `otel.otel_internal_logs` with the
+`otel.otel_logs` schema and retention. GCP self-hosted startup creates the table and
+OS Config reconciles its TTL. Review database-wide grants and keep this table out of
+tenant roles. The internal marker selects a route and does not authenticate a caller.
+Deploy the central image and verify the internal route before installing readers.
+
+In ClickStack, add an internal log source for `otel.otel_internal_logs`. Find the
+Runner event mapping the public Box ID to its runtime ID. Narrow the time window
+and use the Runner name to include runtime events with no Box association.
+
+```sql
+SELECT Timestamp, ServiceName, SeverityText, LogAttributes['runtime_id'], Body
+FROM otel.otel_internal_logs
+WHERE Timestamp > now() - INTERVAL 15 MINUTE
+  AND ResourceAttributes['host.name'] = {runner:String}
+  AND (ServiceName = 'boxlite-runtime' OR LogAttributes['runtime_id'] = {runtime_id:String})
+ORDER BY Timestamp
+```
+
+The reader skips existing bytes on first discovery at startup. It follows new daily
+files and saves offsets under `/var/lib/boxlite-runner-logs`. The 256 MiB queue bound
+counts serialized requests. Database overhead and offsets need extra disk space.
+A full queue pauses reading. Rotation can delete unread data and a restart can replay
+an entry. Stopping the service preserves state. Disable reconciliation before a
+manual rollback and stop readers before reverting central routing.
+
+Treat the queue and table as sensitive. The reader masks credential values and
+recognized diagnostic excerpts. A console line beginning with a tracing timestamp
+and severity may appear as a separate record and lose the surrounding excerpt's mask.
+Inspect the local fallback count at `127.0.0.1:9464/metrics` and compare real
+multiline records with the original files before expanding a rollout.

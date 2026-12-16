@@ -620,6 +620,7 @@ export const deployStack = ({
     binary: inputs.runnerBinary,
     apiUrl: api.address,
     otlpUrl: collector.otlpUrl,
+    internalLogs: clickhouse.active,
     registryProxyHost,
     checkpointBucket: storage.checkpoints.active ? storage.checkpoints.bucket : null,
     environment: runnerEnvironment,

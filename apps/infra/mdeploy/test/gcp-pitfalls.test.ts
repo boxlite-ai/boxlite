@@ -849,7 +849,11 @@ test('the host creates the tables, because the exporter creates none', () => {
   const script = startupScript()
   const embedded = /printf '%s' '([A-Za-z0-9+/=]+)' \| base64 -d/.exec(script)
   assert.ok(embedded, 'the startup script carries no schema at all')
-  assert.equal(Buffer.from(embedded[1], 'base64').toString('utf8'), renderClickHouseSchema())
+  const schema = Buffer.from(embedded[1], 'base64').toString('utf8')
+  assert.ok(schema.startsWith(renderClickHouseSchema()))
+  const internal = schema.slice(renderClickHouseSchema().length).trim()
+  assert.match(internal, /^CREATE TABLE IF NOT EXISTS `otel`\.`otel_internal_logs`/)
+  assert.ok(renderClickHouseSchema().includes(internal.replace('`otel_internal_logs`', '`otel_logs`')))
   assert.ok(
     script.indexOf('otel-schema.sql') < script.indexOf('GRANT SELECT, INSERT'),
     'the grants name tables the host has not created yet',

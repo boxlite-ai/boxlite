@@ -347,3 +347,24 @@ test('GCP derives THP step ordering when BOXLITE_RUNNER_ENV is a string, Pulumi 
     }
   }
 })
+
+test('GCP converges one independent reader on new and existing runners only with ClickHouse', (t) => {
+  const { resources, output } = captureResources(t)
+  const provider = gcpProvider(output)
+  for (const internalLogs of [true, false]) {
+    resources.clear()
+    provider({ ...requestFor(), internalLogs })
+    const boot: string = resources.get('Runner')!.args.metadataStartupScript.value
+    const policies = resources.get('RunnerBinary')!.args.osPolicies
+    const logs = policies.find((item: any) => item.id === 'runner-logs')
+    const { validate, enforce } = logs.resourceGroups[0].resources[0].exec
+    if (internalLogs) {
+      assert.ok(boot.indexOf(enforce.script) > boot.indexOf('systemctl start boxlite-runner'))
+      assert.match(validate.script, /systemctl is-active --quiet boxlite-runner-logs/)
+      assert.doesNotMatch(enforce.script, /BOXLITE_RUNNER_TOKEN|source .*runner\.env/)
+    } else {
+      assert.doesNotMatch(boot, /otelcol-contrib/)
+      assert.match(enforce.script, /disable --now boxlite-runner-logs/)
+    }
+  }
+})
