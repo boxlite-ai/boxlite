@@ -1006,16 +1006,12 @@ mod tests {
         std::fs::create_dir_all(&box_dir).expect("mkdir box");
         let layout = BoxFilesystemLayout::new(box_dir, FsLayoutConfig::without_bind_mount(), false);
         // Disable jailer: on macOS the default wraps the child in
-        // sandbox-exec, which would block the `/usr/bin/yes` stand-in.
+        // sandbox-exec, which would block the `yes` stand-in.
         // The setsid pre_exec hook is unaffected by sandbox state.
         let mut options = BoxOptions::default();
         options.advanced.security = SecurityOptions::disabled();
-        let spawner = ShimSpawner::new(
-            std::path::Path::new("/usr/bin/yes"),
-            &layout,
-            "shimspawnertest",
-            &options,
-        );
+        let yes = boxlite_test_utils::command_path("yes");
+        let spawner = ShimSpawner::new(&yes, &layout, "shimspawnertest", &options);
 
         let spawned = spawner.spawn("", true).expect("spawn detached");
         let pid = spawned.child.id();
@@ -1064,12 +1060,8 @@ mod tests {
         let layout = BoxFilesystemLayout::new(box_dir, FsLayoutConfig::without_bind_mount(), false);
         let mut options = BoxOptions::default();
         options.advanced.security = SecurityOptions::disabled();
-        let spawner = ShimSpawner::new(
-            std::path::Path::new("/usr/bin/yes"),
-            &layout,
-            "shimspawnertest",
-            &options,
-        );
+        let yes = boxlite_test_utils::command_path("yes");
+        let spawner = ShimSpawner::new(&yes, &layout, "shimspawnertest", &options);
 
         let spawned = spawner.spawn("", false).expect("spawn non-detached");
         let pid = spawned.child.id();
