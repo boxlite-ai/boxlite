@@ -637,7 +637,7 @@ func TestFileUploadCreateFailureReleasesReservation(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		sessions := NewFileUploadSessions(t.Context(), func(context.Context, string, string, bool) (fileUploadTarget, error) {
-			cancel() // The guest probe can succeed after the caller disconnects.
+			cancel() // PrepareBoxliteFileUpload can succeed after the caller disconnects.
 			return fileUploadTarget{lifetime: t.Context()}, nil
 		})
 		router := gin.New()
@@ -703,6 +703,196 @@ func TestFileUploadCreateFailureReleasesReservation(t *testing.T) {
 		res = uploadTestResponse(router, newUploadCreateRequest("org-stop", "user", "box-1", `{"path":"/target"}`))
 		if res.Code != http.StatusCreated {
 			t.Fatalf("subsequent create after canceled lifetime: status=%d, want 201: %s", res.Code, res.Body)
+		}
+	})
+}
+
+func requireHTTP1RejectedAndClosed(t *testing.T, addr, raw string, wantStatus int) {
+	t.Helper()
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := io.WriteString(conn, raw); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	reader := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(reader, nil)
+	if err != nil {
+		t.Fatalf("read HTTP/1 response: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != wantStatus {
+		t.Fatalf("status=%d, want %d", resp.StatusCode, wantStatus)
+	}
+	if !resp.Close {
+		t.Fatalf("expected Connection: close on early-rejected HTTP/1 request with unread body")
+	}
+	// Keep the client write half open and verify the server itself closes TCP
+	// after finishRequest instead of blocking in reqBody.Close.
+	if err := conn.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reader.ReadByte(); !errors.Is(err, io.EOF) {
+		t.Fatalf("expected server to close TCP connection with EOF, got %v", err)
+	}
+}
+
+func TestFileUploadHTTP1EarlyRejectDoesNotBlockOnUnreadBody(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	router, _ := uploadRouteFixture(t, func(context.Context, io.Reader) error { return nil },
+		PreserveFileUploadReadWriter, sloggin.New(logger))
+	server := httptest.NewServer(router)
+	defer server.Close()
+	addr := server.Listener.Addr().String()
+
+	t.Run("append_early_rejections", func(t *testing.T) {
+		cases := []struct {
+			name       string
+			raw        string
+			wantStatus int
+		}{
+			{
+				name: "invalid_offset",
+				raw: "PATCH " + testUploadPath + " HTTP/1.1\r\nHost: localhost\r\n" +
+					"Content-Type: application/octet-stream\r\nContent-Length: 5\r\n" +
+					uploadOffsetHeader + ": bad\r\n" + uploadOrganizationHeader + ": org\r\n" +
+					uploadPrincipalHeader + ": user\r\n\r\nx",
+				wantStatus: http.StatusBadRequest,
+			},
+			{
+				name: "oversized_chunk",
+				raw: fmt.Sprintf("PATCH "+testUploadPath+" HTTP/1.1\r\nHost: localhost\r\n"+
+					"Content-Type: application/octet-stream\r\nContent-Length: %d\r\n"+
+					uploadOffsetHeader+": 0\r\n"+uploadOrganizationHeader+": org\r\n"+
+					uploadPrincipalHeader+": user\r\n\r\nx", fileUploadChunkBytes+1),
+				wantStatus: http.StatusRequestEntityTooLarge,
+			},
+			{
+				name: "chunked_transfer_encoding",
+				raw: "PATCH " + testUploadPath + " HTTP/1.1\r\nHost: localhost\r\n" +
+					"Content-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\n" +
+					uploadOffsetHeader + ": 0\r\n" + uploadOrganizationHeader + ": org\r\n" +
+					uploadPrincipalHeader + ": user\r\n\r\n1\r\nx\r\n",
+				wantStatus: http.StatusBadRequest,
+			},
+			{
+				name: "lookup_not_found",
+				raw: "PATCH /v1/boxes/box/file-uploads/missing HTTP/1.1\r\nHost: localhost\r\n" +
+					"Content-Type: application/octet-stream\r\nContent-Length: 5\r\n" +
+					uploadOffsetHeader + ": 0\r\n" + uploadOrganizationHeader + ": org\r\n" +
+					uploadPrincipalHeader + ": user\r\n\r\nx",
+				wantStatus: http.StatusNotFound,
+			},
+			{
+				name: "begin_append_offset_conflict",
+				raw: "PATCH " + testUploadPath + " HTTP/1.1\r\nHost: localhost\r\n" +
+					"Content-Type: application/octet-stream\r\nContent-Length: 5\r\n" +
+					uploadOffsetHeader + ": 5\r\n" + uploadOrganizationHeader + ": org\r\n" +
+					uploadPrincipalHeader + ": user\r\n\r\nx",
+				wantStatus: http.StatusConflict,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				requireHTTP1RejectedAndClosed(t, addr, tc.raw, tc.wantStatus)
+			})
+		}
+	})
+
+	t.Run("create_and_complete_unread_body", func(t *testing.T) {
+		createSessions := NewFileUploadSessions(t.Context(), func(context.Context, string, string, bool) (fileUploadTarget, error) {
+			return fileUploadTarget{lifetime: t.Context(), copy: func(context.Context, io.Reader) error { return nil }}, nil
+		})
+		createRouter := gin.New()
+		createRouter.Use(PreserveFileUploadReadWriter, sloggin.New(logger))
+		createSessions.Register(createRouter.Group("/v1/boxes"))
+		createServer := httptest.NewServer(createRouter)
+		defer createServer.Close()
+		createAddr := createServer.Listener.Addr().String()
+
+		for _, tc := range []struct {
+			name       string
+			target     string
+			raw        string
+			wantStatus int
+		}{
+			{
+				name:   "create_missing_owner",
+				target: createAddr,
+				raw: "POST /v1/boxes/box/file-uploads HTTP/1.1\r\nHost: localhost\r\n" +
+					"Content-Type: application/json\r\nContent-Length: 20\r\n\r\n{\"path\":\"/a\"",
+				wantStatus: http.StatusBadRequest,
+			},
+			{
+				name:   "create_trailing_json",
+				target: createAddr,
+				raw: "POST /v1/boxes/box/file-uploads HTTP/1.1\r\nHost: localhost\r\n" +
+					"Content-Type: application/json\r\nContent-Length: 30\r\n" +
+					uploadOrganizationHeader + ": org\r\n" + uploadPrincipalHeader + ": user\r\n\r\n" +
+					"{\"path\":\"/a\"} {\"x\":1}",
+				wantStatus: http.StatusBadRequest,
+			},
+			{
+				name:   "complete_not_found",
+				target: addr,
+				raw: "POST /v1/boxes/box/file-uploads/missing/complete HTTP/1.1\r\nHost: localhost\r\n" +
+					"Content-Type: application/json\r\nContent-Length: 20\r\n" +
+					uploadOrganizationHeader + ": org\r\n" + uploadPrincipalHeader + ": user\r\n\r\n" +
+					"{\"total_bytes\":",
+				wantStatus: http.StatusNotFound,
+			},
+			{
+				name:   "complete_invalid_json",
+				target: addr,
+				raw: "POST " + testUploadPath + "/complete HTTP/1.1\r\nHost: localhost\r\n" +
+					"Content-Type: application/json\r\nContent-Length: 20\r\n" +
+					uploadOrganizationHeader + ": org\r\n" + uploadPrincipalHeader + ": user\r\n\r\n" +
+					"{\"total_bytes\":}",
+				wantStatus: http.StatusBadRequest,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				requireHTTP1RejectedAndClosed(t, tc.target, tc.raw, tc.wantStatus)
+			})
+		}
+
+		// Normal HTTP/1 keep-alive connection reuse must not be broken.
+		conn, err := net.Dial("tcp", createAddr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		reader := bufio.NewReader(conn)
+		body1 := `{"path":"/ok1"}`
+		body2 := `{"path":"/ok2"}`
+		for i, body := range []string{body1, body2} {
+			req := fmt.Sprintf("POST /v1/boxes/box/file-uploads HTTP/1.1\r\nHost: localhost\r\n"+
+				"Content-Type: application/json\r\nContent-Length: %d\r\n"+
+				uploadOrganizationHeader+": org\r\n"+uploadPrincipalHeader+": user\r\n\r\n%s", len(body), body)
+			if _, err := io.WriteString(conn, req); err != nil {
+				t.Fatalf("write request %d: %v", i, err)
+			}
+			if err := conn.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			resp, err := http.ReadResponse(reader, nil)
+			if err != nil {
+				t.Fatalf("read response %d: %v", i, err)
+			}
+			_, _ = io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusCreated {
+				t.Fatalf("request %d status=%d, want 201", i, resp.StatusCode)
+			}
+			if resp.Close {
+				t.Fatalf("request %d unexpectedly set Connection: close on valid keep-alive request", i)
+			}
 		}
 	})
 }

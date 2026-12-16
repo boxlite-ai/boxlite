@@ -73,6 +73,15 @@ func uploadResponseController(ctx *gin.Context) *http.ResponseController {
 	return http.NewResponseController(ctx.Writer)
 }
 
+// HTTP/1 can drain unread bodies both when writing headers and when finishing
+// the request. Closing the connection and expiring reads bound both paths.
+func closeUnreadUploadBody(ctx *gin.Context) {
+	if ctx.Request.ProtoMajor == 1 && ctx.Request.ContentLength != 0 {
+		ctx.Header("Connection", "close")
+		_ = uploadResponseController(ctx).SetReadDeadline(time.Now())
+	}
+}
+
 func bindUploadMetadata(ctx *gin.Context, body any) error {
 	writer := uploadResponseController(ctx)
 	if err := writer.SetReadDeadline(time.Now().Add(fileUploadIdle)); err == nil {
@@ -101,10 +110,12 @@ func (m *FileUploadSessions) lookup(ctx *gin.Context) *fileUploadSession {
 	session := m.uploads[ctx.Param("uploadId")]
 	m.mu.Unlock()
 	if session == nil || session.owner != requestUploadOwner(ctx) {
+		closeUnreadUploadBody(ctx)
 		respondError(ctx, http.StatusNotFound, "upload session not found", "NotFoundError", "upload_not_found")
 		return nil
 	}
 	if err := session.checkBox(ctx.Request.Context()); err != nil {
+		closeUnreadUploadBody(ctx)
 		respondCopyError(ctx, err)
 		return nil
 	}
@@ -150,8 +161,12 @@ func (m *FileUploadSessions) create(ctx *gin.Context) {
 		Path      string          `json:"path"`
 		Overwrite json.RawMessage `json:"overwrite"`
 	}
-	if owner.organization == "" || owner.principal == "" || bindUploadMetadata(ctx, &body) != nil ||
-		body.Path == "" || strings.ContainsRune(body.Path, 0) {
+	if owner.organization == "" || owner.principal == "" || bindUploadMetadata(ctx, &body) != nil {
+		closeUnreadUploadBody(ctx)
+		respondError(ctx, http.StatusBadRequest, "upload owner and path are required", "InvalidArgumentError", "invalid_argument")
+		return
+	}
+	if body.Path == "" || strings.ContainsRune(body.Path, 0) {
 		respondError(ctx, http.StatusBadRequest, "upload owner and path are required", "InvalidArgumentError", "invalid_argument")
 		return
 	}
@@ -260,11 +275,13 @@ func (m *FileUploadSessions) status(ctx *gin.Context) {
 func (m *FileUploadSessions) append(ctx *gin.Context) {
 	offsets := ctx.Request.Header.Values(uploadOffsetHeader)
 	if len(offsets) != 1 {
+		closeUnreadUploadBody(ctx)
 		respondError(ctx, http.StatusBadRequest, "one Upload-Offset is required", "InvalidArgumentError", "invalid_argument")
 		return
 	}
 	offset, err := strconv.ParseUint(offsets[0], 10, 64)
 	if err != nil || strconv.FormatUint(offset, 10) != offsets[0] {
+		closeUnreadUploadBody(ctx)
 		respondError(ctx, http.StatusBadRequest, "invalid Upload-Offset", "InvalidArgumentError", "invalid_argument")
 		return
 	}
@@ -272,15 +289,18 @@ func (m *FileUploadSessions) append(ctx *gin.Context) {
 	contentType, _, mediaError := mime.ParseMediaType(ctx.GetHeader("Content-Type"))
 	if mediaError != nil || contentType != "application/octet-stream" || len(encodings) > 1 ||
 		(len(encodings) == 1 && !strings.EqualFold(encodings[0], "identity")) {
+		closeUnreadUploadBody(ctx)
 		respondError(ctx, http.StatusUnsupportedMediaType, "expected an uncompressed binary chunk", "InvalidArgumentError", "invalid_media_type")
 		return
 	}
 	size := ctx.Request.ContentLength
 	if size <= 0 || len(ctx.Request.TransferEncoding) != 0 {
+		closeUnreadUploadBody(ctx)
 		respondError(ctx, http.StatusBadRequest, "a positive Content-Length is required", "InvalidArgumentError", "invalid_argument")
 		return
 	}
 	if size > fileUploadChunkBytes {
+		closeUnreadUploadBody(ctx)
 		respondError(ctx, http.StatusRequestEntityTooLarge, "upload chunk too large", "ResourceExhaustedError", "upload_chunk_too_large")
 		return
 	}
@@ -291,11 +311,13 @@ func (m *FileUploadSessions) append(ctx *gin.Context) {
 	requestCtx, cancel := context.WithTimeout(ctx.Request.Context(), fileUploadIdle)
 	defer cancel()
 	if err := session.beginAppend(requestCtx, offset); err != nil {
+		closeUnreadUploadBody(ctx)
 		respondUploadError(ctx, err)
 		return
 	}
 	deadline, _ := requestCtx.Deadline()
 	writer := uploadResponseController(ctx)
+	clearDeadline := true
 	if err := writer.SetReadDeadline(deadline); err == nil {
 		// Session cancellation must interrupt a body read after it has reserved a slot.
 		interrupted := make(chan struct{})
@@ -305,7 +327,9 @@ func (m *FileUploadSessions) append(ctx *gin.Context) {
 		})
 		defer func() {
 			if stop() {
-				_ = writer.SetReadDeadline(time.Time{})
+				if clearDeadline {
+					_ = writer.SetReadDeadline(time.Time{})
+				}
 			} else {
 				<-interrupted
 			}
@@ -314,10 +338,8 @@ func (m *FileUploadSessions) append(ctx *gin.Context) {
 	chunk := make([]byte, size)
 	if _, err := io.ReadFull(ctx.Request.Body, chunk); err != nil {
 		_, _ = session.finishAppend(requestCtx, nil)
-		if ctx.Request.ProtoMajor == 1 {
-			// The server can reply immediately without draining the incomplete body.
-			ctx.Header("Connection", "close")
-		}
+		clearDeadline = false
+		closeUnreadUploadBody(ctx)
 		respondError(ctx, http.StatusBadRequest, "incomplete upload chunk", "InvalidArgumentError", "incomplete_upload_chunk")
 		return
 	}
@@ -343,7 +365,12 @@ func (m *FileUploadSessions) complete(ctx *gin.Context) {
 	var body struct {
 		TotalBytes uint64 `json:"total_bytes"`
 	}
-	if bindUploadMetadata(ctx, &body) != nil || body.TotalBytes == 0 {
+	if bindUploadMetadata(ctx, &body) != nil {
+		closeUnreadUploadBody(ctx)
+		respondError(ctx, http.StatusBadRequest, "a positive total_bytes is required", "InvalidArgumentError", "invalid_argument")
+		return
+	}
+	if body.TotalBytes == 0 {
 		respondError(ctx, http.StatusBadRequest, "a positive total_bytes is required", "InvalidArgumentError", "invalid_argument")
 		return
 	}
