@@ -122,7 +122,6 @@ fn build_outbound_control_error_awaits_failed_persistence_before_returning_even_
         rt_impl::RuntimeImpl,
         types::ContainerID,
     };
-    use std::time::Duration;
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .max_blocking_threads(1)
@@ -178,9 +177,10 @@ fn build_outbound_control_error_awaits_failed_persistence_before_returning_even_
         // Saturate the 1-thread blocking pool so any fire-and-forget fallback
         // from `CleanupGuard::drop` would be delayed behind this task.
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
         let blocker = tokio::task::spawn_blocking(move || {
             let _ = started_tx.send(());
-            std::thread::sleep(Duration::from_millis(200));
+            let _ = release_rx.blocking_recv();
         });
         started_rx.await.unwrap();
 
@@ -193,8 +193,18 @@ fn build_outbound_control_error_awaits_failed_persistence_before_returning_even_
         .unwrap()
         .with_operation_lock(op_lock);
 
-        let err = builder
-            .build(false, CancellationToken::new())
+        let mut build_fut = Box::pin(builder.build(false, CancellationToken::new()));
+        std::future::poll_fn(|cx| {
+            assert!(
+                build_fut.as_mut().poll(cx).is_pending(),
+                "build().await must wait for cleanup while blocking pool is saturated"
+            );
+            std::task::Poll::Ready(())
+        })
+        .await;
+
+        let _ = release_tx.send(());
+        let err = build_fut
             .await
             .err()
             .expect("corrupted outbound_control must fail build");

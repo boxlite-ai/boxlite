@@ -214,7 +214,9 @@ box reuses its existing rootfs disk and pinned image provenance when the disk
 already exists (still resizing on the first successful boot if `started_at` is
 unset), and clears `error_reason` when transitioning back to `Running`. Under
 `runtime.shutdown()`, non-detached `Guest.Bootstrap(auto_start=true)` boots are
-cancelled and rolled back by `CleanupGuard`, whereas detached boots finish
+cancelled and rolled back by `CleanupGuard` — and `runtime.shutdown()` waits for any
+in-flight async/background `CleanupGuard` rollbacks to finish within `timeout`
+(returning an error if they time out) — whereas detached boots finish
 publishing `Running` so, after dropping the old runtime and its handles (to
 release the home directory lock), a new `BoxliteRuntime` on the same home
 directory can recover them via `runtime.get()` while follow-up handle operations
@@ -759,7 +761,8 @@ configuration before issuing `Guest.Bootstrap`. `Guest.Bootstrap` can also start
 init for a fresh boot with no user main command or published ports
 (`auto_start=true`). Under `runtime.shutdown()`, non-detached auto-started boots
 are cancelled and rolled back by `CleanupGuard` (persisting `Failed` and syncing
-`BoxImpl.state`), whereas detached boots finish publishing `Running` so, after
+`BoxImpl.state`), and `runtime.shutdown()` waits for any in-flight async/background
+`CleanupGuard` rollbacks to finish within `timeout` before returning; detached boots finish publishing `Running` so, after
 dropping the old runtime and its handles (to release the home directory lock), a
 new `BoxliteRuntime` on the same home directory can recover them via
 `runtime.get()` while follow-up handle operations (such as `ssh.configure()` or

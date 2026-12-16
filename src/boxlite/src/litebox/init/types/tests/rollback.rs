@@ -191,6 +191,9 @@ async fn cleanup_async_does_not_block_current_thread_worker() {
     let pid = child.id();
 
     let mut state = runtime.box_manager.update_box(&id).unwrap();
+    let lock_id = state.lock_id.expect("box should have lock_id");
+    let locker = runtime.lock_manager.retrieve(lock_id).unwrap();
+    let op_lock = crate::lock::OwnedLockGuard::new_async(Arc::clone(&locker)).await;
     state.mark_started();
     state.status = crate::litebox::BoxStatus::Running;
     state.pid = Some(pid);
@@ -198,6 +201,7 @@ async fn cleanup_async_does_not_block_current_thread_worker() {
     let cached_state = Arc::new(parking_lot::RwLock::new(state));
 
     let mut guard = CleanupGuard::new(runtime.clone(), id.clone());
+    guard.set_operation_lock(op_lock);
     guard.set_handler(Box::new(crate::vmm::controller::ShimHandler::from_pid(
         pid,
         id.clone(),
@@ -281,6 +285,9 @@ async fn cleanup_guard_drop_offloads_without_blocking_current_thread_worker() {
     let pid = child.id();
 
     let mut state = runtime.box_manager.update_box(&id).unwrap();
+    let lock_id = state.lock_id.expect("box should have lock_id");
+    let locker = runtime.lock_manager.retrieve(lock_id).unwrap();
+    let op_lock = crate::lock::OwnedLockGuard::new_async(Arc::clone(&locker)).await;
     state.mark_started();
     state.status = crate::litebox::BoxStatus::Running;
     state.pid = Some(pid);
@@ -288,6 +295,7 @@ async fn cleanup_guard_drop_offloads_without_blocking_current_thread_worker() {
     let cached_state = Arc::new(parking_lot::RwLock::new(state));
 
     let mut guard = CleanupGuard::new(runtime.clone(), id.clone());
+    guard.set_operation_lock(op_lock);
     guard.set_handler(Box::new(crate::vmm::controller::ShimHandler::from_pid(
         pid,
         id.clone(),
@@ -310,7 +318,8 @@ async fn cleanup_guard_drop_offloads_without_blocking_current_thread_worker() {
             reaped = true;
         }
         let failed = cached_state.read().status == crate::litebox::BoxStatus::Failed;
-        if reaped && failed {
+        let lock_released = crate::lock::LockGuard::try_new(locker.as_ref()).is_some();
+        if reaped && failed && lock_released {
             break;
         }
         if tokio::time::Instant::now() >= deadline {
@@ -340,6 +349,10 @@ async fn cleanup_guard_drop_offloads_without_blocking_current_thread_worker() {
         runtime.runtime_metrics.boxes_failed.load(Ordering::Relaxed),
         1
     );
+    assert!(
+        crate::lock::LockGuard::try_new(locker.as_ref()).is_some(),
+        "op_lock must be released after Drop cleanup"
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -367,6 +380,9 @@ async fn cleanup_async_cancelled_during_graceful_wait_still_kills_reaps_and_mark
     let pid = child.id();
 
     let mut state = runtime.box_manager.update_box(&id).unwrap();
+    let lock_id = state.lock_id.expect("box should have lock_id");
+    let locker = runtime.lock_manager.retrieve(lock_id).unwrap();
+    let op_lock = crate::lock::OwnedLockGuard::new_async(Arc::clone(&locker)).await;
     state.mark_started();
     state.status = crate::litebox::BoxStatus::Running;
     state.pid = Some(pid);
@@ -374,6 +390,7 @@ async fn cleanup_async_cancelled_during_graceful_wait_still_kills_reaps_and_mark
     let cached_state = Arc::new(parking_lot::RwLock::new(state));
 
     let mut guard = CleanupGuard::new(runtime.clone(), id.clone());
+    guard.set_operation_lock(op_lock);
     guard.set_handler(Box::new(crate::vmm::controller::ShimHandler::from_pid(
         pid,
         id.clone(),
@@ -399,7 +416,8 @@ async fn cleanup_async_cancelled_during_graceful_wait_still_kills_reaps_and_mark
                 .box_manager
                 .update_box(&id)
                 .is_ok_and(|s| s.status == crate::litebox::BoxStatus::Failed);
-        if reaped && failed {
+        let lock_released = crate::lock::LockGuard::try_new(locker.as_ref()).is_some();
+        if reaped && failed && lock_released {
             break;
         }
         if tokio::time::Instant::now() >= deadline {
@@ -428,6 +446,10 @@ async fn cleanup_async_cancelled_during_graceful_wait_still_kills_reaps_and_mark
     assert_eq!(
         runtime.runtime_metrics.boxes_failed.load(Ordering::Relaxed),
         1
+    );
+    assert!(
+        crate::lock::LockGuard::try_new(locker.as_ref()).is_some(),
+        "op_lock must be released after Drop cleanup"
     );
 }
 
@@ -1427,10 +1449,12 @@ async fn cleanup_with_resources_drops_resources_before_op_lock_even_if_cancelled
     );
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while !dropped.load(Ordering::SeqCst) {
+    while !(dropped.load(Ordering::SeqCst)
+        && crate::lock::LockGuard::try_new(locker.as_ref()).is_some())
+    {
         assert!(
             tokio::time::Instant::now() < deadline,
-            "timed out waiting for spawn_blocking cleanup to drop resources"
+            "timed out waiting for spawn_blocking cleanup to drop resources and release op_lock"
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
@@ -1629,5 +1653,210 @@ async fn cleanup_guard_drop_drops_post_stop_resources_after_stop_and_before_op_l
     assert_eq!(
         runtime.box_manager.update_box(&id).unwrap().status,
         crate::litebox::BoxStatus::Failed
+    );
+}
+
+#[tokio::test]
+async fn shutdown_waits_for_pending_background_rollback_before_returning() {
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    };
+
+    struct BlockingStopHandler {
+        entered_tx: Mutex<Option<mpsc::Sender<()>>>,
+        release_rx: Mutex<Option<mpsc::Receiver<()>>>,
+        finish_done: Arc<AtomicBool>,
+    }
+
+    impl crate::vmm::controller::VmmHandler for BlockingStopHandler {
+        fn stop(&mut self) -> BoxliteResult<()> {
+            if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.release_rx.lock().unwrap().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(10));
+            }
+            self.finish_done.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+        fn metrics(&self) -> BoxliteResult<crate::vmm::controller::VmmMetrics> {
+            Ok(crate::vmm::controller::VmmMetrics::default())
+        }
+        fn is_running(&self) -> bool {
+            !self.finish_done.load(Ordering::SeqCst)
+        }
+        fn pid(&self) -> u32 {
+            1
+        }
+    }
+
+    let home = tempfile::tempdir_in("/tmp").unwrap();
+    let runtime = crate::runtime::rt_impl::RuntimeImpl::new_for_test(crate::BoxliteOptions {
+        home_dir: home.path().into(),
+        ..Default::default()
+    })
+    .unwrap();
+    let bx = runtime
+        .create(
+            crate::BoxOptions {
+                detach: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let id = bx.id().clone();
+
+    let state = runtime.box_manager.update_box(&id).unwrap();
+    let lock_id = state.lock_id.expect("box should have lock_id");
+    let locker = runtime.lock_manager.retrieve(lock_id).unwrap();
+    let op_lock = crate::lock::OwnedLockGuard::new_async(Arc::clone(&locker)).await;
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let finish_done = Arc::new(AtomicBool::new(false));
+
+    let mut guard = CleanupGuard::new(runtime.clone(), id.clone());
+    guard.set_operation_lock(op_lock);
+    guard.set_handler(Box::new(BlockingStopHandler {
+        entered_tx: Mutex::new(Some(entered_tx)),
+        release_rx: Mutex::new(Some(release_rx)),
+        finish_done: Arc::clone(&finish_done),
+    }));
+    guard.set_last_error(&BoxliteError::Internal("shutdown wait test".into()));
+
+    drop(guard);
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("background rollback must enter stop()");
+
+    let runtime_for_shutdown = runtime.clone();
+    let mut shutdown_task =
+        tokio::spawn(async move { runtime_for_shutdown.shutdown(Some(5)).await });
+
+    let early_return = tokio::time::timeout(Duration::from_millis(200), &mut shutdown_task).await;
+    assert!(
+        early_return.is_err(),
+        "shutdown(Some(5)) must wait for pending background rollback instead of returning early"
+    );
+
+    release_tx.send(()).unwrap();
+    let shutdown_res = shutdown_task.await.unwrap();
+    assert!(
+        shutdown_res.is_ok(),
+        "shutdown(Some(5)) must succeed after pending rollback completes: {shutdown_res:?}"
+    );
+    assert!(
+        finish_done.load(Ordering::SeqCst),
+        "handler stop() must be completed when shutdown() returns"
+    );
+    assert_eq!(
+        runtime.box_manager.update_box(&id).unwrap().status,
+        crate::litebox::BoxStatus::Failed
+    );
+    assert!(
+        crate::lock::LockGuard::try_new(locker.as_ref()).is_some(),
+        "op_lock must be released before shutdown() returns"
+    );
+}
+
+#[tokio::test]
+async fn shutdown_returns_error_when_pending_rollback_exceeds_timeout() {
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    };
+
+    struct BlockingStopHandler {
+        entered_tx: Mutex<Option<mpsc::Sender<()>>>,
+        release_rx: Mutex<Option<mpsc::Receiver<()>>>,
+        finish_done: Arc<AtomicBool>,
+    }
+
+    impl crate::vmm::controller::VmmHandler for BlockingStopHandler {
+        fn stop(&mut self) -> BoxliteResult<()> {
+            if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.release_rx.lock().unwrap().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(10));
+            }
+            self.finish_done.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+        fn metrics(&self) -> BoxliteResult<crate::vmm::controller::VmmMetrics> {
+            Ok(crate::vmm::controller::VmmMetrics::default())
+        }
+        fn is_running(&self) -> bool {
+            !self.finish_done.load(Ordering::SeqCst)
+        }
+        fn pid(&self) -> u32 {
+            1
+        }
+    }
+
+    let home = tempfile::tempdir_in("/tmp").unwrap();
+    let runtime = crate::runtime::rt_impl::RuntimeImpl::new_for_test(crate::BoxliteOptions {
+        home_dir: home.path().into(),
+        ..Default::default()
+    })
+    .unwrap();
+    let bx = runtime
+        .create(
+            crate::BoxOptions {
+                detach: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let id = bx.id().clone();
+
+    let state = runtime.box_manager.update_box(&id).unwrap();
+    let lock_id = state.lock_id.expect("box should have lock_id");
+    let locker = runtime.lock_manager.retrieve(lock_id).unwrap();
+    let op_lock = crate::lock::OwnedLockGuard::new_async(Arc::clone(&locker)).await;
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let finish_done = Arc::new(AtomicBool::new(false));
+
+    let mut guard = CleanupGuard::new(runtime.clone(), id.clone());
+    guard.set_operation_lock(op_lock);
+    guard.set_handler(Box::new(BlockingStopHandler {
+        entered_tx: Mutex::new(Some(entered_tx)),
+        release_rx: Mutex::new(Some(release_rx)),
+        finish_done: Arc::clone(&finish_done),
+    }));
+    guard.set_last_error(&BoxliteError::Internal("shutdown timeout test".into()));
+
+    drop(guard);
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("background rollback must enter stop()");
+
+    let shutdown_res = runtime.shutdown(Some(1)).await;
+    let _ = release_tx.send(());
+
+    assert!(
+        shutdown_res.is_err(),
+        "shutdown(Some(1)) must return Err when pending rollback exceeds timeout, got {shutdown_res:?}"
+    );
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !(finish_done.load(Ordering::SeqCst)
+        && crate::lock::LockGuard::try_new(locker.as_ref()).is_some())
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        finish_done.load(Ordering::SeqCst),
+        "released background rollback should finish cleanly"
     );
 }
