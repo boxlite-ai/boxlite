@@ -4,6 +4,7 @@
  */
 
 import { randomUUID } from 'node:crypto'
+import { setTimeout as delay } from 'node:timers/promises'
 import { DataSource, Repository } from 'typeorm'
 import { AddBoxExtendedOutbound1797426000000 } from '../../migrations/pre-deploy/1797426000000-add-box-extended-outbound-migration'
 import { CustomNamingStrategy } from '../../common/utils/naming-strategy.util'
@@ -203,6 +204,36 @@ describeIfDatabase.each([2, 0.5])('BoxWarmPoolService.fetchWarmPoolBox (Postgres
     expect((await boxes.findOneByOrFail({ id })).pending).toBe(false)
     await service.retirePolicy(id, runnerId, stamp)
     expect((await boxes.findOneByOrFail({ id })).desiredState).toBe(BoxDesiredState.DESTROYED)
+  })
+
+  it.each(['reserve', 'retire'])('advances updatedAt when %s waits behind a Box writer', async (operation) => {
+    const id = await insertWarmBox(0)
+    const stamp = operation === 'retire' ? await service.reservePolicy(id, runnerId) : null
+    const { write, prior } = await dataSource.transaction(async (writer) => {
+      // Force the timestamp floor even if the waiting connection runs slowly.
+      const [[row]] = await writer.query(
+        `UPDATE "${schemaName}"."box" SET "updatedAt" = clock_timestamp() + interval '1 minute'
+         WHERE id = $1 RETURNING "updatedAt"::text AS stamp`,
+        [id],
+      )
+      const write = stamp ? service.retirePolicy(id, runnerId, stamp) : service.reservePolicy(id, runnerId)
+      const deadline = Date.now() + 3000
+      while (Date.now() < deadline) {
+        const [waiter] = await writer.query(
+          'SELECT 1 FROM pg_locks WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))',
+        )
+        if (waiter) return { write, prior: row.stamp }
+        if (await Promise.race([write.then(() => true), delay(10, false)])) break
+      }
+      throw new Error('Policy write did not wait for the Box row lock')
+    })
+    await write
+    const [result] = await dataSource.query(
+      `SELECT "updatedAt" >= $2::timestamptz + interval '1 millisecond' AS advanced
+       FROM "${schemaName}"."box" WHERE id = $1`,
+      [id, prior],
+    )
+    expect(result.advanced).toBe(true)
   })
 
   it('transfers the policy with ownership only once and only for the reserved runner', async () => {

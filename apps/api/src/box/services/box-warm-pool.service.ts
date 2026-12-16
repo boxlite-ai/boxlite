@@ -26,6 +26,7 @@ import { WarmPoolEvents } from '../constants/warmpool-events.constants'
 import { InjectRedis } from '@nestjs-modules/ioredis'
 import { Redis } from 'ioredis'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
+import { BOX_MONOTONIC_UPDATED_AT_SQL } from '../utils/box-monotonic-updated-at'
 import {
   warmPoolBoxWhere,
   warmPoolRowWhere,
@@ -152,7 +153,7 @@ export class BoxWarmPoolService {
     const result = await this.boxRepository
       .createQueryBuilder('box')
       .update(Box)
-      .set({ warmPolicyClaimedAt: () => 'clock_timestamp()' })
+      .set({ warmPolicyClaimedAt: () => 'clock_timestamp()', updatedAt: () => BOX_MONOTONIC_UPDATED_AT_SQL })
       .where({
         id,
         runnerId,
@@ -173,7 +174,12 @@ export class BoxWarmPoolService {
     await this.boxRepository
       .createQueryBuilder('box')
       .update(Box)
-      .set({ pending: true, desiredState: BoxDesiredState.DESTROYED, name: () => "'DESTROYED_' || id::text" })
+      .set({
+        pending: true,
+        desiredState: BoxDesiredState.DESTROYED,
+        name: () => "'DESTROYED_' || id::text",
+        updatedAt: () => BOX_MONOTONIC_UPDATED_AT_SQL,
+      })
       .where({
         id,
         runnerId,
