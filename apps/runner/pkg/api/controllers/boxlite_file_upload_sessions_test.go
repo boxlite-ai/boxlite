@@ -896,3 +896,193 @@ func TestFileUploadHTTP1EarlyRejectDoesNotBlockOnUnreadBody(t *testing.T) {
 		}
 	})
 }
+
+type deadlineObservingListener struct {
+	net.Listener
+	observing   *atomic.Bool
+	expiredSeen *atomic.Bool
+}
+
+func (l *deadlineObservingListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return &deadlineObservingConn{Conn: conn, observing: l.observing, expiredSeen: l.expiredSeen}, nil
+}
+
+type deadlineObservingConn struct {
+	net.Conn
+	observing   *atomic.Bool
+	expiredSeen *atomic.Bool
+}
+
+func (c *deadlineObservingConn) SetReadDeadline(deadline time.Time) error {
+	if c.observing.Load() && !deadline.IsZero() && !deadline.After(time.Now()) {
+		c.expiredSeen.Store(true)
+	}
+	return c.Conn.SetReadDeadline(deadline)
+}
+
+func TestFileUploadHTTP1SessionLifecycleAndKeepAlive(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	t.Run("status_and_cancel_close_unread_http1_body", func(t *testing.T) {
+		router, session := uploadRouteFixture(t, func(context.Context, io.Reader) error { return nil },
+			PreserveFileUploadReadWriter, sloggin.New(logger))
+		server := httptest.NewServer(router)
+		defer server.Close()
+		addr := server.Listener.Addr().String()
+
+		requireHTTP1RejectedAndClosed(t, addr,
+			"GET "+testUploadPath+" HTTP/1.1\r\nHost: localhost\r\n"+
+				"Content-Length: 5\r\n"+
+				uploadOrganizationHeader+": org\r\n"+uploadPrincipalHeader+": user\r\n\r\nx",
+			http.StatusOK)
+
+		requireHTTP1RejectedAndClosed(t, addr,
+			"DELETE "+testUploadPath+" HTTP/1.1\r\nHost: localhost\r\n"+
+				"Content-Length: 5\r\n"+
+				uploadOrganizationHeader+": org\r\n"+uploadPrincipalHeader+": user\r\n\r\nx",
+			http.StatusNoContent)
+
+		// Put the session into a non-cancellable terminal state so DELETE returns 409 Conflict.
+		session.mu.Lock()
+		session.state = uploadCompleted
+		session.mu.Unlock()
+
+		requireHTTP1RejectedAndClosed(t, addr,
+			"DELETE "+testUploadPath+" HTTP/1.1\r\nHost: localhost\r\n"+
+				"Content-Length: 5\r\n"+
+				uploadOrganizationHeader+": org\r\n"+uploadPrincipalHeader+": user\r\n\r\nx",
+			http.StatusConflict)
+	})
+
+	t.Run("append_checkbox_cancel_preserves_http1_keepalive", func(t *testing.T) {
+		router, session := uploadRouteFixture(t, func(context.Context, io.Reader) error { return nil },
+			PreserveFileUploadReadWriter, sloggin.New(logger))
+		var checks atomic.Int32
+		var observing atomic.Bool
+		var expiredSeen atomic.Bool
+		session.bindTarget(fileUploadTarget{
+			lifetime: t.Context(),
+			copy:     func(context.Context, io.Reader) error { return nil },
+			checkLive: func(ctx context.Context) error {
+				if ctx.Err() != nil {
+					t.Errorf("requestCtx unexpectedly canceled before checkLive: %v", ctx.Err())
+				}
+				if checks.Add(1) == 2 {
+					observing.Store(true)
+					_ = session.abort()
+					time.Sleep(20 * time.Millisecond)
+					observing.Store(false)
+					if ctx.Err() != nil {
+						t.Errorf("requestCtx unexpectedly canceled during checkLive: %v", ctx.Err())
+					}
+				}
+				return nil
+			},
+		})
+		server := httptest.NewUnstartedServer(router)
+		server.Listener = &deadlineObservingListener{
+			Listener:    server.Listener,
+			observing:   &observing,
+			expiredSeen: &expiredSeen,
+		}
+		server.Start()
+		defer server.Close()
+
+		conn, err := net.Dial("tcp", server.Listener.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		reader := bufio.NewReader(conn)
+
+		patchReq := "PATCH " + testUploadPath + " HTTP/1.1\r\nHost: localhost\r\n" +
+			"Content-Type: application/octet-stream\r\nContent-Length: 5\r\n" +
+			uploadOffsetHeader + ": 0\r\n" + uploadOrganizationHeader + ": org\r\n" +
+			uploadPrincipalHeader + ": user\r\n\r\nhello"
+		if _, err := io.WriteString(conn, patchReq); err != nil {
+			t.Fatal(err)
+		}
+		if err := conn.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		resp1, err := http.ReadResponse(reader, nil)
+		if err != nil {
+			t.Fatalf("read PATCH response: %v", err)
+		}
+		_, _ = io.Copy(io.Discard, resp1.Body)
+		resp1.Body.Close()
+		if resp1.StatusCode != http.StatusConflict {
+			t.Fatalf("PATCH status=%d, want 409", resp1.StatusCode)
+		}
+		if resp1.Close {
+			t.Fatalf("PATCH unexpectedly closed keep-alive connection after full body read")
+		}
+		if expiredSeen.Load() {
+			t.Fatalf("server set an expired read deadline on keep-alive TCP connection after full body read")
+		}
+
+		// Reuse the same keep-alive TCP connection for a follow-up GET status request.
+		getReq := "GET " + testUploadPath + " HTTP/1.1\r\nHost: localhost\r\n" +
+			uploadOrganizationHeader + ": org\r\n" + uploadPrincipalHeader + ": user\r\n\r\n"
+		if _, err := io.WriteString(conn, getReq); err != nil {
+			t.Fatalf("write follow-up GET: %v", err)
+		}
+		if err := conn.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		resp2, err := http.ReadResponse(reader, nil)
+		if err != nil {
+			t.Fatalf("read follow-up GET on keep-alive connection: %v", err)
+		}
+		_, _ = io.Copy(io.Discard, resp2.Body)
+		resp2.Body.Close()
+		if resp2.StatusCode != http.StatusOK {
+			t.Fatalf("follow-up GET status=%d, want 200", resp2.StatusCode)
+		}
+	})
+
+	t.Run("append_incomplete_body_closes_http1_connection", func(t *testing.T) {
+		router, _ := uploadRouteFixture(t, func(context.Context, io.Reader) error { return nil },
+			PreserveFileUploadReadWriter, sloggin.New(logger))
+		server := httptest.NewServer(router)
+		defer server.Close()
+
+		conn, err := net.Dial("tcp", server.Listener.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		if _, err := io.WriteString(conn, "PATCH "+testUploadPath+" HTTP/1.1\r\nHost: localhost\r\n"+
+			"Content-Type: application/octet-stream\r\nContent-Length: 5\r\n"+
+			uploadOffsetHeader+": 0\r\n"+uploadOrganizationHeader+": org\r\n"+
+			uploadPrincipalHeader+": user\r\n\r\nx"); err != nil {
+			t.Fatal(err)
+		}
+		if tcpConn, ok := conn.(*net.TCPConn); ok {
+			_ = tcpConn.CloseWrite()
+		}
+		if err := conn.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		reader := bufio.NewReader(conn)
+		resp, err := http.ReadResponse(reader, nil)
+		if err != nil {
+			t.Fatalf("read 400 response: %v", err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest || !resp.Close {
+			t.Fatalf("incomplete PATCH should return 400 with Connection: close, got status=%d close=%t", resp.StatusCode, resp.Close)
+		}
+		if err := conn.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := reader.ReadByte(); !errors.Is(err, io.EOF) {
+			t.Fatalf("expected server to close TCP connection with EOF, got %v", err)
+		}
+	})
+}

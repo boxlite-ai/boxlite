@@ -260,6 +260,7 @@ func (m *FileUploadSessions) status(ctx *gin.Context) {
 	if session == nil {
 		return
 	}
+	closeUnreadUploadBody(ctx)
 	session.mu.Lock()
 	session.expireLocked(time.Now())
 	body := gin.H{"next_offset": session.offset, "state": session.state}
@@ -317,28 +318,32 @@ func (m *FileUploadSessions) append(ctx *gin.Context) {
 	}
 	deadline, _ := requestCtx.Deadline()
 	writer := uploadResponseController(ctx)
-	clearDeadline := true
+	var stop func() bool
+	var interrupted chan struct{}
 	if err := writer.SetReadDeadline(deadline); err == nil {
 		// Session cancellation must interrupt a body read after it has reserved a slot.
-		interrupted := make(chan struct{})
-		stop := context.AfterFunc(session.ctx, func() {
+		interrupted = make(chan struct{})
+		stop = context.AfterFunc(session.ctx, func() {
 			_ = writer.SetReadDeadline(time.Now())
 			close(interrupted)
 		})
-		defer func() {
-			if stop() {
-				if clearDeadline {
-					_ = writer.SetReadDeadline(time.Time{})
-				}
-			} else {
-				<-interrupted
-			}
-		}()
 	}
 	chunk := make([]byte, size)
-	if _, err := io.ReadFull(ctx.Request.Body, chunk); err != nil {
+	_, readErr := io.ReadFull(ctx.Request.Body, chunk)
+	if stop != nil {
+		if stop() {
+			if readErr == nil {
+				_ = writer.SetReadDeadline(time.Time{})
+			}
+		} else {
+			<-interrupted
+			if readErr == nil && ctx.Request.ProtoMajor == 1 {
+				ctx.Header("Connection", "close")
+			}
+		}
+	}
+	if readErr != nil {
 		_, _ = session.finishAppend(requestCtx, nil)
-		clearDeadline = false
 		closeUnreadUploadBody(ctx)
 		respondError(ctx, http.StatusBadRequest, "incomplete upload chunk", "InvalidArgumentError", "incomplete_upload_chunk")
 		return
@@ -390,6 +395,7 @@ func (m *FileUploadSessions) cancel(ctx *gin.Context) {
 	if session == nil {
 		return
 	}
+	closeUnreadUploadBody(ctx)
 	if err := session.abort(); err != nil {
 		respondUploadError(ctx, err)
 		return
