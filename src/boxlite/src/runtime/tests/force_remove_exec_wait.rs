@@ -7,9 +7,10 @@ use crate::portal::GuestSession;
 use crate::vmm::controller::{VmmHandler, VmmMetrics};
 use boxlite_shared::{
     AttachRequest, BoxTransport, ExecOutput, ExecRequest, ExecResponse, ExecStdin,
-    ExecStreamResponse, Execution as ExecutionService, ExecutionServer, KillRequest, KillResponse,
-    ListExecutionsRequest, ListExecutionsResponse, ResizeTtyRequest, ResizeTtyResponse,
-    SendInputAck, WaitRequest, WaitResponse, exec_stream_response::Event as ExecStreamEvent,
+    ExecStreamResponse, Execution as ExecutionService, ExecutionInfo as GuestExecutionInfo,
+    ExecutionServer, KillRequest, KillResponse, ListExecutionsRequest, ListExecutionsResponse,
+    ResizeTtyRequest, ResizeTtyResponse, SendInputAck, WaitRequest, WaitResponse,
+    exec_stream_response::Event as ExecStreamEvent,
 };
 use std::path::Path;
 use std::pin::Pin;
@@ -43,11 +44,17 @@ impl VmmHandler for DummyVmmHandler {
 
 type ExecFrame = Result<ExecStreamResponse, Status>;
 type WaitResponder = tokio::sync::oneshot::Sender<Result<WaitResponse, Status>>;
+type ListExecutionsFn = Arc<
+    dyn Fn() -> Pin<Box<dyn std::future::Future<Output = Vec<GuestExecutionInfo>> + Send>>
+        + Send
+        + Sync,
+>;
 
 struct MockExecService {
     streams: mpsc::UnboundedSender<mpsc::UnboundedSender<ExecFrame>>,
     wait_entered: mpsc::UnboundedSender<String>,
     wait_responders: mpsc::UnboundedSender<WaitResponder>,
+    list_executions_fn: Option<ListExecutionsFn>,
 }
 
 #[tonic::async_trait]
@@ -74,9 +81,11 @@ impl ExecutionService for MockExecService {
         &self,
         _: Request<ListExecutionsRequest>,
     ) -> Result<Response<ListExecutionsResponse>, Status> {
-        Ok(Response::new(ListExecutionsResponse {
-            executions: Vec::new(),
-        }))
+        let executions = match &self.list_executions_fn {
+            Some(f) => f().await,
+            None => Vec::new(),
+        };
+        Ok(Response::new(ListExecutionsResponse { executions }))
     }
 
     type AttachStream =
@@ -129,6 +138,18 @@ fn spawn_mock_exec_server(
     mpsc::UnboundedReceiver<WaitResponder>,
     JoinHandle<()>,
 ) {
+    spawn_mock_exec_server_with_list_executions(socket_path, None)
+}
+
+fn spawn_mock_exec_server_with_list_executions(
+    socket_path: &Path,
+    list_executions_fn: Option<ListExecutionsFn>,
+) -> (
+    mpsc::UnboundedReceiver<mpsc::UnboundedSender<ExecFrame>>,
+    mpsc::UnboundedReceiver<String>,
+    mpsc::UnboundedReceiver<WaitResponder>,
+    JoinHandle<()>,
+) {
     if let Some(parent) = socket_path.parent() {
         std::fs::create_dir_all(parent).unwrap();
     }
@@ -149,6 +170,7 @@ fn spawn_mock_exec_server(
                 streams: streams_tx,
                 wait_entered: wait_entered_tx,
                 wait_responders: wait_responders_tx,
+                list_executions_fn,
             }))
             .serve_with_incoming(incoming)
             .await;
@@ -1379,4 +1401,255 @@ async fn force_remove_post_teardown_db_delete_failure_cancels_wait_without_poiso
             .box_exec_tokens
             .contains_key(&box_id)
     );
+}
+
+async fn setup_running_box_with_list_executions(
+    home: &TempDir,
+    list_executions_fn: ListExecutionsFn,
+) -> (
+    Arc<RuntimeImpl>,
+    LiteBox,
+    BoxID,
+    mpsc::UnboundedReceiver<String>,
+    JoinHandle<()>,
+) {
+    let runtime = RuntimeImpl::new_for_test(BoxliteOptions {
+        home_dir: home.path().to_owned(),
+        ..Default::default()
+    })
+    .unwrap();
+
+    let handle = runtime
+        .create(
+            BoxOptions {
+                auto_delete: Some(0),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let box_id = handle.id().clone();
+
+    let box_impl = runtime
+        .cached_box_impl(&box_id)
+        .expect("created box must be cached");
+
+    let sock_path = box_impl.config.box_home.join("exec.sock");
+    let (_streams_rx, wait_entered_rx, _wait_responders_rx, server) =
+        spawn_mock_exec_server_with_list_executions(&sock_path, Some(list_executions_fn));
+
+    {
+        let mut state = box_impl.state.write();
+        state.status = BoxStatus::Running;
+        state.mark_started();
+        runtime.box_manager.save_box(&box_id, &state).unwrap();
+    }
+
+    let live = LiveState::new(
+        Arc::new(Mutex::new(Box::new(DummyVmmHandler))),
+        GuestSession::new(BoxTransport::unix(sock_path)),
+        None,
+        None,
+        BoxMetricsStorage::new(),
+        Disk::new(
+            box_impl.config.box_home.join("container.qcow2"),
+            DiskFormat::Qcow2,
+            true,
+        ),
+        None,
+        #[cfg(target_os = "linux")]
+        None,
+    );
+    assert!(box_impl.set_live_for_test(live));
+
+    (runtime, handle, box_id, wait_entered_rx, server)
+}
+
+#[tokio::test]
+async fn get_execution_rejects_cancelled_handle_when_save_box_fails_with_reachable_guest() {
+    let home = TempDir::new_in("/tmp").unwrap();
+    let main_id_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let main_id_for_list = Arc::clone(&main_id_slot);
+
+    let (runtime, handle, box_id, mut wait_entered_rx, server) =
+        setup_running_box_with_list_executions(
+            &home,
+            Arc::new(move || {
+                let main_id_for_list = Arc::clone(&main_id_for_list);
+                Box::pin(async move {
+                    let main_id = main_id_for_list.lock().unwrap().clone().unwrap();
+                    vec![
+                        GuestExecutionInfo {
+                            execution_id: main_id,
+                            is_main_session: true,
+                            ..Default::default()
+                        },
+                        GuestExecutionInfo {
+                            execution_id: "aux-exec".into(),
+                            ..Default::default()
+                        },
+                    ]
+                })
+            }),
+        )
+        .await;
+
+    let box_impl = runtime.cached_box_impl(&box_id).unwrap();
+    let main_id = box_impl.container_id().to_owned();
+    *main_id_slot.lock().unwrap() = Some(main_id.clone());
+
+    runtime
+        .box_manager
+        .db()
+        .conn()
+        .execute_batch(
+            "CREATE TRIGGER fail_box_state_update BEFORE UPDATE ON box_state
+             BEGIN
+                 SELECT RAISE(ABORT, 'injected state update failure');
+             END;",
+        )
+        .unwrap();
+
+    let err = runtime.remove_box(&box_id, true).unwrap_err();
+    assert!(
+        matches!(err, BoxliteError::Database(_)),
+        "expected Database error from injected trigger, got: {err:?}"
+    );
+    assert!(
+        box_impl.exec_token_for_test().is_cancelled(),
+        "exec_shutdown_token must be cancelled even when save_box fails"
+    );
+    assert_eq!(
+        box_impl.state.read().status,
+        BoxStatus::Running,
+        "in-memory status remains Running when save_box fails"
+    );
+
+    let main_err = handle
+        .executions()
+        .get(&main_id)
+        .await
+        .err()
+        .expect("old handle executions().get(main_id) must fail with Stopped");
+    assert!(
+        matches!(main_err, BoxliteError::Stopped(_)),
+        "expected Stopped error for main_id, got: {main_err:?}"
+    );
+
+    let aux_err = handle
+        .executions()
+        .get("aux-exec")
+        .await
+        .err()
+        .expect("old handle executions().get(\"aux-exec\") must fail with Stopped");
+    assert!(
+        matches!(aux_err, BoxliteError::Stopped(_)),
+        "expected Stopped error for aux-exec, got: {aux_err:?}"
+    );
+
+    assert!(
+        wait_entered_rx.try_recv().is_err(),
+        "get() on cancelled handle must not initiate any Wait RPC"
+    );
+
+    drop(box_impl);
+    drop(handle);
+    runtime
+        .box_manager
+        .db()
+        .conn()
+        .execute_batch("DROP TRIGGER fail_box_state_update;")
+        .unwrap();
+    runtime.remove_box(&box_id, true).unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn get_execution_rejects_handle_cancelled_during_list_executions_rpc() {
+    let home = TempDir::new_in("/tmp").unwrap();
+    let main_id_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let main_id_for_list = Arc::clone(&main_id_slot);
+
+    let (list_entered_tx, mut list_entered_rx) = mpsc::unbounded_channel::<()>();
+    let (release_tx, release_rx) = mpsc::unbounded_channel::<()>();
+    let release_rx = Arc::new(tokio::sync::Mutex::new(release_rx));
+
+    let (runtime, handle, box_id, mut wait_entered_rx, server) =
+        setup_running_box_with_list_executions(
+            &home,
+            Arc::new(move || {
+                let main_id_for_list = Arc::clone(&main_id_for_list);
+                let list_entered_tx = list_entered_tx.clone();
+                let release_rx = Arc::clone(&release_rx);
+                Box::pin(async move {
+                    let _ = list_entered_tx.send(());
+                    let _ = release_rx.lock().await.recv().await;
+                    let main_id = main_id_for_list.lock().unwrap().clone().unwrap();
+                    vec![
+                        GuestExecutionInfo {
+                            execution_id: main_id,
+                            is_main_session: true,
+                            ..Default::default()
+                        },
+                        GuestExecutionInfo {
+                            execution_id: "aux-exec".into(),
+                            ..Default::default()
+                        },
+                    ]
+                })
+            }),
+        )
+        .await;
+
+    let box_impl = runtime.cached_box_impl(&box_id).unwrap();
+    let main_id = box_impl.container_id().to_owned();
+    *main_id_slot.lock().unwrap() = Some(main_id.clone());
+
+    let main_executions = handle.executions();
+    let aux_executions = handle.executions();
+    let (main_res, aux_res, ()) = tokio::join!(
+        main_executions.get(&main_id),
+        aux_executions.get("aux-exec"),
+        async {
+            tokio::time::timeout(Duration::from_secs(2), list_entered_rx.recv())
+                .await
+                .expect("first get() must enter list_executions RPC")
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(2), list_entered_rx.recv())
+                .await
+                .expect("second get() must enter list_executions RPC")
+                .unwrap();
+
+            box_impl.exec_token_for_test().cancel();
+            let _ = release_tx.send(());
+            let _ = release_tx.send(());
+        }
+    );
+
+    let main_err = main_res
+        .err()
+        .expect("get(main_id) cancelled during list_executions RPC must fail with Stopped");
+    assert!(
+        matches!(main_err, BoxliteError::Stopped(_)),
+        "expected Stopped error for main_id, got: {main_err:?}"
+    );
+
+    let aux_err = aux_res
+        .err()
+        .expect("get(\"aux-exec\") cancelled during list_executions RPC must fail with Stopped");
+    assert!(
+        matches!(aux_err, BoxliteError::Stopped(_)),
+        "expected Stopped error for aux-exec, got: {aux_err:?}"
+    );
+
+    assert!(
+        wait_entered_rx.try_recv().is_err(),
+        "get() cancelled during list_executions RPC must not initiate any Wait RPC"
+    );
+
+    drop(box_impl);
+    drop(handle);
+    runtime.remove_box(&box_id, true).unwrap();
+    server.abort();
 }

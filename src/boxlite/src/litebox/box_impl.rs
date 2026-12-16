@@ -790,6 +790,11 @@ impl BoxImpl {
     }
 
     pub(crate) async fn get_execution(&self, execution_id: &str) -> BoxliteResult<Execution> {
+        if self.shutdown_token.is_cancelled() || self.exec_shutdown_token.is_cancelled() {
+            return Err(BoxliteError::Stopped(
+                "Handle invalidated after stop(). Use runtime.get() to get a new handle.".into(),
+            ));
+        }
         let live = self.existing_live_state().await?;
         let mut interface = live.guest_session.execution().await?;
         if !interface
@@ -802,6 +807,11 @@ impl BoxImpl {
                 "Live execution {execution_id} not found in box {}",
                 self.config.id
             )));
+        }
+        if self.shutdown_token.is_cancelled() || self.exec_shutdown_token.is_cancelled() {
+            return Err(BoxliteError::Stopped(
+                "Handle invalidated after stop(). Use runtime.get() to get a new handle.".into(),
+            ));
         }
         if execution_id != self.container_id() {
             return Ok(interface.control_existing(execution_id, self.exec_shutdown_token.clone()));
