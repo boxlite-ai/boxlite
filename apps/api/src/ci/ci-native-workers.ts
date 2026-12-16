@@ -114,12 +114,13 @@ export class CiNativeWorkers {
 
   async recordRun(tx: EntityManager, binding: CiNativeAuthority, notification: VerifiedWebhook): Promise<void> {
     const run = notification.assignedRun
+    const job = notification.hint.job
     const worker = parseJitRunnerName(run?.runnerName)
-    if (!run || !worker) return
-    // GitHub can give the capacity trigger's job to a different runner.
+    if (!run || !worker || !job || job.runId !== run.runId) return
+    // Verify the actual allocation while it exists. Its Box ledger survives release.
     await tx.query(
       `UPDATE ci_listener_state ledger SET
-        payload=jsonb_set(ledger.payload,'{githubRun}',$1::jsonb),
+        payload=ledger.payload || $1::jsonb,
         record_version=gen_random_uuid(), updated_at=clock_timestamp()
       FROM ci_listener_state allocation JOIN ci_listener_state scope
         ON scope.namespace=allocation.namespace AND scope.record_key=allocation.payload->>'scope'
@@ -134,7 +135,10 @@ export class CiNativeWorkers {
           OR scope.payload#>'{scope,runners,repositories}' @> jsonb_build_array($12::bigint))
         AND NOT ledger.payload ? 'githubRun'`,
       [
-        JSON.stringify({ repository: run.repository, id: run.runId }),
+        JSON.stringify({
+          githubRun: { repository: run.repository, id: run.runId },
+          githubJob: { id: job.id, repositoryId: notification.hint.repositoryId, runnerId: run.runnerId },
+        }),
         this.store.namespace,
         'box-native/' + worker,
         'worker/' + worker,

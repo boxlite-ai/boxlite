@@ -3053,6 +3053,13 @@ providing the callback forces fresh Box creation.
 Cleanup uses the known original Box ID and scope, even after admission is revoked.
 A missing ownership record is an error.
 
+For a signed job assignment, the webhook checks the original allocation, JIT
+name, runner ID and installation before saving the repository, run, job and
+runner IDs in that Box's ledger. Releasing the allocation removes the live
+worker. The job endpoint can still report the original Box ID from the ledger
+and job observation, even if the completion event omits the runner. Conflicting
+runner claims leave the Box ID unconfirmed.
+
 For a created Box, the native adapter
 requires the original ID and organization on a row in the `DESTROYED` state
 before returning physical capacity. A missing row leaves destruction unconfirmed.

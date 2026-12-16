@@ -13,7 +13,7 @@ interface CiJob {
 
 type Lookup = { boxes: string[] } | { repository: string; jobId: number }
 
-/** A capacity trigger can land on a different Box. Only a signed run and its observed runner identify an assignment. */
+/** Count competing claims on a runner before selecting the job confirmed by the signed webhook. */
 export async function assignedJobs(
   tx: EntityManager,
   namespace: string,
@@ -25,31 +25,31 @@ export async function assignedJobs(
   const filter = byBox
     ? "ledger.payload->>'box'=ANY($3::text[])"
     : `lower(ledger.payload#>>'{githubRun,repository}')=lower($3)
-    AND ledger.payload#>'{githubRun,id}'=(SELECT target.payload#>'{hint,job,runId}' FROM ci_listener_state target
-      WHERE target.namespace=scope.namespace AND target.record_key='job-fact/'||(scope.payload#>>'{scope,installation,id}')||'/'||$4::text)`
+    AND ledger.payload#>>'{githubJob,id}'=$4::text`
   return tx.query(
     `WITH candidates AS (
     SELECT ledger.payload#>>'{githubRun,repository}' AS repository, fact.payload#>'{hint,job,id}' AS "jobId",
       fact.payload#>'{hint,job,runId}' AS "runId", fact.payload->>'status' AS status, fact.payload->'labels' AS labels,
-      ledger.payload->>'box' AS "boxId", count(*) OVER (PARTITION BY ledger.record_key) AS matches
+      ledger.payload->>'box' AS "boxId", ledger.payload#>'{githubJob,id}' AS confirmed_job,
+      count(*) OVER (PARTITION BY ledger.record_key) AS matches
     FROM ci_listener_state ledger
     JOIN ci_listener_state scope ON scope.namespace=ledger.namespace AND scope.record_key=ledger.payload->>'scope'
-    JOIN ci_listener_state allocation ON allocation.namespace=ledger.namespace
-      AND allocation.record_key='worker/'||substr(ledger.record_key,length('box-native/')+1)
-      AND allocation.payload->>'scope'=scope.record_key AND allocation.payload#>>'{box,id}'=ledger.payload->>'box'
     JOIN ci_listener_state fact ON fact.namespace=ledger.namespace AND fact.record_key LIKE 'job-fact/%'
       AND fact.record_key='job-fact/'||(scope.payload#>>'{scope,installation,id}')||'/'||(fact.payload#>>'{hint,job,id}')
       AND fact.payload#>'{hint,accountId}'=scope.payload#>'{scope,installation,account,id}'
       AND fact.payload#>'{hint,installationId}'=scope.payload#>'{scope,installation,id}'
       AND (scope.payload#>'{scope,runners,repository,id}'=fact.payload#>'{hint,repositoryId}'
         OR scope.payload#>'{scope,runners,repositories}' @> jsonb_build_array(fact.payload#>'{hint,repositoryId}'))
+      AND fact.payload#>'{hint,repositoryId}'=ledger.payload#>'{githubJob,repositoryId}'
       AND fact.payload#>'{hint,job,runId}'=ledger.payload#>'{githubRun,id}'
-      AND fact.payload->>'runner'=allocation.payload#>>'{runner,id}'
+      AND (fact.payload->'runner'=ledger.payload#>'{githubJob,runnerId}'
+        OR (fact.payload->>'status'='completed' AND fact.payload->'runner'='null'::jsonb
+          AND fact.payload#>'{hint,job,id}'=ledger.payload#>'{githubJob,id}'))
       AND fact.payload->>'status' IN ('in_progress','completed')
     WHERE ledger.namespace=$1 AND ledger.record_key LIKE 'box-native/%' AND ledger.payload ? 'githubRun'
       AND scope.payload#>>'{scope,organization}'=$2 AND ${filter}
   ) SELECT repository,"jobId","runId",status,labels,"boxId" FROM candidates
-    WHERE matches=1 ${byBox ? '' : 'AND "jobId"=to_jsonb($4::text::bigint)'}`,
+    WHERE matches=1 AND "jobId"=confirmed_job`,
     byBox
       ? [namespace, organization, lookup.boxes]
       : [namespace, organization, lookup.repository, String(lookup.jobId)],
