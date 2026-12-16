@@ -287,7 +287,7 @@ async fn check_reconnected_stop(natural_exit: bool) {
 #[tokio::test]
 async fn vm_contract_device_roundtrip() {
     use crate::vmm::vmm_socket::{ControlError, ControlOp, ControlReply, serve};
-    let (dir, id, layout) = test_layout();
+    let (_dir, id, layout) = test_layout();
     let process = PidRecord::current();
     let vm = reconnect_process(id, &layout, VmmKind::Native, process).await;
     let timeout = Duration::from_secs(5);
@@ -352,7 +352,7 @@ async fn vm_contract_device_roundtrip() {
     #[cfg(feature = "native")]
     {
         let mount = vm
-            .register_mount(registration(), File::open(dir.path()).unwrap())
+            .register_mount(registration(), File::open(_dir.path()).unwrap())
             .await
             .unwrap();
         assert_eq!(mount.source, "/host");

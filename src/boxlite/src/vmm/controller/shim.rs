@@ -92,19 +92,16 @@ impl ShimHandler {
             return Ok(());
         }
         let reader = PidFileReader::at(run.layout.pid_file_path());
-        if reader.read()? != run.process {
-            return Err(BoxliteError::InvalidState("shim identity changed".into()));
-        }
-        if ProcessMonitor::from_record(run.process)
-            .try_wait()
-            .is_none()
-        {
-            run.verify()?;
-            self.graceful_stop(run.process.start_time)?;
-        }
-        if reader.read().ok() == Some(run.process) {
-            crate::jailer::reap_box(&self.box_id);
-        }
+        let check_record = || {
+            if reader.read()? != run.process {
+                return Err(BoxliteError::InvalidState("shim identity changed".into()));
+            }
+            Ok(())
+        };
+        check_record()?;
+        self.graceful_stop(run.process.start_time)?;
+        check_record()?;
+        crate::jailer::reap_box(&self.box_id);
         self.stopped = true;
         Ok(())
     }
@@ -151,8 +148,14 @@ impl ShimHandler {
                 start_time,
             });
             for signal in [libc::SIGTERM, libc::SIGKILL] {
-                if start_time.is_some() && crate::util::process_start_time(self.pid) != start_time {
-                    return Err(BoxliteError::InvalidState("shim identity changed".into()));
+                if let Some(expected) = start_time {
+                    match crate::util::process_start_time(self.pid) {
+                        Some(actual) if actual == expected => {}
+                        None if !monitor.is_alive() => return Ok(()),
+                        _ => {
+                            return Err(BoxliteError::InvalidState("shim identity changed".into()));
+                        }
+                    }
                 }
                 if unsafe { libc::kill(pid, signal) } < 0 {
                     let error = std::io::Error::last_os_error();

@@ -134,6 +134,22 @@ async fn shim_controller_start_rejects_checkpoint_restore_fail_closed() {
 }
 
 #[test]
+fn vm_contract_stop_distinguishes_reused_pid_from_exit_before_signal() {
+    let mut child = std::process::Command::new("cat")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let start = crate::util::process_start_time(child.id()).unwrap();
+    let mut handler = ShimHandler::from_pid(child.id(), crate::BoxIDMint::mint());
+    assert!(matches!(
+        handler.graceful_stop(Some(start.wrapping_add(1))),
+        Err(BoxliteError::InvalidState(_))
+    ));
+    assert!(child.wait().unwrap().success());
+    handler.graceful_stop(Some(start)).unwrap();
+}
+
+#[test]
 fn vm_contract_boot_inputs_survive_the_shim_boundary() {
     use crate::vmm::NetworkIntent;
     let mut spec = make_test_spec(None, "rootfs".into());

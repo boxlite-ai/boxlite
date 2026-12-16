@@ -58,9 +58,9 @@ Cancelling `wait_exit()` leaves the process and its wait status alone. The
 shim's crash file supplies diagnostics but cannot identify a guest shutdown
 or reset, so process exit alone yields `Unknown`. Call `stop()` to terminate
 and reap the shim. A concurrent waiter does not hold the handler lock.
-Reconnected handlers check the original start
-time before each signal. Cleanup after a natural exit checks the saved record
-before sweeping the box cgroup.
+Reconnected handlers check the original start time before each signal.
+A natural exit still allows cleanup. If the saved PID record cannot be
+verified before the cgroup sweep, `stop()` returns an error and can be retried.
 
 The [engine contracts](../../../../src/boxlite/src/vmm/contracts.rs) let an
 adapter consume its `VmInstance` on the execution thread. Before blocking,
