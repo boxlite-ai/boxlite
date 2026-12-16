@@ -15,10 +15,9 @@ import (
 )
 
 type fileUploadTarget struct {
-	copy       func(context.Context, io.Reader) error
-	lifetime   context.Context
-	checkLive  func(context.Context) error
-	lockCommit func() func()
+	copy      func(context.Context, io.Reader) error
+	lifetime  context.Context
+	checkLive func(context.Context) error
 }
 
 type uploadBoxHandle interface {
@@ -32,18 +31,17 @@ func PrepareBoxliteFileUpload(ctx context.Context, boxID, path string, overwrite
 	if err != nil {
 		return fileUploadTarget{}, err
 	}
-	box, incarnation, err := r.Boxlite.PrepareFileUpload(ctx, boxID)
+	box, uploadCtx, err := r.Boxlite.PrepareFileUpload(ctx, boxID)
 	if err != nil {
 		return fileUploadTarget{}, err
 	}
-	return bindBoxUploadTarget(ctx, box, incarnation.Context(), incarnation.LockCommit, path, overwrite)
+	return bindBoxUploadTarget(ctx, box, uploadCtx, path, overwrite)
 }
 
 func bindBoxUploadTarget(
 	ctx context.Context,
 	box uploadBoxHandle,
 	lifetime context.Context,
-	lockCommit func() func(),
 	path string,
 	overwrite bool,
 ) (fileUploadTarget, error) {
@@ -55,8 +53,7 @@ func bindBoxUploadTarget(
 		return fileUploadTarget{}, errUploadBoxStopped
 	}
 	return fileUploadTarget{
-		lifetime:   lifetime,
-		lockCommit: lockCommit,
+		lifetime: lifetime,
 		copy: func(ctx context.Context, stream io.Reader) error {
 			if lifetime != nil && lifetime.Err() != nil {
 				return errUploadBoxStopped

@@ -756,24 +756,23 @@ with or without a `source_is_dir` hint. The guest ignores that hint. REST SDK
 `copy_into(overwrite=false)` refuses safely when remote support is unknown,
 since older runners ignore the query parameter.
 
-#### Upload incarnation leases
+#### Per-box upload cancellation
 
 [`Client.PrepareFileUpload`](pkg/boxlite/upload.go) rejects admissions once the
 runner is closing, serializes chunked upload preparation with checkpoint and
 lifecycle operations on the target box, verifies the box is running from
-persisted runtime state before resolving the current box handle, and returns
-an [`UploadIncarnation`](pkg/boxlite/upload.go) lease bound to that handle.
+persisted runtime state before resolving the current box handle, and returns a
+per-box upload `context.Context`.
 
-`UploadIncarnation.Context()` is canceled when that VM handle is stopped,
-evicted, forgotten, removed by checkpoint recovery, replaced by a new handle,
-or when the runner shuts down or closes. `UploadIncarnation.LockCommit()`
-acquires a read lock on the incarnation's commit mutex while revocation takes
-the write lock before canceling the context, ordering session commits against
-box teardown.
+The upload context is canceled when that box is explicitly stopped, evicted,
+forgotten, replaced by import, removed by checkpoint recovery, or when the
+runner shuts down or closes. `PrepareFileUpload` also cancels an existing
+upload context when persisted runtime state is neither `Running` nor `Paused`,
+while `Paused` rejects new admissions and preserves the existing context.
 
 [`PrepareBoxliteFileUpload`](pkg/api/controllers/boxlite_files.go) pairs the
-lease with a live identity check on `State`, `PID`, and `StartedAt`, and
-[`file_upload_errors.go`](pkg/api/controllers/file_upload_errors.go) maps
+upload context with a live identity check on `State`, `PID`, and `StartedAt`,
+and [`file_upload_errors.go`](pkg/api/controllers/file_upload_errors.go) maps
 upload session errors and retained failure messages to canonical HTTP error
 envelopes.
 

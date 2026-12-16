@@ -142,16 +142,16 @@ func (s *stubUploadBox) CopyInStream(ctx context.Context, guestDst string, r io.
 	return nil
 }
 
-func TestBindBoxUploadTargetChecksLiveIncarnation(t *testing.T) {
+func TestBindBoxUploadTargetChecksLiveStateAndLifetime(t *testing.T) {
 	startedAt := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 
-	t.Run("rejects non-running box or canceled incarnation", func(t *testing.T) {
+	t.Run("rejects non-running box or canceled lifetime", func(t *testing.T) {
 		stoppedBox := &stubUploadBox{
 			info: func(context.Context) (*boxlite.BoxInfo, error) {
 				return &boxlite.BoxInfo{State: boxlite.StateStopped}, nil
 			},
 		}
-		if _, err := bindBoxUploadTarget(context.Background(), stoppedBox, context.Background(), nil, "/tmp/x", true); !errors.Is(err, errUploadBoxStopped) {
+		if _, err := bindBoxUploadTarget(context.Background(), stoppedBox, context.Background(), "/tmp/x", true); !errors.Is(err, errUploadBoxStopped) {
 			t.Fatalf("stopped box: got %v, want errUploadBoxStopped", err)
 		}
 
@@ -162,8 +162,8 @@ func TestBindBoxUploadTargetChecksLiveIncarnation(t *testing.T) {
 		}
 		canceledCtx, cancel := context.WithCancel(context.Background())
 		cancel()
-		if _, err := bindBoxUploadTarget(context.Background(), runningBox, canceledCtx, nil, "/tmp/x", true); !errors.Is(err, errUploadBoxStopped) {
-			t.Fatalf("canceled incarnation: got %v, want errUploadBoxStopped", err)
+		if _, err := bindBoxUploadTarget(context.Background(), runningBox, canceledCtx, "/tmp/x", true); !errors.Is(err, errUploadBoxStopped) {
+			t.Fatalf("canceled lifetime: got %v, want errUploadBoxStopped", err)
 		}
 	})
 
@@ -176,7 +176,7 @@ func TestBindBoxUploadTargetChecksLiveIncarnation(t *testing.T) {
 			},
 		}
 
-		target, err := bindBoxUploadTarget(context.Background(), box, context.Background(), func() func() { return func() {} }, "/workspace/out", false)
+		target, err := bindBoxUploadTarget(context.Background(), box, context.Background(), "/workspace/out", false)
 		if err != nil {
 			t.Fatalf("bindBoxUploadTarget: %v", err)
 		}
@@ -231,7 +231,7 @@ func TestBindBoxUploadTargetChecksLiveIncarnation(t *testing.T) {
 			},
 		}
 		lifetime, cancelLifetime := context.WithCancel(context.Background())
-		target, err := bindBoxUploadTarget(context.Background(), box, lifetime, nil, "/workspace/out", true)
+		target, err := bindBoxUploadTarget(context.Background(), box, lifetime, "/workspace/out", true)
 		if err != nil {
 			t.Fatalf("bindBoxUploadTarget: %v", err)
 		}
@@ -254,7 +254,7 @@ func TestBindBoxUploadTargetChecksLiveIncarnation(t *testing.T) {
 			},
 		}
 		lifetime, cancelLifetime := context.WithCancel(context.Background())
-		target, err := bindBoxUploadTarget(context.Background(), box, lifetime, nil, "/workspace/out", true)
+		target, err := bindBoxUploadTarget(context.Background(), box, lifetime, "/workspace/out", true)
 		if err != nil {
 			t.Fatalf("bindBoxUploadTarget: %v", err)
 		}
@@ -283,7 +283,7 @@ func TestBindBoxUploadTargetChecksLiveIncarnation(t *testing.T) {
 			},
 		}
 		lifetime, cancelLifetime := context.WithCancel(context.Background())
-		target, err := bindBoxUploadTarget(context.Background(), box, lifetime, nil, "/workspace/out", true)
+		target, err := bindBoxUploadTarget(context.Background(), box, lifetime, "/workspace/out", true)
 		if err != nil {
 			t.Fatalf("bindBoxUploadTarget: %v", err)
 		}

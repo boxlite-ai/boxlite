@@ -47,7 +47,7 @@ type Client struct {
 	kernelPath             string
 	mu                     sync.RWMutex
 	boxes                  map[string]*boxlite.Box
-	uploadIncarnations     map[string]*UploadIncarnation
+	uploadCancels          map[string]*uploadCancel
 	uploadAdmissionsClosed bool
 	// What each freshly created box's image resolved to, until it has been
 	// reported once. Held in memory only: an entry lost to a runner restart is
@@ -441,7 +441,7 @@ func (c *Client) HomeDir() string {
 // clamped by the SDK.
 func (c *Client) Shutdown(ctx context.Context, timeout time.Duration) error {
 	c.mu.Lock()
-	c.closeUploadIncarnationsLocked()
+	c.closeUploadAdmissionsLocked()
 	c.mu.Unlock()
 	return c.runtime.Shutdown(ctx, timeout)
 }
@@ -450,7 +450,7 @@ func (c *Client) Shutdown(ctx context.Context, timeout time.Duration) error {
 // so boxes get a graceful stop before the C handle is freed.
 func (c *Client) Close() error {
 	c.mu.Lock()
-	c.closeUploadIncarnationsLocked()
+	c.closeUploadAdmissionsLocked()
 	boxes := make([]*boxlite.Box, 0, len(c.boxes))
 	for id, bx := range c.boxes {
 		boxes = append(boxes, bx)
@@ -767,7 +767,9 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 		return "", "", codexUnavailable()
 	}
 
-	c.cacheBox(boxDto.Id, bx)
+	c.mu.Lock()
+	c.boxes[boxDto.Id] = bx
+	c.mu.Unlock()
 
 	c.logger.Info(
 		"created box",
@@ -894,7 +896,7 @@ func (c *Client) Stop(ctx context.Context, boxId string, force bool) error {
 		return err
 	}
 	c.mu.Lock()
-	c.revokeFileUploadLocked(boxId)
+	c.cancelFileUploadsLocked(boxId)
 	c.mu.Unlock()
 	err = bx.Stop(ctx)
 
@@ -1191,19 +1193,10 @@ func (c *Client) getOrFetchBox(ctx context.Context, boxId string) (*boxlite.Box,
 		return nil, fmt.Errorf("box %s not found: %w", boxId, err)
 	}
 
-	c.cacheBox(boxId, bx)
-	return bx, nil
-}
-
-// Upload leases follow the handle, even when a replay adopts the same VM.
-// Drain commits and revoke the old lease before publishing its replacement.
-func (c *Client) cacheBox(boxID string, bx *boxlite.Box) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.boxes[boxID] != bx {
-		c.revokeFileUploadLocked(boxID)
-		c.boxes[boxID] = bx
-	}
+	c.boxes[boxId] = bx
+	c.mu.Unlock()
+	return bx, nil
 }
 
 // forgetBox drops everything this client still holds for a box that is being
@@ -1223,7 +1216,7 @@ func (c *Client) cacheBox(boxID string, bx *boxlite.Box) {
 // on that one box, and no other box's lookup should queue behind the wait.
 func (c *Client) forgetBox(boxId string) {
 	c.mu.Lock()
-	c.revokeFileUploadLocked(boxId)
+	c.cancelFileUploadsLocked(boxId)
 	bx := c.boxes[boxId]
 	delete(c.boxes, boxId)
 	delete(c.pendingImageReports, boxId)
@@ -1249,7 +1242,7 @@ func (c *Client) evictBox(boxId string, stale *boxlite.Box) {
 	defer c.mu.Unlock()
 
 	if current, ok := c.boxes[boxId]; ok && current == stale {
-		c.revokeFileUploadLocked(boxId)
+		c.cancelFileUploadsLocked(boxId)
 		delete(c.boxes, boxId)
 	}
 }

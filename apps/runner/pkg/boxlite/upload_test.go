@@ -21,10 +21,9 @@ import (
 	"time"
 
 	sdk "github.com/boxlite-ai/boxlite/sdks/go"
-	"github.com/boxlite-ai/runner/pkg/api/dto"
 )
 
-func TestPrepareFileUploadCreatesReusesAndReplacesIncarnation(t *testing.T) {
+func TestPrepareFileUploadReusesAndReplacesCancelContext(t *testing.T) {
 	firstBox := &sdk.Box{}
 	secondBox := &sdk.Box{}
 	current := firstBox
@@ -37,225 +36,202 @@ func TestPrepareFileUploadCreatesReusesAndReplacesIncarnation(t *testing.T) {
 		},
 	}
 
-	gotBox, firstInc, err := client.PrepareFileUpload(context.Background(), "box-1")
+	gotBox, firstCtx, err := client.PrepareFileUpload(context.Background(), "box-1")
 	if err != nil {
 		t.Fatalf("first PrepareFileUpload: %v", err)
 	}
 	if gotBox != firstBox {
 		t.Fatalf("got box %p, want %p", gotBox, firstBox)
 	}
-	if firstInc.Context().Err() != nil {
-		t.Fatalf("new incarnation context canceled unexpectedly: %v", firstInc.Context().Err())
+	if firstCtx.Err() != nil {
+		t.Fatalf("new upload context canceled unexpectedly: %v", firstCtx.Err())
 	}
 
-	gotBox, reusedInc, err := client.PrepareFileUpload(context.Background(), "box-1")
+	// Returning a different *sdk.Box handle for the same boxID (e.g., cold-cache
+	// race) must reuse the active upload context without canceling it.
+	current = secondBox
+	gotBox, reusedCtx, err := client.PrepareFileUpload(context.Background(), "box-1")
 	if err != nil {
 		t.Fatalf("second PrepareFileUpload: %v", err)
 	}
-	if gotBox != firstBox || reusedInc != firstInc {
-		t.Fatalf("expected existing incarnation to be reused for same handle")
+	if gotBox != secondBox || reusedCtx != firstCtx {
+		t.Fatalf("expected existing upload context to be reused")
 	}
-
-	current = secondBox
-	client.mu.Lock()
-	client.boxes["box-1"] = secondBox
-	client.mu.Unlock()
-
-	gotBox, secondInc, err := client.PrepareFileUpload(context.Background(), "box-1")
-	if err != nil {
-		t.Fatalf("replacement PrepareFileUpload: %v", err)
-	}
-	if gotBox != secondBox || secondInc == firstInc {
-		t.Fatalf("expected a new incarnation for replacement box handle")
-	}
-	if !errors.Is(firstInc.Context().Err(), context.Canceled) {
-		t.Fatalf("replaced incarnation must be canceled, got %v", firstInc.Context().Err())
-	}
-	if secondInc.Context().Err() != nil {
-		t.Fatalf("replacement incarnation must be live, got %v", secondInc.Context().Err())
+	if firstCtx.Err() != nil {
+		t.Fatalf("existing upload context must remain live, got %v", firstCtx.Err())
 	}
 }
 
-func TestUploadLeaseOnCacheReplacement(t *testing.T) {
+func TestConcurrentColdCacheGetBoxAndPrepareFileUpload(t *testing.T) {
 	const running = `{"box_id":"native-1","name":"box-1","status":"running","pid":101,"privileged":false,"image":"alpine:latest","cpus":1,"memory_mib":128,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"}`
-	imported := checkpointWireBox("native-2", "box-1", "stopped", "alpine:latest")
-	for _, scenario := range []string{"create replay", "require existing", "late refill", "import after disappearance"} {
-		t.Run(scenario, func(t *testing.T) {
-			// On failure, unblock the delayed GET and join the caller before
-			// test cleanup closes any SDK handle or the runtime.
-			var worker sync.WaitGroup
-			defer worker.Wait()
-			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-			defer cancel()
-			fetching, release := make(chan struct{}), make(chan struct{})
-			var reads atomic.Int32
-			var disappeared atomic.Bool
-			client := checkpointRESTClient(t, func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("Content-Type", "application/json")
-				switch {
-				case r.URL.Path == "/v1/config":
-					_, _ = io.WriteString(w, `{"capabilities":{"import_enabled":true}}`)
-				case r.Method == http.MethodPost && r.URL.Path == "/v1/boxes/import":
-					_, _ = io.WriteString(w, imported)
-				case r.Method == http.MethodPost && r.URL.Path == "/v1/boxes/native-1/start":
-					_, _ = io.WriteString(w, running)
-				case r.Method == http.MethodGet:
-					first := reads.Add(1) == 1
-					if first && scenario == "late refill" {
-						close(fetching)
-						select {
-						case <-release:
-						case <-ctx.Done():
-							return
-						}
-					}
-					if disappeared.Load() && scenario == "import after disappearance" {
-						http.Error(w, `{"error":{"code":"not_found","message":"missing"}}`, http.StatusNotFound)
+
+	t.Run("deterministic late GetBox refill keeps active upload context live", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+
+		fetching := make(chan struct{})
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		unblock := func() { releaseOnce.Do(func() { close(release) }) }
+		var wg sync.WaitGroup
+		defer func() {
+			unblock()
+			wg.Wait()
+		}()
+
+		var reads atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodGet && (r.URL.Path == "/v1/default/boxes" || r.URL.Path == "/v1/boxes"):
+				_, _ = io.WriteString(w, `{"boxes":[`+running+`]}`)
+			case r.Method == http.MethodGet:
+				if reads.Add(1) == 1 {
+					close(fetching)
+					select {
+					case <-release:
+					case <-ctx.Done():
 						return
 					}
-					_, _ = io.WriteString(w, running)
-				default:
-					http.Error(w, "unexpected request", http.StatusBadRequest)
 				}
-			})
-			archive := filepath.Join(client.homeDir, "box.boxlite")
-			if scenario == "import after disappearance" {
-				if err := os.WriteFile(archive, []byte("archive"), 0600); err != nil {
-					t.Fatal(err)
-				}
+				_, _ = io.WriteString(w, running)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = io.WriteString(w, `{"error":{"code":"not_found","message":"unexpected path"}}`)
 			}
-			var replaceErr error
-			done := make(chan struct{})
-			replace := func() {
-				defer close(done)
-				switch scenario {
-				case "late refill":
-					_, replaceErr = client.GetBox(ctx, "box-1")
-				case "import after disappearance":
-					replaceErr = client.ImportBox(ctx, "box-1", archive)
-				default:
-					outbound, skip := false, scenario == "create replay"
-					_, _, replaceErr = client.Create(ctx, dto.CreateBoxDTO{
-						Id: "box-1", Image: "alpine:latest", OutboundEnabled: &outbound,
-						RequireExisting: scenario == "require existing", SkipStart: &skip,
-					})
-				}
-			}
-			if scenario == "late refill" {
-				// Miss before Prepare, but publish the fetched handle after admission.
-				worker.Go(replace)
-				select {
-				case <-fetching:
-				case <-done:
-					t.Fatalf("GetBox returned before cache miss: %v", replaceErr)
-				case <-ctx.Done():
-					t.Fatal(ctx.Err())
-				}
-			}
-			old, lease, err := client.PrepareFileUpload(ctx, "box-1")
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = old.Close() })
-			func() {
-				unlock := lease.LockCommit()
-				defer unlock()
-				if scenario == "late refill" {
-					close(release)
-				} else {
-					disappeared.Store(true)
-					worker.Go(replace)
-				}
-				waitForUploadRevocation(t, ctx, lease, done)
-			}()
-			select {
-			case <-done:
-				if replaceErr != nil {
-					t.Fatal(replaceErr)
-				}
-			case <-ctx.Done():
-				t.Fatal(ctx.Err())
-			}
-			current := client.boxes["box-1"]
-			if current == nil || current == old {
-				t.Fatal("expected a replacement handle")
-			}
-			if !errors.Is(lease.Context().Err(), context.Canceled) {
-				t.Fatalf("old lease still live after replacement %s -> %s, before another Prepare", old.ID(), current.ID())
-			}
-		})
-	}
-}
+		}))
+		defer server.Close()
 
-// A pending writer excludes new readers. Wait for that point rather than
-// assuming the SDK round trip finishes within a fixed delay.
-func waitForUploadRevocation(t *testing.T, ctx context.Context, lease *UploadIncarnation, done <-chan struct{}) {
-	t.Helper()
-	poll := time.NewTicker(time.Millisecond)
-	defer poll.Stop()
-	for lease.commit.TryRLock() {
-		lease.commit.RUnlock()
-		select {
-		case <-done:
-			t.Error("replacement returned during commit")
-			return
-		case <-ctx.Done():
-			t.Fatal(ctx.Err())
-		case <-poll.C:
+		rt, err := sdk.NewRest(sdk.BoxliteRestOptions{URL: server.URL})
+		if err != nil {
+			t.Fatal(err)
 		}
-	}
-	if lease.Context().Err() != nil {
-		t.Error("lease canceled before commit completed")
-	}
+		client := &Client{
+			runtime: rt,
+			homeDir: t.TempDir(),
+			logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
+			boxes:   make(map[string]*sdk.Box),
+		}
+		defer client.Close()
+
+		getErrCh := make(chan error, 1)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := client.GetBox(ctx, "box-1")
+			getErrCh <- err
+		}()
+
+		select {
+		case <-fetching:
+		case <-ctx.Done():
+			t.Fatal("GetBox did not reach cold-cache fetch")
+		}
+
+		_, uploadCtx, err := client.PrepareFileUpload(ctx, "box-1")
+		if err != nil {
+			t.Fatalf("PrepareFileUpload while GetBox in flight: %v", err)
+		}
+
+		unblock()
+
+		select {
+		case err := <-getErrCh:
+			if err != nil {
+				t.Fatalf("GetBox late refill failed: %v", err)
+			}
+		case <-ctx.Done():
+			t.Fatal("GetBox did not finish after release")
+		}
+
+		if uploadCtx.Err() != nil {
+			t.Fatalf("late cold-cache GetBox refill must not cancel active upload context, got %v", uploadCtx.Err())
+		}
+	})
+
+	t.Run("concurrent cold cache race", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodGet && (r.URL.Path == "/v1/default/boxes" || r.URL.Path == "/v1/boxes"):
+				_, _ = io.WriteString(w, `{"boxes":[`+running+`]}`)
+			case r.Method == http.MethodGet:
+				_, _ = io.WriteString(w, running)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = io.WriteString(w, `{"error":{"code":"not_found","message":"unexpected path"}}`)
+			}
+		}))
+		defer server.Close()
+
+		rt, err := sdk.NewRest(sdk.BoxliteRestOptions{URL: server.URL})
+		if err != nil {
+			t.Fatal(err)
+		}
+		client := &Client{
+			runtime: rt,
+			homeDir: t.TempDir(),
+			logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
+			boxes:   make(map[string]*sdk.Box),
+		}
+		defer client.Close()
+
+		const workers = 8
+		var wg sync.WaitGroup
+		uploadCtxs := make([]context.Context, workers)
+		errs := make([]error, workers*2)
+
+		for i := 0; i < workers; i++ {
+			wg.Add(2)
+			go func(idx int) {
+				defer wg.Done()
+				_, errs[idx] = client.GetBox(context.Background(), "box-1")
+			}(i)
+			go func(idx int) {
+				defer wg.Done()
+				_, ctx, err := client.PrepareFileUpload(context.Background(), "box-1")
+				uploadCtxs[idx] = ctx
+				errs[workers+idx] = err
+			}(i)
+		}
+		wg.Wait()
+
+		for i, err := range errs {
+			if err != nil {
+				t.Fatalf("concurrent call %d failed: %v", i, err)
+			}
+		}
+		for i, ctx := range uploadCtxs {
+			if ctx == nil || ctx.Err() != nil {
+				t.Fatalf("upload context %d was canceled during concurrent cold cache fill: %v", i, ctx)
+			}
+			if ctx != uploadCtxs[0] {
+				t.Fatalf("expected all concurrent PrepareFileUpload calls to share one upload context")
+			}
+		}
+	})
 }
 
-func TestPrepareFileUploadRejectsFetchErrorBoxChangeAndShutdown(t *testing.T) {
-	t.Run("box fetch failure does not register incarnation", func(t *testing.T) {
-		bx := &sdk.Box{}
-		wantErr := &sdk.Error{Code: sdk.ErrNotFound, Message: "box not found"}
+func TestPrepareFileUploadRejectsFetchErrorAndShutdown(t *testing.T) {
+	t.Run("fetch error registers nothing", func(t *testing.T) {
+		boom := errors.New("boom")
 		client := &Client{
 			homeDir: t.TempDir(),
-			boxes:   map[string]*sdk.Box{"box-1": bx},
+			boxes:   make(map[string]*sdk.Box),
 			uploadBoxFetcher: func(context.Context, string) (*sdk.Box, error) {
-				return nil, wantErr
+				return nil, boom
 			},
 		}
-
 		_, _, err := client.PrepareFileUpload(context.Background(), "box-1")
-		if !errors.Is(err, wantErr) {
-			t.Fatalf("got err %v, want %v", err, wantErr)
+		if !errors.Is(err, boom) {
+			t.Fatalf("got %v, want %v", err, boom)
 		}
-		if len(client.uploadIncarnations) != 0 {
-			t.Fatalf("expected no incarnations registered, got %d", len(client.uploadIncarnations))
+		if len(client.uploadCancels) != 0 {
+			t.Fatalf("expected no uploadCancels registered, got %d", len(client.uploadCancels))
 		}
 	})
 
-	t.Run("box replaced during handle fetch returns stopped", func(t *testing.T) {
-		bx := &sdk.Box{}
-		replacement := &sdk.Box{}
-		var client *Client
-		client = &Client{
-			homeDir: t.TempDir(),
-			boxes:   map[string]*sdk.Box{"box-1": bx},
-			uploadBoxFetcher: func(context.Context, string) (*sdk.Box, error) {
-				client.mu.Lock()
-				client.boxes["box-1"] = replacement
-				client.mu.Unlock()
-				return bx, nil
-			},
-		}
-
-		_, _, err := client.PrepareFileUpload(context.Background(), "box-1")
-		var sdkErr *sdk.Error
-		if !errors.As(err, &sdkErr) || sdkErr.Code != sdk.ErrStopped {
-			t.Fatalf("got err %v, want sdk.ErrStopped", err)
-		}
-		if len(client.uploadIncarnations) != 0 {
-			t.Fatalf("expected no incarnations registered, got %d", len(client.uploadIncarnations))
-		}
-	})
-
-	t.Run("runner shutting down rejects new admissions", func(t *testing.T) {
+	t.Run("closed admissions rejects without registering", func(t *testing.T) {
 		bx := &sdk.Box{}
 		client := &Client{
 			homeDir:                t.TempDir(),
@@ -265,17 +241,18 @@ func TestPrepareFileUploadRejectsFetchErrorBoxChangeAndShutdown(t *testing.T) {
 				return bx, nil
 			},
 		}
-
 		_, _, err := client.PrepareFileUpload(context.Background(), "box-1")
-		var sdkErr *sdk.Error
-		if !errors.As(err, &sdkErr) || sdkErr.Code != sdk.ErrStopped {
-			t.Fatalf("got err %v, want sdk.ErrStopped", err)
+		if !sdk.IsStopped(err) {
+			t.Fatalf("expected sdk.IsStopped, got %v", err)
+		}
+		if len(client.uploadCancels) != 0 {
+			t.Fatalf("expected no uploadCancels registered, got %d", len(client.uploadCancels))
 		}
 	})
 }
 
-func TestUploadIncarnationRevokedOnLifecycleAndClose(t *testing.T) {
-	newClientWithIncarnations := func(t *testing.T) (*Client, *sdk.Box, *UploadIncarnation, *UploadIncarnation) {
+func TestUploadContextCanceledOnLifecycleAndShutdown(t *testing.T) {
+	newClientWithCancels := func(t *testing.T) (*Client, *sdk.Box, context.Context, context.Context) {
 		t.Helper()
 		bx1, bx2 := &sdk.Box{}, &sdk.Box{}
 		client := &Client{
@@ -288,105 +265,266 @@ func TestUploadIncarnationRevokedOnLifecycleAndClose(t *testing.T) {
 				return bx2, nil
 			},
 		}
-		_, inc1, err := client.PrepareFileUpload(context.Background(), "box-1")
+		_, ctx1, err := client.PrepareFileUpload(context.Background(), "box-1")
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, inc2, err := client.PrepareFileUpload(context.Background(), "box-2")
+		_, ctx2, err := client.PrepareFileUpload(context.Background(), "box-2")
 		if err != nil {
 			t.Fatal(err)
 		}
-		return client, bx1, inc1, inc2
+		return client, bx1, ctx1, ctx2
 	}
 
-	t.Run("evictBox revokes only when stale handle matches", func(t *testing.T) {
-		client, bx1, inc1, inc2 := newClientWithIncarnations(t)
+	t.Run("evictBox cancels only when stale handle matches", func(t *testing.T) {
+		client, bx1, ctx1, ctx2 := newClientWithCancels(t)
 
 		client.evictBox("box-1", &sdk.Box{})
-		if inc1.Context().Err() != nil {
-			t.Fatalf("mismatched stale handle must not revoke incarnation")
+		if ctx1.Err() != nil {
+			t.Fatalf("mismatched stale handle must not cancel upload context")
 		}
 
 		client.evictBox("box-1", bx1)
-		if !errors.Is(inc1.Context().Err(), context.Canceled) {
-			t.Fatalf("evictBox must revoke matching incarnation, got %v", inc1.Context().Err())
+		if !errors.Is(ctx1.Err(), context.Canceled) {
+			t.Fatalf("evictBox must cancel matching upload context, got %v", ctx1.Err())
 		}
-		if inc2.Context().Err() != nil {
-			t.Fatalf("unrelated box incarnation must stay live")
+		if ctx2.Err() != nil {
+			t.Fatalf("unrelated box upload context must stay live")
 		}
 	})
 
-	t.Run("forgetBox revokes only the named box", func(t *testing.T) {
-		client, _, inc1, inc2 := newClientWithIncarnations(t)
+	t.Run("forgetBox cancels only the named box", func(t *testing.T) {
+		client, _, ctx1, ctx2 := newClientWithCancels(t)
 
 		client.forgetBox("box-1")
-		if !errors.Is(inc1.Context().Err(), context.Canceled) {
-			t.Fatalf("forgetBox must revoke incarnation, got %v", inc1.Context().Err())
+		if !errors.Is(ctx1.Err(), context.Canceled) {
+			t.Fatalf("forgetBox must cancel upload context, got %v", ctx1.Err())
 		}
-		if inc2.Context().Err() != nil {
-			t.Fatalf("unrelated box incarnation must stay live")
+		if ctx2.Err() != nil {
+			t.Fatalf("unrelated box upload context must stay live")
 		}
 	})
 
-	t.Run("closeUploadIncarnationsLocked revokes all and closes admissions", func(t *testing.T) {
-		client, _, inc1, inc2 := newClientWithIncarnations(t)
+	t.Run("closeUploadAdmissionsLocked cancels all and closes admissions", func(t *testing.T) {
+		client, _, ctx1, ctx2 := newClientWithCancels(t)
 
 		client.mu.Lock()
-		client.closeUploadIncarnationsLocked()
+		client.closeUploadAdmissionsLocked()
 		client.mu.Unlock()
 
-		if !errors.Is(inc1.Context().Err(), context.Canceled) || !errors.Is(inc2.Context().Err(), context.Canceled) {
-			t.Fatalf("all incarnations must be canceled on close")
+		if !errors.Is(ctx1.Err(), context.Canceled) || !errors.Is(ctx2.Err(), context.Canceled) {
+			t.Fatalf("all upload contexts must be canceled on close")
 		}
 		if !client.uploadAdmissionsClosed {
 			t.Fatalf("uploadAdmissionsClosed must be set")
 		}
-		if len(client.uploadIncarnations) != 0 {
-			t.Fatalf("all incarnations must be removed, got %d", len(client.uploadIncarnations))
+		if len(client.uploadCancels) != 0 {
+			t.Fatalf("all uploadCancels must be removed, got %d", len(client.uploadCancels))
 		}
 	})
 }
 
-func TestUploadIncarnationLockCommitOrdersRevocation(t *testing.T) {
-	bx := &sdk.Box{}
-	client := &Client{
-		homeDir: t.TempDir(),
-		boxes:   map[string]*sdk.Box{"box-1": bx},
-		uploadBoxFetcher: func(context.Context, string) (*sdk.Box, error) {
-			return bx, nil
-		},
-	}
+func TestUploadCancelOnExplicitLifecycleOperations(t *testing.T) {
+	t.Run("Stop, checkpoint recovery Remove, Destroy, and Close", func(t *testing.T) {
+		useVolumeMountBasePath(t, t.TempDir())
+		var boxExists atomic.Bool
+		boxExists.Store(true)
 
-	_, inc, err := client.PrepareFileUpload(context.Background(), "box-1")
-	if err != nil {
-		t.Fatal(err)
-	}
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodGet && (r.URL.Path == "/v1/default/boxes" || r.URL.Path == "/v1/boxes"):
+				if !boxExists.Load() {
+					_, _ = io.WriteString(w, `{"boxes":[]}`)
+					return
+				}
+				_, _ = io.WriteString(w, `{"boxes":[`+checkpointWireBox("native-1", "box-1", "running", "alpine:latest")+`]}`)
+			case r.Method == http.MethodGet:
+				if !boxExists.Load() {
+					w.WriteHeader(http.StatusNotFound)
+					_, _ = io.WriteString(w, `{"error":{"code":"not_found","message":"missing"}}`)
+					return
+				}
+				_, _ = io.WriteString(w, checkpointWireBox("native-1", "box-1", "running", "alpine:latest"))
+			case r.Method == http.MethodPost && filepath.Base(r.URL.Path) == "stop":
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, checkpointWireBox("native-1", "box-1", "stopped", "alpine:latest"))
+			case r.Method == http.MethodDelete:
+				boxExists.Store(false)
+				w.WriteHeader(http.StatusNoContent)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = io.WriteString(w, `{"error":{"code":"not_found","message":"unexpected path"}}`)
+			}
+		}))
+		defer server.Close()
 
-	unlock := inc.LockCommit()
-	revoked := make(chan struct{})
-	go func() {
-		client.forgetBox("box-1")
-		close(revoked)
-	}()
+		rt, err := sdk.NewRest(sdk.BoxliteRestOptions{URL: server.URL})
+		if err != nil {
+			t.Fatal(err)
+		}
+		client := &Client{
+			runtime:       rt,
+			homeDir:       t.TempDir(),
+			testAgentRoot: t.TempDir(),
+			logger:        slog.New(slog.NewTextHandler(io.Discard, nil)),
+			boxes:         make(map[string]*sdk.Box),
+		}
+		defer client.Close()
 
-	select {
-	case <-revoked:
-		t.Fatal("revocation completed while commit lock was held")
-	case <-inc.Context().Done():
-		t.Fatal("incarnation context canceled while commit lock was held")
-	case <-time.After(40 * time.Millisecond):
-	}
+		// 1. checkpoint recovery Remove
+		_, ctxRemove, err := client.PrepareFileUpload(context.Background(), "box-1")
+		if err != nil {
+			t.Fatalf("PrepareFileUpload: %v", err)
+		}
+		recovery := nativeCheckpointRecovery{client: client, target: "box-1"}
+		if err := recovery.Remove(context.Background(), "native-other"); err != nil {
+			t.Fatalf("Remove non-matching nativeID: %v", err)
+		}
+		if ctxRemove.Err() != nil {
+			t.Fatalf("Remove for non-matching nativeID must not cancel upload context")
+		}
+		if err := recovery.Remove(context.Background(), "native-1"); err != nil {
+			t.Fatalf("Remove matching nativeID: %v", err)
+		}
+		if !errors.Is(ctxRemove.Err(), context.Canceled) {
+			t.Fatalf("Remove for matching nativeID must cancel upload context, got %v", ctxRemove.Err())
+		}
 
-	unlock()
+		// 2. Stop
+		boxExists.Store(true)
+		_, ctxStop, err := client.PrepareFileUpload(context.Background(), "box-1")
+		if err != nil {
+			t.Fatalf("re-PrepareFileUpload: %v", err)
+		}
+		if err := client.Stop(context.Background(), "box-1", false); err != nil {
+			t.Fatalf("Stop: %v", err)
+		}
+		if !errors.Is(ctxStop.Err(), context.Canceled) {
+			t.Fatalf("Stop must cancel upload context, got %v", ctxStop.Err())
+		}
 
-	select {
-	case <-revoked:
-	case <-time.After(time.Second):
-		t.Fatal("revocation did not finish after commit lock released")
-	}
-	if !errors.Is(inc.Context().Err(), context.Canceled) {
-		t.Fatalf("incarnation must be canceled after revocation, got %v", inc.Context().Err())
-	}
+		// 3. Destroy
+		_, ctxDestroy, err := client.PrepareFileUpload(context.Background(), "box-1")
+		if err != nil {
+			t.Fatalf("PrepareFileUpload before Destroy: %v", err)
+		}
+		if err := client.Destroy(context.Background(), "box-1"); err != nil {
+			t.Fatalf("Destroy: %v", err)
+		}
+		if !errors.Is(ctxDestroy.Err(), context.Canceled) {
+			t.Fatalf("Destroy must cancel upload context, got %v", ctxDestroy.Err())
+		}
+
+		// 4. Close
+		boxExists.Store(true)
+		_, ctxClose, err := client.PrepareFileUpload(context.Background(), "box-1")
+		if err != nil {
+			t.Fatalf("PrepareFileUpload before Close: %v", err)
+		}
+		if err := client.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		if !errors.Is(ctxClose.Err(), context.Canceled) {
+			t.Fatalf("Close must cancel upload context, got %v", ctxClose.Err())
+		}
+		if _, _, err := client.PrepareFileUpload(context.Background(), "box-1"); !sdk.IsStopped(err) {
+			t.Fatalf("PrepareFileUpload must reject new admissions after Close with ErrStopped, got %v", err)
+		}
+	})
+
+	t.Run("ImportBox cancels existing upload context", func(t *testing.T) {
+		var present atomic.Bool
+		present.Store(true)
+
+		client := checkpointRESTClient(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.URL.Path == "/v1/config":
+				_, _ = io.WriteString(w, `{"capabilities":{"import_enabled":true}}`)
+			case r.Method == http.MethodPost && r.URL.Path == "/v1/boxes/import":
+				present.Store(true)
+				_, _ = io.WriteString(w, checkpointWireBox("native-2", "box-1", "stopped", "alpine:latest"))
+			case r.Method == http.MethodGet && (r.URL.Path == "/v1/default/boxes" || r.URL.Path == "/v1/boxes"):
+				if !present.Load() {
+					_, _ = io.WriteString(w, `{"boxes":[]}`)
+					return
+				}
+				_, _ = io.WriteString(w, `{"boxes":[`+checkpointWireBox("native-1", "box-1", "running", "alpine:latest")+`]}`)
+			case r.Method == http.MethodGet:
+				if !present.Load() {
+					w.WriteHeader(http.StatusNotFound)
+					_, _ = io.WriteString(w, `{"error":{"code":"not_found","message":"missing"}}`)
+					return
+				}
+				_, _ = io.WriteString(w, checkpointWireBox("native-1", "box-1", "running", "alpine:latest"))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = io.WriteString(w, `{"error":{"code":"not_found","message":"unexpected path"}}`)
+			}
+		})
+
+		_, ctxBeforeImport, err := client.PrepareFileUpload(context.Background(), "box-1")
+		if err != nil {
+			t.Fatalf("PrepareFileUpload: %v", err)
+		}
+
+		// Simulate box disappearing before ImportBox runs.
+		present.Store(false)
+		archivePath := filepath.Join(t.TempDir(), "box.tar")
+		if err := os.WriteFile(archivePath, []byte("archive"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := client.ImportBox(context.Background(), "box-1", archivePath); err != nil {
+			t.Fatalf("ImportBox: %v", err)
+		}
+		if !errors.Is(ctxBeforeImport.Err(), context.Canceled) {
+			t.Fatalf("ImportBox must cancel previous upload context, got %v", ctxBeforeImport.Err())
+		}
+	})
+
+	t.Run("Shutdown cancels active upload contexts and closes admissions", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodGet && (r.URL.Path == "/v1/default/boxes" || r.URL.Path == "/v1/boxes"):
+				_, _ = io.WriteString(w, `{"boxes":[`+checkpointWireBox("native-1", "box-1", "running", "alpine:latest")+`]}`)
+			case r.Method == http.MethodGet:
+				_, _ = io.WriteString(w, checkpointWireBox("native-1", "box-1", "running", "alpine:latest"))
+			case r.Method == http.MethodPost && r.URL.Path == "/v1/shutdown":
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, `{}`)
+			default:
+				w.WriteHeader(http.StatusNoContent)
+			}
+		}))
+		defer server.Close()
+
+		rt, err := sdk.NewRest(sdk.BoxliteRestOptions{URL: server.URL})
+		if err != nil {
+			t.Fatal(err)
+		}
+		client := &Client{
+			runtime:       rt,
+			homeDir:       t.TempDir(),
+			testAgentRoot: t.TempDir(),
+			logger:        slog.New(slog.NewTextHandler(io.Discard, nil)),
+			boxes:         make(map[string]*sdk.Box),
+		}
+		defer client.Close()
+
+		_, ctxBeforeShutdown, err := client.PrepareFileUpload(context.Background(), "box-1")
+		if err != nil {
+			t.Fatalf("PrepareFileUpload: %v", err)
+		}
+		_ = client.Shutdown(context.Background(), 0)
+		if !errors.Is(ctxBeforeShutdown.Err(), context.Canceled) {
+			t.Fatalf("Shutdown must cancel upload context, got %v", ctxBeforeShutdown.Err())
+		}
+		if _, _, err := client.PrepareFileUpload(context.Background(), "box-1"); !sdk.IsStopped(err) {
+			t.Fatalf("PrepareFileUpload after Shutdown: got %v, want sdk.IsStopped", err)
+		}
+	})
 }
 
 func TestPrepareFileUploadSerializesWithCheckpointOperations(t *testing.T) {
@@ -419,9 +557,9 @@ func TestPrepareFileUploadSerializesWithCheckpointOperations(t *testing.T) {
 
 		done := make(chan error, 1)
 		go func() {
-			_, inc, err := client.PrepareFileUpload(context.Background(), "box-1")
-			if err == nil && inc.Context().Err() != nil {
-				err = errors.New("unexpectedly canceled incarnation")
+			_, uploadCtx, err := client.PrepareFileUpload(context.Background(), "box-1")
+			if err == nil && uploadCtx.Err() != nil {
+				err = uploadCtx.Err()
 			}
 			done <- err
 		}()
@@ -429,7 +567,7 @@ func TestPrepareFileUploadSerializesWithCheckpointOperations(t *testing.T) {
 		select {
 		case err := <-done:
 			t.Fatalf("PrepareFileUpload finished while checkpoint lease was held: %v", err)
-		case <-time.After(50 * time.Millisecond):
+		case <-time.After(40 * time.Millisecond):
 		}
 
 		if err := lease.Close(); err != nil {
@@ -465,7 +603,7 @@ func TestPrepareFileUploadSerializesWithCheckpointOperations(t *testing.T) {
 		}
 		sum := sha256.Sum256([]byte("box-1"))
 		recordPath := filepath.Join(opsRoot, hex.EncodeToString(sum[:])+".json")
-		record := `{"version":1,"request":{"operationId":"11111111-1111-4111-8111-111111111111","targetSequence":1,"targetBoxId":"box-1","mode":"recover","archive":{"checkpointId":"22222222-2222-4222-8222-222222222222","exportJobId":"33333333-3333-4333-8333-333333333333","sourceBoxId":"box-0","arcPath":"checkpoints/op-1.boxlite","sizeBytes":128,"sha256":"0000000000000000000000000000000000000000000000000000000000000000","pinnedImage":"alpine@sha256:0000000000000000000000000000000000000000000000000000000000000000"},"platformEnv":{"BOXLITE_BOX_ID":"box-1"}},"stage":"removing"}`
+		record := `{"version":1,"request":{"operationId":"11111111-1111-4111-8111-111111111111","targetSequence":1,"targetBoxId":"box-1","mode":"recover","archive":{"checkpointId":"22222222-2222-4222-8222-222222222222","exportJobId":"33333333-3333-4333-8333-833333333333","sourceBoxId":"box-0","arcPath":"checkpoints/op-1.boxlite","sizeBytes":128,"sha256":"0000000000000000000000000000000000000000000000000000000000000000","pinnedImage":"alpine@sha256:0000000000000000000000000000000000000000000000000000000000000000"},"platformEnv":{"BOXLITE_BOX_ID":"box-1"}},"stage":"removing"}`
 		if err := os.WriteFile(recordPath, []byte(record), 0600); err != nil {
 			t.Fatal(err)
 		}
@@ -481,21 +619,19 @@ func TestPrepareFileUploadSerializesWithCheckpointOperations(t *testing.T) {
 }
 
 func TestPrepareFileUploadRejectsClosedAdmissionsWithoutFetching(t *testing.T) {
-	bx := &sdk.Box{}
 	var fetches atomic.Int32
 	client := &Client{
 		homeDir:                t.TempDir(),
-		boxes:                  map[string]*sdk.Box{"box-1": bx},
 		uploadAdmissionsClosed: true,
 		uploadBoxFetcher: func(context.Context, string) (*sdk.Box, error) {
 			fetches.Add(1)
-			return bx, nil
+			return &sdk.Box{}, nil
 		},
 	}
 
 	_, _, err := client.PrepareFileUpload(context.Background(), "box-1")
 	if !sdk.IsStopped(err) {
-		t.Fatalf("expected sdk.IsStopped error after admissions closed, got %v", err)
+		t.Fatalf("expected sdk.IsStopped error when upload admissions are closed, got %v", err)
 	}
 	if fetches.Load() != 0 {
 		t.Fatalf("PrepareFileUpload must not fetch box when upload admissions are closed, got %d fetches", fetches.Load())
@@ -507,9 +643,9 @@ func TestPrepareFileUploadRejectsStoppedBoxWithoutLeakingHandles(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case r.Method == http.MethodGet && (r.URL.Path == "/v1/default/boxes" || r.URL.Path == "/v1/boxes"):
-			_, _ = io.WriteString(w, `{"boxes":[{"box_id":"native-1","name":"box-1","status":"stopped","image":"alpine:latest","cpus":1,"memory_mib":128,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"}]}`)
+			_, _ = io.WriteString(w, `{"boxes":[`+checkpointWireBox("native-1", "box-1", "stopped", "alpine:latest")+`]}`)
 		case r.Method == http.MethodGet:
-			_, _ = io.WriteString(w, `{"box_id":"native-1","name":"box-1","status":"stopped","image":"alpine:latest","cpus":1,"memory_mib":128,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"}`)
+			_, _ = io.WriteString(w, checkpointWireBox("native-1", "box-1", "stopped", "alpine:latest"))
 		default:
 			w.WriteHeader(http.StatusNotFound)
 			_, _ = io.WriteString(w, `{"error":{"code":"not_found","message":"unexpected path"}}`)
@@ -538,94 +674,16 @@ func TestPrepareFileUploadRejectsStoppedBoxWithoutLeakingHandles(t *testing.T) {
 
 	client.mu.RLock()
 	defer client.mu.RUnlock()
-	if len(client.uploadIncarnations) != 0 {
-		t.Fatalf("expected no uploadIncarnations registered for stopped box, got %d", len(client.uploadIncarnations))
+	if len(client.uploadCancels) != 0 {
+		t.Fatalf("expected no uploadCancels registered for stopped box, got %d", len(client.uploadCancels))
 	}
 	if len(client.boxes) != 0 {
 		t.Fatalf("expected no box handles cached for stopped box, got %d", len(client.boxes))
 	}
 }
 
-func TestStopAndCheckpointRecoveryRemoveRevokeIncarnation(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		switch {
-		case r.Method == http.MethodGet && (r.URL.Path == "/v1/default/boxes" || r.URL.Path == "/v1/boxes"):
-			_, _ = io.WriteString(w, `{"boxes":[{"box_id":"native-1","name":"box-1","status":"running","image":"alpine:latest","cpus":1,"memory_mib":128,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"}]}`)
-		case r.Method == http.MethodGet:
-			_, _ = io.WriteString(w, `{"box_id":"native-1","name":"box-1","status":"running","image":"alpine:latest","cpus":1,"memory_mib":128,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"}`)
-		case r.Method == http.MethodPost && filepath.Base(r.URL.Path) == "stop":
-			w.WriteHeader(http.StatusOK)
-			_, _ = io.WriteString(w, `{"box_id":"native-1","name":"box-1","status":"stopped","image":"alpine:latest","cpus":1,"memory_mib":128,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"}`)
-		case r.Method == http.MethodDelete:
-			w.WriteHeader(http.StatusNoContent)
-		default:
-			w.WriteHeader(http.StatusNotFound)
-			_, _ = io.WriteString(w, `{"error":{"code":"not_found","message":"unexpected path"}}`)
-		}
-	}))
-	defer server.Close()
-
-	rt, err := sdk.NewRest(sdk.BoxliteRestOptions{URL: server.URL})
-	if err != nil {
-		t.Fatal(err)
-	}
-	client := &Client{
-		runtime: rt,
-		homeDir: t.TempDir(),
-		logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
-		boxes:   make(map[string]*sdk.Box),
-	}
-	defer client.Close()
-
-	_, inc, err := client.PrepareFileUpload(context.Background(), "box-1")
-	if err != nil {
-		t.Fatalf("PrepareFileUpload: %v", err)
-	}
-
-	recovery := nativeCheckpointRecovery{client: client, target: "box-1"}
-	if err := recovery.Remove(context.Background(), "native-other"); err != nil {
-		t.Fatalf("Remove non-matching nativeID: %v", err)
-	}
-	if inc.Context().Err() != nil {
-		t.Fatalf("Remove for non-matching nativeID must not revoke incarnation")
-	}
-
-	if err := recovery.Remove(context.Background(), "native-1"); err != nil {
-		t.Fatalf("Remove matching nativeID: %v", err)
-	}
-	if !errors.Is(inc.Context().Err(), context.Canceled) {
-		t.Fatalf("Remove for matching nativeID must revoke incarnation, got %v", inc.Context().Err())
-	}
-
-	_, incAfterStopPrep, err := client.PrepareFileUpload(context.Background(), "box-1")
-	if err != nil {
-		t.Fatalf("re-PrepareFileUpload: %v", err)
-	}
-	if err := client.Stop(context.Background(), "box-1", false); err != nil {
-		t.Fatalf("Stop: %v", err)
-	}
-	if !errors.Is(incAfterStopPrep.Context().Err(), context.Canceled) {
-		t.Fatalf("Stop must revoke incarnation, got %v", incAfterStopPrep.Context().Err())
-	}
-
-	_, incBeforeClose, err := client.PrepareFileUpload(context.Background(), "box-1")
-	if err != nil {
-		t.Fatalf("PrepareFileUpload before Close: %v", err)
-	}
-	if err := client.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
-	if !errors.Is(incBeforeClose.Context().Err(), context.Canceled) {
-		t.Fatalf("Close must revoke incarnation, got %v", incBeforeClose.Context().Err())
-	}
-	if _, _, err := client.PrepareFileUpload(context.Background(), "box-1"); !sdk.IsStopped(err) {
-		t.Fatalf("PrepareFileUpload must reject new admissions after Close with ErrStopped, got %v", err)
-	}
-}
-
-func TestPrepareFileUploadRevokesStaleLeaseOnStoppedButPreservesPaused(t *testing.T) {
-	t.Run("stopped VM revokes stale lease without evicting handle", func(t *testing.T) {
+func TestPrepareFileUploadCancelsStaleOnStoppedButPreservesPaused(t *testing.T) {
+	t.Run("stopped VM cancels stale upload context without evicting handle", func(t *testing.T) {
 		var status atomic.Value
 		status.Store("running")
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -633,9 +691,9 @@ func TestPrepareFileUploadRevokesStaleLeaseOnStoppedButPreservesPaused(t *testin
 			curStatus := status.Load().(string)
 			switch {
 			case r.Method == http.MethodGet && (r.URL.Path == "/v1/default/boxes" || r.URL.Path == "/v1/boxes"):
-				_, _ = io.WriteString(w, `{"boxes":[{"box_id":"native-1","name":"box-1","status":"`+curStatus+`","image":"alpine:latest","cpus":1,"memory_mib":128,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"}]}`)
+				_, _ = io.WriteString(w, `{"boxes":[`+checkpointWireBox("native-1", "box-1", curStatus, "alpine:latest")+`]}`)
 			case r.Method == http.MethodGet:
-				_, _ = io.WriteString(w, `{"box_id":"native-1","name":"box-1","status":"`+curStatus+`","image":"alpine:latest","cpus":1,"memory_mib":128,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"}`)
+				_, _ = io.WriteString(w, checkpointWireBox("native-1", "box-1", curStatus, "alpine:latest"))
 			default:
 				w.WriteHeader(http.StatusNotFound)
 				_, _ = io.WriteString(w, `{"error":{"code":"not_found","message":"unexpected path"}}`)
@@ -648,14 +706,15 @@ func TestPrepareFileUploadRevokesStaleLeaseOnStoppedButPreservesPaused(t *testin
 			t.Fatal(err)
 		}
 		client := &Client{
-			runtime: rt,
-			homeDir: t.TempDir(),
-			logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
-			boxes:   make(map[string]*sdk.Box),
+			runtime:       rt,
+			homeDir:       t.TempDir(),
+			testAgentRoot: t.TempDir(),
+			logger:        slog.New(slog.NewTextHandler(io.Discard, nil)),
+			boxes:         make(map[string]*sdk.Box),
 		}
 		defer client.Close()
 
-		bx, lease, err := client.PrepareFileUpload(context.Background(), "box-1")
+		bx, uploadCtx, err := client.PrepareFileUpload(context.Background(), "box-1")
 		if err != nil {
 			t.Fatalf("initial PrepareFileUpload: %v", err)
 		}
@@ -664,8 +723,8 @@ func TestPrepareFileUploadRevokesStaleLeaseOnStoppedButPreservesPaused(t *testin
 		if _, _, err := client.PrepareFileUpload(context.Background(), "box-1"); !sdk.IsStopped(err) {
 			t.Fatalf("PrepareFileUpload on stopped box: got %v, want sdk.IsStopped", err)
 		}
-		if !errors.Is(lease.Context().Err(), context.Canceled) {
-			t.Fatalf("stale lease must be canceled when VM stops, got %v", lease.Context().Err())
+		if !errors.Is(uploadCtx.Err(), context.Canceled) {
+			t.Fatalf("stale upload context must be canceled when VM stops, got %v", uploadCtx.Err())
 		}
 		client.mu.RLock()
 		cached := client.boxes["box-1"]
@@ -675,7 +734,7 @@ func TestPrepareFileUploadRevokesStaleLeaseOnStoppedButPreservesPaused(t *testin
 		}
 	})
 
-	t.Run("paused VM rejects new admission without revoking existing lease", func(t *testing.T) {
+	t.Run("paused VM rejects new admission without canceling existing context", func(t *testing.T) {
 		var status atomic.Value
 		status.Store("running")
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -683,9 +742,9 @@ func TestPrepareFileUploadRevokesStaleLeaseOnStoppedButPreservesPaused(t *testin
 			curStatus := status.Load().(string)
 			switch {
 			case r.Method == http.MethodGet && (r.URL.Path == "/v1/default/boxes" || r.URL.Path == "/v1/boxes"):
-				_, _ = io.WriteString(w, `{"boxes":[{"box_id":"native-1","name":"box-1","status":"`+curStatus+`","image":"alpine:latest","cpus":1,"memory_mib":128,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"}]}`)
+				_, _ = io.WriteString(w, `{"boxes":[`+checkpointWireBox("native-1", "box-1", curStatus, "alpine:latest")+`]}`)
 			case r.Method == http.MethodGet:
-				_, _ = io.WriteString(w, `{"box_id":"native-1","name":"box-1","status":"`+curStatus+`","image":"alpine:latest","cpus":1,"memory_mib":128,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"}`)
+				_, _ = io.WriteString(w, checkpointWireBox("native-1", "box-1", curStatus, "alpine:latest"))
 			default:
 				w.WriteHeader(http.StatusNotFound)
 				_, _ = io.WriteString(w, `{"error":{"code":"not_found","message":"unexpected path"}}`)
@@ -698,14 +757,15 @@ func TestPrepareFileUploadRevokesStaleLeaseOnStoppedButPreservesPaused(t *testin
 			t.Fatal(err)
 		}
 		client := &Client{
-			runtime: rt,
-			homeDir: t.TempDir(),
-			logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
-			boxes:   make(map[string]*sdk.Box),
+			runtime:       rt,
+			homeDir:       t.TempDir(),
+			testAgentRoot: t.TempDir(),
+			logger:        slog.New(slog.NewTextHandler(io.Discard, nil)),
+			boxes:         make(map[string]*sdk.Box),
 		}
 		defer client.Close()
 
-		_, lease, err := client.PrepareFileUpload(context.Background(), "box-1")
+		_, uploadCtx, err := client.PrepareFileUpload(context.Background(), "box-1")
 		if err != nil {
 			t.Fatalf("initial PrepareFileUpload: %v", err)
 		}
@@ -714,8 +774,8 @@ func TestPrepareFileUploadRevokesStaleLeaseOnStoppedButPreservesPaused(t *testin
 		if _, _, err := client.PrepareFileUpload(context.Background(), "box-1"); !sdk.IsStopped(err) {
 			t.Fatalf("PrepareFileUpload on paused box: got %v, want sdk.IsStopped", err)
 		}
-		if lease.Context().Err() != nil {
-			t.Fatalf("existing lease must remain live when VM is temporarily paused, got %v", lease.Context().Err())
+		if uploadCtx.Err() != nil {
+			t.Fatalf("existing upload context must remain live when VM is temporarily paused, got %v", uploadCtx.Err())
 		}
 	})
 }
@@ -744,7 +804,7 @@ func TestPrepareFileUploadRejectsShutdownAfterCheckpointLockWait(t *testing.T) {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			boxInfoCalls.Add(1)
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = io.WriteString(w, `{"box_id":"native-1","name":"box-1","status":"running","image":"alpine:latest","cpus":1,"memory_mib":128,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"}`)
+			_, _ = io.WriteString(w, checkpointWireBox("native-1", "box-1", "running", "alpine:latest"))
 		}))
 		defer server.Close()
 
@@ -753,10 +813,11 @@ func TestPrepareFileUploadRejectsShutdownAfterCheckpointLockWait(t *testing.T) {
 			t.Fatal(err)
 		}
 		client := &Client{
-			runtime: rt,
-			homeDir: t.TempDir(),
-			logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
-			boxes:   make(map[string]*sdk.Box),
+			runtime:       rt,
+			homeDir:       t.TempDir(),
+			testAgentRoot: t.TempDir(),
+			logger:        slog.New(slog.NewTextHandler(io.Discard, nil)),
+			boxes:         make(map[string]*sdk.Box),
 		}
 
 		lease, err := client.checkpointOperations().Lock(context.Background(), "box-1")
