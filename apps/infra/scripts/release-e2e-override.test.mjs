@@ -175,6 +175,7 @@ test('only release test steps tolerate failure and the protected review gates pr
   const needs = {
     resolve: { outputs: { mode: 'release' } }, dev: { result: 'success', outputs: { e2e_result: 'failure', failure_evidence_id: '55', deployment_attempt: '1', e2e_attempt: '2', accepted_attempt: '' } },
     'request-e2e-override': { result: 'success' }, 'e2e-override': { result: 'skipped', outputs: { attempt: '' } },
+    verify: { result: 'success' },
     distribution: { result: 'success' }, 'build-go': { result: 'success' }, 'build-go-other': { result: 'success' }, 'accepted-candidate': { result: 'skipped' },
   }
   function selected(id, cancelled = false) {
@@ -203,6 +204,9 @@ test('only release test steps tolerate failure and the protected review gates pr
   assert.equal(selected('prod'), false)
   needs['e2e-override'].outputs.attempt = '2'
   assert.equal(selected('prod'), true)
+  needs.verify.result = 'failure'
+  assert.equal(selected('prod'), false, 'production requires successful dev verification')
+  needs.verify.result = 'success'
   needs.dev.result = 'failure'
   assert.equal(selected('request-e2e-override'), false)
   assert.equal(selected('prod'), false)
@@ -214,12 +218,13 @@ test('only release test steps tolerate failure and the protected review gates pr
   assert.equal(selected('prod'), true)
 })
 
-test('a packaging retry reaches publication evidence verification with copied dev outputs empty', (t) => {
+test('full release attachment requires dev verification, including on packaging retries', () => {
   const needs = {
     resolve: { outputs: {} },
     distribution: { result: 'success' },
     dev: { result: 'success', outputs: { accepted_attempt: '' } },
     'e2e-override': { result: 'success', outputs: { attempt: '' } },
+    verify: { result: 'success' },
     'build-go': { result: 'success' },
     'build-go-other': { result: 'success' },
     'accepted-candidate': { result: 'skipped' },
@@ -232,15 +237,28 @@ test('a packaging retry reaches publication evidence verification with copied de
   assert.equal(eligible(false, true), false)
   assert.equal(eligible(false, false), true,
     'verified distribution must reach the durable acceptance check after a packaging retry')
+  for (const result of ['failure', 'skipped', 'cancelled']) {
+    needs.verify.result = result
+    assert.equal(eligible(false, false), false, 'attachment must wait for dev verification after ' + result)
+  }
+})
+
+test('a packaging retry resolves the effective jobs from GitHub', async t => {
   const tag = 'v1.2.3'
   const digest = 'sha256:' + 'a'.repeat(64)
   const dir = temporaryDirectory(t)
   const platforms = JSON.parse(readFileSync(new URL('../../../.github/ci-config.json', import.meta.url))).platforms
   mkdirSync(join(dir, '.github'))
   writeFileSync(join(dir, '.github/ci-config.json'), JSON.stringify({ platforms }))
-  const api = 'repos/example/repo/actions/runs/10/attempts/2/jobs?per_page=100'
+  const api = 'repos/example/repo/actions/runs/10/attempts/2/jobs?per_page='
   writeFileSync(join(dir, 'gh'), `#!/bin/sh
-[ "$*" = "api --paginate --slurp ${api}" ] || exit 2
+echo "$*" >> calls
+status=$(sed -n "$(wc -l < calls | tr -d ' ')p" failures)
+if [ -n "$status" ]; then
+  echo 'private response'
+  echo "gh: Server Error (HTTP $status)" >&2
+  exit 1
+fi
 cat pages.json
 `, { mode: 0o755 })
   const publish = release.jobs.attach.steps.find(step => step.id === 'publication')
@@ -268,7 +286,9 @@ cat pages.json
       'needs.dev.outputs.failure_evidence_id': '52', 'steps.approved.outputs.artifact-id': '53',
     })],
   }
-  function resolve(other, results = 'success skipped success success') {
+  function resolve(other, results = 'success skipped success success', failures = []) {
+    writeFileSync(join(dir, 'calls'), '')
+    writeFileSync(join(dir, 'failures'), failures.join('\n') + '\n')
     writeFileSync(join(dir, 'pages.json'), JSON.stringify([{ jobs: go }, { jobs: other }]))
     writeFileSync(join(dir, 'output'), '')
     return spawnSync(process.execPath, [script], { cwd: dir, encoding: 'utf8', env: {
@@ -283,11 +303,34 @@ cat pages.json
     return Object.fromEntries(output.map(line => line.split('=')))
   }
   assert.equal(selected([dev]).artifact_ids, '7,51')
+  const calls = () => readFileSync(join(dir, 'calls'), 'utf8').trim().split('\n')
+  await t.test('use smaller pages for the same run and attempt', () => {
+    assert.deepEqual(calls(), ['api --paginate --slurp ' + api + '20'])
+  })
+  await t.test('retry temporary GitHub errors and deliver valid receipts', () => {
+    const result = resolve([dev], undefined, [502, 503])
+    assert.equal(result.status, 0, result.stderr)
+    assert.equal(calls().length, 3)
+    assert.match(result.stderr, /HTTP 502.*retry/i)
+    assert.match(readFileSync(join(dir, 'output'), 'utf8'), /artifact_ids=7,51/)
+  })
+  for (const [code, count] of [[504, 3], [403, 1]]) {
+    await t.test('report GitHub HTTP ' + code + ' without accepting evidence', () => {
+      const result = resolve([dev], undefined, [code, code, code])
+      assert.notEqual(result.status, 0)
+      assert.equal(calls().length, count)
+      assert.match(result.stderr, new RegExp('::error.*GitHub Actions.*run 10.*attempt 2.*HTTP ' + code))
+      assert.doesNotMatch(result.stderr, /private response/)
+      assert.equal(readFileSync(join(dir, 'output'), 'utf8'), '')
+    })
+  }
   dev.steps = [receipt('failure', '1', '52')]
   const approved = selected([dev, waiver])
   assert.equal(approved.artifact_ids, '7,53')
   assert.equal(JSON.parse(approved.evidence).failure, '52')
-  assert.match(resolve([dev]).stderr, /Expected one effective release job/)
+  await t.test('explain how to recover a missing waiver after a retry', () => {
+    assert.match(resolve([dev]).stderr, /attempt 1.*[Rr]e-run.*E2E suite \(dev\).*reason/)
+  })
   assert.match(resolve([dev, dev, waiver]).stderr, /Expected one effective release job/)
   assert.match(resolve([dev, waiver], 'success cancelled success success').stderr, /prerequisite failed or was cancelled/)
   dev.steps = [receipt('failure', '2', '60')]

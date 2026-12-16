@@ -857,6 +857,42 @@ jobs:
         id: grant
         run: echo "attempt=$E2E_ATTEMPT" >> "$GITHUB_OUTPUT"
 
+  verify:
+    name: Verify dev E2E acceptance
+    needs: [resolve, dev, request-e2e-override, e2e-override]
+    if: >-
+      ${{ !cancelled() && github.ref == 'refs/heads/main' &&
+      needs.resolve.outputs.mode == 'release' && needs.dev.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Require passing tests or a waiver for the same attempt
+        shell: bash
+        env:
+          E2E_RESULT: ${{ needs.dev.outputs.e2e_result }}
+          E2E_ATTEMPT: ${{ needs.dev.outputs.e2e_attempt }}
+          ACCEPTED_ATTEMPT: ${{ needs.dev.outputs.accepted_attempt }}
+          REQUEST_RESULT: ${{ needs.request-e2e-override.result }}
+          REVIEW_RESULT: ${{ needs.e2e-override.result }}
+          WAIVER_ATTEMPT: ${{ needs.e2e-override.outputs.attempt }}
+        run: |
+          if [[ -n "$E2E_ATTEMPT" && "$E2E_RESULT" == success && "$ACCEPTED_ATTEMPT" == "$E2E_ATTEMPT" ]]; then
+            exit 0
+          fi
+          if [[ -n "$E2E_ATTEMPT" && "$E2E_RESULT" == failure && "$REQUEST_RESULT" == success &&
+                "$REVIEW_RESULT" == success && "$WAIVER_ATTEMPT" == "$E2E_ATTEMPT" ]]; then
+            exit 0
+          fi
+
+          problem="Missing dev E2E acceptance on this rerun."
+          if [[ "$E2E_RESULT" == failure ]]; then
+            problem="Dev E2E failed on attempt $E2E_ATTEMPT without a valid waiver (request $REQUEST_RESULT, review $REVIEW_RESULT)."
+          fi
+          recovery="Confirm dev still serves this candidate. Re-run E2E suite (dev) in this run. If it fails again, review release-e2e-override and enter a reason before approving."
+          echo "::error title=Dev acceptance blocked::$problem $recovery"
+          printf '### Dev acceptance blocked\n\n%s\n\n%s\n' "$problem" "$recovery" >> "$GITHUB_STEP_SUMMARY"
+          exit 1
+
   accepted-candidate:
     name: Recover component from the public Release
     needs: resolve
@@ -913,8 +949,12 @@ jobs:
       group: mbuild-release-assets-${{ inputs.tag }}
       queue: max
     name: Attach verified release files
-    needs: [resolve, reuse, distribution, build-go, build-go-other, dev, e2e-override, accepted-candidate]
-    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && ((inputs.command == 'publish' && !inputs['build-only'] && needs.distribution.result == 'success') || needs.accepted-candidate.result == 'success' || (needs.resolve.outputs.mode == 'component' && needs.distribution.result == 'success')) }}
+    needs: [resolve, reuse, distribution, build-go, build-go-other, dev, e2e-override, verify, accepted-candidate]
+    if: >-
+      ${{ !cancelled() && github.ref == 'refs/heads/main' &&
+      ((inputs.command == 'publish' && !inputs['build-only'] && needs.verify.result == 'success' && needs.distribution.result == 'success') ||
+      needs.accepted-candidate.result == 'success' ||
+      (needs.resolve.outputs.mode == 'component' && needs.distribution.result == 'success')) }}
     outputs:
       candidate: ${{ needs.distribution.outputs.candidate_id || needs.accepted-candidate.outputs.id }}
       digest: ${{ needs.distribution.outputs.digest || needs.accepted-candidate.outputs.digest }}
@@ -1252,10 +1292,10 @@ jobs:
 
   prod:
     name: Production deployment
-    needs: [resolve, dev, e2e-override]
+    needs: [resolve, dev, e2e-override, verify]
     if: >-
       ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.resolve.outputs.mode == 'release' &&
-      needs.dev.result == 'success' && (needs.dev.outputs.accepted_attempt != '' ||
+      needs.verify.result == 'success' && needs.dev.result == 'success' && (needs.dev.outputs.accepted_attempt != '' ||
       (needs.e2e-override.result == 'success' && needs.e2e-override.outputs.attempt != '')) }}
     permissions: *rollout-permissions
     uses: ./.github/workflows/mdeploy-all.yml
@@ -1276,7 +1316,7 @@ jobs:
 
   report:
     name: Report release failure
-    needs: [resolve, reuse, reuse-other, build-runtime, build-runtime-other, build-wheels, build-wheels-other, build-node, build-node-other, build-c, build-c-other, build-go, build-go-other, build-runner-binary, package-runtime, package-node, publish, publish-runner, draft-runtime, draft-wheels, draft-node, draft-c, draft-runner, distribution, dev, request-e2e-override, e2e-override, accepted-candidate, attach, pypi, npm, tag-go-module, finalize, publish_crates]
+    needs: [resolve, reuse, reuse-other, build-runtime, build-runtime-other, build-wheels, build-wheels-other, build-node, build-node-other, build-c, build-c-other, build-go, build-go-other, build-runner-binary, package-runtime, package-node, publish, publish-runner, draft-runtime, draft-wheels, draft-node, draft-c, draft-runner, distribution, dev, request-e2e-override, e2e-override, verify, accepted-candidate, attach, pypi, npm, tag-go-module, finalize, publish_crates]
     if: ${{ always() && (!inputs['build-only'] || needs.resolve.outputs.version_failed == 'true') && github.ref == 'refs/heads/main' && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) }}
     permissions:
       contents: read
