@@ -81,6 +81,10 @@ image pulling, Box startup) is deferred until first use.
 2. First API call triggers initialization pipeline
 3. Pipeline: filesystem layout → boot assets + rootfs prep → Box spawn → guest ready
 
+On start or restart, `VmmSpawn` binds the host Ready socket before launching the
+VM, so an early one-shot connection queues on the same listener that
+`GuestConnect` accepts from. Reattaching to a running Box skips this handshake.
+
 Custom kernels are an [RC feature](../../guides/custom-kernel.md). They are
 prepared by the initialization pipeline, not by the VMM controller. The pipeline
 copies the kernel and optional initramfs into an immutable per-box generation,

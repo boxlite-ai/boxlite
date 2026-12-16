@@ -3,6 +3,7 @@
 //! Builds VMM InstanceSpec from prepared components, then spawns a new VM
 //! subprocess and returns a handler for runtime operations.
 
+use super::guest_connect::bind_ready_listener;
 use super::guest_entrypoint::GuestEntrypointBuilder;
 use super::{InitCtx, log_task_error, task_start};
 use crate::disk::DiskFormat;
@@ -112,6 +113,9 @@ impl PipelineTask<InitCtx> for VmmSpawnTask {
                 .await
                 .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
 
+        // The guest sends Ready once, so listen before it can start.
+        let ready_listener = bind_ready_listener(&instance_spec.ready_transport)
+            .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
         let ca_cert_pem = instance_spec
             .network_backend_spec
             .as_ref()
@@ -122,6 +126,7 @@ impl PipelineTask<InitCtx> for VmmSpawnTask {
 
         let mut ctx = ctx.lock().await;
         ctx.guard.set_handler(handler);
+        ctx.ready_listener = Some(ready_listener);
         ctx.volume_mgr = Some(volume_mgr);
         ctx.rootfs_init = Some(rootfs_init);
         ctx.container_mounts = Some(container_mounts);
@@ -541,6 +546,11 @@ async fn spawn_vm(
     config: InstanceSpec,
     inputs: &VmmSpawnInputs,
 ) -> BoxliteResult<Box<dyn VmmHandler>> {
+    #[cfg(test)]
+    if let Ok(result) = tests::START_VM.try_with(|start| start(box_id, &config)) {
+        return result;
+    }
+
     let mut controller = ShimController::new(
         find_binary("boxlite-shim")?,
         inputs.engine_kind,
@@ -562,6 +572,68 @@ mod tests {
     use super::*;
     use crate::images::ContainerImageConfig;
     use crate::runtime::options::{PortProtocol, PortSpec};
+
+    tokio::task_local! {
+        pub(super) static START_VM: fn(&BoxID, &InstanceSpec) -> BoxliteResult<Box<dyn VmmHandler>>;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn guest_ready_sent_at_vm_start_is_accepted() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let (ctx, layout, _) =
+            super::super::guest_connect::tests::test_guest_connect_ctx(dir.path(), false);
+        let result = async {
+            START_VM
+                .scope(
+                    |id, spec| {
+                        let BoxTransport::Unix { socket_path } = &spec.ready_transport else {
+                            panic!()
+                        };
+                        drop(std::os::unix::net::UnixStream::connect(socket_path).unwrap());
+                        Ok(Box::new(crate::vmm::controller::ShimHandler::from_pid(
+                            std::process::id(),
+                            id.clone(),
+                        )))
+                    },
+                    Box::new(VmmSpawnTask).run(ctx.clone()),
+                )
+                .await?;
+            Box::new(super::super::guest_connect::GuestConnectTask)
+                .run(ctx)
+                .await
+        }
+        .await;
+        layout.sockets().remove();
+        result.expect("GuestConnect must accept the Ready sent during VM start");
+    }
+
+    #[tokio::test]
+    async fn spawn_vm_failure_releases_ready_listener_and_allows_rebind() {
+        use std::os::unix::net::UnixStream;
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let (ctx, layout, config) =
+            super::super::guest_connect::tests::test_guest_connect_ctx(dir.path(), false);
+        let ready_transport = config.ready_transport();
+        let BoxTransport::Unix { socket_path } = &ready_transport else {
+            panic!()
+        };
+        let result = START_VM
+            .scope(
+                |_, _| Err(BoxliteError::Engine("simulated fail".into())),
+                Box::new(VmmSpawnTask).run(ctx.clone()),
+            )
+            .await;
+        let rebind_ok = result.is_err() && ctx.lock().await.ready_listener.is_none() && {
+            assert_eq!(
+                UnixStream::connect(socket_path).unwrap_err().kind(),
+                std::io::ErrorKind::ConnectionRefused
+            );
+            let _l = bind_ready_listener(&ready_transport).unwrap();
+            UnixStream::connect(socket_path).is_ok()
+        };
+        layout.sockets().remove();
+        assert!(result.is_err() && rebind_ok);
+    }
 
     #[test]
     fn reports_only_exposed_tcp_ports_without_explicit_publication() {

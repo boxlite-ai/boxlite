@@ -566,6 +566,8 @@ pub struct InitPipelineContext {
     pub declared: Option<crate::db::Mounts>,
     /// The mounts a new VM confirmed at start, published with its live state.
     pub confirmed: std::collections::BTreeMap<String, crate::litebox::mounts::MountProgress>,
+    /// Bound before VM start and consumed by the guest-connect task.
+    pub ready_listener: Option<tokio::net::UnixListener>,
     pub guest_session: Option<GuestSession>,
     /// The box's one network backend (set by vmm_spawn on first start/restart, or
     /// by vmm_attach on reattach; moved into LiveState for runtime control).
@@ -610,6 +612,7 @@ impl InitPipelineContext {
             container_mounts: None,
             declared: None,
             confirmed: std::collections::BTreeMap::new(),
+            ready_listener: None,
             guest_session: None,
             network_backend: None,
             published_ports: None,
