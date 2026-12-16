@@ -78,7 +78,7 @@ const runnerState = (count: number, build = false, {
         resources.push(resource)
         return {
           urn: resource.urn,
-          id: output(name),
+          id: output(type === 'gcp:compute/disk:Disk' ? `projects/${args.project}/zones/${args.zone}/disks/${args.name}` : name),
           name: output(args.name ?? name),
           ...(name === 'SecretServerRunnerRegistry' && { stdout: output('{"gcp_iit":{"12345":"runner-uuid"}}') }),
         }
@@ -132,6 +132,12 @@ function resourceNamed(resources: Checkpoint, name: string) {
   const resource = resources.find(r => r.name === name)
   assert.ok(resource, `Missing checkpoint resource ${name}`)
   return resource
+}
+
+function dataAttachment(vm: Checkpoint[number]) {
+  const disks = vm.inputs?.attachedDisks
+  assert.ok(Array.isArray(disks) && disks.length === 1 && typeof disks[0].source === 'string')
+  return disks[0] as { source: string; deviceName: string }
 }
 
 function startupMetadata(vm: Checkpoint[number]) {
@@ -289,51 +295,69 @@ for (const intent of ['diff', 'deploy'] as const) {
 
 for (const components of ['runner', 'api+runner'] as const) {
   for (const intent of ['diff', 'deploy'] as const) {
-    test(`${components} ${intent} refuses a disk-dependent boot script before updating a root-only VM`, async () => {
-      const resources = runnerState(2)
-      const vm = resourceNamed(resources, 'Runner-runner-2')
-      assert.ok(vm.inputs)
-      if (intent === 'deploy') Reflect.deleteProperty(vm.inputs, 'attachedDisks')
-      else Object.assign(vm.inputs, { attachedDisks: [{ deviceName: 'other' }] })
-      startupMetadata(vm)['startup-script'] = '#!/bin/bash\n# Existing root disk setup\n'
-      const writes: string[] = []
-      const record = async () => { writes.push('operation') }
-      await assert.rejects(pulumiDeploy({
-        components, intent, config, scope, identity, state: { bucket: 'test-state' },
-        stageEnvironment: { RUNNERS: '2', PULUMI_CONFIG_PASSPHRASE: 'fixture' }, log: () => {},
-        createStackWith: async () => ({
-          exportStack: async () => ({ deployment: { resources } }), info: async () => undefined,
-          setAllConfig: record, up: record, preview: record, refresh: record, destroy: record,
-        }),
-      }), /Runner-runner-2.*boxlite-data.*migrat/i)
-      assert.deepEqual(writes, [])
-    })
+    for (const problem of ['missing device', 'wrong device', 'replacement', 'other project', 'other zone',
+      'other host', 'missing source', 'duplicate device', 'untrusted URL'] as const) {
+      test(`${components} ${intent} refuses an unsafe Runner disk before any write: ${problem}`, async () => {
+        const resources = runnerState(2)
+        const vm = resourceNamed(resources, 'Runner-runner-2')
+        assert.ok(vm.inputs)
+        const disk = dataAttachment(vm)
+        switch (problem) {
+          case 'missing device':
+            Reflect.deleteProperty(vm.inputs, 'attachedDisks')
+            startupMetadata(vm)['startup-script'] = '#!/bin/bash\n# Existing root disk setup\n'
+            break
+          case 'wrong device': disk.deviceName = 'other'; break
+          case 'replacement': disk.source += '-replacement'; break
+          case 'other project': disk.source = disk.source.replace(`projects/${project}/`, 'projects/foreign/'); break
+          case 'other zone': disk.source = disk.source.replace(/\/zones\/[^/]+\//, '/zones/us-west1-f/'); break
+          case 'other host': disk.source = dataAttachment(resourceNamed(resources, 'Runner')).source; break
+          case 'missing source': Reflect.deleteProperty(disk, 'source'); break
+          case 'duplicate device': Object.assign(vm.inputs, { attachedDisks: [disk, { ...disk, source: disk.source + '-copy' }] }); break
+          case 'untrusted URL': disk.source = 'https://example.test/compute/v1/' + disk.source; break
+        }
+        const writes: string[] = []
+        const record = async () => { writes.push('operation') }
+        await assert.rejects(pulumiDeploy({
+          components, intent, config, scope, identity, state: { bucket: 'test-state' },
+          stageEnvironment: { RUNNERS: '2', PULUMI_CONFIG_PASSPHRASE: 'fixture' }, log: () => {},
+          createStackWith: async () => ({
+            exportStack: async () => ({ deployment: { resources } }), info: async () => undefined,
+            setAllConfig: record, up: record, preview: record, refresh: record, destroy: record,
+          }),
+        }), /Runner-runner-2.*boxlite-data.*migrat/i)
+        assert.deepEqual(writes, [])
+      })
+    }
   }
 
-  test(`${components} rechecks the data disk under the stack lock before registering resources`, async () => {
-    const before = runnerState(2)
-    const current = runnerState(2)
-    const vm = resourceNamed(current, 'Runner-runner-2')
-    assert.ok(vm.inputs)
-    Object.assign(vm.inputs, { attachedDisks: [] })
-    const logs: string[] = []
-    let reads = 0
-    let registrations = 0
-    const result = await pulumiDeploy({
-      components, intent: 'deploy', config, scope, identity, state: { bucket: 'test-state' },
-      stageEnvironment: { RUNNERS: '2', PULUMI_CONFIG_PASSPHRASE: 'fixture' }, log: line => logs.push(line),
-      programWith: () => async () => { registrations++; return {} },
-      createStackWith: async ({ program }) => ({
-        exportStack: async () => ({ deployment: { resources: reads++ ? current : before } }),
-        up: async () => { await program() },
-        setAllConfig: async () => {}, info: async () => undefined,
-        preview: async () => assert.fail(), refresh: async () => assert.fail(), destroy: async () => assert.fail(),
-      }),
+  for (const change of ['removed', 'replaced'] as const) {
+    test(`${components} rechecks a ${change} disk under the stack lock before registering resources`, async () => {
+      const before = runnerState(2)
+      const current = runnerState(2)
+      const vm = resourceNamed(current, 'Runner-runner-2')
+      assert.ok(vm.inputs)
+      if (change === 'removed') Object.assign(vm.inputs, { attachedDisks: [] })
+      else dataAttachment(vm).source += '-replacement'
+      const logs: string[] = []
+      let reads = 0
+      let registrations = 0
+      const result = await pulumiDeploy({
+        components, intent: 'deploy', config, scope, identity, state: { bucket: 'test-state' },
+        stageEnvironment: { RUNNERS: '2', PULUMI_CONFIG_PASSPHRASE: 'fixture' }, log: line => logs.push(line),
+        programWith: () => async () => { registrations++; return {} },
+        createStackWith: async ({ program }) => ({
+          exportStack: async () => ({ deployment: { resources: reads++ ? current : before } }),
+          up: async () => { await program() },
+          setAllConfig: async () => {}, info: async () => undefined,
+          preview: async () => assert.fail(), refresh: async () => assert.fail(), destroy: async () => assert.fail(),
+        }),
+      })
+      assert.equal(registrations, 0)
+      assert.equal(result, 1)
+      assert.match(logs.join('\n'), /Runner-runner-2.*boxlite-data/)
     })
-    assert.equal(registrations, 0)
-    assert.equal(result, 1)
-    assert.match(logs.join('\n'), /Runner-runner-2.*boxlite-data/)
-  })
+  }
 }
 
 test('missing, deleted and foreign-stack workloads never become empty or full target sets', () => {
@@ -362,7 +386,11 @@ for (const components of ['api', 'runner', 'api+runner'] as const) {
     test(`CLI forwards ${components} through the GCP adapter to ${intent}`, async () => {
       const calls: { method: string; options: any }[] = []
       const logs: string[] = []
-      const resources = [...apiState(), ...runnerState(1)]
+      const runners = runnerState(1)
+      const disk = dataAttachment(resourceNamed(runners, 'Runner'))
+      if (components === 'api') disk.source += '-replacement'
+      else disk.source = `https://${intent === 'diff' ? 'www' : 'compute'}.googleapis.com/compute/v1/${disk.source}`
+      const resources = [...apiState(), ...runners]
       const result = await run({
         argv: ['--stage', stage, '--components', components, ...(intent === 'diff' ? ['--diff'] : [])],
         environment,

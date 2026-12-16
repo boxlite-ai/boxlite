@@ -2,7 +2,7 @@ import type { Cloud } from 'mstage/config'
 import type { Intent } from './deploy.ts'
 import { runnerFleetFrom } from './stack-env.ts'
 import { runnerSelectorFromIdentity, type RunnerBinarySelector } from '../stack/runner-binary.ts'
-import { runnerPolicyBatches } from '../stack/runners.ts'
+import { runnerDataDiskNameFor, runnerPolicyBatches } from '../stack/runners.ts'
 import { grantUrn, runnerInstances } from '../stack/providers/gcp/runner-startup.ts'
 import { DATA_DISK_DEVICE, runnerLabelValue } from '../stack/providers/gcp/runners.ts'
 
@@ -67,30 +67,64 @@ const labelsKey = (labels: Record<string, string> = {}) => JSON.stringify(Object
 const fullDeployment = (components: Components) =>
   new Error(`${components} resources or fleet do not match the existing stage; run a full --components api+runner deployment first`)
 
-/** Verify each retained VM can boot the selected script before planning field adoption. */
-export function startupAdoptionTargets(instances: DeployedResource[], script: 'generated' | 'installer-only'): string[] {
-  const targets: string[] = []
-  for (const { urn, inputs } of instances) {
-    // Pulumi preserves the recorded attachment. An installer-only edit preserves the recorded mount steps too.
-    const disks = inputs?.attachedDisks
-    const attached = Array.isArray(disks) && disks.some(disk => disk?.deviceName === DATA_DISK_DEVICE)
-    if (script === 'generated' && !attached) {
-      throw new Error(`${urn} needs an attached ${DATA_DISK_DEVICE} disk. Migrate the VM before deploying its startup script.`)
-    }
-    if (inputs?.metadataStartupScript !== undefined) targets.push(urn)
+/** Use the same VM-to-slot mapping for policy membership and the disk identity published at boot. */
+export function runnerInventory({ app, stage, environment, resources }: ScopedStage) {
+  const prefix = `urn:pulumi:${stage}::${app}::${INSTANCE}::`
+  const fleet = runnerFleetFrom({ app, stage, environment })
+  const slots = new Map(fleet.map(slot => [prefix + slot.resourceName, slot]))
+  return { app, stage, slots, instances: runnerInstances(app, stage, resources) }
+}
+
+function verifyDataDisk({ urn, inputs }: DeployedResource, project: string, name: string) {
+  const disks = inputs?.attachedDisks
+  const matches = Array.isArray(disks) ? disks.filter(disk => disk?.deviceName === DATA_DISK_DEVICE) : []
+  if (matches.length !== 1) {
+    throw new Error(`${urn} needs exactly one ${DATA_DISK_DEVICE} attachment. Verify the mount and migrate the VM if needed.`)
   }
-  return targets.sort()
+
+  // Pulumi writes a relative disk ID. A provider refresh can record the Compute v1 selfLink.
+  const zone = inputs?.zone
+  if (typeof zone !== 'string' || !/^[a-z0-9-]+$/.test(zone)) throw new Error(`Missing or invalid VM zone for ${urn}`)
+  const expected = `projects/${project}/zones/${zone}/disks/${name}`
+  const sources = [
+    expected,
+    `https://www.googleapis.com/compute/v1/${expected}`,
+    `https://compute.googleapis.com/compute/v1/${expected}`,
+  ]
+  if (!sources.includes(matches[0].source)) {
+    throw new Error(`${urn} requires ${DATA_DISK_DEVICE} to point to ${expected}. Verify the attachment and migrate data before retrying.`)
+  }
+}
+
+/** Installer-only updates keep the recorded mount and resize configuration. */
+export function runnerStartupPlan(
+  { app, stage, slots, instances }: ReturnType<typeof runnerInventory>,
+  script: { project: string } | 'installer-only',
+) {
+  const legacy: string[] = []
+  let hasExisting = false
+  for (const vm of instances) {
+    const slot = slots.get(vm.urn)
+    if (!slot) continue
+    hasExisting = true
+    if (script !== 'installer-only') {
+      verifyDataDisk(vm, script.project, runnerDataDiskNameFor({ app, stage, host: slot.nameTag }))
+    }
+    if (vm.inputs?.metadataStartupScript !== undefined) legacy.push(vm.urn)
+  }
+  return { legacy: legacy.sort(), desiredVMs: [...slots.keys()].sort(), hasExisting }
 }
 
 /** Resolve membership independently of artifact identity so a partial policy rollout can be retried. */
-export function readRunnerState({ app, stage, resources, environment }: ScopedStage) {
+export function readRunnerState(input: ScopedStage) {
+  const { app, stage, resources } = input
   const prefix = `urn:pulumi:${stage}::${app}::`
-  const fleet = runnerFleetFrom({ environment, app, stage })
-  const instances = runnerInstances(app, stage, resources)
-  if (instances.length !== fleet.length) throw fullDeployment('runner')
+  const inventory = runnerInventory(input)
+  const { slots, instances } = inventory
+  if (instances.length !== slots.size) throw fullDeployment('runner')
   const byUrn = new Map(instances.map(vm => [vm.urn, vm]))
-  const hosts = fleet.map(slot => {
-    const vm = byUrn.get(`${prefix}${INSTANCE}::${slot.resourceName}`)
+  const hosts = Array.from(slots, ([urn, slot]) => {
+    const vm = byUrn.get(urn)
     const labels = labelsKey({ 'boxlite-runner': runnerLabelValue(slot.controlPlaneRunnerName), 'boxlite-stage': stage })
     if (!vm?.inputs?.zone || labelsKey(vm.inputs.labels) !== labels) throw fullDeployment('runner')
     return { zone: vm.inputs.zone, labels, name: slot.nameTag }
@@ -115,7 +149,7 @@ export function readRunnerState({ app, stage, resources, environment }: ScopedSt
   })
   const grant = grantUrn(app, stage)
   return {
-    instances, policies, grant, batches,
+    ...inventory, policies, grant, batches,
     hasGrant: resources.some(r => !r.delete && r.urn === grant),
     // A release-to-build transition may create the grant for the first time.
     policyTargets: [...policies.map(p => p.urn), grant + '*'],

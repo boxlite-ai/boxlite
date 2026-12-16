@@ -170,7 +170,17 @@ The attachment is fixed at creation too: a host that existed before its disk doe
 and that disk stays unattached, and billed, until the host is destroyed and recreated; a `--replace`
 would carry the ignored attachment over.
 
-Before publishing generated startup scripts, Runner-only and combined deployments check each retained VM’s recorded attachment. A missing `boxlite-data` device blocks preview and deployment before the first write, even if the disk resource exists. Migrate the affected host’s data and verify its attachment before retrying.
+Runner-only and combined deployments check each retained VM before writing stack configuration and again under the Pulumi stack lock. Each VM must have exactly one `boxlite-data` attachment. Its checkpoint source must match the stage project, VM zone and disk name for that Runner slot.
+
+```text
+VM 2 mount    boxlite-data → …/disks/<app>-<stage>-runner-data-2-replacement
+Resize target               …/disks/<app>-<stage>-runner-data-2
+                             ↑ different disks → stop publication
+```
+
+Both a project-relative disk ID and its full Compute v1 HTTPS selfLink identify the same resource. A missing or mismatched source blocks preview and deployment, even if the original disk still exists.
+
+After a manual disk change, refresh the checkpoint and verify the attachment. Reconcile the data and disk identity before retrying. Deployment never reattaches a disk to resolve a mismatch.
 
 API-only deployments leave storage untouched. Manual `runner:update` preserves the recorded storage setup when replacing the installer.
 

@@ -19,7 +19,7 @@
 
 import { gcpProgram, type ProgramOutputs } from '../pulumi/program.ts'
 import { publicHostsFor } from '../stack/api.ts'
-import { runnerFleetFrom, userDomainFrom } from './stack-env.ts'
+import { userDomainFrom } from './stack-env.ts'
 import {
   assertAuthorizationsConverge,
   authorizationsThroughGcloud,
@@ -27,7 +27,7 @@ import {
 } from './dns-authorization.ts'
 import { sleepSeconds, spawnWith, waitForPolicyCompliance } from './upgrade-runners.ts'
 import { randomUUID } from 'node:crypto'
-import { grantUrn, manualRunnerBoot, runnerInstances, usesStagedOpenCode, type ManualPolicy, type RunnerPhase } from '../stack/providers/gcp/runner-startup.ts'
+import { grantUrn, manualRunnerBoot, usesStagedOpenCode, type ManualPolicy, type RunnerPhase } from '../stack/providers/gcp/runner-startup.ts'
 import type { ResolvedRunnerBinary } from '../stack/runner-binary.ts'
 import type { Identity } from 'mstage/identity'
 import type { MstageConfig } from 'mstage/config'
@@ -36,7 +36,10 @@ import type { Scope } from 'mstage/scope'
 import { windowFor } from './credential-window.ts'
 import { PULUMI_GROUP, TEARDOWN_GROUPS, rolloutGroups } from './env.ts'
 import type { DeployRequest, DeployTarget, Intent } from './deploy.ts'
-import { componentTargets, deploymentComponents, installedRunnerSelector, readRunnerState, startupAdoptionTargets, verifyRunnerPolicyRevisions, type LookupPolicyRevision, type Components, type DeployedResource } from './components.ts'
+import {
+  componentTargets, deploymentComponents, installedRunnerSelector, readRunnerState, runnerInventory,
+  runnerStartupPlan, verifyRunnerPolicyRevisions, type LookupPolicyRevision, type Components, type DeployedResource,
+} from './components.ts'
 
 /** What each intent is called while it runs, and which engine call performs it. */
 const NARRATION: Record<Intent, string> = {
@@ -321,23 +324,18 @@ export const pulumiDeploy = async ({
     runner?: ReturnType<typeof readRunnerState>
   }
 
+  const startupScript = components === 'runner' && manual ? 'installer-only' : { project }
   function planDeployment(resources: DeployedResource[]): DeploymentPlan {
     const current = { app, stage, environment, resources }
     if (components === 'api') {
       return { steps: [{ phase: 'api', targets: componentTargets({ ...current, components }) }], legacy: [] }
     }
-    if (components === 'runner') {
-      const runner = readRunnerState(current)
-      const legacy = startupAdoptionTargets(runner.instances, manual ? 'installer-only' : 'generated')
-      return { steps: runnerSteps(runner, legacy), runner, legacy }
-    }
+    const runner = components === 'runner' ? readRunnerState(current) : undefined
+    const { legacy, desiredVMs, hasExisting } = runnerStartupPlan(runner ?? runnerInventory(current), startupScript)
+    if (runner) return { steps: runnerSteps(runner, legacy), runner, legacy }
 
-    const prefix = `urn:pulumi:${stage}::${app}::gcp:compute/instance:Instance::`
-    const desiredVMs = runnerFleetFrom({ app, stage, environment }).map(slot => prefix + slot.resourceName).sort()
-    const existing = runnerInstances(app, stage, resources).filter(vm => desiredVMs.includes(vm.urn))
-    const legacy = startupAdoptionTargets(existing, 'generated')
     const steps: Step[] = legacy.length ? [{ phase: 'adopt', targets: legacy }] : []
-    if (intent === 'diff' || !existing.length) steps.push({ phase: 'full' })
+    if (intent === 'diff' || !hasExisting) steps.push({ phase: 'full' })
     else steps.push({ phase: 'full-policy' }, { phase: 'boot', targets: [...desiredVMs, grantUrn(app, stage) + '*'] })
     return { steps, legacy }
   }
