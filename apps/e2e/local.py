@@ -881,7 +881,19 @@ def main(argv=None):
                     if args.command == "setup":
                         pytest(env, ["cases/test_path_verification.py"])
                     elif args.command == "run":
-                        pytest(env, extra)
+                        if os.getenv('GITHUB_EVENT_NAME') != 'workflow_dispatch' or os.getenv('FILESTORE_LOCAL_MOCK') != 'true':
+                            pytest(env, extra)
+                        else:
+                            pid = load_pids()['runner']['pid']
+                            with subprocess.Popen([
+                                'strace', '-f', '-Z', '-qq', '-s', '0', '-p', str(pid),
+                                '-e', 'trace=mkdirat,mkdir,openat,openat2,fchmod,fchmodat,fgetxattr,lgetxattr,getxattr,newfstatat,statx,setresuid,setresgid,setfsuid,setfsgid,fcntl',
+                                '-o', "|perl -ne 'if (/\\b([a-z0-9_]+)\\(.*= -1 (E[A-Z0-9]+) /) { $c{qq($1 $2)}++ } END { print qq(NFS syscall $_ $c{$_}\\n) for sort keys %c }'",
+                            ]) as tracer:
+                                try:
+                                    pytest(env, extra)
+                                finally:
+                                    tracer.terminate()
         return 0
     except KeyboardInterrupt:
         print("[e2e] interrupted", file=sys.stderr)

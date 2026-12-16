@@ -486,6 +486,7 @@ jobs:
         if: needs.should-run.outputs.filestore == 'true'
         run: |
           packages=(nfs-common postgresql-client redis-tools)
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then packages+=(strace); fi
           command -v docker >/dev/null || packages+=(docker.io)
           docker compose version >/dev/null 2>&1 || packages+=(docker-compose-v2)
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${packages[@]}"

@@ -440,7 +440,7 @@ async def test_filestore_volume_lifecycle_rules(rt, filestore_instance):
         )
 
         # Free, then removed: destroy the box, delete succeeds.
-        await (await rt.get(box_id)).remove(force=True)
+        await rt.remove(box_id, force=True)
         leaked = await wait_until_unlisted(rt, [box_id])
         assert not leaked, f"box was not destroyed before volume deletion: {leaked}"
         box_id = None
