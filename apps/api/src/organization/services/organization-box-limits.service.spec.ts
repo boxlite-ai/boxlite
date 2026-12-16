@@ -36,6 +36,17 @@ describe('OrganizationBoxLimitsService', () => {
     })
   }
 
+  it('uses platform ceilings instead of the organization plan only for B2000 creation', async () => {
+    const env = jest.replaceProperty(process, 'env', { ...process.env, K_SERVICE: 'boxlite-app-stage-api' })
+    const small = { ...organization, maxDiskPerBox: 1 }
+    expect(await service.resolve(small, { forCreation: true })).toEqual({
+      maxCpuPerBox: 16, maxMemoryPerBox: 64, maxDiskPerBox: 100,
+    })
+    expect(await service.resolve(small)).toMatchObject({ maxDiskPerBox: 1 })
+    env.replaceValue({ ...process.env, K_SERVICE: 'boxlite-app-prod-api' })
+    expect(await service.resolve(small, { forCreation: true })).toMatchObject({ maxDiskPerBox: 1 })
+  })
+
   it.each([
     ['no subscription metadata', {}],
     ['active metadata', { planId: 'starter', status: 'active' }],

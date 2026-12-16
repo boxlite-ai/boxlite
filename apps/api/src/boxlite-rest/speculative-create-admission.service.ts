@@ -17,6 +17,7 @@ import { BoxCreationAdmissionUnavailableError } from '../box/errors/box-creation
 import { BoxEvents } from '../box/constants/box-events.constants'
 import { BoxCreatedEvent } from '../box/events/box-create.event'
 import { assertWithinPerBoxLimits } from '../box/services/per-box-limits'
+import { isB2000Stage } from '../box/services/b2000-stage'
 import { SpeculativeAdmissionWork } from '../box/services/box.service'
 import { TypedConfigService } from '../config/typed-config.service'
 
@@ -37,7 +38,7 @@ const ACQUIRE_INFLIGHT = `
 local now = tonumber(ARGV[1])
 redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now - tonumber(ARGV[2]))
 local current = redis.call('ZCARD', KEYS[1])
-if current >= tonumber(ARGV[3]) then return {0, current} end
+if ARGV[3] ~= 'count-only' and current >= tonumber(ARGV[3]) then return {0, current} end
 if redis.call('ZSCORE', KEYS[1], ARGV[4]) then return {1, current} end
 redis.call('ZADD', KEYS[1], now, ARGV[4])
 return {1, current + 1}`
@@ -227,7 +228,7 @@ export class SpeculativeCreateAdmissionService {
           this.inflightKey(organizationId),
           String(Date.now()),
           String(INFLIGHT_STALE_MS),
-          String(limit),
+          isB2000Stage() ? 'count-only' : String(limit),
           token,
         ),
         'Speculative in-flight acquisition timed out',

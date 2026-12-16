@@ -108,6 +108,28 @@ afterEach(() => {
 })
 
 describe('BoxBillingStateService', () => {
+  it('does not block or stop benchmark Boxes even with a cached negative balance', async () => {
+    const { BillingAdmission } = await import('./billing-admission')
+    const admission = new BillingAdmission()
+    admission.replace(['org-1'])
+    const env = jest.replaceProperty(process, 'env', { ...process.env, K_SERVICE: 'boxlite-app-stage-api' })
+    try {
+      const harness = makeService([box()])
+      await harness.service.onApplicationBootstrap()
+      await harness.service.refresh()
+      await harness.service.reconcile()
+      await harness.service.sweep()
+      expect(() => admission.assertAllowed('org-1')).not.toThrow()
+      expect(get).not.toHaveBeenCalled()
+      expect(harness.locks.acquireLease).not.toHaveBeenCalled()
+      expect(harness.boxService.stop).not.toHaveBeenCalled()
+      env.replaceValue({ ...process.env, K_SERVICE: 'boxlite-app-prod-api' })
+      expect(() => admission.assertAllowed('org-1')).toThrow()
+    } finally {
+      env.restore()
+    }
+  })
+
   it('uses one aggregate request for all running organizations', async () => {
     const harness = makeService([box(), box('box-2', 'org-2')])
     get.mockResolvedValue({ data: [state(), state('org-2')] })

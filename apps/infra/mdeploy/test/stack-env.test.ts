@@ -25,20 +25,20 @@ const complete = {
   PROXY_API_KEY: 'proxy-key',
 }
 
-test('B2000 stage ignores RUNNERS and admits one full burst', () => {
+test('B2000 stage ignores RUNNERS and keeps quota tracking enabled', () => {
   for (const RUNNERS of ['4', 'invalid', undefined]) {
     const result = readStackEnvironment({
       environment: {
         ...complete,
         RUNNERS,
-        BOX_CREATION_SPECULATIVE_INFLIGHT_LIMIT: '100',
+        BOX_CREATION_QUOTA_REDIS_ENABLED: 'false',
         BOXLITE_RUNNER_ENV: JSON.stringify({ POLL_LIMIT: '10', KRUN_USE_THP: '1' }),
       },
       declaration: {
         ...declaration,
         groups: {
           ...declaration.groups,
-          api: ['OIDC_CLIENT_ID', 'BOX_CREATION_SPECULATIVE_INFLIGHT_LIMIT'],
+          api: ['OIDC_CLIENT_ID', 'BOX_CREATION_QUOTA_REDIS_ENABLED'],
           runner: ['BOXLITE_RUNNER_ENV'],
         },
       },
@@ -48,7 +48,7 @@ test('B2000 stage ignores RUNNERS and admits one full burst', () => {
       home: 'gcp',
     })
     assert.deepEqual(result.runnerFleet.map((slot) => slot.resourceName), ['Runner'])
-    assert.equal(result.apiEnvironment.BOX_CREATION_SPECULATIVE_INFLIGHT_LIMIT, '2000')
+    assert.equal(result.apiEnvironment.BOX_CREATION_QUOTA_REDIS_ENABLED, 'true')
     assert.equal(result.apiEnvironment.BOX_CREATE_WAIT_SECONDS, '120')
     assert.deepEqual(JSON.parse(result.runnerEnvironment.BOXLITE_RUNNER_ENV), {
       KRUN_USE_THP: '1', POLL_LIMIT: '100', DIRECT_CREATE_JOB_CACHE_CAPACITY: '2048',
