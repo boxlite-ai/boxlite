@@ -294,15 +294,6 @@ jobs:
       CARGO_INCREMENTAL: '0'
       HOME: /root
     steps:
-      - name: Resume interrupted package configuration on the fallback once
-        if: >-
-          github.event_name == 'workflow_dispatch' && inputs.suite == 'filestore' &&
-          github.ref == 'refs/heads/test/filestore-local-nfs' && github.actor == 'Lhfcws' &&
-          github.run_number == 3788 && github.run_attempt == 1 && runner.name == 'ci-gha-e2e-2'
-        run: |
-          dpkg --audit
-          DEBIAN_FRONTEND=noninteractive dpkg --configure -a
-
       - name: Clean workspace (persistent runner)
         run: |
           # A terminated run can leave a hard NFS mount under /tmp.
