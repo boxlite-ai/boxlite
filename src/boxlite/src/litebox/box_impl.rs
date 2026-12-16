@@ -46,7 +46,7 @@ use crate::{BoxID, BoxInfo};
 #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
 pub(super) mod mounts;
 mod operations;
-pub(crate) mod outbound;
+mod outbound;
 pub(crate) use operations::{BoxEvent, BoxRun};
 use operations::{StopCommit, StopReason};
 
@@ -176,7 +176,7 @@ pub(crate) struct BoxImpl {
     #[cfg(test)]
     background_start_finished: Arc<tokio::sync::Notify>,
     #[cfg(test)]
-    outbound_before_persist: Option<Arc<tokio::sync::Notify>>,
+    outbound_before_persist: Option<Arc<tokio::sync::Barrier>>,
 }
 
 impl BoxImpl {
@@ -2087,41 +2087,11 @@ impl crate::runtime::backend::BoxBackend for BoxImpl {
 
 #[async_trait::async_trait]
 impl crate::runtime::backend::BoxNetworkBackend for BoxImpl {
-    async fn outbound_status(&self) -> BoxliteResult<crate::net::OutboundStatus> {
-        self.read_outbound_status().await
-    }
-
-    async fn outbound_snapshot(&self) -> BoxliteResult<crate::net::OutboundSnapshot> {
-        self.persisted_outbound().await
-    }
-
-    async fn replace_outbound_snapshot(
-        &self,
-        replacement: crate::net::OutboundReplacement,
-    ) -> BoxliteResult<crate::net::OutboundReplaceOutcome> {
-        self.replace_outbound_control(
-            replacement.candidate().clone(),
-            Some(replacement.expected().clone()),
-        )
-        .await
-    }
-
     async fn update_outbound(
         &self,
         policy: crate::runtime::options::OutboundNetworkConfig,
     ) -> BoxliteResult<()> {
-        let candidate = crate::net::OutboundSnapshot {
-            policy,
-            revision: crate::net::OutboundRevision::fresh(),
-        };
-        match self.replace_outbound_control(candidate, None).await? {
-            crate::net::OutboundReplaceOutcome::Applied => Ok(()),
-            crate::net::OutboundReplaceOutcome::PreconditionFailed => {
-                Err(BoxliteError::InvalidState(
-                    "outbound backend revision changed; retry the complete update".into(),
-                ))
-            }
-        }
+        self.apply_outbound(policy).await
     }
 
     async fn tunnel(&self, target: SocketAddr, options: TunnelOptions) -> BoxliteResult<BoxTunnel> {
@@ -2180,7 +2150,6 @@ mod tests {
     mod operation_lock;
     #[cfg(feature = "gvproxy")]
     mod outbound_recovery;
-    mod outbound_revision;
     mod watcher_lifetime;
 
     fn published_ports(info: &BoxInfo) -> Option<&[PublishedPort]> {

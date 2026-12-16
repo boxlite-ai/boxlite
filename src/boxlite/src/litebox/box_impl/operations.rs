@@ -46,23 +46,12 @@ impl BoxImpl {
     where
         F: Future<Output = BoxliteResult<R>>,
     {
-        self.with_operation_lock(async {
-            self.refresh_state()?;
-            operation.await
-        })
-        .await
-    }
-
-    /// Acquires lifecycle admission for callers that refresh state through their own read path.
-    pub(super) async fn with_operation_lock<F, R>(&self, operation: F) -> BoxliteResult<R>
-    where
-        F: Future<Output = BoxliteResult<R>>,
-    {
         let lock_id = self.state.read().lock_id.ok_or_else(|| {
             BoxliteError::Internal(format!("box {} is missing lock_id", self.id()))
         })?;
         let locker = self.runtime.lock_manager.retrieve(lock_id)?;
         let _guard = LockGuard::new_async(locker.as_ref()).await;
+        self.refresh_state()?;
         operation.await
     }
 

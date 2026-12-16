@@ -57,6 +57,7 @@ describe('Hosted Box and Checkpoint REST authentication and request admission', 
   const checkpoints = { create: jest.fn(), list: jest.fn(), get: jest.fn(), remove: jest.fn() }
   const recovery = { createBox: jest.fn() }
   const boxes = {
+    setOutboundNetwork: jest.fn(),
     create: jest.fn(),
     findOneByIdOrName: jest.fn(),
     getOrganizationId: jest.fn(),
@@ -227,6 +228,25 @@ describe('Hosted Box and Checkpoint REST authentication and request admission', 
       body: body === undefined ? undefined : JSON.stringify(body),
     })
   }
+
+  it.each(['If-Match', 'X-Boxlite-Outbound-Revision'])('rejects outbound %s before replay', async (header) => {
+    const put = (headers: Record<string, string>) =>
+      request('/v1/boxes/target-id/network/outbound', 'checkpoint-write-key', { mode: 'enabled' }, 'PUT', headers)
+    const completed = '550e8400-e29b-41d4-a716-446655440000'
+    const saved = { mode: 'enabled', allow_net: [] }
+    boxes.setOutboundNetwork.mockResolvedValue({ outboundEnabled: true })
+    expect((await put({ 'Idempotency-Key': completed })).status).toBe(200)
+    replay.session.mockClear().mockResolvedValue({ response: { status: 200, body: JSON.stringify(saved) } })
+    for (const key of [undefined, '550e8400-e29b-41d4-a716-446655440001', completed]) {
+      for (const value of ['', '*', 'old', 'old, new']) {
+        const response = await put({ ...(key && { 'Idempotency-Key': key }), [header]: value })
+        expect(response.status).toBe(400)
+      }
+    }
+    expect(replay.session).not.toHaveBeenCalled()
+    expect(await (await put({ 'Idempotency-Key': completed })).json()).toEqual(saved)
+    expect(boxes.setOutboundNetwork).toHaveBeenCalledTimes(1)
+  })
 
   it.each([
     ['POST', '/v1/boxes/missing/start', undefined],

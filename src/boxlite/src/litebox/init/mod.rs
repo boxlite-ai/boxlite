@@ -381,14 +381,10 @@ impl BoxBuilder {
         }
         ctx.outbound_policy = state.outbound_policy.clone();
         if status != BoxStatus::Running {
-            ctx.outbound_revision = Some(
-                runtime
-                    .box_manager
-                    .outbound_control(&ctx.config.id)?
-                    .map_or_else(crate::net::OutboundRevision::initial, |control| {
-                        control.revision
-                    }),
-            );
+            runtime
+                .box_manager
+                .store()
+                .prepare_outbound(ctx.config.id.as_str(), true)?;
         }
         Ok((status, ctx))
     }

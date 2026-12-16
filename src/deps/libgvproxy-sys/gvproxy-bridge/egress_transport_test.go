@@ -25,18 +25,17 @@ import (
 )
 
 type connectionExample struct {
-	ID             string `json:"id"`
-	Hostname       string `json:"hostname"`
-	PolicyIP       string `json:"policy_ip"`
-	ConnectionIP   string `json:"connection_ip"`
-	Port           uint16 `json:"port"`
-	Protocol       string `json:"protocol"`
-	PolicyRevision string `json:"policy_revision"`
+	ID           string `json:"id"`
+	Hostname     string `json:"hostname"`
+	PolicyIP     string `json:"policy_ip"`
+	ConnectionIP string `json:"connection_ip"`
+	Port         uint16 `json:"port"`
+	Protocol     string `json:"protocol"`
 }
 
 func (e connectionExample) target() egressTarget {
 	return egressTarget{Hostname: e.Hostname, PolicyIP: netip.MustParseAddr(e.PolicyIP),
-		ConnectionIP: netip.MustParseAddr(e.ConnectionIP), Port: e.Port, Protocol: e.Protocol, PolicyRevision: e.PolicyRevision}
+		ConnectionIP: netip.MustParseAddr(e.ConnectionIP), Port: e.Port, Protocol: e.Protocol}
 }
 
 func connectionExamples(t *testing.T) []connectionExample {

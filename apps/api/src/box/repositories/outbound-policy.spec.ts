@@ -5,6 +5,7 @@ import { BoxDesiredState } from '../enums/box-desired-state.enum'
 function fixture() {
   const box = {
     id: 'box1',
+    name: 'box1',
     organizationId: 'org1',
     runnerId: 'runner1',
     state: BoxState.STARTED,
@@ -47,10 +48,25 @@ function fixture() {
     {} as any,
     cache as any,
   )
-  return { repository, manager, box, setValues, execute, builder }
+  return { repository, manager, box, setValues, execute, builder, cache, transaction }
 }
 
 describe('outbound policy persistence', () => {
+  it('invalidates by identity alone when commit confirmation is lost', async () => {
+    const { repository, manager, transaction, cache } = fixture()
+    transaction.mockImplementationOnce(async (fn) => {
+      await fn(manager)
+      throw new Error('connection lost after callback')
+    })
+    const apply = jest.fn().mockResolvedValue(undefined)
+    await expect(
+      repository.replaceOutbound('box1', 'org1', { mode: 'disabled', allow_net: [] }, apply),
+    ).rejects.toThrow('uncertain')
+    expect(apply).toHaveBeenCalledTimes(1)
+    expect(cache.invalidateAndWait).toHaveBeenCalledTimes(1)
+    expect(cache.invalidateAndWait.mock.calls[0][0]).toEqual({ id: 'box1', organizationId: 'org1', name: 'box1' })
+  })
+
   it('applies before persistence and clears an old list', async () => {
     const { repository, manager, setValues, builder } = fixture()
     const apply = jest.fn().mockResolvedValue(undefined)

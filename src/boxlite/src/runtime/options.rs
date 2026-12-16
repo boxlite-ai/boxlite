@@ -1560,20 +1560,6 @@ impl OutboundNetworkConfig {
         }
         Ok(())
     }
-
-    /// A write-valid policy with the same filter as an installed gvproxy
-    /// snapshot. Keep the literal snapshot when comparing revisions.
-    pub(crate) fn equivalent_gvproxy_policy(&self) -> BoxliteResult<Self> {
-        let mut equivalent = self.clone();
-        for rule in &mut equivalent.allow_net {
-            let raw = rule.trim();
-            if let Err(error) = validate_outbound_rule(raw) {
-                *rule = installed_gvproxy_hostname(raw).ok_or(error)?;
-            }
-        }
-        equivalent.validate()?;
-        Ok(equivalent)
-    }
 }
 
 fn validate_outbound_rule(rule: &str) -> BoxliteResult<()> {
@@ -1608,28 +1594,6 @@ fn valid_outbound_hostname(host: &str) -> bool {
                     .bytes()
                     .all(|c| c.is_ascii_alphanumeric() || c == b'-')
         })
-}
-
-fn installed_gvproxy_hostname(rule: &str) -> Option<String> {
-    let host = if let Some((host, service)) = rule.rsplit_once(':') {
-        let host = host
-            .strip_prefix('[')
-            .and_then(|value| value.strip_suffix(']'))
-            .unwrap_or(host);
-        if host.contains([':', '[', ']']) || service.contains(['[', ']']) {
-            return None;
-        }
-        host
-    } else {
-        rule
-    };
-    // gvproxy identifies wildcard rules before trimming the extracted name.
-    let (prefix, name) = host
-        .strip_prefix("*.")
-        .map_or(("", host), |name| ("*.", name));
-    let name = name.trim();
-    let name = name.strip_suffix('.').unwrap_or(name);
-    valid_outbound_hostname(name).then(|| format!("{prefix}{}", name.to_ascii_lowercase()))
 }
 
 /// Wire shape for the inbound direction, aligned field-for-field with
