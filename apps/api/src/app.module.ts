@@ -79,7 +79,7 @@ function typeOrmModuleOptions(configService: TypedConfigService) {
     cache: {
       type: 'ioredis' as const,
       ignoreErrors: true,
-      options: configService.getRedisConfig({ keyPrefix: 'typeorm:' }),
+      options: configService.getRedisConfig({ keyPrefix: 'typeorm:', commandTimeout: 1_000 }),
     },
     entitySkipConstructor: true,
   }

@@ -244,12 +244,10 @@ describeDatabase('App volume ownership (PostgreSQL)', () => {
           )
           return box
         },
-        findOneByIdOrName: async () => box,
-        toBoxDto: async () => box,
       } as never,
       volumes,
       {} as never,
-      { waitForStarted: async () => undefined } as never,
+      { waitForStarted: async () => box } as never,
       { findOne: async () => ({ id: organizationId }), assertOrganizationIsNotSuspended: () => undefined } as never,
       { resolveMaxCreatedBoxes: async () => undefined } as never,
       source,

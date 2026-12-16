@@ -182,6 +182,7 @@ describe('RunnerAdapterV2 createBox', () => {
         }),
       } as any,
       { duplicate: jest.fn(() => subscriber) } as any,
+      { get: () => false } as never,
     )
 
     const response = await waiter.waitForStarted('box-1', 'org-1', 1).catch((error) => error)
