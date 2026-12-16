@@ -109,6 +109,15 @@ class BootBuildContract(unittest.TestCase):
     def outputs(self):
         return {path.name: path.read_bytes() for path in self.output.iterdir()}
 
+    def test_native_kernel_includes_docker_and_nested_kvm(self):
+        self.run_build()
+        fragment = ROOT / "scripts/build/dind-kernel.config"
+        required = {line.strip() for line in fragment.read_text().splitlines()
+                    if line.strip() and not line.lstrip().startswith("#")}
+        required.update({"VETH", "IPV6", "INOTIFY_USER", "KVM", "KVM_INTEL", "KVM_AMD"})
+        builtins = set((self.output / "kernel.config").read_text().splitlines())
+        self.assertEqual({f"CONFIG_{key}=y" for key in required} - builtins, set())
+
     def test_fresh_builds_publish_verified_artifacts_from_the_cached_source(self):
         self.run_build()
         first = self.outputs()
