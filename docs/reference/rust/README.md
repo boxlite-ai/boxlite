@@ -547,11 +547,13 @@ checkpoints without sending a request.
 `vmstate_checksum` using `sparse-sha256:`, `vmstate_size_bytes`,
 `guest_rootfs_checksum`, and optional `outbound_disabled`) are separate types
 for full memory checkpoint manifests; all three are exported at the crate root.
-Disk-only import rejects `format: "full"`
-manifests, as well as legacy draft `version: 8` or legacy manifests with
-non-null `memory_checkpoint`, with `Unsupported` during preflight (`format:
-"disk"` manifests with any `memory_checkpoint`, including `null`, are rejected
-as invalid format); disk-only archives are supported through v7. See
+
+Disk-only import accepts untagged versions 1–7 and
+tagged `format: "disk"`, `format_version: 8` for extended outbound rules.
+Tagged disk manifests with any `memory_checkpoint` field, including `null`, fail format validation.
+
+Preflight returns `Unsupported` for `format: "full"`, bare `version: 8` and
+legacy manifests with non-null `memory_checkpoint`. See
 [Box archive formats](../../concepts/storage.md#box-archive-formats).
 
 Rust source migration: replace `ExportOptions {}` with `ExportOptions::default()`
@@ -817,7 +819,12 @@ pub struct BoxInfo {
 }
 
 pub struct OutboundNetworkInfo {
-// (InboundNetworkInfo has the same shape)
+    pub mode: NetworkMode,
+    pub allow_net: Vec<String>,
+    pub deny_net: Vec<String>,
+}
+
+pub struct InboundNetworkInfo {
     pub mode: NetworkMode,
     pub allow_net: Vec<String>,
 }
@@ -932,7 +939,7 @@ pub struct BoxState {
 |-----------|-----------|-------------|
 | Get handle | `LiteBox::network(&self) -> NetworkHandle` | Get box-scoped network operations |
 | Update inbound | `NetworkHandle::update_inbound(InboundNetworkConfig).await -> BoxliteResult<()>` | Replace inbound mode; cloud only |
-| Update outbound | `NetworkHandle::update_outbound(OutboundNetworkConfig).await -> BoxliteResult<()>` | Replace outbound mode and allowlist |
+| Update outbound | `NetworkHandle::update_outbound(OutboundNetworkConfig).await -> BoxliteResult<()>` | Replace outbound mode and destination rules |
 | Tunnel | `async fn tunnel(&self, target: SocketAddr, options: TunnelOptions) -> BoxliteResult<BoxTunnel>` | Prepare a one-shot tunnel to a TCP service; `target` must be localhost (`127.0.0.1:3000`) or the guest IP for now. `TunnelOptions::default()` is public, `TunnelOptions { is_public: false }` requests a private cloud tunnel |
 | Token | `BoxTunnel::token(&self) -> Option<&str>` | Full on creation, masked on later preparations; `is_public()` reports the mode |
 | Revoke | `async fn revoke_tunnel(&self, port: u16) -> BoxliteResult<()>` | Withdraw the port's tunnel; a no-op on a local box |
@@ -1163,6 +1170,9 @@ pub struct BoxOptions {
     /// Network policy, per direction
     pub network: NetworkSpec,
 
+    /// Outbound destination exclusions for local Boxes
+    pub deny_net: Option<Vec<String>>,
+
     /// Inbound reachability of exposed services
     pub inbound_network: NetworkSpec,
 
@@ -1387,18 +1397,30 @@ unaffected.
 
 ### NetworkSpec
 
-Guest egress policy — unchanged by the outbound/inbound split.
+On local Boxes, `BoxOptions.network` selects the outbound mode and allow list.
+Set `BoxOptions.deny_net` separately to exclude destinations.
 
 ```rust
 pub enum NetworkSpec {
     Enabled {
-        allow_net: Vec<String>, // empty = full access
+        allow_net: Vec<String>, // empty permits destinations subject to deny rules
     },
     Disabled,                   // no guest network interface at all
 }
 ```
 
-`allow_net` supports exact hosts, wildcard hosts, IPv4 addresses, and IPv4 CIDRs; create and `update_outbound` reject anything else. It restricts both TCP and UDP egress. Hostname rules rely on TLS SNI / HTTP Host inspection, which only TCP carries, so an `allow_net` holding only hostnames denies all UDP egress — add the IP or CIDR to keep UDP open. A host matched by a configured `Secret` is additionally reachable on port 443 without a rule of its own, so `allow_net` is not the only egress gate. The connection is dialed by name, and under a non-empty allowlist an answer in a private, loopback or CGNAT range is refused unless an IP or CIDR rule covers it. `Disabled` removes the guest network interface entirely.
+Creation and `update_outbound` accept up to 64 entries per list. Use IPv4 or
+IPv6 addresses, CIDRs, exact ASCII hostnames or subdomain wildcards, optionally
+with a port from 1 to 65535. Bracket IPv6 when adding a port, as in `[2001:db8::1]:443`.
+
+A deny overrides an allow, including a secret's TLS grant on port 443.
+Address rules cover TCP and UDP. Name checks use the initial HTTP Host or TLS
+SNI, so a name allow cannot authorize UDP and an applicable name deny blocks UDP.
+
+Under filtering, a private DNS answer needs an explicit address grant for
+the same port. Use `deny_net: Some(vec![])` to clear exclusions on replacement.
+See [Local Rust destination rules](../../guides/networking.md#local-rust-destination-rules)
+for omitted fields and protocol matching.
 
 The inbound direction — whether services the box exposes are reachable from
 outside it — is the sibling field `BoxOptions::inbound_network`, which reuses
