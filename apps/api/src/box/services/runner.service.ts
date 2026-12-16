@@ -20,7 +20,7 @@ import { InjectRepository } from '@nestjs/typeorm'
 import { Cron, CronExpression } from '@nestjs/schedule'
 import { randomUUID } from 'crypto'
 import { trace } from '@opentelemetry/api'
-import { DataSource, FindOptionsWhere, In, MoreThanOrEqual, Not, Repository, UpdateResult } from 'typeorm'
+import { DataSource, FindOptionsWhere, In, IsNull, MoreThanOrEqual, Not, Repository, UpdateResult } from 'typeorm'
 import { Box } from '../entities/box.entity'
 import { Runner } from '../entities/runner.entity'
 import { CreateRunnerInternalDto } from '../dto/create-runner-internal.dto'
@@ -49,6 +49,8 @@ import { runnerLookupCacheKeyById, RUNNER_LOOKUP_CACHE_TTL_MS } from '../utils/r
 import { BoxRepository } from '../repositories/box.repository'
 import { RunnerServiceInfo } from '../common/runner-service-info'
 import { BoxMigration } from '../entities/box-migration.entity'
+import { BoxCheckpointState } from '../entities/box-checkpoint-state.entity'
+import { canReceive, DRAIN_AFTER_SECONDS, exportBlockReason } from '../utils/runner-migration'
 import { BoxMigrationState } from '../enums/box-migration-state.enum'
 import { RunnerDataDiskRef } from '../common/runner-data-disk-ref'
 import { Singleflight } from '../../common/utils/singleflight.util'
@@ -953,7 +955,23 @@ export class RunnerService {
     const [assigned, migrations] = await Promise.all([
       this.dataSource.getRepository(Box).find({
         where: { runnerId: id },
-        select: ['id', 'state', 'desiredState', 'pending'],
+        select: [
+          'id',
+          'runnerId',
+          'state',
+          'desiredState',
+          'pending',
+          'region',
+          'class',
+          'privileged',
+          'cpu',
+          'mem',
+          'memoryMib',
+          'gpu',
+          'disk',
+          'secrets',
+          'volumes',
+        ],
         loadEagerRelations: false,
       }),
       this.dataSource
@@ -961,15 +979,43 @@ export class RunnerService {
         .find({ where: this.pendingMigrationWork(id), loadEagerRelations: false }),
     ])
     const rows = new Map<string, { boxId: string; state: string; reason: string | null }>()
+    const running = assigned.filter(
+      (box) =>
+        runner.draining && !box.pending && box.state === BoxState.STARTED && String(box.desiredState) === 'started',
+    )
+    const [targets, busy] = running.length
+      ? await Promise.all([
+          this.runnerRepository.find({
+            where: {
+              region: runner.region,
+              draining: false,
+              unschedulable: false,
+              state: RunnerState.READY,
+              availabilityScore: MoreThanOrEqual(this.configService.getOrThrow('runnerScore.thresholds.availability')),
+            },
+          }),
+          this.dataSource.getRepository(BoxCheckpointState).find({
+            select: ['boxId'],
+            where: { boxId: In(running.map((box) => box.id)), activeJobId: Not(IsNull()) },
+          }),
+        ])
+      : [[], []]
+    const checkpointing = new Set(busy.map((row) => row.boxId))
     for (const box of assigned) {
-      rows.set(box.id, {
-        boxId: box.id,
-        state: box.state,
-        reason:
-          box.pending || String(box.desiredState) !== 'stopped' || box.state !== BoxState.STOPPED
-            ? 'Waiting for an idle stopped Box'
-            : null,
-      })
+      let reason =
+        box.pending || String(box.desiredState) !== 'stopped' || box.state !== BoxState.STOPPED
+          ? 'Waiting for an idle stopped Box'
+          : null
+      if (runner.draining && !box.pending && box.state === BoxState.STARTED && String(box.desiredState) === 'started') {
+        reason =
+          exportBlockReason(box, runner, this.configService.get('checkpoint.archivePrefix')) ??
+          (checkpointing.has(box.id)
+            ? 'Box has an active checkpoint job'
+            : !targets.some((target) => canReceive(box, target))
+              ? 'No compatible target runner'
+              : `Waiting for ${DRAIN_AFTER_SECONDS / 3600} hours of continuous runtime or an earlier stop`)
+      }
+      rows.set(box.id, { boxId: box.id, state: box.state, reason })
     }
     for (const m of migrations) rows.set(m.boxId, { boxId: m.boxId, state: m.state, reason: m.blockReason })
     return { draining: runner.draining, boxes: [...rows.values()] }

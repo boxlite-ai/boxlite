@@ -1660,7 +1660,30 @@ A system administrator can call `PATCH /api/admin/runners/{id}/draining` with
 `GET /api/admin/runners/{id}/draining` returns its drain flag and the state or
 blocking reason for each assigned Box and outstanding migration.
 
-An idle stopped Box keeps its public ID and organization. The source captures
+A Box that stops on a draining Runner enters migration immediately, regardless
+of uptime. The API commits the stopped state and the migration row together,
+then requests export.
+
+A manual start on the draining source returns HTTP 409
+and a proxy wake leaves the Box stopped. Retry on the new owner or cancel
+drain to allow starts on the source.
+
+Every minute the API also checks for Boxes already stopped when drain began
+and Boxes with at least 72 hours of continuous compute usage. It joins adjacent
+current and archived usage periods for the same Box and organization.
+
+Any gap in the last 72 hours prevents a forced stop. Activity, label edits and
+the time drain began do not reset this clock.
+
+Before queuing a forced stop, the API checks archive configuration, source
+capability, active checkpoint and migration work, and an eligible destination.
+Volumes or secrets block transfer.
+
+A blocked running Box stays up and the API rechecks it on subsequent scans.
+Checking capacity does not reserve the target. If capacity disappears after
+stop, the Box waits on its source.
+
+The Box keeps its public ID and organization. The source captures
 a disk archive under `CHECKPOINT_ARCHIVE_PREFIX`. A compatible v2 Runner in
 the same region verifies the archive and restores it under that ID.
 
@@ -1694,8 +1717,8 @@ Only after both cleanups succeed can the next drain cycle start a fresh
 operation. It prefers compatible Runners that have not recently rolled back
 this Box version. If B is the only candidate, it can be selected again.
 
-Running Boxes wait for their normal stop. Volumes, secrets, unavailable storage
-and a missing target leave the Box on its source.
+The migration worker checks pending exports and imports every ten seconds.
+A lost notification after stop therefore cannot strand the migration.
 
 The transfer works with the tenant checkpoint endpoint disabled and consumes
 no checkpoint quota.
@@ -1704,7 +1727,8 @@ Set `draining` to `false` to cancel. If the API already dispatched the import,
 it still accepts a verified success. A failed import after cancellation
 triggers rollback.
 
-Starting or deleting X on A before the switch triggers rollback. After a
+Deleting X or starting it on A after canceling drain invalidates a pending
+switch. A stop already queued can still finish after cancellation. After a
 successful switch, A stays available until it reclaims the old disk and archive.
 
 Before switching protocol versions, cancel active drains, let all migration

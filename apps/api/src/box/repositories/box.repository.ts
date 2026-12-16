@@ -9,6 +9,7 @@ import { performance } from 'node:perf_hooks'
 import { DataSource, EntityManager, FindOneOptions, FindOptionsWhere, In, LessThan, Not } from 'typeorm'
 import { Box } from '../entities/box.entity'
 import { BoxLastActivity } from '../entities/box-last-activity.entity'
+import { Runner } from '../entities/runner.entity'
 import { BoxMigration } from '../entities/box-migration.entity'
 import { Checkpoint } from '../entities/checkpoint.entity'
 import { CheckpointOperation } from '../entities/checkpoint-operation.entity'
@@ -87,6 +88,12 @@ export const BOX_CREATION_LIMIT_EXCLUDED_STATES = [
   BoxState.ARCHIVING,
   BoxState.ARCHIVED,
 ]
+
+class DrainStartConflict extends ConflictException {
+  constructor() {
+    super('Box is on a draining runner. Retry after migration or drain cancellation.')
+  }
+}
 
 // A box the migration marker may claim, with the stamp its claim copies.
 type ParkedBox = { id: string }
@@ -680,6 +687,28 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
       throw new NotFoundException({ message: 'Box not found', code: 'not_found' })
     }
 
+    // Job receipts and polling share the stop transaction with Runner exits.
+    if (
+      updateData.state === BoxState.STOPPED &&
+      box.runnerId &&
+      box.state !== BoxState.STOPPED &&
+      box.desiredState === BoxDesiredState.STOPPED &&
+      maxCreatedBoxes === undefined
+    ) {
+      const updated = await this.updateWhere(id, {
+        updateData,
+        cause: params.cause,
+        whereCondition: {
+          runnerId: box.runnerId,
+          organizationId: whereOrganizationId ?? box.organizationId,
+          state: whereLifecycle?.state ?? box.state,
+          desiredState: whereLifecycle?.desiredState ?? box.desiredState,
+          pending: whereLifecycle?.pending ?? box.pending,
+        },
+      })
+      return Object.assign(box, updated)
+    }
+
     const previousBox = { ...box }
 
     Object.assign(box, updateData)
@@ -1017,11 +1046,12 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
       lockTimeoutMs?: number
       ownsLock?: () => Promise<boolean>
       cause?: BoxStateCause
+      onLocked?: (manager: EntityManager, current: Box) => Promise<void>
     },
   ): Promise<Box> {
     const { updateData, whereCondition, lockTimeoutMs } = params
 
-    const [updatedBox, previousBox] = await this.manager.transaction(async (entityManager) => {
+    const [updatedBox, previousBox, openedMigration] = await this.manager.transaction(async (entityManager) => {
       if (lockTimeoutMs !== undefined) {
         await entityManager.query("SELECT set_config('lock_timeout', $1, true)", [`${lockTimeoutMs}ms`])
       }
@@ -1042,6 +1072,13 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
         throw new BoxConflictError()
       }
 
+      if (
+        box.state === BoxState.STOPPED &&
+        updateData.desiredState === BoxDesiredState.STARTED &&
+        (await this.isDraining(entityManager, box.runnerId))
+      )
+        throw new DrainStartConflict()
+      await params.onLocked?.(entityManager, box)
       const previousBox = { ...box }
 
       Object.assign(box, updateData)
@@ -1072,13 +1109,33 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
         await this.upsertLastActivity(entityManager, id, box.updatedAt)
       }
 
-      return [box, previousBox] as const
+      const stopped =
+        previousBox.state !== BoxState.STOPPED &&
+        box.state === BoxState.STOPPED &&
+        box.desiredState === BoxDesiredState.STOPPED &&
+        !box.pending
+      const opened =
+        stopped &&
+        (await this.isDraining(entityManager, box.runnerId)) &&
+        (await this.openMigrations(entityManager, [box])) > 0
+      return [box, previousBox, opened] as const
     })
 
+    if (openedMigration) this.eventEmitter.emit(BoxEvents.MIGRATION_OPENED, id)
     await this.invalidateLookupCacheOnUpdate(updatedBox, previousBox)
     this.emitUpdateEvents(updatedBox, previousBox, params.cause)
     await this.afterBoxWrite(updatedBox, previousBox)
     return updatedBox
+  }
+
+  private async isDraining(manager: EntityManager, runnerId?: string | null): Promise<boolean> {
+    if (!runnerId) return false
+    const runner = await manager.findOne(Runner, {
+      select: { draining: true },
+      where: { id: runnerId },
+      lock: { mode: 'pessimistic_read' },
+    })
+    return !!runner?.draining
   }
 
   /**
@@ -1114,6 +1171,9 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
 
         const raw = (result.raw as Box[])[0]
         if (!raw) return null
+        // Check the owner returned by the locked write, including a concurrent
+        // switch to B. Throwing rolls back the proxy intent and its timestamp.
+        if (await this.isDraining(entityManager, raw.runnerId)) throw new DrainStartConflict()
 
         // RETURNING * yields a plain pg row; hydrate it into a real Box so the
         // value honors the Promise<Box> contract and downstream consumers (the
@@ -1134,7 +1194,7 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
       // Lock wait exceeded lock_timeout: the row is being started/stopped
       // concurrently, so we lost the race. No-op — same semantics as a zero-row
       // match. Any other DB error propagates for the caller to handle.
-      if ((err as { code?: string }).code === PG_LOCK_TIMEOUT_CODE) {
+      if (err instanceof DrainStartConflict || (err as { code?: string }).code === PG_LOCK_TIMEOUT_CODE) {
         return null
       }
       throw err

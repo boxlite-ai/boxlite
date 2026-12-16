@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0
 
 import { Injectable, Logger, OnApplicationShutdown } from '@nestjs/common'
+import { OnEvent } from '@nestjs/event-emitter'
+import { BoxEvents } from '../constants/box-events.constants'
 import { Cron, CronExpression } from '@nestjs/schedule'
 import { DataSource, EntityManager, In, MoreThanOrEqual } from 'typeorm'
 import { setTimeout } from 'timers/promises'
@@ -23,9 +25,9 @@ import { BoxMigrationJobReceiver } from '../services/box-migration-job-receiver.
 import {
   canReceive,
   lockMigration,
-  MIGRATION_CAPABILITY,
+  exportBlockReason,
+  migrationTargets,
   restoreRequest,
-  supportsMigration,
 } from '../utils/runner-migration'
 
 interface Dispatch {
@@ -49,6 +51,13 @@ export class BoxMigrationManager implements TrackableJobExecutions, OnApplicatio
 
   async onApplicationShutdown() {
     while (this.activeJobs.size) await setTimeout(1000)
+  }
+
+  @OnEvent(BoxEvents.MIGRATION_OPENED)
+  @TrackJobExecution()
+  async submitStoppedBox(boxId: string) {
+    const row = await this.dataSource.getRepository(BoxMigration).findOneBy({ boxId, state: State.PENDING_EXPORT })
+    if (row && !row.activeJobId) await this.advance(row)
   }
 
   @Cron(CronExpression.EVERY_10_SECONDS, { name: 'box-migration-submit' })
@@ -106,14 +115,7 @@ export class BoxMigrationManager implements TrackableJobExecutions, OnApplicatio
     // opening the transaction, then recheck the chosen runner under its lock.
     let targetId = row.runnerId
     if (!row.activeJobId && !targetId && row.state === State.PENDING_IMPORT && row.box) {
-      const runners = await this.runnerService.findAvailableRunners({
-        regions: [row.box.region],
-        boxClass: row.box.class,
-        excludedRunnerIds: [row.sourceRunnerId],
-        requiresPrivileged: row.box.privileged,
-        requiredCapability: MIGRATION_CAPABILITY,
-        accepts: (runner) => canReceive(row.box, runner),
-      })
+      const runners = await this.runnerService.findAvailableRunners(migrationTargets(row.box))
       targetId = await this.chooseTarget(row, runners)
     }
     const next = await this.dataSource.transaction(async (em) => {
@@ -183,10 +185,8 @@ export class BoxMigrationManager implements TrackableJobExecutions, OnApplicatio
     }
     if (m.state === State.PENDING_EXPORT) {
       const prefix = this.config.get('checkpoint.archivePrefix')
-      if (box.volumes?.length || box.secrets?.length) m.blockReason = 'Box has attached volumes or secrets'
-      else if (!prefix) m.blockReason = 'Checkpoint archive storage is not configured'
-      else if (!supportsMigration(source)) m.blockReason = 'Source runner cannot capture a migration'
-      else {
+      m.blockReason = exportBlockReason(box, source, prefix)
+      if (!m.blockReason) {
         m.arcPath = `${prefix}migrations/${box.organizationId}/${m.operationId}/archive.boxlite`
         return { type: JobType.EXPORT_BOX, runnerId: m.sourceRunnerId, payload: { ...ref, arcPath: m.arcPath } }
       }

@@ -9,6 +9,23 @@ import { InjectRepository } from '@nestjs/typeorm'
 import { Not, Repository } from 'typeorm'
 
 import { Runner } from '../entities/runner.entity'
+import { Box } from '../entities/box.entity'
+import { BoxCheckpointState } from '../entities/box-checkpoint-state.entity'
+import { BoxMigration } from '../entities/box-migration.entity'
+import { BoxMigrationState } from '../enums/box-migration-state.enum'
+import { BoxCreationAdmission } from '../enums/box-creation-admission.enum'
+import { BoxState } from '../enums/box-state.enum'
+import { BoxDesiredState } from '../enums/box-desired-state.enum'
+import { JobType } from '../enums/job-type.enum'
+import { ResourceType } from '../enums/resource-type.enum'
+import { BoxConflictError } from '../errors/box-conflict.error'
+import { Context } from '../../common/context/context'
+import { PlatformReason } from '../../common/context/platform-reason.enum'
+import { TypedConfigService } from '../../config/typed-config.service'
+import { recordBoxRequested } from '../utils/box-business-event.util'
+import { canReceive, DRAIN_AFTER_SECONDS, exportBlockReason, migrationTargets } from '../utils/runner-migration'
+import { JobService } from './job.service'
+import { RunnerService } from './runner.service'
 import { RunnerState } from '../enums/runner-state.enum'
 import { BoxRepository } from '../repositories/box.repository'
 import { RedisLockProvider } from '../common/redis-lock.provider'
@@ -27,11 +44,8 @@ const MARKER_LOOP_LOCK_TTL_SECONDS = 120
 /**
  * Drives boxes off draining runners.
  *
- * This is the entry point of a migration and the only one that decides a box
- * should move; every later step reacts to the state this leaves behind. The
- * marking is a single conditional UPDATE rather than a read-then-write, so
- * concurrent starts and stops either land before it and disqualify the box, or
- * land after it and break the timestamp equality a later validity check reads.
+ * Stop completion registers migrations in its own transaction. This sweep
+ * catches Boxes already stopped when drain begins and retries after rollback.
  */
 @Injectable()
 export class BoxMigrationService {
@@ -42,14 +56,16 @@ export class BoxMigrationService {
     private readonly runnerRepository: Repository<Runner>,
     private readonly boxRepository: BoxRepository,
     private readonly redisLockProvider: RedisLockProvider,
+    private readonly runnerService: RunnerService,
+    private readonly jobService: JobService,
+    private readonly configService: TypedConfigService,
   ) {}
 
   @Cron(CronExpression.EVERY_MINUTE, { name: MARKER_LOOP })
   @LogExecution(MARKER_LOOP)
   @WithInstrumentation()
   private async markBoxesOnDrainingRunners(): Promise<void> {
-    // Two workers marking at once would be harmless — the UPDATE is idempotent
-    // and the second matches nothing — but it costs a full scan per worker.
+    // Share a scan across API replicas. Each write still checks the locked Box.
     if (!(await this.redisLockProvider.lock(MARKER_LOOP, MARKER_LOOP_LOCK_TTL_SECONDS))) {
       return
     }
@@ -64,13 +80,95 @@ export class BoxMigrationService {
       if (marked > 0) {
         this.logger.log(`Marked ${marked} parked boxes on ${runnerIds.length} draining runners for migration`)
       }
+      for (const box of await this.longRunningBoxes(runnerIds)) {
+        try {
+          await this.stopForDrain(box)
+        } catch (error) {
+          if (!(error instanceof BoxConflictError)) this.logger.error(`Could not stop Box ${box.id} for drain`, error)
+        }
+      }
     } catch (error) {
-      // Nothing here is half-done: the marking is one statement, so it either
-      // committed or it did not, and the next tick re-selects whatever is left.
       this.logger.error('Error marking boxes on draining runners for migration', error)
     } finally {
       await this.redisLockProvider.unlock(MARKER_LOOP)
     }
+  }
+
+  // The daily usage rollover closes and opens compute periods at the same
+  // instant. A gap, disk-only period or missing history cannot prove uptime.
+  private longRunningBoxes(runnerIds: string[]): Promise<Box[]> {
+    return this.runnerRepository.manager
+      .createQueryBuilder(Box, 'b')
+      .where('b.runnerId IN (:...runnerIds)', { runnerIds })
+      .andWhere("b.volumes = '[]'::jsonb AND b.secrets = '[]'::jsonb")
+      .andWhere({
+        state: BoxState.STARTED,
+        desiredState: BoxDesiredState.STARTED,
+        pending: false,
+        creationAdmission: BoxCreationAdmission.ADMITTED,
+      })
+      .andWhere(
+        `(
+        SELECT bool_or(p."endAt" IS NULL) AND
+          range_agg(tstzrange(p."startAt", p."endAt")) @> tstzrange(now() - :seconds * interval '1 second', now())
+        FROM (
+          SELECT "startAt", "endAt" FROM box_usage_periods
+          WHERE "boxId" = b.id AND "organizationId" = b."organizationId"::text AND cpu > 0
+          UNION ALL
+          SELECT "startAt", "endAt" FROM box_usage_periods_archive
+          WHERE "boxId" = b.id AND "organizationId" = b."organizationId"::text AND cpu > 0
+            AND "endAt" >= now() - :seconds * interval '1 second'
+        ) p
+      )`,
+        { seconds: DRAIN_AFTER_SECONDS },
+      )
+      .getMany()
+  }
+
+  private async stopForDrain(box: Box) {
+    const prefix = this.configService.get('checkpoint.archivePrefix')
+    if (!prefix) return
+    // Resolve candidates before taking the single transaction connection.
+    const [candidate] = await this.runnerService.findAvailableRunners(migrationTargets(box))
+    if (!candidate) return
+    const ctx = Context.platform(PlatformReason.RUNNER_DRAIN)
+    let jobId: string
+    const stopping = await this.boxRepository.updateWhere(box.id, {
+      whereCondition: {
+        runnerId: box.runnerId,
+        state: BoxState.STARTED,
+        desiredState: BoxDesiredState.STARTED,
+        pending: false,
+        creationAdmission: BoxCreationAdmission.ADMITTED,
+      },
+      updateData: { state: BoxState.STOPPING, desiredState: BoxDesiredState.STOPPED, pending: true },
+      cause: ctx,
+      onLocked: async (em, current) => {
+        if (current.updatedAt.getTime() !== box.updatedAt.getTime()) throw new BoxConflictError()
+        const lock = { mode: 'pessimistic_read' as const }
+        const source = await em.findOne(Runner, { where: { id: current.runnerId }, lock })
+        if (!source?.draining || exportBlockReason(current, source, prefix)) throw new BoxConflictError()
+        const target = await em.findOne(Runner, { where: { id: candidate.id }, lock })
+        if (
+          !target ||
+          !canReceive(current, target) ||
+          target.availabilityScore < this.configService.getOrThrow('runnerScore.thresholds.availability')
+        ) {
+          throw new BoxConflictError()
+        }
+        const checkpoint = await em.findOneBy(BoxCheckpointState, { boxId: current.id })
+        const migration = await em.findOneBy(BoxMigration, { boxId: current.id })
+        if (checkpoint?.activeJobId || (migration && migration.state !== BoxMigrationState.COMPLETED)) {
+          throw new BoxConflictError()
+        }
+        const job = await this.jobService.createJob(em, JobType.STOP_BOX, source.id, ResourceType.BOX, current.id, {
+          force: true,
+        })
+        jobId = job.id
+      },
+    })
+    await this.jobService.notifyRunner(box.runnerId, jobId)
+    recordBoxRequested('box.stop', stopping, ctx)
   }
 
   /**
