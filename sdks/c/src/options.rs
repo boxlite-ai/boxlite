@@ -308,6 +308,25 @@ pub unsafe extern "C" fn boxlite_options_add_network_allow(
     options_add_network_allow(opts, host)
 }
 
+/// Adds a destination exclusion. Pass NULL for host to initialize an empty list.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn boxlite_options_add_network_deny(
+    opts: *mut CBoxliteOptions,
+    host: *const c_char,
+) {
+    if opts.is_null() {
+        return;
+    }
+    unsafe {
+        mark_checkpoint_override(opts);
+        let rules = (*opts).options.deny_net.get_or_insert_default();
+        if !host.is_null() {
+            // Preserve invalid input as a rule that validation will reject.
+            rules.push(c_str_to_string(host).unwrap_or_default());
+        }
+    }
+}
+
 /// Enables exposed services subject to each tunnel's access policy.
 /// Mirrors `boxlite_options_set_network_enabled` for the inbound direction.
 #[unsafe(no_mangle)]

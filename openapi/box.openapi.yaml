@@ -4219,17 +4219,27 @@ components:
             `enabled` allows guest networking. `disabled` removes the guest network interface.
         allow_net:
           type: array
+          maxItems: 64
           items:
             type: string
           description: |
             Optional outbound allowlist used only when `mode=enabled`.
-            Empty or omitted means full outbound access.
-            Supports hostnames, wildcard hostnames, IPs, and CIDRs.
+            An empty or omitted list permits destinations outside deny_net.
+            Accepts hosts, wildcard hosts, IPs and CIDRs with optional destination ports.
             A host matched by a configured secret is additionally reachable on
             port 443 without a rule of its own, so this is not the only egress
             gate. That connection is dialed by name, and under a non-empty
             list an answer in a private, loopback or CGNAT range is refused
             unless an IP or CIDR rule covers it.
+        deny_net:
+          type: array
+          maxItems: 64
+          items:
+            type: string
+          description: |
+            Denials override allows and secret grants for new flows. Both lists
+            accept up to 64 entries. On PUT include existing denials or send
+            an empty array to clear them. Omitting a saved nonempty list fails.
 
     InboundNetworkSpec:
       type: object

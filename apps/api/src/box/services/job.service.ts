@@ -15,7 +15,8 @@ import {
 import { JobConflictError } from '../errors/job-conflict.error'
 import { BoxConflictError } from '../errors/box-conflict.error'
 import { InjectRepository } from '@nestjs/typeorm'
-import { Repository, LessThan, MoreThan, In, EntityManager } from 'typeorm'
+import { Repository, LessThan, MoreThan, In, EntityManager, Raw } from 'typeorm'
+import { EXTENDED_OUTBOUND, extendedOutboundSql, hasExtendedOutbound } from '../utils/extended-outbound'
 import { Box } from '../entities/box.entity'
 import { Job } from '../entities/job.entity'
 import { JobDto, JobStatus, JobType, ResourceType } from '../dto/job.dto'
@@ -38,6 +39,14 @@ import { isUUID } from 'class-validator'
 const REDIS_BLOCKING_COMMAND_TIMEOUT_BUFFER_MS = 3_000
 
 const DEFAULT_STALE_TIMEOUT_MINUTES = 10
+
+function canExpire(job: Job, threshold: Date): boolean {
+  if (job.updatedAt >= threshold) return false
+  const restricted = hasExtendedOutbound(job)
+  if (job.status === JobStatus.PENDING) return restricted
+  if (job.status !== JobStatus.IN_PROGRESS) return false
+  return !restricted || job.directDispatching || (job.type !== JobType.START_BOX && job.type !== JobType.CREATE_BOX)
+}
 export const JOB_STATUS_BATCH_MAX_WAIT_MS = 5
 export const JOB_STATUS_BATCH_MAX_SIZE = 32
 
@@ -334,6 +343,16 @@ export class JobService implements OnModuleDestroy {
     return this.jobRepository.findOneBy({ id: jobId })
   }
 
+  async ownsStartup(job: Job): Promise<boolean> {
+    if (job.status !== JobStatus.IN_PROGRESS || (job.type !== JobType.START_BOX && job.type !== JobType.CREATE_BOX))
+      return true
+    return this.jobRepository.manager.existsBy(Box, {
+      id: job.resourceId,
+      runnerId: job.runnerId,
+      desiredState: BoxDesiredState.STARTED,
+    })
+  }
+
   async pollJobs(
     runnerId: string,
     limit = 10,
@@ -464,6 +483,7 @@ export class JobService implements OnModuleDestroy {
     status: JobStatus,
     errorMessage?: string,
     resultMetadata?: string,
+    expiredBefore?: Date,
   ): Promise<Job> {
     // Captured inside the transaction for the dispatch decision after it
     // commits: a callback repeating the locked status is a redelivery.
@@ -476,6 +496,9 @@ export class JobService implements OnModuleDestroy {
       if (!job) {
         throw new NotFoundException(`Job with ID ${jobId} not found`)
       }
+
+      // A poll or direct acknowledgement may have won after the sweep read the row.
+      if (expiredBefore && !canExpire(job, expiredBefore)) return job
 
       if (!this.isValidStatusTransition(job.status, status)) {
         throw new ConflictException(`Invalid job status transition from ${job.status} to ${status} for job ${jobId}`)
@@ -525,6 +548,7 @@ export class JobService implements OnModuleDestroy {
       status === JobStatus.FAILED && updatedJob.type === JobType.CREATE_BOX && previousStatus === status
     if (
       (status === JobStatus.COMPLETED || status === JobStatus.FAILED) &&
+      previousStatus !== undefined &&
       (previousStatus !== status || createBoxFailureRedelivery)
     ) {
       // Fire and forget - don't block the response
@@ -762,11 +786,18 @@ export class JobService implements OnModuleDestroy {
            SELECT j.id, j.status
            FROM job AS j
            JOIN input AS v ON j.id=v."jobId" AND j."runnerId"=v."runnerId"
+           WHERE CASE WHEN j.status = 'IN_PROGRESS' AND j.type IN ('CREATE_BOX','START_BOX') AND ${extendedOutboundSql('j.payload')}
+             THEN EXISTS (SELECT 1 FROM box AS b WHERE b.id=j."resourceId" AND b."runnerId"=j."runnerId"
+               AND b."desiredState"='started' FOR SHARE)
+             ELSE true END
            ORDER BY j.id
-           FOR UPDATE
+           FOR UPDATE OF j
          )
          UPDATE job AS j
          SET status=v.status,
+             "directDispatching"=CASE
+               WHEN v.status='IN_PROGRESS' AND j."directDispatching" AND ${extendedOutboundSql('j.payload')}
+               THEN false ELSE j."directDispatching" END,
              "errorMessage"=COALESCE(v."errorMessage", j."errorMessage"),
              "resultMetadata"=COALESCE(v."resultMetadata", j."resultMetadata"),
              "startedAt"=CASE
@@ -800,7 +831,8 @@ export class JobService implements OnModuleDestroy {
            AND j."runnerId"=v."runnerId"
            AND (
              p.status=v.status
-             OR (p.status='PENDING' AND v.status IN ('IN_PROGRESS', 'FAILED'))
+             OR (p.status='PENDING' AND v.status IN ('IN_PROGRESS', 'FAILED')
+                 AND NOT ${extendedOutboundSql('j.payload')})
              OR (p.status='IN_PROGRESS' AND v.status IN ('COMPLETED', 'FAILED'))
            )
          RETURNING j.*, p.status AS "previousStatus"`,
@@ -927,6 +959,7 @@ export class JobService implements OnModuleDestroy {
     page = 1,
     limit = 100,
     afterId?: string,
+    capabilities: string[] = [],
   ): Promise<PaginatedList<JobDto>> {
     // IN_PROGRESS is only listed for the startup recovery replay (the poll
     // claims through PENDING). A direct dispatch whose POST may still be in
@@ -949,6 +982,9 @@ export class JobService implements OnModuleDestroy {
         ...(status && { status }),
         ...(afterId && { id: MoreThan(afterId) }),
         ...(recoveryListing && { directDispatching: false }),
+        ...(!capabilities.includes(EXTENDED_OUTBOUND) && {
+          payload: Raw(() => `NOT ${extendedOutboundSql('"payload"')}`),
+        }),
       },
       order: afterId ? { id: 'ASC' } : { createdAt: 'DESC' },
       skip: afterId ? 0 : (page - 1) * limit,
@@ -1051,9 +1087,23 @@ export class JobService implements OnModuleDestroy {
           status: JobStatus.IN_PROGRESS,
           type: In(Object.values(JobType)),
           updatedAt: LessThan(threshold),
+          payload: Raw(
+            () =>
+              `NOT (${extendedOutboundSql('"payload"')} AND "type" IN ('CREATE_BOX','START_BOX') AND NOT "directDispatching")`,
+          ),
         },
         take: 500,
       })
+      const pending = await this.jobRepository.find({
+        where: {
+          status: JobStatus.PENDING,
+          payload: Raw(() => extendedOutboundSql('"payload"')),
+          updatedAt: LessThan(threshold),
+        },
+        order: { updatedAt: 'ASC', id: 'ASC' },
+        take: 500,
+      })
+      staleJobs.push(...pending)
 
       if (staleJobs.length === 0) {
         return
@@ -1069,6 +1119,8 @@ export class JobService implements OnModuleDestroy {
             job.id,
             JobStatus.FAILED,
             `Job timed out - no update received for ${DEFAULT_STALE_TIMEOUT_MINUTES} minutes`,
+            undefined,
+            threshold,
           )
 
           this.logger.warn(
@@ -1119,16 +1171,19 @@ export class JobService implements OnModuleDestroy {
     // that can honor them.
     const gatedBoxIds = await this.boxIdsRequiringVolumeMountOptions(pending)
     const declaresMountOptions = declaredCapabilities.includes(VOLUME_MOUNT_OPTIONS_CAPABILITY)
-    const eligibleJobs = pending.filter(
+    const mountEligible = pending.filter(
       (job) => job.resourceType !== ResourceType.BOX || !gatedBoxIds.has(job.resourceId) || declaresMountOptions,
     )
-    if (eligibleJobs.length < pending.length) {
+    if (mountEligible.length < pending.length) {
       this.logger.warn(
         `Runner ${runnerId} polled without ${VOLUME_MOUNT_OPTIONS_CAPABILITY}; ${
-          pending.length - eligibleJobs.length
+          pending.length - mountEligible.length
         } mount-options job(s) stay pending`,
       )
     }
+    const eligibleJobs = declaredCapabilities.includes(EXTENDED_OUTBOUND)
+      ? mountEligible
+      : mountEligible.filter((job) => !hasExtendedOutbound(job))
     const claimableJobs = eligibleJobs.slice(0, limit)
     if (claimableJobs.length === 0) {
       return []

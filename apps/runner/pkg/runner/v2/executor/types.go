@@ -5,6 +5,8 @@
 
 package executor
 
+import "github.com/boxlite-ai/runner/pkg/api/dto"
+
 type StartBoxPayload struct {
 	AuthToken *string           `json:"authToken,omitempty"`
 	Metadata  map[string]string `json:"metadata,omitempty"`
@@ -15,7 +17,8 @@ type StartBoxPayload struct {
 // addresses the object the first delivery used, and the key the control plane
 // recorded in box.migrate.arcPath is the key the runner acted on.
 type MigrateArchivePayload struct {
-	ArcPath string `json:"arcPath"`
+	Outbound *dto.OutboundNetworkPolicy `json:"outbound"`
+	ArcPath  string                     `json:"arcPath"`
 }
 
 // MigrateArchiveResult reports the archive the job left in the object store.

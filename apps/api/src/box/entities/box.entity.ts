@@ -189,10 +189,15 @@ export class Box {
   @Column({ type: 'boolean', default: true })
   outboundEnabled = true
 
-  // Egress allowlist entries (hosts, wildcards, IPs, CIDRs). Null means full
-  // egress while outbound is enabled; it is irrelevant otherwise.
+  // An empty allow list permits destinations outside the deny list when enabled.
   @Column({ type: 'text', array: true, nullable: true })
   outboundAllowNet?: string[] | null
+
+  @Column({ type: 'text', array: true, nullable: true })
+  outboundDenyNet?: string[] | null
+
+  @Column({ type: 'timestamptz', precision: 3, nullable: true })
+  warmPolicyClaimedAt?: Date | null
 
   @Column('jsonb', { nullable: true })
   labels: { [key: string]: string }

@@ -70,7 +70,11 @@ func (s *Service) Start(ctx, intake context.Context) {
 	}
 	for _, id := range ids {
 		job, err := readStartup(intake, s.log, func(attempt context.Context) (*apiclient.Job, *http.Response, error) {
-			job, response, err := s.client.JobsAPI.GetJob(attempt, id).Execute()
+			req := s.client.JobsAPI.GetJob(attempt, id)
+			if len(s.capabilities) > 0 {
+				req = req.Capabilities(strings.Join(s.capabilities, ","))
+			}
+			job, response, err := req.Execute()
 			if response != nil && response.StatusCode == http.StatusNotFound {
 				return nil, response, nil
 			}
@@ -93,6 +97,11 @@ func (s *Service) Start(ctx, intake context.Context) {
 		// Receiving the response orders the API's claim before our exit. A batch
 		// returned after intake closed belongs to the next runner's startup scan.
 		if intake.Err() != nil {
+			for i := range jobs {
+				if err := s.executor.HandoffStartup(&jobs[i]); err != nil {
+					s.log.ErrorContext(ctx, "Cannot save startup handoff", "job_id", jobs[i].Id, "error", err)
+				}
+			}
 			if err != nil {
 				s.log.WarnContext(ctx, "Final job poll failed during shutdown", "error", err)
 			}
@@ -122,8 +131,12 @@ func (s *Service) listStartupJobs(ctx context.Context) ([]string, error) {
 	var ids []string
 	for {
 		page, err := readStartup(ctx, s.log, func(attempt context.Context) (*apiclient.PaginatedJobs, *http.Response, error) {
-			page, response, err := s.client.JobsAPI.ListJobs(attempt).
-				Status(apiclient.JOBSTATUS_IN_PROGRESS).AfterId(cursor).Limit(pageSize).Execute()
+			req := s.client.JobsAPI.ListJobs(attempt).
+				Status(apiclient.JOBSTATUS_IN_PROGRESS).AfterId(cursor).Limit(pageSize)
+			if len(s.capabilities) > 0 {
+				req = req.Capabilities(strings.Join(s.capabilities, ","))
+			}
+			page, response, err := req.Execute()
 			if err == nil && page == nil {
 				return nil, response, fmt.Errorf("empty startup job page")
 			}

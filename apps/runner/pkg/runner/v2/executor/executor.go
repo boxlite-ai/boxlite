@@ -249,6 +249,14 @@ func (e *Executor) execute(ctx context.Context, job *apiclient.Job, directEntry 
 
 	jobLog.InfoContext(ctx, "Executing job")
 
+	if policy := startupPolicy(job); policy != nil {
+		defer func() { job.Payload = nil }()
+		if err := e.runStartup(ctx, job, policy, directEntry); err != nil {
+			jobLog.ErrorContext(ctx, "Extended startup awaiting reconciliation", "error", err)
+		}
+		return
+	}
+
 	// Execute the job based on type
 	resultMetadata, err := e.executeJob(ctx, job)
 
@@ -307,6 +315,10 @@ func (e *Executor) executeJob(ctx context.Context, job *apiclient.Job) (any, err
 		unlock := e.lockBox(job.ResourceId)
 		defer unlock()
 	}
+	return e.dispatchJob(ctx, job)
+}
+
+func (e *Executor) dispatchJob(ctx context.Context, job *apiclient.Job) (any, error) {
 	// Create a span for the job execution
 	tracer := otel.Tracer("runner")
 	ctx, span := tracer.Start(ctx, fmt.Sprintf("execute_%s", job.GetType()),

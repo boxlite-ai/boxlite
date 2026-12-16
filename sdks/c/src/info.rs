@@ -90,6 +90,10 @@ pub struct CNetworkInfo {
     pub published_ports: *mut CPublishedPortList,
     pub outbound: COutboundNetworkInfo,
     pub inbound: CInboundNetworkInfo,
+    /// Owned outbound exclusions. A present empty list marks extended allows.
+    pub deny_net: *mut *mut c_char,
+    pub deny_net_count: c_int,
+    pub deny_net_present: bool,
 }
 
 #[repr(C)]
@@ -247,6 +251,15 @@ impl CNetworkInfo {
             .unwrap_or(ptr::null_mut());
 
         let outbound = COutboundNetworkInfo::from_outbound(&network.outbound);
+        let (deny_net, deny_net_count) = into_raw_slice(
+            network
+                .outbound
+                .deny_net
+                .iter()
+                .flatten()
+                .map(|h| to_c_str(h))
+                .collect(),
+        );
         Self {
             // Aliases of `outbound`, kept for pre-split callers. Ownership
             // stays with `outbound`.
@@ -256,6 +269,9 @@ impl CNetworkInfo {
             published_ports,
             outbound,
             inbound: CInboundNetworkInfo::from_inbound(&network.inbound),
+            deny_net,
+            deny_net_count,
+            deny_net_present: network.outbound.deny_net.is_some(),
         }
     }
 }
@@ -302,6 +318,7 @@ pub(crate) unsafe fn free_network_info(network: *mut CNetworkInfo) {
     unsafe {
         let network = Box::from_raw(network);
         free_allow_net(network.outbound.allow_net, network.outbound.allow_net_count);
+        free_allow_net(network.deny_net, network.deny_net_count);
         free_allow_net(network.inbound.allow_net, network.inbound.allow_net_count);
         free_published_port_list(network.published_ports);
     }
@@ -708,7 +725,7 @@ mod tests {
 
         let network = NonNull::new(network_to_c_ptr(&Some(NetworkInfo::new(
             OutboundNetworkInfo {
-                deny_net: Vec::new(),
+                deny_net: None,
                 mode: NetworkMode::Enabled,
                 allow_net: vec!["api.example.com".to_string()],
             },
@@ -751,7 +768,7 @@ mod tests {
 
         let unresolved = NonNull::new(network_to_c_ptr(&Some(NetworkInfo::new(
             OutboundNetworkInfo {
-                deny_net: Vec::new(),
+                deny_net: None,
                 mode: NetworkMode::Enabled,
                 allow_net: vec!["api.example.com".to_string()],
             },
@@ -784,7 +801,7 @@ mod tests {
 
         let resolved_empty = NonNull::new(network_to_c_ptr(&Some(NetworkInfo::new(
             OutboundNetworkInfo {
-                deny_net: Vec::new(),
+                deny_net: None,
                 mode: NetworkMode::Disabled,
                 allow_net: Vec::new(),
             },
@@ -808,7 +825,7 @@ mod tests {
 
         let resolved = NonNull::new(network_to_c_ptr(&Some(NetworkInfo::new(
             OutboundNetworkInfo {
-                deny_net: Vec::new(),
+                deny_net: None,
                 mode: NetworkMode::Enabled,
                 allow_net: Vec::new(),
             },

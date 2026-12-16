@@ -29,6 +29,7 @@ export type CheckpointEnvironment = Pick<
   | 'inboundEnabled'
   | 'outboundEnabled'
   | 'outboundAllowNet'
+  | 'outboundDenyNet'
   | 'autoStop'
   | 'autoDelete'
   | 'autoResume'

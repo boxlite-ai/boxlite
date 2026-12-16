@@ -161,10 +161,7 @@ async fn check_details(bx: &BoxImpl, expected: &OutboundNetworkConfig) {
         let details = info.network.unwrap().outbound;
         assert_eq!(details.mode, expected.mode);
         assert_eq!(details.allow_net, expected.allow_net);
-        assert_eq!(
-            details.deny_net,
-            expected.deny_net.clone().unwrap_or_default()
-        );
+        assert_eq!(details.deny_net, expected.deny_net.clone());
     }
 }
 

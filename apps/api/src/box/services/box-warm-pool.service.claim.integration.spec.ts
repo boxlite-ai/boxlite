@@ -5,6 +5,7 @@
 
 import { randomUUID } from 'node:crypto'
 import { DataSource, Repository } from 'typeorm'
+import { AddBoxExtendedOutbound1797426000000 } from '../../migrations/pre-deploy/1797426000000-add-box-extended-outbound-migration'
 import { CustomNamingStrategy } from '../../common/utils/naming-strategy.util'
 import { BOX_WARM_POOL_UNASSIGNED_ORGANIZATION } from '../constants/box.constants'
 import { Box } from '../entities/box.entity'
@@ -43,6 +44,7 @@ describeIfDatabase.each([2, 0.5])('BoxWarmPoolService.fetchWarmPoolBox (Postgres
   let dataSource: DataSource
   let boxes: Repository<Box>
   let warmPools: Repository<WarmPool>
+  let repository: BoxRepository
   let runners: Repository<Runner>
   let service: BoxWarmPoolService
   let ownsSchema = false
@@ -67,23 +69,35 @@ describeIfDatabase.each([2, 0.5])('BoxWarmPoolService.fetchWarmPoolBox (Postgres
     await dataSource.query(`CREATE SCHEMA "${schemaName}"`)
     ownsSchema = true
     await dataSource.synchronize()
+    // Exercise the production constraint, including older claim writers
+    // that know only about the organization column.
+    await dataSource.transaction(async (manager) => {
+      const migration = new AddBoxExtendedOutbound1797426000000()
+      await manager.query('ALTER TABLE "box" DROP COLUMN "warmPolicyClaimedAt", DROP COLUMN "outboundDenyNet"')
+      const runner = manager.queryRunner
+      if (!runner) throw new Error('Missing transaction runner')
+      await migration.up(runner)
+      await migration.down(runner)
+      await migration.up(runner)
+    })
 
     boxes = dataSource.getRepository(Box)
     warmPools = dataSource.getRepository(WarmPool)
     runners = dataSource.getRepository(Runner)
 
+    repository = new BoxRepository(
+      dataSource,
+      { emit: jest.fn() } as never,
+      {
+        invalidate: jest.fn(),
+        invalidateAndWait: jest.fn().mockResolvedValue(undefined),
+        invalidateOrgId: jest.fn(),
+        invalidateAuthToken: jest.fn(),
+      } as never,
+    )
     service = new BoxWarmPoolService(
       warmPools,
-      new BoxRepository(
-        dataSource,
-        { emit: jest.fn() } as never,
-        {
-          invalidate: jest.fn(),
-          invalidateAndWait: jest.fn().mockResolvedValue(undefined),
-          invalidateOrgId: jest.fn(),
-          invalidateAuthToken: jest.fn(),
-        } as never,
-      ),
+      repository,
       runners,
       { lock: jest.fn().mockResolvedValue(true), unlock: jest.fn() } as never,
       {
@@ -175,6 +189,51 @@ describeIfDatabase.each([2, 0.5])('BoxWarmPoolService.fetchWarmPoolBox (Postgres
     })
 
     await expect(fetchFor(0)).resolves.toBeNull()
+  })
+
+  it('reserves a single policy writer and excludes the box until retirement', async () => {
+    await insertPool(0)
+    const id = await insertWarmBox(0)
+    const results = await Promise.allSettled([service.reservePolicy(id, runnerId), service.reservePolicy(id, runnerId)])
+    expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1)
+    const stamp = (await boxes.findOneByOrFail({ id })).warmPolicyClaimedAt
+    if (!stamp) throw new Error('Missing policy reservation')
+    await expect(fetchFor(0)).resolves.toBeNull()
+    await service.retirePolicy(id, runnerId, new Date(stamp.getTime() + 1))
+    expect((await boxes.findOneByOrFail({ id })).pending).toBe(false)
+    await service.retirePolicy(id, runnerId, stamp)
+    expect((await boxes.findOneByOrFail({ id })).desiredState).toBe(BoxDesiredState.DESTROYED)
+  })
+
+  it('transfers the policy with ownership only once and only for the reserved runner', async () => {
+    const id = await insertWarmBox(0)
+    const policyStamp = await service.reservePolicy(id, runnerId)
+    const whereLifecycle = { state: BoxState.STARTED, desiredState: BoxDesiredState.STARTED, pending: false }
+    const updateData = { organizationId: randomUUID(), outboundDenyNet: ['example.org:443'], warmPolicyClaimedAt: null }
+    const claim = (runnerId: string, stamp?: Date) =>
+      repository.update(id, {
+        whereOrganizationId: BOX_WARM_POOL_UNASSIGNED_ORGANIZATION,
+        whereLifecycle: { ...whereLifecycle, runnerId, policyStamp: stamp },
+        updateData,
+      })
+    await expect(boxes.update(id, { organizationId: randomUUID() })).rejects.toThrow('warm_policy_unassigned')
+    await expect(claim(runnerId)).rejects.toThrow()
+    await expect(claim(randomUUID(), policyStamp)).rejects.toThrow()
+    await expect(claim(runnerId, policyStamp)).resolves.toMatchObject(updateData)
+    await service.retirePolicy(id, runnerId, policyStamp)
+    expect(await boxes.findOneByOrFail({ id })).toMatchObject({ ...updateData, ...whereLifecycle })
+  })
+
+  it('retires an abandoned handoff after one minute without assigning the machine', async () => {
+    const id = await insertWarmBox(0)
+    await service.reservePolicy(id, runnerId)
+    await boxes.update(id, { warmPolicyClaimedAt: new Date(Date.now() - 65_000) })
+    await service.warmPoolCheck()
+    expect(await boxes.findOneByOrFail({ id })).toMatchObject({
+      desiredState: BoxDesiredState.DESTROYED,
+      pending: true,
+      organizationId: BOX_WARM_POOL_UNASSIGNED_ORGANIZATION,
+    })
   })
 
   it('hands over the box whose gpu count the request asked for', async () => {

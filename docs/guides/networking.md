@@ -135,12 +135,24 @@ boxlite start mybox
 outbound with an empty list and disabled inbound. Creation with `--network
 disabled` cannot include rules because it provisions no NIC.
 
-Creation and updates accept the same rules: hostnames, `*.` wildcard hostnames,
-IPv4 addresses and IPv4 CIDRs, with surrounding spaces trimmed. Both reject
-anything else, such as `''`, `example.com:443` or `a.com,b.com`, so every saved
-list can be re-sent as an update. Start and import do not recheck rules, so boxes and archives saved by
-older releases keep working; replace such a list with a valid one before
-updating it.
+Creation and updates accept hostnames, wildcard subdomains, IPs and CIDRs
+with optional destination ports. Send one rule per entry, for example
+`example.com:443` or `[2001:db8::1]:443`. Empty entries and comma-separated
+rules are invalid.
+
+Cloud requires a v2 Runner advertising `extended-outbound` for denies,
+ports, IPv6 rules or more than ten allows. When a warm Box is assigned,
+the Runner applies the policy before delivery. Connections already
+established during warmup can continue.
+
+Use `network.outbound.deny_net` on REST creation and `deny_net` alongside
+`mode` and `allow_net` on PUT. Read the current lists from Box details.
+Send `[]` to clear denials explicitly.
+
+Dashboard versions that read only the allowlist can label a deny-only
+Box unrestricted. Check the REST response before editing. The reference
+server rejects extended rules, and Python and Node clients that expose
+only allowlists cannot display the full policy.
 
 ### Update paths
 
@@ -171,7 +183,7 @@ This blocks fresh TCP and UDP flows to port 443 at that address, while permittin
 With an empty allowlist the deny list still applies.
 
 Use `Some(vec![])` to clear denies. Omitting the field during an update fails if saved or live denies exist or the network state is uncertain.
-When constructing Rust structs explicitly, use `None` for omitted creation or update denies and an empty vector for `OutboundNetworkInfo.deny_net` when there are none.
+When constructing Rust structs explicitly, use `None` for omitted creation or update denies and handle both `None` and `Some(vec![])` when reading `OutboundNetworkInfo.deny_net`.
 
 Each list accepts up to 64 entries, counting duplicates. Specify an address, CIDR, ASCII hostname or subdomain wildcard such as `*.example.org`.
 An optional port ranges from 1 to 65535.

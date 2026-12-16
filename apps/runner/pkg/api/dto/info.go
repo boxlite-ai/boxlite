@@ -5,6 +5,7 @@
 package dto
 
 const (
+	ExtendedOutboundCapability   = "extended-outbound"
 	VolumeMountOptionsCapability = "volume-mount-options"
 	SyncExecCapability           = "sync-exec"
 )
@@ -17,7 +18,7 @@ const DirectCreateCapability = "direct-create-v1"
 // in, so the first heartbeat after an upgrade already advertises them — and a
 // rolled-back binary stops advertising on its first poll and heartbeat alike.
 func CompiledCapabilities() []string {
-	return []string{"filestore", DirectCreateCapability, VolumeMountOptionsCapability, SyncExecCapability}
+	return []string{"filestore", DirectCreateCapability, VolumeMountOptionsCapability, SyncExecCapability, ExtendedOutboundCapability}
 }
 
 type RunnerMetrics struct {

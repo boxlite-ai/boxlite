@@ -29,6 +29,11 @@ func (c *Client) nativeBoxInfo(ctx context.Context, target string) (*sdk.BoxInfo
 	return info, err
 }
 
+// SavedBoxInfo reads the published target, including policy edits saved after creation.
+func (c *Client) SavedBoxInfo(ctx context.Context, target string) (*sdk.BoxInfo, error) {
+	return c.nativeBoxInfo(ctx, target)
+}
+
 func (c *Client) listPublicBoxes(ctx context.Context) ([]sdk.BoxInfo, error) {
 	boxes, err := c.runtime.ListInfo(ctx)
 	if err != nil || c.homeDir == "" {

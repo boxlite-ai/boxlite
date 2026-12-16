@@ -52,6 +52,7 @@ describeIfDatabase('JobService.updateRunnerJobStatus (integration, real Postgres
     await dataSource.query(`CREATE SCHEMA "${schemaName}"`)
     ownsSchema = true
     await dataSource.synchronize()
+    await dataSource.query('CREATE TABLE box (id text PRIMARY KEY, "runnerId" text, "desiredState" text)')
     repository = dataSource.getRepository(Job)
     service = new JobService(repository, {} as any, {} as any, jobStateHandlerService as any)
   })
@@ -95,8 +96,54 @@ describeIfDatabase('JobService.updateRunnerJobStatus (integration, real Postgres
     job.completedAt =
       status === JobStatus.COMPLETED || status === JobStatus.FAILED ? new Date('2026-08-10T10:01:00.000Z') : null
     await repository.insert(job)
+    await dataSource.query('INSERT INTO box VALUES ($1, $2, $3)', [job.resourceId, runnerId, 'started'])
     return job
   }
+
+  const extended = JSON.stringify({ outbound: { mode: 'enabled', allow_net: [], deny_net: ['example.com'] } })
+
+  it('rejects a late extended startup callback after reassignment', async () => {
+    const job = await insertJob(JobStatus.IN_PROGRESS, extended)
+    await dataSource.query('UPDATE box SET "runnerId" = $1 WHERE id = $2', ['other', job.resourceId])
+    await expect(updateRunnerJobStatus(service, job.id, runnerId, JobStatus.COMPLETED)).rejects.toThrow()
+    expect((await repository.findOneByOrFail({ id: job.id })).status).toBe(JobStatus.IN_PROGRESS)
+  })
+
+  it('does not expose an extended job on an old worker startup page', async () => {
+    const ordinary = await insertJob(JobStatus.IN_PROGRESS)
+    await insertJob(JobStatus.IN_PROGRESS, extended)
+    const page = await service.findJobsForRunner(runnerId, JobStatus.IN_PROGRESS, 1, 1)
+    expect(page.total).toBe(1)
+    expect(page.items.map(({ id }) => id)).toEqual([ordinary.id])
+  })
+
+  it('does not let a status callback claim a pending extended job', async () => {
+    const job = await insertJob(JobStatus.PENDING, extended)
+    await expect(updateRunnerJobStatus(service, job.id, runnerId, JobStatus.IN_PROGRESS)).rejects.toThrow()
+    expect((await repository.findOneByOrFail({ id: job.id })).status).toBe(JobStatus.PENDING)
+  })
+
+  it('clears direct dispatch only when the extended worker acknowledges execution', async () => {
+    const job = await insertJob(JobStatus.IN_PROGRESS, extended)
+    await repository.update(job.id, { directDispatching: true })
+    await updateRunnerJobStatus(service, job.id, runnerId, JobStatus.IN_PROGRESS)
+    expect((await repository.findOneByOrFail({ id: job.id })).directDispatching).toBe(false)
+  })
+
+  it('expires an interrupted direct dispatch but preserves acknowledged extended work', async () => {
+    const claimed = await insertJob(JobStatus.IN_PROGRESS, extended)
+    const dispatch = await insertJob(JobStatus.IN_PROGRESS, extended)
+    const pending = await insertJob(JobStatus.PENDING, extended)
+    const old = new Date(Date.now() - 60 * 60_000)
+    await repository.update(dispatch.id, { directDispatching: true, updatedAt: old })
+    await repository.update(claimed.id, { updatedAt: old })
+    await repository.update(pending.id, { updatedAt: old, createdAt: old })
+    await service.handleStaleJobs()
+    expect((await repository.findOneByOrFail({ id: dispatch.id })).status).toBe(JobStatus.FAILED)
+    expect((await repository.findOneByOrFail({ id: claimed.id })).status).toBe(JobStatus.IN_PROGRESS)
+    expect((await repository.findOneByOrFail({ id: pending.id })).status).toBe(JobStatus.FAILED)
+    await expect(updateRunnerJobStatus(service, dispatch.id, runnerId, JobStatus.IN_PROGRESS)).rejects.toThrow()
+  })
 
   it.each([
     [JobStatus.PENDING, JobStatus.FAILED],

@@ -811,11 +811,7 @@ impl BoxNetworkBackend for RestBox {
     }
 
     async fn update_outbound(&self, config: OutboundNetworkConfig) -> BoxliteResult<()> {
-        if config.deny_net.is_some() || config.needs_extended_storage() {
-            return Err(BoxliteError::Unsupported(
-                "extended outbound rules require a local runtime".into(),
-            ));
-        }
+        config.validate()?;
         self.client
             .put_no_content(
                 &format!("/boxes/{}/network/outbound", self.box_id_str()),
@@ -1983,22 +1979,22 @@ mod tests {
     type SharedState = Arc<Mutex<ServerState>>;
 
     #[tokio::test]
-    async fn outbound_extended_updates_fail_before_rest_dispatch() {
+    async fn outbound_invalid_updates_fail_before_rest_dispatch() {
         use crate::runtime::options::OutboundNetworkConfig;
         let handle = crate::litebox::NetworkHandle::new(Arc::new(rest_box_for(1, "policy-box")));
         for policy in [
             OutboundNetworkConfig {
-                deny_net: Some(vec!["example.com".into()]),
+                deny_net: Some(vec!["example.com:0".into()]),
                 ..Default::default()
             },
             OutboundNetworkConfig {
-                allow_net: vec!["example.com:443".into()],
+                allow_net: vec!["example.com:65536".into()],
                 ..Default::default()
             },
         ] {
             assert!(matches!(
                 handle.update_outbound(policy).await,
-                Err(BoxliteError::Unsupported(_))
+                Err(BoxliteError::InvalidArgument(_))
             ));
         }
     }
@@ -2010,7 +2006,7 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let server = tokio::spawn(async move {
             let mut requests = Vec::new();
-            for status in [200, 200, 400] {
+            for status in [200, 200, 200, 200, 400] {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 // Read exactly through the header so no body bytes get discarded.
                 let mut header = Vec::new();
@@ -2018,6 +2014,11 @@ mod tests {
                     header.push(stream.read_u8().await.unwrap());
                 }
                 let header = String::from_utf8(header).unwrap();
+                assert!(
+                    header
+                        .lines()
+                        .any(|line| line.eq_ignore_ascii_case("content-type: application/json"))
+                );
                 let length: usize = header
                     .lines()
                     .find_map(|line| {
@@ -2057,6 +2058,15 @@ mod tests {
             })
             .await
             .unwrap();
+        for deny_net in [vec!["example.com:443".to_string()], vec![]] {
+            handle
+                .update_outbound(OutboundNetworkConfig {
+                    deny_net: Some(deny_net),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+        }
         let error = handle
             .update_outbound(OutboundNetworkConfig::default())
             .await
@@ -2080,9 +2090,17 @@ mod tests {
             serde_json::json!({"mode":"enabled","allow_net":["example.com"]})
         );
         assert_eq!(
-            requests[2].1,
+            requests[4].1,
             serde_json::json!({"mode":"enabled","allow_net":[]})
         );
+        assert_eq!(
+            requests[2].1["deny_net"],
+            serde_json::json!(["example.com:443"])
+        );
+        assert_eq!(requests[3].1["deny_net"], serde_json::json!([]));
+        for request in &requests[2..=3] {
+            assert_eq!(request.0, requests[1].0);
+        }
     }
 
     /// Read the first HTTP request line + headers off a freshly accepted TCP

@@ -42,6 +42,7 @@ import { ThrottlerScope } from '../common/decorators/throttler-scope.decorator'
 import { UserContext } from '../common/decorators/user-context.decorator'
 import { AuthenticatedRateLimitGuard } from '../common/guards/authenticated-rate-limit.guard'
 import { OrganizationAuthContext } from '../common/interfaces/auth-context.interface'
+import { extendedRequest } from '../box/utils/extended-outbound'
 import { BoxService, type SpeculativeAdmissionWork } from '../box/services/box.service'
 import { BoxStateWaiterService } from '../box/services/box-state-waiter.service'
 import { CheckpointRecoverService } from '../box/services/checkpoint-recover.service'
@@ -171,7 +172,7 @@ export class BoxliteBoxController {
     // this flag routes the finally backstop to the early-failure paths only.
     let deferredAdmission = false
     try {
-      if (this.speculativeAdmission?.isEnabled()) {
+      if (!extendedRequest(createBoxDto) && this.speculativeAdmission?.isEnabled()) {
         speculativeWork = await this.speculativeAdmission.start(organization)
         void speculativeWork.resourceLimits.catch(() => undefined)
       }
@@ -714,7 +715,11 @@ export class BoxliteBoxController {
     targetType: AuditTarget.BOX,
     targetIdFromRequest: (req) => req.params.boxId,
     requestMetadata: {
-      body: (req: TypedRequest<OutboundNetworkSpecDto>) => ({ mode: req.body?.mode, allow_net: req.body?.allow_net }),
+      body: (req: TypedRequest<OutboundNetworkSpecDto>) => ({
+        mode: req.body?.mode,
+        allow_net: req.body?.allow_net,
+        deny_net: req.body?.deny_net,
+      }),
     },
   })
   async updateOutboundNetwork(
@@ -724,10 +729,14 @@ export class BoxliteBoxController {
   ): Promise<OutboundNetworkSpecDto> {
     const box = await this.boxService.setOutboundNetwork(
       boxId,
-      { mode: dto.mode, allow_net: dto.allow_net ?? [] },
+      { mode: dto.mode, allow_net: dto.allow_net ?? [], ...(dto.deny_net !== undefined && { deny_net: dto.deny_net }) },
       authContext.organizationId,
     )
-    return { mode: box.outboundEnabled ? 'enabled' : 'disabled', allow_net: box.outboundAllowNet ?? [] }
+    return {
+      mode: box.outboundEnabled ? 'enabled' : 'disabled',
+      allow_net: box.outboundAllowNet ?? [],
+      ...(dto.deny_net !== undefined || box.outboundDenyNet != null ? { deny_net: box.outboundDenyNet ?? [] } : {}),
+    }
   }
 
   private isStartAlreadyInProgress(box: Box): boolean {

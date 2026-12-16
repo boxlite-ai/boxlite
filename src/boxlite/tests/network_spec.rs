@@ -1005,7 +1005,7 @@ async fn outbound_port_denies_survive_restart_clone_and_disk_import() {
     for bx in [source, clone, imported] {
         bx.start().await.unwrap();
         let policy = bx.info().await.unwrap().network.unwrap().outbound;
-        assert_eq!(policy.deny_net, deny);
+        assert_eq!(policy.deny_net.as_ref(), Some(&deny));
         assert!(policy.allow_net.is_empty());
         probe(&bx, false).await;
         bx.stop().await.unwrap();

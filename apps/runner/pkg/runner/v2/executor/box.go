@@ -40,6 +40,16 @@ func (e *Executor) createBox(ctx context.Context, job *apiclient.Job) (any, erro
 		return nil, err
 	}
 	createBoxDto := payload.CreateBoxDTO
+	if policy := payload.Outbound; policy != nil {
+		if createBoxDto.Id != job.ResourceId || createBoxDto.OutboundEnabled != nil || createBoxDto.OutboundAllowNet != nil || policy.DenyNet == nil || policy.Validate() != nil {
+			prepareSpan.End()
+			return nil, fmt.Errorf("invalid extended create policy")
+		}
+		enabled := policy.Mode == "enabled"
+		createBoxDto.OutboundEnabled = &enabled
+		createBoxDto.OutboundAllowNet = policy.AllowNet
+		createBoxDto.OutboundDenyNet = policy.DenyNet
+	}
 	if payload.SecretCredential != nil {
 		if err := e.resolveCreateSecrets(prepareCtx, &createBoxDto, payload.SecretCredential.Token); err != nil {
 			prepareSpan.RecordError(err)

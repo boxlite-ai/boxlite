@@ -1491,6 +1491,10 @@ fn build_box_options(req: &CreateBoxRequest) -> Result<BoxOptions, boxlite::Boxl
         mounts,
         secrets,
         network,
+        deny_net: req
+            .network
+            .as_ref()
+            .and_then(|network| network.outbound.as_ref()?.deny_net.clone()),
         inbound_network,
         entrypoint: req.entrypoint.clone(),
         cmd: req.cmd.clone(),
@@ -3474,6 +3478,23 @@ mod tests {
                 "network {network:?} must default inbound to disabled"
             );
         }
+    }
+
+    #[test]
+    fn build_box_options_preserves_outbound_exclusions() {
+        let request = |value: &str| {
+            serde_json::from_str::<super::types::CreateBoxRequest>(&format!(
+                r#"{{"image":"alpine","network":{{"outbound":{{"mode":"enabled"{value}}}}}}}"#
+            ))
+        };
+        let options = |value| build_box_options(&request(value).unwrap()).unwrap();
+        assert_eq!(options("").deny_net, None);
+        assert_eq!(options(r#","deny_net":[]"#).deny_net, Some(vec![]));
+        assert_eq!(
+            options(r#","deny_net":["[2001:db8::1]:443"]"#).deny_net,
+            Some(vec!["[2001:db8::1]:443".to_string()])
+        );
+        assert!(request(r#","deny_net":null"#).is_err());
     }
 
     #[test]

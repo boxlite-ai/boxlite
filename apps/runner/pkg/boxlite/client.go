@@ -123,6 +123,11 @@ func networkSpec(boxDto dto.CreateBoxDTO) (boxlite.NetworkSpec, error) {
 	if err := policy.Validate(); err != nil {
 		return boxlite.NetworkSpec{}, err
 	}
+	if boxDto.OutboundDenyNet != nil {
+		return boxlite.NetworkSpec{Outbound: boxlite.OutboundNetworkSpec{
+			Mode: policy.Mode, AllowNet: allowNetEntries(policy.AllowNet), DenyNet: boxDto.OutboundDenyNet,
+		}}, nil
+	}
 	return boxlite.NetworkSpec{Mode: policy.Mode, AllowNet: allowNetEntries(policy.AllowNet)}, nil
 }
 
@@ -698,6 +703,16 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 		bx, err = c.runtime.Get(ctx, id)
 	}
 	// The target lease excludes HTTP destruction until adoption/start finishes.
+	if bx != nil && boxDto.OutboundDenyNet != nil {
+		info, lookupErr := c.nativeBoxInfo(ctx, boxDto.Id)
+		expected := dto.OutboundNetworkPolicy{Mode: boxlite.NetworkModeEnabled, AllowNet: boxDto.OutboundAllowNet, DenyNet: boxDto.OutboundDenyNet}
+		if !*boxDto.OutboundEnabled {
+			expected.Mode = boxlite.NetworkModeDisabled
+		}
+		if lookupErr != nil || info == nil || !expected.Matches(info.Network) {
+			return "", "", fmt.Errorf("existing box outbound policy mismatch")
+		}
+	}
 	// Never recreate a replay target whose single-use credential was skipped.
 	if boxDto.RequireExisting && bx == nil {
 		if len(volumeMounts) > 0 && boxlite.IsNotFound(err) {

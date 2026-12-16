@@ -13,6 +13,7 @@ import (
 
 	apiclient "github.com/boxlite-ai/boxlite/libs/api-client-go"
 	boxlite "github.com/boxlite-ai/boxlite/sdks/go"
+	"github.com/boxlite-ai/runner/pkg/api/dto"
 	"github.com/boxlite-ai/runner/pkg/storage"
 	"github.com/boxlite-ai/runner/pkg/validutil"
 )
@@ -54,6 +55,9 @@ func (e *Executor) exportBox(ctx context.Context, job *apiclient.Job) (any, erro
 	}
 	defer e.removeLocalArchive(ctx, archivePath)
 
+	if err := e.diskCheck(payload.Outbound)(archivePath); err != nil {
+		return nil, err
+	}
 	if err := store.Upload(ctx, payload.ArcPath, archivePath); err != nil {
 		return nil, err
 	}
@@ -87,6 +91,18 @@ func (e *Executor) importBox(ctx context.Context, job *apiclient.Job) (any, erro
 	}
 	defer e.removeLocalArchive(ctx, archivePath)
 
+	if err := e.diskCheck(payload.Outbound)(archivePath); err != nil {
+		return nil, err
+	}
+	if payload.Outbound != nil {
+		target, ok := e.backend.(interface {
+			ImportWithPolicy(context.Context, string, string, *dto.OutboundNetworkPolicy) error
+		})
+		if !ok {
+			return nil, fmt.Errorf("migration target cannot verify policy")
+		}
+		return nil, target.ImportWithPolicy(ctx, job.ResourceId, archivePath, payload.Outbound)
+	}
 	if err := e.backend.ImportBox(ctx, job.ResourceId, archivePath); err != nil {
 		return nil, err
 	}

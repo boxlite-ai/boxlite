@@ -85,6 +85,7 @@ describe('CheckpointJobReceiver box snapshot invalidation', () => {
     state: 'creating',
     sourceBoxId: 'box-1',
     sourceRunnerId: 'runner-1',
+    environment: { outboundEnabled: true },
     sourceState: 'STOPPED',
     exportJobId: jobId,
     kind: 'disk',

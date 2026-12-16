@@ -1,7 +1,7 @@
 import { HttpException, ServiceUnavailableException } from '@nestjs/common'
 import { Runner } from '../entities/runner.entity'
 
-export type OutboundPolicy = { mode: 'enabled' | 'disabled'; allow_net: string[] }
+export type OutboundPolicy = { mode: 'enabled' | 'disabled'; allow_net: string[]; deny_net?: string[] }
 
 // Runtime control needs an acknowledgement; lifecycle jobs cannot provide one.
 export async function setRunnerOutbound(runner: Runner, boxId: string, policy: OutboundPolicy): Promise<void> {
@@ -12,7 +12,13 @@ export async function setRunnerOutbound(runner: Runner, boxId: string, policy: O
     response = await fetch(`${endpoint.replace(/\/$/, '')}/v1/boxes/${encodeURIComponent(boxId)}/network/outbound`, {
       method: 'PUT',
       headers: { Authorization: `Bearer ${runner.apiKey}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify(policy),
+      body: JSON.stringify(
+        policy.deny_net !== undefined ||
+          policy.allow_net.length > 10 ||
+          policy.allow_net.some((rule) => rule.includes(':'))
+          ? { outbound: policy }
+          : policy,
+      ),
       signal: AbortSignal.timeout(10000),
     })
   } catch {

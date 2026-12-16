@@ -25,9 +25,11 @@ const configuration = new Configuration();
 const apiInstance = new JobsApi(configuration);
 
 let jobId: string; //ID of the job
+let capabilities: string; //Comma-separated capabilities of the running worker (optional) (default to undefined)
 
 const { status, data } = await apiInstance.getJob(
-    jobId
+    jobId,
+    capabilities
 );
 ```
 
@@ -36,6 +38,7 @@ const { status, data } = await apiInstance.getJob(
 |Name | Type | Description  | Notes|
 |------------- | ------------- | ------------- | -------------|
 | **jobId** | [**string**] | ID of the job | |
+| **capabilities** | [**string**] | Comma-separated capabilities of the running worker | (optional) defaults to undefined|
 
 
 ### Return type
@@ -75,6 +78,7 @@ import {
 const configuration = new Configuration();
 const apiInstance = new JobsApi(configuration);
 
+let capabilities: string; //Comma-separated capabilities of the running worker (optional) (default to undefined)
 let page: number; //Page number of the results (optional) (default to 1)
 let limit: number; //Maximum number of jobs to return (default: 100, max: 500) (optional) (default to 100)
 let status: JobStatus; //Filter jobs by status (optional) (default to undefined)
@@ -82,6 +86,7 @@ let offset: number; //Number of jobs to skip for pagination (default: 0) (option
 let afterId: string; //List jobs in ascending ID order after this UUID. Start with the nil UUID. (optional) (default to undefined)
 
 const { status, data } = await apiInstance.listJobs(
+    capabilities,
     page,
     limit,
     status,
@@ -94,6 +99,7 @@ const { status, data } = await apiInstance.listJobs(
 
 |Name | Type | Description  | Notes|
 |------------- | ------------- | ------------- | -------------|
+| **capabilities** | [**string**] | Comma-separated capabilities of the running worker | (optional) defaults to undefined|
 | **page** | [**number**] | Page number of the results | (optional) defaults to 1|
 | **limit** | [**number**] | Maximum number of jobs to return (default: 100, max: 500) | (optional) defaults to 100|
 | **status** | **JobStatus** | Filter jobs by status | (optional) defaults to undefined|

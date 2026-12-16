@@ -91,8 +91,9 @@ export class Job {
    * A direct CREATE_BOX dispatch is inserted IN_PROGRESS before its POST
    * resolves. While true, the row stays invisible to the startup recovery
    * listing, so the replay can never claim a job whose dispatch the intake
-   * may not have answered yet. Only the adapter clears it, when the dispatch
-   * resolves: the intake's 202, an ambiguous outcome, or the fallback requeue
+   * may not have answered yet. The flag clears when the dispatch
+   * resolves: the intake's 202 or ambiguous outcome for ordinary jobs,
+   * the executor acknowledgement for extended jobs, or the fallback requeue
    * in the same UPDATE as PENDING. A row that leaves IN_PROGRESS another way
    * keeps the flag, which is harmless because the listing only filters
    * IN_PROGRESS rows. Polled jobs never set it.

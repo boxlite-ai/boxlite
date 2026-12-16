@@ -7,7 +7,8 @@
 import { Inject, Injectable, Logger } from '@nestjs/common'
 import { InjectRepository } from '@nestjs/typeorm'
 import { Cron, CronExpression } from '@nestjs/schedule'
-import { In, MoreThan, Not, Repository } from 'typeorm'
+import { In, MoreThan, Not, Repository, IsNull } from 'typeorm'
+import { BoxConflictError } from '../errors/box-conflict.error'
 import { RedisLockProvider } from '../common/redis-lock.provider'
 import { BoxRepository } from '../repositories/box.repository'
 import { Box } from '../entities/box.entity'
@@ -102,6 +103,7 @@ export class BoxWarmPoolService {
         // such a row must not be handed out, or the claim resurrects a box
         // that is being torn down.
         .andWhere('box.pending = false')
+        .andWhere('box."warmPolicyClaimedAt" IS NULL')
         .andWhere('box."desiredState" = :desiredState', { desiredState: BoxDesiredState.STARTED })
         .andWhere(`box.runnerId NOT IN (${excludedRunnersSubquery.getQuery()})`)
         // The subquery reads `:region` too, and it names that parameter rather
@@ -146,6 +148,42 @@ export class BoxWarmPoolService {
    * pool is short by one until they are cleaned up, which is what makes the
    * top-up fire again.
    */
+  async reservePolicy(id: string, runnerId: string): Promise<Date> {
+    const result = await this.boxRepository
+      .createQueryBuilder('box')
+      .update(Box)
+      .set({ warmPolicyClaimedAt: () => 'clock_timestamp()' })
+      .where({
+        id,
+        runnerId,
+        organizationId: BOX_WARM_POOL_UNASSIGNED_ORGANIZATION,
+        state: BoxState.STARTED,
+        desiredState: BoxDesiredState.STARTED,
+        pending: false,
+        warmPolicyClaimedAt: IsNull(),
+      })
+      .returning(['warmPolicyClaimedAt'])
+      .execute()
+    const stamp = result.raw[0]?.warmPolicyClaimedAt
+    if (!stamp) throw new BoxConflictError()
+    return stamp
+  }
+
+  async retirePolicy(id: string, runnerId: string, stamp: Date): Promise<void> {
+    await this.boxRepository
+      .createQueryBuilder('box')
+      .update(Box)
+      .set({ pending: true, desiredState: BoxDesiredState.DESTROYED, name: () => "'DESTROYED_' || id::text" })
+      .where({
+        id,
+        runnerId,
+        organizationId: BOX_WARM_POOL_UNASSIGNED_ORGANIZATION,
+        warmPolicyClaimedAt: stamp,
+        desiredState: BoxDesiredState.STARTED,
+      })
+      .execute()
+  }
+
   private countPoolBoxes(spec: WarmPoolSpec): Promise<number> {
     return this.boxRepository.count({
       where: {
@@ -153,6 +191,7 @@ export class BoxWarmPoolService {
         organizationId: BOX_WARM_POOL_UNASSIGNED_ORGANIZATION,
         desiredState: BoxDesiredState.STARTED,
         state: Not(In([BoxState.ERROR])),
+        warmPolicyClaimedAt: IsNull(),
       },
     })
   }
@@ -162,6 +201,17 @@ export class BoxWarmPoolService {
   @LogExecution('warm-pool-check')
   @WithInstrumentation()
   async warmPoolCheck(): Promise<void> {
+    const abandoned = await this.boxRepository
+      .createQueryBuilder('box')
+      .select(['box.id', 'box.runnerId', 'box.warmPolicyClaimedAt'])
+      .where({ organizationId: BOX_WARM_POOL_UNASSIGNED_ORGANIZATION, desiredState: BoxDesiredState.STARTED })
+      .andWhere('box."warmPolicyClaimedAt" <= clock_timestamp() - interval \'1 minute\'')
+      .take(100)
+      .getMany()
+    for (const box of abandoned) {
+      if (box.runnerId && box.warmPolicyClaimedAt)
+        await this.retirePolicy(box.id, box.runnerId, box.warmPolicyClaimedAt)
+    }
     const warmPoolItems = await this.warmPoolRepository.find()
 
     await Promise.all(

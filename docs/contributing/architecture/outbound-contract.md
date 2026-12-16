@@ -98,6 +98,49 @@ Application status, platform constraints, and proxy authentication material belo
 The future public proxy reference belongs at `network.outbound.proxy`; a Box selects at most one registration.
 Proxy credentials use a separate host-only channel and do not enter Guest configuration, ordinary Box options, or exports.
 
+## Cloud placement and recovery
+
+Roll out compatible v2 Runners before sending extended policies. Keep the
+existing installer and scheduler.
+
+The API checks `extended-outbound` at
+placement and job delivery. A v0 Runner handles ordinary traffic only.
+
+A warm candidate stays unassigned while the API records a timestamp and
+sends one outbound PUT. The ownership update matches that timestamp and
+Runner and clears the reservation together with the policy write.
+The sweeper retires abandoned reservations after one minute.
+
+For extended create and start jobs, the Runner saves the outcome under
+its home directory before reporting it. On restart it can finish a
+recorded handoff or retry a verified terminal report. Investigate missing
+or interrupted execution evidence before retrying, since starting again
+could duplicate work.
+
+The reservation timestamp identifies the only warm Box the claim can transfer.
+The startup record distinguishes a lost report from an interrupted execution.
+
+| Starting state | Event | Result |
+| --- | --- | --- |
+| Warm Box, unassigned | API reserves the row | Commit the timestamp before the policy PUT. Exclude the Box from other claims. |
+| Reserved | Runner acknowledges the PUT | Recheck the Runner, timestamp and lifecycle. Transfer ownership and policy together before returning access. |
+| Reserved | PUT fails or reservation expires | Retire only the matching unassigned row. A completed transfer survives cleanup. |
+| Extended direct create | Runner accepts the request | Save an unexecuted record before acknowledging the job. An unacknowledged dispatch can expire after ten minutes. |
+| Recorded handoff | Worker restarts | Verify assignment and policy, then persist the executing state before starting. |
+| Executing or missing evidence | Worker restarts | Stop for investigation without repeating startup. |
+| Saved success or failure | Report is lost | Recheck ownership and the successful guest identity, then resend the saved result. |
+
+PostgreSQL stores denials in `outboundDenyNet`. Null preserves historical
+allow semantics and an empty list marks port or IPv6 allows without denials.
+
+Disk checkpoints use tagged version 8 for extended rules. Restore and drain
+verify the policy before publishing the target.
+
+Before rolling back, stop Cloud writers and drain jobs. Inspect Box rows,
+warm reservations, checkpoint environments, disks and Runner homes for
+extended policies. Keep compatible readers and the new columns until those
+dependencies are gone.
+
 ## Ordinary replacement
 
 Read saved policy through Box details. Cloud reads PostgreSQL through its ID and

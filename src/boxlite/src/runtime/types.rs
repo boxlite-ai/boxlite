@@ -337,8 +337,8 @@ pub struct OutboundNetworkInfo {
     #[serde(default)]
     pub allow_net: Vec<String>,
     /// Saved destination exclusions. A denial takes precedence over an allow.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub deny_net: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deny_net: Option<Vec<String>>,
 }
 
 /// Network configuration for inbound (internet → guest) traffic.
@@ -441,7 +441,7 @@ struct NetworkInfoWire {
 impl From<NetworkInfoWire> for NetworkInfo {
     fn from(wire: NetworkInfoWire) -> Self {
         let outbound = wire.outbound.unwrap_or_else(|| OutboundNetworkInfo {
-            deny_net: Vec::new(),
+            deny_net: None,
             mode: wire.mode.unwrap_or_default(),
             allow_net: wire.allow_net.unwrap_or_default(),
         });
@@ -584,7 +584,7 @@ impl BoxInfo {
                 OutboundNetworkInfo {
                     mode: network_config.outbound.mode,
                     allow_net: network_config.outbound.allow_net,
-                    deny_net: network_config.outbound.deny_net.unwrap_or_default(),
+                    deny_net: network_config.outbound.deny_net,
                 },
                 InboundNetworkInfo {
                     mode: network_config.inbound.mode,
@@ -843,7 +843,7 @@ mod tests {
     fn network_info_serializes_both_shapes() {
         let network = NetworkInfo::new(
             OutboundNetworkInfo {
-                deny_net: Vec::new(),
+                deny_net: None,
                 mode: NetworkMode::Enabled,
                 allow_net: vec!["api.example.com".to_string()],
             },

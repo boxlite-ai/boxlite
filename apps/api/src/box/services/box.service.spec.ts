@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import * as networkPolicy from '../runner-adapter/network-policy'
 import { ForbiddenException, NotFoundException } from '@nestjs/common'
 import { plainToInstance } from 'class-transformer'
 import { BoxService } from './box.service'
@@ -730,6 +731,73 @@ describe('BoxService inbound defaults', () => {
     // updateWhere — quota refusal must not reach that write either.
     expect(boxRepository.updateWhere).not.toHaveBeenCalled()
     expect(boxRepository.update).not.toHaveBeenCalled()
+  })
+
+  it.each([true, false])('waits for a warm policy before claiming the Box (ack=%s)', async (ack) => {
+    const runner = { id: 'runner-1', apiVersion: '2', capabilities: ['extended-outbound'] }
+    const { service, warmPoolService, boxRepository } = makeCreateService({
+      runnerService: { findOne: jest.fn().mockResolvedValue(runner) },
+      imageResolverService: {
+        resolve: jest.fn().mockResolvedValue({ ref: 'quay.io/acme/app@sha256:resolved', isOrgOwned: false }),
+      },
+      redis: { exists: jest.fn().mockResolvedValue(0) },
+      boxLookupCacheInvalidationService: { invalidate: jest.fn(), invalidateOrgId: jest.fn() },
+    })
+    const stamp = new Date()
+    const retirePolicy = jest.fn().mockResolvedValue(undefined)
+    Object.assign(warmPoolService, { reservePolicy: jest.fn().mockResolvedValue(stamp), retirePolicy })
+    warmPoolService.fetchWarmPoolBox.mockResolvedValue({
+      id: 'pool-1',
+      runnerId: runner.id,
+      cpu: 2,
+      mem: 4,
+      disk: 10,
+      state: BoxState.STARTED,
+    })
+    let release!: () => void
+    const delay = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    let entered!: () => void
+    const sent = new Promise<void>((resolve) => {
+      entered = resolve
+    })
+    const put = jest.spyOn(networkPolicy, 'setRunnerOutbound').mockImplementation(async () => {
+      entered()
+      await delay
+      if (!ack) throw new Error('missing acknowledgment')
+    })
+    try {
+      const create = service.create(
+        { name: 'claimed', image: 'quay.io/acme/app:v1', outboundDenyNet: ['example.org:443'] } as any,
+        { id: 'org-1' } as any,
+        Context.user(),
+      )
+      await Promise.race([sent, create])
+      expect(put).toHaveBeenCalledWith(runner, 'pool-1', {
+        mode: 'enabled',
+        allow_net: [],
+        deny_net: ['example.org:443'],
+      })
+      expect(boxRepository.update).not.toHaveBeenCalled()
+      release()
+      if (ack) {
+        await create
+        expect(boxRepository.update.mock.calls[0][1]).toMatchObject({
+          updateData: { outboundDenyNet: ['example.org:443'], warmPolicyClaimedAt: null },
+          whereLifecycle: { runnerId: runner.id, policyStamp: stamp },
+        })
+        expect(retirePolicy).not.toHaveBeenCalled()
+      } else {
+        await expect(create).rejects.toThrow('missing acknowledgment')
+        expect(boxRepository.update).not.toHaveBeenCalled()
+        expect(retirePolicy).toHaveBeenCalledWith('pool-1', runner.id, stamp)
+      }
+      expect(put).toHaveBeenCalledTimes(1)
+    } finally {
+      release()
+      put.mockRestore()
+    }
   })
 
   it('persists a speculative warm-pool claim as admitted without a deferred finalize', async () => {

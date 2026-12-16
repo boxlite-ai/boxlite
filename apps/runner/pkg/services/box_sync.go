@@ -34,11 +34,12 @@ type BoxSyncServiceConfig struct {
 }
 
 type BoxSyncService struct {
-	observeInventory func([]sdkboxlite.BoxInfo)
-	log              *slog.Logger
-	boxlite          boxStateReader
-	interval         time.Duration
-	client           *apiclient.APIClient
+	RetryStartupReports func(context.Context)
+	observeInventory    func([]sdkboxlite.BoxInfo)
+	log                 *slog.Logger
+	boxlite             boxStateReader
+	interval            time.Duration
+	client              *apiclient.APIClient
 }
 
 // localContainerState pairs a box's local runtime state with its durable
@@ -193,6 +194,9 @@ func (s *BoxSyncService) SyncBoxState(ctx context.Context, boxId string, localSt
 }
 
 func (s *BoxSyncService) PerformSync(ctx context.Context) error {
+	if s.RetryStartupReports != nil {
+		s.RetryStartupReports(ctx)
+	}
 	localStates, err := s.GetLocalContainerStates(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to get local container states: %w", err)

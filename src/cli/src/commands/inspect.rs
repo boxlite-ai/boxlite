@@ -346,7 +346,7 @@ mod tests {
         let mut info = inspect_info(None);
         info.network = Some(NetworkInfo::new(
             OutboundNetworkInfo {
-                deny_net: Vec::new(),
+                deny_net: None,
                 mode: NetworkMode::Enabled,
                 allow_net: vec!["api.openai.com".into()],
             },

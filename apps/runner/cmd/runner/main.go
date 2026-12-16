@@ -126,7 +126,6 @@ func run() int {
 		Boxlite:          boxliteClient,
 		Interval:         10 * time.Second,
 	})
-	boxSyncService.StartSyncProcess(ctx)
 
 	var observeCPU func(time.Time, float64)
 	var observeMemory func(context.Context, time.Time, float64)
@@ -282,7 +281,9 @@ func run() int {
 	var directCreateExecutor controllers.DirectCreateExecutor
 	if executorService != nil {
 		directCreateExecutor = executorService
+		boxSyncService.RetryStartupReports = executorService.RetryStartupReports
 	}
+	boxSyncService.StartSyncProcess(ctx)
 
 	apiServer := api.NewApiServer(api.ApiServerConfig{
 		Logger:               logger,

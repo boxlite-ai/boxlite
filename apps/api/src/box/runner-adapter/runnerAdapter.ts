@@ -14,6 +14,7 @@ import { BoxState } from '../enums/box-state.enum'
 import { RunnerServiceInfo } from '../common/runner-service-info'
 
 export interface RunnerBoxInfo {
+  awaitingOutboundJob?: true
   state: BoxState
   daemonVersion?: string
   /** The latest job for this Box was a failed destroy and no incomplete job was observed. */
@@ -67,6 +68,7 @@ export interface RunnerAdapter {
     authToken: string,
     metadata?: { [key: string]: string },
     skipStart?: boolean,
+    policyBox?: Box,
   ): Promise<StartBoxResponse | undefined>
   stopBox(boxId: string, force?: boolean): Promise<void>
   destroyBox(boxId: string, boxSnapshot?: Box): Promise<void>

@@ -136,6 +136,12 @@ import {
   VOLUME_MOUNT_OPTIONS_UNSUPPORTED_MESSAGE,
 } from '../utils/runner-volume-mount-options'
 import { SecretServerClient } from './secret-server-client'
+import {
+  extendedRequest,
+  storedDenies,
+  requiresExtendedOutbound,
+  supportsExtendedOutbound,
+} from '../utils/extended-outbound'
 import { OutboundPolicy, setRunnerOutbound } from '../runner-adapter/network-policy'
 import { isCuratedSelector, withoutRegistryProxy } from '../../image/utils/image-ref.util'
 import {
@@ -315,6 +321,7 @@ export class BoxService {
   ): Promise<Box> {
     const runner = await this.runnerService.getRandomAvailableRunner({
       ...runnerParams,
+      ...(requiresExtendedOutbound(box) && { requiresExtendedOutbound: true }),
       ...(box.privileged ? { requiresPrivileged: true } : {}),
       ...(box.requiresVolumeMountOptions || requiresVolumeMountOptions(box.volumes)
         ? { requiredCapability: VOLUME_MOUNT_OPTIONS_CAPABILITY }
@@ -406,6 +413,10 @@ export class BoxService {
       nestedVirtualizationEnabled: nested.value,
     })
     const outboundEnabled = createBoxDto.outboundEnabled ?? !organization.boxLimitedNetworkEgress
+    const extended = extendedRequest(createBoxDto)
+    const denies = this.resolveOutboundAllowNet(createBoxDto.outboundDenyNet ?? [])
+    const stored = storedDenies(createBoxDto.outboundAllowNet, denies)
+    if (extended) this.resolveOutboundAllowNet(createBoxDto.outboundAllowNet ?? [])
     if (hasDisabledOutboundRules(outboundEnabled ? 'enabled' : 'disabled', createBoxDto.outboundAllowNet)) {
       throw new BadRequestError(DISABLED_OUTBOUND_RULES_ERROR)
     }
@@ -458,7 +469,15 @@ export class BoxService {
           ? null
           : await appForEnvironment(this.boxRepository.manager, organization.id, options.appEnvironmentId)
       const needsFreshBox =
-        appId !== null || !!options.onPersist || requiresFreshBox(createBoxDto, organization, resolvedImage)
+        appId !== null ||
+        !!options.onPersist ||
+        requiresFreshBox(
+          extended && outboundEnabled
+            ? { ...createBoxDto, outboundEnabled: undefined, outboundAllowNet: undefined }
+            : createBoxDto,
+          organization,
+          resolvedImage,
+        )
 
       if (createBoxDto.volumes && createBoxDto.volumes.length > 0) {
         const volumes = await this.volumeService.validateVolumes(
@@ -519,9 +538,18 @@ export class BoxService {
             state: BoxState.STARTED,
           })
 
-          if (warmPoolBox) {
+          const policyRunner =
+            extended && warmPoolBox?.runnerId ? await this.runnerService.findOne(warmPoolBox.runnerId) : undefined
+          if (warmPoolBox && (!extended || (policyRunner && supportsExtendedOutbound(policyRunner)))) {
             checkBillingAdmission()
-            const claimed = await this.assignWarmPoolBox(warmPoolBox, createBoxDto, organization, ctx, resolvedOptions)
+            const claimed = await this.assignWarmPoolBox(
+              warmPoolBox,
+              createBoxDto,
+              organization,
+              ctx,
+              resolvedOptions,
+              policyRunner ?? undefined,
+            )
             if (claimed.runnerId) otelTrace.getActiveSpan()?.setAttribute('box.runner_id', claimed.runnerId)
             return claimed
           }
@@ -565,6 +593,7 @@ export class BoxService {
       // An explicit request wins; otherwise the organization's limited-egress
       // default decides.
       box.outboundEnabled = outboundEnabled
+      box.outboundDenyNet = stored
 
       if (createBoxDto.outboundAllowNet !== undefined) {
         box.outboundAllowNet = this.resolveOutboundAllowNet(createBoxDto.outboundAllowNet)
@@ -683,6 +712,7 @@ export class BoxService {
     organization: Organization,
     ctx: Context,
     options: BoxCreationOptions,
+    policyRunner?: Runner,
   ): Promise<BoxDto> {
     const { maxCreatedBoxes, onStarted } = options
     const speculative = options.speculativeAdmission !== undefined
@@ -739,7 +769,12 @@ export class BoxService {
     // (possibly re-read) row currently says: cleanup tombstones a pool Box in
     // place — pending=true, desiredState=destroyed, state left standing — so
     // pinning the re-read row's own values would happily claim a tombstone.
-    const poolLifecycle = { state: BoxState.STARTED, desiredState: BoxDesiredState.STARTED, pending: false }
+    const poolLifecycle = {
+      state: BoxState.STARTED,
+      desiredState: BoxDesiredState.STARTED,
+      pending: false,
+      ...(policyRunner && { runnerId: policyRunner.id, policyStamp: undefined as Date | undefined }),
+    }
     // Reserve as the last step before the claim, after every check that can
     // refuse the request: a refusal raised between the reservation and the
     // claim would pin a slot for the reservation grace window. No release
@@ -751,6 +786,16 @@ export class BoxService {
     }
     let updatedBox: Box
     try {
+      if (policyRunner) {
+        const allow = updateData.outboundAllowNet ?? []
+        const deny = this.resolveOutboundAllowNet(createBoxDto.outboundDenyNet ?? []) ?? []
+        poolLifecycle.policyStamp = await this.warmPoolService.reservePolicy(warmPoolBox.id, policyRunner.id)
+        await setRunnerOutbound(policyRunner, warmPoolBox.id, { mode: 'enabled', allow_net: allow, deny_net: deny })
+        updateData.outboundEnabled = true
+        updateData.outboundAllowNet = allow.length ? allow : null
+        updateData.outboundDenyNet = storedDenies(allow, deny)
+        updateData.warmPolicyClaimedAt = null
+      }
       // Resolve the name at persist time. A caller-provided name updates in one
       // shot (reusing the pre-fetched entity). A generated default falls back to
       // "{name}-{boxId}" on collision and omits `entity` so each attempt re-reads
@@ -773,6 +818,11 @@ export class BoxService {
             }),
           )
     } catch (error) {
+      if (policyRunner && poolLifecycle.policyStamp) {
+        await this.warmPoolService
+          .retirePolicy(warmPoolBox.id, policyRunner.id, poolLifecycle.policyStamp)
+          .catch(() => this.logger.warn('Warm policy retirement deferred to pool sweep'))
+      }
       if (reservedLimit !== undefined) {
         // The reservation in our quota hash is still exclusively ours: a
         // same-organization concurrent claim conflicts at reserveExisting before
@@ -1894,10 +1944,23 @@ export class BoxService {
     const allowNet = this.resolveOutboundAllowNet(policy.allow_net) ?? []
     const box = await this.findOneByIdOrName(boxIdOrName, organizationId)
     this.assertCommerciallyAdmitted(box)
-    const resolved = { ...policy, allow_net: allowNet }
+    const resolved = {
+      ...policy,
+      allow_net: allowNet,
+      ...(policy.deny_net !== undefined && { deny_net: this.resolveOutboundAllowNet(policy.deny_net) ?? [] }),
+    }
     return this.boxRepository.replaceOutbound(box.id, organizationId, resolved, async (locked, next) => {
       const runner = await this.runnerService.findOne(locked.runnerId)
       if (!runner) throw new ConflictException('Box runner is unavailable')
+      if (
+        (requiresExtendedOutbound(locked) ||
+          next.deny_net !== undefined ||
+          next.allow_net.length > 10 ||
+          next.allow_net.some((rule) => rule.includes(':'))) &&
+        !supportsExtendedOutbound(runner)
+      ) {
+        throw new ConflictException('Extended outbound policy requires a capable v2 runner')
+      }
       await setRunnerOutbound(runner, locked.id, next)
     })
   }
@@ -1979,6 +2042,8 @@ export class BoxService {
         throw new BadRequestError('Box is not in a valid state to be updated')
       }
 
+      // Extended startups require the result of this job, not a guest observed running.
+      if (requiresExtendedOutbound(box)) return
       const stalledStartupJob = await this.findStalledStartupJob(box)
       if (!stalledStartupJob) {
         this.logger.debug(`Box ${boxId} start not yet confirmable; startup job still progressing`)

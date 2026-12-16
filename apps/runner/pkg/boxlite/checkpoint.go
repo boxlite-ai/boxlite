@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 
 	boxlite "github.com/boxlite-ai/boxlite/sdks/go"
+	"github.com/boxlite-ai/runner/pkg/api/dto"
 	"github.com/boxlite-ai/runner/pkg/checkpoint"
 	"github.com/boxlite-ai/runner/pkg/storage"
 )
@@ -33,7 +34,7 @@ func (c *Client) RestoreCheckpoint(ctx context.Context, request checkpoint.Resto
 		Operations: c.checkpointOperations(),
 		Artifacts:  artifacts,
 		Store:      store,
-		Backend:    nativeCheckpointRecovery{client: c, target: request.Target},
+		Backend:    nativeCheckpointRecovery{client: c, target: request.Target, policy: request.Outbound},
 	}
 	return restorer.Restore(ctx, request, attemptID)
 }
@@ -50,6 +51,7 @@ func (c *Client) RetireCheckpointTarget(ctx context.Context, target string) erro
 // This adapter is invoked with the logical target lease already held. Calling
 // public Client lifecycle methods here would acquire that lease recursively.
 type nativeCheckpointRecovery struct {
+	policy *dto.OutboundNetworkPolicy
 	client *Client
 	target string
 }
@@ -62,7 +64,7 @@ func (n nativeCheckpointRecovery) Lookup(ctx context.Context, target string) (*c
 	if err != nil {
 		return nil, err
 	}
-	return &checkpoint.NativeBox{ID: info.ID, State: string(info.State), PID: info.PID}, nil
+	return &checkpoint.NativeBox{ID: info.ID, State: string(info.State), PID: info.PID, Network: info.Network}, nil
 }
 
 func (n nativeCheckpointRecovery) Remove(ctx context.Context, nativeID string) error {
@@ -79,6 +81,11 @@ func (n nativeCheckpointRecovery) Remove(ctx context.Context, nativeID string) e
 }
 
 func (n nativeCheckpointRecovery) Import(ctx context.Context, archive *checkpoint.DownloadedArchive, env map[string]string, name string) (string, error) {
+	if archive.Artifact.NormalizedKind() == checkpoint.KindDisk {
+		if err := ValidateDiskPolicy(archive.Path, n.policy); err != nil {
+			return "", err
+		}
+	}
 	path, err := checkpointImportArchive(archive, env)
 	if err != nil {
 		return "", err
