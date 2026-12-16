@@ -411,11 +411,11 @@ describe('BoxCreationQuotaService', () => {
     expect(redis.eval).toHaveBeenCalledTimes(1)
   })
 
-  it('releases a counted Box entering an excluded state', async () => {
+  it.each([BoxState.ERROR, BoxState.DESTROYING])('releases a counted Box entering %s', async (state) => {
     const { service, redis } = makeService()
     const value = box()
 
-    await service.handleBoxStateUpdated(new BoxStateUpdatedEvent(value, BoxState.STARTED, BoxState.ERROR))
+    await service.handleBoxStateUpdated(new BoxStateUpdatedEvent(value, BoxState.STARTED, state))
 
     expect(String(redis.eval.mock.calls[0][0])).toContain("redis.call('HDEL'")
   })

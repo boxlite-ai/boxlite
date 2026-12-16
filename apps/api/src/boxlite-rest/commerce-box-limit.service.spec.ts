@@ -74,6 +74,30 @@ function mockCommerce(catalogResult: unknown, organizationResult: unknown): void
 }
 
 describe('CommerceBoxLimitService', () => {
+  describe('B2000 Stage quota', () => {
+    afterEach(() => jest.restoreAllMocks())
+
+    it('ignores cached plan limits for every Stage organization without changing shared limits', async () => {
+      jest.replaceProperty(process, 'env', { ...process.env, K_SERVICE: 'boxlite-app-stage-api' })
+      const { service, redis } = makeService({}, { get: jest.fn().mockResolvedValue('limit:1000') })
+
+      await expect(service.resolveMaxCreatedBoxes('org-1')).resolves.toBeUndefined()
+      await expect(service.resolveMaxCreatedBoxes('org-2')).resolves.toBeUndefined()
+      expect(redis.get).not.toHaveBeenCalled()
+      expect(redis.set).not.toHaveBeenCalled()
+      expect(get).not.toHaveBeenCalled()
+    })
+
+    it.each(['boxlite-app-prod-api', 'boxlite-app-dev-api', 'boxlite-app-stage-app-worker'])(
+      'still enforces the plan limit on %s',
+      async (serviceName) => {
+        jest.replaceProperty(process, 'env', { ...process.env, K_SERVICE: serviceName })
+        const { service } = makeService({}, { get: jest.fn().mockResolvedValue('limit:1000') })
+        await expect(service.resolveMaxCreatedBoxes('org-1')).resolves.toBe(1000)
+      },
+    )
+  })
+
   it('does not contact Commerce when BILLING_API_URL is absent', async () => {
     const { service, redis } = makeService({ billingApiUrl: undefined })
 

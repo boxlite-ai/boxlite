@@ -47,6 +47,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 @Injectable()
 export class CommerceBoxLimitService {
   private readonly logger = new Logger(CommerceBoxLimitService.name)
+  // B2000 only: Cloud Run supplies K_SERVICE. Other deployments keep their plan limits.
+  private readonly countOnly = process.env.K_SERVICE === 'boxlite-app-stage-api'
   // Coalesces concurrent misses only within this Node process. Redis shares
   // completed resolutions, but does not provide cross-instance singleflight.
   private readonly inFlightResolutions = new Singleflight()
@@ -66,6 +68,9 @@ export class CommerceBoxLimitService {
   ) {}
 
   async resolveMaxCreatedBoxes(organizationId: string): Promise<number | undefined> {
+    // Unlimited admission still tracks committed Boxes and releases them on destruction.
+    if (this.countOnly) return undefined
+
     const rawBaseUrl = this.configService.get('billingApiUrl')?.trim()
     if (!rawBaseUrl) {
       return undefined

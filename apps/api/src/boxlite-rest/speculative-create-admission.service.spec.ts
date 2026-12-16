@@ -90,6 +90,22 @@ describe('SpeculativeCreateAdmissionService', () => {
     expect(eventEmitter.emitAsync).toHaveBeenCalledWith(BoxEvents.ADMITTED, expect.anything())
   })
 
+  it('keeps counting after 1000 Boxes without reserving a plan slot for unlimited organizations', async () => {
+    const { service, commerce, quota, repository } = makeService()
+    const active = new Set(Array.from({ length: 1000 }, (_, i) => `box-${i + 1}`))
+    commerce.resolveMaxCreatedBoxes.mockResolvedValue(undefined)
+    quota.trackCommitted.mockImplementation(async (_org: string, id: string) => { active.add(id) })
+    const box = { id: 'box-1001', organizationId: 'org-1' }
+    repository.transitionCreationAdmission.mockResolvedValue({ ...box, creationAdmission: BoxCreationAdmission.ADMITTED })
+    const work = await service.start({ id: box.organizationId } as any)
+    await service.finalize(box, work, { cpu: 1, mem: 0.25, disk: 4 })
+    await work.done()
+    expect(quota.reserveExisting).not.toHaveBeenCalled()
+    expect(quota.trackCommitted).toHaveBeenCalledTimes(1)
+    expect(quota.trackCommitted).toHaveBeenCalledWith('org-1', 'box-1001')
+    expect(active.size).toBe(1001)
+  })
+
   it('rejects commercial per-box limits before reserving quota', async () => {
     const { service, quota, work } = makeService()
 
