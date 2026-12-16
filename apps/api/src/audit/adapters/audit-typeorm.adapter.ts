@@ -92,7 +92,12 @@ export class AuditTypeormStorageAdapter implements AuditLogStorageAdapter {
       .createQueryBuilder()
       .select('count(*)::int', 'total')
       .from(
-        (sub) => sub.from(AuditLog, 'AuditLog').setFindOptions({ where }).select('1').limit(AUDIT_TOTAL_BOUND + 1),
+        (sub) =>
+          sub
+            .from(AuditLog, 'AuditLog')
+            .setFindOptions({ where })
+            .select('1')
+            .limit(AUDIT_TOTAL_BOUND + 1),
         'bounded',
       )
       .getRawOne<{ total: number }>()
