@@ -954,12 +954,14 @@ pub struct InitPipelineContext {
     /// MITM CA cert PEM (set by vmm_spawn, read by guest_init for Container.Init gRPC).
     pub ca_cert_pem: Option<String>,
 
-    // Rust drops struct fields in declaration order. Keeping `guard` last ensures
-    // context fields (such as disks) drop before `guard` releases `op_lock`,
-    // while mount handles (`BindMountHandle` on Linux) are owned by `guard` so
-    // they move into `CleanupPayload` and drop only after VM stop / `Failed`
-    // persistence.
+    // Rust drops struct fields in declaration order. Keeping `guard` after
+    // `runtime` and `cancel_handoff` after `guard` ensures `InitPipelineContext`
+    // drops `runtime` first, then `guard` arms `CleanupPayload`'s
+    // `PendingRollbackGuard`, and finally `cancel_handoff` releases any
+    // cancellation handoff `PendingRollbackGuard` without a zero-count gap.
     pub guard: CleanupGuard,
+    pub(crate) cancel_handoff:
+        std::sync::Arc<parking_lot::Mutex<Option<crate::runtime::rt_impl::PendingRollbackGuard>>>,
 }
 
 impl InitPipelineContext {
@@ -995,6 +997,7 @@ impl InitPipelineContext {
             published_ports: None,
             ca_cert_pem: None,
             guard,
+            cancel_handoff: std::sync::Arc::new(parking_lot::Mutex::new(None)),
         }
     }
 }

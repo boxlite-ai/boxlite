@@ -355,6 +355,40 @@ fn validate_persisted_options(
     options.sanitize_persisted()
 }
 
+struct BuildCancelGuard {
+    runtime: SharedRuntimeImpl,
+    cancel_handoff: Arc<parking_lot::Mutex<Option<crate::runtime::rt_impl::PendingRollbackGuard>>>,
+    armed: bool,
+}
+
+impl BuildCancelGuard {
+    fn new(
+        runtime: SharedRuntimeImpl,
+        cancel_handoff: Arc<
+            parking_lot::Mutex<Option<crate::runtime::rt_impl::PendingRollbackGuard>>,
+        >,
+        armed: bool,
+    ) -> Self {
+        Self {
+            runtime,
+            cancel_handoff,
+            armed,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for BuildCancelGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            *self.cancel_handoff.lock() = Some(self.runtime.begin_rollback());
+        }
+    }
+}
+
 impl BoxBuilder {
     /// Create a new builder from config and state.
     ///
@@ -485,13 +519,28 @@ impl BoxBuilder {
         }
 
         let (status, ctx) = self.prepare_context()?;
+        let runtime = ctx.runtime.clone();
+        let cancel_handoff = Arc::clone(&ctx.cancel_handoff);
+        let mut cancel_guard =
+            BuildCancelGuard::new(runtime, cancel_handoff, status != BoxStatus::Running);
         let ctx = if status == BoxStatus::Running {
             ctx
         } else {
-            ColdStart::prepare(ctx).await?.into_context()
+            match ColdStart::prepare(ctx).await {
+                Ok(ready) => ready.into_context(),
+                Err(err) => {
+                    cancel_guard.disarm();
+                    return Err(err);
+                }
+            }
         };
         let ctx = Arc::new(Mutex::new(ctx));
         let ctx_for_cleanup = Arc::clone(&ctx);
+        let ctx_weak = Arc::downgrade(&ctx);
+        // Rebound after `ctx_for_cleanup` and before `inner` so cancelling
+        // `build()` drops `inner` first, then arms `cancel_handoff` while
+        // `ctx_for_cleanup` is still alive, then drops `ctx_for_cleanup`.
+        let mut cancel_guard = cancel_guard;
 
         // New and restarted VMs stay guarded through the caller's DB persist.
         // Capture initialization errors so cleanup preserves their cause.
@@ -523,7 +572,10 @@ impl BoxBuilder {
         };
 
         match inner.await {
-            Ok(parts) => Ok(parts),
+            Ok(parts) => {
+                cancel_guard.disarm();
+                Ok(parts)
+            }
             Err(e) => {
                 // Take the armed guard under the ctx lock, then release the
                 // lock before awaiting async cleanup (which stops the VM
@@ -535,6 +587,9 @@ impl BoxBuilder {
                     ctx.guard.take()
                 };
                 guard.cleanup_with_resources(ctx_for_cleanup).await;
+                if std::sync::Weak::strong_count(&ctx_weak) == 0 {
+                    cancel_guard.disarm();
+                }
                 Err(e)
             }
         }
