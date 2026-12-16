@@ -23,10 +23,12 @@ import { Context } from '../../common/context/context'
 import { PlatformReason } from '../../common/context/platform-reason.enum'
 import { beginBoxOperation } from '../utils/box-operation.util'
 import { RequestTiming, requestTiming } from '../../common/utils/request-timing.util'
-import { WithInstrumentation } from '../../common/decorators/otel.decorator'
+import { runTimedOperation } from '../../common/decorators/otel.decorator'
 import { BoxReadinessError } from '../errors/box-readiness.error'
 
 export class ResumeLockTimeoutError extends ConflictException {}
+
+export type AutoResumeEntry = 'ensure_ready' | 'exec' | 'attach'
 
 export const AUTO_RESUME_TIMEOUT_SECONDS = 30
 
@@ -81,82 +83,99 @@ export class BoxAutoResumeService {
   ) {}
 
   /** Submit or join Start and return only after the Box is actually STARTED. */
-  @WithInstrumentation('box.auto_resume')
   async ensureReady(
     admittedBox: ResumeBox,
     organization: Organization,
     admit?: ProxyAdmission,
     timing: RequestTiming = requestTiming(),
     activeReplacement = false,
+    entry?: AutoResumeEntry,
   ): Promise<void> {
-    // The ready fast path returns before ensureStartedForProxy, so the
-    // suspension check that always guards it must run here first: a suspended
-    // organization gets the same refusal whether its Box is running or not.
-    // Pure in-memory check, no I/O on the fast path.
-    this.organizationService.assertOrganizationIsNotSuspended(organization)
-    if (isReady(admittedBox)) return
+    const resumeAttrs = { component: BoxAutoResumeService.name, method: 'ensureReady', ...(entry ? { entry } : {}) }
+    return runTimedOperation('box.auto_resume', resumeAttrs, async () => {
+      // The ready fast path skips ensureStartedForProxy, including its suspension check.
+      this.organizationService.assertOrganizationIsNotSuspended(organization)
+      if (isReady(admittedBox)) return
 
-    const boxId = admittedBox.id
-    let confirmedAt: number | undefined
-    const onStarted = () => {
-      confirmedAt = performance.now()
-    }
-    const finish = beginBoxOperation({
-      kind: 'resume',
-      organizationId: organization.id,
-      ctx: Context.platform(PlatformReason.AUTO_RESUME),
-      scope: 'proxy_api',
-      boxId,
-      timing,
+      const boxId = admittedBox.id
+      let confirmedAt: number | undefined
+      const onStarted = () => {
+        confirmedAt = performance.now()
+      }
+      const finish = beginBoxOperation({
+        kind: 'resume',
+        organizationId: organization.id,
+        ctx: Context.platform(PlatformReason.AUTO_RESUME),
+        scope: 'proxy_api',
+        boxId,
+        timing,
+      })
+      const submit = (id: string) =>
+        this.submitOrJoinStart(id, organization, admit, onStarted, activeReplacement, entry)
+      const timeout = AUTO_RESUME_TIMEOUT_SECONDS
+      try {
+        let box = await submit(boxId)
+        const stopping =
+          box.state === BoxState.STOPPING ||
+          (box.state === BoxState.STARTED && box.desiredState === BoxDesiredState.STOPPED)
+        if (stopping) {
+          await runTimedOperation('box.auto_resume_wait_stopped', resumeAttrs, () =>
+            this.boxStateWaiter.waitForStopped(box.id, organization.id, timeout, 'resume'),
+          )
+          box = await submit(box.id)
+        }
+        if (box.state !== BoxState.STARTED) {
+          await this.boxStateWaiter.waitForStarted(
+            box.id,
+            organization.id,
+            timeout,
+            onStarted,
+            undefined,
+            undefined,
+            'resume',
+          )
+        }
+        finish({ outcome: 'success', boxId: box.id, confirmedAt })
+      } catch (error) {
+        finish({ outcome: 'exception', error })
+        throw error
+      }
     })
-    try {
-      let box = await this.submitOrJoinStart(boxId, organization, admit, onStarted, activeReplacement)
-      const stopping =
-        box.state === BoxState.STOPPING ||
-        (box.state === BoxState.STARTED && box.desiredState === BoxDesiredState.STOPPED)
-      if (stopping) {
-        await this.boxStateWaiter.waitForStopped(box.id, organization.id, AUTO_RESUME_TIMEOUT_SECONDS)
-        box = await this.submitOrJoinStart(box.id, organization, admit, onStarted, activeReplacement)
-      }
-      if (box.state !== BoxState.STARTED) {
-        await this.boxStateWaiter.waitForStarted(box.id, organization.id, AUTO_RESUME_TIMEOUT_SECONDS, onStarted)
-      }
-      finish({ outcome: 'success', boxId: box.id, confirmedAt })
-    } catch (error) {
-      finish({ outcome: 'exception', error })
-      throw error
-    }
   }
 
-  @WithInstrumentation('box.auto_resume_start')
   private async submitOrJoinStart(
     boxId: string,
     organization: Organization,
     admit: ProxyAdmission | undefined,
     onStarted: () => void,
     activeReplacement: boolean,
+    entry?: AutoResumeEntry,
   ): Promise<Box> {
-    const lockKey = getStateChangeLockKey(boxId)
-    const deadline = Date.now() + AUTO_RESUME_TIMEOUT_SECONDS * 1000
-    while (!(await this.redisLockProvider.lock(lockKey, AUTO_RESUME_TIMEOUT_SECONDS))) {
-      if (Date.now() >= deadline) {
-        throw new ResumeLockTimeoutError({
-          message: `Box ${boxId} state change is already in progress`,
-          code: 'invalid_state',
-          boxId,
-        })
+    const attrs = { component: BoxAutoResumeService.name, method: 'submitOrJoinStart', ...(entry ? { entry } : {}) }
+    return runTimedOperation('box.auto_resume_start', attrs, async () => {
+      const lockKey = getStateChangeLockKey(boxId)
+      const deadline = Date.now() + AUTO_RESUME_TIMEOUT_SECONDS * 1000
+      await runTimedOperation('box.auto_resume_lock', attrs, async () => {
+        while (!(await this.redisLockProvider.lock(lockKey, AUTO_RESUME_TIMEOUT_SECONDS))) {
+          if (Date.now() >= deadline) {
+            throw new ResumeLockTimeoutError({
+              message: `Box ${boxId} state change is already in progress`,
+              code: 'invalid_state',
+              boxId,
+            })
+          }
+          await new Promise((resolve) => setTimeout(resolve, 50))
+        }
+      })
+      try {
+        const box = activeReplacement
+          ? await this.boxService.ensureStartedForProxy(boxId, organization, admit, true)
+          : await this.boxService.ensureStartedForProxy(boxId, organization, admit)
+        if (isReady(box)) onStarted()
+        return box
+      } finally {
+        await this.redisLockProvider.unlock(lockKey)
       }
-      await new Promise((resolve) => setTimeout(resolve, 50))
-    }
-
-    try {
-      const box = activeReplacement
-        ? await this.boxService.ensureStartedForProxy(boxId, organization, admit, true)
-        : await this.boxService.ensureStartedForProxy(boxId, organization, admit)
-      if (isReady(box)) onStarted()
-      return box
-    } finally {
-      await this.redisLockProvider.unlock(lockKey)
-    }
+    })
   }
 }

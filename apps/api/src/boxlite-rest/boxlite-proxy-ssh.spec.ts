@@ -153,7 +153,15 @@ describe('BoxliteProxyController SSH routes', () => {
         try {
           await Promise.race([waiting, request])
           await new Promise<void>((resolve) => setImmediate(resolve))
-          expect(waitForStarted).toHaveBeenCalledWith('box-uuid', 'org-1', 30, expect.any(Function))
+          expect(waitForStarted).toHaveBeenCalledWith(
+            'box-uuid',
+            'org-1',
+            30,
+            expect.any(Function),
+            undefined,
+            undefined,
+            'resume',
+          )
           expect(waitForStarted).toHaveBeenCalledTimes(1)
           expect(boxService.findOneByIdOrName).toHaveBeenCalledTimes(2)
           expect(proxyHandler).not.toHaveBeenCalled()

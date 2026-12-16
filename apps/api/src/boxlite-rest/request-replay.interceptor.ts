@@ -22,6 +22,7 @@ import { replayIdentity, replayPolicy, REPLAY_ONLY, REPLAY_RESOURCE, validateRep
 import { captureReplayResponse } from './request-replay-response'
 import { OrganizationAuthContext } from '../common/interfaces/auth-context.interface'
 import { hasNoEffect } from '../common/replay-no-effect'
+import { captureRequestExecMode, markExecReplay } from '../common/utils/http-telemetry.util'
 import { AUDIT_TARGET_ID } from '../audit/decorators/audit.decorator'
 import { RESPONSE_PASSTHROUGH_METADATA, ROUTE_ARGS_METADATA } from '@nestjs/common/constants'
 import { RouteParamtypes } from '@nestjs/common/enums/route-paramtypes.enum'
@@ -58,6 +59,8 @@ export class RequestReplayInterceptor implements NestInterceptor, OnModuleDestro
     if (prefix && prefix !== 'default' && prefix !== user.organizationId)
       throw new ForbiddenException('Request prefix does not match organization')
     const identity = replayIdentity(req)
+    const isExec = identity.operation === 'startExecution'
+    if (isExec) captureRequestExecMode(req)
     if (
       (Number(req.headers['content-length']) > 0 || req.headers['transfer-encoding']) &&
       req.headers['content-type']?.split(';')[0] !== 'application/json'
@@ -79,6 +82,7 @@ export class RequestReplayInterceptor implements NestInterceptor, OnModuleDestro
       )
       if (stored.status >= 200 && stored.status < 300 && recheckBalance)
         billingAdmission.assertAllowed(user.organizationId)
+      if (isExec) markExecReplay(req)
       if (stored.auditTargetId) req[AUDIT_TARGET_ID] = stored.auditTargetId
       response.status(stored.status)
       for (const [name, value] of Object.entries(stored.headers ?? { 'content-type': 'application/json' }))
