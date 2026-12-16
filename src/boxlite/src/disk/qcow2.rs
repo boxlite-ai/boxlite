@@ -1122,7 +1122,42 @@ pub fn set_backing_file_path(qcow2_path: &Path, new_backing: &Path) -> BoxliteRe
 }
 
 /// Maximum depth for backing chain walks (prevents infinite loops from circular refs).
-const MAX_BACKING_CHAIN_DEPTH: usize = 8;
+pub(super) const MAX_BACKING_CHAIN_DEPTH: usize = 8;
+
+/// Read the next verified backing file in a qcow2 chain.
+///
+/// Returns `Ok(None)` when `current` is a raw (non-qcow2) file or a standalone
+/// qcow2 with no backing file. Returns `Err` if `current` cannot be read, has an
+/// invalid qcow2 header, or its referenced backing file is missing/uninspectable.
+pub(super) fn read_next_backing_path(current: &Path) -> BoxliteResult<Option<PathBuf>> {
+    if !has_qcow2_magic(current)? {
+        tracing::debug!(
+            path = %current.display(),
+            "Reached non-qcow2 backing file; ending backing chain"
+        );
+        return Ok(None);
+    }
+
+    let Some(backing) = read_backing_file_path(current)? else {
+        return Ok(None);
+    };
+
+    let backing_path = PathBuf::from(backing);
+    if !backing_path.try_exists().map_err(|e| {
+        BoxliteError::Storage(format!(
+            "Failed to inspect backing path {}: {}",
+            backing_path.display(),
+            e
+        ))
+    })? {
+        return Err(BoxliteError::Storage(format!(
+            "Missing backing file {} referenced by {}",
+            backing_path.display(),
+            current.display()
+        )));
+    }
+    Ok(Some(backing_path))
+}
 
 /// Walk a qcow2 backing chain, returning all backing file paths.
 ///
@@ -1137,30 +1172,8 @@ pub fn read_backing_chain(path: &Path) -> BoxliteResult<Vec<PathBuf>> {
     let mut current = path.to_path_buf();
 
     for _ in 0..MAX_BACKING_CHAIN_DEPTH {
-        if !has_qcow2_magic(&current)? {
-            tracing::debug!(
-                path = %current.display(),
-                "Reached non-qcow2 backing file; ending backing chain"
-            );
-            break;
-        }
-
-        match read_backing_file_path(&current)? {
-            Some(backing) => {
-                let backing_path = PathBuf::from(backing);
-                if !backing_path.try_exists().map_err(|e| {
-                    BoxliteError::Storage(format!(
-                        "Failed to inspect backing path {}: {}",
-                        backing_path.display(),
-                        e
-                    ))
-                })? {
-                    return Err(BoxliteError::Storage(format!(
-                        "Missing backing file {} referenced by {}",
-                        backing_path.display(),
-                        current.display()
-                    )));
-                }
+        match read_next_backing_path(&current)? {
+            Some(backing_path) => {
                 chain.push(backing_path.clone());
                 current = backing_path;
             }

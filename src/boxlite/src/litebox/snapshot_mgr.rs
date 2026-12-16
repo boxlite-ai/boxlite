@@ -348,12 +348,36 @@ impl SnapshotManager {
                             e
                         ))
                     })?;
-                    if !file_type.is_file() {
+                    if file_type.is_dir() {
                         continue;
                     }
-                    if path.extension().is_some_and(|ext| ext == "qcow2")
-                        && crate::disk::is_backing_dependency(&snap_disk, &path)?
-                    {
+                    if !path.extension().is_some_and(|ext| ext == "qcow2") {
+                        continue;
+                    }
+                    if file_type.is_symlink() {
+                        match std::fs::metadata(&path) {
+                            Ok(meta) if meta.is_dir() => continue,
+                            Ok(meta) if meta.is_file() => {}
+                            Ok(_) => {
+                                return Err(BoxliteError::Storage(format!(
+                                    "Cannot remove snapshot '{}': symlink {} does not point to a regular file",
+                                    name,
+                                    path.display()
+                                )));
+                            }
+                            Err(e) => {
+                                return Err(BoxliteError::Storage(format!(
+                                    "Cannot remove snapshot '{}': failed to inspect symlink {}: {}",
+                                    name,
+                                    path.display(),
+                                    e
+                                )));
+                            }
+                        }
+                    } else if !file_type.is_file() {
+                        continue;
+                    }
+                    if crate::disk::is_backing_dependency(&snap_disk, &path)? {
                         return Err(BoxliteError::InvalidState(format!(
                             "Cannot remove snapshot '{}': a clone base disk ({}) depends on it",
                             name,
@@ -656,6 +680,126 @@ mod tests {
             published.disk_info.as_path().is_file(),
             "snapshot disk file must remain intact on Check 3 error"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_remove_blocks_when_base_qcow2_symlink_depends_on_snapshot() {
+        let home = tempfile::tempdir().unwrap();
+        let manager = SnapshotManager::new(SnapshotStore::new(
+            crate::db::Database::open(&home.path().join("boxlite.db")).unwrap(),
+        ));
+        let source = home
+            .path()
+            .join("disks")
+            .join(disk_filenames::CONTAINER_DISK);
+        Qcow2Helper::create_disk(&source, true).unwrap();
+
+        let copy = manager.prepare_copy(home.path(), "snap-1", "box").unwrap();
+        let copy = SnapshotManager::copy_disk(copy).unwrap();
+        let published = manager.publish_copy(copy).unwrap();
+
+        let target_base = home.path().join("external-clone-base.qcow2");
+        let _target_disk = Qcow2Helper::create_cow_child_disk(
+            published.disk_info.as_path(),
+            crate::disk::BackingFormat::Qcow2,
+            &target_base,
+            10 * 1024 * 1024 * 1024,
+        )
+        .unwrap();
+
+        let bases_dir = home.path().join("bases");
+        fs::create_dir_all(&bases_dir).unwrap();
+        std::os::unix::fs::symlink(&target_base, bases_dir.join("linked-base.qcow2")).unwrap();
+
+        let result = manager.remove(
+            "box",
+            "snap-1",
+            &home.path().join("disks/missing.qcow2"),
+            &bases_dir,
+        );
+
+        assert!(
+            matches!(result, Err(BoxliteError::InvalidState(_))),
+            "valid qcow2 symlink depending on snapshot must block removal, got: {result:?}"
+        );
+        assert!(manager.get("box", "snap-1").unwrap().is_some());
+        assert!(published.disk_info.as_path().is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_remove_fails_closed_when_base_qcow2_symlink_is_dangling() {
+        let home = tempfile::tempdir().unwrap();
+        let manager = SnapshotManager::new(SnapshotStore::new(
+            crate::db::Database::open(&home.path().join("boxlite.db")).unwrap(),
+        ));
+        let source = home
+            .path()
+            .join("disks")
+            .join(disk_filenames::CONTAINER_DISK);
+        Qcow2Helper::create_disk(&source, true).unwrap();
+
+        let copy = manager.prepare_copy(home.path(), "snap-1", "box").unwrap();
+        let copy = SnapshotManager::copy_disk(copy).unwrap();
+        let published = manager.publish_copy(copy).unwrap();
+
+        let bases_dir = home.path().join("bases");
+        fs::create_dir_all(&bases_dir).unwrap();
+        std::os::unix::fs::symlink(
+            home.path().join("does-not-exist.qcow2"),
+            bases_dir.join("dangling.qcow2"),
+        )
+        .unwrap();
+
+        let result = manager.remove(
+            "box",
+            "snap-1",
+            &home.path().join("disks/missing.qcow2"),
+            &bases_dir,
+        );
+
+        assert!(
+            matches!(result, Err(BoxliteError::Storage(_))),
+            "dangling qcow2 symlink in bases_dir must fail closed, got: {result:?}"
+        );
+        assert!(manager.get("box", "snap-1").unwrap().is_some());
+        assert!(published.disk_info.as_path().is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_remove_skips_dir_symlink_named_qcow2_in_bases_dir() {
+        let home = tempfile::tempdir().unwrap();
+        let manager = SnapshotManager::new(SnapshotStore::new(
+            crate::db::Database::open(&home.path().join("boxlite.db")).unwrap(),
+        ));
+        let source = home
+            .path()
+            .join("disks")
+            .join(disk_filenames::CONTAINER_DISK);
+        Qcow2Helper::create_disk(&source, true).unwrap();
+
+        let copy = manager.prepare_copy(home.path(), "snap-1", "box").unwrap();
+        let copy = SnapshotManager::copy_disk(copy).unwrap();
+        let published = manager.publish_copy(copy).unwrap();
+
+        let target_dir = home.path().join("some-dir");
+        fs::create_dir_all(&target_dir).unwrap();
+        let bases_dir = home.path().join("bases");
+        fs::create_dir_all(&bases_dir).unwrap();
+        std::os::unix::fs::symlink(&target_dir, bases_dir.join("dir-link.qcow2")).unwrap();
+
+        manager
+            .remove(
+                "box",
+                "snap-1",
+                &home.path().join("disks/missing.qcow2"),
+                &bases_dir,
+            )
+            .expect("directory symlink named .qcow2 in bases_dir must be skipped");
+        assert!(manager.get("box", "snap-1").unwrap().is_none());
+        assert!(!published.disk_info.as_path().exists());
     }
 
     #[test]

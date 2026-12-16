@@ -170,8 +170,10 @@ Kernel and cgroup behavior by case:
   warning.
 - **Other fallbacks**: seccomp-blocked `clone3` (`ENOSYS`/`EPERM`),
   non-`x86_64`/`aarch64` architectures, and custom composite sandboxes fall
-  back seamlessly to `std::process::Command`. The public `Jail::command()`
-  contract and its `pre_exec` hook remain unchanged for direct callers.
+  back seamlessly to `std::process::Command`. `Jail::try_command()` is the
+  recoverable failure entry point for building confined commands, while
+  `Jail::command()` preserves its signature for compatibility and panics if
+  `try_command()` returns an error; its `pre_exec` hook remains unchanged.
 - **Restart after `cgroup.kill` and stdin failure diagnostics**: `reap_box`
   terminates the box process tree via `cgroup.kill`, which increments the
   cgroup's kernel `kill_seq`; on affected Linux kernels lacking upstream commit

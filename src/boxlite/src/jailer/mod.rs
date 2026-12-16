@@ -9,8 +9,8 @@
 //!
 //! ```text
 //! Jail (trait — public contract, what callers see)
-//! │   prepare()  → pre-spawn setup
-//! │   command()  → confined command, ready to spawn
+//! │   prepare()      → pre-spawn setup
+//! │   try_command()  → confined command, ready to spawn
 //! │
 //! └── Jailer<S: Sandbox> (struct — implements Jail)
 //!     │   translates SecurityOptions → SandboxContext
@@ -45,7 +45,7 @@
 //!     .build()?;
 //!
 //! jail.prepare()?;
-//! let cmd = jail.command(&binary, &args);
+//! let mut cmd = jail.try_command(&binary, &args)?;
 //! cmd.spawn()?;
 //! ```
 
@@ -149,7 +149,7 @@ use std::process::Command;
 /// ```ignore
 /// let jail: &impl Jail = &jailer;
 /// jail.prepare()?;
-/// let cmd = jail.command(&binary, &args);
+/// let mut cmd = jail.try_command(&binary, &args)?;
 /// cmd.spawn()?;
 /// ```
 pub trait Jail: Send + Sync {
@@ -163,8 +163,12 @@ pub trait Jail: Send + Sync {
     ///
     /// Returns a `Command` with sandbox wrapping and pre_exec hook
     /// (PID file, FD cleanup, rlimits, cgroup join).
-    /// Callers that need to handle backing-chain or path-access I/O errors
-    /// without panicking should call [`Jail::try_command`] instead.
+    ///
+    /// # Panics
+    ///
+    /// Panics if [`Jail::try_command`] returns an error (such as a
+    /// backing-chain or path-access I/O failure). Direct callers that need
+    /// recoverable error handling should call [`Jail::try_command`] instead.
     fn command(&self, binary: &Path, args: &[String]) -> Command;
 
     /// Build a confined command, propagating backing-chain or path-access I/O errors.
@@ -463,7 +467,7 @@ pub(crate) enum StagedShim {
 ///     .build()?;
 ///
 /// jail.prepare()?;
-/// let cmd = jail.command(&binary, &args);
+/// let mut cmd = jail.try_command(&binary, &args)?;
 /// cmd.spawn()?;
 /// ```
 #[derive(Debug)]

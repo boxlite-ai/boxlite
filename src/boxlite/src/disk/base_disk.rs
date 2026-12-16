@@ -220,20 +220,35 @@ impl BaseDiskManager {
                             e
                         ))
                     })?;
-                    let is_dir = entry
-                        .file_type()
-                        .map_err(|e| {
-                            BoxliteError::Storage(format!(
-                                "GC: failed to inspect {}: {}",
-                                entry.path().display(),
-                                e
-                            ))
-                        })?
-                        .is_dir();
+                    let entry_path = entry.path();
+                    let ft = entry.file_type().map_err(|e| {
+                        BoxliteError::Storage(format!(
+                            "GC: failed to inspect {}: {}",
+                            entry_path.display(),
+                            e
+                        ))
+                    })?;
+                    let is_dir = if ft.is_dir() {
+                        true
+                    } else if ft.is_symlink() {
+                        match fs::metadata(&entry_path) {
+                            Ok(meta) => meta.is_dir(),
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                            Err(e) => {
+                                return Err(BoxliteError::Storage(format!(
+                                    "GC: failed to inspect symlink {}: {}",
+                                    entry_path.display(),
+                                    e
+                                )));
+                            }
+                        }
+                    } else {
+                        false
+                    };
                     if !is_dir {
                         continue;
                     }
-                    let disks_dir = entry.path().join("disks");
+                    let disks_dir = entry_path.join("disks");
                     for overlay in [
                         disk_filenames::CONTAINER_DISK,
                         disk_filenames::GUEST_ROOTFS_DISK,
@@ -489,7 +504,13 @@ impl BaseDiskManager {
                 return;
             }
         }
-        let parent = self.find_parent_base(&base_file);
+        let parent = match self.find_parent_base(&base_file) {
+            Ok(parent) => parent,
+            Err(error) => {
+                tracing::warn!(%base_disk_id, %error, "Could not inspect backing chain before deleting base");
+                return;
+            }
+        };
 
         // Delete DB record and file
         if let Err(error) = self.store.delete(record.id()) {
@@ -515,30 +536,25 @@ impl BaseDiskManager {
         }
     }
 
-    /// Walk the qcow2 backing chain to find the first parent that lives in bases_dir.
+    /// Walk the qcow2 backing chain hop-by-hop to find the first parent that lives in bases_dir.
     ///
-    /// Returns the backing file path directly (flat file, not a directory).
-    pub(crate) fn find_parent_base(&self, qcow2_path: &Path) -> Option<PathBuf> {
-        let chain = match super::read_backing_chain(qcow2_path) {
-            Ok(chain) => chain,
-            Err(e) => {
-                tracing::warn!(
-                    path = %qcow2_path.display(),
-                    error = %e,
-                    "Failed to read backing chain while finding parent base"
-                );
-                return None;
-            }
-        };
-        let bases_dir_str = self.bases_dir.to_string_lossy();
+    /// Stops immediately on the first hit in `bases_dir` without reading deeper ancestors.
+    /// Returns `Err` if reading the chain fails before a parent base is found.
+    pub(crate) fn find_parent_base(&self, qcow2_path: &Path) -> BoxliteResult<Option<PathBuf>> {
+        let mut current = qcow2_path.to_path_buf();
 
-        for backing in chain {
-            let backing_str = backing.to_string_lossy();
-            if backing_str.starts_with(bases_dir_str.as_ref()) {
-                return Some(backing);
+        for _ in 0..super::qcow2::MAX_BACKING_CHAIN_DEPTH {
+            match super::qcow2::read_next_backing_path(&current)? {
+                Some(backing) => {
+                    if backing.starts_with(&self.bases_dir) {
+                        return Ok(Some(backing));
+                    }
+                    current = backing;
+                }
+                None => break,
             }
         }
-        None
+        Ok(None)
     }
 
     /// Identify which layer a box's disks reference (if any).
@@ -707,7 +723,7 @@ mod tests {
 
         // Verify ancestry via filesystem: bd2's backing chain includes bd1
         let bd2_file = bd2.disk_info.to_path_buf();
-        let parent = mgr.find_parent_base(&bd2_file);
+        let parent = mgr.find_parent_base(&bd2_file).unwrap();
         assert_eq!(
             parent.as_ref().map(|p| p.to_string_lossy().to_string()),
             Some(bd1.disk_info.base_path.clone()),
@@ -729,12 +745,12 @@ mod tests {
         let test_qcow2 = dir.path().join("test.qcow2");
         write_qcow2_with_backing(&test_qcow2, Some(&base_file.to_string_lossy()));
 
-        let parent = mgr.find_parent_base(&test_qcow2);
+        let parent = mgr.find_parent_base(&test_qcow2).unwrap();
         assert_eq!(parent, Some(base_file));
 
         let standalone = dir.path().join("standalone.qcow2");
         write_qcow2_with_backing(&standalone, None);
-        assert!(mgr.find_parent_base(&standalone).is_none());
+        assert!(mgr.find_parent_base(&standalone).unwrap().is_none());
     }
 
     #[test]
@@ -1235,6 +1251,112 @@ mod tests {
         assert!(
             backed.exists(),
             "live base disk must survive when overlay cannot be read"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn referenced_backing_paths_follows_box_dir_symlink_and_skips_file_and_dangling() {
+        let (dir, mgr) = setup();
+        let boxes_dir = dir.path().join("boxes");
+
+        let backed = mgr.bases_dir.join("linked-box-base.ext4");
+        std::fs::write(&backed, b"live base via symlink").unwrap();
+
+        let real_box_dir = dir.path().join("external-box");
+        let real_disks_dir = real_box_dir.join("disks");
+        std::fs::create_dir_all(&real_disks_dir).unwrap();
+        write_qcow2_with_backing(
+            &real_disks_dir.join(disk_filenames::CONTAINER_DISK),
+            Some(&backed.to_string_lossy()),
+        );
+
+        let target_file = dir.path().join("not-a-dir.txt");
+        std::fs::write(&target_file, b"regular").unwrap();
+
+        std::os::unix::fs::symlink(&real_box_dir, boxes_dir.join("box-symlink")).unwrap();
+        std::os::unix::fs::symlink(&target_file, boxes_dir.join("file-symlink")).unwrap();
+        std::os::unix::fs::symlink(
+            dir.path().join("missing-box"),
+            boxes_dir.join("dangling-symlink"),
+        )
+        .unwrap();
+
+        let referenced = mgr
+            .referenced_backing_paths(&boxes_dir)
+            .expect("directory symlink must be followed and file/dangling symlinks skipped");
+        assert!(referenced.contains(&backed));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn referenced_backing_paths_fails_closed_on_symlink_loop() {
+        let (dir, mgr) = setup();
+        let boxes_dir = dir.path().join("boxes");
+
+        let link_a = boxes_dir.join("loop-a");
+        let link_b = boxes_dir.join("loop-b");
+        std::os::unix::fs::symlink(&link_b, &link_a).unwrap();
+        std::os::unix::fs::symlink(&link_a, &link_b).unwrap();
+
+        let result = mgr.referenced_backing_paths(&boxes_dir);
+        assert!(
+            matches!(result, Err(BoxliteError::Storage(_))),
+            "symlink loop in boxes_dir must fail closed with Storage error, got: {result:?}"
+        );
+    }
+
+    #[test]
+    fn find_parent_base_stops_at_first_hit_even_when_grandparent_is_corrupted() {
+        let (dir, mgr) = setup();
+
+        let grandparent = dir.path().join("grandparent.qcow2");
+        std::fs::write(&grandparent, b"QFI\xfb").unwrap();
+
+        let parent = mgr.bases_dir.join("parent01.qcow2");
+        write_qcow2_with_backing(&parent, Some(&grandparent.to_string_lossy()));
+
+        let child = mgr.bases_dir.join("child001.qcow2");
+        write_qcow2_with_backing(&child, Some(&parent.to_string_lossy()));
+
+        // find_parent_base(&child) must stop at `parent` without inspecting `grandparent`.
+        let found = mgr.find_parent_base(&child).unwrap();
+        assert_eq!(found.as_deref(), Some(parent.as_path()));
+    }
+
+    #[test]
+    fn try_gc_base_fails_closed_when_child_header_is_unreadable_or_corrupted() {
+        let (dir, mgr) = setup();
+        let boxes_dir = dir.path().join("boxes");
+
+        let child_id = base_id("corrupt1");
+        let child = mgr.bases_dir.join("corrupt1.qcow2");
+        std::fs::write(&child, b"QFI\xfb").unwrap();
+
+        let child_record = BaseDisk {
+            id: child_id.clone(),
+            source_box_id: "box-1".to_string(),
+            name: None,
+            kind: BaseDiskKind::CloneBase,
+            disk_info: DiskInfo {
+                base_path: child.to_string_lossy().to_string(),
+                container_disk_bytes: 0,
+                size_bytes: 0,
+            },
+            created_at: 0,
+        };
+        mgr.store().insert(&child_record).unwrap();
+
+        assert!(mgr.find_parent_base(&child).is_err());
+
+        mgr.try_gc_base(&child_id, &boxes_dir);
+        assert!(
+            mgr.store().find_by_id(&child_id).unwrap().is_some(),
+            "child DB record must remain intact when find_parent_base fails"
+        );
+        assert!(
+            child.exists(),
+            "child base file must remain intact when find_parent_base fails"
         );
     }
 }
