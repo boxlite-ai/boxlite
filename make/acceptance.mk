@@ -18,6 +18,7 @@ test\:docker\:worker:
 
 NATIVE_DIND_TARGET = $(if $(CARGO_TARGET_DIR),$(abspath $(CARGO_TARGET_DIR)),$(PROJECT_ROOT)/target)
 test\:integration\:vmm\:dind: _ensure-kvm _ensure-vmm-kernel $(if $(SETUP_DONE),,runtime\:debug)
+	@cargo test -p boxlite --features native --example native_dind_worker
 	@cargo build -p boxlite --features native --example native_dind_worker
 	@VMM_KERNEL="$(VMM_KERNEL)" $(DOCKER_PYTHON) tests/docker/acceptance.py \
 		--runner-a local --root "$(PROJECT_ROOT)" --runtime-dir "$(NATIVE_DIND_TARGET)/debug/runtime" \

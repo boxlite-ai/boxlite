@@ -22,7 +22,11 @@ Both phases must pass and the worker must confirm cleanup before
 Pass `DOCKER_ACCEPTANCE_ARGS='--download-proxy http://HOST:PORT'` for a
 guest-reachable download proxy. Treat the output directory as private.
 
-A failed run retains the runtime home for diagnosis. If recovery also fails,
+A failed run retains the runtime home for diagnosis. When startup fails,
+the worker accepts the Box's `Failed` state during cleanup so the original
+startup error reaches the caller. The run still fails.
+
+If recovery also fails,
 check that home for a running Box named `native-dind` before deleting it.
 
 ## Build and run

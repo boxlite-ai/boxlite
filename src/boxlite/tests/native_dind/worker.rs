@@ -3,7 +3,7 @@ use anyhow::{Context, Result, bail, ensure};
 use boxlite::experimental::custom_kernel::{self, KernelFormat, KernelOptions};
 use boxlite::experimental::{ExperimentalFeature, RuntimeBuilder, native_vmm};
 use boxlite::runtime::options::{BoxliteOptions, NetworkSpec, RootfsSpec};
-use boxlite::{BoxCommand, BoxOptions, LiteBox};
+use boxlite::{BoxCommand, BoxOptions, BoxStatus, LiteBox};
 use futures::{Stream, StreamExt};
 use serde_json::{Value, json};
 use std::io::BufRead;
@@ -88,7 +88,10 @@ impl Worker {
             }
             let status = bx.info().await?.status;
             ensure!(
-                status.is_stopped() || status.is_configured(),
+                matches!(
+                    status,
+                    BoxStatus::Stopped | BoxStatus::Configured | BoxStatus::Failed
+                ),
                 "unexpected cleanup status {status:?}"
             );
         }
@@ -163,4 +166,39 @@ async fn main() -> Result<()> {
         }
     }
     worker.stop().await
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+#[tokio::test]
+async fn close_preserves_a_failed_start() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let home = dir.path().join("home");
+    let runtime = boxlite::BoxliteRuntime::new(BoxliteOptions {
+        home_dir: home.clone(),
+        ..Default::default()
+    })?;
+    let options = BoxOptions {
+        rootfs: RootfsSpec::RootfsPath(dir.path().join("missing").display().to_string()),
+        auto_delete: Some(0),
+        ..Default::default()
+    };
+    let bx = runtime.create(options, Some(NAME.into())).await?;
+    bx.start()
+        .await
+        .expect_err("missing rootfs must prevent boot");
+    assert_eq!(bx.info().await?.status, boxlite::BoxStatus::Failed);
+
+    let mut worker = Worker {
+        runtime,
+        current: Some(bx),
+        home,
+    };
+    worker.stop().await?;
+    // Recovery looks up the persisted Box after the original handle is gone.
+    worker.stop().await?;
+    assert_eq!(
+        worker.runtime.get_info(NAME).await?.unwrap().status,
+        boxlite::BoxStatus::Failed
+    );
+    Ok(())
 }
