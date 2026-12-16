@@ -72,6 +72,7 @@ export class CiNativeWorkers {
         FROM ci_listener_state ledger JOIN ci_listener_state scope
           ON scope.namespace=ledger.namespace AND scope.record_key=ledger.payload->>'scope'
         WHERE ledger.namespace=$1 AND ledger.record_key LIKE 'box-native/%' AND ledger.schema_version=1
+          AND scope.record_key LIKE 'scope/%'
           AND scope.payload->'scope'->>'organization'=$5::uuid::text)`
       const matchingBoxes = `FROM box b
         WHERE b."organizationId"=$2 AND b.state<>$3 AND b.id IN (SELECT id FROM org_boxes)
@@ -88,7 +89,9 @@ export class CiNativeWorkers {
         [...parameters, limit, (page - 1) * limit],
       )
       if (rows.length > 0) return { rows, total: rows[0].total as number }
-      // A past-the-end page has no row to carry the windowed total; count the same small set once.
+      // An empty page 1 proves the set empty at this snapshot; only a
+      // past-the-end page needs the one-query count of the same small set.
+      if (page === 1) return { rows, total: 0 }
       const [count] = await tx.query(`${orgBoxes} SELECT count(*)::int AS total ${matchingBoxes}`, parameters)
       return { rows, total: count.total as number }
     })
