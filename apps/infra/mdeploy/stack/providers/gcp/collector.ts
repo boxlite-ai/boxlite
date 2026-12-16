@@ -77,7 +77,9 @@ export const gcpCollectorProvider =
         location: region,
         labels: { stage: $app.stage },
         ingress: 'INGRESS_TRAFFIC_INTERNAL_ONLY',
+        // The second-generation runtime, like every Cloud Run service here; see `api.ts`.
         template: {
+          executionEnvironment: 'EXECUTION_ENVIRONMENT_GEN2',
           serviceAccount: placement.serviceAccount,
           // The subnet is what gets this service to the ClickHouse host: its
           // packets carry no account and no matchable label, so the rule that

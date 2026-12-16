@@ -85,6 +85,11 @@ for (const stage of ['dev', 'prod', 'preview', 'stage']) {
     for (const service of services) {
       assert.deepEqual(service.args.labels, { stage }, `${service.logical} is missing its stage discovery label`)
       assert.equal(Object.hasOwn(service.args.template, 'labels'), false, 'inventory labels belong to the Service')
+      assert.equal(
+        service.args.template.executionEnvironment,
+        'EXECUTION_ENVIRONMENT_GEN2',
+        `${service.logical} runs on the first-generation runtime`,
+      )
     }
   })
 }

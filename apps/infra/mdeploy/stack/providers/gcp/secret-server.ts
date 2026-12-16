@@ -116,6 +116,8 @@ export function deploySecretServer({
         deletionProtection: false,
         scaling: { minInstanceCount: 1 },
         template: {
+          // The second-generation runtime, like every Cloud Run service here; see `api.ts`.
+          executionEnvironment: 'EXECUTION_ENVIRONMENT_GEN2',
           serviceAccount: runtime.email,
           scaling: { maxInstanceCount: 2 },
           vpcAccess: { egress: 'PRIVATE_RANGES_ONLY', networkInterfaces: [{ subnetwork }] },

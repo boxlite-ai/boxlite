@@ -72,6 +72,8 @@ export const gcpRegistryProxyProvider =
         // refuses the delete half of a rename. See the same line in `api.ts`.
         deletionProtection: false,
         template: {
+          // The second-generation runtime, like every Cloud Run service here; see `api.ts`.
+          executionEnvironment: 'EXECUTION_ENVIRONMENT_GEN2',
           serviceAccount: placement.serviceAccount,
           // An hour, which is also the most Cloud Run allows. See the note above.
           timeout: '3600s',

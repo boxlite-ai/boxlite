@@ -72,6 +72,10 @@ The API, collector, registry proxy and both Secret Server services set Service m
 Both use the deployed stage, for example `dev`, so Backoffice can select matching resources.
 Apply these labels before enabling strict inventory filtering; unlabeled resources remain excluded until deployment and Cloud Asset indexing complete.
 
+Every Cloud Run service — the API and its worker, the collector, the registry proxy and both Secret Server roles — declares the second-generation execution environment (`EXECUTION_ENVIRONMENT_GEN2`), which gives the container a full Linux interface rather than the first generation's intercepted syscalls.
+Declaring it here keeps a value applied by hand with `gcloud run services update --execution-environment=gen2` from being replaced by the next deploy.
+Changing the declared value creates a new revision and restarts each service it applies to.
+
 ## Verify and recover
 
 Run the shared [service checks](../deployment.md#verify-the-result), then inspect
