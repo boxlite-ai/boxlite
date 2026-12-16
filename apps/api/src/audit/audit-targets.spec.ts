@@ -117,6 +117,7 @@ describe('audit targets at HTTP boundaries', () => {
         expect(boxes.create.mock.calls[0][0]).toMatchObject({ cmd, entrypoint })
         if (outcome === 'timeout')
           expect(waitForStarted).toHaveBeenCalledWith(box.id, 'org', 30, expect.any(Function), {
+            admitted: true,
             id: box.id,
             state: box.state,
             errorReason: box.errorReason,
@@ -137,6 +138,7 @@ describe('audit targets at HTTP boundaries', () => {
     expect(await res.json()).toMatchObject({ boxId: box.id })
     expect(boxes.create).toHaveBeenCalledTimes(1)
     expect(waitForStarted).toHaveBeenCalledWith(box.id, 'org', 30, expect.any(Function), {
+      admitted: true,
       id: box.id,
       state: box.state,
       errorReason: box.errorReason,

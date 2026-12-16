@@ -8,6 +8,9 @@ export const CANCELLED_CHECKPOINT_TARGET_SQL = `EXISTS (
   WHERE operation."boxId" = box.id AND operation.state = 'cancelled'
 )`
 
+/** The reason on a Box whose checkpoint was cancelled so that its deletion can proceed. */
+export const CHECKPOINT_CANCELLED_FOR_DELETION = 'Checkpoint operation cancelled for Box deletion'
+
 /** Periodic retries and stale-row deletion must agree on which Boxes still need a runner receipt. */
 export function pendingDeletionTarget(hostedClientId: string | undefined) {
   if (!hostedClientId) return { sql: CANCELLED_CHECKPOINT_TARGET_SQL, parameters: {} }

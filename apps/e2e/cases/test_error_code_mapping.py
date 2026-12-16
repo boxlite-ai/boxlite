@@ -1,286 +1,124 @@
-"""Server-side HTTP error-code mapping conformance.
+"""Check the status and machine-readable code across hosted API boundaries."""
 
-Trigger each BoxliteError variant through the REST path and assert the
-(HTTP status, code string) the server returns matches the canonical table
-at src/shared/src/errors.rs:198-280.
-
-The Rust side enforces the table internally via the unit test
-`http_mapping_matches_canonical_table`. The Go runner does its own status
-classification (apps/runner/pkg/api/controllers/*.go, classifyExecError),
-and divergence is a known bug class — PR #678 surfaced one:
-`apps/runner/pkg/api/controllers/boxlite_exec.go:77` writes 500 for
-BoxliteError::Stopped instead of 409. This test sweeps all variants we can
-trigger over REST and catches sibling leaks the same way.
-
-Each case talks to the API directly via urllib rather than going through the
-Python SDK — the SDK wraps non-2xx into typed exceptions whose .args[0]
-string varies by version, while the raw HTTPError.code + JSON body code
-field are the contract this test pins.
-
-A case is marked `xfail(strict=True)` only when the leak is the one already
-documented (Stopped→500). Marking the others xfail would defeat the point.
-"""
-
-from __future__ import annotations
-
+import base64
 import json
-import urllib.error
-import urllib.request
-from typing import Any
+import os
+from contextlib import suppress
+
+import pytest
+from conftest import DEFAULT_IMAGE, wait_for_box_state, with_bounded_lifetime
+from preview import api, http
 
 import boxlite
-import pytest
 
-from conftest import DEFAULT_IMAGE, with_bounded_lifetime
-from e2e_auth import auth_context, request_json
-
-
-def _api_call(
-    method: str, path: str, body: dict | None = None
-) -> tuple[int, dict[str, Any] | None]:
-    """Return (status, decoded_json_body)."""
-    return request_json(method, path, body)
+pytestmark = pytest.mark.asyncio
+BOGUS_ID = "00000000-0000-0000-0000-000000000000"
 
 
-# ─── (status, code_substring) shared between table-driven assertions ─────────
+def assert_error(reply, status, code):
+    assert reply.status == status, reply.body[:500]
+    body = json.loads(reply.body)
+    assert body.get("code") == code, body
+    return body
 
 
-def _assert_http_code(
-    actual_status: int,
-    actual_body: dict | None,
-    expected_status: int,
-    expected_code_substr: str,
-    *,
-    msg: str,
-) -> None:
-    body_str = json.dumps(actual_body) if actual_body else "<no body>"
-    assert actual_status == expected_status, (
-        f"{msg}: got HTTP {actual_status}, expected {expected_status}; body={body_str}"
-    )
-    # Server returns either `{"code": "..."}` (typed error), `{"error": "..."}`
-    # (older path), or a NestJS exception envelope. Accept any of those if the
-    # canonical code substring is anywhere in the body.
-    assert expected_code_substr in body_str.lower(), (
-        f"{msg}: expected code substring {expected_code_substr!r} not in body={body_str}"
-    )
-
-
-# ─── 4xx variants — trigger via REST and assert the mapping ──────────────────
-
-
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "Production bug: CreateBoxDto.cpus has @Min(1) (apps/api/src/boxlite-rest/"
-        "dto/create-box.dto.ts:24) but the global ValidationPipe at "
-        "apps/api/src/main.ts:65-69 only sets transform=true (no whitelist). "
-        "cpus=0 gets silently coerced to the org default of 1 cpu and the box "
-        "is created (HTTP 201) instead of 400. Same root cause as PR #662 "
-        "(undersized resources at create boundary) — fix likely needs adding "
-        "whitelist:true + forbidNonWhitelisted:true OR explicit @Min enforcement "
-        "in the createFromSnapshot path."
-    ),
+@pytest.mark.parametrize(
+    "fields,headers,detail",
+    [
+        ({"unknown_option": True}, {}, "unknown_option"),
+        ({}, {"Idempotency-Key": "not-a-uuid"}, "Idempotency-Key"),
+    ],
 )
-@pytest.mark.asyncio
-async def test_invalid_argument_zero_cpu_returns_400(rt):
-    """POST /boxes with cpus=0 should surface InvalidArgument → 400."""
-    ctx = auth_context()
-    status, body = _api_call(
+async def test_invalid_create(rt, e2e_auth, fields, headers, detail):
+    body = with_bounded_lifetime({"image": DEFAULT_IMAGE, **fields})
+    reply = await http(
+        e2e_auth.url_for(e2e_auth.v1("boxes")),
         "POST",
-        ctx.v1("boxes"),
-        with_bounded_lifetime(
-            {"image": DEFAULT_IMAGE, "cpus": 0, "memory_mib": 256, "disk_size_gb": 4}
-        ),
+        {**e2e_auth.auth_headers(content_type=True), **headers},
+        json.dumps(body).encode(),
     )
-    _assert_http_code(
-        status,
-        body,
-        expected_status=400,
-        expected_code_substr="invalid",
-        msg="POST /boxes cpus=0",
-    )
+    if 200 <= reply.status < 300:
+        await rt.remove(json.loads(reply.body)["box_id"], force=True)
+    assert detail in assert_error(reply, 400, "invalid_argument")["message"]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "Production bug: CreateBoxDto.memory_mib has @Min(128) but negative "
-        "values are silently coerced to the org default (1024 MiB). Same root "
-        "cause as test_invalid_argument_zero_cpu_returns_400 — the global "
-        "ValidationPipe doesn't reject out-of-range values for @IsOptional "
-        "fields when transform=true coerces them through."
-    ),
+@pytest.mark.parametrize(
+    "raw,headers,status,code",
+    [
+        (b'{"image":', {}, 400, "invalid_argument"),
+        (b" " * 102_400 + b"{}", {}, 413, "invalid_argument"),
+        (b"{}", {"Content-Encoding": "unknown"}, 415, "unsupported"),
+    ],
+    ids=["malformed-json", "oversized", "unsupported-encoding"],
 )
-@pytest.mark.asyncio
-async def test_invalid_argument_negative_memory_returns_400(rt):
-    """POST /boxes with memory=-1 should surface InvalidArgument → 400."""
-    ctx = auth_context()
-    status, body = _api_call(
+async def test_create_request_errors(e2e_auth, raw, headers, status, code):
+    ctx = e2e_auth
+    reply = await http(
+        ctx.url_for(ctx.v1("boxes")),
         "POST",
-        ctx.v1("boxes"),
-        with_bounded_lifetime(
-            {"image": DEFAULT_IMAGE, "cpus": 1, "memory_mib": -1, "disk_size_gb": 4}
-        ),
+        {**ctx.auth_headers(content_type=True), **headers},
+        raw,
     )
-    _assert_http_code(
-        status,
-        body,
-        expected_status=400,
-        expected_code_substr="invalid",
-        msg="POST /boxes memory=-1",
+    assert_error(reply, status, code)
+
+
+@pytest.mark.parametrize("headers", [{}, {"Authorization": "Bearer invalid"}])
+async def test_unauthenticated_requests(e2e_auth, headers):
+    reply = await http(e2e_auth.url_for(e2e_auth.v1("boxes")), headers=headers)
+    assert_error(reply, 401, "unauthenticated")
+    assert reply.headers["www-authenticate"] == "Bearer"
+
+
+@pytest.mark.parametrize("method", ["GET", "DELETE"])
+async def test_unknown_box(e2e_auth, method):
+    assert_error(await api(e2e_auth, method, f"boxes/{BOGUS_ID}"), 404, "not_found")
+
+
+async def test_unknown_image(rt, e2e_auth):
+    body = with_bounded_lifetime(
+        {"image": "docker.io/library/alpine:e2e-missing-tag-00000000"}
     )
-
-
-@pytest.mark.asyncio
-async def test_not_found_for_unknown_box_id_returns_404(rt):
-    """GET /boxes/{uuid} for non-existent id should surface NotFound → 404."""
-    ctx = auth_context()
-    bogus_id = "00000000-0000-0000-0000-000000000000"
-    status, body = _api_call("GET", ctx.v1(f"boxes/{bogus_id}"))
-    _assert_http_code(
-        status,
-        body,
-        expected_status=404,
-        expected_code_substr="not",
-        msg=f"GET /boxes/{bogus_id}",
-    )
-
-
-@pytest.mark.asyncio
-async def test_remove_unknown_box_id_returns_404(rt):
-    """DELETE /boxes/{uuid} for non-existent id should also surface
-    NotFound → 404 (not 200 silent / not 500)."""
-    ctx = auth_context()
-    bogus_id = "00000000-0000-0000-0000-000000000000"
-    status, body = _api_call("DELETE", ctx.v1(f"boxes/{bogus_id}"))
-    _assert_http_code(
-        status,
-        body,
-        expected_status=404,
-        expected_code_substr="not",
-        msg=f"DELETE /boxes/{bogus_id}",
-    )
-
-
-@pytest.mark.asyncio
-async def test_image_pull_failed_returns_422(rt):
-    """POST /boxes with an unregistered image should surface ImageError → 422."""
-    ctx = auth_context()
-    bogus_image = "this-image-was-never-registered:0.0.0"
-    status, body = _api_call(
-        "POST",
-        ctx.v1("boxes"),
-        with_bounded_lifetime(
-            {"image": bogus_image, "cpus": 1, "memory_mib": 256, "disk_size_gb": 4}
-        ),
-    )
-    # Some implementations return 404 (snapshot lookup miss) instead of 422
-    # (image pull failed at runner). Both are 4xx and "image" or "not found"
-    # in the body; 500 would be a leak.
-    body_str = json.dumps(body) if body else ""
-    assert 400 <= status < 500, (
-        f"bogus image leaked a 5xx: HTTP {status}, body={body_str}"
-    )
-    assert any(
-        kw in body_str.lower() for kw in ("image", "snapshot", "not found", "pull")
-    ), f"422 body does not explain the cause: {body_str}"
-
-
-@pytest.mark.asyncio
-async def test_execution_missing_command_returns_exit_127(rt, image):
-    """A missing executable returns a normal execution, never HTTP 5xx."""
-    box = await rt.create(boxlite.BoxOptions(image=image, auto_remove=True))
+    reply = await api(e2e_auth, "POST", "boxes", body)
+    result = json.loads(reply.body)
     try:
-        execution = await box.exec("/nonexistent/binary", [], None)
-        result = await execution.wait()
-        assert result.exit_code == 127
+        assert reply.status == 422, result
+        assert result.get("code") == "image_pull_failed", result
+        assert result.get("boxId"), result
+    finally:
+        if box_id := result.get("boxId") or result.get("box_id"):
+            with suppress(boxlite.NotFoundError):
+                await rt.remove(box_id, force=True)
+
+
+async def test_missing_execution(box, e2e_auth):
+    ctx = e2e_auth
+    path = f"boxes/{box.id}/executions/{BOGUS_ID}"
+    assert_error(await api(ctx, "GET", path), 404, "not_found")
+    reply = await http(
+        ctx.url_for(ctx.v1(f"{path}/attach")),
+        headers={
+            **ctx.auth_headers(),
+            "Connection": "Upgrade",
+            "Upgrade": "websocket",
+            "Sec-WebSocket-Version": "13",
+            "Sec-WebSocket-Key": base64.b64encode(os.urandom(16)).decode(),
+        },
+    )
+    assert_error(reply, 404, "not_found")
+    assert reply.headers["x-boxlite-error-code"] == "not_found"
+
+
+async def test_box_lifecycle_conflicts(rt, image, e2e_auth):
+    ctx = e2e_auth
+    name = f"e2e-err-{os.urandom(4).hex()}"
+    box = await rt.create(boxlite.BoxOptions(image=image, auto_remove=False), name=name)
+    try:
+        duplicate = with_bounded_lifetime({"name": name, "image": image})
+        assert_error(await api(ctx, "POST", "boxes", duplicate), 409, "already_exists")
+        await box.stop()
+        await wait_for_box_state(rt, box.id, "stopped")
+        assert_error(
+            await api(ctx, "POST", f"boxes/{box.id}/stop", {}), 409, "invalid_state"
+        )
     finally:
         await rt.remove(box.id, force=True)
-
-
-@pytest.mark.asyncio
-async def test_resource_exhausted_over_cpu_quota_returns_429(rt):
-    """POST /boxes with cpus far above the per-box limit should surface
-    ResourceExhausted → 429 (not 400, not 500)."""
-    ctx = auth_context()
-    status, body = _api_call(
-        "POST",
-        ctx.v1("boxes"),
-        with_bounded_lifetime(
-            {"image": DEFAULT_IMAGE, "cpus": 999, "memory_mib": 256, "disk_size_gb": 4}
-        ),
-    )
-    # The mapping says 429 ResourceExhausted; some implementations may also
-    # 400 InvalidArgument (treating it as a parse-time validation failure).
-    # Either 4xx is acceptable; a 500 is the bug.
-    body_str = json.dumps(body) if body else ""
-    assert status in (400, 422, 429), (
-        f"over-quota CPU got HTTP {status}; expected 4xx, body={body_str}"
-    )
-
-
-@pytest.mark.asyncio
-async def test_invalid_state_stop_already_stopped_returns_4xx(rt, image):
-    """POST /boxes/{id}/stop twice on the same box should never 5xx.
-    Acceptable: 200/204 (idempotent), 409 (invalid_state per canonical map),
-    or 400 with body containing 'state change in progress' (race protection
-    on overlapping state transitions). Strictly excluded: 500."""
-    box = await rt.create(boxlite.BoxOptions(image=image, auto_remove=True))
-    ctx = auth_context()
-    try:
-        # First stop kicks off the running→stopped transition; the second may
-        # land while the first is still in flight (state == "stopping").
-        _api_call("POST", ctx.v1(f"boxes/{box.id}/stop"), {})
-        status2, body2 = _api_call(
-            "POST", ctx.v1(f"boxes/{box.id}/stop"), {}
-        )
-        body_str = json.dumps(body2) if body2 else ""
-        assert status2 < 500, (
-            f"double-stop leaked HTTP {status2} (5xx); body={body_str}"
-        )
-        if status2 not in (200, 204, 409):
-            assert any(kw in body_str.lower() for kw in (
-                "state change", "not started", "not running", "already stopped",
-            )), (
-                f"double-stop got HTTP {status2} but body doesn't explain the "
-                f"race-protection rejection: {body_str}"
-            )
-    finally:
-        # Tolerate the race here too — the runner may still be in
-        # "stopping" when we ask to remove, and respond with 400. Best-effort.
-        try:
-            await rt.remove(box.id, force=True)
-        except Exception:
-            pass
-
-
-@pytest.mark.asyncio
-async def test_invalid_token_returns_401_not_500():
-    """Auth boundary: tampered bearer must surface 401/403, never 500."""
-    ctx = auth_context()
-    req = urllib.request.Request(
-        ctx.url_for("/v1/me"),
-        method="GET",
-        headers={"Authorization": "Bearer this-token-is-clearly-not-real"},
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=15) as r:
-            pytest.fail(f"bad token got HTTP {r.status} — should be 401")
-    except urllib.error.HTTPError as e:
-        assert e.code in (401, 403), (
-            f"bad token returned HTTP {e.code} — should be 401/403"
-        )
-
-
-@pytest.mark.asyncio
-async def test_missing_auth_header_returns_401_not_500():
-    """No Authorization header should surface 401, not 500."""
-    ctx = auth_context()
-    req = urllib.request.Request(ctx.url_for("/v1/me"), method="GET")
-    try:
-        with urllib.request.urlopen(req, timeout=15) as r:
-            pytest.fail(f"missing auth got HTTP {r.status} — should be 401")
-    except urllib.error.HTTPError as e:
-        assert e.code in (401, 403), (
-            f"missing auth returned HTTP {e.code} — should be 401/403"
-        )

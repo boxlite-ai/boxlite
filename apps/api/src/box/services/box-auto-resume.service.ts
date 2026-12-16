@@ -3,7 +3,13 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { Injectable, RequestTimeoutException } from '@nestjs/common'
+import {
+  ConflictException,
+  HttpException,
+  Injectable,
+  NotFoundException,
+  ServiceUnavailableException,
+} from '@nestjs/common'
 import { BoxService, ProxyAdmission } from './box.service'
 import { BoxStateWaiterService } from './box-state-waiter.service'
 import { OrganizationService } from '../../organization/services/organization.service'
@@ -18,15 +24,13 @@ import { PlatformReason } from '../../common/context/platform-reason.enum'
 import { beginBoxOperation } from '../utils/box-operation.util'
 import { RequestTiming, requestTiming } from '../../common/utils/request-timing.util'
 import { WithInstrumentation } from '../../common/decorators/otel.decorator'
+import { BoxReadinessError } from '../errors/box-readiness.error'
+
+export class ResumeLockTimeoutError extends ConflictException {}
 
 export const AUTO_RESUME_TIMEOUT_SECONDS = 30
 
-// States an auto-resume may wait out: either the box is stopped (or on its
-// way there) and can be started again, or it is already on its way up. Every
-// other non-STARTED state — ERROR, ARCHIVED/ARCHIVING, DESTROYED/DESTROYING,
-// RESIZING, UNKNOWN — either never reaches STARTED on its own or needs an
-// explicit operator action, so waiting 30s to time out is strictly worse for
-// the caller than an immediate refusal.
+// These states can reach STARTED by auto-resuming or waiting for an in-flight operation.
 export const AUTO_RESUMABLE_STATES: readonly BoxState[] = [
   BoxState.STOPPED,
   BoxState.STOPPING,
@@ -35,7 +39,33 @@ export const AUTO_RESUMABLE_STATES: readonly BoxState[] = [
   BoxState.RESTORING,
 ]
 
-type ResumeBox = Pick<Box, 'id' | 'state' | 'desiredState'>
+type ResumeBox = Pick<Box, 'id' | 'state' | 'desiredState' | 'errorReason' | 'failureCode'>
+
+export function boxResumeRefusal(box: ResumeBox): HttpException | undefined {
+  const boxId = box.id
+  const state = box.state
+  const platformFailure = box.failureCode === 'engine_unavailable' || box.failureCode === 'internal'
+  if (state === BoxState.ERROR || (state === BoxState.ARCHIVED && platformFailure)) {
+    return new BoxReadinessError(box, boxId)
+  }
+  if (state === BoxState.DESTROYED) {
+    return new NotFoundException({ message: `Box ${boxId} not found`, code: 'not_found', boxId })
+  }
+  if (state === BoxState.UNKNOWN && box.desiredState !== BoxDesiredState.DESTROYED) {
+    return new ServiceUnavailableException({
+      message: `Box ${boxId} cannot be resumed (state: ${state})`,
+      code: 'upstream_unavailable',
+      boxId,
+    })
+  }
+  if (state !== BoxState.STARTED && !AUTO_RESUMABLE_STATES.includes(state)) {
+    return new ConflictException({
+      message: `Box ${boxId} cannot be resumed (state: ${state})`,
+      code: 'invalid_state',
+      boxId,
+    })
+  }
+}
 
 function isReady(box: ResumeBox): boolean {
   return box.state === BoxState.STARTED && box.desiredState !== BoxDesiredState.STOPPED
@@ -110,7 +140,11 @@ export class BoxAutoResumeService {
     const deadline = Date.now() + AUTO_RESUME_TIMEOUT_SECONDS * 1000
     while (!(await this.redisLockProvider.lock(lockKey, AUTO_RESUME_TIMEOUT_SECONDS))) {
       if (Date.now() >= deadline) {
-        throw new RequestTimeoutException(`Timed out waiting to resume box ${boxId}`)
+        throw new ResumeLockTimeoutError({
+          message: `Box ${boxId} state change is already in progress`,
+          code: 'invalid_state',
+          boxId,
+        })
       }
       await new Promise((resolve) => setTimeout(resolve, 50))
     }

@@ -299,7 +299,7 @@ func TestProxyDoesNotCacheTunnelAccess(t *testing.T) {
 	}
 	status.Store(http.StatusNotFound)
 	allowed, err = proxy.tunnelAccess(context.Background(), "AbCdEf123456", 3000, nil)
-	if err == nil || err.status != http.StatusNotFound || allowed != nil {
+	if err == nil || err.StatusCode != http.StatusNotFound || allowed != nil {
 		t.Fatalf("revoked port remained authorized: allowed=%v err=%v", allowed, err)
 	}
 }

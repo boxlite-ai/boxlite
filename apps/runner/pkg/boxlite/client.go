@@ -22,6 +22,7 @@ import (
 
 	boxlite "github.com/boxlite-ai/boxlite/sdks/go"
 	"github.com/boxlite-ai/runner/pkg/api/dto"
+	"github.com/boxlite-ai/runner/pkg/common"
 	"github.com/boxlite-ai/runner/pkg/models"
 	"github.com/boxlite-ai/runner/pkg/models/enums"
 	"github.com/containerd/errdefs"
@@ -845,13 +846,20 @@ func (c *Client) recordPulledImage(ctx context.Context, boxId string, bx boxInfo
 	}
 }
 
+func boxLookupError(err error) error {
+	if boxlite.IsNotFound(err) {
+		return fmt.Errorf("%w: %w", common.ErrBoxMissing, err)
+	}
+	return err
+}
+
 // Start starts a stopped box and returns the runtime version.
 func (c *Client) Start(ctx context.Context, boxId string, authToken *string, metadata map[string]string) (string, error) {
 	// Same boundary check as Create: Start replays the volume mount record
 	// write from metadata and looks the box up by name, so a
 	// traversal-shaped id is rejected before any of that runs.
 	if strings.ContainsAny(boxId, "/\\") || strings.Contains(boxId, "..") {
-		return "", fmt.Errorf("invalid box id %q: must not contain path separators or '..'", boxId)
+		return "", errdefs.ErrInvalidArgument.WithMessage(fmt.Sprintf("invalid box id %q: must not contain path separators or '..'", boxId))
 	}
 
 	operation, err := c.lockCheckpointTarget(ctx, boxId)
@@ -912,7 +920,7 @@ func (c *Client) Destroy(ctx context.Context, boxId string) error {
 	// volume mount record paths below all key off boxId, so a
 	// traversal-shaped id is rejected before any of them runs.
 	if strings.ContainsAny(boxId, "/\\") || strings.Contains(boxId, "..") {
-		return fmt.Errorf("invalid box id %q: must not contain path separators or '..'", boxId)
+		return errdefs.ErrInvalidArgument.WithMessage(fmt.Sprintf("invalid box id %q: must not contain path separators or '..'", boxId))
 	}
 
 	operation, err := c.checkpointOperations().Lock(ctx, boxId)
@@ -1173,7 +1181,7 @@ func (c *Client) getOrFetchBox(ctx context.Context, boxId string) (*boxlite.Box,
 		// ask a spent handle.
 		info, err := cached.Info(ctx)
 		if err != nil {
-			return nil, err
+			return nil, boxLookupError(err)
 		}
 		// Paused counts as up: the VM is frozen for a snapshot's point-in-time
 		// consistency, not stopped, and its handle still drives a live machine.
@@ -1190,7 +1198,7 @@ func (c *Client) getOrFetchBox(ctx context.Context, boxId string) (*boxlite.Box,
 	}
 	bx, err := c.runtime.Get(ctx, id)
 	if err != nil {
-		return nil, fmt.Errorf("box %s not found: %w", boxId, err)
+		return nil, boxLookupError(fmt.Errorf("box %s not found: %w", boxId, err))
 	}
 
 	c.mu.Lock()

@@ -135,6 +135,13 @@ describe('hosted Agent proxy', () => {
     },
   )
 
+  it('preserves the image failure when Agent work requires a ready Box', async () => {
+    lookup.mockResolvedValueOnce({ ...running, state: 'error', failureCode: 'image_pull_failed' })
+    const result = await fetch(base + '/a/turns', { method: 'POST' })
+    expect(result.status).toBe(422)
+    expect(await result.json()).toMatchObject({ error: { type: 'ImageError', code: 'image_pull_failed' } })
+  })
+
   it('refuses new Agent work when billing blocks during Box readiness', async () => {
     lookup.mockResolvedValue({ ...running, state: 'stopped', desiredState: 'stopped', autoResume: true })
     const entered = deferred<void>()

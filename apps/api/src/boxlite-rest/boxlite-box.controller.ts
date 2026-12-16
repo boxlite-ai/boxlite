@@ -76,6 +76,10 @@ const CHECKPOINT_BOX_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 // TIMED_OUT_DIAGNOSTIC_READ_DEADLINE_MS.)
 const PERSISTED_FAILURE_READ_DEADLINE_MS = 2_000
 
+function admittedBox({ id, state, errorReason, failureCode, recoverable }: Box) {
+  return { id, state, errorReason, failureCode, recoverable, admitted: true as const }
+}
+
 // Spec-first surface: the contract is openapi/box.openapi.yaml, not the
 // generated product spec (which `:prefix` routes would render invalid).
 @ApiExcludeController()
@@ -238,6 +242,7 @@ export class BoxliteBoxController {
                   // Same INSERT this request made — the freshFromInsert skip
                   // applies here too (identical contract to the branch below).
                   freshFromInsert: true,
+                  admitted: true as const,
                 },
                 abort.signal,
               )
@@ -337,10 +342,16 @@ export class BoxliteBoxController {
           state: box.state,
           errorReason: box.errorReason,
           freshFromInsert: true,
+          admitted: true as const,
         })
       }
       return boxToBoxResponse(box)
     } catch (error) {
+      if (!organization)
+        throw new BadRequestException({
+          message: 'An organization is required to create a box',
+          code: 'invalid_argument',
+        })
       this.logCreateFailure(error, dto, organization.id, boxId)
       throw error
     } finally {
@@ -388,11 +399,7 @@ export class BoxliteBoxController {
       ])
       if (read.box) {
         if (read.box.state === BoxState.ERROR) {
-          return new BoxReadinessError({
-            message: `Box state transition failed: ${read.box.errorReason || 'Unknown error'}`,
-            code: 'BOX_STATE_TRANSITION_FAILED',
-            boxId,
-          })
+          return new BoxReadinessError(read.box, boxId)
         }
       } else {
         // A failed or timed-out read leaves the original error standing,
@@ -469,19 +476,8 @@ export class BoxliteBoxController {
           authContext.organizationId,
           30,
           request?.[ON_BOX_STARTED],
-          box.state === BoxState.STARTED
-            ? undefined
-            : {
-                id: box.id,
-                state: box.state,
-                errorReason: box.errorReason,
-                // No freshFromInsert here, unlike the create flow: createBox
-                // notifies the runner before this wait begins, so a fast
-                // import failure can publish ERROR before the waiter
-                // registers its callback — pub/sub drops an event with no
-                // listener, and the post-subscribe re-read is the only prompt
-                // recovery.
-              },
+          // Import can publish a failure before registration, so keep the post-subscribe read.
+          box.state === BoxState.STARTED ? undefined : admittedBox(box),
         ),
       )
     } catch (error) {
@@ -631,6 +627,7 @@ export class BoxliteBoxController {
         authContext.organizationId,
         30,
         request?.[ON_BOX_STARTED],
+        { id: box.id, admitted: true as const },
       )
       return boxToBoxResponse(dto)
     }
@@ -639,7 +636,13 @@ export class BoxliteBoxController {
     if (box.state === BoxState.STARTED) request?.[ON_BOX_STARTED]?.()
     let dto = await this.boxService.toBoxDto(box)
     if (dto.state !== BoxState.STARTED) {
-      dto = await this.boxStateWaiter.waitForStarted(box.id, authContext.organizationId, 30, request?.[ON_BOX_STARTED])
+      dto = await this.boxStateWaiter.waitForStarted(
+        box.id,
+        authContext.organizationId,
+        30,
+        request?.[ON_BOX_STARTED],
+        { id: box.id, admitted: true as const },
+      )
     }
     return boxToBoxResponse(dto)
   }

@@ -37,10 +37,7 @@ export abstract class BoxAction {
     box: Box,
     state: BoxState,
     { lockCode, request }: BoxActionContext,
-    runnerId?: string | null | undefined,
-    errorReason?: string,
-    daemonVersion?: string,
-    recoverable?: boolean,
+    options: { errorReason?: string; daemonVersion?: string; failureCode?: string } = {},
   ) {
     //  check if the lock code is still valid
     const lockKey = getStateChangeLockKey(box.id)
@@ -66,33 +63,17 @@ export abstract class BoxAction {
       return
     }
 
-    const updateData: Partial<Box> = {
-      state,
+    const updateData: Partial<Box> = { state }
+    if (state === BoxState.ERROR) {
+      updateData.recoverable = false
+      updateData.failureCode = options.failureCode ?? null
     }
-
-    if (runnerId !== undefined) {
-      updateData.runnerId = runnerId
-    }
-
-    if (errorReason !== undefined) {
-      updateData.errorReason = errorReason
-      if (state === BoxState.ERROR) {
-        updateData.recoverable = recoverable ?? false
-      }
-    }
-
+    if (options.errorReason !== undefined) updateData.errorReason = options.errorReason
     if (box.state === BoxState.ERROR && !box.errorReason) {
       updateData.errorReason = 'Box is in error state during update'
       updateData.recoverable = false
     }
-
-    if (daemonVersion !== undefined) {
-      updateData.daemonVersion = daemonVersion
-    }
-
-    if (recoverable !== undefined) {
-      updateData.recoverable = recoverable
-    }
+    if (options.daemonVersion !== undefined) updateData.daemonVersion = options.daemonVersion
 
     await this.boxRepository.update(box.id, { updateData, entity: box, cause: request?.causeFor(box) })
   }

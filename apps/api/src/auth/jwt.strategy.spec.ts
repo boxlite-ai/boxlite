@@ -6,6 +6,8 @@
 
 import { Request } from 'express'
 import * as jose from 'jose'
+import { JwksClient, JwksRateLimitError, SigningKeyNotFoundError } from 'jwks-rsa'
+import { CombinedAuthGuard } from './combined-auth.guard'
 import { JwtStrategy } from './jwt.strategy'
 import { UserService } from '../user/user.service'
 import { LoginEventRecorder } from './login-event.recorder'
@@ -40,6 +42,24 @@ function buildStrategy(protectedRegistration = true, legalEnabled = false) {
 
   return { strategy, userService, loginEvents }
 }
+
+it.each([
+  [new JwksRateLimitError('limited'), 503, 'upstream_unavailable'],
+  [Object.assign(new Error('DNS'), { code: 'EAI_AGAIN' }), 503, 'upstream_unavailable'],
+  [new SigningKeyNotFoundError('unknown kid'), 401, 'unauthenticated'],
+] as const)('classifies signing key failure %s', async (error, status, code) => {
+  const keys = jest.spyOn(JwksClient.prototype, 'getKeys').mockRejectedValue(error)
+  try {
+    const { strategy } = buildStrategy()
+    const header = Buffer.from(JSON.stringify({ alg: 'RS256', kid: 'key' })).toString('base64url')
+    const request = { headers: { authorization: `Bearer ${header}.e30.c2ln` } } as Request
+    const failure = new Promise((fail) => Object.assign(strategy, { fail }).authenticate(request))
+    const result = failure.then((info) => new CombinedAuthGuard().handleRequest(null, false, [info]))
+    await expect(result).rejects.toMatchObject({ status, response: { code } })
+  } finally {
+    keys.mockRestore()
+  }
+})
 
 describe('JwtStrategy.validate — local account access', () => {
   it.each([undefined, '', '   ', 42])(

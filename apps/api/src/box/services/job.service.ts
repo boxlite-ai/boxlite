@@ -30,6 +30,7 @@ import { JobStateHandlerService } from './job-state-handler.service'
 import { requiresVolumeMountOptions, VOLUME_MOUNT_OPTIONS_CAPABILITY } from '../utils/runner-volume-mount-options'
 import { propagation, context as otelContext, ROOT_CONTEXT } from '@opentelemetry/api'
 import { PaginatedList } from '../../common/interfaces/paginated-list.interface'
+import { DEFAULT_STALE_TIMEOUT_MINUTES, STALE_JOB_ERROR_REASON } from '../constants/box.constants'
 import { runnerJobQueueKey } from '../constants/runner-job-queue'
 import { startTimedOperation, WithInstrumentation } from '../../common/decorators/otel.decorator'
 import { jobStatusFlushConfig } from '../../config/configuration'
@@ -37,7 +38,6 @@ import { isUUID } from 'class-validator'
 
 const REDIS_BLOCKING_COMMAND_TIMEOUT_BUFFER_MS = 3_000
 
-const DEFAULT_STALE_TIMEOUT_MINUTES = 10
 export const JOB_STATUS_BATCH_MAX_WAIT_MS = 5
 export const JOB_STATUS_BATCH_MAX_SIZE = 32
 
@@ -1065,11 +1065,7 @@ export class JobService implements OnModuleDestroy {
 
       for (const job of staleJobs) {
         try {
-          await this.updateJobStatus(
-            job.id,
-            JobStatus.FAILED,
-            `Job timed out - no update received for ${DEFAULT_STALE_TIMEOUT_MINUTES} minutes`,
-          )
+          await this.updateJobStatus(job.id, JobStatus.FAILED, STALE_JOB_ERROR_REASON)
 
           this.logger.warn(
             `Marked job ${job.id} (type: ${job.type}, resource: ${job.resourceType} ${job.resourceId}) as failed due to timeout`,

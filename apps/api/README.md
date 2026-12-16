@@ -518,6 +518,11 @@ The destination, internal Box path, credential and timeout belong to that reques
 File transfers disable the upstream timeout, `POST /exec` allows six minutes (360s) — and `sync: true` requests verify that the target runner advertises the `sync-exec` capability before forwarding — while other routes use five minutes.
 Overlapping operations can complete or disconnect independently.
 
+The internal preview `ensure-ready` endpoint uses HTTP status to control polling.
+A refused Box state returns `400` with a specific cause. The preview proxy stops
+polling and maps that cause to the public HTTP status. A lock wait that times
+out returns `408` internally so the proxy can continue its normal polling.
+
 ## Request idempotency and replay
 
 Hosted `/api/v1` writes returning finite JSON or empty responses honour an optional
@@ -535,7 +540,8 @@ Equivalent organization-prefixed routes share identity after the prefix is autho
 
 Hosted Box API errors expose `code` and `message` at the top level; local runtime errors
 nest these fields under `error`. Both use the shared OpenAPI `ErrorResponse` definition.
-The mismatch, pending, and unknown status/code pairs follow [E2B's idempotent creation contract](https://docs.e2b.dev/sandbox/idempotency).
+Use the error code to decide whether a write reached the service. A `503` can mean
+that reservation failed before dispatch or that a dispatched write has an unknown outcome.
 
 | Condition                                                                      | Response                                                     |
 | ------------------------------------------------------------------------------ | ------------------------------------------------------------ |
@@ -543,13 +549,15 @@ The mismatch, pending, and unknown status/code pairs follow [E2B's idempotent cr
 | Invalid or duplicate key, or a keyed request body with a non-JSON content type | `400`                                                        |
 | Same key with changed business input                                           | `409 idempotency_request_mismatch`                           |
 | Original owner still active                                                    | `409 idempotency_in_progress`                                |
-| Outcome cannot be confirmed                                                    | `422 idempotency_outcome_unknown`; no redispatch             |
+| Outcome cannot be confirmed                                                    | `422 idempotency_outcome_unknown`, or `503` when caused by a platform failure. No redispatch. |
 | Reservation storage unavailable                                                | `503 idempotency_storage_unavailable`; no dispatch           |
 
 Records expire 24 hours after first use. Heartbeats and retries preserve this absolute deadline.
 Only trusted validation or proven pre-effect admission errors make the same key retryable.
-Submitted work, downstream errors, disconnects, and unclassified exceptions retain the fence;
-the original owner can still record a late success. Never automatically switch keys after unknown.
+Submitted work, downstream errors, disconnects, and unclassified exceptions retain the fence.
+The original owner can still record a late success. During a rolling upgrade, older replicas
+may return `422` for the same unknown outcome that newer replicas identify as `503`.
+Neither response carries `Retry-After`. Never automatically switch keys after an unknown outcome.
 The response representation is limited to 1 MiB. Oversized responses and interrupted runner
 responses retain unknown. Records store the response, request fingerprint, and trusted resource
 metadata so audit entries for the original request and its replays identify the same resource.
@@ -2309,6 +2317,11 @@ pre-deploy migrations must run before the first deployment that serves traffic w
 these defaults, and rolling back to a build without them reintroduces the mixed
 fleet windows described below.
 
+A request above a verified per-Box CPU, memory or disk limit returns `400 invalid_argument`.
+Reduce the requested size before retrying. Reaching the organization's Box count limit
+returns `429 resource_exhausted`. If Commerce cannot verify the requested size, the API
+returns `503 upstream_unavailable`.
+
 Only commercial checks move after dispatch. Authentication, organization and data
 permissions, suspension, local validation, registry admission, image resolution,
 and cold-pull accounting retain their existing boundaries. Proxy execution and
@@ -2849,7 +2862,15 @@ only gets a missed `daemonVersion` backfilled; destroy intent, stop intent, and
 a box reassigned to another runner keep the plain warn. A failure the runner
 itself reported never recovers: the box row carries the runner's words
 (`runnerReported` true, its own `recoverable` claim verbatim), and no completion
-rewrites a create the runner said failed. TypeORM uses Redis key prefix
+rewrites a create the runner said failed. The API recognizes a Runner report by
+its boolean `recoverable` and string `errorReason`. It ignores any `runnerReported`
+field in the report. A report with `code` and `errorReason` alone carries a
+diagnostic code without claiming recovery or blocking late completion.
+The stale-job monitor stores its plain timeout message so a
+late completion remains eligible for recovery. The API classifies that timeout
+as `engine_unavailable`.
+
+TypeORM uses Redis key prefix
 `typeorm:`; direct Box-cache invalidation must preserve that prefix and delete
 every current and previous lookup-key variant, one DEL per key through a
 pipeline so the batch stays Redis-Cluster safe.

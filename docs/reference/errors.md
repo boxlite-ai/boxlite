@@ -27,6 +27,80 @@ An ordinary 403 continues to indicate insufficient permissions.
 The Dashboard terminal shows the server's message when the balance refuses a
 new session, or when an open session ends while the organization is blocked.
 
+## Cloud request failures
+
+Hosted Box API errors carry a `code`. Gateway timeouts can arrive without one.
+Check the code before retrying a write. A `503 idempotency_outcome_unknown`
+means the operation may have taken effect. Keep the original key and check the
+resource before trying again. Some temporary `503` responses include `Retry-After`.
+A Runner connection failure can return `502` without it. When the header is absent,
+use client-side backoff and retry only if the operation is safe to repeat.
+
+When start, resume, command execution or attach fails because the Box is in
+the error state, the recorded cause determines the response.
+With auto-resume disabled, attach still tries the assigned Runner because a
+live session can survive a Box failure. If the Runner reports the Box missing,
+attach returns the recorded Box failure. A missing execution still returns `404`.
+
+| Recorded cause                                                                 | Status | `code`               | What to do                                        |
+| ------------------------------------------------------------------------------ | ------ | -------------------- | ------------------------------------------------- |
+| The platform job that moved the Box failed or timed out                        | 503    | `engine_unavailable` | Retry later; recover the Box if it stays in error |
+| The image could not be pulled because it is missing or private without a login | 422    | `image_pull_failed`  | Fix the image reference or add a registry login   |
+| The Box's own disk is full                                                     | 429    | `resource_exhausted` | Expand the disk or free space, then recover       |
+| A value the runtime refused                                                    | 400    | `invalid_argument`   | Read the message; it names the input              |
+| A state the caller must resolve first                                          | 409    | `invalid_state`      | Resolve the conflict, then retry                  |
+| Anything else                                                                  | 500    | `internal`           | Report it with the `request_id`                   |
+
+The recorded code takes priority over `recoverable`. A host disk failure returns
+`503 engine_unavailable` even when `recoverable` is true. For failures without
+a recorded code, an explained image pull failure is `image_pull_failed`, a
+failure marked recoverable is `resource_exhausted`, and anything else is `internal`.
+
+The API's answer, and the attach entry's refusal before the upgrade, also carry the
+Box's `recoverable` flag and its `boxId`. Preview forwards these fields, `progress`
+and `jobStatus` when supplied by the API. A failed deletion includes its job status
+when known. A request refused because deletion is in progress returns
+`409 invalid_state`. A lookup for a deleted Box returns `404 not_found`.
+
+REST `get_or_create` creates a Box when the name lookup returns `404 not_found`.
+Soft deletion releases the original name. If the lookup itself reports a failed
+deletion (500 or 503), the SDK returns that failure without creating a Box.
+An execution status probe returns `404 not_found` when the Runner has lost the
+assigned Box and has no cached execution. The SDK stops reconnecting in that case.
+
+Agent requests report image pull failures as `422` with `error.type` set to
+`ImageError` and `error.code` set to `image_pull_failed`. For Runner HTTP errors
+and rejected WebSocket upgrades, the API reads up to 64 KiB of error details.
+Larger errors use the status fallback immediately. Successful streams are unaffected.
+
+Other codes keep one meaning everywhere:
+
+- `unauthenticated` (401) and `permission_denied` (403) are about credentials.
+  `not_found` (404) is also the answer for a resource the caller may not see.
+- `invalid_state` (409) also covers a change still in progress, an unsupported
+  state, a Box that has not cleared admission, or an active attach on the same
+  session. `already_exists` (409) is a name or key that is taken.
+- `timeout` (408 for a Box readiness wait, 504 for an upstream or attach deadline),
+  `upstream_unavailable` (502 or 503), `database_error` (503)
+  and `engine_unavailable` (503) mean a dependency of the platform did not
+  answer in time, answered invalidly or is down. A connection failure with
+  no identifiable source returns `503 upstream_unavailable`.
+- `internal` (500) is a defect, and `config_error` (500) a wrong server setting.
+- `invalid_argument` also covers malformed JSON (400) and bodies above the parser limit (413).
+  Use POST for exec, signal and resize.
+- `unsupported` means the parser cannot read the charset or content encoding
+  (415), or the Runner lacks a capability such as synchronous execution or TTY
+  resize (501). File transfers return `400 unsupported` when a container mount
+  hides the requested path. Choose a path outside the mount.
+
+HTTP refusals on a matched hosted Attach route before the upgrade use the same
+`ErrorResponse` as HTTP proxy failures. For example, a missing execution returns HTTP 404 with
+`{"error":"Not Found","message":"Execution not found","code":"not_found"}`.
+Clients that cannot read the body can use `X-BoxLite-Error-Code`.
+A reaped session is `410 session_reaped` and needs a new
+session. A request or an upgraded connection that outlives a gateway limit is
+answered `504` or closed by the gateway itself, so it carries no `code`.
+
 ## Error types
 
 BoxLite uses a centralized error enum with specific variants for different error categories.

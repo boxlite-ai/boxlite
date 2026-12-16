@@ -58,8 +58,8 @@ export class ReplaySession {
   async markRetryable(): Promise<void> {
     await this.update('retryable')
   }
-  async markUnknown(): Promise<void> {
-    await this.update('unknown')
+  async markUnknown(platformFailure = false): Promise<void> {
+    await this.update(platformFailure ? 'platform_failure' : 'unknown')
   }
   async heartbeat(): Promise<void> {
     await this.update('heartbeat')
@@ -90,8 +90,11 @@ end
 if fp ~= ARGV[1] then return {'mismatch'} end
 local body = redis.call('HGET', KEYS[1], 'response')
 if body then return {'replay', body} end
-if ARGV[4] == 'peek' or ARGV[4] == 'replay-only' then return {'unknown'} end
 local state = redis.call('HGET', KEYS[1], 'state')
+if state == 'complete' or (state == 'unknown' and redis.call('HEXISTS', KEYS[1], 'platform_failure') == 1) then
+  return {'platform_failure'}
+end
+if ARGV[4] == 'peek' or ARGV[4] == 'replay-only' then return {'unknown'} end
 local now = redis.call('TIME')
 local now_ms = tonumber(now[1]) * 1000 + math.floor(tonumber(now[2]) / 1000)
 if state == 'retryable' then
@@ -115,14 +118,17 @@ return 1
 const UPDATE_SCRIPT = `
 if redis.call('HGET', KEYS[1], 'owner') ~= ARGV[1] then return 0 end
 if redis.call('HEXISTS', KEYS[1], 'response') == 1 then return 0 end
-if ARGV[2] == 'heartbeat' then
+if ARGV[2] == 'platform_failure' then
+  -- Older replicas must still recognize an unknown outcome and allow late completion.
+  redis.call('HSET', KEYS[1], 'state', 'unknown', 'platform_failure', '1')
+elseif ARGV[2] == 'heartbeat' then
   if redis.call('HGET', KEYS[1], 'state') ~= 'pending' then return 0 end
   local now = redis.call('TIME')
   local now_ms = tonumber(now[1]) * 1000 + math.floor(tonumber(now[2]) / 1000)
   redis.call('HSET', KEYS[1], 'expected_response_at', tostring(now_ms + ${COMPLETION_DEADLINE_MS}))
 else
   redis.call('HSET', KEYS[1], 'state', ARGV[2])
-  if ARGV[2] == 'retryable' then redis.call('HDEL', KEYS[1], 'owner') end
+  if ARGV[2] == 'retryable' then redis.call('HDEL', KEYS[1], 'owner', 'platform_failure') end
 end
 return 1
 `
@@ -229,7 +235,9 @@ export class BoxRequestReplayService implements OnModuleDestroy {
           'The original request has no recorded response and its outcome is unknown. This request was not executed again.',
         code: 'idempotency_outcome_unknown',
       },
-      HttpStatus.UNPROCESSABLE_ENTITY,
+      result[0] === 'platform_failure' || result[0] === 'replay'
+        ? HttpStatus.SERVICE_UNAVAILABLE
+        : HttpStatus.UNPROCESSABLE_ENTITY,
     )
   }
 

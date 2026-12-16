@@ -81,7 +81,7 @@ func TestPrivateTunnelOIDCUsesHostOnlySingleUseBrowserBoundHandoff(t *testing.T)
 						return
 					}
 					if body["ticket"] != "one-time-ticket" || savedGrant == "" {
-						w.WriteHeader(401)
+						apiFailure(w, 403, "unauthenticated", "Invalid or expired login handoff")
 						return
 					}
 					value := savedGrant

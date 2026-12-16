@@ -14,6 +14,7 @@ jest.mock('../common/utils/cache-metrics.util', () => ({
   recordApiModuleCacheAccess: jest.fn(),
 }))
 
+import { NotFoundException } from '@nestjs/common'
 import { ApiKeyStrategy } from './api-key.strategy'
 import { CombinedAuthGuard } from './combined-auth.guard'
 import { recordApiModuleCacheAccess } from '../common/utils/cache-metrics.util'
@@ -32,7 +33,7 @@ function createStrategy() {
     eval: jest.fn().mockResolvedValue(1),
   }
   const apiKeyService = {
-    getApiKeyByValue: jest.fn().mockRejectedValue(new Error('not found')),
+    getApiKeyByValue: jest.fn().mockRejectedValue(new NotFoundException('API key not found')),
     updateLastUsedAt: jest.fn(),
   }
   const userService = {
@@ -118,6 +119,14 @@ describe('ApiKeyStrategy', () => {
     expect(JSON.parse(call[9] as string)).toMatchObject({ userId: 'owner' })
   })
 
+  it('checks region credentials after earlier key lookups fail', async () => {
+    const { strategy, mocks } = createStrategy()
+    mocks.apiKeyService.getApiKeyByValue.mockRejectedValue(new Error('user lookup failed'))
+    mocks.runnerService.findByApiKey.mockRejectedValue(new Error('runner lookup failed'))
+    mocks.regionService.findOneByProxyApiKey.mockResolvedValue({ id: 'region-1' })
+    await expect(strategy.validate('region-token')).resolves.toEqual({ role: 'region-proxy', regionId: 'region-1' })
+  })
+
   it('caches runner authentication before the user API-key lookup', async () => {
     const { strategy, mocks } = createStrategy()
     mocks.runnerService.findByApiKey.mockResolvedValue({ id: 'runner-1', apiKey: 'runner-token' })
@@ -197,6 +206,15 @@ describe('ApiKeyStrategy', () => {
     await expect(strategy.validate('orphaned-key')).resolves.toBeNull()
     expect(mocks.runnerService.findByApiKey).toHaveBeenCalledTimes(1)
     expect(mocks.regionService.findOneByProxyApiKey).toHaveBeenCalledTimes(1)
+  })
+
+  it('reports the user key lookup failure when no other credential matches', async () => {
+    const { strategy, mocks } = createStrategy()
+    const failure = new Error('database unavailable')
+    mocks.apiKeyService.getApiKeyByValue.mockRejectedValue(failure)
+    await expect(strategy.validate('valid-key')).rejects.toBe(failure)
+    expect(mocks.runnerService.findByApiKey).toHaveBeenCalledWith('valid-key')
+    expect(mocks.regionService.findOneByProxyApiKey).toHaveBeenCalledWith('valid-key')
   })
 
   it('rejects a cached key that expired since it was cached', async () => {
@@ -308,11 +326,11 @@ describe('ApiKeyStrategy', () => {
     ])
   })
 
-  it('reports no runner identity when the runner lookup fails', async () => {
+  it('propagates a failed runner credential lookup', async () => {
     const { strategy, mocks } = createStrategy()
     mocks.runnerService.findByApiKey.mockRejectedValue(new Error('runner store down'))
 
-    await expect(strategy.validateRunner('runner-token')).resolves.toBeNull()
+    await expect(strategy.validateRunner('runner-token')).rejects.toThrow('runner store down')
 
     expect(jest.mocked(recordApiModuleCacheAccess).mock.calls).toEqual([['runner_auth', 'miss']])
   })

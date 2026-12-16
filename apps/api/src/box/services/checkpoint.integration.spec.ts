@@ -346,7 +346,7 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
     expect(runnerSelection.getRandomAvailableRunner).not.toHaveBeenCalled()
     settings.memoryEnabled = true
     await dataSource.getRepository(Runner).update(runner.id, { capabilities: [] })
-    await expect(restore()).rejects.toMatchObject({ status: 409 })
+    await expect(restore()).rejects.toMatchObject({ status: 503, response: { code: 'upstream_unavailable' } })
     expect(runnerSelection.getRandomAvailableRunner).toHaveBeenCalledWith(
       expect.objectContaining({ requiredCapability: 'memory_checkpoint' }),
     )
@@ -897,7 +897,8 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
     await expect(
       recovery.createBox(organization, checkpoint.id, 'drain-race', undefined).then(withCheckpointState),
     ).rejects.toMatchObject({
-      status: 409,
+      status: 503,
+      response: { code: 'upstream_unavailable' },
     })
     expect(await boxes.count()).toBe(1)
     expect(await jobs.countBy({ type: JobType.IMPORT_CHECKPOINT })).toBe(0)

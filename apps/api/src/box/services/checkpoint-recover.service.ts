@@ -2,7 +2,14 @@
 // SPDX-License-Identifier: AGPL-3.0
 
 import { billingAdmission } from './billing-admission'
-import { BadRequestException, ConflictException, Injectable, Logger } from '@nestjs/common'
+import {
+  BadRequestException,
+  ConflictException,
+  Injectable,
+  InternalServerErrorException,
+  Logger,
+  ServiceUnavailableException,
+} from '@nestjs/common'
 import { EventEmitter2 } from '@nestjs/event-emitter'
 import { randomUUID } from 'node:crypto'
 import { EntityManager } from 'typeorm'
@@ -28,9 +35,10 @@ import { JobService } from './job.service'
 import { CheckpointService } from './checkpoint.service'
 import { BoxRepository } from '../repositories/box.repository'
 import { RunnerService } from './runner.service'
-import { persistWithGeneratedBoxName } from '../utils/box-name-generator'
+import { isBoxNameConflict, persistWithGeneratedBoxName } from '../utils/box-name-generator'
 import { BoxEvents } from '../constants/box-events.constants'
 import { BoxCreatedEvent } from '../events/box-create.event'
+import { JobConflictError } from '../errors/job-conflict.error'
 
 @Injectable()
 export class CheckpointRecoverService {
@@ -63,7 +71,9 @@ export class CheckpointRecoverService {
       requiresPrivileged: selected.environment.privileged,
       ...(selected.kind === 'full' ? { requiredCapability: 'memory_checkpoint' } : {}),
     })
-    if (runner.apiVersion !== '2') throw new ConflictException('Checkpoint creation requires a v2 runner')
+    if (runner.apiVersion !== '2') {
+      throw new ServiceUnavailableException('Checkpoint creation requires a v2 runner')
+    }
     const box = Object.assign(new Box(selected.environment.region, name), selected.environment, {
       memoryMib: memoryMibOf(selected.environment),
       organizationId: organization.id,
@@ -86,8 +96,9 @@ export class CheckpointRecoverService {
             where: { id: selected.id, organizationId: organization.id },
             lock: { mode: 'pessimistic_write' },
           })
-          if (!currentCheckpoint || currentCheckpoint.state !== 'ready' || !currentCheckpoint.archive)
+          if (!currentCheckpoint || currentCheckpoint.state !== 'ready' || !currentCheckpoint.archive) {
             throw new ConflictException('Checkpoint is not ready')
+          }
           checkpoint = currentCheckpoint
           const currentRunner = await manager.findOne(Runner, {
             where: { id: runner.id },
@@ -110,7 +121,12 @@ export class CheckpointRecoverService {
         .catch((error) => this.logger.error('Failed to emit BoxCreatedEvent', error))
       return created
     } catch (error) {
-      if (error?.code === '23505') throw new ConflictException('Box name already exists')
+      if (name !== undefined && isBoxNameConflict(error)) {
+        throw new ConflictException({ message: 'Box name already exists', code: 'already_exists' })
+      }
+      if (error?.code === '23505' || error instanceof JobConflictError) {
+        throw new ServiceUnavailableException('Could not schedule checkpoint recovery, please retry')
+      }
       throw error
     }
   }
@@ -120,9 +136,9 @@ export class CheckpointRecoverService {
     this.organizations.assertOrganizationIsNotSuspended(organization)
     const checkpoint = await this.checkpoints.get(organization.id, key)
     if (checkpoint.kind === 'full') this.checkpoints.assertMemoryEnabled()
-    if (checkpoint.state !== 'ready' || !checkpoint.archive) throw new ConflictException('Checkpoint is not ready')
-    if (!checkpoint.environment.image) throw new BadRequestException('Checkpoint has no OCI image')
-    const limits = await this.limits.resolve(organization)
+    if (checkpoint.state !== 'ready') throw new ConflictException('Checkpoint is not ready')
+    this.assertCheckpointMetadata(checkpoint)
+    const limits = await this.limits.resolve(organization, { forCreation: true })
     assertWithinPerBoxLimits(
       checkpoint.environment.cpu,
       memoryGiBOf(checkpoint.environment),
@@ -131,6 +147,17 @@ export class CheckpointRecoverService {
     )
     await this.images.assert(organization, upstreamRefOf(checkpoint.environment.image))
     return checkpoint
+  }
+
+  private assertCheckpointMetadata(checkpoint: Checkpoint): void {
+    if (!checkpoint.archive) {
+      this.logger.error(`Ready Checkpoint ${checkpoint.id} is missing its archive`)
+      throw new InternalServerErrorException('Checkpoint metadata is incomplete')
+    }
+    if (!checkpoint.environment?.image) {
+      this.logger.error(`Ready Checkpoint ${checkpoint.id} is missing its OCI image`)
+      throw new InternalServerErrorException('Checkpoint has no OCI image')
+    }
   }
 
   private assertRunner(runner: Runner | null, checkpoint: Checkpoint): asserts runner is Runner {
@@ -150,7 +177,10 @@ export class CheckpointRecoverService {
       env.disk > runner.diskGiB ||
       env.gpu > (runner.gpu ?? 0)
     )
-      throw new ConflictException('Target runner cannot accept the checkpoint configuration')
+      throw new ServiceUnavailableException({
+        message: 'Target runner cannot accept the checkpoint configuration',
+        code: 'upstream_unavailable',
+      })
   }
 
   private async schedule(
