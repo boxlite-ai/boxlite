@@ -1086,3 +1086,57 @@ func TestFileUploadHTTP1SessionLifecycleAndKeepAlive(t *testing.T) {
 		}
 	})
 }
+
+func TestFileUploadCancelBypassesCheckBoxAndEnforcesOwnershipAndState(t *testing.T) {
+	t.Run("receiving_session_cancels_when_checkLive_fails", func(t *testing.T) {
+		router, session := uploadRouteFixture(t, nil)
+		var checkLiveCalls atomic.Int32
+		session.bindTarget(fileUploadTarget{
+			lifetime: t.Context(),
+			checkLive: func(context.Context) error {
+				checkLiveCalls.Add(1)
+				return &boxlite.Error{Code: boxlite.ErrRpc, Message: "transient info failure"}
+			},
+		})
+
+		res := uploadTestResponse(router, newUploadTestRequest(http.MethodDelete, "", ""))
+		if res.Code != http.StatusNoContent {
+			t.Fatalf("DELETE status = %d, want 204: %s", res.Code, res.Body.String())
+		}
+		if calls := checkLiveCalls.Load(); calls != 0 {
+			t.Fatalf("checkLive called %d times, want 0", calls)
+		}
+		if session.ctx.Err() == nil {
+			t.Fatalf("session.ctx was not canceled after DELETE")
+		}
+		session.mu.Lock()
+		state := session.state
+		session.mu.Unlock()
+		if state != uploadCancelled {
+			t.Fatalf("session.state = %q, want %q", state, uploadCancelled)
+		}
+	})
+
+	t.Run("owner_mismatch_returns_404", func(t *testing.T) {
+		router, _ := uploadRouteFixture(t, nil)
+		req := newUploadTestRequest(http.MethodDelete, "", "")
+		req.Header.Set(uploadPrincipalHeader, "other-user")
+
+		res := uploadTestResponse(router, req)
+		if res.Code != http.StatusNotFound || !strings.Contains(res.Body.String(), "upload_not_found") {
+			t.Fatalf("DELETE status = %d, want 404 upload_not_found: %s", res.Code, res.Body.String())
+		}
+	})
+
+	t.Run("completed_session_returns_409", func(t *testing.T) {
+		router, session := uploadRouteFixture(t, nil)
+		session.mu.Lock()
+		session.state = uploadCompleted
+		session.mu.Unlock()
+
+		res := uploadTestResponse(router, newUploadTestRequest(http.MethodDelete, "", ""))
+		if res.Code != http.StatusConflict || !strings.Contains(res.Body.String(), "upload_state_conflict") {
+			t.Fatalf("DELETE status = %d, want 409 upload_state_conflict: %s", res.Code, res.Body.String())
+		}
+	})
+}

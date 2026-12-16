@@ -105,13 +105,21 @@ func requestUploadOwner(ctx *gin.Context) uploadOwner {
 	}
 }
 
-func (m *FileUploadSessions) lookup(ctx *gin.Context) *fileUploadSession {
+func (m *FileUploadSessions) lookupSession(ctx *gin.Context) *fileUploadSession {
 	m.mu.Lock()
 	session := m.uploads[ctx.Param("uploadId")]
 	m.mu.Unlock()
 	if session == nil || session.owner != requestUploadOwner(ctx) {
 		closeUnreadUploadBody(ctx)
 		respondError(ctx, http.StatusNotFound, "upload session not found", "NotFoundError", "upload_not_found")
+		return nil
+	}
+	return session
+}
+
+func (m *FileUploadSessions) lookup(ctx *gin.Context) *fileUploadSession {
+	session := m.lookupSession(ctx)
+	if session == nil {
 		return nil
 	}
 	if err := session.checkBox(ctx.Request.Context()); err != nil {
@@ -391,7 +399,7 @@ func (m *FileUploadSessions) complete(ctx *gin.Context) {
 }
 
 func (m *FileUploadSessions) cancel(ctx *gin.Context) {
-	session := m.lookup(ctx)
+	session := m.lookupSession(ctx)
 	if session == nil {
 		return
 	}
