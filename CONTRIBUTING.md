@@ -178,9 +178,9 @@ If it also edits `.github/workflows/test.yml`, it waits for a reviewer, because
 those files define the required checks.
 
 [CODEOWNERS](./.github/CODEOWNERS) requests reviewers automatically but does not
-block a merge to `main`. If this table and the
-[`main` ruleset](https://github.com/boxlite-ai/boxlite/rules/11274315) disagree,
-the ruleset applies.
+block a merge to `main`. The [`main`](https://github.com/boxlite-ai/boxlite/rules/11274315)
+and [SDK API](https://github.com/boxlite-ai/boxlite/rules/28584202) rulesets enforce
+this table; where they differ from it, the rulesets apply.
 
 ### Updating agent tooling
 
