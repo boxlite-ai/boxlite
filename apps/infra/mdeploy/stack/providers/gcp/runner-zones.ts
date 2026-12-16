@@ -1,5 +1,7 @@
 import type { DeployedResource } from '../../../src/components.ts'
 
+export const B2000_MACHINE = 'n4d-highcpu-96'
+
 /** A recorded disk also reserves its slot's zone when VM creation is retried. */
 export function runnerZonesFromState({ app, stage, region, fleet, defaultZone, resources }: {
   app: string
@@ -23,9 +25,20 @@ export function runnerZonesFromState({ app, stage, region, fleet, defaultZone, r
     byUrn.set(`${prefix}disk:Disk::${resourceName.replace('Runner', 'RunnerData')}`, resourceName)
   }
   const zones = new Map<string, string>()
+  const runnerUrn = `urn:pulumi:${stage}::${app}::gcp:compute/instance:Instance::Runner`
   for (const resource of resources) {
+    if (resource.delete) continue
+    // GCE ignores machineType changes on existing runners. Do not benchmark the old host.
+    if (stage === 'stage') {
+      if (resource.urn.startsWith(`${runnerUrn}-runner-`)) {
+        throw new Error('B2000 needs a single runner; existing extra runners must be handled separately')
+      }
+      if (resource.urn === runnerUrn && resource.inputs?.machineType !== B2000_MACHINE) {
+        throw new Error(`B2000 needs ${B2000_MACHINE}; recorded runner is ${resource.inputs?.machineType ?? 'unknown'}`)
+      }
+    }
     const slot = byUrn.get(resource.urn)
-    if (!slot || resource.delete) continue
+    if (!slot) continue
     const zone = check(resource.inputs?.zone)
     if (zones.has(slot) && zones.get(slot) !== zone) throw new Error(`Conflicting recorded zones for ${slot}`)
     zones.set(slot, zone)

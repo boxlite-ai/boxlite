@@ -904,6 +904,24 @@ test('invalid CLI selections stop before login and stage-store access', async ()
     )
 })
 
+test('B2000 refuses to silently reuse a different stage runner or shrink a live fleet', () => {
+  const stage = 'stage'
+  const fleet = runnerFleetFrom({ environment: { RUNNERS: '7' }, app, stage })
+  const defaultZone = 'us-east1-b'
+  const instance = (name: string, machineType: string) => ({
+    type: 'gcp:compute/instance:Instance',
+    urn: `urn:pulumi:${stage}::${app}::gcp:compute/instance:Instance::${name}`,
+    inputs: { zone: defaultZone, machineType },
+  })
+  const plan = (resources: DeployedResource[]) =>
+    runnerZonesFromState({ app, stage, region: 'us-east1', defaultZone, resources, fleet })
+  const correct = instance('Runner', 'n4d-highcpu-96')
+  assert.equal(plan([]).get('Runner'), defaultZone)
+  assert.equal(plan([correct]).get('Runner'), defaultZone)
+  assert.throws(() => plan([instance('Runner', 'n4-standard-16')]), /n4d-highcpu-96/)
+  assert.throws(() => plan([correct, instance('Runner-runner-2', 'n4d-highcpu-96')]), /single runner/)
+})
+
 test('scale-out pins recorded VM and disk zones across subsequent defaults and policy updates', () => {
   const original = scope.zone
   assert.ok(original)

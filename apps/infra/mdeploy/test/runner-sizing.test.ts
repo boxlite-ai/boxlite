@@ -181,6 +181,25 @@ test('GCP keeps existing machine types while supplying the requested size for ne
   assert.equal(resources.get('Runner')!.args.machineType, 'n4-standard-8')
 })
 
+test('B2000 stage provisions one nested 96-vCPU runner with benchmark limits', async (t) => {
+  const { resources, output } = captureResources(t, 'stage')
+  const request = requestFor('small')
+  gcpProvider(output)({
+    ...request,
+    fleet: [{ ...request.fleet[0]!, slot: { ...request.fleet[0]!.slot, nameTag: 'boxlite-app-stage-runner' } }],
+    machineTypes: { small: 'n4-standard-4' },
+    dataDiskGb: 200,
+  })
+  const host = resources.get('Runner')!
+  assert.equal(host.args.machineType, 'n4d-highcpu-96')
+  assert.equal(host.args.advancedMachineFeatures.enableNestedVirtualization, true)
+  assert.equal(resources.get('RunnerData')!.args.size, 500)
+  assert.equal(host.options.protect, true)
+  const script = await resolveInput(host.args.metadata['startup-script'])
+  assert.match(script, /^LimitNOFILE=1048576$/m)
+  assert.match(script, /^LimitNPROC=1048576$/m)
+})
+
 test('GCP honors an explicit data disk capacity and retains the default and disk protections', (t) => {
   const { resources, output } = captureResources(t)
   const provider = gcpProvider(output)

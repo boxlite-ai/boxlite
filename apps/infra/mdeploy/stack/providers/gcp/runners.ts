@@ -40,6 +40,7 @@ import {
 } from '../../runner-enrollment.ts'
 import type { Placement } from '../../network.ts'
 import type { RunnerProvider, RunnerRequest, Runners } from '../../runners.ts'
+import { B2000_MACHINE } from './runner-zones.ts'
 import { RUNNER_PORT, RUNNER_TOKEN_VARIABLE, runnerDataDiskNameFor, runnerPolicyBatches } from '../../runners.ts'
 import { RUNNER_HOME, renderRunnerBoot, type BootPlatform } from '../../runner-boot.ts'
 import {
@@ -469,6 +470,8 @@ udevadm trigger --name-match=kvm || true`,
       ...assignment, zone: runnerZones?.get(assignment.slot.resourceName) ?? stageZone,
     }))
 
+    const benchmark = $app.stage === 'stage'
+    const dataDiskGb = request.dataDiskGb ?? DATA_DISK[request.size].sizeGb
     const instances = assignments.map(({ slot, token, zone }) => {
       const userData = () => $resolve([
         request.apiUrl,
@@ -488,6 +491,7 @@ udevadm trigger --name-match=kvm || true`,
           ...splitSecretRef((references as string[])[index] as string),
         }))
         return renderRunnerBoot({
+          stage: $app.stage,
           apiUrl: apiUrl as string,
           otlpUrl: otlpUrl as string,
           reservedEnvironment: request.deploySecretFetch ? ['SECRET_SERVER_URL', SECRET_FETCH_INSTANCE_ID] : [],
@@ -541,7 +545,7 @@ udevadm trigger --name-match=kvm || true`,
           project,
           zone,
           type: DISK_TYPE,
-          size: request.dataDiskGb ?? DATA_DISK[request.size].sizeGb,
+          size: benchmark ? Math.max(500, dataDiskGb) : dataDiskGb,
           provisionedIops: DATA_DISK[request.size].iops,
           provisionedThroughput: DATA_DISK[request.size].throughputMiBps,
         },
@@ -555,7 +559,7 @@ udevadm trigger --name-match=kvm || true`,
         name: slot.nameTag,
         project,
         zone,
-        machineType: request.machineTypes?.[request.size] ?? MACHINE[request.size],
+        machineType: benchmark ? B2000_MACHINE : request.machineTypes?.[request.size] ?? MACHINE[request.size],
         // Explicitly, or the device is absent on a machine that can host it.
         advancedMachineFeatures: { enableNestedVirtualization: request.nestedVirtualization },
         bootDisk: {

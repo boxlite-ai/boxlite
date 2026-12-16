@@ -116,6 +116,7 @@ export type BootInput = {
   /** Values the unit carries beyond what this file decides. */
   environment: Record<string, string>
   platform: BootPlatform
+  stage?: string
   reservedEnvironment?: readonly string[]
 }
 
@@ -172,6 +173,7 @@ export const renderRunnerBoot = (input: BootInput): string => {
   ])
   const region = input.region ?? null
   const execStart = platform.startWrapper ? platform.startWrapper.path : '/usr/local/bin/boxlite-runner'
+  const limits = input.stage === 'stage' ? 'LimitNOFILE=1048576\nLimitNPROC=1048576\n' : ''
   const unitEnvironment = {
     BOXLITE_API_URL: runnerApiUrl(input.apiUrl),
     API_VERSION: '2',
@@ -273,7 +275,7 @@ RequiresMountsFor=${RUNNER_HOME}
 
 [Service]
 Type=simple
-ExecStart=${execStart}
+${limits}ExecStart=${execStart}
 EnvironmentFile=${RUNNER_ENV_FILE}
 Restart=always
 RestartSec=5

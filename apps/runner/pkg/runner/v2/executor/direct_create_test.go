@@ -7,7 +7,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -229,6 +231,26 @@ func TestDirectCreateRetriesOnlyAnUnconfirmedCompletionCallback(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertNoDirectReports(t, h, 2)
+}
+
+func TestDirectCreateCacheCapacityFromExecutorConfig(t *testing.T) {
+	t.Setenv("BOXLITE_API_URL", "http://127.0.0.1")
+	t.Setenv("BOXLITE_RUNNER_TOKEN", "test-runner-token")
+	for _, tc := range []struct{ configured, want int }{{0, 1024}, {2048, 2048}} {
+		e, err := NewExecutor(t.Context(), &ExecutorConfig{Logger: slog.Default(), DirectCreateJobCacheCapacity: tc.configured})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cache := e.directJobCache()
+		for i := range tc.want {
+			if _, _, err := cache.register(strconv.Itoa(i)); err != nil {
+				t.Fatalf("job %d of %d: %v", i+1, tc.want, err)
+			}
+		}
+		if _, _, err := cache.register("overflow"); !errors.Is(err, ErrDirectCreateCapacity) {
+			t.Fatalf("capacity %d: overflow returned %v", tc.want, err)
+		}
+	}
 }
 
 func TestDirectCreateCacheBoundsCapacityWithoutExpiringRunningJobs(t *testing.T) {
