@@ -67,7 +67,12 @@ function lifecycle() {
     findOneOrFail: async () => ({ state: RunnerState.READY, apiVersion: '2' }),
     getRunnerApiVersion: async () => '2',
   } as never
-  const locks = { lock: jest.fn().mockResolvedValue(true), unlock: jest.fn(), getCode: jest.fn() }
+  const locks = {
+    lock: jest.fn().mockResolvedValue(true),
+    unlock: jest.fn(),
+    releaseLease: jest.fn(),
+    getCode: jest.fn(),
+  }
   locks.getCode.mockImplementation(() => locks.lock.mock.calls[0][2])
   const activity = { getLastActivityAt: async () => new Date(0) } as never
   const unused = {} as never

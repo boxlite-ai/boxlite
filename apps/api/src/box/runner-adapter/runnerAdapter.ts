@@ -66,7 +66,7 @@ export interface RunnerAdapter {
     boxId: string,
     authToken: string,
     metadata?: { [key: string]: string },
-    skipStart?: boolean,
+    boxSnapshot?: Box,
   ): Promise<StartBoxResponse | undefined>
   stopBox(boxId: string, force?: boolean): Promise<void>
   destroyBox(boxId: string, boxSnapshot?: Box): Promise<void>

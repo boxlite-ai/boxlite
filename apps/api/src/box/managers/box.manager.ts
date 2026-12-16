@@ -356,8 +356,9 @@ export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown
    * Sync the state of a box.
    *
    * Loop to handle SYNC_AGAIN without releasing the lock or re-fetching.
-   * The box entity is mutated in-place by repository.update() on each iteration,
-   * and the lock guarantees no concurrent modification.
+   * The box entity is mutated in-place by repository.update() on each iteration.
+   * A paused action can outlive its lock, so restore dispatch checks ownership
+   * and fences the job against the Box version it read.
    *
    * A committed event snapshot seeds the loop. Fresh v2 CREATE_BOX and
    * DESTROY_BOX jobs fence the snapshot in their INSERT; v0 falls back to a
@@ -367,12 +368,13 @@ export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown
   async syncInstanceState(boxId: string, { force, committed, request, lockWait }: BoxSyncOptions = {}): Promise<void> {
     const lockKey = getStateChangeLockKey(boxId)
     const lease = lockWait && (await this.redisLockProvider.waitForLease(lockKey, 30, lockWait))
+    // Only the renewable lease wait is outside the ten-second sync budget.
+    const startedAt = Date.now()
     const lockCode = new LockCode(lease?.fencingToken ?? randomUUID())
     if (!lease && !(await this.redisLockProvider.lock(lockKey, 30, lockCode))) return
 
     try {
-      const startedAt = new Date()
-      const actionContext = { lockCode, request }
+      const actionContext = { lockCode, request, leaseSignal: lease?.signal }
       let { box, checkpointState } = committed ?? (await this.boxRepository.findWithCheckpointState(boxId))
       const fenceCommittedCreate = committed?.createJobFence === true && committed.box.state === BoxState.UNKNOWN
       const fenceCommittedDestroy =
@@ -383,7 +385,7 @@ export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown
       // reconciliation may start or stop the replacement.
       if (checkpointState?.activeJobId) return
 
-      while (new Date().getTime() - startedAt.getTime() <= 10000) {
+      while (!lease?.signal.aborted && Date.now() - startedAt <= 10000) {
         if (
           [BoxState.DESTROYED, BoxState.RESIZING].includes(box.state) ||
           (box.state === BoxState.ERROR && box.desiredState !== BoxDesiredState.DESTROYED)
@@ -429,6 +431,7 @@ export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown
             }
           }
         } catch (error) {
+          if (lease?.signal.aborted) return
           if (error instanceof BoxConflictError) {
             // A job-fenced action INSERTs its job against the committed
             // snapshot, so a competing commit that lands first (the speculative
@@ -522,7 +525,7 @@ export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown
       }
     } finally {
       if (lease) await lease.release()
-      else await this.redisLockProvider.unlock(lockKey)
+      else await this.redisLockProvider.releaseLease(lockKey, lockCode)
     }
   }
 

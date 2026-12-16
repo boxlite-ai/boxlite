@@ -544,11 +544,17 @@ export class RunnerAdapterV2 implements RunnerAdapter {
     boxId: string,
     authToken: string,
     metadata?: { [key: string]: string },
+    boxSnapshot?: Box,
   ): Promise<StartBoxResponse | undefined> {
-    await this.jobService.createJob(null, JobType.START_BOX, this.runner.id, ResourceType.BOX, boxId, {
-      authToken,
-      metadata,
-    })
+    await this.jobService.createJob(
+      null,
+      JobType.START_BOX,
+      this.runner.id,
+      ResourceType.BOX,
+      boxId,
+      { authToken, metadata },
+      { boxSnapshot },
+    )
 
     this.logger.debug(`Created START_BOX job for box ${boxId} on runner ${this.runner.id}`)
 

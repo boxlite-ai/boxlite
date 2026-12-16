@@ -1136,7 +1136,12 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
         invalidateAuthToken: jest.fn(),
       } as never,
     )
-    const locks = { lock: async () => true, unlock: async () => true, getCode: async () => null }
+    const locks = {
+      lock: async () => true,
+      unlock: async () => true,
+      releaseLease: jest.fn(),
+      getCode: async () => null,
+    }
     const handler = new JobStateHandlerService(repository, locks as never, {} as never, {} as never, {} as never)
     const jobRows = db.getRepository(Job)
     const jobs = new JobService(jobRows, { find: async () => [] } as any, { lpush: jest.fn() } as never, handler)
@@ -1254,6 +1259,7 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
         isLocked: async (key: string) => held.has(key),
         getCode: async (key: string) => held.get(key) ?? null,
         unlock: async (key: string) => held.delete(key),
+        releaseLease: async (key: string, code: LockCode) => held.get(key) === code && held.delete(key),
       }
       const handler = new JobStateHandlerService(repository, locks as never, {} as never, {} as never, {} as never)
       const jobs = new JobService(jobRows, { find: async () => [] } as any, { lpush: jest.fn() } as never, handler)

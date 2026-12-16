@@ -202,7 +202,12 @@ export class BoxStartAction extends BoxAction {
       }
       throw error
     }
-    await runnerAdapter.startBox(dispatchBox.id, dispatchBox.authToken, metadata)
+    if (!(await this.canDispatch(box, context))) return DONT_SYNC_AGAIN
+    if (context.leaseSignal) {
+      await runnerAdapter.startBox(dispatchBox.id, dispatchBox.authToken, metadata, box)
+    } else {
+      await runnerAdapter.startBox(dispatchBox.id, dispatchBox.authToken, metadata)
+    }
 
     await this.updateBoxState(box, BoxState.STARTING, context)
     return SYNC_AGAIN

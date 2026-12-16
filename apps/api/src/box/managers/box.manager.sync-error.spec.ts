@@ -35,7 +35,12 @@ function makeManager(startFailure: Error) {
   const start = { run: jest.fn().mockRejectedValue(startFailure) }
   const destroy = { run: jest.fn().mockResolvedValue(DONT_SYNC_AGAIN) }
   const runnerService = { getRunnerApiVersion: jest.fn().mockResolvedValue('0') }
-  const locks = { lock: jest.fn().mockResolvedValue(true), unlock: jest.fn(), isLocked: jest.fn() }
+  const locks = {
+    lock: jest.fn().mockResolvedValue(true),
+    unlock: jest.fn(),
+    releaseLease: jest.fn(),
+    isLocked: jest.fn(),
+  }
   const manager = new BoxManager(
     boxRepository as never,
     runnerService as never,

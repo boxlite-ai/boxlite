@@ -6,6 +6,7 @@ import { AddSecretCredential1794873600000 } from '../../migrations/pre-deploy/17
 // SPDX-License-Identifier: AGPL-3.0
 
 import { randomUUID } from 'node:crypto'
+import { once } from 'node:events'
 import { ConfigService } from '@nestjs/config'
 import { DataSource, In, Repository } from 'typeorm'
 import { CustomNamingStrategy } from '../../common/utils/naming-strategy.util'
@@ -22,6 +23,7 @@ import { JobStatus } from '../enums/job-status.enum'
 import { JobType } from '../enums/job-type.enum'
 import { ResourceType } from '../enums/resource-type.enum'
 import { JobService } from './job.service'
+import { JobStateHandlerService } from './job-state-handler.service'
 import { CheckpointService } from './checkpoint.service'
 import { CheckpointJobReceiver } from './checkpoint-job-receiver.service'
 import { BoxMigration } from '../entities/box-migration.entity'
@@ -49,7 +51,7 @@ import { BoxManager } from '../managers/box.manager'
 import { BoxStartAction } from '../managers/box-actions/box-start.action'
 import { BoxDestroyAction } from '../managers/box-actions/box-destroy.action'
 import { RunnerAdapterV2 } from '../runner-adapter/runnerAdapter.v2'
-import { RedisLockProvider } from '../common/redis-lock.provider'
+import { LockCode, RedisLockProvider } from '../common/redis-lock.provider'
 import { getStateChangeLockKey } from '../utils/lock-key.util'
 import { BoxEvents } from '../constants/box-events.constants'
 import { BoxCreatedEvent } from '../events/box-create.event'
@@ -865,11 +867,12 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
     await adapter.init(runner)
     const runners = { findOneOrFail: async () => runner, getRunnerApiVersion: async () => runner.apiVersion } as never
     const adapters = { create: async () => adapter } as never
+    const organizations = { findOne: async () => organization }
     const start = new BoxStartAction(
       runners,
       adapters,
       repository,
-      { findOne: async () => organization } as never,
+      organizations as never,
       {} as never,
       locks,
       {} as never,
@@ -887,18 +890,22 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
       {} as never,
       {} as never,
     )
-    return Test.createTestingModule({
+    const moduleRef = await Test.createTestingModule({
       imports: [EventEmitterModule.forRoot()],
       providers: [{ provide: BoxManager, useValue: manager }],
     }).compile()
+    return { moduleRef, manager, organizations, adapter }
   }
 
-  const itWithRedis = process.env.REDIS_HOST ? it : it.skip
-  itWithRedis.each([JobType.START_BOX, JobType.DESTROY_BOX])(
-    'reconciles a committed import without cron and dispatches only %s after lock contention',
-    async (expectedJob) => {
-      const checkpoint = await readyCheckpoint()
-      const redis = new Redis({
+  const describeWithRedis = process.env.REDIS_HOST ? describe : describe.skip
+  describeWithRedis('checkpoint restore dispatch', () => {
+    let redis: Redis
+    let locks: RedisLockProvider
+    let lifecycle: Awaited<ReturnType<typeof lifecycleModule>>
+    let deliveries: Promise<unknown>[]
+
+    beforeEach(async () => {
+      redis = new Redis({
         host: process.env.REDIS_HOST,
         port: Number(process.env.REDIS_PORT || 6379),
         username: process.env.REDIS_USERNAME || undefined,
@@ -906,20 +913,47 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
         lazyConnect: true,
         retryStrategy: null,
       })
-      const locks = new RedisLockProvider(redis)
-      const moduleRef = await lifecycleModule(locks)
-      try {
-        await moduleRef.init()
-        const bus = moduleRef.get(EventEmitter2)
-        // Await the real subscribers at each boundary without installing the scheduler.
-        const deliveries: Promise<unknown>[] = []
-        const forward = (name: string, event: unknown) => {
-          const delivered = bus.emitAsync(name, event)
-          deliveries.push(delivered)
-          return delivered
-        }
-        events.emit.mockImplementation(forward)
-        events.emitAsync.mockImplementation(forward)
+      locks = new RedisLockProvider(redis)
+      lifecycle = await lifecycleModule(locks)
+      await lifecycle.moduleRef.init()
+      const bus = lifecycle.moduleRef.get(EventEmitter2)
+      // Await the real subscribers at each boundary without installing the scheduler.
+      deliveries = []
+      const forward = (name: string, event: unknown) => {
+        const delivered = bus.emitAsync(name, event)
+        deliveries.push(delivered)
+        return delivered
+      }
+      events.emit.mockImplementation(forward)
+      events.emitAsync.mockImplementation(forward)
+    })
+
+    afterEach(async () => {
+      events.emit.mockReset()
+      events.emitAsync.mockReset().mockResolvedValue([])
+      await lifecycle.moduleRef.close()
+      redis.disconnect()
+    })
+
+    async function pendingImport(checkpoint: Checkpoint) {
+      const target = await recovery.createBox(organization, checkpoint.id, 'restore-target', undefined)
+      await Promise.all(deliveries)
+      const operation = await dataSource.getRepository(CheckpointOperation).findOneByOrFail({ boxId: target.id })
+      const complete = () =>
+        finish(operation.jobId, {
+          operationId: operation.id,
+          targetSequence: operation.sequence,
+          nativeId: 'restored',
+        })
+      const lifecycleJobs = () =>
+        jobs.findBy({ resourceId: target.id, type: In([JobType.START_BOX, JobType.DESTROY_BOX]) })
+      return { target, key: getStateChangeLockKey(target.id), complete, lifecycleJobs }
+    }
+
+    it.each([JobType.START_BOX, JobType.DESTROY_BOX])(
+      'reconciles a committed import without cron and dispatches only %s for the persisted intent',
+      async (expectedJob) => {
+        const checkpoint = await readyCheckpoint()
         const failed = await recovery.createBox(organization, checkpoint.id, 'failed-target', undefined)
         await Promise.all(deliveries)
         const failedImport = await jobs.findOneByOrFail({ resourceId: failed.id, type: JobType.IMPORT_CHECKPOINT })
@@ -927,28 +961,28 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
         await Promise.all(deliveries)
         expect(await jobs.countBy({ resourceId: failed.id, type: JobType.START_BOX })).toBe(0)
 
-        const target = await recovery.createBox(organization, checkpoint.id, 'restore-target', undefined)
-        await Promise.all(deliveries)
-        const operation = await dataSource.getRepository(CheckpointOperation).findOneByOrFail({ boxId: target.id })
-        const lifecycleJobs = () =>
-          jobs.findBy({ resourceId: target.id, type: In([JobType.START_BOX, JobType.DESTROY_BOX]) })
+        const { target, key, complete, lifecycleJobs } = await pendingImport(checkpoint)
         expect(await lifecycleJobs()).toHaveLength(0)
-
-        const key = getStateChangeLockKey(target.id)
         const holder = await locks.acquireLease(key, 30)
         if (!holder) throw new Error('Could not hold the Box lock')
         try {
           const attempt = jest.spyOn(locks, 'lock')
-          const receipt = await finish(operation.jobId, {
-            operationId: operation.id,
-            targetSequence: operation.sequence,
-            nativeId: 'restored',
-          })
+          const receipt = await complete()
           await receiver.handleJobCompletion(receipt)
-          // Let Redis answer the first lock attempt while the prior owner still holds it.
           await Promise.all(attempt.mock.results.map((result) => result.value))
+          const stopped = await boxes.findOneByOrFail({ id: target.id })
+          expect(await withCheckpointState(stopped)).toMatchObject({
+            state: BoxState.STOPPED,
+            pending: true,
+            activeJobId: null,
+          })
+          await expect(lifecycleService().destroy(target.id, organizationId, Context.user())).rejects.toMatchObject({
+            status: 409,
+            message: 'Box state change in progress',
+          })
           if (expectedJob === JobType.DESTROY_BOX) {
-            await repository.requestDestroy(await boxes.findOneByOrFail({ id: target.id }))
+            // Inject a committed intent below the API to check the listener's live read.
+            await repository.requestDestroy(stopped)
           }
           await holder.release()
           await Promise.all(deliveries)
@@ -961,14 +995,155 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
         } finally {
           await holder.release()
         }
-      } finally {
-        events.emit.mockReset()
-        events.emitAsync.mockReset().mockResolvedValue([])
-        await moduleRef.close()
-        redis.disconnect()
+      },
+    )
+
+    it.each(['organization lookup', 'job insertion'])('skips a stale start paused at %s', async (pauseAt) => {
+      const { target, key, complete, lifecycleJobs } = await pendingImport(await readyCheckpoint())
+      const { manager, organizations, adapter } = lifecycle
+      let entered!: () => void
+      let resume!: () => void
+      const paused = new Promise<void>((resolve) => {
+        entered = resolve
+      })
+      const blocked = new Promise<void>((resolve) => {
+        resume = resolve
+      })
+      const dispatch = adapter.startBox.bind(adapter)
+      const start = jest.spyOn(adapter, 'startBox')
+      const acquire = locks.waitForLease.bind(locks)
+      const waiting = jest.spyOn(locks, 'waitForLease')
+      const renew = jest.spyOn(locks, 'renewLease')
+      if (pauseAt === 'organization lookup') {
+        waiting.mockImplementationOnce((key, _ttl, signal) => acquire(key, 1, signal))
+        renew.mockRejectedValue(new Error('Redis renewal failed'))
+        jest.spyOn(organizations, 'findOne').mockImplementationOnce(async () => {
+          entered()
+          await blocked
+          return organization
+        })
+      } else {
+        start.mockImplementationOnce(async (...args) => {
+          entered()
+          await blocked
+          return dispatch(...args)
+        })
       }
-    },
-  )
+
+      await complete()
+      try {
+        await paused
+        const lease = await waiting.mock.results[0].value
+        if (pauseAt === 'organization lookup') {
+          if (!lease.signal.aborted) await once(lease.signal, 'abort')
+          expect(renew).toHaveBeenCalledTimes(2)
+        }
+        await redis.pexpire(key, 0)
+        await manager.syncInstanceState(target.id)
+        const [job] = await lifecycleJobs()
+        expect(job.type).toBe(JobType.START_BOX)
+        const handler = new JobStateHandlerService(repository, locks, {} as never, {} as never, receiver)
+        await handler.handleJobCompletion(await finish(job.id))
+        expect((await boxes.findOneByOrFail({ id: target.id })).state).toBe(BoxState.STARTED)
+      } finally {
+        resume()
+        await Promise.all(deliveries)
+      }
+      expect((await lifecycleJobs()).map((job) => job.status)).toEqual([JobStatus.COMPLETED])
+      expect(start).toHaveBeenCalledTimes(pauseAt === 'organization lookup' ? 1 : 2)
+      expect((await boxes.findOneByOrFail({ id: target.id })).state).toBe(BoxState.STARTED)
+    })
+
+    it.each(['ownership check', 'job insertion'])('skips a stale stored destroy intent at %s', async (pauseAt) => {
+      const { target, key, complete, lifecycleJobs } = await pendingImport(await readyCheckpoint())
+      const holder = await locks.acquireLease(key, 30)
+      if (!holder) throw new Error('Could not hold the Box lock')
+      const { adapter } = lifecycle
+      try {
+        await complete()
+        await repository.requestDestroy(await boxes.findOneByOrFail({ id: target.id }))
+        const info = adapter.boxInfo.bind(adapter)
+        const destroy = adapter.destroyBox.bind(adapter)
+        const lookup = jest.spyOn(adapter, 'boxInfo')
+        const dispatch = jest.spyOn(adapter, 'destroyBox')
+        if (pauseAt === 'ownership check') {
+          lookup.mockImplementationOnce(async (id) => {
+            const result = await info(id)
+            await redis.pexpire(key, 0)
+            return result
+          })
+        } else {
+          dispatch.mockImplementationOnce(async (...args) => {
+            await boxes.update(target.id, { state: BoxState.DESTROYED, pending: false })
+            return destroy(...args)
+          })
+        }
+        await holder.release()
+        await Promise.all(deliveries)
+        expect(lookup).toHaveBeenCalledTimes(1)
+        expect((await lifecycleJobs()).map((job) => job.type)).toEqual([])
+        expect(dispatch).toHaveBeenCalledTimes(pauseAt === 'ownership check' ? 0 : 1)
+        expect((await boxes.findOneByOrFail({ id: target.id })).state).toBe(
+          pauseAt === 'ownership check' ? BoxState.STOPPED : BoxState.DESTROYED,
+        )
+      } finally {
+        await holder.release()
+      }
+    })
+
+    it.each(['aborted renewal', 'expired key'])('skips dispatch with unchanged Box state after %s', async (loss) => {
+      const { target, key, complete, lifecycleJobs } = await pendingImport(await readyCheckpoint())
+      const acquire = locks.waitForLease.bind(locks)
+      const waiting = jest.spyOn(locks, 'waitForLease')
+      if (loss === 'aborted renewal') {
+        waiting.mockImplementationOnce((key, _ttl, signal) => acquire(key, 1, signal))
+        jest.spyOn(locks, 'renewLease').mockRejectedValue(new Error('Redis renewal failed'))
+      }
+      let observedLoss = false
+      jest.spyOn(lifecycle.organizations, 'findOne').mockImplementationOnce(async () => {
+        const lease = await waiting.mock.results[0].value
+        if (loss === 'aborted renewal') {
+          // Keep the key alive so the abort signal alone must stop dispatch.
+          await redis.expire(key, 30)
+          if (!lease.signal.aborted) await once(lease.signal, 'abort')
+          observedLoss = lease.signal.aborted && (await locks.isLocked(key))
+        } else {
+          observedLoss = (await redis.pexpire(key, 0)) === 1 && !lease.signal.aborted
+        }
+        return organization
+      })
+      await complete()
+      await Promise.all(deliveries)
+      expect(observedLoss).toBe(true)
+      expect((await lifecycleJobs()).map((job) => job.type)).toEqual([])
+      expect((await boxes.findOneByOrFail({ id: target.id })).state).toBe(BoxState.STOPPED)
+    })
+
+    it('skips a normal lock reply delayed past the TTL and preserves the successor lock', async () => {
+      const { target, key, complete, lifecycleJobs } = await pendingImport(await readyCheckpoint())
+      events.emit.mockReset()
+      await complete()
+      const lock = locks.lock.bind(locks)
+      jest.spyOn(locks, 'lock').mockImplementationOnce(async (key, ttl, code) => {
+        const acquired = await lock(key, ttl, code)
+        expect(acquired).toBe(true)
+        await redis.pexpire(key, 0)
+        expect(await lock(key, ttl, new LockCode('successor'))).toBe(true)
+        jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'setTimeout', 'clearTimeout', 'queueMicrotask'] })
+        jest.setSystemTime(Date.now() + (ttl + 1) * 1000)
+        return acquired
+      })
+      try {
+        await lifecycle.manager.syncInstanceState(target.id)
+        expect((await lifecycleJobs()).map((job) => job.type)).toEqual([])
+        expect((await boxes.findOneByOrFail({ id: target.id })).state).toBe(BoxState.STOPPED)
+        expect((await locks.getCode(key))?.getCode()).toBe('successor')
+      } finally {
+        jest.useRealTimers()
+        await redis.del(key)
+      }
+    })
+  })
 
   it('rolls back the import job and ownership when a new target name conflicts', async () => {
     const checkpoint = await readyCheckpoint()
@@ -1210,6 +1385,7 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
     const locks = {
       lock: jest.fn().mockResolvedValue(true),
       unlock: jest.fn(),
+      releaseLease: jest.fn(),
       isLocked: jest.fn().mockResolvedValue(false),
     }
     const manager = new BoxManager(

@@ -64,7 +64,8 @@ export class BoxDestroyAction extends BoxAction {
 
       const needsTransition = box.state !== BoxState.DESTROYING
       if (needsTransition || boxInfo.failedDestroyJob) {
-        if (fenceCommittedSnapshot) await runnerAdapter.destroyBox(box.id, box)
+        if (!(await this.canDispatch(box, context))) return result(DONT_SYNC_AGAIN)
+        if (fenceCommittedSnapshot || context.leaseSignal) await runnerAdapter.destroyBox(box.id, box)
         else await runnerAdapter.destroyBox(box.id)
         if (needsTransition) await this.updateBoxState(box, BoxState.DESTROYING, context)
       }

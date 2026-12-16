@@ -18,7 +18,7 @@ export const SYNC_AGAIN = 'sync-again'
 export const DONT_SYNC_AGAIN = 'dont-sync-again'
 export type SyncState = typeof SYNC_AGAIN | typeof DONT_SYNC_AGAIN
 export type BoxActionResult = { syncState: SyncState; runnerApiVersion?: string }
-export type BoxActionContext = { lockCode: LockCode; request?: BoxStateRequest }
+export type BoxActionContext = { lockCode: LockCode; request?: BoxStateRequest; leaseSignal?: AbortSignal }
 
 @Injectable()
 export abstract class BoxAction {
@@ -33,15 +33,24 @@ export abstract class BoxAction {
 
   abstract run(box: Box, context: BoxActionContext): Promise<SyncState | BoxActionResult>
 
+  protected async canDispatch(box: Box, { lockCode, leaseSignal }: BoxActionContext): Promise<boolean> {
+    if (!leaseSignal) return true
+    if (leaseSignal.aborted) return false
+    // A paused process can miss renewal and resume before its timer fires.
+    const owner = await this.redisLockProvider.getCode(getStateChangeLockKey(box.id))
+    return !leaseSignal.aborted && owner?.getCode() === lockCode.getCode()
+  }
+
   protected async updateBoxState(
     box: Box,
     state: BoxState,
-    { lockCode, request }: BoxActionContext,
+    { lockCode, request, leaseSignal }: BoxActionContext,
     options: { errorReason?: string; daemonVersion?: string; failureCode?: string } = {},
   ) {
     //  check if the lock code is still valid
     const lockKey = getStateChangeLockKey(box.id)
     const currentLockCode = await this.redisLockProvider.getCode(lockKey)
+    if (leaseSignal?.aborted) return
 
     if (currentLockCode === null) {
       this.logger.warn(

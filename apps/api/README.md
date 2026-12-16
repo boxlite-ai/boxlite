@@ -850,7 +850,11 @@ ownership. After commit, the `checkpoint_restored` state event wakes BoxManager.
 BoxManager waits up to 30 seconds for the Box lock, then reads the current
 state and desired state. For a stopped Box that still requests `started`, it
 runs the normal startup checks and queues `START_BOX` on the ready runner.
-A pending deletion takes precedence over startup.
+If the stored desired state is already `destroyed`, reconciliation follows it.
+
+Calling `BoxService.destroy` during an ordinary pending restart after import
+returns HTTP 409 (`Box state change in progress`). A restart waiting for a
+filestore volume has a separate deletion exception.
 
 The creation handler can still hold the lock when the import commits.
 
@@ -862,7 +866,20 @@ wait for STARTED     lock Box
        │             release lock ────────────────────────→ acquire lock
        │                                                    read current intent
        │                                                    ├─ started   → START_BOX
-       │                                                    └─ destroyed → DESTROY_BOX
+       │                                                    └─ stored destroy → DESTROY_BOX
+```
+
+The restore listener starts its ten-second sync budget after obtaining a
+renewable lease. Ordinary sync includes the Redis lock request in that budget.
+Both release only the lock they own.
+
+If renewal exhausts its retries or the
+Redis owner changes, the listener skips dispatch. The v2 job insert also
+checks the Box version and desired state that the listener read.
+
+```text
+Restore listener    read STOPPED → check owner ─────────────→ insert with snapshot
+Another sync                        lock expires → STARTED ─→ stale insert rejected
 ```
 
 Late or replayed callbacks cannot commit an older attempt. If the transaction
@@ -913,7 +930,7 @@ Run the transaction and HTTP admission checks with
 `DB_HOST`, `DB_PORT`, `DB_USERNAME`, `DB_PASSWORD` and `DB_DATABASE` for a test
 PostgreSQL instance. Without `DB_HOST`, the database suites are skipped.
 
-The two import lock contention cases also require `REDIS_HOST`. Set
+The `checkpoint restore dispatch` cases also require `REDIS_HOST`. Set
 `REDIS_PORT` if Redis uses a port other than 6379 and provide `REDIS_USERNAME`
 and `REDIS_PASSWORD` when authentication is enabled.
 
