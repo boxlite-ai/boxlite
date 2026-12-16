@@ -722,6 +722,36 @@ describe('BoxStateWaiterService', () => {
     }
   })
 
+  it.each([
+    [500, 'internal'],
+    [404, 'not_found'],
+  ] as const)('confirms an admitted Box missing at the deadline before reporting %i', async (status, code) => {
+    jest.useFakeTimers()
+    const { waiter, boxService } = makeWaiter()
+    try {
+      const initial = { id: 'box-1', state: BoxState.STARTING, admitted: true } as const
+      const result = waiter.waitForStarted('box-1', 'org-1', 30, undefined, initial).catch((error) => error)
+      await jest.advanceTimersByTimeAsync(2_000)
+      const lookup = boxService.findOneByIdOrName
+      lookup.mockRejectedValueOnce(new NotFoundException())
+      if (status === 404) lookup.mockResolvedValueOnce({ id: initial.id, state: BoxState.DESTROYED })
+      else lookup.mockRejectedValueOnce(new NotFoundException())
+      await jest.advanceTimersByTimeAsync(28_000)
+
+      const error = await result
+      expect(error.getStatus()).toBe(status)
+      expect(error).toBeInstanceOf(WaitTimeoutDiagnosis)
+      expect(error.getResponse()).toMatchObject({ code, boxId: initial.id })
+      expect(lookup.mock.calls.slice(-2)).toEqual([
+        [initial.id, 'org-1', true],
+        [initial.id, 'org-1', true, undefined, false],
+      ])
+    } finally {
+      waiter.onModuleDestroy()
+      jest.useRealTimers()
+    }
+  })
+
   it('skips the readiness callback if admission aborts during the deadline lookup', async () => {
     jest.useFakeTimers()
     const { waiter, boxService } = makeWaiter()

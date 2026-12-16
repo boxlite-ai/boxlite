@@ -60,6 +60,8 @@ function isWaitRefusal(error: unknown): error is HttpException {
 // event that would abort pending admission or stop the preview proxy polling.
 export class WaitTimeoutDiagnosis extends HttpException {}
 
+class AdmittedBoxMissing extends InternalServerErrorException {}
+
 interface WaitOptions {
   onReached?: () => void
   initialBox?: InitialWaitBox
@@ -217,19 +219,7 @@ export class BoxStateWaiterService implements OnModuleInit, OnModuleDestroy {
       return read.catch(async (error: unknown) => {
         if (!(error instanceof NotFoundException)) throw error
         if (initialBox?.admitted) {
-          let persisted: Box
-          try {
-            persisted = await this.boxService.findOneByIdOrName(boxId, organizationId, true, undefined, false)
-          } catch (probeError: unknown) {
-            if (probeError instanceof NotFoundException) {
-              throw new InternalServerErrorException({
-                message: `Box ${boxId} disappeared after its start was accepted`,
-                code: 'internal',
-                boxId,
-              })
-            }
-            throw probeError
-          }
+          const persisted = await this.probeAdmittedBox(boxId, organizationId)
           await this.assertWaitable(persisted, targetState)
           throw error
         }
@@ -359,14 +349,29 @@ export class BoxStateWaiterService implements OnModuleInit, OnModuleDestroy {
     return this.boxService.toBoxDto(box, options)
   }
 
+  private async probeAdmittedBox(boxId: string, organizationId: string): Promise<Box> {
+    try {
+      const box = await this.boxService.findOneByIdOrName(boxId, organizationId, true, undefined, false)
+      if (box.id === boxId) return box
+    } catch (error) {
+      if (!(error instanceof NotFoundException)) throw error
+    }
+    throw new AdmittedBoxMissing({
+      message: `Box ${boxId} disappeared after its start was accepted`,
+      code: 'internal',
+      boxId,
+    })
+  }
+
   private async atDeadline(
     boxId: string,
     organizationId: string,
     targetState: BoxState,
-    { onReached, recoveryBox, signal }: WaitOptions,
+    options: WaitOptions,
     latestBox?: Box,
   ): Promise<BoxDto> {
-    const observation = this.readDeadlineState(boxId, organizationId, targetState, recoveryBox, latestBox)
+    const { onReached, recoveryBox, signal } = options
+    const observation = this.readDeadlineState(boxId, organizationId, targetState, options, latestBox)
     if (recoveryBox) return (await observation).dto
 
     // Keep the REST diagnostic read and DTO enrichment under the same deadline.
@@ -398,14 +403,21 @@ export class BoxStateWaiterService implements OnModuleInit, OnModuleDestroy {
     boxId: string,
     organizationId: string,
     targetState: BoxState,
-    recoveryBox?: BoxDto,
+    { recoveryBox, initialBox }: WaitOptions,
     latestBox?: Box,
   ): Promise<{ dto: BoxDto; reached: boolean }> {
     let box: Box | undefined
     try {
-      const found = await this.boxService.findOneByIdOrName(boxId, organizationId, true)
-      if (found.id === boxId) box = found
+      const found = await this.boxService.findOneByIdOrName(boxId, organizationId, true).catch((error) => {
+        if (initialBox?.admitted && error instanceof NotFoundException) return undefined
+        throw error
+      })
+      if (found?.id === boxId) box = found
+      else if (initialBox?.admitted) box = await this.probeAdmittedBox(boxId, organizationId)
     } catch (error) {
+      if (error instanceof AdmittedBoxMissing) {
+        throw new WaitTimeoutDiagnosis(error.getResponse(), error.getStatus(), { cause: error })
+      }
       this.logger.warn(`Failed to read box ${boxId} at the state wait deadline: ${error}`)
     }
 
