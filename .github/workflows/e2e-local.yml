@@ -501,7 +501,9 @@ jobs:
         run: |
           status=0
           if [[ '${{ steps.filestore.outcome }}' == failure ]]; then
-            grep -oE 'VOLUME_ROOT_INVALID: [a-z ]+ /tmp/boxlite-filestore-local-ganesha(: lstat /tmp/boxlite-filestore-local-ganesha: [a-z ]+| is a symlink or not a directory)?|VOLUME_[A-Z_]+: [a-z ]+|[Mm]ount is ready|[Mm]ounting filestore instance|[Ff]ailed to unmount directory|[Ss]tale file handle|[Ii]nvalid argument|[Ii]nput/output error|[Rr]emote I/O error|[Tt]ransport endpoint is not connected|[Pp]ermission denied' target/e2e/logs/runner.log | sort | uniq -c || true
+            grep -ioE 'VOLUME_ROOT_INVALID|VOLUME_SUBPATH_[A-Z_]+|remote i/o error|remote address changed|remote object is remote|object is remote|invalid argument|stale file handle' target/e2e/logs/runner.log | sort | uniq -c || true
+            docker compose -p boxlite-ci-nfs -f apps/infra-local/nfs/compose.yaml logs --tail 12000 ganesha |
+              perl -ne 'next unless /(?:NFS4ERR_|ERR_FSAL_|NFS4_.*ERR|SERVERFAULT|INVAL|BADSESSION|BADHANDLE)/; my @m = /\b(?:NFS4ERR_[A-Z_0-9]+|ERR_FSAL_[A-Z_0-9]+|NFS4_[A-Z_0-9]+|OP_[A-Z_0-9]+|nfs4_op_[a-z_0-9]+|[A-Z_]+ERR_[A-Z_0-9]+|SERVERFAULT|INVAL|BADSESSION|BADHANDLE|[A-Z_]+_ERROR)\b/g; print join(" ",@m),"\n" if @m' | sort | uniq -c || true
             findmnt -rn -M /tmp/boxlite-filestore-local-ganesha -o FSTYPE,FSROOT || true
           fi
           make test:e2e:down || status=$?
