@@ -299,8 +299,6 @@ impl Qcow2Helper {
     ///
     /// Errors on compressed clusters (bit 62 in L2 entries).
     pub fn flatten(src: &Path, dst: &Path) -> BoxliteResult<()> {
-        use std::io::{Seek, SeekFrom, Write};
-
         tracing::info!(
             src = %src.display(),
             dst = %dst.display(),
@@ -308,7 +306,37 @@ impl Qcow2Helper {
         );
 
         // Open the full backing chain (top layer first, base last).
-        let mut chain = Self::open_flatten_chain(src)?;
+        Self::write_flattened(Self::open_flatten_chain(src)?, dst)
+    }
+
+    /// Read the frozen top and exactly the immutable files pinned at launch.
+    /// Never resolve a backing path again after the VM has resumed.
+    pub(crate) fn flatten_pinned(
+        top: &Path,
+        bases: &[(PathBuf, std::fs::File)],
+        dst: &Path,
+    ) -> BoxliteResult<()> {
+        let mut files = bases.iter();
+        let mut first = true;
+        let chain = Self::load_chain(top, |path| {
+            if first {
+                first = false;
+                return FlattenLayer::open(path);
+            }
+            let (_, file) = files
+                .next()
+                .filter(|(p, _)| p == path)
+                .ok_or_else(|| BoxliteError::Storage("unexpected checkpoint backing".into()))?;
+            FlattenLayer::from_file(path, file.try_clone()?)
+        })?;
+        if files.next().is_some() {
+            return Err(BoxliteError::Storage("incomplete checkpoint chain".into()));
+        }
+        Self::write_flattened(chain, dst)
+    }
+
+    fn write_flattened(mut chain: Vec<FlattenLayer>, dst: &Path) -> BoxliteResult<()> {
+        use std::io::{Seek, SeekFrom, Write};
 
         let (virtual_size, cluster_bits) = match &chain[0] {
             FlattenLayer::Qcow2 {
@@ -526,12 +554,19 @@ impl Qcow2Helper {
     ///
     /// Returns layers from top (index 0) to base (last index).
     fn open_flatten_chain(path: &Path) -> BoxliteResult<Vec<FlattenLayer>> {
+        Self::load_chain(path, FlattenLayer::open)
+    }
+
+    fn load_chain(
+        path: &Path,
+        mut open: impl FnMut(&Path) -> BoxliteResult<(FlattenLayer, Option<String>)>,
+    ) -> BoxliteResult<Vec<FlattenLayer>> {
         let mut chain = Vec::new();
         let mut current_path = path.to_path_buf();
         let mut expected_cluster_bits: Option<(PathBuf, u32)> = None;
 
         loop {
-            let (layer, backing) = FlattenLayer::open(&current_path)?;
+            let (layer, backing) = open(&current_path)?;
             if let FlattenLayer::Qcow2 { cluster_bits, .. } = &layer {
                 match &expected_cluster_bits {
                     None => {
@@ -1278,12 +1313,15 @@ impl FlattenLayer {
     /// For QCOW2: parses header and reads L1 table.
     /// For raw: just records file size.
     fn open(path: &Path) -> BoxliteResult<(Self, Option<String>)> {
-        use std::io::{Read, Seek, SeekFrom};
-
-        let mut file = std::fs::File::open(path).map_err(|e| {
+        let file = std::fs::File::open(path).map_err(|e| {
             BoxliteError::Storage(format!("Failed to open {}: {}", path.display(), e))
         })?;
+        Self::from_file(path, file)
+    }
 
+    fn from_file(path: &Path, mut file: std::fs::File) -> BoxliteResult<(Self, Option<String>)> {
+        use std::io::{Read, Seek, SeekFrom};
+        file.rewind()?;
         let mut magic_buf = [0u8; 4];
         file.read_exact(&mut magic_buf).map_err(|e| {
             BoxliteError::Storage(format!("Failed to read {}: {}", path.display(), e))

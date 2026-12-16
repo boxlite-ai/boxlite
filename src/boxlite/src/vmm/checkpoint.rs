@@ -6,22 +6,13 @@ use crate::runtime::layout::dirs as layout_dirs;
 use crate::vmm::InstanceSpec;
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const VMSTATE_CAPTURE_FILENAME: &str = "vmstate.krun";
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn vmstate_capture_path(box_tmp_dir: &Path) -> PathBuf {
     box_tmp_dir.join(VMSTATE_CAPTURE_FILENAME)
 }
 
 pub(crate) struct VmmRuntimePaths {
-    #[cfg_attr(
-        not(any(
-            test,
-            all(feature = "native", target_os = "linux", target_arch = "x86_64")
-        )),
-        allow(dead_code)
-    )]
     pub(crate) vmm_socket_path: PathBuf,
     pub(crate) box_tmp_dir: PathBuf,
 }

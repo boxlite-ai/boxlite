@@ -19,7 +19,9 @@ impl BoxImpl {
     /// The options a copy of this box boots with: the ones it was created
     /// with, the state's overrides, and its committed mount changes. The store
     /// reads SQLite and the host filesystem.
-    async fn options_for_copy(&self) -> BoxliteResult<crate::runtime::options::BoxOptions> {
+    pub(super) async fn options_for_copy(
+        &self,
+    ) -> BoxliteResult<crate::runtime::options::BoxOptions> {
         let runtime = Arc::clone(&self.runtime);
         let id = self.id().clone();
         let mut options = self.config.options.clone();
@@ -238,30 +240,7 @@ impl BoxImpl {
         dest: &std::path::Path,
     ) -> BoxliteResult<crate::runtime::options::BoxArchive> {
         if options.include_memory {
-            return self
-                .with_disk_admission(self.with_operation(async {
-                    if self.shutdown_token.is_cancelled() {
-                        return Err(BoxliteError::Stopped(
-                            "Handle invalidated after stop(). Use runtime.get() to get a new handle."
-                                .into(),
-                        ));
-                    }
-                    if self.state.read().status != BoxStatus::Running {
-                        return Err(BoxliteError::InvalidState(
-                            "full checkpoint export requires a running box".into(),
-                        ));
-                    }
-                    let temp_dir = tempfile::tempdir_in(self.runtime.layout.temp_dir())
-                        .map_err(|e| {
-                            BoxliteError::Storage(format!("Failed to create temp directory: {}", e))
-                        })?;
-                    self.capture_memory_checkpoint(temp_dir.path()).await?;
-                    // A successful capture still cannot be packaged by this placeholder.
-                    Err(BoxliteError::Unsupported(
-                        "full memory checkpoint archive creation is not supported".into(),
-                    ))
-                }))
-                .await;
+            return self.export_full_checkpoint(dest).await;
         }
 
         let t0 = Instant::now();
@@ -312,6 +291,83 @@ impl BoxImpl {
             result
         })
         .await
+    }
+
+    async fn export_full_checkpoint(
+        &self,
+        dest: &std::path::Path,
+    ) -> BoxliteResult<crate::runtime::options::BoxArchive> {
+        use crate::runtime::options::NetworkMode;
+
+        if !self.config.options.secrets.is_empty() {
+            return Err(BoxliteError::Unsupported(
+                "full memory checkpoint export is not supported for boxes with secrets".into(),
+            ));
+        }
+        let t0 = Instant::now();
+        let captured = self.capture_full_checkpoint_to_dir().await?;
+
+        let config_name = self.config.name.clone();
+        let mut config_options = captured.options.clone();
+        // Runtime egress blocks belong in `outbound_disabled`, not `box_options.network`,
+        // because removing the NIC breaks saved device state. Derive `config_options.network`
+        // from the policy captured under admission (or creation network when unset).
+        match &captured.outbound_policy {
+            Some(policy) if policy.mode == NetworkMode::Enabled => {
+                config_options.network = policy.clone().try_into()?;
+            }
+            Some(_) | None => {
+                config_options.network = self.config.options.network.clone();
+            }
+        }
+        let box_id_str = self.id().to_string();
+        let container_id_str = self.config.container.id.as_str().to_owned();
+        let engine_id = self.config.engine_kind.as_checkpoint_engine_id();
+        let dest = dest.to_path_buf();
+
+        let runtime = self.runtime.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let _home = runtime;
+            do_export_full_finalize(
+                captured,
+                config_name.as_deref(),
+                &config_options,
+                &box_id_str,
+                &container_id_str,
+                engine_id,
+                &dest,
+            )
+        })
+        .await
+        .map_err(|e| BoxliteError::Internal(format!("Export finalize task panicked: {e}")))??;
+        // Only the still-polling caller can publish, never the detached worker.
+        let result = result.publish();
+        tracing::info!(box_id = %self.config.id, elapsed_ms = t0.elapsed().as_millis() as u64, ok = result.is_ok(), "export_box (full checkpoint) completed");
+        result
+    }
+}
+
+fn resolve_export_output_path(
+    dest: &std::path::Path,
+    config_name: Option<&str>,
+) -> std::path::PathBuf {
+    if dest.is_dir() {
+        let name = config_name.unwrap_or("box");
+        dest.join(format!("{}.boxlite", name))
+    } else {
+        dest.to_path_buf()
+    }
+}
+
+fn image_name_for_export(
+    config_options: &crate::runtime::options::BoxOptions,
+) -> BoxliteResult<String> {
+    match &config_options.rootfs {
+        crate::runtime::options::RootfsSpec::Image(img) => Ok(img.clone()),
+        crate::runtime::options::RootfsSpec::RootfsPath(path) => Ok(path.clone()),
+        crate::runtime::options::RootfsSpec::Checkpoint(_) => Err(BoxliteError::Unsupported(
+            crate::runtime::checkpoints::UNSUPPORTED_ON_LOCAL.into(),
+        )),
     }
 }
 
@@ -369,26 +425,13 @@ fn do_export_finalize(
     use super::archive::disk::{ArchiveManifest, archive_version_for_options, build_archive};
     use super::archive::sha256_file;
 
-    let output_path = if dest.is_dir() {
-        let name = config_name.unwrap_or("box");
-        dest.join(format!("{}.boxlite", name))
-    } else {
-        dest.to_path_buf()
-    };
+    let output_path = resolve_export_output_path(dest, config_name);
 
     let t_checksum = Instant::now();
     let container_disk_checksum = sha256_file(&flatten.flat_container)?;
     let checksum_ms = t_checksum.elapsed().as_millis() as u64;
 
-    let image = match &config_options.rootfs {
-        crate::runtime::options::RootfsSpec::Image(img) => img.clone(),
-        crate::runtime::options::RootfsSpec::RootfsPath(path) => path.clone(),
-        crate::runtime::options::RootfsSpec::Checkpoint(_) => {
-            return Err(BoxliteError::Unsupported(
-                crate::runtime::checkpoints::UNSUPPORTED_ON_LOCAL.into(),
-            ));
-        }
-    };
+    let image = image_name_for_export(config_options)?;
 
     let manifest = ArchiveManifest {
         version: archive_version_for_options(config_options),
@@ -414,6 +457,108 @@ fn do_export_finalize(
     );
 
     Ok(crate::runtime::options::BoxArchive::new(output_path))
+}
+
+pub(super) struct PendingArchive {
+    file: tempfile::NamedTempFile,
+    path: std::path::PathBuf,
+}
+
+impl PendingArchive {
+    pub(super) fn publish(self) -> BoxliteResult<crate::runtime::options::BoxArchive> {
+        self.file.persist(&self.path).map_err(|e| e.error)?;
+        Ok(crate::runtime::options::BoxArchive::new(self.path))
+    }
+}
+
+/// Phase 2 for full checkpoint export: parallel 3-file checksums, `format: "full"` manifest, and archive.
+pub(super) fn do_export_full_finalize(
+    captured: super::box_impl::CapturedFullCheckpoint,
+    config_name: Option<&str>,
+    config_options: &crate::runtime::options::BoxOptions,
+    box_id_str: &str,
+    container_id_str: &str,
+    engine_id: &str,
+    dest: &std::path::Path,
+) -> BoxliteResult<PendingArchive> {
+    use super::archive::{
+        FullCheckpointManifest, MemoryCheckpointMetadata, build_full_archive, sha256_file,
+        sparse_sha256_file,
+    };
+
+    let output_path = resolve_export_output_path(dest, config_name);
+
+    let t_checksum = Instant::now();
+    let vmstate_size_bytes = std::fs::metadata(&captured.vmstate_path)?.len();
+    if vmstate_size_bytes == 0 {
+        return Err(BoxliteError::Storage("Captured vmstate is empty".into()));
+    }
+    let (container_disk_checksum, vmstate_checksum, guest_rootfs_checksum) =
+        std::thread::scope(|s| {
+            let disk = s.spawn(|| sha256_file(&captured.disk_path));
+            let vmstate = s.spawn(|| sparse_sha256_file(&captured.vmstate_path));
+            let rootfs = sha256_file(&captured.guest_rootfs_path);
+            let (disk_join, vmstate_join) = (disk.join(), vmstate.join());
+            let disk_res = disk_join
+                .map_err(|_| BoxliteError::Storage("Checksum thread panicked for disk".into()))?;
+            let vmstate_res = vmstate_join.map_err(|_| {
+                BoxliteError::Storage("Checksum thread panicked for vmstate".into())
+            })?;
+            Ok::<_, BoxliteError>((disk_res?, vmstate_res?, rootfs?))
+        })?;
+    let checksum_ms = t_checksum.elapsed().as_millis() as u64;
+
+    let image = image_name_for_export(config_options)?;
+
+    let manifest = FullCheckpointManifest {
+        format_version: FullCheckpointManifest::FORMAT_VERSION,
+        box_name: config_name.map(|s| s.to_string()),
+        image,
+        box_options: config_options.clone(),
+        memory_checkpoint: MemoryCheckpointMetadata {
+            memory_size_bytes: vmstate_size_bytes,
+            engine: engine_id.to_string(),
+            platform: captured.platform.to_string(),
+            container_id: container_id_str.to_string(),
+            vmstate_checksum,
+            vmstate_size_bytes,
+            guest_rootfs_checksum,
+            outbound_disabled: captured.outbound_policy.as_ref().is_some_and(|policy| {
+                policy.mode == crate::runtime::options::NetworkMode::Disabled
+            }),
+        },
+        container_disk_checksum,
+        exported_at: chrono::Utc::now().to_rfc3339(),
+    };
+
+    let t_archive = Instant::now();
+    let parent = output_path
+        .parent()
+        .ok_or_else(|| BoxliteError::InvalidArgument("invalid archive destination".into()))?;
+    let file = tempfile::NamedTempFile::new_in(parent)?;
+    build_full_archive(
+        file.path(),
+        &manifest,
+        &captured.disk_path,
+        &captured.vmstate_path,
+        &captured.guest_rootfs_path,
+        3,
+    )?;
+    let archive_ms = t_archive.elapsed().as_millis() as u64;
+
+    tracing::info!(
+        box_id = %box_id_str,
+        output = %output_path.display(),
+        vmstate_size_bytes,
+        checksum_ms,
+        archive_ms,
+        "Prepared full memory checkpoint archive"
+    );
+    file.as_file().sync_all()?;
+    Ok(PendingArchive {
+        file,
+        path: output_path,
+    })
 }
 
 #[cfg(all(test, feature = "native", target_os = "linux", target_arch = "x86_64"))]

@@ -178,6 +178,29 @@ two independent formats and version namespaces:
      (`checkpoint/restore.claimed`) and committed or cleared, `RestoreOwner`
      fences lifecycle recovery, orphan cleanup, and box removal, and offline
      disk mutations (snapshots and clones) are rejected.
+   - **Cancel-safe full checkpoint export (`format: "full"`):** Full checkpoint
+     export rejects boxes configured with `secrets` before capture. The Runtime
+     holds disk and lifecycle admission, checks for pending outbound revisions,
+     and freezes copy options. The original launch pins the writable container
+     disk (`vda`), immutable backing files in `images/disk-images` or `bases`,
+     and the read-only guest disk (`vdb`) in `bases` or the box's own
+     `checkpoint`; a reattached handle without that evidence cannot export
+     memory. Capture runs a serialized `Pause -> Save -> Resume` sequence over
+     the host-only `vmm.sock` control channel: while paused, the shim writes VM
+     state to the fixed capture slot `tmp/vmstate.krun`, and the Runtime opens
+     that file with `O_NOFOLLOW` and copies the container and guest disks before
+     sending `Resume`. A host-side RAII guard cleans up any residual
+     `tmp/vmstate.krun` and sends best-effort `Resume` on error or cancellation.
+     After `Resume` succeeds, the Runtime copies the opened `vmstate.krun`
+     descriptor into staging, removes `tmp/vmstate.krun`, and flattens the
+     copied container disk against the pinned backing files. The blocking worker
+     retains admission through guest channel reset even on cancellation.
+     Finalization computes the three file checksums in parallel, derives
+     `outbound_disabled` from the captured policy, writes a `format: "full"`
+     (`format_version: 1`) archive to a temporary file, and syncs it; only the
+     still-polling caller atomically renames the completed archive into place.
+     Full checkpoint support remains disabled until a backend implements the
+     [VM control contract](../contributing/architecture/vmm/README.md).
 
 **Fail-closed rejection rules:**
 
