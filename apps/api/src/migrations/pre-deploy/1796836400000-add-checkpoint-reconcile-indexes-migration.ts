@@ -43,7 +43,7 @@ export class AddCheckpointReconcileIndexes1796836400000 implements MigrationInte
       )
       // Interrupted concurrent builds leave invalid indexes that IF NOT EXISTS would skip.
       if (existing?.indisvalid === false) {
-        await queryRunner.query(`DROP INDEX CONCURRENTLY ${this.qualifiedIndex(target.schema, target.index)}`)
+        await queryRunner.query(`DROP INDEX CONCURRENTLY IF EXISTS ${this.qualifiedIndex(target.schema, target.index)}`)
       }
       await queryRunner.query(`CREATE INDEX CONCURRENTLY IF NOT EXISTS ${target.index} ${target.definition}`)
     }
