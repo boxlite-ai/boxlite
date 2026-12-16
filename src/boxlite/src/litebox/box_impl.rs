@@ -252,6 +252,11 @@ impl BoxImpl {
         &self.exec_shutdown_token
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_live_initialized_for_test(&self) -> bool {
+        self.live.initialized()
+    }
+
     /// Adopted runs need exit observation even after callers release their handles.
     pub(crate) fn watch_running_box(&self) -> BoxliteResult<()> {
         self.runtime
@@ -574,15 +579,15 @@ impl BoxImpl {
     pub(crate) async fn exec(&self, command: BoxCommand) -> BoxliteResult<Execution> {
         use boxlite_shared::constants::executor as executor_const;
 
-        // Check if box is stopped before proceeding (via stop() or runtime shutdown)
-        if self.shutdown_token.is_cancelled() {
+        // Check if box is stopped before proceeding (via stop(), runtime shutdown, or force remove)
+        if self.shutdown_token.is_cancelled() || self.exec_shutdown_token.is_cancelled() {
             return Err(BoxliteError::Stopped(
                 "Handle invalidated after stop(). Use runtime.get() to get a new handle.".into(),
             ));
         }
         self.ensure_usable_without_rerunning_main("exec")?;
 
-        let live = self.live_state().await?;
+        let live = self.live_state_for_exec().await?;
 
         // Inject container ID into environment if not already set
         let command = if command
@@ -709,7 +714,7 @@ impl BoxImpl {
     pub(crate) async fn attach(&self, options: AttachOptions) -> BoxliteResult<Execution> {
         let existing_id = options.execution_id().map(str::to_owned);
 
-        if self.shutdown_token.is_cancelled() {
+        if self.shutdown_token.is_cancelled() || self.exec_shutdown_token.is_cancelled() {
             return Err(BoxliteError::Stopped(
                 "Handle invalidated after stop(). Use runtime.get() to get a new handle.".into(),
             ));
@@ -1316,9 +1321,22 @@ impl BoxImpl {
     /// default command during boot; otherwise this starts it exactly once.
     /// `attach` deliberately boots without starting init.
     async fn live_state(&self) -> BoxliteResult<&LiveState> {
+        self.live_state_inner(false).await
+    }
+
+    /// Like `live_state`, but also rejects handles whose `exec_shutdown_token`
+    /// was cancelled (e.g., by force remove) after acquiring the lifecycle lock
+    /// and before `ensure_booted_locked` can implicitly boot a new VM.
+    async fn live_state_for_exec(&self) -> BoxliteResult<&LiveState> {
+        self.live_state_inner(true).await
+    }
+
+    async fn live_state_inner(&self, check_exec_token: bool) -> BoxliteResult<&LiveState> {
         let live = self
             .with_operation(async {
-                if self.shutdown_token.is_cancelled() {
+                if self.shutdown_token.is_cancelled()
+                    || (check_exec_token && self.exec_shutdown_token.is_cancelled())
+                {
                     return Err(BoxliteError::Stopped("Box handle has been stopped".into()));
                 }
                 self.ensure_usable_without_rerunning_main("use")?;
@@ -1343,7 +1361,7 @@ impl BoxImpl {
     /// longer Running means the VM behind it is dead.
     async fn ensure_booted(&self) -> BoxliteResult<&LiveState> {
         self.with_operation(async {
-            if self.shutdown_token.is_cancelled() {
+            if self.shutdown_token.is_cancelled() || self.exec_shutdown_token.is_cancelled() {
                 return Err(BoxliteError::Stopped("Box handle has been stopped".into()));
             }
             self.ensure_booted_locked(false).await

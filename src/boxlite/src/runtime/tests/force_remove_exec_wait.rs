@@ -901,3 +901,265 @@ async fn force_remove_cancels_exec_token_before_vm_stop_causes_wait_unavailable(
 
     server.abort();
 }
+
+#[tokio::test]
+async fn exec_and_attach_reject_cancelled_exec_token_without_implicit_boot() {
+    let home = TempDir::new_in("/tmp").unwrap();
+    let runtime = RuntimeImpl::new_for_test(BoxliteOptions {
+        home_dir: home.path().to_owned(),
+        ..Default::default()
+    })
+    .unwrap();
+
+    let handle = runtime
+        .create(
+            BoxOptions {
+                auto_delete: Some(0),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let box_id = handle.id().clone();
+    let box_impl = runtime
+        .cached_box_impl(&box_id)
+        .expect("created box must be cached");
+
+    // Simulate a stopped box (no user main command, uninitialized live) whose
+    // exec_shutdown_token was cancelled by force remove while DB row deletion failed.
+    {
+        let mut state = box_impl.state.write();
+        state.set_status(BoxStatus::Stopped);
+        runtime.box_manager.save_box(&box_id, &state).unwrap();
+    }
+    assert!(!box_impl.is_live_initialized_for_test());
+    box_impl.exec_token_for_test().cancel();
+
+    // Hold the lifecycle admission lock so only the entry-point check can return
+    // immediately without timing out.
+    let lock_id = box_impl.state.read().lock_id.unwrap();
+    let locker = runtime.lock_manager.retrieve(lock_id).unwrap();
+    let lock_guard = crate::lock::LockGuard::new_async(locker.as_ref()).await;
+
+    let exec_err =
+        tokio::time::timeout(Duration::from_secs(1), handle.exec(BoxCommand::new("true")))
+            .await
+            .expect("exec() entry check must reject without waiting on lifecycle lock")
+            .err()
+            .expect("exec() must reject cancelled exec_shutdown_token");
+    assert!(
+        matches!(exec_err, BoxliteError::Stopped(_)),
+        "expected Stopped error from exec(), got: {exec_err:?}"
+    );
+    assert!(
+        !box_impl.is_live_initialized_for_test(),
+        "exec() must not implicitly boot VM when exec_shutdown_token is cancelled"
+    );
+    assert_eq!(
+        runtime
+            .box_manager
+            .box_by_id(&box_id)
+            .unwrap()
+            .unwrap()
+            .1
+            .status,
+        BoxStatus::Stopped
+    );
+
+    let attach_err = tokio::time::timeout(
+        Duration::from_secs(1),
+        handle.attach(crate::litebox::AttachOptions::main()),
+    )
+    .await
+    .expect("attach() entry check must reject without waiting on lifecycle lock")
+    .err()
+    .expect("attach() must reject cancelled exec_shutdown_token");
+    assert!(
+        matches!(attach_err, BoxliteError::Stopped(_)),
+        "expected Stopped error from attach(), got: {attach_err:?}"
+    );
+    assert!(
+        !box_impl.is_live_initialized_for_test(),
+        "attach() must not implicitly boot VM when exec_shutdown_token is cancelled"
+    );
+    assert_eq!(
+        runtime
+            .box_manager
+            .box_by_id(&box_id)
+            .unwrap()
+            .unwrap()
+            .1
+            .status,
+        BoxStatus::Stopped
+    );
+
+    drop(lock_guard);
+    drop(box_impl);
+    drop(handle);
+    runtime.remove_box(&box_id, true).unwrap();
+}
+
+#[tokio::test]
+async fn exec_rechecks_exec_token_under_lifecycle_lock_before_implicit_boot() {
+    let home = TempDir::new_in("/tmp").unwrap();
+    let runtime = RuntimeImpl::new_for_test(BoxliteOptions {
+        home_dir: home.path().to_owned(),
+        ..Default::default()
+    })
+    .unwrap();
+
+    let handle = runtime
+        .create(
+            BoxOptions {
+                auto_delete: Some(0),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let box_id = handle.id().clone();
+    let box_impl = runtime
+        .cached_box_impl(&box_id)
+        .expect("created box must be cached");
+
+    {
+        let mut state = box_impl.state.write();
+        state.set_status(BoxStatus::Stopped);
+        runtime.box_manager.save_box(&box_id, &state).unwrap();
+    }
+    assert!(!box_impl.is_live_initialized_for_test());
+
+    // Hold the lifecycle admission lock so exec() passes its entry check while
+    // exec_shutdown_token is still uncancelled, then blocks waiting for the lock.
+    let lock_id = box_impl.state.read().lock_id.unwrap();
+    let locker = runtime.lock_manager.retrieve(lock_id).unwrap();
+    let lock_guard = crate::lock::LockGuard::new_async(locker.as_ref()).await;
+
+    let exec_err = {
+        let exec_fut = handle.exec(BoxCommand::new("true"));
+        tokio::pin!(exec_fut);
+        assert!(
+            futures::poll!(&mut exec_fut).is_pending(),
+            "exec() should pass entry check and block on the lifecycle admission lock"
+        );
+
+        // Simulate force remove cancelling exec_shutdown_token while exec() waits for the lock.
+        box_impl.exec_token_for_test().cancel();
+        drop(lock_guard);
+
+        tokio::time::timeout(Duration::from_secs(2), exec_fut)
+            .await
+            .expect("exec() must finish once lifecycle lock is released")
+            .err()
+            .expect("exec() must reject cancelled exec_shutdown_token after acquiring lock")
+    };
+    assert!(
+        matches!(exec_err, BoxliteError::Stopped(_)),
+        "expected Stopped error after lock recheck, got: {exec_err:?}"
+    );
+    assert!(
+        !box_impl.is_live_initialized_for_test(),
+        "exec() must not implicitly boot VM when exec_shutdown_token is cancelled while waiting for lock"
+    );
+    assert_eq!(
+        runtime
+            .box_manager
+            .box_by_id(&box_id)
+            .unwrap()
+            .unwrap()
+            .1
+            .status,
+        BoxStatus::Stopped
+    );
+
+    drop(box_impl);
+    drop(handle);
+    runtime.remove_box(&box_id, true).unwrap();
+}
+
+#[tokio::test]
+async fn attach_rechecks_exec_token_under_lifecycle_lock_before_implicit_boot() {
+    let home = TempDir::new_in("/tmp").unwrap();
+    let runtime = RuntimeImpl::new_for_test(BoxliteOptions {
+        home_dir: home.path().to_owned(),
+        ..Default::default()
+    })
+    .unwrap();
+
+    let handle = runtime
+        .create(
+            BoxOptions {
+                auto_delete: Some(0),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let box_id = handle.id().clone();
+    let box_impl = runtime
+        .cached_box_impl(&box_id)
+        .expect("created box must be cached");
+
+    {
+        let mut state = box_impl.state.write();
+        state.set_status(BoxStatus::Running);
+        runtime.box_manager.save_box(&box_id, &state).unwrap();
+    }
+    assert!(!box_impl.is_live_initialized_for_test());
+
+    // Hold the lifecycle admission lock so attach(main) passes entry and status
+    // checks while exec_shutdown_token is uncancelled, then blocks on the lock.
+    let lock_id = box_impl.state.read().lock_id.unwrap();
+    let locker = runtime.lock_manager.retrieve(lock_id).unwrap();
+    let lock_guard = crate::lock::LockGuard::new_async(locker.as_ref()).await;
+
+    let attach_err = {
+        let attach_fut = handle.attach(crate::litebox::AttachOptions::main());
+        tokio::pin!(attach_fut);
+        assert!(
+            futures::poll!(&mut attach_fut).is_pending(),
+            "attach(main) should pass entry/status checks and block on the lifecycle admission lock"
+        );
+
+        // Simulate force remove cancelling exec_shutdown_token and persisting Stopped
+        // while attach() waits for the lock (with DB row deletion failing).
+        box_impl.exec_token_for_test().cancel();
+        {
+            let mut state = box_impl.state.write();
+            state.set_status(BoxStatus::Stopped);
+            runtime.box_manager.save_box(&box_id, &state).unwrap();
+        }
+        drop(lock_guard);
+
+        tokio::time::timeout(Duration::from_secs(2), attach_fut)
+            .await
+            .expect("attach() must finish once lifecycle lock is released")
+            .err()
+            .expect("attach() must reject cancelled exec_shutdown_token after acquiring lock")
+    };
+    assert!(
+        matches!(attach_err, BoxliteError::Stopped(_)),
+        "expected Stopped error after lock recheck, got: {attach_err:?}"
+    );
+    assert!(
+        !box_impl.is_live_initialized_for_test(),
+        "attach() must not implicitly boot VM when exec_shutdown_token is cancelled while waiting for lock"
+    );
+    assert_eq!(
+        runtime
+            .box_manager
+            .box_by_id(&box_id)
+            .unwrap()
+            .unwrap()
+            .1
+            .status,
+        BoxStatus::Stopped
+    );
+
+    drop(box_impl);
+    drop(handle);
+    runtime.remove_box(&box_id, true).unwrap();
+}
