@@ -850,6 +850,18 @@ entries; do not free them individually. These functions release local SDK
 resources and leave domain bindings intact. Use `boxlite_domain_unbind()` to
 stop routing a domain.
 
+#### Streaming File Uploads
+
+```c
+// Cancel an in-flight copy-in stream and wake any writer blocked on backpressure
+void boxlite_copy_in_cancel(const CBoxCopyInStream* stream);
+```
+
+`boxlite_copy_in_cancel()` is safe to call concurrently with
+`boxlite_copy_in_write()`, `boxlite_copy_in_close()`,
+or `boxlite_copy_in_abort()`; free the stream with `boxlite_copy_in_free()` only
+after those calls and `boxlite_copy_in_cancel()` have all returned.
+
 #### Discovery & Introspection
 
 ```c
@@ -1553,8 +1565,9 @@ See `sdks/c/tests/` for the test suite.
 - `make test:unit:ffi` runs the Rust-side FFI tests; `make test:unit:c` and `make test:integration:c` build and run the C tests. `FILTER=<pattern>` narrows each.
 - Rust FFI tests borrowing runtime out-pointers should use `runtime.as_ref().expect(...)` at the borrow site, making the non-null precondition explicit to static analysis. Keep the allocation alive through the reference's last use, then free the runtime; a null check alone does not establish pointer validity.
 - `make test:unit:ffi FILTER=checkpoint` exercises checkpoint create/list/get/import/remove through loopback HTTP and the real post-and-drain queue, including callback-owned metadata, Box handles and errors. Native binding coverage runs these Rust FFI tests alongside the C executable tests; no VM is needed.
+- `make test:unit:ffi FILTER=c_agent_identity` checks that Agent identity getters return strings that outlive the handle and that invalid inputs clear any supplied output. The tests run without a VM.
 - `make test:unit:c FILTER=agents` obtains a live Box handle from a loopback REST server, validates the agent-create POST and JSON body, and checks the successful callback and returned agent ID. It also verifies namespace and agent release and synchronous input errors without starting a VM. Null-handle checks alone cannot cover namespace ownership.
-- `BOXLITE_TEST_OPENCODE_BINARY=/absolute/path/to/opencode make test:integration:c:agents` runs a compiled C caller and Rust agent against the same scripted model in separate local VMs. It compares result fields and the first event, and checks C getter and unsupported-steering behavior. The binary must be OpenCode 2.2.2 for the guest's Linux architecture and glibc.
+- `BOXLITE_TEST_OPENCODE_BINARY=/absolute/path/to/opencode make test:integration:c:agents` runs a compiled C caller and Rust agent against the same scripted model in separate local VMs. It compares result fields and the first event, checks C getters, and verifies that OpenCode steering rejects explicit idempotency keys. The binary must be OpenCode 2.2.2 for the guest's Linux architecture and glibc.
 - C integration tests pin `alpine:3.19`, which avoids drifting to the latest Alpine release line; the tag still receives patch updates, so it does not guarantee an immutable userland. `test_ssh_integration.c` pulls it through the same registry mirrors the Python and Node suites use.
 - `FREE_STR_CALLS` counts string frees across the whole test process. A Rust test that frees a counted FFI payload, or reads the counter, must hold `FREE_STR_LOCK` for as long as it does so, even if it never reads the counter. Without the lock, plain `cargo test` threads count its frees in another test's delta. nextest's process-per-test runs hide this.
 

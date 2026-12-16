@@ -39,6 +39,10 @@ jest.mock('./common/utils/app-mode', () => ({
   isApiEnabled: () => true,
   isWorkerEnabled: () => false,
 }))
+jest.mock('./common/utils/database-pool-warmup', () => ({
+  DatabasePoolWarmup: class {},
+  POOL_WARMUP_TIMEOUT_MS: 30_000,
+}))
 jest.mock('./boxlite-rest/boxlite-ws-proxy.service', () => ({ BoxliteWsProxyService: class {} }))
 jest.mock('./cloud-app/cloud-app.service', () => ({ CloudAppService: class {} }))
 jest.mock('./cloud-app/cloud-app-websocket', () => ({ CloudAppWebsocket: class {} }))
@@ -87,6 +91,7 @@ describe('API bootstrap listener', () => {
     readFileSync.mockImplementation((path: string) => (path.endsWith('/apps.openapi.yaml') ? expected : '{}'))
     const full = {
       query: jest.fn().mockResolvedValue([{ '?column?': 1 }]),
+      warmAtBoot: jest.fn().mockResolvedValue(undefined),
       register: jest.fn(),
       start: jest.fn().mockResolvedValue(undefined),
       matchAttachPath: jest.fn(() => false),
@@ -139,6 +144,7 @@ describe('API bootstrap listener', () => {
       },
     })
     expect(listen).toHaveBeenCalledWith(3300, host || '0.0.0.0')
+    expect(httpServer.listeners('request')).toHaveLength(1)
     expect(setGlobalPrefix).toHaveBeenCalledWith('api', {
       exclude: ['internal/v1/credentials/introspect'],
     })
@@ -183,7 +189,7 @@ describe('API bootstrap listener', () => {
   it('skips pool warmup when connections are skipped and still binds', async () => {
     resetProcess()
     const query = jest.fn()
-    const { listen } = await runBootstrap({
+    const { listen, service } = await runBootstrap({
       get: (key: string) => {
         if (key === 'port') return 3300
         if (key === 'skipConnections') return true
@@ -194,6 +200,7 @@ describe('API bootstrap listener', () => {
     })
 
     expect(query).not.toHaveBeenCalled()
+    expect(service.warmAtBoot).not.toHaveBeenCalled()
     expect(listen).toHaveBeenCalledWith(3300, '0.0.0.0')
   })
 
@@ -232,5 +239,35 @@ describe('API bootstrap listener', () => {
     const { Logger } = require('@nestjs/common')
     expect(Logger.warn).toHaveBeenCalledWith(expect.stringContaining('exceeded'), 'Bootstrap')
     expect(listen).toHaveBeenCalledWith(3300, '0.0.0.0')
+  })
+
+  it('fills to the ceiling through the pool warmup while it is aggressive', async () => {
+    resetProcess()
+    const { listen, service } = await runBootstrap({
+      get: (key: string) => {
+        if (key === 'port') return 3300
+        if (key === 'database.pool.warmup.enabled') return true
+        if (key === 'database.pool.min') return 2
+        return undefined
+      },
+    })
+
+    expect(service.warmAtBoot).toHaveBeenCalledTimes(1)
+    expect(service.warmAtBoot.mock.invocationCallOrder[0]).toBeLessThan(listen.mock.invocationCallOrder[0])
+    expect(service.query).not.toHaveBeenCalled()
+  })
+
+  it('leaves the pool warmup alone while it is not aggressive', async () => {
+    resetProcess()
+    const { service } = await runBootstrap({
+      get: (key: string) => {
+        if (key === 'port') return 3300
+        if (key === 'database.pool.min') return 2
+        return undefined
+      },
+    })
+
+    expect(service.warmAtBoot).not.toHaveBeenCalled()
+    expect(service.query).toHaveBeenCalledTimes(2)
   })
 })

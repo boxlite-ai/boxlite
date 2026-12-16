@@ -1,4 +1,5 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
+import { GitHubRequestError } from './github'
 import { ActionsScaleSets } from './scale-set-client'
 import { ScaleSetDiagnostics } from './scale-set-diagnostics'
 import { ScaleSetWork } from './scale-set-controller'
@@ -28,6 +29,13 @@ describe('GitHub Actions scale set transport', () => {
   const admin = () => requests.mockResolvedValueOnce(json({ url: base, token: jwt }))
   const session = (token = 'queue-token') =>
     json({ sessionId, messageQueueUrl: queue, messageQueueAccessToken: token, statistics: { totalAssignedJobs: 2 } })
+  it.each(['registration token', 'admin exchange'])('preserves the original set on a %s 404', async (stage) => {
+    const client = new ActionsScaleSets(scope, registration)
+    if (stage === 'registration token') registration.mockRejectedValueOnce(new GitHubRequestError(404, false))
+    else requests.mockResolvedValueOnce(new Response(null, { status: 404 }))
+    await expect(client.resolve('boxlite-test', 1, ['boxlite'], undefined, 42)).rejects.toMatchObject({ status: 404 })
+    expect(requests.mock.calls.some(([url]) => String(url).includes('/runnerscalesets/42'))).toBe(false)
+  })
   it('polls the session queue, acquires only offered IDs and acknowledges the durable message', async () => {
     const client = new ActionsScaleSets(scope, registration)
     admin()
@@ -65,6 +73,31 @@ describe('GitHub Actions scale set transport', () => {
     expect(acquire[1].body).toBe('[17]')
     expect(String(ack[0])).toBe(queue + '/0')
     expect(ack[1].method).toBe('DELETE')
+  })
+  it('retries a lost close response only for the same session', async () => {
+    const client = new ActionsScaleSets(scope, registration)
+    admin()
+    requests.mockResolvedValueOnce(session())
+    const active = await client.open(42, 'owner')
+    requests
+      .mockRejectedValueOnce(new Error('connection reset'))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }))
+    await active.close()
+    const path = base + '/_apis/runtime/runnerscalesets/42/sessions/' + sessionId + '?api-version=6.0-preview'
+    expect(requests.mock.calls.slice(2).map(([url, init]) => [init.method, url])).toEqual([
+      ['DELETE', path],
+      ['DELETE', path],
+    ])
+  })
+  it('respects an explicit retry deadline on a session conflict', async () => {
+    const client = new ActionsScaleSets(scope, registration)
+    admin()
+    requests.mockResolvedValueOnce(new Response(null, { status: 409, headers: { 'retry-after': '90' } }))
+    const before = Date.now()
+    const error = await client.open(42, 'owner').catch((e) => e)
+    expect(error.status).toBe(409)
+    expect(error.retryAt).toBeGreaterThanOrEqual(before + 90000)
+    expect(error.rateLimited).toBe(false)
   })
   it('treats an empty long poll as idle and refreshes only the expired session token', async () => {
     const client = new ActionsScaleSets(scope, registration)

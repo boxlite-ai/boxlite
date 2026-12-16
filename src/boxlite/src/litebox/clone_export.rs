@@ -293,7 +293,7 @@ impl BoxImpl {
 
 /// Intermediate result from flatten phase, passed to finalize phase.
 struct FlattenResult {
-    temp_dir: tempfile::TempDir,
+    _temp_dir: tempfile::TempDir,
     flat_container: std::path::PathBuf,
     flatten_ms: u64,
 }
@@ -327,7 +327,7 @@ fn do_export_flatten(
     let flatten_ms = t_flatten.elapsed().as_millis() as u64;
 
     Ok(FlattenResult {
-        temp_dir,
+        _temp_dir: temp_dir,
         flat_container,
         flatten_ms,
     })
@@ -342,10 +342,8 @@ fn do_export_finalize(
     box_id_str: &str,
     dest: &std::path::Path,
 ) -> BoxliteResult<crate::runtime::options::BoxArchive> {
-    use super::archive::{
-        ArchiveManifest, MANIFEST_FILENAME, archive_version_for_options, build_zstd_tar_archive,
-        sha256_file,
-    };
+    use super::archive::disk::{ArchiveManifest, archive_version_for_options, build_archive};
+    use super::archive::sha256_file;
 
     let output_path = if dest.is_dir() {
         let name = config_name.unwrap_or("box");
@@ -373,19 +371,13 @@ fn do_export_finalize(
         box_name: config_name.map(|s| s.to_string()),
         image,
         box_options: Some(config_options.clone()),
-        memory_checkpoint: None,
         guest_disk_checksum: String::new(),
         container_disk_checksum,
         exported_at: chrono::Utc::now().to_rfc3339(),
     };
 
-    let manifest_json = serde_json::to_string_pretty(&manifest)
-        .map_err(|e| BoxliteError::Internal(format!("Failed to serialize manifest: {}", e)))?;
-    let manifest_path = flatten.temp_dir.path().join(MANIFEST_FILENAME);
-    std::fs::write(&manifest_path, manifest_json)?;
-
     let t_archive = Instant::now();
-    build_zstd_tar_archive(&output_path, &manifest_path, &flatten.flat_container, 3)?;
+    build_archive(&output_path, &manifest, &flatten.flat_container, 3)?;
     let archive_ms = t_archive.elapsed().as_millis() as u64;
 
     tracing::info!(

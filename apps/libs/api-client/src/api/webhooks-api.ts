@@ -78,10 +78,11 @@ export const WebhooksApiAxiosParamCreator = function (configuration?: Configurat
         },
         /**
          * 
-         * @summary Get webhook initialization status for an organization
+         * @summary Resolve the Svix application for older clients
          * @param {string} organizationId 
          * @param {string} [xBoxLiteOrganizationID] Use with JWT to specify the organization ID
          * @param {*} [options] Override http request option.
+         * @deprecated
          * @throws {RequiredError}
          */
         webhookControllerGetInitializationStatus: async (organizationId: string, xBoxLiteOrganizationID?: string, options: RawAxiosRequestConfig = {}): Promise<RequestArgs> => {
@@ -204,10 +205,11 @@ export const WebhooksApiAxiosParamCreator = function (configuration?: Configurat
         },
         /**
          * 
-         * @summary Initialize webhooks for an organization
+         * @summary Ensure a Svix application exists for older clients
          * @param {string} organizationId 
          * @param {string} [xBoxLiteOrganizationID] Use with JWT to specify the organization ID
          * @param {*} [options] Override http request option.
+         * @deprecated
          * @throws {RequiredError}
          */
         webhookControllerInitializeWebhooks: async (organizationId: string, xBoxLiteOrganizationID?: string, options: RawAxiosRequestConfig = {}): Promise<RequestArgs> => {
@@ -314,10 +316,11 @@ export const WebhooksApiFp = function(configuration?: Configuration) {
         },
         /**
          * 
-         * @summary Get webhook initialization status for an organization
+         * @summary Resolve the Svix application for older clients
          * @param {string} organizationId 
          * @param {string} [xBoxLiteOrganizationID] Use with JWT to specify the organization ID
          * @param {*} [options] Override http request option.
+         * @deprecated
          * @throws {RequiredError}
          */
         async webhookControllerGetInitializationStatus(organizationId: string, xBoxLiteOrganizationID?: string, options?: RawAxiosRequestConfig): Promise<(axios?: AxiosInstance, basePath?: string) => AxiosPromise<WebhookInitializationStatus>> {
@@ -356,10 +359,11 @@ export const WebhooksApiFp = function(configuration?: Configuration) {
         },
         /**
          * 
-         * @summary Initialize webhooks for an organization
+         * @summary Ensure a Svix application exists for older clients
          * @param {string} organizationId 
          * @param {string} [xBoxLiteOrganizationID] Use with JWT to specify the organization ID
          * @param {*} [options] Override http request option.
+         * @deprecated
          * @throws {RequiredError}
          */
         async webhookControllerInitializeWebhooks(organizationId: string, xBoxLiteOrganizationID?: string, options?: RawAxiosRequestConfig): Promise<(axios?: AxiosInstance, basePath?: string) => AxiosPromise<void>> {
@@ -405,10 +409,11 @@ export const WebhooksApiFactory = function (configuration?: Configuration, baseP
         },
         /**
          * 
-         * @summary Get webhook initialization status for an organization
+         * @summary Resolve the Svix application for older clients
          * @param {string} organizationId 
          * @param {string} [xBoxLiteOrganizationID] Use with JWT to specify the organization ID
          * @param {*} [options] Override http request option.
+         * @deprecated
          * @throws {RequiredError}
          */
         webhookControllerGetInitializationStatus(organizationId: string, xBoxLiteOrganizationID?: string, options?: RawAxiosRequestConfig): AxiosPromise<WebhookInitializationStatus> {
@@ -438,10 +443,11 @@ export const WebhooksApiFactory = function (configuration?: Configuration, baseP
         },
         /**
          * 
-         * @summary Initialize webhooks for an organization
+         * @summary Ensure a Svix application exists for older clients
          * @param {string} organizationId 
          * @param {string} [xBoxLiteOrganizationID] Use with JWT to specify the organization ID
          * @param {*} [options] Override http request option.
+         * @deprecated
          * @throws {RequiredError}
          */
         webhookControllerInitializeWebhooks(organizationId: string, xBoxLiteOrganizationID?: string, options?: RawAxiosRequestConfig): AxiosPromise<void> {
@@ -480,10 +486,11 @@ export class WebhooksApi extends BaseAPI {
 
     /**
      * 
-     * @summary Get webhook initialization status for an organization
+     * @summary Resolve the Svix application for older clients
      * @param {string} organizationId 
      * @param {string} [xBoxLiteOrganizationID] Use with JWT to specify the organization ID
      * @param {*} [options] Override http request option.
+     * @deprecated
      * @throws {RequiredError}
      */
     public webhookControllerGetInitializationStatus(organizationId: string, xBoxLiteOrganizationID?: string, options?: RawAxiosRequestConfig) {
@@ -516,10 +523,11 @@ export class WebhooksApi extends BaseAPI {
 
     /**
      * 
-     * @summary Initialize webhooks for an organization
+     * @summary Ensure a Svix application exists for older clients
      * @param {string} organizationId 
      * @param {string} [xBoxLiteOrganizationID] Use with JWT to specify the organization ID
      * @param {*} [options] Override http request option.
+     * @deprecated
      * @throws {RequiredError}
      */
     public webhookControllerInitializeWebhooks(organizationId: string, xBoxLiteOrganizationID?: string, options?: RawAxiosRequestConfig) {

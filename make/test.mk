@@ -332,17 +332,45 @@ export VMM_DISK_GROW_INIT
 VMM_BLK_SNAPSHOT_INIT ?= $(CURDIR)/target/vmm/boot/blk-snapshot-init
 export VMM_BLK_SNAPSHOT_INIT
 
+# Freestanding guest that exercises virtio-fs across pause/export/resume/restore.
+VMM_FS_SNAPSHOT_INIT ?= $(CURDIR)/target/vmm/boot/fs-snapshot-init
+export VMM_FS_SNAPSHOT_INIT
+
 # Freestanding virtio-mem grow and shrink scenario.
 VMM_HOTPLUG_INIT ?= $(CURDIR)/target/vmm/boot/hotplug-init
 export VMM_HOTPLUG_INIT
 
+# Freestanding guest that prints ticks through the virtio-console port.
+VMM_CONSOLE_SNAPSHOT_INIT ?= $(CURDIR)/target/vmm/boot/console-snapshot-init
+export VMM_CONSOLE_SNAPSHOT_INIT
+
+# Freestanding guest that echoes ticks over UDP through gvproxy.
+VMM_NET_SNAPSHOT_INIT ?= $(CURDIR)/target/vmm/boot/net-snapshot-init
+export VMM_NET_SNAPSHOT_INIT
+
+# One gvproxy network per VM for the virtio-net snapshot/restore E2E test.
+VMM_GVPROXY_E2E ?= $(CURDIR)/target/vmm/boot/gvproxy-e2e
+export VMM_GVPROXY_E2E
+
+# Freestanding guest that echoes ticks over one vsock flow.
+VMM_VSOCK_SNAPSHOT_INIT ?= $(CURDIR)/target/vmm/boot/vsock-snapshot-init
+export VMM_VSOCK_SNAPSHOT_INIT
+
 $(VMM_BALLOON_INIT): $(PROJECT_ROOT)/src/vmm/tests/boot/balloon_init.c
 $(VMM_DISK_GROW_INIT): $(PROJECT_ROOT)/src/vmm/tests/boot/disk_grow_init.c
 $(VMM_BLK_SNAPSHOT_INIT): $(PROJECT_ROOT)/src/vmm/tests/boot/blk_snapshot_init.c
+$(VMM_FS_SNAPSHOT_INIT): $(PROJECT_ROOT)/src/vmm/tests/boot/fs_snapshot_init.c
 $(VMM_HOTPLUG_INIT): $(PROJECT_ROOT)/src/vmm/tests/boot/hotplug_init.c
-$(VMM_BALLOON_INIT) $(VMM_DISK_GROW_INIT) $(VMM_BLK_SNAPSHOT_INIT) $(VMM_HOTPLUG_INIT):
+$(VMM_CONSOLE_SNAPSHOT_INIT): $(PROJECT_ROOT)/src/vmm/tests/boot/console_snapshot_init.c
+$(VMM_NET_SNAPSHOT_INIT): $(PROJECT_ROOT)/src/vmm/tests/boot/net_snapshot_init.c
+$(VMM_VSOCK_SNAPSHOT_INIT): $(PROJECT_ROOT)/src/vmm/tests/boot/vsock_snapshot_init.c
+$(VMM_BALLOON_INIT) $(VMM_DISK_GROW_INIT) $(VMM_BLK_SNAPSHOT_INIT) $(VMM_FS_SNAPSHOT_INIT) $(VMM_HOTPLUG_INIT) $(VMM_CONSOLE_SNAPSHOT_INIT) $(VMM_NET_SNAPSHOT_INIT) $(VMM_VSOCK_SNAPSHOT_INIT):
 	@mkdir -p "$(@D)"
 	$(CC) -O2 -nostdlib -static -fno-pie -no-pie -fno-stack-protector -fno-builtin -Wl,--build-id=none "$<" -o "$@"
+
+$(VMM_GVPROXY_E2E): $(PROJECT_ROOT)/src/deps/libgvproxy-sys/gvproxy-bridge/cmd/gvproxy-e2e/main.go
+	@mkdir -p "$(@D)"
+	cd $(PROJECT_ROOT)/src/deps/libgvproxy-sys/gvproxy-bridge && go build -o "$@" ./cmd/gvproxy-e2e
 
 _ensure-vmm-kernel:
 	@test -r "$(VMM_KERNEL)" || { echo "VMM_KERNEL=$(VMM_KERNEL) is not readable; run make vmm:boot or set VMM_KERNEL" >&2; exit 1; }
@@ -361,7 +389,7 @@ VMM_BOOT_TESTS_TIMEOUT ?= 900s
 # Boot the real kernel on KVM and the legacy devices, on one and four vCPUs: up to its root-mount
 # panic, up to the panic when a generated init exits, and on a ttyS0 console until a generated
 # init restarts, once through the public Vm::new as the M1 smoke test.
-test\:integration\:vmm\:linux: _ensure-kvm _ensure-vmm-kernel $(VMM_BALLOON_INIT) $(VMM_DISK_GROW_INIT) $(VMM_BLK_SNAPSHOT_INIT) $(VMM_HOTPLUG_INIT)
+test\:integration\:vmm\:linux: _ensure-kvm _ensure-vmm-kernel $(VMM_BALLOON_INIT) $(VMM_DISK_GROW_INIT) $(VMM_BLK_SNAPSHOT_INIT) $(VMM_FS_SNAPSHOT_INIT) $(VMM_HOTPLUG_INIT) $(VMM_CONSOLE_SNAPSHOT_INIT) $(VMM_NET_SNAPSHOT_INIT) $(VMM_VSOCK_SNAPSHOT_INIT) $(VMM_GVPROXY_E2E)
 	@cargo test -p boxlite-vmm --lib --no-run
 	@timeout $(VMM_BOOT_TESTS_TIMEOUT) cargo test -p boxlite-vmm --lib -- --ignored --test-threads=1 --nocapture boot::tests:: $(VMM_LINUX_SNAPSHOT_TESTS) --skip boot::tests::guest_mounts::
 
@@ -524,6 +552,18 @@ test\:integration\:lifecycle-race: $(if $(SETUP_DONE),,runtime\:debug)
 
 # OpenCode agent adapter and `boxlite agent` CLI tests (requires VM). Ignored by the suites above:
 # each Box needs the OpenCode 2.2.2 release binary named by BOXLITE_TEST_OPENCODE_BINARY.
+PHONY_TARGETS += test\:integration\:codex test\:integration\:codex-cloud test\:unit\:codex-schema
+test\:integration\:codex-cloud:
+	@test -n "$$BOXLITE_E2E_URL" && test -n "$$BOXLITE_E2E_PREFIX" && test -n "$$BOXLITE_E2E_API_KEY" || { echo "Set BOXLITE_E2E_URL, BOXLITE_E2E_PREFIX and BOXLITE_E2E_API_KEY for dev"; exit 1; }
+	@cargo test -p boxlite --features rest,test-support --test agents_codex managed_codex_over_rest -- --ignored --exact
+
+test\:unit\:codex-schema:
+	@uv run --no-project --with jsonschema python src/boxlite/tests/common/codex_schema.py "$(MAKE)"
+
+test\:integration\:codex: $(if $(SETUP_DONE),,runtime\:debug)
+	@test -x "$$BOXLITE_TEST_CODEX_BINARY" || { echo "Set BOXLITE_TEST_CODEX_BINARY to the Linux Codex 0.177.4 executable"; exit 1; }
+	@cargo test -p boxlite --features krun,gvproxy,test-support,native --test agents_codex -- --ignored --test-threads=1 --nocapture
+
 test\:integration\:agents: $(if $(SETUP_DONE),,runtime\:debug)
 	@test -n "$$BOXLITE_TEST_OPENCODE_BINARY" || { \
 		echo "❌ Set BOXLITE_TEST_OPENCODE_BINARY to the OpenCode 2.2.2 glibc Linux binary"; exit 1; }
@@ -824,9 +864,14 @@ test\:apps\:runner: dev\:go
 	@echo "🧪 Running runner Go tests..."
 	@cd apps/runner && $(GO_DEV_ENV) go test -tags $(GO_DEV_TAGS),boxlite_runner $(GOTEST_RACE) ./... $(GOTEST_FILTER)
 
-PHONY_TARGETS += test\:integration\:runner
+PHONY_TARGETS += test\:integration\:runner test\:integration\:runner\:agents
 test\:integration\:runner: dev\:go
 	@cd apps/runner && $(GO_DEV_ENV) go test -count=1 -tags $(GO_DEV_TAGS),boxlite_runner,boxlite_integration ./pkg/boxlite $(GOTEST_FILTER)
+
+test\:integration\:runner\:agents: dev\:go $(if $(WITH_LOCAL_REGISTRY),_local-registry)
+	@test -f "$$BOXLITE_TEST_OPENCODE_BINARY" || { echo "Set BOXLITE_TEST_OPENCODE_BINARY to the guest OpenCode 2.2.2 executable" >&2; exit 1; }
+	@opencode_path="$$(realpath "$$BOXLITE_TEST_OPENCODE_BINARY")" && \
+		cd apps/runner && BOXLITE_TEST_OPENCODE_BINARY="$$opencode_path" $(GO_DEV_ENV) $(WITH_LOCAL_REGISTRY) go test -count=1 -v -tags $(GO_DEV_TAGS),boxlite_runner,boxlite_integration -run '$(if $(FILTER),$(FILTER),^TestAgentVM)' ./pkg/api/controllers
 
 test\:apps\:proxy:
 	@cd apps/proxy && go test ./... $(GOTEST_FILTER)
@@ -1055,3 +1100,13 @@ PHONY_TARGETS += test\:apps\:cloud-app-supervisor
 
 test\:apps\:cloud-app-supervisor:
 	@$(MAKE) -C apps/cloud-app-supervisor test
+
+# Exercise nested KVM in a local Native box without downloading an OCI image.
+PHONY_TARGETS += test\:integration\:vmm\:nested
+test\:integration\:vmm\:nested: _ensure-kvm _ensure-vmm-kernel $(if $(SETUP_DONE),,runtime\:debug)
+	@mkdir -p target/vmm/nested
+	$(CC) -static -O2 -o target/vmm/nested/probe src/boxlite/tests/native_nested/probe.c src/boxlite/src/kvm_smoke.c
+	RUSTFLAGS="-C target-feature=+crt-static -C relocation-model=static" cargo build -p boxlite-vmm --example nested_linux --target x86_64-unknown-linux-gnu
+	python3 src/boxlite/tests/native_nested/bundle.py target/vmm/nested/probe target/vmm/nested/image target/x86_64-unknown-linux-gnu/debug/examples/nested_linux "$(VMM_KERNEL)"
+	@cargo test -p boxlite --features native --test native_nested --no-run
+	NESTED_BUNDLE="$(CURDIR)/target/vmm/nested/image" timeout 180s cargo test -p boxlite --features native --test native_nested -- --ignored --test-threads=1 --nocapture

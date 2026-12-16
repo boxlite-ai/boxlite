@@ -169,6 +169,16 @@ describeWithDatabase('Organization role authorization (HTTP and Postgres)', () =
     expect(await roles.find({ order: { id: 'ASC' } })).toEqual(before)
   })
 
+  it.each(['post', 'put'])('rejects webhook management on organization roles via %s', async (method) => {
+    const before = await roles.find({ order: { id: 'ASC' } })
+    const response = await call(method, method === 'put' ? roleA.id : undefined, {
+      ...changed,
+      permissions: ['write:boxes', 'write:webhooks'],
+    })
+    expect(response.status).toBe(400)
+    expect(await roles.find({ order: { id: 'ASC' } })).toEqual(before)
+  })
+
   it.each(['put', 'delete'] as const)('denies an owner using a foreign custom role on %s', async (method) => {
     const before = await roles.findOneByOrFail({ id: roleB.id })
     const response = await call(method, roleB.id, method === 'put' ? changed : undefined)

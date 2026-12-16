@@ -6,20 +6,23 @@
 
 import 'reflect-metadata'
 import { BoxVolumeAttachmentGuard } from '../box/guards/box-volume-attachment.guard'
-import { BadRequestException, CallHandler, ExecutionContext, ValidationPipe } from '@nestjs/common'
+import { BadRequestException, CallHandler, ExecutionContext, HttpException, ValidationPipe } from '@nestjs/common'
 import { PIPES_METADATA } from '@nestjs/common/constants'
 import { Reflector } from '@nestjs/core'
-import { ConfigService } from '@nestjs/config'
-import { firstValueFrom, of } from 'rxjs'
+import { firstValueFrom, from, of } from 'rxjs'
 import { AuditAction } from '../audit/enums/audit-action.enum'
 import { AuditTarget } from '../audit/enums/audit-target.enum'
 import { AuditInterceptor } from '../audit/interceptors/audit.interceptor'
+import { BoxConflictError } from '../box/errors/box-conflict.error'
+import { BoxReadinessError } from '../box/errors/box-readiness.error'
+import { BoxCreationAdmission } from '../box/enums/box-creation-admission.enum'
 import { RequiredOrganizationResourcePermissions } from '../organization/decorators/required-organization-resource-permissions.decorator'
 import { OrganizationResourcePermission } from '../organization/enums/organization-resource-permission.enum'
 import { BoxliteBoxController } from './boxlite-box.controller'
 import { Context } from '../common/context/context'
 import { CreateBoxDto } from './dto/create-box.dto'
 import { Box } from '../box/entities/box.entity'
+import { BoxState } from '../box/enums/box-state.enum'
 import { Organization } from '../organization/entities/organization.entity'
 
 describe('BoxliteBoxController existing box lookup', () => {
@@ -195,7 +198,7 @@ describe('BoxliteBoxController permissions', () => {
 describe('BoxliteBoxController volume mount options', () => {
   const { READ_VOLUMES, WRITE_VOLUMES, WRITE_BOXES } = OrganizationResourcePermission
 
-  function makeController(config?: ConfigService) {
+  function makeController() {
     const boxService = {
       create: jest.fn().mockResolvedValue({ id: 'box-1', state: 'started' }),
       toBoxDto: jest.fn(),
@@ -208,7 +211,6 @@ describe('BoxliteBoxController volume mount options', () => {
       commerceBoxLimitService as any,
       {} as any,
       {} as any,
-      config,
     )
     return { controller, boxService }
   }
@@ -225,35 +227,8 @@ describe('BoxliteBoxController volume mount options', () => {
     } as any
   }
 
-  it('rejects read-only managed volumes until the rollout flag is enabled', async () => {
+  it('accepts read-only and typed mounts', async () => {
     const { controller, boxService } = makeController()
-    const dto = {
-      image: 'alpine:latest',
-      volumes: [{ managed_volume: 'vol_1', guest_path: '/data', read_only: true }],
-    } as any
-
-    await expect(
-      controller.createBox(keyContext([WRITE_BOXES, READ_VOLUMES, WRITE_VOLUMES]), dto, Context.user()),
-    ).rejects.toThrow('VOLUME_READ_ONLY_DISABLED')
-    expect(boxService.create).not.toHaveBeenCalled()
-  })
-
-  it('rejects typed mounts until the rollout flag is enabled', async () => {
-    const { controller, boxService } = makeController()
-    const dto = {
-      image: 'alpine:latest',
-      mounts: [{ type: 'volume', source: 'vol_1', target: '/data' }],
-    } as any
-
-    await expect(
-      controller.createBox(keyContext([WRITE_BOXES, READ_VOLUMES, WRITE_VOLUMES]), dto, Context.user()),
-    ).rejects.toThrow('VOLUME_MOUNT_OPTIONS_DISABLED')
-    expect(boxService.create).not.toHaveBeenCalled()
-  })
-
-  it('accepts mount options after both rollout flags are enabled', async () => {
-    const config = new ConfigService({ volume: { readOnlyEnabled: true, typedMountsEnabled: true } })
-    const { controller, boxService } = makeController(config)
     const dto = {
       image: 'alpine:latest',
       mounts: [{ type: 'volume', source: 'vol_1', target: '/data', read_only: true }],
@@ -386,6 +361,204 @@ describe('BoxliteBoxController creation diagnostics', () => {
     )
     expect(log.mock.calls[0][0]).not.toHaveProperty('err')
   })
+
+  // Pin the C1 anchor: the create snapshot must be marked freshFromInsert so
+  // the waiter skips its post-subscribe cached re-read. Dropping the flag
+  // would silently restore a guaranteed cache-miss read on every create.
+  it('hands the create snapshot to the waiter as a freshFromInsert box', async () => {
+    const boxService = {
+      create: jest.fn().mockResolvedValue({ id: 'box-1', state: 'creating' }),
+    }
+    const boxStateWaiter = { waitForStarted: jest.fn().mockRejectedValue(new Error('stop')) }
+    const controller = new BoxliteBoxController(
+      boxService as any,
+      boxStateWaiter as any,
+      { resolveMaxCreatedBoxes: jest.fn().mockResolvedValue(10) } as any,
+      {} as any,
+      {} as any,
+    )
+    const auth = { role: 'admin', organization: { id: 'org-1' }, organizationId: 'org-1' } as any
+
+    await expect(controller.createBox(auth, { image: 'alpine:latest' } as any, Context.user())).rejects.toBeDefined()
+
+    expect(boxStateWaiter.waitForStarted).toHaveBeenCalledTimes(1)
+    const initialBox = boxStateWaiter.waitForStarted.mock.calls[0][4]
+    expect(initialBox).toMatchObject({ id: 'box-1', freshFromInsert: true })
+  })
+
+  // The checkpoint flow is the opposite of create on purpose: createBox
+  // notifies the runner before the wait begins, so a fast import failure can
+  // publish ERROR before the waiter registers its callback and pub/sub drops
+  // it. The snapshot must stay unmarked so the post-subscribe re-read — not
+  // the 2s backstop — surfaces that failure.
+  it('hands the checkpoint snapshot to the waiter unmarked so the re-read runs', async () => {
+    const boxStateWaiter = { waitForStarted: jest.fn().mockRejectedValue(new Error('stop')) }
+    const checkpointRecoverService = {
+      createBox: jest.fn().mockResolvedValue({ id: 'box-9', state: BoxState.RESTORING }),
+    }
+    const controller = new BoxliteBoxController(
+      {} as any,
+      boxStateWaiter as any,
+      { resolveMaxCreatedBoxes: jest.fn().mockResolvedValue(10) } as any,
+      checkpointRecoverService as any,
+      {} as any,
+    )
+    const auth = { role: 'admin', organization: { id: 'org-1' }, organizationId: 'org-1' } as any
+
+    await expect(controller.createBox(auth, { checkpoint_id: 'cp-1' } as any, Context.user())).rejects.toBeDefined()
+
+    expect(boxStateWaiter.waitForStarted).toHaveBeenCalledTimes(1)
+    const initialBox = boxStateWaiter.waitForStarted.mock.calls[0][4]
+    expect(initialBox).toMatchObject({ id: 'box-9', state: BoxState.RESTORING })
+    expect(initialBox).not.toHaveProperty('freshFromInsert')
+  })
+})
+
+// Both settled outcomes can be artifacts of the deferred-admission race: the
+// abort of a startup failure, and the admitted guard's 409. When they pair up
+// — whichever settles first — the answer must come from the row's persisted
+// verdict, not from the race's own 409.
+describe('BoxliteBoxController deferred admission race', () => {
+  afterEach(() => jest.restoreAllMocks())
+
+  function makeDeferredHarness({
+    finalize,
+    waitForStarted,
+    persistedRow,
+  }: {
+    finalize: () => Promise<never>
+    waitForStarted: () => Promise<unknown>
+    persistedRow?: { state: BoxState; errorReason?: string }
+  }) {
+    const speculativeWork = {
+      maxCreatedBoxes: Promise.resolve(10),
+      resourceLimits: Promise.resolve({}),
+      persistedAdmission: BoxCreationAdmission.PENDING,
+      done: jest.fn().mockResolvedValue(undefined),
+    }
+    const speculativeAdmission = {
+      isEnabled: jest.fn(() => true),
+      start: jest.fn().mockResolvedValue(speculativeWork),
+      finalize: jest.fn(finalize),
+      reject: jest.fn().mockResolvedValue(undefined),
+    }
+    const boxService = {
+      create: jest.fn().mockResolvedValue({ id: 'box-1', state: BoxState.STARTING, cpu: 1, memory: 1, disk: 1 }),
+      findOneByIdOrName: jest.fn().mockResolvedValue(persistedRow),
+    }
+    const boxStateWaiter = { waitForStarted: jest.fn(waitForStarted) }
+    const controller = new BoxliteBoxController(
+      boxService as any,
+      boxStateWaiter as any,
+      {} as any,
+      {} as any,
+      {} as any,
+      speculativeAdmission as any,
+    )
+    jest.spyOn((controller as any).logger, 'error').mockImplementation(() => undefined)
+    const auth = { role: 'admin', organization: { id: 'org-1' }, organizationId: 'org-1' } as any
+    return {
+      boxService,
+      create: () => controller.createBox(auth, { image: 'alpine:latest' } as any, Context.user()),
+    }
+  }
+
+  // The admission rejects on a macrotask, so the abort artifact of the startup
+  // failure always wins the race; the admitted guard's 409 lands second.
+  const deferredConflict = (conflict: BoxConflictError) => (): Promise<never> =>
+    new Promise<never>((_, reject) => setTimeout(() => reject(conflict), 0))
+  const abortFailure = () => {
+    const abort = new Error('Box create aborted')
+    abort.name = 'AbortError'
+    return Promise.reject(abort)
+  }
+
+  it('reports the persisted failure when an abort artifact lands before the admitted guard 409', async () => {
+    const { create, boxService } = makeDeferredHarness({
+      finalize: deferredConflict(new BoxConflictError()),
+      waitForStarted: abortFailure,
+      persistedRow: { state: BoxState.ERROR, errorReason: 'runner exploded during pull' },
+    })
+
+    const error = (await create().catch((failure: unknown) => failure)) as HttpException
+
+    expect(error).toBeInstanceOf(BoxReadinessError)
+    expect(error).not.toBeInstanceOf(BoxConflictError)
+    expect(error.getResponse()).toMatchObject({
+      message: 'Box state transition failed: runner exploded during pull',
+      code: 'BOX_STATE_TRANSITION_FAILED',
+      boxId: 'box-1',
+    })
+    // The artifact pair pays its one error-path read, cache-off.
+    expect(boxService.findOneByIdOrName).toHaveBeenCalledWith('box-1', 'org-1', undefined, undefined, false)
+  })
+
+  it('reports the persisted failure when the admitted guard 409 lands beside a committed startup', async () => {
+    const { create, boxService } = makeDeferredHarness({
+      finalize: deferredConflict(new BoxConflictError()),
+      waitForStarted: () => Promise.resolve({ id: 'box-1', state: BoxState.STARTED }),
+      persistedRow: { state: BoxState.ERROR, errorReason: 'runner exploded after commit' },
+    })
+
+    const error = (await create().catch((failure: unknown) => failure)) as HttpException
+
+    expect(error).toBeInstanceOf(BoxReadinessError)
+    expect(error).not.toBeInstanceOf(BoxConflictError)
+    expect(error.getResponse()).toMatchObject({
+      message: 'Box state transition failed: runner exploded after commit',
+      code: 'BOX_STATE_TRANSITION_FAILED',
+      boxId: 'box-1',
+    })
+    expect(boxService.findOneByIdOrName).toHaveBeenCalledWith('box-1', 'org-1', undefined, undefined, false)
+  })
+
+  // The abort artifact reads the row once for the persisted verdict; when the
+  // row carries none but the admission settled the admitted guard's 409, the
+  // 409 itself is the honest fallback — the AbortError would surface as a 500.
+  it('keeps the admitted guard 409 as the fallback when the row carries no verdict', async () => {
+    const { create, boxService } = makeDeferredHarness({
+      finalize: deferredConflict(new BoxConflictError()),
+      waitForStarted: abortFailure,
+      persistedRow: { state: BoxState.STARTING },
+    })
+
+    const error = (await create().catch((failure: unknown) => failure)) as HttpException
+
+    expect(error).toBeInstanceOf(BoxConflictError)
+    expect(error).not.toBeInstanceOf(BoxReadinessError)
+    // The one error-path read answered with a live row, so the admission's
+    // own artifact is what the caller sees.
+    expect(boxService.findOneByIdOrName).toHaveBeenCalledWith('box-1', 'org-1', undefined, undefined, false)
+  })
+
+  // The diagnostic read shares the wait lane this request already found
+  // hanging; a read that never settles must not hold the response past the
+  // failure it explains — the deadline settles the fallback instead.
+  it('settles on the fallback when the persisted-failure read never answers', async () => {
+    jest.useFakeTimers()
+    try {
+      const abort = new Error('Box create aborted')
+      abort.name = 'AbortError'
+      const { create, boxService } = makeDeferredHarness({
+        finalize: () => Promise.reject(abort),
+        waitForStarted: () => new Promise(() => undefined),
+        persistedRow: { state: BoxState.STARTING },
+      })
+      boxService.findOneByIdOrName.mockImplementation(() => new Promise(() => undefined))
+
+      const pending = create().catch((failure: unknown) => failure)
+      await jest.advanceTimersByTimeAsync(0) // the admission settles; the race reports its artifact
+      await jest.advanceTimersByTimeAsync(2_000) // the diagnostic read's deadline passes
+
+      const error = (await pending) as Error
+      // The fallback is the admission artifact that won the race, not a hang
+      // and not a substituted error.
+      expect(error.name).toBe('AbortError')
+      expect(boxService.findOneByIdOrName).toHaveBeenCalledWith('box-1', 'org-1', undefined, undefined, false)
+    } finally {
+      jest.useRealTimers()
+    }
+  })
 })
 
 // The audit log for a visibility change must name the box and the mode asked
@@ -421,6 +594,66 @@ describe('BoxliteBoxController inbound audit', () => {
         targetId: 'box-1',
         metadata: { body: { mode: 'enabled' } },
       }),
+      expect.any(Number),
+    )
+  })
+})
+
+describe('BoxliteBoxController lifecycle audit target', () => {
+  const box = Object.assign(new Box('region-1', 'my-box'), { id: 'box-id-1' })
+
+  async function audit(handler: 'removeBox' | 'stopBox', stopError?: Error) {
+    const auditService = {
+      createLog: jest.fn().mockResolvedValue({ id: 'audit-1' }),
+      updateLog: jest.fn().mockResolvedValue({ id: 'audit-1' }),
+    }
+    const boxService = {
+      findOneByIdOrName: jest.fn().mockResolvedValue(box),
+      destroy: jest.fn().mockResolvedValue(box),
+      stop: stopError ? jest.fn().mockRejectedValue(stopError) : jest.fn().mockResolvedValue(box),
+      toBoxDto: jest.fn().mockResolvedValue({ id: box.id, name: box.name, state: 'stopped' }),
+    }
+    const controller = new BoxliteBoxController(boxService as any, {} as any, {} as any, {} as any, {} as any)
+    const interceptor = new AuditInterceptor(new Reflector(), auditService as any)
+    const request = {
+      url: `/api/v1/boxes/${box.name}`,
+      ip: '127.0.0.1',
+      params: { boxId: box.name },
+      user: { userId: 'user-1', email: 'dev@example.com', organizationId: 'org-1' },
+      get: jest.fn(),
+    }
+    const context = {
+      getHandler: () => BoxliteBoxController.prototype[handler],
+      switchToHttp: () => ({ getRequest: () => request, getResponse: () => ({ statusCode: 200 }) }),
+    } as unknown as ExecutionContext
+    const next: CallHandler = {
+      handle: () =>
+        from(controller[handler]({ organizationId: 'org-1' } as any, box.name, {} as Context, request as any)),
+    }
+
+    await firstValueFrom(interceptor.intercept(context, next), { defaultValue: undefined }).catch(() => undefined)
+    return Object.assign(auditService.updateLog, { boxService })
+  }
+
+  it('acts on the resolved Box by ID only, never falling back to a name', async () => {
+    const { boxService } = await audit('removeBox')
+    expect(boxService.destroy).toHaveBeenCalledWith(box.id, 'org-1', expect.anything(), 'id')
+    const stopped = await audit('stopBox')
+    expect(stopped.boxService.stop).toHaveBeenCalledWith(box.id, 'org-1', expect.anything(), undefined, 'id')
+  })
+
+  it('records the Box ID when a Box is deleted by name', async () => {
+    expect(await audit('removeBox')).toHaveBeenCalledWith(
+      'audit-1',
+      expect.objectContaining({ targetId: box.id }),
+      expect.any(Number),
+    )
+  })
+
+  it('records the Box ID when stopping a Box by name fails', async () => {
+    expect(await audit('stopBox', new BadRequestException('Box is not started'))).toHaveBeenCalledWith(
+      'audit-1',
+      expect.objectContaining({ targetId: box.id, statusCode: 400 }),
       expect.any(Number),
     )
   })

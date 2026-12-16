@@ -17,9 +17,15 @@ function makeAction() {
   }
   const runnerService = { findOneOrFail: jest.fn().mockResolvedValue(runner) }
   const runnerAdapterFactory = { create: jest.fn().mockResolvedValue(adapter) }
-  const action = new BoxDestroyAction(runnerService as never, runnerAdapterFactory as never, {} as never, {} as never)
+  const boxRepository = { findWithCheckpointState: jest.fn() }
+  const action = new BoxDestroyAction(
+    runnerService as never,
+    runnerAdapterFactory as never,
+    boxRepository as never,
+    {} as never,
+  )
   const updateBoxState = jest.spyOn(action as any, 'updateBoxState').mockResolvedValue(undefined)
-  return { action, runner, adapter, runnerService, runnerAdapterFactory, updateBoxState }
+  return { action, runner, adapter, runnerService, runnerAdapterFactory, boxRepository, updateBoxState }
 }
 
 function destroyableBox(state = BoxState.STOPPED) {
@@ -97,5 +103,47 @@ describe('BoxDestroyAction', () => {
       runnerApiVersion: '2',
     })
     expect(updateBoxState).toHaveBeenCalledWith(box, BoxState.DESTROYED, lockCode)
+  })
+
+  it('re-reads live state for a fenced v0 Runner and continues when still destroyable', async () => {
+    const { action, runner, boxRepository, adapter } = makeAction()
+    runner.apiVersion = '0'
+    boxRepository.findWithCheckpointState.mockResolvedValue({
+      box: { id: 'box-1', state: BoxState.STOPPED, desiredState: BoxDesiredState.DESTROYED },
+      checkpointState: null,
+    })
+    await expect(action.run(destroyableBox(), {} as never, true)).resolves.toEqual({
+      syncState: SYNC_AGAIN,
+      runnerApiVersion: '0',
+    })
+    expect(boxRepository.findWithCheckpointState).toHaveBeenCalledWith('box-1')
+    expect(adapter.destroyBox).toHaveBeenCalledWith('box-1')
+  })
+
+  it('skips the destroy job for a fenced v0 Runner with an active checkpoint job', async () => {
+    const { action, runner, boxRepository, adapter } = makeAction()
+    runner.apiVersion = '0'
+    boxRepository.findWithCheckpointState.mockResolvedValue({
+      box: { id: 'box-1', state: BoxState.STOPPED, desiredState: BoxDesiredState.DESTROYED },
+      checkpointState: { activeJobId: 'job-1' },
+    })
+
+    await expect(action.run(destroyableBox(), {} as never, true)).resolves.toEqual({
+      syncState: DONT_SYNC_AGAIN,
+      runnerApiVersion: '0',
+    })
+    expect(adapter.destroyBox).not.toHaveBeenCalled()
+  })
+
+  it('passes the committed snapshot to the destroy job for a fenced v2 Runner', async () => {
+    const { action, boxRepository, adapter } = makeAction()
+    const box = destroyableBox()
+
+    await expect(action.run(box, {} as never, true)).resolves.toEqual({
+      syncState: SYNC_AGAIN,
+      runnerApiVersion: '2',
+    })
+    expect(boxRepository.findWithCheckpointState).not.toHaveBeenCalled()
+    expect(adapter.destroyBox).toHaveBeenCalledWith('box-1', box)
   })
 })

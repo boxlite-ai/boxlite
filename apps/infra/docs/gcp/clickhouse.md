@@ -20,7 +20,7 @@ an explicit deployment input. Check runtime grants and restart/rollout behavior 
 
 | Concern | Behavior |
 | --- | --- |
-| Hosting | N4 VM, boot disk and separate retained Hyperdisk Balanced data disk |
+| Hosting | New VMs use the configured N4 size, a boot disk and a separate retained Hyperdisk Balanced data disk. After an external resize, refresh the stack so updates preserve the new machine type. |
 | Setup | Startup mounts the disk, installs ClickHouse and applies schema/users |
 | Rotation/schema | Requires the appropriate startup/reconciliation cycle; apply alone is insufficient evidence |
 | Queries | API and collector use Direct VPC egress to TCP 8123 |

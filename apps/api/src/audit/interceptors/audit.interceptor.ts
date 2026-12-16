@@ -96,9 +96,13 @@ export class AuditInterceptor implements NestInterceptor {
         source: request.get(CustomHeaders.SOURCE.name),
         metadata: this.resolveRequestMetadata(auditContext, request),
       }
+      // A response-completed synchronous audit embeds its first lease in the
+      // INSERT, so the lease below needs no separate first UPDATE.
       const auditLog = asyncWrites
         ? new AuditLog(input)
-        : await this.auditService.createLog(input, remainingAuditTime(deadline))
+        : auditContext.completion === 'response'
+          ? await this.auditService.createLog(input, remainingAuditTime(deadline), true)
+          : await this.auditService.createLog(input, remainingAuditTime(deadline))
       const pendingWrite = asyncWrites
         ? this.auditService.createLogAsync(auditLog, remainingAuditTime(deadline))
         : Promise.resolve(auditLog)
@@ -108,7 +112,7 @@ export class AuditInterceptor implements NestInterceptor {
       if (auditContext.completion === 'response') {
         const lease = asyncWrites
           ? this.auditService.leasePendingLog(auditLog.id, remainingAuditTime(deadline), pendingWrite)
-          : await this.auditService.keepPendingLogAlive(auditLog.id, remainingAuditTime(deadline))
+          : await this.auditService.keepPendingLogAlive(auditLog.id)
         completeResponse = this.observeResponse(auditContext, auditLog, request, response, lease, !asyncWrites)
       }
       preparation.finish()

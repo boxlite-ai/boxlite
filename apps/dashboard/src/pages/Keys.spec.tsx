@@ -14,7 +14,7 @@ import Keys from './Keys'
 const mocks = vi.hoisted(() => ({
   refresh: vi.fn(async () => []),
   enabledApps: [] as string[],
-  status: undefined as 'error' | undefined,
+  status: 'ready' as 'ready' | 'error' | undefined,
   create: vi.fn(async () => ({ value: 'test-key', permissions: ['write:boxes'] })),
   member: { userId: 'user', role: 'owner', assignedRoles: [] } as {
     userId?: string
@@ -62,7 +62,7 @@ describe('console member key defaults', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     mocks.enabledApps = ['read:apps', 'write:apps', 'delete:apps']
-    mocks.status = undefined
+    mocks.status = 'ready'
     mocks.member = { role: 'owner', assignedRoles: [] }
   })
 
@@ -131,10 +131,36 @@ describe('console member key defaults', () => {
     expect(mocks.create).not.toHaveBeenCalled()
   })
 
-  it('defaults to all selectable API key permissions for an owner', async () => {
+  it('excludes webhook management from an owner’s default key', async () => {
     const permissions = await createKey()
+    expect(permissions).toEqual(SUPPORTED_API_KEY_PERMISSIONS.filter((p) => p !== 'write:webhooks'))
+  })
 
-    expect(permissions).toEqual(SUPPORTED_API_KEY_PERMISSIONS)
+  it('lets the owner explicitly grant only webhook management', async () => {
+    const permissions = await createKey(async () => {
+      const adjust = [...document.querySelectorAll('button')].find((b) => b.textContent === 'Adjust permissions')
+      await act(async () => adjust?.click())
+      const group = document.querySelector('fieldset[aria-label="Webhooks"]')
+      expect(group?.textContent).toContain('signing secrets')
+      expect(group?.textContent).toContain('Volume events')
+      const webhook = group?.querySelector<HTMLButtonElement>('[role="checkbox"]')
+      expect(webhook?.getAttribute('aria-checked')).toBe('false')
+      for (const checked of document.querySelectorAll<HTMLButtonElement>('[role="checkbox"][aria-checked="true"]')) {
+        await act(async () => checked.click())
+      }
+      await act(async () => webhook?.click())
+    })
+    expect(permissions).toEqual(['write:webhooks'])
+  })
+
+  it('hides webhook management from members even if an assigned role reports it', async () => {
+    mocks.member = { role: 'member', assignedRoles: [{ permissions: ['write:boxes', 'write:webhooks'] }] }
+    const permissions = await createKey(async () => {
+      const adjust = [...document.querySelectorAll('button')].find((b) => b.textContent === 'Adjust permissions')
+      await act(async () => adjust?.click())
+      expect(document.querySelector('fieldset[aria-label="Webhooks"]')).toBeNull()
+    })
+    expect(permissions).toEqual(['write:boxes'])
   })
 
   it.each([{ scopes: [] as string[] }, { scopes: ['read:apps'] }])(

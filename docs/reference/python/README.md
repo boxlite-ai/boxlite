@@ -223,7 +223,7 @@ Configuration options for creating a box.
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `image` | `str` | Required | OCI image URI (e.g., `"python:slim"`, `"alpine:latest"`) |
-| `cpus` | `float` | `1` | CPU allocation (0.125–16, step 0.001); fractional values require a Linux execution host; see [resource limits](../../guides/resource-limits.md#fractional-cpus-linux) |
+| `cpus` | `float` | `1` | CPU allocation (0.125–16, step 0.001); fractional values require a Linux execution host with the jailer enabled; see [resource limits](../../guides/resource-limits.md#cpu-configuration) |
 | `memory_mib` | `int` | `512` | Memory limit in MiB (128-65536) |
 | `disk_size_gb` | `int \| None` | `None` | Container disk size in GB, never smaller than the image (None = image size) |
 | `working_dir` | `str` | `"/root"` | Working directory inside container |
@@ -305,10 +305,9 @@ volumes=[
 ```
 
 Managed volumes require a REST runtime; host binds are local-runtime only.
-`sub_path` promotes a managed mount to the typed mount contract and requires the
-server to advertise `typed_mounts_enabled`; read-only managed mounts require
-`volume_read_only_enabled`. An empty `sub_path` is rejected rather than treated
-as whole-volume.
+`sub_path` promotes a managed mount to the typed mount contract; read-only
+managed mounts are supported on every deployment. An empty `sub_path` is
+rejected rather than treated as whole-volume.
 
 #### Port forwarding format
 

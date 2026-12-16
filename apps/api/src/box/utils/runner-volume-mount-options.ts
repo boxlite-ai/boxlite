@@ -5,6 +5,7 @@
 
 import { BoxVolume, BoxVolumeFilestoreRef } from '../dto/box.dto'
 import { Runner } from '../entities/runner.entity'
+import type { RunnerAdapter } from '../runner-adapter/runnerAdapter'
 import { boxVolumeForDispatch } from './box-volume.util'
 
 /** Atomic contract for readOnly plus subpath; half-support is unsupported. */
@@ -55,10 +56,6 @@ export function runnerSupportsVolumeMountOptions(runner: Runner): boolean {
   return runner.capabilities?.includes(VOLUME_MOUNT_OPTIONS_CAPABILITY) === true
 }
 
-type CapabilityReporter = {
-  runnerInfo(signal?: AbortSignal): Promise<{ capabilities?: string[]; capabilitiesKnown?: boolean }>
-}
-
 export type VolumeMountOptionsProbe =
   | { status: 'supported' }
   | { status: 'unsupported' }
@@ -73,7 +70,7 @@ const DEFAULT_VOLUME_MOUNT_OPTIONS_PROBE_TIMEOUT_MS = 1_000
  * known capability list is a deterministic admission failure.
  */
 export async function probeVolumeMountOptions(
-  adapter: CapabilityReporter,
+  adapter: Pick<RunnerAdapter, 'runnerInfo'>,
   timeoutMs?: number,
 ): Promise<VolumeMountOptionsProbe> {
   const bound = timeoutMs && timeoutMs > 0 ? timeoutMs : DEFAULT_VOLUME_MOUNT_OPTIONS_PROBE_TIMEOUT_MS
@@ -91,7 +88,8 @@ export async function probeVolumeMountOptions(
   })
 
   try {
-    const info = await Promise.race([adapter.runnerInfo(controller.signal), timeout])
+    // A heartbeat on another replica can supersede a cached report before its TTL expires.
+    const info = await Promise.race([adapter.runnerInfo(controller.signal, { cache: false }), timeout])
     if (info.capabilitiesKnown === false) {
       return {
         status: 'unavailable',

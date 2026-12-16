@@ -88,17 +88,28 @@ describe('create box instrumentation contracts', () => {
 
   it('records the state wait, subscription and waiter DTO stages', async () => {
     const subscriber = new EventEmitter() as any
+    subscriber.status = 'ready'
+    subscriber.connect = jest.fn().mockResolvedValue(undefined)
     subscriber.subscribe = jest.fn().mockResolvedValue(1)
+    subscriber.ping = jest.fn().mockResolvedValue('PONG')
+    subscriber.disconnect = jest.fn()
     const boxService = {
       findOneByIdOrName: jest.fn().mockResolvedValue({ id: 'box-1', state: BoxState.STARTING }),
       toBoxDto: jest.fn(async (box) => box),
     }
-    const waiter = new BoxStateWaiterService(boxService as any, { duplicate: () => subscriber } as any)
+    const waiter = new BoxStateWaiterService(
+      boxService as any,
+      { duplicate: () => subscriber } as any,
+      {
+        get: () => false,
+      } as never,
+    )
 
     const waiting = waiter.waitForStarted('box-1', 'org-1', 5)
     await new Promise((resolve) => setImmediate(resolve))
     subscriber.emit('message', BOX_EVENT_CHANNEL, JSON.stringify({ box: { id: 'box-1', state: BoxState.STARTED } }))
     await waiting
+    waiter.onModuleDestroy()
 
     await expectHistograms('box_state_wait_duration', 'box_state_subscription_duration', 'box_state_wait_dto_duration')
   })
@@ -151,9 +162,10 @@ describe('create box instrumentation contracts', () => {
       {},
       async () => ({ id: 'box-1' }),
     )
-    await RunnerService.prototype.getRandomAvailableRunner.call({
+    const runnerService = Object.assign(Object.create(RunnerService.prototype), {
       findAvailableRunners: async () => [{ id: 'runner-1' }],
-    } as any)
+    })
+    await runnerService.getRandomAvailableRunner({})
     await expect(RunnerAdapterV2.prototype.createBox.call({} as any, { id: 'box-1' } as any, '')).rejects.toThrow(
       'has no image',
     )
@@ -219,6 +231,9 @@ describe('create box instrumentation contracts', () => {
         desiredState: BoxDesiredState.STARTED,
       }),
       update: jest.fn().mockResolvedValue(undefined),
+      completeCreateBox: jest
+        .fn()
+        .mockResolvedValue({ id: 'box-1', organizationId: BOX_WARM_POOL_UNASSIGNED_ORGANIZATION }),
     }
     const handler = new JobStateHandlerService(
       boxRepository as any,
@@ -262,8 +277,11 @@ describe('create box instrumentation contracts', () => {
     await expect(commerce.resolveMaxCreatedBoxes('org-1')).resolves.toBe(8)
     jest
       .spyOn(axios, 'get')
-      .mockResolvedValueOnce({ data: [{ id: 'pro', concurrencyLimit: 8 }] })
-      .mockResolvedValueOnce({ data: { plan: { planId: 'pro' } } })
+      .mockImplementation(async (url: string) =>
+        String(url).includes('/organization/')
+          ? { data: { plan: { planId: 'pro' } } }
+          : { data: [{ id: 'pro', concurrencyLimit: 8 }] },
+      )
     await (commerce as any).fetchMaxCreatedBoxes('org-1', 'https://commerce.test/api/billing', 'token')
     await (commerce as any).cacheResolvedLimit('cache-key', 8)
 
@@ -304,6 +322,7 @@ describe('create box instrumentation contracts', () => {
       .mockResolvedValueOnce({ data: { plan: { planId: 'pro' } } })
     const first = commerce.resolveMaxCreatedBoxes('org-join')
     const joined = commerce.resolveMaxCreatedBoxes('org-join')
+    await new Promise((resolve) => setImmediate(resolve))
     completeRead('limit:8')
     await expect(Promise.all([first, joined])).resolves.toEqual([8, 8])
     expect(await histogramCount('commerce_box_limit_resolve_duration')).toBe(1)
@@ -327,6 +346,7 @@ describe('create box instrumentation contracts', () => {
 
     const first = limits.resolve(organization)
     const joined = limits.resolve(organization)
+    await new Promise((resolve) => setImmediate(resolve))
     completeRead(null)
     await expect(Promise.all([first, joined])).resolves.toEqual([grant, grant])
     expect(await histogramCount('commerce_box_resource_limits_resolve_duration')).toBe(1)

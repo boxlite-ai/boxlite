@@ -29,7 +29,9 @@ env:
 jobs:
   resolve-ref:
     name: Prepare build configuration and commit
-    runs-on: ubuntu-latest
+    runs-on: >-
+      ${{ github.workflow_ref == format('{0}/.github/workflows/mbuild-release.yml@refs/heads/main', github.repository)
+      && 'boxlite' || 'ubuntu-latest' }}
     outputs:
       sha: ${{ steps.ref.outputs.sha }}
       go-version: ${{ steps.config.outputs.go-version }}
@@ -60,6 +62,9 @@ jobs:
   build:
     name: Build Runner (linux-amd64)
     needs: resolve-ref
+    if: >-
+      ${{ !inputs.build_plan || fromJSON(inputs.build_plan).attempt != github.run_attempt ||
+      !contains(fromJSON(inputs.build_plan).prepared, 'runner') }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -78,6 +83,7 @@ jobs:
           path: .ci-tools
           sparse-checkout-cone-mode: false
           sparse-checkout: |
+            /apps/infra/scripts/check-release-version.py
             /scripts/build/download-archive.sh
             /scripts/build/retry-fetch.sh
           persist-credentials: false
@@ -98,7 +104,7 @@ jobs:
           INPUT_SOURCE: ${{ inputs.libboxlite_source }}
         run: |
           set -euo pipefail
-          VERSION=$(grep '^version = ' Cargo.toml | head -1 | sed 's/.*"\(.*\)"/\1/')
+          VERSION=$(python3 .ci-tools/apps/infra/scripts/check-release-version.py "${RELEASE_TAG#v}" < Cargo.toml)
           SOURCE="$INPUT_SOURCE"
           if [[ -n "$RELEASE_TAG" ]]; then
             [[ "$RELEASE_TAG" == "v$VERSION" && "$SOURCE" == artifact ]] || exit 1

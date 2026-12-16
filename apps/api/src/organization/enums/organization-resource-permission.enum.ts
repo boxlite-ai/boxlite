@@ -50,7 +50,13 @@ export enum OrganizationResourcePermission {
   DELETE_APPS = 'delete:apps',
   WRITE_SECRETS = 'write:secrets',
   READ_SECRETS = 'read:secrets',
+  WRITE_WEBHOOKS = 'write:webhooks',
 }
+
+// Webhook management is an explicit grant to one key, never a role permission.
+export const ORGANIZATION_ROLE_PERMISSIONS = Object.values(OrganizationResourcePermission).filter(
+  (permission) => permission !== OrganizationResourcePermission.WRITE_WEBHOOKS,
+)
 
 const currentPermissions = new Set<string>(Object.values(OrganizationResourcePermission))
 

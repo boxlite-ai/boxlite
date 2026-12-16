@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 
 	"github.com/boxlite-ai/runner/pkg/storage"
+	"github.com/boxlite-ai/runner/pkg/validutil"
 	"github.com/google/uuid"
 )
 
@@ -48,11 +49,21 @@ func (a Artifacts) Download(ctx context.Context, record Artifact, importJobID st
 	if err := os.MkdirAll(a.Root, 0700); err != nil {
 		return nil, err
 	}
-	root := filepath.Join(a.Root, record.CheckpointID)
+	// Both IDs are already pinned to canonical UUIDs above; these copies carry
+	// that proof into the paths so the joins never touch the raw input.
+	checkpointID, err := validutil.SafePathElement(record.CheckpointID)
+	if err != nil {
+		return nil, err
+	}
+	importID, err := validutil.SafePathElement(importJobID)
+	if err != nil {
+		return nil, err
+	}
+	root := filepath.Join(a.Root, checkpointID)
 	if err := privateDirectory(root); err != nil {
 		return nil, err
 	}
-	directory, err := os.MkdirTemp(root, ".download-"+importJobID+"-")
+	directory, err := os.MkdirTemp(root, ".download-"+importID+"-")
 	if err != nil {
 		return nil, err
 	}

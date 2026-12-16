@@ -133,18 +133,29 @@ response refreshes only that scope. Source archives, exports and previews use
 the platform bearer, and opening a private App uses a one-time browser ticket.
 No separate console login, cookie client or production mock backend is required.
 
-## New-account email policy
+## New-account registration
 
-First-account verification is enabled by the API's `TURNSTILE_SITEKEY`. The
-console loads business providers directly for ordinary sign-ins when no public
-`turnstile` settings are present. The API then handles automatic local registration.
+When the API publishes `legal` in `/api/config`, the console shows the Terms of
+Service and Privacy Policy links before starting sign-in. After OIDC sign-in,
+the console checks `GET /users/me` before loading organization features.
+A `registration_required` response refreshes the API configuration and opens
+the registration form at the current URL, including in a tab opened before
+the API enabled the requirement. Ordinary sign-in uses the account check without
+a second configuration request. Removing an invalid referral checks the account
+again before loading organization features. If a required configuration refresh
+stalls for ten seconds, select **Try again** to retry.
 
-With verification enabled, the console checks `GET /users/me` after OIDC sign-in,
-before loading organizations or connecting notifications. A `registration_required`
-response opens the first-account verification screen at the current URL. Turnstile
-produces a single-use challenge;
-`POST /auth/register` validates it on the server before creating the local account.
-Existing accounts enter the console without a challenge. Email ownership verification
+New users must tick the checkbox before submitting. The console sends the
+versions shown on the form, and a version mismatch refreshes the links and
+requires the user to tick again. Cancel uses the existing sign-out flow
+without submitting registration. Existing accounts enter without a checkbox.
+The welcome dialog does not record acceptance.
+
+Turnstile is a separate check enabled by `TURNSTILE_SITEKEY`. The console
+includes a single-use challenge when configured. If the server starts requiring
+a challenge while the form is open, the console refreshes the form and asks
+the user to complete verification before resubmitting. With neither requirement,
+new OIDC users still register automatically. Email ownership verification
 remains in the Auth0 login Action.
 
 The console reads the public widget sitekey and `signup` action from `/config`.
@@ -174,22 +185,26 @@ Other authorization failures keep their existing error handling.
 
 See the [interaction walkthrough and screenshots](docs/onboarding-entry/README.md).
 
-Verification and organization preparation share the Welcome header, neutral surfaces,
+Verification and organization preparation share the setup header, neutral surfaces,
 and visible status text. The explicit **Create account** action submits the challenge;
 Turnstile uses the application theme and a flexible width. Account confirmation and
 read failures retain the setup context, with retry and an alternate-account exit.
 
-The Dashboard/Boxes entry resolves owner eligibility and account resource signals
-before mounting the Console shell. New owners with no keys or Boxes enter Welcome;
-existing accounts enter Boxes. Explicit resource deep links retain their destination.
-Decision read failures remain in setup with retry. Admitted views are preserved during
-background refresh; decisions are scoped to identity and organization. Local dismissal
-still uses the existing policy. Cross-browser completion remains a separate server
-contract and is not inferred from a saved use case.
+The Dashboard/Boxes entry resolves owner eligibility and the organization's Box count
+before mounting the Console shell. An owner whose organization has no Boxes, running
+or stopped, enters Quickstart; everyone else enters Boxes.
+
+Explicit resource deep links retain their destination, and `/dashboard/welcome`
+redirects to Quickstart. Decision read failures remain in setup with retry.
+
+Admitted views are preserved during background refresh, and decisions are scoped to
+identity and organization. Browser storage never decides the entry page.
 
 ### Product analytics preferences
 
-The Welcome organization form offers an optional PostHog analytics checkbox next to the Terms of Service and Privacy Policy acknowledgment. A user without an existing grant can leave it unchecked and continue. Checking it saves the account's grant and locks the Welcome checkbox. To withdraw consent, use Privacy Preferences in Settings. Collection starts after an explicit grant. Earlier visits and interactions are discarded.
+The first-visit welcome dialog offers an unchecked PostHog opt-in beside the Terms of Service and Privacy Policy notice. Checking it saves the account's grant and unchecking it withdraws the grant, as the Privacy Preferences switch in Settings does.
+
+Collection starts after an explicit grant. Earlier visits and interactions are discarded.
 
 Open **Org → Management → Settings → Privacy Preferences** at `/dashboard/settings?tab=settings` to change **Product analytics**. Each choice covers the signed-in account and organizations it created. A member’s interaction also requires the organization creator’s grant. The Console submits route templates and recognized control actions to the Cloud API. Raw URLs, referral parameters, terminal contents and control text are excluded. Functional feature flags remain available for every choice.
 
@@ -198,6 +213,37 @@ Console analytics sends up to two requests at once and holds up to 16 additional
 The Dashboard uses the last confirmed consent while a preference is saving. If the save fails, the preference control shows an error. Once the API confirms a withdrawal, collection stops across the account’s organizations in the Console.
 
 See the [Settings switch](review-assets/product-analytics/settings.png).
+
+#### Session recordings and error reports
+
+The same grant covers masked session recordings and unhandled browser errors. The notice is version 2, so a grant saved under version 1 is asked again; a saved refusal still applies.
+
+Recording starts only after the API confirms the scoped grant, not on the pending checkbox. The Console then loads the bundled posthog-js recorder and error capture and routes every posthog-js request, flags included, through the API relay at `/api/analytics/organizations/<id>/posthog/`. The relay checks membership and both grants before forwarding (see the [API relay](../api/README.md#console-recordings-relay)).
+
+A recording keeps page layout and element attributes:
+
+- Every text node and input is masked; terminals (`.xterm`), iframes, canvases and videos are blocked.
+- Page URLs become the route template, such as `https://<console>/dashboard/apps/:appId`.
+- Element attributes are recorded as rendered, because posthog-js 1.373.5 cannot mask them: a `title` such as an API key's name, or a link `href` with a Box ID.
+- The recorder's copy of the SDK configuration, which holds the relay's bearer header, and the first-visit person properties are removed before sending.
+- Console logs, network headers and bodies are never recorded. The options are pinned in `src/lib/console-recording.ts`, so PostHog project settings cannot widen them. Sampling and minimum duration follow the PostHog project.
+
+Error reports keep the route template, drop referrers, session-entry fields and breadcrumb steps, and strip query strings and fragments from URLs in error messages.
+
+Withdrawal, an organization switch or sign-out stops recording and error capture and returns posthog-js to the PostHog host. PostHog storage stays in memory, so each page load starts a new recording.
+
+### Webhook
+
+The Dashboard shows this section only after it confirms you own the selected
+organization and the API reports `webhooksEnabled: true` in `GET /api/config`.
+For self-hosted deployments,
+[configure Svix on the API](../api/src/webhook/README.md#configuration)
+and reload the Dashboard.
+
+Under **Organization → Settings → Webhook**, select **Open Svix Portal** to
+manage endpoints and review delivery attempts for the selected organization.
+Each click requests a fresh single-use link and opens the portal in a new tab.
+If the session expires, open the portal again from Settings.
 
 ## Managed checkpoints
 
@@ -297,9 +343,10 @@ SSH server or live cloud handshake. Focused checks:
 
 ## Box overview and terminal
 
-Each Box has two pages, linked by **Overview** and **Terminal**. The existing
+Each Box has three pages, linked by **Overview**, **Terminal** and **Audit**. The existing
 `/dashboard/boxes/:boxId` URL opens Overview; `/terminal` opens the dedicated
-shell page. The current destination is marked for assistive technology.
+shell page; `/audit` lists the Box's events, described in [Audit](#audit).
+The current destination is marked for assistive technology.
 
 Both routes keep the shared identity, lifecycle actions, SSH controls and navigation stable.
 CPU, memory and disk appear inside Overview and describe provisioned capacity.
@@ -328,6 +375,46 @@ producer backpressure or a throughput benchmark.
 Run `make test:apps:dashboard FILTER=Box` for box page, session,
 and lifecycle checks. The local UI preview may use a simulated transport and
 does not prove live guest-shell connectivity.
+
+## Audit
+
+**Audit** sits under Management and lists the organization's events newest first.
+Each Box's **Audit** tab lists the same events for that Box only, without the Target column.
+Both read `GET /audit/organizations/{organizationId}` with `userVisible=true`; the Box tab
+adds `targetType=box&targetId={boxId}` with the Box's resolved ID, so a route that names the
+Box still finds its events. One list, `CONSOLE_AUDIT_EVENTS` in `apps/shared/audit-events.ts`,
+names the shown events and their labels: the API filters by it and the console labels rows
+from it, so adding an event is one edit. It covers Box create, start, stop and delete; API
+key, Volume and invitation create and delete; member removal and role change. Exec, file
+transfer, SSH, tunnels and platform administration stay in the store but are not shown.
+Box delete and stop record the Box's ID even when the caller names the Box.
+
+Rows show time, actor, a verb such as **Created** or **Invited**, the target type and ID,
+and **Succeeded**, **Failed**, or **Unknown** for a request still running or one that ended
+without a recorded status. Targets are plain text, not links: a deleted Box has no page,
+and its history stays readable here by ID. Clicking a row or its **View details** button opens
+a side panel with the event's details: source, IP address, user agent, copyable target
+identifier (**API key name** for API key events, **Target ID** otherwise) and event ID, the
+error for a failure, and the request fields the API recorded, with secret values already masked.
+Empty permission or assigned-role lists are shown as **None**, and API key creation without an
+explicit `permissions` field is labeled **Default** when request metadata is present.
+Both entries need the `read:audit_logs` permission; members without it see neither, and
+opening either URL directly shows a request to ask an administrator instead of a failed read.
+
+Filters narrow from a time range to a resource type, then to that type's actions and one
+resource ID (or key name for API keys), all drawn from the same list and sent as `targetType`,
+`action` and `targetId`. API key names are unique per user within an organization rather than
+organization-wide, so filtering by a key name can combine events from different members' keys.
+Historical name-based Box deletes and failed stops stored the supplied Box name instead of the
+Box ID; exact Box ID searches omit those older records, which can still be found by searching
+their stored name in the organization Audit view. Changing the filter scope drops previous rows
+while the new query loads and closes any open event details; paging within the same scope keeps
+the current rows until the next page arrives. Changing the type clears its action and ID; the ID
+applies after typing pauses. The Box tab fixes the type and ID, so it offers only actions, and
+the Box's Refresh button reloads its events. Pages hold 25 events; the table scrolls inside the
+page so the pager stays in view, and a new page or filter returns it to the first row. Direct
+jumps past OpenSearch's 10,000-hit offset window are disabled until cursor pagination reaches
+the adjacent page. `start:mock` serves events of every shown type across several pages.
 
 ## ASCII action buttons
 
@@ -368,8 +455,8 @@ Apply it once to a page root, or use `PageHeader` and `PageContent`, which share
 the same rule. Keep banners, tabs, tables, and Quickstart panels aligned to
 those edges; do not add another page-level width or horizontal padding inside
 them. Individual inputs and explanatory text can retain readable width limits.
-The initial welcome form, dialogs, and dedicated fullscreen terminal have their
-own sizing because they are separate surfaces.
+Dialogs and the dedicated fullscreen terminal have their own sizing because they
+are separate surfaces.
 
 ## SDK and CLI quickstart readability
 
@@ -512,13 +599,11 @@ Invoices and credit activity use separate, paginated tabs.
 
 ## Card setup and promo redemption share one billing flow
 
-Wallet and Welcome use the same card setup operation: open a tab, request the
-organization's Checkout URL, and navigate to Stripe. Returning to Welcome or
-choosing Check card status refreshes the wallet and saved payment methods.
-A connected card allows the user to continue without waiting for reward delivery.
-Both entry points tell the user that adding a card places a temporary $0.50
-verification hold: Welcome below **Verify card**, Wallet in the last row of the
-Payment Method panel, next to **Add payment method**.
+Wallet and the Console welcome dialog use the same card setup operation: open
+a tab, request the organization's Checkout URL, and navigate to Stripe. Choosing
+Check card status refreshes the wallet and saved payment methods. Both entry
+points tell the user that adding a card places a temporary $0.50 verification
+hold, next to **Add payment method**.
 
 ### Managing saved cards
 
@@ -541,10 +626,9 @@ endpoints are idempotent, so the menu does not lock while a request runs.
 The mock preview keeps its saved cards in memory, so both actions work there
 until the page reloads.
 
-Codes entered independently on either page redeem through `useRedeemCouponMutation`. Success invalidates
+Codes entered in Wallet redeem through `useRedeemCouponMutation`. Success invalidates
 wallet, transactions, invoices, plan, and usage so the next view reflects the
-server's result. Welcome shows the returned message and offers Quickstart;
-Explore with BoxLite is available without a card or coupon.
+server's result.
 
 ### Coupon links
 
@@ -732,9 +816,15 @@ duplicates, updates with fixed scope, write permissions, and refusals named by b
 
 ## Console API key permissions and expiration
 
-**New API key** defaults to **All available permissions** and **30 days**.
-This selects every grant the signed-in member can choose in the current
-organization.
+**New API key** defaults to **30 days**. Owners start with **All standard
+permissions**. Other members start with **All available permissions**.
+Every preset excludes webhook management.
+
+Only owners can select **Adjust permissions → Webhooks → Manage webhooks**
+to grant `write:webhooks`. The key can manage endpoints and signing secrets,
+replay deliveries and subscribe to organization-wide Box and Volume events
+even without `read:volumes`. To issue a dedicated webhook key, clear the other
+permissions. See [webhook management access](../api/src/webhook/README.md#webhook-management-access).
 
 The Console includes new schema permissions when it is built with the updated
 API client.
@@ -748,8 +838,9 @@ without a dedicated group appear under **Other permissions**. Manual changes
 select **Custom access**, and technical scope identifiers are available in
 expandable details.
 
-A permissions refresh keeps the draft grants. If the available set changes,
-reselect **All available permissions** to update the selection.
+A permissions refresh preserves the draft without adding new grants. Losing
+owner access clears a pending webhook grant. Reselecting the default preset
+also clears it.
 
 Empty and revoked selections block creation. Creation also waits for permissions
 to load, and a refresh is available after a failure.
@@ -764,14 +855,14 @@ the selected bundle; it does not accumulate permissions from earlier choices.
 Preset previews: [desktop](../../docs/contributing/investigations/assets/api-key-access-presets/desktop.png)
 and [390px viewport](../../docs/contributing/investigations/assets/api-key-access-presets/narrow.png).
 
-Custom access and All available permissions summaries, plus resource groups, show selected/available counts, such as
+Custom access, default presets and resource groups show selected/available counts, such as
 **13/13 permissions selected** and **3/3 selected**. Implicit Box reading is excluded.
 
 Manual complete selections also show **All available permissions selected**.
-Selecting All takes a snapshot: later grants are not automatically added, and a
-changed grant set changes the effective choice to Custom access. Revoked selections
-remain removable and block creation, but are excluded from available counts and
-prevent the all-selected indication.
+When the available set changes, the form switches to **Custom access** if
+the draft differs from the default preset. The form drops revoked App and
+webhook permissions. Other unavailable selections block creation until you
+remove them and do not count toward the available total.
 
 Loading and errors hide stale counts.
 Selection completeness previews: [before](../../docs/contributing/investigations/assets/api-key-all-permissions/before.png),
@@ -789,8 +880,8 @@ Users can explicitly select **No expiration**, 90 days or one year. Existing key
 and Quickstart defaults are unchanged. A successful creation displays the returned
 permissions and expiration with a one-time secret. Absolute expiration dates use English formatting while retaining the browser’s local timezone. The secret is a selectable, horizontally scrollable single line with a fixed copy icon on its right; copy success is announced and failure preserves manual selection and retry. Copy is explicit and does not
 close the result. Closing the dialog or switching organization discards the secret
-and ignores late responses. Unavailable selected permissions remain visible until
-removed; permission changes invalidate in-flight results. Background membership refreshes
+and ignores late responses. Permission changes invalidate in-flight results.
+Background membership refreshes
 preserve the open draft and completed secret when the granted scopes remain unchanged.
 Overlapping membership requests apply only the latest response or failure. Known request failures
 retain the draft; uncertain network/server outcomes require checking the list
@@ -862,8 +953,12 @@ ID as a confirmed selection. See [Organization context](#organization-context).
 
 ## New-user onboarding
 
-The welcome flow saves organization intent, then offers live subscriptions through
-Billing, card setup, promo redemption, or direct entry to Quickstart.
+An owner whose organization has no Boxes lands on Quickstart, and the Boxes page forwards
+there whenever the organization has none. On entry, owners see a dialog with a one-time
+welcome and an optional use case.
+
+On every page load until the organization has a card, the dialog asks for one and leads to
+an eligible plan trial. Plans, cards and promo codes stay in Billing.
 [Onboarding](onboarding.md) describes the dedicated Quickstart page, public image templates,
 server-backed prompt drafts, completion state, and deployment requirements.
 
@@ -946,20 +1041,14 @@ Run `make test:apps:dashboard` for page/client tests and
 
 ## Sidebar billing summary
 
-The desktop sidebar shows one funding summary above Quickstart: remaining plan
-allowance while funded, otherwise the wallet balance. Subscription-only accounts
-do not see an empty wallet row. When allowance is exhausted and the wallet has
-funds, a short note explains the switch. Exhausted or canceled plans fall back
-to Wallet even when its balance is zero. Overdrawn wallets take priority.
-Unsubscribed accounts show the actual wallet balance, including a new account
-with no funds. The summary does not infer separate promotional credit totals,
-remaining grant amounts, or a registration reward. Finite allowance usage uses the shared
-ASCII segmented bar without decorative brackets; wallet-only accounts have
-no progress bar because the balance has no fixed allowance denominator. It shares the existing owner-only billing queries and
-opens the existing Billing page. Compact navigation uses a billing icon with a
-balance tooltip. Missing billing configuration and non-owner membership hide the
-summary; loading and failed requests do not display a fabricated zero balance.
-Wallet warnings reuse the Billing page's existing allowance and auto-reload rules.
+The desktop sidebar shows one funding summary at the foot of the rail.
+
+- Amount: remaining plan allowance while funded, otherwise the wallet balance. Subscription-only accounts do not see an empty wallet row.
+- Fallbacks: when allowance is exhausted and the wallet has funds, a short note explains the switch. Exhausted or canceled plans fall back to Wallet even when its balance is zero. Overdrawn wallets take priority.
+- Unsubscribed accounts: they show the actual wallet balance, including a new account with no funds. The summary does not infer separate promotional credit totals, remaining grant amounts, or a registration reward.
+- Progress: finite allowance usage uses the shared ASCII segmented bar without decorative brackets. Wallet-only accounts have no progress bar, because the balance has no fixed allowance denominator.
+- Navigation: the summary shares the existing owner-only billing queries and opens the existing Billing page. Compact navigation uses a billing icon with a balance tooltip.
+- Hidden states: missing billing configuration and non-owner membership hide the summary. Loading and failed requests do not display a fabricated zero balance. Wallet warnings reuse the Billing page's existing allowance and auto-reload rules.
 
 The summary reads `GET /organization/:id/wallet` (`ongoingBalanceCents`,
 `automaticTopUp`) and `GET /organization/:id/plan` (`planName`, `status`,
@@ -968,10 +1057,12 @@ subscription; a null allowance means unlimited. Both queries are scoped to the
 selected organization and owner membership. Previous-organization placeholder
 responses stay hidden until both current-organization reads finish.
 
-Use `/dashboard/boxes?preview=new-user` for an unsubscribed new account with
-zero wallet balance and no Boxes. Existing onboarding and payment flows are unchanged.
-These billing fixtures persist through client-side navigation; reload a URL without
-a preview parameter to restore defaults.
+Use `/dashboard/boxes?preview=new-user` for an unsubscribed new account with no wallet
+balance, card or Boxes, and an eligible plan trial. `?preview=new-user-unfunded` is the
+same account without a trial.
+
+These billing fixtures persist through navigation and reloads in the same tab. Open a new
+tab, or a URL with another `preview` value, to switch fixtures.
 
 In the local mock preview, use `?preview=balance-subscription` for subscription-only,
 `?preview=balance-wallet` for wallet-only, or `?preview=balance-wallet-fallback`
@@ -1011,8 +1102,8 @@ change its absolute vertical position without changing the empty-state anatomy.
 
 For local mock review, `localStorage['desktop-review-empty'] = '1'` empties Boxes,
 Images, Registries, Volumes, Domains, billing documents, credit activity and cost
-series. API Keys are already empty by default. Set `SkipOnboarding_mock-user-00000000`
-to `'true'` to inspect the returning-user empty Boxes list. Use the separate
+series. API Keys are already empty by default. An empty Boxes list forwards to
+Quickstart, so it has no empty state to inspect. Use the separate
 `desktop-review-empty-members = '1'` only to inspect an unavailable membership list:
 this also removes the mock user's membership and correctly hides owner actions.
 Reset the two `desktop-review-empty*` values to `'0'` and reload for normal fixtures.
@@ -1054,11 +1145,16 @@ full-width selection; primary icons remain 18px. Navigation data accepts
 second-level children without adding speculative destinations. Entering a child route reveals its group; the active
 route remains highlighted when the whole sidebar collapses.
 
+Quickstart has no entry in the sidebar or the mobile menu. The Boxes page forwards an
+organization with no Boxes, running or stopped, to Quickstart, and the sidebar keeps
+Boxes current there.
+
 The desktop sidebar spans the viewport height (minus any announcement). Its logo
-shows the full wordmark when expanded and the icon when compact. The right column
-contains a 64px header and route content; API Keys is separated from the account
-by 32px on desktop. Below 768px the header prioritizes organization context and the mobile menu.
-Welcome keeps its simplified header.
+shows the full wordmark when expanded and the icon when compact.
+
+The right column contains a 64px header and route content; API Keys is separated from the
+account by 32px on desktop. Below 768px the header prioritizes organization context and the
+mobile menu.
 
 Management is a primary disclosure after Applications, with Billing and Organization
 children. Clicking it in compact mode expands the sidebar and reveals the group;
@@ -1074,7 +1170,7 @@ accessible name and keyboard behavior.
 
 Links retain accessible names in compact mode and show right-side tooltips on
 hover/focus. The middle navigation scrolls on short screens; the footer pins the
-Quickstart as the last action. Collapse sits beside the logo in pinned expansion; Pin occupies that position in
+funding summary. Collapse sits beside the logo in pinned expansion; Pin occupies that position in
 hover preview. Both are hidden in the compact rail without a preview.
 Clicking the compact logo expands navigation without changing the route.
 Keyboard focus moves to the replacement toggle. Selected navigation uses a quiet neutral surface with icon feedback,
@@ -1082,7 +1178,7 @@ distinct from transient hover.
 
 Dashboard owns `--app-header-height`, `--app-banner-height` and
 `--app-content-height`. List/detail/fullscreen layouts consume these variables
-to reserve the actual header (48px desktop, 60px mobile/Welcome) and announcement
+to reserve the actual header (48px desktop, 60px mobile) and announcement
 height consistently. Preserve `min-w-0` on the content region when adding routes.
 
 Infrastructure groups Boxes, Images, Volumes and Domains, with an expanded-only
@@ -1135,7 +1231,7 @@ These rules came out of a full crawl of the console. Each has a check that keeps
 **Type scale.** Text uses `text-label`, `text-meta`, `text-body`, `text-em`, `text-section` or
 `text-page`. Tailwind's stock sizes (`text-sm`, `text-xs`, …) and arbitrary `text-[Npx]` sizes are
 not allowed; the ratchet test counts both. The only exception is display numerals of 32px and over
-on the welcome screens and the stat tile. Line heights in the scale are whole pixels (page 32px,
+on the stat tile. Line heights in the scale are whole pixels (page 32px,
 body 20px, meta 18px): a ratio such as 1.15 made the title 32.2px tall and blurred every 1px rule
 below it.
 
@@ -1770,14 +1866,6 @@ A failed detail refresh retains the last known values with a retry message;
 initial failures continue to offer Retry. The mock preview's `web-api` demonstrates
 15-minute auto-stop and a 75-minute auto-delete threshold; `batch-worker` has all
 three options disabled, and other existing fixtures exercise missing fields.
-
-## Local trial discovery preview
-
-Run the mock Dashboard and open `/dashboard/welcome?preview=trial-onboarding`. The entry starts at organization naming, continues through the existing use-case selection, then offers Starter/Team selection, simulated card verification, explicit activation confirmation and immediate navigation to the existing Quickstart. Add `&step=plans` to inspect the third step directly. Returning from plan choice preserves the use-case selection. Use `&scenario=ineligible` or `&scenario=unavailable` to review alternative fixtures; the default is eligible. Product UI contains no preview tooling or simulation labels. Refresh resets the prototype.
-
-This entry requires development mode and `VITE_ENABLE_MOCKING=true`. The prototype module is excluded from production builds. It never invokes payment APIs or writes simulated subscription results to the Billing cache. Prices and plan concurrency reuse the prototype's presentation data. The production flow uses [Billing confirmation before card setup](onboarding.md#choosing-a-subscription).
-
-The choice step also offers “Explore console — no card required”, completing Welcome without verifying a card or activating a plan. “Have a coupon? Redeem code” expands an independent form: use `ACME50` for simulated success, an empty code for required-field feedback, or another code for invalid/expired feedback. Successful trial confirmation and coupon redemption complete Welcome immediately and enter Quickstart, without a separate success screen or another click. Coupon balances are not persisted to the shared mock wallet. Both alternative paths use existing Welcome completion and lead to Quickstart.
 
 ### Box detail workspace sizing
 

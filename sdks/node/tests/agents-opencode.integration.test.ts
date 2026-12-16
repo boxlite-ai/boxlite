@@ -172,16 +172,27 @@ describe.skipIf(!binary)(
         for (const timeoutSeconds of [-1, Infinity, NaN]) {
           await expect(turn.wait({ timeoutSeconds })).rejects.toThrow();
         }
-        await expect(turn.steer("unsupported")).rejects.toThrow("unsupported");
-        await expect(turn.interrupt()).rejects.toThrow("unsupported");
+        const unsupportedKey = { idempotencyKey: "control-key" };
+        await expect(turn.steer("continue", unsupportedKey)).rejects.toThrow(
+          "idempotency_key",
+        );
+        await expect(turn.interrupt(unsupportedKey)).rejects.toThrow(
+          "idempotency_key",
+        );
         await expect(agent.requests()).rejects.toThrow("unsupported");
         await expect(
-          agent.respond("request", { type: "answer", text: "yes" }),
-        ).rejects.toThrow("unsupported");
+          agent.respond(
+            "frm_test",
+            { type: "answer", text: "yes" },
+            unsupportedKey,
+          ),
+        ).rejects.toThrow("idempotency_key");
         await expect(
           agent.respond("request", { type: "invalid" } as never),
         ).rejects.toThrow();
-        await expect(agent.close()).rejects.toThrow("unsupported");
+        await expect(agent.close(unsupportedKey)).rejects.toThrow(
+          "idempotency_key",
+        );
         const enqueued = (await events.next()).value;
         expect(enqueued?.kind).toBe("session.inbox.enqueued");
         expect(enqueued?.turnId).toBe(turn.state.id);

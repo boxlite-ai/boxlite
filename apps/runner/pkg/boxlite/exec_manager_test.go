@@ -140,6 +140,34 @@ func (s *inventoryExecutionSource) attach(context.Context, string, io.Writer, io
 	return nil, nil, errors.New("control recovery must not acquire output")
 }
 
+func TestAttachLiveOnlyReusesLiveNonRecoveredExecution(t *testing.T) {
+	m := newQuietManager(t)
+	execution := registerStub(t, m, "attach-live", &stubExecHandle{})
+	execution.BoxID = "box"
+
+	got, ok, err := m.AttachLive("attach-live", "box")
+	if err != nil || !ok || got != execution {
+		t.Fatalf("live execution should use the fast path: got=%p ok=%v err=%v", got, ok, err)
+	}
+
+	execution.recovered = true
+	if got, ok, err = m.AttachLive("attach-live", "box"); err != nil || ok || got != nil {
+		t.Fatalf("recovered execution must fall back: got=%p ok=%v err=%v", got, ok, err)
+	}
+
+	execution.recovered = false
+	close(execution.Done)
+	if got, ok, err = m.AttachLive("attach-live", "box"); err != nil || ok || got != nil {
+		t.Fatalf("finished execution must fall back: got=%p ok=%v err=%v", got, ok, err)
+	}
+	if got, ok, err = m.AttachLive("missing", "box"); err != nil || ok || got != nil {
+		t.Fatalf("missing execution must fall back: got=%p ok=%v err=%v", got, ok, err)
+	}
+	if _, _, err = m.AttachLive("attach-live", "other-box"); !errors.Is(err, ErrBoxMismatch) {
+		t.Fatalf("box mismatch must be preserved, got %v", err)
+	}
+}
+
 func TestResolveReplacesRetainedMainOnlyWhenLiveAgain(t *testing.T) {
 	manager := newQuietManager(t)
 	first := &inventoryExecHandle{done: make(chan struct{})}

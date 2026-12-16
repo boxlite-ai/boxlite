@@ -46,12 +46,23 @@ impl BoxImpl {
     where
         F: Future<Output = BoxliteResult<R>>,
     {
+        self.with_operation_lock(async {
+            self.refresh_state()?;
+            operation.await
+        })
+        .await
+    }
+
+    /// Acquires lifecycle admission for callers that refresh state through their own read path.
+    pub(super) async fn with_operation_lock<F, R>(&self, operation: F) -> BoxliteResult<R>
+    where
+        F: Future<Output = BoxliteResult<R>>,
+    {
         let lock_id = self.state.read().lock_id.ok_or_else(|| {
             BoxliteError::Internal(format!("box {} is missing lock_id", self.id()))
         })?;
         let locker = self.runtime.lock_manager.retrieve(lock_id)?;
         let _guard = LockGuard::new_async(locker.as_ref()).await;
-        self.refresh_state()?;
         operation.await
     }
 
@@ -60,21 +71,24 @@ impl BoxImpl {
     /// between this read and the operation that follows it.
     pub(super) fn refresh_state(&self) -> BoxliteResult<crate::runtime::types::BoxState> {
         let current = self.runtime.box_manager.update_box(self.id())?;
-        {
-            let mut state = self.state.write();
-            if self.live.initialized()
-                && current.status == BoxStatus::Running
-                && (state.status != BoxStatus::Running
-                    || state.pid != current.pid
-                    || state.started_at != current.started_at)
-            {
-                return Err(BoxliteError::Stopped(
-                    "Box handle belongs to an earlier VM; use runtime.get()".into(),
-                ));
-            }
-            *state = current.clone();
-        }
+        self.refresh_cached_state(&current)?;
         Ok(current)
+    }
+
+    pub(super) fn refresh_cached_state(&self, current: &BoxState) -> BoxliteResult<()> {
+        let mut state = self.state.write();
+        if self.live.initialized()
+            && current.status == BoxStatus::Running
+            && (state.status != BoxStatus::Running
+                || state.pid != current.pid
+                || state.started_at != current.started_at)
+        {
+            return Err(BoxliteError::Stopped(
+                "Box handle belongs to an earlier VM; use runtime.get()".into(),
+            ));
+        }
+        *state = current.clone();
+        Ok(())
     }
 
     pub(crate) fn try_with_operation<F, R>(

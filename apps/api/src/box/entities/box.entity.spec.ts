@@ -4,10 +4,28 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { getMetadataArgsStorage } from 'typeorm'
 import { BOX_ID_LENGTH, BOX_ID_REGEX } from '../utils/box-id.util'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
 import { BoxState } from '../enums/box-state.enum'
 import { Box } from './box.entity'
+
+describe('Box entity schema contract', () => {
+  it('declares the admission check and cleanup index its migration creates', () => {
+    // Schema generation drops database checks and indexes that no entity
+    // declares, so both objects of the admission migration belong here.
+    const storage = getMetadataArgsStorage()
+    const index = storage.indices.find(
+      (candidate) => candidate.target === Box && candidate.name === 'box_creation_admission_cleanup_idx',
+    )
+    const check = storage.checks.find(
+      (candidate) => candidate.target === Box && candidate.name === 'box_creation_admission_check',
+    )
+
+    expect(index?.synchronize).toBe(false)
+    expect(check?.expression).toContain(`"creationAdmission" IN ('pending', 'admitted', 'rejected')`)
+  })
+})
 
 describe('Box entity public identity', () => {
   it('mints a single 12-character public id as the primary identity', () => {

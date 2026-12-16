@@ -22,6 +22,8 @@ import {
 } from '../organization/enums/organization-resource-permission.enum'
 import { CurrentOrganizationPermissions } from '../organization/decorators/current-organization-permissions.decorator'
 import { OrganizationResourceActionGuard } from '../organization/guards/organization-resource-action.guard'
+import { isOwnerSession } from '../organization/guards/owner-session'
+import { OrganizationUserService } from '../organization/services/organization-user.service'
 import { SystemRole } from '../user/enums/system-role.enum'
 import { Audit, TypedRequest } from '../audit/decorators/audit.decorator'
 import { AuditAction } from '../audit/enums/audit-action.enum'
@@ -38,7 +40,10 @@ import { Context } from '../common/context/context'
 @ApiOAuth2(['openid', 'profile', 'email'])
 @ApiBearerAuth()
 export class ApiKeyController {
-  constructor(private readonly apiKeyService: ApiKeyService) {}
+  constructor(
+    private readonly apiKeyService: ApiKeyService,
+    private readonly organizationUsers: OrganizationUserService,
+  ) {}
 
   @Post()
   @CurrentOrganizationPermissions()
@@ -71,9 +76,17 @@ export class ApiKeyController {
     const enabled = authContext.organization.appHostingPermissions
     const permissions =
       createApiKeyDto.permissions ??
-      Object.values(OrganizationResourcePermission).filter((permission) =>
-        organizationAllowsPermission(permission, enabled),
+      Object.values(OrganizationResourcePermission).filter(
+        (permission) =>
+          permission !== OrganizationResourcePermission.WRITE_WEBHOOKS &&
+          organizationAllowsPermission(permission, enabled),
       )
+    if (
+      permissions.includes(OrganizationResourcePermission.WRITE_WEBHOOKS) &&
+      !(await isOwnerSession(authContext, this.organizationUsers))
+    ) {
+      throw new ForbiddenException('Only a signed-in organization owner can grant write:webhooks')
+    }
     if (permissions.some((permission) => !organizationAllowsPermission(permission, enabled))) {
       throw new ForbiddenException('App Hosting permission is not enabled for this organization')
     }

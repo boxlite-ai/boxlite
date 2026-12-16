@@ -9,6 +9,8 @@ use futures::StreamExt;
 use std::collections::HashSet;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
@@ -278,7 +280,7 @@ fn unpack_blocking(tar_path: &Path, dest: &Path, opts: &UnpackContext) -> Boxlit
     let mut tar_file = std::fs::File::open(tar_path).map_err(|e| {
         BoxliteError::Storage(format!("failed to open tar {}: {}", tar_path.display(), e))
     })?;
-    land(&mut tar_file, dest, opts, None, &|_| Ok(()), None)
+    land(&mut tar_file, dest, opts, None, &|_| Ok(()), None, None)
 }
 
 /// Extract a tar archive read from `reader` to `dest`, each entry where
@@ -292,6 +294,7 @@ fn extract_from_reader<R: Read>(
     owner: Option<&UnpackOwner>,
     refuse: &Refusal<'_>,
     mut report: Option<&mut UnpackReport>,
+    cancelled: Option<&AtomicBool>,
 ) -> BoxliteResult<()> {
     let mut landing = Landing::new(dest, opts.force_directory, (dest.exists(), dest.is_dir()));
     let mut archive = tar::Archive::new(reader);
@@ -381,7 +384,9 @@ fn extract_from_reader<R: Read>(
     }
     // A root landing as `dest` sorts last, so its mode comes last.
     directories.sort_by(|(_, a), (_, b)| b.name.cmp(&a.name));
+    check_unpack_cancelled(cancelled)?;
     for (mut dir, landed) in directories {
+        check_unpack_cancelled(cancelled)?;
         let target = if landed.name.as_os_str().is_empty() {
             dest.to_path_buf()
         } else {
@@ -415,8 +420,9 @@ fn land<R: Read>(
     owner: Option<&UnpackOwner>,
     refuse: &Refusal<'_>,
     report: Option<&mut UnpackReport>,
+    cancelled: Option<&AtomicBool>,
 ) -> BoxliteResult<()> {
-    extract_from_reader(&mut *reader, dest, opts, owner, refuse, report)?;
+    extract_from_reader(&mut *reader, dest, opts, owner, refuse, report, cancelled)?;
     // Extraction can finish before the byte stream ends: tar-rs stops at the
     // archive end marker. Drain the raw stream so a terminal producer error
     // cannot become success.
@@ -916,11 +922,44 @@ fn sanitize_entry_path(path: &Path) -> Option<PathBuf> {
 struct PipeReader {
     rx: mpsc::Receiver<io::Result<Vec<u8>>>,
     pending: Option<(Vec<u8>, usize)>,
+    cancelled: Arc<AtomicBool>,
+}
+
+struct CancelUnpackOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelUnpackOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+fn unpack_cancelled_io_error() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::ConnectionAborted,
+        "archive extraction cancelled",
+    )
+}
+
+fn check_unpack_cancelled(cancelled: Option<&AtomicBool>) -> BoxliteResult<()> {
+    if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Err(copy_unpack_error(unpack_cancelled_io_error()));
+    }
+    Ok(())
+}
+
+impl PipeReader {
+    fn check_cancelled(&self) -> io::Result<()> {
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err(unpack_cancelled_io_error());
+        }
+        Ok(())
+    }
 }
 
 impl Read for PipeReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         loop {
+            self.check_cancelled()?;
             if let Some((data, pos)) = &mut self.pending {
                 let remaining = &data[*pos..];
                 let n = remaining.len().min(buf.len());
@@ -931,7 +970,9 @@ impl Read for PipeReader {
                 }
                 return Ok(n);
             }
-            match self.rx.blocking_recv() {
+            let received = self.rx.blocking_recv();
+            self.check_cancelled()?;
+            match received {
                 Some(Ok(data)) => {
                     if data.is_empty() {
                         continue;
@@ -987,6 +1028,10 @@ where
             }
         }
     });
+    // Set cancellation before dropping the forwarder, so the blocking
+    // extractor stops even when its reader has already buffered archive data.
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let _cancel_on_drop = CancelUnpackOnDrop(Arc::clone(&cancelled));
     let unpack = tokio::task::spawn_blocking(move || {
         let owner = owner
             .map(|(rootfs, uid, gid)| {
@@ -999,7 +1044,12 @@ where
             })
             .transpose()
             .map_err(copy_unpack_error)?;
-        let mut reader = PipeReader { rx, pending: None };
+        let cancel_flag = Arc::clone(&cancelled);
+        let mut reader = PipeReader {
+            rx,
+            pending: None,
+            cancelled,
+        };
         let mut report = UnpackReport::default();
         land(
             &mut reader,
@@ -1008,6 +1058,7 @@ where
             owner.as_ref(),
             &refuse,
             Some(&mut report),
+            Some(&cancel_flag),
         )?;
         Ok(report)
     });
@@ -2008,6 +2059,7 @@ mod tests {
             &uc(false, true, true),
             None,
             &|_| Ok(()),
+            None,
             None,
         )
         .unwrap();

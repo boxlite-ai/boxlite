@@ -38,6 +38,32 @@ describe('BoxService DTO conversion', () => {
     return service
   }
 
+  it('uses state-event activity without reading Redis or PostgreSQL', async () => {
+    const box = new Box('us', 'data-loader')
+    const updatedAt = new Date('2026-12-05T00:00:00Z')
+    box.updatedAt = updatedAt
+    const boxActivityService = { getLastActivityAt: jest.fn().mockResolvedValue(null) }
+    const service = createService(boxActivityService)
+
+    const dto = await service.toBoxDto(box, { lastActivityAt: updatedAt })
+
+    expect(dto.lastActivityAt).toBe(updatedAt.toISOString())
+    expect(boxActivityService.getLastActivityAt).not.toHaveBeenCalled()
+  })
+
+  it('can skip both external metadata reads for create orchestration', async () => {
+    const box = new Box('us', 'data-loader')
+    box.updatedAt = new Date('2026-12-05T00:00:00Z')
+    const boxActivityService = { getLastActivityAt: jest.fn() }
+    const imagePreparationService = { preparingImage: jest.fn() }
+    const service = createService(boxActivityService, { imagePreparationService })
+
+    await service.toBoxDto(box, { lastActivityAt: box.updatedAt, preparingImage: false })
+
+    expect(boxActivityService.getLastActivityAt).not.toHaveBeenCalled()
+    expect(imagePreparationService.preparingImage).not.toHaveBeenCalled()
+  })
+
   it('serves a box without its last activity when the activity read fails', async () => {
     const box = new Box('us', 'data-loader')
     const service = createService({ getLastActivityAt: jest.fn().mockRejectedValue(activityFailure) })

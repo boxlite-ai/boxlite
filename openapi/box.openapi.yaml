@@ -1722,6 +1722,11 @@ paths:
         "400": {$ref: "#/components/responses/AgentBadRequest"}
         "401": {$ref: "#/components/responses/AgentUnauthorized"}
         "404": {$ref: "#/components/responses/AgentNotFound"}
+        "409": {$ref: "#/components/responses/AgentConflict"}
+        "410": {$ref: "#/components/responses/AgentSessionReaped"}
+        "413": {$ref: "#/components/responses/AgentRequestTooLarge"}
+        "422": {$ref: "#/components/responses/AgentUnprocessable"}
+        "500": {$ref: "#/components/responses/AgentInternal"}
         "503": {$ref: "#/components/responses/AgentUnavailable"}
 
   /{prefix}/boxes/{box_id}/agents/{agent_id}:
@@ -1744,6 +1749,10 @@ paths:
         "400": {$ref: "#/components/responses/AgentBadRequest"}
         "401": {$ref: "#/components/responses/AgentUnauthorized"}
         "404": {$ref: "#/components/responses/AgentNotFound"}
+        "409": {$ref: "#/components/responses/AgentConflict"}
+        "410": {$ref: "#/components/responses/AgentSessionReaped"}
+        "422": {$ref: "#/components/responses/AgentUnprocessable"}
+        "500": {$ref: "#/components/responses/AgentInternal"}
         "503": {$ref: "#/components/responses/AgentUnavailable"}
 
   /{prefix}/boxes/{box_id}/agents/{agent_id}/close:
@@ -1770,6 +1779,10 @@ paths:
         "401": {$ref: "#/components/responses/AgentUnauthorized"}
         "404": {$ref: "#/components/responses/AgentNotFound"}
         "409": {$ref: "#/components/responses/AgentConflict"}
+        "410": {$ref: "#/components/responses/AgentSessionReaped"}
+        "413": {$ref: "#/components/responses/AgentRequestTooLarge"}
+        "422": {$ref: "#/components/responses/AgentUnprocessable"}
+        "500": {$ref: "#/components/responses/AgentInternal"}
         "503": {$ref: "#/components/responses/AgentUnavailable"}
 
   /{prefix}/boxes/{box_id}/agents/{agent_id}/turns:
@@ -1805,7 +1818,11 @@ paths:
         "401": {$ref: "#/components/responses/AgentUnauthorized"}
         "404": {$ref: "#/components/responses/AgentNotFound"}
         "409": {$ref: "#/components/responses/AgentConflict"}
+        "410": {$ref: "#/components/responses/AgentSessionReaped"}
+        "413": {$ref: "#/components/responses/AgentRequestTooLarge"}
+        "422": {$ref: "#/components/responses/AgentUnprocessable"}
         "429": {$ref: "#/components/responses/AgentExhausted"}
+        "500": {$ref: "#/components/responses/AgentInternal"}
         "503": {$ref: "#/components/responses/AgentUnavailable"}
 
   /{prefix}/boxes/{box_id}/agents/{agent_id}/events:
@@ -1836,6 +1853,10 @@ paths:
         "400": {$ref: "#/components/responses/AgentBadRequest"}
         "401": {$ref: "#/components/responses/AgentUnauthorized"}
         "404": {$ref: "#/components/responses/AgentNotFound"}
+        "409": {$ref: "#/components/responses/AgentConflict"}
+        "410": {$ref: "#/components/responses/AgentSessionReaped"}
+        "422": {$ref: "#/components/responses/AgentUnprocessable"}
+        "500": {$ref: "#/components/responses/AgentInternal"}
         "503": {$ref: "#/components/responses/AgentUnavailable"}
 
   /{prefix}/boxes/{box_id}/agents/{agent_id}/requests/{request_id}/respond:
@@ -1867,6 +1888,10 @@ paths:
         "401": {$ref: "#/components/responses/AgentUnauthorized"}
         "404": {$ref: "#/components/responses/AgentNotFound"}
         "409": {$ref: "#/components/responses/AgentConflict"}
+        "410": {$ref: "#/components/responses/AgentSessionReaped"}
+        "413": {$ref: "#/components/responses/AgentRequestTooLarge"}
+        "422": {$ref: "#/components/responses/AgentUnprocessable"}
+        "500": {$ref: "#/components/responses/AgentInternal"}
         "503": {$ref: "#/components/responses/AgentUnavailable"}
 
   /{prefix}/boxes/{box_id}/agents/{agent_id}/turns/{turn_id}/steer:
@@ -1898,7 +1923,11 @@ paths:
         "401": {$ref: "#/components/responses/AgentUnauthorized"}
         "404": {$ref: "#/components/responses/AgentNotFound"}
         "409": {$ref: "#/components/responses/AgentConflict"}
+        "410": {$ref: "#/components/responses/AgentSessionReaped"}
+        "413": {$ref: "#/components/responses/AgentRequestTooLarge"}
+        "422": {$ref: "#/components/responses/AgentUnprocessable"}
         "429": {$ref: "#/components/responses/AgentExhausted"}
+        "500": {$ref: "#/components/responses/AgentInternal"}
         "503": {$ref: "#/components/responses/AgentUnavailable"}
 
   /{prefix}/boxes/{box_id}/agents/{agent_id}/turns/{turn_id}/interrupt:
@@ -1926,6 +1955,10 @@ paths:
         "401": {$ref: "#/components/responses/AgentUnauthorized"}
         "404": {$ref: "#/components/responses/AgentNotFound"}
         "409": {$ref: "#/components/responses/AgentConflict"}
+        "410": {$ref: "#/components/responses/AgentSessionReaped"}
+        "413": {$ref: "#/components/responses/AgentRequestTooLarge"}
+        "422": {$ref: "#/components/responses/AgentUnprocessable"}
+        "500": {$ref: "#/components/responses/AgentInternal"}
         "503": {$ref: "#/components/responses/AgentUnavailable"}
 
   /{prefix}/boxes/{box_id}/agents/{agent_id}/turns/{turn_id}:
@@ -1949,6 +1982,10 @@ paths:
         "400": {$ref: "#/components/responses/AgentBadRequest"}
         "401": {$ref: "#/components/responses/AgentUnauthorized"}
         "404": {$ref: "#/components/responses/AgentNotFound"}
+        "409": {$ref: "#/components/responses/AgentConflict"}
+        "410": {$ref: "#/components/responses/AgentSessionReaped"}
+        "422": {$ref: "#/components/responses/AgentUnprocessable"}
+        "500": {$ref: "#/components/responses/AgentInternal"}
         "503": {$ref: "#/components/responses/AgentUnavailable"}
 
 
@@ -2743,13 +2780,13 @@ components:
   # -------------------------------------------------------------------------
   responses:
     AgentCloseBadRequest:
-      description: Invalid argument or unsupported close operation
+      description: Invalid argument or an operation or option unsupported by the adapter
       content:
         application/json:
           schema: {$ref: "#/components/schemas/ErrorResponse"}
           examples:
             unsupported:
-              value: {error: {message: "agent.close is not supported", type: UnsupportedError, code: unsupported, request_id: req_1}}
+              value: {error: {message: "agent.close option idempotency_key is not supported by OpenCode 2.2", type: UnsupportedError, code: unsupported, request_id: req_1}}
 
     AgentBadRequest:
       description: Invalid argument or unsupported operation
@@ -2781,12 +2818,44 @@ components:
           schema: {$ref: "#/components/schemas/ErrorResponse"}
           example: {error: {message: "invalid agent state", type: InvalidStateError, code: invalid_state, request_id: req_1}}
 
+    AgentRequestTooLarge:
+      description: Agent request body exceeds the 2 MiB Runner limit
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/ErrorResponse"}
+          example: {error: {message: "http: request body too large", type: ResourceExhaustedError, code: resource_exhausted, request_id: req_1}}
+
     AgentExhausted:
       description: Native queue or steering capacity exhausted
       content:
         application/json:
           schema: {$ref: "#/components/schemas/ErrorResponse"}
           example: {error: {message: "queue full", type: ResourceExhaustedError, code: resource_exhausted, request_id: req_1}}
+
+    AgentSessionReaped:
+      description: The agent session has been reaped; this does not indicate an expired event cursor.
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/ErrorResponse"}
+          example: {error: {message: "agent session has been reaped", type: SessionReapedError, code: session_reaped, request_id: req_1}}
+
+    AgentUnprocessable:
+      description: A core image or execution error occurred; idempotency-key conflicts do not use this response.
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/ErrorResponse"}
+          examples:
+            image:
+              value: {error: {message: "image unavailable", type: ImageError, code: image_pull_failed, request_id: req_1}}
+            execution:
+              value: {error: {message: "execution failed", type: ExecutionError, code: execution_failed, request_id: req_1}}
+
+    AgentInternal:
+      description: An internal runtime or storage error occurred.
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/ErrorResponse"}
+          example: {error: {message: "internal error", type: InternalError, code: internal, request_id: req_1}}
 
     AgentUnavailable:
       description: Agent unreachable or stop unconfirmed
@@ -3516,9 +3585,9 @@ components:
           maximum: 255
           multipleOf: 0.001
           description: |
-            Configured CPU allocation. Fractional values use ceil(cpus) guest vCPUs
-            and an aggregate bandwidth quota on the Linux execution host;
-            integers retain existing topology behavior.
+            Configured CPU allocation. The guest sees ceil(cpus) vCPUs. Fractional
+            values require Linux with the jailer enabled on the execution host.
+            The Linux jailer attempts a host CPU quota for all allocations.
             This reports configuration, not a reservation or proof of enforcement.
           example: 1.5
         memory_mib:
@@ -3738,13 +3807,12 @@ components:
           multipleOf: 0.001
           description: |
             Creation-only CPU allocation; omitted values retain the server default.
-            Integers (including 2.0) configure vCPU topology without an additional bandwidth quota.
-            Fractional values use ceil(cpus) guest vCPUs and require a Linux execution host,
-            the jailer, and a writable cgroup v2 CPU quota with a 100 ms period.
-            These host requirements apply to the server; a macOS REST client can request
-            fractional CPUs from a supporting Linux server.
-            Quota-write errors prevent startup; cgroup joining remains best-effort,
-            so membership failure can leave a running Box without enforcement.
+            The guest sees ceil(cpus) vCPUs. Fractional values require Linux with
+            the jailer enabled on the execution host. A macOS REST client can
+            request them from a supporting Linux server.
+            The Linux jailer attempts a cgroup v2 host CPU quota with a 100 ms period
+            for all allocations. Quota write failures allow startup. Default and
+            integer allocations skip the host quota when the jailer is disabled.
             Clients POST directly without a CPU capability probe and verify that successful
             fractional responses report exactly the requested cpus; they never retry by rounding
             or dropping it. Integer request JSON remains integral for older servers.

@@ -49,6 +49,8 @@ import {
 } from '../../runner-registration.ts'
 import { runnerLogPolicy } from '../../runner-log-service.ts'
 import { renderPolicyScripts, renderUnitEnvironmentPolicyScripts } from '../../runner-upgrade.ts'
+import { renderStagedCodexPolicy } from '../../runner-codex.ts'
+import { renderStagedOpenCodePolicy } from '../../runner-opencode.ts'
 import { thpDeployment } from '../../runner-thp.ts'
 import { REGISTRY_PROXY_HOST_VARIABLE } from '../../registry-proxy.ts'
 import { splitSecretRef } from './secret-env.ts'
@@ -820,6 +822,12 @@ fi
       )
       return [zone, { enrolledResources, unitEnvResources }] as const
     }))
+    const agentPolicies = $app.stage === 'dev' && request.binary.transport === 'gcs'
+      ? [
+          { name: 'opencode', ...renderStagedOpenCodePolicy(artifactsBucket) },
+          { name: 'codex', ...renderStagedCodexPolicy(artifactsBucket) },
+        ]
+      : null
     let previousBatch: any
     for (const batch of runnerPolicyBatches({ app: $app.name, stage: $app.stage }, assignments, host => host.zone)) {
       const { enrolledResources, unitEnvResources } = resourcesByZone.get(batch.zone)!
@@ -874,6 +882,19 @@ fi
                 },
               }] }],
             }]),
+            ...(agentPolicies ?? []).map(policy => ({
+              id: `runner-${policy.name}`,
+              mode: 'ENFORCEMENT',
+              resourceGroups: [{
+                resources: [{
+                  id: `install-${policy.name}`,
+                  exec: {
+                    validate: { interpreter: 'NONE', script: policy.validate },
+                    enforce: { interpreter: 'NONE', script: policy.enforce },
+                  },
+                }],
+              }],
+            })),
             ...(request.deploySecretFetch
               ? []
               : [

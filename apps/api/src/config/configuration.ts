@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { legalConfig } from './legal-config'
 import { turnstileConfig } from './turnstile-config'
 import { parseFilestoreInstances } from './filestore-instances'
 import { checkpointConfig } from './checkpoint-config'
@@ -64,7 +65,19 @@ function optionalCount(value: string | undefined, name: string, minimum: number)
   return parsed
 }
 
-function databasePool(): { max: number; min: number; idleTimeoutMillis: number } {
+function redisPingInterval(): number {
+  const name = 'REDIS_PING_INTERVAL_MS'
+  const interval = optionalCount(process.env[name], name, 0) ?? 0
+  if (interval > 2_147_483_647) throw new Error(`${name} exceeds the Node.js timer limit`)
+  return interval
+}
+
+function databasePool(): {
+  max: number
+  min: number
+  idleTimeoutMillis: number
+  warmup: { enabled: boolean }
+} {
   const max = optionalCount(process.env.DB_POOL_MAX, 'DB_POOL_MAX', 1)
   // The floor stays 0 unless a deployment opts in: stages on small tiers
   // (a 25-50 connection default) cannot afford an accidental 20-connection
@@ -80,12 +93,18 @@ function databasePool(): { max: number; min: number; idleTimeoutMillis: number }
   if (idleTimeoutMillis > 2_147_483_647) {
     throw new Error('DB_POOL_IDLE_TIMEOUT_MS exceeds the Node.js timer limit')
   }
+  const enabled = process.env.DB_POOL_AGGRESSIVE_WARMUP_ENABLED !== 'false'
   return {
     max: effectiveMax,
-    min: Math.min(min, effectiveMax),
+    // pg-pool evicts an idle client only while the pool holds more than the
+    // floor, so a floor at the ceiling is what keeps every connection open.
+    min: enabled ? effectiveMax : Math.min(min, effectiveMax),
     idleTimeoutMillis,
+    warmup: { enabled },
   }
 }
+
+export type DatabasePoolSettings = ReturnType<typeof databasePool>
 
 function organizationInvitationTtlSeconds(): number {
   const name = 'ORGANIZATION_INVITATION_TTL_SECONDS'
@@ -697,6 +716,7 @@ function ciWorkerResources() {
 
 const configuration = {
   turnstile: turnstileConfig(),
+  legal: legalConfig(),
   checkpoint: checkpointConfig(),
   customDomains: customDomainConfig(),
   cloudApps: cloudAppConfig(),
@@ -727,6 +747,13 @@ const configuration = {
     username: process.env.REDIS_USERNAME,
     password: process.env.REDIS_PASSWORD,
     tls: process.env.REDIS_TLS === 'true' ? {} : undefined,
+    // Application-level keepalive ping, off by default: kernel TCP keepalive
+    // (see getRedisConfig) already keeps LB/NAT flows alive and surfaces
+    // half-open connections. Enabling this adds one PING per instance per
+    // interval for liveness visibility in structured logs. Do not enable in
+    // tests or with skipConnections=true: a ping on a lazy client triggers a
+    // real connect.
+    pingIntervalMs: redisPingInterval(),
   },
   posthog: {
     apiKey: process.env.POSTHOG_API_KEY,
@@ -793,12 +820,6 @@ const configuration = {
     // Which object store backs volume buckets. Must match the runner's
     // VOLUME_STORAGE_BACKEND: the API creates the bucket the runner mounts.
     storageBackend: process.env.VOLUME_STORAGE_BACKEND || 's3',
-    // Rollout switches for the cloud mount-option API surface. They default
-    // off so an API deployed before its Runner fleet does not advertise
-    // readOnly/typed mounts. Turn them on per environment after the fleet is
-    // ready; the same values gate create admission below.
-    readOnlyEnabled: process.env.VOLUME_READ_ONLY_ENABLED === 'true',
-    typedMountsEnabled: process.env.TYPED_MOUNTS_ENABLED === 'true',
     // Filestore is a GCP deployment feature. The deployment turns it off on
     // other clouds; local APIs default to enabled so an explicit instance list
     // keeps working without hosted deployment metadata.
@@ -877,7 +898,7 @@ const configuration = {
   cronTimeZone: process.env.CRON_TIMEZONE,
   maxConcurrentBackupsPerRunner: parseInt(process.env.MAX_CONCURRENT_BACKUPS_PER_RUNNER || '6', 10),
   webhook: {
-    authToken: process.env.SVIX_AUTH_TOKEN,
+    authToken: process.env.SVIX_AUTH_TOKEN?.trim(),
     serverUrl: process.env.SVIX_SERVER_URL,
   },
   healthCheck: {
@@ -885,6 +906,17 @@ const configuration = {
   },
   billing: {
     apiKey: process.env.BILLING_API_KEY,
+  },
+  boxCreationQuota: {
+    redisEnabled: process.env.BOX_CREATION_QUOTA_REDIS_ENABLED !== 'false',
+  },
+  boxCreationSpeculativeCreate: {
+    enabled: process.env.BOX_CREATION_SPECULATIVE_CREATE_ENABLED !== 'false',
+    inflightLimit: requiredCount(
+      process.env.BOX_CREATION_SPECULATIVE_INFLIGHT_LIMIT,
+      100,
+      'BOX_CREATION_SPECULATIVE_INFLIGHT_LIMIT',
+    ),
   },
   organizationBoxDefaultLimitedNetworkEgress: process.env.ORGANIZATION_BOX_DEFAULT_LIMITED_NETWORK_EGRESS === 'true',
   pylonAppId: process.env.PYLON_APP_ID,
@@ -1020,7 +1052,7 @@ const configuration = {
   requirePaymentMethod: process.env.REQUIRE_PAYMENT_METHOD === 'true',
   apiKey: {
     prefix: process.env.API_KEY_PREFIX || 'blk',
-    validationCacheTtlSeconds: parseInt(process.env.API_KEY_VALIDATION_CACHE_TTL_SECONDS || '10', 10),
+    validationCacheTtlSeconds: parseInt(process.env.API_KEY_VALIDATION_CACHE_TTL_SECONDS || '10800', 10),
     userCacheTtlSeconds: parseInt(process.env.API_KEY_USER_CACHE_TTL_SECONDS || '60', 10),
   },
   runnerAuthCache: {
@@ -1028,6 +1060,9 @@ const configuration = {
   },
   apiModuleCache: {
     enabled: process.env.ENABLE_API_MODULE_CACHE !== 'false',
+  },
+  runnerDirectCreate: {
+    enabled: process.env.RUNNER_DIRECT_CREATE_ENABLED !== 'false',
   },
   runnerHealthTimeout: parseInt(process.env.RUNNER_HEALTH_TIMEOUT_SECONDS || '3', 10),
   warmPool: {

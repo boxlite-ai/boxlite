@@ -29,7 +29,11 @@ func TestPulledImageIsReadAfterTheBoxStarts(t *testing.T) {
 		t.Fatalf("parse client.go: %v", err)
 	}
 
-	for _, method := range []string{"Create", "Start"} {
+	create := findMethod(parsed, "Client", "Create")
+	if create == nil || positionOfSelfCall(create, "createWithMounts") == token.NoPos {
+		t.Fatal("Client.Create must delegate to the checked creation path")
+	}
+	for _, method := range []string{"createWithMounts", "Start"} {
 		fn := findMethod(parsed, "Client", method)
 		if fn == nil {
 			t.Fatalf("Client.%s not found in client.go; update this guard if it was renamed", method)

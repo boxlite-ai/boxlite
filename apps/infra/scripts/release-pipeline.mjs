@@ -139,25 +139,37 @@ export class ReleasePipeline {
   }
 }
 
-const runButton = (repo, runId, label) => ({
+const linkButton = (url, label) => ({
   type: 'actions',
   elements: [
     {
       type: 'button',
       style: 'primary',
       text: { type: 'plain_text', text: label },
-      url: 'https://github.com/' + repository(repo) + '/actions/runs/' + id(Number(runId)),
+      url,
     },
   ],
 })
 
+const runButton = (repo, runId, label) =>
+  linkButton('https://github.com/' + repository(repo) + '/actions/runs/' + id(Number(runId)), label)
+
 export const releaseReport = ({ repo, tag, runId, results }) => {
   const release = VERSION.test(tag) ? tag : '(invalid release tag)'
+  const labels = {
+    reuse: 'Restore Linux x64 and Runner',
+    'reuse-other': 'Restore Linux arm64 and macOS',
+  }
+  const publication = {
+    attach: 'Draft attachments', pypi: 'PyPI', npm: 'npm', 'tag-go-module': 'Go module tag',
+    finalize: 'GitHub Release', publish_crates: 'crates.io',
+  }
+  const separate = new Set(['resolve', 'publish', 'publish-runner', 'distribution', 'dev', 'e2e-override', ...Object.keys(publication)])
   const rows = [
-    ['Release ref', results.resolve?.result],
+    [results.resolve?.outputs?.version_failed === 'true' ? 'Version check' : 'Release ref', results.resolve?.result],
     ...Object.entries(results)
-      .filter(([job]) => job.startsWith('build-') || job.startsWith('package-'))
-      .map(([job, outcome]) => [job, outcome.result]),
+      .filter(([job]) => !separate.has(job))
+      .map(([job, outcome]) => [labels[job] ?? job, outcome.result]),
     ['Image publication', results.publish?.result],
     ...(results['publish-runner'] ? [['Runner publication', results['publish-runner'].result]] : []),
     ['Release assets', results.distribution?.result],
@@ -169,14 +181,11 @@ export const releaseReport = ({ repo, tag, runId, results }) => {
     if (e2e) rows.push(['E2E cloud', waiver === 'success' ? 'dev E2E 失败，已人工豁免 (dev E2E failed, manually waived)' : e2e])
     if (waiver && waiver !== 'skipped') rows.push(['E2E waiver', waiver])
   }
-  for (const [job, label] of Object.entries({
-    attach: 'Draft attachments', pypi: 'PyPI', npm: 'npm', 'tag-go-module': 'Go module tag',
-    finalize: 'GitHub Release', publish_crates: 'crates.io',
-  })) {
+  for (const [job, label] of Object.entries(publication)) {
     if (results[job]) rows.push([label, results[job].result])
   }
-  const stopped = rows.find(([, result]) => ['failure', 'cancelled'].includes(result)) ??
-    rows.find(([, result]) => result !== 'success')
+  const stopped = rows.find(([, result]) => result === 'failure') ??
+    rows.find(([, result]) => result === 'cancelled')
   const phase = stopped?.[0] ?? 'Release'
   const title = release + ': ' + phase + ' — ' + (stopped?.[1] ?? 'stopped')
   const blocks = [
@@ -265,6 +274,31 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
       })
       if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, report.summary)
       await sendRunSlack(report)
+    } else if (['draft-created', 'version-failed', 'tag-failed', 'started'].includes(process.argv[2])) {
+      const { TAG, MERGE_SHA, DRAFT_URL, GITHUB_RUN_ID, GITHUB_REPOSITORY } = process.env
+      const notice = process.argv[2]
+      let title = 'Release PR version check failed'
+      const details = []
+      let actions = runButton(GITHUB_REPOSITORY, GITHUB_RUN_ID, 'View run logs')
+      if (notice === 'draft-created') {
+        if (!VERSION.test(TAG) || !DRAFT_URL?.startsWith('https://github.com/' + repository(GITHUB_REPOSITORY) + '/releases/')) {
+          throw new Error('Expected the created GitHub release URL and a stable tag')
+        }
+        title = TAG + ' tag pushed · draft release created'
+        actions = linkButton(DRAFT_URL, 'View draft release')
+      } else if (notice === 'tag-failed') {
+        if (!VERSION.test(TAG) || !/^[a-f0-9]{40}$/.test(MERGE_SHA)) throw new Error('Expected a verified tag and merge SHA')
+        title = TAG + ' tag creation failed'
+        details.push({ type: 'section', text: { type: 'plain_text', text: 'Expected merge commit: ' + MERGE_SHA } })
+      } else if (notice === 'started') {
+        if (!VERSION.test(TAG)) throw new Error('Expected a verified release tag')
+        title = TAG + ' version verified · mbuild-release started'
+        actions = runButton(GITHUB_REPOSITORY, GITHUB_RUN_ID, 'View run')
+      }
+      await sendRunSlack({
+        environment: 'release', phase: title,
+        payload: { text: title, blocks: [{ type: 'header', text: { type: 'plain_text', text: title } }, ...details, actions] },
+      })
     } else if (process.argv[2] === 'result') {
       const {
         DEPLOY_ENVIRONMENT: environment,
@@ -287,7 +321,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
         },
       })
     } else if (process.argv[2] === 'override-request') {
-      const { TAG, SHA, EVIDENCE_ID, DEPLOYMENT_ATTEMPT, FAILURE_JOB_ID, GITHUB_REPOSITORY, GITHUB_RUN_ID } = process.env
+      const { TAG, SHA, EVIDENCE_ID, E2E_ATTEMPT, FAILURE_JOB_ID, GITHUB_REPOSITORY, GITHUB_RUN_ID } = process.env
       const title = TAG + ': dev E2E failed · release review required'
       const actions = runButton(GITHUB_REPOSITORY, GITHUB_RUN_ID, 'Review E2E waiver')
       const review = actions.elements[0]
@@ -296,7 +330,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
         url: review.url + '/job/' + id(Number(FAILURE_JOB_ID)),
       })
       const instruction = [
-        TAG + ' at ' + SHA + ' · attempt ' + DEPLOYMENT_ATTEMPT,
+        TAG + ' at ' + SHA + ' · attempt ' + E2E_ATTEMPT,
         'Failure evidence: ' + review.url + '/artifacts/' + id(Number(EVIDENCE_ID)),
         'E2E logs: ' + actions.elements[0].url,
         'Open Review deployments → release-e2e-override, enter your reason and approve.',
@@ -329,7 +363,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
         tag: process.env.TAG,
         token: process.env.GH_TOKEN,
       }).waitForAssets()
-    } else throw new Error('Expected assets, approval, result or report')
+    } else throw new Error('Unknown release pipeline command')
   } catch (error) {
     console.error(error instanceof Error ? error.message : 'Release pipeline failed')
     process.exitCode = 1

@@ -12,7 +12,7 @@ import { Json, LeaseLost, StateConflict, StateCorrupt } from '../state/database'
 import { ExecutionLease, ListenerState } from '../state/store'
 import { SqliteStateDatabase } from '../state/sqlite'
 import { ConfirmedWorkerAbsent, ConfirmedWorkerCreationRejected, WorkerState } from '../worker'
-import { ExecutionJournal } from './journal'
+import { AllocationRow, ExecutionJournal } from './journal'
 import { ExecutionScope } from './model'
 import { PoolBackend, WorkerPool } from './pool'
 import { WorkQueue } from './work-queue'
@@ -164,6 +164,73 @@ describe('CI shared worker lifecycle', () => {
     await pool.balanceScaleSets(lease, [target], limits, new AbortController().signal)
   }
   const reconcile = () => pool.balanceScaleSets(lease, [], limits, new AbortController().signal)
+  const withdraw = (row: AllocationRow) =>
+    journal.advance(lease, row.record.key, row.record.version, {
+      closing: true,
+      box: { phase: 'absent', id: null },
+      runner: { phase: 'absent', id: null },
+    })
+  it('does not recharge a canceled worker when a late reservation returns to the planner', async () => {
+    const report = jest.fn()
+    const queue = new WorkQueue(1, report)
+    const queued = new WorkerPool(journal, key, async () => backend, settings, observe, { queue, wake: () => {} })
+    const reserve = journal.reserve.bind(journal)
+    jest.spyOn(journal, 'reserve').mockImplementationOnce(async (...args) => {
+      const row = await reserve(...args)
+      if (!row) throw new Error('Expected a worker reservation to cancel')
+      queued.releaseSupply(await withdraw(row))
+      return row
+    })
+    const [check] = await state.read(['journal/format'], lease)
+    const delivery = { covered: 0, waitingForDispatch: true, offline: false }
+    const target = { id: 9, labels: ['boxlite'], held: 0, assigned: 1, check, delivery }
+    try {
+      await queued.balanceScaleSets(lease, [target], limits, new AbortController().signal)
+      expect([queued.chargedInSet(9), delivery.covered]).toEqual([0, 0])
+    } finally {
+      await queue.close()
+      await queued.close()
+    }
+    expect(report).not.toHaveBeenCalled()
+    expect(await journal.used(definition.organization)).toBe(0)
+    expect(backend.workers.create).not.toHaveBeenCalled()
+    expect(backend.runners).not.toHaveBeenCalled()
+  })
+  it('keeps sibling and peer charges when a stale worker snapshot follows duplicate release notifications', async () => {
+    const capacity = { limits: [{ domain: 'organization' as const, maximum: 3 }] }
+    const reserve = (scaleSet: number, label = 'boxlite') =>
+      journal.reserve(lease, key, null, capacity, { scaleSet, labels: [label] })
+    const first = await reserve(9)
+    if (!first) throw new Error('Expected the first slot in set 9')
+    await reserve(9)
+    await reserve(10, 'boxlite-1vcpu-1gbmem-10gbdisk')
+    const charges = () => [pool.chargedInSet(9), pool.chargedInSet(10)]
+    await reconcile()
+    expect(charges()).toEqual([2, 1])
+    expect(await journal.used(definition.organization)).toBe(3)
+
+    // Hold the final validation result after the read, before the planner publishes its snapshot.
+    const read = journal.workers.bind(journal)
+    const scope = journal.scope.bind(journal)
+    let atRelease: number[] | undefined
+    jest.spyOn(journal, 'workers').mockImplementationOnce(async (...args) => {
+      const page = await read(...args)
+      jest.spyOn(journal, 'scope').mockImplementationOnce(async (...args) => {
+        const snapshot = await scope(...args)
+        const absent = await withdraw(first)
+        pool.releaseSupply(absent)
+        pool.releaseSupply(absent)
+        atRelease = charges()
+        return snapshot
+      })
+      return page
+    })
+    await reconcile()
+    expect(await journal.used(definition.organization)).toBe(2)
+    expect({ atRelease, afterScan: charges() }).toEqual({ atRelease: [1, 1], afterScan: [1, 1] })
+    expect(backend.workers.create).not.toHaveBeenCalled()
+    expect(backend.runners).not.toHaveBeenCalled()
+  })
   it('reserves 32 confirmed jobs in one pass when the BoxLite account has 32 free slots', async () => {
     const [proof] = await state.read(['journal/format'], lease)
     const target = {

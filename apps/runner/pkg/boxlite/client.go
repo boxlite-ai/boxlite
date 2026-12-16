@@ -61,8 +61,10 @@ type Client struct {
 	// the readiness probe reads a host binary (mountpoint) a dev machine may
 	// not have. nil means the real exec runs — every production path lands
 	// there because NewClient sets neither.
-	testMountRunner func(*exec.Cmd) error
-	testProbeRunner func(context.Context, string) (bool, error)
+	testMountRunner  func(*exec.Cmd) error
+	testProbeRunner  func(context.Context, string) (bool, error)
+	testAgentRoot    string // Local fixtures use the current UID instead of the host's root-owned releases.
+	testRemoveNewBox func(context.Context, string) error
 	// writeRecordSeam replaces the box volume mount record write when set —
 	// the same posture as testMountRunner replacing the mount exec: a test uses
 	// it to fail one specific record write without touching the filesystem.
@@ -464,6 +466,10 @@ func (c *Client) NestedVirtualizationEnabled() bool {
 // Create creates a new box (VM) from the given image and configuration.
 // Returns the box ID and runtime version.
 func (c *Client) Create(ctx context.Context, boxDto dto.CreateBoxDTO) (string, string, error) {
+	return c.createWithMounts(ctx, boxDto, nil)
+}
+
+func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, mounts *agentMounts) (string, string, error) {
 	parentCtx := ctx
 	ctx, prepareSpan := otel.Tracer("runner").Start(ctx, "box.create_prepare")
 	prepareSpan.SetAttributes(attribute.String("box_id", boxDto.Id))
@@ -474,6 +480,20 @@ func (c *Client) Create(ctx context.Context, boxDto dto.CreateBoxDTO) (string, s
 			prepareSpan.End()
 		}
 	}()
+	// Recovery already selected and checked the releases before destroying the old Box.
+	if mounts == nil {
+		_, span := otel.Tracer("runner").Start(ctx, "box.plan_agent_mounts")
+		span.SetAttributes(attribute.String("box_id", boxDto.Id))
+		plan, err := c.planAgentMounts(boxDto.Volumes)
+		if err != nil {
+			span.SetStatus(codes.Error, "agent mount planning failed")
+		}
+		span.End()
+		if err != nil {
+			return "", "", err
+		}
+		mounts = &plan
+	}
 	cpus, err := dto.CPUAllocation(boxDto.CpuQuota)
 	if err != nil {
 		return "", "", errdefs.ErrInvalidArgument.WithMessage(err.Error())
@@ -535,7 +555,14 @@ func (c *Client) Create(ctx context.Context, boxDto dto.CreateBoxDTO) (string, s
 		opts = append(opts, boxlite.WithDiskSize(int(boxDto.StorageQuota)))
 	}
 
-	for k, v := range boxDto.Env {
+	if mounts.bundle != "" {
+		opts = append(opts, mounts.bind())
+	}
+	env := boxDto.Env
+	if mounts.openCode != "" {
+		env = openCodeEnv(boxDto)
+	}
+	for k, v := range env {
 		opts = append(opts, boxlite.WithEnv(k, v))
 	}
 	for k, v := range boxRuntimeEnv(ctx, boxDto) {
@@ -657,8 +684,7 @@ func (c *Client) Create(ctx context.Context, boxDto dto.CreateBoxDTO) (string, s
 	// the host rebooted before the job was marked COMPLETED and the poller is
 	// replaying the still-IN_PROGRESS job), the core adopts it instead of
 	// failing with "already exists", which the API would surface as a 400.
-	// The created flag (new vs adopted) is irrelevant here: either way the box
-	// now exists locally and the job can proceed, so it is discarded.
+	// Only a newly allocated Box is known to have received this call's binds.
 	id, err := c.nativeBoxID(boxDto.Id)
 	if err != nil {
 		if len(volumeMounts) > 0 && hasFilestoreRef(boxDto.Volumes) {
@@ -667,6 +693,7 @@ func (c *Client) Create(ctx context.Context, boxDto dto.CreateBoxDTO) (string, s
 		return "", "", err
 	}
 	var bx *boxlite.Box
+	var created bool
 	if boxDto.RequireExisting || id != boxDto.Id {
 		bx, err = c.runtime.Get(ctx, id)
 	}
@@ -693,7 +720,25 @@ func (c *Client) Create(ctx context.Context, boxDto dto.CreateBoxDTO) (string, s
 		}
 		ctx, getOrCreateSpan := otel.Tracer("runner").Start(ctx, "box.get_or_create")
 		getOrCreateSpan.SetAttributes(attribute.String("box_id", boxDto.Id))
-		bx, _, err = c.runtime.GetOrCreate(ctx, boxDto.Image, opts...)
+		bx, created, err = c.runtime.GetOrCreate(ctx, boxDto.Image, opts...)
+		if err == nil && created && mounts.codex != "" {
+			if recordErr := recordCodexMount(mounts.root, bx.ID(), mounts.codex); recordErr != nil {
+				err = fmt.Errorf("record Codex bind: %w", recordErr)
+				remove := c.runtime.ForceRemove
+				if c.testRemoveNewBox != nil {
+					remove = c.testRemoveNewBox
+				}
+				removeErr := remove(ctx, bx.ID())
+				bx.Close()
+				if removeErr != nil && !boxlite.IsNotFound(removeErr) {
+					// The native Box may still reference these volumes.
+					getOrCreateSpan.RecordError(err)
+					getOrCreateSpan.SetStatus(codes.Error, "Codex bind rollback failed")
+					getOrCreateSpan.End()
+					return "", "", fmt.Errorf("%w; remove new Box: %w", err, removeErr)
+				}
+			}
+		}
 		if err != nil {
 			getOrCreateSpan.RecordError(err)
 			getOrCreateSpan.SetStatus(codes.Error, "GetOrCreate failed")
@@ -705,6 +750,13 @@ func (c *Client) Create(ctx context.Context, boxDto dto.CreateBoxDTO) (string, s
 			c.rollbackVolumeMountRecord(ctx, boxDto.Id, boxDto.Volumes, priorVolumeRecord)
 		}
 		return "", "", fmt.Errorf("failed to create box: %w", err)
+	}
+
+	// Failed rollback can leave a configured Box behind. Neither lookup path
+	// may start it or infer a trusted bind from the current host release.
+	if !created && mounts.codex != "" && !hasCodexReceipt(mounts.root, mounts.owner, bx.ID()) {
+		bx.Close()
+		return "", "", codexUnavailable()
 	}
 
 	c.mu.Lock()
@@ -867,9 +919,21 @@ func (c *Client) Destroy(ctx context.Context, boxId string) error {
 	if err != nil {
 		return err
 	}
+	root, _ := c.agentRoot()
 	for _, id := range ids {
+		// NativeTargets can contain a name. Resolve it before removal drops the mapping.
+		info, lookupErr := c.runtime.GetInfo(ctx, id)
+		if lookupErr != nil && !boxlite.IsNotFound(lookupErr) {
+			c.logger.WarnContext(ctx, "cannot resolve native ID for Codex receipt cleanup", "error", lookupErr)
+		}
 		if err := c.runtime.ForceRemove(ctx, id); err != nil && !boxlite.IsNotFound(err) {
 			return err
+		}
+		if info != nil {
+			id = info.ID
+		}
+		if err := os.Remove(codexReceipt(root, id)); err != nil && !os.IsNotExist(err) {
+			c.logger.WarnContext(ctx, "cannot remove Codex bind receipt", "error", err)
 		}
 	}
 

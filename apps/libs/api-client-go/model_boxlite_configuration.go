@@ -22,6 +22,7 @@ var _ MappedNullable = &BoxliteConfiguration{}
 // BoxliteConfiguration struct for BoxliteConfiguration
 type BoxliteConfiguration struct {
 	Turnstile *TurnstileConfig `json:"turnstile,omitempty"`
+	Legal *LegalConfig `json:"legal,omitempty"`
 	// BoxLite version
 	Version string `json:"version"`
 	// PostHog configuration
@@ -30,6 +31,8 @@ type BoxliteConfiguration struct {
 	Oidc OidcConfig `json:"oidc"`
 	// Whether linked accounts are enabled
 	LinkedAccountsEnabled bool `json:"linkedAccountsEnabled"`
+	// Whether webhooks are enabled on this deployment
+	WebhooksEnabled *bool `json:"webhooksEnabled,omitempty"`
 	// System announcements
 	Announcements map[string]Announcement `json:"announcements"`
 	// Pylon application ID
@@ -108,6 +111,38 @@ func (o *BoxliteConfiguration) HasTurnstile() bool {
 // SetTurnstile gets a reference to the given TurnstileConfig and assigns it to the Turnstile field.
 func (o *BoxliteConfiguration) SetTurnstile(v TurnstileConfig) {
 	o.Turnstile = &v
+}
+
+// GetLegal returns the Legal field value if set, zero value otherwise.
+func (o *BoxliteConfiguration) GetLegal() LegalConfig {
+	if o == nil || IsNil(o.Legal) {
+		var ret LegalConfig
+		return ret
+	}
+	return *o.Legal
+}
+
+// GetLegalOk returns a tuple with the Legal field value if set, nil otherwise
+// and a boolean to check if the value has been set.
+func (o *BoxliteConfiguration) GetLegalOk() (*LegalConfig, bool) {
+	if o == nil || IsNil(o.Legal) {
+		return nil, false
+	}
+	return o.Legal, true
+}
+
+// HasLegal returns a boolean if a field has been set.
+func (o *BoxliteConfiguration) HasLegal() bool {
+	if o != nil && !IsNil(o.Legal) {
+		return true
+	}
+
+	return false
+}
+
+// SetLegal gets a reference to the given LegalConfig and assigns it to the Legal field.
+func (o *BoxliteConfiguration) SetLegal(v LegalConfig) {
+	o.Legal = &v
 }
 
 // GetVersion returns the Version field value
@@ -212,6 +247,38 @@ func (o *BoxliteConfiguration) GetLinkedAccountsEnabledOk() (*bool, bool) {
 // SetLinkedAccountsEnabled sets field value
 func (o *BoxliteConfiguration) SetLinkedAccountsEnabled(v bool) {
 	o.LinkedAccountsEnabled = v
+}
+
+// GetWebhooksEnabled returns the WebhooksEnabled field value if set, zero value otherwise.
+func (o *BoxliteConfiguration) GetWebhooksEnabled() bool {
+	if o == nil || IsNil(o.WebhooksEnabled) {
+		var ret bool
+		return ret
+	}
+	return *o.WebhooksEnabled
+}
+
+// GetWebhooksEnabledOk returns a tuple with the WebhooksEnabled field value if set, nil otherwise
+// and a boolean to check if the value has been set.
+func (o *BoxliteConfiguration) GetWebhooksEnabledOk() (*bool, bool) {
+	if o == nil || IsNil(o.WebhooksEnabled) {
+		return nil, false
+	}
+	return o.WebhooksEnabled, true
+}
+
+// HasWebhooksEnabled returns a boolean if a field has been set.
+func (o *BoxliteConfiguration) HasWebhooksEnabled() bool {
+	if o != nil && !IsNil(o.WebhooksEnabled) {
+		return true
+	}
+
+	return false
+}
+
+// SetWebhooksEnabled gets a reference to the given bool and assigns it to the WebhooksEnabled field.
+func (o *BoxliteConfiguration) SetWebhooksEnabled(v bool) {
+	o.WebhooksEnabled = &v
 }
 
 // GetAnnouncements returns the Announcements field value
@@ -475,12 +542,18 @@ func (o BoxliteConfiguration) ToMap() (map[string]interface{}, error) {
 	if !IsNil(o.Turnstile) {
 		toSerialize["turnstile"] = o.Turnstile
 	}
+	if !IsNil(o.Legal) {
+		toSerialize["legal"] = o.Legal
+	}
 	toSerialize["version"] = o.Version
 	if !IsNil(o.Posthog) {
 		toSerialize["posthog"] = o.Posthog
 	}
 	toSerialize["oidc"] = o.Oidc
 	toSerialize["linkedAccountsEnabled"] = o.LinkedAccountsEnabled
+	if !IsNil(o.WebhooksEnabled) {
+		toSerialize["webhooksEnabled"] = o.WebhooksEnabled
+	}
 	toSerialize["announcements"] = o.Announcements
 	if !IsNil(o.PylonAppId) {
 		toSerialize["pylonAppId"] = o.PylonAppId
@@ -549,10 +622,12 @@ func (o *BoxliteConfiguration) UnmarshalJSON(data []byte) (err error) {
 
 	if err = json.Unmarshal(data, &additionalProperties); err == nil {
 		delete(additionalProperties, "turnstile")
+		delete(additionalProperties, "legal")
 		delete(additionalProperties, "version")
 		delete(additionalProperties, "posthog")
 		delete(additionalProperties, "oidc")
 		delete(additionalProperties, "linkedAccountsEnabled")
+		delete(additionalProperties, "webhooksEnabled")
 		delete(additionalProperties, "announcements")
 		delete(additionalProperties, "pylonAppId")
 		delete(additionalProperties, "proxyTemplateUrl")

@@ -43,7 +43,7 @@ use crate::{
     events::{Event, EventSender, RECHECK},
     virtio::{
         DeviceError, DeviceEvent, EventError, EventRegistrar, EventSource, MAX_QUEUES,
-        SnapshotSupport, SourceId, VirtioDevice, VirtioInterrupt, WorkerContext,
+        SnapshotError, SourceId, VirtioDevice, VirtioInterrupt, WorkerContext,
     },
 };
 
@@ -154,7 +154,7 @@ enum Delivery {
 struct Slot {
     id: u32,
     name: &'static str,
-    snapshot: SnapshotSupport,
+    can_pause: bool,
     device: Arc<Mutex<dyn VirtioDevice>>,
     interrupt: Arc<dyn VirtioInterrupt>,
     /// One bit per kicked queue, taken by the next pass.
@@ -417,17 +417,16 @@ impl WorkerRuntime for SharedRuntime {
         device: Arc<Mutex<dyn VirtioDevice>>,
         interrupt: Arc<dyn VirtioInterrupt>,
     ) -> SlotId {
-        let snapshot = device
+        let can_pause = device
             .lock()
             .expect("a virtio device lock is poisoned")
-            .spec()
-            .snapshot;
+            .supports_pause();
         let mut slots = lock(&self.shared.slots);
         let id = u32::try_from(slots.len()).expect("fewer than 2^32 virtio devices");
         slots.push(Arc::new(Slot {
             id,
             name,
-            snapshot,
+            can_pause,
             device,
             interrupt,
             kicks: AtomicU32::new(0),
@@ -553,8 +552,8 @@ impl WorkerRuntime for SharedRuntime {
         }
     }
 
-    fn pending_kicks(&self, slot: SlotId) -> u32 {
-        self.slot(slot).kicks.load(Ordering::SeqCst)
+    fn pending_kicks(&self, slot: SlotId) -> Result<u32, SnapshotError> {
+        Ok(self.slot(slot).kicks.load(Ordering::SeqCst))
     }
 
     #[cfg(test)]
@@ -625,7 +624,7 @@ impl WorkerRuntime for SharedRuntime {
         }
         let slots = self.shared.slots();
         for slot in &slots {
-            if slot.snapshot != SnapshotSupport::Stopped {
+            if !slot.can_pause {
                 return Err(PauseError::Unsupported { device: slot.name });
             }
         }
@@ -696,17 +695,38 @@ impl WorkerRuntime for SharedRuntime {
         // Pass 3: quiesce every device without holding any slot.state lock.
         for (idx, slot) in slots.iter().enumerate() {
             if let Err(error) = slot.quiesce() {
-                let reason = handle_device_hook_failure(&self.shared, slot, error);
+                let pause_error = match error {
+                    DeviceError::Unsupported(reason) => {
+                        tracing::warn!(
+                            device = slot.name,
+                            reason,
+                            "virtio device quiesce is unsupported"
+                        );
+                        PauseError::Unsupported { device: slot.name }
+                    }
+                    other => {
+                        let reason = handle_device_hook_failure(&self.shared, slot, other);
+                        PauseError::Device {
+                            device: slot.name,
+                            reason,
+                        }
+                    }
+                };
+                let mut rollback_error = None;
                 for prev in &slots[..idx] {
                     let skip = matches!(prev.lock().phase, Phase::Failed | Phase::Halted);
                     if !skip && let Err(resume_error) = prev.resume_device() {
-                        handle_device_hook_failure(&self.shared, prev, resume_error);
+                        let reason = handle_device_hook_failure(&self.shared, prev, resume_error);
+                        rollback_error.get_or_insert(PauseError::Device {
+                            device: prev.name,
+                            reason,
+                        });
                     }
                 }
                 rollback_paused_slots(&slots, &self.shared.waker);
-                return Err(PauseError::Device {
-                    device: slot.name,
-                    reason,
+                return Err(match (pause_error, rollback_error) {
+                    (PauseError::Unsupported { .. }, Some(rollback_err)) => rollback_err,
+                    (primary, _) => primary,
                 });
             }
         }
@@ -856,6 +876,12 @@ fn rollback_paused_slots(slots: &[Arc<Slot>], waker: &mio::Waker) {
 
 /// Classifies a `quiesce` or `resume` hook failure, updates slot phase, and
 /// emits `Event::DeviceFailed` on fatal errors. Caller must not hold `slot.state`.
+///
+/// `DeviceError::Unsupported` from `quiesce` is handled as non-fatal
+/// `PauseError::Unsupported` by [`SharedRuntime::pause`] before reaching this
+/// helper; `DeviceError::Unsupported` from `resume` (including rollback
+/// `resume`) is fatal here because the device was already quiesced and could
+/// not re-arm, so returning its slot to `Running` would violate device state.
 fn handle_device_hook_failure(shared: &Shared, slot: &Slot, error: DeviceError) -> &'static str {
     match error {
         DeviceError::NeedsReset(reason) => {

@@ -116,6 +116,13 @@ impl CompositeSandbox {
         }
         super::BwrapSandbox::new().wrap_command(ctx, cmd);
     }
+
+    pub(crate) async fn setup_async(&self, ctx: &SandboxContext<'_>) -> BoxliteResult<()> {
+        if self.bwrap_only {
+            return super::BwrapSandbox::new().setup_async(ctx).await;
+        }
+        self.setup(ctx)
+    }
 }
 
 // macOS doesn't use CompositeSandbox as PlatformSandbox.

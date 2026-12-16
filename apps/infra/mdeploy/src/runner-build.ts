@@ -50,6 +50,10 @@ import { run as mstage } from 'mstage/run'
 import { resolveScope } from 'mstage/scope'
 import { deployRoot } from './config.ts'
 import { spawnWith, type RunCommand } from './upgrade-runners.ts'
+import codex from '../runner-codex/codex.json' with { type: 'json' }
+import { CODEX_ARTIFACT } from '../stack/runner-codex.ts'
+import openCode from '../runner-opencode/opencode.json' with { type: 'json' }
+import { OPEN_CODE_ARTIFACT } from '../stack/runner-opencode.ts'
 import { gcpRunnerArtifactsBucket, readWorkspaceVersion, runnerArtifactsBucket } from '../stack/runner-binary.ts'
 
 export class RunnerBuildError extends Error {
@@ -65,6 +69,7 @@ const USAGE = [
   '',
   'Builds a runner from this checkout and stages it for its commit, so a deploy',
   'can install an unreleased change. The checkout must be clean.',
+  'GCP dev also stages the managed OpenCode and Codex archives.',
   '',
   '--check answers whether that commit is staged already and builds nothing:',
   '`staged=complete|absent` and `address=<prefix>` on stdout, for a caller that',
@@ -406,6 +411,50 @@ const projectOf = (scope: { project?: string | null }, stage: string): string =>
   return project
 }
 
+// The existing workflow runs runner:build for a missing artifact. Include both agents
+// in that check so a failed upload is retried even with a cached binary.
+const stageManagedAgent = ({
+  label, manifest,
+  destination,
+  checking,
+  run,
+  log,
+  makeWorkDirectory,
+  removeWorkDirectory,
+}: {
+  label: string
+  manifest: typeof openCode
+  destination: Destination
+  checking: boolean
+  run: RunCommand
+  log: (line: string) => void
+  makeWorkDirectory: () => string
+  removeWorkDirectory: (path: string) => void
+}): boolean => {
+  if (destination.publishedAlready() === 'complete') return true
+  if (checking) return false
+
+  const name = `${manifest.archiveSha256}.tar.gz`
+  const work = makeWorkDirectory()
+  try {
+    const archive = join(work, name)
+    must(run, 'timeout', [
+      '--kill-after=5s', '120s', 'curl',
+      '--fail', '--silent', '--show-error', '--location',
+      '--proto', '=https', '--proto-redir', '=https',
+      '--connect-timeout', '10', '--max-time', '90', '--max-filesize', '134217728',
+      '--retry', '2', '--output', archive, manifest.url,
+    ], `downloading ${label} ${manifest.version}`)
+    const sha256 = must(run, 'sha256sum', [archive], `checking the ${label} archive`).split(/\s/, 1)[0]
+    if (sha256 !== manifest.archiveSha256) throw new RunnerBuildError(`${label} archive SHA-256 mismatch`)
+    destination.put(name, archive)
+    log(`Staged verified ${label} ${manifest.version} at ${destination.address}/${name}`)
+    return true
+  } finally {
+    removeWorkDirectory(work)
+  }
+}
+
 export const buildRunner = async ({
   argv,
   environment = process.env,
@@ -502,13 +551,33 @@ export const buildRunner = async ({
    * address too, and a partial publication still throws from here — it is not a
    * state anything downstream can act on.
    */
+  const binaryStaged = destination.publishedAlready()
+  const agentsStaged = cloud !== 'gcp' || stage !== 'dev' || [
+    { label: 'OpenCode', manifest: openCode, artifact: OPEN_CODE_ARTIFACT },
+    { label: 'Codex', manifest: codex, artifact: CODEX_ARTIFACT },
+  ].every(({ label, manifest, artifact }) => stageManagedAgent({
+    label, manifest,
+    destination: gcpDestination({
+      run,
+      app: config.app,
+      stage,
+      project: projectOf(scope, stage),
+      prefix: artifact.prefix,
+      names: [artifact.name],
+    }),
+    checking,
+    run,
+    log,
+    makeWorkDirectory,
+    removeWorkDirectory,
+  }))
   if (checking) {
-    log(`staged=${destination.publishedAlready()}`)
+    log(`staged=${agentsStaged ? binaryStaged : 'absent'}`)
     log(`address=${destination.address}`)
     return 0
   }
 
-  if (destination.publishedAlready() === 'complete') {
+  if (binaryStaged === 'complete') {
     log(`${destination.address}/ is already published; leaving it untouched`)
     log(`RUNNER_ARTIFACT_SOURCE=build RUNNER_ARTIFACT_REF=${ref} npm run mdeploy -- --stage ${stage}`)
     return 0

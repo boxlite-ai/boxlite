@@ -21,7 +21,7 @@ use crate::{
     devices::console::ConsoleWorker,
     error::{Error, Result},
     events::{EventLoop, EventSender},
-    lifecycle::Lifecycle,
+    lifecycle::{Lifecycle, Nesting},
     memory::{GuestRam, ram_ranges},
     virtio::{
         DeviceContext,
@@ -107,7 +107,15 @@ impl Vm<boxlite_hypervisor::KvmVm> {
     /// block slot's `block_id` and disk geometry, while verifying that the
     /// underlying image bytes belong to the same checkpoint is the caller's
     /// responsibility (to avoid hashing multi-GiB images and to allow CoW
-    /// overlays).
+    /// overlays). A snapshot that holds a virtio-console port restores it, and
+    /// the port writes hvc0 output to
+    /// `console`, the same sink as COM1.
+    /// `config.network` must repeat the source's MAC over a fresh gvproxy
+    /// instance: gvproxy serves one VM, so the source's path refuses a second
+    /// connection.
+    /// `config.vsock` must repeat the source's CID and connect
+    /// mappings; its listen paths must be free, so a restore beside the running
+    /// source needs different ones.
     /// Import allocates and fills anonymous host RAM sized by the snapshot header's
     /// logical `ram_len`, so callers should check their memory budget before importing.
     ///
@@ -146,6 +154,7 @@ impl Vm<boxlite_hypervisor::KvmVm> {
             config,
             move || boxlite_hypervisor::KvmVm::from_prepared(prepared),
             true,
+            Nesting::Disabled,
             VirtioWorkers::new,
             move |ram, config| boot::prepare(ram, config, leaf).map(|setup| setup.boot_regs),
             |_, _, _, _| Ok(()),
@@ -167,6 +176,12 @@ impl Vm<boxlite_hypervisor::KvmVm> {
 
         config.validate()?;
         let prepared = boxlite_hypervisor::KvmVm::prepare()?;
+        let nesting = if config.nested_virtualization {
+            crate::cpu_features::check_nested_virtualization(prepared.supported_cpuid())
+                .map_err(Error::NestedVirtualization)?
+        } else {
+            Nesting::Disabled
+        };
         let (leaf, hotplug_window) = boot::preflight(&config, &prepared)?;
         let (writer, worker) =
             ConsoleWorker::spawn(console, DEFAULT_QUEUE_BYTES).map_err(Error::SpawnConsole)?;
@@ -174,6 +189,7 @@ impl Vm<boxlite_hypervisor::KvmVm> {
             config,
             move || boxlite_hypervisor::KvmVm::from_prepared(prepared),
             true,
+            nesting,
             VirtioWorkers::new,
             move |ram, config| boot::prepare(ram, config, leaf).map(|setup| setup.boot_regs),
             |chipset, ctx, config, host_vm| {
@@ -218,7 +234,15 @@ impl<H: HostVm> Vm<H> {
     where
         H: 'static,
     {
-        Self::build(config, host_vm, false, VirtioWorkers::new, boot, devices)
+        Self::build(
+            config,
+            host_vm,
+            false,
+            Nesting::Disabled,
+            VirtioWorkers::new,
+            boot,
+            devices,
+        )
     }
 
     /// Validates `config`, allocates the RAM layout, creates the host VM with
@@ -239,6 +263,7 @@ impl<H: HostVm> Vm<H> {
         config: VmConfig,
         host_vm: impl FnOnce() -> boxlite_hypervisor::Result<H>,
         fresh_vm: bool,
+        nesting: Nesting,
         create_workers: impl FnOnce(EventSender) -> std::io::Result<VirtioWorkers>,
         boot: impl FnOnce(&GuestRam, &VmConfig) -> Result<BootRegisters>,
         devices: impl FnOnce(
@@ -259,6 +284,7 @@ impl<H: HostVm> Vm<H> {
             config.vcpu_count,
             host_vm,
             fresh_vm,
+            nesting,
             create_workers,
             |chipset, ctx, host_vm| devices(chipset, ctx, &mut config, host_vm),
         )?;
@@ -299,6 +325,7 @@ impl<H: HostVm> Vm<H> {
             machine.vcpus.len() as u8,
             create,
             true,
+            Nesting::Disabled,
             VirtioWorkers::new,
             devices,
         )?;
@@ -327,6 +354,7 @@ impl<H: HostVm> Vm<H> {
         vcpu_count: u8,
         host_vm: impl FnOnce() -> boxlite_hypervisor::Result<H>,
         fresh_vm: bool,
+        nesting: Nesting,
         create_workers: impl FnOnce(EventSender) -> std::io::Result<VirtioWorkers>,
         devices: impl FnOnce(&mut ChipsetBuilder, DeviceContext<'_>, &Arc<H>) -> Result<()>,
     ) -> Result<Self>
@@ -368,7 +396,11 @@ impl<H: HostVm> Vm<H> {
             return Err(error);
         }
 
-        let lifecycle = Arc::new(Lifecycle::new(sender.clone(), can_snapshot));
+        let lifecycle = Arc::new(Lifecycle::with_nesting(
+            sender.clone(),
+            can_snapshot,
+            nesting,
+        ));
         Ok(Self {
             chipset: Some(chipset),
             workers: Some(workers),
@@ -441,7 +473,7 @@ impl<H: boxlite_hypervisor::X86Vm> Vm<H> {
             .get_mut()
             .unwrap_or_else(PoisonError::into_inner);
         let host_vm = self.host_vm.as_deref().expect("live VM has a host VM");
-        let startup = Startup::Boot(&self.boot_regs);
+        let startup = Startup::Boot(&self.boot_regs, self.lifecycle.nesting);
         #[cfg(target_os = "linux")]
         let startup = self.restore.as_deref().map_or(startup, Startup::Restore);
         #[cfg(target_os = "linux")]
@@ -592,7 +624,7 @@ impl<H: boxlite_hypervisor::X86Vm> Vm<H> {
                 if !gate_settled && gate.is_ready(vcpus.vcpu_count) && !vcpus.sender.is_stopping() {
                     gate_settled = true;
                     let installed = match vcpus.startup {
-                        Startup::Boot(_) => Ok(()),
+                        Startup::Boot(..) => Ok(()),
                         #[cfg(target_os = "linux")]
                         Startup::Restore(machine) => {
                             install_platform(|| host_vm.restore_after_vcpus(&machine.platform))

@@ -1,5 +1,6 @@
 use super::*;
 use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 
 const GROW: &[u8] = br#"{"block_id":"container","bytes":4096}"#;
@@ -13,11 +14,21 @@ fn runtime() -> Runtime {
         .unwrap()
 }
 
+fn answer(
+    runtime: &Runtime,
+    stream: UnixStream,
+    owner: libc::uid_t,
+    handler: &mut impl FnMut(ControlOp, Option<File>) -> ControlResponse,
+) -> io::Result<()> {
+    answer_with_shutdown(runtime, stream, owner, handler, || {
+        panic!("unexpected shim shutdown")
+    })
+}
+
 fn echo_resize(op: ControlOp, directory: Option<File>) -> ControlResponse {
     assert!(directory.is_none());
     match op {
         ControlOp::ResizeDisk { bytes, .. } => Ok(ControlReply::DiskSize(bytes)),
-        #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
         _ => panic!("expected a resize request"),
     }
 }
@@ -73,7 +84,6 @@ fn http_resize_reaches_the_handler() {
             assert_eq!(bytes, 4096);
             Ok(ControlReply::DiskSize(bytes))
         }
-        #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
         _ => panic!("expected a resize request"),
     })
     .unwrap();
@@ -93,7 +103,6 @@ async fn a_request_reaches_the_handler_and_its_answer_returns() {
         ControlOp::ResizeDisk { block_id, .. } => {
             Err(ControlError::InvalidInput(format!("no disk {block_id}")))
         }
-        #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
         _ => panic!("expected a resize request"),
     })
     .unwrap();
@@ -101,14 +110,14 @@ async fn a_request_reaches_the_handler_and_its_answer_returns() {
     assert_eq!(mode & 0o777, 0o600, "the socket is owner-only");
 
     assert_eq!(
-        timeout(TEST_TIMEOUT, request(&path, "container", 4096))
+        timeout(TEST_TIMEOUT, request_resize(&path, "container", 4096))
             .await
             .unwrap()
             .unwrap(),
         Ok(ControlReply::DiskSize(4096))
     );
     assert_eq!(
-        timeout(TEST_TIMEOUT, request(&path, "missing", 4096))
+        timeout(TEST_TIMEOUT, request_resize(&path, "missing", 4096))
             .await
             .unwrap()
             .unwrap(),
@@ -401,7 +410,7 @@ async fn the_client_rejects_an_oversized_reply() {
             .await;
     };
     let (reply, ()) = timeout(TEST_TIMEOUT, async {
-        tokio::join!(request(&path, "container", 4096), peer)
+        tokio::join!(request_resize(&path, "container", 4096), peer)
     })
     .await
     .unwrap();
@@ -451,6 +460,415 @@ fn http_runs_under_the_production_vmm_filter() {
     let reply = raw_http(&path, "POST", RESIZE_PATH, GROW);
     assert!(reply.starts_with("HTTP/1.1 200 "), "{reply}");
     println!("{DONE}");
+}
+
+const CHECKPOINT_BODY: &[u8] = br#"{"op":"pause"}"#;
+const PAUSED: ControlReply = ControlReply::Vm(VmReply::Paused);
+
+fn checkpoint_op() -> ControlOp {
+    ControlOp::Vm {
+        command: VmCommand::Pause,
+    }
+}
+
+#[tokio::test]
+async fn checkpoint_client_posts_only_the_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vmm.sock");
+    let listener = tokio::net::UnixListener::bind(&path).unwrap();
+    let client = tokio::task::spawn_blocking(move || request(&path, checkpoint_op(), TEST_TIMEOUT));
+    let peer = async {
+        let (stream, _) = listener.accept().await.unwrap();
+        let service = hyper::service::service_fn(|request: Request<Incoming>| async move {
+            assert_eq!(request.method(), Method::POST);
+            assert_eq!(request.uri(), "/v1/vm-control");
+            let body = request.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                serde_json::from_slice::<serde_json::Value>(CHECKPOINT_BODY).unwrap()
+            );
+            let reply = json_reply(StatusCode::OK, &Ok(PAUSED), MAX_CHECKPOINT_BODY);
+            Ok::<_, Infallible>(reply)
+        });
+        hyper::server::conn::http1::Builder::new()
+            .keep_alive(false)
+            .header_read_timeout(None)
+            .serve_connection(TokioIo::new(stream), service)
+            .await
+            .unwrap();
+    };
+    timeout(TEST_TIMEOUT, peer).await.unwrap();
+    assert_eq!(client.await.unwrap().unwrap(), PAUSED);
+}
+
+#[test]
+fn vm_control_wire_roundtrips_all_three_commands_and_rejects_unknown_fields() {
+    let pairs = [
+        (VmCommand::Pause, VmReply::Paused, "pause", "paused"),
+        (VmCommand::Save, VmReply::Saved, "save", "saved"),
+        (VmCommand::Resume, VmReply::Resumed, "resume", "resumed"),
+    ];
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vmm.sock");
+    serve(&path, move |op, file| {
+        assert!(file.is_none());
+        let ControlOp::Vm { command } = op else {
+            panic!("expected ControlOp::Vm, got {op:?}");
+        };
+        let (_, reply, _, _) = pairs
+            .iter()
+            .find(|(cmd, _, _, _)| *cmd == command)
+            .expect("unexpected VmCommand");
+        Ok(ControlReply::Vm(*reply))
+    })
+    .unwrap();
+
+    for (command, reply, op_name, status_name) in pairs {
+        let cmd_json = serde_json::to_value(command).unwrap();
+        assert_eq!(cmd_json, serde_json::json!({ "op": op_name }));
+        let reply_json = serde_json::to_value(reply).unwrap();
+        assert_eq!(reply_json, serde_json::json!({ "status": status_name }));
+
+        let got = exchange(&path, ControlOp::Vm { command }, None, TEST_TIMEOUT).unwrap();
+        assert_eq!(got, Ok(ControlReply::Vm(reply)));
+
+        for (extra_key, extra_val) in [
+            ("version", serde_json::json!(1)),
+            ("path", serde_json::json!("/tmp/checkpoint")),
+        ] {
+            let mut bad_cmd = cmd_json.clone();
+            bad_cmd[extra_key] = extra_val;
+            let cmd_bytes = serde_json::to_vec(&bad_cmd).unwrap();
+            let http_reply = raw_http(&path, "POST", CHECKPOINT_PATH, &cmd_bytes);
+            assert!(
+                http_reply.starts_with("HTTP/1.1 400 "),
+                "expected 400 for unknown field {extra_key} on {command:?}: {http_reply}"
+            );
+            assert!(serde_json::from_slice::<VmCommand>(&cmd_bytes).is_err());
+        }
+
+        for (extra_key, extra_val) in [
+            ("version", serde_json::json!(1)),
+            ("guest_rootfs_path", serde_json::json!("/tmp/rootfs")),
+            ("vm_state_bytes", serde_json::json!(4096)),
+        ] {
+            let mut bad_reply = reply_json.clone();
+            bad_reply[extra_key] = extra_val;
+            assert!(serde_json::from_value::<VmReply>(bad_reply).is_err());
+        }
+    }
+}
+
+#[test]
+fn checkpoint_handler_can_report_unsupported() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vmm.sock");
+    serve(&path, |op, _| {
+        assert_eq!(op, checkpoint_op());
+        Err(ControlError::Unsupported("capture unavailable".into()))
+    })
+    .unwrap();
+    let reply = raw_http(&path, "POST", CHECKPOINT_PATH, CHECKPOINT_BODY);
+    assert!(reply.starts_with("HTTP/1.1 501 "), "{reply}");
+    assert!(reply.contains("capture unavailable"), "{reply}");
+}
+
+#[test]
+fn checkpoint_dispatches_only_strict_vm_commands() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vmm.sock");
+    let (sent, received) = std::sync::mpsc::channel();
+    serve(&path, move |op, _| {
+        sent.send(op).unwrap();
+        Ok(PAUSED)
+    })
+    .unwrap();
+    let reply = raw_http(&path, "POST", "/v1/vm-control", CHECKPOINT_BODY);
+    assert!(reply.starts_with("HTTP/1.1 200 "), "{reply}");
+    let (_, body) = reply.split_once("\r\n\r\n").unwrap();
+    let response: ControlResponse = serde_json::from_str(body).unwrap();
+    assert_eq!(response, Ok(PAUSED));
+    assert_eq!(received.try_recv().unwrap(), checkpoint_op());
+
+    for body in [
+        r#"{"op":"pause","version":1}"#,
+        r#"{"op":"save","path":"/tmp/escape"}"#,
+        r#"{"op":"resume","extra":true}"#,
+        r#"{"op":"prepare_pause"}"#,
+        r#"{"op":"revoke"}"#,
+        r#"{"op":"resize_disk","bytes":100,"block_id":"vda"}"#,
+        "{",
+    ] {
+        let reply = raw_http(&path, "POST", CHECKPOINT_PATH, body.as_bytes());
+        assert!(reply.starts_with("HTTP/1.1 400 "), "{body}: {reply}");
+    }
+    let reply = raw_http(&path, "POST", "/v2/vm-control", CHECKPOINT_BODY);
+    assert!(reply.starts_with("HTTP/1.1 404 "), "{reply}");
+    let reply = raw_http(&path, "GET", CHECKPOINT_PATH, CHECKPOINT_BODY);
+    assert!(reply.starts_with("HTTP/1.1 405 "), "{reply}");
+
+    let mut padded = CHECKPOINT_BODY.to_vec();
+    padded.resize(64 * 1024 + 1, b' ');
+    let reply = raw_http(&path, "POST", CHECKPOINT_PATH, &padded);
+    assert!(reply.starts_with("HTTP/1.1 413 "), "{reply}");
+
+    let partial = UnixStream::connect(&path).unwrap();
+    partial
+        .set_read_timeout(Some(READ_TIMEOUT + Duration::from_secs(1)))
+        .unwrap();
+    (&partial)
+        .write_all(b"POST /v1/vm-control HTTP/1.1\r\nHost: vmm\r\nContent-Length: 32\r\n\r\n{")
+        .unwrap();
+    let reply = read_http(&partial);
+    assert!(reply.starts_with("HTTP/1.1 408 "), "{reply}");
+    assert!(received.try_recv().is_err(), "invalid request dispatched");
+
+    padded.pop();
+    let reply = raw_http(&path, "POST", CHECKPOINT_PATH, &padded);
+    assert!(reply.starts_with("HTTP/1.1 200 "), "{reply}");
+    assert_eq!(received.try_recv().unwrap(), checkpoint_op());
+}
+
+#[test]
+fn checkpoint_request_rejects_an_attached_descriptor() {
+    let (mut client, server) = UnixStream::pair().unwrap();
+    transport::prepare_stream(&client).unwrap();
+    let file = tempfile::tempfile().unwrap();
+    let request = http_request("POST", CHECKPOINT_PATH, CHECKPOINT_BODY);
+    assert_eq!(
+        transport::send_with_file(client.as_raw_fd(), &request[..1], file.as_raw_fd()).unwrap(),
+        1
+    );
+    client.write_all(&request[1..]).unwrap();
+    client.set_nonblocking(false).unwrap();
+    set_response_timeout(&client);
+    answer(&runtime(), server, owner_uid(), &mut |_, _| {
+        panic!("descriptor must not dispatch")
+    })
+    .unwrap();
+    let reply = read_http(&client);
+    assert!(reply.starts_with("HTTP/1.1 400 "), "{reply}");
+    assert!(reply.contains("unexpected file descriptor"), "{reply}");
+}
+
+#[test]
+fn terminal_checkpoint_failure_replies_before_shim_shutdown() {
+    let (client, server) = UnixStream::pair().unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .unwrap();
+    write_http(&client, "POST", CHECKPOINT_PATH, CHECKPOINT_BODY);
+    let mut terminated = false;
+    answer_with_shutdown(
+        &runtime(),
+        server,
+        owner_uid(),
+        &mut |_, _| Err(ControlError::ShimShutdown("guest terminated".into())),
+        || {
+            let http = read_http(&client);
+            assert!(http.starts_with("HTTP/1.1 500 "), "{http}");
+            let (_, body) = http.split_once("\r\n\r\n").unwrap();
+            let reply: ControlResponse = serde_json::from_str(body).unwrap();
+            assert_eq!(reply, Err(ControlError::Failed("guest terminated".into())));
+            terminated = true;
+        },
+    )
+    .unwrap();
+    assert!(terminated);
+}
+
+#[test]
+fn checkpoint_roundtrips_and_enforces_peer_uid() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vmm.sock");
+    serve(&path, move |op, file| {
+        assert!(file.is_none());
+        assert_eq!(op, checkpoint_op());
+        Ok(PAUSED)
+    })
+    .unwrap();
+    assert_eq!(
+        request(&path, checkpoint_op(), TEST_TIMEOUT).unwrap(),
+        PAUSED
+    );
+
+    // A listener owned by a different uid must refuse VM control.
+    let foreign_sock = dir.path().join("foreign.sock");
+    let listener = UnixListener::bind(&foreign_sock).unwrap();
+    let foreign_owner = owner_uid() + 1;
+    std::thread::spawn(move || {
+        serve_connections(
+            &runtime(),
+            listener.incoming().take(1),
+            foreign_owner,
+            |_, _| panic!("foreign peer must be rejected before handler"),
+            std::thread::sleep,
+        );
+    });
+    let err = request(&foreign_sock, checkpoint_op(), TEST_TIMEOUT).unwrap_err();
+    assert!(matches!(err, BoxliteError::Engine(msg) if msg.contains("uid")));
+}
+
+#[test]
+fn exchange_resize_roundtrips_across_platforms() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vmm.sock");
+    serve(&path, echo_resize).unwrap();
+
+    let reply = exchange(
+        &path,
+        ControlOp::ResizeDisk {
+            block_id: "container".into(),
+            bytes: 8192,
+        },
+        None,
+        TEST_TIMEOUT,
+    )
+    .unwrap();
+    assert_eq!(reply, Ok(ControlReply::DiskSize(8192)));
+}
+
+#[test]
+fn same_user_accepts_owner_and_rejects_foreign_uid() {
+    let (client, server) = UnixStream::pair().unwrap();
+    assert!(transport::same_user(&server, owner_uid()).unwrap());
+    assert!(!transport::same_user(&server, owner_uid() + 1).unwrap());
+    drop(client);
+}
+
+#[test]
+fn resize_request_rejects_an_attached_descriptor() {
+    let (mut client, server) = UnixStream::pair().unwrap();
+    transport::prepare_stream(&client).unwrap();
+    let file = tempfile::tempfile().unwrap();
+    let request = http_request("POST", RESIZE_PATH, GROW);
+    assert_eq!(
+        transport::send_with_file(client.as_raw_fd(), &request[..1], file.as_raw_fd()).unwrap(),
+        1
+    );
+    client.write_all(&request[1..]).unwrap();
+    client.set_nonblocking(false).unwrap();
+    set_response_timeout(&client);
+    answer(&runtime(), server, owner_uid(), &mut |_, _| {
+        panic!("descriptor must not dispatch")
+    })
+    .unwrap();
+    let reply = read_http(&client);
+    assert!(reply.starts_with("HTTP/1.1 400 "), "{reply}");
+}
+
+#[test]
+fn large_ancillary_write_times_out_when_peer_does_not_read() {
+    let (sender, peer) = UnixStream::pair().unwrap();
+    transport::prepare_stream(&sender).unwrap();
+    let buffer: libc::c_int = 8 * 1024;
+    // SAFETY: buffer is a live c_int, and sender owns the socket.
+    assert_eq!(
+        unsafe {
+            libc::setsockopt(
+                sender.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUF,
+                (&buffer as *const libc::c_int).cast(),
+                size_of_val(&buffer) as libc::socklen_t,
+            )
+        },
+        0
+    );
+
+    let timeout = Duration::from_millis(100);
+    let (done, result) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        runtime().block_on(async {
+            use tokio::io::AsyncWriteExt;
+            let sender = tokio::net::UnixStream::from_std(sender).unwrap();
+            let file = tempfile::tempfile().unwrap();
+            let (mut sender, _) = transport::AncillaryIo::new(sender, Some(file));
+            let start = std::time::Instant::now();
+            let result = tokio::time::timeout(timeout, sender.write_all(&[0; 32 * 1024])).await;
+            let _ = done.send((result, start.elapsed()));
+        });
+    });
+    // Bound the test even on a transport that blocks indefinitely in sendmsg.
+    let result = result.recv_timeout(Duration::from_secs(1));
+    drop(peer);
+    let (result, elapsed) = result.expect("sendmsg blocked beyond the frame deadline");
+    assert!(
+        result.is_err(),
+        "the peer has not drained the socket buffer: {result:?}"
+    );
+    assert!(
+        elapsed >= timeout,
+        "send timed out before the deadline: {elapsed:?}"
+    );
+}
+
+#[test]
+fn truncated_ancillary_fds_are_rejected_without_out_of_bounds_read() {
+    use std::mem::zeroed;
+    use std::os::fd::{FromRawFd, RawFd};
+
+    let (client, server) = UnixStream::pair().unwrap();
+    let mut pipe_fds = [0 as RawFd; 2];
+    // SAFETY: `pipe_fds` is a valid 2-element array for `pipe`.
+    assert_eq!(unsafe { libc::pipe(pipe_fds.as_mut_ptr()) }, 0);
+    // SAFETY: `pipe` returned fresh owned read/write descriptors.
+    let mut pipe_read = unsafe { File::from_raw_fd(pipe_fds[0]) };
+    // SAFETY: `pipe` returned fresh owned read/write descriptors.
+    let pipe_write = unsafe { File::from_raw_fd(pipe_fds[1]) };
+    let fds = [pipe_write.as_raw_fd(); 20];
+    let request = http_request("POST", RESIZE_PATH, GROW);
+
+    #[repr(C)]
+    struct LargeAncillary {
+        alignment: [libc::cmsghdr; 0],
+        bytes: [u8; 256],
+    }
+    let mut control = LargeAncillary {
+        alignment: [],
+        bytes: [0; 256],
+    };
+    let mut iov = libc::iovec {
+        iov_base: request.as_ptr().cast_mut().cast(),
+        iov_len: request.len(),
+    };
+    // SAFETY: a zeroed msghdr has no optional address pointers.
+    let mut msg: libc::msghdr = unsafe { zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control.bytes.as_mut_ptr().cast();
+    // SAFETY: `control` is 256 bytes and fits 20 RawFds.
+    let sent = unsafe {
+        msg.msg_controllen = libc::CMSG_SPACE(std::mem::size_of_val(&fds) as _) as _;
+        let header = libc::CMSG_FIRSTHDR(&msg);
+        (*header).cmsg_level = libc::SOL_SOCKET;
+        (*header).cmsg_type = libc::SCM_RIGHTS;
+        (*header).cmsg_len = libc::CMSG_LEN(std::mem::size_of_val(&fds) as _) as _;
+        let data = libc::CMSG_DATA(header).cast::<RawFd>();
+        for (i, fd) in fds.iter().enumerate() {
+            std::ptr::write_unaligned(data.add(i), *fd);
+        }
+        libc::sendmsg(client.as_raw_fd(), &msg, 0)
+    };
+    assert_eq!(sent as usize, request.len());
+    drop(pipe_write);
+
+    // Direct AncillaryIo read must fail with InvalidData without out-of-bounds read or FD leaks.
+    runtime().block_on(async {
+        use tokio::io::AsyncReadExt;
+        transport::prepare_stream(&server).unwrap();
+        let server = tokio::net::UnixStream::from_std(server).unwrap();
+        let (mut io, received) = transport::AncillaryIo::new(server, None);
+        let mut buf = [0u8; 64];
+        let err = io.read(&mut buf).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(received.take().is_none());
+    });
+    drop(client);
+
+    let mut eof_buf = [0u8; 1];
+    assert_eq!(pipe_read.read(&mut eof_buf).unwrap(), 0);
 }
 
 #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]

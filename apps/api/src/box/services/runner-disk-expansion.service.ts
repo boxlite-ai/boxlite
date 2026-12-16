@@ -22,7 +22,7 @@ import { LogExecution } from '../../common/decorators/log-execution.decorator'
 import { WithInstrumentation } from '../../common/decorators/otel.decorator'
 import { RunnerEvents } from '../constants/runner-events'
 import { RunnerUnschedulableUpdatedEvent } from '../events/runner-unschedulable-updated.event'
-import { runnerLookupCacheKeyById } from '../utils/runner-lookup-cache.util'
+import { RunnerService } from './runner.service'
 import {
   GcpDiskClient,
   GcpDiskClientLike,
@@ -374,6 +374,7 @@ export class RunnerDiskExpansionService {
     private readonly dataSource: DataSource,
     @Inject(EventEmitter2)
     private readonly eventEmitter: EventEmitter2,
+    private readonly runnerService: RunnerService,
   ) {
     const meter = metrics.getMeter('')
     const gauge = (name: string, description: string, read: () => number) =>
@@ -913,7 +914,11 @@ export class RunnerDiskExpansionService {
       'disk.expansion_result': 'exhausted',
       'runner.unschedulable_reason': reason,
     })
-    this.invalidateRunnerCache(runner.id)
+    // update() bypasses the entity subscriber that normally invalidates the
+    // runner lookup cache and emits notifications; the emit is done by the
+    // callers above, the cache flush here — through RunnerService so the
+    // process-local snapshot and the shared query cache drop together.
+    this.runnerService.invalidateRunnerCache(runner.id)
     const marked = Object.assign(Object.create(Runner.prototype) as Runner, runner, {
       unschedulable: true,
       unschedulableReason: RunnerUnschedulableReason.DISK_EXPAND_EXHAUSTED,
@@ -938,29 +943,12 @@ export class RunnerDiskExpansionService {
       ...expansionLogBase(runner, runner.dataDiskRef),
       'disk.expansion_result': 'recovered',
     })
-    this.invalidateRunnerCache(runner.id)
+    this.runnerService.invalidateRunnerCache(runner.id)
     const lifted = Object.assign(Object.create(Runner.prototype) as Runner, runner, {
       unschedulable: false,
       unschedulableReason: null,
     })
     this.eventEmitter.emit(RunnerEvents.UNSCHEDULABLE_UPDATED, new RunnerUnschedulableUpdatedEvent(lifted, true, false))
-  }
-
-  // update() bypasses the entity subscriber that normally invalidates the
-  // runner lookup cache and emits notifications; the emit is done by the
-  // callers above, the cache flush here.
-  private invalidateRunnerCache(runnerId: string): void {
-    const cache = this.dataSource.queryResultCache
-    if (!cache) {
-      return
-    }
-    cache
-      .remove([runnerLookupCacheKeyById(runnerId)])
-      .catch((error) =>
-        this.logger.warn(
-          `Failed to invalidate runner lookup cache for ${runnerId}: ${error instanceof Error ? error.message : String(error)}`,
-        ),
-      )
   }
 }
 

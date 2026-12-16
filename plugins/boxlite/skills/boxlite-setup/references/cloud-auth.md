@@ -22,7 +22,9 @@ Metadata discovery and browser consent alone do not establish permission to call
 
 ## Verify and switch
 
-Inspect schemas and call `listBoxes`; discover `getCurrentPrincipal` through the catalog when identity verification is needed.
+Inspect schemas and call `listBoxes` to check access. This does not establish identity.
+If identity verification is required and the host cannot confirm it, report that identity is unverified and stop.
+
 Record the connection, authentication kind, and intended organization without the token.
 Missing credentials or denial stops work; do not try another connection or cached OAuth.
 

@@ -26,6 +26,100 @@ changing the boot image or startup script does not replace an existing runner du
 
 Use new image tags or digests when box-image bytes change; a runner can retain an already-cached ref.
 
+## Managed OpenCode on GCP dev
+
+A commit-based dev deployment that includes the Runner prepares OpenCode 2.2.2
+even if that commit's Runner package is already in the bucket. CI downloads and
+checks the [pinned upstream archive](../mdeploy/runner-opencode/opencode.json),
+then stages it once in the existing Runner artifact bucket under `runner/opencode/<version>/<archive-sha256>.tar.gz`.
+
+```text
+CI → checked archive in the dev bucket → OS Config on each Runner → read-only share at Box start
+```
+
+The existing dev deployment identity writes the object and each Runner reads it
+with its existing service account. OS Config checks the archive and executable
+digests before installing the program, license and checksum receipt under
+`/opt/boxlite/agents/opencode/2.2.2/`. Running hosts can install it in place.
+See [OS Config policies](https://docs.cloud.google.com/compute/vm-manager/docs/os-policies)
+and [Cloud Storage write preconditions](https://docs.cloud.google.com/storage/docs/request-preconditions).
+
+The build fails if staging fails. A Runner must pass the runner-opencode OS
+policy before rollout advances. Check the boxlite-opencode journal tag for
+installation errors. OS Config retries on a later policy check.
+
+The policy publishes a root-owned link at `/opt/boxlite/agents/opencode/current`
+after checking the CLI, license and guest scripts. Every eligible Runner
+must provide this path. At creation the Go Runner reads the link, validates
+the versioned directory and publishes its approved files under `opencode/`
+in a snapshot shared with any managed Codex release. User volumes must
+not overlap the read-only mount at `/opt/boxlite/agents`. Keep both releases
+and the snapshot directory on the same filesystem for hard links. The bind is independent of user
+volume accounting and applies to both ordinary and privileged Boxes.
+
+```text
+Runner OS policy → verified CLI, license and scripts
+Go Runner → WithBindMountReadOnly → normal VM and container mounts
+Hosted Create/Get → Go Runner → SDK → OpenCode adapter → service check and session
+```
+
+A cold start reuses the saved versioned directory, even if `current` changes.
+Keep that directory on the original and replacement Runners while Boxes
+reference it. Boxes created without this bind
+need to be recreated to receive it. An invalid bind fails like other volumes.
+Privileged processes can change the mount view in their own Box. The host
+export remains read-only. Configuration, session data and credentials stay
+outside the shared directory.
+
+The hosted OpenCode routes enter the SDK directly. The Rust adapter reads
+the password, starts the service when needed and checks its version.
+The Runner integration test also exercises `PrepareOpenCode` explicitly.
+
+Run `make test:apps:runner FILTER=OpenCode` for the preparation checks.
+Run `make test:integration:runner FILTER=TestManagedAgentMountsVM` on a VM-capable
+host to check both agents in one read-only mount alongside a writable volume at first boot and restart with fixture files.
+This check needs no installed agent or model credentials.
+On a provisioned Linux x64 host run
+`BOXLITE_TEST_RUNNER_OPENCODE=1 make test:integration:runner FILTER=TestManagedOpenCode`
+to check the bind, service and SDK session creation before and after a cold start.
+
+## Managed Codex on GCP dev
+
+The same build stages the Linux amd64 archive pinned in
+[`codex.json`](../mdeploy/runner-codex/codex.json). The `runner-codex`
+OS policy checks the archive, executable, scripts and license files before
+switching `/opt/boxlite/agents/codex/current`. The directory name includes
+a digest of the executable, scripts and notices. Even a script-only change
+publishes a separate directory. Existing Boxes keep their original bind source
+until deletion. New Boxes see Codex under `/opt/boxlite/agents/codex`. If a published directory
+fails verification, the policy stops. Drain its Boxes before removing the
+damaged copy and reapplying the policy. Only Runners without either managed agent leave the agents path available
+for user volumes.
+
+On Create and lookup the Runner checks the native Box's bind receipt
+under `.boxes` outside the release. A replacement host needs that trusted
+receipt, the original release and the exact bind source. If either is absent, recreate the Box.
+Never infer a mount from a file in the guest. The Runner invokes setup
+and conditional startup over Box.Exec. The Rust adapter connects over
+the private tunnel without publishing port 47098.
+
+Run `make test:apps:mdeploy` with GNU coreutils and
+`BOXLITE_TEST_CODEX_ARCHIVE` set to the pinned archive to test publication
+and offline reuse. Run `make test:integration:codex` with
+`BOXLITE_TEST_CODEX_BINARY` pointing at the corresponding Linux executable
+for the local VM architecture to test the protocol without model charges.
+With Codex CLI 0.177.4 on PATH, run `make test:unit:codex-schema` to
+check captured adapter requests against the CLI's generated v2 schemas.
+
+After deploying the Runner and its policies, run
+`make test:integration:codex-cloud` with the dev endpoint, organization
+prefix and API key in `BOXLITE_E2E_URL`, `BOXLITE_E2E_PREFIX` and
+`BOXLITE_E2E_API_KEY`. This creates a temporary Box with the curated
+Python image. It checks the read-only mount before Agent creation, then
+exercises streaming, final results, restart, steering and interruption
+through the REST SDK. The test uses a loopback Responses fixture in the
+Box. It does not verify external provider credentials or billing.
+
 ## Build and promote
 
 Run from `apps/infra`. The checkout, including submodules, must be clean for a build.

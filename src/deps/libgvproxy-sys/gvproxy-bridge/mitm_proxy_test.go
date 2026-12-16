@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -44,10 +45,10 @@ func dialThroughMITMH2(t *testing.T, ca *BoxCA, hostname, destAddr string, secre
 func dialThroughMITMWithProto(t *testing.T, ca *BoxCA, hostname, destAddr string, secrets []SecretConfig, forceProto string) *http.Client {
 	t.Helper()
 
-	caPool, _ := ca.CACertPool()
-
-	guest, proxy := net.Pipe()
-	go mitmAndForward(proxy, hostname, dialTo(destAddr), ca, secrets, &tls.Config{InsecureSkipVerify: true})
+	caPool, err := ca.CACertPool()
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	nextProtos := []string{"http/1.1"}
 	if forceProto == "h2" {
@@ -55,45 +56,43 @@ func dialThroughMITMWithProto(t *testing.T, ca *BoxCA, hostname, destAddr string
 	}
 
 	tlsCfg := &tls.Config{
-		ServerName:         hostname,
-		RootCAs:            caPool,
-		NextProtos:         nextProtos,
-		InsecureSkipVerify: caPool == nil,
+		ServerName: hostname,
+		RootCAs:    caPool,
+		NextProtos: nextProtos,
+	}
+	dialTLS := func(ctx context.Context) (*tls.Conn, error) {
+		guest, proxy := net.Pipe()
+		go mitmAndForward(proxy, hostname, dialTo(destAddr), ca, secrets, &tls.Config{InsecureSkipVerify: true})
+		conn := tls.Client(guest, tlsCfg)
+		if err := conn.HandshakeContext(ctx); err != nil {
+			_ = conn.Close()
+			return nil, err
+		}
+		return conn, nil
 	}
 
 	if forceProto == "h2" {
-		// For HTTP/2: do TLS handshake once, then use http2.Transport
-		// which natively multiplexes on a single connection.
-		tlsConn := tls.Client(guest, tlsCfg)
-		h2Transport := &http2.Transport{
+		// Every pool dial owns a fresh TLS connection; the transport manages
+		// connection sharing and concurrent HTTP/2 streams.
+		transport := &http2.Transport{
 			DialTLSContext: func(ctx context.Context, network, addr string, cfg *tls.Config) (net.Conn, error) {
-				return tlsConn, nil
+				return dialTLS(ctx)
 			},
 			TLSClientConfig: tlsCfg,
 		}
+		t.Cleanup(transport.CloseIdleConnections)
 		return &http.Client{
-			Transport: h2Transport,
+			Transport: transport,
 			Timeout:   10 * time.Second,
 		}
 	}
 
-	// For HTTP/1.1: single TLS connection over the pipe.
-	// We do TLS once; the transport reuses it for keep-alive.
-	var h1Once sync.Once
-	var h1Conn net.Conn
-	var h1Err error
 	transport := &http.Transport{
 		DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			h1Once.Do(func() {
-				h1Conn = tls.Client(guest, tlsCfg)
-				// Don't handshake here — let transport do it
-			})
-			if h1Err != nil {
-				return nil, h1Err
-			}
-			return h1Conn, nil
+			return dialTLS(ctx)
 		},
 	}
+	t.Cleanup(transport.CloseIdleConnections)
 
 	return &http.Client{
 		Transport: transport,
@@ -213,12 +212,15 @@ func TestMitmProxy_HTTP1_KeepAlive(t *testing.T) {
 		n := requestCount
 		mu.Unlock()
 		auth := r.Header.Get("Authorization")
+		w.Header().Set("X-Test-Upstream-Protocol", r.Proto)
+		w.Header().Set("X-Test-Upstream-Connection", r.RemoteAddr)
 		fmt.Fprintf(w, `{"n":%d,"auth":%q}`, n, auth)
 	})
 	defer cleanup()
 
 	client := dialThroughMITM(t, ca, "api.example.com", addr, secrets)
 
+	var upstreamConnection string
 	for i := 0; i < 5; i++ {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 
@@ -235,9 +237,22 @@ func TestMitmProxy_HTTP1_KeepAlive(t *testing.T) {
 			t.Fatalf("request %d failed: %v", i, err)
 		}
 
-		body, _ := io.ReadAll(resp.Body)
+		body, err := io.ReadAll(resp.Body)
 		resp.Body.Close()
 		cancel()
+		if err != nil {
+			t.Fatal(err)
+		}
+		protocol := resp.Header.Get("X-Test-Upstream-Protocol")
+		connection := resp.Header.Get("X-Test-Upstream-Connection")
+		if resp.StatusCode != http.StatusOK || protocol != "HTTP/1.1" || connection == "" {
+			t.Fatalf("request %d: upstream status=%d protocol=%q connection=%q", i, resp.StatusCode, protocol, connection)
+		}
+		if i == 0 {
+			upstreamConnection = connection
+		} else if connection != upstreamConnection {
+			t.Fatalf("request %d: upstream connection %q, want %q", i, connection, upstreamConnection)
+		}
 
 		got := string(body)
 		if !strings.Contains(got, "real-value") {
@@ -299,42 +314,74 @@ func TestMitmProxy_HTTP2_MultiplexedStreams(t *testing.T) {
 
 	secrets := testSecrets()
 
-	addr, cleanup := startTestUpstream(t, func(w http.ResponseWriter, r *http.Request) {
+	var concurrentRequests atomic.Int32
+	overlap := make(chan struct{})
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/warmup" {
+			if concurrentRequests.Add(1) == 2 {
+				close(overlap)
+			}
+			select {
+			case <-overlap:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		w.Header().Set("X-Test-Upstream-Protocol", r.Proto)
+		w.Header().Set("X-Test-Upstream-Connection", r.RemoteAddr)
 		auth := r.Header.Get("Authorization")
 		fmt.Fprintf(w, `{"auth":%q}`, auth)
-	})
-	defer cleanup()
+	}))
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	defer server.Close()
 
-	client := dialThroughMITMH2(t, ca, "api.example.com", addr, secrets)
+	client := dialThroughMITMH2(t, ca, "api.example.com", server.Listener.Addr().String(), secrets)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
+	request := func(ctx context.Context, path string) (string, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.example.com"+path, nil)
+		if err != nil {
+			return "", err
+		}
+		req.Header.Set("Authorization", "Bearer <BOXLITE_SECRET:k>")
+		resp, err := client.Do(req)
+		if err != nil {
+			return "", err
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			return "", err
+		}
+		protocol := resp.Header.Get("X-Test-Upstream-Protocol")
+		connection := resp.Header.Get("X-Test-Upstream-Connection")
+		if resp.StatusCode != http.StatusOK || protocol != "HTTP/2.0" || connection == "" {
+			return "", fmt.Errorf("upstream status=%d protocol=%q connection=%q", resp.StatusCode, protocol, connection)
+		}
+		if !strings.Contains(string(body), "real-value") {
+			return "", fmt.Errorf("expected injection, got: %s", body)
+		}
+		return connection, nil
+	}
+
+	first, err := request(ctx, "/warmup")
+	if err != nil {
+		t.Fatal(err)
+	}
 	g, ctx := errgroup.WithContext(ctx)
 
-	for i := 0; i < 10; i++ {
-		i := i
+	const streams = 10
+	for i := 0; i < streams; i++ {
 		g.Go(func() error {
-			req, err := http.NewRequestWithContext(ctx, "GET", "https://api.example.com/test", nil)
-			if err != nil {
-				return fmt.Errorf("request %d: create failed: %w", i, err)
-			}
-			req.Header.Set("Authorization", "Bearer <BOXLITE_SECRET:k>")
-
-			resp, err := client.Do(req)
+			connection, err := request(ctx, "/test")
 			if err != nil {
 				return fmt.Errorf("request %d: failed: %w", i, err)
 			}
-			defer resp.Body.Close()
-
-			body, err := io.ReadAll(resp.Body)
-			if err != nil {
-				return fmt.Errorf("request %d: read failed: %w", i, err)
-			}
-
-			got := string(body)
-			if !strings.Contains(got, "real-value") {
-				return fmt.Errorf("request %d: expected injection, got: %s", i, got)
+			if connection != first {
+				return fmt.Errorf("request %d: upstream connection %q, want %q", i, connection, first)
 			}
 			return nil
 		})
@@ -342,6 +389,9 @@ func TestMitmProxy_HTTP2_MultiplexedStreams(t *testing.T) {
 
 	if err := g.Wait(); err != nil {
 		t.Fatal(err)
+	}
+	if got := concurrentRequests.Load(); got != streams {
+		t.Fatalf("upstream saw %d streams, want %d", got, streams)
 	}
 }
 

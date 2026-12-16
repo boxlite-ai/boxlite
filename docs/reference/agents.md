@@ -13,6 +13,31 @@ Use agent methods to send work and handle requests, and turn methods to observe,
 steer or interrupt that work. See [the failure contract](#failure-contract) for
 operation availability.
 
+### Hosted API
+
+The hosted API exposes nine Agent operations. Each operation requires
+`write:boxes` and access to the Box in the caller's organization.
+Cloud JSON requests have a 100 KB limit.
+
+Agent requests wait for automatic resume when enabled. A stopped Box with
+automatic resume disabled returns HTTP 409 before the Runner receives the call.
+Creating an agent, sending or steering a turn, and responding to a request
+require billing admission. A billing block returns HTTP 403 with
+`insufficient_balance` before the API forwards the operation. A running Box
+still accepts requests to close an agent or interrupt a turn.
+
+For a created agent or turn, resolve the `Location` header against the request
+URL. For example, a POST to the Box's `/agents` collection can return
+`agents/ses_example` as the new resource's relative path.
+
+Keep the events subscription open
+while a turn runs to keep the Box active for AutoStop. Disconnecting stops
+observation and the turn can continue until the Box stops.
+
+If the proxy loses
+the runner before a mutation returns headers, its 503 response reports an
+unknown outcome. Check the agent or turn state before submitting more work.
+
 ### API by purpose
 
 | Purpose | Rust | Python | Node.js | Go |
@@ -24,7 +49,8 @@ operation availability.
 | Interaction | `turn.steer/interrupt`, `agent.requests/respond` | Same | Same | `Steer/Interrupt`, `Requests/Respond` |
 | Read-only state | `agent.state/config/capabilities()`, `turn.state()` | Properties | Properties | `State/Config/Capabilities()` |
 
-Rust also has `agent.id()`; the other SDKs do not yet.
+Rust exposes the session ID through `agent.id()`. The hosted create response
+contains the session ID and a `Location` header.
 
 Python exposes both async and synchronous handles, including `SimpleBox`,
 `SyncBox` and `SyncSimpleBox`. Node exposes the namespace on native `JsBox`
@@ -32,9 +58,10 @@ and `SimpleBox`. Each SDK retains its error conventions.
 
 ### Failure contract
 
-Rust, Python, Node.js, the CLI, C and Go support the operations listed in
-[OpenCode on a local runtime](#opencode-on-a-local-runtime). Rust and C can also use
-these operations over the Box REST API. Go agent calls use the same C transport.
+Rust, Python, Node.js, C and Go support the operations listed in
+[OpenCode on a local runtime](#opencode-on-a-local-runtime). The
+[CLI commands](#cli-commands) cover creation, inspection and control.
+SDKs using a REST runtime send their calls to the Box REST API.
 
 | SDK | Error behavior |
 |---|---|
@@ -52,6 +79,92 @@ failure through `on_open` with a null handle.
 
 Unsupported calls do not return an agent or turn. C getters clear output pointers
 on failure.
+
+### Codex on a provisioned Runner
+
+On a GCP dev Runner with managed Codex installed, create a fresh Linux
+amd64 Box using the BoxLite agent base image. The Runner mounts Codex
+0.177.4 and its launch scripts read-only when it creates the Box.
+Managed OpenCode and Codex share one mount at `/opt/boxlite/agents`.
+Keep user volumes outside this directory and its ancestors. On x86_64
+libkrun Runners with nine baseline devices and eleven MMIO slots, this
+leaves room for one user directory volume. An
+existing Box without this mount must be recreated. The image needs a
+writable home, a CA trust store, `sh`, `curl`, standard core utilities
+and readable `/proc`. A Codex installation on PATH does not override the
+managed release.
+
+Configure the model and credentials inside the Box before starting work.
+Codex can use an existing login or a configured provider. For Secret
+forwarding, configure a Responses provider with `env_key` naming the Box
+variable that contains the placeholder and allow outbound access to that
+provider. Creating an Agent does not check the provider balance or login.
+
+```python
+agent = await box.agents.create("codex")
+events = agent.events()
+try:
+    await events.opened()
+    turn = await agent.send("Summarize this project")
+    agent_id = turn.state["agent_id"]
+    async for event in events:
+        if event["turn_id"] != turn.state["id"]:
+            continue
+        if event["kind"] == "item/agentMessage/delta":
+            print(event["data"]["delta"], end="", flush=True)
+        if event["kind"] == "turn/completed":
+            break
+    result = await turn.wait()
+finally:
+    await events.aclose()
+```
+
+The stream can include intermediate commentary. Read `result["text"]` for
+the final answer and check `result["status"]` and `result["error"]` for a
+failed turn. A rejected request fails Create or Send directly. A timeout
+while waiting leaves the turn running. Use `turn.steer(text)` to add input
+or `turn.interrupt()` to request cancellation, then wait for the outcome.
+
+To resume, use `await box.agents.get(agent_id)` on the original Box.
+The `codex_` prefix selects the service. The native thread must exist in
+that Box. If the thread is missing, Python raises `boxlite.errors.NotFoundError`
+and the REST endpoint returns HTTP 404. An empty thread may not survive
+a restart. Managed Codex access after migration or checkpoint restore is
+[unsupported](https://github.com/boxlite-ai/boxlite/issues/3548).
+
+If a Codex protocol request times out after 30 seconds, the adapter closes
+the connection and its event streams. A shorter caller-side wait timeout
+leaves the connection open.
+
+- If `thread/start` times out during `box.agents.create("codex")`, creation
+  may have succeeded. The SDK received no Agent ID, so it cannot reopen
+  that thread by ID. Retrying Create may create a second thread.
+- If you already have the Agent ID, call `await box.agents.get(agent_id)`
+  and open a new stream. The task may already have run. Check the turn by
+  ID if known before deciding whether to send again.
+
+The internal WebSocket accepts up to 64 MiB per frame and per message.
+Reading or resuming a long thread can exceed that limit because Codex
+returns its history together. This can also prevent steering or interrupting
+a turn. Start a new thread before the history grows that large.
+
+Replay cursors, idempotency keys, interactive approval requests and
+structured Send data are unsupported.
+
+### OpenCode on a provisioned Runner
+
+On [GCP dev Runners](../../apps/infra/docs/runners.md#managed-opencode-on-gcp-dev),
+the Runner adds a read-only bind for the CLI and service scripts when creating
+ordinary and privileged Boxes. Recreate older Boxes to receive the bind.
+On hosted Create and Get the SDK's OpenCode adapter checks the service
+and starts it inside the Box when needed.
+
+The default base, Python and Node images get the managed CLI first on PATH.
+For a custom image, provide a writable `HOME` or `XDG_STATE_HOME` and set
+`PATH` in the Box environment so the Runner can prepend the managed directory.
+If omitted, the custom image's own PATH must already resolve the mounted CLI.
+The image needs Linux x64 glibc, AVX2, `sh`, `sed`, `tr`, `rm` and readable `/proc`.
+Provide model configuration, credentials and network access as usual.
 
 ### OpenCode on a local runtime
 
@@ -104,6 +217,10 @@ read receives it. Plain `next()` has no per-read cancellation.
 | `agent.get_turn`, `turn.state` | `get_turn` reads the turn now, among the newest 1,000 messages of the session (older turns, and IDs of messages that are not inputs, are `NotFound`); `turn.state` returns the snapshot taken when the handle was obtained. A turn is `queued` in the inbox; `running` or `waiting_input` until its run records an outcome; `completed`, `failed` or `cancelled` from that outcome; `unknown` when its execution was cut off and a later run took the next input |
 | `turn.wait` | Polls every 500 ms. A timeout, an `unknown` turn, or a completed, cancelled or failed turn without a recorded result returns `InvalidState`; it never interrupts |
 | `agent.events` | Live events of the session and of subagent sessions created while the stream is open; `cursor` is `None` and `after` is rejected. Events of the session itself that name an input in OpenCode's `inboxID` carry it as `turn_id`; subagent events have none. Opening the stream fails with `Network` after 30 s without a response. The stream ends with one error, after any events that arrived before it: `Network` when the native stream ends or fails, `Internal` for an event that is not UTF-8 JSON or a subagent session ID that OpenCode would not mint, `ResourceExhausted` for an event over 1 MiB or a 1,001st subagent session |
+| `agent.close` | Deletes the OpenCode session, its child sessions, and their history |
+| `turn.steer` | Submits an input to the session. The receipt confirms admission only |
+| `turn.interrupt` | Stops the session's current execution. An idle interruption succeeds |
+| `agent.respond` | Replies to a pending question or permission request. Permission approval applies once |
 | `agent.config`, `agent.capabilities` | The session model; the operations above, with unknown limits as `None` |
 
 BoxLite runs OpenCode's own managed service, the `opencode serve --service`
@@ -113,6 +230,11 @@ process that `opencode service start` launches, so OpenCode's recovery applies:
   tunnel reaches it. OpenCode keeps that address and the service password in its
   service configuration (mode 0600) under the Box user's home. Processes in the Box
   running as the same user, including the agent's own tools, can read the password.
+- **Home directory.** If `HOME` is empty or unset, BoxLite uses the running user's
+  home from `/etc/passwd` for the OpenCode service. An explicit `XDG_STATE_HOME`
+  still selects the state directory. When neither a home nor a state directory
+  is configured, Agent creation returns `InvalidState`. Set `HOME` to a directory
+  writable by the Box user when creating the Box.
 - **Refusals.** `agents.create` and `agents.get` return `InvalidState` when OpenCode
   remote access is on, when a service started outside BoxLite runs at another
   address, when the service at port 47096 does not answer, or when another server
@@ -126,15 +248,18 @@ process that `opencode service start` launches, so OpenCode's recovery applies:
   tool call may run twice. Background shells end cancelled. A clone of a Box with a
   turn in flight resumes its own copy of that turn.
 
-Sessions deny reading `.env` and `.env.*` files (`.env.example` stays readable)
-and OpenCode's `question` tool. OpenCode's defaults would ask first, nobody can
-answer through BoxLite yet, and a pending ask holds every later input; denied, the
-tool call fails and the turn continues. A turn waiting on another permission, such
-as one asked in a subagent, lists it in its snapshot. A subagent's request belongs
-to the turn that created the subagent, or to a later turn that sends it a follow-up
-and is still waiting on it. Answering requests through
-BoxLite is not available yet; every other operation and option returns
-`Unsupported` before reaching OpenCode.
+Sessions deny reading `.env` and `.env.*` files (`.env.example` stays readable).
+A turn waiting on a question or permission lists it in its snapshot. A subagent's
+request belongs to its creating turn or a later turn waiting on a follow-up.
+
+The OpenCode adapter follows native session scope for steering and interruption.
+If a newer turn has started, either action may affect that turn.
+
+For a question with one string field, pass the answer as text. For other forms,
+pass an object keyed by the native field keys in the answer's `data`. A pending
+question holds the session until answered or interrupted. Create a new agent
+to test questions if the existing session was created with a question deny rule.
+Control operations reject explicit idempotency keys.
 
 Run [`agent_opencode.rs`](../../src/boxlite/examples/agent_opencode.rs) for a
 complete example.
@@ -193,7 +318,7 @@ TypeScript types are exported from the package; Go types use the `Agent` prefix.
 
 These records define SDK data types. The
 [REST design](../contributing/investigations/2026-10-28-agent-rest-api-design.md)
-maps them to nine HTTP operations, including snapshot reads, resumable events,
+describes the initial nine HTTP operations, including snapshot reads, resumable events,
 steering and typed replies. It also defines cached getter behavior and retry
 headers. The Rust REST client forwards create, snapshot, turn, and control calls
 to an existing server. Response config accepts additional fields and validates
@@ -209,7 +334,9 @@ connection without cancelling the turn. Agent writes return redirects as errors
 and make one attempt. A turn result is valid for `wait()` only when its status
 matches a `completed`, `failed`, or `cancelled` turn snapshot. An `unknown`
 turn returns `InvalidState` even when the server includes a result.
-Server handlers are unavailable.
+The Runner serves all nine Agent routes. See the
+[Runner request examples](../../apps/runner/README.md#agent-turns-and-event-streams).
+Standalone `boxlite serve` omits Agent route registration.
 
 ### Node agent JSON numbers
 
@@ -221,9 +348,18 @@ cannot be converted, subsequent reads report the same error.
 
 ### Go JSON mapping
 
-Go's internal agent converters use the core's snake_case JSON fields. Nullable
-strings become empty strings, a null turn result becomes nil, and null capability
-limits remain nil while a reported zero remains a pointer to zero.
+Go's agent converters read the core's snake_case JSON fields. With `State()`
+and `Events()`, nullable strings become empty strings. A null turn result
+becomes nil, and a zero capability limit remains a pointer to zero.
+
+Runner preserves field presence according to the Agent wire contract:
+
+| Field | Omitted or null | Explicit value |
+| --- | --- | --- |
+| Creation config `model`, `reasoning`, `instructions` | Use the adapter default | Forward the string, including `""`. OpenCode rejects explicit instructions. |
+| Creation option `cwd` | Omission uses the default. JSON null is invalid. | Forward the supplied directory, including an empty string. |
+| Snapshot `cursor` and `active_turn_id` | Both keys are required. Each can be null. | Preserve each string independently, including `""`. |
+| Event `data` | The key is required. JSON null is a valid payload. | Preserve the JSON value, including zero, false and nested nulls. |
 
 Empty record arrays remain non-nil empty slices. Optional `json.RawMessage` data
 normalizes absent or top-level null to nil; false, zero, empty collections and
@@ -266,6 +402,10 @@ are released, including results already buffered when cancellation wins.
 `Runtime.Close` wakes pending calls with `ErrRuntimeClosed` and rejects new calls.
 
 ### Go event streams
+
+Go's `AgentEventsOptions.After` uses the empty string for a live subscription.
+The hosted endpoint distinguishes an omitted cursor from an explicitly empty
+one. The adapter determines whether a supplied cursor supports replay.
 
 Open events before sending work: `agent.Events(ctx, AgentEventsOptions{})` waits
 for native `on_open`. Opening errors return a nil stream. The opening context

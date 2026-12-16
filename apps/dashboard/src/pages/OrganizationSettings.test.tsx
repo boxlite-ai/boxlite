@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { BoxliteError } from '@/api/errors'
 import { keepPreviousData, QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
@@ -19,14 +20,18 @@ const mocks = vi.hoisted(() => ({
       getOrganizationReferralCode: vi.fn<(organizationId: string, signal: AbortSignal) => Promise<string>>(),
     },
     organizationsApi: { listOrganizationInvitations: vi.fn(async () => ({ data: [] })) },
+    webhooksApi: {
+      webhookControllerGetAppPortalAccess: vi.fn<(id: string) => Promise<{ data: { url: string } }>>(),
+    },
   },
-  config: { billingApiUrl: '' },
+  config: { billingApiUrl: '', webhooksEnabled: true as boolean | undefined },
   organizations: { refreshOrganizations: async () => undefined },
   selection: {
     selectedOrganization: { id: 'org-1', name: 'Acme' },
     organizationMembers: [{ userId: 'user-1', email: 'owner@example.com', role: 'owner', isDefaultForUser: true }],
     refreshOrganizationMembers: async () => [],
     authenticatedUserOrganizationMember: { userId: 'user-1', role: 'owner' },
+    organizationMembersStatus: 'ready',
   },
   auth: { user: { profile: { sub: 'user-1' } } },
 }))
@@ -70,9 +75,12 @@ describe('Organization settings', () => {
 
   beforeEach(() => {
     mocks.selection.authenticatedUserOrganizationMember.role = 'owner'
+    mocks.selection.organizationMembersStatus = 'ready'
     mocks.selection.selectedOrganization = { id: 'org-1', name: 'Acme' }
     mocks.config.billingApiUrl = ''
+    mocks.config.webhooksEnabled = true
     mocks.api.billingApi.getOrganizationReferralCode.mockReset()
+    mocks.api.webhooksApi.webhookControllerGetAppPortalAccess.mockReset()
     queryClient = new QueryClient({ defaultOptions: { queries: { placeholderData: keepPreviousData } } })
   })
 
@@ -81,6 +89,7 @@ describe('Organization settings', () => {
     root = null
     queryClient.clear()
     document.body.innerHTML = ''
+    vi.restoreAllMocks()
     vi.clearAllMocks()
   })
 
@@ -107,6 +116,126 @@ describe('Organization settings', () => {
     expect(document.querySelector('[role="tab"][aria-selected="true"]')?.textContent).toBe('Settings')
     expect(document.getElementById('privacy-preferences')?.textContent).toBe('Privacy Preferences')
     expect(document.querySelector('label[for="product-analytics"]')?.textContent).toBe('Product analytics')
+  })
+
+  it.each([false, undefined])('hides the portal when webhooksEnabled is %s', async (enabled) => {
+    mocks.config.webhooksEnabled = enabled
+    await renderPage('/dashboard/settings?tab=settings')
+    expect(document.getElementById('privacy-preferences')).not.toBeNull()
+    expect(document.querySelector('[aria-labelledby="webhook"]')).toBeNull()
+    expect(mocks.api.webhooksApi.webhookControllerGetAppPortalAccess).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['member', 'ready'],
+    ['owner', 'loading'],
+    ['owner', 'error'],
+  ])('hides Webhook settings for a %s with membership %s', async (role, status) => {
+    mocks.selection.authenticatedUserOrganizationMember.role = role
+    mocks.selection.organizationMembersStatus = status
+    await renderPage('/dashboard/settings?tab=settings')
+    expect(document.getElementById('privacy-preferences')).not.toBeNull()
+    expect(document.querySelector('[aria-labelledby="webhook"]')).toBeNull()
+    expect(mocks.api.webhooksApi.webhookControllerGetAppPortalAccess).not.toHaveBeenCalled()
+  })
+
+  it('lets an owner open a fresh Svix link below Privacy Preferences on each click', async () => {
+    const request = mocks.api.webhooksApi.webhookControllerGetAppPortalAccess
+    const open = vi.spyOn(window, 'open')
+    await renderPage('/dashboard/settings?tab=settings')
+    const section = document.getElementById('privacy-preferences')?.closest('section')?.nextElementSibling
+    expect(section?.querySelector('h2')?.textContent).toBe('Webhook')
+    const button = section?.querySelector('button')
+    expect(button?.textContent).toContain('Open Svix Portal')
+    expect(request).not.toHaveBeenCalled()
+
+    for (const key of ['first', 'second']) {
+      const url = 'https://app.svix.com/login#key=' + key
+      const tab = { location: { replace: vi.fn() }, close: vi.fn(), opener: window }
+      open.mockReturnValueOnce(tab as unknown as Window)
+      request.mockResolvedValueOnce({ data: { url } })
+      await act(async () => button?.click())
+      expect(request).toHaveBeenLastCalledWith('org-1')
+      expect(tab.opener).toBeNull()
+      expect(tab.location.replace).toHaveBeenCalledWith(url)
+      expect(tab.close).not.toHaveBeenCalled()
+    }
+    expect(request).toHaveBeenCalledTimes(2)
+  })
+
+  it('discards a pending portal link when the selected organization changes', async () => {
+    const tab = { location: { replace: vi.fn() }, close: vi.fn() }
+    vi.spyOn(window, 'open').mockReturnValue(tab as unknown as Window)
+    const request = mocks.api.webhooksApi.webhookControllerGetAppPortalAccess
+    let finishRequest!: () => void
+    request.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finishRequest = () => resolve({ data: { url: 'https://app.svix.com/login#key=old' } })
+        }),
+    )
+    await renderPage('/dashboard/settings?tab=settings')
+    const button = document.querySelector<HTMLButtonElement>('[aria-labelledby="webhook"] button')
+    await act(async () => button?.click())
+    expect(button?.disabled).toBe(true)
+    mocks.selection.selectedOrganization = { id: 'org-2', name: 'Research' }
+    await renderPage('/dashboard/settings?tab=settings')
+    expect(tab.close).toHaveBeenCalled()
+    await act(async () => finishRequest())
+    expect(tab.location.replace).not.toHaveBeenCalled()
+    request.mockResolvedValueOnce({ data: { url: 'https://app.svix.com/login#key=new' } })
+    await act(async () => document.querySelector<HTMLButtonElement>('[aria-labelledby="webhook"] button')?.click())
+    expect(request).toHaveBeenLastCalledWith('org-2')
+    expect(tab.location.replace).toHaveBeenCalledWith('https://app.svix.com/login#key=new')
+  })
+
+  it('closes the pending tab and removes the action if the owner loses access', async () => {
+    const tab = { close: vi.fn() }
+    vi.spyOn(window, 'open').mockReturnValue(tab as unknown as Window)
+    mocks.api.webhooksApi.webhookControllerGetAppPortalAccess.mockRejectedValueOnce(
+      new BoxliteError('Forbidden', { statusCode: 403 }),
+    )
+    await renderPage('/dashboard/settings?tab=settings')
+    await act(async () => document.querySelector<HTMLButtonElement>('[aria-labelledby="webhook"] button')?.click())
+    expect(tab.close).toHaveBeenCalledOnce()
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain('no longer have access')
+    expect(document.querySelector('[aria-labelledby="webhook"] button')).toBeNull()
+  })
+
+  it('closes the blank tab and stops offering retries if webhooks were disabled after page load', async () => {
+    const tab = { close: vi.fn() }
+    vi.spyOn(window, 'open').mockReturnValue(tab as unknown as Window)
+    mocks.api.webhooksApi.webhookControllerGetAppPortalAccess.mockRejectedValueOnce(
+      new BoxliteError('Unavailable', { statusCode: 503, code: 'webhooks_disabled' }),
+    )
+    await renderPage('/dashboard/settings?tab=settings')
+    await act(async () => document.querySelector<HTMLButtonElement>('[aria-labelledby="webhook"] button')?.click())
+    expect(tab.close).toHaveBeenCalledOnce()
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain('Webhooks are disabled')
+    expect(document.querySelector('[aria-labelledby="webhook"] button')).toBeNull()
+  })
+
+  it('keeps the portal action available after blocked pop-ups, request errors and invalid links', async () => {
+    const tab = { location: { replace: vi.fn() }, close: vi.fn() }
+    vi.spyOn(window, 'open')
+      .mockReturnValueOnce(null)
+      .mockReturnValue(tab as unknown as Window)
+    const request = mocks.api.webhooksApi.webhookControllerGetAppPortalAccess
+    request
+      .mockRejectedValueOnce(new BoxliteError('Unavailable', { statusCode: 503 }))
+      // eslint-disable-next-line no-script-url -- Verify the portal rejects a script URL before navigating the tab.
+      .mockResolvedValueOnce({ data: { url: 'javascript:void(0)' } })
+    await renderPage('/dashboard/settings?tab=settings')
+    const button = document.querySelector<HTMLButtonElement>('[aria-labelledby="webhook"] button')
+    await act(async () => button?.click())
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain('pop-ups')
+    expect(request).not.toHaveBeenCalled()
+    await act(async () => button?.click())
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain('Could not open')
+    await act(async () => button?.click())
+    expect(tab.close).toHaveBeenCalledTimes(2)
+    expect(tab.location.replace).not.toHaveBeenCalled()
+    expect(button?.disabled).toBe(false)
   })
 
   it('opens General with metadata and loads members only after choosing Members', async () => {

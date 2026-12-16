@@ -7,15 +7,18 @@
 import { Injectable, Logger, ServiceUnavailableException } from '@nestjs/common'
 import { BoxRepository } from '../../repositories/box.repository'
 import { Box } from '../../entities/box.entity'
+import type { BoxStateCause } from '../../events/box-state-updated.event'
 import { BoxState } from '../../enums/box-state.enum'
+import { BoxDesiredState } from '../../enums/box-desired-state.enum'
+import { BoxCreationAdmission } from '../../enums/box-creation-admission.enum'
 import { Runner } from '../../entities/runner.entity'
-import { DONT_SYNC_AGAIN, BoxAction, SYNC_AGAIN, SyncState } from './box.action'
+import { DONT_SYNC_AGAIN, BoxAction, BoxActionContext, SYNC_AGAIN, SyncState } from './box.action'
 import { RunnerState } from '../../enums/runner-state.enum'
 import { RunnerService } from '../../services/runner.service'
 import { RunnerAdapterFactory } from '../../runner-adapter/runnerAdapter'
 import { OrganizationService } from '../../../organization/services/organization.service'
 import { TypedConfigService } from '../../../config/typed-config.service'
-import { LockCode, RedisLockProvider } from '../../common/redis-lock.provider'
+import { RedisLockProvider } from '../../common/redis-lock.provider'
 import { WithMetric, WithSpan } from '../../../common/decorators/otel.decorator'
 import { BoxActivityService } from '../../services/box-activity.service'
 import { CuratedImagePinService } from '../../../image/services/curated-image-pin.service'
@@ -28,6 +31,7 @@ import {
   VOLUME_MOUNT_OPTIONS_CAPABILITY,
   VOLUME_MOUNT_OPTIONS_UNSUPPORTED_MESSAGE,
 } from '../../utils/runner-volume-mount-options'
+import { BOX_CREATE_TIMEOUT_ERROR_REASON } from '../../constants/box.constants'
 
 import { resolveNestedVirtualization } from '../../runner-adapter/nested-virtualization-policy'
 
@@ -50,18 +54,24 @@ export class BoxStartAction extends BoxAction {
 
   @WithMetric('box.start_action')
   @WithSpan()
-  async run(box: Box, lockCode: LockCode): Promise<SyncState> {
+  async run(box: Box, context: BoxActionContext, fenceCommittedSnapshot = false): Promise<SyncState> {
+    // A commercially rejected Box is compensation's teardown target: whatever
+    // its recorded desired state says, it must never be driven to STARTED.
+    if (box.creationAdmission === BoxCreationAdmission.REJECTED) {
+      this.logger.warn(`Refusing to start commercially rejected Box ${box.id}`)
+      return DONT_SYNC_AGAIN
+    }
     switch (box.state) {
       case BoxState.UNKNOWN: {
-        return this.handleRunnerBoxUnknownStateOnDesiredStateStart(box, lockCode)
+        return this.handleRunnerBoxUnknownStateOnDesiredStateStart(box, context, fenceCommittedSnapshot)
       }
       case BoxState.STOPPED: {
-        return this.handleRunnerBoxStoppedStateOnDesiredStateStart(box, lockCode)
+        return this.handleRunnerBoxStoppedStateOnDesiredStateStart(box, context)
       }
       case BoxState.RESTORING:
       case BoxState.CREATING:
       case BoxState.STARTING: {
-        return this.handleRunnerBoxStartedStateCheck(box, lockCode)
+        return this.handleRunnerBoxStartedStateCheck(box, context)
       }
       case BoxState.ERROR: {
         this.logger.error(`Box ${box.id} is in error state on desired state start`)
@@ -72,18 +82,42 @@ export class BoxStartAction extends BoxAction {
     return DONT_SYNC_AGAIN
   }
 
-  private async handleRunnerBoxUnknownStateOnDesiredStateStart(box: Box, lockCode: LockCode): Promise<SyncState> {
+  private async handleRunnerBoxUnknownStateOnDesiredStateStart(
+    box: Box,
+    context: BoxActionContext,
+    fenceCommittedSnapshot: boolean,
+  ): Promise<SyncState> {
     const runner = await this.runnerService.findOneOrFail(box.runnerId)
+    if (fenceCommittedSnapshot && runner.apiVersion !== '2') {
+      const live = await this.boxRepository.findWithCheckpointState(box.id)
+      Object.assign(box, live.box)
+      if (
+        live.checkpointState?.activeJobId ||
+        // The sync loop dispatches on the live desired state; this fallback
+        // re-enters the start path before it can, so a delayed BoxCreatedEvent
+        // must not pull a Box whose desired state already moved away from
+        // STARTED (say, to DESTROYED) back up.
+        box.desiredState !== BoxDesiredState.STARTED ||
+        String(box.state) === String(box.desiredState) ||
+        [BoxState.DESTROYED, BoxState.RESIZING].includes(box.state) ||
+        // With the STARTED guard above, the old desired-state exception is
+        // unreachable: an ERROR row is condemned here as before.
+        box.state === BoxState.ERROR
+      ) {
+        return DONT_SYNC_AGAIN
+      }
+      return this.run(box, context)
+    }
     if (runner.state !== RunnerState.READY) {
       return DONT_SYNC_AGAIN
     }
 
     if (!box.image) {
-      await this.updateBoxState(box, BoxState.ERROR, lockCode, undefined, 'Box has no image to create from')
+      await this.updateBoxState(box, BoxState.ERROR, context, undefined, 'Box has no image to create from')
       return DONT_SYNC_AGAIN
     }
 
-    const organization = await this.organizationService.findOne(box.organizationId)
+    const organization = await this.organizationService.findOne(box.organizationId, true)
 
     const volumes = await this.resolveBoxVolumes(box)
     const metadata = this.volumeMetadata({ ...organization?.boxMetadata }, volumes)
@@ -95,32 +129,36 @@ export class BoxStartAction extends BoxAction {
 
     const runnerAdapter = await this.runnerAdapterFactory.create(runner)
 
-    if ((await this.admitVolumeMountOptions(box, runner, runnerAdapter, lockCode, false)) !== 'allowed') {
+    if ((await this.admitVolumeMountOptions(box, runner, runnerAdapter, context, false)) !== 'allowed') {
       return DONT_SYNC_AGAIN
     }
 
-    await runnerAdapter.createBox(
-      this.withVolumes(box, volumes),
-      image,
-      metadata,
-      await resolveNestedVirtualization(
-        box.organizationId,
-        this.organizationService,
-        runnerAdapter,
-        this.configService.getOrThrow('runnerHealthTimeout') * 1000,
-      ),
+    const dispatchBox = this.withVolumes(box, volumes)
+    const nestedVirtualization = await resolveNestedVirtualization(
+      box.organizationId,
+      this.organizationService,
+      runnerAdapter,
+      this.configService.getOrThrow('runnerHealthTimeout') * 1000,
     )
+    if (fenceCommittedSnapshot) {
+      await runnerAdapter.createBox(dispatchBox, image, metadata, nestedVirtualization, true)
+    } else {
+      await runnerAdapter.createBox(dispatchBox, image, metadata, nestedVirtualization)
+    }
 
-    await this.updateBoxState(box, BoxState.CREATING, lockCode)
+    await this.updateBoxState(box, BoxState.CREATING, context)
     return SYNC_AGAIN
   }
 
-  private async handleRunnerBoxStoppedStateOnDesiredStateStart(box: Box, lockCode: LockCode): Promise<SyncState> {
-    const organization = await this.organizationService.findOne(box.organizationId)
+  private async handleRunnerBoxStoppedStateOnDesiredStateStart(
+    box: Box,
+    context: BoxActionContext,
+  ): Promise<SyncState> {
+    const organization = await this.organizationService.findOne(box.organizationId, true)
 
     //  A stopped box restarts on its own runner. Cross-runner recovery is not supported.
     if (box.runnerId === null) {
-      await this.updateBoxState(box, BoxState.ERROR, lockCode, undefined, 'Box has no runner')
+      await this.updateBoxState(box, BoxState.ERROR, context, undefined, 'Box has no runner')
       return DONT_SYNC_AGAIN
     }
 
@@ -132,7 +170,7 @@ export class BoxStartAction extends BoxAction {
 
     const runnerAdapter = await this.runnerAdapterFactory.create(runner)
 
-    if ((await this.admitVolumeMountOptions(box, runner, runnerAdapter, lockCode, true)) !== 'allowed') {
+    if ((await this.admitVolumeMountOptions(box, runner, runnerAdapter, context, true)) !== 'allowed') {
       return DONT_SYNC_AGAIN
     }
 
@@ -160,7 +198,7 @@ export class BoxStartAction extends BoxAction {
     }
     await runnerAdapter.startBox(dispatchBox.id, dispatchBox.authToken, metadata)
 
-    await this.updateBoxState(box, BoxState.STARTING, lockCode)
+    await this.updateBoxState(box, BoxState.STARTING, context)
     return SYNC_AGAIN
   }
 
@@ -191,7 +229,7 @@ export class BoxStartAction extends BoxAction {
     runnerAdapter: {
       runnerInfo(signal?: AbortSignal): Promise<{ capabilities?: string[]; capabilitiesKnown?: boolean }>
     },
-    lockCode: LockCode,
+    context: BoxActionContext,
     warnBlocked: boolean,
   ): Promise<'allowed' | 'retry' | 'blocked'> {
     if (!requiresVolumeMountOptions(box.volumes)) return 'allowed'
@@ -205,7 +243,7 @@ export class BoxStartAction extends BoxAction {
       if (warnBlocked) {
         this.logger.warn(`Runner ${runner.id} cannot start box ${box.id}: missing ${VOLUME_MOUNT_OPTIONS_CAPABILITY}`)
       }
-      await this.updateBoxState(box, BoxState.ERROR, lockCode, undefined, VOLUME_MOUNT_OPTIONS_UNSUPPORTED_MESSAGE)
+      await this.updateBoxState(box, BoxState.ERROR, context, undefined, VOLUME_MOUNT_OPTIONS_UNSUPPORTED_MESSAGE)
     }
     return admission
   }
@@ -244,7 +282,7 @@ export class BoxStartAction extends BoxAction {
 
   //  used to check if box is started on runner and update box state accordingly
   //  also used to handle the case where a box is started on a runner and then transferred to a new runner
-  private async handleRunnerBoxStartedStateCheck(box: Box, lockCode: LockCode): Promise<SyncState> {
+  private async handleRunnerBoxStartedStateCheck(box: Box, context: BoxActionContext): Promise<SyncState> {
     //  edge case when box is being transferred to a new runner
     if (!box.runnerId) {
       return SYNC_AGAIN
@@ -254,10 +292,11 @@ export class BoxStartAction extends BoxAction {
 
     const runnerAdapter = await this.runnerAdapterFactory.create(runner)
     const boxInfo = await runnerAdapter.boxInfo(box.id)
+    const cause = context.request?.causeFor(box)
 
     switch (boxInfo.state) {
       case BoxState.STARTED: {
-        await this.updateBoxState(box, BoxState.STARTED, lockCode, undefined, undefined, boxInfo.daemonVersion)
+        await this.updateBoxState(box, BoxState.STARTED, context, undefined, undefined, boxInfo.daemonVersion)
 
         //  if box was transferred to a new runner, remove it from the old runner
         if (box.prevRunnerId) {
@@ -267,30 +306,32 @@ export class BoxStartAction extends BoxAction {
         return DONT_SYNC_AGAIN
       }
       case BoxState.STARTING:
-        if (await this.checkTimeoutError(box, 5, 'Timeout while starting box')) {
+        if (await this.checkTimeoutError(box, 5, 'Timeout while starting box', cause)) {
           return DONT_SYNC_AGAIN
         }
         break
       case BoxState.RESTORING:
-        if (await this.checkTimeoutError(box, 30, 'Timeout while starting box')) {
+        if (await this.checkTimeoutError(box, 30, 'Timeout while starting box', cause)) {
           return DONT_SYNC_AGAIN
         }
         break
       case BoxState.CREATING: {
-        if (await this.checkTimeoutError(box, 15, 'Timeout while creating box')) {
+        if (
+          await this.checkTimeoutError(box, 15, BOX_CREATE_TIMEOUT_ERROR_REASON, { ...cause, reason: 'create_timeout' })
+        ) {
           return DONT_SYNC_AGAIN
         }
         break
       }
       case BoxState.UNKNOWN: {
-        await this.updateBoxState(box, BoxState.UNKNOWN, lockCode)
+        await this.updateBoxState(box, BoxState.UNKNOWN, context)
         break
       }
       case BoxState.ERROR: {
         await this.updateBoxState(
           box,
           BoxState.ERROR,
-          lockCode,
+          context,
           undefined,
           'Box entered error state on runner during startup wait loop',
         )
@@ -300,7 +341,7 @@ export class BoxStartAction extends BoxAction {
         this.logger.warn(
           `Box ${box.id} is in destroyed state while starting on runner ${box.runnerId}, prev runner ${box.prevRunnerId}`,
         )
-        await this.checkTimeoutError(box, 15, 'Timeout while starting box: Box is in unknown state on runner')
+        await this.checkTimeoutError(box, 15, 'Timeout while starting box: Box is in unknown state on runner', cause)
         return DONT_SYNC_AGAIN
       }
       // also any other state that is not STARTED
@@ -309,7 +350,7 @@ export class BoxStartAction extends BoxAction {
         await this.updateBoxState(
           box,
           BoxState.ERROR,
-          lockCode,
+          context,
           undefined,
           `Box is in unexpected state: ${boxInfo.state}`,
         )
@@ -320,7 +361,12 @@ export class BoxStartAction extends BoxAction {
     return SYNC_AGAIN
   }
 
-  private async checkTimeoutError(box: Box, timeoutMinutes: number, errorReason: string): Promise<boolean> {
+  private async checkTimeoutError(
+    box: Box,
+    timeoutMinutes: number,
+    errorReason: string,
+    cause?: BoxStateCause,
+  ): Promise<boolean> {
     const lastActivityAt = await this.boxActivityService.getLastActivityAt(box.id)
     if (lastActivityAt && lastActivityAt.getTime() < Date.now() - 1000 * 60 * timeoutMinutes) {
       const updateData: Partial<Box> = {
@@ -328,7 +374,7 @@ export class BoxStartAction extends BoxAction {
         errorReason,
         recoverable: false,
       }
-      await this.boxRepository.update(box.id, { updateData, entity: box })
+      await this.boxRepository.update(box.id, { updateData, entity: box, cause })
       return true
     }
     return false

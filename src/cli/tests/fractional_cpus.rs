@@ -40,14 +40,10 @@ async fn assert_quota(runtime: &BoxliteRuntime, id: &str, cpus: f64) {
         return;
     }
     let quota = std::fs::read_to_string(group.join("cpu.max")).unwrap();
-    if cpus.fract() == 0.0 {
-        assert!(quota.starts_with("max "));
-    } else {
-        assert_eq!(
-            quota.trim(),
-            format!("{} 100000", (cpus * 100_000.0) as u64)
-        );
-    }
+    assert_eq!(
+        quota.trim(),
+        format!("{} 100000", (cpus * 100_000.0) as u64)
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

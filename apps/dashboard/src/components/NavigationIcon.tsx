@@ -2,10 +2,10 @@
 import { CheckpointGlyph } from './CheckpointGlyph'
 import {
   AgentApp,
-  BookOpen,
   Building2,
   Container,
   CreditCardIcon,
+  FileText,
   Github,
   Globe,
   HardDrive,
@@ -31,7 +31,7 @@ const GLYPHS = {
   management: Settings,
   billing: CreditCardIcon,
   organization: Building2,
-  quickstart: BookOpen,
+  audit: FileText,
 }
 
 export type NavigationIconName = keyof typeof GLYPHS | 'checkpoint'
@@ -55,8 +55,6 @@ function SelectedFace({ name }: { name: NavigationIconName }) {
           <path d="M10 8h4M10 12h4M10 21v-3a2 2 0 0 1 4 0v3" className="navigation-icon-cutout" />
         </>
       )
-    case 'quickstart':
-      return <path d="M3 3h5a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H3a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1Z" />
     default:
       return null
   }

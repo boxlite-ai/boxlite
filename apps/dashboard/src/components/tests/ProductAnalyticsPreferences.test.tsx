@@ -6,13 +6,18 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter, Link } from 'react-router-dom'
 import { getByRole, queryByRole } from '@testing-library/dom'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { ProductAnalyticsProvider, ProductAnalyticsSettings } from '../ProductAnalyticsPreferences'
+import {
+  ProductAnalyticsProvider,
+  ProductAnalyticsSettings,
+  WelcomeAnalyticsConsent,
+} from '../ProductAnalyticsPreferences'
 import { captureSignupEntry, clearSignupSource } from '@/lib/signup-attribution'
-import { recordConsoleOnboardingStep, recordConsoleTabSelection } from '@/hooks/useConsoleAnalytics'
+import { recordConsoleTabSelection } from '@/hooks/useConsoleAnalytics'
 import { BOX_TEMPLATES } from '@/lib/quickstart/box-templates'
 import { getOnboardingInterfaces } from '@/lib/onboarding-code-examples'
 import { validOnboardingInteraction, type AnalyticsPreference } from '../../../../shared/console-analytics'
 import { RoutePath } from '@/enums/RoutePath'
+import { analyticsNoticeVersion } from '../../../../shared/console-analytics'
 
 const http = vi.hoisted(() => ({ get: vi.fn(), put: vi.fn(), post: vi.fn() }))
 vi.mock('@/hooks/useApi', () => ({ useApi: () => ({ axiosInstance: http }) }))
@@ -40,6 +45,7 @@ async function mount(path = '/dashboard/boxes?secret=raw-query') {
         <MemoryRouter initialEntries={[path]}>
           <ProductAnalyticsProvider>
             <ProductAnalyticsSettings />
+            <WelcomeAnalyticsConsent />
             <button data-console-action="new_box">Private project name</button>
             <button data-console-action="quickstart_template_selected" data-console-selection="pgvector">
               Select pgvector
@@ -76,7 +82,7 @@ beforeEach(() => {
   }))
   http.put.mockImplementation(async (_path, choice) => {
     allowed = choice.allowed
-    return { data: { allowed, version: 1, decidedAt: new Date().toISOString() } }
+    return { data: { allowed, version: analyticsNoticeVersion, decidedAt: new Date().toISOString() } }
   })
   http.post.mockResolvedValue({})
   host = document.createElement('div')
@@ -99,7 +105,7 @@ it('starts off, ignores the old browser choice, and sends only subsequent saniti
   expect(getByRole(host, 'switch', { name: 'Product analytics' }).getAttribute('aria-checked')).toBe('false')
   await click('Private project name')
   await click('Product analytics', 'switch')
-  expect(http.put).toHaveBeenCalledWith('/analytics/consent', { allowed: true, version: 1 })
+  expect(http.put).toHaveBeenCalledWith('/analytics/consent', { allowed: true, version: analyticsNoticeVersion })
   expect(http.post).not.toHaveBeenCalled()
   await click('terminal content')
   expect(http.post).not.toHaveBeenCalled()
@@ -120,11 +126,13 @@ it('starts off, ignores the old browser choice, and sends only subsequent saniti
   expect(JSON.stringify(events)).not.toMatch(
     /raw-query|private-box-id|private-referrer|Private project name|terminal content/,
   )
-  await act(async () => grant.resolve({ data: { allowed: true, version: 1, decidedAt: new Date().toISOString() } }))
+  await act(async () =>
+    grant.resolve({ data: { allowed: true, version: analyticsNoticeVersion, decidedAt: new Date().toISOString() } }),
+  )
   await act(pause)
   expect(http.get).toHaveBeenCalledTimes(1)
   await click('Product analytics', 'switch')
-  expect(http.put).toHaveBeenLastCalledWith('/analytics/consent', { allowed: false, version: 1 })
+  expect(http.put).toHaveBeenLastCalledWith('/analytics/consent', { allowed: false, version: analyticsNoticeVersion })
   await click('Private project name')
   expect(http.post).toHaveBeenCalledTimes(4)
 })
@@ -154,7 +162,7 @@ it('keeps reporting off when a fresh denial arrives during a failed withdrawal',
   const withdrawal = Promise.withResolvers<never>()
   http.put.mockReturnValueOnce(withdrawal.promise)
   await click('Product analytics', 'switch')
-  expect(http.put).toHaveBeenLastCalledWith('/analytics/consent', { allowed: false, version: 1 })
+  expect(http.put).toHaveBeenLastCalledWith('/analytics/consent', { allowed: false, version: analyticsNoticeVersion })
   http.get.mockResolvedValueOnce({ data: { allowed: true, enabledFrom: null } })
   await act(async () => {
     await client.invalidateQueries()
@@ -171,6 +179,24 @@ it('keeps analytics off if a user continues without granting consent', async () 
   await click('Open private box', 'link')
   expect(http.put).not.toHaveBeenCalled()
   expect(http.post).not.toHaveBeenCalled()
+})
+it('lets the welcome checkbox withdraw the grant it just saved', async () => {
+  await mount()
+  const welcome = () => getByRole<HTMLInputElement>(host, 'checkbox', { name: /Share Console\/Feature usage/ })
+  const toggle = async () => {
+    await act(async () => {
+      welcome().click()
+      await pause()
+    })
+    await act(pause)
+  }
+  await toggle()
+  expect(http.put).toHaveBeenLastCalledWith('/analytics/consent', { allowed: true, version: analyticsNoticeVersion })
+  expect(welcome().checked).toBe(true)
+  await toggle()
+  expect(http.put).toHaveBeenLastCalledWith('/analytics/consent', { allowed: false, version: analyticsNoticeVersion })
+  expect(welcome().checked).toBe(false)
+  expect(getByRole(host, 'switch', { name: 'Product analytics' }).getAttribute('aria-checked')).toBe('false')
 })
 it('honors an existing grant on the first admitted view and skips failed preference reads', async () => {
   allowed = true
@@ -210,7 +236,7 @@ it('collects until withdrawal succeeds and stops across cached organizations on 
   http.put.mockImplementationOnce(async () => {
     await withdrawal.promise
     allowed = false
-    return { data: { allowed, version: 1, decidedAt: new Date().toISOString() } }
+    return { data: { allowed, version: analyticsNoticeVersion, decidedAt: new Date().toISOString() } }
   })
   await click('Product analytics', 'switch')
   await click('Private project name')
@@ -346,17 +372,6 @@ it('sends one onboarding event per tagged Quickstart interaction', async () => {
     ['console_onboarding_step', 'quickstart_template_create_click', undefined],
     ['console_onboarding_step', 'quickstart_sdk_tab_selected', 'python'],
   ])
-})
-
-it('drops Welcome steps before grant and from a different organization', async () => {
-  await mount('/dashboard/welcome')
-  await act(async () => recordConsoleOnboardingStep('org_create_started', organizationId))
-  await click('Product analytics', 'switch')
-  expect(http.post).not.toHaveBeenCalled()
-  await act(async () => recordConsoleOnboardingStep('use_case_selected', 'old-org', 'browser-agent'))
-  await act(async () => recordConsoleOnboardingStep('org_create_started', organizationId))
-  expect(http.post).toHaveBeenCalledTimes(1)
-  expect(http.post.mock.calls[0][1]).toMatchObject({ event: 'console_onboarding_step', action: 'org_create_started' })
 })
 
 it('admits every public Quickstart interface and template ID', () => {

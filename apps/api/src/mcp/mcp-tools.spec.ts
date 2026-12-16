@@ -53,21 +53,17 @@ class OrganizationController {
 
 const spec = (name: string) => parse(readFileSync(resolve(__dirname, '../../../../openapi', name), 'utf8'))
 
-type Tool = {
-  name: string
-  handler: (args: Record<string, unknown>, ctx?: unknown, request?: unknown) => Promise<unknown> | unknown
-}
+type Tool = { name: string }
 
 async function registered(served: Parameters<McpTools['register']>[0]['served'] = () => true) {
   const tools: Tool[] = []
-  const dispatcher = { call: jest.fn().mockResolvedValue({ status: 200, json: { accepted: true } }) }
   const moduleRef = await Test.createTestingModule({
     imports: [DiscoveryModule],
     controllers: [DashboardBoxController, RunnerJobController, OrganizationController],
     providers: [
       McpTools,
       { provide: MCP_STRATEGY, useValue: { registerTool: (tool: Tool) => tools.push(tool) } },
-      { provide: McpDispatcher, useValue: dispatcher },
+      { provide: McpDispatcher, useValue: {} },
     ],
   }).compile()
   const app = moduleRef.createNestApplication()
@@ -78,7 +74,7 @@ async function registered(served: Parameters<McpTools['register']>[0]['served'] 
     .get(McpTools)
     .register({ box: spec('box.openapi.yaml'), admin: spec('admin.openapi.yaml'), dashboard, served })
   await app.close()
-  return { tools, catalog, dispatcher }
+  return { tools, catalog }
 }
 
 describe('McpTools.register', () => {
@@ -100,71 +96,27 @@ describe('McpTools.register', () => {
     }
   })
 
-  it('lists the direct box tools and four meta-tools, not one tool per operation', async () => {
-    const { tools, catalog } = await registered()
-
-    expect(tools.map((tool) => tool.name).sort()).toEqual(
-      [
-        'createBox',
-        'downloadFiles',
-        'getBox',
-        'getExecution',
-        'get_api_endpoint_schema',
-        'read_api_endpoint',
-        'write_api_endpoint',
-        'listBoxes',
-        'list_api_endpoints',
-        'removeBox',
-        'startBox',
-        'startExecution',
-        'stopBox',
-        'uploadFiles',
-      ].sort(),
-    )
-    expect(catalog.all().length).toBeGreaterThan(tools.length)
-  })
-
-  it.each([
-    ['read_api_endpoint', 'getBox', 'removeBox'],
-    ['write_api_endpoint', 'removeBox', 'getBox'],
-  ])('%s dispatches only its operation class', async (name, allowed, denied) => {
-    const { tools, dispatcher } = await registered()
-    const tool = tools.find((candidate) => candidate.name === name) as Tool
-
-    await tool.handler({ operationId: allowed, arguments: { box_id: 'b' } }, undefined, {})
-    expect(dispatcher.call).toHaveBeenCalledTimes(1)
-    dispatcher.call.mockClear()
-
-    expect(tool.handler({ operationId: denied }, undefined, {})).toMatchObject({ isError: true })
-    expect(dispatcher.call).not.toHaveBeenCalled()
-    expect(tool.handler({ operationId: 'missing' })).toMatchObject({ isError: true })
-  })
-
-  it('identifies the invocation tool in discovered endpoint schemas', async () => {
+  it('exposes only the ten direct tools', async () => {
     const { tools } = await registered()
-    const schema = tools.find((tool) => tool.name === 'get_api_endpoint_schema') as Tool
-    expect(schema.handler({ operationId: 'getBox' })).toMatchObject({
-      structuredContent: { invocationTool: 'read_api_endpoint' },
-    })
-    expect(schema.handler({ operationId: 'removeBox' })).toMatchObject({
-      structuredContent: { invocationTool: 'write_api_endpoint' },
-    })
+    expect(tools.map((tool) => tool.name).sort()).toEqual([
+      'createBox',
+      'downloadFiles',
+      'getBox',
+      'getExecution',
+      'listBoxes',
+      'removeBox',
+      'startBox',
+      'startExecution',
+      'stopBox',
+      'uploadFiles',
+    ])
   })
 
-  it('reaches delegable dashboard routes and leaves runner and JWT-only routes out', async () => {
-    const { tools } = await registered()
-    const list = tools.find((tool) => tool.name === 'list_api_endpoints') as Tool
-
-    const result = (await list.handler({})) as {
-      structuredContent: { endpoints: { operationId: string; path: string }[] }
-    }
-    const ids = result.structuredContent.endpoints.map((endpoint) => endpoint.operationId)
-
-    expect(result.structuredContent.endpoints).toContainEqual(
-      expect.objectContaining({ operationId: 'createAttachTicket', path: '/api/box/{boxIdOrName}/attach-tickets' }),
-    )
-    expect(ids).not.toContain('listJobs')
-    expect(ids).not.toContain('listOrganizations')
+  it('keeps delegable dashboard routes internal and excludes runner and JWT-only routes', async () => {
+    const { catalog } = await registered()
+    expect(catalog.get('createAttachTicket')?.path).toBe('/api/box/{boxIdOrName}/attach-tickets')
+    expect(catalog.get('listJobs')).toBeUndefined()
+    expect(catalog.get('listOrganizations')).toBeUndefined()
   })
 
   it('keeps the v1 route when the dashboard reuses an operationId', async () => {

@@ -8,7 +8,7 @@ import { createHmac, generateKeyPairSync, randomUUID } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { setTimeout as delay } from 'node:timers/promises'
+import { setImmediate as nextTurn, setTimeout as delay } from 'node:timers/promises'
 import { GitHubExecutionBackend } from './execution/backend'
 import { WorkerPool } from './execution/pool'
 import { WorkQueue } from './execution/work-queue'
@@ -18,7 +18,7 @@ import { Listener, ListenerHost } from './listener'
 import { ScaleSetController, ScaleSetWork } from './scale-set-controller'
 import { ActionsScaleSets } from './scale-set-client'
 import { SqliteStateDatabase } from './state/sqlite'
-import { StateCorrupt } from './state/database'
+import { LeaseLost, StateCorrupt } from './state/database'
 import { ExecutionLease, ListenerState, StateCheck } from './state/store'
 import { ListenerInbox, verifyWebhook } from './webhook'
 import { ConfirmedWorkerAbsent, ConfirmedWorkerCreationRejected, WorkerExecutor, WorkerState } from './worker'
@@ -41,6 +41,7 @@ class ActionsFixture {
   readonly requests: string[] = []
   readonly acquired: number[][] = []
   discoverCustom = false
+  backgroundLabel?: string
   defaultSet?: FixtureScaleSet
   labels = ['boxlite']
   rejectAcquisition = new Set<number>()
@@ -52,7 +53,14 @@ class ActionsFixture {
   readonly throttledSets = new Map<number, number>()
   rejectNextPoll = false
   target = 0
+  readonly registrations: FixtureScaleSet[] = []
+  readonly pollCapacities: number[] = []
   private readonly sets = new Map<number, FixtureScaleSet>()
+  register(set: FixtureScaleSet) {
+    this.registrations.push(set)
+    this.sets.set(set.id, set)
+    return set
+  }
   get definition() {
     return this.sets.get(9)
   }
@@ -148,11 +156,14 @@ class ActionsFixture {
     const data = options.body ? JSON.parse(String(options.body)) : undefined
     if (path.endsWith('/runnerscalesets')) {
       if (method === 'POST') {
-        if (this.discoverCustom && data.labels.some((label: { name: string }) => label.name === 'boxlite'))
+        if (
+          data.labels.some(
+            (label: { name: string }) =>
+              label.name === this.backgroundLabel || (this.discoverCustom && label.name === 'boxlite'),
+          )
+        )
           return Response.json((this.defaultSet = { ...data, id: 8 }))
-        const set = { ...data, id: 9 + this.sets.size }
-        this.sets.set(set.id, set)
-        return Response.json(set)
+        return Response.json(this.register({ ...data, id: 9 + this.registrations.length }))
       }
       const sets = [...this.sets.values(), this.defaultSet].filter(
         (value) => value && value.name === addr.searchParams.get('name'),
@@ -186,10 +197,23 @@ class ActionsFixture {
       })
     }
     const set = this.sets.get(setId)
+    if (setRoute && !set && !suffix) return new Response(null, { status: 404 })
+    if (set && !suffix && method === 'DELETE') {
+      this.sets.delete(setId)
+      return new Response(null, { status: 204 })
+    }
     if (set && !suffix && method === 'GET')
       return Response.json({
         ...set,
-        statistics: { totalAssignedJobs: this.target, totalAcquiredJobs: this.acquiredCount },
+        statistics: {
+          totalAssignedJobs: this.target,
+          totalAcquiredJobs: this.acquiredCount,
+          totalAvailableJobs: 0,
+          totalRunningJobs: 0,
+          totalRegisteredRunners: this.runners.size,
+          totalBusyRunners: 0,
+          totalIdleRunners: 0,
+        },
       })
     if (set && suffix === '/sessions' && method === 'POST') {
       const sessionId = randomUUID()
@@ -201,8 +225,9 @@ class ActionsFixture {
         statistics: { totalAssignedJobs: this.target, totalAcquiredJobs: this.initialAcquired },
       })
     }
-    if (set && method === 'DELETE' && suffix?.startsWith('/sessions/')) return new Response(null, { status: 204 })
+    if (method === 'DELETE' && suffix?.startsWith('/sessions/')) return new Response(null, { status: set ? 204 : 404 })
     if (path === '/messages' && method === 'GET') {
+      this.pollCapacities.push(Number(new Headers(options.headers).get('X-ScaleSetMaxCapacity')))
       if (this.rejectNextPoll) {
         this.rejectNextPoll = false
         return new Response('private response body', { status: 503 })
@@ -282,12 +307,84 @@ function signedJob(job: number, status: 'queued' | 'completed' = 'queued', label
   )!
 }
 
+function deferred<T = void>() {
+  let resolve!: (value: T) => void
+  const promise = new Promise<T>((done) => {
+    resolve = done
+  })
+  return { promise, resolve }
+}
+
 const scenarios = [
+  'rotates an idle set on rollover after empty polls with a first snapshot notice',
+  'rotates an idle set on rollover after zero messages when a job interrupts the new drain',
+  'keeps an idle set on rollover when a second job interrupts a stalled first snapshot drain',
+  'keeps an idle set on rollover when statistics find a first snapshot assignment',
+  'keeps an idle set on rollover when the first snapshot loses capacity during drain',
+  'keeps an idle set on rollover when the first snapshot drain receives an event without a request ID',
+  'wakes an idle set on rollover with a job received during discovery',
+  'rechecks an idle set on rollover after worker release',
+  'rechecks an idle set on rollover after zero-capacity polling starts',
+  'wakes an idle set on rollover after a notice enters the first snapshot',
+  'wakes an idle set on rollover after a notice interrupts the new drain',
+  'leaves an idle set parked on rollover after confirmed deletion',
+  'avoids GitHub on rollover when a stale scan still lists an idle set after confirmed deletion',
+  'parks an idle set on rollover after the original ID disappeared',
+  'leaves a session for fresh demand during paged idle recovery',
+  'acknowledges a late completion when the last worker releases first on an idle set',
+  'acknowledges a late completion while the last worker releases on an idle set',
+  'retires on higher deployment during scale set authorization',
+  'reports same deployment takeover during scale set authorization',
+  'reports corrupt lease during scale set authorization',
+  'keeps capacity for an idle set when the last worker releases during the quota read',
+  'keeps capacity for an idle set when the last worker releases during the quota read retry',
+  'retires an idle set when the last worker releases after the absent scan',
+  'retires an idle set when the last worker releases during the absent scan',
+  'retires an idle set when the last worker releases before the absent scan',
+  'serves new demand on an idle set when the last worker releases before the absent scan',
   'retains both queued notices when one slot accepts only one offer',
   'keeps a queued job across an empty poll with spare capacity',
   'keeps a queued wake when a zero-capacity poll reports another job completed',
   'keeps a replacement job awake when the original job completes during its poll',
-  'parks an empty session and wakes on a new signed notice during close',
+  'provisions an assigned job first seen on the final inspection of an idle set',
+  'preserves an idle set when a queued notice commits before retirement',
+  'preserves an idle set when a scanned notice commits before retirement',
+  'retires an idle set when an unrelated label notice commits before retirement',
+  'wakes a recovered zero-capacity poll on an idle set',
+  'preserves an idle set with a notice in the first takeover snapshot',
+  'preserves an idle set with a notice in the first takeover snapshot during peer recovery',
+  'keeps the original name after a delayed deletion of an idle set',
+  'retires an idle set once for two concurrent wakes',
+  'retires an idle set and reconciles a lost reply on takeover',
+  'retires an idle set and finds a replacement after its create reply is lost',
+  'retires an idle set and fences a late DELETE reply after takeover',
+  'retires an idle set and leaves it parked until demand returns',
+  'preserves an idle set when demand interrupts its drain',
+  'preserves an idle set when the drain returns a job offer',
+  'parks an idle set with incomplete service statistics until its retry',
+  'retries an idle set with incomplete service statistics when the deadline passes during session cleanup',
+  'resumes an idle set with an available job despite incomplete statistics',
+  'requeues an idle set with an available job when a label waits',
+  'stops requeueing an idle set with an available job after a zero count when a label waits',
+  'retires an idle set alongside another drained label in the same scope',
+  'yields an idle set after its zero-capacity response when a label waits',
+  'admits an unrelated repository notice during an idle set inbox check',
+  'keeps an idle set when its owner stops before confirming the inbox',
+  'schedules jobs assigned to an idle set during the fresh inbox read',
+  'preserves an idle set when a matching notice arrives during its last GitHub read',
+  'preserves an idle set when a matching notice arrives during its final journal write',
+  'preserves an idle set when a matching notice arrives during its final credential exchange',
+  'preserves an idle set when a new owner takes over during its final credential exchange',
+  'preserves an idle set when a stale inbox snapshot misses a queued job',
+  'preserves an idle set when a provider counter is missing',
+  'preserves an idle set when its identity changes',
+  'preserves an idle set when a worker is reserved during its last read',
+  'keeps polling an idle set when a worker is reserved before its intent and statistics are incomplete',
+  'retires an idle set after another label claims a slot during its journal commit',
+  'retires an idle set after draining the original registration again on takeover',
+  'preserves an idle set with assigned work after an uncertain DELETE',
+  'preserves an idle set while its deletion outcome is unknown',
+  'preserves an idle set when the admin exchange returns 404 on takeover',
   'does not retry registration after the only queued job completes during backoff',
   'replays a queued notice after takeover interrupts its first poll',
   'subtracts assigned jobs from acquired holds on an idle poll',
@@ -302,6 +399,8 @@ const scenarios = [
   'refreshes stale assigned demand on the existing poll without querying idle or fresh sets',
   'keeps statistics permission denial local to the affected set',
   'honors a secondary statistics rate limit without retry headers',
+  'wakes an opening session conflict when a queued job arrives',
+  'caps an opening session conflict while a job waits',
   'distinguishes registration backoff for 401',
   'distinguishes registration backoff for 403',
   'distinguishes registration backoff for a provider cooldown',
@@ -330,6 +429,10 @@ const scenarios = [
   'returns an undispatched reservation for a deleted set',
   'gives every queued specification a turn beyond the session limit',
   'recovers an occupied label past a full page of sleeping registrations',
+  'keeps a conflicting active worker update unacknowledged',
+  'accepts a late completion if cleanup wins the worker update',
+  'opens a repository session with one App credential',
+  'opens an organization session with one App credential',
   'credits work only to the original JIT runner',
   'rejects conflicting persisted request identities on restore',
   'opens a healthy specification while 64 sessions back off',
@@ -358,7 +461,9 @@ const scenarios = [
 ] as const
 for (const storage of ['sqlite', 'postgres'])
   (storage === 'postgres' && !process.env.DB_HOST ? describe.skip : describe)('scale set listener ' + storage, () => {
-    it.each(scenarios)(
+    it.each(
+      scenarios.filter((scenario) => storage === 'postgres' || !scenario.includes('unrelated repository notice')),
+    )(
       '%s through the listener',
       async (scenario) => {
         const directory = mkdtempSync(join(tmpdir(), 'ci-scale-sets-'))
@@ -380,11 +485,33 @@ for (const storage of ['sqlite', 'postgres'])
           await pg.query('CREATE SCHEMA ' + schema)
           await pg.query(postgresStateTable)
         }
+        const idlePage = scenario.includes('paged idle recovery')
         const pagedRestore =
+          idlePage ||
           scenario === 'gives every queued specification a turn beyond the session limit' ||
           scenario === 'recovers an occupied label past a full page of sleeping registrations'
-        const database = db ?? new PostgresStateDatabase(pg!)
-        const state = new ListenerState(database, 'test', pagedRestore ? 1 : undefined)
+        let onNoticePage: ((prefix: unknown) => Promise<void>) | undefined
+        const connection = pg
+        const database =
+          connection && scenario.includes('unrelated repository notice')
+            ? new PostgresStateDatabase({
+                transaction: (isolation, run) =>
+                  connection.transaction(isolation, (tx) =>
+                    run({
+                      query: async (sql, args) => {
+                        const rows = await tx.query(sql, args)
+                        if (sql.includes('ORDER BY record_key LIMIT')) await onNoticePage?.(args?.[2])
+                        return rows
+                      },
+                    }),
+                  ),
+              })
+            : (db ?? new PostgresStateDatabase(pg!))
+        const rollover = scenario.includes('on rollover')
+        const authorizing = scenario.endsWith('during scale set authorization')
+        const exchangeTakeover = scenario.includes('takes over during its final credential exchange')
+        const deployment = pagedRestore || rollover || authorizing || exchangeTakeover ? 1 : undefined
+        let state = new ListenerState(database, 'test', deployment)
         const journal = new ExecutionJournal(state)
         const fixture = new ActionsFixture()
         const fetch = jest.spyOn(globalThis, 'fetch').mockImplementation(fixture.fetch.bind(fixture))
@@ -396,10 +523,14 @@ for (const storage of ['sqlite', 'postgres'])
           installation: { id: 0, account: { ...fixture.repository.owner, type: 'User' } },
           runners: { kind: 'repository', repository: fixture.repository, allowPrivate: true, allowPublic: false },
         }
+        const checksSetRetirement = scenario.includes('an idle set')
+        const checkCredential = scenario.endsWith('with one App credential')
         let source: CredentialSource = { kind: 'pat', repository: 21, token: () => 'local-token' }
         if (
           scenario === 'keeps a replacement job awake when the original job completes during its poll' ||
-          scenario === 'parks an empty session and wakes on a new signed notice during close' ||
+          checksSetRetirement ||
+          authorizing ||
+          checkCredential ||
           scenario === 'does not retry registration after the only queued job completes during backoff' ||
           scenario === 'checks an organization runner group' ||
           scenario === 'starts an organization worker with the custom resource label'
@@ -418,6 +549,20 @@ for (const storage of ['sqlite', 'postgres'])
             ...scope.installation,
             permissions: { metadata: 'read', actions: 'read', organization_self_hosted_runners: 'write' },
             suspended: false,
+          }
+          if (scenario.startsWith('opens a repository session')) {
+            scope.installation = { id: 1, account: { ...fixture.repository.owner, type: 'User' } }
+            scope.runners = {
+              kind: 'repository',
+              repository: fixture.repository,
+              allowPublic: false,
+              allowPrivate: true,
+            }
+            fixture.installation = {
+              ...scope.installation,
+              permissions: { metadata: 'read', administration: 'write' },
+              suspended: false,
+            }
           }
           const keys = generateKeyPairSync('rsa', { modulusLength: 2048 })
           source = {
@@ -466,7 +611,6 @@ for (const storage of ['sqlite', 'postgres'])
           }),
         }
         const errors: string[] = []
-        const inbox = new ListenerInbox(state)
         const observe = jest.fn()
         if (scenario === 'continues assigning workers when the event observer throws')
           observe.mockImplementation(() => {
@@ -481,10 +625,14 @@ for (const storage of ['sqlite', 'postgres'])
             ]),
           report: (error, operation) => errors.push(operation + ': ' + String(error)),
           scan: jest.fn(),
-          accept: (event) => inbox.receive(event),
+          accept: (event) => new ListenerInbox(state).receive(event),
         }
         const report = jest.spyOn(host, 'report')
-        let listener: Listener
+        let listener: Listener | undefined
+        const receive = (notice: ReturnType<typeof signedJob>) => {
+          if (!listener) throw Error('Start the listener before sending a job notice')
+          return listener.receive(notice)
+        }
         let maximum = 2
         let policyOwner: ExecutionLease | undefined
         let policyChecks: StateCheck[] | undefined
@@ -506,7 +654,7 @@ for (const storage of ['sqlite', 'postgres'])
         let started = false
         const start = (queued = true) => {
           const controller = new AbortController()
-          listener = new Listener({
+          const owner = new Listener({
             state,
             host,
             worker: { image: 'jitbox', cpus: 2, memoryMiB: 2048, labels: ['boxlite'] },
@@ -516,28 +664,32 @@ for (const storage of ['sqlite', 'postgres'])
                 return { limits: [{ maximum, domain: 'organization' }], checks: policyChecks }
               },
             },
-            timing: { tickMs: 5 },
+            timing: { tickMs: authorizing || exchangeTakeover ? 60_000 : 5 },
           })
+          listener = owner
           const initial = !started
           started = true
           const task = (async () => {
             if (initial && queued && !fixture.discoverCustom) await seedNotice(99999, 'boxlite')
-            if (!initial) {
-              // The previous listener has stopped. Allow the next owner to take over immediately.
+            if (!initial && !rollover) {
+              // Expire the stored lease even if the previous owner still awaits a DELETE reply.
               await database.transaction('test', async (tx) => {
                 const lease = (await tx.get('@lease', true))!
                 const expired = { ...lease, version: randomUUID(), payload: { until: 0 } }
                 expect(await tx.put(expired, lease.version)).toBe(true)
               })
             }
-            await listener.run(controller.signal)
+            await owner.run(controller.signal)
           })()
           return async () => {
             controller.abort()
             await task
           }
         }
-        const until = async (predicate: () => boolean | Promise<boolean>) => {
+        const until = async (
+          predicate: () => boolean | Promise<boolean>,
+          wait: () => Promise<void> = () => delay(10),
+        ) => {
           const deadline = performance.now() + 4500
           while (!(await predicate())) {
             if (performance.now() > deadline)
@@ -545,16 +697,461 @@ for (const storage of ['sqlite', 'postgres'])
                 'Listener deadline: ' +
                   JSON.stringify({ errors: errors.slice(-4), requests: fixture.requests.slice(-8) }),
               )
-            await delay(10)
+            await wait()
           }
         }
         let stop: (() => Promise<void>) | undefined
         try {
           await journal.initialize()
+          if (exchangeTakeover) expect(await state.activate()).toBe(true)
+          if (authorizing) {
+            expect(await state.activate()).toBe(true)
+            const entered = deferred()
+            const resume = deferred()
+            let closed = 0
+            host.backend = async (original, lease) => {
+              const authorize = async () => {
+                entered.resolve()
+                await resume.promise
+              }
+              const backend = new GitHubExecutionBackend(state, lease, original, source, { workers, authorize }, [
+                'boxlite',
+              ])
+              const close = backend.close.bind(backend)
+              backend.close = async () => {
+                await close()
+                closed++
+              }
+              return backend
+            }
+            stop = start()
+            try {
+              await entered.promise
+              await until(() => !!listener?.['wake'], nextTurn)
+              const higher = scenario.startsWith('retires')
+              const corrupt = scenario.includes('corrupt')
+              if (!higher) {
+                await database.transaction('test', async (tx) => {
+                  const lease = await tx.get('@lease', true)
+                  if (!lease) throw new Error('Expected an active lease')
+                  const change = corrupt ? { schema: 77 } : { payload: { until: 0 } }
+                  expect(await tx.put({ ...lease, version: randomUUID(), ...change }, lease.version)).toBe(true)
+                })
+              }
+              if (!corrupt) {
+                const replacement = new ListenerState(database, 'test', higher ? 2 : 1)
+                expect(await replacement.activate()).toBe(true)
+                expect(await replacement.acquire(randomUUID(), 30_000)).toBeDefined()
+              }
+              resume.resolve()
+              await until(() => report.mock.calls.length > 0 || (higher && closed > 0), nextTurn)
+              if (higher) expect(report).not.toHaveBeenCalled()
+              else {
+                expect(report).toHaveBeenCalledTimes(1)
+                expect(report).toHaveBeenCalledWith(
+                  expect.objectContaining({ name: corrupt ? 'StateCorrupt' : 'LeaseLost' }),
+                  'scale-set-session',
+                  expect.objectContaining({ stage: 'authority' }),
+                )
+              }
+              if (!corrupt) expect(closed).toBe(1)
+              expect(fixture.sessions).toHaveLength(0)
+              expect(workers.create).not.toHaveBeenCalled()
+              return
+            } finally {
+              resume.resolve()
+            }
+          }
+          if (rollover || scenario.includes('last worker releases')) {
+            if (rollover) expect(await state.activate()).toBe(true)
+            const quotaRace = scenario.includes('during the quota read')
+            const count = scenario.endsWith('quota read retry') ? 2 : 1
+            maximum = quotaRace ? count : 10
+            stop = start(false)
+            const owner = listener
+            if (!owner) throw new Error('Expected a running listener')
+            const key = scopeKey(decodeScope(scope))
+            const cycle = owner['cycle'].bind(owner)
+            const paused = deferred<Parameters<Listener['cycle']>>()
+            const resume = deferred()
+            const releasing = deferred()
+            const allowRelease = deferred()
+            const released = deferred()
+            // Step the real listener session while its planner and execution queues run independently.
+            owner['cycle'] = async (...args) => {
+              paused.resolve(args)
+              await resume.promise
+            }
+            try {
+              const [session, signal] = await paused.promise
+              const tick = async () => {
+                await cycle(session, signal)
+                await until(() => !session.planning.revision(key), nextTurn)
+              }
+              await receive(signedJob(901))
+              await tick()
+              await until(() => fixture.pollCapacities.length === 1, nextTurn)
+              fixture.publish(1, count)
+              await until(() => fixture.acknowledged.includes(1), nextTurn)
+              await tick()
+              const runtime = session.runtimes.get(key)
+              if (!runtime) throw new Error('Missing listener runtime for the assigned job')
+              const { pool } = runtime
+              const { rows } = await journal.workers(session.lease, key)
+              const [worker] = rows
+              const settled = () =>
+                until(() => rows.every((row) => !session.execution.revision(row.record.key)), nextTurn)
+              await settled()
+              expect(pool.chargedInSet(9)).toBe(count)
+              const completions = [...fixture.runners.values()].map((runner) => ({
+                messageType: 'JobCompleted',
+                runnerName: runner.name,
+                runnerId: runner.id,
+              }))
+              await receive(signedJob(901, 'completed'))
+              const late = scenario.startsWith('acknowledges a late completion')
+              fixture.publish(2, 0, [], late ? [] : completions)
+              await until(() => fixture.acknowledged.includes(2), nextTurn)
+              expect(boxes.size).toBe(count)
+              for (const box of boxes.values()) {
+                box.status = 'stopped'
+                box.exit_code = 0
+              }
+              await tick()
+              await settled()
+              expect(boxes.size).toBe(0)
+              expect(await journal.used(scope.organization)).toBe(count)
+              expect(pool.chargedInSet(9)).toBe(count)
+
+              const ledger = owner['journal']
+              if (quotaRace) {
+                await until(() => fixture.pollCapacities.length === 3, nextTurn)
+                const read = ledger.remainingCapacity.bind(ledger)
+                const advance = ledger.advance.bind(ledger)
+                const permits = new Map(rows.map((row) => [row.record.key, deferred()]))
+                const snapshots: number[] = []
+                jest.spyOn(ledger, 'advance').mockImplementation(async (...args) => {
+                  if (args[3].box?.phase === 'absent') await permits.get(args[1])?.promise
+                  return advance(...args)
+                })
+                // Commit one real release between each quota snapshot and its return to the poller.
+                jest.spyOn(ledger, 'remainingCapacity').mockImplementation(async (...args) => {
+                  const free = await read(...args)
+                  const index = snapshots.length
+                  snapshots.push(free)
+                  if (!index) await tick()
+                  const row = rows[index]
+                  if (row) {
+                    permits.get(row.record.key)?.resolve()
+                    await until(() => !session.execution.revision(row.record.key), nextTurn)
+                  }
+                  return free
+                })
+                try {
+                  fixture.publish(3, 0)
+                  await until(() => fixture.pollCapacities.length === 4, nextTurn)
+                  expect(fixture.pollCapacities.at(-1)).toBe(count)
+                  expect(await journal.used(scope.organization)).toBe(0)
+                  expect(pool.chargedInSet(9)).toBe(0)
+                  fixture.publish(4, 0)
+                  await until(() => fixture.pollCapacities.length === 5, nextTurn)
+                  expect(fixture.pollCapacities.at(-1)).toBe(count)
+                  expect(snapshots).toEqual(count === 1 ? [0, 1, 1] : [0, 1, 2, 2])
+                  expect(workers.create).toHaveBeenCalledTimes(count)
+                  expect(workers.deliverJit).toHaveBeenCalledTimes(count)
+                  return
+                } finally {
+                  for (const permit of permits.values()) permit.resolve()
+                }
+              }
+              if (late) {
+                const cleanupFirst = scenario.includes('releases first')
+                const resumeWrite = deferred()
+                const advance = ledger.advance.bind(ledger)
+                let pausedWrite = false
+                jest.spyOn(ledger, 'advance').mockImplementation(async (...args) => {
+                  const change = args[3]
+                  if (!pausedWrite && (cleanupFirst ? change.runner?.worked : change.box?.phase === 'absent')) {
+                    pausedWrite = true
+                    await resumeWrite.promise
+                  }
+                  return advance(...args)
+                })
+                const send = () => fixture.publish(3, 0, [], completions)
+                const ack = () => fixture.acknowledged.includes(3)
+                try {
+                  expect((await ledger.allocation(session.lease, worker.record.key))?.value).toMatchObject({
+                    closing: true,
+                    delivery: 'done',
+                  })
+                  if (cleanupFirst) {
+                    send()
+                    await until(() => pausedWrite || ack(), nextTurn)
+                    await tick()
+                    await settled()
+                    resumeWrite.resolve()
+                    await until(() => ack() || report.mock.calls.length > 0, nextTurn)
+                  } else {
+                    await tick()
+                    await until(() => pausedWrite, nextTurn)
+                    send()
+                    await until(ack, nextTurn)
+                    resumeWrite.resolve()
+                    await settled()
+                  }
+                  expect(report).not.toHaveBeenCalled()
+                  expect(fixture.acknowledged).toEqual([1, 2, 3])
+                  expect(fixture.sessions).toHaveLength(1)
+                  expect((await journal.scope(session.lease, key)).active).toBe(0)
+                  expect(await journal.used(scope.organization)).toBe(0)
+                  expect(pool.chargedInSet(9)).toBe(0)
+                  expect(workers.create).toHaveBeenCalledTimes(1)
+                  expect(workers.deliverJit).toHaveBeenCalledTimes(1)
+                  return
+                } finally {
+                  resumeWrite.resolve()
+                }
+              }
+              const release = ledger.release.bind(ledger)
+              jest.spyOn(ledger, 'release').mockImplementationOnce(async (...args) => {
+                releasing.resolve()
+                await allowRelease.promise
+                await release(...args)
+                released.resolve()
+              })
+              await tick()
+              await releasing.promise
+              const read = ledger.workers.bind(ledger)
+              let scannedPhase: string | undefined
+              jest.spyOn(ledger, 'workers').mockImplementationOnce(async (...args) => {
+                const snapshot = await read(...args)
+                scannedPhase = snapshot.rows[0]?.value.box.phase
+                if (scenario.includes('during the absent scan')) {
+                  allowRelease.resolve()
+                  await released.promise
+                }
+                return snapshot
+              })
+              if (scenario.includes('before')) {
+                allowRelease.resolve()
+                await released.promise
+              }
+              await tick()
+              if (rollover || scenario.includes('after')) allowRelease.resolve()
+              await settled()
+              expect(scannedPhase).toBe(scenario.includes('before') ? undefined : 'absent')
+              expect(report).not.toHaveBeenCalled()
+
+              for (let i = 0; i < 10; i++) await tick()
+              expect((await journal.scope(session.lease, key)).active).toBe(0)
+              expect(await journal.used(scope.organization)).toBe(0)
+              owner['cycle'] = cycle
+              resume.resolve()
+              if (rollover) {
+                expect(pool.chargedInSet(9)).toBe(0)
+                const deleted = scenario.includes('confirmed deletion')
+                const snapshot = scenario.includes('stale scan')
+                  ? await ScaleSetController.recover(state, session.lease)
+                  : undefined
+                const missing = scenario.includes('disappeared')
+                const queued = scenario.includes('first snapshot')
+                const interrupt = !queued && scenario.includes('interrupts')
+                const duringDiscovery = scenario.includes('during discovery')
+                const path = '/tenant/_apis/runtime/runnerscalesets/9'
+                const registration = 'scale-set/' + key.slice(6) + '/boxlite'
+                const saved = async () => (await state.read([registration]))[0].payload as { set: number | null }
+                if (scenario.includes('zero-capacity') || deleted) {
+                  for (let i = 0; i < 2; i++) await fixture.completeIdlePoll(until)
+                  expect(fixture.pollCapacities.at(-1)).toBe(0)
+                  if (deleted) {
+                    fixture.idle()
+                    await until(async () => (await saved()).set === null)
+                  }
+                }
+                expect(await saved()).toMatchObject({ set: deleted ? null : 9, held: 0, assigned: 0, pending: [] })
+                const successor = new ListenerState(database, 'test', 2)
+                expect(await successor.activate()).toBe(true)
+                expect(await state.superseded()).toBe(true)
+                await stop()
+                state = successor
+                if (missing) await fixture.fetch('https://local.invalid' + path, { method: 'DELETE' })
+                if (queued) await new ListenerInbox(state).receive(signedJob(902))
+                if (duringDiscovery) {
+                  const discover = host.discover
+                  host.discover = async (...args) => {
+                    await new ListenerInbox(state).receive(signedJob(902))
+                    return discover(...args)
+                  }
+                }
+                const polls = fixture.pollCapacities.length
+                const requests = fixture.requests.length
+                const actions = () =>
+                  fixture.requests.slice(requests).filter((call) => /runnerscalesets|\/messages/.test(call))
+                const firstCycle = deferred<Parameters<Listener['cycle']>[0]>()
+                // Replay a real scan that finished before the parking write, on a backend with no connection.
+                const scan = snapshot && jest.spyOn(ScaleSetController, 'recover').mockResolvedValueOnce(snapshot)
+                stop = start(false)
+                if (!listener) throw Error('Expected a successor')
+                const next = listener['cycle'].bind(listener)
+                listener['cycle'] = async (...args) => {
+                  await next(...args)
+                  firstCycle.resolve(args[0])
+                }
+                const recovered = await firstCycle.promise.finally(() => scan?.mockRestore())
+                expect(recovered.runtimes.has(key)).toBe(!deleted || !!snapshot)
+                if (snapshot) {
+                  const sets = recovered.runtimes.get(key)?.sets
+                  if (!sets) throw Error('Expected the saved idle registration to be checked')
+                  await until(() => !sets['lanes'].size, nextTurn)
+                  expect(fixture.requests.slice(requests)).toEqual([])
+                }
+                if (duringDiscovery) {
+                  expect(recovered.runtimes.get(key)?.sets?.['demand'].has('boxlite')).toBe(true)
+                  expect(observe).toHaveBeenCalledWith(
+                    expect.objectContaining({ event: 'ci-listener-inbox', queued: 1 }),
+                  )
+                }
+                if (missing) {
+                  await until(async () => (await saved()).set === null)
+                  expect(actions()).toEqual(['GET ' + path])
+                } else if (deleted) {
+                  expect(actions()).toEqual([])
+                } else {
+                  await until(() => fixture.pollCapacities.length > polls)
+                  expect(fixture.pollCapacities.slice(polls)).toEqual([10])
+                  if (!queued && !duringDiscovery) {
+                    await fixture.completeIdlePoll(until)
+                    expect(fixture.pollCapacities.slice(polls)).toEqual([10, 0])
+                    if (!interrupt) {
+                      fixture.idle()
+                      await until(async () => (await saved()).set === null)
+                      expect(actions()).toEqual([
+                        'GET ' + path,
+                        'POST ' + path + '/sessions',
+                        'GET /messages',
+                        'GET /messages',
+                        'GET ' + path,
+                        'DELETE ' + path,
+                      ])
+                    }
+                  }
+                }
+                expect(fixture.registrations).toHaveLength(1)
+                if (!queued && !duringDiscovery) {
+                  const beforeWake = fixture.pollCapacities.length
+                  await receive(signedJob(902))
+                  await until(() => fixture.pollCapacities.length > beforeWake)
+                }
+                const reuse = queued || interrupt || duringDiscovery
+                expect(fixture.pollCapacities.at(-1)).toBe(10)
+                expect(fixture.requests.filter((call) => call === 'DELETE ' + path)).toHaveLength(reuse ? 0 : 1)
+                expect(fixture.registrations).toHaveLength(reuse ? 1 : 2)
+                expect(fixture.registrations.at(-1)).toEqual({ ...fixture.registrations[0], id: reuse ? 9 : 10 })
+                const rotate = scenario.startsWith('rotates')
+                const keep = scenario.startsWith('keeps')
+                const assignment = scenario.includes('statistics find')
+                if (rotate || keep) {
+                  const zeros = scenario.includes('zero messages')
+                  const reply = async (id: number) => {
+                    const before = fixture.pollCapacities.length
+                    if (zeros) fixture.publish(id, 0)
+                    else fixture.idle()
+                    await until(() => fixture.pollCapacities.length > before, nextTurn)
+                  }
+                  await reply(3)
+                  expect(fixture.pollCapacities.at(-1)).toBe(10)
+                  if (assignment) fixture.target = 1
+                  await reply(4)
+                  if (assignment) expect(await saved()).toMatchObject({ set: 9, assigned: 1 })
+                  else {
+                    expect(fixture.pollCapacities.at(-1)).toBe(0)
+                    if (scenario.includes('loses capacity')) {
+                      maximum = 0
+                      await reply(5)
+                      expect(await saved()).toMatchObject({ set: 9, assigned: 0 })
+                      expect(fixture.pollCapacities.at(-1)).toBe(0)
+                      maximum = 10
+                      await reply(6)
+                      expect(fixture.pollCapacities.at(-1)).toBe(10)
+                    } else if (scenario.includes('without a request ID')) {
+                      fixture.publish(5, 0, [], [{ messageType: 'JobAssigned' }])
+                      await until(() => fixture.acknowledged.includes(5))
+                      await until(() => fixture.pollCapacities.at(-1) === 10)
+                      expect(await saved()).toMatchObject({ set: 9, assigned: 0 })
+                    } else if (keep) {
+                      await receive(signedJob(903))
+                      await until(() => fixture.pollCapacities.at(-1) === 10)
+                    } else {
+                      await reply(5)
+                      if (zeros) expect(fixture.acknowledged.slice(-3)).toEqual([3, 4, 5])
+                      expect(fixture.registrations).toEqual([
+                        fixture.registrations[0],
+                        { ...fixture.registrations[0], id: 10 },
+                      ])
+                      expect(actions().filter((call) => call === 'DELETE ' + path)).toHaveLength(1)
+                      expect(await saved()).toMatchObject({ set: 10, assigned: 0, held: 0 })
+                      for (let i = 0; i < 4; i++) await reply(6 + i)
+                      expect(fixture.pollCapacities.slice(-5)).toEqual([10, 10, 10, 10, 10])
+                    }
+                    expect(workers.create).toHaveBeenCalledTimes(1)
+                    expect(await journal.used(scope.organization)).toBe(0)
+                  }
+                  expect((await state.read(['notice/1/902']))[0]).toBeDefined()
+                  if (keep) expect(actions()).not.toContain('DELETE ' + path)
+                }
+                if (!assignment) fixture.publish(11, 1)
+                await until(() => delivered.size === 2)
+                expect(fixture.sessions).toHaveLength((reuse && !rotate) || deleted || missing ? 2 : 3)
+                expect(workers.create).toHaveBeenCalledTimes(2)
+                expect(workers.deliverJit).toHaveBeenCalledTimes(2)
+                expect(fixture.requests.filter((call) => call.endsWith('/generatejitconfig'))).toHaveLength(2)
+                expect(await journal.used(scope.organization)).toBe(1)
+                return
+              }
+              const newDemand = scenario.startsWith('serves new demand')
+              for (let i = 0; i < 10 && fixture.definition; i++) {
+                if (newDemand && fixture.pollCapacities.at(-1) === 0) break
+                const polls = fixture.pollCapacities.length
+                fixture.idle()
+                await until(() => !fixture.definition || fixture.pollCapacities.length > polls, nextTurn)
+              }
+              expect({
+                charged: pool.chargedInSet(9),
+                polls: fixture.pollCapacities.slice(2),
+                retired: !fixture.definition,
+              }).toEqual({ charged: 0, polls: [10, 10, 0], retired: !newDemand })
+              const path = '/tenant/_apis/runtime/runnerscalesets/9'
+              const registrations = () => fixture.requests.filter((call) => call.endsWith('/generatejitconfig'))
+              expect(workers.create).toHaveBeenCalledTimes(1)
+              expect(workers.deliverJit).toHaveBeenCalledTimes(1)
+              expect(registrations()).toHaveLength(1)
+              if (newDemand) {
+                await receive(signedJob(902))
+                await until(() => fixture.pollCapacities.at(-1) === 10, nextTurn)
+                fixture.publish(3, 1)
+                await until(() => delivered.size === 2, nextTurn)
+                expect(fixture.requests).not.toContain('DELETE ' + path)
+                expect(fixture.registrations).toHaveLength(1)
+                expect(pool.chargedInSet(9)).toBe(1)
+                expect(await journal.used(scope.organization)).toBe(1)
+                expect(workers.create).toHaveBeenCalledTimes(2)
+                expect(workers.deliverJit).toHaveBeenCalledTimes(2)
+                expect(registrations()).toHaveLength(2)
+              } else {
+                const requests = fixture.requests.filter((call) => call.endsWith(path))
+                expect(requests.slice(-2)).toEqual(['GET ' + path, 'DELETE ' + path])
+              }
+            } finally {
+              allowRelease.resolve()
+              resume.resolve()
+            }
+            return
+          }
           if (
             scenario === 'refreshes stale assigned demand on the existing poll without querying idle or fresh sets' ||
             scenario === 'keeps statistics permission denial local to the affected set' ||
             scenario === 'honors a secondary statistics rate limit without retry headers' ||
+            scenario.includes('opening session conflict') ||
             scenario.startsWith('distinguishes registration backoff')
           ) {
             const denied = scenario === 'keeps statistics permission denial local to the affected set'
@@ -611,6 +1208,48 @@ for (const storage of ['sqlite', 'postgres'])
             const calls = (path: string) => fixture.requests.filter((value) => value === 'GET ' + path).length
             const poll = () => fixture.completeIdlePoll(until)
             try {
+              if (scenario.includes('opening session conflict')) {
+                const queued = scenario.startsWith('caps')
+                await seedNotice(901, 'boxlite')
+                const [row] = await state.read(['notice/0/901'])
+                const notify = () => controller.observe([{ label: 'boxlite', row }])
+                let attempts = 0
+                fixture.target = 0
+                fetch.mockImplementation(async (input, opts = {}) => {
+                  if (new URL(String(input)).pathname.endsWith('/sessions') && ++attempts <= 6)
+                    return new Response(null, { status: 409 })
+                  return fixture.fetch(input, opts)
+                })
+                const timers = jest.spyOn(globalThis, 'setTimeout')
+                try {
+                  if (queued) notify()
+                  else controller.restoreLabel('boxlite')
+                  for (let i = 1; i <= 6; i++) {
+                    await until(() => errors.length === i && !controller['lanes'].size, nextTurn)
+                    const timer = controller['cooling'].get('boxlite')
+                    const index = timers.mock.results.findIndex((result) => result.value === timer)
+                    const [retry, ms] = timers.mock.calls[index]
+                    expect(attempts).toBe(i)
+                    if (queued) expect(ms).toBeLessThan(5500)
+                    if (!queued && i === 6) {
+                      expect(ms).toBeGreaterThan(31000)
+                      notify()
+                      expect(controller['cooling'].has('boxlite')).toBe(false)
+                    } else {
+                      clearTimeout(timer)
+                      elapsed += Number(ms) + 5
+                      retry()
+                    }
+                  }
+                  await until(() => calls('/messages') > 0)
+                  expect(attempts).toBe(7)
+                  expect(fixture.registrations).toHaveLength(1)
+                  expect(fixture.sessions).toHaveLength(1)
+                } finally {
+                  timers.mockRestore()
+                }
+                return
+              }
               if (scenario.startsWith('distinguishes registration backoff')) {
                 const rest = scenario.endsWith('REST secondary limit')
                 const limited = rest || scenario.endsWith('provider cooldown')
@@ -868,12 +1507,12 @@ for (const storage of ['sqlite', 'postgres'])
               return fixture.fetch(input, options)
             })
             stop = start(false)
-            await listener!.receive(signedJob(904))
+            await receive(signedJob(904))
             await until(() => report.mock.calls.some(([, , context]) => context?.retryAt !== undefined))
             const deadline = report.mock.calls.find(([, , context]) => context?.retryAt !== undefined)![2]!.retryAt!
             const before = registrations
             expect(before).toBeGreaterThan(0)
-            await listener!.receive(signedJob(904, 'completed'))
+            await receive(signedJob(904, 'completed'))
             expect(await state.read(['notice/1/904'])).toEqual([])
             await until(() => Date.now() >= deadline + 100)
             expect(registrations).toBe(before)
@@ -883,11 +1522,11 @@ for (const storage of ['sqlite', 'postgres'])
             const observed = jest.spyOn(ScaleSetController.prototype, 'observe')
             try {
               stop = start(false)
-              await listener!.receive(signedJob(901))
+              await receive(signedJob(901))
               const polls = () => fixture.requests.filter((request) => request === 'GET /messages').length
               await until(() => polls() === 1)
-              await listener!.receive(signedJob(901, 'completed'))
-              await listener!.receive(signedJob(902))
+              await receive(signedJob(901, 'completed'))
+              await receive(signedJob(902))
               await until(() =>
                 observed.mock.calls.some(([notices]) => notices.length === 1 && notices[0].row.key === 'notice/1/902'),
               )
@@ -905,48 +1544,831 @@ for (const storage of ['sqlite', 'postgres'])
             }
             return
           }
-          if (scenario === 'parks an empty session and wakes on a new signed notice during close') {
-            let closing = false
-            let resume!: () => void
-            const release = new Promise<void>((resolve) => {
-              resume = resolve
+          if (scenario.includes('alongside another drained label')) {
+            const peer = new ActionsFixture('peer-')
+            const inspected = new Set<number>()
+            let release!: () => void
+            const bothInspected = new Promise<void>((resolve) => {
+              release = resolve
             })
             fetch.mockImplementation(async (input, options = {}) => {
-              if (options.method === 'DELETE' && new URL(String(input)).pathname.includes('/sessions/')) {
-                closing = true
-                await release
+              if (String(input) === peer.queue) return peer.fetch(input, options)
+              const path = new URL(String(input)).pathname
+              if (path.endsWith('/10/sessions') && options.method === 'POST') {
+                const session = await fixture.fetch(input, options)
+                return Response.json({ ...(await session.json()), messageQueueUrl: peer.queue })
+              }
+              const exact = /\/runnerscalesets\/(9|10)$/.exec(path)
+              if (exact && options.method === 'GET') {
+                const id = Number(exact[1])
+                const broker = id === 9 ? fixture : peer
+                if (broker.pollCapacities.at(-1) === 0) {
+                  inspected.add(id)
+                  await bothInspected
+                }
               }
               return fixture.fetch(input, options)
             })
+            const observed = jest.spyOn(ScaleSetController.prototype, 'observe')
+            const removed = (id: number) =>
+              fixture.requests.includes('DELETE /tenant/_apis/runtime/runnerscalesets/' + id)
             try {
               stop = start(false)
-              const first = signedJob(901)
-              expect(await listener!.receive(first)).toBe('stored')
-              expect(await listener!.receive(first)).toBe('duplicate')
-              await until(() => fixture.requests.includes('GET /messages'))
+              const custom = ['boxlite-1vcpu-1gbmem-10gbdisk']
+              await receive(signedJob(901, 'queued'))
+              await until(() => fixture.pollCapacities.length === 1)
+              await receive(signedJob(902, 'queued', custom))
+              await until(() => peer.pollCapacities.length === 1)
+              observed.mockClear()
+              await receive(signedJob(901, 'completed'))
+              await receive(signedJob(902, 'completed', custom))
+              await until(() => observed.mock.calls.some(([rows]) => rows.length === 0))
+              for (const [id, broker] of [
+                [9, fixture],
+                [10, peer],
+              ] as const) {
+                broker.idle()
+                await until(() => broker.pollCapacities.at(-1) === 0)
+                broker.idle()
+                await until(() => inspected.has(id))
+              }
+              release()
+              await until(
+                () =>
+                  (removed(9) || fixture.pollCapacities.length > 2) && (removed(10) || peer.pollCapacities.length > 2),
+              )
+              expect([removed(9), removed(10)]).toEqual([true, true])
+              expect([fixture.pollCapacities, peer.pollCapacities]).toEqual([
+                [2, 0],
+                [2, 0],
+              ])
+            } finally {
+              release()
+              observed.mockRestore()
+            }
+            return
+          }
+          if (checkCredential) {
+            stop = start()
+            await until(() => fixture.pollCapacities.length > 0)
+            expect(fixture.requests.filter((r) => r.endsWith('/access_tokens'))).toHaveLength(1)
+            expect(fixture.requests.filter((r) => r.endsWith('/registration-token'))).toHaveLength(1)
+            expect(fixture.requests.filter((r) => r === 'DELETE /installation/token')).toHaveLength(1)
+            expect(fixture.sessions).toHaveLength(1)
+            return
+          }
+          if (checksSetRetirement) {
+            const oldPath = '/tenant/_apis/runtime/runnerscalesets/9'
+            let key: string
+            const registration = async () => {
+              if (!policyOwner) throw Error('Expected a lease after the first capacity poll')
+              key ??= (await state.scan(policyOwner, { prefix: 'scale-set/' }))[0].key
+              const payload = (await state.read([key]))[0]?.payload
+              if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw Error('Missing registration')
+              return payload
+            }
+            const uncertain = scenario.includes('uncertain DELETE')
+            const credential404 = scenario.includes('admin exchange returns 404')
+            const unknown = credential404 || scenario.includes('outcome is unknown')
+            const late = scenario.includes('late DELETE')
+            const lost = scenario.includes('lost reply')
+            const parked = scenario.includes('parked until')
+            const slowClose = scenario.includes('deadline passes during session cleanup')
+            const delayedDelete = scenario.includes('after a delayed deletion')
+            const wakeRecovered = scenario.includes('recovered zero-capacity')
+            const knownOnTakeover = scenario.includes('first takeover snapshot')
+            const redrain = scenario.includes('draining the original') || wakeRecovered || knownOnTakeover
+            const peer = new ActionsFixture('peer-')
+            const reserveDuringRead = scenario.includes('reserved during its last read')
+            if (lost) fixture.labels = ['boxlite-1vcpu-1gbmem-10gbdisk']
+            const job = (id: number, status: 'queued' | 'completed' = 'queued') => signedJob(id, status, fixture.labels)
+            let reservedSet: number | undefined
+            let deleting = false
+            let uncertainReads = 0
+            let release!: () => void
+            const reply = new Promise<void>((resolve) => {
+              release = resolve
+            })
+            let atLastCheck = false
+            const exchangeBeforeDelete = scenario.includes('during its final credential exchange')
+            let readyForDelete = false
+            if (scenario.includes('during its final journal write') || exchangeBeforeDelete) {
+              const commit = state.commit.bind(state)
+              jest.spyOn(state, 'commit').mockImplementation(async (...args) => {
+                const rows = await commit(...args)
+                if (
+                  !atLastCheck &&
+                  rows.some(
+                    ({ key, payload }) =>
+                      key.startsWith('scale-set/') &&
+                      payload &&
+                      typeof payload === 'object' &&
+                      !Array.isArray(payload) &&
+                      payload.retiring &&
+                      !payload.checkingInbox,
+                  )
+                ) {
+                  readyForDelete = true
+                  if (!exchangeBeforeDelete) {
+                    atLastCheck = true
+                    await reply
+                  }
+                }
+                return rows
+              })
+            }
+            fetch.mockImplementation(async (input, options = {}) => {
+              const path = new URL(String(input)).pathname
+              if (exchangeBeforeDelete && path === '/actions/runner-registration') {
+                if (readyForDelete && !atLastCheck) {
+                  atLastCheck = true
+                  await reply
+                }
+                const claims = { exp: Math.floor(Date.now() / 1000) + 45 }
+                return Response.json({
+                  url: fixture.service,
+                  token: 'a.' + Buffer.from(JSON.stringify(claims)).toString('base64url') + '.c',
+                })
+              }
+              if (
+                scenario.includes('during its last GitHub read') &&
+                path === oldPath &&
+                (options.method ?? 'GET') === 'GET' &&
+                fixture.pollCapacities.includes(0) &&
+                !atLastCheck
+              ) {
+                atLastCheck = true
+                await reply
+              }
+              if (scenario.includes('when a label waits')) {
+                if (String(input) === peer.queue) return peer.fetch(input, options)
+                if (path.endsWith('/sessions') && options.method === 'POST' && path !== oldPath + '/sessions') {
+                  const response = await fixture.fetch(input, options)
+                  const queue = path.endsWith('/10/sessions') ? peer.queue : fixture.queue + '/peer'
+                  return Response.json({ ...(await response.json()), messageQueueUrl: queue })
+                }
+                if (path === '/messages/peer') {
+                  const signal = options.signal
+                  if (!signal) throw Error('Expected peer poll to be abortable')
+                  await delay(60000, undefined, { signal })
+                }
+              }
+              if (path === oldPath && options.method === 'DELETE') {
+                if (deleting && redrain) return fixture.fetch(input, options)
+                deleting = true
+                if (uncertain) fixture.target = 1
+                const response =
+                  delayedDelete || uncertain || unknown || redrain ? undefined : await fixture.fetch(input, options)
+                await reply
+                if (lost || !response) throw Error('Lost DELETE response')
+                return response
+              }
+              if (deleting && credential404 && path === '/actions/runner-registration') {
+                uncertainReads++
+                return new Response(null, { status: 404 })
+              }
+              if (path === oldPath && deleting && options.method !== 'DELETE') {
+                if (unknown) {
+                  uncertainReads++
+                  return new Response(null, { status: 503 })
+                }
+                if (late) return Response.json(null)
+              }
+              const result = await fixture.fetch(input, options)
+              if (slowClose && options.method === 'DELETE' && path.startsWith(oldPath + '/sessions/')) await reply
+              if (
+                scenario.includes('create reply is lost') &&
+                path.endsWith('/runnerscalesets') &&
+                options.method === 'POST' &&
+                fixture.registrations.length === 2
+              )
+                throw Error('Lost registration response')
+              if (delayedDelete && path === oldPath && deleting && result.status === 200) {
+                const old = await result.json()
+                old.statistics.totalAvailableJobs = 1
+                return Response.json(old)
+              }
+              if (path === oldPath && scenario.includes('identity changes') && fixture.pollCapacities.includes(0)) {
+                return Response.json({ ...(await result.json()), runnerGroupId: 88 })
+              }
+              if (
+                scenario.includes('with an available job') &&
+                path === oldPath &&
+                options.method === 'GET' &&
+                fixture.pollCapacities.includes(0)
+              ) {
+                const body = await result.json()
+                const reopened = fixture.requests.some((r) => r.startsWith('DELETE ' + oldPath + '/sessions/'))
+                body.statistics.totalAvailableJobs = reopened && scenario.includes('after a zero count') ? 0 : 1
+                delete body.statistics.totalIdleRunners
+                return Response.json(body)
+              }
+              if (path === oldPath && reserveDuringRead && fixture.pollCapacities.includes(0)) {
+                if (!policyOwner) throw Error('Expected a lease during retirement')
+                const [scopeRow] = await state.scan(policyOwner, { prefix: 'scope/' })
+                const slot = await journal.reserve(
+                  policyOwner,
+                  scopeRow.key,
+                  null,
+                  { limits: [{ maximum: 2, domain: 'organization' }] },
+                  { labels: fixture.labels, scaleSet: 9 },
+                )
+                reservedSet = slot?.value.supply?.scaleSet
+              }
+              return result
+            })
+            const peerClaimsSlot = scenario.includes('another label claims')
+            const ownReservation = scenario.includes('reserved before its intent')
+            if (peerClaimsSlot || ownReservation) {
+              const peerLabel = 'boxlite-1vcpu-1gbmem-10gbdisk'
+              fixture.backgroundLabel = peerLabel
+              const commit = state.commit.bind(state)
+              let interleaved = false
+              jest.spyOn(state, 'commit').mockImplementation(async (...args) => {
+                const intent = args[1].find(
+                  ({ key, payload }) =>
+                    key.startsWith('scale-set/') &&
+                    payload &&
+                    typeof payload === 'object' &&
+                    !Array.isArray(payload) &&
+                    payload.retiring === true,
+                )
+                if (intent && !interleaved) {
+                  interleaved = true
+                  const [scopeRow] = await state.scan(args[0], { prefix: 'scope/' })
+                  const registration = (await state.read([intent.key]))[0]
+                  const slot = await journal.reserve(
+                    args[0],
+                    scopeRow.key,
+                    null,
+                    {
+                      limits: [{ maximum: 2, domain: 'organization' }],
+                      checks: ownReservation ? [{ key: registration.key, version: registration.version }] : [],
+                    },
+                    ownReservation ? { labels: fixture.labels, scaleSet: 9 } : { labels: [peerLabel], scaleSet: 8 },
+                  )
+                  reservedSet = slot?.value.supply?.scaleSet
+                }
+                return commit(...args)
+              })
+            }
+            const unrelatedNotice = scenario.includes('unrelated label notice')
+            if (scenario.includes('notice commits before retirement')) {
+              const commit = state.commit.bind(state)
+              let inserted = false
+              jest.spyOn(state, 'commit').mockImplementation(async (...args) => {
+                const preparing = args[1].some(
+                  ({ key, payload }) =>
+                    key.startsWith('scale-set/') &&
+                    payload &&
+                    typeof payload === 'object' &&
+                    !Array.isArray(payload) &&
+                    payload.retiring === true,
+                )
+                if (preparing && !inserted) {
+                  inserted = true
+                  if (scenario.includes('scanned notice')) {
+                    const scans = state.scans()
+                    host.scan = async (claim) => ({
+                      queued: async () => [
+                        {
+                          repository: 21,
+                          run: 31,
+                          job: 902,
+                          status: 'queued',
+                          runner: null,
+                          labels: fixture.labels,
+                        },
+                      ],
+                      publish: (jobs) => scans.publish(claim, jobs, fixture.labels),
+                      close: async () => {},
+                    })
+                    await scans.synchronize(args[0], 'app', scope.binding, [scope])
+                    await until(async () => (await state.read(['notice/1/902'])).length === 1)
+                  } else if (unrelatedNotice) {
+                    fixture.backgroundLabel = 'boxlite-1vcpu-1gbmem-10gbdisk'
+                    expect(await receive(signedJob(902, 'queued', [fixture.backgroundLabel]))).toBe('stored')
+                  } else expect(await receive(job(902))).toBe('stored')
+                }
+                return commit(...args)
+              })
+            }
+            let releaseSnapshot: (() => void) | undefined
+            let pauseSnapshot = false
+            let firstIntent = false
+            const pendingTakeover = scenario.includes('before confirming the inbox')
+            const staleSnapshot = scenario.includes('stale inbox snapshot')
+            const assignedDuringRead = scenario.includes('during the fresh inbox read')
+            if (pendingTakeover || staleSnapshot || assignedDuringRead) {
+              const recover = state.recover.bind(state)
+              jest.spyOn(state, 'recover').mockImplementation(async (...args) => {
+                const rows = await recover(...args)
+                if (
+                  (pauseSnapshot || (assignedDuringRead && firstIntent)) &&
+                  !releaseSnapshot &&
+                  args[2]?.includes('notice/')
+                ) {
+                  await new Promise<void>((resolve) => {
+                    releaseSnapshot = resolve
+                  })
+                }
+                return rows
+              })
+              const commit = state.commit.bind(state)
+              jest.spyOn(state, 'commit').mockImplementation(async (...args) => {
+                const result = await commit(...args)
+                const intent = result.some(
+                  ({ key, payload }) =>
+                    key.startsWith('scale-set/') &&
+                    payload &&
+                    typeof payload === 'object' &&
+                    !Array.isArray(payload) &&
+                    payload.retiring === true,
+                )
+                if (intent && !firstIntent) {
+                  firstIntent = true
+                  if (pendingTakeover) await reply
+                }
+                return result
+              })
+            }
+            let releasePage: (() => void) | undefined
+            let pagePaused = false
+            if (scenario.includes('unrelated repository notice')) {
+              const commit = state.commit.bind(state)
+              let preparing = false,
+                prepared = false
+              jest.spyOn(state, 'commit').mockImplementation(async (...args) => {
+                const intent = args[1].some(
+                  ({ key, payload }) =>
+                    key.startsWith('scale-set/') &&
+                    payload &&
+                    typeof payload === 'object' &&
+                    !Array.isArray(payload) &&
+                    payload.retiring === true,
+                )
+                if (intent) preparing = true
+                const result = await commit(...args)
+                if (intent) prepared = true
+                return result
+              })
+              onNoticePage = async (prefix) => {
+                if (pagePaused || !((preparing && prefix === 'notice/1/') || (prepared && prefix === 'notice/'))) return
+                pagePaused = true
+                await new Promise<void>((resolve) => {
+                  releasePage = resolve
+                })
+              }
+            }
+            let firstOwner: (() => Promise<void>) | undefined
+            try {
+              stop = start(false)
+              const first = job(901)
+              expect(await receive(first)).toBe('stored')
+              expect(await receive(first)).toBe('duplicate')
+              await until(() => fixture.pollCapacities.length > 0)
+              await registration()
               const observed = jest.spyOn(ScaleSetController.prototype, 'observe')
               try {
-                await listener!.receive(signedJob(901, 'completed'))
+                await receive(job(901, 'completed'))
                 await until(() => observed.mock.calls.some(([notices]) => notices.length === 0))
               } finally {
                 observed.mockRestore()
               }
               fixture.idle()
-              await until(() => closing || fixture.requests.filter((request) => request === 'GET /messages').length > 1)
-              expect(closing).toBe(true)
-              expect(fixture.sessions).toHaveLength(1)
-              expect(await listener!.receive(signedJob(902))).toBe('stored')
-              await until(() =>
-                observe.mock.calls.some(([event]) => event.event === 'ci-job-notification' && event.jobId === 902),
+              await until(
+                () => fixture.pollCapacities.length > 1 || fixture.requests.some((r) => r.includes('/sessions/')),
               )
-              resume()
+              expect(fixture.pollCapacities).toEqual([2, 0])
+              if (scenario.includes('interrupts its drain') || scenario.includes('returns a job offer')) {
+                if (scenario.includes('interrupts its drain')) {
+                  await receive(job(902))
+                  await until(() => fixture.pollCapacities.length > 2)
+                  expect(fixture.pollCapacities.at(-1)).toBe(2)
+                }
+                fixture.publish(1, 0, [902])
+                await until(() => fixture.acknowledged.includes(1))
+                expect(fixture.acquired).toEqual([[902]])
+                expect(deleting).toBe(false)
+                return
+              }
+              if (scenario.includes('notice commits before retirement')) {
+                fixture.idle()
+                await until(() => deleting || fixture.pollCapacities.length > 2)
+                expect(deleting).toBe(unrelatedNotice)
+                expect(await state.read(['notice/1/902'])).toHaveLength(1)
+                if (unrelatedNotice) {
+                  release()
+                  await until(async () => (await registration()).set === null)
+                } else expect(await registration()).toMatchObject({ set: 9 })
+                return
+              }
+              if (scenario.includes('first seen on the final inspection')) {
+                fixture.target = 1
+                for (let i = 0; i < 4; i++) {
+                  const polls = fixture.pollCapacities.length
+                  fixture.idle()
+                  await until(() => fixture.pollCapacities.length > polls)
+                }
+                expect((await registration()).assigned).toBe(1)
+                await until(() => delivered.size === 1)
+                expect(deleting).toBe(false)
+                return
+              }
+              if (exchangeTakeover) {
+                const attempt = jest.spyOn(ActionsScaleSets.prototype, 'deleteSetIfIdle')
+                try {
+                  fixture.idle()
+                  // Hand off between inbox checks so only the final lease check can stop the DELETE.
+                  await until(() => atLastCheck && !!listener?.['wake'], nextTurn)
+                  const successor = new ListenerState(database, 'test', 2)
+                  expect(await successor.activate()).toBe(true)
+                  expect(await successor.acquire(randomUUID(), 30_000)).toBeDefined()
+                  release()
+                  const [outcome] = await Promise.allSettled([attempt.mock.results[0].value])
+                  expect(deleting).toBe(false)
+                  expect(outcome).toMatchObject({ status: 'rejected', reason: expect.any(LeaseLost) })
+                  expect(await registration()).toMatchObject({ set: 9, retiring: true })
+                } finally {
+                  attempt.mockRestore()
+                }
+                return
+              }
+              if (scenario.includes('matching notice arrives during')) {
+                const seen = jest.spyOn(ScaleSetController.prototype, 'observe')
+                try {
+                  fixture.idle()
+                  await until(() => atLastCheck)
+                  await receive(job(902))
+                  await until(() =>
+                    seen.mock.calls.some(([rows]) => rows.some(({ row }) => row.key === 'notice/1/902')),
+                  )
+                  release()
+                  await until(() => deleting || fixture.pollCapacities.length > 2)
+                  expect(deleting).toBe(false)
+                  expect((await registration()).set).toBe(9)
+                  expect(fixture.pollCapacities.at(-1)).toBe(2)
+                } finally {
+                  seen.mockRestore()
+                }
+                return
+              }
+              if (assignedDuringRead) {
+                fixture.idle()
+                await until(() => releaseSnapshot !== undefined)
+                fixture.target = 1
+                releaseSnapshot?.()
+                await until(async () => deleting || (await registration()).assigned === 1)
+                expect(deleting).toBe(false)
+                expect((await registration()).assigned).toBe(1)
+                await until(() => delivered.size === 1)
+                return
+              }
+              if (pendingTakeover || staleSnapshot) {
+                if (staleSnapshot) {
+                  pauseSnapshot = true
+                  await until(() => releaseSnapshot !== undefined)
+                  // This read has already taken its snapshot. Begin retirement with a newer durable notice.
+                  await receive(job(902))
+                }
+                fixture.idle()
+                await until(() => firstIntent || deleting || fixture.pollCapacities.length > 2)
+                if (pendingTakeover) {
+                  await receive(job(902))
+                  firstOwner = stop
+                  stop = start(false)
+                } else releaseSnapshot?.()
+                await until(() => deleting || fixture.pollCapacities.length >= 3)
+                expect(deleting).toBe(false)
+                expect(fixture.pollCapacities.at(-1)).toBe(2)
+                expect(fixture.registrations).toHaveLength(1)
+                release()
+                return
+              }
+              if (scenario.includes('unrelated repository notice') && pg) {
+                fixture.idle()
+                await until(() => pagePaused)
+                const publisher = new ListenerState(
+                  new PostgresStateDatabase({
+                    transaction: (isolation, run) =>
+                      pg.transaction(isolation, async (tx) => {
+                        await tx.query("SET LOCAL lock_timeout='750ms'")
+                        return run(tx)
+                      }),
+                  }),
+                  'test',
+                )
+                try {
+                  // Use the same label on a repository outside this scope, on another connection.
+                  await publisher.ingress('1/55', (tx) =>
+                    tx.write([
+                      {
+                        key: 'notice/1/955',
+                        expected: null,
+                        payload: {
+                          installationId: 1,
+                          accountId: 7,
+                          repositoryId: 55,
+                          labels: ['boxlite'],
+                          job: { id: 955, runId: 31 },
+                        },
+                      },
+                    ]),
+                  )
+                  expect(await publisher.read(['notice/1/955'])).toHaveLength(1)
+                } finally {
+                  releasePage?.()
+                }
+                await until(() => deleting)
+                release()
+                return
+              }
+              if (scenario.includes('when a label waits') || scenario.includes('incomplete service')) {
+                const seen = jest.spyOn(ScaleSetController.prototype, 'observe')
+                const timers = jest.spyOn(globalThis, 'setTimeout')
+                try {
+                  if (scenario.includes('when a label waits')) {
+                    for (let disk = 1; disk <= 64; disk++)
+                      await receive(signedJob(1500 + disk, 'queued', [`boxlite-1vcpu-1gbmem-${disk}gbdisk`]))
+                    await until(() => seen.mock.calls.some(([rows]) => rows.length === 64))
+                  } else fixture.acquiredCount = undefined
+                  const closed = () => fixture.requests.some((r) => r.startsWith('DELETE ' + oldPath + '/sessions/'))
+                  fixture.idle()
+                  await until(() => closed() || fixture.pollCapacities.length > 2)
+                  if (scenario.includes('with an available job')) {
+                    expect(fixture.pollCapacities).toEqual([2, 0, 2])
+                    fixture.idle()
+                    await until(() => fixture.sessions.length === 65 && peer.pollCapacities.length === 1)
+                    expect(closed()).toBe(true)
+                    // Let a different label yield. No webhook wakes the original set.
+                    peer.idle()
+                    await until(() => fixture.pollCapacities.length > 3 || peer.pollCapacities.length > 1)
+                    expect(fixture.pollCapacities).toEqual([2, 0, 2, 2])
+                    if (scenario.includes('after a zero count')) {
+                      fixture.idle()
+                      await until(() => peer.pollCapacities.length === 2)
+                      peer.idle()
+                      await until(() => fixture.pollCapacities.length > 4 || peer.pollCapacities.length > 2)
+                      expect(fixture.pollCapacities).toHaveLength(4)
+                      expect(peer.pollCapacities).toHaveLength(3)
+                      return
+                    }
+                    fixture.publish(1, 0, [905])
+                    await until(() => fixture.acknowledged.includes(1))
+                    expect(fixture.acquired).toEqual([[905]])
+                    expect(deleting).toBe(false)
+                    return
+                  }
+                  expect({ closed: closed(), capacities: fixture.pollCapacities }).toEqual({
+                    closed: true,
+                    capacities: [2, 0],
+                  })
+                  expect(deleting).toBe(false)
+                  expect(await registration()).toMatchObject({ set: 9 })
+                  if (scenario.includes('when a label waits')) await until(() => fixture.sessions.length === 65)
+                  else {
+                    const index = timers.mock.calls.findIndex(
+                      ([, ms]) => typeof ms === 'number' && ms >= 49000 && ms <= 50000,
+                    )
+                    const retry = timers.mock.calls[index]?.[0]
+                    if (!retry) throw Error('Expected the idle retry deadline to be armed')
+                    clearTimeout(timers.mock.results[index].value)
+                    const clock = jest.spyOn(Date, 'now').mockReturnValue(Date.now() + 51000)
+                    try {
+                      retry()
+                    } finally {
+                      clock.mockRestore()
+                    }
+                    if (slowClose) {
+                      expect(fixture.sessions).toHaveLength(1)
+                      fixture.acquiredCount = 0
+                      release()
+                    }
+                    await until(() => fixture.pollCapacities.length === 3)
+                    expect(fixture.pollCapacities.at(-1)).toBe(2)
+                    expect(fixture.registrations).toHaveLength(1)
+                    if (slowClose) {
+                      fixture.idle()
+                      await until(() => fixture.pollCapacities.at(-1) === 0)
+                      fixture.idle()
+                      await until(async () => (await registration()).set === null)
+                      expect(fixture.sessions).toHaveLength(2)
+                      expect(fixture.pollCapacities).toEqual([2, 0, 2, 0])
+                    }
+                  }
+                } finally {
+                  timers.mockRestore()
+                  seen.mockRestore()
+                }
+                return
+              }
+              if (ownReservation) {
+                fixture.acquiredCount = undefined
+                fixture.idle()
+                const closed = () =>
+                  fixture.requests.some((request) => request.startsWith('DELETE ' + oldPath + '/sessions/'))
+                await until(() => closed() || fixture.pollCapacities.length > 2)
+                expect(reservedSet).toBe(9)
+                expect(closed()).toBe(false)
+                expect(fixture.pollCapacities[2]).toBeGreaterThan(0)
+                return
+              }
+              if (scenario.includes('with an available job')) {
+                fixture.idle()
+                const closed = () =>
+                  fixture.requests.some((request) => request.startsWith('DELETE ' + oldPath + '/sessions/'))
+                await until(() => closed() || fixture.pollCapacities.length > 2)
+                expect(fixture.pollCapacities).toEqual([2, 0, 2])
+                expect(closed()).toBe(false)
+                expect((await registration()).assigned).toBe(0)
+                fixture.publish(1, 0, [905])
+                await until(() => fixture.acknowledged.includes(1))
+                expect(fixture.acquired).toEqual([[905]])
+                return
+              }
+              if (scenario.includes('counter is missing')) {
+                fixture.acquiredCount = undefined
+                fixture.idle()
+                await until(() => fixture.requests.some((r) => r.startsWith('DELETE ' + oldPath + '/sessions/')))
+                expect(deleting).toBe(false)
+                expect(fixture.definition?.id).toBe(9)
+                await receive(job(902))
+                await until(() => fixture.pollCapacities.length === 3)
+                expect(fixture.pollCapacities).toEqual([2, 0, 2])
+                expect(fixture.registrations).toHaveLength(1)
+                return
+              }
+              fixture.idle()
+              if (scenario.includes('identity changes') || reserveDuringRead) {
+                await until(() => fixture.pollCapacities.length > 2 || errors.length > 0)
+                expect(deleting).toBe(false)
+                expect(fixture.definition?.id).toBe(9)
+                if (reserveDuringRead) expect(reservedSet).toBe(9)
+                return
+              }
+              if (peerClaimsSlot) {
+                await until(() => deleting || errors.length > 0)
+                expect(errors).toEqual([])
+                expect(deleting).toBe(true)
+                expect(reservedSet).toBe(8)
+                release()
+                await until(async () => (await registration()).set === null)
+                await receive(job(902))
+                await until(() => fixture.sessions.length === 2)
+                expect(fixture.registrations[1]).toEqual({ ...fixture.registrations[0], id: 10 })
+                return
+              }
+              await until(() => deleting)
+              expect(await registration()).toMatchObject({ set: 9, retiring: true })
+              if (parked) {
+                release()
+                await until(async () => (await registration())?.set === null)
+                expect(fixture.registrations).toHaveLength(1)
+              }
+              if (knownOnTakeover) {
+                const recoveringPeer = scenario.includes('during peer recovery')
+                if (recoveringPeer) {
+                  if (!policyOwner) throw Error('Expected the retiring owner')
+                  const [scopeRow] = await state.scan(policyOwner, { prefix: 'scope/' })
+                  fixture.backgroundLabel = 'boxlite-1vcpu-1gbmem-10gbdisk'
+                  const slot = await journal.reserve(
+                    policyOwner,
+                    scopeRow.key,
+                    null,
+                    { limits: [{ maximum: 2, domain: 'organization' }], checks: [] },
+                    { labels: [fixture.backgroundLabel], scaleSet: 8 },
+                  )
+                  expect(slot?.value.supply?.scaleSet).toBe(8)
+                }
+                expect(await receive(job(904))).toBe('stored')
+                release()
+                await stop()
+                const workers = journal.workers
+                const reads = jest.spyOn(ExecutionJournal.prototype, 'workers')
+                let resumeRecovery: (() => void) | undefined
+                if (recoveringPeer)
+                  reads.mockImplementationOnce(async function (this: ExecutionJournal, ...args) {
+                    await new Promise<void>((resolve) => {
+                      resumeRecovery = resolve
+                    })
+                    return workers.apply(this, args)
+                  })
+                try {
+                  stop = start(false)
+                  await until(() => fixture.pollCapacities.length >= 3 && (!recoveringPeer || !!resumeRecovery))
+                  if (fixture.pollCapacities.at(-1) === 0) fixture.idle()
+                  const capacity = recoveringPeer ? 1 : 2
+                  const removed = () => fixture.requests.includes('DELETE ' + oldPath)
+                  await until(() => removed() || fixture.pollCapacities.at(-1) === capacity)
+                  expect(fixture.requests).not.toContain('DELETE ' + oldPath)
+                  expect(fixture.pollCapacities).toEqual([2, 0, capacity])
+                  expect(await registration()).toMatchObject({ set: 9, retiring: false })
+                  fixture.publish(1, 0, [904])
+                  await until(() => fixture.acknowledged.includes(1))
+                  expect(fixture.acquired).toEqual([[904]])
+                } finally {
+                  resumeRecovery?.()
+                  reads.mockRestore()
+                }
+                return
+              }
+              if (wakeRecovered) {
+                release()
+                await stop()
+                stop = start(false)
+                await until(() => fixture.pollCapacities.length >= 3)
+                expect(fixture.pollCapacities.at(-1)).toBe(0)
+                const poll = fetch.mock.calls
+                  .filter(([url, opts]) => String(url) === fixture.queue && (opts?.method ?? 'GET') === 'GET')
+                  .at(-1)
+                const signal = poll?.[1]?.signal
+                const seen = jest.spyOn(ScaleSetController.prototype, 'observe')
+                try {
+                  expect(await receive(job(902))).toBe('stored')
+                  await until(() =>
+                    seen.mock.calls.some(([rows]) => rows.some(({ row }) => row.key === 'notice/1/902')),
+                  )
+                  expect(signal?.aborted).toBe(true)
+                  await until(() => fixture.pollCapacities.at(-1) === 2)
+                } finally {
+                  seen.mockRestore()
+                }
+                return
+              }
+              const notices = ['notice/1/902', 'notice/1/903']
+              const queuePair = async () => {
+                expect(await Promise.all([receive(job(902)), receive(job(903))])).toEqual(['stored', 'stored'])
+                expect((await state.read(notices)).map((row) => row.key).sort()).toEqual(notices)
+              }
+              if (!redrain) await queuePair()
+              let previousErrors = errors.length
+              if (delayedDelete || lost || uncertain || unknown || late || redrain) {
+                firstOwner = stop
+                if (!late) {
+                  release()
+                  await firstOwner()
+                  firstOwner = undefined
+                }
+                previousErrors = errors.length
+                stop = start(false)
+              } else release()
+              if (unknown) {
+                await until(
+                  async () =>
+                    uncertainReads > 0 && (errors.length > previousErrors || (await registration()).set !== 9),
+                )
+                expect(await registration()).toMatchObject({ set: 9, retiring: true })
+                expect(fixture.registrations).toHaveLength(1)
+                return
+              }
               await until(() => fixture.sessions.length === 2)
-              fixture.publish(1, 0, [902])
+              if (delayedDelete) {
+                await until(async () => (await registration()).retiring === false)
+                expect((await registration()).set).toBe(9)
+                expect(
+                  (await fixture.fetch(fixture.service + '/_apis/runtime/runnerscalesets/9', { method: 'DELETE' }))
+                    .status,
+                ).toBe(204)
+                fixture.rejectNextPoll = true
+                fixture.idle()
+                await until(() => fixture.registrations.length === 2)
+                expect(fixture.registrations[1].name).toBe(fixture.registrations[0].name)
+                return
+              }
+              if (redrain) {
+                await until(() => fixture.pollCapacities.length > 2)
+                expect(fixture.pollCapacities.at(-1)).toBe(0)
+                expect(fixture.registrations).toHaveLength(1)
+                fixture.idle()
+                await until(async () => (await registration()).set === null)
+                await queuePair()
+                await until(() => fixture.sessions.length === 3)
+              }
+              if (uncertain) {
+                await until(async () => (await registration())?.assigned === 1)
+                expect(await registration()).toMatchObject({ set: 9, retiring: false })
+                expect(fixture.registrations).toHaveLength(1)
+                return
+              }
+              expect(fixture.registrations).toHaveLength(2)
+              expect(fixture.registrations[1]).toEqual({ ...fixture.registrations[0], id: 10 })
+              fixture.publish(1, 0, [902, 903])
               await until(() => fixture.acknowledged.includes(1))
-              expect(fixture.acquired).toEqual([[902]])
-              expect(await journal.used(scope.organization)).toBe(1)
+              if (late) {
+                if (!firstOwner) throw Error('Expected the original owner to be waiting for its DELETE reply')
+                release()
+                await firstOwner()
+                firstOwner = undefined
+              }
+              expect(await registration()).toMatchObject({ set: 10, message: 1, session: fixture.sessions.at(-1) })
+              expect((await state.read(notices)).map((row) => row.key).sort()).toEqual(notices)
+              expect(fixture.acquired).toEqual([[902, 903]])
+              expect(await journal.used(scope.organization)).toBe(2)
             } finally {
-              resume()
+              releaseSnapshot?.()
+              releasePage?.()
+              release()
+              await firstOwner?.()
             }
             return
           }
@@ -1004,12 +2426,12 @@ for (const storage of ['sqlite', 'postgres'])
             const labels = Array.from({ length: 101 }, (_, index) => 'boxlite-1vcpu-1gbmem-' + (index + 1) + 'gbdisk')
             const recoveryLabel = [...labels].sort().at(-1)!
             const recovering = scenario === 'recovers an occupied label past a full page of sleeping registrations'
-            const rows = labels.map((label) => ({
+            const rows = labels.map((label, index) => ({
               key: 'scale-set/' + key.slice(6) + '/' + label,
               expected: null,
               payload: {
                 name: 'boxlite-' + randomUUID().replaceAll('-', ''),
-                set: null,
+                set: idlePage ? 9 + index : null,
                 assigned: 0,
                 held: recovering && label === recoveryLabel ? 1 : 0,
                 pending: recovering && label === recoveryLabel ? [{ id: '123', phase: 'verify' }] : [],
@@ -1017,12 +2439,37 @@ for (const storage of ['sqlite', 'postgres'])
                 session: null,
               },
             }))
+            if (idlePage) {
+              for (const [index, row] of rows.entries()) {
+                fixture.register({
+                  id: 9 + index,
+                  name: row.payload.name,
+                  labels: [{ name: labels[index], type: 'System' }],
+                  runnerGroupId: 1,
+                })
+              }
+            }
             await previous.commit(owner, rows.slice(0, 100))
             await previous.commit(owner, rows.slice(100))
             if (recovering) {
-              expect(await ScaleSetController.recover(previous, owner)).toEqual(new Map([[key, [recoveryLabel]]]))
+              expect(await ScaleSetController.recover(previous, owner)).toEqual(
+                new Map([[key, { active: [recoveryLabel], idle: [] }]]),
+              )
             }
             expect(await state.activate()).toBe(true)
+            if (idlePage) {
+              stop = start(false)
+              await until(() => fixture.pollCapacities.length >= 63)
+              await seedNotice(999, recoveryLabel)
+              await until(() => fixture.pollCapacities.length >= 64)
+              const last = 9 + labels.indexOf(recoveryLabel)
+              expect(fixture.requests.filter((call) => call.endsWith('/sessions')).at(-1)).toBe(
+                'POST /tenant/_apis/runtime/runnerscalesets/' + last + '/sessions',
+              )
+              expect(fixture.sessions).toHaveLength(64)
+              expect(fixture.registrations).toHaveLength(labels.length)
+              return
+            }
             if (recovering) {
               stop = start(false)
               await until(() => fixture.requests.includes('GET /messages'))
@@ -1276,7 +2723,7 @@ for (const storage of ['sqlite', 'postgres'])
             expect(fixture.defaultSet).toBeUndefined()
             expect(fixture.definition).toBeUndefined()
             const webhook = signedJob(51, 'queued', fixture.labels)
-            expect(await listener!.receive(webhook)).toBe('stored')
+            expect(await receive(webhook)).toBe('stored')
           }
           await until(() => fixture.sessions.length > 0)
           if (fixture.discoverCustom) expect(fixture.defaultSet).toBeUndefined()
@@ -1925,7 +3372,7 @@ for (const storage of ['sqlite', 'postgres'])
             expect(await journal.used('tenant')).toBe(1)
             return
           }
-          if (scenario === 'credits work only to the original JIT runner') {
+          if (scenario === 'credits work only to the original JIT runner' || scenario.includes('worker update')) {
             fixture.publish(1, 1)
             await until(() => delivered.size === 1)
             const [runner] = fixture.runners.values()
@@ -1942,6 +3389,30 @@ for (const storage of ['sqlite', 'postgres'])
             )
             await until(() => fixture.acknowledged.includes(2))
             expect((await journal.allocation(policyOwner!, allocationKey))!.value.runner.worked).not.toBe(true)
+            if (scenario.includes('worker update')) {
+              const closing = scenario.startsWith('accepts')
+              if (!listener) throw new Error('Expected a running listener')
+              const ledger = listener['journal']
+              const advance = ledger.advance.bind(ledger)
+              jest.spyOn(ledger, 'advance').mockImplementationOnce(async (...args) => {
+                await journal.advance(args[0], args[1], args[2], { closing })
+                return advance(...args)
+              })
+              fixture.publish(3, 1, [], [{ ...started, messageType: 'JobCompleted' }])
+              await until(() => fixture.acknowledged.includes(3) || report.mock.calls.length > 0, nextTurn)
+              if (closing) {
+                expect(report).not.toHaveBeenCalled()
+                expect(fixture.acknowledged).toContain(3)
+              } else {
+                expect(fixture.acknowledged).not.toContain(3)
+                expect(report).toHaveBeenCalledWith(
+                  expect.any(Error),
+                  'scale-set-session',
+                  expect.objectContaining({ stage: 'record-work', errorType: 'StateConflict', messageId: 3 }),
+                )
+              }
+              return
+            }
             fixture.publish(3, 1, [], [started, { ...started, messageType: 'JobCompleted' }])
             await until(() => fixture.acknowledged.includes(3))
             expect((await journal.allocation(policyOwner!, allocationKey))!.value.runner.worked).toBe(true)
@@ -1999,7 +3470,14 @@ for (const storage of ['sqlite', 'postgres'])
             const context = { scope: scopeKey(decodeScope(scope)), scaleSet: 9, label: 'boxlite' }
             const timeline = events.filter((e) => e.event.startsWith('ci-scale-set-'))
             expect(timeline.slice(0, 5)).toMatchObject([
-              { event: 'ci-scale-set-session-opened', ...context, assigned: 0 },
+              {
+                event: 'ci-scale-set-session-opened',
+                ...context,
+                assigned: 0,
+                authorityMs: expect.any(Number),
+                resolveMs: expect.any(Number),
+                openMs: expect.any(Number),
+              },
               { event: 'ci-scale-set-poll-started', ...context, capacity: 2 },
               { event: 'ci-scale-set-message-received', ...context, messageId: 0, offered: 5 },
               {
