@@ -227,6 +227,59 @@ impl RollbackTracker {
     }
 }
 
+/// Process-wide counter for in-flight `CleanupGuard` rollbacks so non-default
+/// runtimes dropped without an explicit `shutdown()` still get a bounded
+/// wait during normal process exit.
+struct GlobalPendingRollbacks {
+    count: std::sync::Mutex<usize>,
+    cv: std::sync::Condvar,
+}
+
+impl GlobalPendingRollbacks {
+    const fn new() -> Self {
+        Self {
+            count: std::sync::Mutex::new(0),
+            cv: std::sync::Condvar::new(),
+        }
+    }
+
+    fn increment(&self) {
+        let mut guard = self.count.lock().unwrap_or_else(|e| e.into_inner());
+        *guard += 1;
+    }
+
+    fn decrement(&self) {
+        let mut guard = self.count.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = guard.saturating_sub(1);
+        if *guard == 0 {
+            self.cv.notify_all();
+        }
+    }
+
+    fn wait_sync(&self, timeout: std::time::Duration) -> bool {
+        let guard = self.count.lock().unwrap_or_else(|e| e.into_inner());
+        if *guard == 0 {
+            return true;
+        }
+        let (guard, result) = self
+            .cv
+            .wait_timeout_while(guard, timeout, |n| *n > 0)
+            .unwrap_or_else(|e| e.into_inner());
+        !result.timed_out() || *guard == 0
+    }
+}
+
+static GLOBAL_PENDING_ROLLBACKS: GlobalPendingRollbacks = GlobalPendingRollbacks::new();
+static ROLLBACK_ATEXIT_ONCE: std::sync::Once = std::sync::Once::new();
+
+extern "C" fn wait_pending_rollbacks_on_exit() {
+    let _ = std::panic::catch_unwind(|| {
+        if !GLOBAL_PENDING_ROLLBACKS.wait_sync(std::time::Duration::from_secs(10)) {
+            tracing::warn!("Pending rollbacks timed out during process exit");
+        }
+    });
+}
+
 /// RAII token keeping `RollbackTracker` incremented until an in-flight
 /// `CleanupPayload` finishes releasing its resources and `op_lock`.
 pub(crate) struct PendingRollbackGuard(Arc<RollbackTracker>);
@@ -234,6 +287,7 @@ pub(crate) struct PendingRollbackGuard(Arc<RollbackTracker>);
 impl Drop for PendingRollbackGuard {
     fn drop(&mut self) {
         self.0.decrement();
+        GLOBAL_PENDING_ROLLBACKS.decrement();
     }
 }
 
@@ -1177,6 +1231,16 @@ impl RuntimeImpl {
     }
 
     pub(crate) fn begin_rollback(&self) -> PendingRollbackGuard {
+        ROLLBACK_ATEXIT_ONCE.call_once(|| {
+            let rc = unsafe { libc::atexit(wait_pending_rollbacks_on_exit) };
+            if rc != 0 {
+                tracing::warn!(
+                    rc,
+                    "Failed to register process-exit pending-rollback waiter"
+                );
+            }
+        });
+        GLOBAL_PENDING_ROLLBACKS.increment();
         self.pending_rollbacks.increment();
         PendingRollbackGuard(Arc::clone(&self.pending_rollbacks))
     }
@@ -1245,6 +1309,11 @@ impl RuntimeImpl {
 
         let mut errors = Vec::new();
         if active_boxes.is_empty() {
+            // Live LiteBox handles may already have dropped (for example when a
+            // CLI subcommand returns before the exit barrier runs), leaving
+            // non-detached Running records only in the DB. Keep sync_cleanup_pending
+            // set so Drop -> shutdown_sync_inner() still sweeps DB records.
+            self.sync_cleanup_pending.store(true, Ordering::Release);
             tracing::info!("No active boxes to shutdown");
         } else {
             tracing::info!(count = active_boxes.len(), "Stopping active boxes");
@@ -1314,9 +1383,15 @@ impl RuntimeImpl {
     ///
     /// Detached boxes are skipped (same contract as async `shutdown()`).
     pub(crate) fn shutdown_sync(&self) {
+        self.shutdown_sync_inner(true);
+    }
+
+    pub(crate) fn shutdown_sync_inner(&self, wait_rollbacks: bool) {
         if self.shutdown_token.is_cancelled() && !self.sync_cleanup_pending.load(Ordering::Acquire)
         {
-            if !self.wait_pending_rollbacks_sync(std::time::Duration::from_secs(5)) {
+            if wait_rollbacks
+                && !self.wait_pending_rollbacks_sync(std::time::Duration::from_secs(5))
+            {
                 tracing::warn!("Pending rollbacks timed out during sync shutdown");
             }
             return;
@@ -1437,7 +1512,7 @@ impl RuntimeImpl {
             let _ = std::fs::remove_file(box_layout.pid_file_path());
         }
 
-        if !self.wait_pending_rollbacks_sync(std::time::Duration::from_secs(5)) {
+        if wait_rollbacks && !self.wait_pending_rollbacks_sync(std::time::Duration::from_secs(5)) {
             self.sync_cleanup_pending.store(true, Ordering::Release);
             tracing::warn!("Pending rollbacks timed out during sync shutdown");
         }
@@ -2858,8 +2933,11 @@ impl super::volumes::VolumeBackend for LocalRuntime {
 impl Drop for RuntimeImpl {
     fn drop(&mut self) {
         // The synchronous path also retries cleanup deferred by a busy box.
-        // shutdown_sync() logs per-box when it actually stops something.
-        self.shutdown_sync();
+        // shutdown_sync_inner(false) skips waiting on pending rollbacks because
+        // Arc<RuntimeImpl> has already reached zero; waiting here could
+        // self-deadlock if CleanupPayload drops RuntimeImpl before
+        // PendingRollbackGuard.
+        self.shutdown_sync_inner(false);
         self.watchers.runtime_dropped.cancel();
     }
 }
@@ -4001,6 +4079,43 @@ mod tests {
         // Cleanup
         child.kill().ok();
         child.wait().ok();
+    }
+
+    #[tokio::test]
+    async fn test_shutdown_then_drop_stops_non_detached_running_box_without_live_handle() {
+        let (runtime, _dir) = create_test_runtime();
+
+        // Spawn a live dummy process for a non-detached Running box whose
+        // in-memory LiteBox handle has already dropped (as in CLI exit barrier).
+        let (pid, mut child) = spawn_dummy_process();
+
+        let config = test_box_config_in_layout(false, &runtime);
+        let state = running_state(pid);
+        runtime.box_manager.add_box(&config, &state).unwrap();
+        let box_manager = runtime.box_manager.clone();
+
+        // Async shutdown finds no live LiteBox handles in active_boxes_by_id,
+        // so Drop must still sweep DB records for non-detached Running boxes.
+        runtime.shutdown(Some(5)).await.unwrap();
+        drop(runtime);
+
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let alive = crate::util::is_process_alive(pid);
+        let persisted_status = box_manager.update_box(&config.id).unwrap().status;
+
+        // Always clean up child process before asserting.
+        child.kill().ok();
+        child.wait().ok();
+
+        assert!(
+            !alive,
+            "non-detached process without live handle must be stopped on shutdown() + drop()"
+        );
+        assert_eq!(
+            persisted_status,
+            BoxStatus::Stopped,
+            "non-detached box DB status must transition to Stopped after shutdown() + drop()"
+        );
     }
 
     // ====================================================================

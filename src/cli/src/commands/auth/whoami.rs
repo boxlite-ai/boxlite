@@ -127,6 +127,7 @@ mod tests {
             selected_context: None,
             path_prefix: None,
             experimental_features: Default::default(),
+            created_runtimes: Default::default(),
         };
 
         // SAFETY: nextest isolates tests in processes; the Cargo fallback runs

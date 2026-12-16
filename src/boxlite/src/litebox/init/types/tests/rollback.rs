@@ -1873,3 +1873,243 @@ async fn shutdown_returns_error_when_pending_rollback_exceeds_timeout() {
         "released background rollback should finish cleanly"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_releases_cleanup_runtime_refs_for_immediate_reopen() {
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    };
+
+    struct BlockingStopHandler {
+        entered_tx: Mutex<Option<mpsc::Sender<()>>>,
+        release_rx: Mutex<Option<mpsc::Receiver<()>>>,
+        finish_done: Arc<AtomicBool>,
+    }
+
+    impl crate::vmm::controller::VmmHandler for BlockingStopHandler {
+        fn stop(&mut self) -> BoxliteResult<()> {
+            if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.release_rx.lock().unwrap().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(10));
+            }
+            self.finish_done.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+        fn metrics(&self) -> BoxliteResult<crate::vmm::controller::VmmMetrics> {
+            Ok(crate::vmm::controller::VmmMetrics::default())
+        }
+        fn is_running(&self) -> bool {
+            !self.finish_done.load(Ordering::SeqCst)
+        }
+        fn pid(&self) -> u32 {
+            1
+        }
+    }
+
+    for iter in 0..10 {
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let runtime = crate::runtime::rt_impl::RuntimeImpl::new_for_test(crate::BoxliteOptions {
+            home_dir: home.path().into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let bx = runtime
+            .create(
+                crate::BoxOptions {
+                    detach: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let id = bx.id().clone();
+        drop(bx);
+
+        let state = runtime.box_manager.update_box(&id).unwrap();
+        let lock_id = state.lock_id.expect("box should have lock_id");
+        let locker = runtime.lock_manager.retrieve(lock_id).unwrap();
+        let op_lock = crate::lock::OwnedLockGuard::new_async(Arc::clone(&locker)).await;
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let finish_done = Arc::new(AtomicBool::new(false));
+
+        let mut guard = CleanupGuard::new(runtime.clone(), id.clone());
+        guard.set_operation_lock(op_lock);
+        guard.set_handler(Box::new(BlockingStopHandler {
+            entered_tx: Mutex::new(Some(entered_tx)),
+            release_rx: Mutex::new(Some(release_rx)),
+            finish_done: Arc::clone(&finish_done),
+        }));
+        guard.set_last_error(&BoxliteError::Internal("reopen after shutdown test".into()));
+
+        drop(guard);
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("background rollback must enter stop()");
+
+        let _ = release_tx.send(());
+        runtime
+            .shutdown(Some(5))
+            .await
+            .expect("shutdown(Some(5)) must succeed");
+
+        assert_eq!(
+            Arc::strong_count(&runtime),
+            1,
+            "iter {iter}: shutdown() returned while CleanupPayload still held RuntimeImpl strong refs"
+        );
+        let weak = Arc::downgrade(&runtime);
+        drop(runtime);
+        assert!(
+            weak.upgrade().is_none(),
+            "iter {iter}: RuntimeImpl must be dropped immediately after drop(runtime)"
+        );
+
+        let reopened = crate::runtime::rt_impl::RuntimeImpl::new_for_test(crate::BoxliteOptions {
+            home_dir: home.path().into(),
+            ..Default::default()
+        });
+        assert!(
+            reopened.is_ok(),
+            "iter {iter}: reopening same home_dir immediately after shutdown() + drop(runtime) failed: {:?}",
+            reopened.err()
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cleanup_payload_holding_last_runtime_ref_does_not_self_deadlock() {
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    };
+
+    struct BlockingStopHandler {
+        entered_tx: Mutex<Option<mpsc::Sender<()>>>,
+        release_rx: Mutex<Option<mpsc::Receiver<()>>>,
+        finish_done: Arc<AtomicBool>,
+    }
+
+    impl crate::vmm::controller::VmmHandler for BlockingStopHandler {
+        fn stop(&mut self) -> BoxliteResult<()> {
+            if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.release_rx.lock().unwrap().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(10));
+            }
+            self.finish_done.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+        fn metrics(&self) -> BoxliteResult<crate::vmm::controller::VmmMetrics> {
+            Ok(crate::vmm::controller::VmmMetrics::default())
+        }
+        fn is_running(&self) -> bool {
+            !self.finish_done.load(Ordering::SeqCst)
+        }
+        fn pid(&self) -> u32 {
+            1
+        }
+    }
+
+    let home = tempfile::tempdir_in("/tmp").unwrap();
+    let runtime = crate::runtime::rt_impl::RuntimeImpl::new_for_test(crate::BoxliteOptions {
+        home_dir: home.path().into(),
+        ..Default::default()
+    })
+    .unwrap();
+    let bx = runtime
+        .create(
+            crate::BoxOptions {
+                detach: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let id = bx.id().clone();
+    drop(bx);
+
+    let state = runtime.box_manager.update_box(&id).unwrap();
+    let lock_id = state.lock_id.expect("box should have lock_id");
+    let locker = runtime.lock_manager.retrieve(lock_id).unwrap();
+    let op_lock = crate::lock::OwnedLockGuard::new_async(Arc::clone(&locker)).await;
+    let box_manager = runtime.box_manager.clone();
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let finish_done = Arc::new(AtomicBool::new(false));
+
+    let mut guard = CleanupGuard::new(runtime.clone(), id.clone());
+    guard.set_operation_lock(op_lock);
+    guard.set_handler(Box::new(BlockingStopHandler {
+        entered_tx: Mutex::new(Some(entered_tx)),
+        release_rx: Mutex::new(Some(release_rx)),
+        finish_done: Arc::clone(&finish_done),
+    }));
+    guard.set_last_error(&BoxliteError::Internal("last ref drop test".into()));
+
+    drop(guard);
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("background rollback must enter stop()");
+
+    // Drop the caller's runtime handle so CleanupPayload holds the last Arc<RuntimeImpl>.
+    let weak = Arc::downgrade(&runtime);
+    drop(runtime);
+
+    let start = std::time::Instant::now();
+    let _ = release_tx.send(());
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while !(finish_done.load(Ordering::SeqCst)
+        && weak.upgrade().is_none()
+        && crate::lock::LockGuard::try_new(locker.as_ref()).is_some())
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    assert!(
+        finish_done.load(Ordering::SeqCst),
+        "handler stop() must complete"
+    );
+    assert!(
+        weak.upgrade().is_none(),
+        "RuntimeImpl must be dropped after rollback completes"
+    );
+    assert!(
+        crate::lock::LockGuard::try_new(locker.as_ref()).is_some(),
+        "op_lock must be released"
+    );
+    assert_eq!(
+        box_manager.update_box(&id).unwrap().status,
+        crate::litebox::BoxStatus::Failed
+    );
+
+    let mut reopened = None;
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(rt) = crate::BoxliteRuntime::new_for_test(crate::BoxliteOptions {
+            home_dir: home.path().into(),
+            ..Default::default()
+        }) {
+            reopened = Some(rt);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let elapsed = start.elapsed();
+    assert!(
+        reopened.is_some() && elapsed < Duration::from_secs(2),
+        "reopening same home_dir after last-ref rollback took too long ({elapsed:?}), possible 5s self-deadlock"
+    );
+}

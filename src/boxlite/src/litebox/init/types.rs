@@ -474,10 +474,11 @@ struct CleanupPayload {
     bind_mount: Option<BindMountHandle>,
     post_stop_drop: Option<Box<dyn Send>>,
     op_lock: Option<crate::lock::OwnedLockGuard>,
-    // Dropped after bind_mount/post_stop_drop/op_lock and before runtime so
-    // shutdown waiters observe full release and RuntimeImpl::drop cannot self-wait.
+    // Drop runtime before pending_rollback so shutdown() waiters only wake
+    // after every CleanupPayload reference to RuntimeImpl (and its RuntimeLock)
+    // is released; RuntimeImpl::drop skips waiting on pending_rollbacks.
+    runtime: Option<SharedRuntimeImpl>,
     pending_rollback: Option<crate::runtime::rt_impl::PendingRollbackGuard>,
-    runtime: SharedRuntimeImpl,
     last_error: Option<String>,
     /// Set once cleanup has finished (or been handed off to a blocking task/thread)
     /// so `CleanupPayload::drop` does not re-trigger fallback cleanup.
@@ -503,6 +504,9 @@ impl CleanupPayload {
     }
 
     fn persist_failed_state(&mut self) {
+        let Some(runtime) = self.runtime.as_ref() else {
+            return;
+        };
         let reason = self
             .last_error
             .as_deref()
@@ -512,11 +516,11 @@ impl CleanupPayload {
         // Canonical pattern across Daytona / Kata / containerd / Docker:
         //   "persistent records survive init failure; only ephemeral runtime
         //    artifacts are torn down. Deletion is user-initiated."
-        let synced_failed_state = match self.runtime.box_manager.update_box(&self.box_id) {
+        let synced_failed_state = match runtime.box_manager.update_box(&self.box_id) {
             Ok(mut state) => {
                 state.mark_failed(reason);
                 state.record_resolved_image(self.resolved_image.take());
-                match self.runtime.box_manager.save_box(&self.box_id, &state) {
+                match runtime.box_manager.save_box(&self.box_id, &state) {
                     Ok(()) => Some(state),
                     Err(e) => {
                         tracing::warn!(
@@ -545,7 +549,7 @@ impl CleanupPayload {
         }
 
         // Increment failure counter (existing Prometheus metric).
-        self.runtime
+        runtime
             .runtime_metrics
             .boxes_failed
             .fetch_add(1, Ordering::Relaxed);
@@ -566,8 +570,8 @@ impl CleanupPayload {
             bind_mount: self.bind_mount.take(),
             post_stop_drop: self.post_stop_drop.take(),
             op_lock: self.op_lock.take(),
+            runtime: self.runtime.take(),
             pending_rollback: self.pending_rollback.take(),
-            runtime: self.runtime.clone(),
             last_error: self.last_error.take(),
             completed: false,
         }
@@ -605,6 +609,7 @@ impl CleanupPayload {
             drop(self.op_lock.take());
             None
         };
+        drop(self.runtime.take());
         drop(self.pending_rollback.take());
         result
     }
@@ -704,8 +709,8 @@ impl Drop for CleanupPayload {
             bind_mount: self.bind_mount.take(),
             post_stop_drop: self.post_stop_drop.take(),
             op_lock: self.op_lock.take(),
+            runtime: self.runtime.take(),
             pending_rollback: self.pending_rollback.take(),
-            runtime: self.runtime.clone(),
             last_error: self.last_error.take(),
             completed: true,
         };
@@ -883,8 +888,8 @@ impl CleanupGuard {
             #[cfg(not(test))]
             post_stop_drop: None,
             op_lock: self.op_lock.take(),
+            runtime: Some(self.runtime.clone()),
             pending_rollback: Some(self.runtime.begin_rollback()),
-            runtime: self.runtime.clone(),
             last_error: self.last_error.take(),
             completed: false,
         })
