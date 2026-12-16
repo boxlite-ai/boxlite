@@ -26,7 +26,6 @@ const evaluate = (
       key: 'inputs',
       value: new data.Dictionary(
         { key: 'stage', value: new data.StringData(stage) },
-        { key: 'allow_e2e_override', value: new data.BooleanData(false) },
         { key: 'sweep', value: new data.BooleanData(sweepRequested) },
         { key: 'api_url', value: new data.StringData(apiUrl) },
         { key: 'tag', value: new data.StringData(tag) },
@@ -95,7 +94,7 @@ test('catalog cases use independent quota in a separate dev/stage process', () =
   assert.match(catalog.run, /unset BOXLITE_E2E_API_URL BOXLITE_E2E_API_KEY BOXLITE_E2E_PREFIX/)
   assert.match(catalog.run, /make test:rest:e2e AUTH=api-key FILTER=images_catalog/)
   for (const stage of ['dev', 'stage', 'prod']) {
-    assert.equal(evaluate(catalog['continue-on-error'], stage).coerceString(), 'false')
+    assert.deepEqual(evaluate(catalog['continue-on-error'], stage), new data.BooleanData(false))
   }
   assert.equal(steps.find((step: any) => step.id === 'verdict').env.CATALOG_RESULT, '${{ steps.catalog.outcome }}')
   for (const stage of ['', 'dev', 'stage', 'prod', 'typo']) {
