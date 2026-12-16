@@ -67,6 +67,31 @@ describe('hosted replay discovery and production requests', () => {
     },
   )
 
+  it('exposes finite Agent operations and preserves adapter-owned idempotency keys on POST', () => {
+    expect(catalog.get('getAgentEvents')).toBeUndefined()
+    const operations = catalog.all().filter((op) => op.path.includes('/agents'))
+    const ids = operations.map((op) => op.operationId).sort()
+    expect(ids).toEqual([
+      'closeAgent',
+      'createAgent',
+      'getAgent',
+      'getAgentTurn',
+      'interruptAgentTurn',
+      'respondAgentRequest',
+      'sendAgentTurn',
+      'steerAgentTurn',
+    ])
+    for (const op of operations) {
+      expect(replayPolicy(op.method, op.path)).toBe('outside')
+      if (op.method !== 'post') {
+        expect(op.inputSchema.properties).not.toHaveProperty('Idempotency-Key')
+        continue
+      }
+      expect(op.inputSchema.properties['Idempotency-Key']).toMatchObject({ type: 'string' })
+      expect(op.inputSchema.properties['Idempotency-Key']).not.toHaveProperty('format', 'uuid')
+    }
+  })
+
   it('advertises exactly registered replay writes in config and MCP', () => {
     const app = express()
     const registeredIds = [

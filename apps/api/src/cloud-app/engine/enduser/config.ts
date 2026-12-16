@@ -83,8 +83,7 @@ export async function appProviders(ctx: Pick<Ctx, 'store' | 'config'>, app: AppR
  * providers only accept pre-registered redirect URIs, and apps come and go. The `state` says which
  * app env the sign-in belongs to.
  */
-export const redirectUri = (ctx: Pick<Ctx, 'config'>, provider: string) =>
-  `${authBaseUrl(ctx)}callback/${provider}`
+export const redirectUri = (ctx: Pick<Ctx, 'config'>, provider: string) => `${authBaseUrl(ctx)}callback/${provider}`
 
 /** `iss` of the identity JWT. */
 export const identityIssuer = (ctx: Pick<Ctx, 'config'>) => `${ctx.config.publicUrl}/auth`

@@ -276,20 +276,21 @@ processes. Both lists default to empty, preserving BoxLite's Docker-compatible
 ### `cpus: float`
 
 CPU allocation, default `1`, from `0.125` to `16` with the bundled kernel, in increments of `0.001`.
-Integers, including `2.0`, retain existing vCPU behavior without adding a bandwidth quota.
-Fractional allocations use `ceil(cpus)` guest vCPUs and a Linux aggregate CPU-time quota.
+The guest sees `ceil(cpus)` virtual CPUs. The Linux jailer also tries to cap aggregate CPU time for the Box on the host.
 
 ```python
 cpus=0.5  # 1 guest vCPU, half a CPU of aggregate time
 cpus=1.5  # 2 guest vCPUs, 1.5 CPUs of aggregate time
-cpus=2    # 2 guest vCPUs, no additional bandwidth quota
+cpus=2    # 2 guest vCPUs, 2 CPUs of aggregate time on Linux
 ```
 
-Fractional values require a Linux execution host and the jailer; enforcement also needs writable cgroup v2 CPU quotas.
-Local macOS execution rejects them; macOS REST clients can request them from a supporting Linux server.
-A quota-write failure is logged at error level and does not prevent startup; like best-effort cgroup membership, it can leave a running Box without enforcement.
-Information queries return the configured allocation.
-Configuration is fixed at creation; see [fractional CPUs](../guides/resource-limits.md#fractional-cpus-linux) for SDK mappings, reuse, REST confirmation, and archive compatibility.
+The examples show requested CPU budgets. If the host quota write fails, the runtime logs an error and continues startup.
+Fractional allocations require Linux with the jailer enabled. Default and integer allocations can run without the jailer and skip the host quota in that case.
+
+Local macOS accepts integers. A macOS REST client can request fractional values from a Linux server.
+
+Information queries return the configured allocation. Set it when creating the Box.
+See [CPU configuration](../guides/resource-limits.md#cpu-configuration) for SDK mappings, reuse, REST, and archive behavior.
 
 ### `memory_mib: int`
 
@@ -409,7 +410,7 @@ volumes=[
 - Host path must exist before box creation
 - Guest path is created automatically if missing
 - Changes to `rw` mounts are visible on host immediately
-- `sub_path` requires `typed_mounts_enabled`; an empty value is rejected
+- `sub_path` is a relative directory inside a managed volume; an empty value is rejected
 
 ### `ports: List[Tuple[int, int, str]]`
 

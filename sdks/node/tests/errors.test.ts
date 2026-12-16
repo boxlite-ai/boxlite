@@ -201,7 +201,7 @@ function runtimeVariants(): Array<{
 describe("errorCode", () => {
   test("reads the code of every failure the runtime reports", () => {
     const variants = runtimeVariants();
-    expect(variants).toHaveLength(21);
+    expect(variants).toHaveLength(22);
 
     for (const { name, display, code } of variants) {
       expect(code, `${name} has no arm in http()`).toBeDefined();

@@ -85,17 +85,6 @@ export class McpCatalog {
     return [...this.operations.values()]
   }
 
-  /** Operations whose id, path or summary contains `search` (case-insensitive). */
-  search(search?: string): McpOperation[] {
-    const needle = search?.trim().toLowerCase()
-    if (!needle) {
-      return this.all()
-    }
-    return this.all().filter((op) =>
-      [op.operationId, op.path, op.summary].some((field) => field.toLowerCase().includes(needle)),
-    )
-  }
-
   private addDocument(doc: OpenApiDocument, toRoute: (path: string) => string, admit: (id: string) => boolean): void {
     const resolve = refResolver(doc, { 'box.openapi.yaml': this.sources.box, 'admin.openapi.yaml': this.sources.admin })
     for (const [path, item] of Object.entries((doc.paths ?? {}) as Record<string, Record<string, unknown>>)) {
@@ -106,6 +95,14 @@ export class McpCatalog {
         if (typeof operationId !== 'string' || this.operations.has(operationId) || !admit(operationId)) {
           continue
         }
+        // A tool call returns a complete result and cannot subscribe to a live event stream.
+        if (
+          Object.values(operation.responses ?? {}).some((raw) => {
+            const response = resolve(raw) as { content?: Record<string, unknown> }
+            return response?.content && 'text/event-stream' in response.content
+          })
+        )
+          continue
         const op = toOperation(operationId, method, toRoute(path), shared, operation, resolve)
         if (this.sources.served(op)) {
           this.operations.set(operationId, op)

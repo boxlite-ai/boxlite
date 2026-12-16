@@ -26,6 +26,7 @@ import { BoxStoppedEvent } from '../events/box-stopped.event'
 import { BoxStartedEvent } from '../events/box-started.event'
 import { BoxDestroyedEvent } from '../events/box-destroyed.event'
 import { BoxCreatedEvent } from '../events/box-create.event'
+import { BoxStateRequest } from '../events/box-state-updated.event'
 import { Box } from '../entities/box.entity'
 import { BoxCheckpointState } from '../entities/box-checkpoint-state.entity'
 
@@ -48,6 +49,17 @@ import { recordBoxRequested } from '../utils/box-business-event.util'
 import { Context } from '../../common/context/context'
 import { PlatformReason } from '../../common/context/platform-reason.enum'
 import { ImagePullFailureService } from '../../image/services/image-pull-failure.service'
+
+type BoxSyncOptions = {
+  force?: boolean
+  request?: BoxStateRequest
+  committed?: {
+    box: Box
+    checkpointState: BoxCheckpointState | null
+    createJobFence?: boolean
+    destroyJobFence?: boolean
+  }
+}
 
 @Injectable()
 export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown {
@@ -120,6 +132,8 @@ export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown
                 return
               }
 
+              const ctx = Context.platform(PlatformReason.AUTO_STOP)
+              let updated: Box
               try {
                 // Activity is buffered in Redis before the periodic DB flush.
                 // Recheck after taking the state lock so a recent Exec/Files
@@ -135,7 +149,7 @@ export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown
                 }
 
                 this.logger.log(`Auto-stopping box ${box.id}: autoStop=${box.autoStop}s, autoDelete=${box.autoDelete}s`)
-                await this.boxRepository.updateWhere(box.id, {
+                updated = await this.boxRepository.updateWhere(box.id, {
                   updateData,
                   whereCondition: {
                     pending: false,
@@ -145,14 +159,15 @@ export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown
                   },
                 })
 
-                recordBoxRequested('box.stop', box, Context.platform(PlatformReason.AUTO_STOP))
-
-                this.syncInstanceState(box.id).catch(this.logger.error)
+                recordBoxRequested('box.stop', box, ctx)
               } catch (error) {
                 this.logger.error(`Error processing auto-stop state for box ${box.id}:`, error)
+                return
               } finally {
                 await this.redisLockProvider.unlock(lockKey)
               }
+              // The sync acquires the same Box lock with its own ownership code.
+              this.syncInstanceState(box.id, { request: new BoxStateRequest(updated, ctx) }).catch(this.logger.error)
             }),
           )
         }),
@@ -208,9 +223,11 @@ export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown
 
               this.logger.log(`Auto-deleting box ${box.id}: autoDelete=${box.autoDelete}s`)
 
+              const ctx = Context.platform(PlatformReason.AUTO_DELETE)
+              let updated: Box
               try {
                 const updateData = Box.getSoftDeleteUpdate(box)
-                await this.boxRepository.updateWhere(box.id, {
+                updated = await this.boxRepository.updateWhere(box.id, {
                   updateData,
                   whereCondition: {
                     pending: false,
@@ -220,14 +237,14 @@ export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown
                   },
                 })
 
-                recordBoxRequested('box.delete', box, Context.platform(PlatformReason.AUTO_DELETE))
-
-                this.syncInstanceState(box.id).catch(this.logger.error)
+                recordBoxRequested('box.delete', box, ctx)
               } catch (error) {
                 this.logger.error(`Error processing auto-delete state for box ${box.id}:`, error)
+                return
               } finally {
                 await this.redisLockProvider.unlock(lockKey)
               }
+              this.syncInstanceState(box.id, { request: new BoxStateRequest(updated, ctx) }).catch(this.logger.error)
             }),
           )
         }),
@@ -237,7 +254,7 @@ export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown
     }
   }
 
-  @Cron(CronExpression.EVERY_10_SECONDS, { name: 'sync-states' })
+  @Cron(process.env.BOX_SYNC_STATES_CRON || CronExpression.EVERY_MINUTE, { name: 'sync-states' })
   @TrackJobExecution()
   @WithInstrumentation()
   @LogExecution('sync-states')
@@ -267,6 +284,9 @@ export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown
           },
         )
         .andWhere('box."desiredState"::text != box.state::text')
+        // A commercially rejected Box is compensation's teardown target; its
+        // recorded desired state must never be re-driven from here.
+        .andWhere(`box."creationAdmission" <> 'rejected'`)
         .andWhere('box."desiredState"::text IN (:...supportedDesiredStates)', {
           supportedDesiredStates: [BoxDesiredState.STARTED, BoxDesiredState.STOPPED, BoxDesiredState.DESTROYED],
         })
@@ -286,8 +306,10 @@ export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown
             }
 
             const lockKey = getStateChangeLockKey(row.box_id)
-            if (await this.redisLockProvider.isLocked(lockKey)) {
-              // Box is already being processed, skip it
+            try {
+              if (await this.redisLockProvider.isLocked(lockKey)) return
+            } catch (error) {
+              this.logger.warn(`Skipping box ${row.box_id} this sync: lock check failed`, error)
               return
             }
 
@@ -333,17 +355,19 @@ export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown
    * Loop to handle SYNC_AGAIN without releasing the lock or re-fetching.
    * The box entity is mutated in-place by repository.update() on each iteration,
    * and the lock guarantees no concurrent modification.
+   *
+   * A committed event snapshot seeds the loop. Fresh v2 CREATE_BOX and
+   * DESTROY_BOX jobs fence the snapshot in their INSERT; v0 falls back to a
+   * live read in the action. Events without a Job fence are re-read because
+   * the lock cannot keep a snapshot that waited out a pause current.
    */
-  async syncInstanceState(
-    boxId: string,
-    force?: boolean,
-    committed?: { box: Box; checkpointState: BoxCheckpointState | null },
-  ): Promise<void> {
+  async syncInstanceState(boxId: string, { force, committed, request }: BoxSyncOptions = {}): Promise<void> {
     // Track the start time of the sync operation.
     const startedAt = new Date()
 
     // Generate a random lock code to prevent race condition if box action continues after the lock expires.
     const lockCode = new LockCode(randomUUID())
+    const actionContext = { lockCode, request }
 
     // Prevent syncState cron from running multiple instances of the same box.
     const lockKey = getStateChangeLockKey(boxId)
@@ -353,7 +377,11 @@ export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown
     }
 
     try {
-      const { box, checkpointState } = committed ?? (await this.boxRepository.findWithCheckpointState(boxId))
+      let { box, checkpointState } = committed ?? (await this.boxRepository.findWithCheckpointState(boxId))
+      const fenceCommittedCreate = committed?.createJobFence === true && committed.box.state === BoxState.UNKNOWN
+      const fenceCommittedDestroy =
+        committed?.destroyJobFence === true && ![BoxState.ARCHIVED, BoxState.DESTROYED].includes(committed.box.state)
+      let snapshotUnvalidated = committed !== undefined && !fenceCommittedCreate && !fenceCommittedDestroy
 
       // Checkpoint import commits its configuration before ordinary lifecycle
       // reconciliation may start or stop the replacement.
@@ -374,26 +402,53 @@ export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown
           break
         }
 
+        if (snapshotUnvalidated) {
+          snapshotUnvalidated = false
+          const live = await this.boxRepository.findWithCheckpointState(boxId)
+
+          // Checkpoint import commits its configuration before ordinary lifecycle
+          // reconciliation may start or stop the replacement.
+          if (live.checkpointState?.activeJobId) return
+
+          box = live.box
+          continue
+        }
+
         // Rely on the box action to return SYNC_AGAIN or DONT_SYNC_AGAIN to continue/break the sync loop.
         let actionResult: SyncState | BoxActionResult = DONT_SYNC_AGAIN
 
         try {
           switch (box.desiredState) {
             case BoxDesiredState.STARTED: {
-              actionResult = await this.boxStartAction.run(box, lockCode)
+              actionResult = await this.boxStartAction.run(box, actionContext, fenceCommittedCreate)
               break
             }
             case BoxDesiredState.STOPPED: {
-              actionResult = await this.boxStopAction.run(box, lockCode, force)
+              actionResult = await this.boxStopAction.run(box, actionContext, force)
               break
             }
             case BoxDesiredState.DESTROYED: {
-              actionResult = await this.boxDestroyAction.run(box, lockCode)
+              actionResult = await this.boxDestroyAction.run(box, actionContext, fenceCommittedDestroy)
               break
             }
           }
         } catch (error) {
           if (error instanceof BoxConflictError) {
+            // A job-fenced action INSERTs its job against the committed
+            // snapshot, so a competing commit that lands first (the speculative
+            // finalize moving updatedAt forward) makes the fenced INSERT miss
+            // and surface here as a conflict. Breaking would leave the box
+            // without its job until the slow sync-states fallback; a live read
+            // under the lock re-arms the action with the current row instead —
+            // the same pattern the v0 create fallback uses. Other conflicts,
+            // and non-fenced syncs, keep the break.
+            if (fenceCommittedCreate || fenceCommittedDestroy) {
+              this.logger.warn(`Box ${boxId} lost a job-fenced race during sync, retrying with the live row`)
+              const live = await this.boxRepository.findWithCheckpointState(boxId)
+              if (live.checkpointState?.activeJobId) return
+              box = live.box
+              continue
+            }
             this.logger.warn(`Box ${boxId} was modified by another operation during sync, skipping error transition`)
             break
           }
@@ -403,7 +458,7 @@ export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown
             break
           }
 
-          const { recoverable, errorReason } = sanitizeBoxError(error)
+          const { recoverable, errorReason, runnerReported } = sanitizeBoxError(error)
           this.logger.error(
             {
               event: 'box.sync.failed',
@@ -419,12 +474,22 @@ export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown
             // A runner that pulls while it answers the call, rather than in a
             // job, reports a failed pull here.
             errorReason: await this.imagePullFailureService.reasonFor(box, errorReason),
-            recoverable,
+            // A failure the runner reported keeps the runner's own claim about
+            // recoverability. A failure this control plane hit while
+            // reconciling — the transport or store error answering the runner —
+            // is no runner's claim, so it records the control-plane words:
+            // `recoverable` false with `runnerReported` false. A CREATE_BOX job
+            // that still finishes outlives such a row — the completion cold
+            // path identifies it by `runnerReported` false, not by
+            // `recoverable`.
+            recoverable: runnerReported ? recoverable : false,
+            runnerReported,
           }
 
           try {
             await this.boxRepository.updateWhere(boxId, {
               updateData,
+              cause: request?.causeFor(box),
               whereCondition: { state: box.state, desiredState: box.desiredState, pending: box.pending },
             })
           } catch (conflict) {
@@ -465,9 +530,9 @@ export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown
   @WithSpan()
   private async handleBoxDestroyedEvent(event: BoxDestroyedEvent) {
     const committed = event.committedState
-      ? { box: event.box, checkpointState: event.committedState.checkpointState }
+      ? { box: event.box, checkpointState: event.committedState.checkpointState, destroyJobFence: true }
       : undefined
-    await this.syncInstanceState(event.box.id, undefined, committed)
+    await this.syncInstanceState(event.box.id, { committed, request: event.request })
   }
 
   @OnAsyncEvent({
@@ -476,7 +541,7 @@ export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown
   @TrackJobExecution()
   @WithSpan()
   private async handleBoxStartedEvent(event: BoxStartedEvent) {
-    await this.syncInstanceState(event.box.id)
+    await this.syncInstanceState(event.box.id, { request: event.request })
   }
 
   @OnAsyncEvent({
@@ -485,7 +550,7 @@ export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown
   @TrackJobExecution()
   @WithSpan()
   private async handleBoxStoppedEvent(event: BoxStoppedEvent) {
-    await this.syncInstanceState(event.box.id, event.force)
+    await this.syncInstanceState(event.box.id, { force: event.force, request: event.request })
   }
 
   @OnAsyncEvent({
@@ -495,6 +560,9 @@ export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown
   @WithMetric('box.created_event')
   @WithSpan()
   private async handleBoxCreatedEvent(event: BoxCreatedEvent) {
-    await this.syncInstanceState(event.box.id)
+    const committed = event.committedState
+      ? { box: event.box, checkpointState: event.committedState.checkpointState, createJobFence: true }
+      : undefined
+    await this.syncInstanceState(event.box.id, { committed, request: event.request })
   }
 }

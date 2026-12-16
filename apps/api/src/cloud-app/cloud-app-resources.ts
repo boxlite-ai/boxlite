@@ -1,3 +1,4 @@
+import { assertProvisioningAllowed } from './engine/billing'
 import { Injectable, NotFoundException } from '@nestjs/common'
 import { DataSource } from 'typeorm'
 import { BoxService } from '../box/services/box.service'
@@ -40,12 +41,15 @@ export class CloudAppResources {
     return {
       createBox: async (request: CreateBoxRequest, environmentId: string) => {
         const org = await organization()
+        assertProvisioningAllowed(organizationId, environmentId)
         const maxCreatedBoxes = await this.limits.resolveMaxCreatedBoxes(organizationId)
         const dto = createBoxToCreateBox(request)
         dto.labels = { 'boxlite.io/managed-by': 'cloud-app' }
+        assertProvisioningAllowed(organizationId, environmentId)
         const box = await this.boxes.create(dto, org, Context.user(), {
           maxCreatedBoxes,
           appEnvironmentId: environmentId,
+          checkBillingAdmission: () => assertProvisioningAllowed(organizationId, environmentId),
         })
         await this.waiter.waitForStarted(box.id, organizationId, 120)
         return info(box.id)
@@ -58,8 +62,11 @@ export class CloudAppResources {
           throw error
         }
       },
-      startBox: async (id) => {
-        await this.boxes.start(id, await organization(), Context.user())
+      startBox: async (id, environmentId) => {
+        const org = await organization()
+        const checkBillingAdmission = () => assertProvisioningAllowed(organizationId, environmentId)
+        checkBillingAdmission()
+        await this.boxes.start(id, org, Context.user(), { checkBillingAdmission })
         await this.waiter.waitForStarted(id, organizationId, 120)
       },
       stopBox: async (id) => {
@@ -136,6 +143,7 @@ export class CloudAppResources {
         if (app.org_id !== organizationId || environment.app_id !== app.id) {
           throw new NotFoundException('App environment not found')
         }
+        assertProvisioningAllowed(organizationId, environment.id)
         const organization = await this.organizations.findOne(organizationId)
         if (!organization) throw new NotFoundException('Organization not found')
         const volume = await this.volumes.create(organization, { name }, Context.user(), {

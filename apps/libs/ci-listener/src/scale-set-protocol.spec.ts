@@ -67,6 +67,7 @@ describe('scale set protocol boundaries', () => {
     )
     await expect(broker().poll(2)).resolves.toEqual({
       id: 12,
+      hasEvents: true,
       assigned: undefined,
       worked: [{ id: runner.id, name: runner.name }],
       available: [],

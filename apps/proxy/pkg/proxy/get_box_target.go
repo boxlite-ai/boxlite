@@ -54,6 +54,10 @@ func (p *Proxy) GetProxyTarget(ctx *gin.Context) (*common_proxy.RequestTarget, e
 	// inbound and box-state checks below. Nothing here signs a user in.
 	if hostname, ok := p.appDomainHost(ctx.Request.Host); ok {
 		target, err := p.resolveAppDomain(ctx.Request.Context(), hostname)
+		if errors.Is(err, errInsufficientBalance) {
+			writeBillingRefusal(ctx.Writer, ctx.Request)
+			return nil, err
+		}
 		if errors.Is(err, errAppDomainNotFound) {
 			ctx.Error(common_errors.NewNotFoundError(err))
 			return nil, err
@@ -70,6 +74,7 @@ func (p *Proxy) GetProxyTarget(ctx *gin.Context) (*common_proxy.RequestTarget, e
 		ctx.Request.Header.Del(platformAuthorizationHeader)
 		ctx.Request.Header.Del(accessTokenHeader)
 		stripPlatformCookies(ctx.Request)
+		setBoxOwner(ctx.Request, target.boxBillingOwner)
 		return p.forwardToGuest(ctx, target.BoxID, target.Port, targetPath)
 	}
 
@@ -106,6 +111,10 @@ func (p *Proxy) GetProxyTarget(ctx *gin.Context) (*common_proxy.RequestTarget, e
 	}
 	ctx.Request = ctx.Request.WithContext(context.WithValue(ctx.Request.Context(), clientIPContextKey{}, ctx.ClientIP()))
 	if authErr := p.authorizeTunnel(ctx.Writer, ctx.Request, boxId, targetPort); authErr != nil {
+		if authErr == balanceAuthError {
+			writeBillingRefusal(ctx.Writer, ctx.Request)
+			return nil, errInsufficientBalance
+		}
 		if authErr.message == "private tunnel requires an API key, JWT, or access token" && ctx.Request.Method == http.MethodGet && strings.Contains(ctx.Request.Header.Get("Accept"), "text/html") && p.config.Oidc.ClientId != "" {
 			if location, err := p.getAuthUrl(ctx, boxId); err == nil {
 				ctx.Redirect(http.StatusFound, location)
@@ -122,11 +131,13 @@ func (p *Proxy) GetProxyTarget(ctx *gin.Context) (*common_proxy.RequestTarget, e
 // hostname shape admitted it: trace stamp, activity renewal, forwarded
 // headers, and the routing key the guest transport dials.
 func (p *Proxy) forwardToGuest(ctx *gin.Context, boxId string, targetPort uint16, targetPath string) (*common_proxy.RequestTarget, error) {
+	replacement := p.isReplacementCall(ctx.Request)
+	if replacement {
+		ctx.Request = ctx.Request.WithContext(context.WithValue(ctx.Request.Context(), activeReplacementKey{}, true))
+	}
 	// Stamp the API's span vocabulary (boxlite.* — see the API's
 	// ObservabilityContextInterceptor) so one key filters a box across
-	// services. Only box_id is stampable here: every proxy auth path is
-	// box-scoped, so org/user identity never reaches the proxy — the API
-	// stamps boxlite.org_id / boxlite.user_id on its own spans in the trace.
+	// services. The Box owner comes from the service-authenticated lookup.
 	trace.SpanFromContext(ctx.Request.Context()).SetAttributes(
 		attribute.String("boxlite.box_id", boxId),
 	)
@@ -170,6 +181,10 @@ func (p *Proxy) forwardToGuest(ctx *gin.Context, boxId string, targetPort uint16
 			boxID:    boxId,
 		},
 		ErrorHandler: func(writer http.ResponseWriter, _ *http.Request, err error) {
+			if errors.Is(err, errInsufficientBalance) {
+				writeBillingRefusal(writer, ctx.Request)
+				return
+			}
 			ctx.Error(guestDialFailure(writer.Header(), err))
 		},
 	}, nil
@@ -437,6 +452,7 @@ func (p *Proxy) updateLastActivity(ctx context.Context, boxId string, shouldPoll
 		}()
 	}
 
+	owner := boxOwner(ctx)
 	updateCtx, cancel := context.WithTimeout(ctx, activityUpdateTimeout)
 	defer cancel()
 
@@ -447,7 +463,15 @@ func (p *Proxy) updateLastActivity(ctx context.Context, boxId string, shouldPoll
 	}
 
 	if !cached {
-		if _, err := p.apiclient.BoxAPI.UpdateLastActivity(updateCtx, boxId).Execute(); err != nil {
+		headers := owner.activityHeaders()
+		response, err := p.serviceRequest(updateCtx, http.MethodPost, headers, "box", boxId, "last-activity")
+		if err == nil {
+			response.Body.Close()
+			if response.StatusCode >= 300 {
+				err = fmt.Errorf("HTTP %d", response.StatusCode)
+			}
+		}
+		if err != nil {
 			if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 				slog.ErrorContext(updateCtx, "failed to update last activity", "box", boxId, "error", err)
 			}

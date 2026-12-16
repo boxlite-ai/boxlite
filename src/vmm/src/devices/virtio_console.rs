@@ -16,8 +16,9 @@ use super::console::ConsoleWriter;
 use crate::{
     memory::GuestMemoryMmap,
     virtio::{
-        ActivationContext, DeviceError, DeviceEvent, DeviceSpec, FeatureError, SnapshotSupport,
-        VirtioDevice, queue::Completion,
+        ActivationContext, DeviceError, DeviceEvent, DeviceSnapshot, DeviceSpec, FeatureError,
+        RestoreContext, SnapshotError, SnapshotSupport, VirtioDevice, VirtioDeviceSnapshot,
+        queue::{Completion, QueueSnapshot},
     },
 };
 
@@ -25,13 +26,18 @@ const QUEUE_SIZE: usize = 256;
 const TX: usize = 1;
 /// Bytes copied between guest RAM and the host queue per iteration.
 const CHUNK_BYTES: usize = 4096;
+const SNAPSHOT_FORMAT: u32 = u32::from_le_bytes(*b"VCON");
+const SNAPSHOT_VERSION: u32 = 1;
+const MAX_SNAPSHOT_PAYLOAD_LEN: usize = 256;
+/// The chipset and snapshot name of the port.
+pub(crate) const NAME: &str = "virtio-console";
 const SPEC: DeviceSpec = DeviceSpec {
     device_id: 3,
-    name: "virtio-console",
+    name: NAME,
     features: 0,
     config_len: 12,
     queue_max: &[QUEUE_SIZE as u16, QUEUE_SIZE as u16],
-    snapshot: SnapshotSupport::Unsupported,
+    snapshot: SnapshotSupport::Stopped,
 };
 
 pub(crate) struct VirtioConsole {
@@ -102,6 +108,19 @@ impl VirtioConsole {
     }
 }
 
+/// Adds the port on `slot` over `writer`, the way `balloon::add` adds the
+/// balloon: the slot supplies the window and the interrupt line.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn add(
+    chipset: &mut crate::chipset::ChipsetBuilder,
+    ctx: &crate::virtio::DeviceContext<'_>,
+    slot: crate::virtio::mmio::Slot,
+    writer: ConsoleWriter,
+) -> crate::error::Result<()> {
+    let device = std::sync::Arc::new(std::sync::Mutex::new(VirtioConsole::new(writer)));
+    crate::virtio::mmio::add_device(chipset, ctx, NAME, slot, device)
+}
+
 impl VirtioDevice for VirtioConsole {
     fn spec(&self) -> &DeviceSpec {
         &SPEC
@@ -163,6 +182,82 @@ impl VirtioDevice for VirtioConsole {
         }
         self.stopped = true;
         if self.broken { Ok(()) } else { self.transmit() }
+    }
+
+    /// Saves the queue cursors of an activated, healthy port. `quiesce` has
+    /// already completed every published TX chain, so no chain is deferred.
+    fn save_state(&self) -> Result<VirtioDeviceSnapshot, SnapshotError> {
+        let Some(ctx) = self.activation.as_ref() else {
+            return Err(SnapshotError::InvalidState(
+                "virtio-console device is not active",
+            ));
+        };
+        if self.broken {
+            return Err(SnapshotError::InvalidState("virtio-console TX failed"));
+        }
+        let states = ctx.queues.save()?;
+        if states.len() != SPEC.queue_max.len() {
+            return Err(SnapshotError::InvalidState(
+                "virtio-console queue count mismatch",
+            ));
+        }
+        let queues = states.into_iter().map(QueueSnapshot::from).collect();
+        Ok(VirtioDeviceSnapshot {
+            queues,
+            device: DeviceSnapshot {
+                format: SNAPSHOT_FORMAT,
+                version: SNAPSHOT_VERSION,
+                payload: Vec::new(),
+            },
+        })
+    }
+
+    /// Rebuilds the port over the restored queues; a saved TX queue must have
+    /// been ready, exactly as activation requires.
+    fn restore_state(
+        &mut self,
+        state: DeviceSnapshot,
+        ctx: RestoreContext,
+    ) -> Result<(), DeviceError> {
+        if self.activation.is_some() {
+            return Err(DeviceError::NeedsReset(
+                "virtio-console device is already active",
+            ));
+        }
+        if state.format != SNAPSHOT_FORMAT {
+            return Err(DeviceError::NeedsReset(
+                "invalid virtio-console snapshot format",
+            ));
+        }
+        if state.version != SNAPSHOT_VERSION {
+            return Err(DeviceError::NeedsReset(
+                "unsupported virtio-console snapshot version",
+            ));
+        }
+        if state.payload.len() > MAX_SNAPSHOT_PAYLOAD_LEN {
+            return Err(DeviceError::NeedsReset(
+                "oversized virtio-console snapshot payload",
+            ));
+        }
+        if !state.payload.is_empty() {
+            return Err(DeviceError::NeedsReset(
+                "trailing bytes in virtio-console snapshot",
+            ));
+        }
+        if ctx.queues.len() != SPEC.queue_max.len() {
+            return Err(DeviceError::NeedsReset(
+                "virtio-console queue count mismatch",
+            ));
+        }
+        if !ctx.queues.is_ready(TX) {
+            return Err(DeviceError::NeedsReset(
+                "virtio-console snapshot TX queue is not ready",
+            ));
+        }
+        self.activation = Some(ctx.into_activation());
+        self.broken = false;
+        self.stopped = false;
+        Ok(())
     }
 
     fn resume(&mut self) -> Result<(), DeviceError> {

@@ -31,6 +31,7 @@ ERROR_MAP = [
     ("images error:", 422, "ImageError", "image_pull_failed"),
     ("Execution error:", 422, "ExecutionError", "execution_failed"),
     ("resource exhausted:", 429, "ResourceExhaustedError", "resource_exhausted"),
+    ("insufficient_balance:", 403, "InsufficientBalanceError", "insufficient_balance"),
     ("session reaped:", 410, "SessionReapedError", "session_reaped"),
     ("storage error:", 500, "StorageError", "storage_error"),
     ("internal error:", 500, "InternalError", "internal"),

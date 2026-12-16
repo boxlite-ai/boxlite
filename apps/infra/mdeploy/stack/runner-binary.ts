@@ -2,8 +2,7 @@
  * Which runner binary a deploy installs, resolved from the checkout.
  *
  * The same question `artifacts/source.ts` and `artifacts/runner.ts` answer on
- * the incumbent path, answered here without reaching into that tree — mdeploy is
- * a package whose only dependencies are mstage and mbuild.
+ * the incumbent path, answered here for consumers of the mdeploy package.
  *
  * Two sources, one shape:
  *
@@ -27,6 +26,7 @@
 
 import { releaseRunner, runnerRegistry, registryDownload, type ReleaseRunner } from './runner-registry.ts'
 import { quote } from 'shell-quote'
+import { parse } from 'smol-toml'
 import { readFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 
@@ -128,7 +128,11 @@ export const readWorkspaceVersion = ({ from }: { from: string }): string => {
     let contents: string
     try {
       contents = readFileSync(candidate, 'utf8')
-    } catch {
+    } catch (cause) {
+      const { code } = cause as NodeJS.ErrnoException
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+        throw new RunnerBinaryError(`could not read workspace Cargo.toml at ${candidate}: ${cause}`)
+      }
       const parent = dirname(directory)
       if (parent === directory) {
         throw new RunnerBinaryError(
@@ -139,9 +143,15 @@ export const readWorkspaceVersion = ({ from }: { from: string }): string => {
       directory = parent
       continue
     }
-    const version = contents.match(/^version\s*=\s*"(.+?)"/m)?.[1]
-    if (!version) {
-      throw new RunnerBinaryError(`${candidate} has no top-level \`version = "X.Y.Z"\` to read the runner version from`)
+    let manifest: { workspace?: { package?: { version?: unknown } } }
+    try {
+      manifest = parse(contents)
+    } catch (cause) {
+      throw new RunnerBinaryError(`invalid TOML in ${candidate}: ${cause}`)
+    }
+    const version = manifest.workspace?.package?.version
+    if (typeof version !== 'string' || !version) {
+      throw new RunnerBinaryError(`${candidate} must declare workspace.package.version as a nonempty string`)
     }
     return version
   }
@@ -404,7 +414,8 @@ export const resolveRunnerBinary = ({
   /** Injected so the resolution is provable without a checkout. */
   readVersion?: typeof readWorkspaceVersion
 }): ResolvedRunnerBinary => {
-  const selector = selectRunnerBinary({ environment, workspaceVersion: readVersion({ from: configRoot }) })
+  const version = trimmed(environment, 'VERSION') ?? readVersion({ from: configRoot })
+  const selector = selectRunnerBinary({ environment, workspaceVersion: version })
   return {
     ...runnerArtifactFor({ selector, staging, metadata: environment.BOXLITE_RELEASE_DIGESTS }),
     source: selector.kind,

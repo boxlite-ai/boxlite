@@ -203,13 +203,9 @@ func TestFileUploadSessionBackpressureRequestCancelReleasesAppend(t *testing.T) 
 
 func TestFileUploadSessionIdleExpiryReleasesTargetAndBlockedAppend(t *testing.T) {
 	clock := newFakeUploadClock(time.Now())
-	var locks atomic.Int32
 	target := fileUploadTarget{
-		lifetime: t.Context(),
-		lockCommit: func() func() {
-			locks.Add(1)
-			return func() {}
-		},
+		lifetime:  t.Context(),
+		checkLive: func(context.Context) error { return nil },
 		copy: func(ctx context.Context, _ io.Reader) error {
 			<-ctx.Done()
 			return context.Cause(ctx)
@@ -238,7 +234,6 @@ func TestFileUploadSessionIdleExpiryReleasesTargetAndBlockedAppend(t *testing.T)
 	}
 	waitForSessionCondition(t, s, time.Second, func() bool { return !s.worker && !s.appending })
 
-	before := locks.Load()
 	err := s.complete(t.Context(), offset)
 	if err == nil {
 		t.Fatal("completion succeeded after idle expiry")
@@ -246,15 +241,12 @@ func TestFileUploadSessionIdleExpiryReleasesTargetAndBlockedAppend(t *testing.T)
 	if class, _ := uploadErrorDetails(err); class.code != "upload_timeout" {
 		t.Fatalf("replayed completion = %q, want upload_timeout", class.code)
 	}
-	if locks.Load() != before {
-		t.Error("replaying a timeout acquired the box commit lock")
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.queue != nil {
 		t.Error("expired session retained queued data")
 	}
-	if s.copy != nil || s.box.copy != nil || s.box.lifetime != nil {
+	if s.copy != nil || s.box.copy != nil || s.box.lifetime != nil || s.box.checkLive != nil {
 		t.Error("expired session retained the upload target")
 	}
 }
@@ -831,25 +823,17 @@ func TestFileUploadSessionCancelExpiryAndFailureRetention(t *testing.T) {
 	})
 }
 
-func TestFileUploadSessionIncarnationRevocationAndCheckBox(t *testing.T) {
-	t.Run("revocation during receiving cancels with box_stopped", func(t *testing.T) {
+func TestFileUploadSessionLifetimeCancellationAndCheckBox(t *testing.T) {
+	t.Run("lifetime cancellation during receiving cancels with box_stopped", func(t *testing.T) {
 		lifeCtx, revoke := context.WithCancel(t.Context())
-		var lockCalls atomic.Int32
 		s := newFileUploadSession(t.Context(), uploadOwner{}, func(ctx context.Context, r io.Reader) error {
 			_, err := io.Copy(io.Discard, r)
 			return err
 		})
 		s.bindTarget(fileUploadTarget{
 			lifetime: lifeCtx,
-			lockCommit: func() func() {
-				lockCalls.Add(1)
-				return func() {}
-			},
 		})
 		appendUploadChunk(t, s, 0, []byte("abc"))
-		if lockCalls.Load() == 0 {
-			t.Fatal("expected finishAppend to acquire lockCommit")
-		}
 
 		revoke()
 		waitForSessionCondition(t, s, time.Second, func() bool { return s.state == uploadCancelled })
@@ -890,14 +874,14 @@ func TestFileUploadSessionIncarnationRevocationAndCheckBox(t *testing.T) {
 		select {
 		case err := <-done:
 			if err == nil {
-				t.Fatal("expected error when incarnation revoked during completing")
+				t.Fatal("expected error when lifetime canceled during completing")
 			}
 			class, _ := uploadErrorDetails(err)
 			if class.status != http.StatusConflict || class.code != "box_stopped" {
 				t.Fatalf("revoked completing class = %+v, want 409 box_stopped", class)
 			}
 		case <-time.After(time.Second):
-			t.Fatal("complete did not wake on incarnation revocation")
+			t.Fatal("complete did not wake on lifetime cancellation")
 		}
 		s.mu.Lock()
 		state := s.state

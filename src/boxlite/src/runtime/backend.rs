@@ -189,12 +189,6 @@ pub(crate) trait BoxBackend: Send + Sync + Any {
         opts: CopyOptions,
     ) -> BoxliteResult<()>;
 
-    async fn require_chunked_upload_guest(&self) -> BoxliteResult<()> {
-        Err(BoxliteError::Unsupported(
-            "chunked upload guest checks require a local box".into(),
-        ))
-    }
-
     /// Raw tar operations own the backend so their futures can outlive a handle.
     async fn copy_in_stream(
         self: Arc<Self>,
@@ -265,6 +259,27 @@ pub(crate) trait BoxBackend: Send + Sync + Any {
 )]
 #[async_trait]
 pub(crate) trait BoxNetworkBackend: Send + Sync {
+    async fn outbound_status(&self) -> BoxliteResult<crate::net::OutboundStatus> {
+        Err(BoxliteError::Unsupported(
+            "this backend does not support revisioned outbound status".into(),
+        ))
+    }
+
+    async fn outbound_snapshot(&self) -> BoxliteResult<crate::net::OutboundSnapshot> {
+        Err(BoxliteError::Unsupported(
+            "this backend does not support revisioned outbound control".into(),
+        ))
+    }
+
+    async fn replace_outbound_snapshot(
+        &self,
+        _replacement: crate::net::OutboundReplacement,
+    ) -> BoxliteResult<crate::net::OutboundReplaceOutcome> {
+        Err(BoxliteError::Unsupported(
+            "this backend does not support revisioned outbound control".into(),
+        ))
+    }
+
     async fn update_inbound(&self, _config: InboundNetworkConfig) -> BoxliteResult<()> {
         Err(BoxliteError::Unsupported(
             "this backend does not support inbound policy updates".into(),

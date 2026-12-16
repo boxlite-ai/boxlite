@@ -1,6 +1,7 @@
 // Copyright 2026 BoxLite AI
 // SPDX-License-Identifier: AGPL-3.0
 
+import { billingAdmission } from './billing-admission'
 import {
   BadRequestException,
   ConflictException,
@@ -14,6 +15,9 @@ import { DataSource, In, IsNull, MoreThan, Not } from 'typeorm'
 import { isUUID } from 'class-validator'
 import { Box } from '../entities/box.entity'
 import { memoryMibOf } from '../utils/memory-allocation'
+import { BOX_MONOTONIC_UPDATED_AT_SQL } from '../utils/box-monotonic-updated-at'
+import { isBoxCommerciallyAdmitted } from '../utils/box-admission.util'
+import { noEffect } from '../../common/replay-no-effect'
 import { BoxCheckpointState } from '../entities/box-checkpoint-state.entity'
 import { Checkpoint, CheckpointEnvironment, CheckpointKind } from '../entities/checkpoint.entity'
 import { Runner } from '../entities/runner.entity'
@@ -83,6 +87,18 @@ export class CheckpointService {
             lock: { mode: 'pessimistic_write' },
           }))
         if (!box) throw new NotFoundException('Source box not found')
+        // A Box that has not cleared commercial admission is invisible to its
+        // tenant everywhere else; checkpointing it would leak its contents.
+        // Refused before any effect, so a keyed request may retry it.
+        if (!isBoxCommerciallyAdmitted(box)) {
+          throw noEffect(
+            new ConflictException({
+              message: 'Source box is not commercially admitted',
+              code: 'not_admitted',
+            }),
+          )
+        }
+        billingAdmission.assertAllowed(box.organizationId)
         // The parent lock also serializes first use, when no coordination row exists yet.
         const checkpointState =
           (await manager.findOne(BoxCheckpointState, {
@@ -168,12 +184,39 @@ export class CheckpointService {
         await manager.insert(Checkpoint, checkpoint)
         checkpointState.activeJobId = job.id
         await manager.save(BoxCheckpointState, checkpointState)
-        await manager.update(Box, { id: box.id }, { pending: true })
+        const stamped = await manager
+          .createQueryBuilder()
+          .update(Box)
+          .set({ pending: true, updatedAt: () => BOX_MONOTONIC_UPDATED_AT_SQL })
+          .where('id = :id', { id: box.id })
+          .returning(['updatedAt'])
+          .execute()
+        box.updatedAt = (stamped.raw as Array<{ updatedAt: Date }>)[0]?.updatedAt ?? box.updatedAt
         sourceBox = box
         return checkpoint
       })
+      if (sourceBox) {
+        // Invalidate before notifying the runner: the checkpoint job may
+        // complete before notifyRunner settles, and a notification failure
+        // must not leave the committed pending:true projection unwritten.
+        sourceBox.pending = true
+        await this.cache.invalidateAndWait({
+          id: sourceBox.id,
+          organizationId: sourceBox.organizationId,
+          name: sourceBox.name,
+          runnerId: sourceBox.runnerId,
+          state: sourceBox.state,
+          desiredState: sourceBox.desiredState,
+          pending: true,
+          autoResume: sourceBox.autoResume,
+          autoStop: sourceBox.autoStop,
+          creationAdmission: sourceBox.creationAdmission,
+          // The DB-monotonic stamp returned by the committed update: the
+          // snapshot guard orders write-throughs by it.
+          updatedAt: sourceBox.updatedAt,
+        })
+      }
       await this.jobs.notifyRunner(checkpoint.sourceRunnerId, checkpoint.exportJobId!)
-      if (sourceBox) this.cache.invalidate(sourceBox)
       return checkpoint
     } catch (error) {
       if (error?.code === '23505' && error.constraint === 'checkpoint_org_name_key')

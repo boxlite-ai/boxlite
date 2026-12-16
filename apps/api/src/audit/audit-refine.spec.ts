@@ -12,6 +12,7 @@ import { BoxliteVolumeController } from '../boxlite-rest/boxlite-volume.controll
 import { BoxliteDomainController } from '../boxlite-rest/boxlite-domain.controller'
 import { BoxliteImageController } from '../boxlite-rest/boxlite-image.controller'
 import { RunnerProxyAgents } from '../boxlite-rest/runner-proxy-agents'
+import { OrganizationService } from '../organization/services/organization.service'
 import { DomainService } from '../box/services/domain.service'
 import { ImageCatalogService } from '../image/services/image-catalog.service'
 import { BoxService } from '../box/services/box.service'
@@ -84,6 +85,7 @@ describe('audit refinement contracts', () => {
         {
           provide: BoxService,
           useValue: {
+            findStartedExecAdmissionById: jest.fn().mockResolvedValue(null),
             findOneByIdOrName: jest.fn().mockResolvedValue({
               id: 'box-id',
               runnerId: 'runner',
@@ -107,6 +109,10 @@ describe('audit refinement contracts', () => {
         },
         { provide: BoxAutoResumeService, useValue: {} },
         { provide: RunnerProxyAgents, useValue: proxyAgents },
+        {
+          provide: OrganizationService,
+          useValue: { assertOrganizationIsNotSuspended: jest.fn() },
+        },
         {
           provide: TunnelService,
           useValue: { prepare: jest.fn().mockResolvedValue({ token: 'private-tunnel-secret' }), revoke: jest.fn() },

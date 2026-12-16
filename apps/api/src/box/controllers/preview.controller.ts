@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { billingAdmission } from '../services/billing-admission'
 import Redis from 'ioredis'
 import {
   Controller,
@@ -134,7 +135,10 @@ export class PreviewController {
   @UseGuards(CombinedAuthGuard, ProxyGuard)
   async resolveDomain(
     @Param('hostname') hostname: string,
-  ): Promise<{ boxId: string; port: number } | { type: 'app'; environmentId: string }> {
+  ): Promise<
+    | { boxId: string; port: number; organizationId: string; activityExtendsLifetime: boolean }
+    | { type: 'app'; environmentId: string }
+  > {
     const target = await this.domainService.resolve(hostname)
     if (target?.type === 'app' && target.environment) {
       return {
@@ -146,14 +150,10 @@ export class PreviewController {
       const preview = await this.domainService.resolveAppPreview(hostname)
       if (preview) return { type: 'app', environmentId: preview.environmentId }
     }
-    if (
-      !target ||
-      target.type !== 'box' ||
-      !(await this.tunnelService.isPublicAccessAllowed(target.box, target.port))
-    ) {
-      throw new NotFoundException('Domain not found')
-    }
-    return { boxId: target.box, port: target.port }
+    if (!target || target.type !== 'box') throw new NotFoundException('Domain not found')
+    const owner = await this.tunnelService.publicTunnelOwner(target.box, target.port)
+    if (!owner) throw new NotFoundException('Domain not found')
+    return { boxId: target.box, port: target.port, ...owner }
   }
 
   // The preview proxy calls this when the runner refuses a guest-port dial
@@ -182,6 +182,17 @@ export class PreviewController {
     // Refuse at once a state (archived, resizing, ...) that never reaches STARTED.
     if (box.state !== BoxState.STARTED && !AUTO_RESUMABLE_STATES.includes(box.state)) {
       throw new BadRequestException(`Box ${boxId} cannot be resumed (state: ${box.state})`)
+    }
+
+    const replacement =
+      (request as { headers?: Record<string, string> })?.headers?.['x-boxlite-active-replacement'] === '1'
+    if (replacement) {
+      await this.autoResume.ensureReady(box, organization, undefined, timing, true)
+      return
+    }
+    if (billingAdmission.isBlocked(box.organizationId)) {
+      if (box.state === BoxState.STARTED && box.desiredState === BoxDesiredState.STARTED) return
+      billingAdmission.assertAllowed(box.organizationId)
     }
 
     // Activity first, so the AutoStop sweeper cannot reap the box being woken.

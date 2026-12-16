@@ -213,6 +213,26 @@ esac
   const changed = await verifyCandidate(join(dir, 'rebuilt'), { tag, sha, fingerprint: rebuild.stdout.trim() })
   assert.notEqual(changed.assets[macWheel].digest, full.assets[macWheel].digest)
   verifyAcceptedDistribution(changed, acceptance, deploy)
+  await t.test('publication verifies the pinned deployment and the approved failure before attaching', () => {
+    const expected = { attempt: '1', candidate: '7', digest: early.stdout.trim(), status: 'waived', failure: '52' }
+    const approved = { ...acceptance, images: deploy.images, runner: deploy.runner, status: 'waived', attempt: 1, candidate: 7,
+      digest: expected.digest, approval: { review_id: 'review', reviewer: 'maintainer', reason: 'reviewed failed test', evidence_id: '52' } }
+    function check(record, evidence = expected) {
+      writeFileSync(join(dir, 'deploy', 'acceptance.json'), JSON.stringify(record))
+      return stage('rebuilt', 'check-acceptance', {
+        CANDIDATE_DIGEST: rebuild.stdout.trim(), ACCEPTANCE_DIR: join(dir, 'deploy'), PUBLICATION_EVIDENCE: JSON.stringify(evidence),
+      })
+    }
+    const result = check(approved)
+    assert.equal(result.status, 0, result.stderr)
+    const passed = check({ ...approved, status: 'passed', approval: undefined }, { ...expected, status: 'passed' })
+    assert.equal(passed.status, 0, passed.stderr)
+    for (const invalid of [{ run: 11 }, { attempt: 2 }, { candidate: 8 }, { status: 'failed' },
+      { approval: { ...approved.approval, evidence_id: '60' } }, { clients: {} }, { images: { api: hash('different') } }]) {
+      assert.notEqual(check({ ...approved, ...invalid }).status, 0, 'Accepted mismatched ' + Object.keys(invalid))
+    }
+    assert.match(check(approved, { ...expected, digest: hash('other candidate') }).stderr, /Unrecognized release candidate/)
+  })
   writeFileSync(join(dir, 'rebuilt', macWheel), 'changed after verification')
   await assert.rejects(verifyCandidate(join(dir, 'rebuilt'), { tag, sha, fingerprint: rebuild.stdout.trim() }), /Changed release asset/)
   const single = stage('wheels', 'component', { COMPONENT_GROUP: 'wheels-' })

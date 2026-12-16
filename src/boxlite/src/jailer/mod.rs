@@ -488,14 +488,7 @@ impl<S: Sandbox> Jail for Jailer<S> {
             return Ok(());
         }
 
-        // Prepare socket paths before command() builds the sandbox policy, so
-        // failures stop the spawn instead of dropping AF_UNIX grants.
-        std::fs::create_dir_all(self.layout.sockets_dir()).map_err(|e| {
-            boxlite_shared::errors::BoxliteError::Storage(format!(
-                "failed to create sockets dir: {e}"
-            ))
-        })?;
-        self.layout.sockets().ensure()?;
+        self.prepare_sockets()?;
 
         // Setup only needs launch metadata (e.g. cgroup limits). Compute the
         // filesystem policy in command(), after the writable files exist.
@@ -665,6 +658,14 @@ pub(crate) struct LinuxSpawnPlan {
 
 #[cfg(target_os = "linux")]
 impl Jailer<PlatformSandbox> {
+    pub(crate) async fn prepare_async(&self) -> BoxliteResult<()> {
+        if !self.security.jailer_enabled {
+            return Ok(());
+        }
+        self.prepare_sockets()?;
+        self.sandbox.setup_async(&self.setup_context()).await
+    }
+
     pub(crate) fn build_linux_spawn_plan(
         &self,
         binary: &Path,
@@ -701,7 +702,25 @@ impl Jailer<PlatformSandbox> {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
+impl Jailer<PlatformSandbox> {
+    pub(crate) async fn prepare_async(&self) -> BoxliteResult<()> {
+        self.prepare()
+    }
+}
+
 impl<S: Sandbox> Jailer<S> {
+    fn prepare_sockets(&self) -> BoxliteResult<()> {
+        // Prepare socket paths before command() builds the sandbox policy, so
+        // failures stop the spawn instead of dropping AF_UNIX grants.
+        std::fs::create_dir_all(self.layout.sockets_dir()).map_err(|e| {
+            boxlite_shared::errors::BoxliteError::Storage(format!(
+                "failed to create sockets dir: {e}"
+            ))
+        })?;
+        self.layout.sockets().ensure()
+    }
+
     pub(crate) fn resolve_shim_cache_dir(&self) -> Option<PathBuf> {
         self.shim_cache_dir.clone().or_else(|| {
             let boxes = self.layout.root().parent()?;

@@ -191,8 +191,12 @@ type harness struct {
 	calls         *callLog
 	workDir       string
 
-	mu       sync.Mutex
-	reported []reportedStatus
+	mu           sync.Mutex
+	reported     []reportedStatus
+	reportStatus int
+	// reportHook, when set, runs in the status handler after a report is
+	// recorded; tests hold a report in flight through it.
+	reportHook func()
 }
 
 func newHarness(t *testing.T, configure func(*harness)) *harness {
@@ -220,7 +224,16 @@ func newHarness(t *testing.T, configure func(*harness)) *harness {
 
 		h.mu.Lock()
 		h.reported = append(h.reported, reportedStatus{method: r.Method, path: r.URL.Path, body: body})
+		reportStatus := h.reportStatus
+		reportHook := h.reportHook
 		h.mu.Unlock()
+		if reportHook != nil {
+			reportHook()
+		}
+		if reportStatus >= http.StatusBadRequest {
+			w.WriteHeader(reportStatus)
+			return
+		}
 
 		// The real endpoint echoes the updated job. The runner ignores it, but
 		// the generated client insists on decoding it, and a response it cannot

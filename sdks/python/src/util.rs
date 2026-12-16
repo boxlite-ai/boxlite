@@ -21,6 +21,7 @@ python_classes!(
     InvalidArgumentError,
     UnsupportedError,
     NotFoundError,
+    InsufficientBalanceError,
     SessionReapedError,
     AlreadyExistsError,
     InvalidStateError,
@@ -76,6 +77,7 @@ mod tests {
             BoxliteError::InvalidArgument(String::new()),
             BoxliteError::Stopped(String::new()),
             BoxliteError::ResourceExhausted(String::new()),
+            BoxliteError::InsufficientBalance(String::new()),
             BoxliteError::SessionReaped(String::new()),
         ];
         for err in &all {
@@ -100,6 +102,7 @@ mod tests {
                 | BoxliteError::InvalidArgument(_)
                 | BoxliteError::Stopped(_)
                 | BoxliteError::ResourceExhausted(_)
+                | BoxliteError::InsufficientBalance(_)
                 | BoxliteError::SessionReaped(_) => {}
             }
         }

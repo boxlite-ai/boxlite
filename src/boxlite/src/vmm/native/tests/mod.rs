@@ -113,6 +113,7 @@ impl TestBox {
             console_output: Some(self.layout.console_output_path()),
             exit_file: self.layout.exit_file_path(),
             detach: false,
+            checkpoint_restore: None,
         }
     }
 
@@ -216,6 +217,21 @@ fn a_non_elf_kernel_is_unsupported() {
     let requests = unsupported_requests(&test_box.spec(Some(kernel)));
 
     assert_eq!(requests, ["non-ELF kernels"]);
+}
+
+#[test]
+fn checkpoint_restore_is_unsupported() {
+    let test_box = TestBox::new();
+    let kernel = test_box.stage_kernel(&fake_kernel(), None);
+    let mut spec = test_box.spec(Some(kernel));
+    spec.checkpoint_restore = Some(PathBuf::from("/tmp/vmstate.krun"));
+
+    assert_eq!(unsupported_requests(&spec), ["checkpoint restore"]);
+    let error = Native.create(spec).err().expect("create fails");
+    assert!(
+        matches!(&error, BoxliteError::Unsupported(message) if message.contains("checkpoint restore")),
+        "{error:?}"
+    );
 }
 
 #[test]

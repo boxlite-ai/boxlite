@@ -1,3 +1,5 @@
+import { assertDeploymentAllowed } from '../billing'
+import { requiresBoxReplacement } from '../resources/boxes'
 import { Readable } from 'node:stream'
 import { Hono } from 'hono'
 import { streamSSE } from 'hono/streaming'
@@ -51,6 +53,7 @@ export function deploymentRoutes(ctx: Ctx) {
     const app = c.get('app')
     const env = await envOf(ctx, c)
     const b = await body(c, createSchema)
+    assertDeploymentAllowed(app.org_id, env, b.kind)
     const idem = c.req.header('idempotency-key')?.slice(0, 200) || null
     if (idem) {
       const existing = await store.deploymentByIdempotencyKey(env.id, idem)
@@ -148,10 +151,13 @@ export function deploymentRoutes(ctx: Ctx) {
         )
       }
       request = { kind: b.kind, manifest: p.manifest, migrations: p.migrations, force: b.force ?? false }
+      if (b.kind === 'deploy')
+        request.admitted_replacement = requiresBoxReplacement(env, p.manifest.runtime, p.manifest.volumes)
       changes = p.changes
       baseVersion = b.base_version ?? 0
     }
 
+    if (!request.admitted_replacement) assertDeploymentAllowed(app.org_id, env, b.kind)
     const dep = await store.insertDeployment(
       {
         kind: b.kind,

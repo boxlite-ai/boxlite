@@ -5,7 +5,11 @@
  */
 
 import { Box } from '../entities/box.entity'
+import type { BoxStateRequest } from './box-state-updated.event'
 
 export class BoxStartedEvent {
-  constructor(public readonly box: Box) {}
+  constructor(
+    public readonly box: Box,
+    public readonly request?: BoxStateRequest,
+  ) {}
 }

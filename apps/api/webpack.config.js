@@ -36,6 +36,7 @@ module.exports = composePlugins(
       config.entry[`migrations/${key}`] = migrationEntries[key]
     }
     config.entry['bootstrap-check'] = path.join(__dirname, 'src/bootstrap-check.ts')
+    config.entry['audit-write.worker'] = path.join(__dirname, 'src/audit/services/audit-write.worker.ts')
 
     config.watchOptions = {
       ignored: /node_modules/,

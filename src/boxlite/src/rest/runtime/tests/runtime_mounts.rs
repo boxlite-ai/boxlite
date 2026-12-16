@@ -63,6 +63,8 @@ async fn rest_runtime_mounts_preserve_paths_and_three_distinct_outcomes() {
             source: "/host/data".into(),
             target: target.into(),
             read_only: true,
+            managed_volume: None,
+            sub_path: None,
         };
         let added = mounts.add(request).await.unwrap();
         assert_eq!(added.state, MountState::Mounted);

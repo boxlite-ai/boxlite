@@ -137,8 +137,8 @@ Publishing packages preserves the existing OpenAI submission and Claude director
 ## Real acceptance
 
 Start the acceptance process with `BOXLITE_API_KEY` already supplied by a private environment; never pass the value on argv.
-The cloud smoke test creates a small Python Box with inbound access and uploads a synthetic text file.
-It exposes a temporary public HTTP app, updates it, and removes the exact created Box.
+The cloud smoke test checks for exactly the ten named tools before creating a small Python Box.
+It uploads and downloads a synthetic file, verifies updated contents inside the same Box and removes that Box.
 
 It also checks nonzero exits, absent IDs, and cleanup, and fails if any required check fails.
 

@@ -5,53 +5,52 @@ package boxlite
 
 import (
 	"context"
-	"sync"
+	"fmt"
 
 	sdk "github.com/boxlite-ai/boxlite/sdks/go"
 )
 
-// UploadIncarnation is an in-memory lease bound to one live VM handle.
-// Its context is canceled when that handle is stopped, evicted, forgotten,
-// replaced, or when the runner shuts down.
-type UploadIncarnation struct {
-	box    *sdk.Box
-	live   context.Context
-	cancel context.CancelFunc
-	commit sync.RWMutex
+type uploadCancel struct {
+	nativeID string
+	ctx      context.Context
+	cancel   context.CancelFunc
 }
 
-// Context is canceled once this VM incarnation is revoked.
-func (i *UploadIncarnation) Context() context.Context { return i.live }
-
-// LockCommit orders session state changes against Runner teardown.
-func (i *UploadIncarnation) LockCommit() func() {
-	i.commit.RLock()
-	return i.commit.RUnlock
-}
-
-// PrepareFileUpload checks the current Guest while serialized with hosted
-// lifecycle operations and returns a lease for this VM incarnation.
-func (c *Client) PrepareFileUpload(ctx context.Context, boxID string) (*sdk.Box, *UploadIncarnation, error) {
+// PrepareFileUpload resolves the current box handle while serialized with
+// checkpoint and lifecycle operations and returns a per-box upload context.
+func (c *Client) PrepareFileUpload(ctx context.Context, boxID string) (*sdk.Box, context.Context, error) {
+	if err := c.checkUploadAdmissionsOpen(); err != nil {
+		return nil, nil, err
+	}
 	operation, err := c.lockCheckpointTarget(ctx, boxID)
 	if err != nil {
 		return nil, nil, err
 	}
 	defer operation.Close()
+	if err := c.checkUploadAdmissionsOpen(); err != nil {
+		return nil, nil, err
+	}
+	var nativeID string
 	fetchBox := c.getOrFetchBox
 	if c.uploadBoxFetcher != nil {
 		fetchBox = c.uploadBoxFetcher
+	} else {
+		info, err := c.nativeBoxInfo(ctx, boxID)
+		if err != nil {
+			return nil, nil, err
+		}
+		if info.State != sdk.StateRunning {
+			if info.State != sdk.StatePaused {
+				c.mu.Lock()
+				c.cancelFileUploadsLocked(boxID)
+				c.mu.Unlock()
+			}
+			return nil, nil, &sdk.Error{Code: sdk.ErrStopped, Message: fmt.Sprintf("box %s is %s", boxID, info.State)}
+		}
+		nativeID = info.ID
 	}
 	box, err := fetchBox(ctx, boxID)
 	if err != nil {
-		return nil, nil, err
-	}
-	checkGuest := func(ctx context.Context, bx *sdk.Box) error {
-		return bx.RequireChunkedUploadGuest(ctx)
-	}
-	if c.uploadGuestChecker != nil {
-		checkGuest = c.uploadGuestChecker
-	}
-	if err := checkGuest(ctx, box); err != nil {
 		return nil, nil, err
 	}
 	c.mu.Lock()
@@ -59,34 +58,44 @@ func (c *Client) PrepareFileUpload(ctx context.Context, boxID string) (*sdk.Box,
 	if c.uploadAdmissionsClosed {
 		return nil, nil, &sdk.Error{Code: sdk.ErrStopped, Message: "runner is shutting down"}
 	}
-	if c.boxes[boxID] != box {
-		return nil, nil, &sdk.Error{Code: sdk.ErrStopped, Message: "box changed during upload preparation"}
+	if existing := c.uploadCancels[boxID]; existing != nil && existing.ctx.Err() == nil {
+		if existing.nativeID == "" && nativeID != "" {
+			existing.nativeID = nativeID
+		}
+		return box, existing.ctx, nil
 	}
-	if existing, ok := c.uploadIncarnations[boxID]; ok && existing.box == box {
-		return box, existing, nil
-	}
-	c.revokeFileUploadLocked(boxID)
-	if c.uploadIncarnations == nil {
-		c.uploadIncarnations = make(map[string]*UploadIncarnation)
+	if c.uploadCancels == nil {
+		c.uploadCancels = make(map[string]*uploadCancel)
 	}
 	live, cancel := context.WithCancel(context.Background())
-	incarnation := &UploadIncarnation{box: box, live: live, cancel: cancel}
-	c.uploadIncarnations[boxID] = incarnation
-	return box, incarnation, nil
+	c.uploadCancels[boxID] = &uploadCancel{
+		nativeID: nativeID,
+		ctx:      live,
+		cancel:   cancel,
+	}
+	return box, live, nil
 }
 
-func (c *Client) closeUploadIncarnationsLocked() {
+func (c *Client) checkUploadAdmissionsOpen() error {
+	c.mu.RLock()
+	closed := c.uploadAdmissionsClosed
+	c.mu.RUnlock()
+	if closed {
+		return &sdk.Error{Code: sdk.ErrStopped, Message: "runner is shutting down"}
+	}
+	return nil
+}
+
+func (c *Client) closeUploadAdmissionsLocked() {
 	c.uploadAdmissionsClosed = true
-	for boxID := range c.uploadIncarnations {
-		c.revokeFileUploadLocked(boxID)
+	for boxID := range c.uploadCancels {
+		c.cancelFileUploadsLocked(boxID)
 	}
 }
 
-func (c *Client) revokeFileUploadLocked(boxID string) {
-	if target, ok := c.uploadIncarnations[boxID]; ok {
-		target.commit.Lock()
-		target.cancel()
-		target.commit.Unlock()
-		delete(c.uploadIncarnations, boxID)
+func (c *Client) cancelFileUploadsLocked(boxID string) {
+	if entry, ok := c.uploadCancels[boxID]; ok {
+		entry.cancel()
+		delete(c.uploadCancels, boxID)
 	}
 }

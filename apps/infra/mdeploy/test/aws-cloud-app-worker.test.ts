@@ -3,7 +3,7 @@ import test from 'node:test'
 import { all, output } from '@pulumi/pulumi'
 import { awsApiProvider } from '../stack/providers/aws/api.ts'
 
-test('AWS worker overrides the inherited warm floor and stays a single instance', () => {
+test('AWS worker overrides the inherited warm floor and warmup and stays a single instance', () => {
   const globals = globalThis as any
   const previous = { aws: globals.aws, sst: globals.sst, $app: globals.$app, $util: globals.$util }
   const resources = new Map<string, any>()
@@ -60,9 +60,10 @@ test('AWS worker overrides the inherited warm floor and stays a single instance'
       port: 3000,
       environment: {
         CLOUD_APP_PROCESS_ROLE: 'api',
-        // What a sized stage sets for the API's warm floor; the worker must
-        // override it, not inherit it.
+        // What a sized stage sets for the API's warm floor and aggressive
+        // warmup; the worker must override both, not inherit them.
         DB_POOL_MIN: '20',
+        DB_POOL_AGGRESSIVE_WARMUP_ENABLED: 'true',
       },
       secrets: {},
       capabilities: [],
@@ -73,7 +74,9 @@ test('AWS worker overrides the inherited warm floor and stays a single instance'
     assert.ok(api, 'the API service must be provisioned')
     assert.ok(worker, 'the worker service must be provisioned')
     assert.equal(api.environment.DB_POOL_MIN, '20')
+    assert.equal(api.environment.DB_POOL_AGGRESSIVE_WARMUP_ENABLED, 'true')
     assert.equal(worker.environment.DB_POOL_MIN, '0')
+    assert.equal(worker.environment.DB_POOL_AGGRESSIVE_WARMUP_ENABLED, 'false')
     assert.equal(worker.environment.CLOUD_APP_PROCESS_ROLE, 'worker')
     assert.deepEqual(worker.scaling, { min: 1, max: 1 })
   } finally {

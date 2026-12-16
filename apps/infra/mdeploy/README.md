@@ -34,7 +34,7 @@ AWS bootstrap and mdeploy currently use different app names; read the
 | Cloud, region/project, registry and resource sizing | Ignored `.mstage.config.json`                                       |
 | Domains, fleet count, secrets and feature settings  | Encrypted stage environment                                         |
 | Container identity                                  | Invocation's `BOXLITE_IMAGE_TAG`                                    |
-| Runner release                                      | Workspace `Cargo.toml`, or invocation's `VERSION`                   |
+| Runner release                                      | Invocation’s `VERSION`, otherwise `workspace.package.version` from Cargo.toml                   |
 | Runner commit build                                 | `RUNNER_ARTIFACT_SOURCE=build` and `RUNNER_ARTIFACT_REF=<full-sha>` |
 
 See [configuration](../docs/configuration.md) for writing and verifying each input.
@@ -215,11 +215,16 @@ The workflow uses the CLI default for a full preview or apply and passes an expl
 
 AWS/SST supports only `api+runner`; individual API/Runner selection fails before artifact preparation.
 GCP scoped updates require an existing workload and do not bootstrap a new stack.
+
 The first Cloud Apps deployment requires `api+runner` to create its worker and source-storage grants.
 Runner selection refuses changed host counts, labels or policy membership; reconcile those through a full deployment.
+
 Component routing handles each selection explicitly and checks exhaustiveness at compile time.
 Adding a scoped component requires its own target mapping; unknown runtime selections are rejected.
 VMs, disks, proxy, database and other shared resources are outside the individual component targets.
+
+On GCP, API-only updates skip runner placement checks. Runner-only and full updates require any pending runner VM or disk operations to be reconciled.
+
 The API and Runner keep their existing environment groups and assembly; changing a store value alone does not update a running workload.
 For a configuration-only change, select its component and reuse the deployed artifact ref.
 
@@ -232,6 +237,8 @@ It can use a release that predates the Secret Server image. API-only checks the 
 For example, a full GCP `stage` deployment requires the Secret Server digest, which is absent from `v0.16.1`. The same version passes the API-only image check.
 On the dev/prod release path, API-only runs require a published release and can proceed without Runner attachments.
 For a commit, API-only runs verify and, when necessary, build the single API image shared by the API and CloudAppWorker.
+GCP dev Runner builds require verified OpenCode and Codex archives. The rollout waits for both agent policies alongside the Runner binary and other required policies.
+
 For an intentional host downgrade, use `runner:update --allow-downgrade` from a checkout that understands the deployed policy.
 Local provider/target tests do not prove live Cloud Run health or OS Config host compliance.
 

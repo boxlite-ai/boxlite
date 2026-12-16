@@ -21,12 +21,16 @@ Image Layers          Rootfs Builder              Box Rootfs
 - DNS configuration injection
 - Copy-on-write snapshot creation
 
+For disk-based rootfs, BoxLite offloads QCOW2 COW child creation to a blocking worker thread. It sizes a sparse temporary file (`.tmp.*`), writes only the QCOW2 v3 header, backing-path prefix, refcount table entry, and refcount block, and atomically renames it into the box directory; unwritten L1 regions read as zeros so all initial reads fall through to the canonical base ext4 image.
+
 The minimal guest rootfs is cached separately from the container rootfs. BoxLite checks
 artifact metadata (size, modification time, and inode, plus device and change time) to
 reuse an unchanged guest rootfs without rereading and validating the binaries or
 rebuilding the ext4 image. A cache miss triggers full artifact validation and a rebuild.
 
 ### ext4 image disk cache
+
+`ImageDiskManager` maintains an in-process `ImageDiskInfo` cache keyed by image digest. On a cache hit, it validates the cached file with a single `stat` (`is_file`, `dev`, `ino`, `ctime`, `mtime`, and `len`) outside any lock and returns the cached canonical path and byte length directly, avoiding repeated `canonicalize()` and metadata syscalls during COW child creation. On a miss or metadata change, it reads metadata and resolves the canonical path outside any lock, then removes or updates the cache entry under a brief write lock.
 
 On a cache miss, concurrent requests in the same process for the same image
 digest and reserved disk space share one in-flight ext4 build. Once the build
@@ -72,7 +76,7 @@ copies the writable QCOW2 layer to `snapshots/<name>/disk.qcow2` before sending
 Online copies share the source disk's existing backing images. Administrators must
 keep those images available and read-only for the lifetime of the snapshot.
 
-Guest filesystem freezing is best effort. Snapshot restore requires a stopped box.
+Guest filesystem freezing is best effort. Because the writable ext4 container rootfs mounts with `data=writeback`, a snapshot or clone taken after a freeze failure (falling back to `SIGSTOP`-only copy) can replay journal metadata pointing to stale data blocks for non-fsynced buffered writes; fsynced writes remain durable. Snapshot restore requires a stopped box.
 
 An interruption before registration in SQLite can leave a snapshot directory
 behind. Online and stopped snapshot creation both reject an existing directory
@@ -94,6 +98,81 @@ Removing a box can reclaim its clone base when no registered box or managed
 disk still uses it. A clone being registered or an incomplete disk check leaves
 the base in place. If the batch fails before any clone registers, the base can
 remain on disk.
+
+## Box archive formats
+
+BoxLite exports boxes as `.boxlite` archives using zstd-compressed tar (with
+v1 plain tar compatibility). The first archive member must be a regular file
+named `manifest.json` (read and write limit: `1 MiB`). Import preflights the
+manifest before creating a temporary extraction directory and rejects duplicate
+`manifest.json` entries, non-file members, and path traversal.
+
+BoxLite separates disk-only archives and full memory checkpoint archives into
+two independent formats and version namespaces:
+
+1. **Disk-only archives** (`LiteBox::export(ExportOptions::default(), ...)` and disk checkpoints):
+   - Versions `1`–`7` use a top-level integer `"version": 1..=7`. Export
+     automatically selects the minimum version required by the box configuration
+     (`3`–`7`).
+
+     | Version | Key format / feature |
+     |---------|----------------------|
+     | `1` | Plain tar archive |
+     | `2` | Zstd-compressed tar with SHA-256 disk checksum |
+     | `3` | `box_options` in manifest |
+     | `4` | Capability policy |
+     | `5` | Published ports |
+     | `6` | Fractional CPUs |
+     | `7` | Managed/typed mounts |
+
+   - Future disk-only versions (`>= 8`, such as planned `max_memory_mib`
+     support) use `"format": "disk"` and `"format_version": <n>` without
+     top-level `"version"` or `"memory_checkpoint"`, so older importers fail
+     closed due to the missing required `"version"` field and disk-only
+     evolution stays decoupled from full memory checkpoints. Any
+     `"memory_checkpoint"` field on a `"format": "disk"` manifest (including
+     `null`) is rejected as a format error. The current build supports
+     disk-only archives through version `7`.
+
+2. **Full memory checkpoint archives** (`ExportOptions::full()` / `include_memory: true`):
+   - Use `"format": "full"` and `"format_version": 1`
+     (`FullCheckpointManifest::FORMAT_VERSION = 1`), omit top-level `"version"`
+     and `"guest_disk_checksum"`, and require `"box_options"` and
+     `"memory_checkpoint"`.
+   - `memory_checkpoint` records `memory_size_bytes`, lowercase `engine` (e.g.
+     `"libkrun"`), checkpoint `platform`, `container_id`, `vmstate_checksum`,
+     `vmstate_size_bytes`, and `guest_rootfs_checksum`, plus an optional
+     `outbound_disabled` flag (defaulting to `false`). The `format: "full"`
+     archive payload includes `vmstate.krun` and `guest-rootfs.ext4` alongside
+     `disk.qcow2` after the leading `manifest.json`.
+   - `vmstate_checksum` uses a 64 KiB block-aligned canonical sparse digest
+     (`sparse-sha256:<hex>`): it hashes the domain prefix
+     `boxlite-sparse-sha256-v1\0`, the little-endian `u64` logical file length,
+     and each non-zero 64 KiB block (`offset (u64 LE) || len (u32 LE) || bytes`,
+     where an unaligned trailing block encodes its actual byte length), skipping
+     all-zero blocks so sparse files with holes and solid zero-filled files of
+     the same length produce identical digests. `container_disk_checksum` and
+     `guest_rootfs_checksum` use `sha256:<hex>`.
+   - The current local VMM backend does not enable full checkpoint export or
+     import. The disk-only importer rejects `"format": "full"` manifests—as
+     well as legacy draft bare `"version": 8` manifests or legacy
+     `version`-based manifests carrying a non-null `"memory_checkpoint"`—with
+     `Unsupported` during preflight (`"format": "disk"` manifests with any
+     `"memory_checkpoint"`, including `null`, are rejected as a format error).
+
+**Fail-closed rejection rules:**
+
+| Condition | Behavior |
+|-----------|----------|
+| Unknown or out-of-range version / `format_version` | Rejected during manifest preflight |
+| Mixed, partial, duplicate, or `null` discriminator fields (`format`, `format_version`, `version`) | Rejected during manifest parse/preflight |
+| Cross-format input (feeding a `"full"` archive to disk-only import or a disk-only archive to `FullCheckpointManifest`) | Rejected during manifest preflight |
+
+**Importer version boundaries for `full/1` and `"format": "disk"` (`>= 8`):**
+
+- **`<= v0.15.0`:** Extracts the full archive payload into a temporary directory before reading `manifest.json`; `"format": "full"` (`full/1`) and `"format": "disk"` (`>= 8`) still fail closed due to the missing required `"version"` field, but only after consuming temporary disk space to extract the payload.
+- **`v0.16.0`–`v0.16.3` (`#3104`):** Earliest importers to skip payload extraction on unsupported manifests—creates a `TempDir` and extracts the leading `manifest.json`, then validates immediately and fails on missing `"version"` without extracting trailing `disk.qcow2`, `vmstate.krun`, or `guest-rootfs.ext4` (`v0.16.3` tag is commit `73c5adc195`, which precedes `#3368`).
+- **Post-`v0.16.3` `main` (starting at commit `cef3f950a` / `#3368`, until a release tag includes it):** Preflights the leading `manifest.json` in memory before creating a `TempDir` or writing `manifest.json` to disk, rejecting `"format": "full"` and `"format": "disk"` (`>= 8`) with zero temporary disk usage during local extraction (REST upload endpoints still buffer the incoming HTTP upload to a temporary file before invoking the importer).
 
 ## File copy conflicts
 

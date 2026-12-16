@@ -5,10 +5,12 @@
  */
 
 import { Box } from '../entities/box.entity'
+import type { BoxStateRequest } from './box-state-updated.event'
 
 export class BoxStoppedEvent {
   constructor(
     public readonly box: Box,
     public readonly force?: boolean,
+    public readonly request?: BoxStateRequest,
   ) {}
 }

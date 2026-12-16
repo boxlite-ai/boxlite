@@ -69,6 +69,18 @@ class AgentSpecTest(unittest.TestCase):
                             count += 1
         self.assertGreaterEqual(count, 10)
 
+    def test_agent_post_body_limit_responses(self):
+        for path, item in SPEC["paths"].items():
+            if "/agents" not in path or "post" not in item:
+                continue
+            operation = item["post"]
+            with self.subTest(operation=operation["operationId"]):
+                response = dereference(operation["responses"]["413"])
+                media = response["content"]["application/json"]
+                self.assertEqual(media["schema"]["$ref"], "#/components/schemas/ErrorResponse")
+                self.assertEqual(media["example"]["error"]["code"], "resource_exhausted")
+                self.assertIn("2 MiB", response["description"])
+
     def test_shared_examples_and_parameters(self):
         components = SPEC["components"]
         for name, response in components["responses"].items():
@@ -163,24 +175,15 @@ class AgentSpecTest(unittest.TestCase):
         self.assertFalse(jsonschema.Draft202012Validator(SCHEMAS["AgentTurnStatus"]).is_valid("bogus"))
         validate("AgentEvent", {"cursor": None, "agent_id": "a", "turn_id": None, "kind": "x", "data": {"nested": None}})
 
-    def test_unsupported_examples_name_unadvertised_operation(self):
+    def test_close_error_example_names_unsupported_option(self):
         source = (ROOT / "src/boxlite/src/agents/opencode/mod.rs").read_text()
         capabilities = source.split("fn capabilities() -> AgentCapabilities", 1)[1].split(".map(String::from)", 1)[0]
         operations = set(re.findall(r'"([a-z_.]+)"', capabilities))
-        checked = 0
-        for name, response in SPEC["components"]["responses"].items():
-            if not name.startswith("Agent"):
-                continue
-            for media in response.get("content", {}).values():
-                examples = ([media["example"]] if "example" in media else [])
-                examples += [v["value"] for v in media.get("examples", {}).values()]
-                for example in examples:
-                    error = example["error"]
-                    if error["code"] == "unsupported":
-                        checked += 1
-                        operation = error["message"].split()[0]
-                        self.assertNotIn(operation, operations)
-        self.assertGreater(checked, 0)
+        response = SPEC["components"]["responses"]["AgentCloseBadRequest"]
+        error = response["content"]["application/json"]["examples"]["unsupported"]["value"]["error"]
+        self.assertIn("agent.close", operations)
+        self.assertEqual("unsupported", error["code"])
+        self.assertIn("agent.close option idempotency_key is not supported", error["message"])
 
 
 if __name__ == "__main__":

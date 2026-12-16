@@ -6,7 +6,7 @@ if (
   resource !== 'instances' ||
   action !== 'describe' ||
   !options.includes('--project=project') ||
-  !options.includes('--zone=us-east5-a') ||
+  !options.includes(vmName.endsWith('-2') ? '--zone=us-east5-c' : '--zone=us-east5-a') ||
   !options.includes('--format=value(id)')
 )
   process.exit(2)

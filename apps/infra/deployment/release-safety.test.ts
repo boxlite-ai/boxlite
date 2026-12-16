@@ -3,7 +3,7 @@
 
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -1370,6 +1370,8 @@ test('reusable Runner builds link the selected C artifact or published library',
   const step = workflow.jobs.build.steps.find((step: any) => step.name === 'Resolve artifact identity')
   const fixture = mkdtempSync(join(tmpdir(), 'boxlite-runner-source-'))
   try {
+    symlinkSync(REPO_ROOT, join(fixture, '.ci-tools'), 'dir')
+    symlinkSync(join(REPO_ROOT, 'Cargo.toml'), join(fixture, 'Cargo.toml'))
     for (const [event, inputSource, expected] of [
       ['workflow_dispatch', 'artifact', 'artifact'],
       ['workflow_dispatch', 'release', 'release'],
@@ -1378,7 +1380,7 @@ test('reusable Runner builds link the selected C artifact or published library',
       const context = { github: { event_name: event }, inputs: { libboxlite_source: inputSource } }
       const source = workflowExpression(step.env.INPUT_SOURCE, context) ?? ''
       const result = spawnSync('bash', ['-euo', 'pipefail', '-c', step.run], {
-        cwd: REPO_ROOT,
+        cwd: fixture,
         env: { ...process.env, BUILD_SHA: 'a'.repeat(40), RELEASE_TAG: '', INPUT_SOURCE: source, GITHUB_OUTPUT: output },
         encoding: 'utf8',
       })
@@ -1772,7 +1774,6 @@ test('every reusable workflow is called with the inputs it declares', () => {
       checked += 1
     }
   }
-  // Three configuration calls, four deploy-infra calls, fourteen release calls, six standalone build calls and one mdeploy-all E2E call.
   assert.equal(checked, 38, `expected every reusable-workflow call swept, saw ${checked}`)
 })
 

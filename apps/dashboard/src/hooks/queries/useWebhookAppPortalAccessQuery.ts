@@ -18,6 +18,8 @@ export const useWebhookAppPortalAccessQuery = (organizationId?: string) => {
   return useQuery<WebhookAppPortalAccess>({
     queryKey: organizationId ? queryKeys.webhooks.appPortalAccess(organizationId) : queryKeys.webhooks.all,
     enabled: Boolean(organizationId),
+    // The global keepPreviousData default would pair another organization's token with this UID.
+    placeholderData: undefined,
     queryFn: async () => {
       if (!organizationId) {
         throw new Error('Organization ID is required')

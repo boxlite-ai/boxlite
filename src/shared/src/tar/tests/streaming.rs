@@ -148,3 +148,48 @@ async fn slow_extraction_bounds_source_read_ahead() {
         32 << 20
     );
 }
+
+#[test]
+fn cancelled_unpack_skips_buffered_directories() {
+    let tmp = TempDir::new().unwrap();
+    let dest = tmp.path().join("out");
+    std::fs::create_dir(&dest).unwrap();
+
+    let mut archive = tar::Builder::new(Vec::new());
+    for name in ["dir_a", "dir_b"] {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Directory);
+        header.set_mode(0o755);
+        header.set_size(0);
+        header.set_cksum();
+        archive.append_data(&mut header, name, io::empty()).unwrap();
+    }
+    let bytes = archive.into_inner().unwrap();
+
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let cancel_on_last = Arc::clone(&cancelled);
+    let result = extract_from_reader(
+        io::Cursor::new(bytes),
+        &dest,
+        &default_unpack(true),
+        None,
+        &move |path| {
+            if path == Path::new("dir_b") {
+                cancel_on_last.store(true, Ordering::Release);
+            }
+            Ok(())
+        },
+        None,
+        Some(&cancelled),
+    );
+    let err =
+        result.expect_err("cancelled extraction must fail before landing buffered directories");
+    assert!(
+        err.to_string().contains("archive extraction cancelled"),
+        "unexpected error: {err}"
+    );
+    assert!(
+        !dest.join("dir_a").exists() && !dest.join("dir_b").exists(),
+        "buffered directories must not be created after cancellation"
+    );
+}

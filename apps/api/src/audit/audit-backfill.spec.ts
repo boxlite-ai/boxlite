@@ -1,9 +1,13 @@
+import { metrics } from '@opentelemetry/api'
 import { AuditService } from './services/audit.service'
 import { RedisLockProvider } from '../box/common/redis-lock.provider'
 
 describe('audit backfill lease', () => {
   beforeEach(() => jest.useFakeTimers())
-  afterEach(() => jest.useRealTimers())
+  afterEach(() => {
+    jest.useRealTimers()
+    jest.restoreAllMocks()
+  })
 
   function setup() {
     const redis = { set: jest.fn().mockResolvedValue('OK'), eval: jest.fn().mockResolvedValue(1) }
@@ -49,6 +53,16 @@ describe('audit backfill lease', () => {
     expect(query.mock.calls.some(([sql]) => sql.startsWith('WITH'))).toBe(false)
     expect(transaction).toHaveBeenCalledTimes(1)
     expect(jest.getTimerCount()).toBe(0)
+  })
+
+  it('records the number of pending rows reconciled to unknown', async () => {
+    const add = jest.fn()
+    jest.spyOn(metrics, 'getMeter').mockReturnValue({ createCounter: () => ({ add }) } as never)
+    const { service, query } = setup()
+    query.mockResolvedValue([{ id: 'first' }, { id: 'second' }])
+
+    await service.resolveDanglingLogs()
+    expect(add).toHaveBeenCalledWith(2)
   })
 
   it('does no database work when another worker owns the lease', async () => {

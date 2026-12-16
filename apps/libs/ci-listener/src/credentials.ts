@@ -1,7 +1,7 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
 import { randomUUID } from 'node:crypto'
 import { GitHubAppSource, GitHubCredential, GitHubInstallation, GitHubTokenPurpose } from './github-app'
-import { Json, LeaseLost, StateRecord } from './state/database'
+import { Json, LeaseLost, StateConflict, StateRecord, TrackedUpdate } from './state/database'
 import { ExecutionLease, ListenerState } from './state/store'
 
 export type CredentialSource =
@@ -14,6 +14,8 @@ export interface CredentialBorrow {
 interface Entry {
   record: StateRecord
   credential: GitHubCredential
+  publishing?: Promise<void>
+  unconfirmedVersion?: string
   retiring?: Promise<void>
 }
 
@@ -83,27 +85,34 @@ export class ListenerCredentials {
           ...(this.lease.deployment === undefined ? {} : { deployment: this.lease.deployment }),
         },
       }
-      const [intent] = await this.state.commit(this.lease, [{ key: recordKey, expected: null, payload }])
+      let intent: StateRecord | undefined
+      const persist = async () => {
+        if (this.closed) throw new Error('GitHub credential provider is closed')
+        const [record] = await this.state.commit(this.lease, [{ key: recordKey, expected: null, payload }])
+        intent = record
+      }
+      // Catalog discovery uses the installation GET as its preflight. A denied binding has no mint to journal.
+      const preflight = source.kind === 'app' && purpose.kind === 'catalog'
+      if (!preflight) await persist()
       let credential: GitHubCredential
       try {
         credential =
           source.kind === 'app'
-            ? await source.app.issue(source.installation, purpose, signal)
+            ? await source.app.issue(source.installation, purpose, signal, preflight ? persist : undefined)
             : GitHubCredential.personal(await source.token())
       } catch (error) {
         this.retryAt.set(key, Date.now() + 60_000)
         throw error
       }
+      if (!intent) throw new Error('Missing GitHub credential issuance intent')
       created = { record: intent, credential }
       this.held.set(key, created)
-      const [issued] = await this.state.commit(this.lease, [
-        {
-          key: recordKey,
-          expected: intent.version,
-          payload: { ...payload, phase: 'issued', expiresAt: credential.expiresAt },
-        },
-      ])
-      created.record = issued
+      created.publishing = this.publish(created, payload)
+      try {
+        await created.publishing
+      } finally {
+        created.publishing = undefined
+      }
       if (this.closed || !credential.usable) throw new Error('GitHub credential is unavailable or provider is closed')
       const owned = created
       let released = false
@@ -149,14 +158,40 @@ export class ListenerCredentials {
     fork.retryAt = this.retryAt
     return fork
   }
+  private async publish(entry: Entry, payload: Record<string, Json>): Promise<void> {
+    const update = new TrackedUpdate(entry.record.key, entry.record.version, {
+      ...payload,
+      phase: 'issued',
+      expiresAt: entry.credential.expiresAt,
+    })
+    try {
+      const [issued] = await this.state.commit(this.lease, [update])
+      entry.record = issued
+    } catch (error) {
+      entry.unconfirmedVersion = update.attemptedVersion
+      throw error
+    }
+  }
+  private async removeMetadata(entry: Entry): Promise<void> {
+    const { key, version } = entry.record
+    try {
+      await this.state.commit(this.lease, [{ key, expected: version }])
+    } catch (error) {
+      // A lost reply leaves two possible versions. Never adopt an unrelated writer's version.
+      if (!(error instanceof StateConflict) || error.writeKey !== key || !entry.unconfirmedVersion) throw error
+      await this.state.commit(this.lease, [{ key, expected: entry.unconfirmedVersion }])
+    }
+  }
   private async retire(key: string, expected?: Entry): Promise<void> {
     const entry = this.held.get(key)
     if (!entry || (expected && entry !== expected)) return
     if (entry.retiring) return entry.retiring
     const retirement = (async () => {
       await entry.credential.close()
+      // open() reports write failures. Wait until the possible cleanup versions are known.
+      if (entry.publishing) await Promise.allSettled([entry.publishing])
       try {
-        await this.state.commit(this.lease, [{ key: entry.record.key, expected: entry.record.version }])
+        await this.removeMetadata(entry)
       } catch (error) {
         // The token is closed. Its metadata now belongs to the current owner's
         // collector; a lost lease cannot become permanent local cleanup debt.

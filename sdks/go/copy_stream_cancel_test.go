@@ -100,6 +100,7 @@ func copyInTestBoxAndRuntime(t *testing.T, upload http.HandlerFunc) (*Box, *Runt
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = box.Close() })
 	return box, runtime
 }
 
@@ -133,6 +134,35 @@ func TestCopyInStreamRuntimeCloseUnblocksObserverReader(t *testing.T) {
 	}
 }
 
+func TestCopyInStreamRuntimeCloseUnblocksWrite(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	box, runtime := copyInTestBoxAndRuntime(t, func(w http.ResponseWriter, _ *http.Request) {
+		close(started)
+		<-release
+		w.WriteHeader(http.StatusInternalServerError)
+	})
+	defer close(release)
+	copied := make(chan error, 1)
+	go func() { copied <- box.CopyInStream(t.Context(), "/dst", continuousUploadReader{}) }()
+	select {
+	case <-started:
+	case err := <-copied:
+		t.Fatalf("copy failed before reaching the blocked upload: %v", err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("copy did not reach the upload endpoint")
+	}
+	runtime.Close()
+	select {
+	case err := <-copied:
+		if !errors.Is(err, ErrRuntimeClosed) {
+			t.Fatalf("copy returned %v, want ErrRuntimeClosed", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("copy remained blocked while the receiving side withheld reads")
+	}
+}
+
 func TestCopyInStreamDoesNotReportFailureAfterReadError(t *testing.T) {
 	box := copyInTestBox(t, func(w http.ResponseWriter, r *http.Request) {
 		// Wait for client abort to close the upload stream, then return an error.
@@ -149,18 +179,6 @@ func TestCopyInStreamDoesNotReportFailureAfterReadError(t *testing.T) {
 	}
 	if reader.reported.Load() {
 		t.Fatal("ReportCopyInFailure was called after Read failed")
-	}
-}
-
-func TestRequireChunkedUploadGuestRestReturnsUnsupported(t *testing.T) {
-	box := copyInTestBox(t, func(w http.ResponseWriter, r *http.Request) {
-		t.Errorf("unexpected upload request: %s %s", r.Method, r.URL.Path)
-		w.WriteHeader(http.StatusInternalServerError)
-	})
-	err := box.RequireChunkedUploadGuest(t.Context())
-	var failure *Error
-	if !errors.As(err, &failure) || failure.Code != ErrUnsupported {
-		t.Fatalf("RequireChunkedUploadGuest returned %v, want ErrUnsupported", err)
 	}
 }
 

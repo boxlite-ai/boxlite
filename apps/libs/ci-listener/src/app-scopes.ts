@@ -14,6 +14,9 @@ export class ScopeApplications {
   async initialize(lease: ExecutionLease): Promise<void> {
     lease = { ...lease }
     await new ExecutionJournal(this.state).check(lease)
+    await this.checkRoot(lease)
+  }
+  private async checkRoot(lease: ExecutionLease): Promise<void> {
     const [root] = await this.state.read([this.rootKey], lease)
     if (
       !root ||
@@ -26,23 +29,16 @@ export class ScopeApplications {
   async application(lease: ExecutionLease, scope: ExecutionScope): Promise<string> {
     lease = { ...lease }
     scope = decodeScope(scope)
-    await this.initialize(lease)
-    const key = scopeKey(scope)
-    await new ExecutionJournal(this.state).scope(lease, key)
-    const [row] = await this.state.read(['app-scope/' + key.slice(6)], lease)
-    if (
-      !row ||
-      !object(row.payload) ||
-      typeof row.payload.application !== 'string' ||
-      !/^[A-Za-z0-9_-]{1,128}$/.test(row.payload.application)
-    )
-      throw new StateCorrupt()
-    return row.payload.application
+    await this.checkRoot(lease)
+    // scope() validates the format and the App mapping together with the original scope.
+    const { record } = await new ExecutionJournal(this.state).scope(lease, scopeKey(scope))
+    if (!object(record.payload) || typeof record.payload.application !== 'string') throw new StateCorrupt()
+    return record.payload.application
   }
   async define(lease: ExecutionLease, scope: ExecutionScope, application: string): Promise<string> {
     lease = { ...lease }
     scope = decodeScope(scope)
-    await this.initialize(lease)
+    await this.checkRoot(lease)
     return new ExecutionJournal(this.state).define(lease, scope, application)
   }
 }

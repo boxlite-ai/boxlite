@@ -1,4 +1,5 @@
 /** Box status as the app proxy sees it (cached 5 s), putting a Box to sleep, and waking a stopped Box once. */
+import { isBalanceError } from '../billing'
 import { UpstreamError } from '../errors'
 import { now } from '../db'
 import type { Ctx } from '../ctx'
@@ -7,9 +8,12 @@ import { recordLogs } from '../logsink'
 /** A wake is not repeated within this window (concurrent requests share it). */
 const WAKE_RETRY_MS = 30_000
 
+/** A wake the organization's balance refused; callers answer with the billing error. */
+export type WakeRefusal = 'insufficient_balance'
+
 export class BoxWaker {
   private readonly boxStatusCache = new Map<string, { status: string; at: number }>()
-  private readonly wakes = new Map<string, { at: number; done: Promise<void> }>()
+  private readonly wakes = new Map<string, { at: number; done: Promise<WakeRefusal | undefined> }>()
   /** The last failed wake per Box, kept for the 30 s a wake is not retried. */
   private readonly wakeFailures = new Map<string, { at: number; message: string }>()
 
@@ -42,7 +46,7 @@ export class BoxWaker {
   /** A Box this CP just started itself: forget its cached status and count it as recently woken. */
   noteWake(boxId: string): void {
     this.boxStatusCache.delete(boxId)
-    this.wakes.set(boxId, { at: Date.now(), done: Promise.resolve() })
+    this.wakes.set(boxId, { at: Date.now(), done: Promise.resolve(undefined) })
   }
 
   /** True while a Box we woke is probably still booting its supervisor. */
@@ -54,16 +58,27 @@ export class BoxWaker {
   /**
    * Starts a stopped Box once, however many requests ask at the same time. A failure (quota,
    * a refused key) is written to the env's `system` log and kept for 30 s, so visitors get an
-   * error page instead of "Starting…" forever; after that the next request tries again.
+   * error page instead of "Starting…" forever; after that the next request tries again. A balance
+   * refusal is returned to every waiting request instead, and the next request may retry at once.
    */
-  async wake(boxId: string): Promise<void> {
+  async wake(boxId: string): Promise<WakeRefusal | undefined> {
     const w = this.wakes.get(boxId)
     if (w && Date.now() - w.at < WAKE_RETRY_MS) return w.done
     this.wakeFailures.delete(boxId)
     const done = this.ctx.boxlite
       .startBox(boxId)
-      .catch(async (err) => await this.wakeFailed(boxId, err as Error))
-      .then(() => {
+      .then(
+        () => undefined,
+        async (err): Promise<WakeRefusal | undefined> => {
+          if (isBalanceError(err)) {
+            this.wakes.delete(boxId)
+            return 'insufficient_balance'
+          }
+          await this.wakeFailed(boxId, err as Error)
+          return undefined
+        },
+      )
+      .finally(() => {
         this.boxStatusCache.delete(boxId)
       })
     this.wakes.set(boxId, { at: Date.now(), done })

@@ -64,6 +64,8 @@ pub enum BoxliteErrorCode {
     /// Interactive execution session was reaped server-side after disconnect.
     /// Reattach is no longer possible — start a new exec.
     SessionReaped = 21,
+    /// Hosted organization balance is insufficient for the operation.
+    InsufficientBalance = 22,
 }
 
 /// Extended error information for C API.
@@ -110,6 +112,7 @@ pub fn error_to_code(err: &BoxliteError) -> BoxliteErrorCode {
         BoxliteError::RpcTransport(_) => BoxliteErrorCode::RpcTransport,
         BoxliteError::MetadataError(_) => BoxliteErrorCode::Metadata,
         BoxliteError::ResourceExhausted(_) => BoxliteErrorCode::ResourceExhausted,
+        BoxliteError::InsufficientBalance(_) => BoxliteErrorCode::InsufficientBalance,
         BoxliteError::SessionReaped(_) => BoxliteErrorCode::SessionReaped,
     }
 }

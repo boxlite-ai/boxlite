@@ -29,6 +29,8 @@ import { CLIENT_CAPABILITIES_META_KEY, PROTOCOL_VERSION_META_KEY } from '@modelc
 import { MCP_STRATEGY } from '@rekog/mcp-nest'
 import { ApiOperation, DocumentBuilder, SwaggerModule } from '@nestjs/swagger'
 import type { Request } from 'express'
+import type { Socket } from 'node:net'
+import { InsufficientBalanceError } from '../box/errors/insufficient-balance.error'
 import { readFileSync } from 'node:fs'
 import http from 'node:http'
 import { resolve } from 'node:path'
@@ -95,13 +97,9 @@ class BoxRoute {
   /** Like the real exec proxy: an `@All` route that declares its permission. */
   @All(':boxId/exec')
   @RequiredOrganizationResourcePermissions([OrganizationResourcePermission.WRITE_BOXES])
-  startExecution() {
+  startExecution(@Param('boxId') boxId: string) {
+    if (boxId === 'unfunded') throw new InsufficientBalanceError()
     return { execution_id: 'exec-1' }
-  }
-
-  @Post(':boxId/ssh')
-  configureSsh(@Param('boxId') boxId: string) {
-    return { ssh: boxId }
   }
 
   /** Counts the tar bytes that reached the route. */
@@ -124,11 +122,7 @@ class EchoRoute {
 
 @Controller()
 class AppStreamRoute {
-  @Post([
-    'v1/:organizationId/apps',
-    'v1/:organizationId/apps/{*path}',
-    'internal/apps/ingress/:environmentId/{*path}',
-  ])
+  @Post(['v1/:organizationId/apps', 'v1/:organizationId/apps/{*path}', 'internal/apps/ingress/:environmentId/{*path}'])
   async receive(@Req() request: Request) {
     return { body: await cloudAppRequest(request, 'https://app.example.test/webhook').text() }
   }
@@ -148,11 +142,18 @@ class AttachTicketRoute {
 const attachSockets = new WebSocketServer({ noServer: true })
 const wsProxy = {
   matchAttachPath: (url?: string) => (url?.includes('/attach?') ? {} : null),
-  upgrade: async (req: never, socket: never, head: never) =>
+  upgrade: async (req: http.IncomingMessage, socket: Socket, head: Buffer) => {
+    if (req.url?.includes('/unfunded-attach/')) {
+      socket.end(
+        'HTTP/1.1 403 Forbidden\r\nX-BoxLite-Error-Code: insufficient_balance\r\nConnection: close\r\nContent-Length: 0\r\n\r\n',
+      )
+      return
+    }
     attachSockets.handleUpgrade(req, socket, head, (ws) => {
       ws.send(Buffer.from([0x01, ...Buffer.from('2\n')]))
       ws.send(JSON.stringify({ type: 'exit', exit_code: 0 }))
-    }),
+    })
+  },
 }
 
 /**
@@ -240,19 +241,12 @@ const BOX_TOOL_HINTS = {
 }
 
 function expectBoxToolHints(tools: { name: string; title?: string; annotations?: Record<string, unknown> }[]) {
+  expect(tools.map((tool) => tool.name).sort()).toEqual(Object.keys(BOX_TOOL_HINTS).sort())
   for (const tool of tools) expect(tool.title).toEqual(expect.any(String))
   const byName = Object.fromEntries(tools.map((tool) => [tool.name, tool.annotations]))
   for (const [name, hints] of Object.entries(BOX_TOOL_HINTS)) {
     expect({ name, annotations: byName[name] }).toEqual({ name, annotations: hints })
   }
-  expect(byName.read_api_endpoint).toEqual({ ...read, openWorldHint: true })
-  expect(byName.write_api_endpoint).toEqual({
-    readOnlyHint: false,
-    destructiveHint: true,
-    idempotentHint: false,
-    openWorldHint: true,
-  })
-  expect(byName.invoke_api_endpoint).toBeUndefined()
 }
 
 /** POSTs a raw body with the given headers. */
@@ -332,7 +326,6 @@ describe('/mcp', () => {
       { jsonrpc: '2.0', id: 2, method: 'tools/list' },
       { 'mcp-protocol-version': '2025-06-18' },
     )
-    expect(list.json.result.tools).toHaveLength(14)
     expectBoxToolHints(list.json.result.tools)
   })
 
@@ -348,7 +341,6 @@ describe('/mcp', () => {
     )
 
     expect(list.status).toBe(200)
-    expect(list.json.result.tools).toHaveLength(14)
     expectBoxToolHints(list.json.result.tools)
   })
 
@@ -415,53 +407,40 @@ describe('/mcp', () => {
     expect(ok.json.result.structuredContent).toEqual({ removed: 'my-box' })
   })
 
-  it('applies the step-up check to write_api_endpoint too', async () => {
-    const denied = await call(
-      'write_api_endpoint',
-      { operationId: 'removeBox', arguments: { box_id: 'b' } },
-      'Bearer oauth:',
-    )
-
-    expect(denied.status).toBe(403)
-  })
-
   it.each([
-    ['read_api_endpoint', 'removeBox'],
-    ['write_api_endpoint', 'getBox'],
-  ])('rejects %s calling %s at the MCP boundary', async (tool, operationId) => {
-    const result = await call(tool, { operationId, arguments: { box_id: 'my-box' } }, 'Bearer good')
-    expect(result.status).toBe(200)
-    expect(result.json.result.isError).toBe(true)
+    ['list_api_endpoints', {}],
+    ['get_api_endpoint_schema', { operationId: 'getBox' }],
+    ['read_api_endpoint', { operationId: 'getBox', arguments: { box_id: 'my-box' } }],
+    ['write_api_endpoint', { operationId: 'removeBox', arguments: { box_id: 'my-box' } }],
+  ] as const)('does not dispatch %s with either credential', async (name, args) => {
+    const dispatch = jest.spyOn(app.get(McpDispatcher), 'call')
+    try {
+      const key = await call(name, args, 'Bearer good')
+      const oauth = await call(name, args, 'Bearer oauth:write:boxes,delete:boxes')
+      expect(dispatch).not.toHaveBeenCalled()
+      expect(key.json.error).toMatchObject({ code: -32602, message: `Unknown tool: ${name}` })
+      expect(oauth.status).toBe(403)
+    } finally {
+      dispatch.mockRestore()
+    }
   })
 
-  it('serves a catalog read through the OAuth connection', async () => {
-    const result = await call(
-      'read_api_endpoint',
-      { operationId: 'getBox', arguments: { box_id: 'my-box' } },
-      'Bearer oauth:write:boxes',
-    )
-    expect(result.status).toBe(200)
-    expect(result.json.result.isError).not.toBe(true)
-  })
-
-  it.each(['configureSsh', 'createRegistry', 'createInvite', 'prepareTunnel'])(
-    'refuses %s to an OAuth caller whatever its scopes',
-    async (operationId) => {
-      const denied = await call('write_api_endpoint', { operationId, arguments: {} }, 'Bearer oauth:write:boxes')
-
-      expect(denied.status).toBe(403)
-    },
-  )
-
-  it('leaves operations off the OAuth allowlist to API-key callers', async () => {
-    const allowed = await call(
-      'write_api_endpoint',
-      { operationId: 'configureSsh', arguments: { box_id: 'my-box', body: {} } },
-      'Bearer good',
-    )
-
-    expect(allowed.status).toBe(200)
-    expect(allowed.json.result.structuredContent).toEqual({ ssh: 'my-box' })
+  it('rejects a batch containing a generic call before dispatching any operation', async () => {
+    const dispatch = jest.spyOn(app.get(McpDispatcher), 'call')
+    try {
+      const result = await rpc(
+        app,
+        [
+          { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'getBox', arguments: { box_id: 'my-box' } } },
+          { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'list_api_endpoints', arguments: {} } },
+        ],
+        { authorization: 'Bearer oauth:write:boxes', 'mcp-protocol-version': '2025-06-18' },
+      )
+      expect(result.status).toBe(403)
+      expect(dispatch).not.toHaveBeenCalled()
+    } finally {
+      dispatch.mockRestore()
+    }
   })
 
   it('challenges an OAuth caller on an @All route that declares a permission', async () => {
@@ -484,6 +463,21 @@ describe('/mcp', () => {
 
     expect(uploaded.status).toBe(200)
     expect(uploaded.json.result.structuredContent).toEqual({ bytes: tar.length })
+  })
+
+  it.each(['unfunded', 'unfunded-attach'])('preserves insufficient balance for %s', async (box_id) => {
+    const response = await call('startExecution', { box_id, body: { command: 'true' } }, 'Bearer good')
+    expect(response.status).toBe(200)
+    expect(response.json.result).toMatchObject({
+      isError: true,
+      structuredContent: {
+        code: 'insufficient_balance',
+        message: 'Insufficient balance. Top up your organization to continue.',
+      },
+      content: [
+        { type: 'text', text: expect.stringContaining('Insufficient balance. Top up your organization to continue.') },
+      ],
+    })
   })
 
   it('reads execution output over the private socket even when the API serves TLS', async () => {

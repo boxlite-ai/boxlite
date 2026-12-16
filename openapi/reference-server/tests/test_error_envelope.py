@@ -23,15 +23,15 @@ OPENAPI_SPEC = REPO_ROOT / "openapi" / "box.openapi.yaml"
 RUST_ERRORS = REPO_ROOT / "src" / "shared" / "src" / "errors.rs"
 
 
-def spec_enum(field: str) -> set[str]:
-    """The values `box.openapi.yaml` allows for `ErrorModel.<field>`.
+def spec_enum(field: str, model: str = "ErrorModel") -> set[str]:
+    """The values `box.openapi.yaml` allows for a field of an error model.
 
     Read out of the spec rather than restated here: the point of the
     assertions below is that two independently maintained artifacts agree,
     and a copy of the enum in this file would agree with itself.
     """
     lines = OPENAPI_SPEC.read_text().splitlines()
-    start = lines.index("    ErrorModel:")
+    start = lines.index(f"    {model}:")
     end = next(
         (
             i
@@ -176,8 +176,12 @@ class ErrorEnvelopeTests(unittest.TestCase):
 
         for prefix, status, error_type, code in ERRORS.ERROR_MAP:
             with self.subTest(prefix=prefix):
-                self.assertIn(error_type, allowed_types)
-                self.assertIn(code, allowed_codes)
+                if status == 403:
+                    self.assertIn(error_type, allowed_types | spec_enum("type", "InsufficientBalanceErrorModel"))
+                    self.assertIn(code, allowed_codes | spec_enum("code", "InsufficientBalanceErrorModel"))
+                else:
+                    self.assertIn(error_type, allowed_types)
+                    self.assertIn(code, allowed_codes)
                 self.assertIsInstance(status, int)
 
     def test_every_class_named_in_a_route_is_one_the_spec_declares(self) -> None:
@@ -206,7 +210,7 @@ class ErrorEnvelopeTests(unittest.TestCase):
         `500 InternalError`.
         """
         prefixes = display_prefixes()
-        self.assertEqual(len(prefixes), 21, prefixes)
+        self.assertEqual(len(prefixes), 22, prefixes)
 
         unmatched = [
             prefix

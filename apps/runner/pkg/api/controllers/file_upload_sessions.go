@@ -161,16 +161,6 @@ func (s *fileUploadSession) checkBox(ctx context.Context) error {
 	return err
 }
 
-func (s *fileUploadSession) lockBoxCommit() func() {
-	s.mu.Lock()
-	lockCommit := s.box.lockCommit
-	s.mu.Unlock()
-	if lockCommit != nil {
-		return lockCommit()
-	}
-	return func() {}
-}
-
 func (s *fileUploadSession) terminalLocked(state uploadState, err error) {
 	if s.state != uploadReceiving && s.state != uploadCompleting {
 		return
@@ -244,8 +234,6 @@ func (s *fileUploadSession) beginAppend(ctx context.Context, offset uint64) erro
 }
 
 func (s *fileUploadSession) finishAppend(ctx context.Context, chunk []byte) (uint64, error) {
-	unlock := s.lockBoxCommit()
-	defer unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.appending = false
@@ -276,8 +264,6 @@ func (s *fileUploadSession) finishAppend(ctx context.Context, chunk []byte) (uin
 
 func (s *fileUploadSession) runCopy(copyIn func(context.Context, io.Reader) error) {
 	err := copyIn(s.ctx, s)
-	unlock := s.lockBoxCommit()
-	defer unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.worker = false
@@ -341,8 +327,6 @@ func (s *fileUploadSession) Read(dst []byte) (int, error) {
 }
 
 func (s *fileUploadSession) startCompletion(total uint64) (bool, error) {
-	unlock := s.lockBoxCommit()
-	defer unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now()

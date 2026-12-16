@@ -4,7 +4,9 @@
  */
 
 import { BoxState } from '../../box/enums/box-state.enum'
+import { BoxCreationAdmission } from '../../box/enums/box-creation-admission.enum'
 import { memoryGiBOf } from '../../box/utils/memory-allocation'
+import { isBoxCommerciallyAdmitted } from '../../box/utils/box-admission.util'
 
 /** The resources an open usage period charges for. */
 export interface UsagePeriodShape {
@@ -18,6 +20,7 @@ export interface UsagePeriodShape {
 export interface BillableBox extends UsagePeriodShape {
   state: BoxState
   memoryMib?: number | null
+  creationAdmission?: BoxCreationAdmission
 }
 
 export type ExpectedOpenPeriod = UsagePeriodShape | null
@@ -63,6 +66,13 @@ const RESOURCE_EPSILON = 1e-6
  */
 export function expectedOpenPeriod(box: BillableBox | null | undefined): ExpectedOpenPeriod {
   if (!box) {
+    return null
+  }
+  // Billing starts only once the Box is commercially admitted. Pending and
+  // rejected Boxes must fail closed here: the event handler, the roll-over and
+  // the reconcile pass all share this rule, so a stray period on an unadmitted
+  // Box closes instead of exporting billable usage.
+  if (!isBoxCommerciallyAdmitted(box)) {
     return null
   }
   if (box.state === BoxState.STARTED) {

@@ -6,7 +6,7 @@
 
 import { InjectRedis } from '@nestjs-modules/ioredis'
 import { Injectable, Logger } from '@nestjs/common'
-import { Redis } from 'ioredis'
+import { Command, Redis } from 'ioredis'
 import { randomUUID } from 'crypto'
 import { setTimeout as sleep } from 'timers/promises'
 
@@ -21,6 +21,23 @@ export class LockCode {
 }
 
 export class LockOwnershipLostError extends Error {}
+
+export async function withRedisTimeout<T>(
+  operation: Promise<T>,
+  timeoutMs: number,
+  timeoutMessage: string,
+): Promise<T> {
+  let timeout: ReturnType<typeof setTimeout>
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timeout = setTimeout(() => reject(new Error(timeoutMessage)), timeoutMs)
+  })
+
+  try {
+    return await Promise.race([operation, timeoutPromise])
+  } finally {
+    clearTimeout(timeout)
+  }
+}
 
 export class RedisLockLease {
   private readonly abortController = new AbortController()
@@ -42,8 +59,12 @@ export class RedisLockLease {
     return this.abortController.signal
   }
 
+  get fencingToken(): string {
+    return this.owner.getCode()
+  }
+
   async readCheckpoint(): Promise<string | null> {
-    return this.withTimeout(
+    return withRedisTimeout(
       this.provider.readCheckpoint(this.key),
       this.operationTimeoutMs,
       `Redis checkpoint read timed out for ${this.key}`,
@@ -51,10 +72,19 @@ export class RedisLockLease {
   }
 
   async saveCheckpoint(value: string): Promise<void> {
-    await this.withTimeout(
+    await withRedisTimeout(
       this.provider.saveCheckpoint(this.key, this.owner, value),
       this.operationTimeoutMs,
       `Redis checkpoint save timed out for ${this.key}`,
+    )
+  }
+
+  /** Publish related hash fields in the same Redis transaction that verifies ownership. */
+  async publish(fields: Record<string, string>): Promise<void> {
+    await withRedisTimeout(
+      this.provider.publish(this.key, this.owner, fields),
+      this.operationTimeoutMs,
+      `Redis publication timed out for ${this.key}`,
     )
   }
 
@@ -70,7 +100,7 @@ export class RedisLockLease {
 
     let releaseError: unknown
     try {
-      await this.withTimeout(
+      await withRedisTimeout(
         this.provider.releaseLease(this.key, this.owner),
         this.operationTimeoutMs,
         `Redis lock release timed out for ${this.key}`,
@@ -124,24 +154,11 @@ export class RedisLockLease {
   }
 
   private async renewWithTimeout(): Promise<void> {
-    await this.withTimeout(
+    await withRedisTimeout(
       this.provider.renewLease(this.key, this.ttl, this.owner),
       this.operationTimeoutMs,
       `Redis lock renewal timed out for ${this.key}`,
     )
-  }
-
-  private async withTimeout<T>(operation: Promise<T>, timeoutMs: number, timeoutMessage: string): Promise<T> {
-    let timeout: ReturnType<typeof setTimeout>
-    const timeoutPromise = new Promise<never>((_, reject) => {
-      timeout = setTimeout(() => reject(new Error(timeoutMessage)), timeoutMs)
-    })
-
-    try {
-      return await Promise.race([operation, timeoutPromise])
-    } finally {
-      clearTimeout(timeout)
-    }
   }
 }
 
@@ -234,6 +251,20 @@ export class RedisLockProvider {
     }
   }
 
+  async publish(key: string, owner: LockCode, fields: Record<string, string>): Promise<void> {
+    const written = await this.redis.eval(
+      `if redis.call('get', KEYS[1]) ~= ARGV[1] then return 0 end
+       redis.call('hset', KEYS[2], unpack(ARGV, 2))
+       return 1`,
+      2,
+      key,
+      `{${key}}:state`,
+      owner.getCode(),
+      ...Object.entries(fields).flat(),
+    )
+    if (written !== 1) throw new LockOwnershipLostError(`Cannot publish Redis state for ${key}: ownership was lost`)
+  }
+
   async renewLease(key: string, ttl: number, owner: LockCode): Promise<void> {
     const renewed = (await this.redis.eval(
       `if redis.call('get', KEYS[1]) == ARGV[1] then
@@ -302,7 +333,10 @@ export class RedisLockProvider {
   }
 
   async getCode(key: string): Promise<LockCode | null> {
-    const keyValue = await this.redis.get(key)
+    // A partial pipeline reply aborts the remaining commands. Keep this GET
+    // standalone so ioredis can replay the ownership check on reconnect.
+    const command = new Command('get', [key], { keyPrefix: this.redis.options.keyPrefix, replyEncoding: 'utf8' })
+    const keyValue = (await this.redis.sendCommand(command)) as string | null
     return keyValue ? new LockCode(keyValue) : null
   }
 

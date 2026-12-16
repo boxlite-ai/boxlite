@@ -2,6 +2,89 @@ use super::*;
 use crate::runtime::{RuntimeHandle, RuntimeLiveness};
 use std::ffi::CString;
 
+#[test]
+fn c_agent_identity_returns_owned_strings_and_rejects_null_pointers() {
+    let runtime = Arc::new(
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap(),
+    );
+    let mut agent = CAgent {
+        core: boxlite::agents::Agent::for_test(),
+        runtime,
+        queue: Arc::new(EventQueue::new()),
+    };
+    let _free_lock = crate::FREE_STR_LOCK.lock().unwrap();
+
+    unsafe {
+        let mut id = ptr::null_mut();
+        let mut implementation = ptr::null_mut();
+        assert_eq!(
+            boxlite_internal_agent_id(&mut agent, &mut id, ptr::null_mut()),
+            BoxliteErrorCode::Ok
+        );
+        assert_eq!(
+            boxlite_agent_implementation(&mut agent, &mut implementation, ptr::null_mut()),
+            BoxliteErrorCode::Ok
+        );
+        assert_eq!(
+            boxlite_agent_implementation(&mut agent, ptr::null_mut(), ptr::null_mut()),
+            BoxliteErrorCode::InvalidArgument
+        );
+        drop(agent);
+        assert!(!id.is_null());
+        assert!(!implementation.is_null());
+        assert_eq!(CStr::from_ptr(id).to_str().unwrap(), "agent-1");
+        assert_eq!(CStr::from_ptr(implementation).to_str().unwrap(), "test");
+        crate::boxlite_free_string(id);
+        crate::boxlite_free_string(implementation);
+
+        let mut out = ptr::dangling_mut();
+        let mut error = CBoxliteError {
+            code: BoxliteErrorCode::Ok,
+            message: ptr::null_mut(),
+        };
+        assert_eq!(
+            boxlite_internal_agent_id(ptr::null_mut(), &mut out, &mut error),
+            BoxliteErrorCode::InvalidArgument
+        );
+        assert!(out.is_null());
+        assert_eq!(error.code, BoxliteErrorCode::InvalidArgument);
+        crate::boxlite_error_free(&mut error);
+    }
+}
+
+#[test]
+fn c_agent_identity_clears_output_when_identity_contains_nul() {
+    let runtime = Arc::new(
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap(),
+    );
+    let mut agent = CAgent {
+        core: boxlite::agents::Agent::for_test(),
+        runtime,
+        queue: Arc::new(EventQueue::new()),
+    };
+    let mut out = ptr::dangling_mut();
+    let mut error = CBoxliteError {
+        code: BoxliteErrorCode::Ok,
+        message: ptr::null_mut(),
+    };
+    unsafe {
+        assert_eq!(
+            identity_string(&mut agent, &mut out, &mut error, |_| "agent\0suffix"),
+            BoxliteErrorCode::Internal
+        );
+        assert!(out.is_null());
+        assert_eq!(error.code, BoxliteErrorCode::Internal);
+        assert!(!error.message.is_null());
+        let message = CStr::from_ptr(error.message).to_string_lossy().into_owned();
+        crate::boxlite_error_free(&mut error);
+        assert!(message.contains("agent identity contains NUL"));
+    }
+}
+
 #[derive(Default)]
 struct Seen {
     done: bool,

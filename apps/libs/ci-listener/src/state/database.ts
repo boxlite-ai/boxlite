@@ -9,6 +9,16 @@ export interface StateRecord {
   payload: Json
 }
 
+/** A single update can retain its proposed version for conditional cleanup if the commit reply is lost. */
+export class TrackedUpdate {
+  attemptedVersion?: string
+  constructor(
+    readonly key: string,
+    readonly expected: string,
+    readonly payload: Json,
+  ) {}
+}
+
 /** Internal storage port; transactions contain no GitHub or Box network calls. */
 export interface StateTransaction {
   /** Serialize a logical ingress target, including its first absent row. */
@@ -17,6 +27,8 @@ export interface StateTransaction {
   get(key: string, lock?: boolean): Promise<StateRecord | undefined>
   /** Hold an identity stable without excluding other guarded transactions. */
   getShared?(key: string): Promise<StateRecord | undefined>
+  /** Lock the owner through commit and sample database time after acquiring that lock. */
+  readLease?(): Promise<{ anchor: StateRecord; owner: StateRecord; expiry: StateRecord; now: number }>
   /** Ordinary point reads; callers restore key order and bound batches to 100. */
   getMany?(keys: readonly string[]): Promise<StateRecord[]>
   /** Expected-absent ordinary records; a short insert requires transaction rollback. */
@@ -35,16 +47,18 @@ export interface StateDatabase {
 }
 
 export class StateConflict extends Error {
-  constructor() {
+  constructor(readonly writeKey?: string) {
     super('Listener state version changed; reload durable facts before retrying')
   }
 }
 export class StateCorrupt extends Error {
+  override readonly name = 'StateCorrupt'
   constructor() {
     super('Listener state is incomplete or has an unsupported schema; admission is blocked')
   }
 }
 export class LeaseLost extends Error {
+  override readonly name = 'LeaseLost'
   constructor() {
     super('Listener execution lease is unavailable or expired')
   }

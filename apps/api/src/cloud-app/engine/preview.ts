@@ -1,3 +1,5 @@
+import { billingAdmission } from '../../box/services/billing-admission'
+import { assertAppComputeAllowed } from './billing'
 /** Shared PostgreSQL screenshots of an environment's public URL for the dashboard overview. */
 import type { Ctx } from './ctx'
 import type { AppRow, EnvRow } from './db'
@@ -101,7 +103,8 @@ export async function refreshPreviewIfStale(
   env: EnvRow,
   boxState: string | null,
 ): Promise<void> {
-  if (!env.live_deployment || !env.active_box_id || boxState !== 'running') return
+  if (billingAdmission.isBlocked(app.org_id) || !env.live_deployment || !env.active_box_id || boxState !== 'running')
+    return
   const meta = await previewMeta(ctx, env.id)
   if (meta && Date.now() - Date.parse(meta.capturedAt) < STALE_MS) return
   capturePreview(ctx, app.id, env.id, env.live_deployment)
@@ -117,6 +120,7 @@ async function capture(
   const app = await ctx.store.appById(appId)
   const env = await ctx.store.envById(envId)
   if (!app || !env) return
+  assertAppComputeAllowed(app.org_id)
   const { chromium } = await import('playwright-core')
   const browser = await chromium.launch({
     executablePath,

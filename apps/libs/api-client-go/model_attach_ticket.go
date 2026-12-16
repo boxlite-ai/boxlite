@@ -25,6 +25,8 @@ type AttachTicket struct {
 	Ticket string `json:"ticket"`
 	// Seconds until the ticket expires
 	ExpiresIn float32 `json:"expiresIn"`
+	// Current reason an attach handshake would be refused
+	AttachError *AttachError `json:"attachError,omitempty"`
 	AdditionalProperties map[string]interface{}
 }
 
@@ -97,6 +99,38 @@ func (o *AttachTicket) SetExpiresIn(v float32) {
 	o.ExpiresIn = v
 }
 
+// GetAttachError returns the AttachError field value if set, zero value otherwise.
+func (o *AttachTicket) GetAttachError() AttachError {
+	if o == nil || IsNil(o.AttachError) {
+		var ret AttachError
+		return ret
+	}
+	return *o.AttachError
+}
+
+// GetAttachErrorOk returns a tuple with the AttachError field value if set, nil otherwise
+// and a boolean to check if the value has been set.
+func (o *AttachTicket) GetAttachErrorOk() (*AttachError, bool) {
+	if o == nil || IsNil(o.AttachError) {
+		return nil, false
+	}
+	return o.AttachError, true
+}
+
+// HasAttachError returns a boolean if a field has been set.
+func (o *AttachTicket) HasAttachError() bool {
+	if o != nil && !IsNil(o.AttachError) {
+		return true
+	}
+
+	return false
+}
+
+// SetAttachError gets a reference to the given AttachError and assigns it to the AttachError field.
+func (o *AttachTicket) SetAttachError(v AttachError) {
+	o.AttachError = &v
+}
+
 func (o AttachTicket) MarshalJSON() ([]byte, error) {
 	toSerialize,err := o.ToMap()
 	if err != nil {
@@ -109,6 +143,9 @@ func (o AttachTicket) ToMap() (map[string]interface{}, error) {
 	toSerialize := map[string]interface{}{}
 	toSerialize["ticket"] = o.Ticket
 	toSerialize["expiresIn"] = o.ExpiresIn
+	if !IsNil(o.AttachError) {
+		toSerialize["attachError"] = o.AttachError
+	}
 
 	for key, value := range o.AdditionalProperties {
 		toSerialize[key] = value
@@ -155,6 +192,7 @@ func (o *AttachTicket) UnmarshalJSON(data []byte) (err error) {
 	if err = json.Unmarshal(data, &additionalProperties); err == nil {
 		delete(additionalProperties, "ticket")
 		delete(additionalProperties, "expiresIn")
+		delete(additionalProperties, "attachError")
 		o.AdditionalProperties = additionalProperties
 	}
 

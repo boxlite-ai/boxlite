@@ -290,7 +290,7 @@ func TestFileUploadIneligibleGuestCreatesNoSession(t *testing.T) {
 	}
 }
 
-func TestFileUploadStoppedIncarnationDoesNotAcceptFirstChunk(t *testing.T) {
+func TestFileUploadStoppedBoxDoesNotAcceptFirstChunk(t *testing.T) {
 	for _, source := range []string{"managed stop", "replaced VM"} {
 		t.Run(source, func(t *testing.T) {
 			lifetime, stop := context.WithCancel(t.Context())
@@ -312,48 +312,6 @@ func TestFileUploadStoppedIncarnationDoesNotAcceptFirstChunk(t *testing.T) {
 			}
 			requireUploadStatus(t, router, "cancelled", "box_stopped")
 		})
-	}
-}
-
-func TestFileUploadChunkCommitWaitsForIncarnationTransition(t *testing.T) {
-	lifetime, stop := context.WithCancel(t.Context())
-	defer stop()
-	_, session := uploadRouteFixture(t, func(context.Context, io.Reader) error { return io.ErrUnexpectedEOF })
-	var teardown sync.Mutex
-	var first sync.Once
-	atCommit := make(chan struct{})
-	session.bindTarget(fileUploadTarget{lifetime: lifetime, lockCommit: func() func() {
-		first.Do(func() { close(atCommit) })
-		teardown.Lock()
-		return teardown.Unlock
-	}})
-	if err := session.beginAppend(t.Context(), 0); err != nil {
-		t.Fatal(err)
-	}
-	teardown.Lock()
-	result := make(chan error, 1)
-	go func() {
-		_, err := session.finishAppend(t.Context(), []byte("chunk"))
-		result <- err
-	}()
-	select {
-	case <-atCommit:
-	case err := <-result:
-		teardown.Unlock()
-		t.Fatalf("chunk commit overtook teardown: %v", err)
-	case <-time.After(time.Second):
-		teardown.Unlock()
-		t.Fatal("chunk never reached commit admission")
-	}
-	stop()
-	teardown.Unlock()
-	if err := <-result; !errors.Is(err, errUploadState) {
-		t.Fatalf("chunk commit after stop: %v", err)
-	}
-	session.mu.Lock()
-	defer session.mu.Unlock()
-	if session.offset != 0 || session.worker {
-		t.Fatal("stopped incarnation accepted bytes or started extraction")
 	}
 }
 

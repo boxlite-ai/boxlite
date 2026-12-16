@@ -1,5 +1,6 @@
 import { http, HttpResponse } from 'msw'
-import { ApiKeyList, CreateApiKey, CreateApiKeyPermissionsEnum } from '@boxlite-ai/api-client'
+import { ApiKeyList, CreateApiKey } from '@boxlite-ai/api-client'
+import { STANDARD_API_KEY_PERMISSIONS } from '@/lib/api-key-permissions'
 import { MOCK_ORGANIZATION, MOCK_USER } from './fixtures'
 
 const API_URL = import.meta.env.VITE_API_URL
@@ -18,11 +19,7 @@ export const apiKeyHandlers = [
     const value = `bxl_mock_${crypto.randomUUID()}`
     const key = {
       name: body.name,
-      permissions:
-        body.permissions ??
-        Object.values(CreateApiKeyPermissionsEnum).filter(
-          (permission) => permission !== CreateApiKeyPermissionsEnum.UNKNOWN_DEFAULT_OPEN_API,
-        ),
+      permissions: body.permissions ?? STANDARD_API_KEY_PERMISSIONS,
       expiresAt: body.expiresAt ? new Date(body.expiresAt) : null,
       lastUsedAt: null,
       createdAt: new Date(),

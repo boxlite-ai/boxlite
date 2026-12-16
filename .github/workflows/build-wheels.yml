@@ -26,16 +26,19 @@ jobs:
   config:
     uses: ./.github/workflows/config.yml
     with:
+      component: wheels
+      prepared: ${{ inputs.build_plan && fromJSON(inputs.build_plan).attempt == github.run_attempt && fromJSON(inputs.build_plan).prepared && toJSON(fromJSON(inputs.build_plan).prepared) || '[]' }}
       spec_platform: ${{ inputs.spec_platform || 'all' }}
 
   build_wheels:
     name: Build wheels on ${{ matrix.os }}
+    if: needs.config.outputs.build-platforms != '[]' || (inputs.build_plan && fromJSON(inputs.build_plan).attempt != github.run_attempt)
     needs: config
     runs-on: ${{ matrix.os == 'ubuntu-latest' && 'boxlite-4vcpu-16gbmem-64gbdisk' || matrix.os }}
     strategy:
       fail-fast: true
       matrix:
-        include: ${{ fromJSON(needs.config.outputs.platforms) }}
+        include: ${{ fromJSON(inputs.build_plan && fromJSON(inputs.build_plan).attempt != github.run_attempt && needs.config.outputs.platforms || needs.config.outputs.build-platforms) }}
 
     steps:
       - name: Check out BoxLite runner setup

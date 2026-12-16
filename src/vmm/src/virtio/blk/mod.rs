@@ -74,8 +74,11 @@ pub(crate) fn add_disk(
         .controls
         .register_disk(&disk.block_id)
         .map_err(Error::DiskControl)?;
-    let device: Arc<Mutex<dyn VirtioDevice>> =
-        Arc::new(Mutex::new(VirtioBlk::new(Box::new(backend), controls)));
+    let device: Arc<Mutex<dyn VirtioDevice>> = Arc::new(Mutex::new(VirtioBlk::new(
+        disk.block_id.clone(),
+        Box::new(backend),
+        controls,
+    )));
     mmio::add_device(chipset, ctx, name, slot, device)
 }
 

@@ -15,6 +15,7 @@ import {
 } from '@nestjs/common'
 import { InjectRepository } from '@nestjs/typeorm'
 import { Cron, CronExpression, SchedulerRegistry } from '@nestjs/schedule'
+import { metrics } from '@opentelemetry/api'
 import { LessThan, Repository, IsNull, Not } from 'typeorm'
 import { CreateAuditLogInternalDto } from '../dto/create-audit-log-internal.dto'
 import { UpdateAuditLogInternalDto } from '../dto/update-audit-log-internal.dto'
@@ -30,15 +31,22 @@ import { DistributedLock } from '../../common/decorators/distributed-lock.decora
 import { WithInstrumentation } from '../../common/decorators/otel.decorator'
 import { LogExecution } from '../../common/decorators/log-execution.decorator'
 import { AUDIT_WRITE_TIMEOUT_MS, remainingAuditTime } from '../audit-write-deadline'
+import { AuditWriteBatcher } from './audit-write-batcher'
+import { AuditWriteWorker } from './audit-write-worker'
+import { AuditWriteSink } from './audit-write.types'
 
 export interface PendingAuditLease {
   signal: AbortSignal
+  ready: Promise<void>
   complete(result: UpdateAuditLogInternalDto): Promise<void>
 }
 
 @Injectable()
 export class AuditService implements OnApplicationBootstrap {
   private readonly logger = new Logger(AuditService.name)
+  private readonly reconciledUnknown = metrics.getMeter('').createCounter('audit_reconciled_unknown_total', {
+    description: 'Pending audit rows reconciled to unknown outcome',
+  })
 
   constructor(
     @InjectRepository(AuditLog)
@@ -51,7 +59,25 @@ export class AuditService implements OnApplicationBootstrap {
     @Optional()
     @Inject(AUDIT_LOG_PUBLISHER)
     private readonly auditLogPublisher?: AuditLogPublisher,
+    @Optional()
+    private readonly auditWriteBatcher?: AuditWriteBatcher,
+    @Optional()
+    private readonly auditWriteWorker?: AuditWriteWorker,
   ) {}
+
+  get asyncWritesEnabled(): boolean {
+    return this.configService.get('audit.asyncWritesEnabled')
+  }
+
+  private get writeBatchingEnabled(): boolean {
+    return this.asyncWritesEnabled && this.configService.get('audit.writeBatchingEnabled')
+  }
+
+  private asyncWriter(): AuditWriteSink | undefined {
+    if (!this.writeBatchingEnabled) return undefined
+    if (this.auditWriteWorker && this.configService.get('audit.consumerThreadEnabled')) return this.auditWriteWorker
+    return this.auditWriteBatcher
+  }
 
   onApplicationBootstrap() {
     const auditConfig = this.configService.get('audit')
@@ -75,14 +101,34 @@ export class AuditService implements OnApplicationBootstrap {
   }
 
   @WithInstrumentation('audit.create')
-  async createLog(createDto: CreateAuditLogInternalDto, timeoutMs?: number): Promise<AuditLog> {
-    const auditLog = new AuditLog(createDto)
+  async createLog(
+    createDto: CreateAuditLogInternalDto | AuditLog,
+    timeoutMs?: number,
+    withInitialLease = false,
+  ): Promise<AuditLog> {
+    const auditLog = createDto instanceof AuditLog ? createDto : new AuditLog(createDto)
+    // A pending row's first lease rides in its INSERT instead of a separate UPDATE.
+    const values = withInitialLease
+      ? { ...auditLog, leaseExpiresAt: () => "clock_timestamp() + interval '5 minutes'" }
+      : auditLog
 
-    await this.writeWithDeadline(timeoutMs, (repository) => repository.insert(auditLog))
+    await this.writeWithDeadline(timeoutMs, (repository) => repository.insert(values))
     if (auditLog.statusCode !== undefined && this.configService.get('audit.consoleLogEnabled')) {
       this.logger.log(`AUDIT_ENTRY: ${JSON.stringify(auditLog)}`)
     }
     return auditLog
+  }
+
+  createLogAsync(auditLog: AuditLog, timeoutMs: number): Promise<AuditLog> {
+    const writer = this.asyncWriter()
+    if (writer) return writer.insert(auditLog).then(() => auditLog)
+    return this.createLog(auditLog, timeoutMs)
+  }
+
+  updateLogAsync(id: string, updateDto: UpdateAuditLogInternalDto, pending: Promise<unknown>): Promise<void> {
+    const writer = this.asyncWriter()
+    if (writer) return writer.completeHandler(id, updateDto)
+    return pending.then(() => this.updateLog(id, updateDto, AUDIT_WRITE_TIMEOUT_MS)).then(() => undefined)
   }
 
   @WithInstrumentation('audit.update')
@@ -127,9 +173,30 @@ export class AuditService implements OnApplicationBootstrap {
   }
 
   @WithInstrumentation('audit.pending_lease')
-  async keepPendingLogAlive(id: string, initialTimeoutMs = AUDIT_WRITE_TIMEOUT_MS): Promise<PendingAuditLease> {
+  async keepPendingLogAlive(id: string): Promise<PendingAuditLease> {
+    // The pending row's INSERT carried its first lease, so only the periodic
+    // renewals remain to arm.
+    const lease = this.leasePendingLog(id, AUDIT_WRITE_TIMEOUT_MS, Promise.resolve(), true)
+    await lease.ready
+    return lease
+  }
+
+  /**
+   * Arms the lease of a pending row. `pending` is the write that makes the row
+   * exist. A row leased by its INSERT (`leasedByInsert`) needs no separate
+   * first lease; an asynchronously written row does, because the batcher's
+   * INSERT carries none. `ready` settles once the row exists and is leased.
+   */
+  leasePendingLog(
+    id: string,
+    initialTimeoutMs = AUDIT_WRITE_TIMEOUT_MS,
+    pending: Promise<unknown> = Promise.resolve(),
+    leasedByInsert = false,
+  ): PendingAuditLease {
+    const writer = this.asyncWriter()
     const controller = new AbortController()
     const renew = async (initial = false) => {
+      if (writer) return writer.renewLease(id, initial)
       await this.writeWithDeadline(initial ? initialTimeoutMs : AUDIT_WRITE_TIMEOUT_MS, async (repository) => {
         const [rows] = await repository.query(
           `UPDATE audit_log SET "leaseExpiresAt" = clock_timestamp() + interval '5 minutes'
@@ -140,17 +207,20 @@ export class AuditService implements OnApplicationBootstrap {
         if (rows.length !== 1) throw new Error('Pending audit lease lost')
       })
     }
-    await renew(true)
+
     let stopped = false
     let completion: Promise<void> | undefined
-    let renewal: Promise<void> | undefined
-    let timer: ReturnType<typeof setTimeout>
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const firstLease = !leasedByInsert || writer ? (writer ? renew(true) : pending.then(() => renew(true))) : undefined
+    let renewal = firstLease
+    const ready = writer
+      ? Promise.all([pending, firstLease ?? Promise.resolve()]).then(() => undefined)
+      : (firstLease ?? pending).then(() => undefined)
     const schedule = () => {
       timer = setTimeout(() => {
         renewal = renew()
           .catch((error) => {
             stopped = true
-            // Abort listeners may call complete; never await them from this renewal.
             controller.abort(error)
           })
           .finally(() => {
@@ -160,14 +230,27 @@ export class AuditService implements OnApplicationBootstrap {
       }, 60_000)
       timer.unref()
     }
-    schedule()
+    ready.then(
+      () => {
+        renewal = undefined
+        if (!stopped) schedule()
+      },
+      (error) => {
+        stopped = true
+        controller.abort(error)
+      },
+    )
+
     return {
       signal: controller.signal,
+      ready,
       complete: (result) => {
         if (completion) return completion
         stopped = true
-        clearTimeout(timer)
-        completion = this.completePendingLog(id, result, renewal)
+        if (timer) clearTimeout(timer)
+        completion = writer
+          ? writer.completeResponse(id, result)
+          : ready.then(() => this.completePendingLog(id, result, renewal))
         return completion
       },
     }
@@ -355,6 +438,7 @@ export class AuditService implements OnApplicationBootstrap {
           )
         })
         total += logs.length
+        if (logs.length) this.reconciledUnknown.add(logs.length)
         if (consoleEnabled) {
           for (const log of logs) this.logger.log(`AUDIT_ENTRY: ${JSON.stringify(log)}`)
         }

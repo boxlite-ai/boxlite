@@ -39,7 +39,8 @@ class PackageRuntimeTest(unittest.TestCase):
         cargo.write_text(
             '#!/bin/sh\n'
             'case "$1" in\n'
-            '  pkgid) printf "%s\\n" "$TEST_PACKAGE_ID" ;;\n'
+            '  pkgid) if [ "$3" = boxlite-cli ]; then echo "${TEST_CLI_PACKAGE_ID:-$TEST_PACKAGE_ID}"; exit 0; fi; '
+            'printf "%s\\n" "$TEST_PACKAGE_ID" ;;\n'
             '  build) printf "%s\\n" "$TEST_BUILD_MESSAGE" ;;\n'
             '  *) exit 2 ;;\n'
             'esac\n'
@@ -75,6 +76,20 @@ class PackageRuntimeTest(unittest.TestCase):
             self.assertTrue(firmware.isfile())
             with archive.extractfile(firmware) as contents:
                 self.assertEqual(contents.read(), b"runtime data")
+
+    def test_local_archive_uses_cargo_without_tomllib(self):
+        (self.workspace / "Cargo.toml").write_text("[workspace.package]\nversion = '0.16.3'\n")
+        (self.workspace / "tomllib.py").write_text('raise ModuleNotFoundError("no tomllib on this interpreter")\n')
+        self.env["PYTHONPATH"] = str(self.workspace)
+        archive = self.workspace / "boxlite-runtime-v0.16.3-linux-x64-gnu.tar.gz"
+        for fragment in ("0.16.3", "boxlite-cli@0.16.3"):
+            with self.subTest(fragment=fragment):
+                self.env["TEST_CLI_PACKAGE_ID"] = "path+file:///repo/cli#" + fragment
+                result = self.package()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                with tarfile.open(archive) as contents:
+                    self.assertTrue(contents.getmember("boxlite-runtime/boxlite-shim").isfile())
+                archive.unlink()
 
     def test_tar_failure_removes_temporary_output(self):
         tar = self.workspace / "tar"

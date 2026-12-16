@@ -3,8 +3,10 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
+import { readFile } from 'node:fs/promises'
 import { appendFileSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
+import { readDraftUnits } from './release-candidate.mjs'
 import { cacheKey, validUnit } from '../../../.github/actions/release-build-cache/record.mjs'
 
 export function buildKey(tag, sha, run) {
@@ -49,9 +51,18 @@ export function planBuilds({ key, attempt, jobs }) {
     if (job.run_attempt !== origin || typeof check !== 'string' || !/^[1-9]\d*$/.test(check) || check !== job.check_run_url?.split('/').pop()) continue
     if (typeof receipt !== 'string' || !hash.test(receipt)) continue
     if (unit.startsWith('ghcr-') ? typeof manifest !== 'string' || !hash.test(manifest) : manifest !== '') continue
-    sources[unit] = { key: cacheKey(source), receipt, manifest }
+    sources[unit] = { key: cacheKey(source), receipt, manifest, attempt: origin }
   }
   return { key, attempt, sources }
+}
+
+export function draftGroups(drafts) {
+  const linux_drafts = {}, other_drafts = {}
+  for (const [unit, entry] of Object.entries(drafts)) {
+    const group = unit === 'runner' || unit.endsWith('-linux-x64-gnu') ? linux_drafts : other_drafts
+    group[unit] = entry
+  }
+  return { linux_drafts, other_drafts }
 }
 
 function pages(path, field) {
@@ -74,5 +85,18 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       console.warn('Build cache lookup unavailable; rebuilding: ' + error.message)
     }
   }
-  appendFileSync(GITHUB_OUTPUT, 'plan=' + JSON.stringify({ key, attempt, sources }) + '\n')
+  let drafts = {}, wheels = {}
+  if (process.env.RELEASE_ID) {
+    try {
+      const platforms = JSON.parse(execFileSync('git', ['show', SHA + ':.github/ci-config.json'])).platforms
+      const rows = (await readFile(process.env.WHEEL_IDENTIFIERS, 'utf8').catch(() => '')).trim().split(/\r?\n/).map(row => row.split('\t'))
+      wheels = Object.fromEntries(platforms.map(({ target, os }) =>
+        ['wheels-' + target, rows.filter(([group]) => group === 'wheels-' + os).map(([, id]) => id)]))
+      drafts = await readDraftUnits({ tag: TAG, sha: SHA, id: process.env.RELEASE_ID, wheels, platforms })
+    } catch (error) { console.warn('Draft lookup unavailable: ' + error.message) }
+  }
+  appendFileSync(GITHUB_OUTPUT, 'plan=' + JSON.stringify({ key, attempt, sources, wheels, sha: SHA, tag: TAG }) + '\n')
+  for (const [name, group] of Object.entries(draftGroups(drafts))) {
+    if (Object.keys(group).length) appendFileSync(GITHUB_OUTPUT, name + '=' + JSON.stringify(group) + '\n')
+  }
 }

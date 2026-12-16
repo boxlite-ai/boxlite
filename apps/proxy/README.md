@@ -245,6 +245,7 @@ cannot change logs already written by the edge.
 
 | Situation                                                  | HTTP or WebSocket                                                   | `CONNECT`                    |
 | ---------------------------------------------------------- | ------------------------------------------------------------------- | ---------------------------- |
+| The API refuses the Box owner for a negative balance | `403`, code `insufficient_balance`, message `Insufficient balance. Top up your organization to continue.` | Same JSON error before the tunnel opens |
 | Inbound is disabled                                        | `403`, whatever the credential                                      | `403`, whatever the credential |
 | Inbound is enabled but the port has no active declaration  | `404`                                     | `404` |
 | A private tunnel gets no credential                        | `302` to OIDC login for HTML navigation when OIDC is configured; otherwise `401` | `401` |
@@ -261,6 +262,22 @@ cannot change logs already written by the edge.
 
 Guest-dial failures on the HTTP path return the JSON error body that the proxy's other errors use.
 Access failures happen before the proxy wakes the box or records activity.
+
+## Organization billing admission
+
+The proxy keeps no balance state. The API decides, and the proxy relays its refusal:
+when the tunnel-access lookup, the Box-domain lookup, or the ensure-ready call that wakes a stopped Box
+returns `403 insufficient_balance`, the proxy answers with the same JSON error before it opens a tunnel.
+A failed tunnel credential keeps its authentication error.
+
+Traffic to a running Box continues until the Cloud API's billing stop stops the Box; its open WebSockets,
+CONNECT tunnels and SSH connections close with it. Waking it again goes through the API's balance check.
+An Apps worker signs its private supervisor calls for an admitted Box replacement, so the wake for that
+replacement passes the API's check. The App gateway checks visitors after its own access rules and before
+waking or reaching the deployment.
+
+For a rolling upgrade, deploy the Cloud API first. The proxy requires the Box owner's `organizationId` in the
+tunnel-access and Box-domain lookup responses, and forwards it with activity reports.
 
 ## Box activity
 

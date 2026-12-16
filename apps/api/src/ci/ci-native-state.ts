@@ -92,7 +92,7 @@ export class CiNativeState {
   }
   inside(tx: EntityManager): ListenerState {
     return new ListenerState(
-      new PostgresStateDatabase({ transaction: (_isolation, work) => work(tx) }),
+      new PostgresStateDatabase({ borrowed: true, transaction: (_isolation, work) => work(tx) }),
       this.namespace,
       this.deployment,
     )
