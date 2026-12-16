@@ -607,7 +607,7 @@ dependencies = [
 
 [[package]]
 name = "boxlite-c"
-version = "0.16.4"
+version = "0.17.0"
 dependencies = [
  "boxlite",
  "boxlite-test-utils",
@@ -623,7 +623,7 @@ dependencies = [
 
 [[package]]
 name = "boxlite-cli"
-version = "0.16.4"
+version = "0.17.0"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -689,7 +689,7 @@ dependencies = [
 
 [[package]]
 name = "boxlite-guest"
-version = "0.16.4"
+version = "0.17.0"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -732,7 +732,7 @@ dependencies = [
 
 [[package]]
 name = "boxlite-node"
-version = "0.16.4"
+version = "0.17.0"
 dependencies = [
  "boxlite",
  "boxlite-shared",
@@ -748,7 +748,7 @@ dependencies = [
 
 [[package]]
 name = "boxlite-python"
-version = "0.16.4"
+version = "0.17.0"
 dependencies = [
  "boxlite",
  "futures",
@@ -780,7 +780,7 @@ dependencies = [
 
 [[package]]
 name = "boxlite-shim"
-version = "0.16.4"
+version = "0.17.0"
 dependencies = [
  "boxlite",
  "boxlite-shared",
