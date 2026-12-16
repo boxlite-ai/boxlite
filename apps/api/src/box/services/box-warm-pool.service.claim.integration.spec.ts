@@ -6,6 +6,12 @@
 import { randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import { DataSource, Repository } from 'typeorm'
+import { Context } from '../../common/context/context'
+import { Organization } from '../../organization/entities/organization.entity'
+import { CreateBoxDto } from '../dto/create-box.dto'
+import { BoxCreationLimitExceededError } from '../errors/box-creation-limit.error'
+import * as networkPolicy from '../runner-adapter/network-policy'
+import { BoxService } from './box.service'
 import { AddBoxExtendedOutbound1797426000000 } from '../../migrations/pre-deploy/1797426000000-add-box-extended-outbound-migration'
 import { CustomNamingStrategy } from '../../common/utils/naming-strategy.util'
 import { BOX_WARM_POOL_UNASSIGNED_ORGANIZATION } from '../constants/box.constants'
@@ -190,6 +196,37 @@ describeIfDatabase.each([2, 0.5])('BoxWarmPoolService.fetchWarmPoolBox (Postgres
     })
 
     await expect(fetchFor(0)).resolves.toBeNull()
+  })
+
+  it('leaves a warm Box available when the requesting organization has no quota', async () => {
+    await insertPool(0)
+    const id = await insertWarmBox(0)
+    await runners.update(runnerId, { apiVersion: '2', capabilities: ['extended-outbound'] })
+    const runner = await runners.findOneByOrFail({ id: runnerId })
+    const owner = { id: randomUUID() } as Organization
+    const request = { name: 'tenant', outboundDenyNet: ['example.org:443'] } as CreateBoxDto
+    const claims = Object.create(BoxService.prototype) as BoxService
+    Object.assign(claims, {
+      boxRepository: repository,
+      warmPoolService: service,
+      boxLookupCacheInvalidationService: { invalidateOrgId: jest.fn() },
+      eventEmitter: { emit: jest.fn() },
+      toBoxDto: (box: Box) => box,
+    })
+    const claim = async (maxCreatedBoxes: number) => {
+      const candidate = await boxes.findOneByOrFail({ id })
+      return claims['assignWarmPoolBox'](candidate, request, owner, Context.user(), { maxCreatedBoxes }, runner)
+    }
+    const put = jest.spyOn(networkPolicy, 'setRunnerOutbound').mockResolvedValue(undefined)
+    try {
+      await expect(claim(0)).rejects.toBeInstanceOf(BoxCreationLimitExceededError)
+      expect(put).not.toHaveBeenCalled()
+      await expect(fetchFor(0)).resolves.toMatchObject({ id, warmPolicyClaimedAt: null, pending: false })
+      await expect(claim(1)).resolves.toMatchObject({ id, organizationId: owner.id })
+      expect(put).toHaveBeenCalledTimes(1)
+    } finally {
+      put.mockRestore()
+    }
   })
 
   it('reserves a single policy writer and excludes the box until retirement', async () => {

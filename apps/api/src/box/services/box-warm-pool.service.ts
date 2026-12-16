@@ -170,6 +170,23 @@ export class BoxWarmPoolService {
     return stamp
   }
 
+  async releaseUnappliedPolicy(id: string, runnerId: string, stamp: Date): Promise<void> {
+    await this.boxRepository
+      .createQueryBuilder('box')
+      .update(Box)
+      .set({ warmPolicyClaimedAt: null, updatedAt: () => BOX_MONOTONIC_UPDATED_AT_SQL })
+      .where({
+        id,
+        runnerId,
+        organizationId: BOX_WARM_POOL_UNASSIGNED_ORGANIZATION,
+        warmPolicyClaimedAt: stamp,
+        state: BoxState.STARTED,
+        desiredState: BoxDesiredState.STARTED,
+        pending: false,
+      })
+      .execute()
+  }
+
   async retirePolicy(id: string, runnerId: string, stamp: Date): Promise<void> {
     await this.boxRepository
       .createQueryBuilder('box')

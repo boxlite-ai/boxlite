@@ -107,9 +107,14 @@ The API checks `extended-outbound` at
 placement and job delivery. A v0 Runner handles ordinary traffic only.
 
 A warm candidate stays unassigned while the API records a timestamp and
-sends one outbound PUT. The ownership update matches that timestamp and
-Runner and clears the reservation together with the policy write.
+sends one outbound PUT after quota admission. The ownership update matches
+that timestamp and Runner and clears the reservation together with the policy write.
 The sweeper retires abandoned reservations after one minute.
+
+With a Box limit, the ownership transaction checks quota and waits up to ten
+seconds for the Runner response.
+The PostgreSQL quota path holds the organization's admission lock during this wait.
+Retrying a generated name after a collision reuses the acknowledged policy.
 
 For extended create and start jobs, the Runner saves the outcome under
 its home directory before reporting it. On restart it can finish a
@@ -123,6 +128,7 @@ The startup record distinguishes a lost report from an interrupted execution.
 | Starting state | Event | Result |
 | --- | --- | --- |
 | Warm Box, unassigned | API reserves the row | Commit the timestamp before the policy PUT. Exclude the Box from other claims. |
+| Reserved | Quota refused before dispatch | Clear the matching reservation. Leave the running Box available for another claim. |
 | Reserved | Runner acknowledges the PUT | Recheck the Runner, timestamp and lifecycle. Transfer ownership and policy together before returning access. |
 | Reserved | PUT fails or reservation expires | Retire only the matching unassigned row. A completed transfer survives cleanup. |
 | Extended direct create | Runner accepts the request | Save an unexecuted record before acknowledging the job. An unacknowledged dispatch can expire after ten minutes. |

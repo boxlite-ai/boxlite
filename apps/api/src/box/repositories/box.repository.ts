@@ -645,6 +645,8 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
       entity?: Box
       cause?: BoxStateCause
       maxCreatedBoxes?: number
+      /** Apply a reserved warm Box's policy after quota admission and before ownership transfer. */
+      applyWarmPolicy?: () => Promise<void>
       whereOrganizationId?: string
       /** Overrides the lifecycle columns the optimistic guard pins. The warm-
        * pool claim needs this because the fallback re-reads the row per
@@ -668,6 +670,7 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
       entity?: Box
       cause?: BoxStateCause
       maxCreatedBoxes?: number
+      applyWarmPolicy?: () => Promise<void>
       /** Claims must only take a Box that is still pool stock: the optimistic
        * guard pins the row to the unassigned organization instead of whatever
        * the (possibly re-read) row currently says. */
@@ -720,6 +723,7 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
       await this.updateWithLastActivity(previousBox, { ...updateData, ...invariantChanges }, box)
     } else {
       await this.withCreationAdmission(box.organizationId, box.id, maxCreatedBoxes, async (entityManager) => {
+        await params.applyWarmPolicy?.()
         const setValues: Record<string, unknown> = { ...updateData, ...invariantChanges }
         for (const key of Object.keys(setValues)) {
           if (setValues[key] === undefined) delete setValues[key]

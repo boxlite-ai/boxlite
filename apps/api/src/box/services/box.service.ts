@@ -785,12 +785,23 @@ export class BoxService {
       await this.creationQuota?.reserveExisting(organization.id, warmPoolBox.id, reservedLimit)
     }
     let updatedBox: Box
+    let policySent = false
+    let applyWarmPolicy: (() => Promise<void>) | undefined
     try {
       if (policyRunner) {
         const allow = updateData.outboundAllowNet ?? []
         const deny = this.resolveOutboundAllowNet(createBoxDto.outboundDenyNet ?? []) ?? []
         poolLifecycle.policyStamp = await this.warmPoolService.reservePolicy(warmPoolBox.id, policyRunner.id)
-        await setRunnerOutbound(policyRunner, warmPoolBox.id, { mode: 'enabled', allow_net: allow, deny_net: deny })
+        // A generated-name retry must not send a second PUT. A lost reply still counts as sent.
+        applyWarmPolicy = async () => {
+          if (policySent) return
+          policySent = true
+          await setRunnerOutbound(policyRunner, warmPoolBox.id, { mode: 'enabled', allow_net: allow, deny_net: deny })
+        }
+        if (maxCreatedBoxes === undefined) {
+          await applyWarmPolicy()
+          applyWarmPolicy = undefined
+        }
         updateData.outboundEnabled = true
         updateData.outboundAllowNet = allow.length ? allow : null
         updateData.outboundDenyNet = storedDenies(allow, deny)
@@ -806,6 +817,7 @@ export class BoxService {
             updateData: { ...updateData, name: createBoxDto.name },
             entity: warmPoolBox,
             maxCreatedBoxes,
+            applyWarmPolicy,
             whereOrganizationId: BOX_WARM_POOL_UNASSIGNED_ORGANIZATION,
             whereLifecycle: poolLifecycle,
           })
@@ -813,15 +825,18 @@ export class BoxService {
             this.boxRepository.update(warmPoolBox.id, {
               updateData: { ...updateData, name },
               maxCreatedBoxes,
+              applyWarmPolicy,
               whereOrganizationId: BOX_WARM_POOL_UNASSIGNED_ORGANIZATION,
               whereLifecycle: poolLifecycle,
             }),
           )
     } catch (error) {
       if (policyRunner && poolLifecycle.policyStamp) {
-        await this.warmPoolService
-          .retirePolicy(warmPoolBox.id, policyRunner.id, poolLifecycle.policyStamp)
-          .catch(() => this.logger.warn('Warm policy retirement deferred to pool sweep'))
+        const args = [warmPoolBox.id, policyRunner.id, poolLifecycle.policyStamp] as const
+        const cleanup = policySent
+          ? this.warmPoolService.retirePolicy(...args)
+          : this.warmPoolService.releaseUnappliedPolicy(...args)
+        await cleanup.catch(() => this.logger.warn('Warm policy cleanup deferred to pool sweep'))
       }
       if (reservedLimit !== undefined) {
         // The reservation in our quota hash is still exclusively ours: a
