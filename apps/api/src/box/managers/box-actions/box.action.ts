@@ -12,7 +12,7 @@ import { BoxRepository } from '../../repositories/box.repository'
 import { BoxState } from '../../enums/box-state.enum'
 import { getStateChangeLockKey } from '../../utils/lock-key.util'
 import { LockCode, RedisLockProvider, withRedisTimeout } from '../../common/redis-lock.provider'
-import type { BoxStateRequest } from '../../events/box-state-updated.event'
+import type { BoxStateCause, BoxStateRequest } from '../../events/box-state-updated.event'
 
 export const SYNC_AGAIN = 'sync-again'
 export const DONT_SYNC_AGAIN = 'dont-sync-again'
@@ -30,7 +30,7 @@ export type BoxActionContext = {
 export async function ownsBoxLock(
   locks: RedisLockProvider,
   boxId: string,
-  { lockCode, leaseSignal, deadline }: BoxActionContext,
+  { lockCode, leaseSignal, deadline: dispatchDeadline }: BoxActionContext,
   nextState?: BoxState,
 ): Promise<boolean> {
   if (leaseSignal?.aborted) return false
@@ -39,6 +39,8 @@ export async function ownsBoxLock(
   if (!leaseSignal && nextState && nextState !== BoxState.ERROR) {
     owner = await locks.getCode(key)
   } else {
+    // An in-flight runner call can fail after dispatch closes while we still own the Box.
+    const deadline = nextState === BoxState.ERROR ? undefined : dispatchDeadline
     try {
       const timeout = deadline === undefined ? 1_000 : Math.min(1_000, deadline - Date.now())
       if (timeout <= 0) return false
@@ -52,6 +54,14 @@ export async function ownsBoxLock(
   if (owner?.getCode() === lockCode.getCode()) return true
   Logger.warn(`Box ${boxId} lock expired or changed owners, skipping sync`, BoxAction.name)
   return false
+}
+
+export function syncErrorGuard(locks: RedisLockProvider, box: Box, context: BoxActionContext) {
+  const { id, organizationId, state, desiredState, pending } = box
+  return {
+    whereCondition: { organizationId, state, desiredState, pending },
+    ownsLock: () => ownsBoxLock(locks, id, context, BoxState.ERROR),
+  }
 }
 
 @Injectable()
@@ -71,7 +81,7 @@ export abstract class BoxAction {
     box: Box,
     state: BoxState,
     context: BoxActionContext,
-    options: { errorReason?: string; daemonVersion?: string; failureCode?: string } = {},
+    options: { errorReason?: string; daemonVersion?: string; failureCode?: string; cause?: BoxStateCause } = {},
   ) {
     if (!(await ownsBoxLock(this.redisLockProvider, box.id, context, state))) return
 
@@ -93,6 +103,16 @@ export abstract class BoxAction {
     }
     if (options.daemonVersion !== undefined) updateData.daemonVersion = options.daemonVersion
 
-    await this.boxRepository.update(box.id, { updateData, entity: box, cause: context.request?.causeFor(box) })
+    const cause = options.cause ?? context.request?.causeFor(box)
+    if (state === BoxState.ERROR) {
+      const updated = await this.boxRepository.updateWhere(box.id, {
+        ...syncErrorGuard(this.redisLockProvider, box, context),
+        updateData,
+        cause,
+      })
+      Object.assign(box, updated)
+      return
+    }
+    await this.boxRepository.update(box.id, { updateData, entity: box, cause })
   }
 }

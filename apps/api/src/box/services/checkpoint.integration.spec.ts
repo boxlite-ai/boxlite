@@ -7,6 +7,7 @@ import { AddSecretCredential1794873600000 } from '../../migrations/pre-deploy/17
 
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
+import { createServer } from 'node:http'
 import { ConfigService } from '@nestjs/config'
 import { DataSource, In, Repository } from 'typeorm'
 import { CustomNamingStrategy } from '../../common/utils/naming-strategy.util'
@@ -50,6 +51,8 @@ import { Context } from '../../common/context/context'
 import { BoxManager } from '../managers/box.manager'
 import { BoxStartAction } from '../managers/box-actions/box-start.action'
 import { BoxDestroyAction } from '../managers/box-actions/box-destroy.action'
+import type { RunnerAdapterFactory } from '../runner-adapter/runnerAdapter'
+import { RunnerAdapterV0 } from '../runner-adapter/runnerAdapter.v0'
 import { RunnerAdapterV2 } from '../runner-adapter/runnerAdapter.v2'
 import { LockCode, RedisLockProvider } from '../common/redis-lock.provider'
 import { getStateChangeLockKey } from '../utils/lock-key.util'
@@ -866,8 +869,9 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
     const adapter = new RunnerAdapterV2(repository, jobs, jobService)
     await adapter.init(runner)
     const runners = { findOneOrFail: async () => runner, getRunnerApiVersion: async () => runner.apiVersion } as never
-    const adapters = { create: async () => adapter } as never
+    const adapters = { create: async () => adapter } as unknown as RunnerAdapterFactory
     const organizations = { findOne: async () => organization }
+    const activity = { getLastActivityAt: jest.fn() }
     const start = new BoxStartAction(
       runners,
       adapters,
@@ -875,7 +879,7 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
       organizations as never,
       {} as never,
       locks,
-      {} as never,
+      activity as never,
       {} as never,
       {} as never,
     )
@@ -894,7 +898,7 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
       imports: [EventEmitterModule.forRoot()],
       providers: [{ provide: BoxManager, useValue: manager }],
     }).compile()
-    return { moduleRef, manager, organizations, adapter }
+    return { moduleRef, manager, organizations, adapter, adapters, activity }
   }
 
   const describeWithRedis = process.env.REDIS_HOST ? describe : describe.skip
@@ -1254,6 +1258,110 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
           state: BoxState.STARTING,
           inboundEnabled: !target.inboundEnabled,
         })
+      },
+    )
+
+    it.each([
+      {
+        state: BoxState.STOPPED,
+        status: 400,
+        body: { message: 'runner refused to start' },
+        reason: 'runner refused to start',
+      },
+      { state: BoxState.STARTING, status: 200, body: { state: 'starting' }, reason: 'Timeout while starting box' },
+    ])(
+      'records a late v0 failure from $state while the worker still owns the Box',
+      async ({ state, status, body, reason }) => {
+        const target = await source()
+        await boxes.update(target.id, { state, desiredState: BoxDesiredState.STARTED, pending: true })
+        lifecycle.activity.getLastActivityAt.mockResolvedValue(new Date(0))
+        const clock = jest.spyOn(Date, 'now')
+        const server = createServer((request, response) => {
+          request.resume()
+          // Advance the sync clock only after the real v0 request reaches the runner.
+          clock.mockReturnValue(Date.now() + 10_500)
+          response.writeHead(status, { 'Content-Type': 'application/json' })
+          response.end(JSON.stringify(body))
+        })
+        try {
+          server.listen(0, '127.0.0.1')
+          await once(server, 'listening')
+          const address = server.address()
+          if (!address || typeof address === 'string') throw new Error('Expected a TCP runner address')
+          runner.apiVersion = '0'
+          runner.apiUrl = `http://127.0.0.1:${address.port}`
+          const adapter = new RunnerAdapterV0()
+          await adapter.init(runner)
+          jest.spyOn(lifecycle.adapters, 'create').mockResolvedValue(adapter)
+          await lifecycle.manager.syncInstanceState(target.id)
+          expect(await boxes.findOneByOrFail({ id: target.id })).toMatchObject({
+            state: BoxState.ERROR,
+            pending: false,
+            errorReason: reason,
+          })
+        } finally {
+          clock.mockRestore()
+          server.close()
+        }
+      },
+    )
+
+    it.each(['restore', 'ordinary', 'runner error', 'startup timeout'] as const)(
+      'rechecks ownership after waiting for the Box row (%s)',
+      async (path) => {
+        const { target, key, complete, lifecycleJobs } = await pendingImport(await readyCheckpoint())
+        events.emit.mockReset()
+        await complete()
+        const waitingForRunner = path === 'runner error' || path === 'startup timeout'
+        if (waitingForRunner) {
+          await boxes.update(target.id, { state: BoxState.STARTING })
+          jest.spyOn(lifecycle.adapter, 'boxInfo').mockResolvedValue({
+            state: path === 'runner error' ? BoxState.ERROR : BoxState.STARTING,
+          })
+          lifecycle.activity.getLastActivityAt.mockResolvedValue(new Date(0))
+        } else {
+          jest.spyOn(lifecycle.organizations, 'findOne').mockRejectedValue(new Error('Organization lookup failed'))
+        }
+        const sync = () =>
+          lifecycle.manager.syncInstanceState(target.id, {
+            lockWait: path === 'restore' ? AbortSignal.timeout(30_000) : undefined,
+          })
+        const owner = new LockCode('successor')
+        try {
+          const { pending } = await dataSource.transaction(async (blocker) => {
+            await blocker.query('SELECT id FROM box WHERE id = $1 FOR UPDATE', [target.id])
+            const pending = sync()
+            // Transfer only the Redis key once the other PostgreSQL connection is blocked.
+            const deadline = Date.now() + 3000
+            while (Date.now() < deadline) {
+              const [waiter] = await blocker.query(
+                'SELECT 1 FROM pg_locks WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))',
+              )
+              if (waiter) {
+                await redis.pexpire(key, 0)
+                await locks.lock(key, 30, owner)
+                return { pending }
+              }
+              await new Promise((resolve) => setTimeout(resolve, 10))
+            }
+            throw new Error('The error writer did not wait for the Box row')
+          })
+          await pending
+          expect((await locks.getCode(key))?.getCode()).toBe(owner.getCode())
+          expect((await boxes.findOneByOrFail({ id: target.id })).state).toBe(
+            waitingForRunner ? BoxState.STARTING : BoxState.STOPPED,
+          )
+          expect(await lifecycleJobs()).toHaveLength(0)
+          expect(events.emit).not.toHaveBeenCalledWith(
+            BoxEvents.STATE_UPDATED,
+            expect.objectContaining({ newState: BoxState.ERROR }),
+          )
+        } finally {
+          await locks.releaseLease(key, owner)
+        }
+        // The same failure must still be recorded by a worker that owns the lock.
+        await sync()
+        expect((await boxes.findOneByOrFail({ id: target.id })).state).toBe(BoxState.ERROR)
       },
     )
 

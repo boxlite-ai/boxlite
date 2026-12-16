@@ -1056,6 +1056,7 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
       updateData: Partial<Box>
       whereCondition: FindOptionsWhere<Box>
       lockTimeoutMs?: number
+      ownsLock?: () => Promise<boolean>
       cause?: BoxStateCause
     },
   ): Promise<Box> {
@@ -1077,7 +1078,8 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
         loadEagerRelations: false,
       })
 
-      if (!box) {
+      // Waiting for this row can outlive the Redis owner without changing any Box fields.
+      if (!box || (params.ownsLock && !(await params.ownsLock()))) {
         throw new BoxConflictError()
       }
 

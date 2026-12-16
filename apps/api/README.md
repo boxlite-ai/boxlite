@@ -887,7 +887,16 @@ Runner                                                                    ↓
 
 A failed ownership check leaves the Box available for reconciliation. Each
 Redis check has at most one second and ends early on lease cancellation.
-BoxManager also checks ownership before recording a sync error.
+
+Sync failures, runner errors and startup timeouts follow the same rule.
+Before writing `ERROR`, the worker checks Redis ownership before requesting
+the Box row lock and again after acquiring it. If ownership changed during
+the wait, the old worker leaves the Box unchanged even when its lifecycle
+fields still match.
+
+The ten-second budget limits dispatch and retries. A v0 runner may reject
+a request after that window, or a slow status check may reveal a startup
+timeout. The worker records the failure if both ownership checks succeed.
 
 PostgreSQL commits the start job, Box state and activity timestamp together.
 If the Redis key expires after the final check, the transaction can finish

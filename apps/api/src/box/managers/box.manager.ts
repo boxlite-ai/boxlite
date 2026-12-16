@@ -43,6 +43,7 @@ import {
   SyncState,
   BoxActionResult,
   ownsBoxLock,
+  syncErrorGuard,
   SYNC_BUDGET_MS,
 } from './box-actions/box.action'
 
@@ -493,9 +494,9 @@ export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown
           if (!(await ownsBoxLock(this.redisLockProvider, boxId, actionContext, BoxState.ERROR))) return
           try {
             await this.boxRepository.updateWhere(boxId, {
+              ...syncErrorGuard(this.redisLockProvider, box, actionContext),
               updateData,
               cause: request?.causeFor(box),
-              whereCondition: { state: box.state, desiredState: box.desiredState, pending: box.pending },
             })
           } catch (conflict) {
             if (!(conflict instanceof BoxConflictError)) throw conflict
