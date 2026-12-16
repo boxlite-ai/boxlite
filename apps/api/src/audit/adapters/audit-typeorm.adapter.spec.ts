@@ -35,7 +35,7 @@ describe('AuditTypeormStorageAdapter capped total', () => {
 
     const result = await adapter.getAllLogs(1, 100, {})
 
-    expect(result).toEqual({ items: [ITEM], total: 42, page: 1, totalPages: 1 })
+    expect(result).toEqual({ items: [ITEM], total: 42, hasMore: false, page: 1, totalPages: 1 })
     expect(find).toHaveBeenCalledWith(expect.objectContaining({ skip: 0, take: 100 }))
     expect(sub.limit).toHaveBeenCalledWith(10_001)
     expect(getRawOne).toHaveBeenCalledTimes(1)
@@ -46,7 +46,7 @@ describe('AuditTypeormStorageAdapter capped total', () => {
 
     const result = await adapter.getAllLogs(2, 25, { from: new Date('2026-12-01T00:00:00Z') })
 
-    expect(result).toMatchObject({ total: 10_000, totalPages: 400 })
+    expect(result).toMatchObject({ total: 10_000, hasMore: true, totalPages: 400 })
     // A dropped filter would silently turn the bounded count into a full-table scan.
     expect(sub.setFindOptions).toHaveBeenCalledWith(
       expect.objectContaining({ where: expect.objectContaining({ createdAt: expect.anything() }) }),
@@ -59,7 +59,7 @@ describe('AuditTypeormStorageAdapter capped total', () => {
 
     const result = await adapter.getAllLogs(1, 1000, {})
 
-    expect(result).toMatchObject({ items: [], total: 0, page: 1, totalPages: 0 })
+    expect(result).toMatchObject({ items: [], total: 0, hasMore: false, page: 1, totalPages: 0 })
   })
 
   it('caps the bound for organization lists whose filters can match', async () => {
@@ -67,7 +67,7 @@ describe('AuditTypeormStorageAdapter capped total', () => {
 
     const result = await adapter.getOrganizationLogs('org-1', 3, 50, { userVisible: false })
 
-    expect(result).toMatchObject({ total: 7, page: 3, totalPages: 1 })
+    expect(result).toMatchObject({ total: 7, hasMore: false, page: 3, totalPages: 1 })
     expect(find).toHaveBeenCalledWith(expect.objectContaining({ where: expect.anything(), skip: 100, take: 50 }))
     expect(sub.setFindOptions).toHaveBeenCalledWith(expect.objectContaining({ where: expect.anything() }))
     expect(getRawOne).toHaveBeenCalledTimes(1)

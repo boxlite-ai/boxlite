@@ -77,17 +77,18 @@ export class AuditTypeormStorageAdapter implements AuditLogStorageAdapter {
     limit: number,
     options: FindManyOptions<AuditLog>,
   ): Promise<PaginatedList<AuditLog>> {
-    const [items, total] = await Promise.all([this.auditLogRepository.find(options), this.cappedTotal(options.where)])
+    const [items, counted] = await Promise.all([this.auditLogRepository.find(options), this.cappedTotal(options.where)])
 
     return {
       items,
-      total,
+      total: counted.total,
+      hasMore: counted.hasMore,
       page,
-      totalPages: Math.ceil(total / limit),
+      totalPages: Math.ceil(counted.total / limit),
     }
   }
 
-  private async cappedTotal(where: FindManyOptions<AuditLog>['where']): Promise<number> {
+  private async cappedTotal(where: FindManyOptions<AuditLog>['where']): Promise<{ total: number; hasMore: boolean }> {
     const bounded = await this.auditLogRepository.manager
       .createQueryBuilder()
       .select('count(*)::int', 'total')
@@ -101,7 +102,8 @@ export class AuditTypeormStorageAdapter implements AuditLogStorageAdapter {
         'bounded',
       )
       .getRawOne<{ total: number }>()
-    return Math.min(Number(bounded?.total ?? 0), AUDIT_TOTAL_BOUND)
+    const count = Number(bounded?.total ?? 0)
+    return { total: Math.min(count, AUDIT_TOTAL_BOUND), hasMore: count > AUDIT_TOTAL_BOUND }
   }
 }
 

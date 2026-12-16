@@ -53,6 +53,7 @@ export class AuditController {
       total: result.total,
       page: result.page,
       totalPages: result.totalPages,
+      hasMore: result.hasMore,
       nextToken: result.nextToken,
     }
   }
@@ -96,6 +97,7 @@ export class AuditController {
       total: result.total,
       page: result.page,
       totalPages: result.totalPages,
+      hasMore: result.hasMore,
       nextToken: result.nextToken,
     }
   }

@@ -25,6 +25,8 @@ type PaginatedAuditLogs struct {
 	Total float32 `json:"total"`
 	Page float32 `json:"page"`
 	TotalPages float32 `json:"totalPages"`
+	// True when more matching rows exist than the capped total reports; total is exact when this is false or absent
+	HasMore *bool `json:"hasMore,omitempty"`
 	// Token for next page in cursor-based pagination
 	NextToken *string `json:"nextToken,omitempty"`
 	AdditionalProperties map[string]interface{}
@@ -149,6 +151,38 @@ func (o *PaginatedAuditLogs) SetTotalPages(v float32) {
 	o.TotalPages = v
 }
 
+// GetHasMore returns the HasMore field value if set, zero value otherwise.
+func (o *PaginatedAuditLogs) GetHasMore() bool {
+	if o == nil || IsNil(o.HasMore) {
+		var ret bool
+		return ret
+	}
+	return *o.HasMore
+}
+
+// GetHasMoreOk returns a tuple with the HasMore field value if set, nil otherwise
+// and a boolean to check if the value has been set.
+func (o *PaginatedAuditLogs) GetHasMoreOk() (*bool, bool) {
+	if o == nil || IsNil(o.HasMore) {
+		return nil, false
+	}
+	return o.HasMore, true
+}
+
+// HasHasMore returns a boolean if a field has been set.
+func (o *PaginatedAuditLogs) HasHasMore() bool {
+	if o != nil && !IsNil(o.HasMore) {
+		return true
+	}
+
+	return false
+}
+
+// SetHasMore gets a reference to the given bool and assigns it to the HasMore field.
+func (o *PaginatedAuditLogs) SetHasMore(v bool) {
+	o.HasMore = &v
+}
+
 // GetNextToken returns the NextToken field value if set, zero value otherwise.
 func (o *PaginatedAuditLogs) GetNextToken() string {
 	if o == nil || IsNil(o.NextToken) {
@@ -195,6 +229,9 @@ func (o PaginatedAuditLogs) ToMap() (map[string]interface{}, error) {
 	toSerialize["total"] = o.Total
 	toSerialize["page"] = o.Page
 	toSerialize["totalPages"] = o.TotalPages
+	if !IsNil(o.HasMore) {
+		toSerialize["hasMore"] = o.HasMore
+	}
 	if !IsNil(o.NextToken) {
 		toSerialize["nextToken"] = o.NextToken
 	}
@@ -248,6 +285,7 @@ func (o *PaginatedAuditLogs) UnmarshalJSON(data []byte) (err error) {
 		delete(additionalProperties, "total")
 		delete(additionalProperties, "page")
 		delete(additionalProperties, "totalPages")
+		delete(additionalProperties, "hasMore")
 		delete(additionalProperties, "nextToken")
 		o.AdditionalProperties = additionalProperties
 	}
