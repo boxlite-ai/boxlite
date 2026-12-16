@@ -114,6 +114,13 @@ impl RunnerRegistry {
                 return Err(error);
             }
         };
-        Ok(Spawned { pid, pty })
+        // clone3 captured the original identity before any user code. The
+        // exec acknowledgement follows setsid(), which makes it a group leader.
+        let group_pidfd = pidfd.filter(|_| request.capture_timeout_group);
+        Ok(Spawned {
+            pid,
+            pty,
+            group_pidfd,
+        })
     }
 }
