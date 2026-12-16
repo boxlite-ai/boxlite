@@ -701,6 +701,7 @@ mod tests {
         let mut stale = BoxState::new();
         store.save(&config, &stale).unwrap();
         let policy = OutboundNetworkConfig {
+            deny_net: None,
             mode: NetworkMode::Enabled,
             allow_net: vec!["example.com".into()],
         };

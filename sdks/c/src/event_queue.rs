@@ -1452,6 +1452,7 @@ mod owned_ffi_ptr_nested_leak_tests {
             created_at: 0,
             network: crate::info::network_to_c_ptr(&Some(NetworkInfo::new(
                 OutboundNetworkInfo {
+                    deny_net: Vec::new(),
                     mode: NetworkMode::Enabled,
                     allow_net: vec!["api.example.com".to_string()],
                 },

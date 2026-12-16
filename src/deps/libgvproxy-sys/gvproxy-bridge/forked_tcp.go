@@ -5,7 +5,7 @@ package main
 // Fork of gvisor-tap-vsock@v0.8.7/pkg/services/forwarder/tcp.go.
 // Two paths:
 //   - Standard: IP/CIDR match or no filter → upstream flow (Dial → Accept → relay)
-//   - Inspect:  port 443/80 with hostname rules → Accept → Peek SNI/Host → decide → Dial → relay
+//   - Inspect: read bounded TLS SNI or HTTP Host evidence when needed.
 //
 // What the inspect path dials depends on what authorized the connection. An
 // IP/CIDR match dials the address the guest chose (NAT applied, as upstream
@@ -21,6 +21,7 @@ import (
 	"net"
 	"net/netip"
 	"sync"
+	"time"
 
 	"github.com/containers/gvisor-tap-vsock/pkg/tcpproxy"
 	logrus "github.com/sirupsen/logrus"
@@ -31,9 +32,6 @@ import (
 	"gvisor.dev/gvisor/pkg/waiter"
 )
 
-// TCPWithFilter creates a TCP forwarder that checks the filter before allowing
-// outbound connections. For port 443/80 with hostname rules, it inspects
-// TLS SNI / HTTP Host headers to match against the allowlist.
 // linkLocalSubnet is 169.254.0.0/16, parsed once at init (not per-packet).
 var linkLocalSubnet tcpip.Subnet
 
@@ -61,27 +59,22 @@ func init() {
 }
 
 func decideTCPRoute(destIP net.IP, destPort uint16, filter *AllowNetFilter, secretMatcher *SecretHostMatcher) tcpRoute {
-	if filter == nil {
-		if secretMatcher != nil && destPort == 443 {
+	if filter.deniesAddress(destIP, destPort) {
+		return tcpRouteBlock
+	}
+	if filter.requiresName(destPort) || secretMatcher != nil && destPort == 443 {
+		return tcpRouteInspect
+	}
+	if filter.admitsAddress(destIP, destPort) {
+		return tcpRouteStandardForward
+	}
+	if filter.policy != nil {
+		if filter.policy.allow.needsName(destPort, false) {
 			return tcpRouteInspect
 		}
-		return tcpRouteStandardForward
-	}
-
-	// Secret injection needs SNI even if the destination IP is broadly allowed.
-	if secretMatcher != nil && destPort == 443 {
+	} else if filter.HasHostnameRules() && (destPort == 80 || destPort == 443) {
 		return tcpRouteInspect
 	}
-
-	// Normalize the gVisor-provided IP into canonical IPv4 form before matching.
-	if ip4 := destIP.To4(); ip4 != nil && filter.MatchesIP(ip4) {
-		return tcpRouteStandardForward
-	}
-
-	if filter.HasHostnameRules() && (destPort == 443 || destPort == 80) {
-		return tcpRouteInspect
-	}
-
 	return tcpRouteBlock
 }
 
@@ -101,8 +94,7 @@ func resolveTCPDestination(localAddress tcpip.Address, nat map[tcpip.Address]tcp
 }
 
 // tcpInspectRoute is the post-peek decision: what to do once the guest's
-// SNI/Host is known. decideTCPRoute sends :443/:80 here precisely because it
-// cannot decide without the hostname.
+// SNI/Host is known.
 type tcpInspectRoute int
 
 const (
@@ -125,20 +117,19 @@ const (
 // address the guest picked. Otherwise an IP/CIDR match forwards to the guest's
 // address — the host.boxlite.internal NAT lives on that path — and a hostname
 // match forwards by name. hostname is already canonical.
-func decideTCPInspectRoute(hostname string, destIP net.IP, destPort uint16,
+func decideTCPInspectRoute(observed observedName, destIP net.IP, destPort uint16,
 	filter *AllowNetFilter, secretMatcher *SecretHostMatcher) (tcpInspectRoute, tcpEgress) {
 
-	if destPort == 443 && secretMatcher != nil && hostname != "" && secretMatcher.Matches(hostname) {
+	if filter.requiresName(destPort) && (observed.name == "" || filter.policy.deny.hostname(observed, destPort, true)) {
+		return tcpInspectBlock, egressByAddress
+	}
+	if observed.tls && destPort == 443 && secretMatcher != nil && observed.name != "" && secretMatcher.Matches(observed.name) {
 		return tcpInspectMitm, egressByName
 	}
-	// No allowlist (secrets-only mode): everything else flows as addressed.
-	if filter == nil {
+	if filter.admitsAddress(destIP, destPort) {
 		return tcpInspectForward, egressByAddress
 	}
-	if filter.MatchesIP(destIP) {
-		return tcpInspectForward, egressByAddress
-	}
-	if filter.MatchesHostname(hostname) {
+	if filter.permitsName(observed, destPort) {
 		return tcpInspectForward, egressByName
 	}
 	return tcpInspectBlock, egressByAddress
@@ -246,20 +237,23 @@ func inspectAndForward(r *tcp.ForwarderRequest, target egressTarget,
 	// Canonicalized once here; an IP literal in SNI/Host becomes "" and can
 	// only be authorized by an IP rule.
 	br := bufio.NewReaderSize(guestConn, 16384)
-	var hostname string
-	if destPort == 443 {
-		hostname = peekClientHelloSNI(br)
-	} else {
-		hostname = peekHTTPHost(br)
+	if err := guestConn.SetReadDeadline(time.Now().Add(upstreamDialTimeout)); err != nil {
+		guestConn.Close()
+		return
 	}
-	hostname = canonicalHostname(hostname)
+	observed := inspectName(br)
+	if err := guestConn.SetReadDeadline(time.Time{}); err != nil {
+		guestConn.Close()
+		return
+	}
+	hostname := observed.name
 	target.Hostname = hostname
 
 	// Step 3: One decision, covering every outcome. Wrapping the guest here
 	// rather than once per branch keeps the peeked bytes replayable on
 	// whichever branch runs.
 	bufferedGuest := &bufferedConn{Conn: guestConn, reader: br}
-	route, egress := decideTCPInspectRoute(hostname, destIP, destPort, filter, secretMatcher)
+	route, egress := decideTCPInspectRoute(observed, destIP, destPort, filter, secretMatcher)
 
 	var dial upstreamDial
 	var dst string

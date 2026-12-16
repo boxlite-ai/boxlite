@@ -33,7 +33,7 @@ fn disk_manifest_round_trips_v7_without_emitting_memory_checkpoint() {
 }
 
 #[test]
-fn disk_parse_manifest_rejects_tagged_disk_and_legacy_v8() {
+fn disk_parse_manifest_rejects_incomplete_tagged_disk_and_legacy_v8() {
     let tagged_v8 = br#"{"format":"disk","format_version":8,"image":"alpine:latest","guest_disk_checksum":"","container_disk_checksum":"","exported_at":"2026-07-26T00:00:00Z"}"#;
     let err = parse_manifest(tagged_v8).unwrap_err();
     assert!(matches!(err, BoxliteError::Storage(_)));
@@ -599,7 +599,7 @@ fn disk_extract_and_verify_rejects_full_checkpoints_and_legacy_drafts_before_tem
 }
 
 #[test]
-fn disk_extract_and_verify_rejects_tagged_disk_v8_and_bare_v9_before_tempdir() {
+fn disk_extract_and_verify_rejects_incomplete_tagged_disk_v8_and_bare_v9_before_tempdir() {
     use crate::litebox::archive::disk::extract_and_verify;
 
     let cases = [
@@ -625,7 +625,12 @@ fn disk_extract_and_verify_rejects_tagged_disk_v8_and_bare_v9_before_tempdir() {
         assert!(matches!(err, BoxliteError::Storage(_)));
         let msg = err.to_string();
         assert!(msg.contains(expected_ver), "got: {msg}");
-        assert!(msg.contains('7'), "expected max supported 7 in: {msg}");
+        let detail = if expected_ver == "8" {
+            "missing field `guest_disk_checksum`"
+        } else {
+            "max supported: 7"
+        };
+        assert!(msg.contains(detail), "expected {detail} in: {msg}");
         assert!(!temp_root.exists());
     }
 }
@@ -872,7 +877,11 @@ fn pre_3453_archive_manifest_fails_closed_on_full_and_tagged_disk() {
     ] {
         let current_err = serde_json::from_slice::<ArchiveManifest>(bytes).unwrap_err();
         assert!(
-            current_err.to_string().contains("missing field `version`"),
+            current_err.to_string().contains(if name == "full_v1" {
+                "missing field `guest_disk_checksum`"
+            } else {
+                "Unsupported disk archive version 8"
+            }),
             "{name} ArchiveManifest JSON deserialize error: {current_err}"
         );
         let pre_3453_err = serde_json::from_slice::<Pre3453ArchiveManifest>(bytes).unwrap_err();
@@ -913,5 +922,78 @@ fn pre_3453_archive_manifest_fails_closed_on_full_and_tagged_disk() {
             !current_temp_root.exists(),
             "{name} current preflight must reject before creating temp_root"
         );
+    }
+}
+
+#[test]
+fn outbound_tagged_disk_rejects_incomplete_rules_and_legacy_downgrade() {
+    use crate::runtime::options::{BoxOptions, NetworkSpec};
+    for policy in [
+        NetworkSpec::Enabled {
+            allow_net: vec!["api.example.com:8443".into()],
+        },
+        NetworkSpec::Enabled { allow_net: vec![] },
+        NetworkSpec::Disabled,
+    ] {
+        let mut options = BoxOptions {
+            network: policy,
+            ..Default::default()
+        };
+        assert_eq!(archive_version_for_options(&options), ARCHIVE_VERSION);
+        options.deny_net = Some(if options.outbound_config().allow_net.is_empty() {
+            vec!["[2001:db8::/32]:443".into()]
+        } else {
+            vec![]
+        });
+        let mut manifest = ArchiveManifest {
+            version: archive_version_for_options(&options),
+            box_name: None,
+            image: "alpine".into(),
+            box_options: Some(options.clone()),
+            guest_disk_checksum: String::new(),
+            container_disk_checksum: String::new(),
+            exported_at: String::new(),
+        };
+        let value = serde_json::to_value(&manifest).unwrap();
+        assert_eq!(value["format"], "disk");
+        assert_eq!(value["format_version"], 8);
+        assert!(value.get("version").is_none());
+        let decoded = parse_manifest(&serde_json::to_vec(&value).unwrap()).unwrap();
+        assert_eq!(
+            decoded.box_options.unwrap().outbound_config(),
+            options.outbound_config()
+        );
+        if value["box_options"]["network"]["Enabled"].is_object() {
+            let mut missing_allow = value.clone();
+            missing_allow["box_options"]["network"]["Enabled"]
+                .as_object_mut()
+                .unwrap()
+                .remove("allow_net");
+            assert!(parse_manifest(&serde_json::to_vec(&missing_allow).unwrap()).is_err());
+        }
+        for field in ["deny_net", "network"] {
+            let mut bad = value.clone();
+            bad["box_options"].as_object_mut().unwrap().remove(field);
+            assert!(parse_manifest(&serde_json::to_vec(&bad).unwrap()).is_err());
+        }
+        for invalid in [serde_json::Value::Null, serde_json::json!(["*:0"])] {
+            let mut bad = value.clone();
+            bad["box_options"]["deny_net"] = invalid;
+            assert!(parse_manifest(&serde_json::to_vec(&bad).unwrap()).is_err());
+        }
+        manifest.version = 7;
+        assert!(serde_json::to_vec(&manifest).is_err());
+        manifest.box_options.as_mut().unwrap().deny_net = None;
+        let legacy = parse_manifest(&serde_json::to_vec(&manifest).unwrap()).unwrap();
+        let original = legacy.box_options.unwrap();
+        assert_eq!(
+            original.outbound_config().allow_net,
+            options.outbound_config().allow_net
+        );
+        assert_eq!(
+            original.outbound_config().mode,
+            options.outbound_config().mode
+        );
+        assert_eq!(original.deny_net, None);
     }
 }

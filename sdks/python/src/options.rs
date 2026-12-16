@@ -438,6 +438,7 @@ impl TryFrom<PyOutboundNetworkSpec> for NetworkSpec {
 
     fn try_from(py_spec: PyOutboundNetworkSpec) -> Result<Self, Self::Error> {
         NetworkSpec::try_from(OutboundNetworkConfig {
+            deny_net: None,
             mode: py_spec.mode.parse::<NetworkMode>()?,
             allow_net: py_spec.allow_net,
         })

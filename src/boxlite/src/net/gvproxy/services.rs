@@ -697,7 +697,7 @@ mod tests {
         let config = NetworkBackendConfig {
             outbound_disabled: false,
             socket_path: PathBuf::from("/tmp/bl-box/net.sock"),
-            allow_net: vec!["example.com".to_string()],
+            allow_net: vec!["example.com".to_string()].into(),
             secrets: Vec::new(),
             ca_dir: PathBuf::from("/tmp/bl-box/does-not-exist"),
             rate_limit: Default::default(),
@@ -779,7 +779,7 @@ mod tests {
         let config = NetworkBackendConfig {
             outbound_disabled: false,
             socket_path: net_sock.clone(),
-            allow_net: Vec::new(),
+            allow_net: Default::default(),
             secrets: Vec::new(),
             ca_dir: dir.path().to_path_buf(),
             rate_limit: Default::default(),
@@ -880,7 +880,7 @@ mod tests {
         let config = NetworkBackendConfig {
             outbound_disabled: false,
             socket_path: PathBuf::from("/tmp/bl-box/net.sock"),
-            allow_net: Vec::new(),
+            allow_net: Default::default(),
             secrets: vec![test_secret()],
             ca_dir: ca_dir.path().to_path_buf(),
             rate_limit: Default::default(),
@@ -913,7 +913,7 @@ mod tests {
         let config = NetworkBackendConfig {
             outbound_disabled: false,
             socket_path: PathBuf::from("/tmp/bl-box/net.sock"),
-            allow_net: Vec::new(),
+            allow_net: Default::default(),
             secrets: vec![test_secret()],
             ca_dir,
             rate_limit: Default::default(),
@@ -1572,7 +1572,7 @@ mod tests {
         let config = NetworkBackendConfig {
             outbound_disabled: false,
             socket_path: net_sock,
-            allow_net: Vec::new(),
+            allow_net: Default::default(),
             secrets: Vec::new(),
             ca_dir: dir.path().to_path_buf(),
             rate_limit: Default::default(),
@@ -1623,7 +1623,7 @@ mod tests {
         let config = NetworkBackendConfig {
             outbound_disabled: false,
             socket_path: net_sock,
-            allow_net: Vec::new(),
+            allow_net: Default::default(),
             secrets: Vec::new(),
             ca_dir: dir.path().to_path_buf(),
             rate_limit: Default::default(),
@@ -1672,7 +1672,7 @@ mod tests {
         let config = NetworkBackendConfig {
             outbound_disabled: false,
             socket_path: net_sock,
-            allow_net: Vec::new(),
+            allow_net: Default::default(),
             secrets: Vec::new(),
             ca_dir: dir.path().to_path_buf(),
             rate_limit: Default::default(),
@@ -1717,7 +1717,7 @@ mod tests {
         let config = NetworkBackendConfig {
             outbound_disabled: false,
             socket_path: net_sock.clone(),
-            allow_net: Vec::new(),
+            allow_net: Default::default(),
             secrets: Vec::new(),
             ca_dir: dir.path().to_path_buf(),
             rate_limit: Default::default(),
@@ -1779,7 +1779,7 @@ mod tests {
         let config = NetworkBackendConfig {
             outbound_disabled: false,
             socket_path: net_sock.clone(),
-            allow_net: Vec::new(),
+            allow_net: Default::default(),
             secrets: Vec::new(),
             ca_dir: dir.path().to_path_buf(),
             rate_limit: Default::default(),

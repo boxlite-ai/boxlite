@@ -543,6 +543,7 @@ mod tests {
     fn box_info_conversion_preserves_network_and_publication_state() {
         let resolved = PyBoxInfo::from(core_info(Some(NetworkInfo::new(
             OutboundNetworkInfo {
+                deny_net: Vec::new(),
                 mode: NetworkMode::Enabled,
                 allow_net: vec!["api.example.com".to_string()],
             },
@@ -571,6 +572,7 @@ mod tests {
 
         let resolved_empty = PyBoxInfo::from(core_info(Some(NetworkInfo::new(
             OutboundNetworkInfo {
+                deny_net: Vec::new(),
                 mode: NetworkMode::Disabled,
                 allow_net: Vec::new(),
             },
@@ -591,6 +593,7 @@ mod tests {
 
         let unresolved = PyBoxInfo::from(core_info(Some(NetworkInfo::new(
             OutboundNetworkInfo {
+                deny_net: Vec::new(),
                 mode: NetworkMode::Enabled,
                 allow_net: Vec::new(),
             },

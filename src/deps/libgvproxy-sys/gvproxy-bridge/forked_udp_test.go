@@ -36,7 +36,7 @@ func TestUDPDestinationAllowed_IPAndCIDRRules(t *testing.T) {
 	}
 
 	for _, tc := range cases {
-		if got := udpDestinationAllowed(ipv4Addr(t, tc.dest), filter); got != tc.want {
+		if got := udpDestinationAllowed(ipv4Addr(t, tc.dest), 8080, filter); got != tc.want {
 			t.Errorf("udpDestinationAllowed(%s) = %v, want %v (%s)", tc.dest, got, tc.want, tc.why)
 		}
 	}
@@ -49,13 +49,13 @@ func TestUDPDestinationAllowed_HostnameOnlyRulesDenyEverything(t *testing.T) {
 	filter := testFilter("api.openai.com", "*.example.com")
 
 	for _, dest := range []string{"1.2.3.4", "93.184.216.34", "8.8.8.8"} {
-		if udpDestinationAllowed(ipv4Addr(t, dest), filter) {
+		if udpDestinationAllowed(ipv4Addr(t, dest), 8080, filter) {
 			t.Errorf("udpDestinationAllowed(%s) = true, want false for a hostname-only allowlist", dest)
 		}
 	}
 
 	// Internal addresses stay reachable so the box can still boot and resolve.
-	if !udpDestinationAllowed(ipv4Addr(t, "192.168.127.1"), filter) {
+	if !udpDestinationAllowed(ipv4Addr(t, "192.168.127.1"), 8080, filter) {
 		t.Error("gateway must stay reachable under a hostname-only allowlist")
 	}
 }
@@ -65,10 +65,10 @@ func TestUDPDestinationAllowed_HostnameOnlyRulesDenyEverything(t *testing.T) {
 func TestUDPDestinationAllowed_LinkLocalAndBroadcastDenied(t *testing.T) {
 	filter := testFilter("169.254.0.0/16", "255.255.255.255")
 
-	if udpDestinationAllowed(ipv4Addr(t, "169.254.169.254"), filter) {
+	if udpDestinationAllowed(ipv4Addr(t, "169.254.169.254"), 8080, filter) {
 		t.Error("link-local must be denied even when a CIDR rule covers it")
 	}
-	if udpDestinationAllowed(header.IPv4Broadcast, filter) {
+	if udpDestinationAllowed(header.IPv4Broadcast, 8080, filter) {
 		t.Error("broadcast must be denied even when an exact rule covers it")
 	}
 }

@@ -62,9 +62,35 @@ For HTTP/2 fixture concurrency, `http2.Transport` owns connection pooling and st
 
 ## Configuration boundary
 
-The current policy shape is `{ "mode": "enabled" | "disabled", "allow_net": [...] }`.
-An omitted `allow_net` has the existing empty-list meaning; disabled mode rejects a nonempty allowlist.
-This foundation preserves the current rule grammar and does not increase rule limits or enable IPv6 forwarding.
+Local Rust accepts `mode`, `allow_net` and optional `deny_net`. Creation defaults both lists to empty.
+
+Each new list accepts at most 64 rules before deduplication. Disabled mode rejects nonempty allows and keeps any denies.
+
+A replacement omitting denies fails if saved or live rules have denies or the NIC state is uncertain.
+The Runtime checks under the Box lock. The controller checks again under its own lock so a delayed request cannot erase an intervening denial.
+
+Only an explicit empty deny list clears exclusions.
+
+### Local storage and compatibility
+
+The SQLite options and latest replacement use the existing JSON columns.
+A saved port or IPv6 allow carries `deny_net: []` even without exclusions.
+Older rows lacking that field retain their original startup interpretation, including hostnames whose port suffix the legacy parser discarded.
+
+The private startup wire carries an array for ordinary or historical rules.
+Extended policies carry an object with both lists in the same slot, so an array-only decoder fails before starting the network.
+Replacement keeps omission visible until the controller accepts the update.
+
+Custom Rust backends use `StartupRules` for the `allow_net` field of `NetworkBackendConfig` and `NetworkBackendSpec`.
+Convert an existing allow vector with `.into()` and reject unsupported extended input before opening the network.
+
+Disk copies use the latest saved rules. Extended exports require `format: "disk"`, `format_version: 8` and complete network options.
+
+Versions 1–7 keep the ordinary encoding. Bare version 8 is reserved and full memory archives cannot represent extended rules.
+
+Do not downgrade the executable over a Box home containing extended policies.
+An older executable can ignore new JSON fields in that home.
+See [local Rust rules](../../guides/networking.md#local-rust-destination-rules) for matching and clearing behavior.
 
 Configuration contains user policy only.
 Application status, platform constraints, and proxy authentication material belong outside the public policy object.
@@ -124,7 +150,9 @@ sequenceDiagram
 ```
 
 A definite failure before local statement execution permits one attempt to
-restore a representable live predecessor. The predecessor may exceed the 64 KiB
+restore a representable live predecessor. Restoring a previous allow list after the first denial sends explicit empty denies.
+
+The predecessor may exceed the 64 KiB
 write limit or use a startup spelling outside the write grammar.
 Reading installed rules uses a bound derived from trusted startup configuration.
 

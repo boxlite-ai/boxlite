@@ -113,6 +113,18 @@ func (d *egressDialer) byAddress(target egressTarget) upstreamDial {
 	return func(ctx context.Context) (net.Conn, error) {
 		ctx, cancel := context.WithTimeout(ctx, upstreamDialTimeout)
 		defer cancel()
+		if d.filter.requiresName(target.Port) {
+			ips, err := d.candidates(ctx, target.Hostname, target.Port)
+			if err != nil {
+				return nil, err
+			}
+			for _, ip := range ips {
+				if ip.Equal(net.IP(target.ConnectionIP.AsSlice())) {
+					return d.dialTarget(ctx, "tcp", target)
+				}
+			}
+			return nil, fmt.Errorf("hostname does not resolve to the approved destination")
+		}
 		return d.dialTarget(ctx, "tcp", target)
 	}
 }
@@ -128,8 +140,7 @@ func (d *egressDialer) dialTarget(ctx context.Context, network string, target eg
 // DialHost resolves hostname on the host, drops addresses the box must not
 // reach, and dials the survivors in order until one connects. IPv4 only: the
 // guest network is IPv4-only (gvisor-tap-vsock virtualnetwork.go), and the
-// gateway process is not, so an unforced dial could open IPv6 egress that no
-// allow_net rule can express.
+// gateway process must not open a different address family on its behalf.
 func (d *egressDialer) DialHost(ctx context.Context, target egressTarget) (net.Conn, error) {
 	// One bound for the whole operation: the host lookup plus every candidate
 	// dial. It lives here rather than at the call site because the MITM path
@@ -142,7 +153,7 @@ func (d *egressDialer) DialHost(ctx context.Context, target egressTarget) (net.C
 
 	deadline, _ := ctx.Deadline() // always set: WithTimeout above just set one
 
-	ips, err := d.candidates(ctx, target.Hostname)
+	ips, err := d.candidates(ctx, target.Hostname, target.Port)
 	if err != nil {
 		return nil, err
 	}
@@ -199,7 +210,7 @@ func candidateDeadline(now, deadline time.Time, remaining int) time.Time {
 	return now.Add(share)
 }
 
-func (d *egressDialer) candidates(ctx context.Context, hostname string) ([]net.IP, error) {
+func (d *egressDialer) candidates(ctx context.Context, hostname string, port uint16) ([]net.IP, error) {
 	resolved, err := d.resolve(ctx, hostname)
 	if err != nil {
 		return nil, fmt.Errorf("resolve %s: %w", hostname, err)
@@ -210,7 +221,7 @@ func (d *egressDialer) candidates(ctx context.Context, hostname string) ([]net.I
 		if ip4 == nil {
 			continue
 		}
-		if reason, refused := d.refuses(ip4); refused {
+		if reason, refused := d.refuses(ip4, port); refused {
 			logrus.WithFields(logrus.Fields{
 				"hostname": hostname,
 				"resolved": ip4,
@@ -245,7 +256,10 @@ func (d *egressDialer) candidates(ctx context.Context, hostname string) ([]net.I
 // addresses directly anyway, and an explicit IP or CIDR rule re-admits them:
 // listing 10.0.0.0/8 next to db.example.internal is how a private destination
 // is meant to be granted.
-func (d *egressDialer) refuses(ip net.IP) (reason string, refused bool) {
+func (d *egressDialer) refuses(ip net.IP, port uint16) (reason string, refused bool) {
+	if d.filter.deniesAddress(ip, port) {
+		return "explicit-deny", true
+	}
 	if d.boxSubnet.Contains(ip) {
 		return "box-subnet", true
 	}
@@ -256,7 +270,7 @@ func (d *egressDialer) refuses(ip net.IP) (reason string, refused bool) {
 		return "", false
 	}
 	reason, refused = unroutableEgress(ip)
-	if refused && d.filter.MatchesIP(ip) {
+	if refused && d.filter.explicitAddress(ip, port) {
 		return "", false
 	}
 	return reason, refused

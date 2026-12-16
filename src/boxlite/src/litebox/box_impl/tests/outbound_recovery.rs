@@ -56,7 +56,7 @@ async fn outbound_recovery_replaces_unrepresentable_rules_installed_at_boot() {
 async fn outbound_recovery_replaces_large_rules_installed_at_boot() {
     let rules = vec!["api.example.com".to_string(); 18_000];
     assert!(serde_json::to_vec(&rules).unwrap().len() > 256 * 1024);
-    replace_installed_rules(rules, true).await;
+    replace_installed_rules(rules, false).await;
 }
 
 async fn replace_installed_rules(rules: Vec<String>, valid_new_rules: bool) {
@@ -66,7 +66,7 @@ async fn replace_installed_rules(rules: Vec<String>, valid_new_rules: bool) {
     let config = NetworkBackendConfig {
         outbound_disabled: false,
         socket_path: original.layout.net_backend_socket_path(),
-        allow_net: rules.clone(),
+        allow_net: rules.clone().into(),
         secrets: vec![],
         ca_dir: original.layout.ca_dir(),
         rate_limit: Default::default(),
@@ -161,6 +161,10 @@ async fn check_details(bx: &BoxImpl, expected: &OutboundNetworkConfig) {
         let details = info.network.unwrap().outbound;
         assert_eq!(details.mode, expected.mode);
         assert_eq!(details.allow_net, expected.allow_net);
+        assert_eq!(
+            details.deny_net,
+            expected.deny_net.clone().unwrap_or_default()
+        );
     }
 }
 
@@ -187,9 +191,14 @@ async fn outbound_retry_requires_uncertain_nic() {
         backend.0.lock().unwrap().read_error = Some(message);
         let result = bx.update_outbound(disabled()).await;
         if retry {
-            result.unwrap();
+            assert!(matches!(result, Err(BoxliteError::InvalidArgument(_))));
+            let explicit = OutboundNetworkConfig {
+                deny_net: Some(vec![]),
+                ..disabled()
+            };
+            bx.update_outbound(explicit.clone()).await.unwrap();
             check_details(bx, &disabled()).await;
-            assert_eq!(backend.0.lock().unwrap().writes, vec![prior, disabled()]);
+            assert_eq!(backend.0.lock().unwrap().writes, vec![prior, explicit]);
         } else {
             assert!(result.unwrap_err().to_string().contains(message));
             check_details(bx, &prior).await;
@@ -406,4 +415,78 @@ async fn outbound_sqlite_contention_yields_on_single_thread() {
     });
     saved.unwrap();
     check_details(bx, &disabled()).await;
+}
+
+#[tokio::test]
+async fn outbound_first_deny_save_failure_explicitly_restores_old_rules() {
+    let (fixture, backend) = recording_box().await;
+    let bx = fixture.box_impl.as_ref();
+    let saved = OutboundNetworkConfig {
+        allow_net: vec!["a.example".into()],
+        ..Default::default()
+    };
+    bx.update_outbound(saved.clone()).await.unwrap();
+    reject_save(bx);
+    let denied = OutboundNetworkConfig {
+        deny_net: Some(vec!["a.example:8443".into()]),
+        ..saved.clone()
+    };
+    assert!(bx.update_outbound(denied.clone()).await.is_err());
+    let restored = OutboundNetworkConfig {
+        deny_net: Some(vec![]),
+        ..saved.clone()
+    };
+    check_details(bx, &saved).await;
+    assert_eq!(backend.outbound().await.unwrap(), restored);
+    assert_eq!(backend.0.lock().unwrap().writes, [saved, denied, restored]);
+}
+
+#[tokio::test]
+async fn outbound_never_replays_historical_ports_as_new_grants() {
+    let (fixture, backend) = recording_box().await;
+    let bx = fixture.box_impl.as_ref();
+    backend
+        .0
+        .lock()
+        .unwrap()
+        .live
+        .allow_net
+        .push("api.example.com:8443".into());
+    reject_save(bx);
+    let err = bx.update_outbound(disabled()).await.unwrap_err();
+    assert!(err.to_string().contains("live policy is uncertain"));
+    assert_eq!(backend.0.lock().unwrap().writes, [disabled()]);
+}
+
+#[tokio::test]
+async fn outbound_omission_protects_both_saved_and_live_deny_lists() {
+    let (fixture, backend) = recording_box().await;
+    let bx = fixture.box_impl.as_ref();
+    let deny = OutboundNetworkConfig {
+        deny_net: Some(vec!["192.0.2.8:443".into()]),
+        ..Default::default()
+    };
+    let plain = OutboundNetworkConfig::default();
+    let clear = OutboundNetworkConfig {
+        deny_net: Some(vec![]),
+        ..Default::default()
+    };
+    for (saved, live) in [(&deny, &plain), (&plain, &deny)] {
+        bx.update_outbound(if saved.has_denies() {
+            deny.clone()
+        } else {
+            clear.clone()
+        })
+        .await
+        .unwrap();
+        backend.0.lock().unwrap().live = live.clone();
+        assert!(matches!(
+            bx.update_outbound(plain.clone()).await,
+            Err(BoxliteError::InvalidArgument(_))
+        ));
+        check_details(bx, saved).await;
+        assert_eq!(&backend.outbound().await.unwrap(), live);
+    }
+    bx.update_outbound(clear).await.unwrap();
+    check_details(bx, &plain).await;
 }

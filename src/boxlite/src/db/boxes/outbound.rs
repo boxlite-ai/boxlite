@@ -81,7 +81,7 @@ impl Control {
                 || token == "initial"
                 || token == &attempt.expected
                 || !revisions.insert(token)
-                || attempt.candidate.policy.validate().is_err()
+                || !attempt.candidate.policy.valid_legacy()
             {
                 return Err(invalid());
             }

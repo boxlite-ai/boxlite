@@ -1421,7 +1421,11 @@ fn build_box_options(req: &CreateBoxRequest) -> Result<BoxOptions, boxlite::Boxl
                 None => (NetworkMode::Disabled, Vec::new()),
             };
             (
-                NetworkSpec::try_from(OutboundNetworkConfig { mode, allow_net })?,
+                NetworkSpec::try_from(OutboundNetworkConfig {
+                    mode,
+                    allow_net,
+                    deny_net: None,
+                })?,
                 NetworkSpec::try_from(InboundNetworkConfig {
                     mode: inbound_mode,
                     allow_net: inbound_allow_net,

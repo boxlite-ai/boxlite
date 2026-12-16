@@ -27,7 +27,8 @@ impl BoxImpl {
         tokio::task::spawn_blocking(move || {
             let state = runtime.box_manager.update_box(&id)?;
             options.disk_size_gb = state.disk_size_gb.or(options.disk_size_gb);
-            if let Some(policy) = state.outbound_policy {
+            if let Some(mut policy) = state.outbound_policy {
+                options.deny_net = policy.deny_net.take();
                 options.network = policy.try_into()?;
             }
             if native {

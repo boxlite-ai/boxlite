@@ -8,7 +8,7 @@ fn test_config(socket_path: PathBuf) -> NetworkBackendConfig {
     NetworkBackendConfig {
         outbound_disabled: false,
         socket_path,
-        allow_net: Vec::new(),
+        allow_net: Default::default(),
         secrets: Vec::new(),
         ca_dir: PathBuf::from("/tmp/test-ca"),
         rate_limit: Default::default(),
@@ -23,7 +23,7 @@ fn spec_carries_unique_socket_path_across_serde() {
     let spec = NetworkBackendSpec {
         outbound_disabled: false,
         socket_path: PathBuf::from("/boxes/box-a/sockets/net.sock"),
-        allow_net: Vec::new(),
+        allow_net: Default::default(),
         secrets: Vec::new(),
         ca_cert_pem: None,
         ca_key_pem: None,
@@ -76,7 +76,7 @@ fn factory_backend_carries_allowlist_and_secret_metadata_in_spec() {
     let ca_dir = tempfile::tempdir().unwrap();
     let mut config = test_config(PathBuf::from("/tmp/factory-allowlist/net.sock"));
     config.ca_dir = ca_dir.path().to_path_buf();
-    config.allow_net = vec!["api.openai.com".to_string(), "example.com".to_string()];
+    config.allow_net = vec!["api.openai.com".to_string(), "example.com".to_string()].into();
     config.secrets = vec![Secret {
         name: "openai".to_string(),
         hosts: vec!["api.openai.com".to_string()],

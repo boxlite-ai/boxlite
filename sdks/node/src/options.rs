@@ -540,6 +540,7 @@ impl TryFrom<JsNetworkSpec> for (NetworkSpec, NetworkSpec) {
 
         let outbound = match outbound {
             Some(outbound) => NetworkSpec::try_from(OutboundNetworkConfig {
+                deny_net: None,
                 mode: outbound.mode.parse::<NetworkMode>()?,
                 allow_net: outbound.allow_net.unwrap_or_default(),
             })?,
@@ -708,6 +709,7 @@ impl TryFrom<JsBoxOptions> for CreateBoxOptions {
             volumes,
             mounts,
             network,
+            deny_net: None,
             inbound_network,
             ports,
             auto_remove,
