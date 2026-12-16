@@ -501,7 +501,7 @@ jobs:
         run: |
           status=0
           if [[ '${{ steps.filestore.outcome }}' == failure ]]; then
-            grep -oE 'cannot verify existing filestore|mount target mismatch|failed to (mount filestore|[[:alpha:]]+ filestore data directory)|VOLUME_SUBPATH_[A-Z_]+|invalid argument|stale file handle|permission denied|operation in flight' target/e2e/logs/runner.log | sort | uniq -c || true
+            grep -ioE 'cannot verify existing filestore|mount target mismatch|failed to (mount filestore|[[:alpha:]]+ filestore data directory)|VOLUME_[A-Z_]+|invalid argument|stale file handle|permission denied|still in flight|mount disappeared|not ready after mounting|already mounted|mount is ready|mounting filestore instance|volume mount record|cannot determine whether filestore|not a directory|file exists|no such file or directory|device or resource busy|operation not permitted' target/e2e/logs/runner.log | sort | uniq -c || true
             findmnt -rn -M /tmp/boxlite-filestore-local-ganesha -o FSTYPE,FSROOT || true
           fi
           make test:e2e:down || status=$?

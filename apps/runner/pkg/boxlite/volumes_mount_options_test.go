@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/boxlite-ai/runner/pkg/api/dto"
+	"github.com/containerd/errdefs"
 )
 
 func TestCloudSubPathSyntaxIsValidatedBeforeBackendPreparation(t *testing.T) {
@@ -269,7 +270,7 @@ func TestReadOnlyFilestoreVolumeRootIsNotCreatedOrChanged(t *testing.T) {
 		ReadOnly:  true,
 		Filestore: &dto.FilestoreRef{Instance: "ml-scratch", Server: "10.0.0.7", Export: "/vol1"},
 	}})
-	if err == nil || !strings.Contains(err.Error(), "VOLUME_SUBPATH_NOT_FOUND") {
+	if !errdefs.IsInvalidArgument(err) || !strings.Contains(err.Error(), "VOLUME_SUBPATH_NOT_FOUND") {
 		t.Fatalf("getVolumeMounts error = %v, want VOLUME_SUBPATH_NOT_FOUND", err)
 	}
 	if prepareCalls != 0 {
