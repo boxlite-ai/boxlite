@@ -506,7 +506,7 @@ async fn outbound_cold_start_rejection_preserves_evidence_and_marks_failed() {
     )
     .unwrap();
     let error = builder
-        .build(false, CancellationToken::new(), None)
+        .build(false, CancellationToken::new())
         .await
         .err()
         .unwrap();
@@ -675,7 +675,7 @@ async fn outbound_cold_start_yields_while_retiring_exited_writer() {
     });
     // Only the timer on this worker can release SQLite before its busy timeout.
     let (result, ()) = tokio::join!(biased;
-        builder.build(false, CancellationToken::new(), None),
+        builder.build(false, CancellationToken::new()),
         async {
             tokio::time::sleep(Duration::from_millis(10)).await;
             let _ = release.send(());

@@ -75,8 +75,9 @@ async fn commit_built_box_publishes_running_for_detached_box_when_shutdown_cance
     .expect("write pid file");
     box_impl.shutdown_token.cancel();
 
-    let (_live_state, started) = box_impl
+    let (_live_state, started, _op_lock) = box_impl
         .commit_built_box(built, false, true)
+        .await
         .expect("detached commit must publish Running even when runtime shutdown is cancelled");
     assert!(started);
     assert!(box_impl.is_started());
@@ -397,8 +398,9 @@ async fn legacy_detached_boot_overlapping_shutdown_runs_default_command_once_and
         )
         .expect("build BuiltBox")
     };
-    let (_live_state, committed_started) = box_impl
+    let (_live_state, committed_started, _op_lock) = box_impl
         .commit_built_box(built, false, true)
+        .await
         .expect("detached legacy boot must commit Running");
     assert!(committed_started);
     assert_eq!(box_impl.state.read().status, BoxStatus::Running);
@@ -456,8 +458,9 @@ async fn legacy_detached_boot_overlapping_shutdown_runs_default_command_once_and
         false,
     )
     .expect("build adopted BuiltBox");
-    let (adopted_live, _) = adopted_box
+    let (adopted_live, _, _op_lock) = adopted_box
         .commit_built_box(adopt_built, true, false)
+        .await
         .expect("commit adopted Running box");
     adopted_box.live.set(adopted_live).ok();
     assert!(adopted_box.is_started());
@@ -502,8 +505,9 @@ async fn commit_built_box_clears_error_reason_when_transitioning_failed_to_runni
     )
     .expect("write pid file");
 
-    let (_live_state, started) = box_impl
+    let (_live_state, started, _op_lock) = box_impl
         .commit_built_box(built, false, false)
+        .await
         .expect("retrying Failed box must transition to Running");
     assert!(started);
     assert_eq!(stop_calls.load(Ordering::SeqCst), 0);
@@ -839,9 +843,10 @@ async fn initial_start_failure_after_disk_creation_preserves_resolved_image_and_
         guard.guard.set_last_error(&BoxliteError::Internal(
             "simulated vmm_spawn failure".into(),
         ));
+        guard.guard.cleanup().await;
     }
 
-    // CleanupGuard::drop persisted Failed with resolved_image and kept started_at=None.
+    // guard.cleanup().await persisted Failed with resolved_image and kept started_at=None.
     let persisted_failed = runtime
         .box_manager
         .update_box(&id)
@@ -854,7 +859,7 @@ async fn initial_start_failure_after_disk_creation_preserves_resolved_image_and_
             .as_ref()
             .map(|img| img.manifest_digest.as_str()),
         Some(initial_digest.as_str()),
-        "CleanupGuard::drop must persist resolved_image when initial start fails after disk creation"
+        "guard.cleanup().await must persist resolved_image when initial start fails after disk creation"
     );
     {
         let cached = cached_state.read();
