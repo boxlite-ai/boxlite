@@ -62,19 +62,32 @@ export class CiNativeWorkers {
     if (!this.store.app) return { items: [], total: 0, page, totalPages: 0 }
     const { rows, total } = await this.store.transaction(async (tx, state) => {
       await this.store.root(state)
-      const from = `FROM box b WHERE b."organizationId"=$2 AND b.state<>$3
-        AND strpos(lower(b.name),lower($4))>0 AND EXISTS (
-        SELECT 1 FROM ci_listener_state ledger JOIN ci_listener_state scope
+      // Drive from the listener ledger instead of probing every organization
+      // box: the box-native primary-key range in ci_listener_state is one
+      // row per CI box, so the old per-row EXISTS anti-join collapses into a
+      // small id set, and count(*) OVER() folds the former second aggregate
+      // query into this single statement.
+      const orgBoxes = `WITH org_boxes AS MATERIALIZED (
+        SELECT ledger.payload->>'box' AS id
+        FROM ci_listener_state ledger JOIN ci_listener_state scope
           ON scope.namespace=ledger.namespace AND scope.record_key=ledger.payload->>'scope'
         WHERE ledger.namespace=$1 AND ledger.record_key LIKE 'box-native/%' AND ledger.schema_version=1
-          AND ledger.payload->>'box'=b.id AND scope.payload->'scope'->>'organization'=$2::text)`
-      const parameters = [this.store.namespace, organization, BoxState.DESTROYED, name?.trim() ?? '']
-      const [count] = await tx.query('SELECT count(*)::int AS total ' + from, parameters)
-      const rows = await tx.query('SELECT b.* ' + from + ' ORDER BY b."createdAt" DESC,b.id DESC LIMIT $5 OFFSET $6', [
-        ...parameters,
-        limit,
-        (page - 1) * limit,
-      ])
+          AND scope.payload->'scope'->>'organization'=$5)`
+      const matchingBoxes = `FROM box b
+        WHERE b."organizationId"=$2 AND b.state<>$3 AND b.id IN (SELECT id FROM org_boxes)
+        AND strpos(lower(b.name),lower($4))>0`
+      // $2 is the Box organization (uuid column); $5 rebinds the same value for
+      // the ledger's text comparison. One shared parameter would let PostgreSQL
+      // infer a single type for both contexts and fail one of them.
+      const parameters = [this.store.namespace, organization, BoxState.DESTROYED, name?.trim() ?? '', organization]
+      const rows = await tx.query(
+        `${orgBoxes} SELECT b.*, (count(*) OVER ())::int AS total ${matchingBoxes}
+        ORDER BY b."createdAt" DESC,b.id DESC LIMIT $6 OFFSET $7`,
+        [...parameters, limit, (page - 1) * limit],
+      )
+      if (rows.length > 0) return { rows, total: rows[0].total as number }
+      // A past-the-end page has no row to carry the windowed total; count the same small set once.
+      const [count] = await tx.query(`${orgBoxes} SELECT count(*)::int AS total ${matchingBoxes}`, parameters)
       return { rows, total: count.total as number }
     })
     return { items: await this.boxes.toBoxDtos(rows), total, page, totalPages: Math.ceil(total / limit) }

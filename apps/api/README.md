@@ -3183,6 +3183,11 @@ transaction validates scope and allocation records without borrowing a leader le
 broken references or provider failures return errors rather than a zero/unlimited guess.
 Owner writes retain the existing PATCH settings endpoint and authority checks.
 
+The list drives from the hosted CI ledger's per-Box records through the namespace
+primary-key range, so one read touches only that organization's CI Boxes. One
+statement returns the page and the exact total together. A page past the end
+counts the same small set once instead.
+
 `PATCH /api/v1/{organization-prefix}/ci/connections/{bindingId}` accepts only
 `{ "allow_private_repositories": boolean }`, with the same owner and Box write/delete
 key authorization as settings. It returns 204; a changed policy advances generation,

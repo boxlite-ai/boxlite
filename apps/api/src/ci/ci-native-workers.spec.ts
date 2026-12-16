@@ -874,6 +874,8 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
     expect((await workers.list(org, 1, 25)).total).toBe(1)
     expect((await workers.list(foreign, 1, 25)).total).toBe(0)
     expect((await workers.list(foreign, 1, 25, 'ci-jit-')).total).toBe(0)
+    // A past-the-end page still reports the exact total through the fallback count.
+    expect(await workers.list(org, 5, 25)).toMatchObject({ items: [], total: 1, totalPages: 1 })
   })
   it('creation refusal boundary: a typed error after committed persistence retains its original Box ID', async () => {
     const { host, config } = await prepared()
