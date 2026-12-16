@@ -74,7 +74,8 @@ Apply these labels before enabling strict inventory filtering; unlabeled resourc
 
 Every Cloud Run service — the API and its worker, the collector, the registry proxy and both Secret Server roles — declares the second-generation execution environment (`EXECUTION_ENVIRONMENT_GEN2`), which gives the container a full Linux interface rather than the first generation's intercepted syscalls.
 Declaring it here keeps a value applied by hand with `gcloud run services update --execution-environment=gen2` from being replaced by the next deploy.
-Changing the declared value creates a new revision and restarts each service it applies to.
+Every Cloud Run service also pins its per-instance concurrency to 80 (`maxInstanceRequestConcurrency`), instead of leaving Cloud Run to derive it from the requested CPU — eighty at a vCPU or more, one below — where sizing a container under a vCPU would silently serialize its traffic.
+Changing a declared value creates a new revision and restarts each service it applies to.
 
 ## Verify and recover
 

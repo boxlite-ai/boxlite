@@ -90,6 +90,11 @@ for (const stage of ['dev', 'prod', 'preview', 'stage']) {
         'EXECUTION_ENVIRONMENT_GEN2',
         `${service.logical} runs on the first-generation runtime`,
       )
+      assert.equal(
+        service.args.template.maxInstanceRequestConcurrency,
+        80,
+        `${service.logical} leaves its concurrency to the CPU-derived default`,
+      )
     }
   })
 }

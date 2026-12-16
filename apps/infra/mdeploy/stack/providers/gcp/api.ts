@@ -42,7 +42,7 @@ import { DATABASE_PASSWORD_VARIABLE, type DatabaseBinding } from '../../database
 import type { Placement } from '../../network.ts'
 import { runnerDataDiskPrefix } from '../../runners.ts'
 import type { StorageBinding } from '../../storage.ts'
-import { CLOUDRUN_EXECUTION_ENVIRONMENT } from './cloudrun.ts'
+import { CLOUDRUN_EXECUTION_ENVIRONMENT, CLOUDRUN_MAX_CONCURRENCY } from './cloudrun.ts'
 import { containerEnvironment, secretIdOf } from './secret-env.ts'
 import { VOLUME_OBJECT_ACCESS_ROLE } from './storage.ts'
 import { instanceFor } from 'naming'
@@ -504,6 +504,7 @@ export const gcpApiProvider =
         : {}),
       template: {
         executionEnvironment: CLOUDRUN_EXECUTION_ENVIRONMENT,
+        maxInstanceRequestConcurrency: CLOUDRUN_MAX_CONCURRENCY,
         ...(maxInstanceCount !== undefined ? { scaling: { maxInstanceCount } } : {}),
         serviceAccount: placement.serviceAccount,
         /*
