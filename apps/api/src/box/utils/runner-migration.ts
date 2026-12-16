@@ -9,6 +9,7 @@ import { JobType } from '../enums/job-type.enum'
 import { RunnerState } from '../enums/runner-state.enum'
 import { memoryGiBOf } from './memory-allocation'
 
+export const DRAIN_AFTER_SECONDS = 72 * 60 * 60
 export const MIGRATION_CAPABILITY = 'checkpoint-migration'
 export const migrationJobs = new Set<JobType>([
   JobType.EXPORT_BOX,
@@ -24,6 +25,26 @@ export function supportsMigration(runner: Runner | null): boolean {
     runner.state === RunnerState.READY &&
     !!runner.capabilities?.includes(MIGRATION_CAPABILITY)
   )
+}
+
+export function exportBlockReason(box: Box, source: Runner, prefix?: string): string | null {
+  if (box.volumes?.length && box.secrets?.length) return 'Box has attached volumes and secrets'
+  if (box.volumes?.length) return 'Box has attached volumes'
+  if (box.secrets?.length) return 'Box has secrets'
+  if (!prefix) return 'Checkpoint archive storage is not configured'
+  if (!supportsMigration(source)) return 'Source runner cannot capture a migration'
+  return null
+}
+
+export function migrationTargets(box: Box) {
+  return {
+    regions: [box.region],
+    boxClass: box.class,
+    excludedRunnerIds: [box.runnerId],
+    requiresPrivileged: box.privileged,
+    requiredCapability: MIGRATION_CAPABILITY,
+    accepts: (runner: Runner) => canReceive(box, runner),
+  }
 }
 
 export function canReceive(box: Box, runner: Runner | null): boolean {

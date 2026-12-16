@@ -2143,7 +2143,7 @@ export class BoxService {
 
     await this.boxRepository.updateWhere(box.id, {
       updateData,
-      whereCondition: { pending: false, state: oldState, desiredState: oldDesiredState },
+      whereCondition: { pending: false, state: oldState, desiredState: oldDesiredState, runnerId: box.runnerId },
     })
   }
 
