@@ -18,8 +18,7 @@ describe('V2 optional nesting contract', () => {
       }),
     }
     // The repository is supplied by Nest in production.
-    const boxes = { startWithJob: (_options: unknown, enqueue: (manager: object) => Promise<unknown>) => enqueue({}) }
-    const adapter = new RunnerAdapterV2(boxes as never, {} as any, jobs as any)
+    const adapter = new RunnerAdapterV2({} as never, {} as any, jobs as any)
     Object.assign(adapter, { config: { get: () => false } })
     Object.assign(adapter, { runnerRepository: repository })
     void adapter.init({ id: 'runner', apiVersion: '2' } as any)
@@ -56,12 +55,7 @@ describe('V2 optional nesting contract', () => {
   it('leaves ordinary legacy requests unchanged without a capability lookup', async () => {
     const { adapter, jobs, repository } = fixture()
     await adapter.createBox({ id: 'box' } as any, 'base')
-    await adapter.startBox(
-      'box',
-      'token',
-      {},
-      { box: { id: 'box' } as never, deadline: Date.now() + 1000, ownsLock: async () => true },
-    )
+    await adapter.startBox('box', 'token', {}, { id: 'box' } as never)
     expect(jobs.createJob.mock.calls.map((call) => call[1])).toEqual([JobType.CREATE_BOX, JobType.START_BOX])
     expect(repository.findOne).not.toHaveBeenCalled()
     for (const call of jobs.createJob.mock.calls) expect(call[5]).not.toHaveProperty('nestedVirtualization')

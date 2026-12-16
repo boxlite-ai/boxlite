@@ -873,16 +873,14 @@ The restore listener starts its ten-second sync budget after obtaining a
 renewable lease. Ordinary sync includes the Redis lock request in that budget.
 Both release only the lock they own.
 
-Both creation and restore can see a stopped Box after import. For a v2
-start, BoxManager prepares the runner and volumes before opening a transaction.
-The transaction locks the Box row, checks the version, intent and checkpoint
-ownership, then verifies the Redis token again.
+For a stopped Box, v2 dispatch checks Redis ownership and queues `START_BOX`
+against the Box snapshot. It checks ownership again before writing `starting`
+and the activity timestamp. No PostgreSQL row lock spans these steps.
 
 ```text
-Listener A    lock Box → check owner → insert START_BOX + write STARTING → commit
-Listener B              waits for row ──────────────────────────────────→ sees STARTING
-Runner                                                                    ↓
-                                                                poll or receive notice
+BoxManager    check owner → enqueue START_BOX → check owner → write STARTING
+Runner                            ↓
+                          poll or receive notice
 ```
 
 A failed ownership check leaves the Box available for reconciliation. Each
@@ -898,22 +896,21 @@ The ten-second budget limits dispatch and retries. A v0 runner may reject
 a request after that window, or a slow status check may reveal a startup
 timeout. The worker records the failure if both ownership checks succeed.
 
-PostgreSQL commits the start job, Box state and activity timestamp together.
-If the Redis key expires after the final check, the transaction can finish
-while the successor waits for the row. Even if the job closes before its
-completion handler runs, the Box already records `starting`.
+An inbound access change can advance the Box version before insertion.
+BoxManager then rechecks ownership and reads the current Box and checkpoint
+within the original sync budget. A stored destroy intent takes priority.
 
-If an inbound access change advances the Box version, the transaction
-queues nothing. BoxManager rechecks ownership and reads the current Box
-and checkpoint within the original sync budget. A stored destroy intent
-takes priority.
+The job survives a failed state write. If notification fails, the runner
+can poll for the job. The unique index prevents duplicate unfinished jobs
+for the same Box and runner.
 
-A failed state write rolls back the job. Cache updates, events and the
-runner notification follow commit. If the notification fails, the runner
-can still poll for the committed job.
+Once the job finishes, another sync can queue a start before the callback
+updates the Box. A callback that reads `stopped` can lose its update if
+`starting` is written first. The Box can then stay in `starting` and lose
+the original runner error.
 
-Late or replayed callbacks cannot commit an older attempt. If the transaction
-fails after native import, reconciliation replays the durable success receipt
+Late or replayed import callbacks cannot commit an older attempt. If the
+transaction fails after native import, reconciliation replays the durable success receipt
 without scheduling another import. If the event is lost or the lock wait
 expires, periodic state synchronization can still pick up the Box.
 

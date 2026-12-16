@@ -56,7 +56,7 @@ describe('Cloud create-only nesting', () => {
   it.each([true, false])('keeps start independent of current organization policy %p', async (allowed) => {
     const f = fixture(allowed, true)
     await f.action.run(f.box, { lockCode: f.lock })
-    expect(f.startBox).toHaveBeenCalledWith('box', f.box.authToken, {}, expect.objectContaining({ box: f.box }))
+    expect(f.startBox).toHaveBeenCalledWith('box', f.box.authToken, {}, f.box)
     expect(f.policy).not.toHaveBeenCalled()
     expect(f.runnerInfo).not.toHaveBeenCalled()
     expect(f.box.state).toBe(BoxState.STARTING)

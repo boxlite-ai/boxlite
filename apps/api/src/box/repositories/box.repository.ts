@@ -8,7 +8,6 @@ import { randomInt } from 'node:crypto'
 import { performance } from 'node:perf_hooks'
 import { DataSource, EntityManager, FindOneOptions, FindOptionsWhere, In, LessThan, Not } from 'typeorm'
 import { Box } from '../entities/box.entity'
-import type { Job } from '../entities/job.entity'
 import { BoxLastActivity } from '../entities/box-last-activity.entity'
 import { BoxMigration } from '../entities/box-migration.entity'
 import { Checkpoint } from '../entities/checkpoint.entity'
@@ -18,7 +17,7 @@ import { BoxState } from '../enums/box-state.enum'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
 import { BoxMigrationState } from '../enums/box-migration-state.enum'
 import { ConflictException, Injectable, Logger, NotFoundException, OnModuleDestroy, Optional } from '@nestjs/common'
-import { BoxConflictError, BoxJobSnapshotConflictError } from '../errors/box-conflict.error'
+import { BoxConflictError } from '../errors/box-conflict.error'
 import { InjectDataSource } from '@nestjs/typeorm'
 import { EventEmitter2 } from '@nestjs/event-emitter'
 import { BaseRepository } from '../../common/repositories/base.repository'
@@ -107,13 +106,6 @@ type OrganizationActivitySource = Pick<Box, 'organizationId' | 'state' | 'desire
 type OrganizationActivity = { createdAt: Date | null; modifiedAt: Date | null }
 type PendingOrganizationActivity = OrganizationActivity & { organizationId: string }
 type AdmissionLockBudget = { remainingMs: number }
-
-export type BoxStartOptions = {
-  box: Box
-  cause?: BoxStateCause
-  deadline: number
-  ownsLock: () => Promise<boolean>
-}
 
 @Injectable()
 export class BoxRepository extends BaseRepository<Box> implements OnModuleDestroy {
@@ -734,56 +726,11 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
       void this.creationQuota.trackCommitted(box.organizationId, box.id)
     }
 
-    await this.publishUpdate(box, previousBox, params.cause)
-    return box
-  }
-
-  /** The runner must never see a start job while its Box still reads STOPPED. */
-  async startWithJob(
-    { box, cause, deadline, ownsLock }: BoxStartOptions,
-    enqueue: (manager: EntityManager) => Promise<Job>,
-  ): Promise<Job | undefined> {
-    const committed = await this.manager.transaction(async (manager) => {
-      const remaining = deadline - Date.now()
-      if (remaining <= 0) return
-      await manager.query("SELECT set_config('lock_timeout', $1, true)", [`${remaining}ms`])
-      // Import and deletion also take the Box lock before reading checkpoint ownership.
-      const current = await manager.findOne(Box, { where: { id: box.id }, lock: { mode: 'pessimistic_write' } })
-      if (!current) return
-      if (current.updatedAt.getTime() !== box.updatedAt.getTime()) throw new BoxJobSnapshotConflictError()
-      if (
-        current.state !== BoxState.STOPPED ||
-        current.desiredState !== BoxDesiredState.STARTED ||
-        !current.pending ||
-        current.creationAdmission === BoxCreationAdmission.REJECTED ||
-        current.runnerId !== box.runnerId
-      )
-        return
-      const checkpoint = await manager.findOneBy(BoxCheckpointState, { boxId: box.id })
-      if (checkpoint?.activeJobId || !(await ownsLock())) return
-
-      const job = await enqueue(manager)
-      current.state = BoxState.STARTING
-      current.assertValid()
-      await this.updateWithLastActivity(box, { state: current.state, ...current.enforceInvariants() }, current, manager)
-      return { job, current }
-    })
-    if (!committed) return
-
-    const previousBox = { ...box }
-    Object.assign(box, committed.current)
-    await this.publishUpdate(box, previousBox, cause)
-    return committed.job
-  }
-
-  private async publishUpdate(
-    box: Box,
-    previousBox: OrganizationActivitySource & Pick<Box, 'desiredState' | 'inboundEnabled' | 'name' | 'authToken'>,
-    cause?: BoxStateCause,
-  ) {
     await this.invalidateLookupCacheOnUpdate(box, previousBox)
-    this.emitUpdateEvents(box, previousBox, cause)
+    this.emitUpdateEvents(box, previousBox, params.cause)
     await this.afterBoxWrite(box, previousBox)
+
+    return box
   }
 
   private async withCreationAdmission(
@@ -1528,13 +1475,12 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
     previousBox: Pick<Box, 'id' | 'state' | 'desiredState' | 'pending' | 'organizationId'>,
     updateData: Partial<Box>,
     box: Box,
-    manager: EntityManager = this.manager,
   ): Promise<void> {
     const setValues: Record<string, unknown> = { ...updateData }
     for (const key of Object.keys(setValues)) {
       if (setValues[key] === undefined) delete setValues[key]
     }
-    const update = manager
+    const update = this.manager
       .createQueryBuilder()
       .update(Box)
       .set({ ...setValues, updatedAt: () => BOX_MONOTONIC_UPDATED_AT_SQL } as never)
@@ -1547,7 +1493,7 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
       })
       .returning(EXEC_SNAPSHOT_PROJECTION)
     const [updateStatement, parameters] = update.getQueryAndParameters()
-    const rows = (await manager.query(
+    const rows = (await this.manager.query(
       `WITH updated_box AS (${updateStatement}), activity AS (
          INSERT INTO box_last_activity ("boxId", "lastActivityAt")
          SELECT id, "updatedAt" FROM updated_box

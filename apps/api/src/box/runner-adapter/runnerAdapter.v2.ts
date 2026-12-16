@@ -23,9 +23,7 @@ import { JobStatus } from '../enums/job-status.enum'
 import { ResourceType } from '../enums/resource-type.enum'
 import { JobService } from '../services/job.service'
 import { RunnerCapabilityCacheService } from '../services/runner-capability-cache.service'
-import { BoxRepository, BoxStartOptions } from '../repositories/box.repository'
-import { BoxConflictError } from '../errors/box-conflict.error'
-import { JobConflictError } from '../errors/job-conflict.error'
+import { BoxRepository } from '../repositories/box.repository'
 import { RunnerState } from '../enums/runner-state.enum'
 import { WithInstrumentation } from '../../common/decorators/otel.decorator'
 
@@ -546,31 +544,17 @@ export class RunnerAdapterV2 implements RunnerAdapter {
     boxId: string,
     authToken: string,
     metadata: Record<string, string>,
-    options: BoxStartOptions,
+    boxSnapshot: Box,
   ): Promise<StartBoxResponse | undefined> {
-    try {
-      const job = await this.boxRepository.startWithJob(options, (manager) =>
-        this.jobService.createJob(
-          manager,
-          JobType.START_BOX,
-          this.runner.id,
-          ResourceType.BOX,
-          boxId,
-          { authToken, metadata },
-          { boxSnapshot: options.box },
-        ),
-      )
-      if (job) await this.jobService.notifyRunner(job.runnerId, job.id)
-    } catch (error) {
-      if (error instanceof BoxConflictError || error instanceof JobConflictError) throw error
-      // A failed transaction leaves STOPPED retryable. A committed job remains pollable
-      // even if a post-commit hook fails. Neither outcome is a runner failure.
-      this.logger.error({
-        event: 'box.start.dispatch_failed',
-        boxId,
-        errorName: error instanceof Error ? error.name : typeof error,
-      })
-    }
+    await this.jobService.createJob(
+      null,
+      JobType.START_BOX,
+      this.runner.id,
+      ResourceType.BOX,
+      boxId,
+      { authToken, metadata },
+      { boxSnapshot },
+    )
     return undefined
   }
 
