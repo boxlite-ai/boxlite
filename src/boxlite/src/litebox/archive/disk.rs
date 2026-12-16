@@ -1,6 +1,8 @@
 //! Disk-only archive manifest, versioning, and extraction.
 
-use super::container::{build_zstd_tar_archive, extract_with_manifest_precheck, sha256_file};
+use super::container::build_zstd_tar_archive;
+#[cfg(test)]
+use super::container::{extract_with_manifest_precheck, sha256_file};
 use super::format::{ManifestKind, inspect_manifest_kind};
 use crate::disk::constants::filenames as disk_filenames;
 use crate::runtime::options::BoxOptions;
@@ -174,6 +176,7 @@ pub(crate) fn build_archive(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn extract_and_verify(
     archive_path: &Path,
     temp_root: &Path,

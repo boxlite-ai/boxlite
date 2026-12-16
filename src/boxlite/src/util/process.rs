@@ -296,7 +296,7 @@ pub fn is_process_alive(pid: u32) -> bool {
     !is_process_zombie(pid)
 }
 
-fn is_process_zombie(pid: u32) -> bool {
+pub(crate) fn is_process_zombie(pid: u32) -> bool {
     #[cfg(target_os = "linux")]
     {
         is_process_zombie_linux(pid)

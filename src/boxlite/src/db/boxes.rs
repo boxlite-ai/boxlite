@@ -548,15 +548,21 @@ impl BoxStore {
         Ok(is_reboot)
     }
 
-    /// Reset all active boxes to stopped state after reboot.
+    /// Reset all active boxes to stopped state after reboot, skipping any IDs in `excluded_ids`.
     ///
     /// Called after reboot detection. VM rootfs is preserved, so boxes
     /// become Stopped (not Crashed) and can be restarted.
-    pub fn reset_active_boxes_after_reboot(&self) -> BoxliteResult<Vec<BoxID>> {
+    pub fn reset_active_boxes_after_reboot(
+        &self,
+        excluded_ids: &std::collections::HashSet<String>,
+    ) -> BoxliteResult<Vec<BoxID>> {
         let active = self.list_active()?;
         let mut reset_ids = Vec::new();
 
         for (config, mut state) in active {
+            if excluded_ids.contains(config.id.as_str()) {
+                continue;
+            }
             state.reset_for_reboot();
             self.update_state(config.id.as_str(), &state)?;
             reset_ids.push(config.id);
@@ -1036,7 +1042,9 @@ mod tests {
         store.save(&config, &state).unwrap();
 
         // Reset active boxes after reboot
-        let reset_ids = store.reset_active_boxes_after_reboot().unwrap();
+        let reset_ids = store
+            .reset_active_boxes_after_reboot(&std::collections::HashSet::new())
+            .unwrap();
         assert_eq!(reset_ids.len(), 1);
         assert_eq!(reset_ids[0].as_str(), TEST_ID_1);
 

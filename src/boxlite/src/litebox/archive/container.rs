@@ -222,14 +222,12 @@ pub(super) const SPARSE_HASH_BLOCK_SIZE: u64 = 64 * 1024;
 const SPARSE_HASH_DOMAIN_PREFIX: &[u8] = b"boxlite-sparse-sha256-v1\0";
 
 #[inline]
-#[allow(dead_code, reason = "used by sparse_sha256_file for checkpoint PRs")]
 fn is_all_zero(slice: &[u8]) -> bool {
     let (chunks, remainder) = slice.as_chunks::<16>();
     chunks.iter().all(|chunk| u128::from_ne_bytes(*chunk) == 0) && remainder.iter().all(|&b| b == 0)
 }
 
 #[cfg(unix)]
-#[allow(dead_code, reason = "used by sparse_sha256_file for checkpoint PRs")]
 fn lseek_eintr(
     fd: std::os::unix::io::RawFd,
     offset: libc::off_t,
@@ -246,7 +244,6 @@ fn lseek_eintr(
 }
 
 /// Find the next block-aligned `[block_start, scan_end)` range containing non-hole data at or after `pos`.
-#[allow(dead_code, reason = "used by sparse_sha256_file for checkpoint PRs")]
 fn next_sparse_scan_range(file: &std::fs::File, pos: u64, file_len: u64) -> Option<(u64, u64)> {
     #[cfg(unix)]
     {
@@ -311,7 +308,6 @@ pub(crate) fn sha256_file(path: &Path) -> BoxliteResult<String> {
 ///
 /// Produces identical digests for sparse files with holes and solid zero-filled files
 /// of the same logical length, independent of filesystem hole granularity.
-#[allow(dead_code, reason = "used by checkpoint import/export PRs")]
 pub(crate) fn sparse_sha256_file(path: &Path) -> BoxliteResult<String> {
     let mut file = std::fs::File::open(path).map_err(|e| {
         err(format!(
