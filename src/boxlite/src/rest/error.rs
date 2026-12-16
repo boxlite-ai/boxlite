@@ -71,7 +71,7 @@ pub(crate) fn map_enveloped(status: StatusCode, body: &ErrorModel) -> BoxliteErr
 /// The `code` → variant table. `None` means "this client does not know the
 /// code" — including the empty string a body without the field decodes to —
 /// and the caller keeps its status baseline.
-fn refine_by_code(code: &str, msg: &str) -> Option<BoxliteError> {
+pub(super) fn refine_by_code(code: &str, msg: &str) -> Option<BoxliteError> {
     let msg = msg.to_string();
     Some(match code {
         "invalid_argument" => BoxliteError::InvalidArgument(msg),

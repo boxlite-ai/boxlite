@@ -28,6 +28,7 @@ const STATUS_ERROR_CODES: Record<number, string> = {
   413: 'invalid_argument',
   415: 'unsupported',
   422: 'invalid_argument',
+  428: 'invalid_state',
   429: 'resource_exhausted',
   500: 'internal',
   501: 'unsupported',

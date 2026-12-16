@@ -383,7 +383,11 @@ export class BoxService {
     const failure = job.errorMessage ? sanitizeBoxError(job.errorMessage) : undefined
     const engineFailure = (failure ? failure.code : box.failureCode) === 'engine_unavailable'
     return new BoxReadinessError(
-      { failureCode: engineFailure ? 'engine_unavailable' : 'internal', errorReason: failure?.errorReason },
+      {
+        failureCode: engineFailure ? 'engine_unavailable' : 'internal',
+        errorReason: failure?.errorReason,
+        recoverable: failure?.recoverable,
+      },
       box.id,
       message ?? 'Box deletion failed',
       job.status,

@@ -32,7 +32,9 @@ new session, or when an open session ends while the organization is blocked.
 Hosted Box API errors carry a `code`. Gateway timeouts can arrive without one.
 Check the code before retrying a write. A `503 idempotency_outcome_unknown`
 means the operation may have taken effect. Keep the original key and check the
-resource before trying again. Temporary dependency outages carry `Retry-After`.
+resource before trying again. Some temporary `503` responses include `Retry-After`.
+A Runner connection failure can return `502` without it. When the header is absent,
+use client-side backoff and retry only if the operation is safe to repeat.
 
 When start, resume, command execution or attach fails because the Box is in
 the error state, the recorded cause determines the response.

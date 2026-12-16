@@ -2729,22 +2729,31 @@ describe('BoxService lifecycle errors', () => {
     })
   })
 
-  it('reports a failed deletion with its job and cause on an ID-only destroy', async () => {
+  it.each([true, false])('reports a failed deletion with its job and cause when pending=%s', async (pending) => {
     const errorMessage = JSON.stringify({
       errorReason: 'Runner closed',
       code: 'engine_unavailable',
-      recoverable: false,
+      recoverable: true,
     })
     const service = serviceFor(
-      { ...failedDeletion, pending: true, failureCode: 'image_pull_failed' },
+      {
+        ...failedDeletion,
+        pending,
+        recoverable: !pending,
+        failureCode: pending ? 'image_pull_failed' : 'engine_unavailable',
+      },
       { status: JobStatus.FAILED, errorMessage },
     )
-    await expect(service.destroy(box.id, activeOrg.id, ctx, 'id')).rejects.toMatchObject({
+    const request = pending
+      ? service.destroy(box.id, activeOrg.id, ctx, 'id')
+      : service.findOneByIdOrName(box.id, activeOrg.id)
+    await expect(request).rejects.toMatchObject({
       status: 503,
       response: {
         code: 'engine_unavailable',
         boxId: box.id,
         jobStatus: 'FAILED',
+        recoverable: true,
         message: expect.stringContaining('deletion failed'),
       },
     })
