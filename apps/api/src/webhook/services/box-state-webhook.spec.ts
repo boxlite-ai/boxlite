@@ -14,7 +14,7 @@ import { BoxDestroyAction } from '../../box/managers/box-actions/box-destroy.act
 import { BoxStartAction } from '../../box/managers/box-actions/box-start.action'
 import { BoxStopAction } from '../../box/managers/box-actions/box-stop.action'
 import { BoxManager } from '../../box/managers/box.manager'
-import { BoxRepository } from '../../box/repositories/box.repository'
+import { BoxRepository, BoxStartOptions } from '../../box/repositories/box.repository'
 import { BoxService } from '../../box/services/box.service'
 import { Context } from '../../common/context/context'
 import { PlatformReason } from '../../common/context/platform-reason.enum'
@@ -57,7 +57,9 @@ function lifecycle() {
   })
   const adapter = {
     stopBox: jest.fn(),
-    startBox: jest.fn(),
+    startBox: jest.fn(async (_id, _auth, _metadata, { box: target, cause }: BoxStartOptions) => {
+      await repo.update(target.id, { entity: target, updateData: { state: BoxState.STARTING }, cause })
+    }),
     destroyBox: jest.fn(),
     assertFilestoreVolumeSupport: jest.fn(),
     boxInfo: jest.fn(),

@@ -13,7 +13,7 @@ import {
   ServiceUnavailableException,
 } from '@nestjs/common'
 import { JobConflictError } from '../errors/job-conflict.error'
-import { BoxConflictError } from '../errors/box-conflict.error'
+import { BoxConflictError, BoxJobSnapshotConflictError } from '../errors/box-conflict.error'
 import { InjectRepository } from '@nestjs/typeorm'
 import { Repository, LessThan, MoreThan, In, EntityManager } from 'typeorm'
 import { Box } from '../entities/box.entity'
@@ -250,7 +250,7 @@ export class JobService implements OnModuleDestroy {
         snapshot.updatedAt,
       ],
     )) as Job[]
-    if (rows.length !== 1) throw new BoxConflictError()
+    if (rows.length !== 1) throw new BoxJobSnapshotConflictError()
     // PostgreSQL stores microseconds while Date carries milliseconds. Monotonic
     // Box writes advance by at least 1ms, so the half-open range above identifies
     // the committed snapshot without losing versions to timestamp truncation.

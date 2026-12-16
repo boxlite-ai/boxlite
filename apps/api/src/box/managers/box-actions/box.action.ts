@@ -18,7 +18,41 @@ export const SYNC_AGAIN = 'sync-again'
 export const DONT_SYNC_AGAIN = 'dont-sync-again'
 export type SyncState = typeof SYNC_AGAIN | typeof DONT_SYNC_AGAIN
 export type BoxActionResult = { syncState: SyncState; runnerApiVersion?: string }
-export type BoxActionContext = { lockCode: LockCode; request?: BoxStateRequest; leaseSignal?: AbortSignal }
+export const SYNC_BUDGET_MS = 10_000
+export type BoxActionContext = {
+  lockCode: LockCode
+  request?: BoxStateRequest
+  leaseSignal?: AbortSignal
+  deadline?: number
+}
+
+// A paused process can lose either kind of lock before the renewal timer runs.
+export async function ownsBoxLock(
+  locks: RedisLockProvider,
+  boxId: string,
+  { lockCode, leaseSignal, deadline }: BoxActionContext,
+  nextState?: BoxState,
+): Promise<boolean> {
+  if (leaseSignal?.aborted) return false
+  const key = getStateChangeLockKey(boxId)
+  let owner: LockCode | null
+  if (!leaseSignal && nextState && nextState !== BoxState.ERROR) {
+    owner = await locks.getCode(key)
+  } else {
+    try {
+      const timeout = deadline === undefined ? 1_000 : Math.min(1_000, deadline - Date.now())
+      if (timeout <= 0) return false
+      owner = await withRedisTimeout(locks.getCode(key), timeout, 'Box ownership read timed out', leaseSignal)
+    } catch {
+      if (!leaseSignal?.aborted) Logger.warn(`Cannot verify lock for Box ${boxId}, skipping sync`, BoxAction.name)
+      return false
+    }
+    if (leaseSignal?.aborted || (deadline !== undefined && Date.now() >= deadline)) return false
+  }
+  if (owner?.getCode() === lockCode.getCode()) return true
+  Logger.warn(`Box ${boxId} lock expired or changed owners, skipping sync`, BoxAction.name)
+  return false
+}
 
 @Injectable()
 export abstract class BoxAction {
@@ -33,46 +67,13 @@ export abstract class BoxAction {
 
   abstract run(box: Box, context: BoxActionContext): Promise<SyncState | BoxActionResult>
 
-  protected async canDispatch(box: Box, context: BoxActionContext): Promise<boolean> {
-    // A paused process can miss renewal and resume before its timer fires.
-    return !context.leaseSignal || this.ownsLock(box.id, context)
-  }
-
-  private async ownsLock(boxId: string, { lockCode, leaseSignal }: BoxActionContext): Promise<boolean> {
-    if (leaseSignal?.aborted) return false
-    const key = getStateChangeLockKey(boxId)
-    let owner: LockCode | null
-    if (leaseSignal) {
-      try {
-        owner = await withRedisTimeout(
-          this.redisLockProvider.getCode(key),
-          1_000,
-          'Box ownership read timed out',
-          leaseSignal,
-        )
-      } catch {
-        // An unavailable lease check says nothing about the Box or its runner.
-        if (!leaseSignal.aborted)
-          this.logger.warn(`Cannot verify restore lock for Box ${boxId}, skipping reconciliation`)
-        return false
-      }
-      if (leaseSignal.aborted) return false
-    } else {
-      owner = await this.redisLockProvider.getCode(key)
-    }
-
-    if (owner?.getCode() === lockCode.getCode()) return true
-    this.logger.warn(`Box ${boxId} lock expired or changed owners, skipping action`)
-    return false
-  }
-
   protected async updateBoxState(
     box: Box,
     state: BoxState,
     context: BoxActionContext,
     options: { errorReason?: string; daemonVersion?: string; failureCode?: string } = {},
   ) {
-    if (!(await this.ownsLock(box.id, context))) return
+    if (!(await ownsBoxLock(this.redisLockProvider, box.id, context, state))) return
 
     if (!box.pending) {
       const err = new Error(`box ${box.id} is not in a pending state`)

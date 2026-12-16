@@ -12,7 +12,15 @@ import { BoxState } from '../../enums/box-state.enum'
 import { BoxDesiredState } from '../../enums/box-desired-state.enum'
 import { BoxCreationAdmission } from '../../enums/box-creation-admission.enum'
 import { Runner } from '../../entities/runner.entity'
-import { DONT_SYNC_AGAIN, BoxAction, BoxActionContext, SYNC_AGAIN, SyncState } from './box.action'
+import {
+  DONT_SYNC_AGAIN,
+  BoxAction,
+  BoxActionContext,
+  SYNC_AGAIN,
+  SyncState,
+  ownsBoxLock,
+  SYNC_BUDGET_MS,
+} from './box.action'
 import { RunnerState } from '../../enums/runner-state.enum'
 import { RunnerService } from '../../services/runner.service'
 import { RunnerAdapterFactory } from '../../runner-adapter/runnerAdapter'
@@ -202,12 +210,15 @@ export class BoxStartAction extends BoxAction {
       }
       throw error
     }
-    if (!(await this.canDispatch(box, context))) return DONT_SYNC_AGAIN
-    if (context.leaseSignal) {
-      await runnerAdapter.startBox(dispatchBox.id, dispatchBox.authToken, metadata, box)
-    } else {
-      await runnerAdapter.startBox(dispatchBox.id, dispatchBox.authToken, metadata)
-    }
+    const ownsLock = () => ownsBoxLock(this.redisLockProvider, box.id, context)
+    if (!(await ownsLock())) return DONT_SYNC_AGAIN
+    await runnerAdapter.startBox(dispatchBox.id, dispatchBox.authToken, metadata, {
+      box,
+      cause: context.request?.causeFor(box),
+      deadline: context.deadline ?? Date.now() + SYNC_BUDGET_MS,
+      ownsLock,
+    })
+    if (runner.apiVersion === '2') return DONT_SYNC_AGAIN
 
     await this.updateBoxState(box, BoxState.STARTING, context)
     return SYNC_AGAIN

@@ -8,7 +8,15 @@ import { Injectable } from '@nestjs/common'
 import { Box } from '../../entities/box.entity'
 import { BoxState } from '../../enums/box-state.enum'
 import { BoxDesiredState } from '../../enums/box-desired-state.enum'
-import { DONT_SYNC_AGAIN, BoxAction, BoxActionContext, SyncState, SYNC_AGAIN, BoxActionResult } from './box.action'
+import {
+  DONT_SYNC_AGAIN,
+  BoxAction,
+  BoxActionContext,
+  SyncState,
+  SYNC_AGAIN,
+  BoxActionResult,
+  ownsBoxLock,
+} from './box.action'
 import { RunnerState } from '../../enums/runner-state.enum'
 import { RunnerService } from '../../services/runner.service'
 import { RunnerAdapterFactory } from '../../runner-adapter/runnerAdapter'
@@ -64,7 +72,8 @@ export class BoxDestroyAction extends BoxAction {
 
       const needsTransition = box.state !== BoxState.DESTROYING
       if (needsTransition || boxInfo.failedDestroyJob) {
-        if (!(await this.canDispatch(box, context))) return result(DONT_SYNC_AGAIN)
+        if (context.leaseSignal && !(await ownsBoxLock(this.redisLockProvider, box.id, context)))
+          return result(DONT_SYNC_AGAIN)
         if (fenceCommittedSnapshot || context.leaseSignal) await runnerAdapter.destroyBox(box.id, box)
         else await runnerAdapter.destroyBox(box.id)
         if (needsTransition) await this.updateBoxState(box, BoxState.DESTROYING, context)

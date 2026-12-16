@@ -873,25 +873,35 @@ The restore listener starts its ten-second sync budget after obtaining a
 renewable lease. Ordinary sync includes the Redis lock request in that budget.
 Both release only the lock they own.
 
-The restore listener checks Redis ownership before dispatch and again before
-writing the Box state. Each read has a one-second deadline. Lease cancellation
-ends the wait immediately, even when Redis never replies.
-
-An unavailable ownership check leaves the Box state unchanged. Before dispatch,
-the listener skips the job so periodic reconciliation can retry. After dispatch,
-the accepted job's completion handler can still update the Box.
-
-The v2 job insert checks the Box version and desired state that the listener read.
+Both creation and restore can see a stopped Box after import. For a v2
+start, BoxManager prepares the runner and volumes before opening a transaction.
+The transaction locks the Box row, checks the version, intent and checkpoint
+ownership, then verifies the Redis token again.
 
 ```text
-Restore listener    read STOPPED → check owner ─────────────→ insert with snapshot
-Another sync                        lock expires → STARTED ─→ stale insert rejected
+Listener A    lock Box → check owner → insert START_BOX + write STARTING → commit
+Listener B              waits for row ──────────────────────────────────→ sees STARTING
+Runner                                                                    ↓
+                                                                poll or receive notice
 ```
 
-The snapshot check only sees changes committed to the Box row. A runner can
-finish a start before the completion handler writes `started`. If the Box
-still reads `stopped` in that interval, the snapshot alone cannot rule out a
-second start.
+A failed ownership check leaves the Box available for reconciliation. Each
+Redis check has at most one second and ends early on lease cancellation.
+BoxManager also checks ownership before recording a sync error.
+
+PostgreSQL commits the start job, Box state and activity timestamp together.
+If the Redis key expires after the final check, the transaction can finish
+while the successor waits for the row. Even if the job closes before its
+completion handler runs, the Box already records `starting`.
+
+If an inbound access change advances the Box version, the transaction
+queues nothing. BoxManager rechecks ownership and reads the current Box
+and checkpoint within the original sync budget. A stored destroy intent
+takes priority.
+
+A failed state write rolls back the job. Cache updates, events and the
+runner notification follow commit. If the notification fails, the runner
+can still poll for the committed job.
 
 Late or replayed callbacks cannot commit an older attempt. If the transaction
 fails after native import, reconciliation replays the durable success receipt

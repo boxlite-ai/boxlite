@@ -9,7 +9,7 @@ import { QueryFailedError } from 'typeorm'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
 import { BoxState } from '../enums/box-state.enum'
 import { BoxCreationAdmission } from '../enums/box-creation-admission.enum'
-import { BoxConflictError } from '../errors/box-conflict.error'
+import { BoxConflictError, BoxJobSnapshotConflictError } from '../errors/box-conflict.error'
 import { BoxManager } from './box.manager'
 import { RunnerApiError } from '../errors/runner-api-error'
 import { BoxDestroyedEvent } from '../events/box-destroyed.event'
@@ -37,10 +37,12 @@ function makeManager(startFailure: Error) {
   const runnerService = { getRunnerApiVersion: jest.fn().mockResolvedValue('0') }
   const locks = {
     lock: jest.fn().mockResolvedValue(true),
+    getCode: jest.fn(),
     unlock: jest.fn(),
     releaseLease: jest.fn(),
     isLocked: jest.fn(),
   }
+  locks.getCode.mockImplementation(() => locks.lock.mock.lastCall[2])
   const manager = new BoxManager(
     boxRepository as never,
     runnerService as never,
@@ -217,7 +219,7 @@ describe('BoxManager sync errors', () => {
       creationAdmission: BoxCreationAdmission.ADMITTED,
     }
     boxRepository.findWithCheckpointState.mockResolvedValue({ box: live, checkpointState: null })
-    start.run.mockRejectedValueOnce(new BoxConflictError()).mockResolvedValueOnce(DONT_SYNC_AGAIN)
+    start.run.mockRejectedValueOnce(new BoxJobSnapshotConflictError()).mockResolvedValueOnce(DONT_SYNC_AGAIN)
     const event = new BoxCreatedEvent(committed as never, { checkpointState: null })
 
     await (manager as any).handleBoxCreatedEvent(event)
