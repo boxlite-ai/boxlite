@@ -43,10 +43,6 @@ info:
     - Optional idempotency keys for safe mutation retries
     - Opaque page-token pagination
     - Standard error model with typed error codes
-    - Body-parser failures on any operation with a request body: `400
-      invalid_argument` for malformed JSON, `413 invalid_argument` above the
-      parser limit, and `415 unsupported` for a charset or content encoding
-      the parser cannot read
 
     ## Vendor-agnostic routing — the `{prefix}` slot
 
@@ -455,7 +451,7 @@ paths:
         "404":
           $ref: "#/components/responses/NotFoundError"
         "408":
-          description: Checkpoint create accepted but still running; the error body includes boxId to query.
+          description: Hosted creation may continue after a 408 timeout. Query the Box by boxId before retrying.
           content:
             application/json:
               schema:
@@ -1223,9 +1219,6 @@ paths:
 
         The frame protocol, single-attach rule and keepalive are identical to
         [`attachExecution`](#operation/attachExecution).
-
-        Hosted refusals before the upgrade use `ErrorResponse` and repeat
-        `code` in `X-BoxLite-Error-Code` for clients that cannot read the body.
       tags: [Execution]
       parameters:
         - name: stdin
@@ -1265,12 +1258,8 @@ paths:
           $ref: "#/components/responses/GoneError"
         "500":
           $ref: "#/components/responses/InternalServerError"
-        "502":
-          $ref: "#/components/responses/BadGatewayError"
         "503":
           $ref: "#/components/responses/ServiceUnavailableError"
-        "504":
-          $ref: "#/components/responses/GatewayTimeoutError"
 
   /{prefix}/boxes/{box_id}/executions/{exec_id}/attach:
     parameters:
@@ -2860,12 +2849,11 @@ components:
         operation in capabilities.idempotency_operations replay the original
         successful status, body, Content-Type and Location for the same caller,
         key and business input. Retention is PT24H from first use, without extension.
-        Concurrent attempts return 409 idempotency_in_progress. Changed input
-        returns 409 idempotency_request_mismatch. If the original outcome is
-        unknown, the API returns idempotency_outcome_unknown with 503 for a
-        confirmed platform failure or corrupt replay record, and 422 otherwise.
-        In either case, the original write may have succeeded. Do not automatically
-        repeat it with a new key. Missing, expired or lost records end the guarantee.
+        Concurrent attempts return 409 idempotency_in_progress; changed input
+        returns 409 idempotency_request_mismatch. An unknown outcome returns
+        idempotency_outcome_unknown (503 for a confirmed platform failure or
+        corrupt replay record, otherwise 422). The write may have succeeded.
+        Do not retry with a new key. Missing, expired or lost records end the guarantee.
         Omission preserves the operation's ordinary behavior and sends no header.
         This header does not declare support in boxlite serve or the reference
         server; inspect GET /v1/config on the target deployment first.
@@ -3061,7 +3049,7 @@ components:
             $ref: "#/components/schemas/ErrorResponse"
 
     UnprocessableEntityError:
-      description: Request understood but cannot be processed. Hosted keyed writes that cannot confirm the original outcome and cannot prove a platform cause keep idempotency_outcome_unknown here; a platform-caused unknown outcome is answered 503.
+      description: Request understood but cannot be processed. Hosted writes retain 422 idempotency_outcome_unknown for compatibility when no platform cause is confirmed.
       content:
         application/json:
           schema:
@@ -3091,14 +3079,14 @@ components:
             $ref: "#/components/schemas/ErrorResponse"
 
     RequestTimeoutError:
-      description: The operation did not reach its target state before the timeout
+      description: The operation timed out. Hosted Box readiness waits use 408 for compatibility even when the request was fully received.
       content:
         application/json:
           schema:
             $ref: "#/components/schemas/ErrorResponse"
 
     ResourceExhaustedError:
-      description: The organization has reached its plan's non-finalized Box limit
+      description: A rate limit or resource quota was reached. A full Box disk or organization quota may require freeing capacity before retrying.
       content:
         application/json:
           schema:
@@ -3112,10 +3100,10 @@ components:
             code: resource_exhausted
 
     ServiceUnavailableError:
-      description: A required backend service is not configured or available. Hosted keyed writes return idempotency_storage_unavailable if reserving the key fails before dispatch, and idempotency_outcome_unknown when a platform failure left the original outcome unknown.
+      description: A backend is unavailable. Hosted writes report idempotency_storage_unavailable if key reservation fails or idempotency_outcome_unknown if a platform failure prevents verification.
       headers:
         Retry-After:
-          description: Seconds to wait before retrying, when the failure is temporary
+          description: Optional delay in seconds for temporary failures. Omitted for idempotency_outcome_unknown.
           schema:
             type: integer
             minimum: 1
@@ -3126,7 +3114,7 @@ components:
             $ref: "#/components/schemas/ErrorResponse"
 
     GoneError:
-      description: The session that owned this resource was reaped and will not return. `code` is session_reaped; start a new session.
+      description: The session was reaped (`session_reaped`). Start a new session.
       content:
         application/json:
           schema:
@@ -3140,30 +3128,18 @@ components:
             $ref: "#/components/schemas/ErrorResponse"
 
     InternalServerError:
-      description: The server failed for a reason this request did not cause. `code` is internal, or config_error when a server setting is wrong.
+      description: Internal server failure. Hosted responses use `internal` for unexpected errors.
       content:
         application/json:
           schema:
             $ref: "#/components/schemas/ErrorResponse"
-          example:
-            error:
-              message: "An unexpected error occurred."
-              type: InternalError
-              code: internal
-              request_id: req_01HZK4TNRPQSXYZ8WM6NCVT9R5
 
     BadGatewayError:
-      description: A service the server depends on answered invalidly or could not be reached. `code` is upstream_unavailable.
+      description: The upstream service was unreachable or returned an invalid response (`upstream_unavailable`).
       content:
         application/json:
           schema:
             $ref: "#/components/schemas/ErrorResponse"
-          example:
-            error:
-              message: "runner unavailable"
-              type: UpstreamUnavailableError
-              code: upstream_unavailable
-              request_id: req_01HZK4TNRPQSXYZ8WM6NCVT9R5
 
     GatewayTimeoutError:
       description: A service the server depended on did not answer in time. `code` is timeout.
@@ -3602,14 +3578,10 @@ components:
         code:
           type: string
           description: |
-            Hosted APIs return a machine-readable reason here. Handle unknown
-            values using the HTTP status. Registration can return `invalid_email`
-            (400), `registration_required`, `email_required` or `disposable_email`
-            (403), `invalid_referral_code` (422) or `referral_unavailable` (503).
-            Keyed writes can return `idempotency_request_mismatch` or
-            `idempotency_in_progress` (409), `idempotency_storage_unavailable`
-            (503) or `idempotency_outcome_unknown` (422 or 503). An unknown
-            outcome has no Retry-After and the write may have taken effect.
+            Hosted error code. Fall back to HTTP status for unknown codes.
+            First-time JWT registration can return `invalid_email` (400),
+            `registration_required`, `email_required` or `disposable_email` (403),
+            `invalid_referral_code` (422) or `referral_unavailable` (503).
         boxId:
           type: string
           description: Hosted Box identifier for a failed operation.
