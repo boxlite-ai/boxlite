@@ -7,7 +7,7 @@ use std::{
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::Path,
     rc::Rc,
-    sync::{Mutex, mpsc},
+    sync::{Arc, Mutex, mpsc},
     thread::{self, ThreadId},
     time::Duration,
 };
@@ -15,9 +15,14 @@ use std::{
 use super::{image::Header, state::MachineState};
 use crate::{
     ControlReason, Error, Vm, VmControl, VmExit, VmStatus,
+    bus::{BusDevice, DeviceSnapshot, SnapshotSupport},
     events::EventLoop,
     lifecycle::Lifecycle,
     mock_vm::{MockHandle, MockVcpu, MockVm},
+    virtio::{
+        ActivationContext, DeviceError, DeviceEvent, DeviceSpec, FeatureError, VirtioDevice,
+        mmio::{self, Slot},
+    },
 };
 use boxlite_hypervisor::{
     IoCompletion, MemoryRegion, Vcpu, VcpuExit, X86BootRegisters, X86IrqchipState, X86Vcpu,
@@ -1186,4 +1191,231 @@ fn kvm_export_after_split_mmio_pause() {
             assert_eq!(driver.join().unwrap().unwrap(), VmExit::StopRequested);
         });
     }
+}
+
+#[derive(Clone)]
+struct RecordingBusDevice {
+    events: Arc<Mutex<Vec<&'static str>>>,
+    fail_pause: bool,
+}
+
+impl BusDevice for RecordingBusDevice {
+    fn read(&mut self, _: u64, _: &mut [u8]) {}
+    fn write(&mut self, _: u64, _: &[u8]) {}
+
+    fn snapshot_support(&self) -> SnapshotSupport {
+        SnapshotSupport::Stopped
+    }
+
+    fn pause(&mut self) -> crate::Result<()> {
+        self.events.lock().unwrap().push("bus_pause");
+        if self.fail_pause {
+            return Err(Error::Snapshot(io::Error::other("injected pause failure")));
+        }
+        Ok(())
+    }
+
+    fn resume(&mut self) -> crate::Result<()> {
+        self.events.lock().unwrap().push("bus_resume");
+        Ok(())
+    }
+
+    fn save_state(&self) -> crate::Result<DeviceSnapshot> {
+        self.events.lock().unwrap().push("bus_save");
+        Ok(DeviceSnapshot {
+            format: 0x5445_5354,
+            version: 1,
+            payload: vec![1, 2, 3, 4],
+        })
+    }
+
+    fn restore_state(&mut self, _: DeviceSnapshot) -> crate::Result<()> {
+        Ok(())
+    }
+}
+
+struct StoppedVirtioDevice {
+    spec: DeviceSpec,
+}
+
+impl StoppedVirtioDevice {
+    fn new() -> Self {
+        Self {
+            spec: DeviceSpec {
+                name: "virtio-test",
+                device_id: 2,
+                features: 0,
+                config_len: 0,
+                queue_max: &[8],
+                snapshot: SnapshotSupport::Stopped,
+            },
+        }
+    }
+}
+
+impl VirtioDevice for StoppedVirtioDevice {
+    fn spec(&self) -> &DeviceSpec {
+        &self.spec
+    }
+
+    fn set_features(&mut self, _: u64) -> Result<(), FeatureError> {
+        Ok(())
+    }
+
+    fn read_config(&mut self, _: u64, _: &mut [u8]) -> Result<(), DeviceError> {
+        Ok(())
+    }
+
+    fn write_config(&mut self, _: u64, _: &[u8]) -> Result<(), DeviceError> {
+        Ok(())
+    }
+
+    fn activate(&mut self, _: ActivationContext) -> Result<(), DeviceError> {
+        Ok(())
+    }
+
+    fn on_event(&mut self, _: DeviceEvent) -> Result<(), DeviceError> {
+        Ok(())
+    }
+
+    fn reset(&mut self) -> Result<(), DeviceError> {
+        Ok(())
+    }
+}
+
+#[test]
+fn stopped_device_vm_pauses_exports_and_resumes_in_order() {
+    let (backend, releases, _observed) = backend(false, false);
+    for release in releases {
+        release.send(()).unwrap();
+    }
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let dir = tempfile::tempdir().unwrap();
+    let state_path = dir.path().join("state");
+    let memory_path = dir.path().join("memory");
+    let vm = Vm::with_backend(
+        config(),
+        || Ok(backend),
+        |ram, _| {
+            ram.boot_memory()
+                .write_slice(b"guest RAM", GuestAddress(0))
+                .unwrap();
+            Ok(X86BootRegisters::default())
+        },
+        |chipset, ctx| {
+            mmio::add_device(
+                chipset,
+                &ctx,
+                "virtio-test",
+                Slot {
+                    base: 0xd000_0000,
+                    gsi: 5,
+                },
+                Arc::new(Mutex::new(StoppedVirtioDevice::new())),
+            )?;
+            chipset.add("recording", |_| {
+                Ok(RecordingBusDevice {
+                    events: Arc::clone(&events),
+                    fail_pause: false,
+                })
+            })
+        },
+    )
+    .unwrap();
+
+    with_paused(vm, |control, _, _| {
+        assert_eq!(events.lock().unwrap().as_slice(), ["bus_pause"]);
+        control.export(&state_path, &memory_path).unwrap();
+        assert_eq!(events.lock().unwrap().as_slice(), ["bus_pause", "bus_save"]);
+
+        let memory = fs::read(&memory_path).unwrap();
+        let (_, state) = decode(&fs::read(&state_path).unwrap(), &memory);
+        assert_eq!(state.devices.len(), 2);
+        assert_eq!(state.devices[0].name, "virtio-test");
+        assert_eq!(state.devices[1].name, "recording");
+
+        control.resume().unwrap();
+        assert_eq!(control.status(), VmStatus::Running);
+        assert_eq!(
+            events.lock().unwrap().as_slice(),
+            ["bus_pause", "bus_save", "bus_resume"]
+        );
+    });
+}
+
+#[test]
+fn unsupported_device_rejects_pause_and_export_with_unsupported_device() {
+    struct UnsupportedDev;
+    impl BusDevice for UnsupportedDev {
+        fn read(&mut self, _: u64, _: &mut [u8]) {}
+        fn write(&mut self, _: u64, _: &[u8]) {}
+    }
+
+    let (backend, _, _) = backend(false, false);
+    let vm = Vm::with_backend(
+        config(),
+        || Ok(backend),
+        |_, _| Ok(X86BootRegisters::default()),
+        |chipset, _| chipset.add("unsupported", |_| Ok(UnsupportedDev)),
+    )
+    .unwrap();
+    let control = vm.control();
+    assert!(matches!(
+        control.request_pause(),
+        Err(Error::Control {
+            operation: "request_pause",
+            reason: ControlReason::UnsupportedDevice
+        })
+    ));
+    let dir = tempfile::tempdir().unwrap();
+    expect_export_error(
+        control.export(dir.path().join("s"), dir.path().join("m")),
+        ControlReason::UnsupportedDevice,
+    );
+}
+
+#[test]
+fn device_pause_failure_rolls_back_workers_and_terminates_wait_paused() {
+    let (backend, _, _) = backend(false, false);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let mut vm = Vm::with_backend(
+        config(),
+        || Ok(backend),
+        |_, _| Ok(X86BootRegisters::default()),
+        |chipset, ctx| {
+            mmio::add_device(
+                chipset,
+                &ctx,
+                "virtio-test",
+                Slot {
+                    base: 0xd000_0000,
+                    gsi: 5,
+                },
+                Arc::new(Mutex::new(StoppedVirtioDevice::new())),
+            )?;
+            chipset.add("failing-pause", |_| {
+                Ok(RecordingBusDevice {
+                    events: Arc::clone(&events),
+                    fail_pause: true,
+                })
+            })
+        },
+    )
+    .unwrap();
+    let control = vm.control();
+    control.request_pause().unwrap();
+    let (run_result, wait_result) = thread::scope(|scope| {
+        let waiter = scope.spawn(|| control.wait_paused(WAIT));
+        let run_result = vm.run();
+        (run_result, waiter.join().unwrap())
+    });
+    assert!(matches!(run_result, Err(Error::Snapshot(_))));
+    assert!(matches!(
+        wait_result,
+        Err(Error::Control {
+            operation: "wait_paused",
+            reason: ControlReason::TerminalOutcome
+        })
+    ));
+    assert_eq!(events.lock().unwrap().as_slice(), ["bus_pause"]);
 }

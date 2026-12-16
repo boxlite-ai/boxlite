@@ -592,13 +592,17 @@ impl ImageStore {
                 drop(flight);
                 // Only callers already waiting on this flight get its result.
                 if sender.receiver_count() != 0 {
-                    sender.send_replace(Some(clone_resolution(&result)));
+                    sender.send_replace(Some(result.clone()));
                 }
                 return result;
             }
 
             if receiver.changed().await.is_ok() {
-                return clone_resolution(receiver.borrow().as_ref().expect("flight completed"));
+                return receiver
+                    .borrow()
+                    .as_ref()
+                    .expect("flight completed")
+                    .clone();
             }
             // The leader was cancelled; join or start a fresh flight.
         }
@@ -2079,38 +2083,6 @@ struct ResolveFlight<'a> {
 impl Drop for ResolveFlight<'_> {
     fn drop(&mut self) {
         self.store.in_flight.lock().remove(self.key);
-    }
-}
-
-// BoxliteError is not Clone. Preserve its variant and message for waiters.
-fn clone_resolution(result: &BoxliteResult<ImageManifest>) -> BoxliteResult<ImageManifest> {
-    use BoxliteError::*;
-
-    match result {
-        Ok(manifest) => Ok(manifest.clone()),
-        Err(error) => Err(match error {
-            UnsupportedEngine => UnsupportedEngine,
-            Engine(s) => Engine(s.clone()),
-            Config(s) => Config(s.clone()),
-            Storage(s) => Storage(s.clone()),
-            Image(s) => Image(s.clone()),
-            Portal(s) => Portal(s.clone()),
-            Network(s) => Network(s.clone()),
-            Rpc(s) => Rpc(s.clone()),
-            RpcTransport(s) => RpcTransport(s.clone()),
-            Internal(s) => Internal(s.clone()),
-            Execution(s) => Execution(s.clone()),
-            Unsupported(s) => Unsupported(s.clone()),
-            NotFound(s) => NotFound(s.clone()),
-            AlreadyExists(s) => AlreadyExists(s.clone()),
-            InvalidState(s) => InvalidState(s.clone()),
-            Database(s) => Database(s.clone()),
-            MetadataError(s) => MetadataError(s.clone()),
-            InvalidArgument(s) => InvalidArgument(s.clone()),
-            Stopped(s) => Stopped(s.clone()),
-            ResourceExhausted(s) => ResourceExhausted(s.clone()),
-            SessionReaped(s) => SessionReaped(s.clone()),
-        }),
     }
 }
 

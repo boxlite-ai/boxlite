@@ -36,6 +36,7 @@ describe('API key inventory labels', () => {
     [['read:apps'], 'View Apps'],
     [['read:apps', 'write:apps'], 'Apps · 2 permissions'],
     [['delete:apps'], 'Delete Apps'],
+    [['write:webhooks'], 'Manage webhooks'],
     [['future:scope'], 'future:scope'],
     [['write:boxes', 'delete:boxes'], 'Boxes · 2 permissions'],
     [['write:boxes', 'read:volumes'], '2 permissions'],

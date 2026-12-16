@@ -39,6 +39,8 @@ const (
 	// disconnect; reattach is no longer possible — start a new exec.
 	// Server-side HTTP 410.
 	ErrSessionReaped ErrorCode = 21
+	// Hosted organization balance is insufficient for the operation.
+	ErrInsufficientBalance ErrorCode = 22
 )
 
 // Error is a typed error from the BoxLite runtime.

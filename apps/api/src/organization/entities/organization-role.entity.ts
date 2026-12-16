@@ -8,6 +8,7 @@ import { Column, CreateDateColumn, Entity, JoinColumn, ManyToMany, ManyToOne, Pr
 import { Organization } from './organization.entity'
 import { OrganizationUser } from './organization-user.entity'
 import {
+  ORGANIZATION_ROLE_PERMISSIONS,
   OrganizationResourcePermission,
   resourcePermissionColumnTransformer,
 } from '../enums/organization-resource-permission.enum'
@@ -26,7 +27,7 @@ export class OrganizationRole {
 
   @Column({
     type: 'enum',
-    enum: OrganizationResourcePermission,
+    enum: ORGANIZATION_ROLE_PERMISSIONS,
     transformer: resourcePermissionColumnTransformer,
     array: true,
   })

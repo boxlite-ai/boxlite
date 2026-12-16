@@ -1,21 +1,33 @@
 // Copyright 2026 BoxLite Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-use std::io;
+use std::{collections::HashSet, io};
 
 use boxlite_hypervisor::{X86VcpuState, X86VmState};
 use serde::{Deserialize, Serialize};
 
-use crate::{Error, Result, config::MAX_VCPUS};
+use super::image::MAX_MACHINE_STATE_LEN;
+use crate::{
+    Error, Result,
+    bus::NamedDeviceSnapshot,
+    config::MAX_VCPUS,
+    virtio::{fs::state::MAX_PAYLOAD_BYTES, mmio::MAX_MMIO_SNAPSHOT_PAYLOAD_LEN},
+};
 
 const CR0_PG: u64 = 1 << 31;
 const CR4_PAE: u64 = 1 << 5;
 const EFER_LMA: u64 = 1 << 10;
+const MAX_DEVICES: usize = 32;
+/// The largest device payload: the virtio-fs session bound plus the
+/// transport's envelope allowance.
+pub(super) const MAX_DEVICE_PAYLOAD_BYTES: usize =
+    MAX_PAYLOAD_BYTES + MAX_MMIO_SNAPSHOT_PAYLOAD_LEN;
 
 #[derive(Debug, Deserialize, Serialize)]
 pub(crate) struct MachineState {
     pub(crate) vcpus: Vec<VcpuRecord>,
     pub(crate) platform: X86VmState,
+    pub(crate) devices: Vec<NamedDeviceSnapshot>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -26,7 +38,15 @@ pub(crate) struct VcpuRecord {
 
 impl MachineState {
     pub(crate) fn encode(&self) -> Result<Vec<u8>> {
-        postcard::to_allocvec(self).map_err(|error| Error::Snapshot(std::io::Error::other(error)))
+        let bytes = postcard::to_allocvec(self)
+            .map_err(|error| Error::Snapshot(std::io::Error::other(error)))?;
+        if bytes.len() > MAX_MACHINE_STATE_LEN as usize {
+            return Err(Error::Snapshot(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "machine state exceeds the 32 MiB limit",
+            )));
+        }
+        Ok(bytes)
     }
 
     pub(crate) fn decode(bytes: &[u8], expected: u32) -> Result<Self> {
@@ -61,6 +81,21 @@ impl MachineState {
         }
         if state.platform.pit.is_none() {
             return Err(invalid("missing PIT state"));
+        }
+        if state.devices.len() > MAX_DEVICES {
+            return Err(invalid("too many device snapshots"));
+        }
+        let mut seen = HashSet::with_capacity(state.devices.len());
+        for entry in &state.devices {
+            if entry.name.is_empty() {
+                return Err(invalid("empty device snapshot name"));
+            }
+            if !seen.insert(entry.name.as_str()) {
+                return Err(invalid("duplicate device snapshot name"));
+            }
+            if entry.state.payload.len() > MAX_DEVICE_PAYLOAD_BYTES {
+                return Err(invalid("device snapshot payload exceeds limit"));
+            }
         }
         Ok(state)
     }

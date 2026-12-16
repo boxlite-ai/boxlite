@@ -1,3 +1,5 @@
+import { billingAdmission } from '../../box/services/billing-admission'
+import { assertDeploymentAllowed, balanceError, inDeployment, isBalanceError } from './billing'
 /** The deployment queue and runner: one queue per env, cancellation, CP-restart recovery, finishing a deployment as live or failed. */
 import type { AppRow, Deployment, DeploymentError, EnvRow, LogLine, Step } from './db'
 import { ACTIVE_STATUSES, now } from './db'
@@ -8,6 +10,7 @@ import type { SupervisorStatus } from './supervisor'
 import { deploymentView, logTail } from './views'
 import { runApply } from './orchestrator/apply'
 import { runDeploy } from './orchestrator/deploy'
+import { requiresBoxReplacement } from './resources/boxes'
 import { Cancelled, Job, StepFailure, type JobHost } from './orchestrator/job'
 import { rollbackProblem, runRollback } from './orchestrator/rollback'
 import { SupervisorLink } from './orchestrator/supervisor-link'
@@ -138,12 +141,18 @@ export class Orchestrator implements JobHost {
     const job = new Job(this.ctx, this, app, envId, dep, signal)
     let completion: Awaited<ReturnType<Orchestrator['finishLive']>>
     try {
+      const { manifest, admitted_replacement } = dep.request
+      const replacement =
+        dep.kind === 'deploy' &&
+        (admitted_replacement ?? (!!manifest && requiresBoxReplacement(env, manifest.runtime, manifest.volumes)))
+      if (!replacement) assertDeploymentAllowed(app.org_id, env, dep.kind)
       await store.updateDeployment(envId, number, {
         status: dep.kind === 'rollback' ? 'starting' : 'building',
         started_at: now(),
       })
       let release: number | null
-      if (dep.kind === 'deploy') release = await runDeploy(job, this.sv)
+      if (dep.kind === 'deploy')
+        release = await inDeployment(envId, app.org_id, replacement, () => runDeploy(job, this.sv))
       else if (dep.kind === 'apply') release = await runApply(job, this.sv)
       else release = await runRollback(job, this.sv)
       await job.step('live', async () => undefined)
@@ -156,7 +165,9 @@ export class Orchestrator implements JobHost {
       this.active.delete(envId)
     }
     this.ctx.bus.publish(depTopic(envId, number), completion)
-    if (completion.data.deployment.url) capturePreview(this.ctx, app.id, envId, number)
+    if (completion.data.deployment.url && !billingAdmission.isBlocked(app.org_id)) {
+      capturePreview(this.ctx, app.id, envId, number)
+    }
   }
 
   async isCancelled(envId: string, number: number): Promise<boolean> {
@@ -212,11 +223,13 @@ export class Orchestrator implements JobHost {
     if (!cancelled) {
       const step = err instanceof StepFailure ? err.step : (job.currentStep ?? 'deploy')
       const message = err instanceof Error ? err.message : String(err)
-      const tail =
-        err instanceof StepFailure && err.logTail?.length
+      const denied = isBalanceError(err instanceof StepFailure ? err.cause : err)
+      const tail = denied
+        ? []
+        : err instanceof StepFailure && err.logTail?.length
           ? err.logTail
           : await logTail(this.ctx, env, (await store.deployment(env.id, job.dep.number))!, 20)
-      error = { step, message, log_tail: tail }
+      error = { step, message, log_tail: tail, ...(denied ? { code: balanceError().code } : {}) }
       const details = err instanceof StepFailure && err.cause instanceof HttpError ? err.cause.details : undefined
       if (details && Array.isArray(details.errors))
         (error as DeploymentError & { errors?: unknown }).errors = details.errors

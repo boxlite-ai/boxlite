@@ -12,11 +12,13 @@ import { BoxRepository } from '../../repositories/box.repository'
 import { BoxState } from '../../enums/box-state.enum'
 import { getStateChangeLockKey } from '../../utils/lock-key.util'
 import { LockCode, RedisLockProvider } from '../../common/redis-lock.provider'
+import type { BoxStateRequest } from '../../events/box-state-updated.event'
 
 export const SYNC_AGAIN = 'sync-again'
 export const DONT_SYNC_AGAIN = 'dont-sync-again'
 export type SyncState = typeof SYNC_AGAIN | typeof DONT_SYNC_AGAIN
 export type BoxActionResult = { syncState: SyncState; runnerApiVersion?: string }
+export type BoxActionContext = { lockCode: LockCode; request?: BoxStateRequest }
 
 @Injectable()
 export abstract class BoxAction {
@@ -29,12 +31,12 @@ export abstract class BoxAction {
     protected readonly redisLockProvider: RedisLockProvider,
   ) {}
 
-  abstract run(box: Box, lockCode: LockCode): Promise<SyncState | BoxActionResult>
+  abstract run(box: Box, context: BoxActionContext): Promise<SyncState | BoxActionResult>
 
   protected async updateBoxState(
     box: Box,
     state: BoxState,
-    expectedLockCode: LockCode,
+    { lockCode, request }: BoxActionContext,
     runnerId?: string | null | undefined,
     errorReason?: string,
     daemonVersion?: string,
@@ -51,7 +53,7 @@ export abstract class BoxAction {
       return
     }
 
-    if (expectedLockCode.getCode() !== currentLockCode.getCode()) {
+    if (lockCode.getCode() !== currentLockCode.getCode()) {
       this.logger.warn(
         `lock code mismatch - state update action expired - skipping - boxId: ${box.id} - state: ${state}`,
       )
@@ -92,6 +94,6 @@ export abstract class BoxAction {
       updateData.recoverable = recoverable
     }
 
-    await this.boxRepository.update(box.id, { updateData, entity: box })
+    await this.boxRepository.update(box.id, { updateData, entity: box, cause: request?.causeFor(box) })
   }
 }

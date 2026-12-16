@@ -127,6 +127,7 @@ func TestCopyErrorsMapToTheirCanonicalHTTPClass(t *testing.T) {
 		{boxlite.ErrMetadata, http.StatusInternalServerError, "MetadataError", "metadata_error"},
 		{boxlite.ErrUnsupportedEngine, http.StatusBadRequest, "UnsupportedError", "unsupported"},
 		{boxlite.ErrResourceExhausted, http.StatusTooManyRequests, "ResourceExhaustedError", "resource_exhausted"},
+		{boxlite.ErrInsufficientBalance, http.StatusForbidden, "InsufficientBalanceError", "insufficient_balance"},
 		{boxlite.ErrSessionReaped, http.StatusGone, "SessionReapedError", "session_reaped"},
 	}
 

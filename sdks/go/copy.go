@@ -13,34 +13,6 @@ import (
 	"unsafe"
 )
 
-// RequireChunkedUploadGuest checks the live guest without starting a box.
-func (b *Box) RequireChunkedUploadGuest(ctx context.Context) error {
-	handle, unlock, err := b.acquire()
-	if err != nil {
-		return err
-	}
-	b.runtime.ensureDrainRunning()
-	ch := make(chan error, 1)
-	h := registerHandleForDispatch(cgo.NewHandle(ch))
-	var cerr C.CBoxliteError
-	code := C.boxlite_require_chunked_upload_guest(handle, C.cbCopy(), handleToPtr(h), &cerr)
-	unlock()
-	if code != C.Ok {
-		deleteHandleForDispatch(h)
-		return freeError(&cerr)
-	}
-	select {
-	case err := <-ch:
-		return err
-	case <-ctx.Done():
-		abandonAsyncErr(ch, h, b.runtime.closing)
-		return ctx.Err()
-	case <-b.runtime.closing:
-		abandonAsyncErr(ch, h, b.runtime.closing)
-		return ErrRuntimeClosed
-	}
-}
-
 // CopyInto copies a host file or directory into the box.
 //
 // A directory lands as docker cp lands it: it becomes a guestDst that does
@@ -288,16 +260,29 @@ func (b *Box) CopyInStream(ctx context.Context, guestDst string, r io.Reader, op
 		deleteHandleForDispatch(h)
 		return freeError(&cerr)
 	}
-	stopped := make(chan struct{})
-	stop := context.AfterFunc(ctx, func() {
-		C.boxlite_copy_in_cancel(stream)
-		close(stopped)
-	})
-	defer func() {
-		if !stop() {
-			<-stopped
-		} else if ctx.Err() != nil {
+	stopCancel := make(chan struct{})
+	cancelDone := make(chan struct{})
+	go func() {
+		defer close(cancelDone)
+		select {
+		case <-ctx.Done():
 			C.boxlite_copy_in_cancel(stream)
+		case <-b.runtime.closing:
+			C.boxlite_copy_in_cancel(stream)
+		case <-stopCancel:
+		}
+	}()
+	defer func() {
+		close(stopCancel)
+		<-cancelDone
+		if ctx.Err() != nil {
+			C.boxlite_copy_in_cancel(stream)
+		} else {
+			select {
+			case <-b.runtime.closing:
+				C.boxlite_copy_in_cancel(stream)
+			default:
+			}
 		}
 		C.boxlite_copy_in_free(stream)
 	}()
@@ -388,6 +373,12 @@ func (b *Box) CopyInStream(ctx context.Context, guestDst string, r io.Reader, op
 	if err := ctx.Err(); err != nil {
 		abandonAsyncErr(result, h, b.runtime.closing)
 		return err
+	}
+	select {
+	case <-b.runtime.closing:
+		abandonAsyncErr(result, h, b.runtime.closing)
+		return ErrRuntimeClosed
+	default:
 	}
 
 	if writeErr != nil && !consumerClosed {

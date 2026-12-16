@@ -666,6 +666,10 @@ impl WorkerRuntime for StuckRuntime {
 
     fn cancel_prepare(&self, _slot: SlotId) {}
 
+    fn pending_kicks(&self, _slot: SlotId) -> Result<u32, crate::virtio::SnapshotError> {
+        Err(crate::virtio::SnapshotError::Unsupported)
+    }
+
     fn shutdown(&self) -> Result<(), ShutdownError> {
         self.shutdowns.fetch_add(1, Ordering::SeqCst);
         Err(ShutdownError::Join(io::Error::from(
@@ -1883,7 +1887,11 @@ fn dropping_vm_closes_disk_control_senders_while_stop_handle_remains() {
                     .register(source.as_source(), Token(index), Interest::READABLE)
                     .unwrap();
                 sources.push(source);
-                let device = Arc::new(Mutex::new(VirtioBlk::new(Box::new(backend), controls)));
+                let device = Arc::new(Mutex::new(VirtioBlk::new(
+                    disk.block_id.clone(),
+                    Box::new(backend),
+                    controls,
+                )));
                 mmio::add_device(
                     chipset,
                     &ctx,

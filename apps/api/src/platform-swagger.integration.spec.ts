@@ -96,7 +96,11 @@ describe('platform Swagger HTTP endpoints', () => {
     }
     for (const [, ref] of JSON.stringify(document).matchAll(/"\$ref":"([^"]+)"/g)) {
       expect(ref).toMatch(/^#\//)
-      expect(document).toHaveProperty(ref.slice(2).split('/'))
+      const path = ref
+        .slice(2)
+        .split('/')
+        .map((token) => token.replaceAll('~1', '/').replaceAll('~0', '~'))
+      expect(document).toHaveProperty(path)
     }
   })
 

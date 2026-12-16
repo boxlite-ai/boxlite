@@ -63,6 +63,47 @@ for (const home of ['aws', 'gcp'] as const) {
   }
 }
 
+// The create-path switches a managed stage can pull back after the defaults
+// turned on (c8dede8a0): every key forwards when the store holds it and stays
+// absent when it does not, which is what makes the store the rollback lever
+// for flags the API itself defaults to enabled.
+for (const key of [
+  'RUNNER_DIRECT_CREATE_ENABLED',
+  'BOX_CREATION_QUOTA_REDIS_ENABLED',
+  'BOX_CREATION_SPECULATIVE_CREATE_ENABLED',
+  'BOX_CREATION_SPECULATIVE_INFLIGHT_LIMIT',
+  'API_KEY_VALIDATION_CACHE_TTL_SECONDS',
+] as const) {
+  for (const value of [undefined, 'false', '120'] as const) {
+    test(`${key}=${value ?? '(unset)'} forwards through the stage API group`, () => {
+      const path = new URL('../../mstage.env.json', import.meta.url)
+      const declared = parseBase(path.pathname, readFileSync(path, 'utf8'))
+      const required = Object.fromEntries(
+        declared.envSelectGroup
+          .api!.filter((name) => !declared.envOptional.api!.includes(name))
+          .map((name) => [name, 'fixture']),
+      )
+      const selected = valuesOfGroup({
+        group: 'api',
+        groups: declared.envSelectGroup,
+        optional: declared.envOptional.api,
+        where: path.pathname,
+        values: { ...required, ...appSecretAddresses('aws'), ...(value === undefined ? {} : { [key]: value }) },
+      })
+      const { environment, secrets } = apiEnvironmentFrom({
+        environment: { ...base, ...selected },
+        declaration: { groups: declared.envSelectGroup, optional: declared.envOptional, where: path.pathname },
+        region: 'us-east-1',
+        stage: 'dev',
+        home: 'aws',
+      })
+      assert.equal(environment[key], value)
+      assert.equal(Object.hasOwn(environment, key), value !== undefined)
+      assert.equal(Object.hasOwn(secrets, key), false)
+    })
+  }
+}
+
 for (const home of ['aws', 'gcp'] as const) {
   test(`${home} sets Filestore support by cloud`, () => {
     // The runner reads the resolved server/export from its dispatch, so this
@@ -989,4 +1030,77 @@ test('a disk-expansion switch that is neither true nor false is refused at the d
   // strict equality, so a typo'd switch stays closed with nothing saying why.
   // Refused here, where the stage can still be told.
   assert.throws(() => assemble({ ...base, RUNNER_DISK_EXPANSION_ENABLED: 'True' }), /must be true or false/)
+})
+
+/*
+ * The aggressive pool warmup holds every connection up to the API's ceiling,
+ * so it follows the traffic-bearing stages. The API cannot tell stages apart
+ * (every deployed stage reports ENVIRONMENT=production), which is why the
+ * default is decided here rather than at the service's boot.
+ */
+test('the aggressive pool warmup defaults on for stage and prod and off everywhere else', () => {
+  for (const [stage, expected] of [
+    ['dev', 'false'],
+    ['dev2', 'false'],
+    ['stage', 'true'],
+    ['prod', 'true'],
+  ] as const) {
+    const { environment } = apiEnvironmentFrom({
+      environment: base,
+      declaration: groups([]),
+      region: 'us-east-1',
+      stage,
+      home: 'aws',
+    })
+    assert.equal(environment.DB_POOL_AGGRESSIVE_WARMUP_ENABLED, expected, stage)
+  }
+})
+
+test('a stage overrides the aggressive pool warmup default in either direction', () => {
+  const deliver = (stage: string, value: string) =>
+    apiEnvironmentFrom({
+      environment: { ...base, DB_POOL_AGGRESSIVE_WARMUP_ENABLED: value },
+      declaration: groups([]),
+      region: 'us-east-1',
+      stage,
+      home: 'gcp',
+    }).environment.DB_POOL_AGGRESSIVE_WARMUP_ENABLED
+
+  assert.equal(deliver('prod', 'false'), 'false')
+  assert.equal(deliver('dev', 'true'), 'true')
+  // Read as off forever if it passed through: the API compares strict equality.
+  assert.throws(() => deliver('stage', 'True'), /DB_POOL_AGGRESSIVE_WARMUP_ENABLED must be true or false/)
+})
+
+/*
+ * The store counts a key as present whatever it holds, so a blank switch does
+ * reach the deploy. Read through the real declaration, because the blank only
+ * wins when the group names the key and passes it on.
+ */
+test('a blank aggressive pool warmup switch counts as unset and keeps the stage default', () => {
+  const path = new URL('../../mstage.env.json', import.meta.url)
+  const declared = parseBase(path.pathname, readFileSync(path, 'utf8'))
+  const required = Object.fromEntries(
+    declared.envSelectGroup
+      .api!.filter((name) => !declared.envOptional.api!.includes(name))
+      .map((name) => [name, 'fixture']),
+  )
+  for (const home of ['aws', 'gcp'] as const) {
+    const selected = valuesOfGroup({
+      group: 'api',
+      groups: declared.envSelectGroup,
+      optional: declared.envOptional.api,
+      where: path.pathname,
+      values: { ...required, ...appSecretAddresses(home), DB_POOL_AGGRESSIVE_WARMUP_ENABLED: '' },
+    })
+    const { environment } = apiEnvironmentFrom({
+      environment: { ...base, ...selected },
+      declaration: { groups: declared.envSelectGroup, optional: declared.envOptional, where: path.pathname },
+      region: home === 'aws' ? 'us-east-1' : 'us-east1',
+      stage: 'prod',
+      home,
+    })
+
+    assert.equal(environment.DB_POOL_AGGRESSIVE_WARMUP_ENABLED, 'true', home)
+  }
 })

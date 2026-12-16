@@ -5,16 +5,22 @@
 
 import { Reflector } from '@nestjs/core'
 import { GUARDS_METADATA } from '@nestjs/common/constants'
+import { ConflictException } from '@nestjs/common'
 import { BoxController } from './box.controller'
+import { BoxService } from '../services/box.service'
+import { BoxCreationAdmission } from '../enums/box-creation-admission.enum'
 import { BoxAccessGuard } from '../guards/box-access.guard'
 import { AttachTicketService } from '../services/attach-ticket.service'
+import { billingAdmission } from '../services/billing-admission'
 import { RequiredOrganizationResourcePermissions } from '../../organization/decorators/required-organization-resource-permissions.decorator'
 import { OrganizationResourcePermission } from '../../organization/enums/organization-resource-permission.enum'
+import { AUDIT_TARGET_ID } from '../../audit/decorators/audit.decorator'
 
 /** The two Redis calls `AttachTicketService` makes, over a map. */
 function fakeRedis() {
   const store = new Map<string, string>()
   return {
+    store,
     set: async (key: string, value: string) => (store.set(key, value), 'OK'),
     getdel: async (key: string) => {
       const value = store.get(key) ?? null
@@ -25,12 +31,24 @@ function fakeRedis() {
 }
 
 function makeController() {
-  const boxService = { findOneByIdOrName: jest.fn().mockResolvedValue({ id: 'box-uuid' }) }
+  // The real admission guard, so issuance exercises the controller↔service
+  // contract the attach upgrade then relies on.
+  const boxService = {
+    findOneByIdOrName: jest
+      .fn()
+      .mockResolvedValue({ id: 'box-uuid', organizationId: 'org-1', creationAdmission: BoxCreationAdmission.ADMITTED }),
+    assertCommerciallyAdmitted: BoxService.prototype.assertCommerciallyAdmitted,
+  }
   // The constructor subscribes to box events on a duplicate connection.
-  const redis = { duplicate: () => ({ subscribe: jest.fn(), on: jest.fn() }) }
-  const attachTickets = new AttachTicketService(fakeRedis() as never)
-  const controller = new BoxController({} as never, boxService as never, redis as never, attachTickets)
-  return { controller, boxService, attachTickets }
+  const redis = fakeRedis()
+  const attachTickets = new AttachTicketService(redis as never)
+  const controller = new BoxController(
+    {} as never,
+    boxService as never,
+    { duplicate: () => ({ subscribe: jest.fn(), on: jest.fn() }) } as never,
+    attachTickets,
+  )
+  return { controller, boxService, attachTickets, store: redis.store }
 }
 
 describe('BoxController.createAttachTicket', () => {
@@ -53,12 +71,29 @@ describe('BoxController.createAttachTicket', () => {
 
     expect(boxService.findOneByIdOrName).toHaveBeenCalledWith('my-box', 'org-1')
     expect(issued.expiresIn).toBe(30)
+    expect(issued).not.toHaveProperty('attachError')
     await expect(attachTickets.consume(issued.ticket)).resolves.toEqual({
       userId: 'user-1',
       organizationId: 'org-1',
       boxId: 'box-uuid',
       execId: 'exec-1',
     })
+  })
+
+  it('returns a usable ticket with the current billing reason when attach is blocked', async () => {
+    const { controller, attachTickets } = makeController()
+    const caller = { userId: 'user-1', organizationId: 'org-1' } as never
+    billingAdmission.replace(['org-1'])
+    try {
+      const issued = await controller.createAttachTicket(caller, 'my-box', { executionId: 'exec-1' })
+      expect(issued.attachError).toEqual({
+        code: 'insufficient_balance',
+        message: 'Insufficient balance. Top up your organization to continue.',
+      })
+      await expect(attachTickets.consume(issued.ticket)).resolves.toMatchObject({ boxId: 'box-uuid', execId: 'exec-1' })
+    } finally {
+      billingAdmission.replace([])
+    }
   })
 
   // So the attach is judged by the key's permissions, and refused once the
@@ -70,5 +105,42 @@ describe('BoxController.createAttachTicket', () => {
     const issued = await controller.createAttachTicket(authContext, 'my-box', { executionId: 'exec-1' })
 
     await expect(attachTickets.consume(issued.ticket)).resolves.toMatchObject({ apiKeyHash: 'key-hash-1' })
+  })
+
+  // The attach upgrade refuses unadmitted Boxes, so issuing must refuse them
+  // first: no ticket is ever minted for pending or rejected rows — not even a
+  // billing-blocked one carrying an attachError, because the admission refusal
+  // precedes the billing gate.
+  it.each([BoxCreationAdmission.PENDING, BoxCreationAdmission.REJECTED])(
+    'refuses a ticket for a %s box with 409 and persists nothing',
+    async (creationAdmission) => {
+      const { controller, boxService, store } = makeController()
+      boxService.findOneByIdOrName.mockResolvedValue({ id: 'box-uuid', creationAdmission })
+      const authContext = { userId: 'user-1', organizationId: 'org-1' } as never
+      billingAdmission.replace(['org-1'])
+      try {
+        const attempt = controller.createAttachTicket(authContext, 'my-box', { executionId: 'exec-1' })
+
+        await expect(attempt).rejects.toBeInstanceOf(ConflictException)
+        await expect(attempt).rejects.toMatchObject({ status: 409 })
+        expect(store.size).toBe(0)
+      } finally {
+        billingAdmission.replace([])
+      }
+    },
+  )
+
+  // The audit error handler keeps whatever target the route resolved, so a
+  // refusal asked for by friendly name must be audited against the Box ID.
+  it('records the resolved Box ID before refusing an unadmitted box', async () => {
+    const { controller, boxService } = makeController()
+    boxService.findOneByIdOrName.mockResolvedValue({ id: 'box-uuid', creationAdmission: BoxCreationAdmission.PENDING })
+    const request = {} as never
+    const authContext = { userId: 'user-1', organizationId: 'org-1' } as never
+
+    await expect(
+      controller.createAttachTicket(authContext, 'my-box', { executionId: 'exec-1' }, request),
+    ).rejects.toMatchObject({ status: 409 })
+    expect(request[AUDIT_TARGET_ID]).toBe('box-uuid')
   })
 })

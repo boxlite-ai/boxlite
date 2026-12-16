@@ -4,12 +4,14 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DataSource } from 'typeorm'
+import { ListenerCredentials } from '../credentials'
 import { ExecutionScope } from '../execution/model'
 import { LeaseLost, StateConflict, StateCorrupt, StateDatabase } from '../state/database'
 import { PostgresStateDatabase, postgresStateTable } from '../state/postgres'
 import { SqliteStateDatabase } from '../state/sqlite'
 import { ExecutionLease, ListenerState } from '../state/store'
 import { ListenerInbox } from '../webhook'
+import { rejectQueuedJob } from '../scheduling'
 import { RepositoryScanQueue } from './queue'
 
 for (const backend of ['sqlite', 'postgres'] as const) {
@@ -156,6 +158,38 @@ for (const backend of ['sqlite', 'postgres'] as const) {
       expect(await state.read([unchanged.key, replaced.key])).toEqual([newer])
       await queue.publish(lastClaim, jobs.slice(0, 2), ['boxlite'])
       expect(await state.read([unchanged.key, replaced.key])).toEqual([newer])
+    })
+    it('settles an already queued job with its admission result across webhook and scan redelivery', async () => {
+      await sync()
+      const claim = await owner()
+      const queued = job()
+      await queue.publish(claim, [queued], ['boxlite'])
+      const [notice] = await state.read(['notice/1/55'])
+      const rejection = {
+        code: 'insufficient_balance',
+        message: 'Insufficient balance. Top up your organization to continue.',
+      }
+      await rejectQueuedJob(state, main, notice, rejection)
+      await queue.publish(claim, [queued], ['boxlite'])
+      const inbox = new ListenerInbox(state)
+      const hint = {
+        installationId: 1,
+        accountId: 7,
+        repositoryId: queued.repository,
+        job: { id: queued.job, runId: queued.run },
+      }
+      for (const status of ['queued', 'completed'] as const) {
+        await inbox.receive({
+          delivery: randomUUID(),
+          digest: 'a'.repeat(64),
+          event: 'workflow_job',
+          hint,
+          observation: { status, labels: queued.labels, runner: null },
+        })
+        expect(await state.read([notice.key])).toEqual([])
+        const [fact] = await state.read(['job-fact/1/55'])
+        expect(fact.payload).toMatchObject({ status, rejection })
+      }
     })
     it('keeps a delayed queued scan from restoring a job already completed by webhook', async () => {
       await sync()
@@ -389,6 +423,31 @@ for (const backend of ['sqlite', 'postgres'] as const) {
       expect(held.scope.installation.id).toBe(1)
       expect(pages.filter((page) => page.prefix === 'scan/due/').every((page) => page.limit === 16)).toBe(true)
       expect(pages.some((page) => page.prefix === '' || page.prefix === 'scope/')).toBe(false)
+    })
+    it('retires the original scan credential after a lost issued reply', async () => {
+      await sync()
+      const claim = await owner()
+      const port = queue.credentials(claim)
+      const provider = new ListenerCredentials(port, claim, 'scan/' + claim.id, {
+        kind: 'pat',
+        repository: claim.repository,
+        token: () => 'test-pat',
+      })
+      const lost = new Error('issued reply lost')
+      const commit = port.commit.bind(port)
+      jest
+        .spyOn(port, 'commit')
+        .mockImplementationOnce(commit)
+        .mockImplementationOnce(async (...args) => {
+          await commit(...args)
+          throw lost
+        })
+      const failure = await provider
+        .open({ kind: 'jobs', repository: claim.repository })
+        .catch((cause: unknown) => cause)
+      await provider.close()
+      expect(failure).toBe(lost)
+      expect(await state.scan(main, { prefix: 'credential/scan/' })).toEqual([])
     })
     it('can retire its original credential after lease expiry without deleting a replacement', async () => {
       await sync()

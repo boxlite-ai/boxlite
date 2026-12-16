@@ -10,7 +10,7 @@ use std::time::Duration;
 use boxlite_shared::{BoxTransport, BoxliteError, BoxliteResult};
 use hyper_util::rt::TokioIo;
 use tokio::net::UnixStream;
-use tokio::sync::OnceCell;
+use tokio::sync::Mutex;
 use tonic::transport::{Channel, Endpoint, Uri};
 use tower::service_fn;
 
@@ -23,7 +23,7 @@ const MAX_CONNECT_RETRY_DELAY: Duration = Duration::from_millis(100);
 #[derive(Clone)]
 pub struct Connection {
     transport: BoxTransport,
-    channel: Arc<OnceCell<Channel>>,
+    channel: Arc<Mutex<Option<Channel>>>,
 }
 
 impl Connection {
@@ -31,18 +31,25 @@ impl Connection {
     pub fn new(transport: BoxTransport) -> Self {
         Self {
             transport,
-            channel: Arc::new(OnceCell::new()),
+            channel: Arc::new(Mutex::new(None)),
         }
     }
 
     /// Get or establish the channel.
     pub async fn channel(&self) -> BoxliteResult<Channel> {
-        let channel = self
-            .channel
-            .get_or_try_init(|| async { connect_transport(&self.transport).await })
-            .await?;
+        let mut guard = self.channel.lock().await;
+        if let Some(ref channel) = *guard {
+            return Ok(channel.clone());
+        }
+        let channel = connect_transport(&self.transport).await?;
+        *guard = Some(channel.clone());
+        Ok(channel)
+    }
 
-        Ok(channel.clone())
+    /// Drop any cached channel so the next request establishes a fresh connection.
+    pub async fn reset(&self) {
+        let mut guard = self.channel.lock().await;
+        *guard = None;
     }
 }
 

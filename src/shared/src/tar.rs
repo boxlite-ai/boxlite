@@ -280,7 +280,7 @@ fn unpack_blocking(tar_path: &Path, dest: &Path, opts: &UnpackContext) -> Boxlit
     let mut tar_file = std::fs::File::open(tar_path).map_err(|e| {
         BoxliteError::Storage(format!("failed to open tar {}: {}", tar_path.display(), e))
     })?;
-    land(&mut tar_file, dest, opts, None, &|_| Ok(()), None)
+    land(&mut tar_file, dest, opts, None, &|_| Ok(()), None, None)
 }
 
 /// Extract a tar archive read from `reader` to `dest`, each entry where
@@ -294,6 +294,7 @@ fn extract_from_reader<R: Read>(
     owner: Option<&UnpackOwner>,
     refuse: &Refusal<'_>,
     mut report: Option<&mut UnpackReport>,
+    cancelled: Option<&AtomicBool>,
 ) -> BoxliteResult<()> {
     let mut landing = Landing::new(dest, opts.force_directory, (dest.exists(), dest.is_dir()));
     let mut archive = tar::Archive::new(reader);
@@ -383,7 +384,9 @@ fn extract_from_reader<R: Read>(
     }
     // A root landing as `dest` sorts last, so its mode comes last.
     directories.sort_by(|(_, a), (_, b)| b.name.cmp(&a.name));
+    check_unpack_cancelled(cancelled)?;
     for (mut dir, landed) in directories {
+        check_unpack_cancelled(cancelled)?;
         let target = if landed.name.as_os_str().is_empty() {
             dest.to_path_buf()
         } else {
@@ -417,8 +420,9 @@ fn land<R: Read>(
     owner: Option<&UnpackOwner>,
     refuse: &Refusal<'_>,
     report: Option<&mut UnpackReport>,
+    cancelled: Option<&AtomicBool>,
 ) -> BoxliteResult<()> {
-    extract_from_reader(&mut *reader, dest, opts, owner, refuse, report)?;
+    extract_from_reader(&mut *reader, dest, opts, owner, refuse, report, cancelled)?;
     // Extraction can finish before the byte stream ends: tar-rs stops at the
     // archive end marker. Drain the raw stream so a terminal producer error
     // cannot become success.
@@ -929,13 +933,24 @@ impl Drop for CancelUnpackOnDrop {
     }
 }
 
+fn unpack_cancelled_io_error() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::ConnectionAborted,
+        "archive extraction cancelled",
+    )
+}
+
+fn check_unpack_cancelled(cancelled: Option<&AtomicBool>) -> BoxliteResult<()> {
+    if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Err(copy_unpack_error(unpack_cancelled_io_error()));
+    }
+    Ok(())
+}
+
 impl PipeReader {
     fn check_cancelled(&self) -> io::Result<()> {
         if self.cancelled.load(Ordering::Acquire) {
-            return Err(io::Error::new(
-                io::ErrorKind::ConnectionAborted,
-                "archive extraction cancelled",
-            ));
+            return Err(unpack_cancelled_io_error());
         }
         Ok(())
     }
@@ -1029,6 +1044,7 @@ where
             })
             .transpose()
             .map_err(copy_unpack_error)?;
+        let cancel_flag = Arc::clone(&cancelled);
         let mut reader = PipeReader {
             rx,
             pending: None,
@@ -1042,6 +1058,7 @@ where
             owner.as_ref(),
             &refuse,
             Some(&mut report),
+            Some(&cancel_flag),
         )?;
         Ok(report)
     });
@@ -2042,6 +2059,7 @@ mod tests {
             &uc(false, true, true),
             None,
             &|_| Ok(()),
+            None,
             None,
         )
         .unwrap();

@@ -1,7 +1,7 @@
 // Copyright 2026 BoxLite Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Version 1 pairs a framed machine state file with a raw packed RAM file.
+//! Version 2 pairs a framed machine state file with a raw packed RAM file.
 
 use std::{
     fs::{File, OpenOptions},
@@ -16,7 +16,7 @@ use super::state::MachineState;
 use crate::{Error, Result, config::MAX_VCPUS, memory::GuestRam};
 
 pub(super) const MAGIC: &[u8; 8] = b"BXLVMST1";
-pub(super) const VERSION: u32 = 1;
+pub(super) const VERSION: u32 = 2;
 pub(super) const HEADER_LEN: usize = 32;
 pub(super) const CHUNK: usize = 1 << 20;
 // Bound allocation before decoding, with room for 64 vCPUs at the decoder's

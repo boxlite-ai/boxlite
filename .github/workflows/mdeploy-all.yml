@@ -44,8 +44,8 @@ on:
         description: Verified image and Runner digests used by dev
         value: ${{ jobs.resolve.outputs.registry_digests }}
       accepted_attempt:
-        description: Release deployment attempt that passed cloud acceptance
-        value: ${{ jobs.e2e.outputs.release_result == 'success' && jobs.plan.outputs.deployment_attempt || '' }}
+        description: Attempt that produced passing cloud acceptance evidence
+        value: ${{ jobs.e2e.outputs.release_result == 'success' && jobs.e2e.outputs.e2e_attempt || '' }}
       failure_job_id:
         description: Dev release E2E job for the failure evidence
         value: ${{ jobs.e2e.outputs.failure_job_id }}
@@ -55,6 +55,9 @@ on:
       deployment_attempt:
         description: Attempt that applied the dev release candidate
         value: ${{ jobs.plan.outputs.deployment_attempt }}
+      e2e_attempt:
+        description: Attempt that produced the release E2E evidence
+        value: ${{ jobs.e2e.outputs.e2e_attempt }}
       e2e_result:
         description: Dev cloud acceptance outcome for release failure reporting
         value: ${{ jobs.e2e.outputs.release_result }}
@@ -931,7 +934,7 @@ jobs:
     needs: [resolve, plan]
     if: >-
       ${{ !cancelled() && inputs.apply && inputs.release_sha && inputs.stage == 'dev'
-      && needs.plan.result == 'success' && needs.plan.outputs.deployment_attempt == github.run_attempt }}
+      && needs.plan.result == 'success' && needs.plan.outputs.deployment_attempt != '' }}
     permissions:
       contents: read
       actions: read

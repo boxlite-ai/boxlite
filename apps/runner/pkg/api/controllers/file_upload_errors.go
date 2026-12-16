@@ -26,7 +26,7 @@ var (
 const maxRetainedErrorBytes = 2048
 
 type uploadFailure struct {
-	class   copyErrorClass
+	class   sdkErrorClass
 	message string
 }
 
@@ -44,26 +44,26 @@ func retainUploadError(err error) error {
 	return uploadFailure{class: class, message: strings.Clone(message)}
 }
 
-func uploadErrorDetails(err error) (copyErrorClass, string) {
+func uploadErrorDetails(err error) (sdkErrorClass, string) {
 	var retained uploadFailure
 	if errors.As(err, &retained) {
 		return retained.class, retained.message
 	}
 	switch {
 	case errors.Is(err, errUploadBoxStopped):
-		return copyErrorClass{http.StatusConflict, "StoppedError", "box_stopped"}, err.Error()
+		return sdkErrorClass{http.StatusConflict, "StoppedError", "box_stopped"}, err.Error()
 	case errors.Is(err, errUploadOffset):
-		return copyErrorClass{http.StatusConflict, "ConflictError", "upload_offset_mismatch"}, err.Error()
+		return sdkErrorClass{http.StatusConflict, "ConflictError", "upload_offset_mismatch"}, err.Error()
 	case errors.Is(err, errUploadAppendBusy):
-		return copyErrorClass{http.StatusConflict, "ConflictError", "upload_append_in_progress"}, err.Error()
+		return sdkErrorClass{http.StatusConflict, "ConflictError", "upload_append_in_progress"}, err.Error()
 	case errors.Is(err, errUploadFinishing):
-		return copyErrorClass{http.StatusConflict, "ConflictError", "completion_in_progress"}, err.Error()
+		return sdkErrorClass{http.StatusConflict, "ConflictError", "completion_in_progress"}, err.Error()
 	case errors.Is(err, errUploadTotal):
-		return copyErrorClass{http.StatusConflict, "ConflictError", "upload_total_mismatch"}, err.Error()
+		return sdkErrorClass{http.StatusConflict, "ConflictError", "upload_total_mismatch"}, err.Error()
 	case errors.Is(err, errUploadState), errors.Is(err, errUploadCancelled):
-		return copyErrorClass{http.StatusConflict, "ConflictError", "upload_state_conflict"}, err.Error()
+		return sdkErrorClass{http.StatusConflict, "ConflictError", "upload_state_conflict"}, err.Error()
 	case errors.Is(err, errUploadTimeout), errors.Is(err, context.DeadlineExceeded):
-		return copyErrorClass{http.StatusGatewayTimeout, "TimeoutError", "upload_timeout"}, err.Error()
+		return sdkErrorClass{http.StatusGatewayTimeout, "TimeoutError", "upload_timeout"}, err.Error()
 	default:
 		return copyErrorDetails(err)
 	}

@@ -1,4 +1,6 @@
 import { CloudAppResources } from '../../cloud-app-resources'
+import { InsufficientBalanceError } from '../../../box/errors/insufficient-balance.error'
+import { billingAdmission } from '../../../box/services/billing-admission'
 import { DEFAULT_TIMING, type Ctx } from '../ctx'
 import { SUPERVISOR_PROTOCOL } from '../platform'
 import { Resources } from '../resources'
@@ -99,6 +101,23 @@ describe('App volume files through a private Box tunnel', () => {
   it('lists declared volumes without contacting the Box', async () => {
     const { request, upstream } = mountFixture()
     expect(await (await request(volumes)).json()).toEqual([volume])
+    expect(upstream).not.toHaveBeenCalled()
+  })
+
+  it('keeps a stopped Box asleep for blocked file access and preserves a denial returned by the wake', async () => {
+    const { request, startBox, upstream } = mountFixture('stopped')
+    const read = () => request(filePath('/report'))
+    billingAdmission.replace(['org'])
+    try {
+      expect((await read()).status).toBe(403)
+      expect(startBox).not.toHaveBeenCalled()
+    } finally {
+      billingAdmission.replace([])
+    }
+    startBox.mockRejectedValueOnce(new InsufficientBalanceError())
+    const denied = await read()
+    expect(denied.status).toBe(403)
+    expect(await denied.json()).toMatchObject({ error: { code: 'insufficient_balance' } })
     expect(upstream).not.toHaveBeenCalled()
   })
 
@@ -238,6 +257,24 @@ describe('App volume files through a private Box tunnel', () => {
     })
     expect(files.mock.calls[0]![0].redirect).toBe('manual')
     expect(upstream).toHaveBeenCalledTimes(2)
+  })
+
+  it.each([
+    ['header', new Response(null, { status: 403, headers: { 'X-BoxLite-Error-Code': 'insufficient_balance' } })],
+    [
+      'header and body',
+      new Response('forbidden', { status: 403, headers: { 'X-BoxLite-Error-Code': 'insufficient_balance' } }),
+    ],
+    ['JSON body', Response.json({ code: 'insufficient_balance' }, { status: 403 })],
+  ] as const)('returns the billing denial signalled by the file gateway via %s', async (_source, denial) => {
+    const { request, files, recordActivity } = mountFixture()
+    files.mockResolvedValueOnce(denial)
+    const response = await request(filePath('/upload.bin'), { method: 'PUT', body: contents })
+    expect(response.status).toBe(403)
+    expect(await response.json()).toMatchObject({
+      error: { code: 'insufficient_balance', message: 'Insufficient balance. Top up your organization to continue.' },
+    })
+    expect(recordActivity).not.toHaveBeenCalled()
   })
 
   it.each([

@@ -1,3 +1,4 @@
+import { billingAdmission } from './billing-admission'
 import { BoxSecretCleanup1796083200000 } from '../../migrations/pre-deploy/1796083200000-box-secret-cleanup-migration'
 import { SecretCredentialService } from './secret-credential.service'
 import { AddSecretCredential1794873600000 } from '../../migrations/pre-deploy/1794873600000-add-secret-credential-migration'
@@ -52,6 +53,8 @@ const schema = `checkpoint_api_${process.pid}_${randomUUID().replaceAll('-', '')
 const organizationId = randomUUID()
 const otherOrganizationId = randomUUID()
 
+// Export and recovery scenarios span several transactions on the integration database.
+jest.setTimeout(60_000)
 describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => {
   let dataSource: DataSource
   let checkpoints: Repository<Checkpoint>
@@ -70,7 +73,12 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
   const runnerSelection = { getRandomAvailableRunner: jest.fn() }
   const archiveStore = { remove: jest.fn() }
   let settings: { archivePrefix?: string; maxPerOrganization: number; enabled?: boolean; memoryEnabled?: boolean }
-  const cache = { invalidate: jest.fn() }
+  const cache = {
+    invalidate: jest.fn(),
+    invalidateAndWait: jest.fn().mockResolvedValue(undefined),
+    invalidateOrgId: jest.fn(),
+    invalidateAuthToken: jest.fn(),
+  }
   const jobNotifications: { visible: boolean; boxUnlocked: boolean }[] = []
   const uploadNotifications = { lpush: jest.fn() }
 
@@ -232,6 +240,24 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
     await boxes.save(box)
     return box
   }
+
+  it.each(['disk', 'full'] as const)(
+    'blocks a %s checkpoint without a job and preserves resource ownership',
+    async (kind) => {
+      settings.memoryEnabled = true
+      const box = await source()
+      billingAdmission.replace([organizationId])
+      try {
+        await expect(service.create(organizationId, box.id, undefined, kind)).rejects.toMatchObject({
+          response: { code: 'insufficient_balance' },
+        })
+        await expect(service.create(randomUUID(), box.id, undefined, kind)).rejects.toMatchObject({ status: 404 })
+        expect(await jobs.count()).toBe(0)
+      } finally {
+        billingAdmission.replace([])
+      }
+    },
+  )
 
   function archive(checkpoint: Checkpoint): CheckpointArchive {
     return {
@@ -433,6 +459,16 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
         )
         await receiver.handleJobCompletion(job)
         await receiver.reconcile()
+        expect(events.emit.mock.calls.filter(([name]) => name === BoxEvents.STATE_UPDATED)).toEqual([
+          [
+            BoxEvents.STATE_UPDATED,
+            expect.objectContaining({
+              oldState: BoxState.RESTORING,
+              newState: outcome === 'success' ? BoxState.STOPPED : BoxState.ERROR,
+              cause: { reason: outcome === 'success' ? 'checkpoint_restored' : 'checkpoint_import_failed' },
+            }),
+          ],
+        ])
         expect(observed.filter((event) => event['event.name'] === 'box.create')).toEqual([
           expect.objectContaining({
             'event.name': 'box.create',
@@ -999,6 +1035,14 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
     const deleted = await lifecycleService()
       .destroy(created.id, organizationId, Context.user())
       .then(withCheckpointState)
+    expect(events.emit).toHaveBeenCalledWith(
+      BoxEvents.STATE_UPDATED,
+      expect.objectContaining({
+        oldState: BoxState.RESTORING,
+        newState: BoxState.ERROR,
+        cause: { actorKind: 'user', reason: 'checkpoint_cancelled' },
+      }),
+    )
     expect(await credentials.consume(issued.token, created.runnerId)).toEqual({ active: false })
     expect(deleted).toMatchObject({
       desiredState: BoxDesiredState.DESTROYED,
@@ -1070,7 +1114,7 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
         })
       }),
     ).toBe(true)
-    expect(destroy.run).toHaveBeenCalledWith(expect.objectContaining({ id: target.id }), expect.anything())
+    expect(destroy.run).toHaveBeenCalledWith(expect.objectContaining({ id: target.id }), expect.anything(), false)
   })
 
   it('retains cancelled checkpoint targets until native destruction is confirmed', async () => {

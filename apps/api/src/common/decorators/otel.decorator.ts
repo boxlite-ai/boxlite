@@ -18,6 +18,7 @@ import {
 } from '@opentelemetry/api'
 import { applyDecorators } from '@nestjs/common'
 import { performance } from 'node:perf_hooks'
+import { requestTiming } from '../utils/request-timing.util'
 
 type ResponseInstrumentationResponse = {
   once(event: string, listener: (...args: any[]) => void): unknown
@@ -348,6 +349,7 @@ type RequestInstrumentationRequest = {
 }
 
 let serverRequestHistogram: Histogram | undefined
+let serverPreRouteHistogram: Histogram | undefined
 
 export function withRequestInstrumentation(
   request: RequestInstrumentationRequest,
@@ -356,24 +358,53 @@ export function withRequestInstrumentation(
 ): void {
   const method = request.method || 'GET'
   const parent = propagation.extract(ROOT_CONTEXT, request.headers)
+  const timing = requestTiming(request)
+  const preRouteDurationMs = Math.max(0, performance.now() - timing.monotonicStart)
   const span = getTracer().startSpan(
     method,
     {
       kind: SpanKind.SERVER,
+      startTime: timing.requestedAt,
       attributes: {
         'http.request.method': method,
+        'http.request.pre_route.duration_ms': preRouteDurationMs,
         'url.scheme': request.socket?.encrypted ? 'https' : 'http',
         ...(request.httpVersion ? { 'network.protocol.version': request.httpVersion } : {}),
       },
     },
     parent,
   )
+  // A child of the SERVER span: an unpropagated request must not emit two
+  // unrelated traceIds for the same connection.
+  const preRouteSpan = getTracer().startSpan(
+    'http.request_pre_route',
+    {
+      kind: SpanKind.INTERNAL,
+      startTime: timing.requestedAt,
+      attributes: {
+        'http.request.method': method,
+        'http.request.pre_route.duration_ms': preRouteDurationMs,
+      },
+    },
+    trace.setSpan(parent, span),
+  )
+  preRouteSpan.end()
   const histogram = (serverRequestHistogram ??= getMeter().createHistogram('http.server.request.duration', {
     description: 'Duration of inbound HTTP requests',
     unit: 's',
     advice: { explicitBucketBoundaries: [0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1, 2.5, 5, 7.5, 10] },
   }))
-  const startedAt = performance.now()
+  const preRouteHistogram = (serverPreRouteHistogram ??= getMeter().createHistogram('http.server.pre_route.duration', {
+    description: 'Duration from the Node request event to Express request instrumentation',
+    unit: 's',
+    advice: { explicitBucketBoundaries: [0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 1] },
+  }))
+  // Measured from the request's ingress stamp rather than this middleware's
+  // own start: the metric must cover Node→Express dispatch the way the SERVER
+  // span's startTime does, or pre-route latency vanishes from the histogram.
+  // When nothing stamped ingress, requestTiming answers this middleware's
+  // clock and the duration is unchanged.
+  const startedAt = timing.monotonicStart
   let finished = false
 
   const finish = (error?: unknown, disconnected = false) => {
@@ -412,11 +443,13 @@ export function withRequestInstrumentation(
       span.setStatus({ code: SpanStatusCode.OK })
     }
     span.end()
-    histogram.record((performance.now() - startedAt) / 1000, {
+    const metricAttributes = {
       'http.request.method': method,
       'url.scheme': request.socket?.encrypted ? 'https' : 'http',
       ...completionAttributes,
-    })
+    }
+    histogram.record((performance.now() - startedAt) / 1000, metricAttributes)
+    preRouteHistogram.record(preRouteDurationMs / 1000, metricAttributes)
   }
   const onFinish = () => finish()
   const onClose = () => finish(undefined, !response.writableFinished)

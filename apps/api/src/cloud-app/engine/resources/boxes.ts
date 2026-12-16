@@ -1,3 +1,4 @@
+import { assertProvisioningAllowed, bindReplacementTunnel, isBalanceError } from '../billing'
 /** An env's Box: create or replace it (image, size, volumes), its tunnel, waiting for its supervisor, and self-healing a Box that never boots. */
 import type { VolumeSpec } from '@boxlite-ai/cloud-app-shared'
 import { newBoxToken, sha256hex } from '../auth'
@@ -16,6 +17,19 @@ const SUPERVISOR_TIMEOUT = 'supervisor_timeout'
 const isSupervisorTimeout = (err: unknown) =>
   (err as { details?: { reason?: string } })?.details?.reason === SUPERVISOR_TIMEOUT
 
+type BoxRuntime = { image: string; size: string; volumes: VolumeSpec[] }
+
+export function requiresBoxReplacement(
+  env: EnvRow,
+  want: Pick<BoxRuntime, 'image' | 'size'>,
+  volumes: VolumeSpec[],
+): boolean {
+  return (
+    !!env.active_box_id &&
+    (env.box_image !== want.image || env.box_size !== want.size || (env.box_volumes ?? '') !== volumeKey(volumes))
+  )
+}
+
 export class BoxProvisioner {
   constructor(
     private readonly ctx: Omit<Ctx, 'resources' | 'orchestrator' | 'scheduler'>,
@@ -30,7 +44,7 @@ export class BoxProvisioner {
   async ensureBox(
     app: AppRow,
     envId: string,
-    want: { image: string; size: string; volumes: VolumeSpec[] },
+    want: BoxRuntime,
     deployment: number,
     log: Logger,
     signal?: AbortSignal,
@@ -49,6 +63,7 @@ export class BoxProvisioner {
         `Box ${env.active_box_id} never started its supervisor (it usually means the Box has no outbound network); replacing it with a new Box`,
       )
       signal?.throwIfAborted()
+      assertProvisioningAllowed(app.org_id, envId)
       await this.ctx.boxlite
         .deleteBox(env.active_box_id)
         .catch((e) => log(`deleting Box ${env.active_box_id} failed (ignored): ${(e as Error).message}`))
@@ -60,7 +75,7 @@ export class BoxProvisioner {
   private async ensureBoxOnce(
     app: AppRow,
     envId: string,
-    want: { image: string; size: string; volumes: VolumeSpec[] },
+    want: BoxRuntime,
     deployment: number,
     log: Logger,
     retrying: boolean,
@@ -70,18 +85,20 @@ export class BoxProvisioner {
     let env = (await store.envById(envId))!
     const volumes = volumeKey(want.volumes)
     let box = env.active_box_id ? await boxlite.getBox(env.active_box_id) : null
+    let mounts: Awaited<ReturnType<typeof volumeMounts>> | undefined
     let replacing = false
+    assertProvisioningAllowed(app.org_id, envId)
     if (env.active_box_id && !box) {
       log(`Box ${env.active_box_id} no longer exists; creating a new one`)
       replacing = true
-    } else if (
-      box &&
-      (env.box_image !== want.image || env.box_size !== want.size || (env.box_volumes ?? '') !== volumes)
-    ) {
+    } else if (box && requiresBoxReplacement(env, want, want.volumes)) {
       log(
         `runtime changed (image ${env.box_image}→${want.image}, size ${env.box_size}→${want.size}, volumes [${env.box_volumes ?? ''}]→[${volumes}]); replacing Box ${box.id}`,
       )
       signal?.throwIfAborted()
+      if (want.volumes.length) mounts = await volumeMounts(this.ctx, app, env, want.volumes, log, signal)
+      signal?.throwIfAborted()
+      assertProvisioningAllowed(app.org_id, envId)
       await boxlite.deleteBox(box.id)
       box = null
       replacing = true
@@ -99,7 +116,7 @@ export class BoxProvisioner {
           now(),
         )
       })
-      const mounts = want.volumes.length ? await volumeMounts(this.ctx, app, env, want.volumes, log, signal) : []
+      mounts ??= want.volumes.length ? await volumeMounts(this.ctx, app, env, want.volumes, log, signal) : []
       // A distinct name also identifies which deployment replaced the previous runtime.
       const name = retrying
         ? `app-${app.name}-${env.name}-${deployment}-r`
@@ -108,6 +125,7 @@ export class BoxProvisioner {
           : `app-${app.name}-${env.name}`
       log(`creating Box ${name} (${want.image}, ${size.cpus} CPU / ${size.memory_mib} MiB)`)
       signal?.throwIfAborted()
+      assertProvisioningAllowed(app.org_id, envId)
       box = await boxlite.createBox(
         {
           name,
@@ -143,7 +161,8 @@ export class BoxProvisioner {
     } else if (box.status === 'stopped') {
       log(`starting Box ${box.id}`)
       signal?.throwIfAborted()
-      await boxlite.startBox(box.id)
+      assertProvisioningAllowed(app.org_id, envId)
+      await boxlite.startBox(box.id, envId)
       this.waker.noteWake(box.id)
     }
 
@@ -163,6 +182,8 @@ export class BoxProvisioner {
       await store.updateEnv(env.id, { box_url: uri })
       env = (await store.envById(envId))!
     }
+    bindReplacementTunnel(envId, env.box_url!)
+    assertProvisioningAllowed(app.org_id, envId)
     await this.waitForSupervisor(env, log, signal)
     return (await store.envById(envId))!
   }
@@ -191,6 +212,7 @@ export class BoxProvisioner {
         version =
           (await supervisor.health(env.box_url!, env.control_secret, probeSignal)).version ?? SUPERVISOR_PROTOCOL
       } catch (err) {
+        if (isBalanceError(err)) throw err
         lastErr = (err as Error).message
       }
       signal?.throwIfAborted()

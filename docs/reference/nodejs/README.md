@@ -204,7 +204,7 @@ Configuration options for creating a box.
 |-------|------|---------|-------------|
 | `image` | `string` | - | OCI image URI |
 | `rootfsPath` | `string` | - | Pre-prepared rootfs directory (alternative to image) |
-| `cpus` | `number` | `1` | CPU allocation (0.125–16, step 0.001); fractional values require a Linux execution host; see [resource limits](../../guides/resource-limits.md#fractional-cpus-linux) |
+| `cpus` | `number` | `1` | CPU allocation (0.125–16, step 0.001); fractional values require a Linux execution host with the jailer enabled; see [resource limits](../../guides/resource-limits.md#cpu-configuration) |
 | `memoryMib` | `number` | `512` | Memory limit in MiB |
 | `diskSizeGb` | `number` | - | Container disk size in GB, never smaller than the image |
 | `workingDir` | `string` | `"/root"` | Working directory inside container |
@@ -284,10 +284,9 @@ volumes: [
 ];
 ```
 
-`subPath` promotes a managed mount to the typed mount contract and requires the
-server to advertise `typed_mounts_enabled`; read-only managed mounts require
-`volume_read_only_enabled`. An empty `subPath` is rejected rather than treated
-as whole-volume.
+`subPath` promotes a managed mount to the typed mount contract; read-only
+managed mounts are supported on every deployment. An empty `subPath` is rejected
+rather than treated as whole-volume.
 
 Setting both origins, or neither, is rejected. Host bind mounts are
 local-runtime only; a REST runtime refuses them.

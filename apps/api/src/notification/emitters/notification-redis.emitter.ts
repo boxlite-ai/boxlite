@@ -8,6 +8,7 @@ import { Emitter } from '@socket.io/redis-emitter'
 import { InjectRedis } from '@nestjs-modules/ioredis'
 import Redis from 'ioredis'
 import { NotificationEmitter } from '../gateways/notification-emitter.abstract'
+import { SOCKET_IO_REDIS_CLIENT_OPTIONS } from '../gateways/socket-io-redis-options'
 import { BoxDto } from '../../box/dto/box.dto'
 import { BoxState } from '../../box/enums/box-state.enum'
 import { BoxDesiredState } from '../../box/enums/box-desired-state.enum'
@@ -29,7 +30,13 @@ export class NotificationRedisEmitter extends NotificationEmitter implements OnM
   }
 
   onModuleInit() {
-    this.emitter = new Emitter(this.redis.duplicate())
+    // Fire-and-forget publish (see the gateway comment): the shared overrides
+    // keep the publish promise never-rejecting.
+    const connection = this.redis.duplicate(SOCKET_IO_REDIS_CLIENT_OPTIONS)
+    connection.on('error', (error: Error) =>
+      this.logger.warn(`socket.io redis emitter connection error: ${error.message}`),
+    )
+    this.emitter = new Emitter(connection)
     this.logger.debug('Socket.io Redis emitter initialized (publish-only)')
   }
 

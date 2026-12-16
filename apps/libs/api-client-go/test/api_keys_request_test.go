@@ -50,6 +50,7 @@ func TestCreateApiKeyPermissionSelection(t *testing.T) {
 		{"organization defaults", nil, ""},
 		{"no permissions", []string{}, "[]"},
 		{"explicit grant", []string{"read:apps"}, `["read:apps"]`},
+		{"webhook management", []string{"write:webhooks"}, `["write:webhooks"]`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			key := apiclient.NewCreateApiKey("deployment", tc.permissions)

@@ -120,10 +120,36 @@ func (a *Agents) namespace() (*agentNamespace, error) {
 	return a.native, nil
 }
 
-func wrapAgent(h *agentSession) *Agent {
-	a := &Agent{native: h}
+func wrapAgent(h *agentSession) (*Agent, error) {
+	id, implementation, err := agentIdentity(h)
+	if err != nil {
+		h.release()
+		return nil, err
+	}
+	a := &Agent{native: h, id: id, implementation: implementation}
 	runtime.AddCleanup(a, func(h *agentSession) { h.release() }, h)
-	return a
+	return a, nil
+}
+
+func agentIdentity(h *agentSession) (string, string, error) {
+	ptr, unlock, err := h.acquire()
+	if err != nil {
+		return "", "", err
+	}
+	defer unlock()
+	var value *C.char
+	var cerr C.CBoxliteError
+	if C.boxlite_internal_agent_id(ptr, &value, &cerr) != C.Ok {
+		return "", "", freeError(&cerr)
+	}
+	id := C.GoString(value)
+	C.boxlite_free_string(value)
+	if C.boxlite_agent_implementation(ptr, &value, &cerr) != C.Ok {
+		return "", "", freeError(&cerr)
+	}
+	name := C.GoString(value)
+	C.boxlite_free_string(value)
+	return id, name, nil
 }
 func wrapAgentTurn(h *agentTurnHandle) *AgentTurn {
 	t := &AgentTurn{native: h}
@@ -278,6 +304,13 @@ func goBoxliteAgentJSON(json *C.char, err *C.CBoxliteError, token C.uintptr_t) {
 type agentArguments struct {
 	strings []*C.char
 	err     error
+}
+
+func (a *agentArguments) optionalString(value *string, name string) *C.char {
+	if value == nil {
+		return nil
+	}
+	return a.string(*value, name, false)
 }
 
 func (a *agentArguments) string(value, name string, optional bool) *C.char {

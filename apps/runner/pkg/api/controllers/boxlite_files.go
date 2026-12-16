@@ -15,10 +15,9 @@ import (
 )
 
 type fileUploadTarget struct {
-	copy       func(context.Context, io.Reader) error
-	lifetime   context.Context
-	checkLive  func(context.Context) error
-	lockCommit func() func()
+	copy      func(context.Context, io.Reader) error
+	lifetime  context.Context
+	checkLive func(context.Context) error
 }
 
 type uploadBoxHandle interface {
@@ -32,18 +31,17 @@ func PrepareBoxliteFileUpload(ctx context.Context, boxID, path string, overwrite
 	if err != nil {
 		return fileUploadTarget{}, err
 	}
-	box, incarnation, err := r.Boxlite.PrepareFileUpload(ctx, boxID)
+	box, uploadCtx, err := r.Boxlite.PrepareFileUpload(ctx, boxID)
 	if err != nil {
 		return fileUploadTarget{}, err
 	}
-	return bindBoxUploadTarget(ctx, box, incarnation.Context(), incarnation.LockCommit, path, overwrite)
+	return bindBoxUploadTarget(ctx, box, uploadCtx, path, overwrite)
 }
 
 func bindBoxUploadTarget(
 	ctx context.Context,
 	box uploadBoxHandle,
 	lifetime context.Context,
-	lockCommit func() func(),
 	path string,
 	overwrite bool,
 ) (fileUploadTarget, error) {
@@ -55,12 +53,25 @@ func bindBoxUploadTarget(
 		return fileUploadTarget{}, errUploadBoxStopped
 	}
 	return fileUploadTarget{
-		lifetime:   lifetime,
-		lockCommit: lockCommit,
+		lifetime: lifetime,
 		copy: func(ctx context.Context, stream io.Reader) error {
-			return box.CopyInStream(ctx, path, stream, boxlite.WithCopyOverwrite(overwrite))
+			if lifetime != nil && lifetime.Err() != nil {
+				return errUploadBoxStopped
+			}
+			copyCtx := ctx
+			if lifetime != nil {
+				var cancel context.CancelFunc
+				copyCtx, cancel = context.WithCancel(ctx)
+				defer cancel()
+				stop := context.AfterFunc(lifetime, cancel)
+				defer stop()
+			}
+			return box.CopyInStream(copyCtx, path, stream, boxlite.WithCopyOverwrite(overwrite))
 		},
 		checkLive: func(ctx context.Context) error {
+			if lifetime != nil && lifetime.Err() != nil {
+				return errUploadBoxStopped
+			}
 			current, err := box.Info(ctx)
 			if boxlite.IsNotFound(err) || boxlite.IsStopped(err) {
 				return errUploadBoxStopped
@@ -153,48 +164,6 @@ func BoxliteFileDownload(ctx *gin.Context) {
 	panic(http.ErrAbortHandler)
 }
 
-// copyErrorClass is the (status, type, code) triple a BoxLite error crosses the
-// wire as. Mirrors `BoxliteError::http()` in src/shared/src/errors.rs, which the
-// client inverts in src/boxlite/src/rest/error.rs by dispatching on `code` —
-// both sides have to name the same triple or a refusal arrives as something
-// else.
-type copyErrorClass struct {
-	status    int
-	errorType string
-	code      string
-}
-
-var internalCopyErrorClass = copyErrorClass{http.StatusInternalServerError, "InternalError", "internal"}
-
-// copyErrorClasses covers every code the Go SDK can return (sdks/go/errors.go),
-// which is every runtime error variant — the FFI maps them one-for-one in
-// sdks/c/src/error.rs. The whole table rather than the mount refusal alone: a
-// copy also reports a missing source, an oversized upload and a stopped box,
-// and every one of those was being reported as a server fault too.
-var copyErrorClasses = map[boxlite.ErrorCode]copyErrorClass{
-	boxlite.ErrInternal:          internalCopyErrorClass,
-	boxlite.ErrNotFound:          {http.StatusNotFound, "NotFoundError", "not_found"},
-	boxlite.ErrAlreadyExists:     {http.StatusConflict, "AlreadyExistsError", "already_exists"},
-	boxlite.ErrInvalidState:      {http.StatusConflict, "InvalidStateError", "invalid_state"},
-	boxlite.ErrInvalidArgument:   {http.StatusBadRequest, "InvalidArgumentError", "invalid_argument"},
-	boxlite.ErrConfig:            {http.StatusInternalServerError, "ConfigError", "config_error"},
-	boxlite.ErrStorage:           {http.StatusInternalServerError, "StorageError", "storage_error"},
-	boxlite.ErrImage:             {http.StatusUnprocessableEntity, "ImageError", "image_pull_failed"},
-	boxlite.ErrNetwork:           {http.StatusServiceUnavailable, "NetworkError", "network_unavailable"},
-	boxlite.ErrExecution:         {http.StatusUnprocessableEntity, "ExecutionError", "execution_failed"},
-	boxlite.ErrStopped:           {http.StatusConflict, "StoppedError", "stopped"},
-	boxlite.ErrEngine:            {http.StatusServiceUnavailable, "EngineError", "engine_unavailable"},
-	boxlite.ErrUnsupported:       {http.StatusBadRequest, "UnsupportedError", "unsupported"},
-	boxlite.ErrDatabase:          {http.StatusInternalServerError, "DatabaseError", "database_error"},
-	boxlite.ErrPortal:            {http.StatusServiceUnavailable, "UpstreamUnavailableError", "upstream_unavailable"},
-	boxlite.ErrRpc:               {http.StatusServiceUnavailable, "UpstreamUnavailableError", "upstream_unavailable"},
-	boxlite.ErrRpcTransport:      {http.StatusServiceUnavailable, "UpstreamUnavailableError", "upstream_unavailable"},
-	boxlite.ErrMetadata:          {http.StatusInternalServerError, "MetadataError", "metadata_error"},
-	boxlite.ErrUnsupportedEngine: {http.StatusBadRequest, "UnsupportedError", "unsupported"},
-	boxlite.ErrResourceExhausted: {http.StatusTooManyRequests, "ResourceExhaustedError", "resource_exhausted"},
-	boxlite.ErrSessionReaped:     {http.StatusGone, "SessionReapedError", "session_reaped"},
-}
-
 // respondCopyError answers a failed copy with the class the runtime gave it.
 //
 // A destination the guest refuses because a mount hides it is the caller's
@@ -209,14 +178,12 @@ func respondCopyError(ctx *gin.Context, err error) {
 	respondError(ctx, class.status, message, class.errorType, class.code)
 }
 
-func copyErrorDetails(err error) (copyErrorClass, string) {
-	class, message := internalCopyErrorClass, err.Error()
+func copyErrorDetails(err error) (sdkErrorClass, string) {
+	class, message := internalSDKError, err.Error()
 
 	var runtimeErr *boxlite.Error
 	if errors.As(err, &runtimeErr) {
-		if known, ok := copyErrorClasses[runtimeErr.Code]; ok {
-			class = known
-		}
+		class = classifySDKError(runtimeErr.Code)
 		// Message already holds the runtime's own rendering of the failure,
 		// which is exactly what the local `boxlite serve` route emits for the
 		// same refusal. `err.Error()` would wrap it in Go framing that route

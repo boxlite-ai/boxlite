@@ -19,7 +19,9 @@ use std::{
     time::Duration,
 };
 
-use super::{DeviceError, VirtioDevice, VirtioInterrupt, WorkerContext, WorkerControl};
+use super::{
+    DeviceError, SnapshotError, VirtioDevice, VirtioInterrupt, WorkerContext, WorkerControl,
+};
 use crate::{error::Error, events::EventSender};
 
 mod shared;
@@ -65,7 +67,7 @@ impl From<ShutdownError> for Error {
 pub(crate) enum PauseError {
     /// The runtime is already shut down.
     ShutDown,
-    /// A registered device does not support pause/snapshot.
+    /// A registered device does not support pause.
     Unsupported { device: &'static str },
     /// The runtime is not in a valid state for this transition.
     InvalidState(&'static str),
@@ -137,9 +139,7 @@ pub(crate) trait WorkerRuntime: Send + Sync {
     fn cancel_prepare(&self, slot: SlotId);
 
     /// [`WorkerControl::pending_kicks`] for `slot`.
-    fn pending_kicks(&self, _slot: SlotId) -> u32 {
-        0
-    }
+    fn pending_kicks(&self, slot: SlotId) -> Result<u32, SnapshotError>;
 
     /// Stops delivering events, closes every source and joins the runtime's
     /// threads, then quiesces every device while RAM is still registered. The
@@ -217,8 +217,8 @@ impl VirtioWorkers {
     /// Pauses event delivery and quiesces every device; see
     /// [`WorkerRuntime::pause`].
     #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "Called by VM pause/snapshot in a later stage.")
+        not(any(test, target_arch = "x86_64")),
+        expect(dead_code, reason = "Only x86_64 runs the VM pause driver yet.")
     )]
     pub(crate) fn pause(&self) -> Result<(), PauseError> {
         self.runtime.pause()
@@ -227,8 +227,8 @@ impl VirtioWorkers {
     /// Resumes every device and re-enables event delivery; see
     /// [`WorkerRuntime::resume`].
     #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "Called by VM resume/restore in a later stage.")
+        not(any(test, target_arch = "x86_64")),
+        expect(dead_code, reason = "Only x86_64 runs the VM resume driver yet.")
     )]
     pub(crate) fn resume(&self) -> Result<(), PauseError> {
         self.runtime.resume()
@@ -272,7 +272,7 @@ impl WorkerControl for DeviceHandle {
         self.runtime.cancel_prepare(self.slot);
     }
 
-    fn pending_kicks(&self) -> u32 {
+    fn pending_kicks(&self) -> Result<u32, SnapshotError> {
         self.runtime.pending_kicks(self.slot)
     }
 }

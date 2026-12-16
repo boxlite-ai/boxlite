@@ -210,6 +210,7 @@ describe.each(['http', 'https'] as const)('shared runner proxy agents over %s', 
   const buildController = (proxyAgents: RunnerProxyAgents) =>
     new (BoxliteProxyController as any)(
       {
+        findStartedExecAdmissionById: async () => null,
         findOneByIdOrName: async () => ({
           id: 'canonical-box',
           organizationId: 'org-1',
@@ -225,6 +226,7 @@ describe.each(['http', 'https'] as const)('shared runner proxy agents over %s', 
       {},
       {},
       proxyAgents,
+      { assertOrganizationIsNotSuspended: () => undefined },
     )
 
   const buildWsProxy = (proxyAgents: RunnerProxyAgents) => {

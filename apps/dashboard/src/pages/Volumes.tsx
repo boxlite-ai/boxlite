@@ -397,8 +397,8 @@ const Volumes: React.FC = () => {
               {/* This dialog is where someone meets the concept. The backend is
                   explicit; the instance is server scheduling, not user input. */}
               <p className="mb-[5px] font-sans text-meta leading-relaxed text-muted-foreground">
-                Storage that outlives a box. Mount it into a box to read and write; the data stays once that box is gone,
-                and another box can mount it later.
+                Storage that outlives a box. Mount it into a box to read and write; the data stays once that box is
+                gone, and another box can mount it later.
               </p>
               <div className="form-field-label">Name</div>
               <input

@@ -7,9 +7,6 @@ import { OrganizationUserRoleEnum } from '@boxlite-ai/api-client'
 import { useApi } from '@/hooks/useApi'
 import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
 import { RoutePath } from '@/enums/RoutePath'
-import { LocalStorageKey } from '@/enums/LocalStorageKey'
-import { shouldAutoOpenOnboarding } from '@/lib/onboarding-visibility'
-import { getLocalStorageItem } from '@/lib/local-storage'
 import { Button } from './ui/button'
 import { SetupLayout } from './SetupLayout'
 import LoadingFallback from './LoadingFallback'
@@ -26,7 +23,6 @@ export function OnboardingEntryGate({ children }: { children: ReactNode }) {
       userId={user.profile.sub}
       orgId={selectedOrganization.id}
       checkEntry={Boolean(matchPath(RoutePath.DASHBOARD, pathname) || matchPath(RoutePath.BOXES, pathname))}
-      isWelcome={Boolean(matchPath(RoutePath.WELCOME, pathname))}
       requested={new URLSearchParams(search).get('onboarding') === '1'}
     >
       {children}
@@ -38,23 +34,22 @@ function AccountEntry({
   userId,
   orgId,
   checkEntry,
-  isWelcome,
   requested,
   children,
 }: {
   userId: string
   orgId: string
   checkEntry: boolean
-  isWelcome: boolean
   requested: boolean
   children: ReactNode
 }) {
   const api = useApi()
   const [admitted, setAdmitted] = useState(false)
-  const dismissed = getLocalStorageItem(`${LocalStorageKey.SkipOnboardingPrefix}${userId}`) === 'true'
+  // The organization's Box count decides the entry page; browser storage cannot, because a
+  // returning owner on a new browser would look like a fresh signup.
   const decision = useQuery({
     queryKey: ['onboarding-entry', userId, orgId],
-    enabled: checkEntry && !requested && !dismissed && !admitted,
+    enabled: checkEntry && !requested && !admitted,
     retry: false,
     placeholderData: undefined,
     staleTime: 0,
@@ -65,27 +60,17 @@ function AccountEntry({
       if (members.find((member) => member.userId === userId)?.role !== OrganizationUserRoleEnum.OWNER) return false
       const boxRequest: Parameters<typeof api.boxApi.listBoxesPaginated> = [orgId, 1, 1]
       boxRequest[19] = options
-      const [keys, boxes] = await Promise.all([
-        api.apiKeyApi.listApiKeys(orgId, options),
-        api.boxApi.listBoxesPaginated(...boxRequest),
-      ])
-      return shouldAutoOpenOnboarding({
-        requestedByUrl: false,
-        canCompleteWelcome: true,
-        dismissedInThisBrowser: false,
-        accountStateLoaded: true,
-        hasApiKeys: keys.data.length > 0,
-        hasBoxes: boxes.data.total > 0,
-      })
+      const boxes = await api.boxApi.listBoxesPaginated(...boxRequest)
+      return boxes.data.total === 0
     },
   })
   if (!checkEntry) {
     // A resource deep link already exposes Console; keep that navigation mounted.
-    if (!isWelcome && !requested && !admitted) setAdmitted(true)
+    if (!requested && !admitted) setAdmitted(true)
     return children
   }
   if (requested) return <Navigate to={RoutePath.QUICKSTART} replace />
-  if (dismissed || admitted) return children
+  if (admitted) return children
   if (decision.isPending || decision.isFetching || !decision.isFetchedAfterMount) return <LoadingFallback />
   if (decision.isError)
     return (
@@ -99,7 +84,8 @@ function AccountEntry({
         <Button onClick={() => void decision.refetch()}>Try again</Button>
       </SetupLayout>
     )
-  if (decision.data) return <Navigate to={RoutePath.WELCOME} replace />
+  // Quickstart is not an entry path, so arriving there admits Console.
+  if (decision.data) return <Navigate to={RoutePath.QUICKSTART} replace />
   setAdmitted(true)
   return children
 }

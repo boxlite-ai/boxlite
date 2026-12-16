@@ -23,6 +23,7 @@ import (
 	"github.com/boxlite-ai/common-go/pkg/log"
 	"github.com/boxlite-ai/runner/cmd/runner/config"
 	"github.com/boxlite-ai/runner/pkg/api/dto"
+	"github.com/boxlite-ai/runner/pkg/validutil"
 )
 
 const volumeMountPrefix = "boxlite-volume-"
@@ -207,7 +208,13 @@ func (c *Client) getVolumeMounts(ctx context.Context, boxID string, volumes []dt
 			continue
 		}
 
-		volumeIdPrefixed := fmt.Sprintf("%s%s", volumeMountPrefix, vol.VolumeId)
+		// FUSE mounts derive on-disk paths from the control-plane id; the
+		// validated copy is what reaches every path below.
+		volumeID, err := validutil.SafePathElement(vol.VolumeId)
+		if err != nil {
+			return nil, fmt.Errorf("invalid volume id %q: %w", vol.VolumeId, err)
+		}
+		volumeIdPrefixed := volumeMountPrefix + volumeID
 		baseMountPath := filepath.Join(getVolumeMountBasePath(), volumeIdPrefixed)
 
 		subpathStr := ""
@@ -216,8 +223,7 @@ func (c *Client) getVolumeMounts(ctx context.Context, boxID string, volumes []dt
 		}
 
 		if !fuseMountedVolumes[volumeIdPrefixed] {
-			err := c.ensureVolumeFuseMounted(ctx, volumeIdPrefixed, baseMountPath)
-			if err != nil {
+			if err := c.ensureVolumeFuseMounted(ctx, volumeIdPrefixed, baseMountPath); err != nil {
 				return nil, err
 			}
 			fuseMountedVolumes[volumeIdPrefixed] = true
@@ -268,11 +274,9 @@ func (c *Client) filestoreVolumeMount(ctx context.Context, boxID string, vol dto
 	// before any path is derived. An empty id is refused outright because
 	// filestoreDataDir(root, "") would name the mount root itself, putting
 	// every volume of the instance behind one box's bind mount.
-	if vol.VolumeId == "" || vol.VolumeId == "." || strings.ContainsAny(vol.VolumeId, "/\\") || strings.Contains(vol.VolumeId, "..") {
-		return volumeMount{}, fmt.Errorf(
-			"invalid filestore volume id %q: must be a bare identifier without path separators or '..'",
-			vol.VolumeId,
-		)
+	volumeID, err := validutil.SafePathElement(vol.VolumeId)
+	if err != nil {
+		return volumeMount{}, fmt.Errorf("invalid filestore volume id %q: must be a bare identifier without path separators or '..'", vol.VolumeId)
 	}
 	ref := vol.Filestore
 	if !filestoreInstanceNamePattern.MatchString(ref.Instance) {
@@ -308,7 +312,7 @@ func (c *Client) filestoreVolumeMount(ctx context.Context, boxID string, vol dto
 		ensured[ref.Instance] = target
 	}
 
-	dataDir := filestoreDataDir(rootPath, vol.VolumeId)
+	dataDir := filestoreDataDir(rootPath, volumeID)
 
 	// This check happens before preparation writes. For read-only mounts it is
 	// the zero-write gate: missing, symlinked, or non-directory roots fail
@@ -408,13 +412,30 @@ func (c *Client) filestoreVolumeMount(ctx context.Context, boxID string, vol dto
 }
 
 // preflightRecoveryVolumes checks deterministic mount failures before a
-// recovery destroys the old Box. It may establish shared backend mounts, which
-// live outside the mounted volume, but it never writes volume data or records.
+// recovery destroys the old Box. Every volume passes the shared shape
+// validation — getVolumeMounts' side-effect-free pass — before any mount work
+// begins, so a malformed trailing volume leaves no backend mounts at all. The
+// mount pass may establish shared backend mounts, which live outside the
+// mounted volume, but it never writes volume data or records.
 func (c *Client) preflightRecoveryVolumes(ctx context.Context, volumes []dto.VolumeDTO) error {
+	// Validate syntax for every volume before mounting any backend: a bad
+	// trailing volume must not leave backend mounts from earlier volumes in
+	// the same recovery. Normalize first because one trailing slash was
+	// accepted by the original join and must keep restarting.
 	for i, vol := range volumes {
 		vol.Subpath = normalizeLegacySubPath(vol.Subpath)
 		volumes[i] = vol
 		if err := validateVolumeDTOShape(vol); err != nil {
+			return err
+		}
+	}
+
+	for _, vol := range volumes {
+		// The validated copy is what reaches every path below — the same
+		// posture the create-path sinks enforce: recovery derives mount paths
+		// from the id only after SafePathElement accepted it.
+		volumeID, err := validutil.SafePathElement(vol.VolumeId)
+		if err != nil {
 			return err
 		}
 		subpath := ""
@@ -422,7 +443,7 @@ func (c *Client) preflightRecoveryVolumes(ctx context.Context, volumes []dto.Vol
 			subpath = *vol.Subpath
 		}
 		if vol.Filestore == nil {
-			volumeIdPrefixed := fmt.Sprintf("%s%s", volumeMountPrefix, vol.VolumeId)
+			volumeIdPrefixed := volumeMountPrefix + volumeID
 			baseMountPath := filepath.Join(getVolumeMountBasePath(), volumeIdPrefixed)
 			if err := c.ensureVolumeFuseMounted(ctx, volumeIdPrefixed, baseMountPath); err != nil {
 				return err
@@ -445,13 +466,13 @@ func (c *Client) preflightRecoveryVolumes(ctx context.Context, volumes []dto.Vol
 			mutex.Unlock()
 			return err
 		}
-		err := c.ensureFilestoreMounted(ctx, ref, rootPath, mountKey)
+		err = c.ensureFilestoreMounted(ctx, ref, rootPath, mountKey)
 		mutex.Unlock()
 		if err != nil {
 			return err
 		}
 
-		dataDir := filestoreDataDir(rootPath, vol.VolumeId)
+		dataDir := filestoreDataDir(rootPath, volumeID)
 		info, err := lstatBounded(ctx, dataDir)
 		if err != nil {
 			if os.IsNotExist(err) && !vol.ReadOnly {
@@ -511,6 +532,10 @@ func preflightVolumeSubPath(ctx context.Context, root, subPath string, readOnly 
 // validateVolumeDTOShape runs the side-effect-free checks for every backend
 // before any FUSE/NFS mount or record write. Backend-specific mount checks still
 // happen later, but malformed later entries can no longer leave earlier mounts.
+// The volume id check includes the SafePathElement posture the filesystem
+// sinks (mount preparation, filestore data dirs) enforce, so the recovery
+// preflight refuses an id Create would refuse — before recovery destroys the
+// old Box and Create then fails on it.
 func validateVolumeDTOShape(vol dto.VolumeDTO) error {
 	subpath := ""
 	if vol.Subpath != nil {
@@ -521,6 +546,9 @@ func validateVolumeDTOShape(vol dto.VolumeDTO) error {
 	}
 	if vol.VolumeId == "" || vol.VolumeId == "." || strings.ContainsAny(vol.VolumeId, "/\\") || strings.Contains(vol.VolumeId, "..") {
 		return fmt.Errorf("invalid volume id %q: must be a bare identifier without path separators or '..'", vol.VolumeId)
+	}
+	if _, err := validutil.SafePathElement(vol.VolumeId); err != nil {
+		return fmt.Errorf("invalid volume id %q: %w", vol.VolumeId, err)
 	}
 	if vol.Filestore == nil {
 		return nil

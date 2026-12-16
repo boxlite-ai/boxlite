@@ -32,6 +32,8 @@ export type DeployedResource = {
   type: string
   delete?: boolean
   inputs?: {
+    zone?: string
+    location?: string
     labels?: Record<string, string>
     instanceFilter?: {
       all?: boolean
@@ -90,13 +92,14 @@ export const componentTargets = ({
       for (const slot of fleet) {
         const instance = existing(INSTANCE, slot.resourceName)
         if (
-          !instance ||
+          !instance?.inputs?.zone ||
           labelsKey(instance.inputs?.labels) !==
             labelsKey({ 'boxlite-runner': runnerLabelValue(slot.controlPlaneRunnerName), 'boxlite-stage': stage })
         )
           throw fullDeployment()
       }
-      const targets = runnerPolicyBatches({ app, stage }, fleet).map((batch) => {
+      const batches = runnerPolicyBatches({ app, stage }, fleet, slot => existing(INSTANCE, slot.resourceName)!.inputs!.zone!)
+      const targets = batches.map((batch) => {
         const policy = existing(POLICY, batch.resourceName)
         const filter = policy?.inputs?.instanceFilter
         const expected = batch.hosts
@@ -107,6 +110,7 @@ export const componentTargets = ({
         const recorded = filter?.inclusionLabels?.map(({ labels }) => labelsKey(labels)).sort()
         if (
           !policy ||
+          policy.inputs?.location !== batch.zone ||
           filter?.all ||
           filter?.exclusionLabels?.length ||
           filter?.inventories?.length ||

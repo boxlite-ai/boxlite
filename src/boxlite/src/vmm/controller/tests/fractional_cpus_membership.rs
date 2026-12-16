@@ -1,14 +1,17 @@
-//! Membership- and quota-error compatibility through the real shim/jailer/bubblewrap path.
-//! Requires root and mount namespaces; quota enforcement has separate KVM acceptance.
+//! Quota and membership failures must not prevent delivery of the shim configuration.
 
 use super::ShimSpawner;
 use crate::BoxOptions;
+use crate::jailer::Jail;
+use crate::runtime::id::BoxIDMint;
 use crate::runtime::layout::{BoxFilesystemLayout, FsLayoutConfig};
 use nix::mount::{MsFlags, mount};
-use std::os::unix::fs::{PermissionsExt, symlink};
-use std::{fs, path::Path};
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
 
-fn assert_spawn_survives_cgroup_failure(membership_target: Option<&Path>, quota_writable: bool) {
+#[test]
+#[ignore = "requires Linux root, mount namespaces, and bubblewrap"]
+fn fractional_cpus_cgroup_failures_allow_spawn() {
     assert_eq!(unsafe { libc::geteuid() }, 0, "test requires root");
     assert!(crate::jailer::bwrap::is_available(), "test requires bwrap");
 
@@ -24,17 +27,10 @@ fn assert_spawn_survives_cgroup_failure(membership_target: Option<&Path>, quota_
     )
     .unwrap();
     let cgroups = tempfile::tempdir().unwrap();
-    let group = cgroups.path().join("boxlite/membership-test");
-    fs::create_dir_all(&group).unwrap();
+    fs::create_dir_all(cgroups.path().join("boxlite")).unwrap();
     for parent in [cgroups.path().to_path_buf(), cgroups.path().join("boxlite")] {
         fs::write(parent.join("cgroup.controllers"), "cpu memory pids").unwrap();
-    }
-    if let Some(target) = membership_target {
-        symlink(target, group.join("cgroup.procs")).unwrap();
-    }
-    if !quota_writable {
-        // A directory in place of the file makes the quota write fail.
-        fs::create_dir(group.join("cpu.max")).unwrap();
+        fs::write(parent.join("cgroup.subtree_control"), "cpu memory pids").unwrap();
     }
     mount(
         Some(cgroups.path()),
@@ -45,58 +41,62 @@ fn assert_spawn_survives_cgroup_failure(membership_target: Option<&Path>, quota_
     )
     .unwrap();
 
+    let id = BoxIDMint::mint();
     let home = tempfile::tempdir().unwrap();
     let layout = BoxFilesystemLayout::new(
-        home.path().join("boxes/membership-test"),
+        home.path().join("boxes").join(id.as_str()),
         FsLayoutConfig::without_bind_mount(),
         false,
     );
     layout.prepare().unwrap();
-    // The staged helper writes its marker through the writable logs binding.
     let helpers = tempfile::tempdir().unwrap();
     let binary = helpers.path().join("membership-helper");
     let marker = layout.logs_dir().join("executed");
     let quoted_marker = marker.to_str().unwrap().replace('\'', "'\\''");
     fs::write(
         &binary,
-        format!("#!/bin/sh\nexec cat > '{quoted_marker}'\n"),
+        format!("#!/bin/sh\nIFS= read -r config || :\n[ -z \"$config\" ] || printf %s \"$config\" > '{quoted_marker}'\n"),
     )
     .unwrap();
     fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
-    let options = BoxOptions {
-        cpus: Some(0.5),
-        ..Default::default()
-    };
-    let config = "cgroup failure must preserve exec";
-    let result =
-        ShimSpawner::new(&binary, &layout, "membership-test", &options).spawn(config, true);
-    if quota_writable {
-        assert_eq!(
-            fs::read_to_string(group.join("cpu.max")).unwrap(),
-            "50000 100000",
-            "production startup must write the quota before attempting membership"
-        );
+    // On NixOS the sandbox's /bin/sh symlink and its loader live in the store.
+    let shell = fs::canonicalize("/bin/sh").unwrap();
+    let quota = cgroups
+        .path()
+        .join("boxlite")
+        .join(id.as_str())
+        .join("cpu.max");
+    for (cpus, expected) in [
+        (None, None),
+        (Some(2.0), None),
+        (Some(0.5), None),
+        (Some(0.5), Some("50000 100000")),
+    ] {
+        let options = BoxOptions {
+            cpus,
+            ..Default::default()
+        };
+        let config = "guest config";
+        let mut spawner = ShimSpawner::new(&binary, &layout, id.as_str(), &options);
+        if shell.starts_with("/nix/store") {
+            spawner = spawner.with_extra_ro_paths(vec!["/nix/store".into()]);
+        }
+        let (jail, keepalive, child_setup) = spawner.build_jail_and_watchdog(true).unwrap();
+        jail.prepare().unwrap();
+        // A regular directory cannot accept CLONE_INTO_CGROUP. Provide only
+        // cpu.max in the last case to isolate a failed join after a good write.
+        if expected.is_some() {
+            fs::File::create(&quota).unwrap();
+        }
+        let mut spawned = spawner
+            .finish_spawn(&jail, keepalive, child_setup, config)
+            .expect("a cgroup failure must not block startup");
+        if let Some(expected) = expected {
+            assert_eq!(fs::read_to_string(&quota).unwrap(), expected);
+        }
+        assert!(spawned.child.wait().unwrap().success());
+        assert_eq!(fs::read_to_string(&marker).unwrap(), config);
+        fs::remove_file(&marker).unwrap();
     }
-    let mut spawned = result.expect("cgroup failure must not prevent child exec");
-    assert!(spawned.child.wait().unwrap().success());
-    assert_eq!(fs::read_to_string(marker).unwrap(), config);
     layout.cleanup().unwrap();
-}
-
-#[test]
-#[ignore = "requires Linux root, mount namespaces, and bubblewrap"]
-fn fractional_cpus_missing_membership_file_allows_exec() {
-    assert_spawn_survives_cgroup_failure(None, true);
-}
-
-#[test]
-#[ignore = "requires Linux root, mount namespaces, and bubblewrap"]
-fn fractional_cpus_membership_write_failure_allows_exec() {
-    assert_spawn_survives_cgroup_failure(Some(Path::new("/dev/full")), true);
-}
-
-#[test]
-#[ignore = "requires Linux root, mount namespaces, and bubblewrap"]
-fn fractional_cpus_quota_write_failure_allows_exec() {
-    assert_spawn_survives_cgroup_failure(None, false);
 }

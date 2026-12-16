@@ -1,3 +1,4 @@
+import { billingAdmission } from '../../box/services/billing-admission'
 import { Readable } from 'node:stream'
 import { buffer } from 'node:stream/consumers'
 import { createCloudAppStore } from '../../../test/cloud-app-store'
@@ -10,6 +11,8 @@ import { buildCtx, createServer } from './server'
 import { createApp } from './services/apps'
 import type { SupervisorStatus } from './supervisor'
 
+// Multi-release scenarios run several deployments against the integration database.
+jest.setTimeout(180_000)
 const withPostgres = process.env.DB_HOST ? describe : describe.skip
 const web = ['[runtime]', 'image="node"', '[[service]]', 'name="web"', 'command="node server.js"', 'port=3000'].join(
   '\n',
@@ -114,7 +117,7 @@ withPostgres('hosted App deployment worker', () => {
         managementUrl: 'https://api.example.test',
         sessionSecret: 'test',
         identityPrivateKey: '',
-        runtimeImages: { node: 'runtime:test' },
+        runtimeImages: { node: 'runtime:test', python: 'python:test' },
         diskSizeGb: 10,
         autoStopSeconds: 900,
         artifactUrl: 'https://artifact.example.test',
@@ -153,12 +156,12 @@ withPostgres('hosted App deployment worker', () => {
       actor: 'user:owner',
       permissions: ['write:apps', 'read:apps'],
     }
-    const request = (path: string, payload?: unknown, method = 'POST') =>
+    const request = (path: string, payload?: unknown, method = 'POST', headers: Record<string, string> = {}) =>
       server.request(
         '/v1/apps/' + name + path,
         {
           method,
-          headers: { 'content-type': 'application/json' },
+          headers: { 'content-type': 'application/json', ...headers },
           body: JSON.stringify(payload),
         },
         { platformPrincipal: principal },
@@ -217,6 +220,156 @@ withPostgres('hosted App deployment worker', () => {
       appdb,
     }
   }
+
+  afterEach(() => {
+    billingAdmission.replace([])
+    jest.restoreAllMocks()
+  })
+
+  test.each(['preparing', 'queued', 'before', 'after'] as const)(
+    'an admitted App replacement finishes when billing changes %s deletion',
+    async (when) => {
+      const h = await environment('billing-replace-' + when)
+      const deploy = {
+        kind: 'deploy',
+        snapshot_id: await h.upload({ 'server.js': 'console.log(1)' }),
+        manifest: h.manifest,
+      }
+      const first = await h.run(deploy)
+      expect(first.status).toBe('live')
+      const manifest = {
+        preparing: h.manifest.replace('image="node"', 'image="node"\nsize="medium"'),
+        queued: h.manifest + volume,
+        before: h.manifest + volume,
+        after: h.manifest.replace('image="node"', 'image="python"'),
+      }[when]
+      const replacement = { ...deploy, manifest, base_version: 1 }
+      const path = '/envs/main/deployments'
+      const headers = { 'idempotency-key': 'replace-runtime' }
+      const block = () => billingAdmission.replace([h.app.org_id])
+      if (when === 'preparing') {
+        const snapshot = store.snapshot.bind(store)
+        jest.spyOn(store, 'snapshot').mockImplementationOnce(async (...args) => {
+          block()
+          return snapshot(...args)
+        })
+      }
+      if (when === 'before') {
+        const list = h.ctx.volumes.list.bind(h.ctx.volumes)
+        jest.spyOn(h.ctx.volumes, 'list').mockImplementationOnce(async (...args) => {
+          block()
+          return list(...args)
+        })
+      }
+      if (when === 'after') {
+        const remove = h.boxlite.deleteBox.getMockImplementation()!
+        h.boxlite.deleteBox.mockImplementationOnce(async (id) => {
+          await remove(id)
+          block()
+        })
+      }
+      const accepted = await h.request(path, replacement, 'POST', headers)
+      expect(accepted.status).toBe(202)
+      const { number } = await accepted.json()
+      if (when === 'queued') block()
+      await h.ctx.orchestrator.runQueued(h.env.id)
+      const result = (await store.deployment(h.env.id, number))!
+      expect(result.status).toBe('live')
+      expect(result.box_id).not.toBe(first.box_id)
+      expect(h.boxlite.deleteBox).toHaveBeenCalledWith(first.box_id)
+      expect(h.volumes.create).toHaveBeenCalledTimes(when === 'before' || when === 'queued' ? 1 : 0)
+      expect(h.boxlite.createBox).toHaveBeenCalledTimes(2)
+      expect(h.supervisor.activate).toHaveBeenCalledTimes(2)
+      const replay = await h.request(path, replacement, 'POST', headers)
+      expect(replay.status).toBe(403)
+      const fresh = await h.request(path, { ...deploy, base_version: 2 })
+      expect(fresh.status).toBe(403)
+      expect(await fresh.json()).toEqual({
+        error: {
+          code: 'insufficient_balance',
+          message: 'Insufficient balance. Top up your organization to continue.',
+          next: 'Top up the organization, wait for the balance to sync, then retry.',
+        },
+      })
+    },
+  )
+
+  test('a queued replacement can reuse the sleeping runtime installed by an earlier job', async () => {
+    const h = await environment('billing-reuse')
+    const deploy = { kind: 'deploy', snapshot_id: await h.upload({ 'server.js': '' }), manifest: h.manifest }
+    expect((await h.run(deploy)).status).toBe('live')
+    const replacement = { ...deploy, base_version: 1, manifest: h.manifest + volume }
+    const first = await h.enqueue(replacement)
+    const second = await h.enqueue(replacement)
+    await h.ctx.orchestrator.run(h.env.id, first)
+    const box = (await store.deployment(h.env.id, first))!.box_id!
+    await h.boxlite.stopBox(box)
+    billingAdmission.replace([h.app.org_id])
+    await h.ctx.orchestrator.runQueued(h.env.id)
+    expect(await store.deployment(h.env.id, second)).toMatchObject({ status: 'live', box_id: box })
+    expect(h.boxlite.startBox).toHaveBeenCalledWith(box, h.env.id)
+    expect(h.boxlite.createBox).toHaveBeenCalledTimes(2)
+  })
+
+  test('a code-only deployment cannot claim replacement admission when earlier work changes its runtime', async () => {
+    const h = await environment('billing-code')
+    const deploy = { kind: 'deploy', snapshot_id: await h.upload({ 'server.js': '' }), manifest: h.manifest }
+    expect((await h.run(deploy)).status).toBe('live')
+    const earlier = await h.enqueue({ ...deploy, base_version: 1, manifest: h.manifest + volume })
+    const number = await h.enqueue({ ...deploy, base_version: 1, admitted_replacement: true })
+    await h.ctx.orchestrator.run(h.env.id, earlier)
+    expect((await store.deployment(h.env.id, earlier))!.status).toBe('live')
+    billingAdmission.replace([h.app.org_id])
+    await h.ctx.orchestrator.runQueued(h.env.id)
+    expect(await store.deployment(h.env.id, number)).toMatchObject({
+      status: 'failed',
+      error: { code: 'insufficient_balance' },
+    })
+    expect(h.boxlite.deleteBox).toHaveBeenCalledTimes(1)
+    expect(h.supervisor.deploy).toHaveBeenCalledTimes(2)
+  })
+
+  test.each(['replacement', 'code', 'first'])(
+    'reads a queued %s deploy written before the admission field',
+    async (kind) => {
+      const h = await environment('billing-previous-' + kind)
+      const deploy = { kind: 'deploy', snapshot_id: await h.upload({ 'server.js': '' }), manifest: h.manifest }
+      if (kind !== 'first') expect((await h.run(deploy)).status).toBe('live')
+      const number = await h.enqueue({
+        ...deploy,
+        base_version: kind === 'first' ? 0 : 1,
+        manifest: kind === 'replacement' ? h.manifest + volume : h.manifest,
+      })
+      const { request } = (await store.deployment(h.env.id, number))!
+      delete request.admitted_replacement
+      await store.updateDeployment(h.env.id, number, { request })
+      billingAdmission.replace([h.app.org_id])
+      await h.ctx.orchestrator.runQueued(h.env.id)
+      const result = (await store.deployment(h.env.id, number))!
+      if (kind === 'replacement') {
+        expect(result.status).toBe('live')
+        expect(h.boxlite.deleteBox).toHaveBeenCalledTimes(1)
+      } else {
+        expect(result).toMatchObject({ status: 'failed', error: { code: 'insufficient_balance' } })
+        expect(h.boxlite.deleteBox).not.toHaveBeenCalled()
+      }
+    },
+  )
+
+  test('an indebted app can save its first config, while a queued build fails before creating resources', async () => {
+    const h = await environment('billing-queued')
+    const deploy = { kind: 'deploy', snapshot_id: await h.upload({ 'server.js': '' }), manifest: h.manifest + volume }
+    const number = await h.enqueue(deploy)
+    billingAdmission.replace([h.app.org_id])
+    await h.ctx.orchestrator.runQueued(h.env.id)
+    expect(await store.deployment(h.env.id, number)).toMatchObject({
+      status: 'failed',
+      error: { code: 'insufficient_balance', message: 'Insufficient balance. Top up your organization to continue.' },
+    })
+    expect(h.boxlite.createBox).not.toHaveBeenCalled()
+    expect(h.volumes.create).not.toHaveBeenCalled()
+    expect(await h.run({ kind: 'apply', manifest: h.manifest })).toMatchObject({ status: 'live', release: null })
+  })
 
   test('deploys source, applies a migration to that release and rolls configuration and database back together', async () => {
     const h = await environment('release-history')
@@ -592,7 +745,7 @@ withPostgres('hosted App deployment worker', () => {
     await h.ctx.resources.sleep(first.box_id!)
     const resumed = await h.run({ ...input, base_version: 1 })
     expect(resumed.box_id).toBe(first.box_id)
-    expect(h.boxlite.startBox).toHaveBeenCalledWith(first.box_id)
+    expect(h.boxlite.startBox).toHaveBeenCalledWith(first.box_id, h.env.id)
     const resized = h.manifest.replace('image="node"', 'image="node"\nsize="medium"')
     const applied = await h.run({ kind: 'apply', manifest: resized, base_version: 2 })
     expect(applied).toMatchObject({ status: 'live', release: resumed.release, box_id: resumed.box_id })

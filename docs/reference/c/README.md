@@ -1813,5 +1813,6 @@ export LD_LIBRARY_PATH=/path/to/boxlite/target/release:$LD_LIBRARY_PATH
 ### CPU ABI compatibility
 
 CPU arguments and `CBoxInfo.cpus` use `double`; rebuild callers with the matching header and library.
-Integer allocations preserve existing behavior; fractional allocations require a Linux execution host and round guest vCPUs upward.
-See [fractional CPUs](../../guides/resource-limits.md#fractional-cpus-linux) for enforcement and error semantics.
+
+Fractional allocations require Linux with the jailer enabled and round guest vCPUs upward. The Linux jailer attempts a host CPU quota for all allocations.
+See [CPU configuration](../../guides/resource-limits.md#cpu-configuration) for enforcement and error semantics.

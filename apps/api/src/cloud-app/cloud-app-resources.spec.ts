@@ -1,3 +1,8 @@
+import { billingAdmission } from '../box/services/billing-admission'
+import { BoxService } from '../box/services/box.service'
+import { BoxDesiredState } from '../box/enums/box-desired-state.enum'
+import { Context } from '../common/context/context'
+import { inDeployment } from './engine/billing'
 import type { AppRow, EnvRow } from './engine/db'
 import { NotFoundException } from '@nestjs/common'
 import { CloudAppResources } from './cloud-app-resources'
@@ -20,13 +25,14 @@ describe('hosted App platform resource adapters', () => {
       stop: jest.fn(),
       destroy: jest.fn(),
     }
+    const volumes = { create: jest.fn().mockResolvedValue({ id: 'volume', name: 'data' }), waitForReady: jest.fn() }
     const tunnels = { prepare: jest.fn(), revoke: jest.fn() }
     const waiter = { waitForStarted: jest.fn() }
     const query = jest.fn()
     const encryption = new EncryptionService({ getOrThrow: (key) => 'test-' + key } as never)
     const service = new CloudAppResources(
       boxes as never,
-      {} as never,
+      volumes as never,
       tunnels as never,
       waiter as never,
       organizations as never,
@@ -38,6 +44,7 @@ describe('hosted App platform resource adapters', () => {
       service,
       client: service.forOrganization('org'),
       boxes,
+      volumes,
       tunnels,
       query,
       organizations,
@@ -79,7 +86,9 @@ describe('hosted App platform resource adapters', () => {
     expect(await h.client.getBox('gone')).toBeNull()
     await expect(h.client.getBox('box')).rejects.toThrow('database offline')
     await h.client.startBox('box')
-    expect(h.boxes.start).toHaveBeenCalledWith('box', h.organization, expect.anything())
+    expect(h.boxes.start).toHaveBeenCalledWith('box', h.organization, expect.anything(), {
+      checkBillingAdmission: expect.any(Function),
+    })
     expect(h.organizations.assertOrganizationIsNotSuspended).toHaveBeenCalledWith(h.organization)
     expect(h.waiter.waitForStarted).toHaveBeenCalledWith('box', 'org', 120)
     await h.client.stopBox('box')
@@ -91,6 +100,73 @@ describe('hosted App platform resource adapters', () => {
     expect(h.query).toHaveBeenCalledWith(expect.stringContaining('DELETE'), ['gone', 'org'])
     h.organizations.findOne.mockResolvedValueOnce(null)
     await expect(h.client.startBox('box')).rejects.toThrow('Organization not found')
+  })
+
+  test('an admitted replacement can start its sleeping runtime, while ordinary starts still require balance', async () => {
+    const h = platform()
+    const stopped = { id: 'box', organizationId: 'org', state: BoxState.STOPPED, desiredState: BoxDesiredState.STOPPED }
+    const updateWhere = jest.fn().mockResolvedValue(stopped)
+    const boxes: BoxService = Object.assign(Object.create(BoxService.prototype), {
+      findOneByIdOrName: jest.fn().mockResolvedValue(stopped),
+      regionService: { findOne: jest.fn().mockResolvedValue({}) },
+      organizationService: h.organizations,
+      boxRepository: { updateWhere },
+      eventEmitter: { emit: jest.fn() },
+    })
+    h.boxes.start.mockImplementation(boxes.start.bind(boxes))
+    billingAdmission.replace(['org'])
+    try {
+      await inDeployment('env', 'org', true, async () => {
+        await h.client.startBox('box', 'env')
+        await expect(h.client.startBox('box', 'other-env')).rejects.toMatchObject({ code: 'insufficient_balance' })
+        await expect(h.client.startBox('box')).rejects.toMatchObject({ code: 'insufficient_balance' })
+      })
+      await expect(boxes.start('box', h.organization as never, Context.user())).rejects.toThrow(
+        'Insufficient balance. Top up your organization to continue.',
+      )
+      expect(updateWhere).toHaveBeenCalledTimes(1)
+    } finally {
+      billingAdmission.replace([])
+    }
+  })
+
+  test('denies new App volume creation before calling the platform for an indebted tenant', async () => {
+    const h = platform()
+    const volumes = h.service.volumesForOrganization('org')
+    const app = { id: 'app', org_id: 'org' } as AppRow
+    const env = { id: 'env', app_id: 'app' } as EnvRow
+    billingAdmission.replace(['org'])
+    try {
+      await expect(volumes.create(app, env, 'data')).rejects.toMatchObject({ code: 'insufficient_balance' })
+      expect(h.volumes.create).not.toHaveBeenCalled()
+      await inDeployment('env', 'org', true, async () => {
+        await expect(volumes.create(app, env, 'data')).resolves.toEqual({ id: 'volume', name: 'data' })
+        await expect(volumes.create(app, { ...env, id: 'other' }, 'data')).rejects.toMatchObject({
+          code: 'insufficient_balance',
+        })
+      })
+      expect(h.volumes.create).toHaveBeenCalledTimes(1)
+    } finally {
+      billingAdmission.replace([])
+    }
+  })
+
+  test('an admitted App volume proceeds if billing changes during organization lookup', async () => {
+    const h = platform()
+    h.organizations.findOne.mockImplementationOnce(async () => {
+      billingAdmission.replace(['org'])
+      return h.organization
+    })
+    try {
+      await expect(
+        h.service
+          .volumesForOrganization('org')
+          .create({ id: 'app', org_id: 'org' } as AppRow, { id: 'env', app_id: 'app' } as EnvRow, 'data'),
+      ).resolves.toEqual({ id: 'volume', name: 'data' })
+      expect(h.volumes.create).toHaveBeenCalledTimes(1)
+    } finally {
+      billingAdmission.replace([])
+    }
   })
 
   test('requires matching environment ownership before listing or creating a managed volume', async () => {

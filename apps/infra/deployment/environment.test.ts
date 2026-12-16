@@ -73,7 +73,7 @@ test('finds the workspace version when SST runs a bundle below .sst/platform', (
 
   try {
     mkdirSync(bundledModuleDirectory, { recursive: true })
-    writeFileSync(join(repositoryRoot, 'Cargo.toml'), '[workspace.package]\nversion = "1.2.3"\n')
+    writeFileSync(join(repositoryRoot, 'Cargo.toml'), `[workspace.metadata.tool]\nversion = "9.9.9"\n[workspace.package]\nversion = '1.2.3'\n`)
     writeFileSync(join(repositoryRoot, 'apps', 'Cargo.toml'), '[workspace.package]\nversion = "9.9.9"\n')
     writeFileSync(
       join(repositoryRoot, 'apps', 'infra', 'package.json'),

@@ -14,12 +14,13 @@ let outgoing: ((url: string, callback: () => void) => any) | undefined
 
 jest.mock('ws', () => ({
   __esModule: true,
-  default: class {
+  default: class extends EventEmitter {
     onmessage?: unknown
     onerror?: () => void
     onclose?: () => void
 
     constructor(url: string) {
+      super()
       const request = outgoing?.(url, () => undefined)
       request?.end()
       request?.emit('close')

@@ -56,6 +56,7 @@ describeWithRedis('Request replay through the production HTTP runner proxy', () 
   let dispatcher: McpDispatcher | undefined
   let runnerCalls = 0
   const boxService = {
+    findStartedExecAdmissionById: jest.fn(async () => null),
     findOneByIdOrName: jest.fn(async (id: string) => ({
       id,
       organizationId,
@@ -250,6 +251,32 @@ describeWithRedis('Request replay through the production HTTP runner proxy', () 
     } finally {
       upstream?.destroy()
     }
+  })
+
+  it('keeps a pre-dispatch admission refusal retryable', async () => {
+    // A pending Box refuses the keyed exec before resume or runner dispatch.
+    // That refusal proves nothing happened, so the same key must still execute
+    // once the Box is admitted instead of meeting the unknown fence.
+    reply = (_req, res) => res.writeHead(201).end('{ "execution_id": "after-admission" }\n')
+    const boxId = randomUUID()
+    const key = randomUUID()
+    const body = { command: '/bin/echo', args: ['hello'] }
+    boxService.findOneByIdOrName.mockResolvedValueOnce({
+      id: boxId,
+      organizationId,
+      runnerId: 'runner',
+      autoResume: false,
+      state: 'started',
+      desiredState: 'started',
+      creationAdmission: 'pending',
+    } as never)
+
+    const refusal = await send('POST', `${boxId}/exec`, key, body)
+    expect(refusal.status).toBe(409)
+
+    const retry = await send('POST', `${boxId}/exec`, key, body)
+    expect(retry.status).toBe(201)
+    expect(runnerCalls).toBe(1)
   })
 
   it('rejects keyed file downloads before runner dispatch', async () => {

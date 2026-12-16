@@ -158,31 +158,25 @@ impl From<ContainerInitConfig> for ContainerInitRequest {
         let proto_mounts: Vec<BindMount> = mounts
             .into_iter()
             .map(|m| {
-                let (kind, subpath, record, create_missing) = match m.payload {
+                let (kind, subpath, create_missing) = match m.payload {
                     crate::volumes::ContainerMountPayload::WholeDirectory => {
-                        (BindMountKind::WholeDirectory, String::new(), None, false)
+                        (BindMountKind::WholeDirectory, String::new(), false)
                     }
                     crate::volumes::ContainerMountPayload::SingleFile { file_name } => {
-                        (BindMountKind::SingleFile, file_name, None, false)
+                        (BindMountKind::SingleFile, file_name, false)
                     }
                     crate::volumes::ContainerMountPayload::ManagedSubDirectory {
                         sub_path,
                         create_missing,
-                    } => (
-                        BindMountKind::ManagedSubDirectory,
-                        sub_path,
-                        None,
-                        create_missing,
-                    ),
-                    // The runtime mounts the directory as it mounts a whole
-                    // directory; the guest records that mount under the key.
-                    crate::volumes::ContainerMountPayload::RecordedDirectory { key, added } => (
-                        BindMountKind::WholeDirectory,
-                        String::new(),
-                        Some((key, added)),
-                        false,
-                    ),
+                    } => (BindMountKind::ManagedSubDirectory, sub_path, create_missing),
                 };
+                // The runtime mounts a recorded mount as its kind says; the
+                // guest then records the mount it made under the key.
+                let (record_key, added) = m
+                    .record
+                    .as_ref()
+                    .map(|record| (record.key.clone(), record.added))
+                    .unwrap_or_default();
                 BindMount {
                     volume_name: m.volume_name,
                     destination: m.destination,
@@ -191,11 +185,8 @@ impl From<ContainerInitConfig> for ContainerInitRequest {
                     owner_gid: m.owner_gid,
                     kind: kind as i32,
                     subpath,
-                    record_key: record
-                        .as_ref()
-                        .map(|(key, _)| key.clone())
-                        .unwrap_or_default(),
-                    added: record.is_some_and(|(_, added)| added),
+                    record_key,
+                    added,
                     create_missing,
                 }
             })
@@ -709,7 +700,16 @@ mod tests {
             owner_uid: 0,
             owner_gid: 0,
             payload,
+            record: None,
         };
+        let mut managed = mount(crate::volumes::ContainerMountPayload::ManagedSubDirectory {
+            sub_path: "team/backend".to_string(),
+            create_missing: false,
+        });
+        managed.record = Some(crate::volumes::MountRecord {
+            key: "delivery-1".to_string(),
+            added: true,
+        });
 
         iface
             .init(ContainerInitConfig {
@@ -721,10 +721,7 @@ mod tests {
                     mount(crate::volumes::ContainerMountPayload::SingleFile {
                         file_name: "app.conf".to_string(),
                     }),
-                    mount(crate::volumes::ContainerMountPayload::ManagedSubDirectory {
-                        sub_path: "team/backend".to_string(),
-                        create_missing: false,
-                    }),
+                    managed,
                 ],
                 ca_certs: Vec::new(),
                 tty: false,
@@ -748,6 +745,9 @@ mod tests {
         for (mount, (kind, subpath)) in request.mounts.iter().zip(expected) {
             assert_eq!(mount.kind, kind as i32);
             assert_eq!(mount.subpath, subpath);
+            let recorded = kind == boxlite_shared::BindMountKind::ManagedSubDirectory;
+            assert_eq!(mount.record_key, if recorded { "delivery-1" } else { "" });
+            assert_eq!(mount.added, recorded);
         }
     }
 

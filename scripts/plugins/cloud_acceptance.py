@@ -92,18 +92,15 @@ def exercise(client, report):
     report['tools'] = [tool['name'] for tool in tools]
     report['review_findings'] = [tool['name'] + ': missing title' for tool in tools
                                   if not (tool.get('title') or tool.get('annotations', {}).get('title'))]
-    if 'invoke_api_endpoint' in report['tools']:
-        report['review_findings'].append('Review catch-all invoke_api_endpoint against Claude read/write separation requirement')
-    required = {'createBox', 'getBox', 'startExecution', 'uploadFiles', 'downloadFiles', 'stopBox', 'removeBox',
-                'read_api_endpoint', 'write_api_endpoint'}
-    if not required.issubset(report['tools']):
-        raise RuntimeError('Required tools were not discovered')
+    required = ['createBox', 'listBoxes', 'getBox', 'startBox', 'stopBox', 'removeBox',
+                'startExecution', 'getExecution', 'uploadFiles', 'downloadFiles']
+    if sorted(report['tools']) != sorted(required):
+        raise RuntimeError('Unexpected MCP tools')
     name = 'plugin-check-' + uuid.uuid4().hex[:12]
     report['resource_name'] = name
     box = None
     try:
-        created = client.call('createBox', {'body': {'name': name, 'image': 'python', 'cpus': 1,
-                              'memory_mib': 512, 'network': {'inbound': {'mode': 'enabled'}}}})
+        created = client.call('createBox', {'body': {'name': name, 'image': 'python', 'cpus': 1, 'memory_mib': 512}})
         box = created['box_id']
         report['box_id'] = box
         report['checks'].append('createBox')
@@ -132,34 +129,6 @@ def exercise(client, report):
         if actual != b'version-one\n':
             raise RuntimeError('File roundtrip returned unexpected content')
         report['checks'].append('archive-roundtrip')
-        server = client.call('startExecution', {'box_id': box, 'body': {'command': 'python3',
-                             'args': ['-m', 'http.server', '8000', '--directory', destination]}, 'wait': False})
-        report['app_execution_id'] = server['execution_id']
-        client.call('get_api_endpoint_schema', {'operationId': 'prepareTunnel'})
-        tunnel = client.call('write_api_endpoint', {'operationId': 'prepareTunnel',
-                             'arguments': {'box_id': box, 'port': 8000, 'body': {'isPublic': True}}})
-        report['tunnel_fields'] = sorted(tunnel)
-        public_url = tunnel['uri']
-        report['public_url'] = public_url
-        if not public_url.startswith('https://'):
-            raise RuntimeError('Tunnel did not return HTTPS')
-
-        def public_content(expected):
-            deadline = time.monotonic() + 45
-            while True:
-                try:
-                    with urllib.request.urlopen(public_url.rstrip('/') + '/message.txt', timeout=10) as response:
-                        if response.read(1024) == expected:
-                            return
-                except (urllib.error.URLError, TimeoutError):
-                    # The guest server or tunnel may still be starting; retry until the deadline below.
-                    pass
-                if time.monotonic() >= deadline:
-                    raise RuntimeError('Public application content did not match before deadline')
-                time.sleep(1)
-
-        public_content(b'version-one\n')
-        report['checks'].append('public-app-feature')
         execute("from pathlib import Path; Path('/workspace/plugin-check/persistent.txt').write_text('keep')")
         client.call('uploadFiles', {**upload, 'body_base64': archive_bytes(b'version-two\n')})
         if client.call('getBox', {'box_id': box})['box_id'] != box:
@@ -167,8 +136,10 @@ def exercise(client, report):
         if execute("from pathlib import Path; print(Path('/workspace/plugin-check/persistent.txt').read_text())").strip() != 'keep':
             raise RuntimeError('Persistent data changed')
         report['checks'].append('update-preserves-box-and-data')
-        public_content(b'version-two\n')
-        report['checks'].append('same-url-serves-updated-app')
+        updated = execute("from pathlib import Path; print(Path('/workspace/plugin-check/message.txt').read_bytes().hex())")
+        if updated.strip() != b'version-two\n'.hex():
+            raise RuntimeError('Updated file content mismatch')
+        report['checks'].append('updated-file-content')
         missing = client.call('getBox', {'box_id': 'plugin-missing-' + uuid.uuid4().hex}, error=True)
         if missing.get('structuredContent', {}).get('statusCode') != 404:
             raise RuntimeError('Unknown Box did not return not-found')

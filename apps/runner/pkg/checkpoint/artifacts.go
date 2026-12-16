@@ -11,15 +11,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/boxlite-ai/runner/pkg/storage"
+	"github.com/boxlite-ai/runner/pkg/validutil"
+	"github.com/google/uuid"
+	"golang.org/x/sys/unix"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
-
-	"github.com/boxlite-ai/runner/pkg/storage"
-	"github.com/google/uuid"
-	"golang.org/x/sys/unix"
 )
 
 const (
@@ -244,7 +244,17 @@ func (a Artifacts) lock(ctx context.Context, ref Reference) (string, func(), err
 	if a.Root == "" {
 		return "", nil, fmt.Errorf("checkpoint work directory is required")
 	}
-	directory := filepath.Join(a.Root, ref.CheckpointID, ref.ExportJobID)
+	// validateReference already pins both IDs to canonical UUIDs; the copies below
+	// carry that proof into the path so the join never touches the raw input.
+	checkpointID, err := validutil.SafePathElement(ref.CheckpointID)
+	if err != nil {
+		return "", nil, err
+	}
+	exportJobID, err := validutil.SafePathElement(ref.ExportJobID)
+	if err != nil {
+		return "", nil, err
+	}
+	directory := filepath.Join(a.Root, checkpointID, exportJobID)
 	locks := filepath.Join(a.Root, ".locks")
 	if err := durableDirectories(a.Root); err != nil {
 		return "", nil, err
@@ -252,7 +262,7 @@ func (a Artifacts) lock(ctx context.Context, ref Reference) (string, func(), err
 	if err := privateDirectory(locks); err != nil {
 		return "", nil, err
 	}
-	file, err := os.OpenFile(filepath.Join(locks, ref.CheckpointID+"-"+ref.ExportJobID), os.O_CREATE|os.O_RDWR|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0600)
+	file, err := os.OpenFile(filepath.Join(locks, checkpointID+"-"+exportJobID), os.O_CREATE|os.O_RDWR|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0600)
 	if err != nil {
 		return "", nil, err
 	}

@@ -50,7 +50,6 @@ const ROUTES = [
   ['org-settings', '/dashboard/settings'],
   ['org-members', '/dashboard/settings?tab=member'],
   ['quickstart', '/dashboard/quickstart'],
-  ['welcome', '/dashboard/welcome'],
   ['landing', '/'],
   ['not-found', '/dashboard/nope'],
   ['ci-callback', '/settings/ci/callback'],
@@ -232,7 +231,6 @@ try {
   const baseStore = {
     'boxlite-theme': 'dark',
     'boxlite-navigation-expanded': 'false',
-    'SkipOnboarding_mock-user-00000000': 'true',
     'desktop-review-empty': '0',
     'desktop-review-empty-members': '0',
   }

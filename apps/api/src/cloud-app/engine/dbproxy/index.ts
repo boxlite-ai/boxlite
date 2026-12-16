@@ -7,7 +7,8 @@ import { principalStorage } from '../platform-principal'
  *
  * Activity: one row per proxy run (the CLI names it with `X-BoxLite-Proxy-Session`), action
  * `db.proxy`, detail `{role, session, started_at, ended_at, duration_ms, connections, open,
- * statements, refused}`, updated as its connections open and close.
+ * statements, refused}`, updated as its connections open and close. A run's writes are
+ * serialized; a failing write is logged, never surfaced as an unhandled rejection.
  */
 import type { IncomingMessage } from 'node:http'
 import type { Duplex } from 'node:stream'
@@ -32,6 +33,8 @@ interface ProxyRun {
   statements: number
   refused: number
   timer?: NodeJS.Timeout
+  /** The Activity writes requested so far; the next one waits for these. */
+  writes: Promise<unknown>
 }
 
 const runs = new Map<string, ProxyRun>()
@@ -58,41 +61,76 @@ function track(ctx: Ctx, app: AppRow, env: EnvRow, actor: string, role: 'reader'
     statements: run.statements,
     refused: run.refused,
   })
+  /** Writes `state` once the run's earlier states are written; one that fails does not hold back the rest. */
+  const write = (run: ProxyRun, state: Record<string, unknown>) => {
+    const pending = run.writes.then(() => record(ctx, run, state))
+    run.writes = pending.catch(() => undefined)
+    return pending
+  }
+  /** The run this connection opened or joined. */
+  let joined: ProxyRun | undefined
   return {
     async onOpen() {
       let run = runs.get(key)
       if (!run) {
         const started = Date.now()
-        await ctx.store.recordActivity(app.id, env.name, actor, 'db.proxy', {
-          role,
-          session,
-          started_at: new Date(started).toISOString(),
+        const created: ProxyRun = {
+          activityId: 0,
+          started,
+          open: 0,
+          connections: 0,
+          statements: 0,
+          refused: 0,
+          writes: Promise.resolve(),
+        }
+        // Registered before anything is awaited: a short session closes before its Activity row exists.
+        runs.set(key, created)
+        created.writes = (async () => {
+          // The insert answers with its own row. Looking the row up afterwards
+          // would race another run of this app: each would take the latest one.
+          created.activityId = await ctx.store.recordActivity(app.id, env.name, actor, 'db.proxy', {
+            role,
+            session,
+            started_at: new Date(started).toISOString(),
+          })
+          console.log(`[db-proxy] ${app.name}/${env.name} ${role} session ${session} opened by ${actor}`)
+        })().catch((error: unknown) => {
+          // Without a row there is nothing to record: the next connection of the run creates one.
+          // Connections that joined this run keep updating `activityId` 0, which touches nothing:
+          // their session detail is lost with the row.
+          if (runs.get(key) === created) runs.delete(key)
+          throw error
         })
-        const row = (await ctx.store.get<{ id: number }>(
-          'SELECT id FROM activity WHERE app_id = ? AND action = ? ORDER BY id DESC LIMIT 1',
-          app.id,
-          'db.proxy',
-        ))!
-        run = { activityId: row.id, started, open: 0, connections: 0, statements: 0, refused: 0 }
-        runs.set(key, run)
-        console.log(`[db-proxy] ${app.name}/${env.name} ${role} session ${session} opened by ${actor}`)
+        run = created
       }
+      joined = run
       if (run.timer) clearTimeout(run.timer)
       run.open++
       run.connections++
-      await record(ctx, run, detail(run))
+      await write(run, detail(run))
     },
     async onClose(stats: { statements: number; refused: number }) {
       openPerEnv.set(envKey, Math.max(0, (openPerEnv.get(envKey) ?? 1) - 1))
-      const run = runs.get(key)
+      const run = joined
       if (!run) return
       run.open--
       run.statements += stats.statements
       run.refused += stats.refused
-      await record(ctx, run, detail(run))
-      if (!run.open) {
-        run.timer = setTimeout(() => runs.delete(key), SESSION_LINGER_MS)
-        run.timer.unref()
+      try {
+        await write(run, detail(run))
+      } finally {
+        // The linger timer must arm even when the write fails: a throw here
+        // would otherwise leak the run entry forever. A prior timer (armed by
+        // an earlier close) is cleared before re-arming, and the callback only
+        // deletes the run while no connection is left open — a close that
+        // overlapped a re-open must not orphan a live run.
+        if (run.timer) clearTimeout(run.timer)
+        if (!run.open) {
+          run.timer = setTimeout(() => {
+            if (!run.open && runs.get(key) === run) runs.delete(key)
+          }, SESSION_LINGER_MS)
+          run.timer.unref()
+        }
       }
     },
     /** A connection that never reached the database still frees its slot. */
@@ -176,7 +214,8 @@ export function handleDbConnect(ctx: Ctx, req: IncomingMessage, socket: Duplex, 
       typeof header === 'string' && /^[A-Za-z0-9-]{8,64}$/.test(header)
         ? header
         : `c-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
-    const t = track(ctx, app, env, actor, write ? 'owner' : 'reader', session)
+    const role = write ? 'owner' : 'reader'
+    const t = track(ctx, app, env, actor, role, session)
     let reached = false
     ws.on('close', () => {
       if (!reached) t.release()
@@ -186,11 +225,27 @@ export function handleDbConnect(ctx: Ctx, req: IncomingMessage, socket: Duplex, 
       write,
       main: env.name === 'main',
       login: (refresh) => appdb.loginUrl!(ownerUrl, write ? 'owner' : 'reader', { refresh }),
+      // session.ts fires both without awaiting: a failed Activity write must be logged here,
+      // or it reaches Node as an unhandled rejection, which exits the process.
       onOpen: async () => {
         reached = true
-        await t.onOpen()
+        await t
+          .onOpen()
+          .catch((err: unknown) =>
+            console.warn(
+              `[db-proxy] ${app.name}/${env.name} ${role} session ${session} opening not recorded: ${(err as Error)?.message ?? err}`,
+            ),
+          )
       },
-      onClose: async (stats) => await t.onClose(stats),
+      onClose: async (stats) => {
+        await t
+          .onClose(stats)
+          .catch((err: unknown) =>
+            console.warn(
+              `[db-proxy] ${app.name}/${env.name} ${role} session ${session} closing not recorded: ${(err as Error)?.message ?? err}`,
+            ),
+          )
+      },
     })
   })()
 }

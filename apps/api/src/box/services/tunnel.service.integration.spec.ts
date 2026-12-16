@@ -90,7 +90,8 @@ describeIfDatabase('TunnelService revoke (integration, real Postgres)', () => {
 
   it('closes a public port at once, even behind a cached allowance', async () => {
     await service.prepare(boxId, 3000)
-    await expect(service.isPublicAccessAllowed(boxId, 3000)).resolves.toBe(true)
+    await expect(service.access(boxId, 3000)).resolves.toMatchObject({ organizationId })
+    await expect(service.publicTunnelOwner(boxId, 3000)).resolves.toMatchObject({ organizationId })
 
     await service.revoke(boxId, 3000)
 

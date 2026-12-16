@@ -27,7 +27,7 @@ func TestPreviewActivityNavigation(t *testing.T) {
 			var count atomic.Int32
 			api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path == "/api/preview/AbCdEf123456/tunnels/3000/access" {
-					_ = json.NewEncoder(w).Encode(tunnelGrant{ID: "tunnel-1", BoxID: "AbCdEf123456", Port: 3000, IsPublic: true, Generation: 1})
+					_ = json.NewEncoder(w).Encode(tunnelAccessGrant{tunnelGrant{ID: "tunnel-1", BoxID: "AbCdEf123456", Port: 3000, IsPublic: true, Generation: 1}, boxBillingOwner{OrganizationID: "org-1"}})
 					return
 				}
 				if r.URL.Path == "/api/box/AbCdEf123456/last-activity" {
@@ -58,7 +58,7 @@ func TestPreviewActivityNavigation(t *testing.T) {
 			}
 			select {
 			case request := <-calls:
-				if request.Header.Get("X-BoxLite-Preview-Open") != "1" || request.Header.Get("Authorization") != "Bearer proxy-key" {
+				if request.Header.Get(ownerOrganizationHeader) != "org-1" || request.Header.Get(activityLifetimeHeader) != "false" || request.Header.Get("X-BoxLite-Preview-Open") != "1" || request.Header.Get("Authorization") != "Bearer proxy-key" {
 					t.Fatal("missing authenticated preview marker")
 				}
 			case <-time.After(3 * time.Second):
@@ -105,7 +105,7 @@ func TestPreviewActivityExcludesAssetsAndDeniedNavigations(t *testing.T) {
 				if test.denied {
 					w.WriteHeader(http.StatusNotFound)
 				} else if r.URL.Path == "/api/preview/AbCdEf123456/tunnels/3000/access" {
-					_ = json.NewEncoder(w).Encode(tunnelGrant{ID: "tunnel-1", BoxID: "AbCdEf123456", Port: 3000, IsPublic: true, Generation: 1})
+					_ = json.NewEncoder(w).Encode(tunnelAccessGrant{tunnelGrant{ID: "tunnel-1", BoxID: "AbCdEf123456", Port: 3000, IsPublic: true, Generation: 1}, boxBillingOwner{OrganizationID: "org-1"}})
 				} else {
 					w.WriteHeader(http.StatusOK)
 				}

@@ -1,4 +1,4 @@
-//! OpenSpec PR-3 acceptance on Linux x86_64 KVM.
+//! OpenSpec PR-3 and `unify-mount-declarations` acceptance on Linux x86_64 KVM.
 //! Run with `BOXLITE_TEST_ENGINE=native make test:integration:vmm:m2:run MATRIX_TEST_SUITES=runtime_mounts`.
 
 #![cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
@@ -27,6 +27,8 @@ fn request(source: &Path, target: &str, read_only: bool) -> MountOptions {
         source: source.into(),
         target: target.into(),
         read_only,
+        managed_volume: None,
+        sub_path: None,
     }
 }
 
@@ -275,6 +277,38 @@ async fn live_mounts_keep_lazy_references_and_support_remount() {
         assert_eq!(run(&bx, "cat /work/probe").await, (0, "replacement".into()));
         assert_ne!(run(&bx, "touch /work/denied").await.0, 0);
         release(&bx, held, "original").await;
+
+        let (id, payload) = volume(lab, "volume").await;
+        for read_only in [false, true] {
+            let selector = if read_only { id.as_str() } else { "volume" };
+            let added = mounts
+                .add(MountOptions {
+                    source: "".into(),
+                    target: "/volume".into(),
+                    read_only,
+                    managed_volume: Some(selector.into()),
+                    sub_path: None,
+                })
+                .await
+                .unwrap();
+            assert_eq!(added.managed_volume.as_deref(), Some(id.as_str()));
+            assert_eq!(added.state, MountState::Mounted);
+            assert_eq!(added.read_only, read_only);
+            assert!(added.source.as_os_str().is_empty());
+            assert_eq!(run(&bx, "cat /volume/probe").await, (0, "volume".into()));
+            if read_only {
+                assert_ne!(run(&bx, "touch /volume/denied").await.0, 0);
+                assert!(!payload.join("denied").exists());
+            } else {
+                demand(&bx, "printf guest > /volume/from-guest").await;
+                assert_eq!(
+                    std::fs::read_to_string(payload.join("from-guest")).unwrap(),
+                    "guest"
+                );
+            }
+            mounts.remove("/volume").await.unwrap();
+            demand(&bx, "test ! -e /volume/probe").await;
+        }
         bx.stop().await.unwrap();
     })
     .await;
@@ -285,14 +319,28 @@ async fn live_mounts_keep_lazy_references_and_support_remount() {
 async fn creation_formats_deliver_once_and_remove_persistently() {
     scenario(async |lab| {
         let data = source("creation");
-        for typed in [false, true] {
+        let (id, payload) = volume(lab, "creation").await;
+        std::fs::create_dir(payload.join("team")).unwrap();
+        std::fs::write(payload.join("team/probe"), "creation").unwrap();
+        for (typed, managed) in [(false, false), (true, false), (false, true), (true, true)] {
             let mut opts = options();
             if typed {
-                let mut mount = MountSpec::bind_mount(data.path().to_str().unwrap(), "/work");
+                let mut mount = if managed {
+                    MountSpec::volume_mount(&id, "/work")
+                } else {
+                    MountSpec::bind_mount(data.path().to_str().unwrap(), "/work")
+                };
+                if managed {
+                    mount.sub_path = Some("team".into());
+                }
                 mount.read_only = true;
                 opts.mounts.push(mount);
             } else {
-                let mut volume = VolumeSpec::bind_mount(data.path().to_str().unwrap(), "/work");
+                let mut volume = if managed {
+                    VolumeSpec::managed_volume(&id, "/work")
+                } else {
+                    VolumeSpec::bind_mount(data.path().to_str().unwrap(), "/work")
+                };
                 volume.read_only = true;
                 opts.volumes.push(volume);
             }
@@ -625,4 +673,18 @@ async fn directories_nested_at_runtime_come_back_in_order_after_a_restart() {
         bx.stop().await.unwrap();
     })
     .await;
+}
+
+/// A managed volume holding `probe`: its id and its payload directory.
+async fn volume(lab: &Lab, probe: &str) -> (String, std::path::PathBuf) {
+    let volume = lab
+        .runtime()
+        .volumes()
+        .unwrap()
+        .create(Some(probe))
+        .await
+        .unwrap();
+    let payload = lab.home.path.join("volumes").join(&volume.id).join("_data");
+    std::fs::write(payload.join("probe"), probe).unwrap();
+    (volume.id, payload)
 }

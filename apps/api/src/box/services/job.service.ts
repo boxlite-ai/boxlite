@@ -4,32 +4,81 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { ConflictException, Injectable, Logger, NotFoundException, ServiceUnavailableException } from '@nestjs/common'
+import {
+  ConflictException,
+  Injectable,
+  Logger,
+  NotFoundException,
+  OnModuleDestroy,
+  ServiceUnavailableException,
+} from '@nestjs/common'
 import { JobConflictError } from '../errors/job-conflict.error'
+import { BoxConflictError } from '../errors/box-conflict.error'
 import { InjectRepository } from '@nestjs/typeorm'
 import { Repository, LessThan, MoreThan, In, EntityManager } from 'typeorm'
 import { Box } from '../entities/box.entity'
 import { Job } from '../entities/job.entity'
 import { JobDto, JobStatus, JobType, ResourceType } from '../dto/job.dto'
 import { ResourceTypeForJobType } from '../dto/job-type-map.dto'
+import { BoxCreationAdmission } from '../enums/box-creation-admission.enum'
+import { BoxDesiredState } from '../enums/box-desired-state.enum'
+import { BoxState } from '../enums/box-state.enum'
 import { InjectRedis } from '@nestjs-modules/ioredis'
 import { Redis } from 'ioredis'
 import { Cron, CronExpression } from '@nestjs/schedule'
 import { JobStateHandlerService } from './job-state-handler.service'
 import { requiresVolumeMountOptions, VOLUME_MOUNT_OPTIONS_CAPABILITY } from '../utils/runner-volume-mount-options'
-import { propagation, context as otelContext } from '@opentelemetry/api'
+import { propagation, context as otelContext, ROOT_CONTEXT } from '@opentelemetry/api'
 import { PaginatedList } from '../../common/interfaces/paginated-list.interface'
 import { runnerJobQueueKey } from '../constants/runner-job-queue'
 import { startTimedOperation, WithInstrumentation } from '../../common/decorators/otel.decorator'
+import { jobStatusFlushConfig } from '../../config/configuration'
 import { isUUID } from 'class-validator'
 
 const REDIS_BLOCKING_COMMAND_TIMEOUT_BUFFER_MS = 3_000
 
 const DEFAULT_STALE_TIMEOUT_MINUTES = 10
+export const JOB_STATUS_BATCH_MAX_WAIT_MS = 5
+export const JOB_STATUS_BATCH_MAX_SIZE = 32
+
+type RunnerStatusUpdate = {
+  jobId: string
+  runnerId: string
+  status: JobStatus
+  errorMessage?: string
+  resultMetadata?: string
+}
+
+type PendingRunnerStatusUpdate = RunnerStatusUpdate & {
+  resolve: (job: Job) => void
+  reject: (error: unknown) => void
+}
+
+type CreateJobOptions = {
+  direct?: boolean
+  boxSnapshot?: Pick<Box, 'id' | 'state' | 'desiredState' | 'pending' | 'runnerId' | 'creationAdmission' | 'updatedAt'>
+}
+
+function sameRunnerStatusPayload(a: RunnerStatusUpdate, b: RunnerStatusUpdate): boolean {
+  // runnerId must match: the statement only validates the lead's runner, so a
+  // different runner joining the same jobId would otherwise be resolved with
+  // another runner's Job (leak) or drag the owner down with its rejection.
+  return (
+    a.runnerId === b.runnerId &&
+    a.status === b.status &&
+    a.errorMessage === b.errorMessage &&
+    a.resultMetadata === b.resultMetadata
+  )
+}
 
 @Injectable()
-export class JobService {
+export class JobService implements OnModuleDestroy {
   private readonly logger = new Logger(JobService.name)
+  private readonly pendingRunnerStatusUpdates = new Map<string, PendingRunnerStatusUpdate[]>()
+  private runnerStatusFlush?: Promise<void>
+  private runnerStatusTimer?: NodeJS.Timeout
+  private destroyed = false
+  private readonly batchFlushEnabled = jobStatusFlushConfig().batchEnabled
 
   constructor(
     @InjectRepository(Job)
@@ -43,7 +92,8 @@ export class JobService {
   /**
    * Create a job within the provided transaction manager
    * With a manager, the transaction owner must call notifyRunner after commit.
-   * With null, insertion commits before this method notifies the runner.
+   * With null, queued insertion commits before this method notifies the runner.
+   * Direct CREATE_BOX insertion starts IN_PROGRESS and leaves dispatch to the caller.
    * @template T The JobType enum value - ensures compile-time type safety for resourceType and payload
    */
   @WithInstrumentation('box.job_create')
@@ -54,6 +104,7 @@ export class JobService {
     resourceType: ResourceTypeForJobType<T>,
     resourceId: string,
     payload?: string | Record<string, any>,
+    options: CreateJobOptions = {},
   ): Promise<Job> {
     // Use provided manager if available, otherwise use default repository
     const repo = manager ? manager.getRepository(Job) : this.jobRepository
@@ -64,27 +115,40 @@ export class JobService {
     const encodedPayload = typeof payload === 'string' ? payload : payload ? JSON.stringify(payload) : undefined
 
     try {
+      const now = new Date()
       const job = new Job({
         type,
         runnerId,
         resourceType,
         resourceId,
-        status: JobStatus.PENDING,
+        status: options.direct ? JobStatus.IN_PROGRESS : JobStatus.PENDING,
         payload: encodedPayload,
         traceContext,
       })
+      if (options.direct) {
+        job.startedAt = now
+        job.updatedAt = now
+        // IN_PROGRESS at insert, but invisible to the startup recovery listing
+        // until the dispatch resolves; see directDispatching on the entity.
+        job.directDispatching = true
+      }
 
-      await repo.insert(job)
+      if (options.boxSnapshot) {
+        await this.insertJobAtSnapshot(repo, job, options.boxSnapshot)
+      } else {
+        await repo.insert(job)
+      }
 
       // Log with context-specific info
       const contextInfo = resourceId ? `${resourceType} ${resourceId}` : 'N/A'
 
       this.logger.debug(`Created job ${job.id} of type ${type} for ${contextInfo} on runner ${runnerId}`)
 
-      if (!manager) await this.notifyRunner(runnerId, job.id)
+      if (!manager && !options.direct) await this.notifyRunner(runnerId, job.id)
 
       return job
     } catch (error) {
+      if (error instanceof BoxConflictError) throw error
       if (error.code === '23505') {
         if (
           error.constraint === 'IDX_UNIQUE_INCOMPLETE_JOB' ||
@@ -113,6 +177,97 @@ export class JobService {
     }
   }
 
+  private async insertJobAtSnapshot(
+    repo: Repository<Job>,
+    job: Job,
+    snapshot: NonNullable<CreateJobOptions['boxSnapshot']>,
+  ): Promise<void> {
+    // A speculative first dispatch snapshots the Box while it is still pending,
+    // so the admission transition racing it (pending → admitted, which stamps
+    // both columns with one shared DB timestamp) is the only concurrent write
+    // that must not fence the insert. Every other path — an admitted or
+    // rejected snapshot, a retry that re-read the row, a committed destroy —
+    // keeps the exact-version predicate below.
+    const allowAdmittedAdmission =
+      job.type === JobType.CREATE_BOX &&
+      snapshot.state === BoxState.UNKNOWN &&
+      snapshot.desiredState === BoxDesiredState.STARTED &&
+      snapshot.pending === true &&
+      snapshot.creationAdmission === BoxCreationAdmission.PENDING
+    const admissionPredicate = allowAdmittedAdmission
+      ? `AND (
+           ("creationAdmission" = $22
+             AND "updatedAt" >= $23::timestamptz
+             AND "updatedAt" < ($23::timestamptz + interval '1 millisecond'))
+           OR ("creationAdmission" = 'admitted'
+             AND "creationAdmissionUpdatedAt" IS NOT NULL
+             AND "updatedAt" = "creationAdmissionUpdatedAt"
+             AND "updatedAt" >= $23::timestamptz)
+         )`
+      : `AND "creationAdmission" = $22
+         AND "updatedAt" >= $23::timestamptz
+         AND "updatedAt" < ($23::timestamptz + interval '1 millisecond')`
+    const rows = (await repo.query(
+      `INSERT INTO job (
+         id, version, type, status, "runnerId", "resourceType", "resourceId",
+         payload, "resultMetadata", "traceContext", "errorMessage", "directDispatching",
+         "startedAt", "completedAt", "createdAt", "updatedAt"
+       )
+       SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11, $12, $13, $14, $15, $16
+       WHERE EXISTS (
+         SELECT 1 FROM box
+         WHERE id = $17
+           AND state = $18
+           AND "desiredState" = $19
+           AND pending = $20
+           AND "runnerId" = $21
+           ${admissionPredicate}
+       )
+       RETURNING *`,
+      [
+        job.id,
+        job.version,
+        job.type,
+        job.status,
+        job.runnerId,
+        job.resourceType,
+        job.resourceId,
+        job.payload,
+        job.resultMetadata ?? null,
+        job.traceContext === null ? null : JSON.stringify(job.traceContext),
+        job.errorMessage,
+        job.directDispatching,
+        job.startedAt,
+        job.completedAt,
+        job.createdAt,
+        job.updatedAt,
+        snapshot.id,
+        snapshot.state,
+        snapshot.desiredState,
+        snapshot.pending,
+        snapshot.runnerId,
+        snapshot.creationAdmission,
+        snapshot.updatedAt,
+      ],
+    )) as Job[]
+    if (rows.length !== 1) throw new BoxConflictError()
+    // PostgreSQL stores microseconds while Date carries milliseconds. Monotonic
+    // Box writes advance by at least 1ms, so the half-open range above identifies
+    // the committed snapshot without losing versions to timestamp truncation.
+    // The admitted branch matches the admission transition itself, which stamps
+    // "updatedAt" and "creationAdmissionUpdatedAt" from one DB-computed value.
+    // The transition computes that stamp from the locked row, so it advances
+    // past every write committed before it took the lock. Any later write
+    // re-bumps updatedAt alone and breaks the equality, so the branch can
+    // never admit past a destructive change. What it deliberately accepts:
+    // concurrent writes to fields the predicate does not pin (autoStop,
+    // autoDelete, autoResume, ...) that commit between the snapshot read and
+    // the admission leave the job's copied values milliseconds stale — the
+    // pinned lifecycle columns and the box row itself are current, and the
+    // next sync corrects the rest.
+    Object.assign(job, rows[0])
+  }
+
   /** Best-effort wake-up for a committed job; polling recovers missed notifications. */
   async notifyRunner(runnerId: string, jobId: string): Promise<void> {
     const attributes = { component: JobService.name, method: 'notifyRunner' }
@@ -128,6 +283,51 @@ export class JobService {
         // Job is still in DB, runner will pick it up via fallback polling
       }
     })
+  }
+
+  /**
+   * Requeues a direct-created CREATE_BOX whose dispatch provably never reached the
+   * runner: IN_PROGRESS returns to PENDING with startedAt cleared, so the long-poll
+   * chain can claim it again. Returns false when the job is no longer IN_PROGRESS on
+   * this runner and must not be requeued.
+   */
+  async requeueDirectCreateJob(jobId: string, runnerId: string): Promise<boolean> {
+    const [rows] = (await this.jobRepository.query(
+      `UPDATE job AS j
+       SET status='PENDING',
+           "startedAt"=NULL,
+           "directDispatching"=false,
+           "updatedAt"=$3,
+           version=j.version+1
+       WHERE j.id=$1
+         AND j."runnerId"=$2
+         AND j.status='IN_PROGRESS'
+       RETURNING j.id`,
+      [jobId, runnerId, new Date()],
+    )) as [Job[], number]
+    return rows.length > 0
+  }
+
+  /**
+   * Returns a dispatched CREATE_BOX to ordinary claimed semantics once the
+   * intake has answered 202 (or the outcome stayed ambiguous): the row leaves
+   * the direct dispatching state, so a startup scan that runs from here on
+   * replays it like any other IN_PROGRESS job; one that already ran skips it,
+   * see findJobsForRunner. Fails silently — the stale sweep or the terminal
+   * callback still owns a row that changed underneath us.
+   */
+  async markDirectCreateAccepted(jobId: string, runnerId: string): Promise<void> {
+    await this.jobRepository.query(
+      `UPDATE job AS j
+       SET "directDispatching"=false,
+           "updatedAt"=$3,
+           version=j.version+1
+       WHERE j.id=$1
+         AND j."runnerId"=$2
+         AND j.status='IN_PROGRESS'
+         AND j."directDispatching"=true`,
+      [jobId, runnerId, new Date()],
+    )
   }
 
   async findOne(jobId: string): Promise<Job | null> {
@@ -175,6 +375,10 @@ export class JobService {
       blockingClient = this.redis.duplicate({
         commandTimeout: maxTimeout * 1000 + REDIS_BLOCKING_COMMAND_TIMEOUT_BUFFER_MS,
         retryStrategy: () => null,
+        // BRPOP blocks this socket for up to maxTimeout; auto-pipelining does
+        // not exclude blocking commands, so any command queued behind a hung
+        // BRPOP would silently wait for it.
+        enableAutoPipelining: false,
       })
 
       // Wrap BRPOP in a promise that can be aborted
@@ -261,6 +465,9 @@ export class JobService {
     errorMessage?: string,
     resultMetadata?: string,
   ): Promise<Job> {
+    // Captured inside the transaction for the dispatch decision after it
+    // commits: a callback repeating the locked status is a redelivery.
+    let previousStatus: JobStatus | undefined
     const updatedJob = await this.jobRepository.manager.transaction(async (manager) => {
       const job = await manager.findOne(Job, {
         where: { id: jobId },
@@ -274,6 +481,7 @@ export class JobService {
         throw new ConflictException(`Invalid job status transition from ${job.status} to ${status} for job ${jobId}`)
       }
 
+      previousStatus = job.status
       job.status = status
       if (errorMessage) {
         job.errorMessage = errorMessage
@@ -303,7 +511,22 @@ export class JobService {
     this.logger.debug(`Updated job ${jobId} status to ${status}`)
 
     // Handle job completion for v2 runners - update box, artifact, or backup state.
-    if (status === JobStatus.COMPLETED || status === JobStatus.FAILED) {
+    // A callback repeating the status the job already carries is a redelivery,
+    // not a transition: its completion was handled when the job first reached it.
+    // The CREATE_BOX FAILED arm mirrors the runner batch path's at-least-once
+    // exemption below: both of that type's handlers write their Box effects
+    // through conditional statements, so a same-status failure redelivery is
+    // either a harmless no-op or the retry that un-sticks the box after a lost
+    // handler write. Unlike the runner batch path, the COMPLETED side stays
+    // narrow: this path only fires on a transition the calling flow owns and
+    // awaited — nothing here depends on a repeated call to retry a handler,
+    // so the narrower gate just keeps duplicate runs out.
+    const createBoxFailureRedelivery =
+      status === JobStatus.FAILED && updatedJob.type === JobType.CREATE_BOX && previousStatus === status
+    if (
+      (status === JobStatus.COMPLETED || status === JobStatus.FAILED) &&
+      (previousStatus !== status || createBoxFailureRedelivery)
+    ) {
       // Fire and forget - don't block the response
       this.jobStateHandlerService.handleJobCompletion(updatedJob).catch((error) => {
         this.logger.error(`Error handling job completion for job ${jobId}:`, error)
@@ -314,82 +537,375 @@ export class JobService {
   }
 
   /**
-   * Runner-scoped status update in one statement: the runner identity is part of
-   * the WHERE clause, so a runner can only touch its own jobs and the read that
-   * JobAccessGuard used to make is folded into the write.
+   * Marks a job FAILED under the same transactional transition guard as
+   * updateJobStatus, but does not fire the completion handlers. The direct
+   * dispatch rejection surfaces through the sync loop's catch, which already
+   * writes the Box error state and releases its lock, so exactly one writer
+   * owns that transition; firing handleJobCompletion here would race it on the
+   * Box row and the state-change lock. The FAILED row still clears the box's
+   * incomplete-job slot on its own, because that slot is keyed on the job's
+   * completedAt.
+   */
+  async failJobWithoutCompletion(jobId: string, errorMessage: string): Promise<Job> {
+    const failedJob = await this.jobRepository.manager.transaction(async (manager) => {
+      const job = await manager.findOne(Job, {
+        where: { id: jobId },
+        lock: { mode: 'pessimistic_write' },
+      })
+      if (!job) {
+        throw new NotFoundException(`Job with ID ${jobId} not found`)
+      }
+
+      if (!this.isValidStatusTransition(job.status, JobStatus.FAILED)) {
+        throw new ConflictException(`Invalid job status transition from ${job.status} to FAILED for job ${jobId}`)
+      }
+
+      job.status = JobStatus.FAILED
+      if (errorMessage) {
+        job.errorMessage = errorMessage
+      }
+      if (!job.completedAt) {
+        job.completedAt = new Date()
+        if (job.type === JobType.CREATE_BOX) {
+          const payload = job.getPayload()
+          if (payload?.secretCredential) {
+            delete payload.secretCredential
+            job.payload = JSON.stringify(payload)
+          }
+        }
+      }
+
+      return manager.save(Job, job)
+    })
+    this.logger.debug(`Marked job ${jobId} FAILED without completion handling`)
+
+    return failedJob
+  }
+
+  /**
+   * Runner-scoped status update: the runner identity is part of the WHERE
+   * clause, so a runner can only touch its own jobs and the read that
+   * JobAccessGuard used to make is folded into the write. Updates queue into a
+   * small batch flushed as one statement; each caller still resolves with its
+   * own job or rejects with its own error.
    */
   @WithInstrumentation('box.job_status_update')
   async updateRunnerJobStatus(
-    jobId: string,
+    rawJobId: string,
     runnerId: string,
     status: JobStatus,
     errorMessage?: string,
     resultMetadata?: string,
   ): Promise<Job> {
-    if (!isUUID(jobId)) {
-      throw new NotFoundException(`Job with ID ${jobId} not found`)
+    if (this.destroyed) {
+      // No flush will ever run again: settle immediately instead of queueing a
+      // waiter that onModuleDestroy would otherwise have to reject.
+      throw new ServiceUnavailableException(`Job status flush stopped for job ${rawJobId}`)
+    }
+    if (!isUUID(rawJobId)) {
+      throw new NotFoundException(`Job with ID ${rawJobId} not found`)
+    }
+    // PostgreSQL stores canonical lowercase UUIDs; normalizing keeps the
+    // pending map, the batch input and the RETURNING matches in one casing.
+    const jobId = rawJobId.toLowerCase()
+    // PostgreSQL jsonb rejects NUL code points and lone UTF-16 surrogates, and
+    // one invalid value would fail the whole batch statement, so normalize
+    // both text fields to well-formed Unicode and strip NULs on entry. The DTO
+    // allows explicit null (distinct from omitted): map it to undefined so it
+    // follows the same COALESCE path as an omitted field.
+    const sanitize = (value: string): string =>
+      value
+        .replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/g, '�')
+        .replace(/(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '�')
+        .replace(/\0/g, '')
+    const update: RunnerStatusUpdate = {
+      jobId,
+      runnerId,
+      status,
+      errorMessage: errorMessage == null ? undefined : sanitize(errorMessage),
+      resultMetadata: resultMetadata == null ? undefined : sanitize(resultMetadata),
     }
 
-    const now = new Date()
-    const [rows] = (await this.jobRepository.query(
-      `UPDATE job AS j
-       SET status=$3,
-           "errorMessage"=COALESCE($4, "errorMessage"),
-           "resultMetadata"=COALESCE($5, "resultMetadata"),
-           "startedAt"=CASE
-             WHEN $3='IN_PROGRESS' AND "startedAt" IS NULL THEN $6
-             ELSE "startedAt"
-           END,
-           "completedAt"=CASE
-             WHEN $3 IN ('COMPLETED', 'FAILED')
-               THEN COALESCE(j."completedAt", GREATEST($6, COALESCE(j."startedAt", $6)))
-             ELSE "completedAt"
-           END,
-           payload=CASE
-             WHEN $3 IN ('COMPLETED', 'FAILED') AND j.type='CREATE_BOX'
-               THEN CASE WHEN pg_input_is_valid(j.payload, 'jsonb')
-                 THEN CASE WHEN jsonb_typeof(j.payload::jsonb)='object'
-                   THEN CASE WHEN (j.payload::jsonb->'secretCredential') NOT IN (
-                     'null'::jsonb, 'false'::jsonb, '0'::jsonb, '""'::jsonb
-                   )
-                   THEN (j.payload::jsonb - 'secretCredential')::text
-                   ELSE j.payload END
-                 ELSE j.payload END
-               ELSE j.payload END
-             ELSE j.payload
-           END,
-           "updatedAt"=$6,
-           version=j.version+1
-       WHERE j.id=$1
-         AND "runnerId"=$2
-         AND (
-           j.status=$3
-           OR (j.status='PENDING' AND $3 IN ('IN_PROGRESS', 'FAILED'))
-           OR (j.status='IN_PROGRESS' AND $3 IN ('COMPLETED', 'FAILED'))
-         )
-       RETURNING j.*`,
-      [jobId, runnerId, status, errorMessage || null, resultMetadata || null, now],
-    )) as [Job[], number]
-
-    if (rows.length === 0) {
-      const job = await this.jobRepository.findOneBy({ id: jobId })
-      if (!job || job.runnerId !== runnerId) {
-        throw new NotFoundException(`Job with ID ${jobId} not found`)
-      }
-      throw new ConflictException(`Invalid job status transition from ${job.status} to ${status} for job ${jobId}`)
-    }
-
-    const updatedJob = Object.assign(Object.create(Job.prototype) as Job, rows[0])
-    this.logger.debug(`Updated job ${jobId} status to ${status}`)
-
-    if (status === JobStatus.COMPLETED || status === JobStatus.FAILED) {
-      // Fire and forget - don't block the response
-      this.jobStateHandlerService.handleJobCompletion(updatedJob).catch((error) => {
-        this.logger.error(`Error handling job completion for job ${jobId}:`, error)
+    if (!this.batchFlushEnabled) {
+      // Kill switch: bypass the shared queue and single-flight gate entirely
+      // so concurrent updates keep their own statements and failure isolation.
+      return new Promise<Job>((resolve, reject) => {
+        const waiter: PendingRunnerStatusUpdate = { ...update, resolve, reject }
+        this.flushRunnerStatusUpdateBatch([update], [waiter]).catch(reject)
       })
     }
 
-    return updatedJob
+    return new Promise<Job>((resolve, reject) => {
+      const waiters = this.pendingRunnerStatusUpdates.get(jobId) ?? []
+      waiters.push({ ...update, resolve, reject })
+      this.pendingRunnerStatusUpdates.set(jobId, waiters)
+
+      // Statement size is one row per job, so the distinct-job count is the
+      // cap that matters. The flush starts synchronously — rescheduling the
+      // pending timer on every arrival would push the 0ms (clamped >= 1ms)
+      // timeout back forever under a burst. A slow flush keeps the remainder
+      // queued and the flush slice bounds every statement.
+      if (
+        !this.destroyed &&
+        this.pendingRunnerStatusUpdates.size >= JOB_STATUS_BATCH_MAX_SIZE &&
+        !this.runnerStatusFlush
+      ) {
+        if (this.runnerStatusTimer) {
+          clearTimeout(this.runnerStatusTimer)
+          this.runnerStatusTimer = undefined
+        }
+        this.startRunnerStatusFlush()
+        return
+      }
+      this.scheduleRunnerStatusFlush(JOB_STATUS_BATCH_MAX_WAIT_MS)
+    })
+  }
+
+  private scheduleRunnerStatusFlush(delayMs: number): void {
+    if (this.runnerStatusFlush || this.runnerStatusTimer || this.destroyed) return
+    this.runnerStatusTimer = setTimeout(() => {
+      this.runnerStatusTimer = undefined
+      this.startRunnerStatusFlush()
+    }, delayMs)
+    this.runnerStatusTimer.unref()
+  }
+
+  // Starts the single-flight flush immediately and keeps the remainder queue
+  // draining when it settles.
+  private startRunnerStatusFlush(): void {
+    if (this.runnerStatusFlush) return
+    this.runnerStatusFlush = this.flushRunnerStatusUpdates()
+      .catch((error) => this.logger.error(`Failed to flush job status batch: ${error}`))
+      .finally(() => {
+        this.runnerStatusFlush = undefined
+        if (!this.destroyed && this.pendingRunnerStatusUpdates.size > 0) this.scheduleRunnerStatusFlush(0)
+      })
+  }
+
+  onModuleDestroy(): void {
+    this.destroyed = true
+    if (this.runnerStatusTimer) {
+      clearTimeout(this.runnerStatusTimer)
+      this.runnerStatusTimer = undefined
+    }
+    // Queued callers can never settle once the flush stops running; reject
+    // them instead of leaving their HTTP requests and spans open forever.
+    for (const [jobId, waiters] of this.pendingRunnerStatusUpdates) {
+      for (const waiter of waiters) {
+        waiter.reject(new ServiceUnavailableException(`Job status flush stopped for job ${jobId}`))
+      }
+    }
+    this.pendingRunnerStatusUpdates.clear()
+  }
+
+  // One statement carries at most one row per job: a contiguous leading prefix
+  // of identical-payload (same runner) retries joins that row's waiters, while
+  // everything after the first differing entry stays queued in arrival order
+  // so sequential transitions apply in order across flushes. Jobs whose
+  // updates were not served this round rotate to the tail so a backlog on
+  // early jobs cannot starve later ones.
+  private takeRunnerStatusBatch(): { rows: RunnerStatusUpdate[]; waiters: PendingRunnerStatusUpdate[] } {
+    const rows: RunnerStatusUpdate[] = []
+    const waiters: PendingRunnerStatusUpdate[] = []
+    // Snapshot the entries: re-queuing a remainder below mutates the map, and
+    // a delete+re-insert would be revisited by live iteration.
+    for (const [jobId, queued] of [...this.pendingRunnerStatusUpdates]) {
+      if (rows.length >= JOB_STATUS_BATCH_MAX_SIZE) break
+      let split = 1
+      while (split < queued.length && sameRunnerStatusPayload(queued[split], queued[0])) split += 1
+      const joined = queued.slice(0, split)
+      const remaining = queued.slice(split)
+      this.pendingRunnerStatusUpdates.delete(jobId)
+      if (remaining.length > 0) this.pendingRunnerStatusUpdates.set(jobId, remaining)
+      rows.push(queued[0])
+      waiters.push(...joined)
+    }
+    return { rows, waiters }
+  }
+
+  private async flushRunnerStatusUpdates(): Promise<void> {
+    const batch = this.takeRunnerStatusBatch()
+    if (batch.rows.length === 0) return
+    await this.flushRunnerStatusUpdateBatch(batch.rows, batch.waiters)
+  }
+
+  private async flushRunnerStatusUpdateBatch(
+    rows: RunnerStatusUpdate[],
+    waiters: PendingRunnerStatusUpdate[],
+  ): Promise<void> {
+    const now = new Date()
+    const input = rows.map(({ jobId, runnerId, status, errorMessage, resultMetadata }) => ({
+      jobId,
+      runnerId,
+      status,
+      errorMessage: errorMessage || null,
+      resultMetadata: resultMetadata || null,
+      now,
+    }))
+    // The pre-update status rides out of the same statement, and the row lock
+    // travels with it: `previous` locks every job FOR UPDATE (in id order, so
+    // concurrent batches acquire locks deterministically) and the UPDATE joins
+    // it, so the transition is always judged against the locked status. Two
+    // overlapping terminal callbacks serialize at that lock — the second one's
+    // FOR UPDATE read blocks, then returns the first one's committed status
+    // (EvalPlanQual re-evaluates the row), so its `previousStatus` already
+    // equals the retried status — which is how the dispatch gate below tells
+    // the retry from the transition. The row still updates for the retry, so
+    // the runner's callback still succeeds.
+    let updatedRows: Array<Job & { previousStatus: JobStatus }>
+    try {
+      ;[updatedRows] = (await this.jobRepository.query(
+        `WITH input AS (
+           SELECT * FROM jsonb_to_recordset($1::jsonb)
+             AS v("jobId" uuid, "runnerId" text, status job_status_enum, "errorMessage" text, "resultMetadata" text, now timestamptz)
+         ), previous AS (
+           SELECT j.id, j.status
+           FROM job AS j
+           JOIN input AS v ON j.id=v."jobId" AND j."runnerId"=v."runnerId"
+           ORDER BY j.id
+           FOR UPDATE
+         )
+         UPDATE job AS j
+         SET status=v.status,
+             "errorMessage"=COALESCE(v."errorMessage", j."errorMessage"),
+             "resultMetadata"=COALESCE(v."resultMetadata", j."resultMetadata"),
+             "startedAt"=CASE
+               WHEN v.status='IN_PROGRESS' AND "startedAt" IS NULL THEN v.now
+               ELSE "startedAt"
+             END,
+             "completedAt"=CASE
+               WHEN v.status IN ('COMPLETED', 'FAILED')
+                 THEN COALESCE(j."completedAt", GREATEST(v.now, COALESCE(j."startedAt", v.now)))
+               ELSE "completedAt"
+             END,
+             payload=CASE
+               WHEN v.status IN ('COMPLETED', 'FAILED')
+                 AND j.type='CREATE_BOX'
+                 AND pg_input_is_valid(j.payload, 'jsonb')
+               THEN CASE
+                 WHEN jsonb_typeof(j.payload::jsonb)='object'
+                   AND (j.payload::jsonb->'secretCredential') NOT IN (
+                     'null'::jsonb, 'false'::jsonb, '0'::jsonb, '""'::jsonb
+                   )
+                 THEN (j.payload::jsonb - 'secretCredential')::text
+                 ELSE j.payload
+               END
+               ELSE j.payload
+             END,
+             "updatedAt"=v.now,
+             version=j.version+1
+         FROM input AS v
+         JOIN previous AS p ON p.id=v."jobId"
+         WHERE j.id=v."jobId"
+           AND j."runnerId"=v."runnerId"
+           AND (
+             p.status=v.status
+             OR (p.status='PENDING' AND v.status IN ('IN_PROGRESS', 'FAILED'))
+             OR (p.status='IN_PROGRESS' AND v.status IN ('COMPLETED', 'FAILED'))
+           )
+         RETURNING j.*, p.status AS "previousStatus"`,
+        [JSON.stringify(input.sort((a, b) => (a.jobId < b.jobId ? -1 : 1)))],
+      )) as [Array<Job & { previousStatus: JobStatus }>, number]
+    } catch (error) {
+      // A batch whose statement failed is invisible otherwise: the runner
+      // callback still answered success, so without this line the lost updates
+      // surface only as missing job transitions.
+      this.logger.error(
+        `Failed to flush runner status update batch: ${error instanceof Error ? error.message : String(error)} (${rows.length} rows)`,
+      )
+      for (const waiter of waiters) waiter.reject(error)
+      return
+    }
+
+    const updatedById = new Map(
+      updatedRows.map(({ previousStatus: _previousStatus, ...row }) => {
+        const job = Object.assign(Object.create(Job.prototype) as Job, row)
+        return [job.id, job] as const
+      }),
+    )
+    const previousStatusById = new Map(updatedRows.map((row) => [row.id, row.previousStatus]))
+    const leadStatusById = new Map(rows.map((row) => [row.jobId, row.status]))
+    for (const waiter of waiters) {
+      const updatedJob = updatedById.get(waiter.jobId)
+      // Defense in depth for the runner scoping above: the statement matches
+      // only the lead's runner, so a waiter from another runner must never be
+      // resolved with a Job it does not own.
+      if (updatedJob && updatedJob.runnerId === waiter.runnerId) {
+        this.logger.debug(`Updated job ${waiter.jobId} status to ${waiter.status}`)
+        waiter.resolve(updatedJob)
+      }
+    }
+
+    // A terminal callback dispatches once per transition. The exceptions are
+    // the types delivered at-least-once: a CREATE_BOX terminal callback,
+    // COMPLETED or FAILED, whose handlers write their Box effects through
+    // conditional statements — completeCreateBox for the STARTED/recovery
+    // write, failCreateBox for the ERROR write — and an EXPORT_CHECKPOINT
+    // terminal callback, whose receiver runs inside a transaction guarded by
+    // the checkpoint's pessimistic lock plus its activeJobId/runnerId checks,
+    // so a redelivery after an effect landed is a harmless no-op, while a
+    // redelivery after a failed effect write is the retry that un-sticks the
+    // box or the checkpoint — swallowing it turned a transient write failure
+    // permanent (the job row was already terminal, the box stayed mid-create
+    // or the checkpoint stayed in its creating state, and nothing retried the
+    // write until the fifteen-minute activity timeout landed a generic
+    // timeout ERROR that buried the runner's real failure reason).
+    //
+    // Design history: an earlier revision gated every type to stop two
+    // CONCURRENT callbacks from double-dispatching. That concurrency concern
+    // is covered by `previous`'s FOR UPDATE — racing callbacks serialize and
+    // the loser re-reads the committed status — but the gate also swallowed
+    // the CREATE_BOX retries, so it was lifted for that type once both of its
+    // terminal handlers became conditional writes. Widen the at-least-once
+    // case only to a handler whose writes are conditional, and do not gate
+    // CREATE_BOX terminal callbacks again.
+    for (const [jobId, updatedJob] of updatedById) {
+      const status = leadStatusById.get(jobId)
+      if (status !== JobStatus.COMPLETED && status !== JobStatus.FAILED) continue
+      const previousStatus = previousStatusById.get(jobId)
+      const exemptFromSameStatusGate =
+        updatedJob.type === JobType.CREATE_BOX || updatedJob.type === JobType.EXPORT_CHECKPOINT
+      if (previousStatus === status && !exemptFromSameStatusGate) {
+        continue
+      }
+      const jobContext = propagation.extract(ROOT_CONTEXT, updatedJob.traceContext ?? {})
+      otelContext.with(jobContext, () => {
+        // Fire and forget - don't block the response
+        this.jobStateHandlerService.handleJobCompletion(updatedJob).catch((error) => {
+          this.logger.error(`Error handling job completion for job ${jobId}:`, error)
+        })
+      })
+    }
+
+    // Rows the statement did not touch — or touched for another runner —
+    // classify every unmatched waiter with one read so a slow lookup cannot
+    // hold back the already-settled callers.
+    const unmatched = waiters.filter((waiter) => {
+      const updatedJob = updatedById.get(waiter.jobId)
+      return !updatedJob || updatedJob.runnerId !== waiter.runnerId
+    })
+    if (unmatched.length === 0) return
+    const missingIds = [...new Set(unmatched.map((waiter) => waiter.jobId))]
+    let storedById: Map<string, Job>
+    try {
+      const stored = missingIds.length > 0 ? await this.jobRepository.findBy({ id: In(missingIds) }) : []
+      storedById = new Map(stored.map((job) => [job.id, job]))
+    } catch (error) {
+      for (const waiter of unmatched) waiter.reject(error)
+      return
+    }
+    for (const waiter of unmatched) {
+      const job = storedById.get(waiter.jobId)
+      if (!job || job.runnerId !== waiter.runnerId) {
+        waiter.reject(new NotFoundException(`Job with ID ${waiter.jobId} not found`))
+        continue
+      }
+      waiter.reject(
+        new ConflictException(
+          `Invalid job status transition from ${job.status} to ${waiter.status} for job ${waiter.jobId}`,
+        ),
+      )
+    }
   }
 
   async findPendingJobsForRunner(runnerId: string, limit = 10): Promise<Job[]> {
@@ -412,8 +928,28 @@ export class JobService {
     limit = 100,
     afterId?: string,
   ): Promise<PaginatedList<JobDto>> {
+    // IN_PROGRESS is only listed for the startup recovery replay (the poll
+    // claims through PENDING). A direct dispatch whose POST may still be in
+    // flight stays invisible to it: claiming such a row would race the intake,
+    // and the secret-bearing recovery path would fail a healthy create. Every
+    // dispatch exit clears directDispatching, so once the dispatch has
+    // resolved the row replays normally after a restart, however fresh.
+    //
+    // Accepted trade-off: the replay lists once per runner process, so a scan
+    // that runs while the flag is still set skips that row for good. It takes
+    // a runner replaced inside the dispatch window (the 10s POST timeout plus
+    // the clearing UPDATE), or a flag that never clears because the API
+    // process died before the dispatch exit or that UPDATE failed. The job
+    // then converges through the callback or the stale-job sweep instead of a
+    // replay.
+    const recoveryListing = status === JobStatus.IN_PROGRESS
     const [jobs, total] = await this.jobRepository.findAndCount({
-      where: { runnerId, ...(status && { status }), ...(afterId && { id: MoreThan(afterId) }) },
+      where: {
+        runnerId,
+        ...(status && { status }),
+        ...(afterId && { id: MoreThan(afterId) }),
+        ...(recoveryListing && { directDispatching: false }),
+      },
       order: afterId ? { id: 'ASC' } : { createdAt: 'DESC' },
       skip: afterId ? 0 : (page - 1) * limit,
       take: limit,
@@ -551,7 +1087,11 @@ export class JobService {
    * Atomically claim pending jobs by updating their status to IN_PROGRESS
    * This prevents duplicate processing of the same job
    */
-  private async claimPendingJobs(runnerId: string, limit: number, declaredCapabilities: string[] = []): Promise<JobDto[]> {
+  private async claimPendingJobs(
+    runnerId: string,
+    limit: number,
+    declaredCapabilities: string[] = [],
+  ): Promise<JobDto[]> {
     // Find pending jobs. Mount-options eligibility is applied BEFORE the
     // limit window: gated jobs must not occupy the head of the queue and
     // starve the ordinary jobs queued behind them — a poll that cannot claim

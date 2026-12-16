@@ -111,11 +111,22 @@ endif
 fmt\:apps\:proxy:
 	@cd apps/proxy && gofmt -w .
 
-# apps/ has no `format:check` script; prettier --check over the same TS globs
-# `lint:ts` uses is the check counterpart.
+# apps/ mixes prettier and `go fmt` per project, so the check runs the formatter itself and
+# fails when it changes any apps file. Hashing each modified file before and after keeps it
+# usable on a dirty tree; CI runs it on a clean checkout.
 fmt\:check\:apps: _ensure-apps-deps
 	@echo "🔍 Checking apps workspace formatting..."
-	@cd apps && yarn prettier --check "{apps,libs,test}/**/*.{ts,tsx}"
+	@snapshot() { git diff --name-only -- apps | while read -r f; do \
+		[ -f "$$f" ] && echo "$$(git hash-object "$$f") $$f"; done | sort; }; \
+	before="$$(snapshot)"; \
+	$(MAKE) --no-print-directory fmt:apps FILES= || exit 1; \
+	changed="$$(comm -3 <(printf '%s\n' "$$before" | grep -v '^$$') <(snapshot) \
+		| tr -d '\t' | cut -d' ' -f2- | sort -u)"; \
+	if [ -n "$$changed" ]; then \
+		echo "❌ make fmt:apps reformatted these files; commit the result:"; \
+		echo "$$changed"; \
+		exit 1; \
+	fi
 
 # Smart lint: only lint changed components.
 lint:
@@ -138,8 +149,14 @@ lint\:all:
 	@$(MAKE) lint:apps
 	@echo "✅ Lint checks passed"
 
-# Safe autofix path: format first, fix Python lint, then verify all lint checks.
+# Safe autofix path: fix apps lint, format, fix Python lint, then verify all lint checks.
+# Apps autofix runs before the formatter so its edits get formatted, and it prunes
+# eslint-suppressions.json entries that no longer occur.
 lint\:fix:
+	@if echo "$(FMT_COMPONENTS)" | grep -q 'apps'; then \
+		echo "🔧 Autofixing apps lint issues..."; \
+		$(MAKE) _ensure-apps-deps && cd apps && yarn nx show projects >/dev/null && yarn lint:fix; \
+	fi
 	@$(MAKE) fmt
 	@if echo "$(FMT_COMPONENTS)" | grep -q 'python'; then \
 		echo "🔧 Autofixing Python SDK lint issues..."; \
@@ -148,10 +165,11 @@ lint\:fix:
 	@$(MAKE) lint
 
 # Lint the apps/ workspace TypeScript via the repo's own blessed script
-# (eslint "{apps,libs,test}/**/*.{ts,tsx}").
+# (eslint "**/*.{ts,tsx}"). `nx show projects` builds the project graph first:
+# without it, @nx/enforce-module-boundaries skips itself and passes.
 lint\:apps: _ensure-apps-deps
 	@echo "🔍 Linting apps workspace (TypeScript)..."
-	@cd apps && yarn lint:ts
+	@cd apps && yarn nx show projects >/dev/null && yarn lint:ts
 	@echo "✅ apps workspace lint passed"
 
 lint\:rust:

@@ -17,6 +17,9 @@ on:
         required: false
         default: ''
         type: string
+      release_tag:
+        description: Product tag verified against the source commit before packaging.
+        type: string
       full_release:
         description: 'Build the verified product release on the release matrix runners.'
         type: boolean
@@ -37,10 +40,13 @@ permissions:
 jobs:
   resolve-ref:
     name: Prepare build configuration and commit
-    runs-on: ubuntu-latest
+    runs-on: >-
+      ${{ github.workflow_ref == format('{0}/.github/workflows/mbuild-release.yml@refs/heads/main', github.repository)
+      && 'boxlite' || 'ubuntu-latest' }}
     outputs:
       sha: ${{ steps.ref.outputs.sha }}
       platforms: ${{ steps.config.outputs.platforms }}
+      build-platforms: ${{ steps.config.outputs.build-platforms }}
       rust-toolchain: ${{ steps.config.outputs.rust-toolchain }}
       artifact-retention-days: ${{ steps.config.outputs.artifact-retention-days }}
     steps:
@@ -50,6 +56,8 @@ jobs:
       - uses: ./.github/actions/ci-config
         id: config
         with:
+          component: c
+          prepared: ${{ inputs.build_plan && fromJSON(inputs.build_plan).attempt == github.run_attempt && fromJSON(inputs.build_plan).prepared && toJSON(fromJSON(inputs.build_plan).prepared) || '[]' }}
           spec_platform: ${{ inputs.linux_x64_only && 'linux-x64' || inputs.spec_platform }}
       - name: Validate build commit
         id: ref
@@ -86,6 +94,7 @@ jobs:
   # ============================================================================
   build:
     name: Build (${{ matrix.target }})
+    if: needs.resolve-ref.outputs.build-platforms != '[]' || (inputs.build_plan && fromJSON(inputs.build_plan).attempt != github.run_attempt)
     needs: resolve-ref
     runs-on: >-
       ${{ matrix.os == 'ubuntu-latest' && !inputs.linux_x64_only && (inputs.full_release || !inputs.ref)
@@ -93,7 +102,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(needs.resolve-ref.outputs.platforms) }}
+        include: ${{ fromJSON(inputs.build_plan && fromJSON(inputs.build_plan).attempt != github.run_attempt && needs.resolve-ref.outputs.platforms || needs.resolve-ref.outputs.build-platforms) }}
 
     steps:
       - name: Install BoxLite worker build tools
@@ -114,13 +123,15 @@ jobs:
           ref: ${{ needs.resolve-ref.outputs.sha }}
           submodules: recursive
 
-      - name: Check out release cache tooling
-        if: inputs.build_plan != ''
+      - name: Check out packaging tools from the workflow revision
         uses: actions/checkout@v5
         with:
           ref: ${{ github.sha }}
           path: .release-ci
-          sparse-checkout: .github/actions/release-build-cache
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /.github/actions/release-build-cache/
+            /apps/infra/scripts/check-release-version.py
           persist-credentials: false
 
       - name: Restore release build cache
@@ -173,8 +184,9 @@ jobs:
         if: steps.cache.outputs.hit != 'true'
         env:
           TARGET: ${{ matrix.target }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
-          VERSION=$(grep '^version = ' Cargo.toml | head -1 | sed 's/.*"\(.*\)"/\1/')
+          VERSION=$(python3 .release-ci/apps/infra/scripts/check-release-version.py "${RELEASE_TAG#v}" < Cargo.toml)
           ARCHIVE_DIR="boxlite-c-v${VERSION}-$TARGET"
 
           mkdir -p "${ARCHIVE_DIR}/lib" "${ARCHIVE_DIR}/include"

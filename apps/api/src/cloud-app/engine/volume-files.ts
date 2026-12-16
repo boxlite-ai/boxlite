@@ -1,3 +1,4 @@
+import { balanceError } from './billing'
 import { posix } from 'node:path'
 import type { VolumeSpec } from '@boxlite-ai/cloud-app-shared'
 import { fail } from './errors'
@@ -75,17 +76,22 @@ async function gatewayError(
   rel: string,
   op: 'read' | 'write' | 'remove' = 'read',
 ): Promise<never> {
+  if (res.status === 403 && res.headers.get('x-boxlite-error-code') === 'insufficient_balance') {
+    await res.body?.cancel()
+    throw balanceError()
+  }
   let code = ''
   let message = ''
   let tunnelRejected = false
   try {
     const body = (await res.json()) as { code?: string; error?: string; message?: string }
-    code = body.error ?? ''
+    code = body.code ?? body.error ?? ''
     message = body.message ?? ''
     tunnelRejected = body.code === 'TUNNEL_ACCESS_DENIED'
   } catch {
     // non-JSON: fall through to the generic error
   }
+  if (res.status === 403 && code === 'insufficient_balance') throw balanceError()
   if (code === 'no_such_file')
     throw fail(
       'not_found',

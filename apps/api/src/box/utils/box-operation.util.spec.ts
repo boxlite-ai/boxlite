@@ -47,6 +47,19 @@ describe('Cloud Box operation accounting', () => {
     })
   })
 
+  it('carries requested box dimensions on both occurrences', () => {
+    const finish = beginBoxOperation({ ...options, boxSpec: { cpus: 4, memoryMib: 2048, diskGb: 20 } })
+    finish({ outcome: 'success', boxId: 'box-1' })
+    const expected = { 'box.cpus': '4', 'box.memory_mib': '2048', 'box.disk_size_gb': '20' }
+    expect(observed[0]).toMatchObject(expected)
+    expect(observed[1]).toMatchObject(expected)
+  })
+
+  it('omits box dimension attributes when the operation names none', () => {
+    beginBoxOperation(options)({ outcome: 'success' })
+    expect(Object.keys(observed[1]).some((key) => key.startsWith('box.'))).toBe(false)
+  })
+
   it.each([
     [new RequestTimeoutException('private-timeout'), 'timeout'],
     [new GatewayTimeoutException('private-timeout'), 'timeout'],

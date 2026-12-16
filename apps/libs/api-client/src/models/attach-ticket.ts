@@ -13,6 +13,9 @@
  */
 
 
+// May contain unused imports in some cases
+// @ts-ignore
+import type { AttachError } from './attach-error';
 
 export interface AttachTicket {
     /**
@@ -23,5 +26,9 @@ export interface AttachTicket {
      * Seconds until the ticket expires
      */
     'expiresIn': number;
+    /**
+     * Current reason an attach handshake would be refused
+     */
+    'attachError'?: AttachError;
 }
 

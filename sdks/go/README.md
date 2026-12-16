@@ -249,11 +249,6 @@ The existing call without an option retains `overwrite=true`.
 Cancelling the copy context wakes a write blocked by the receiving side. Readers
 that can block should also observe the context. A reader implementing
 `ReportCopyInFailure(error)` can wake its pending `Read` on an early copy error.
-`RequireChunkedUploadGuest(ctx)` checks the live guest without starting a box
-and verifies guest version `>= 0.14.0` with `safe_chunked_upload_cancellation`;
-it only supports a running local box (a non-running box returns
-`ErrInvalidState`; a REST runtime returns `ErrUnsupported` without issuing a
-request).
 
 Directory metadata is retained only for directories that existed before the
 upload. A directory created by an earlier archive entry still receives its own
@@ -411,19 +406,22 @@ OCI `EXPOSE` metadata does not publish ports.
 
 ### Fractional CPUs
 
-Use `WithCPUs(0.5)` for half a CPU of aggregate time on a Linux execution host, or `WithCPUs(1.5)` for two guest vCPUs sharing 1.5 CPUs.
+Use `WithCPUs(0.5)` to request half a CPU, or `WithCPUs(1.5)` to request 1.5 CPUs with two guest vCPUs.
 `BoxInfo.CPUs` is a `float64`, reported through the initial native callback without extra information requests.
-Integer inputs retain existing behavior; fractional values are immutable and local macOS execution rejects them.
+
+Fractional allocations require a Linux execution host with the jailer enabled. The jailer applies host quotas on a best-effort basis for all allocations. The allocation is fixed at creation. Local macOS accepts integers.
+
 A macOS REST client can request fractional CPUs from a supporting Linux server.
 Rebuild against the matching C header/library because CPU fields and parameters now use `double`.
-See [fractional CPUs](../../docs/guides/resource-limits.md#fractional-cpus-linux) for validation, cgroup delegation, and REST support.
+See [CPU configuration](../../docs/guides/resource-limits.md#cpu-configuration) for validation, cgroup delegation, and REST support.
 
 ## Runtime directory mounts (release candidate)
 
 `box.Mount()` exposes `Add`, `Remove`, `List`, and `Get` for a Linux x86_64
 native Box. For a local Box with a custom kernel, use
-`WithExperimentalFeatures("native-vmm", "custom-kernel")`. For REST, `Source` names
-a directory on the server host.
+`WithExperimentalFeatures("native-vmm", "custom-kernel")`. Set exactly one of
+`MountOptions.Source` (a host directory) and `MountOptions.ManagedVolume` (a local
+volume id or name). For REST, both sources refer to resources on the server host.
 
 ```go
 mount := box.Mount()
@@ -431,6 +429,16 @@ info, err := mount.Add(ctx, boxlite.MountOptions{
     Source: "/srv/projects/demo", Target: "/workspace", ReadOnly: true,
 })
 ```
+
+To mount a whole managed volume, use
+`boxlite.MountOptions{ManagedVolume: "data", Target: "/data"}` instead.
+`MountOptions.SubPath` mounts one existing directory of that volume instead,
+for example `MountOptions{ManagedVolume: "data", SubPath: "team/backend", Target: "/work"}`.
+`SubPath` is refused without `ManagedVolume`. The directory must exist and contain
+neither `..` nor a symbolic link.
+`MountInfo.ManagedVolume` contains its volume id and `Source` is empty;
+`MountInfo.SubPath` reports the mounted subdirectory whenever one was given.
+Runtime additions mount a volume at most once, whatever `SubPath` they use.
 
 `Add` returns the mount for that operation: `MountMounted` on a running Box, or
 `MountConfigured` when a stopped Box saves it for its next start. `Get` returns `nil`
@@ -662,7 +670,8 @@ scenario can be traced directly to its source contract.
 | Missing OpenCode binary | `ErrExecution` identifies the required version |
 | User-owned ready or frozen service | Refuse takeover; preserve the service URL and PID |
 | Stale service registration | Recover the service without signalling the unrelated PID |
-| Environment reads and questions | `.env.example` is readable, `.env`/`.env.local` stay secret, denied questions do not block later work |
+| Environment reads and questions | `.env.example` is readable, `.env` and `.env.local` stay secret, and answering a pending question lets the turn finish |
+| Steering | OpenCode accepts default steering on an active turn and rejects an explicit steering idempotency key |
 | Frozen BoxLite service | Report unresponsiveness; after thawing, reuse its PID |
 | Remote service configuration | Refuse local startup and leave no local registration |
 | Delivered binary outside the image PATH | Agent runs from a read-only mount without adding an image executable |

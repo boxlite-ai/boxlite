@@ -1274,15 +1274,36 @@ completion until opted in.
 
 ```bash
 export BOXLITE_EXPERIMENTAL=native-vmm,custom-kernel
-boxlite mount add mybox --source /srv/project --box-path /work --read-only
+boxlite mount add mybox --type bind --source /srv/project --box-path /work --read-only
+boxlite mount add mybox --type volume --source data --box-path /data
 boxlite mount ls mybox --format json
 boxlite mount inspect mybox --box-path /work --format json
 boxlite mount rm mybox --box-path /work
 ```
 
-`add` requires `--source HOST_DIR` and `--box-path CONTAINER_PATH`; its default
-mode is writable. `rm` and `inspect` require `--box-path`. `ls` and `inspect`
-accept `--format table|json|yaml` (default `table`). JSON inspection of a missing
+`add` requires `--type TYPE`, `--source SOURCE` and a `--target CONTAINER_PATH`
+(`--box-path` is also accepted). `--type volume` takes a local volume's ID or name
+in `--source`; `--type bind` takes a host directory. `--sub-path SUB_PATH` mounts
+one directory of the volume instead of the whole volume. It needs `--type volume`,
+so `--type bind` with `--sub-path` fails before any Box is resolved. The directory
+must be relative and contain neither `..` nor a
+symbolic link; a malformed one fails with `InvalidArgument`. A missing directory
+fails with `NotFound`, a symbolic link or a non-directory component with
+`InvalidArgument`, and any other filesystem error, such as an unreadable
+directory, with `Storage`. A volume mounts at one target of a Box: a second
+mount of it fails with `InvalidState` until the first is removed, so mount one
+of its directories in place of the whole-volume mount:
+
+```bash
+boxlite exec mybox -- mkdir -p /data/team/backend
+boxlite mount rm mybox --box-path /data
+boxlite mount add mybox --type volume --source data --sub-path team/backend --target /backend
+```
+
+Mounts are writable by default; `--read-only` denies writes. `rm` and `inspect`
+require `--target` or its `--box-path` alias. `ls` and `inspect` accept `--format table|json|yaml`
+(default `table`). The table's SOURCE column shows `volume:<id>` for a volume;
+JSON retains `managed_volume`, its `sub_path`, and an empty `source`. JSON inspection of a missing
 target returns `null`; removal of a missing target fails with `NotFound`.
 
 All four operations leave a stopped Box stopped. An add saves `configured` for
@@ -1292,7 +1313,8 @@ declaration and, on a running Box, lazily detaches the directory while keeping
 open references usable.
 
 Local and `--url` connections use the same commands. For REST, `--source`
-names a directory on the server host, whose runtime must enable `native-vmm`.
+names a directory on the server host and `--volume` selects a volume in the
+server's local volume store. The server runtime must enable `native-vmm`.
 See the [CLI example](../../../src/cli/README.md#runtime-directory-mounts-release-candidate).
 
 ---
@@ -1436,7 +1458,7 @@ Used by `run` and `create` (defined in `src/cli/src/cli.rs`).
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--cpus N` | f64 | CPU allocation, 0.125–16 with the bundled kernel, step 0.001; fractions require a Linux execution host and round guest vCPUs up, while integers add no bandwidth quota; creation validates numeric values |
+| `--cpus N` | f64 | CPU allocation, 0.125–16 with the bundled kernel, step 0.001. Fractions require a Linux execution host with the jailer enabled and round guest vCPUs up. The Linux jailer attempts a host CPU quota for all allocations. |
 | `--memory MiB` | u32 | Memory limit in mebibytes |
 | `--disk-size GB` | u64 | Sparse root filesystem disk size in gigabytes |
 
