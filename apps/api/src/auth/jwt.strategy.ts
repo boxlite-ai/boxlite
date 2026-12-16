@@ -80,8 +80,13 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
     }
 
     if (!user) {
-      if (this.configService.get('turnstile')) {
-        throw new ForbiddenException({ message: 'Complete registration to continue', code: 'registration_required' })
+      const legal = this.configService.get('legal')
+      if (this.configService.get('turnstile') || legal) {
+        const dashboard = legal && this.configService.get('dashboardUrl')
+        const message = dashboard
+          ? `Complete registration at ${dashboard}, then retry sign-in.`
+          : 'Complete registration to continue'
+        throw new ForbiddenException({ message, code: 'registration_required' })
       }
       if (typeof email !== 'string' || !email.trim()) {
         throw new ForbiddenException({ message: 'Email address required for registration', code: 'email_required' })
