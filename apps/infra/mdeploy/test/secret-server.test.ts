@@ -153,7 +153,6 @@ for (const stage of ['dev', 'stage', 'prod']) {
       assert.equal(service.scaling?.minInstanceCount, 1, name)
       assert.equal(service.template.scaling.maxInstanceCount, 2, name)
       assert.equal(service.template.executionEnvironment, 'EXECUTION_ENVIRONMENT_GEN2', name)
-      assert.equal(service.template.maxInstanceRequestConcurrency, 80, name)
     }
   })
 

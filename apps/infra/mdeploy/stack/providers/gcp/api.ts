@@ -42,7 +42,7 @@ import { DATABASE_PASSWORD_VARIABLE, type DatabaseBinding } from '../../database
 import type { Placement } from '../../network.ts'
 import { runnerDataDiskPrefix } from '../../runners.ts'
 import type { StorageBinding } from '../../storage.ts'
-import { CLOUDRUN_EXECUTION_ENVIRONMENT, CLOUDRUN_MAX_CONCURRENCY } from './cloudrun.ts'
+import { CLOUDRUN_EXECUTION_ENVIRONMENT } from './cloudrun.ts'
 import { containerEnvironment, secretIdOf } from './secret-env.ts'
 import { VOLUME_OBJECT_ACCESS_ROLE } from './storage.ts'
 import { instanceFor } from 'naming'
@@ -59,6 +59,18 @@ const onGcp = (storage: { binding: StorageBinding }): Extract<StorageBinding, { 
  * `Cloud SQL volume must be named 'cloudsql'`.
  */
 const CLOUD_SQL_VOLUME = 'cloudsql'
+
+/*
+ * The per-instance request concurrency, pinned to the number Cloud Run would
+ * otherwise derive. Left unset, the platform decides it from the requested
+ * CPU — eighty at a vCPU or more, one request at a time below one — so serving
+ * behavior would follow container sizing: resize this container under a vCPU
+ * and its traffic silently serializes. Stated here, the number is the number
+ * whatever the instance asks for. This is the API's pin and the worker's only
+ * through the template they share; the other Cloud Run services keep the
+ * platform's default.
+ */
+const CLOUDRUN_MAX_CONCURRENCY = 80
 
 /**
  * The two rules that let `api.<domain>` be called with and without `/api`.

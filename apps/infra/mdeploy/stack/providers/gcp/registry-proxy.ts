@@ -33,7 +33,7 @@ import type { Placement } from '../../network.ts'
 import type { RegistryCredentialStore } from '../../registry-credentials.ts'
 import type { RegistryProxy, RegistryProxyProvider, RegistryProxyRequest } from '../../registry-proxy.ts'
 import { REGISTRY_PROXY_HEALTH_PATH, REGISTRY_PROXY_PORT } from '../../registry-proxy.ts'
-import { CLOUDRUN_EXECUTION_ENVIRONMENT, CLOUDRUN_MAX_CONCURRENCY } from './cloudrun.ts'
+import { CLOUDRUN_EXECUTION_ENVIRONMENT } from './cloudrun.ts'
 import { containerEnvironment } from './secret-env.ts'
 import { instanceFor } from 'naming'
 
@@ -73,9 +73,8 @@ export const gcpRegistryProxyProvider =
         // refuses the delete half of a rename. See the same line in `api.ts`.
         deletionProtection: false,
         template: {
-          // The runtime and concurrency every Cloud Run service here declares; see `cloudrun.ts`.
+          // The runtime every Cloud Run service here declares; see `cloudrun.ts`.
           executionEnvironment: CLOUDRUN_EXECUTION_ENVIRONMENT,
-          maxInstanceRequestConcurrency: CLOUDRUN_MAX_CONCURRENCY,
           serviceAccount: placement.serviceAccount,
           // An hour, which is also the most Cloud Run allows. See the note above.
           timeout: '3600s',

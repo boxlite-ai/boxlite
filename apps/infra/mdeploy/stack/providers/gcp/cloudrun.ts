@@ -17,15 +17,3 @@
  */
 export const CLOUDRUN_EXECUTION_ENVIRONMENT = 'EXECUTION_ENVIRONMENT_GEN2'
 
-/*
- * The per-instance request concurrency, pinned to the number Cloud Run would
- * otherwise derive.
- *
- * Left unset, the platform decides it from the requested CPU: eighty at a vCPU
- * or more, one request at a time below one. That makes serving behavior a
- * shadow of container sizing — a service resized under a vCPU would serialize
- * its traffic with nothing in the apply saying so. Stated here, the number is
- * the number, whatever the container asks for.
- */
-export const CLOUDRUN_MAX_CONCURRENCY = 80
-

@@ -90,10 +90,13 @@ for (const stage of ['dev', 'prod', 'preview', 'stage']) {
         'EXECUTION_ENVIRONMENT_GEN2',
         `${service.logical} runs on the first-generation runtime`,
       )
+      // The concurrency pin is the API's, shared with its worker through the
+      // template they both build from — the collector and the registry proxy
+      // keep the platform's CPU-derived default.
       assert.equal(
         service.args.template.maxInstanceRequestConcurrency,
-        80,
-        `${service.logical} leaves its concurrency to the CPU-derived default`,
+        ['Api', 'CloudAppWorker'].includes(service.logical) ? 80 : undefined,
+        `${service.logical} declares a concurrency outside the API's scope`,
       )
     }
   })
