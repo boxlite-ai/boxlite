@@ -215,11 +215,18 @@ describe('CheckpointJobReceiver reconcile sweep', () => {
     // probes operations by their job. Both cap the scan at the batch size.
     expect(builders[0].innerJoin).toHaveBeenCalledWith(Checkpoint, 'checkpoint', 'checkpoint."activeJobId" = job.id')
     expect(builders[0].where).toHaveBeenCalledWith('checkpoint.state = :captureState', { captureState: 'creating' })
+    expect(builders[0].andWhere).toHaveBeenCalledWith('job.status IN (:...statuses)', {
+      statuses: ['COMPLETED', 'FAILED'],
+    })
     expect(builders[0].limit).toHaveBeenCalledWith(100)
     expect(builders[1].innerJoin).toHaveBeenCalledWith(CheckpointOperation, 'operation', 'operation."jobId" = job.id')
     expect(builders[1].where).toHaveBeenCalledWith('operation.state = :useState', { useState: 'pending' })
+    expect(builders[1].andWhere).toHaveBeenCalledWith('job.status IN (:...statuses)', {
+      statuses: ['COMPLETED', 'FAILED'],
+    })
     expect(builders[1].limit).toHaveBeenCalledWith(100)
     expect(builders[0].orderBy).toHaveBeenCalledWith('job.completedAt', 'ASC')
+    expect(builders[1].orderBy).toHaveBeenCalledWith('job.completedAt', 'ASC')
     // Match PostgreSQL's completedAt ASC NULLS LAST across both arms.
     expect(replay.mock.calls.map(([job]) => (job as Job).id)).toEqual(['job-old', 'job-mid', 'job-new', 'job-undated'])
   })

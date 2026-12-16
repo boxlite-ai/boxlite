@@ -42,11 +42,16 @@ describe('AuditTypeormStorageAdapter capped total', () => {
   })
 
   it('pins the total to the 10,000 offset bound when more rows match', async () => {
-    const { adapter } = createAdapter([ITEM], 10_001)
+    const { adapter, sub, find } = createAdapter([ITEM], 10_001)
 
     const result = await adapter.getAllLogs(2, 25, { from: new Date('2026-12-01T00:00:00Z') })
 
     expect(result).toMatchObject({ total: 10_000, totalPages: 400 })
+    // A dropped filter would silently turn the bounded count into a full-table scan.
+    expect(sub.setFindOptions).toHaveBeenCalledWith(
+      expect.objectContaining({ where: expect.objectContaining({ createdAt: expect.anything() }) }),
+    )
+    expect(find).toHaveBeenCalledWith(expect.objectContaining({ where: expect.anything() }))
   })
 
   it('reports zero when the bounded count returns no row', async () => {
@@ -58,12 +63,13 @@ describe('AuditTypeormStorageAdapter capped total', () => {
   })
 
   it('caps the bound for organization lists whose filters can match', async () => {
-    const { adapter, find, getRawOne } = createAdapter([ITEM], 7)
+    const { adapter, sub, find, getRawOne } = createAdapter([ITEM], 7)
 
     const result = await adapter.getOrganizationLogs('org-1', 3, 50, { userVisible: false })
 
     expect(result).toMatchObject({ total: 7, page: 3, totalPages: 1 })
-    expect(find).toHaveBeenCalledWith(expect.objectContaining({ skip: 100, take: 50 }))
+    expect(find).toHaveBeenCalledWith(expect.objectContaining({ where: expect.anything(), skip: 100, take: 50 }))
+    expect(sub.setFindOptions).toHaveBeenCalledWith(expect.objectContaining({ where: expect.anything() }))
     expect(getRawOne).toHaveBeenCalledTimes(1)
   })
 
