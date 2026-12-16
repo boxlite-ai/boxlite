@@ -9,8 +9,65 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
+	"sync/atomic"
 	"testing"
 )
+
+func TestNetworkPolicyCreateCrossFFI(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		deny []string
+		want string
+	}{
+		{"omitted", nil, `{"mode":"enabled"}`},
+		{"empty", []string{}, `{"outbound":{"mode":"enabled","deny_net":[]},"inbound":{"mode":"disabled"}}`},
+		{"populated", []string{"example.com:443"}, `{"outbound":{"mode":"enabled","deny_net":["example.com:443"]},"inbound":{"mode":"disabled"}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var want map[string]any
+			if err := json.Unmarshal([]byte(tc.want), &want); err != nil {
+				t.Fatal(err)
+			}
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if calls.Add(1) != 1 || r.Method != http.MethodPost || r.RequestURI != "/v1/boxes" ||
+					r.Header.Get("Content-Type") != "application/json" {
+					t.Errorf("unexpected %s %s content type %q", r.Method, r.RequestURI, r.Header.Get("Content-Type"))
+					http.Error(w, "unexpected request", http.StatusBadRequest)
+					return
+				}
+				var body struct {
+					Image   string         `json:"image"`
+					Network map[string]any `json:"network"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Error(err)
+				} else if body.Image != "alpine:latest" || !reflect.DeepEqual(body.Network, want) {
+					t.Errorf("got image %q network %#v, want alpine:latest and %s", body.Image, body.Network, tc.want)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"box_id":"box1","status":"running","created_at":"2026-07-14T00:00:00Z","updated_at":"2026-07-14T00:00:00Z","image":"alpine:latest","cpus":1,"memory_mib":256}`)
+			}))
+			defer server.Close()
+			rt, err := NewRest(BoxliteRestOptions{URL: server.URL})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer rt.Close()
+			box, err := rt.Create(context.Background(), "alpine:latest", WithNetwork(NetworkSpec{
+				Outbound: OutboundNetworkSpec{Mode: NetworkModeEnabled, DenyNet: tc.deny},
+			}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer box.Close()
+			if calls.Load() != 1 {
+				t.Fatalf("got %d requests, want one creation", calls.Load())
+			}
+		})
+	}
+}
 
 func TestNetworkPolicyUpdatesCrossFFI(t *testing.T) {
 	type request struct {
