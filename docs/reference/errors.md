@@ -66,6 +66,11 @@ deletion (500 or 503), the SDK returns that failure without creating a Box.
 An execution status probe returns `404 not_found` when the Runner has lost the
 assigned Box and has no cached execution. The SDK stops reconnecting in that case.
 
+Agent requests report image pull failures as `422` with `error.type` set to
+`ImageError` and `error.code` set to `image_pull_failed`. For Runner HTTP errors
+and rejected WebSocket upgrades, the API reads up to 64 KiB of error details.
+Larger errors use the status fallback immediately. Successful streams are unaffected.
+
 Other codes keep one meaning everywhere:
 
 - `unauthenticated` (401) and `permission_denied` (403) are about credentials.

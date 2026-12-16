@@ -4,7 +4,9 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { HttpStatus, NotFoundException, RequestTimeoutException } from '@nestjs/common'
+import { HttpStatus, Logger, NotFoundException, RequestTimeoutException } from '@nestjs/common'
+import pino from 'pino'
+import { QueryFailedError } from 'typeorm'
 import { httpFailureFixture as setup } from '../../test/http-failure'
 import { RunnerApiError } from '../box/errors/runner-api-error'
 import { BoxCreationAdmissionUnavailableError } from '../box/errors/box-creation-limit.error'
@@ -12,6 +14,23 @@ import { BoxPreparingImageTimeoutError } from '../box/errors/box-preparing-image
 import { BoxProgressPhase } from '../box/enums/box-progress-phase.enum'
 
 describe('AllExceptionsFilter', () => {
+  it('logs database diagnostics without the Runner credential', async () => {
+    const { filter, host, status } = setup()
+    const key = 'synthetic-runner-secret'
+    const driver = Object.assign(new Error('query failed'), { code: '08006' })
+    let log = ''
+    const logger = pino({}, { write: (line) => (log += line) })
+    const spy = jest.spyOn(Logger.prototype, 'error').mockImplementation((value) => logger.error(value))
+    try {
+      await filter.catch(new QueryFailedError('SELECT runner WHERE apiKey = $1', [key], driver), host)
+      expect(status).toHaveBeenCalledWith(503)
+      expect(log).toContain('08006')
+      expect(log).not.toContain(key)
+    } finally {
+      spy.mockRestore()
+    }
+  })
+
   it.each(['box-1', undefined, '', 123, { id: 'box-1' }])('only forwards a valid timeout Box ID: %p', async (boxId) => {
     const { filter, host, json, status } = setup()
 

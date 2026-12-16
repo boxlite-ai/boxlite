@@ -885,6 +885,17 @@ describe('BoxliteWsProxyService', () => {
         expect(expectRefusal(socket, 503, 'engine_unavailable').boxId).toBe('box-uuid')
       })
 
+      it('ends an oversized upgrade refusal as soon as the body exceeds 64 KiB', async () => {
+        const { socket, proxyReq } = await startHandshake()
+        const response = Object.assign(new EventEmitter(), { statusCode: 503, headers: {}, destroy: jest.fn() })
+        proxyReq.emit('response', response)
+        response.emit('data', Buffer.alloc(65536))
+        expect(socket.end).not.toHaveBeenCalled()
+        response.emit('data', ' ')
+        expectRefusal(socket, 503, 'upstream_unavailable')
+        expect(response.destroy).toHaveBeenCalled()
+      })
+
       it('answers a Runner connection timeout before closing', async () => {
         const { socket, proxyReq } = await startHandshake()
         proxyReq.emit('error', Object.assign(new Error('connect ETIMEDOUT'), { code: 'ETIMEDOUT' }))

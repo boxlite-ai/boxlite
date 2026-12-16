@@ -135,8 +135,9 @@ async function respondToRunnerError(
     if (!response.headersSent && !response.destroyed) sendRunnerError(upstream, response, syncExec, keepRunnerEnvelope)
   }, RUNNER_ERROR_BODY_TIMEOUT_MS)
   try {
-    for await (const chunk of upstream as AsyncIterable<Buffer>) {
-      body.append(chunk)
+    // An early break must leave cancellation to the downstream close handler.
+    for await (const chunk of upstream.iterator({ destroyOnReturn: false })) {
+      if (!body.append(chunk)) break
     }
   } catch (error) {
     if (response.headersSent || response.destroyed) return
@@ -145,7 +146,7 @@ async function respondToRunnerError(
     return
   } finally {
     clearTimeout(deadline)
-    response.off('close', abortUpstream)
+    if (upstream.readableEnded || upstream.destroyed) response.off('close', abortUpstream)
   }
   if (response.headersSent || response.destroyed) return
   sendRunnerError(upstream, response, syncExec, keepRunnerEnvelope, body)

@@ -123,13 +123,16 @@ function respondToRunnerWsError(
     socket.off('close', abortUpstream)
     finish(bodyCode, bodyMessage)
   }
-  const bodyTimer = setTimeout(() => {
-    abortUpstream()
+  const fallback = () => {
     settle()
-  }, REUSED_RUNNER_HANDSHAKE_TIMEOUT_MS)
+    abortUpstream()
+  }
+  const bodyTimer = setTimeout(fallback, REUSED_RUNNER_HANDSHAKE_TIMEOUT_MS)
   bodyTimer.unref()
   socket.once('close', abortUpstream)
-  response.on('data', (chunk: Buffer | string) => body.append(chunk))
+  response.on('data', (chunk: Buffer | string) => {
+    if (!body.append(chunk)) fallback()
+  })
   response.once('end', () => {
     const { detail, message, legacy } = body.parse()
     settle(detail.code, message || legacy)

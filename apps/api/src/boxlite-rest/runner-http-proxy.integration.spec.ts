@@ -36,6 +36,16 @@ async function startRunner(id: string) {
   const received: { method: string; path: string; authorization?: string; body: Buffer }[] = []
   const download = Buffer.from([0xff, id.charCodeAt(0), 0])
   const server = createServer(async (req, res) => {
+    if (req.url?.endsWith('/executions/limit') || req.url?.endsWith('/executions/overflow')) {
+      res.writeHead(503)
+      const body = JSON.stringify({ code: 'engine_unavailable' }).padEnd(65536)
+      if (req.url.endsWith('/limit')) res.end(body)
+      else {
+        res.once('close', cancelled.resolve)
+        res.write(body + ' ')
+      }
+      return
+    }
     if (req.url?.endsWith('/files?path=stalled')) {
       res.writeHead(404, { 'content-type': 'application/json' })
       res.write('{')
@@ -208,6 +218,15 @@ describe('HTTP runner proxy isolation', () => {
     expect(result.status).toBe(status)
     expect(result.headers.get('x-test-runner')).toBe('a')
     expect(await result.json()).toEqual({ error: result.statusText, message: 'Runner failed', code })
+  })
+
+  it('accepts 64 KiB but closes a stalled larger error before the read deadline', async () => {
+    const exact = await fetch(root + 'a/executions/limit')
+    expect(await exact.json()).toMatchObject({ code: 'engine_unavailable' })
+    const oversized = await fetch(root + 'a/executions/overflow', { signal: AbortSignal.timeout(1500) })
+    expect(oversized.status).toBe(503)
+    expect(await oversized.json()).toMatchObject({ code: 'upstream_unavailable' })
+    await runners.a.cancelled.promise
   })
 
   it('bounds a stalled file error body and closes the Runner response', async () => {

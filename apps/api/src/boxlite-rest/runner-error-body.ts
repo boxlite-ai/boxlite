@@ -12,11 +12,12 @@ export class RunnerErrorBody {
   private readonly chunks: Buffer[] = []
   private size = 0
 
-  append(chunk: Buffer | string): void {
-    if (this.size > MAX_ERROR_BYTES) return
-    const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
-    this.size += bytes.length
-    if (this.size <= MAX_ERROR_BYTES) this.chunks.push(bytes)
+  /** False means the reader can immediately answer from the status alone. */
+  append(chunk: Buffer | string): boolean {
+    this.size += Buffer.byteLength(chunk)
+    if (this.size > MAX_ERROR_BYTES) return false
+    this.chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
+    return true
   }
 
   parse() {

@@ -19,11 +19,13 @@ import {
   InternalServerErrorException,
 } from '@nestjs/common'
 import { ThrottlerException } from '@nestjs/throttler'
+import { QueryFailedError } from 'typeorm'
 import { FailedAuthTrackerService } from '../auth/failed-auth-tracker.service'
 import { INSUFFICIENT_BALANCE_CODE } from '../box/errors/insufficient-balance.error'
 import { isAgentApiPath } from '../boxlite-rest/agent-path'
 import {
   errorCodeForStatus,
+  reportedBy,
   reportedOutage,
   transientRetryAfterSeconds,
 } from '../exceptions/dependency-outage.exception'
@@ -39,6 +41,14 @@ const API_ERRORS: Record<number, [string, string]> = {
   502: ['UpstreamUnavailableError', 'upstream_unavailable'],
   503: ['UpstreamUnavailableError', 'upstream_unavailable'],
 }
+
+const AGENT_ERROR_TYPES = new Map([
+  [INSUFFICIENT_BALANCE_CODE, 'InsufficientBalanceError'],
+  ['image_pull_failed', 'ImageError'],
+  ['engine_unavailable', 'EngineError'],
+  ['database_error', 'DatabaseError'],
+  ['timeout', 'TimeoutError'],
+])
 
 @Catch()
 export class AllExceptionsFilter implements ExceptionFilter {
@@ -83,7 +93,17 @@ export class AllExceptionsFilter implements ExceptionFilter {
     if (exception instanceof HttpException) {
       httpException = exception
     } else {
-      this.logger.error(exception)
+      if (exception instanceof QueryFailedError) {
+        // Query parameters can contain the Runner's raw API key.
+        const { code } = reportedBy(exception)
+        this.logger.error({
+          error: 'QueryFailedError',
+          sqlState: /^[0-9A-Z]{5}$/.test(code) ? code : undefined,
+          requestId: response.getHeader('X-Request-Id'),
+        })
+      } else {
+        this.logger.error(exception)
+      }
       const outage = reportedOutage(exception)
       httpException = outage
         ? new ServiceUnavailableException({ message: 'A dependency is temporarily unavailable.', code: outage })
@@ -116,10 +136,8 @@ export class AllExceptionsFilter implements ExceptionFilter {
       response.setHeader('Retry-After', retryAfter.toString())
     }
     if (isNestedApi) {
-      const [type, apiCode] =
-        isAgentApi && code === INSUFFICIENT_BALANCE_CODE
-          ? ['InsufficientBalanceError', code]
-          : (API_ERRORS[statusCode] ?? ['InternalError', 'internal'])
+      const agentType = isAgentApi && AGENT_ERROR_TYPES.get(code)
+      const [type, apiCode] = agentType ? [agentType, code] : (API_ERRORS[statusCode] ?? ['InternalError', 'internal'])
       const requestId = response.getHeader('X-Request-Id') ?? (isAgentApi ? request.get('X-Request-Id') : undefined)
       response.status(statusCode).json({
         error: { message, type, code: apiCode, ...(typeof requestId === 'string' ? { request_id: requestId } : {}) },
