@@ -1190,10 +1190,30 @@ mod tests {
     #[test]
     fn test_box_layout_prepare_enforces_tmp_dir_0700() {
         use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+        struct SocketCleanupGuard(BoxFilesystemLayout);
+        impl Drop for SocketCleanupGuard {
+            fn drop(&mut self) {
+                self.0.sockets().remove();
+            }
+        }
 
         let dir = tempfile::TempDir::new().unwrap();
-        let box_dir = dir.path().join("box-tmp-perm-test");
-        let layout = BoxFilesystemLayout::new(box_dir, FsLayoutConfig::without_bind_mount(), false);
+        let box_id = format!(
+            "box-tmp-perm-{}-{}",
+            std::process::id(),
+            NEXT_ID.fetch_add(1, Ordering::Relaxed)
+        );
+        let box_dir = dir.path().join(box_id);
+        let guard = SocketCleanupGuard(BoxFilesystemLayout::new(
+            box_dir,
+            FsLayoutConfig::without_bind_mount(),
+            false,
+        ));
+        let layout = &guard.0;
 
         let tmp_dir = layout.tmp_dir();
         std::fs::create_dir_all(&tmp_dir).unwrap();
@@ -1204,5 +1224,9 @@ mod tests {
         let mode = std::fs::metadata(&tmp_dir).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o700);
         assert_eq!(mode & 0o022, 0);
+
+        let binding_dir = layout.sockets().binding_dir();
+        drop(guard);
+        assert!(std::fs::symlink_metadata(&binding_dir).is_err());
     }
 }
