@@ -481,7 +481,11 @@ mod tests {
             1
         );
 
-        let global_remote = test_global_flags(None, Some("http://127.0.0.1:8080"));
+        let remote_home = tempfile::tempdir_in("/tmp").unwrap();
+        let global_remote = test_global_flags(
+            Some(remote_home.path().to_path_buf()),
+            Some("http://127.0.0.1:8080"),
+        );
         let _remote_rt = global_remote.create_runtime().unwrap();
         assert!(
             global_remote.created_runtimes.lock().unwrap().is_empty(),
