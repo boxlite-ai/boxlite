@@ -42,6 +42,7 @@ import { DATABASE_PASSWORD_VARIABLE, type DatabaseBinding } from '../../database
 import type { Placement } from '../../network.ts'
 import { runnerDataDiskPrefix } from '../../runners.ts'
 import type { StorageBinding } from '../../storage.ts'
+import { CLOUDRUN_EXECUTION_ENVIRONMENT } from './cloudrun.ts'
 import { containerEnvironment, secretIdOf } from './secret-env.ts'
 import { VOLUME_OBJECT_ACCESS_ROLE } from './storage.ts'
 import { instanceFor } from 'naming'
@@ -502,15 +503,7 @@ export const gcpApiProvider =
         ? { scaling: { minInstanceCount, ...(maxInstanceCount !== undefined ? { maxInstanceCount } : {}) } }
         : {}),
       template: {
-        /*
-         * The second-generation runtime: a full Linux interface for the
-         * container rather than the first generation's intercepted syscalls.
-         * Declared here because it is revision state a hand-run
-         * `gcloud run services update --execution-environment=gen2` does not
-         * survive — the next apply would read the old value out of Pulumi
-         * state and replace the revision with gen1 again.
-         */
-        executionEnvironment: 'EXECUTION_ENVIRONMENT_GEN2',
+        executionEnvironment: CLOUDRUN_EXECUTION_ENVIRONMENT,
         ...(maxInstanceCount !== undefined ? { scaling: { maxInstanceCount } } : {}),
         serviceAccount: placement.serviceAccount,
         /*

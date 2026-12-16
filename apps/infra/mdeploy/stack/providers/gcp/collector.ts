@@ -25,6 +25,7 @@ import { CLICKHOUSE_PASSWORD_VARIABLE } from '../../clickhouse.ts'
 import type { Collector, CollectorProvider, CollectorRequest } from '../../collector.ts'
 import { OTLP_HTTP_PORT } from '../../collector.ts'
 import type { Placement } from '../../network.ts'
+import { CLOUDRUN_EXECUTION_ENVIRONMENT } from './cloudrun.ts'
 import { containerEnvironment, secretIdOf } from './secret-env.ts'
 import { instanceFor } from 'naming'
 
@@ -77,9 +78,9 @@ export const gcpCollectorProvider =
         location: region,
         labels: { stage: $app.stage },
         ingress: 'INGRESS_TRAFFIC_INTERNAL_ONLY',
-        // The second-generation runtime, like every Cloud Run service here; see `api.ts`.
+        // The runtime every Cloud Run service here declares; see `cloudrun.ts`.
         template: {
-          executionEnvironment: 'EXECUTION_ENVIRONMENT_GEN2',
+          executionEnvironment: CLOUDRUN_EXECUTION_ENVIRONMENT,
           serviceAccount: placement.serviceAccount,
           // The subnet is what gets this service to the ClickHouse host: its
           // packets carry no account and no matchable label, so the rule that
