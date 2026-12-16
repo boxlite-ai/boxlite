@@ -1034,27 +1034,14 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
       },
     )
 
-    it('hides the start until STARTING and its activity commit, even after a Redis takeover', async () => {
-      const { target, key, complete, lifecycleJobs } = await pendingImport(await readyCheckpoint())
+    it('publishes the start before writing STARTING', async () => {
+      const { target, syncAfterImport, lifecycleJobs } = await pendingImport(await readyCheckpoint())
       jobNotifications.length = 0
       const insert = jobService.createJob.bind(jobService)
-      let beforeCommit:
-        | { state: BoxState; jobs: number; notifications: number; lockError: string | undefined }
-        | undefined
-      const successor = new LockCode('successor')
+      let visible: { state: BoxState; jobs: number; notifications: number } | undefined
       const create = jest.spyOn(jobService, 'createJob').mockImplementationOnce(async (...args) => {
         const job = await insert(...args)
-        await redis.pexpire(key, 0)
-        await locks.lock(key, 30, successor)
-        // The pool supplies another connection while the writer holds its transaction.
-        const lockError = await dataSource
-          .query('SELECT id FROM box WHERE id = $1 FOR UPDATE NOWAIT', [target.id])
-          .then(
-            () => undefined,
-            (error: { code: string }) => error.code,
-          )
-        beforeCommit = {
-          lockError,
+        visible = {
           state: (await boxes.findOneByOrFail({ id: target.id })).state,
           jobs: (await lifecycleJobs()).length,
           notifications: jobNotifications.length,
@@ -1062,12 +1049,9 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
         return job
       })
       try {
-        await complete()
-        await Promise.all(deliveries)
-        expect(beforeCommit).toEqual({ state: BoxState.STOPPED, jobs: 0, notifications: 0, lockError: '55P03' })
-        expect((await locks.getCode(key))?.getCode()).toBe(successor.getCode())
+        await syncAfterImport('restore')
+        expect(visible).toEqual({ state: BoxState.STOPPED, jobs: 1, notifications: 1 })
         expect(jobNotifications).toEqual([{ visible: true, boxUnlocked: true }])
-        expect((await lifecycleJobs()).map((job) => job.status)).toEqual([JobStatus.PENDING])
         const box = await boxes.findOneByOrFail({ id: target.id })
         expect(box.state).toBe(BoxState.STARTING)
         expect(await dataSource.getRepository(BoxLastActivity).findOneBy({ boxId: box.id })).toMatchObject({
@@ -1075,29 +1059,30 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
         })
       } finally {
         create.mockRestore()
-        await locks.releaseLease(key, successor)
       }
     })
 
-    it('prevents a second start between runner completion and the STARTED callback', async () => {
+    it('keeps the original unfinished start when another owner tries to dispatch', async () => {
       const { target, key, complete, lifecycleJobs } = await pendingImport(await readyCheckpoint())
-      const notify = jest.spyOn(jobService, 'notifyRunner').mockImplementationOnce(async (_runnerId, jobId) => {
-        await finish(jobId)
+      const notify = jest.spyOn(jobService, 'notifyRunner').mockImplementationOnce(async () => {
         await redis.pexpire(key, 0)
         await lifecycle.manager.syncInstanceState(target.id)
       })
+      const insert = jest.spyOn(jobService, 'createJob')
       try {
         await complete()
         await Promise.all(deliveries)
-        expect((await lifecycleJobs()).map((job) => job.status)).toEqual([JobStatus.COMPLETED])
+        expect(insert).toHaveBeenCalledTimes(2)
         expect(notify).toHaveBeenCalledTimes(1)
-        expect((await boxes.findOneByOrFail({ id: target.id })).state).toBe(BoxState.STARTED)
+        expect((await lifecycleJobs()).map((job) => job.id)).toEqual([notify.mock.calls[0][1]])
+        expect((await boxes.findOneByOrFail({ id: target.id })).state).toBe(BoxState.STOPPED)
       } finally {
+        insert.mockRestore()
         notify.mockRestore()
       }
     })
 
-    it('rolls back the inserted start and its notification if writing STARTING fails', async () => {
+    it('retains the published job if writing STARTING fails', async () => {
       const { target, complete, lifecycleJobs } = await pendingImport(await readyCheckpoint())
       jobNotifications.length = 0
       const insert = jest.spyOn(jobService, 'createJob')
@@ -1106,8 +1091,8 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
         await complete()
         await Promise.all(deliveries)
         expect(insert).toHaveBeenCalledTimes(1)
-        expect(await lifecycleJobs()).toHaveLength(0)
-        expect(jobNotifications).toHaveLength(0)
+        expect((await lifecycleJobs()).map((job) => job.status)).toEqual([JobStatus.PENDING])
+        expect(jobNotifications).toEqual([{ visible: true, boxUnlocked: true }])
         expect((await boxes.findOneByOrFail({ id: target.id })).state).toBe(BoxState.STOPPED)
         const states = events.emit.mock.calls.filter(
           ([name, event]) => name === BoxEvents.STATE_UPDATED && event.box.id === target.id,
@@ -1121,7 +1106,7 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
 
     it('keeps the committed start pollable if the runner notification fails', async () => {
       const { target, complete, lifecycleJobs } = await pendingImport(await readyCheckpoint())
-      const notify = jest.spyOn(jobService, 'notifyRunner').mockRejectedValueOnce(new Error('Redis offline'))
+      const notify = jest.spyOn(jobService['redis'], 'lpush').mockRejectedValueOnce(new Error('Redis offline'))
       try {
         await complete()
         await Promise.all(deliveries)
@@ -1134,22 +1119,18 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
     })
 
     it.each(['restore', 'ordinary'] as const)(
-      'skips %s startup if the in-transaction ownership read fails',
+      'skips %s startup if the ownership read before dispatch fails',
       async (path) => {
         const { target, syncAfterImport, lifecycleJobs } = await pendingImport(await readyCheckpoint())
-        const getCode = locks.getCode.bind(locks)
-        const lookup = jest
-          .spyOn(locks, 'getCode')
-          .mockImplementationOnce(getCode)
-          .mockRejectedValueOnce(new Error('Redis unavailable'))
+        const lookup = jest.spyOn(locks, 'getCode').mockRejectedValueOnce(new Error('Redis unavailable'))
         await syncAfterImport(path)
-        expect(lookup).toHaveBeenCalledTimes(2)
+        expect(lookup).toHaveBeenCalledTimes(1)
         expect(await lifecycleJobs()).toHaveLength(0)
         expect((await boxes.findOneByOrFail({ id: target.id })).state).toBe(BoxState.STOPPED)
       },
     )
 
-    it.each(['lease abort', 'deadline', 'abort under the row lock'])(
+    it.each(['lease abort', 'deadline', 'abort after dispatch'])(
       'finishes a stalled ownership lookup on %s',
       async (boundary) => {
         const { target, key, complete, lifecycleJobs } = await pendingImport(await readyCheckpoint())
@@ -1170,7 +1151,7 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
         })
         const getCode = locks.getCode.bind(locks)
         const lookup = jest.spyOn(locks, 'getCode')
-        if (boundary === 'abort under the row lock') lookup.mockImplementationOnce(getCode)
+        if (boundary === 'abort after dispatch') lookup.mockImplementationOnce(getCode)
         lookup.mockImplementationOnce(async (key) => {
           const original = await getCode(key)
           entered()
@@ -1195,7 +1176,7 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
           resume()
           await done
         }
-        expect(await lifecycleJobs()).toHaveLength(0)
+        expect(await lifecycleJobs()).toHaveLength(boundary === 'abort after dispatch' ? 1 : 0)
         expect((await boxes.findOneByOrFail({ id: target.id })).state).toBe(BoxState.STOPPED)
       },
     )
@@ -1251,8 +1232,8 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
         await syncAfterImport(path)
         expect((await lifecycleJobs()).map((job) => job.type)).toEqual([JobType.START_BOX])
         expect(start.mock.calls.map((call) => call[3])).toMatchObject([
-          { box: { inboundEnabled: target.inboundEnabled } },
-          { box: { inboundEnabled: !target.inboundEnabled } },
+          { inboundEnabled: target.inboundEnabled },
+          { inboundEnabled: !target.inboundEnabled },
         ])
         expect(await boxes.findOneByOrFail({ id: target.id })).toMatchObject({
           state: BoxState.STARTING,

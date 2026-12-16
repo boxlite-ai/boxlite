@@ -6,7 +6,6 @@
 
 import { Injectable, Logger } from '@nestjs/common'
 import { Runner } from '../entities/runner.entity'
-import type { BoxStartOptions } from '../repositories/box.repository'
 import { ModuleRef } from '@nestjs/core'
 import { RunnerAdapterV0 } from './runnerAdapter.v0'
 import { RunnerAdapterV2 } from './runnerAdapter.v2'
@@ -67,7 +66,7 @@ export interface RunnerAdapter {
     boxId: string,
     authToken: string,
     metadata: Record<string, string>,
-    options: BoxStartOptions,
+    boxSnapshot: Box,
   ): Promise<StartBoxResponse | undefined>
   stopBox(boxId: string, force?: boolean): Promise<void>
   destroyBox(boxId: string, boxSnapshot?: Box): Promise<void>
