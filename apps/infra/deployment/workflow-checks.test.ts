@@ -335,7 +335,7 @@ for (const event of ['push', 'pull_request']) {
 
 for (const [name, events] of [
   ['codeql.yml', ['pull_request', 'push']],
-  ['e2e-local.yml', ['pull_request_target', 'push']],
+  ['e2e-local.yml', ['pull_request', 'push']],
   ['api-client-drift.yml', ['pull_request']],
 ] as const) {
   for (const event of events) {

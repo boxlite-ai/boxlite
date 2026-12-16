@@ -247,32 +247,35 @@ def _volume_request(volume_id: str, *, read_only: bool):
     ]
 
 
+@asynccontextmanager
+async def _sdk_mount(rt, image, volume_id, *, read_only):
+    name = e2e_box_name()
+    options = boxlite.BoxOptions(
+        image=image, volumes=_volume_request(volume_id, read_only=read_only)
+    )
+    try:
+        box = await rt.create(options, name=name)
+    except Exception:
+        await _remove_box_by_name(name)
+        raise
+    try:
+        yield box
+    finally:
+        await rt.remove(box.id, force=True)
+
+
 @pytest.mark.asyncio
 @mount_backends
 async def test_read_only_mount_is_accepted_and_enforced(rt, image, managed_volume):
     """A RO request starts, reads seeded data, and cannot mutate the volume."""
     seed = f"whole-volume-{uuid.uuid4().hex}"
-    writer = await rt.create(
-        boxlite.BoxOptions(
-            image=image,
-            volumes=_volume_request(managed_volume["id"], read_only=False),
-        )
-    )
-    try:
+    async with _sdk_mount(rt, image, managed_volume["id"], read_only=False) as writer:
         rc, _out, err = await _exec_failed(
             writer, f"printf %s {seed} > {GUEST_PATH}/probe.txt"
         )
         assert rc == 0, f"seeding the volume failed ({rc}): {err}"
-    finally:
-        await rt.remove(writer.id, force=True)
 
-    reader = await rt.create(
-        boxlite.BoxOptions(
-            image=image,
-            volumes=_volume_request(managed_volume["id"], read_only=True),
-        )
-    )
-    try:
+    async with _sdk_mount(rt, image, managed_volume["id"], read_only=True) as reader:
         out = await _exec_ok(reader, f"cat {GUEST_PATH}/probe.txt")
         assert out.strip() == seed
 
@@ -299,8 +302,6 @@ async def test_read_only_mount_is_accepted_and_enforced(rt, image, managed_volum
 
         out = await _exec_ok(reader, f"cat {GUEST_PATH}/probe.txt")
         assert out.strip() == seed, "a rejected write changed the read-only volume"
-    finally:
-        await rt.remove(reader.id, force=True)
 
 
 @pytest.mark.asyncio
@@ -517,30 +518,14 @@ async def test_ro_and_rw_boxes_on_one_volume_are_isolated(rt, image, managed_vol
     token = uuid.uuid4().hex
     seed = f"shared-{token}"
 
-    writer_seed = await rt.create(
-        boxlite.BoxOptions(
-            image=image,
-            volumes=_volume_request(managed_volume["id"], read_only=False),
-        )
-    )
-    try:
+    volume_id = managed_volume["id"]
+    async with _sdk_mount(rt, image, volume_id, read_only=False) as writer_seed:
         await _exec_ok(writer_seed, f"printf {seed} > {GUEST_PATH}/probe.txt")
-    finally:
-        await rt.remove(writer_seed.id, force=True)
 
-    reader = await rt.create(
-        boxlite.BoxOptions(
-            image=image,
-            volumes=_volume_request(managed_volume["id"], read_only=True),
-        )
-    )
-    writer = await rt.create(
-        boxlite.BoxOptions(
-            image=image,
-            volumes=_volume_request(managed_volume["id"], read_only=False),
-        )
-    )
-    try:
+    async with (
+        _sdk_mount(rt, image, volume_id, read_only=True) as reader,
+        _sdk_mount(rt, image, volume_id, read_only=False) as writer,
+    ):
         out = await _exec_ok(reader, f"cat {GUEST_PATH}/probe.txt")
         assert out.strip() == seed
 
@@ -554,9 +539,6 @@ async def test_ro_and_rw_boxes_on_one_volume_are_isolated(rt, image, managed_vol
             writer, f"printf {marker} > {GUEST_PATH}/writer-marker"
         )
         assert rc == 0, f"RW Box lost write access while an RO Box was mounted: {err!r}"
-    finally:
-        for box in (reader, writer):
-            await rt.remove(box.id, force=True)
 
 
 @pytest.mark.asyncio

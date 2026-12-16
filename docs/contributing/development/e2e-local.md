@@ -94,12 +94,10 @@ debugging. Each VM keeps its own caches, so the first backup run has a cold buil
 
 - Push to `main` touching runtime code (`src/boxlite`, `src/shared`, `src/cli`, `src/guest`,
   `sdks/**`, any `Cargo.toml`, `Cargo.lock`, or the workflow file itself).
-- A pull request labeled `e2e-local` — the label is the cost gate, and only maintainers can
-  add it. The trigger is `pull_request_target`, so fork PRs get the credentials a plain
-  `pull_request` run would be denied, and the workflow definition always comes from `main`.
-  A change to this workflow therefore affects pull requests only after it merges. Same-repo
-  PRs re-run on every push while labeled; a fork PR runs only the head commit that was
-  labeled — after new pushes, remove and re-add the label to approve the new code.
+- Same-repository PRs labeled `e2e-local` run the merge commit on each push.
+  VM management scripts come from the base commit. For forks, review the changes
+  and dispatch on a trusted branch instead of checking out fork code with a
+  privileged event.
 - Manual `workflow_dispatch`, with an optional `debug` input that opens an SSH session if the
   tests fail, and a `registries` input: `local` (the default, and what every push and labeled
   PR uses) replays images from the
