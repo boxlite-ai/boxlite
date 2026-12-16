@@ -85,22 +85,30 @@ export class BoxStateWaiterService implements OnModuleInit, OnModuleDestroy {
     })
     this.redisSubscriber = subscriber
     let probe: Promise<boolean> | undefined
+    let subscriptionDenied = false
 
-    const check = (): Promise<boolean> => {
+    const check = (fromHeartbeat = false): Promise<boolean> => {
       if (subscriber !== this.redisSubscriber || subscriber.status !== 'ready') return Promise.resolve(false)
       if (probe) return probe
+      if (subscriptionDenied && !fromHeartbeat) return Promise.resolve(false)
 
       const connection = subscriber.stream
       const command = this.subscriptionReady ? subscriber.ping() : subscriber.subscribe(BOX_EVENT_CHANNEL)
       const attempt = command
         .then(() => {
           if (probe !== attempt || subscriber.stream !== connection || subscriber.status !== 'ready') return false
+          subscriptionDenied = false
           this.subscriptionReady = true
           return true
         })
         .catch((error) => {
           // A failed probe belongs to the stream that sent it.
           if (probe === attempt && subscriber.stream === connection && subscriber.status === 'ready') {
+            if (!this.subscriptionReady && error instanceof Error && /^NOPERM\b/.test(error.message)) {
+              if (!subscriptionDenied) this.logger.warn(`Redis denied the Box event subscription: ${error.message}`)
+              subscriptionDenied = true
+              return false
+            }
             this.logger.warn(`Box event subscriber did not respond: ${error}`)
             connection.destroy()
           }
@@ -116,6 +124,7 @@ export class BoxStateWaiterService implements OnModuleInit, OnModuleDestroy {
     subscriber.on('ready', () => void check())
     subscriber.on('close', () => {
       probe = undefined
+      subscriptionDenied = false
       this.subscriptionReady = false
     })
     subscriber.on('error', (error) => this.logger.warn(`Box event subscriber connection failed: ${error.message}`))
@@ -128,8 +137,11 @@ export class BoxStateWaiterService implements OnModuleInit, OnModuleDestroy {
         this.logger.error('Failed to process box state updated event:', error)
       }
     })
-    this.heartbeat = setInterval(() => void check(), HEARTBEAT_INTERVAL_MS).unref()
-    const initialSubscription = subscriber.connect().then(check, () => false)
+    this.heartbeat = setInterval(() => void check(true), HEARTBEAT_INTERVAL_MS).unref()
+    const initialSubscription = subscriber.connect().then(
+      () => check(),
+      () => false,
+    )
     this.awaitSubscription = async () => {
       await initialSubscription
       return subscriber.status === 'ready' && (this.subscriptionReady || (await check()))
