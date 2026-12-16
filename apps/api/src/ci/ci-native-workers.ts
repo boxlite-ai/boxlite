@@ -72,13 +72,15 @@ export class CiNativeWorkers {
         FROM ci_listener_state ledger JOIN ci_listener_state scope
           ON scope.namespace=ledger.namespace AND scope.record_key=ledger.payload->>'scope'
         WHERE ledger.namespace=$1 AND ledger.record_key LIKE 'box-native/%' AND ledger.schema_version=1
-          AND scope.payload->'scope'->>'organization'=$5)`
+          AND scope.payload->'scope'->>'organization'=$5::uuid::text)`
       const matchingBoxes = `FROM box b
         WHERE b."organizationId"=$2 AND b.state<>$3 AND b.id IN (SELECT id FROM org_boxes)
         AND strpos(lower(b.name),lower($4))>0`
       // $2 is the Box organization (uuid column); $5 rebinds the same value for
       // the ledger's text comparison. One shared parameter would let PostgreSQL
-      // infer a single type for both contexts and fail one of them.
+      // infer a single type for both contexts and fail one of them, and a bare
+      // text bind would lose the uuid normalization an uppercase X-Organization
+      // header needs to match the lowercased ledger records.
       const parameters = [this.store.namespace, organization, BoxState.DESTROYED, name?.trim() ?? '', organization]
       const rows = await tx.query(
         `${orgBoxes} SELECT b.*, (count(*) OVER ())::int AS total ${matchingBoxes}
