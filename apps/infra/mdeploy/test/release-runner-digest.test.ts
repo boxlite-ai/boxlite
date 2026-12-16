@@ -277,7 +277,7 @@ function healthyRunner(t: TestContext, source: 'release' | 'build', bytes = 'ver
       .replaceAll('runner_kernel_matches() {', 'runner_kernel_matches() { return 0;')
     const mocks = `systemctl() {
   if [[ "$*" == *google-startup-scripts.service* ]]; then
-    printf '%s\\n' LoadState=loaded Type=oneshot ActiveState=inactive SubState=dead Result=success
+    printf '%s\\n' LoadState=loaded Type=oneshot ActiveState=inactive SubState=dead Result=success ExecMainExitTimestampMonotonic=12345
     return
   fi
   case "$1" in

@@ -80,7 +80,15 @@ The command uses the same Pulumi stack as mdeploy to update the canary first, th
 For each rollout it waits up to 900 seconds for every targeted host to report every policy as `COMPLIANT` at the updated revision.
 A failed update, non-compliant policy, missing report or stale revision stops progression.
 
-For explicit rollbacks and releases involving a GCS grant, the confirmation policy checks GCE startup before validating or installing the binary. If a fetched startup script is still running, the host waits up to ten minutes without holding the installation lock. A failed or unreadable startup service leaves the host unconfirmed.
+For explicit rollbacks and releases involving a GCS grant, the confirmation policy checks GCE startup before validating or installing the binary. It waits up to ten minutes for the startup service to start and finish, without holding the installation lock.
+
+An idle service can report success before it runs. Confirmation requires a successful result and a positive `ExecMainExitTimestampMonotonic` for this boot. A failed or unreadable service leaves the host unconfirmed.
+
+```text
+GCE startup   pending → running → successful exit
+OS Config     wait outside lock ────────────────→ take lock → verify or install → confirm
+              failure or timeout ───────────────→ stop confirmation and keep the grant
+```
 
 Ordinary releases and explicit rollbacks check the serving version and release digests under the installation lock. Even when the installation record matches the disk file, both policy phases hash the executable of the systemd MainPID and recheck the PID and health response.
 
@@ -161,6 +169,10 @@ data-disk prefix in the zones occupied by the runner fleet.
 The attachment is fixed at creation too: a host that existed before its disk does not get it attached,
 and that disk stays unattached, and billed, until the host is destroyed and recreated; a `--replace`
 would carry the ignored attachment over.
+
+Before publishing generated startup scripts, Runner-only and combined deployments check each retained VM’s recorded attachment. A missing `boxlite-data` device blocks preview and deployment before the first write, even if the disk resource exists. Migrate the affected host’s data and verify its attachment before retrying.
+
+API-only deployments leave storage untouched. Manual `runner:update` preserves the recorded storage setup when replacing the installer.
 
 ## Verify and recover
 

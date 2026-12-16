@@ -604,15 +604,31 @@ const SHEBANG = '#!/bin/bash\n'
 
 // A fetched script can wait in APT before it acquires the installation lock.
 const waitForGcpStartup = `wait_for_gcp_startup() {
-  local status waited
+  local waited status field value load kind result active sub exited
   for ((waited=0; waited<=600; waited+=5)); do
-    status=$(systemctl show --property=LoadState,Type,ActiveState,SubState,Result google-startup-scripts.service) || break
-    if ! grep -qx 'LoadState=loaded' <<< "$status" || ! grep -qx 'Type=oneshot' <<< "$status"; then break; fi
-    if grep -Eq '^ActiveState=(active|inactive)$' <<< "$status" &&
-       grep -Eq '^SubState=(dead|exited)$' <<< "$status" && grep -qx 'Result=success' <<< "$status"; then
-      return 0
-    fi
-    if (( waited == 600 )) || ! grep -qx 'ActiveState=activating' <<< "$status"; then break; fi
+    status=$(systemctl show --property=LoadState,Type,ActiveState,SubState,Result,ExecMainExitTimestampMonotonic google-startup-scripts.service) || break
+    load= kind= result= active= sub= exited=
+    while IFS='=' read -r field value; do
+      case "$field" in
+        LoadState) load=$value ;;
+        Type) kind=$value ;;
+        Result) result=$value ;;
+        ActiveState) active=$value ;;
+        SubState) sub=$value ;;
+        ExecMainExitTimestampMonotonic) exited=$value ;;
+      esac
+    done <<< "$status"
+    [[ $load == loaded && $kind == oneshot && $result == success ]] || break
+    case "$active/$sub" in
+      inactive/dead|active/exited)
+        # Before the first run this boot, systemd reports success with no recorded exit.
+        if [[ $exited =~ ^[1-9][0-9]*$ ]]; then return 0; fi
+        [[ $exited == 0 ]] || break
+        ;;
+      activating/*) ;;
+      *) break ;;
+    esac
+    if (( waited == 600 )); then break; fi
     sleep 5 || break
   done
   echo 'Cannot confirm google-startup-scripts.service finished before Runner verification' >&2

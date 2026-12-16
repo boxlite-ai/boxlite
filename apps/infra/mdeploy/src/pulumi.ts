@@ -36,7 +36,7 @@ import type { Scope } from 'mstage/scope'
 import { windowFor } from './credential-window.ts'
 import { PULUMI_GROUP, TEARDOWN_GROUPS, rolloutGroups } from './env.ts'
 import type { DeployRequest, DeployTarget, Intent } from './deploy.ts'
-import { componentTargets, deploymentComponents, installedRunnerSelector, readRunnerState, verifyRunnerPolicyRevisions, type LookupPolicyRevision, type Components, type DeployedResource } from './components.ts'
+import { componentTargets, deploymentComponents, installedRunnerSelector, readRunnerState, startupAdoptionTargets, verifyRunnerPolicyRevisions, type LookupPolicyRevision, type Components, type DeployedResource } from './components.ts'
 
 /** What each intent is called while it runs, and which engine call performs it. */
 const NARRATION: Record<Intent, string> = {
@@ -328,14 +328,14 @@ export const pulumiDeploy = async ({
     }
     if (components === 'runner') {
       const runner = readRunnerState(current)
-      const legacy = runner.instances.filter(vm => vm.inputs?.metadataStartupScript !== undefined).map(vm => vm.urn).sort()
+      const legacy = startupAdoptionTargets(runner.instances, manual ? 'installer-only' : 'generated')
       return { steps: runnerSteps(runner, legacy), runner, legacy }
     }
 
     const prefix = `urn:pulumi:${stage}::${app}::gcp:compute/instance:Instance::`
     const desiredVMs = runnerFleetFrom({ app, stage, environment }).map(slot => prefix + slot.resourceName).sort()
     const existing = runnerInstances(app, stage, resources).filter(vm => desiredVMs.includes(vm.urn))
-    const legacy = existing.filter(vm => vm.inputs?.metadataStartupScript !== undefined).map(vm => vm.urn).sort()
+    const legacy = startupAdoptionTargets(existing, 'generated')
     const steps: Step[] = legacy.length ? [{ phase: 'adopt', targets: legacy }] : []
     if (intent === 'diff' || !existing.length) steps.push({ phase: 'full' })
     else steps.push({ phase: 'full-policy' }, { phase: 'boot', targets: [...desiredVMs, grantUrn(app, stage) + '*'] })

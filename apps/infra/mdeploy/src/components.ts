@@ -4,7 +4,7 @@ import { runnerFleetFrom } from './stack-env.ts'
 import { runnerSelectorFromIdentity, type RunnerBinarySelector } from '../stack/runner-binary.ts'
 import { runnerPolicyBatches } from '../stack/runners.ts'
 import { grantUrn, runnerInstances } from '../stack/providers/gcp/runner-startup.ts'
-import { runnerLabelValue } from '../stack/providers/gcp/runners.ts'
+import { DATA_DISK_DEVICE, runnerLabelValue } from '../stack/providers/gcp/runners.ts'
 
 export type Components = 'api+runner' | 'api' | 'runner'
 
@@ -36,6 +36,7 @@ export type DeployedResource = {
   dependencies?: string[]
   outputs?: { name?: string; location?: string; revisionId?: string }
   inputs?: {
+    attachedDisks?: unknown
     metadata?: unknown
     metadataStartupScript?: unknown
     zone?: string
@@ -65,6 +66,21 @@ const labelsKey = (labels: Record<string, string> = {}) => JSON.stringify(Object
 
 const fullDeployment = (components: Components) =>
   new Error(`${components} resources or fleet do not match the existing stage; run a full --components api+runner deployment first`)
+
+/** Verify each retained VM can boot the selected script before planning field adoption. */
+export function startupAdoptionTargets(instances: DeployedResource[], script: 'generated' | 'installer-only'): string[] {
+  const targets: string[] = []
+  for (const { urn, inputs } of instances) {
+    // Pulumi preserves the recorded attachment. An installer-only edit preserves the recorded mount steps too.
+    const disks = inputs?.attachedDisks
+    const attached = Array.isArray(disks) && disks.some(disk => disk?.deviceName === DATA_DISK_DEVICE)
+    if (script === 'generated' && !attached) {
+      throw new Error(`${urn} needs an attached ${DATA_DISK_DEVICE} disk. Migrate the VM before deploying its startup script.`)
+    }
+    if (inputs?.metadataStartupScript !== undefined) targets.push(urn)
+  }
+  return targets.sort()
+}
 
 /** Resolve membership independently of artifact identity so a partial policy rollout can be retried. */
 export function readRunnerState({ app, stage, resources, environment }: ScopedStage) {

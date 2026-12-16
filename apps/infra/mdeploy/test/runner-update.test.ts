@@ -539,7 +539,7 @@ test('manual rollback names a stopped canary with the wrong installed version an
         .replaceAll('/etc/systemd/system/boxlite-runner.service', unit)
       const systemctl = `systemctl() {
   if [[ "$*" == *google-startup-scripts.service* ]]; then
-    printf '%s\\n' LoadState=loaded Type=oneshot ActiveState=inactive SubState=dead Result=success
+    printf '%s\\n' LoadState=loaded Type=oneshot ActiveState=inactive SubState=dead Result=success ExecMainExitTimestampMonotonic=12345
   else return 1; fi
 }`
       const validated = spawnSync('bash', ['-c', systemctl + '\n' + script], { encoding: 'utf8' })

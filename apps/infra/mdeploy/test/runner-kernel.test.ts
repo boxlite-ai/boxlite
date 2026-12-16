@@ -708,7 +708,7 @@ test('explicit GCP rollback verifies an inactive Runner on disk before reporting
   const unit = join(f.root, 'units', 'boxlite-runner.service')
   mkdirSync(dirname(unit), { recursive: true })
   writeFileSync(unit, 'disabled fixture unit')
-  writeFileSync(join(f.root, 'startup-state'), 'LoadState=loaded\nType=oneshot\nActiveState=active\nSubState=exited\nResult=success\n')
+  writeFileSync(join(f.root, 'startup-state'), 'LoadState=loaded\nType=oneshot\nActiveState=active\nSubState=exited\nResult=success\nExecMainExitTimestampMonotonic=12345\n')
   writeFileSync(join(f.root, 'disabled'), '')
   writeFileSync(join(f.root, 'inactive'), '')
   const executable = 'fixture runner executable'
@@ -766,13 +766,17 @@ for (const phase of ['validate', 'enforce'] as const) {
 
     const state = join(f.root, 'startup-state')
     const properties = 'LoadState=loaded\nType=oneshot\nResult=success\n'
-    writeFileSync(state, properties + 'ActiveState=activating\nSubState=start\n')
-    writeFileSync(join(f.root, 'completed'), properties + 'ActiveState=inactive\nSubState=dead\n')
+    const inactive = properties + 'ActiveState=inactive\nSubState=dead\n'
+    writeFileSync(state, inactive + 'ExecMainExitTimestampMonotonic=0\n')
+    writeFileSync(join(f.root, 'starting'), properties + 'ActiveState=activating\nSubState=start\nExecMainExitTimestampMonotonic=0\n')
+    writeFileSync(join(f.root, 'completed'), inactive + 'ExecMainExitTimestampMonotonic=12345\n')
     writeFileSync(join(f.root, 'old-startup.sh'), 'set -euo pipefail\n' + f.localize(runnerInstallLock) + '\n' + installer(previous))
     // Resume the fetched script from its APT wait while OS Config is observing systemd.
     writeFileSync(join(f.root, 'bin/sleep'), `#!/bin/bash
 set -eu
-if [[ -e "$TEST_ROOT/old-startup.sh" ]]; then
+if [[ -e "$TEST_ROOT/starting" ]]; then
+  mv "$TEST_ROOT/starting" "$TEST_ROOT/startup-state"
+elif [[ -e "$TEST_ROOT/old-startup.sh" ]]; then
   mv "$TEST_ROOT/old-startup.sh" "$TEST_ROOT/in-flight.sh"
   bash "$TEST_ROOT/in-flight.sh"
   cat "$TEST_ROOT/local-bin/boxlite-runner" > "$TEST_ROOT/late-write"
@@ -803,7 +807,16 @@ test('explicit rollback withholds compliance for a failed or unreadable startup 
   mkdirSync(dirname(installed))
   writeFileSync(installed, 'target', { mode: 0o755 })
   writeFileSync(installed + '.installed-version', '1.2.1 ' + createHash('sha256').update('target').digest('hex') + '\n')
-  for (const state of [undefined, 'LoadState=loaded\nType=oneshot\nActiveState=failed\nSubState=failed\nResult=exit-code\n']) {
+  const inactive = 'LoadState=loaded\nType=oneshot\nActiveState=inactive\nSubState=dead\n'
+  for (const state of [
+    undefined,
+    'LoadState=loaded\nType=oneshot\nActiveState=failed\nSubState=failed\nResult=exit-code\n',
+    inactive + 'Result=exit-code\nExecMainExitTimestampMonotonic=12345\n',
+    inactive + 'Result=success\n',
+    inactive + 'Result=success\nExecMainExitTimestampMonotonic=invalid\n',
+    'LoadState=loaded\nType=oneshot\nActiveState=active\nSubState=dead\nResult=success\nExecMainExitTimestampMonotonic=7\n',
+    inactive + 'Result=success\nExecMainExitTimestampMonotonic=0\n',
+  ]) {
     if (state) writeFileSync(join(f.root, 'startup-state'), state)
     for (const script of Object.values(scripts)) {
       const result = f.run(script)

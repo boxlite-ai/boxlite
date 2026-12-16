@@ -287,6 +287,55 @@ for (const intent of ['diff', 'deploy'] as const) {
   })
 }
 
+for (const components of ['runner', 'api+runner'] as const) {
+  for (const intent of ['diff', 'deploy'] as const) {
+    test(`${components} ${intent} refuses a disk-dependent boot script before updating a root-only VM`, async () => {
+      const resources = runnerState(2)
+      const vm = resourceNamed(resources, 'Runner-runner-2')
+      assert.ok(vm.inputs)
+      if (intent === 'deploy') Reflect.deleteProperty(vm.inputs, 'attachedDisks')
+      else Object.assign(vm.inputs, { attachedDisks: [{ deviceName: 'other' }] })
+      startupMetadata(vm)['startup-script'] = '#!/bin/bash\n# Existing root disk setup\n'
+      const writes: string[] = []
+      const record = async () => { writes.push('operation') }
+      await assert.rejects(pulumiDeploy({
+        components, intent, config, scope, identity, state: { bucket: 'test-state' },
+        stageEnvironment: { RUNNERS: '2', PULUMI_CONFIG_PASSPHRASE: 'fixture' }, log: () => {},
+        createStackWith: async () => ({
+          exportStack: async () => ({ deployment: { resources } }), info: async () => undefined,
+          setAllConfig: record, up: record, preview: record, refresh: record, destroy: record,
+        }),
+      }), /Runner-runner-2.*boxlite-data.*migrat/i)
+      assert.deepEqual(writes, [])
+    })
+  }
+
+  test(`${components} rechecks the data disk under the stack lock before registering resources`, async () => {
+    const before = runnerState(2)
+    const current = runnerState(2)
+    const vm = resourceNamed(current, 'Runner-runner-2')
+    assert.ok(vm.inputs)
+    Object.assign(vm.inputs, { attachedDisks: [] })
+    const logs: string[] = []
+    let reads = 0
+    let registrations = 0
+    const result = await pulumiDeploy({
+      components, intent: 'deploy', config, scope, identity, state: { bucket: 'test-state' },
+      stageEnvironment: { RUNNERS: '2', PULUMI_CONFIG_PASSPHRASE: 'fixture' }, log: line => logs.push(line),
+      programWith: () => async () => { registrations++; return {} },
+      createStackWith: async ({ program }) => ({
+        exportStack: async () => ({ deployment: { resources: reads++ ? current : before } }),
+        up: async () => { await program() },
+        setAllConfig: async () => {}, info: async () => undefined,
+        preview: async () => assert.fail(), refresh: async () => assert.fail(), destroy: async () => assert.fail(),
+      }),
+    })
+    assert.equal(registrations, 0)
+    assert.equal(result, 1)
+    assert.match(logs.join('\n'), /Runner-runner-2.*boxlite-data/)
+  })
+}
+
 test('missing, deleted and foreign-stack workloads never become empty or full target sets', () => {
   for (const resources of [
     [],
