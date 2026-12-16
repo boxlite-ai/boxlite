@@ -190,6 +190,7 @@ fn config() -> crate::VmConfig {
         vsock: None,
         network: None,
         virtio_console: false,
+        nested_virtualization: false,
         hotplug_mib: 0,
     }
 }

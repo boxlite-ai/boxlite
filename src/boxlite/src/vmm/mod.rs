@@ -278,7 +278,7 @@ pub struct InstanceSpec {
     /// On Linux, these control seccomp filtering applied in the shim.
     #[serde(default)]
     pub security: SecurityOptions,
-    /// Whether libkrun should expose nested virtualization to the guest.
+    /// Whether the engine should expose nested virtualization to the guest.
     #[doc(hidden)]
     #[serde(default)]
     pub nested_virtualization: bool,

@@ -125,9 +125,6 @@ pub(crate) fn unsupported_requests(spec: &InstanceSpec) -> Vec<&'static str> {
     ) {
         requests.push("datagram network backends");
     }
-    if spec.nested_virtualization {
-        requests.push("nested virtualization");
-    }
     if spec.checkpoint_restore.is_some() {
         requests.push("checkpoint restore");
     }
@@ -170,6 +167,7 @@ pub(crate) fn build_config(spec: &InstanceSpec) -> BoxliteResult<VmConfig> {
         .collect();
     Ok(VmConfig {
         vcpu_count: spec.cpus.unwrap_or(DEFAULT_CPUS),
+        nested_virtualization: spec.nested_virtualization,
         memory_mib: spec.memory_mib.unwrap_or(DEFAULT_MEMORY_MIB),
         kernel: kernel.path.clone(),
         cmdline: build_cmdline(spec, kernel.command_line.as_deref()),
