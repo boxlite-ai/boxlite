@@ -596,3 +596,53 @@ fn checkpoint_recovery_fences_delivered_restore_when_pending_memory_restore_is_s
         "fenced Paused box must clear stale pending_memory_restore"
     );
 }
+
+#[test]
+fn paused_restore_with_exited_shim_allows_force_remove_in_memory() {
+    let (runtime, _home) = create_test_runtime();
+    let (config, mut state, layout) = staged_checkpoint(&runtime);
+    let (pid, mut child) = spawn_dummy_process();
+    write_pid_file_with_fingerprint(&layout.pid_file_path(), pid);
+    let start_time = crate::util::process_start_time(pid).expect("OS reports start_time");
+    let process = crate::util::PidRecord {
+        pid,
+        start_time: Some(start_time),
+    };
+    let claim_json = format!(
+        "{{\"DirectV1\":{{\"run\":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],\"process\":{}}}}}",
+        serde_json::to_string(&process).unwrap()
+    );
+    std::fs::write(
+        layout
+            .checkpoint_dir()
+            .join(crate::litebox::checkpoint::CLAIMED),
+        claim_json,
+    )
+    .unwrap();
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_eq!(
+        crate::litebox::checkpoint::RestoreOwner::read(layout.root()).unwrap(),
+        crate::litebox::checkpoint::RestoreOwner::Exited
+    );
+
+    state.set_status(BoxStatus::Paused);
+    state.set_pid(Some(pid));
+    state.pending_memory_restore = false;
+    let (box_impl, _) = runtime.get_or_create_box_impl(config.clone(), state);
+
+    let non_force_err = runtime
+        .remove_box_locked(&config.id, false)
+        .expect_err("non-force remove must reject in-memory Paused box");
+    assert!(
+        matches!(non_force_err, BoxliteError::InvalidState(_)),
+        "{non_force_err:?}"
+    );
+
+    runtime
+        .remove_box_locked(&config.id, true)
+        .expect("force remove in-memory Paused restore box with exited shim");
+
+    drop(box_impl);
+    assert!(!layout.root().exists());
+}

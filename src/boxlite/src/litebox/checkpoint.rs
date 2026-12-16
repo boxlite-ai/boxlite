@@ -210,6 +210,23 @@ pub(crate) struct RunningDisks {
     record: PidRecord,
 }
 
+impl RunningDisks {
+    fn verify(&self, layout: &BoxFilesystemLayout, pid: u32) -> BoxliteResult<()> {
+        box_paths(layout)?;
+        if self.record.pid != pid
+            || PidFileReader::at(layout.pid_file_path())
+                .verified_shim()
+                .map(|s| s.identity())
+                != Some(self.record)
+            || identity(&regular(&layout.disk_path())?)? != identity(&self.disks.vda)?
+            || self.disks.immutable_stamps()? != self.disks.stamps
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+}
+
 pub(crate) const READY: &str = "restore.ready";
 pub(crate) const CLAIMED: &str = "restore.claimed";
 pub(crate) type Token = [u8; 16];

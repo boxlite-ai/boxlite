@@ -262,6 +262,24 @@ Once final teardown completes, the watcher can reap an observed child even if a 
 Exit writes use a short-lived SQLite connection with a zero busy timeout so metadata
 queries remain available while another writer holds a transaction.
 
+After `BoxImpl::commit_built_box` persists a resumed VM as `Running` with
+`pending_memory_restore` cleared, it disarms the cleanup guard and calls
+`finish_checkpoint_restore`, which sets the `container_start` latch to skip
+`Container.Start`, emits `on_box_started`, and reclaims `vmstate.krun` and other
+one-shot restore artifacts while retaining `guest-rootfs.ext4` and the ownership
+claim until stop. Commit checks the handler against the live fingerprint,
+launch token, pinned disk and persisted state. An older claim with no direct
+owner proof is not equivalent to a dead shim. Startup checks claims before
+orphan and ephemeral removal, snapshot repair and GC; it retires an exited
+claim only after persisting the consumed state.
+If runtime shutdown cancels a non-detached checkpoint restore before persistence,
+`commit_built_box` aborts while the cleanup guard is still armed so the restored VM
+is stopped instead of committed `Running`. If initialization fails, `BoxImpl` reloads
+the persisted `BoxState` after guard cleanup so the handle reflects any restore flag
+changes. `finish_stop` clears `pending_memory_restore` and removes the checkpoint
+directory on a non-`Configured` stop; a box that stays `Configured` keeps its staged
+checkpoint.
+
 After committing `Stopped`, the watcher releases the lifecycle lock. For automatic
 removal, cleanup takes the disk lock, then reacquires the lifecycle lock using the
 same handle. Other operations holding that lock delay deletion until they release it.
