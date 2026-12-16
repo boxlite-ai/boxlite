@@ -5,6 +5,7 @@
  */
 
 import { Injectable, Logger, OnApplicationShutdown, ServiceUnavailableException } from '@nestjs/common'
+import { OnEvent } from '@nestjs/event-emitter'
 import { Cron, CronExpression } from '@nestjs/schedule'
 import { randomUUID } from 'crypto'
 
@@ -27,7 +28,7 @@ import { BoxStoppedEvent } from '../events/box-stopped.event'
 import { BoxStartedEvent } from '../events/box-started.event'
 import { BoxDestroyedEvent } from '../events/box-destroyed.event'
 import { BoxCreatedEvent } from '../events/box-create.event'
-import { BoxStateRequest } from '../events/box-state-updated.event'
+import { BoxStateRequest, BoxStateUpdatedEvent } from '../events/box-state-updated.event'
 import { Box } from '../entities/box.entity'
 import { BoxCheckpointState } from '../entities/box-checkpoint-state.entity'
 
@@ -53,6 +54,7 @@ import { ImagePullFailureService } from '../../image/services/image-pull-failure
 
 type BoxSyncOptions = {
   force?: boolean
+  lockWait?: AbortSignal
   request?: BoxStateRequest
   committed?: {
     box: Box
@@ -362,22 +364,15 @@ export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown
    * live read in the action. Events without a Job fence are re-read because
    * the lock cannot keep a snapshot that waited out a pause current.
    */
-  async syncInstanceState(boxId: string, { force, committed, request }: BoxSyncOptions = {}): Promise<void> {
-    // Track the start time of the sync operation.
-    const startedAt = new Date()
-
-    // Generate a random lock code to prevent race condition if box action continues after the lock expires.
-    const lockCode = new LockCode(randomUUID())
-    const actionContext = { lockCode, request }
-
-    // Prevent syncState cron from running multiple instances of the same box.
+  async syncInstanceState(boxId: string, { force, committed, request, lockWait }: BoxSyncOptions = {}): Promise<void> {
     const lockKey = getStateChangeLockKey(boxId)
-    const acquired = await this.redisLockProvider.lock(lockKey, 30, lockCode)
-    if (!acquired) {
-      return
-    }
+    const lease = lockWait && (await this.redisLockProvider.waitForLease(lockKey, 30, lockWait))
+    const lockCode = new LockCode(lease?.fencingToken ?? randomUUID())
+    if (!lease && !(await this.redisLockProvider.lock(lockKey, 30, lockCode))) return
 
     try {
+      const startedAt = new Date()
+      const actionContext = { lockCode, request }
       let { box, checkpointState } = committed ?? (await this.boxRepository.findWithCheckpointState(boxId))
       const fenceCommittedCreate = committed?.createJobFence === true && committed.box.state === BoxState.UNKNOWN
       const fenceCommittedDestroy =
@@ -526,8 +521,23 @@ export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown
         }
       }
     } finally {
-      await this.redisLockProvider.unlock(lockKey)
+      if (lease) await lease.release()
+      else await this.redisLockProvider.unlock(lockKey)
     }
+  }
+
+  @OnEvent(BoxEvents.STATE_UPDATED)
+  @TrackJobExecution()
+  private async handleCheckpointRestored(event: BoxStateUpdatedEvent) {
+    if (
+      event.cause?.reason !== 'checkpoint_restored' ||
+      event.oldState !== BoxState.RESTORING ||
+      event.newState !== BoxState.STOPPED
+    )
+      return
+
+    // The restore notification must survive contention with the CREATED handler.
+    await this.syncInstanceState(event.box.id, { lockWait: AbortSignal.timeout(30_000) })
   }
 
   @OnAsyncEvent({
