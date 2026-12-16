@@ -1119,6 +1119,9 @@ pub struct GlobalFlags {
 
     #[arg(skip)]
     pub(crate) experimental_features: ExperimentalFeatures,
+
+    #[arg(skip)]
+    pub(crate) created_runtimes: std::sync::Arc<std::sync::Mutex<Vec<BoxliteRuntime>>>,
 }
 
 impl GlobalFlags {
@@ -1171,10 +1174,38 @@ impl GlobalFlags {
         &self,
         options: BoxliteOptions,
     ) -> anyhow::Result<BoxliteRuntime> {
-        RuntimeBuilder::new(options)
+        let runtime = RuntimeBuilder::new(options)
             .with_features(self.experimental_features.clone())
-            .build()
-            .map_err(Into::into)
+            .build()?;
+        self.created_runtimes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(runtime.clone());
+        Ok(runtime)
+    }
+
+    pub(crate) async fn shutdown_created_runtimes(
+        &self,
+        timeout: Option<i32>,
+    ) -> anyhow::Result<()> {
+        let runtimes = std::mem::take(
+            &mut *self
+                .created_runtimes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        let mut errors = Vec::new();
+        for runtime in runtimes {
+            if let Err(err) = runtime.shutdown(timeout).await {
+                errors.push(format!("{err:#}"));
+            }
+            drop(runtime);
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            anyhow::bail!("runtime shutdown failed: {}", errors.join("; "))
+        }
     }
 
     /// Whether this invocation talks to a server rather than the embedded
@@ -2337,6 +2368,7 @@ mod tests {
             selected_context: None,
             path_prefix: None,
             experimental_features: ExperimentalFeatures::default(),
+            created_runtimes: Default::default(),
         };
 
         let options = flags.resolve_runtime_options().unwrap();
@@ -2367,6 +2399,7 @@ mod tests {
             selected_context: None,
             path_prefix: path_prefix.map(str::to_string),
             experimental_features: ExperimentalFeatures::default(),
+            created_runtimes: Default::default(),
         }
     }
 
