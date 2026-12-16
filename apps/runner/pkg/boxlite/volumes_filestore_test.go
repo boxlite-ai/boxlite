@@ -23,13 +23,12 @@ import (
 	"github.com/boxlite-ai/runner/pkg/api/dto"
 )
 
-// filestoreTestClient is testClient plus the per-key mutex map. volumeMutexFor
-// writes into that map on first use, and the map's zero value is nil — only
-// NewClient makes it, so a bare testClient would panic the first time an
-// ensure-mount or a reclaim takes the per-instance lock.
+// filestoreTestClient supplies the locks and temporary home used by lifecycle
+// operations. Test cleanup owns the persistent checkpoint files.
 func filestoreTestClient(t *testing.T) *Client {
 	t.Helper()
 	c := testClient(t)
+	c.homeDir = t.TempDir()
 	c.volumeMutexes = make(map[string]*sync.Mutex)
 	return c
 }
@@ -417,6 +416,12 @@ func TestGetVolumeMountsPreparesFilestoreVolumes(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("getVolumeMounts failed: %v", err)
+	}
+	if c.homeDir == "" {
+		t.Fatal("filestore test client requires a temporary home")
+	}
+	if id, err := c.nativeBoxID("box1"); err != nil || id != "box1" {
+		t.Fatalf("nativeBoxID without a journal = %q, %v; want box1", id, err)
 	}
 
 	// Two declared volumes on one instance: two distinct data directories,
@@ -839,10 +844,21 @@ func TestFilestoreVolumePlansSubpathWithoutCreatingIt(t *testing.T) {
 }
 
 func TestCreateReclaimsNewMountWhenPreparationFailsBeforeFirstRecord(t *testing.T) {
+	var homeDir string
+	t.Cleanup(func() {
+		if homeDir != "" {
+			if _, err := os.Stat(homeDir); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("test home survived cleanup: %v", err)
+			}
+		}
+	})
+	workDir := t.TempDir()
+	t.Chdir(workDir)
 	ctx := context.Background()
 	base := t.TempDir()
 	useVolumeMountBasePath(t, base)
 	c := filestoreTestClient(t)
+	homeDir = c.homeDir
 	fake := installFakeFilestoreMounts(t, c)
 	umountLogPath := installFakeUmount(t)
 	c.prepareRunner = func(string) error { return errors.New("injected prepare failure") }
@@ -870,6 +886,13 @@ func TestCreateReclaimsNewMountWhenPreparationFailsBeforeFirstRecord(t *testing.
 	}
 	if _, statErr := os.Stat(root); !os.IsNotExist(statErr) {
 		t.Errorf("new filestore root survived preparation failure: %v", statErr)
+	}
+	if _, err := os.Stat(filepath.Join(workDir, "work", "checkpoint-operations")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("checkpoint storage escaped test home: %v", err)
+	}
+	lockPath := filepath.Join(c.homeDir, "work", "checkpoint-operations", fmt.Sprintf("%x.lock", sha256.Sum256([]byte("abc123def456"))))
+	if _, err := os.Stat(lockPath); err != nil {
+		t.Fatalf("checkpoint lock missing from test home: %v", err)
 	}
 }
 
@@ -1395,7 +1418,6 @@ func TestObjectStorageReplayRepairsMalformedRecord(t *testing.T) {
 func TestObjectStorageReplayKeepsRecordWhenNativeIDResolutionFails(t *testing.T) {
 	useVolumeMountBasePath(t, t.TempDir())
 	c := filestoreTestClient(t)
-	c.homeDir = t.TempDir()
 	c.testProbeRunner = func(context.Context, string) (bool, error) { return true, nil }
 	boxID := "abc123def456"
 	root := filepath.Join(getVolumeMountBasePath(), volumeMountPrefix+"vol-object")
@@ -1760,7 +1782,6 @@ func TestCreateRollsBackRecordWhenNativeIDResolutionFails(t *testing.T) {
 	ctx := context.Background()
 	useVolumeMountBasePath(t, t.TempDir())
 	c := filestoreTestClient(t)
-	c.homeDir = t.TempDir()
 	fake := installFakeFilestoreMounts(t, c)
 	boxID := "abc123def456"
 	journalPath := filepath.Join(c.homeDir, "work", "checkpoint-operations", fmt.Sprintf("%x", sha256.Sum256([]byte(boxID)))+".json")
@@ -1791,7 +1812,6 @@ func TestCreateRollsBackRecordWhenClearPublishedFails(t *testing.T) {
 	ctx := context.Background()
 	useVolumeMountBasePath(t, t.TempDir())
 	c := filestoreTestClient(t)
-	c.homeDir = t.TempDir()
 	installFakeFilestoreMounts(t, c)
 	c.clearPublishedRunner = func() error { return errors.New("injected clear-published failure") }
 	boxID := "abc123def456"

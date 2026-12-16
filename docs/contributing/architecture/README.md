@@ -194,9 +194,15 @@ release the home directory lock), a new `BoxliteRuntime` on the same home
 directory can recover them via `runtime.get()` while follow-up handle operations
 (such as `ssh.configure()` or `exec()`) return `Stopped`.
 
-An explicit stop cancels handle operations immediately and cancels observation
-after it persists the stop. If the stop future is dropped or the write fails,
-the watcher can still record the shim's exit under lifecycle admission.
+An explicit stop cancels handle operations immediately and, after persisting the
+stop, synchronously notifies the watcher via `begin_cancel()`, performs any
+auto-remove cleanup before any further `.await`, and then waits via
+`WatcherExit::wait()` for the watcher task to exit (dropping any queued
+lifecycle-lock waiter) before releasing its lifecycle lock guard, preventing a
+race with an immediate `remove()` while preserving `shutdown_sync()` reaping
+semantics. If the stop future is dropped or the write fails before persistence
+succeeds, the watcher can still record the shim's exit under lifecycle
+admission.
 
 Polling uses `waitid(WNOWAIT)` to keep a child shim's PID reserved while stop
 holds admission and may signal it. A host that ignores `SIGCHLD` automatically reaps children.
@@ -289,7 +295,17 @@ finishes. If automatic removal during `stop()` fails, a subsequent `stop()` or
 `remove()` can complete deletion. A missing disk lock returns `InvalidState`;
 restore the lock or restart the runtime for recovery before retrying removal.
 `stop()` treats `NotFound` as completed cleanup only after confirming that the box
-row is absent.
+row is absent. Force removal (`force = true`) evicts the box cache and cancels the
+box's execution shutdown token after passing admission gates—before force-stop
+teardown for an active box, or upon confirmed removal for an inactive box—even
+after all `LiteBox` handles are dropped.
+
+This cancellation makes in-flight execution waits terminate immediately rather than
+exhausting the Unix socket reconnect budget. Non-force removals (including
+natural-exit auto-removal) drop the token entry without cancelling so buffered
+output and exit status can drain. Pre-teardown failures (busy lifecycle or disk
+locks, non-force active boxes, or clone dependencies) leave the execution
+shutdown token uncancelled.
 
 Synchronous shutdown skips detached boxes and defers busy cleanup or lock-retrieval
 failures, including a missing lock file. A missing box row is already gone; a missing
@@ -332,7 +348,11 @@ It sets `QCOW2_OFLAG_COPIED` on allocated output L1 and L2 entries. If an alloca
 input cluster starts before EOF but extends past it, the unread tail is zero-filled.
 It rejects QCOW2 layers with `extended_l2` (subcluster bitmaps) enabled and QCOW2
 backing chains with mismatched `cluster_size` across layers before creating the output
-image.
+image. [`read_backing_chain()`](../../../src/boxlite/src/disk/qcow2.rs) fails closed
+and propagates I/O errors (such as `EMFILE`) or missing backing-file errors rather
+than returning a partial chain, preventing the jailer from omitting read-only
+backing mounts and preventing base-disk GC or snapshot cleanup from deleting
+referenced images.
 
 Snapshot, clone, and export run in the caller's future. Cancellation while awaiting
 a guest freeze or thaw can interrupt cleanup. Export's blocking worker can continue

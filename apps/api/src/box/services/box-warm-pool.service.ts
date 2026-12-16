@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { Inject, Injectable, Logger } from '@nestjs/common'
+import { Inject, Injectable, InternalServerErrorException, Logger } from '@nestjs/common'
 import { InjectRepository } from '@nestjs/typeorm'
 import { Cron, CronExpression } from '@nestjs/schedule'
 import { In, MoreThan, Not, Repository } from 'typeorm'
@@ -66,6 +66,17 @@ export class BoxWarmPoolService {
     @InjectRedis() private readonly redis: Redis,
   ) {}
 
+  private getRequiredConfig<T>(key: string): T {
+    try {
+      return this.configService.getOrThrow<T>(key)
+    } catch (cause) {
+      throw new InternalServerErrorException(
+        { message: 'Warm pool configuration is incomplete', code: 'config_error' },
+        { cause },
+      )
+    }
+  }
+
   //  on init
   async onApplicationBootstrap() {
     //  await this.adHocBackupCheck()
@@ -81,7 +92,7 @@ export class BoxWarmPoolService {
       where: { ...warmPoolRowWhere(params), pool: MoreThan(0) },
     })
     if (warmPoolItem) {
-      const availabilityScoreThreshold = this.configService.getOrThrow<number>('runnerScore.thresholds.availability')
+      const availabilityScoreThreshold = this.getRequiredConfig<number>('runnerScore.thresholds.availability')
 
       // Build subquery to find excluded runners (unschedulable OR low score)
       const excludedRunnersSubquery = this.runnerRepository
@@ -117,7 +128,7 @@ export class BoxWarmPoolService {
         queryBuilder.andWhere(`box.${column} = :${column}`, { [column]: value })
       }
 
-      const candidateLimit = this.configService.getOrThrow<number>('warmPool.candidateLimit')
+      const candidateLimit = this.getRequiredConfig<number>('warmPool.candidateLimit')
       const warmPoolBoxes = await queryBuilder.orderBy('RANDOM()').take(candidateLimit).getMany()
 
       //  make sure we only release warm pool box once

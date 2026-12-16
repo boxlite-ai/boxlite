@@ -21,6 +21,7 @@ describe('hosted App platform resource adapters', () => {
       findOneByIdOrName: jest.fn().mockResolvedValue(box),
       toBoxDto: jest.fn().mockResolvedValue(box),
       getNetworkTunnelUrl: jest.fn().mockResolvedValue('https://tunnel.example.test'),
+      create: jest.fn(),
       start: jest.fn(),
       stop: jest.fn(),
       destroy: jest.fn(),
@@ -36,7 +37,7 @@ describe('hosted App platform resource adapters', () => {
       tunnels as never,
       waiter as never,
       organizations as never,
-      {} as never,
+      { resolveMaxCreatedBoxes: jest.fn().mockResolvedValue(10) } as never,
       { query } as never,
       encryption,
     )
@@ -75,6 +76,36 @@ describe('hosted App platform resource adapters', () => {
     expect(h.tunnels.prepare).toHaveBeenCalledTimes(2)
     expect(await h.service.tunnelHeaders(url)).toEqual({ 'X-BoxLite-Access-Token': 'test-access-token' })
     await expect(h.service.tunnelHeaders('missing')).rejects.toThrow(NotFoundException)
+  })
+
+  test('returns the ready Box from the waiter when the cached lookup still reports startup', async () => {
+    const h = platform()
+    const starting = { id: 'box', name: 'demo', state: BoxState.STARTING }
+    h.boxes.create.mockResolvedValue(starting)
+    h.boxes.findOneByIdOrName.mockResolvedValue(starting)
+    h.boxes.toBoxDto.mockResolvedValue(starting)
+    h.waiter.waitForStarted.mockResolvedValue({ ...starting, state: BoxState.STARTED })
+
+    const created = await inDeployment('env', 'org', true, () =>
+      h.client.createBox(
+        {
+          name: 'demo',
+          image: 'alpine',
+          cpus: 1,
+          memory_mib: 1024,
+          disk_size_gb: 1,
+          env: {},
+          cmd: [],
+          auto_stop: 10,
+          auto_resume: true,
+          network: { inbound: { mode: 'disabled' } },
+        },
+        'env',
+      ),
+    )
+
+    expect(created).toEqual({ id: 'box', name: 'demo', status: 'running' })
+    expect(h.waiter.waitForStarted).toHaveBeenCalledWith('box', 'org', 120)
   })
 
   test('starts, observes, and cleans up Boxes within their organization, retaining tunnel rows on service errors', async () => {

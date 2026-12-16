@@ -21,6 +21,7 @@ import { recordOutcomes } from '../common/utils/business-event.util'
 import { Organization } from '../organization/entities/organization.entity'
 import { Context } from '../common/context/context'
 import { normalizeRegistrationEmail } from './registration-email'
+import { AcceptedLegalVersions, RegistrationConsent } from './registration-consent.entity'
 import { UserAlreadyExistsException } from './user-already-exists.exception'
 
 import { CommerceInternalClient } from '../commerce/commerce-internal.client'
@@ -68,7 +69,12 @@ export class UserService {
    * resolve to the organization that referred the new default organization.
    * @throws ReferralRegistrationException when a referral code cannot be resolved.
    */
-  async create(createUserDto: CreateUserDto, ctx: Context, referralCode?: string): Promise<User> {
+  async create(
+    createUserDto: CreateUserDto,
+    ctx: Context,
+    referralCode?: string,
+    consent?: AcceptedLegalVersions,
+  ): Promise<User> {
     const email = createUserDto.email ? normalizeRegistrationEmail(createUserDto.email) : undefined
 
     const defaultOrganizationDefaultRegionId =
@@ -112,6 +118,9 @@ export class UserService {
             UserEvents.CREATED,
             new UserCreatedEvent(em, user, defaultOrganizationDefaultRegionId, referredByOrganizationId),
           )
+          if (consent) {
+            await em.insert(RegistrationConsent, { userId: user.id, ...consent })
+          }
           return created.find((value): value is Organization => value instanceof Organization)
         })
       },

@@ -43,7 +43,7 @@ Configure the package trusted publisher for PyPI and each npm package with `mbui
 | Fill the draft | Each completed Runtime, wheels, Node, C or Runner component uploads its verified assets to the draft. The complete distribution job checks all asset digests and writes `release-candidate.json` last. |
 | Prepare dev | `mbuild publish` pushes the declared images to GHCR. The Runner job uploads the original tarball as an OCI layer. Once the GHCR producers and Linux x64 Runtime, C, wheel and Node jobs finish, dev preparation verifies the image and Runner digests, saves the deployment candidate and requests approval. A failed prerequisite stops dev before it acquires the stage lock. |
 | Dev approval and E2E | Approve the dev Environment in the run. The cloud suite starts once the release plan succeeds and records a successful dev apply in this run. It reads only the Linux x64 CLI, Python wheel, C SDK and two npm tarballs from this run. It records their checksums with the accepted deployment digests. |
-| Publish | A passing dev E2E or a recorded [waiver](#review-a-failed-dev-e2e) opens prod approval immediately. In parallel, publication waits for the complete distribution and Go tests, compares the tested client bytes against the draft and records the accepted candidate. The top-level PyPI and npm jobs publish the accepted packages. |
+| Publish | **Verify dev E2E acceptance** checks for passing tests or a recorded [waiver](#review-a-failed-dev-e2e) before prod approval. In parallel, publication waits for this check, the complete distribution and Go tests, compares the tested client bytes against the draft and records the accepted candidate. The top-level PyPI and npm jobs publish the accepted packages. |
 | Release and prod | When those publishers succeed, the workflow marks the draft public. Rust crates can then publish, and the Go job verifies the public C SDK downloads before tagging the tested commit. Approved prod deployment uses the same GHCR digests and can finish while the release is still a draft. |
 
 Releases whose artifact declaration includes `secret-server` publish its image to GHCR. GCP dev, stage and prod deploy it alongside the API.
@@ -82,9 +82,13 @@ During a full release on `main`, all three dev test lanes must produce JUnit res
 
 Before the protected job becomes eligible, its prerequisite binds the run and attempt to the candidate and immutable evidence artifact. It records every existing waiver review ID. After approval the job verifies the same binding and requires exactly one new approved review by a user configured as a required reviewer, with a nonblank reason. Rejection, ambiguity or incomplete GitHub history blocks the release.
 
+**Verify dev E2E acceptance** runs after the optional review. A green **E2E suite (dev)** job can mean the suite successfully recorded a test failure. A blank approval reason leaves that failure without a valid waiver.
+
+Verification blocks both **Attach verified release files** and production approval when acceptance is missing. See the verification error and job summary for recovery steps. **Re-run failed jobs** alone can reuse the failed test result without opening a fresh review.
+
 To retry dev cloud E2E, confirm that shared dev still serves the candidate from the successful apply and stays on it throughout the test. If dev has changed or its identity is uncertain, reapply the candidate first. The pipeline cannot detect a replacement on shared dev.
 
-Re-run the dev E2E job in the same release run. The new test receipt carries its own attempt, and an eligible failure requires a fresh protected review for that evidence.
+Re-run **E2E suite (dev)** in the same release run. The new test receipt carries its own attempt, and an eligible failure requires a fresh protected review for that evidence.
 
 The waiver Environment is restricted to `main`. The dev stage lock is free while reviewers decide.
 
@@ -183,6 +187,10 @@ Component builds can overlap while a full release waits for prod approval. Jobs 
 On a full release retry, a rebuilt macOS wheel changes the distribution manifest. The run verifies all files again. It can reuse successful dev E2E if every tested Linux client hash and every deployment digest still matches the receipt.
 
 During a full publication, attachment reads the effective Go tests and dev E2E from the current run attempt. The successful E2E step records its producing attempt, deployment manifest digest and immutable artifact IDs. A waived failure also needs the successful protected review for that failure artifact.
+
+**Attach verified release files** reads GitHub Actions jobs in pages of 20. HTTP 502, 503 or 504 during this lookup triggers up to two retries of the complete read, after one and two seconds. Each read has a 90-second limit.
+
+If GitHub remains unavailable, re-run **Attach verified release files** after recovery. A lookup error means the workflow could not retrieve the test evidence. For HTTP 403, check Actions read access before retrying.
 
 For example, when runtime packaging succeeds on retry, the publisher can use the earlier acceptance for the same tested clients, images and Runner. It downloads the recorded artifacts and verifies their contents before publishing. Missing test records, expired artifacts or changed tested bytes fail the attachment job and identify the check that needs attention.
 

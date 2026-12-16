@@ -87,8 +87,12 @@ func privateAuthProxyWithMembers(t *testing.T, members map[string]bool) (*Proxy,
 			if r.Header.Get("X-Forwarded-For") == "" {
 				t.Error("visitor IP missing from platform credential check")
 			}
+			if r.Header.Get("Authorization") == "Bearer invalid" {
+				apiFailure(w, 401, "unauthenticated", "invalid credential")
+				return
+			}
 			if r.Header.Get("Authorization") != "Bearer owner-key" {
-				w.WriteHeader(404)
+				apiFailure(w, 404, "not_found", "box not found")
 				return
 			}
 			_, _ = w.Write([]byte("true"))
@@ -111,11 +115,11 @@ func privateAuthProxyWithMembers(t *testing.T, members map[string]bool) (*Proxy,
 			return
 		}
 		if body.UserID != "" && members != nil && !members[body.UserID] {
-			w.WriteHeader(403)
+			apiFailure(w, 404, "not_found", "box not found")
 			return
 		}
 		if body.Token != nil && !grant.IsPublic && *body.Token != privateTestToken {
-			w.WriteHeader(403)
+			apiFailure(w, 403, "", "Invalid tunnel token")
 			return
 		}
 		_ = json.NewEncoder(w).Encode(tunnelAccessGrant{*grant, boxBillingOwner{OrganizationID: "org-1"}})
@@ -194,12 +198,12 @@ func TestPrivateTunnelSessionScopeRenewalAndRevocation(t *testing.T) {
 		func() { grant.ID = session.Grant.ID; grant.Generation++ },
 	} {
 		mutate()
-		if err := p.authorizeTunnel(httptest.NewRecorder(), request(), grant.BoxID, grant.Port); err == nil || err.status != 401 {
+		if err := p.authorizeTunnel(httptest.NewRecorder(), request(), grant.BoxID, grant.Port); err == nil || err.StatusCode != 401 {
 			t.Fatalf("old session accepted: %v", err)
 		}
 	}
 	grant.Generation = 0
-	if err := p.authorizeTunnel(httptest.NewRecorder(), request(), grant.BoxID, grant.Port); err == nil || err.status != 404 {
+	if err := p.authorizeTunnel(httptest.NewRecorder(), request(), grant.BoxID, grant.Port); err == nil || err.StatusCode != 404 {
 		t.Fatalf("revoked tunnel accepted: %v", err)
 	}
 }
@@ -224,7 +228,7 @@ func TestPrivateTunnelRejectsInvalidExplicitCredentialsAndForeignOrigins(t *test
 			r := httptest.NewRequest(http.MethodGet, privateTestURL, nil)
 			r.AddCookie(cookie)
 			r.Header.Set(test.header, test.value)
-			if err := p.authorizeTunnel(httptest.NewRecorder(), r, grant.BoxID, grant.Port); err == nil || err.status != test.status {
+			if err := p.authorizeTunnel(httptest.NewRecorder(), r, grant.BoxID, grant.Port); err == nil || err.StatusCode != test.status {
 				t.Fatalf("expected %d, got %v", test.status, err)
 			}
 		})
@@ -233,7 +237,7 @@ func TestPrivateTunnelRejectsInvalidExplicitCredentialsAndForeignOrigins(t *test
 	grant.BoxID = "OtherBox1234"
 	r := httptest.NewRequest(http.MethodGet, "https://3000-OtherBox1234.proxy.test/", nil)
 	r.AddCookie(cookie)
-	if err := p.authorizeTunnel(httptest.NewRecorder(), r, grant.BoxID, grant.Port); err == nil || err.status != 401 {
+	if err := p.authorizeTunnel(httptest.NewRecorder(), r, grant.BoxID, grant.Port); err == nil || err.StatusCode != 401 {
 		t.Fatalf("cross-box session accepted: %v", err)
 	}
 }
@@ -320,7 +324,7 @@ func TestPrivateTunnelUserSessionRechecksMembershipOnEveryRequest(t *testing.T) 
 		t.Fatalf("member session rejected: %v", err)
 	}
 	delete(members, "member-user")
-	if err := p.authorizeTunnel(httptest.NewRecorder(), request(), grant.BoxID, grant.Port); err == nil || err.status != 401 {
+	if err := p.authorizeTunnel(httptest.NewRecorder(), request(), grant.BoxID, grant.Port); err == nil || err.StatusCode != 404 {
 		t.Fatalf("removed member kept access: %v", err)
 	}
 }
@@ -378,7 +382,7 @@ func TestPublicTunnelIgnoresAccessTokensAndPlatformCredentials(t *testing.T) {
 	}
 	grant.IsPublic = false
 	r := httptest.NewRequest(http.MethodGet, privateTestURL+repeated, nil)
-	if err := p.authorizeTunnel(httptest.NewRecorder(), r, grant.BoxID, grant.Port); err == nil || err.status != 400 {
+	if err := p.authorizeTunnel(httptest.NewRecorder(), r, grant.BoxID, grant.Port); err == nil || err.StatusCode != 400 {
 		t.Fatalf("private tunnel accepted a repeated token: %v", err)
 	}
 }

@@ -140,7 +140,7 @@ A merged version PR starts publication automatically. For manual recovery, verif
 gh workflow run mbuild-release.yml --ref main -f tag="$TAG"
 ```
 
-The parent uploads each completed component to the draft and writes the verified manifest once every component is present. A passing dev E2E or an [explicit waiver for that failed candidate](../../apps/infra/docs/release.md#review-a-failed-dev-e2e) gates automatic publication. After attachment verification and successful PyPI and npm publication, the parent makes the Release public. For emergency publication from the GitHub UI, follow the [manual draft publication procedure](../../apps/infra/docs/release.md#resume-from-a-complete-draft).
+The parent uploads each completed component to the draft and writes the verified manifest once every component is present. **Verify dev E2E acceptance** requires passing tests or an [explicit waiver for that failure](../../apps/infra/docs/release.md#review-a-failed-dev-e2e) before attachment and prod approval. After attachment verification and successful PyPI and npm publication, the parent makes the Release public. For emergency publication from the GitHub UI, follow the [manual draft publication procedure](../../apps/infra/docs/release.md#resume-from-a-complete-draft).
 
 Both full releases and standalone Go publication verify anonymous downloads of the versioned C SDK archives before pushing the Go module tag.
 

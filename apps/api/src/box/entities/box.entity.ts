@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { ConflictException, InternalServerErrorException } from '@nestjs/common'
 import {
   Check,
   Column,
@@ -166,6 +167,11 @@ export class Box {
 
   @Column({ default: false, type: 'boolean' })
   recoverable = false
+
+  // The cause of a failure, as a control plane error code. Null when the
+  // cause is unknown or there is no failure.
+  @Column({ nullable: true })
+  failureCode?: string | null
 
   // Whose words `errorReason` carries. True marks the runner's own failure
   // report (its `recoverable` claim travels verbatim); false marks a failure
@@ -347,7 +353,13 @@ export class Box {
         ) {
           break
         }
-        throw new Error(`Box ${this.id} is not in a valid state to be destroyed. State: ${this.state}`)
+        {
+          const message = `Box ${this.id} is not in a valid state to be destroyed. State: ${this.state}`
+          if (Object.values(BoxState).includes(this.state)) {
+            throw new ConflictException({ message, code: 'invalid_state' })
+          }
+          throw new InternalServerErrorException({ message, code: 'internal' })
+        }
     }
   }
 

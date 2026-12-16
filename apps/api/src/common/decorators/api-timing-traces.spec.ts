@@ -196,18 +196,24 @@ describe('API timing trace relationships', () => {
 
   it('keeps waiter, notification and job children attached to their operations', async () => {
     const subscriber = new EventEmitter() as any
+    subscriber.status = 'ready'
+    subscriber.connect = jest.fn().mockResolvedValue(undefined)
     subscriber.subscribe = jest.fn().mockResolvedValue(1)
+    subscriber.ping = jest.fn().mockResolvedValue('PONG')
+    subscriber.disconnect = jest.fn()
     const waiter = new BoxStateWaiterService(
       {
         findOneByIdOrName: jest.fn().mockResolvedValue({ id: 'box-1', state: BoxState.STARTING }),
         toBoxDto: jest.fn(async (box) => box),
       } as any,
       { duplicate: () => subscriber } as any,
+      { get: () => false } as never,
     )
     const waiting = waiter.waitForStarted('box-1', 'org-1', 5)
     await new Promise((resolve) => setImmediate(resolve))
     subscriber.emit('message', BOX_EVENT_CHANNEL, JSON.stringify({ box: { id: 'box-1', state: BoxState.STARTED } }))
     await waiting
+    waiter.onModuleDestroy()
 
     expectSpanParent('box.state_subscription', 'box.state_wait')
     expectSpanParent('box.state_wait_dto', 'box.state_wait')
@@ -294,13 +300,18 @@ describe('API timing trace relationships', () => {
     jest.useFakeTimers()
     try {
       const subscriber = new EventEmitter() as any
+      subscriber.status = 'ready'
+      subscriber.connect = jest.fn().mockResolvedValue(undefined)
       subscriber.subscribe = jest.fn().mockResolvedValue(1)
+      subscriber.ping = jest.fn().mockResolvedValue('PONG')
+      subscriber.disconnect = jest.fn()
       const waiter = new BoxStateWaiterService(
         {
           findOneByIdOrName: jest.fn().mockResolvedValue({ id: 'box-1', state: BoxState.CREATING }),
           toBoxDto: jest.fn(async (box) => box),
         } as any,
         { duplicate: () => subscriber } as any,
+        { get: () => false } as never,
       )
       const waiting = expect(waiter.waitForStarted('box-1', 'org-1', 1)).rejects.toThrow(
         'Timed out waiting for box box-1 to reach started',
@@ -308,6 +319,7 @@ describe('API timing trace relationships', () => {
       await Promise.resolve()
       await jest.advanceTimersByTimeAsync(1000)
       await waiting
+      waiter.onModuleDestroy()
 
       expectSpanParent('box.state_wait_dto', 'box.state_wait')
     } finally {
@@ -326,7 +338,7 @@ describe('API timing trace relationships', () => {
       desiredState: BoxDesiredState.STARTED,
       inboundEnabled: true,
     }
-    const boxService = {
+    const boxService = Object.assign(Object.create(BoxService.prototype), {
       boxRepository: { findOne: jest.fn().mockResolvedValue(box) },
       boxActivityService: { updateLastActivityAt: jest.fn().mockResolvedValue(undefined) },
       organizationService: { assertOrganizationIsNotSuspended: jest.fn() },
@@ -336,7 +348,7 @@ describe('API timing trace relationships', () => {
       loadOneByIdOrName: (BoxService.prototype as unknown as { loadOneByIdOrName: () => unknown }).loadOneByIdOrName,
       updateLastActivityAt: BoxService.prototype.updateLastActivityAt,
       ensureStartedForProxy: BoxService.prototype.ensureStartedForProxy,
-    }
+    })
     const autoResume = Object.assign(Object.create(BoxAutoResumeService.prototype), {
       boxService,
       boxStateWaiter: {},
@@ -513,5 +525,65 @@ describe('API timing trace relationships', () => {
     const points = await histogramPoints('box_exec_http_duration')
     expect(points).toHaveLength(1)
     expect(points[0].value.sum).toBeGreaterThanOrEqual(0)
+  })
+
+  it('reports a failed unlock as an auto-resume start error', async () => {
+    const failure = new Error('unlock failed')
+    const resume = new BoxAutoResumeService(
+      {
+        ensureStartedForProxy: async () => ({
+          id: 'box-1',
+          state: BoxState.STARTED,
+          desiredState: BoxDesiredState.STARTED,
+        }),
+      } as any,
+      {} as any,
+      { assertOrganizationIsNotSuspended: jest.fn() } as any,
+      { lock: async () => true, unlock: jest.fn().mockRejectedValue(failure) } as any,
+    )
+
+    await expect(
+      resume.ensureReady({ id: 'box-1', state: BoxState.STOPPED, desiredState: BoxDesiredState.STOPPED }, {
+        id: 'org-1',
+      } as any),
+    ).rejects.toBe(failure)
+    const points = await histogramPoints('box_auto_resume_start_duration')
+    expect(points.map((point) => point.attributes.status)).toEqual(['error'])
+  })
+
+  it('nests auto-resume lock and wait-stopped spans under box.auto_resume with entry attribution', async () => {
+    const resume = new BoxAutoResumeService(
+      {
+        ensureStartedForProxy: jest
+          .fn()
+          .mockResolvedValueOnce({ id: 'box-1', state: BoxState.STOPPING, desiredState: BoxDesiredState.STOPPED })
+          .mockResolvedValueOnce({ id: 'box-1', state: BoxState.STARTED, desiredState: BoxDesiredState.STARTED }),
+      } as any,
+      {
+        waitForStopped: jest.fn().mockResolvedValue({ id: 'box-1', state: BoxState.STOPPED }),
+        waitForStarted: jest.fn().mockResolvedValue({ id: 'box-1', state: BoxState.STARTED }),
+      } as any,
+      { assertOrganizationIsNotSuspended: jest.fn() } as any,
+      {
+        lock: jest.fn().mockResolvedValue(true),
+        unlock: jest.fn().mockResolvedValue(undefined),
+      } as any,
+    )
+
+    await resume.ensureReady(
+      { id: 'box-1', state: BoxState.STOPPING, desiredState: BoxDesiredState.STOPPED },
+      { id: 'org-1' } as any,
+      undefined,
+      undefined,
+      false,
+      'exec',
+    )
+
+    expectSpanParent('box.auto_resume_start', 'box.auto_resume')
+    expectSpanParent('box.auto_resume_lock', 'box.auto_resume_start')
+    expectSpanParent('box.auto_resume_wait_stopped', 'box.auto_resume')
+    expect(finishedSpans().find((span) => span.name === 'box.auto_resume')?.attributes.entry).toBe('exec')
+    expect(finishedSpans().find((span) => span.name === 'box.auto_resume_lock')?.attributes.entry).toBe('exec')
+    expect(finishedSpans().find((span) => span.name === 'box.auto_resume_wait_stopped')?.attributes.entry).toBe('exec')
   })
 })

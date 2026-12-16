@@ -136,7 +136,10 @@ describe('MCP OAuth with real signed tokens and a local JWKS endpoint', () => {
     users.findOne.mockResolvedValue(null)
     const { context } = requestFor(await token())
 
-    await expect(guard.canActivate(context)).rejects.toMatchObject({ response: { code: 'email_required' } })
+    await expect(guard.canActivate(context)).rejects.toMatchObject({
+      status: 403,
+      response: { code: 'email_required' },
+    })
 
     expect(users.create).not.toHaveBeenCalled()
     expect(organizations.findDefault).not.toHaveBeenCalled()

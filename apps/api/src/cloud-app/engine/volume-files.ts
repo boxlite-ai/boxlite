@@ -84,10 +84,10 @@ async function gatewayError(
   let message = ''
   let tunnelRejected = false
   try {
-    const body = (await res.json()) as { code?: string; error?: string; message?: string }
+    const body = (await res.json()) as { statusCode?: number; code?: string; error?: string; message?: string }
     code = body.code ?? body.error ?? ''
     message = body.message ?? ''
-    tunnelRejected = body.code === 'TUNNEL_ACCESS_DENIED'
+    tunnelRejected = body.code === 'TUNNEL_ACCESS_DENIED' || (body.statusCode === 404 && body.code === 'not_found')
   } catch {
     // non-JSON: fall through to the generic error
   }

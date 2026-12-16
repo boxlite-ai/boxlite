@@ -526,12 +526,24 @@ impl ExecProtocol {
                     }
                 },
                 Ok(None) => {
+                    if shutdown_token.is_cancelled() {
+                        if !exit_seen {
+                            Self::send_shutdown_result(&result_tx);
+                        }
+                        break (None, false);
+                    }
                     break (
                         Some("ExecStream ended without a final exit frame".into()),
                         true,
                     );
                 }
                 Err(error) => {
+                    if shutdown_token.is_cancelled() {
+                        if !exit_seen {
+                            Self::send_shutdown_result(&result_tx);
+                        }
+                        break (None, false);
+                    }
                     // Unimplemented after Started is a protocol error, not a reset.
                     break (
                         Some(format!("ExecStream failed: {error}")),
@@ -775,6 +787,20 @@ impl ExecProtocol {
         result_tx: mpsc::UnboundedSender<ExecResult>,
         shutdown_token: &CancellationToken,
     ) {
+        let wait_fut = client.wait(WaitRequest {
+            execution_id: execution_id.to_owned(),
+        });
+        Self::wait_for_exit_future(wait_fut, execution_id, result_tx, shutdown_token).await;
+    }
+
+    async fn wait_for_exit_future<F>(
+        wait_fut: F,
+        execution_id: &str,
+        result_tx: mpsc::UnboundedSender<ExecResult>,
+        shutdown_token: &CancellationToken,
+    ) where
+        F: std::future::Future<Output = Result<tonic::Response<WaitResponse>, tonic::Status>>,
+    {
         let result = tokio::select! {
             biased;
             _ = shutdown_token.cancelled() => {
@@ -784,7 +810,7 @@ impl ExecProtocol {
                 return;
             }
             _ = result_tx.closed() => return,
-            result = client.wait(WaitRequest { execution_id: execution_id.to_owned() }) => result,
+            result = wait_fut => result,
         };
 
         match result {
@@ -792,7 +818,11 @@ impl ExecProtocol {
                 let _ = result_tx.send(Self::map_wait_response(resp.into_inner()));
             }
             Err(error) => {
-                tracing::warn!(%execution_id, %error, "Wait failed");
+                if shutdown_token.is_cancelled() {
+                    Self::send_shutdown_result(&result_tx);
+                } else {
+                    tracing::warn!(%execution_id, %error, "Wait failed");
+                }
             }
         }
     }

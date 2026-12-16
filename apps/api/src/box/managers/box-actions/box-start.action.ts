@@ -113,7 +113,10 @@ export class BoxStartAction extends BoxAction {
     }
 
     if (!box.image) {
-      await this.updateBoxState(box, BoxState.ERROR, context, undefined, 'Box has no image to create from')
+      await this.updateBoxState(box, BoxState.ERROR, context, {
+        errorReason: 'Box has no image to create from',
+        failureCode: 'internal',
+      })
       return DONT_SYNC_AGAIN
     }
 
@@ -158,7 +161,10 @@ export class BoxStartAction extends BoxAction {
 
     //  A stopped box restarts on its own runner. Cross-runner recovery is not supported.
     if (box.runnerId === null) {
-      await this.updateBoxState(box, BoxState.ERROR, context, undefined, 'Box has no runner')
+      await this.updateBoxState(box, BoxState.ERROR, context, {
+        errorReason: 'Box has no runner',
+        failureCode: 'engine_unavailable',
+      })
       return DONT_SYNC_AGAIN
     }
 
@@ -243,7 +249,10 @@ export class BoxStartAction extends BoxAction {
       if (warnBlocked) {
         this.logger.warn(`Runner ${runner.id} cannot start box ${box.id}: missing ${VOLUME_MOUNT_OPTIONS_CAPABILITY}`)
       }
-      await this.updateBoxState(box, BoxState.ERROR, context, undefined, VOLUME_MOUNT_OPTIONS_UNSUPPORTED_MESSAGE)
+      await this.updateBoxState(box, BoxState.ERROR, context, {
+        errorReason: VOLUME_MOUNT_OPTIONS_UNSUPPORTED_MESSAGE,
+        failureCode: 'engine_unavailable',
+      })
     }
     return admission
   }
@@ -296,7 +305,7 @@ export class BoxStartAction extends BoxAction {
 
     switch (boxInfo.state) {
       case BoxState.STARTED: {
-        await this.updateBoxState(box, BoxState.STARTED, context, undefined, undefined, boxInfo.daemonVersion)
+        await this.updateBoxState(box, BoxState.STARTED, context, { daemonVersion: boxInfo.daemonVersion })
 
         //  if box was transferred to a new runner, remove it from the old runner
         if (box.prevRunnerId) {
@@ -328,13 +337,9 @@ export class BoxStartAction extends BoxAction {
         break
       }
       case BoxState.ERROR: {
-        await this.updateBoxState(
-          box,
-          BoxState.ERROR,
-          context,
-          undefined,
-          'Box entered error state on runner during startup wait loop',
-        )
+        await this.updateBoxState(box, BoxState.ERROR, context, {
+          errorReason: 'Box entered error state on runner during startup wait loop',
+        })
         break
       }
       case BoxState.DESTROYED: {
@@ -347,13 +352,10 @@ export class BoxStartAction extends BoxAction {
       // also any other state that is not STARTED
       default: {
         this.logger.error(`Box ${box.id} is in unexpected state ${boxInfo.state}`)
-        await this.updateBoxState(
-          box,
-          BoxState.ERROR,
-          context,
-          undefined,
-          `Box is in unexpected state: ${boxInfo.state}`,
-        )
+        await this.updateBoxState(box, BoxState.ERROR, context, {
+          errorReason: `Box is in unexpected state: ${boxInfo.state}`,
+          failureCode: 'internal',
+        })
         break
       }
     }
@@ -373,6 +375,7 @@ export class BoxStartAction extends BoxAction {
         state: BoxState.ERROR,
         errorReason,
         recoverable: false,
+        failureCode: 'engine_unavailable',
       }
       await this.boxRepository.update(box.id, { updateData, entity: box, cause })
       return true

@@ -316,16 +316,6 @@
       "count": 3
     }
   },
-  "api/src/boxlite-rest/boxlite-openapi.spec.ts": {
-    "@typescript-eslint/no-non-null-assertion": {
-      "count": 1
-    }
-  },
-  "api/src/boxlite-rest/boxlite-proxy.controller.ts": {
-    "@typescript-eslint/no-unused-vars": {
-      "count": 1
-    }
-  },
   "api/src/boxlite-rest/boxlite-rest-routing.spec.ts": {
     "@typescript-eslint/no-non-null-assertion": {
       "count": 1
@@ -1325,11 +1315,6 @@
     }
   },
   "dashboard/src/components/tests/OnboardingEntryGate.test.tsx": {
-    "@typescript-eslint/no-non-null-assertion": {
-      "count": 1
-    }
-  },
-  "dashboard/src/components/tests/RegistrationGate.test.tsx": {
     "@typescript-eslint/no-non-null-assertion": {
       "count": 1
     }

@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/containerd/errdefs"
 	"golang.org/x/sys/unix"
 )
 
@@ -31,8 +32,11 @@ type TargetLease struct {
 }
 
 func (o Operations) Lock(ctx context.Context, target string) (*TargetLease, error) {
-	if o.Root == "" || target == "" || len(target) > 128 || strings.ContainsRune(target, 0) {
-		return nil, fmt.Errorf("checkpoint operation requires a work directory and valid target")
+	if o.Root == "" {
+		return nil, fmt.Errorf("checkpoint operation requires a work directory")
+	}
+	if target == "" || len(target) > 128 || strings.ContainsRune(target, 0) {
+		return nil, errdefs.ErrInvalidArgument.WithMessage("checkpoint operation requires a valid target")
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -94,7 +98,7 @@ func (l *TargetLease) CheckIdle() error {
 		return err
 	}
 	if record != nil && record.Stage != "preparing" && record.Stage != "importing" && record.Stage != "accepted" && record.Stage != "invalidated" {
-		return fmt.Errorf("box has unfinished checkpoint operation %s at %s", record.Request.OperationID, record.Stage)
+		return errdefs.ErrConflict.WithMessage(fmt.Sprintf("box has unfinished checkpoint operation %s at %s", record.Request.OperationID, record.Stage))
 	}
 	return nil
 }

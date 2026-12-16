@@ -2,7 +2,9 @@
 
 import argparse
 import asyncio
+import hashlib
 import json
+import os
 import re
 import shlex
 import sys
@@ -89,7 +91,7 @@ class RemoteWorker:
         if self.process.returncode is None:
             try:
                 await self.call("close", timeout=15)
-            except (  # noqa: UP041 - asyncio.TimeoutError is distinct on Python 3.10.
+            except (
                 RuntimeError,
                 BrokenPipeError,
                 ConnectionError,
@@ -100,10 +102,104 @@ class RemoteWorker:
                 self.process.stdin.close()
                 try:
                     await asyncio.wait_for(self.process.wait(), 20)
-                except asyncio.TimeoutError:  # noqa: UP041 - Support Python 3.10.
+                except asyncio.TimeoutError:
                     self.process.terminate()
                     await self.process.wait()
         self.stderr.close()
+
+
+class NativeWorker(RemoteWorker):
+    """Local Rust worker with a private runtime home and strict shutdown."""
+
+    shutdown_timeout = 25
+
+    @classmethod
+    async def start(cls, target, args, tag, name, output):
+        if target != "local" or not sys.platform.startswith("linux"):
+            raise ValueError("Native VMM requires a local Linux runner")
+        base = Path(args.state_root) / tag if args.state_root else output
+        home = (base / name).resolve()
+        home.mkdir(parents=True)
+        digest = hashlib.sha256(Path(os.environ["VMM_KERNEL"]).read_bytes()).hexdigest()
+        stderr = (output / f"{name}-worker.log").open("wb")
+        env = dict(os.environ)
+        if args.runtime_dir:
+            env["BOXLITE_RUNTIME_DIR"] = args.runtime_dir
+
+        async def spawn():
+            return await asyncio.create_subprocess_exec(
+                args.native_worker,
+                str(home),
+                env=env,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=stderr,
+                limit=16 * 1024 * 1024,
+            )
+
+        try:
+            worker = cls(await asyncio.wait_for(spawn(), 15), stderr, {})
+        except BaseException:
+            stderr.close()
+            raise
+        worker.spawn = spawn
+        worker.home = home
+        worker.digest = digest
+        try:
+            worker.identity = await worker.call("identity")
+        except BaseException:
+            await worker.close()
+            raise
+        return worker
+
+    async def call(self, operation, **values):
+        result = await asyncio.wait_for(
+            super().call(operation, **values), values.get("timeout", 120) + 30
+        )
+        if operation == "create":
+            box = self.home / "boxes" / result["box"]
+            boot = box / "boot"
+            manifest = json.loads((boot / "current.json").read_text())
+            staged = boot / "generations" / manifest["generation"] / "kernel"
+            digest = hashlib.sha256(staged.read_bytes()).hexdigest()
+            if digest != self.digest or f"sha256:{digest}" != manifest["kernel_sha256"]:
+                raise RuntimeError("Native staged kernel digest mismatch")
+            logs = (box / "logs").glob("boxlite-shim.log*")
+            if not any(
+                "native VM configured" in line and f"kernel={staged}" in line
+                for log in logs
+                for line in log.read_text().splitlines()
+            ):
+                raise RuntimeError("missing Native shim boot event")
+            result["worker"] = dict(
+                self.identity, engine="native", kernel_sha256=digest
+            )
+        return result
+
+    async def shutdown(self):
+        result = await self.call("close", timeout=15)
+        if not result["stopped"] or await self.process.wait() != 0:
+            raise RuntimeError("Native worker did not confirm cleanup")
+
+    async def reap(self):
+        if self.process.returncode is None:
+            self.process.kill()
+            await asyncio.wait_for(self.process.wait(), 5)
+
+    async def close(self):
+        try:
+            await asyncio.wait_for(self.shutdown(), self.shutdown_timeout)
+        except BaseException:
+            print(f"Native worker failed, inspect {self.home}", file=sys.stderr)
+            await self.reap()
+            self.process = await asyncio.wait_for(self.spawn(), 10)
+            try:
+                await asyncio.wait_for(self.shutdown(), self.shutdown_timeout)
+            finally:
+                await self.reap()
+            raise
+        finally:
+            self.stderr.close()
 
 
 class Scene:
@@ -138,9 +234,10 @@ class Scene:
         self.save()
 
     async def start(self, target, name):
-        worker = await RemoteWorker.start(
-            target, self.args, self.tag, name, self.output
+        worker_type = (
+            NativeWorker if getattr(self.args, "native_worker", None) else RemoteWorker
         )
+        worker = await worker_type.start(target, self.args, self.tag, name, self.output)
         self.workers.append(worker)
         self.note("WORKER " + json.dumps(worker.identity))
         return worker
@@ -183,13 +280,17 @@ class Scene:
 
     async def prepare(self, index, swarm=False):
         worker, _ = self.boxes[index]
-        if worker.identity["host_os"] == "Darwin":
+        native = isinstance(worker, NativeWorker)
+        if native or worker.identity["host_os"] == "Darwin":
             _, output, _ = await self.run(
                 index, "uname -r; uname -m; zcat /proc/config.gz"
             )
             release, architecture, *config = output.splitlines()
-            assert "6.12.87-boxlite-dind" in release, release
-            assert architecture == "aarch64", architecture
+            if native:
+                assert architecture == "x86_64", architecture
+            else:
+                assert "6.12.87-boxlite-dind" in release, release
+                assert architecture == "aarch64", architecture
             fragment = (
                 Path(__file__).resolve().parents[2] / "scripts/build/dind-kernel.config"
             )
@@ -198,6 +299,10 @@ class Scene:
                 for line in fragment.read_text().splitlines()
                 if line.strip() and not line.lstrip().startswith("#")
             }
+            if native:
+                required.update(
+                    {"CONFIG_VETH=y", "CONFIG_IPV6=y", "CONFIG_INOTIFY_USER=y"}
+                )
             missing = required - set(config)
             assert not missing, (
                 f"Running kernel lacks built-in options: {sorted(missing)}"
@@ -260,11 +365,12 @@ class Scene:
             if success:
                 for worker, box in reversed(self.boxes):
                     await worker.call("remove", box=box, timeout=120)
-                self.record["complete"] = True
-                self.save()
         finally:
             await asyncio.gather(*(worker.close() for worker in reversed(self.workers)))
             print(f"Evidence: {self.output}", flush=True)
+        if success:
+            self.record["complete"] = True
+            self.save()
 
 
 def arguments(description):
@@ -310,6 +416,11 @@ async def dind(args):
         worker = await scene.start(args.runner_a, "runner-a")
         box = await scene.create(worker)
         await scene.prepare(box)
+        if isinstance(worker, NativeWorker):
+            await scene.run(
+                box,
+                "test ! -e /dev/kvm; test -r /proc/cpuinfo; ! grep -qwE 'vmx|svm' /proc/cpuinfo",
+            )
         marker = scene.tag + "-built-image"
         dockerfile = f'FROM {BASE}\nCOPY marker /srv/index.html\nRUN test -s /srv/index.html && chmod 0644 /srv/index.html\nCMD ["cat", "/srv/index.html"]\n'
         await scene.run(
@@ -359,6 +470,11 @@ async def dind(args):
         )
         scene.passed("D2")
         await scene.run(box, "docker compose -p proof -f /tmp/compose.yaml down")
+        if isinstance(worker, NativeWorker):
+            await scene.run(
+                box,
+                "test -s /tmp/dockerd.log && ! grep -F 'failed to create inotify fd' /tmp/dockerd.log",
+            )
         success = True
     except BaseException as error:
         scene.record["failure"] = repr(error)
@@ -369,4 +485,6 @@ async def dind(args):
 
 
 if __name__ == "__main__":
-    asyncio.run(dind(arguments(__doc__).parse_args()))
+    parser = arguments(__doc__)
+    parser.add_argument("--native-worker", help="local Native VMM test executable")
+    asyncio.run(dind(parser.parse_args()))
