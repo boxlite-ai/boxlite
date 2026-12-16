@@ -76,7 +76,9 @@ Use the current BoxLite organization's REST context for CI commands. Remote endp
 
 Use `ci ls` as an alias for `ci list` and `--format json` or `--format yaml` for structured inventory. The CLI fetches successive inventory pages. Missing assignments display as `—` in tables and `null` in structured output.
 
-After cleanup, `ci list` omits the destroyed Box. Use `ci job` to look up its original Box ID while BoxLite retains the verified assignment and job records. An unconfirmed or ambiguous assignment displays as `—`.
+After cleanup, `ci list` omits the destroyed Box. Use `ci job` to look up its original Box ID while BoxLite retains the verified assignment and job records.
+
+If two Boxes claim the same job, `ci job` still shows the job status and displays `—` for the Box ID. The `ci list` table displays `—` for the job ID on both runners, even if a filter shows only one of them.
 
 Organization CI readers can inspect public and private jobs belonging to their organization. If the saved records cannot identify the organization and repository, the API returns 404.
 

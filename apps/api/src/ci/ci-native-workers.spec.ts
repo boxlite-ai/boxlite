@@ -880,8 +880,8 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
       const secret = Buffer.alloc(32, 1)
       const deliver = (
         status: string,
-        name: string,
-        runner: number,
+        name: string | undefined,
+        runner: number | undefined,
         run: number,
         repository = 'repo',
         jobId = run + 100,
@@ -907,6 +907,16 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
         return { ...verified, application }
       }
       return { original, host, deliver }
+    }
+    async function releaseWorker({ row, box }: Awaited<ReturnType<typeof forDelivery>>) {
+      const released = await journal.advance(lease, row.record.key, row.record.version, {
+        closing: true,
+        delivery: 'done',
+        box: { phase: 'absent', id: box.box_id },
+        runner: { phase: 'absent', id: row.value.runner.id },
+      })
+      await journal.release(lease, released.record.key, released.record.version)
+      await db.getRepository(Box).delete(box.box_id)
     }
     it('returns a private job from its original installation', async () => {
       const { original, host, deliver } = await privateJobs()
@@ -973,19 +983,13 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
     })
     it.each(['completed', 'in_progress'])('retains the Box ID when cleanup follows %s', async (status) => {
       const { original, host, deliver } = await privateJobs()
-      const { row, config, box } = await forDelivery(71, original)
+      const worker = await forDelivery(71, original)
+      const { config, box } = worker
       const assignment = deliver(status, config.name, 71, 1003)
       await host.accept(assignment)
       expect(await workers.job(org, 'owner/repo', 1103)).toMatchObject({ status, boxId: box.box_id })
 
-      const released = await journal.advance(lease, row.record.key, row.record.version, {
-        closing: true,
-        delivery: 'done',
-        box: { phase: 'absent', id: box.box_id },
-        runner: { phase: 'absent', id: 71 },
-      })
-      await journal.release(lease, released.record.key, released.record.version)
-      await db.getRepository(Box).delete(box.box_id)
+      await releaseWorker(worker)
       if (status === 'in_progress') await host.accept(deliver('completed', '', 0, 1003))
       expect(await host.accept(assignment)).toBe('duplicate')
       expect(await workers.job(org, 'OWNER/repo', 1103)).toMatchObject({ status: 'completed', boxId: box.box_id })
@@ -994,6 +998,58 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
       await expect(workers.job(randomUUID(), 'Owner/repo', 1103)).rejects.toBeInstanceOf(NotFoundException)
       await expect(workers.job(org, 'owner/other', 1103)).rejects.toBeInstanceOf(NotFoundException)
       expect((await workers.list(org, 1, 25)).items).toEqual([])
+    })
+    it.each(['omitted', 'original', 'changed'] as const)(
+      'keeps a disputed job visible without a Box when the completion runner is %s',
+      async (runner) => {
+        const { original, host, deliver } = await privateJobs()
+        const a = await forDelivery(71, original)
+        const b = await forDelivery(72, original)
+        await host.accept(deliver('in_progress', a.config.name, 71, 1003))
+        if (runner !== 'changed') await host.accept(deliver('in_progress', b.config.name, 72, 1003))
+        const completion = runner === 'original' ? a : runner === 'changed' ? b : undefined
+        await host.accept(
+          deliver('completed', completion?.config.name, completion?.row.value.runner.id ?? undefined, 1003),
+        )
+
+        const expected = { jobId: 1103, runId: 1003, status: 'completed', boxId: null }
+        await expect(workers.job(org, 'owner/repo', 1103)).resolves.toMatchObject(expected)
+        await releaseWorker(a)
+        expect((await workers.list(org, 1, 25)).items).toMatchObject([{ id: b.box.box_id, jobId: null }])
+        await releaseWorker(b)
+        await expect(workers.job(org, 'owner/repo', 1103)).resolves.toMatchObject(expected)
+        await expect(workers.job(randomUUID(), 'owner/repo', 1103)).rejects.toBeInstanceOf(NotFoundException)
+        await expect(workers.job(org, 'owner/other', 1103)).rejects.toBeInstanceOf(NotFoundException)
+      },
+    )
+    it('checks both claims even when only one Box is on the requested page', async () => {
+      const { original, host, deliver } = await privateJobs()
+      const a = await forDelivery(71, original)
+      const b = await forDelivery(72, original)
+      await host.accept(deliver('in_progress', a.config.name, 71, 1003))
+      await host.accept(deliver('in_progress', b.config.name, 72, 1003))
+      const run = { repository: 'Owner/repo', id: 1003 }
+      for (const page of [1, 2]) {
+        expect((await workers.list(org, page, 1)).items).toMatchObject([{ githubRun: run, jobId: null }])
+      }
+      await host.accept(deliver('completed', undefined, undefined, 1003))
+      expect((await workers.list(org, 1, 25)).items.map((item) => item.jobId)).toEqual([null, null])
+      expect((await workers.list(org, 1, 25, a.config.name)).items).toMatchObject([{ githubRun: run, jobId: null }])
+    })
+    it('groups claims by job identity across repository casing and keeps sibling jobs linked', async () => {
+      const { original, host, deliver } = await privateJobs()
+      const a = await forDelivery(71, original)
+      const b = await forDelivery(72, original)
+      const sibling = await forDelivery(73, original)
+      await host.accept(deliver('in_progress', a.config.name, 71, 1003))
+      await host.accept(deliver('in_progress', b.config.name, 72, 1003, 'Repo'))
+      await host.accept(deliver('in_progress', sibling.config.name, 73, 1003, 'repo', 2203))
+      await host.accept(deliver('completed', undefined, undefined, 1003))
+
+      await expect(workers.job(org, 'owner/repo', 1103)).resolves.toMatchObject({ status: 'completed', boxId: null })
+      expect(await workers.job(org, 'owner/repo', 2203)).toMatchObject({ boxId: sibling.box.box_id })
+      const { items } = await workers.list(org, 1, 25)
+      expect(items.filter((item) => item.jobId !== null)).toMatchObject([{ id: sibling.box.box_id, jobId: 2203 }])
     })
   })
   it('lists only original CI Box IDs within their original organization and uses the safe Box DTO', async () => {

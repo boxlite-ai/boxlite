@@ -3057,8 +3057,12 @@ For a signed job assignment, the webhook checks the original allocation, JIT
 name, runner ID and installation before saving the repository, run, job and
 runner IDs in that Box's ledger. Releasing the allocation removes the live
 worker. The job endpoint can still report the original Box ID from the ledger
-and job observation, even if the completion event omits the runner. Conflicting
-runner claims leave the Box ID unconfirmed.
+and job observation, even if the completion event omits the runner.
+
+If two Boxes claim one job, or two jobs in one run claim the same runner,
+the job endpoint returns the job status with a null Box ID. The runner list
+also leaves the disputed job ID null. Both checks include released Boxes and
+Boxes outside the requested page or name filter.
 
 For a created Box, the native adapter
 requires the original ID and organization on a row in the `DESTROYED` state

@@ -11,27 +11,23 @@ interface CiJob {
   boxId: string | null
 }
 
-type Lookup = { boxes: string[] } | { repository: string; jobId: number }
-
-/** Count competing claims on a runner before selecting the job confirmed by the signed webhook. */
+/** Check all claims for the requested jobs, including Boxes outside the page or already released. */
 export async function assignedJobs(
   tx: EntityManager,
   namespace: string,
   organization: string,
-  lookup: Lookup,
+  jobIds: string[],
+  repository?: string,
 ): Promise<CiJob[]> {
-  const byBox = 'boxes' in lookup
-  if (byBox && !lookup.boxes.length) return []
-  const filter = byBox
-    ? "ledger.payload->>'box'=ANY($3::text[])"
-    : `lower(ledger.payload#>>'{githubRun,repository}')=lower($3)
-    AND ledger.payload#>>'{githubJob,id}'=$4::text`
+  if (!jobIds.length) return []
   return tx.query(
     `WITH candidates AS (
     SELECT ledger.payload#>>'{githubRun,repository}' AS repository, fact.payload#>'{hint,job,id}' AS "jobId",
       fact.payload#>'{hint,job,runId}' AS "runId", fact.payload->>'status' AS status, fact.payload->'labels' AS labels,
-      ledger.payload->>'box' AS "boxId", ledger.payload#>'{githubJob,id}' AS confirmed_job,
-      count(*) OVER (PARTITION BY ledger.record_key) AS matches
+      ledger.payload->>'box' AS box_id, ledger.payload#>'{githubJob,id}' AS claimed_job, fact.record_key AS job_key,
+      (fact.payload->'runner'=ledger.payload#>'{githubJob,runnerId}'
+        OR (fact.payload->>'status'='completed' AND fact.payload->'runner'='null'::jsonb)) AS runner_matches,
+      count(*) OVER (PARTITION BY ledger.record_key) AS jobs_per_box
     FROM ci_listener_state ledger
     JOIN ci_listener_state scope ON scope.namespace=ledger.namespace AND scope.record_key=ledger.payload->>'scope'
     JOIN ci_listener_state fact ON fact.namespace=ledger.namespace AND fact.record_key LIKE 'job-fact/%'
@@ -43,16 +39,20 @@ export async function assignedJobs(
       AND fact.payload#>'{hint,repositoryId}'=ledger.payload#>'{githubJob,repositoryId}'
       AND fact.payload#>'{hint,job,runId}'=ledger.payload#>'{githubRun,id}'
       AND (fact.payload->'runner'=ledger.payload#>'{githubJob,runnerId}'
-        OR (fact.payload->>'status'='completed' AND fact.payload->'runner'='null'::jsonb
-          AND fact.payload#>'{hint,job,id}'=ledger.payload#>'{githubJob,id}'))
+        OR fact.payload#>'{hint,job,id}'=ledger.payload#>'{githubJob,id}')
       AND fact.payload->>'status' IN ('in_progress','completed')
     WHERE ledger.namespace=$1 AND ledger.record_key LIKE 'box-native/%' AND ledger.payload ? 'githubRun'
-      AND scope.payload#>>'{scope,organization}'=$2 AND ${filter}
-  ) SELECT repository,"jobId","runId",status,labels,"boxId" FROM candidates
-    WHERE matches=1 AND "jobId"=confirmed_job`,
-    byBox
-      ? [namespace, organization, lookup.boxes]
-      : [namespace, organization, lookup.repository, String(lookup.jobId)],
+      AND scope.payload#>>'{scope,organization}'=$2 AND ledger.payload#>>'{githubJob,id}'=ANY($3::text[])
+  ), claims AS (
+    -- Count every Box that claimed the job before checking the final runner or filtering by name.
+    SELECT *, count(*) OVER (PARTITION BY job_key) AS boxes_per_job
+    FROM candidates WHERE "jobId"=claimed_job
+  )
+  SELECT DISTINCT ON (job_key) repository,"jobId","runId",status,labels,
+    CASE WHEN jobs_per_box=1 AND boxes_per_job=1 AND runner_matches THEN box_id END AS "boxId"
+  FROM claims WHERE $4::text IS NULL OR lower(repository)=lower($4)
+  ORDER BY job_key,repository`,
+    [namespace, organization, jobIds, repository ?? null],
   )
 }
 
@@ -64,7 +64,7 @@ export async function findJob(
   repository: string,
   jobId: number,
 ): Promise<CiJob | undefined> {
-  const assignments = await assignedJobs(tx, namespace, organization, { repository, jobId })
+  const assignments = await assignedJobs(tx, namespace, organization, [String(jobId)], repository)
   if (assignments.length) return assignments.length === 1 ? assignments[0] : undefined
   const rows: CiJob[] = await tx.query(
     `SELECT DISTINCT

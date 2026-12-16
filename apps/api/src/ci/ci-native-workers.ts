@@ -68,7 +68,8 @@ export class CiNativeWorkers {
       // Read the CI ledger once for the page and its total. Keep one row per Box.
       const orgBoxes = `WITH org_boxes AS MATERIALIZED (
         SELECT DISTINCT ON (ledger.payload->>'box')
-          ledger.payload->>'box' AS id, ledger.payload->'githubRun' AS "githubRun"
+          ledger.payload->>'box' AS id, ledger.payload->'githubRun' AS "githubRun",
+          ledger.payload#>>'{githubJob,id}' AS "claimedJobId"
         FROM ci_listener_state ledger JOIN ci_listener_state scope
           ON scope.namespace=ledger.namespace AND scope.record_key=ledger.payload->>'scope'
         WHERE ledger.namespace=$1 AND ledger.record_key LIKE 'box-native/%' AND ledger.schema_version=1
@@ -79,9 +80,10 @@ export class CiNativeWorkers {
       const parameters = [this.store.namespace, organization, BoxState.DESTROYED, name?.trim() ?? '']
       const rows: (Box & {
         githubRun: { repository: string; id: number } | null
+        claimedJobId: string | null
         total: number
       })[] = await tx.query(
-        `${orgBoxes} SELECT b.*, worker."githubRun", (count(*) OVER ())::int AS total ${matchingBoxes}
+        `${orgBoxes} SELECT b.*, worker."githubRun", worker."claimedJobId", (count(*) OVER ())::int AS total ${matchingBoxes}
         ORDER BY b."createdAt" DESC,b.id DESC LIMIT $5 OFFSET $6`,
         [...parameters, limit, (page - 1) * limit],
       )
@@ -90,10 +92,12 @@ export class CiNativeWorkers {
         const [count] = await tx.query(`${orgBoxes} SELECT count(*)::int AS total ${matchingBoxes}`, parameters)
         total = count.total
       }
-      const assigned = await assignedJobs(tx, this.store.namespace, organization, {
-        boxes: rows.filter((row) => row.githubRun).map((row) => row.id),
-      })
-      const jobs = new Map(assigned.map((job) => [job.boxId, job.jobId]))
+      const jobIds = rows.flatMap((row) => (row.claimedJobId ? [row.claimedJobId] : []))
+      const assigned = await assignedJobs(tx, this.store.namespace, organization, jobIds)
+      const jobs = new Map<string, number>()
+      for (const { boxId, jobId } of assigned) {
+        if (boxId) jobs.set(boxId, jobId)
+      }
       return { rows, total, jobs }
     })
     const items = (await this.boxes.toBoxDtos(rows)).map((box, index) =>
