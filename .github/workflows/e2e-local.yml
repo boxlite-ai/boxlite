@@ -31,7 +31,7 @@ name: E2E local
 on:
   push:
     branches: [main]
-    paths: &local_paths
+    paths:
       - 'src/boxlite/**'
       - 'src/shared/**'
       - 'src/cli/**'
@@ -59,7 +59,31 @@ on:
   pull_request:
     types: [labeled, synchronize]
     branches: [main]
-    paths: *local_paths
+    paths:
+      - 'src/boxlite/**'
+      - 'src/shared/**'
+      - 'src/cli/**'
+      - 'src/guest/**'
+      - 'src/shim/**'
+      - 'src/deps/**'
+      - 'src/vmm/**'
+      - 'src/hypervisor/**'
+      - 'scripts/build/build-vmm-boot.sh'
+      - 'sdks/**'
+      - '**/Cargo.toml'
+      - 'Cargo.lock'
+      - '.gitmodules'
+      - '.github/workflows/e2e-local.yml'
+      - 'apps/infra-local/nfs/**'
+      - 'apps/api/src/**/*filestore*.ts'
+      - 'apps/api/src/**/*volume*.ts'
+      - 'apps/shared/filestore-instances.ts'
+      - 'apps/runner/**/*volume*.go'
+      - 'apps/e2e/cases/test_volumes.py'
+      - 'apps/e2e/cases/test_filestore.py'
+      - 'apps/e2e/lib/filestore.py'
+      - 'apps/e2e/local.py'
+      - '!**/*.md'
   workflow_dispatch:
     inputs:
       suite:
@@ -500,12 +524,6 @@ jobs:
         timeout-minutes: 4
         run: |
           status=0
-          if [[ '${{ steps.filestore.outcome }}' == failure ]]; then
-            grep -ioE 'VOLUME_ROOT_INVALID|VOLUME_SUBPATH_[A-Z_]+|remote i/o error|remote address changed|remote object is remote|object is remote|invalid argument|stale file handle' target/e2e/logs/runner.log | sort | uniq -c || true
-            docker compose -p boxlite-ci-nfs -f apps/infra-local/nfs/compose.yaml logs --tail 12000 ganesha |
-              perl -ne 'next unless /(?:NFS4ERR_|ERR_FSAL_|NFS4_.*ERR|SERVERFAULT|INVAL|BADSESSION|BADHANDLE)/; my @m = /\b(?:NFS4ERR_[A-Z_0-9]+|ERR_FSAL_[A-Z_0-9]+|NFS4_[A-Z_0-9]+|OP_[A-Z_0-9]+|nfs4_op_[a-z_0-9]+|[A-Z_]+ERR_[A-Z_0-9]+|SERVERFAULT|INVAL|BADSESSION|BADHANDLE|[A-Z_]+_ERROR)\b/g; print join(" ",@m),"\n" if @m' | sort | uniq -c || true
-            findmnt -rn -M /tmp/boxlite-filestore-local-ganesha -o FSTYPE,FSROOT || true
-          fi
           make test:e2e:down || status=$?
           root=/tmp/boxlite-filestore-local-ganesha
           if findmnt -rn -M "$root" -t nfs4 -S 127.0.0.1:/boxlite >/dev/null; then
