@@ -310,7 +310,7 @@ test('the nix job reports without blocking the required conclusion', () => {
   }
 })
 
-for (const event of ['push', 'pull_request_target']) {
+for (const event of ['push', 'pull_request']) {
   test(`E2E local includes Filestore dependencies on ${event}`, () => {
     const gate = workflow('e2e-local.yml').jobs['should-run']
     const paths = gate.steps.find((step: any) => step.id === 'paths')

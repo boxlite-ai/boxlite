@@ -63,6 +63,10 @@ on:
       - 'apps/e2e/lib/filestore.py'
       - 'apps/e2e/local.py'
       - '!**/*.md'
+  pull_request:
+    types: [labeled, synchronize]
+    branches: [main]
+    paths: *local_paths
   pull_request_target:
     types: [labeled, synchronize]
     branches: [main]
@@ -92,7 +96,8 @@ on:
 # its VM work and the earlier commit still gets a result. GitHub keeps only
 # the newest pending run, so intermediate queued pushes are superseded.
 concurrency:
-  group: e2e-runner
+  # The unused PR event must not displace a pending run in the VM pool.
+  group: ${{ ((github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name == github.repository) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && github.run_id || 'e2e-runner' }}
   cancel-in-progress: false
 
 # pull_request_target's default token is write-capable and e2e-tests runs
@@ -118,13 +123,16 @@ jobs:
   # event itself, so every new fork push needs a fresh maintainer re-label.
   # =========================================================================
   should-run:
+    if: >-
+      (github.event_name != 'pull_request_target' || github.event.pull_request.head.repo.full_name != github.repository) &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-latest
     permissions:
       contents: read
       pull-requests: read
     outputs:
       run: ${{ steps.check.outputs.run }}
-      filestore: ${{ inputs.suite == 'filestore' || (steps.paths.outputs.filestore == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)) }}
+      filestore: ${{ inputs.suite == 'filestore' || (steps.paths.outputs.filestore == 'true' && github.event_name != 'pull_request_target') }}
       integration: ${{ (github.event_name == 'workflow_dispatch' && inputs.suite != 'filestore') || steps.paths.outputs.integration == 'true' }}
     steps:
       - name: Check trigger conditions
@@ -136,7 +144,7 @@ jobs:
           HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
           LABELS: ${{ toJson(github.event.pull_request.labels.*.name) }}
         run: |
-          if [ "$EVENT_NAME" != "pull_request_target" ]; then
+          if [ "$EVENT_NAME" != "pull_request_target" ] && [ "$EVENT_NAME" != "pull_request" ]; then
             echo "run=true" >> "$GITHUB_OUTPUT"   # push / workflow_dispatch
             exit 0
           fi
@@ -218,6 +226,7 @@ jobs:
       # this is main's tree; no PR code runs in this job.
       - uses: actions/checkout@v5
         with:
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
           persist-credentials: false
 
       - name: Federate a GCP identity
@@ -366,7 +375,7 @@ jobs:
           # would silently test main instead of the PR. Pin the head SHA the
           # maintainer approved when labeling; push/dispatch keep github.sha.
           # No credentials persist on the runner: fork code runs after this.
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
           submodules: recursive
           clean: false
@@ -514,7 +523,7 @@ jobs:
 
       - name: Mount NFSv4.1 and test Filestore through the local API and runner
         id: filestore
-        if: needs.should-run.outputs.filestore == 'true' && (github.event_name != 'pull_request_target' || github.event.pull_request.head.repo.full_name == github.repository)
+        if: github.event_name != 'pull_request_target' && needs.should-run.outputs.filestore == 'true'
         timeout-minutes: 40
         env:
           FILESTORE_LOCAL_MOCK: 'true'
@@ -539,7 +548,7 @@ jobs:
           PY
 
       - name: Stop Boxes and release mounts before removing the CI export
-        if: always() && steps.filestore.outcome != 'skipped' && steps.filestore.outcome != '' && (github.event_name != 'pull_request_target' || github.event.pull_request.head.repo.full_name == github.repository)
+        if: always() && github.event_name != 'pull_request_target' && steps.filestore.outcome != 'skipped' && steps.filestore.outcome != ''
         timeout-minutes: 4
         run: |
           status=0
@@ -593,6 +602,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
           persist-credentials: false
 
       - name: Federate a GCP identity
