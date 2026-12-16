@@ -289,14 +289,17 @@ finishes. If automatic removal during `stop()` fails, a subsequent `stop()` or
 `remove()` can complete deletion. A missing disk lock returns `InvalidState`;
 restore the lock or restart the runtime for recovery before retrying removal.
 `stop()` treats `NotFound` as completed cleanup only after confirming that the box
-row is absent. Confirmed force removal (`force = true`) cancels the box's execution
-shutdown token even after all `LiteBox` handles are dropped.
+row is absent. Force removal (`force = true`) evicts the box cache and cancels the
+box's execution shutdown token after passing admission gates—before force-stop
+teardown for an active box, or upon confirmed removal for an inactive box—even
+after all `LiteBox` handles are dropped.
 
 This cancellation makes in-flight execution waits terminate immediately rather than
-exhausting the Unix socket reconnect budget.
-Non-force removals (including natural-exit auto-removal) drop the token entry without
-cancelling so buffered output and exit status can drain.
-Failed removals do not cancel the execution shutdown token.
+exhausting the Unix socket reconnect budget. Non-force removals (including
+natural-exit auto-removal) drop the token entry without cancelling so buffered
+output and exit status can drain. Pre-teardown failures (busy lifecycle or disk
+locks, non-force active boxes, or clone dependencies) leave the execution
+shutdown token uncancelled.
 
 Synchronous shutdown skips detached boxes and defers busy cleanup or lock-retrieval
 failures, including a missing lock file. A missing box row is already gone; a missing

@@ -156,7 +156,9 @@ pub(crate) struct BoxImpl {
     /// When cancelled (via stop() or runtime shutdown), all operations abort gracefully.
     pub(crate) shutdown_token: CancellationToken,
     /// Cancellation token for execution operations on this handle.
-    /// Cancelled on handle stop() or confirmed force box removal (independent of handle lifetime).
+    /// Cancelled on handle stop() or force box removal after passing admission
+    /// (before active-box teardown, or on confirmed inactive-box removal),
+    /// independent of handle lifetime.
     pub(crate) exec_shutdown_token: CancellationToken,
     auto_removed: AtomicBool,
 

@@ -787,6 +787,20 @@ impl ExecProtocol {
         result_tx: mpsc::UnboundedSender<ExecResult>,
         shutdown_token: &CancellationToken,
     ) {
+        let wait_fut = client.wait(WaitRequest {
+            execution_id: execution_id.to_owned(),
+        });
+        Self::wait_for_exit_future(wait_fut, execution_id, result_tx, shutdown_token).await;
+    }
+
+    async fn wait_for_exit_future<F>(
+        wait_fut: F,
+        execution_id: &str,
+        result_tx: mpsc::UnboundedSender<ExecResult>,
+        shutdown_token: &CancellationToken,
+    ) where
+        F: std::future::Future<Output = Result<tonic::Response<WaitResponse>, tonic::Status>>,
+    {
         let result = tokio::select! {
             biased;
             _ = shutdown_token.cancelled() => {
@@ -796,7 +810,7 @@ impl ExecProtocol {
                 return;
             }
             _ = result_tx.closed() => return,
-            result = client.wait(WaitRequest { execution_id: execution_id.to_owned() }) => result,
+            result = wait_fut => result,
         };
 
         match result {

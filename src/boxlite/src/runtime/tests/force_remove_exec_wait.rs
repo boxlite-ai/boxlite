@@ -851,11 +851,11 @@ async fn force_remove_cancels_exec_token_before_vm_stop_causes_wait_unavailable(
     );
 
     // Simulate VM stop tearing down the guest transport with Status::unavailable
-    // BEFORE box_manager.remove_box() / finish_removed_box_state() runs.
+    // BEFORE VM teardown / box_manager.remove_box() / finish_removed_box_state() runs.
     let runtime_for_hook = Arc::clone(&runtime);
     let box_id_for_hook = box_id.clone();
     runtime
-        .remove_box_with_post_stop_hook(&box_id, true, move || {
+        .remove_box_with_before_stop_hook(&box_id, true, move || {
             assert!(
                 !runtime_for_hook
                     .sync_state
@@ -874,10 +874,10 @@ async fn force_remove_cancels_exec_token_before_vm_stop_causes_wait_unavailable(
             }
             let wait_succeeded = wait_done_rx
                 .recv_timeout(Duration::from_secs(2))
-                .expect("execution.wait() must complete during post_stop before DB removal");
+                .expect("execution.wait() must complete during before_stop before VM stop");
             assert!(
                 wait_succeeded,
-                "execution.wait() must succeed with shutdown sentinel during post_stop"
+                "execution.wait() must succeed with shutdown sentinel during before_stop"
             );
         })
         .unwrap();

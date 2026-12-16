@@ -192,10 +192,12 @@ pub struct SynchronizedState {
     /// Cache of active BoxImpl instances by name (only for named boxes).
     active_boxes_by_name: HashMap<String, Weak<crate::litebox::box_impl::BoxImpl>>,
     /// Per-box parent cancellation tokens for execution operations.
-    /// Cancelled on confirmed force removal so in-flight execution waits terminate
-    /// immediately even after all `LiteBox` handles are dropped; non-force removals
-    /// (including natural-exit auto-removal) drop the map entry without cancelling
-    /// so buffered output and exit status can drain.
+    /// For `force = true` removal, evicted and cancelled after admission—before
+    /// force-stop teardown on active boxes, or on confirmed removal for inactive
+    /// boxes—even after all `LiteBox` handles are dropped. Pre-teardown failures
+    /// and non-force removals (including natural-exit auto-removal) never cancel
+    /// the token; non-force removals drop the map entry so buffered output and
+    /// exit status can drain.
     box_exec_tokens: HashMap<BoxID, CancellationToken>,
     /// Monotonic counter incremented under `sync_state` write lock whenever a removed
     /// box's cache entry and execution token are cleared, used to detect removals
@@ -1196,17 +1198,17 @@ impl RuntimeImpl {
     }
 
     #[cfg(test)]
-    pub(crate) fn remove_box_with_post_stop_hook<F>(
+    pub(crate) fn remove_box_with_before_stop_hook<F>(
         &self,
         id: &BoxID,
         force: bool,
-        post_stop: F,
+        before_stop: F,
     ) -> BoxliteResult<()>
     where
         F: FnMut(),
     {
         crate::litebox::box_impl::BoxImpl::try_with_operation(self, id, || {
-            self.remove_box_locked_inner(id, force, post_stop)
+            self.remove_box_locked_inner(id, force, before_stop)
         })
     }
 
@@ -1279,7 +1281,12 @@ impl RuntimeImpl {
         self.remove_box_locked_inner(id, force, || {})
     }
 
-    fn remove_box_locked_inner<F>(&self, id: &BoxID, force: bool, post_stop: F) -> BoxliteResult<()>
+    fn remove_box_locked_inner<F>(
+        &self,
+        id: &BoxID,
+        force: bool,
+        before_stop: F,
+    ) -> BoxliteResult<()>
     where
         F: FnMut(),
     {
@@ -1305,8 +1312,14 @@ impl RuntimeImpl {
                     "box {id} has a disk operation in progress; retry removal"
                 ))
             })?;
-            return self
-                .remove_box_holding_admissions_inner(id, force, config, state, lock_id, post_stop);
+            return self.remove_box_holding_admissions_inner(
+                id,
+                force,
+                config,
+                state,
+                lock_id,
+                before_stop,
+            );
         }
 
         // Box not in database - check in-memory cache
@@ -1455,7 +1468,7 @@ impl RuntimeImpl {
         config: BoxConfig,
         state: BoxState,
         lock_id: crate::lock::LockId,
-        mut post_stop: F,
+        mut before_stop: F,
     ) -> BoxliteResult<()>
     where
         F: FnMut(),
@@ -1478,6 +1491,7 @@ impl RuntimeImpl {
                 if let Some(token) = token {
                     token.cancel();
                 }
+                before_stop();
 
                 // Stop the box's whole process tree through the same handler
                 // teardown `LiteBox::stop()` uses: it SIGTERMs the recorded
@@ -1527,8 +1541,6 @@ impl RuntimeImpl {
                 )));
             }
         }
-
-        post_stop();
 
         // Remove from BoxManager (database-first), then invalidate cache and finish exec tokens atomically
         self.box_manager.remove_box(id)?;
