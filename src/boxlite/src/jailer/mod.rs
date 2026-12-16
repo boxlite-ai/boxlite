@@ -161,14 +161,13 @@ pub trait Jail: Send + Sync {
 
     /// Build a confined command, ready to spawn.
     ///
-    /// Returns a `Command` with sandbox wrapping and pre_exec hook
-    /// (PID file, FD cleanup, rlimits, cgroup join).
-    ///
-    /// # Panics
-    ///
-    /// Panics if [`Jail::try_command`] returns an error (such as a
-    /// backing-chain or path-access I/O failure). Direct callers that need
-    /// recoverable error handling should call [`Jail::try_command`] instead.
+    /// Returns a `Command` with sandbox wrapping and `pre_exec` hook
+    /// (PID file, FD cleanup, rlimits, cgroup join). If [`Jail::try_command`]
+    /// returns an error, this logs the full `BoxliteError` and returns a
+    /// fail-closed `Command` whose `spawn()` fails with `EIO` without
+    /// executing the target binary. Callers that need the detailed
+    /// `BoxliteError` or inspect the `Command` without calling `spawn()`
+    /// should use [`Jail::try_command`] instead.
     fn command(&self, binary: &Path, args: &[String]) -> Command;
 
     /// Build a confined command, propagating backing-chain or path-access I/O errors.
@@ -512,12 +511,32 @@ impl<S: Sandbox> Jail for Jailer<S> {
         self.sandbox.setup(&self.setup_context())
     }
 
-    /// Build a confined command, panicking if `try_command()` returns an error.
+    /// Build a confined command, returning a fail-closed `Command` on error.
     ///
-    /// Callers that need fallible error handling should call `try_command()`.
+    /// On error, logs the full `BoxliteError` and returns an empty `Command`
+    /// whose `spawn()` fails with `EIO` without executing `binary`. Callers
+    /// that need the detailed `BoxliteError` or inspect the `Command` without
+    /// spawning should call [`Jail::try_command`] instead.
     fn command(&self, binary: &Path, args: &[String]) -> Command {
-        self.try_command(binary, args)
-            .expect("failed to build confined command; call try_command() to handle I/O errors")
+        use std::os::unix::process::CommandExt;
+
+        match self.try_command(binary, args) {
+            Ok(cmd) => cmd,
+            Err(err) => {
+                tracing::error!(
+                    binary = %binary.display(),
+                    error = %err,
+                    "Failed to build confined command; returning fail-closed command"
+                );
+                let mut cmd = Command::new("");
+                // SAFETY: Closure performs no allocations, locks, or non-async-signal-safe calls;
+                // it only returns a static raw OS error so spawn() fails closed without execing.
+                unsafe {
+                    cmd.pre_exec(|| Err(std::io::Error::from_raw_os_error(libc::EIO)));
+                }
+                cmd
+            }
+        }
     }
 
     fn try_command(&self, binary: &Path, args: &[String]) -> BoxliteResult<Command> {
@@ -1973,6 +1992,53 @@ mod tests {
         assert!(
             msg.contains("Missing backing file") || msg.contains("missing-backing.qcow2"),
             "try_command() should fail closed on missing backing file: {msg}"
+        );
+    }
+
+    #[test]
+    fn test_command_returns_fail_closed_command_for_missing_backing_file() {
+        use crate::disk::Qcow2Helper;
+        use crate::jailer::builder::JailerBuilder;
+        use crate::runtime::advanced_options::SecurityOptions;
+
+        let dir = tempdir().unwrap();
+        let layout = test_layout(dir.path().to_path_buf());
+        std::fs::create_dir_all(layout.disks_dir()).unwrap();
+
+        let missing_backing = dir.path().join("missing-backing.qcow2");
+        Qcow2Helper::create_disk(&missing_backing, true).unwrap();
+        let disk = Qcow2Helper::create_cow_child_disk(
+            &missing_backing,
+            crate::disk::BackingFormat::Qcow2,
+            &layout.disk_path(),
+            1024 * 1024,
+        )
+        .unwrap();
+        disk.leak();
+        std::fs::remove_file(&missing_backing).unwrap();
+
+        let jail = JailerBuilder::new()
+            .with_box_id("missing-backing-command-box")
+            .with_layout(layout)
+            .with_security(SecurityOptions::enabled())
+            .build()
+            .unwrap();
+
+        let marker = dir.path().join("should-not-run");
+        let args = vec!["-c".to_string(), format!("touch {}", marker.display())];
+        let mut cmd = jail.command(Path::new("/bin/sh"), &args);
+
+        let err = cmd
+            .spawn()
+            .expect_err("fail-closed command must fail on spawn()");
+        assert_eq!(
+            err.raw_os_error(),
+            Some(libc::EIO),
+            "fail-closed command must fail with EIO, got: {err:?}"
+        );
+        assert!(
+            !marker.exists(),
+            "fail-closed command must not execute the target binary"
         );
     }
 }

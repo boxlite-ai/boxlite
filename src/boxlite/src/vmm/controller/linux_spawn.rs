@@ -537,6 +537,12 @@ mod arch {
             if cr_res >= 0 {
                 return;
             }
+            // `dup3` already installed FD 0, and `stdin_read >= first_close` never overlaps
+            // 0..=2 or preserved targets. Closing it when `close_range` fails frees an FD
+            // slot so `/proc/self/fd` can open even under a full FD table.
+            if ctx.stdin_read >= ctx.first_close {
+                sc1(SYS_close, ctx.stdin_read as usize);
+            }
             let start_fd = if ctx.has_fd_gap { 3 } else { ctx.first_close };
             let dfd = open_at(
                 c"/proc/self/fd".as_ptr(),

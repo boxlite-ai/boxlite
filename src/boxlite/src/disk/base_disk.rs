@@ -289,17 +289,35 @@ impl BaseDiskManager {
                         ))
                     })?;
                     let path = entry.path();
-                    let is_dir = entry
-                        .file_type()
-                        .map_err(|e| {
-                            BoxliteError::Storage(format!(
-                                "GC: failed to inspect {}: {}",
-                                path.display(),
-                                e
-                            ))
-                        })?
-                        .is_dir();
-                    if is_dir {
+                    let ft = entry.file_type().map_err(|e| {
+                        BoxliteError::Storage(format!(
+                            "GC: failed to inspect {}: {}",
+                            path.display(),
+                            e
+                        ))
+                    })?;
+                    if ft.is_dir() {
+                        continue;
+                    }
+                    if ft.is_symlink() {
+                        match fs::metadata(&path) {
+                            Ok(meta) if meta.is_dir() => continue,
+                            Ok(meta) if meta.is_file() => {}
+                            Ok(_) => {
+                                return Err(BoxliteError::Storage(format!(
+                                    "GC: symlink {} in bases dir points to non-regular file",
+                                    path.display()
+                                )));
+                            }
+                            Err(e) => {
+                                return Err(BoxliteError::Storage(format!(
+                                    "GC: failed to inspect symlink {}: {}",
+                                    path.display(),
+                                    e
+                                )));
+                            }
+                        }
+                    } else if !ft.is_file() {
                         continue;
                     }
                     referenced.extend(super::read_backing_chain(&path)?);
@@ -1357,6 +1375,64 @@ mod tests {
         assert!(
             child.exists(),
             "child base file must remain intact when find_parent_base fails"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn referenced_backing_paths_skips_dir_symlink_in_bases_dir() {
+        let (dir, mgr) = setup();
+        let boxes_dir = dir.path().join("boxes");
+
+        let external_dir = dir.path().join("external-dir");
+        std::fs::create_dir_all(&external_dir).unwrap();
+        std::os::unix::fs::symlink(&external_dir, mgr.bases_dir.join("dir-link")).unwrap();
+
+        let referenced = mgr
+            .referenced_backing_paths(&boxes_dir)
+            .expect("directory symlink in bases_dir must be skipped without aborting GC");
+        assert!(referenced.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn referenced_backing_paths_follows_file_symlink_in_bases_dir() {
+        let (dir, mgr) = setup();
+        let boxes_dir = dir.path().join("boxes");
+
+        let backed = mgr.bases_dir.join("target-base.ext4");
+        std::fs::write(&backed, b"live base").unwrap();
+
+        let external_clone = dir.path().join("external-clone.qcow2");
+        write_qcow2_with_backing(&external_clone, Some(&backed.to_string_lossy()));
+        std::os::unix::fs::symlink(&external_clone, mgr.bases_dir.join("clone-link.qcow2"))
+            .unwrap();
+
+        let referenced = mgr
+            .referenced_backing_paths(&boxes_dir)
+            .expect("file symlink in bases_dir must be followed");
+        assert!(
+            referenced.contains(&backed),
+            "backing path referenced through bases_dir symlink must be preserved"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn referenced_backing_paths_fails_closed_on_dangling_symlink_in_bases_dir() {
+        let (dir, mgr) = setup();
+        let boxes_dir = dir.path().join("boxes");
+
+        std::os::unix::fs::symlink(
+            dir.path().join("missing-base.qcow2"),
+            mgr.bases_dir.join("dangling-link.qcow2"),
+        )
+        .unwrap();
+
+        let result = mgr.referenced_backing_paths(&boxes_dir);
+        assert!(
+            matches!(result, Err(BoxliteError::Storage(_))),
+            "dangling symlink in bases_dir must fail closed with Storage error, got: {result:?}"
         );
     }
 }

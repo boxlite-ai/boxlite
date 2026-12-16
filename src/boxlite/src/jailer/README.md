@@ -172,8 +172,12 @@ Kernel and cgroup behavior by case:
   non-`x86_64`/`aarch64` architectures, and custom composite sandboxes fall
   back seamlessly to `std::process::Command`. `Jail::try_command()` is the
   recoverable failure entry point for building confined commands, while
-  `Jail::command()` preserves its signature for compatibility and panics if
-  `try_command()` returns an error; its `pre_exec` hook remains unchanged.
+  `Jail::command()` preserves its signature for compatibility: if
+  `try_command()` returns an error, it logs the full `BoxliteError` and returns
+  a fail-closed `Command` whose `spawn()` fails with `EIO` via an
+  async-signal-safe `pre_exec` hook without executing the target binary (callers
+  that need the error value or inspect the `Command` without spawning should
+  use `Jail::try_command()`).
 - **Restart after `cgroup.kill` and stdin failure diagnostics**: `reap_box`
   terminates the box process tree via `cgroup.kill`, which increments the
   cgroup's kernel `kill_seq`; on affected Linux kernels lacking upstream commit
