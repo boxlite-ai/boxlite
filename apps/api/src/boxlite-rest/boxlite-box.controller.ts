@@ -63,7 +63,7 @@ import { noEffect } from '../common/replay-no-effect'
 import { Context } from '../common/context/context'
 import { BoxPageQuery } from './dto/box-page-query.dto'
 import { ObserveBoxReadiness, ON_BOX_STARTED } from '../box/interceptors/box-readiness.interceptor'
-import { WithInstrumentation } from '../common/decorators/otel.decorator'
+import { runTimedOperation, WithInstrumentation } from '../common/decorators/otel.decorator'
 import { SpeculativeCreateAdmissionService } from './speculative-create-admission.service'
 
 const CHECKPOINT_BOX_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
@@ -245,6 +245,7 @@ export class BoxliteBoxController {
                   admitted: true as const,
                 },
                 abort.signal,
+                'create',
               )
         const observedStartup = started.catch((error) => {
           // Only a settled startup failure aborts the deferred admission: a
@@ -337,13 +338,15 @@ export class BoxliteBoxController {
           }
         }
       } else if (box.state !== BoxState.STARTED) {
-        box = await this.boxStateWaiter.waitForStarted(box.id, organization.id, 30, request?.[ON_BOX_STARTED], {
-          id: box.id,
-          state: box.state,
-          errorReason: box.errorReason,
-          freshFromInsert: true,
-          admitted: true as const,
-        })
+        box = await this.boxStateWaiter.waitForStarted(
+          box.id,
+          organization.id,
+          30,
+          request?.[ON_BOX_STARTED],
+          { id: box.id, state: box.state, errorReason: box.errorReason, freshFromInsert: true, admitted: true },
+          undefined,
+          'create',
+        )
       }
       return boxToBoxResponse(box)
     } catch (error) {
@@ -478,6 +481,8 @@ export class BoxliteBoxController {
           request?.[ON_BOX_STARTED],
           // Import can publish a failure before registration, so keep the post-subscribe read.
           box.state === BoxState.STARTED ? undefined : admittedBox(box),
+          undefined,
+          'create',
         ),
       )
     } catch (error) {
@@ -588,7 +593,9 @@ export class BoxliteBoxController {
     const box = await this.boxService.findOneByIdOrName(boxId, authContext.organizationId)
     if (request) request[AUDIT_TARGET_ID] = box.id
     // ID only: a name fallback could select another Box whose name equals this ID.
-    await this.boxService.destroy(box.id, authContext.organizationId, ctx, 'id')
+    await runTimedOperation('box.delete', { component: 'BoxService', method: 'destroy' }, () =>
+      this.boxService.destroy(box.id, authContext.organizationId, ctx, 'id'),
+    )
   }
 
   @Post(':boxId/start')
@@ -628,11 +635,15 @@ export class BoxliteBoxController {
         30,
         request?.[ON_BOX_STARTED],
         { id: box.id, admitted: true as const },
+        undefined,
+        'start',
       )
       return boxToBoxResponse(dto)
     }
 
-    box = await this.boxService.start(box.id, authContext.organization, ctx, { idOnly: true })
+    box = await runTimedOperation('box.start_submit', { component: 'BoxService', method: 'start' }, () =>
+      this.boxService.start(box.id, authContext.organization, ctx, { idOnly: true }),
+    )
     if (box.state === BoxState.STARTED) request?.[ON_BOX_STARTED]?.()
     let dto = await this.boxService.toBoxDto(box)
     if (dto.state !== BoxState.STARTED) {
@@ -642,6 +653,8 @@ export class BoxliteBoxController {
         30,
         request?.[ON_BOX_STARTED],
         { id: box.id, admitted: true as const },
+        undefined,
+        'start',
       )
     }
     return boxToBoxResponse(dto)
@@ -668,7 +681,9 @@ export class BoxliteBoxController {
   ): Promise<BoxResponseDto> {
     const found = await this.boxService.findOneByIdOrName(boxId, authContext.organizationId)
     if (request) request[AUDIT_TARGET_ID] = found.id
-    const box = await this.boxService.stop(found.id, authContext.organizationId, ctx, undefined, 'id')
+    const box = await runTimedOperation('box.stop', { component: 'BoxService', method: 'stop' }, () =>
+      this.boxService.stop(found.id, authContext.organizationId, ctx, undefined, 'id'),
+    )
     const dto = await this.boxService.toBoxDto(box)
     return boxToBoxResponse(dto)
   }

@@ -57,6 +57,8 @@ import { OrganizationService } from '../organization/services/organization.servi
 import { TunnelService } from '../box/services/tunnel.service'
 import { PrepareTunnelDto } from '../box/dto/tunnel.dto'
 import { RunnerProxyAgents } from './runner-proxy-agents'
+import type { AutoResumeEntry } from '../box/services/box-auto-resume.service'
+import { captureRequestExecMode, getRequestExecMode } from '../common/utils/http-telemetry.util'
 import { requestTiming } from '../common/utils/request-timing.util'
 import { startRunnerConnectionInstrumentation } from './runner-connection-telemetry'
 import { requestContext, UserContext } from '../common/decorators/user-context.decorator'
@@ -86,6 +88,7 @@ type RunnerProxyRequest = Request & {
     timeout: number
     boxId: string
     context: TelemetryContext
+    metricAttributes?: Record<string, string>
   }
 }
 
@@ -96,10 +99,6 @@ const OBSERVATION_ONLY: ProxyActivityPolicy = { activity: false, autoResume: fal
 // Allow up to 300s sync exec plus auto-resume, network, and kill overhead.
 const EXEC_PROXY_TIMEOUT_MS = 6 * 60 * 1000
 const SYNC_EXEC_CAPABILITY = 'sync-exec'
-
-function isSyncExecRequest(body: unknown): boolean {
-  return typeof body === 'object' && body !== null && (body as { sync?: unknown }).sync === true
-}
 
 function requireSyncExecCapability(runner: Runner, boxId: string): void {
   if (!runner.capabilities?.includes(SYNC_EXEC_CAPABILITY)) {
@@ -277,6 +276,7 @@ export class BoxliteProxyController {
           method: 'proxyToRunner',
           protocol,
           reused_socket: 'unknown',
+          ...req[RUNNER_ROUTE].metricAttributes,
         }
         const parent = req[RUNNER_ROUTE].context
         const upstream = startTimedOperation('box.runner_proxy_upstream', attributes, metricAttributes, parent)
@@ -336,7 +336,7 @@ export class BoxliteProxyController {
           void respondToRunnerError(
             upstream,
             res,
-            req[RUNNER_ROUTE].path.endsWith('/exec') && isSyncExecRequest(req.body),
+            req[RUNNER_ROUTE].path.endsWith('/exec') && getRequestExecMode(req) === 'sync',
             !EXECUTION_RUNNER_PATH.test(req[RUNNER_ROUTE].path),
           )
         })
@@ -501,6 +501,9 @@ export class BoxliteProxyController {
     @Res() res: Response,
     @Next() next: NextFunction,
   ) {
+    const isPost = req.method === 'POST'
+    const execMode = isPost ? (getRequestExecMode(req) ?? captureRequestExecMode(req)) : undefined
+    const modeAttributes = isPost ? { 'boxlite.exec.mode': execMode ?? 'unknown' } : undefined
     const proxy = () =>
       this.proxyToRunner(
         authContext,
@@ -511,16 +514,19 @@ export class BoxliteProxyController {
         next,
         GUEST_WORK,
         {
-          operation: req.method === 'POST' ? 'box.exec' : undefined,
-          admit: req.method === 'POST' ? requireExecReady : undefined,
-          admitRunner: req.method === 'POST' && isSyncExecRequest(req.body) ? requireSyncExecCapability : undefined,
+          operation: isPost ? 'box.exec' : undefined,
+          admit: isPost ? requireExecReady : undefined,
+          admitRunner: execMode === 'sync' ? requireSyncExecCapability : undefined,
           proxyTimeoutMs: EXEC_PROXY_TIMEOUT_MS,
+          autoResumeEntry: isPost ? 'exec' : undefined,
+          metricAttributes: modeAttributes,
         },
       )
-    return req.method === 'POST'
+    return isPost
       ? withResponseInstrumentation('box.exec.http', res, proxy, {
           component: BoxliteProxyController.name,
           method: 'proxyExec',
+          ...modeAttributes,
         })
       : proxy()
   }
@@ -905,6 +911,8 @@ export class BoxliteProxyController {
       admitRunner?: (runner: Runner, boxId: string) => void
       operation?: ProxiedOperation
       transfer?: boolean
+      autoResumeEntry?: AutoResumeEntry
+      metricAttributes?: Record<string, string>
     },
   ) {
     if (res.destroyed || res.writableEnded) return
@@ -953,6 +961,8 @@ export class BoxliteProxyController {
       operation?: ProxiedOperation
       transfer?: boolean
       agent?: boolean
+      autoResumeEntry?: AutoResumeEntry
+      metricAttributes?: Record<string, string>
     },
   ) {
     let fromExecSnapshot = false
@@ -1042,7 +1052,10 @@ export class BoxliteProxyController {
         // applies; the admission check already ran above.
         this.organizationService.assertOrganizationIsNotSuspended(authContext.organization)
       } else {
-        resume = this.autoResume.ensureReady(box, authContext.organization, opts?.admit, requestTiming(req))
+        const timing = requestTiming(req)
+        resume = opts?.autoResumeEntry
+          ? this.autoResume.ensureReady(box, authContext.organization, opts.admit, timing, false, opts.autoResumeEntry)
+          : this.autoResume.ensureReady(box, authContext.organization, opts?.admit, timing)
       }
     }
 
@@ -1077,6 +1090,7 @@ export class BoxliteProxyController {
         timeout: opts?.proxyTimeoutMs ?? 5 * 60 * 1000,
         boxId: box.id,
         context: parentContext,
+        metricAttributes: opts?.metricAttributes,
       },
     })
     return request

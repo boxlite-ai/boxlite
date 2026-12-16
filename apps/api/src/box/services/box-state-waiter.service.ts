@@ -19,7 +19,7 @@ import {
 import { context } from '@opentelemetry/api'
 import Redis from 'ioredis'
 import { BOX_EVENT_CHANNEL } from '../../common/constants/constants'
-import { WithInstrumentation } from '../../common/decorators/otel.decorator'
+import { runTimedOperation, WithInstrumentation } from '../../common/decorators/otel.decorator'
 import { TypedConfigService } from '../../config/typed-config.service'
 import { BadRequestError } from '../../exceptions/bad-request.exception'
 import { BoxDto } from '../dto/box.dto'
@@ -36,6 +36,8 @@ const HEARTBEAT_INTERVAL_MS = 5000
 const SUBSCRIBER_COMMAND_TIMEOUT_MS = 1000
 const FRESH_STATE_READ_FALLBACK_DELAY_MS = 2_000
 const TIMED_OUT_DIAGNOSTIC_READ_DEADLINE_MS = 2_000
+
+export type BoxStateWaitCaller = 'create' | 'start' | 'resume'
 
 // `admitted` marks a wait that follows an identity this request admitted. From then on a missing
 // row is the platform losing the Box, not the caller naming one that never existed.
@@ -61,7 +63,6 @@ function isWaitRefusal(error: unknown): error is HttpException {
 export class WaitTimeoutDiagnosis extends HttpException {}
 
 class AdmittedBoxMissing extends InternalServerErrorException {}
-
 interface WaitOptions {
   onReached?: () => void
   initialBox?: InitialWaitBox
@@ -185,23 +186,37 @@ export class BoxStateWaiterService implements OnModuleInit, OnModuleDestroy {
     onStarted?: () => void,
     initialBox?: InitialWaitBox,
     signal?: AbortSignal,
+    caller?: BoxStateWaitCaller,
   ): Promise<BoxDto> {
-    return this.waitForState(boxId, organizationId, BoxState.STARTED, timeoutSeconds, {
-      onReached: onStarted,
-      initialBox,
-      signal,
-    })
+    return this.timedWait(caller, () =>
+      this.waitForState(boxId, organizationId, BoxState.STARTED, timeoutSeconds, {
+        onReached: onStarted,
+        initialBox,
+        signal,
+      }),
+    )
   }
 
-  waitForStopped(boxId: string, organizationId: string, timeoutSeconds: number): Promise<BoxDto> {
-    return this.waitForState(boxId, organizationId, BoxState.STOPPED, timeoutSeconds)
+  waitForStopped(
+    boxId: string,
+    organizationId: string,
+    timeoutSeconds: number,
+    caller?: BoxStateWaitCaller,
+  ): Promise<BoxDto> {
+    return this.timedWait(caller, () => this.waitForState(boxId, organizationId, BoxState.STOPPED, timeoutSeconds))
   }
 
   waitForStartedOrCurrent(box: BoxDto, organizationId: string, timeoutSeconds: number): Promise<BoxDto> {
-    return this.waitForState(box.id, organizationId, BoxState.STARTED, timeoutSeconds, { recoveryBox: box })
+    return this.timedWait(undefined, () =>
+      this.waitForState(box.id, organizationId, BoxState.STARTED, timeoutSeconds, { recoveryBox: box }),
+    )
   }
 
-  @WithInstrumentation('box.state_wait')
+  private timedWait(caller: BoxStateWaitCaller | undefined, fn: () => Promise<BoxDto>): Promise<BoxDto> {
+    const attrs = { component: BoxStateWaiterService.name, method: 'waitForState', ...(caller ? { caller } : {}) }
+    return runTimedOperation('box.state_wait', attrs, fn)
+  }
+
   private async waitForState(
     boxId: string,
     organizationId: string,
