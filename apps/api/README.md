@@ -844,10 +844,78 @@ notification after the Box, import job and operation commit. Failed admission
 does not emit it; listener failures are logged without repeating creation.
 
 The import completion transaction verifies operation ID, target sequence and
-current job ownership, then marks the Box `stopped` and clears its checkpoint
-ownership. The desired state `started` then starts it. Late or replayed callbacks cannot commit
-an older attempt. If that commit fails after native import, reconciliation
-replays the durable success receipt without scheduling another import.
+current job ownership, then marks the Box `stopped` and clears checkpoint
+ownership. After commit, the `checkpoint_restored` state event wakes BoxManager.
+
+BoxManager waits up to 30 seconds for the Box lock, then reads the current
+state and desired state. For a stopped Box that still requests `started`, it
+runs the normal startup checks and queues `START_BOX` on the ready runner.
+If the stored desired state is already `destroyed`, reconciliation follows it.
+
+Calling `BoxService.destroy` during an ordinary pending restart after import
+returns HTTP 409 (`Box state change in progress`). A restart waiting for a
+filestore volume has a separate deletion exception.
+
+The creation handler can still hold the lock when the import commits.
+
+```text
+API waiter       CREATED handler       Import receiver      Restore listener
+wait for STARTED     lock Box
+       │             see active import
+       │             │                 commit STOPPED ────→ wait for lock
+       │             release lock ────────────────────────→ acquire lock
+       │                                                    read current intent
+       │                                                    ├─ started   → START_BOX
+       │                                                    └─ stored destroy → DESTROY_BOX
+```
+
+The restore listener starts its ten-second sync budget after obtaining a
+renewable lease. Ordinary sync includes the Redis lock request in that budget.
+Both release only the lock they own.
+
+Both creation and restore can see a stopped Box after import. For a v2
+start, BoxManager prepares the runner and volumes before opening a transaction.
+The transaction locks the Box row, checks the version, intent and checkpoint
+ownership, then verifies the Redis token again.
+
+```text
+Listener A    lock Box → check owner → insert START_BOX + write STARTING → commit
+Listener B              waits for row ──────────────────────────────────→ sees STARTING
+Runner                                                                    ↓
+                                                                poll or receive notice
+```
+
+A failed ownership check leaves the Box available for reconciliation. Each
+Redis check has at most one second and ends early on lease cancellation.
+
+Sync failures, runner errors and startup timeouts follow the same rule.
+Before writing `ERROR`, the worker checks Redis ownership before requesting
+the Box row lock and again after acquiring it. If ownership changed during
+the wait, the old worker leaves the Box unchanged even when its lifecycle
+fields still match.
+
+The ten-second budget limits dispatch and retries. A v0 runner may reject
+a request after that window, or a slow status check may reveal a startup
+timeout. The worker records the failure if both ownership checks succeed.
+
+PostgreSQL commits the start job, Box state and activity timestamp together.
+If the Redis key expires after the final check, the transaction can finish
+while the successor waits for the row. Even if the job closes before its
+completion handler runs, the Box already records `starting`.
+
+If an inbound access change advances the Box version, the transaction
+queues nothing. BoxManager rechecks ownership and reads the current Box
+and checkpoint within the original sync budget. A stored destroy intent
+takes priority.
+
+A failed state write rolls back the job. Cache updates, events and the
+runner notification follow commit. If the notification fails, the runner
+can still poll for the committed job.
+
+Late or replayed callbacks cannot commit an older attempt. If the transaction
+fails after native import, reconciliation replays the durable success receipt
+without scheduling another import. If the event is lost or the lock wait
+expires, periodic state synchronization can still pick up the Box.
 
 A failed import, including a terminal runner job whose success receipt is
 missing or invalid, leaves the Box in `error` and keeps its checkpoint use.
@@ -891,10 +959,16 @@ Run the transaction and HTTP admission checks with
 `make test:apps:api TEST_FILES='checkpoint|job-state-handler'`, providing
 `DB_HOST`, `DB_PORT`, `DB_USERNAME`, `DB_PASSWORD` and `DB_DATABASE` for a test
 PostgreSQL instance. Without `DB_HOST`, the database suites are skipped.
+
+The `checkpoint restore dispatch` cases also require `REDIS_HOST`. Set
+`REDIS_PORT` if Redis uses a port other than 6379 and provide `REDIS_USERNAME`
+and `REDIS_PASSWORD` when authentication is enabled.
+
 Checkpoint ownership lives in `box_checkpoint_state`, an optional one-to-one
 record keyed by `boxId`. Ordinary Box queries do not load this table. Lifecycle
-synchronization and deletion explicitly read Box and checkpoint ownership in
-one query; callback transactions lock the checkpoint, Box, coordination record,
+synchronization and deletion read Box and checkpoint ownership in one query.
+
+Callback transactions lock the checkpoint, Box, coordination record,
 then operation in that order. The Box lock also serializes first use before a
 coordination record exists.
 

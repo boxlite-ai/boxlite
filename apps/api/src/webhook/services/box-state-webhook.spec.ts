@@ -14,7 +14,7 @@ import { BoxDestroyAction } from '../../box/managers/box-actions/box-destroy.act
 import { BoxStartAction } from '../../box/managers/box-actions/box-start.action'
 import { BoxStopAction } from '../../box/managers/box-actions/box-stop.action'
 import { BoxManager } from '../../box/managers/box.manager'
-import { BoxRepository } from '../../box/repositories/box.repository'
+import { BoxRepository, BoxStartOptions } from '../../box/repositories/box.repository'
 import { BoxService } from '../../box/services/box.service'
 import { Context } from '../../common/context/context'
 import { PlatformReason } from '../../common/context/platform-reason.enum'
@@ -42,7 +42,9 @@ function lifecycle() {
   } as never)
   jest.spyOn(repo as any, 'updateWithLastActivity').mockResolvedValue(undefined)
   jest.spyOn(repo as any, 'withCreationAdmission').mockResolvedValue(undefined)
-  jest.spyOn(repo, 'updateWhere').mockImplementation(async (_, { updateData }) => Object.assign(box, updateData))
+  jest
+    .spyOn(repo, 'updateWhere')
+    .mockImplementation(async (id, { updateData, cause }) => repo.update(id, { entity: box, updateData, cause }))
   jest.spyOn(repo, 'requestDestroy').mockImplementation(async () => Object.assign(box, Box.getSoftDeleteUpdate(box)))
   jest
     .spyOn(repo, 'conditionalStartForProxy')
@@ -57,7 +59,9 @@ function lifecycle() {
   })
   const adapter = {
     stopBox: jest.fn(),
-    startBox: jest.fn(),
+    startBox: jest.fn(async (_id, _auth, _metadata, { box: target, cause }: BoxStartOptions) => {
+      await repo.update(target.id, { entity: target, updateData: { state: BoxState.STARTING }, cause })
+    }),
     destroyBox: jest.fn(),
     assertFilestoreVolumeSupport: jest.fn(),
     boxInfo: jest.fn(),
@@ -67,7 +71,12 @@ function lifecycle() {
     findOneOrFail: async () => ({ state: RunnerState.READY, apiVersion: '2' }),
     getRunnerApiVersion: async () => '2',
   } as never
-  const locks = { lock: jest.fn().mockResolvedValue(true), unlock: jest.fn(), getCode: jest.fn() }
+  const locks = {
+    lock: jest.fn().mockResolvedValue(true),
+    unlock: jest.fn(),
+    releaseLease: jest.fn(),
+    getCode: jest.fn(),
+  }
   locks.getCode.mockImplementation(() => locks.lock.mock.calls[0][2])
   const activity = { getLastActivityAt: async () => new Date(0) } as never
   const unused = {} as never

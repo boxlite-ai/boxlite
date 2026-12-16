@@ -10,3 +10,6 @@ export class BoxConflictError extends ConflictException {
     super({ message: 'Box was modified by another operation', code: 'invalid_state' })
   }
 }
+
+/** The conditional insert queued no job, so reconciliation can safely retry. */
+export class BoxJobSnapshotConflictError extends BoxConflictError {}

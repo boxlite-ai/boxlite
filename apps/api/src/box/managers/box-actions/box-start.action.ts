@@ -12,7 +12,15 @@ import { BoxState } from '../../enums/box-state.enum'
 import { BoxDesiredState } from '../../enums/box-desired-state.enum'
 import { BoxCreationAdmission } from '../../enums/box-creation-admission.enum'
 import { Runner } from '../../entities/runner.entity'
-import { DONT_SYNC_AGAIN, BoxAction, BoxActionContext, SYNC_AGAIN, SyncState } from './box.action'
+import {
+  DONT_SYNC_AGAIN,
+  BoxAction,
+  BoxActionContext,
+  SYNC_AGAIN,
+  SyncState,
+  ownsBoxLock,
+  SYNC_BUDGET_MS,
+} from './box.action'
 import { RunnerState } from '../../enums/runner-state.enum'
 import { RunnerService } from '../../services/runner.service'
 import { RunnerAdapterFactory } from '../../runner-adapter/runnerAdapter'
@@ -202,7 +210,15 @@ export class BoxStartAction extends BoxAction {
       }
       throw error
     }
-    await runnerAdapter.startBox(dispatchBox.id, dispatchBox.authToken, metadata)
+    const ownsLock = () => ownsBoxLock(this.redisLockProvider, box.id, context)
+    if (!(await ownsLock())) return DONT_SYNC_AGAIN
+    await runnerAdapter.startBox(dispatchBox.id, dispatchBox.authToken, metadata, {
+      box,
+      cause: context.request?.causeFor(box),
+      deadline: context.deadline ?? Date.now() + SYNC_BUDGET_MS,
+      ownsLock,
+    })
+    if (runner.apiVersion === '2') return DONT_SYNC_AGAIN
 
     await this.updateBoxState(box, BoxState.STARTING, context)
     return SYNC_AGAIN
@@ -301,7 +317,6 @@ export class BoxStartAction extends BoxAction {
 
     const runnerAdapter = await this.runnerAdapterFactory.create(runner)
     const boxInfo = await runnerAdapter.boxInfo(box.id)
-    const cause = context.request?.causeFor(box)
 
     switch (boxInfo.state) {
       case BoxState.STARTED: {
@@ -315,18 +330,21 @@ export class BoxStartAction extends BoxAction {
         return DONT_SYNC_AGAIN
       }
       case BoxState.STARTING:
-        if (await this.checkTimeoutError(box, 5, 'Timeout while starting box', cause)) {
+        if (await this.checkTimeoutError(box, context, 5, 'Timeout while starting box')) {
           return DONT_SYNC_AGAIN
         }
         break
       case BoxState.RESTORING:
-        if (await this.checkTimeoutError(box, 30, 'Timeout while starting box', cause)) {
+        if (await this.checkTimeoutError(box, context, 30, 'Timeout while starting box')) {
           return DONT_SYNC_AGAIN
         }
         break
       case BoxState.CREATING: {
         if (
-          await this.checkTimeoutError(box, 15, BOX_CREATE_TIMEOUT_ERROR_REASON, { ...cause, reason: 'create_timeout' })
+          await this.checkTimeoutError(box, context, 15, BOX_CREATE_TIMEOUT_ERROR_REASON, {
+            ...context.request?.causeFor(box),
+            reason: 'create_timeout',
+          })
         ) {
           return DONT_SYNC_AGAIN
         }
@@ -346,7 +364,7 @@ export class BoxStartAction extends BoxAction {
         this.logger.warn(
           `Box ${box.id} is in destroyed state while starting on runner ${box.runnerId}, prev runner ${box.prevRunnerId}`,
         )
-        await this.checkTimeoutError(box, 15, 'Timeout while starting box: Box is in unknown state on runner', cause)
+        await this.checkTimeoutError(box, context, 15, 'Timeout while starting box: Box is in unknown state on runner')
         return DONT_SYNC_AGAIN
       }
       // also any other state that is not STARTED
@@ -365,19 +383,18 @@ export class BoxStartAction extends BoxAction {
 
   private async checkTimeoutError(
     box: Box,
+    context: BoxActionContext,
     timeoutMinutes: number,
     errorReason: string,
     cause?: BoxStateCause,
   ): Promise<boolean> {
     const lastActivityAt = await this.boxActivityService.getLastActivityAt(box.id)
     if (lastActivityAt && lastActivityAt.getTime() < Date.now() - 1000 * 60 * timeoutMinutes) {
-      const updateData: Partial<Box> = {
-        state: BoxState.ERROR,
+      await this.updateBoxState(box, BoxState.ERROR, context, {
         errorReason,
-        recoverable: false,
         failureCode: 'engine_unavailable',
-      }
-      await this.boxRepository.update(box.id, { updateData, entity: box, cause })
+        cause,
+      })
       return true
     }
     return false
