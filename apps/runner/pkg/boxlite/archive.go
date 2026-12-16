@@ -117,6 +117,7 @@ func (c *Client) ImportBox(ctx context.Context, boxId, archivePath string) error
 	}
 
 	c.mu.Lock()
+	c.cancelFileUploadsLocked(boxId)
 	c.boxes[boxId] = bx
 	c.mu.Unlock()
 

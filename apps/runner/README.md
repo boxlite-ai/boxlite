@@ -756,6 +756,26 @@ with or without a `source_is_dir` hint. The guest ignores that hint. REST SDK
 `copy_into(overwrite=false)` refuses safely when remote support is unknown,
 since older runners ignore the query parameter.
 
+#### Per-box upload cancellation
+
+[`Client.PrepareFileUpload`](pkg/boxlite/upload.go) rejects admissions once the
+runner is closing, serializes chunked upload preparation with checkpoint and
+lifecycle operations on the target box, verifies the box is running from
+persisted runtime state before resolving the current box handle, and returns a
+per-box upload `context.Context`.
+
+The upload context is canceled when that box is explicitly stopped, evicted,
+forgotten, replaced by import, removed by checkpoint recovery, or when the
+runner shuts down or closes. `PrepareFileUpload` also cancels an existing
+upload context when persisted runtime state is neither `Running` nor `Paused`,
+while `Paused` rejects new admissions and preserves the existing context.
+
+[`PrepareBoxliteFileUpload`](pkg/api/controllers/boxlite_files.go) pairs the
+upload context with a live identity check on `State`, `PID`, and `StartedAt`,
+and [`file_upload_errors.go`](pkg/api/controllers/file_upload_errors.go) maps
+upload session errors and retained failure messages to canonical HTTP error
+envelopes.
+
 ### 5. Per-box metrics
 
 `GET /v1/boxes/:boxId/metrics` returns the JSON shape in
