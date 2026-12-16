@@ -9,6 +9,18 @@ ordinary firmware defaults; use the explicit build-time selection below for
 local SDK deployments. For hosted deployment, see
 [Runner kernel operations](../../apps/infra/docs/runners.md#cloud-kernel).
 
+## Native VMM on Linux x86_64
+
+The experimental Native VMM uses one [guest ELF](../../src/vmm/boot/README.md)
+for ordinary Boxes, Docker and nested KVM. Select it with the Rust custom
+kernel and Native VMM options.
+
+Docker needs guest privilege. Nested
+virtualization stays off unless the Box separately opts in.
+
+Run the [Native Docker and Compose checks](../../tests/docker/README.md#native-vmm)
+to test a local kernel. The firmware selection below applies to libkrun.
+
 ## Linux x86_64 firmware
 
 The [libkrunfw v5.4.0 release](https://github.com/boxlite-ai/libkrunfw/releases/tag/v5.4.0)
