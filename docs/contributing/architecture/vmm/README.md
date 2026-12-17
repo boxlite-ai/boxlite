@@ -40,6 +40,49 @@ omitted. `KRUN_USE_THP=1` only takes effect on **Linux x86_64 (non-TEE)** hosts,
 and THP backing depends on the host kernel (on managed hosts, pairing it with
 `transparent_hugepage/defrag=defer` or `never` is recommended).
 
+## Host and engine contracts
+
+The opt-in [host handle](../../../../src/boxlite/src/vmm/handle.rs) manages one
+shim generation. Query `VmHandle::engine_capabilities(kind)` before preparing
+boot resources. `VmHandle::start(&controller, spec)` returns after spawn.
+Clone the handle to wait for exit in one task while another calls `stop()`.
+Both handles refer to the same run and share its shutdown state.
+`GuestConnectTask` still checks guest readiness. To reconnect, supply the box
+ID, layout, engine and saved PID record from the same run. The handle checks
+that the box directory, live PID and start time match. A PID alone is
+insufficient. The runtime remains responsible for serializing box lifecycle
+changes. Keep the original handle alive to retain its launcher watchdog.
+Reconnecting by PID record does not transfer that watchdog.
+
+Cancelling `wait_exit()` leaves the process and its wait status alone. The
+shim's crash file supplies diagnostics but cannot identify a guest shutdown
+or reset, so process exit alone yields `Unknown`. Call `stop()` to terminate
+and reap the shim. A concurrent waiter does not hold the handler lock.
+Reconnected handlers check the original start time before each signal.
+A natural exit still allows cleanup. If the saved PID record cannot be
+verified before the cgroup sweep, `stop()` returns an error and can be retried.
+
+The [engine contracts](../../../../src/boxlite/src/vmm/contracts.rs) let an
+adapter consume its `VmInstance` on the execution thread. Before blocking,
+it can give `RunContext` an `Arc<dyn VmControl>` once. The shim can retain a
+clone for signals if its listener fails. A control-side `stop()` only requests
+shutdown. Process takeover may skip registration entirely. The current engines
+still use their existing entry points. Engine authors can implement individual
+`VmControl` methods. Every other method returns `VmmError::Unsupported`.
+
+`InstanceSpec::network()` distinguishes a configured backend, explicit disable
+and default selection. `hotplug_mib` requests extra boot capacity in MiB and
+defaults to zero. `VmHandle::start` rejects nonzero requests until the
+engines support them. Runtime memory targets are absolute MiB totals.
+Missing observations remain unknown. Static capabilities guide preparation.
+The host supports Native root disk growth on Linux x86-64 and directory
+registration with the `native` feature. Confirm growth against the returned
+byte count. Reconcile a lost registration reply by its original 16-byte ID.
+Only `Ok(None)` confirms absence. A missing or refused control socket returns
+`Unavailable`. The shim's mount errors preserve their original errno. Dynamic
+resource changes and full memory checkpoints return `Unsupported` until
+adapters implement them.
+
 ## Scope
 
 - **In scope:**
