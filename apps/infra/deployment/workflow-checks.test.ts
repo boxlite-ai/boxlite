@@ -310,6 +310,31 @@ test('the nix job reports without blocking the required conclusion', () => {
   }
 })
 
+test('E2E local retains the export unless shutdown and mount release succeed', () => {
+  const steps = workflow('e2e-local.yml').jobs['e2e-tests'].steps
+  const teardown = steps.find((step: any) => step.run?.includes('make test:e2e:down')).run
+  const script = `
+    make() { return "$STOP"; }
+    findmnt() { echo '/ ext4 /dev/root'; echo "$MOUNT"; return "$QUERY"; }
+    umount() { echo unmount; MOUNT="$AFTER"; return "$UNMOUNT"; }
+    docker() { echo remove; }
+    ${teardown}`
+  const mount = '/tmp/boxlite-filestore-local-ganesha nfs4 127.0.0.1:/boxlite'
+  const defaults = { STOP: '0', QUERY: '0', UNMOUNT: '0', MOUNT: mount, AFTER: '' }
+  for (const overrides of [{ STOP: '1' }, { QUERY: '1' }, { UNMOUNT: '1' }, { AFTER: mount },
+    { MOUNT: mount.replace('127.0.0.1', 'other') }, { MOUNT: mount.replace('/tmp/', '/other/') }]) {
+    const run = spawnSync('bash', ['-c', script], { encoding: 'utf8', env: { ...defaults, ...overrides } })
+    assert.notEqual(run.status, 0)
+    assert.doesNotMatch(run.stdout, /remove/)
+    if (overrides.STOP) assert.doesNotMatch(run.stdout, /unmount/)
+  }
+  for (const MOUNT of ['', mount]) {
+    const run = spawnSync('bash', ['-c', script], { encoding: 'utf8', env: { ...defaults, MOUNT } })
+    assert.equal(run.status, 0, run.stderr)
+    assert.equal(run.stdout, MOUNT ? 'unmount\nremove\n' : 'remove\n')
+  }
+})
+
 for (const event of ['push', 'pull_request']) {
   test(`E2E local includes Filestore dependencies on ${event}`, () => {
     const gate = workflow('e2e-local.yml').jobs['should-run']
@@ -319,6 +344,8 @@ for (const event of ['push', 'pull_request']) {
     for (const file of [
       'apps/infra-local/nfs/ganesha.conf',
       'apps/api/src/config/filestore-instances.ts',
+      'apps/api/src/box/utils/sanitize-error.util.ts',
+      'apps/runner/pkg/boxlite/client.go',
       'apps/runner/pkg/boxlite/volumes.go',
       'apps/e2e/cases/test_volumes.py',
       'apps/e2e/cases/test_filestore.py',
@@ -329,6 +356,10 @@ for (const event of ['push', 'pull_request']) {
     }
     assert.equal(acceptsFiles('e2e-local.yml', event, ['apps/e2e/cases/test_images.py']), false)
     assert.equal(selectsNfs('sdks/go/options.go'), false)
+    const workflowPath = '.github/workflows/e2e-local.yml'
+    assert.ok(acceptsFiles('e2e-local.yml', event, [workflowPath]))
+    assert.ok(selectsNfs(workflowPath))
+    assert.ok(filters.integration.some(pattern => matches(pattern, workflowPath)))
     assert.equal(filters.integration.some(pattern => matches(pattern, 'sdks/go/options.go')), true)
   })
 }

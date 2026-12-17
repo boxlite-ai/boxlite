@@ -66,8 +66,13 @@ The job requires at least five lifecycle and twenty distinct Filestore volume
 cases with no skips. The mixed-backend case mounts local RustFS through FUSE,
 not an AWS bucket. Each persistent VM reuses its installed `mount-s3` client.
 Only a VM missing the client downloads and verifies the pinned package.
-Cleanup stops the application stack and releases the NFS mount before removing
-the CI export. Manual dispatch defaults to the original `integration` suite.
+Only this step enables real Runner volume cleanup with a 10-second interval.
+The sharing case checks a single hard NFSv4.1 mount and a `0777` data directory,
+waits out that interval, then checks that destroying the last Box releases the
+mount before teardown. If stack shutdown, mount inspection or unmount fails,
+teardown retains the CI export. Failure uploads use only nextest and run logs;
+disk cleanup excludes Filestore and object-storage mount roots.
+Manual dispatch defaults to the original `integration` suite.
 
 ### Runner registration
 
@@ -250,7 +255,7 @@ gh workflow run e2e-local.yml
 | `e2e-tests` fails on low disk | Allowed cache eviction could not restore headroom | cleanup targets below 70% use and at least 50 GiB free before builds and after tests; inspect remaining usage or grow the disk |
 | `e2e-tests` hits its 50-minute timeout with every suite slower | box starts wait on a public registry: `boot_timing_profile` shows `stage_image_prepare` in seconds | Rust, CLI, Python and Node suites pull through a [local registry](../../../src/boxlite/tests/README.md#test_registries--the-local-registry); the C suite's `boxlite_simple_new` test still pulls from docker.io |
 | A pull request doesn't trigger the workflow | the `e2e-local` label is missing | a maintainer adds the label (it is the cost gate) |
-| A labeled fork PR doesn't re-run after a push | fork approval is per-commit | remove and re-add the `e2e-local` label to approve the new head |
+| A labeled fork PR doesn't run | automatic runs require a same-repository branch | review the changes and dispatch from a trusted branch |
 
 For an interactive session, dispatch the workflow with `debug: true`; on failure it opens a
 tmate SSH session and leaves the VM running. The next run reuses it; stop it from the GCP

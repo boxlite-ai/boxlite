@@ -53,13 +53,16 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import stat
 import time
 import uuid
+from pathlib import Path
 from typing import Any
 
 import pytest
 from conftest import (
     DEFAULT_IMAGE,
+    STAGE_IS_REMOTE,
     drain,
     e2e_box_name,
     wait_for_box_state,
@@ -79,7 +82,7 @@ def filestore_instance():
     """Create a probe volume and Box to verify instance lookup and runner mount."""
     candidate = os.environ.get("FILESTORE_E2E_INSTANCE")
     probe_volume_name = f"e2e-fs-probe-{uuid.uuid4().hex[:10]}"
-    probe_box_name = f"e2e-fs-probe-box-{uuid.uuid4().hex[:10]}"
+    probe_box_name = None
 
     volume_id = None
     try:
@@ -97,9 +100,11 @@ def filestore_instance():
         _skip_when_key_cannot_attach_volumes(status, body)
         if status in (200, 201) and body:
             volume_id = body.get("id")
-        check_filestore_create(status, body)
+        check_filestore_create(status, body, remote=STAGE_IS_REMOTE)
         candidate = body["instance"]
 
+        # Even a refused POST can persist a Box in ERROR state.
+        probe_box_name = f"e2e-fs-probe-box-{uuid.uuid4().hex[:10]}"
         status, body = _create_box_with_volume(volume_id, name=probe_box_name)
         _skip_when_key_cannot_attach_volumes(status, body)
 
@@ -172,12 +177,13 @@ def _delete_volume_by_id(volume_id: str, force: bool = False) -> None:
     )
 
 
-def _cleanup_probe(box_name: str, volume_id: str | None) -> None:
+def _cleanup_probe(box_name: str | None, volume_id: str | None) -> None:
     errors = []
-    try:
-        _delete_box_by_name(box_name)
-    except Exception as exc:
-        errors.append(f"box {box_name}: {exc}")
+    if box_name:
+        try:
+            _delete_box_by_name(box_name)
+        except Exception as exc:
+            errors.append(f"box {box_name}: {exc}")
     if volume_id:
         try:
             _delete_volume_by_id(volume_id, force=True)
@@ -337,6 +343,23 @@ async def test_filestore_volume_data_survives_stop_start(rt, filestore_instance)
         )
 
 
+LOCAL_MOUNT = Path('/tmp/boxlite-filestore-local-ganesha')
+
+
+def _runner_mount_id() -> str | None:
+    mounts = Path('/proc/self/mountinfo').read_text().splitlines()
+    assert mounts, 'empty mount table'
+    entries = [line for line in mounts if line.split()[4] == str(LOCAL_MOUNT)]
+    if not entries:
+        return None
+    assert len(entries) == 1, entries
+    mount, filesystem = entries[0].split(' - ')
+    kind, source, options = filesystem.split()
+    assert (kind, source) == ('nfs4', '127.0.0.1:/boxlite'), filesystem
+    assert {'vers=4.1', 'hard'} <= set(options.split(',')), options
+    return mount.split()[0]
+
+
 @pytest.mark.asyncio
 async def test_filestore_volume_shares_data_across_boxes(rt, filestore_instance):
     """Two boxes mounting the same volume see the same bytes.
@@ -352,6 +375,10 @@ async def test_filestore_volume_shares_data_across_boxes(rt, filestore_instance)
     volume_id = None
     box1_id = None
     box2_id = None
+    verify_reclaim = (
+        not STAGE_IS_REMOTE and os.getenv("FILESTORE_LOCAL_MOCK") == "true"
+        and os.getenv("VOLUME_CLEANUP_DRY_RUN") == "false"
+    )
 
     try:
         status, body = _create_filestore_volume(filestore_instance, name=volume_name)
@@ -364,6 +391,12 @@ async def test_filestore_volume_shares_data_across_boxes(rt, filestore_instance)
         assert 200 <= status < 300, f"box1 create failed: HTTP {status}: {body}"
         assert box1_id, f"box1 create response has no box_id: {body}"
         box1 = await rt.get(box1_id)
+        if verify_reclaim:
+            mount_id = _runner_mount_id()
+            assert mount_id, "Runner did not mount the local export"
+            data = (LOCAL_MOUNT / volume_id).stat()
+            assert stat.S_ISDIR(data.st_mode) and stat.S_IMODE(data.st_mode) == 0o777
+            assert os.statvfs(LOCAL_MOUNT).f_fsid != os.statvfs(LOCAL_MOUNT.parent).f_fsid
 
         payload = f"shared-e2e-{uuid.uuid4().hex[:8]}"
         await _exec_ok(box1, f"printf %s {payload} > {GUEST_PATH}/shared.txt")
@@ -373,6 +406,8 @@ async def test_filestore_volume_shares_data_across_boxes(rt, filestore_instance)
         assert 200 <= status < 300, f"box2 create failed: HTTP {status}: {body}"
         assert box2_id, f"box2 create response has no box_id: {body}"
         box2 = await rt.get(box2_id)
+        if verify_reclaim:
+            assert _runner_mount_id() == mount_id, "second Box replaced the mount"
 
         out = await _exec_ok(box2, f"cat {GUEST_PATH}/shared.txt")
         assert out.strip() == payload, (
@@ -394,6 +429,15 @@ async def test_filestore_volume_shares_data_across_boxes(rt, filestore_instance)
             box2, f"cd {GUEST_PATH} && printf more >> shared.txt && cat shared.txt"
         )
         assert out.strip() == payload + "more"
+        if verify_reclaim:
+            # Cleanup runs on destroy, not on a timer. Let the throttle expire first.
+            assert os.environ["VOLUME_CLEANUP_INTERVAL"] == "10s"
+            await asyncio.sleep(10)
+            assert _runner_mount_id() == mount_id, "mount lost while box2 was live"
+            await rt.remove(box2_id, force=True)
+            assert not await wait_until_unlisted(rt, [box2_id])
+            box2_id = box2_name = None
+            assert _runner_mount_id() is None, "Runner left an orphaned NFS mount"
     finally:
         await _cleanup_resources(
             rt,

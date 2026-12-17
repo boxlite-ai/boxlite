@@ -502,6 +502,10 @@ only honest probe). The gate's outcome decides the whole file:
   first is destroyed), and the lifecycle rules are pinned (in-use refusal →
   409, free removal → 204, force re-delete → 204).
 - **No configured cloud instance**: the module skips with the API refusal.
+- **Filestore disabled in the cloud**: lifecycle and mount cases skip only for
+  the API's Filestore-specific `501 unsupported` response. Other 501 responses
+  and local 501 responses fail. The probe deletes a Box only if it attempted
+  creation, including when the API persisted a Box but returned an error.
 
 An explicitly exported `FILESTORE_E2E_INSTANCE` only pins which name the
 gate probes; a missing or unknown instance skips the module the same way —

@@ -8,9 +8,15 @@ import pytest
 UNKNOWN_INSTANCE_MARKER = "unknown Filestore instance"
 
 
-def check_filestore_create(status: int, body: dict | None) -> None:
+def check_filestore_create(status: int, body: dict | None, *, remote: bool) -> None:
     local = os.getenv("FILESTORE_LOCAL_MOCK", "").strip() == "true"
     requested = os.getenv("FILESTORE_E2E_INSTANCE")
+    if (
+        remote and not local and status == 501 and isinstance(body, dict)
+        and body.get("code") == "unsupported"
+        and body.get("message") == "Filestore volumes are not supported in this deployment"
+    ):
+        pytest.skip(body["message"])
     if not local and status in (400, 503):
         detail = json.dumps(body)
         if (

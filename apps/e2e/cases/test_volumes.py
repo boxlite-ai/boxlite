@@ -21,6 +21,7 @@ from contextlib import asynccontextmanager, contextmanager
 import pytest
 from conftest import (
     DEFAULT_IMAGE,
+    STAGE_IS_REMOTE,
     drain,
     e2e_box_name,
     wait_for_box_state,
@@ -80,7 +81,7 @@ def _new_volume(*, filestore: bool, instance: str | None = None):
         pytest.skip("stage has no object storage configured for volumes")
     try:
         if filestore:
-            check_filestore_create(status, body)
+            check_filestore_create(status, body, remote=STAGE_IS_REMOTE)
         assert status in (200, 201) and body and body.get("id"), (
             f"volume create returned {status}: {body}"
         )

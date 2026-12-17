@@ -49,8 +49,10 @@ on:
       - 'apps/infra-local/nfs/**'
       - 'apps/api/src/**/*filestore*.ts'
       - 'apps/api/src/**/*volume*.ts'
+      - 'apps/api/src/box/utils/sanitize-error.util.ts'
       - 'apps/shared/filestore-instances.ts'
       - 'apps/runner/**/*volume*.go'
+      - 'apps/runner/pkg/boxlite/client.go'
       - 'apps/e2e/cases/test_volumes.py'
       - 'apps/e2e/cases/test_filestore.py'
       - 'apps/e2e/lib/filestore.py'
@@ -77,8 +79,10 @@ on:
       - 'apps/infra-local/nfs/**'
       - 'apps/api/src/**/*filestore*.ts'
       - 'apps/api/src/**/*volume*.ts'
+      - 'apps/api/src/box/utils/sanitize-error.util.ts'
       - 'apps/shared/filestore-instances.ts'
       - 'apps/runner/**/*volume*.go'
+      - 'apps/runner/pkg/boxlite/client.go'
       - 'apps/e2e/cases/test_volumes.py'
       - 'apps/e2e/cases/test_filestore.py'
       - 'apps/e2e/lib/filestore.py'
@@ -166,8 +170,10 @@ jobs:
               - 'apps/infra-local/nfs/**'
               - 'apps/api/src/**/*filestore*.ts'
               - 'apps/api/src/**/*volume*.ts'
+              - 'apps/api/src/box/utils/sanitize-error.util.ts'
               - 'apps/shared/filestore-instances.ts'
               - 'apps/runner/**/*volume*.go'
+              - 'apps/runner/pkg/boxlite/client.go'
               - 'apps/e2e/cases/test_volumes.py'
               - 'apps/e2e/cases/test_filestore.py'
               - 'apps/e2e/lib/filestore.py'
@@ -288,11 +294,12 @@ jobs:
       - name: Clean workspace (persistent runner)
         run: |
           # A terminated run can leave a hard NFS mount under /tmp.
-          if findmnt -rn -M /tmp/boxlite-filestore-local-ganesha >/dev/null; then
+          mounts=$(findmnt -rn -o TARGET)
+          if [[ -z "$mounts" || "$mounts" == *'/tmp/boxlite-filestore-'* || "$mounts" == *'/tmp/boxlite-volume-'* ]]; then
             echo '::error::Release the previous Filestore mount before cleaning the runner.'
             exit 1
           fi
-          rm -rf /tmp/boxlite-* 2>/dev/null || true
+          rm -rf --one-file-system /tmp/boxlite-* 2>/dev/null || true
           if [ -d "$GITHUB_WORKSPACE/.git" ]; then
             cd "$GITHUB_WORKSPACE"
             git clean -ffd 2>/dev/null || true
@@ -413,7 +420,9 @@ jobs:
           read_df
           under_pressure || exit 0
           for path in "$WORKSPACE/target/boxlite-test" "$TEMP_ROOT"/boxlite-* "$CACHE_HOME/.boxlite"; do
-            [[ "$path" == "$TEMP_ROOT/boxlite-rescue" ]] && continue
+            case "$path" in
+              "$TEMP_ROOT"/boxlite-rescue|"$TEMP_ROOT"/boxlite-filestore-*|"$TEMP_ROOT"/boxlite-volume-*) continue ;;
+            esac
             clear_cache "$path"
           done
           read_df
@@ -460,7 +469,9 @@ jobs:
           echo "::warning::Runner does not report nested KVM; nested_virtualization_can_create_kvm_vm will not run."
 
       - name: Run integration tests
+        id: integration
         if: needs.should-run.outputs.integration == 'true'
+        continue-on-error: ${{ needs.should-run.outputs.filestore == 'true' }}
         env:
           GH_RUN_ID: ${{ github.run_id }}
           GH_RUN_ATTEMPT: ${{ github.run_attempt }}
@@ -511,8 +522,11 @@ jobs:
         timeout-minutes: 40
         env:
           FILESTORE_LOCAL_MOCK: 'true'
+          FILESTORE_SUPPORTED: 'true'
           FILESTORE_INSTANCES: '[]'
           FILESTORE_E2E_INSTANCE: local-ganesha
+          VOLUME_CLEANUP_DRY_RUN: 'false'
+          VOLUME_CLEANUP_INTERVAL: 10s
         run: |
           set -euo pipefail
           source "$HOME/.cargo/env" 2>/dev/null || true
@@ -538,14 +552,23 @@ jobs:
         if: always() && steps.filestore.outcome != 'skipped' && steps.filestore.outcome != ''
         timeout-minutes: 4
         run: |
-          status=0
-          make test:e2e:down || status=$?
+          set -euo pipefail
+          make test:e2e:down
           root=/tmp/boxlite-filestore-local-ganesha
-          if findmnt -rn -M "$root" -t nfs4 -S 127.0.0.1:/boxlite >/dev/null; then
+          mounts=$(findmnt -rn -o TARGET,FSTYPE,SOURCE)
+          if [[ $'\n'"$mounts"$'\n' == *$'\n'"$root nfs4 127.0.0.1:/boxlite"$'\n'* ]]; then
             umount "$root"
+            mounts=$(findmnt -rn -o TARGET,FSTYPE,SOURCE)
+          fi
+          if [[ -z "$mounts" || "$mounts" == *"$root"* || "$mounts" == *'127.0.0.1:/boxlite'* ]]; then
+            echo '::error::Cannot confirm NFS release; retaining the CI export.'
+            exit 1
           fi
           docker compose -p boxlite-ci-nfs -f apps/infra-local/nfs/compose.yaml down -v
-          exit "$status"
+
+      - name: Preserve integration failure after running both suites
+        if: always() && steps.integration.outcome == 'failure'
+        run: exit 1
 
       - name: Upload test logs on failure or cancellation
         # `failure()` alone misses cancelled jobs (concurrency cancellation,
@@ -557,8 +580,6 @@ jobs:
           name: e2e-local-logs-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             target/nextest/
-            /tmp/boxlite-*/
-            !/tmp/boxlite-rescue/
             /var/log/boxlite-ci/${{ github.run_id }}-${{ github.run_attempt }}/
           retention-days: 7
           if-no-files-found: ignore
