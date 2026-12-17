@@ -51,6 +51,44 @@ fn bare(backend: MockVm, count: u8) -> Vm<MockVm> {
     .unwrap()
 }
 
+#[test]
+fn pause_uses_the_attached_worker_ids_after_resize_joins() {
+    use crate::mock_vm::{CpuOperation, CpuPause};
+
+    let (retirement, entered, release) = CpuPause::new(2, CpuOperation::ObservePark);
+    let backend = MockVm::new().with_cpu_pause(retirement);
+    let entries = backend.entries();
+    let mut vm = bare(backend, 4);
+    let lifecycle = Arc::clone(vm.lifecycle());
+    let exit = run_with_control(&mut vm, move |control| {
+        wait_until(|| entries.lock().unwrap().contains(&0));
+        assert_eq!(control.set_online_vcpus(4).unwrap(), 4);
+        control.request_pause().unwrap();
+        control.wait_paused(WAIT).unwrap();
+        assert_eq!(lifecycle.state().acknowledgements, 0b1111);
+        assert!(matches!(
+            control.set_online_vcpus(2),
+            Err(Error::VmNotRunning)
+        ));
+        control.resume().unwrap();
+
+        thread::scope(|scope| {
+            let shrink = scope.spawn(|| control.set_online_vcpus(2));
+            entered.recv_timeout(WAIT).unwrap();
+            let pause = control.request_pause();
+            let pending = control.wait_paused(Duration::ZERO);
+            release.send(()).unwrap();
+            assert_eq!(shrink.join().unwrap().unwrap(), 2);
+            pause.unwrap();
+            assert_error(pending, "wait_paused", ControlReason::DeadlineTimeout);
+            control.wait_paused(WAIT).unwrap();
+            assert_eq!(lifecycle.state().acknowledgements, 0b0011);
+        });
+        control.resume().unwrap();
+    });
+    assert_eq!(exit.unwrap(), VmExit::StopRequested);
+}
+
 pub(super) fn wait_until(mut ready: impl FnMut() -> bool) {
     let start = Instant::now();
     while !ready() {

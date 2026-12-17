@@ -963,6 +963,17 @@ handle. `Lifecycle` owns the startup barrier. The VM can already report
 readiness separately. If CPU 1 fails setup, CPU 0 exits
 without entering the guest.
 
+## vCPU scaling
+
+On x86_64, offline the highest-numbered guest CPUs before reducing the host
+grant with `VmControl::set_online_vcpus`. A reduction from four workers to
+two retires CPU 3 and then CPU 2. Each completes pending I/O and detaches
+before the driver joins it and retains the detached vCPU.
+
+A pause waits for a pending reduction, then counts only attached workers.
+Snapshot export requires the full grant. A reduction cannot be reversed
+within this VM.
+
 ## Long-mode entry
 
 On Linux x86_64, `boot::entry::long_mode_entry(ram, entry, boot_params, plan)`
