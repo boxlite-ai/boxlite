@@ -142,11 +142,13 @@ fn vm_contract_stop_distinguishes_reused_pid_from_exit_before_signal() {
     let start = crate::util::process_start_time(child.id()).unwrap();
     let mut handler = ShimHandler::from_pid(child.id(), crate::BoxIDMint::mint());
     assert!(matches!(
-        handler.graceful_stop(Some(start.wrapping_add(1))),
+        handler.graceful_stop(Some(start.wrapping_add(1)), Duration::from_secs(2)),
         Err(BoxliteError::InvalidState(_))
     ));
     assert!(child.wait().unwrap().success());
-    handler.graceful_stop(Some(start)).unwrap();
+    handler
+        .graceful_stop(Some(start), Duration::from_secs(2))
+        .unwrap();
 }
 
 #[test]

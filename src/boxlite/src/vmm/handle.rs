@@ -37,7 +37,33 @@ struct RunningVm {
 
 /// Shared host access to one generation of a shim process.
 #[derive(Clone)]
-pub struct VmHandle(Arc<RunningVm>);
+pub struct VmHandle {
+    run: Arc<RunningVm>,
+}
+
+impl VmmHandler for VmHandle {
+    fn vm_handle(&self, _session: &crate::GuestSession) -> Option<VmHandle> {
+        Some(self.clone())
+    }
+
+    fn pid(&self) -> u32 {
+        VmHandle::pid(self)
+    }
+
+    fn is_running(&self) -> bool {
+        self.run.identity.verify().is_ok()
+    }
+
+    fn metrics(&self) -> boxlite_shared::BoxliteResult<VmmMetrics> {
+        let handler = self.handler()?;
+        self.run.identity.verify()?;
+        handler.metrics()
+    }
+
+    fn stop(&mut self) -> boxlite_shared::BoxliteResult<()> {
+        self.stop_with_timeout(Duration::from_secs(2))
+    }
+}
 
 impl VmHandle {
     pub fn engine_capabilities(kind: VmmKind) -> EngineCapabilities {
@@ -46,56 +72,54 @@ impl VmHandle {
 
     pub async fn reconnect(identity: VmIdentity) -> VmmResult<Self> {
         identity.verify()?;
+        tracing::debug!(pid = identity.process.pid, "VmHandle reconnected");
         let handler = ShimHandler::from_pid(identity.process.pid, identity.box_id.clone());
         Ok(Self::new(identity, handler))
     }
 
     pub(in crate::vmm) fn new(identity: VmIdentity, handler: ShimHandler) -> Self {
-        Self(Arc::new(RunningVm {
-            identity,
-            handler: Mutex::new(handler),
-        }))
+        Self {
+            run: Arc::new(RunningVm {
+                identity,
+                handler: Mutex::new(handler),
+            }),
+        }
     }
 
     pub fn pid(&self) -> u32 {
-        self.0.identity.process.pid
+        self.run.identity.process.pid
     }
 
-    async fn with_handler<T: Send + 'static>(
-        &self,
-        f: impl FnOnce(&mut ShimHandler, &VmIdentity) -> boxlite_shared::BoxliteResult<T>
-        + Send
-        + 'static,
-    ) -> VmmResult<T> {
-        let vm = self.0.clone();
-        spawn_blocking(move || {
-            let mut handler = vm
-                .handler
-                .lock()
-                .map_err(|_| io::Error::other("shim lock poisoned"))?;
-            Ok(f(&mut handler, &vm.identity)?)
-        })
-        .await?
+    fn handler(&self) -> boxlite_shared::BoxliteResult<std::sync::MutexGuard<'_, ShimHandler>> {
+        self.run
+            .handler
+            .lock()
+            .map_err(|_| io::Error::other("shim lock poisoned").into())
     }
 
     pub async fn metrics(&self) -> VmmResult<VmmMetrics> {
-        self.with_handler(|handler, id| {
-            id.verify()?;
-            handler.metrics()
-        })
-        .await
+        let vm = self.clone();
+        Ok(spawn_blocking(move || VmmHandler::metrics(&vm)).await??)
     }
 
     /// Observing exit leaves the child's wait status for the stop owner.
     pub async fn wait_exit(&self) -> VmmResult<VmExitReason> {
-        ProcessMonitor::from_record(self.0.identity.process)
+        ProcessMonitor::from_record(self.run.identity.process)
             .observe_exit()
             .await;
         Ok(VmExitReason::Unknown)
     }
 
+    /// Terminate and reap the recorded launcher.
     pub async fn stop(&self) -> VmmResult<()> {
-        self.with_handler(ShimHandler::stop_run).await
+        let vm = self.clone();
+        Ok(spawn_blocking(move || vm.stop_with_timeout(Duration::from_secs(2))).await??)
+    }
+
+    /// Stop on the calling thread, allowing `timeout` for a graceful exit.
+    pub(crate) fn stop_with_timeout(&self, timeout: Duration) -> boxlite_shared::BoxliteResult<()> {
+        tracing::debug!(pid = self.pid(), "VmHandle stopping shim");
+        self.handler()?.stop_run(&self.run.identity, timeout)
     }
 
     pub async fn pause(&self, _timeout: Duration) -> VmmResult<()> {
@@ -185,7 +209,7 @@ mod devices {
             directory: Option<File>,
             timeout: Duration,
         ) -> VmmResult<ControlReply> {
-            let vm = self.0.clone();
+            let vm = self.run.clone();
             spawn_blocking(move || {
                 let id = &vm.identity;
                 if id.engine != VmmKind::Native {

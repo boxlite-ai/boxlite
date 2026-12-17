@@ -373,3 +373,87 @@ async fn vm_contract_device_roundtrip() {
     unsupported(vm.list_mounts().await);
     layout.cleanup().unwrap();
 }
+
+#[tokio::test]
+async fn vm_contract_handler_adapter_stops_the_recorded_run_synchronously() {
+    use crate::vmm::controller::VmmHandler;
+
+    let (dir, id, layout) = test_layout();
+    let mut child = std::process::Command::new("cat")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let process = PidRecord {
+        pid: child.id(),
+        start_time: crate::util::process_start_time(child.id()),
+    };
+    let vm = reconnect_process(id, &layout, VmmKind::Libkrun, process).await;
+    let session = crate::GuestSession::new(boxlite_shared::BoxTransport::Unix {
+        socket_path: dir.path().join("guest.sock"),
+    });
+    let mut handler: Box<dyn VmmHandler> = Box::new(vm.clone());
+    let shared = handler.vm_handle(&session).unwrap();
+    assert_eq!(shared.pid(), vm.pid());
+    assert!(shared.is_running());
+    assert!(handler.metrics().unwrap().memory_bytes.is_some());
+
+    // A changed record names another run, which stop must leave alone.
+    let pid_path = layout.pid_file_path();
+    let original = std::fs::read(&pid_path).unwrap();
+    let replaced = PidRecord {
+        start_time: process.start_time.map(|start| start.wrapping_add(1)),
+        ..process
+    };
+    let mut buf = [0; 128];
+    let len = replaced.encode(&mut buf);
+    std::fs::write(&pid_path, &buf[..len]).unwrap();
+    assert!(!shared.is_running());
+    assert!(matches!(
+        shared.stop_with_timeout(Duration::from_secs(2)),
+        Err(boxlite_shared::BoxliteError::InvalidState(_))
+    ));
+    assert!(matches!(
+        handler.stop(),
+        Err(boxlite_shared::BoxliteError::InvalidState(_))
+    ));
+    assert!(crate::util::is_process_alive(process.pid));
+
+    std::fs::write(&pid_path, original).unwrap();
+    handler.stop().unwrap();
+    handler.stop().unwrap();
+    assert_eq!(child.wait().unwrap_err().raw_os_error(), Some(libc::ECHILD));
+    assert!(!shared.is_running());
+    vm.stop().await.unwrap();
+    layout.cleanup().unwrap();
+}
+
+#[tokio::test]
+async fn concurrent_stop_escalates_and_reaps_once_when_launcher_ignores_term() {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+
+    let (_dir, id, layout) = test_layout();
+    // Keep stdin open until stop completes. Dropping the test child closes it on panic.
+    let mut child = Command::new("sh")
+        .args(["-c", "trap '' TERM; printf R; exec cat"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut ready = [0];
+    child.stdout.take().unwrap().read_exact(&mut ready).unwrap();
+    assert_eq!(ready, *b"R");
+    let process = PidRecord {
+        pid: child.id(),
+        start_time: crate::util::process_start_time(child.id()),
+    };
+    let vm = reconnect_process(id, &layout, VmmKind::Libkrun, process).await;
+    let other = vm.clone();
+    let start = std::time::Instant::now();
+    let (first, second) = tokio::join!(vm.stop(), other.stop());
+    first.unwrap();
+    second.unwrap();
+    assert!(start.elapsed() >= Duration::from_secs(2));
+    assert_eq!(child.wait().unwrap_err().raw_os_error(), Some(libc::ECHILD));
+    layout.cleanup().unwrap();
+}

@@ -54,6 +54,11 @@ insufficient. The runtime remains responsible for serializing box lifecycle
 changes. Keep the original handle alive to retain its launcher watchdog.
 Reconnecting by PID record does not transfer that watchdog.
 
+A `VmmHandler` can hold a `VmHandle` while callers migrate. Synchronous
+cleanup and async `stop()` share the same launcher lock and reap the child
+once. The launcher timeout bounds the wait after SIGTERM before escalation
+to SIGKILL. It does not limit how long another caller can hold the lock.
+
 Cancelling `wait_exit()` leaves the process and its wait status alone. The
 shim's crash file supplies diagnostics but cannot identify a guest shutdown
 or reset, so process exit alone yields `Unknown`. Call `stop()` to terminate

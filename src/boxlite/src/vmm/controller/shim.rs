@@ -87,7 +87,11 @@ impl ShimHandler {
         }
     }
 
-    pub(in crate::vmm) fn stop_run(&mut self, run: &VmIdentity) -> BoxliteResult<()> {
+    pub(in crate::vmm) fn stop_run(
+        &mut self,
+        run: &VmIdentity,
+        timeout: Duration,
+    ) -> BoxliteResult<()> {
         if self.stopped {
             return Ok(());
         }
@@ -99,7 +103,7 @@ impl ShimHandler {
             Ok(())
         };
         check_record()?;
-        self.graceful_stop(run.process.start_time)?;
+        self.graceful_stop(run.process.start_time, timeout)?;
         check_record()?;
         crate::jailer::reap_box(&self.box_id);
         self.stopped = true;
@@ -111,12 +115,10 @@ impl ShimHandler {
     /// Signals only `self.pid` (the outer launcher). The full process-tree
     /// sweep happens in `stop()` after this returns — see the comment there for
     /// why the order matters (libkrun must flush before the hard cgroup kill).
-    fn graceful_stop(&mut self, start_time: Option<u64>) -> BoxliteResult<()> {
+    fn graceful_stop(&mut self, start_time: Option<u64>, timeout: Duration) -> BoxliteResult<()> {
         // Graceful shutdown: SIGTERM first, wait, then SIGKILL if needed.
         // This gives libkrun time to flush its virtio-blk buffers to disk,
         // preventing qcow2 corruption.
-        let timeout = Duration::from_secs(2);
-
         if self.stopped {
             return Ok(());
         }
@@ -221,7 +223,7 @@ impl VmmHandlerTrait for ShimHandler {
         // by id — *after* graceful shutdown, so libkrun can flush its virtio-blk
         // buffers first (a cgroup kill is a hard kill; reaping mid-flush risks
         // qcow2 corruption). Best-effort and idempotent.
-        let result = self.graceful_stop(None);
+        let result = self.graceful_stop(None, Duration::from_secs(2));
         self.stopped = result.is_ok();
         crate::jailer::reap_box(&self.box_id);
         result
@@ -450,6 +452,7 @@ impl VmHandle {
             tokio::task::spawn_blocking(move || handler.stop()).await??;
             return Err(error.into());
         }
+        tracing::debug!(pid, "VmHandle started shim");
         Ok(Self::new(identity, handler))
     }
 }

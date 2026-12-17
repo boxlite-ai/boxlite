@@ -58,6 +58,17 @@ impl EngineCapabilities {
     }
 }
 
+impl From<VmmError> for boxlite_shared::BoxliteError {
+    fn from(error: VmmError) -> Self {
+        match error {
+            VmmError::Runtime(err) => err,
+            VmmError::Unsupported(reason) => Self::Unsupported(reason.into()),
+            VmmError::Io(err) | VmmError::Unavailable(err) => err.into(),
+            VmmError::Worker(err) => Self::Internal(err.to_string()),
+        }
+    }
+}
+
 pub type VmmResult<T> = Result<T, VmmError>;
 
 #[derive(Debug, thiserror::Error)]
@@ -118,7 +129,7 @@ pub struct VcpuStatus {
 /// An exclusive staging directory allocated by the host for one export.
 pub struct CheckpointTarget(pub PathBuf);
 
-/// Shared across the shim's control and signal threads. Stop submits a request.
+/// Shared across the shim's control and signal threads.
 /// Each operation returns `Unsupported` unless the engine implements it.
 pub trait VmControl: Send + Sync {
     fn status(&self) -> VmmResult<VmStatus> {
@@ -133,6 +144,7 @@ pub trait VmControl: Send + Sync {
         Err(VmmError::Unsupported("resume"))
     }
 
+    /// Success acknowledges a shutdown request. The host still owns process exit and reaping.
     fn stop(&self) -> VmmResult<()> {
         Err(VmmError::Unsupported("stop"))
     }
