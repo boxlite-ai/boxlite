@@ -63,7 +63,9 @@ The VM starts [Ganesha](../../../apps/infra-local/README.md#standalone-nfs)
 on loopback, checks NFSv4.1 reads and writes across a remount, then runs the
 [local API and Runner tests](../../../apps/e2e/README.md#local-nfs-ganesha).
 The job requires at least five lifecycle and twenty distinct Filestore volume
-cases with no skips. The mixed-backend case also uses the local S3 service.
+cases with no skips. The mixed-backend case mounts local RustFS through FUSE,
+not an AWS bucket. Each persistent VM reuses its installed `mount-s3` client.
+Only a VM missing the client downloads and verifies the pinned package.
 Cleanup stops the application stack and releases the NFS mount before removing
 the CI export. Manual dispatch defaults to the original `integration` suite.
 

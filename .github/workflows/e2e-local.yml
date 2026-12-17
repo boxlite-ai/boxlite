@@ -485,10 +485,22 @@ jobs:
       - name: Prepare local Filestore dependencies
         if: needs.should-run.outputs.filestore == 'true'
         run: |
+          set -euo pipefail
           packages=(nfs-common postgresql-client redis-tools)
           command -v docker >/dev/null || packages+=(docker.io)
           docker compose version >/dev/null 2>&1 || packages+=(docker-compose-v2)
+          # The mixed volume case mounts local RustFS through FUSE.
+          command -v fusermount3 >/dev/null || packages+=(fuse3)
+          if ! command -v mount-s3 >/dev/null; then
+            deb="$RUNNER_TEMP/mount-s3.deb"
+            curl -fsSL --retry 2 --max-time 60 -o "$deb" \
+              https://s3.amazonaws.com/mountpoint-s3-release/1.20.0/x86_64/mount-s3-1.20.0-x86_64.deb
+            echo "090a767c34889a1fe9f8a10f009745ead4129707890725625a50d3254136cc36  $deb" | sha256sum --check
+            packages+=("$deb")
+          fi
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${packages[@]}"
+          mount-s3 --version
+          [[ -r /dev/fuse && -w /dev/fuse ]] || { echo '::error::Runner needs read/write access to /dev/fuse'; exit 1; }
           systemctl start docker
           docker compose version
           corepack enable
