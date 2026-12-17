@@ -115,20 +115,19 @@ fn vm_contract_libkrun_listener_rejects_native_devices() {
         Some(Arc::new(Devices::default()))
     })
     .unwrap();
-    for op in [
-        ControlOp::ResizeDisk {
-            block_id: "vda".into(),
-            bytes: 4096,
-        },
-        #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
-        ControlOp::ListMounts,
-    ] {
+    let assert_unsupported = |op| {
         let result = vmm_socket::exchange(&path, op, None, WAIT).unwrap();
         assert!(matches!(
             result,
             Err(vmm_socket::ControlError::Unsupported(_))
         ));
-    }
+    };
+    assert_unsupported(ControlOp::ResizeDisk {
+        block_id: "vda".into(),
+        bytes: 4096,
+    });
+    #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
+    assert_unsupported(ControlOp::ListMounts);
 }
 
 #[test]
