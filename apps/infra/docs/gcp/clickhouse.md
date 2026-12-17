@@ -89,3 +89,30 @@ recognized diagnostic excerpts. A console line beginning with a tracing timestam
 and severity may appear as a separate record and lose the surrounding excerpt's mask.
 Inspect the local fallback count at `127.0.0.1:9464/metrics` and compare real
 multiline records with the original files before expanding a rollout.
+
+### Run the diagnostic log E2E tests
+
+Run `make test:e2e:runner-logs` on a Linux development host with writable
+`/dev/kvm`, a systemd user session, Node.js 22 and npm. Put these executables
+on `PATH` using absolute directories.
+
+- `boxlite-runner` with its bundled runtime and shim (tested with v0.17.0)
+- `otelcol-contrib` v0.144.0 and `clickhouse` 25.8
+- `boxlite-otel-collector` built from this checkout using
+  `apps/otel-collector/builder-config.yaml`
+
+The tests pull `docker.io/library/alpine:3.21`. To use a mirror, set
+`RUNNER_LOG_IMAGE` to a tagged Alpine image and, for a local HTTP registry,
+set `INSECURE_REGISTRIES` to its host and port. The mirror must reject unknown
+tags so the failed pull produces a real runtime error.
+
+The first case starts a Box and checks its metrics, then requests a missing tag.
+It compares local timestamps and severities against the internal table and checks
+the ordinary table separately. The second case keeps the central Collector
+offline, waits for queue admission, kills the reader and moves the source files
+out of its globs. Only the persistent queue can supply the records after restart.
+
+Both cases start the reader before Runner and allow the initial scan to finish.
+Records written before that scan can be skipped by `start_at: end`. These tests
+use temporary local services and do not check cloud rollout ordering, tenant
+credentials or ClickStack permissions.

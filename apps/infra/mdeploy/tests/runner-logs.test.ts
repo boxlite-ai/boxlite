@@ -1,0 +1,242 @@
+import assert from 'node:assert/strict'
+import { spawn, type ChildProcess } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import { once } from 'node:events'
+import { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:net'
+import { tmpdir } from 'node:os'
+import { fileURLToPath } from 'node:url'
+import { join } from 'node:path'
+import test, { type TestContext } from 'node:test'
+import { setTimeout as delay } from 'node:timers/promises'
+import { load } from 'js-yaml'
+import { clickHouseStartupScript } from '../stack/providers/gcp/clickhouse.ts'
+import { runnerLogConfig } from '../stack/runner-log-config.ts'
+
+const host = '127.0.0.1'
+const collector = new URL('../../../otel-collector/', import.meta.url)
+
+async function ports(count: number) {
+  const servers = Array.from({ length: count }, () => createServer())
+  try {
+    return await Promise.all(servers.map(async server => {
+      server.listen(0, host)
+      await once(server, 'listening')
+      const address = server.address()
+      assert(address && typeof address !== 'string')
+      return address.port
+    }))
+  } finally {
+    for (const server of servers) server.close()
+  }
+}
+
+async function eventually(label: string, check: () => Promise<boolean>) {
+  for (let attempt = 0; attempt < 120; attempt++) {
+    if (await check()) return
+    await delay(200)
+  }
+  assert.fail('Timed out waiting for ' + label)
+}
+
+async function stop(child: ChildProcess, signal: NodeJS.Signals = 'SIGTERM') {
+  if (child.exitCode !== null || child.signalCode !== null) return
+  const exit = once(child, 'exit')
+  child.kill(signal)
+  const timeout = setTimeout(() => child.kill('SIGKILL'), 5000)
+  try { await exit } finally { clearTimeout(timeout) }
+}
+
+function services(t: TestContext, dir: string) {
+  const children: ChildProcess[] = []
+  t.after(async () => {
+    for (const child of children.reverse()) await stop(child)
+    rmSync(dir, { recursive: true, force: true })
+  })
+  return async (command: string, args: string[], env: NodeJS.ProcessEnv, probe: string) => {
+    const fd = openSync(join(dir, command + '.log'), 'a')
+    const child = spawn(command, args, { cwd: dir, env: { PATH: process.env.PATH, ...env }, stdio: ['ignore', fd, fd] })
+    closeSync(fd)
+    await once(child, 'spawn')
+    children.push(child)
+    await eventually(command, async () => {
+      assert(child.exitCode === null && !child.signalCode, command + ' exited during startup')
+      const response = await fetch(probe, { signal: AbortSignal.timeout(1000) }).catch(() => undefined)
+      await response?.body?.cancel()
+      return response?.ok ?? false
+    })
+    return child
+  }
+}
+
+function logTables() {
+  const script = clickHouseStartupScript({
+    database: 'otel', writerUsername: 'otel_writer', readerUsername: 'otel_reader',
+    adminRef: 'admin', writerRef: 'writer', readerRef: 'reader',
+  })
+  const encoded = /printf '%s' '([A-Za-z0-9+/=]+)' \| base64 -d/.exec(script)![1]
+  const schema = Buffer.from(encoded, 'base64').toString()
+  const tables = schema.match(/CREATE TABLE IF NOT EXISTS `otel`\.`otel_(?:internal_)?logs`[^;]+;/g)
+  assert.equal(tables?.length, 2)
+  return tables!
+}
+
+async function startPipeline(t: TestContext, offline: boolean) {
+  const [db, otlp, health, grpc, metrics, api, stats] = await ports(7)
+  const dir = mkdtempSync(join(tmpdir(), 'runner-logs-'))
+  const launch = services(t, dir)
+  const password = randomUUID()
+  const endpoint = 'http://' + host + ':' + otlp
+  const database = 'http://' + host + ':' + db
+  const runner = 'http://' + host + ':' + api
+  const home = join(dir, 'home')
+  mkdirSync(join(home, 'logs'), { recursive: true })
+  mkdirSync(join(dir, 'state'))
+  writeFileSync(join(dir, 'db.xml'), `<clickhouse>
+    <listen_host>${host}</listen_host><http_port>${db}</http_port>
+    <path>./data/</path><tmp_path>./tmp/</tmp_path>
+    <users><default><password>${password}</password><networks><ip>${host}</ip></networks>
+    <profile>default</profile><quota>default</quota></default></users>
+    <profiles><default/></profiles><quotas><default/></quotas></clickhouse>`)
+  await launch('clickhouse', ['server', '--config-file', 'db.xml'], { CLICKHOUSE_WATCHDOG_ENABLE: '0' }, database + '/ping')
+  async function sql(body: string) {
+    const response = await fetch(database, { method: 'POST', body, signal: AbortSignal.timeout(5000),
+      headers: { 'X-ClickHouse-User': 'default', 'X-ClickHouse-Key': password } })
+    assert.equal(response.status, 200, 'ClickHouse query failed: ' + body)
+    return (await response.text()).trim()
+  }
+  for (const query of ['CREATE DATABASE otel', ...logTables()]) await sql(query)
+
+  const base = load(readFileSync(new URL('config.yaml', collector), 'utf8')) as any
+  base.receivers.otlp.protocols.http.endpoint = host + ':' + otlp
+  base.extensions.healthcheckv2.http.endpoint = host + ':' + health
+  base.extensions.healthcheckv2.grpc.endpoint = host + ':' + grpc
+  delete base.exporters.boxlite_exporter.redis
+  base.service.telemetry = { metrics: { level: 'none' } }
+  writeFileSync(join(dir, 'base.yaml'), JSON.stringify(base))
+  const startCenter = () => launch('boxlite-otel-collector',
+    ['--config', 'base.yaml', '--config', fileURLToPath(new URL('internal-logs.yaml', collector))],
+    { CLICKHOUSE_ENDPOINT: database, CLICKHOUSE_USERNAME: 'default', CLICKHOUSE_PASSWORD: password,
+      BOXLITE_API_URL: 'http://127.0.0.1:1/api' }, 'http://' + host + ':' + health + '/health/status')
+  if (!offline) await startCenter()
+
+  const config = JSON.parse(runnerLogConfig())
+  config.exporters.prometheus.endpoint = host + ':' + metrics
+  config.service.telemetry = { metrics: { readers: [
+    { pull: { exporter: { prometheus: { host, port: stats } } } },
+  ] } }
+  writeFileSync(join(dir, 'reader.json'), JSON.stringify(config))
+  const startReader = () => launch('otelcol-contrib',
+    ['--config', 'reader.json', '--feature-gates=+stanza.synchronousLogEmitter'],
+    { RUNNER_HOME: home, STATE_DIRECTORY: join(dir, 'state'), RUNNER_NAME: 'test-host', OTLP_ENDPOINT: endpoint },
+    'http://' + host + ':' + metrics + '/metrics')
+  const reader = await startReader()
+  // The metrics server opens before filelog's first 200 ms poll. That poll skips existing bytes.
+  await delay(1000)
+  return { home, api, runner, launch, endpoint, sql, reader, startCenter, startReader, dir, stats }
+}
+
+type Pipeline = Awaited<ReturnType<typeof startPipeline>>
+
+async function startRunner({ home, api, runner, launch, endpoint }: Pipeline) {
+  const token = randomUUID()
+  await launch('boxlite-runner', [], {
+    BOXLITE_HOME_DIR: home, API_PORT: String(api), API_VERSION: '1', BOXLITE_RUNNER_TOKEN: token,
+    BOXLITE_API_URL: 'http://127.0.0.1:1', RUNNER_DOMAIN: 'localhost', INTER_BOX_NETWORK_ENABLED: 'false',
+    OTEL_LOGGING_ENABLED: 'true', OTEL_EXPORTER_OTLP_ENDPOINT: endpoint, RUST_LOG: 'info',
+    INSECURE_REGISTRIES: process.env.INSECURE_REGISTRIES,
+  }, runner + '/')
+  async function request(path: string, body?: object) {
+    const response = await fetch(runner + path, {
+      headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+      method: body ? 'POST' : 'GET', body: JSON.stringify(body), signal: AbortSignal.timeout(45000),
+    })
+    await response.body?.cancel()
+    return response.status
+  }
+  const image = process.env.RUNNER_LOG_IMAGE || 'docker.io/library/alpine:3.21'
+  const create = (id: string, image: string) => request('/boxes', {
+    id, image, cpuQuota: 1, memoryQuota: 0.5, storageQuota: 2, osUser: 'root', outboundEnabled: false, skipStart: false,
+  })
+  return { request, create, image }
+}
+
+function localRecords(home: string, runtimeId: string) {
+  return [join(home, 'logs'), join(home, 'boxes', runtimeId, 'logs')].map((path, i) => {
+    const prefix = i ? 'boxlite-shim.log' : 'boxlite.log'
+    const file = join(path, readdirSync(path).find(f => f.startsWith(prefix))!)
+    const records = readFileSync(file, 'utf8').match(/^\d{4}-\d\d-\d\dT\S+\s+\w+/gm)
+    assert(records?.length, 'no local records in ' + prefix)
+    const service = i ? 'boxlite-shim' : 'boxlite-runtime'
+    const keys = records.map(record => {
+      const [timestamp, severity] = record.split(/\s+/)
+      return [service, timestamp, severity].join('\t')
+    })
+    return { file, count: records.length, keys }
+  })
+}
+
+type Records = ReturnType<typeof localRecords>
+const internal = 'otel.otel_internal_logs'
+
+async function recover({ dir, stats, sql, reader, startCenter, startReader }: Pipeline, files: Records) {
+  await eventually('OTLP retry', async () => readFileSync(join(dir, 'otelcol-contrib.log'), 'utf8').includes('Will retry'))
+  await eventually('all local records accepted', async () => {
+    const text = await (await fetch('http://' + host + ':' + stats + '/metrics')).text()
+    const accepted = text.split('\n').filter(line => line.startsWith('otelcol_receiver_accepted_log_records'))
+    return accepted.reduce((sum, line) => sum + Number(line.split(' ').at(-1)), 0) === files[0].count + files[1].count
+  })
+  assert.equal(await sql('SELECT count() FROM ' + internal), '0')
+  await stop(reader, 'SIGKILL')
+  // Ensure the restarted reader can only recover these records from its durable queue.
+  for (const { file } of files) renameSync(file, file + '.hidden')
+  await startCenter()
+  await startReader()
+}
+
+async function verify({ sql }: Pipeline, files: Records, runtimeId: string, missing: string, offline: boolean) {
+  const counts = `SELECT countIf(ServiceName='boxlite-runtime'), countIf(ServiceName='boxlite-shim') FROM ${internal}`
+  const expected = files.map(f => f.count).join('\t')
+  await eventually('runtime and shim counts ' + expected, async () => {
+    const actual = await sql(counts)
+    return actual === expected
+  })
+  const received = await sql(`SELECT ServiceName, formatDateTime(Timestamp, '%Y-%m-%dT%H:%i:%S.%fZ', 'UTC'),
+    SeverityText FROM ${internal}`)
+  assert.deepEqual(received.split('\n').sort(), files.flatMap(f => f.keys).sort())
+  assert.equal(await sql(`SELECT count() FROM ${internal} WHERE ResourceAttributes['host.name'] != 'test-host'
+    OR ServiceName NOT IN ('boxlite-runtime','boxlite-shim')
+    OR (ServiceName='boxlite-shim' AND LogAttributes['runtime_id'] != '${runtimeId}')`), '0')
+  assert(Number(await sql(`SELECT count() FROM ${internal} WHERE SeverityText='ERROR' AND position(Body, '${missing}') > 0`)) > 0)
+  if (!offline) await eventually('ordinary Runner logs', async () =>
+    Number(await sql("SELECT count() FROM otel.otel_logs WHERE ServiceName='boxlite-runner'")) > 0)
+  assert.equal(await sql("SELECT count() FROM otel.otel_logs WHERE ServiceName IN ('boxlite-runtime','boxlite-shim')"), '0')
+}
+
+async function run(t: TestContext, offline: boolean) {
+  const pipeline = await startPipeline(t, offline)
+  const { home } = pipeline
+  const { request, create, image } = await startRunner(pipeline)
+  const id = 'test-' + randomUUID().slice(0, 8)
+  const missing = 'missing-' + randomUUID().slice(0, 8)
+  assert.equal(await create(id, image), 201)
+  try {
+    assert.equal(await request('/v1/boxes/' + id + '/metrics'), 200)
+    const boxes = readdirSync(join(home, 'boxes'))
+    assert.equal(boxes.length, 1)
+    const [runtimeId] = boxes
+    assert.match(runtimeId, /^[\w-]+$/)
+    assert.equal(await create(missing, image.replace(/:[^/:]+$/, '') + ':' + missing), 500)
+    await request('/boxes/' + missing + '/destroy', {})
+    const files = localRecords(home, runtimeId)
+    t.diagnostic('Local records by source: ' + files.map(f => f.count).join(' runtime, ') + ' shim')
+    if (offline) await recover(pipeline, files)
+    await verify(pipeline, files, runtimeId, missing, offline)
+  } finally {
+    await request('/boxes/' + id + '/stop', { force: false })
+    await request('/boxes/' + id + '/destroy', {})
+  }
+}
+
+test('real Box startup and failed image pull route diagnostics only to the internal table', t => run(t, false))
+test('a killed reader recovers offline diagnostics without the source files', t => run(t, true))
