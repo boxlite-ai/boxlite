@@ -23,10 +23,11 @@ import {
   SUPPORTED_API_KEY_PERMISSIONS,
   apiKeyExpirationDate,
 } from '@/lib/api-key-permissions'
+import { ResourcePermission } from '@/lib/resource-permissions'
 import { ApiKeyPermissionsSummary } from './ApiKeyPermissionsSummary'
 
 interface CreateApiKeyDialogProps {
-  availablePermissions: Permission[]
+  availablePermissions: ResourcePermission[]
   apiUrl: string
   className?: string
   organizationId?: string
@@ -74,7 +75,7 @@ function ApiKeyForm({
   const id = useId()
   const [name, setName] = useState('')
   const [expiry, setExpiry] = useState('30')
-  const [selected, setSelected] = useState<Permission[]>([])
+  const [selected, setSelected] = useState<ResourcePermission[]>([])
   const [customize, setCustomize] = useState(false)
   const [presetId, setPresetId] = useState('all')
   const [expandedGroups, setExpandedGroups] = useState<string[]>(['Boxes'])
@@ -88,13 +89,13 @@ function ApiKeyForm({
   const initialized = useRef(false)
   const generation = useRef(0)
   const pending = useRef(false)
-  const availablePermissions: Permission[] = SUPPORTED_API_KEY_PERMISSIONS.filter((permission) =>
+  const availablePermissions: ResourcePermission[] = SUPPORTED_API_KEY_PERMISSIONS.filter((permission) =>
     grantedPermissions.includes(permission),
   )
   const standardPermissions = STANDARD_API_KEY_PERMISSIONS.filter((permission) =>
     grantedPermissions.includes(permission),
   )
-  const canGrantWebhooks = availablePermissions.includes(Permission.WRITE_WEBHOOKS)
+  const hasOptionalGrants = standardPermissions.length !== availablePermissions.length
   const permissionsSignature = [...availablePermissions].sort().join(',')
   const invalid = selected.filter((permission) => !availablePermissions.includes(permission))
   const selectedAvailable = availablePermissions.filter((permission) => selected.includes(permission))
@@ -150,7 +151,8 @@ function ApiKeyForm({
     }
     if (permissionsStatus === 'ready') {
       const removed = invalid.filter(
-        (permission) => permission.endsWith(':apps') || permission === Permission.WRITE_WEBHOOKS,
+        (permission) =>
+          permission.endsWith(':apps') || permission.endsWith(':proxies') || permission === Permission.WRITE_WEBHOOKS,
       )
       if (removed.length) setSelected((previous) => previous.filter((permission) => !removed.includes(permission)))
     }
@@ -222,7 +224,9 @@ function ApiKeyForm({
         <FormDialogBody className="space-y-4">
           <div className="flex items-center justify-between gap-3">
             <span className="text-body">Permissions</span>
-            <ApiKeyPermissionsSummary permissions={result.permissions} />
+            <ApiKeyPermissionsSummary
+              permissions={[...(result.permissions ?? []), ...(result.proxyPermissions ?? [])]}
+            />
           </div>
           <div className="flex items-center justify-between gap-3 text-body">
             <span>Expires</span>
@@ -316,7 +320,7 @@ function ApiKeyForm({
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value="all" disabled={!standardPermissions.length}>
-                  {canGrantWebhooks ? 'All standard permissions' : 'All available permissions'}
+                  {hasOptionalGrants ? 'All standard permissions' : 'All available permissions'}
                 </SelectItem>
                 {API_KEY_ACCESS_PRESETS.map((item) => {
                   const missing = item.permissions.filter((permission) => !availablePermissions.includes(permission))
@@ -336,8 +340,8 @@ function ApiKeyForm({
             </Select>
             <p id={id + '-permission-help'} className="text-body text-muted-foreground">
               {effectivePresetId === 'all'
-                ? canGrantWebhooks
-                  ? 'Selects every available permission except webhook management. Choose Adjust permissions to include it.'
+                ? hasOptionalGrants
+                  ? 'Webhook and outbound proxy management require explicit access. Choose Adjust permissions to grant them.'
                   : 'Selects every permission you can currently grant in this organization.'
                 : (preset?.description ?? 'Choose specific operations for this key.')}
             </p>

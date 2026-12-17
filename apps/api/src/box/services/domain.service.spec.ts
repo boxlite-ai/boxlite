@@ -105,12 +105,9 @@ describe('DomainService.parseSubdomain', () => {
   )
 
   // `3000-abc.apps.example` would also parse as a legacy `<port>-<box>` host.
-  it.each(['3000-abc', '1-x', 'www', 'api', 'proxy', 'boxes', 'volumes', 'checkpoints'])(
-    'rejects %s as reserved',
-    (value) => {
-      expect(() => service.parseSubdomain(value)).toThrow('reserved')
-    },
-  )
+  it.each(['3000-abc', '1-x'])('rejects %s as reserved', (value) => {
+    expect(() => service.parseSubdomain(value)).toThrow('reserved')
+  })
 
   it('does not apply the minimum length: a held short name must stay bindable', () => {
     expect(service.parseSubdomain('ab')).toBe('ab')
@@ -118,6 +115,17 @@ describe('DomainService.parseSubdomain', () => {
 })
 
 describe('DomainService.claim', () => {
+  it.each(['www', 'api', 'proxy', 'boxes', 'volumes', 'checkpoints'])('rejects new claims for %s', async (label) => {
+    await expect(makeService().service.claim(ORG, label)).rejects.toThrow('reserved')
+  })
+
+  it('reserves the proxies collection but preserves an existing owner’s claim', async () => {
+    await expect(makeService().service.claim(ORG, 'PROXIES')).rejects.toThrow('reserved')
+    const { service, manager } = makeService({ held: { organizationId: ORG } })
+    await expect(service.claim(ORG, 'proxies')).resolves.toMatchObject({ hostname: 'proxies.app.boxlite.test' })
+    expect(manager.count).not.toHaveBeenCalled()
+  })
+
   it('requests a short name and returns an unbound full hostname', async () => {
     const { service, query } = makeService()
     await expect(service.claim(ORG, ' Demo1 ')).resolves.toEqual({

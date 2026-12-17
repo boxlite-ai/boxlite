@@ -850,6 +850,10 @@ test\:apps\:api: _ensure-apps-deps
 	@echo "🧪 Running API unit tests..."
 	@cd apps && yarn nx run api:test --runInBand $(if $(TEST_FILES),--testPathPatterns '$(TEST_FILES)',) $(if $(FILTER),--testNamePattern '$(FILTER)',)
 
+PHONY_TARGETS += test\:apps\:api-client-go
+test\:apps\:api-client-go:
+	@cd apps/libs/api-client-go && GOWORK=off go test ./test -count=1
+
 test\:apps\:dashboard: _ensure-apps-deps
 	@cd apps && yarn nx run dashboard:test --run $(if $(FILTER),--testNamePattern '$(FILTER)',)
 

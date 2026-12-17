@@ -24,6 +24,9 @@ import {
   OrganizationResourcePermission,
 } from '../enums/organization-resource-permission.enum'
 import { CURRENT_ORGANIZATION_PERMISSIONS } from '../decorators/current-organization-permissions.decorator'
+import { isProxyPermission } from '../dto/proxy-permissions.dto'
+
+export const ProxyBoxWrite = Reflector.createDecorator<'create' | 'outbound' | 'start'>()
 
 // Machine identities carry no organization — ApiKeyStrategy mints a bare
 // { role } context for the runner, the proxy and the region proxy — so
@@ -59,7 +62,18 @@ export class OrganizationResourceActionGuard extends OrganizationAccessGuard {
       return true
     }
 
+    const requiredPermissions =
+      this.reflector.get(RequiredOrganizationResourcePermissions, context.getHandler()) ||
+      this.reflector.get(RequiredOrganizationResourcePermissions, context.getClass())
+    const write = this.reflector.get(ProxyBoxWrite, context.getHandler())
+    const proxyRequest =
+      requiredPermissions?.some(isProxyPermission) ||
+      write === 'outbound' ||
+      write === 'start' ||
+      (write === 'create' &&
+        (request.body?.network?.outbound?.proxy !== undefined || request.body?.checkpoint_id !== undefined))
     const currentPermissions =
+      proxyRequest ||
       this.reflector.getAllAndOverride<boolean>(CURRENT_ORGANIZATION_PERMISSIONS, [
         context.getHandler(),
         context.getClass(),
@@ -70,6 +84,12 @@ export class OrganizationResourceActionGuard extends OrganizationAccessGuard {
     const authContext: OrganizationAuthContext = request.user
     if (!authContext) {
       return false
+    }
+
+    if (proxyRequest) {
+      if (!canActivate || !requiredPermissions?.length) return false
+      await this.organizationUserService.assertProxyAccess(authContext, requiredPermissions)
+      return true
     }
 
     // A system admin is not organization-scoped, so it is admitted here, before
@@ -83,10 +103,6 @@ export class OrganizationResourceActionGuard extends OrganizationAccessGuard {
     if (!canActivate) {
       return false
     }
-
-    const requiredPermissions =
-      this.reflector.get(RequiredOrganizationResourcePermissions, context.getHandler()) ||
-      this.reflector.get(RequiredOrganizationResourcePermissions, context.getClass())
 
     if (!requiredPermissions) {
       return true

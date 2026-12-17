@@ -42,6 +42,11 @@ describe('permission groups', () => {
     expect(images?.permissions).toEqual(['read:images', 'write:images', 'delete:images'])
   })
 
+  it.each(PERMISSION_GROUPS)('offer independent proxy scopes in %s', (_source, groups) => {
+    const proxies = groups.find((group) => group.name === 'Outbound proxies')
+    expect(proxies?.permissions).toEqual(['read:proxies', 'write:proxies', 'delete:proxies'])
+  })
+
   /**
    * The same pair, for the registry logins. A key the SDK adds a login with
    * needs these three, and a role without `read:registries` could add a login

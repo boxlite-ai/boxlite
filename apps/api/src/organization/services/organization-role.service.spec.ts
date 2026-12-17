@@ -8,7 +8,13 @@ import { OrganizationRole } from '../entities/organization-role.entity'
 import { OrganizationRoleService } from './organization-role.service'
 
 const role = (users: Array<{ organizationId: string; userId: string }>) =>
-  Object.assign(new OrganizationRole(), { id: 'role-1', organizationId: 'org-1', isGlobal: false, users })
+  Object.assign(new OrganizationRole(), {
+    id: 'role-1',
+    organizationId: 'org-1',
+    isGlobal: false,
+    permissions: [],
+    users,
+  })
 
 const MEMBERS = [
   { organizationId: 'org-1', userId: 'user-1' },
@@ -18,13 +24,16 @@ const MEMBERS = [
 // The service only reads and writes the role repository and Redis; the rest of the
 // constructor is unused stubs.
 function makeService(found: OrganizationRole | null) {
-  const manager = { query: jest.fn() }
+  const members = { loadMany: jest.fn().mockResolvedValue(found?.users) }
+  const manager = { query: jest.fn(), getRepository: jest.fn() }
   const organizationRoleRepository = {
     findOne: jest.fn().mockResolvedValue(found),
     save: jest.fn().mockImplementation((saved: OrganizationRole) => Promise.resolve(saved)),
+    createQueryBuilder: () => ({ relation: () => ({ of: () => members }) }),
     existsBy: jest.fn().mockResolvedValue(true),
     manager: { transaction: jest.fn(async (operation) => operation(manager)) },
   }
+  manager.getRepository.mockReturnValue(organizationRoleRepository)
   const redis = { eval: jest.fn().mockResolvedValue(1) }
   const service = new OrganizationRoleService(organizationRoleRepository as never)
   ;(service as any).redis = redis
@@ -168,7 +177,11 @@ describe('OrganizationRoleService access cache invalidation', () => {
   it('touches no cache when the role has no assigned members', async () => {
     const { service, redis } = makeService(role([]))
 
-    await service.update('org-1', 'role-1', { name: 'ops', description: '', permissions: [] })
+    await service.update('org-1', 'role-1', {
+      name: 'ops',
+      description: '',
+      permissions: [OrganizationResourcePermission.WRITE_BOXES],
+    })
 
     expect(redis.eval).not.toHaveBeenCalled()
   })

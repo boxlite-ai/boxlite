@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { BASE_RESOURCE_PERMISSIONS } from '../organization/dto/proxy-permissions.dto'
 import { Controller, Post, Get, Delete, Param, Body, UseGuards, ForbiddenException, HttpCode } from '@nestjs/common'
 import { ApiKeyService } from './api-key.service'
 import { CreateApiKeyDto } from './dto/create-api-key.dto'
@@ -64,6 +65,7 @@ export class ApiKeyController {
       body: (req: TypedRequest<CreateApiKeyDto>) => ({
         name: req.body?.name,
         permissions: req.body?.permissions,
+        proxyPermissions: req.body?.proxyPermissions,
         expiresAt: req.body?.expiresAt,
       }),
     },
@@ -74,13 +76,14 @@ export class ApiKeyController {
     @UserContext() ctx: Context,
   ): Promise<ApiKeyResponseDto> {
     const enabled = authContext.organization.appHostingPermissions
-    const permissions =
+    const standard =
       createApiKeyDto.permissions ??
-      Object.values(OrganizationResourcePermission).filter(
+      BASE_RESOURCE_PERMISSIONS.filter(
         (permission) =>
           permission !== OrganizationResourcePermission.WRITE_WEBHOOKS &&
           organizationAllowsPermission(permission, enabled),
       )
+    const permissions = [...standard, ...(createApiKeyDto.proxyPermissions ?? [])]
     if (
       permissions.includes(OrganizationResourcePermission.WRITE_WEBHOOKS) &&
       !(await isOwnerSession(authContext, this.organizationUsers))
@@ -99,6 +102,8 @@ export class ApiKeyController {
       permissions,
       ctx,
       createApiKeyDto.expiresAt,
+      undefined,
+      authContext.apiKey && { keyHash: authContext.apiKey.keyHash },
     )
 
     return ApiKeyResponseDto.fromApiKey(apiKey, value)

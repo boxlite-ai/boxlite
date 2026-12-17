@@ -44,6 +44,7 @@ import {
   '(app_id IS NULL AND environment_id IS NULL) OR (app_id IS NOT NULL AND environment_id IS NOT NULL)',
 )
 @Check('box_creation_admission_check', `"creationAdmission" IN ('pending', 'admitted', 'rejected')`)
+@Index('box_organization_id_proxy_idx', { synchronize: false })
 @Index('box_region_idx', ['region'])
 @Index('box_resources_idx', ['cpu', 'mem', 'disk', 'gpu'])
 @Index('box_runner_state_desired_idx', ['runnerId', 'state', 'desiredState'], {
