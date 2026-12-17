@@ -3064,11 +3064,15 @@ the job endpoint returns the job status with a null Box ID. The runner list
 also leaves the disputed job ID null. Both checks include released Boxes and
 Boxes outside the requested page or name filter.
 
-The Box ledger keeps the first verified job ID and records each additional
-verified job ID for that runner in the same repository and run. A completion
-that omits the runner or names a different one cannot erase a recorded
-conflict. A job that only queued and never claimed the runner leaves the
-assignment intact.
+The first assignment requires a live allocation. After cleanup, a signed
+event matching the original binding, JIT name, runner ID, repository ID and
+run ID can still mark a competing job on the same ledger. A completion
+that omits the runner or names a different one cannot erase that conflict.
+
+For an organization installation, a queued job can use a sibling's verified
+repository name when both jobs share the same scope, repository ID and run
+ID. This identifies the job's repository without linking it to the sibling's
+Box.
 
 For a created Box, the native adapter
 requires the original ID and organization on a row in the `DESTROYED` state

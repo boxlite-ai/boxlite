@@ -92,10 +92,11 @@ export async function findJob(
     WHERE binding.organization_id=$2 AND binding.github_host='github.com'
       AND ((fact.payload#>'{hint,repositoryId}'=scope.payload#>'{scope,runners,repository,id}'
         AND lower(concat(scope.payload#>>'{scope,runners,repository,owner,login}','/',scope.payload#>>'{scope,runners,repository,name}'))=lower($3))
-        OR (scope.payload#>'{scope,runners,repositories}'=jsonb_build_array(fact.payload#>'{hint,repositoryId}')
+        OR (scope.payload#>'{scope,runners,repositories}' @> jsonb_build_array(fact.payload#>'{hint,repositoryId}')
           AND EXISTS (SELECT 1 FROM ci_listener_state ledger WHERE ledger.namespace=scope.namespace
             AND ledger.record_key LIKE 'box-native/%' AND ledger.payload->>'scope'=scope.record_key
             AND lower(ledger.payload#>>'{githubRun,repository}')=lower($3)
+            AND ledger.payload#>'{githubJob,repositoryId}'=fact.payload#>'{hint,repositoryId}'
             AND ledger.payload#>'{githubRun,id}'=fact.payload#>'{hint,job,runId}')) )
       AND NOT EXISTS (SELECT 1 FROM ci_listener_state prior WHERE prior.namespace=scope.namespace
         AND prior.record_key LIKE 'scope/%' AND prior.payload#>>'{scope,installation,id}'=binding.installation_id::text

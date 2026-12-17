@@ -857,7 +857,7 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
     await expect(backend.workers.get(config.name)).rejects.toBeInstanceOf(ConfirmedWorkerCreationRejected)
   })
   describe.each(['User', 'Organization'] as const)('private jobs on %s installations', (accountType) => {
-    async function privateJobs() {
+    async function privateJobs(repositories = [30]) {
       const original = scope(true)
       const application = accountType === 'Organization' ? orgApp : app
       if (accountType === 'Organization') {
@@ -866,7 +866,7 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
           kind: 'organization',
           account: { id: original.installation.account.id, login: original.installation.account.login },
           group: 8,
-          repositories: [30],
+          repositories,
           allowPrivate: true,
           allowPublic: true,
         }
@@ -885,12 +885,13 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
         run: number,
         repository = 'repo',
         jobId = run + 100,
+        repositoryId = 30,
       ) => {
         const raw = Buffer.from(
           JSON.stringify({
             action: status,
             installation: { id: 10 },
-            repository: { id: 30, name: repository, private: true, owner: { id: 20, login: 'Owner' } },
+            repository: { id: repositoryId, name: repository, private: true, owner: { id: 20, login: 'Owner' } },
             workflow_job: {
               id: jobId,
               run_id: run,
@@ -919,7 +920,7 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
       await db.getRepository(Box).delete(box.box_id)
     }
     it('returns a private job from its original installation', async () => {
-      const { original, host, deliver } = await privateJobs()
+      const { original, host, deliver } = await privateJobs([30, 31])
       const first = await forDelivery(71, original)
       const second = await forDelivery(72, original)
       await host.accept(deliver('queued', first.config.name, 71, 1000))
@@ -978,6 +979,14 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
       // Another job in the same run is still queued after its sibling has established the repository name.
       await host.accept(deliver('queued', '', 0, 1000, 'repo', 2200))
       expect(await workers.job(org, 'owner/repo', 2200)).toMatchObject({ status: 'queued', runId: 1000, boxId: null })
+      if (accountType === 'Organization') {
+        // The other repository can reuse the numeric run ID, but not its sibling's verified name.
+        await host.accept(deliver('queued', '', 0, 1000, 'other', 2300, 31))
+        await expect(workers.job(org, 'owner/repo', 2300)).rejects.toBeInstanceOf(NotFoundException)
+        await expect(workers.job(org, 'owner/other', 2200)).rejects.toBeInstanceOf(NotFoundException)
+        await host.accept(deliver('queued', '', 0, 2000, 'repo', 2400))
+        await expect(workers.job(org, 'owner/repo', 2400)).rejects.toBeInstanceOf(NotFoundException)
+      }
       await host.accept(deliver('completed', second.config.name, 72, 1000, 'repo', 2101))
       expect((await workers.list(org, 1, 25)).items.find((item) => item.id === second.box.box_id)?.jobId).toBeNull()
     })
@@ -1063,6 +1072,43 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
           })
         },
       )
+    })
+    it.each(['omitted', 'reassigned'])('retains a late conflict after cleanup with the runner %s', async (mode) => {
+      const { original, host, deliver } = await privateJobs()
+      const first = await forDelivery(71, original)
+      await host.accept(deliver('in_progress', first.config.name, 71, 1003))
+      await releaseWorker(first)
+      const late = deliver('in_progress', first.config.name, 71, 1003, 'repo', 2103)
+      await host.accept(late)
+      expect(await workers.job(org, 'owner/repo', 1103)).toMatchObject({ boxId: null })
+      const replacement = mode === 'reassigned' ? await forDelivery(74, original) : undefined
+      await host.accept(
+        deliver('completed', replacement?.config.name, replacement ? 74 : undefined, 1003, 'repo', 2103),
+      )
+      const jobs = await Promise.all([1103, 2103].map((id) => workers.job(org, 'owner/repo', id)))
+      expect(jobs).toMatchObject([
+        { status: 'in_progress', boxId: null },
+        { status: 'completed', boxId: null },
+      ])
+      expect(await host.accept(late)).toBe('duplicate')
+      if (replacement) expect((await workers.list(org, 1, 25)).items).toMatchObject([{ jobId: null }])
+    })
+    it('does not establish a first assignment after release or persist unrelated late claims', async () => {
+      const { original, host, deliver } = await privateJobs([30, 31])
+      const first = await forDelivery(71, original)
+      const unlinked = await forDelivery(72, original)
+      await host.accept(deliver('in_progress', first.config.name, 71, 1003))
+      await releaseWorker(first)
+      await releaseWorker(unlinked)
+      const keys = [first, unlinked].map(({ config }) => 'box-native/' + config.name.slice(7))
+      const before = await store.state.read(keys)
+      await host.accept(deliver('completed', unlinked.config.name, 72, 1003, 'repo', 2103))
+      await host.accept(deliver('completed', first.config.name, 73, 1003, 'repo', 3103))
+      await host.accept(deliver('completed', first.config.name, 71, 1004))
+      await host.accept(deliver('completed', first.config.name, 71, 1003, 'other', 4103, 31))
+      expect(await store.state.read(keys)).toEqual(before)
+      expect(await workers.job(org, 'owner/repo', 1103)).toMatchObject({ boxId: first.box.box_id })
+      expect(await workers.job(org, 'owner/repo', 2103)).toMatchObject({ boxId: null })
     })
     it('keeps a unique link when a queued sibling completes without claiming the runner', async () => {
       const { original, host, deliver } = await privateJobs()

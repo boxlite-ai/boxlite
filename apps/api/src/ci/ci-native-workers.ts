@@ -121,8 +121,8 @@ export class CiNativeWorkers {
     const job = notification.hint.job
     const worker = parseJitRunnerName(run?.runnerName)
     if (!run || !worker || !job || job.runId !== run.runId) return
-    // Keep the first assignment and each distinct competing job on the original Box.
-    // A later completion can omit the runner or name a different one.
+    // Only a live allocation can establish the first link. The verified ledger can
+    // still record a conflicting job after cleanup, even if completion omits the runner.
     await tx.query(
       `UPDATE ci_listener_state ledger SET
         payload=CASE WHEN ledger.payload ? 'githubRun' THEN
@@ -130,18 +130,20 @@ export class CiNativeWorkers {
             coalesce(ledger.payload#>'{githubJob,conflicts}', '[]'::jsonb) || jsonb_build_array($13::text))
           ELSE ledger.payload || $1::jsonb END,
         record_version=gen_random_uuid(), updated_at=clock_timestamp()
-      FROM ci_listener_state allocation JOIN ci_listener_state scope
-        ON scope.namespace=allocation.namespace AND scope.record_key=allocation.payload->>'scope'
-      WHERE ledger.namespace=$2 AND allocation.namespace=ledger.namespace
-        AND ledger.record_key=$3 AND allocation.record_key=$4
-        AND ledger.payload->>'scope'=scope.record_key AND ledger.payload->>'box'=allocation.payload#>>'{box,id}'
-        AND allocation.payload->>'name'=$5 AND allocation.payload#>>'{runner,id}'=$6
+      FROM ci_listener_state scope
+      WHERE ledger.namespace=$2 AND ledger.record_key=$3
+        AND scope.namespace=ledger.namespace AND scope.record_key=ledger.payload->>'scope'
         AND scope.payload#>>'{scope,binding}'=$7 AND scope.payload#>>'{scope,generation}'=$8
         AND scope.payload#>>'{scope,organization}'=$9 AND scope.payload->>'application'=$10
         AND scope.payload#>>'{scope,installation,id}'=$11
         AND (scope.payload#>>'{scope,runners,repository,id}'=$12
           OR scope.payload#>'{scope,runners,repositories}' @> jsonb_build_array($12::bigint))
-        AND (NOT ledger.payload ? 'githubRun' OR (
+        AND ((NOT ledger.payload ? 'githubRun' AND EXISTS (
+          SELECT 1 FROM ci_listener_state allocation
+          WHERE allocation.namespace=ledger.namespace AND allocation.record_key=$4
+            AND allocation.payload->>'scope'=scope.record_key AND allocation.payload#>>'{box,id}'=ledger.payload->>'box'
+            AND allocation.payload->>'name'=$5 AND allocation.payload#>>'{runner,id}'=$6
+        )) OR (
           ledger.payload#>>'{githubRun,id}'=$14
           AND ledger.payload#>>'{githubJob,repositoryId}'=$12
           AND ledger.payload#>>'{githubJob,runnerId}'=$6
