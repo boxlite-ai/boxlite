@@ -293,8 +293,12 @@ impl Store {
                 .await
                 .map_err(|_| anyhow!("invalid secret list response"))?;
             for item in page.secrets {
-                validate_name(&item.name)?;
-                println!("{}\t{}", Uuid::parse_str(&item.id)?, item.name);
+                // Stored names can contain '=' and controls. Keep one row per ID.
+                println!(
+                    "{}\t{}",
+                    Uuid::parse_str(&item.id)?,
+                    item.name.escape_debug()
+                );
             }
             token = page.next_page_token.filter(|s| !s.is_empty());
             let Some(cursor) = &token else { return Ok(()) };

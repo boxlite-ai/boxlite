@@ -489,7 +489,9 @@ boxlite secret rm "$id"
   Both repeat. Each template needs exactly one literal `{value}`. An optional
   `--placeholder TEXT` sets the dummy value visible inside the guest.
 - `secret ls` (alias `list`) follows all pages and prints tab-separated IDs
-  and names. It requires `read:secrets`. Creation and deletion require
+  and names. It preserves `=` in stored names and escapes control characters,
+  quotes and backslashes to keep one row per ID. Listing requires
+  `read:secrets`. Creation and deletion require
   `write:secrets`.
 - `secret rm UUID` (alias `delete`) prints the ID after confirmed removal.
   Stopped Boxes retain their references and block deletion with HTTP 409.

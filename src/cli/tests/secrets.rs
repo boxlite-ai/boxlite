@@ -162,6 +162,27 @@ async fn secrets_create_uses_root_api_and_private_input() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn secrets_list_preserves_server_names_and_row_boundaries() {
+    let server = Server::new(vec![(
+        200,
+        json!({"secrets":[
+            {"id":ID,"name":"a=b"},
+            {"id":ID,"name":"line\nwith\ttab\u{1b}"},
+            {"id":ID,"name":"later"}
+        ]}),
+    )])
+    .await;
+    server
+        .cmd()
+        .args(["secret", "ls"])
+        .assert()
+        .success()
+        .stdout(format!(
+            "{ID}\ta=b\n{ID}\tline\\nwith\\ttab\\u{{1b}}\n{ID}\tlater\n"
+        ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn secrets_page_and_delete_by_id() {
     let server = Server::new(vec![
         (
