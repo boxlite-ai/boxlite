@@ -83,8 +83,17 @@ idempotency key matches an earlier request. Runner, Serve, the reference server
 and gvproxy also reject those conditions with HTTP 400.
 
 When Cloud submits a replacement, the Runner invokes the same Runtime code as
-Serve and embedded callers. The Runtime owns the local write even if its caller
-disconnects.
+Serve and embedded callers. Before sending the PUT, the Runtime transfers the
+lifecycle lock to a task that finishes the local write even if its caller
+disconnects. This guarantee lasts only while the Runtime is running.
+
+Handles recovered from a running Box check the original PID and start time
+against SQLite and verify the shim PID file. A legacy PID file without a
+process fingerprint cannot rule out PID reuse. Release stale handles before
+looking up a restarted Box again.
+
+Updating a recovered Box uses its network socket directly. It preserves
+the guest's health status and consecutive failure count.
 
 ```mermaid
 sequenceDiagram
@@ -100,7 +109,12 @@ sequenceDiagram
     B->>B: Lock lifecycle and check running Box
     B->>G: Read installed policy
     B->>G: Apply replacement
-    G-->>B: Applied
+    alt Applied
+        G-->>B: Success
+    else Missing reply after dispatch
+        B->>G: Read installed policy once
+        G-->>B: Matching mode and ordered allowlist
+    end
     B->>S: One autocommit UPDATE
     alt Save confirmed
         S-->>B: Saved
@@ -123,13 +137,22 @@ sequenceDiagram
     end
 ```
 
-A definite failure before local statement execution permits one attempt to
-restore a representable live predecessor. The predecessor may exceed the 64 KiB
-write limit or use a startup spelling outside the write grammar.
-Reading installed rules uses a bound derived from trusted startup configuration.
+An explicit proxy rejection ends the update. After a lost PUT reply, the client
+checks the installed mode and complete ordered allowlist once. A mismatch,
+unavailable response or failed read stops the update before persistence.
 
-A lost reply or an ambiguous execution result can leave live and saved rules
-different. A late request or compensation can overwrite another update.
+SQLite reads and writes run on blocking workers. If SQLite reports a busy
+writer, the Runtime closes the writer and reads the committed row independently.
+It can confirm non-application only if the same run, control evidence and prior
+saved override remain, and that override differs from the request.
+
+Confirmed non-application or a failure before statement execution permits one
+attempt to restore the previous live policy. Startup rules may exceed the
+64 KiB write limit or use a spelling outside the write grammar. Reading
+installed rules uses a bound derived from trusted startup configuration.
+
+A failed confirmation or ambiguous execution result can leave live and saved
+rules different. A late request or compensation can overwrite another update.
 Do not infer rollback from a timeout or replay a pending write on restart.
 
 Cloud invalidates lookup keys after success or an unknown commit. Only confirmed

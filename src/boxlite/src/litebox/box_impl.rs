@@ -150,6 +150,8 @@ pub(crate) struct BoxImpl {
     // --- Always available ---
     pub(crate) config: BoxConfig,
     pub(crate) state: Arc<RwLock<BoxState>>,
+    // A later refresh can observe another VM before attachment succeeds.
+    origin: outbound::HandleOrigin,
     pub(crate) runtime: SharedRuntimeImpl,
     pub(crate) layout: BoxFilesystemLayout,
     /// Cancellation token for this box (child of runtime's token).
@@ -207,6 +209,7 @@ impl BoxImpl {
             );
         Self {
             config,
+            origin: outbound::HandleOrigin::from_state(&state),
             state: Arc::new(RwLock::new(state)),
             runtime,
             layout,
@@ -2148,7 +2151,6 @@ mod tests {
     mod execution_recovery;
     mod host_reaping;
     mod operation_lock;
-    #[cfg(feature = "gvproxy")]
     mod outbound_recovery;
     mod watcher_lifetime;
 
@@ -2540,10 +2542,12 @@ mod tests {
         let listener = Arc::new(StartedCounter::default());
         let mut box_impl = BoxImpl::new(
             config,
-            state,
+            BoxState::new(),
             runtime.clone(),
             runtime.shutdown_token.child_token(),
         );
+        // This fixture installs a local live VM after construction.
+        *box_impl.state.write() = state;
         box_impl
             .event_listeners
             .push(listener.clone() as Arc<dyn EventListener>);

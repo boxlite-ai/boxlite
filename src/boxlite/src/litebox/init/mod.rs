@@ -35,6 +35,7 @@
 
 mod tasks;
 mod types;
+pub(super) use tasks::build_network_backend;
 
 pub(crate) use crate::litebox::box_impl::LiveState;
 

@@ -1,6 +1,7 @@
 //! Read saved Box details independently from live gvproxy state.
 //! Real gvproxy covers startup rules. A recording backend injects network errors.
 use super::*;
+#[cfg(feature = "gvproxy")]
 use crate::net::gvproxy::{GvproxyBackend, GvproxyInstance};
 use crate::runtime::backend::{BoxBackend, BoxNetworkBackend};
 use crate::runtime::options::{NetworkMode, OutboundNetworkConfig};
@@ -18,6 +19,7 @@ fn reacquire(original: &BoxImpl) -> BoxImpl {
     )
 }
 
+#[cfg(feature = "gvproxy")]
 fn attach_test_vm(bx: &BoxImpl, original: &BoxImpl, backend: &GvproxyBackend) {
     let live = LiveState::new(
         std::sync::Arc::new(std::sync::Mutex::new(Box::new(InfoTestHandler(0)))),
@@ -37,6 +39,7 @@ fn attach_test_vm(bx: &BoxImpl, original: &BoxImpl, backend: &GvproxyBackend) {
     assert!(bx.live.set(live).is_ok());
 }
 
+#[cfg(feature = "gvproxy")]
 #[tokio::test]
 async fn outbound_recovery_replaces_legacy_rules_installed_at_boot() {
     let rules = [
@@ -47,11 +50,13 @@ async fn outbound_recovery_replaces_legacy_rules_installed_at_boot() {
     replace_installed_rules(rules.map(str::to_string).to_vec(), false).await;
 }
 
+#[cfg(feature = "gvproxy")]
 #[tokio::test]
 async fn outbound_recovery_replaces_unrepresentable_rules_installed_at_boot() {
     replace_installed_rules(vec!["*.".to_string()], false).await;
 }
 
+#[cfg(feature = "gvproxy")]
 #[tokio::test]
 async fn outbound_recovery_replaces_large_rules_installed_at_boot() {
     let rules = vec!["api.example.com".to_string(); 18_000];
@@ -59,9 +64,11 @@ async fn outbound_recovery_replaces_large_rules_installed_at_boot() {
     replace_installed_rules(rules, true).await;
 }
 
+#[cfg(feature = "gvproxy")]
 async fn replace_installed_rules(rules: Vec<String>, valid_new_rules: bool) {
     let fixture = running_box_for_start_test(Arc::new(StartGate::default())).await;
     let original = &fixture.box_impl;
+    let _child = install_shim(original);
     original.layout.prepare().unwrap();
     let config = NetworkBackendConfig {
         outbound_disabled: false,
@@ -96,10 +103,18 @@ struct Recorder(Arc<std::sync::Mutex<ProxyState>>);
 
 #[derive(Debug, Default)]
 struct ProxyState {
+    reads: usize,
     live: OutboundNetworkConfig,
     writes: Vec<OutboundNetworkConfig>,
     read_error: Option<&'static str>,
     reject: Option<OutboundNetworkConfig>,
+    applied: Option<Arc<tokio::sync::Barrier>>,
+}
+
+impl NetworkBackendFactory for Recorder {
+    fn create(&self, _: &NetworkBackendConfig) -> Option<Box<dyn NetworkBackend>> {
+        Some(Box::new(self.clone()))
+    }
 }
 
 #[async_trait::async_trait]
@@ -112,29 +127,280 @@ impl NetworkBackend for Recorder {
     }
     async fn outbound(&self) -> BoxliteResult<OutboundNetworkConfig> {
         let mut proxy = self.0.lock().unwrap();
+        proxy.reads += 1;
         if let Some(message) = proxy.read_error.take() {
             return Err(BoxliteError::Network(message.into()));
         }
         Ok(proxy.live.clone())
     }
     async fn set_outbound(&self, value: &OutboundNetworkConfig) -> BoxliteResult<()> {
-        let mut proxy = self.0.lock().unwrap();
-        proxy.writes.push(value.clone());
-        if proxy.reject.as_ref() == Some(value) {
-            return Err(BoxliteError::Network("restore failed".into()));
+        let applied = {
+            let mut proxy = self.0.lock().unwrap();
+            proxy.writes.push(value.clone());
+            if proxy.reject.as_ref() == Some(value) {
+                return Err(BoxliteError::Network("restore failed".into()));
+            }
+            proxy.live = value.clone();
+            proxy.applied.take()
+        };
+        if let Some(barrier) = applied {
+            barrier.wait().await;
+            barrier.wait().await;
         }
-        proxy.live = value.clone();
         Ok(())
     }
 }
 
 async fn recording_box() -> (StartFixture, Recorder) {
     let recorder = Recorder::default();
-    let fixture = running_box_for_start_test_with_live(Arc::new(StartGate::default()), |live| {
-        live.network = Some(Arc::new(recorder.clone()));
-    })
+    let fixture = running_box_for_start_test_with_runtime(
+        Arc::new(StartGate::default()),
+        |runtime| runtime.network_factory = Arc::new(recorder.clone()),
+        |live| live.network = Some(Arc::new(recorder.clone())),
+    )
     .await;
     (fixture, recorder)
+}
+
+fn install_shim(bx: &BoxImpl) -> ChildGuard {
+    let child = ChildGuard(
+        std::process::Command::new("sleep")
+            .arg("300")
+            .spawn()
+            .unwrap(),
+    );
+    let pid = child.0.id();
+    bx.layout.prepare().unwrap();
+    let record = ShimPidRecord::with_runtime_port_control(PidRecord {
+        pid,
+        start_time: crate::util::process_start_time(pid),
+    });
+    PidFileWriter::at(&bx.layout.pid_file_path())
+        .unwrap()
+        .write_shim(&record)
+        .unwrap();
+    let mut state = bx.state.write();
+    state.pid = Some(pid);
+    bx.runtime.box_manager.save_box(bx.id(), &state).unwrap();
+    child
+}
+
+#[tokio::test]
+async fn outbound_preflight_does_not_block_tokio_on_the_shared_connection() {
+    let (fixture, _) = recording_box().await;
+    let db = fixture.box_impl.runtime.box_manager.db();
+    let (ready, waiting) = oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let holder = tokio::task::spawn_blocking(move || {
+        let _conn = db.conn();
+        ready.send(()).unwrap();
+        wait.recv_timeout(Duration::from_secs(2)).is_ok()
+    });
+    waiting.await.unwrap();
+    let (result, _) = tokio::join!(fixture.box_impl.update_outbound(disabled()), async {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let _ = release.send(());
+    });
+    assert!(holder.await.unwrap(), "blocked the runtime timer on SQLite");
+    result.unwrap();
+}
+
+#[tokio::test]
+async fn outbound_recovered_handle_preserves_health_without_guest_attachment() {
+    let (fixture, recorder) = recording_box().await;
+    let original = &fixture.box_impl;
+    let _child = install_shim(original);
+    let mut state = original.state.read().clone();
+    state.init_health_status();
+    state.mark_health_check_failure(1);
+    original
+        .runtime
+        .box_manager
+        .save_box(original.id(), &state)
+        .unwrap();
+    let mut recovered = reacquire(original);
+    recovered.config.options.advanced.health_check = Some(Default::default());
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        recovered.update_outbound(disabled()),
+    )
+    .await;
+    assert!(
+        matches!(result, Ok(Ok(()))),
+        "network-only update required guest attachment: {result:?}"
+    );
+    assert_eq!(recorder.0.lock().unwrap().writes, [disabled()]);
+    assert_eq!(recovered.state.read().health_status, state.health_status);
+    assert_eq!(
+        reacquire(original).state.read().health_status,
+        state.health_status
+    );
+    assert!(!recovered.live.initialized());
+    check_details(&recovered, &disabled()).await;
+}
+
+#[tokio::test]
+async fn outbound_recovered_identity_survives_refresh_and_attachment() {
+    let (fixture, recorder) = recording_box().await;
+    let original = &fixture.box_impl;
+    let no_pid = reacquire(original);
+    let _child = install_shim(original);
+    let older = reacquire(original);
+    let mut current = original.state.read().clone();
+    current.started_at = Some(current.started_at.unwrap() + chrono::Duration::seconds(1));
+    original
+        .runtime
+        .box_manager
+        .save_box(original.id(), &current)
+        .unwrap();
+    for stale in [older, no_pid] {
+        let failed: BoxliteResult<()> = stale
+            .with_operation(async { Err(BoxliteError::InvalidState("attachment failed".into())) })
+            .await;
+        assert!(failed.is_err());
+        assert_eq!(stale.state.read().started_at, current.started_at);
+        let mut attached =
+            running_box_for_start_test_with_live(Arc::new(StartGate::default()), |live| {
+                live.network = Some(Arc::new(recorder.clone()));
+            })
+            .await;
+        let live = Arc::get_mut(&mut attached.box_impl)
+            .unwrap()
+            .live
+            .take()
+            .unwrap();
+        assert!(stale.live.set(live).is_ok());
+        assert!(
+            stale.update_outbound(disabled()).await.is_err(),
+            "stale handle wrote to a different run"
+        );
+        let proxy = recorder.0.lock().unwrap();
+        assert_eq!(proxy.reads, 0);
+        assert!(proxy.writes.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn outbound_recovery_checks_shim_before_contacting_backend() {
+    let (fixture, recorder) = recording_box().await;
+    let original = &fixture.box_impl;
+    let child = install_shim(original);
+    let pid = child.0.id();
+    let path = original.layout.pid_file_path();
+    let bx = reacquire(original);
+    std::fs::remove_file(&path).unwrap();
+    assert!(bx.update_outbound(disabled()).await.is_err());
+    for bad in [format!("{pid}\n0\n"), std::process::id().to_string()] {
+        std::fs::write(&path, bad).unwrap();
+        assert!(bx.update_outbound(disabled()).await.is_err());
+    }
+    assert_eq!(recorder.0.lock().unwrap().reads, 0);
+    std::fs::write(&path, pid.to_string()).unwrap();
+    bx.update_outbound(disabled()).await.unwrap();
+    assert_eq!(recorder.0.lock().unwrap().writes, [disabled()]);
+}
+
+#[tokio::test]
+async fn outbound_busy_requires_unchanged_evidence_before_restore() {
+    for change in ["pid", "start", "control", "policy", "unreadable", "same"] {
+        let (fixture, recorder) = recording_box().await;
+        let bx = &fixture.box_impl;
+        let _child = install_shim(bx);
+        let prior = if change == "same" {
+            disabled()
+        } else {
+            OutboundNetworkConfig::default()
+        };
+        bx.update_outbound(prior.clone()).await.unwrap();
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        recorder.0.lock().unwrap().applied = Some(barrier.clone());
+        let caller = bx.clone();
+        let task = tokio::spawn(async move { caller.update_outbound(disabled()).await });
+        tokio::time::timeout(Duration::from_secs(3), barrier.wait())
+            .await
+            .unwrap();
+        let writer = database(bx);
+        match change {
+            "pid" => writer
+                .execute_batch("UPDATE box_state SET json=json_set(json,'$.pid',1)")
+                .unwrap(),
+            "start" => writer
+                .execute_batch("UPDATE box_state SET json=json_remove(json,'$.started_at')")
+                .unwrap(),
+            "control" => put_control(bx, &serde_json::json!({"revision":"changed"})),
+            "policy" => bx
+                .runtime
+                .box_manager
+                .save_outbound(bx.id(), &disabled())
+                .unwrap(),
+            "unreadable" => writer
+                .execute_batch("UPDATE box_state SET json=json_set(json,'$.pid','bad')")
+                .unwrap(),
+            "same" => (),
+            _ => unreachable!(),
+        }
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        barrier.wait().await;
+        let error = task.await.unwrap().unwrap_err();
+        writer.execute_batch("ROLLBACK").unwrap();
+        assert!(error.to_string().contains("uncertain"), "{change}: {error}");
+        assert_eq!(bx.state.read().outbound_policy.as_ref(), Some(&prior));
+        assert_eq!(
+            recorder.0.lock().unwrap().writes,
+            [prior, disabled()],
+            "{change}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn outbound_repeat_lookup_cannot_rebind_a_retained_handle() {
+    let (fixture, recorder) = recording_box().await;
+    let bx = &fixture.box_impl;
+    let _child = install_shim(bx);
+    let lookup = || bx.runtime.get(bx.id().as_str());
+    let retained = lookup().await.unwrap().unwrap();
+    let mut next = bx.state.read().clone();
+    next.started_at = Some(next.started_at.unwrap() + chrono::Duration::seconds(1));
+    bx.runtime.box_manager.save_box(bx.id(), &next).unwrap();
+    let cached = lookup().await.unwrap().unwrap();
+    assert!(cached.network().update_outbound(disabled()).await.is_err());
+    assert_eq!(recorder.0.lock().unwrap().reads, 0);
+    drop(cached);
+    drop(retained);
+    let fresh = lookup().await.unwrap().unwrap();
+    fresh.network().update_outbound(disabled()).await.unwrap();
+    assert_eq!(recorder.0.lock().unwrap().writes, [disabled()]);
+}
+
+#[tokio::test]
+async fn outbound_cold_start_rejection_preserves_evidence_and_marks_failed() {
+    let (fixture, _) = recording_box().await;
+    let bx = &fixture.box_impl;
+    let state = BoxState::new();
+    bx.runtime.box_manager.save_box(bx.id(), &state).unwrap();
+    put_control(bx, &serde_json::json!({"revision":"not valid"}));
+    let before = read_control(bx);
+    let cache = Arc::new(RwLock::new(state.clone()));
+    let builder = crate::litebox::init::BoxBuilder::new(
+        bx.runtime.clone(),
+        bx.config.clone(),
+        state,
+        Some(cache.clone()),
+    )
+    .unwrap();
+    let error = builder
+        .build(false, CancellationToken::new())
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        error.to_string().contains("invalid outbound control"),
+        "{error}"
+    );
+    assert_eq!(cache.read().status, BoxStatus::Failed);
+    assert_eq!(reacquire(bx).state.read().status, BoxStatus::Failed);
+    assert_eq!(read_control(bx), before);
 }
 
 fn disabled() -> OutboundNetworkConfig {
@@ -245,13 +511,16 @@ async fn outbound_unknown_sqlite_commit_reads_the_actual_row_without_replaying()
                 )
                 .unwrap();
         }
-        bx.runtime
-            .box_manager
-            .store()
-            .hide_outbound_result
-            .store(true, Ordering::SeqCst);
+        if !abort {
+            bx.runtime
+                .box_manager
+                .store()
+                .hide_outbound_result
+                .store(true, Ordering::SeqCst);
+        }
         let err = bx.update_outbound(disabled()).await.unwrap_err();
         assert!(err.to_string().contains("uncertain"), "{err}");
+        assert_eq!(bx.state.read().outbound_policy.as_ref(), Some(&saved));
         let expected = if abort { saved } else { disabled() };
         check_details(bx, &expected).await;
         assert_eq!(backend.outbound().await.unwrap(), disabled());
@@ -274,6 +543,35 @@ async fn outbound_prepare_error_restores_live_predecessor_once() {
         backend.0.lock().unwrap().writes,
         vec![prior.clone(), disabled(), prior]
     );
+}
+
+#[tokio::test]
+async fn outbound_cancel_during_put_keeps_lock_until_saved() {
+    let (fixture, backend) = recording_box().await;
+    let bx = fixture.box_impl.clone();
+    bx.update_outbound(disabled()).await.unwrap();
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    backend.0.lock().unwrap().applied = Some(barrier.clone());
+    let caller = bx.clone();
+    let task = tokio::spawn(async move { caller.update_outbound(Default::default()).await });
+    tokio::time::timeout(Duration::from_secs(3), barrier.wait())
+        .await
+        .unwrap();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    let probe = || BoxImpl::try_with_operation(&bx.runtime, bx.id(), || Ok(()));
+    assert!(
+        matches!(probe(), Err(BoxliteError::InvalidState(_))),
+        "lost lock during PUT"
+    );
+    barrier.wait().await;
+    tokio::time::timeout(Duration::from_secs(3), bx.with_operation(async { Ok(()) }))
+        .await
+        .unwrap()
+        .unwrap();
+    probe().unwrap();
+    check_details(&bx, &OutboundNetworkConfig::default()).await;
+    assert_eq!(backend.0.lock().unwrap().writes.len(), 2);
 }
 
 #[tokio::test]
@@ -383,7 +681,7 @@ async fn outbound_upgrade_requires_an_exited_process_and_unchanged_evidence() {
     let before = read_control(bx);
     assert!(store.save_policy(id, &disabled(), None).is_err());
     assert_eq!(read_control(bx), before);
-    assert!(store.prepare_outbound(id, true).unwrap().is_none());
+    assert!(store.prepare_outbound(id, true).unwrap().1.is_none());
     assert_eq!(read_control(bx), None);
     put_control(
         bx,
@@ -392,6 +690,26 @@ async fn outbound_upgrade_requires_an_exited_process_and_unchanged_evidence() {
     bx.update_outbound(disabled()).await.unwrap();
     assert_eq!(read_control(bx), None);
     check_details(bx, &disabled()).await;
+}
+
+#[tokio::test]
+async fn outbound_writer_timeout_restores_the_installed_policy() {
+    let (fixture, backend) = recording_box().await;
+    let bx = &fixture.box_impl;
+    let _child = install_shim(bx);
+    bx.update_outbound(disabled()).await.unwrap();
+    let writer = database(bx);
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let result = bx.update_outbound(OutboundNetworkConfig::default()).await;
+    writer.execute_batch("ROLLBACK").unwrap();
+
+    assert!(result.is_err());
+    check_details(bx, &disabled()).await;
+    assert_eq!(backend.outbound().await.unwrap(), disabled());
+    assert_eq!(
+        backend.0.lock().unwrap().writes,
+        [disabled(), OutboundNetworkConfig::default(), disabled()]
+    );
 }
 
 #[tokio::test]
