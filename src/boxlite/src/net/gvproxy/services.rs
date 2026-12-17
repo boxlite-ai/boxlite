@@ -125,15 +125,30 @@ impl GvproxyBackend {
         path: &str,
         body: Option<String>,
     ) -> BoxliteResult<(u16, String)> {
+        Self::exchange(
+            &self.control_socket_path,
+            self.outbound_read_limit,
+            method,
+            path,
+            body,
+        )
+        .await
+    }
+
+    pub(super) async fn exchange(
+        socket: &std::path::Path,
+        limit: usize,
+        method: Method,
+        path: &str,
+        body: Option<String>,
+    ) -> BoxliteResult<(u16, String)> {
         let exchange = async move {
-            let stream = UnixStream::connect(&self.control_socket_path)
-                .await
-                .map_err(|e| {
-                    BoxliteError::Network(format!(
-                        "gvproxy services connect {} failed: {e}",
-                        self.control_socket_path.display()
-                    ))
-                })?;
+            let stream = UnixStream::connect(socket).await.map_err(|e| {
+                BoxliteError::Network(format!(
+                    "gvproxy services connect {} failed: {e}",
+                    socket.display()
+                ))
+            })?;
 
             let (mut sender, conn) = http1::handshake(TokioIo::new(stream)).await.map_err(|e| {
                 BoxliteError::Network(format!("gvproxy services handshake failed: {e}"))
@@ -160,8 +175,8 @@ impl GvproxyBackend {
 
             let status = resp.status().as_u16();
             let body = resp.into_body();
-            let collected = if path == "/network/outbound" {
-                Limited::new(body, self.outbound_read_limit).collect().await
+            let collected = if matches!(path, "/network/outbound" | "/network/guest-link") {
+                Limited::new(body, limit).collect().await
             } else {
                 body.collect().await.map_err(Into::into)
             };

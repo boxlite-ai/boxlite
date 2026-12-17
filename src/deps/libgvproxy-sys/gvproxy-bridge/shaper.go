@@ -409,7 +409,7 @@ type shapedConn struct {
 	// RX queue between Write and the pacer goroutine. Bounded both by frame
 	// count (the channel capacity) and by bytes (maxQueueBytes); a frame that
 	// would exceed either is dropped and counted rather than blocking Write.
-	queue         chan []byte
+	queue         chan queuedFrame
 	queueBytes    atomic.Int64 // bytes currently queued
 	maxQueueBytes int64
 
@@ -451,7 +451,7 @@ func newShapedConn(conn net.Conn, prefixLen int, cfg *RateLimitConfig, now func(
 		c.rxTokenBucket = newTokenBucket(cfg.RX, now)
 		queueBytes, queueFrames := queueBounds(cfg.RX)
 		c.maxQueueBytes = queueBytes
-		c.queue = make(chan []byte, queueFrames)
+		c.queue = make(chan queuedFrame, queueFrames)
 		go c.pace()
 	}
 	return c
@@ -610,6 +610,11 @@ func (c *shapedConn) Read(p []byte) (int, error) {
 	return n, err
 }
 
+type queuedFrame struct {
+	data  []byte
+	admit func() bool
+}
+
 // Write shapes RX, what reaches the box, by queueing rather than blocking.
 //
 // Two upstream facts make queue-and-drop the only legal strategy here:
@@ -631,6 +636,11 @@ func (c *shapedConn) Read(p []byte) (int, error) {
 // frame is fine without a pool: the queue is bounded and drains at the
 // configured rate, so churn is capped by the limit the user asked for.
 func (c *shapedConn) Write(p []byte) (int, error) {
+	return c.WriteFrame(p, nil)
+}
+
+// WriteFrame preserves the switch's admission interval through pacing and retries.
+func (c *shapedConn) WriteFrame(p []byte, admit func() bool) (int, error) {
 	if c.rxTokenBucket == nil {
 		return c.Conn.Write(p)
 	}
@@ -645,7 +655,7 @@ func (c *shapedConn) Write(p []byte) (int, error) {
 	copy(frame, p)
 
 	select {
-	case c.queue <- frame:
+	case c.queue <- queuedFrame{frame, admit}:
 		c.queueBytes.Add(size)
 	default:
 		c.dropped(size)
@@ -669,7 +679,8 @@ func (c *shapedConn) pace() {
 		case <-c.stop:
 			c.drain()
 			return
-		case frame := <-c.queue:
+		case queued := <-c.queue:
+			frame := queued.data
 			c.dequeue(frame)
 
 			// The frame arrives whole, so the only adjustment needed is to
@@ -686,19 +697,23 @@ func (c *shapedConn) pace() {
 					return
 				}
 			}
-			if !c.writeFrame(frame) {
+			if !c.writeFrame(queued, charge) {
 				return
 			}
-			c.stats.rxDeliveredBytes.Add(charge)
 		}
 	}
 }
 
 // writeFrame reports whether the pacer should keep running.
-func (c *shapedConn) writeFrame(frame []byte) bool {
+func (c *shapedConn) writeFrame(frame queuedFrame, charge int64) bool {
 	for {
-		if _, err := c.Conn.Write(frame); err != nil {
-			if errors.Is(err, syscall.ENOBUFS) {
+		if frame.admit != nil && !frame.admit() {
+			c.dropped(int64(len(frame.data)))
+			return true
+		}
+		n, err := c.Conn.Write(frame.data)
+		if err != nil || n != len(frame.data) {
+			if n == 0 && errors.Is(err, syscall.ENOBUFS) {
 				// The same retry upstream performs (gvisor-tap-vsock#367), but
 				// paced: a bare continue spins a core while the buffer drains.
 				if !c.sleep(200 * time.Microsecond) {
@@ -713,6 +728,7 @@ func (c *shapedConn) writeFrame(frame []byte) bool {
 			_ = c.Conn.Close()
 			return false
 		}
+		c.stats.rxDeliveredBytes.Add(charge)
 		return true
 	}
 }
@@ -720,7 +736,8 @@ func (c *shapedConn) writeFrame(frame []byte) bool {
 func (c *shapedConn) drain() {
 	for {
 		select {
-		case frame := <-c.queue:
+		case queued := <-c.queue:
+			frame := queued.data
 			c.dequeue(frame)
 			c.dropped(int64(len(frame)))
 		default:

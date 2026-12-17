@@ -49,7 +49,7 @@ func (b *policyBackend) Start(context.Context, string, *string, map[string]strin
 }
 
 func TestExtendedStartupRecovery(t *testing.T) {
-	for _, scenario := range []string{"direct", "expired", "handoff", "missing", "executing", "lost_failure", "lost_success", "replaced"} {
+	for _, scenario := range []string{"route_lost", "lost_native", "direct", "expired", "handoff", "missing", "executing", "lost_failure", "lost_success", "replaced"} {
 		t.Run(scenario, func(t *testing.T) {
 			h := newHarness(t, nil)
 			e := h.executor
@@ -60,6 +60,15 @@ func TestExtendedStartupRecovery(t *testing.T) {
 			job.Id = uuid.NewString()
 			job.SetPayload(`{"id":"box-1","outbound":{"mode":"enabled","allow_net":[],"deny_net":["example.org:443"]}}`)
 			job.ResourceId = "box-1"
+			if scenario == "route_lost" || scenario == "lost_native" {
+				t.Setenv("BOXLITE_GUEST_DUAL_STACK", "0")
+				if scenario == "lost_native" {
+					t.Setenv("BOXLITE_GUEST_DUAL_STACK", "1")
+				}
+				job.Type = api.JOBTYPE_START_BOX
+				job.SetPayload(strings.Replace(*job.Payload, "example.org:443", "[2606:4700::1]:443", 1))
+				b.saved.Network.Outbound.DenyNet = []string{"[2606:4700::1]:443"}
+			}
 			if b.fail {
 				job.Type = api.JOBTYPE_START_BOX
 			}
@@ -127,6 +136,9 @@ func TestExtendedStartupRecovery(t *testing.T) {
 					t.Fatal("missing sanitized failure evidence", err)
 				}
 			}
+			if scenario == "lost_native" {
+				t.Setenv("BOXLITE_GUEST_DUAL_STACK", "0")
+			}
 			// Simulate loss of all process memory, including the direct dispatch cache.
 			restart := &Executor{client: e.client, log: e.log, backend: b, checkpointWorkDir: e.checkpointWorkDir}
 			restart.RetryStartupReports(ctx)
@@ -145,7 +157,10 @@ func TestExtendedStartupRecovery(t *testing.T) {
 				count = 0
 			case "lost_failure":
 				expected = []api.JobStatus{api.JOBSTATUS_FAILED, api.JOBSTATUS_FAILED}
-			case "lost_success":
+			case "route_lost":
+				expected = []api.JobStatus{api.JOBSTATUS_FAILED}
+				count = 0
+			case "lost_success", "lost_native":
 				expected = []api.JobStatus{api.JOBSTATUS_COMPLETED, api.JOBSTATUS_COMPLETED}
 			case "replaced":
 				if _, err := os.Stat(path); err != nil {

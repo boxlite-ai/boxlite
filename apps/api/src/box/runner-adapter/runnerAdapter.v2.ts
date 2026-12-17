@@ -502,7 +502,7 @@ export class RunnerAdapterV2 implements RunnerAdapter {
 
     await this.assertFilestoreVolumeSupport(box)
     const extended = requiresExtendedOutbound(box)
-    if (extended && !supportsExtendedOutbound(this.runner)) {
+    if (extended && !supportsExtendedOutbound(this.runner, box)) {
       throw new Error('Extended outbound policy requires a capable v2 runner')
     }
     const payload = {

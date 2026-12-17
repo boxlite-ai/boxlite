@@ -602,10 +602,12 @@ export const unitEnvironmentBlock = ({
   volumeBackend,
   registryProxyHost,
   runnerEnv,
+  cloudScope,
   dataDiskIdentity = null,
   secretFetchInstanceIds,
 }: Pick<UpgradeTarget, 'otlpUrl' | 'secretServerUrl' | 'volumeBackend' | 'registryProxyHost' | 'runnerEnv'> & {
   apiUrl: string
+  cloudScope?: string
   /**
    * The fleet's data-disk identity, or null where the cloud's runners keep box
    * state on the root disk and have no disk to name. Only the GCP policy names
@@ -616,6 +618,7 @@ export const unitEnvironmentBlock = ({
   secretFetchInstanceIds?: readonly string[] | null
 }): string => {
   assertUnitEnvironment({ apiUrl, otlpUrl, secretServerUrl, volumeBackend, registryProxyHost })
+  if (cloudScope !== undefined && !/^[A-Za-z0-9_-]+$/.test(cloudScope)) throw new RunnerUpgradeError('Invalid GCP network scope')
   if (dataDiskIdentity) assertDataDiskIdentity(dataDiskIdentity)
   if (secretFetchInstanceIds && !secretServerUrl) throw new RunnerUpgradeError('Runner enrollment requires a fetch URL')
   const enrollment = secretFetchInstanceIds && secretServerUrl
@@ -636,6 +639,7 @@ export const unitEnvironmentBlock = ({
     ...(secretServerUrl && !enrollment ? [`'SECRET_SERVER_URL=${secretServerUrl}'`] : []),
     ...(volumeBackend ? [`'VOLUME_STORAGE_BACKEND=${volumeBackend}'`] : []),
     ...(registryProxyHost ? [`'REGISTRY_PROXY_HOST=${registryProxyHost}'`] : []),
+    ...(cloudScope ? [`'BOXLITE_GCP_NETWORK=${cloudScope}'`] : []),
     ...(dataDiskIdentity ? [`'GCP_PROJECT_ID=${dataDiskIdentity.project}'`, `'GCP_ZONE=${dataDiskIdentity.zone}'`] : []),
   ].join(' ')
   /*

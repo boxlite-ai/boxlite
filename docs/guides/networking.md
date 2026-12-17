@@ -145,6 +145,22 @@ ports, IPv6 rules or more than ten allows. When a warm Box is assigned,
 the Runner applies the policy before delivery. Connections already
 established during warmup can continue.
 
+Native IPv6 in either list also requires `extended_dual_stack`. A mapped
+address such as `::ffff:192.0.2.1` follows IPv4 policy.
+
+If a warm Box cannot apply a native rule, the API retires that candidate
+and tries direct placement on a compatible Runner. If none is available,
+creation fails. Updating an existing IPv4-only Box with a native IPv6
+rule fails and keeps the previous policy.
+
+On managed GCP Runners, platform restrictions take precedence over user
+allows and TLS secret routes. The Guest cannot dial metadata, private
+services, Runner addresses or the managed IPv6 subnet directly. The
+filter also blocks the private and restricted Google API ranges over
+both IPv4 and IPv6.
+
+Gateway DNS remains available. See [Runner networking](../../apps/infra/docs/runners.md#runner-networking).
+
 Use `network.outbound.deny_net` on REST creation and `deny_net` alongside
 `mode` and `allow_net` on PUT. Read the current lists from Box details.
 Send `[]` to clear denials explicitly.
@@ -189,6 +205,27 @@ Each list accepts up to 64 entries, counting duplicates. Specify an address, CID
 An optional port ranges from 1 to 65535.
 
 Bracket IPv6 when adding a port, as in `[2001:db8::/32]:443`. Parsing IPv6 rules does not enable guest IPv6.
+
+For local development set `BOXLITE_GUEST_DUAL_STACK=1` in the host environment
+before starting BoxLite. Use a kernel with IPv6 enabled and the matching
+Guest and shim.
+
+Startup checks the Guest address and default route before
+creating the container. Native outbound connections require public IPv6
+destinations and a working host IPv6 route.
+
+Disabling outbound invalidates queued frames, including frames waiting
+for bandwidth. A write already admitted to the link can finish. Enabling
+outbound again cannot revive discarded frames.
+
+| Time | Action | Delivery |
+| --- | --- | --- |
+| 1 | The link admits write A while reply B waits in a queue. | A can finish. |
+| 2 | Outbound is disabled. | B loses permission to reach the Guest. |
+| 3 | Outbound is enabled and reply C arrives. | C can reach the Guest. B stays blocked. |
+
+Changing rules while outbound stays enabled preserves the current
+delivery interval, so B can still reach the Guest.
 
 A bare name grants HTTP on 80 and TLS on 443. A name with a port grants either protocol on that destination port.
 

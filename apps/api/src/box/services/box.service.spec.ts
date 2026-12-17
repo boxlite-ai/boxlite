@@ -733,6 +733,64 @@ describe('BoxService inbound defaults', () => {
     expect(boxRepository.update).not.toHaveBeenCalled()
   })
 
+  it.each(['policy', 'claim'])(
+    'only retries native cold placement after a failed warm PUT (failure=%s)',
+    async (failure) => {
+      const runner = {
+        id: 'runner-1',
+        apiVersion: '2',
+        capabilities: ['extended-outbound', 'extended_dual_stack'],
+        state: RunnerState.READY,
+        draining: false,
+      }
+      const select = jest.fn().mockResolvedValue(runner)
+      const { service, warmPoolService, boxRepository } = makeCreateService({
+        runnerService: { findOne: jest.fn().mockResolvedValue(runner), getRandomAvailableRunner: select },
+        imageResolverService: {
+          resolve: jest.fn().mockResolvedValue({ ref: 'quay.io/acme/app@sha256:resolved', isOrgOwned: false }),
+        },
+        redis: { exists: jest.fn().mockResolvedValue(0) },
+      })
+      const stamp = new Date()
+      const retirePolicy = jest.fn().mockResolvedValue(undefined)
+      Object.assign(warmPoolService, { reservePolicy: jest.fn().mockResolvedValue(stamp), retirePolicy })
+      warmPoolService.fetchWarmPoolBox.mockResolvedValue({
+        id: 'pool-1',
+        runnerId: runner.id,
+        cpu: 2,
+        mem: 4,
+        disk: 10,
+        state: BoxState.STARTED,
+      })
+      const put = jest.spyOn(networkPolicy, 'setRunnerOutbound').mockResolvedValue(undefined)
+      if (failure === 'policy') put.mockRejectedValue(new Error('native IPv6 requires a dual-stack guest link'))
+      else boxRepository.update.mockRejectedValue(new Error('claim outcome unknown'))
+      try {
+        const outboundDenyNet = ['[2606:4700::1]:443']
+        const create = service.create(
+          { name: 'claimed', image: 'quay.io/acme/app:v1', outboundDenyNet } as any,
+          { id: 'org-1' } as any,
+          Context.user(),
+        )
+        if (failure === 'policy') {
+          const result = await create
+          expect(result.id).not.toBe('pool-1')
+          expect(boxRepository.update).not.toHaveBeenCalled()
+          expect(select.mock.calls[0][0]).toMatchObject({ requiresNativeIPv6: true })
+          expect(boxRepository.insert).toHaveBeenCalledTimes(1)
+          expect(boxRepository.insert.mock.calls[0][0]).toMatchObject({ outboundDenyNet, runnerId: runner.id })
+        } else {
+          await expect(create).rejects.toThrow('claim outcome unknown')
+          expect(boxRepository.insert).not.toHaveBeenCalled()
+        }
+        expect(put).toHaveBeenCalledTimes(1)
+        expect(retirePolicy).toHaveBeenCalledWith('pool-1', runner.id, stamp)
+      } finally {
+        put.mockRestore()
+      }
+    },
+  )
+
   it.each([true, false])('waits for a warm policy before claiming the Box (ack=%s)', async (ack) => {
     const runner = { id: 'runner-1', apiVersion: '2', capabilities: ['extended-outbound'] }
     const { service, warmPoolService, boxRepository } = makeCreateService({

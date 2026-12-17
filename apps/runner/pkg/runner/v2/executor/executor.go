@@ -24,6 +24,7 @@ import (
 	apiclient "github.com/boxlite-ai/boxlite/libs/api-client-go"
 	"github.com/boxlite-ai/common-go/pkg/utils"
 	"github.com/boxlite-ai/runner/internal/metrics"
+	"github.com/boxlite-ai/runner/pkg/api/dto"
 	runnerapiclient "github.com/boxlite-ai/runner/pkg/apiclient"
 	"github.com/boxlite-ai/runner/pkg/backend"
 	"github.com/boxlite-ai/runner/pkg/storage"
@@ -338,6 +339,9 @@ func (e *Executor) dispatchJob(ctx context.Context, job *apiclient.Job) (any, er
 		span.SetAttributes(attribute.String("resource.id", resourceId))
 	}
 
+	if p := jobPolicy(job); p != nil && p.RequiresNativeIPv6() && !dto.DualStackReady() {
+		return nil, fmt.Errorf("Runner lacks native IPv6 connectivity")
+	}
 	// Dispatch to handler
 	var resultMetadata any
 	var err error

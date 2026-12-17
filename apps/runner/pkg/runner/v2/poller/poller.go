@@ -14,6 +14,7 @@ import (
 	"time"
 
 	apiclient "github.com/boxlite-ai/boxlite/libs/api-client-go"
+	"github.com/boxlite-ai/runner/pkg/api/dto"
 	runnerapiclient "github.com/boxlite-ai/runner/pkg/apiclient"
 	"github.com/boxlite-ai/runner/pkg/runner/v2/executor"
 )
@@ -203,7 +204,7 @@ func (s *Service) pollJobs(ctx context.Context) ([]apiclient.Job, error) {
 	// healthcheck report: the poll is the claim, so the binary on the other
 	// end must state what it can do at claim time.
 	if len(s.capabilities) > 0 {
-		req = req.Capabilities(strings.Join(s.capabilities, ","))
+		req = req.Capabilities(strings.Join(dto.LiveCapabilities(s.capabilities), ","))
 	}
 
 	// Execute poll request

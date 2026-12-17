@@ -36,11 +36,17 @@ impl GuestInterface {
     /// This must be called first after connection, before Container.Init.
     /// Sets up volumes (virtiofs + block devices) and network.
     pub async fn init(&mut self, request: GuestInitRequest) -> BoxliteResult<()> {
+        let expected = request.ipv6.clone();
         tracing::debug!("Sending GuestInit request");
         let response = self.client.init(request).await?.into_inner();
 
         match response.result {
-            Some(guest_init_response::Result::Success(_)) => {
+            Some(guest_init_response::Result::Success(success)) => {
+                if success.ipv6 != expected {
+                    return Err(BoxliteError::Network(
+                        "Guest did not confirm this IPv6 link".into(),
+                    ));
+                }
                 tracing::debug!("Guest initialized");
                 Ok(())
             }
@@ -245,6 +251,7 @@ impl GuestInterface {
 impl From<GuestInitConfig> for GuestInitRequest {
     fn from(config: GuestInitConfig) -> Self {
         Self {
+            ipv6: None,
             volumes: config.volumes.into_iter().map(|v| v.into_proto()).collect(),
             network: config.network.map(|n| NetworkInit {
                 interface: n.interface,

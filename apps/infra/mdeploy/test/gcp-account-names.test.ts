@@ -5,6 +5,7 @@ import test from 'node:test'
 import { NameError, SERVICE_ACCOUNT_LIMIT } from 'naming'
 import type { WorkloadRole } from '../stack/network.ts'
 import { gcpNetworkProvider } from '../stack/providers/gcp/network.ts'
+import { unitEnvironmentBlock } from '../stack/runner-upgrade.ts'
 import { recordServices } from './service-recording.ts'
 
 const declared = JSON.parse(readFileSync(new URL('../../mstage.env.json', import.meta.url), 'utf8')) as {
@@ -45,7 +46,8 @@ for (const stage of ['dev', 'prod', 'stage']) {
     const ids = accounts.map((account) => account.args.accountId)
     assert.equal(new Set(ids).size, 5, 'each workload needs a distinct identity')
     for (const [role, logical] of Object.entries(roles)) {
-      const account = accounts.find((resource) => resource.logical === logical)!
+      const account = accounts.find((resource) => resource.logical === logical)
+      assert.ok(account)
       const artifact =
         stage === 'stage'
           ? (({ 'otel-collector': 'otel', 'registry-proxy': 'registry' } as Record<string, string>)[role] ?? role)
@@ -56,7 +58,8 @@ for (const stage of ['dev', 'prod', 'stage']) {
       assert.equal(account.args.displayName, `BoxLite ${role} (${stage})`)
       assert.equal(built.placements[role], `${logical}:email`)
     }
-    const internal = built.resources.find((resource) => resource.logical === 'InternalFirewall')!
+    const internal = built.resources.find((resource) => resource.logical === 'InternalFirewall')
+    assert.ok(internal)
     assert.deepEqual(internal.args.sourceServiceAccounts.map(String), [
       'ApiServiceAccount:email',
       'ProxyServiceAccount:email',
@@ -75,3 +78,37 @@ test('stage aliases retain the shared length guard', () => {
 test('other long environment names retain their existing refusal', () => {
   assert.throws(() => networkFor('preview'), /is 33 characters and the limit is 30/)
 })
+
+for (const enabled of [false, true]) {
+  test(`GCP scope and ingress follow the Runner IPv6 opt-in (${enabled})`, () => {
+    const resources = recordServices(declared.app, 'dev', () => {
+      const network = gcpNetworkProvider({project:'boxlite-dev-project',region:'us-east5',appShort:declared.appShort})({
+        internetEgress: true, ...(enabled && {runnerExternalIpv6:true}),
+      })
+      const placement = network.placementFor('runner')
+      assert.equal(placement.cloud, 'gcp')
+      if (placement.cloud !== 'gcp') throw new Error('wrong provider')
+      const cloudScope = String(placement.cloudScope)
+      const scope = JSON.parse(Buffer.from(cloudScope, 'base64url').toString())
+      assert.equal(scope.stage, 'dev')
+      assert.equal(scope.runner_ipv6, enabled ? '2600:1900::/64' : undefined)
+      for (const name of ['runner','cloud_run','managed_proxy','gke_pods','gke_services','private_services']) {
+        assert.match(scope[name], /^\d+\.\d+\.\d+\.\d+\/\d+$/)
+      }
+      const policy = unitEnvironmentBlock({apiUrl:'https://api.example.com',cloudScope})
+      assert.ok(policy.includes('BOXLITE_GCP_NETWORK='+cloudScope))
+      assert.throws(()=>unitEnvironmentBlock({apiUrl:'https://api.example.com',cloudScope:"bad'config"}))
+    })
+    const firewall = resources.find(r=>r.logical==='DenyIPv6IngressFirewall')
+    assert.equal(!!firewall,enabled)
+    if (firewall) {
+      assert.deepEqual(firewall.args.sourceRanges,['::/0'])
+      assert.deepEqual(firewall.args.denies,[{protocol:'all'}])
+      assert.equal(firewall.args.priority,65534)
+      assert.equal(firewall.args.direction,'INGRESS')
+    }
+    const subnet = resources.find((resource) => resource.logical === 'Subnetwork')
+    assert.ok(subnet)
+    assert.equal(subnet.args.stackType, enabled ? 'IPV4_IPV6' : undefined)
+  })
+}

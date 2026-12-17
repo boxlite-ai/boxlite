@@ -158,6 +158,7 @@ message GuestInitRequest {
 
   // Network configuration (optional)
   NetworkInit network = 2;
+  GuestIpv6 ipv6 = 3;
 }
 
 message GuestInitResponse {
@@ -167,7 +168,16 @@ message GuestInitResponse {
   }
 }
 
-message GuestInitSuccess {}
+message GuestIpv6 {
+  string interface = 1;
+  string guest = 2;
+  string gateway = 3;
+  string challenge = 4;
+}
+
+message GuestInitSuccess {
+  GuestIpv6 ipv6 = 1;
+}
 
 message GuestInitError {
   string reason = 1;
