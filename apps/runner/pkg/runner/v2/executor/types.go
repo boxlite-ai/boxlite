@@ -5,9 +5,12 @@
 
 package executor
 
+import "github.com/boxlite-ai/runner/pkg/api/dto"
+
 type StartBoxPayload struct {
-	AuthToken *string           `json:"authToken,omitempty"`
-	Metadata  map[string]string `json:"metadata,omitempty"`
+	AuthToken   *string                   `json:"authToken,omitempty"`
+	Metadata    map[string]string         `json:"metadata,omitempty"`
+	RuntimeLogs *dto.RuntimeLogsPolicyDTO `json:"runtimeLogs,omitempty"`
 }
 
 // MigrateArchivePayload carries the object key of the migration archive. The

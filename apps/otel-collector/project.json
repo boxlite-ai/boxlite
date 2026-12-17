@@ -24,7 +24,7 @@
       },
       "cache": true,
       "outputs": ["{workspaceRoot}/dist/apps/otel-collector/**/*"],
-      "inputs": ["default", "!{projectRoot}/config.yaml", "!{projectRoot}/config.dev.yaml"]
+      "inputs": ["default", "!{projectRoot}/config.yaml", "!{projectRoot}/config.dev.yaml", "!{projectRoot}/config.runtime-logs.yaml"]
     },
     "serve": {
       "executor": "nx:run-commands",
@@ -41,13 +41,21 @@
     "format": {
       "executor": "nx:run-commands",
       "options": {
-        "command": "cd {projectRoot}/exporter && go fmt ./..."
+        "commands": [
+          "cd {projectRoot}/exporter && go fmt ./...",
+          "cd {projectRoot}/runtimelogs && go fmt ./..."
+        ],
+        "parallel": false
       }
     },
     "test": {
       "executor": "nx:run-commands",
       "options": {
-        "command": "cd {projectRoot}/exporter && go test ./..."
+        "commands": [
+          "cd {projectRoot}/exporter && go test ./...",
+          "cd {projectRoot}/runtimelogs && go test ./..."
+        ],
+        "parallel": false
       }
     },
     "lint": {

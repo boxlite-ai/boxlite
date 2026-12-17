@@ -47,3 +47,8 @@ type CheckpointRestorer interface {
 	RestoreCheckpoint(context.Context, checkpoint.RestoreRequest, string, checkpoint.Artifacts, storage.ArchiveStore) (checkpoint.RestoreResult, error)
 	RetireCheckpointTarget(context.Context, string) error
 }
+
+// RuntimeLogsStarter starts a box with a control-plane runtime logs policy and epoch.
+type RuntimeLogsStarter interface {
+	StartWithRuntimeLogs(ctx context.Context, boxId string, authToken *string, metadata map[string]string, policy *dto.RuntimeLogsPolicyDTO) (string, error)
+}

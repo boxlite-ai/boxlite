@@ -159,6 +159,10 @@ async fn drop_oldest_queue_notifies_sender_when_receiver_drops() {
 
 enum FakeMode {
     DrainWithAck(std::sync::Mutex<Option<oneshot::Sender<bool>>>),
+    DrainWithHeader {
+        emit_header: bool,
+        seen_open: std::sync::Mutex<Option<oneshot::Sender<(bool, bool)>>>,
+    },
     CloseEarly,
     StreamError,
 }
@@ -223,6 +227,7 @@ impl ExecutionService for FakeLogService {
         let mut reqs = request.into_inner();
         let first = reqs.message().await?.expect("open request");
         assert!(!first.acknowledge);
+        let mut emit_filter_header = false;
         let stream: Self::SubscribeLogsStream = match &self.mode {
             FakeMode::DrainWithAck(ack_slot) => {
                 let ack_tx = ack_slot.lock().unwrap().take();
@@ -235,11 +240,29 @@ impl ExecutionService for FakeLogService {
                     };
                     let acked = matches!(
                         reqs.next().await,
-                        Some(Ok(LogRequest { acknowledge: true }))
+                        Some(Ok(LogRequest { acknowledge: true, .. }))
                     );
                     if let Some(tx) = ack_tx {
                         let _ = tx.send(acked);
                     }
+                })
+            }
+            FakeMode::DrainWithHeader {
+                emit_header,
+                seen_open,
+            } => {
+                emit_filter_header = *emit_header;
+                if let Some(tx) = seen_open.lock().unwrap().take() {
+                    let _ = tx.send((first.exclude_main, first.exclude_exec));
+                }
+                Box::pin(async_stream::try_stream! {
+                    yield stdout_chunk(0, b'm');
+                    yield exit_frame("exec-1", 0);
+                    yield LogEvent {
+                        event: Some(LogRecord::Drained(true)),
+                        ..Default::default()
+                    };
+                    let _ = reqs.next().await;
                 })
             }
             FakeMode::CloseEarly => Box::pin(async_stream::try_stream! {
@@ -249,7 +272,14 @@ impl ExecutionService for FakeLogService {
                 "transport boom",
             ))])),
         };
-        Ok(Response::new(stream))
+        let mut resp = Response::new(stream);
+        if emit_filter_header {
+            resp.metadata_mut().insert(
+                LOG_SOURCE_FILTER_HEADER,
+                tonic::metadata::MetadataValue::from_static("1"),
+            );
+        }
+        Ok(resp)
     }
 }
 
@@ -313,6 +343,51 @@ async fn subscribe_reports_early_guest_close_and_stream_errors() {
     subscribe(&session, tx).await;
     let err = logs.recv().await.unwrap().unwrap_err();
     assert!(err.to_string().contains("transport boom"));
+    assert!(logs.recv().await.is_none());
+    server.abort();
+}
+
+#[tokio::test]
+async fn partial_source_filter_refuses_legacy_guest_without_capability_header() {
+    let (seen_tx, seen_rx) = oneshot::channel();
+    let (port, server) = start_fake_server(FakeMode::DrainWithHeader {
+        emit_header: false,
+        seen_open: std::sync::Mutex::new(Some(seen_tx)),
+    })
+    .await;
+    let session = GuestSession::new(BoxTransport::Tcp { port });
+    let (tx, mut logs) = channel_with_sources(RuntimeLogSources {
+        main: true,
+        exec: false,
+    });
+    subscribe(&session, tx).await;
+
+    assert_eq!(seen_rx.await.unwrap(), (false, true));
+    let err = logs.recv().await.unwrap().unwrap_err();
+    assert!(matches!(err, BoxliteError::Unsupported(_)));
+    assert!(logs.recv().await.is_none());
+    server.abort();
+}
+
+#[tokio::test]
+async fn partial_source_filter_accepts_capable_guest_and_filters_mismatched_frames() {
+    let (seen_tx, seen_rx) = oneshot::channel();
+    let (port, server) = start_fake_server(FakeMode::DrainWithHeader {
+        emit_header: true,
+        seen_open: std::sync::Mutex::new(Some(seen_tx)),
+    })
+    .await;
+    let session = GuestSession::new(BoxTransport::Tcp { port });
+    let (tx, mut logs) = channel_with_sources(RuntimeLogSources {
+        main: true,
+        exec: false,
+    });
+    subscribe(&session, tx).await;
+
+    assert_eq!(seen_rx.await.unwrap(), (false, true));
+    // stdout_chunk is main=true (admitted), exit_frame is main=false (filtered by defense in depth).
+    let first = logs.recv().await.unwrap().unwrap();
+    assert!(first.main);
     assert!(logs.recv().await.is_none());
     server.abort();
 }

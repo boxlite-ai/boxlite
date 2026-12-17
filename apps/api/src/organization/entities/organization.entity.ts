@@ -179,6 +179,12 @@ export class Organization {
   @Column({ type: 'boolean', default: false })
   nestedVirtualizationEnabled = false
 
+  @Column({ name: 'main_logs_enabled', type: 'boolean', default: false })
+  mainLogsEnabled = false
+
+  @Column({ name: 'exec_logs_enabled', type: 'boolean', default: false })
+  execLogsEnabled = false
+
   @Column({ name: 'app_hosting_permissions', type: 'text', array: true, default: () => "'{}'::text[]" })
   appHostingPermissions: OrganizationResourcePermission[]
 

@@ -36,6 +36,10 @@ func (a *BoxliteAdapter) Start(ctx context.Context, boxId string, authToken *str
 	return a.client.Start(ctx, boxId, authToken, metadata)
 }
 
+func (a *BoxliteAdapter) StartWithRuntimeLogs(ctx context.Context, boxId string, authToken *string, metadata map[string]string, policy *dto.RuntimeLogsPolicyDTO) (string, error) {
+	return a.client.StartWithRuntimeLogs(ctx, boxId, authToken, metadata, policy)
+}
+
 func (a *BoxliteAdapter) Stop(ctx context.Context, boxId string, force bool) error {
 	return a.client.Stop(ctx, boxId, force)
 }

@@ -857,6 +857,32 @@ unsafe fn dispatch_event(event: RuntimeEvent) {
                 user_data,
                 result,
             } => dispatch_unit_event(result, user_data, cb),
+            RuntimeEvent::RunnerLogsConfigure {
+                cb,
+                user_data,
+                result,
+            } => match result {
+                Ok(Some(reader)) => cb(reader.take(), ptr::null_mut(), user_data as *mut c_void),
+                Ok(None) => cb(ptr::null_mut(), ptr::null_mut(), user_data as *mut c_void),
+                Err(err) => {
+                    let mut c_err = crate::error::error_to_c_error(err);
+                    cb(ptr::null_mut(), &mut c_err, user_data as *mut c_void);
+                    crate::boxlite_error_free(&mut c_err);
+                }
+            },
+            RuntimeEvent::RunnerLogsBatch {
+                cb,
+                user_data,
+                result,
+            } => match result {
+                Ok(Some(json)) => cb(json.into_raw(), ptr::null_mut(), user_data as *mut c_void),
+                Ok(None) => cb(ptr::null_mut(), ptr::null_mut(), user_data as *mut c_void),
+                Err(err) => {
+                    let mut c_err = crate::error::error_to_c_error(err);
+                    cb(ptr::null_mut(), &mut c_err, user_data as *mut c_void);
+                    crate::boxlite_error_free(&mut c_err);
+                }
+            },
         }
     }
 }

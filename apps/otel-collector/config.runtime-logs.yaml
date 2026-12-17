@@ -1,0 +1,63 @@
+# Dedicated BoxLite Runtime Logs Collector configuration.
+# Deployed independently from `config.yaml` (otel.otel_logs) with a locked max
+# replica cap so per-replica ClickHouse write budgets stay bounded without Redis.
+
+receivers:
+  boxlite_runtime_logs:
+    endpoint: ${env:RUNTIME_LOGS_LISTEN_ADDR:-0.0.0.0:4319}
+    api_url: ${env:BOXLITE_API_URL:-http://localhost:3000/api}
+    api_key: ${env:BOXLITE_API_KEY:-otel_collector_api_key}
+    auth_cache_ttl: ${env:RUNTIME_LOGS_AUTH_CACHE_TTL:-45s}
+    clickhouse_endpoint: ${env:CLICKHOUSE_ENDPOINT:-https://clickhouse-disabled.invalid:443}
+    clickhouse_database: ${env:BOX_LOGS_CLICKHOUSE_DATABASE:-box_runtime}
+    clickhouse_table: ${env:BOX_LOGS_CLICKHOUSE_TABLE:-box_logs}
+    clickhouse_username: ${env:BOX_LOGS_CLICKHOUSE_USERNAME:-box_logs_writer}
+    clickhouse_password: ${env:BOX_LOGS_CLICKHOUSE_PASSWORD:-unused}
+    max_replicas: ${env:RUNTIME_LOGS_MAX_REPLICAS:-2}
+    total_bytes_per_sec: ${env:RUNTIME_LOGS_TOTAL_BYTES_PER_SEC:-10485760}
+    total_records_per_sec: ${env:RUNTIME_LOGS_TOTAL_RECORDS_PER_SEC:-30000}
+    flush_interval: ${env:RUNTIME_LOGS_FLUSH_INTERVAL:-200ms}
+    max_batch_rows: ${env:RUNTIME_LOGS_MAX_BATCH_ROWS:-5000}
+    max_batch_bytes: ${env:RUNTIME_LOGS_MAX_BATCH_BYTES:-2097152}
+    max_compressed_body_bytes: ${env:RUNTIME_LOGS_MAX_COMPRESSED_BODY_BYTES:-2097152}
+    max_decompressed_body_bytes: ${env:RUNTIME_LOGS_MAX_DECOMPRESSED_BODY_BYTES:-8388608}
+    max_records_per_request: ${env:RUNTIME_LOGS_MAX_RECORDS_PER_REQUEST:-1024}
+    main_ttl_hours: ${env:RUNTIME_LOGS_MAIN_TTL_HOURS:-168}
+    exec_ttl_hours: ${env:RUNTIME_LOGS_EXEC_TTL_HOURS:-168}
+    customer_queue_size: ${env:RUNTIME_LOGS_CUSTOMER_QUEUE_SIZE:-256}
+    customer_workers: ${env:RUNTIME_LOGS_CUSTOMER_WORKERS:-4}
+
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_mib: ${env:RUNTIME_LOGS_MEMORY_LIMIT_MIB:-1024}
+    spike_limit_mib: ${env:RUNTIME_LOGS_MEMORY_SPIKE_MIB:-256}
+
+exporters:
+  # Pipeline sink placeholder: boxlite_runtime_logs performs synchronous ClickHouse
+  # confirmation and isolated async customer OTLP forwarding inside the receiver.
+  nop: {}
+
+extensions:
+  healthcheckv2:
+    use_v2: true
+    component_health:
+      include_permanent_errors: false
+      include_recoverable_errors: true
+      recovery_duration: 5m
+    http:
+      endpoint: '0.0.0.0:13133'
+      status:
+        enabled: true
+        path: '/health/status'
+      config:
+        enabled: true
+        path: '/health/config'
+
+service:
+  extensions: [healthcheckv2]
+  pipelines:
+    logs:
+      receivers: [boxlite_runtime_logs]
+      processors: [memory_limiter]
+      exporters: [nop]
