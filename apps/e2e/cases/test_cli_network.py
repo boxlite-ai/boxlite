@@ -52,6 +52,13 @@ async def test_cli_network_private_revoke_and_policy_readback(cli, rt, image, e2
         assert inspected["Network"]["Inbound"]["Mode"] == "enabled"
         assert await _reaches(box, REACHABLE_URL)
         assert not await _reaches(box, UNLISTED_URL)
+        await _cli(cli, e2e_auth, "network", "outbound", box.id, "enabled", "--deny-net", REACHABLE_HOST)
+        inspected = json.loads(await _cli(cli, e2e_auth, "inspect", box.id))[0]
+        assert inspected["Network"]["Outbound"]["DenyNet"] == [REACHABLE_HOST]
+        assert "DenyNet" not in inspected["Network"]["Inbound"]
+        assert not await _reaches(box, REACHABLE_URL)
+        await _cli(cli, e2e_auth, "network", "outbound", box.id, "enabled", "--clear-deny-net")
+        assert await _reaches(box, REACHABLE_URL)
         await _cli(cli, e2e_auth, "network", "outbound", box.id, "enabled")
         assert await _reaches(box, UNLISTED_URL)
         await _cli(cli, e2e_auth, "network", "tunnel", box.id, str(PORT), "--revoke")

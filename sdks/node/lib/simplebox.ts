@@ -151,6 +151,8 @@ export interface OutboundNetworkSpec {
 
   /** Outbound allowlist when network is enabled. */
   allowNet?: string[];
+  /** Overrides allowed destinations. Pass [] to clear saved denials. */
+  denyNet?: string[];
 }
 
 export interface InboundNetworkSpec {
@@ -214,6 +216,7 @@ function assertNetworkSpecShape(value: unknown): void {
         `SimpleBoxOptions.network.${direction} must be an object.`,
       );
     }
+    if (direction === "outbound") validateDenials(policy.denyNet);
     if (typeof policy.mode !== "string") {
       throw new TypeError(
         `SimpleBoxOptions.network.${direction}.mode is required and must be "enabled" or "disabled".`,
@@ -409,7 +412,7 @@ export class NetworkHandle {
     await box.network.updateInbound(spec);
   }
 
-  /** Replace outbound policy. Enabled with an empty list clears restrictions. */
+  /** Replace outbound policy. Include denials or pass denyNet: [] to clear them. */
   async updateOutbound(spec: OutboundNetworkSpec): Promise<void> {
     validateNetworkReplacement(spec, "outbound");
     const box = this.existingBox();
@@ -438,6 +441,16 @@ export class NetworkHandle {
   }
 }
 
+function validateDenials(value: unknown): void {
+  if (value === undefined) return;
+  if (
+    !Array.isArray(value) ||
+    Array.from(value).some((rule) => typeof rule !== "string" || !rule.trim())
+  ) {
+    throw new TypeError("denyNet must be an array of non-empty rules");
+  }
+}
+
 function validateNetworkReplacement(
   spec: unknown,
   direction: "inbound" | "outbound",
@@ -448,7 +461,15 @@ function validateNetworkReplacement(
   ) {
     throw new TypeError(`${direction}.mode must be "enabled" or "disabled"`);
   }
-  if (Object.keys(spec).some((key) => key !== "mode" && key !== "allowNet")) {
+  if (direction === "outbound") validateDenials(spec.denyNet);
+  if (
+    Object.keys(spec).some(
+      (key) =>
+        key !== "mode" &&
+        key !== "allowNet" &&
+        !(direction === "outbound" && key === "denyNet"),
+    )
+  ) {
     throw new TypeError(`unknown ${direction} policy field`);
   }
   const rules = spec.allowNet ?? [];

@@ -10,21 +10,26 @@ Each `update_*` method replaces one complete direction; it never patches. The ot
 Enabled outbound with no rules permits ordinary egress. Disabled mode blocks traffic and requires an empty allowlist.
 An inbound allowlist is unsupported.
 
-An omitted allowlist means an empty list. To clear existing local deny rules, explicitly supply an empty deny list.
+An omitted allowlist means an empty list. Send the denials you want to keep on each replacement.
+If denials are active or saved, omitting the deny list can cause the update to fail.
+
+Use an explicit empty deny list to clear all denials. Python `None` and Node `undefined` omit the field.
 
 ```python
 await box.network.update_inbound(boxlite.InboundNetworkSpec(mode="enabled"))
 await box.network.update_outbound(
-    boxlite.OutboundNetworkSpec(mode="enabled", allow_net=["*.example.com"])
+    boxlite.OutboundNetworkSpec(
+        mode="enabled", allow_net=["*.example.com"], deny_net=["private.example.com:443"]
+    )
 )
-await box.network.update_outbound(boxlite.OutboundNetworkSpec(mode="enabled"))  # default empty list
+await box.network.update_outbound(boxlite.OutboundNetworkSpec(mode="enabled", deny_net=[]))
 ```
 
 Python's synchronous API uses the same methods without `await`. Node uses
-`box.network.updateInbound(spec)` and `updateOutbound(spec)`, with `allowNet`.
+`box.network.updateInbound(spec)` and `updateOutbound(spec)`, with `allowNet` and `denyNet`.
 Rust uses `box.network().update_outbound(OutboundNetworkConfig { ... }).await`.
 
-| SDK | Inbound parameter | Outbound parameter | Empty outbound list |
+| SDK | Inbound parameter | Outbound parameter | Empty allowlist |
 | --- | --- | --- | --- |
 | Python | `InboundNetworkSpec` | `OutboundNetworkSpec` | Omit `allow_net` or pass `[]` |
 | Node | `InboundNetworkSpec` | `OutboundNetworkSpec` | Omit `allowNet` or pass `[]` |
@@ -59,16 +64,17 @@ object such as `{"mode":"enabled","allow_net":["example.com"]}`.
 ```bash
 boxlite network inbound mybox enabled
 boxlite network outbound mybox enabled --allow-net '*.example.com' --allow-net 10.0.0.0/8
-boxlite network outbound mybox enabled  # default empty list: unrestricted
+boxlite network outbound mybox enabled --allow-net '*.example.com' --deny-net 'private.example.com:443'
+boxlite network outbound mybox enabled --clear-deny-net
 boxlite network outbound mybox disabled
 boxlite inspect mybox
 ```
 
 | Contract | Behavior |
 | --- | --- |
-| Replacement | No implicit append; repeat `--allow-net` once per rule. |
+| Replacement | Repeat `--allow-net` and `--deny-net` once per rule. Use `--clear-deny-net` alone for the deny list on updates. |
 | Default list | Omit `--allow-net` to replace with an empty list. |
-| Rules | Exact hostname, wildcard hostname, IPv4 or IPv4 CIDR; no CSV. |
+| Rules | Up to 64 entries per list, including duplicates. Use hostnames, wildcard subdomains, IP addresses or CIDRs, optionally with a port. |
 | Invalid combinations | Reject inbound allowlists, disabled outbound with any `--allow-net`, and empty rules such as `''`. |
 | Local/serve outbound | Requires a running box created with networking enabled. |
 | Local inbound | Unsupported; inbound visibility is enforced by the cloud proxy. |
@@ -122,18 +128,17 @@ Persisting the replacement does not retain a separate list for later re-enabling
 Normal restart uses the latest saved policy. Defaults here mean an empty outbound
 allowlist, not a lookup of earlier, organization, or system configuration.
 
-### Creating with an allowlist
+### Creating with outbound rules
 
 Creation uses the same repeated-rule syntax:
 
 ```bash
-boxlite create --name mybox --allow-net '10.0.0.0/16' --allow-net 'openai.com' alpine:latest
+boxlite create --name mybox --allow-net '10.0.0.0/16' --allow-net 'openai.com' --deny-net '10.0.0.5:443' alpine:latest
 boxlite start mybox
 ```
 
-`--allow-net` implies enabled networking. Creation defaults remain enabled
-outbound with an empty list and disabled inbound. Creation with `--network
-disabled` cannot include rules because it provisions no NIC.
+Both `boxlite create` and `boxlite run` accept repeated rules. With no network flags, outbound is enabled and inbound is disabled.
+A Box created with `--network disabled` has no NIC and cannot use an allowlist.
 
 Creation and updates accept hostnames, wildcard subdomains, IPs and CIDRs
 with optional destination ports. Send one rule per entry, for example
@@ -165,10 +170,22 @@ Use `network.outbound.deny_net` on REST creation and `deny_net` alongside
 `mode` and `allow_net` on PUT. Read the current lists from Box details.
 Send `[]` to clear denials explicitly.
 
-Dashboard versions that read only the allowlist can label a deny-only
-Box unrestricted. Check the REST response before editing. The reference
-server rejects extended rules, and Python and Node clients that expose
-only allowlists cannot display the full policy.
+### Reading and editing rules
+
+Cloud Dashboard shows saved outbound rules in a read-only section under **Box details → Network**.
+Use the CLI, SDK or REST API to change the policy.
+In `boxlite inspect`, `DenyNet` appears under outbound when present.
+
+In the local Serve console, enter comma-separated destinations on the Network page.
+Select **Clear all denials on apply** to remove the last denial.
+After a failed save, check which direction failed and select clear again if needed.
+
+Some historical rules include a port that startup ignored.
+Serve displays those rules separately until you choose **Replace outbound rules**.
+Re-entering the same text applies the specified port, so check the intended destinations first.
+
+When creating a Box, set Python `network.outbound.deny_net` or Node `network.outbound.denyNet`.
+Reusing a named Box keeps its existing policy. The reference server rejects extended rules.
 
 ### Update paths
 

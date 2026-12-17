@@ -350,7 +350,7 @@ impl JsNetworkHandle {
         self.handle
             .network()
             .update_outbound(OutboundNetworkConfig {
-                deny_net: None,
+                deny_net: spec.deny_net,
                 mode: spec.mode.parse().map_err(map_err)?,
                 allow_net: spec.allow_net.unwrap_or_default(),
             })

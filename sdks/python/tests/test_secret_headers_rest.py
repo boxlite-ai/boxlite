@@ -64,9 +64,17 @@ def secret_rest_server():
                 "memory_mib": 512,
                 "privileged": False,
             }
+            if "network" in body:
+                info["network"] = body["network"]
+            boxes["/v1/boxes/secret-test"] = info
             if info["name"]:
                 boxes[f"/v1/boxes/{info['name']}"] = info
             self.reply(201, info)
+
+        def do_PUT(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            requests.append((self.command, self.path, body))
+            self.reply(200, {})
 
         def log_message(self, *args):
             pass
@@ -84,6 +92,43 @@ def secret_rest_server():
         server.shutdown()
         server.server_close()
         thread.join()
+
+
+@pytest.mark.asyncio
+async def test_outbound_rest_requests(secret_rest_server):
+    runtime, requests = secret_rest_server
+
+    def spec(denials=None):
+        if denials is None:
+            return boxlite.OutboundNetworkSpec("enabled", ["example.org"])
+        return boxlite.OutboundNetworkSpec("enabled", ["example.org"], deny_net=denials)
+
+    def options(denials=None):
+        return boxlite.BoxOptions(
+            image="alpine:latest", network=boxlite.NetworkSpec(outbound=spec(denials))
+        )
+
+    box = await runtime.create(options())
+    plain = {"mode": "enabled", "allow_net": ["example.org"]}
+    assert requests[-1][2]["network"] == plain
+    await box.network.update_outbound(spec())
+    path = "/v1/boxes/secret-test/network/outbound"
+    assert requests[-1] == ("PUT", path, plain)
+
+    denied = ["[2001:db8::1]:443"]
+    box, created = await runtime.get_or_create(options(denied), name="worker")
+    assert created
+    assert requests[-1][2]["network"]["outbound"] == {**plain, "deny_net": denied}
+    requests.clear()
+    for replacement in (["blocked.example.org"], []):
+        same, created = await runtime.get_or_create(options(replacement), name="worker")
+        assert not created and same.id == box.id
+        assert (await same.info()).network.outbound.deny_net == denied
+    assert all(method == "GET" for method, _, _ in requests)
+
+    for rules in (denied, []):
+        await box.network.update_outbound(spec(rules))
+        assert requests[-1] == ("PUT", path, {**plain, "deny_net": rules})
 
 
 @pytest.mark.asyncio
