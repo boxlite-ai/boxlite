@@ -27,7 +27,14 @@ pub(crate) struct VmRun {
 
 impl VmRun {
     pub(crate) fn create(spec: InstanceSpec) -> VmmResult<Self> {
-        let mut matches = inventory::iter::<VmRegistration>
+        Self::from_registry(spec, inventory::iter::<VmRegistration>)
+    }
+
+    fn from_registry<'a>(
+        spec: InstanceSpec,
+        entries: impl IntoIterator<Item = &'a VmRegistration>,
+    ) -> VmmResult<Self> {
+        let mut matches = entries
             .into_iter()
             .filter(|entry| entry.kind == spec.engine);
         let factory = matches
@@ -89,6 +96,16 @@ enum State {
 pub(crate) struct StopHandle(Arc<Mutex<State>>);
 
 impl StopHandle {
+    // A terminating signal thread cannot wait for a pending request to be replayed.
+    pub(crate) fn stop_if_ready(&self) -> VmmResult<bool> {
+        let control = match &*self.0.lock() {
+            State::Ready { control, .. } => control.clone(),
+            _ => return Ok(false),
+        };
+        control.stop()?;
+        Ok(true)
+    }
+
     pub(crate) fn stop(&self) -> VmmResult<()> {
         let control = match &mut *self.0.lock() {
             state @ (State::Waiting | State::PendingStop) => {

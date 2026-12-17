@@ -97,7 +97,15 @@ so a failed bind or a blocked request still permits shutdown. Only `run()`
 reports the exit reason or engine error. After exit, new requests cannot
 reach the old engine. Requests already in progress can finish.
 
-The shared listener forwards pause, resume, root disk growth and mount
+`VmHandle` verifies the shim identity again on the connected socket before
+sending a command or directory descriptor. If the path now belongs to a
+replacement shim, the connection closes without sending the request.
+
+`StopRequested` acknowledges the engine's stop request. The host still
+waits for launcher exit and reaps it even if the socket request fails.
+The in-process stop handle remains available while socket dispatch is busy.
+
+The shared listener forwards stop, pause, resume, root disk growth and mount
 operations over the existing `vmm.sock` protocol. Both ends restrict disk
 growth to Linux x86-64 Native and require `native` for live mount changes.
 The caller sets the pause

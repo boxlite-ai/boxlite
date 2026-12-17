@@ -31,7 +31,7 @@ fn spec() -> InstanceSpec {
 
 struct Fake(Box<dyn FnOnce(RunContext) -> VmmResult<VmExitReason>>);
 
-// The inventory factory runs on the calling thread. Taking the fixture also
+// The test factory runs on the calling thread. Taking the fixture also
 // detects duplicate creation without sharing state across parallel tests.
 thread_local! { static NEXT: Cell<Option<Fake>> = const { Cell::new(None) }; }
 
@@ -48,14 +48,16 @@ impl VmInstance for Fake {
     }
 }
 
-inventory::submit! {
-    VmRegistration { kind: ENGINE, create: |spec| Ok(Box::new(Fake::create(spec)?)) }
-}
-inventory::submit! {
-    VmRegistration { kind: VmmKind::Firecracker, create: |_| panic!("duplicate factory ran") }
-}
-inventory::submit! {
-    VmRegistration { kind: VmmKind::Firecracker, create: |_| panic!("duplicate factory ran") }
+fn create(spec: InstanceSpec) -> VmmResult<VmRun> {
+    let factory = VmRegistration {
+        kind: ENGINE,
+        create: |spec| Ok(Box::new(Fake::create(spec)?)),
+    };
+    let duplicate = VmRegistration {
+        kind: VmmKind::Firecracker,
+        create: |_| panic!("duplicate factory ran"),
+    };
+    VmRun::from_registry(spec, [&factory, &duplicate, &duplicate])
 }
 
 #[test]
@@ -68,33 +70,30 @@ fn requires_one_matching_registration_and_valid_input() {
     let mut duplicate = spec();
     duplicate.engine = VmmKind::Firecracker;
     assert!(matches!(
-        VmRun::create(duplicate),
+        create(duplicate),
         Err(VmmError::Runtime(boxlite_shared::BoxliteError::Engine(_)))
     ));
     let mut absent = spec();
     absent.engine = missing;
     assert!(
-        matches!(VmRun::create(absent), Err(VmmError::Unsupported(id)) if id == missing.as_checkpoint_engine_id())
+        matches!(create(absent), Err(VmmError::Unsupported(id)) if id == missing.as_checkpoint_engine_id())
     );
     let mut input = spec();
     input.checkpoint_restore = Some("checkpoint".into());
-    assert!(matches!(
-        VmRun::create(input),
-        Err(VmmError::Unsupported(_))
-    ));
+    assert!(matches!(create(input), Err(VmmError::Unsupported(_))));
 }
 
 #[test]
 fn preserves_creation_error_and_optional_control() {
     assert!(
-        matches!(VmRun::create(spec()), Err(VmmError::Io(e)) if e.raw_os_error() == Some(libc::ENOMEM))
+        matches!(create(spec()), Err(VmmError::Io(e)) if e.raw_os_error() == Some(libc::ENOMEM))
     );
     let (tx, rx) = mpsc::channel();
     NEXT.set(Some(Fake(Box::new(move |_| {
         tx.send(thread::current().id()).unwrap();
         Ok(VmExitReason::Unknown)
     }))));
-    let vm = VmRun::create(spec()).unwrap();
+    let vm = create(spec()).unwrap();
     assert_eq!(vm.run().unwrap(), VmExitReason::Unknown);
     assert_eq!(rx.try_recv().unwrap(), thread::current().id());
 }
@@ -130,7 +129,7 @@ fn early_stop_survives_registration_without_a_listener() {
         rx.try_recv().unwrap();
         Ok(VmExitReason::GuestReset)
     }))));
-    let vm = VmRun::create(spec()).unwrap();
+    let vm = create(spec()).unwrap();
     vm.stop_handle().stop().unwrap();
     assert_eq!(vm.run().unwrap(), VmExitReason::GuestReset);
 }
@@ -154,7 +153,7 @@ fn listener_failure_keeps_stop_available_until_run_error() {
         rx.recv_timeout(WAIT).unwrap();
         Err(io::Error::from_raw_os_error(libc::EIO).into())
     }))));
-    let vm = VmRun::create(input).unwrap();
+    let vm = create(input).unwrap();
     let stop = vm.stop_handle();
     thread::scope(|scope| {
         let signal_stop = stop.clone();
@@ -191,7 +190,7 @@ fn stop_and_exit_are_independent_of_busy_socket_dispatch() {
         rx.recv_timeout(WAIT).unwrap();
         Ok(VmExitReason::StopRequested)
     }))));
-    let vm = VmRun::create(input).unwrap();
+    let vm = create(input).unwrap();
     let stop = vm.stop_handle();
     let pause = || {
         let op = ControlOp::Vm {
@@ -226,7 +225,7 @@ fn retained_context_cannot_register_after_exit() {
         send.send(ctx).unwrap();
         Ok(VmExitReason::GuestShutdown)
     }))));
-    let vm = VmRun::create(spec()).unwrap();
+    let vm = create(spec()).unwrap();
     let stop = vm.stop_handle();
     vm.run().unwrap();
     let control = Arc::new(Control {
@@ -237,4 +236,41 @@ fn retained_context_cannot_register_after_exit() {
     let result = retained.try_recv().unwrap().register_control(control);
     assert!(matches!(result, Err(VmmError::Unavailable(_))));
     assert!(matches!(stop.stop(), Err(VmmError::Unavailable(_))));
+}
+
+#[test]
+fn production_registry_has_no_libkrun_factory() {
+    let mut input = spec();
+    input.engine = VmmKind::Libkrun;
+    assert!(matches!(
+        VmRun::create(input),
+        Err(VmmError::Unsupported(_))
+    ));
+}
+
+#[test]
+fn signal_stop_only_dispatches_to_a_registered_control() {
+    let controls = Controls::default();
+    let state = controls.0.clone();
+    let stop = StopHandle(state.clone());
+    assert!(!stop.stop_if_ready().unwrap());
+    let (stopped, rx) = mpsc::channel();
+    let control = Arc::new(Control {
+        stopped,
+        pausing: mpsc::channel().0,
+        release: Mutex::new(mpsc::channel().1),
+    });
+    let dir = tempfile::tempdir().unwrap();
+    Controls::register(
+        &state,
+        control,
+        &dir.path().join("vm.sock"),
+        VmmKind::Libkrun,
+    )
+    .unwrap();
+    assert!(rx.try_recv().is_err());
+    assert!(stop.stop_if_ready().unwrap());
+    rx.try_recv().unwrap();
+    drop(controls);
+    assert!(!stop.stop_if_ready().unwrap());
 }

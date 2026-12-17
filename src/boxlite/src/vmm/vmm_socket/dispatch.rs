@@ -35,6 +35,7 @@ fn handle_control_op(
                 .pause(ENGINE_TIMEOUT)
                 .map(|_| ControlReply::Vm(VmReply::Paused)),
             VmCommand::Resume => vm.resume().map(|_| ControlReply::Vm(VmReply::Resumed)),
+            VmCommand::Stop => vm.stop().map(|_| ControlReply::Vm(VmReply::StopRequested)),
             VmCommand::Save => Err(VmmError::Unsupported("save_checkpoint")),
         }
         .map_err(control_error),

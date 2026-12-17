@@ -110,14 +110,41 @@ impl VmHandle {
         Ok(VmExitReason::Unknown)
     }
 
-    /// Terminate and reap the recorded launcher.
+    /// Ask the engine to stop, then terminate and reap the recorded launcher.
     pub async fn stop(&self) -> VmmResult<()> {
+        self.request_shutdown().await;
         let vm = self.clone();
-        Ok(spawn_blocking(move || vm.stop_with_timeout(Duration::from_secs(2))).await??)
+        Ok(spawn_blocking(move || vm.stop_launcher(Duration::from_secs(2))).await??)
     }
 
-    /// Stop on the calling thread, allowing `timeout` for a graceful exit.
     pub(crate) fn stop_with_timeout(&self, timeout: Duration) -> boxlite_shared::BoxliteResult<()> {
+        // Synchronous cleanup can run on an SDK executor thread.
+        if self.run.identity.verify().is_ok() {
+            use crate::vmm::vmm_socket::{
+                ControlOp, ControlReply, VmCommand, VmReply, exchange_for_run,
+            };
+            let run = self.run.clone();
+            let op = ControlOp::Vm {
+                command: VmCommand::Stop,
+            };
+            let submit = || -> io::Result<_> {
+                std::thread::Builder::new()
+                    .name("vm-stop".into())
+                    .spawn(move || exchange_for_run(&run.identity, op, None, timeout))?
+                    .join()
+                    .map_err(|_| io::Error::other("stop thread panicked"))??
+                    .map_err(io::Error::other)
+            };
+            match submit() {
+                Ok(ControlReply::Vm(VmReply::StopRequested)) => {}
+                Ok(_) => tracing::warn!(pid = self.pid(), "Unexpected VM stop reply"),
+                Err(error) => tracing::debug!(pid = self.pid(), %error, "VM control unavailable"),
+            }
+        }
+        self.stop_launcher(timeout)
+    }
+
+    fn stop_launcher(&self, timeout: Duration) -> boxlite_shared::BoxliteResult<()> {
         tracing::debug!(pid = self.pid(), "VmHandle stopping shim");
         self.handler()?.stop_run(&self.run.identity, timeout)
     }
@@ -207,13 +234,12 @@ mod devices {
                     return Err(VmmError::Unsupported("device control"));
                 }
                 id.verify()?;
-                let path = id.layout.sockets().vmm_sock();
                 if std::time::Instant::now().checked_add(timeout).is_none() {
                     return Err(
                         BoxliteError::InvalidArgument("invalid device timeout".into()).into(),
                     );
                 }
-                let response = vmm_socket::exchange(&path, op, directory.as_ref(), timeout)
+                let response = vmm_socket::exchange_for_run(id, op, directory.as_ref(), timeout)
                     .map_err(|error| match error.kind() {
                         io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => {
                             VmmError::Unavailable(error)
@@ -229,6 +255,19 @@ mod devices {
                 })
             })
             .await?
+        }
+
+        pub(crate) async fn request_shutdown(&self) -> bool {
+            let budget = Duration::from_secs(10);
+            if let Err(error) = self
+                .command(VmCommand::Stop, VmReply::StopRequested, budget)
+                .await
+            {
+                tracing::debug!(pid = self.pid(), %error, "VM control unavailable");
+                return false;
+            }
+            tracing::debug!(pid = self.pid(), "VmHandle received stop acknowledgment");
+            true
         }
 
         pub async fn pause(&self, timeout: Duration) -> VmmResult<()> {

@@ -10,11 +10,16 @@ const WAIT: Duration = Duration::from_secs(5);
 #[derive(Default)]
 struct Devices {
     paused: AtomicBool,
+    stopped: AtomicBool,
     #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
     stored: Mutex<Option<ControlMount>>,
 }
 
 impl VmControl for Devices {
+    fn stop(&self) -> VmmResult<()> {
+        self.stopped.store(true, Ordering::SeqCst);
+        Ok(())
+    }
     fn pause(&self, timeout: Duration) -> VmmResult<()> {
         assert_eq!(timeout, Duration::from_secs(10));
         self.paused.store(true, Ordering::SeqCst);
@@ -316,4 +321,126 @@ async fn vm_contract_mount_recovers_an_unconfirmed_registration_without_replay()
         "export"
     );
     layout.cleanup().unwrap();
+}
+
+#[test]
+fn stop_request_waits_for_control_acknowledgment() {
+    use crate::vmm::vmm_socket::{ControlReply, VmReply};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vmm.sock");
+    let vm = Arc::new(Devices::default());
+    let control = vm.clone();
+    let _listener = serve_control(&path, VmmKind::Libkrun, move || Some(control.clone())).unwrap();
+    let op = ControlOp::Vm {
+        command: VmCommand::Stop,
+    };
+    assert_eq!(
+        vmm_socket::request(&path, op, WAIT).unwrap(),
+        ControlReply::Vm(VmReply::StopRequested)
+    );
+    assert!(vm.stopped.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn sdk_shutdown_requires_a_live_control_acknowledgment() {
+    let (_dir, id, layout) = test_layout();
+    let vm = reconnect_process(id, &layout, VmmKind::Libkrun, PidRecord::current()).await;
+    let handler: &dyn crate::vmm::controller::VmmHandler = &vm;
+    let session = crate::GuestSession::new(boxlite_shared::BoxTransport::tcp(1));
+    let handle = handler.vm_handle(&session).unwrap();
+    assert!(!handle.request_shutdown().await);
+    let devices = Arc::new(Devices::default());
+    let control = devices.clone();
+    let path = layout.sockets().vmm_sock();
+    let listener = serve_control(&path, VmmKind::Libkrun, move || Some(control.clone())).unwrap();
+    assert!(handle.request_shutdown().await);
+    assert!(devices.stopped.swap(false, Ordering::SeqCst));
+    std::fs::remove_file(layout.pid_file_path()).unwrap();
+    assert!(!handle.request_shutdown().await);
+    assert!(!devices.stopped.load(Ordering::SeqCst));
+    drop(listener);
+    layout.cleanup().unwrap();
+}
+
+#[tokio::test]
+async fn stale_sync_stop_sends_nothing_to_replacement() {
+    check_stale_stop(true).await;
+}
+
+#[tokio::test]
+async fn stale_async_stop_sends_nothing_to_replacement() {
+    check_stale_stop(false).await;
+}
+
+async fn check_stale_stop(sync: bool) {
+    use nix::{sys::stat::Mode, unistd::mkfifo};
+    use std::io::Write;
+    use tokio::{io::AsyncReadExt, net::UnixListener};
+
+    let (_dir, id, layout) = test_layout();
+    let mut child = std::process::Command::new("cat")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let original = PidRecord {
+        pid: child.id(),
+        start_time: crate::util::process_start_time(child.id()),
+    };
+    let vm = reconnect_process(id, &layout, VmmKind::Libkrun, original).await;
+    let path = layout.sockets().vmm_sock();
+    let old = UnixListener::bind(&path).unwrap();
+    let pid = layout.pid_file_path();
+    let record = std::fs::read(&pid).unwrap();
+    std::fs::remove_file(&pid).unwrap();
+    mkfifo(&pid, Mode::S_IRUSR | Mode::S_IWUSR).unwrap();
+    let stop = if sync {
+        tokio::task::spawn_blocking(move || vm.stop_with_timeout(WAIT).is_err())
+    } else {
+        tokio::spawn(async move { vm.stop().await.is_err() })
+    };
+
+    // The first verification has opened the old record. Publish the new
+    // generation before letting that read finish with the original identity.
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut writer = tokio::time::timeout(WAIT, async {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).custom_flags(libc::O_NONBLOCK);
+        loop {
+            match options.open(&pid) {
+                Err(err) if err.raw_os_error() == Some(libc::ENXIO) => {
+                    tokio::task::yield_now().await
+                }
+                result => break result.unwrap(),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    std::fs::remove_file(&pid).unwrap();
+    let mut buf = [0; 128];
+    let len = PidRecord::current().encode(&mut buf);
+    std::fs::write(&pid, &buf[..len]).unwrap();
+    drop(old);
+    std::fs::remove_file(&path).unwrap();
+    let replacement = UnixListener::bind(&path).unwrap();
+    writer.write_all(&record).unwrap();
+    drop(writer);
+
+    let (mut peer, _) = tokio::time::timeout(WAIT, replacement.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut byte = [0];
+    let received = tokio::time::timeout(WAIT, peer.read(&mut byte))
+        .await
+        .unwrap()
+        .unwrap();
+    drop(peer);
+    let rejected = stop.await.unwrap();
+    drop(child.stdin.take());
+    child.wait().unwrap();
+    drop(replacement);
+    layout.cleanup().unwrap();
+    assert_eq!(received, 0, "replacement received byte {byte:?}");
+    assert!(rejected);
 }
