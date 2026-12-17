@@ -1,0 +1,41 @@
+--- a/pkg/tcpip/network/ipv4/ipv4.go
++++ b/pkg/tcpip/network/ipv4/ipv4.go
+@@ -499,6 +499,7 @@
+ 	var n int
+ 	for {
+ 		fragPkt, more := buildNextFragment(&pf, networkHeader)
++		fragPkt.Owner = pkt.Owner
+ 		err := handler(fragPkt)
+ 		fragPkt.DecRef()
+ 		if err != nil {
+--- a/pkg/tcpip/transport/tcp/endpoint.go
++++ b/pkg/tcpip/transport/tcp/endpoint.go
+@@ -1358,1 +1358,15 @@
++// TrySetReplyOwner keeps retransmissions tied to their original packet owner.
++func (e *Endpoint) TrySetReplyOwner(owner tcpip.PacketOwner) bool {
++	e.LockUser()
++	defer e.UnlockUser()
++	e.sndQueueInfo.sndQueueMu.Lock()
++	defer e.sndQueueInfo.sndQueueMu.Unlock()
++	if e.sndQueueInfo.SndBufUsed != 0 {
++		return false
++	}
++
++	e.owner = owner
++	return true
++}
++
+ // SetOwner implements tcpip.Endpoint.SetOwner.
+--- a/pkg/tcpip/adapters/gonet/gonet.go
++++ b/pkg/tcpip/adapters/gonet/gonet.go
+@@ -259,1 +259,10 @@
++// TrySetReplyOwner ends streams with unacknowledged data on an owner change.
++func (c *TCPConn) TrySetReplyOwner(owner tcpip.PacketOwner) bool {
++	if ep, ok := c.ep.(*tcp.Endpoint); ok && ep.TrySetReplyOwner(owner) {
++		return true
++	}
++	c.ep.Abort()
++	return false
++}
++
+ // Accept implements net.Conn.Accept.

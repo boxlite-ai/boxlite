@@ -4,8 +4,8 @@ package main
 //
 // A hostname rule authorizes a NAME, never an address the guest chose. Once
 // SNI/Host inspection (forked_tcp.go) has matched the name, the gateway
-// resolves it itself through the host resolver and dials what it gets; the
-// guest's destination IP cannot select the upstream socket. The hostname is
+// resolves it through the captured outbound route and dials an approved
+// result. The guest's destination IP cannot select the upstream socket. The hostname is
 // the authorization input: a guest that edits /etc/hosts or hard-codes an
 // attacker's address while presenting an allowed SNI still lands on the real
 // host, and a destination whose address changes after the box started is
@@ -16,10 +16,12 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	logrus "github.com/sirupsen/logrus"
@@ -60,11 +62,12 @@ type upstreamDial func(ctx context.Context) (net.Conn, error)
 // egressDialer owns controlled resolution and one selected transport. Configure
 // its seams before publishing it to forwarders; flows retain that instance.
 type egressDialer struct {
-	filter    *AllowNetFilter // an IP/CIDR rule may re-admit an address unroutableEgress refuses
-	boxSubnet *net.IPNet      // the virtual network itself is never a by-name destination
-	resolve   resolveFunc
-	dial      dialFunc
-	connect   connectFunc // nil selects the direct socket dialer
+	filter     *AllowNetFilter // an IP/CIDR rule may re-admit an address unroutableEgress refuses
+	boxSubnet  *net.IPNet      // the virtual network itself is never a by-name destination
+	resolve    resolveFunc
+	dial       dialFunc
+	connect    connectFunc // nil selects the direct socket dialer
+	diagnostic *atomic.Pointer[proxyFailure]
 }
 
 func newEgressDialer(filter *AllowNetFilter, subnet string) (*egressDialer, error) {
@@ -114,7 +117,9 @@ func (d *egressDialer) byAddress(target egressTarget) upstreamDial {
 	return func(ctx context.Context) (net.Conn, error) {
 		ctx, cancel := context.WithTimeout(ctx, upstreamDialTimeout)
 		defer cancel()
-		return d.dialTarget(ctx, "tcp", target)
+		conn, err := d.dialTarget(ctx, "tcp", target)
+		d.recordDiagnostic(ctx, businessProxyDiagnostic(err))
+		return conn, err
 	}
 }
 
@@ -148,12 +153,11 @@ func (d *egressDialer) DialHost(ctx context.Context, target egressTarget) (net.C
 		return nil, err
 	}
 	var lastErr error
+	var diagnostic proxyFailure
 	for i, ip := range ips {
-		// The one stop condition, as net.dialSerial checks before each
-		// address: the caller is gone, or the budget is spent — the derived
-		// context reports both. Without it a canceled MITM request walks the
-		// whole candidate list, every attempt failing on a context already
-		// done.
+		if errors.Is(lastErr, errProxyCandidate) && proxySetupError(ctx, nil) != nil {
+			break
+		}
 		if err := ctx.Err(); err != nil {
 			if lastErr == nil {
 				lastErr = err
@@ -169,8 +173,25 @@ func (d *egressDialer) DialHost(ctx context.Context, target egressTarget) (net.C
 			return conn, nil
 		}
 		lastErr = err
+		if code := businessProxyDiagnostic(err); code != "" {
+			diagnostic = code
+		}
+		var failure proxyFailure
+		if !errors.Is(err, errProxyCandidate) && errors.As(err, &failure) {
+			break
+		}
 	}
+	if errors.Is(lastErr, errProxyCandidate) {
+		lastErr = proxySetupError(ctx, lastErr)
+	}
+	d.recordDiagnostic(ctx, diagnostic)
 	return nil, fmt.Errorf("dial %s:%d: %w", target.Hostname, target.Port, lastErr)
+}
+
+func (d *egressDialer) recordDiagnostic(ctx context.Context, code proxyFailure) {
+	if d.diagnostic != nil && code != "" && ctx.Err() != context.Canceled {
+		d.diagnostic.Store(&code)
+	}
 }
 
 // minCandidateDialWindow is net/dial.go's saneMinimum and means the same

@@ -64,6 +64,53 @@ The MITM test uses an isolated test CA in a subprocess so production certificate
 The MITM reuse tests check the upstream server's protocol and connection identity. Sequential HTTP/1.1 requests reuse one connection, and concurrent HTTP/2 requests share one connection while both upstream handlers are active.
 For HTTP/2 fixture concurrency, `http2.Transport` owns connection pooling and stream sharing; each pool dial owns a fresh guest/proxy TLS pipe.
 
+### Managed proxy routes
+
+The trusted host supplies the route separately from the guest configuration to `gvproxy_create_managed`.
+With a route, HTTP CONNECT, HTTPS CONNECT and SOCKS5 CONNECT receive the checked literal address and port.
+
+Keep the hostname for policy checks and TLS. A failed tunnel never falls back to a direct socket.
+
+The host resolver may look up the registered proxy itself. The bridge answers local DNS names locally
+and sends other queries through the selected proxy to a pinned DNS-over-HTTPS endpoint.
+It selects a route for each question, even on a persistent TCP connection to the gateway.
+
+External UDP is blocked while bound. DHCP and the gateway's DNS service remain available.
+
+TCP and UDP DNS replies carry a route generation even when the route blocks external UDP.
+The pacer checks that generation at the final guest write. A persistent TCP DNS session can
+switch generations only after the guest acknowledges pending bytes.
+
+If data remains unacknowledged when the next route answers, the DNS client must reconnect.
+An established business TCP tunnel can
+continue carrying data, but its dialer cannot authenticate a new connection with retired credentials.
+
+| Route change | Bridge | Guest link |
+| --- | --- | --- |
+| Begin | Mark the route pending, seal the old UDP relay and cancel old lookups. | Seal queued DNS replies on both transports. |
+| Drain | Wait for retired proxy handshakes and admitted lookups. | Drop sealed replies and finish writes already in progress. |
+| Confirm | Assign the UDP socket owner before publishing the new route. | Only the new generation can start a managed DNS or UDP write. |
+| Drain timeout or partial write | Report an uncertain change and withhold confirmation. | Keep the old generation sealed. |
+
+Recovery closes ingress and stops UDP replies before waiting for DNS work.
+If the wait fails, the gate stays closed and the status remains uncertain.
+Only a matching seal retry can finish the drain and report the gate as sealed.
+
+During unbinding the bridge blocks new direct TCP connections, DNS queries and
+UDP datagrams. It restores permitted traffic only after Cloud commits the change
+and Runtime verifies the boot, attempt and installed revision.
+
+A registered boot without an explicit recovery gate keeps its binding epoch
+and receives a fresh generation. It starts open on the proxy and requires
+matching settlement before switching to direct traffic.
+
+Every managed proxy route requires a registration ID, registration revision
+and epoch. A direct boot supplies no route.
+
+The guest link carries relay ownership through IPv4 fragmentation and the final frame write.
+Use `make test:unit:gvproxy` to exercise the same dependency patches as the Rust build.
+See the [address cases](../../../tests/fixtures/outbound/proxy-contract-v1.json) for proxy and destination checks.
+
 ## Configuration boundary
 
 The current policy shape is `{ "mode": "enabled" | "disabled", "allow_net": [...] }`.

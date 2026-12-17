@@ -1,7 +1,10 @@
 package main
 
 import (
+	"context"
 	"fmt"
+	"net"
+	"sync/atomic"
 
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
@@ -10,29 +13,112 @@ import (
 // Published snapshots are immutable. A flow keeps its filter and dialer even
 // when a replacement publishes another snapshot or changes application state.
 type outboundSnapshot struct {
-	policy   outboundPolicy
-	revision string
-	filter   *AllowNetFilter
-	dialer   *egressDialer
-	state    string
+	policy       outboundPolicy
+	revision     string
+	filter       *AllowNetFilter
+	dialer       *egressDialer
+	dnsReplies   *udpLinkGeneration
+	proxyDNS     *proxyDNSResolver
+	lookups      *routeWork
+	udpRelay     *managedUDP
+	managed      bool
+	blockAll     bool
+	recoveryGate *recoveryGate
+	state        string
 }
 
 type snapshotSource func() *outboundSnapshot
 
 func (p *outboundPolicyController) compile(policy outboundPolicy, revision string) (*outboundSnapshot, error) {
+	var route *proxyDNSResolver
+	if previous := p.active.Load(); previous != nil {
+		route = previous.proxyDNS
+	}
+	return p.compileRoute(policy, revision, route)
+}
+
+func (p *outboundPolicyController) compileRoute(policy outboundPolicy, revision string, route *proxyDNSResolver) (*outboundSnapshot, error) {
 	policy.AllowNet = append([]string{}, policy.AllowNet...)
 	filter := NewAllowNetFilter(policy.AllowNet, p.config.GatewayIP, p.guestIP)
 	dialer, err := p.newDialer(filter)
 	if err != nil {
 		return nil, err
 	}
-	return &outboundSnapshot{policy: policy, revision: revision, filter: filter, dialer: dialer}, nil
+	next := &outboundSnapshot{
+		policy: policy, revision: revision, filter: filter, dialer: dialer,
+		proxyDNS: route, managed: p.newUDPRelay != nil,
+	}
+	if previous := p.active.Load(); previous != nil {
+		if previous.recoveryGate != nil {
+			gate := *previous.recoveryGate
+			// A direct candidate cannot carry traffic until the Cloud binding
+			// is cleared. Restoring the previous proxy cancels that transition.
+			gate.UnbindPending = route == nil && (previous.proxyDNS != nil || gate.UnbindPending)
+			next.recoveryGate = &gate
+		}
+	}
+	next.configureResolution(p.dnsWork)
+	return next, nil
 }
 
-func (p *outboundPolicyController) publish(snapshot *outboundSnapshot, state string) {
+func (s *outboundSnapshot) ingressClosed() bool {
+	gate := s.recoveryGate
+	return s.blockAll || s.policy.Mode == "disabled" || (gate != nil && (gate.Closed || gate.UnbindPending))
+}
+
+func (s *outboundSnapshot) configureResolution(work *dnsLookupWork) {
+	if s.proxyDNS == nil && work == nil {
+		return
+	}
+	dialer := *s.dialer
+	s.lookups = new(routeWork)
+	s.dnsReplies = newUDPLinkGeneration()
+	if s.proxyDNS != nil {
+		dialer.resolve = s.proxyDNS.lookupIP
+		dialer.connect = s.proxyDNS.open
+		dialer.diagnostic = new(atomic.Pointer[proxyFailure])
+	} else {
+		resolve := dialer.resolve
+		dialer.resolve = func(ctx context.Context, name string) ([]net.IP, error) {
+			ctx, release, err := work.begin(ctx)
+			if err != nil {
+				return nil, err
+			}
+			defer release()
+			return resolve(ctx, name)
+		}
+	}
+	resolve, lookups := dialer.resolve, s.lookups
+	dialer.resolve = func(ctx context.Context, name string) ([]net.IP, error) {
+		lookup, done, err := lookups.begin(ctx)
+		if err != nil {
+			return nil, err
+		}
+		defer done()
+		ips, err := resolve(lookup, name)
+		if lookup.Err() != nil {
+			return nil, lookup.Err()
+		}
+		return ips, err
+	}
+	s.dialer = &dialer
+}
+
+func (p *outboundPolicyController) publish(snapshot *outboundSnapshot, state string) bool {
+	p.publication.Lock()
+	defer p.publication.Unlock()
+	if p.stopped || (p.managedContext != nil && p.managedContext.Err() != nil) {
+		return false
+	}
 	next := *snapshot
 	next.state = state
+	// After retirement no old lookup can write to the shared UDP socket.
+	// Publish its new owner before admitting lookups on the next route.
+	if state == "confirmed" && p.dnsEndpoint != nil && next.dnsReplies != nil {
+		p.dnsEndpoint.SetOwner(next.dnsReplies)
+	}
 	p.active.Store(&next)
+	return true
 }
 
 // The input/forward gate precedes endpoint demultiplexing, including registered
@@ -44,7 +130,7 @@ type outboundModeTarget struct {
 }
 
 func (t *outboundModeTarget) Action(*stack.PacketBuffer, stack.Hook, *stack.Route, stack.AddressableEndpoint) (stack.RuleVerdict, int) {
-	if t.snapshot().policy.Mode == "disabled" {
+	if t.snapshot().ingressClosed() {
 		return stack.RuleDrop, 0
 	}
 	return stack.RuleJump, t.next
