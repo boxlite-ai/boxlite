@@ -128,6 +128,7 @@ async fn run_cli(mut cli: Cli) -> i32 {
     // Session commands return their own exit codes; adapt unit-success commands
     // at the call site without adding an exit-code concept to their APIs.
     let result: anyhow::Result<i32> = match cli.command {
+        cli::Commands::Secret(args) => commands::secret::execute(args, &global).await.map(|_| 0),
         cli::Commands::App(_) => unreachable!("hosted App commands already dispatched"),
         cli::Commands::Api(args) => match commands::api::execute(args, &global).await {
             Ok(()) => Ok(0),

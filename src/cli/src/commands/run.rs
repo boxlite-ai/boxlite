@@ -11,6 +11,9 @@ use std::io::{self, IsTerminal};
 #[derive(Args, Debug)]
 pub struct RunArgs {
     #[command(flatten)]
+    pub secrets: super::secret::References,
+
+    #[command(flatten)]
     pub process: ProcessFlags,
 
     #[command(flatten)]
@@ -66,6 +69,7 @@ pub struct RunArgs {
 /// runs `shutdown_sync()` and stops the box's shim on every return path.
 /// `std::process::exit` would bypass that Drop chain and leak the shim (#622).
 pub async fn execute(args: RunArgs, global: &GlobalFlags) -> anyhow::Result<i32> {
+    args.secrets.validate(global)?;
     args.boot.require_enabled(global.experimental_features())?;
     args.management
         .require_enabled(global.experimental_features())?;
@@ -193,12 +197,10 @@ impl BoxRunner {
     ) -> anyhow::Result<LiteBox> {
         let options = build_options(&self.args, self.home.as_deref(), rootfs, command_args)?;
 
-        let litebox = self
-            .rt
-            .create(options, self.args.management.name.clone())
-            .await?;
-
-        Ok(litebox)
+        self.args
+            .secrets
+            .create(&self.rt, options, self.args.management.name.clone())
+            .await
     }
 
     fn validate_flags(&self) -> anyhow::Result<()> {

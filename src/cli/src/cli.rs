@@ -307,6 +307,11 @@ const VOLUME_SCOPES: &[CommandScope] = &[
 ];
 const COMMAND_SCOPES: &[CommandScope] = &[
     CommandScope {
+        name: "secret",
+        globals: VOLUME_GLOBALS,
+        children: &[],
+    },
+    CommandScope {
         name: "api",
         globals: VOLUME_GLOBALS,
         children: &[],
@@ -555,8 +560,8 @@ fn apply_command_scopes(
                 argument.global(option.propagates_value())
             });
         let subcommand = subcommand.args(scoped_args);
-        if scope.name == "app" {
-            // All hosted App commands share one platform context.
+        if matches!(scope.name, "app" | "secret") {
+            // Hosted subcommands share their parent's platform context.
             subcommand
         } else {
             apply_command_scopes(subcommand, scope.children, global_args)
@@ -570,16 +575,23 @@ pub fn parse() -> Cli {
     let args: Vec<_> = std::env::args_os().collect();
     try_parse_from(&args).unwrap_or_else(|error| {
         if error.use_stderr()
-            && command()
-                .ignore_errors(true)
-                .try_get_matches_from(&args)
-                .is_ok_and(|m| m.subcommand_name() == Some("app"))
+            && let Ok(matches) = command().ignore_errors(true).try_get_matches_from(&args)
         {
-            crate::commands::app::report_usage(
-                &error.to_string(),
-                args.iter().any(|arg| arg == "--json"),
-            );
-            std::process::exit(1);
+            match matches.subcommand_name() {
+                Some("app") => {
+                    crate::commands::app::report_usage(
+                        &error.to_string(),
+                        args.iter().any(|arg| arg == "--json"),
+                    );
+                    std::process::exit(1);
+                }
+                // Clap includes unexpected positional values in its default diagnostic.
+                Some("secret") if error.kind() == ErrorKind::UnknownArgument => {
+                    eprintln!("Unexpected secret argument. Use stdin or --from-env VAR for values. See boxlite secret --help.");
+                    std::process::exit(2);
+                }
+                _ => {}
+            }
         }
         error.exit()
     })
@@ -750,7 +762,7 @@ fn command_scope(path: &[&str]) -> Option<&'static CommandScope> {
     let mut selected = None;
     for name in path {
         let scope = scopes.iter().find(|scope| scope.name == *name)?;
-        if scope.name == "app" {
+        if matches!(scope.name, "app" | "secret") {
             return Some(scope);
         }
         selected = Some(scope);
@@ -810,6 +822,8 @@ fn normalize_empty_urls(cli: &mut Cli) {
 #[derive(Subcommand, Debug)]
 #[non_exhaustive]
 pub enum Commands {
+    /// Manage named organization secrets on a hosted REST server.
+    Secret(crate::commands::secret::SecretArgs),
     /// Send an authenticated HTTP request to the selected organization.
     Api(crate::commands::api::ApiArgs),
     /// Deploy and operate hosted Apps. Use `boxlite app --help` for commands.

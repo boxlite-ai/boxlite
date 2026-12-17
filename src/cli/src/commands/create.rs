@@ -8,6 +8,9 @@ use clap::Args;
 /// Create a new box
 #[derive(Args, Debug)]
 pub struct CreateArgs {
+    #[command(flatten)]
+    pub secrets: super::secret::References,
+
     /// Image to create from
     #[arg(index = 1)]
     pub image: Option<String>,
@@ -63,6 +66,7 @@ pub struct CreateArgs {
 
 /// Create the selected source; the parser has already refused checkpoint overrides.
 pub async fn execute(args: CreateArgs, global: &GlobalFlags) -> anyhow::Result<()> {
+    args.secrets.validate(global)?;
     let (box_options, rt) = match args.checkpoint.as_deref() {
         Some(checkpoint) => {
             let rt = crate::commands::checkpoint::runtime(global)?;
@@ -77,7 +81,10 @@ pub async fn execute(args: CreateArgs, global: &GlobalFlags) -> anyhow::Result<(
         None => (args.to_box_options(global)?, global.create_runtime()?),
     };
 
-    let litebox = rt.create(box_options, args.management.name.clone()).await?;
+    let litebox = args
+        .secrets
+        .create(&rt, box_options, args.management.name)
+        .await?;
     println!("{}", litebox.id());
 
     Ok(())

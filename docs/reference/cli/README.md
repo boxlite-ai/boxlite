@@ -21,6 +21,7 @@ For a quick start, see [`src/cli/README.md`](../../../src/cli/README.md).
   - [`boxlite auth logout`](#boxlite-auth-logout)
   - [`boxlite auth status`](#boxlite-auth-status)
   - [`boxlite auth whoami`](#boxlite-auth-whoami)
+  - [`boxlite secret`](#boxlite-secret)
   - [`boxlite run`](#boxlite-run)
   - [`boxlite exec`](#boxlite-exec)
   - [`boxlite top`](#boxlite-top)
@@ -462,6 +463,48 @@ Scopes:          box:read, box:write, box:exec
 
 ---
 
+### `boxlite secret`
+
+Manage immutable secrets in the authenticated organization. Use a hosted REST
+context over HTTPS. Loopback HTTP is allowed for development. The embedded
+runtime and `boxlite serve` do not provide an organization store.
+
+```sh
+# SERVICE_TOKEN is already set in the environment.
+id=$(boxlite secret create service --from-env SERVICE_TOKEN \
+  --host api.example.org --header 'Authorization=Bearer {value}')
+boxlite secret ls
+boxlite run --secret service alpine
+boxlite create --secret service --secret another alpine
+
+# After destroying every Box that references service
+boxlite secret rm "$id"
+```
+
+- `secret create NAME` prints the new UUID. Pipe the value on stdin or pass
+  `--from-env VAR` with a variable name. Piped input loses one final LF or
+  CRLF. Environment input is preserved. Supply 1–65536 UTF-8 bytes without
+  ASCII control characters other than tab. Terminal input is refused.
+- Supply at least one `--host HOST` and one `--header 'NAME=TEMPLATE'`.
+  Both repeat. Each template needs exactly one literal `{value}`. An optional
+  `--placeholder TEXT` sets the dummy value visible inside the guest.
+- `secret ls` (alias `list`) follows all pages and prints tab-separated IDs
+  and names. It requires `read:secrets`. Creation and deletion require
+  `write:secrets`.
+- `secret rm UUID` (alias `delete`) prints the ID after confirmed removal.
+  Stopped Boxes retain their references and block deletion with HTTP 409.
+  The store offers neither `update` nor `disable`. These commands explain
+  the limitation and exit unsuccessfully without changing the secret.
+
+Place repeatable `--secret NAME` flags before the image. Never put a value in
+argv. The CLI rejects `NAME=VALUE` and sends only names when creating the Box.
+The HTTPS proxy replaces configured headers already present in requests to
+matching hosts. **Only trust destinations that will not echo those headers**
+because a reflected value can reach the guest.
+
+An absent store route returns `secret_store_not_supported`. A 404 on deletion
+can also mean that the organization has no secret with that ID.
+
 ### `boxlite run`
 
 **Synopsis:**
@@ -489,6 +532,7 @@ takes the command's exit code; `boxlite ps` shows it stopped and
 | `--rootfs PATH` | — | Use a prepared rootfs path instead of pulling/resolving an image |
 | `--entrypoint EXEC` | — | Override the image entrypoint |
 | `--detach` | `-d` | Run in the background and print the box ID |
+| `--secret NAME` | — | Bind a [hosted organization secret](#boxlite-secret) by name (repeatable) |
 | `--rm` | — | Remove the box when it stops; conflicts with lifecycle deadlines and is ignored with `--detach` |
 
 **Exit behavior:**
@@ -643,6 +687,7 @@ start it implicitly, because starting it runs that command. Start it deliberatel
 |------|-------|-------------|
 | `--rootfs PATH` | — | Use a prepared rootfs path instead of pulling/resolving an image |
 | `--env KEY[=VALUE]` | `-e` | Set environment variables; a bare key inherits its host value (repeatable) |
+| `--secret NAME` | — | Bind a [hosted organization secret](#boxlite-secret) by name (repeatable, incompatible with `--checkpoint`) |
 | `--workdir PATH` | `-w` | Working directory inside the box |
 | `--entrypoint EXEC` | — | Replace the image entrypoint with one executable |
 
