@@ -289,6 +289,10 @@ impl<H: HostVm> Vm<H> {
             |chipset, ctx, host_vm| devices(chipset, ctx, &mut config, host_vm),
         )?;
         vm.vcpu_count = config.vcpu_count;
+        #[cfg(target_arch = "x86_64")]
+        {
+            vm.control.max_vcpus = config.vcpu_count;
+        }
         vm.boot_regs = boot(&vm.ram, &config)?;
         Ok(vm)
     }
@@ -344,6 +348,7 @@ impl<H: HostVm> Vm<H> {
                 vm.devices_paused = true;
             }
         }
+        vm.control.max_vcpus = vm.vcpu_count;
         vm.restore = Some(Box::new(machine));
         Ok(vm)
     }
@@ -540,14 +545,14 @@ impl<H: boxlite_hypervisor::X86Vm> Vm<H> {
                     vcpus.chipset,
                     vcpus.host_vm,
                     &self.ram,
-                    self.vcpu_count,
+                    self.control.max_vcpus,
                 );
             }
         })?;
         exit_from_event(event)
     }
 
-    /// Runs every vCPU on its own thread until the first event ends the VM,
+    /// Runs every granted vCPU on its own thread until the first event ends the VM,
     /// stops and joins them all, shuts the virtio workers down, and returns
     /// how the VM ended. Workers that do not shut down fail a run that
     /// otherwise ended cleanly. A VM runs once; a second call fails with

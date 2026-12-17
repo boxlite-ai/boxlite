@@ -778,6 +778,50 @@ fn file_export_refuses_existing_target_and_unstarted_or_terminal_vm() {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 #[ignore = "requires Linux x86_64 with access to /dev/kvm"]
+fn kvm_export_requires_all_possible_vcpus_in_the_current_pause() {
+    const PROGRAM: [u8; 2] = [0xeb, 0xfe];
+    let dir = tempfile::tempdir().unwrap();
+    let partial_state = dir.path().join("partial-state");
+    let partial_memory = dir.path().join("partial-memory");
+    let vm = Vm::with_backend(
+        crate::VmConfig {
+            vcpu_count: 4,
+            ..config()
+        },
+        boxlite_hypervisor::KvmVm::new,
+        |ram, _| Ok(crate::flat_guest::load(ram.boot_memory(), &PROGRAM)),
+        |_, _| Ok(()),
+    )
+    .unwrap();
+
+    with_paused(vm, |control, _, _| {
+        let export = |state: &Path, memory: &Path| {
+            thread::scope(|scope| {
+                let (reply, result) = mpsc::channel();
+                scope.spawn(move || reply.send(control.export(state, memory)).unwrap());
+                result.recv_timeout(WAIT).unwrap_or_else(|error| {
+                    control.stop();
+                    panic!("export did not reply: {error}");
+                })
+            })
+        };
+
+        control.resume().unwrap();
+        assert_eq!(control.set_online_vcpus(4).unwrap(), 4);
+        assert_eq!(control.set_online_vcpus(2).unwrap(), 2);
+        control.request_pause().unwrap();
+        control.wait_paused(WAIT).unwrap();
+        expect_export_error(
+            export(&partial_state, &partial_memory),
+            ControlReason::InvalidState,
+        );
+        assert!(!partial_state.exists() && !partial_memory.exists());
+    });
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+#[ignore = "requires Linux x86_64 with access to /dev/kvm"]
 fn kvm_export_of_parked_device_less_guest() {
     const PROGRAM: [u8; 2] = [0xeb, 0xfe];
     let dir = tempfile::tempdir().unwrap();
@@ -1135,8 +1179,10 @@ fn kvm_export_after_split_mmio_pause() {
         let (gate, ready, release) = ExitGate::new();
         let completed_fragments = Arc::new(AtomicUsize::new(0));
         let mut guest_memory = None;
-        let mut cfg = config();
-        cfg.vcpu_count = 1;
+        let cfg = crate::VmConfig {
+            vcpu_count: 1,
+            ..config()
+        };
         let mut vm = Vm::with_backend(
             cfg,
             || {

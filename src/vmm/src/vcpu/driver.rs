@@ -3,15 +3,20 @@
 
 use std::{
     io::ErrorKind,
+    mem,
     panic::{self, AssertUnwindSafe},
-    sync::mpsc::{self, Receiver},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver},
+    },
     thread::{self, Builder, Scope, ScopedJoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use boxlite_hypervisor::{VcpuHandle, X86Vm};
 
-use super::{Kick, Workers};
+use super::{Detached, Kick, WorkerOutput, Workers};
 use crate::{
     Error, Result,
     config::cpu_mask,
@@ -19,17 +24,20 @@ use crate::{
     lifecycle::{DriveAction, VmStatus},
 };
 
+const WORKER_DEADLINE: Duration = Duration::from_secs(5);
 const KICK_RETRY: Duration = Duration::from_millis(10);
 
 enum Slot<'scope, H: X86Vm> {
+    Detached { _vcpu: Detached<H> },
     Attached(Worker<'scope, H>),
     Unavailable,
 }
 
 struct Worker<'scope, H: X86Vm> {
-    _thread: ScopedJoinHandle<'scope, ()>,
+    thread: ScopedJoinHandle<'scope, WorkerOutput<H>>,
     ready: Option<Receiver<Kick<H>>>,
     kick: Option<Kick<H>>,
+    retire: Arc<AtomicBool>,
 }
 
 impl<H: X86Vm> Worker<'_, H> {
@@ -41,12 +49,30 @@ impl<H: X86Vm> Worker<'_, H> {
             self.ready = None;
         }
     }
+
+    fn join(self, id: u8) -> Result<WorkerOutput<H>> {
+        self.thread
+            .join()
+            .map_err(|_| Error::VcpuPanicked { vcpu: id.into() })
+    }
 }
 
-/// Owns the workers on the VM run thread.
+struct Transfer<'scope, H: X86Vm> {
+    id: u8,
+    worker: Worker<'scope, H>,
+    kick_pending: bool,
+    started: Instant,
+    // After an unsettled reply the worker stays here solely for cleanup.
+    resizing: bool,
+}
+
+/// Owns the workers and CPU transfers on the VM run thread.
 pub(crate) struct VcpuRun<'scope, 'env: 'scope, H: X86Vm> {
     vcpus: &'env Workers<'env, H>,
     slots: Vec<Slot<'scope, H>>,
+    // After startup the settled grants are exactly the IDs below current.
+    current: u8,
+    transfer: Option<Transfer<'scope, H>>,
     pending_pause_kicks: u64,
 }
 
@@ -55,6 +81,8 @@ impl<'scope, 'env: 'scope, H: X86Vm> VcpuRun<'scope, 'env, H> {
         Self {
             vcpus,
             slots: (0..vcpus.boot_count).map(|_| Slot::Unavailable).collect(),
+            current: vcpus.boot_count,
+            transfer: None,
             pending_pause_kicks: 0,
         }
     }
@@ -62,19 +90,28 @@ impl<'scope, 'env: 'scope, H: X86Vm> VcpuRun<'scope, 'env, H> {
     pub(crate) fn spawn_boot(&mut self, scope: &'scope Scope<'scope, 'env>) -> Result<()> {
         for id in 0..self.vcpus.boot_count {
             let vcpus = self.vcpus;
+            let retire = Arc::new(AtomicBool::new(false));
+            let worker_retire = Arc::clone(&retire);
             let (ready, notification) = mpsc::sync_channel(1);
-            let thread = spawn(scope, id, move || vcpus.boot(id, ready))?;
+            let thread = spawn(scope, id, move || vcpus.boot(id, ready, &worker_retire))?;
             self.slots[usize::from(id)] = Slot::Attached(Worker {
-                _thread: thread,
+                thread,
                 ready: Some(notification),
                 kick: None,
+                retire,
             });
         }
         Ok(())
     }
 
     pub(crate) fn interval(&self) -> Duration {
-        if !self.vcpus.lifecycle.startup_complete() || self.pending_pause_kicks != 0 {
+        if !self.vcpus.lifecycle.startup_complete()
+            || self
+                .transfer
+                .as_ref()
+                .is_some_and(|transfer| transfer.resizing || transfer.kick_pending)
+            || self.pending_pause_kicks != 0
+        {
             KICK_RETRY
         } else {
             RECHECK
@@ -96,6 +133,7 @@ impl<'scope, 'env: 'scope, H: X86Vm> VcpuRun<'scope, 'env, H> {
             // those that have yet to register their kick handle.
             cpu_mask(self.vcpus.boot_count)
         } else {
+            self.drive_resize();
             self.attached_mask()
         };
         let action = self.vcpus.lifecycle.poll_drive(participants);
@@ -126,6 +164,100 @@ impl<'scope, 'env: 'scope, H: X86Vm> VcpuRun<'scope, 'env, H> {
             self.vcpus.lifecycle.finish_startup();
         }
         Ok(())
+    }
+
+    fn drive_resize(&mut self) {
+        let Some(target) = self.vcpus.lifecycle.resize_target() else {
+            if let Some(Err(error)) = self.poll_transfer() {
+                tracing::warn!(%error, "vCPU transfer cleanup failed");
+            }
+            return;
+        };
+
+        if self.transfer.is_some() {
+            match self.poll_transfer() {
+                None => return,
+                Some(Err(error)) => return self.finish(Err(error)),
+                Some(Ok(())) => {}
+            }
+        }
+        if self.vcpus.sender.is_stopping() {
+            return;
+        }
+
+        debug_assert_eq!(self.attached_mask(), cpu_mask(self.current));
+        if target > self.current {
+            return self.finish(Err(Error::InvalidVcpuCount(target)));
+        }
+        if target == self.current {
+            return self.finish(Ok(target));
+        }
+        self.revoke();
+    }
+
+    fn revoke(&mut self) {
+        let id = self.current - 1;
+        let slot = &mut self.slots[usize::from(id)];
+        let Slot::Attached(worker) = mem::replace(slot, Slot::Unavailable) else {
+            unreachable!("the worker is attached");
+        };
+        worker.retire.store(true, Ordering::SeqCst);
+        self.transfer = Some(Transfer {
+            id,
+            worker,
+            kick_pending: true,
+            resizing: true,
+            started: Instant::now(),
+        });
+        self.vcpus.sender.wake();
+    }
+
+    fn poll_transfer(&mut self) -> Option<Result<()>> {
+        let transfer = self.transfer.as_mut()?;
+        let id = transfer.id;
+        if transfer.worker.thread.is_finished() {
+            let transfer = self.transfer.take().expect("finished transfer");
+            let slot = &mut self.slots[usize::from(id)];
+            let result = match transfer.worker.join(id) {
+                Ok(WorkerOutput::Detached(detached, result)) => {
+                    *slot = Slot::Detached { _vcpu: detached };
+                    result
+                }
+                Ok(WorkerOutput::Stopped) => Err(Error::VcpuNotRunning { vcpu: id.into() }),
+                Ok(WorkerOutput::Failed(error)) | Err(error) => Err(error),
+            };
+            self.current = id;
+            return Some(result.map_err(unsettled));
+        }
+        if transfer.resizing && transfer.started.elapsed() >= WORKER_DEADLINE {
+            return Some(Err(unsettled(Error::ParkTimedOut { vcpu: id.into() })));
+        }
+        if transfer.kick_pending {
+            let kick = transfer.worker.kick.as_ref().expect("attached worker kick");
+            match kick.kick() {
+                Ok(()) => transfer.kick_pending = false,
+                Err(error) if retryable_kick(&error) => {}
+                Err(error) => {
+                    transfer.kick_pending = false;
+                    return Some(Err(unsettled(error.into())));
+                }
+            }
+        }
+        None
+    }
+
+    fn finish(&mut self, result: Result<u8>) {
+        if self.vcpus.sender.is_stopping()
+            || (result.is_ok() && !self.vcpus.sender.try_commit_control())
+        {
+            return;
+        }
+        if let Some(transfer) = &mut self.transfer {
+            transfer.resizing = false;
+        }
+        self.vcpus
+            .lifecycle
+            .finish_resize(result, self.transfer.is_some());
     }
 
     fn attached_mask(&self) -> u64 {
@@ -173,6 +305,9 @@ impl<'scope, 'env: 'scope, H: X86Vm> Drop for VcpuRun<'scope, 'env, H> {
                 _ => None,
             })
             .collect();
+        if let Some(transfer) = &mut self.transfer {
+            pending.extend(transfer.worker.kick.take());
+        }
         // Scope joins run after this guard, even when the poller fails or a kick panics.
         while !pending.is_empty() {
             pending.retain(
@@ -214,3 +349,11 @@ fn retryable_kick(error: &boxlite_hypervisor::Error) -> bool {
     matches!(error, boxlite_hypervisor::Error::KickVcpu { source, .. }
         if matches!(source.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted))
 }
+
+fn unsettled(error: Error) -> Error {
+    Error::VcpuResizeUnsettled(Box::new(error))
+}
+
+#[cfg(test)]
+#[path = "../../tests/vcpu/driver.rs"]
+mod tests;
