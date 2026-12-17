@@ -79,6 +79,7 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
       },
     })
   let db: DataSource,
+    repository: BoxRepository,
     platform: BoxService,
     store: CiNativeState,
     workers: CiNativeWorkers,
@@ -127,7 +128,7 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
     } finally {
       await query.release()
     }
-    const repository = new BoxRepository(
+    repository = new BoxRepository(
       db,
       { emit: jest.fn() } as any,
       {
@@ -195,6 +196,7 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
     endpoint = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
   })
   afterAll(async () => {
+    repository?.onModuleDestroy()
     server?.closeAllConnections()
     if (server) await new Promise<void>((resolve) => server.close(() => resolve()))
     if (db?.isInitialized)
@@ -1367,7 +1369,7 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
         )
       const locks = { lock: async () => true, isLocked: async () => false, unlock: async () => {} }
       const manager = new BoxManager(
-        new BoxRepository(db, {} as never, {} as never),
+        repository,
         {} as never,
         {} as never,
         locks as never,
@@ -1438,16 +1440,6 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
   })
   it('preserves confirmed destruction when a concurrent sync returns an error', async () => {
     const { box, host } = await deleting()
-    const repository = new BoxRepository(
-      db,
-      { emit: jest.fn() } as never,
-      {
-        invalidate: jest.fn(),
-        invalidateAndWait: jest.fn().mockResolvedValue(undefined),
-        invalidateOrgId: jest.fn(),
-        invalidateAuthToken: jest.fn(),
-      } as never,
-    )
     const locks = {
       lock: async () => true,
       unlock: async () => true,
@@ -1551,16 +1543,6 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
     'returns the slot only after a replacement destroy job completes for the Box: %s',
     async (scenario) => {
       const { box, host, row } = await deleting()
-      const repository = new BoxRepository(
-        db,
-        { emit: jest.fn() } as never,
-        {
-          invalidate: jest.fn(),
-          invalidateAndWait: jest.fn().mockResolvedValue(undefined),
-          invalidateOrgId: jest.fn(),
-          invalidateAuthToken: jest.fn(),
-        } as never,
-      )
       const jobRows = db.getRepository(Job)
       const held = new Map<string, LockCode>()
       const locks = {
