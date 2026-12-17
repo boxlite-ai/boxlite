@@ -71,6 +71,7 @@ export class BoxMigrationJobReceiver {
       if (job.runnerId !== (targetJob ? m.runnerId : m.sourceRunnerId)) return
       const success = job.status === JobStatus.COMPLETED
       const result = job.getResultMetadata()
+      let reason = success ? null : (job.errorMessage || 'Runner job failed').slice(0, 512)
       let moved = false
       switch (job.type) {
         case JobType.EXPORT_BOX: {
@@ -84,6 +85,8 @@ export class BoxMigrationJobReceiver {
           })
           if (success && archive && typeof result?.sourceNativeId === 'string' && result.sourceNativeId.length > 0) {
             m.archive = { ...archive, sourceNativeId: result.sourceNativeId }
+          } else if (success) {
+            reason = 'Invalid migration export receipt'
           }
           const source = await em.findOneBy(Runner, { id: job.runnerId })
           m.state = m.archive && undisturbed && source?.draining ? State.PENDING_IMPORT : State.PENDING_ROLLBACK
@@ -97,8 +100,10 @@ export class BoxMigrationJobReceiver {
             result?.targetSequence === m.targetSequence &&
             typeof result?.nativeId === 'string' &&
             result.nativeId.length > 0
-          if (!undisturbed || !canReceive(box, target) || (success && !valid)) m.state = State.PENDING_ROLLBACK
-          else if (success) {
+          if (!undisturbed || !canReceive(box, target) || (success && !valid)) {
+            m.state = State.PENDING_ROLLBACK
+            if (success && !valid) reason = 'Invalid migration import receipt'
+          } else if (success) {
             const stamped = await em
               .createQueryBuilder()
               .update(Box)
@@ -136,7 +141,8 @@ export class BoxMigrationJobReceiver {
           return
       }
       m.activeJobId = null
-      m.blockReason = success ? null : (job.errorMessage || 'Runner job failed').slice(0, 512)
+      // A successful rollback step does not resolve the reason the transfer was rejected.
+      if (reason || m.state !== State.PENDING_ROLLBACK) m.blockReason = reason
       await em.save(BoxMigration, m)
       return moved ? box : null
     })

@@ -1668,8 +1668,11 @@ A wait that expires returns `complete: false` with the output so far.
 
 A system administrator can call `PATCH /api/admin/runners/{id}/draining` with
 `{"draining": true}`. Scheduling stops assigning new Boxes to that Runner.
+
 `GET /api/admin/runners/{id}/draining` returns its drain flag and the state or
-blocking reason for each assigned Box and outstanding migration.
+blocking reason for each assigned Box and outstanding migration. This read
+bypasses the Runner lookup cache so another API replica sees a committed
+drain cancellation. Rejected receipts retain a reason during rollback.
 
 A Box that stops on a draining Runner enters migration immediately, regardless
 of uptime. The API commits the stopped state and the migration row together,
@@ -1705,7 +1708,7 @@ stamp before switching ownership to Runner B.
 A owns X when the API starts the migration
   │
   ├─ EXPORT_BOX ──▶ A uploads the stopped disk to shared storage
-  │                 A returns the archive receipt to the API
+  │                 API saves the receipt, then A releases its local archive
   └─ IMPORT_BOX ──▶ B downloads, verifies and restores the disk
                     │
                     ▼
@@ -1739,8 +1742,12 @@ it still accepts a verified success. A failed import after cancellation
 triggers rollback.
 
 Deleting X or starting it on A after canceling drain invalidates a pending
-switch. A stop already queued can still finish after cancellation. After a
-successful switch, A stays available until it reclaims the old disk and archive.
+switch. A stop already queued can still finish after cancellation.
+
+After a successful switch, A stays available until it reclaims the old disk
+and archive.
+A missing runtime record cannot complete discard while the old disk directory
+still exists. The next cleanup pass checks the captured native ID again.
 
 Before switching protocol versions, cancel active drains, let all migration
 jobs and cleanup finish, and stop old migration workers. The schema migration

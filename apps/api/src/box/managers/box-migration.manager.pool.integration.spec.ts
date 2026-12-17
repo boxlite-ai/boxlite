@@ -21,6 +21,7 @@ import { BoxUsagePeriod } from '../../usage/entities/box-usage-period.entity'
 import { BoxUsagePeriodArchive } from '../../usage/entities/box-usage-period-archive.entity'
 import { RunnerService } from '../services/runner.service'
 import { JobService } from '../services/job.service'
+import { JobStateHandlerService } from '../services/job-state-handler.service'
 import { Job } from '../entities/job.entity'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
 import { BoxMigrationState } from '../enums/box-migration-state.enum'
@@ -301,7 +302,7 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
     await service.markBoxesOnDrainingRunners()
     expect(await jobs.count()).toBe(1)
     const job = await jobs.findOneByOrFail({ type: JobType.STOP_BOX, resourceId: box.id })
-    expect(job.getPayload()).toEqual({ force: true })
+    expect(job.getPayload()).toMatchObject({ force: true })
     expect(notifications).toEqual([true])
     const stopping = await boxes.findOneByOrFail({ id: box.id })
     expect(stopping).toMatchObject({ state: BoxState.STOPPING, desiredState: BoxDesiredState.STOPPED, pending: true })
@@ -310,7 +311,11 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
     const emit = jest.fn((event, id) => {
       if (event === BoxEvents.MIGRATION_OPENED) deliveries.push(manager.submitStoppedBox(id))
     })
-    await repository(emit).update(box.id, { entity: stopping, updateData: { state: BoxState.STOPPED } })
+    const unlock = jest.fn().mockResolvedValue(undefined)
+    const handler = new JobStateHandlerService(repository(emit), { unlock } as any, {} as any, {} as any, {} as any)
+    job.status = JobStatus.COMPLETED
+    await handler.handleJobCompletion(job)
+    expect(unlock).not.toHaveBeenCalled()
     await Promise.all(deliveries)
     expect(await jobs.countBy({ type: JobType.EXPORT_BOX })).toBe(1)
     await manager.submitMigrationJobs()
@@ -584,6 +589,32 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
     expect((await jobs.findOneByOrFail({ type: JobType.ROLLBACK_IMPORT_BOX })).runnerId).toBe(targetRunnerId)
   })
 
+  it('keeps the import rejection visible while the candidate is being rolled back', async () => {
+    const box = await parked()
+    const manager = makeManager()
+    await exportBox(manager, box)
+    await manager.submitMigrationJobs()
+    const job = await jobs.findOneByOrFail({ type: JobType.IMPORT_BOX })
+    const { operationId, targetSequence } = job.getPayload()
+    await jobs.update(job.id, {
+      status: JobStatus.COMPLETED,
+      completedAt: new Date(),
+      resultMetadata: JSON.stringify({ operationId, targetSequence: targetSequence + 1, nativeId: 'stale' }),
+    })
+    await manager.submitMigrationJobs()
+    await manager.submitRollbackJobs()
+    const rollback = await jobs.findOneByOrFail({ type: JobType.ROLLBACK_IMPORT_BOX })
+    const status = await drainService().runnerService.drainStatus(drainingRunnerId)
+    expect(status.boxes).toContainEqual({
+      boxId: box.id,
+      state: BoxMigrationState.PENDING_ROLLBACK,
+      reason: 'Invalid migration import receipt',
+    })
+    await jobs.update(rollback.id, { status: JobStatus.COMPLETED, completedAt: new Date() })
+    await manager.submitRollbackJobs()
+    expect((await migrations.findOneByOrFail({ boxId: box.id })).blockReason).toBe('Invalid migration import receipt')
+  })
+
   it('cancelling before dispatch reclaims the archive without issuing an import', async () => {
     const box = await parked()
     const manager = makeManager()
@@ -591,6 +622,21 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
     await dataSource.getRepository(Runner).update(drainingRunnerId, { draining: false })
     await manager.submitMigrationJobs()
     expect(await jobs.countBy({ type: JobType.IMPORT_BOX })).toBe(0)
-    expect((await migrations.findOneByOrFail({ boxId: box.id })).state).toBe(BoxMigrationState.PENDING_ROLLBACK)
+    const migration = await migrations.findOneByOrFail({ boxId: box.id })
+    expect(migration.state).toBe(BoxMigrationState.PENDING_ROLLBACK)
+    await manager.submitRollbackJobs()
+    const cleanup = await jobs.findOneByOrFail({ type: JobType.ROLLBACK_EXPORT_BOX, resourceId: box.id })
+    expect(cleanup.runnerId).toBe(drainingRunnerId)
+    expect(cleanup.getPayload()).toEqual({
+      checkpointId: migration.operationId,
+      exportJobId: migration.exportJobId,
+      sourceBoxId: box.id,
+      arcPath: migration.arcPath,
+      kind: 'disk',
+    })
+    await jobs.update(cleanup.id, { status: JobStatus.COMPLETED, completedAt: new Date() })
+    await manager.submitRollbackJobs()
+    await manager.submitRollbackJobs()
+    expect(await migrations.findOneBy({ boxId: box.id })).toBeNull()
   })
 })

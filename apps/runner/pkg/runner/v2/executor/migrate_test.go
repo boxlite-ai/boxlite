@@ -237,14 +237,12 @@ func newHarness(t *testing.T, configure func(*harness)) *harness {
 			return
 		}
 
-		// The real endpoint echoes the updated job. The runner ignores it, but
-		// the generated client insists on decoding it, and a response it cannot
-		// decode would be retried — which would hide how many callbacks a job
-		// actually made.
+		// The status endpoint returns the persisted job.
+		id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/jobs/"), "/status")
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
-		_, _ = fmt.Fprintf(w, `{"id":%q,"type":"EXPORT_BOX","status":%q,"resourceType":"backup","resourceId":%q,"createdAt":"2026-01-01T00:00:00Z"}`,
-			testJobId, body.Status, testBoxId)
+		_, _ = fmt.Fprintf(w, `{"id":%q,"type":"EXPORT_BOX","status":%q,"resourceType":"BACKUP","resourceId":%q,"createdAt":"2026-01-01T00:00:00Z"}`,
+			id, body.Status, testBoxId)
 	}))
 	t.Cleanup(server.Close)
 
@@ -310,6 +308,17 @@ func migrationJob(t *testing.T, typ apiclient.JobType, payload any) *apiclient.J
 	return job
 }
 
+func TestMigrationReportRequiresMatchingJob(t *testing.T) {
+	// The server replies 200 with a different job's terminal status.
+	e, _, _ := newJobStatusExecutor(t, t.Context(), func(req *http.Request, _ int) (*http.Response, error) {
+		return jobStatusResponse(req, http.StatusOK, "")
+	})
+	job := migrationJob(t, apiclient.JOBTYPE_EXPORT_BOX, checkpoint.Reference{CheckpointID: uuid.NewString()})
+	if err := e.updateJobStatus(t.Context(), job, apiclient.JOBSTATUS_COMPLETED, nil, nil); err == nil {
+		t.Fatal("another job's terminal status acknowledged the migration export")
+	}
+}
+
 func TestMigrationJobsUseOneSealedCaptureAndDiscardItsNativeDisk(t *testing.T) {
 	h, b, _ := checkpointHarness(t)
 	b.capture = func(ctx context.Context, id, directory, kind string) (checkpoint.CaptureResult, error) {
@@ -318,13 +327,27 @@ func TestMigrationJobsUseOneSealedCaptureAndDiscardItsNativeDisk(t *testing.T) {
 	}
 	ref := checkpoint.Reference{CheckpointID: uuid.NewString(), ArcPath: "gs://bucket/migrations/one.boxlite", SourceBoxID: testBoxId, Kind: checkpoint.KindDisk}
 	export := migrationJob(t, apiclient.JOBTYPE_EXPORT_BOX, ref)
+	// A lost callback leaves the original capture available for the same job.
+	h.reportStatus = http.StatusConflict
 	h.executor.Execute(t.Context(), export)
 	archive := capturedArtifact(t, h, export)
+	h.mu.Lock()
+	h.reportStatus = http.StatusOK
+	h.reported = nil
+	h.mu.Unlock()
+	h.executor.Execute(t.Context(), export)
+	if replay := capturedArtifact(t, h, export); replay != archive {
+		t.Fatalf("replay changed the sealed capture: %+v", replay)
+	}
 	if archive.SourceNativeID != "source-native" || archive.SHA256 == "" || archive.SizeBytes != 7 || string(h.store.uploadedBytes) != "archive" {
 		t.Fatalf("incomplete capture: %+v", archive)
 	}
-	if _, err := h.executor.exportBox(t.Context(), export); err != nil {
-		t.Fatal(err)
+	local := filepath.Join(h.executor.checkpointWorkDir, archive.CheckpointID, export.Id, "archive.boxlite")
+	if _, err := os.Stat(local); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("local archive survived the API acknowledgement: %v", err)
+	}
+	if _, err := h.executor.exportBox(t.Context(), export); err == nil {
+		t.Error("acknowledged capture could be uploaded again")
 	}
 	if strings.Count(strings.Join(h.calls.snapshot(), " "), "export:") != 1 {
 		t.Fatal("replay captured the source twice")
@@ -461,6 +484,8 @@ func TestMigrationRejectsInvalidJobsBeforeSideEffects(t *testing.T) {
 				}
 			}
 			job := migrationJob(t, kind, payload)
+			job.Payload = nil
+			reject(job, "payload is required")
 			job.SetPayload("{")
 			reject(job, "unmarshal")
 			job = migrationJob(t, kind, payload)
@@ -468,6 +493,10 @@ func TestMigrationRejectsInvalidJobsBeforeSideEffects(t *testing.T) {
 			reject(job, "invalid migration")
 			job.ResourceType = "BACKUP"
 			if kind != apiclient.JOBTYPE_ROLLBACK_IMPORT_BOX {
+				root := h.executor.checkpointWorkDir
+				h.executor.checkpointWorkDir = ""
+				reject(job, "must be configured")
+				h.executor.checkpointWorkDir = root
 				h.executor.archiveStore = nil
 				reject(job, "must be configured")
 				h.executor.archiveStore = h.store
@@ -480,6 +509,18 @@ func TestMigrationRejectsInvalidJobsBeforeSideEffects(t *testing.T) {
 	}
 }
 
+func TestMigrationCaptureFailureSkipsUpload(t *testing.T) {
+	h, _, _ := checkpointHarness(t)
+	h.backend.exportErr = errors.New("disk quota exceeded")
+	ref := checkpoint.Reference{CheckpointID: uuid.NewString(), SourceBoxID: testBoxId, ArcPath: "gs://bucket/migrations/capture.boxlite"}
+	h.executor.Execute(t.Context(), migrationJob(t, apiclient.JOBTYPE_EXPORT_BOX, ref))
+	report := h.lastReport(t)
+	assertFailedWith(t, report, h.backend.exportErr.Error())
+	if report.body.ResultMetadata != nil || !equalCalls(h.calls.snapshot(), []string{"export:" + testBoxId}) {
+		t.Fatalf("failed capture produced a receipt or reached storage: %+v", report)
+	}
+}
+
 func TestMigrationRequiresNativeIdentityBeforeUpload(t *testing.T) {
 	h, _, _ := checkpointHarness(t)
 	ref := checkpoint.Reference{CheckpointID: uuid.NewString(), SourceBoxID: testBoxId, ArcPath: "gs://bucket/migrations/capture.boxlite"}
@@ -487,4 +528,38 @@ func TestMigrationRequiresNativeIdentityBeforeUpload(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "native box ID") || h.store.uploadedKey != "" {
 		t.Fatalf("export without identity: upload=%q err=%v", h.store.uploadedKey, err)
 	}
+}
+
+func migrateJob(jobType apiclient.JobType, payload string) *apiclient.Job {
+	job := apiclient.NewJob(testJobId, jobType, apiclient.JOBSTATUS_IN_PROGRESS, "box", testBoxId, "2026-01-01T00:00:00Z")
+	if payload != "" {
+		job.Payload = &payload
+	}
+	return job
+}
+
+func assertFailedWith(t *testing.T, report reportedStatus, wantErrorFragment string) {
+	t.Helper()
+
+	if report.body.Status != apiclient.JOBSTATUS_FAILED {
+		t.Fatalf("status = %s, want FAILED", report.body.Status)
+	}
+	if report.body.ErrorMessage == nil {
+		t.Fatal("FAILED status reported without an errorMessage")
+	}
+	if !strings.Contains(*report.body.ErrorMessage, wantErrorFragment) {
+		t.Fatalf("errorMessage = %q, want it to contain %q", *report.body.ErrorMessage, wantErrorFragment)
+	}
+}
+
+func equalCalls(got, want []string) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	for i := range got {
+		if got[i] != want[i] {
+			return false
+		}
+	}
+	return true
 }

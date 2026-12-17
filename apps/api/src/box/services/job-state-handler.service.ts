@@ -5,6 +5,7 @@
  */
 
 import { Injectable, Logger, Optional } from '@nestjs/common'
+import { PlatformReason } from '../../common/context/platform-reason.enum'
 import { BoxState } from '../enums/box-state.enum'
 import { BoxCreationAdmission } from '../enums/box-creation-admission.enum'
 import { BoxCreationCompensationService } from './box-creation-compensation.service'
@@ -86,6 +87,8 @@ export class JobStateHandlerService {
         break
       case JobType.STOP_BOX:
         await this.handleStopBoxJobCompletion(job)
+        // The drain sweep queues its stop under the Box row lock. It never owns the Redis lifecycle lock.
+        if (job.getPayload()?.reason === PlatformReason.RUNNER_DRAIN) return
         break
       case JobType.DESTROY_BOX:
         if (!(await this.handleDestroyBoxJobCompletion(job))) return

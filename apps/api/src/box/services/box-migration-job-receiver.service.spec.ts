@@ -122,6 +122,7 @@ describe('migration ownership', () => {
       expect.objectContaining({ state: State.PENDING_ROLLBACK, activeJobId: null, arcPath }),
     )
     expect(migration.archive).toBeFalsy()
+    expect(migration.blockReason).toBe('Invalid migration export receipt')
   })
 
   it.each([
@@ -169,6 +170,7 @@ describe('migration ownership', () => {
     await receiver.handleJobCompletion(job)
     expect(query.update).not.toHaveBeenCalled()
     expect(migration.state).toBe(State.PENDING_ROLLBACK)
+    expect(migration.blockReason).toBe('Invalid migration import receipt')
   })
 
   it.each(['job', 'runner', 'operation'])('ignores a callback for another %s', async (mismatch) => {

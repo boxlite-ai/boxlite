@@ -405,6 +405,8 @@ func (e *Executor) updateJobStatus(ctx context.Context, job *apiclient.Job, stat
 		span.RecordError(err)
 		span.SetAttributes(attribute.Bool("error", true))
 		span.SetStatus(codes.Error, "update job status failed")
+	} else if job.Type == apiclient.JOBTYPE_EXPORT_BOX && status == apiclient.JOBSTATUS_COMPLETED {
+		e.acknowledgeMigrationExport(ctx, job, resultMetadata)
 	}
 
 	return err

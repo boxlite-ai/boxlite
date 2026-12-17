@@ -11,6 +11,7 @@ import (
 	boxlite "github.com/boxlite-ai/boxlite/sdks/go"
 	"github.com/boxlite-ai/runner/pkg/checkpoint"
 	"github.com/boxlite-ai/runner/pkg/storage"
+	"github.com/boxlite-ai/runner/pkg/validutil"
 )
 
 func (c *Client) checkpointOperations() checkpoint.Operations {
@@ -57,7 +58,18 @@ func (c *Client) CancelMigration(ctx context.Context, req checkpoint.RestoreRequ
 	if err := lease.CancelMigration(req); err != nil {
 		return err
 	}
-	return c.removeMigrationDisk(ctx, lease, req.Target, "checkpoint-"+req.OperationID)
+	name := "checkpoint-" + req.OperationID
+	info, err := c.runtime.GetInfo(ctx, name)
+	if boxlite.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if info.Name != name {
+		return fmt.Errorf("unexpected candidate identity for migration %s", req.OperationID)
+	}
+	return c.removeMigrationDisk(ctx, lease, req.Target, info.ID)
 }
 
 func (c *Client) DiscardMigrationSource(ctx context.Context, target, nativeID string) error {
@@ -66,24 +78,39 @@ func (c *Client) DiscardMigrationSource(ctx context.Context, target, nativeID st
 		return err
 	}
 	defer lease.Close()
-	return c.removeMigrationDisk(ctx, lease, target, nativeID)
-}
-
-// Resolve the operation's native name directly. Logical target lookup may
-// already point to a newer disk by the time a cleanup job is redelivered.
-func (c *Client) removeMigrationDisk(ctx context.Context, lease *checkpoint.TargetLease, target, identity string) error {
-	info, err := c.runtime.GetInfo(ctx, identity)
-	if boxlite.IsNotFound(err) {
-		return nil
-	}
+	id, err := validutil.SafePathElement(nativeID)
 	if err != nil {
 		return err
 	}
+	// GetInfo also accepts names. A later Box may have the old ID as its name.
+	info, err := c.runtime.GetInfo(ctx, id)
+	if err != nil && !boxlite.IsNotFound(err) {
+		return err
+	}
+	if err == nil && info.ID == id {
+		if err := c.removeMigrationDisk(ctx, lease, target, id); err != nil && !boxlite.IsNotFound(err) {
+			return err
+		}
+	}
+
+	// Runtime deletion drops the database row before reclaiming the directory.
+	// A missing row alone cannot release the source Runner for retirement.
+	_, err = os.Lstat(filepath.Join(c.homeDir, "boxes", id))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("verify migration source %s: %w", id, err)
+	}
+	return fmt.Errorf("migration source directory for %s still exists", id)
+}
+
+func (c *Client) removeMigrationDisk(ctx context.Context, lease *checkpoint.TargetLease, target, nativeID string) error {
 	mapped, err := c.nativeBoxID(target)
 	if err != nil {
 		return err
 	}
-	if mapped == info.ID {
+	if mapped == nativeID {
 		if err := lease.Invalidate(); err != nil {
 			return err
 		}
@@ -91,7 +118,7 @@ func (c *Client) removeMigrationDisk(ctx context.Context, lease *checkpoint.Targ
 			return err
 		}
 	}
-	return (nativeCheckpointRecovery{client: c, target: target}).Remove(ctx, info.ID)
+	return (nativeCheckpointRecovery{client: c, target: target}).Remove(ctx, nativeID)
 }
 
 // This adapter is invoked with the logical target lease already held. Calling

@@ -298,6 +298,58 @@ func checkpointWireBox(id, name, state, image string) string {
 	return fmt.Sprintf(`{"box_id":%q,"name":%q,"status":%q,"image":%q,"cpus":1,"memory_mib":128,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"}`, id, name, state, image)
 }
 
+func TestMigrationDiscardWaitsForPhysicalCleanup(t *testing.T) {
+	const captured = "old-native"
+	var removed atomic.Bool
+	client := checkpointRESTClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodDelete {
+			removed.Store(true)
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if removed.Load() {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, `{"error":{"code":"not_found","message":"gone"}}`)
+			return
+		}
+		_, _ = io.WriteString(w, checkpointWireBox(captured, "target", "stopped", "app"))
+	})
+	dir := filepath.Join(client.homeDir, "boxes", captured)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	discard := func() error { return client.DiscardMigrationSource(t.Context(), "target", captured) }
+	if err := discard(); err == nil || !removed.Load() {
+		t.Errorf("discard must stay pending after native deletion leaves the source directory: %v", err)
+	}
+	if err := discard(); err == nil {
+		t.Error("absent native record hid an unreclaimed source directory")
+	}
+	if err := os.Remove(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := discard(); err != nil {
+		t.Fatalf("retry after cleanup: %v", err)
+	}
+}
+
+func TestMigrationDiscardNeverDeletesAReusedName(t *testing.T) {
+	var removed atomic.Bool
+	client := checkpointRESTClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodDelete {
+			removed.Store(true)
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		_, _ = io.WriteString(w, checkpointWireBox("new-native", "old-native", "stopped", "app"))
+	})
+	if err := client.DiscardMigrationSource(t.Context(), "target", "old-native"); err != nil || removed.Load() {
+		t.Fatalf("discard affected another disk with the captured ID as its name: removed=%t err=%v", removed.Load(), err)
+	}
+}
+
 func TestMigrationCleanupRemovesOnlyTheIdentifiedDisk(t *testing.T) {
 	ctx := t.Context()
 	operation := uuid.NewString()

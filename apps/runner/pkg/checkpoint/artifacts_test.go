@@ -126,7 +126,7 @@ func (s *migrationStore) Remove(_ context.Context, key string) error {
 
 func TestMigrationRetirementFencesUploadsAndCleansInterruptedCapture(t *testing.T) {
 	ctx := t.Context()
-	artifacts := Artifacts{Root: t.TempDir()}
+	artifacts := Artifacts{Root: filepath.Join(t.TempDir(), "runner[blue")}
 	store := &migrationStore{}
 	ref := reference()
 	if _, err := artifacts.RetireMigration(ctx, Reference{}, store, false); err == nil {
