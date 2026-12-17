@@ -212,7 +212,8 @@ pub(super) async fn connection(command: ConnectionCommand, api: &Api) -> anyhow:
         ConnectionCommand::Remove { account } => account,
     };
     let id = settings.named(&account)?.id()?;
-    send(api.request(Method::DELETE, &["ci", "connections", id])?).await?;
+    // A replay could cancel a new authorization started after the first disconnect committed.
+    api.delete_once(&["ci", "connections", id]).await?;
     println!("Disconnected.");
     Ok(())
 }

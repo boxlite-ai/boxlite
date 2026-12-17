@@ -153,9 +153,18 @@ impl Api {
             .request(method, url)
             .bearer_auth(self.token.expose_secret()))
     }
+
+    pub(crate) async fn delete_once(&self, segments: &[&str]) -> Result<()> {
+        send_with_retries(self.request(Method::DELETE, segments)?, 0).await?;
+        Ok(())
+    }
 }
 
 pub async fn send(builder: RequestBuilder) -> Result<Response> {
+    send_with_retries(builder, 3).await
+}
+
+async fn send_with_retries(builder: RequestBuilder, mut retries_left: u8) -> Result<Response> {
     let unavailable = |error: reqwest::Error| {
         failure(
             "unavailable",
@@ -169,7 +178,6 @@ pub async fn send(builder: RequestBuilder) -> Result<Response> {
         *request.method(),
         Method::GET | Method::HEAD | Method::PUT | Method::DELETE
     ) || request.headers().contains_key("idempotency-key");
-    let mut retries_left = 3;
     loop {
         let retry = if retries_left > 0 {
             request.try_clone()

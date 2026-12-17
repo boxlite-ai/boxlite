@@ -88,6 +88,8 @@ Owners with `write:boxes` and `delete:boxes` can inspect connections, list repos
 
 Disconnecting stops new jobs for the binding and lets running jobs finish. The server cancels pending browser authorizations in the organization and pending device authorizations for that CI App. On success, the CLI prints `Disconnected.` to stdout.
 
+`ci connection remove` sends the disconnect request once. A retry could cancel an authorization that started after the first request succeeded. If the result is uncertain, check `boxlite ci connection list` before trying again.
+
 ### Connect a GitHub account
 
 `boxlite --context dev ci connect GITHUB_ACCOUNT` binds a GitHub App installation

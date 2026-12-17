@@ -280,6 +280,62 @@ async fn ci_repo_list_groups_installation_pages_and_filters_before_fetching() {
     server.abort();
 }
 
+#[rstest::rstest]
+#[case::bad_gateway(502)]
+#[case::unavailable(503)]
+#[case::timeout(504)]
+#[case::rate_limited(429)]
+#[tokio::test]
+async fn ci_disconnect_never_replays_an_uncertain_delete(#[case] code: u16) {
+    use axum::routing::delete;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let binding = "eb95031a-adac-4d27-b81c-62ed1f601e22";
+    let deletes = Arc::new(AtomicUsize::new(0));
+    let received = deletes.clone();
+    let router = Router::new()
+        .route(
+            "/v1/team/ci/settings",
+            get(move || async move {
+                Json(json!({"connections": [{
+                    "binding_id": binding, "github_account": "octo",
+                    "account_type": "Organization", "listener_status": "ready",
+                    "allow_private_repositories": true
+                }]}))
+            }),
+        )
+        .route(
+            &format!("/v1/team/ci/connections/{binding}"),
+            delete(move || {
+                let first = received.fetch_add(1, Ordering::SeqCst) == 0;
+                async move {
+                    let status = if first {
+                        StatusCode::from_u16(code).unwrap()
+                    } else {
+                        StatusCode::NO_CONTENT
+                    };
+                    (status, [("retry-after", "0")])
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1/team", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let home = tempfile::tempdir().unwrap();
+    let output = Command::from(isolated_cli(home.path()))
+        .env("BOXLITE_API_URL", url)
+        .args(["ci", "connection", "remove", "octo"])
+        .output()
+        .await
+        .unwrap();
+    server.abort();
+    assert_eq!(deletes.load(Ordering::SeqCst), 1);
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains(&code.to_string()));
+}
+
 #[tokio::test]
 async fn ci_management_uses_dashboard_routes_and_reports_confirmed_changes() {
     use axum::routing::delete;
