@@ -38,7 +38,7 @@ pub enum VmStatus {
     Running,
     /// Guest entry is closing while the driver collects vCPU acknowledgements.
     Pausing,
-    /// Every vCPU is parked outside the guest.
+    /// Every attached worker has reached its pause checkpoint.
     Paused,
     /// Termination has been requested or the run is tearing down.
     Stopping,
@@ -81,6 +81,8 @@ struct LifecycleState {
     status: VmStatus,
     #[cfg(any(test, target_arch = "x86_64"))]
     run_claimed: bool,
+    #[cfg(target_arch = "x86_64")]
+    startup_complete: bool,
     sender: Option<EventSender>,
     /// Exclusive slot, retained through the final export terminal check.
     command: Option<Command>,
@@ -88,6 +90,8 @@ struct LifecycleState {
     completed_epoch: u64,
     #[cfg(any(test, target_arch = "x86_64"))]
     acknowledgements: u64,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    paused_participants: u64,
 }
 
 impl LifecycleState {
@@ -98,6 +102,17 @@ impl LifecycleState {
 
     fn sender(&self) -> &EventSender {
         self.sender.as_ref().expect("live lifecycle has a sender")
+    }
+
+    #[cfg(any(test, target_arch = "x86_64"))]
+    fn take_pause(&mut self) -> Option<u64> {
+        match self
+            .command
+            .take_if(|command| matches!(command, Command::Park(_)))
+        {
+            Some(Command::Park(epoch)) => Some(epoch),
+            _ => None,
+        }
     }
 
     #[cfg(any(test, target_arch = "x86_64"))]
@@ -151,12 +166,16 @@ impl Lifecycle {
                 status: VmStatus::Created,
                 #[cfg(any(test, target_arch = "x86_64"))]
                 run_claimed: false,
+                #[cfg(target_arch = "x86_64")]
+                startup_complete: false,
                 sender: Some(sender),
                 command: None,
                 epoch: 0,
                 completed_epoch: 0,
                 #[cfg(any(test, target_arch = "x86_64"))]
                 acknowledgements: 0,
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                paused_participants: 0,
             }),
             changed: Condvar::new(),
         }
@@ -265,15 +284,23 @@ impl Lifecycle {
         &self,
         chipset: &Chipset,
         host: &impl X86Vm,
-        count: u8,
+        max_vcpus: u8,
     ) -> Option<(Request, Result<MachineState>)> {
         let mut state = self.state();
         if state.is_terminal() {
             return None;
         }
+        let participants = state.paused_participants;
+        let count = participants.count_ones() as usize;
         match state.command.take() {
             Some(Command::Export(request)) => {
                 state.command = Some(Command::Exporting);
+                if participants != crate::config::cpu_mask(max_vcpus) {
+                    return Some((
+                        request,
+                        Err(control_error("export", ControlReason::InvalidState)),
+                    ));
+                }
                 drop(state);
                 let devices = match chipset.save_state() {
                     Ok(devices) => devices,
@@ -288,11 +315,11 @@ impl Lifecycle {
                     return Some((request, Err(export_terminated())));
                 }
                 state.command = Some(Command::Capture {
-                    pending: u64::MAX,
+                    pending: participants,
                     request,
                     platform: Box::new(platform),
                     devices,
-                    replies: Vec::with_capacity(count.into()),
+                    replies: Vec::with_capacity(count),
                 });
                 self.changed.notify_all();
             }
@@ -302,7 +329,7 @@ impl Lifecycle {
                 devices,
                 replies,
                 ..
-            }) if replies.len() == usize::from(count) => {
+            }) if replies.len() == count => {
                 state.command = Some(Command::Exporting);
                 drop(state);
                 let platform = *platform;
@@ -372,6 +399,41 @@ impl Lifecycle {
         }
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn can_resume_at_startup(&self) -> bool {
+        let state = self.state();
+        !state.is_terminal() && state.status == VmStatus::Running && state.command.is_none()
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn startup_complete(&self) -> bool {
+        self.state().startup_complete
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn wait_for_startup(&self) -> bool {
+        let state = self
+            .changed
+            .wait_while(self.state(), |state| {
+                !state.is_terminal() && !state.startup_complete
+            })
+            .unwrap_or_else(PoisonError::into_inner);
+        !state.is_terminal()
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn finish_startup(&self) {
+        let mut state = self.state();
+        if state.is_terminal() {
+            return;
+        }
+        if let Some(epoch) = state.take_pause() {
+            state.start_pause(epoch);
+        }
+        state.startup_complete = true;
+        self.changed.notify_all();
+    }
+
     /// Claims the run and closes guest entry if the first pause was reserved.
     #[cfg(any(test, target_arch = "x86_64"))]
     pub(crate) fn begin_run(&self) -> Result<bool> {
@@ -383,7 +445,7 @@ impl Lifecycle {
         if state.status == VmStatus::Stopping {
             return Ok(false);
         }
-        if let Some(Command::Park(epoch)) = state.command.take() {
+        if let Some(epoch) = state.take_pause() {
             state.start_pause(epoch);
         } else {
             state.status = VmStatus::Running;
@@ -394,7 +456,7 @@ impl Lifecycle {
     /// Handles commands and acknowledgements on the run thread without holding
     /// the lifecycle lock across device pause/resume.
     #[cfg(any(test, target_arch = "x86_64"))]
-    pub(crate) fn poll_drive(&self, count: u8) -> DriveAction {
+    pub(crate) fn poll_drive(&self, participants: u64) -> DriveAction {
         let mut state = self.state();
         if state.is_terminal() {
             return DriveAction::Idle;
@@ -412,11 +474,14 @@ impl Lifecycle {
             }
             _ => {}
         }
-        let all = u64::MAX >> (u64::BITS - u32::from(count));
         if state.status == VmStatus::Pausing
-            && state.acknowledgements & all == all
+            && state.acknowledgements & participants == participants
             && state.command.is_none()
         {
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            {
+                state.paused_participants = participants;
+            }
             return DriveAction::PauseDevices(state.epoch);
         }
         DriveAction::Idle
@@ -446,7 +511,7 @@ impl Lifecycle {
 
     #[cfg(test)]
     pub(crate) fn drive(&self, count: u8) -> bool {
-        match self.poll_drive(count) {
+        match self.poll_drive(crate::config::cpu_mask(count)) {
             DriveAction::Idle => false,
             DriveAction::KickVcpus => true,
             DriveAction::PauseDevices(epoch) => {
