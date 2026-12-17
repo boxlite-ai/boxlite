@@ -28,9 +28,9 @@ const PROGRESS: &[&str] = &[
     "init bootstrap completed",
     "zygote started",
     "tmpfs mounted",
-    "server bound (vsock:2695)",
     "kernel hardening applied",
     "loopback ready",
+    "server bound (vsock:2695)",
 ];
 
 fn native_runtime(home: &PerTestBoxHome) -> BoxliteRuntime {
