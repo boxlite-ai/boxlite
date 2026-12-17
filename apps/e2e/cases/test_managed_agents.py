@@ -99,7 +99,7 @@ CONFIG
             prompt += (" Use apply_patch to create result.txt. Then run rg --json . result.txt > search.json "
                        "using the bundled rg. Do not simulate either tool.")
         state = await completed_turn(agent, prompt)
-        assert await execute(box, "cat /workspace/result.txt") == "/workspace\\n" + value
+        assert await execute(box, "cat /workspace/result.txt") == "/workspace\n" + value
         if codex:
             records = (await execute(box, "cat /workspace/search.json")).splitlines()
             matches = [r["data"]["lines"]["text"].strip() for r in map(json.loads, records) if r["type"] == "match"]
