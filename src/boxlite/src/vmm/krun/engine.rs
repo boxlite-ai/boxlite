@@ -4,43 +4,94 @@ use super::context::KrunContext;
 use crate::experimental::custom_kernel::KernelFormat;
 use crate::runtime::constants::network;
 use crate::runtime::constants::vm_defaults::{DEFAULT_CPUS, DEFAULT_MEMORY_MIB};
-use crate::vmm::{InstanceSpec, Vmm, VmmConfig, VmmInstance, engine::VmmInstanceImpl};
+use crate::vmm::{
+    InstanceSpec, RunContext, VmExitReason, VmInstance, Vmm, VmmConfig, VmmInstance, VmmKind,
+    VmmResult,
+    engine::VmmInstanceImpl,
+    lifecycle::{VmRegistration, VmRun},
+};
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 
 /// Libkrun-specific VMM instance implementation.
 struct KrunVmmInstance {
+    transport: boxlite_shared::BoxTransport,
     context: KrunContext,
     probe: Box<dyn crate::system_check::HypervisorProbe>,
 }
 
-impl VmmInstanceImpl for KrunVmmInstance {
-    fn enter(self: Box<Self>) -> BoxliteResult<()> {
-        // Actually start the VM - following microsandbox pattern
-        // In libkrun:
-        // - Success: krun_start_enter never returns (process becomes VM)
-        // - Failure: returns negative error code
-        // - Guest exit: returns positive exit status (guest process exit code)
-        //
-        // IMPORTANT: libkrun takes over the current process completely.
-        // This means:
-        // 1. Unit tests cannot test this functionality (process takeover incompatible with test harness)
-        // 2. This must run in the main application process or a separate process
-        // 3. libkrunfw must be available in system library paths for successful VM creation
-        let status = unsafe { self.context.start_enter() };
+inventory::submit! {
+    VmRegistration {
+        kind: VmmKind::Libkrun,
+        create: |spec| Ok(Box::new(KrunVmmInstance::create(spec)?)),
+    }
+}
 
-        // If we reach here, either:
-        // 1. VM failed to start (negative status)
-        // 2. VM started and guest exited (non-negative status) - this is success
-        if status < 0 {
-            // VM failed to start — use hypervisor probe to diagnose the cause.
-            // libkrun collapses all errors to -EINVAL, so the probe inspects
-            // the hypervisor directly to get the specific error code.
-            let err = BoxliteError::Engine(format!("VM failed to start (libkrun status={status})"));
-            Err(self.probe.diagnose_create_failure(err))
-        } else {
-            // VM started and guest exited successfully (status is guest exit code)
-            Ok(())
+struct KrunControl {
+    transport: boxlite_shared::BoxTransport,
+    synced: parking_lot::Mutex<bool>,
+}
+
+impl crate::vmm::VmControl for KrunControl {
+    fn stop(&self) -> VmmResult<()> {
+        // The socket and SIGTERM handler share one shutdown per run.
+        let mut synced = self.synced.lock();
+        if *synced {
+            return Ok(());
         }
+        tracing::info!("KrunControl submitting guest shutdown");
+        // The listener runs inside Hyper. Keep the guest client on its own runtime.
+        let transport = self.transport.clone();
+        std::thread::Builder::new()
+            .name("krun-stop".into())
+            .spawn(move || crate::vmm::engine::shutdown_guest(transport))?
+            .join()
+            .map_err(|_| std::io::Error::other("guest shutdown thread panicked"))??;
+        *synced = true;
+        Ok(())
+    }
+}
+
+impl VmInstance for KrunVmmInstance {
+    fn create(spec: InstanceSpec) -> VmmResult<Self> {
+        Ok(Krun::prepare(spec)?)
+    }
+
+    fn run(self: Box<Self>, ctx: RunContext) -> VmmResult<VmExitReason> {
+        ctx.register_control(std::sync::Arc::new(KrunControl {
+            transport: self.transport,
+            synced: Default::default(),
+        }))?;
+        tracing::info!("KrunVmmInstance entering libkrun with socket control");
+        let status = unsafe { self.context.start_enter() };
+        if status < 0 {
+            let err = BoxliteError::Engine(format!("VM failed to start (libkrun status={status})"));
+            return Err(self.probe.diagnose_create_failure(err).into());
+        }
+        Ok(VmExitReason::Unknown)
+    }
+}
+
+impl VmmInstanceImpl for VmRun {
+    fn signal_stop(&self) -> Option<crate::vmm::engine::SignalStop> {
+        let stop = self.stop_handle();
+        Some(Box::new(move || stop.stop_if_ready()))
+    }
+
+    fn enter(self: Box<Self>) -> BoxliteResult<()> {
+        self.run().map(|_| ()).map_err(Into::into)
+    }
+}
+
+impl Vmm for Krun {
+    fn create(&mut self, config: InstanceSpec) -> BoxliteResult<VmmInstance> {
+        if config.engine != VmmKind::Libkrun {
+            return Err(BoxliteError::InvalidArgument(format!(
+                "libkrun received a {:?} spec",
+                config.engine
+            )));
+        }
+        let run = VmRun::create(config)?;
+        Ok(VmmInstance::new(Box::new(run)))
     }
 }
 
@@ -145,12 +196,8 @@ impl Krun {
         }
         Ok(())
     }
-}
 
-impl Vmm for Krun {
-    fn create(&mut self, config: InstanceSpec) -> BoxliteResult<VmmInstance> {
-        tracing::trace!("Step into Krun::create");
-
+    fn prepare(config: InstanceSpec) -> BoxliteResult<KrunVmmInstance> {
         // Validate filesystem shares exist
         for share in config.fs_shares.shares() {
             if !share.host_path.exists() {
@@ -434,12 +481,10 @@ impl Vmm for Krun {
             ctx
         };
 
-        // Return a VmmInstance that wraps the configured context
-        // The actual VM start will happen when enter() is called
-        let instance = KrunVmmInstance {
+        Ok(KrunVmmInstance {
+            transport: config.transport,
             context: ctx,
             probe: crate::system_check::hypervisor_probe(),
-        };
-        Ok(VmmInstance::new(Box::new(instance)))
+        })
     }
 }

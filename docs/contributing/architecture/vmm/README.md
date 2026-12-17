@@ -42,9 +42,14 @@ and THP backing depends on the host kernel (on managed hosts, pairing it with
 
 ## Host and engine contracts
 
-The opt-in [host handle](../../../../src/boxlite/src/vmm/handle.rs) manages one
-shim generation. Query `VmHandle::engine_capabilities(kind)` before preparing
-boot resources. `VmHandle::start(&controller, spec)` returns after spawn.
+The SDK uses a [host handle](../../../../src/boxlite/src/vmm/handle.rs) for each
+libkrun launch. The startup guard and live state retain it as a `VmmHandler`.
+Recovery, forced removal and synchronous cleanup use the saved PID and start
+time when available. Legacy PID-only records keep the original process handler.
+A conflicting fingerprint rejects attachment.
+
+Query `VmHandle::engine_capabilities(kind)` before preparing boot resources.
+`VmHandle::start(&controller, spec)` returns after spawn.
 Clone the handle to wait for exit in one task while another calls `stop()`.
 Both handles refer to the same run and share its shutdown state.
 `GuestConnectTask` still checks guest readiness. To reconnect, supply the box
@@ -111,8 +116,40 @@ growth to Linux x86-64 Native and require `native` for live mount changes.
 The caller sets the pause
 deadline. Resume waits up to 15 seconds. Pause and disk growth each give
 the engine 10 seconds, independent of the client deadline. A timeout leaves
-the outcome uncertain. The production shim and engines keep their existing
-entry points.
+the outcome uncertain.
+
+The shim still calls `create_engine` and `VmmInstance::enter`. The
+[libkrun adapter](../../../../src/boxlite/src/vmm/krun/engine.rs) routes
+creation through `VmRun` after the shim prepares the network endpoint.
+It configures the context once, then calls `krun_start_enter` on the same
+thread. A startup failure retains the hypervisor diagnostic. Before process
+takeover, `VmInstance::run` registers `KrunControl` with the shared listener.
+Native continues to use its existing factory and listener.
+
+### How libkrun stops
+
+The SDK clones `VmHandle` with its connected guest session and releases the
+handler lock before awaiting `VmHandle::stop()`. The handle sends `Stop` over `vmm.sock`.
+
+In the shim, `VmControl::stop()` requests guest shutdown. Libkrun
+allows three seconds for the guest to flush its filesystems. `StopRequested`
+confirms the RPC succeeded. The launcher may still be running.
+
+The socket request and direct guest fallback share a ten-second budget. If
+control is unavailable (for example, an older shim), the handle uses the SDK
+session only after checking that the recorded process is still alive and its
+fingerprint matches. A standalone reconnected handle has no SDK session.
+The signal handler shares the control's successful sync record. A lost reply
+or a timeout can still lead to repeated guest teardown.
+
+Even if graceful shutdown fails, the handle sends SIGTERM to the launcher,
+waits up to two seconds before escalating to SIGKILL, and reaps the run.
+Reaping errors propagate to the caller. Synchronous cleanup and forced removal
+bound the control exchange separately from the launcher wait. The SDK owns
+PID file cleanup, persisted Box state, watcher coordination and auto-removal.
+Native and legacy records without a fingerprint retain direct SDK shutdown.
+
+### Boot options and device controls
 
 `InstanceSpec::network()` distinguishes a configured backend, explicit disable
 and default selection. `hotplug_mib` requests extra boot capacity in MiB and
@@ -826,14 +863,14 @@ exercise the same restore paths under coverage.
   `POST /v1/mount-control` accepts [directory delivery](../../../../src/vmm/README.md#host-directory-delivery)
   operations, with a directory descriptor attached when registering a mount.
   `POST /v1/vm-control` uses the route as its only version. Each request is a
-  unit `VmCommand` (`Pause`, `Save`, or `Resume`) tagged by `op`, and each
-  reply is a unit `VmReply` (`Paused`, `Saved`, or `Resumed`) tagged by
+  unit `VmCommand` (`Pause`, `Save`, `Resume`, or `Stop`) tagged by `op`, and each
+  reply is a unit `VmReply` (`Paused`, `Saved`, `Resumed`, or `StopRequested`) tagged by
   `status`, with no host paths, file descriptors, or unknown fields.
   `answer_with_shutdown` starts a fresh `CHECKPOINT_WRITE_TIMEOUT` write window
   once execution finishes and, on `ControlError::ShimShutdown`, flushes an HTTP
   500 `ControlError::Failed` reply before terminating the shim process. On the
   client side,
-  `vmm_socket::exchange` uses `exchange_blocking_http` to send `ControlOp`
+  `vmm_socket::exchange` and `exchange_for_run` use `exchange_blocking_http` to send `ControlOp`
   requests with a whole-exchange deadline across Unix platforms. The
   `vmm_socket::request` wrapper is compiled only for tests.
   `vmm/native/engine.rs` returns `ControlError::Unsupported` for

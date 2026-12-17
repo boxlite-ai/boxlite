@@ -238,8 +238,9 @@ fn retained_context_cannot_register_after_exit() {
     assert!(matches!(stop.stop(), Err(VmmError::Unavailable(_))));
 }
 
+#[cfg(not(feature = "krun"))]
 #[test]
-fn production_registry_has_no_libkrun_factory() {
+fn production_registry_has_no_libkrun_without_feature() {
     let mut input = spec();
     input.engine = VmmKind::Libkrun;
     assert!(matches!(

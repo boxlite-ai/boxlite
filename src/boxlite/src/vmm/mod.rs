@@ -41,7 +41,10 @@ pub mod krun;
 ))]
 #[cfg_attr(
     not(test),
-    allow(dead_code, reason = "opt-in engine path pending shim adoption")
+    allow(
+        dead_code,
+        reason = "Native uses its own launch path and libkrun uses the socket for stop"
+    )
 )]
 pub(crate) mod lifecycle;
 #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]

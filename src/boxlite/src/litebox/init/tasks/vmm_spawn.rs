@@ -112,8 +112,11 @@ impl PipelineTask<InitCtx> for VmmSpawnTask {
                 .await
                 .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
 
-        // Spawn VM
-        let handler = spawn_vm(&box_id, &instance_spec, &inputs)
+        let ca_cert_pem = instance_spec
+            .network_backend_spec
+            .as_ref()
+            .and_then(|s| s.ca_cert_pem.clone());
+        let handler = spawn_vm(&box_id, instance_spec, &inputs)
             .await
             .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
 
@@ -127,10 +130,7 @@ impl PipelineTask<InitCtx> for VmmSpawnTask {
         // Hand the box's one network backend to LiveState assembly (init/mod.rs).
         ctx.network_backend = network_backend;
         // Store CA cert PEM for Container.Init gRPC (passed as CACert proto field)
-        ctx.ca_cert_pem = instance_spec
-            .network_backend_spec
-            .as_ref()
-            .and_then(|s| s.ca_cert_pem.clone());
+        ctx.ca_cert_pem = ca_cert_pem;
         Ok(())
     }
 
@@ -532,7 +532,7 @@ fn warn_cpus_beyond_guest_kernel(options: &BoxOptions) {
 /// Spawn VM subprocess and return handler.
 async fn spawn_vm(
     box_id: &BoxID,
-    config: &InstanceSpec,
+    config: InstanceSpec,
     inputs: &VmmSpawnInputs,
 ) -> BoxliteResult<Box<dyn VmmHandler>> {
     let mut controller = ShimController::new(
@@ -543,7 +543,12 @@ async fn spawn_vm(
         inputs.layout.clone(),
     )?;
 
-    controller.start(config).await
+    if inputs.engine_kind == VmmKind::Libkrun {
+        return Ok(Box::new(
+            crate::vmm::VmHandle::start(&controller, config).await?,
+        ));
+    }
+    controller.start(&config).await
 }
 
 #[cfg(test)]
