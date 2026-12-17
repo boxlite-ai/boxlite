@@ -99,6 +99,9 @@ export const DISK_TYPE = 'hyperdisk-balanced'
  * Overriding capacity does not change these performance presets.
  */
 const standardDataDisk = { sizeGb: 200, iops: 3_600, throughputMiBps: 290 } as const
+// Dedicated B2000 runner: provision the Hyperdisk Balanced single-volume maximum.
+// Omitting performance fields would select size-based defaults, not unlimited I/O.
+const benchmarkDataDisk = { sizeGb: 500, iops: 160_000, throughputMiBps: 2_400 } as const
 export const DATA_DISK = {
   small: { sizeGb: 200, iops: 3_600, throughputMiBps: 240 },
   medium: standardDataDisk,
@@ -471,7 +474,8 @@ udevadm trigger --name-match=kvm || true`,
     }))
 
     const benchmark = $app.stage === 'stage'
-    const dataDiskGb = request.dataDiskGb ?? DATA_DISK[request.size].sizeGb
+    const disk = benchmark ? benchmarkDataDisk : DATA_DISK[request.size]
+    const dataDiskGb = request.dataDiskGb ?? disk.sizeGb
     const instances = assignments.map(({ slot, token, zone }) => {
       const userData = () => $resolve([
         request.apiUrl,
@@ -531,13 +535,8 @@ udevadm trigger --name-match=kvm || true`,
         })
       })
 
-      /*
-       * The disk this host keeps box state on. Size and performance are set at
-       * create and never again by a deploy: the disk is grown online, outside a
-       * deploy, and the provider replaces a disk whose size went down, which is
-       * how a grown disk reads against the size here. `protect` turns any such
-       * replacement into an error rather than an empty disk.
-       */
+      // Never shrink a disk grown outside the stack. Only B2000 reconciles
+      // provisioned performance on existing disks; replacement stays protected.
       const dataDisk = new gcp.compute.Disk(
         slot.resourceName.replace('Runner', 'RunnerData'),
         {
@@ -545,11 +544,14 @@ udevadm trigger --name-match=kvm || true`,
           project,
           zone,
           type: DISK_TYPE,
-          size: benchmark ? Math.max(500, dataDiskGb) : dataDiskGb,
-          provisionedIops: DATA_DISK[request.size].iops,
-          provisionedThroughput: DATA_DISK[request.size].throughputMiBps,
+          size: benchmark ? Math.max(disk.sizeGb, dataDiskGb) : dataDiskGb,
+          provisionedIops: disk.iops,
+          provisionedThroughput: disk.throughputMiBps,
         },
-        { ignoreChanges: ['size', 'provisionedIops', 'provisionedThroughput'], protect: true },
+        {
+          ignoreChanges: benchmark ? ['size'] : ['size', 'provisionedIops', 'provisionedThroughput'],
+          protect: true,
+        },
       )
 
       const vm = installedVMs.get(slot.resourceName)

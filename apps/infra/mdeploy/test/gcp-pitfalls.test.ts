@@ -1232,7 +1232,7 @@ test('a runner keeps box state on a disk no deploy shrinks, replaces or detaches
   const disks = blocksOpenedBy(source, /new gcp\.compute\.Disk\(/g).map(withoutComments)
   assert.equal(disks.length, 1, `expected one data disk per host, found ${disks.length}`)
   const disk = disks[0] as string
-  assert.match(disk, /ignoreChanges: \['size', 'provisionedIops', 'provisionedThroughput'\]/)
+  assert.match(disk, /ignoreChanges: benchmark \? \['size'\] : \['size', 'provisionedIops', 'provisionedThroughput'\]/)
   assert.match(disk, /protect: true/)
   assert.match(disk, /type: DISK_TYPE/)
   assert.match(disk, /name: runnerDataDiskNameFor\(/)
