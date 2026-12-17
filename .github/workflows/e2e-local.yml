@@ -65,6 +65,36 @@ on:
       - 'apps/e2e/lib/filestore.py'
       - 'apps/e2e/local.py'
       - '!**/*.md'
+  pull_request_target:
+    types: [labeled, synchronize]
+    branches: [main]
+    paths:
+      - 'src/boxlite/**'
+      - 'src/shared/**'
+      - 'src/cli/**'
+      - 'src/guest/**'
+      - 'src/shim/**'
+      - 'src/deps/**'
+      - 'src/vmm/**'
+      - 'src/hypervisor/**'
+      - 'scripts/build/build-vmm-boot.sh'
+      - 'sdks/**'
+      - '**/Cargo.toml'
+      - 'Cargo.lock'
+      - '.gitmodules'
+      - '.github/workflows/e2e-local.yml'
+      - 'apps/infra-local/nfs/**'
+      - 'apps/api/src/**/*filestore*.ts'
+      - 'apps/api/src/**/*volume*.ts'
+      - 'apps/api/src/box/utils/sanitize-error.util.ts'
+      - 'apps/shared/filestore-instances.ts'
+      - 'apps/runner/**/*volume*.go'
+      - 'apps/runner/pkg/boxlite/client.go'
+      - 'apps/e2e/cases/test_volumes.py'
+      - 'apps/e2e/cases/test_filestore.py'
+      - 'apps/e2e/lib/filestore.py'
+      - 'apps/e2e/local.py'
+      - '!**/*.md'
   workflow_dispatch:
     inputs:
       suite:
@@ -618,7 +648,7 @@ jobs:
           timeout-minutes: 30
 
       - name: Post-run disk-pressure cache eviction
-        if: always() && steps.checkout.outcome == 'success' && !(failure() && inputs.debug)
+        if: always() && (steps.checkout.outcome == 'success' || steps.checkout_pr.outcome == 'success') && !(failure() && inputs.debug)
         timeout-minutes: 5
         run: *e2e_disk_cleanup
 
