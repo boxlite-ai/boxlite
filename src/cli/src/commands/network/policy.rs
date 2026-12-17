@@ -18,16 +18,23 @@ pub struct InboundArgs {
 pub struct OutboundArgs {
     #[command(flatten)]
     pub access: InboundArgs,
-    /// Allow one hostname, wildcard, IPv4 or IPv4 CIDR. Repeat for multiple
-    /// rules. Omit to use the default empty allowlist.
+    /// Allow a host, wildcard, IP or CIDR with optional port (repeatable).
     #[arg(long, value_name = "RULE")]
     pub allow_net: Vec<String>,
+    /// Replace all denied destinations (repeatable). Hostname denials also
+    /// block UDP and unnamed TCP on the matching ports.
+    #[arg(long, value_name = "RULE")]
+    pub deny_net: Vec<String>,
+    /// Explicitly remove all denials.
+    #[arg(long, conflicts_with = "deny_net")]
+    pub clear_deny_net: bool,
 }
 
 impl OutboundArgs {
     fn config(&self) -> Result<OutboundNetworkConfig> {
         let config = OutboundNetworkConfig {
-            deny_net: None,
+            deny_net: (self.clear_deny_net || !self.deny_net.is_empty())
+                .then(|| self.deny_net.clone()),
             mode: self.access.mode.parse::<NetworkMode>()?,
             allow_net: self.allow_net.clone(),
         };
@@ -114,6 +121,33 @@ mod tests {
         assert_eq!(
             serde_json::to_value(parse(&["enabled"]).unwrap()).unwrap(),
             serde_json::json!({"mode": "enabled", "allow_net": []})
+        );
+        let cleared = parse(&["enabled", "--clear-deny-net"]).unwrap();
+        assert_eq!(cleared.deny_net, Some(vec![]));
+        let blocked = parse(&[
+            "enabled",
+            "--deny-net",
+            "example.org:443",
+            "--deny-net",
+            "[2001:db8::1]:53",
+        ])
+        .unwrap();
+        assert_eq!(
+            blocked.deny_net.unwrap(),
+            ["example.org:443", "[2001:db8::1]:53"]
+        );
+        assert!(
+            Cli::try_parse_from([
+                "boxlite",
+                "network",
+                "outbound",
+                "box",
+                "enabled",
+                "--clear-deny-net",
+                "--deny-net",
+                "example.org"
+            ])
+            .is_err()
         );
         let disabled = parse(&["disabled"]).unwrap();
         assert_eq!(

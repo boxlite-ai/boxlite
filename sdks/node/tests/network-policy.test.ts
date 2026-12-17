@@ -32,6 +32,13 @@ describe("network policy updates", () => {
       "unsupported",
     );
     expect(updateOutbound).toHaveBeenLastCalledWith({ mode: "enabled" });
+    for (const denyNet of [["[2001:db8::1]:53"], []]) {
+      await network.updateOutbound({ mode: "enabled", denyNet });
+      expect(updateOutbound).toHaveBeenLastCalledWith({
+        mode: "enabled",
+        denyNet,
+      });
+    }
   });
 
   test("invalid input never creates a box", async () => {

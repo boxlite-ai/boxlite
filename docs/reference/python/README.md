@@ -256,26 +256,29 @@ options = BoxOptions(
 #### `NetworkSpec`
 
 ```python
-from boxlite import NetworkSpec
+from boxlite import NetworkSpec, OutboundNetworkSpec
 
 network = NetworkSpec(
-    mode="enabled",
-    allow_net=["api.openai.com"],
+    outbound=OutboundNetworkSpec(
+        mode="enabled",
+        allow_net=["api.openai.com"],
+        deny_net=["api.openai.com:80"],
+    )
 )
 ```
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `mode` | `str` | Required | `"enabled"` or `"disabled"` |
-| `allow_net` | `List[str]` | `[]` | Outbound allowlist used only when `mode="enabled"` |
+| `outbound.mode` | `str` | `"enabled"` | `"enabled"` or `"disabled"` |
+| `outbound.allow_net` | `List[str]` | `[]` | Disabled mode requires an empty allowlist |
+| `outbound.deny_net` | `List[str] \| None` | `None` | Denials override grants. Send `[]` to clear them on update. |
 
 A host matched by a configured `Secret` is additionally reachable on port 443
 without a rule of its own, so `allow_net` is not the only egress gate. The
 connection is dialed by name, and under a non-empty `allow_net` an answer in a
 private, loopback or CGNAT range is refused unless an IP or CIDR rule covers it.
 
-`mode="disabled"` removes the guest network interface entirely. No secret makes
-a host reachable in that mode — there is no network to reach it over.
+Creating a Box with `mode="disabled"` omits the guest network interface. Disabling a running Box suspends its interface.
 
 #### Volume mount format
 
@@ -342,8 +345,9 @@ Each host a secret matches becomes reachable on port 443 under a non-empty
 `allow_net` without a rule of its own — a secret is an egress grant as well as
 a credential. It is a by-name dial like any hostname rule, so a host answering
 with a private, loopback or CGNAT address is still refused unless an IP or CIDR
-rule covers that range. Those hosts on port 80, on any other port, or over UDP
-are governed by `allow_net` alone.
+rule covers that range.
+
+Other ports and UDP follow the outbound rules. An explicit denial overrides a secret grant.
 
 `headers` is a required keyword argument containing a non-empty name-to-template dictionary.
 Omission, `None` and empty dictionaries are rejected.
@@ -434,7 +438,9 @@ Metadata about a box.
 
 `NetworkInfo` has `outbound: OutboundNetworkInfo`, `inbound:
 InboundNetworkInfo`, and `published_ports: List[PublishedPort] | None`; each
-direction has `mode: str` and `allow_net: List[str]`. The pre-split
+direction has `mode: str` and `allow_net: List[str]`. Outbound also has `deny_net: List[str] | None`.
+
+The pre-split
 `mode: str` / `allow_net: List[str]` attributes remain readable on
 `NetworkInfo` as views onto `outbound`. Each `PublishedPort` has named
 `guest_port`, `host_ip`, `host_port`, and `protocol` attributes.

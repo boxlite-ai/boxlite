@@ -56,6 +56,8 @@ pub struct JsOutboundNetworkInfo {
     pub mode: String,
     #[napi(js_name = "allowNet")]
     pub allow_net: Vec<String>,
+    #[napi(js_name = "denyNet")]
+    pub deny_net: Option<Vec<String>>,
 }
 
 impl From<OutboundNetworkInfo> for JsOutboundNetworkInfo {
@@ -63,6 +65,7 @@ impl From<OutboundNetworkInfo> for JsOutboundNetworkInfo {
         Self {
             mode: network_mode_to_string(direction.mode),
             allow_net: direction.allow_net,
+            deny_net: direction.deny_net,
         }
     }
 }

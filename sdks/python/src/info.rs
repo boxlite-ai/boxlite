@@ -74,6 +74,8 @@ pub(crate) struct PyOutboundNetworkInfo {
     pub(crate) mode: String,
     #[pyo3(get)]
     pub(crate) allow_net: Vec<String>,
+    #[pyo3(get)]
+    pub(crate) deny_net: Option<Vec<String>>,
 }
 
 impl From<OutboundNetworkInfo> for PyOutboundNetworkInfo {
@@ -81,16 +83,21 @@ impl From<OutboundNetworkInfo> for PyOutboundNetworkInfo {
         Self {
             mode: network_mode_to_string(direction.mode),
             allow_net: direction.allow_net,
+            deny_net: direction.deny_net,
         }
     }
 }
 
 impl PyOutboundNetworkInfo {
     fn json_value(&self) -> serde_json::Value {
-        serde_json::json!({
+        let mut value = serde_json::json!({
             "mode": self.mode,
             "allow_net": self.allow_net,
-        })
+        });
+        if let Some(rules) = &self.deny_net {
+            value["deny_net"] = serde_json::json!(rules);
+        }
+        value
     }
 }
 

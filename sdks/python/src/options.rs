@@ -255,7 +255,7 @@ pub(crate) struct PyNetworkSpec {
 /// Outbound network policy.
 ///
 /// `mode` accepts `"enabled"` or `"disabled"`. `allow_net` contains the host
-/// patterns allowed when outbound networking is enabled.
+/// patterns allowed when outbound networking is enabled. Denials take precedence.
 #[pyclass(name = "OutboundNetworkSpec")]
 #[derive(Clone, Debug)]
 pub(crate) struct PyOutboundNetworkSpec {
@@ -263,6 +263,8 @@ pub(crate) struct PyOutboundNetworkSpec {
     pub(crate) mode: String,
     #[pyo3(get, set)]
     pub(crate) allow_net: Vec<String>,
+    #[pyo3(get, set)]
+    pub(crate) deny_net: Option<Vec<String>>,
 }
 
 /// Inbound network policy.
@@ -339,6 +341,7 @@ impl PyNetworkSpec {
                 ));
             }
             Some(PyOutboundNetworkSpec {
+                deny_net: None,
                 mode: mode.unwrap_or_else(|| "enabled".to_string()),
                 allow_net: allow_net.unwrap_or_default(),
             })
@@ -391,9 +394,13 @@ impl PyOutboundNetworkSpec {
     /// `mode` defaults to `"enabled"` and `allow_net` defaults to an empty
     /// allow list, which means no additional host allow-list restriction.
     #[new]
-    #[pyo3(signature = (mode="enabled".to_string(), allow_net=vec![]))]
-    fn new(mode: String, allow_net: Vec<String>) -> Self {
-        Self { mode, allow_net }
+    #[pyo3(signature = (mode="enabled".to_string(), allow_net=vec![], deny_net=None))]
+    fn new(mode: String, allow_net: Vec<String>, deny_net: Option<Vec<String>>) -> Self {
+        Self {
+            mode,
+            allow_net,
+            deny_net,
+        }
     }
 }
 
@@ -759,7 +766,7 @@ impl TryFrom<PyBoxOptions> for CreateBoxOptions {
 
     /// Validate optional input presence before applying the core defaults.
     #[allow(deprecated)]
-    fn try_from(py_opts: PyBoxOptions) -> Result<Self, Self::Error> {
+    fn try_from(mut py_opts: PyBoxOptions) -> Result<Self, Self::Error> {
         if py_opts.checkpoint.is_some()
             && (py_opts.collection_options_supplied
                 || py_opts.cpus.is_some()
@@ -793,6 +800,11 @@ impl TryFrom<PyBoxOptions> for CreateBoxOptions {
         let auto_delete = py_opts.auto_delete;
         let (volumes, mounts) = split_py_volumes(py_opts.volumes)?;
 
+        // NetworkSpec holds only the mode and grants. BoxOptions stores denials separately.
+        let deny_net = py_opts
+            .network
+            .as_mut()
+            .and_then(|network| network.outbound.as_mut()?.deny_net.take());
         let (network, inbound_network) = match py_opts.network {
             Some(spec) => <(NetworkSpec, NetworkSpec)>::try_from(spec)?,
             None => (NetworkSpec::default(), NetworkSpec::disabled()),
@@ -828,6 +840,7 @@ impl TryFrom<PyBoxOptions> for CreateBoxOptions {
             volumes,
             mounts,
             network,
+            deny_net,
             inbound_network,
             ports,
             auto_stop: py_opts.auto_stop,
@@ -1654,6 +1667,7 @@ mod tests {
     fn outbound_only_network_spec_keeps_inbound_disabled() {
         let (outbound, inbound) = <(NetworkSpec, NetworkSpec)>::try_from(PyNetworkSpec {
             outbound: Some(PyOutboundNetworkSpec {
+                deny_net: None,
                 mode: "disabled".into(),
                 allow_net: vec![],
             }),
