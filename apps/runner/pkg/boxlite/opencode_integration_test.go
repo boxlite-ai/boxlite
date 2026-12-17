@@ -31,7 +31,12 @@ func TestManagedAgentMountsVM(t *testing.T) {
 		dir := filepath.Join(root, target)
 		release := filepath.Join(dir, version)
 		must(os.MkdirAll(release, 0o755))
-		for _, file := range []string{binary, "LICENSE", "NOTICE", "common.sh", "setup.sh", "start.sh"} {
+		files := openCodeFiles
+		if target == codexTarget {
+			files = codexFiles
+		}
+		for _, file := range files {
+			must(os.MkdirAll(filepath.Dir(filepath.Join(release, file)), 0o755))
 			must(os.WriteFile(filepath.Join(release, file), []byte(binary), 0o755))
 		}
 		must(os.Symlink(release, filepath.Join(dir, "current")))
@@ -75,7 +80,9 @@ echo writable > /data/probe
 test "$(cat /data/probe)" = writable
 for agent in codex opencode; do
   dir=/opt/boxlite/agents/$agent
-  test "$(cat "$dir/$agent")" = "$agent" || exit 1
+  cli=$agent
+  if [ "$agent" = codex ]; then cli=bin/codex; fi
+  test "$(cat "$dir/$cli")" = "$agent" || exit 1
   if touch "$dir/write-test"; then exit 2; fi
 done`)
 		must(err)

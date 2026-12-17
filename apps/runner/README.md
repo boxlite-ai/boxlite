@@ -106,7 +106,7 @@ decode this field as an integer and reject them.
 
 ## Managed OpenCode
 
-On [provisioned Runners](../infra/docs/runners.md#managed-opencode-on-gcp-dev),
+On [provisioned Runners](../infra/docs/runners.md#managed-opencode-on-gcp),
 creation reserves `/opt/boxlite/agents` for one read-only bind. The Runner
 hard-links the approved files of each available release into a private staging
 directory on the same filesystem, then publishes it by atomic rename under
@@ -114,7 +114,7 @@ directory on the same filesystem, then publishes it by atomic rename under
 exported. Each Box sees the CLIs and scripts under `opencode/` and `codex/`.
 A concurrent creator verifies the published file identities before reuse.
 Replace release files atomically. In-place writes also change hard links.
-Overlapping user volumes and incomplete installs fail creation. A host without
+Overlapping user volumes and unsafe published OpenCode paths fail creation. A missing selector during initial installation leaves that agent unavailable. A host without
 the installation directory keeps the SDK's image CLI behavior.
 
 The hosted routes call SDK Create and Get directly for OpenCode. Its Rust
@@ -122,9 +122,9 @@ adapter checks the service and starts it as needed.
 
 ## Managed Codex
 
-GCP dev stages the pinned Linux amd64 release from
+GCP dev and prod stage the pinned Linux amd64 release from
 `apps/infra/mdeploy/runner-codex/codex.json`. The OS policy verifies the
-archive, executable, scripts and notices before publishing the release.
+archive, package tree, executable, scripts and notices before publishing the release. The Runner allows only the paths in `pkg/boxlite/codex-package.txt` and its launch files and notices. Regenerate the package list from regular members of the verified archive on upgrades.
 The shared mount exposes Codex at `/opt/boxlite/agents/codex`
 read-only for ordinary and privileged Boxes. It records the native Box ID
 outside the bind only on fresh creation. Adopting an existing Box cannot

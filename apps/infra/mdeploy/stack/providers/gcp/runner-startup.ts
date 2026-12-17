@@ -9,9 +9,9 @@ export type ManualPolicy = {
   osPolicies: import('@pulumi/gcp/types/input.js').osconfig.OsPolicyAssignmentOsPolicy[]
 }
 
-// Manual updates replace only the binary. OpenCode can still fetch its staged archive on repair.
-export const usesStagedOpenCode = ({ osPolicies }: ManualPolicy) =>
-  osPolicies.some(policy => policy.id === 'runner-opencode')
+// Manual updates replace only the binary. Managed agents still need their staged archives on repair.
+export const usesStagedAgent = ({ osPolicies }: ManualPolicy) =>
+  osPolicies.some(policy => policy.id === 'runner-opencode' || policy.id === 'runner-codex')
 
 export type StartupContext = {
   phase: RunnerPhase

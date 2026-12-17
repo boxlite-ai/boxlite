@@ -44,6 +44,10 @@ func currentCodexRelease(root string, owner uint32) string {
 }
 
 func codexReady(root string, owner uint32, release string) bool {
+	return verifyCodexRelease(root, owner, release, false)
+}
+
+func verifyCodexRelease(root string, owner uint32, release string, saved bool) bool {
 	digest, ok := strings.CutPrefix(release, filepath.Join(root, codexTarget, codexRelease)+"-")
 	if !ok || len(digest) != sha256.Size*2 {
 		return false
@@ -56,13 +60,30 @@ func codexReady(root string, owner uint32, release string) bool {
 			return false
 		}
 	}
-	for _, name := range codexFiles {
+	files := codexFiles
+	// Only a previously recorded Box can use a standalone release.
+	if saved {
+		if _, err := os.Lstat(filepath.Join(release, "bin")); os.IsNotExist(err) {
+			files = []string{"codex", "LICENSE", "NOTICE", "common.sh", "setup.sh", "start.sh"}
+		}
+	}
+	for _, name := range files {
+		for dir := filepath.Dir(name); dir != "."; dir = filepath.Dir(dir) {
+			if checkAgentPath(filepath.Join(release, dir), owner, os.ModeDir) != nil {
+				return false
+			}
+		}
 		if checkAgentPath(filepath.Join(release, name), owner, 0) != nil {
 			return false
 		}
+		if name == "codex" || strings.HasPrefix(name, "bin/") || name == "codex-path/rg" || name == "codex-resources/bwrap" {
+			info, err := os.Stat(filepath.Join(release, name))
+			if err != nil || info.Mode()&0o111 == 0 {
+				return false
+			}
+		}
 	}
-	info, err := os.Stat(filepath.Join(release, "codex"))
-	return err == nil && info.Mode()&0o111 != 0
+	return true
 }
 
 // A temporary name lets recovery probe the real storage without authorizing a Box.
@@ -122,7 +143,7 @@ func hasCodexReceipt(root string, owner uint32, id string) bool {
 		return false
 	}
 	data, err := os.ReadFile(receipt)
-	return err == nil && codexReady(root, owner, string(data))
+	return err == nil && verifyCodexRelease(root, owner, string(data), true)
 }
 
 func codexUnavailable() error {

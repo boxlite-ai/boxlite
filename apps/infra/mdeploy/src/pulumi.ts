@@ -27,8 +27,9 @@ import {
 } from './dns-authorization.ts'
 import { sleepSeconds, spawnWith, waitForPolicyCompliance } from './upgrade-runners.ts'
 import { randomUUID } from 'node:crypto'
-import { grantUrn, manualRunnerBoot, usesStagedOpenCode, type ManualPolicy, type RunnerPhase } from '../stack/providers/gcp/runner-startup.ts'
-import type { ResolvedRunnerBinary } from '../stack/runner-binary.ts'
+import { grantUrn, manualRunnerBoot, usesStagedAgent, type ManualPolicy, type RunnerPhase } from '../stack/providers/gcp/runner-startup.ts'
+import { stageManagedAgents } from './runner-build.ts'
+import { managedAgentsEnabled, type ResolvedRunnerBinary } from '../stack/runner-binary.ts'
 import type { Identity } from 'mstage/identity'
 import type { MstageConfig } from 'mstage/config'
 import type { StoreBackend } from 'mstage/env'
@@ -163,6 +164,7 @@ type ManualBatch = ManualPolicy & {
   waitForCompliance: (revision: string) => void
 }
 export type PulumiDeployInput = {
+  stageAgents?: typeof stageManagedAgents
   manual?: { binary: ResolvedRunnerBinary; batches: ManualBatch[]; batchesWithGrant: ManualBatch[] }
   waitForCompliance?: typeof waitForPolicyCompliance
   intent?: Intent
@@ -201,6 +203,7 @@ export const pulumiDeploy = async ({
   intent = 'deploy',
   components = 'api+runner',
   manual,
+  stageAgents = stageManagedAgents,
   config,
   scope,
   identity,
@@ -352,7 +355,7 @@ export const pulumiDeploy = async ({
       ]
     }
     // The first policy update can create the grant. Plan the same batches on both sides of that write.
-    const keepGrant = manual.batches.some(usesStagedOpenCode)
+    const keepGrant = manual.batches.some(usesStagedAgent)
     const needsGrant = runner.hasGrant || keepGrant
     const selected = needsGrant ? manual.batchesWithGrant : manual.batches
     const batches = selected.map(batch => ({ batch, urn: assignment(runner.policies, batch).urn }))
@@ -384,7 +387,7 @@ export const pulumiDeploy = async ({
     const steps: Step[] = []
     const stillNeeded = runner.instances.some(vm =>
       preserveStartup?.has(vm.urn) && vm.dependencies?.includes(runner.grant))
-    if (runner.hasGrant && !stillNeeded && installedRunnerSelector(runner).kind === 'release') {
+    if (runner.hasGrant && !stillNeeded && !managedAgentsEnabled(stage, 'https') && installedRunnerSelector(runner).kind === 'release') {
       steps.push({ phase: 'confirm-startup', targets: runner.policies.map(p => p.urn) },
         { phase: 'retire-grant', targets: [runner.grant] })
     }
@@ -495,6 +498,11 @@ export const pulumiDeploy = async ({
 
   // Scoped requests must establish their target workload before writing stack configuration.
   const plan = publishing ? planDeployment((await stack.exportStack()).deployment?.resources ?? []).steps : [step]
+
+  // Release planning skips runner:build. Verify the deploying checkout's pins before any policy changes.
+  if (intent === 'deploy' && components !== 'api' && !manual && managedAgentsEnabled(stage, 'gcs')) {
+    stageAgents({ app, stage, project, run: gcloud, log })
+  }
 
   // The provider's coordinates as stack configuration rather than as
   // environment: an inline program is not a subprocess, so what the engine is

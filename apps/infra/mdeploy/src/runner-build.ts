@@ -54,7 +54,7 @@ import codex from '../runner-codex/codex.json' with { type: 'json' }
 import { CODEX_ARTIFACT } from '../stack/runner-codex.ts'
 import openCode from '../runner-opencode/opencode.json' with { type: 'json' }
 import { OPEN_CODE_ARTIFACT } from '../stack/runner-opencode.ts'
-import { gcpRunnerArtifactsBucket, readWorkspaceVersion, runnerArtifactsBucket } from '../stack/runner-binary.ts'
+import { managedAgentsEnabled, gcpRunnerArtifactsBucket, readWorkspaceVersion, runnerArtifactsBucket } from '../stack/runner-binary.ts'
 
 export class RunnerBuildError extends Error {
   constructor(message: string) {
@@ -69,7 +69,7 @@ const USAGE = [
   '',
   'Builds a runner from this checkout and stages it for its commit, so a deploy',
   'can install an unreleased change. The checkout must be clean.',
-  'GCP dev also stages the managed OpenCode and Codex archives.',
+  'GCP dev and prod also stage the managed OpenCode and Codex archives.',
   '',
   '--check answers whether that commit is staged already and builds nothing:',
   '`staged=complete|absent` and `address=<prefix>` on stdout, for a caller that',
@@ -431,22 +431,27 @@ const stageManagedAgent = ({
   makeWorkDirectory: () => string
   removeWorkDirectory: (path: string) => void
 }): boolean => {
-  if (destination.publishedAlready() === 'complete') return true
-  if (checking) return false
+  const cached = destination.publishedAlready() === 'complete'
+  if (!cached && checking) return false
 
   const name = `${manifest.archiveSha256}.tar.gz`
   const work = makeWorkDirectory()
   try {
     const archive = join(work, name)
-    must(run, 'timeout', [
-      '--kill-after=5s', '120s', 'curl',
-      '--fail', '--silent', '--show-error', '--location',
-      '--proto', '=https', '--proto-redir', '=https',
-      '--connect-timeout', '10', '--max-time', '90', '--max-filesize', '134217728',
-      '--retry', '2', '--output', archive, manifest.url,
-    ], `downloading ${label} ${manifest.version}`)
+    if (cached) {
+      must(run, 'gcloud', ['storage', 'cp', `${destination.address}/${name}`, archive], `reading staged ${label}`)
+    } else {
+      must(run, 'timeout', [
+        '--kill-after=5s', '300s', 'curl',
+        '--fail', '--silent', '--show-error', '--location',
+        '--proto', '=https', '--proto-redir', '=https',
+        '--connect-timeout', '10', '--max-time', '240', '--max-filesize', label === 'Codex' ? '201326592' : '134217728',
+        '--retry', '2', '--output', archive, manifest.url,
+      ], `downloading ${label} ${manifest.version}`)
+    }
     const sha256 = must(run, 'sha256sum', [archive], `checking the ${label} archive`).split(/\s/, 1)[0]
     if (sha256 !== manifest.archiveSha256) throw new RunnerBuildError(`${label} archive SHA-256 mismatch`)
+    if (cached) return true
     destination.put(name, archive)
     log(`Staged verified ${label} ${manifest.version} at ${destination.address}/${name}`)
     return true
@@ -454,6 +459,38 @@ const stageManagedAgent = ({
     removeWorkDirectory(work)
   }
 }
+
+export const stageManagedAgents = ({
+  app, stage, project, checking = false, run, log,
+  makeWorkDirectory = () => mkdtempSync(join(tmpdir(), 'boxlite-agent-')),
+  removeWorkDirectory = path => rmSync(path, { recursive: true, force: true }),
+}: {
+  app: string
+  stage: string
+  project: string
+  checking?: boolean
+  run: RunCommand
+  log: (line: string) => void
+} & Pick<BuildInput, 'makeWorkDirectory' | 'removeWorkDirectory'>): boolean =>
+  [
+    { label: 'OpenCode', manifest: openCode, artifact: OPEN_CODE_ARTIFACT },
+    { label: 'Codex', manifest: codex, artifact: CODEX_ARTIFACT },
+  ].every(({ label, manifest, artifact }) => stageManagedAgent({
+    label, manifest,
+    destination: gcpDestination({
+      run,
+      app,
+      stage,
+      project,
+      prefix: artifact.prefix,
+      names: [artifact.name],
+    }),
+    checking,
+    run,
+    log,
+    makeWorkDirectory,
+    removeWorkDirectory,
+  }))
 
 export const buildRunner = async ({
   argv,
@@ -552,25 +589,9 @@ export const buildRunner = async ({
    * state anything downstream can act on.
    */
   const binaryStaged = destination.publishedAlready()
-  const agentsStaged = cloud !== 'gcp' || stage !== 'dev' || [
-    { label: 'OpenCode', manifest: openCode, artifact: OPEN_CODE_ARTIFACT },
-    { label: 'Codex', manifest: codex, artifact: CODEX_ARTIFACT },
-  ].every(({ label, manifest, artifact }) => stageManagedAgent({
-    label, manifest,
-    destination: gcpDestination({
-      run,
-      app: config.app,
-      stage,
-      project: projectOf(scope, stage),
-      prefix: artifact.prefix,
-      names: [artifact.name],
-    }),
-    checking,
-    run,
-    log,
-    makeWorkDirectory,
-    removeWorkDirectory,
-  }))
+  const agentsStaged = cloud !== 'gcp' || !managedAgentsEnabled(stage, 'gcs') || stageManagedAgents({
+    app: config.app, stage, project: projectOf(scope, stage), checking, run, log, makeWorkDirectory, removeWorkDirectory,
+  })
   if (checking) {
     log(`staged=${agentsStaged ? binaryStaged : 'absent'}`)
     log(`address=${destination.address}`)

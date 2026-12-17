@@ -3,6 +3,8 @@ import test, { type TestContext } from 'node:test'
 import * as pulumi from '@pulumi/pulumi'
 import { awsRunnerProvider } from '../stack/providers/aws/runners.ts'
 import { gcpRunnerProvider } from '../stack/providers/gcp/runners.ts'
+import { managedAgentsEnabled } from '../stack/runner-binary.ts'
+import { usesStagedAgent } from '../stack/providers/gcp/runner-startup.ts'
 import { OPEN_CODE_ARTIFACT } from '../stack/runner-opencode.ts'
 import { CODEX_ARTIFACT } from '../stack/runner-codex.ts'
 import type { RunnerRequest } from '../stack/runners.ts'
@@ -38,7 +40,7 @@ const asyncOutput = (promise: Promise<any>): any => {
 }
 
 // Record actual provider declarations; this does not simulate Pulumi state reconciliation.
-const captureResources = (t: TestContext) => {
+const captureResources = (t: TestContext, stage = 'dev') => {
   const resources = new Map<string, { args: any; options: any }>()
   const unwrap = (value: any): any => value?.value ?? value
   const output = (value: any): any => ({ value, apply: (fn: (value: any) => any) => output(fn(value)) })
@@ -60,7 +62,7 @@ const captureResources = (t: TestContext) => {
     aws: new Proxy({}, { get: () => constructors }),
     command: { local: constructors },
     $jsonStringify: (input: unknown) => output(JSON.stringify(input, (_, v) => unwrap(v))),
-    $app: { name: 'boxlite-app', stage: 'dev' },
+    $app: { name: 'boxlite-app', stage },
     $util: { output, secret: (value: any) => value?.apply ? value : output(value) },
     $resolve: (values: any[]) =>
       values.some(isDeferred) ? asyncOutput(Promise.all(values.map(resolveInput))) : output(values.map(unwrap)),
@@ -227,7 +229,7 @@ test('GCP orders configure-thp conditionally around converge-unit-environment de
     assert.ok(assignment)
     const policyIds = assignment.args.osPolicies.map((policy: any) => policy.id)
     assert.equal(policyIds.includes('runner-thp'), false)
-    assert.deepEqual(policyIds, ['runner-binary', 'runner-nfs-client', 'runner-unit-env'])
+    assert.deepEqual(policyIds, ['runner-binary', 'runner-nfs-client', 'runner-opencode', 'runner-codex', 'runner-unit-env'])
     const unitEnv = assignment.args.osPolicies.find((policy: any) => policy.id === 'runner-unit-env')
     assert.equal(unitEnv.resourceGroups.length, 1)
     assert.deepEqual(
@@ -377,4 +379,23 @@ test('GCP derives THP step ordering when BOXLITE_RUNNER_ENV is a string, Pulumi 
       )
     }
   }
+})
+
+for (const stage of ['dev', 'prod', 'stage']) {
+  test(`GCP ${stage} release keeps policy access only for managed agents`, t => {
+    const { resources, output } = captureResources(t, stage)
+    const request = requestFor()
+    request.fleet[0]!.slot.nameTag = `boxlite-app-${stage}-runner`
+    gcpProvider(output)(request)
+    const assignment = resources.get('RunnerBinary')!
+    const ids = assignment.args.osPolicies.map((policy: any) => policy.id)
+    for (const id of ['runner-codex', 'runner-opencode']) assert.equal(ids.includes(id), stage !== 'stage')
+    assert.equal(resources.has('RunnerArtifactsRead'), stage !== 'stage')
+    assert.equal(assignment.options.dependsOn.some((d: any) => d.id.value === 'RunnerArtifactsRead'), stage !== 'stage')
+  })
+}
+
+test('S3 is ineligible and manual Codex-only policies retain read access', () => {
+  assert.equal(managedAgentsEnabled('prod', 's3'), false)
+  assert.ok(usesStagedAgent({ resourceName: 'RunnerBinary', osPolicies: [{ id: 'runner-codex' } as any] }))
 })
