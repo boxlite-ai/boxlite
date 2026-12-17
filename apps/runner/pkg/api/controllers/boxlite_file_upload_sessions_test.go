@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,6 +23,7 @@ import (
 	"unicode/utf8"
 
 	boxlite "github.com/boxlite-ai/boxlite/sdks/go"
+	"github.com/containerd/errdefs"
 	"github.com/gin-gonic/gin"
 	sloggin "github.com/samber/slog-gin"
 )
@@ -248,6 +250,8 @@ func TestFileUploadMetadataOverwrite(t *testing.T) {
 		{"true", `,"overwrite":true`, true, http.StatusCreated},
 		{"false", `,"overwrite":false`, false, http.StatusCreated},
 		{"null", `,"overwrite":null`, false, http.StatusBadRequest},
+		{"string", `,"overwrite":"true"`, false, http.StatusBadRequest},
+		{"number", `,"overwrite":1`, false, http.StatusBadRequest},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			prepared := false
@@ -405,8 +409,13 @@ func TestFileUploadCancelInterruptsStalledRequestBody(t *testing.T) {
 		t.Fatalf("cancel did not interrupt the body read: %v", err)
 	}
 	defer response.Body.Close()
-	if response.StatusCode != http.StatusBadRequest || !response.Close {
-		t.Fatalf("incomplete HTTP/1 request should close after its response: status=%d close=%t", response.StatusCode, response.Close)
+	var errBody map[string]any
+	if err := json.NewDecoder(response.Body).Decode(&errBody); err != nil {
+		t.Fatalf("decode cancel response: %v", err)
+	}
+	_, _, code, ok := errorEnvelope(errBody)
+	if response.StatusCode != http.StatusConflict || !response.Close || !ok || code != "upload_state_conflict" {
+		t.Fatalf("cancelled HTTP/1 PATCH should return 409 upload_state_conflict and close: status=%d close=%t code=%q", response.StatusCode, response.Close, code)
 	}
 	requireUploadStatus(t, router, "cancelled", "upload_state_conflict")
 	session.mu.Lock()
@@ -1139,4 +1148,362 @@ func TestFileUploadCancelBypassesCheckBoxAndEnforcesOwnershipAndState(t *testing
 			t.Fatalf("DELETE status = %d, want 409 upload_state_conflict: %s", res.Code, res.Body.String())
 		}
 	})
+}
+
+type errUploadBody struct {
+	read func([]byte) (int, error)
+}
+
+func (b errUploadBody) Read(p []byte) (int, error) { return b.read(p) }
+func (errUploadBody) Close() error                 { return nil }
+
+func TestFileUploadAppendReadTimeout(t *testing.T) {
+	t.Run("os_deadline_exceeded", func(t *testing.T) {
+		router, session := uploadRouteFixture(t, nil)
+		req := newUploadTestRequest(http.MethodPatch, "", "chunk")
+		req.Body = errUploadBody{read: func([]byte) (int, error) {
+			return 0, fmt.Errorf("read tcp: %w", os.ErrDeadlineExceeded)
+		}}
+		res := uploadTestResponse(router, req)
+		var body map[string]any
+		if err := json.Unmarshal(res.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		_, errType, code, ok := errorEnvelope(body)
+		if res.Code != http.StatusGatewayTimeout || !ok || errType != "TimeoutError" || code != "upload_timeout" {
+			t.Fatalf("status=%d type=%q code=%q body=%s, want 504 TimeoutError/upload_timeout", res.Code, errType, code, res.Body)
+		}
+		session.mu.Lock()
+		appending := session.appending
+		session.mu.Unlock()
+		if appending {
+			t.Fatal("timed out append still holds admission")
+		}
+		requireUploadStatus(t, router, "receiving", "")
+	})
+
+	t.Run("request_context_deadline", func(t *testing.T) {
+		router, session := uploadRouteFixture(t, nil)
+		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+		defer cancel()
+		var entered atomic.Bool
+		req := newUploadTestRequest(http.MethodPatch, "", "chunk").WithContext(ctx)
+		req.Body = errUploadBody{read: func([]byte) (int, error) {
+			entered.Store(true)
+			<-ctx.Done()
+			return 0, ctx.Err()
+		}}
+		res := uploadTestResponse(router, req)
+		if !entered.Load() {
+			t.Fatal("body Read was not entered before request context deadline")
+		}
+		var body map[string]any
+		if err := json.Unmarshal(res.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		_, errType, code, ok := errorEnvelope(body)
+		if res.Code != http.StatusGatewayTimeout || !ok || errType != "TimeoutError" || code != "upload_timeout" {
+			t.Fatalf("status=%d type=%q code=%q body=%s, want 504 TimeoutError/upload_timeout", res.Code, errType, code, res.Body)
+		}
+		session.mu.Lock()
+		appending := session.appending
+		session.mu.Unlock()
+		if appending {
+			t.Fatal("timed out append still holds admission")
+		}
+	})
+
+	t.Run("session_idle_expiry_during_read", func(t *testing.T) {
+		gin.SetMode(gin.TestMode)
+		var clockMu sync.Mutex
+		now := time.Now()
+		clock := func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return now
+		}
+		sessions := NewFileUploadSessions(t.Context(), nil)
+		session := newFileUploadSessionWithClock(t.Context(), uploadOwner{organization: "org", principal: "user", box: "box"}, nil, clock)
+		sessions.mu.Lock()
+		sessions.uploads["upload"] = session
+		sessions.mu.Unlock()
+		router := gin.New()
+		sessions.Register(router.Group("/v1/boxes"))
+
+		req := newUploadTestRequest(http.MethodPatch, "", "chunk")
+		req.Body = errUploadBody{read: func([]byte) (int, error) {
+			clockMu.Lock()
+			now = now.Add(fileUploadIdle + time.Second)
+			clockMu.Unlock()
+			return 0, fmt.Errorf("read tcp: %w", os.ErrDeadlineExceeded)
+		}}
+		res := uploadTestResponse(router, req)
+		var body map[string]any
+		if err := json.Unmarshal(res.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		_, errType, code, ok := errorEnvelope(body)
+		if res.Code != http.StatusGatewayTimeout || !ok || errType != "TimeoutError" || code != "upload_timeout" {
+			t.Fatalf("status=%d type=%q code=%q body=%s, want 504 TimeoutError/upload_timeout", res.Code, errType, code, res.Body)
+		}
+		session.mu.Lock()
+		appending := session.appending
+		session.mu.Unlock()
+		if appending {
+			t.Fatal("expired append still holds admission")
+		}
+	})
+
+	t.Run("post_read_checkbox_deadline", func(t *testing.T) {
+		router, session := uploadRouteFixture(t, nil)
+		var checks atomic.Int32
+		session.bindTarget(fileUploadTarget{
+			lifetime: t.Context(),
+			checkLive: func(context.Context) error {
+				if checks.Add(1) == 2 {
+					return context.DeadlineExceeded
+				}
+				return nil
+			},
+		})
+		res := uploadTestResponse(router, newUploadTestRequest(http.MethodPatch, "", "chunk"))
+		var body map[string]any
+		if err := json.Unmarshal(res.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		_, errType, code, ok := errorEnvelope(body)
+		if res.Code != http.StatusGatewayTimeout || !ok || errType != "TimeoutError" || code != "upload_timeout" {
+			t.Fatalf("status=%d type=%q code=%q body=%s, want 504 TimeoutError/upload_timeout", res.Code, errType, code, res.Body)
+		}
+		session.mu.Lock()
+		appending := session.appending
+		session.mu.Unlock()
+		if appending {
+			t.Fatal("post-read checkBox timeout still holds admission")
+		}
+	})
+
+	t.Run("run_copy_failure_mid_read_stays_409", func(t *testing.T) {
+		router, session := uploadRouteFixture(t, nil)
+		req := newUploadTestRequest(http.MethodPatch, "", "chunk")
+		req.Body = errUploadBody{read: func([]byte) (int, error) {
+			session.ReportCopyInFailure(errors.New("disk full"))
+			return 0, os.ErrDeadlineExceeded
+		}}
+		res := uploadTestResponse(router, req)
+		var body map[string]any
+		if err := json.Unmarshal(res.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		_, errType, code, ok := errorEnvelope(body)
+		if res.Code != http.StatusConflict || !ok || errType != "ConflictError" || code != "upload_state_conflict" {
+			t.Fatalf("status=%d type=%q code=%q body=%s, want 409 ConflictError/upload_state_conflict", res.Code, errType, code, res.Body)
+		}
+	})
+
+	t.Run("request_context_canceled_stays_400", func(t *testing.T) {
+		router, session := uploadRouteFixture(t, nil)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		req := newUploadTestRequest(http.MethodPatch, "", "chunk").WithContext(ctx)
+		req.Body = errUploadBody{read: func([]byte) (int, error) {
+			cancel()
+			return 0, context.Canceled
+		}}
+		res := uploadTestResponse(router, req)
+		var body map[string]any
+		if err := json.Unmarshal(res.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		_, errType, code, ok := errorEnvelope(body)
+		if res.Code != http.StatusBadRequest || !ok || errType != "InvalidArgumentError" || code != "incomplete_upload_chunk" {
+			t.Fatalf("status=%d type=%q code=%q body=%s, want 400 InvalidArgumentError/incomplete_upload_chunk", res.Code, errType, code, res.Body)
+		}
+		session.mu.Lock()
+		appending := session.appending
+		session.mu.Unlock()
+		if appending {
+			t.Fatal("canceled append still holds admission")
+		}
+	})
+}
+
+func TestFileUploadCreateValidation(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"empty_path", `{"path":""}`},
+		{"nul_in_path", "{\"path\":\"/tmp/a\\u0000b\"}"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			called := false
+			sessions := NewFileUploadSessions(t.Context(), func(context.Context, string, string, bool) (fileUploadTarget, error) {
+				called = true
+				return fileUploadTarget{}, nil
+			})
+			router := gin.New()
+			sessions.Register(router.Group("/v1/boxes"))
+			res := uploadTestResponse(router, newUploadCreateRequest("org", "user", "box", tc.body))
+			if res.Code != http.StatusBadRequest || called {
+				t.Fatalf("status=%d called=%t body=%s, want 400 without prepare", res.Code, called, res.Body)
+			}
+		})
+	}
+}
+
+func TestFileUploadAppendHeaderValidation(t *testing.T) {
+	t.Run("content_encoding_identity_accepted", func(t *testing.T) {
+		router, _ := uploadRouteFixture(t, func(_ context.Context, r io.Reader) error {
+			_, err := io.Copy(io.Discard, r)
+			return err
+		})
+		req := newUploadTestRequest(http.MethodPatch, "", "hello")
+		req.Header.Set("Content-Encoding", "Identity")
+		res := uploadTestResponse(router, req)
+		if res.Code != http.StatusNoContent || res.Header().Get(uploadOffsetHeader) != "5" {
+			t.Fatalf("status=%d offset=%q body=%s, want 204/5", res.Code, res.Header().Get(uploadOffsetHeader), res.Body)
+		}
+	})
+
+	t.Run("content_encoding_gzip_rejected", func(t *testing.T) {
+		router, _ := uploadRouteFixture(t, nil)
+		req := newUploadTestRequest(http.MethodPatch, "", "hello")
+		req.Body = unreadUploadChunk{t: t}
+		req.Header.Set("Content-Encoding", "gzip")
+		res := uploadTestResponse(router, req)
+		if res.Code != http.StatusUnsupportedMediaType || !strings.Contains(res.Body.String(), `"code":"invalid_media_type"`) {
+			t.Fatalf("status=%d body=%s, want 415 invalid_media_type", res.Code, res.Body)
+		}
+	})
+
+	for _, tc := range []struct {
+		name          string
+		contentLength int64
+		transferEnc   []string
+		wantStatus    int
+		wantCode      string
+	}{
+		{"zero_length", 0, nil, http.StatusBadRequest, "invalid_argument"},
+		{"negative_length", -1, nil, http.StatusBadRequest, "invalid_argument"},
+		{"transfer_encoding_chunked", 5, []string{"chunked"}, http.StatusBadRequest, "invalid_argument"},
+		{"exceeds_1mib", fileUploadChunkBytes + 1, nil, http.StatusRequestEntityTooLarge, "upload_chunk_too_large"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			router, _ := uploadRouteFixture(t, nil)
+			req := newUploadTestRequest(http.MethodPatch, "", "x")
+			req.Body = unreadUploadChunk{t: t}
+			req.ContentLength = tc.contentLength
+			req.TransferEncoding = tc.transferEnc
+			res := uploadTestResponse(router, req)
+			if res.Code != tc.wantStatus || !strings.Contains(res.Body.String(), `"code":"`+tc.wantCode+`"`) {
+				t.Fatalf("status=%d body=%s, want %d %s", res.Code, res.Body, tc.wantStatus, tc.wantCode)
+			}
+		})
+	}
+}
+
+func TestFileUploadCompleteValidationAndCheckBox(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"zero_total_bytes", `{"total_bytes":0}`},
+		{"invalid_json", `{"total_bytes":}`},
+		{"oversized_metadata", `{"total_bytes":1}` + strings.Repeat(" ", uploadMetadataBytes)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			router, _ := uploadRouteFixture(t, nil)
+			res := uploadTestResponse(router, newUploadTestRequest(http.MethodPost, "/complete", tc.body))
+			if res.Code != http.StatusBadRequest || !strings.Contains(res.Body.String(), `"code":"invalid_argument"`) {
+				t.Fatalf("status=%d body=%s, want 400 invalid_argument", res.Code, res.Body)
+			}
+		})
+	}
+
+	t.Run("checkbox_failure_propagates", func(t *testing.T) {
+		for _, failOnCall := range []int32{1, 2} {
+			t.Run(fmt.Sprintf("call_%d", failOnCall), func(t *testing.T) {
+				router, session := uploadRouteFixture(t, nil)
+				var checks atomic.Int32
+				session.bindTarget(fileUploadTarget{
+					lifetime: t.Context(),
+					checkLive: func(context.Context) error {
+						if checks.Add(1) == failOnCall {
+							return &boxlite.Error{Code: boxlite.ErrRpc, Message: "guest rpc failed"}
+						}
+						return nil
+					},
+				})
+				res := uploadTestResponse(router, newUploadTestRequest(http.MethodPost, "/complete", `{"total_bytes":4}`))
+				var body map[string]any
+				if err := json.Unmarshal(res.Body.Bytes(), &body); err != nil {
+					t.Fatal(err)
+				}
+				_, _, code, ok := errorEnvelope(body)
+				if res.Code != http.StatusServiceUnavailable || !ok || code != "upstream_unavailable" || !strings.Contains(res.Body.String(), "guest rpc failed") {
+					t.Fatalf("status=%d code=%q body=%s, want 503 upstream_unavailable", res.Code, code, res.Body)
+				}
+			})
+		}
+	})
+}
+
+func TestFileUploadCreateCheckpointErrors(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, tc := range []struct {
+		name       string
+		err        error
+		wantStatus int
+		wantType   string
+		wantCode   string
+	}{
+		{"invalid_argument", fmt.Errorf("checkpoint: %w", errdefs.ErrInvalidArgument), http.StatusBadRequest, "InvalidArgumentError", "invalid_argument"},
+		{"conflict", fmt.Errorf("checkpoint: %w", errdefs.ErrConflict), http.StatusConflict, "InvalidStateError", "invalid_state"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sessions := NewFileUploadSessions(t.Context(), func(context.Context, string, string, bool) (fileUploadTarget, error) {
+				return fileUploadTarget{}, tc.err
+			})
+			router := gin.New()
+			sessions.Register(router.Group("/v1/boxes"))
+			res := uploadTestResponse(router, newUploadCreateRequest("org", "user", "box", `{"path":"/target"}`))
+			var body map[string]any
+			if err := json.Unmarshal(res.Body.Bytes(), &body); err != nil {
+				t.Fatal(err)
+			}
+			_, errType, code, ok := errorEnvelope(body)
+			if res.Code != tc.wantStatus || !ok || errType != tc.wantType || code != tc.wantCode {
+				t.Fatalf("status=%d type=%q code=%q body=%s, want %d %s/%s", res.Code, errType, code, res.Body, tc.wantStatus, tc.wantType, tc.wantCode)
+			}
+		})
+	}
+}
+
+func TestFileUploadExpireReclaimsTerminalSession(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	sessions := NewFileUploadSessions(t.Context(), nil)
+	session := newFileUploadSession(t.Context(), uploadOwner{organization: "org", principal: "user", box: "box"}, nil)
+	session.mu.Lock()
+	session.state = uploadCompleted
+	session.terminalAt = time.Now().Add(-fileUploadRetention - time.Second)
+	session.mu.Unlock()
+	sessions.mu.Lock()
+	sessions.uploads["expired-id"] = session
+	sessions.mu.Unlock()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		sessions.mu.Lock()
+		_, exists := sessions.uploads["expired-id"]
+		sessions.mu.Unlock()
+		if !exists {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("expire() did not remove retained terminal session")
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
 }

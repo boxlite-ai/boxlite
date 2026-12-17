@@ -10,12 +10,14 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	boxlite "github.com/boxlite-ai/boxlite/sdks/go"
+	"github.com/containerd/errdefs"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 )
@@ -82,6 +84,11 @@ func closeUnreadUploadBody(ctx *gin.Context) {
 	}
 }
 
+func rejectUpload(ctx *gin.Context, status int, message, errorType, code string) {
+	closeUnreadUploadBody(ctx)
+	respondError(ctx, status, message, errorType, code)
+}
+
 func bindUploadMetadata(ctx *gin.Context, body any) error {
 	writer := uploadResponseController(ctx)
 	if err := writer.SetReadDeadline(time.Now().Add(fileUploadIdle)); err == nil {
@@ -110,8 +117,7 @@ func (m *FileUploadSessions) lookupSession(ctx *gin.Context) *fileUploadSession 
 	session := m.uploads[ctx.Param("uploadId")]
 	m.mu.Unlock()
 	if session == nil || session.owner != requestUploadOwner(ctx) {
-		closeUnreadUploadBody(ctx)
-		respondError(ctx, http.StatusNotFound, "upload session not found", "NotFoundError", "upload_not_found")
+		rejectUpload(ctx, http.StatusNotFound, "upload session not found", "NotFoundError", "upload_not_found")
 		return nil
 	}
 	return session
@@ -124,7 +130,7 @@ func (m *FileUploadSessions) lookup(ctx *gin.Context) *fileUploadSession {
 	}
 	if err := session.checkBox(ctx.Request.Context()); err != nil {
 		closeUnreadUploadBody(ctx)
-		respondCopyError(ctx, err)
+		respondUploadError(ctx, err)
 		return nil
 	}
 	return session
@@ -170,8 +176,7 @@ func (m *FileUploadSessions) create(ctx *gin.Context) {
 		Overwrite json.RawMessage `json:"overwrite"`
 	}
 	if owner.organization == "" || owner.principal == "" || bindUploadMetadata(ctx, &body) != nil {
-		closeUnreadUploadBody(ctx)
-		respondError(ctx, http.StatusBadRequest, "upload owner and path are required", "InvalidArgumentError", "invalid_argument")
+		rejectUpload(ctx, http.StatusBadRequest, "upload owner and path are required", "InvalidArgumentError", "invalid_argument")
 		return
 	}
 	if body.Path == "" || strings.ContainsRune(body.Path, 0) {
@@ -229,33 +234,37 @@ func (m *FileUploadSessions) create(ctx *gin.Context) {
 
 	target, err := m.prepare(ctx.Request.Context(), owner.box, body.Path, overwrite)
 	if err != nil {
-		if errors.Is(err, errUploadBoxStopped) {
-			respondUploadError(ctx, err)
-			return
-		}
 		var runtimeError *boxlite.Error
 		if errors.As(err, &runtimeError) && runtimeError.Code == boxlite.ErrUnsupported {
 			respondError(ctx, http.StatusNotImplemented, runtimeError.Message, "UnsupportedError", "file_upload_chunks_unavailable")
 			return
 		}
-		respondCopyError(ctx, err)
+		switch {
+		case errdefs.IsInvalidArgument(err):
+			respondError(ctx, http.StatusBadRequest, err.Error(), "InvalidArgumentError", "invalid_argument")
+		case errdefs.IsConflict(err):
+			respondError(ctx, http.StatusConflict, err.Error(), "InvalidStateError", "invalid_state")
+		default:
+			respondUploadError(ctx, err)
+		}
 		return
 	}
 
+	id := uuid.NewString()
 	m.mu.Lock()
 	m.releasePendingLocked(owner.organization)
 	reserved = false
+	var prepErr error
 	if target.lifetime != nil && target.lifetime.Err() != nil {
+		prepErr = errUploadBoxStopped
+	} else {
+		prepErr = ctx.Request.Context().Err()
+	}
+	if prepErr != nil {
 		m.mu.Unlock()
-		respondUploadError(ctx, errUploadBoxStopped)
+		respondUploadError(ctx, prepErr)
 		return
 	}
-	if err := ctx.Request.Context().Err(); err != nil {
-		m.mu.Unlock()
-		respondUploadError(ctx, err)
-		return
-	}
-	id := uuid.NewString()
 	session := newFileUploadSession(m.ctx, owner, target.copy)
 	session.bindTarget(target)
 	m.uploads[id] = session
@@ -284,33 +293,28 @@ func (m *FileUploadSessions) status(ctx *gin.Context) {
 func (m *FileUploadSessions) append(ctx *gin.Context) {
 	offsets := ctx.Request.Header.Values(uploadOffsetHeader)
 	if len(offsets) != 1 {
-		closeUnreadUploadBody(ctx)
-		respondError(ctx, http.StatusBadRequest, "one Upload-Offset is required", "InvalidArgumentError", "invalid_argument")
+		rejectUpload(ctx, http.StatusBadRequest, "one Upload-Offset is required", "InvalidArgumentError", "invalid_argument")
 		return
 	}
 	offset, err := strconv.ParseUint(offsets[0], 10, 64)
 	if err != nil || strconv.FormatUint(offset, 10) != offsets[0] {
-		closeUnreadUploadBody(ctx)
-		respondError(ctx, http.StatusBadRequest, "invalid Upload-Offset", "InvalidArgumentError", "invalid_argument")
+		rejectUpload(ctx, http.StatusBadRequest, "invalid Upload-Offset", "InvalidArgumentError", "invalid_argument")
 		return
 	}
 	encodings := ctx.Request.Header.Values("Content-Encoding")
 	contentType, _, mediaError := mime.ParseMediaType(ctx.GetHeader("Content-Type"))
 	if mediaError != nil || contentType != "application/octet-stream" || len(encodings) > 1 ||
 		(len(encodings) == 1 && !strings.EqualFold(encodings[0], "identity")) {
-		closeUnreadUploadBody(ctx)
-		respondError(ctx, http.StatusUnsupportedMediaType, "expected an uncompressed binary chunk", "InvalidArgumentError", "invalid_media_type")
+		rejectUpload(ctx, http.StatusUnsupportedMediaType, "expected an uncompressed binary chunk", "InvalidArgumentError", "invalid_media_type")
 		return
 	}
 	size := ctx.Request.ContentLength
 	if size <= 0 || len(ctx.Request.TransferEncoding) != 0 {
-		closeUnreadUploadBody(ctx)
-		respondError(ctx, http.StatusBadRequest, "a positive Content-Length is required", "InvalidArgumentError", "invalid_argument")
+		rejectUpload(ctx, http.StatusBadRequest, "a positive Content-Length is required", "InvalidArgumentError", "invalid_argument")
 		return
 	}
 	if size > fileUploadChunkBytes {
-		closeUnreadUploadBody(ctx)
-		respondError(ctx, http.StatusRequestEntityTooLarge, "upload chunk too large", "ResourceExhaustedError", "upload_chunk_too_large")
+		rejectUpload(ctx, http.StatusRequestEntityTooLarge, "upload chunk too large", "ResourceExhaustedError", "upload_chunk_too_large")
 		return
 	}
 	session := m.lookup(ctx)
@@ -351,14 +355,29 @@ func (m *FileUploadSessions) append(ctx *gin.Context) {
 		}
 	}
 	if readErr != nil {
-		_, _ = session.finishAppend(requestCtx, nil)
+		_, finishErr := session.finishAppend(requestCtx, nil)
 		closeUnreadUploadBody(ctx)
-		respondError(ctx, http.StatusBadRequest, "incomplete upload chunk", "InvalidArgumentError", "incomplete_upload_chunk")
+		switch {
+		case errors.Is(finishErr, errUploadState):
+			if cause := context.Cause(session.ctx); cause != nil {
+				if class, _ := uploadErrorDetails(cause); class.code == "upload_timeout" {
+					respondUploadError(ctx, cause)
+					return
+				}
+			}
+			respondUploadError(ctx, finishErr)
+		case finishErr != nil && !errors.Is(finishErr, context.Canceled):
+			respondUploadError(ctx, finishErr)
+		case errors.Is(readErr, os.ErrDeadlineExceeded):
+			respondUploadError(ctx, context.DeadlineExceeded)
+		default:
+			respondError(ctx, http.StatusBadRequest, "incomplete upload chunk", "InvalidArgumentError", "incomplete_upload_chunk")
+		}
 		return
 	}
 	if err := session.checkBox(requestCtx); err != nil {
 		_, _ = session.finishAppend(requestCtx, nil)
-		respondCopyError(ctx, err)
+		respondUploadError(ctx, err)
 		return
 	}
 	next, err := session.finishAppend(requestCtx, chunk)
@@ -379,8 +398,7 @@ func (m *FileUploadSessions) complete(ctx *gin.Context) {
 		TotalBytes uint64 `json:"total_bytes"`
 	}
 	if bindUploadMetadata(ctx, &body) != nil {
-		closeUnreadUploadBody(ctx)
-		respondError(ctx, http.StatusBadRequest, "a positive total_bytes is required", "InvalidArgumentError", "invalid_argument")
+		rejectUpload(ctx, http.StatusBadRequest, "a positive total_bytes is required", "InvalidArgumentError", "invalid_argument")
 		return
 	}
 	if body.TotalBytes == 0 {
@@ -388,7 +406,7 @@ func (m *FileUploadSessions) complete(ctx *gin.Context) {
 		return
 	}
 	if err := session.checkBox(ctx.Request.Context()); err != nil {
-		respondCopyError(ctx, err)
+		respondUploadError(ctx, err)
 		return
 	}
 	if err := session.complete(ctx.Request.Context(), body.TotalBytes); err != nil {

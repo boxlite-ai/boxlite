@@ -850,9 +850,12 @@ a session is canceled or expires.
   at most one `Content-Encoding` header (`identity` only if present), and a
   positive `Content-Length` without `Transfer-Encoding` (`<= 1 MiB`, otherwise
   HTTP `413` `upload_chunk_too_large`), returning `204` with the updated
-  `Upload-Offset`. `POST .../complete` accepts a single JSON object (`<= 8 KiB`)
-  with positive `total_bytes`. `GET` status responses include
-  `Cache-Control: no-store`, and `429` responses include `Retry-After: 5`.
+  `Upload-Offset`. A `PATCH` body read interrupted by a deadline returns `504`
+  (`upload_timeout`), by session cancellation or box stop returns `409`
+  (`upload_state_conflict`), and by a truncated body returns `400`
+  (`incomplete_upload_chunk`). `POST .../complete` accepts a single JSON object (`<= 8 KiB`)
+  with positive `total_bytes`. Successful `GET` status responses include
+  `Cache-Control: no-store`, and `429` (`upload_capacity`) responses include `Retry-After: 5`.
 - **Quota pre-reservation:** Before calling `PrepareBoxliteFileUpload` to lock
   the box or probe the guest, `create` acquires `FileUploadSessions.mu` and
   counts in-flight reservations (`pendingAll`, `pendingOrg`) together with
