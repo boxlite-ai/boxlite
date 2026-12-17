@@ -117,19 +117,22 @@ returns the port's generated URL; `domain ls` shows the names bound to it.
 
 A name belongs to the organization that claimed it. Binding it to another
 box port moves it there at once, with no window in which it answers nothing.
-A port can have several names: binding a new one leaves the others in place.
-`unbind` stops routing a name: requests that start afterwards get
-`404`, connections already open run until they close, and the port's
-generated URL stays public until the tunnel is revoked. An unbound name is
-still the organization's; platform names still count against the platform allowance,
-and the same organization can bind it
-again to any of its box ports. Destroying the box, including later cleanup of its
-database row, preserves the binding: `domain ls` still shows the original Box ID
-and port until explicit unbind or rebind. A destroy request first changes the
-desired Box state; routing follows the actual-state checks and existing three-second
-access cache. Once those checks observe a destroyed or missing Box, the name answers
-`404`. Revoking the tunnel also preserves the binding: the name answers `404` while
-the port is revoked, and serves again once the port is prepared as public again.
+Binding another name to the same port leaves the others in place.
+
+| Action | Ownership and routing |
+|---|---|
+| Unbind | The organization keeps the name and can rebind it. New requests return `404`, and existing connections run until they close. |
+| Delete a managed name in Dashboard | The binding disappears and the slot becomes available. Anyone can claim the released name. |
+| Destroy a Box | Even after database cleanup, `domain ls` shows the original Box ID and port until unbind, rebind or domain deletion. |
+| Revoke the tunnel | The binding remains. The name returns `404` until the port is public again. |
+
+Unbound managed names still count toward the allowance. Unbinding leaves the
+port's generated URL public until the tunnel is revoked.
+
+A destroy request first changes the desired Box state. Routing follows actual
+state and the three-second access cache. Once those checks observe a destroyed
+or missing Box, the name answers `404`.
+
 New bindings reject a Box whose destruction has already been requested or completed,
 or whose database row has been removed. Deleting the owning organization releases
 its names; another organization can then request them. If organization deletion
@@ -151,8 +154,11 @@ A box in a region served by its own proxy cannot take a named domain
 
 #### Bring your own domain
 
-On an enabled GCP deployment, an organization with an active subscription can add one hostname in
-**Dashboard → Domains → Custom domains**. Live drafts occupy this separate allowance; delete an existing configuration before adding another hostname.
+On an enabled GCP deployment, organizations on Team or higher can add up to ten hostnames in
+**Dashboard → Domains → Custom domain**. App or Box write access is required.
+
+Live drafts count toward the limit. Replaced and deleted configurations do not.
+
 Repeating the same hostname resumes its configuration. Custom domains do not consume platform-domain quota.
 
 1. Enter a public ASCII/Punycode subdomain such as `app.example.com` and click **Get DNS configuration**; apex domains and wildcards are unsupported.
@@ -175,10 +181,18 @@ A newer application that verifies DNS transfers ownership and clears the previou
 Failed verification leaves the current owner unchanged. Repeated verification of the winner preserves its target.
 The new owner must complete HTTPS setup and bind its target before receiving traffic.
 
+| Subscription change | Effect on custom domains |
+|---|---|
+| Cancellation scheduled | Access continues through the paid cycle while entitlements remain active. |
+| Downgrade below Team or loss of eligibility | Verification, new bindings and new requests pause. Existing configurations and bindings stay in place. |
+| Eligibility restored | Verification and binding resume. Ready domains can serve their existing targets again. |
+
 Bind and route requests check subscription eligibility, cached for at most sixty seconds and never beyond the paid cycle.
 Suspension can take up to sixty seconds to affect new requests; existing connections are not forcibly disconnected.
 **Unbind** retains ownership and resources, though later DNS verification can transfer ownership.
-**Delete configuration** releases ownership and stops new requests before recoverable cloud cleanup; remove its DNS records afterward.
+
+**Delete configuration** releases ownership and stops new requests before recoverable cloud cleanup. A bound domain requires write access to its target. Remove its DNS records afterward.
+
 Unconfirmed, unclaimed drafts expire after thirty idle days. See [deployment and maintenance](../../apps/infra/docs/gcp/deployment.md#customer-domain-https) for background execution requirements.
 
 Domain responses expose `hostname`, `url` and `target`; there is no short `name`

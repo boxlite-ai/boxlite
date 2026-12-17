@@ -278,14 +278,14 @@ it('makes no trial claim and opens card setup when no trial applies', async () =
   expect(state.navigate).not.toHaveBeenCalled()
 })
 
-it('shows Billing’s display name for the catalog’s Go plan', async () => {
+it('keeps the catalog name for an unrecognized trial plan', async () => {
   billingWithoutCard()
   starter.name = 'Go'
   try {
     state.offers = [{ name: 'Go', eligible: true, durationSeconds: 259_200 }]
     localStorage.setItem('boxlite:welcome:user:org', JSON.stringify({ completedAt: 1 }))
     await mount()
-    expect(dialog()!.querySelector('h2')?.textContent).toBe('Try Starter free for 3 days')
+    expect(dialog()!.querySelector('h2')?.textContent).toBe('Try Go free for 3 days')
   } finally {
     starter.name = 'Starter'
   }

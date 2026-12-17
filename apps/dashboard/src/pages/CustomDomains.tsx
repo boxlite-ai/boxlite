@@ -41,7 +41,7 @@ const ERRORS: Record<string, string> = {
   provider_request_rejected:
     'The certificate request was rejected. Correct the reported configuration or contact support before retrying.',
   https_not_ready: 'The certificate is not yet available at every entry point. Return here to continue checking.',
-  subscription_required: 'An active organization subscription is required. Your configuration is retained.',
+  subscription_required: 'Custom domains require a Team or higher plan. Your configuration is retained.',
   subscription_not_ready:
     'Subscription eligibility could not be confirmed. Access pauses when the current grant expires.',
 }
@@ -83,10 +83,12 @@ function DomainStatus({ domain, active }: { domain: CustomDomain; active: boolea
 export default function CustomDomains({
   organizationId,
   canManage,
+  canDelete,
   held,
 }: {
   organizationId: string
   canManage: boolean
+  canDelete: (target: HeldDomain['target']) => boolean
   held: HeldDomain[]
 }) {
   const api = useApi()
@@ -141,11 +143,19 @@ export default function CustomDomains({
     mutationKey: key,
     onMutate: () => client.cancelQueries({ queryKey: key }),
     mutationFn: () => api.createCustomDomain(organizationId, hostname),
-    onSuccess: receivePreparation,
+    onSuccess: (result) => {
+      receivePreparation(result)
+      void client.invalidateQueries({ queryKey: key })
+    },
   })
   const action = useMutation({
     mutationKey: key,
-    onMutate: () => client.cancelQueries({ queryKey: key }),
+    onMutate: async () => {
+      const state = client.getQueryState(key)
+      const interruptedRefresh = state?.isInvalidated && state.fetchStatus === 'fetching'
+      await client.cancelQueries({ queryKey: key })
+      return interruptedRefresh
+    },
     mutationFn: async (operation: { type: 'verify' | 'prepare' | 'retry' | 'delete'; id: string }) => {
       if (operation.type === 'verify') return api.verifyCustomDomain(organizationId, operation.id)
       if (operation.type === 'prepare') return api.prepareCustomDomain(organizationId, operation.id)
@@ -167,23 +177,38 @@ export default function CustomDomains({
       await refresh()
     },
     onError: () => setPreparing(null),
+    onSettled: (_result, error, operation, interruptedRefresh) => {
+      // Setup can interrupt the post-create quota read. Successful deletion already refreshes both lists.
+      if (interruptedRefresh && (operation.type !== 'delete' || error)) {
+        void client.invalidateQueries({ queryKey: key })
+      }
+    },
   })
   const data = query.data
-  const canCreate = canManage && data?.enabled && data.subscription !== 'required'
-  const domain = data?.domains.find((value) => value.id === selected)
+  const atCapacity = data?.subscription === 'active' && data.remaining === 0
+  const canSetup = canManage && data?.enabled && data.subscription !== 'required'
+  // The first list refresh can lag behind the new draft shown in the DNS dialog.
+  const domain =
+    data?.domains.find((value) => value.id === selected) ?? (create.data?.id === selected ? create.data : undefined)
+  const canSubmitHostname = canSetup && (!!domain || data.remaining > 0)
+  const canRemove =
+    domain &&
+    canDelete(
+      domain.phase === 'superseded' ? null : (held.find((item) => item.hostname === domain.hostname)?.target ?? null),
+    )
   const waitingForRecords =
     !!domain &&
     preparing?.organizationId === organizationId &&
     preparing.id === domain.id &&
     needsDnsPreparation(domain)
   useEffect(() => {
-    if (!waitingForRecords || !open || !canCreate || !domain || action.isPending || create.isPending) return
+    if (!waitingForRecords || !open || !canSetup || !domain || action.isPending || create.isPending) return
     const timer = window.setTimeout(
       () => action.mutate({ type: 'prepare', id: domain.id }),
       Math.max(3, domain.retryAfter || 3) * 1000,
     )
     return () => window.clearTimeout(timer)
-  }, [waitingForRecords, open, canCreate, domain, action.isPending, create.isPending, action.mutate])
+  }, [waitingForRecords, open, canSetup, domain, action.isPending, create.isPending, action.mutate])
   const showHostnameForm =
     !domain || (!domain.confirmed && !domain.ready && domain.phase !== 'superseded' && domain.dnsRecords.length < 3)
   const formHostname = domain?.hostname ?? hostname
@@ -224,7 +249,7 @@ export default function CustomDomains({
       },
     )
   }
-  const busy = create.isPending || action.isPending || (waitingForRecords && canCreate)
+  const busy = create.isPending || action.isPending || (waitingForRecords && canSetup)
   const copyRecord = async (value: string, label: string) => {
     if (await copyToClipboard(value)) toast.success(`${label} copied`)
     else toast.error('Could not copy DNS record. Select the value and copy it manually.')
@@ -235,12 +260,13 @@ export default function CustomDomains({
       <div className="resource-toolbar">
         {data && (
           <span className="font-mono text-meta tabular-nums text-muted-foreground">
-            {data.domains.filter((item) => item.phase !== 'superseded').length} / 1 custom domains
+            {data.used} / {data.limit} custom domains
           </span>
         )}
         <div className="flex-1" />
         <AsciiButton
           data-console-action="new_custom_domain"
+          disabled={atCapacity}
           variant="primary"
           className="h-11 sm:h-9"
           onClick={() => {
@@ -271,7 +297,7 @@ export default function CustomDomains({
       )}
       {data?.subscription === 'required' && (
         <p role="status" className="mt-4 text-muted-foreground">
-          Subscribe to add and access custom domains.
+          Custom domains require a Team or higher plan.
         </p>
       )}
       {data && data.domains.length === 0 && (
@@ -394,7 +420,7 @@ export default function CustomDomains({
                 className="space-y-4"
                 onSubmit={(event) => {
                   event.preventDefault()
-                  if (canCreate && formHostname.trim() && !busy && !deleting) {
+                  if (canSubmitHostname && formHostname.trim() && !busy && !deleting) {
                     if (domain) run('prepare')
                     else create.mutate()
                   }
@@ -413,9 +439,13 @@ export default function CustomDomains({
                   placeholder="app.example.com"
                   onChange={(event) => setHostname(event.target.value)}
                 />
-                {!canCreate && (
+                {!canSubmitHostname && (
                   <p role="status" className="text-warning">
-                    An active subscription and an enabled deployment are required to add a domain.
+                    {atCapacity
+                      ? 'Custom domain limit reached.'
+                      : data?.subscription === 'unavailable'
+                        ? ERRORS.subscription_not_ready
+                        : 'Custom domains require a Team or higher plan and an enabled deployment.'}
                   </p>
                 )}
                 {!domain && create.isError && (
@@ -574,7 +604,7 @@ export default function CustomDomains({
                 <AsciiButton disabled={busy} onClick={() => setDeleting(null)}>
                   Keep domain
                 </AsciiButton>
-                <AsciiButton variant="dangerSolid" disabled={busy} onClick={() => run('delete')}>
+                <AsciiButton variant="dangerSolid" disabled={busy || !canRemove} onClick={() => run('delete')}>
                   Confirm deletion
                 </AsciiButton>
               </>
@@ -584,7 +614,7 @@ export default function CustomDomains({
                   <AsciiButton
                     variant="danger"
                     aria-label="Delete configuration"
-                    disabled={busy}
+                    disabled={busy || !canRemove}
                     onClick={() => setDeleting(domain.id)}
                   >
                     Delete
@@ -598,7 +628,7 @@ export default function CustomDomains({
                   type="submit"
                   data-console-action="create_custom_domain"
                   form="custom-domain-create"
-                  disabled={!canCreate || !formHostname.trim() || busy}
+                  disabled={!canSubmitHostname || !formHostname.trim() || busy}
                 >
                   {busy ? 'Getting DNS configuration…' : 'Get DNS configuration'}
                 </AsciiButton>
@@ -608,14 +638,14 @@ export default function CustomDomains({
                 <AsciiButton
                   variant="danger"
                   aria-label="Delete configuration"
-                  disabled={busy}
+                  disabled={busy || !canRemove}
                   onClick={() => setDeleting(domain.id)}
                 >
                   Delete
                 </AsciiButton>
                 <div className="flex-1" />
                 {canRetryHttps ? (
-                  <AsciiButton variant="primary" disabled={!canCreate || busy} onClick={() => run('retry')}>
+                  <AsciiButton variant="primary" disabled={!canSetup || busy} onClick={() => run('retry')}>
                     {action.isPending && action.variables?.type === 'retry' ? 'Retrying…' : 'Retry'}
                   </AsciiButton>
                 ) : (
@@ -623,7 +653,7 @@ export default function CustomDomains({
                   domain.phase !== 'superseded' && (
                     <AsciiButton
                       variant="primary"
-                      disabled={!canCreate || busy}
+                      disabled={!canSetup || busy}
                       data-console-action="verify_custom_domain"
                       onClick={() => run('verify')}
                     >

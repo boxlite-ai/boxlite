@@ -263,6 +263,27 @@ describe('caveats', () => {
 })
 
 describe('blocked', () => {
+  it('recognizes the retired name regardless of whitespace, case or price', () => {
+    const legacy = { ...CATALOG[0], name: 'STARTER(legacy)', priceMonthlyCents: 1000 }
+    expect(planChangeSummary({ planId: legacy.id, catalog: [legacy], plan: null }).blocked).toEqual({
+      kind: 'not-in-catalog',
+      redirect: true,
+    })
+  })
+
+  it.each([null, LIVE_PRO])(
+    'blocks retired Starter links and actions when the catalog returns selfServe true',
+    (plan) => {
+      const legacy = { ...CATALOG[0], name: 'Starter (legacy)', priceMonthlyCents: 500 }
+      expect(planChangeSummary({ planId: legacy.id, catalog: [legacy, ...CATALOG.slice(1)], plan }).blocked).toEqual({
+        kind: 'not-in-catalog',
+        redirect: true,
+      })
+      expect(planCardCta({ plan: legacy, organizationPlan: plan, currentPriceCents: plan ? 14900 : 0 }).disabled).toBe(
+        true,
+      )
+    },
+  )
   it('redirects a plan id the catalog does not carry', () => {
     expect(summarize('bogus', LIVE_PRO).blocked).toEqual({ kind: 'not-in-catalog', redirect: true })
   })

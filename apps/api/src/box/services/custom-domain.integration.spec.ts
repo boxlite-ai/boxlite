@@ -119,13 +119,88 @@ describeWithDatabase('confirmed custom domain lifecycle (real Postgres)', () => 
     settings.enabled = true
     await db.query(`TRUNCATE domain, custom_domain_config, organization`)
     await db.query(`INSERT INTO organization (id) VALUES ($1), ($2)`, [org, other])
-    subscription.refresh.mockResolvedValue({ status: 'active', expiresAt: Date.now() + 60_000 })
+    subscription.refresh.mockResolvedValue({ status: 'active', rank: 2000, expiresAt: Date.now() + 60_000 })
     subscription.read.mockImplementation(() => subscription.refresh.getMockImplementation()!())
     dns.checkAll.mockResolvedValue(
       ['ownership', 'traffic', 'certificate'].map((record) => ({ record, status: 'passed' })),
     )
     dns.verifyTls.mockResolvedValue('2030-01-01T00:00:00Z')
     provider.reconcile.mockImplementation(cloud)
+  })
+
+  it.each([undefined, 0, 1000, 1999])('denies new drafts with active rank %s', async (rank) => {
+    subscription.refresh.mockResolvedValue({ status: 'active', rank, expiresAt: Date.now() + 60_000 })
+    await expect(domains.create(org, 'app.example.com')).rejects.toMatchObject({ status: 403 })
+    expect(await domains.list(org)).toMatchObject({ limit: 0, subscription: 'required', domains: [] })
+    expect(provider.reconcile).not.toHaveBeenCalled()
+  })
+
+  it('serializes the last custom slot and resumes an existing draft at capacity', async () => {
+    const first = await domains.create(org, 'first.example.com')
+    for (let i = 1; i < 9; i++) await domains.create(org, `draft${i}.example.com`)
+    const last = await Promise.allSettled(['one', 'two'].map((name) => domains.create(org, name + '.example.com')))
+    expect(last.filter((result) => result.status === 'fulfilled')).toHaveLength(1)
+    expect(last).toContainEqual({
+      status: 'rejected',
+      reason: expect.objectContaining({
+        status: 400,
+        response: expect.objectContaining({ code: 'custom_domain_count_limit_reached' }),
+      }),
+    })
+    expect(await domains.create(org, first.hostname)).toMatchObject({ id: first.id })
+    const listed = await domains.list(org)
+    expect(listed).toMatchObject({ used: 10, limit: 10, remaining: 0 })
+    expect(listed.domains).toHaveLength(10)
+    await db.query("UPDATE custom_domain_config SET created_at = now() - interval '2 hours'")
+    await domains.delete(org, first.id, { box: true, app: false })
+    expect(await domains.list(org)).toMatchObject({ used: 9, limit: 10, remaining: 1 })
+    await expect(domains.create(org, 'another.example.com')).resolves.toMatchObject({ hostname: 'another.example.com' })
+  })
+
+  it('pauses DNS checks while downgraded and lets the same draft resume', async () => {
+    const draft = await domains.create(org, 'app.example.com')
+    subscription.refresh.mockResolvedValue({ status: 'active', rank: 1999, expiresAt: Date.now() + 60000 })
+    expect(await domains.verify(org, draft.id)).toMatchObject({ errorCode: 'subscription_required', confirmed: false })
+    expect(dns.checkAll).not.toHaveBeenCalled()
+    expect(await domains.list(org)).toMatchObject({ limit: 0, domains: [{ id: draft.id }] })
+    subscription.refresh.mockResolvedValue({ status: 'active', rank: 2001, expiresAt: Date.now() + 60000 })
+    await due(draft.id)
+    expect(await domains.verify(org, draft.id)).toMatchObject({ confirmed: true })
+  })
+
+  it.each(['box', 'app'])('requires write access to the bound %s for deletion even after downgrade', async (target) => {
+    const row = await ready()
+    const box = target === 'box'
+    await db.query('UPDATE domain SET box_id=$1, app_id=$2, target_type=$3, port=$4', [
+      box ? 'box-id' : null,
+      box ? null : 'app-id',
+      target,
+      box ? 80 : null,
+    ])
+    subscription.refresh.mockResolvedValue({ status: 'active', rank: 1000, expiresAt: Date.now() + 60000 })
+    await expect(domains.delete(org, row.id, { box: !box, app: box })).rejects.toMatchObject({ status: 403 })
+    expect(await domains.get(org, row.id)).toMatchObject({ ready: true })
+    await domains.delete(org, row.id, { box, app: !box })
+    expect((await domains.list(org)).domains).toHaveLength(0)
+  })
+
+  it('reports server quota for live drafts, resumed hostnames, replacements and downgrades', async () => {
+    subscription.refresh.mockResolvedValue({ status: 'active', rank: 2000, expiresAt: Date.now() + 60_000 })
+    expect(await domains.list(org)).toMatchObject({ used: 0, limit: 10, remaining: 10 })
+    const draft = await domains.create(org, 'counter.example.com')
+    expect(await domains.create(org, draft.hostname)).toMatchObject({ id: draft.id })
+    expect(await domains.list(org)).toMatchObject({ used: 1, limit: 10, remaining: 9 })
+    subscription.refresh.mockResolvedValue({ status: 'active', rank: 1999, expiresAt: Date.now() + 60_000 })
+    expect(await domains.list(org)).toMatchObject({ used: 1, limit: 0, remaining: 0 })
+    subscription.refresh.mockResolvedValue({ status: 'active', rank: 2000, expiresAt: Date.now() + 60_000 })
+    await ready(other, draft.hostname)
+    expect(await domains.list(org)).toMatchObject({
+      used: 0,
+      limit: 10,
+      remaining: 10,
+      domains: [{ id: draft.id, phase: 'superseded' }],
+    })
+    expect(await domains.list(other)).toMatchObject({ used: 1, limit: 10, remaining: 9 })
   })
 
   it('migrates completed setups without trusting capped expiry or reactivating failed ownership', () => {
@@ -155,9 +230,11 @@ describeWithDatabase('confirmed custom domain lifecycle (real Postgres)', () => 
     expect((await domains.create(org, 'app.example.com')).dnsRecords).toEqual(draft.dnsRecords)
     provider.reconcile.mockClear()
     subscription.refresh.mockClear()
-    await domains.list(org)
+    subscription.read.mockResolvedValueOnce({ status: 'unavailable', expiresAt: 0 })
+    expect(await domains.list(org)).toMatchObject({ limit: 10, subscription: 'active' })
+    expect(subscription.refresh).toHaveBeenCalledTimes(1)
     await domains.get(org, draft.id)
-    expect(subscription.refresh).not.toHaveBeenCalled()
+    expect(subscription.refresh).toHaveBeenCalledTimes(1)
     expect(provider.reconcile).not.toHaveBeenCalled()
     expect(dns.checkAll).not.toHaveBeenCalled()
   })
@@ -333,7 +410,7 @@ describeWithDatabase('confirmed custom domain lifecycle (real Postgres)', () => 
     await started
     try {
       if (reason === 'expired') await db.query(`UPDATE custom_domain_config SET lease_until = '-infinity'`)
-      else await domains.delete(org, draft.id)
+      else await domains.delete(org, draft.id, { box: true, app: true })
     } finally {
       release()
       await pending
@@ -383,7 +460,7 @@ describeWithDatabase('confirmed custom domain lifecycle (real Postgres)', () => 
     expect((await domains.get(org, winner.id)).ready).toBe(true)
     subscription.refresh.mockRejectedValue(new Error('no subscription'))
     dns.checkAll.mockClear()
-    await domains.delete(org, winner.id)
+    await domains.delete(org, winner.id, { box: true, app: true })
     expect(dns.checkAll).not.toHaveBeenCalled()
     const [row] = await db.query(`SELECT deleted_at, cleaned_at FROM custom_domain_config WHERE id = $1`, [winner.id])
     expect(row.deleted_at).not.toBeNull()
@@ -391,11 +468,10 @@ describeWithDatabase('confirmed custom domain lifecycle (real Postgres)', () => 
     expect(await db.query(`SELECT * FROM domain`)).toEqual([])
   })
 
-  it('bounds quota and prevents cross-organization operations', async () => {
+  it('prevents cross-organization operations and requires eligibility for verification', async () => {
     const draft = await domains.create(org, 'app.example.com')
-    await expect(domains.create(org, 'second.example.com')).rejects.toMatchObject({ status: 400 })
     await expect(domains.verify(other, draft.id)).rejects.toMatchObject({ status: 404 })
-    await expect(domains.delete(other, draft.id)).rejects.toMatchObject({ status: 404 })
+    await expect(domains.delete(other, draft.id, { box: true, app: true })).rejects.toMatchObject({ status: 404 })
     subscription.refresh.mockResolvedValue({ status: 'required', expiresAt: Date.now() + 30_000 })
     expect(await domains.verify(org, draft.id)).toMatchObject({ errorCode: 'subscription_required', confirmed: false })
     expect(dns.checkAll).not.toHaveBeenCalled()
@@ -428,7 +504,7 @@ describeWithDatabase('confirmed custom domain lifecycle (real Postgres)', () => 
       if (reason !== 'unconfirmed') await domains.verify(org, draft.id)
       await due(draft.id)
       if (reason === 'ready') await domains.advance(org, draft.id)
-      if (reason === 'deleted') await domains.delete(org, draft.id)
+      if (reason === 'deleted') await domains.delete(org, draft.id, { box: true, app: true })
       if (reason === 'ready' || reason === 'deleted') await due(draft.id)
       if (reason === 'superseded') await db.query(`UPDATE custom_domain_config SET superseded_by = $1`, [randomUUID()])
       if (reason === 'backoff')

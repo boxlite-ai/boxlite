@@ -17,7 +17,14 @@ import { BoxDesiredState } from '../enums/box-desired-state.enum'
 import { isBoxCommerciallyAdmitted } from '../utils/box-admission.util'
 import { noEffect } from '../../common/replay-no-effect'
 import { CUSTOM_DOMAIN_READY_SQL } from './custom-domain-policy'
-import { CustomDomainSubscriptionService, requireDomainSubscription } from './custom-domain-subscription.service'
+import { DomainWritePermissions, requireDomainDeletePermission } from './domain-permissions'
+import { domainQuota } from './domain-quota'
+import {
+  CustomDomainSubscriptionService,
+  customDomainStatus,
+  DomainSubscriptionGrant,
+  requireDomainSubscription,
+} from './custom-domain-subscription.service'
 import {
   DomainCountLimitReachedError,
   DomainNotOwnedError,
@@ -67,6 +74,11 @@ export type HeldDomain = {
 
 type StoredTarget = Pick<Domain, 'targetType' | 'boxId' | 'appId' | 'port'> & { environmentId?: string | null }
 
+function managedDomainLimit(grant: DomainSubscriptionGrant): number {
+  if (grant.status !== 'active' || grant.expiresAt <= Date.now() || grant.rank === undefined) return 0
+  return grant.rank >= 2000 ? 5 : grant.rank >= 1000 ? 1 : 0
+}
+
 export type HeldDomains = {
   domains: (HeldDomain & Pick<Domain, 'kind'>)[]
   limit: number
@@ -82,11 +94,11 @@ export type HeldDomains = {
  *
  * A name and a tunnel are separate resources. Binding records which box port
  * a name routes to. Claiming separately holds the organization row lock to enforce
- * `domainCountLimit`; binding neither declares the port public nor
+ * the subscription allowance; binding neither declares the port public nor
  * needs it to be, and several names may route to one port. Unbinding is by
  * full hostname and keeps it held. Box destruction and tunnel revocation preserve
  * bindings while the organization exists; organization deletion releases its
- * names. Otherwise only explicit unbind or rebind changes the stored target. Resolution
+ * names. Deletion releases the name and its target together. Resolution
  * returns that target; the preview controller applies the port's public access policy.
  */
 @Injectable()
@@ -161,8 +173,9 @@ export class DomainService {
     }
     const subdomain = this.parseSubdomain(rawName)
     const hostname = this.fullHostname(`${subdomain}.${platform.appHost}`, 'Claim')
+    const grant = await this.subscriptions.refresh(organizationId)
     return this.dataSource.transaction(async (manager) => {
-      const limit = await this.lockOrganizationLimit(manager, organizationId)
+      await this.lockOrganization(manager, organizationId)
       const held = await manager.findOne(Domain, { where: { hostname } })
       if (held) {
         if (held.organizationId !== organizationId) {
@@ -175,6 +188,7 @@ export class DomainService {
         throw new SubdomainTooShortError(subdomain, minLength)
       }
       const used = await manager.count(Domain, { where: { organizationId, kind: 'platform' } })
+      const limit = managedDomainLimit(grant)
       if (used >= limit) {
         throw new DomainCountLimitReachedError(limit, used)
       }
@@ -201,9 +215,9 @@ export class DomainService {
       [hostname, box.organizationId],
     )
     const grant = candidate?.kind === 'custom' ? await this.subscriptions.refresh(box.organizationId) : null
-    if (grant) requireDomainSubscription(grant.status)
+    if (grant) requireDomainSubscription(grant)
     return this.dataSource.transaction(async (manager) => {
-      await this.lockOrganizationLimit(manager, box.organizationId)
+      await this.lockOrganization(manager, box.organizationId)
       // Serialize target admission with destroy requests and physical deletion;
       // the controller's earlier Box lookup may already be stale.
       const current = await manager.findOne(Box, {
@@ -219,7 +233,7 @@ export class DomainService {
       if (!isBoxCommerciallyAdmitted(current)) {
         throw noEffect(new ConflictException('Box is not commercially admitted'))
       }
-      await this.assertManagedDomain(manager, current.organizationId, hostname)
+      await this.lockMovableDomain(manager, current.organizationId, hostname)
       await this.assertReachableFromPlatformProxy(current)
       const [, bound]: [unknown[], number] = await manager.query(
         `UPDATE "domain" AS d SET "box_id" = $3, "port" = $4, "target_type" = 'box', "app_id" = NULL, "environment_id" = NULL, "updated_at" = now()
@@ -241,7 +255,7 @@ export class DomainService {
           [hostname, current.organizationId],
         )
         if (held?.kind === 'custom') {
-          requireDomainSubscription((await this.subscriptions.read(current.organizationId)).status)
+          requireDomainSubscription(await this.subscriptions.read(current.organizationId))
           throw new HttpException(
             { code: 'domain_not_ready', message: 'Complete custom domain setup in Dashboard before binding.' },
             409,
@@ -265,9 +279,9 @@ export class DomainService {
       [hostname, organizationId],
     )
     const grant = candidate?.kind === 'custom' ? await this.subscriptions.refresh(organizationId) : null
-    if (grant) requireDomainSubscription(grant.status)
+    if (grant) requireDomainSubscription(grant)
     return this.dataSource.transaction(async (manager) => {
-      await this.lockOrganizationLimit(manager, organizationId)
+      await this.lockOrganization(manager, organizationId)
       const [target] = await manager.query(
         `SELECT a.id AS app_id, e.id AS env_id FROM cloud_app.apps a
          JOIN cloud_app.envs e ON e.app_id = a.id
@@ -276,7 +290,7 @@ export class DomainService {
         [organizationId, appIdOrName, environment],
       )
       if (!target) throw new NotFoundException('App environment not found')
-      await this.assertManagedDomain(manager, organizationId, hostname, target.app_id, target.env_id)
+      await this.lockMovableDomain(manager, organizationId, hostname, target.app_id, target.env_id)
       const [, bound]: [unknown[], number] = await manager.query(
         `UPDATE "domain" AS d SET target_type = 'app', app_id = $3, environment_id = $4,
          box_id = NULL, port = NULL, updated_at = now()
@@ -298,7 +312,7 @@ export class DomainService {
           [hostname, organizationId],
         )
         if (held?.kind === 'custom') {
-          requireDomainSubscription((await this.subscriptions.read(organizationId)).status)
+          requireDomainSubscription(await this.subscriptions.read(organizationId))
           throw new HttpException(
             { code: 'domain_not_ready', message: 'Complete custom domain setup in Dashboard before binding.' },
             409,
@@ -332,7 +346,7 @@ export class DomainService {
   async unbind(organizationId: string, rawDomain: string): Promise<string> {
     const hostname = this.fullHostname(rawDomain, 'Unbind')
     await this.dataSource.transaction(async (manager) => {
-      await this.assertManagedDomain(manager, organizationId, hostname)
+      await this.lockMovableDomain(manager, organizationId, hostname)
       // TypeORM returns an UPDATE's rows and row count, including when the name was already unbound.
       const [, released]: [unknown[], number] = await manager.query(
         `UPDATE "domain" SET "box_id" = NULL, "app_id" = NULL, "environment_id" = NULL, "port" = NULL, "updated_at" = now()
@@ -342,6 +356,16 @@ export class DomainService {
       if (released === 0) throw new NotFoundException(`This organization holds no domain ${hostname}`)
     })
     return hostname
+  }
+
+  async deleteManaged(organizationId: string, rawDomain: string, write: DomainWritePermissions): Promise<void> {
+    const hostname = this.fullHostname(rawDomain, 'Delete')
+    await this.dataSource.transaction(async (manager) => {
+      const binding = await this.lockMovableDomain(manager, organizationId, hostname)
+      if (binding?.kind !== 'platform') throw new DomainNotOwnedError(hostname)
+      requireDomainDeletePermission(write, binding)
+      await manager.delete(Domain, { organizationId, hostname, kind: 'platform' })
+    })
   }
 
   /**
@@ -356,7 +380,7 @@ export class DomainService {
     ])
     if (!candidate) return null
     const grant = candidate.kind === 'custom' ? await this.subscriptions.refresh(candidate.organization_id) : null
-    if (grant && grant.status !== 'active') return null
+    if (grant && customDomainStatus(grant) !== 'active') return null
     // Authorization may await Commerce. Re-read the target and organization afterwards.
     const rows: StoredTarget[] = await this.dataSource.query(
       `SELECT target_type AS "targetType", box_id AS "boxId", app_id AS "appId", environment_id AS "environmentId", port
@@ -388,10 +412,9 @@ export class DomainService {
 
   /** Every held name, with an allowance that counts only platform names. */
   async listHeld(organizationId: string): Promise<HeldDomains> {
-    const [organization]: { limit: number }[] = await this.dataSource.query(
-      `SELECT "domain_count_limit" AS "limit" FROM "organization" WHERE "id" = $1`,
-      [organizationId],
-    )
+    const [organization] = await this.dataSource.query(`SELECT "id" FROM "organization" WHERE "id" = $1`, [
+      organizationId,
+    ])
     if (!organization) {
       throw new NotFoundException(`Organization ${organizationId} not found`)
     }
@@ -400,7 +423,7 @@ export class DomainService {
          WHERE "organization_id" = $1 ORDER BY "hostname"`,
       [organizationId],
     )
-    const limit = Number(organization.limit)
+    const limit = managedDomainLimit(await this.subscriptions.refresh(organizationId))
     const used = rows.filter((row) => row.kind === 'platform').length
     return {
       domains: rows.map((row) => ({
@@ -409,9 +432,7 @@ export class DomainService {
         url: this.urlFor(row.hostname),
         target: this.targetOf(row),
       })),
-      limit,
-      used,
-      remaining: Math.max(0, limit - used),
+      ...domainQuota(used, limit),
       minLength: this.configService.getOrThrow('domain.platformSubdomainMinLength'),
       domainSuffix: this.appDomain()?.appHost ?? null,
     }
@@ -430,18 +451,18 @@ export class DomainService {
   }
 
   /** Default App URLs are part of environment identity; aliases remain freely rebindable. */
-  private async assertManagedDomain(
+  private async lockMovableDomain(
     manager: EntityManager,
     organizationId: string,
     hostname: string,
     appId?: string,
     envId?: string,
-  ): Promise<void> {
+  ): Promise<{ kind: Domain['kind']; app_id: string | null; box_id: string | null } | undefined> {
     const [binding] = await manager.query(
-      'SELECT target_type, app_id, environment_id FROM "domain" WHERE hostname = $1 AND organization_id = $2 FOR UPDATE',
+      'SELECT target_type, app_id, environment_id, box_id, kind FROM "domain" WHERE hostname = $1 AND organization_id = $2 FOR UPDATE',
       [hostname, organizationId],
     )
-    if (binding?.target_type !== 'app' || !binding.environment_id) return
+    if (binding?.target_type !== 'app' || !binding.environment_id) return binding
     const [environment] = await manager.query('SELECT public_url FROM cloud_app.envs WHERE id = $1 AND app_id = $2', [
       binding.environment_id,
       binding.app_id,
@@ -453,9 +474,10 @@ export class DomainService {
     ) {
       throw new BadRequestException({
         code: 'app_domain_managed',
-        message: 'The default App domain is managed by its environment and cannot be moved or unbound',
+        message: 'The default App domain is managed by its environment and cannot be moved, unbound or deleted',
       })
     }
+    return binding
   }
 
   private targetOf(row: StoredTarget): DomainTarget | null {
@@ -492,20 +514,14 @@ export class DomainService {
     }
   }
 
-  /**
-   * Lock the organization row for this transaction and read its limit after
-   * the lock, so two claims in flight count each other. Same shape as the image
-   * catalog's admission (`image-registrar.service.ts`).
-   */
-  private async lockOrganizationLimit(manager: EntityManager, organizationId: string): Promise<number> {
+  /** Serialize claims so the count includes the preceding transaction's inserts. */
+  private async lockOrganization(manager: EntityManager, organizationId: string): Promise<void> {
     await manager.query("SET LOCAL lock_timeout = '5s'")
-    const [organization]: { limit: number }[] = await manager.query(
-      `SELECT "domain_count_limit" AS "limit" FROM "organization" WHERE "id" = $1 FOR UPDATE`,
-      [organizationId],
-    )
+    const [organization] = await manager.query(`SELECT "id" FROM "organization" WHERE "id" = $1 FOR UPDATE`, [
+      organizationId,
+    ])
     if (!organization) {
       throw new NotFoundException(`Organization ${organizationId} not found`)
     }
-    return Number(organization.limit)
   }
 }

@@ -50,7 +50,7 @@ describe('Custom domains setup', () => {
   beforeEach(() => {
     globalThis.IS_REACT_ACT_ENVIRONMENT = true
     vi.resetAllMocks()
-    response = { enabled: true, subscription: 'active', domains: [domain] }
+    response = { enabled: true, used: 1, limit: 10, remaining: 9, subscription: 'active', domains: [domain] }
     held = []
     api.listCustomDomains.mockImplementation(async () => response)
     api.verifyCustomDomain.mockImplementation(async () => response.domains[0])
@@ -70,12 +70,22 @@ describe('Custom domains setup', () => {
       else await new Promise((resolve) => setTimeout(resolve, 20))
     })
   }
-  async function render(organizationId = 'org-1', canManage = true) {
+  async function render(
+    organizationId = 'org-1',
+    canManage = true,
+    canDelete = (_target: HeldDomain['target']) => canManage,
+  ) {
     act(() =>
       root.render(
         <QueryClientProvider client={client}>
           <MemoryRouter>
-            <CustomDomains key={organizationId} organizationId={organizationId} canManage={canManage} held={held} />
+            <CustomDomains
+              key={organizationId}
+              organizationId={organizationId}
+              canManage={canManage}
+              canDelete={canDelete}
+              held={held}
+            />
           </MemoryRouter>
         </QueryClientProvider>,
       ),
@@ -429,15 +439,77 @@ describe('Custom domains setup', () => {
     { phases: ['superseded'], used: 0 },
     { phases: ['superseded', 'ready'], used: 1 },
   ])('shows the custom domain allowance for $phases', async ({ phases, used }) => {
+    response.used = used
+    response.remaining = 10 - used
     response.domains = phases.map((phase, index) => ({
       ...domain,
       id: `config-${index}`,
       phase: phase as CustomDomain['phase'],
     }))
     await render()
-    expect(document.querySelector('.resource-toolbar')?.textContent).toContain(`${used} / 1 custom domains`)
+    expect(document.querySelector('.resource-toolbar')?.textContent).toContain(`${used} / 10 custom domains`)
     expect(document.body.textContent).not.toContain('Pending setups count toward the limit.')
     expect(document.body.textContent).not.toContain('One custom domain per organization')
+  })
+
+  it('uses server quota even when the cached list contains fewer rows', async () => {
+    api.listCustomDomains.mockResolvedValueOnce({ ...response, used: 10, limit: 10, remaining: 0 })
+    await render()
+    expect(document.querySelector('.resource-toolbar')?.textContent).toContain('10 / 10 custom domains')
+    expect(button('Add custom domain').disabled).toBe(true)
+    await click('Manage app.example.com')
+    expect(button('Delete configuration').disabled).toBe(false)
+  })
+
+  it.each(['success', 'failure'])(
+    'refreshes server quota after creation without delaying DNS on %s',
+    async (outcome) => {
+      const draft: CustomDomain = { ...domain, ready: false, confirmed: false, phase: 'pending_certificate_dns' }
+      const before = { ...response, used: 9, limit: 10, remaining: 1, domains: [] }
+      const after = { ...response, used: 10, limit: 10, remaining: 0, domains: [draft] }
+      let finish: () => void
+      api.listCustomDomains.mockResolvedValueOnce(before).mockImplementationOnce(
+        () =>
+          new Promise((resolve, reject) => {
+            finish = () => (outcome === 'success' ? resolve(after) : reject(new Error('Refresh failed')))
+          }),
+      )
+      api.createCustomDomain.mockResolvedValueOnce(draft)
+      await render()
+      await click('Add custom domain')
+      input('Custom hostname', domain.hostname)
+      await click('Get DNS configuration')
+      expect(api.listCustomDomains).toHaveBeenCalledTimes(2)
+      expect(api.listCustomDomains).toHaveBeenLastCalledWith('org-1')
+      expect(button('Configured, verify').disabled).toBe(false)
+      expect(document.querySelectorAll('[aria-label^="Copy name for"]')).toHaveLength(3)
+      await act(async () => finish())
+      await settle()
+      expect(document.querySelectorAll('[aria-label^="Copy name for"]')).toHaveLength(3)
+      expect(document.querySelector('.resource-toolbar')?.textContent).toContain(
+        outcome === 'success' ? '10 / 10 custom domains' : '9 / 10 custom domains',
+      )
+      expect(button('Add custom domain').disabled).toBe(outcome === 'success')
+      expect(button('Configured, verify').disabled).toBe(false)
+    },
+  )
+
+  it('restores the quota refresh if verification interrupts the post-create list request', async () => {
+    const draft: CustomDomain = { ...domain, ready: false, confirmed: false, phase: 'pending_certificate_dns' }
+    api.listCustomDomains
+      .mockResolvedValueOnce({ ...response, used: 9, limit: 10, remaining: 1, domains: [] })
+      .mockImplementationOnce(() => new Promise(() => {}))
+      .mockResolvedValueOnce({ ...response, used: 10, limit: 10, remaining: 0 })
+    api.createCustomDomain.mockResolvedValueOnce(draft)
+    api.verifyCustomDomain.mockResolvedValueOnce(domain)
+    await render()
+    await click('Add custom domain')
+    input('Custom hostname', domain.hostname)
+    await click('Get DNS configuration')
+    await click('Configured, verify')
+    expect(api.verifyCustomDomain).toHaveBeenCalledWith('org-1', domain.id)
+    expect(document.querySelector('.resource-toolbar')?.textContent).toContain('10 / 10 custom domains')
+    expect(button('Add custom domain').disabled).toBe(true)
   })
 
   it('omits the unavailable subscription banner while retaining configuration access', async () => {
@@ -454,23 +526,46 @@ describe('Custom domains setup', () => {
       state === 'loading' ? new Promise(() => {}) : Promise.reject(new Error('Unavailable')),
     )
     await render()
-    expect(document.querySelector('.resource-toolbar')?.textContent).not.toContain('/ 1 custom domains')
+    expect(document.querySelector('.resource-toolbar')?.textContent).not.toContain('/ 10 custom domains')
   })
 
-  it('opens the add dialog for a free organization but prevents creating', async () => {
+  it('keeps setup available for the tenth draft and blocks new hostnames', async () => {
+    response.used = 10
+    response.remaining = 0
+    response.domains = Array.from({ length: 10 }, (_, i) => ({
+      ...domain,
+      id: 'id-' + i,
+      hostname: 'app' + i + '.example.com',
+      phase: 'pending_certificate_dns' as const,
+      ready: false,
+      confirmed: false,
+    }))
+    await render()
+    expect(button('Add custom domain').disabled).toBe(true)
+    await click('Manage app9.example.com')
+    expect(button('Configured, verify').disabled).toBe(false)
+    expect(button('Delete configuration').disabled).toBe(false)
+  })
+
+  it('opens the add dialog without an eligible plan but prevents creating', async () => {
     response.subscription = 'required'
+    response.limit = 0
+    response.remaining = 0
     await render()
     await click('Add custom domain')
+    expect(document.querySelector('.resource-toolbar')?.textContent).toContain('1 / 0 custom domains')
     input('Custom hostname', 'app.example.com')
     expect(button('Get DNS configuration').disabled).toBe(true)
     expect(api.createCustomDomain).not.toHaveBeenCalled()
   })
 
   it('creates a configuration then displays provider-issued DNS records and retries', async () => {
-    response.domains = []
+    response = { ...response, used: 0, remaining: 10, domains: [] }
     api.createCustomDomain.mockImplementation(async () => {
       response = {
         ...response,
+        used: 1,
+        remaining: 9,
         domains: [
           {
             ...domain,
@@ -488,6 +583,8 @@ describe('Custom domains setup', () => {
     input('Custom hostname', 'app.example.com')
     await click('Get DNS configuration')
     expect(api.createCustomDomain).toHaveBeenCalledWith('org-1', 'app.example.com')
+    expect(api.listCustomDomains).toHaveBeenCalledTimes(2)
+    expect(document.querySelector('.resource-toolbar')?.textContent).toContain('1 / 10 custom domains')
     expect(document.querySelector('[role="dialog"]')?.textContent).toContain('abc.authorize.certificatemanager.goog.')
     await click('Configured, verify')
     expect(api.verifyCustomDomain).toHaveBeenCalledWith('org-1', 'config-1')
@@ -495,8 +592,8 @@ describe('Custom domains setup', () => {
     expect(api.bindDomain).not.toHaveBeenCalled()
   })
 
-  it('keeps the hostname form busy then displays the create response without a stale list refresh', async () => {
-    response.domains = []
+  it('keeps the hostname form busy then displays the create response during a list refresh', async () => {
+    response = { ...response, used: 0, remaining: 10, domains: [] }
     let complete!: (value: CustomDomain) => void
     api.createCustomDomain.mockImplementation(
       () =>
@@ -524,16 +621,19 @@ describe('Custom domains setup', () => {
     expect(document.querySelector('[role="dialog"]')?.textContent).not.toContain(
       'DNS is not checked until you confirm.',
     )
-    expect(api.listCustomDomains).toHaveBeenCalledTimes(1)
+    expect(api.listCustomDomains).toHaveBeenCalledTimes(2)
     expect(api.prepareCustomDomain).not.toHaveBeenCalled()
   })
 
   it.each(['provider_unavailable'])(
     'keeps an incomplete create response with error %s in the hostname form and resumes its draft',
     async (errorCode) => {
-      response.domains = []
+      response = { ...response, used: 0, remaining: 10, domains: [] }
       const draft: CustomDomain = { ...domain, ready: false, confirmed: false, dnsRecords: [], errorCode }
-      api.createCustomDomain.mockResolvedValue(draft)
+      api.createCustomDomain.mockImplementation(async () => {
+        response = { ...response, used: 1, remaining: 9, domains: [draft] }
+        return draft
+      })
       api.prepareCustomDomain.mockResolvedValue({
         ...domain,
         ready: false,
@@ -632,7 +732,7 @@ describe('Custom domains setup', () => {
   )
 
   it('displays all three create response records even when the list still returns no draft', async () => {
-    response.domains = []
+    response = { ...response, used: 0, remaining: 10, domains: [] }
     api.createCustomDomain.mockResolvedValue({ ...domain, ready: false, confirmed: false })
     await render()
     await click('Add custom domain')
@@ -643,7 +743,7 @@ describe('Custom domains setup', () => {
     expect(document.querySelector('[role="dialog"]')?.textContent).not.toContain(
       'DNS is not checked until you confirm.',
     )
-    expect(api.listCustomDomains).toHaveBeenCalledTimes(1)
+    expect(api.listCustomDomains).toHaveBeenCalledTimes(2)
   })
 
   it.each([null, { type: 'box', box: 'box-1', port: 8080 }] satisfies HeldDomain['target'][])(
@@ -966,6 +1066,15 @@ describe('Custom domains setup', () => {
     expect(button('Retry').disabled).toBe(true)
     await act(async () => button('Retry').click())
     expect(api.advanceCustomDomain).not.toHaveBeenCalled()
+  })
+
+  it('disables deletion for an App writer viewing a Box binding', async () => {
+    held = [
+      { hostname: domain.hostname, url: `https://${domain.hostname}`, target: { type: 'box', box: 'box-1', port: 80 } },
+    ]
+    await render('org-1', true, (target) => target?.type !== 'box')
+    await click('Manage app.example.com')
+    expect(button('Delete configuration').disabled).toBe(true)
   })
 
   it('allows explicit deletion after subscription expiry while retaining DNS guidance', async () => {

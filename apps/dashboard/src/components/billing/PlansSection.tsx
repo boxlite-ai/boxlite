@@ -1,4 +1,5 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
+import { isLegacyStarter } from './planBenefits'
 import { PlanComparison } from './PlanComparison'
 import { SubscriptionCancellationAction } from './SubscriptionCancellation'
 import { Button } from '@/components/ui/button'
@@ -83,7 +84,7 @@ export function PlansSection() {
         </div>
       ) : (
         <PlanComparison
-          plans={catalog.data?.filter((plan) => plan.selfServe) ?? []}
+          plans={catalog.data?.filter((plan) => plan.selfServe || isLegacyStarter(plan)) ?? []}
           organizationPlan={subscription.data}
           canManage={canManage}
           trialOffers={trialOffers}

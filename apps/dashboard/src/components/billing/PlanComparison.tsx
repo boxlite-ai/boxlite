@@ -4,7 +4,7 @@ import { Fragment, type CSSProperties, type ReactNode } from 'react'
 import type { OrganizationPlan, Plan, PlanTrialEligibility } from '@/billing-api'
 import { AsciiButton } from '@/components/ascii'
 import { planCardCta } from '@/components/billing/planChange'
-import { PLAN_BENEFITS, PLAN_PRESENTATION, planTierIndex } from '@/components/billing/planBenefits'
+import { isLegacyStarter, PLAN_BENEFITS, PLAN_PRESENTATION, planTierIndex } from '@/components/billing/planBenefits'
 import { BOXLITE_CONTACT_URL, BOXLITE_SUBSCRIPTION_DOCS_URL } from '@/constants/ExternalLinks'
 import { RoutePath } from '@/enums/RoutePath'
 import { generatePath, useNavigate } from 'react-router-dom'
@@ -19,7 +19,7 @@ const currency = (cents: number) =>
     minimumFractionDigits: 0,
     maximumFractionDigits: 2,
   }).format(cents / 100)
-const CELL = 'border-b border-border px-4 py-2.5 text-left align-top font-normal'
+const CELL = 'border-b border-border px-3 py-2.5 text-left align-top font-normal'
 const LABEL = `${CELL} sticky left-0 z-10 bg-background text-muted-foreground`
 
 function UnspecifiedValue() {
@@ -31,6 +31,16 @@ function UnspecifiedValue() {
       <span className="sr-only">Not specified</span>
     </>
   )
+}
+
+function UsageFunding({ plan }: { plan: Plan }) {
+  const tier = planTierIndex(plan.name)
+  if (tier === 0) return 'Usage charged to your wallet'
+  if (tier !== 1 && tier !== 2) return <UnspecifiedValue />
+  const cents = plan.includedQuotaCents
+  if (cents === null) return 'Unlimited'
+  if (!Number.isSafeInteger(cents) || cents < 0) return <UnspecifiedValue />
+  return `${currency(cents)} included quota, then wallet`
 }
 
 function ComparisonRow({ label, children }: { label: string; children: ReactNode }) {
@@ -69,8 +79,29 @@ export function PlanComparison({
         ? plans.find((plan) => planTierIndex(plan.name) === 0 && plan.priceMonthlyCents === 0)?.id
         : undefined
   const currentPriceCents = plans.find((plan) => plan.id === currentId)?.priceMonthlyCents ?? null
-  const columnCount = plans.length + 2
-  const custom = <td className={`${CELL} text-muted-foreground`}>By agreement</td>
+  const columns = [...plans.filter((plan) => !isLegacyStarter(plan)), null, ...plans.filter(isLegacyStarter)]
+  const columnCount = columns.length + 1
+  const customHeader = (
+    <th key="custom" scope="col" className={`${CELL} bg-background`}>
+      <div className="flex flex-col items-start gap-3">
+        <div className="text-em font-medium">Custom</div>
+
+        <a
+          href={BOXLITE_CONTACT_URL}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="inline-flex h-8 items-center justify-center border border-border px-3 text-meta hover:border-border-selected focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        >
+          Book a call ↗
+        </a>
+      </div>
+    </th>
+  )
+  const custom = (
+    <td key="custom" className={`${CELL} text-muted-foreground`}>
+      By agreement
+    </td>
+  )
   const durations = new Map<string, string | null>()
   for (const offer of trialOffers ?? []) {
     const duration = trialDuration(offer)
@@ -112,29 +143,34 @@ export function PlanComparison({
       >
         <table
           className="plan-comparison-table w-full table-fixed border-separate border-spacing-0 font-sans text-body"
-          style={{ '--plan-table-width': `${144 + (columnCount - 1) * 210}px` } as CSSProperties}
+          style={{ '--plan-table-width': `${180 + (columnCount - 1) * 188}px` } as CSSProperties}
         >
           <caption className="sr-only">Compare plan prices, resource limits and benefits</caption>
           <colgroup>
-            <col className="w-[144px] sm:w-1/5" />
-            {plans.map((plan) => (
-              <col key={plan.id} className={plan.id === currentId ? 'bg-muted/40' : undefined} />
-            ))}
-            <col />
+            <col className="w-[128px] sm:w-[180px]" />
+            {columns.map((plan) =>
+              !plan ? (
+                <col key="custom" />
+              ) : (
+                <col key={plan.id} className={plan.id === currentId ? 'bg-muted/40' : undefined} />
+              ),
+            )}
           </colgroup>
           <thead className="sticky top-0 z-20 bg-background">
             <tr>
               <th scope="col" className={`${LABEL} z-30 align-bottom`}>
                 <span className="sr-only">Plan features</span>
               </th>
-              {plans.map((plan) => {
+              {columns.map((plan) => {
+                if (!plan) return customHeader
+                const legacy = isLegacyStarter(plan)
                 const index = planTierIndex(plan.name)
                 const presentation = PLAN_PRESENTATION[index]
-                const trialDuration = durations.get(plan.name)
-                const priceMatches = !presentation || plan.priceMonthlyCents === presentation.priceCents
+                const trialDuration = !legacy && durations.get(plan.name)
+                const priceMatches = legacy || !presentation || plan.priceMonthlyCents === presentation.priceCents
                 const cta =
                   plan.id === currentId
-                    ? { label: 'Current plan', disabled: true }
+                    ? { kind: 'current' as const, label: 'Current plan', disabled: true }
                     : planCardCta({ plan, organizationPlan, currentPriceCents })
                 return (
                   <th
@@ -144,15 +180,15 @@ export function PlanComparison({
                   >
                     <div className="flex flex-col items-start gap-3">
                       <div className="flex w-full items-baseline justify-between gap-3 whitespace-nowrap text-em font-medium text-foreground">
-                        <span>{presentation?.name ?? plan.name}</span>
+                        <span>{legacy ? 'Starter (legacy)' : (presentation?.name ?? plan.name)}</span>
                         {index !== 0 && (
                           <span className="font-mono text-em font-normal text-foreground">
                             {plan.priceMonthlyCents == null ? 'Custom' : currency(plan.priceMonthlyCents)}
                           </span>
                         )}
                       </div>
-                      <div className="flex w-full items-center gap-1.5">
-                        {!priceMatches && canManage && !cta.disabled ? (
+                      <div className="flex min-h-8 w-full items-center gap-1.5">
+                        {cta.kind === 'retired' ? null : !priceMatches && canManage && !cta.disabled ? (
                           <a
                             href={BOXLITE_CONTACT_URL}
                             target="_blank"
@@ -163,7 +199,7 @@ export function PlanComparison({
                           </a>
                         ) : (
                           <AsciiButton
-                            className="h-8 w-auto px-3"
+                            className="h-8 w-auto px-2"
                             variant={cta.disabled ? 'quiet' : 'secondary'}
                             disabled={!canManage || cta.disabled}
                             data-console-action="select_plan"
@@ -187,20 +223,6 @@ export function PlanComparison({
                   </th>
                 )
               })}
-              <th scope="col" className={`${CELL} bg-background`}>
-                <div className="flex flex-col items-start gap-3">
-                  <div className="text-em font-medium">Custom</div>
-
-                  <a
-                    href={BOXLITE_CONTACT_URL}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex h-8 items-center justify-center border border-border px-3 text-meta hover:border-border-selected focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                  >
-                    Book a call ↗
-                  </a>
-                </div>
-              </th>
             </tr>
           </thead>
           <tbody>
@@ -213,15 +235,19 @@ export function PlanComparison({
               </th>
             </tr>
             <ComparisonRow label="Usage funding">
-              {plans.map((plan) => (
-                <td key={plan.id} className={CELL}>
-                  {planTierIndex(plan.name) === 0 ? 'Usage charged to your wallet' : <UnspecifiedValue />}
-                </td>
-              ))}
-              {custom}
+              {columns.map((plan) =>
+                !plan ? (
+                  custom
+                ) : (
+                  <td key={plan.id} className={`${CELL} text-balance tracking-tight`}>
+                    <UsageFunding plan={plan} />
+                  </td>
+                ),
+              )}
             </ComparisonRow>
             <ComparisonRow label="Included usage value">
-              {plans.map((plan) => {
+              {columns.map((plan) => {
+                if (!plan) return custom
                 const includedCents = plan.includedQuotaCents
                 return (
                   <td key={plan.id} className={CELL}>
@@ -235,10 +261,10 @@ export function PlanComparison({
                   </td>
                 )
               })}
-              {custom}
             </ComparisonRow>
             <ComparisonRow label="Usage per dollar">
-              {plans.map((plan) => {
+              {columns.map((plan) => {
+                if (!plan) return custom
                 const value = subscriptionValue(plan)
                 return (
                   <td key={plan.id} className={CELL}>
@@ -246,15 +272,19 @@ export function PlanComparison({
                   </td>
                 )
               })}
-              {custom}
             </ComparisonRow>
             <ComparisonRow label="Trial eligibility">
-              {plans.map((plan) => (
-                <td key={plan.id} className={CELL}>
-                  {trialDetails(plan.name)}
-                </td>
-              ))}
-              <td className={`${CELL} text-muted-foreground`}>{trialDetails('Enterprise')}</td>
+              {columns.map((plan) =>
+                !plan ? (
+                  <td key="custom" className={`${CELL} text-muted-foreground`}>
+                    {trialDetails('Enterprise')}
+                  </td>
+                ) : (
+                  <td key={plan.id} className={CELL}>
+                    {isLegacyStarter(plan) ? 'Not eligible' : trialDetails(plan.name)}
+                  </td>
+                ),
+              )}
             </ComparisonRow>
             {PLAN_BENEFITS.map((group) => (
               <Fragment key={group.title}>
@@ -268,12 +298,17 @@ export function PlanComparison({
                 </tr>
                 {group.rows.map((row) => (
                   <ComparisonRow key={row.label} label={row.label}>
-                    {plans.map((plan) => (
-                      <td key={plan.id} className={CELL}>
-                        {row.values[planTierIndex(plan.name)] ?? <UnspecifiedValue />}
-                      </td>
-                    ))}
-                    {custom}
+                    {columns.map((plan) =>
+                      !plan ? (
+                        custom
+                      ) : (
+                        <td key={plan.id} className={CELL}>
+                          {(isLegacyStarter(plan) && row.legacy
+                            ? row.legacy
+                            : row.values[planTierIndex(plan.name)]) ?? <UnspecifiedValue />}
+                        </td>
+                      ),
+                    )}
                   </ComparisonRow>
                 ))}
               </Fragment>

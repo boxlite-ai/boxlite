@@ -313,7 +313,6 @@ export function WelcomeDialog() {
   )
 }
 
-/** Billing's display name for a catalog plan, so "Go" reads as "Starter" as it does on the Plans page. */
 function planLabel(name: string) {
   return PLAN_PRESENTATION[planTierIndex(name)]?.name ?? name
 }
