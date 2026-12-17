@@ -20,6 +20,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"runtime"
 	"runtime/debug"
@@ -177,20 +178,24 @@ type DNSZone struct {
 // GvproxyConfig is the bridge startup wire object. Network settings mirror
 // Rust's GvproxyConfig.
 type GvproxyConfig struct {
-	SocketPath       string         `json:"socket_path"`
-	Subnet           string         `json:"subnet"`
-	GatewayIP        string         `json:"gateway_ip"`
-	GatewayMac       string         `json:"gateway_mac"`
-	GuestIP          string         `json:"guest_ip"`
-	HostIP           string         `json:"host_ip"`
-	GuestMac         string         `json:"guest_mac"`
-	MTU              uint16         `json:"mtu"`
-	DNSZones         []DNSZone      `json:"dns_zones"`
-	DNSSearchDomains []string       `json:"dns_search_domains"`
-	Debug            bool           `json:"debug"`
-	CaptureFile      *string        `json:"capture_file,omitempty"`
-	AllowNet         []string       `json:"allow_net,omitempty"`
-	DenyNet          []string       `json:"-"`
+	SocketPath       string      `json:"socket_path"`
+	Subnet           string      `json:"subnet"`
+	GatewayIP        string      `json:"gateway_ip"`
+	GatewayMac       string      `json:"gateway_mac"`
+	GuestIP          string      `json:"guest_ip"`
+	HostIP           string      `json:"host_ip"`
+	GuestMac         string      `json:"guest_mac"`
+	MTU              uint16      `json:"mtu"`
+	DNSZones         []DNSZone   `json:"dns_zones"`
+	DNSSearchDomains []string    `json:"dns_search_domains"`
+	Debug            bool        `json:"debug"`
+	CaptureFile      *string     `json:"capture_file,omitempty"`
+	AllowNet         []string    `json:"allow_net,omitempty"`
+	DenyNet          []string    `json:"-"`
+	CloudScope       *cloudScope `json:"cloud_scope,omitempty"`
+	IPv6             *linkLaunch `json:"ipv6_link,omitempty"`
+	guard            platformGuard
+	cloudResolvers   []netip.AddrPort
 	OutboundDisabled bool           `json:"outbound_disabled,omitempty"`
 	Secrets          []SecretConfig `json:"secrets,omitempty"`
 	CACertPEM        string         `json:"ca_cert_pem,omitempty"`
@@ -255,6 +260,7 @@ func buildTapConfig(config GvproxyConfig, protocol types.Protocol) *types.Config
 	}
 
 	return &types.Configuration{
+		Delivery:          &deliveryGate{},
 		Debug:             config.Debug,
 		MTU:               int(config.MTU),
 		Subnet:            config.Subnet,
@@ -434,7 +440,7 @@ func gvproxy_create(configJSON *C.char, errOut **C.char) C.longlong {
 
 	// Start virtual network in goroutine
 	go func() {
-		vn, err := virtualnetwork.New(tapConfig)
+		vn, egress, err := openNetwork(ctx, config, tapConfig, egressTransport{})
 		if err != nil {
 			logrus.WithFields(logrus.Fields{"error": err, "id": id}).Error("Failed to create virtual network")
 			initErr <- err
@@ -445,7 +451,7 @@ func gvproxy_create(configJSON *C.char, errOut **C.char) C.longlong {
 		if config.OutboundDisabled {
 			mode = "disabled"
 		}
-		policy, err := newOutboundPolicyController(vn, tapConfig, config.GuestIP, instance.ca, instance.secretMatcher, outboundPolicy{Mode: mode, AllowNet: config.AllowNet, DenyNet: config.DenyNet}, egressTransport{})
+		policy, err := newOutboundPolicyController(vn, tapConfig, config.GuestIP, instance.ca, instance.secretMatcher, outboundPolicy{Mode: mode, AllowNet: config.AllowNet, DenyNet: config.DenyNet}, egress)
 		if err != nil {
 			initErr <- fmt.Errorf("initialize outbound policy: %w", err)
 			return
@@ -479,6 +485,7 @@ func gvproxy_create(configJSON *C.char, errOut **C.char) C.longlong {
 					mux := http.NewServeMux()
 					mux.Handle("/", controlMux(vn.ServicesMux(), vn.DialContextTCP))
 					mux.Handle("/network/outbound", policy)
+					mux.Handle("/network/guest-link", egress.link)
 					if sErr := http.Serve(l, mux); sErr != nil && ctx.Err() == nil {
 						logrus.WithError(sErr).Error("gvproxy services HTTP server exited")
 					}

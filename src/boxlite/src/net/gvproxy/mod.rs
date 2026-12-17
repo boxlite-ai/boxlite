@@ -32,6 +32,7 @@ mod config;
 mod ffi;
 #[cfg(feature = "gvproxy")]
 mod instance;
+pub(crate) mod link;
 #[cfg(feature = "gvproxy")]
 mod logging;
 mod services;

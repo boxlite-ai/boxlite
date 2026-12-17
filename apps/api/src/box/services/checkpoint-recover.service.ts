@@ -12,7 +12,12 @@ import { OrganizationBoxLimitsService } from '../../organization/services/organi
 import { ImageAdmissionService } from '../../image/services/image-admission.service'
 import { upstreamRefOf } from '../../image/utils/image-ref.util'
 import { Box } from '../entities/box.entity'
-import { outboundJobFields, requiresExtendedOutbound, supportsExtendedOutbound } from '../utils/extended-outbound'
+import {
+  outboundJobFields,
+  placement,
+  requiresExtendedOutbound,
+  supportsExtendedOutbound,
+} from '../utils/extended-outbound'
 import { memoryGiBOf, memoryMibOf } from '../utils/memory-allocation'
 import { BoxCheckpointState } from '../entities/box-checkpoint-state.entity'
 import { Runner } from '../entities/runner.entity'
@@ -62,7 +67,7 @@ export class CheckpointRecoverService {
       regions: [selected.environment.region],
       boxClass: selected.environment.class,
       requiresPrivileged: selected.environment.privileged,
-      ...(requiresExtendedOutbound(selected.environment) && { requiresExtendedOutbound: true }),
+      ...placement(selected.environment),
       ...(selected.kind === 'full' ? { requiredCapability: 'memory_checkpoint' } : {}),
     })
     if (runner.apiVersion !== '2') throw new ConflictException('Checkpoint creation requires a v2 runner')
@@ -141,7 +146,7 @@ export class CheckpointRecoverService {
       !runner ||
       runner.state !== RunnerState.READY ||
       runner.apiVersion !== '2' ||
-      (requiresExtendedOutbound(env) && (!supportsExtendedOutbound(runner) || checkpoint.kind === 'full')) ||
+      (requiresExtendedOutbound(env) && (!supportsExtendedOutbound(runner, env) || checkpoint.kind === 'full')) ||
       runner.draining ||
       runner.unschedulable ||
       (checkpoint.kind === 'full' && !runner.capabilities?.includes('memory_checkpoint')) ||

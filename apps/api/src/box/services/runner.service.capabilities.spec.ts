@@ -63,6 +63,24 @@ describe('RunnerService.findAvailableRunners capability filtering', () => {
     ])
   })
 
+  it('filters native IPv6 before the score limit and distinguishes cached IPv4 candidates', async () => {
+    const v4 = Array.from({ length: 11 }, (_, i) => ({
+      ...capable,
+      id: String(i),
+      apiVersion: '2',
+      availabilityScore: 99,
+      capabilities: ['extended-outbound'],
+    }))
+    const dual = { ...capable, id: 'dual', apiVersion: '2', capabilities: ['extended-outbound', 'extended_dual_stack'] }
+    const service = serviceWithRunners([...v4, dual])
+    const params = { availabilityScoreThreshold: 1, requiresExtendedOutbound: true }
+    expect(await service.findAvailableRunners(params)).toHaveLength(10)
+    await expect(service.findAvailableRunners({ ...params, requiresNativeIPv6: true })).resolves.toEqual([dual])
+    await expect(
+      serviceWithRunners(v4).getRandomAvailableRunner({ ...params, requiresNativeIPv6: true }),
+    ).rejects.toThrow('IPv6')
+  })
+
   it('keeps runners regardless of capability when none is required', async () => {
     const service = serviceWithRunners([capable, unrelated, undeclared])
     await expect(service.findAvailableRunners({ availabilityScoreThreshold: 1 })).resolves.toEqual([

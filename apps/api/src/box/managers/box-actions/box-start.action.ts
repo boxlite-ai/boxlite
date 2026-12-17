@@ -198,7 +198,8 @@ export class BoxStartAction extends BoxAction {
       throw error
     }
     if (requiresExtendedOutbound(dispatchBox)) {
-      if (!supportsExtendedOutbound(runner)) throw new Error('Extended outbound policy requires a capable v2 runner')
+      if (!supportsExtendedOutbound(runner, dispatchBox))
+        throw new Error('Extended outbound policy requires a capable v2 runner')
       await runnerAdapter.startBox(dispatchBox.id, dispatchBox.authToken, metadata, undefined, dispatchBox)
     } else {
       await runnerAdapter.startBox(dispatchBox.id, dispatchBox.authToken, metadata)

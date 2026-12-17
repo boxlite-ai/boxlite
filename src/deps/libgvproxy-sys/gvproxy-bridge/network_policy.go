@@ -62,9 +62,11 @@ func (cfg *GvproxyConfig) UnmarshalJSON(data []byte) error {
 }
 
 type egressTransport struct {
-	resolve resolveFunc
-	dial    dialFunc
-	connect connectFunc
+	link          *guestLink
+	resolveFamily familyResolver
+	resolve       resolveFunc
+	dial          dialFunc
+	connect       connectFunc
 }
 
 type nicOperations interface {
@@ -125,6 +127,9 @@ func (p *outboundPolicyController) newDialer(filter *AllowNetFilter) (*egressDia
 	}
 	if p.transport.dial != nil {
 		dialer.dial = p.transport.dial
+	}
+	if p.transport.resolveFamily != nil {
+		dialer.resolveFamily = p.transport.resolveFamily
 	}
 	dialer.connect = p.transport.connect
 	return dialer, nil

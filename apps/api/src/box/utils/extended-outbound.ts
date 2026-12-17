@@ -1,7 +1,10 @@
+import { nativeIPv6Rule } from './network-validation.util'
 import type { Job } from '../entities/job.entity'
 import type { Runner } from '../entities/runner.entity'
 
 export const EXTENDED_OUTBOUND = 'extended-outbound'
+
+export const DUAL_STACK = 'extended_dual_stack'
 
 type NetworkFields = {
   outboundEnabled?: boolean
@@ -23,6 +26,15 @@ export function extendedRequest(box: NetworkFields): boolean {
   return storedDenies(box.outboundAllowNet, box.outboundDenyNet) !== null || (box.outboundAllowNet?.length ?? 0) > 10
 }
 
+export function needsIPv6(box: NetworkFields): boolean {
+  return !!(box.outboundAllowNet?.some(nativeIPv6Rule) || box.outboundDenyNet?.some(nativeIPv6Rule))
+}
+
+export function placement(box: NetworkFields): { requiresExtendedOutbound?: boolean; requiresNativeIPv6?: boolean } {
+  if (!requiresExtendedOutbound(box)) return {}
+  return { requiresExtendedOutbound: true, ...(needsIPv6(box) && { requiresNativeIPv6: true }) }
+}
+
 export function outboundJobFields(box: NetworkFields) {
   if (!requiresExtendedOutbound(box)) return {}
   return {
@@ -34,18 +46,42 @@ export function outboundJobFields(box: NetworkFields) {
   }
 }
 
-export function supportsExtendedOutbound(runner: Pick<Runner, 'apiVersion' | 'capabilities'>): boolean {
-  return runner.apiVersion === '2' && !!runner.capabilities?.includes(EXTENDED_OUTBOUND)
+export function supportsExtendedOutbound(
+  runner: Pick<Runner, 'apiVersion' | 'capabilities'>,
+  box?: NetworkFields,
+): boolean {
+  return (
+    runner.apiVersion === '2' &&
+    !!runner.capabilities?.includes(EXTENDED_OUTBOUND) &&
+    (!box || !needsIPv6(box) || runner.capabilities.includes(DUAL_STACK))
+  )
+}
+
+function jobOutbound(job: Pick<Job, 'payload'>) {
+  if (!job.payload) return undefined
+  try {
+    return JSON.parse(job.payload)?.outbound
+  } catch {
+    // Other job types may store plain text.
+    return undefined
+  }
 }
 
 export function hasExtendedOutbound(job: Pick<Job, 'payload'>): boolean {
-  if (!job.payload) return false
-  try {
-    return JSON.parse(job.payload)?.outbound != null
-  } catch {
-    // Other job types may store plain text.
-    return false
+  return jobOutbound(job) != null
+}
+
+export function claimableOutbound(job: Pick<Job, 'payload'>, capabilities: string[]): boolean {
+  const policy = jobOutbound(job)
+  if (policy == null) return true
+  if (!capabilities.includes(EXTENDED_OUTBOUND) || typeof policy !== 'object' || Array.isArray(policy)) return false
+  for (const rules of [policy.allow_net, policy.deny_net]) {
+    if (rules != null && (!Array.isArray(rules) || rules.some((rule) => typeof rule !== 'string'))) return false
   }
+  return (
+    capabilities.includes(DUAL_STACK) ||
+    !needsIPv6({ outboundAllowNet: policy.allow_net, outboundDenyNet: policy.deny_net })
+  )
 }
 
 // Only pass column expressions supplied by TypeORM or literal SQL here.

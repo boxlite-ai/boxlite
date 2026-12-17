@@ -15,7 +15,7 @@ import {
   NotFoundException,
   Optional,
 } from '@nestjs/common'
-import { supportsExtendedOutbound } from '../utils/extended-outbound'
+import { DUAL_STACK, supportsExtendedOutbound } from '../utils/extended-outbound'
 import { InjectRepository } from '@nestjs/typeorm'
 import { Cron, CronExpression } from '@nestjs/schedule'
 import { randomUUID } from 'crypto'
@@ -76,6 +76,7 @@ export class GetRunnerParams {
   requiresPrivileged?: boolean
   requiredCapability?: string
   requiresExtendedOutbound?: boolean
+  requiresNativeIPv6?: boolean
 }
 
 @Injectable()
@@ -421,6 +422,8 @@ export class RunnerService {
       const eligible = candidates.filter(
         (runner) =>
           (!params.requiresExtendedOutbound || supportsExtendedOutbound(runner)) &&
+          (!params.requiresNativeIPv6 ||
+            (supportsExtendedOutbound(runner) && runner.capabilities?.includes(DUAL_STACK))) &&
           (requiredCapability === undefined || runner.capabilities?.includes(requiredCapability)),
       )
       if (requiredCapability !== undefined && eligible.length === 0 && candidates.length > 0) {
@@ -987,7 +990,9 @@ export class RunnerService {
     const availableRunners = await this.findAvailableRunners(params)
 
     if (availableRunners.length === 0) {
-      throw new BadRequestError(NO_AVAILABLE_RUNNERS)
+      throw new BadRequestError(
+        params.requiresNativeIPv6 ? 'No available v2 runner with native IPv6 support' : NO_AVAILABLE_RUNNERS,
+      )
     }
 
     const candidates = availableRunners.sort((a, b) => (a.id < b.id ? -1 : 1))

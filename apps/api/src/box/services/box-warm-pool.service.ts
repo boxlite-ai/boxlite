@@ -37,7 +37,10 @@ import {
 import { LogExecution } from '../../common/decorators/log-execution.decorator'
 import { WithInstrumentation } from '../../common/decorators/otel.decorator'
 
+import { EXTENDED_OUTBOUND, DUAL_STACK, needsIPv6 } from '../utils/extended-outbound'
+
 export type FetchWarmPoolBoxParams = {
+  outbound?: { outboundAllowNet?: string[] | null; outboundDenyNet?: string[] | null }
   image: string
   target: string
   class: BoxClass
@@ -118,6 +121,16 @@ export class BoxWarmPoolService {
       // subquery, which a find-options where cannot express.
       for (const [column, value] of Object.entries(warmPoolBoxWhere(spec))) {
         queryBuilder.andWhere(`box.${column} = :${column}`, { [column]: value })
+      }
+
+      if (params.outbound) {
+        const caps = needsIPv6(params.outbound) ? [EXTENDED_OUTBOUND, DUAL_STACK] : [EXTENDED_OUTBOUND]
+        const capable = this.runnerRepository
+          .createQueryBuilder('source')
+          .select('source.id')
+          .where('source.apiVersion = :version')
+          .andWhere('source.capabilities @> :caps')
+        queryBuilder.andWhere(`box.runnerId IN (${capable.getQuery()})`, { version: '2', caps: JSON.stringify(caps) })
       }
 
       const candidateLimit = this.configService.getOrThrow<number>('warmPool.candidateLimit')

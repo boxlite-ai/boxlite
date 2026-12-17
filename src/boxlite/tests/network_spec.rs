@@ -1130,3 +1130,40 @@ async fn disabled_network_cannot_reach_host_virtual_ip() {
     server.join().unwrap();
     litebox.stop().await.unwrap();
 }
+
+#[tokio::test]
+async fn dual_stack_guest_configures_route_before_container_start() {
+    if std::env::var("BOXLITE_GUEST_DUAL_STACK").as_deref() != Ok("1") {
+        return;
+    }
+    let home = boxlite_test_utils::home::PerTestBoxHome::new();
+    let runtime = BoxliteRuntime::new(BoxliteOptions {
+        home_dir: home.path.clone(),
+        image_registries: common::test_registries(),
+        ..Default::default()
+    })
+    .unwrap();
+    let bx = runtime
+        .create(
+            BoxOptions {
+                deny_net: Some(vec!["[2606:4700:4700::1111]:443".into()]),
+                ..common::alpine_opts()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    bx.start().await.unwrap();
+    let output = run_stdout(
+        &bx,
+        "sh",
+        &["-c", "ip -6 addr show dev eth0 && ip -6 route"],
+    )
+    .await;
+    assert!(output.contains("fd12:3456:789a:1::2/64"), "{output}");
+    assert!(
+        output.contains("default via fd12:3456:789a:1::1"),
+        "{output}"
+    );
+    bx.stop().await.unwrap();
+}

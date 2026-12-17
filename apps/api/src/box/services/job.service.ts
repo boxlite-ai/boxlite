@@ -16,7 +16,12 @@ import { JobConflictError } from '../errors/job-conflict.error'
 import { BoxConflictError } from '../errors/box-conflict.error'
 import { InjectRepository } from '@nestjs/typeorm'
 import { Repository, LessThan, MoreThan, In, EntityManager, Raw } from 'typeorm'
-import { EXTENDED_OUTBOUND, extendedOutboundSql, hasExtendedOutbound } from '../utils/extended-outbound'
+import {
+  claimableOutbound,
+  EXTENDED_OUTBOUND,
+  extendedOutboundSql,
+  hasExtendedOutbound,
+} from '../utils/extended-outbound'
 import { Box } from '../entities/box.entity'
 import { Job } from '../entities/job.entity'
 import { JobDto, JobStatus, JobType, ResourceType } from '../dto/job.dto'
@@ -1181,9 +1186,7 @@ export class JobService implements OnModuleDestroy {
         } mount-options job(s) stay pending`,
       )
     }
-    const eligibleJobs = declaredCapabilities.includes(EXTENDED_OUTBOUND)
-      ? mountEligible
-      : mountEligible.filter((job) => !hasExtendedOutbound(job))
+    const eligibleJobs = mountEligible.filter((job) => claimableOutbound(job, declaredCapabilities))
     const claimableJobs = eligibleJobs.slice(0, limit)
     if (claimableJobs.length === 0) {
       return []

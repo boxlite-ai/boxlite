@@ -25,7 +25,6 @@ import (
 	"time"
 
 	"github.com/containers/gvisor-tap-vsock/pkg/types"
-	"github.com/containers/gvisor-tap-vsock/pkg/virtualnetwork"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/checksum"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
@@ -117,11 +116,11 @@ func startNetworkWithSeams(t *testing.T, cfg GvproxyConfig, seams networkSeams) 
 	// still sees 198.51.100.9.
 	tapConfig.NAT[unlistedIP] = "127.0.0.1"
 
-	vn, err := virtualnetwork.New(tapConfig)
+	vn, transport, err := openNetwork(t.Context(), cfg, tapConfig, egressTransport{resolve: seams.resolve, dial: seams.dial, connect: seams.connect})
 	if err != nil {
 		t.Fatalf("virtualnetwork.New: %v", err)
 	}
-	policy, err := newOutboundPolicyController(vn, tapConfig, cfg.GuestIP, seams.ca, seams.secretMatcher, outboundPolicy{Mode: "enabled", AllowNet: cfg.AllowNet, DenyNet: cfg.DenyNet}, egressTransport{resolve: seams.resolve, dial: seams.dial, connect: seams.connect})
+	policy, err := newOutboundPolicyController(vn, tapConfig, cfg.GuestIP, seams.ca, seams.secretMatcher, outboundPolicy{Mode: "enabled", AllowNet: cfg.AllowNet, DenyNet: cfg.DenyNet}, transport)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -1,0 +1,566 @@
+diff --git a/pkg/services/dns/dns.go b/pkg/services/dns/dns.go
+index 92b00da..949e7c0 100644
+--- a/pkg/services/dns/dns.go
++++ b/pkg/services/dns/dns.go
+@@ -10,2 +10,3 @@ import (
+ 	"sync"
++	"time"
+
+@@ -16,3 +17,11 @@ import (
+
++// Resolver provides upstream answers for a registered DNS service.
++type Resolver interface {
++	ResolveDNS(context.Context, dns.Question) ([]dns.RR, int)
++}
++
+ type dnsHandler struct {
++	ctx       context.Context
++	resolver  Resolver
++	allowAAAA func() bool
+ 	zones     []types.Zone
+@@ -94,2 +103,18 @@ func (h *dnsHandler) addAnswers(m *dns.Msg) {
+ 		}
++		if q.Qtype == dns.TypeAAAA && (h.allowAAAA == nil || !h.allowAAAA()) {
++			continue
++		}
++
++		if h.resolver != nil {
++			switch q.Qtype {
++			case dns.TypeA, dns.TypeAAAA, dns.TypeCNAME, dns.TypeMX, dns.TypeNS, dns.TypeSRV, dns.TypeTXT:
++				answers, rcode := h.resolver.ResolveDNS(h.ctx, q)
++				m.Answer = append(m.Answer, answers...)
++				m.Rcode = rcode
++				if rcode != dns.RcodeSuccess {
++					return
++				}
++			}
++			continue
++		}
+
+@@ -119,2 +144,18 @@ func (h *dnsHandler) addAnswers(m *dns.Msg) {
+ 			}
++		case dns.TypeAAAA:
++			ctx, cancel := context.WithTimeout(h.ctx, 4*time.Second)
++			ips, err := resolver.LookupIP(ctx, "ip6", q.Name)
++			cancel()
++			if err != nil {
++				m.Rcode = dns.RcodeServerFailure
++				return
++			}
++			for _, ip := range ips {
++				if ip.To4() == nil && ip.To16() != nil {
++					m.Answer = append(m.Answer, &dns.AAAA{
++						Hdr:  dns.RR_Header{Name: q.Name, Rrtype: dns.TypeAAAA, Class: dns.ClassINET},
++						AAAA: ip,
++					})
++				}
++			}
+ 		case dns.TypeCNAME:
+@@ -215,3 +256,7 @@ type Server struct {
+ func New(udpConn net.PacketConn, tcpLn net.Listener, zones []types.Zone) (*Server, error) {
+-	handler := &dnsHandler{zones: zones}
++	return NewWithResolver(context.Background(), udpConn, tcpLn, zones, nil, nil)
++}
++
++func NewWithResolver(ctx context.Context, udpConn net.PacketConn, tcpLn net.Listener, zones []types.Zone, resolver Resolver, allowAAAA func() bool) (*Server, error) {
++	handler := &dnsHandler{ctx: ctx, resolver: resolver, zones: zones, allowAAAA: allowAAAA}
+ 	return &Server{udpConn: udpConn, tcpLn: tcpLn, handler: handler}, nil
+diff --git a/pkg/tap/link.go b/pkg/tap/link.go
+index 3735945..203be6b 100644
+--- a/pkg/tap/link.go
++++ b/pkg/tap/link.go
+@@ -120,3 +120,3 @@ func (e *LinkEndpoint) writePacket(r stack.RouteInfo, protocol tcpip.NetworkProt
+ 	h := header.ARP(pkt.NetworkHeader().Slice())
+-	if h.IsValid() &&
++	if protocol == header.ARPProtocolNumber && h.IsValid() &&
+ 		h.Op() == header.ARPReply {
+diff --git a/pkg/tap/switch.go b/pkg/tap/switch.go
+index 3b02fd7..dc08b43 100644
+--- a/pkg/tap/switch.go
++++ b/pkg/tap/switch.go
+@@ -47,2 +47,3 @@ type Switch struct {
+
++	Delivery  types.DeliveryGate
+ 	writeLock sync.Mutex
+@@ -50,2 +51,15 @@ type Switch struct {
+ 	gateway VirtualDevice
++
++	ipv6Addresses  []ipv6GatewayAddress
++	allowIPv6      func() bool
++	allowIPv6Data  func() bool
++	ipv6Guest      tcpip.Address
++	ipv6GuestMAC   tcpip.LinkAddress
++	ipv6GuestLocal tcpip.Address
++}
++
++type ipv6GatewayAddress struct {
++	address       tcpip.Address
++	prefix        tcpip.Subnet
++	solicitedNode tcpip.Address
+ }
+@@ -75,2 +89,19 @@ func (e *Switch) Connect(ep VirtualDevice) {
+
++// ConfigureIPv6 sets the link addresses and admission policy before accepting peers.
++func (e *Switch) ConfigureIPv6(addresses []tcpip.AddressWithPrefix, link *types.IPv6Link) {
++	for _, address := range addresses {
++		e.ipv6Addresses = append(e.ipv6Addresses, ipv6GatewayAddress{
++			address: address.Address, prefix: address.Subnet(),
++			solicitedNode: header.SolicitedNodeAddr(address.Address),
++		})
++	}
++	e.allowIPv6 = link.AllowTraffic
++	if link.Guest.IsValid() {
++		e.ipv6Guest = tcpip.AddrFrom16(link.Guest.As16())
++		e.ipv6GuestMAC = tcpip.LinkAddress(link.GuestMAC)
++		e.ipv6GuestLocal = header.LinkLocalAddr(e.ipv6GuestMAC)
++		e.allowIPv6Data = link.AllowData
++	}
++}
++
+ func (e *Switch) DeliverNetworkPacket(_ tcpip.NetworkProtocolNumber, pkt *stack.PacketBuffer) {
+@@ -107,2 +138,6 @@ func (e *Switch) connect(conn protocolConn) (int, bool) {
+
++	if e.ipv6Guest.Len() != 0 && len(e.conns) != 0 {
++		return 0, true
++	}
++
+ 	id := e.nextConnID
+@@ -119,2 +154,6 @@ func (e *Switch) tx(pkt *stack.PacketBuffer) error {
+ func (e *Switch) txPkt(pkt *stack.PacketBuffer) error {
++	var admit func() bool
++	if e.Delivery != nil {
++		admit = e.Delivery.Capture()
++	}
+ 	e.writeLock.Lock()
+@@ -125,3 +164,5 @@ func (e *Switch) txPkt(pkt *stack.PacketBuffer) error {
+
+-	buf := pkt.ToView().AsSlice()
++	view := pkt.ToView()
++	defer view.Release()
++	buf := view.AsSlice()
+ 	eth := header.Ethernet(buf)
+@@ -129,2 +170,3 @@ func (e *Switch) txPkt(pkt *stack.PacketBuffer) error {
+ 	src := eth.SourceAddress()
++	ipv6 := e.allowIPv6 != nil && eth.Type() == header.IPv6ProtocolNumber
+
+@@ -134,3 +176,3 @@ func (e *Switch) txPkt(pkt *stack.PacketBuffer) error {
+ 	}
+-	if dst == header.EthernetBroadcastAddress {
++	if dst == header.EthernetBroadcastAddress || (ipv6 && dst[:2] == "\x33\x33") {
+ 		e.camLock.RLock()
+@@ -146,3 +188,3 @@ func (e *Switch) txPkt(pkt *stack.PacketBuffer) error {
+
+-			err := e.txBuf(id, conn, buf)
++			sent, err := e.txBuf(id, conn, buf, ipv6, admit)
+ 			if err != nil {
+@@ -151,3 +193,5 @@ func (e *Switch) txPkt(pkt *stack.PacketBuffer) error {
+
+-			atomic.AddUint64(&e.Sent, uint64(size))
++			if sent {
++				atomic.AddUint64(&e.Sent, uint64(size))
++			}
+ 		}
+@@ -162,3 +206,3 @@ func (e *Switch) txPkt(pkt *stack.PacketBuffer) error {
+ 		conn := e.conns[id]
+-		err := e.txBuf(id, conn, buf)
++		sent, err := e.txBuf(id, conn, buf, ipv6, admit)
+ 		if err != nil {
+@@ -166,3 +210,5 @@ func (e *Switch) txPkt(pkt *stack.PacketBuffer) error {
+ 		}
+-		atomic.AddUint64(&e.Sent, uint64(size))
++		if sent {
++			atomic.AddUint64(&e.Sent, uint64(size))
++		}
+ 	}
+@@ -171,3 +217,21 @@ func (e *Switch) txPkt(pkt *stack.PacketBuffer) error {
+
+-func (e *Switch) txBuf(id int, conn protocolConn, buf []byte) error {
++func (e *Switch) txBuf(id int, conn protocolConn, buf []byte, ipv6 bool, admit func() bool) (bool, error) {
++	var bootstrap bool
++	if ipv6 && e.allowIPv6Data != nil {
++		ip := header.IPv6(buf[header.EthernetMinimumSize:])
++		if ip.IsValid(len(ip)) && ip.HopLimit() == 255 &&
++			ip.TransportProtocol() == header.ICMPv6ProtocolNumber &&
++			ip.PayloadLength() >= header.ICMPv6NeighborAdvertMinimumSize {
++			icmp := header.ICMPv6(ip.Payload())
++			if icmp.Type() == header.ICMPv6NeighborAdvert && icmp.Code() == 0 &&
++				ip.DestinationAddress() == header.IPv6AllNodesMulticastAddress &&
++				header.Ethernet(buf).DestinationAddress() == header.EthernetAddressFromMulticastIPv6Address(ip.DestinationAddress()) {
++				advert := header.NDPNeighborAdvert(icmp.MessageBody())
++				target := advert.TargetAddress()
++				for _, address := range e.ipv6Addresses {
++					bootstrap = bootstrap || (!advert.SolicitedFlag() && target == address.address && ip.SourceAddress() == address.address)
++				}
++			}
++		}
++	}
+ 	if conn.protocolImpl.Stream() {
+@@ -178,4 +242,19 @@ func (e *Switch) txBuf(id int, conn protocolConn, buf []byte) error {
+ 	for {
+-		if _, err := conn.Write(buf); err != nil {
+-			if errors.Is(err, syscall.ENOBUFS) {
++		if ipv6 && (!e.allowIPv6() || (e.allowIPv6Data != nil && !bootstrap && !e.allowIPv6Data())) {
++			return false, nil
++		}
++		if admit != nil && !admit() {
++			return false, nil
++		}
++		var n int
++		var err error
++		if paced, ok := conn.Conn.(interface {
++			WriteFrame([]byte, func() bool) (int, error)
++		}); ok {
++			n, err = paced.WriteFrame(buf, admit)
++		} else {
++			n, err = conn.Write(buf)
++		}
++		if err != nil || n != len(buf) {
++			if errors.Is(err, syscall.ENOBUFS) && n == 0 {
+ 				// socket buffer can be full keep retrying sending the same data
+@@ -185,6 +264,9 @@ func (e *Switch) txBuf(id int, conn protocolConn, buf []byte) error {
+ 			}
++			if err == nil {
++				err = io.ErrShortWrite
++			}
+ 			e.disconnect(id, conn)
+-			return err
++			return false, err
+ 		}
+-		return nil
++		return true, nil
+ 	}
+@@ -260,2 +342,6 @@ loop:
+ func (e *Switch) rxBuf(_ context.Context, id int, buf []byte) {
++	if len(buf) < header.EthernetMinimumSize {
++		return
++	}
++
+ 	if e.debug {
+@@ -266,6 +352,16 @@ func (e *Switch) rxBuf(_ context.Context, id int, buf []byte) {
+ 	eth := header.Ethernet(buf)
++	if eth.Type() == header.IPv6ProtocolNumber {
++		ip := header.IPv6(buf[header.EthernetMinimumSize:])
++		if e.allowIPv6 == nil || !e.acceptsIPv6(eth, ip) || !e.allowIPv6() {
++			return
++		}
++		if ip.SourceAddress() != header.IPv6Any {
++			e.learnSource(eth.SourceAddress(), id)
++		}
++		e.deliver(eth.Type(), buf)
++		atomic.AddUint64(&e.Received, uint64(len(buf)))
++		return
++	}
+
+-	e.camLock.Lock()
+-	e.cam[eth.SourceAddress()] = id
+-	e.camLock.Unlock()
++	e.learnSource(eth.SourceAddress(), id)
+
+@@ -281,9 +377,3 @@ func (e *Switch) rxBuf(_ context.Context, id int, buf []byte) {
+ 	if eth.DestinationAddress() == e.gateway.LinkAddress() || eth.DestinationAddress() == header.EthernetBroadcastAddress {
+-		data := buffer.MakeWithData(buf)
+-		data.TrimFront(header.EthernetMinimumSize)
+-		pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
+-			Payload: data,
+-		})
+-		e.gateway.DeliverNetworkPacket(eth.Type(), pkt)
+-		pkt.DecRef()
++		e.deliver(eth.Type(), buf)
+ 	}
+@@ -293,2 +383,109 @@ func (e *Switch) rxBuf(_ context.Context, id int, buf []byte) {
+
++func (e *Switch) learnSource(source tcpip.LinkAddress, id int) {
++	e.camLock.Lock()
++	e.cam[source] = id
++	e.camLock.Unlock()
++}
++
++func (e *Switch) deliver(protocol tcpip.NetworkProtocolNumber, buf []byte) {
++	data := buffer.MakeWithData(buf)
++	data.TrimFront(header.EthernetMinimumSize)
++	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: data})
++	e.gateway.DeliverNetworkPacket(protocol, pkt)
++	pkt.DecRef()
++}
++
++func (e *Switch) acceptsIPv6(eth header.Ethernet, ip header.IPv6) bool {
++	if !ip.IsValid(len(ip)) {
++		return false
++	}
++	if e.allowIPv6Data != nil {
++		if eth.SourceAddress() != e.ipv6GuestMAC {
++			return false
++		}
++		source := ip.SourceAddress()
++		switch ip.TransportProtocol() {
++		case header.TCPProtocolNumber, header.UDPProtocolNumber:
++			return source == e.ipv6Guest && eth.DestinationAddress() == e.gateway.LinkAddress() && e.allowIPv6Data()
++		case header.ICMPv6ProtocolNumber:
++			if source != header.IPv6Any && source != e.ipv6Guest && source != e.ipv6GuestLocal {
++				return false
++			}
++			if source != header.IPv6Any && !e.allowIPv6Data() {
++				return false
++			}
++		}
++	}
++	if ip.TransportProtocol() != header.ICMPv6ProtocolNumber || ip.PayloadLength() < header.ICMPv6MinimumSize {
++		return false
++	}
++	icmp := header.ICMPv6(ip.Payload())
++	switch icmp.Type() {
++	case header.ICMPv6NeighborSolicit, header.ICMPv6NeighborAdvert:
++		if e.allowIPv6Data != nil && ip.HopLimit() != 255 {
++			return false
++		}
++	case header.ICMPv6EchoRequest, header.ICMPv6EchoReply:
++	default:
++		return false
++	}
++
++	source, destination := ip.SourceAddress(), ip.DestinationAddress()
++	if source == header.IPv6Any {
++		if icmp.Type() != header.ICMPv6NeighborSolicit || len(icmp) < header.ICMPv6NeighborSolicitMinimumSize {
++			return false
++		}
++		solicit := header.NDPNeighborSolicit(icmp.MessageBody())
++		if e.allowIPv6Data != nil && (icmp.Code() != 0 ||
++			icmp.Checksum() != header.ICMPv6Checksum(header.ICMPv6ChecksumParams{Header: icmp, Src: source, Dst: destination}) ||
++			!validDADOptions(solicit.Options())) {
++			return false
++		}
++		target := solicit.TargetAddress()
++		if e.allowIPv6Data != nil && (target == e.ipv6Guest || target == e.ipv6GuestLocal) {
++			return destination == header.SolicitedNodeAddr(target) &&
++				eth.DestinationAddress() == header.EthernetAddressFromMulticastIPv6Address(destination)
++		}
++		for _, gateway := range e.ipv6Addresses {
++			if target == gateway.address && destination == gateway.solicitedNode {
++				return eth.DestinationAddress() == header.EthernetAddressFromMulticastIPv6Address(destination)
++			}
++		}
++		return false
++	}
++
++	var onLink, local, solicited bool
++	for _, gateway := range e.ipv6Addresses {
++		onLink = onLink || gateway.prefix.Contains(source)
++		local = local || destination == gateway.address
++		solicited = solicited || destination == gateway.solicitedNode
++	}
++	if !onLink {
++		return false
++	}
++	if local {
++		return eth.DestinationAddress() == e.gateway.LinkAddress()
++	}
++	if (solicited && icmp.Type() == header.ICMPv6NeighborSolicit) ||
++		(destination == header.IPv6AllNodesMulticastAddress && icmp.Type() == header.ICMPv6NeighborAdvert) {
++		return eth.DestinationAddress() == header.EthernetAddressFromMulticastIPv6Address(destination)
++	}
++	return false
++}
++
++func validDADOptions(options header.NDPOptions) bool {
++	for len(options) != 0 {
++		if len(options) < 2 || options[0] == 1 {
++			// DAD cannot include a source link-layer address.
++			return false
++		}
++		size := int(options[1]) * 8
++		if size == 0 || size > len(options) {
++			return false
++		}
++		options = options[size:]
++	}
++	return true
++}
++
+ func protocolImplementation(protocol types.Protocol) protocol {
+diff --git a/pkg/types/configuration.go b/pkg/types/configuration.go
+index 8535a94..573a643 100644
+--- a/pkg/types/configuration.go
++++ b/pkg/types/configuration.go
+@@ -4,2 +4,3 @@ import (
+ 	"net"
++	"net/netip"
+ 	"regexp"
+@@ -7,3 +8,18 @@ import (
+
++type IPv6Link struct {
++	Gateway      netip.Prefix
++	AllowTraffic func() bool
++	Guest        netip.Addr
++	GuestMAC     net.HardwareAddr
++	AllowData    func() bool
++}
++
++type DeliveryGate interface {
++	Capture() func() bool
++	SetEnabled(bool)
++}
++
+ type Configuration struct {
++	Delivery DeliveryGate `json:"-"`
++
+ 	// Print packets on stderr
+@@ -27,2 +43,4 @@ type Configuration struct {
+
++	IPv6Link *IPv6Link `json:"-"`
++
+ 	// Built-in DNS records that will be served by the DNS server embedded in the gateway
+diff --git a/pkg/virtualnetwork/services.go b/pkg/virtualnetwork/services.go
+index 6c4155e..a2d5676 100644
+--- a/pkg/virtualnetwork/services.go
++++ b/pkg/virtualnetwork/services.go
+@@ -3,2 +3,3 @@ package virtualnetwork
+ import (
++	"context"
+ 	"net"
+@@ -22,3 +23,3 @@ import (
+
+-func addServices(configuration *types.Configuration, s *stack.Stack, ipPool *tap.IPPool) (http.Handler, error) {
++func addServices(ctx context.Context, configuration *types.Configuration, s *stack.Stack, ipPool *tap.IPPool, resolver dns.Resolver) (http.Handler, error) {
+ 	var natLock sync.Mutex
+@@ -31,3 +32,3 @@ func addServices(configuration *types.Configuration, s *stack.Stack, ipPool *tap
+
+-	dnsMux, err := dnsServer(configuration, s)
++	dnsMux, err := dnsServer(ctx, configuration, s, resolver)
+ 	if err != nil {
+@@ -60,3 +61,3 @@ func parseNATTable(configuration *types.Configuration) map[tcpip.Address]tcpip.A
+
+-func dnsServer(configuration *types.Configuration, s *stack.Stack) (http.Handler, error) {
++func dnsServer(ctx context.Context, configuration *types.Configuration, s *stack.Stack, resolver dns.Resolver) (http.Handler, error) {
+ 	udpConn, err := gonet.DialUDP(s, &tcpip.FullAddress{
+@@ -79,3 +80,7 @@ func dnsServer(configuration *types.Configuration, s *stack.Stack) (http.Handler
+
+-	server, err := dns.New(udpConn, tcpLn, configuration.DNS)
++	var allowAAAA func() bool
++	if configuration.IPv6Link != nil {
++		allowAAAA = configuration.IPv6Link.AllowData
++	}
++	server, err := dns.NewWithResolver(ctx, udpConn, tcpLn, configuration.DNS, resolver, allowAAAA)
+ 	if err != nil {
+diff --git a/pkg/virtualnetwork/virtualnetwork.go b/pkg/virtualnetwork/virtualnetwork.go
+index 5d35445..294b2be 100644
+--- a/pkg/virtualnetwork/virtualnetwork.go
++++ b/pkg/virtualnetwork/virtualnetwork.go
+@@ -3,2 +3,3 @@ package virtualnetwork
+ import (
++	"context"
+ 	"math"
+@@ -8,2 +9,3 @@ import (
+
++	"github.com/containers/gvisor-tap-vsock/pkg/services/dns"
+ 	"github.com/containers/gvisor-tap-vsock/pkg/tap"
+@@ -12,2 +14,3 @@ import (
+ 	"gvisor.dev/gvisor/pkg/tcpip"
++	"gvisor.dev/gvisor/pkg/tcpip/header"
+ 	"gvisor.dev/gvisor/pkg/tcpip/link/sniffer"
+@@ -15,2 +18,3 @@ import (
+ 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
++	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
+ 	"gvisor.dev/gvisor/pkg/tcpip/stack"
+@@ -30,2 +34,13 @@ type VirtualNetwork struct {
+ func New(configuration *types.Configuration) (*VirtualNetwork, error) {
++	return newNetwork(context.Background(), configuration, nil)
++}
++
++func NewWithDNSResolver(ctx context.Context, configuration *types.Configuration, resolver dns.Resolver) (*VirtualNetwork, error) {
++	if resolver == nil {
++		return nil, errors.New("DNS resolver is required")
++	}
++	return newNetwork(ctx, configuration, resolver)
++}
++
++func newNetwork(ctx context.Context, configuration *types.Configuration, resolver dns.Resolver) (*VirtualNetwork, error) {
+ 	_, subnet, err := net.ParseCIDR(configuration.Subnet)
+@@ -52,2 +67,10 @@ func New(configuration *types.Configuration) (*VirtualNetwork, error) {
+ 	networkSwitch := tap.NewSwitch(configuration.Debug, mtu)
++	networkSwitch.Delivery = configuration.Delivery
++	ipv6Addresses, err := configuredIPv6Addresses(configuration, tapEndpoint.LinkAddress())
++	if err != nil {
++		return nil, err
++	}
++	if configuration.IPv6Link != nil {
++		networkSwitch.ConfigureIPv6(ipv6Addresses, configuration.IPv6Link)
++	}
+ 	tapEndpoint.Connect(networkSwitch)
+@@ -69,3 +92,3 @@ func New(configuration *types.Configuration) (*VirtualNetwork, error) {
+
+-	stack, err := createStack(configuration, endpoint)
++	stack, err := createStack(configuration, endpoint, ipv6Addresses)
+ 	if err != nil {
+@@ -74,3 +97,3 @@ func New(configuration *types.Configuration) (*VirtualNetwork, error) {
+
+-	mux, err := addServices(configuration, stack, ipPool)
++	mux, err := addServices(ctx, configuration, stack, ipPool, resolver)
+ 	if err != nil {
+@@ -102,4 +125,34 @@ func (n *VirtualNetwork) BytesReceived() uint64 {
+
+-func createStack(configuration *types.Configuration, endpoint stack.LinkEndpoint) (*stack.Stack, error) {
+-	s := stack.New(stack.Options{
++func configuredIPv6Addresses(configuration *types.Configuration, mac tcpip.LinkAddress) ([]tcpip.AddressWithPrefix, error) {
++	link := configuration.IPv6Link
++	if link == nil {
++		return nil, nil
++	}
++	gateway := link.Gateway.Addr()
++	if !link.Gateway.IsValid() || link.Gateway.Bits() != 64 || !gateway.Is6() ||
++		gateway.Zone() != "" || gateway.As16()[0] != 0xfd || gateway == link.Gateway.Masked().Addr() {
++		return nil, errors.New("IPv6 link requires a locally assigned ULA gateway with a nonzero /64 host part")
++	}
++	if len(mac) != header.EthernetAddressSize || mac[0]&1 != 0 || mac == "\x00\x00\x00\x00\x00\x00" {
++		return nil, errors.New("IPv6 link requires a nonzero unicast Ethernet gateway MAC")
++	}
++	if configuration.MTU < header.IPv6MinimumMTU || link.AllowTraffic == nil {
++		return nil, errors.New("IPv6 link requires an MTU of at least 1280 and an admission policy")
++	}
++	if link.Guest.IsValid() && (!link.Guest.Is6() || link.Guest.Zone() != "" ||
++		!link.Gateway.Contains(link.Guest) || gateway == link.Guest ||
++		len(link.GuestMAC) != header.EthernetAddressSize || link.GuestMAC[0]&1 != 0 ||
++		tcpip.LinkAddress(link.GuestMAC) == mac ||
++		tcpip.LinkAddress(link.GuestMAC) == "\x00\x00\x00\x00\x00\x00" ||
++		link.AllowData == nil) {
++		return nil, errors.New("dual-stack requires a distinct guest address and MAC and a data gate")
++	}
++	return []tcpip.AddressWithPrefix{
++		{Address: tcpip.AddrFrom16(gateway.As16()), PrefixLen: 64},
++		{Address: header.LinkLocalAddr(mac), PrefixLen: 64},
++	}, nil
++}
++
++func createStack(configuration *types.Configuration, endpoint stack.LinkEndpoint, ipv6Addresses []tcpip.AddressWithPrefix) (*stack.Stack, error) {
++	options := stack.Options{
+ 		NetworkProtocols: []stack.NetworkProtocolFactory{
+@@ -113,3 +166,8 @@ func createStack(configuration *types.Configuration, endpoint stack.LinkEndpoint
+ 		},
+-	})
++	}
++	if len(ipv6Addresses) != 0 {
++		options.NetworkProtocols = append(options.NetworkProtocols, ipv6.NewProtocol)
++		options.TransportProtocols = append(options.TransportProtocols, icmp.NewProtocol6)
++	}
++	s := stack.New(options)
+
+@@ -138,3 +196,3 @@ func createStack(configuration *types.Configuration, endpoint stack.LinkEndpoint
+ 	}
+-	s.SetRouteTable([]tcpip.Route{
++	routes := []tcpip.Route{
+ 		{
+@@ -144,3 +202,14 @@ func createStack(configuration *types.Configuration, endpoint stack.LinkEndpoint
+ 		},
+-	})
++	}
++	for _, address := range ipv6Addresses {
++		if err := s.AddProtocolAddress(1, tcpip.ProtocolAddress{
++			Protocol: ipv6.ProtocolNumber, AddressWithPrefix: address,
++		}, stack.AddressProperties{}); err != nil {
++			s.Close()
++			s.Wait()
++			return nil, errors.New(err.String())
++		}
++		routes = append(routes, tcpip.Route{Destination: address.Subnet(), NIC: 1})
++	}
++	s.SetRouteTable(routes)
+

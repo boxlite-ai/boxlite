@@ -12,7 +12,12 @@ import { setTimeout } from 'timers/promises'
 import { RedisLockProvider } from '../common/redis-lock.provider'
 import { Job } from '../entities/job.entity'
 import { Box } from '../entities/box.entity'
-import { outboundJobFields, requiresExtendedOutbound, supportsExtendedOutbound } from '../utils/extended-outbound'
+import {
+  outboundJobFields,
+  placement,
+  requiresExtendedOutbound,
+  supportsExtendedOutbound,
+} from '../utils/extended-outbound'
 import { BoxMigration } from '../entities/box-migration.entity'
 import { BoxMigrationState } from '../enums/box-migration-state.enum'
 import { JobType } from '../enums/job-type.enum'
@@ -257,7 +262,7 @@ export class BoxMigrationManager implements TrackableJobExecutions, OnApplicatio
         regions: [box.region],
         boxClass: box.class,
         excludedRunnerIds: [box.runnerId],
-        ...(requiresExtendedOutbound(box) && { requiresExtendedOutbound: true }),
+        ...placement(box),
         ...(box.privileged ? { requiresPrivileged: true } : {}),
       })
       return {
@@ -331,7 +336,7 @@ export class BoxMigrationManager implements TrackableJobExecutions, OnApplicatio
 
         if (requiresExtendedOutbound(box)) {
           const runner = await entityManager.findOneBy(Runner, { id: target.runnerId })
-          if (!runner || !supportsExtendedOutbound(runner)) return false
+          if (!runner || !supportsExtendedOutbound(runner, box)) return false
         }
         job = await this.jobService.createJob(entityManager, jobType, target.runnerId, ResourceType.BACKUP, box.id, {
           ...target.payload,

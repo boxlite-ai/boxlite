@@ -49,6 +49,19 @@ export function isValidNetworkAllowEntry(entry: string): boolean {
   return !host.includes(':') && (validAddress(host) || isValidHostname(host))
 }
 
+// Inputs have passed the address/name/port grammar. Parse the host before
+// deciding whether a rule needs a native link. Mapped addresses use IPv4.
+export function nativeIPv6Rule(rule: string): boolean {
+  const value = rule.trim()
+  const host = value.startsWith('[') ? value.slice(1, value.indexOf(']')) : value
+  const [ip] = host.split('/')
+  return isIPv6(ip) && !ip.includes('%') && !mappedIPv4(ip)
+}
+
+function mappedIPv4(ip: string): boolean {
+  return /^\[::ffff:[\da-f]+:[\da-f]+\]$/.test(new URL(`http://[${ip}]/`).hostname)
+}
+
 function validAddress(value: string): boolean {
   const [ip, bits, extra] = value.split('/')
   if (extra !== undefined || (bits !== undefined && !/^\d+$/.test(bits))) return false
@@ -56,8 +69,7 @@ function validAddress(value: string): boolean {
   if (ip.includes('%') || !isIPv6(ip)) return false
   if (bits === undefined) return true
   // Normalize expanded and dotted IPv4-mapped addresses before checking their prefix.
-  const mapped = /^\[::ffff:[\da-f]+:[\da-f]+\]$/.test(new URL(`http://[${ip}]/`).hostname)
-  return Number(bits) <= 128 && (!mapped || Number(bits) >= 96)
+  return Number(bits) <= 128 && (!mappedIPv4(ip) || Number(bits) >= 96)
 }
 
 function isValidHostname(hostname: string): boolean {

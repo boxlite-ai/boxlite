@@ -138,6 +138,8 @@ import {
 import { SecretServerClient } from './secret-server-client'
 import {
   extendedRequest,
+  placement,
+  needsIPv6,
   storedDenies,
   requiresExtendedOutbound,
   supportsExtendedOutbound,
@@ -321,7 +323,7 @@ export class BoxService {
   ): Promise<Box> {
     const runner = await this.runnerService.getRandomAvailableRunner({
       ...runnerParams,
-      ...(requiresExtendedOutbound(box) && { requiresExtendedOutbound: true }),
+      ...placement(box),
       ...(box.privileged ? { requiresPrivileged: true } : {}),
       ...(box.requiresVolumeMountOptions || requiresVolumeMountOptions(box.volumes)
         ? { requiredCapability: VOLUME_MOUNT_OPTIONS_CAPABILITY }
@@ -525,6 +527,7 @@ export class BoxService {
         const skipWarmPool = (await this.redis.exists(`warm-pool:skip:${image}`)) === 1
         if (!skipWarmPool) {
           const warmPoolBox = await this.warmPoolService.fetchWarmPoolBox({
+            ...(extended && { outbound: createBoxDto }),
             organizationId: organization.id,
             image,
             target: region.id,
@@ -540,7 +543,7 @@ export class BoxService {
 
           const policyRunner =
             extended && warmPoolBox?.runnerId ? await this.runnerService.findOne(warmPoolBox.runnerId) : undefined
-          if (warmPoolBox && (!extended || (policyRunner && supportsExtendedOutbound(policyRunner)))) {
+          if (warmPoolBox && (!extended || (policyRunner && supportsExtendedOutbound(policyRunner, createBoxDto)))) {
             checkBillingAdmission()
             const claimed = await this.assignWarmPoolBox(
               warmPoolBox,
@@ -550,8 +553,10 @@ export class BoxService {
               resolvedOptions,
               policyRunner ?? undefined,
             )
-            if (claimed.runnerId) otelTrace.getActiveSpan()?.setAttribute('box.runner_id', claimed.runnerId)
-            return claimed
+            if (claimed) {
+              if (claimed.runnerId) otelTrace.getActiveSpan()?.setAttribute('box.runner_id', claimed.runnerId)
+              return claimed
+            }
           }
         }
       }
@@ -713,7 +718,7 @@ export class BoxService {
     ctx: Context,
     options: BoxCreationOptions,
     policyRunner?: Runner,
-  ): Promise<BoxDto> {
+  ): Promise<BoxDto | null> {
     const { maxCreatedBoxes, onStarted } = options
     const speculative = options.speculativeAdmission !== undefined
     // A warm-pool Box is already STARTED, so speculative admission gains no
@@ -786,6 +791,7 @@ export class BoxService {
     }
     let updatedBox: Box
     let policySent = false
+    let policyApplied = false
     let applyWarmPolicy: (() => Promise<void>) | undefined
     try {
       if (policyRunner) {
@@ -797,6 +803,7 @@ export class BoxService {
           if (policySent) return
           policySent = true
           await setRunnerOutbound(policyRunner, warmPoolBox.id, { mode: 'enabled', allow_net: allow, deny_net: deny })
+          policyApplied = true
         }
         if (maxCreatedBoxes === undefined) {
           await applyWarmPolicy()
@@ -838,6 +845,10 @@ export class BoxService {
           : this.warmPoolService.releaseUnappliedPolicy(...args)
         await cleanup.catch(() => this.logger.warn('Warm policy cleanup deferred to pool sweep'))
       }
+      // A recovered Runner can still have IPv4-only pool guests. The PUT
+      // precedes ownership transfer, so only a failed PUT permits a fresh
+      // placement. A lost claim acknowledgement could mean the Box is owned.
+      const retryNative = policySent && !policyApplied && needsIPv6(createBoxDto)
       if (reservedLimit !== undefined) {
         // The reservation in our quota hash is still exclusively ours: a
         // same-organization concurrent claim conflicts at reserveExisting before
@@ -855,7 +866,7 @@ export class BoxService {
         // confirmation itself fails, the slot stays: a rolled-back claim's
         // stale reservation expires through the reservation grace, the same
         // window a keep already costs.
-        if (error instanceof BoxConflictError) {
+        if (retryNative || error instanceof BoxConflictError) {
           await this.creationQuota?.releaseExisting(organization.id, warmPoolBox.id)
         } else {
           const committed = await this.claimAdmissionCommitted(warmPoolBox.id, organization.id)
@@ -874,6 +885,7 @@ export class BoxService {
           }
         }
       }
+      if (retryNative) return null
       throw error
     }
     // The claim committed: the repository hook converted the reservation, so
@@ -1975,6 +1987,10 @@ export class BoxService {
         !supportsExtendedOutbound(runner)
       ) {
         throw new ConflictException('Extended outbound policy requires a capable v2 runner')
+      }
+      const fields = { outboundAllowNet: next.allow_net, outboundDenyNet: next.deny_net }
+      if (needsIPv6(fields) && !supportsExtendedOutbound(runner, fields)) {
+        throw new ConflictException('Native IPv6 requires a dual-stack v2 runner')
       }
       await setRunnerOutbound(runner, locked.id, next)
     })

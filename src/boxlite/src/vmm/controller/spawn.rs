@@ -242,6 +242,7 @@ pub struct ShimSpawner<'a> {
     box_id: &'a str,
     options: &'a BoxOptions,
     nested_virtualization: bool,
+    network_launch: Option<String>,
     volume_access: Vec<PathAccess>,
     extra_ro_paths: Vec<PathBuf>,
 }
@@ -261,6 +262,7 @@ impl<'a> ShimSpawner<'a> {
             box_id,
             options,
             nested_virtualization: false,
+            network_launch: None,
             volume_access: Vec::new(),
             extra_ro_paths: Vec::new(),
         }
@@ -305,6 +307,11 @@ impl<'a> ShimSpawner<'a> {
     /// it is about to serialize, which is the authority on what the shim runs.
     pub fn with_nested_virtualization(mut self, enabled: bool) -> Self {
         self.nested_virtualization = enabled;
+        self
+    }
+
+    pub(crate) fn with_network_launch(mut self, launch: Option<String>) -> Self {
+        self.network_launch = launch;
         self
     }
 
@@ -672,6 +679,11 @@ impl<'a> ShimSpawner<'a> {
         // Non-sensitive process marker used by recovery to validate shim PIDs
         // without putting the full InstanceSpec back into /proc/<pid>/cmdline.
         cmd.env("BOXLITE_BOX_ID", self.box_id);
+        let key = crate::net::gvproxy::link::SHIM_LINK;
+        cmd.env_remove(key);
+        if let Some(launch) = &self.network_launch {
+            cmd.env(key, launch);
+        }
 
         // Pass debugging environment variables to subprocess
         if let Ok(rust_log) = std::env::var("RUST_LOG") {

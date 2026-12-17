@@ -18,11 +18,8 @@
  * with a reserved range for it. Nothing can take a private address until the
  * peering exists, so it is in `ready`.
  *
- * The runner's placement is `private` here where AWS makes it
- * `egress-only-public`, and that is an organization policy rather than a
- * preference: `constraints/compute.vmExternalIpAccess` refuses an instance that
- * asks for an external address, so every workload's outbound goes through Cloud
- * NAT. Three ingress rules name the runner and each keys on what its own caller
+ * Runners use private IPv4 with Cloud NAT. Optional external IPv6 has a
+ * separate deny-all ingress rule. Three ingress rules name the runner and each keys on what its own caller
  * is: the control plane's on the serverless egress range below, the proxy's on
  * the GKE Pod range in `edge.ts`, and IAP's on Google's tunnel range for port
  * 22. Nothing else reaches it.
@@ -244,12 +241,25 @@ export const gcpNetworkProvider =
       autoCreateSubnetworks: false,
     })
 
+    const denyIPv6 = request.runnerExternalIpv6
+      ? new gcp.compute.Firewall('DenyIPv6IngressFirewall', {
+          name: instanceFor({ app: $app.name, stage: $app.stage, artifact: 'deny-ipv6-ingress' }),
+          project,
+          network: network.id,
+          direction: 'INGRESS',
+          priority: 65534,
+          denies: [{ protocol: 'all' }],
+          sourceRanges: ['::/0'],
+        })
+      : undefined
+
     const subnetwork = new gcp.compute.Subnetwork('Subnetwork', {
       name: instanceFor({ app: $app.name, stage: $app.stage }),
       project,
       region,
       network: network.id,
       ipCidrRange: SUBNET_CIDR,
+      ...(denyIPv6 && { stackType: 'IPV4_IPV6', ipv6AccessType: 'EXTERNAL' }),
       secondaryIpRanges: [
         { rangeName: GKE_POD_RANGE, ipCidrRange: GKE_POD_CIDR },
         { rangeName: GKE_SERVICE_RANGE, ipCidrRange: GKE_SERVICE_CIDR },
@@ -257,7 +267,7 @@ export const gcpNetworkProvider =
       // Cloud Run reaches this subnet through a connector or direct VPC egress;
       // both require Google's own access to the range.
       privateIpGoogleAccess: true,
-    })
+    }, denyIPv6 ? { dependsOn: [denyIPv6] } : {})
 
     /*
      * Where the Cloud Run services get their addresses, and the only subnet a
@@ -533,18 +543,38 @@ export const gcpNetworkProvider =
       sourceRanges: ['0.0.0.0/0'],
     })
 
+    const cloudScope = $resolve([
+      subnetwork.ipCidrRange,
+      cloudRunEgress.ipCidrRange,
+      managedProxy.ipCidrRange,
+      subnetwork.secondaryIpRanges,
+      serviceRange.address,
+      serviceRange.prefixLength,
+      request.runnerExternalIpv6 ? subnetwork.externalIpv6Prefix : undefined,
+    ]).apply(([runner, cloudRun, proxy, secondary, serviceAddress, servicePrefix, runnerIpv6]) => {
+      const ranges = (secondary ?? []) as { rangeName: string; ipCidrRange: string }[]
+      const range = (name: string) => ranges.find((entry) => entry.rangeName === name)?.ipCidrRange
+      const scope = {
+        version: 1,
+        stage: $app.stage,
+        runner,
+        cloud_run: cloudRun,
+        managed_proxy: proxy,
+        gke_pods: range(GKE_POD_RANGE),
+        gke_services: range(GKE_SERVICE_RANGE),
+        private_services: serviceAddress && servicePrefix ? `${serviceAddress}/${servicePrefix}` : undefined,
+        ...(request.runnerExternalIpv6 && { runner_ipv6: runnerIpv6 }),
+      }
+      if (Object.values(scope).some((value) => !value)) {
+        throw new Error(`GCP guest egress scope has unassigned network ranges for ${$app.stage}`)
+      }
+      return Buffer.from(JSON.stringify(scope)).toString('base64url')
+    })
+
     const placementFor = (role: WorkloadRole): Placement => ({
       cloud: 'gcp',
-      /*
-       * Private, every role, including the runner.
-       *
-       * On AWS the runner is `egress-only-public` so its constant image pulls
-       * do not queue behind a shared NAT. Here they must: an organization with
-       * `constraints/compute.vmExternalIpAccess` refuses an instance that asks
-       * for an external address, and every workload's outbound goes through
-       * Cloud NAT instead. Saying `private` is what makes that visible at the
-       * placement rather than surprising at the instance.
-       */
+      cloudScope,
+      runnerExternalIpv6: request.runnerExternalIpv6,
       exposure: 'private',
       subnetwork: subnetwork.id,
       // Offered to every role and read only by the API and the collector; the

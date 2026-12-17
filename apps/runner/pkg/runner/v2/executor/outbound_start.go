@@ -33,7 +33,14 @@ type startupRecord struct {
 }
 
 func startupPolicy(job *api.Job) *dto.OutboundNetworkPolicy {
-	if job.Payload == nil || (job.Type != api.JOBTYPE_CREATE_BOX && job.Type != api.JOBTYPE_START_BOX) {
+	if job.Type != api.JOBTYPE_CREATE_BOX && job.Type != api.JOBTYPE_START_BOX {
+		return nil
+	}
+	return jobPolicy(job)
+}
+
+func jobPolicy(job *api.Job) *dto.OutboundNetworkPolicy {
+	if job.Payload == nil {
 		return nil
 	}
 	var p struct {
@@ -185,6 +192,13 @@ func (e *Executor) runStartup(ctx context.Context, job *api.Job, p *dto.Outbound
 	}
 	if current == nil {
 		return os.Remove(path)
+	}
+	if p.RequiresNativeIPv6() && !dto.DualStackReady() {
+		r.Phase = "failed"
+		if err = r.save(path, false); err != nil {
+			return err
+		}
+		return e.reportStartup(ctx, path, job.Id, r)
 	}
 	r.Phase = "executing"
 	if err = r.save(path, false); err != nil {

@@ -89,8 +89,7 @@ func resolveTCPDestination(localAddress tcpip.Address, nat map[tcpip.Address]tcp
 	}
 	natLock.Unlock()
 
-	addr4 := policyAddress.As4()
-	return net.IP(addr4[:]), dialAddress
+	return net.IP(policyAddress.AsSlice()), dialAddress
 }
 
 // tcpInspectRoute is the post-peek decision: what to do once the guest's
@@ -157,9 +156,16 @@ func TCPWithFilter(s *stack.Stack, nat map[tcpip.Address]tcpip.Address,
 		// while the actual outbound dial uses any NAT-translated address (for example 127.0.0.1).
 		destIP, dialAddress := resolveTCPDestination(localAddress, nat, natLock)
 		destPort := r.ID().LocalPort
+		original, _ := netip.AddrFromSlice(destIP)
+		translated, _ := netip.AddrFromSlice(dialAddress.AsSlice())
+		if dialer.guard.denies(original) || dialer.guard.denies(translated) ||
+			(original.Unmap().Is6() && !dialer.nativeEligible(original)) {
+			r.Complete(true)
+			return
+		}
 		target := egressTarget{
-			PolicyIP:     netip.AddrFrom4(localAddress.As4()),
-			ConnectionIP: netip.AddrFrom4(dialAddress.As4()),
+			PolicyIP:     original.Unmap(),
+			ConnectionIP: translated.Unmap(),
 			Port:         destPort,
 			Protocol:     "tcp",
 		}
@@ -209,7 +215,9 @@ func standardForward(r *tcp.ForwarderRequest, dial upstreamDial) {
 			return outbound, nil
 		},
 	}
-	remote.HandleConn(gonet.NewTCPConn(&wq, ep))
+	guest := gonet.NewTCPConn(&wq, ep)
+	bindCloudPeer(outbound, guest)
+	remote.HandleConn(guest)
 }
 
 // inspectAndForward: Accept → Peek SNI/Host → decide → Dial → relay.
