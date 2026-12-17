@@ -58,7 +58,8 @@ fn with_test_vm(host_vm: MockVm, boot_count: u8, run: impl FnOnce(&mut TestVm<'_
         .unwrap();
     let workers = Workers {
         host_vm: host_vm.as_ref(),
-        boot_count: 4,
+        boot_count,
+        max_vcpus: 4,
         startup: crate::vcpu::Startup::Boot(&X86BootRegisters::default(), lifecycle.nesting),
         chipset: &chipset,
         sender: &sender,
@@ -76,15 +77,9 @@ fn with_test_vm(host_vm: MockVm, boot_count: u8, run: impl FnOnce(&mut TestVm<'_
             control,
         };
         vm.drive_until("boot vCPU never entered the guest", |_| {
-            workers.lifecycle.startup_complete() && entries.lock().unwrap().contains(&3)
+            workers.lifecycle.startup_phase() == StartupPhase::Checkpoint
+                && entries.lock().unwrap().contains(&u32::from(boot_count - 1))
         });
-        if boot_count < 4 {
-            let reply = vm.control.enqueue_vcpu_resize(boot_count).unwrap();
-            vm.drive();
-            assert_eq!(reply.try_recv().unwrap().unwrap(), boot_count);
-            assert_eq!(vm.driver.attached_mask(), cpu_mask(boot_count));
-            entries.lock().unwrap().clear();
-        }
         run(&mut vm);
     });
 }

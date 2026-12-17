@@ -409,14 +409,15 @@ keeps the I/O cause. `Vm::new` calls `prepare` once RAM is registered.
 
 Without ACPI, Linux learns the vCPUs and the IOAPIC from the MP table, and
 turns off SMP and the IOAPIC without one. `boot::mptable::write_mptable(ram,
-vcpu_count)` writes the floating pointer at `0x9_FC00`, where Linux scans the
+max_vcpus)` writes the floating pointer at `0x9_FC00`, where Linux scans the
 last KiB below 640 KiB, and the configuration table right after it. It lists
 the same entries as Firecracker:
 
-- one processor per vCPU, with APIC ID equal to its index as `vcpu_cpuid`
-  assigns it, and vCPU 0 as the bootstrap processor;
+- one processor per possible vCPU, `max_vcpus` of them. vCPU 0 is the
+  bootstrap processor, and each APIC ID equals its index, as `vcpu_cpuid`
+  assigns it;
 - an ISA bus and KVM's in-kernel IOAPIC at `0xFEC0_0000` with ID
-  `vcpu_count + 1`;
+  `max_vcpus + 1`;
 - ISA IRQ k on IOAPIC pin k for 0 to 23, the GSI routing KVM sets up;
 - ExtINT on the boot vCPU's LINT0 and NMI on every LINT1.
 
@@ -836,7 +837,7 @@ controls, including when the VM never ran.
 On Linux x86_64, call `control.export(state_path, memory_path)` from a control
 thread while a snapshot-capable VM is paused.
 
-Export requires this pause to include every vCPU in the boot topology.
+Export requires this pause to include every vCPU below `max_vcpus`.
 If any worker is absent, export returns `InvalidState` before capture or file
 creation. Resume the VM, grant the full set and pause again to export.
 A V2 restore grants all recorded vCPUs. The guest retains its own online
@@ -963,8 +964,18 @@ virtio-console, virtio-net and virtio-vsock pause/export/resume/restore E2E test
 
 ## vCPU scaling
 
-On Linux x86 KVM the boot count sets the upper bound on grants.
-A four-CPU guest can shrink to two and expand back to four.
+On Linux x86 KVM, set `VmConfig::max_vcpus` to the possible CPU count and
+`vcpu_count` to the boot count. Fixed-count VMs use equal counts.
+
+When `vcpu_count < max_vcpus`, the VMM prepends `maxcpus=<vcpu_count>`
+and preserves the caller's command line. Avoid conflicting CPU options such
+as a second `maxcpus=` or a smaller `nr_cpus=`. The VMM passes these through
+without checking them.
+
+Startup briefly creates workers for all possible CPUs. Once every kick
+handle is ready, `Lifecycle` releases only the surplus workers to detach.
+The driver joins them before it releases the boot CPUs to their first
+checkpoint. [Design](https://github.com/boxlite-ai/boxlite/issues/3078)
 
 Use `VmControl::set_online_vcpus(n)` on a running VM to grant exactly CPU IDs
 below `n`. An ungranted vCPU keeps its KVM descriptor while it has no worker.
@@ -972,8 +983,8 @@ below `n`. An ungranted vCPU keeps its KVM descriptor while it has no worker.
 For growth, grant first, then promptly call `Guest.SetOnlineCpus`.
 For shrink, wait for guest confirmation before revoking host workers.
 
-During startup, resize returns `VcpuResizeBusy` until `Lifecycle` completes
-startup. Once running, the driver handles a resize and any rollback in one
+During startup, resize returns `VcpuResizeBusy` until surplus workers have
+joined. Once running, the driver handles a resize and any rollback in one
 call to `drive()` on the VM run thread.
 
 The driver waits for each new worker to bind and each retiring worker to

@@ -53,6 +53,7 @@ fn bare<H: boxlite_hypervisor::Vm + 'static>(
 fn config(vcpu_count: u8, memory_mib: u32) -> VmConfig {
     VmConfig {
         vcpu_count,
+        max_vcpus: vcpu_count,
         memory_mib,
         kernel: "vmlinux".into(),
         cmdline: "console=ttyS0".into(),
@@ -2372,7 +2373,7 @@ mod vcpu_control {
     use super::*;
     use crate::VmExit;
 
-    /// A VM with `online` vCPUs running out of `max`, running on its
+    /// A VM with `online` vCPUs running at boot out of `max`, running on its
     /// own thread until [`Running::stop`].
     struct Running {
         control: crate::VmControl,
@@ -2389,7 +2390,11 @@ mod vcpu_control {
 
         fn start_with(backend: MockVm, online: u8, max: u8) -> Self {
             let (entries, log) = (backend.entries(), backend.log());
-            let mut vm = bare(config(max, 16), || Ok(backend)).unwrap();
+            let config = VmConfig {
+                max_vcpus: max,
+                ..config(online, 16)
+            };
+            let mut vm = bare(config, || Ok(backend)).unwrap();
             let running = Self {
                 control: vm.control(),
                 stop: vm.stop_handle(),
@@ -2398,10 +2403,6 @@ mod vcpu_control {
                 thread: thread::spawn(move || vm.run()),
             };
             running.wait_entered(0);
-            if online < max {
-                assert_eq!(running.answer(online).unwrap(), online);
-                running.entries.lock().unwrap().clear();
-            }
             running
         }
 
@@ -2452,6 +2453,62 @@ mod vcpu_control {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn stop_during_startup_detach_keeps_boot_cpu_out_of_guest() {
+        use crate::mock_vm::{CpuOperation, CpuPause};
+
+        let (pause, entered, release) = CpuPause::new(1, CpuOperation::Detach);
+        let backend = MockVm::new().with_cpu_pause(pause);
+        let entries = backend.entries();
+        let config = VmConfig {
+            max_vcpus: 2,
+            ..config(1, 16)
+        };
+        let mut vm = bare(config, || Ok(backend)).unwrap();
+        let control = vm.control();
+        let (done, result) = mpsc::channel();
+        let task = thread::spawn(move || done.send(vm.run()).unwrap());
+
+        let timeout = Duration::from_secs(5);
+        entered.recv_timeout(timeout).unwrap();
+        assert!(matches!(
+            control.enqueue_vcpu_resize(2),
+            Err(Error::VcpuResizeBusy)
+        ));
+        control.stop();
+        release.send(()).unwrap();
+        assert_eq!(
+            result.recv_timeout(timeout).unwrap().unwrap(),
+            VmExit::StopRequested
+        );
+        task.join().unwrap();
+        assert!(entries.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn vcpus_past_the_online_count_are_configured_then_parked_without_entering() {
+        let vm = Running::start(1, 3);
+        // An answered request means every boot thread has settled.
+        assert_eq!(vm.control.set_online_vcpus(1).unwrap(), 1);
+        vm.wait_entered(0);
+        let calls = vm.calls();
+        let entries = vm.entries.lock().unwrap().clone();
+        assert_eq!(vm.stop().unwrap(), VmExit::StopRequested);
+
+        let configured = calls
+            .iter()
+            .filter(|call| matches!(call, Call::SetCpuFeatures { .. }))
+            .count();
+        assert_eq!(
+            configured, 3,
+            "every possible vCPU is configured: {calls:?}"
+        );
+        let mut parked = parks(&calls);
+        parked.sort_unstable();
+        assert_eq!(parked, [1, 2]);
+        assert!(entries.iter().all(|&id| id == 0), "{entries:?}");
     }
 
     #[test]
@@ -2525,7 +2582,7 @@ mod vcpu_control {
             } else {
                 MockVm::new()
             };
-            let (pause, entered, release) = CpuPause::after_setup(1, operation, fail);
+            let (pause, entered, release) = CpuPause::new(1, operation);
             let vm = Running::start_with(backend.with_cpu_pause(pause), boot, max);
             let answer = vm.request(target);
             entered.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -2551,8 +2608,7 @@ mod vcpu_control {
         use crate::mock_vm::{CpuOperation, CpuPause};
 
         for (backend, boot, target) in [(MockVm::new(), 2, 1), (MockVm::failing_bind_of(2), 1, 3)] {
-            let (pause, entered, release) =
-                CpuPause::after_setup(1, CpuOperation::ObservePark, boot == 1);
+            let (pause, entered, release) = CpuPause::new(1, CpuOperation::ObservePark);
             let vm = Running::start_with(backend.with_cpu_pause(pause), boot, 3);
             let answer = vm.request(target);
             entered.recv_timeout(Duration::from_secs(2)).unwrap();

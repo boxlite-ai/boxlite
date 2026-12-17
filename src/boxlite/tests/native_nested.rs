@@ -97,6 +97,7 @@ fn nested_virtualization_rejects_incomplete_memory_export() {
 
     let config = VmConfig {
         vcpu_count: 1,
+        max_vcpus: 1,
         memory_mib: 256,
         kernel: std::env::var_os("VMM_KERNEL").unwrap().into(),
         cmdline: String::new(),
