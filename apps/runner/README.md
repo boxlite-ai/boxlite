@@ -1543,10 +1543,13 @@ command reports its exit code, and a tunnel request cannot restart a stopped Box
 Use `make test:apps:runner GOTEST_FILTER='-shuffle=on'` to check test isolation.
 To replay a failure, replace `on` with the seed printed after `-test.shuffle`.
 
-Even an empty local inventory requires virtualization. Linux x64 CI runs
-the inventory, service health and heartbeat tests after granting KVM access.
-That step requires a working runtime. On hosts without virtualization, the
-tests skip only when the SDK reports `ErrUnsupported` during setup.
+Linux x64 CI defers tests that need a local runtime until KVM is available.
+These include Box lifecycle and upload handlers, the backend adapter, startup
+with an empty inventory, service health and heartbeats. Configuration and
+telemetry validation still run in the ordinary pass. The KVM pass requires a
+working runtime; elsewhere these tests skip only on `ErrUnsupported` at setup.
+When adding a deferred test, include both its name and package in
+`make/coverage.mk` and check the selection in `tests/scripts/test_go_coverage.py`.
 
 Lifecycle test clients use test-owned temporary homes for checkpoint state.
 Shared fixtures allocate `t.TempDir()`; standalone runtime probes use a separate

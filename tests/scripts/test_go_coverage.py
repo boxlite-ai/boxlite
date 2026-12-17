@@ -71,6 +71,8 @@ class GoCoverageTest(unittest.TestCase):
                         'go': ['TestSSHUsageConfiguredLocalBoxReturnsOwnedEmptyBatchWithoutBoot',
                                'TestNestedVirtualizationCreateAuthorization'],
                         'runner': ['TestRunnerDrainsPollOnSIGTERM', 'TestNestedVirtualizationRunnerCreateAndReplay',
+                                   'TestIntegrationBoxLifecycleHTTP', 'TestIntegrationUploadOverwriteHTTP',
+                                   'TestRunnerClientAdapterLifecycle', 'TestRunnerStartupWithEmptyRuntime',
                                    'TestEmptyInventoryClearsPreviousAllocation',
                                    'TestCollectorKeepsLastAllocationWhenRuntimeCloses',
                                    'TestInspectRunnerServicesTracksRuntimeHealth',
@@ -84,7 +86,9 @@ class GoCoverageTest(unittest.TestCase):
                         for case in tests:
                             self.assertRegex(case, selector)
                         if module == 'runner':
-                            for package in ('./internal/metrics', './pkg/runner', './pkg/runner/v2/healthcheck', './pkg/services'):
+                            self.assertNotRegex('TestRunnerStartupFailures', selector)
+                            for package in ('./cmd/runner', './pkg/boxlite', './pkg/api/controllers', './pkg/backend',
+                                            './internal/metrics', './pkg/runner', './pkg/runner/v2/healthcheck', './pkg/services'):
                                 self.assertIn(package, args)
                         self.assertIsNone(re.search(selector, 'TestIntegrationExecutionInventoryRecoveryHTTP'))
                         self.assertNotIn('./...', args)

@@ -8,18 +8,16 @@ package controllers
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"log/slog"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
-	sdk "github.com/boxlite-ai/boxlite/sdks/go"
 	commonerrors "github.com/boxlite-ai/common-go/pkg/errors"
 	"github.com/boxlite-ai/runner/cmd/runner/config"
 	"github.com/boxlite-ai/runner/internal/metrics"
-	client "github.com/boxlite-ai/runner/pkg/boxlite"
+	"github.com/boxlite-ai/runner/internal/testutil"
 	"github.com/boxlite-ai/runner/pkg/common"
 	"github.com/boxlite-ai/runner/pkg/runner"
 	"github.com/boxlite-ai/runner/pkg/services"
@@ -28,14 +26,7 @@ import (
 
 func TestIntegrationBoxLifecycleHTTP(t *testing.T) {
 	_, _ = config.GetConfig()
-	c, err := client.NewClient(t.Context(), client.ClientConfig{HomeDir: t.TempDir()})
-	if err != nil {
-		var runtimeErr *sdk.Error
-		if errors.As(err, &runtimeErr) && runtimeErr.Code == sdk.ErrUnsupported {
-			t.Skipf("virtualization prerequisite unavailable: %v", err)
-		}
-		t.Fatal(err)
-	}
+	c := testutil.NewLocalClient(t)
 	defer c.Close()
 	r, err := runner.GetInstance(nil)
 	if err != nil {

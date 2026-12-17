@@ -13,9 +13,8 @@ import (
 	"strings"
 	"testing"
 
-	sdk "github.com/boxlite-ai/boxlite/sdks/go"
+	"github.com/boxlite-ai/runner/internal/testutil"
 	"github.com/boxlite-ai/runner/pkg/api/dto"
-	blclient "github.com/boxlite-ai/runner/pkg/boxlite"
 	"github.com/boxlite-ai/runner/pkg/checkpoint"
 	"github.com/boxlite-ai/runner/pkg/models/enums"
 	"github.com/containerd/errdefs"
@@ -23,14 +22,7 @@ import (
 
 func TestRunnerClientAdapterLifecycle(t *testing.T) {
 	ctx := t.Context()
-	client, err := blclient.NewClient(ctx, blclient.ClientConfig{HomeDir: t.TempDir()})
-	var runtimeErr *sdk.Error
-	if errors.As(err, &runtimeErr) && runtimeErr.Code == sdk.ErrUnsupported {
-		t.Skipf("runtime unavailable: %v", err)
-	}
-	if err != nil {
-		t.Fatal(err)
-	}
+	client := testutil.NewLocalClient(t)
 	t.Cleanup(func() { _ = client.Close() })
 	a := NewBoxliteAdapter(client)
 	if a.BoxliteClient() != client {

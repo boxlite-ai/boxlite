@@ -81,26 +81,27 @@ func TestRunnerStartupFailures(t *testing.T) {
 			t.Error("runner exited without exporting the startup failure")
 		}
 	})
-	t.Run("empty runtime", func(t *testing.T) {
-		requireEmptyRuntime(t)
-		t.Run("invalid reporter URL", func(t *testing.T) {
-			control, check := startupWithInventory(t)
-			url := strings.Replace(control.URL, "http://", "http://user@", 1)
-			check(2, "Failed to initialize CPU incident reporter", "invalid CPU incident API base URL", "BOXLITE_API_URL="+url)
-		})
-		t.Run("duplicate instance", func(t *testing.T) {
-			_, check := startupWithInventory(t)
-			check(2, "Failed to initialize runner instance", "already initialized", "BOXLITE_TEST_PREINITIALIZE=1")
-		})
-		t.Run("occupied port", func(t *testing.T) {
-			control, check := startupWithInventory(t)
-			port := control.Listener.Addr().(*net.TCPAddr).Port
-			check(1, "API server error", "already in use", "API_PORT="+strconv.Itoa(port))
-		})
-		t.Run("missing TLS certificate after bind", func(t *testing.T) {
-			_, check := startupWithInventory(t)
-			check(1, "API server error", "missing.crt", "API_VERSION=1", "ENABLE_TLS=true", "TLS_CERT_FILE=missing.crt")
-		})
+}
+
+func TestRunnerStartupWithEmptyRuntime(t *testing.T) {
+	requireEmptyRuntime(t)
+	t.Run("invalid reporter URL", func(t *testing.T) {
+		control, check := startupWithInventory(t)
+		url := strings.Replace(control.URL, "http://", "http://user@", 1)
+		check(2, "Failed to initialize CPU incident reporter", "invalid CPU incident API base URL", "BOXLITE_API_URL="+url)
+	})
+	t.Run("duplicate instance", func(t *testing.T) {
+		_, check := startupWithInventory(t)
+		check(2, "Failed to initialize runner instance", "already initialized", "BOXLITE_TEST_PREINITIALIZE=1")
+	})
+	t.Run("occupied port", func(t *testing.T) {
+		control, check := startupWithInventory(t)
+		port := control.Listener.Addr().(*net.TCPAddr).Port
+		check(1, "API server error", "already in use", "API_PORT="+strconv.Itoa(port))
+	})
+	t.Run("missing TLS certificate after bind", func(t *testing.T) {
+		_, check := startupWithInventory(t)
+		check(1, "API server error", "missing.crt", "API_VERSION=1", "ENABLE_TLS=true", "TLS_CERT_FILE=missing.crt")
 	})
 }
 
