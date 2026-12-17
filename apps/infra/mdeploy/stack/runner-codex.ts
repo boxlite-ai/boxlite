@@ -21,19 +21,31 @@ const files = ['common.sh', 'setup.sh', 'start.sh', 'LICENSE', 'NOTICE'].map(nam
 export function renderStagedCodexPolicy(bucket: string) {
   const url = `gs://${bucket}/${CODEX_ARTIFACT.prefix}/${CODEX_ARTIFACT.name}`
   const fetch = artifactFetchCommand({ artifact: { transport: 'gcs' }, url, destination: '$work/archive' })
-  const sums = [{ name: 'codex', hash: codex.executableSha256 }, ...files]
+  const sums = [{ name: 'bin/codex', hash: codex.executableSha256 }, ...files]
     .map(({ name, hash }) => `${hash}  ${name}`).join('\n')
   // A script-only rollout must preserve every directory bound by existing Boxes.
-  const digest = createHash('sha256').update(sums).digest('hex')
+  const digest = createHash('sha256').update('host-owned-v1').update(codex.packageSha256).update(sums).digest('hex')
   const release = `${root}/${codex.version}/${codex.platform}-${digest}`
   const unpack = files.map(({ name, bytes }) =>
     `printf '%s' '${bytes}' | base64 -d | gzip -d > "$work/bundle/${name}"`).join('\n')
   const verify = `verify() (
   cd "$1" || exit 1
-  for file in codex common.sh setup.sh start.sh LICENSE NOTICE; do
+  set -o pipefail
+  # OS Config runs as root. Runner rejects archive-owned directories and helpers.
+  foreign=$(find . ! -uid "$(id -u)" -print -quit -o ! -gid "$(id -g)" -print -quit) || exit 1
+  [ -z "$foreign" ] || exit 1
+  for file in codex-package.json common.sh setup.sh start.sh LICENSE NOTICE; do
     [ -f "$file" ] && [ ! -L "$file" ] || exit 1
   done
-  [ -x codex ] || exit 1
+  for exe in bin/codex bin/codex-code-mode-host bin/codex-exec-server codex-resources/bwrap codex-path/rg; do
+    [ -x "$exe" ] || exit 1
+  done
+  # The pinned tree digest covers every packaged file, including nested libraries and notices.
+  paths=(bin codex-resources codex-path codex-package.json)
+  bad=$(find "\${paths[@]}" ! -type d ! -type f -print -quit) || exit 1
+  [ -z "$bad" ] || exit 1
+  tree=$(find "\${paths[@]}" -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum) || exit 1
+  [ "$tree" = '${codex.packageSha256}  -' ] || exit 1
   printf '%s\\n' '${sums}' | sha256sum --check --status
 )
 ready() {
@@ -58,10 +70,11 @@ if ! verify '${release}' 2>/dev/null; then
   timeout --kill-after=5s 120s ${fetch}
   printf '%s  %s\\n' '${codex.archiveSha256}' "$work/archive" | sha256sum --check --status
   mkdir "$work/bundle"
-  tar -xOzf "$work/archive" codex-x86_64-unknown-linux-musl > "$work/bundle/codex"
+  tar --no-same-owner -xzf "$work/archive" -C "$work/bundle"
   ${unpack}
   chmod 0755 "$work/bundle"
-  chmod 0555 "$work/bundle/codex" "$work/bundle/"*.sh
+  chmod -R a+rX,go-w "$work/bundle"
+  chmod 0555 "$work/bundle/"*.sh
   chmod 0444 "$work/bundle/LICENSE" "$work/bundle/NOTICE"
   verify "$work/bundle"
   mv -T -- "$work/bundle" '${release}'

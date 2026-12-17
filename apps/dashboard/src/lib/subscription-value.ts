@@ -1,14 +1,15 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
 import type { OrganizationPlan, Plan } from '@/billing-api'
 import type { BoxHourlyPrice, BoxSpec } from './box-price'
-import { PLAN_BOX_LIMITS, planTierIndex } from '@/components/billing/planBenefits'
+import { isLegacyStarter, PLAN_BOX_LIMITS, planTierIndex } from '@/components/billing/planBenefits'
 
 /** Catalog economics, not the ledger debit rate or the customer's paid invoice. */
 export function subscriptionValue(plan: Plan | undefined) {
   const price = plan?.priceMonthlyCents
   const quota = plan?.includedQuotaCents
   if (
-    !plan?.selfServe ||
+    !plan ||
+    (!plan.selfServe && !isLegacyStarter(plan)) ||
     price == null ||
     quota == null ||
     !Number.isFinite(price) ||
@@ -37,6 +38,7 @@ export function boxSubscriptionValue(
       .find((candidate) => {
         const limits = PLAN_BOX_LIMITS[planTierIndex(candidate.name)]
         return (
+          !isLegacyStarter(candidate) &&
           subscriptionValue(candidate) &&
           limits &&
           spec.cpu <= limits.cpu &&

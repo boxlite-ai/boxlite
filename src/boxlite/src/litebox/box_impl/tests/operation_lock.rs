@@ -1078,7 +1078,7 @@ async fn remove_clone_while_sibling_is_registering(moved: bool) {
         .config
         .box_home
         .join("disks/disk.qcow2");
-    let base = read_backing_chain(&child_disk).pop().unwrap();
+    let base = read_backing_chain(&child_disk).unwrap().pop().unwrap();
     let record = bx
         .runtime
         .base_disk_mgr
@@ -1137,7 +1137,10 @@ async fn remove_clone_while_sibling_is_registering(moved: bool) {
         .config
         .box_home
         .join("disks/disk.qcow2");
-    assert_eq!(read_backing_chain(&sibling_disk), vec![base.clone()]);
+    assert_eq!(
+        read_backing_chain(&sibling_disk).unwrap(),
+        vec![base.clone()]
+    );
     drop(source_admission);
     bx.runtime.remove_box(sibling.id(), false).unwrap();
     assert!(
@@ -1172,14 +1175,14 @@ async fn clone_gc_preserves_a_base_used_only_by_another_base() {
         .config
         .box_home
         .join("disks/disk.qcow2");
-    let chain = crate::disk::read_backing_chain(&disk);
+    let chain = crate::disk::read_backing_chain(&disk).unwrap();
     assert_eq!(chain.len(), 2);
 
     runtime.remove_box(root.id(), true).unwrap();
     runtime.remove_box(child.id(), true).unwrap();
 
     assert_eq!(
-        crate::disk::read_backing_chain(&disk),
+        crate::disk::read_backing_chain(&disk).unwrap(),
         chain,
         "removing a clone broke the surviving grandchild's backing chain"
     );
@@ -1219,7 +1222,7 @@ async fn remove_clone_with_snapshot_dependency(unreadable_header: bool) {
     std::fs::remove_file(&keeper_disk).unwrap();
     create_disk_for_test(&disk_test_backend(&keeper));
 
-    let chain = read_backing_chain(saved.disk_info.as_path());
+    let chain = read_backing_chain(saved.disk_info.as_path()).unwrap();
     assert_eq!(chain.len(), 1);
     if unreadable_header {
         std::fs::write(saved.disk_info.as_path(), b"QFI\xfb").unwrap();

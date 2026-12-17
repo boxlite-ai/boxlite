@@ -344,6 +344,7 @@ test('a service account is granted its roles on the run that created it', async 
       'roles/logging.configWriter',
       'roles/monitoring.editor',
       'roles/osconfig.osPolicyAssignmentAdmin',
+      'roles/osconfig.osPolicyAssignmentReportViewer',
       'roles/redis.admin',
       'roles/resourcemanager.projectIamAdmin',
       'roles/run.admin',
@@ -433,7 +434,7 @@ test('a policy write that lost the read-modify-write race is retried, not report
   const roles = new Set(
     grants.map((argv: string[]) => argv.find((arg) => arg.startsWith('--role='))?.slice('--role='.length)),
   )
-  assert.equal(roles.size, 20, 'every role has to land, whichever attempt lands it')
+  assert.equal(roles.size, 21, 'every role has to land, whichever attempt lands it')
   // Three conflicts, three retries: the attempts exceed the roles by exactly
   // what was refused, so nothing was skipped and nothing retried blindly.
   assert.equal(grants.length, roles.size + 3, `attempts: ${grants.length}`)

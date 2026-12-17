@@ -10,7 +10,7 @@ The experimental integration attaches virtio-blk, reporting balloon, vsock,
 aggregate virtio-fs, Linux gvproxy networking and virtio-console. It boots the
 pinned kernel and guest root, receives the guest ready notification and can
 initialize and execute an Alpine box. Unsupported requests fail explicitly:
-missing/non-ELF kernels, a virtio-fs root, nested virtualization and datagram
+missing/non-ELF kernels, a virtio-fs root, checkpoint restore and datagram
 network backends.
 
 The engine takes its kernel from the custom-kernel RC until the runtime bundles
@@ -45,6 +45,26 @@ request without an engine asks for the default Libkrun engine, so it does not
 reuse a native box either. The REST
 runtime rejects the option, and a REST server rejects uploaded archives that
 carry it.
+
+## Nested KVM
+
+On Linux x86_64, rebuild the kernel with `make vmm:boot:host`.
+Enable `ExperimentalFeature::NestedVirtualization` alongside the two features
+above and keep these permissions on restart. Before creating the box, call
+`boxlite::experimental::nested_virtualization::configure(&mut options)`.
+
+The host must enable nested KVM and expose VMX or SVM in its supported guest
+CPUID. Build KVM and the matching vendor driver into the guest kernel.
+
+Native uses the same device mapping as libkrun. The workload receives the
+guest's `/dev/kvm` and opens it with its own credentials and resource limits.
+
+Native hides VMX and SVM and omits the device by default.
+Nested boxes cannot export memory snapshots.
+
+Run `make test:integration:vmm:nested` with a static C toolchain and Python 3.
+The test checks isolation alongside an ordinary box and runs a child vCPU to `KVM_EXIT_HLT`.
+A statically linked Native VMM boots the pinned Linux kernel with two child vCPUs and repeats after restart.
 
 ## Where to look when it stops
 

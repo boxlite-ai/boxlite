@@ -149,6 +149,10 @@ impl Vcpu for Cpu {
     }
 }
 impl X86Vcpu for Cpu {
+    fn detach(self) -> boxlite_hypervisor::VcpuDetach<Self> {
+        panic!("unexpected vCPU detach")
+    }
+
     fn set_cpu_features(
         &mut self,
         cpuid: &[boxlite_hypervisor::X86CpuidEntry],
@@ -190,6 +194,7 @@ fn config() -> crate::VmConfig {
         vsock: None,
         network: None,
         virtio_console: false,
+        nested_virtualization: false,
         hotplug_mib: 0,
     }
 }
@@ -1099,6 +1104,10 @@ fn kvm_export_after_split_mmio_pause() {
     }
 
     impl X86Vcpu for SplitMmioVcpu {
+        fn detach(self) -> boxlite_hypervisor::VcpuDetach<Self> {
+            panic!("unexpected vCPU detach")
+        }
+
         fn set_cpu_features(
             &mut self,
             cpuid: &[boxlite_hypervisor::X86CpuidEntry],

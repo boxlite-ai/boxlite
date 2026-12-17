@@ -395,6 +395,10 @@ impl boxlite_hypervisor::X86Vm for MockVm {
 
 #[cfg(target_arch = "x86_64")]
 impl boxlite_hypervisor::X86Vcpu for MockVcpu {
+    fn detach(self) -> boxlite_hypervisor::VcpuDetach<Self> {
+        panic!("unexpected vCPU detach")
+    }
+
     fn set_cpu_features(
         &mut self,
         _cpuid: &[boxlite_hypervisor::X86CpuidEntry],

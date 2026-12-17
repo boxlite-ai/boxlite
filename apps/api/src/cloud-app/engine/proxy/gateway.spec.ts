@@ -149,6 +149,63 @@ describe('App origin gateway', () => {
     expect(await reported.json()).toMatchObject({ error: { code: 'insufficient_balance' } })
     expect(resources.wake).toHaveBeenCalledTimes(2)
   })
+  it('wakes a Box reported stopped by the tunnel despite a cached running state', async () => {
+    const { request, resources } = site()
+    jest
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(
+        Response.json({ code: 'stopped' }, { status: 409, headers: { 'X-BoxLite-Error-Code': 'stopped' } }),
+      )
+    expect(await (await request()).json()).toMatchObject({ error: { code: 'starting' } })
+    expect(resources.wake).toHaveBeenCalledWith('box')
+  })
+
+  it.each([409, 503])('preserves an application %i that mentions startup', async (status) => {
+    const { request, resources } = site()
+    const body = { code: 'custom_error', message: 'box_starting dependency failed' }
+    jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(Response.json(body, { status }))
+    expect(await (await request()).json()).toEqual(body)
+    expect(resources.wake).not.toHaveBeenCalled()
+  })
+
+  it('returns a stalled 503 stream with its prefix and later bytes intact', async () => {
+    const { request } = site()
+    const stream = new TransformStream<Uint8Array, Uint8Array>()
+    const writer = stream.writable.getWriter()
+    jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response(stream.readable, { status: 503 }))
+    const pending = request()
+    await writer.write(new TextEncoder().encode('BOX_STOPPED'))
+    const response = await pending
+    const bytes = response.arrayBuffer()
+    await writer.write(new Uint8Array([0x80]))
+    await writer.close()
+    expect(new Uint8Array(await bytes)).toEqual(new Uint8Array([...new TextEncoder().encode('BOX_STOPPED'), 0x80]))
+  }, 2000)
+
+  it('passes through a large 503 without interpreting a truncated startup message', async () => {
+    const { request } = site()
+    const text = 'BOX_STOPPED' + ' '.repeat(8192)
+    jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response(text, { status: 503 }))
+    expect(await (await request()).text()).toBe(text)
+  })
+
+  it('shows startup while the supervisor waits for the service to listen', async () => {
+    const { request, resources } = site()
+    jest
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(
+        Response.json({ error: 'service_unavailable' }, { status: 503, headers: { 'Retry-After': '3' } }),
+      )
+    expect(await (await request()).json()).toMatchObject({ error: { code: 'starting' } })
+    expect(resources.wake).not.toHaveBeenCalled()
+  })
+
+  it.each(['box_starting', 'BOX_STARTING'])('shows startup without waking again on proxy %s', async (code) => {
+    const { request, resources } = site()
+    jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(Response.json({ code }, { status: 503 }))
+    expect(await (await request()).json()).toMatchObject({ error: { code: 'starting' } })
+    expect(resources.wake).not.toHaveBeenCalled()
+  })
   it('distinguishes wake-up responses, an App-provided 503, a gateway failure and a timeout', async () => {
     const { request, resources } = site()
     const upstream = jest.spyOn(globalThis, 'fetch')

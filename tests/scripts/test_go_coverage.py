@@ -70,13 +70,26 @@ class GoCoverageTest(unittest.TestCase):
                     for module, tests in {
                         'go': ['TestSSHUsageConfiguredLocalBoxReturnsOwnedEmptyBatchWithoutBoot',
                                'TestNestedVirtualizationCreateAuthorization'],
-                        'runner': ['TestRunnerDrainsPollOnSIGTERM', 'TestNestedVirtualizationRunnerCreateAndReplay'],
+                        'runner': ['TestRunnerDrainsPollOnSIGTERM', 'TestNestedVirtualizationRunnerCreateAndReplay',
+                                   'TestIntegrationBoxLifecycleHTTP', 'TestIntegrationUploadOverwriteHTTP',
+                                   'TestRunnerClientAdapterLifecycle', 'TestRunnerStartupWithEmptyRuntime',
+                                   'TestEmptyInventoryClearsPreviousAllocation',
+                                   'TestCollectorKeepsLastAllocationWhenRuntimeCloses',
+                                   'TestInspectRunnerServicesTracksRuntimeHealth',
+                                   'TestHeartbeatIncludesMetricsForHealthyRuntime',
+                                   'TestHeartbeatReportsRuntimeFailureWithoutMetricsAndRetries',
+                                   'TestGetBoxInfoDistinguishesMissingBoxFromUnavailableRuntime'],
                     }.items():
                         args = focused[module]
                         selector = args[args.index('-run') + 1]
                         self.assertEqual(ordinary[module][ordinary[module].index('-skip') + 1], selector)
                         for case in tests:
                             self.assertRegex(case, selector)
+                        if module == 'runner':
+                            self.assertNotRegex('TestRunnerStartupFailures', selector)
+                            for package in ('./cmd/runner', './pkg/boxlite', './pkg/api/controllers', './pkg/backend',
+                                            './internal/metrics', './pkg/runner', './pkg/runner/v2/healthcheck', './pkg/services'):
+                                self.assertIn(package, args)
                         self.assertIsNone(re.search(selector, 'TestIntegrationExecutionInventoryRecoveryHTTP'))
                         self.assertNotIn('./...', args)
                         profile = root / 'target/coverage' / ('go-sdk.out' if module == 'go' else 'runner.out')

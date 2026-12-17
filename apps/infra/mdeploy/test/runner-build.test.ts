@@ -383,21 +383,21 @@ test('--check does not demand the clean tree a staging build does', async () => 
   await assert.rejects(() => drive(dirty), /uncommitted changes/)
 })
 
-test('GCP dev stages pinned OpenCode and Codex archives independently of the commit Runner', async (t: TestContext) => {
+for (const stage of ['dev', 'prod']) test(`GCP ${stage} stages pinned agents independently of the commit Runner`, async (t: TestContext) => {
   const directory = mkdtempSync(join(tmpdir(), 'runner-build-opencode-'))
   t.after(() => rmSync(directory, { force: true, recursive: true }))
   const configFile = join(directory, 'stage.json')
   const config = JSON.parse(readFileSync(EXAMPLE, 'utf8'))
-  config.stages = { dev: config.stages.dev2 }
+  config.stages = { [stage]: config.stages.dev2 }
   writeFileSync(configFile, JSON.stringify(config))
 
-  const root = 'gs://boxlite-app-dev-artifacts-your-gcp-project-id'
+  const root = `gs://boxlite-app-${stage}-artifacts-your-gcp-project-id`
   const address = `${root}/${OPEN_CODE_ARTIFACT.prefix}/${OPEN_CODE_ARTIFACT.name}`
   const binary = `${root}/runner/${REF}/${STAGED_ARCHIVE}`
   const calls: string[][] = []
   const logs: string[] = []
-  const run = ({ checksum = openCode.archiveSha256, codexChecksum = codex.archiveSha256, staged = false, checking = false } = {}) => buildRunner({
-    argv: ['--stage', 'dev', ...(checking ? ['--check', '--tag', REF] : [])],
+  const run = ({ checksum = openCode.archiveSha256, codexChecksum = codex.archiveSha256, staged = false, checking = false, openCodeOnly = false } = {}) => buildRunner({
+    argv: ['--stage', stage, ...(checking ? ['--check', '--tag', REF] : [])],
     environment: { MSTAGE_CONFIG: configFile },
     cwd: new URL('../..', import.meta.url).pathname,
     log: (line) => logs.push(line),
@@ -408,7 +408,7 @@ test('GCP dev stages pinned OpenCode and Codex archives independently of the com
     })) as never,
     run: happy(calls, {
       [`storage ls ${root}/runner/${REF}/`]: ok(`${binary}\n${binary}.sha256\n`),
-      [`storage ls ${root}/${OPEN_CODE_ARTIFACT.prefix}/`]: staged ? ok(address) : failed('matched no objects'),
+      [`storage ls ${root}/${OPEN_CODE_ARTIFACT.prefix}/`]: staged || openCodeOnly ? ok(address) : failed('matched no objects'),
       [`storage ls ${root}/${CODEX_ARTIFACT.prefix}/`]: staged ? ok(`${root}/${CODEX_ARTIFACT.prefix}/${CODEX_ARTIFACT.name}`) : failed('matched no objects'),
       [join(directory, CODEX_ARTIFACT.name)]: ok(`${codexChecksum}  ${CODEX_ARTIFACT.name}\n`),
       [join(directory, OPEN_CODE_ARTIFACT.name)]: ok(`${checksum}  ${OPEN_CODE_ARTIFACT.name}\n`),
@@ -439,7 +439,12 @@ test('GCP dev stages pinned OpenCode and Codex archives independently of the com
   assert.ok(!calls.some((call) => call.includes('cp')))
 
   calls.length = 0
+  assert.equal(await run({ openCodeOnly: true }), 0)
+  assert.ok(!calls.some(call => call.includes(openCode.url) || call[0] === 'docker'))
+  assert.ok(calls.some(call => call.includes(codex.url)))
+  calls.length = 0
   assert.equal(await run({ staged: true, checking: true }), 0)
   assert.ok(logs.includes('staged=complete'))
+  await assert.rejects(() => run({ staged: true, checking: true, codexChecksum: '0'.repeat(64) }), /Codex archive SHA-256 mismatch/)
   assert.ok(!calls.some(([file]) => file === 'timeout' || file === 'docker'))
 })

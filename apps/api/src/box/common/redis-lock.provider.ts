@@ -26,16 +26,24 @@ export async function withRedisTimeout<T>(
   operation: Promise<T>,
   timeoutMs: number,
   timeoutMessage: string,
+  signal?: AbortSignal,
 ): Promise<T> {
   let timeout: ReturnType<typeof setTimeout>
+  let onAbort: (() => void) | undefined
   const timeoutPromise = new Promise<never>((_, reject) => {
     timeout = setTimeout(() => reject(new Error(timeoutMessage)), timeoutMs)
+    if (signal) {
+      onAbort = () => reject(signal.reason)
+      if (signal.aborted) onAbort()
+      else signal.addEventListener('abort', onAbort, { once: true })
+    }
   })
 
   try {
     return await Promise.race([operation, timeoutPromise])
   } finally {
     clearTimeout(timeout)
+    if (onAbort) signal?.removeEventListener('abort', onAbort)
   }
 }
 

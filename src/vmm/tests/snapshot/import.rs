@@ -515,3 +515,19 @@ fn host_creation_and_failed_registration_are_constructor_errors() {
         [Call::Map { .. }, Call::Unmap { .. }]
     ));
 }
+
+#[test]
+fn nested_virtualization_rejects_saved_extensions() {
+    for (function, bit) in [(1, 32), (0x8000_0001, 4)] {
+        let mut m = machine(2);
+        let entries = &mut m.vcpus[1].state.cpuid;
+        entries.resize_with(2, Default::default);
+        entries[0].function = function;
+        entries[1].function = function;
+        entries[1].ecx = bit;
+        let (state, _) = snapshot(2, &m.encode().unwrap());
+        let err = reject_before_host_prepare(&state[..]);
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        assert!(err.to_string().contains("cold boot"));
+    }
+}

@@ -546,6 +546,12 @@ mod arch {
             if cr_res >= 0 {
                 return;
             }
+            // `dup3` already installed FD 0, and `stdin_read >= first_close` never overlaps
+            // 0..=2 or preserved targets. Closing it when `close_range` fails frees an FD
+            // slot so `/proc/self/fd` can open even under a full FD table.
+            if ctx.stdin_read >= ctx.first_close {
+                sc1(SYS_close, ctx.stdin_read as usize);
+            }
             let start_fd = if ctx.has_fd_gap { 3 } else { ctx.first_close };
             let dfd = open_at(
                 c"/proc/self/fd".as_ptr(),
@@ -617,9 +623,6 @@ mod arch {
     extern "C" fn child_entry(ctx_ptr: *const ChildCtx) -> ! {
         unsafe {
             let ctx = &*ctx_ptr;
-            if let Err(e) = write_pid_file(ctx.pid_file_path) {
-                fail_child(ctx, STAGE_PID_FILE, e);
-            }
             for &(s, d) in [(ctx.stdin_read, 0), (ctx.devnull, 1), (ctx.stderr_src, 2)]
                 .iter()
                 .chain(std::slice::from_raw_parts(
@@ -633,6 +636,9 @@ mod arch {
                 }
             }
             close_extra_fds(ctx);
+            if let Err(e) = write_pid_file(ctx.pid_file_path) {
+                fail_child(ctx, STAGE_PID_FILE, e);
+            }
             let lim = &*ctx.limits;
             let nofile = lim.max_open_files.map(|mf| {
                 let mut cur = [0u64; 2];
@@ -726,5 +732,160 @@ mod arch {
                 },
             );
         }
+    }
+}
+
+#[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64")))]
+mod tests {
+    use super::*;
+    use crate::jailer::LinuxSpawnPlan;
+    use crate::runtime::advanced_options::ResourceLimits;
+    use crate::util::pid_file::PidFileReader;
+    use std::fs::File;
+    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::path::Path;
+    use std::process::Command;
+
+    const EMFILE_CHILD_ENV: &str = "BOXLITE_TEST_LINUX_SPAWN_EMFILE_CHILD";
+    const EMFILE_TEST_NAME: &str =
+        "vmm::controller::linux_spawn::tests::write_pid_file_succeeds_when_parent_fd_table_is_full";
+
+    #[test]
+    fn write_pid_file_succeeds_when_parent_fd_table_is_full() {
+        if std::env::var_os(EMFILE_CHILD_ENV).is_none() {
+            let exe = std::env::current_exe().expect("resolve current test binary");
+            let output = Command::new(exe)
+                .args(["--exact", EMFILE_TEST_NAME, "--nocapture"])
+                .env(EMFILE_CHILD_ENV, "1")
+                .output()
+                .expect("spawn isolated test subprocess");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success(),
+                "isolated EMFILE test subprocess failed (status={:?})\nstdout:\n{}\nstderr:\n{}",
+                output.status,
+                stdout,
+                stderr,
+            );
+            assert!(
+                stdout.contains("1 passed"),
+                "isolated EMFILE test subprocess did not execute target test\nstdout:\n{}\nstderr:\n{}",
+                stdout,
+                stderr,
+            );
+            return;
+        }
+
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let stderr_file = File::create(dir.path().join("stderr.log")).expect("create stderr file");
+        let pid_file_path = dir.path().join("shim.pid");
+
+        let true_bin = if Path::new("/bin/true").exists() {
+            "/bin/true"
+        } else {
+            "/usr/bin/true"
+        };
+        let plan = LinuxSpawnPlan {
+            cmd: Command::new(true_bin),
+            resource_limits: ResourceLimits::default(),
+            pid_file_path: pid_file_path.clone(),
+            preserved_fds: Vec::new(),
+            detach: false,
+            cgroup_dir: None,
+        };
+
+        // Lower soft RLIMIT_NOFILE in this isolated subprocess so we can fill the FD table
+        // quickly without touching any other test in the suite.
+        let mut rlim = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlim) },
+            0,
+            "getrlimit(RLIMIT_NOFILE) failed: {}",
+            std::io::Error::last_os_error()
+        );
+        let target_soft = rlim.rlim_cur.min(128);
+        let lowered = libc::rlimit {
+            rlim_cur: target_soft,
+            rlim_max: rlim.rlim_max,
+        };
+        assert_eq!(
+            unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &lowered) },
+            0,
+            "setrlimit(RLIMIT_NOFILE) failed: {}",
+            std::io::Error::last_os_error()
+        );
+
+        // Fill every remaining FD slot with unrelated CLOEXEC FDs until EMFILE.
+        let mut dummy_fds: Vec<OwnedFd> = Vec::new();
+        loop {
+            let fd = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+            if fd < 0 {
+                let err = std::io::Error::last_os_error();
+                assert_eq!(
+                    err.raw_os_error(),
+                    Some(libc::EMFILE),
+                    "expected EMFILE while filling FD table, got: {err}"
+                );
+                break;
+            }
+            dummy_fds.push(unsafe { OwnedFd::from_raw_fd(fd) });
+        }
+
+        // Leave exactly 4 free FD slots: just enough for spawn_no_fork's parent-side setup
+        // (pipe2 x2, /dev/null x1, dup_above(stderr) x1), so the child enters child_entry with
+        // 0 free FD slots until close_extra_fds runs.
+        assert!(
+            dummy_fds.len() >= 4,
+            "expected at least 4 dummy FDs, got {}",
+            dummy_fds.len()
+        );
+        for _ in 0..4 {
+            dummy_fds.pop();
+        }
+
+        let outcome = spawn_no_fork(&plan, &stderr_file);
+
+        // Release dummy FDs before inspecting files/assertions.
+        drop(dummy_fds);
+
+        let pid = match outcome.expect(
+            "spawn_no_fork must succeed when child closes extra FDs before writing pid_file",
+        ) {
+            NoForkOutcome::Spawned { pid, stdin_write } => {
+                drop(stdin_write);
+                pid
+            }
+            NoForkOutcome::FallbackToCommand => return,
+        };
+
+        let mut status = 0i32;
+        loop {
+            let ret = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, 0) };
+            if ret < 0 {
+                if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                panic!("waitpid({pid}) failed: {}", std::io::Error::last_os_error());
+            }
+            break;
+        }
+        assert!(
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+            "expected child to exit cleanly, status={status}"
+        );
+
+        let record = PidFileReader::at(&pid_file_path)
+            .read_shim()
+            .expect("read and parse pid file record");
+        let identity = record.identity();
+        assert_eq!(identity.pid, pid);
+        assert!(
+            identity.start_time.is_some(),
+            "expected /proc/self/stat start time to be recorded once extra FDs are closed"
+        );
     }
 }

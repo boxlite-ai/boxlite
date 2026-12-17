@@ -18,6 +18,8 @@ a failure stops subsequent updates. Updates verify artifact checksums and readin
 and already-converged hosts need no restart. Intentional release rollback needs `--allow-downgrade`.
 Hosts retain their disks and local box state and are protected against replacement/deletion.
 
+When the release digest is missing or lacks a verified executable hash, SSM verifies the selected archive and compares its executable with the file on disk and the running systemd MainPID. If all three match, the binary step repairs the records in place. Unit and kernel checks still run and can independently require a service restart.
+
 AWS keeps box state on the root disk. Configure `deploy.runners.rootDiskGb` and omit the GCP-only
 `dataDiskGb` field, which AWS rejects; see [runner sizing](../configuration.md#runner-sizing).
 

@@ -328,8 +328,12 @@ export async function downloadDraftFile(asset, directory) {
 
 export async function readDraftUnits({ tag, sha, id, wheels, platforms }) {
   const release = api('releases/' + numberId(id))
-  assert.ok(release.draft && release.tag_name === tag && release.target_commitish === sha, 'Expected the draft for this tag and commit')
+  assert.ok(release.draft === true && release.tag_name === tag, 'Expected the matching draft release')
   await tagIdentity(tag, sha)
+  // GitHub can return a branch for an existing tag. Only an explicit commit can contradict the pinned SHA.
+  const target = release.target_commitish
+  assert.ok(typeof target === 'string' && target.length > 0, 'Missing draft target')
+  if (/^[0-9a-f]{40}$/i.test(target)) assert.equal(target, sha, 'Conflicting draft commit')
   return draftUnits({ tag, platforms, assets: releaseAssets(id), wheels })
 }
 

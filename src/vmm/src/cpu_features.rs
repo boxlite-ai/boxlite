@@ -25,6 +25,10 @@ use crate::{
 
 const LEAF_VENDOR: u32 = 0;
 const LEAF_FEATURES: u32 = 1;
+const LEAF_EXT_FEATURES: u32 = 0x8000_0001;
+const LEAF_SVM: u32 = 0x8000_000a;
+const VMX: u32 = 1 << 5;
+const SVM: u32 = 1 << 2;
 const LEAF_STRUCTURED_FEATURES: u32 = 7;
 const LEAF_TOPOLOGY: u32 = 0xb;
 const LEAF_TOPOLOGY_V2: u32 = 0x1f;
@@ -151,6 +155,62 @@ pub(crate) fn preflight_x86(
     caps.check_boot_leaf(memory_mib, &ram_ranges(memory_mib), requested_leaf)
 }
 
+use crate::lifecycle::Nesting;
+
+#[cfg(target_os = "linux")]
+pub(crate) fn check_nested_virtualization(entries: &[X86CpuidEntry]) -> io::Result<Nesting> {
+    let nesting = supported_nesting(entries)?;
+    let module = if nesting == Nesting::Svm {
+        "kvm_amd"
+    } else {
+        "kvm_intel"
+    };
+    let path = format!("/sys/module/{module}/parameters/nested");
+    let value = std::fs::read_to_string(&path)
+        .map_err(|e| io::Error::new(io::ErrorKind::Unsupported, format!("{path}: {e}")))?;
+    if !matches!(value.trim(), "Y" | "1") {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "KVM nesting is disabled",
+        ));
+    }
+    Ok(nesting)
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn supported_nesting(entries: &[X86CpuidEntry]) -> io::Result<Nesting> {
+    let unsupported = || {
+        io::Error::new(
+            io::ErrorKind::Unsupported,
+            "KVM lacks consistent guest VMX/SVM capabilities",
+        )
+    };
+    let unique = |leaf| {
+        let mut found = entries.iter().filter(|e| e.leaf == leaf);
+        let e = found.next().ok_or_else(unsupported)?;
+        if e.subleaf != 0 || found.next().is_some() {
+            return Err(unsupported());
+        }
+        Ok(e)
+    };
+    let vendor = unique(LEAF_VENDOR)?;
+    let name = [vendor.ebx, vendor.edx, vendor.ecx].map(u32::to_le_bytes);
+    match name.as_flattened() {
+        b"GenuineIntel" if unique(LEAF_FEATURES)?.ecx & VMX != 0 => Ok(Nesting::Vmx),
+        b"AuthenticAMD"
+            if unique(LEAF_EXT_FEATURES)?.ecx & SVM != 0 && unique(LEAF_SVM)?.ebx > 1 =>
+        {
+            Ok(Nesting::Svm)
+        }
+        _ => Err(unsupported()),
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn advertises_nesting(leaf: u32, ecx: u32) -> bool {
+    (leaf == LEAF_FEATURES && ecx & VMX != 0) || (leaf == LEAF_EXT_FEATURES && ecx & SVM != 0)
+}
+
 /// The CPUID of vCPU `index` of `count`: `supported` with APIC ID `index`, one
 /// package of `count` single-thread cores, a 64-byte CLFLUSH line, and the
 /// hypervisor and TSC-deadline bits.
@@ -158,7 +218,12 @@ pub(crate) fn preflight_x86(
 /// The VMM masks SHSTK because KVM snapshots do not capture the shadow stack
 /// pointer (SSP) via `KVM_GET_ONE_REG`. `boxlite-hypervisor` rejects CPUID that
 /// advertises SHSTK with `Unsupported` during capture and restore.
-pub(crate) fn vcpu_cpuid(supported: &[X86CpuidEntry], index: u8, count: u8) -> Vec<X86CpuidEntry> {
+pub(crate) fn vcpu_cpuid(
+    supported: &[X86CpuidEntry],
+    index: u8,
+    count: u8,
+    nesting: Nesting,
+) -> Vec<X86CpuidEntry> {
     debug_assert!(index < count && count <= MAX_VCPUS);
     let apic_id = u32::from(index);
     let amd = is_amd(supported);
@@ -176,12 +241,19 @@ pub(crate) fn vcpu_cpuid(supported: &[X86CpuidEntry], index: u8, count: u8) -> V
                 entry.ebx =
                     (entry.ebx & 0xff) | (CLFLUSH_LINE << 8) | (logical << 16) | (apic_id << 24);
                 entry.ecx |= HYPERVISOR | TSC_DEADLINE;
+                if nesting != Nesting::Vmx {
+                    entry.ecx &= !VMX;
+                }
                 entry.edx = if count > 1 {
                     entry.edx | HTT
                 } else {
                     entry.edx & !HTT
                 };
             }
+            LEAF_SVM if nesting != Nesting::Svm => {
+                (entry.eax, entry.ebx, entry.ecx, entry.edx) = (0, 0, 0, 0);
+            }
+            LEAF_EXT_FEATURES if nesting != Nesting::Svm => entry.ecx &= !SVM,
             LEAF_STRUCTURED_FEATURES if !entry.subleaf_required || entry.subleaf == 0 => {
                 entry.ecx &= !SHSTK;
             }

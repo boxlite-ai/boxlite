@@ -12,8 +12,10 @@ jest.mock('http-proxy-middleware', () => ({
 
 import { DynamicModule } from '@nestjs/common'
 import { MODULE_METADATA } from '@nestjs/common/constants'
+import { ConfigService } from '@nestjs/config'
 import { Test } from '@nestjs/testing'
 import { TypeOrmModule } from '@nestjs/typeorm'
+import { TYPEORM_MODULE_OPTIONS } from '@nestjs/typeorm/dist/typeorm.constants'
 import { DataSource } from 'typeorm'
 import { getRedisOptionsToken } from '@nestjs-modules/ioredis'
 import { AppModule } from './app.module'
@@ -33,6 +35,25 @@ jest.mock('./database/advisory-locked-migrations', () => ({
 // it and no request path touches it — so dropping this registration disables
 // billing silently. It was in fact lost once in a convergence merge (#715).
 describe('AppModule registrations', () => {
+  it('bounds TypeORM cache commands and tolerates cache failures', () => {
+    const imports = Reflect.getMetadata(MODULE_METADATA.IMPORTS, AppModule) as any[]
+    const core = imports.find((entry) => entry.module === TypeOrmModule).imports[0]
+    const factory = core.providers.find((entry: any) => entry.provide === TYPEORM_MODULE_OPTIONS)
+    const config = new ConfigService({
+      production: false,
+      database: { host: 'localhost', port: 5432, username: 'test', password: '', database: 'test' },
+      redis: { host: 'localhost', port: 6379 },
+    })
+    const { cache } = factory.useFactory(new TypedConfigService(config))
+
+    expect(cache).toMatchObject({
+      type: 'ioredis',
+      ignoreErrors: true,
+      options: { keyPrefix: 'typeorm:', commandTimeout: 1_000 },
+    })
+    expect(cache.options.connectTimeout).toBeUndefined()
+  })
+
   it('registers the usage ledger', () => {
     const imports = Reflect.getMetadata(MODULE_METADATA.IMPORTS, AppModule) as Array<unknown>
 

@@ -23,6 +23,10 @@ export interface PaginatedAuditLogs {
     'page': number;
     'totalPages': number;
     /**
+     * True when more matching rows exist than the capped total reports; total is exact when this is false or absent
+     */
+    'hasMore'?: boolean;
+    /**
      * Token for next page in cursor-based pagination
      */
     'nextToken'?: string;

@@ -36,6 +36,7 @@ pub(super) fn config(vcpu_count: u8) -> VmConfig {
         vsock: None,
         network: None,
         virtio_console: false,
+        nested_virtualization: false,
         hotplug_mib: 0,
     }
 }
@@ -504,6 +505,10 @@ impl Vcpu for FailingCpu {
 }
 
 impl X86Vcpu for FailingCpu {
+    fn detach(self) -> boxlite_hypervisor::VcpuDetach<Self> {
+        panic!("unexpected vCPU detach")
+    }
+
     fn set_cpu_features(
         &mut self,
         cpuid: &[boxlite_hypervisor::X86CpuidEntry],

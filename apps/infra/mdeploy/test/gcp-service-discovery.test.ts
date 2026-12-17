@@ -85,6 +85,19 @@ for (const stage of ['dev', 'prod', 'preview', 'stage']) {
     for (const service of services) {
       assert.deepEqual(service.args.labels, { stage }, `${service.logical} is missing its stage discovery label`)
       assert.equal(Object.hasOwn(service.args.template, 'labels'), false, 'inventory labels belong to the Service')
+      assert.equal(
+        service.args.template.executionEnvironment,
+        'EXECUTION_ENVIRONMENT_GEN2',
+        `${service.logical} runs on the first-generation runtime`,
+      )
+      // The concurrency pin is the API's, shared with its worker through the
+      // template they both build from — the collector and the registry proxy
+      // keep the platform's CPU-derived default.
+      assert.equal(
+        service.args.template.maxInstanceRequestConcurrency,
+        ['Api', 'CloudAppWorker'].includes(service.logical) ? 80 : undefined,
+        `${service.logical} declares a concurrency outside the API's scope`,
+      )
     }
   })
 }

@@ -73,7 +73,7 @@ async fn disk_lock_serializes_snapshot_markers_across_handles() {
     .expect("snapshot requests stalled after releasing the database writer")
     .unwrap();
     assert_eq!(
-        read_backing_chain(&disk),
+        read_backing_chain(&disk).unwrap(),
         vec![
             second.disk_info.as_path().canonicalize().unwrap(),
             first.disk_info.as_path().canonicalize().unwrap(),

@@ -17,6 +17,24 @@ func testMonitor(boxes []Box) *Monitor {
 	return New(slog.New(slog.NewTextHandler(io.Discard, nil)), func(context.Context) ([]Box, error) { return boxes, nil }, nil)
 }
 
+func TestMemoryIncidentCancellationDuringListDiscardsSnapshot(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	m := testMonitor(nil)
+	m.list = func(context.Context) ([]Box, error) {
+		cancel()
+		return []Box{{ID: "stale"}}, nil
+	}
+	m.read = func(context.Context, Box) (uint64, error) {
+		t.Fatal("read after cancellation")
+		return 0, nil
+	}
+	m.Observe(ctx, time.Now(), 95)
+	if len(m.reports) != 0 {
+		t.Fatal("queued snapshot after cancellation")
+	}
+}
+
 func TestMemoryIncidentImmediateTopFiveAndThreshold(t *testing.T) {
 	m := testMonitor([]Box{{ID: "zero"}, {ID: "b"}, {ID: "a", Image: "image:a"}, {ID: "c"}, {ID: "d"}, {ID: "e"}, {ID: "f"}})
 	reads := 0

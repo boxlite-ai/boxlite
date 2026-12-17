@@ -37,6 +37,18 @@ Reverting this migration restores a nullable `varchar(10)` and the original uniq
 constraint. Restoring historical code values requires a backup taken before the drop.
 Reverting the pre-deploy migration drops the attribution column and its partial index.
 
+### Box failure cause
+
+A Box records why it failed. The pre-deploy migration adds the nullable `varchar`
+`box.failureCode`, which holds a control plane error code such as `engine_unavailable`
+or `image_pull_failed`. Every new failure overwrites it, with null when nothing can
+name the cause. For rows with a null code, the API uses the recorded image pull
+failure (`422 image_pull_failed`) or the recoverable flag (`429 resource_exhausted`).
+Without either signal it returns `500 internal`. No backfill is required.
+
+Reverting the migration drops the column. The API reads it whenever a Box in the
+error state is requested, so revert the API before the migration.
+
 ### Organization webhooks
 
 Every organization uses its ID as the Svix application UID. No backfill is required.

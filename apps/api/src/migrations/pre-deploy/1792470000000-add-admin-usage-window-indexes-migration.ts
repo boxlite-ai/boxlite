@@ -12,7 +12,7 @@ export class AddAdminUsageWindowIndexes1792470000000 implements MigrationInterfa
         index,
       ])
       // Interrupted concurrent builds leave invalid indexes that IF NOT EXISTS would skip.
-      if (existing?.indisvalid === false) await queryRunner.query(`DROP INDEX CONCURRENTLY ${index}`)
+      if (existing?.indisvalid === false) await queryRunner.query(`DROP INDEX CONCURRENTLY IF EXISTS ${index}`)
       await queryRunner.query(`CREATE INDEX CONCURRENTLY IF NOT EXISTS ${index}
         ON ${table} ("endAt", "startAt")`)
     }

@@ -291,7 +291,7 @@ state inline.
 | `suspensionReason` | `character varying` | nullable |
 | `suspensionCleanupGracePeriodHours` | `integer` | default `24` |
 | `image_count_limit` | `integer` | default `20`; catalog entries an organization may keep |
-| `domain_count_limit` | `integer` | default `1`; domain names an organization may hold, bound or released |
+| `domain_count_limit` | `integer` | default `1` for schema compatibility. Commerce rank determines managed domain admission |
 | `boxLimitedNetworkEgress` | `boolean` | default `false` |
 | `experimentalConfig` | `jsonb` | nullable |
 | `createdAt` / `updatedAt` | `timestamptz` | |
@@ -1060,14 +1060,14 @@ targets have no `app_id`, and a non-null `box_id` requires a valid port. App tar
 have no `box_id` or `port`. Unsupported target types and blank App references fail.
 
 Claim and binding run under `SELECT … FOR UPDATE` on the organization row; claim
-counts only platform names against `organization.domain_count_limit`. Neither
+counts only platform names against the effective subscription allowance. Neither
 operation touches `tunnel`. Binding a name held for another of the organization's
 ports sets the Box type/reference/port, clears `app_id` and `environment_id`, and leaves other names on
 that port alone. Unbinding (by full hostname, `DELETE /api/v1/domains/{hostname}/target`)
 clears the target references, environment and port, retaining the target type and the row.
 Destroying a Box and later deleting its database row preserve `box_id` and `port`.
 Lists and target resolution continue to return that stored target until explicit
-unbind or rebind. The REST binding endpoint validates the live Box and its
+unbind, rebind or domain deletion. The REST binding endpoint validates the live Box and its
 organization; no foreign key ties the domain's lifetime to Box cleanup.
 Revoking the tunnel also preserves the target: the name answers 404 until the port
 is declared again. Held names, including unbound names and bindings to deleted

@@ -3,7 +3,7 @@ set -eu
 # shellcheck source=common.sh
 . "${0%/*}/common.sh"
 [ -s "$token" ] && [ ! -L "$pidfile" ] || exit 1
-nohup "$dir/codex" app-server --listen ws://0.0.0.0:47098 \
+nohup "$dir/bin/codex" app-server --listen ws://0.0.0.0:47098 \
   --ws-auth capability-token --ws-token-file "$token" </dev/null >/dev/null 2>&1 &
 child=$!
 printf '%s\n' "$child" >"$pidfile"

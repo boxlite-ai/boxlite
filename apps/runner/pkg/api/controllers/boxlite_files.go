@@ -1,7 +1,9 @@
 package controllers
 
 import (
+	"context"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -11,6 +13,79 @@ import (
 	"github.com/boxlite-ai/runner/pkg/runner"
 	"github.com/gin-gonic/gin"
 )
+
+type fileUploadTarget struct {
+	copy      func(context.Context, io.Reader) error
+	lifetime  context.Context
+	checkLive func(context.Context) error
+}
+
+type uploadBoxHandle interface {
+	Info(ctx context.Context) (*boxlite.BoxInfo, error)
+	CopyInStream(ctx context.Context, guestDst string, r io.Reader, options ...boxlite.CopyInOption) error
+}
+
+// PrepareBoxliteFileUpload binds the stream to the currently running box handle.
+func PrepareBoxliteFileUpload(ctx context.Context, boxID, path string, overwrite bool) (fileUploadTarget, error) {
+	r, err := runner.GetInstance(nil)
+	if err != nil {
+		return fileUploadTarget{}, err
+	}
+	box, uploadCtx, err := r.Boxlite.PrepareFileUpload(ctx, boxID)
+	if err != nil {
+		return fileUploadTarget{}, err
+	}
+	return bindBoxUploadTarget(ctx, box, uploadCtx, path, overwrite)
+}
+
+func bindBoxUploadTarget(
+	ctx context.Context,
+	box uploadBoxHandle,
+	lifetime context.Context,
+	path string,
+	overwrite bool,
+) (fileUploadTarget, error) {
+	initial, err := box.Info(ctx)
+	if err != nil {
+		return fileUploadTarget{}, err
+	}
+	if initial.State != boxlite.StateRunning || (lifetime != nil && lifetime.Err() != nil) {
+		return fileUploadTarget{}, errUploadBoxStopped
+	}
+	return fileUploadTarget{
+		lifetime: lifetime,
+		copy: func(ctx context.Context, stream io.Reader) error {
+			if lifetime != nil && lifetime.Err() != nil {
+				return errUploadBoxStopped
+			}
+			copyCtx := ctx
+			if lifetime != nil {
+				var cancel context.CancelFunc
+				copyCtx, cancel = context.WithCancel(ctx)
+				defer cancel()
+				stop := context.AfterFunc(lifetime, cancel)
+				defer stop()
+			}
+			return box.CopyInStream(copyCtx, path, stream, boxlite.WithCopyOverwrite(overwrite))
+		},
+		checkLive: func(ctx context.Context) error {
+			if lifetime != nil && lifetime.Err() != nil {
+				return errUploadBoxStopped
+			}
+			current, err := box.Info(ctx)
+			if boxlite.IsNotFound(err) || boxlite.IsStopped(err) {
+				return errUploadBoxStopped
+			}
+			if err != nil {
+				return err
+			}
+			if current.State != boxlite.StateRunning || current.PID != initial.PID || !current.StartedAt.Equal(initial.StartedAt) {
+				return errUploadBoxStopped
+			}
+			return nil
+		},
+	}, nil
+}
 
 func BoxliteFileUpload(ctx *gin.Context) {
 	query, err := url.ParseQuery(ctx.Request.URL.RawQuery)
@@ -99,6 +174,11 @@ func BoxliteFileDownload(ctx *gin.Context) {
 // already worked out, and left the client (src/boxlite/src/rest/error.rs) no
 // envelope to read it from.
 func respondCopyError(ctx *gin.Context, err error) {
+	class, message := copyErrorDetails(err)
+	respondError(ctx, class.status, message, class.errorType, class.code)
+}
+
+func copyErrorDetails(err error) (sdkErrorClass, string) {
 	class, message := internalSDKError, err.Error()
 
 	var runtimeErr *boxlite.Error
@@ -112,7 +192,7 @@ func respondCopyError(ctx *gin.Context, err error) {
 		message = runtimeErr.Message
 	}
 
-	respondError(ctx, class.status, message, class.errorType, class.code)
+	return class, message
 }
 
 // respondError writes the error envelope openapi/box.openapi.yaml declares for

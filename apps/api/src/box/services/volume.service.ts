@@ -78,10 +78,7 @@ export class VolumeService {
   ): Promise<Volume> {
     const isFilestore = createVolumeDto.storageBackend === 'performance'
     if (isFilestore && this.configService.get('volume.filestoreSupported') === false) {
-      throw new NotImplementedException({
-        message: 'Filestore volumes are not supported in this deployment',
-        code: 'unsupported',
-      })
+      throw new NotImplementedException('Filestore volumes are not supported in this deployment')
     }
     if (!isFilestore && createVolumeDto.instance !== undefined) {
       throw new BadRequestError('instance is valid only when storageBackend is "performance"')
@@ -346,7 +343,11 @@ export class VolumeService {
     // volume's id is not part of this request and must not fail it.
     for (const volume of new Set(selected.values())) {
       if (volume.state !== VolumeState.READY) {
-        throw new BadRequestError(`Volume '${volume.name}' is not in a ready state. Current state: ${volume.state}`)
+        const message = `Volume '${volume.name}' is not in a ready state. Current state: ${volume.state}`
+        if (volume.state === VolumeState.ERROR) {
+          throw new ServiceUnavailableException({ message, code: 'engine_unavailable' })
+        }
+        throw new ConflictException(message)
       }
     }
 

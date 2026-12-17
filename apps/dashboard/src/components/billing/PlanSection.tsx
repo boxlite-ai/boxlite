@@ -22,7 +22,7 @@ export function PlanSection({ onViewPlans }: { onViewPlans?: () => void }) {
 
   const organizationPlan = organizationPlanQuery.data
   // Use the catalogue to resolve the current account's price.
-  const plans = plansQuery.data?.filter((plan) => plan.selfServe)
+  const plans = plansQuery.data
   const wallet = walletQuery.data
   const activeCatalogIndex = plans?.findIndex((plan) => plan.id === organizationPlan?.planId) ?? -1
   const activeCatalogPlan = activeCatalogIndex >= 0 ? plans?.[activeCatalogIndex] : undefined

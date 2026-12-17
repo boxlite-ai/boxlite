@@ -22,6 +22,7 @@ import (
 
 	boxlite "github.com/boxlite-ai/boxlite/sdks/go"
 	"github.com/boxlite-ai/runner/pkg/api/dto"
+	"github.com/boxlite-ai/runner/pkg/common"
 	"github.com/boxlite-ai/runner/pkg/models"
 	"github.com/boxlite-ai/runner/pkg/models/enums"
 	"github.com/containerd/errdefs"
@@ -41,12 +42,14 @@ type PulledImage struct {
 // Client wraps the BoxLite Go SDK to provide the same interface as the Docker client.
 // It manages VMs instead of containers, providing hardware-level isolation.
 type Client struct {
-	runtime    *boxlite.Runtime
-	logger     *slog.Logger
-	homeDir    string
-	kernelPath string
-	mu         sync.RWMutex
-	boxes      map[string]*boxlite.Box
+	runtime                *boxlite.Runtime
+	logger                 *slog.Logger
+	homeDir                string
+	kernelPath             string
+	mu                     sync.RWMutex
+	boxes                  map[string]*boxlite.Box
+	uploadCancels          map[string]*uploadCancel
+	uploadAdmissionsClosed bool
 	// What each freshly created box's image resolved to, until it has been
 	// reported once. Held in memory only: an entry lost to a runner restart is
 	// simply gone, and the control plane re-resolves on the next create.
@@ -86,6 +89,8 @@ type Client struct {
 	// check, before it fetches a handle. Tests use it to land a stop in that
 	// window; nil in production.
 	afterGuestStateCheck func(boxID string)
+	// uploadBoxFetcher replaces handle lookup in PrepareFileUpload tests; nil in production.
+	uploadBoxFetcher func(ctx context.Context, boxID string) (*boxlite.Box, error)
 }
 
 // ClientConfig holds configuration for the BoxLite client.
@@ -436,6 +441,9 @@ func (c *Client) HomeDir() string {
 // `timeout=0` means "use the runtime default (10s)". Negative values are
 // clamped by the SDK.
 func (c *Client) Shutdown(ctx context.Context, timeout time.Duration) error {
+	c.mu.Lock()
+	c.closeUploadAdmissionsLocked()
+	c.mu.Unlock()
 	return c.runtime.Shutdown(ctx, timeout)
 }
 
@@ -443,6 +451,7 @@ func (c *Client) Shutdown(ctx context.Context, timeout time.Duration) error {
 // so boxes get a graceful stop before the C handle is freed.
 func (c *Client) Close() error {
 	c.mu.Lock()
+	c.closeUploadAdmissionsLocked()
 	boxes := make([]*boxlite.Box, 0, len(c.boxes))
 	for id, bx := range c.boxes {
 		boxes = append(boxes, bx)
@@ -837,13 +846,20 @@ func (c *Client) recordPulledImage(ctx context.Context, boxId string, bx boxInfo
 	}
 }
 
+func boxLookupError(err error) error {
+	if boxlite.IsNotFound(err) {
+		return fmt.Errorf("%w: %w", common.ErrBoxMissing, err)
+	}
+	return err
+}
+
 // Start starts a stopped box and returns the runtime version.
 func (c *Client) Start(ctx context.Context, boxId string, authToken *string, metadata map[string]string) (string, error) {
 	// Same boundary check as Create: Start replays the volume mount record
 	// write from metadata and looks the box up by name, so a
 	// traversal-shaped id is rejected before any of that runs.
 	if strings.ContainsAny(boxId, "/\\") || strings.Contains(boxId, "..") {
-		return "", fmt.Errorf("invalid box id %q: must not contain path separators or '..'", boxId)
+		return "", errdefs.ErrInvalidArgument.WithMessage(fmt.Sprintf("invalid box id %q: must not contain path separators or '..'", boxId))
 	}
 
 	operation, err := c.lockCheckpointTarget(ctx, boxId)
@@ -887,6 +903,9 @@ func (c *Client) Stop(ctx context.Context, boxId string, force bool) error {
 	if err != nil {
 		return err
 	}
+	c.mu.Lock()
+	c.cancelFileUploadsLocked(boxId)
+	c.mu.Unlock()
 	err = bx.Stop(ctx)
 
 	// The stopped box's handle is spent either way, so drop it from the cache.
@@ -901,7 +920,7 @@ func (c *Client) Destroy(ctx context.Context, boxId string) error {
 	// volume mount record paths below all key off boxId, so a
 	// traversal-shaped id is rejected before any of them runs.
 	if strings.ContainsAny(boxId, "/\\") || strings.Contains(boxId, "..") {
-		return fmt.Errorf("invalid box id %q: must not contain path separators or '..'", boxId)
+		return errdefs.ErrInvalidArgument.WithMessage(fmt.Sprintf("invalid box id %q: must not contain path separators or '..'", boxId))
 	}
 
 	operation, err := c.checkpointOperations().Lock(ctx, boxId)
@@ -1162,7 +1181,7 @@ func (c *Client) getOrFetchBox(ctx context.Context, boxId string) (*boxlite.Box,
 		// ask a spent handle.
 		info, err := cached.Info(ctx)
 		if err != nil {
-			return nil, err
+			return nil, boxLookupError(err)
 		}
 		// Paused counts as up: the VM is frozen for a snapshot's point-in-time
 		// consistency, not stopped, and its handle still drives a live machine.
@@ -1179,13 +1198,12 @@ func (c *Client) getOrFetchBox(ctx context.Context, boxId string) (*boxlite.Box,
 	}
 	bx, err := c.runtime.Get(ctx, id)
 	if err != nil {
-		return nil, fmt.Errorf("box %s not found: %w", boxId, err)
+		return nil, boxLookupError(fmt.Errorf("box %s not found: %w", boxId, err))
 	}
 
 	c.mu.Lock()
 	c.boxes[boxId] = bx
 	c.mu.Unlock()
-
 	return bx, nil
 }
 
@@ -1206,6 +1224,7 @@ func (c *Client) getOrFetchBox(ctx context.Context, boxId string) (*boxlite.Box,
 // on that one box, and no other box's lookup should queue behind the wait.
 func (c *Client) forgetBox(boxId string) {
 	c.mu.Lock()
+	c.cancelFileUploadsLocked(boxId)
 	bx := c.boxes[boxId]
 	delete(c.boxes, boxId)
 	delete(c.pendingImageReports, boxId)
@@ -1231,6 +1250,7 @@ func (c *Client) evictBox(boxId string, stale *boxlite.Box) {
 	defer c.mu.Unlock()
 
 	if current, ok := c.boxes[boxId]; ok && current == stale {
+		c.cancelFileUploadsLocked(boxId)
 		delete(c.boxes, boxId)
 	}
 }

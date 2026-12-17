@@ -22,6 +22,7 @@ import { InjectDataSource } from '@nestjs/typeorm'
 import { EventEmitter2 } from '@nestjs/event-emitter'
 import { BaseRepository } from '../../common/repositories/base.repository'
 import { BoxEvents } from '../constants/box-events.constants'
+import { CHECKPOINT_CANCELLED_FOR_DELETION } from '../constants/checkpoint-deletion'
 import { BoxStateCause, BoxStateUpdatedEvent } from '../events/box-state-updated.event'
 import type { ActorKind } from '../../common/context/actor-kind.enum'
 import { BoxDesiredStateUpdatedEvent } from '../events/box-desired-state-updated.event'
@@ -676,7 +677,7 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
 
     const box = entity ?? (await this.findOneBy({ id }))
     if (!box) {
-      throw new NotFoundException('Box not found')
+      throw new NotFoundException({ message: 'Box not found', code: 'not_found' })
     }
 
     const previousBox = { ...box }
@@ -885,7 +886,8 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
       Object.assign(box, softDelete, {
         state: BoxState.ERROR,
         recoverable: false,
-        errorReason: 'Checkpoint operation cancelled for Box deletion',
+        failureCode: null,
+        errorReason: CHECKPOINT_CANCELLED_FOR_DELETION,
       })
       box.assertValid()
       const invariantChanges = box.enforceInvariants()
@@ -899,7 +901,8 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
         ...softDelete,
         state: BoxState.ERROR,
         recoverable: false,
-        errorReason: 'Checkpoint operation cancelled for Box deletion',
+        failureCode: null,
+        errorReason: CHECKPOINT_CANCELLED_FOR_DELETION,
         ...invariantChanges,
       }
       for (const key of Object.keys(setValues)) {
@@ -1012,6 +1015,7 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
       updateData: Partial<Box>
       whereCondition: FindOptionsWhere<Box>
       lockTimeoutMs?: number
+      ownsLock?: () => Promise<boolean>
       cause?: BoxStateCause
     },
   ): Promise<Box> {
@@ -1033,7 +1037,8 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
         loadEagerRelations: false,
       })
 
-      if (!box) {
+      // Waiting for this row can outlive the Redis owner without changing any Box fields.
+      if (!box || (params.ownsLock && !(await params.ownsLock()))) {
         throw new BoxConflictError()
       }
 
@@ -1417,6 +1422,7 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
       .set({
         state: BoxState.STARTED,
         errorReason: null,
+        failureCode: null,
         pending: false,
         // The rescue retires the error markers with the reason: a STARTED row
         // carries neither a stale recoverability claim nor the control-plane

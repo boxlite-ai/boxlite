@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { sanitizeBoxError } from './sanitize-error.util'
+import { failureCodeOf, sanitizeBoxError } from './sanitize-error.util'
 
 describe('sanitizeBoxError', () => {
   const PROXY = 'registry-proxy-abc.a.run.app'
@@ -65,59 +65,21 @@ describe('sanitizeBoxError', () => {
     })
   })
 
-  // A gateway's error body parses as JSON but is nobody's runner report: the
-  // recovery markers must keep it on the control plane's side of the line, or
-  // the completion cold path would read it as the runner's own failure.
-  it('treats JSON without the runner shape as control-plane words', () => {
-    expect(sanitizeBoxError('{"error":"bad gateway"}')).toEqual({
-      recoverable: false,
-      errorReason: '{"error":"bad gateway"}',
-      runnerReported: false,
-    })
+  it.each([true, false])('preserves recoverable=%s in object and JSON runner reports', (recoverable) => {
+    const report = { recoverable, errorReason: 'disk full' }
+    const expected = { ...report, runnerReported: true }
+    expect(sanitizeBoxError(report)).toEqual(expected)
+    expect(sanitizeBoxError(JSON.stringify(report))).toEqual(expected)
   })
 
-  it('marks a report runner-reported only when both marker fields carry their types', () => {
-    expect(sanitizeBoxError(JSON.stringify({ recoverable: true, errorReason: 'disk full' }))).toEqual({
-      recoverable: true,
-      errorReason: 'disk full',
-      runnerReported: true,
-    })
-    expect(sanitizeBoxError(JSON.stringify({ recoverable: false, errorReason: 'denied' }))).toEqual({
-      recoverable: false,
-      errorReason: 'denied',
-      runnerReported: true,
-    })
-    // Half a report is not a report.
-    expect(sanitizeBoxError('{"recoverable":true}')).toEqual({
-      recoverable: false,
-      errorReason: '{"recoverable":true}',
-      runnerReported: false,
-    })
-  })
-
-  // The report also travels as an object in process, and its marker fields
-  // must carry their types there too: nobody typed the shape a transport
-  // invented, and wrong-typed markers are control-plane words like any other.
-  it('marks an object report runner-reported only when its fields carry their types', () => {
-    expect(sanitizeBoxError({ recoverable: true, errorReason: 'disk full' })).toEqual({
-      recoverable: true,
-      errorReason: 'disk full',
-      runnerReported: true,
-    })
-    expect(sanitizeBoxError({ recoverable: 'yes', errorReason: 'disk full' })).toEqual({
-      recoverable: false,
-      errorReason: '[object Object]',
-      runnerReported: false,
-    })
-    expect(sanitizeBoxError({ recoverable: true })).toEqual({
-      recoverable: false,
-      errorReason: '[object Object]',
-      runnerReported: false,
-    })
-  })
-
-  it('handles a null error as control-plane words', () => {
-    expect(sanitizeBoxError(null)).toEqual({ recoverable: false, errorReason: 'null', runnerReported: false })
+  it.each([
+    '{"error":"bad gateway"}',
+    '{"recoverable":true}',
+    { recoverable: 'yes', errorReason: 'disk full' },
+    { recoverable: true },
+    null,
+  ])('does not attribute %j to the runner', (error) => {
+    expect(sanitizeBoxError(error)).toEqual({ recoverable: false, runnerReported: false, errorReason: String(error) })
   })
 
   it('keeps Filestore mount targets out of public error reasons', () => {
@@ -143,5 +105,30 @@ describe('sanitizeBoxError', () => {
     const direct = failedPull('quay.io/acme/app:1', 'https://quay.io/v2/acme/app/manifests/1')
 
     expect(sanitizeBoxError(new Error(direct)).errorReason).toBe(direct)
+  })
+})
+
+describe('Runner failure metadata', () => {
+  it('keeps a code-only error eligible for late completion without trusting attribution flags', () => {
+    expect(sanitizeBoxError('{"errorReason":"failed","code":"engine_unavailable","runnerReported":true}')).toEqual({
+      errorReason: 'failed',
+      code: 'engine_unavailable',
+      recoverable: false,
+      runnerReported: false,
+    })
+  })
+
+  it('prefers the reported cause over inferred disk or image failures', () => {
+    const failure = sanitizeBoxError('{"errorReason":"failed","recoverable":true,"code":"engine_unavailable"}')
+    expect(failureCodeOf(failure, true)).toBe('engine_unavailable')
+  })
+
+  it('ignores a non-text code and refuses a Runner override of failure attribution', () => {
+    expect(sanitizeBoxError('{"errorReason":"failed","recoverable":false,"code":500}').code).toBeUndefined()
+    expect(
+      sanitizeBoxError(
+        '{"errorReason":"Job timed out","recoverable":false,"code":"engine_unavailable","runnerReported":false}',
+      ),
+    ).toMatchObject({ code: 'engine_unavailable', recoverable: false, runnerReported: true })
   })
 })

@@ -34,7 +34,7 @@ function makeService(
   options: {
     appDomain?: string
     minLength?: number
-    limit?: number
+    rank?: number
     held?: {
       organizationId: string
       targetType?: string
@@ -57,7 +57,7 @@ function makeService(
   }
   query.mockImplementation((sql: string) => {
     if (sql.includes('SET LOCAL lock_timeout')) return Promise.resolve([])
-    if (sql.includes('FOR UPDATE')) return Promise.resolve([{ limit: options.limit ?? 1 }])
+    if (sql.includes('FOR UPDATE')) return Promise.resolve([{ id: ORG }])
     if (sql.includes('INSERT INTO "domain"')) {
       return Promise.resolve(Array.from({ length: options.upsertRows ?? 1 }, () => ({ id: 'domain-1' })))
     }
@@ -81,13 +81,19 @@ function makeService(
     get: jest.fn((key: string) => config[key]),
     getOrThrow: jest.fn((key: string) => config[key]),
   }
+  const subscriptions = {
+    read: jest.fn().mockResolvedValue({ status: 'unavailable', expiresAt: 0 }),
+    refresh: jest
+      .fn()
+      .mockResolvedValue({ status: 'active', rank: options.rank ?? 1000, expiresAt: Date.now() + 60_000 }),
+  }
   const service = new DomainService(
     dataSource as never,
     regionService as never,
     configService as never,
-    { read: jest.fn().mockResolvedValue({ status: 'unavailable', expiresAt: 0 }) } as never,
+    subscriptions as never,
   )
-  return { service, manager, query }
+  return { service, manager, query, subscriptions }
 }
 
 describe('DomainService.parseSubdomain', () => {
@@ -118,6 +124,34 @@ describe('DomainService.parseSubdomain', () => {
 })
 
 describe('DomainService.claim', () => {
+  it.each([
+    { status: 'active', expiresAt: Number.MAX_SAFE_INTEGER },
+    { status: 'active', expiresAt: 0, rank: 2000 },
+    { status: 'required', expiresAt: Number.MAX_SAFE_INTEGER, rank: 2000 },
+    { status: 'unavailable', expiresAt: Number.MAX_SAFE_INTEGER },
+  ])('grants no new names for $status without a current rank grant', async (grant) => {
+    const { service, subscriptions } = makeService()
+    subscriptions.refresh.mockResolvedValue(grant)
+    await expect(service.claim(ORG, 'extra')).rejects.toMatchObject({ response: { code: DOMAIN_COUNT_LIMIT_CODE } })
+  })
+
+  it.each([
+    [999, 0],
+    [1000, 1],
+    [1999, 1],
+    [2000, 5],
+    [2001, 5],
+  ])('enforces rank %i at %i held domains', async (rank, limit) => {
+    const { service, query } = makeService({ rank, used: limit })
+    await expect(service.claim(ORG, 'extra')).rejects.toMatchObject({ response: { code: DOMAIN_COUNT_LIMIT_CODE } })
+    query.mockResolvedValueOnce([{ id: ORG }]).mockResolvedValueOnce([])
+    await expect(service.listHeld(ORG)).resolves.toMatchObject({ limit, remaining: limit })
+    if (limit)
+      await expect(makeService({ rank, used: limit - 1 }).service.claim(ORG, 'extra')).resolves.toHaveProperty(
+        'hostname',
+      )
+  })
+
   it('requests a short name and returns an unbound full hostname', async () => {
     const { service, query } = makeService()
     await expect(service.claim(ORG, ' Demo1 ')).resolves.toEqual({
@@ -169,7 +203,7 @@ describe('DomainService.claim', () => {
   })
 
   it('custom allowance: lets an organization holding custom names claim its first platform name', async () => {
-    const { service, manager } = makeService({ limit: 1 })
+    const { service, manager } = makeService()
     const held = [{ organizationId: ORG, kind: 'custom' }]
     manager.count.mockImplementation(
       async (_entity, { where }) =>
@@ -183,13 +217,13 @@ describe('DomainService.claim', () => {
 
 describe('DomainService.listHeld', () => {
   it.each([0, 1])('custom allowance: lists every held name but reports platform use for limit %i', async (limit) => {
-    const { service, query } = makeService({ limit })
+    const { service, query } = makeService({ rank: limit ? 1000 : 0 })
     const unbound = { targetType: 'box', boxId: null, appId: null, port: null }
     const rows = [
       { ...unbound, hostname: 'app.customer.example', kind: 'custom' },
       ...(limit ? [{ ...unbound, hostname: 'first-name.app.boxlite.test', kind: 'platform' }] : []),
     ]
-    query.mockResolvedValueOnce([{ limit }]).mockResolvedValueOnce(rows)
+    query.mockResolvedValueOnce([{ id: ORG }]).mockResolvedValueOnce(rows)
 
     const held = await service.listHeld(ORG)
 
@@ -279,7 +313,7 @@ describe('DomainService.bind', () => {
   it('refuses replacing a default App domain with a Box binding', async () => {
     const { service, query } = makeService()
     query.mockImplementation((sql: string) => {
-      if (sql.includes('SELECT "domain_count_limit"')) return Promise.resolve([{ limit: 1 }])
+      if (sql.startsWith('SELECT "id" FROM "organization"')) return Promise.resolve([{ id: ORG }])
       if (sql.startsWith('SELECT target_type'))
         return Promise.resolve([{ target_type: 'app', app_id: 'app-1', environment_id: 'env-main' }])
       if (sql.startsWith('SELECT public_url'))

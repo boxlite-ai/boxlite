@@ -17166,6 +17166,7 @@ __metadata:
     "@openfeature/server-sdk": "npm:^1.19.0"
     "@opensearch-project/opensearch": "npm:^3.5.1"
     "@opentelemetry/api": "npm:^1.9.0"
+    "@opentelemetry/api-logs": "npm:0.218.0"
     "@opentelemetry/exporter-logs-otlp-http": "npm:^0.218.0"
     "@opentelemetry/exporter-metrics-otlp-http": "npm:^0.218.0"
     "@opentelemetry/exporter-trace-otlp-http": "npm:^0.218.0"

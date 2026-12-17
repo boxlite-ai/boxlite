@@ -18,6 +18,7 @@ import { ExecutionContext, INestApplication } from '@nestjs/common'
 import { Test } from '@nestjs/testing'
 import Redis from 'ioredis'
 import { CombinedAuthGuard } from '../auth/combined-auth.guard'
+import { getRequestExecMode, isExecReplay } from '../common/utils/http-telemetry.util'
 import { OrganizationResourceActionGuard } from '../organization/guards/organization-resource-action.guard'
 import { BoxService } from '../box/services/box.service'
 import { RunnerService } from '../box/services/runner.service'
@@ -55,6 +56,7 @@ describeWithRedis('Request replay through the production HTTP runner proxy', () 
   let reply: (req: IncomingMessage, res: ServerResponse) => void
   let dispatcher: McpDispatcher | undefined
   let runnerCalls = 0
+  let lastRequest: Request
   const boxService = {
     findStartedExecAdmissionById: jest.fn(async () => null),
     findOneByIdOrName: jest.fn(async (id: string) => ({
@@ -95,7 +97,12 @@ describeWithRedis('Request replay through the production HTTP runner proxy', () 
         RequestReplayInterceptor,
         { provide: getRedisConnectionToken(), useValue: redis },
         { provide: BoxService, useValue: boxService },
-        { provide: RunnerService, useValue: { findOne: async () => ({ apiUrl: runnerUrl, apiKey: 'runner-secret' }) } },
+        {
+          provide: RunnerService,
+          useValue: {
+            findOne: async () => ({ apiUrl: runnerUrl, apiKey: 'runner-secret', capabilities: ['sync-exec'] }),
+          },
+        },
         { provide: BoxAutoResumeService, useValue: autoResume },
         { provide: TunnelService, useValue: {} },
         { provide: RunnerProxyAgents, useValue: proxyAgents },
@@ -106,6 +113,7 @@ describeWithRedis('Request replay through the production HTTP runner proxy', () 
       .useValue({
         canActivate: (context: ExecutionContext) => {
           const req = context.switchToHttp().getRequest<Request>()
+          lastRequest = req
           if (req.headers['x-boxlite-mcp-delegation']) return new CombinedAuthGuard().canActivate(context)
           req.user = caller
           return true
@@ -167,20 +175,26 @@ describeWithRedis('Request replay through the production HTTP runner proxy', () 
   }
 
   it.each([
-    ['POST', 'exec', 201, { command: '/bin/echo', args: ['hello'] }],
-    ['POST', 'executions/e1/signal', 204, { signal: 'TERM' }],
-  ] as const)('replays %s %s status %s without another runner operation', async (method, suffix, status, body) => {
+    ['exec', 'async', 201, { command: '/bin/echo', args: ['hello'] }],
+    ['exec', 'sync', 201, { command: '/bin/echo', sync: true }],
+    ['exec', undefined, 201, undefined],
+    ['executions/e1/signal', undefined, 204, { signal: 'TERM' }],
+  ] as const)('replays POST %s mode %s without another runner operation', async (suffix, mode, status, body) => {
     if (status === 204) reply = (_req, res) => res.writeHead(204).end()
     const boxId = randomUUID()
     const key = randomUUID()
     const path = `${boxId}/${suffix}`
-    const first = await send(method, path, key, body)
+    const first = await send('POST', path, key, body)
+    expect(getRequestExecMode(lastRequest)).toBe(mode)
+    expect(isExecReplay(lastRequest)).toBe(false)
     const originalBody = await first.text()
     expect(first.status).toBe(status)
     expect(originalBody).toBe(status === 204 ? '' : '{ "execution_id": "original-execution" }\n')
     // A successful response can reach the client before its bounded Redis write finishes.
     await waitForState(key)
-    const retry = await send(method, path, key, body)
+    const retry = await send('POST', path, key, body)
+    expect(getRequestExecMode(lastRequest)).toBe(mode)
+    expect(isExecReplay(lastRequest)).toBe(suffix === 'exec')
     expect(retry.status).toBe(status)
     expect(await retry.text()).toBe(originalBody)
     expect(retry.headers.get('content-type')).toBe(first.headers.get('content-type'))
@@ -210,7 +224,7 @@ describeWithRedis('Request replay through the production HTTP runner proxy', () 
     expect(runnerCalls).toBe(1)
   })
 
-  it('keeps a downstream failure behind the unknown fence', async () => {
+  it('keeps a downstream platform failure behind the unknown fence', async () => {
     const status = 503
     reply = (_req, res) => {
       res.writeHead(status, { 'Content-Type': 'application/json' })
@@ -223,12 +237,15 @@ describeWithRedis('Request replay through the production HTTP runner proxy', () 
     await first.text()
     await waitForState(key, ['unknown'])
     const retry = await send('POST', path, key, { command: 'effect' })
-    expect(retry.status).toBe(422)
+    expect(retry.status).toBe(503)
+    expect(retry.headers.has('retry-after')).toBe(false)
     expect(await retry.json()).toMatchObject({ code: 'idempotency_outcome_unknown' })
+    expect(getRequestExecMode(lastRequest)).toBe('async')
+    expect(isExecReplay(lastRequest)).toBe(false)
     expect(runnerCalls).toBe(1)
   })
 
-  it('fences a runner disconnect after a partial success response', async () => {
+  it('fences a Runner abort after a partial success response', async () => {
     let upstream: ServerResponse | undefined
     reply = (_req, res) => {
       upstream = res
@@ -245,7 +262,8 @@ describeWithRedis('Request replay through the production HTTP runner proxy', () 
       await Promise.allSettled([first.text()])
       await waitForState(key, ['complete', 'unknown'])
       const retry = await send('POST', path, key, body)
-      expect(retry.status).toBe(422)
+      expect(retry.status).toBe(503)
+      expect(retry.headers.has('retry-after')).toBe(false)
       expect(await retry.json()).toMatchObject({ code: 'idempotency_outcome_unknown' })
       expect(runnerCalls).toBe(1)
     } finally {
@@ -304,13 +322,14 @@ describeWithRedis('Request replay through the production HTTP runner proxy', () 
       dependency as never,
       dependency as never,
     )
-    const socket = Object.assign(new EventEmitter(), { write: jest.fn(), destroy: jest.fn() })
+    const socket = Object.assign(new EventEmitter(), { end: jest.fn((_body, done) => done()), destroy: jest.fn() })
     const request = {
       url: `/api/v1/organizations/boxes/${randomUUID()}/executions/e1/attach?ticket=unused`,
-      headers: { 'idempotency-key': randomUUID() },
+      method: 'GET',
+      headers: { 'idempotency-key': randomUUID(), upgrade: 'websocket', connection: 'Upgrade' },
     } as unknown as IncomingMessage
     await service.upgrade(request, socket as never, Buffer.alloc(0))
-    expect(socket.write).toHaveBeenCalledWith(expect.stringContaining('400 Bad Request'))
+    expect(socket.end).toHaveBeenCalledWith(expect.stringContaining('400 Bad Request'), expect.any(Function))
     expect(socket.destroy).toHaveBeenCalled()
     expect(effect).not.toHaveBeenCalled()
     expect(boxService.findOneByIdOrName).not.toHaveBeenCalled()
