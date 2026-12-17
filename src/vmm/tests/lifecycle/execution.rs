@@ -27,6 +27,7 @@ use crate::{
 pub(super) fn config(vcpu_count: u8) -> VmConfig {
     VmConfig {
         vcpu_count,
+        max_vcpus: vcpu_count,
         memory_mib: 1,
         kernel: "unused".into(),
         cmdline: String::new(),
@@ -55,7 +56,16 @@ fn bare(backend: MockVm, count: u8) -> Vm<MockVm> {
 fn pause_uses_the_attached_worker_ids_after_resize_joins() {
     let backend = MockVm::new();
     let entries = backend.entries();
-    let mut vm = bare(backend, 4);
+    let mut vm = Vm::with_backend(
+        VmConfig {
+            max_vcpus: 4,
+            ..config(1)
+        },
+        || Ok(backend),
+        |_, _| Ok(X86BootRegisters::default()),
+        |_, _| Ok(()),
+    )
+    .unwrap();
     let lifecycle = Arc::clone(vm.lifecycle());
     let exit = run_with_control(&mut vm, move |control| {
         wait_until(|| entries.lock().unwrap().contains(&0));

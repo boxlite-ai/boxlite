@@ -617,6 +617,7 @@ fn run_reports_install_failures_wakes_pause_waiters_and_joins_every_started_vcpu
 fn flat_config(vcpu_count: u8, memory_mib: u32) -> VmConfig {
     VmConfig {
         vcpu_count,
+        max_vcpus: vcpu_count,
         memory_mib,
         kernel: "unused".into(),
         cmdline: String::new(),
@@ -1094,6 +1095,7 @@ fn kvm_linux_device_less_export_destroy_restore_resume_makes_progress() {
     fs::write(&initramfs, linux_initramfs::newc_archive("init", &init)).unwrap();
     let mut source_vm = Vm::new_device_less(crate::VmConfig {
         vcpu_count: 1,
+        max_vcpus: 1,
         memory_mib: 256,
         kernel: std::env::var_os("VMM_KERNEL")
             .expect("run make vmm:boot:host and set VMM_KERNEL to its vmlinux")
@@ -1275,6 +1277,7 @@ fn console_e2e_vm(dir: &Path, sink: SerialSink) -> Vm<KvmVm> {
     Vm::new(
         VmConfig {
             vcpu_count: 1,
+            max_vcpus: 1,
             memory_mib: 256,
             kernel: std::env::var_os("VMM_KERNEL")
                 .expect("set VMM_KERNEL to vmlinux")
@@ -1359,6 +1362,7 @@ fn net_e2e_vm(dir: &Path, network: crate::NetConfig, port: u16, sink: SerialSink
     Vm::new(
         VmConfig {
             vcpu_count: 1,
+            max_vcpus: 1,
             memory_mib: 256,
             kernel: std::env::var_os("VMM_KERNEL")
                 .expect("set VMM_KERNEL to vmlinux")
@@ -1475,6 +1479,7 @@ fn run_blk_snapshot_e2e(format: crate::DiskFormat, initially_paused: bool) {
     let mut source_vm = Vm::new(
         VmConfig {
             vcpu_count: 1,
+            max_vcpus: 1,
             memory_mib: 256,
             kernel: std::env::var_os("VMM_KERNEL")
                 .expect("set VMM_KERNEL to vmlinux")
@@ -2137,6 +2142,7 @@ fn run_fs_snapshot_e2e() {
     let mut source_vm = Vm::new(
         VmConfig {
             vcpu_count: 1,
+            max_vcpus: 1,
             memory_mib: 256,
             kernel: std::env::var_os("VMM_KERNEL")
                 .expect("set VMM_KERNEL to vmlinux")
@@ -2416,6 +2422,7 @@ fn kvm_linux_virtio_blk_inflight_stress_pause_export_resume_and_import() {
     let mut source_vm = Vm::new(
         VmConfig {
             vcpu_count: 2,
+            max_vcpus: 2,
             memory_mib: 256,
             kernel: std::env::var_os("VMM_KERNEL")
                 .expect("set VMM_KERNEL to vmlinux")
@@ -2647,6 +2654,7 @@ fn device_resume_failure_terminates_vm_and_fails_resume_caller() {
     let mut vm = Vm::with_backend(
         VmConfig {
             vcpu_count: 1,
+            max_vcpus: 1,
             memory_mib: 1,
             kernel: "unused".into(),
             cmdline: String::new(),

@@ -288,10 +288,17 @@ impl<H: HostVm> Vm<H> {
             create_workers,
             |chipset, ctx, host_vm| devices(chipset, ctx, &mut config, host_vm),
         )?;
+        // Device setup can adjust a fixed CPU count before the topology is built.
+        if config.vcpu_count != vm.vcpu_count {
+            if config.max_vcpus == vm.vcpu_count {
+                config.max_vcpus = config.vcpu_count;
+            }
+            config.validate()?;
+        }
         vm.vcpu_count = config.vcpu_count;
         #[cfg(target_arch = "x86_64")]
         {
-            vm.control.max_vcpus = config.vcpu_count;
+            vm.control.max_vcpus = config.max_vcpus;
         }
         vm.boot_regs = boot(&vm.ram, &config)?;
         Ok(vm)
@@ -454,7 +461,6 @@ impl<H: boxlite_hypervisor::X86Vm> Vm<H> {
         };
 
         let host_vm = self.host_vm.as_deref().expect("live VM has a host VM");
-
         let exit_from_event = |event| match event {
             Event::StopRequested => Ok(VmExit::StopRequested),
             Event::GuestShutdown => Ok(VmExit::GuestShutdown),
@@ -484,6 +490,7 @@ impl<H: boxlite_hypervisor::X86Vm> Vm<H> {
         let vcpus = Workers {
             host_vm,
             boot_count: self.vcpu_count,
+            max_vcpus: self.control.max_vcpus,
             startup,
             chipset: self.chipset.as_ref().expect("live VM has a chipset"),
             sender: &self.sender,
