@@ -96,6 +96,17 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
     if (typeof userId !== 'string' || !userId.trim()) throw new UnauthorizedException('Invalid credentials')
     let user = await this.userService.findOne(userId)
 
+    if (!user || user.registrationConsentPending) {
+      const legal = this.configService.get('legal')
+      if ((!user && this.configService.get('turnstile')) || legal) {
+        const dashboard = legal && this.configService.get('dashboardUrl')
+        const message = dashboard
+          ? `Complete registration at ${dashboard}, then retry sign-in.`
+          : 'Complete registration to continue'
+        throw new ForbiddenException({ message, code: 'registration_required' })
+      }
+    }
+
     if (user && !user.emailVerified && payload.email_verified) {
       await this.userService.update(user.id, {
         emailVerified: payload.email_verified,
@@ -103,14 +114,6 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
     }
 
     if (!user) {
-      const legal = this.configService.get('legal')
-      if (this.configService.get('turnstile') || legal) {
-        const dashboard = legal && this.configService.get('dashboardUrl')
-        const message = dashboard
-          ? `Complete registration at ${dashboard}, then retry sign-in.`
-          : 'Complete registration to continue'
-        throw new ForbiddenException({ message, code: 'registration_required' })
-      }
       if (typeof email !== 'string' || !email.trim()) {
         throw new ForbiddenException({ message: 'Email address required for registration', code: 'email_required' })
       }

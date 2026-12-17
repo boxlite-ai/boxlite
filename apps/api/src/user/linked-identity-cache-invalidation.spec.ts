@@ -3,8 +3,11 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+import { TypedConfigService } from '../config/typed-config.service'
 import { LinkedIdentityService } from './linked-identity.service'
 import { RESEED_MOVED_KEY_VALIDATION, SET_API_KEY_VALIDATION_IF_ORGANIZATION_ACTIVE } from '../common/utils/api-key'
+
+const withoutLegal = { get: () => undefined } as unknown as TypedConfigService
 
 describe('LinkedIdentityService access cache invalidation', () => {
   function makeService(secondary: { id: string } | null, memberships: unknown[]) {
@@ -29,7 +32,7 @@ describe('LinkedIdentityService access cache invalidation', () => {
       transaction: async (operation: (manager: typeof entityManager) => Promise<unknown>) => operation(entityManager),
     }
     const redis = { eval: jest.fn().mockResolvedValue(1), del: jest.fn() }
-    const service = new LinkedIdentityService(dataSource as any, redis as any)
+    const service = new LinkedIdentityService(dataSource as any, redis as any, withoutLegal)
     return { service, redis }
   }
 
@@ -117,7 +120,7 @@ describe('LinkedIdentityService access cache invalidation', () => {
         return 1
       }),
     }
-    const service = new LinkedIdentityService(dataSource as any, redis as any)
+    const service = new LinkedIdentityService(dataSource as any, redis as any, withoutLegal)
 
     await service.adopt('primary', 'secondary')
 
@@ -187,7 +190,7 @@ describe('LinkedIdentityService access cache invalidation', () => {
       del: jest.fn().mockResolvedValue(1),
       eval: jest.fn().mockResolvedValue(1),
     }
-    const service = new LinkedIdentityService(dataSource as any, redis as any)
+    const service = new LinkedIdentityService(dataSource as any, redis as any, withoutLegal)
 
     await service.adopt('primary', 'secondary')
 
@@ -270,7 +273,7 @@ describe('LinkedIdentityService access cache invalidation', () => {
     const dataSource = {
       transaction: async (operation: (manager: typeof entityManager) => Promise<unknown>) => operation(entityManager),
     }
-    const service = new LinkedIdentityService(dataSource as any, redis as any)
+    const service = new LinkedIdentityService(dataSource as any, redis as any, withoutLegal)
 
     await service.adopt('primary', 'secondary')
 
