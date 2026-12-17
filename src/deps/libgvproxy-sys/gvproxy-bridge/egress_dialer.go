@@ -20,6 +20,8 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
+	"strings"
+	"sync"
 	"time"
 
 	logrus "github.com/sirupsen/logrus"
@@ -67,17 +69,120 @@ type egressDialer struct {
 	connect   connectFunc // nil selects the direct socket dialer
 }
 
+const (
+	// dnsPositiveCacheTTL bounds how long a successful host DNS lookup is reused
+	// within one egressDialer before re-querying the host resolver.
+	dnsPositiveCacheTTL = 20 * time.Second
+
+	// dnsPositiveCacheMaxEntries caps cached hostnames per egressDialer to bound memory.
+	dnsPositiveCacheMaxEntries = 256
+)
+
 func newEgressDialer(filter *AllowNetFilter, subnet string) (*egressDialer, error) {
 	_, boxSubnet, err := net.ParseCIDR(subnet)
 	if err != nil {
 		return nil, fmt.Errorf("egress dialer: parse box subnet %q: %w", subnet, err)
 	}
+	cache := newDNSPositiveCache(systemResolve, dnsPositiveCacheTTL, dnsPositiveCacheMaxEntries)
 	return &egressDialer{
 		filter:    filter,
 		boxSubnet: boxSubnet,
-		resolve:   systemResolve,
+		resolve:   cache.lookup,
 		dial:      (&net.Dialer{Timeout: upstreamDialTimeout}).DialContext,
 	}, nil
+}
+
+type dnsCacheEntry struct {
+	ips       []net.IP
+	expiresAt time.Time
+}
+
+// dnsPositiveCache caches successful, non-empty host DNS lookups for a short
+// TTL. Errors and empty answers are never cached. SSRF/allowlist validation
+// still runs in egressDialer.candidates on every connection.
+type dnsPositiveCache struct {
+	mu         sync.Mutex
+	entries    map[string]dnsCacheEntry
+	ttl        time.Duration
+	maxEntries int
+	now        func() time.Time
+	resolve    resolveFunc
+}
+
+func newDNSPositiveCache(resolve resolveFunc, ttl time.Duration, maxEntries int) *dnsPositiveCache {
+	return &dnsPositiveCache{
+		entries:    make(map[string]dnsCacheEntry),
+		ttl:        ttl,
+		maxEntries: maxEntries,
+		now:        time.Now,
+		resolve:    resolve,
+	}
+}
+
+func (c *dnsPositiveCache) lookup(ctx context.Context, host string) ([]net.IP, error) {
+	key := strings.ToLower(host)
+	now := c.now()
+
+	c.mu.Lock()
+	if entry, ok := c.entries[key]; ok {
+		if now.Before(entry.expiresAt) {
+			ips := cloneIPs(entry.ips)
+			c.mu.Unlock()
+			return ips, nil
+		}
+		delete(c.entries, key)
+	}
+	c.mu.Unlock()
+
+	ips, err := c.resolve(ctx, host)
+	if err != nil || len(ips) == 0 {
+		return ips, err
+	}
+
+	now = c.now()
+	c.mu.Lock()
+	if c.maxEntries > 0 {
+		if _, exists := c.entries[key]; !exists && len(c.entries) >= c.maxEntries {
+			c.evictOneLocked(now)
+		}
+		c.entries[key] = dnsCacheEntry{
+			ips:       cloneIPs(ips),
+			expiresAt: now.Add(c.ttl),
+		}
+	}
+	c.mu.Unlock()
+
+	return cloneIPs(ips), nil
+}
+
+func (c *dnsPositiveCache) evictOneLocked(now time.Time) {
+	var oldestKey string
+	var oldestExpiry time.Time
+	for k, e := range c.entries {
+		if !now.Before(e.expiresAt) {
+			delete(c.entries, k)
+			return
+		}
+		if oldestKey == "" || e.expiresAt.Before(oldestExpiry) {
+			oldestKey = k
+			oldestExpiry = e.expiresAt
+		}
+	}
+	if oldestKey != "" {
+		delete(c.entries, oldestKey)
+	}
+}
+
+func cloneIPs(src []net.IP) []net.IP {
+	dst := make([]net.IP, len(src))
+	for i, ip := range src {
+		if ip != nil {
+			cp := make(net.IP, len(ip))
+			copy(cp, ip)
+			dst[i] = cp
+		}
+	}
+	return dst
 }
 
 // hostResolver is the host's own resolver (cgo / getaddrinfo, not Go's), the
