@@ -12,9 +12,10 @@ use crate::vmm::{InstanceSpec, guest_args};
 /// (`COMMAND_LINE_SIZE` in `arch/x86/include/asm/setup.h`, matching `boxlite-vmm`).
 pub(crate) const MAX_CMDLINE_BYTES: usize = 2048;
 
-/// The command line when the box brings no custom one: the virtio console, a
-/// reset on panic and on `reboot`, as the VMM's own boot tests use.
-pub(crate) const DEFAULT_CMDLINE: &str = "console=hvc0 panic=-1 reboot=k";
+/// The command line when the box brings no custom one: virtio console, reset on
+/// panic and `reboot`, quiet boot without legacy timer/UART probes, and KVM pvclock.
+pub(crate) const DEFAULT_CMDLINE: &str =
+    "console=hvc0 panic=-1 reboot=k quiet no_timer_check 8250.nr_uarts=0 clocksource=kvm-clock";
 
 /// Kernel arguments prepended by `boxlite-vmm` when virtio-mem hotplug is enabled.
 /// Must match `boxlite_vmm::devices::HOTPLUG_CMDLINE`.

@@ -424,7 +424,8 @@ fn the_command_line_names_the_root_disk_the_agent_and_its_vsock_ports() {
 
     assert_eq!(
         build_cmdline(&spec, None),
-        "console=hvc0 panic=-1 reboot=k root=/dev/vdb rootfstype=ext4 ro \
+        "console=hvc0 panic=-1 reboot=k quiet no_timer_check 8250.nr_uarts=0 clocksource=kvm-clock \
+         root=/dev/vdb rootfstype=ext4 ro \
          init=/boxlite/bin/boxlite-guest \"RUST_LOG=info\" \
          -- --listen vsock://2695 --notify vsock://2696"
     );
@@ -455,7 +456,8 @@ fn each_environment_entry_stays_one_kernel_parameter() {
     assert!(!cmdline.contains("BAD="), "{cmdline}");
     assert_eq!(
         cmdline,
-        "console=hvc0 panic=-1 reboot=k root=/dev/vdb rootfstype=ext4 ro \
+        "console=hvc0 panic=-1 reboot=k quiet no_timer_check 8250.nr_uarts=0 clocksource=kvm-clock \
+         root=/dev/vdb rootfstype=ext4 ro \
          init=/boxlite/bin/boxlite-guest \"FOO=hello root=/dev/vda\" \
          -- --listen vsock://2695 --notify vsock://2696"
     );

@@ -143,10 +143,31 @@ write_metadata() {
     printf '%s  build-vmm-boot.sh\n' "${digest%% *}"
 }
 
+strip_vmlinux() {
+    local target="$1" tool strip_tool=
+    local candidates=(x86_64-linux-gnu-strip llvm-strip)
+    if [[ $(uname -m) == x86_64 ]]; then
+        candidates+=(strip)
+    fi
+    for tool in "${candidates[@]}"; do
+        if command -v "$tool" >/dev/null 2>&1; then
+            strip_tool="$tool"
+            break
+        fi
+    done
+    if [[ -z $strip_tool ]]; then
+        printf 'WARN: no x86_64-capable strip tool found; leaving %s unstripped\n' "$target" >&2
+        return 0
+    fi
+    "$strip_tool" --strip-debug "$target"
+    verify_elf "$target"
+}
+
 publish() {
     local stage="$work/stage" artifact
     mkdir "$stage"
     install -m 0644 "$work/build/vmlinux" "$stage/vmlinux"
+    strip_vmlinux "$stage/vmlinux"
     install -m 0644 "$work/build/.config" "$stage/kernel.config"
     write_metadata > "$stage/build-info.txt"
     for artifact in "${artifacts[@]}"; do [[ -s $stage/$artifact ]] || fail "empty artifact: $artifact"; done
