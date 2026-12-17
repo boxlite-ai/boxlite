@@ -320,10 +320,13 @@ for (const [components, field] of [
         const disk = dataAttachment(vm, field)
         switch (problem) {
           case 'malformed list': Object.assign(properties, { attachedDisks: null }); break
-          case 'missing peer':
-            Reflect.deleteProperty(vm[field === 'inputs' ? 'outputs' : 'inputs']!, 'attachedDisks')
+          case 'missing peer': {
+            const peer = field === 'inputs' ? vm.outputs : vm.inputs
+            assert.ok(peer?.attachedDisks)
+            delete peer.attachedDisks
             disk.source += '-replacement'
             break
+          }
           case 'invalid secret':
             Object.assign(properties, { attachedDisks: { ...protectedValue([disk]), plaintext: 'invalid-private-value' } })
             break
@@ -387,7 +390,8 @@ for (const [components, field] of [
       })
       if (change === 'removed') {
         assert.equal(result, 0, logs.join('\n'))
-        const boot = rendered.at(-1)!
+        const boot = rendered.at(-1)
+        assert.ok(boot, 'Expected a rendered boot checkpoint')
         const kept = resourceNamed(boot, vm.name)
         assert.equal(startupMetadata(kept)['startup-script'], startupMetadata(vm)['startup-script'])
         assert.ok(kept.dependencies?.includes(resourceNamed(boot, 'RunnerArtifactsRead').urn))
@@ -409,9 +413,10 @@ test('a combined preview retains the root disk boot script when both attachment 
   const metadata = startupMetadata(vm)
   const original = metadata['startup-script']
   Reflect.deleteProperty(metadata, 'startup-script')
-  Object.assign(vm.inputs!, { metadataStartupScript: protectedValue(original) })
-  Reflect.deleteProperty(vm.inputs!, 'attachedDisks')
-  Object.assign(vm.outputs!, { attachedDisks: [] })
+  assert.ok(vm.inputs && vm.outputs)
+  vm.inputs.metadataStartupScript = protectedValue(original)
+  delete vm.inputs.attachedDisks
+  vm.outputs.attachedDisks = []
   const logs: string[] = []
   let planned: Checkpoint = []
   const code = await pulumiDeploy({
