@@ -28,6 +28,13 @@ case "$COMMAND" in
     repair-*) jq -e '.draft == false' <<< "$release" >/dev/null || { echo 'Repair requires a public Release' >&2; exit 1; } ;;
 esac
 if [[ "${1:-}" == --open ]]; then
-    jq -e --arg sha "$SHA" '.target_commitish == $sha' <<< "$release" >/dev/null || { echo "Unexpected draft target for $TAG" >&2; exit 1; }
+    [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo 'Invalid release tag or commit' >&2; exit 1; }
+    tag_sha=$(gh api "repos/$GH_REPO/commits/refs%2Ftags%2F$TAG" --jq .sha)
+    [[ "$tag_sha" == "$SHA" ]] || { echo "Release tag $TAG moved" >&2; exit 1; }
+    target=$(jq -er '.target_commitish | strings | select(length > 0)' <<< "$release")
+    if [[ "$target" =~ ^[0-9a-fA-F]{40}$ && "$target" != "$SHA" ]]; then
+        echo "Conflicting draft commit for $TAG" >&2
+        exit 1
+    fi
 fi
 jq -er 'select(.id > 0) | "id=\(.id)\npublic=\(.draft | not)"' <<< "$release" >> "$GITHUB_OUTPUT"
