@@ -194,7 +194,13 @@ test('B2000 stage provisions one nested 96-vCPU runner with benchmark limits', a
   const host = resources.get('Runner')!
   assert.equal(host.args.machineType, 'n4d-highcpu-96')
   assert.equal(host.args.advancedMachineFeatures.enableNestedVirtualization, true)
-  assert.equal(resources.get('RunnerData')!.args.size, 500)
+  const disk = resources.get('RunnerData')!
+  assert.equal(disk.args.type, 'hyperdisk-balanced')
+  assert.equal(disk.args.size, 500)
+  assert.equal(disk.args.provisionedIops, 160_000)
+  assert.equal(disk.args.provisionedThroughput, 2_400)
+  assert.deepEqual(disk.options.ignoreChanges, ['size'])
+  assert.equal(disk.options.protect, true)
   assert.equal(host.options.protect, true)
   const script = await resolveInput(host.args.metadata['startup-script'])
   assert.match(script, /^LimitNOFILE=1048576$/m)
