@@ -4,6 +4,7 @@ package boxlite
 
 import (
 	"crypto/sha256"
+	_ "embed"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -18,7 +19,13 @@ import (
 const agentTarget = "/opt/boxlite/agents"
 
 var openCodeFiles = []string{"opencode", "LICENSE", "common.sh", "setup.sh", "start.sh"}
-var codexFiles = []string{"codex", "LICENSE", "NOTICE", "common.sh", "setup.sh", "start.sh"}
+
+// Only export files from the pinned upstream package, even if the host directory contains more.
+//
+//go:embed codex-package.txt
+var codexPackage string
+
+var codexFiles = append(strings.Fields(codexPackage), "LICENSE", "NOTICE", "common.sh", "setup.sh", "start.sh")
 
 type agentMounts struct {
 	root     string
@@ -126,10 +133,15 @@ func (m agentMounts) verifyBundle(dir string, files []agentFile) error {
 	counts := map[string]int{dir: 0}
 	for _, file := range files {
 		parent := filepath.Dir(filepath.Join(dir, file.name))
-		if counts[parent] == 0 {
-			counts[dir]++
+		// Count each intermediate directory once, even when many files share it.
+		for {
+			_, seen := counts[parent]
+			counts[parent]++
+			if seen {
+				break
+			}
+			parent = filepath.Dir(parent)
 		}
-		counts[parent]++
 	}
 	for path, count := range counts {
 		if err := checkAgentPath(path, m.owner, os.ModeDir); err != nil {

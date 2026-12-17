@@ -32,11 +32,7 @@ func provisionedClient(t *testing.T) (*Client, string) {
 	if err := os.MkdirAll(release, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"codex", "NOTICE", "LICENSE", "common.sh", "setup.sh", "start.sh"} {
-		if err := os.WriteFile(filepath.Join(release, name), []byte("fixture"), 0o755); err != nil {
-			t.Fatal(err)
-		}
-	}
+	writeAgentFixture(t, release, codexFiles...)
 	if err := os.Symlink(release, filepath.Join(dir, "current")); err != nil {
 		t.Fatal(err)
 	}

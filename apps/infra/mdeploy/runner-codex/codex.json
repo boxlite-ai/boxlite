@@ -1,7 +1,8 @@
 {
   "version": "0.177.4",
   "platform": "linux-amd64",
-  "url": "https://github.com/openai/codex/releases/download/rust-v0.177.4/codex-x86_64-unknown-linux-musl.tar.gz",
-  "archiveSha256": "ce7f935d57c42f85e579062da33705e99bd1f88dd174d2abd866db077e63d22c",
+  "url": "https://github.com/openai/codex/releases/download/rust-v0.177.4/codex-package-x86_64-unknown-linux-musl.tar.gz",
+  "archiveSha256": "5723c51c71532ed4b14f842a1378b1662ec893164613f639aa61a6bdb13248e9",
+  "packageSha256": "97e008f06fb6756268b7c9a0071ed2ea307c905a602a68a0abf903f0e00638b0",
   "executableSha256": "3a06dba71debee8e224a2456767df20081b94478eae5341af05a8ba5f132885f"
 }

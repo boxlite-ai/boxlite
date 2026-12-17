@@ -1610,3 +1610,14 @@ for (const [fault, reason, written] of [
     assert.ok(checkpoint.some(r => r.name === 'RunnerArtifactsRead'))
   })
 }
+
+test('manual HTTPS retirement follows retained policies even on managed stages', () => {
+  for (const targetStage of ['dev', 'prod']) {
+    const prior = runnerState(1, true, { targetStage })
+    for (const needsAgentGrant of [false, true]) {
+      const manualBoot = { scripts: new Map<string, string>(), needsAgentGrant }
+      const desired = runnerState(1, false, { prior, targetStage, manualBoot, phase: 'retire-grant' })
+      assert.equal(desired.some(r => r.name === 'RunnerArtifactsRead'), needsAgentGrant)
+    }
+  }
+})
