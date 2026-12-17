@@ -389,15 +389,28 @@ jobs:
           find /opt/actions-runner/_diag -maxdepth 1 -type f -name 'Worker_*.log' -mtime +1 -delete 2>/dev/null || true
           find /opt/actions-runner/_diag -maxdepth 1 -type f -name 'Runner_*.log' -mtime +1 -delete 2>/dev/null || true
 
-      - name: Checkout code
+      - name: Checkout code (trusted events)
         id: checkout
+        if: github.event_name != 'pull_request_target'
+        uses: actions/checkout@v5
+        with:
+          # Trusted contexts (push/workflow_dispatch) must only run the
+          # triggering commit from this repository.
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          submodules: recursive
+          clean: false
+
+      - name: Checkout code (pull_request_target approved head)
+        id: checkout_pr
+        if: github.event_name == 'pull_request_target'
         uses: actions/checkout@v5
         with:
           # pull_request_target resolves to the BASE branch by default, which
           # would silently test main instead of the PR. Pin the head SHA the
-          # maintainer approved when labeling; push/dispatch keep github.sha.
+          # maintainer approved when labeling.
           # No credentials persist on the runner: fork code runs after this.
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
           submodules: recursive
           clean: false
