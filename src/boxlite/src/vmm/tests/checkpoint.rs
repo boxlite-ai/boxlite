@@ -1,14 +1,10 @@
-use super::owner::{Owner, Vm};
 use super::*;
 use crate::runtime::layout::{BoxFilesystemLayout, FsLayoutConfig, dirs};
 use crate::vmm::VmmKind;
-use crate::vmm::vmm_socket::{ControlError, VmCommand, VmReply};
+use crate::vmm::vmm_socket::ControlError;
 use std::fs::{self, File};
 use std::io::Write;
-use std::sync::{
-    Arc, Barrier,
-    atomic::{AtomicUsize, Ordering},
-};
+use std::os::unix::fs::PermissionsExt;
 
 #[test]
 fn vmm_kind_memory_checkpoint_fail_closed_and_engine_id() {
@@ -47,296 +43,208 @@ fn runtime_paths_and_restore_default() {
     let paths = resolve_vmm_paths(&spec).unwrap();
     assert_eq!(paths.vmm_socket_path, layout.sockets().vmm_sock());
     assert_eq!(paths.box_tmp_dir, layout.tmp_dir());
+    assert_eq!(VMSTATE_CAPTURE_FILENAME, "vmstate.krun");
     assert_eq!(
         vmstate_capture_path(&paths.box_tmp_dir),
-        layout.tmp_dir().join(VMSTATE_CAPTURE_FILENAME)
+        layout.tmp_dir().join("vmstate.krun")
     );
-    assert_eq!(layout.checkpoint_dir(), home.join(dirs::CHECKPOINT_DIR));
+    assert_eq!(dirs::CHECKPOINT_DIR, "checkpoint");
+    assert_eq!(layout.checkpoint_dir(), home.join("checkpoint"));
+    assert_eq!(
+        BoxFilesystemLayout::checkpoint_dir_for(&home),
+        home.join("checkpoint")
+    );
     spec.exit_file = PathBuf::new();
-    assert!(resolve_vmm_paths(&spec).is_err());
+    assert!(matches!(
+        resolve_vmm_paths(&spec),
+        Err(BoxliteError::Engine(_))
+    ));
 }
 
 fn private(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
 }
 
-struct CountingVm {
-    saves: Arc<AtomicUsize>,
-    resumes: Arc<AtomicUsize>,
-}
-
-impl Vm for CountingVm {
-    fn pause(&mut self) -> Result<(), ControlError> {
-        Ok(())
-    }
-
-    fn save_vm_state(&mut self, path: &Path) -> Result<(), ControlError> {
-        let n = self.saves.fetch_add(1, Ordering::SeqCst) + 1;
-        File::create_new(path)
-            .unwrap()
-            .write_all(format!("state-{n}").as_bytes())
-            .unwrap();
-        Ok(())
-    }
-
-    fn resume(&mut self) -> Result<(), ControlError> {
-        self.resumes.fetch_add(1, Ordering::SeqCst);
-        Ok(())
-    }
-}
-
 #[test]
-fn owner_pause_save_resume_cycle_and_overwrite() {
+fn capture_vmstate_atomic_publish_and_overwrite() {
     let tmp = tempfile::tempdir().unwrap();
     private(tmp.path());
-    let saves = Arc::new(AtomicUsize::new(0));
-    let resumes = Arc::new(AtomicUsize::new(0));
-    let owner = Owner::new(
-        CountingVm {
-            saves: saves.clone(),
-            resumes: resumes.clone(),
-        },
-        tmp.path().to_owned(),
-    );
     let slot = vmstate_capture_path(tmp.path());
     let temp = tmp.path().join(".vmstate.krun.tmp");
 
     for cycle in 1..=2 {
-        assert_eq!(owner.execute(VmCommand::Pause).unwrap(), VmReply::Paused);
-        assert_eq!(owner.execute(VmCommand::Save).unwrap(), VmReply::Saved);
+        capture_vmstate(tmp.path(), |path| {
+            assert_eq!(path, temp);
+            File::create_new(path)
+                .unwrap()
+                .write_all(format!("state-{cycle}").as_bytes())
+                .unwrap();
+            Ok(())
+        })
+        .unwrap();
         assert_eq!(
             fs::read(&slot).unwrap(),
             format!("state-{cycle}").as_bytes()
         );
         assert!(!temp.exists());
-        assert_eq!(owner.execute(VmCommand::Resume).unwrap(), VmReply::Resumed);
-        assert_eq!(resumes.load(Ordering::SeqCst), cycle);
     }
 }
 
 #[test]
-fn owner_rejects_out_of_order_commands() {
+fn capture_vmstate_cleans_stale_temp_file() {
     let tmp = tempfile::tempdir().unwrap();
     private(tmp.path());
-    let owner = Owner::new(
-        CountingVm {
-            saves: Arc::new(AtomicUsize::new(0)),
-            resumes: Arc::new(AtomicUsize::new(0)),
-        },
-        tmp.path().to_owned(),
+    let slot = vmstate_capture_path(tmp.path());
+    let temp = tmp.path().join(".vmstate.krun.tmp");
+    fs::write(&temp, b"stale-temp").unwrap();
+
+    capture_vmstate(tmp.path(), |path| {
+        // create_new succeeds only if the stale temp file was cleared beforehand.
+        File::create_new(path)
+            .unwrap()
+            .write_all(b"fresh-state")
+            .unwrap();
+        Ok(())
+    })
+    .unwrap();
+
+    assert_eq!(fs::read(&slot).unwrap(), b"fresh-state");
+    assert!(!temp.exists());
+}
+
+#[test]
+fn capture_vmstate_rejects_unsafe_tmp_dir() {
+    for mode in [0o775, 0o702, 0o777] {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(mode)).unwrap();
+        let mut called = false;
+        let err = capture_vmstate(tmp.path(), |_| {
+            called = true;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(
+            matches!(err, ControlError::Failed(_)),
+            "mode {mode:#o}: {err:?}"
+        );
+        assert!(!called, "writer must not run for unsafe mode {mode:#o}");
+    }
+
+    let parent = tempfile::tempdir().unwrap();
+    let real_dir = parent.path().join("real");
+    fs::create_dir(&real_dir).unwrap();
+    private(&real_dir);
+    let link_dir = parent.path().join("link");
+    std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+
+    let mut called = false;
+    let err = capture_vmstate(&link_dir, |_| {
+        called = true;
+        Ok(())
+    })
+    .unwrap_err();
+    assert!(
+        matches!(err, ControlError::Failed(_)),
+        "symlink tmp_dir: {err:?}"
     );
-
-    assert!(matches!(
-        owner.execute(VmCommand::Save),
-        Err(ControlError::InvalidInput(_))
-    ));
-    assert!(matches!(
-        owner.execute(VmCommand::Resume),
-        Err(ControlError::InvalidInput(_))
-    ));
-
-    assert_eq!(owner.execute(VmCommand::Pause).unwrap(), VmReply::Paused);
-    assert!(matches!(
-        owner.execute(VmCommand::Pause),
-        Err(ControlError::InvalidInput(_))
-    ));
-
-    assert_eq!(owner.execute(VmCommand::Resume).unwrap(), VmReply::Resumed);
-    assert!(matches!(
-        owner.execute(VmCommand::Resume),
-        Err(ControlError::InvalidInput(_))
-    ));
-    assert!(matches!(
-        owner.execute(VmCommand::Save),
-        Err(ControlError::InvalidInput(_))
-    ));
+    assert!(!called, "writer must not run for symlink tmp_dir");
 }
 
 #[test]
-fn owner_rejects_concurrent_reentrant_execute() {
-    struct BlockingPauseVm {
-        entered: Arc<Barrier>,
-        release: Arc<Barrier>,
-    }
-
-    impl Vm for BlockingPauseVm {
-        fn pause(&mut self) -> Result<(), ControlError> {
-            self.entered.wait();
-            self.release.wait();
-            Ok(())
-        }
-        fn save_vm_state(&mut self, _path: &Path) -> Result<(), ControlError> {
-            Ok(())
-        }
-        fn resume(&mut self) -> Result<(), ControlError> {
-            Ok(())
-        }
-    }
-
+fn capture_vmstate_rejects_symlink_slot_or_temp_file() {
     let tmp = tempfile::tempdir().unwrap();
     private(tmp.path());
-    let entered = Arc::new(Barrier::new(2));
-    let release = Arc::new(Barrier::new(2));
-    let owner = Arc::new(Owner::new(
-        BlockingPauseVm {
-            entered: entered.clone(),
-            release: release.clone(),
-        },
-        tmp.path().to_owned(),
-    ));
-
-    let owner_bg = owner.clone();
-    let handle = std::thread::spawn(move || owner_bg.execute(VmCommand::Pause));
-
-    entered.wait();
-    assert!(matches!(
-        owner.execute(VmCommand::Pause),
-        Err(ControlError::InvalidInput(_))
-    ));
-    release.wait();
-
-    assert_eq!(handle.join().unwrap().unwrap(), VmReply::Paused);
-}
-
-#[test]
-fn owner_rejects_symlink_slot_or_temp_file() {
-    let tmp = tempfile::tempdir().unwrap();
-    private(tmp.path());
-    let owner = Owner::new(
-        CountingVm {
-            saves: Arc::new(AtomicUsize::new(0)),
-            resumes: Arc::new(AtomicUsize::new(0)),
-        },
-        tmp.path().to_owned(),
-    );
     let outside = tmp.path().join("outside");
     let slot = vmstate_capture_path(tmp.path());
     let temp = tmp.path().join(".vmstate.krun.tmp");
 
-    owner.execute(VmCommand::Pause).unwrap();
-
-    std::os::unix::fs::symlink(&outside, &slot).unwrap();
-    assert!(matches!(
-        owner.execute(VmCommand::Save),
-        Err(ControlError::InvalidInput(_))
-    ));
-    assert!(!outside.exists());
-    fs::remove_file(&slot).unwrap();
-
-    std::os::unix::fs::symlink(&outside, &temp).unwrap();
-    assert!(matches!(
-        owner.execute(VmCommand::Save),
-        Err(ControlError::InvalidInput(_))
-    ));
-    assert!(!outside.exists());
-    fs::remove_file(&temp).unwrap();
-
-    // Owner remains Paused and can still resume cleanly.
-    assert_eq!(owner.execute(VmCommand::Resume).unwrap(), VmReply::Resumed);
+    for path in [&slot, &temp] {
+        std::os::unix::fs::symlink(&outside, path).unwrap();
+        let mut called = false;
+        let err = capture_vmstate(tmp.path(), |p| {
+            called = true;
+            fs::write(p, b"should-not-write").unwrap();
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(matches!(err, ControlError::InvalidInput(_)), "{err:?}");
+        assert!(!called);
+        assert!(!outside.exists());
+        fs::remove_file(path).unwrap();
+    }
 }
 
 #[test]
-fn owner_save_nonfatal_error_cleans_temp_and_keeps_paused_for_resume() {
-    struct FailingSaveVm;
-    impl Vm for FailingSaveVm {
-        fn pause(&mut self) -> Result<(), ControlError> {
-            Ok(())
-        }
-        fn save_vm_state(&mut self, path: &Path) -> Result<(), ControlError> {
-            fs::write(path, b"partial").unwrap();
-            Err(ControlError::Failed("disk full".into()))
-        }
-        fn resume(&mut self) -> Result<(), ControlError> {
-            Ok(())
-        }
-    }
-
+fn capture_vmstate_writer_error_cleans_temp_and_preserves_existing_slot() {
     let tmp = tempfile::tempdir().unwrap();
     private(tmp.path());
-    let owner = Owner::new(FailingSaveVm, tmp.path().to_owned());
     let slot = vmstate_capture_path(tmp.path());
     let temp = tmp.path().join(".vmstate.krun.tmp");
 
-    owner.execute(VmCommand::Pause).unwrap();
+    capture_vmstate(tmp.path(), |path| {
+        fs::write(path, b"good-state").unwrap();
+        Ok(())
+    })
+    .unwrap();
+
+    let err = capture_vmstate(tmp.path(), |path| {
+        fs::write(path, b"partial-failed").unwrap();
+        Err(ControlError::Failed("disk full".into()))
+    })
+    .unwrap_err();
+    assert!(matches!(err, ControlError::Failed(ref msg) if msg == "disk full"));
+    assert!(!temp.exists());
+    assert_eq!(fs::read(&slot).unwrap(), b"good-state");
+
+    let err = capture_vmstate(tmp.path(), |path| {
+        fs::write(path, b"partial-shutdown").unwrap();
+        Err(ControlError::ShimShutdown("save ambiguous".into()))
+    })
+    .unwrap_err();
     assert!(matches!(
-        owner.execute(VmCommand::Save),
-        Err(ControlError::Failed(ref msg)) if msg == "disk full"
+        err,
+        ControlError::ShimShutdown(ref msg) if msg == "save ambiguous"
     ));
     assert!(!temp.exists());
-    assert!(!slot.exists());
-    assert_eq!(owner.execute(VmCommand::Resume).unwrap(), VmReply::Resumed);
+    assert_eq!(fs::read(&slot).unwrap(), b"good-state");
 }
 
 #[test]
-fn owner_shim_shutdown_and_resume_failure_enter_terminated() {
-    #[derive(Clone, Copy)]
-    enum Mode {
-        PauseShutdown,
-        SaveShutdown,
-        ResumeFail,
-    }
-    struct FailingVm(Mode);
-    impl Vm for FailingVm {
-        fn pause(&mut self) -> Result<(), ControlError> {
-            match self.0 {
-                Mode::PauseShutdown => Err(ControlError::ShimShutdown("pause ambiguous".into())),
-                _ => Ok(()),
-            }
-        }
-        fn save_vm_state(&mut self, path: &Path) -> Result<(), ControlError> {
-            match self.0 {
-                Mode::SaveShutdown => {
-                    fs::write(path, b"partial").unwrap();
-                    Err(ControlError::ShimShutdown("save ambiguous".into()))
-                }
-                _ => {
-                    fs::write(path, b"state").unwrap();
-                    Ok(())
-                }
-            }
-        }
-        fn resume(&mut self) -> Result<(), ControlError> {
-            match self.0 {
-                Mode::ResumeFail => Err(ControlError::Failed("resume failed".into())),
-                _ => Ok(()),
-            }
-        }
-    }
+fn capture_vmstate_rename_failure_cleans_temp_and_preserves_target() {
+    let tmp = tempfile::tempdir().unwrap();
+    private(tmp.path());
+    let slot = vmstate_capture_path(tmp.path());
+    let temp = tmp.path().join(".vmstate.krun.tmp");
+    fs::create_dir(&slot).unwrap();
 
-    for (mode, expected_msg) in [
-        (Mode::PauseShutdown, "pause ambiguous"),
-        (Mode::SaveShutdown, "save ambiguous"),
-        (Mode::ResumeFail, "resume failed"),
-    ] {
-        let tmp = tempfile::tempdir().unwrap();
-        private(tmp.path());
-        let owner = Owner::new(FailingVm(mode), tmp.path().to_owned());
-        let temp = tmp.path().join(".vmstate.krun.tmp");
+    let err = capture_vmstate(tmp.path(), |path| {
+        File::create_new(path)
+            .unwrap()
+            .write_all(b"new-state")
+            .unwrap();
+        Ok(())
+    })
+    .unwrap_err();
 
-        let err = match mode {
-            Mode::PauseShutdown => owner.execute(VmCommand::Pause).unwrap_err(),
-            Mode::SaveShutdown => {
-                owner.execute(VmCommand::Pause).unwrap();
-                owner.execute(VmCommand::Save).unwrap_err()
-            }
-            Mode::ResumeFail => {
-                owner.execute(VmCommand::Pause).unwrap();
-                owner.execute(VmCommand::Save).unwrap();
-                owner.execute(VmCommand::Resume).unwrap_err()
-            }
-        };
+    assert!(matches!(err, ControlError::Failed(_)), "{err:?}");
+    assert!(!temp.exists());
+    assert!(slot.is_dir());
+}
 
-        assert!(
-            matches!(err, ControlError::ShimShutdown(ref msg) if msg == expected_msg),
-            "unexpected error: {err:?}"
-        );
-        assert!(!temp.exists());
-        for cmd in [VmCommand::Pause, VmCommand::Save, VmCommand::Resume] {
-            assert!(matches!(
-                owner.execute(cmd),
-                Err(ControlError::InvalidInput(_))
-            ));
-        }
-    }
+#[test]
+fn capture_vmstate_ignores_sigxfsz() {
+    let tmp = tempfile::tempdir().unwrap();
+    private(tmp.path());
+
+    capture_vmstate(tmp.path(), |path| {
+        fs::write(path, b"state").unwrap();
+        Ok(())
+    })
+    .unwrap();
+
+    let mut act: libc::sigaction = unsafe { std::mem::zeroed() };
+    // SAFETY: querying SIGXFSZ with null new-action pointer is read-only.
+    let rc = unsafe { libc::sigaction(libc::SIGXFSZ, std::ptr::null(), &mut act) };
+    assert_eq!(rc, 0);
+    assert_eq!(act.sa_sigaction, libc::SIG_IGN);
 }
