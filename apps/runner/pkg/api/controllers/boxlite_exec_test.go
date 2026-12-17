@@ -49,10 +49,17 @@ func (e *signalCapturingExec) Wait(_ context.Context) (int, error)         { ret
 func withFreshExecManager(t *testing.T) *boxlite.ExecManager {
 	t.Helper()
 	original := execManager
+	// A completed execution refreshes from the runtime before falling back
+	// to the cache. Unit tests must not use another test's runtime singleton.
+	lookup := getExecutionBox
+	getExecutionBox = func(*gin.Context, string) (*sdkboxlite.Box, error) {
+		return nil, &sdkboxlite.Error{Code: sdkboxlite.ErrNotFound, Message: "box removed"}
+	}
 	fresh := boxlite.NewExecManager()
 	execManager = fresh
 	t.Cleanup(func() {
 		execManager = original
+		getExecutionBox = lookup
 		fresh.Stop()
 	})
 	return fresh

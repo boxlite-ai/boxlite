@@ -1,6 +1,7 @@
 package cpumonitor
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -14,6 +15,82 @@ import (
 
 func testMonitor() *Monitor {
 	return New(slog.New(slog.NewTextHandler(io.Discard, nil)), 5*time.Second, nil, nil)
+}
+
+func TestCPUInventoryCompleteness(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		boxes    []Box
+		err      error
+		cancel   bool
+		complete bool
+	}{
+		{name: "empty", complete: true},
+		{name: "failed", err: errors.New("inventory unavailable")},
+		{name: "missing PID", boxes: []Box{{ID: "stopped"}}},
+		{name: "canceled during list", boxes: []Box{{ID: "live"}}, cancel: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			m := New(slog.New(slog.DiscardHandler), sampleInterval, func(context.Context) ([]Box, error) {
+				if tc.cancel {
+					cancel()
+				}
+				return tc.boxes, tc.err
+			}, nil)
+			if values, complete := m.sample(ctx); len(values) != 0 || complete != tc.complete {
+				t.Fatalf("sample = %+v complete=%v", values, complete)
+			}
+		})
+	}
+}
+
+func TestCPUFullQueuePreservesOlderReportsAndCancelsRetry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var logs bytes.Buffer
+		m := New(slog.New(slog.NewTextHandler(&logs, nil)), sampleInterval,
+			func(context.Context) ([]Box, error) { return nil, nil },
+			func(_ context.Context, event Incident) (bool, error) {
+				if event.EventID != "retrying" {
+					t.Errorf("unexpected upload %q", event.EventID)
+				}
+				return true, errors.New("unavailable")
+			})
+		m.reports = make(chan Incident, 1)
+		m.reports <- Incident{EventID: "retrying"}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan struct{})
+		go func() { defer close(done); m.Run(ctx) }()
+		synctest.Wait()
+		m.reports <- Incident{EventID: "queued"}
+		for elapsed := -sustained; elapsed <= 0; elapsed += sampleInterval {
+			m.Observe(time.Now().Add(elapsed), 95)
+		}
+		synctest.Wait()
+		time.Sleep(captureDuration + time.Second)
+		synctest.Wait()
+		stop := time.Now()
+		cancel()
+		<-done
+		if time.Since(stop) != 0 || !strings.Contains(logs.String(), "dropping newest report") {
+			t.Fatalf("shutdown took %v; logs: %s", time.Since(stop), logs.String())
+		}
+		if len(m.reports) != 1 || (<-m.reports).EventID != "queued" {
+			t.Fatal("newest report displaced queued report")
+		}
+	})
+}
+
+func TestCPUAlreadyCanceledSkipsCapture(t *testing.T) {
+	m := testMonitor()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	m.Run(ctx)
+	if len(m.reports) != 0 {
+		t.Fatal("queued report after cancellation")
+	}
 }
 
 func TestCPUIncidentThresholdAndRearm(t *testing.T) {
