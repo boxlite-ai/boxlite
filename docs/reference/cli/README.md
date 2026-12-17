@@ -500,6 +500,8 @@ boxlite secret rm "$id"
 
 Place repeatable `--secret NAME` flags before the image. Never put a value in
 argv. The CLI rejects `NAME=VALUE` and sends only names when creating the Box.
+The `secret` command omits unexpected arguments and unknown subcommands from
+error messages. Your shell can still record the command line.
 The HTTPS proxy replaces configured headers already present in requests to
 matching hosts. **Only trust destinations that will not echo those headers**
 because a reflected value can reach the guest.

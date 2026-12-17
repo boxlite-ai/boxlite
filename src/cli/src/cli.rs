@@ -577,8 +577,8 @@ pub fn parse() -> Cli {
         if error.use_stderr()
             && let Ok(matches) = command().ignore_errors(true).try_get_matches_from(&args)
         {
-            match matches.subcommand_name() {
-                Some("app") => {
+            match (matches.subcommand_name(), error.kind()) {
+                (Some("app"), _) => {
                     crate::commands::app::report_usage(
                         &error.to_string(),
                         args.iter().any(|arg| arg == "--json"),
@@ -586,7 +586,7 @@ pub fn parse() -> Cli {
                     std::process::exit(1);
                 }
                 // Clap includes unexpected positional values in its default diagnostic.
-                Some("secret") if error.kind() == ErrorKind::UnknownArgument => {
+                (Some("secret"), ErrorKind::UnknownArgument | ErrorKind::InvalidSubcommand) => {
                     eprintln!("Unexpected secret argument. Use stdin or --from-env VAR for values. See boxlite secret --help.");
                     std::process::exit(2);
                 }

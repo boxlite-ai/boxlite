@@ -427,6 +427,13 @@ async fn secrets_reject_argv_values_and_unsupported_writes() {
     let server = Server::new(vec![(404, Value::Null)]).await;
     server
         .cmd()
+        .args(["secret", MARKER])
+        .assert()
+        .failure()
+        .stdout("")
+        .stderr(contains(MARKER).not());
+    server
+        .cmd()
         .args(CREATE)
         .arg(MARKER)
         .assert()
