@@ -403,6 +403,48 @@ async fn outbound_cold_start_rejection_preserves_evidence_and_marks_failed() {
     assert_eq!(read_control(bx), before);
 }
 
+#[tokio::test]
+async fn outbound_cold_start_yields_while_retiring_exited_writer() {
+    let (fixture, _) = recording_box().await;
+    let bx = &fixture.box_impl;
+    let state = BoxState::new();
+    bx.runtime.box_manager.save_box(bx.id(), &state).unwrap();
+    let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+    let pid = child.id();
+    assert!(child.wait().unwrap().success());
+    let mut record: serde_json::Value = serde_json::from_str(PENDING).unwrap();
+    record["pending"]["process"] = serde_json::json!({"pid":pid, "started_at":Utc::now()});
+    put_control(bx, &record);
+    let mut config = bx.config.clone();
+    config.options.rootfs =
+        RootfsSpec::RootfsPath(config.box_home.join("missing-rootfs").display().to_string());
+    let builder =
+        crate::litebox::init::BoxBuilder::new(bx.runtime.clone(), config, state, None).unwrap();
+    let writer = database(bx);
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let (release, wait) = std::sync::mpsc::channel();
+    let holder = tokio::task::spawn_blocking(move || {
+        let released = wait.recv_timeout(Duration::from_secs(1)).is_ok();
+        writer.execute_batch("ROLLBACK").unwrap();
+        released
+    });
+    // Only the timer on this worker can release SQLite before its busy timeout.
+    let (result, ()) = tokio::join!(biased;
+        builder.build(false, CancellationToken::new()),
+        async {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let _ = release.send(());
+        }
+    );
+    assert!(result.is_err(), "missing rootfs must prevent launch");
+    assert_eq!(
+        read_control(bx),
+        None,
+        "cold preflight blocked the timer that releases the writer"
+    );
+    assert!(holder.await.unwrap());
+}
+
 fn disabled() -> OutboundNetworkConfig {
     OutboundNetworkConfig {
         mode: NetworkMode::Disabled,
@@ -637,6 +679,8 @@ async fn outbound_upgrade_blocks_unverified_attempts_without_changing_the_row() 
     let bx = fixture.box_impl.as_ref();
     let store = bx.runtime.box_manager.store();
     let mut record: serde_json::Value = serde_json::from_str(PENDING).unwrap();
+    record["pending"]["process"] =
+        serde_json::json!({"pid":std::process::id(), "started_at":chrono::Utc::now()});
     for revision in ["initial", "rev-b", "invalid token", "rev-c"] {
         record["pending"]["expected"] = "rev-b".into();
         record["pending"]["candidate"]["revision"] = revision.into();
@@ -644,6 +688,15 @@ async fn outbound_upgrade_blocks_unverified_attempts_without_changing_the_row() 
         let before = read_control(bx);
         assert!(bx.update_outbound(disabled()).await.is_err());
         let error = store.prepare_outbound(bx.id().as_str(), true).unwrap_err();
+        if revision == "rev-c" {
+            assert!(
+                matches!(&error, BoxliteError::InvalidState(reason) if reason.contains("unresolved outbound update"))
+            );
+        } else {
+            assert!(
+                matches!(&error, BoxliteError::Database(reason) if reason.contains("invalid outbound control"))
+            );
+        }
         assert!(error.to_string().contains(bx.id().as_str()));
         assert_eq!(read_control(bx), before);
     }

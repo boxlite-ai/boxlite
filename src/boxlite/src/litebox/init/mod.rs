@@ -381,12 +381,6 @@ impl BoxBuilder {
             ctx.guard.disarm();
         }
         ctx.outbound_policy = state.outbound_policy.clone();
-        if status != BoxStatus::Running {
-            runtime
-                .box_manager
-                .store()
-                .prepare_outbound(ctx.config.id.as_str(), true)?;
-        }
         Ok((status, ctx))
     }
 
@@ -421,6 +415,14 @@ impl BoxBuilder {
         }
 
         let (status, ctx) = self.prepare_context()?;
+        if status != BoxStatus::Running {
+            // Keep the cleanup guard on the startup task while SQLite waits for a writer.
+            let store = ctx.runtime.box_manager.store().clone();
+            let id = ctx.config.id.to_string();
+            tokio::task::spawn_blocking(move || store.prepare_outbound(&id, true))
+                .await
+                .map_err(|e| BoxliteError::Database(format!("outbound preflight failed: {e}")))??;
+        }
         let ctx = Arc::new(Mutex::new(ctx));
         let ctx_for_cleanup = Arc::clone(&ctx);
 

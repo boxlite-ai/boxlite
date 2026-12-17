@@ -186,8 +186,26 @@ Drain older writers before changing binaries. Settled SQLite metadata is
 retired with the next successful save. A reattached Box with pending attempts
 allows inspection and stop but blocks replacement.
 
-A cold start may clear pending evidence only when all attempts identify
-the same valid process and that PID is absent. Unknown or conflicting
-identities, damaged records and live or reused PIDs block the operation.
-Preserve the database and journal files and restore only a verified matching
-backup offline if the record cannot be reconciled.
+During cold start a blocking worker checks SQLite while the startup task
+retains its cleanup guard. The worker may clear pending evidence only when
+all attempts identify the same valid process and that PID is absent.
+
+Unknown or conflicting identities, damaged records and live or reused PIDs
+block the operation. Preserve the database and journal files and restore
+only a verified matching backup offline if the record cannot be reconciled.
+
+```mermaid
+sequenceDiagram
+    participant S as Startup task
+    participant W as Blocking worker
+    S->>S: Arm cleanup guard
+    S->>W: Check pending outbound evidence in SQLite
+    Note over S: Keep guard armed while awaiting the result
+    W-->>S: Return preflight result
+    alt Preflight failed
+        S->>S: Drop armed guard and run cleanup
+    else Preflight passed
+        S->>S: Initialize VM and persist state
+        S->>S: Disarm guard only after success
+    end
+```
