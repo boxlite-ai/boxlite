@@ -470,9 +470,11 @@ FILESTORE_LOCAL_MOCK=true make test:e2e E2E_ARGS='cases/test_filestore.py cases/
 make test:e2e:down
 ```
 
-`test_volumes.py` runs eight mount cases against both object storage and
-Filestore. `-k filestore` selects the NFS variants plus a first-mount check:
-two consecutive read-only attempts must both reject an uninitialized volume.
+`-k filestore` selects five lifecycle cases and twenty volume cases, including
+eleven shared with object storage. The mixed-backend case needs the local S3
+service too. Tests verify binary content and numeric ownership across Boxes,
+isolation of same-named files on distinct mounts, read-only mount flags,
+symlink rejection, stopped Box references, and retry after a second mount fails.
 The missing-subpath case first provisions the root with a writable mount, so a
 missing root cannot satisfy the same diagnostic. With the local mock enabled,
 missing Filestore configuration or a different instance fails the test.
@@ -494,7 +496,7 @@ is deployment env with no listing API, so one volume create attempt is the
 only honest probe). The gate's outcome decides the whole file:
 
 - **Configured instance** → the probe box and volume are deleted and
-  four cases run: the unknown-instance refusal is pinned, the happy path
+  five cases run: a reused name must get fresh storage, the unknown-instance refusal is pinned, the happy path
   (write → stop → start → read back) runs on the proven instance, two boxes
   prove data sharing (write in one, read in the other, read again after the
   first is destroyed), and the lifecycle rules are pinned (in-use refusal →

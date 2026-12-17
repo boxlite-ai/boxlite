@@ -6,6 +6,7 @@ package boxlite
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -16,9 +17,43 @@ import (
 	"testing"
 	"time"
 
+	boxlite "github.com/boxlite-ai/boxlite/sdks/go"
 	"github.com/boxlite-ai/runner/pkg/api/dto"
 	"github.com/containerd/errdefs"
 )
+
+func TestClassifyMountStartError(t *testing.T) {
+	const prefix = "resolve managed volume sub_path: "
+	const missing = "VOLUME_SUBPATH_NOT_FOUND"
+	const invalid = "VOLUME_SUBPATH_INVALID"
+	for _, tc := range []struct {
+		name string
+		code boxlite.ErrorCode
+		msg  string
+		want string
+	}{
+		{"missing", boxlite.ErrNotFound, prefix + missing, missing},
+		{"invalid", boxlite.ErrInvalidArgument, prefix + invalid, invalid},
+		{"missing image", boxlite.ErrNotFound, "image missing", ""},
+		{"unrelated context", boxlite.ErrNotFound, missing, ""},
+		{"wrong kind", boxlite.ErrInvalidArgument, prefix + missing, ""},
+		{"unknown diagnostic", boxlite.ErrNotFound, prefix + "OTHER", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := fmt.Errorf("start: %w", &boxlite.Error{Code: tc.code, Message: tc.msg + ": /private/path"})
+			got := classifyMountStartError(err)
+			if tc.want == "" {
+				if got != err {
+					t.Fatalf("unexpected reclassification: %v", got)
+				}
+				return
+			}
+			if !errdefs.IsInvalidArgument(got) || !strings.Contains(got.Error(), tc.want) || strings.Contains(got.Error(), "/private") {
+				t.Fatalf("expected sanitized invalid argument %s, got %v", tc.want, got)
+			}
+		})
+	}
+}
 
 func TestCloudSubPathSyntaxIsValidatedBeforeBackendPreparation(t *testing.T) {
 	base := t.TempDir()
@@ -303,17 +338,25 @@ func TestReadOnlyFilestoreExistingRootKeepsModeAndContent(t *testing.T) {
 		return errors.New("read-only preparation must not run")
 	}
 
-	mounts, err := c.getVolumeMounts(ctx, "box1", []dto.VolumeDTO{{
+	subpath := "missing/child"
+	volume := dto.VolumeDTO{
 		VolumeId:  "vol-1",
 		MountPath: "/data",
 		ReadOnly:  true,
 		Filestore: &dto.FilestoreRef{Instance: "ml-scratch", Server: "10.0.0.7", Export: "/vol1"},
-	}})
+	}
+	child := volume
+	child.MountPath, child.Subpath = "/child", &subpath
+	mounts, err := c.getVolumeMounts(ctx, "box1", []dto.VolumeDTO{volume, child})
 	if err != nil {
 		t.Fatalf("getVolumeMounts failed: %v", err)
 	}
-	if len(mounts) != 1 || !mounts[0].readOnly {
-		t.Fatalf("mounts = %#v, want one read-only mount", mounts)
+	if len(mounts) != 2 || !mounts[0].readOnly || mounts[0].subPath != "" ||
+		!mounts[1].readOnly || mounts[1].subPath != subpath || mounts[1].hostPath != dataDir {
+		t.Fatalf("mounts = %#v, want read-only root and child", mounts)
+	}
+	if _, err := os.Stat(filepath.Join(dataDir, "missing")); !os.IsNotExist(err) {
+		t.Fatalf("read-only mount touched the missing subtree: %v", err)
 	}
 	if prepareCalls != 0 {
 		t.Fatalf("read-only mount ran the RW volume preparation callback %d times", prepareCalls)

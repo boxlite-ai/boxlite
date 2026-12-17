@@ -62,7 +62,8 @@ gh workflow run e2e-local.yml --ref main -f suite=filestore
 The VM starts [Ganesha](../../../apps/infra-local/README.md#standalone-nfs)
 on loopback, checks NFSv4.1 reads and writes across a remount, then runs the
 [local API and Runner tests](../../../apps/e2e/README.md#local-nfs-ganesha).
-The job requires at least four lifecycle and nine mount cases with no skips.
+The job requires at least five lifecycle and twenty distinct Filestore volume
+cases with no skips. The mixed-backend case also uses the local S3 service.
 Cleanup stops the application stack and releases the NFS mount before removing
 the CI export. Manual dispatch defaults to the original `integration` suite.
 

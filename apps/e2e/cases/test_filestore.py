@@ -61,6 +61,7 @@ import pytest
 from conftest import (
     DEFAULT_IMAGE,
     drain,
+    e2e_box_name,
     wait_for_box_state,
     wait_until_unlisted,
     with_bounded_lifetime,
@@ -242,7 +243,7 @@ async def _exec_ok(box, script: str) -> str:
 
     try:
         out, err, rc = await asyncio.wait_for(collect(), timeout=60)
-    except asyncio.TimeoutError as exc:
+    except TimeoutError as exc:
         raise AssertionError(f"{script!r} timed out after 60s") from exc
     assert rc.exit_code == 0, f"{script!r} failed ({rc.exit_code}): {err!r}"
     return out
@@ -387,6 +388,12 @@ async def test_filestore_volume_shares_data_across_boxes(rt, filestore_instance)
         box1_name = None
         out = await _exec_ok(box2, f"cat {GUEST_PATH}/shared.txt")
         assert out.strip() == payload, f"data must survive box1's destroy: {out!r}"
+        status, body = request_json("DELETE", _volumes_path(f"/{volume_id}"))
+        assert status == 409, f"box2 still holds the volume: {status}: {body}"
+        out = await _exec_ok(
+            box2, f"cd {GUEST_PATH} && printf more >> shared.txt && cat shared.txt"
+        )
+        assert out.strip() == payload + "more"
     finally:
         await _cleanup_resources(
             rt,
@@ -398,6 +405,34 @@ async def test_filestore_volume_shares_data_across_boxes(rt, filestore_instance)
             ],
             volume_id=volume_id,
         )
+
+
+@pytest.mark.asyncio
+async def test_filestore_same_name_gets_fresh_data(rt, filestore_instance):
+    """A tombstone releases the name, not the old NFS data directory."""
+    name = f"e2e-fs-reuse-{uuid.uuid4().hex[:10]}"
+    old_id = None
+    for generation in ("old", "new"):
+        box_name = e2e_box_name()
+        status, volume = _create_filestore_volume(filestore_instance, name=name)
+        assert status in (200, 201) and volume and volume.get("id"), volume
+        volume_id = volume["id"]
+        try:
+            assert volume_id != old_id
+            status, body = _create_box_with_volume(name, name=box_name)
+            assert status in (200, 201) and body and body.get("box_id"), body
+            box = await rt.get(body["box_id"])
+            out = await _exec_ok(
+                box,
+                f"cd {GUEST_PATH} && test ! -e marker && "
+                f"echo {generation} > marker && cat marker",
+            )
+            assert out.strip() == generation
+        finally:
+            await _cleanup_resources(rt, box_names=[box_name], volume_id=volume_id)
+        if generation == "old":
+            await asyncio.to_thread(_wait_for_volume_deleted, volume_id)
+            old_id = volume_id
 
 
 @pytest.mark.asyncio

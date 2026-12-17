@@ -513,9 +513,12 @@ jobs:
           import sys
           import xml.etree.ElementTree as ET
           cases = ET.parse(sys.argv[1]).findall('.//testcase')
-          for module, minimum in [('test_filestore', 4), ('test_volumes', 9)]:
+          for module, minimum in [('test_filestore', 5), ('test_volumes', 20)]:
               selected = [c for c in cases if c.get('classname', '').split('.')[-1] == module]
-              if len(selected) < minimum or any(c.find('skipped') is not None for c in selected):
+              names = {c.get('name', '') for c in selected}
+              if module == 'test_volumes':
+                  names = {n for n in names if 'filestore' in n.partition('[')[2].rstrip(']').split('-')}
+              if len(names) < minimum or any(c.find('skipped') is not None for c in selected):
                   sys.exit(f'{module}: expected at least {minimum} tests and no skips')
           PY
 
