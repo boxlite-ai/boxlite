@@ -300,6 +300,37 @@ it.each([204, 401, 403, 503])('preserves HTTP %i when eligibility has no decisio
   await expect(api.billingApi.getPlanTrialEligibility('org')).rejects.toMatchObject({ cause: { response: { status } } })
 })
 
+describe('organization tag lookup', () => {
+  it('requests only the named tag with the current bearer token and cancellation signal', async () => {
+    const requests: import('axios').InternalAxiosRequestConfig[] = []
+    const tag = { organizationId: 'org/one', tag: 'ambassador', tagInfo: {}, visibleToUser: true }
+    const api = await makeClient(vi.fn(), 200, tag, requests, {}, { billingApiUrl: '/api/billing' } as never)
+    const { signal } = new AbortController()
+    api.setAccessToken('current')
+    await expect(api.billingApi.getOrganizationTag('org/one', 'ambassador', signal)).resolves.toEqual(tag)
+    expect(requests).toHaveLength(1)
+    expect(requests[0]).toMatchObject({
+      method: 'get',
+      baseURL: '/api/billing',
+      url: '/organization/org%2Fone/tags?tag=ambassador',
+      headers: { Authorization: 'Bearer current' },
+    })
+    expect(requests[0].signal).toBe(signal)
+  })
+
+  it('treats an absent or hidden tag as a successful empty result', async () => {
+    const api = await makeClient(vi.fn(), 404)
+    await expect(api.billingApi.getOrganizationTag('org', 'ambassador')).resolves.toBeNull()
+  })
+
+  it.each([400, 401, 403, 500, 503])('preserves HTTP %i as a lookup error', async (status) => {
+    const api = await makeClient(vi.fn(), status)
+    await expect(api.billingApi.getOrganizationTag('org', 'ambassador')).rejects.toMatchObject({
+      cause: { response: { status } },
+    })
+  })
+})
+
 describe('ApiClient Box API errors', () => {
   it('uses the current access token for Box API requests', async () => {
     const requests: any[] = []

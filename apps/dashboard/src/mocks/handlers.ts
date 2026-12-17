@@ -718,6 +718,15 @@ export const handlers = [
     if (removed.isDefault && MOCK_PAYMENT_METHODS.length > 0) MOCK_PAYMENT_METHODS[0].isDefault = true
     return new HttpResponse(null, { status: 204 })
   }),
+  http.get(`${BILLING_API_URL}/organization/:organizationId/tags`, ({ params, request }) => {
+    const { organizationId } = params
+    const tag = new URL(request.url).searchParams.get('tag')
+    if (tag !== 'ambassador' || (organizationId !== MOCK_ORGANIZATION.id && organizationId !== 'demo-acme')) {
+      return new HttpResponse(null, { status: 404 })
+    }
+    const tagInfo = organizationId === MOCK_ORGANIZATION.id ? { ambassador: { name: 'Jordan Lee' } } : {}
+    return HttpResponse.json({ organizationId, tag, tagInfo, visibleToUser: true })
+  }),
   http.get(`${BILLING_API_URL}/organization/:organizationId/referral-code`, ({ params }) => {
     const index = mockOrganizations.findIndex(({ id }) => id === params.organizationId)
     const code = ['7KMNP4XZQ2', 'ABCD2345EF', 'GHJK6789LM'][index]

@@ -5,6 +5,7 @@
  */
 
 export * from './OrganizationPlan'
+export * from './OrganizationTag'
 export * from './OrganizationWallet'
 export * from './Plan'
 export * from './OrganizationEmail'

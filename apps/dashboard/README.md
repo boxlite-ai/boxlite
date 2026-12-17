@@ -1750,24 +1750,9 @@ before the session selection rollout. Storage failure keeps a retry action on th
 
 ### Referral links
 
-Organization owners can copy their link from **Organization → General** when
-Billing is configured. The Console reads the organization's code from Billing
-and builds the link on the current Console origin with `referral-code`.
-The copy button copies the full URL, including any part hidden by truncation.
-
-The Console carries `referral-code` through the sign-in return path and checks the
-account before loading organizations. The first account check and any required
-Turnstile registration send `X-BoxLite-Referral-Code`. Commerce resolves the code
-and the API records the inviter on the new user's default organization.
-The Console clears the parameter once the account is confirmed. A temporary
-lookup failure keeps the link available to retry. A rejected code offers a
-choice to continue without the referral.
-
-Referral links include `utm_medium=referral`, `utm_campaign=ambassador-program`,
-and the lowercase code as `utm_content`. Selecting X, YouTube, Discord, LinkedIn,
-Threads, Telegram, or Reddit puts the channel in `utm_source`. The default
-BoxLite choice omits `utm_source`. The channel buttons collapse into a dropdown
-when the link column is narrow.
+In **Organization → General**, the organization's policy determines whether
+the Console shows a referral link and how it generates the link.
+If a link appears, you can choose a sharing channel and copy the full URL.
 
 ### Local organization review
 

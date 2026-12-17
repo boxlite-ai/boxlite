@@ -5,7 +5,9 @@
  */
 
 import { BoxliteError } from '@/api/errors'
+import type { OrganizationTag } from '@/billing-api'
 import { keepPreviousData, QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { AxiosError } from 'axios'
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { MemoryRouter, useLocation, useNavigate } from 'react-router-dom'
@@ -17,6 +19,8 @@ const mocks = vi.hoisted(() => ({
   copyToClipboard: vi.fn(async () => true),
   api: {
     billingApi: {
+      getOrganizationTag:
+        vi.fn<(organizationId: string, tag: string, signal: AbortSignal) => Promise<OrganizationTag | null>>(),
       getOrganizationReferralCode: vi.fn<(organizationId: string, signal: AbortSignal) => Promise<string>>(),
     },
     organizationsApi: { listOrganizationInvitations: vi.fn(async () => ({ data: [] })) },
@@ -33,7 +37,7 @@ const mocks = vi.hoisted(() => ({
     authenticatedUserOrganizationMember: { userId: 'user-1', role: 'owner' },
     organizationMembersStatus: 'ready',
   },
-  auth: { user: { profile: { sub: 'user-1' } } },
+  auth: { user: { profile: { sub: 'user-1' } }, signinRedirect: vi.fn() },
 }))
 
 vi.mock('@/hooks/useApi', () => ({ useApi: () => mocks.api }))
@@ -63,6 +67,15 @@ function referralLinkInput() {
   return document.querySelector<HTMLInputElement>('input[aria-label="Referral Link"]')
 }
 
+function ambassador(organizationId: string, tagInfo: Record<string, unknown> = {}): OrganizationTag {
+  return { organizationId, tag: 'ambassador', tagInfo, visibleToUser: true }
+}
+
+function billingError(status: number) {
+  const cause = Object.assign(new AxiosError('Request failed'), { response: { status } })
+  return new BoxliteError('Request failed', { cause })
+}
+
 describe('Organization settings', () => {
   let root: Root | null = null
   let queryClient: QueryClient
@@ -79,6 +92,7 @@ describe('Organization settings', () => {
     mocks.selection.selectedOrganization = { id: 'org-1', name: 'Acme' }
     mocks.config.billingApiUrl = ''
     mocks.config.webhooksEnabled = true
+    mocks.api.billingApi.getOrganizationTag.mockReset().mockImplementation(async (id) => ambassador(id))
     mocks.api.billingApi.getOrganizationReferralCode.mockReset()
     mocks.api.webhooksApi.webhookControllerGetAppPortalAccess.mockReset()
     queryClient = new QueryClient({ defaultOptions: { queries: { placeholderData: keepPreviousData } } })
@@ -287,6 +301,9 @@ describe('Organization settings', () => {
 
   it('shows and copies the complete referral link on the Console origin', async () => {
     mocks.config.billingApiUrl = 'https://billing.example.test/api/billing'
+    mocks.api.billingApi.getOrganizationTag.mockResolvedValueOnce(
+      ambassador('org-1', { ambassador: { name: 'A & 李+#' } }),
+    )
     mocks.api.billingApi.getOrganizationReferralCode.mockResolvedValueOnce('7KMNP4XZQ2')
 
     await renderPage()
@@ -296,16 +313,29 @@ describe('Organization settings', () => {
       'utm_campaign=ambassador-program',
       'utm_content=7kmnp4xzq2',
       'referral-code=7KMNP4XZQ2',
+      'ambassador_name=A+%26+%E6%9D%8E%2B%23',
     ].join('&')
     const value = `${window.location.origin}/?${query}`
     await vi.waitFor(() => expect(referralLinkInput()?.value).toBe(value))
     expect(referralLinkInput()?.readOnly).toBe(true)
     expect(document.body.textContent).toContain("Share your organization's referral link to invite others to BoxLite.")
+    expect(mocks.api.billingApi.getOrganizationTag).toHaveBeenCalledWith('org-1', 'ambassador', expect.any(AbortSignal))
     expect(mocks.api.billingApi.getOrganizationReferralCode).toHaveBeenCalledWith('org-1', expect.any(AbortSignal))
     const copy = document.querySelector<HTMLButtonElement>('button[aria-label="Copy Referral Link"]')
     await act(async () => copy!.click())
     expect(mocks.copyToClipboard).toHaveBeenCalledWith(value)
   })
+
+  it.each([null, 'Alice', {}, { name: '   ' }, { name: 42 }])(
+    'keeps the link without a name for incomplete ambassador data (%j)',
+    async (profile) => {
+      mocks.config.billingApiUrl = '/api/billing'
+      mocks.api.billingApi.getOrganizationTag.mockResolvedValueOnce(ambassador('org-1', { ambassador: profile }))
+      mocks.api.billingApi.getOrganizationReferralCode.mockResolvedValueOnce('7KMNP4XZQ2')
+      await renderPage()
+      await vi.waitFor(() => expect(referralLinkInput()?.value).toMatch(/referral-code=7KMNP4XZQ2$/))
+    },
+  )
 
   it('copies the selected channel in order and restores the default link with BoxLite', async () => {
     mocks.config.billingApiUrl = '/api/billing'
@@ -346,16 +376,72 @@ describe('Organization settings', () => {
     expect(referralLinkInput()!.value).toBe(defaultLink)
   })
 
-  it.each(['member', 'unconfigured Billing'])('omits the referral row for %s', async (scope) => {
-    if (scope === 'member') {
-      mocks.config.billingApiUrl = '/api/billing'
-      mocks.selection.authenticatedUserOrganizationMember.role = 'member'
-    }
+  it.each(['member', 'unconfigured Billing', 'loading', 'error'])('omits the referral row for %s', async (scope) => {
+    if (scope !== 'unconfigured Billing') mocks.config.billingApiUrl = '/api/billing'
+    if (scope === 'member') mocks.selection.authenticatedUserOrganizationMember.role = 'member'
+    if (scope === 'loading' || scope === 'error') mocks.selection.organizationMembersStatus = scope
 
     await renderPage()
 
     expect(document.body.textContent).not.toContain('Referral Link')
+    expect(mocks.api.billingApi.getOrganizationTag).not.toHaveBeenCalled()
     expect(mocks.api.billingApi.getOrganizationReferralCode).not.toHaveBeenCalled()
+  })
+
+  it.each(['missing', 'forbidden'])('skips the referral code when the tag is %s', async (state) => {
+    mocks.config.billingApiUrl = '/api/billing'
+    const { getOrganizationTag, getOrganizationReferralCode } = mocks.api.billingApi
+    if (state === 'missing') getOrganizationTag.mockResolvedValueOnce(null)
+    else getOrganizationTag.mockRejectedValueOnce(billingError(403))
+
+    await renderPage()
+    await vi.waitFor(() => expect(queryClient.isFetching()).toBe(0))
+
+    expect(document.body.textContent).not.toContain('Referral Link')
+    expect(document.body.textContent).not.toContain('Retry')
+    expect(getOrganizationTag).toHaveBeenCalledOnce()
+    expect(getOrganizationReferralCode).not.toHaveBeenCalled()
+    expect(mocks.auth.signinRedirect).not.toHaveBeenCalled()
+  })
+
+  it('offers sign-in for an expired session without fetching a referral code', async () => {
+    mocks.config.billingApiUrl = '/api/billing'
+    mocks.api.billingApi.getOrganizationTag.mockRejectedValueOnce(billingError(401))
+    await renderPage('/dashboard/settings?tab=general')
+    await vi.waitFor(() => expect(document.body.textContent).toContain('Sign in again'))
+    await act(async () => document.querySelector<HTMLButtonElement>('[role="alert"] button')?.click())
+    expect(mocks.auth.signinRedirect).toHaveBeenCalledWith({ state: { returnTo: '/dashboard/settings?tab=general' } })
+    expect(mocks.api.billingApi.getOrganizationReferralCode).not.toHaveBeenCalled()
+  })
+
+  it('retries an unavailable tag lookup before requesting the referral code', async () => {
+    mocks.config.billingApiUrl = '/api/billing'
+    mocks.api.billingApi.getOrganizationTag.mockRejectedValueOnce(billingError(503))
+    mocks.api.billingApi.getOrganizationReferralCode.mockResolvedValueOnce('7KMNP4XZQ2')
+    await renderPage()
+    await vi.waitFor(() => expect(document.body.textContent).toContain('Retry'))
+    expect(document.body.textContent).not.toContain('Referral Link')
+    expect(mocks.api.billingApi.getOrganizationReferralCode).not.toHaveBeenCalled()
+    await act(async () => document.querySelector<HTMLButtonElement>('[role="alert"] button')?.click())
+    await vi.waitFor(() => expect(referralLinkInput()?.value).toContain('referral-code=7KMNP4XZQ2'))
+    expect(mocks.api.billingApi.getOrganizationTag).toHaveBeenCalledTimes(2)
+  })
+
+  it('hides the previous link until the new organization has a visible tag', async () => {
+    mocks.config.billingApiUrl = '/api/billing'
+    const { getOrganizationTag, getOrganizationReferralCode } = mocks.api.billingApi
+    getOrganizationTag
+      .mockResolvedValueOnce(ambassador('org-1', { ambassador: { name: 'Alice' } }))
+      .mockImplementationOnce(() => new Promise(() => {}))
+    getOrganizationReferralCode.mockResolvedValueOnce('7KMNP4XZQ2')
+    await renderPage()
+    await vi.waitFor(() => expect(referralLinkInput()?.value).toContain('ambassador_name=Alice'))
+
+    mocks.selection.selectedOrganization = { id: 'org-2', name: 'Research' }
+    await renderPage()
+    expect(document.body.textContent).not.toContain('Referral Link')
+    expect(getOrganizationTag).toHaveBeenLastCalledWith('org-2', 'ambassador', expect.any(AbortSignal))
+    expect(getOrganizationReferralCode).toHaveBeenCalledOnce()
   })
 
   it('retries a failed referral request without affecting the organization ID', async () => {
@@ -382,7 +468,9 @@ describe('Organization settings', () => {
       .mockResolvedValueOnce('ABCD2345EF')
 
     await renderPage()
-    expect(document.querySelector('[role="status"]')?.textContent).toBe('Loading referral link…')
+    await vi.waitFor(() =>
+      expect(document.querySelector('[role="status"]')?.textContent).toBe('Loading referral link…'),
+    )
     const oldSignal = mocks.api.billingApi.getOrganizationReferralCode.mock.calls[0][1]
     mocks.selection.selectedOrganization = { id: 'org-2', name: 'Research' }
     await renderPage()

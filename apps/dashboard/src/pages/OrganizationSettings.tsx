@@ -17,6 +17,7 @@ import { useConfig } from '@/hooks/useConfig'
 import { useOrganizations } from '@/hooks/useOrganizations'
 import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
 import { queryKeys } from '@/hooks/queries/queryKeys'
+import { prepareSignIn } from '@/lib/auth-session'
 import { handleApiError } from '@/lib/error-handling'
 import { REFERRAL_CODE_PARAM } from '@/lib/referral'
 import { OrganizationUserRoleEnum } from '@boxlite-ai/api-client'
@@ -30,13 +31,14 @@ import {
   YoutubeLogoIcon,
 } from '@phosphor-icons/react'
 import { useQuery } from '@tanstack/react-query'
+import { isAxiosError } from 'axios'
 import { ArrowUpRight, Check, Copy } from '@/components/ui/icon'
 import { Button } from '@/components/ui/button'
 import React, { useEffect, useState } from 'react'
 import { useAuth } from 'react-oidc-context'
 import { toast } from 'sonner'
 import { useCopyToClipboard } from 'usehooks-ts'
-import { useSearchParams } from 'react-router-dom'
+import { useLocation, useSearchParams } from 'react-router-dom'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import OrganizationMembers from './OrganizationMembers'
 import { Navigate } from 'react-router-dom'
@@ -45,6 +47,7 @@ import { usePageTitle } from '@/hooks/usePageTitle'
 
 const DEFAULT_ORGANIZATION_DISPLAY_NAME = 'Default Organization'
 
+const AMBASSADOR_TAG = 'ambassador'
 const DEFAULT_REFERRAL_CHANNEL = 'boxlite'
 const REFERRAL_CHANNELS = [
   { value: DEFAULT_REFERRAL_CHANNEL, label: 'BoxLite', Icon: null },
@@ -92,13 +95,16 @@ function CopyableOrganizationValue({ label, value }: { label: string; value: str
   )
 }
 
-function buildReferralLink(code: string, channel: ReferralChannel): string {
+function buildReferralLink(code: string, channel: ReferralChannel, ambassadorName: unknown): string {
   const url = new URL(window.location.origin)
   if (channel !== DEFAULT_REFERRAL_CHANNEL) url.searchParams.set('utm_source', channel)
   url.searchParams.set('utm_medium', 'referral')
   url.searchParams.set('utm_campaign', 'ambassador-program')
   url.searchParams.set('utm_content', code.toLowerCase())
   url.searchParams.set(REFERRAL_CODE_PARAM, code)
+  if (typeof ambassadorName === 'string' && ambassadorName.trim()) {
+    url.searchParams.set('ambassador_name', ambassadorName)
+  }
   return url.href
 }
 
@@ -148,24 +154,61 @@ function ReferralChannelSelector({
   )
 }
 
+function ReferralLoadError({ error, retry }: { error: Error; retry: () => void }) {
+  const { signinRedirect } = useAuth()
+  const location = useLocation()
+  const status = isAxiosError(error.cause) ? error.cause.response?.status : undefined
+  if (status === 403) return null
+
+  function signInAgain() {
+    const returnTo = location.pathname + location.search + location.hash
+    prepareSignIn(returnTo)
+    void signinRedirect({ state: { returnTo } })
+  }
+
+  return (
+    <div role="alert" className="flex items-center justify-between gap-2 border-t border-border px-5 py-5 text-body">
+      Could not load referral link.
+      <Button type="button" variant="ghost" size="sm" onClick={status === 401 ? signInAgain : retry}>
+        {status === 401 ? 'Sign in again' : 'Retry'}
+      </Button>
+    </div>
+  )
+}
+
 function OrganizationReferralLink({ organizationId }: { organizationId: string }) {
   const { billingApi } = useApi()
   const { user } = useAuth()
   const [channel, setChannel] = useState<ReferralChannel>(DEFAULT_REFERRAL_CHANNEL)
   const subject = user?.profile.sub
-  const {
-    data: code,
-    isPending,
-    isFetching,
-    isError,
-    refetch,
-  } = useQuery({
+  const ambassador = useQuery({
+    queryKey: queryKeys.billing.organizationTag(organizationId, AMBASSADOR_TAG, subject),
+    queryFn: ({ signal }) => billingApi.getOrganizationTag(organizationId, AMBASSADOR_TAG, signal),
+    enabled: Boolean(subject),
+    placeholderData: undefined,
+    staleTime: 0,
+    gcTime: 0,
+    retry: false,
+  })
+  const tag = ambassador.data
+  const isAmbassador = ambassador.isSuccess && tag?.tag === AMBASSADOR_TAG
+  const referral = useQuery({
     queryKey: queryKeys.billing.referralCode(organizationId, subject),
     queryFn: ({ signal }) => billingApi.getOrganizationReferralCode(organizationId, signal),
-    enabled: Boolean(subject),
+    enabled: isAmbassador,
     placeholderData: undefined,
     retry: false,
   })
+
+  if (ambassador.isError) {
+    return <ReferralLoadError error={ambassador.error} retry={() => void ambassador.refetch()} />
+  }
+  if (!isAmbassador) return null
+  if (referral.isError) {
+    return <ReferralLoadError error={referral.error} retry={() => void referral.refetch()} />
+  }
+  const profile = tag.tagInfo.ambassador
+  const name = profile && typeof profile === 'object' && 'name' in profile ? profile.name : undefined
 
   return (
     <div className="grid items-center gap-4 border-t border-border px-5 py-5 sm:grid-cols-2">
@@ -175,21 +218,14 @@ function OrganizationReferralLink({ organizationId }: { organizationId: string }
           Share your organization's referral link to invite others to BoxLite.
         </p>
       </div>
-      {code && !isError ? (
+      {referral.data ? (
         <div className="min-w-0 space-y-2 [container-type:inline-size]">
-          <CopyableOrganizationValue label="Referral Link" value={buildReferralLink(code, channel)} />
+          <CopyableOrganizationValue label="Referral Link" value={buildReferralLink(referral.data, channel, name)} />
           <ReferralChannelSelector channel={channel} onChannelChange={setChannel} />
         </div>
       ) : (
-        <div className="flex min-w-0 items-center justify-between gap-2 border border-border bg-card py-[11px] pl-[14px] pr-2">
-          <span role="status" className="text-body text-muted-foreground">
-            {isPending || isFetching ? 'Loading referral link…' : 'Could not load referral link.'}
-          </span>
-          {isError && (
-            <Button type="button" variant="ghost" size="sm" disabled={isFetching} onClick={() => void refetch()}>
-              Retry
-            </Button>
-          )}
+        <div role="status" className="border border-border bg-card px-[14px] py-[11px] text-body text-muted-foreground">
+          Loading referral link…
         </div>
       )}
     </div>
@@ -200,7 +236,8 @@ const OrganizationGeneral: React.FC = () => {
   const { axiosInstance } = useApi()
   const { billingApiUrl } = useConfig()
   const { refreshOrganizations } = useOrganizations()
-  const { selectedOrganization, authenticatedUserOrganizationMember } = useSelectedOrganization()
+  const { selectedOrganization, authenticatedUserOrganizationMember, organizationMembersStatus } =
+    useSelectedOrganization()
 
   const [organizationName, setOrganizationName] = useState('')
   const [renamingOrganization, setRenamingOrganization] = useState(false)
@@ -283,7 +320,9 @@ const OrganizationGeneral: React.FC = () => {
         </div>
         <CopyableOrganizationValue label="Organization ID" value={selectedOrganization.id} />
       </div>
-      {isOwner && billingApiUrl && <OrganizationReferralLink organizationId={selectedOrganization.id} />}
+      {organizationMembersStatus === 'ready' && isOwner && billingApiUrl && (
+        <OrganizationReferralLink organizationId={selectedOrganization.id} />
+      )}
     </div>
   )
 }
