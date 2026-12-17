@@ -5,12 +5,20 @@ import { boxHourlyPrice } from './box-price'
 import { boxSubscriptionValue, subscriptionValue } from './subscription-value'
 const plans: Plan[] = [
   {
-    id: 'starter',
-    name: 'Starter',
+    id: 'legacy',
+    name: 'Starter (legacy)',
     priceMonthlyCents: 500,
     includedQuotaCents: 2000,
     selfServe: true,
-    concurrencyLimit: 4,
+    concurrencyLimit: 40,
+  },
+  {
+    id: 'starter',
+    name: 'Starter',
+    priceMonthlyCents: 1000,
+    includedQuotaCents: 10000,
+    selfServe: true,
+    concurrencyLimit: 80,
   },
   {
     id: 'team',
@@ -34,8 +42,8 @@ const spec = { cpu: 1, memory: 1, disk: 10 }
 const quote = boxHourlyPrice(prices, spec)!
 const now = +new Date('2026-11-23')
 const subscription: OrganizationPlan = {
-  planId: 'starter',
-  planName: 'Starter',
+  planId: 'legacy',
+  planName: 'Starter (legacy)',
   status: 'active',
   cycleFrom: new Date('2026-11-01'),
   cycleTo: new Date('2026-12-01'),
@@ -47,6 +55,7 @@ const resolve = (over: Partial<OrganizationPlan> = {}) =>
   boxSubscriptionValue(plans, { ...subscription, ...over }, spec, quote, now)
 describe('subscription value', () => {
   it('derives economics from the catalog and follows each metered resource', () => {
+    expect(subscriptionValue(plans[1])).toEqual({ costRatio: 0.1, usageMultiple: 10 })
     expect(subscriptionValue(plans[0])).toEqual({ costRatio: 0.25, usageMultiple: 4 })
     expect(subscriptionValue({ ...plans[0], priceMonthlyCents: 1000 })?.costRatio).toBe(0.5)
     expect(quote.totalCents * subscriptionValue(plans[0])!.costRatio).toBeCloseTo(1.665)

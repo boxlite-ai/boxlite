@@ -26,7 +26,7 @@ const catalog: Plan[] = [
   },
   {
     id: 'pro',
-    name: 'Go',
+    name: 'Starter',
     priceMonthlyCents: 14900,
     includedQuotaCents: 25000,
     concurrencyLimit: 100,
@@ -102,7 +102,7 @@ describe('billing surface contracts', () => {
     expect(row('Max Box size').textContent).toContain('1C · 2G · 10G')
     expect([...row('Max concurrency').querySelectorAll('td')].map((td) => td.textContent)).toEqual([
       '2',
-      '4',
+      '80',
       '1,000',
       'By agreement',
     ])
@@ -128,7 +128,7 @@ describe('billing surface contracts', () => {
       <MemoryRouter>
         <PlanComparison
           plans={[
-            { ...catalog[1], name: 'Starter', priceMonthlyCents: 500 },
+            { ...catalog[1], name: 'Starter', priceMonthlyCents: 1000 },
             { ...catalog[2], name: 'Team', priceMonthlyCents: 10000 },
           ]}
           trialOffers={[
@@ -175,7 +175,7 @@ describe('billing surface contracts', () => {
       const host = render(
         <MemoryRouter>
           <PlanComparison
-            plans={catalog.map((entry, index) => ({ ...entry, priceMonthlyCents: [0, 500, 10000][index] }))}
+            plans={catalog.map((entry, index) => ({ ...entry, priceMonthlyCents: [0, 1000, 10000][index] }))}
             organizationPlan={subscription}
           />
           <RouteProbe />
@@ -192,7 +192,7 @@ describe('billing surface contracts', () => {
   it('exposes unspecified allowances and benefits to screen readers', () => {
     const host = render(
       <MemoryRouter>
-        <PlanComparison plans={catalog} />
+        <PlanComparison plans={[...catalog, { ...catalog[2], id: 'extra', name: 'Extra' }]} />
       </MemoryRouter>,
     )
     for (const label of ['Usage funding', 'Trial eligibility', 'Volumes']) {
@@ -200,6 +200,17 @@ describe('billing surface contracts', () => {
       expect(row.querySelector('[aria-hidden="true"]')?.textContent).toBe('—')
       expect(row.querySelector('.sr-only')?.textContent).toBe('Not specified')
     }
+  })
+  it('uses the catalog amount for Team funding and handles an unlimited allowance', () => {
+    const host = render(
+      <MemoryRouter>
+        <PlanComparison plans={[catalog[2], { ...catalog[1], includedQuotaCents: null }]} />
+      </MemoryRouter>,
+    )
+    const funding = [...host.querySelectorAll('tr')].find((r) => r.cells[0].textContent === 'Usage funding')
+    if (!funding) throw new Error('Missing Usage funding row')
+    expect(funding.cells[1].textContent).toBe('$900 included quota, then wallet')
+    expect(funding.cells[2].textContent).toBe('Unlimited')
   })
   it('handles empty and extra catalogue entries without inventing benefits', () => {
     const host = render(
@@ -240,7 +251,78 @@ describe('billing surface contracts', () => {
     expect([...host.querySelectorAll('thead button')].every((button) => button.disabled)).toBe(true)
     expect(host.querySelector('output')?.textContent).toBe('/')
   })
-  it.each([500, 499])('checks the Starter catalogue price before checkout (%i cents)', (priceMonthlyCents) => {
+  it.each([true, false])('shows the legacy column last and prevents selecting it for owner=%s', (canManage) => {
+    const legacy = {
+      ...catalog[1],
+      id: 'legacy',
+      name: 'Starter (legacy)',
+      priceMonthlyCents: 500,
+      includedQuotaCents: 2000,
+      selfServe: true,
+    }
+    const starter = {
+      ...catalog[1],
+      name: 'Starter',
+      priceMonthlyCents: 1000,
+      includedQuotaCents: 10000,
+      concurrencyLimit: 80,
+    }
+    const host = render(
+      <MemoryRouter>
+        <PlanComparison
+          plans={[catalog[0], legacy, starter, { ...catalog[2], priceMonthlyCents: 10000, includedQuotaCents: 100000 }]}
+          canManage={canManage}
+          trialOffers={[
+            { name: legacy.name, eligible: true, durationSeconds: 259200 },
+            { name: starter.name, eligible: true, durationSeconds: 259200 },
+          ]}
+        />
+      </MemoryRouter>,
+    )
+    const headers = host.querySelectorAll('thead th')
+    expect(headers[2].textContent).toContain('Starter$10')
+    expect(headers[4].textContent).toContain('Custom')
+    expect(headers[5].textContent).toBe('Starter (legacy)$5')
+    expect(headers[5].querySelector('button, a')).toBeNull()
+    const row = (label: string) => {
+      const found = [...host.querySelectorAll('tr')].find((r) => r.cells[0].textContent === label)
+      if (!found) throw new Error(`Missing row ${label}`)
+      return found.cells
+    }
+    const funding = row('Usage funding')
+    expect(funding[1].textContent).toBe('Usage charged to your wallet')
+    expect(funding[4].textContent).toBe('By agreement')
+    expect(funding[2].textContent).toBe('$100 included quota, then wallet')
+    expect(funding[3].textContent).toBe('$1,000 included quota, then wallet')
+    expect(funding[5].textContent).toBe('$20 included quota, then wallet')
+    const domains = row('Bring your own domains')
+    expect([1, 2, 3, 5].map((index) => domains[index].textContent)).toEqual(['0', '0', '10', '0'])
+    const included = row('Included usage value')
+    expect(included[2].textContent).toBe('$100')
+    expect(included[3].textContent).toBe('$1,000')
+    expect(included[5].textContent).toBe('$20')
+    expect(row('Usage per dollar')[3].textContent).toBe('10× PAYG')
+    expect(row('Max Boxes')[2].textContent).toBe('80')
+    expect(row('Max concurrency')[2].textContent).toBe('80')
+    expect(row('Max Box size')[2].textContent).toBe('2C · 4G · 20G')
+    expect(row('Max Boxes')[5].textContent).toBe('40')
+    expect(row('Trial eligibility')[2].textContent).toContain('3 days · card verification required')
+  })
+  it.each([
+    { organizationPlan: { ...plan, planId: 'legacy' }, label: 'Current plan' },
+    { organizationPlan: { ...plan, pendingPlanId: 'legacy', cycleTo: new Date(2026, 8, 1) }, label: 'Starts Sep 1' },
+  ])('keeps the legacy subscription status $label', ({ organizationPlan, label }) => {
+    const legacy = { ...catalog[1], id: 'legacy', name: 'Starter (legacy)', priceMonthlyCents: 500 }
+    const host = render(
+      <MemoryRouter>
+        <PlanComparison plans={[catalog[1], legacy]} organizationPlan={organizationPlan} />
+      </MemoryRouter>,
+    )
+    const status = host.querySelector('thead th:last-child button')
+    expect(status?.textContent).toBe(label)
+    expect(status?.hasAttribute('disabled')).toBe(true)
+  })
+  it.each([1000, 500, 499])('checks the Starter catalogue price before checkout (%i cents)', (priceMonthlyCents) => {
     const host = render(
       <MemoryRouter>
         <PlanComparison plans={[{ ...catalog[1], priceMonthlyCents }]} />
@@ -249,7 +331,7 @@ describe('billing surface contracts', () => {
     )
     const starter = host.querySelectorAll('thead th')[1]
     expect(starter.textContent).toContain(`Starter$${priceMonthlyCents / 100}`)
-    if (priceMonthlyCents === 500) {
+    if (priceMonthlyCents === 1000) {
       expect(starter.querySelector('a')).toBeNull()
       const button = starter.querySelector('button')!
       expect(button.disabled).toBe(false)
@@ -315,7 +397,7 @@ describe('billing surface contracts', () => {
     const host = render(
       <MemoryRouter>
         <PlanComparison
-          plans={catalog.map((entry, index) => ({ ...entry, priceMonthlyCents: [0, 500, 10000][index] }))}
+          plans={catalog.map((entry, index) => ({ ...entry, priceMonthlyCents: [0, 1000, 10000][index] }))}
           organizationPlan={plan}
         />
         <RouteProbe />

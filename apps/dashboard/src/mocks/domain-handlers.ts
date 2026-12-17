@@ -28,13 +28,20 @@ export function domainHandlers() {
           ? []
           : domainsFor(String(params.organizationId))
       return HttpResponse.json({
-        domains,
+        domains: domains.map((domain) => ({ ...domain, kind: 'platform' })),
         limit: 5,
         used: domains.length,
         remaining: Math.max(0, 5 - domains.length),
         min_length: 5,
         domain_suffix: 'apps.example',
       })
+    }),
+    http.delete('*/organizations/:organizationId/managed-domains/:hostname', ({ params }) => {
+      const domains = domainsFor(String(params.organizationId))
+      const index = domains.findIndex((d) => d.hostname === params.hostname)
+      if (index < 0) return new HttpResponse(null, { status: 404 })
+      domains.splice(index, 1)
+      return new HttpResponse(null, { status: 204 })
     }),
     http.post('*/v1/:organizationId/domains', async ({ params, request }) => {
       const { name } = (await request.json()) as { name: string }

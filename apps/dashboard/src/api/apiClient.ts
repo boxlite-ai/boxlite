@@ -604,6 +604,14 @@ export class ApiClient {
     return (await this.http.post(`/v1/${encodeURIComponent(organizationId)}/domains`, { name }, this.v1Config())).data
   }
 
+  public async deleteManagedDomain(org: string, hostname: string): Promise<void> {
+    const response = await this.http.delete(
+      `/organizations/${encodeURIComponent(org)}/managed-domains/${encodeURIComponent(hostname)}`,
+      this.v1Config(),
+    )
+    if (response.status !== 204) throw new Error('Domain deletion was not confirmed')
+  }
+
   public async listCustomDomains(org: string): Promise<CustomDomainList> {
     return (await this.http.get(`/organizations/${encodeURIComponent(org)}/custom-domains`, this.v1Config())).data
   }

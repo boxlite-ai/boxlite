@@ -5,7 +5,14 @@ import { randomBytes } from 'node:crypto'
 import { DataSource, EntityManager } from 'typeorm'
 import { TypedConfigService } from '../../config/typed-config.service'
 import { CustomDomainWorkflowService, DomainAction } from './custom-domain-workflow.service'
-import { CustomDomainSubscriptionService, requireDomainSubscription } from './custom-domain-subscription.service'
+import {
+  CUSTOM_DOMAIN_LIMIT,
+  customDomainStatus,
+  CustomDomainSubscriptionService,
+  requireDomainSubscription,
+} from './custom-domain-subscription.service'
+import { DomainWritePermissions, requireDomainDeletePermission } from './domain-permissions'
+import { domainQuota } from './domain-quota'
 import {
   CUSTOM_DOMAIN_COLUMNS,
   CustomDomainRow,
@@ -23,15 +30,17 @@ export class CustomDomainService {
   ) {}
 
   async list(organizationId: string) {
-    const subscription = await this.subscriptions.read(organizationId)
+    const subscription = customDomainStatus(await this.subscriptions.refresh(organizationId))
     const rows: CustomDomainRow[] = await this.db.query(
       `SELECT ${CUSTOM_DOMAIN_COLUMNS} FROM custom_domain_config c
        WHERE organization_id = $1 AND (deleted_at IS NULL OR superseded_by IS NOT NULL) ORDER BY created_at, id`,
       [organizationId],
     )
+    const used = rows.filter((row) => row.deleted_at === null).length
     return {
       enabled: !!this.config.get('customDomains.enabled'),
-      subscription: subscription.status,
+      subscription,
+      ...domainQuota(used, subscription === 'active' ? CUSTOM_DOMAIN_LIMIT : 0),
       domains: rows.map((row) => this.view(row)),
     }
   }
@@ -43,36 +52,34 @@ export class CustomDomainService {
   async create(organizationId: string, rawHostname: unknown) {
     this.requireEnabled()
     const hostname = normalizeCustomHostname(rawHostname)
-    requireDomainSubscription((await this.subscriptions.refresh(organizationId)).status)
+    const grant = await this.subscriptions.refresh(organizationId)
+    requireDomainSubscription(grant)
     const id = await this.db.transaction(async (manager) => {
       await this.lockOrganization(manager, organizationId)
+      requireDomainSubscription(grant)
       const existing: CustomDomainRow[] = await manager.query(
         `SELECT * FROM custom_domain_config WHERE organization_id = $1 AND hostname = $2 AND deleted_at IS NULL FOR UPDATE`,
         [organizationId, hostname],
       )
       if (existing[0]) return existing[0].id
-      // Drafts reserve the slot; create and delete hold the same organization lock.
-      const [held] = await manager.query(
-        `SELECT id FROM custom_domain_config WHERE organization_id = $1 AND deleted_at IS NULL LIMIT 1`,
-        [organizationId],
-      )
-      if (held) {
-        throw new HttpException(
-          {
-            code: 'custom_domain_count_limit_reached',
-            message:
-              'Each organization can have one custom domain. Delete the existing configuration before adding another.',
-          },
-          400,
-        )
-      }
+      // Drafts reserve slots. The organization lock serializes creates and deletes.
       const [budget] = await manager.query(
         `SELECT
+        count(*) FILTER (WHERE deleted_at IS NULL) AS held,
         count(*) FILTER (WHERE created_at > clock_timestamp() - interval '1 hour') AS recent,
         count(*) FILTER (WHERE deleted_at IS NOT NULL AND cleaned_at IS NULL) AS pending
         FROM custom_domain_config WHERE organization_id = $1`,
         [organizationId],
       )
+      if (Number(budget.held) >= CUSTOM_DOMAIN_LIMIT) {
+        throw new HttpException(
+          {
+            code: 'custom_domain_count_limit_reached',
+            message: `This organization has reached its limit of ${CUSTOM_DOMAIN_LIMIT} custom domains.`,
+          },
+          400,
+        )
+      }
       if (Number(budget.recent) >= 10 || Number(budget.pending) >= 5)
         throw new HttpException(
           {
@@ -119,10 +126,17 @@ export class CustomDomainService {
     return this.get(organizationId, id)
   }
 
-  async delete(organizationId: string, id: string): Promise<void> {
+  async delete(organizationId: string, id: string, write: DomainWritePermissions): Promise<void> {
     await this.db.transaction(async (manager) => {
       await this.lockOrganization(manager, organizationId)
       const row = await this.owned(manager, organizationId, id, true)
+      const [binding] = row.domain_id
+        ? await manager.query('SELECT app_id, box_id FROM domain WHERE id = $1 AND organization_id = $2 FOR UPDATE', [
+            row.domain_id,
+            organizationId,
+          ])
+        : []
+      requireDomainDeletePermission(write, binding)
       // Retain the execution lease: a late cloud result must still be cleaned up.
       await manager.query(
         `UPDATE custom_domain_config SET deleted_at = now(), phase = 'deleting', superseded_by = NULL,

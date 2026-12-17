@@ -1,4 +1,5 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
+import { isLegacyStarter } from '@/components/billing/planBenefits'
 import type { Plan, PlanTrialEligibility } from '@/billing-api'
 
 export function trialDuration(offer: PlanTrialEligibility | undefined): string | undefined {
@@ -30,6 +31,7 @@ export function findTrialPlans(
   const paid = (catalog ?? []).filter(
     (plan): plan is Plan & { priceMonthlyCents: number } =>
       plan.selfServe &&
+      !isLegacyStarter(plan) &&
       plan.priceMonthlyCents !== null &&
       Number.isSafeInteger(plan.priceMonthlyCents) &&
       plan.priceMonthlyCents > 0,

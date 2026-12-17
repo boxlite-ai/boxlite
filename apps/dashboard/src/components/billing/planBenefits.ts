@@ -3,16 +3,22 @@
 // Notion 11·16 subscription design, with the user's PAYG and Max Boxes clarifications.
 // Higher tiers include lower-tier capabilities (product clarification, 2026-11-17).
 // null means unspecified, not unsupported. Inherited quantities are minimums unless explicitly documented.
-type BenefitRow = { label: string; values: readonly [string | null, string | null, string | null] }
+import type { Plan } from '@/billing-api'
+
+export function isLegacyStarter(plan: Plan): boolean {
+  return plan.name.toLowerCase().replace(/\s/g, '') === 'starter(legacy)'
+}
+
+type BenefitRow = { label: string; legacy?: string; values: readonly [string | null, string | null, string | null] }
 type BenefitGroup = { title: string; rows: BenefitRow[] }
 
 export const PLAN_PRESENTATION = [
   { name: 'Pay as you go', priceCents: 0 },
-  { name: 'Starter', priceCents: 500 },
+  { name: 'Starter', priceCents: 1000 },
   { name: 'Team', priceCents: 10000 },
 ] as const
 
-// Names identify the legacy and replacement tiers; API order is not an identity.
+// Match benefit rows by catalog name regardless of display order.
 export function planTierIndex(name: string): number {
   switch (name.toLowerCase().replace(/[\s_-]/g, '')) {
     case 'nosubscription':
@@ -20,7 +26,7 @@ export function planTierIndex(name: string): number {
     case 'payg':
     case 'payasyougo':
       return 0
-    case 'go':
+    case 'starter(legacy)':
     case 'starter':
       return 1
     case 'team':
@@ -40,7 +46,7 @@ export const PLAN_BENEFITS: BenefitGroup[] = [
   {
     title: 'Resource limits',
     rows: [
-      { label: 'Max Boxes', values: ['20', '40', '1,000'] },
+      { label: 'Max Boxes', legacy: '40', values: ['20', '80', '1,000'] },
       {
         label: 'Max Box size',
         values: PLAN_BOX_LIMITS.map(({ cpu, memory, disk }) => `${cpu}C · ${memory}G · ${disk}G`) as [
@@ -49,7 +55,7 @@ export const PLAN_BENEFITS: BenefitGroup[] = [
           string,
         ],
       },
-      { label: 'Max concurrency', values: ['2', '4', '1,000'] },
+      { label: 'Max concurrency', legacy: '4', values: ['2', '80', '1,000'] },
     ],
   },
   {
@@ -68,8 +74,8 @@ export const PLAN_BENEFITS: BenefitGroup[] = [
       { label: 'Public access', values: ['URL for every Box', 'URL for every Box', 'URL for every Box'] },
       { label: 'CI projects', values: [null, 'Unlimited', 'Unlimited'] },
       { label: 'CI runner concurrency', values: [null, 'Shares Box concurrency', 'Shares Box concurrency'] },
-      { label: 'Managed domains', values: [null, '1', '5'] },
-      { label: 'Bring your own domains', values: [null, null, '10'] },
+      { label: 'Managed domains', values: ['0', '1', '5'] },
+      { label: 'Bring your own domains', values: ['0', '0', '10'] },
       { label: 'Disk read/write bandwidth', values: [null, null, 'Higher bandwidth'] },
       { label: 'Network ingress/egress', values: [null, null, 'Higher bandwidth'] },
     ],

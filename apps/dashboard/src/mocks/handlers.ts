@@ -29,6 +29,7 @@ import {
 import { Invoice, PaginatedInvoices } from '@/billing-api/types/Invoice'
 import { PaymentUrl } from '@/billing-api/types/OrganizationWallet'
 import { Plan } from '@/billing-api/types/Plan'
+import { isLegacyStarter } from '@/components/billing/planBenefits'
 import {
   BoxProgressPhase,
   BoxState,
@@ -72,6 +73,8 @@ const billingPreview = (() => {
   }
 })()
 const newUserPreview = billingPreview === 'new-user' || billingPreview === 'new-user-unfunded'
+const starterPreview =
+  !billingPreview || billingPreview === 'subscription-cards' || billingPreview === 'trial-eligible' || newUserPreview
 const mockOrganizations =
   import.meta.env.VITE_MOCK_MULTIPLE_ORGANIZATIONS === 'true'
     ? [
@@ -151,7 +154,7 @@ function planCatalogHandlers(catalog: () => Plan[]) {
         billingPreview === 'new-user' ||
         (billingPreview === 'trial-eligible' && MOCK_PAYMENT_METHODS.some((method) => method.isDefault))
       const plans = catalog().map((plan) => {
-        const eligible = hasTrial && plan.selfServe && (plan.priceMonthlyCents ?? 0) > 0
+        const eligible = hasTrial && plan.selfServe && !isLegacyStarter(plan) && (plan.priceMonthlyCents ?? 0) > 0
         return { name: plan.name, eligible, durationSeconds: eligible ? 259200 : 0 }
       })
       return HttpResponse.json({ plans }, { headers: { 'Cache-Control': 'private, no-store' } })
@@ -593,8 +596,8 @@ export const handlers = [
       concurrencyLimit: null,
       selfServe: false,
     }
-    // These previews, and the new-user ones, use the live tiers: Go (shown as Starter) and Team.
-    if (billingPreview === 'subscription-cards' || billingPreview === 'trial-eligible' || newUserPreview) {
+    // These previews, and the new-user ones, use the live tiers: Starter, Team and the retired Starter.
+    if (starterPreview) {
       return [
         {
           id: 'starter',
@@ -606,18 +609,26 @@ export const handlers = [
         },
         {
           id: 'pro',
-          name: 'Go',
-          priceMonthlyCents: 500,
-          includedQuotaCents: 2000,
-          concurrencyLimit: 40,
+          name: 'Starter',
+          priceMonthlyCents: 1000,
+          includedQuotaCents: 10000,
+          concurrencyLimit: 80,
           selfServe: true,
         },
         {
           id: 'max',
           name: 'Team',
           priceMonthlyCents: 10000,
-          includedQuotaCents: 40000,
+          includedQuotaCents: 100000,
           concurrencyLimit: 1000,
+          selfServe: true,
+        },
+        {
+          id: 'legacy',
+          name: 'Starter (legacy)',
+          priceMonthlyCents: 500,
+          includedQuotaCents: 2000,
+          concurrencyLimit: 40,
           selfServe: true,
         },
         ...(billingPreview === 'trial-eligible' ? [enterprise] : []),
@@ -733,6 +744,7 @@ export const handlers = [
     const preview = billingPreview
     if (newUserPreview || preview === 'balance-wallet' || preview === 'trial-eligible') return HttpResponse.json({})
     const empty = preview === 'balance-empty' || preview === 'balance-wallet-fallback'
+    const includedQuotaCents = starterPreview ? 10000 : 25000
     // Mirrors the billing service's own mock seed: pro, a quarter used,
     // pinned mid-cycle so the meter renders deterministically. The real
     // route wraps this in a `plan` key ({} means no live plan), never a
@@ -740,13 +752,13 @@ export const handlers = [
     return HttpResponse.json<{ plan?: OrganizationPlan }>({
       plan: {
         planId: 'pro',
-        planName: preview === 'subscription-cards' ? 'Go' : 'Pro',
+        planName: starterPreview ? 'Starter' : 'Pro',
         status: 'active',
         cycleFrom: new Date(Date.UTC(2026, 7, 5)),
         cycleTo: new Date(Date.UTC(2026, 8, 5)),
-        includedQuotaCents: 25000,
-        quotaConsumedCents: empty ? 25000 : 6250,
-        quotaRemainingCents: empty ? 0 : 18750,
+        includedQuotaCents,
+        quotaConsumedCents: empty ? includedQuotaCents : includedQuotaCents / 4,
+        quotaRemainingCents: empty ? 0 : includedQuotaCents * 0.75,
       },
     })
   }),

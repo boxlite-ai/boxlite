@@ -70,7 +70,7 @@ describeIfDatabase('organization domain lifecycle (real Postgres)', () => {
         get: () => 'app.test',
         getOrThrow: (key: string) => (key === 'domain.platformSubdomainMinLength' ? 5 : 'https'),
       } as never,
-      {} as never,
+      { refresh: async () => ({ status: 'active', rank: 1000, expiresAt: Date.now() + 60_000 }) } as never,
     )
   })
 

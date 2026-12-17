@@ -41,7 +41,7 @@ Their existing defaults, validation and submission behavior are unchanged.
 The price footer compares the selected CPU, memory and disk configuration with
 subscription included usage. The published **PAYG estimate** stays primary for all
 users, including subscribers. A muted supplementary line expresses the percentage
-lower effective hourly cost within included usage (75% for a fourfold quota ratio).
+lower effective hourly cost within included usage (90% for Starter when the full $100 allowance is used).
 The summary says "with a subscription", without implying the benefit is exclusive
 to Starter. Price breakdown keeps a concise allowance assumption and PAYG overage explanation,
 without repeating plan-specific monthly pricing or an effective dollar estimate.
@@ -1010,30 +1010,67 @@ Late results from a previous organization invalidate that organization's cache
 without showing a success notification in the current organization.
 
 The **Managed domain** tab lists platform hostnames and the organization's allowance.
-New organizations can hold one platform hostname by default, and names acquired
-with **Request domain** count toward that allowance. BoxLite App preview URLs use
-no domain allowance.
+Organizations without an active subscription cannot request managed names.
 
-Organizations retain their stored allowances and existing names on upgrade.
-**Custom domain** includes draft and replaced configurations.
-Its separate one-domain allowance excludes replaced configurations.
+Starter and Starter (legacy) each allow one, and Team allows five.
+App preview URLs and custom domains do not count toward this limit.
+A downgrade keeps existing names and blocks new ones until there is space.
+
+Choose the trash icon and **Confirm deletion** to stop routing and release the
+name for anyone to claim. **Keep domain** cancels the operation. Deleting a
+name leaves the Box, App and port settings intact.
+
+A bound name requires write
+access to its target. Either App or Box write access suffices for an unbound name.
+
+**Custom domain** requires App or Box write access. The API returns a separate
+limit of ten for Team and higher plans and zero for other plans. Drafts count
+toward this limit.
+
+Replaced configurations remain visible and free their slots.
+At capacity, open an existing draft to finish setup. Deleting a bound custom
+domain requires write access to its target.
 
 Both tabs use underline navigation and the same Domain, Target type, Associated with, Port and Actions columns.
-Actions copies the hostname. Select a custom hostname to view DNS/HTTPS status, retry configuration or delete it.
+In both tabs, **Actions** places the trash icon to the right of Copy when you have permission to delete the domain.
+Select the trash icon to review the hostname, then choose **Keep domain** or **Confirm deletion**.
+
+Select a custom hostname to view DNS/HTTPS status, retry configuration or delete it.
+If a hostname appears twice, **Replaced** marks the old configuration. Deleting that row leaves the current binding and DNS records in place.
 
 Bind and unbind Box targets through the CLI or SDK.
 
-Deploy the API returning domain `kind` before this dashboard version.
+Deploy Commerce with `plan.rank` before the API. Deploy the API returning
+domain `kind` and both lists' `used`, `limit` and `remaining` before this dashboard version.
 
 **Get DNS configuration** creates or resumes a draft and automatically continues preparation until all three records are available.
+The DNS dialog uses the creation response while Dashboard refreshes the organization's quota in the background.
+
+```mermaid
+sequenceDiagram
+    Dashboard->>API: POST custom-domains
+    API-->>Dashboard: Created or resumed draft
+    Dashboard->>Dashboard: Show draft in DNS dialog
+    Dashboard->>API: GET custom-domains
+    API-->>Dashboard: Domains, used, limit and remaining
+    Dashboard->>Dashboard: Refresh quota counter
+```
+
 Preparation errors require explicit retry; reopening an incomplete draft does not resume preparation automatically.
 **Configured, verify** checks DNS explicitly; successful confirmation closes the dialog, while failed checks retain records and errors.
 
 The API task continues confirmed HTTPS setup. The page reads incomplete setup status every minute while visible;
-DNS dialogs and pending actions pause these reads. Opening confirmed details reads status without advancing setup.
+DNS dialogs and pending actions pause these reads.
+
+Opening confirmed details reads status without advancing setup.
+
 An incomplete confirmed setup with an error offers **Retry**, which sends one advance request and respects server backoff.
-**Ready** means setup is complete with an active subscription; **Setup completed** indicates completion without confirmed active eligibility.
-Neither label implies a bound Box port. Viewing and confirmed deletion remain available after subscription expiry.
+
+**Ready** means setup is complete with an eligible plan. **Setup completed** indicates completion without confirmed eligibility.
+Neither label implies a bound Box port.
+
+Downgrade below Team and subscription expiry both pause verification, binding and routing.
+Viewing and confirmed deletion remain available.
 See the [customer-domain guide](../../docs/concepts/networking.md#bring-your-own-domain) for DNS configuration and ownership transfer.
 
 Run `make test:apps:dashboard` for page/client tests and
