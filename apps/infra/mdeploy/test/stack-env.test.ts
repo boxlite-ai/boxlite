@@ -50,9 +50,39 @@ test('B2000 stage ignores RUNNERS and keeps quota tracking enabled', () => {
     assert.deepEqual(result.runnerFleet.map((slot) => slot.resourceName), ['Runner'])
     assert.equal(result.apiEnvironment.BOX_CREATION_QUOTA_REDIS_ENABLED, 'true')
     assert.equal(result.apiEnvironment.BOX_CREATE_WAIT_SECONDS, '120')
+    assert.equal(result.apiEnvironment.DB_POOL_MAX, '25')
     assert.deepEqual(JSON.parse(result.runnerEnvironment.BOXLITE_RUNNER_ENV), {
       KRUN_USE_THP: '1', POLL_LIMIT: '100', DIRECT_CREATE_JOB_CACHE_CAPACITY: '2048',
     })
+  }
+})
+
+test('only the B2000 stage pins DB_POOL_MAX, on GCP and nowhere else', () => {
+  /*
+   * The benchmark's database ceiling travels with the benchmark gate, so an
+   * AWS stage or any dev/prod stage keeps the application's own pool default —
+   * a ceiling quietly raised on a stage that never asked for it is
+   * connections held against a smaller tier.
+   */
+  for (const [stage, home] of [
+    ['dev', 'aws'],
+    ['dev', 'gcp'],
+    ['stage', 'aws'],
+    ['prod', 'gcp'],
+  ] as const) {
+    const result = readStackEnvironment({
+      environment: { ...complete },
+      declaration,
+      app: 'boxlite-app',
+      stage,
+      region: 'ap-southeast-1',
+      home,
+    })
+    assert.equal(
+      Object.hasOwn(result.apiEnvironment, 'DB_POOL_MAX'),
+      false,
+      `${stage} on ${home} must keep the application's pool default`,
+    )
   }
 })
 

@@ -49,7 +49,7 @@ import {
   PREPARE_HOME,
 } from '../stack/providers/gcp/runners.ts'
 import { RUNNER_HOME } from '../stack/runner-boot.ts'
-import { apiPrefixRouteRules } from '../stack/providers/gcp/api.ts'
+import { apiPrefixRouteRules, benchmarkSizingFor } from '../stack/providers/gcp/api.ts'
 import { isMissingNeg } from '../stack/providers/gcp/edge.ts'
 import { runnerDataDiskPrefix, runnerDataDiskNameFor } from '../stack/runners.ts'
 import { instanceFor } from 'naming'
@@ -2062,5 +2062,38 @@ test('every host the policy names is a host the fleet created', () => {
     runners,
     /RUNNER_DATA_DISK_NAME: runnerDataDiskNameFor\(\{ app: \$app\.name, stage: \$app\.stage, host: slot\.nameTag \}\)/,
     'and the per-host name joins in the instance loop, derived from the one naming rule',
+  )
+})
+
+// ── the B2000 benchmark's control-plane sizing ──────────────────────────────
+
+test('the benchmark sizing applies to the stage and to no other stage', () => {
+  /*
+   * The hand-set Cloud Run configuration the b2000 branch encodes, in one
+   * place. Anything on this provider that answered to the stage gate wrongly
+   * would resize another environment's control plane, which no type check
+   * catches — so the gate itself is pinned here, both directions.
+   */
+  assert.deepEqual(benchmarkSizingFor('stage'), { minInstances: 5, maxInstances: 10, concurrency: 320 })
+  for (const stage of ['dev', 'dev2', 'prod']) {
+    assert.equal(benchmarkSizingFor(stage), null, stage)
+  }
+})
+
+test('the sizing reaches the API revision template, and the worker keeps the default pin', () => {
+  /*
+   * Two pairings of one file. The revision template has to consume the sizing
+   * (falling back to the platform-derived 80 when there is none), and the
+   * worker — which spreads that same template — has to pin 80 back, or it
+   * inherits a concurrency sized for benchmark traffic it never takes.
+   */
+  const source = sourceOf('api')
+  assert.match(source, /maxInstanceRequestConcurrency: benchmarkSizing \? benchmarkSizing\.concurrency : CLOUDRUN_MAX_CONCURRENCY/)
+  assert.match(source, /benchmarkSizing\.minInstances/)
+  assert.match(source, /benchmarkSizing\.maxInstances/)
+  assert.match(
+    source,
+    /maxInstanceRequestConcurrency: CLOUDRUN_MAX_CONCURRENCY,\n\s+scaling: \{ minInstanceCount: 1, maxInstanceCount: 1 \}/,
+    'the worker must pin the default concurrency back, beside its own scaling override',
   )
 })
