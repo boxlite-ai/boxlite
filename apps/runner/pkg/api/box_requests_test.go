@@ -97,6 +97,25 @@ func TestBoxliteRequestsWithoutRunner(t *testing.T) {
 	}
 }
 
+func TestAgentLookupBeforeInitialization(t *testing.T) {
+	r := gin.New()
+	controllers.RegisterAgentRoutes(r.Group("/v1/boxes"), t.Context())
+	req := httptest.NewRequest("GET", "/v1/boxes/demo/agents/worker/turns/1", nil)
+	req.Header.Set("X-Request-Id", "lookup-42")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	var body struct {
+		Error struct {
+			Code, Message string
+			RequestID     string `json:"request_id"`
+		}
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil || w.Code != 500 ||
+		body.Error.Code != "internal" || body.Error.Message != "internal error" || body.Error.RequestID != "lookup-42" {
+		t.Fatalf("expected a redacted error with the request ID, got %d %s", w.Code, w.Body)
+	}
+}
+
 func TestBoxRecoveryEligibility(t *testing.T) {
 	r := gin.New()
 	r.POST("/boxes/:boxId/is-recoverable", controllers.IsRecoverable)
