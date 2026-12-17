@@ -280,6 +280,100 @@ extern "C" fn wait_pending_rollbacks_on_exit() {
     });
 }
 
+/// Process-wide registry of weak references to each local runtime's
+/// `RollbackTracker`.
+///
+/// Storing `Weak` avoids extending any `RuntimeImpl` or `RollbackTracker`
+/// lifetime while letting process-exit barriers await in-flight async
+/// rollbacks across all default and non-default runtimes (including runtimes
+/// whose `BoxliteRuntime` handle was already dropped, since
+/// `PendingRollbackGuard` keeps its `Arc<RollbackTracker>` alive until the
+/// rollback finishes).
+struct RollbackRegistry {
+    trackers: std::sync::Mutex<Vec<Weak<RollbackTracker>>>,
+}
+
+impl RollbackRegistry {
+    const fn new() -> Self {
+        Self {
+            trackers: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn register(&self, tracker: &Arc<RollbackTracker>) {
+        let mut guard = self.trackers.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|w| w.strong_count() > 0);
+        guard.push(Arc::downgrade(tracker));
+    }
+
+    fn snapshot_and_prune(&self) -> Vec<Arc<RollbackTracker>> {
+        let mut guard = self.trackers.lock().unwrap_or_else(|e| e.into_inner());
+        let mut active = Vec::new();
+        guard.retain(|w| match w.upgrade() {
+            Some(tracker) => {
+                active.push(tracker);
+                true
+            }
+            None => false,
+        });
+        active
+    }
+
+    fn prune(&self) {
+        let mut guard = self.trackers.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|w| w.strong_count() > 0);
+    }
+
+    async fn wait_all(&self, deadline: Option<tokio::time::Instant>) -> BoxliteResult<()> {
+        let active = self.snapshot_and_prune();
+        let results =
+            futures::future::join_all(active.iter().map(|t| t.wait_async(deadline))).await;
+        drop(active);
+        self.prune();
+        if results.into_iter().any(|r| r.is_err()) {
+            return Err(BoxliteError::Internal(
+                "Pending rollbacks timed out".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.trackers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
+    #[cfg(test)]
+    fn contains_tracker(&self, target: &Weak<RollbackTracker>) -> bool {
+        self.trackers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|w| Weak::ptr_eq(w, target))
+    }
+}
+
+static ROLLBACK_REGISTRY: RollbackRegistry = RollbackRegistry::new();
+
+pub(crate) async fn wait_all_pending_rollbacks(timeout: Option<i32>) -> BoxliteResult<()> {
+    let deadline = timeout_to_duration(timeout).map(|d| tokio::time::Instant::now() + d);
+    wait_all_pending_rollbacks_with_deadline(deadline).await
+}
+
+pub(crate) async fn wait_all_pending_rollbacks_with_deadline(
+    deadline: Option<tokio::time::Instant>,
+) -> BoxliteResult<()> {
+    ROLLBACK_REGISTRY.wait_all(deadline).await
+}
+
+#[cfg(test)]
+pub(crate) fn rollback_registry_contains(target: &Weak<RollbackTracker>) -> bool {
+    ROLLBACK_REGISTRY.contains_tracker(target)
+}
+
 /// RAII token keeping `RollbackTracker` incremented until an in-flight
 /// `CleanupPayload` finishes releasing its resources and `op_lock`.
 pub(crate) struct PendingRollbackGuard(Arc<RollbackTracker>);
@@ -662,6 +756,8 @@ impl RuntimeImpl {
                 .watchers
                 .arm(&bx, &bx.state.read(), None, Some(shim))?;
         }
+
+        ROLLBACK_REGISTRY.register(&inner.pending_rollbacks);
 
         Ok(inner)
     }
@@ -1254,6 +1350,11 @@ impl RuntimeImpl {
 
     fn wait_pending_rollbacks_sync(&self, timeout: std::time::Duration) -> bool {
         self.pending_rollbacks.wait_sync(timeout)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_rollbacks_weak(&self) -> Weak<RollbackTracker> {
+        Arc::downgrade(&self.pending_rollbacks)
     }
 
     // ========================================================================
@@ -5308,6 +5409,82 @@ mod tests {
             .unwrap()
             .expect("name falls through to the live box B");
         assert_eq!(now_b.id(), &box_b_id);
+    }
+
+    #[tokio::test]
+    async fn rollback_registry_prunes_dead_weak_refs_without_leaking() {
+        let registry = RollbackRegistry::new();
+
+        let t1 = Arc::new(RollbackTracker::new());
+        let t2 = Arc::new(RollbackTracker::new());
+        registry.register(&t1);
+        registry.register(&t2);
+        assert_eq!(registry.len(), 2);
+
+        // Dropping t1 without pruning leaves a dead Weak until the next
+        // snapshot/prune/register call.
+        drop(t1);
+        let active = registry.snapshot_and_prune();
+        assert_eq!(active.len(), 1);
+        assert_eq!(registry.len(), 1);
+        drop(active);
+
+        // Dropping t2 and running wait_all prunes all dead entries to 0.
+        drop(t2);
+        registry.wait_all(None).await.unwrap();
+        assert_eq!(registry.len(), 0);
+
+        // Registering a new tracker also prunes any dead entries first.
+        let t3 = Arc::new(RollbackTracker::new());
+        registry.register(&t3);
+        drop(t3);
+        let t4 = Arc::new(RollbackTracker::new());
+        registry.register(&t4);
+        assert_eq!(registry.len(), 1);
+        drop(t4);
+        registry.prune();
+        assert_eq!(registry.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn rollback_registry_waits_for_guard_after_runtime_tracker_ref_dropped() {
+        let registry = RollbackRegistry::new();
+
+        let tracker = Arc::new(RollbackTracker::new());
+        let tracker_weak = Arc::downgrade(&tracker);
+        registry.register(&tracker);
+
+        // Simulate an in-flight rollback: PendingRollbackGuard holds the only
+        // remaining Arc<RollbackTracker> once the runtime's own Arc is dropped.
+        tracker.increment();
+        GLOBAL_PENDING_ROLLBACKS.increment();
+        let guard = PendingRollbackGuard(Arc::clone(&tracker));
+        drop(tracker);
+
+        assert!(
+            tracker_weak.upgrade().is_some(),
+            "PendingRollbackGuard must keep RollbackTracker alive after runtime ref drops"
+        );
+
+        let short_deadline =
+            Some(tokio::time::Instant::now() + std::time::Duration::from_millis(40));
+        let err = registry
+            .wait_all(short_deadline)
+            .await
+            .expect_err("wait_all must time out while PendingRollbackGuard is held");
+        assert!(err.to_string().contains("timed out"));
+        assert_eq!(registry.len(), 1);
+
+        // Releasing the guard lets wait_all complete and prunes the dead Weak to 0.
+        drop(guard);
+        assert!(tracker_weak.upgrade().is_none());
+        registry
+            .wait_all(Some(
+                tokio::time::Instant::now() + std::time::Duration::from_secs(2),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(registry.len(), 0);
     }
 }
 

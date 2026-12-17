@@ -172,15 +172,16 @@ async fn run_cli(mut cli: Cli) -> i32 {
         }
     };
 
-    finalize_cli_exit(&global, result, None).await
+    finalize_cli_exit(result, None).await
 }
 
-async fn finalize_cli_exit(
-    global: &cli::GlobalFlags,
-    result: anyhow::Result<i32>,
-    shutdown_timeout: Option<i32>,
-) -> i32 {
-    finalize_cli_exit_with(result, global.shutdown_created_runtimes(shutdown_timeout)).await
+async fn finalize_cli_exit(result: anyhow::Result<i32>, timeout: Option<i32>) -> i32 {
+    finalize_cli_exit_with(result, async {
+        boxlite::BoxliteRuntime::drain_pending_rollbacks(timeout)
+            .await
+            .map_err(anyhow::Error::from)
+    })
+    .await
 }
 
 async fn finalize_cli_exit_with<F>(result: anyhow::Result<i32>, shutdown: F) -> i32
@@ -412,44 +413,25 @@ mod tests {
         assert!(logs_dir.is_dir(), "logs dir should exist after mkdir");
     }
 
-    fn test_global_flags(home: Option<PathBuf>, url: Option<&str>) -> cli::GlobalFlags {
-        cli::GlobalFlags {
-            debug: false,
-            home,
-            registry: vec![],
-            config: None,
-            url: url.map(str::to_string),
-            profile: None,
-            context_source: None,
-            selected_context: None,
-            path_prefix: None,
-            experimental_features: Default::default(),
-            created_runtimes: Default::default(),
-        }
-    }
-
     #[tokio::test]
-    async fn finalize_cli_exit_awaits_local_runtime_shutdown_and_releases_lock() {
+    async fn finalize_cli_exit_drains_dropped_local_runtime_and_releases_lock() {
         let home = tempfile::tempdir_in("/tmp").unwrap();
-        let global = test_global_flags(Some(home.path().to_path_buf()), None);
-        let rt = boxlite::BoxliteRuntime::new_for_test(boxlite::BoxliteOptions {
+        let rt = boxlite::experimental::RuntimeBuilder::new(boxlite::BoxliteOptions {
             home_dir: home.path().to_path_buf(),
             ..Default::default()
         })
+        .build_for_test()
         .unwrap();
-        global.created_runtimes.lock().unwrap().push(rt);
+        drop(rt);
 
-        let code = finalize_cli_exit(&global, Ok(0), Some(5)).await;
+        let code = finalize_cli_exit(Ok(0), Some(5)).await;
         assert_eq!(code, 0);
-        assert!(
-            global.created_runtimes.lock().unwrap().is_empty(),
-            "created_runtimes must be drained and dropped by shutdown barrier"
-        );
 
-        let reopened = boxlite::BoxliteRuntime::new_for_test(boxlite::BoxliteOptions {
+        let reopened = boxlite::experimental::RuntimeBuilder::new(boxlite::BoxliteOptions {
             home_dir: home.path().to_path_buf(),
             ..Default::default()
-        });
+        })
+        .build_for_test();
         assert!(
             reopened.is_ok(),
             "home_dir lock must be released after finalize_cli_exit: {:?}",
@@ -458,39 +440,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn finalize_cli_exit_with_returns_nonzero_on_shutdown_timeout() {
+    async fn finalize_cli_exit_with_returns_nonzero_on_drain_timeout() {
         let code_from_ok = finalize_cli_exit_with(Ok(0), async {
-            anyhow::bail!("Shutdown completed with errors: pending rollbacks: timeout")
+            anyhow::bail!("Pending rollbacks timed out")
         })
         .await;
         assert_eq!(code_from_ok, 1);
 
         let code_from_nonzero = finalize_cli_exit_with(Ok(23), async {
-            anyhow::bail!("Shutdown completed with errors: pending rollbacks: timeout")
+            anyhow::bail!("Pending rollbacks timed out")
         })
         .await;
         assert_eq!(code_from_nonzero, 23);
     }
 
     #[tokio::test]
-    async fn finalize_cli_exit_skips_when_no_local_runtime_or_remote_mode() {
-        let global_empty = test_global_flags(None, None);
-        assert_eq!(finalize_cli_exit(&global_empty, Ok(0), None).await, 0);
+    async fn finalize_cli_exit_preserves_exit_code_when_no_local_runtime_or_remote_mode() {
+        assert_eq!(finalize_cli_exit(Ok(0), None).await, 0);
         assert_eq!(
-            finalize_cli_exit(&global_empty, Err(anyhow::anyhow!("command failed")), None).await,
+            finalize_cli_exit(Err(anyhow::anyhow!("command failed")), None).await,
             1
         );
 
-        let remote_home = tempfile::tempdir_in("/tmp").unwrap();
-        let global_remote = test_global_flags(
-            Some(remote_home.path().to_path_buf()),
-            Some("http://127.0.0.1:8080"),
-        );
-        let _remote_rt = global_remote.create_runtime().unwrap();
-        assert!(
-            global_remote.created_runtimes.lock().unwrap().is_empty(),
-            "REST runtime must not be registered in created_runtimes"
-        );
-        assert_eq!(finalize_cli_exit(&global_remote, Ok(7), None).await, 7);
+        let _remote_rt = boxlite::BoxliteRuntime::rest(boxlite::BoxliteRestOptions::new(
+            "http://127.0.0.1:8080",
+        ))
+        .unwrap();
+        assert_eq!(finalize_cli_exit(Ok(7), None).await, 7);
     }
 }
