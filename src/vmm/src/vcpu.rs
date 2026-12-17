@@ -8,7 +8,7 @@ use std::{
     panic::{self, AssertUnwindSafe},
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc::SyncSender,
+        mpsc::{Receiver, SyncSender},
     },
 };
 
@@ -54,7 +54,7 @@ pub(crate) enum Startup<'a> {
     Restore(&'a MachineState),
 }
 
-/// Resources borrowed by boot workers.
+/// Resources borrowed by boot workers and later grants.
 #[cfg(target_arch = "x86_64")]
 pub(crate) struct Workers<'a, H: X86Vm> {
     pub(crate) host_vm: &'a H,
@@ -78,6 +78,35 @@ impl<H: X86Vm> Workers<'_, H> {
         };
         if !registered || !self.lifecycle.wait_for_startup() || self.sender.is_stopping() {
             return WorkerOutput::Stopped;
+        }
+        self.execute(vcpu, id, retire)
+    }
+
+    fn grant(
+        &self,
+        id: u8,
+        handoff: Receiver<Detached<H>>,
+        ready: SyncSender<Kick<H>>,
+        authorize: Receiver<()>,
+        retire: &AtomicBool,
+    ) -> WorkerOutput<H> {
+        let Ok(vcpu) = handoff.recv() else {
+            return WorkerOutput::Stopped;
+        };
+        if self.sender.is_stopping() {
+            return WorkerOutput::Detached(vcpu, Ok(()));
+        }
+        let vcpu = match catch_panic(id, || Ok(vcpu.bind()?)) {
+            Ok(vcpu) => vcpu,
+            Err(error) => return WorkerOutput::Failed(error),
+        };
+        let registered = match self.publish_ready(id, &vcpu, ready) {
+            Ok(registered) => registered,
+            Err(error) => return WorkerOutput::Failed(error),
+        };
+        if !registered || authorize.recv().is_err() || self.sender.is_stopping() {
+            return catch_panic(id, || self.detach(vcpu, id, false))
+                .unwrap_or_else(WorkerOutput::Failed);
         }
         self.execute(vcpu, id, retire)
     }

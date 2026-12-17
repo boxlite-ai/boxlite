@@ -104,6 +104,20 @@ impl CpuPause {
         )
     }
 
+    // When testing rollback the setup shrink also observes this CPU being parked.
+    pub(crate) fn after_setup(
+        id: u32,
+        operation: CpuOperation,
+        skip_first: bool,
+    ) -> (Arc<Self>, mpsc::Receiver<()>, mpsc::SyncSender<()>) {
+        let channels = Self::new(id, operation);
+        channels
+            .0
+            .skip_first
+            .store(skip_first, std::sync::atomic::Ordering::Relaxed);
+        channels
+    }
+
     fn pause(&self, id: u32, operation: CpuOperation) {
         if (self.id, self.operation) == (id, operation)
             && !self
@@ -283,6 +297,14 @@ impl MockVm {
     pub(crate) fn failing_setup_of(id: u32) -> Self {
         Self {
             fail_setup: Some(id),
+            ..Self::default()
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn failing_bind_of(id: u32) -> Self {
+        Self {
+            fail_bind: Some(id),
             ..Self::default()
         }
     }

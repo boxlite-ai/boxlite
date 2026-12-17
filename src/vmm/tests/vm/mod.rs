@@ -2455,12 +2455,173 @@ mod vcpu_control {
     }
 
     #[test]
-    fn revokes_park_the_highest_first() {
-        let vm = Running::start(3, 3);
-        assert_eq!(vm.answer(1).unwrap(), 1);
-        assert_eq!(parks(&vm.calls()), [2, 1]);
-        assert!(matches!(vm.answer(2), Err(Error::InvalidVcpuCount(2))));
+    fn grants_bind_the_lowest_first_and_revokes_park_the_highest_first() {
+        let vm = Running::start(1, 3);
+        assert_eq!(vm.control.set_online_vcpus(3).unwrap(), 3);
+        vm.wait_entered(1);
+        vm.wait_entered(2);
+        let grants: Vec<_> = vm
+            .calls()
+            .into_iter()
+            .filter(|call| matches!(call, Call::ResumeVcpu { .. }))
+            .collect();
+        assert_eq!(
+            grants,
+            [Call::ResumeVcpu { id: 1 }, Call::ResumeVcpu { id: 2 },]
+        );
+
+        let before = parks(&vm.calls()).len();
+        assert_eq!(vm.control.set_online_vcpus(2).unwrap(), 2);
+        assert_eq!(vm.control.set_online_vcpus(1).unwrap(), 1);
+        assert_eq!(parks(&vm.calls())[before..], [2, 1]);
+        // A revoked vCPU can be granted again.
+        assert_eq!(vm.control.set_online_vcpus(2).unwrap(), 2);
         assert_eq!(vm.stop().unwrap(), VmExit::StopRequested);
+    }
+
+    /// Both a failed bind and a retry with a lost descriptor roll back every grant.
+    #[test]
+    fn a_failed_grant_parks_the_vcpus_it_started_again() {
+        let vm = Running::start_with(MockVm::failing_bind_of(3), 1, 4);
+
+        let before = vm.calls().len();
+        assert!(matches!(vm.answer(4), Err(Error::Hypervisor(_))));
+        assert!(!vm.entries.lock().unwrap().contains(&3));
+        assert_eq!(parks(&vm.calls()[before..]), [2, 1]);
+
+        let before = vm.calls().len();
+        assert!(matches!(
+            vm.answer(4),
+            Err(Error::VcpuNotParked { vcpu: 3 })
+        ));
+        assert_eq!(parks(&vm.calls()[before..]), [2, 1]);
+        assert_eq!(vm.answer(1).unwrap(), 1);
+        assert_eq!(vm.stop().unwrap(), VmExit::StopRequested);
+    }
+
+    /// A lost vCPU prevents success for any target that includes its ID.
+    #[test]
+    fn a_lost_vcpu_prevents_a_sparse_grant_from_succeeding() {
+        let vm = Running::start_with(MockVm::failing_bind_of(1), 1, 3);
+        assert!(vm.answer(2).is_err());
+
+        assert!(vm.answer(2).is_err());
+        assert!(vm.answer(3).is_err());
+        assert_eq!(vm.answer(1).unwrap(), 1);
+        assert_eq!(vm.stop().unwrap(), VmExit::StopRequested);
+    }
+
+    #[test]
+    fn stop_replies_while_a_resize_worker_is_still_busy() {
+        use crate::mock_vm::{CpuOperation, CpuPause};
+
+        for (operation, boot, target, max, fail) in [
+            (CpuOperation::Bind, 1, 2, 2, false),
+            (CpuOperation::ObservePark, 2, 1, 2, false),
+            (CpuOperation::ObservePark, 1, 3, 3, true),
+        ] {
+            let backend = if fail {
+                MockVm::failing_bind_of(2)
+            } else {
+                MockVm::new()
+            };
+            let (pause, entered, release) = CpuPause::after_setup(1, operation, fail);
+            let vm = Running::start_with(backend.with_cpu_pause(pause), boot, max);
+            let answer = vm.request(target);
+            entered.recv_timeout(Duration::from_secs(2)).unwrap();
+            vm.stop.stop();
+            let result = answer.recv_timeout(Duration::from_secs(2));
+            assert_eq!(vm.control.status(), crate::VmStatus::Stopping);
+            assert!(!vm.thread.is_finished());
+            release.send(()).unwrap();
+            let entries = vm.entries.clone();
+            assert_eq!(vm.stop().unwrap(), VmExit::StopRequested);
+            assert!(
+                matches!(result, Ok(Err(Error::VmNotRunning))),
+                "{operation:?}: {result:?}"
+            );
+            if operation == CpuOperation::Bind {
+                assert!(!entries.lock().unwrap().contains(&1));
+            }
+        }
+    }
+
+    #[test]
+    fn stop_wins_during_resize_completion() {
+        use crate::mock_vm::{CpuOperation, CpuPause};
+
+        for (backend, boot, target) in [(MockVm::new(), 2, 1), (MockVm::failing_bind_of(2), 1, 3)] {
+            let (pause, entered, release) =
+                CpuPause::after_setup(1, CpuOperation::ObservePark, boot == 1);
+            let vm = Running::start_with(backend.with_cpu_pause(pause), boot, 3);
+            let answer = vm.request(target);
+            entered.recv_timeout(Duration::from_secs(2)).unwrap();
+            vm.stop.stop();
+            release.send(()).unwrap();
+            let result = answer.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!(vm.stop().unwrap(), VmExit::StopRequested);
+            assert!(
+                matches!(result, Err(Error::VmNotRunning)),
+                "{boot} -> {target}: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unsettled_bind_rejects_concurrent_resize_and_cancels_reserved_pause() {
+        use crate::{
+            ControlReason, VmStatus,
+            mock_vm::{CpuOperation, CpuPause},
+        };
+
+        let (pause, entered, release) = CpuPause::new(1, CpuOperation::Bind);
+        let vm = Running::start_with(MockVm::new().with_cpu_pause(pause), 1, 2);
+        let active = vm.control.enqueue_vcpu_resize(2).unwrap();
+        entered.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(matches!(
+            vm.control.enqueue_vcpu_resize(1),
+            Err(Error::VcpuResizeBusy)
+        ));
+        vm.control.request_pause().unwrap();
+        assert!(matches!(
+            vm.control.set_online_vcpus(1),
+            Err(Error::VcpuResizeBusy)
+        ));
+
+        let waiting = vm.control.wait_paused(Duration::from_secs(10));
+        let late = vm.control.wait_paused(Duration::ZERO);
+        let active = active.recv_timeout(Duration::from_secs(2));
+        let status = vm.control.status();
+        release.send(()).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let detached = loop {
+            if parks(&vm.calls()).iter().filter(|&&id| id == 1).count() == 2 {
+                break true;
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            thread::sleep(Duration::from_millis(5));
+        };
+        let entered_guest = vm.entries.lock().unwrap().contains(&1);
+        assert_eq!(vm.stop().unwrap(), VmExit::StopRequested);
+
+        for result in [waiting, late] {
+            assert!(
+                matches!(
+                    result,
+                    Err(Error::Control {
+                        operation: "wait_paused",
+                        reason: ControlReason::InvalidState,
+                    })
+                ),
+                "{result:?}"
+            );
+        }
+        assert!(matches!(active, Ok(Err(Error::VcpuResizeUnsettled(_)))));
+        assert_eq!(status, VmStatus::Running);
+        assert!(detached && !entered_guest);
     }
 
     #[test]

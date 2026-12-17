@@ -53,10 +53,14 @@ pub enum Error {
     },
     /// Encoding or writing a VM snapshot failed.
     Snapshot(io::Error),
-    /// The vCPU count is outside the supported range.
+    /// The vCPU count is outside `1..=config::MAX_VCPUS`.
     InvalidVcpuCount(u8),
+    /// A grant found vCPU `vcpu` not parked.
+    VcpuNotParked { vcpu: u32 },
     /// A revoke found vCPU `vcpu` not running.
     VcpuNotRunning { vcpu: u32 },
+    /// The grant for vCPU `vcpu` did not complete before the worker deadline.
+    GrantTimedOut { vcpu: u32 },
     /// The revoke for vCPU `vcpu` did not complete before the worker deadline.
     ParkTimedOut { vcpu: u32 },
     /// A vCPU control request requires a running VM.
@@ -159,7 +163,11 @@ impl fmt::Display for Error {
             Self::Vsock(_) => f.write_str("failed to configure vsock bridges"),
             Self::Filesystem(_) => f.write_str("failed to configure virtio-fs exports"),
             Self::InvalidVcpuCount(count) => write!(f, "invalid vCPU count: {count}"),
+            Self::VcpuNotParked { vcpu } => write!(f, "vCPU {vcpu} is not parked"),
             Self::VcpuNotRunning { vcpu } => write!(f, "vCPU {vcpu} is not running"),
+            Self::GrantTimedOut { vcpu } => {
+                write!(f, "vCPU {vcpu} grant did not complete before the deadline")
+            }
             Self::ParkTimedOut { vcpu } => {
                 write!(f, "vCPU {vcpu} revoke did not complete before the deadline")
             }
@@ -254,7 +262,9 @@ impl error::Error for Error {
             Self::VcpuResizeUnsettled(error) => Some(error.as_ref()),
             Self::Control { .. }
             | Self::InvalidVcpuCount(_)
+            | Self::VcpuNotParked { .. }
             | Self::VcpuNotRunning { .. }
+            | Self::GrantTimedOut { .. }
             | Self::ParkTimedOut { .. }
             | Self::VmNotRunning
             | Self::VcpuResizeBusy

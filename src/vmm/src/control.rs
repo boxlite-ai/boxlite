@@ -130,9 +130,10 @@ impl VmControl {
         self.lifecycle.wait_paused(timeout)
     }
 
-    /// Reduces the host grant to the lowest `count` vCPUs.
+    /// Grants exactly the lowest `count` vCPUs of a running VM.
     ///
-    /// Offline the guest CPUs first. A target above the current grant is invalid.
+    /// Grant before the guest onlines CPUs, and revoke after it offlines them.
+    /// A granted vCPU can process startup events queued while it had no worker.
     /// Startup, a concurrent resize and a reserved pause return a retryable busy error.
     /// An unsettled result closes CPU resize admission for this VM.
     /// The driver continues cleaning up the outstanding worker transfer.

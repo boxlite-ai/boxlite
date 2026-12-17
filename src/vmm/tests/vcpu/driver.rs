@@ -11,7 +11,7 @@ use crate::{
     control::ControlRegistry,
     events::EventLoop,
     lifecycle::Lifecycle,
-    mock_vm::{Call, MockMpState, MockVm, capture_warnings},
+    mock_vm::{Call, CpuOperation, CpuPause, MockMpState, MockVm, capture_warnings},
 };
 
 use super::*;
@@ -20,13 +20,14 @@ const WAIT: Duration = Duration::from_secs(5);
 
 struct TestVm<'scope, 'env: 'scope> {
     driver: VcpuRun<'scope, 'env, MockVm>,
+    scope: &'scope Scope<'scope, 'env>,
     events: EventLoop,
     control: VmControl,
 }
 
 impl TestVm<'_, '_> {
     fn drive(&mut self) {
-        self.driver.drive(|| Ok(()));
+        self.driver.drive(self.scope, || Ok(()));
     }
 
     fn drive_until(&mut self, message: &str, mut ready: impl FnMut(&Self) -> bool) {
@@ -93,6 +94,7 @@ fn with_test_vm(host_vm: MockVm, boot_count: u8, run: impl FnOnce(&mut TestVm<'_
         driver.spawn_boot(scope).unwrap();
         let mut vm = TestVm {
             driver,
+            scope,
             events,
             control,
         };
@@ -135,7 +137,7 @@ fn revoke_diagnostic_distinguishes_startup_and_runnable_states() {
 
             let reply = vm.control.enqueue_vcpu_resize(3).unwrap();
             vm.drive_until("CPU 3 did not retire", |vm| {
-                matches!(vm.driver.slots[3], Slot::Detached { .. })
+                matches!(vm.driver.slots[3], Slot::Detached(_))
             });
             assert_eq!(reply.try_recv().unwrap().unwrap(), 3);
         });
@@ -146,7 +148,7 @@ fn revoke_diagnostic_distinguishes_startup_and_runnable_states() {
         |vm| {
             let reply = vm.control.enqueue_vcpu_resize(3).unwrap();
             vm.drive_until("CPU 3 did not detach", |vm| {
-                matches!(vm.driver.slots[3], Slot::Detached { .. })
+                matches!(vm.driver.slots[3], Slot::Detached(_))
             });
             let result = reply.try_recv().unwrap();
             assert!(matches!(
@@ -180,9 +182,44 @@ fn timed_out_revoke_retries_kick_and_joins_without_advancing_resize() {
         assert!(matches!(*reason, Error::ParkTimedOut { vcpu: 3 }));
 
         vm.drive_until("timed-out revoke did not join CPU 3", |vm| {
-            matches!(vm.driver.slots[3], Slot::Detached { .. })
+            matches!(vm.driver.slots[3], Slot::Detached(_))
         });
         assert_eq!(vm.driver.attached_mask(), 0b0111);
+        vm.assert_resize_and_pause_closed();
+    });
+}
+
+#[test]
+fn timed_out_grant_joins_without_authorizing_the_worker() {
+    let (bind, entered, release) = CpuPause::new(2, CpuOperation::Bind);
+    let host_vm = MockVm::new().with_cpu_pause(bind);
+    let entries = host_vm.entries();
+    let calls = host_vm.log();
+
+    with_test_vm(host_vm, 1, move |vm| {
+        let reply = vm.control.enqueue_vcpu_resize(4).unwrap();
+        assert!(matches!(
+            vm.control.enqueue_vcpu_resize(1),
+            Err(Error::VcpuResizeBusy)
+        ));
+        vm.drive_until("CPU 2 was never granted a transfer", |vm| {
+            vm.driver
+                .transfer
+                .as_ref()
+                .is_some_and(|transfer| transfer.id == 2)
+        });
+        entered.recv_timeout(WAIT).unwrap();
+        vm.expire_transfer();
+        release.send(()).unwrap();
+        let reason = assert_deadline(reply, "vCPU 2 grant did not complete before the deadline");
+        assert!(matches!(*reason, Error::GrantTimedOut { vcpu: 2 }));
+
+        vm.drive_until("timed-out grant did not join CPU 2", |vm| {
+            matches!(vm.driver.slots[2], Slot::Detached(_))
+        });
+        assert_eq!(vm.driver.attached_mask(), 0b0011);
+        assert!(!entries.lock().unwrap().contains(&2));
+        assert!(!calls.lock().unwrap().contains(&Call::ResumeVcpu { id: 3 }));
         vm.assert_resize_and_pause_closed();
     });
 }
@@ -209,8 +246,10 @@ fn hard_revoke_kick_failure_keeps_the_worker_for_stop() {
                 vm.driver.transfer.as_ref(),
                 Some(Transfer {
                     id: 3,
-                    resizing: false,
-                    kick_pending: false,
+                    progress: None,
+                    kind: TransferKind::Revoke {
+                        kick_pending: false
+                    },
                     ..
                 })
             ),
