@@ -74,7 +74,13 @@ impl ResolvedMount {
                     .into(),
             ));
         }
-        let directory = open_subdir(payload_root, sub_path, create_missing)?;
+        // A read-only mount requires the caller to select an existing directory.
+        let directory = match open_subdir(payload_root, sub_path, create_missing) {
+            Err(BoxliteError::NotFound(reason)) if read_only => {
+                return Err(BoxliteError::InvalidArgument(reason));
+            }
+            result => result?,
+        };
         before_pin();
         // Pre-create a unique directory before mounting so the move target is
         // private and can be removed deterministically on error.
@@ -323,6 +329,20 @@ mod tests {
         );
         drop(resolved);
         assert_eq!(std::fs::read(moved.join("result")).unwrap(), b"original");
+    }
+
+    #[test]
+    fn missing_read_only_subpath_is_invalid_input() {
+        let root = tempfile::tempdir().unwrap();
+        let error = ResolvedMount::pin(root.path(), "team/backend", true, false)
+            .err()
+            .expect("missing read-only subpath must fail");
+        assert!(
+            matches!(&error, BoxliteError::InvalidArgument(reason)
+                if reason.contains("VOLUME_SUBPATH_NOT_FOUND")),
+            "{error:?}"
+        );
+        assert!(!root.path().join("team").exists());
     }
 
     #[test]
