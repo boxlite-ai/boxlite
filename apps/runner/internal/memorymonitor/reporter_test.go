@@ -3,6 +3,7 @@ package memorymonitor
 import (
 	"context"
 	"encoding/json"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -33,6 +34,15 @@ func TestMemoryIncidentReporterHTTPContract(t *testing.T) {
 	m.read = func(context.Context, Box) (uint64, error) { return 9007199254740993, nil }
 	m.Observe(context.Background(), time.Now(), 90)
 	event := <-m.reports
+	if retry, err := report(t.Context(), Incident{RunnerMemoryPercent: math.Inf(1)}); err == nil || retry {
+		t.Fatalf("unencodable incident: retry=%v err=%v", retry, err)
+	}
+	if retry, err := report(nil, event); err == nil || retry {
+		t.Fatalf("invalid request context: retry=%v err=%v", retry, err)
+	}
+	if len(bodies) != 0 {
+		t.Fatal("sent invalid incident")
+	}
 	for _, check := range []struct {
 		status      int
 		retry, fail bool

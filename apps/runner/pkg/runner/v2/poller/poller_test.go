@@ -167,8 +167,37 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
 
+func TestCanceledStartupSkipsRead(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	job, err := readStartup(ctx, slog.Default(), func(context.Context) (*api.Job, *http.Response, error) {
+		t.Fatal("read attempted after shutdown")
+		return nil, nil, nil
+	})
+	if job != nil || err != context.Canceled {
+		t.Fatalf("readStartup = %v, %v", job, err)
+	}
+}
+
+func TestPollTreatsTimeoutAndNoContentAsEmptyBatches(t *testing.T) {
+	for _, status := range []int{http.StatusRequestTimeout, http.StatusNoContent} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			cfg := api.NewConfiguration()
+			cfg.Servers[0].URL = "http://runner.test"
+			cfg.HTTPClient = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: status, Body: http.NoBody}, nil
+			})}
+			s := Service{client: api.NewAPIClient(cfg)}
+			jobs, err := s.pollJobs(t.Context())
+			if err != nil || jobs == nil || len(jobs) != 0 {
+				t.Fatalf("pollJobs = %#v, %v; want empty batch", jobs, err)
+			}
+		})
+	}
+}
+
 func TestPollDrainStopPaths(t *testing.T) {
-	for _, phase := range []string{"before startup", "startup scan", "empty final poll", "error backoff"} {
+	for _, phase := range []string{"before startup", "startup scan", "empty final poll", "error backoff", "after retry"} {
 		t.Run(phase, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				ctx, cancel := context.WithCancel(t.Context())
@@ -194,11 +223,16 @@ func TestPollDrainStopPaths(t *testing.T) {
 						}
 					case "/jobs/poll":
 						polls++
+						if phase == "after retry" && polls == 2 {
+							stopIntake()
+							body = `{"jobs":[]}`
+							break
+						}
 						if polls > 1 {
 							<-req.Context().Done()
 							return nil, req.Context().Err()
 						}
-						if phase == "error backoff" {
+						if phase == "error backoff" || phase == "after retry" {
 							code, body = http.StatusServiceUnavailable, "{}"
 						} else {
 							select {
@@ -221,6 +255,14 @@ func TestPollDrainStopPaths(t *testing.T) {
 				}()
 				defer func() { cancel(); <-done }()
 				synctest.Wait()
+				if phase == "after retry" {
+					time.Sleep(5*time.Second - time.Nanosecond)
+					if polls != 1 {
+						t.Fatalf("polls before retry delay elapsed = %d", polls)
+					}
+					time.Sleep(time.Nanosecond)
+					synctest.Wait()
+				}
 				stopIntake()
 				synctest.Wait()
 				if phase == "empty final poll" {
@@ -243,6 +285,9 @@ func TestPollDrainStopPaths(t *testing.T) {
 				}
 				if phase == "empty final poll" || phase == "error backoff" {
 					wantPolls = 1
+				}
+				if phase == "after retry" {
+					wantPolls = 2
 				}
 				if scans != wantScans || polls != wantPolls {
 					t.Fatalf("observed %d scans and %d polls, want %d scans and %d polls", scans, polls, wantScans, wantPolls)

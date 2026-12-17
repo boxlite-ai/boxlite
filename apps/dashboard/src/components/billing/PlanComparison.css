@@ -74,7 +74,7 @@
 
 /* Use the page's vertical scroll when the comparison fits the available content
    width. Narrow layouts retain local scrolling and a pinned feature column. */
-@container (min-width: 1000px) {
+@container (min-width: 1120px) {
   .plan-comparison-scroll {
     overflow: visible;
     max-height: none;
