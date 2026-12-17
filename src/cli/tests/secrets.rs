@@ -419,11 +419,19 @@ async fn secrets_do_not_forward_stored_credentials_to_another_origin() {
         .assert()
         .failure()
         .stderr(contains("credential's server"));
+    for spec in ["shared", "env=TOKEN,host=a.test"] {
+        cli(&server.home)
+            .args(["--url", &other.url, "create", "--secret", spec, "alpine"])
+            .env("TOKEN", MARKER)
+            .assert()
+            .failure()
+            .stderr(contains("credential's server").and(contains(MARKER).not()));
+    }
     assert!(other.requests.lock().unwrap().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn secrets_reject_argv_values_and_unsupported_writes() {
+async fn secrets_reject_unexpected_arguments_and_unsupported_writes() {
     let server = Server::new(vec![(404, Value::Null)]).await;
     server
         .cmd()
@@ -465,4 +473,159 @@ async fn secrets_stop_on_repeated_page_token() {
         .failure()
         .stderr(contains("repeated secret page token"));
     assert_eq!(server.requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn secrets_inline_box_write_stops_at_redirect() {
+    use boxlite::{BoxOptions, BoxliteRestOptions, BoxliteRuntime, Secret};
+
+    for status in [307, 308] {
+        let server = Server::new(vec![(status, Value::Null), (400, Value::Null)]).await;
+        let runtime = BoxliteRuntime::rest(BoxliteRestOptions::new(&server.url)).unwrap();
+        let options = BoxOptions {
+            secrets: vec![Secret {
+                name: "temporary".into(),
+                hosts: vec!["api.example.org".into()],
+                headers: Some([("X-Key".into(), "{value}".into())].into()),
+                placeholder: "dummy".into(),
+                value: MARKER.into(),
+            }],
+            ..Default::default()
+        };
+        assert!(runtime.create(options, None).await.is_err());
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(requests[0].body["secrets"][0]["value"], MARKER);
+        assert_eq!(requests.len(), 1, "redirect replayed the secret body");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn secrets_explicit_store_value_warns_without_echoing() {
+    let server = Server::new(vec![
+        (201, json!({"id":ID,"name":"service"})),
+        (400, json!({"message":MARKER})),
+    ])
+    .await;
+    let literal = format!("{MARKER},more==");
+    server
+        .cmd()
+        .args(CREATE)
+        .args(["--value", &literal])
+        .assert()
+        .success()
+        .stdout(format!("{ID}\n"))
+        .stderr(contains("WARNING:").count(1).and(contains(MARKER).not()));
+    for extra in [vec![], vec!["--from-env", "TOKEN"], vec!["--value", MARKER]] {
+        server
+            .cmd()
+            .args(CREATE)
+            .args(["--value", MARKER])
+            .args(extra)
+            .assert()
+            .failure()
+            .stdout("")
+            .stderr(contains(MARKER).not());
+    }
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].body["value"], literal);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn secrets_mixed_sources_preserve_order_and_warn_once() {
+    let response = json!({"box_id":"sample","image":"alpine","status":"configured","created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z","cpus":1,"memory_mib":512});
+    for verb in ["run", "create"] {
+        let server = Server::new(vec![(201, response.clone()), (200, response.clone())]).await;
+        let mut cmd = server.cmd();
+        cmd.arg(verb);
+        if verb == "run" {
+            cmd.arg("-d");
+        }
+        let first = format!(
+            "name=first,value={MARKER}==,host=b.test,host=c.test,\
+             header=X-Key={{value}},header=X-Other=Prefix {{value}}"
+        );
+        for spec in [
+            "env=TOKEN,host=a.test",
+            "shared",
+            &first,
+            "name=second,value=two,host=d.test",
+            "stdin,name=third,host=e.test",
+        ] {
+            cmd.args(["--secret", spec]);
+        }
+        cmd.arg("alpine")
+            .env("TOKEN", format!("{MARKER},env"))
+            .write_stdin(format!("{MARKER}\r\n"))
+            .assert()
+            .success()
+            .stdout("sample\n")
+            .stderr(contains("WARNING:").count(1).and(contains(MARKER).not()));
+        let requests = server.requests.lock().unwrap();
+        let entries = &requests[0].body["secrets"];
+        assert_eq!(
+            entries[0],
+            json!({"name":"TOKEN","value":format!("{MARKER},env"),"hosts":["a.test"],"placeholder":"<BOXLITE_SECRET:TOKEN>","headers":{"Authorization":"Bearer {value}"}})
+        );
+        assert_eq!(entries[1], json!({"secret":"shared"}));
+        assert_eq!(entries[2]["value"], format!("{MARKER}=="));
+        assert_eq!(entries[2]["hosts"], json!(["b.test", "c.test"]));
+        assert_eq!(
+            entries[2]["headers"],
+            json!({"X-Key":"{value}","X-Other":"Prefix {value}"})
+        );
+        assert_eq!(entries[3]["value"], "two");
+        assert_eq!(entries[4]["value"], MARKER);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn secrets_inline_fail_closed_without_echoing_input() {
+    let server = Server::new(vec![(422, json!({"message":MARKER}))]).await;
+    for spec in [
+        "env=UNSET,host=a.test",
+        "name=x,value=x",
+        "name=x,value=,host=a.test",
+        "host=a.test,value=x",
+        "name=x,host=a.test,stdin,value=x",
+        "name=x,host=a.test,env=A,value=x",
+        "name=x,host=a.test,env=A,env=B",
+        "name=x,name=y,host=a.test,value=x",
+        "name=x,host=a.test,stdin,stdin",
+        "name=x,host=a.test,stdin,header=X-Key=bad",
+        "name=x,host=a.test,value=synthetic-private-input,unknown=x",
+    ] {
+        server
+            .cmd()
+            .args(["create", "--secret", spec, "alpine"])
+            .write_stdin(MARKER)
+            .assert()
+            .failure()
+            .stdout("")
+            .stderr(contains(MARKER).not());
+    }
+    let stdin = "name=x,stdin,host=a.test";
+    for flags in [
+        vec!["run", "-i"],
+        vec!["create", "--secret", "name=y,stdin,host=b.test"],
+    ] {
+        server
+            .cmd()
+            .args(flags)
+            .args(["--secret", stdin, "alpine"])
+            .write_stdin(MARKER)
+            .assert()
+            .failure()
+            .stderr(contains("stdin").and(contains(MARKER).not()));
+    }
+    assert!(server.requests.lock().unwrap().is_empty());
+    server
+        .cmd()
+        .args(["create", "--secret", stdin, "alpine"])
+        .write_stdin(MARKER)
+        .assert()
+        .failure()
+        .stdout("")
+        .stderr(contains("WARNING:").not().and(contains(MARKER).not()));
+    assert_eq!(server.requests.lock().unwrap().len(), 1);
 }

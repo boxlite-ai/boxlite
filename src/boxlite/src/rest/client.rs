@@ -144,7 +144,7 @@ pub(crate) type WsHandshakeResponse = tokio_tungstenite::tungstenite::handshake:
 #[derive(Clone)]
 pub(crate) struct ApiClient {
     http: Client,
-    agent_writes: Client,
+    direct_writes: Client,
     stream_http: Client,
     tunnel_connector: TunnelConnector,
     base_url: String,
@@ -176,12 +176,12 @@ impl ApiClient {
             .build()
             .map_err(|e| BoxliteError::Config(format!("failed to create HTTP client: {}", e)))?;
         // A write may already have taken effect at the first destination.
-        let agent_writes = request_client()
+        let direct_writes = request_client()
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .build()
             .map_err(|e| {
-                BoxliteError::Config(format!("failed to create agent write client: {e}"))
+                BoxliteError::Config(format!("failed to create direct write client: {e}"))
             })?;
         let stream_http = Client::builder()
             .default_headers(client_identity_headers())
@@ -202,7 +202,7 @@ impl ApiClient {
 
         Ok(Self {
             http,
-            agent_writes,
+            direct_writes,
             stream_http,
             tunnel_connector,
             base_url,
@@ -424,7 +424,7 @@ impl ApiClient {
         body: &impl serde::Serialize,
         key: Option<&str>,
     ) -> BoxliteResult<T> {
-        let mut builder = self.agent_writes.post(self.url(path)).json(body);
+        let mut builder = self.direct_writes.post(self.url(path)).json(body);
         if let Some(key) = key {
             builder = builder.header("Idempotency-Key", key);
         }
@@ -456,7 +456,7 @@ impl ApiClient {
         key: Option<&str>,
     ) -> BoxliteResult<()> {
         let mut builder = self
-            .agent_writes
+            .direct_writes
             .post(self.url(path))
             .json(&serde_json::json!({}));
         if let Some(key) = key {
@@ -524,7 +524,20 @@ impl ApiClient {
     /// A fractional create must not silently lose its requested CPU allocation.
     pub async fn create_box(&self, request: &CreateBoxRequest) -> BoxliteResult<BoxResponse> {
         let requested = request.cpus.map(CpuCount::new).transpose()?;
-        let value: serde_json::Value = self.post("/boxes", request).await?;
+        // A redirect must never replay an inline credential at a second endpoint.
+        let inline = request
+            .secrets
+            .iter()
+            .flatten()
+            .any(|entry| matches!(entry, super::types::SecretEntry::Inline(_)));
+        let client = if inline {
+            &self.direct_writes
+        } else {
+            &self.http
+        };
+        let value: serde_json::Value = self
+            .send_json(client.post(self.url("/boxes")).json(request))
+            .await?;
         if let Some(requested) = requested.filter(|cpu| cpu.is_fractional()) {
             let actual = value
                 .get("cpus")

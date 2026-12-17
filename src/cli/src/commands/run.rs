@@ -4,14 +4,14 @@ use crate::cli::{
 };
 use crate::terminal::StreamManager;
 use crate::util::to_shell_exit_code;
-use boxlite::{AttachOptions, BoxOptions, BoxliteRuntime, LiteBox, RootfsSpec};
+use boxlite::{AttachOptions, BoxOptions, BoxliteRuntime, RootfsSpec};
 use clap::Args;
 use std::io::{self, IsTerminal};
 
 #[derive(Args, Debug)]
 pub struct RunArgs {
     #[command(flatten)]
-    pub secrets: super::secret::References,
+    pub secrets: super::secret::Bindings,
 
     #[command(flatten)]
     pub process: ProcessFlags,
@@ -69,7 +69,9 @@ pub struct RunArgs {
 /// runs `shutdown_sync()` and stops the box's shim on every return path.
 /// `std::process::exit` would bypass that Drop chain and leak the shim (#622).
 pub async fn execute(args: RunArgs, global: &GlobalFlags) -> anyhow::Result<i32> {
-    args.secrets.validate(global)?;
+    let secrets = args
+        .secrets
+        .prepare(global, args.process.interactive || args.process.tty)?;
     args.boot.require_enabled(global.experimental_features())?;
     args.management
         .require_enabled(global.experimental_features())?;
@@ -77,7 +79,7 @@ pub async fn execute(args: RunArgs, global: &GlobalFlags) -> anyhow::Result<i32>
     let (rootfs, command_args) = args.rootfs_and_command()?;
     let command_args = command_args.to_vec();
     let mut runner = BoxRunner::new(args, global)?;
-    runner.run(rootfs, command_args).await
+    runner.run(rootfs, command_args, secrets).await
 }
 
 struct BoxRunner {
@@ -142,14 +144,22 @@ impl BoxRunner {
         Ok(Self { args, rt, home })
     }
 
-    async fn run(&mut self, rootfs: RootfsSpec, command_args: Vec<String>) -> anyhow::Result<i32> {
+    async fn run(
+        &mut self,
+        rootfs: RootfsSpec,
+        command_args: Vec<String>,
+        secrets: super::secret::Prepared,
+    ) -> anyhow::Result<i32> {
         // Validate flags and environment
         self.validate_flags()?;
 
         // COMMAND becomes the container's init (docker semantics — it replaces
-        // the image CMD via options.cmd in create_box), so there is nothing to
+        // the image CMD via options.cmd in build_options), so there is nothing to
         // spawn here: attach to the init session instead.
-        let litebox = self.create_box(rootfs, &command_args).await?;
+        let options = build_options(&self.args, self.home.as_deref(), rootfs, &command_args)?;
+        let litebox = secrets
+            .create(&self.rt, options, self.args.management.name.clone())
+            .await?;
 
         // Detach mode: start it and get out of the way. Nobody is reading the
         // output, so there is nothing to be attached for.
@@ -188,19 +198,6 @@ impl BoxRunner {
         // bypasses Drop entirely and leaked the shim on the non-zero path
         // (#622).
         Ok(to_shell_exit_code(exit_code))
-    }
-
-    async fn create_box(
-        &self,
-        rootfs: RootfsSpec,
-        command_args: &[String],
-    ) -> anyhow::Result<LiteBox> {
-        let options = build_options(&self.args, self.home.as_deref(), rootfs, command_args)?;
-
-        self.args
-            .secrets
-            .create(&self.rt, options, self.args.management.name.clone())
-            .await
     }
 
     fn validate_flags(&self) -> anyhow::Result<()> {

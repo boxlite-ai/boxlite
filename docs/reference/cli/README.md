@@ -482,7 +482,8 @@ boxlite secret rm "$id"
 ```
 
 - `secret create NAME` prints the new UUID. Pipe the value on stdin or pass
-  `--from-env VAR` with a variable name. Piped input loses one final LF or
+  `--from-env VAR` with a variable name. An explicit `--value TEXT` is also
+  available and conflicts with `--from-env`. Piped input loses one final LF or
   CRLF. Environment input is preserved. Supply 1–65536 UTF-8 bytes without
   ASCII control characters other than tab. Terminal input is refused.
 - Supply at least one `--host HOST` and one `--header 'NAME=TEMPLATE'`.
@@ -498,10 +499,41 @@ boxlite secret rm "$id"
   The store offers neither `update` nor `disable`. These commands explain
   the limitation and exit unsuccessfully without changing the secret.
 
-Place repeatable `--secret NAME` flags before the image. Never put a value in
-argv. The CLI rejects `NAME=VALUE` and sends only names when creating the Box.
-The `secret` command omits unexpected arguments and unknown subcommands from
-error messages. Your shell can still record the command line.
+#### Bind secrets to a Box
+
+Place each `--secret` before the image on `run` or `create`. A bare name
+references a hosted organization secret. A structured input supplies a
+Box-owned credential directly, without creating an organization secret.
+The Box keeps it through stop and restart. Destruction triggers cleanup.
+It is reusable within the Box and may be stored by the runtime.
+
+```sh
+# Mix a saved name and an inline value from the host environment.
+boxlite run --secret service --secret 'env=OTHER_TOKEN,host=other.example.org' alpine
+
+# Read a Box-owned value from a pipe and replace an existing X-Key header.
+printf '%s' "$TOKEN" | boxlite create \
+  --secret 'name=demo,stdin,host=api.example.org,header=X-Key={value}' alpine
+
+# Explicit plaintext example with a dummy value only.
+boxlite run --secret 'name=demo,value=example,host=api.example.org' alpine
+```
+
+Use one of `env=VAR`, `stdin` or `value=TEXT` per binding. Supply `name=NAME`
+unless the environment variable name should be used. Give at least one
+`host=HOST`. Repeat `host` and `header` within a binding as needed. Without a
+header the CLI supplies `Authorization=Bearer {value}`. For `name=demo` the
+guest sees `BOXLITE_SECRET_DEMO=<BOXLITE_SECRET:demo>`.
+
+Commas separate fields. Use stdin or env for values containing commas.
+Only one binding may consume stdin and it conflicts with interactive or TTY
+input. Bare `NAME=VALUE` assignments are rejected. Remote targets require
+HTTPS except on loopback. Inline writes do not follow redirects.
+
+**Plaintext risk.** Both `secret create --value` and inline `value=` expose
+the value in process arguments and potentially shell history. The CLI warns
+once on stderr and proceeds. Prefer stdin or an environment variable.
+
 The HTTPS proxy replaces configured headers already present in requests to
 matching hosts. **Only trust destinations that will not echo those headers**
 because a reflected value can reach the guest.
@@ -536,7 +568,7 @@ takes the command's exit code; `boxlite ps` shows it stopped and
 | `--rootfs PATH` | — | Use a prepared rootfs path instead of pulling/resolving an image |
 | `--entrypoint EXEC` | — | Override the image entrypoint |
 | `--detach` | `-d` | Run in the background and print the box ID |
-| `--secret NAME` | — | Bind a [hosted organization secret](#boxlite-secret) by name (repeatable) |
+| `--secret NAME_OR_SPEC` | — | Bind a [named or inline secret](#bind-secrets-to-a-box) (repeatable) |
 | `--rm` | — | Remove the box when it stops; conflicts with lifecycle deadlines and is ignored with `--detach` |
 
 **Exit behavior:**
@@ -691,7 +723,7 @@ start it implicitly, because starting it runs that command. Start it deliberatel
 |------|-------|-------------|
 | `--rootfs PATH` | — | Use a prepared rootfs path instead of pulling/resolving an image |
 | `--env KEY[=VALUE]` | `-e` | Set environment variables; a bare key inherits its host value (repeatable) |
-| `--secret NAME` | — | Bind a [hosted organization secret](#boxlite-secret) by name (repeatable, incompatible with `--checkpoint`) |
+| `--secret NAME_OR_SPEC` | — | Bind a [named or inline secret](#bind-secrets-to-a-box) (repeatable, incompatible with `--checkpoint`) |
 | `--workdir PATH` | `-w` | Working directory inside the box |
 | `--entrypoint EXEC` | — | Replace the image entrypoint with one executable |
 

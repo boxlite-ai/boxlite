@@ -1,4 +1,4 @@
-//! Organization credentials use the root REST API. Box requests carry names only.
+//! Organization credentials use the root REST API. Box requests may mix references and inline secrets.
 use std::{
     collections::{BTreeMap, HashSet},
     io::{self, IsTerminal, Read},
@@ -9,6 +9,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use boxlite::{BoxOptions, BoxliteRuntime, CreateBoxOptions, LiteBox};
 use clap::{Args, Subcommand};
 use reqwest::{Client, RequestBuilder, Response, StatusCode, Url, header::HeaderName};
+use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use uuid::Uuid;
 
@@ -17,13 +18,6 @@ use crate::cli::GlobalFlags;
 const UNSUPPORTED: &str =
     "secret_store_not_supported: select a hosted REST server with organization secrets";
 const MAX_VALUE: usize = 65_536;
-
-#[derive(Args, Debug)]
-pub struct References {
-    /// Bind a hosted organization secret by name (repeatable). Never supply a value here.
-    #[arg(long = "secret", value_name = "NAME")]
-    names: Vec<String>,
-}
 
 fn validate_name(name: &str) -> Result<()> {
     ensure!(
@@ -35,27 +29,92 @@ fn validate_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-impl References {
-    pub fn validate(&self, global: &GlobalFlags) -> Result<()> {
-        for name in &self.names {
-            validate_name(name)?;
-        }
-        ensure!(self.names.is_empty() || global.targets_rest()?, UNSUPPORTED);
-        Ok(())
-    }
+const WARNING: &str = "WARNING: Passing secrets on the command line may expose them in shell history and process listings. Use environment variables or stdin instead.";
 
+#[derive(Args, Debug)]
+pub struct Bindings {
+    /// Repeat for each hosted NAME or Box-specific SPEC, e.g. env=TOKEN,host=api.example.org.
+    /// Use name=NAME,host=HOST,stdin or value=TEXT instead of env=VAR.
+    /// Plaintext value= is visible in shell history and process listings.
+    /// Repeat host= and header=NAME=TEMPLATE as needed. Default: Authorization=Bearer {value}.
+    #[arg(long = "secret", value_name = "NAME|SPEC")]
+    specs: Vec<SecretString>,
+}
+
+enum Binding {
+    Named(String),
+    Inline(Create),
+}
+
+pub struct Prepared(Vec<Binding>);
+
+impl Bindings {
+    pub fn prepare(&self, global: &GlobalFlags, interactive: bool) -> Result<Prepared> {
+        let specs = || self.specs.iter().map(|s| s.expose_secret());
+        if specs().any(|s| s.split(',').any(|field| field.starts_with("value="))) {
+            eprintln!("{WARNING}");
+        }
+        let mut bindings = Vec::new();
+        let mut stdin_used = false;
+        for spec in specs() {
+            if !spec.contains('=') {
+                validate_name(spec)?;
+                bindings.push(Binding::Named(spec.to_owned()));
+                continue;
+            }
+            let inline = Create::parse_inline(spec)?;
+            if inline.value.is_none() && inline.from_env.is_none() {
+                ensure!(
+                    !interactive,
+                    "secret stdin conflicts with interactive input"
+                );
+                ensure!(!stdin_used, "only one secret may read stdin");
+                stdin_used = true;
+            }
+            bindings.push(Binding::Inline(inline));
+        }
+        if !bindings.is_empty() {
+            if let Some(options) = global.rest_options()? {
+                secret_endpoint(global, &options.url)?;
+            } else {
+                ensure!(
+                    bindings.iter().all(|b| matches!(b, Binding::Inline(_))),
+                    UNSUPPORTED
+                );
+            }
+        }
+        Ok(Prepared(bindings))
+    }
+}
+
+impl Prepared {
     pub async fn create(
-        &self,
+        self,
         rt: &BoxliteRuntime,
         options: BoxOptions,
         name: Option<String>,
     ) -> Result<LiteBox> {
         let mut request: CreateBoxOptions = options.into();
-        for reference in &self.names {
-            request.secrets.push_reference(reference);
+        let mut has_inline = false;
+        let mut has_named = false;
+        for binding in self.0 {
+            match binding {
+                Binding::Named(reference) => {
+                    has_named = true;
+                    request.secrets.push_reference(reference);
+                }
+                Binding::Inline(inline) => {
+                    has_inline = true;
+                    request.secrets.push(inline.into_secret()?);
+                }
+            }
         }
         rt.create(request, name).await.map_err(|error| {
-            if !self.names.is_empty() {
+            if has_inline {
+                // The server may reflect any part of the submitted request in its error.
+                return anyhow!("Box creation with inline secrets failed; check the injection policy and server configuration");
+            }
+            if has_named {
                 // Inline-only servers reject the named entry during deserialization.
                 let message = error.to_string();
                 if message.contains("unknown field `secret`")
@@ -79,7 +138,7 @@ pub struct SecretArgs {
 
 #[derive(Subcommand, Debug)]
 enum SecretCommand {
-    /// Store a credential from piped stdin or a named environment variable.
+    /// Store a credential from stdin, an environment variable, or an explicit value.
     Create(Create),
     /// List secret IDs and names across all pages.
     #[command(visible_alias = "list")]
@@ -99,6 +158,9 @@ struct Create {
     /// Read the value from this variable instead of piped stdin.
     #[arg(long, value_name = "VAR")]
     from_env: Option<String>,
+    /// Plaintext visible in shell history and process listings. Prefer stdin or --from-env.
+    #[arg(long, conflicts_with = "from_env", value_name = "TEXT")]
+    value: Option<SecretString>,
     /// Trusted destination for HTTPS injection (repeatable).
     #[arg(long = "host", required = true, value_name = "HOST")]
     hosts: Vec<String>,
@@ -110,8 +172,10 @@ struct Create {
     placeholder: Option<String>,
 }
 
-fn read_value(variable: Option<&str>) -> Result<String> {
-    let value = if let Some(key) = variable {
+fn read_value(variable: Option<&str>, literal: Option<&SecretString>) -> Result<String> {
+    let value = if let Some(text) = literal {
+        text.expose_secret().to_owned()
+    } else if let Some(key) = variable {
         ensure!(
             !key.is_empty() && !key.contains('='),
             "--from-env expects a variable name"
@@ -147,8 +211,66 @@ fn read_value(variable: Option<&str>) -> Result<String> {
 }
 
 impl Create {
-    fn request(&self, request: RequestBuilder) -> Result<RequestBuilder> {
-        validate_name(&self.name)?;
+    fn parse_inline(spec: &str) -> Result<Self> {
+        let mut name = None;
+        let mut value = None;
+        let mut from_env = None;
+        let mut hosts = Vec::new();
+        let mut headers = Vec::new();
+        let mut stdin = false;
+        for field in spec.split(',') {
+            if field == "stdin" && !stdin {
+                stdin = true;
+                continue;
+            }
+            let (key, text) = field
+                .split_once('=')
+                .context("expected a secret field or stdin")?;
+            ensure!(!text.is_empty(), "empty inline secret field");
+            match key {
+                "name" if name.is_none() => name = Some(text.to_owned()),
+                "env" if from_env.is_none() => from_env = Some(text.to_owned()),
+                "value" if value.is_none() => value = Some(SecretString::from(text)),
+                "host" => hosts.push(text.to_owned()),
+                "header" => headers.push(text.to_owned()),
+                _ => bail!("unknown or duplicate secret field; never pass NAME=VALUE"),
+            }
+        }
+        ensure!(
+            usize::from(stdin) + usize::from(from_env.is_some()) + usize::from(value.is_some())
+                == 1,
+            "choose exactly one secret source: env, value or stdin"
+        );
+        let name = name
+            .or_else(|| from_env.clone())
+            .context("inline secret requires name")?;
+        validate_name(&name)?;
+        ensure!(!hosts.is_empty(), "inline secret requires host");
+        if headers.is_empty() {
+            headers.push("Authorization=Bearer {value}".into());
+        }
+        Ok(Self {
+            name,
+            from_env,
+            value,
+            hosts,
+            headers,
+            placeholder: None,
+        })
+    }
+
+    fn into_secret(self) -> Result<boxlite::Secret> {
+        let headers = self.header_map()?;
+        Ok(boxlite::Secret {
+            placeholder: format!("<BOXLITE_SECRET:{}>", self.name),
+            value: read_value(self.from_env.as_deref(), self.value.as_ref())?,
+            name: self.name,
+            hosts: self.hosts,
+            headers: Some(headers),
+        })
+    }
+
+    fn header_map(&self) -> Result<BTreeMap<String, String>> {
         let mut headers = BTreeMap::new();
         let mut seen = HashSet::new();
         for entry in &self.headers {
@@ -164,16 +286,53 @@ impl Create {
                 !before.contains(['{', '}']) && !after.contains(['{', '}']),
                 "use exactly one {{value}} marker"
             );
-            headers.insert(key, template);
+            headers.insert(key.to_owned(), template.to_owned());
         }
+        Ok(headers)
+    }
+
+    fn request(&self, request: RequestBuilder) -> Result<RequestBuilder> {
+        validate_name(&self.name)?;
+        let headers = self.header_map()?;
         let mut body =
             serde_json::json!({"name": self.name, "hosts": self.hosts, "headers": headers});
         if let Some(placeholder) = &self.placeholder {
             body["placeholder"] = placeholder.clone().into();
         }
-        body["value"] = read_value(self.from_env.as_deref())?.into();
+        body["value"] = read_value(self.from_env.as_deref(), self.value.as_ref())?.into();
         Ok(request.json(&body))
     }
+}
+
+fn is_loopback(url: &Url) -> bool {
+    matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
+}
+
+fn secret_endpoint(global: &GlobalFlags, endpoint: &str) -> Result<Url> {
+    let url = Url::parse(endpoint)?;
+    let local = is_loopback(&url);
+    ensure!(
+        (url.scheme() == "https" || (local && url.scheme() == "http"))
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none(),
+        "secret management requires HTTPS or loopback HTTP without URL credentials, query or fragment"
+    );
+    if let Some(profile) = global
+        .selected_context
+        .as_ref()
+        .and_then(|s| s.profile.as_ref())
+        && std::env::var("BOXLITE_API_KEY")
+            .unwrap_or_default()
+            .is_empty()
+    {
+        ensure!(
+            Url::parse(&profile.url)?.origin() == url.origin(),
+            "the selected endpoint differs from the credential's server"
+        );
+    }
+    Ok(url)
 }
 
 struct Store {
@@ -185,16 +344,7 @@ struct Store {
 impl Store {
     async fn connect(global: &GlobalFlags) -> Result<Self> {
         let mut options = global.rest_options()?.context(UNSUPPORTED)?;
-        let mut url = Url::parse(&options.url)?;
-        let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
-        ensure!(
-            (url.scheme() == "https" || (local && url.scheme() == "http"))
-                && url.username().is_empty()
-                && url.password().is_none()
-                && url.query().is_none()
-                && url.fragment().is_none(),
-            "secret management requires HTTPS or loopback HTTP without URL credentials, query or fragment"
-        );
+        let mut url = secret_endpoint(global, &options.url)?;
         if let Some(mut profile) = global
             .selected_context
             .as_ref()
@@ -203,10 +353,6 @@ impl Store {
                 .unwrap_or_default()
                 .is_empty()
         {
-            ensure!(
-                Url::parse(&profile.url)?.origin() == url.origin(),
-                "the selected endpoint differs from the credential's server"
-            );
             use super::auth::oidc;
             if oidc::refresh::refresh_needed(&profile) {
                 oidc::refresh::refresh(&mut profile, &oidc::discovery::http_client()?)
@@ -230,7 +376,7 @@ impl Store {
         let Some(credential) = options.credential else {
             // A default `boxlite serve` has neither authentication nor a store.
             // Probe without sending a value, even when the requested action is a write.
-            if local
+            if is_loopback(&url)
                 && http
                     .get(url.clone())
                     .send()
@@ -326,6 +472,9 @@ pub async fn execute(args: SecretArgs, global: &GlobalFlags) -> Result<()> {
         }
         SecretCommand::Ls => Store::connect(global).await?.list().await?,
         SecretCommand::Create(args) => {
+            if args.value.is_some() {
+                eprintln!("{WARNING}");
+            }
             let store = Store::connect(global).await?;
             let request = args.request(store.http.post(store.url.clone()))?;
             let identity: Identity = store
