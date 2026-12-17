@@ -140,10 +140,8 @@ impl RunnerRegistry {
         let id = spec.container_id.clone();
         let result = self.create_init(spec, fds);
         match &result {
-            // The guest console marker identifies the launch path even when
-            // boot timing is disabled.
             Ok(Spawned { pid, .. }) => {
-                eprintln!("[zygote] init build: container_id={id} pid={pid}")
+                tracing::debug!(container_id = %id, %pid, "[zygote] init build");
             }
             Err(
                 RunError::Failed(error)

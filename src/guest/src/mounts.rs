@@ -8,7 +8,7 @@ use nix::mount::{mount, MsFlags};
 use nix::sys::statfs::{statfs, PROC_SUPER_MAGIC, TMPFS_MAGIC};
 use std::collections::HashMap;
 use std::fs;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::Path;
 
 /// Mount the filesystems normally supplied by init.krun. Only guest PID 1 calls
@@ -107,7 +107,7 @@ pub(crate) fn mount_init_filesystems() -> BoxliteResult<()> {
     for cfg in TMPFS_MOUNTS {
         directories.create(cfg.path)?;
         if !mounted_as(&mounts, cfg.path, "tmpfs")? {
-            mount_tmpfs(cfg)?;
+            mount_tmpfs(cfg, false)?;
         }
     }
     Ok(())
@@ -161,22 +161,22 @@ fn mount_id(path: &Path) -> BoxliteResult<u64> {
 /// tmpfs mount configuration
 struct TmpfsMount {
     path: &'static str,
-    mode: u32,
+    options: &'static str,
 }
 
 /// Directories that need tmpfs
 const TMPFS_MOUNTS: &[TmpfsMount] = &[
     TmpfsMount {
         path: "/tmp",
-        mode: 0o1777,
+        options: "mode=1777",
     },
     TmpfsMount {
         path: "/var/tmp",
-        mode: 0o1777,
+        options: "mode=1777",
     },
     TmpfsMount {
         path: "/run",
-        mode: 0o755,
+        options: "mode=0755",
     },
 ];
 
@@ -190,30 +190,29 @@ pub fn mount_essential_tmpfs() -> BoxliteResult<()> {
 
     for cfg in TMPFS_MOUNTS {
         if !is_tmpfs(Path::new(cfg.path))? {
-            mount_tmpfs(cfg)?;
+            mount_tmpfs(cfg, true)?;
         }
     }
 
     Ok(())
 }
 
-fn mount_tmpfs(cfg: &TmpfsMount) -> BoxliteResult<()> {
+fn mount_tmpfs(cfg: &TmpfsMount, ensure_dir: bool) -> BoxliteResult<()> {
     let path = Path::new(cfg.path);
 
-    // Create directory if it doesn't exist
-    if !path.exists() {
+    if ensure_dir {
         fs::create_dir_all(path)
             .map_err(|e| BoxliteError::Internal(format!("Failed to create {}: {}", cfg.path, e)))?;
     }
 
-    // Mount tmpfs - use empty flags to be safe
+    // Pass mode directly in tmpfs mount options to avoid a separate chmod syscall.
     tracing::debug!("Attempting to mount tmpfs on {}", cfg.path);
     if let Err(e) = mount(
         Some("tmpfs"),
         path,
         Some("tmpfs"),
         MsFlags::empty(),
-        None::<&str>,
+        Some(cfg.options),
     ) {
         // Log debug info on failure
         tracing::error!(
@@ -230,11 +229,6 @@ fn mount_tmpfs(cfg: &TmpfsMount) -> BoxliteResult<()> {
             cfg.path, e
         )));
     }
-
-    // Set correct permissions after mount
-    fs::set_permissions(path, fs::Permissions::from_mode(cfg.mode)).map_err(|e| {
-        BoxliteError::Internal(format!("Failed to set permissions on {}: {}", cfg.path, e))
-    })?;
 
     tracing::debug!("Mounted tmpfs on {}", cfg.path);
     Ok(())
