@@ -543,16 +543,18 @@ export class RunnerAdapterV2 implements RunnerAdapter {
   async startBox(
     boxId: string,
     authToken: string,
-    metadata?: { [key: string]: string },
+    metadata: Record<string, string>,
+    boxSnapshot: Box,
   ): Promise<StartBoxResponse | undefined> {
-    await this.jobService.createJob(null, JobType.START_BOX, this.runner.id, ResourceType.BOX, boxId, {
-      authToken,
-      metadata,
-    })
-
-    this.logger.debug(`Created START_BOX job for box ${boxId} on runner ${this.runner.id}`)
-
-    // Daemon version will be set in the job result metadata
+    await this.jobService.createJob(
+      null,
+      JobType.START_BOX,
+      this.runner.id,
+      ResourceType.BOX,
+      boxId,
+      { authToken, metadata },
+      { boxSnapshot },
+    )
     return undefined
   }
 

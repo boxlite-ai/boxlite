@@ -388,6 +388,67 @@ async fn wait_rpc_failure_returns_error_without_terminal_result() {
 }
 
 #[tokio::test]
+async fn wait_returns_shutdown_sentinel_when_cancelled_concurrently_with_unavailable_rpc() {
+    for _ in 0..16 {
+        let mut fixture = RpcFixture::new().await;
+        let shutdown = CancellationToken::new();
+        let execution = fixture
+            .interface
+            .control_existing("shutdown-race", shutdown.clone());
+        let call = fixture.next_wait().await;
+
+        shutdown.cancel();
+        let _ = call.result.send(Err(Status::unavailable("VM stopped")));
+
+        let result = within_deadline(execution.wait())
+            .await
+            .expect("cancelled Wait RPC returning Unavailable must yield shutdown sentinel");
+        assert_eq!(result.exit_code, -1);
+        assert_eq!(result.error_message, None);
+    }
+}
+
+#[tokio::test]
+async fn wait_for_exit_future_sends_shutdown_sentinel_when_wait_polls_cancel_before_error() {
+    struct CancelThenUnavailable {
+        shutdown: CancellationToken,
+    }
+
+    impl std::future::Future for CancelThenUnavailable {
+        type Output = Result<tonic::Response<WaitResponse>, Status>;
+
+        fn poll(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Self::Output> {
+            // Cancel inside poll() so the biased shutdown_token.cancelled() branch
+            // was still Pending when select! polled it first.
+            self.shutdown.cancel();
+            std::task::Poll::Ready(Err(Status::unavailable("VM stopped")))
+        }
+    }
+
+    let shutdown = CancellationToken::new();
+    let (result_tx, mut result_rx) = mpsc::unbounded_channel();
+
+    ExecProtocol::wait_for_exit_future(
+        CancelThenUnavailable {
+            shutdown: shutdown.clone(),
+        },
+        "cancel-in-poll",
+        result_tx,
+        &shutdown,
+    )
+    .await;
+
+    let result = result_rx
+        .try_recv()
+        .expect("Err branch must send shutdown sentinel when token is cancelled");
+    assert_eq!(result.exit_code, -1);
+    assert_eq!(result.error_message, None);
+}
+
+#[tokio::test]
 async fn wait_shutdown_preserves_exit_file_fallback_status() {
     let mut fixture = RpcFixture::new().await;
     let shutdown = CancellationToken::new();

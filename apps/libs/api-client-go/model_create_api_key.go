@@ -24,7 +24,7 @@ var _ MappedNullable = &CreateApiKey{}
 type CreateApiKey struct {
 	// The name of the API key
 	Name string `json:"name"`
-	// When omitted, requests all non-App permissions and the App Hosting permissions enabled for the organization. The caller must be allowed to grant every requested permission.
+	// Omitting permissions requests all standard permissions and enabled App Hosting permissions. Only a signed-in organization owner can explicitly grant write:webhooks. The caller must be allowed to grant every requested permission.
 	Permissions []string `json:"permissions,omitempty"`
 	// When the API key expires
 	ExpiresAt NullableTime `json:"expiresAt,omitempty"`

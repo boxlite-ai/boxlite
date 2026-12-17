@@ -107,13 +107,65 @@ decode this field as an integer and reject them.
 ## Managed OpenCode
 
 On [provisioned Runners](../infra/docs/runners.md#managed-opencode-on-gcp-dev),
-create reserves `/opt/boxlite/agents/opencode` for a read-only host bind.
+creation reserves `/opt/boxlite/agents` for one read-only bind. The Runner
+hard-links the approved files of each available release into a private staging
+directory on the same filesystem, then publishes it by atomic rename under
+`/opt/boxlite/agents/.bundles` on the host. Only the selected snapshot is
+exported. Each Box sees the CLIs and scripts under `opencode/` and `codex/`.
+A concurrent creator verifies the published file identities before reuse.
+Replace release files atomically. In-place writes also change hard links.
 Overlapping user volumes and incomplete installs fail creation. A host without
 the installation directory keeps the SDK's image CLI behavior.
 
-The Agent routes call `PrepareOpenCode` before SDK create and lookup.
-Concurrent callers share one preparation per Box. Later calls check again
-so a restarted Box can recover. The SDK handles authentication and sessions.
+The hosted routes call SDK Create and Get directly for OpenCode. Its Rust
+adapter checks the service and starts it as needed.
+
+## Managed Codex
+
+GCP dev stages the pinned Linux amd64 release from
+`apps/infra/mdeploy/runner-codex/codex.json`. The OS policy verifies the
+archive, executable, scripts and notices before publishing the release.
+The shared mount exposes Codex at `/opt/boxlite/agents/codex`
+read-only for ordinary and privileged Boxes. It records the native Box ID
+outside the bind only on fresh creation. Adopting an existing Box cannot
+add this receipt. If the Runner cannot save a required receipt, it fails
+creation and attempts to remove the new Box before starting it. On a
+provisioned Runner, a creation retry can reuse a Box only if its native ID
+has a valid receipt. This prevents a failed cleanup from leaving a Box
+that a retry could start without a verified bind. Missing provisioning
+permits ordinary Box creation but fails Codex requests before any guest
+script runs.
+
+Before deleting the original Box, recovery checks the shared mount
+destination against user volumes and probes the Codex receipt directory
+with a temporary write. The replacement uses the releases selected during
+that check. Destroy resolves the native ID before removing a named Box so
+it can delete the matching receipt.
+
+Keep each original bind source while any Box references it, including
+individual releases for Boxes created with separate mounts. Snapshot paths
+depend on host file identities. Reinstalling the same version on a different
+host does not recreate an existing snapshot path. An imported
+Box can fail at boot if its original bind source is missing. Migration and
+checkpoint restore assign a new native ID without a Codex receipt, so
+managed Codex access after import is unsupported. See
+[#3548](https://github.com/boxlite-ai/boxlite/issues/3548).
+
+For example, `box.agents.create("codex")` on a fresh Box follows this path.
+
+```text
+SDK → API → Runner (authorized Box lookup and bind receipt)
+             ├─ Box.Exec → setup.sh → start.sh only if stopped
+             └─ Rust adapter → authenticated Box tunnel → Codex thread/start
+SDK ← API ← Runner ← thread ID exposed as codex_<uuid>
+```
+
+After Box lookup, Create with `codex` and lookups of `codex_<uuid>` share
+in-flight preparation by Box and implementation. The Runner uses Box.Exec
+for setup and conditional startup. The SDK authenticates over the internal
+tunnel to port 47098. Never publish this port. Keep `CODEX_HOME` private
+to the Box, including the service token and conversation history.
+See [the SDK contract](../../docs/reference/agents.md#codex-on-a-provisioned-runner).
 
 ## Nested virtualization capability
 
@@ -384,6 +436,31 @@ process inside a VM. The endpoints below split create / status / kill
 | `POST`   | `executions/:id/resize` | `BoxliteExecResize`     | Resize TTY (cols, rows) — TTY-only                              |
 | `DELETE` | `executions/:id`        | `BoxliteExecKill`       | Atomic kill + evict                                             |
 
+#### Runner error responses
+
+See [Cloud request failures](../../docs/reference/errors.md#cloud-request-failures) for
+shared codes and recovery steps. Before a WebSocket upgrade, attach refusals include
+`X-BoxLite-Error-Code`. The following distinctions matter when tracing a Runner response.
+
+| Situation | Runner behavior |
+| --- | --- |
+| Start or stop encounters an unfinished checkpoint | `409 invalid_state` |
+| A lifecycle operation hits a runtime limit | `429 resource_exhausted`. Only disk exhaustion sets `recoverable: true`. |
+| A lifecycle operation hits a temporary host or engine failure | `503 upstream_unavailable` with `Retry-After` |
+| A Box is missing | Start, stop and individual execution status probes return `404 not_found`. This ends SDK reconnects. Exec creation, listing, control and attach return `502 upstream_unavailable` for a missing assigned Box. |
+| The Runner rejects the platform credential | `401 unauthenticated` with `X-BoxLite-Error-Code: upstream_unavailable`. The hosted API reports `502 upstream_unavailable`. |
+| Invalid signal or non-TTY resize | `400 invalid_argument` |
+| A command reaches its synchronous execution limit | `408 timeout`. An upstream deadline returns `504 timeout`. |
+| The runtime reports a stopped Box | `409 stopped` |
+| An attach slot is occupied | `409 invalid_state` for a live client, `503 upstream_unavailable` while a lost transport still holds the slot |
+| The runtime closes or the host runs out of capacity | `503 upstream_unavailable` with `Retry-After` for confirmed host capacity failures |
+
+Background jobs send `errorReason` and `code` for classified failures. Only the
+storage recovery patterns add `recoverable: true`. A host write returning ENOSPC keeps
+that marker and reports `engine_unavailable`. A registry rate limit reports
+`resource_exhausted` without a storage recovery marker. The API uses the marker
+independently of the code when reconciling a late creation result.
+
 Inventory returns the guest's real `execution_id`, `argv`, `started_at` (Unix
 milliseconds), `tty`, and `is_main_session`. Status, signal, resize, kill, and
 attach can recover an execution absent from the runner's local manager using
@@ -417,7 +494,7 @@ pkg/api/controllers/boxlite_exec.go
 │  └─ ExecManager.ResizeTTY(id, rows, cols)   TTY-only; 400 otherwise
 pkg/api/controllers/boxlite_exec_attach.go
 └─ BoxliteExecAttach(ctx)                     GET /attach   (WebSocket upgrade)
-   ├─ ManagedExec.MarkConnected()             409 if slot already taken
+   ├─ ManagedExec.MarkConnected()             409 on occupied slot, 503 on confirmed transport loss during cleanup
    └─ runAttachLoop(parentCtx, conn, exec, boxId, execId)  4 goroutines, fail-fast cancel
       ├─ conn.SetReadDeadline(now + 45s)      45s = 3 × Ping interval; trips ReadMessage on dead peer
       ├─ conn.SetPongHandler(reset deadline)  each Pong pushes it out — until the loop is cancelled
@@ -454,13 +531,9 @@ stream broadcasters altogether: it validates `command` (non-empty), `tty: false`
 `stdin == nil`, `timeout_seconds` (`0.1`–`300.0`, default `30s`), and
 `max_output_bytes` (`1024`–`10485760`, default `1048576`) up front (`400`
 `InvalidArgumentError`), then executes `bx.Command(...)` with `Cmd{Sync: true}`
-directly via `Cmd.Exec(ctx)`. Completed runs (including non-zero and negative
-signal exit codes) return `200 SyncExecResponse`; timeouts return `408`
-`TimeoutError` (`timeout`), stopped boxes return `409` `StoppedError` (`stopped`),
-invalid-state boxes return `409` `InvalidStateError` (`invalid_state`), missing
-boxes return `404` `NotFoundError` (`not_found`), and all other SDK error codes
-map via the standard OpenAPI `ErrorModel` (`respondCopyError`, e.g., `400`
-`InvalidArgumentError`, `503` `UpstreamUnavailableError`, `500` `InternalError`).
+directly via `Cmd.Exec(ctx)`. Completed runs, including non-zero and negative
+exit codes, return `200 SyncExecResponse`. See [Runner error responses](#runner-error-responses)
+for command timeouts and dependency failures.
 
 #### Timing spans
 
@@ -473,6 +546,7 @@ success-path logs or per-output-frame telemetry:
 | `job.wait` | Job `createdAt` → runner `Execute` starts; invalid/future timestamps are skipped | Inherited job context |
 | `job.prepare` | CREATE_BOX payload decoding start → backend create begins | `box_id` |
 | `box.create_prepare` | `Client.Create` validation/options/volume preparation → native lookup begins | `box_id` |
+| `box.plan_agent_mounts` | Child of `box.create_prepare` covering release checks and shared directory publication or reuse. Recovery reuses its preflight plan and skips this step. | `box_id` |
 | `box.get_or_create` | Immediately around `Runtime.GetOrCreate` | `box_id` |
 | `box.start` | Immediately around `Box.Start`; includes image pull and total VM startup | `box_id` |
 | `update_job_status` | Job status report → API response/retry outcome | `job.id`, `job.status` |
@@ -509,7 +583,7 @@ transition and which entry point triggers each.
                  ┌─────────────────────────────────────┐
                  │ 2. ATTACH                           │
                  │    GET /attach (WebSocket upgrade)  │
-                 │    MarkConnected: claim slot or 409 │
+                 │    MarkConnected: claim slot      │
                  │    bidirectional pump runs          │
                  └─────┬─────────────────────────┬─────┘
                        │                         │
@@ -588,17 +662,11 @@ Notable properties:
   drop the socket — bounded at 5 s. Dropping it unilaterally strands any
   intermediary still relaying the `101`, which an external load balancer
   reports as a failed upgrade rather than as the clean exit it was.
-- **Single-attach.** A second `/attach` to an already-attached exec
-  returns HTTP 409 _before_ the WS upgrade. The slot is held until the
-  close handshake above finishes, so it can outlive the exit frame by up
-  to that bound, and a client that gives a connection up on its own has
-  to close it — Close frame, then the socket — before it reconnects, or
-  its first reconnect lands on a slot the old session still holds. The
-  server only notices a silent client when its Pings go unanswered for
-  45 s; a client that reads but never answers is told apart from a dead
-  one by the `pong_timeout` reason below. The SDK does both (it Pings on
-  connect and closes before reconnecting); a client that gets a 409
-  should surface it as "session busy" rather than retry in a tight loop.
+- **Single-attach.** An occupied slot returns 409 `invalid_state` before
+  upgrade. If the runner has confirmed transport loss and is still freeing
+  the slot, it returns 503 `upstream_unavailable`. The slot can remain held
+  after the exit frame until the close handshake finishes. The runner
+  detects a silent client when its Pings go unanswered for 45 seconds.
 
 #### Attach session logs and metrics
 
@@ -611,7 +679,7 @@ counts are logged — never headers, the request URL, stdin or output.
 | Line | Level | When |
 | --- | --- | --- |
 | `boxlite exec attach session ended` | DEBUG for `exec_done` and `client_close`, WARN otherwise, ERROR for `panic` | Every session, once |
-| `boxlite exec attach refused` | WARN | Every 409 |
+| `boxlite exec attach refused` | WARN | Attach slot claim refused |
 | `boxlite exec attach upgrade failed` | WARN | Upgrade rejected after the slot was claimed |
 
 The session-end line carries `boxId`, `execId`, `reason`, the first
@@ -635,11 +703,9 @@ A client Close that ends a running exec still includes its close details.
 | `panic` | A goroutine of the attach loop panicked. The slot is still released. |
 | `server_shutdown` | The server shut the connection down with no error reported and the exec still running. |
 
-Two counters expose the same on `/metrics`: `exec_attach_sessions_total{reason}`
-and `exec_attach_refusals_total{reason}` (`slot_occupied` or `reaping`). A
-healthy runner only adds to `exec_done` and `client_close`; a steady
-`pong_timeout` rate on its own is a client that stopped reading, not a
-network problem.
+The `/metrics` endpoint exposes these events under `exec_attach_sessions_total{reason}`
+and `exec_attach_refusals_total{reason}`. Slot refusal reasons are `slot_occupied`,
+`reaping`, and `transport_lost`.
 
 #### Reaping policy
 
@@ -702,6 +768,64 @@ Uploads stream to the guest and land according to the archive's first entry,
 with or without a `source_is_dir` hint. The guest ignores that hint. REST SDK
 `copy_into(overwrite=false)` refuses safely when remote support is unknown,
 since older runners ignore the query parameter.
+
+#### Per-box upload cancellation
+
+[`Client.PrepareFileUpload`](pkg/boxlite/upload.go) rejects admissions once the
+runner is closing, serializes chunked upload preparation with checkpoint and
+lifecycle operations on the target box, verifies the box is running from
+persisted runtime state before resolving the current box handle, and returns a
+per-box upload `context.Context`.
+
+The upload context is canceled when that box is explicitly stopped, evicted,
+forgotten, replaced by import, removed by checkpoint recovery, or when the
+runner shuts down or closes. `PrepareFileUpload` also cancels an existing
+upload context when persisted runtime state is neither `Running` nor `Paused`,
+while `Paused` rejects new admissions and preserves the existing context.
+
+[`PrepareBoxliteFileUpload`](pkg/api/controllers/boxlite_files.go) pairs the
+upload context with a live identity check on `State`, `PID`, and `StartedAt`,
+and [`file_upload_errors.go`](pkg/api/controllers/file_upload_errors.go) maps
+upload session errors and retained failure messages to canonical HTTP error
+envelopes.
+
+#### Upload session state machine and backpressure
+
+[`fileUploadSession`](pkg/api/controllers/file_upload_sessions.go) streams
+ordered chunks into a single guest copy worker through an `io.Reader` backed by
+a bounded `4 × 1 MiB` queue (`fileUploadSlots = 4`, `fileUploadChunkBytes = 1 MiB`).
+
+- **Ordered single-writer intake:** `beginAppend` verifies the expected byte
+  offset and reserves a single in-flight append slot (`errUploadAppendBusy` on
+  concurrent append). When all four queue slots are occupied, `beginAppend`
+  blocks until the extractor finishes consuming a queued chunk or the request
+  or session context ends. `finishAppend` releases the append reservation,
+  ignores zero-byte releases without advancing the offset, rejects chunks larger
+  than `1 MiB`, appends the chunk, and lazily starts the background copy worker
+  on the first non-empty chunk.
+- **State transitions and completion:** Sessions start in `receiving` (which
+  can transition to `completing`, `cancelled`, or `failed`), and `completing`
+  (entered on `complete` with `total == offset > 0` and no active append)
+  transitions to `completed` or `failed`. Once `completing` drains the
+  queue, `Read` returns `io.EOF` so the guest extractor can finalize; repeated
+  `complete` calls during `completing` return `errUploadFinishing`, and terminal
+  results (including bounded retained errors) replay on subsequent checks.
+  Terminal sessions release the queue and references to the upload target, so
+  replaying a result does not touch the box target.
+  `abort` transitions `receiving` to `cancelled` and is idempotent on
+  `cancelled`.
+- **Timeouts and slow-consumer progress:** A session tracks a 1-minute idle
+  window during `receiving`, a 2-minute finalizing window during `completing`,
+  a 15-minute hard lifetime cap (`hardExpiry`), and a 10-minute terminal
+  retention window. Each non-empty `Read` from the queue refreshes `nextExpiry`
+  for the active state (`+1m` while `receiving`, `+2m` while `completing`),
+  always capped at `hardExpiry`, so a slow guest extractor draining queued
+  chunks does not trigger a false idle timeout while the uploader waits on
+  backpressure.
+- **Per-box cancellation and liveness:** `bindTarget` links the session to
+  the box's `lifetime` upload context. Canceling `lifetime` or a failed
+  `checkBox` identity check cancels a `receiving` session or fails a
+  `completing` session with `errUploadBoxStopped`.
 
 ### 5. Per-box metrics
 
@@ -855,9 +979,8 @@ the runner to a binary without Filestore support remains unsupported while
 Filestore Boxes exist. The dispatch check re-reads the runner row instead of
 trusting an API replica's lookup cache. A rejection logs the Box ID,
 runner ID, runner version, declared capabilities and
-`FILESTORE_CAPABILITY_MISSING`; the create response carries the reason, Box ID
-and `BOX_STATE_TRANSITION_FAILED`, which the Dashboard displays with the HTTP
-status. The reason also reports whether the runner row exists, its state,
+`FILESTORE_CAPABILITY_MISSING`. The Dashboard displays the HTTP status,
+recorded failure code, reason and Box ID. The reason also reports whether the runner row exists, its state,
 protocol and binary versions, observed capabilities, last healthcheck time and
 age, and confirms that no create job was dispatched. A runner-side prepare
 failure adds `FILESTORE_VOLUME_PREPARE_FAILED`,
@@ -1082,9 +1205,31 @@ EXPORT_CHECKPOINT, UPLOAD_CHECKPOINT, IMPORT_CHECKPOINT
 ```
 
 After the handler returns, `updateJobStatus` reports `COMPLETED` or
-`FAILED` to the API with exponential backoff. W3C trace context is
-extracted from the job's `traceContext` map so the runner's spans chain
-under the API-side trace.
+`FAILED` to `POST /api/jobs/{jobId}/status`. HTTP 429, network errors and
+server failures are retried; other 4xx responses end delivery. Retries send
+the same result without executing the local operation again.
+
+A valid `Retry-After` specifies the minimum wait, in seconds or as an HTTP
+date. Otherwise nominal waits double from 1 s to a 30 s cap, with each wait
+chosen randomly between half and all of that interval. Zero or past
+`Retry-After` values use this positive backoff too.
+
+Delivery ends five seconds before the claimed job's `updatedAt` plus the
+API's ten-minute stale threshold. Execution and request time consume this
+same budget; completion does not restart it. Each request has at most ten
+seconds and respects any earlier reporting deadline. A server-directed wait
+that cannot fit ends delivery instead of triggering an early request.
+Missing or invalid `updatedAt` allows one bounded request without retries.
+Shutdown cancels requests and waits. Checkpoint upload acknowledgement
+follows successful delivery.
+
+The five-second margin assumes synchronized API and Runner clocks; it does
+not establish a server lease. Delivery after an API timeout and recovery of
+existing ERROR boxes require separate handling. An accepted result whose
+response is lost can be delivered again, including API completion handling.
+
+W3C trace context is extracted from the job's `traceContext` map so the
+runner's spans chain under the API-side trace.
 
 This is the production path. The HTTP routes under `/boxes/` and
 `/artifacts/` exist for direct/SDK use; v2 executes their work through jobs.
@@ -1391,6 +1536,15 @@ development against the Rust SDK directly, see `boxlite serve` at
 
 ## Tests
 
+Lifecycle test clients use test-owned temporary homes for checkpoint state.
+Shared fixtures allocate `t.TempDir()`; standalone runtime probes use a separate
+temporary home from clients whose persistence is under test.
+
+Checkpoint lock files persist after lease release so waiters share the same
+inode. Go test cleanup removes each temporary home after its test and subtests
+finish. Tests that inspect relative writes run serially in an isolated working
+directory.
+
 SSH control boundary tests run without a VM using
 `make test:apps:runner FILTER=TestSSHControlLifecycle`. They verify that enable
 and disable reject idle boxes before fetching a handle, send one bodyless
@@ -1466,12 +1620,18 @@ scripts/build/fix-go-symbols.sh target/debug/libboxlite.a
 - **Spec**:
   - [`openapi/box.openapi.yaml`](../../openapi/box.openapi.yaml) — formal API schema
 
-## Fractional CPU allocations
+## CPU allocations
 
 Create and recovery requests accept `cpuQuota` as a number of cores from `0.125` to `16`, in increments of `0.001`.
 Omission retains the one-core default; explicit zero, non-finite values, and excess precision are rejected.
 The HTTP and v2 job paths preserve the number through the Go SDK; recovery validates it before destroying the old Box.
-Fractional Linux allocations use the Runtime's cgroup quota and rounded-up guest topology, with its existing best-effort membership behavior.
+On Linux the runtime attempts to cap total host CPU time on each launch, including the one-core default. Fractional allocations round up the guest vCPU count.
+Use the Runner's `created box` log to map `boxId` to the runtime `id`. Look for that `box_id` in `logs/boxlite.log.*` under the Runner's runtime home.
+The Runner uses the first nonempty value of `BOXLITE_HOME_DIR` and `BOXLITE_HOME`, then falls back to `$HOME/.boxlite`. If `HOME` is empty or unset, it uses `.boxlite` under the user's home directory from the passwd entry.
+`CPU quota written` records `quota_us` and `period_us`. `Process joined cgroup` records the PID when `clone3` creates the process in the target group. The command fallback cannot confirm membership. Neither event verifies continuing enforcement.
+With the jailer disabled, integer and default allocations log `CPU quota skipped`. Fractional allocations require the jailer.
+The Runner's Go OTLP logger exports its own events when enabled. It does not read the Rust log files.
+
 Upgrade all Runners and matching native libraries before enabling fractional creation in the API, including migration destinations.
 
 ## Cloud feature usage

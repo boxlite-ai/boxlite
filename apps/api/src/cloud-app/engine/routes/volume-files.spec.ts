@@ -232,6 +232,14 @@ describe('App volume files through a private Box tunnel', () => {
     { upstreamError: Response.json({ error: 'no_such_file' }, { status: 404 }), status: 404, code: 'not_found' },
     { upstreamError: new Response('Not Found', { status: 404 }), status: 422, code: 'not_supported_yet' },
     {
+      upstreamError: Response.json(
+        { statusCode: 404, code: 'not_found', message: 'tunnel not found' },
+        { status: 404 },
+      ),
+      status: 503,
+      code: 'unavailable',
+    },
+    {
       upstreamError: Response.json({ code: 'TUNNEL_ACCESS_DENIED', message: 'tunnel not found' }, { status: 404 }),
       status: 503,
       code: 'unavailable',

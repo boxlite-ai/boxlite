@@ -4,24 +4,35 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { ArgumentsHost, HttpStatus, NotFoundException, RequestTimeoutException } from '@nestjs/common'
-import { AllExceptionsFilter } from './all-exceptions.filter'
+import { HttpStatus, Logger, NotFoundException, RequestTimeoutException } from '@nestjs/common'
+import pino from 'pino'
+import { QueryFailedError } from 'typeorm'
+import { httpFailureFixture as setup } from '../../test/http-failure'
 import { RunnerApiError } from '../box/errors/runner-api-error'
 import { BoxCreationAdmissionUnavailableError } from '../box/errors/box-creation-limit.error'
 import { BoxPreparingImageTimeoutError } from '../box/errors/box-preparing-image-timeout.error'
 import { BoxProgressPhase } from '../box/enums/box-progress-phase.enum'
 
 describe('AllExceptionsFilter', () => {
+  it('logs database diagnostics without the Runner credential', async () => {
+    const { filter, host, status } = setup()
+    const key = 'synthetic-runner-secret'
+    const driver = Object.assign(new Error('query failed'), { code: '08006' })
+    let log = ''
+    const logger = pino({}, { write: (line) => (log += line) })
+    const spy = jest.spyOn(Logger.prototype, 'error').mockImplementation((value) => logger.error(value))
+    try {
+      await filter.catch(new QueryFailedError('SELECT runner WHERE apiKey = $1', [key], driver), host)
+      expect(status).toHaveBeenCalledWith(503)
+      expect(log).toContain('08006')
+      expect(log).not.toContain(key)
+    } finally {
+      spy.mockRestore()
+    }
+  })
+
   it.each(['box-1', undefined, '', 123, { id: 'box-1' }])('only forwards a valid timeout Box ID: %p', async (boxId) => {
-    const json = jest.fn()
-    const status = jest.fn().mockReturnValue({ json })
-    const filter = new AllExceptionsFilter({ incrementFailedAuth: jest.fn() } as never)
-    const host = {
-      switchToHttp: () => ({
-        getResponse: () => ({ status }),
-        getRequest: () => ({ path: '/api/v1/org/boxes', url: '/api/v1/org/boxes' }),
-      }),
-    } as ArgumentsHost
+    const { filter, host, json, status } = setup()
 
     await filter.catch(new RequestTimeoutException({ message: 'Startup is still pending', boxId }), host)
 
@@ -39,16 +50,7 @@ describe('AllExceptionsFilter', () => {
     ['/.WELL-KNOWN/oauth-protected-resource/mcp', false],
     ['/boxes/some-client-route', true],
   ])('answers a missing %s with the dashboard: %p', async (path, dashboard) => {
-    const json = jest.fn()
-    const status = jest.fn().mockReturnValue({ json })
-    const sendFile = jest.fn()
-    const filter = new AllExceptionsFilter({ incrementFailedAuth: jest.fn() } as never)
-    const host = {
-      switchToHttp: () => ({
-        getResponse: () => ({ status, sendFile }),
-        getRequest: () => ({ path, url: path }),
-      }),
-    } as ArgumentsHost
+    const { filter, host, status, sendFile } = setup(path)
 
     await filter.catch(new NotFoundException(), host)
 
@@ -57,15 +59,7 @@ describe('AllExceptionsFilter', () => {
   })
 
   it('serializes HttpException code fields into the JSON response', async () => {
-    const json = jest.fn()
-    const status = jest.fn().mockReturnValue({ json })
-    const filter = new AllExceptionsFilter({ incrementFailedAuth: jest.fn() } as never)
-    const host = {
-      switchToHttp: () => ({
-        getResponse: () => ({ status }),
-        getRequest: () => ({ path: '/api/v1/org/boxes', url: '/api/v1/org/boxes' }),
-      }),
-    } as ArgumentsHost
+    const { filter, host, json, status } = setup()
 
     await filter.catch(
       new RunnerApiError('Runner API returned a non-JSON error response', 503, 'runner_non_json_error'),
@@ -79,22 +73,13 @@ describe('AllExceptionsFilter', () => {
         statusCode: HttpStatus.BAD_GATEWAY,
         error: 'Bad Gateway',
         message: 'Runner API returned a non-JSON error response',
-        code: 'runner_non_json_error',
+        code: 'upstream_unavailable',
       }),
     )
   })
 
   it('sets Retry-After for a temporarily contended creation admission', async () => {
-    const json = jest.fn()
-    const status = jest.fn().mockReturnValue({ json })
-    const setHeader = jest.fn()
-    const filter = new AllExceptionsFilter({ incrementFailedAuth: jest.fn() } as never)
-    const host = {
-      switchToHttp: () => ({
-        getResponse: () => ({ setHeader, status }),
-        getRequest: () => ({ path: '/api/v1/org/boxes', url: '/api/v1/org/boxes' }),
-      }),
-    } as ArgumentsHost
+    const { filter, host, status, setHeader } = setup()
     const exception = new BoxCreationAdmissionUnavailableError('Box creation admission remained contended', 5)
 
     await filter.catch(exception, host)
@@ -109,16 +94,7 @@ describe('AllExceptionsFilter', () => {
    * response stays flat — the structured field is the exception, not the rule.
    */
   it('forwards a failure’s progress and derives its Retry-After', async () => {
-    const json = jest.fn()
-    const status = jest.fn().mockReturnValue({ json })
-    const setHeader = jest.fn()
-    const filter = new AllExceptionsFilter({ incrementFailedAuth: jest.fn() } as never)
-    const host = {
-      switchToHttp: () => ({
-        getResponse: () => ({ setHeader, status }),
-        getRequest: () => ({ path: '/api/v1/boxes', url: '/api/v1/boxes' }),
-      }),
-    } as ArgumentsHost
+    const { filter, host, json, status, setHeader } = setup('/api/v1/boxes')
     const exception = new BoxPreparingImageTimeoutError('Timed out waiting for box box-1 to reach started', {
       phase: BoxProgressPhase.PREPARING_IMAGE,
       retryAfterMs: 5000,
@@ -138,15 +114,7 @@ describe('AllExceptionsFilter', () => {
   })
 
   it('leaves the body flat when a failure carries no progress', async () => {
-    const json = jest.fn()
-    const status = jest.fn().mockReturnValue({ json })
-    const filter = new AllExceptionsFilter({ incrementFailedAuth: jest.fn() } as never)
-    const host = {
-      switchToHttp: () => ({
-        getResponse: () => ({ status }),
-        getRequest: () => ({ path: '/api/v1/boxes', url: '/api/v1/boxes' }),
-      }),
-    } as ArgumentsHost
+    const { filter, host, json } = setup('/api/v1/boxes')
 
     await filter.catch(new RequestTimeoutException('Timed out waiting for box box-1 to reach started'), host)
 

@@ -14,6 +14,7 @@ import {
   Logger,
   NotFoundException,
   Optional,
+  ServiceUnavailableException,
 } from '@nestjs/common'
 import { InjectRepository } from '@nestjs/typeorm'
 import { Cron, CronExpression } from '@nestjs/schedule'
@@ -25,7 +26,6 @@ import { Runner } from '../entities/runner.entity'
 import { CreateRunnerInternalDto } from '../dto/create-runner-internal.dto'
 import { BoxClass } from '../enums/box-class.enum'
 import { RunnerState } from '../enums/runner-state.enum'
-import { BadRequestError } from '../../exceptions/bad-request.exception'
 import { EventEmitter2 } from '@nestjs/event-emitter'
 import { BoxState } from '../enums/box-state.enum'
 import { RunnerAdapterFactory, RunnerInfo } from '../runner-adapter/runnerAdapter'
@@ -83,17 +83,25 @@ export class RunnerService {
   private readonly scoreConfig: AvailabilityScoreConfig
   private readonly lookupSingleflight = new Singleflight()
   // Local reads avoid Redis round trips while retaining a short bound for
-  // runner health and scheduling fields written by other API instances.
-  private readonly runnerLookupCache = new TtlLruCache<string, Runner>(10_000, 3_000)
+  // runner health and scheduling fields written by other API instances. The
+  // freshness contract is event-driven: eligibility and runner-reported writes
+  // invalidate immediately (see invalidateRunnerCache), so the TTL is only the
+  // backstop for a lost invalidation — 5s widens that worst case by 2s in
+  // exchange for covering cross-request gaps inside a create burst.
+  private readonly runnerLookupCache = new TtlLruCache<string, Runner>(10_000, 5_000)
   // apiVersion is read on hot dispatch paths and almost never changes, so it
   // keeps a one-hour process-local read-through layer on top of the shared
   // query cache. Invalidating it is per-writer-instance (see
   // invalidateRunnerCache) — the accepted tradeoff for never paying a shared
   // read on the hot path.
   private readonly runnerApiVersionCache = new TtlLruCache<string, string>(10_000, 60 * 60 * 1000)
-  // Candidate snapshots may serve scheduling for one second. Eligibility writes
-  // clear them; score and health changes become visible when the TTL expires.
-  private readonly topScoreRunnersCache = new TtlLruCache<string, Runner[]>(1_000, 1_000)
+  // Candidate snapshots may serve scheduling for up to two seconds — a burst of
+  // creates (the computesdk shape: many starts inside one list's window) then
+  // shares one candidate list and one runner_select DB query instead of one per
+  // request. Eligibility writes clear them immediately via
+  // runnerSelectionGeneration; score and health changes become visible when the
+  // TTL expires.
+  private readonly topScoreRunnersCache = new TtlLruCache<string, Runner[]>(1_000, 2_000)
   private runnerSelectionGeneration = 0
   // A global epoch bounds memory and prevents any invalidated in-flight read
   // from repopulating a local cache. Unrelated loads may merely lose one fill.
@@ -391,8 +399,22 @@ export class RunnerService {
     if (cached) return cached.map((runner) => copyEntity(runner))
 
     const generation = this.runnerSelectionGeneration
+    // Captured before the read for the same anti-stale-fill contract findOne
+    // uses: a selection that raced an invalidation must not repopulate the
+    // per-id caches below.
+    const lookupGeneration = this.runnerLookupGeneration
     const runners = await this.lookupSingleflight.run(`runner:available:${generation}:${cacheKey}`, async () => {
       const candidates = await this.runnerRepository.find({ where: runnerFilter })
+      // Write-through: the rows are the same full entities findOne would read.
+      // Without this, the first findOne per runner per instance — on the create
+      // path that is BoxStartAction's re-read seconds later — always pays a
+      // shared-cache read even though the row was just fetched from PG here.
+      if (this.runnerLookupGeneration === lookupGeneration) {
+        for (const runner of candidates) {
+          this.runnerLookupCache.set(runner.id, runner)
+          this.runnerApiVersionCache.set(runner.id, runner.apiVersion)
+        }
+      }
       const { requiredCapability } = params
       const eligible = candidates.filter(
         (runner) => requiredCapability === undefined || runner.capabilities?.includes(requiredCapability),
@@ -961,7 +983,7 @@ export class RunnerService {
     const availableRunners = await this.findAvailableRunners(params)
 
     if (availableRunners.length === 0) {
-      throw new BadRequestError(NO_AVAILABLE_RUNNERS)
+      throw new ServiceUnavailableException({ message: NO_AVAILABLE_RUNNERS, code: 'upstream_unavailable' })
     }
 
     const candidates = availableRunners.sort((a, b) => (a.id < b.id ? -1 : 1))

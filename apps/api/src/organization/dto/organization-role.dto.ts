@@ -6,7 +6,10 @@
 
 import { ApiProperty, ApiSchema } from '@nestjs/swagger'
 import { OrganizationRole } from '../entities/organization-role.entity'
-import { OrganizationResourcePermission } from '../enums/organization-resource-permission.enum'
+import {
+  ORGANIZATION_ROLE_PERMISSIONS,
+  OrganizationResourcePermission,
+} from '../enums/organization-resource-permission.enum'
 
 @ApiSchema({ name: 'OrganizationRole' })
 export class OrganizationRoleDto {
@@ -27,7 +30,7 @@ export class OrganizationRoleDto {
 
   @ApiProperty({
     description: 'Roles assigned to the user',
-    enum: OrganizationResourcePermission,
+    enum: ORGANIZATION_ROLE_PERMISSIONS,
     isArray: true,
   })
   permissions: OrganizationResourcePermission[]

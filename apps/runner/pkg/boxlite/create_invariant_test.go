@@ -28,9 +28,9 @@ func TestCreateHasNoFallibleStepAfterStart(t *testing.T) {
 		t.Fatalf("parse client.go: %v", err)
 	}
 
-	create := findMethod(parsed, "Client", "Create")
+	create := findMethod(parsed, "Client", "createWithMounts")
 	if create == nil {
-		t.Fatal("Client.Create not found in client.go; update this guard if it was renamed")
+		t.Fatal("Client.createWithMounts not found in client.go; update this guard if it was renamed")
 	}
 
 	violations, err := fallibleReturnsAfterStart(fileSet, create)

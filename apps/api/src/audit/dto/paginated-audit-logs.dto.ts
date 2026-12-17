@@ -21,6 +21,13 @@ export class PaginatedAuditLogsDto {
   @ApiProperty()
   totalPages: number
 
+  @ApiProperty({
+    required: false,
+    description:
+      'True when more matching rows exist than the capped total reports; total is exact when this is false or absent',
+  })
+  hasMore?: boolean
+
   @ApiProperty({ required: false, description: 'Token for next page in cursor-based pagination' })
   nextToken?: string
 }

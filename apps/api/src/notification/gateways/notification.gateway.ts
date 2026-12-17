@@ -25,6 +25,7 @@ import { RunnerDto } from '../../box/dto/runner.dto'
 import { RunnerState } from '../../box/enums/runner-state.enum'
 import { RunnerEvents } from '../../box/constants/runner-events'
 import { NotificationEmitter } from './notification-emitter.abstract'
+import { SOCKET_IO_REDIS_CLIENT_OPTIONS } from './socket-io-redis-options'
 import { UserService } from '../../user/user.service'
 
 // The API's HTTP server also carries the exec attach upgrade, whose handshake
@@ -53,8 +54,23 @@ export class NotificationGateway extends NotificationEmitter implements OnGatewa
   }
 
   onModuleInit() {
-    const pubClient = this.redis.duplicate()
+    // @socket.io/redis-emitter and -adapter publish without awaiting the
+    // promise, so a rejected publish would be an unhandled rejection — fatal
+    // on Node >= 15. SOCKET_IO_REDIS_CLIENT_OPTIONS keeps the publish promises
+    // never-rejecting: the null retry limit lets broadcasts queue across
+    // failovers and drain on reconnect, and auto-pipelining stays off because
+    // a pipelined batch aborted on a partial-reply disconnect rejects
+    // immediately regardless of the retry limit.
+    const pubClient = this.redis.duplicate(SOCKET_IO_REDIS_CLIENT_OPTIONS)
     const subClient = pubClient.duplicate()
+    for (const [role, client] of [
+      ['pub', pubClient],
+      ['sub', subClient],
+    ] as const) {
+      client.on('error', (error: Error) =>
+        this.logger.warn(`socket.io redis ${role} connection error: ${error.message}`),
+      )
+    }
     this.server.adapter(createAdapter(pubClient, subClient))
     this.logger.debug('Socket.io initialized with Redis adapter')
   }

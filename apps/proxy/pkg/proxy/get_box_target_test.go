@@ -69,8 +69,8 @@ func TestCacheErrorsDoNotLogPreviewCredentials(t *testing.T) {
 	}
 	// A rejection, because only rejections are cached -- an acceptance never reaches
 	// the failing Set and so would never produce the log line asserted below.
-	if _, err := proxy.validateAndCache(context.Background(), boxID, authKey, func() (bool, error) {
-		return false, nil
+	if _, err := proxy.validateAndCache(context.Background(), boxID, authKey, func() (*common_errors.CustomError, error) {
+		return proxyFailure(http.StatusUnauthorized, "invalid platform credential"), nil
 	}); err != nil {
 		t.Fatalf("validateAndCache() error = %v", err)
 	}
@@ -211,7 +211,8 @@ func TestGetProxyTargetReportsOutOfRangePublicPortAsBadRequest(t *testing.T) {
 	}
 	request := httptest.NewRequest(http.MethodGet, "http://proxy.test/", nil)
 	request.Host = "70000-d-35334d4f5a336a70355a7531.proxy.test"
-	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	response := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(response)
 	ctx.Request = request
 
 	target, err := proxy.GetProxyTarget(ctx)
@@ -222,9 +223,8 @@ func TestGetProxyTargetReportsOutOfRangePublicPortAsBadRequest(t *testing.T) {
 	if len(ctx.Errors) != 1 {
 		t.Fatalf("context errors = %d, want 1", len(ctx.Errors))
 	}
-	if _, ok := ctx.Errors.Last().Err.(*common_errors.BadRequestError); !ok {
-		t.Fatalf("context error = %T, want *errors.BadRequestError", ctx.Errors.Last().Err)
-	}
+	common_errors.NewErrorMiddleware(nil)(ctx)
+	assertErrorResponse(t, previewResponse{Code: response.Code, Body: response.Body.String()}, http.StatusBadRequest, "invalid_argument")
 }
 
 func TestGuestPortTransportCarriesHTTPOverRunnerConnect(t *testing.T) {
@@ -342,14 +342,14 @@ func (*recordingCache[T]) Has(context.Context, string) (bool, error) {
 	return false, nil
 }
 
-func cacheAuthResult(t *testing.T, isValid bool) []recordedCacheWrite {
+func cacheAuthResult(t *testing.T, refusal *common_errors.CustomError) []recordedCacheWrite {
 	t.Helper()
 
 	cache := &recordingCache[bool]{}
 	proxy := &Proxy{boxAuthKeyValidCache: cache}
 
-	if _, err := proxy.validateAndCache(context.Background(), "AbCdEf123456", "blk_live_secret", func() (bool, error) {
-		return isValid, nil
+	if _, err := proxy.validateAndCache(context.Background(), "AbCdEf123456", "blk_live_secret", func() (*common_errors.CustomError, error) {
+		return refusal, nil
 	}); err != nil {
 		t.Fatalf("validateAndCache() error = %v", err)
 	}
@@ -362,7 +362,7 @@ func cacheAuthResult(t *testing.T, isValid bool) []recordedCacheWrite {
 // API cannot reach it either. Any TTL at all reopens the window the API closes on
 // delete, so the acceptance is not cached at any TTL.
 func TestValidAuthResultIsNotCached(t *testing.T) {
-	writes := cacheAuthResult(t, true)
+	writes := cacheAuthResult(t, nil)
 
 	for _, write := range writes {
 		t.Errorf("valid auth result cached under %q for %v, want no cache write", write.key, write.ttl)
@@ -375,7 +375,7 @@ func TestInvalidAuthResultIsCached(t *testing.T) {
 	// API more often. It stays at the two minutes both verdicts shared before.
 	const wantTTL = 2 * time.Minute
 
-	writes := cacheAuthResult(t, false)
+	writes := cacheAuthResult(t, proxyFailure(http.StatusUnauthorized, "invalid platform credential"))
 
 	if len(writes) != 1 {
 		t.Fatalf("invalid auth result made %d cache writes, want 1", len(writes))
@@ -392,18 +392,18 @@ func TestValidAuthResultIsRevalidatedOnEveryRequest(t *testing.T) {
 	proxy := &Proxy{boxAuthKeyValidCache: common_cache.NewMapCache[bool](ctx)}
 
 	validations := 0
-	validate := func() (bool, error) {
+	validate := func() (*common_errors.CustomError, error) {
 		validations++
-		return true, nil
+		return nil, nil
 	}
 
 	for attempt := 1; attempt <= 2; attempt++ {
-		isValid, err := proxy.validateAndCache(ctx, "AbCdEf123456", "blk_live_secret", validate)
+		refusal, err := proxy.validateAndCache(ctx, "AbCdEf123456", "blk_live_secret", validate)
 		if err != nil {
 			t.Fatalf("validateAndCache() attempt %d error = %v", attempt, err)
 		}
-		if !*isValid {
-			t.Fatalf("validateAndCache() attempt %d = false, want true", attempt)
+		if refusal != nil {
+			t.Fatalf("validateAndCache() attempt %d = %v, want accepted", attempt, refusal)
 		}
 		if validations != attempt {
 			t.Fatalf("validateAndCache() reached the API %d times after %d calls, want %d", validations, attempt, attempt)
@@ -418,15 +418,16 @@ func TestCachedInvalidAuthResultIsServedWithoutRevalidating(t *testing.T) {
 	proxy := &Proxy{boxAuthKeyValidCache: common_cache.NewMapCache[bool](ctx)}
 
 	validations := 0
-	validate := func() (bool, error) {
+	refused := proxyFailure(http.StatusUnauthorized, "invalid platform credential")
+	validate := func() (*common_errors.CustomError, error) {
 		validations++
-		return false, nil
+		return refused, nil
 	}
 	if _, err := proxy.validateAndCache(ctx, "AbCdEf123456", "blk_live_secret", validate); err != nil {
 		t.Fatalf("validateAndCache() error = %v", err)
 	}
 
-	isValid, err := proxy.validateAndCache(ctx, "AbCdEf123456", "blk_live_secret", validate)
+	refusal, err := proxy.validateAndCache(ctx, "AbCdEf123456", "blk_live_secret", validate)
 	if err != nil {
 		t.Fatalf("validateAndCache() error = %v", err)
 	}
@@ -434,14 +435,12 @@ func TestCachedInvalidAuthResultIsServedWithoutRevalidating(t *testing.T) {
 	if validations != 1 {
 		t.Errorf("validateAndCache() reached the API %d times, want 1 -- the second call should be cached", validations)
 	}
-	if *isValid {
-		t.Error("validateAndCache() = true, want the cached rejection")
+	if refusal == nil || refusal.StatusCode != refused.StatusCode || refusal.Message != refused.Message {
+		t.Errorf("validateAndCache() = %+v, want the cached rejection", refusal)
 	}
 }
 
-// The API answers the inbound route with a bare mode string. Only "enabled"
-// may skip authentication; "disabled" and an unknown box must both fall
-// through to the authenticated path.
+// The inbound route accepts the API's plain-text mode and JSON string responses.
 func TestGetBoxInboundEnabledParsesMode(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -451,7 +450,8 @@ func TestGetBoxInboundEnabledParsesMode(t *testing.T) {
 	}{
 		{name: "enabled", status: http.StatusOK, body: `"enabled"`, want: true},
 		{name: "disabled", status: http.StatusOK, body: `"disabled"`, want: false},
-		{name: "unknown box", status: http.StatusNotFound, body: `{"message":"not found"}`, want: false},
+		{name: "enabled with unmatched quote", status: http.StatusOK, body: `"enabled`, want: true},
+		{name: "enabled plain text", status: http.StatusOK, body: `enabled`, want: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

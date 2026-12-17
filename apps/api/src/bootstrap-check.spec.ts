@@ -54,9 +54,8 @@ describe('disconnected production bootstrap', () => {
       })
       try {
         await jest.isolateModulesAsync(async () => {
-          // BoxController subscribes in its constructor, and Nest quits lazy clients on shutdown.
+          // Nest quits lazy Redis clients on shutdown.
           const { Redis } = await import('ioredis')
-          jest.spyOn(Redis.prototype, 'subscribe').mockResolvedValue(1)
           jest.spyOn(Redis.prototype, 'quit').mockResolvedValue('OK')
           require('./bootstrap-check')
           expect(await exitCode).toBe(0)

@@ -133,18 +133,29 @@ response refreshes only that scope. Source archives, exports and previews use
 the platform bearer, and opening a private App uses a one-time browser ticket.
 No separate console login, cookie client or production mock backend is required.
 
-## New-account email policy
+## New-account registration
 
-First-account verification is enabled by the API's `TURNSTILE_SITEKEY`. The
-console loads business providers directly for ordinary sign-ins when no public
-`turnstile` settings are present. The API then handles automatic local registration.
+When the API publishes `legal` in `/api/config`, the console shows the Terms of
+Service and Privacy Policy links before starting sign-in. After OIDC sign-in,
+the console checks `GET /users/me` before loading organization features.
+A `registration_required` response refreshes the API configuration and opens
+the registration form at the current URL, including in a tab opened before
+the API enabled the requirement. Ordinary sign-in uses the account check without
+a second configuration request. Removing an invalid referral checks the account
+again before loading organization features. If a required configuration refresh
+stalls for ten seconds, select **Try again** to retry.
 
-With verification enabled, the console checks `GET /users/me` after OIDC sign-in,
-before loading organizations or connecting notifications. A `registration_required`
-response opens the first-account verification screen at the current URL. Turnstile
-produces a single-use challenge;
-`POST /auth/register` validates it on the server before creating the local account.
-Existing accounts enter the console without a challenge. Email ownership verification
+New users must tick the checkbox before submitting. The console sends the
+versions shown on the form, and a version mismatch refreshes the links and
+requires the user to tick again. Cancel uses the existing sign-out flow
+without submitting registration. Existing accounts enter without a checkbox.
+The welcome dialog does not record acceptance.
+
+Turnstile is a separate check enabled by `TURNSTILE_SITEKEY`. The console
+includes a single-use challenge when configured. If the server starts requiring
+a challenge while the form is open, the console refreshes the form and asks
+the user to complete verification before resubmitting. With neither requirement,
+new OIDC users still register automatically. Email ownership verification
 remains in the Auth0 login Action.
 
 The console reads the public widget sitekey and `signup` action from `/config`.
@@ -191,7 +202,7 @@ identity and organization. Browser storage never decides the entry page.
 
 ### Product analytics preferences
 
-The first-visit welcome dialog offers an unchecked PostHog opt-in beside the Terms of Service and Privacy Policy notice. Checking it saves the account's grant and locks the checkbox; Privacy Preferences in Settings withdraws it later.
+The first-visit welcome dialog offers an unchecked PostHog opt-in beside the Terms of Service and Privacy Policy notice. Checking it saves the account's grant and unchecking it withdraws the grant, as the Privacy Preferences switch in Settings does.
 
 Collection starts after an explicit grant. Earlier visits and interactions are discarded.
 
@@ -220,6 +231,19 @@ A recording keeps page layout and element attributes:
 Error reports keep the route template, drop referrers, session-entry fields and breadcrumb steps, and strip query strings and fragments from URLs in error messages.
 
 Withdrawal, an organization switch or sign-out stops recording and error capture and returns posthog-js to the PostHog host. PostHog storage stays in memory, so each page load starts a new recording.
+
+### Webhook
+
+The Dashboard shows this section only after it confirms you own the selected
+organization and the API reports `webhooksEnabled: true` in `GET /api/config`.
+For self-hosted deployments,
+[configure Svix on the API](../api/src/webhook/README.md#configuration)
+and reload the Dashboard.
+
+Under **Organization → Settings → Webhook**, select **Open Svix Portal** to
+manage endpoints and review delivery attempts for the selected organization.
+Each click requests a fresh single-use link and opens the portal in a new tab.
+If the session expires, open the portal again from Settings.
 
 ## Managed checkpoints
 
@@ -319,9 +343,10 @@ SSH server or live cloud handshake. Focused checks:
 
 ## Box overview and terminal
 
-Each Box has two pages, linked by **Overview** and **Terminal**. The existing
+Each Box has three pages, linked by **Overview**, **Terminal** and **Audit**. The existing
 `/dashboard/boxes/:boxId` URL opens Overview; `/terminal` opens the dedicated
-shell page. The current destination is marked for assistive technology.
+shell page; `/audit` lists the Box's events, described in [Audit](#audit).
+The current destination is marked for assistive technology.
 
 Both routes keep the shared identity, lifecycle actions, SSH controls and navigation stable.
 CPU, memory and disk appear inside Overview and describe provisioned capacity.
@@ -350,6 +375,46 @@ producer backpressure or a throughput benchmark.
 Run `make test:apps:dashboard FILTER=Box` for box page, session,
 and lifecycle checks. The local UI preview may use a simulated transport and
 does not prove live guest-shell connectivity.
+
+## Audit
+
+**Audit** sits under Management and lists the organization's events newest first.
+Each Box's **Audit** tab lists the same events for that Box only, without the Target column.
+Both read `GET /audit/organizations/{organizationId}` with `userVisible=true`; the Box tab
+adds `targetType=box&targetId={boxId}` with the Box's resolved ID, so a route that names the
+Box still finds its events. One list, `CONSOLE_AUDIT_EVENTS` in `apps/shared/audit-events.ts`,
+names the shown events and their labels: the API filters by it and the console labels rows
+from it, so adding an event is one edit. It covers Box create, start, stop and delete; API
+key, Volume and invitation create and delete; member removal and role change. Exec, file
+transfer, SSH, tunnels and platform administration stay in the store but are not shown.
+Box delete and stop record the Box's ID even when the caller names the Box.
+
+Rows show time, actor, a verb such as **Created** or **Invited**, the target type and ID,
+and **Succeeded**, **Failed**, or **Unknown** for a request still running or one that ended
+without a recorded status. Targets are plain text, not links: a deleted Box has no page,
+and its history stays readable here by ID. Clicking a row or its **View details** button opens
+a side panel with the event's details: source, IP address, user agent, copyable target
+identifier (**API key name** for API key events, **Target ID** otherwise) and event ID, the
+error for a failure, and the request fields the API recorded, with secret values already masked.
+Empty permission or assigned-role lists are shown as **None**, and API key creation without an
+explicit `permissions` field is labeled **Default** when request metadata is present.
+Both entries need the `read:audit_logs` permission; members without it see neither, and
+opening either URL directly shows a request to ask an administrator instead of a failed read.
+
+Filters narrow from a time range to a resource type, then to that type's actions and one
+resource ID (or key name for API keys), all drawn from the same list and sent as `targetType`,
+`action` and `targetId`. API key names are unique per user within an organization rather than
+organization-wide, so filtering by a key name can combine events from different members' keys.
+Historical name-based Box deletes and failed stops stored the supplied Box name instead of the
+Box ID; exact Box ID searches omit those older records, which can still be found by searching
+their stored name in the organization Audit view. Changing the filter scope drops previous rows
+while the new query loads and closes any open event details; paging within the same scope keeps
+the current rows until the next page arrives. Changing the type clears its action and ID; the ID
+applies after typing pauses. The Box tab fixes the type and ID, so it offers only actions, and
+the Box's Refresh button reloads its events. Pages hold 25 events; the table scrolls inside the
+page so the pager stays in view, and a new page or filter returns it to the first row. Direct
+jumps past OpenSearch's 10,000-hit offset window are disabled until cursor pagination reaches
+the adjacent page. `start:mock` serves events of every shown type across several pages.
 
 ## ASCII action buttons
 
@@ -751,9 +816,15 @@ duplicates, updates with fixed scope, write permissions, and refusals named by b
 
 ## Console API key permissions and expiration
 
-**New API key** defaults to **All available permissions** and **30 days**.
-This selects every grant the signed-in member can choose in the current
-organization.
+**New API key** defaults to **30 days**. Owners start with **All standard
+permissions**. Other members start with **All available permissions**.
+Every preset excludes webhook management.
+
+Only owners can select **Adjust permissions → Webhooks → Manage webhooks**
+to grant `write:webhooks`. The key can manage endpoints and signing secrets,
+replay deliveries and subscribe to organization-wide Box and Volume events
+even without `read:volumes`. To issue a dedicated webhook key, clear the other
+permissions. See [webhook management access](../api/src/webhook/README.md#webhook-management-access).
 
 The Console includes new schema permissions when it is built with the updated
 API client.
@@ -767,8 +838,9 @@ without a dedicated group appear under **Other permissions**. Manual changes
 select **Custom access**, and technical scope identifiers are available in
 expandable details.
 
-A permissions refresh keeps the draft grants. If the available set changes,
-reselect **All available permissions** to update the selection.
+A permissions refresh preserves the draft without adding new grants. Losing
+owner access clears a pending webhook grant. Reselecting the default preset
+also clears it.
 
 Empty and revoked selections block creation. Creation also waits for permissions
 to load, and a refresh is available after a failure.
@@ -783,14 +855,14 @@ the selected bundle; it does not accumulate permissions from earlier choices.
 Preset previews: [desktop](../../docs/contributing/investigations/assets/api-key-access-presets/desktop.png)
 and [390px viewport](../../docs/contributing/investigations/assets/api-key-access-presets/narrow.png).
 
-Custom access and All available permissions summaries, plus resource groups, show selected/available counts, such as
+Custom access, default presets and resource groups show selected/available counts, such as
 **13/13 permissions selected** and **3/3 selected**. Implicit Box reading is excluded.
 
 Manual complete selections also show **All available permissions selected**.
-Selecting All takes a snapshot: later grants are not automatically added, and a
-changed grant set changes the effective choice to Custom access. Revoked selections
-remain removable and block creation, but are excluded from available counts and
-prevent the all-selected indication.
+When the available set changes, the form switches to **Custom access** if
+the draft differs from the default preset. The form drops revoked App and
+webhook permissions. Other unavailable selections block creation until you
+remove them and do not count toward the available total.
 
 Loading and errors hide stale counts.
 Selection completeness previews: [before](../../docs/contributing/investigations/assets/api-key-all-permissions/before.png),
@@ -808,8 +880,8 @@ Users can explicitly select **No expiration**, 90 days or one year. Existing key
 and Quickstart defaults are unchanged. A successful creation displays the returned
 permissions and expiration with a one-time secret. Absolute expiration dates use English formatting while retaining the browser’s local timezone. The secret is a selectable, horizontally scrollable single line with a fixed copy icon on its right; copy success is announced and failure preserves manual selection and retry. Copy is explicit and does not
 close the result. Closing the dialog or switching organization discards the secret
-and ignores late responses. Unavailable selected permissions remain visible until
-removed; permission changes invalidate in-flight results. Background membership refreshes
+and ignores late responses. Permission changes invalidate in-flight results.
+Background membership refreshes
 preserve the open draft and completed secret when the granted scopes remain unchanged.
 Overlapping membership requests apply only the latest response or failure. Known request failures
 retain the draft; uncertain network/server outcomes require checking the list

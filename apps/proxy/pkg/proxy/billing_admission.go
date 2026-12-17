@@ -23,8 +23,6 @@ type boxBillingOwner struct {
 
 var errInsufficientBalance = &commonerrors.CustomError{StatusCode: http.StatusForbidden, Code: "insufficient_balance", Message: "Insufficient balance. Top up your organization to continue."}
 
-var balanceAuthError = &tunnelAuthError{errInsufficientBalance.StatusCode, errInsufficientBalance.Message}
-
 type ownerOrganizationKey struct{}
 
 // The service-authenticated access or domain lookup supplies the Box owner.
@@ -45,13 +43,7 @@ func (owner boxBillingOwner) activityHeaders() http.Header {
 }
 
 func billingRefusal(response *http.Response) bool {
-	if response.StatusCode != http.StatusForbidden {
-		return false
-	}
-	var body struct {
-		Code string `json:"code"`
-	}
-	return json.NewDecoder(response.Body).Decode(&body) == nil && body.Code == errInsufficientBalance.Code
+	return response.StatusCode == http.StatusForbidden && readAPIError(response).Code == errInsufficientBalance.Code
 }
 
 func writeBillingRefusal(w http.ResponseWriter, r *http.Request) {

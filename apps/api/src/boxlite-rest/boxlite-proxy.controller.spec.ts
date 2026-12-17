@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { boxApiFailure } from '../../test/http-failure'
 import { billingAdmission } from '../box/services/billing-admission'
 import { EventEmitter } from 'node:events'
 import { ForbiddenException, HttpStatus, Logger, NotFoundException, RequestMethod } from '@nestjs/common'
@@ -26,6 +27,11 @@ jest.mock('uuid', () => ({ v4: jest.fn(() => 'mock-uuid'), validate: jest.fn(() 
 const activeAuth = {
   organizationId: 'org-1',
   organization: { id: 'org-1', suspended: false } as any,
+}
+
+function postExec(controller: BoxliteProxyController, box = 'public-box') {
+  const req = { url: '/exec', method: 'POST' }
+  return controller.proxyExec(activeAuth as never, box, req as never, new EventEmitter() as never, jest.fn())
 }
 
 function makeHarness() {
@@ -129,7 +135,7 @@ describe('BoxliteProxyController', () => {
       activeAuth as never,
       'box',
       'exec',
-      {} as never,
+      { method: 'POST' } as never,
       new EventEmitter() as never,
       jest.fn(),
     )
@@ -154,15 +160,10 @@ describe('BoxliteProxyController', () => {
       desiredState: 'stopped',
     } as never)
 
-    await expect(
-      controller.proxyExec(
-        activeAuth as never,
-        'mybox',
-        { method: 'POST' } as never,
-        new EventEmitter() as never,
-        jest.fn(),
-      ),
-    ).rejects.toMatchObject({ status: 409, message: expect.stringContaining('auto-resume is disabled') })
+    expect(await boxApiFailure(postExec(controller, 'mybox'))).toMatchObject({
+      status: 409,
+      response: { code: 'invalid_state', message: expect.stringContaining('auto-resume is disabled') },
+    })
     expect(autoResume.ensureReady).not.toHaveBeenCalled()
     expect(proxyHandler).not.toHaveBeenCalled()
   })
@@ -317,15 +318,7 @@ describe('BoxliteProxyController', () => {
       updatedAt: Date.now(),
     })
 
-    await expect(
-      controller.proxyExec(
-        activeAuth as never,
-        'snapshot-box',
-        { method: 'POST' } as never,
-        new EventEmitter() as never,
-        jest.fn(),
-      ),
-    ).rejects.toMatchObject({ status: HttpStatus.FORBIDDEN })
+    await expect(postExec(controller, 'snapshot-box')).rejects.toMatchObject({ status: HttpStatus.FORBIDDEN })
 
     expect(proxyHandler).not.toHaveBeenCalled()
   })
@@ -334,13 +327,7 @@ describe('BoxliteProxyController', () => {
     const { controller, boxService, autoResume } = makeHarness()
     boxService.findStartedExecAdmissionById.mockResolvedValue(null)
 
-    await controller.proxyExec(
-      activeAuth as never,
-      'public-box',
-      { method: 'POST' } as never,
-      new EventEmitter() as never,
-      jest.fn(),
-    )
+    await postExec(controller)
 
     expect(boxService.findOneByIdOrName).toHaveBeenCalledWith('public-box', 'org-1')
     expect(autoResume.ensureReady).toHaveBeenCalled()
@@ -398,7 +385,7 @@ describe('BoxliteProxyController', () => {
   it('routes file transfers through their own pool and keeps exec on the management pool', async () => {
     const { controller, proxyAgents } = makeHarness()
     await controller.proxyFiles(activeAuth as never, 'public-box', { url: '/files' } as never, {} as never, jest.fn())
-    await controller.proxyExec(activeAuth as never, 'public-box', { url: '/exec' } as never, {} as never, jest.fn())
+    await postExec(controller)
 
     expect(proxyAgents.forTransfer).toHaveBeenCalledTimes(1)
     expect(proxyAgents.forTarget).toHaveBeenCalledTimes(1)
@@ -407,10 +394,10 @@ describe('BoxliteProxyController', () => {
   it.each([false, true])('isolates file and exec timeouts (file routed first: %s)', async (fileFirst) => {
     const { controller } = makeHarness()
     const file = { url: '/files' }
-    const exec = { url: '/exec' }
+    const exec = { url: '/exec', method: 'POST' }
     await Promise.all([
       controller.proxyFiles(activeAuth as never, 'public-box', file as never, {} as never, jest.fn()),
-      controller.proxyExec(activeAuth as never, 'public-box', exec as never, {} as never, jest.fn()),
+      controller.proxyExec(activeAuth as never, 'public-box', exec as never, new EventEmitter() as never, jest.fn()),
     ])
 
     const { router } = jest.mocked(createProxyMiddleware).mock.calls[0][0]
@@ -612,7 +599,7 @@ describe('BoxliteProxyController', () => {
   it('auto-resumes exec and files but treats metrics as observation-only', async () => {
     const { controller, boxService, autoResume } = makeHarness()
 
-    await controller.proxyExec(activeAuth as never, 'public-box', { url: '/exec' } as never, {} as never, jest.fn())
+    await postExec(controller)
     await controller.proxyFiles(activeAuth as never, 'public-box', { url: '/files' } as never, {} as never, jest.fn())
     expect(autoResume.ensureReady).toHaveBeenCalledTimes(2)
     expect(boxService.updateLastActivityAt).toHaveBeenCalledTimes(2)
@@ -634,9 +621,7 @@ describe('BoxliteProxyController', () => {
     const { controller, autoResume, proxyHandler } = makeHarness()
     autoResume.ensureReady.mockRejectedValue(new Error('start failed'))
 
-    const error = await controller
-      .proxyExec(activeAuth as never, 'public-box', { url: '/exec' } as never, {} as never, jest.fn())
-      .catch((error: unknown) => error)
+    const error = await postExec(controller).catch((error: unknown) => error)
     expect(error).toMatchObject({ message: 'start failed' })
     expect(hasNoEffect(error)).toBe(false)
     expect(proxyHandler).not.toHaveBeenCalled()
@@ -644,9 +629,15 @@ describe('BoxliteProxyController', () => {
 
   it('does not auto-resume a box whose autoResume switch is off', async () => {
     const { controller, boxService, autoResume } = makeHarness()
-    boxService.findOneByIdOrName.mockResolvedValue({ id: 'box-uuid', runnerId: 'runner-1', autoResume: false })
+    boxService.findOneByIdOrName.mockResolvedValue({
+      id: 'box-uuid',
+      runnerId: 'runner-1',
+      autoResume: false,
+      state: 'started',
+      desiredState: 'started',
+    })
 
-    await controller.proxyExec(activeAuth as never, 'public-box', { url: '/exec' } as never, {} as never, jest.fn())
+    await postExec(controller)
 
     expect(autoResume.ensureReady).not.toHaveBeenCalled()
   })
@@ -655,9 +646,7 @@ describe('BoxliteProxyController', () => {
     const { controller, autoResume, proxyHandler } = makeHarness()
     autoResume.ensureReady.mockRejectedValue(new ForbiddenException('Organization is suspended'))
 
-    await expect(
-      controller.proxyExec(activeAuth as never, 'public-box', { url: '/exec' } as never, {} as never, jest.fn()),
-    ).rejects.toThrow(ForbiddenException)
+    await expect(postExec(controller)).rejects.toThrow(ForbiddenException)
     expect(proxyHandler).not.toHaveBeenCalled()
   })
 
@@ -672,9 +661,7 @@ describe('BoxliteProxyController', () => {
     autoResume.ensureReady.mockRejectedValue(new ForbiddenException('Organization is suspended'))
     runnerService.findOne.mockReturnValue(new Promise(() => undefined))
 
-    await expect(
-      controller.proxyExec(activeAuth as never, 'public-box', { url: '/exec' } as never, {} as never, jest.fn()),
-    ).rejects.toThrow(ForbiddenException)
+    await expect(postExec(controller)).rejects.toThrow(ForbiddenException)
     expect(proxyHandler).not.toHaveBeenCalled()
   })
 
@@ -757,15 +744,14 @@ describe('BoxliteProxyController', () => {
         capabilities,
       })
 
-      await expect(
-        controller.proxyExec(
-          activeAuth as never,
-          'mybox',
-          { method: 'POST', body: { sync: true } } as never,
-          new EventEmitter() as never,
-          jest.fn(),
-        ),
-      ).rejects.toMatchObject({ status: 400, response: expect.objectContaining({ code: 'unsupported' }) })
+      const refusal = controller.proxyExec(
+        activeAuth as never,
+        'mybox',
+        { method: 'POST', body: { sync: true } } as never,
+        new EventEmitter() as never,
+        jest.fn(),
+      )
+      expect(await boxApiFailure(refusal)).toMatchObject({ status: 501, response: { code: 'unsupported' } })
       expect(proxyHandler).not.toHaveBeenCalled()
     },
   )
@@ -846,7 +832,7 @@ describe('BoxliteProxyController business events', () => {
   }
 
   const request = (method: string, url: string) => ({ method, url, user: caller, get: () => undefined }) as never
-  const response = () => Object.assign(new EventEmitter(), { statusCode: 200 })
+  const response = () => Object.assign(new EventEmitter(), { statusCode: 200, setHeader: jest.fn() })
 
   function tunnelRequestContext(req: unknown): Context {
     const parameters: Record<string, { index: number; factory?: (data: unknown, execution: unknown) => Context }> =

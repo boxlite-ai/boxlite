@@ -9,8 +9,13 @@ jest.mock('uuid', () => ({
 }))
 
 import { Logger } from '@nestjs/common'
+import { ConfigService } from '@nestjs/config'
+import Redis from 'ioredis'
+import { TypedConfigService } from '../../config/typed-config.service'
 import type { Server, Socket } from 'socket.io'
 import { NotificationGateway } from './notification.gateway'
+import { SOCKET_IO_REDIS_CLIENT_OPTIONS } from './socket-io-redis-options'
+import { NotificationRedisEmitter } from '../emitters/notification-redis.emitter'
 import { NotificationService } from '../services/notification.service'
 import { OrganizationUserRemovedEvent } from '../../organization/events/organization-user-removed.event'
 import { SystemRole } from '../../user/enums/system-role.enum'
@@ -132,6 +137,37 @@ describe('NotificationGateway connection rooms', () => {
   })
 })
 
+describe('Socket.IO Redis connections', () => {
+  it.each([
+    ['gateway', 2],
+    ['emitter', 1],
+  ])('leaves command timeouts disabled for the %s clients', (transport, count) => {
+    const config = new TypedConfigService(new ConfigService({ redis: { host: 'localhost', port: 6379 } }))
+    const redis = new Redis(config.getRedisConfig({ lazyConnect: true }))
+    const duplicate = jest.spyOn(Redis.prototype, 'duplicate')
+    try {
+      if (transport === 'gateway') {
+        const gateway = new NotificationGateway({} as never, {} as never, {} as never, redis, {} as never)
+        gateway.server = { adapter: jest.fn() } as unknown as Server
+        gateway.onModuleInit()
+      } else {
+        new NotificationRedisEmitter(redis).onModuleInit()
+      }
+
+      expect(duplicate).toHaveBeenCalledTimes(count)
+      for (const { value } of duplicate.mock.results) {
+        expect(value.options.commandTimeout).toBeUndefined()
+      }
+    } finally {
+      for (const { type, value } of duplicate.mock.results) {
+        if (type === 'return') value.disconnect()
+      }
+      duplicate.mockRestore()
+      redis.disconnect()
+    }
+  })
+})
+
 describe('NotificationGateway eviction', () => {
   it("takes every socket of the user out of the organization's room", () => {
     const socketsLeave = jest.fn()
@@ -174,5 +210,39 @@ describe('NotificationService on member removal', () => {
 
     await expect(event.runAfterCommitTasks()).resolves.toBeUndefined()
     expect(notificationEmitter.leaveOrganizationRoom).toHaveBeenCalledWith('user-2', 'org-1')
+  })
+})
+
+describe('NotificationGateway redis connection management', () => {
+  it('creates pub/sub duplicates with retries disabled and error handlers', () => {
+    const clients: Array<{ overrides: Record<string, unknown> | undefined; client: any }> = []
+    const redis = {
+      duplicate: jest.fn((overrides?: Record<string, unknown>) => {
+        const client: any = new (require('events').EventEmitter)()
+        client.duplicate = jest.fn((subOverrides?: Record<string, unknown>) => {
+          const subClientMock: any = new (require('events').EventEmitter)()
+          clients.push({ overrides: subOverrides, client: subClientMock })
+          return subClientMock
+        })
+        clients.push({ overrides, client })
+        return client
+      }),
+    } as any
+    const gateway = new NotificationGateway({} as never, {} as never, {} as never, redis, {} as never)
+    gateway.afterInit({ use: jest.fn() } as unknown as Server)
+    ;(gateway as any).server = { adapter: jest.fn() }
+
+    expect(() => gateway.onModuleInit()).not.toThrow()
+    expect(clients).toHaveLength(2)
+    // The pub client is created with the shared override set exactly — retries
+    // disabled AND auto-pipelining off, the pair that keeps fire-and-forget
+    // publishes rejection-free; the sub client inherits it through the
+    // no-override duplicate.
+    expect(clients[0].overrides).toEqual(SOCKET_IO_REDIS_CLIENT_OPTIONS)
+    expect(clients[0].overrides).toMatchObject({ maxRetriesPerRequest: null, enableAutoPipelining: false })
+    expect(clients[1].overrides).toBeUndefined()
+    for (const entry of clients) {
+      expect(entry.client.listenerCount('error')).toBeGreaterThan(0)
+    }
   })
 })

@@ -232,8 +232,8 @@ a restart.
 ## Registration configuration
 
 Turnstile registration protection is opt-in. Leave `TURNSTILE_SITEKEY` unset or
-blank to create local users automatically after OIDC authentication, without a
-widget or Cloudflare credentials. A nonempty sitekey enables protection and then
+blank to run without the widget or Cloudflare credentials. New OIDC identities
+create local users automatically only when both Turnstile and legal consent are disabled. A nonempty sitekey enables protection and then
 requires `TURNSTILE_SECRET_KEY` and `TURNSTILE_EXPECTED_HOSTNAMES`. Hostnames are a
 comma-separated list without schemes, ports or paths. `TURNSTILE_TIMEOUT_MS`
 defaults to 5000 and must be a positive integer when enabled. Invalid enabled
@@ -246,6 +246,35 @@ publishes only `turnstile.sitekey` and `turnstile.action` (`signup`).
 The secret, allowed hostnames and verification timeout remain server-side. Restart
 the API to change a widget configuration; the dashboard reads it at runtime.
 The generated TypeScript and Go configuration models accept an absent `turnstile`.
+
+### Registration consent
+
+Set all four API environment variables to enable legal consent:
+`LEGAL_TOS_VERSION`, `LEGAL_PRIVACY_VERSION`, `LEGAL_TOS_URL`, and
+`LEGAL_PRIVACY_URL`. The URLs must be absolute HTTP(S) URLs without credentials.
+Leave all four unset for deployments that do not require consent. When enabled,
+`GET /api/config` publishes the versions and URLs in its optional `legal` field.
+
+New OIDC users then submit `accepted: true`, `tosVersion`, and `privacyVersion`
+to `POST /api/auth/register`. A missing or false acceptance returns
+`400 consent_required`. A missing or stale version returns
+`409 legal_version_mismatch`. Include `turnstileToken` when Turnstile is enabled.
+The API creates the user, default organization and consent record in one
+transaction and assigns the timestamp in PostgreSQL. Existing users do not
+accept again. The registration record retains the identity that accepted the
+terms, even when accounts are linked or unlinked. There is no backfill,
+transfer of acceptance, or storage of document text. New API callers receive
+`403 registration_required` with the configured console URL and a retry hint.
+Automatic browser handoff in the CLI is separate work.
+
+Apply the additive migration and deploy the API and consent-capable console
+before setting these variables. Enforcement starts per instance when it
+restarts. During that first rollout window, an instance still using the old
+configuration can create a user without consent. After the rollout, check for
+users created during the window with no record. To roll back enforcement, unset
+all four settings and restart the API. Keep the
+`registration_consent` table and its rows during an application rollback.
+The migration's down operation drops the table and destroys the history.
 
 ## Hosted Box inventory
 
@@ -408,6 +437,99 @@ trip. For example, when both `acme/` and `acme/team/` match, neither can be
 deleted during the insert. After commit, only the longest matching prefix
 is required by that Box.
 
+### Create-path Redis command budget
+
+The create request historically issued ~52 Redis commands (per-key invalidation
+DELs across three state transitions, a guaranteed TypeORM cache miss re-read
+for the just-inserted Box, and per-command socket writes). Four coordinated
+changes bring that to ~21 without changing any invalidation target or read
+semantics:
+
+- `BoxLookupCacheInvalidationService.remove` issues one multi-key DEL naming
+  every variant key (same key set as before, one server-side command instead
+  of N). Redis Cluster rejects multi-key DELs spanning slots with CROSSSLOT;
+  the first such rejection latches the instance back onto the per-key pipeline
+  for the process lifetime. Other failures also fall back to per-key DELs while
+  time remains. If the multi-key DEL uses the entire 1s budget, the API
+  logs the failure without sending another batch.
+- For a newly inserted Box marked `freshFromInsert`, the waiter skips the
+  immediate cached read if Redis has already acknowledged the subscription.
+  A pending subscription still needs this read after acknowledgement to
+  recover events missed during setup. Checkpoint restores always keep the
+  read because the runner can report a failure before callback registration.
+  The uncached PostgreSQL read stays armed for 2 seconds in either case.
+- `RunnerService.findAvailableRunners` writes the candidate rows through to
+  the per-id lookup and apiVersion caches (same anti-stale generation guard
+  `findOne` uses), so BoxStartAction's re-read is served locally instead of a
+  shared-cache GET. The lookup TTL is 5s and the candidate-list TTL is 2s —
+  freshness is event-driven (eligibility and runner-reported writes
+  invalidate immediately), the TTLs are only the lost-invalidation backstop.
+- The business Redis client (not the throttler instance) enables ioredis
+  `enableAutoPipelining`, merging same-tick commands into one socket flush;
+  subscribe/multi/auth-class commands keep their direct path and manual
+  pipelines are unaffected. `PUBLISH` is additionally pinned out of batching
+  (`BUSINESS_REDIS_AUTOPYPELINING_IGNORED_COMMANDS`): a pipelined batch that
+  loses the connection after a partial reply aborts its remaining commands
+  instead of re-sending them, and the readiness waiters settle on that
+  publish. A standalone `PUBLISH` can be replayed if the connection returns
+  before the retry budget runs out. Publishes are low-frequency, so the
+  batching win on the create path (DELs and EVALs) is untouched.
+
+`RedisLockProvider.getCode` sends the lock `GET` separately on the same
+connection. After a partial reply and disconnect, ioredis can replay the
+read within the reconnect budget without replaying the runner operation.
+State changes still require the same lock owner. In particular, `CREATING`
+lets reconciliation check progress rather than dispatch another create.
+The read uses the same Redis key prefix as the lock write. Other `GET`
+commands retain automatic batching. If the periodic sync cannot check a
+Box's lock, it skips that Box for this pass and continues with the others.
+
+### Redis connection management
+
+`TypedConfigService.getRedisConfig` sets `keepAlive: 10000` to enable TCP
+probes after 10 seconds of idle time. Detection of a dead peer depends on
+the platform. `maxRetriesPerRequest: 8` limits reconnect attempts, not
+elapsed time. If Redis stops processing commands but the kernel still
+answers TCP probes, neither setting bounds the wait. Callers need an
+application-level deadline for that case. The throttler client keeps an explicit
+`maxRetriesPerRequest: 20` — rate-limited endpoints have no catch around the
+storage INCR, so they stay slow-but-successful across a failover window
+instead of failing to 500s. `RedisConnectionManager` attaches
+structured error handlers (one warn per failure streak, reset on reconnect)
+to the two long-lived clients; the pub/sub subscribers created through
+`duplicate()` carry their own handlers at the creation sites. An
+application-level PING is available behind `REDIS_PING_INTERVAL_MS`
+(unset or `0` disables it; `1` through `2147483647` sends one PING per
+client per interval in milliseconds). The socket.io gateway/emitter duplicates
+override `maxRetriesPerRequest: null` and `enableAutoPipelining: false`
+(`SOCKET_IO_REDIS_CLIENT_OPTIONS`): their publishes are fire-and-forget, and
+a rejected publish would be an unhandled rejection (fatal on Node >= 15) —
+broadcasts queue across failovers and drain on reconnect instead.
+Auto-pipelining stays a business-client-only change: a pipelined batch that
+loses the connection after a partial reply rejects its remaining commands
+with `AbortError` immediately, a path no retry limit covers, and publishes
+are low-volume enough that one socket write each costs nothing.
+
+The checkpoint reconciliation sweep replays terminal checkpoint jobs whose
+callback was lost; it runs every 10 seconds. It now drives from the small
+pending sides instead of one LEFT JOIN over both tables. Each side is one
+capped query, and the results merge on completion order.
+
+The partial indexes `checkpoint_creating_job_idx` and
+`checkpoint_operation_pending_job_idx` keep each side a handful of entries
+with job primary-key probes. The pending sets only hold stuck rows, so an
+idle system reads an empty index. Before this change the sweep was the
+database's slowest statement: 1.96s mean over ~113k executions, about 0.8
+of the instance's 2 vCPUs.
+
+The organization usage-window reads (`OrganizationOverviewService`,
+`usage.sql.ts` UNION) filter by organizationId equality plus a startAt
+range. Both tables lacked an org-leading window index; the
+(organizationId, endAt) index is partial on `cpu > 0`, which these reads
+do not filter on. `idx_box_usage_periods_org_window` and
+`idx_box_usage_periods_archive_org_window` add (organizationId, startAt)
+to each table.
+
 ## HTTP forwarding to runners
 
 The REST controller owns one HTTP proxy for execution, file, metrics and SSH
@@ -415,6 +537,11 @@ management requests. After admission it resolves the runner for the current Box.
 The destination, internal Box path, credential and timeout belong to that request.
 File transfers disable the upstream timeout, `POST /exec` allows six minutes (360s) — and `sync: true` requests verify that the target runner advertises the `sync-exec` capability before forwarding — while other routes use five minutes.
 Overlapping operations can complete or disconnect independently.
+
+The internal preview `ensure-ready` endpoint uses HTTP status to control polling.
+A refused Box state returns `400` with a specific cause. The preview proxy stops
+polling and maps that cause to the public HTTP status. A lock wait that times
+out returns `408` internally so the proxy can continue its normal polling.
 
 ## Request idempotency and replay
 
@@ -433,7 +560,8 @@ Equivalent organization-prefixed routes share identity after the prefix is autho
 
 Hosted Box API errors expose `code` and `message` at the top level; local runtime errors
 nest these fields under `error`. Both use the shared OpenAPI `ErrorResponse` definition.
-The mismatch, pending, and unknown status/code pairs follow [E2B's idempotent creation contract](https://docs.e2b.dev/sandbox/idempotency).
+Use the error code to decide whether a write reached the service. A `503` can mean
+that reservation failed before dispatch or that a dispatched write has an unknown outcome.
 
 | Condition                                                                      | Response                                                     |
 | ------------------------------------------------------------------------------ | ------------------------------------------------------------ |
@@ -441,13 +569,15 @@ The mismatch, pending, and unknown status/code pairs follow [E2B's idempotent cr
 | Invalid or duplicate key, or a keyed request body with a non-JSON content type | `400`                                                        |
 | Same key with changed business input                                           | `409 idempotency_request_mismatch`                           |
 | Original owner still active                                                    | `409 idempotency_in_progress`                                |
-| Outcome cannot be confirmed                                                    | `422 idempotency_outcome_unknown`; no redispatch             |
+| Outcome cannot be confirmed                                                    | `422 idempotency_outcome_unknown`, or `503` when caused by a platform failure. No redispatch. |
 | Reservation storage unavailable                                                | `503 idempotency_storage_unavailable`; no dispatch           |
 
 Records expire 24 hours after first use. Heartbeats and retries preserve this absolute deadline.
 Only trusted validation or proven pre-effect admission errors make the same key retryable.
-Submitted work, downstream errors, disconnects, and unclassified exceptions retain the fence;
-the original owner can still record a late success. Never automatically switch keys after unknown.
+Submitted work, downstream errors, disconnects, and unclassified exceptions retain the fence.
+The original owner can still record a late success. During a rolling upgrade, older replicas
+may return `422` for the same unknown outcome that newer replicas identify as `503`.
+Neither response carries `Retry-After`. Never automatically switch keys after an unknown outcome.
 The response representation is limited to 1 MiB. Oversized responses and interrupted runner
 responses retain unknown. Records store the response, request fingerprint, and trusted resource
 metadata so audit entries for the original request and its replays identify the same resource.
@@ -507,7 +637,8 @@ Refunds preserve the window's expiry; an expired ticket cannot debit a replaceme
 ## Registration email policy
 
 With protection enabled, new OIDC identities register through `POST /api/auth/register`,
-using an API-audience Access Token and a `turnstileToken` string of 1–2048 characters.
+using an API-audience Access Token. When Turnstile is enabled, include a
+`turnstileToken` string of 1–2048 characters.
 Ordinary JWT-authenticated requests then return `403 registration_required` until that
 account exists. Database-account email verification remains an Auth0 Action responsibility.
 The API's registration email policy requires an email address for a new local user.
@@ -733,10 +864,75 @@ notification after the Box, import job and operation commit. Failed admission
 does not emit it; listener failures are logged without repeating creation.
 
 The import completion transaction verifies operation ID, target sequence and
-current job ownership, then marks the Box `stopped` and clears its checkpoint
-ownership. The desired state `started` then starts it. Late or replayed callbacks cannot commit
-an older attempt. If that commit fails after native import, reconciliation
-replays the durable success receipt without scheduling another import.
+current job ownership, then marks the Box `stopped` and clears checkpoint
+ownership. After commit, the `checkpoint_restored` state event wakes BoxManager.
+
+BoxManager waits up to 30 seconds for the Box lock, then reads the current
+state and desired state. For a stopped Box that still requests `started`, it
+runs the normal startup checks and queues `START_BOX` on the ready runner.
+If the stored desired state is already `destroyed`, reconciliation follows it.
+
+Calling `BoxService.destroy` during an ordinary pending restart after import
+returns HTTP 409 (`Box state change in progress`). A restart waiting for a
+filestore volume has a separate deletion exception.
+
+The creation handler can still hold the lock when the import commits.
+
+```text
+API waiter       CREATED handler       Import receiver      Restore listener
+wait for STARTED     lock Box
+       │             see active import
+       │             │                 commit STOPPED ────→ wait for lock
+       │             release lock ────────────────────────→ acquire lock
+       │                                                    read current intent
+       │                                                    ├─ started   → START_BOX
+       │                                                    └─ stored destroy → DESTROY_BOX
+```
+
+The restore listener starts its ten-second sync budget after obtaining a
+renewable lease. Ordinary sync includes the Redis lock request in that budget.
+Both release only the lock they own.
+
+For a stopped Box, v2 dispatch checks Redis ownership and queues `START_BOX`
+against the Box snapshot. It checks ownership again before writing `starting`
+and the activity timestamp. No PostgreSQL row lock spans these steps.
+
+```text
+BoxManager    check owner → enqueue START_BOX → check owner → write STARTING
+Runner                            ↓
+                          poll or receive notice
+```
+
+A failed ownership check leaves the Box available for reconciliation. Each
+Redis check has at most one second and ends early on lease cancellation.
+
+Sync failures, runner errors and startup timeouts follow the same rule.
+Before writing `ERROR`, the worker checks Redis ownership before requesting
+the Box row lock and again after acquiring it. If ownership changed during
+the wait, the old worker leaves the Box unchanged even when its lifecycle
+fields still match.
+
+The ten-second budget limits dispatch and retries. A v0 runner may reject
+a request after that window, or a slow status check may reveal a startup
+timeout. The worker records the failure if both ownership checks succeed.
+
+An inbound access change can advance the Box version before insertion.
+BoxManager then rechecks ownership and reads the current Box and checkpoint
+within the original sync budget. A stored destroy intent takes priority.
+
+The job survives a failed state write. If notification fails, the runner
+can poll for the job. The unique index prevents duplicate unfinished jobs
+for the same Box and runner.
+
+Once the job finishes, another sync can queue a start before the callback
+updates the Box. A callback that reads `stopped` can lose its update if
+`starting` is written first. The Box can then stay in `starting` and lose
+the original runner error.
+
+Late or replayed import callbacks cannot commit an older attempt. If the
+transaction fails after native import, reconciliation replays the durable success receipt
+without scheduling another import. If the event is lost or the lock wait
+expires, periodic state synchronization can still pick up the Box.
 
 A failed import, including a terminal runner job whose success receipt is
 missing or invalid, leaves the Box in `error` and keeps its checkpoint use.
@@ -780,10 +976,16 @@ Run the transaction and HTTP admission checks with
 `make test:apps:api TEST_FILES='checkpoint|job-state-handler'`, providing
 `DB_HOST`, `DB_PORT`, `DB_USERNAME`, `DB_PASSWORD` and `DB_DATABASE` for a test
 PostgreSQL instance. Without `DB_HOST`, the database suites are skipped.
+
+The `checkpoint restore dispatch` cases also require `REDIS_HOST`. Set
+`REDIS_PORT` if Redis uses a port other than 6379 and provide `REDIS_USERNAME`
+and `REDIS_PASSWORD` when authentication is enabled.
+
 Checkpoint ownership lives in `box_checkpoint_state`, an optional one-to-one
 record keyed by `boxId`. Ordinary Box queries do not load this table. Lifecycle
-synchronization and deletion explicitly read Box and checkpoint ownership in
-one query; callback transactions lock the checkpoint, Box, coordination record,
+synchronization and deletion read Box and checkpoint ownership in one query.
+
+Callback transactions lock the checkpoint, Box, coordination record,
 then operation in that order. The Box lock also serializes first use before a
 coordination record exists.
 
@@ -893,17 +1095,52 @@ seconds, the four 30-second waits `ensureReady` can make before the runner
 answers. On expiry the client receives `504 Gateway Timeout` and both
 connections close; the deadline ends as soon as the runner answers.
 
+## Redis client timeouts
+
+The shared Redis client leaves command deadlines to each operation. When a
+quota request times out, the service releases its reservation by token.
+If a repair lock arrives after cancellation, the service releases it too.
+
+Socket.IO keeps command timeouts disabled on its dedicated connections.
+
+The TypeORM query cache gives each read and write one second. A timed-out
+read falls back to PostgreSQL. A timed-out write still returns the PostgreSQL
+result.
+
 ## Box startup timeouts
 
-REST creation persists the Box before waiting up to 30 seconds for `STARTED`.
-If the wait expires, HTTP 408 includes the existing Box's public `boxId` in the
-flat error body. The Box continues starting; clients can read its state with
-their existing organization-scoped credentials instead of repeating creation.
-The same identity accompanies other Box state-wait timeouts.
+REST creation persists the Box before starting its 30-second wait for `STARTED`.
+If a REST wait is still pending after 2 seconds, it checks PostgreSQL directly.
+At the notification deadline, the shared waiter stops listening for that request
+and uses the existing organization-scoped Box lookup. This lookup uses the
+normal query cache and shared PostgreSQL pool. REST gives the lookup and response
+enrichment 2 seconds to finish before returning HTTP 408.
 
-Image-preparation timeouts retain `progress` and `Retry-After`. The ID remains
-available even if the best-effort progress lookup fails. HTTP status, message,
-and synchronous SDK behavior are unchanged; a timeout is not a running Box.
+At the deadline, Dashboard recovery reuses `lastActivityAt` from the initial
+response snapshot. The timestamp can be stale and stays absent if the snapshot
+had no activity. Dashboard still fetches current activity when it receives a
+startup notification.
+
+Strict waits use the Box update time for `lastActivityAt` at the deadline.
+This keeps a slow Redis activity read from delaying success or hiding image
+progress in a timeout response. If admission cancels a create during the
+lookup, the waiter skips the readiness callback.
+
+The waiter matches the stored Box state against the target for both notifications
+and lookups. Response DTOs use the public state mapping, which can show a
+transition such as `STARTING` while the stored state is `STOPPED`.
+
+HTTP 408 includes the existing public `boxId` when the Box is still transitioning
+or the lookup fails. Clients can read that Box's state as startup continues.
+Image-preparation timeouts include `progress` and `Retry-After` when available.
+Dashboard recovery returns the current Box when it is still transitioning.
+
+The API starts the shared Box state subscriber in the background during module
+initialization. `SKIP_CONNECTIONS=true` skips starting the subscriber at boot.
+
+The shared subscriber probes Redis every 5 seconds. A probe with no
+reply within 1 second closes that connection. The client then reconnects and
+subscribes again so new Box notifications reach active waiters.
 
 ## Create hot path: pool retention, warmup, runner-only auth, and create snapshots
 
@@ -963,11 +1200,10 @@ while status updates are scoped to the calling runner inside `JobService.updateR
 because passport invokes it as `validate(token, verifiedCallback)`; a second flag parameter
 would receive that callback.
 
-Fresh create passes the returned Box state into `waitForStarted` as the initial snapshot. The
-state waiter skips its pre-subscription database read, closes the event-registration race
-with a cached post-subscription read, and defers one uncached read behind a two-second
-grace period, so a wait settled by an event issues no database read at all; a stale cache
-entry costs at most the grace period before the uncached read corrects it.
+Fresh create passes the inserted Box state to `waitForStarted`. When the
+subscription is ready, a startup notification within 2 seconds settles
+the wait without a database read. Otherwise the fresh read checks PostgreSQL
+after 2 seconds if the wait is still pending.
 
 ## Runner state reports
 
@@ -2172,6 +2408,11 @@ pre-deploy migrations must run before the first deployment that serves traffic w
 these defaults, and rolling back to a build without them reintroduces the mixed
 fleet windows described below.
 
+A request above a verified per-Box CPU, memory or disk limit returns `400 invalid_argument`.
+Reduce the requested size before retrying. Reaching the organization's Box count limit
+returns `429 resource_exhausted`. If Commerce cannot verify the requested size, the API
+returns `503 upstream_unavailable`.
+
 Only commercial checks move after dispatch. Authentication, organization and data
 permissions, suspension, local validation, registry admission, image resolution,
 and cold-pull accounting retain their existing boundaries. Proxy execution and
@@ -2288,6 +2529,11 @@ the original request identifier, or no target for creation. Recovery still retur
 current DTO on timeout; a reported error remains a failed operation.
 Startup uses the first resolved Box ID for its mutation, with an ID-only lookup and
 organization check, so reusing the original name cannot redirect the operation.
+
+The TypeORM audit list read caps its reported total at 10,000 instead of counting
+every matching row first. Totals within the bound stay exact; past the bound the
+response sets `hasMore` and the dashboard keeps sequential paging working beyond
+the capped page.
 Leaving an organization targets that organization; linking or unlinking an account
 targets the secondary `provider|userId`. Invalid identity fields leave the target empty.
 
@@ -2527,14 +2773,16 @@ callback as polled work, so completion handling and recovery are unchanged.
 
 ## Box creation and readiness
 
-`POST /v1/{prefix}/boxes` returns the persisted Box identity with HTTP 201 without
-waiting for runner startup. A new Box can report `configured`; an already running
-warm Box reports `running`. Cloud startup continues in the background.
+`POST /v1/{prefix}/boxes` returns HTTP 201 once the stored Box state reaches `STARTED`.
+A request that reaches the [Box startup timeout](#box-startup-timeouts) can use
+the returned `boxId` to observe that same Box. The explicit start endpoint also
+waits for readiness.
 
-Callers retain `box_id` and observe that same Box until it is ready. The explicit
-start endpoint retains its existing startup wait; the Listener observes the original
-ID and registers a JIT runner only after `running`. A lost creation response remains
-an uncertain outcome and must not trigger a blind retry or adoption by name.
+The Listener retains the original ID and registers a JIT runner after it observes
+`running`.
+
+A lost creation response leaves the outcome uncertain. Verify the original request
+before retrying creation or adopting a Box by name.
 
 Ordinary fresh UNKNOWN v2 inserts carry their committed Box and a null checkpoint
 snapshot into CREATED reconciliation without a separate lifecycle-manager SELECT.
@@ -2710,7 +2958,15 @@ only gets a missed `daemonVersion` backfilled; destroy intent, stop intent, and
 a box reassigned to another runner keep the plain warn. A failure the runner
 itself reported never recovers: the box row carries the runner's words
 (`runnerReported` true, its own `recoverable` claim verbatim), and no completion
-rewrites a create the runner said failed. TypeORM uses Redis key prefix
+rewrites a create the runner said failed. The API recognizes a Runner report by
+its boolean `recoverable` and string `errorReason`. It ignores any `runnerReported`
+field in the report. A report with `code` and `errorReason` alone carries a
+diagnostic code without claiming recovery or blocking late completion.
+The stale-job monitor stores its plain timeout message so a
+late completion remains eligible for recovery. The API classifies that timeout
+as `engine_unavailable`.
+
+TypeORM uses Redis key prefix
 `typeorm:`; direct Box-cache invalidation must preserve that prefix and delete
 every current and previous lookup-key variant, one DEL per key through a
 pipeline so the batch stays Redis-Cluster safe.
@@ -3003,6 +3259,11 @@ transaction validates scope and allocation records without borrowing a leader le
 broken references or provider failures return errors rather than a zero/unlimited guess.
 Owner writes retain the existing PATCH settings endpoint and authority checks.
 
+The list drives from the hosted CI ledger's per-Box records through the namespace
+primary-key range, so one read touches only that organization's CI Boxes. One
+statement returns the page and the exact total together. A page past the end
+counts the same small set once instead.
+
 `PATCH /api/v1/{organization-prefix}/ci/connections/{bindingId}` accepts only
 `{ "allow_private_repositories": boolean }`, with the same owner and Box write/delete
 key authorization as settings. It returns 204; a changed policy advances generation,
@@ -3129,33 +3390,36 @@ Deploy the additive pre-deploy migration and API before the updated Console. Bil
 
 Run `make test:apps:api TEST_FILES=cancellation-feedback` with `CANCELLATION_TEST_DATABASE_URL` pointing at a disposable loopback PostgreSQL database. The integration suite creates an isolated schema and exercises real JWT verification, organization guards, validation and latest-value replacement. It verifies independent reads and persistence after restarting the API and its database connection.
 
-## Create and exec timing metrics
+## Lifecycle and execution latency telemetry
 
-The API records millisecond OpenTelemetry histograms for Box creation and exec request lifecycles, creation orchestration, startup waits, job dispatch and completion, notifications, Commerce, audit writes, and the external services used by image, volume and secret handling. Durations use a monotonic clock. These metrics use the existing OTLP exporter and 30-second metric reader; no additional collector or ClickHouse configuration is required. Successful operations do not emit additional logs, and existing logs are unchanged.
+The API records dual-track latency telemetry across the seven core lifecycle and execution operations (`box.create`, `box.start`, `box.stop`, `box.delete`, `box.exec`, `box.attach`, and `box.resume`), alongside millisecond stage histograms for creation orchestration, lifecycle acceptance, startup waits, auto-resume, runner proxying, job dispatch and completion, notifications, Commerce, audit writes, and external image/volume/secret boundaries. Each request is measured once with `performance.now()` from Node ingress (`request` or `upgrade`) to response completion (or `101 Switching Protocols` / pre-upgrade termination for `box.attach`), writing both `http.server.request.duration` (seconds, 18 explicit boundaries, with `30`, `60`, `120` and `300 s` above `10 s`) and one structured OpenTelemetry log record (`Body = 'http.request.completed'`, `ScopeName = 'boxlite.api.request'`) via `@opentelemetry/api-logs` into `otel.otel_logs`. Stage histograms use the corresponding 18 millisecond boundaries up to `300,000 ms`. Requests above 300 seconds fall into the overflow bucket. Completion logs for the seven operations retain the full duration. Non-target routes continue to record `http.server.request.duration` without emitting completion logs, and Pino stdout logs and PostHog business-event subscribers remain unchanged.
 
-| Area                            | Histogram names                                                                                                                                                                                                                                 |
-| ------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| HTTP interfaces                 | `box_create_http_duration`, `box_exec_http_duration`                                                                                                                                                                                            |
-| Create orchestration            | `box_service_create_duration`, `box_persist_available_runner_duration`, `box_runner_select_duration`, `box_created_event_duration`, `box_start_action_duration`, `box_runner_create_dispatch_duration`                                          |
-| Exec proxy and readiness        | `box_runner_proxy_setup_duration`, `box_lookup_duration`, `box_activity_update_duration`, `box_auto_resume_duration`, `box_auto_resume_start_duration`, `box_proxy_start_duration`, `box_runner_lookup_duration`                                |
-| Runner HTTP upstream            | `box_runner_proxy_connect_duration`, `box_runner_proxy_ttfb_duration`, `box_runner_proxy_upstream_duration`                                                                                                                                     |
-| WebSocket attach                | `box_exec_ws_auth_duration`, `box_exec_ws_lookup_duration`, `box_exec_ws_connect_duration`, `box_exec_ws_handshake_duration`                                                                                                                    |
-| Startup wait                    | `box_state_wait_duration`, `box_state_subscription_duration`, `box_state_wait_dto_duration`                                                                                                                                                     |
-| Job dispatch and completion     | `box_job_create_duration`, `box_job_notify_duration`, `box_job_status_update_duration`, `box_create_job_completion_duration`, `box_create_job_completion_update_duration`                                                                       |
-| State notification              | `box_state_notification_duration`, `box_state_notification_dto_duration`, `box_state_notification_publish_duration`                                                                                                                             |
-| Commerce and audit              | `commerce_box_limit_resolve_duration`, `commerce_box_limit_cache_read_duration`, `commerce_box_limit_fetch_duration`, `audit_create_duration`, `audit_update_duration`, `audit_pending_lease_duration`, `audit_pending_lease_complete_duration` |
-| Secret and Filestore boundaries | `secret_store_transfer_duration`, `secret_store_auth_duration`, `secret_store_http_duration`, `secret_credential_issue_duration`, `filestore_lookup_duration`                                                                                   |
-| Image and volume resolution     | `image_admission_duration`, `image_resolve_duration`, `image_curated_pin_duration`, `volume_validate_duration`                                                                                                                                  |
+| Area                            | Histogram names                                                                                                                                                                                                                                                                            |
+| ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| HTTP interfaces                 | `http.server.request.duration` (s), `http.server.pre_route.duration` (s), `box_create_http_duration`, `box_exec_http_duration`                                                                                                                                                             |
+| Lifecycle submission            | `box_service_create_duration`, `box_start_submit_duration`, `box_stop_duration`, `box_delete_duration`                                                                                                                                                                                     |
+| Create orchestration            | `box_persist_available_runner_duration`, `box_runner_select_duration`, `box_created_event_duration`, `box_start_action_duration`, `box_runner_create_dispatch_duration`                                                                                                                    |
+| Exec proxy and readiness        | `box_runner_proxy_setup_duration`, `box_lookup_duration`, `box_activity_update_duration`, `box_auto_resume_duration`, `box_auto_resume_start_duration`, `box_auto_resume_lock_duration`, `box_auto_resume_wait_stopped_duration`, `box_proxy_start_duration`, `box_runner_lookup_duration` |
+| Runner HTTP upstream            | `box_runner_proxy_connect_duration`, `box_runner_proxy_ttfb_duration`, `box_runner_proxy_upstream_duration`                                                                                                                                                                                |
+| WebSocket attach                | `box_exec_ws_auth_duration`, `box_exec_ws_lookup_duration`, `box_exec_ws_connect_duration`, `box_exec_ws_handshake_duration`                                                                                                                                                               |
+| Startup wait                    | `box_state_wait_duration`, `box_state_subscription_duration`, `box_state_wait_dto_duration`                                                                                                                                                                                                |
+| Job dispatch and completion     | `box_job_create_duration`, `box_job_notify_duration`, `box_job_status_update_duration`, `box_create_job_completion_duration`, `box_create_job_completion_update_duration`                                                                                                                  |
+| State notification              | `box_state_notification_duration`, `box_state_notification_dto_duration`, `box_state_notification_publish_duration`                                                                                                                                                                        |
+| Commerce and audit              | `commerce_box_limit_resolve_duration`, `commerce_box_limit_cache_read_duration`, `commerce_box_limit_fetch_duration`, `audit_create_duration`, `audit_update_duration`, `audit_pending_lease_duration`, `audit_pending_lease_complete_duration`                                            |
+| Secret and Filestore boundaries | `secret_store_transfer_duration`, `secret_store_auth_duration`, `secret_store_http_duration`, `secret_credential_issue_duration`, `filestore_lookup_duration`                                                                                                                              |
+| Image and volume resolution     | `image_admission_duration`, `image_resolve_duration`, `image_curated_pin_duration`, `volume_validate_duration`                                                                                                                                                                             |
 
-The histogram labels are the existing decorator's `component`, `method`, and `status` (`success`, `error`, or `timeout` where supported); Box, job, organization, and secret values are not metric labels. Most methods also emit a same-named OpenTelemetry span without the `_duration` suffix. `BoxManager.handleBoxCreatedEvent` and `BoxStartAction.run` retain their existing spans and add only these histograms.
+The stage histogram labels are `component`, `method`, and `status` (`success`, `error`, or `timeout` where supported), plus low-cardinality attribution labels where stages are shared: `caller` (`create`, `start`, or `resume`) on `box_state_wait_duration`, `entry` (`ensure_ready`, `exec`, or `attach`) on `box_auto_resume*`, and `boxlite.exec.mode` (`sync` or `async`) on `box_exec_http_duration` and the runner proxy stages (`connect`, `ttfb`, `upstream`). On `http.server.request.duration` and `http.request.completed`, `http.operation` normalizes `/api/v1/:prefix/` routes (and pre-routing failures via a canonical-template allowlist) to `box.create` (including `checkpoint_id` creates), `box.start`, `box.stop`, `box.delete`, `box.exec`, `box.attach`, and `box.resume`; `box.exec` records `boxlite.exec.mode` (`sync`, `async`, or `unknown` when failing before body parsing); and `http.request.completed` classifies `outcome` into `success`, `accepted` (`202`), `timeout` (`408`/`504`), `client_error`, `server_error`, or `client_disconnect` while preserving `TraceId`/`SpanId` from the active request span. Box, job, organization, and secret identifiers never become metric labels. Most methods also emit a same-named OpenTelemetry span without the `_duration` suffix. `BoxManager.handleBoxCreatedEvent` and `BoxStartAction.run` retain their existing spans and add only these histograms.
 
 Timing boundaries matter:
 
 - `box.create_http` covers the create controller handler. Middleware and guards remain covered by the existing HTTP/Nest spans; `box.service_create`, persistence, and runner selection are nested below it.
-- `box.exec.http` starts when a POST exec enters the controller and ends when the runner's execution-acceptance response finishes, closes, errors, or rejects during setup. It measures acceptance, not process completion; the runner's `box.exec.wait` span measures the process lifetime. `box.runner_proxy_setup` measures only lookup, admission, auto-resume, and runner resolution, ends at the middleware handoff rather than after the proxied response, and is nested below it. Client disconnects before `proxyReq` prevent forwarding or finish upstream timing as errors instead of producing late success samples. Finish/close/event duplication records only once.
+- `box.exec.http` starts when a POST exec enters the controller and ends when the proxied HTTP response finishes, closes, errors, or rejects during setup, tagged with `boxlite.exec.mode` (`async` measures runner acceptance through `execution_id`, whereas `sync` spans command completion through the `200` response; the runner's `box.exec.wait` span measures process lifetime on the runner). `box.runner_proxy_setup` measures only lookup, admission, auto-resume, and runner resolution, ends at the middleware handoff rather than after the proxied response, and is nested below it. Client disconnects before `proxyReq` prevent forwarding or finish upstream timing as errors instead of producing late success samples. Finish/close/event duplication records only once.
 - Ordinary exec activity updates are asynchronous and have no separate custom timer; their Redis operations remain visible through automatic instrumentation. `box_activity_update_duration` is retained only for preview-open observation. Commerce box-limit and resource-limit singleflight joins do not duplicate the loader's timer, and best-effort cache writes do not add a histogram. Resource-limit cache reads report `hit` only for validated, unexpired limits; missing, expired, malformed, and Redis-error paths report `miss`. Notification, job wake-up, and preview observation preserve their best-effort behavior while recording internal failures as `error` and preview deadlines as `timeout`.
 - `box.runner_proxy_ttfb` starts at `http-proxy-middleware`'s `proxyReq` event and ends at `proxyRes`. `box.runner_proxy_upstream` starts at the same event and ends at the upstream response's `end`, early `close`, request/response `error`, or `timeout`; a client close before response headers finishes both as errors. `box.runner_proxy_connect` is its child and ends at connection establishment or reuse. These are direct upstream measurements, not estimates derived from `box.runner_proxy_setup`. Their histogram status is `success`, `error`, or `timeout`. Connection spans split agent wait, DNS, TCP, and TLS durations where those events occur and record socket reuse.
-- `box.exec.ws` covers the actual Node `upgrade` path through client socket close/error. Its `box.exec.ws_auth`, `box.exec.ws_lookup`, and `box.exec.ws_handshake` children measure authentication, box/runner resolution (including auto-resume), and the runner's successful `open` event, non-101 response, exception, or early close. Telemetry has no independent deadline: if `AttachHandshake` terminates the attempt at 120 seconds, the existing error events record the actual elapsed duration as `error`, without a timeout label. `box.exec.ws_connect` is the handshake's child and ends when the upstream connection is ready or reused. Authentication and lookup operations also finish exactly once on early client close or the existing `AttachHandshake` termination. These paths do not pass through the Nest controller. The Runner's `box.exec.ws_resolve` and `box.exec.ws_accept` spans separate execution resolution/adoption from its Upgrade response. The root `box.exec.ws` span has no histogram: its long-lived connection duration is not a handshake-latency metric.
+- `box.exec.ws` covers the actual Node `upgrade` path through client socket close/error. Its `box.exec.ws_auth`, `box.exec.ws_lookup`, and `box.exec.ws_handshake` children measure authentication, box/runner resolution (including auto-resume), and the runner's successful `open` event, non-101 response, exception, or early close. Telemetry has no independent deadline: if `AttachHandshake` terminates the attempt at 120 seconds, the existing error events record the actual elapsed duration as `error`, without a timeout label. `box.exec.ws_connect` is the handshake's child and ends when the upstream connection is ready or reused. Authentication and lookup operations also finish exactly once on early client close or the existing `AttachHandshake` termination. These paths do not pass through the Nest controller. The Runner's `box.exec.ws_resolve` and `box.exec.ws_accept` spans separate execution resolution/adoption from its Upgrade response. The root `box.exec.ws` span has no `box_exec_ws_duration` stage histogram because it spans the full WebSocket session until socket close.
+- Only WebSocket upgrades count as `box.attach`. A plain GET to the attach URL records an HTTP 404 metric without an attach sample or completion log. Only `open` (101) records `success`, measured from Node `upgrade`.
+- Attach refusals record the status sent to the client. For example, a Runner response of HTTP 200 without an upgrade becomes HTTP 502 with `outcome=server_error`. Timing includes reading the Runner error body and ends at client socket `finish` or early disconnect.
 - HTTP `proxyReq` and WS `proxyReqWs` inject W3C `traceparent` from their captured operation contexts. Event callbacks retain those contexts explicitly instead of depending on a later `context.active()`. Span attributes include `box_id` and `execution_id` where known; these identifiers never become histogram labels. No output/data frame creates a span, metric, or additional log.
 - `box.state_wait_dto` remains a child of `box.state_wait` when a Redis message or timeout invokes the waiter callback.
 - `audit_pending_lease_complete_duration` includes an in-flight renewal wait and the terminal audit write.
@@ -3167,11 +3431,11 @@ Timing boundaries matter:
 
 Create entry tracing also covers `auth.api_key_validate`, `auth.organization_access`, `audit.request_prepare`, warm-pool work, `box.repository_insert`, Region lookup, organization nested-virtualization lookup, and Commerce resource-limit resolution. `DatabaseTelemetry` exposes PostgreSQL pool counts as `db_pool_connections_total`, `db_pool_connections_idle`, and `db_pool_requests_waiting`, plus `db_pool_connection_wait_duration` for pool acquisition. TypeORM query-cache reads use `typeorm.query_cache_read` and report `hit`, `miss`, or `stale`; these metrics observe the existing main-branch storage behavior without changing transaction or insert boundaries.
 
-With `OTEL_ENABLED=true`, the API starts its SDK before importing Nest and creates one HTTP `SERVER` root before body parsing. It extracts Cloud Trace and W3C context, suppresses duplicate automatic incoming/framework spans, and records the standard `http.server.request.duration` histogram in seconds. Pre-header disconnects omit the response status, 4xx responses leave the server span status unset, and 5xx responses record `error.type`. `db.transaction` spans include TypeORM commit or rollback. Redis spans retain only the command name in `db.statement` and classify cache, state-notification, quota/admission, cleanup, and other operations without exporting keys, arguments, or values. Outbound HTTP instrumentation suppresses only ticketed attach upgrades, so single-use MCP attach tickets are not exported; other outbound requests remain traced. WebSocket attach upgrades start a separate `SERVER` root because they bypass HTTP middleware. A prepend Node HTTP `request` listener captures the earliest application ingress before Express. Each request exports an `http.request_pre_route` span, a `http.request.pre_route.duration_ms` route-span attribute, and the `http.server.pre_route.duration` histogram with the same low-cardinality method/route/status attributes. Joining this span with the Cloud Run request log separates Cloud Run-to-Node waiting, Node-to-route dispatch, and route execution for both create and exec. See [the request telemetry investigation](../../docs/contributing/investigations/2026-12-02-api-request-telemetry.md).
+With `OTEL_ENABLED=true`, the API starts its SDK before importing Nest and creates one HTTP `SERVER` root before body parsing. It extracts Cloud Trace and W3C context, suppresses duplicate automatic incoming/framework spans, and records the standard `http.server.request.duration` histogram in seconds. Pre-header disconnects omit the response status, 4xx responses leave the server span status unset, and 5xx responses record `error.type`. `db.transaction` spans include TypeORM commit or rollback. Redis spans retain only the command name in `db.statement` and classify cache, state-notification, quota/admission, cleanup, and other operations without exporting keys, arguments, or values. Outbound HTTP instrumentation suppresses only ticketed attach upgrades, so single-use MCP attach tickets are not exported; other outbound requests remain traced. WebSocket attach upgrades start a separate `SERVER` root because they bypass HTTP middleware. A prepend Node HTTP `request` listener captures the earliest application ingress before Express. Each request exports an `http.request_pre_route` span, a `http.request.pre_route.duration_ms` route-span attribute, and the `http.server.pre_route.duration` histogram with the same low-cardinality method/route/status attributes. Joining this span with the Cloud Run request log separates Cloud Run-to-Node waiting, Node-to-route dispatch, and route execution for both create and exec.
 
-Run `make test:apps:api TEST_FILES='create-box-instrumentation|api-timing-traces|proxy-telemetry|boxlite-proxy.controller|boxlite-ws-proxy.service|database-telemetry|cache-metrics|api-request-telemetry|tracing-startup'` to verify the real in-memory OpenTelemetry histogram contracts, including asynchronous publish, transaction recursion, create/exec parentage, response completion, upstream connection/TTFB/error/timeout, WebSocket denial/handshake/socket termination, trace propagation, client disconnects, database pool/cache/transaction behavior, and HTTP request roots.
+Run `make test:apps:api TEST_FILES='create-box-instrumentation|api-timing-traces|proxy-telemetry|attach-handshake-telemetry|boxlite-proxy.controller|boxlite-ws-proxy.service|database-telemetry|cache-metrics|api-request-telemetry|tracing-startup|metrics.interceptor|preview.controller|http-telemetry|request-timing'` to verify the real in-memory OpenTelemetry histogram and completion-log contracts, including asynchronous publish, transaction recursion, create/exec parentage, response completion, upstream connection/TTFB/error/timeout, WebSocket 101 handshake truncation and pre-upgrade denial/timeout/disconnect boundaries, trace propagation, client disconnects, stage attribution (`caller`, `entry`, `boxlite.exec.mode`), database pool/cache/transaction behavior, and HTTP request roots.
 
-The Backoffice OpenAPI reader is intentionally restricted to `otel_logs`; the added spans and histograms do not become queryable through that account. Querying them requires Backoffice support and a separately approved least-privilege reader for `otel_traces` and `otel_metrics_histogram`. See [the ClickHouse access guide](../infra/docs/clickhouse.md#query-scope-for-latency-measurements). A `503` from `/v1/telemetry/query` is an external Backoffice capability/configuration issue, not something the API's OTLP exporter can enable.
+The Backoffice OpenAPI reader (`otel_openapi_reader`) is intentionally restricted to `otel.otel_logs`, which allows querying `http.request.completed` completion records for exact percentiles while keeping `otel.otel_traces` and `otel.otel_metrics_histogram` isolated to `otel_reader` / ClickStack. See [the ClickHouse access guide](../infra/docs/clickhouse.md#optional-openapi-log-reader). A `503` from `/v1/telemetry/query` is an external Backoffice capability/configuration issue, not something the API's OTLP exporter can enable.
 
 ### Runner selection attribution
 
@@ -3191,3 +3455,114 @@ selections visit both eligible runners. This holds while each group has a stable
 Different candidate sets within the same group still share a counter and can skip runners.
 The current deployment uses a single region. Revisit counter scope when the multi-region
 routing and deployment strategy is defined.
+
+### REST lifecycle submission timing
+
+`box_start_submit_duration`, `box_stop_duration`, and `box_delete_duration` measure only the REST controller's call to `BoxService`. Billing, CI workers, and Cloud Apps can call the same service without contributing samples. A start request that only waits for an existing startup records no submission. Readiness waits and response conversion are outside these three timers.
+
+### ClickStack latency query templates
+
+#### Completion percentiles and duplicate deliveries
+
+The API generates a unique `event_id` for each completion. OTLP retries carry the same ID, while a new request gets a fresh ID even on a replay hit. The optional client `request_id` can repeat.
+
+- Both the request histogram and completion log record the boolean `boxlite.exec.replayed` for exec. A cached response preserves the parsed `sync` or `async` mode and sets `replayed=true` without another Runner dispatch. Keep these hits separate when measuring execution latency.
+- Use `outcome` for successful percentiles. A response write error after 200 or 202 headers produces one `server_error` even if a close follows.
+- A client disconnect takes precedence over success and error. For ordinary HTTP, the histogram and log retain the status if headers were sent and omit it otherwise.
+
+Group deliveries by nonempty `event_id` before counting samples or computing percentiles. The daily query below reports rows without IDs separately. For low-volume operations such as `box.stop`, try `INTERVAL 7 DAY` and check the sample count alongside p99.
+
+```sql
+WITH events AS (
+    SELECT
+        LogAttributes['event_id'] AS event_id,
+        any(LogAttributes['http.operation']) AS operation,
+        any(LogAttributes['outcome']) AS outcome,
+        any(LogAttributes['boxlite.exec.mode']) AS exec_mode,
+        any(LogAttributes['boxlite.exec.replayed']) AS replayed,
+        any(toFloat64(LogAttributes['duration_ms'])) AS duration_ms,
+        count() AS copies
+    FROM otel.otel_logs
+    WHERE ScopeName = 'boxlite.api.request' AND Body = 'http.request.completed'
+      AND Timestamp >= now() - INTERVAL 24 HOUR AND Timestamp < now()
+      AND event_id != ''
+    GROUP BY event_id
+)
+SELECT operation, outcome, exec_mode, replayed,
+       count() AS samples, sum(copies - 1) AS duplicates,
+       quantilesExact(0.5, 0.9, 0.99)(duration_ms) AS p50_p90_p99_ms
+FROM events
+GROUP BY operation, outcome, exec_mode, replayed
+ORDER BY operation, outcome, exec_mode, replayed;
+```
+
+#### Daily request counts, mean duration and missing samples
+
+Run this comparison in ClickStack with access to both tables. It covers the last seven complete UTC days. The API exports cumulative `http.server.request.duration` every 30 seconds.
+
+1. Read retained exports through the window end so each series can use its last pre-window export.
+2. Subtract adjacent counts and sums before grouping by export day. A new `StartTimeUnix` starts a separate series, including after a restart.
+3. Use zero for a missing predecessor only when the series started inside the window. Otherwise skip that interval, count an unknown baseline and treat the day's totals and mean as partial.
+
+For example, yesterday's final `(Count, Sum in seconds)` was `(100, 100)`. Today the API exports `(103, 115)`, then `(107, 119)`, restarts and exports `(2, 8)`, then `(3, 9)`. That gives 7 + 3 requests and 19 + 9 seconds, averaging **2.8 seconds per request**.
+
+```sql
+WITH
+    toStartOfDay(now('UTC')) AS until_ts,
+    until_ts - INTERVAL 7 DAY AS from_ts,
+exports AS (
+    SELECT TimeUnix, StartTimeUnix, Attributes, Count, Sum,
+           lagInFrame(toNullable(Count)) OVER series AS prev_count,
+           lagInFrame(toNullable(Sum)) OVER series AS prev_sum
+    FROM otel.otel_metrics_histogram
+    WHERE MetricName = 'http.server.request.duration' AND AggregationTemporality = 2
+      AND mapContains(Attributes, 'http.operation') AND TimeUnix < until_ts
+    WINDOW series AS (
+        PARTITION BY ServiceName, ResourceAttributes['service.instance.id'],
+                     ScopeName, StartTimeUnix, mapSort(Attributes)
+        ORDER BY TimeUnix ROWS BETWEEN 1 PRECEDING AND CURRENT ROW
+    )
+),
+deltas AS (
+    SELECT toDate(TimeUnix, 'UTC') AS day,
+           Attributes['http.operation'] AS operation,
+           Attributes['boxlite.exec.mode'] AS exec_mode,
+           Attributes['boxlite.exec.replayed'] AS replayed,
+           Attributes['http.response.status_code'] AS status_code,
+           StartTimeUnix BETWEEN from_ts AND TimeUnix AS new_series,
+           Count - if(new_series, ifNull(prev_count, 0), prev_count) AS n,
+           Sum - if(new_series, ifNull(prev_sum, 0), prev_sum) AS seconds
+    FROM exports
+    WHERE TimeUnix >= from_ts
+),
+daily AS (
+    SELECT day, operation, exec_mode, replayed, status_code,
+           countIf(isNull(n)) AS unknown_baselines,
+           sumOrNull(n) AS requests,
+           round(sum(seconds) / nullIf(sum(n), 0), 4) AS avg_duration_s
+    FROM deltas
+    GROUP BY day, operation, exec_mode, replayed, status_code
+    HAVING requests > 0 OR unknown_baselines > 0
+),
+logs AS (
+    SELECT toDate(Timestamp, 'UTC') AS day,
+           LogAttributes['http.operation'] AS operation,
+           LogAttributes['boxlite.exec.mode'] AS exec_mode,
+           LogAttributes['boxlite.exec.replayed'] AS replayed,
+           LogAttributes['http.response.status_code'] AS status_code,
+           uniqExactIf(LogAttributes['event_id'], LogAttributes['event_id'] != '') AS samples,
+           countIf(LogAttributes['event_id'] = '') AS missing_ids
+    FROM otel.otel_logs
+    WHERE ScopeName = 'boxlite.api.request' AND Body = 'http.request.completed'
+      AND Timestamp >= from_ts AND Timestamp < until_ts
+    GROUP BY day, operation, exec_mode, replayed, status_code
+)
+SELECT day, operation, exec_mode, replayed, status_code,
+       requests, avg_duration_s, unknown_baselines, samples, missing_ids,
+       if(unknown_baselines = 0, ifNull(requests, 0) - toInt64(samples), NULL) AS sample_gap
+FROM daily FULL OUTER JOIN logs USING (day, operation, exec_mode, replayed, status_code)
+ORDER BY day DESC, operation, exec_mode, replayed, status_code
+SETTINGS join_use_nulls = 0;
+```
+
+A positive `sample_gap` flags fewer unique logs than histogram requests. A negative gap flags more logs, and a null gap means the baseline was incomplete. Check `missing_ids` and adjacent days before inferring loss because a midnight export can include completions from the previous day.

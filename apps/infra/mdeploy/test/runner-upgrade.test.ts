@@ -576,7 +576,7 @@ test('a host already serving the target still has its environment converged', ()
  * boot script, from the collector's own URL — and a stage that had no collector
  * when a host was created left it blank. `apps/runner/cmd/runner/main.go` guards
  * both the logger and the tracer on a non-empty endpoint, so such a host ships
- * no telemetry at all and, the boot script never running again, cannot be told.
+ * no telemetry until the running unit receives the endpoint.
  */
 test('a payload converges the collector endpoint as well as the address', () => {
   const payload = renderHostConvergence(

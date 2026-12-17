@@ -148,8 +148,8 @@ export function WelcomeAnalyticsConsent() {
         id="welcome-product-analytics"
         type="checkbox"
         checked={optedIn}
-        disabled={choice.saving || optedIn}
-        onChange={() => choice.save(true)}
+        disabled={choice.saving}
+        onChange={(event) => choice.save(event.target.checked)}
         className="mt-1 size-4 shrink-0 cursor-pointer accent-foreground"
       />
       <div>

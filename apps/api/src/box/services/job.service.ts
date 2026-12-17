@@ -13,7 +13,7 @@ import {
   ServiceUnavailableException,
 } from '@nestjs/common'
 import { JobConflictError } from '../errors/job-conflict.error'
-import { BoxConflictError } from '../errors/box-conflict.error'
+import { BoxConflictError, BoxJobSnapshotConflictError } from '../errors/box-conflict.error'
 import { InjectRepository } from '@nestjs/typeorm'
 import { Repository, LessThan, MoreThan, In, EntityManager } from 'typeorm'
 import { Box } from '../entities/box.entity'
@@ -30,6 +30,7 @@ import { JobStateHandlerService } from './job-state-handler.service'
 import { requiresVolumeMountOptions, VOLUME_MOUNT_OPTIONS_CAPABILITY } from '../utils/runner-volume-mount-options'
 import { propagation, context as otelContext, ROOT_CONTEXT } from '@opentelemetry/api'
 import { PaginatedList } from '../../common/interfaces/paginated-list.interface'
+import { DEFAULT_STALE_TIMEOUT_MINUTES, STALE_JOB_ERROR_REASON } from '../constants/box.constants'
 import { runnerJobQueueKey } from '../constants/runner-job-queue'
 import { startTimedOperation, WithInstrumentation } from '../../common/decorators/otel.decorator'
 import { jobStatusFlushConfig } from '../../config/configuration'
@@ -37,7 +38,6 @@ import { isUUID } from 'class-validator'
 
 const REDIS_BLOCKING_COMMAND_TIMEOUT_BUFFER_MS = 3_000
 
-const DEFAULT_STALE_TIMEOUT_MINUTES = 10
 export const JOB_STATUS_BATCH_MAX_WAIT_MS = 5
 export const JOB_STATUS_BATCH_MAX_SIZE = 32
 
@@ -250,7 +250,7 @@ export class JobService implements OnModuleDestroy {
         snapshot.updatedAt,
       ],
     )) as Job[]
-    if (rows.length !== 1) throw new BoxConflictError()
+    if (rows.length !== 1) throw new BoxJobSnapshotConflictError()
     // PostgreSQL stores microseconds while Date carries milliseconds. Monotonic
     // Box writes advance by at least 1ms, so the half-open range above identifies
     // the committed snapshot without losing versions to timestamp truncation.
@@ -375,6 +375,10 @@ export class JobService implements OnModuleDestroy {
       blockingClient = this.redis.duplicate({
         commandTimeout: maxTimeout * 1000 + REDIS_BLOCKING_COMMAND_TIMEOUT_BUFFER_MS,
         retryStrategy: () => null,
+        // BRPOP blocks this socket for up to maxTimeout; auto-pipelining does
+        // not exclude blocking commands, so any command queued behind a hung
+        // BRPOP would silently wait for it.
+        enableAutoPipelining: false,
       })
 
       // Wrap BRPOP in a promise that can be aborted
@@ -1061,11 +1065,7 @@ export class JobService implements OnModuleDestroy {
 
       for (const job of staleJobs) {
         try {
-          await this.updateJobStatus(
-            job.id,
-            JobStatus.FAILED,
-            `Job timed out - no update received for ${DEFAULT_STALE_TIMEOUT_MINUTES} minutes`,
-          )
+          await this.updateJobStatus(job.id, JobStatus.FAILED, STALE_JOB_ERROR_REASON)
 
           this.logger.warn(
             `Marked job ${job.id} (type: ${job.type}, resource: ${job.resourceType} ${job.resourceId}) as failed due to timeout`,

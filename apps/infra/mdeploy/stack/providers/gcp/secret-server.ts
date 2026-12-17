@@ -1,6 +1,7 @@
 import { identityFor, instanceFor } from 'naming'
 import type { Database } from '../../database.ts'
 import { publicHostsFor } from '../../hosts.ts'
+import { CLOUDRUN_EXECUTION_ENVIRONMENT } from './cloudrun.ts'
 import { containerEnvironment, secretIdOf } from './secret-env.ts'
 import { secretServerAlarms } from './alarms.ts'
 
@@ -116,6 +117,8 @@ export function deploySecretServer({
         deletionProtection: false,
         scaling: { minInstanceCount: 1 },
         template: {
+          // The runtime every Cloud Run service here declares; see `cloudrun.ts`.
+          executionEnvironment: CLOUDRUN_EXECUTION_ENVIRONMENT,
           serviceAccount: runtime.email,
           scaling: { maxInstanceCount: 2 },
           vpcAccess: { egress: 'PRIVATE_RANGES_ONLY', networkInterfaces: [{ subnetwork }] },

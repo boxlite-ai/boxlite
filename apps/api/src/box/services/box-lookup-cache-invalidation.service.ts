@@ -122,6 +122,9 @@ return 1
 @Injectable()
 export class BoxLookupCacheInvalidationService {
   private readonly logger = new Logger(BoxLookupCacheInvalidationService.name)
+  // Flipped off permanently on the first CROSSSLOT rejection: from then on this
+  // instance issues one DEL per key without trying the multi-key form again.
+  private multiKeyDelSupported = true
 
   constructor(
     private readonly dataSource: DataSource,
@@ -311,16 +314,46 @@ export class BoxLookupCacheInvalidationService {
     return Array.from(new Set([args.name, args.previousName].filter((name): name is string => Boolean(name?.trim()))))
   }
 
-  private remove(
+  private async remove(
     cacheIds: string[],
     successMessage: string,
     failureMessage: string,
     secretKeys: string[] = [],
   ): Promise<void> {
-    // One DEL per key through a pipeline: a multi-key DEL cannot name keys in
-    // different slots on Redis Cluster, and a pipeline keeps the whole batch at
-    // one round trip.
+    // A multi-key DEL names N keys in one command, so the server executes one
+    // command instead of N — what a saturated Redis queue actually feels. Redis
+    // Cluster rejects it with CROSSSLOT when the keys hash to different slots:
+    // the first such failure latches this instance back onto one DEL per key for
+    // the process lifetime, and every other failure just re-issues per key (DEL
+    // is idempotent), which also restores the per-key failure accounting below.
     const keys = cacheIds.map((cacheId) => `${TYPEORM_CACHE_KEY_PREFIX}${cacheId}`)
+    // Both attempts share one deadline: against a connected-but-silent Redis
+    // the multi-key DEL can burn the whole budget, and a fresh budget for the
+    // per-key fallback would double the wait this caller pays.
+    const deadline = Date.now() + REDIS_DEADLINE_MS
+    if (keys.length > 1 && this.multiKeyDelSupported) {
+      try {
+        const deleted = await this.bounded(this.redis.del(...keys), 'Box lookup cache invalidation DEL', deadline)
+        if (typeof deleted === 'number') {
+          this.logger.debug(successMessage)
+          return
+        }
+      } catch (error) {
+        if (error instanceof Error && /crossslot|split keyspace/i.test(error.message)) {
+          this.multiKeyDelSupported = false
+          this.logger.warn('multi-key DEL rejected by the server; latching per-key DEL for the process lifetime')
+        }
+      }
+    }
+    // bounded() limits the wait, but calling exec() already sends the batch.
+    if (Date.now() >= deadline) {
+      this.logger.warn(`${failureMessage}: Box lookup cache invalidation deadline expired before per-key DEL`)
+      return
+    }
+    // One DEL per key through a pipeline: the fallback for the multi-key DEL
+    // above (cluster slot rejection or command-level failures) and the
+    // only path when the latch is off. A pipeline keeps the whole batch at one
+    // round trip.
     const pipeline = this.redis.pipeline()
     for (const key of keys) {
       pipeline.del(key)
@@ -329,7 +362,7 @@ export class BoxLookupCacheInvalidationService {
     // command-level failure — a replica's READONLY, a NOPERM — rides the
     // tuples while the promise itself succeeds, and would otherwise log as a
     // success.
-    return this.bounded(pipeline.exec(), 'Box lookup cache invalidation pipeline')
+    return this.bounded(pipeline.exec(), 'Box lookup cache invalidation pipeline', deadline)
       .then((results) => {
         const failedKeys: string[] = []
         keys.forEach((key, index) => {
@@ -354,11 +387,17 @@ export class BoxLookupCacheInvalidationService {
   /** Race a Redis command against a local deadline. The deadline rejects the
    * wait, not the command — a timed-out DEL may still have committed
    * server-side, and a rejection that lands after the deadline won must not
-   * surface as an unhandled rejection. */
-  private bounded<T>(operation: Promise<T>, description: string): Promise<T> {
+   * surface as an unhandled rejection. Callers that retry through a fallback
+   * pass one `deadlineAt` for every attempt, so a slow first attempt cannot
+   * extend the caller's total wait. */
+  private bounded<T>(
+    operation: Promise<T>,
+    description: string,
+    deadlineAt = Date.now() + REDIS_DEADLINE_MS,
+  ): Promise<T> {
     let timer: ReturnType<typeof setTimeout> | undefined
     const deadline = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error(`${description} timed out`)), REDIS_DEADLINE_MS)
+      timer = setTimeout(() => reject(new Error(`${description} timed out`)), Math.max(deadlineAt - Date.now(), 0))
     })
     operation.catch(() => undefined)
     return Promise.race([operation, deadline]).finally(() => clearTimeout(timer))

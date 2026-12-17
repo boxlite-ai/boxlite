@@ -42,6 +42,8 @@ Use `--repo owner/name` to select GitHub explicitly; `--reviewers` accepts numer
 | CI identity | Workload Identity Federation, deployer and image publisher service accounts |
 | GitHub Environment | Provider/deployer/publisher variables |
 
+Before a build-to-release switch, the deployer needs [OS Policy Assignment Report Viewer](https://docs.cloud.google.com/iam/docs/roles-permissions/osconfig#osconfig.osPolicyAssignmentReportViewer) to read host compliance. For an existing stage, check the deployer’s roles and rerun bootstrap if that access is missing. A release retains the build grant until every host confirms startup.
+
 Bootstrap does not import application values or create Auth0 identities. Populate required
 [manifest](../../mstage.env.json) keys with mstage, including `OIDC_CLIENT_ID` and the `pulumi` group.
 Use [secret stdin or protected JSON input](../configuration.md#set-application-values).
@@ -71,6 +73,12 @@ Cloudflare credentials come from the encrypted `deploy` group.
 The API, collector, registry proxy and both Secret Server services set Service metadata `labels.stage`; the GKE Proxy cluster sets `resourceLabels.stage`.
 Both use the deployed stage, for example `dev`, so Backoffice can select matching resources.
 Apply these labels before enabling strict inventory filtering; unlabeled resources remain excluded until deployment and Cloud Asset indexing complete.
+
+Every Cloud Run service — the API and its worker, the collector, the registry proxy and both Secret Server roles — declares the second-generation execution environment (`EXECUTION_ENVIRONMENT_GEN2`), which gives the container a full Linux interface rather than the first generation's intercepted syscalls.
+Declaring it here keeps a value applied by hand with `gcloud run services update --execution-environment=gen2` from being replaced by the next deploy.
+The API and its worker also pin their per-instance concurrency to 80 (`maxInstanceRequestConcurrency`), instead of leaving Cloud Run to derive it from the requested CPU — eighty at a vCPU or more, one below — where sizing the container under a vCPU would silently serialize its traffic.
+The collector, registry proxy and Secret Server roles keep that platform default.
+Changing a declared value creates a new revision and restarts each service it applies to.
 
 ## Verify and recover
 

@@ -4,7 +4,9 @@
  */
 
 import { NotFoundException } from '@nestjs/common'
+import { boxApiFailure } from '../../../test/http-failure'
 import { RunnerController } from '../controllers/runner.controller'
+import type { BoxRepository } from '../repositories/box.repository'
 import { RunnerService } from './runner.service'
 import { RunnerState } from '../enums/runner-state.enum'
 
@@ -61,12 +63,12 @@ describe('RunnerService lookup caching', () => {
     expect(third).not.toBe(left)
   })
 
-  it('revalidates after the three-second local TTL', async () => {
+  it('revalidates after the five-second local TTL', async () => {
     const { service, runnerRepository } = makeService()
     const now = jest.spyOn(Date, 'now').mockReturnValue(1_000)
     try {
       await service.findOne('runner-1')
-      now.mockReturnValue(5_000)
+      now.mockReturnValue(7_000)
       await service.findOne('runner-1')
       expect(runnerRepository.findOne).toHaveBeenCalledTimes(2)
     } finally {
@@ -229,17 +231,17 @@ describe('RunnerService lookup caching', () => {
     expect(cached[0]).not.toBe(left[0])
   })
 
-  it('expires available-runner results after one second', async () => {
+  it('expires available-runner results after two seconds', async () => {
     const { service, runner, runnerRepository } = makeService()
     runnerRepository.find.mockResolvedValue([runner])
     const now = jest.spyOn(Date, 'now').mockReturnValue(1_000)
     try {
       await service.findAvailableRunners({})
-      now.mockReturnValue(1_999)
+      now.mockReturnValue(2_999)
       await service.findAvailableRunners({})
       expect(runnerRepository.find).toHaveBeenCalledTimes(1)
 
-      now.mockReturnValue(2_000)
+      now.mockReturnValue(3_000)
       await service.findAvailableRunners({})
       expect(runnerRepository.find).toHaveBeenCalledTimes(2)
     } finally {
@@ -297,7 +299,7 @@ describe('RunnerService scheduling status and the local lookup cache', () => {
   // The transactional findOne serves a fresh snapshot whose scheduling state is
   // the test's stand-in for database truth, so a stale local cache entry can
   // only be detected by reading through the transaction instead of the cache.
-  function makeCachingService() {
+  function makeCachingService(boxCount = 0) {
     const dbState = { unschedulable: false, draining: false }
     const makeRunner = () => ({
       id: 'runner-1',
@@ -325,7 +327,7 @@ describe('RunnerService scheduling status and the local lookup cache', () => {
     const service = new RunnerService(
       runnerRepository as any,
       {} as any,
-      { count: jest.fn().mockResolvedValue(0) } as any,
+      { count: async () => boxCount } as BoxRepository,
       {} as any,
       { getOrThrow: jest.fn().mockReturnValue(1) } as any,
       {} as any,
@@ -397,6 +399,15 @@ describe('RunnerService scheduling status and the local lookup cache', () => {
     await expect(service.remove('runner-1')).resolves.toBeUndefined()
   })
 
+  it('reports attached Boxes as a Runner state conflict', async () => {
+    const { service, dbState } = makeCachingService(1)
+    dbState.unschedulable = true
+    expect(await boxApiFailure(service.remove('runner-1'))).toMatchObject({
+      status: 428,
+      response: { code: 'invalid_state' },
+    })
+  })
+
   // The delete precondition must read the database, not the three-second L1:
   // another replica's unschedulable write within that window is invisible to
   // the cache, and deleting on the stale answer would break the safety rule.
@@ -411,8 +422,9 @@ describe('RunnerService scheduling status and the local lookup cache', () => {
     })
     dbState.unschedulable = false
 
-    await expect(service.remove('runner-1')).rejects.toMatchObject({
+    expect(await boxApiFailure(service.remove('runner-1'))).toMatchObject({
       status: 428,
+      response: { code: 'invalid_state' },
     })
     expect(runnerRepository.findOne).toHaveBeenCalledTimes(1)
   })
@@ -460,8 +472,12 @@ describe('RunnerService heartbeat candidate-cache invalidation', () => {
     await service.findAvailableRunners({})
 
     expect(runnerRepository.find).toHaveBeenCalledTimes(1)
-    // Each heartbeat still refreshes the per-runner lookup layer.
-    expect(runnerRepository.findOne).toHaveBeenCalledTimes(2)
+    // Identical healthy heartbeats leave the selection snapshot alone: the
+    // candidate query runs once for the whole flow. The first heartbeat reads
+    // the write-through-warm lookup layer locally; its own write invalidates
+    // that layer, so the second heartbeat re-reads exactly once and the layer
+    // ends invalidated (the next read must see the post-write row).
+    expect(runnerRepository.findOne).toHaveBeenCalledTimes(1)
   })
 
   it('clears the candidates when a heartbeat changes a selection field', async () => {

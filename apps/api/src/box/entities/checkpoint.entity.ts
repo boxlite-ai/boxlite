@@ -49,6 +49,7 @@ export interface CheckpointArchive {
 
 @Entity('checkpoint')
 @Check('checkpoint_state_check', `"state" IN ('creating','ready','failed','deleting')`)
+@Index('checkpoint_creating_job_idx', ['activeJobId'], { where: `"state" = 'creating'` })
 @Check('checkpoint_kind_check', `"kind" IN ('disk','full')`)
 @Check('checkpoint_memory_size_bytes_check', `"memorySizeBytes" IS NULL OR "memorySizeBytes" >= 0`)
 @Index('checkpoint_org_name_key', ['organizationId', 'name'], { unique: true })

@@ -1356,6 +1356,14 @@ enum BoxliteErrorCode boxlite_copy_in_write(struct CBoxCopyInStream *stream,
                                             size_t len,
                                             CBoxliteError *out_error);
 
+// Cancel the guest copy and wake writers waiting for space in its queue.
+//
+// # Safety
+//
+// The stream must remain live for this call. Cancellation may run during
+// write, close or abort. Free the stream after all those calls return.
+void boxlite_copy_in_cancel(const struct CBoxCopyInStream *stream);
+
 // Close the copy-in stream, signalling EOF to the guest. Idempotent.
 enum BoxliteErrorCode boxlite_copy_in_close(struct CBoxCopyInStream *stream,
                                             CBoxliteError *out_error);

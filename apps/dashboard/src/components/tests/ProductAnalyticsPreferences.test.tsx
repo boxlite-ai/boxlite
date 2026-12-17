@@ -6,7 +6,11 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter, Link } from 'react-router-dom'
 import { getByRole, queryByRole } from '@testing-library/dom'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { ProductAnalyticsProvider, ProductAnalyticsSettings } from '../ProductAnalyticsPreferences'
+import {
+  ProductAnalyticsProvider,
+  ProductAnalyticsSettings,
+  WelcomeAnalyticsConsent,
+} from '../ProductAnalyticsPreferences'
 import { captureSignupEntry, clearSignupSource } from '@/lib/signup-attribution'
 import { recordConsoleTabSelection } from '@/hooks/useConsoleAnalytics'
 import { BOX_TEMPLATES } from '@/lib/quickstart/box-templates'
@@ -41,6 +45,7 @@ async function mount(path = '/dashboard/boxes?secret=raw-query') {
         <MemoryRouter initialEntries={[path]}>
           <ProductAnalyticsProvider>
             <ProductAnalyticsSettings />
+            <WelcomeAnalyticsConsent />
             <button data-console-action="new_box">Private project name</button>
             <button data-console-action="quickstart_template_selected" data-console-selection="pgvector">
               Select pgvector
@@ -174,6 +179,24 @@ it('keeps analytics off if a user continues without granting consent', async () 
   await click('Open private box', 'link')
   expect(http.put).not.toHaveBeenCalled()
   expect(http.post).not.toHaveBeenCalled()
+})
+it('lets the welcome checkbox withdraw the grant it just saved', async () => {
+  await mount()
+  const welcome = () => getByRole<HTMLInputElement>(host, 'checkbox', { name: /Share Console\/Feature usage/ })
+  const toggle = async () => {
+    await act(async () => {
+      welcome().click()
+      await pause()
+    })
+    await act(pause)
+  }
+  await toggle()
+  expect(http.put).toHaveBeenLastCalledWith('/analytics/consent', { allowed: true, version: analyticsNoticeVersion })
+  expect(welcome().checked).toBe(true)
+  await toggle()
+  expect(http.put).toHaveBeenLastCalledWith('/analytics/consent', { allowed: false, version: analyticsNoticeVersion })
+  expect(welcome().checked).toBe(false)
+  expect(getByRole(host, 'switch', { name: 'Product analytics' }).getAttribute('aria-checked')).toBe('false')
 })
 it('honors an existing grant on the first admitted view and skips failed preference reads', async () => {
   allowed = true

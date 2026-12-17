@@ -1,8 +1,10 @@
 import type { Cloud } from 'mstage/config'
 import type { Intent } from './deploy.ts'
 import { runnerFleetFrom } from './stack-env.ts'
-import { runnerPolicyBatches } from '../stack/runners.ts'
-import { runnerLabelValue } from '../stack/providers/gcp/runners.ts'
+import { runnerSelectorFromIdentity, type RunnerBinarySelector } from '../stack/runner-binary.ts'
+import { runnerDataDiskNameFor, runnerPolicyBatches } from '../stack/runners.ts'
+import { grantUrn, runnerInstances } from '../stack/providers/gcp/runner-startup.ts'
+import { DATA_DISK_DEVICE, runnerLabelValue } from '../stack/providers/gcp/runners.ts'
 
 export type Components = 'api+runner' | 'api' | 'runner'
 
@@ -31,9 +33,15 @@ export type DeployedResource = {
   urn: string
   type: string
   delete?: boolean
+  dependencies?: string[]
+  outputs?: { name?: string; location?: string; revisionId?: string }
   inputs?: {
+    attachedDisks?: unknown
+    metadata?: unknown
+    metadataStartupScript?: unknown
     zone?: string
     location?: string
+    description?: string
     labels?: Record<string, string>
     instanceFilter?: {
       all?: boolean
@@ -44,87 +52,152 @@ export type DeployedResource = {
   }
 }
 
+type ScopedStage = {
+  app: string
+  stage: string
+  resources: DeployedResource[]
+  environment: NodeJS.ProcessEnv
+}
+
 const API = 'gcp:cloudrunv2/service:Service'
 const POLICY = 'gcp:osconfig/osPolicyAssignment:OsPolicyAssignment'
 const INSTANCE = 'gcp:compute/instance:Instance'
 const labelsKey = (labels: Record<string, string> = {}) => JSON.stringify(Object.entries(labels).sort())
 
-/** Require an existing workload; permission patterns also cover grants first declared by this update. */
-export const componentTargets = ({
-  components,
-  app,
-  stage,
-  resources,
-  environment,
-}: {
-  components: Exclude<Components, 'api+runner'>
-  app: string
-  stage: string
-  resources: DeployedResource[]
-  environment: NodeJS.ProcessEnv
-}): string[] => {
+const fullDeployment = (components: Components) =>
+  new Error(`${components} resources or fleet do not match the existing stage; run a full --components api+runner deployment first`)
+
+/** Use the same VM-to-slot mapping for policy membership and the disk identity published at boot. */
+export function runnerInventory({ app, stage, environment, resources }: ScopedStage) {
+  const prefix = `urn:pulumi:${stage}::${app}::${INSTANCE}::`
+  const fleet = runnerFleetFrom({ app, stage, environment })
+  const slots = new Map(fleet.map(slot => [prefix + slot.resourceName, slot]))
+  return { app, stage, slots, instances: runnerInstances(app, stage, resources) }
+}
+
+function verifyDataDisk({ urn, inputs }: DeployedResource, project: string, name: string) {
+  const disks = inputs?.attachedDisks
+  const matches = Array.isArray(disks) ? disks.filter(disk => disk?.deviceName === DATA_DISK_DEVICE) : []
+  if (matches.length !== 1) {
+    throw new Error(`${urn} needs exactly one ${DATA_DISK_DEVICE} attachment. Verify the mount and migrate the VM if needed.`)
+  }
+
+  // Pulumi writes a relative disk ID. A provider refresh can record the Compute v1 selfLink.
+  const zone = inputs?.zone
+  if (typeof zone !== 'string' || !/^[a-z0-9-]+$/.test(zone)) throw new Error(`Missing or invalid VM zone for ${urn}`)
+  const expected = `projects/${project}/zones/${zone}/disks/${name}`
+  const sources = [
+    expected,
+    `https://www.googleapis.com/compute/v1/${expected}`,
+    `https://compute.googleapis.com/compute/v1/${expected}`,
+  ]
+  if (!sources.includes(matches[0].source)) {
+    throw new Error(`${urn} requires ${DATA_DISK_DEVICE} to point to ${expected}. Verify the attachment and migrate data before retrying.`)
+  }
+}
+
+/** Installer-only updates keep the recorded mount and resize configuration. */
+export function runnerStartupPlan(
+  { app, stage, slots, instances }: ReturnType<typeof runnerInventory>,
+  script: { project: string } | 'installer-only',
+) {
+  const legacy: string[] = []
+  let hasExisting = false
+  for (const vm of instances) {
+    const slot = slots.get(vm.urn)
+    if (!slot) continue
+    hasExisting = true
+    if (script !== 'installer-only') {
+      verifyDataDisk(vm, script.project, runnerDataDiskNameFor({ app, stage, host: slot.nameTag }))
+    }
+    if (vm.inputs?.metadataStartupScript !== undefined) legacy.push(vm.urn)
+  }
+  return { legacy: legacy.sort(), desiredVMs: [...slots.keys()].sort(), hasExisting }
+}
+
+/** Resolve membership independently of artifact identity so a partial policy rollout can be retried. */
+export function readRunnerState(input: ScopedStage) {
+  const { app, stage, resources } = input
   const prefix = `urn:pulumi:${stage}::${app}::`
-  const existing = (type: string, name: string) =>
-    resources.find(
-      (resource) => !resource.delete && resource.type === type && resource.urn === `${prefix}${type}::${name}`,
-    )
-  const fullDeployment = () =>
-    new Error(
-      `${components} resources or fleet do not match the existing stage; run a full --components api+runner deployment first`,
-    )
+  const inventory = runnerInventory(input)
+  const { slots, instances } = inventory
+  if (instances.length !== slots.size) throw fullDeployment('runner')
+  const byUrn = new Map(instances.map(vm => [vm.urn, vm]))
+  const hosts = Array.from(slots, ([urn, slot]) => {
+    const vm = byUrn.get(urn)
+    const labels = labelsKey({ 'boxlite-runner': runnerLabelValue(slot.controlPlaneRunnerName), 'boxlite-stage': stage })
+    if (!vm?.inputs?.zone || labelsKey(vm.inputs.labels) !== labels) throw fullDeployment('runner')
+    return { zone: vm.inputs.zone, labels, name: slot.nameTag }
+  })
+
+  const base = `${prefix}${POLICY}::RunnerBinary`
+  const recorded = resources.filter(({ urn, type, delete: removed }) =>
+    !removed && type === POLICY && (urn === base || urn === base + 'Fleet' || urn.startsWith(base + 'Fleet-')),
+  )
+  const batches = runnerPolicyBatches({ app, stage }, hosts, host => host.zone)
+  if (recorded.length !== batches.length) throw fullDeployment('runner')
+  const policies = batches.map(batch => {
+    const policy = recorded.find(r => r.urn === `${prefix}${POLICY}::${batch.resourceName}`)
+    const filter = policy?.inputs?.instanceFilter
+    const expected = batch.hosts.map(host => host.labels).sort()
+    const actual = filter?.inclusionLabels?.map(entry => labelsKey(entry.labels)).sort()
+    if (!policy || policy.inputs?.location !== batch.zone || filter?.all || filter?.exclusionLabels?.length ||
+        filter?.inventories?.length || JSON.stringify(actual) !== JSON.stringify(expected)) {
+      throw fullDeployment('runner')
+    }
+    return policy
+  })
+  const grant = grantUrn(app, stage)
+  return {
+    ...inventory, policies, grant, batches,
+    hasGrant: resources.some(r => !r.delete && r.urn === grant),
+    // A release-to-build transition may create the grant for the first time.
+    policyTargets: [...policies.map(p => p.urn), grant + '*'],
+    bootTargets: [...instances.map(vm => vm.urn).sort(), grant + '*'],
+  }
+}
+
+type RunnerState = ReturnType<typeof readRunnerState>
+
+export function componentTargets(input: ScopedStage & { components: Exclude<Components, 'api+runner'> }): string[] {
+  const { components, app, stage, resources } = input
   switch (components) {
     case 'api': {
-      const api = existing(API, 'Api')
-      const worker = existing(API, 'CloudAppWorker')
-      if (!api || !worker) throw fullDeployment()
-      return [api.urn, worker.urn, `${prefix}gcp:secretmanager/secretIamMember:SecretIamMember::ApiSecretAccess-*`]
-    }
-    case 'runner': {
-      const fleet = runnerFleetFrom({ environment, app, stage })
-      const instances = resources.filter(
-        (resource) =>
-          !resource.delete &&
-          resource.type === INSTANCE &&
-          resource.urn.startsWith(`${prefix}${INSTANCE}::`) &&
-          /^Runner(?:-runner-[0-9]+)?$/.test(resource.urn.split('::').at(-1)!),
-      )
-      if (instances.length !== fleet.length) throw fullDeployment()
-      for (const slot of fleet) {
-        const instance = existing(INSTANCE, slot.resourceName)
-        if (
-          !instance?.inputs?.zone ||
-          labelsKey(instance.inputs?.labels) !==
-            labelsKey({ 'boxlite-runner': runnerLabelValue(slot.controlPlaneRunnerName), 'boxlite-stage': stage })
-        )
-          throw fullDeployment()
+      const prefix = `urn:pulumi:${stage}::${app}::`
+      const targets = ['Api', 'CloudAppWorker'].map(name => `${prefix}${API}::${name}`)
+      if (targets.some(urn => !resources.some(r => !r.delete && r.type === API && r.urn === urn))) {
+        throw fullDeployment('api')
       }
-      const batches = runnerPolicyBatches({ app, stage }, fleet, slot => existing(INSTANCE, slot.resourceName)!.inputs!.zone!)
-      const targets = batches.map((batch) => {
-        const policy = existing(POLICY, batch.resourceName)
-        const filter = policy?.inputs?.instanceFilter
-        const expected = batch.hosts
-          .map((slot) =>
-            labelsKey({ 'boxlite-runner': runnerLabelValue(slot.controlPlaneRunnerName), 'boxlite-stage': stage }),
-          )
-          .sort()
-        const recorded = filter?.inclusionLabels?.map(({ labels }) => labelsKey(labels)).sort()
-        if (
-          !policy ||
-          policy.inputs?.location !== batch.zone ||
-          filter?.all ||
-          filter?.exclusionLabels?.length ||
-          filter?.inventories?.length ||
-          JSON.stringify(recorded) !== JSON.stringify(expected)
-        )
-          throw fullDeployment()
-        return policy.urn
-      })
-      // A release-to-build transition needs this grant even when it was absent from the old state.
-      return [...targets, `${prefix}gcp:storage/bucketIAMMember:BucketIAMMember::RunnerArtifactsRead*`]
+      return [...targets, `${prefix}gcp:secretmanager/secretIamMember:SecretIamMember::ApiSecretAccess-*`]
     }
+    case 'runner':
+      return readRunnerState(input).policyTargets
     default: {
       const unsupported: never = components
       throw new Error(`Unsupported deployment component: ${unsupported}`)
     }
   }
+}
+
+export type LookupPolicyRevision = (name: string, location: string) => string
+
+/** Check for OS Config changes made outside the stage stack. */
+export function verifyRunnerPolicyRevisions({ policies }: RunnerState, lookup: LookupPolicyRevision): void {
+  for (const policy of policies) {
+    const { name, location, revisionId } = policy.outputs ?? {}
+    if (!name || !location || !revisionId || lookup(name, location) !== revisionId) {
+      throw new Error(`Cannot confirm the live OS Config revision for ${policy.urn}; reconcile the policy before publishing Runner boot metadata`)
+    }
+  }
+}
+
+export function installedRunnerSelector({ policies, hasGrant }: RunnerState): RunnerBinarySelector {
+  const descriptions = new Set(policies.map(policy => policy.inputs?.description))
+  const [description] = descriptions
+  const identity = typeof description === 'string' && /^BoxLite runner binary (\S+)$/.exec(description)?.[1]
+  const selector = identity && runnerSelectorFromIdentity(identity)
+  if (descriptions.size !== 1 || !selector || (selector.kind === 'build' && !hasGrant)) {
+    throw new Error('Cannot establish the installed Runner artifact and its read grant; use --components api+runner')
+  }
+  return selector
 }

@@ -6,10 +6,12 @@
 Name | Type | Description | Notes
 ------------ | ------------- | ------------- | -------------
 **turnstile** | [**TurnstileConfig**](TurnstileConfig.md) |  | [optional] [default to undefined]
+**legal** | [**LegalConfig**](LegalConfig.md) |  | [optional] [default to undefined]
 **version** | **string** | BoxLite version | [default to undefined]
 **posthog** | [**PosthogConfig**](PosthogConfig.md) | PostHog configuration | [optional] [default to undefined]
 **oidc** | [**OidcConfig**](OidcConfig.md) | OIDC configuration | [default to undefined]
 **linkedAccountsEnabled** | **boolean** | Whether linked accounts are enabled | [default to undefined]
+**webhooksEnabled** | **boolean** | Whether webhooks are enabled on this deployment | [optional] [default to undefined]
 **announcements** | [**{ [key: string]: Announcement; }**](Announcement.md) | System announcements | [default to undefined]
 **pylonAppId** | **string** | Pylon application ID | [optional] [default to undefined]
 **proxyTemplateUrl** | **string** | Proxy template URL | [default to undefined]
@@ -27,10 +29,12 @@ import { BoxliteConfiguration } from './api';
 
 const instance: BoxliteConfiguration = {
     turnstile,
+    legal,
     version,
     posthog,
     oidc,
     linkedAccountsEnabled,
+    webhooksEnabled,
     announcements,
     pylonAppId,
     proxyTemplateUrl,

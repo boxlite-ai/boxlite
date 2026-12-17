@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	boxlite "github.com/boxlite-ai/boxlite/sdks/go"
+	managed "github.com/boxlite-ai/runner/pkg/boxlite"
 	"github.com/boxlite-ai/runner/pkg/runner"
 	"github.com/gin-gonic/gin"
 )
@@ -38,6 +39,11 @@ func (lookup agentBoxLookup) resolve(ctx context.Context, boxID, agentID string)
 	box, err := lookup(ctx, boxID)
 	if err != nil {
 		return nil, nil, err
+	}
+	if managed.IsCodexAgent(agentID) {
+		if err := managed.PrepareCodex(ctx, box); err != nil {
+			return nil, nil, err
+		}
 	}
 	agent, err := box.Agents().Get(ctx, agentID)
 	if err != nil {

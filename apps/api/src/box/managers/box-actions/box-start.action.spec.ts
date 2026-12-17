@@ -68,7 +68,7 @@ describe('BoxStartAction.handleRunnerBoxStoppedStateOnDesiredStateStart', () => 
       assertFilestoreVolumeSupport: jest.fn(async () => undefined),
     })
 
-    await action.run(box, lockCode)
+    await action.run(box, { lockCode })
 
     expect(organizationService.findOne).toHaveBeenCalledWith(box.organizationId, true)
   })
@@ -84,13 +84,13 @@ describe('BoxStartAction.handleRunnerBoxStoppedStateOnDesiredStateStart', () => 
     const startBox = jest.fn(async (_boxId: string, _token: string, _metadata: Record<string, string>) => undefined)
     const { box, lockCode, action, update } = stoppedFilestoreFixture({ assertFilestoreVolumeSupport, startBox })
 
-    await expect((action as BoxAction).run(box, lockCode)).resolves.toBe(DONT_SYNC_AGAIN)
+    await expect((action as BoxAction).run(box, { lockCode })).resolves.toBe(DONT_SYNC_AGAIN)
     expect(assertFilestoreVolumeSupport).toHaveBeenCalledWith(expect.objectContaining({ id: box.id }))
     expect(startBox).not.toHaveBeenCalled()
     expect(update).not.toHaveBeenCalled()
     expect(box.state).toBe(BoxState.STOPPED)
 
-    await expect((action as BoxAction).run(box, lockCode)).resolves.toBe(SYNC_AGAIN)
+    await expect((action as BoxAction).run(box, { lockCode })).resolves.toBe(SYNC_AGAIN)
     expect(startBox).toHaveBeenCalledTimes(1)
     expect(update).toHaveBeenCalledWith(
       box.id,
@@ -105,7 +105,7 @@ describe('BoxStartAction.handleRunnerBoxStoppedStateOnDesiredStateStart', () => 
     ;(adapter as any).boxApiClient = { start }
     const { box, lockCode, action } = stoppedFilestoreFixture(adapter)
 
-    await expect((action as BoxAction).run(box, lockCode)).rejects.toThrow(/requires a v2 runner/)
+    await expect((action as BoxAction).run(box, { lockCode })).rejects.toThrow(/requires a v2 runner/)
     expect(start).not.toHaveBeenCalled()
   })
 
@@ -119,12 +119,12 @@ describe('BoxStartAction.handleRunnerBoxStoppedStateOnDesiredStateStart', () => 
       .mockRejectedValueOnce(new ServiceUnavailableException('temporary GCP outage'))
       .mockResolvedValueOnce({ server: '10.0.0.9', export: '/vol2' })
 
-    await expect((action as BoxAction).run(box, lockCode)).resolves.toBe(DONT_SYNC_AGAIN)
+    await expect((action as BoxAction).run(box, { lockCode })).resolves.toBe(DONT_SYNC_AGAIN)
     expect(startBox).not.toHaveBeenCalled()
     expect(update).not.toHaveBeenCalled()
     expect(box.state).toBe(BoxState.STOPPED)
 
-    await expect((action as BoxAction).run(box, lockCode)).resolves.toBe(SYNC_AGAIN)
+    await expect((action as BoxAction).run(box, { lockCode })).resolves.toBe(SYNC_AGAIN)
     expect(startBox).toHaveBeenCalledTimes(1)
     expect(update).toHaveBeenCalledWith(
       box.id,
@@ -192,11 +192,11 @@ describe('BoxStartAction.handleRunnerBoxStoppedStateOnDesiredStateStart', () => 
       {} as any,
     )
 
-    const result = await (action as BoxAction).run(box, lockCode)
+    const result = await (action as BoxAction).run(box, { lockCode })
 
     // The action started the box on its OWN runner, not a different one.
     expect(runnerUsedForStart?.id).toBe(ownRunnerId)
-    expect(startBox).toHaveBeenCalledWith(box.id, box.authToken, expect.any(Object))
+    expect(startBox).toHaveBeenCalledWith(box.id, box.authToken, expect.any(Object), box)
     // findOneOrFail was only ever asked about the box's own runner.
     for (const call of runnerService.findOneOrFail.mock.calls) {
       expect(call[0]).toBe(ownRunnerId)
@@ -279,7 +279,7 @@ describe('BoxStartAction.handleRunnerBoxStoppedStateOnDesiredStateStart', () => 
     }
     Object.assign(action, { filestoreInstanceResolver })
 
-    await (action as BoxAction).run(box, lockCode)
+    await (action as BoxAction).run(box, { lockCode })
 
     expect(filestoreInstanceResolver.resolve).toHaveBeenCalledWith('ml-scratch', 'configured')
     const metadata = startBox.mock.calls[0][2] as { volumes: string }
@@ -328,7 +328,7 @@ describe('BoxStartAction.handleRunnerBoxStoppedStateOnDesiredStateStart', () => 
       {} as any,
     )
 
-    await (action as BoxAction).run(box, new LockCode('lock-legacy-subpath'))
+    await (action as BoxAction).run(box, { lockCode: new LockCode('lock-legacy-subpath') })
 
     const metadata = startBox.mock.calls[0][2] as { volumes: string }
     const volumes = JSON.parse(metadata.volumes)
@@ -370,7 +370,7 @@ describe('BoxStartAction.handleRunnerBoxStoppedStateOnDesiredStateStart', () => 
       {} as any,
     )
 
-    await (action as BoxAction).run(box, new LockCode('lock-readonly-stale-row'))
+    await (action as BoxAction).run(box, { lockCode: new LockCode('lock-readonly-stale-row') })
 
     // The live probe decides: a supported probe must not condemn the box to
     // ERROR just because the stored row has not heartbeated the capability.
@@ -395,14 +395,14 @@ describe('BoxStartAction.handleRunnerBoxStoppedStateOnDesiredStateStart', () => 
     const startBox = jest.fn(async () => undefined)
     const runnerInfo = jest.fn(async () => ({ capabilities: [] }))
     const lockCode = new LockCode('lock-readonly-unsupported')
-    const update = jest.fn(async (_id: string, opts: { updateData: Partial<Box> }) => {
-      Object.assign(box, opts.updateData)
-      return box
-    })
+    const updateWhere = jest.fn(async (_id: string, opts: { updateData: Partial<Box> }) => ({
+      ...box,
+      ...opts.updateData,
+    }))
     const action = new BoxStartAction(
       { findOneOrFail: jest.fn(async () => ({ id: ownRunnerId, state: RunnerState.READY, capabilities: [] })) } as any,
       { create: jest.fn(async () => ({ startBox, runnerInfo })) } as any,
-      { update } as any,
+      { updateWhere } as any,
       { findOne: jest.fn(async () => ({ boxMetadata: {} })) } as any,
       { getOrThrow: () => 1 } as any,
       { getCode: jest.fn(async () => lockCode) } as any,
@@ -411,10 +411,10 @@ describe('BoxStartAction.handleRunnerBoxStoppedStateOnDesiredStateStart', () => 
       {} as any,
     )
 
-    await expect((action as BoxAction).run(box, lockCode)).resolves.toBe(DONT_SYNC_AGAIN)
+    await expect((action as BoxAction).run(box, { lockCode })).resolves.toBe(DONT_SYNC_AGAIN)
     expect(startBox).not.toHaveBeenCalled()
     expect(box.state).toBe(BoxState.ERROR)
-    expect(update.mock.calls[0][1].updateData.errorReason).toContain('VOLUME_MOUNT_OPTIONS_UNSUPPORTED')
+    expect(updateWhere.mock.calls[0][1].updateData.errorReason).toContain('VOLUME_MOUNT_OPTIONS_UNSUPPORTED')
   })
 
   it('keeps a read-only restart retryable when the v2 capability report is stale', async () => {
@@ -451,7 +451,7 @@ describe('BoxStartAction.handleRunnerBoxStoppedStateOnDesiredStateStart', () => 
       {} as any,
     )
 
-    await expect((action as BoxAction).run(box, lockCode)).resolves.toBe(DONT_SYNC_AGAIN)
+    await expect((action as BoxAction).run(box, { lockCode })).resolves.toBe(DONT_SYNC_AGAIN)
     expect(startBox).not.toHaveBeenCalled()
     expect(update).not.toHaveBeenCalled()
     expect(box.state).toBe(BoxState.STOPPED)
@@ -493,7 +493,7 @@ describe('BoxStartAction.handleRunnerBoxStoppedStateOnDesiredStateStart', () => 
       {} as any,
     )
 
-    await expect((action as BoxAction).run(box, lockCode)).resolves.toBe(DONT_SYNC_AGAIN)
+    await expect((action as BoxAction).run(box, { lockCode })).resolves.toBe(DONT_SYNC_AGAIN)
     expect(startBox).not.toHaveBeenCalled()
     expect(update).not.toHaveBeenCalled()
     expect(box.state).toBe(BoxState.STOPPED)
@@ -511,9 +511,9 @@ describe('BoxStartAction.handleRunnerBoxStoppedStateOnDesiredStateStart', () => 
     const lockCode = new LockCode('lock-2')
     const updatedFields: Partial<Box>[] = []
     const boxRepository = {
-      update: jest.fn(async (_id: string, opts: { updateData: Partial<Box> }) => {
+      updateWhere: jest.fn(async (_id: string, opts: { updateData: Partial<Box> }) => {
         updatedFields.push(opts.updateData)
-        return box
+        return { ...box, ...opts.updateData }
       }),
     }
     const redisLockProvider = { getCode: jest.fn(async () => lockCode) }
@@ -534,7 +534,7 @@ describe('BoxStartAction.handleRunnerBoxStoppedStateOnDesiredStateStart', () => 
       {} as any,
     )
 
-    await (action as BoxAction).run(box, lockCode)
+    await (action as BoxAction).run(box, { lockCode })
 
     // No runner lookup or adapter creation: there is no runner to recover onto.
     expect(runnerService.findOneOrFail).not.toHaveBeenCalled()
@@ -575,7 +575,7 @@ describe('BoxStartAction.handleRunnerBoxUnknownStateOnDesiredStateStart', () => 
       { resolve: jest.fn().mockResolvedValue({ server: '10.0.0.9', export: '/vol2' }) } as any,
     )
 
-    await (action as BoxAction).run(box, lockCode)
+    await (action as BoxAction).run(box, { lockCode })
 
     const [dispatchBox, , metadata] = createBox.mock.calls[0]
     const refreshed = { instance: 'ml-scratch', server: '10.0.0.9', export: '/vol2' }
@@ -584,7 +584,7 @@ describe('BoxStartAction.handleRunnerBoxUnknownStateOnDesiredStateStart', () => 
     expect(box.volumes[0].filestore.server).toBe('10.0.0.7')
   })
 
-  it('boots an unknown box via runnerAdapter.createBox and moves it to CREATING', async () => {
+  function createFixture(apiVersion: '0' | '2') {
     const runnerId = 'runner-boot-1'
 
     const box = new Box('region-1', 'fresh-box')
@@ -594,7 +594,7 @@ describe('BoxStartAction.handleRunnerBoxUnknownStateOnDesiredStateStart', () => 
     box.desiredState = BoxDesiredState.STARTED
     box.pending = true
 
-    const runner = { id: runnerId, state: RunnerState.READY } as Runner
+    const runner = { id: runnerId, state: RunnerState.READY, apiVersion } as Runner
     const runnerService = { findOneOrFail: jest.fn(async () => runner) }
 
     const createBox = jest.fn(async () => undefined)
@@ -626,11 +626,35 @@ describe('BoxStartAction.handleRunnerBoxUnknownStateOnDesiredStateStart', () => 
       {} as any,
     )
 
-    const result = await (action as BoxAction).run(box, lockCode)
+    return { action, box, lockCode, createBox, updatedFields, boxRepository, redisLockProvider }
+  }
 
+  it('boots an unknown box via runnerAdapter.createBox and moves it to CREATING', async () => {
+    const { action, box, lockCode, createBox, updatedFields } = createFixture('2')
+    const result = await action.run(box, { lockCode })
     expect(createBox).toHaveBeenCalledWith(box, 'boxlite/base', expect.any(Object), false)
     expect(result).toBe(SYNC_AGAIN)
     expect(updatedFields.some((u) => u.state === BoxState.CREATING)).toBe(true)
+  })
+
+  it('does not write CREATING if the lock changed owners during reconnect', async () => {
+    const { action, box, lockCode, createBox, boxRepository, redisLockProvider } = createFixture('2')
+    redisLockProvider.getCode.mockResolvedValue(new LockCode('new-owner'))
+    await action.run(box, { lockCode }, true)
+    expect(createBox).toHaveBeenCalledTimes(1)
+    expect(boxRepository.update).not.toHaveBeenCalled()
+  })
+
+  it.each(['0', '2'] as const)('propagates a terminal lock read failure on v%s', async (version) => {
+    const { action, box, lockCode, redisLockProvider } = createFixture(version)
+    redisLockProvider.getCode.mockRejectedValue(new Error('lock read failed'))
+    await expect(action.run(box, { lockCode })).rejects.toThrow('lock read failed')
+  })
+
+  it('propagates a CREATING write failure after a successful lock check', async () => {
+    const { action, box, lockCode, boxRepository } = createFixture('2')
+    boxRepository.update.mockRejectedValue(new Error('write failed'))
+    await expect(action.run(box, { lockCode })).rejects.toThrow('write failed')
   })
 
   it('moves an unknown box with no image to ERROR without calling createBox', async () => {
@@ -651,9 +675,9 @@ describe('BoxStartAction.handleRunnerBoxUnknownStateOnDesiredStateStart', () => 
     const lockCode = new LockCode('lock-boot-2')
     const updatedFields: Partial<Box>[] = []
     const boxRepository = {
-      update: jest.fn(async (_id: string, opts: { updateData: Partial<Box> }) => {
+      updateWhere: jest.fn(async (_id: string, opts: { updateData: Partial<Box> }) => {
         updatedFields.push(opts.updateData)
-        return box
+        return { ...box, ...opts.updateData }
       }),
     }
     const redisLockProvider = { getCode: jest.fn(async () => lockCode) }
@@ -674,7 +698,7 @@ describe('BoxStartAction.handleRunnerBoxUnknownStateOnDesiredStateStart', () => 
       {} as any,
     )
 
-    await (action as BoxAction).run(box, lockCode)
+    await (action as BoxAction).run(box, { lockCode })
 
     expect(createBox).not.toHaveBeenCalled()
     expect(updatedFields.some((u) => u.state === BoxState.ERROR)).toBe(true)
@@ -711,7 +735,7 @@ describe('BoxStartAction image dispatch', () => {
       {} as any,
     )
 
-    await (action as BoxAction).run(box, lockCode)
+    await (action as BoxAction).run(box, { lockCode })
     return { box, createBox, curatedImagePins }
   }
 

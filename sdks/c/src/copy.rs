@@ -9,7 +9,7 @@ use boxlite::litebox::copy::CopyOptions;
 use boxlite::{BoxByteStream, BoxliteError};
 use futures::StreamExt;
 use tokio::runtime::Runtime as TokioRuntime;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::box_handle::BoxHandle;
 use crate::error::{BoxliteErrorCode, FFIError, error_to_code, null_pointer_error, write_error};
@@ -163,7 +163,46 @@ unsafe fn box_copy_out(
 /// mid-transfer source failure into a terminal error the guest can refuse.
 pub struct CBoxCopyInStream {
     tx: Option<mpsc::Sender<io::Result<Vec<u8>>>>,
+    cancel: watch::Sender<bool>,
     tokio_rt: Arc<TokioRuntime>,
+}
+
+/// Send a copy-in stream item or return `false` immediately when cancelled/stopped.
+fn send_copy_in_item(
+    tokio_rt: &TokioRuntime,
+    cancel: &watch::Sender<bool>,
+    tx: &mpsc::Sender<io::Result<Vec<u8>>>,
+    item: io::Result<Vec<u8>>,
+) -> bool {
+    let mut stopped = cancel.subscribe();
+    tokio_rt.block_on(async {
+        tokio::select! {
+            biased;
+            _ = stopped.wait_for(|&cancelled| cancelled) => false,
+            res = tx.send(item) => res.is_ok(),
+        }
+    })
+}
+
+async fn drive_copy_in<F>(
+    cancel: watch::Sender<bool>,
+    mut stopped: watch::Receiver<bool>,
+    copy_fut: F,
+) -> Result<(), BoxliteError>
+where
+    F: std::future::Future<Output = Result<(), BoxliteError>>,
+{
+    let result = tokio::select! {
+        biased;
+        Ok(_) = stopped.wait_for(|&cancelled| cancelled) => {
+            Err(BoxliteError::Stopped("copy-in cancelled".into()))
+        }
+        result = copy_fut => result,
+    };
+    // Signal completion so writers/aborts wake immediately even if the
+    // underlying transport (e.g. keep-alive HTTP body) still holds `rx`.
+    let _ = cancel.send(true);
+    result
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -421,21 +460,26 @@ pub unsafe extern "C" fn boxlite_copy_in_start_with_overwrite(
         let user_data_addr = user_data as usize;
 
         let (tx, rx) = mpsc::channel::<io::Result<Vec<u8>>>(4);
+        let (cancel, stopped) = watch::channel(false);
+        let task_cancel = cancel.clone();
         let bytes = futures::stream::unfold(rx, |mut rx| async move {
             rx.recv().await.map(|item| (item, rx))
         });
 
         handle_ref.tokio_rt.spawn(async move {
-            let result = lite
-                .copy_in_stream(
+            let result = drive_copy_in(
+                task_cancel,
+                stopped,
+                lite.copy_in_stream(
                     bytes,
                     dst.as_str(),
                     CopyOptions {
                         overwrite,
                         ..CopyOptions::default()
                     },
-                )
-                .await;
+                ),
+            )
+            .await;
             push_event(
                 &queue,
                 RuntimeEvent::Copy {
@@ -449,6 +493,7 @@ pub unsafe extern "C" fn boxlite_copy_in_start_with_overwrite(
 
         Box::into_raw(Box::new(CBoxCopyInStream {
             tx: Some(tx),
+            cancel,
             tokio_rt: handle_ref.tokio_rt.clone(),
         }))
     }
@@ -476,8 +521,7 @@ pub unsafe extern "C" fn boxlite_copy_in_write(
             return BoxliteErrorCode::Ok;
         }
 
-        let stream_ref = &*stream;
-        let Some(tx) = stream_ref.tx.as_ref() else {
+        let Some(tx) = (*stream).tx.as_ref() else {
             write_error(
                 out_error,
                 boxlite::BoxliteError::InvalidState("copy-in stream is closed".to_string()),
@@ -486,16 +530,29 @@ pub unsafe extern "C" fn boxlite_copy_in_write(
         };
 
         let bytes = std::slice::from_raw_parts(data, len).to_vec();
-        match stream_ref.tokio_rt.block_on(tx.send(Ok(bytes))) {
-            Ok(()) => BoxliteErrorCode::Ok,
-            Err(_) => {
-                write_error(
-                    out_error,
-                    boxlite::BoxliteError::Internal("guest upload aborted".to_string()),
-                );
-                BoxliteErrorCode::Internal
-            }
+        if send_copy_in_item(&(*stream).tokio_rt, &(*stream).cancel, tx, Ok(bytes)) {
+            BoxliteErrorCode::Ok
+        } else {
+            write_error(
+                out_error,
+                boxlite::BoxliteError::Internal("guest upload aborted".to_string()),
+            );
+            BoxliteErrorCode::Internal
         }
+    }
+}
+
+/// Cancel the guest copy and wake writers waiting for space in its queue.
+///
+/// # Safety
+///
+/// The stream must remain live for this call. Cancellation may run during
+/// write, close or abort. Free the stream after all those calls return.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn boxlite_copy_in_cancel(stream: *const CBoxCopyInStream) {
+    if !stream.is_null() {
+        // Cancellation shares this field only; close and abort mutate `tx`.
+        let _ = unsafe { &(*stream).cancel }.send(true);
     }
 }
 
@@ -510,10 +567,9 @@ pub unsafe extern "C" fn boxlite_copy_in_close(
             write_error(out_error, null_pointer_error("stream"));
             return BoxliteErrorCode::InvalidArgument;
         }
-        let stream_ref = &mut *stream;
         // Dropping the sender closes the channel, which ends the byte stream and
         // signals EOF to the guest unpacker.
-        stream_ref.tx.take();
+        (*stream).tx.take();
         BoxliteErrorCode::Ok
     }
 }
@@ -534,8 +590,8 @@ pub unsafe extern "C" fn boxlite_copy_in_abort(
             write_error(out_error, null_pointer_error("stream"));
             return BoxliteErrorCode::InvalidArgument;
         }
-        let stream_ref = &mut *stream;
-        let Some(tx) = stream_ref.tx.as_ref() else {
+        let sender = &mut (*stream).tx;
+        let Some(tx) = sender.as_ref() else {
             write_error(
                 out_error,
                 boxlite::BoxliteError::InvalidState("copy-in stream is closed".to_string()),
@@ -543,17 +599,21 @@ pub unsafe extern "C" fn boxlite_copy_in_abort(
             return BoxliteErrorCode::InvalidState;
         };
 
-        // A failed send means the consumer is already gone, so the stream is
-        // already terminal and there is nothing left to signal.
-        let _ = stream_ref
-            .tokio_rt
-            .block_on(tx.send(Err(std::io::Error::new(
+        // A failed send or prior cancellation/completion means the consumer is
+        // already gone or no longer accepting frames, so we must not block on
+        // a full channel (e.g. keep-alive HTTP connection still holding `rx`).
+        let _ = send_copy_in_item(
+            &(*stream).tokio_rt,
+            &(*stream).cancel,
+            tx,
+            Err(std::io::Error::new(
                 std::io::ErrorKind::BrokenPipe,
                 "copy-in aborted",
-            ))));
+            )),
+        );
         // Drop the sender either way: the terminal error (if the consumer is
         // still alive) precedes EOF, and no further writes are accepted.
-        stream_ref.tx.take();
+        sender.take();
         BoxliteErrorCode::Ok
     }
 }
@@ -851,6 +911,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(4);
         let mut stream = CBoxCopyInStream {
             tx: Some(tx),
+            cancel: watch::channel(false).0,
             tokio_rt: Arc::new(rt),
         };
         let mut err = CBoxliteError::default();
@@ -887,6 +948,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(4);
         let stream = Box::into_raw(Box::new(CBoxCopyInStream {
             tx: Some(tx),
+            cancel: watch::channel(false).0,
             tokio_rt: Arc::new(rt),
         }));
 
@@ -906,5 +968,285 @@ mod tests {
             drain_rt.block_on(rx.recv()).is_none(),
             "free must close the channel"
         );
+    }
+
+    #[test]
+    fn copy_in_cancel_wakes_blocked_write_and_abort_while_receiver_alive() {
+        let rt = Arc::new(tokio::runtime::Runtime::new().unwrap());
+        let (tx, _rx) = mpsc::channel(4);
+        let (cancel, _stopped) = watch::channel(false);
+        let stream = Box::into_raw(Box::new(CBoxCopyInStream {
+            tx: Some(tx),
+            cancel,
+            tokio_rt: rt,
+        }));
+
+        let chunk = [0xabu8; 8];
+        for _ in 0..4 {
+            let mut err = CBoxliteError::default();
+            let code =
+                unsafe { boxlite_copy_in_write(stream, chunk.as_ptr(), chunk.len(), &mut err) };
+            assert_eq!(code, BoxliteErrorCode::Ok);
+        }
+
+        let stream_addr = stream as usize;
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let mut err = CBoxliteError::default();
+            let code = unsafe {
+                boxlite_copy_in_write(
+                    stream_addr as *mut CBoxCopyInStream,
+                    chunk.as_ptr(),
+                    chunk.len(),
+                    &mut err,
+                )
+            };
+            let msg = if err.message.is_null() {
+                String::new()
+            } else {
+                unsafe { CStr::from_ptr(err.message) }
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            let err_code = err.code;
+            unsafe { crate::error::boxlite_error_free(&mut err) };
+            let _ = done_tx.send((code, err_code, msg));
+        });
+
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(done_rx.try_recv().is_err());
+        unsafe { boxlite_copy_in_cancel(stream) };
+
+        let (code, err_code, msg) = done_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .expect("cancel must wake blocked boxlite_copy_in_write even while rx is alive");
+        assert_eq!(code, BoxliteErrorCode::Internal);
+        assert_eq!(err_code, BoxliteErrorCode::Internal);
+        assert!(msg.contains("guest upload aborted"), "got {msg:?}");
+        writer.join().unwrap();
+
+        let (abort_tx, abort_rx) = std::sync::mpsc::channel();
+        let aborter = std::thread::spawn(move || {
+            let mut err = CBoxliteError::default();
+            let code =
+                unsafe { boxlite_copy_in_abort(stream_addr as *mut CBoxCopyInStream, &mut err) };
+            let _ = abort_tx.send(code);
+        });
+        let abort_code = abort_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .expect("abort must not block on cancelled stream while rx is alive");
+        assert_eq!(abort_code, BoxliteErrorCode::Ok);
+        aborter.join().unwrap();
+
+        unsafe { boxlite_copy_in_free(stream) };
+    }
+
+    #[test]
+    fn copy_in_cancel_before_write_prevents_blocking_with_full_channel() {
+        let rt = Arc::new(tokio::runtime::Runtime::new().unwrap());
+        let (tx, _rx) = mpsc::channel(4);
+        let (cancel, _stopped) = watch::channel(false);
+        let stream = Box::into_raw(Box::new(CBoxCopyInStream {
+            tx: Some(tx),
+            cancel,
+            tokio_rt: rt,
+        }));
+
+        let chunk = [0xcdu8; 8];
+        for _ in 0..4 {
+            let mut err = CBoxliteError::default();
+            let code =
+                unsafe { boxlite_copy_in_write(stream, chunk.as_ptr(), chunk.len(), &mut err) };
+            assert_eq!(code, BoxliteErrorCode::Ok);
+        }
+
+        unsafe { boxlite_copy_in_cancel(stream) };
+
+        let stream_addr = stream as usize;
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let mut err = CBoxliteError::default();
+            let code = unsafe {
+                boxlite_copy_in_write(
+                    stream_addr as *mut CBoxCopyInStream,
+                    chunk.as_ptr(),
+                    chunk.len(),
+                    &mut err,
+                )
+            };
+            let msg = if err.message.is_null() {
+                String::new()
+            } else {
+                unsafe { CStr::from_ptr(err.message) }
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            let err_code = err.code;
+            unsafe { crate::error::boxlite_error_free(&mut err) };
+            let _ = done_tx.send((code, err_code, msg));
+        });
+
+        let (code, err_code, msg) = done_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .expect("prior cancel must prevent blocking in boxlite_copy_in_write");
+        assert_eq!(code, BoxliteErrorCode::Internal);
+        assert_eq!(err_code, BoxliteErrorCode::Internal);
+        assert!(msg.contains("guest upload aborted"), "got {msg:?}");
+        writer.join().unwrap();
+
+        unsafe { boxlite_copy_in_free(stream) };
+    }
+
+    #[test]
+    fn copy_in_early_background_completion_wakes_blocked_write_and_abort_while_receiver_alive() {
+        let rt = Arc::new(tokio::runtime::Runtime::new().unwrap());
+        let (tx, _rx) = mpsc::channel(4);
+        let (cancel, stopped) = watch::channel(false);
+        let task_cancel = cancel.clone();
+        let stream = Box::into_raw(Box::new(CBoxCopyInStream {
+            tx: Some(tx),
+            cancel,
+            tokio_rt: Arc::clone(&rt),
+        }));
+
+        let chunk = [0xefu8; 8];
+        for _ in 0..4 {
+            let mut err = CBoxliteError::default();
+            let code =
+                unsafe { boxlite_copy_in_write(stream, chunk.as_ptr(), chunk.len(), &mut err) };
+            assert_eq!(code, BoxliteErrorCode::Ok);
+        }
+
+        let stream_addr = stream as usize;
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let mut err = CBoxliteError::default();
+            let code = unsafe {
+                boxlite_copy_in_write(
+                    stream_addr as *mut CBoxCopyInStream,
+                    chunk.as_ptr(),
+                    chunk.len(),
+                    &mut err,
+                )
+            };
+            let msg = if err.message.is_null() {
+                String::new()
+            } else {
+                unsafe { CStr::from_ptr(err.message) }
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            let err_code = err.code;
+            unsafe { crate::error::boxlite_error_free(&mut err) };
+            let _ = done_tx.send((code, err_code, msg));
+        });
+
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(done_rx.try_recv().is_err());
+        let task_result = rt.block_on(drive_copy_in(task_cancel, stopped, async {
+            Err(BoxliteError::InvalidState("409 conflict".into()))
+        }));
+        assert!(matches!(
+            task_result,
+            Err(BoxliteError::InvalidState(ref m)) if m == "409 conflict"
+        ));
+
+        let (code, err_code, msg) = done_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .expect("early background completion must wake blocked write while rx is alive");
+        assert_eq!(code, BoxliteErrorCode::Internal);
+        assert_eq!(err_code, BoxliteErrorCode::Internal);
+        assert!(msg.contains("guest upload aborted"), "got {msg:?}");
+        writer.join().unwrap();
+
+        let (abort_tx, abort_rx) = std::sync::mpsc::channel();
+        let aborter = std::thread::spawn(move || {
+            let mut err = CBoxliteError::default();
+            let code =
+                unsafe { boxlite_copy_in_abort(stream_addr as *mut CBoxCopyInStream, &mut err) };
+            let _ = abort_tx.send(code);
+        });
+        let abort_code = abort_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .expect("abort must not block after early background completion while rx is alive");
+        assert_eq!(abort_code, BoxliteErrorCode::Ok);
+        aborter.join().unwrap();
+
+        unsafe { boxlite_copy_in_free(stream) };
+    }
+
+    #[test]
+    fn copy_in_cancel_before_task_first_poll_short_circuits_copy() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (cancel, stopped) = watch::channel(false);
+        let polled = Arc::new(AtomicBool::new(false));
+        let polled_inner = Arc::clone(&polled);
+
+        let _ = cancel.send(true);
+        let result = rt.block_on(drive_copy_in(
+            cancel,
+            stopped,
+            futures::future::poll_fn(move |_cx| {
+                polled_inner.store(true, Ordering::SeqCst);
+                std::task::Poll::<Result<(), BoxliteError>>::Pending
+            }),
+        ));
+
+        assert!(!polled.load(Ordering::SeqCst));
+        assert!(matches!(
+            result,
+            Err(BoxliteError::Stopped(ref m)) if m == "copy-in cancelled"
+        ));
+    }
+
+    #[test]
+    fn copy_in_cancel_wakes_blocked_abort_while_receiver_alive() {
+        let rt = Arc::new(tokio::runtime::Runtime::new().unwrap());
+        let (tx, _rx) = mpsc::channel(4);
+        let (cancel, _stopped) = watch::channel(false);
+        let stream = Box::into_raw(Box::new(CBoxCopyInStream {
+            tx: Some(tx),
+            cancel,
+            tokio_rt: rt,
+        }));
+
+        let chunk = [0x42u8; 8];
+        for _ in 0..4 {
+            let mut err = CBoxliteError::default();
+            let code =
+                unsafe { boxlite_copy_in_write(stream, chunk.as_ptr(), chunk.len(), &mut err) };
+            assert_eq!(code, BoxliteErrorCode::Ok);
+        }
+
+        let stream_addr = stream as usize;
+        let (abort_tx, abort_rx) = std::sync::mpsc::channel();
+        let aborter = std::thread::spawn(move || {
+            let mut err = CBoxliteError::default();
+            let code =
+                unsafe { boxlite_copy_in_abort(stream_addr as *mut CBoxCopyInStream, &mut err) };
+            let _ = abort_tx.send(code);
+        });
+
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(abort_rx.try_recv().is_err());
+        unsafe { boxlite_copy_in_cancel(stream) };
+
+        let abort_code = abort_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .expect("cancel must wake blocked boxlite_copy_in_abort even while rx is alive");
+        assert_eq!(abort_code, BoxliteErrorCode::Ok);
+        aborter.join().unwrap();
+
+        let mut err2 = CBoxliteError::default();
+        let second_code = unsafe { boxlite_copy_in_abort(stream, &mut err2) };
+        assert_error_contains(
+            &err2,
+            BoxliteErrorCode::InvalidState,
+            "copy-in stream is closed",
+        );
+        assert_eq!(second_code, BoxliteErrorCode::InvalidState);
+        unsafe { crate::error::boxlite_error_free(&mut err2) };
+
+        unsafe { boxlite_copy_in_free(stream) };
     }
 }

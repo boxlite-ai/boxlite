@@ -4,7 +4,8 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { ApiProperty, ApiSchema } from '@nestjs/swagger'
+import { ApiProperty, ApiPropertyOptional, ApiSchema } from '@nestjs/swagger'
+import { ActorKind } from '../../common/context/actor-kind.enum'
 import { WebhookEvent } from '../constants/webhook-events.constants'
 import { BoxState } from '../../box/enums/box-state.enum'
 import { BoxClass } from '../../box/enums/box-class.enum'
@@ -107,6 +108,19 @@ export class BoxStateUpdatedWebhookDto extends BaseWebhookEventDto {
   })
   newState: BoxState
 
+  @ApiPropertyOptional({
+    description: 'Known business reason for this transition. Consumers may encounter new codes.',
+    example: 'auto_stop',
+  })
+  reason?: string
+
+  @ApiPropertyOptional({
+    description: 'Who initiated the operation, when known',
+    enum: ActorKind,
+    example: ActorKind.PLATFORM,
+  })
+  actorKind?: ActorKind
+
   @ApiProperty({
     description: 'When the box was last updated',
     example: '2025-12-19T10:30:00.000Z',
@@ -122,6 +136,8 @@ export class BoxStateUpdatedWebhookDto extends BaseWebhookEventDto {
       organizationId: event.box.organizationId,
       oldState: event.oldState,
       newState: event.newState,
+      ...(event.cause?.reason && { reason: event.cause.reason }),
+      ...(event.cause?.actorKind && { actorKind: event.cause.actorKind }),
       updatedAt: event.box.updatedAt.toISOString(),
     }
   }

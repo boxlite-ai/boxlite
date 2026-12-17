@@ -33,6 +33,15 @@ func (c *Client) RecoverBox(ctx context.Context, boxId string, recoverDto dto.Re
 	if err := validateRecreatableSecrets(createDto.Secrets); err != nil {
 		return err
 	}
+	// Validate reserved destinations while the original Box still exists.
+	// Reuse the selected releases even if the host switches current meanwhile.
+	mounts, err := c.planAgentMounts(createDto.Volumes)
+	if err != nil {
+		return err
+	}
+	if err := mounts.preflightCodexReceipt(); err != nil {
+		return fmt.Errorf("preflight Codex bind receipt: %w", err)
+	}
 	// Volume mount failures must surface before Destroy. A read-only missing
 	// root or malformed subpath is deterministic and must not cost the old Box.
 	if err := c.preflightRecoveryVolumes(ctx, createDto.Volumes); err != nil {
@@ -43,7 +52,7 @@ func (c *Client) RecoverBox(ctx context.Context, boxId string, recoverDto dto.Re
 		c.logger.Warn("failed to destroy during recover", "error", err)
 	}
 
-	_, _, err := c.Create(ctx, createDto)
+	_, _, err = c.createWithMounts(ctx, createDto, &mounts)
 	return err
 }
 

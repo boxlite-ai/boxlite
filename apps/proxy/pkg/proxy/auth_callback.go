@@ -21,28 +21,42 @@ import (
 	"github.com/boxlite-ai/common-go/pkg/utils"
 )
 
-func (p *Proxy) hasBoxAccess(ctx context.Context, boxId string, authToken string) (bool, error) {
+// hasBoxAccess asks the API whether a platform credential reaches the Box. It
+// returns the refusal the client gets, or nil when the credential is accepted.
+// Typed failures follow the same retry policy as other OpenAPI lookups.
+func (p *Proxy) hasBoxAccess(ctx context.Context, boxId string, authToken string) (*common_errors.CustomError, error) {
 	apiClient := p.getUserApiClient(ctx, authToken)
 
 	_, res, err := apiClient.PreviewAPI.HasBoxAccess(ctx, boxId).Execute()
-	if res != nil && res.StatusCode == http.StatusOK {
-		return true, nil
-	}
-	openapiErr := common_errors.ConvertOpenAPIError(err)
-
-	if openapiErr != nil {
-		if res != nil && res.StatusCode >= 400 && res.StatusCode < 500 &&
-			res.StatusCode != http.StatusRequestTimeout && res.StatusCode != http.StatusTooManyRequests {
-			return false, nil
+	if res != nil {
+		switch res.StatusCode {
+		case http.StatusOK:
+			// The status is the authorization decision. The API may send its
+			// successful boolean as plain text.
+			return nil, nil
+		case http.StatusUnauthorized:
+			return proxyFailure(http.StatusUnauthorized, "invalid platform credential"), nil
+		case http.StatusForbidden:
+			return proxyFailure(http.StatusForbidden, "box access denied"), nil
+		case http.StatusNotFound:
+			return proxyFailure(http.StatusNotFound, "box not found"), nil
 		}
-		if !common_errors.IsRetryableOpenAPIError(openapiErr) {
-			return false, &utils.NonRetryableError{Err: openapiErr}
+		if cacheableRefusal(res.StatusCode) {
+			if res.StatusCode == http.StatusBadRequest {
+				return proxyFailure(http.StatusBadRequest, "invalid authorization request"), nil
+			}
+			return proxyFailure(http.StatusUnauthorized, "invalid platform credential"), nil
 		}
-
-		return false, openapiErr
 	}
-
-	return false, nil
+	failure := common_errors.ConvertOpenAPIError(err)
+	if failure == nil {
+		// A 2xx that carries no decision refuses the credential, as a 401 does.
+		return proxyFailure(http.StatusUnauthorized, "invalid platform credential"), nil
+	}
+	if common_errors.IsRetryableOpenAPIError(failure) {
+		return nil, failure
+	}
+	return nil, &utils.NonRetryableError{Err: failure}
 }
 
 type clientIPContextKey struct{}

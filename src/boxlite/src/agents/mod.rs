@@ -2,14 +2,15 @@
 //!
 //! BoxLite forwards each operation to a coding agent's native interface inside
 //! the Box. The agent owns its conversation, execution and recovery; BoxLite
-//! owns the Box and the transport, and starts the agent's own service when
-//! none runs. OpenCode 2.2 is the local implementation. REST runtimes forward
+//! owns the Box and the transport. OpenCode starts on demand. The Runner
+//! starts Codex before the adapter connects. REST runtimes forward
 //! operations to the server's agent API; unsupported operations and options
 //! fail with `Unsupported` before reaching the agent.
 //!
 //! Each implementation is one module whose agent type implements
 //! [`AgentBackend`]; `Agents::create` maps the implementation name to it.
 
+mod codex;
 mod install;
 mod opencode;
 /// Shared JSON conversion for agent API consumers.
@@ -160,9 +161,8 @@ impl Agents {
 
     /// Create an agent with initial configuration.
     ///
-    /// `agent` selects the implementation: only `"opencode"`, with OpenCode
-    /// 2.2.2 already installed in the Box. Starts the Box and OpenCode's
-    /// managed service on first use.
+    /// Select `"opencode"` for the managed OpenCode service or `"codex"`
+    /// for a Box whose Runner prepared the Codex app-server.
     pub async fn create(&self, agent: &str, options: AgentCreateOptions) -> BoxliteResult<Agent> {
         #[cfg(feature = "test-support")]
         if self.test_backend {
@@ -176,6 +176,10 @@ impl Agents {
             return rest::create(&remote, agent, &options).await;
         }
         match agent {
+            codex::IMPLEMENTATION => {
+                self.require_local_runtime()?;
+                codex::attach(self, None, &options).await
+            }
             opencode::IMPLEMENTATION => {
                 self.require_local_runtime()?;
                 let request = opencode::SessionRequest::new(&options)?;
@@ -183,8 +187,9 @@ impl Agents {
                 Ok(Agent::new(server.create_session(request).await?))
             }
             _ => Err(BoxliteError::Unsupported(format!(
-                "agent implementation {agent:?} is not supported; supported: {}",
-                opencode::IMPLEMENTATION
+                "agent implementation {agent:?} is not supported; supported: {}, {}",
+                opencode::IMPLEMENTATION,
+                codex::IMPLEMENTATION
             ))),
         }
     }
@@ -203,6 +208,9 @@ impl Agents {
             return rest::get(&remote, agent_id).await;
         }
         self.require_local_runtime()?;
+        if codex::is_agent_id(agent_id) {
+            return codex::attach(self, Some(agent_id), &AgentCreateOptions::default()).await;
+        }
         if !opencode::is_session_id(agent_id) {
             return Err(BoxliteError::NotFound(format!(
                 "agent {agent_id} not found"

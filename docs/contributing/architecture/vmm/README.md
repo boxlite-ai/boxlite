@@ -710,7 +710,7 @@ exercise the same restore paths under coverage.
 - **The native adapter** (`src/boxlite/src/vmm/native/`, Linux x86_64, feature
   `native`, registered through `inventory` like `krun/`) is strict like libkrun:
   a request it cannot serve fails `create` with `Unsupported` (no kernel, a
-  non-ELF kernel, a virtio-fs root, nested virtualization). It converts filesystem
+  non-ELF kernel, a virtio-fs root). It converts filesystem
   shares, the Linux gvproxy endpoint and host Unix RPC/ready sockets into device
   configuration. It takes its kernel from `InstanceSpec.kernel`, preserves disk
   attach order (`vda` container, `vdb` guest root), and defaults to `console=hvc0`.
@@ -720,24 +720,37 @@ exercise the same restore paths under coverage.
   control thread (`src/boxlite/src/vmm/vmm_socket.rs`, exported across Unix hosts
   from `src/boxlite/src/vmm/mod.rs`). Server-side listener binding (`0o600`
   owner-only permissions via `fchmodat`), accept-loop backoff, per-connection
-  read/server timeouts, and HTTP dispatch (`serve`, `serve_connections`, `answer`,
-  `check_request`, `handle_http`) validate each request before invoking the shim
-  handler; the macOS production shim does not yet wire `serve` (deferred to a
-  follow-up PR). `src/boxlite/src/vmm/vmm_socket/transport.rs` provides the
-  cross-platform Unix-domain transport: both Linux and macOS share the
-  `O_NONBLOCK` + `MSG_DONTWAIT` + Tokio readiness/deadline non-blocking path after
-  connect/accept, while Linux uses `SO_SNDTIMEO` connect, `SOCK_CLOEXEC`,
+  read/server timeouts, and HTTP dispatch (`serve`, `serve_connections`,
+  `answer_with_shutdown`, `check_request`, `handle_http`) validate each request
+  before invoking the shim handler; the macOS production shim does not yet wire
+  `serve` (deferred to a follow-up PR). `src/boxlite/src/vmm/vmm_socket/transport.rs`
+  provides the cross-platform Unix-domain transport: both Linux and macOS share
+  the `O_NONBLOCK` + `MSG_DONTWAIT` + Tokio readiness/deadline non-blocking path
+  after connect/accept, while Linux uses `SO_SNDTIMEO` connect, `SOCK_CLOEXEC`,
   `MSG_NOSIGNAL`, `MSG_CMSG_CLOEXEC`, and `SO_PEERCRED` (`same_user`), and macOS
   uses `SO_NOSIGPIPE` on the listener and client streams, `FD_CLOEXEC` via
   `fcntl` on received descriptors, and `getpeereid` (`same_user`). Both
   platforms can read the peer UID at the transport layer; at the route layer,
-  currently only Linux x86_64 `native` mount routes enforce same-UID peer
-  authorization (while `/v1/resize-disk` preserves its existing behavior of
-  ignoring peer UID). `POST /v1/resize-disk` routes a
+  Linux x86_64 `native` mount routes and `POST /v1/vm-control` enforce
+  same-UID peer authorization (while `/v1/resize-disk` preserves its existing
+  behavior of ignoring peer UID). `POST /v1/resize-disk` routes a
   target size by `block_id` through
   [`VmControl::resize_disk`](../../../../src/vmm/README.md#virtio-block-device).
   `POST /v1/mount-control` accepts [directory delivery](../../../../src/vmm/README.md#host-directory-delivery)
   operations, with a directory descriptor attached when registering a mount.
+  `POST /v1/vm-control` uses the route as its only version. Each request is a
+  unit `VmCommand` (`Pause`, `Save`, or `Resume`) tagged by `op`, and each
+  reply is a unit `VmReply` (`Paused`, `Saved`, or `Resumed`) tagged by
+  `status`, with no host paths, file descriptors, or unknown fields.
+  `answer_with_shutdown` starts a fresh `CHECKPOINT_WRITE_TIMEOUT` write window
+  once execution finishes and, on `ControlError::ShimShutdown`, flushes an HTTP
+  500 `ControlError::Failed` reply before terminating the shim process. On the
+  client side,
+  `vmm_socket::exchange` uses `exchange_blocking_http` to send `ControlOp`
+  requests with a whole-exchange deadline across Unix platforms. The
+  `vmm_socket::request` wrapper is compiled only for tests.
+  `vmm/native/engine.rs` returns `ControlError::Unsupported` for
+  VM commands and `mount_control/registry.rs` returns `EOPNOTSUPP`.
 
   The `box.sock` listener forwards guest RPCs, including Mount and Detach.
 - **Runtime resize.** `LiteBox::resize` confirms the requested device size,

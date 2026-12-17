@@ -37,6 +37,32 @@ Reverting this migration restores a nullable `varchar(10)` and the original uniq
 constraint. Restoring historical code values requires a backup taken before the drop.
 Reverting the pre-deploy migration drops the attribution column and its partial index.
 
+### Box failure cause
+
+A Box records why it failed. The pre-deploy migration adds the nullable `varchar`
+`box.failureCode`, which holds a control plane error code such as `engine_unavailable`
+or `image_pull_failed`. Every new failure overwrites it, with null when nothing can
+name the cause. For rows with a null code, the API uses the recorded image pull
+failure (`422 image_pull_failed`) or the recoverable flag (`429 resource_exhausted`).
+Without either signal it returns `500 internal`. No backfill is required.
+
+Reverting the migration drops the column. The API reads it whenever a Box in the
+error state is requested, so revert the API before the migration.
+
+### Organization webhooks
+
+Every organization uses its ID as the Svix application UID. No backfill is required.
+
+Rolling back pre-deploy migration `1797200000000` removes `write:webhooks` from
+API keys and their permission enum. It preserves all other labels in their
+current order, even if the Region and Runner scopes have already been retired.
+
+Run the post-deploy migration `1797033600000` after all old API instances have
+stopped reading `webhook_initialization`. Dropping this table leaves Svix
+applications and subscriptions intact. Reverting recreates an empty table.
+To roll back to an API that relies on the rows, restore them from a backup
+taken before the drop.
+
 ## Overview
 
 The expand and contract pattern splits database changes into two phases:

@@ -60,10 +60,14 @@ describe('subscription Box resource limits', () => {
 
   it.each([
     [17, 32768, 100, /cpu 17.*limit of 16/],
+    [16, 32769, 100, /memory .*limit of 32GB/],
     [16, 33792, 100, /memory 33GB.*limit of 32GB/],
     [16, 32768, 101, /disk 101GB.*limit of 100GB/],
   ])('rejects subscriber overflow %s/%s/%s before persistence', async (cpu, memory, disk, error) => {
-    await expect(service.create(request(cpu, memory, disk), organization, Context.user())).rejects.toThrow(error)
+    await expect(service.create(request(cpu, memory, disk), organization, Context.user())).rejects.toMatchObject({
+      status: 400,
+      response: { code: 'invalid_argument', message: expect.stringMatching(error) },
+    })
     expect(insert).not.toHaveBeenCalled()
   })
 

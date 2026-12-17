@@ -1,5 +1,6 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
 
+import { boxApiFailure } from '../../../test/http-failure'
 import { createServer, Server, ServerResponse } from 'node:http'
 import { AddressInfo } from 'node:net'
 import { Logger } from '@nestjs/common'
@@ -136,15 +137,13 @@ describe('SecretServerClient HTTP boundary', () => {
   })
 
   it.each([
-    [409, 409, 'Secret name is already in use'],
-    [422, 400, 'Invalid organization secret'],
-    [500, 503, 'Secret store unavailable'],
-  ] as const)('maps organization creation failure %i to HTTP %i', async (upstream, status, message) => {
+    [409, 409, 'Secret name is already in use', 'invalid_state'],
+    [422, 400, 'Invalid organization secret', 'invalid_argument'],
+    [500, 503, 'Secret store unavailable', 'upstream_unavailable'],
+  ] as const)('maps organization creation failure %i to HTTP %i', async (upstream, status, message, code) => {
     respond = (res) => res.writeHead(upstream).end('upstream details')
-    await expect(client(url).createOrganizationSecret('org-a', 'creator', secrets[0])).rejects.toMatchObject({
-      status,
-      message,
-    })
+    const creation = client(url).createOrganizationSecret('org-a', 'creator', secrets[0])
+    expect(await boxApiFailure(creation)).toMatchObject({ status, response: { code, message } })
   })
 
   it.each([
@@ -221,11 +220,10 @@ describe('SecretServerClient HTTP boundary', () => {
       ['missing headers', [first, { ...second, headers: null }]],
     ])('rejects a %s instead of returning a partial binding', async (_, entries) => {
       respond = (res) => res.end(JSON.stringify({ secrets: entries }))
-      await expect(
-        client(url).resolveForBox('org-a', [{ secret: 'first' }, { secret: 'second' }]),
-      ).rejects.toMatchObject({
-        status: 503,
-        message: 'Invalid secret store response',
+      const resolution = client(url).resolveForBox('org-a', [{ secret: 'first' }, { secret: 'second' }])
+      expect(await boxApiFailure(resolution)).toMatchObject({
+        status: 502,
+        response: { code: 'upstream_unavailable', message: 'Invalid secret store response' },
       })
     })
   })
@@ -365,7 +363,7 @@ describe('SecretServerClient HTTP boundary', () => {
         .storeBoxSecrets('Ab12Cd34Ef56', 'org', 'user', secrets)
         .catch((error) => error)
       expect(failure.getStatus()).toBe(503)
-      expect(failure.getResponse()).toEqual({ code: 'secret_store_unavailable', message: 'Secret store unavailable' })
+      expect(failure.getResponse()).toEqual({ code: 'upstream_unavailable', message: 'Secret store unavailable' })
       expect(requests).toHaveLength(1)
       expect(JSON.stringify(logs.mock.calls)).not.toMatch(/value-marker|dummy-marker|dev-token/)
     },

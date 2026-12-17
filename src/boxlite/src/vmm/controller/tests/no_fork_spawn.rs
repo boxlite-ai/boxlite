@@ -61,6 +61,16 @@ fn wait_for_file(path: &Path, timeout: Duration) -> String {
     }
 }
 
+fn capture_spawn_log<T>(spawn: impl FnOnce() -> T) -> (T, String) {
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(log.reopen().unwrap())
+        .finish();
+    let result = tracing::subscriber::with_default(subscriber, spawn);
+    (result, fs::read_to_string(log.path()).unwrap())
+}
+
 fn waitpid_exit(pid: u32) -> i32 {
     let mut status: i32 = 0;
     loop {
@@ -386,6 +396,59 @@ fn ensure_clone3_fast_path_or_skip(test_name: &str) -> bool {
         return false;
     }
     true
+}
+
+#[test]
+fn cpu_quota_skip_distinguishes_disabled_jailer_from_write_failure() {
+    let env = TestEnv::new("quota-disabled");
+    let mut options = BoxOptions::default();
+    options.advanced.security.jailer_enabled = false;
+    for cpus in [None, Some(2.0)] {
+        options.cpus = cpus;
+        let spawner = ShimSpawner::new(Path::new("/unused"), &env.layout, &env.box_id, &options);
+        let (result, log) = capture_spawn_log(|| spawner.apply_cpu_quota());
+        result.unwrap();
+        assert!(log.contains("CPU quota skipped"), "{log}");
+        assert!(log.contains(r#"reason="jailer_disabled""#), "{log}");
+        assert!(log.contains(r#"box_id="quota-disabled""#), "{log}");
+        assert!(!log.contains("CPU quota written"), "{log}");
+    }
+}
+
+#[test]
+fn cpu_quota_fallback_never_reports_a_successful_join() {
+    if !ensure_clone3_fast_path_or_skip("cpu_quota_fallback_never_reports_a_successful_join") {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    fs::create_dir(root.path().join("not-a-cgroup")).unwrap();
+    for (id, warning) in [
+        ("missing-group", "open cgroup failed"),
+        ("not-a-cgroup", "retried without cgroup"),
+    ] {
+        let env = TestEnv::new(id);
+        let stderr = File::create(env.layout.stderr_file_path()).unwrap();
+        let plan = LinuxSpawnPlan {
+            cmd: Command::new("/bin/sh"),
+            resource_limits: ResourceLimits::default(),
+            pid_file_path: env.layout.pid_file_path(),
+            preserved_fds: Vec::new(),
+            detach: true,
+            cgroup_dir: Some(root.path().join(id)),
+        };
+        let (result, log) = capture_spawn_log(|| spawn_no_fork(&plan, &stderr));
+        let NoForkOutcome::Spawned { pid, stdin_write } = result.unwrap() else {
+            panic!("expected clone3 to succeed without cgroup placement");
+        };
+        drop(stdin_write);
+        assert_eq!(waitpid_exit(pid), 0);
+        assert!(
+            log.lines()
+                .any(|line| line.contains(warning) && line.contains(&format!(r#"box_id="{id}""#))),
+            "{log}"
+        );
+        assert!(!log.contains("Process joined cgroup"), "{log}");
+    }
 }
 
 #[test]
@@ -790,6 +853,17 @@ fn cgroup_atomic_zero_escape_with_bwrap_unshare_pid() {
     let probe_id = BoxIDMint::mint();
     let probe_dir = require_writable_cgroup_dir(probe_id.as_str());
     let _ = fs::remove_dir(&probe_dir);
+    // Keep the sleep symlink name for Nix's multicall coreutils binary.
+    let sleep = fs::read_link("/run/current-system/sw/bin/sleep")
+        .unwrap_or_else(|_| PathBuf::from("/bin/sleep"));
+    let shell_dependencies = if sleep.starts_with("/nix/store") {
+        vec![crate::jailer::PathAccess {
+            path: PathBuf::from("/nix/store"),
+            writable: false,
+        }]
+    } else {
+        Vec::new()
+    };
 
     for iter in 0..20 {
         let box_id = BoxIDMint::mint();
@@ -803,16 +877,28 @@ fn cgroup_atomic_zero_escape_with_bwrap_unshare_pid() {
             script_dir.path(),
             "probe.sh",
             &format!(
-                "cat /proc/self/cgroup > '{}'\n(cat /proc/self/cgroup > '{}'; sleep 30) &\nsleep 30",
+                "IFS= read -r group </proc/self/cgroup\n\
+                 printf '%s\\n' \"$group\" > '{}'\n\
+                 (IFS= read -r group </proc/self/cgroup; printf '%s\\n' \"$group\" > '{}'; exec '{sleep}' 30) &\n\
+                 exec '{sleep}' 30",
                 self_cg.display(),
-                child_cg.display()
+                child_cg.display(),
+                sleep = sleep.display(),
             ),
         );
 
-        let options = BoxOptions::default();
-        let mut spawned = ShimSpawner::new(&binary, &env.layout, box_id.as_str(), &options)
-            .spawn("{}", true)
-            .unwrap();
+        let mut options = BoxOptions::default();
+        if iter == 0 {
+            options.cpus = Some(1.5);
+            // The one-second cumulative RLIMIT_CPU can kill a busy VM during boot.
+            options.advanced.security.resource_limits.max_cpu_time = Some(1);
+        }
+        let (mut spawned, log) = capture_spawn_log(|| {
+            ShimSpawner::new(&binary, &env.layout, box_id.as_str(), &options)
+                .with_volume_access(shell_dependencies.clone())
+                .spawn("{}", true)
+                .unwrap()
+        });
 
         let self_text = wait_for_file(&self_cg, Duration::from_secs(5));
         let child_text = wait_for_file(&child_cg, Duration::from_secs(5));
@@ -831,7 +917,32 @@ fn cgroup_atomic_zero_escape_with_bwrap_unshare_pid() {
             "iter {iter}: host cgroup.procs must contain process tree"
         );
 
-        crate::jailer::reap_box(&box_id);
+        let id_field = format!(r#"box_id="{box_id}""#);
+        let pid_field = format!("pid={}", spawned.child.id());
+        assert!(
+            log.lines()
+                .any(|line| line.contains("Process joined cgroup")
+                    && line.contains(&id_field)
+                    && line.split_whitespace().any(|field| field == pid_field)),
+            "{log}"
+        );
+        if iter == 0 && cgroup_dir.join("cpu.max").exists() {
+            assert!(
+                log.lines().any(|line| line.contains("CPU quota written")
+                    && line.contains(&id_field)
+                    && line.contains("quota_us=100000")
+                    && line.contains("period_us=100000")),
+                "{log}"
+            );
+            assert_eq!(
+                fs::read_to_string(cgroup_dir.join("cpu.max"))
+                    .unwrap()
+                    .trim(),
+                "100000 100000"
+            );
+        }
+
+        assert!(crate::jailer::reap_box(&box_id));
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let procs_after =
@@ -849,7 +960,7 @@ fn cgroup_atomic_zero_escape_with_bwrap_unshare_pid() {
             .child
             .wait()
             .expect("iter direct child must be reaped after reap_box");
-        let _ = fs::remove_dir(&cgroup_dir);
+        crate::jailer::cgroup::remove_dir_retrying_busy(&cgroup_dir).unwrap();
     }
 }
 

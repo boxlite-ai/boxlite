@@ -9,5 +9,7 @@ export interface PaginatedList<T> {
   total: number
   page: number
   totalPages: number
+  /** True when more matching rows exist than `total` reports (a bounded count). Only some adapters set it. */
+  hasMore?: boolean
   nextToken?: string
 }

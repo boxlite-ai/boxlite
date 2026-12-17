@@ -12,9 +12,12 @@ jest.mock('http-proxy-middleware', () => ({
 
 import { DynamicModule } from '@nestjs/common'
 import { MODULE_METADATA } from '@nestjs/common/constants'
+import { ConfigService } from '@nestjs/config'
 import { Test } from '@nestjs/testing'
 import { TypeOrmModule } from '@nestjs/typeorm'
+import { TYPEORM_MODULE_OPTIONS } from '@nestjs/typeorm/dist/typeorm.constants'
 import { DataSource } from 'typeorm'
+import { getRedisOptionsToken } from '@nestjs-modules/ioredis'
 import { AppModule } from './app.module'
 import { createAdvisoryLockedDataSource } from './database/advisory-locked-migrations'
 import { UsageModule } from './usage/usage.module'
@@ -32,6 +35,25 @@ jest.mock('./database/advisory-locked-migrations', () => ({
 // it and no request path touches it — so dropping this registration disables
 // billing silently. It was in fact lost once in a convergence merge (#715).
 describe('AppModule registrations', () => {
+  it('bounds TypeORM cache commands and tolerates cache failures', () => {
+    const imports = Reflect.getMetadata(MODULE_METADATA.IMPORTS, AppModule) as any[]
+    const core = imports.find((entry) => entry.module === TypeOrmModule).imports[0]
+    const factory = core.providers.find((entry: any) => entry.provide === TYPEORM_MODULE_OPTIONS)
+    const config = new ConfigService({
+      production: false,
+      database: { host: 'localhost', port: 5432, username: 'test', password: '', database: 'test' },
+      redis: { host: 'localhost', port: 6379 },
+    })
+    const { cache } = factory.useFactory(new TypedConfigService(config))
+
+    expect(cache).toMatchObject({
+      type: 'ioredis',
+      ignoreErrors: true,
+      options: { keyPrefix: 'typeorm:', commandTimeout: 1_000 },
+    })
+    expect(cache.options.connectTimeout).toBeUndefined()
+  })
+
   it('registers the usage ledger', () => {
     const imports = Reflect.getMetadata(MODULE_METADATA.IMPORTS, AppModule) as Array<unknown>
 
@@ -52,6 +74,38 @@ describe('AppModule registrations', () => {
     const providers = Reflect.getMetadata(MODULE_METADATA.PROVIDERS, AppModule) as Array<unknown>
 
     expect(providers).toContain(DatabasePoolWarmup)
+  })
+
+  // Auto-pipelining merges same-tick commands into one socket flush: the
+  // create path's invalidation DELs, write-through EVALs and notification
+  // PUBLISHes then share a flush instead of paying one write each. It must be
+  // on for the business client and off for the throttler instance so the
+  // change stays scoped to the data-layer path.
+  it('enables auto-pipelining on the business redis client only', async () => {
+    const imports = Reflect.getMetadata(MODULE_METADATA.IMPORTS, AppModule) as Array<any>
+    const optionsFactory = (name?: string) => {
+      const token = getRedisOptionsToken(name)
+      // RedisModule.forRootAsync nests the core module (which holds the
+      // options provider) one import level down.
+      for (const mod of imports) {
+        for (const candidate of [mod, ...(mod?.imports ?? [])]) {
+          for (const provider of candidate?.providers ?? []) {
+            if (provider?.provide === token) return provider
+          }
+        }
+      }
+      throw new Error(`redis options provider not registered: ${token}`)
+    }
+    const stubConfig = { getRedisConfig: (overrides?: Record<string, unknown>) => ({ ...overrides }) }
+
+    const businessOptions = await optionsFactory().useFactory(stubConfig)
+    const throttlerOptions = await optionsFactory('throttler').useFactory(stubConfig)
+
+    expect(businessOptions.options.enableAutoPipelining).toBe(true)
+    // PUBLISH must stay out of the batching: an aborted batch drops it, and
+    // the readiness waiters settle on that publish.
+    expect(businessOptions.options.autoPipeliningIgnoredCommands).toEqual(['publish'])
+    expect(throttlerOptions.options?.enableAutoPipelining).toBeUndefined()
   })
 })
 

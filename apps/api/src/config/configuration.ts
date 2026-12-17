@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { legalConfig } from './legal-config'
 import { turnstileConfig } from './turnstile-config'
 import { parseFilestoreInstances } from './filestore-instances'
 import { checkpointConfig } from './checkpoint-config'
@@ -62,6 +63,13 @@ function optionalCount(value: string | undefined, name: string, minimum: number)
     throw new Error(`${name} must be a whole number of at least ${minimum}, got "${value}"`)
   }
   return parsed
+}
+
+function redisPingInterval(): number {
+  const name = 'REDIS_PING_INTERVAL_MS'
+  const interval = optionalCount(process.env[name], name, 0) ?? 0
+  if (interval > 2_147_483_647) throw new Error(`${name} exceeds the Node.js timer limit`)
+  return interval
 }
 
 function databasePool(): {
@@ -708,6 +716,7 @@ function ciWorkerResources() {
 
 const configuration = {
   turnstile: turnstileConfig(),
+  legal: legalConfig(),
   checkpoint: checkpointConfig(),
   customDomains: customDomainConfig(),
   cloudApps: cloudAppConfig(),
@@ -738,6 +747,13 @@ const configuration = {
     username: process.env.REDIS_USERNAME,
     password: process.env.REDIS_PASSWORD,
     tls: process.env.REDIS_TLS === 'true' ? {} : undefined,
+    // Application-level keepalive ping, off by default: kernel TCP keepalive
+    // (see getRedisConfig) already keeps LB/NAT flows alive and surfaces
+    // half-open connections. Enabling this adds one PING per instance per
+    // interval for liveness visibility in structured logs. Do not enable in
+    // tests or with skipConnections=true: a ping on a lazy client triggers a
+    // real connect.
+    pingIntervalMs: redisPingInterval(),
   },
   posthog: {
     apiKey: process.env.POSTHOG_API_KEY,
@@ -882,7 +898,7 @@ const configuration = {
   cronTimeZone: process.env.CRON_TIMEZONE,
   maxConcurrentBackupsPerRunner: parseInt(process.env.MAX_CONCURRENT_BACKUPS_PER_RUNNER || '6', 10),
   webhook: {
-    authToken: process.env.SVIX_AUTH_TOKEN,
+    authToken: process.env.SVIX_AUTH_TOKEN?.trim(),
     serverUrl: process.env.SVIX_SERVER_URL,
   },
   healthCheck: {

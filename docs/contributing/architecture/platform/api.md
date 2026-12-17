@@ -145,6 +145,11 @@ under `apps/infra/mdeploy/`) forward the host to the process unchanged, so a
 stage they serve is called at `https://api.<domain>/api`. Local stacks have no
 load balancer either: see [Local development stack](#local-development-stack).
 
+A Cloud Run request limit (3600 s), a CloudFront origin idle for 60 s between packets,
+or an idle ALB target can produce a gateway `504` without an API error code. An upgraded
+WebSocket closes when it reaches its limit. See [Cloud request failures](../../../reference/errors.md#cloud-request-failures)
+for API responses and the fallback when a Box has no recorded failure code.
+
 ## Admin organization metadata
 
 These read-only views require system administrator authorization. Registration filters,
@@ -313,8 +318,10 @@ serves and the events it emits are catalogued below alongside its routes.
 | `DELETE` | `/api-keys/{name}`          | Deletes the caller's API key by name.                          |
 | `DELETE` | `/api-keys/{userId}/{name}` | Deletes a named API key belonging to a specified user.         |
 
-Omitting `permissions` requests all supported non-App scopes and the App scopes enabled for the
-organization. Explicit arrays retain their meaning, including `[]` for a key with no permissions.
+Omitting `permissions` requests all standard scopes, including only the App scopes enabled
+for the organization. An empty array `[]` creates a key with no permissions. Only a signed-in
+owner can explicitly request `write:webhooks` for a key. The default set excludes it.
+API keys cannot delegate this scope, and custom roles cannot include it.
 The Go constructor `NewCreateApiKey(name, permissions)` omits the field for a nil slice and sends
 `[]` for an empty slice.
 
@@ -544,14 +551,22 @@ Platform operators register and manage runners through the administrator API. Ru
 
 | Method | Path                                                                         | What it does                                               |
 | ------ | ---------------------------------------------------------------------------- | ---------------------------------------------------------- |
-| `POST` | `/webhooks/organizations/{organizationId}/app-portal-access`             | Creates access to the organization's Svix consumer portal. |
+| `POST` | `/webhooks/organizations/{organizationId}/app-portal-access`             | Returns a Svix portal token and URL to an authorized caller. |
 | `POST` | `/webhooks/organizations/{organizationId}/send`                          | Sends a webhook event to the organization.                 |
 | `GET`  | `/webhooks/organizations/{organizationId}/messages/{messageId}/attempts` | Lists delivery attempts for a webhook message.             |
 | `GET`  | `/webhooks/status`                                                       | Reports webhook service status.                            |
-| `GET`  | `/webhooks/organizations/{organizationId}/initialization-status`         | Reports whether organization webhooks are initialized.     |
-| `POST` | `/webhooks/organizations/{organizationId}/initialize`                    | Initializes webhooks for an organization.                  |
+| `GET`  | `/webhooks/organizations/{organizationId}/initialization-status`         | Finds or creates the Svix app for older SDK clients.       |
+| `POST` | `/webhooks/organizations/{organizationId}/initialize`                    | Ensures the Svix app exists for older admin clients.       |
 | `GET`  | `/audit`                                                                 | Lists audit records available to the caller.               |
-| `GET`  | `/audit/organizations/{organizationId}`                                  | Lists one organization's audit records.                    |
+| `GET`  | `/audit/organizations/{organizationId}`                                  | Lists one organization's audit records; `userVisible=true` keeps the console's events; `targetType`, `targetId` and `action` narrow them to one resource type, resource or action. |
+
+With Svix configured, every organization has webhook access by default.
+Portal access and initialization status require an owner session, a key from
+the organization with `write:webhooks`, or a system administrator key.
+The scope allows subscriptions to Box and Volume events without separate read scopes.
+The first portal request or event creates the application if needed, using
+the organization ID as its UID. Existing subscriptions keep the same UID.
+See [webhook access and compatibility](../../../../apps/api/src/webhook/README.md).
 
 </details>
 
@@ -734,7 +749,7 @@ as audience. `SECRET_SERVER_DEV_TOKEN` selects a static bearer for local/dev onl
 A six-second deadline covers identity acquisition, POST, and response parsing.
 There are no automatic transfer retries or redirects. Transfer, authentication,
 timeout, and invalid-response failures return HTTP 503 with
-`code: secret_store_unavailable` before any box insertion; plaintext fallback is
+`code: upstream_unavailable` before any box insertion; plaintext fallback is
 never attempted. Logs contain box ID, count, result, and latency, without bodies
 or upstream errors.
 
@@ -994,7 +1009,7 @@ and are excluded from the delegated business request.
 | Original success recorded | Replays original status, bytes, Content-Type and Location, including empty 204 responses |
 | Original execution active | `409 idempotency_in_progress`; no second dispatch |
 | Business input changed | `409 idempotency_request_mismatch` |
-| Outcome cannot be confirmed | `422 idempotency_outcome_unknown`; never automatically bypass with a new key |
+| Outcome cannot be confirmed | `503 idempotency_outcome_unknown` when a platform failure caused it, `422 idempotency_outcome_unknown` otherwise; never automatically bypass with a new key |
 | Proven rejection before effects | Allows another attempt with the same key and input |
 
 Every attempt checks current authentication and permissions. Keys are scoped to
