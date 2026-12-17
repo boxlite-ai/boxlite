@@ -51,8 +51,7 @@ flowchart LR
 
 The `filestore` suite runs for changes to the local NFS service, volume API,
 Runner volume handling, guest storage and mounts, the Filestore cases, or
-the workflow itself. The Filestore suite runs on same-repository PRs with the
-`e2e-local` label, not on fork checkouts. To run just this
+the workflow itself. Both suites use the same `e2e-local` label gate. To run just this
 suite on a trusted branch, select `filestore` under **Run workflow** or run:
 
 ```bash
@@ -102,10 +101,12 @@ debugging. Each VM keeps its own caches, so the first backup run has a cold buil
 
 - Push to `main` touching runtime code (`src/boxlite`, `src/shared`, `src/cli`, `src/guest`,
   `sdks/**`, any `Cargo.toml`, `Cargo.lock`, or the workflow file itself).
-- Same-repository PRs labeled `e2e-local` run the merge commit on each push.
-  VM management scripts come from the base commit. For forks, review the changes
-  and dispatch on a trusted branch instead of checking out fork code with a
-  privileged event.
+- A pull request labeled `e2e-local` — the label is the cost gate, and only maintainers can
+  add it. The trigger is `pull_request_target`, so fork PRs get the credentials a plain
+  `pull_request` run would be denied, and the workflow definition always comes from `main`.
+  A change to this workflow therefore affects pull requests only after it merges. Same-repo
+  PRs re-run on every push while labeled; a fork PR runs only the head commit that was
+  labeled — after new pushes, remove and re-add the label to approve the new code.
 - Manual `workflow_dispatch`, with an optional `debug` input that opens an SSH session if the
   tests fail, and a `registries` input: `local` (the default, and what every push and labeled
   PR uses) replays images from the
@@ -255,7 +256,7 @@ gh workflow run e2e-local.yml
 | `e2e-tests` fails on low disk | Allowed cache eviction could not restore headroom | cleanup targets below 70% use and at least 50 GiB free before builds and after tests; inspect remaining usage or grow the disk |
 | `e2e-tests` hits its 50-minute timeout with every suite slower | box starts wait on a public registry: `boot_timing_profile` shows `stage_image_prepare` in seconds | Rust, CLI, Python and Node suites pull through a [local registry](../../../src/boxlite/tests/README.md#test_registries--the-local-registry); the C suite's `boxlite_simple_new` test still pulls from docker.io |
 | A pull request doesn't trigger the workflow | the `e2e-local` label is missing | a maintainer adds the label (it is the cost gate) |
-| A labeled fork PR doesn't run | automatic runs require a same-repository branch | review the changes and dispatch from a trusted branch |
+| A labeled fork PR doesn't re-run after a push | fork approval is per-commit | remove and re-add the `e2e-local` label to approve the new head |
 
 For an interactive session, dispatch the workflow with `debug: true`; on failure it opens a
 tmate SSH session and leaves the VM running. The next run reuses it; stop it from the GCP

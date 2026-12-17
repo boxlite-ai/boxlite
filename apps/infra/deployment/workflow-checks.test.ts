@@ -335,7 +335,7 @@ test('E2E local retains the export unless shutdown and mount release succeed', (
   }
 })
 
-for (const event of ['push', 'pull_request']) {
+for (const event of ['push', 'pull_request_target']) {
   test(`E2E local includes Filestore dependencies on ${event}`, () => {
     const gate = workflow('e2e-local.yml').jobs['should-run']
     const paths = gate.steps.find((step: any) => step.id === 'paths')
@@ -366,7 +366,7 @@ for (const event of ['push', 'pull_request']) {
 
 for (const [name, events] of [
   ['codeql.yml', ['pull_request', 'push']],
-  ['e2e-local.yml', ['pull_request', 'push']],
+  ['e2e-local.yml', ['pull_request_target', 'push']],
   ['api-client-drift.yml', ['pull_request']],
 ] as const) {
   for (const event of events) {

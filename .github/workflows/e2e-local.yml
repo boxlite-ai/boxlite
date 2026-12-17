@@ -22,8 +22,15 @@
 # script (scripts/ci/gcp-e2e-startup.sh) re-registers with it, so a
 # registration GitHub deleted heals on the next run.
 #
-# Run labeled same-repository PRs in their own merge context. Fork code
-# must be reviewed and promoted to a trusted branch before dispatch.
+# Fork PRs: plain `pull_request` withholds secrets AND repo variables from
+# fork runs, so start-runner cannot authenticate. The PR trigger is
+# therefore `pull_request_target` (base context: secrets available, workflow
+# definition always from main), gated by the maintainer-applied `e2e-local`
+# label. For forks the approval is per-push: only the labeling event runs,
+# pinned to the head SHA the maintainer approved — a new push needs a
+# re-label. Untrusted code runs only in e2e-tests, which holds no secrets
+# and a read-only token; the VM has no service account, so that code gets
+# no cloud credentials either.
 #
 # Runbook: docs/contributing/development/e2e-local.md
 name: E2E local
@@ -58,7 +65,7 @@ on:
       - 'apps/e2e/lib/filestore.py'
       - 'apps/e2e/local.py'
       - '!**/*.md'
-  pull_request:
+  pull_request_target:
     types: [labeled, synchronize]
     branches: [main]
     paths:
@@ -113,11 +120,12 @@ on:
 # its VM work and the earlier commit still gets a result. GitHub keeps only
 # the newest pending run, so intermediate queued pushes are superseded.
 concurrency:
-  # Unapproved PRs must not displace a pending run in the VM pool.
-  group: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name != github.repository || !contains(github.event.pull_request.labels.*.name, 'e2e-local')) && format('unapproved-{0}', github.run_id) || 'e2e-runner' }}
+  group: e2e-runner
   cancel-in-progress: false
 
-# Only VM management jobs need id-token permissions.
+# pull_request_target's default token is write-capable and e2e-tests runs
+# labeled fork code — keep the inherited token read-only. start-runner and
+# stop-runner declare their own id-token permissions.
 permissions:
   contents: read
 
@@ -134,20 +142,45 @@ env:
 jobs:
   # =========================================================================
   # Gate: PRs require 'e2e-local' label (only maintainers can add it).
+  # Same-repo PRs re-run while labeled; fork PRs run only on the labeling
+  # event itself, so every new fork push needs a fresh maintainer re-label.
   # =========================================================================
   should-run:
-    if: >-
-      github.event_name != 'pull_request' ||
-      (github.event.pull_request.head.repo.full_name == github.repository &&
-       contains(github.event.pull_request.labels.*.name, 'e2e-local'))
     runs-on: ubuntu-latest
     permissions:
       contents: read
       pull-requests: read
     outputs:
+      run: ${{ steps.check.outputs.run }}
       filestore: ${{ inputs.suite == 'filestore' || steps.paths.outputs.filestore == 'true' }}
       integration: ${{ (github.event_name == 'workflow_dispatch' && inputs.suite != 'filestore') || steps.paths.outputs.integration == 'true' }}
     steps:
+      - name: Check trigger conditions
+        id: check
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_ACTION: ${{ github.event.action }}
+          ADDED_LABEL: ${{ github.event.label.name }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          LABELS: ${{ toJson(github.event.pull_request.labels.*.name) }}
+        run: |
+          if [ "$EVENT_NAME" != "pull_request_target" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"   # push / workflow_dispatch
+            exit 0
+          fi
+          if ! echo "$LABELS" | jq -e 'index("e2e-local")' > /dev/null 2>&1; then
+            echo "run=false" >> "$GITHUB_OUTPUT"  # label is the cost gate
+            exit 0
+          fi
+          if [ "$HEAD_REPO" = "$GITHUB_REPOSITORY" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          elif [ "$EVENT_ACTION" = "labeled" ] && [ "$ADDED_LABEL" = "e2e-local" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Fork PR changed since its e2e-local approval. Remove and re-add the label to re-run e2e."
+          fi
+
       # Push comparisons use git. PRs use the read-only API, never PR code here.
       - uses: actions/checkout@v5
         if: github.event_name == 'push'
@@ -155,7 +188,7 @@ jobs:
           fetch-depth: 2
       - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4
         id: paths
-        if: github.event_name != 'workflow_dispatch'
+        if: steps.check.outputs.run == 'true' && github.event_name != 'workflow_dispatch'
         with:
           filters: |
             integration:
@@ -190,7 +223,7 @@ jobs:
   start-runner:
     name: Start E2E Runner
     needs: should-run
-    if: needs.should-run.outputs.integration == 'true' || needs.should-run.outputs.filestore == 'true'
+    if: needs.should-run.outputs.run == 'true'
     runs-on: ubuntu-latest
     permissions:
       id-token: write
@@ -211,10 +244,10 @@ jobs:
           permission-administration: write
 
       # google-github-actions/auth writes its credentials file under
-      # $GITHUB_WORKSPACE, so checkout comes first. Use only the PR base here.
+      # $GITHUB_WORKSPACE, so checkout comes first. Under pull_request_target
+      # this is main's tree; no PR code runs in this job.
       - uses: actions/checkout@v5
         with:
-          ref: ${{ github.event.pull_request.base.sha || github.sha }}
           persist-credentials: false
 
       - name: Federate a GCP identity
@@ -360,9 +393,19 @@ jobs:
         id: checkout
         uses: actions/checkout@v5
         with:
+          # pull_request_target resolves to the BASE branch by default, which
+          # would silently test main instead of the PR. Pin the head SHA the
+          # maintainer approved when labeling; push/dispatch keep github.sha.
+          # No credentials persist on the runner: fork code runs after this.
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
           submodules: recursive
           clean: false
+          # checkout v5.1.0+ refuses fork-PR checkouts under
+          # pull_request_target unless opted in. Safe here: the run is
+          # label-gated to the maintainer-approved head SHA, this job holds
+          # no secrets, and the token is read-only and not persisted.
+          allow-unsafe-pr-checkout: true
 
       - name: Disk-pressure cache eviction
         # Keep this workflow-owned: older PR heads may lack new helper scripts.
@@ -610,7 +653,6 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          ref: ${{ github.event.pull_request.base.sha || github.sha }}
           persist-credentials: false
 
       - name: Federate a GCP identity
