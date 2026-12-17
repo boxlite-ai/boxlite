@@ -18,7 +18,7 @@ export type StartupContext = {
   resources: DeployedResource[]
   preview?: boolean
   preserveStartup?: ReadonlySet<string>
-  manualBoot?: { scripts: ReadonlyMap<string, string> }
+  manualBoot?: { needsAgentGrant: boolean; scripts: ReadonlyMap<string, string> }
   manualPolicy?: ManualPolicy
 }
 

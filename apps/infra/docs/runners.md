@@ -86,9 +86,9 @@ to check the bind, service and SDK session creation before and after a cold star
 
 The same deployment stages the complete Linux amd64 musl package pinned in
 [`codex.json`](../mdeploy/runner-codex/codex.json). The `runner-codex`
-OS policy checks the archive, executable, scripts and license files before
-switching `/opt/boxlite/agents/codex/current`. The directory name includes
-a digest of the executable, scripts and notices. Even a script-only change
+OS policy extracts files as root and verifies ownership, package contents,
+scripts and notices before switching `/opt/boxlite/agents/codex/current`.
+The release digest covers the ownership policy, package, scripts and notices. Even a script-only change
 publishes a separate directory. Existing Boxes keep their original bind source
 until deletion. New Boxes see Codex under `/opt/boxlite/agents/codex`. If a published directory
 fails verification, the policy stops. Drain its Boxes before removing the
@@ -134,6 +134,12 @@ With the cloud E2E environment configured, set `BOXLITE_E2E_AGENT_SECRET` to an 
 Run `make test:rest:e2e PYTEST_FILTER="-k managed_agent_tools"` with the public Python SDK. This opt-in check incurs model charges.
 It checks file contents, working directory, streamed events and restart. Codex additionally exercises patching and search.
 Keep credentials, prompts and session logs out of rollout evidence.
+
+Before enabling the full package, confirm the selected Runner supports `bin/codex`.
+Older Runners expect a top-level executable and cannot recover full-package receipts.
+
+Pause placement and drain Boxes using the package before downgrading. Restore the matching
+standalone policy and selector together with the older Runner before resuming placement.
 
 Release selection uses infrastructure from the workflow commit. Restore approved pins, scripts and policy renderers through main, then run the approved Runner rollout.
 Verify policy revisions and selector targets before reopening placement. On first-rollout withdrawal, pause placement and drain before removing selectors.

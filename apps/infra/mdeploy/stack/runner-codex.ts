@@ -24,13 +24,16 @@ export function renderStagedCodexPolicy(bucket: string) {
   const sums = [{ name: 'bin/codex', hash: codex.executableSha256 }, ...files]
     .map(({ name, hash }) => `${hash}  ${name}`).join('\n')
   // A script-only rollout must preserve every directory bound by existing Boxes.
-  const digest = createHash('sha256').update(codex.packageSha256).update(sums).digest('hex')
+  const digest = createHash('sha256').update('host-owned-v1').update(codex.packageSha256).update(sums).digest('hex')
   const release = `${root}/${codex.version}/${codex.platform}-${digest}`
   const unpack = files.map(({ name, bytes }) =>
     `printf '%s' '${bytes}' | base64 -d | gzip -d > "$work/bundle/${name}"`).join('\n')
   const verify = `verify() (
   cd "$1" || exit 1
   set -o pipefail
+  # OS Config runs as root. Runner rejects archive-owned directories and helpers.
+  foreign=$(find . ! -uid "$(id -u)" -print -quit -o ! -gid "$(id -g)" -print -quit) || exit 1
+  [ -z "$foreign" ] || exit 1
   for file in codex-package.json common.sh setup.sh start.sh LICENSE NOTICE; do
     [ -f "$file" ] && [ ! -L "$file" ] || exit 1
   done
@@ -67,7 +70,7 @@ if ! verify '${release}' 2>/dev/null; then
   timeout --kill-after=5s 120s ${fetch}
   printf '%s  %s\\n' '${codex.archiveSha256}' "$work/archive" | sha256sum --check --status
   mkdir "$work/bundle"
-  tar -xzf "$work/archive" -C "$work/bundle"
+  tar --no-same-owner -xzf "$work/archive" -C "$work/bundle"
   ${unpack}
   chmod 0755 "$work/bundle"
   chmod -R a+rX,go-w "$work/bundle"

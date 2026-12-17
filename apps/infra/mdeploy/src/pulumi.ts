@@ -469,6 +469,7 @@ export const pulumiDeploy = async ({
     if (!runner) throw new PulumiDeployError('Manual updates require the Runner component')
     // Check every host before the first policy write, then read again under the boot update's lock.
     const manualBoot = {
+      needsAgentGrant: manual.batches.some(usesStagedAgent),
       scripts: new Map(runner.instances.map(vm => [vm.urn, manualRunnerBoot(vm, manual.binary)])),
     }
     const manualPolicy = step.phase === 'policy' && step.batch?.rolloutPolicies

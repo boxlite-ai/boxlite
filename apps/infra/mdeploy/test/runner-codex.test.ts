@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chownSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
@@ -53,6 +53,17 @@ test('real Codex release is verified, atomically published and reusable offline'
     assert.ok(statSync(join(release, name)).mode & 0o111)
   }
   assert.equal(JSON.parse(readFileSync(join(release, 'codex-package.json'), 'utf8')).entrypoint, 'bin/codex')
+  const executable = join(release, 'bin/codex')
+  const owner = statSync(release)
+  for (const path of [join(release, 'bin'), executable]) {
+    assert.equal(statSync(path).uid, owner.uid)
+    assert.equal(statSync(path).gid, owner.gid)
+  }
+  if (process.getuid?.() === 0) {
+    chownSync(executable, 1001, 1001)
+    assert.equal(run('validate'), 101)
+    chownSync(executable, owner.uid, owner.gid)
+  }
   rmSync(join(release, 'codex-path/rg'))
   assert.equal(run('validate'), 101)
   assert.notEqual(run('enforce', archive), 100)

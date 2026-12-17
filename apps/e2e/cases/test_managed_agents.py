@@ -8,7 +8,7 @@ import secrets
 import boxlite
 import pytest
 
-from conftest import drain
+from conftest import drain, wait_for_box_state
 from e2e_auth import auth_context
 
 ROOT = "/opt/boxlite/agents"
@@ -128,6 +128,7 @@ CHECK""")
         if codex:
             assert await codex_pid(reopened) == pid
         await box.stop()
+        await wait_for_box_state(rt, box.id, "stopped")
         resumed = await other.get(box.id)
         await resumed.start()
         recovered = await resumed.agents.get(state["agent_id"])
