@@ -47,6 +47,8 @@ use crate::{BoxID, BoxInfo};
 pub(super) mod mounts;
 mod operations;
 pub(crate) mod outbound;
+mod protected;
+mod protected_outbound;
 pub(crate) use operations::{BoxEvent, BoxRun};
 use operations::{StopCommit, StopReason};
 
@@ -289,6 +291,7 @@ impl BoxImpl {
             self.config.clone(),
             state,
             lifecycle.id(),
+            None,
         )?;
         self.auto_removed.store(true, Ordering::Release);
         Ok(())
@@ -340,7 +343,7 @@ impl BoxImpl {
     /// A Running VM may still have an unstarted container; this starts its main command once.
     pub(crate) async fn start(&self) -> BoxliteResult<()> {
         let t0 = Instant::now();
-        match self.with_operation(self.start_inner(t0)).await {
+        match self.with_operation(self.start_inner(t0, None)).await {
             Ok(bootstrapped) => {
                 if bootstrapped {
                     for listener in &self.event_listeners {
@@ -365,7 +368,11 @@ impl BoxImpl {
     }
 
     /// Returns true if this call started init as part of Bootstrap.
-    async fn start_inner(&self, t0: Instant) -> BoxliteResult<bool> {
+    async fn start_inner(
+        &self,
+        t0: Instant,
+        protected: Option<crate::vmm::shim_launch::ProtectedNetworkLaunch>,
+    ) -> BoxliteResult<bool> {
         // Check if already shutdown (via stop() or runtime shutdown)
         if self.shutdown_token.is_cancelled() {
             return Err(BoxliteError::Stopped(
@@ -388,7 +395,9 @@ impl BoxImpl {
 
         // A fresh default-command boot can start init inside Bootstrap. User
         // commands and containers already created by attach use Container.Start.
-        let (live, started_here) = self.ensure_booted_with_start_locked(true).await?;
+        let (live, started_here) = self
+            .ensure_booted_with_start_locked(true, protected)
+            .await?;
         if started_here || self.is_started() {
             return Ok(started_here);
         }
@@ -811,7 +820,7 @@ impl BoxImpl {
         }
         self.live
             .get_or_try_init(|| async {
-                let (live, _) = self.init_live_state(false, false).await?;
+                let (live, _) = self.init_live_state(false, false, None).await?;
                 Ok(live)
             })
             .await
@@ -1337,7 +1346,7 @@ impl BoxImpl {
     /// Caller owns lifecycle admission, including when stop attaches for teardown.
     async fn ensure_booted_locked(&self, start_container: bool) -> BoxliteResult<&LiveState> {
         let (live, _) = self
-            .ensure_booted_with_start_locked(start_container)
+            .ensure_booted_with_start_locked(start_container, None)
             .await?;
         Ok(live)
     }
@@ -1346,6 +1355,7 @@ impl BoxImpl {
     async fn ensure_booted_with_start_locked(
         &self,
         start_container: bool,
+        protected: Option<crate::vmm::shim_launch::ProtectedNetworkLaunch>,
     ) -> BoxliteResult<(&LiveState, bool)> {
         if self.live.initialized() && self.state.read().status != BoxStatus::Running {
             return Err(BoxliteError::Stopped(format!(
@@ -1361,7 +1371,9 @@ impl BoxImpl {
         let live = self
             .live
             .get_or_try_init(|| async {
-                let (live, container_started) = self.init_live_state(true, start_container).await?;
+                let (live, container_started) = self
+                    .init_live_state(true, start_container, protected)
+                    .await?;
                 started_here = container_started;
                 Ok::<_, BoxliteError>(live)
             })
@@ -1508,6 +1520,7 @@ impl BoxImpl {
         &self,
         allow_start: bool,
         start_container: bool,
+        protected: Option<crate::vmm::shim_launch::ProtectedNetworkLaunch>,
     ) -> BoxliteResult<(LiveState, bool)> {
         use super::BoxBuilder;
         use std::sync::Arc;
@@ -1525,6 +1538,41 @@ impl BoxImpl {
         // to run it a second time.
         let adopting_running = state.status == BoxStatus::Running;
 
+        let protection = self.runtime.box_manager.protected_boot(self.id())?;
+        if protection.is_none() && self.config.options.advanced.runner_allocation().is_some() {
+            return Err(BoxliteError::InvalidState(
+                "Protected allocation requires an exact protected launch".into(),
+            ));
+        }
+        let protected_box = protection.is_some();
+        match (protection, &protected) {
+            (None, None) => {}
+            (Some(record), None) if adopting_running => {
+                let active = record
+                    .active
+                    .as_ref()
+                    .filter(|active| active.confirmed)
+                    .ok_or_else(|| {
+                        BoxliteError::InvalidState("Missing protected bootstrap attempt".into())
+                    })?;
+                let expected = self.protected_outbound_durable(&record, active).await?;
+                self.verify_protected_boot(active, &expected).await?;
+            }
+            (Some(record), Some(network))
+                if !adopting_running
+                    && record.active.as_ref().is_some_and(|active| {
+                        network.route.as_ref().map(|route| &route.binding)
+                            == active.binding().as_ref()
+                            && active.gate_id() == network.recovery_gate
+                            && active.key.policy == network.policy
+                    }) => {}
+            _ => {
+                return Err(BoxliteError::InvalidState(
+                    "Box requires an exact protected launch".into(),
+                ));
+            }
+        }
+
         // Build the box (lock is held)
         // New and restarted VMs remain guarded until DB persistence succeeds.
         // Running adoption disarms cleanup before reconnecting to the live VM.
@@ -1538,7 +1586,8 @@ impl BoxImpl {
             config,
             state,
             Some(Arc::clone(&self.state)),
-        )?;
+        )?
+        .with_protected_launch(protected_box, protected);
         let auto_start = start_container && !self.has_user_main_command();
         let built = builder
             .build(auto_start, self.bootstrap_shutdown_token())
@@ -2181,6 +2230,9 @@ mod tests {
     #[cfg(feature = "gvproxy")]
     mod outbound_recovery;
     mod outbound_revision;
+    mod protected_boot;
+    #[cfg(feature = "gvproxy")]
+    mod protected_outbound;
     mod watcher_lifetime;
 
     fn published_ports(info: &BoxInfo) -> Option<&[PublishedPort]> {
@@ -2512,12 +2564,12 @@ mod tests {
     }
 
     async fn running_box_for_start_test(gate: Arc<StartGate>) -> StartFixture {
-        running_box_for_start_test_with_live(gate, |_| {}).await
+        running_box_for_start_test_with_live(gate, |_, _| {}).await
     }
 
     async fn running_box_for_start_test_with_live(
         gate: Arc<StartGate>,
-        configure: impl FnOnce(&mut LiveState),
+        configure: impl FnOnce(&BoxImpl, &mut LiveState),
     ) -> StartFixture {
         running_box_for_start_test_with_runtime(gate, |_| {}, configure).await
     }
@@ -2525,7 +2577,7 @@ mod tests {
     async fn running_box_for_start_test_with_runtime(
         gate: Arc<StartGate>,
         configure_runtime: impl FnOnce(&mut RuntimeImpl),
-        configure_live: impl FnOnce(&mut LiveState),
+        configure_live: impl FnOnce(&BoxImpl, &mut LiveState),
     ) -> StartFixture {
         let temp_dir = TempDir::new_in("/tmp").expect("create temp dir");
         let mut runtime = RuntimeImpl::new_for_test(BoxliteOptions {
@@ -2594,7 +2646,7 @@ mod tests {
             #[cfg(target_os = "linux")]
             None,
         );
-        configure_live(&mut live);
+        configure_live(&box_impl, &mut live);
         assert!(box_impl.live.set(live).is_ok(), "install live state");
 
         StartFixture {

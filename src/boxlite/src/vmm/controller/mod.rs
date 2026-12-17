@@ -28,6 +28,7 @@ use boxlite_shared::BoxliteResult;
 pub(crate) use handler::SharedVmmHandler;
 pub use handler::VmmHandler;
 pub use shim::{ShimController, ShimHandler};
+pub(crate) use spawn::ProtectedSpawnEvent;
 #[cfg(test)]
 pub(crate) use spawn::{SpawnedChild, SpawnedShim};
 

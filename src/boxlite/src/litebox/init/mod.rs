@@ -289,6 +289,7 @@ pub(crate) struct BoxBuilder {
     config: BoxConfig,
     state: BoxState,
     box_state: Option<Arc<parking_lot::RwLock<BoxState>>>,
+    protected: Option<crate::vmm::shim_launch::ProtectedNetworkLaunch>,
 }
 
 fn validate_persisted_options(
@@ -329,7 +330,22 @@ impl BoxBuilder {
             config,
             state,
             box_state,
+            protected: None,
         })
+    }
+
+    pub(crate) fn with_protected_launch(
+        mut self,
+        protected_box: bool,
+        protected: Option<crate::vmm::shim_launch::ProtectedNetworkLaunch>,
+    ) -> Self {
+        if protected_box {
+            // Persisted options specify no NIC. Only an admitted protected boot
+            // or verified reattach builds a temporary managed NIC configuration.
+            self.config.options.network = crate::runtime::options::NetworkSpec::default();
+        }
+        self.protected = protected;
+        self
     }
 
     /// Prepare the initialization pipeline context from persisted config and state.
@@ -339,6 +355,7 @@ impl BoxBuilder {
             mut config,
             state,
             box_state,
+            protected,
         } = self;
 
         let status = state.status;
@@ -380,6 +397,7 @@ impl BoxBuilder {
             ctx.guard.disarm();
         }
         ctx.outbound_policy = state.outbound_policy.clone();
+        ctx.protected_launch = protected;
         if status != BoxStatus::Running {
             ctx.outbound_revision = Some(
                 runtime

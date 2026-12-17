@@ -100,9 +100,9 @@ During unbinding the bridge blocks new direct TCP connections, DNS queries and
 UDP datagrams. It restores permitted traffic only after Cloud commits the change
 and Runtime verifies the boot, attempt and installed revision.
 
-A registered boot without an explicit recovery gate keeps its binding epoch
-and receives a fresh generation. It starts open on the proxy and requires
-matching settlement before switching to direct traffic.
+An already admitted bridge without an explicit recovery gate keeps its
+binding epoch and receives a fresh generation. Runtime can read that open
+state for a previously confirmed boot with the same owner and binding.
 
 Every managed proxy route requires a registration ID, registration revision
 and epoch. A direct boot supplies no route.
@@ -389,6 +389,74 @@ Run the bootstrap checks with real dependencies, because stub mode cannot link t
 make test:unit:rust FILTER=outbound_bootstrap RUST_UNIT_CORE_ARGS='-p boxlite-shim --bin boxlite-shim'
 make test:unit:rust FILTER=outbound_bootstrap RUST_UNIT_CORE_ARGS='-p boxlite --all-features --lib'
 ```
+
+### Runner proxy boot and recovery
+
+The Runner reserves a local Box with networking disabled under the checkpoint target lease.
+The allocation marker binds the local Box to one preparation attempt. An ordinary start cannot
+activate that allocation, including through its native ID.
+
+The assigned Runner requests authorization for that attempt before launching the shim.
+The host sends the selected route through the shim's stdin pipe. The durable boot record
+contains the binding identity, policy, epoch and process owner, excluding the proxy password.
+
+Each new protected boot requires an explicit recovery generation. The bridge
+keeps traffic closed until the API commits the opening and the Runner releases
+the matching epoch and generation.
+
+Before recording a launch, the Runner matches the authorization to the Box,
+Runner and attempt in the native request. The proxy scheme, host, port and
+credentials must match the grant. A restart cannot claim an unused reservation
+for a newly created Box.
+
+Recovery checks the process identity and the live bridge before confirming a boot.
+If a start reply is lost, look up the same attempt before releasing its proxy reference.
+An unknown result leaves the reference pinned.
+
+The Runner records the boot attempt before native start. It cannot certify that
+the same attempt never started from an absent API claim alone. Closing an unused
+reservation keeps its native ID for retries until the receipt is durable.
+
+When the API knows the boot epoch, Runtime checks it under the lifecycle lock
+before sealing traffic, stopping the owner or returning a saved receipt.
+
+After the exact owner has stopped, removing its Box and saving its retirement receipt
+share one SQLite transaction. The additive `protected_boot_retirement` table keeps the
+receipt available across Runner restart while the local database stays at schema version 10.
+
+```mermaid
+sequenceDiagram
+    participant A as API
+    participant R as Runner
+    participant T as Runtime
+    participant D as SQLite
+    participant S as Shim
+    participant G as gvproxy
+    R->>T: Reserve offline Box under the target lease
+    R->>A: Request authorization for this attempt
+    A-->>R: Authorize the assigned Runner
+    R->>T: Start the authorized attempt
+    T->>D: Record attempt and epoch
+    T->>S: Deliver the route through stdin
+    S->>G: Install the route with traffic closed
+    T->>G: Check live binding and policy against the owner
+    T->>D: Confirm the matching boot
+    opt Start reply lost
+        R->>T: Read the same attempt
+        T->>G: Recheck the live route and process identity
+        T-->>R: Return exact evidence or keep the outcome unknown
+    end
+    R->>A: Report the confirmed closed boot
+    A-->>R: Commit opening and authorize release
+    R->>T: Release this epoch and generation
+    T->>G: Open only the matching gate
+    Note over R,D: Keep the reference until the exact owner stops and cleanup is proven
+    R->>T: Remove the retired allocation
+    T->>D: Delete Box and record receipt in one transaction
+    T-->>R: Return the durable receipt, including on retry
+```
+
+### Bridge traffic gates
 
 Install stable TCP and UDP entry points before guest traffic starts, with one shared snapshot reference.
 Enabled-to-enabled replacement publishes that reference once; delayed setup, retries, and MITM upstream sockets retain their flow's captured snapshot.

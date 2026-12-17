@@ -117,6 +117,30 @@ impl BoxManager {
         Ok(())
     }
 
+    pub(crate) fn protected_retirements(
+        &self,
+        selector: &BoxID,
+        runner_box_name: Option<&str>,
+        exact_native_id: bool,
+    ) -> BoxliteResult<Vec<super::protected_boot::ProtectedBootReceipt>> {
+        self.store
+            .protected_retirements(selector.as_str(), runner_box_name, exact_native_id)
+    }
+
+    pub(crate) fn remove_protected_box(
+        &self,
+        id: &BoxID,
+        record: &super::protected_boot::ProtectedBootState,
+        runner_box_name: Option<&str>,
+    ) -> BoxliteResult<()> {
+        self.store
+            .delete_protected(id.as_str(), record, runner_box_name)
+    }
+
+    pub(crate) fn lookup_exact_box_id(&self, selector: &BoxID) -> BoxliteResult<Option<BoxID>> {
+        self.store.lookup_exact_id(selector.as_str())
+    }
+
     /// Get a box by exact ID.
     pub fn box_by_id(&self, id: &BoxID) -> BoxliteResult<Option<(BoxConfig, BoxState)>> {
         self.store.load(id.as_str())
@@ -217,10 +241,7 @@ impl BoxManager {
         self.store.outbound_control(id.as_str())
     }
 
-    pub(crate) fn outbound_state(
-        &self,
-        id: &BoxID,
-    ) -> BoxliteResult<(BoxState, Option<super::box_impl::outbound::OutboundControl>)> {
+    pub(crate) fn outbound_state(&self, id: &BoxID) -> BoxliteResult<crate::db::StoredOutbound> {
         self.store.outbound_state(id.as_str())
     }
 
@@ -233,6 +254,31 @@ impl BoxManager {
         self.store
             .save_outbound_control(id.as_str(), control, policy)
             .await
+    }
+
+    pub(crate) fn protected_boot(
+        &self,
+        id: &BoxID,
+    ) -> BoxliteResult<Option<super::protected_boot::ProtectedBootState>> {
+        self.store.protected_boot(id.as_str())
+    }
+
+    pub(crate) fn save_protected_boot(
+        &self,
+        id: &BoxID,
+        boot: &super::protected_boot::ProtectedBootState,
+    ) -> BoxliteResult<()> {
+        self.store.save_protected_boot(id.as_str(), boot)
+    }
+
+    pub(crate) fn save_protected_outbound(
+        &self,
+        id: &BoxID,
+        boot: &super::protected_boot::ProtectedBootState,
+        snapshot: Option<&crate::net::OutboundSnapshot>,
+    ) -> BoxliteResult<()> {
+        self.store
+            .save_protected_outbound(id.as_str(), boot, snapshot)
     }
 
     /// Load box state from the database.

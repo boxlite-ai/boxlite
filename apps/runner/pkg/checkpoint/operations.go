@@ -19,6 +19,8 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+const maxOperationRecordSize = 64 * 1024
+
 // Operations coordinates checkpoint replacement with ordinary runner lifecycle
 // calls. Its key is the public box ID, which survives native ID replacement.
 // Lock files remain in place: deleting one could give waiters different inodes.
@@ -30,7 +32,19 @@ type TargetLease struct {
 	target string
 }
 
+// ErrTargetBusy indicates that another operation holds the target lease.
+var ErrTargetBusy = errors.New("checkpoint target lease is busy")
+
 func (o Operations) Lock(ctx context.Context, target string) (*TargetLease, error) {
+	return o.lock(ctx, target, true)
+}
+
+// TryLock reports contention without waiting for the current lease holder.
+func (o Operations) TryLock(ctx context.Context, target string) (*TargetLease, error) {
+	return o.lock(ctx, target, false)
+}
+
+func (o Operations) lock(ctx context.Context, target string, wait bool) (*TargetLease, error) {
 	if o.Root == "" || target == "" || len(target) > 128 || strings.ContainsRune(target, 0) {
 		return nil, fmt.Errorf("checkpoint operation requires a work directory and valid target")
 	}
@@ -66,6 +80,10 @@ func (o Operations) Lock(ctx context.Context, target string) (*TargetLease, erro
 		if !errors.Is(err, unix.EWOULDBLOCK) && !errors.Is(err, unix.EAGAIN) {
 			file.Close()
 			return nil, err
+		}
+		if !wait {
+			file.Close()
+			return nil, ErrTargetBusy
 		}
 		select {
 		case <-ctx.Done():
@@ -226,11 +244,11 @@ func (l *TargetLease) read() (*restoreRecord, error) {
 		return nil, err
 	}
 	defer file.Close()
-	data, err := io.ReadAll(io.LimitReader(file, 64*1024+1))
+	data, err := io.ReadAll(io.LimitReader(file, maxOperationRecordSize+1))
 	if err != nil {
 		return nil, err
 	}
-	if len(data) > 64*1024 {
+	if len(data) > maxOperationRecordSize {
 		return nil, fmt.Errorf("checkpoint operation record exceeds 64 KiB")
 	}
 	var record restoreRecord
@@ -258,14 +276,18 @@ func (l *TargetLease) read() (*restoreRecord, error) {
 }
 
 func (l *TargetLease) write(record restoreRecord) error {
+	return writeOperationRecord(l.path, record)
+}
+
+func writeOperationRecord(path string, record any) error {
 	data, err := json.Marshal(record)
 	if err != nil {
 		return err
 	}
-	if len(data) > 64*1024 {
+	if len(data) > maxOperationRecordSize {
 		return fmt.Errorf("checkpoint operation record exceeds 64 KiB")
 	}
-	file, err := os.CreateTemp(filepath.Dir(l.path), ".operation-")
+	file, err := os.CreateTemp(filepath.Dir(path), ".operation-")
 	if err != nil {
 		return err
 	}
@@ -278,8 +300,8 @@ func (l *TargetLease) write(record restoreRecord) error {
 	if err != nil {
 		return err
 	}
-	if err := os.Rename(file.Name(), l.path); err != nil {
+	if err := os.Rename(file.Name(), path); err != nil {
 		return err
 	}
-	return syncDirectory(filepath.Dir(l.path))
+	return syncDirectory(filepath.Dir(path))
 }

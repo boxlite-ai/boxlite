@@ -61,6 +61,16 @@ pub(crate) trait RuntimeBackend: Send + Sync {
 
     async fn remove(&self, id_or_name: &str, force: bool) -> BoxliteResult<()>;
 
+    async fn remove_retired_protected(
+        &self,
+        _id: &crate::BoxID,
+        _request: &crate::litebox::protected_boot::ProtectedRemoveRequest,
+    ) -> BoxliteResult<crate::litebox::protected_boot::ProtectedBootReceipt> {
+        Err(BoxliteError::Unsupported(
+            "Protected removal requires a local runtime".into(),
+        ))
+    }
+
     async fn shutdown(&self, timeout: Option<i32>) -> BoxliteResult<()>;
 
     async fn import_box(

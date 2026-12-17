@@ -589,13 +589,17 @@ impl RuntimeImpl {
 
     /// Reject reuse when the request disagrees with the box's stored options.
     ///
-    /// Only the capability policy is compared: silently adopting a box whose
-    /// privileges differ from the request is the case that matters for safety.
+    /// Allocation ownership and capability policy must match the request.
     fn check_options_compatibility(
         requested: &BoxOptions,
         actual: &BoxConfig,
     ) -> BoxliteResult<()> {
         let box_name = actual.name.as_deref().unwrap_or_else(|| actual.id.as_str());
+        if requested.advanced.runner_allocation() != actual.options.advanced.runner_allocation() {
+            return Err(BoxliteError::InvalidState(format!(
+                "box '{box_name}' belongs to a different allocation"
+            )));
+        }
 
         // One-way: a nested-capable box satisfies any request, but a plain box
         // cannot satisfy one that needs /dev/kvm. Reusing it would look like a
@@ -1162,6 +1166,76 @@ impl RuntimeImpl {
 
     /// Caller holds the box's entity lock, if the box has one.
     pub(crate) fn remove_box_locked(&self, id: &BoxID, force: bool) -> BoxliteResult<()> {
+        self.remove_box_with_retirement(id, force, None)
+    }
+
+    pub(crate) fn remove_retired_protected(
+        &self,
+        selector: &BoxID,
+        request: &crate::litebox::protected_boot::ProtectedRemoveRequest,
+    ) -> BoxliteResult<crate::litebox::protected_boot::ProtectedBootReceipt> {
+        use crate::litebox::protected_boot::ProtectedBootOutcome;
+        let matches = |receipt: &crate::litebox::protected_boot::ProtectedBootReceipt| {
+            receipt.outcome == ProtectedBootOutcome::Retired
+                && receipt.key == request.key
+                && receipt.epoch == request.epoch
+        };
+        let runner_name = request.runner_box_name.as_ref().map(BoxID::as_str);
+        if let Some(receipt) = self
+            .box_manager
+            .protected_retirements(selector, runner_name, request.exact_native_id)?
+            .into_iter()
+            .find(matches)
+        {
+            return Ok(receipt);
+        }
+        let id = if request.exact_native_id {
+            self.box_manager
+                .box_by_id(selector)?
+                .map(|(config, _)| config.id)
+        } else {
+            self.box_manager.lookup_exact_box_id(selector)?
+        }
+        .ok_or_else(|| {
+            BoxliteError::InvalidState("Exact protected retirement is unknown".into())
+        })?;
+        crate::litebox::box_impl::BoxImpl::try_with_operation(self, &id, || {
+            let protection = self
+                .box_manager
+                .protected_boot(&id)?
+                .filter(|record| {
+                    record.active.is_none()
+                        && record
+                            .removable_attempt
+                            .as_ref()
+                            .is_none_or(|attempt| attempt == &request.key.attempt_id)
+                })
+                .ok_or_else(|| {
+                    BoxliteError::InvalidState("Exact protected retirement is required".into())
+                })?;
+            let receipt = protection
+                .retired
+                .last()
+                .filter(|receipt| matches(receipt))
+                .cloned()
+                .ok_or_else(|| {
+                    BoxliteError::InvalidState("Exact protected retirement is unknown".into())
+                })?;
+            self.remove_box_with_retirement(&id, false, Some((&receipt, runner_name)))?;
+            Ok(receipt)
+        })
+    }
+
+    /// The Runner journals the receipt before requesting exact native removal.
+    pub(crate) fn remove_box_with_retirement(
+        &self,
+        id: &BoxID,
+        force: bool,
+        retired: Option<(
+            &crate::litebox::protected_boot::ProtectedBootReceipt,
+            Option<&str>,
+        )>,
+    ) -> BoxliteResult<()> {
         tracing::debug!(box_id = %id, force = force, "RuntimeInnerImpl::remove_box called");
 
         // Try to get box from database first
@@ -1184,7 +1258,11 @@ impl RuntimeImpl {
                     "box {id} has a disk operation in progress; retry removal"
                 ))
             })?;
-            return self.remove_box_holding_admissions(id, force, config, state, lock_id);
+            return self.remove_box_holding_admissions(id, force, config, state, lock_id, retired);
+        }
+
+        if retired.is_some() {
+            return Err(BoxliteError::NotFound(id.to_string()));
         }
 
         // Box not in database - check in-memory cache
@@ -1317,7 +1395,30 @@ impl RuntimeImpl {
         config: BoxConfig,
         state: BoxState,
         lock_id: crate::lock::LockId,
+        retired: Option<(
+            &crate::litebox::protected_boot::ProtectedBootReceipt,
+            Option<&str>,
+        )>,
     ) -> BoxliteResult<()> {
+        let retirement = match (self.box_manager.protected_boot(id)?, retired) {
+            (None, None) => None,
+            (Some(record), Some((receipt, runner_name)))
+                if !force
+                    && record.active.is_none()
+                    && record
+                        .removable_attempt
+                        .as_ref()
+                        .is_none_or(|attempt| attempt == &receipt.key.attempt_id)
+                    && record.retired.last() == Some(receipt) =>
+            {
+                Some((record, runner_name))
+            }
+            _ => {
+                return Err(BoxliteError::InvalidState(
+                    "Protected bootstrap records require exact coordinated removal".into(),
+                ));
+            }
+        };
         let mut state = state;
         if state.status.is_active() || state.pid.is_some() {
             if force {
@@ -1371,7 +1472,12 @@ impl RuntimeImpl {
         }
 
         // Remove from BoxManager (database-first)
-        self.box_manager.remove_box(id)?;
+        if let Some((retired, runner_name)) = retirement {
+            self.box_manager
+                .remove_protected_box(id, &retired, runner_name)?;
+        } else {
+            self.box_manager.remove_box(id)?;
+        }
 
         // 1. Remove all base disk refs for this box (returns affected base IDs for GC)
         let affected_base_ids = self
@@ -1646,29 +1752,27 @@ impl RuntimeImpl {
         // - Only Running boxes must have a directory
         let mut boxes_to_remove = Vec::new();
         for (config, state) in &persisted {
-            let should_remove = if config.options.removes_on_stop() {
+            let remove_on_stop = config.options.removes_on_stop();
+            let orphaned_active = state.status.is_active() && !config.box_home.exists();
+            if !(remove_on_stop || orphaned_active)
+                || self.box_manager.protected_boot(&config.id)?.is_some()
+            {
+                continue;
+            }
+            if remove_on_stop {
                 tracing::info!(
                     box_id = %config.id,
                     "Removing ephemeral (remove-on-stop) box during recovery"
                 );
-                true
-            } else if state.status.is_active() && !config.box_home.exists() {
-                // Only remove orphaned boxes that were in an active state
-                // Stopped boxes might not have a directory if never started
+            } else {
                 tracing::warn!(
                     box_id = %config.id,
                     status = ?state.status,
                     box_home = %config.box_home.display(),
                     "Removing orphaned active box (directory missing) during recovery"
                 );
-                true
-            } else {
-                false
-            };
-
-            if should_remove {
-                boxes_to_remove.push(config.id.clone());
             }
+            boxes_to_remove.push(config.id.clone());
         }
 
         // Remove invalid boxes from database and cleanup their directories
@@ -2136,6 +2240,14 @@ impl super::backend::RuntimeBackend for LocalRuntime {
 
     async fn remove(&self, id_or_name: &str, force: bool) -> BoxliteResult<()> {
         self.0.remove(id_or_name, force)
+    }
+
+    async fn remove_retired_protected(
+        &self,
+        id: &crate::BoxID,
+        request: &crate::litebox::protected_boot::ProtectedRemoveRequest,
+    ) -> BoxliteResult<crate::litebox::protected_boot::ProtectedBootReceipt> {
+        self.0.remove_retired_protected(id, request)
     }
 
     async fn shutdown(&self, timeout: Option<i32>) -> BoxliteResult<()> {

@@ -9,6 +9,16 @@
 /// Current schema version.
 pub const SCHEMA_VERSION: i32 = 10;
 
+/// Additive retirement evidence that prior v10 readers can ignore.
+pub const PROTECTED_BOOT_RETIREMENT_TABLE: &str = r#"
+CREATE TABLE IF NOT EXISTS protected_boot_retirement (
+    box_id TEXT PRIMARY KEY NOT NULL,
+    box_name TEXT,
+    receipts TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS protected_boot_retirement_name_idx ON protected_boot_retirement (box_name);
+"#;
+
 /// Schema version tracking table.
 pub const SCHEMA_VERSION_TABLE: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -150,8 +160,8 @@ CREATE TABLE IF NOT EXISTS snapshot (
 CREATE INDEX IF NOT EXISTS idx_snapshot_box ON snapshot(box_id);
 "#;
 
-/// Get all schema creation statements.
-pub fn all_schemas() -> Vec<&'static str> {
+/// Get the creation statements covered by the core schema version.
+pub fn core_schemas() -> Vec<&'static str> {
     vec![
         SCHEMA_VERSION_TABLE,
         BOX_CONFIG_TABLE,
