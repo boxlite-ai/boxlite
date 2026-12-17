@@ -57,9 +57,9 @@ func TestCacheErrorsDoNotLogPreviewCredentials(t *testing.T) {
 	clientConfig := apiclient.NewConfiguration()
 	clientConfig.Servers[0].URL = server.URL
 	proxy := &Proxy{
-		apiclient:            apiclient.NewAPIClient(clientConfig),
-		boxInboundCache:      failingSetCache[bool]{},
-		boxAuthKeyValidCache: failingSetCache[bool]{},
+		apiclient:              apiclient.NewAPIClient(clientConfig),
+		boxInboundCache:        failingSetCache[bool]{},
+		credentialRefusalCache: failingSetCache[int]{},
 	}
 	boxID := "AbCdEf123456"
 	authKey := "auth-key-secret"
@@ -79,7 +79,7 @@ func TestCacheErrorsDoNotLogPreviewCredentials(t *testing.T) {
 	if strings.Contains(logs, authKey) {
 		t.Errorf("cache error log contains preview credential %q", authKey)
 	}
-	for _, message := range []string{"Failed to set box inbound mode in cache", "Failed to set box auth key valid in cache"} {
+	for _, message := range []string{"Failed to set box inbound mode in cache", "Failed to cache credential refusal"} {
 		if !strings.Contains(logs, message) {
 			t.Errorf("cache error log does not contain %q", message)
 		}
@@ -345,8 +345,8 @@ func (*recordingCache[T]) Has(context.Context, string) (bool, error) {
 func cacheAuthResult(t *testing.T, refusal *common_errors.CustomError) []recordedCacheWrite {
 	t.Helper()
 
-	cache := &recordingCache[bool]{}
-	proxy := &Proxy{boxAuthKeyValidCache: cache}
+	cache := &recordingCache[int]{}
+	proxy := &Proxy{credentialRefusalCache: cache}
 
 	if _, err := proxy.validateAndCache(context.Background(), "AbCdEf123456", "blk_live_secret", func() (*common_errors.CustomError, error) {
 		return refusal, nil
@@ -389,7 +389,7 @@ func TestInvalidAuthResultIsCached(t *testing.T) {
 // what bounds how long a deleted credential keeps reaching the box.
 func TestValidAuthResultIsRevalidatedOnEveryRequest(t *testing.T) {
 	ctx := context.Background()
-	proxy := &Proxy{boxAuthKeyValidCache: common_cache.NewMapCache[bool](ctx)}
+	proxy := &Proxy{credentialRefusalCache: common_cache.NewMapCache[int](ctx)}
 
 	validations := 0
 	validate := func() (*common_errors.CustomError, error) {
@@ -415,7 +415,7 @@ func TestValidAuthResultIsRevalidatedOnEveryRequest(t *testing.T) {
 // not get to spend an API round trip on every retry.
 func TestCachedInvalidAuthResultIsServedWithoutRevalidating(t *testing.T) {
 	ctx := context.Background()
-	proxy := &Proxy{boxAuthKeyValidCache: common_cache.NewMapCache[bool](ctx)}
+	proxy := &Proxy{credentialRefusalCache: common_cache.NewMapCache[int](ctx)}
 
 	validations := 0
 	refused := proxyFailure(http.StatusUnauthorized, "invalid platform credential")
