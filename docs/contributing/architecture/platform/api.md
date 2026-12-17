@@ -1674,7 +1674,41 @@ blocking reason for each assigned Box and outstanding migration. This read
 bypasses the Runner lookup cache so another API replica sees a committed
 drain cancellation. Rejected receipts retain a reason during rollback.
 
-A Box that stops on a draining Runner enters migration immediately, regardless
+Warm pool claims, top-ups and cleanup check the committed Runner state
+visible to their SQL statement. Once drain is visible, the pool skips that
+Runner for claims and top-ups. These writes take no additional Runner lock.
+
+A write overlapping a drain change can still see the previous state.
+For example, a creation can land during drain, a claim can finish, or
+a deletion can proceed during cancellation. A completed claim protects
+the tenant Box because cleanup also checks ownership in the delete request.
+
+The two writes below are independent examples on the same timeline.
+
+```text
+Time ─────────────────────────────────────────────────────────────────▶
+
+Runner A    Drain begins ────────▶ Drain commits
+                                       │
+Top-up      Reads eligible ────────────┼─▶ Finishes creation
+                                       │   └─ Unassigned → delete
+Claim       Reads eligible ────────────┼─▶ Transfers ownership
+                                       │   └─ Tenant owns Box → keep
+New claim                              └─▶ Reads draining → skip A
+```
+
+Drain requests deletion of unassigned stock. A Box still being created is
+checked when its state changes, and the minute sweep catches late arrivals
+while the Runner remains draining.
+A Box claimed during the transition follows the tenant's ordinary 72-hour
+rule, measured from the tenant's continuous compute usage.
+
+The pool checks each region and specification every ten seconds. It counts
+matching stock on other eligible Runners, including pending creations, and
+replaces only the deficit. Canceling drain restores eligibility without
+reversing a deletion request.
+
+A tenant Box that stops on a draining Runner enters migration immediately, regardless
 of uptime. The API commits the stopped state and the migration row together,
 then requests export.
 
@@ -1686,6 +1720,7 @@ Every minute the API also checks for Boxes already stopped when drain began
 and Boxes with at least 72 hours of continuous compute usage. It joins adjacent
 current and archived usage periods for the same Box and organization.
 
+The scan ignores inverted intervals and never counts them toward uptime.
 Any gap in the last 72 hours prevents a forced stop. Activity, label edits and
 the time drain began do not reset this clock.
 
@@ -1693,7 +1728,21 @@ Before queuing a forced stop, the API checks archive configuration, source
 capability, active checkpoint and migration work, and an eligible destination.
 Volumes or secrets block transfer.
 
-A blocked running Box stays up and the API rechecks it on subsequent scans.
+The API requests a read-only image check on the source before changing the
+Box state. The next scan requires a successful check for the same Box
+version on the same Runner and rechecks the destination.
+
+If the original image digest is missing, the Box stays running and the drain
+status explains why. A change to the source Box invalidates that result.
+
+```text
+72 hours ──▶ A checks the running disk's image
+              ├─ missing digest ──▶ stay running
+              └─ pinned digest ──▶ next scan rechecks eligibility
+                                    └─ stop ──▶ register migration
+```
+
+A blocked running Box stays up.
 Checking capacity does not reserve the target. If capacity disappears after
 stop, the Box waits on its source.
 

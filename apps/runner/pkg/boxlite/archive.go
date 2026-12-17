@@ -13,6 +13,30 @@ import (
 	"github.com/boxlite-ai/runner/pkg/checkpoint"
 )
 
+func checkpointImage(info *boxlite.BoxInfo) (string, error) {
+	digest := ""
+	if info.ResolvedImage != nil {
+		digest = info.ResolvedImage.ManifestDigest
+	}
+	return checkpoint.PinImage(info.Image, digest)
+}
+
+// MigrationImage checks the running source without exporting it or resolving a tag again.
+func (c *Client) MigrationImage(ctx context.Context, id string) (string, error) {
+	info, err := c.nativeBoxInfo(ctx, id)
+	if err != nil {
+		return "", err
+	}
+	if info.State != boxlite.StateRunning {
+		return "", fmt.Errorf("migration source is not running")
+	}
+	pinned, err := checkpointImage(info)
+	if err != nil {
+		return "", nil
+	}
+	return pinned, nil
+}
+
 func (c *Client) ExportCheckpoint(ctx context.Context, boxId, destDir, kind string) (checkpoint.CaptureResult, error) {
 	requiredState, options := boxlite.StateStopped, boxlite.ExportOptions{}
 	switch kind {
@@ -35,11 +59,7 @@ func (c *Client) ExportCheckpoint(ctx context.Context, boxId, destDir, kind stri
 	if info.State != requiredState {
 		return checkpoint.CaptureResult{}, fmt.Errorf("checkpoint source must be %s (got %s)", requiredState, info.State)
 	}
-	digest := ""
-	if info.ResolvedImage != nil {
-		digest = info.ResolvedImage.ManifestDigest
-	}
-	pinned, err := checkpoint.PinImage(info.Image, digest)
+	pinned, err := checkpointImage(info)
 	if err != nil {
 		return checkpoint.CaptureResult{}, err
 	}

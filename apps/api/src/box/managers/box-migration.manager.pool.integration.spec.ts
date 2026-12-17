@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { BOX_WARM_POOL_UNASSIGNED_ORGANIZATION } from '../constants/box.constants'
 import { randomUUID } from 'node:crypto'
 import { DataSource, Repository } from 'typeorm'
 import { CustomNamingStrategy } from '../../common/utils/naming-strategy.util'
@@ -292,6 +293,107 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
     expect(await jobs.count()).toBe(0)
   })
 
+  it('isolates an inverted compute period without bridging a gap or losing other Boxes', async () => {
+    const broken = await running()
+    await recordRun(broken, 95, 1)
+    const periods = dataSource.getRepository(BoxUsagePeriodArchive)
+    const row = await periods.findOneByOrFail({ boxId: broken.id })
+    await periods.insert({ ...row, id: randomUUID(), startAt: new Date(row.endAt.getTime() + 1) })
+    await boxes.update(broken.id, { name: 'interrupted' })
+    const valid = await running()
+    await recordRun(valid, 95)
+    await drainService().markBoxesOnDrainingRunners()
+    expect((await jobs.find()).map((job) => job.resourceId)).toEqual([valid.id])
+    await confirmImage(valid)
+    await drainService().markBoxesOnDrainingRunners()
+    const stop = await jobs.findOneByOrFail({ type: JobType.STOP_BOX })
+    expect(stop.resourceId).toBe(valid.id)
+    expect(await boxes.findOneByOrFail({ id: broken.id })).toMatchObject({ state: BoxState.STARTED, pending: false })
+  })
+
+  it('keeps an unpinnable source running and exposes the failed preflight, without repeatedly stopping it', async () => {
+    const box = await running()
+    await recordRun(box, 90)
+    const service = drainService()
+    await service.markBoxesOnDrainingRunners()
+    expect(await boxes.findOneByOrFail({ id: box.id })).toMatchObject({
+      state: BoxState.STARTED,
+      desiredState: BoxDesiredState.STARTED,
+      pending: false,
+    })
+    const job = await jobs.findOneByOrFail({ type: JobType.EXPORT_BOX, resourceId: box.id })
+    expect(job.getPayload()).toMatchObject({ checkImageAt: box.updatedAt.toISOString() })
+    await jobs.update(job.id, {
+      status: JobStatus.COMPLETED,
+      completedAt: new Date(),
+      resultMetadata: JSON.stringify({ pinnedImage: '' }),
+    })
+    expect((await service.runnerService.drainStatus(drainingRunnerId)).boxes[0].reason).toMatch(/image digest/i)
+    await service.markBoxesOnDrainingRunners()
+    expect(await jobs.count()).toBe(1)
+    expect(await migrations.count()).toBe(0)
+    expect((await boxes.findOneByOrFail({ id: box.id })).state).toBe(BoxState.STARTED)
+  })
+
+  it('rechecks a changed source before accepting a successful image check', async () => {
+    const box = await running()
+    await recordRun(box, 90)
+    const service = drainService()
+    await service.markBoxesOnDrainingRunners()
+    expect(await jobs.countBy({ type: JobType.STOP_BOX })).toBe(0)
+    await jobs.update(
+      { resourceId: box.id },
+      {
+        status: JobStatus.COMPLETED,
+        completedAt: new Date(),
+        resultMetadata: JSON.stringify({ pinnedImage: 'app@sha256:' + 'b'.repeat(64) }),
+      },
+    )
+    await boxes.update(box.id, { labels: { updated: 'yes' } })
+    await service.markBoxesOnDrainingRunners()
+    expect(await jobs.countBy({ type: JobType.STOP_BOX })).toBe(0)
+    expect(await jobs.countBy({ type: JobType.EXPORT_BOX })).toBe(2)
+  })
+
+  it('never migrates unassigned stock on stop or in the parked sweep', async () => {
+    const box = await running()
+    await boxes.update(box.id, {
+      organizationId: BOX_WARM_POOL_UNASSIGNED_ORGANIZATION,
+      state: BoxState.STOPPING,
+      desiredState: BoxDesiredState.STOPPED,
+      pending: true,
+    })
+    const repo = repository()
+    await repo.update(box.id, { updateData: { state: BoxState.STOPPED } })
+    await repo.markParkedBoxesForExport([drainingRunnerId])
+    expect(await migrations.count()).toBe(0)
+  })
+
+  it('never forces a 72 hour migration stop for unassigned stock', async () => {
+    const box = await running()
+    await recordRun(box, 90)
+    await boxes.update(box.id, { organizationId: BOX_WARM_POOL_UNASSIGNED_ORGANIZATION })
+    for (const table of [BoxUsagePeriod, BoxUsagePeriodArchive]) {
+      await dataSource
+        .getRepository(table)
+        .update({ boxId: box.id }, { organizationId: BOX_WARM_POOL_UNASSIGNED_ORGANIZATION })
+    }
+    const status = await drainService().runnerService.drainStatus(drainingRunnerId)
+    expect(status.boxes[0].reason).toMatch(/warm pool cleanup/i)
+    await drainService().markBoxesOnDrainingRunners()
+    expect(await jobs.count()).toBe(0)
+  })
+
+  async function confirmImage(box: Box) {
+    const check = await jobs.findOneByOrFail({ type: JobType.EXPORT_BOX, resourceId: box.id })
+    expect(check.getPayload()?.checkImageAt).toBeTruthy()
+    await jobs.update(check.id, {
+      status: JobStatus.COMPLETED,
+      completedAt: new Date(),
+      resultMetadata: JSON.stringify({ pinnedImage: 'alpine@sha256:' + 'b'.repeat(64) }),
+    })
+  }
+
   it('stops once at 72 hours across usage rollovers even after a label update', async () => {
     const box = await running()
     await recordRun(box, 72)
@@ -301,9 +403,13 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
     expect(await jobs.count()).toBe(1)
     await service.markBoxesOnDrainingRunners()
     expect(await jobs.count()).toBe(1)
+    await confirmImage(box)
+    await service.markBoxesOnDrainingRunners()
+    await service.markBoxesOnDrainingRunners()
+    expect(await jobs.countBy({ type: JobType.STOP_BOX })).toBe(1)
     const job = await jobs.findOneByOrFail({ type: JobType.STOP_BOX, resourceId: box.id })
     expect(job.getPayload()).toMatchObject({ force: true })
-    expect(notifications).toEqual([true])
+    expect(notifications).toEqual([true, true])
     const stopping = await boxes.findOneByOrFail({ id: box.id })
     expect(stopping).toMatchObject({ state: BoxState.STOPPING, desiredState: BoxDesiredState.STOPPED, pending: true })
     const manager = makeManager()
@@ -317,9 +423,10 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
     await handler.handleJobCompletion(job)
     expect(unlock).not.toHaveBeenCalled()
     await Promise.all(deliveries)
-    expect(await jobs.countBy({ type: JobType.EXPORT_BOX })).toBe(1)
+    const exports = () => jobs.countBy({ type: JobType.EXPORT_BOX, status: JobStatus.PENDING })
+    expect(await exports()).toBe(1)
     await manager.submitMigrationJobs()
-    expect(await jobs.countBy({ type: JobType.EXPORT_BOX })).toBe(1)
+    expect(await exports()).toBe(1)
   })
 
   it('rechecks a target that starts draining after selection and retries after it returns', async () => {
@@ -327,6 +434,8 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
     await recordRun(box, 90)
     const service = drainService()
     const runners = dataSource.getRepository(Runner)
+    await service.markBoxesOnDrainingRunners()
+    await confirmImage(box)
     const choose = service.runnerService.findAvailableRunners
     service.runnerService.findAvailableRunners = async () => {
       const candidates = await choose()
@@ -334,7 +443,7 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
       return candidates
     }
     await service.markBoxesOnDrainingRunners()
-    expect(await jobs.count()).toBe(0)
+    expect(await jobs.countBy({ type: JobType.STOP_BOX })).toBe(0)
     expect((await boxes.findOneByOrFail({ id: box.id })).state).toBe(BoxState.STARTED)
     await runners.update(targetRunnerId, { draining: false })
     service.runnerService.findAvailableRunners = choose
@@ -346,13 +455,16 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
     const box = await running()
     await recordRun(box, 75)
     const service = drainService()
+    await service.markBoxesOnDrainingRunners()
+    await confirmImage(box)
+    notifications.length = 0
     const create = service.jobService.createJob.bind(service.jobService)
     service.jobService.createJob = async (...args) => {
       await create(...args)
       throw new Error('queue write failure')
     }
     await expect(service.markBoxesOnDrainingRunners()).rejects.toThrow('queue write failure')
-    expect(await jobs.count()).toBe(0)
+    expect(await jobs.countBy({ type: JobType.STOP_BOX })).toBe(0)
     expect(await boxes.findOneByOrFail({ id: box.id })).toMatchObject({ state: BoxState.STARTED, pending: false })
     expect(notifications).toEqual([])
   })

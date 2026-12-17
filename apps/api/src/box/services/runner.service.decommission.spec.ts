@@ -222,6 +222,15 @@ describe('RunnerService decommission verification', () => {
     expect(eventEmitter.emit).not.toHaveBeenCalled()
   })
 
+  it('starts reclaiming pool stock immediately after drain commits, never on cancellation', async () => {
+    const { service, eventEmitter } = createService(0)
+    await service.updateDrainingStatus('runner-1', true)
+    await service.updateDrainingStatus('runner-1', false)
+    expect(eventEmitter.emit.mock.calls.filter(([name]) => name === 'runner.draining.started')).toEqual([
+      ['runner.draining.started', 'runner-1'],
+    ])
+  })
+
   it('waits out the row lock rather than capping it', async () => {
     const { service, entityManager } = createService(0, '2')
 
