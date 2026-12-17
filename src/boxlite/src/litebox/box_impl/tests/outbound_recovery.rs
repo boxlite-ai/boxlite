@@ -206,6 +206,39 @@ async fn outbound_preflight_does_not_block_tokio_on_the_shared_connection() {
 }
 
 #[tokio::test]
+async fn outbound_live_preflight_yields_at_the_separate_reader() {
+    let (fixture, _) = recording_box().await;
+    let bx = &fixture.box_impl;
+    let store = bx.runtime.box_manager.store();
+    for synchronous in [true, false] {
+        let (entered, waiting) = oneshot::channel();
+        let (resume, reader) = std::sync::mpsc::channel();
+        let (progress, timer) = oneshot::channel();
+        *store.before_outbound_read.lock() = Some(Box::new(move || {
+            entered.send(()).unwrap();
+            progress
+                .send(reader.recv_timeout(Duration::from_secs(1)).is_ok())
+                .unwrap();
+        }));
+        tokio::join!(biased;
+            async {
+                if synchronous {
+                    store.prepare_outbound(bx.id().as_str(), false).unwrap();
+                } else {
+                    bx.update_outbound(disabled()).await.unwrap();
+                }
+            },
+            async {
+                waiting.await.unwrap();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                let _ = resume.send(());
+            }
+        );
+        assert_eq!(timer.await.unwrap(), !synchronous);
+    }
+}
+
+#[tokio::test]
 async fn outbound_recovered_handle_preserves_health_without_guest_attachment() {
     let (fixture, recorder) = recording_box().await;
     let original = &fixture.box_impl;
@@ -278,6 +311,89 @@ async fn outbound_recovered_identity_survives_refresh_and_attachment() {
         assert_eq!(proxy.reads, 0);
         assert!(proxy.writes.is_empty());
     }
+}
+
+#[tokio::test]
+async fn outbound_reused_pid_with_unknown_box_start_cannot_rebind_handle() {
+    let (fixture, recorder) = recording_box().await;
+    let bx = &fixture.box_impl;
+    bx.state.write().started_at = None;
+    let first = install_shim(bx);
+    let mut recovered = reacquire(bx);
+    let original = crate::util::process_start_time(first.0.id()).unwrap();
+    let second = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let child = install_shim(bx);
+            if crate::util::process_start_time(child.0.id()).unwrap() != original {
+                break child;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    // As in watcher recovery, redirect the PID to a real replacement process
+    // while keeping the original start evidence. Do not rely on OS PID recycling.
+    let outbound::HandleOrigin::Recovered(Some(run), Some(_)) = &mut recovered.origin else {
+        panic!("expected a recovered running handle");
+    };
+    run.pid = second.0.id();
+    assert_eq!(run.started_at, None);
+    assert!(
+        recovered.update_outbound(disabled()).await.is_err(),
+        "old handle updated a replacement shim with an identical BoxRun"
+    );
+    std::fs::write(bx.layout.pid_file_path(), second.0.id().to_string()).unwrap();
+    assert!(recovered.update_outbound(disabled()).await.is_err());
+    assert_eq!(recorder.0.lock().unwrap().reads, 0);
+    assert!(recorder.0.lock().unwrap().writes.is_empty());
+    reacquire(bx).update_outbound(disabled()).await.unwrap();
+    assert_eq!(recorder.0.lock().unwrap().writes, [disabled()]);
+}
+
+#[tokio::test]
+async fn outbound_recovery_rejects_invalid_original_pid_evidence() {
+    let (fixture, recorder) = recording_box().await;
+    let bx = &fixture.box_impl;
+    let child = install_shim(bx);
+    let path = bx.layout.pid_file_path();
+    let valid = std::fs::read(&path).unwrap();
+    for invalid in [
+        None,
+        Some(String::from("bad")),
+        Some("0".into()),
+        Some(std::process::id().to_string()),
+        Some(format!("{}\n0\n", child.0.id())),
+    ] {
+        if let Some(body) = invalid {
+            std::fs::write(&path, body).unwrap();
+        } else {
+            std::fs::remove_file(&path).unwrap();
+        }
+        let handle = reacquire(bx);
+        std::fs::write(&path, &valid).unwrap();
+        assert!(
+            handle.update_outbound(disabled()).await.is_err(),
+            "a corrected PID file rebound a handle with invalid original evidence"
+        );
+    }
+    assert_eq!(recorder.0.lock().unwrap().reads, 0);
+    assert!(recorder.0.lock().unwrap().writes.is_empty());
+}
+
+#[tokio::test]
+async fn outbound_recovery_preserves_fingerprintless_pid_formats() {
+    let (fixture, recorder) = recording_box().await;
+    let bx = &fixture.box_impl;
+    let child = install_shim(bx);
+    let path = bx.layout.pid_file_path();
+    let verified = reacquire(bx);
+    for suffix in ["", "\n\n", "\n\nservices-mux-v1\n", "\ninvalid\n"] {
+        std::fs::write(&path, format!("{}{suffix}", child.0.id())).unwrap();
+        reacquire(bx).update_outbound(disabled()).await.unwrap();
+        verified.update_outbound(disabled()).await.unwrap();
+    }
+    assert_eq!(recorder.0.lock().unwrap().writes.len(), 8);
 }
 
 #[tokio::test]
@@ -390,7 +506,7 @@ async fn outbound_cold_start_rejection_preserves_evidence_and_marks_failed() {
     )
     .unwrap();
     let error = builder
-        .build(false, CancellationToken::new())
+        .build(false, CancellationToken::new(), None)
         .await
         .err()
         .unwrap();
@@ -399,8 +515,127 @@ async fn outbound_cold_start_rejection_preserves_evidence_and_marks_failed() {
         "{error}"
     );
     assert_eq!(cache.read().status, BoxStatus::Failed);
-    assert_eq!(reacquire(bx).state.read().status, BoxStatus::Failed);
+    let saved = reacquire(bx);
+    assert_eq!(saved.state.read().status, BoxStatus::Failed);
+    let reason = error.to_string();
+    assert_eq!(
+        saved.state.read().error_reason.as_deref(),
+        Some(reason.as_str())
+    );
+    assert_eq!(cache.read().error_reason.as_deref(), Some(reason.as_str()));
     assert_eq!(read_control(bx), before);
+}
+
+#[tokio::test]
+async fn outbound_cold_failure_does_not_publish_unsaved_state() {
+    let (fixture, _) = recording_box().await;
+    let bx = cold_handle(&fixture.box_impl);
+    put_control(&bx, &serde_json::json!({"revision":"not valid"}));
+    let evidence = read_control(&bx);
+    reject_save(&bx);
+    let error = bx.start().await.unwrap_err().to_string();
+    assert!(error.contains("invalid outbound control"), "{error}");
+    for handle in [&bx, &reacquire(&bx)] {
+        assert_eq!(handle.state.read().status, BoxStatus::Configured);
+        assert_eq!(handle.state.read().error_reason, None);
+    }
+    assert_eq!(read_control(&bx), evidence);
+}
+
+fn cold_handle(original: &BoxImpl) -> BoxImpl {
+    let mut state = BoxState::new();
+    state.set_lock_id(original.state.read().lock_id.unwrap());
+    original
+        .runtime
+        .box_manager
+        .save_box(original.id(), &state)
+        .unwrap();
+    reacquire(original)
+}
+
+#[tokio::test]
+async fn outbound_canceled_cold_start_holds_admission_through_cleanup() {
+    let (fixture, _) = recording_box().await;
+    let bx = Arc::new(cold_handle(&fixture.box_impl));
+    put_control(&bx, &serde_json::json!({"revision":"not valid"}));
+    let (entered, waiting) = oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    *bx.runtime.box_manager.store().before_outbound_read.lock() = Some(Box::new(move || {
+        entered.send(()).unwrap();
+        let _ = wait.recv_timeout(Duration::from_secs(3));
+    }));
+    let caller = bx.clone();
+    let task = tokio::spawn(async move { caller.start().await });
+    tokio::time::timeout(Duration::from_secs(3), waiting)
+        .await
+        .unwrap()
+        .unwrap();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    let admission = BoxImpl::try_with_operation(&bx.runtime, bx.id(), || Ok(()));
+    release.send(()).unwrap();
+    assert!(
+        matches!(admission, Err(BoxliteError::InvalidState(_))),
+        "retry admitted before cleanup"
+    );
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        bx.with_operation(async {
+            assert_eq!(bx.state.read().status, BoxStatus::Failed);
+            assert!(
+                bx.state
+                    .read()
+                    .error_reason
+                    .as_deref()
+                    .unwrap()
+                    .contains("invalid outbound control")
+            );
+            Ok(())
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+}
+
+#[tokio::test]
+async fn outbound_cold_failure_cleanup_yields_until_saved() {
+    let (fixture, _) = recording_box().await;
+    let bx = cold_handle(&fixture.box_impl);
+    let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+    let pid = child.id();
+    assert!(child.wait().unwrap().success());
+    let mut record: serde_json::Value = serde_json::from_str(PENDING).unwrap();
+    record["pending"]["process"] = serde_json::json!({"pid":pid, "started_at":Utc::now()});
+    put_control(&bx, &record);
+    let before = read_control(&bx);
+    let writer = database(&bx);
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let (release, wait) = std::sync::mpsc::channel();
+    let watchdog = std::thread::spawn(move || {
+        let progress = wait.recv_timeout(Duration::from_secs(3)).is_ok();
+        writer.execute_batch("ROLLBACK").unwrap();
+        progress
+    });
+    let (result, ()) = tokio::join!(biased; bx.start(), async {
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        let _ = release.send(());
+    });
+    let reason = result.unwrap_err().to_string();
+    assert!(
+        reason.contains("locked") || reason.contains("busy"),
+        "{reason}"
+    );
+    assert!(
+        watchdog.join().unwrap(),
+        "cold failure cleanup blocked the executor"
+    );
+    for handle in [&bx, &reacquire(&bx)] {
+        let state = handle.state.read();
+        assert_eq!(state.status, BoxStatus::Failed);
+        assert_eq!(state.error_reason.as_deref(), Some(reason.as_str()));
+    }
+    assert_eq!(read_control(&bx), before);
 }
 
 #[tokio::test]
@@ -430,7 +665,7 @@ async fn outbound_cold_start_yields_while_retiring_exited_writer() {
     });
     // Only the timer on this worker can release SQLite before its busy timeout.
     let (result, ()) = tokio::join!(biased;
-        builder.build(false, CancellationToken::new()),
+        builder.build(false, CancellationToken::new(), None),
         async {
             tokio::time::sleep(Duration::from_millis(10)).await;
             let _ = release.send(());
@@ -614,6 +849,41 @@ async fn outbound_cancel_during_put_keeps_lock_until_saved() {
     probe().unwrap();
     check_details(&bx, &OutboundNetworkConfig::default()).await;
     assert_eq!(backend.0.lock().unwrap().writes.len(), 2);
+}
+
+#[tokio::test]
+async fn outbound_cancel_during_put_queues_both_stop_and_replacement() {
+    let (fixture, backend) = recording_box().await;
+    let bx = &fixture.box_impl;
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    backend.0.lock().unwrap().applied = Some(barrier.clone());
+    let caller = bx.clone();
+    let task = tokio::spawn(async move { caller.update_outbound(disabled()).await });
+    tokio::time::timeout(Duration::from_secs(3), barrier.wait())
+        .await
+        .unwrap();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    let mut next = std::pin::pin!(bx.update_outbound(Default::default()));
+    let mut stop = std::pin::pin!(bx.stop());
+    assert!(futures::poll!(&mut next).is_pending());
+    assert!(futures::poll!(&mut stop).is_pending());
+    assert_eq!(backend.0.lock().unwrap().writes, [disabled()]);
+    barrier.wait().await;
+    let (replacement, stopped) =
+        tokio::time::timeout(Duration::from_secs(15), async { tokio::join!(next, stop) })
+            .await
+            .unwrap();
+    stopped.unwrap();
+    let saved = reacquire(bx);
+    assert_eq!(saved.state.read().status, BoxStatus::Stopped);
+    let expected = match replacement {
+        Ok(()) => vec![disabled(), Default::default()],
+        Err(BoxliteError::InvalidState(_)) => vec![disabled()],
+        Err(other) => panic!("unexpected replacement error: {other}"),
+    };
+    assert_eq!(saved.state.read().outbound_policy.as_ref(), expected.last());
+    assert_eq!(backend.0.lock().unwrap().writes, expected);
 }
 
 #[tokio::test]

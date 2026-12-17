@@ -1461,25 +1461,77 @@ mod tests {
     #[tokio::test]
     async fn outbound_lost_put_reply_requires_one_matching_read() {
         use crate::runtime::options::OutboundNetworkConfig;
-        let policy = OutboundNetworkConfig::default();
-        for (reject, status, body, confirmed) in [
-            (false, 200, r#"{"mode":"enabled","allow_net":[]}"#, true),
-            (false, 200, r#"{"mode":"disabled","allow_net":[]}"#, false),
-            (false, 200, r#"{"mode":"enabled"}"#, false),
-            (false, 200, "invalid", false),
+        let empty = OutboundNetworkConfig::default();
+        let ordered = OutboundNetworkConfig {
+            allow_net: vec!["a.example.com".into(), "b.example.com".into()],
+            ..Default::default()
+        };
+        for (policy, reject, status, body, confirmed) in [
             (
+                &ordered,
+                false,
+                200,
+                r#"{"mode":"enabled","allow_net":["a.example.com","b.example.com"]}"#,
+                true,
+            ),
+            (
+                &ordered,
+                false,
+                200,
+                r#"{"mode":"enabled","allow_net":["b.example.com","a.example.com"]}"#,
+                false,
+            ),
+            (
+                &ordered,
+                false,
+                200,
+                r#"{"mode":"disabled","allow_net":["a.example.com","b.example.com"]}"#,
+                false,
+            ),
+            (
+                &ordered,
+                false,
+                200,
+                r#"{"mode":"enabled","allow_net":[]}"#,
+                false,
+            ),
+            (
+                &empty,
+                false,
+                200,
+                r#"{"mode":"enabled","allow_net":[]}"#,
+                true,
+            ),
+            (
+                &empty,
+                false,
+                200,
+                r#"{"mode":"disabled","allow_net":[]}"#,
+                false,
+            ),
+            (&empty, false, 200, r#"{"mode":"enabled"}"#, false),
+            (&empty, false, 200, "invalid", false),
+            (
+                &empty,
                 false,
                 503,
                 "outbound policy application is uncertain\n",
                 false,
             ),
             (
+                &empty,
                 false,
                 503,
                 "outbound policy application is pending\n",
                 false,
             ),
-            (true, 200, r#"{"mode":"enabled","allow_net":[]}"#, false),
+            (
+                &empty,
+                true,
+                200,
+                r#"{"mode":"enabled","allow_net":[]}"#,
+                false,
+            ),
         ] {
             let dir = tempfile::tempdir_in("/tmp").unwrap();
             let (backend, ctl, _) = test_backend(&dir);
@@ -1507,7 +1559,7 @@ mod tests {
                     assert!(reject, "lost response was never checked");
                 }
             });
-            let result = backend.set_outbound(&policy).await;
+            let result = backend.set_outbound(policy).await;
             assert_eq!(result.is_ok(), confirmed, "{body}: {result:?}");
             server.await.unwrap();
         }

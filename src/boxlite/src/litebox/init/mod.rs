@@ -163,6 +163,7 @@ impl BuiltBox {
 
 use crate::litebox::BoxStatus;
 use crate::litebox::config::BoxConfig;
+use crate::lock::OwnedLockGuard;
 use crate::metrics::BoxMetricsStorage;
 use crate::pipeline::{
     BoxedTask, ExecutionPlan, PipelineBuilder, PipelineExecutor, PipelineMetrics, Stage,
@@ -181,6 +182,53 @@ use tasks::{
 };
 pub(super) use tasks::{ContainerRootfsTask, GuestInitTask, VmmSpawnTask};
 pub(crate) use types::InitPipelineContext;
+
+/// A canceled waiter can discard a successful result on an async thread.
+/// Keep a share of lifecycle admission until the armed context finishes cleanup.
+struct ColdStart {
+    ready: Option<(InitPipelineContext, Option<Arc<OwnedLockGuard>>)>,
+    executor: tokio::runtime::Handle,
+}
+
+impl ColdStart {
+    async fn prepare(
+        mut ctx: InitPipelineContext,
+        admission: Option<Arc<OwnedLockGuard>>,
+    ) -> BoxliteResult<Self> {
+        let executor = tokio::runtime::Handle::current();
+        tokio::task::spawn_blocking(move || {
+            let store = ctx.runtime.box_manager.store();
+            if let Err(error) = store.prepare_outbound(ctx.config.id.as_str(), true) {
+                ctx.guard.set_last_error(&error);
+                drop(ctx);
+                return Err(error);
+            }
+            Ok(Self {
+                ready: Some((ctx, admission)),
+                executor,
+            })
+        })
+        .await
+        .map_err(|e| BoxliteError::Database(format!("outbound preflight failed: {e}")))?
+    }
+
+    fn into_context(mut self) -> InitPipelineContext {
+        self.ready.take().expect("preflight completed").0
+    }
+}
+
+impl Drop for ColdStart {
+    fn drop(&mut self) {
+        if let Some((mut ctx, admission)) = self.ready.take() {
+            self.executor.spawn_blocking(move || {
+                ctx.guard
+                    .set_last_error(&BoxliteError::Stopped("Box startup canceled".into()));
+                drop(ctx);
+                drop(admission);
+            });
+        }
+    }
+}
 #[cfg(test)]
 pub(super) use types::PreparedBootAssets;
 
@@ -282,7 +330,7 @@ fn box_metrics_from_pipeline(pipeline_metrics: &PipelineMetrics) -> BoxMetricsSt
 ///
 /// ```ignore
 /// let inner = BoxBuilder::new(runtime, config, state, None)?
-///     .build(false, CancellationToken::new())
+///     .build(false, CancellationToken::new(), Some(admission.clone()))
 ///     .await?;
 /// ```
 pub(crate) struct BoxBuilder {
@@ -393,6 +441,7 @@ impl BoxBuilder {
         self,
         auto_start: bool,
         shutdown_token: CancellationToken,
+        admission: Option<Arc<OwnedLockGuard>>,
     ) -> BoxliteResult<BuiltBox> {
         use std::time::Instant;
 
@@ -415,14 +464,11 @@ impl BoxBuilder {
         }
 
         let (status, ctx) = self.prepare_context()?;
-        if status != BoxStatus::Running {
-            // Keep the cleanup guard on the startup task while SQLite waits for a writer.
-            let store = ctx.runtime.box_manager.store().clone();
-            let id = ctx.config.id.to_string();
-            tokio::task::spawn_blocking(move || store.prepare_outbound(&id, true))
-                .await
-                .map_err(|e| BoxliteError::Database(format!("outbound preflight failed: {e}")))??;
-        }
+        let ctx = if status == BoxStatus::Running {
+            ctx
+        } else {
+            ColdStart::prepare(ctx, admission).await?.into_context()
+        };
         let ctx = Arc::new(Mutex::new(ctx));
         let ctx_for_cleanup = Arc::clone(&ctx);
 
@@ -566,7 +612,7 @@ mod plan_tests {
                 if suffix.contains("X-Key") {
                     continue;
                 }
-                let result = builder.build(false, CancellationToken::new()).await;
+                let result = builder.build(false, CancellationToken::new(), None).await;
                 assert!(
                     result.is_err(),
                     "activation accepted missing headers for {status:?}"

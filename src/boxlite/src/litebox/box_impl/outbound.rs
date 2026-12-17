@@ -3,31 +3,37 @@ use super::*;
 use crate::db::SaveError;
 use crate::lock::OwnedLockGuard;
 use crate::runtime::options::OutboundNetworkConfig;
-use crate::util::{PidFileReader, ProcessIdentity};
+use crate::util::{PidFileReader, process_start_time};
 
 #[derive(Clone, Copy)]
 pub(super) enum HandleOrigin {
     Local,
-    Recovered(Option<BoxRun>),
+    Recovered(Option<BoxRun>, Option<u64>),
 }
 
 impl HandleOrigin {
-    pub(super) fn from_state(state: &BoxState) -> Self {
-        if state.status == BoxStatus::Running {
-            Self::Recovered(BoxRun::from_state(state))
-        } else {
-            Self::Local
+    pub(super) fn from_state(state: &BoxState, layout: &BoxFilesystemLayout) -> Self {
+        if state.status != BoxStatus::Running {
+            return Self::Local;
         }
+        // A later file can describe a replacement shim even when both Box
+        // start times are unknown. Never acquire missing evidence on refresh.
+        let record = PidFileReader::at(layout.pid_file_path()).read().ok();
+        let run = BoxRun::from_state(state).filter(|run| {
+            run.pid != 0 && run.pid <= i32::MAX as u32 && record.is_some_and(|r| r.pid == run.pid)
+        });
+        Self::Recovered(run, record.and_then(|r| r.start_time))
     }
 
     fn check(self, current: &BoxState, pid_file: &std::path::Path) -> BoxliteResult<()> {
-        let Self::Recovered(original) = self else {
+        let Self::Recovered(original, fingerprint) = self else {
             return Ok(());
         };
         if let Some(run) = original
             && Some(run) == BoxRun::from_state(current)
-            && matches!(PidFileReader::at(pid_file).process_identity(),
-                ProcessIdentity::Verified(pid) | ProcessIdentity::Legacy(pid) if pid == run.pid)
+            && let Some(shim) = PidFileReader::at(pid_file).live_shim()
+            && shim.identity().pid == run.pid
+            && fingerprint.is_none_or(|start| process_start_time(run.pid) == Some(start))
         {
             return Ok(());
         }
@@ -41,7 +47,7 @@ impl BoxImpl {
     fn outbound_backend(&self, current: &BoxState) -> BoxliteResult<Arc<dyn NetworkBackend>> {
         let network = if let Some(live) = self.live.get() {
             live.network.clone()
-        } else if matches!(self.origin, HandleOrigin::Recovered(Some(_))) {
+        } else if matches!(self.origin, HandleOrigin::Recovered(Some(_), _)) {
             // The control socket is independent of guest attachment and health monitoring.
             crate::litebox::init::build_network_backend(
                 &self.config.options,

@@ -87,10 +87,22 @@ Serve and embedded callers. Before sending the PUT, the Runtime transfers the
 lifecycle lock to a task that finishes the local write even if its caller
 disconnects. This guarantee lasts only while the Runtime is running.
 
-Handles recovered from a running Box check the original PID and start time
-against SQLite and verify the shim PID file. A legacy PID file without a
-process fingerprint cannot rule out PID reuse. Release stale handles before
-looking up a restarted Box again.
+Handles recovered from a running Box retain the original PID, Box start time
+and any process fingerprint in the shim PID file. Before contacting the proxy,
+the Runtime compares the Box run with SQLite and checks the live process.
+
+A missing or mismatched original PID cannot be repaired by refreshing a handle.
+Release stale handles before looking up a restarted Box again.
+
+The [PID decoder](https://github.com/boxlite-ai/boxlite/pull/590) treats a
+missing, blank or nonnumeric fingerprint as absent, including a blank line
+before a capability. Without an original fingerprint, a live matching PID
+and unchanged Box start time cannot exclude PID reuse.
+
+As in [exit observation](https://github.com/boxlite-ai/boxlite/pull/3314),
+an original fingerprint must still match the OS even if the PID file changes.
+The watcher can recognize an exit while a replacement lives. Outbound updates
+reject a changed process before reading or writing its policy.
 
 Updating a recovered Box uses its network socket directly. It preserves
 the guest's health status and consecutive failure count.
@@ -141,10 +153,13 @@ An explicit proxy rejection ends the update. After a lost PUT reply, the client
 checks the installed mode and complete ordered allowlist once. A mismatch,
 unavailable response or failed read stops the update before persistence.
 
-SQLite reads and writes run on blocking workers. If SQLite reports a busy
-writer, the Runtime closes the writer and reads the committed row independently.
-It can confirm non-application only if the same run, control evidence and prior
-saved override remain, and that override differs from the request.
+Outbound update preflight and persistence run on blocking workers. Box details
+still refresh the saved policy synchronously. After SQLite reports a busy
+writer, the Runtime closes that connection.
+
+It reads the committed row independently only with a known PID and a prior
+saved override distinct from the request. The run, control evidence and prior
+override must all match to confirm that the write did not take effect.
 
 Confirmed non-application or a failure before statement execution permits one
 attempt to restore the previous live policy. Startup rules may exceed the
@@ -182,13 +197,19 @@ Use the ordinary gvproxy constructors without a revision seed. Replace
 `OutboundRevision`, `OutboundSnapshot`, `OutboundReplacement` and their status
 and outcome types with policy configuration and ordinary operation results.
 
-Drain older writers before changing binaries. Settled SQLite metadata is
-retired with the next successful save. A reattached Box with pending attempts
-allows inspection and stop but blocks replacement.
+Pause updates before upgrading. Use the revision-aware Runtime to reconcile
+pending attempts against the intended policy. Confirm an installed candidate
+only if recognized and no successor can still take effect.
 
-During cold start a blocking worker checks SQLite while the startup task
-retains its cleanup guard. The worker may clear pending evidence only when
-all attempts identify the same valid process and that PID is absent.
+Verify the saved policy and absence of pending attempts, then drain old
+writers before changing binaries. The next successful save retires settled
+metadata. A reattached Box with pending attempts allows inspection and stop
+but blocks replacement.
+
+If reconciliation fails, keep the evidence intact. Only proceed with a cold
+start if the last saved policy is acceptable and the old writer has exited.
+The worker can retire pending attempts only when they all identify the same
+valid process and that PID is absent.
 
 Unknown or conflicting identities, damaged records and live or reused PIDs
 block the operation. Preserve the database and journal files and restore
@@ -198,14 +219,21 @@ only a verified matching backup offline if the record cannot be reconciled.
 sequenceDiagram
     participant S as Startup task
     participant W as Blocking worker
-    S->>S: Arm cleanup guard
-    S->>W: Check pending outbound evidence in SQLite
-    Note over S: Keep guard armed while awaiting the result
-    W-->>S: Return preflight result
+    participant R as Retry
+    S->>W: Hand off armed context and share of lifecycle lock
+    W->>W: Check pending evidence in SQLite
     alt Preflight failed
-        S->>S: Drop armed guard and run cleanup
-    else Preflight passed
+        W->>W: Record cause and clean up before releasing worker share
+        W-->>S: Return original error
+    else Caller receives ready result
+        W-->>S: Take context while still holding caller share
         S->>S: Initialize VM and persist state
         S->>S: Disarm guard only after success
+    else Caller cancels before receipt
+        W-->>S: Ready result retains context and worker share
+        S->>W: Queue discarded result for blocking cleanup
+        Note over W,R: Worker share prevents retry during cleanup
+        W->>W: Save Failed and refresh cache only on success
+        W-->>R: Release last share after cleanup
     end
 ```

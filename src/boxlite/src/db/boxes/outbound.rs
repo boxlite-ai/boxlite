@@ -3,6 +3,9 @@ use super::*;
 use crate::runtime::options::OutboundNetworkConfig;
 use serde::Deserialize;
 
+#[cfg(test)]
+pub(crate) type ReadProbe = Box<dyn FnOnce() + Send>;
+
 #[derive(Debug)]
 pub(crate) enum SaveError {
     NotApplied(BoxliteError),
@@ -124,6 +127,10 @@ impl BoxStore {
         cold_start: bool,
     ) -> BoxliteResult<(BoxState, Option<String>)> {
         let conn = db_err!(self.outbound_connection())?;
+        #[cfg(test)]
+        if let Some(probe) = self.before_outbound_read.lock().take() {
+            probe();
+        }
         // The saved override and run must describe the same row as the write condition.
         let (state, raw): (String, Option<String>) = db_err!(
             conn.query_row(
