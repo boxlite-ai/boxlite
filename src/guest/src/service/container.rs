@@ -816,7 +816,7 @@ impl ContainerService for GuestServer {
                 // container.
                 let init_exit = match container.take_init_exec_handle() {
                     Ok(Some(handle)) => {
-                        let reader = self.registry.logs.reader(init_tty, None);
+                        let reader = self.registry.logs.reader(init_tty, None, true);
                         let process =
                             crate::service::exec::process_instance::ProcessInstance::capture(
                                 handle.pid(),

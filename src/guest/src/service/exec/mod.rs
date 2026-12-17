@@ -256,15 +256,24 @@ impl Execution for GuestServer {
         request: Request<Streaming<boxlite_shared::LogRequest>>,
     ) -> Result<Response<Self::SubscribeLogsStream>, Status> {
         let mut requests = request.into_inner();
-        if requests.message().await?.is_none_or(|r| r.acknowledge) {
+        let Some(open) = requests.message().await?.filter(|r| !r.acknowledge) else {
             return Err(Status::invalid_argument("expected log subscription"));
-        }
+        };
+        let filter = logs::LogSourceFilter {
+            main: !open.exclude_main,
+            exec: !open.exclude_exec,
+        };
         if self.init_state.lock().await.initialized || self.registry.is_shutting_down().await {
             return Err(Status::failed_precondition(
                 "subscribe before guest initialization",
             ));
         }
-        self.registry.logs.subscribe(requests).map(Response::new)
+        let mut response = Response::new(self.registry.logs.subscribe(requests, filter)?);
+        response.metadata_mut().insert(
+            logs::LOG_SOURCE_FILTER_HEADER,
+            tonic::metadata::MetadataValue::from_static("1"),
+        );
+        Ok(response)
     }
 
     type AttachStream = Pin<Box<dyn Stream<Item = Result<ExecOutput, Status>> + Send + 'static>>;
@@ -538,7 +547,7 @@ async fn spawn_execution(
     let reader = server
         .registry
         .logs
-        .reader(req.tty.is_some(), ssh_workload.as_ref());
+        .reader(req.tty.is_some(), ssh_workload.as_ref(), false);
     let spawned_at = std::time::Instant::now();
 
     let (state, pid, process) = match spawn_with_executor(server, &req, &execution_id, ssh_workload)

@@ -148,4 +148,34 @@ A healthy VM does not prove tables exist or that the collector can insert into t
 
 Inspect platform logs and application telemetry independently.
 
-Sources: [shared contract](../mdeploy/stack/clickhouse.ts), [schema renderer](../mdeploy/stack/clickhouse-host.ts), [collector](../../otel-collector/config.yaml).
+## Box runtime logs storage and ingestion
+
+Box runtime logs (`main` and non-TTY `exec` / SSH command output) use a dedicated
+database, schema, credentials, and collector deployment isolated from `otel.otel_logs`:
+
+- **Schema**: [box-runtime-schema.sql](../clickhouse/box-runtime-schema.sql) creates
+  `box_runtime.box_logs` (`ReplacingMergeTree`, 15 columns, `PARTITION BY toYYYYMMDD(expires_at)`,
+  `ORDER BY (organization_id, box_id, epoch, seq)`, `TTL expires_at DELETE`,
+  `ttl_only_drop_parts = 1`, and a `bloom_filter(0.01)` index on `execution_id`).
+- **Accounts**: [box-logs-accounts.sql](../clickhouse/box-logs-accounts.sql) provisions
+  least-privilege `box_logs_writer` (`INSERT, SHOW COLUMNS` on `box_runtime.box_logs` only)
+  and `box_logs_reader` (`box_logs_reader_limits` profile with `readonly = 1` and
+  `max_concurrent_queries_for_user = 64`, separate from `otel_openapi_reader`).
+- **Managed ClickHouse**: apply both SQL files (substituting `box_logs_writer` / `box_logs_reader`
+  credentials) before enabling the runtime-logs collector.
+- **Dedicated Collector**: `apps/otel-collector/config.runtime-logs.yaml` runs the
+  `boxlite_runtime_logs` receiver on port `4319` with a locked max replica cap
+  (`awsRuntimeLogsCollectorProvider` / `gcpRuntimeLogsCollectorProvider`). Each replica
+  verifies Runner bearer auth, Box ownership, and boot `epoch` via
+  `POST /api/internal/runtime-logs/authorize` (allowing current `epoch` and a 60s tail-flush
+  grace for `epoch - 1` on the same runner, rejecting stale/foreign epochs with `409`),
+  coalesces cross-Runner batches with ZSTD + `async_insert=1&wait_for_async_insert=1`
+  before returning `200`, and forwards non-gap records asynchronously to customer-configured
+  OTLP endpoints without blocking ClickHouse writes.
+- **Organization allowlist**: both `mainLogsEnabled` and `execLogsEnabled` default to `false`
+  and are managed exclusively by platform admins via
+  `GET/PUT /api/admin/organizations/{organizationId}/runtime-logs`. Organizations with either
+  flag enabled bypass the warm pool so log subscriptions arm before VM boot, and each boot
+  atomically allocates a persistent monotonic `box.log_epoch`.
+
+Sources: [shared contract](../mdeploy/stack/clickhouse.ts), [schema renderer](../mdeploy/stack/clickhouse-host.ts), [collector](../../otel-collector/config.yaml), [runtime-logs collector](../../otel-collector/config.runtime-logs.yaml).

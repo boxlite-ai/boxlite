@@ -67,6 +67,11 @@ import {
 import { TtlLruCache } from '../../common/utils/ttl-lru-cache.util'
 import { Singleflight } from '../../common/utils/singleflight.util'
 
+export interface RuntimeLogsPolicy {
+  mainLogsEnabled: boolean
+  execLogsEnabled: boolean
+}
+
 @Injectable()
 export class OrganizationService implements OnModuleInit, TrackableJobExecutions, OnApplicationShutdown {
   private static readonly DEFAULT_ORGANIZATION_NAME = 'Default Organization'
@@ -78,6 +83,8 @@ export class OrganizationService implements OnModuleInit, TrackableJobExecutions
   private defaultBoxLimitedNetworkEgress: boolean
   private readonly nestedVirtualizationCache = new TtlLruCache<string, boolean>(1_000, 60_000)
   private readonly nestedVirtualizationSingleflight = new Singleflight()
+  private readonly runtimeLogsCache = new TtlLruCache<string, RuntimeLogsPolicy>(1_000, 60_000)
+  private readonly runtimeLogsSingleflight = new Singleflight()
   private organizationAccessCache?: OrganizationAccessCache
 
   constructor(
@@ -217,6 +224,70 @@ export class OrganizationService implements OnModuleInit, TrackableJobExecutions
     const enabled = organization.nestedVirtualizationEnabled === true
     if (cacheEnabled) this.nestedVirtualizationCache.set(canonicalOrganizationId(organizationId), enabled)
     return enabled
+  }
+
+  async setRuntimeLogsPolicy(
+    organizationId: string,
+    next: RuntimeLogsPolicy,
+  ): Promise<{ before: RuntimeLogsPolicy; after: RuntimeLogsPolicy }> {
+    const after: RuntimeLogsPolicy = {
+      mainLogsEnabled: next.mainLogsEnabled === true,
+      execLogsEnabled: next.execLogsEnabled === true,
+    }
+    const before = await this.organizationRepository.manager.transaction(async (manager) => {
+      const org = await manager.findOne(Organization, {
+        where: { id: organizationId },
+        select: { id: true, mainLogsEnabled: true, execLogsEnabled: true },
+        lock: { mode: 'pessimistic_write' },
+      })
+      if (!org) throw new NotFoundException('Organization not found')
+      const prev: RuntimeLogsPolicy = {
+        mainLogsEnabled: org.mainLogsEnabled === true,
+        execLogsEnabled: org.execLogsEnabled === true,
+      }
+      await manager.update(Organization, organizationId, {
+        mainLogsEnabled: after.mainLogsEnabled,
+        execLogsEnabled: after.execLogsEnabled,
+      })
+      return prev
+    })
+    this.runtimeLogsCache.delete(canonicalOrganizationId(organizationId))
+    await invalidateOrganizationAccessCache(this.redis, organizationId)
+    return { before, after }
+  }
+
+  /** Admission-time read (for warm-pool bypass): bounded by 60s cache, fail-closed on missing org. */
+  @WithInstrumentation('organization.runtime_logs_policy')
+  async getRuntimeLogsPolicy(organizationId: string): Promise<RuntimeLogsPolicy> {
+    const cacheEnabled = this.configService.get('apiModuleCache.enabled') === true
+    const cached = cacheEnabled ? this.runtimeLogsCache.get(canonicalOrganizationId(organizationId)) : undefined
+    if (cached !== undefined) return cached
+
+    return this.runtimeLogsSingleflight.run(organizationId, () => this.readRuntimeLogs(organizationId, cacheEnabled))
+  }
+
+  /** Dispatch/authorization read: always hits Postgres directly so disabling takes effect immediately. */
+  readRuntimeLogsPolicy(organizationId: string): Promise<RuntimeLogsPolicy> {
+    return this.runtimeLogsSingleflight.run(`${organizationId}:policy`, () =>
+      this.readRuntimeLogs(organizationId, false),
+    )
+  }
+
+  private async readRuntimeLogs(organizationId: string, cacheEnabled: boolean): Promise<RuntimeLogsPolicy> {
+    const organization = await this.organizationRepository.findOne({
+      where: { id: organizationId },
+      select: { id: true, mainLogsEnabled: true, execLogsEnabled: true },
+      cache: false,
+    })
+    if (!organization) {
+      return { mainLogsEnabled: false, execLogsEnabled: false }
+    }
+    const policy: RuntimeLogsPolicy = {
+      mainLogsEnabled: organization.mainLogsEnabled === true,
+      execLogsEnabled: organization.execLogsEnabled === true,
+    }
+    if (cacheEnabled) this.runtimeLogsCache.set(canonicalOrganizationId(organizationId), policy)
+    return policy
   }
 
   async findByIds(organizationIds: string[]): Promise<Organization[]> {
@@ -462,7 +533,22 @@ export class OrganizationService implements OnModuleInit, TrackableJobExecutions
     if (!organization) {
       return null
     }
+    return this.decryptOrganizationOtelConfig(organization)
+  }
 
+  async getOtelConfigByOrganizationId(organizationId: string): Promise<OtelConfigDto | null> {
+    const organization = await this.organizationRepository.findOne({
+      where: { id: organizationId },
+      select: { id: true, _experimentalConfig: true },
+      cache: false,
+    })
+    if (!organization) {
+      return null
+    }
+    return this.decryptOrganizationOtelConfig(organization)
+  }
+
+  private async decryptOrganizationOtelConfig(organization: Organization): Promise<OtelConfigDto | null> {
     if (!organization._experimentalConfig || !organization._experimentalConfig.otel) {
       return null
     }

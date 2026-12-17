@@ -22,8 +22,15 @@
 
 import type { ClickHouse } from '../../clickhouse.ts'
 import { CLICKHOUSE_PASSWORD_VARIABLE } from '../../clickhouse.ts'
-import type { Collector, CollectorProvider, CollectorRequest } from '../../collector.ts'
-import { OTLP_HTTP_PORT } from '../../collector.ts'
+import type {
+  Collector,
+  CollectorProvider,
+  CollectorRequest,
+  RuntimeLogsCollector,
+  RuntimeLogsCollectorProvider,
+  RuntimeLogsCollectorRequest,
+} from '../../collector.ts'
+import { OTLP_HTTP_PORT, RUNTIME_LOGS_HTTP_PORT } from '../../collector.ts'
 import type { Placement } from '../../network.ts'
 import { CLOUDRUN_EXECUTION_ENVIRONMENT } from './cloudrun.ts'
 import { containerEnvironment, secretIdOf } from './secret-env.ts'
@@ -62,9 +69,9 @@ export const gcpCollectorProvider =
       (variable) =>
         new gcp.secretmanager.SecretIamMember(`OtelCollectorSecretAccess-${variable}`, {
           project,
-          secretId: $util.output(addresses[variable] as $util.Input<string>).apply((reference: string) =>
-            secretIdOf(reference),
-          ),
+          secretId: $util
+            .output(addresses[variable] as $util.Input<string>)
+            .apply((reference: string) => secretIdOf(reference)),
           role: 'roles/secretmanager.secretAccessor',
           member: placement.serviceAccount.apply((email: string) => `serviceAccount:${email}`),
         }),
@@ -140,6 +147,81 @@ export const gcpCollectorProvider =
       // Cloud Run answers on 443 with no port suffix, so unlike the AWS side
       // there is nothing to append: the URI is the endpoint.
       otlpUrl: service.uri,
+      ready: [service, invoker, ...readable],
+    }
+  }
+
+/** Dedicated runtime-logs collector Cloud Run service with locked maxInstanceCount. */
+export const gcpRuntimeLogsCollectorProvider =
+  ({
+    project,
+    region,
+    placement,
+    dependsOn,
+  }: {
+    project: string
+    region: string
+    placement: Extract<Placement, { cloud: 'gcp' }>
+    dependsOn: any[]
+  }): RuntimeLogsCollectorProvider =>
+  (request: RuntimeLogsCollectorRequest): RuntimeLogsCollector => {
+    const replicas = Math.max(1, Math.floor(request.maxReplicas))
+    const name = instanceFor({ app: $app.name, stage: $app.stage, artifact: 'runtime-logs-collector' })
+    const addresses: Record<string, $util.Input<string>> = { ...request.secrets }
+    const readable = Object.keys(addresses).map(
+      (variable) =>
+        new gcp.secretmanager.SecretIamMember(`RuntimeLogsCollectorSecretAccess-${variable}`, {
+          project,
+          secretId: $util
+            .output(addresses[variable] as $util.Input<string>)
+            .apply((reference: string) => secretIdOf(reference)),
+          role: 'roles/secretmanager.secretAccessor',
+          member: placement.serviceAccount.apply((email: string) => `serviceAccount:${email}`),
+        }),
+    )
+
+    const service = new gcp.cloudrunv2.Service(
+      'RuntimeLogsCollector',
+      {
+        name,
+        project,
+        location: region,
+        labels: { stage: $app.stage },
+        ingress: 'INGRESS_TRAFFIC_INTERNAL_ONLY',
+        template: {
+          executionEnvironment: CLOUDRUN_EXECUTION_ENVIRONMENT,
+          serviceAccount: placement.serviceAccount,
+          scaling: { minInstanceCount: 1, maxInstanceCount: replicas },
+          vpcAccess: {
+            egress: 'PRIVATE_RANGES_ONLY',
+            networkInterfaces: [{ subnetwork: placement.egressSubnetwork }],
+          },
+          containers: [
+            {
+              image: request.image,
+              args: ['--config', '/otelcol/runtime-logs-config.yaml'],
+              ports: { name: 'http1', containerPort: RUNTIME_LOGS_HTTP_PORT },
+              envs: containerEnvironment({
+                values: { ...request.environment, RUNTIME_LOGS_MAX_REPLICAS: String(replicas) },
+                addresses,
+              }),
+            },
+          ],
+        },
+      },
+      { dependsOn: [...dependsOn, ...readable] },
+    )
+
+    const invoker = new gcp.cloudrunv2.ServiceIamMember('RuntimeLogsCollectorInvoker', {
+      project,
+      location: region,
+      name: service.name,
+      role: 'roles/run.invoker',
+      member: 'allUsers',
+    })
+
+    return {
+      ingestUrl: service.uri,
       ready: [service, invoker, ...readable],
     }
   }

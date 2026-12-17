@@ -19,8 +19,15 @@
 
 import type { ClickHouse } from '../../clickhouse.ts'
 import { CLICKHOUSE_PASSWORD_VARIABLE } from '../../clickhouse.ts'
-import type { Collector, CollectorProvider, CollectorRequest } from '../../collector.ts'
-import { COLLECTOR_HEALTH_PORT, OTLP_HTTP_PORT } from '../../collector.ts'
+import type {
+  Collector,
+  CollectorProvider,
+  CollectorRequest,
+  RuntimeLogsCollector,
+  RuntimeLogsCollectorProvider,
+  RuntimeLogsCollectorRequest,
+} from '../../collector.ts'
+import { COLLECTOR_HEALTH_PORT, OTLP_HTTP_PORT, RUNTIME_LOGS_HTTP_PORT } from '../../collector.ts'
 import type { WorkloadHost } from '../../cluster.ts'
 
 const HEALTH = {
@@ -92,6 +99,58 @@ export const awsCollectorProvider =
       // consumer concatenates a path onto. Composed here so four call sites do
       // not each have to remember to strip one.
       otlpUrl: service.url.apply((url: string) => `${url.replace(/\/$/, '')}:${OTLP_HTTP_PORT}`),
+      ready: [service],
+    }
+  }
+
+/** Dedicated runtime-logs collector deployment with locked max writer replicas. */
+export const awsRuntimeLogsCollectorProvider =
+  ({
+    host,
+    clickhouse,
+    dependsOn,
+  }: {
+    host: Extract<WorkloadHost, { cloud: 'aws' }>
+    clickhouse: ClickHouse
+    dependsOn: any[]
+  }): RuntimeLogsCollectorProvider =>
+  (request: RuntimeLogsCollectorRequest): RuntimeLogsCollector => {
+    const replicas = Math.max(1, Math.floor(request.maxReplicas))
+    const service = new sst.aws.Service(
+      'RuntimeLogsCollector',
+      {
+        cluster: host.cluster,
+        image: request.image,
+        wait: clickhouse.active,
+        scaling: { min: replicas, max: replicas },
+        command: ['--config', '/otelcol/runtime-logs-config.yaml'],
+        loadBalancer: {
+          public: false,
+          rules: [
+            { listen: `${RUNTIME_LOGS_HTTP_PORT}/http`, forward: `${RUNTIME_LOGS_HTTP_PORT}/http` },
+            { listen: '80/http', forward: `${COLLECTOR_HEALTH_PORT}/http` },
+          ],
+          health: {
+            [`${RUNTIME_LOGS_HTTP_PORT}/http`]: { path: '/healthz', ...HEALTH, successCodes: '200' },
+            [`${COLLECTOR_HEALTH_PORT}/http`]: { path: '/health/status', ...HEALTH },
+          },
+        },
+        environment: {
+          ...request.environment,
+          RUNTIME_LOGS_MAX_REPLICAS: String(replicas),
+        },
+        ssm: request.secrets,
+        transform: {
+          loadBalancer: (args: any) => {
+            args.loadBalancerType = 'application'
+          },
+        },
+      },
+      { dependsOn },
+    )
+
+    return {
+      ingestUrl: service.url.apply((url: string) => `${url.replace(/\/$/, '')}:${RUNTIME_LOGS_HTTP_PORT}`),
       ready: [service],
     }
   }

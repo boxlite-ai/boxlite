@@ -1002,6 +1002,7 @@ A successful handoff means local queue delivery. Persist data separately if need
 
 A second pending subscription or configuration after boot returns an error.
 An unsupported guest reports an error through the receiver and boot continues.
+When a runner requests a single source (`main` only or `exec` only), the guest filters before creating log readers and confirms support via response metadata; older guests without source-filter confirmation are closed before bootstrap rather than widening collection scope.
 Dropping the receiver stops observation. Reconfigure on a fresh handle for each restart,
 restore or clone. A live snapshot leaves the source receiver intact.
 
