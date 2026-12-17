@@ -321,6 +321,7 @@ export const pulumiDeploy = async ({
   type DeploymentPlan = {
     steps: Step[]
     legacy: string[]
+    preserveStartup?: ReadonlySet<string>
     runner?: ReturnType<typeof readRunnerState>
   }
 
@@ -331,13 +332,14 @@ export const pulumiDeploy = async ({
       return { steps: [{ phase: 'api', targets: componentTargets({ ...current, components }) }], legacy: [] }
     }
     const runner = components === 'runner' ? readRunnerState(current) : undefined
-    const { legacy, desiredVMs, hasExisting } = runnerStartupPlan(runner ?? runnerInventory(current), startupScript)
-    if (runner) return { steps: runnerSteps(runner, legacy), runner, legacy }
+    const { legacy, desiredVMs, hasExisting, preserveStartup } =
+      runnerStartupPlan(runner ?? runnerInventory(current), startupScript, log)
+    if (runner) return { steps: runnerSteps(runner, legacy), runner, legacy, preserveStartup }
 
     const steps: Step[] = legacy.length ? [{ phase: 'adopt', targets: legacy }] : []
     if (intent === 'diff' || !hasExisting) steps.push({ phase: 'full' })
     else steps.push({ phase: 'full-policy' }, { phase: 'boot', targets: [...desiredVMs, grantUrn(app, stage) + '*'] })
-    return { steps, legacy }
+    return { steps, legacy, preserveStartup }
   }
 
   function runnerSteps(runner: ReturnType<typeof readRunnerState>, legacy: string[]): Step[] {
@@ -378,9 +380,11 @@ export const pulumiDeploy = async ({
   }
 
   // Combined updates may change the fleet. Select the final policy targets from the published checkpoint.
-  function retirementPlan(runner: ReturnType<typeof readRunnerState>): DeploymentPlan {
+  function retirementPlan(runner: ReturnType<typeof readRunnerState>, preserveStartup?: ReadonlySet<string>): DeploymentPlan {
     const steps: Step[] = []
-    if (runner.hasGrant && installedRunnerSelector(runner).kind === 'release') {
+    const stillNeeded = runner.instances.some(vm =>
+      preserveStartup?.has(vm.urn) && vm.dependencies?.includes(runner.grant))
+    if (runner.hasGrant && !stillNeeded && installedRunnerSelector(runner).kind === 'release') {
       steps.push({ phase: 'confirm-startup', targets: runner.policies.map(p => p.urn) },
         { phase: 'retire-grant', targets: [runner.grant] })
     }
@@ -417,8 +421,10 @@ export const pulumiDeploy = async ({
 
   function validateDeploymentStep(resources: DeployedResource[], phase: RunnerPhase) {
     const retirement = !manual && (step.phase === 'confirm-startup' || step.phase === 'retire-grant')
+    const plan = planDeployment(resources)
+    const { preserveStartup } = plan
     const { steps, legacy, runner } = retirement
-      ? retirementPlan(readRunnerState({ app, stage, environment, resources })) : planDeployment(resources)
+      ? retirementPlan(readRunnerState({ app, stage, environment, resources }), preserveStartup) : plan
     const current = steps.find(s => s.phase === step.phase && s.batch === step.batch)
     if (!current || JSON.stringify(current.targets) !== JSON.stringify(step.targets)) {
       throw new Error('Scoped targets changed before execution; review the stage with --components api+runner')
@@ -439,14 +445,15 @@ export const pulumiDeploy = async ({
 
     if (legacy.length && (phase === 'full' || phase === 'boot')) {
       if (intent === 'deploy') throw new Error('Runner startup field still needs adoption; retry the deployment')
-      log(`After adoption, publish the candidate startup script to: ${legacy.join(', ')}`)
+      const eligible = legacy.filter(urn => !preserveStartup?.has(urn))
+      if (eligible.length) log(`After adoption, publish the candidate startup script to: ${eligible.join(', ')}`)
     }
     const boot = (phase === 'boot' || phase === 'confirm-startup' || phase === 'retire-grant') && intent === 'deploy'
     let installedRunner
     if (boot || components === 'api') {
       const fleet = runner ?? readRunnerState({ app, stage, resources, environment })
       if (boot) verifyRunnerPolicyRevisions(fleet, livePolicyRevision)
-      if (!manual && phase === 'boot') afterBoot = retirementPlan(fleet).steps
+      if (!manual && phase === 'boot') afterBoot = retirementPlan(fleet, preserveStartup).steps
       if (phase === 'confirm-startup') {
         for (const batch of fleet.batches) {
           const { urn, revision } = assignment(fleet.policies, batch)
@@ -455,7 +462,7 @@ export const pulumiDeploy = async ({
       }
       installedRunner = installedRunnerSelector(fleet)
     }
-    if (!manual) return { installedRunner }
+    if (!manual) return { installedRunner, preserveStartup }
     if (!runner) throw new PulumiDeployError('Manual updates require the Runner component')
     // Check every host before the first policy write, then read again under the boot update's lock.
     const manualBoot = {

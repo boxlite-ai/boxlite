@@ -122,7 +122,7 @@ To test this PR's deployment program, dispatch the workflow with
 
 ## Runner convergence
 
-Runner hosts retain local box state and are protected against replacement. Existing GCP hosts keep their boot disk and disk attachments. Runner deployments update their startup script in place for the next boot.
+Runner hosts retain local box state and are protected against replacement. Existing GCP hosts keep their boot disk and disk attachments. Runner deployments update the startup script in place for the next boot when [both disk records verify](../docs/gcp/runners.md#data-disk).
 
 OS Config applies binary and unit-environment updates to running GCP hosts. AWS uses its own [Runner update procedure](../docs/aws/runners.md).
 
@@ -241,11 +241,11 @@ GCP workflow preflight rejects an API-only candidate that cannot read the instal
 New API secret references and a Runner release-to-build transition include their required read grants, even when absent from old state.
 Shared infrastructure changes require a full deployment; scoped updates skip the unrelated DNS/certificate preflight.
 
-On GCP, a Runner-only release validates the Runner manifest and archive digests. It publishes the existing canary and fleet assignments, then writes the same artifact into each VM's `metadata["startup-script"]`. The guest agent applies the running-service upgrade asynchronously. OS Config verifies the running executable even for a release with the same version and a matching disk record.
+On GCP, a Runner-only release validates the Runner manifest and archive digests. It publishes the existing canary and fleet assignments, then writes the same artifact into each verified VM's `metadata["startup-script"]`. The guest agent applies the running-service upgrade asynchronously. OS Config verifies the running executable even for a release with the same version and a matching disk record.
 
 When a boot script requests a release, the installer verifies the installed binary against its SHA-256-bound version receipt. A newer executable or one whose version cannot be verified stays in place while startup continues. Fresh hosts and verified forward upgrades install the selected release. Intentional downgrades use `runner:update --allow-downgrade`.
 
-A VM with the creation-time `metadataStartupScript` field is adopted automatically using its exact recorded script. The next update publishes the candidate script in place. A new VM receives the mutable key at creation, including its own registration token and disk settings.
+A VM with the creation-time `metadataStartupScript` field is adopted automatically using its exact recorded script. If either attachment list is missing or empty, the VM keeps its recorded script and any required artifact grant until both disk records verify. A new VM receives the mutable key at creation, including its own registration token and disk settings.
 
 API-only preserves the recorded grant and VM dependencies. During a GCS build-to-release switch, Runner-only and combined updates retain `RunnerArtifactsRead` through boot publication. A failed policy update stops boot publication.
 

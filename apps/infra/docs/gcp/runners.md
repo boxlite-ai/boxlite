@@ -170,7 +170,9 @@ The attachment is fixed at creation too: a host that existed before its disk doe
 and that disk stays unattached, and billed, until the host is destroyed and recreated; a `--replace`
 would carry the ignored attachment over.
 
-Runner-only and combined deployments check each retained VM before writing stack configuration and again under the Pulumi stack lock. Each VM must have exactly one `boxlite-data` attachment. Its checkpoint source must match the stage project, VM zone and disk name for that Runner slot.
+Runner-only and combined deployments check each retained VM before writing stack configuration and again under the Pulumi stack lock. Pulumi records the requested attachments in `inputs.attachedDisks` and the provider's last observation in `outputs.attachedDisks`. Each populated list must contain exactly one `boxlite-data` entry pointing to the expected project, VM zone and slot disk.
+
+If either list is absent or empty, mdeploy warns and keeps that VM's startup script and any artifact read grant it uses. OS Config still updates the running service, and VMs with verified disks receive the candidate script. A conflicting or unreadable record on either side blocks deployment even if the other list is missing.
 
 ```text
 VM 2 mount    boxlite-data → …/disks/<app>-<stage>-runner-data-2-replacement
@@ -180,7 +182,11 @@ Resize target               …/disks/<app>-<stage>-runner-data-2
 
 Both a project-relative disk ID and its full Compute v1 HTTPS selfLink identify the same resource. A missing or mismatched source blocks preview and deployment, even if the original disk still exists.
 
-After a manual disk change, refresh the checkpoint and verify the attachment. Reconcile the data and disk identity before retrying. Deployment never reattaches a disk to resolve a mismatch.
+On a warning, verify the filesystem backing `/var/lib/boxlite` before relying on automatic growth. The resize target can name an unattached disk. Preserve any existing data when migrating to a dedicated disk.
+
+After a manual disk change, refresh and verify both records. [The provider bridge](https://github.com/pulumi/pulumi-terraform-bridge/blob/v3.138.0/pkg/tfbridge/schema.go#L2028-L2037) refreshes existing input keys and can leave a missing key absent.
+
+Deployment never reattaches a disk. Once both records match, the next rollout updates the script normally.
 
 API-only deployments leave storage untouched. Manual `runner:update` preserves the recorded storage setup when replacing the installer.
 

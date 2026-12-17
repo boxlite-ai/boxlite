@@ -60,8 +60,8 @@ const unwrap = (input: any): any =>
 
 /** Capture real provider constructor calls, taking resource types from the installed SDK. */
 const runnerState = (count: number, build = false, {
-  runnerZones, prior = [], targetStage = stage, installed, manualPolicy, manualBoot, runnerEnv, phase = 'full',
-}: { runnerZones?: Map<string, string>; prior?: DeployedResource[]; targetStage?: string; installed?: StackRunnerBinary; manualPolicy?: ProgramInput['manualPolicy']; manualBoot?: ProgramInput['manualBoot']; runnerEnv?: string; phase?: ProgramInput['phase'] } = {}) => {
+  runnerZones, prior = [], targetStage = stage, installed, manualPolicy, manualBoot, runnerEnv, preserveStartup, phase = 'full',
+}: { runnerZones?: Map<string, string>; prior?: DeployedResource[]; targetStage?: string; installed?: StackRunnerBinary; manualPolicy?: ProgramInput['manualPolicy']; manualBoot?: ProgramInput['manualBoot']; runnerEnv?: string; preserveStartup?: ReadonlySet<string>; phase?: ProgramInput['phase'] } = {}) => {
   const prefix = `urn:pulumi:${targetStage}::${app}::`
   const resources: (DeployedResource & { name: string; options: any })[] = []
   const namespace = (sdk: object, path: string[] = []): any =>
@@ -70,6 +70,9 @@ const runnerState = (count: number, build = false, {
       construct: (_target, [name, args, options]) => {
         const type = path.reduce((value: any, key) => value[key], sdk).__pulumiType as string
         const resource = { name, type, urn: `${prefix}${type}::${name}`, inputs: unwrap(args), options,
+          ...(type === 'gcp:compute/instance:Instance' && {
+            outputs: { name: args.name, attachedDisks: unwrap(args.attachedDisks) },
+          }),
           ...(type === 'gcp:osconfig/osPolicyAssignment:OsPolicyAssignment' && {
             outputs: { name: args.name, location: args.location, revisionId: 'fixture-revision' },
           }),
@@ -100,7 +103,7 @@ const runnerState = (count: number, build = false, {
   })
   gcpRunnerProvider({
     project,
-    ...{ startup: { phase, resources: prior, manualPolicy, manualBoot } },
+    ...{ startup: { phase, resources: prior, manualPolicy, manualBoot, preserveStartup } },
     runnerZones,
     legacyFleetZone: legacyFleetZoneFromState(app, targetStage, prior),
     zone: scope.zone ?? `${region}-a`,
@@ -134,8 +137,10 @@ function resourceNamed(resources: Checkpoint, name: string) {
   return resource
 }
 
-function dataAttachment(vm: Checkpoint[number]) {
-  const disks = vm.inputs?.attachedDisks
+function dataAttachment(vm: Checkpoint[number], field: 'inputs' | 'outputs' = 'inputs') {
+  const record = vm[field]
+  assert.ok(record && 'attachedDisks' in record)
+  const disks = record.attachedDisks
   assert.ok(Array.isArray(disks) && disks.length === 1 && typeof disks[0].source === 'string')
   return disks[0] as { source: string; deviceName: string }
 }
@@ -293,19 +298,34 @@ for (const intent of ['diff', 'deploy'] as const) {
   })
 }
 
-for (const components of ['runner', 'api+runner'] as const) {
+function protectedValue(value: unknown) {
+  return {
+    '4dabf18193072939515e22adb298388d': '1b47061264138c4ac30d75fd1eb44270',
+    plaintext: JSON.stringify(value),
+  }
+}
+
+for (const [components, field] of [
+  ['runner', 'inputs'], ['runner', 'outputs'],
+  ['api+runner', 'inputs'], ['api+runner', 'outputs'],
+] as const) {
   for (const intent of ['diff', 'deploy'] as const) {
-    for (const problem of ['missing device', 'wrong device', 'replacement', 'other project', 'other zone',
-      'other host', 'missing source', 'duplicate device', 'untrusted URL'] as const) {
-      test(`${components} ${intent} refuses an unsafe Runner disk before any write: ${problem}`, async () => {
+    for (const problem of ['malformed list', 'wrong device', 'replacement', 'other project', 'other zone',
+      'other host', 'missing source', 'duplicate device', 'untrusted URL', 'invalid secret', 'missing peer'] as const) {
+      test(`${components} ${intent} rejects unsafe ${field}.attachedDisks before any write: ${problem}`, async () => {
         const resources = runnerState(2)
         const vm = resourceNamed(resources, 'Runner-runner-2')
-        assert.ok(vm.inputs)
-        const disk = dataAttachment(vm)
+        const properties = vm[field]
+        assert.ok(properties)
+        const disk = dataAttachment(vm, field)
         switch (problem) {
-          case 'missing device':
-            Reflect.deleteProperty(vm.inputs, 'attachedDisks')
-            startupMetadata(vm)['startup-script'] = '#!/bin/bash\n# Existing root disk setup\n'
+          case 'malformed list': Object.assign(properties, { attachedDisks: null }); break
+          case 'missing peer':
+            Reflect.deleteProperty(vm[field === 'inputs' ? 'outputs' : 'inputs']!, 'attachedDisks')
+            disk.source += '-replacement'
+            break
+          case 'invalid secret':
+            Object.assign(properties, { attachedDisks: { ...protectedValue([disk]), plaintext: 'invalid-private-value' } })
             break
           case 'wrong device': disk.deviceName = 'other'; break
           case 'replacement': disk.source += '-replacement'; break
@@ -313,7 +333,7 @@ for (const components of ['runner', 'api+runner'] as const) {
           case 'other zone': disk.source = disk.source.replace(/\/zones\/[^/]+\//, '/zones/us-west1-f/'); break
           case 'other host': disk.source = dataAttachment(resourceNamed(resources, 'Runner')).source; break
           case 'missing source': Reflect.deleteProperty(disk, 'source'); break
-          case 'duplicate device': Object.assign(vm.inputs, { attachedDisks: [disk, { ...disk, source: disk.source + '-copy' }] }); break
+          case 'duplicate device': Object.assign(properties, { attachedDisks: [disk, { ...disk, source: disk.source + '-copy' }] }); break
           case 'untrusted URL': disk.source = 'https://example.test/compute/v1/' + disk.source; break
         }
         const writes: string[] = []
@@ -325,40 +345,94 @@ for (const components of ['runner', 'api+runner'] as const) {
             exportStack: async () => ({ deployment: { resources } }), info: async () => undefined,
             setAllConfig: record, up: record, preview: record, refresh: record, destroy: record,
           }),
-        }), /Runner-runner-2.*boxlite-data.*migrat/i)
+        }), (error: Error) => {
+          assert.match(error.message, /Runner-runner-2/)
+          assert.ok(error.message.includes(field + '.attachedDisks'))
+          assert.doesNotMatch(error.message, /invalid-private-value/)
+          if (problem !== 'invalid secret') assert.match(error.message, /boxlite-data.*migrat/i)
+          return true
+        })
         assert.deepEqual(writes, [])
       })
     }
   }
 
   for (const change of ['removed', 'replaced'] as const) {
-    test(`${components} rechecks a ${change} disk under the stack lock before registering resources`, async () => {
-      const before = runnerState(2)
-      const current = runnerState(2)
+    test(`${components} rechecks a ${change} disk in ${field} under the stack lock before registering resources`, async () => {
+      const before = runnerState(2, true)
+      const current = runnerState(2, false, { phase: 'policy', prior: before })
       const vm = resourceNamed(current, 'Runner-runner-2')
-      assert.ok(vm.inputs)
-      if (change === 'removed') Object.assign(vm.inputs, { attachedDisks: [] })
-      else dataAttachment(vm).source += '-replacement'
+      const properties = vm[field]
+      assert.ok(properties)
+      if (change === 'removed') Object.assign(properties, { attachedDisks: [] })
+      else dataAttachment(vm, field).source += '-replacement'
       const logs: string[] = []
       let reads = 0
-      let registrations = 0
+      const rendered: Checkpoint[] = []
+      let message: string | undefined
       const result = await pulumiDeploy({
         components, intent: 'deploy', config, scope, identity, state: { bucket: 'test-state' },
         stageEnvironment: { RUNNERS: '2', PULUMI_CONFIG_PASSPHRASE: 'fixture' }, log: line => logs.push(line),
-        programWith: () => async () => { registrations++; return {} },
+        lookupPolicyRevision: () => 'fixture-revision',
+        programWith: input => async () => {
+          rendered.push(runnerState(2, false, { ...input, prior: current }))
+          return {}
+        },
         createStackWith: async ({ program }) => ({
           exportStack: async () => ({ deployment: { resources: reads++ ? current : before } }),
-          up: async () => { await program() },
-          setAllConfig: async () => {}, info: async () => undefined,
+          up: async options => { await program(); message = options.message },
+          setAllConfig: async () => {}, info: async () => ({ message, result: 'succeeded' }),
           preview: async () => assert.fail(), refresh: async () => assert.fail(), destroy: async () => assert.fail(),
         }),
       })
-      assert.equal(registrations, 0)
-      assert.equal(result, 1)
+      if (change === 'removed') {
+        assert.equal(result, 0, logs.join('\n'))
+        const boot = rendered.at(-1)!
+        const kept = resourceNamed(boot, vm.name)
+        assert.equal(startupMetadata(kept)['startup-script'], startupMetadata(vm)['startup-script'])
+        assert.ok(kept.dependencies?.includes(resourceNamed(boot, 'RunnerArtifactsRead').urn))
+        assert.match(startupMetadata(resourceNamed(boot, 'Runner'))['startup-script'], /RUNNER_TAG=/)
+        assert.match(logs.join('\n'), /warning.*Runner-runner-2/i)
+      } else {
+        assert.equal(rendered.length, 0)
+        assert.equal(result, 1)
+      }
       assert.match(logs.join('\n'), /Runner-runner-2.*boxlite-data/)
+      assert.ok(logs.join('\n').includes(field + '.attachedDisks'))
     })
   }
 }
+
+test('a combined preview retains the root disk boot script when both attachment lists are missing', async () => {
+  const resources = runnerState(1, true)
+  const vm = resourceNamed(resources, 'Runner')
+  const metadata = startupMetadata(vm)
+  const original = metadata['startup-script']
+  Reflect.deleteProperty(metadata, 'startup-script')
+  Object.assign(vm.inputs!, { metadataStartupScript: protectedValue(original) })
+  Reflect.deleteProperty(vm.inputs!, 'attachedDisks')
+  Object.assign(vm.outputs!, { attachedDisks: [] })
+  const logs: string[] = []
+  let planned: Checkpoint = []
+  const code = await pulumiDeploy({
+    components: 'api+runner', intent: 'diff', config, scope, identity, state: { bucket: 'fixture' },
+    stageEnvironment: { PULUMI_CONFIG_PASSPHRASE: 'fixture' }, log: line => logs.push(line),
+    programWith: input => async () => {
+      planned = runnerState(1, false, { ...input, prior: resources })
+      return {}
+    },
+    createStackWith: async ({ program }) => ({
+      exportStack: async () => ({ deployment: { resources } }), setAllConfig: async () => {}, info: async () => undefined,
+      preview: async () => { await program() },
+      up: async () => assert.fail(), refresh: async () => assert.fail(), destroy: async () => assert.fail(),
+    }),
+  })
+  assert.equal(code, 0, logs.join('\n'))
+  assert.match(logs.join('\n'), /warning.*Runner.*boxlite-data/i)
+  assert.doesNotMatch(logs.join('\n'), /publish the candidate startup script/)
+  assert.equal(startupMetadata(resourceNamed(planned, vm.name))['startup-script'], original)
+  assert.ok(resourceNamed(planned, vm.name).dependencies?.includes(resourceNamed(planned, 'RunnerArtifactsRead').urn))
+})
 
 test('missing, deleted and foreign-stack workloads never become empty or full target sets', () => {
   for (const resources of [
@@ -387,9 +461,14 @@ for (const components of ['api', 'runner', 'api+runner'] as const) {
       const calls: { method: string; options: any }[] = []
       const logs: string[] = []
       const runners = runnerState(1)
-      const disk = dataAttachment(resourceNamed(runners, 'Runner'))
+      const vm = resourceNamed(runners, 'Runner')
+      const disk = dataAttachment(vm, intent === 'diff' ? 'inputs' : 'outputs')
       if (components === 'api') disk.source += '-replacement'
       else disk.source = `https://${intent === 'diff' ? 'www' : 'compute'}.googleapis.com/compute/v1/${disk.source}`
+      const field = intent === 'diff' ? 'inputs' : 'outputs'
+      const record = vm[field]
+      assert.ok(record)
+      Object.assign(record, { attachedDisks: protectedValue([dataAttachment(vm, field)]) })
       const resources = [...apiState(), ...runners]
       const result = await run({
         argv: ['--stage', stage, '--components', components, ...(intent === 'diff' ? ['--diff'] : [])],
@@ -953,9 +1032,7 @@ test('adoption preserves each old boot script and keeps the grant through boot p
     if (!r.type.endsWith(':Instance')) return r
     const inputs = r.inputs as any
     const { ['startup-script']: boot, ...metadata } = inputs.metadata
-    return { ...r, inputs: { ...inputs, metadata, metadataStartupScript: {
-      '4dabf18193072939515e22adb298388d': '1b47061264138c4ac30d75fd1eb44270', plaintext: JSON.stringify(boot),
-    } } }
+    return { ...r, inputs: { ...inputs, metadata, metadataStartupScript: protectedValue(boot) } }
   })
   const policy = runnerState(2, false, { prior: legacy, phase: 'policy' })
   assert.ok(policy.some(r => r.name === 'RunnerArtifactsRead'), 'old VM scripts still require their read grant')
