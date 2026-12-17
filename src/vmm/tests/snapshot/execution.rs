@@ -781,6 +781,8 @@ fn file_export_refuses_existing_target_and_unstarted_or_terminal_vm() {
 fn kvm_export_requires_all_possible_vcpus_in_the_current_pause() {
     const PROGRAM: [u8; 2] = [0xeb, 0xfe];
     let dir = tempfile::tempdir().unwrap();
+    let state_path = dir.path().join("state");
+    let memory_path = dir.path().join("memory");
     let partial_state = dir.path().join("partial-state");
     let partial_memory = dir.path().join("partial-memory");
     let vm = Vm::with_backend(
@@ -816,6 +818,31 @@ fn kvm_export_requires_all_possible_vcpus_in_the_current_pause() {
             ControlReason::InvalidState,
         );
         assert!(!partial_state.exists() && !partial_memory.exists());
+
+        control.resume().unwrap();
+        assert_eq!(control.set_online_vcpus(4).unwrap(), 4);
+        control.request_pause().unwrap();
+        control.wait_paused(WAIT).unwrap();
+        export(&state_path, &memory_path).unwrap();
+        let (header, state) = decode(
+            &fs::read(&state_path).unwrap(),
+            &fs::read(&memory_path).unwrap(),
+        );
+        assert_eq!(header.vcpus, 4);
+        assert_eq!(
+            state
+                .vcpus
+                .iter()
+                .map(|record| record.id)
+                .collect::<Vec<_>>(),
+            [0, 1, 2, 3]
+        );
+    });
+
+    let restored = Vm::from_state_device_less(&state_path, &memory_path).unwrap();
+    with_paused(restored, |control, _, _| {
+        control.resume().unwrap();
+        assert_eq!(control.set_online_vcpus(1).unwrap(), 1);
     });
 }
 

@@ -738,7 +738,7 @@ device-less test helper returns
 | `Created` | The VM is ready for its first run, with or without an initial pause reservation. |
 | `Running` | The driver has started the run, including vCPU setup. |
 | `Pausing` | Guest entry is closing and the driver is collecting vCPU acknowledgements. |
-| `Paused` | Every vCPU is parked outside the guest. |
+| `Paused` | All attached workers are waiting at their pause checkpoints. |
 | `Stopping` | A stop was requested or the driver is handling a terminal event. |
 | `Exited` | The run finished teardown, or the owner dropped the VM. |
 
@@ -750,7 +750,7 @@ returns `Error::Control` with
 
 In `Created`, the first `request_pause()` reserves the initial pause and
 returns immediately. The driver enters `Pausing` before releasing the vCPU start
-gate, so every vCPU parks before its first guest entry. The VM reports
+gate, so every granted vCPU parks before its first guest entry. The VM reports
 `Created` until `run` starts.
 
 A second reservation or a `resume()` in `Created` returns `InvalidState`.
@@ -775,7 +775,7 @@ it registers any RAM, `Vm::with_backend` builds the `Chipset` from the
 devices it is given, so a conflict fails with `ChipsetConflicts` and leaves
 nothing mapped.
 
-1. It starts one scoped thread per vCPU, named `vcpuN`. On boot each thread
+1. It starts one scoped thread per possible vCPU, named `vcpuN`. On boot each thread
    sets its CPUID and boot MSRs, and vCPU 0 also sets the entry registers.
    On restore the thread installs the saved state. Each worker publishes its
    kick handle and waits on the lifecycle condition variable. The driver
@@ -836,6 +836,12 @@ controls, including when the VM never ran.
 On Linux x86_64, call `control.export(state_path, memory_path)` from a control
 thread while a snapshot-capable VM is paused.
 
+Export requires this pause to include every vCPU in the boot topology.
+If any worker is absent, export returns `InvalidState` before capture or file
+creation. Resume the VM, grant the full set and pause again to export.
+A V2 restore grants all recorded vCPUs. The guest retains its own online
+CPU set, which can be smaller than the host grant.
+
 Snapshot support is determined by the composed chipset: `Serial8250`, `CmosRtc`,
 `I8042`, `VirtioBalloon`, `VirtioBlk`, `VirtioConsole`, `Net`, `Vsock`, and active `Fs`
 support stop-and-copy snapshots. Block devices support raw or qcow2 images and
@@ -851,7 +857,7 @@ Other handles can observe the pause during capture and I/O. A competing
 are resolved against the current working directory when the export is admitted.
 
 Pausing proceeds in two phases without holding the lifecycle lock across device
-or worker operations: once all vCPUs park and complete pending I/O, the driver
+or worker operations: once all granted vCPUs park and complete pending I/O, the driver
 pauses the virtio workers (`workers.pause()`) and then the chipset devices
 (`chipset.pause_devices()`) before publishing `VmStatus::Paused`. On resume, the
 driver resumes chipset devices (`chipset.resume_devices()`) and then virtio
@@ -955,24 +961,78 @@ space. Run `make test:integration:vmm:linux` with `VMM_KERNEL` set to a readable
 `vmlinux` for the Linux round trips, including raw and qcow2 virtio-blk and
 virtio-console, virtio-net and virtio-vsock pause/export/resume/restore E2E tests.
 
-## vCPU workers
-
-The VM run thread owns the worker slots and collects each vCPU's kick
-handle. `Lifecycle` owns the startup barrier. The VM can already report
-`Running` while a worker is configuring its vCPU, so the barrier tracks
-readiness separately. If CPU 1 fails setup, CPU 0 exits
-without entering the guest.
-
 ## vCPU scaling
 
-On x86_64, offline the highest-numbered guest CPUs before reducing the host
-grant with `VmControl::set_online_vcpus`. A reduction from four workers to
-two retires CPU 3 and then CPU 2. Each completes pending I/O and detaches
-before the driver joins it and retains the detached vCPU.
+On Linux x86 KVM the boot count sets the upper bound on grants.
+A four-CPU guest can shrink to two and expand back to four.
+The guest must offline the highest CPUs before the host retires their workers.
+When growing, grant CPUs on the host before bringing them online in the guest.
 
-A pause waits for a pending reduction, then counts only attached workers.
-Snapshot export requires the full grant. A reduction cannot be reversed
-within this VM.
+Use `VmControl::set_online_vcpus(n)` on a running VM to grant exactly CPU IDs
+below `n`. An ungranted vCPU keeps its KVM descriptor while it has no worker.
+
+The VM loop handles binding and retirement alongside terminal events. During
+startup, resize returns `VcpuResizeBusy` until `Lifecycle` completes startup.
+
+The VM lifecycle holds one resize target and reply. Concurrent calls return
+`VcpuResizeBusy` immediately. A reserved pause waits for the accepted resize,
+then for the attached CPU IDs to acknowledge the pause epoch. Resume
+continues their original threads.
+
+With `n` settled grants, the driver grants CPU `n` or retires CPU `n - 1`.
+It updates the count after authorizing entry or joining a retiring worker.
+Each CPU keeps its own slot for its worker or detached descriptor.
+
+The pending transfer carries the starting count and any grant error.
+Between transfers the VM loop keeps both while preparing the next worker.
+If a grant fails before a worker starts or after it joins, the driver
+retires newly granted CPUs in reverse order before returning the error.
+
+```text
+Shrink starts     → detach and join CPU 3 and CPU 2 → resize reply
+Pause is reserved → close resize admission        → kick CPU 0 and CPU 1
+CPU 0 and CPU 1    → drain I/O and acknowledge      → Paused
+Resume            → the same two workers continue
+```
+
+When shrinking, the host checks KVM's execution state after detaching.
+`HALTED`, `UNINITIALIZED`, and `INIT_RECEIVED` are quiet. Other states
+produce a warning, and the vCPU can still be retired successfully.
+
+Guest confirmation remains the caller's source of online CPU state.
+
+Stop resolves the outstanding resize call before joining workers. A
+completed rollback preserves the previous grants.
+
+A grant binds the existing vCPU to a new worker. Pending INIT and SIPI
+can run as soon as the driver authorizes guest entry. If an earlier online
+attempt timed out while the vCPU was parked, Linux may spin waiting for the
+next online request. Send that request promptly after granting the vCPU.
+
+If binding fails, the CPU slot stays `Unavailable` for the life of the VM.
+Later targets that include that CPU ID fail.
+
+When a worker transfer reaches its deadline, `VcpuResizeUnsettled` wraps
+`GrantTimedOut` for a grant or `ParkTimedOut` for a revoke. Both causes name
+the affected vCPU.
+
+Timeouts, failed authorization sends and permanent revoke kick failures
+can leave a worker outstanding after the reply. The driver drops the
+resize progress and retains that worker for cleanup. Earlier grants stay
+attached if a grant is still outstanding.
+
+An unsettled transition closes resize admission and, if worker ownership is
+uncertain, prevents a pause from reporting completion. While the VM runs, the
+driver retries any pending transient revoke kick and collects the outstanding
+worker. Cleanup does not advance the failed resize to another vCPU.
+
+```text
+VMM     → CPU 3: kick returns a retryable error while shrinking 4 to 2
+VMM     → Caller: worker deadline expires, reply VcpuResizeUnsettled
+VMM     → CPU 3: retry the pending kick
+CPU 3   → VMM: exit with the detached vCPU
+VMM: join CPU 3 and recover its descriptor; CPU 2 remains attached
+```
 
 ## Long-mode entry
 

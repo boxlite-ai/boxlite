@@ -8,7 +8,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver},
+        mpsc::{self, Receiver, SyncSender},
     },
     thread::{self, Builder, Scope, ScopedJoinHandle},
     time::{Duration, Instant},
@@ -28,7 +28,7 @@ const WORKER_DEADLINE: Duration = Duration::from_secs(5);
 const KICK_RETRY: Duration = Duration::from_millis(10);
 
 enum Slot<'scope, H: X86Vm> {
-    Detached { _vcpu: Detached<H> },
+    Detached(Detached<H>),
     Attached(Worker<'scope, H>),
     Unavailable,
 }
@@ -57,13 +57,32 @@ impl<H: X86Vm> Worker<'_, H> {
     }
 }
 
+struct ResizeProgress {
+    original: u8,
+    grant_failure: Option<Error>,
+}
+
 struct Transfer<'scope, H: X86Vm> {
     id: u8,
     worker: Worker<'scope, H>,
-    kick_pending: bool,
+    kind: TransferKind,
     started: Instant,
     // After an unsettled reply the worker stays here solely for cleanup.
-    resizing: bool,
+    progress: Option<ResizeProgress>,
+}
+
+enum TransferKind {
+    Grant(Option<SyncSender<()>>),
+    Revoke { kick_pending: bool },
+}
+
+impl<H: X86Vm> Transfer<'_, H> {
+    fn cancel(&mut self) {
+        self.progress = None;
+        if let TransferKind::Grant(authorize) = &mut self.kind {
+            authorize.take();
+        }
+    }
 }
 
 /// Owns the workers and CPU transfers on the VM run thread.
@@ -106,10 +125,10 @@ impl<'scope, 'env: 'scope, H: X86Vm> VcpuRun<'scope, 'env, H> {
 
     pub(crate) fn interval(&self) -> Duration {
         if !self.vcpus.lifecycle.startup_complete()
-            || self
-                .transfer
-                .as_ref()
-                .is_some_and(|transfer| transfer.resizing || transfer.kick_pending)
+            || self.transfer.as_ref().is_some_and(|transfer| {
+                transfer.progress.is_some()
+                    || matches!(transfer.kind, TransferKind::Revoke { kick_pending: true })
+            })
             || self.pending_pause_kicks != 0
         {
             KICK_RETRY
@@ -118,7 +137,11 @@ impl<'scope, 'env: 'scope, H: X86Vm> VcpuRun<'scope, 'env, H> {
         }
     }
 
-    pub(crate) fn drive(&mut self, before_entry: impl FnOnce() -> Result<()>) -> DriveAction {
+    pub(crate) fn drive(
+        &mut self,
+        scope: &'scope Scope<'scope, 'env>,
+        before_entry: impl FnOnce() -> Result<()>,
+    ) -> DriveAction {
         if self.vcpus.sender.is_stopping() {
             return DriveAction::Idle;
         }
@@ -133,7 +156,7 @@ impl<'scope, 'env: 'scope, H: X86Vm> VcpuRun<'scope, 'env, H> {
             // those that have yet to register their kick handle.
             cpu_mask(self.vcpus.boot_count)
         } else {
-            self.drive_resize();
+            self.drive_resize(scope);
             self.attached_mask()
         };
         let action = self.vcpus.lifecycle.poll_drive(participants);
@@ -166,7 +189,7 @@ impl<'scope, 'env: 'scope, H: X86Vm> VcpuRun<'scope, 'env, H> {
         Ok(())
     }
 
-    fn drive_resize(&mut self) {
+    fn drive_resize(&mut self, scope: &'scope Scope<'scope, 'env>) {
         let Some(target) = self.vcpus.lifecycle.resize_target() else {
             if let Some(Err(error)) = self.poll_transfer() {
                 tracing::warn!(%error, "vCPU transfer cleanup failed");
@@ -174,28 +197,77 @@ impl<'scope, 'env: 'scope, H: X86Vm> VcpuRun<'scope, 'env, H> {
             return;
         };
 
-        if self.transfer.is_some() {
+        let mut progress = if self.transfer.is_some() {
             match self.poll_transfer() {
                 None => return,
                 Some(Err(error)) => return self.finish(Err(error)),
-                Some(Ok(())) => {}
+                Some(Ok(progress)) => progress,
             }
-        }
+        } else {
+            ResizeProgress {
+                original: self.current,
+                grant_failure: None,
+            }
+        };
         if self.vcpus.sender.is_stopping() {
             return;
         }
 
         debug_assert_eq!(self.attached_mask(), cpu_mask(self.current));
-        if target > self.current {
-            return self.finish(Err(Error::InvalidVcpuCount(target)));
+        if progress.grant_failure.is_none() && self.current < target {
+            match self.grant(scope, progress.original) {
+                Ok(()) => return,
+                Err(error) => progress.grant_failure = Some(error),
+            }
         }
-        if target == self.current {
-            return self.finish(Ok(target));
+        match progress.grant_failure {
+            Some(error) if self.current == progress.original => self.finish(Err(error)),
+            None if self.current == target => self.finish(Ok(target)),
+            _ => self.revoke(progress),
         }
-        self.revoke();
     }
 
-    fn revoke(&mut self) {
+    fn grant(&mut self, scope: &'scope Scope<'scope, 'env>, original: u8) -> Result<()> {
+        let id = self.current;
+        let slot = &mut self.slots[usize::from(id)];
+        if !matches!(slot, Slot::Detached(_)) {
+            return Err(Error::VcpuNotParked { vcpu: id.into() });
+        }
+        let (handoff, receive_vcpu) = mpsc::sync_channel(1);
+        let (ready, notification) = mpsc::sync_channel(1);
+        let (authorize, permit) = mpsc::sync_channel(1);
+        let retire = Arc::new(AtomicBool::new(false));
+        let worker_retire = Arc::clone(&retire);
+        let vcpus = self.vcpus;
+        let thread = spawn(scope, id, move || {
+            vcpus.grant(id, receive_vcpu, ready, permit, &worker_retire)
+        })?;
+
+        let Slot::Detached(detached) = mem::replace(slot, Slot::Unavailable) else {
+            unreachable!("the vCPU is detached");
+        };
+        self.transfer = Some(Transfer {
+            id,
+            worker: Worker {
+                thread,
+                ready: Some(notification),
+                kick: None,
+                retire,
+            },
+            kind: TransferKind::Grant(Some(authorize)),
+            progress: Some(ResizeProgress {
+                original,
+                grant_failure: None,
+            }),
+            started: Instant::now(),
+        });
+        if let Err(mpsc::SendError(detached)) = handoff.send(detached) {
+            *slot = Slot::Detached(detached);
+        }
+        Ok(())
+    }
+
+    fn revoke(&mut self, progress: ResizeProgress) {
         let id = self.current - 1;
         let slot = &mut self.slots[usize::from(id)];
         let Slot::Attached(worker) = mem::replace(slot, Slot::Unavailable) else {
@@ -205,45 +277,87 @@ impl<'scope, 'env: 'scope, H: X86Vm> VcpuRun<'scope, 'env, H> {
         self.transfer = Some(Transfer {
             id,
             worker,
-            kick_pending: true,
-            resizing: true,
+            kind: TransferKind::Revoke { kick_pending: true },
+            progress: Some(progress),
             started: Instant::now(),
         });
         self.vcpus.sender.wake();
     }
 
-    fn poll_transfer(&mut self) -> Option<Result<()>> {
+    fn poll_transfer(&mut self) -> Option<Result<ResizeProgress>> {
         let transfer = self.transfer.as_mut()?;
         let id = transfer.id;
+        let resizing = transfer.progress.is_some();
         if transfer.worker.thread.is_finished() {
             let transfer = self.transfer.take().expect("finished transfer");
             let slot = &mut self.slots[usize::from(id)];
             let result = match transfer.worker.join(id) {
                 Ok(WorkerOutput::Detached(detached, result)) => {
-                    *slot = Slot::Detached { _vcpu: detached };
+                    *slot = Slot::Detached(detached);
                     result
                 }
                 Ok(WorkerOutput::Stopped) => Err(Error::VcpuNotRunning { vcpu: id.into() }),
                 Ok(WorkerOutput::Failed(error)) | Err(error) => Err(error),
             };
-            self.current = id;
-            return Some(result.map_err(unsettled));
-        }
-        if transfer.resizing && transfer.started.elapsed() >= WORKER_DEADLINE {
-            return Some(Err(unsettled(Error::ParkTimedOut { vcpu: id.into() })));
-        }
-        if transfer.kick_pending {
-            let kick = transfer.worker.kick.as_ref().expect("attached worker kick");
-            match kick.kick() {
-                Ok(()) => transfer.kick_pending = false,
-                Err(error) if retryable_kick(&error) => {}
-                Err(error) => {
-                    transfer.kick_pending = false;
-                    return Some(Err(unsettled(error.into())));
+            if matches!(transfer.kind, TransferKind::Revoke { .. }) {
+                self.current = id;
+            }
+            let Some(mut progress) = transfer.progress else {
+                return result.err().map(Err);
+            };
+            return Some(match transfer.kind {
+                TransferKind::Grant(_) => {
+                    progress.grant_failure = Some(
+                        result
+                            .err()
+                            .unwrap_or(Error::VcpuNotRunning { vcpu: id.into() }),
+                    );
+                    Ok(progress)
                 }
+                TransferKind::Revoke { .. } => result.map(|()| progress).map_err(unsettled),
+            });
+        }
+        if resizing && transfer.started.elapsed() >= WORKER_DEADLINE {
+            let vcpu = u32::from(id);
+            let reason = match transfer.kind {
+                TransferKind::Grant(_) => Error::GrantTimedOut { vcpu },
+                TransferKind::Revoke { .. } => Error::ParkTimedOut { vcpu },
+            };
+            return Some(Err(unsettled(reason)));
+        }
+
+        match &mut transfer.kind {
+            TransferKind::Grant(authorize) if resizing => {
+                let permit = authorize.as_ref()?;
+                transfer.worker.register_kick();
+                transfer.worker.kick.as_ref()?;
+                if !self.vcpus.sender.try_commit_control() {
+                    return None;
+                }
+                if permit.try_send(()).is_err() {
+                    return Some(Err(unsettled(Error::VcpuNotRunning { vcpu: id.into() })));
+                }
+                let transfer = self.transfer.take().expect("authorized transfer");
+                self.slots[usize::from(id)] = Slot::Attached(transfer.worker);
+                self.current += 1;
+                transfer.progress.map(Ok)
+            }
+            TransferKind::Grant(_) => None,
+            TransferKind::Revoke { kick_pending } => {
+                if *kick_pending {
+                    let kick = transfer.worker.kick.as_ref().expect("attached worker kick");
+                    match kick.kick() {
+                        Ok(()) => *kick_pending = false,
+                        Err(error) if retryable_kick(&error) => {}
+                        Err(error) => {
+                            *kick_pending = false;
+                            return Some(Err(unsettled(error.into())));
+                        }
+                    }
+                }
+                None
             }
         }
-        None
     }
 
     fn finish(&mut self, result: Result<u8>) {
@@ -253,7 +367,7 @@ impl<'scope, 'env: 'scope, H: X86Vm> VcpuRun<'scope, 'env, H> {
             return;
         }
         if let Some(transfer) = &mut self.transfer {
-            transfer.resizing = false;
+            transfer.cancel();
         }
         self.vcpus
             .lifecycle
@@ -306,6 +420,7 @@ impl<'scope, 'env: 'scope, H: X86Vm> Drop for VcpuRun<'scope, 'env, H> {
             })
             .collect();
         if let Some(transfer) = &mut self.transfer {
+            transfer.cancel();
             pending.extend(transfer.worker.kick.take());
         }
         // Scope joins run after this guard, even when the poller fails or a kick panics.

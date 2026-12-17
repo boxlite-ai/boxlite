@@ -502,7 +502,7 @@ impl<H: boxlite_hypervisor::X86Vm> Vm<H> {
                 {
                     break Ok::<_, Error>(event);
                 }
-                match workers.drive(|| {
+                match workers.drive(scope, || {
                     #[cfg(target_os = "linux")]
                     if let Startup::Restore(machine) = vcpus.startup {
                         install_platform(|| host_vm.restore_after_vcpus(&machine.platform))?;
