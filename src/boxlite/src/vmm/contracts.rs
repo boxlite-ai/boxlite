@@ -1,5 +1,6 @@
 //! Common inputs and control surface shared by the host and shim.
 use super::{InstanceSpec, VmmKind};
+use crate::rootfs::guest::Strategy;
 use std::{fs::File, io, path::PathBuf, sync::Arc, time::Duration};
 
 pub enum NetworkIntent<'a> {
@@ -9,6 +10,32 @@ pub enum NetworkIntent<'a> {
 }
 
 impl InstanceSpec {
+    /// Check static boot requirements before handing the original spec to a factory.
+    pub fn validate_capabilities(&self) -> VmmResult<()> {
+        if self.cpus == Some(0) || self.memory_mib == Some(0) {
+            return Err(boxlite_shared::BoxliteError::InvalidArgument(
+                "boot CPU count and memory must be positive".into(),
+            )
+            .into());
+        }
+        let caps = EngineCapabilities::for_engine(self.engine);
+        if self.hotplug_mib != 0 {
+            return Err(VmmError::Unsupported("memory hotplug reserve"));
+        }
+        if self.checkpoint_restore.is_some() && !caps.checkpoint_restore {
+            return Err(VmmError::Unsupported("checkpoint restore"));
+        }
+        if self.nested_virtualization && !caps.nested_virtualization {
+            return Err(VmmError::Unsupported("nested virtualization"));
+        }
+        match self.guest_rootfs.strategy {
+            Strategy::Disk { .. } if caps.disk_rootfs => Ok(()),
+            Strategy::Disk { .. } => Err(VmmError::Unsupported("disk rootfs")),
+            _ if caps.shared_rootfs => Ok(()),
+            _ => Err(VmmError::Unsupported("shared rootfs")),
+        }
+    }
+
     pub fn network(&self) -> NetworkIntent<'_> {
         match &self.network_backend_spec {
             Some(spec) => NetworkIntent::Enabled(spec),
@@ -27,6 +54,10 @@ pub struct EngineCapabilities {
     pub clock_sync: bool,
     pub nested_virtualization: bool,
     pub disk_resize: bool,
+    /// Boot shares use a single aggregate export instead of individual exports.
+    pub aggregate_mounts: bool,
+    /// Boot preparation reads stored directory declarations.
+    pub persisted_mounts: bool,
     pub hot_mounts: bool,
     pub dynamic_memory: bool,
     pub dynamic_vcpus: bool,
@@ -38,18 +69,18 @@ pub struct EngineCapabilities {
 impl EngineCapabilities {
     fn for_engine(kind: VmmKind) -> Self {
         let krun = kind == VmmKind::Libkrun;
-        let native =
-            kind == VmmKind::Native && cfg!(all(target_os = "linux", target_arch = "x86_64"));
+        let linux_x86 = cfg!(all(target_os = "linux", target_arch = "x86_64"));
+        let native = kind == VmmKind::Native && linux_x86;
+        let krun_nested =
+            krun && (linux_x86 || cfg!(all(target_os = "macos", target_arch = "aarch64")));
         Self {
             builtin_kernel: krun,
             disk_rootfs: krun || native,
             shared_rootfs: krun,
             clock_sync: native,
-            nested_virtualization: krun
-                && cfg!(any(
-                    all(target_os = "linux", target_arch = "x86_64"),
-                    all(target_os = "macos", target_arch = "aarch64")
-                )),
+            aggregate_mounts: native,
+            persisted_mounts: native,
+            nested_virtualization: native || krun_nested,
             disk_resize: native,
             hot_mounts: native && cfg!(feature = "native"),
             online_disk_snapshot: krun,

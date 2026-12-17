@@ -122,14 +122,6 @@ impl VmHandle {
         self.handler()?.stop_run(&self.run.identity, timeout)
     }
 
-    pub async fn pause(&self, _timeout: Duration) -> VmmResult<()> {
-        Err(VmmError::Unsupported("pause"))
-    }
-
-    pub async fn resume(&self) -> VmmResult<()> {
-        Err(VmmError::Unsupported("resume"))
-    }
-
     pub async fn set_memory_target_mib(
         &self,
         _total_mib: u32,
@@ -191,12 +183,11 @@ impl VmHandle {
     }
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod devices {
     use super::*;
-    #[cfg(feature = "native")]
+    #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
     use crate::vmm::controller::mount_control::CONTROL_TIMEOUT;
-    use crate::vmm::vmm_socket::{self, ControlError, ControlOp, ControlReply};
+    use crate::vmm::vmm_socket::{self, ControlError, ControlOp, ControlReply, VmCommand, VmReply};
 
     fn unexpected() -> VmmError {
         io::Error::new(io::ErrorKind::InvalidData, "unexpected shim response").into()
@@ -212,7 +203,7 @@ mod devices {
             let vm = self.run.clone();
             spawn_blocking(move || {
                 let id = &vm.identity;
-                if id.engine != VmmKind::Native {
+                if !matches!(op, ControlOp::Vm { .. }) && id.engine != VmmKind::Native {
                     return Err(VmmError::Unsupported("device control"));
                 }
                 id.verify()?;
@@ -232,7 +223,7 @@ mod devices {
                 response.map_err(|error| match error {
                     ControlError::Unsupported(_) => VmmError::Unsupported("device control"),
                     ControlError::InvalidInput(msg) => BoxliteError::InvalidArgument(msg).into(),
-                    #[cfg(feature = "native")]
+                    #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
                     ControlError::Mount(errno) => io::Error::from_raw_os_error(errno).into(),
                     error => io::Error::other(error).into(),
                 })
@@ -240,6 +231,36 @@ mod devices {
             .await?
         }
 
+        pub async fn pause(&self, timeout: Duration) -> VmmResult<()> {
+            self.command(VmCommand::Pause, VmReply::Paused, timeout)
+                .await
+        }
+
+        pub async fn resume(&self) -> VmmResult<()> {
+            self.command(
+                VmCommand::Resume,
+                VmReply::Resumed,
+                vmm_socket::CLIENT_TIMEOUT,
+            )
+            .await
+        }
+
+        async fn command(
+            &self,
+            command: VmCommand,
+            expected: VmReply,
+            timeout: Duration,
+        ) -> VmmResult<()> {
+            match self
+                .exchange(ControlOp::Vm { command }, None, timeout)
+                .await?
+            {
+                ControlReply::Vm(reply) if reply == expected => Ok(()),
+                _ => Err(unexpected()),
+            }
+        }
+
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         pub async fn resize_disk(&self, bytes: u64, timeout: Duration) -> VmmResult<u64> {
             let op = ControlOp::ResizeDisk {
                 block_id: "vda".into(),
@@ -251,7 +272,7 @@ mod devices {
             }
         }
     }
-    #[cfg(feature = "native")]
+    #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
     impl VmHandle {
         pub async fn register_mount(
             &self,

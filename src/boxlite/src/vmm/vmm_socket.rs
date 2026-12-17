@@ -68,8 +68,7 @@ const MOUNT_PATH: &str = "/v1/mount-control";
 #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
 pub(super) const MAX_MOUNT_BODY: usize = 64 * 1024;
 const HTTP_BUFFER: usize = 8192;
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-const CLIENT_TIMEOUT: Duration = Duration::from_secs(15);
+pub(super) const CLIENT_TIMEOUT: Duration = Duration::from_secs(15);
 #[cfg(any(
     test,
     feature = "krun",
@@ -268,10 +267,18 @@ pub(crate) enum ControlError {
     feature = "krun",
     all(feature = "native", target_os = "linux", target_arch = "x86_64")
 ))]
-pub(crate) fn serve(
-    path: &Path,
-    handle: impl FnMut(ControlOp, Option<File>) -> ControlResponse + Send + 'static,
-) -> io::Result<()> {
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "opt-in engine path pending shim adoption")
+)]
+pub(super) mod dispatch;
+
+#[cfg(any(
+    test,
+    feature = "krun",
+    all(feature = "native", target_os = "linux", target_arch = "x86_64")
+))]
+fn bind_listener(path: &Path) -> io::Result<UnixListener> {
     if std::fs::symlink_metadata(path).is_ok() {
         std::fs::remove_file(path)?;
     }
@@ -279,6 +286,19 @@ pub(crate) fn serve(
     #[cfg(target_os = "macos")]
     transport::suppress_sigpipe(&listener)?;
     restrict_to_owner(path)?;
+    Ok(listener)
+}
+
+#[cfg(any(
+    test,
+    feature = "krun",
+    all(feature = "native", target_os = "linux", target_arch = "x86_64")
+))]
+pub(crate) fn serve(
+    path: &Path,
+    handle: impl FnMut(ControlOp, Option<File>) -> ControlResponse + Send + 'static,
+) -> io::Result<()> {
+    let listener = bind_listener(path)?;
     // SAFETY: `geteuid` has no preconditions.
     let owner = unsafe { libc::geteuid() };
     let (ready, started) = std::sync::mpsc::channel();

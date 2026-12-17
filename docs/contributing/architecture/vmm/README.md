@@ -67,13 +67,39 @@ Reconnected handlers check the original start time before each signal.
 A natural exit still allows cleanup. If the saved PID record cannot be
 verified before the cgroup sweep, `stop()` returns an error and can be retried.
 
+### Running an opt-in engine
+
 The [engine contracts](../../../../src/boxlite/src/vmm/contracts.rs) let an
-adapter consume its `VmInstance` on the execution thread. Before blocking,
-it can give `RunContext` an `Arc<dyn VmControl>` once. The shim can retain a
-clone for signals if its listener fails. A control-side `stop()` only requests
-shutdown. Process takeover may skip registration entirely. The current engines
-still use their existing entry points. Engine authors can implement individual
-`VmControl` methods. Every other method returns `VmmError::Unsupported`.
+adapter register a factory separately from the production shim registry.
+The internal [VmRun](../../../../src/boxlite/src/vmm/lifecycle.rs) is built
+for tests, `krun`, and Linux x86-64 builds with `native`.
+`VmRun::create(spec)` requires exactly one matching registration. It checks
+`InstanceSpec::validate_capabilities()` before calling the factory. Omitted
+CPU and memory values keep their defaults. Explicit zeros are invalid.
+Unsupported root filesystems, nested virtualization requests, checkpoint
+restores and nonzero hotplug reserves fail before creation.
+
+On Linux x86-64, Native accepts a nested cold boot request and checks the
+actual CPU features in the engine. Native reads persisted mount declarations
+at boot and groups shares under one export. Libkrun prepares individual
+exports. Check `hot_mounts` separately for changes to a running VM.
+
+Take `stop_handle()` before calling `run()` on the owning thread. An engine
+can give `RunContext` an `Arc<dyn VmControl>` once or skip registration for
+process takeover. A stop requested before registration is delivered when
+control becomes available. Stop submission is independent of the socket,
+so a failed bind or a blocked request still permits shutdown. Only `run()`
+reports the exit reason or engine error. After exit, new requests cannot
+reach the old engine. Requests already in progress can finish.
+
+The shared listener forwards pause, resume, root disk growth and mount
+operations over the existing `vmm.sock` protocol. Both ends restrict disk
+growth to Linux x86-64 Native and require `native` for live mount changes.
+The caller sets the pause
+deadline. Resume waits up to 15 seconds. Pause and disk growth each give
+the engine 10 seconds, independent of the client deadline. A timeout leaves
+the outcome uncertain. The production shim and engines keep their existing
+entry points.
 
 `InstanceSpec::network()` distinguishes a configured backend, explicit disable
 and default selection. `hotplug_mib` requests extra boot capacity in MiB and
