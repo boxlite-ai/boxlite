@@ -385,9 +385,12 @@ for (const stage of ['dev', 'prod', 'stage']) {
   test(`GCP ${stage} release keeps policy access only for managed agents`, t => {
     const { resources, output } = captureResources(t, stage)
     const request = requestFor()
-    request.fleet[0]!.slot.nameTag = `boxlite-app-${stage}-runner`
+    const [runner] = request.fleet
+    assert.ok(runner)
+    runner.slot.nameTag = `boxlite-app-${stage}-runner`
     gcpProvider(output)(request)
-    const assignment = resources.get('RunnerBinary')!
+    const assignment = resources.get('RunnerBinary')
+    assert.ok(assignment)
     const ids = assignment.args.osPolicies.map((policy: any) => policy.id)
     for (const id of ['runner-codex', 'runner-opencode']) assert.equal(ids.includes(id), stage !== 'stage')
     assert.equal(resources.has('RunnerArtifactsRead'), stage !== 'stage')
