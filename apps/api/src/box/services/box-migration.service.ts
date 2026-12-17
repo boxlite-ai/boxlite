@@ -163,6 +163,7 @@ export class BoxMigrationService {
         }
         const job = await this.jobService.createJob(em, JobType.STOP_BOX, source.id, ResourceType.BOX, current.id, {
           force: true,
+          reason: PlatformReason.RUNNER_DRAIN,
         })
         jobId = job.id
       },

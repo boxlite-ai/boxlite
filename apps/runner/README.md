@@ -1410,12 +1410,19 @@ the checkpoint restore journal in create mode and returns the operation ID,
 sequence and target native ID. Both jobs require the `checkpoint-migration`
 poll capability.
 
-The source retains its archive until migration cleanup. Rollback blocks late
-exports and imports before removing their artifacts.
+Once the API confirms the completed export job, the source releases the
+local archive and keeps the capture record. A failed callback leaves the
+sealed bytes available for replay.
 
-Cleanup looks up the
-captured native ID on the source and the operation-specific candidate name on
-the target. A retry must leave any newer disk for the same public Box intact.
+The remote archive stays available until rollback or source cleanup.
+Rollback blocks late exports and imports before removing their artifacts.
+
+Source cleanup checks the captured native ID before removing the disk.
+A name match alone cannot authorize deletion. If the native row disappears
+but its directory remains, discard stays pending until the directory is gone.
+
+Target rollback looks up the operation-specific candidate name. A retry
+must leave any newer disk for the same public Box intact.
 
 Run `make test:integration:runner FILTER='^TestMigrationNativeDiskAcrossIndependentRunners$'`
 from the repository root on a host that supports the native runtime. The test

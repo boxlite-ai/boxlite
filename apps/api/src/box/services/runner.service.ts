@@ -951,7 +951,7 @@ export class RunnerService {
   }
 
   async drainStatus(id: string) {
-    const runner = await this.findOneOrFail(id)
+    const runner = await this.findOneUncachedOrFail(id)
     const [assigned, migrations] = await Promise.all([
       this.dataSource.getRepository(Box).find({
         where: { runnerId: id },

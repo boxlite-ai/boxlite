@@ -144,7 +144,7 @@ export class BoxMigrationManager implements TrackableJobExecutions, OnApplicatio
         )
         m.activeJobId = job.id
         if (action.type === JobType.EXPORT_BOX) m.exportJobId = job.id
-        m.blockReason = null
+        if (m.state !== State.PENDING_ROLLBACK) m.blockReason = null
       }
       await em.save(BoxMigration, m)
       return { job }

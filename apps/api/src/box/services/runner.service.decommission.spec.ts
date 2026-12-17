@@ -73,6 +73,14 @@ describe('RunnerService decommission verification', () => {
     }
   }
 
+  it('sees drain cancellation on another replica even with a warm runner cache', async () => {
+    const { service, runnerRepository, dataSource } = createService(0)
+    dataSource.getRepository.mockReturnValue({ find: async () => [] })
+    expect((await service.findOneOrFail('runner-1')).draining).toBe(true)
+    runnerRepository.findOne.mockResolvedValue({ id: 'runner-1', draining: false, state: RunnerState.READY })
+    await expect(service.drainStatus('runner-1')).resolves.toEqual({ draining: false, boxes: [] })
+  })
+
   it('reports blocked boxes and outstanding disk cleanup without exposing archive details', async () => {
     const { service, dataSource } = createService(3)
     const stopped = { state: 'stopped', desiredState: 'stopped', pending: false }

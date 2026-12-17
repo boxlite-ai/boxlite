@@ -55,6 +55,19 @@ func (e *Executor) exportBox(ctx context.Context, job *apiclient.Job) (any, erro
 	return artifacts.Upload(ctx, archive, e.archiveStore)
 }
 
+// A retry can report the sealed result without the original job payload.
+// Release only the uploaded bytes. Retirement still needs the native identity.
+func (e *Executor) acknowledgeMigrationExport(ctx context.Context, job *apiclient.Job, result any) {
+	archive, ok := result.(checkpoint.Artifact)
+	if !ok || archive.ExportJobID != job.Id || archive.SourceBoxID != job.ResourceId {
+		return
+	}
+	artifacts := checkpoint.Artifacts{Root: e.checkpointWorkDir}
+	if err := artifacts.Acknowledge(ctx, archive); err != nil {
+		e.log.WarnContext(ctx, "failed to release local migration archive", "job_id", job.Id, "error", err)
+	}
+}
+
 func (e *Executor) migrationRestore(job *apiclient.Job) (checkpoint.RestoreRequest, error) {
 	var req checkpoint.RestoreRequest
 	if err := e.parsePayload(job.Payload, &req); err != nil {

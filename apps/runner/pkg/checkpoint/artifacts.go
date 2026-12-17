@@ -243,12 +243,15 @@ func (a Artifacts) RetireMigration(ctx context.Context, ref Reference, store sto
 	if err := os.Remove(filepath.Join(directory, "archive.boxlite")); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return "", err
 	}
-	stages, err := filepath.Glob(filepath.Join(directory, ".export-*"))
+	entries, err := os.ReadDir(directory)
 	if err != nil {
 		return "", err
 	}
-	for _, stage := range stages {
-		if err := os.RemoveAll(stage); err != nil {
+	for _, entry := range entries {
+		if !strings.HasPrefix(entry.Name(), ".export-") {
+			continue
+		}
+		if err := os.RemoveAll(filepath.Join(directory, entry.Name())); err != nil {
 			return "", err
 		}
 	}
