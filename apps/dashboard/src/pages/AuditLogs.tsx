@@ -313,6 +313,11 @@ function AuditLogsContent({ target, refreshSignal = 0 }: AuditLogsViewProps) {
     [resetPagination],
   )
 
+  const hasMore = data.hasMore === true
+  // While the server reports rows past the pinned total, extend the page count
+  // so sequential Next keeps following real rows; jumps stay bounded by the
+  // offset window.
+  const pageCount = auditPageCount(hasMore, data.totalPages, pagination.pageIndex)
   const lastPageIndex = Math.max(0, data.totalPages - 1)
   const canGoLast =
     isWithinOffsetWindow(lastPageIndex, pagination.pageSize) ||
@@ -392,7 +397,7 @@ function AuditLogsContent({ target, refreshSignal = 0 }: AuditLogsViewProps) {
         data={data.items}
         loading={isLoading}
         isRefetching={isRefetching}
-        pageCount={data.totalPages}
+        pageCount={pageCount}
         totalItems={data.total}
         onPaginationChange={handlePaginationChange}
         pagination={{
@@ -423,3 +428,7 @@ const AuditLogs: React.FC = () => {
 }
 
 export default AuditLogs
+
+/** One extra page while the server reports more rows past the pinned total; otherwise the exact page count. */
+export const auditPageCount = (hasMore: boolean, totalPages: number, pageIndex: number): number =>
+  hasMore ? Math.max(totalPages, pageIndex + 2) : totalPages

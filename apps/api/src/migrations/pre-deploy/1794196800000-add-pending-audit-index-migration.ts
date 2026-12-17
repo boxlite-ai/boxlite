@@ -21,7 +21,7 @@ export class AddPendingAuditIndex1794196800000 implements MigrationInterface {
       }
       if (existing.indisvalid) return
       // Interrupted concurrent builds leave an invalid index; IF NOT EXISTS alone cannot repair it.
-      await runner.query('DROP INDEX CONCURRENTLY idx_audit_log_pending_created_at')
+      await runner.query('DROP INDEX CONCURRENTLY IF EXISTS idx_audit_log_pending_created_at')
     }
     await runner.query(`CREATE INDEX CONCURRENTLY idx_audit_log_pending_created_at
       ON audit_log ("createdAt") WHERE "statusCode" IS NULL`)

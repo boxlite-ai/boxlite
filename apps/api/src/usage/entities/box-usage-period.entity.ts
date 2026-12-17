@@ -8,6 +8,7 @@ import { Column, Entity, Index, PrimaryGeneratedColumn } from 'typeorm'
 
 @Entity('box_usage_periods')
 @Index('idx_box_usage_periods_box_end', ['boxId', 'endAt'])
+@Index('idx_box_usage_periods_org_window', ['organizationId', 'startAt'])
 // A box bills against exactly one open period at a time. The per-box Redis lock
 // is advisory and expires, so the invariant is enforced in the database: two
 // interleaved handlers closing and reopening the same period would otherwise

@@ -510,6 +510,26 @@ loses the connection after a partial reply rejects its remaining commands
 with `AbortError` immediately, a path no retry limit covers, and publishes
 are low-volume enough that one socket write each costs nothing.
 
+The checkpoint reconciliation sweep replays terminal checkpoint jobs whose
+callback was lost; it runs every 10 seconds. It now drives from the small
+pending sides instead of one LEFT JOIN over both tables. Each side is one
+capped query, and the results merge on completion order.
+
+The partial indexes `checkpoint_creating_job_idx` and
+`checkpoint_operation_pending_job_idx` keep each side a handful of entries
+with job primary-key probes. The pending sets only hold stuck rows, so an
+idle system reads an empty index. Before this change the sweep was the
+database's slowest statement: 1.96s mean over ~113k executions, about 0.8
+of the instance's 2 vCPUs.
+
+The organization usage-window reads (`OrganizationOverviewService`,
+`usage.sql.ts` UNION) filter by organizationId equality plus a startAt
+range. Both tables lacked an org-leading window index; the
+(organizationId, endAt) index is partial on `cpu > 0`, which these reads
+do not filter on. `idx_box_usage_periods_org_window` and
+`idx_box_usage_periods_archive_org_window` add (organizationId, startAt)
+to each table.
+
 ## HTTP forwarding to runners
 
 The REST controller owns one HTTP proxy for execution, file, metrics and SSH
@@ -2509,6 +2529,11 @@ the original request identifier, or no target for creation. Recovery still retur
 current DTO on timeout; a reported error remains a failed operation.
 Startup uses the first resolved Box ID for its mutation, with an ID-only lookup and
 organization check, so reusing the original name cannot redirect the operation.
+
+The TypeORM audit list read caps its reported total at 10,000 instead of counting
+every matching row first. Totals within the bound stay exact; past the bound the
+response sets `hasMore` and the dashboard keeps sequential paging working beyond
+the capped page.
 Leaving an organization targets that organization; linking or unlinking an account
 targets the secondary `provider|userId`. Invalid identity fields leave the target empty.
 
@@ -3233,6 +3258,11 @@ of inventory pagination and Box row existence. The read-only repeatable-read
 transaction validates scope and allocation records without borrowing a leader lease;
 broken references or provider failures return errors rather than a zero/unlimited guess.
 Owner writes retain the existing PATCH settings endpoint and authority checks.
+
+The list drives from the hosted CI ledger's per-Box records through the namespace
+primary-key range, so one read touches only that organization's CI Boxes. One
+statement returns the page and the exact total together. A page past the end
+counts the same small set once instead.
 
 `PATCH /api/v1/{organization-prefix}/ci/connections/{bindingId}` accepts only
 `{ "allow_private_repositories": boolean }`, with the same owner and Box write/delete

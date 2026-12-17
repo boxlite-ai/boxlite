@@ -7658,6 +7658,7 @@ components:
         total: 6.027456183070403
         page: 1.4658129805029452
         totalPages: 5.962133916683182
+        hasMore: true
         nextToken: nextToken
       properties:
         items:
@@ -7670,6 +7671,10 @@ components:
           type: number
         totalPages:
           type: number
+        hasMore:
+          description: True when more matching rows exist than the capped total reports;
+            total is exact when this is false or absent
+          type: boolean
         nextToken:
           description: Token for next page in cursor-based pagination
           type: string
