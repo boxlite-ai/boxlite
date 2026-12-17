@@ -1,4 +1,5 @@
 use super::*;
+use crate::vmm::VmmError;
 
 fn make_test_spec(checkpoint_restore: Option<PathBuf>, rootfs_path: PathBuf) -> InstanceSpec {
     use crate::jailer::SecurityOptions;

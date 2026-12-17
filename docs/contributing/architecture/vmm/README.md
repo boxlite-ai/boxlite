@@ -73,8 +73,10 @@ The [engine contracts](../../../../src/boxlite/src/vmm/contracts.rs) let an
 adapter register a factory separately from the production shim registry.
 The internal [VmRun](../../../../src/boxlite/src/vmm/lifecycle.rs) is built
 for tests, `krun`, and Linux x86-64 builds with `native`.
-`VmRun::create(spec)` requires exactly one matching registration. It checks
-`InstanceSpec::validate_capabilities()` before calling the factory. Omitted
+`VmRun::create(spec)` requires exactly one matching registration. Register
+an engine constructor with `inventory` and declare its platform capabilities
+in `EngineCapabilities::for_engine`. The host checks the same boot requirements
+before spawning the shim that `VmRun` checks before calling the factory. Omitted
 CPU and memory values keep their defaults. Explicit zeros are invalid.
 Unsupported root filesystems, nested virtualization requests, checkpoint
 restores and nonzero hotplug reserves fail before creation.
@@ -92,6 +94,8 @@ so a failed bind or a blocked request still permits shutdown. Only `run()`
 reports the exit reason or engine error. After exit, new requests cannot
 reach the old engine. Requests already in progress can finish.
 
+The native listener runs for the life of the shim. A registered engine owns
+its listener for one run and releases it on exit, even when idle.
 The shared listener forwards pause, resume, root disk growth and mount
 operations over the existing `vmm.sock` protocol. Both ends restrict disk
 growth to Linux x86-64 Native and require `native` for live mount changes.

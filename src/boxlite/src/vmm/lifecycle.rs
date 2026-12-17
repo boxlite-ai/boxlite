@@ -51,26 +51,26 @@ impl VmRun {
     }
 
     pub(crate) fn stop_handle(&self) -> StopHandle {
-        self.controls.stop.clone()
+        StopHandle(self.controls.state.clone())
     }
 
     pub(crate) fn run(self) -> VmmResult<VmExitReason> {
-        let stop = self.stop_handle();
+        let state = self.controls.state.clone();
         self.instance.run(RunContext::new(move |control| {
-            stop.register(control, &self.socket, self.kind)
+            Controls::register(&state, control, &self.socket, self.kind)
         }))
     }
 }
 
 #[derive(Default)]
 struct Controls {
-    stop: StopHandle,
+    state: Arc<Mutex<State>>,
 }
 
 impl Drop for Controls {
     fn drop(&mut self) {
         // Revoke access first. A call already holding a clone can finish.
-        let previous = std::mem::replace(&mut *self.stop.0.lock(), State::Exited);
+        let previous = std::mem::replace(&mut *self.state.lock(), State::Exited);
         drop(previous);
     }
 }
@@ -102,10 +102,17 @@ impl StopHandle {
         };
         control.stop()
     }
+}
 
-    fn register(&self, control: Arc<dyn VmControl>, socket: &Path, kind: VmmKind) -> VmmResult<()> {
+impl Controls {
+    fn register(
+        shared: &Arc<Mutex<State>>,
+        control: Arc<dyn VmControl>,
+        socket: &Path,
+        kind: VmmKind,
+    ) -> VmmResult<()> {
         let pending = {
-            let mut state = self.0.lock();
+            let mut state = shared.lock();
             if matches!(*state, State::Exited) {
                 return Err(VmmError::Unavailable(io::ErrorKind::NotConnected.into()));
             }
@@ -119,14 +126,14 @@ impl StopHandle {
         if pending {
             control.stop()?;
         }
-        let state = Arc::downgrade(&self.0);
+        let state = Arc::downgrade(shared);
         let listener = serve_control(socket, kind, move || match &*state.upgrade()?.lock() {
             State::Ready { control, .. } => Some(control.clone()),
             _ => None,
         });
         match listener {
             Ok(server) => {
-                if let State::Ready { listener, .. } = &mut *self.0.lock() {
+                if let State::Ready { listener, .. } = &mut *shared.lock() {
                     *listener = Some(server);
                 }
             }

@@ -11,7 +11,7 @@ pub enum NetworkIntent<'a> {
 
 impl InstanceSpec {
     /// Check static boot requirements before handing the original spec to a factory.
-    pub fn validate_capabilities(&self) -> VmmResult<()> {
+    pub(super) fn validate_capabilities(&self) -> VmmResult<()> {
         if self.cpus == Some(0) || self.memory_mib == Some(0) {
             return Err(boxlite_shared::BoxliteError::InvalidArgument(
                 "boot CPU count and memory must be positive".into(),
@@ -67,24 +67,29 @@ pub struct EngineCapabilities {
 }
 
 impl EngineCapabilities {
-    fn for_engine(kind: VmmKind) -> Self {
-        let krun = kind == VmmKind::Libkrun;
+    pub(super) fn for_engine(kind: VmmKind) -> Self {
         let linux_x86 = cfg!(all(target_os = "linux", target_arch = "x86_64"));
-        let native = kind == VmmKind::Native && linux_x86;
-        let krun_nested =
-            krun && (linux_x86 || cfg!(all(target_os = "macos", target_arch = "aarch64")));
-        Self {
-            builtin_kernel: krun,
-            disk_rootfs: krun || native,
-            shared_rootfs: krun,
-            clock_sync: native,
-            aggregate_mounts: native,
-            persisted_mounts: native,
-            nested_virtualization: native || krun_nested,
-            disk_resize: native,
-            hot_mounts: native && cfg!(feature = "native"),
-            online_disk_snapshot: krun,
-            ..Self::default()
+        match kind {
+            VmmKind::Libkrun => Self {
+                builtin_kernel: true,
+                disk_rootfs: true,
+                shared_rootfs: true,
+                nested_virtualization: linux_x86
+                    || cfg!(all(target_os = "macos", target_arch = "aarch64")),
+                online_disk_snapshot: true,
+                ..Self::default()
+            },
+            VmmKind::Native => Self {
+                disk_rootfs: linux_x86,
+                clock_sync: linux_x86,
+                aggregate_mounts: linux_x86,
+                persisted_mounts: linux_x86,
+                nested_virtualization: linux_x86,
+                disk_resize: linux_x86,
+                hot_mounts: linux_x86 && cfg!(feature = "native"),
+                ..Self::default()
+            },
+            VmmKind::Firecracker => Self::default(),
         }
     }
 }

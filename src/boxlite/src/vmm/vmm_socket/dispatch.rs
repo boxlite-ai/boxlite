@@ -1,5 +1,5 @@
 use super::*;
-use crate::vmm::{EngineCapabilities, VmControl, VmHandle, VmmError, VmmKind};
+use crate::vmm::{EngineCapabilities, VmControl, VmmError, VmmKind};
 use std::sync::Arc;
 use tokio::sync::oneshot;
 
@@ -11,62 +11,19 @@ pub(in crate::vmm) fn serve_control(
     kind: VmmKind,
     control: impl Fn() -> Option<Arc<dyn VmControl>> + Send + 'static,
 ) -> io::Result<ControlListener> {
-    let caps = VmHandle::engine_capabilities(kind);
-    let listener = bind_listener(path)?;
-    listener.set_nonblocking(true)?;
-    let (shutdown, mut closed) = oneshot::channel();
-    let (ready, started) = std::sync::mpsc::channel();
-    // SAFETY: `geteuid` has no preconditions.
-    let owner = unsafe { libc::geteuid() };
-    std::thread::Builder::new()
-        .name("vmm-control".into())
-        .spawn(move || {
-            let setup = || -> io::Result<_> {
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_io()
-                    .enable_time()
-                    .build()?;
-                let listener =
-                    runtime.block_on(async { tokio::net::UnixListener::from_std(listener) })?;
-                Ok((runtime, listener))
-            };
-            let (runtime, listener) = match setup() {
-                Ok(server) => server,
-                Err(error) => {
-                    let _ = ready.send(Err(error));
-                    return;
-                }
-            };
-            let _ = ready.send(Ok(shutdown));
-            let incoming = std::iter::from_fn(|| {
-                runtime.block_on(async {
-                    tokio::select! {
-                        biased;
-                        _ = &mut closed => None,
-                        result = listener.accept() => {
-                            Some(result.and_then(|(stream, _)| stream.into_std()))
-                        }
-                    }
-                })
-            });
-            serve_connections(
-                &runtime,
-                incoming,
-                owner,
-                move |op, file| {
-                    let vm = control().ok_or_else(|| ControlError::Failed("VM exited".into()))?;
-                    dispatch(vm.as_ref(), &caps, op, file)
-                },
-                std::thread::sleep,
-            );
-        })?;
-    started.recv().map_err(io::Error::other)?
+    let caps = EngineCapabilities::for_engine(kind);
+    let (shutdown, closed) = oneshot::channel();
+    serve_until(path, closed, move |op, file| {
+        let vm = control().ok_or_else(|| ControlError::Failed("VM exited".into()))?;
+        handle_control_op(vm.as_ref(), &caps, op, file)
+    })?;
+    Ok(shutdown)
 }
 
 // The wire carries no deadline. The engine budget is independent of the caller's wait.
 const ENGINE_TIMEOUT: Duration = Duration::from_secs(10);
 
-fn dispatch(
+fn handle_control_op(
     vm: &dyn VmControl,
     caps: &EngineCapabilities,
     op: ControlOp,

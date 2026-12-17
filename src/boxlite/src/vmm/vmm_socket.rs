@@ -278,15 +278,11 @@ pub(super) mod dispatch;
     feature = "krun",
     all(feature = "native", target_os = "linux", target_arch = "x86_64")
 ))]
-fn bind_listener(path: &Path) -> io::Result<UnixListener> {
-    if std::fs::symlink_metadata(path).is_ok() {
-        std::fs::remove_file(path)?;
-    }
-    let listener = UnixListener::bind(path)?;
-    #[cfg(target_os = "macos")]
-    transport::suppress_sigpipe(&listener)?;
-    restrict_to_owner(path)?;
-    Ok(listener)
+pub(crate) fn serve(
+    path: &Path,
+    handle: impl FnMut(ControlOp, Option<File>) -> ControlResponse + Send + 'static,
+) -> io::Result<()> {
+    serve_until(path, std::future::pending::<()>(), handle)
 }
 
 #[cfg(any(
@@ -294,38 +290,46 @@ fn bind_listener(path: &Path) -> io::Result<UnixListener> {
     feature = "krun",
     all(feature = "native", target_os = "linux", target_arch = "x86_64")
 ))]
-pub(crate) fn serve(
+fn serve_until(
     path: &Path,
+    mut closed: impl Future + Unpin + Send + 'static,
     handle: impl FnMut(ControlOp, Option<File>) -> ControlResponse + Send + 'static,
 ) -> io::Result<()> {
-    let listener = bind_listener(path)?;
+    if std::fs::symlink_metadata(path).is_ok() {
+        std::fs::remove_file(path)?;
+    }
+    let listener = UnixListener::bind(path)?;
+    #[cfg(target_os = "macos")]
+    transport::suppress_sigpipe(&listener)?;
+    restrict_to_owner(path)?;
+    listener.set_nonblocking(true)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .enable_time()
+        .build()?;
+    let listener = {
+        let _guard = runtime.enter();
+        tokio::net::UnixListener::from_std(listener)?
+    };
     // SAFETY: `geteuid` has no preconditions.
     let owner = unsafe { libc::geteuid() };
-    let (ready, started) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .name("vmm-control".into())
         .spawn(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_io()
-                .enable_time()
-                .build();
-            match runtime {
-                Ok(runtime) => {
-                    let _ = ready.send(Ok(()));
-                    serve_connections(
-                        &runtime,
-                        listener.incoming(),
-                        owner,
-                        handle,
-                        std::thread::sleep,
-                    );
-                }
-                Err(error) => {
-                    let _ = ready.send(Err(error));
-                }
-            }
+            let incoming = std::iter::from_fn(|| {
+                runtime.block_on(async {
+                    tokio::select! {
+                        biased;
+                        _ = &mut closed => None,
+                        result = listener.accept() => {
+                            Some(result.and_then(|(stream, _)| stream.into_std()))
+                        }
+                    }
+                })
+            });
+            serve_connections(&runtime, incoming, owner, handle, std::thread::sleep);
         })?;
-    started.recv().map_err(io::Error::other)?
+    Ok(())
 }
 
 #[cfg(any(
