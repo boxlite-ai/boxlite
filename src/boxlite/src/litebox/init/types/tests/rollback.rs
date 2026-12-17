@@ -2100,3 +2100,296 @@ async fn cleanup_payload_holding_last_runtime_ref_does_not_self_deadlock() {
         "reopening same home_dir after last-ref rollback took too long ({elapsed:?}), possible 5s self-deadlock"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn drain_pending_rollbacks_waits_for_dropped_non_default_runtime_and_prunes_registry() {
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    };
+
+    struct BlockingStopHandler {
+        entered_tx: Mutex<Option<mpsc::Sender<()>>>,
+        release_rx: Mutex<Option<mpsc::Receiver<()>>>,
+        finish_done: Arc<AtomicBool>,
+    }
+
+    impl crate::vmm::controller::VmmHandler for BlockingStopHandler {
+        fn stop(&mut self) -> BoxliteResult<()> {
+            if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.release_rx.lock().unwrap().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(10));
+            }
+            self.finish_done.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+        fn metrics(&self) -> BoxliteResult<crate::vmm::controller::VmmMetrics> {
+            Ok(crate::vmm::controller::VmmMetrics::default())
+        }
+        fn is_running(&self) -> bool {
+            !self.finish_done.load(Ordering::SeqCst)
+        }
+        fn pid(&self) -> u32 {
+            1
+        }
+    }
+
+    let home = tempfile::tempdir_in("/tmp").unwrap();
+    let runtime = crate::experimental::RuntimeBuilder::new(crate::BoxliteOptions {
+        home_dir: home.path().into(),
+        ..Default::default()
+    })
+    .build_for_test()
+    .unwrap();
+    let rt_impl = runtime
+        .local_impl_for_test()
+        .expect("local RuntimeBuilder runtime must have RuntimeImpl");
+    let tracker_weak = rt_impl.pending_rollbacks_weak();
+    assert!(
+        crate::runtime::rt_impl::rollback_registry_contains(&tracker_weak),
+        "RuntimeImpl::initialize must register its RollbackTracker in ROLLBACK_REGISTRY"
+    );
+
+    let bx = runtime
+        .create(
+            crate::BoxOptions {
+                detach: true,
+                auto_delete: Some(0),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let id = bx.id().clone();
+    drop(bx);
+
+    let state = rt_impl.box_manager.update_box(&id).unwrap();
+    let lock_id = state.lock_id.expect("box should have lock_id");
+    let locker = rt_impl.lock_manager.retrieve(lock_id).unwrap();
+    let op_lock = crate::lock::OwnedLockGuard::new_async(Arc::clone(&locker)).await;
+    let box_manager = rt_impl.box_manager.clone();
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let finish_done = Arc::new(AtomicBool::new(false));
+
+    let mut guard = CleanupGuard::new(Arc::clone(&rt_impl), id.clone());
+    guard.set_operation_lock(op_lock);
+    guard.set_handler(Box::new(BlockingStopHandler {
+        entered_tx: Mutex::new(Some(entered_tx)),
+        release_rx: Mutex::new(Some(release_rx)),
+        finish_done: Arc::clone(&finish_done),
+    }));
+    guard.set_last_error(&BoxliteError::Internal(
+        "dropped non-default runtime drain test".into(),
+    ));
+
+    drop(guard);
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("background rollback must enter stop()");
+
+    // Drop every caller-owned runtime handle before draining to verify
+    // PendingRollbackGuard keeps RollbackTracker alive through rollback.
+    drop(rt_impl);
+    drop(runtime);
+    assert!(
+        tracker_weak.upgrade().is_some(),
+        "PendingRollbackGuard must keep RollbackTracker alive after BoxliteRuntime is dropped"
+    );
+
+    let drain_task =
+        tokio::spawn(async { crate::BoxliteRuntime::drain_pending_rollbacks(Some(5)).await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !drain_task.is_finished(),
+        "drain_pending_rollbacks must not return before in-flight rollback finishes"
+    );
+
+    let _ = release_tx.send(());
+    drain_task
+        .await
+        .expect("drain task must not panic")
+        .expect("drain_pending_rollbacks must succeed once rollback completes");
+
+    assert!(
+        finish_done.load(Ordering::SeqCst),
+        "handler stop() must complete before drain_pending_rollbacks returns"
+    );
+    assert_eq!(
+        box_manager.update_box(&id).unwrap().status,
+        crate::litebox::BoxStatus::Failed
+    );
+    assert!(
+        crate::lock::LockGuard::try_new(locker.as_ref()).is_some(),
+        "op_lock must be released"
+    );
+
+    let reopened = crate::experimental::RuntimeBuilder::new(crate::BoxliteOptions {
+        home_dir: home.path().into(),
+        ..Default::default()
+    })
+    .build_for_test();
+    assert!(
+        reopened.is_ok(),
+        "home_dir lock must be released after drain_pending_rollbacks: {:?}",
+        reopened.err()
+    );
+
+    // Wait briefly for PendingRollbackGuard::drop to finish releasing its Arc<RollbackTracker>,
+    // then ensure the dead Weak is pruned from ROLLBACK_REGISTRY.
+    let prune_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tracker_weak.upgrade().is_some() && tokio::time::Instant::now() < prune_deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        tracker_weak.upgrade().is_none(),
+        "RollbackTracker strong count must drop to 0 after rollback completes"
+    );
+    if crate::runtime::rt_impl::rollback_registry_contains(&tracker_weak) {
+        crate::BoxliteRuntime::drain_pending_rollbacks(Some(5))
+            .await
+            .unwrap();
+    }
+    assert!(
+        !crate::runtime::rt_impl::rollback_registry_contains(&tracker_weak),
+        "dead RollbackTracker entry must be pruned from ROLLBACK_REGISTRY"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn drain_pending_rollbacks_times_out_when_blocked_then_succeeds_after_release() {
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    };
+
+    struct BlockingStopHandler {
+        entered_tx: Mutex<Option<mpsc::Sender<()>>>,
+        release_rx: Mutex<Option<mpsc::Receiver<()>>>,
+        finish_done: Arc<AtomicBool>,
+    }
+
+    impl crate::vmm::controller::VmmHandler for BlockingStopHandler {
+        fn stop(&mut self) -> BoxliteResult<()> {
+            if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.release_rx.lock().unwrap().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(10));
+            }
+            self.finish_done.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+        fn metrics(&self) -> BoxliteResult<crate::vmm::controller::VmmMetrics> {
+            Ok(crate::vmm::controller::VmmMetrics::default())
+        }
+        fn is_running(&self) -> bool {
+            !self.finish_done.load(Ordering::SeqCst)
+        }
+        fn pid(&self) -> u32 {
+            1
+        }
+    }
+
+    let home = tempfile::tempdir_in("/tmp").unwrap();
+    let runtime = crate::experimental::RuntimeBuilder::new(crate::BoxliteOptions {
+        home_dir: home.path().into(),
+        ..Default::default()
+    })
+    .build_for_test()
+    .unwrap();
+    let rt_impl = runtime
+        .local_impl_for_test()
+        .expect("local RuntimeBuilder runtime must have RuntimeImpl");
+
+    let bx = runtime
+        .create(
+            crate::BoxOptions {
+                detach: true,
+                auto_delete: Some(0),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let id = bx.id().clone();
+    drop(bx);
+
+    let state = rt_impl.box_manager.update_box(&id).unwrap();
+    let lock_id = state.lock_id.expect("box should have lock_id");
+    let locker = rt_impl.lock_manager.retrieve(lock_id).unwrap();
+    let op_lock = crate::lock::OwnedLockGuard::new_async(Arc::clone(&locker)).await;
+    let box_manager = rt_impl.box_manager.clone();
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let finish_done = Arc::new(AtomicBool::new(false));
+
+    let mut guard = CleanupGuard::new(Arc::clone(&rt_impl), id.clone());
+    guard.set_operation_lock(op_lock);
+    guard.set_handler(Box::new(BlockingStopHandler {
+        entered_tx: Mutex::new(Some(entered_tx)),
+        release_rx: Mutex::new(Some(release_rx)),
+        finish_done: Arc::clone(&finish_done),
+    }));
+    guard.set_last_error(&BoxliteError::Internal("drain timeout test".into()));
+
+    drop(guard);
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("background rollback must enter stop()");
+
+    drop(rt_impl);
+    drop(runtime);
+
+    let start = std::time::Instant::now();
+    let err = crate::runtime::rt_impl::wait_all_pending_rollbacks_with_deadline(Some(
+        tokio::time::Instant::now() + Duration::from_millis(80),
+    ))
+    .await
+    .expect_err("drain must time out while rollback is blocked");
+    assert!(
+        err.to_string().contains("timed out"),
+        "expected timeout error, got: {err}"
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "short-deadline drain should return promptly instead of hanging"
+    );
+    assert!(
+        !finish_done.load(Ordering::SeqCst),
+        "rollback should still be blocked when timeout fires"
+    );
+
+    let _ = release_tx.send(());
+    crate::BoxliteRuntime::drain_pending_rollbacks(Some(5))
+        .await
+        .expect("drain_pending_rollbacks must succeed after releasing gate");
+
+    assert!(finish_done.load(Ordering::SeqCst));
+    assert_eq!(
+        box_manager.update_box(&id).unwrap().status,
+        crate::litebox::BoxStatus::Failed
+    );
+    assert!(
+        crate::lock::LockGuard::try_new(locker.as_ref()).is_some(),
+        "op_lock must be released"
+    );
+    let reopened = crate::experimental::RuntimeBuilder::new(crate::BoxliteOptions {
+        home_dir: home.path().into(),
+        ..Default::default()
+    })
+    .build_for_test();
+    assert!(
+        reopened.is_ok(),
+        "home_dir lock must be released after drain completes: {:?}",
+        reopened.err()
+    );
+}

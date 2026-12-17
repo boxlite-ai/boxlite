@@ -220,10 +220,15 @@ in-flight async/background `CleanupGuard` rollbacks to finish within `timeout`
 publishing `Running` so, after dropping the old runtime and its handles (to
 release the home directory lock), a new `BoxliteRuntime` on the same home
 directory can recover them via `runtime.get()` while follow-up handle operations
-(such as `ssh.configure()` or `exec()`) return `Stopped`. The CLI awaits
-`runtime.shutdown(None)` on locally created runtimes before exiting, and the
-first `CleanupGuard` rollback registers a process-wide bounded `atexit` waiter
-(`10s`, best-effort) covering non-default runtimes when `shutdown()` is omitted.
+(such as `ssh.configure()` or `exec()`) return `Stopped`. Each `RuntimeImpl`
+registers a weak reference to its `RollbackTracker` in a process-wide registry
+(pruning dead weak references on registration and drain). Before exiting, the
+CLI calls `BoxliteRuntime::drain_pending_rollbacks(None)` to wait within a
+bounded timeout for all in-flight async rollbacks across default and non-default
+runtimes (even after a `BoxliteRuntime` handle is dropped, `PendingRollbackGuard`
+keeps its `RollbackTracker` alive until rollback completes), while the first
+`CleanupGuard` rollback still registers a process-wide bounded `atexit` waiter
+(`10s`, best-effort) as a fallback.
 
 An explicit stop cancels handle operations immediately and, after persisting the
 stop, synchronously notifies the watcher via `begin_cancel()`, performs any
