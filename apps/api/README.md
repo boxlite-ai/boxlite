@@ -2460,8 +2460,9 @@ Startup uses the first resolved Box ID for its mutation, with an ID-only lookup 
 organization check, so reusing the original name cannot redirect the operation.
 
 The TypeORM audit list read caps its reported total at 10,000 instead of counting
-every matching row first. Totals within the bound stay exact. The dashboard's
-offset pagination never addresses rows past that window, so nothing reads further.
+every matching row first. Totals within the bound stay exact; past the bound the
+response sets `hasMore` and the dashboard keeps sequential paging working beyond
+the capped page.
 Leaving an organization targets that organization; linking or unlinking an account
 targets the secondary `provider|userId`. Invalid identity fields leave the target empty.
 
