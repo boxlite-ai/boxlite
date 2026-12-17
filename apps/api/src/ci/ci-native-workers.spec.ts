@@ -858,9 +858,9 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
     expect(jest.mocked(platform.create).mock.calls.length).toBe(before)
     await expect(backend.workers.get(config.name)).rejects.toBeInstanceOf(ConfirmedWorkerCreationRejected)
   })
-  describe.each(['User', 'Organization'] as const)('private jobs on %s installations', (accountType) => {
-    async function privateJobs(repositories = [30]) {
-      const original = scope(true)
+  describe.each(['User', 'Organization'] as const)('signed jobs on %s installations', (accountType) => {
+    async function signedJobs(repositories = [30], privateRepository = true) {
+      const original = scope(privateRepository)
       const application = accountType === 'Organization' ? orgApp : app
       if (accountType === 'Organization') {
         original.installation.account.type = accountType
@@ -872,12 +872,12 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
           allowPrivate: true,
           allowPublic: true,
         }
-        await db.query('UPDATE ci_installation_binding SET account_type=$1,app_client_id=$2 WHERE id=$3', [
-          accountType,
-          application,
-          binding,
-        ])
       }
+      original.runners.allowPrivate = privateRepository
+      await db.query(
+        'UPDATE ci_installation_binding SET account_type=$1, app_client_id=$2, allow_private=$3 WHERE id=$4',
+        [accountType, application, privateRepository, binding],
+      )
       const host = new CiNativeHost(db, store, workers, store.registry, { get: () => undefined } as any)
       const secret = Buffer.alloc(32, 1)
       const deliver = (
@@ -893,7 +893,12 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
           JSON.stringify({
             action: status,
             installation: { id: 10 },
-            repository: { id: repositoryId, name: repository, private: true, owner: { id: 20, login: 'Owner' } },
+            repository: {
+              id: repositoryId,
+              name: repository,
+              private: privateRepository,
+              owner: { id: 20, login: 'Owner' },
+            },
             workflow_job: {
               id: jobId,
               run_id: run,
@@ -909,7 +914,7 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
         if (!verified) throw Error('Expected a verified workflow job')
         return { ...verified, application }
       }
-      return { original, host, deliver }
+      return { original, host, deliver, application }
     }
     async function releaseWorker({ row, box }: Awaited<ReturnType<typeof forDelivery>>) {
       const released = await journal.advance(lease, row.record.key, row.record.version, {
@@ -921,8 +926,78 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
       await journal.release(lease, released.record.key, released.record.version)
       await db.getRepository(Box).delete(box.box_id)
     }
+    async function enablePrivate({ original, application }: Awaited<ReturnType<typeof signedJobs>>) {
+      const settings = new CiSettingsService(store, limits as any)
+      await settings.updateConnection({ organizationId: org, userId: actor }, binding, true)
+      const current = structuredClone(original)
+      current.generation++
+      current.runners.allowPrivate = true
+      await store.applications().define(lease, current, application)
+    }
+    it('links a delivered public runner whose first assignment arrives after a policy change', async () => {
+      const jobs = await signedJobs([30, 31], false)
+      const { host, deliver, original } = jobs
+      const worker = await forDelivery(71, original)
+      await worker.host.deliverJit(worker.config.name, jit)
+      await journal.advance(lease, worker.row.record.key, worker.row.record.version, { delivery: 'done' })
+      await enablePrivate(jobs)
+      expect(await host.accept(deliver('in_progress', worker.config.name, 71, 1003))).toBe('stored')
+      expect((await workers.list(org, 1, 25)).items).toMatchObject([
+        { id: worker.box.box_id, githubRun: { id: 1003, repository: 'Owner/repo' }, jobId: 1103 },
+      ])
+      expect(await workers.job(org, 'owner/repo', 1103)).toMatchObject({ boxId: worker.box.box_id })
+    })
+    it('keeps a late conflict after cleanup and a policy change when completion omits the runner', async () => {
+      const jobs = await signedJobs([30, 31], false)
+      const { host, deliver, original } = jobs
+      const worker = await forDelivery(71, original)
+      await host.accept(deliver('in_progress', worker.config.name, 71, 1003))
+      await releaseWorker(worker)
+      await enablePrivate(jobs)
+      await host.accept(deliver('in_progress', worker.config.name, 71, 1003, 'repo', 2103))
+      expect(await workers.job(org, 'owner/repo', 1103)).toMatchObject({ boxId: null })
+      await host.accept(deliver('completed', undefined, undefined, 1003, 'repo', 2103))
+      expect(await workers.job(org, 'owner/repo', 1103)).toMatchObject({ boxId: null })
+      expect(await workers.job(org, 'owner/repo', 2103)).toMatchObject({ status: 'completed', boxId: null })
+    })
+    it('keeps a queued sibling scoped to its public repository and run after a policy change', async () => {
+      const jobs = await signedJobs([30, 31], false)
+      const { host, deliver, original } = jobs
+      const worker = await forDelivery(71, original)
+      await host.accept(deliver('in_progress', worker.config.name, 71, 1003))
+      await host.accept(deliver('queued', '', 0, 1003, 'repo', 2103))
+      const queued = { status: 'queued', boxId: null, runId: 1003 }
+      expect(await workers.job(org, 'owner/repo', 2103)).toMatchObject(queued)
+      await releaseWorker(worker)
+      await enablePrivate(jobs)
+      expect(await workers.job(org, 'owner/repo', 2103)).toMatchObject(queued)
+      await expect(workers.job(org, 'owner/other', 2103)).rejects.toBeInstanceOf(NotFoundException)
+      await expect(workers.job(randomUUID(), 'owner/repo', 2103)).rejects.toBeInstanceOf(NotFoundException)
+      if (accountType === 'Organization') {
+        await host.accept(deliver('queued', '', 0, 1003, 'other', 3103, 31))
+        await host.accept(deliver('queued', '', 0, 1004, 'repo', 4103))
+        await expect(workers.job(org, 'owner/repo', 3103)).rejects.toBeInstanceOf(NotFoundException)
+        await expect(workers.job(org, 'owner/repo', 4103)).rejects.toBeInstanceOf(NotFoundException)
+      }
+    })
+    it('does not borrow a runner or a signed run from a different binding', async () => {
+      const { host, deliver, original, application } = await signedJobs([30, 31], false)
+      const first = await forDelivery(71, original)
+      const second = await forDelivery(72, original)
+      await host.accept(deliver('in_progress', first.config.name, 71, 1003))
+      const next = { ...original, binding: randomUUID(), generation: 2 }
+      await db.query('UPDATE ci_installation_binding SET id=$1, generation=2 WHERE id=$2', [next.binding, binding])
+      await store.applications().define(lease, next, application)
+      await host.accept(deliver('in_progress', second.config.name, 72, 1004))
+      const { items } = await workers.list(org, 1, 25)
+      expect(items.find((item) => item.id === second.box.box_id)).toMatchObject({ githubRun: null, jobId: null })
+      if (accountType === 'Organization') {
+        await host.accept(deliver('queued', '', 0, 1003, 'repo', 2103))
+        await expect(workers.job(org, 'owner/repo', 2103)).rejects.toBeInstanceOf(NotFoundException)
+      }
+    })
     it('returns a private job from its original installation', async () => {
-      const { original, host, deliver } = await privateJobs([30, 31])
+      const { original, host, deliver } = await signedJobs([30, 31])
       const first = await forDelivery(71, original)
       const second = await forDelivery(72, original)
       await host.accept(deliver('queued', first.config.name, 71, 1000))
@@ -993,11 +1068,12 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
       expect((await workers.list(org, 1, 25)).items.find((item) => item.id === second.box.box_id)?.jobId).toBeNull()
     })
     it.each(['completed', 'in_progress'])('retains the Box ID when cleanup follows %s', async (status) => {
-      const { original, host, deliver } = await privateJobs()
+      const { original, host, deliver } = await signedJobs()
       const worker = await forDelivery(71, original)
       const { config, box } = worker
       const assignment = deliver(status, config.name, 71, 1003)
       await host.accept(assignment)
+      expect((await workers.list(org.toUpperCase(), 1, 25)).items).toMatchObject([{ id: box.box_id, jobId: 1103 }])
       expect(await workers.job(org, 'owner/repo', 1103)).toMatchObject({ status, boxId: box.box_id })
 
       await releaseWorker(worker)
@@ -1013,7 +1089,7 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
     it.each(['omitted', 'original', 'changed'] as const)(
       'keeps a disputed job visible without a Box when the completion runner is %s',
       async (runner) => {
-        const { original, host, deliver } = await privateJobs()
+        const { original, host, deliver } = await signedJobs()
         const a = await forDelivery(71, original)
         const b = await forDelivery(72, original)
         await host.accept(deliver('in_progress', a.config.name, 71, 1003))
@@ -1037,7 +1113,7 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
       it.each(['omitted', 'changed', 'another Box'] as const)(
         'keeps both jobs unlinked when the completion runner is %s',
         async (runner) => {
-          const { original, host, deliver } = await privateJobs()
+          const { original, host, deliver } = await signedJobs()
           const first = await forDelivery(71, original)
           const sibling = await forDelivery(73, original)
           const replacement = runner === 'another Box' ? await forDelivery(74, original) : undefined
@@ -1076,7 +1152,7 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
       )
     })
     it.each(['omitted', 'reassigned'])('retains a late conflict after cleanup with the runner %s', async (mode) => {
-      const { original, host, deliver } = await privateJobs()
+      const { original, host, deliver } = await signedJobs()
       const first = await forDelivery(71, original)
       await host.accept(deliver('in_progress', first.config.name, 71, 1003))
       await releaseWorker(first)
@@ -1096,7 +1172,7 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
       if (replacement) expect((await workers.list(org, 1, 25)).items).toMatchObject([{ jobId: null }])
     })
     it('does not establish a first assignment after release or persist unrelated late claims', async () => {
-      const { original, host, deliver } = await privateJobs([30, 31])
+      const { original, host, deliver } = await signedJobs([30, 31])
       const first = await forDelivery(71, original)
       const unlinked = await forDelivery(72, original)
       await host.accept(deliver('in_progress', first.config.name, 71, 1003))
@@ -1113,7 +1189,7 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
       expect(await workers.job(org, 'owner/repo', 2103)).toMatchObject({ boxId: null })
     })
     it('keeps a unique link when a queued sibling completes without claiming the runner', async () => {
-      const { original, host, deliver } = await privateJobs()
+      const { original, host, deliver } = await signedJobs()
       const worker = await forDelivery(71, original)
       await host.accept(deliver('in_progress', worker.config.name, 71, 1003))
       await host.accept(deliver('queued', undefined, undefined, 1003, 'repo', 2103))
@@ -1124,7 +1200,7 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
       expect(await workers.job(org, 'owner/repo', 2103)).toMatchObject({ status: 'completed', boxId: null })
     })
     it('checks both claims even when only one Box is on the requested page', async () => {
-      const { original, host, deliver } = await privateJobs()
+      const { original, host, deliver } = await signedJobs()
       const a = await forDelivery(71, original)
       const b = await forDelivery(72, original)
       await host.accept(deliver('in_progress', a.config.name, 71, 1003))
@@ -1138,7 +1214,7 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
       expect((await workers.list(org, 1, 25, a.config.name)).items).toMatchObject([{ githubRun: run, jobId: null }])
     })
     it('groups claims by job identity across repository casing and keeps sibling jobs linked', async () => {
-      const { original, host, deliver } = await privateJobs()
+      const { original, host, deliver } = await signedJobs()
       const a = await forDelivery(71, original)
       const b = await forDelivery(72, original)
       const sibling = await forDelivery(73, original)

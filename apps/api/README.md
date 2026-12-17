@@ -3069,10 +3069,15 @@ event matching the original binding, JIT name, runner ID, repository ID and
 run ID can still mark a competing job on the same ledger. A completion
 that omits the runner or names a different one cannot erase that conflict.
 
-For an organization installation, a queued job can use a sibling's verified
-repository name when both jobs share the same scope, repository ID and run
-ID. This identifies the job's repository without linking it to the sibling's
-Box.
+Changing the private repository setting advances the connection generation
+for new work. A signed event can still identify an existing runner or record
+a conflict from an earlier generation of the same connection. The App,
+installation, GitHub account, BoxLite organization and actor must still match.
+
+For an organization installation, a queued job must belong to the current
+repository catalog. It can use a sibling's verified repository name across
+policy changes only for the same connection, repository ID and run ID.
+The queued job keeps a null Box ID.
 
 For a created Box, the native adapter
 requires the original ID and organization on a row in the `DESTROYED` state

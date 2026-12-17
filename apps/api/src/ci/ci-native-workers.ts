@@ -121,8 +121,9 @@ export class CiNativeWorkers {
     const job = notification.hint.job
     const worker = parseJitRunnerName(run?.runnerName)
     if (!run || !worker || !job || job.runId !== run.runId) return
-    // Only a live allocation can establish the first link. The verified ledger can
-    // still record a conflicting job after cleanup, even if completion omits the runner.
+    // Admission already checked the current binding. A policy change can advance
+    // its generation while a runner from the same binding is executing a job.
+    // Only a live allocation can establish a link. Its ledger can retain conflicts after cleanup.
     await tx.query(
       `UPDATE ci_listener_state ledger SET
         payload=CASE WHEN ledger.payload ? 'githubRun' THEN
@@ -133,9 +134,10 @@ export class CiNativeWorkers {
       FROM ci_listener_state scope
       WHERE ledger.namespace=$2 AND ledger.record_key=$3
         AND scope.namespace=ledger.namespace AND scope.record_key=ledger.payload->>'scope'
-        AND scope.payload#>>'{scope,binding}'=$7 AND scope.payload#>>'{scope,generation}'=$8
+        AND scope.payload#>>'{scope,binding}'=$7 AND (scope.payload#>>'{scope,generation}')::bigint<=$8
         AND scope.payload#>>'{scope,organization}'=$9 AND scope.payload->>'application'=$10
         AND scope.payload#>>'{scope,installation,id}'=$11
+        AND scope.payload#>>'{scope,installation,account,id}'=$15 AND scope.payload#>>'{scope,actor}'=$16
         AND (scope.payload#>>'{scope,runners,repository,id}'=$12
           OR scope.payload#>'{scope,runners,repositories}' @> jsonb_build_array($12::bigint))
         AND ((NOT ledger.payload ? 'githubRun' AND EXISTS (
@@ -168,6 +170,8 @@ export class CiNativeWorkers {
         String(notification.hint.repositoryId),
         String(job.id),
         String(job.runId),
+        String(binding.installation.account.id),
+        binding.actor,
       ],
     )
   }

@@ -47,7 +47,7 @@ export async function assignedJobs(
         OR fact.payload#>>'{hint,job,id}'=ledger.first_job
         OR ledger.conflicts ? (fact.payload#>>'{hint,job,id}'))
       AND fact.payload->>'status' IN ('in_progress','completed')
-    WHERE scope.payload#>>'{scope,organization}'=$2
+    WHERE scope.payload#>>'{scope,organization}'=$2::uuid::text
       AND (ledger.first_job=ANY($3::text[]) OR ledger.conflicts ?| $3::text[])
   ), claims AS (
     -- Count every Box that claimed the job before checking the final runner or filtering by name.
@@ -63,7 +63,7 @@ export async function assignedJobs(
   )
 }
 
-/** With no assignment, resolve the name only when the original scope or its signed run identifies one repository. */
+/** Require current catalog membership. A signed sibling can identify the repository across policy changes. */
 export async function findJob(
   tx: EntityManager,
   namespace: string,
@@ -93,8 +93,17 @@ export async function findJob(
       AND ((fact.payload#>'{hint,repositoryId}'=scope.payload#>'{scope,runners,repository,id}'
         AND lower(concat(scope.payload#>>'{scope,runners,repository,owner,login}','/',scope.payload#>>'{scope,runners,repository,name}'))=lower($3))
         OR (scope.payload#>'{scope,runners,repositories}' @> jsonb_build_array(fact.payload#>'{hint,repositoryId}')
-          AND EXISTS (SELECT 1 FROM ci_listener_state ledger WHERE ledger.namespace=scope.namespace
-            AND ledger.record_key LIKE 'box-native/%' AND ledger.payload->>'scope'=scope.record_key
+          AND EXISTS (SELECT 1 FROM ci_listener_state ledger
+            JOIN ci_listener_state original ON original.namespace=ledger.namespace
+              AND original.record_key=ledger.payload->>'scope' AND original.record_key LIKE 'scope/%'
+            WHERE ledger.namespace=scope.namespace AND ledger.record_key LIKE 'box-native/%'
+            AND original.payload->>'application'=binding.app_client_id
+            AND original.payload#>>'{scope,binding}'=binding.id::text
+            AND original.payload#>>'{scope,organization}'=binding.organization_id::text
+            AND original.payload#>>'{scope,actor}'=binding.actor_id
+            AND original.payload#>>'{scope,installation,id}'=binding.installation_id::text
+            AND original.payload#>>'{scope,installation,account,id}'=binding.account_id::text
+            AND (original.payload#>>'{scope,generation}')::bigint<=binding.generation
             AND lower(ledger.payload#>>'{githubRun,repository}')=lower($3)
             AND ledger.payload#>'{githubJob,repositoryId}'=fact.payload#>'{hint,repositoryId}'
             AND ledger.payload#>'{githubRun,id}'=fact.payload#>'{hint,job,runId}')) )
