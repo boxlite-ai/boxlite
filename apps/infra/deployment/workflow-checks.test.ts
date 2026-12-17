@@ -310,6 +310,63 @@ test('the nix job reports without blocking the required conclusion', () => {
   }
 })
 
+test('E2E local only starts for the still-approved PR revision', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'e2e-approval-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const output = join(dir, 'output')
+  const jobs = workflow('e2e-local.yml').jobs
+  const gate = jobs['should-run']
+  const script = gate.steps.find((step: any) => step.id === 'check').run
+  const repo = 'owner/boxlite'
+  const sha = 'a'.repeat(40)
+  const pr = {
+    number: 42, state: 'open', labels: [{ name: 'e2e-local' }],
+    base: { ref: 'main', repo: { full_name: repo } },
+    head: { sha, repo: { full_name: repo } },
+  }
+  const check = (env = {}, response = {}) => {
+    writeFileSync(output, '')
+    const result = spawnSync('bash', ['-e', '-o', 'pipefail', '-c', `
+      gh() {
+        [[ "$*" == "api repos/owner/boxlite/pulls/42" ]] || return 2
+        [[ "$API_ERROR" != 1 ]] || return 1
+        printf '%s\\n' "$RESPONSE"
+      }
+      ${script}`], {
+      encoding: 'utf8', env: {
+        PATH: process.env.PATH, GITHUB_OUTPUT: output, GITHUB_REPOSITORY: repo,
+        EVENT_NAME: 'pull_request_target', EVENT_ACTION: 'synchronize', HEAD_REPO: repo,
+        LABELS: '["e2e-local"]', PR_NUMBER: '42', EVENT_SHA: sha,
+        RESPONSE: JSON.stringify({ ...pr, ...response }), ...env,
+      },
+    })
+    return { status: result.status, outputs: readFileSync(output, 'utf8').trim().split('\n') }
+  }
+  const skipped = { status: 0, outputs: ['run=false'] }
+  const approved = { status: 0, outputs: [`revision=${sha}`, 'run=true'] }
+  assert.deepEqual(check({}, { head: { ...pr.head, sha: 'b'.repeat(40) } }), skipped)
+  assert.deepEqual(check(), approved)
+  for (const change of [{ labels: [] }, { state: 'closed' }, { number: 43 },
+    { base: { ...pr.base, ref: 'other' } }, { base: { ...pr.base, repo: { full_name: 'other/repo' } } }]) {
+    assert.deepEqual(check({}, change), skipped)
+  }
+  const fork = { HEAD_REPO: 'fork/boxlite' }
+  const label = { ...fork, EVENT_ACTION: 'labeled', ADDED_LABEL: 'e2e-local' }
+  assert.deepEqual(check(label, { head: { sha, repo: { full_name: fork.HEAD_REPO } } }), approved)
+  assert.deepEqual(check(label), skipped)
+  assert.deepEqual(check({ ...fork, API_ERROR: '1' }), skipped)
+  assert.deepEqual(check({ LABELS: '[]', API_ERROR: '1' }), skipped)
+  assert.notEqual(check({ API_ERROR: '1' }).status, 0)
+  for (const EVENT_NAME of ['push', 'workflow_dispatch']) {
+    assert.deepEqual(check({ EVENT_NAME, API_ERROR: '1' }), { status: 0, outputs: ['run=true'] })
+  }
+  const tests = jobs['e2e-tests']
+  assert.equal(tests['cache-mode'], 'read')
+  assert.equal(gate.outputs.revision, '${{ steps.check.outputs.revision }}')
+  assert.equal(tests.steps.find((s: any) => s.id === 'checkout_pr').with.ref, '${{ needs.should-run.outputs.revision }}')
+  assert.equal(tests.steps.find((s: any) => s.id === 'checkout').with.ref, '${{ github.sha }}')
+})
+
 test('E2E local retains the export unless shutdown and mount release succeed', () => {
   const steps = workflow('e2e-local.yml').jobs['e2e-tests'].steps
   const teardown = steps.find((step: any) => step.run?.includes('make test:e2e:down')).run

@@ -107,6 +107,11 @@ debugging. Each VM keeps its own caches, so the first backup run has a cold buil
   A change to this workflow therefore affects pull requests only after it merges. Same-repo
   PRs re-run on every push while labeled; a fork PR runs only the head commit that was
   labeled — after new pushes, remove and re-add the label to approve the new code.
+  Before starting a VM, the gate checks the current PR against the triggering event
+  with one read-only GitHub request. A closed PR, removed label, changed repository,
+  base branch or head commit skips the queued run. API errors fail the gate. Tests
+  check out the verified commit and can read but not write GitHub Actions caches.
+  This restriction does not change the VM's local build caches.
 - Manual `workflow_dispatch`, with an optional `debug` input that opens an SSH session if the
   tests fail, and a `registries` input: `local` (the default, and what every push and labeled
   PR uses) replays images from the
