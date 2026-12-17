@@ -1,23 +1,50 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import test from 'node:test'
+import test, { type TestContext } from 'node:test'
 import { mockRunnerStack } from './support/gcp-runner-stack.ts'
 
 const commands = ['update', 'install -y curl ca-certificates iproute2 nfs-common', 'update', 'install -y gcsfuse']
 const listsLock = 'E: Could not get lock /var/lib/apt/lists/lock. It is held by process 42 (apt-get)'
 const frontendLock = 'E: Could not get lock /var/lib/dpkg/lock-frontend. It is held by process 42'
 
-test('Runner boot handles APT failures at the individual package step', async (t) => {
+function packageStepsFor(t: TestContext) {
   const { provider, resources, requestFor } = mockRunnerStack(t)
   provider(requestFor(1))
-  const boot: string = resources.get('Runner')!.args.metadataStartupScript.value
+  const boot: string = resources.get('Runner')!.args.metadata['startup-script'].value
   const start = boot.indexOf('set -euo pipefail')
   const end = boot.indexOf('\ngroupadd -f kvm')
   assert.ok(start >= 0 && end > start)
-  const packageSteps = boot.slice(start, end).replace('/etc/apt/sources.list.d/gcsfuse.list', 'gcsfuse.list')
+  return boot.slice(start, end)
+    .replaceAll('/usr/share/keyrings/cloud.google.gpg', 'cloud.google.gpg')
+    .replaceAll('/etc/apt/sources.list.d/gcsfuse.list', 'gcsfuse.list')
+}
+
+test('consecutive Runner boots refresh the gcsfuse keyring without a terminal', t => {
+  if (spawnSync('gpg', ['--version']).error) return t.skip('GnuPG is unavailable')
+  const steps = packageStepsFor(t)
+  const cwd = mkdtempSync(join(tmpdir(), 'runner-gpg-'))
+  t.after(() => rmSync(cwd, { recursive: true, force: true }))
+  const run = (key: string) => spawnSync('bash', ['-c',
+    'fuser() { return 1; }; apt-get() { :; }; curl() { printf "%s\\n" "$KEY"; }\n' + steps,
+  ], { cwd, encoding: 'utf8', timeout: 5000, env: { ...process.env, GNUPGHOME: cwd, KEY: key } })
+  for (const bytes of ['first', 'second']) {
+    const armor = spawnSync('gpg', ['--batch', '--enarmor'], {
+      input: bytes, encoding: 'utf8', env: { ...process.env, GNUPGHOME: cwd },
+    })
+    assert.equal(armor.status, 0, armor.stderr)
+    const result = run(armor.stdout)
+    assert.equal(result.status, 0, result.stderr)
+    assert.equal(readFileSync(join(cwd, 'cloud.google.gpg'), 'utf8'), bytes)
+  }
+  assert.notEqual(run('invalid').status, 0)
+  assert.equal(readFileSync(join(cwd, 'cloud.google.gpg'), 'utf8'), 'second')
+})
+
+test('Runner boot handles APT failures at the individual package step', async (t) => {
+  const packageSteps = packageStepsFor(t)
 
   function run(step: number, failures: number, diagnostic: string, status = 100) {
     const cwd = mkdtempSync(join(tmpdir(), 'runner-apt-'))

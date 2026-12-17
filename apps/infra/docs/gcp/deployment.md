@@ -42,6 +42,8 @@ Use `--repo owner/name` to select GitHub explicitly; `--reviewers` accepts numer
 | CI identity | Workload Identity Federation, deployer and image publisher service accounts |
 | GitHub Environment | Provider/deployer/publisher variables |
 
+Before a build-to-release switch, the deployer needs [OS Policy Assignment Report Viewer](https://docs.cloud.google.com/iam/docs/roles-permissions/osconfig#osconfig.osPolicyAssignmentReportViewer) to read host compliance. For an existing stage, check the deployer’s roles and rerun bootstrap if that access is missing. A release retains the build grant until every host confirms startup.
+
 Bootstrap does not import application values or create Auth0 identities. Populate required
 [manifest](../../mstage.env.json) keys with mstage, including `OIDC_CLIENT_ID` and the `pulumi` group.
 Use [secret stdin or protected JSON input](../configuration.md#set-application-values).

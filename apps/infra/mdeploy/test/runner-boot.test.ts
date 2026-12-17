@@ -2,12 +2,8 @@
  * The boot script, which is the one piece of BoxLite that has to be right on a
  * machine nobody will log into.
  *
- * A runner is created once and its script is then ignored for the life of the
- * host, so a mistake here is not repaired by the next deploy. What is checked
- * is the shape a person cannot see by reading the string: that the checksum
- * gate is fatal, that the KVM check runs before anything installs, that the
- * unit's settings land somewhere systemd will read them, and that no secret is
- * written into a value the instance metadata exposes.
+ * GCP hosts run the published script on each boot. Check the checksum and KVM
+ * gates, the unit settings and the boundaries of exposed instance metadata.
  */
 
 import assert from 'node:assert/strict'

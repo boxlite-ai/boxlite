@@ -51,6 +51,14 @@ export type RunnerBinarySelector =
   | { kind: 'release'; version: string }
   | { kind: 'build'; version: string; ref: string }
 
+/** OS Config records a release version or a build version plus its complete commit. */
+export function runnerSelectorFromIdentity(identity: string): RunnerBinarySelector | undefined {
+  const [version, ref, extra] = identity.split('+')
+  if (!version || !STABLE_VERSION.test(version) || extra !== undefined) return undefined
+  if (ref === undefined) return { kind: 'release', version }
+  return COMMIT_REF.test(ref) ? { kind: 'build', version, ref } : undefined
+}
+
 /** The two addresses a source resolves to, and how each is read. */
 export type RunnerArtifact = {
   release?: ReleaseRunner
@@ -406,6 +414,7 @@ export const resolveRunnerBinary = ({
   configRoot,
   staging = null,
   readVersion = readWorkspaceVersion,
+  installed,
 }: {
   environment: NodeJS.ProcessEnv
   /** Where `mdeploy.config.json` was found; the workspace is at or above it. */
@@ -413,11 +422,14 @@ export const resolveRunnerBinary = ({
   staging?: ArtifactStaging | null
   /** Injected so the resolution is provable without a checkout. */
   readVersion?: typeof readWorkspaceVersion
+  installed?: RunnerBinarySelector
 }): ResolvedRunnerBinary => {
-  const version = trimmed(environment, 'VERSION') ?? readVersion({ from: configRoot })
-  const selector = selectRunnerBinary({ environment, workspaceVersion: version })
+  const selector = installed ?? selectRunnerBinary({
+    environment,
+    workspaceVersion: trimmed(environment, 'VERSION') ?? readVersion({ from: configRoot }),
+  })
   return {
-    ...runnerArtifactFor({ selector, staging, metadata: environment.BOXLITE_RELEASE_DIGESTS }),
+    ...runnerArtifactFor({ selector, staging, metadata: installed ? undefined : environment.BOXLITE_RELEASE_DIGESTS }),
     source: selector.kind,
     version: selector.version,
     identity: selector.kind === 'build' ? `${selector.version}+${selector.ref}` : selector.version,

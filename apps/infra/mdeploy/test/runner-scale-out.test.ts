@@ -69,7 +69,7 @@ test('GCP rollout batches observe one host before updating the fleet', async (t)
       for (const host of request.fleet) {
         const instance = resources.get(host.slot.resourceName)!
         assert.ok(lookup.options.dependsOn.includes(instance.resource))
-        assert.doesNotMatch(instance.args.metadataStartupScript.value, /^SECRET_SERVER_URL=/m)
+        assert.doesNotMatch(instance.args.metadata['startup-script'].value, /^SECRET_SERVER_URL=/m)
       }
       if (count === 2) assert.ok(lookup.options.dependsOn.includes(resources.get('RegisterExtraRunners')!.resource))
       const policy = resources.get('RunnerBinary')!.args.osPolicies.find((p: any) => p.id === 'runner-enrolled-binary')
@@ -174,7 +174,7 @@ test('GCP rollout batches observe one host before updating the fleet', async (t)
     resources.clear()
     const url = 'https://fetch.example.test'
     provider({ ...requestFor(1), deploySecretFetch: () => servingFetch(url, ['44556']) })
-    const boot: string = resources.get('Runner')!.args.metadataStartupScript.value
+    const boot: string = resources.get('Runner')!.args.metadata['startup-script'].value
     const start = /^ExecStart=(.+)$/m.exec(boot)![1]!
     const wrapper =
       start === '/usr/local/bin/boxlite-runner'

@@ -12,7 +12,7 @@ export function mockRunnerStack(t: TestContext, runnerZones?: ReadonlyMap<string
     constructor(name: string, args: any, options: any = {}) {
       resources.set(name, { args, options, resource: this })
       Object.assign(this, args, { id: output(name), name: output(name) })
-      if (args.metadataStartupScript) this.instanceId = output(name === 'Runner' ? '12345' : '67890')
+      if (args.metadata?.['startup-script']) this.instanceId = output(name === 'Runner' ? '12345' : '67890')
       if (name === 'SecretServerRunnerRegistry') {
         const slots: { name: string }[] = JSON.parse(args.stdin.value)
         const entries = slots.map(({ name }, index) => [index === 0 ? '12345' : String(67890 + index - 1), name])

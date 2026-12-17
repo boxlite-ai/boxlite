@@ -436,6 +436,14 @@ test('a scoped stage Runner uses the build version from the selected commit', (t
   const resolved = run(resolve.run, { SHA: sha, GITHUB_OUTPUT: output }, dir)
   assert.equal(resolved.status, 0, resolved.stderr)
   const version = readFileSync(output, 'utf8').trim().split('=')[1]!
+  for (const version of ['', 'v0.16.1']) {
+    writeFileSync(env, '')
+    const api = run(address.run, {
+      SHA: sha, COMPONENTS: 'api', VERSION: version, IMAGE_TAG: sha, RELEASE_PINS: '', GITHUB_ENV: env,
+    }, dir)
+    assert.equal(api.status, 0, api.stderr)
+    assert.equal(readFileSync(env, 'utf8').trim(), `BOXLITE_IMAGE_TAG=${sha}`)
+  }
   for (const components of ['runner', 'api+runner']) {
     writeFileSync(env, '')
     const result = run(address.run, {
@@ -443,6 +451,16 @@ test('a scoped stage Runner uses the build version from the selected commit', (t
       IMAGE_TAG: sha, RELEASE_PINS: '', GITHUB_ENV: env,
     }, dir)
     assert.equal(result.status, 0, result.stderr)
-    assert.match(readFileSync(env, 'utf8'), /^VERSION=0\.16\.1$/m)
+    const built = readFileSync(env, 'utf8')
+    assert.match(built, /^VERSION=0\.16\.1$/m)
+    assert.match(built, /^RUNNER_ARTIFACT_SOURCE=build$/m)
+    assert.ok(built.includes(`RUNNER_ARTIFACT_REF=${sha}`))
+    writeFileSync(env, '')
+    const release = run(address.run, {
+      SHA: sha, COMPONENTS: components, VERSION: 'v0.16.1', IMAGE_TAG: sha, RELEASE_PINS: '', GITHUB_ENV: env,
+    }, dir)
+    assert.equal(release.status, 0, release.stderr)
+    assert.match(readFileSync(env, 'utf8'), /^RUNNER_ARTIFACT_SOURCE=release$/m)
+    assert.match(readFileSync(env, 'utf8'), /^VERSION=v0\.16\.1$/m)
   }
 })
