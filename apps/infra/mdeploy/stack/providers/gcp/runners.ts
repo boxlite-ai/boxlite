@@ -360,10 +360,11 @@ udevadm trigger --name-match=kvm || true`,
     const policyNeedsGrant = build || (manual && usesStagedOpenCode(manual))
     const consumers = new Set(recorded.filter(r => r.dependencies?.includes(artifactGrant)).map(r => r.urn))
     const hasGrant = recorded.some(r => r.urn === artifactGrant)
+    const retainedConsumer = [...consumers].some(urn => startup.preserveStartup?.has(urn))
     // A VM may still be running a script fetched before the metadata write.
     const awaitingStartup = startup.phase === 'confirm-startup' || (startup.phase === 'boot' && !startup.preview)
     const staged =
-      ((preserveBootGrant || awaitingStartup) && hasGrant) || (!preservePolicyGrant && policyNeedsGrant)
+      ((preserveBootGrant || awaitingStartup || retainedConsumer) && hasGrant) || (!preservePolicyGrant && policyNeedsGrant)
         ? [
             new gcp.storage.BucketIAMMember('RunnerArtifactsRead', {
               bucket: artifactsBucket,
@@ -546,7 +547,8 @@ udevadm trigger --name-match=kvm || true`,
       )
 
       const vm = installedVMs.get(slot.resourceName)
-      const bootNeedsGrant = preserveBootGrant && vm ? consumers.has(vm.urn) : build
+      const keepBoot = vm && (preserveBootGrant || startup.preserveStartup?.has(vm.urn))
+      const bootNeedsGrant = keepBoot ? consumers.has(vm.urn) : build
       const args = {
         name: slot.nameTag,
         project,
