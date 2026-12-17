@@ -398,7 +398,10 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
     // A bare insert needs neither callbacks nor the registry credential lock, so
     // the row and its activity marker go in as one statement and one round trip.
     const combinedInsert = onPersist === undefined && initialize === undefined && afterInsert === undefined
-    if (combinedInsert && maxCreatedBoxes === undefined && this.requiresRegistryCredentialLock(box)) {
+    if (combinedInsert && box.organizationId === BOX_WARM_POOL_UNASSIGNED_ORGANIZATION) {
+      if (maxCreatedBoxes !== undefined || this.requiresRegistryCredentialLock(box)) throw new BoxConflictError()
+      await this.insertPoolBox(box)
+    } else if (combinedInsert && maxCreatedBoxes === undefined && this.requiresRegistryCredentialLock(box)) {
       // A speculative create with a proxy-routed image still needs the
       // credential guarantee; fold it into a single autocommit statement
       // (insertBoxWithCredentialLock) instead of paying a transaction.
@@ -489,20 +492,9 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
     )
   }
 
-  // A proxy-routed image needs the organization's credential present for as
-  // long as the Box it authors is invisible: deletion must fail while the
-  // statement runs, and a credential deleted between resolve and insert must
-  // not create the Box. Folding the shared lock, the Box row and its activity
-  // marker into one autocommit statement keeps both guarantees while holding
-  // the lock only for the statement's own duration — the speculative create
-  // previously paid a four-round-trip transaction for the same guarantee.
-  // bool_or consumes all candidates before insertion. Stopping at the first
-  // match could leave the more specific credential unlocked during deletion.
-  // The prefix test mirrors matchingCredential(): a credential prefix is ''
-  // or ends in '/' (enforced by registry_credential_prefix_shape), so
-  // starts_with() is the exact SQL counterpart of String.startsWith and
-  // cannot be widened by wildcard characters in a prefix.
-  private async insertBoxWithCredentialLock(box: Box): Promise<void> {
+  // Turn the single-row INSERT into a SELECT so a failed admission check
+  // writes neither a Box nor its activity marker.
+  private async gatedBoxInsert(box: Box) {
     const manager = this.dataSource.manager
     const [insert, parameters] = await manager
       .createQueryBuilder()
@@ -561,6 +553,40 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
       return `$${gatedParameters.length}`
     })
     const gatedInsert = `${insert.slice(0, valuesAt)} SELECT ${selectValues.join(', ')}`
+    return { gatedInsert, gatedParameters }
+  }
+
+  private async insertPoolBox(box: Box): Promise<void> {
+    const { gatedInsert, gatedParameters } = await this.gatedBoxInsert(box)
+    const rows = await this.dataSource.manager.query(
+      `WITH stock AS (
+        ${gatedInsert}
+        WHERE EXISTS (SELECT 1 FROM runner WHERE id = $${gatedParameters.length + 1} AND NOT draining AND NOT unschedulable)
+        RETURNING id, "createdAt"
+      )
+      INSERT INTO box_last_activity ("boxId", "lastActivityAt")
+      SELECT id, "createdAt" FROM stock RETURNING "boxId"`,
+      [...gatedParameters, box.runnerId],
+    )
+    if (!rows.length) throw new BoxConflictError()
+  }
+
+  // A proxy-routed image needs the organization's credential present for as
+  // long as the Box it authors is invisible: deletion must fail while the
+  // statement runs, and a credential deleted between resolve and insert must
+  // not create the Box. Folding the shared lock, the Box row and its activity
+  // marker into one autocommit statement keeps both guarantees while holding
+  // the lock only for the statement's own duration — the speculative create
+  // previously paid a four-round-trip transaction for the same guarantee.
+  // bool_or consumes all candidates before insertion. Stopping at the first
+  // match could leave the more specific credential unlocked during deletion.
+  // The prefix test mirrors matchingCredential(): a credential prefix is ''
+  // or ends in '/' (enforced by registry_credential_prefix_shape), so
+  // starts_with() is the exact SQL counterpart of String.startsWith and
+  // cannot be widened by wildcard characters in a prefix.
+  private async insertBoxWithCredentialLock(box: Box): Promise<void> {
+    const manager = this.dataSource.manager
+    const { gatedInsert, gatedParameters } = await this.gatedBoxInsert(box)
     const { host, repository } = parseImageRef(upstreamRefOf(box.image))
     const credentialPath = `${repository}/`
     const [orgParam, hostParam, pathParam] = [
@@ -730,7 +756,7 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
         for (const key of Object.keys(setValues)) {
           if (setValues[key] === undefined) delete setValues[key]
         }
-        const result = await entityManager
+        const update = entityManager
           .createQueryBuilder()
           .update(Box)
           .set({ ...setValues, updatedAt: () => BOX_MONOTONIC_UPDATED_AT_SQL } as never)
@@ -741,8 +767,13 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
             pending: whereLifecycle?.pending ?? previousBox.pending,
             organizationId: whereOrganizationId ?? previousBox.organizationId,
           })
-          .returning(EXEC_SNAPSHOT_PROJECTION)
-          .execute()
+        if (whereOrganizationId === BOX_WARM_POOL_UNASSIGNED_ORGANIZATION) {
+          update.andWhere(
+            '"runnerId" = :poolRunner AND EXISTS (SELECT 1 FROM runner WHERE id = :poolRunner AND NOT draining AND NOT unschedulable)',
+            { poolRunner: previousBox.runnerId },
+          )
+        }
+        const result = await update.returning(EXEC_SNAPSHOT_PROJECTION).execute()
         if (!result.affected) {
           throw new BoxConflictError()
         }
@@ -992,13 +1023,17 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
     )
   }
 
-  async requestDestroy(box: Box): Promise<Box> {
+  async requestDestroy(box: Box, poolRunnerId?: string): Promise<Box> {
     const previousBox = { ...box }
     Object.assign(box, Box.getSoftDeleteUpdate(box))
     box.assertValid()
     const invariantChanges = box.enforceInvariants()
     const runnerRelease = invariantChanges.runnerId === null ? ', "runnerId" = NULL' : ''
 
+    const poolGuard = poolRunnerId
+      ? `AND "organizationId" = $7 AND "runnerId" = $8 AND "desiredState" <> $3
+         AND EXISTS (SELECT 1 FROM runner WHERE id = $8 AND (draining OR unschedulable))`
+      : ''
     const destroyed = await this.manager.query(
       `WITH destroyed AS (
          UPDATE box
@@ -1009,13 +1044,22 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
          WHERE id = $1
            AND state = $4
            AND pending = $5
+           ${poolGuard}
          RETURNING id, "runnerId", "updatedAt"
        ), credentials AS (
          DELETE FROM secret_credential
          WHERE box_id IN (SELECT id FROM destroyed)
        )
        SELECT id, "runnerId", "updatedAt" FROM destroyed`,
-      [box.id, box.name, BoxDesiredState.DESTROYED, previousBox.state, previousBox.pending, box.pending],
+      [
+        box.id,
+        box.name,
+        BoxDesiredState.DESTROYED,
+        previousBox.state,
+        previousBox.pending,
+        box.pending,
+        ...(poolRunnerId ? [BOX_WARM_POOL_UNASSIGNED_ORGANIZATION, poolRunnerId] : []),
+      ],
     )
     if (destroyed.length !== 1) throw new BoxConflictError()
     box.runnerId = destroyed[0].runnerId
@@ -1116,6 +1160,7 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
         !box.pending
       const opened =
         stopped &&
+        box.organizationId !== BOX_WARM_POOL_UNASSIGNED_ORGANIZATION &&
         (await this.isDraining(entityManager, box.runnerId)) &&
         (await this.openMigrations(entityManager, [box])) > 0
       return [box, previousBox, opened] as const
@@ -1259,6 +1304,7 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
       .createQueryBuilder(Box, 'box')
       .select('box.id', 'id')
       .where('box.runnerId IN (:...runnerIds)', { runnerIds })
+      .andWhere({ organizationId: Not(BOX_WARM_POOL_UNASSIGNED_ORGANIZATION) })
       .andWhere('box.state = :state', { state: BoxState.STOPPED })
       .andWhere('box.desiredState = :desiredState', { desiredState: BoxDesiredState.STOPPED })
       .andWhere('box.pending = false')

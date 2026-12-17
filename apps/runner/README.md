@@ -1402,7 +1402,12 @@ terminal job status; a rejected callback leaves it for replay. Cleanup removes
 the large archive while retaining a small record that prevents a late export
 job from capturing the changed source again.
 
-During a drain, `EXPORT_BOX` captures and uploads the stopped disk in one
+Before a forced stop, an `EXPORT_BOX` job with `checkImageAt` reads the running
+Box's image and recorded digest. It uses the same pinning rule as capture and
+returns an empty pin when the original build is unknown. This check writes
+no archive and leaves the running Box untouched.
+
+After the Box stops, `EXPORT_BOX` captures and uploads the stopped disk in one
 migration job. Its receipt includes the source native ID.
 
 `IMPORT_BOX` uses
@@ -1421,8 +1426,10 @@ Source cleanup checks the captured native ID before removing the disk.
 A name match alone cannot authorize deletion. If the native row disappears
 but its directory remains, discard stays pending until the directory is gone.
 
-Target rollback looks up the operation-specific candidate name. A retry
-must leave any newer disk for the same public Box intact.
+Target rollback records the candidate's native ID in the checkpoint journal
+before asking the runtime to remove it. If the runtime drops its row first,
+a retry checks the stored ID and removes only that orphaned directory.
+A newer disk for the same public Box remains intact.
 
 Run `make test:integration:runner FILTER='^TestMigrationNativeDiskAcrossIndependentRunners$'`
 from the repository root on a host that supports the native runtime. The test

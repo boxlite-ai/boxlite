@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: AGPL-3.0
 
 import { EntityManager } from 'typeorm'
+import { Job } from '../entities/job.entity'
+import { JobStatus } from '../enums/job-status.enum'
+import { ResourceType } from '../enums/resource-type.enum'
 import { Box } from '../entities/box.entity'
 import { BoxMigration } from '../entities/box-migration.entity'
 import { Runner } from '../entities/runner.entity'
@@ -34,6 +37,35 @@ export function exportBlockReason(box: Box, source: Runner, prefix?: string): st
   if (!prefix) return 'Checkpoint archive storage is not configured'
   if (!supportsMigration(source)) return 'Source runner cannot capture a migration'
   return null
+}
+
+// The check occupies the existing BACKUP slot. A regular export receipt,
+// another Runner or a different Box version cannot authorize a forced stop.
+export async function migrationImageChecks(manager: EntityManager, boxes: Box[]) {
+  const results = new Map<string, 'checking' | 'blocked' | 'ready' | 'failed'>()
+  if (!boxes.length) return results
+  const versions = new Map(boxes.map((box) => [box.id, box]))
+  const latest = await manager
+    .createQueryBuilder(Job, 'j')
+    .distinctOn(['j.resourceId'])
+    .where('j.resourceId IN (:...ids)', { ids: [...versions.keys()] })
+    .andWhere({ type: JobType.EXPORT_BOX, resourceType: ResourceType.BACKUP })
+    .orderBy('j.resourceId')
+    .addOrderBy('j.createdAt', 'DESC')
+    .getMany()
+  for (const job of latest) {
+    const box = versions.get(job.resourceId)
+    if (!box || box.runnerId !== job.runnerId) continue
+    if (!job.completedAt) {
+      results.set(box.id, 'checking')
+      continue
+    }
+    if (job.getPayload()?.checkImageAt !== box.updatedAt.toISOString()) continue
+    const pin = job.getResultMetadata()?.pinnedImage
+    if (job.status !== JobStatus.COMPLETED || typeof pin !== 'string') results.set(box.id, 'failed')
+    else results.set(box.id, /^.+@sha256:[0-9a-f]{64}$/.test(pin) ? 'ready' : 'blocked')
+  }
+  return results
 }
 
 export function migrationTargets(box: Box) {

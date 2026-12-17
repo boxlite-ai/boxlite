@@ -732,8 +732,39 @@ func TestMigrationNativeDiskAcrossIndependentRunners(t *testing.T) {
 	if _, err := a.runtime.GetInfo(ctx, native); !sdk.IsNotFound(err) {
 		t.Fatalf("source cleanup: %v", err)
 	}
+	disk := filepath.Join(b.homeDir, "boxes", first.NativeID, "disks", "disk.qcow2")
+	if _, err := os.Stat(disk); err != nil {
+		t.Fatal(err)
+	}
+	var replacementID string
+	if os.Geteuid() != 0 {
+		if err := os.Chmod(filepath.Dir(disk), 0500); err != nil {
+			t.Fatal(err)
+		}
+		cancelErr := b.CancelMigration(ctx, req)
+		if err := os.Chmod(filepath.Dir(disk), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if cancelErr == nil {
+			t.Error("rollback reported success with a read-only disk still present")
+		}
+		replacement, err := b.runtime.Import(ctx, fixture.Path, "checkpoint-"+req.OperationID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		replacementID = replacement.ID()
+		replacement.Close()
+	}
 	if err := b.CancelMigration(ctx, req); err != nil {
 		t.Fatal(err)
+	}
+	if _, err := os.Stat(disk); !os.IsNotExist(err) {
+		t.Fatalf("rollback retry left the candidate disk: %v", err)
+	}
+	if replacementID != "" {
+		if _, err := b.runtime.GetInfo(ctx, replacementID); err != nil {
+			t.Fatalf("rollback retry affected the replacement: %v", err)
+		}
 	}
 	if _, err := b.runtime.GetInfo(ctx, first.NativeID); !sdk.IsNotFound(err) {
 		t.Fatalf("candidate cleanup: %v", err)
@@ -803,6 +834,10 @@ func TestDrainGuestFileRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	value := uuid.NewString()
+	verified, err := a.MigrationImage(ctx, id)
+	if err != nil || !strings.Contains(verified, "@sha256:") {
+		t.Fatalf("running source was not pinnable: %q %v", verified, err)
+	}
 	wrote, err := bx.Exec(ctx, "sh", "-c", `printf %s "$1" > /drain-proof`, "sh", value)
 	if err != nil || wrote.ExitCode != 0 {
 		t.Fatalf("write: %+v %v", wrote, err)
@@ -816,6 +851,32 @@ func TestDrainGuestFileRoundTrip(t *testing.T) {
 		return a.ExportCheckpoint(ctx, id, dir, checkpoint.KindDisk)
 	})
 	if err != nil {
+		t.Fatal(err)
+	}
+	if verified != rec.PinnedImage {
+		t.Fatalf("preflight and export disagree: %q, %q", verified, rec.PinnedImage)
+	}
+	// Plain archive imports retain the mutable tag but lack the resolved build.
+	plain, err := a.ExportBox(ctx, id, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy := migrationRunner(t)
+	imported, err := legacy.runtime.Import(ctx, plain, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer imported.Close()
+	if err := imported.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if pin, err := legacy.MigrationImage(ctx, id); err != nil || pin != "" {
+		t.Fatalf("legacy source unexpectedly pinnable: %q %v", pin, err)
+	}
+	if result, err := imported.Exec(ctx, "cat", "/drain-proof"); err != nil || result.ExitCode != 0 || result.Stdout != value {
+		t.Fatalf("preflight interrupted the live source: %+v %v", result, err)
+	}
+	if err := imported.Stop(ctx); err != nil {
 		t.Fatal(err)
 	}
 	store := &migrationArchiveStore{}

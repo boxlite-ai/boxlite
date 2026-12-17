@@ -76,6 +76,10 @@ func (a *BoxliteAdapter) RetireCheckpointTarget(ctx context.Context, target stri
 	return a.client.RetireCheckpointTarget(ctx, target)
 }
 
+func (a *BoxliteAdapter) MigrationImage(ctx context.Context, id string) (string, error) {
+	return a.client.MigrationImage(ctx, id)
+}
+
 func (a *BoxliteAdapter) CancelMigration(ctx context.Context, req checkpoint.RestoreRequest) error {
 	return a.client.CancelMigration(ctx, req)
 }

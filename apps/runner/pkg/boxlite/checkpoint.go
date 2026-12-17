@@ -60,16 +60,63 @@ func (c *Client) CancelMigration(ctx context.Context, req checkpoint.RestoreRequ
 	}
 	name := "checkpoint-" + req.OperationID
 	info, err := c.runtime.GetInfo(ctx, name)
-	if boxlite.IsNotFound(err) {
-		return nil
+	if err != nil && !boxlite.IsNotFound(err) {
+		return err
 	}
+	var found string
+	if err == nil {
+		if info.Name != name {
+			return fmt.Errorf("unexpected candidate identity for migration %s", req.OperationID)
+		}
+		found = info.ID
+	}
+	id, err := lease.MigrationRollbackID(req, found)
+	if err != nil || id == "" {
+		return err
+	}
+	id, err = validutil.SafePathElement(id)
 	if err != nil {
 		return err
 	}
-	if info.Name != name {
-		return fmt.Errorf("unexpected candidate identity for migration %s", req.OperationID)
+	if found == id {
+		if err := c.removeMigrationDisk(ctx, lease, req.Target, id); err != nil && !boxlite.IsNotFound(err) {
+			return err
+		}
 	}
-	return c.removeMigrationDisk(ctx, lease, req.Target, info.ID)
+	if err := c.reclaimMigrationCandidate(ctx, id); err != nil {
+		return err
+	}
+	return lease.FinishMigrationRollback(req)
+}
+
+// Runtime deletion can commit before unlinking the disk. Recheck the exact
+// native ID before reclaiming an orphan, never the logical Box or its name.
+func (c *Client) reclaimMigrationCandidate(ctx context.Context, id string) error {
+	directory := filepath.Join(c.homeDir, "boxes", id)
+	if _, err := os.Lstat(directory); errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	info, err := c.runtime.GetInfo(ctx, id)
+	if err != nil && !boxlite.IsNotFound(err) {
+		return err
+	}
+	if err == nil && info.ID == id {
+		return fmt.Errorf("migration candidate %s still exists in the runtime", id)
+	}
+	root, err := os.OpenRoot(filepath.Join(c.homeDir, "boxes"))
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	if err := root.RemoveAll(id); err != nil {
+		return err
+	}
+	if _, err := root.Lstat(id); !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("cannot confirm removal of migration candidate %s", id)
+	}
+	return nil
 }
 
 func (c *Client) DiscardMigrationSource(ctx context.Context, target, nativeID string) error {

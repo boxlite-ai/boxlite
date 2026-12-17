@@ -16,6 +16,8 @@ import { BoxDesiredState } from '../enums/box-desired-state.enum'
 import { BoxState } from '../enums/box-state.enum'
 import { RunnerState } from '../enums/runner-state.enum'
 import { BoxRepository } from '../repositories/box.repository'
+import { BoxConflictError } from '../errors/box-conflict.error'
+import { BoxService } from './box.service'
 import { BoxWarmPoolService } from './box-warm-pool.service'
 
 const describeIfDatabase = process.env.DB_HOST ? describe : describe.skip
@@ -67,6 +69,7 @@ describeIfDatabase.each([2, 0.5])('BoxWarmPoolService.fetchWarmPoolBox (Postgres
     await dataSource.query(`CREATE SCHEMA "${schemaName}"`)
     ownsSchema = true
     await dataSource.synchronize()
+    await dataSource.query('CREATE TABLE secret_credential (box_id varchar PRIMARY KEY)')
 
     boxes = dataSource.getRepository(Box)
     warmPools = dataSource.getRepository(WarmPool)
@@ -145,6 +148,134 @@ describeIfDatabase.each([2, 0.5])('BoxWarmPoolService.fetchWarmPoolBox (Postgres
       state: BoxState.STARTED,
     })
   }
+
+  it('excludes draining stock from claims, and restores eligibility on cancellation', async () => {
+    await insertPool(0)
+    const id = await insertWarmBox(0)
+    await runners.update(runnerId, { draining: true })
+    expect(await fetchFor(0)).toBeNull()
+    await runners.update(runnerId, { draining: false })
+    expect((await fetchFor(0))?.id).toBe(id)
+  })
+
+  it('refuses a claim when drain starts after selection', async () => {
+    await insertPool(0)
+    const id = await insertWarmBox(0)
+    const selected = await fetchFor(0)
+    if (!selected) throw new Error('Expected warm stock before drain')
+    await runners.update(runnerId, { draining: true })
+    const repo: BoxRepository = (service as any).boxRepository
+    await expect(
+      repo.update(id, {
+        entity: selected,
+        whereOrganizationId: BOX_WARM_POOL_UNASSIGNED_ORGANIZATION,
+        whereLifecycle: { state: BoxState.STARTED, desiredState: BoxDesiredState.STARTED, pending: false },
+        updateData: { organizationId: randomUUID() },
+      }),
+    ).rejects.toThrow(BoxConflictError)
+    expect((await boxes.findOneByOrFail({ id })).organizationId).toBe(BOX_WARM_POOL_UNASSIGNED_ORGANIZATION)
+  })
+
+  it('rejects a top-up insertion if the selected Runner started draining', async () => {
+    const box = new Box(REGION, 'late-stock')
+    Object.assign(box, spec, { runnerId, gpu: 0, organizationId: BOX_WARM_POOL_UNASSIGNED_ORGANIZATION, pending: true })
+    await runners.update(runnerId, { draining: true })
+    const repo: BoxRepository = (service as any).boxRepository
+    await expect(repo.insert(box)).rejects.toThrow(BoxConflictError)
+    expect(await boxes.count()).toBe(0)
+    await runners.update(runnerId, { draining: false })
+    await repo.insert(box)
+    expect((await boxes.findOneByOrFail({ id: box.id })).runnerId).toBe(runnerId)
+  })
+
+  it('rejects a pending pool deletion when drain has been cancelled', async () => {
+    const id = await insertWarmBox(0)
+    await runners.update(runnerId, { draining: true })
+    const selected = await boxes.findOneByOrFail({ id })
+    await runners.update(runnerId, { draining: false })
+    const repo: BoxRepository = (service as any).boxRepository
+    await expect(repo.requestDestroy(selected, runnerId)).rejects.toThrow(BoxConflictError)
+    expect((await boxes.findOneByOrFail({ id })).pending).toBe(false)
+  })
+
+  it('keeps the tenant Box when a claim wins against pending pool cleanup', async () => {
+    const id = await insertWarmBox(0)
+    const selected = await boxes.findOneByOrFail({ id })
+    const tenant = randomUUID()
+    await boxes.update(id, { organizationId: tenant })
+    await runners.update(runnerId, { draining: true })
+    const repo: BoxRepository = (service as any).boxRepository
+    await expect(repo.requestDestroy(selected, runnerId)).rejects.toThrow(BoxConflictError)
+    expect(await boxes.findOneByOrFail({ id })).toMatchObject({
+      organizationId: tenant,
+      desiredState: BoxDesiredState.STARTED,
+    })
+  })
+
+  it('cleans idle stock and retries creating stock without touching tenants or reviving a deletion', async () => {
+    await insertPool(0)
+    const id = await insertWarmBox(0)
+    const tenantId = await insertWarmBox(1)
+    await boxes.update(tenantId, { organizationId: randomUUID() })
+    await boxes.update(id, { pending: true, state: BoxState.CREATING })
+    await runners.update(runnerId, { draining: true })
+    const repo: BoxRepository = (service as any).boxRepository
+    const destroy = jest.fn(async (key: string, org: string, _ctx: unknown, _lookup: string, source: string) =>
+      repo.requestDestroy(await boxes.findOneByOrFail({ id: key, organizationId: org }), source),
+    )
+    const lifecycle = Object.assign(Object.create(BoxService.prototype), {
+      runnerRepository: runners,
+      boxRepository: repo,
+      destroy,
+      logger: { error: jest.fn() },
+    })
+    await lifecycle.handleUnschedulableRunners()
+    expect(destroy).not.toHaveBeenCalled()
+    await boxes.update(id, { pending: false, state: BoxState.STARTED })
+    await lifecycle.handleUnschedulableRunners()
+    expect(destroy.mock.calls.map(([key, org]) => [key, org])).toEqual([[id, BOX_WARM_POOL_UNASSIGNED_ORGANIZATION]])
+    const created = await insertWarmBox(2)
+    await lifecycle.reclaimSettledPoolBox({ box: await boxes.findOneByOrFail({ id: created }) })
+    expect((await boxes.findOneByOrFail({ id: created })).desiredState).toBe(BoxDesiredState.DESTROYED)
+    const idle = await insertWarmBox(3)
+    await lifecycle.reclaimDrainingPool(runnerId)
+    expect((await boxes.findOneByOrFail({ id: idle })).desiredState).toBe(BoxDesiredState.DESTROYED)
+    expect(destroy).toHaveBeenCalledTimes(3)
+    expect(await boxes.findOneByOrFail({ id })).toMatchObject({
+      desiredState: BoxDesiredState.DESTROYED,
+      pending: true,
+    })
+    await runners.update(runnerId, { draining: false })
+    expect(await fetchFor(0)).toBeNull()
+    expect((await boxes.findOneByOrFail({ id: tenantId })).desiredState).toBe(BoxDesiredState.STARTED)
+  })
+
+  it('fills only a matching regional deficit, counting in-flight stock on another Runner', async () => {
+    await insertPool(0)
+    await insertWarmBox(0)
+    await runners.update(runnerId, { draining: true })
+    const other = await runners.save(new Runner({ region: REGION, name: 'other', apiKey: 'k2', apiVersion: '2' }))
+    const box = new Box(REGION, 'replacement')
+    Object.assign(box, spec, {
+      gpu: 1,
+      runnerId: other.id,
+      organizationId: BOX_WARM_POOL_UNASSIGNED_ORGANIZATION,
+      state: BoxState.CREATING,
+      desiredState: BoxDesiredState.STARTED,
+      pending: true,
+    })
+    await boxes.save(box)
+    const emit = (service as any).eventEmitter.emitAsync
+    emit.mockClear()
+    await service.warmPoolCheck()
+    expect(emit).toHaveBeenCalledTimes(1)
+    await boxes.update(box.id, { gpu: 0 })
+    await service.warmPoolCheck()
+    expect(emit).toHaveBeenCalledTimes(1)
+    await boxes.update(box.id, { region: 'different-region' })
+    await service.warmPoolCheck()
+    expect(emit).toHaveBeenCalledTimes(2)
+  })
 
   /**
    * Two pool rows may differ in nothing but `gpu` — the index over the tuple is

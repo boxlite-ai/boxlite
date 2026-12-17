@@ -56,6 +56,7 @@ export class BoxMigrationJobReceiver {
   }
 
   async handleJobCompletion(job: Job): Promise<void> {
+    if (job.type === JobType.EXPORT_BOX && job.getPayload()?.checkImageAt) return
     if (
       job.resourceType !== ResourceType.BACKUP ||
       (job.status !== JobStatus.COMPLETED && job.status !== JobStatus.FAILED)

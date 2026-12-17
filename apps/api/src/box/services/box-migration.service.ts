@@ -8,6 +8,7 @@ import { Cron, CronExpression } from '@nestjs/schedule'
 import { InjectRepository } from '@nestjs/typeorm'
 import { Not, Repository } from 'typeorm'
 
+import { BOX_WARM_POOL_UNASSIGNED_ORGANIZATION } from '../constants/box.constants'
 import { Runner } from '../entities/runner.entity'
 import { Box } from '../entities/box.entity'
 import { BoxCheckpointState } from '../entities/box-checkpoint-state.entity'
@@ -23,7 +24,13 @@ import { Context } from '../../common/context/context'
 import { PlatformReason } from '../../common/context/platform-reason.enum'
 import { TypedConfigService } from '../../config/typed-config.service'
 import { recordBoxRequested } from '../utils/box-business-event.util'
-import { canReceive, DRAIN_AFTER_SECONDS, exportBlockReason, migrationTargets } from '../utils/runner-migration'
+import {
+  canReceive,
+  DRAIN_AFTER_SECONDS,
+  exportBlockReason,
+  migrationImageChecks,
+  migrationTargets,
+} from '../utils/runner-migration'
 import { JobService } from './job.service'
 import { RunnerService } from './runner.service'
 import { RunnerState } from '../enums/runner-state.enum'
@@ -80,9 +87,13 @@ export class BoxMigrationService {
       if (marked > 0) {
         this.logger.log(`Marked ${marked} parked boxes on ${runnerIds.length} draining runners for migration`)
       }
-      for (const box of await this.longRunningBoxes(runnerIds)) {
+      const boxes = await this.longRunningBoxes(runnerIds)
+      const checks = await migrationImageChecks(this.runnerRepository.manager, boxes)
+      for (const box of boxes) {
+        const checked = checks.get(box.id)
+        if (checked === 'blocked' || checked === 'checking') continue
         try {
-          await this.stopForDrain(box)
+          await this.stopForDrain(box, checked === 'ready')
         } catch (error) {
           if (!(error instanceof BoxConflictError)) this.logger.error(`Could not stop Box ${box.id} for drain`, error)
         }
@@ -100,6 +111,7 @@ export class BoxMigrationService {
     return this.runnerRepository.manager
       .createQueryBuilder(Box, 'b')
       .where('b.runnerId IN (:...runnerIds)', { runnerIds })
+      .andWhere({ organizationId: Not(BOX_WARM_POOL_UNASSIGNED_ORGANIZATION) })
       .andWhere("b.volumes = '[]'::jsonb AND b.secrets = '[]'::jsonb")
       .andWhere({
         state: BoxState.STARTED,
@@ -110,7 +122,7 @@ export class BoxMigrationService {
       .andWhere(
         `(
         SELECT bool_or(p."endAt" IS NULL) AND
-          range_agg(tstzrange(p."startAt", p."endAt")) @> tstzrange(now() - :seconds * interval '1 second', now())
+          range_agg(tstzrange(p."startAt", p."endAt")) FILTER (WHERE p."endAt" IS NULL OR p."endAt" > p."startAt") @> tstzrange(now() - :seconds * interval '1 second', now())
         FROM (
           SELECT "startAt", "endAt" FROM box_usage_periods
           WHERE "boxId" = b.id AND "organizationId" = b."organizationId"::text AND cpu > 0
@@ -125,12 +137,29 @@ export class BoxMigrationService {
       .getMany()
   }
 
-  private async stopForDrain(box: Box) {
+  private async stopForDrain(box: Box, imageChecked: boolean) {
     const prefix = this.configService.get('checkpoint.archivePrefix')
     if (!prefix) return
     // Resolve candidates before taking the single transaction connection.
     const [candidate] = await this.runnerService.findAvailableRunners(migrationTargets(box))
-    if (!candidate) return
+    if (!candidate || !canReceive(box, candidate)) return
+    if (!imageChecked) {
+      const em = this.runnerRepository.manager
+      const source = await em.findOneBy(Runner, { id: box.runnerId })
+      if (!source?.draining || exportBlockReason(box, source, prefix)) return
+      if ((await em.findOneBy(BoxCheckpointState, { boxId: box.id }))?.activeJobId) return
+      if (await em.existsBy(BoxMigration, { boxId: box.id, state: Not(BoxMigrationState.COMPLETED) })) return
+      await this.jobService.createJob(
+        null,
+        JobType.EXPORT_BOX,
+        box.runnerId,
+        ResourceType.BACKUP,
+        box.id,
+        { checkImageAt: box.updatedAt.toISOString() },
+        { boxSnapshot: box },
+      )
+      return
+    }
     const ctx = Context.platform(PlatformReason.RUNNER_DRAIN)
     let jobId: string
     const stopping = await this.boxRepository.updateWhere(box.id, {

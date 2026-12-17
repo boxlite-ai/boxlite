@@ -27,6 +27,40 @@ type startErrorBackend struct {
 	metadata map[string]string
 }
 
+type migrationCheckBackend struct {
+	*fakeBackend
+	pinnable bool
+}
+
+func (b *migrationCheckBackend) MigrationImage(_ context.Context, id string) (string, error) {
+	b.calls.record("check:%s", id)
+	if b.pinnable {
+		return "app@sha256:" + strings.Repeat("a", 64), nil
+	}
+	return "", nil
+}
+
+func TestMigrationImageCheckDoesNotStopOrExport(t *testing.T) {
+	for _, pinnable := range []bool{false, true} {
+		h := newHarness(t, nil)
+		h.executor.backend = &migrationCheckBackend{fakeBackend: h.backend, pinnable: pinnable}
+		job := migrateJob(apiclient.JOBTYPE_EXPORT_BOX, `{"checkImageAt":"2026-01-01T00:00:00.000Z"}`)
+		job.ResourceType = "BACKUP"
+		h.executor.Execute(t.Context(), job)
+		report := h.lastReport(t).body
+		if report.Status != apiclient.JOBSTATUS_COMPLETED || report.ResultMetadata == nil {
+			t.Fatalf("read-only check failed: %+v", report)
+		}
+		var result struct{ PinnedImage *string }
+		if err := json.Unmarshal([]byte(*report.ResultMetadata), &result); err != nil || result.PinnedImage == nil || (*result.PinnedImage != "") != pinnable {
+			t.Fatalf("invalid preflight result %s", *report.ResultMetadata)
+		}
+		if calls := h.backend.calls.snapshot(); !equalCalls(calls, []string{"check:box-1"}) {
+			t.Fatalf("unexpected preflight work: %v", calls)
+		}
+	}
+}
+
 type stopBackend struct {
 	*fakeBackend
 	err error

@@ -129,13 +129,14 @@ func (l *TargetLease) Retire() error {
 }
 
 type restoreRecord struct {
-	Retired       bool           `json:"retired,omitempty"`
-	Version       int            `json:"version"`
-	Request       RestoreRequest `json:"request"`
-	Stage         string         `json:"stage"`
-	PredecessorID string         `json:"predecessorId,omitempty"`
-	AcceptedID    string         `json:"acceptedId,omitempty"`
-	PublishedID   string         `json:"publishedId,omitempty"`
+	Retired        bool              `json:"retired,omitempty"`
+	Version        int               `json:"version"`
+	Request        RestoreRequest    `json:"request"`
+	Stage          string            `json:"stage"`
+	PredecessorID  string            `json:"predecessorId,omitempty"`
+	AcceptedID     string            `json:"acceptedId,omitempty"`
+	PublishedID    string            `json:"publishedId,omitempty"`
+	RollbackIDs    map[string]string `json:"rollbackIds,omitempty"`
 }
 
 // Resolve reads one atomically published journal without reacquiring a target
@@ -237,8 +238,48 @@ func (l *TargetLease) CancelMigration(req RestoreRequest) error {
 	fence := restoreRecord{Version: 1, Request: req, Stage: "invalidated"}
 	if record != nil {
 		fence.PublishedID = record.PublishedID
+		fence.RollbackIDs = record.RollbackIDs
 	}
 	return l.write(fence)
+}
+
+// Bind a rollback to its native disk before removal can discard the name.
+// A newer restore can replace the journal's active request between retries.
+func (l *TargetLease) MigrationRollbackID(req RestoreRequest, found string) (string, error) {
+	record, err := l.read()
+	if err != nil || record == nil {
+		return "", err
+	}
+	key := fmt.Sprintf("%s/%d", req.OperationID, req.Sequence)
+	if id := record.RollbackIDs[key]; id != "" {
+		return id, nil
+	}
+	if record.Retired || record.Request.OperationID != req.OperationID || record.Request.Sequence != req.Sequence ||
+		record.Stage != "invalidated" || req.Target != l.target {
+		return "", nil
+	}
+	id := record.AcceptedID
+	if id == "" {
+		id = found
+	}
+	if id == "" {
+		return "", nil
+	}
+	if record.RollbackIDs == nil {
+		record.RollbackIDs = make(map[string]string)
+	}
+	record.AcceptedID = id
+	record.RollbackIDs[key] = id
+	return id, l.write(*record)
+}
+
+func (l *TargetLease) FinishMigrationRollback(req RestoreRequest) error {
+	record, err := l.read()
+	if err != nil || record == nil {
+		return err
+	}
+	delete(record.RollbackIDs, fmt.Sprintf("%s/%d", req.OperationID, req.Sequence))
+	return l.write(*record)
 }
 
 // ReturnKey separates a replacement create or import from the checkpoint it supersedes.

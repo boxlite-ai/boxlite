@@ -231,6 +231,27 @@ func checkpointWireBox(id, name, state, image string) string {
 	return fmt.Sprintf(`{"box_id":%q,"name":%q,"status":%q,"image":%q,"cpus":1,"memory_mib":128,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"}`, id, name, state, image)
 }
 
+func TestMigrationImageNeedsTheOriginalDigestOnARunningBox(t *testing.T) {
+	pinned := "alpine@sha256:" + strings.Repeat("b", 64)
+	for _, tc := range []struct{ image, state, want string }{
+		{"alpine:3.21", "running", ""},
+		{pinned, "running", pinned},
+		{pinned, "stopped", ""},
+	} {
+		client := checkpointRESTClient(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet {
+				t.Errorf("image check mutated the source: %s", r.Method)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, checkpointWireBox("native", "source", tc.state, tc.image))
+		})
+		got, err := client.MigrationImage(t.Context(), "source")
+		if got != tc.want || (err != nil) != (tc.state != "running") {
+			t.Fatalf("image=%s state=%s: got %q, %v", tc.image, tc.state, got, err)
+		}
+	}
+}
+
 func TestMigrationDiscardWaitsForPhysicalCleanup(t *testing.T) {
 	const captured = "old-native"
 	var removed atomic.Bool

@@ -38,6 +38,7 @@ import { RegionService } from '../../region/services/region.service'
 import { RUNNER_NAME_REGEX } from '../constants/runner-name-regex.constant'
 import { RegionType } from '../../region/enums/region-type.enum'
 import { RunnerDto } from '../dto/runner.dto'
+import { BOX_WARM_POOL_UNASSIGNED_ORGANIZATION } from '../constants/box.constants'
 import { RunnerEvents } from '../constants/runner-events'
 import { RunnerStateUpdatedEvent } from '../events/runner-state-updated.event'
 import { RunnerDeletedEvent } from '../events/runner-deleted.event'
@@ -50,7 +51,7 @@ import { BoxRepository } from '../repositories/box.repository'
 import { RunnerServiceInfo } from '../common/runner-service-info'
 import { BoxMigration } from '../entities/box-migration.entity'
 import { BoxCheckpointState } from '../entities/box-checkpoint-state.entity'
-import { canReceive, DRAIN_AFTER_SECONDS, exportBlockReason } from '../utils/runner-migration'
+import { canReceive, DRAIN_AFTER_SECONDS, exportBlockReason, migrationImageChecks } from '../utils/runner-migration'
 import { BoxMigrationState } from '../enums/box-migration-state.enum'
 import { RunnerDataDiskRef } from '../common/runner-data-disk-ref'
 import { Singleflight } from '../../common/utils/singleflight.util'
@@ -957,7 +958,9 @@ export class RunnerService {
         where: { runnerId: id },
         select: [
           'id',
+          'organizationId',
           'runnerId',
+          'updatedAt',
           'state',
           'desiredState',
           'pending',
@@ -979,10 +982,13 @@ export class RunnerService {
         .find({ where: this.pendingMigrationWork(id), loadEagerRelations: false }),
     ])
     const rows = new Map<string, { boxId: string; state: string; reason: string | null }>()
-    const running = assigned.filter(
-      (box) =>
-        runner.draining && !box.pending && box.state === BoxState.STARTED && String(box.desiredState) === 'started',
-    )
+    const needsImageCheck = (box: Box) =>
+      runner.draining &&
+      box.organizationId !== BOX_WARM_POOL_UNASSIGNED_ORGANIZATION &&
+      !box.pending &&
+      box.state === BoxState.STARTED &&
+      String(box.desiredState) === 'started'
+    const running = assigned.filter(needsImageCheck)
     const [targets, busy] = running.length
       ? await Promise.all([
           this.runnerRepository.find({
@@ -1000,20 +1006,32 @@ export class RunnerService {
           }),
         ])
       : [[], []]
+    const checks = await migrationImageChecks(this.dataSource.manager, running)
+    const imageReasons = {
+      blocked: 'Cannot pin the original image digest for migration',
+      checking: 'Checking the original image digest for migration',
+      failed: 'Source image check failed. Waiting to retry',
+      ready: 'Source image verified. Waiting for the next drain scan',
+    }
     const checkpointing = new Set(busy.map((row) => row.boxId))
     for (const box of assigned) {
       let reason =
         box.pending || String(box.desiredState) !== 'stopped' || box.state !== BoxState.STOPPED
           ? 'Waiting for an idle stopped Box'
           : null
-      if (runner.draining && !box.pending && box.state === BoxState.STARTED && String(box.desiredState) === 'started') {
+      if (runner.draining && box.organizationId === BOX_WARM_POOL_UNASSIGNED_ORGANIZATION) {
+        reason = 'Waiting for warm pool cleanup'
+      } else if (needsImageCheck(box)) {
+        const check = checks.get(box.id)
         reason =
           exportBlockReason(box, runner, this.configService.get('checkpoint.archivePrefix')) ??
           (checkpointing.has(box.id)
             ? 'Box has an active checkpoint job'
             : !targets.some((target) => canReceive(box, target))
               ? 'No compatible target runner'
-              : `Waiting for ${DRAIN_AFTER_SECONDS / 3600} hours of continuous runtime or an earlier stop`)
+              : check
+                ? imageReasons[check]
+                : `Waiting for ${DRAIN_AFTER_SECONDS / 3600} hours of continuous runtime or an earlier stop`)
       }
       rows.set(box.id, { boxId: box.id, state: box.state, reason })
     }
@@ -1066,6 +1084,7 @@ export class RunnerService {
 
     await this.redis.del(`runner:draining-check:${id}`)
     this.invalidateRunnerCache(id, false, true)
+    if (draining) this.eventEmitter.emit(RunnerEvents.DRAINING_STARTED, id)
     return runner
   }
 

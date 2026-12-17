@@ -30,6 +30,25 @@ func (e *Executor) migrationReference(job *apiclient.Job) (checkpoint.Reference,
 }
 
 func (e *Executor) exportBox(ctx context.Context, job *apiclient.Job) (any, error) {
+	var check struct {
+		CheckImageAt string `json:"checkImageAt"`
+	}
+	if err := e.parsePayload(job.Payload, &check); err != nil {
+		return nil, err
+	}
+	if check.CheckImageAt != "" {
+		source, ok := e.backend.(interface {
+			MigrationImage(context.Context, string) (string, error)
+		})
+		if !ok || job.ResourceType != "BACKUP" || job.ResourceId == "" {
+			return nil, fmt.Errorf("invalid migration image check")
+		}
+		pin, err := source.MigrationImage(ctx, job.ResourceId)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]string{"pinnedImage": pin}, nil
+	}
 	ref, err := e.migrationReference(job)
 	if err != nil {
 		return nil, err
