@@ -51,11 +51,11 @@ impl VmRun {
     }
 
     pub(crate) fn stop_handle(&self) -> StopHandle {
-        StopHandle(self.controls.state.clone())
+        StopHandle(self.controls.0.clone())
     }
 
     pub(crate) fn run(self) -> VmmResult<VmExitReason> {
-        let state = self.controls.state.clone();
+        let state = self.controls.0.clone();
         self.instance.run(RunContext::new(move |control| {
             Controls::register(&state, control, &self.socket, self.kind)
         }))
@@ -63,14 +63,12 @@ impl VmRun {
 }
 
 #[derive(Default)]
-struct Controls {
-    state: Arc<Mutex<State>>,
-}
+struct Controls(Arc<Mutex<State>>);
 
 impl Drop for Controls {
     fn drop(&mut self) {
         // Revoke access first. A call already holding a clone can finish.
-        let previous = std::mem::replace(&mut *self.state.lock(), State::Exited);
+        let previous = std::mem::replace(&mut *self.0.lock(), State::Exited);
         drop(previous);
     }
 }
@@ -127,19 +125,15 @@ impl Controls {
             control.stop()?;
         }
         let state = Arc::downgrade(shared);
-        let listener = serve_control(socket, kind, move || match &*state.upgrade()?.lock() {
+        let server = serve_control(socket, kind, move || match &*state.upgrade()?.lock() {
             State::Ready { control, .. } => Some(control.clone()),
             _ => None,
+        })
+        .inspect_err(|error| {
+            tracing::warn!(%error, path = %socket.display(), "VMM control socket unavailable");
         });
-        match listener {
-            Ok(server) => {
-                if let State::Ready { listener, .. } = &mut *shared.lock() {
-                    *listener = Some(server);
-                }
-            }
-            Err(error) => {
-                tracing::warn!(%error, path = %socket.display(), "VMM control socket unavailable")
-            }
+        if let State::Ready { listener, .. } = &mut *shared.lock() {
+            *listener = server.ok();
         }
         Ok(())
     }

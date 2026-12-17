@@ -86,6 +86,9 @@ actual CPU features in the engine. Native reads persisted mount declarations
 at boot and groups shares under one export. Libkrun prepares individual
 exports. Check `hot_mounts` separately for changes to a running VM.
 
+The native listener runs for the life of the shim. A registered engine owns
+its listener for one run and releases it on exit, even when idle.
+
 Take `stop_handle()` before calling `run()` on the owning thread. An engine
 can give `RunContext` an `Arc<dyn VmControl>` once or skip registration for
 process takeover. A stop requested before registration is delivered when
@@ -94,8 +97,6 @@ so a failed bind or a blocked request still permits shutdown. Only `run()`
 reports the exit reason or engine error. After exit, new requests cannot
 reach the old engine. Requests already in progress can finish.
 
-The native listener runs for the life of the shim. A registered engine owns
-its listener for one run and releases it on exit, even when idle.
 The shared listener forwards pause, resume, root disk growth and mount
 operations over the existing `vmm.sock` protocol. Both ends restrict disk
 growth to Linux x86-64 Native and require `native` for live mount changes.
