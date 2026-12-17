@@ -1,3 +1,4 @@
+import { mockRunnerStack } from './support/gcp-runner-stack.ts'
 /*
  * The GCP settings that are wrong silently, or wrong only once a deploy runs.
  *
@@ -917,7 +918,7 @@ test('no password reaches a statement, because the console now reads every faile
   assert.equal(/^[^#\n]*--password/m.test(script), false, 'argv is readable by every process on the host')
 })
 
-test('the hosts may read the staged binary, and only while one is being installed', () => {
+test('a GCS boot depends on its prefix-scoped artifact grant', (t) => {
   /*
    * A release comes over public HTTPS and needs no grant; a staged object is
    * read with the host's own service account, so a deploy that installs one has
@@ -934,9 +935,13 @@ test('the hosts may read the staged binary, and only while one is being installe
   assert.match(source, /request\.binary\.transport === 'gcs'/)
   assert.match(source, /role: 'roles\/storage\.objectViewer'/)
   assert.match(source, /resource\.name\.startsWith\("projects\/_\/buckets\/\$\{artifactsBucket\}\/objects\/runner\/"\)/)
-  // And the host waits for it: a boot script that fetched before the binding
-  // existed would download nothing, and nothing retries it until the host restarts.
-  assert.match(source, /dependsOn: \[\.\.\.dependsOn, \.\.\.staged\]/)
+  const { resources, provider, requestFor } = mockRunnerStack(t)
+  const request = requestFor(1)
+  provider({ ...request, binary: { ...request.binary, transport: 'gcs', source: 'build', release: undefined } })
+  const vm = resources.get('Runner')
+  const grant = resources.get('RunnerArtifactsRead')
+  assert.ok(vm && grant)
+  assert.ok(vm.options.dependsOn.includes(grant.resource))
 })
 
 test('the upgrade policy selects hosts by the label those hosts actually carry', () => {
@@ -982,12 +987,8 @@ test('the upgrade policy selects hosts by the label those hosts actually carry',
 
 test('a host that cannot be told the new control-plane name is converged to it', () => {
   /*
-   * `BOXLITE_API_URL` is written by the boot script, which never changes. `metadataStartupScript`
-   * is in `ignoreChanges` and the instance is protected, so a stage that
-   * changes its domain strands every host it already has: the public record is
-   * renamed, the private zone is rebuilt under the new name, and the old one
-   * resolves nowhere. Without this policy the fleet is recovered by hand or
-   * recreated, and recreating one loses `/var/lib/boxlite`.
+   * The boot script runs when the instance boots. A running host needs
+   * the policy to converge its service configuration after a domain change.
    */
   const source = sourceOf('runners')
   assert.match(source, /id: 'runner-unit-env'/, 'nothing converges the unit environment')
@@ -1228,7 +1229,7 @@ test('every runner size states a data disk GCP will create and its machine can u
   }
 })
 
-test('a runner keeps box state on a disk no deploy shrinks, replaces or detaches', () => {
+test('a runner keeps box state on a disk no deploy shrinks, replaces or detaches', (t) => {
   /*
    * A disk grown online reads back larger than the size the code states: the
    * provider replaces a disk whose size went down, and `protect` turns that into
@@ -1243,11 +1244,12 @@ test('a runner keeps box state on a disk no deploy shrinks, replaces or detaches
   assert.match(disk, /protect: true/)
   assert.match(disk, /type: DISK_TYPE/)
   assert.match(disk, /name: runnerDataDiskNameFor\(/)
-  const instances = blocksOpenedBy(source, /new gcp\.compute\.Instance\(/g).map(withoutComments)
-  assert.equal(instances.length, 1, `expected one host constructor, found ${instances.length}`)
-  const instance = instances[0] as string
-  assert.match(instance, /attachedDisks: \[\{ source: dataDisk\.id, deviceName: DATA_DISK_DEVICE \}\]/)
-  assert.match(instance, /ignoreChanges: \[[^\]]*'attachedDisks'[^\]]*\]/)
+  const { provider, resources, requestFor } = mockRunnerStack(t)
+  provider(requestFor(1))
+  const vm = resources.get('Runner')
+  assert.ok(vm)
+  assert.equal(vm.args.attachedDisks[0].source.value, 'RunnerData')
+  assert.ok(vm.options.ignoreChanges.includes('attachedDisks'))
 })
 
 test('a host mounts the disk it was given, at the home the runner reads', () => {

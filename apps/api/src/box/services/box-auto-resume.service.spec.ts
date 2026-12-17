@@ -59,20 +59,23 @@ describe('BoxAutoResumeService', () => {
     jest.restoreAllMocks()
     jest.useRealTimers()
   })
-  it('reuses an already running snapshot without a second Box read or Redis lock', async () => {
-    const { service, admittedBox, organization, boxService, waiter, redisLockProvider } = makeHarness({
-      id: 'box-1',
-      state: BoxState.STARTED,
-      desiredState: BoxDesiredState.STARTED,
-    })
+  it.each([BoxDesiredState.STARTED, BoxDesiredState.DESTROYED])(
+    'reuses a running snapshot targeting %s',
+    async (desiredState) => {
+      const { service, admittedBox, organization, boxService, waiter, redisLockProvider } = makeHarness({
+        id: 'box-1',
+        state: BoxState.STARTED,
+        desiredState,
+      })
 
-    await service.ensureReady(admittedBox, organization)
-    expect(boxService.ensureStartedForProxy).not.toHaveBeenCalled()
-    expect(waiter.waitForStarted).not.toHaveBeenCalled()
-    expect(redisLockProvider.lock).not.toHaveBeenCalled()
-    expect(redisLockProvider.unlock).not.toHaveBeenCalled()
-    expect(observed).toEqual([])
-  })
+      await service.ensureReady(admittedBox, organization)
+      expect(boxService.ensureStartedForProxy).not.toHaveBeenCalled()
+      expect(waiter.waitForStarted).not.toHaveBeenCalled()
+      expect(redisLockProvider.lock).not.toHaveBeenCalled()
+      expect(redisLockProvider.unlock).not.toHaveBeenCalled()
+      expect(observed).toEqual([])
+    },
+  )
 
   // The ready fast path returns before ensureStartedForProxy, where the
   // suspension assertion used to live — a suspended organization with a
@@ -101,7 +104,15 @@ describe('BoxAutoResumeService', () => {
     })
 
     await service.ensureReady(admittedBox, organization)
-    expect(waiter.waitForStarted).toHaveBeenCalledWith('box-1', 'org-1', 30, expect.any(Function))
+    expect(waiter.waitForStarted).toHaveBeenCalledWith(
+      'box-1',
+      'org-1',
+      30,
+      expect.any(Function),
+      undefined,
+      undefined,
+      'resume',
+    )
     expect(observed.map((event) => event['event.outcome'])).toEqual(['requested', 'success'])
     expect(observed[1]).toMatchObject({
       'event.name': 'cloud.box.resume',
@@ -131,8 +142,16 @@ describe('BoxAutoResumeService', () => {
 
     await service.ensureReady(admittedBox, organization)
 
-    expect(waiter.waitForStopped).toHaveBeenCalledWith('box-1', 'org-1', 30)
-    expect(waiter.waitForStarted).toHaveBeenCalledWith('box-1', 'org-1', 30, expect.any(Function))
+    expect(waiter.waitForStopped).toHaveBeenCalledWith('box-1', 'org-1', 30, 'resume')
+    expect(waiter.waitForStarted).toHaveBeenCalledWith(
+      'box-1',
+      'org-1',
+      30,
+      expect.any(Function),
+      undefined,
+      undefined,
+      'resume',
+    )
     expect(boxService.ensureStartedForProxy).toHaveBeenCalledTimes(2)
     expect(observed.map((event) => event['event.outcome'])).toEqual(['requested', 'success'])
   })
@@ -149,7 +168,7 @@ describe('BoxAutoResumeService', () => {
     expect(observed[1]['operation.result']).toBe('timeout')
   })
 
-  it('includes lifecycle-lock waiting in timeout accounting', async () => {
+  it('rejects sustained lifecycle-lock contention as 409 invalid_state', async () => {
     jest.useFakeTimers()
     const { service, admittedBox, organization, redisLockProvider, boxService } = makeHarness({
       id: 'box-1',
@@ -158,9 +177,9 @@ describe('BoxAutoResumeService', () => {
     redisLockProvider.lock.mockResolvedValue(false)
     const pending = service.ensureReady(admittedBox, organization).catch((error) => error)
     await jest.advanceTimersByTimeAsync(30_000)
-    expect(await pending).toBeInstanceOf(RequestTimeoutException)
+    expect(await pending).toMatchObject({ status: 409, response: { code: 'invalid_state', boxId: 'box-1' } })
     expect(boxService.ensureStartedForProxy).not.toHaveBeenCalled()
-    expect(observed[1]).toMatchObject({ 'operation.result': 'timeout', 'operation.duration_ms': '30000' })
+    expect(observed[1]).toMatchObject({ 'operation.result': 'user_error', 'operation.duration_ms': '30000' })
     expect(observed[0]['operation.requested_at']).toBe(observed[1]['operation.requested_at'])
   })
 })

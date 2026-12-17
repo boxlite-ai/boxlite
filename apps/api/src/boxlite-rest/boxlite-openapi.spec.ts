@@ -3,14 +3,14 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { ArgumentsHost, HttpException } from '@nestjs/common'
+import { HttpException } from '@nestjs/common'
 import Ajv2020 from 'ajv/dist/2020'
 import addFormats from 'ajv-formats'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { parse } from 'yaml'
 import { InsufficientBalanceError } from '../box/errors/insufficient-balance.error'
-import { AllExceptionsFilter } from '../filters/all-exceptions.filter'
+import { httpFailureFixture } from '../../test/http-failure'
 import { ImageCatalogService } from '../image/services/image-catalog.service'
 import { RegistriesService } from '../registry/services/registries.service'
 import { BoxUsageService } from '../usage/services/box-usage.service'
@@ -35,14 +35,15 @@ function validator(name: string) {
 
 it('documents the hosted balance refusal for each billable Box operation', () => {
   const refusal = new InsufficientBalanceError()
-  const response = '#/components/responses/OperationForbidden'
-  const validate = ajv.getSchema(`box-api${response}/content/application~1json/schema`)!
+  const forbidden = '#/components/responses/OperationForbidden'
+  const validate = ajv.getSchema(`box-api${forbidden}/content/application~1json/schema`)
+  if (!validate) throw new Error(`Missing response schema for ${forbidden}`)
   expect(validate(refusal.getResponse())).toBe(true)
   expect(
     Object.values(spec.paths)
       .flatMap((path) =>
         Object.values(path as Record<string, { operationId: string; responses?: Record<string, { $ref?: string }> }>)
-          .filter((operation) => operation.responses?.[refusal.getStatus()]?.$ref === response)
+          .filter((operation) => operation.responses?.[refusal.getStatus()]?.$ref === forbidden)
           .map((operation) => operation.operationId),
       )
       .sort(),
@@ -344,18 +345,16 @@ describe('Hosted replay error contract', () => {
     [409, 'idempotency_in_progress'],
     [409, 'idempotency_request_mismatch'],
     [422, 'idempotency_outcome_unknown'],
+    [503, 'idempotency_outcome_unknown'],
     [503, 'idempotency_storage_unavailable'],
   ] as const)('documents the hosted %i response (%s) for every keyed write', async (status, code) => {
-    const json = jest.fn()
-    const url = '/api/v1/volumes'
-    const host = {
-      switchToHttp: () => ({
-        getRequest: () => ({ path: url, url }),
-        getResponse: () => ({ status: () => ({ json }) }),
-      }),
-    } as ArgumentsHost
-    const filter = new AllExceptionsFilter({} as never)
+    const { filter, host, json, setHeader } = httpFailureFixture('/api/v1/volumes')
     await filter.catch(new HttpException({ message: 'Request refused', code }, status), host)
+    if (code === 'idempotency_outcome_unknown') {
+      expect(setHeader).not.toHaveBeenCalledWith('Retry-After', expect.anything())
+    } else if (status === 503) {
+      expect(setHeader).toHaveBeenCalledWith('Retry-After', expect.stringMatching(/^[1-9]\d*$/))
+    }
     const [body] = json.mock.calls[0]
 
     expect(writes.map(({ op }) => op.operationId)).toContain('createVolume')

@@ -316,16 +316,6 @@
       "count": 3
     }
   },
-  "api/src/boxlite-rest/boxlite-openapi.spec.ts": {
-    "@typescript-eslint/no-non-null-assertion": {
-      "count": 1
-    }
-  },
-  "api/src/boxlite-rest/boxlite-proxy.controller.ts": {
-    "@typescript-eslint/no-unused-vars": {
-      "count": 1
-    }
-  },
   "api/src/boxlite-rest/boxlite-rest-routing.spec.ts": {
     "@typescript-eslint/no-non-null-assertion": {
       "count": 1
@@ -1711,11 +1701,6 @@
       "count": 1
     }
   },
-  "infra/mdeploy/src/components.ts": {
-    "@typescript-eslint/no-non-null-assertion": {
-      "count": 4
-    }
-  },
   "infra/mdeploy/src/runner-promote.ts": {
     "@typescript-eslint/no-non-null-assertion": {
       "count": 1
@@ -1751,11 +1736,6 @@
       "count": 1
     }
   },
-  "infra/mdeploy/stack/providers/gcp/runners.ts": {
-    "@typescript-eslint/no-non-null-assertion": {
-      "count": 1
-    }
-  },
   "infra/mdeploy/test/api-environment.test.ts": {
     "@typescript-eslint/no-non-null-assertion": {
       "count": 18
@@ -1779,11 +1759,6 @@
   "infra/mdeploy/test/cloud-app-worker.test.ts": {
     "@typescript-eslint/no-non-null-assertion": {
       "count": 4
-    }
-  },
-  "infra/mdeploy/test/components.test.ts": {
-    "@typescript-eslint/no-non-null-assertion": {
-      "count": 38
     }
   },
   "infra/mdeploy/test/composite-context.test.ts": {
@@ -1849,11 +1824,6 @@
       "count": 1
     }
   },
-  "infra/mdeploy/test/release-runner-digest.test.ts": {
-    "@typescript-eslint/no-non-null-assertion": {
-      "count": 2
-    }
-  },
   "infra/mdeploy/test/runner-apt.test.ts": {
     "@typescript-eslint/no-non-null-assertion": {
       "count": 1
@@ -1885,11 +1855,6 @@
   "infra/mdeploy/test/runner-sizing.test.ts": {
     "@typescript-eslint/no-non-null-assertion": {
       "count": 7
-    }
-  },
-  "infra/mdeploy/test/runner-update.test.ts": {
-    "@typescript-eslint/no-non-null-assertion": {
-      "count": 10
     }
   },
   "infra/mdeploy/test/secret-env.test.ts": {

@@ -149,6 +149,10 @@ impl Vcpu for Cpu {
     }
 }
 impl X86Vcpu for Cpu {
+    fn detach(self) -> boxlite_hypervisor::VcpuDetach<Self> {
+        panic!("unexpected vCPU detach")
+    }
+
     fn set_cpu_features(
         &mut self,
         cpuid: &[boxlite_hypervisor::X86CpuidEntry],
@@ -1100,6 +1104,10 @@ fn kvm_export_after_split_mmio_pause() {
     }
 
     impl X86Vcpu for SplitMmioVcpu {
+        fn detach(self) -> boxlite_hypervisor::VcpuDetach<Self> {
+            panic!("unexpected vCPU detach")
+        }
+
         fn set_cpu_features(
             &mut self,
             cpuid: &[boxlite_hypervisor::X86CpuidEntry],

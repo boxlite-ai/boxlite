@@ -63,7 +63,9 @@ export class SpeculativeCreateAdmissionService {
 
   async start(organization: Organization): Promise<SpeculativeAdmissionWork> {
     const maxCreatedBoxes = this.commerce.resolveMaxCreatedBoxes(organization.id)
-    const resourceLimits = this.organizationBoxLimits.resolve(organization)
+    // Read the limits as a creation does: a spec only Commerce could verify is
+    // refused as unavailable when Commerce cannot be asked, not as exceeded.
+    const resourceLimits = this.organizationBoxLimits.resolve(organization, { forCreation: true })
     // Both reads race the Redis admission below. A rejection landing before the
     // controller attaches its handlers would surface as an unhandledRejection
     // and take the process down; mark them handled here — finalize still

@@ -2,31 +2,13 @@
 // Copyright (c) 2026 BoxLite AI
 
 /*
- * Lands one host's runner binary, over whichever channel its cloud offers.
+ * AWS updates one host per SSM command and polls for the terminal result.
+ * An accepted command can outlive the deployer, so the supervision window
+ * must cover downloads, installation and readiness checks.
  *
- * `stack/runner-upgrade.ts` says why this exists and renders what the host runs;
- * this is the deployer's half — reach the host, run the payload, and report a
- * verdict the engine can fail on. One host per invocation: each provider creates
- * one command per host and chains them, so sequencing is the dependency graph's
- * job and not this file's.
- *
- * The two channels are not equivalent and the difference is worth stating:
- *
- *   aws → `ssm send-command`, which is asynchronous. SSM accepts the command and
- *         the deployer polls for a terminal status. Nothing cancels an accepted
- *         command, so the supervision window has to stay above what the payload
- *         can actually take — giving up first would report failure while the host
- *         went on to swap the unit anyway.
- *   gcp → `gcloud compute ssh --tunnel-through-iap`, which is synchronous: the
- *         remote exit status is the verdict and there is nothing to poll.
- *
- * IAP rather than a startup script, and the reasoning is the opposite of
- * `providers/gcp/clickhouse.ts`'s. There the reconcile could live in the startup
- * script and pay "applied at boot" as its cost. Here it cannot: the runner's
- * script is in `ignoreChanges` and the instance is `protect: true`, so a host
- * that exists never boots into a new script — "at boot" would mean "never". A
- * tunnelled ssh needs no inbound port and no key of ours (gcloud mints and
- * propagates one), which is what makes it the smaller cost of the two.
+ * GCP publishes the next boot target through metadata. OS Config converges
+ * running hosts and reports each assignment revision. The direct IAP command
+ * returns the remote process status for callers selecting that transport.
  *
  * Env:
  *   RUNNER_UPGRADE_CLOUD     aws | gcp — which channel reaches the host
@@ -39,6 +21,7 @@
  */
 
 import { spawnSync } from 'node:child_process'
+import { ENROLLED_RUNNER_POLICY } from '../stack/runner-enrollment.ts'
 import { ON_HOST } from '../stack/runner-upgrade.ts'
 
 /** ~5 min at 10s apart, which covers an agent registering on a fresh instance. */
@@ -255,69 +238,23 @@ const upgradeOverSsm = ({
   return 0
 }
 
-/**
- * The policy channel: the fleet's declared state, rewritten and waited on.
- *
- * Not a per-host command. Each assignment a deploy created *is* the desired
- * state, so a hand roll edits that one rather than standing a second enforcer
- * beside it — two assignments over one fleet would each see the other's work as
- * drift and take turns undoing it.
- *
- * What this costs is written down where the CLI prints it: the roll lasts until
- * the next deploy, which re-asserts the identity the checkout declares. On the
- * ssh channel a hand-install survived, because the payload refused to replace
- * something newer; a declarative channel has no such asymmetry.
- *
- * The update waits for the rollout, including its observation window. Reports
- * then confirm every targeted host is compliant with that revision.
- */
-export const upgradeFleetOverPolicy = ({
-  targets,
-  identity,
-  project,
-  zone,
-  assignment,
-  osPolicies,
-  deadlineSeconds = 900,
-  run,
-  sleep,
-  log,
-  writeFile,
+/** Wait for every member of one Pulumi-published assignment before advancing the fleet. */
+export const waitForPolicyCompliance = ({
+  targets, identity, project, zone, assignment, osPolicies, revision,
+  deadlineSeconds = 900, run, sleep, log,
 }: {
-  /** Instance names, as the reports name them. */
   targets: string[]
   identity: string
   project: string
   zone: string
-  /** The assignment the deploy owns, by name. */
   assignment: string
-  osPolicies: { id: string }[]
+  osPolicies: { id: string }[] | 'binary'
+  revision: string
   deadlineSeconds?: number
   run: RunCommand
   sleep: (seconds: number) => void
   log: (line: string) => void
-  writeFile: (contents: string) => string
 }): number => {
-  const file = writeFile(JSON.stringify({ osPolicies }, null, 2))
-  log(`==> declaring ${identity} on ${assignment}`)
-  const written = run('gcloud', [
-    'compute',
-    'os-config',
-    'os-policy-assignments',
-    'update',
-    assignment,
-    `--project=${project}`,
-    `--location=${zone}`,
-    `--file=${file}`,
-    '--quiet',
-    '--format=json',
-  ])
-  if (!written.ok) {
-    throw new Error(`could not rewrite ${assignment}: ${written.stderr || written.stdout || '(no output)'}`)
-  }
-  const revision = JSON.parse(written.stdout).revisionId
-  if (typeof revision !== 'string' || !revision) throw new Error(`${assignment}: update returned no revisionId`)
-
   /*
    * Compliance per host, polled to a deadline.
    *
@@ -343,11 +280,12 @@ export const upgradeFleetOverPolicy = ({
         const report = JSON.parse(reported.stdout)
         if (
           report.osPolicyAssignment?.endsWith(`/${assignment}@${revision}`) &&
-          osPolicies.every((expected) =>
-            report.osPolicyCompliances?.some(
-              (item: any) => item.osPolicyId === expected.id && item.complianceState === 'COMPLIANT',
-            ),
-          )
+          (osPolicies === 'binary'
+            ? report.osPolicyCompliances?.some((item: any) =>
+                [ENROLLED_RUNNER_POLICY, 'runner-binary'].includes(item.osPolicyId) && item.complianceState === 'COMPLIANT')
+            : osPolicies.every(expected => report.osPolicyCompliances?.some(
+                (item: any) => item.osPolicyId === expected.id && item.complianceState === 'COMPLIANT',
+              )))
         ) {
           log(`    ${host}: compliant`)
           remaining.delete(host)
@@ -355,7 +293,7 @@ export const upgradeFleetOverPolicy = ({
       }
     }
     if (remaining.size === 0) {
-      log(`==> every host reports ${identity}`)
+      log(`==> every host reports compliance with ${assignment} at revision ${revision} (target ${identity})`)
       return 0
     }
     sleep(30)

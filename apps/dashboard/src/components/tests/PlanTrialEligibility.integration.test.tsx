@@ -23,7 +23,7 @@ vi.mock('@/hooks/useSelectedOrganization', () => ({
 
 it('isolates trial ribbons by owner and organization through delayed responses', async () => {
   globalThis.IS_REACT_ACT_ENVIRONMENT = true
-  const offers = (durationSeconds: number) => [{ name: 'Go', eligible: true, durationSeconds }]
+  const offers = (durationSeconds: number) => [{ name: 'Starter', eligible: true, durationSeconds }]
   const pending = Promise.withResolvers<PlanTrialEligibility[]>()
   const lookup = vi
     .fn()
@@ -33,7 +33,7 @@ it('isolates trial ribbons by owner and organization through delayed responses',
   const originalAdapter = axios.defaults.adapter
   axios.defaults.adapter = async (config) => {
     let data: unknown = {}
-    if (config.url === '/plan') data = [{ id: 'starter', name: 'Go', priceMonthlyCents: 500, selfServe: true }]
+    if (config.url === '/plan') data = [{ id: 'starter', name: 'Starter', priceMonthlyCents: 1000, selfServe: true }]
     if (config.url?.endsWith('/trial-eligibility'))
       data = { plans: await lookup(config.url, config.headers.Authorization) }
     return { status: 200, statusText: 'OK', data, headers: {}, config }

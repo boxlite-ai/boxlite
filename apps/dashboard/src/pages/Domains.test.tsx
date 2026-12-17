@@ -6,6 +6,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import Domains from './Domains'
 import userEvent from '@testing-library/user-event'
+import { screen } from '@testing-library/dom'
 import { useConsoleAnalytics } from '@/hooks/useConsoleAnalytics'
 import type { DomainList, HeldDomain } from '@/api/domain-types'
 import { MemoryRouter } from 'react-router-dom'
@@ -18,6 +19,7 @@ const state = vi.hoisted(() => ({
   post: vi.fn().mockResolvedValue({}),
   list: vi.fn(),
   claim: vi.fn(),
+  remove: vi.fn(),
   custom: vi.fn(),
 }))
 const feedback = vi.hoisted(() => ({ success: vi.fn(), error: vi.fn(), copy: vi.fn() }))
@@ -28,6 +30,7 @@ vi.mock('@/hooks/useApi', () => ({
     axiosInstance: { post: state.post },
     listDomains: state.list,
     claimDomain: state.claim,
+    deleteManagedDomain: state.remove,
     listCustomDomains: state.custom,
   }),
 }))
@@ -90,8 +93,11 @@ describe('Domains page', () => {
     state.canManage = true
     state.canRead = false
     state.canWriteApps = false
+    state.remove.mockReset().mockResolvedValue(undefined)
     state.list.mockReset().mockResolvedValue(list)
-    state.custom.mockReset().mockResolvedValue({ enabled: false, subscription: 'required', domains: [] })
+    state.custom
+      .mockReset()
+      .mockResolvedValue({ enabled: false, used: 0, limit: 0, remaining: 0, subscription: 'required', domains: [] })
     state.claim
       .mockReset()
       .mockResolvedValue({ hostname: 'my-app.apps.test', url: 'https://my-app.apps.test', target: null })
@@ -123,6 +129,35 @@ describe('Domains page', () => {
     )
     await settle()
   }
+  it('checks the bound target and confirms deletion before refreshing the allowance', async () => {
+    const user = userEvent.setup()
+    state.canManage = false
+    state.canWriteApps = true
+    await render()
+    expect(document.querySelector('[aria-label="Delete web-one.apps.test"]')).toBeNull()
+    const action = (name: string) => screen.getByRole('button', { name })
+    const label = 'Delete shop-one.apps.test'
+    await user.click(action(label))
+    await user.click(action('Keep domain'))
+    expect(state.remove).not.toHaveBeenCalled()
+    await user.click(action(label))
+    state.remove.mockRejectedValueOnce(new Error('Cannot release this name'))
+    await user.click(action('Confirm deletion'))
+    await settle()
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain('Cannot release this name')
+    state.list.mockResolvedValue({
+      ...list,
+      domains: list.domains.filter((d) => d.target?.type !== 'app'),
+      remaining: 3,
+      used: 2,
+    })
+    await user.click(action('Confirm deletion'))
+    await settle()
+    expect(state.remove).toHaveBeenCalledWith('org-1', 'shop-one.apps.test')
+    expect(screen.queryByRole('button', { name: label })).toBeNull()
+    expect(document.body.textContent).toContain('3 available')
+  })
+
   it('keeps domains visible after a refresh fails and retries in place', async () => {
     await render()
     const hostname = list.domains[0].hostname
@@ -318,9 +353,28 @@ describe('Domains page', () => {
     expect(state.claim).toHaveBeenCalledWith('org-1', 'my-app')
   })
 
-  it('keeps custom-domain management behind Box write permission', async () => {
+  it('lets an App writer manage custom domains without Box write access', async () => {
     state.canManage = false
     state.canWriteApps = true
+    state.custom.mockResolvedValue({
+      enabled: true,
+      used: 0,
+      limit: 10,
+      remaining: 10,
+      subscription: 'active',
+      domains: [],
+    })
+    await render()
+    const custom = screen.getByRole('tab', { name: 'Custom domain' })
+    await act(async () => custom.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 })))
+    await settle()
+    expect(state.custom).toHaveBeenCalledWith('org-1')
+    expect(document.body.textContent).toContain('0 / 10 custom domains')
+  })
+
+  it('hides custom-domain management from App readers', async () => {
+    state.canManage = false
+    state.canRead = true
     await render()
     const custom = document.querySelector<HTMLButtonElement>('[role="tab"][data-state="inactive"]')!
     await act(async () => custom.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 })))

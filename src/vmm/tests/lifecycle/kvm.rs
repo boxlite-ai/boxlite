@@ -175,6 +175,10 @@ impl Vcpu for GatedKvmVcpu {
 }
 
 impl X86Vcpu for GatedKvmVcpu {
+    fn detach(self) -> boxlite_hypervisor::VcpuDetach<Self> {
+        panic!("unexpected vCPU detach")
+    }
+
     fn set_cpu_features(&mut self, cpuid: &[X86CpuidEntry], msrs: &[X86Msr]) -> Result<()> {
         self.vcpu.set_cpu_features(cpuid, msrs)
     }

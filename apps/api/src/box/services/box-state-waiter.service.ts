@@ -6,7 +6,10 @@
 
 import { InjectRedis } from '@nestjs-modules/ioredis'
 import {
-  BadRequestException,
+  ConflictException,
+  HttpException,
+  InternalServerErrorException,
+  NotFoundException,
   Injectable,
   Logger,
   OnModuleDestroy,
@@ -16,14 +19,16 @@ import {
 import { context } from '@opentelemetry/api'
 import Redis from 'ioredis'
 import { BOX_EVENT_CHANNEL } from '../../common/constants/constants'
-import { WithInstrumentation } from '../../common/decorators/otel.decorator'
+import { runTimedOperation, WithInstrumentation } from '../../common/decorators/otel.decorator'
 import { TypedConfigService } from '../../config/typed-config.service'
 import { BadRequestError } from '../../exceptions/bad-request.exception'
 import { BoxDto } from '../dto/box.dto'
 import { Box } from '../entities/box.entity'
+import { CHECKPOINT_CANCELLED_FOR_DELETION } from '../constants/checkpoint-deletion'
+import { BoxDesiredState } from '../enums/box-desired-state.enum'
 import { BoxState } from '../enums/box-state.enum'
 import { BoxPreparingImageTimeoutError } from '../errors/box-preparing-image-timeout.error'
-import { BoxReadinessError } from '../errors/box-readiness.error'
+import { BoxFailure, BoxReadinessError } from '../errors/box-readiness.error'
 import { BoxStateUpdatedEvent } from '../events/box-state-updated.event'
 import { BoxService } from './box.service'
 
@@ -32,7 +37,32 @@ const SUBSCRIBER_COMMAND_TIMEOUT_MS = 1000
 const FRESH_STATE_READ_FALLBACK_DELAY_MS = 2_000
 const TIMED_OUT_DIAGNOSTIC_READ_DEADLINE_MS = 2_000
 
-type InitialWaitBox = Pick<BoxDto, 'id' | 'state' | 'errorReason'> & { freshFromInsert?: boolean }
+export type BoxStateWaitCaller = 'create' | 'start' | 'resume'
+
+// `admitted` marks a wait that follows an identity this request admitted. From then on a missing
+// row is the platform losing the Box, not the caller naming one that never existed.
+type InitialWaitBox = BoxFailure &
+  Pick<BoxDto, 'id'> &
+  Partial<Pick<BoxDto, 'state'>> & { admitted?: true; freshFromInsert?: boolean }
+type WaitBox = InitialWaitBox & Partial<Pick<BoxDto, 'desiredState'>>
+
+// What ends a wait before its target: the Box's recorded failure, a state it
+// cannot reach the target from, or an admitted Box the platform has lost. A
+// failed read is neither.
+function isWaitRefusal(error: unknown): error is HttpException {
+  return (
+    error instanceof BoxReadinessError ||
+    error instanceof NotFoundException ||
+    error instanceof ConflictException ||
+    error instanceof InternalServerErrorException
+  )
+}
+
+// A timeout diagnosis supplies a public status without acting as a live state
+// event that would abort pending admission or stop the preview proxy polling.
+export class WaitTimeoutDiagnosis extends HttpException {}
+
+class AdmittedBoxMissing extends InternalServerErrorException {}
 interface WaitOptions {
   onReached?: () => void
   initialBox?: InitialWaitBox
@@ -156,23 +186,37 @@ export class BoxStateWaiterService implements OnModuleInit, OnModuleDestroy {
     onStarted?: () => void,
     initialBox?: InitialWaitBox,
     signal?: AbortSignal,
+    caller?: BoxStateWaitCaller,
   ): Promise<BoxDto> {
-    return this.waitForState(boxId, organizationId, BoxState.STARTED, timeoutSeconds, {
-      onReached: onStarted,
-      initialBox,
-      signal,
-    })
+    return this.timedWait(caller, () =>
+      this.waitForState(boxId, organizationId, BoxState.STARTED, timeoutSeconds, {
+        onReached: onStarted,
+        initialBox,
+        signal,
+      }),
+    )
   }
 
-  waitForStopped(boxId: string, organizationId: string, timeoutSeconds: number): Promise<BoxDto> {
-    return this.waitForState(boxId, organizationId, BoxState.STOPPED, timeoutSeconds)
+  waitForStopped(
+    boxId: string,
+    organizationId: string,
+    timeoutSeconds: number,
+    caller?: BoxStateWaitCaller,
+  ): Promise<BoxDto> {
+    return this.timedWait(caller, () => this.waitForState(boxId, organizationId, BoxState.STOPPED, timeoutSeconds))
   }
 
   waitForStartedOrCurrent(box: BoxDto, organizationId: string, timeoutSeconds: number): Promise<BoxDto> {
-    return this.waitForState(box.id, organizationId, BoxState.STARTED, timeoutSeconds, { recoveryBox: box })
+    return this.timedWait(undefined, () =>
+      this.waitForState(box.id, organizationId, BoxState.STARTED, timeoutSeconds, { recoveryBox: box }),
+    )
   }
 
-  @WithInstrumentation('box.state_wait')
+  private timedWait(caller: BoxStateWaitCaller | undefined, fn: () => Promise<BoxDto>): Promise<BoxDto> {
+    const attrs = { component: BoxStateWaiterService.name, method: 'waitForState', ...(caller ? { caller } : {}) }
+    return runTimedOperation('box.state_wait', attrs, fn)
+  }
+
   private async waitForState(
     boxId: string,
     organizationId: string,
@@ -182,11 +226,26 @@ export class BoxStateWaiterService implements OnModuleInit, OnModuleDestroy {
   ): Promise<BoxDto> {
     const { onReached, initialBox, recoveryBox, signal } = options
     if (signal?.aborted) throw this.abortError()
+    // Only a fresh read skips the cache; the others stay on the normal returnDestroyed=false lane.
+    const lookup = (fresh = false) => {
+      const read = fresh
+        ? this.boxService.findOneByIdOrName(boxId, organizationId, undefined, undefined, false)
+        : this.boxService.findOneByIdOrName(boxId, organizationId)
+      return read.catch(async (error: unknown) => {
+        if (!(error instanceof NotFoundException)) throw error
+        if (initialBox?.admitted) {
+          const persisted = await this.probeAdmittedBox(boxId, organizationId)
+          await this.assertWaitable(persisted, targetState)
+          throw error
+        }
+        throw new NotFoundException({ message: error.message, code: 'not_found', boxId })
+      })
+    }
     let current = recoveryBox ?? initialBox
     if (recoveryBox?.state === targetState) return recoveryBox
 
-    if (!current || current.state === targetState) {
-      const box = await this.boxService.findOneByIdOrName(boxId, organizationId)
+    if (!current?.state || current.state === targetState) {
+      const box = await lookup()
       if (signal?.aborted) throw this.abortError()
       if (box.state === targetState) {
         onReached?.()
@@ -194,11 +253,19 @@ export class BoxStateWaiterService implements OnModuleInit, OnModuleDestroy {
       }
       current = box
     }
-    if (!recoveryBox) this.assertNotFailed(current.id, current.state, current.errorReason)
+    if (!recoveryBox) {
+      if (current === initialBox && initialBox.state === BoxState.ERROR && !initialBox.failureCode) {
+        const persisted = await lookup()
+        if (persisted.state === BoxState.ERROR) await this.assertWaitable(persisted, targetState)
+      }
+      const refusal = this.assertWaitable(current, targetState)
+      if (refusal) await refusal
+    }
 
     const waitContext = context.active()
     return new Promise<BoxDto>((resolve, reject) => {
       let finished = false
+      let diagnosingFailure = false
       let latestBox: Box | undefined
       let freshReadTimer: NodeJS.Timeout | undefined
 
@@ -218,7 +285,7 @@ export class BoxStateWaiterService implements OnModuleInit, OnModuleDestroy {
       }
       const abort = () => fail(this.abortError())
       const handleBox = (box: Box) => {
-        if (finished) return
+        if (finished || diagnosingFailure) return
         latestBox = box
         if (box.state === targetState) {
           if (claimResult()) {
@@ -234,7 +301,11 @@ export class BoxStateWaiterService implements OnModuleInit, OnModuleDestroy {
           return
         }
         try {
-          this.assertNotFailed(box.id, box.state, box.errorReason, Boolean(recoveryBox))
+          const refusal = this.assertWaitable(box, targetState, Boolean(recoveryBox))
+          if (refusal) {
+            diagnosingFailure = true
+            void refusal.catch(fail)
+          }
         } catch (error) {
           fail(error)
         }
@@ -260,12 +331,11 @@ export class BoxStateWaiterService implements OnModuleInit, OnModuleDestroy {
         // Arm the fresh read independently of the subscription and cached read.
         // A fast notification cancels it. A stalled Redis connection cannot delay it.
         freshReadTimer = setTimeout(() => {
-          this.boxService
-            .findOneByIdOrName(boxId, organizationId, undefined, undefined, false)
+          lookup(true)
             .then(handleBox)
             .catch((error) => {
               if (finished) return
-              if (error instanceof BoxReadinessError || error instanceof BadRequestException) {
+              if (isWaitRefusal(error)) {
                 fail(error)
                 return
               }
@@ -283,7 +353,7 @@ export class BoxStateWaiterService implements OnModuleInit, OnModuleDestroy {
       void this.ensureSubscribed()
         .then(async (subscribed) => {
           if (!subscribed || finished || recoveryBox) return
-          handleBox(await this.boxService.findOneByIdOrName(boxId, organizationId))
+          handleBox(await lookup())
         })
         .catch(fail)
     })
@@ -294,14 +364,29 @@ export class BoxStateWaiterService implements OnModuleInit, OnModuleDestroy {
     return this.boxService.toBoxDto(box, options)
   }
 
+  private async probeAdmittedBox(boxId: string, organizationId: string): Promise<Box> {
+    try {
+      const box = await this.boxService.findOneByIdOrName(boxId, organizationId, true, undefined, false)
+      if (box.id === boxId) return box
+    } catch (error) {
+      if (!(error instanceof NotFoundException)) throw error
+    }
+    throw new AdmittedBoxMissing({
+      message: `Box ${boxId} disappeared after its start was accepted`,
+      code: 'internal',
+      boxId,
+    })
+  }
+
   private async atDeadline(
     boxId: string,
     organizationId: string,
     targetState: BoxState,
-    { onReached, recoveryBox, signal }: WaitOptions,
+    options: WaitOptions,
     latestBox?: Box,
   ): Promise<BoxDto> {
-    const observation = this.readDeadlineState(boxId, organizationId, targetState, recoveryBox, latestBox)
+    const { onReached, recoveryBox, signal } = options
+    const observation = this.readDeadlineState(boxId, organizationId, targetState, options, latestBox)
     if (recoveryBox) return (await observation).dto
 
     // Keep the REST diagnostic read and DTO enrichment under the same deadline.
@@ -315,6 +400,7 @@ export class BoxStateWaiterService implements OnModuleInit, OnModuleDestroy {
             reject(
               new RequestTimeoutException({
                 message: `Timed out waiting for box ${boxId} to reach ${targetState}`,
+                code: 'timeout',
                 boxId,
               }),
             )
@@ -332,19 +418,39 @@ export class BoxStateWaiterService implements OnModuleInit, OnModuleDestroy {
     boxId: string,
     organizationId: string,
     targetState: BoxState,
-    recoveryBox?: BoxDto,
+    { recoveryBox, initialBox }: WaitOptions,
     latestBox?: Box,
   ): Promise<{ dto: BoxDto; reached: boolean }> {
     let box: Box | undefined
     try {
-      const found = await this.boxService.findOneByIdOrName(boxId, organizationId, true)
-      if (found.id === boxId) box = found
+      const found = await this.boxService.findOneByIdOrName(boxId, organizationId, true).catch((error) => {
+        if (initialBox?.admitted && error instanceof NotFoundException) return undefined
+        throw error
+      })
+      if (found?.id === boxId) box = found
+      else if (initialBox?.admitted) box = await this.probeAdmittedBox(boxId, organizationId)
     } catch (error) {
+      if (error instanceof AdmittedBoxMissing) {
+        throw new WaitTimeoutDiagnosis(error.getResponse(), error.getStatus(), { cause: error })
+      }
       this.logger.warn(`Failed to read box ${boxId} at the state wait deadline: ${error}`)
     }
 
     const reached = box?.state === targetState
-    if (box && !reached) this.assertNotFailed(box.id, box.state, box.errorReason, Boolean(recoveryBox))
+    const message = `Timed out waiting for box ${boxId} to reach ${targetState}`
+    if (box && !reached) {
+      try {
+        await this.assertWaitable(box, targetState, Boolean(recoveryBox))
+        if (!recoveryBox && box.state === BoxState.ARCHIVED) {
+          throw new ConflictException({ message, code: 'invalid_state', boxId })
+        }
+      } catch (error) {
+        if (isWaitRefusal(error)) {
+          throw new WaitTimeoutDiagnosis(error.getResponse(), error.getStatus(), { cause: error })
+        }
+        throw error
+      }
+    }
 
     if (recoveryBox) {
       const observed = box ?? latestBox
@@ -353,7 +459,6 @@ export class BoxStateWaiterService implements OnModuleInit, OnModuleDestroy {
       return { dto: await this.toBoxDto(observed, { lastActivityAt }), reached }
     }
 
-    const message = `Timed out waiting for box ${boxId} to reach ${targetState}`
     if (box) {
       const options = { lastActivityAt: box.updatedAt }
       if (reached) return { dto: await this.toBoxDto(box, options), reached }
@@ -364,7 +469,7 @@ export class BoxStateWaiterService implements OnModuleInit, OnModuleDestroy {
       })
       if (dto?.progress) throw new BoxPreparingImageTimeoutError(message, dto.progress, boxId)
     }
-    throw new RequestTimeoutException({ message, boxId })
+    throw new RequestTimeoutException({ message, code: 'timeout', boxId })
   }
 
   private abortError(): Error {
@@ -373,17 +478,26 @@ export class BoxStateWaiterService implements OnModuleInit, OnModuleDestroy {
     return error
   }
 
-  private assertNotFailed(boxId: string, state: BoxState, errorReason?: string | null, dashboardRecovery = false) {
-    if (state === BoxState.ERROR) {
-      if (dashboardRecovery) throw new BadRequestError(`Box failed to start: ${errorReason}`)
-      throw new BoxReadinessError({
-        message: `Box state transition failed: ${errorReason || 'Unknown error'}`,
-        code: 'BOX_STATE_TRANSITION_FAILED',
-        boxId,
-      })
+  private assertWaitable(box: WaitBox, targetState: BoxState, dashboardRecovery = false): Promise<void> | undefined {
+    if (dashboardRecovery) {
+      if (box.state === BoxState.ERROR) throw new BadRequestError(`Box failed to start: ${box.errorReason}`)
+      return undefined
     }
-    if (!dashboardRecovery && (state === BoxState.DESTROYED || state === BoxState.DESTROYING)) {
-      throw new BadRequestException('Box has been destroyed and cannot be resumed')
+    const boxId = box.id
+    const deleting = box.desiredState === BoxDesiredState.DESTROYED
+    if (box.state === BoxState.DESTROYED) {
+      throw new NotFoundException({ message: `Box ${boxId} not found`, code: 'not_found', boxId })
     }
+    if (deleting && box.state === BoxState.ERROR && box.errorReason === CHECKPOINT_CANCELLED_FOR_DELETION) {
+      throw new ConflictException({ message: `Box ${boxId} is being deleted`, code: 'invalid_state', boxId })
+    }
+    if (box.state === BoxState.ERROR) {
+      if (!deleting) throw new BoxReadinessError(box, boxId)
+      return this.boxService.readinessError(box).then((error) => Promise.reject(error))
+    }
+    if (box.state === BoxState.DESTROYING) {
+      throw new ConflictException({ message: `Box ${boxId} cannot reach ${targetState}`, code: 'invalid_state', boxId })
+    }
+    return undefined
   }
 }

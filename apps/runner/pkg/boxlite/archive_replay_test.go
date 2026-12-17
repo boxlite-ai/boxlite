@@ -38,13 +38,14 @@ func TestIntegrationImportBoxAdoptsBoxAlreadyPresentOnReplay(t *testing.T) {
 
 	const boxId = "import-replay-box"
 	if _, _, err := client.Create(ctx, dto.CreateBoxDTO{
-		Id:           boxId,
-		Image:        "alpine:latest",
-		OsUser:       "root",
-		CpuQuota:     cpuQuota(1),
-		MemoryQuota:  1,
-		StorageQuota: 1,
-		SkipStart:    boolPtr(true),
+		Id:              boxId,
+		Image:           "alpine:latest",
+		OsUser:          "root",
+		CpuQuota:        cpuQuota(1),
+		MemoryQuota:     1,
+		StorageQuota:    1,
+		SkipStart:       boolPtr(true),
+		OutboundEnabled: boolPtr(false),
 	}); err != nil {
 		// Pulling the image / preparing the box is an infrastructure
 		// prerequisite, not the behavior under test.

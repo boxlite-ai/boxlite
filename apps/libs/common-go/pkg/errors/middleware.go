@@ -20,139 +20,71 @@ func NewErrorMiddleware(defaultErrorHandler func(ctx *gin.Context, err error) Er
 	return func(ctx *gin.Context) {
 		ctx.Next()
 
-		// Do not override the response if it has already been written
-		if ctx.Writer.Written() {
+		if ctx.Writer.Written() || len(ctx.Errors) == 0 {
 			return
 		}
 
-		errs := ctx.Errors
-		if len(errs) > 0 {
-			var errorResponse ErrorResponse
-			err := errs.Last()
-
-			switch e := err.Err.(type) {
-			case *CustomError:
-				errorResponse = ErrorResponse{
-					StatusCode: e.StatusCode,
-					Message:    e.Message,
-					Code:       e.Code,
-					Timestamp:  time.Now(),
-					Path:       ctx.Request.URL.Path,
-					Method:     ctx.Request.Method,
-				}
-			case *NotFoundError:
-				errorResponse = ErrorResponse{
-					StatusCode: http.StatusNotFound,
-					Message:    err.Err.Error(),
-					Code:       "NOT_FOUND",
-					Timestamp:  time.Now(),
-					Path:       ctx.Request.URL.Path,
-					Method:     ctx.Request.Method,
-				}
-			case *UnauthorizedError:
-				errorResponse = ErrorResponse{
-					StatusCode: http.StatusUnauthorized,
-					Message:    err.Err.Error(),
-					Code:       "UNAUTHORIZED",
-					Timestamp:  time.Now(),
-					Path:       ctx.Request.URL.Path,
-					Method:     ctx.Request.Method,
-				}
-			case *InvalidBodyRequestError:
-				errorResponse = ErrorResponse{
-					StatusCode: http.StatusBadRequest,
-					Message:    err.Err.Error(),
-					Code:       "INVALID_REQUEST_BODY",
-					Timestamp:  time.Now(),
-					Path:       ctx.Request.URL.Path,
-					Method:     ctx.Request.Method,
-				}
-			case *ConflictError:
-				errorResponse = ErrorResponse{
-					StatusCode: http.StatusConflict,
-					Message:    err.Err.Error(),
-					Code:       "CONFLICT",
-					Timestamp:  time.Now(),
-					Path:       ctx.Request.URL.Path,
-					Method:     ctx.Request.Method,
-				}
-			case *BadRequestError:
-				errorResponse = ErrorResponse{
-					StatusCode: http.StatusBadRequest,
-					Message:    ExtractErrorPart(err.Err.Error()),
-					Code:       "BAD_REQUEST",
-					Timestamp:  time.Now(),
-					Path:       ctx.Request.URL.Path,
-					Method:     ctx.Request.Method,
-				}
-			case *ForbiddenError:
-				errorResponse = ErrorResponse{
-					StatusCode: http.StatusForbidden,
-					Message:    err.Err.Error(),
-					Code:       "FORBIDDEN",
-					Timestamp:  time.Now(),
-					Path:       ctx.Request.URL.Path,
-					Method:     ctx.Request.Method,
-				}
-			case *RequestTimeoutError:
-				errorResponse = ErrorResponse{
-					StatusCode: http.StatusRequestTimeout,
-					Message:    err.Err.Error(),
-					Code:       "REQUEST_TIMEOUT",
-					Timestamp:  time.Now(),
-					Path:       ctx.Request.URL.Path,
-					Method:     ctx.Request.Method,
-				}
-			case *GoneError:
-				errorResponse = ErrorResponse{
-					StatusCode: http.StatusGone,
-					Message:    err.Err.Error(),
-					Code:       "GONE",
-					Timestamp:  time.Now(),
-					Path:       ctx.Request.URL.Path,
-					Method:     ctx.Request.Method,
-				}
-			case *InternalServerError:
-				errorResponse = ErrorResponse{
-					StatusCode: http.StatusInternalServerError,
-					Message:    err.Err.Error(),
-					Code:       "INTERNAL_SERVER_ERROR",
-					Timestamp:  time.Now(),
-					Path:       ctx.Request.URL.Path,
-					Method:     ctx.Request.Method,
-				}
-			case *UnprocessableEntityError:
-				errorResponse = ErrorResponse{
-					StatusCode: http.StatusUnprocessableEntity,
-					Message:    err.Err.Error(),
-					Code:       "UNPROCESSABLE_ENTITY",
-					Timestamp:  time.Now(),
-					Path:       ctx.Request.URL.Path,
-					Method:     ctx.Request.Method,
-				}
-			default:
-				errorResponse = defaultErrorHandler(ctx, err)
+		err := ctx.Errors.Last()
+		response := func(status int, code, message string) ErrorResponse {
+			return ErrorResponse{
+				StatusCode: status,
+				Code:       code,
+				Message:    message,
+				Timestamp:  time.Now(),
+				Path:       ctx.Request.URL.Path,
+				Method:     ctx.Request.Method,
 			}
-
-			if errorResponse.StatusCode == http.StatusInternalServerError {
-				slog.Error("Internal Server Error",
-					"path", ctx.Request.URL.Path,
-					"method", ctx.Request.Method,
-					"error", errorResponse.Message,
-				)
-			} else {
-				slog.Error("API ERROR",
-					"method", ctx.Request.Method,
-					"URI", ctx.Request.URL.Path,
-					"status", errorResponse.StatusCode,
-					"error", errorResponse.Message,
-				)
-			}
-
-			// Set explicit content type header
-			ctx.Header("Content-Type", "application/json")
-			ctx.JSON(errorResponse.StatusCode, errorResponse)
 		}
+		var body ErrorResponse
+		switch e := err.Err.(type) {
+		case *CustomError:
+			if e.RetryAfter != "" && ctx.Writer.Header().Get("Retry-After") == "" {
+				ctx.Header("Retry-After", e.RetryAfter)
+			}
+			body = response(e.StatusCode, e.Code, e.Message)
+			body.BoxID, body.JobStatus = e.BoxID, e.JobStatus
+			body.Recoverable, body.Progress = e.Recoverable, e.Progress
+		case *NotFoundError:
+			body = response(http.StatusNotFound, "not_found", e.Error())
+		case *UnauthorizedError:
+			body = response(http.StatusUnauthorized, "unauthenticated", e.Error())
+		case *InvalidBodyRequestError:
+			body = response(http.StatusBadRequest, "invalid_argument", e.Error())
+		case *ConflictError:
+			body = response(http.StatusConflict, "invalid_state", e.Error())
+		case *BadRequestError:
+			body = response(http.StatusBadRequest, "invalid_argument", ExtractErrorPart(e.Error()))
+		case *ForbiddenError:
+			body = response(http.StatusForbidden, "permission_denied", e.Error())
+		case *RequestTimeoutError:
+			body = response(http.StatusRequestTimeout, "timeout", e.Error())
+		case *GoneError:
+			body = response(http.StatusGone, "session_reaped", e.Error())
+		case *InternalServerError:
+			body = response(http.StatusInternalServerError, "internal", e.Error())
+		case *UnprocessableEntityError:
+			body = response(http.StatusUnprocessableEntity, "invalid_argument", e.Error())
+		default:
+			body = defaultErrorHandler(ctx, err)
+		}
+
+		if body.StatusCode == http.StatusInternalServerError {
+			slog.Error("Internal Server Error",
+				"path", ctx.Request.URL.Path,
+				"method", ctx.Request.Method,
+				"error", body.Message,
+			)
+		} else {
+			slog.Error("API ERROR",
+				"method", ctx.Request.Method,
+				"URI", ctx.Request.URL.Path,
+				"status", body.StatusCode,
+				"error", body.Message,
+			)
+		}
+
+		ctx.Header("Content-Type", "application/json")
+		ctx.JSON(body.StatusCode, body)
 	}
 }
 
@@ -193,7 +125,10 @@ func Recovery() gin.HandlerFunc {
 					return
 				}
 
-				ctx.AbortWithStatus(http.StatusInternalServerError)
+				ctx.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{
+					"message": "An unexpected error occurred.",
+					"code":    "internal",
+				})
 			}
 		}()
 		ctx.Next()

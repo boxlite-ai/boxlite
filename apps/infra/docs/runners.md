@@ -181,7 +181,15 @@ backup and leaves the running service and configuration untouched. Failed activa
 attempts both configuration restores, a systemd reload and a restart, even if an earlier recovery
 step fails. Incomplete recovery retains the backups and reports their location;
 activation failure always reports failure to the rollout.
-Refusing a runner binary downgrade still allows environment and kernel convergence.
+
+Before replacing a release, the installer checks both the running version and
+the installed version under the installation lock. It trusts the installed
+version only when its recorded SHA-256 matches the executable on disk.
+
+If boot installs `1.3.0` while the process still serves `1.2.3`, an ordinary
+update to `1.2.3` preserves the newer file and its installation records.
+Only `--allow-downgrade` permits replacing a newer release.
+Environment and kernel convergence can still proceed when the installer refuses a downgrade.
 
 Runner environment convergence retains the target stage settings once their rewrite
 is verified. A restart failure reports failure and requires service-log diagnosis;

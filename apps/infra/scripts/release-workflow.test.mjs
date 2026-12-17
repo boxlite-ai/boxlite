@@ -613,12 +613,46 @@ test('completed builds unlock dev and dev acceptance independently unlocks prod 
   }
   assert.equal(jobs.dev.with.release_images, '$' + '{{ needs.resolve.outputs.artifacts }}')
   assert.equal(prepare.steps[validate].env.IMAGES, '$' + '{{ inputs.release_images }}')
-  assert.deepEqual(jobs.prod.needs, ['resolve', 'dev', 'e2e-override'], 'prod can start as soon as dev passes or the failed candidate receives a waiver')
+  assert.deepEqual(jobs.prod.needs, ['resolve', 'dev', 'e2e-override', 'verify'])
+  assert.ok(jobs.attach.needs.includes('verify'))
+  assert.ok(jobs.report.needs.includes('verify'))
   assert.ok(jobs.attach.needs.includes('dev'))
   assert.ok(jobs.attach.needs.includes('distribution'))
   assert.ok(jobs.attach.needs.includes('build-go'))
   assert.ok(!jobs.attach.needs.includes('prod'))
   assert.ok(jobs.publish_crates.needs.includes('finalize'))
+})
+
+test('dev verification accepts only a pass or a grant for the failed attempt', t => {
+  const job = release.jobs.verify
+  assert.deepEqual(job.needs, ['resolve', 'dev', 'request-e2e-override', 'e2e-override'])
+  const [step] = job.steps
+  const dir = mkdtempSync(join(tmpdir(), 'release-verify-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const summary = join(dir, 'summary')
+  function verify(outputs, request, review, attempt = '') {
+    const needs = {
+      resolve: { outputs: { mode: 'release' } }, dev: { result: 'success', outputs },
+      'request-e2e-override': { result: request }, 'e2e-override': { result: review, outputs: { attempt } },
+    }
+    assert.match(job.if, /!cancelled\(\)/)
+    assert.ok(evaluate(job.if.replace('cancelled()', 'false'), { needs, github: { ref: 'refs/heads/main' } }))
+    const env = Object.fromEntries(Object.entries(step.env).map(([k, expr]) => [k, evaluate(expr, { needs }) ?? '']))
+    writeFileSync(summary, '')
+    return spawnSync('bash', ['-e', '-c', step.run], { encoding: 'utf8', env: { ...env, GITHUB_STEP_SUMMARY: summary } })
+  }
+  const failed = { e2e_result: 'failure', e2e_attempt: '2', accepted_attempt: '' }
+  assert.equal(verify({ e2e_result: 'success', e2e_attempt: '2', accepted_attempt: '2' }, 'skipped', 'skipped').status, 0)
+  assert.equal(verify(failed, 'success', 'success', '2').status, 0)
+  for (const args of [
+    [failed, 'failure', 'skipped'], [failed, 'success', 'failure'], [failed, 'success', 'cancelled'],
+    [failed, 'skipped', 'skipped'], [failed, 'success', 'success', '1'], [{}, 'skipped', 'skipped'],
+  ]) {
+    const result = verify(...args)
+    assert.equal(result.status, 1, result.stderr)
+    assert.match(result.stdout, /::error.*[Rr]e-run.*E2E suite \(dev\)/)
+    assert.match(readFileSync(summary, 'utf8'), /release-e2e-override.*reason/)
+  }
 })
 
 test('crates.io publishes missing crates and only reports differences or unavailable comparisons for existing versions', t => {
@@ -818,7 +852,7 @@ test('single components select their producers and bypass rollout, including wit
           inner[id].result = 'success'
         }
       }
-      for (const id of ['build-runtime','build-wheels','build-node','build-c','build-go','build-runner-binary','publish','publish-runner','distribution','accepted-candidate','dev','attach','npm','pypi','prod','finalize','tag-go-module','publish_crates']) {
+      for (const id of ['build-runtime','build-wheels','build-node','build-c','build-go','build-runner-binary','publish','publish-runner','distribution','accepted-candidate','dev','verify','attach','npm','pypi','prod','finalize','tag-go-module','publish_crates']) {
         if (allows(id)) { enabled.push(id); needs[id].result = 'success' }
       }
       const expected = ['go','runner'].includes(component) ? ['build-c'] : []

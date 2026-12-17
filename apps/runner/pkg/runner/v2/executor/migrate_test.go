@@ -6,8 +6,10 @@
 package executor
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -327,6 +329,85 @@ func assertWorkDirEmpty(t *testing.T, dir string) {
 }
 
 // --- EXPORT_BOX --------------------------------------------------------------
+
+func TestMigrationRequiresPayloadAndWorkDirBeforeSideEffects(t *testing.T) {
+	for _, typ := range []apiclient.JobType{
+		apiclient.JOBTYPE_EXPORT_BOX, apiclient.JOBTYPE_IMPORT_BOX,
+		apiclient.JOBTYPE_ROLLBACK_EXPORT_BOX, apiclient.JOBTYPE_DISCARD_EXPORTED_BOX,
+	} {
+		t.Run(string(typ), func(t *testing.T) {
+			calls := &callLog{}
+			e := Executor{backend: &fakeBackend{calls: calls}, archiveStore: &fakeArchiveStore{calls: calls}}
+			for _, tc := range []struct{ payload, reason string }{
+				{"", "payload is required"},
+				{"{", "failed to unmarshal payload"},
+				{arcPathPayload(), "migration work directory is not configured"},
+			} {
+				result, err := e.executeJob(t.Context(), migrateJob(typ, tc.payload))
+				if result != nil || err == nil || !strings.Contains(err.Error(), tc.reason) {
+					t.Fatalf("payload %q: got %v, %v; want %q", tc.payload, result, err, tc.reason)
+				}
+			}
+			if got := calls.snapshot(); len(got) != 0 {
+				t.Fatalf("invalid migration touched backend or store: %v", got)
+			}
+		})
+	}
+}
+
+func TestImportRejectsInvalidLocalPathBeforeDownload(t *testing.T) {
+	h := newHarness(t, nil)
+	job := migrateJob(apiclient.JOBTYPE_IMPORT_BOX, arcPathPayload())
+	job.ResourceId = "../escape"
+	if _, err := h.executor.executeJob(t.Context(), job); err == nil || !strings.Contains(err.Error(), "invalid box id") {
+		t.Fatalf("unsafe box ID: %v", err)
+	}
+	assertWorkDirEmpty(t, h.workDir)
+	job.ResourceId = testBoxId
+	h.executor.migrateWorkDir = filepath.Join(h.workDir, "file")
+	if err := os.WriteFile(h.executor.migrateWorkDir, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.executor.executeJob(t.Context(), job); err == nil || !strings.Contains(err.Error(), "failed to create migration directory") {
+		t.Fatalf("non-directory work path: %v", err)
+	}
+	if got := h.calls.snapshot(); len(got) != 0 {
+		t.Fatalf("invalid import reached storage or runtime: %v", got)
+	}
+}
+
+func TestExportFailureDoesNotRequestRecoveryOrUpload(t *testing.T) {
+	h := newHarness(t, nil)
+	h.backend.exportErr = errors.New("disk quota exceeded")
+	h.executor.Execute(t.Context(), migrateJob(apiclient.JOBTYPE_EXPORT_BOX, arcPathPayload()))
+	report := h.lastReport(t)
+	assertFailedWith(t, report, h.backend.exportErr.Error())
+	if *report.body.ErrorMessage != h.backend.exportErr.Error() || report.body.ResultMetadata != nil {
+		t.Fatalf("expected plain migration failure, got %+v", report.body)
+	}
+	if got := h.calls.snapshot(); !equalCalls(got, []string{"export:" + testBoxId}) {
+		t.Fatalf("unexpected migration calls: %v", got)
+	}
+}
+
+func TestLocalArchiveCleanupWarnsOnlyForUnexpectedFailures(t *testing.T) {
+	var log bytes.Buffer
+	e := Executor{log: slog.New(slog.NewTextHandler(&log, nil))}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "entry")
+	e.removeLocalArchive(t.Context(), path)
+	if log.Len() != 0 {
+		t.Fatalf("already removed archive produced a warning: %s", &log)
+	}
+	if err := os.WriteFile(path, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	// A non-empty directory cannot be unlinked, even as root.
+	e.removeLocalArchive(t.Context(), dir)
+	if !strings.Contains(log.String(), "level=WARN") || !strings.Contains(log.String(), dir) {
+		t.Fatalf("missing cleanup warning with archive path: %s", &log)
+	}
+}
 
 func TestExportBoxUploadsArchiveAndReportsArcPath(t *testing.T) {
 	h := newHarness(t, nil)

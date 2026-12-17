@@ -343,7 +343,7 @@ func TestReattachResetsEscalationFlags(t *testing.T) {
 	}
 	exec.attachMu.Unlock()
 
-	if !exec.MarkConnected() {
+	if connected, _ := exec.MarkConnected(); !connected {
 		t.Fatalf("MarkConnected: expected to claim attach slot, got false")
 	}
 
@@ -857,5 +857,25 @@ func TestSdkExecSignalReturnsUnsupported(t *testing.T) {
 	err := h.Signal(context.Background(), int(syscall.SIGHUP))
 	if !errors.Is(err, ErrSignalUnsupported) {
 		t.Fatalf("expected ErrSignalUnsupported, got %v", err)
+	}
+}
+
+func TestAttachTransportLossBelongsToCurrentSession(t *testing.T) {
+	exec := &ManagedExec{}
+	if ok, _ := exec.MarkConnected(); !ok {
+		t.Fatal("initial attach failed")
+	}
+	first := exec.AttachState().Sessions
+	exec.MarkDisconnected()
+	if ok, _ := exec.MarkConnected(); !ok {
+		t.Fatal("reattach failed")
+	}
+	exec.MarkAttachTransportLost(first)
+	if ok, state := exec.MarkConnected(); ok || state.TransportLost {
+		t.Fatalf("late write changed the current occupant: %+v", state)
+	}
+	exec.MarkAttachTransportLost(exec.AttachState().Sessions)
+	if ok, state := exec.MarkConnected(); ok || !state.TransportLost {
+		t.Fatalf("lost transport did not retain its slot: %+v", state)
 	}
 }

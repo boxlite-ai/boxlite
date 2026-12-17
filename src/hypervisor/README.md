@@ -138,6 +138,22 @@ nonzero architectural PMU version.
 
 ## Host execution
 
+Every x86 backend must support moving a vCPU between worker threads.
+`X86Vcpu::detach` releases the thread binding after the VMM completes
+pending I/O. Rejection returns the bound vCPU so its thread can finish I/O.
+On success, `X86DetachedVcpu::bind` attaches it to the calling thread. On KVM the
+descriptor, XSAVE metadata and snapshot eligibility move together as a
+single value. The kick reservation belongs to the worker thread.
+
+- KVM can queue INIT and SIPI while a vCPU has no worker. The next worker
+  can run the queued startup vector on its first guest entry.
+- `is_quiescent` reports whether KVM observes `HALTED`, `UNINITIALIZED` or
+  `INIT_RECEIVED`. Use this for revoke diagnostics. Check the guest's CPU
+  online state separately.
+- `bind` installs a new kick reservation on the calling thread. A new
+  thread inherits its creator's signal mask, so its creator must hold no
+  kick reservation.
+
 macOS arm64 exports `HvfVm` and thread-bound `HvfVcpu`, which implement `Vm`,
 `Vcpu` and `Arm64Vcpu` on Hypervisor.framework with the in-kernel GICv3 of
 macOS 15. Design and research: [#2103](https://github.com/boxlite-ai/boxlite/issues/2103).

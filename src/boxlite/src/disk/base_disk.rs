@@ -21,7 +21,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use boxlite_shared::errors::BoxliteResult;
+use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 use serde::{Deserialize, Serialize};
 
 use crate::db::base_disk::BaseDiskStore;
@@ -200,57 +200,140 @@ impl BaseDiskManager {
     /// leaf is collected on this pass and its parent on the next, so the sweep
     /// still converges.
     ///
-    /// `read_backing_chain` returns partial results on a read error and caps at
-    /// `MAX_BACKING_CHAIN_DEPTH`, so this can under-report. It is one of two
-    /// independent guards in [`Self::gc_orphans`], never the sole authority.
-    pub(crate) fn referenced_backing_paths(&self, boxes_dir: &Path) -> HashSet<PathBuf> {
+    /// Returns `Err` if a directory or backing chain cannot be inspected, so GC
+    /// aborts rather than under-reporting references and deleting a live base.
+    /// Chains deeper than `MAX_BACKING_CHAIN_DEPTH` are capped at that depth;
+    /// this remains one of two independent guards in [`Self::gc_orphans`].
+    pub(crate) fn referenced_backing_paths(
+        &self,
+        boxes_dir: &Path,
+    ) -> BoxliteResult<HashSet<PathBuf>> {
         let mut referenced = HashSet::new();
 
         match fs::read_dir(boxes_dir) {
             Ok(entries) => {
-                for entry in entries.flatten() {
-                    let disks_dir = entry.path().join("disks");
+                for entry in entries {
+                    let entry = entry.map_err(|e| {
+                        BoxliteError::Storage(format!(
+                            "GC: failed to read entry in boxes dir {}: {}",
+                            boxes_dir.display(),
+                            e
+                        ))
+                    })?;
+                    let entry_path = entry.path();
+                    let ft = entry.file_type().map_err(|e| {
+                        BoxliteError::Storage(format!(
+                            "GC: failed to inspect {}: {}",
+                            entry_path.display(),
+                            e
+                        ))
+                    })?;
+                    let is_dir = if ft.is_dir() {
+                        true
+                    } else if ft.is_symlink() {
+                        match fs::metadata(&entry_path) {
+                            Ok(meta) => meta.is_dir(),
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                            Err(e) => {
+                                return Err(BoxliteError::Storage(format!(
+                                    "GC: failed to inspect symlink {}: {}",
+                                    entry_path.display(),
+                                    e
+                                )));
+                            }
+                        }
+                    } else {
+                        false
+                    };
+                    if !is_dir {
+                        continue;
+                    }
+                    let disks_dir = entry_path.join("disks");
                     for overlay in [
                         disk_filenames::CONTAINER_DISK,
                         disk_filenames::GUEST_ROOTFS_DISK,
                     ] {
                         let overlay_path = disks_dir.join(overlay);
-                        if overlay_path.exists() {
-                            referenced.extend(super::read_backing_chain(&overlay_path));
+                        let exists = overlay_path.try_exists().map_err(|e| {
+                            BoxliteError::Storage(format!(
+                                "GC: failed to inspect overlay {}: {}",
+                                overlay_path.display(),
+                                e
+                            ))
+                        })?;
+                        if exists {
+                            referenced.extend(super::read_backing_chain(&overlay_path)?);
                         }
                     }
                 }
             }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
-                if boxes_dir.exists() {
-                    tracing::warn!(
-                        "GC: failed to read boxes dir {}: {}",
-                        boxes_dir.display(),
-                        e
-                    );
-                }
+                return Err(BoxliteError::Storage(format!(
+                    "GC: failed to read boxes dir {}: {}",
+                    boxes_dir.display(),
+                    e
+                )));
             }
         }
 
         // Ancestry between bases themselves.
         match fs::read_dir(&self.bases_dir) {
             Ok(entries) => {
-                for entry in entries.flatten() {
-                    referenced.extend(super::read_backing_chain(&entry.path()));
+                for entry in entries {
+                    let entry = entry.map_err(|e| {
+                        BoxliteError::Storage(format!(
+                            "GC: failed to read entry in bases dir {}: {}",
+                            self.bases_dir.display(),
+                            e
+                        ))
+                    })?;
+                    let path = entry.path();
+                    let ft = entry.file_type().map_err(|e| {
+                        BoxliteError::Storage(format!(
+                            "GC: failed to inspect {}: {}",
+                            path.display(),
+                            e
+                        ))
+                    })?;
+                    if ft.is_dir() {
+                        continue;
+                    }
+                    if ft.is_symlink() {
+                        match fs::metadata(&path) {
+                            Ok(meta) if meta.is_dir() => continue,
+                            Ok(meta) if meta.is_file() => {}
+                            Ok(_) => {
+                                return Err(BoxliteError::Storage(format!(
+                                    "GC: symlink {} in bases dir points to non-regular file",
+                                    path.display()
+                                )));
+                            }
+                            Err(e) => {
+                                return Err(BoxliteError::Storage(format!(
+                                    "GC: failed to inspect symlink {}: {}",
+                                    path.display(),
+                                    e
+                                )));
+                            }
+                        }
+                    } else if !ft.is_file() {
+                        continue;
+                    }
+                    referenced.extend(super::read_backing_chain(&path)?);
                 }
             }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
-                if self.bases_dir.exists() {
-                    tracing::warn!(
-                        "GC: failed to read bases dir {}: {}",
-                        self.bases_dir.display(),
-                        e
-                    );
-                }
+                return Err(BoxliteError::Storage(format!(
+                    "GC: failed to read bases dir {}: {}",
+                    self.bases_dir.display(),
+                    e
+                )));
             }
         }
 
-        referenced
+        Ok(referenced)
     }
 
     /// Delete base files that nothing claims.
@@ -266,9 +349,9 @@ impl BaseDiskManager {
     /// - nothing backs onto it — see [`Self::referenced_backing_paths`], which
     ///   covers box overlays and base-to-base ancestry alike.
     ///
-    /// The two guards are independent on purpose: each can miss (a lost row, an
-    /// unreadable qcow2 header, a chain deeper than the walk), so a file has to
-    /// look unclaimed to *both* before it is removed.
+    /// The two guards are independent on purpose: each can miss (a lost row, a
+    /// chain deeper than the walk), so a file has to look unclaimed to *both*
+    /// before it is removed. Unreadable overlays abort the sweep fail-closed.
     ///
     /// Files younger than [`Self::ORPHAN_GRACE`] are skipped: `install` renames a
     /// file into place before inserting its row, so a fresh entry looks unclaimed
@@ -288,7 +371,7 @@ impl BaseDiskManager {
                 return Ok(0);
             }
         };
-        let referenced = self.referenced_backing_paths(boxes_dir);
+        let referenced = self.referenced_backing_paths(boxes_dir)?;
         let now = SystemTime::now();
 
         let mut removed = 0;
@@ -439,7 +522,13 @@ impl BaseDiskManager {
                 return;
             }
         }
-        let parent = self.find_parent_base(&base_file);
+        let parent = match self.find_parent_base(&base_file) {
+            Ok(parent) => parent,
+            Err(error) => {
+                tracing::warn!(%base_disk_id, %error, "Could not inspect backing chain before deleting base");
+                return;
+            }
+        };
 
         // Delete DB record and file
         if let Err(error) = self.store.delete(record.id()) {
@@ -465,20 +554,25 @@ impl BaseDiskManager {
         }
     }
 
-    /// Walk the qcow2 backing chain to find the first parent that lives in bases_dir.
+    /// Walk the qcow2 backing chain hop-by-hop to find the first parent that lives in bases_dir.
     ///
-    /// Returns the backing file path directly (flat file, not a directory).
-    pub(crate) fn find_parent_base(&self, qcow2_path: &Path) -> Option<PathBuf> {
-        let chain = super::read_backing_chain(qcow2_path);
-        let bases_dir_str = self.bases_dir.to_string_lossy();
+    /// Stops immediately on the first hit in `bases_dir` without reading deeper ancestors.
+    /// Returns `Err` if reading the chain fails before a parent base is found.
+    pub(crate) fn find_parent_base(&self, qcow2_path: &Path) -> BoxliteResult<Option<PathBuf>> {
+        let mut current = qcow2_path.to_path_buf();
 
-        for backing in chain {
-            let backing_str = backing.to_string_lossy();
-            if backing_str.starts_with(bases_dir_str.as_ref()) {
-                return Some(backing);
+        for _ in 0..super::qcow2::MAX_BACKING_CHAIN_DEPTH {
+            match super::qcow2::read_next_backing_path(&current)? {
+                Some(backing) => {
+                    if backing.starts_with(&self.bases_dir) {
+                        return Ok(Some(backing));
+                    }
+                    current = backing;
+                }
+                None => break,
             }
         }
-        None
+        Ok(None)
     }
 
     /// Identify which layer a box's disks reference (if any).
@@ -647,7 +741,7 @@ mod tests {
 
         // Verify ancestry via filesystem: bd2's backing chain includes bd1
         let bd2_file = bd2.disk_info.to_path_buf();
-        let parent = mgr.find_parent_base(&bd2_file);
+        let parent = mgr.find_parent_base(&bd2_file).unwrap();
         assert_eq!(
             parent.as_ref().map(|p| p.to_string_lossy().to_string()),
             Some(bd1.disk_info.base_path.clone()),
@@ -669,12 +763,12 @@ mod tests {
         let test_qcow2 = dir.path().join("test.qcow2");
         write_qcow2_with_backing(&test_qcow2, Some(&base_file.to_string_lossy()));
 
-        let parent = mgr.find_parent_base(&test_qcow2);
+        let parent = mgr.find_parent_base(&test_qcow2).unwrap();
         assert_eq!(parent, Some(base_file));
 
         let standalone = dir.path().join("standalone.qcow2");
         write_qcow2_with_backing(&standalone, None);
-        assert!(mgr.find_parent_base(&standalone).is_none());
+        assert!(mgr.find_parent_base(&standalone).unwrap().is_none());
     }
 
     #[test]
@@ -1093,5 +1187,252 @@ mod tests {
 
         assert_eq!(removed, 0);
         assert!(stray.exists());
+    }
+
+    #[test]
+    fn referenced_backing_paths_skips_non_directory_entries_in_boxes_dir() {
+        let (dir, mgr) = setup();
+        let boxes_dir = dir.path().join("boxes");
+
+        std::fs::write(boxes_dir.join(".DS_Store"), b"finder metadata").unwrap();
+
+        let backed = mgr.bases_dir.join("livebase.ext4");
+        std::fs::write(&backed, b"live base").unwrap();
+        let box_disks = boxes_dir.join("box-1").join("disks");
+        std::fs::create_dir_all(&box_disks).unwrap();
+        write_qcow2_with_backing(
+            &box_disks.join(disk_filenames::CONTAINER_DISK),
+            Some(&backed.to_string_lossy()),
+        );
+
+        let referenced = mgr
+            .referenced_backing_paths(&boxes_dir)
+            .expect("regular files in boxes_dir must be skipped instead of failing with ENOTDIR");
+        assert!(referenced.contains(&backed));
+    }
+
+    #[test]
+    fn gc_orphans_aborts_when_overlay_header_is_truncated() {
+        let (dir, mgr) = setup();
+        let boxes_dir = dir.path().join("boxes");
+
+        let backed = mgr.bases_dir.join("livebase.ext4");
+        std::fs::write(&backed, b"in use by truncated overlay").unwrap();
+        age(&backed);
+
+        let box_disks = boxes_dir.join("box-1").join("disks");
+        std::fs::create_dir_all(&box_disks).unwrap();
+        let overlay = box_disks.join(disk_filenames::CONTAINER_DISK);
+        std::fs::write(&overlay, b"QFI\xfb").unwrap();
+
+        let result = mgr.gc_orphans(&boxes_dir);
+
+        assert!(
+            result.is_err(),
+            "truncated overlay header must abort GC rather than risk deleting a live base"
+        );
+        assert!(
+            backed.exists(),
+            "live base disk must survive when overlay header cannot be parsed"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gc_orphans_aborts_when_overlay_is_unreadable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+
+        let (dir, mgr) = setup();
+        let boxes_dir = dir.path().join("boxes");
+
+        let backed = mgr.bases_dir.join("livebase.ext4");
+        std::fs::write(&backed, b"in use by unreadable overlay").unwrap();
+        age(&backed);
+
+        let box_disks = boxes_dir.join("box-1").join("disks");
+        std::fs::create_dir_all(&box_disks).unwrap();
+        let overlay = box_disks.join(disk_filenames::CONTAINER_DISK);
+        write_qcow2_with_backing(&overlay, Some(&backed.to_string_lossy()));
+
+        std::fs::set_permissions(&overlay, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let result = mgr.gc_orphans(&boxes_dir);
+        std::fs::set_permissions(&overlay, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        assert!(
+            result.is_err(),
+            "unreadable overlay must abort GC rather than risk deleting a live base"
+        );
+        assert!(
+            backed.exists(),
+            "live base disk must survive when overlay cannot be read"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn referenced_backing_paths_follows_box_dir_symlink_and_skips_file_and_dangling() {
+        let (dir, mgr) = setup();
+        let boxes_dir = dir.path().join("boxes");
+
+        let backed = mgr.bases_dir.join("linked-box-base.ext4");
+        std::fs::write(&backed, b"live base via symlink").unwrap();
+
+        let real_box_dir = dir.path().join("external-box");
+        let real_disks_dir = real_box_dir.join("disks");
+        std::fs::create_dir_all(&real_disks_dir).unwrap();
+        write_qcow2_with_backing(
+            &real_disks_dir.join(disk_filenames::CONTAINER_DISK),
+            Some(&backed.to_string_lossy()),
+        );
+
+        let target_file = dir.path().join("not-a-dir.txt");
+        std::fs::write(&target_file, b"regular").unwrap();
+
+        std::os::unix::fs::symlink(&real_box_dir, boxes_dir.join("box-symlink")).unwrap();
+        std::os::unix::fs::symlink(&target_file, boxes_dir.join("file-symlink")).unwrap();
+        std::os::unix::fs::symlink(
+            dir.path().join("missing-box"),
+            boxes_dir.join("dangling-symlink"),
+        )
+        .unwrap();
+
+        let referenced = mgr
+            .referenced_backing_paths(&boxes_dir)
+            .expect("directory symlink must be followed and file/dangling symlinks skipped");
+        assert!(referenced.contains(&backed));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn referenced_backing_paths_fails_closed_on_symlink_loop() {
+        let (dir, mgr) = setup();
+        let boxes_dir = dir.path().join("boxes");
+
+        let link_a = boxes_dir.join("loop-a");
+        let link_b = boxes_dir.join("loop-b");
+        std::os::unix::fs::symlink(&link_b, &link_a).unwrap();
+        std::os::unix::fs::symlink(&link_a, &link_b).unwrap();
+
+        let result = mgr.referenced_backing_paths(&boxes_dir);
+        assert!(
+            matches!(result, Err(BoxliteError::Storage(_))),
+            "symlink loop in boxes_dir must fail closed with Storage error, got: {result:?}"
+        );
+    }
+
+    #[test]
+    fn find_parent_base_stops_at_first_hit_even_when_grandparent_is_corrupted() {
+        let (dir, mgr) = setup();
+
+        let grandparent = dir.path().join("grandparent.qcow2");
+        std::fs::write(&grandparent, b"QFI\xfb").unwrap();
+
+        let parent = mgr.bases_dir.join("parent01.qcow2");
+        write_qcow2_with_backing(&parent, Some(&grandparent.to_string_lossy()));
+
+        let child = mgr.bases_dir.join("child001.qcow2");
+        write_qcow2_with_backing(&child, Some(&parent.to_string_lossy()));
+
+        // find_parent_base(&child) must stop at `parent` without inspecting `grandparent`.
+        let found = mgr.find_parent_base(&child).unwrap();
+        assert_eq!(found.as_deref(), Some(parent.as_path()));
+    }
+
+    #[test]
+    fn try_gc_base_fails_closed_when_child_header_is_unreadable_or_corrupted() {
+        let (dir, mgr) = setup();
+        let boxes_dir = dir.path().join("boxes");
+
+        let child_id = base_id("corrupt1");
+        let child = mgr.bases_dir.join("corrupt1.qcow2");
+        std::fs::write(&child, b"QFI\xfb").unwrap();
+
+        let child_record = BaseDisk {
+            id: child_id.clone(),
+            source_box_id: "box-1".to_string(),
+            name: None,
+            kind: BaseDiskKind::CloneBase,
+            disk_info: DiskInfo {
+                base_path: child.to_string_lossy().to_string(),
+                container_disk_bytes: 0,
+                size_bytes: 0,
+            },
+            created_at: 0,
+        };
+        mgr.store().insert(&child_record).unwrap();
+
+        assert!(mgr.find_parent_base(&child).is_err());
+
+        mgr.try_gc_base(&child_id, &boxes_dir);
+        assert!(
+            mgr.store().find_by_id(&child_id).unwrap().is_some(),
+            "child DB record must remain intact when find_parent_base fails"
+        );
+        assert!(
+            child.exists(),
+            "child base file must remain intact when find_parent_base fails"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn referenced_backing_paths_skips_dir_symlink_in_bases_dir() {
+        let (dir, mgr) = setup();
+        let boxes_dir = dir.path().join("boxes");
+
+        let external_dir = dir.path().join("external-dir");
+        std::fs::create_dir_all(&external_dir).unwrap();
+        std::os::unix::fs::symlink(&external_dir, mgr.bases_dir.join("dir-link")).unwrap();
+
+        let referenced = mgr
+            .referenced_backing_paths(&boxes_dir)
+            .expect("directory symlink in bases_dir must be skipped without aborting GC");
+        assert!(referenced.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn referenced_backing_paths_follows_file_symlink_in_bases_dir() {
+        let (dir, mgr) = setup();
+        let boxes_dir = dir.path().join("boxes");
+
+        let backed = mgr.bases_dir.join("target-base.ext4");
+        std::fs::write(&backed, b"live base").unwrap();
+
+        let external_clone = dir.path().join("external-clone.qcow2");
+        write_qcow2_with_backing(&external_clone, Some(&backed.to_string_lossy()));
+        std::os::unix::fs::symlink(&external_clone, mgr.bases_dir.join("clone-link.qcow2"))
+            .unwrap();
+
+        let referenced = mgr
+            .referenced_backing_paths(&boxes_dir)
+            .expect("file symlink in bases_dir must be followed");
+        assert!(
+            referenced.contains(&backed),
+            "backing path referenced through bases_dir symlink must be preserved"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn referenced_backing_paths_fails_closed_on_dangling_symlink_in_bases_dir() {
+        let (dir, mgr) = setup();
+        let boxes_dir = dir.path().join("boxes");
+
+        std::os::unix::fs::symlink(
+            dir.path().join("missing-base.qcow2"),
+            mgr.bases_dir.join("dangling-link.qcow2"),
+        )
+        .unwrap();
+
+        let result = mgr.referenced_backing_paths(&boxes_dir);
+        assert!(
+            matches!(result, Err(BoxliteError::Storage(_))),
+            "dangling symlink in bases_dir must fail closed with Storage error, got: {result:?}"
+        );
     }
 }

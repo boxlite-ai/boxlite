@@ -5,11 +5,12 @@
 package common
 
 import (
-	"fmt"
+	"errors"
 	"net/http"
 	"strings"
 	"time"
 
+	sdkboxlite "github.com/boxlite-ai/boxlite/sdks/go"
 	"github.com/boxlite-ai/runner/internal/util"
 	"github.com/containerd/errdefs"
 	"github.com/gin-gonic/gin"
@@ -18,68 +19,38 @@ import (
 )
 
 func HandlePossibleDockerError(ctx *gin.Context, err error) common_errors.ErrorResponse {
-	if errdefs.IsUnauthorized(err) || strings.Contains(err.Error(), "unauthorized") {
-		return common_errors.ErrorResponse{
-			StatusCode: http.StatusUnauthorized,
-			Message:    fmt.Sprintf("unauthorized: %s", err.Error()),
-			Code:       "UNAUTHORIZED",
-			Timestamp:  time.Now(),
-			Path:       ctx.Request.URL.Path,
-			Method:     ctx.Request.Method,
-		}
-	} else if errdefs.IsConflict(err) {
-		return common_errors.ErrorResponse{
-			StatusCode: http.StatusConflict,
-			Message:    fmt.Sprintf("conflict: %s", err.Error()),
-			Code:       "CONFLICT",
-			Timestamp:  time.Now(),
-			Path:       ctx.Request.URL.Path,
-			Method:     ctx.Request.Method,
-		}
-	} else if errdefs.IsInvalidArgument(err) {
-		return common_errors.ErrorResponse{
-			StatusCode: http.StatusBadRequest,
-			Message:    fmt.Sprintf("bad request: %s", err.Error()),
-			Code:       "BAD_REQUEST",
-			Timestamp:  time.Now(),
-			Path:       ctx.Request.URL.Path,
-			Method:     ctx.Request.Method,
-		}
-	} else if errdefs.IsNotImplemented(err) {
-		return common_errors.ErrorResponse{
-			StatusCode: http.StatusNotImplemented,
-			Message:    err.Error(),
-			Code:       "NOT_IMPLEMENTED",
-			Timestamp:  time.Now(),
-			Path:       ctx.Request.URL.Path,
-			Method:     ctx.Request.Method,
-		}
-	} else if errdefs.IsNotFound(err) {
-		return common_errors.ErrorResponse{
-			StatusCode: http.StatusNotFound,
-			Message:    fmt.Sprintf("not found: %s", err.Error()),
-			Code:       "NOT_FOUND",
-			Timestamp:  time.Now(),
-			Path:       ctx.Request.URL.Path,
-			Method:     ctx.Request.Method,
-		}
-	} else if errdefs.IsInternal(err) {
-		if strings.Contains(err.Error(), "unable to find user") {
-			return common_errors.ErrorResponse{
-				StatusCode: http.StatusBadRequest,
-				Message:    util.ExtractErrorPart(err.Error()),
-				Code:       "BAD_REQUEST",
-				Timestamp:  time.Now(),
-				Path:       ctx.Request.URL.Path,
-				Method:     ctx.Request.Method,
-			}
-		}
+	message := err.Error()
+	status, code := http.StatusInternalServerError, "internal"
+	var runtimeErr *sdkboxlite.Error
+	hasRuntimeErr := errors.As(err, &runtimeErr)
+	switch {
+	case errors.Is(err, sdkboxlite.ErrRuntimeClosed):
+		status, code = http.StatusServiceUnavailable, "upstream_unavailable"
+	case hasRuntimeErr && runtimeErr.Code == sdkboxlite.ErrEngine:
+		status, code = http.StatusServiceUnavailable, CodeEngineUnavailable
+	case sdkboxlite.IsInvalidState(err), sdkboxlite.IsStopped(err), errdefs.IsConflict(err):
+		status, code = http.StatusConflict, CodeInvalidState
+		message = "conflict: " + message
+	case sdkboxlite.IsInvalidArgument(err), errdefs.IsInvalidArgument(err):
+		status, code = http.StatusBadRequest, CodeInvalidArgument
+		message = "bad request: " + message
+	case errdefs.IsNotImplemented(err):
+		status, code = http.StatusNotImplemented, "unsupported"
+	case sdkboxlite.IsNotFound(err), errdefs.IsNotFound(err):
+		status, code = http.StatusNotFound, "not_found"
+		message = "not found: " + message
+	case errdefs.IsUnauthorized(err), !hasRuntimeErr && strings.Contains(message, "unauthorized"):
+		status, code = http.StatusUnauthorized, "unauthenticated"
+		message = "unauthorized: " + message
+	case errdefs.IsInternal(err) && strings.Contains(message, "unable to find user"):
+		status, code = http.StatusBadRequest, CodeInvalidArgument
+		message = util.ExtractErrorPart(message)
 	}
 
 	return common_errors.ErrorResponse{
-		StatusCode: http.StatusInternalServerError,
-		Message:    err.Error(),
-		Code:       "INTERNAL_SERVER_ERROR",
+		StatusCode: status,
+		Message:    message,
+		Code:       code,
 		Timestamp:  time.Now(),
 		Path:       ctx.Request.URL.Path,
 		Method:     ctx.Request.Method,

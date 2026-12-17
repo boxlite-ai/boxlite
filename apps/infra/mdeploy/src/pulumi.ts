@@ -25,7 +25,10 @@ import {
   authorizationsThroughGcloud,
   type LookupAuthorizations,
 } from './dns-authorization.ts'
-import { spawnWith } from './upgrade-runners.ts'
+import { sleepSeconds, spawnWith, waitForPolicyCompliance } from './upgrade-runners.ts'
+import { randomUUID } from 'node:crypto'
+import { grantUrn, manualRunnerBoot, usesStagedOpenCode, type ManualPolicy, type RunnerPhase } from '../stack/providers/gcp/runner-startup.ts'
+import type { ResolvedRunnerBinary } from '../stack/runner-binary.ts'
 import type { Identity } from 'mstage/identity'
 import type { MstageConfig } from 'mstage/config'
 import type { StoreBackend } from 'mstage/env'
@@ -33,7 +36,10 @@ import type { Scope } from 'mstage/scope'
 import { windowFor } from './credential-window.ts'
 import { PULUMI_GROUP, TEARDOWN_GROUPS, rolloutGroups } from './env.ts'
 import type { DeployRequest, DeployTarget, Intent } from './deploy.ts'
-import { componentTargets, deploymentComponents, type Components, type DeployedResource } from './components.ts'
+import {
+  componentTargets, deploymentComponents, installedRunnerSelector, readRunnerState, runnerInventory,
+  runnerStartupPlan, verifyRunnerPolicyRevisions, type LookupPolicyRevision, type Components, type DeployedResource,
+} from './components.ts'
 
 /** What each intent is called while it runs, and which engine call performs it. */
 const NARRATION: Record<Intent, string> = {
@@ -42,7 +48,7 @@ const NARRATION: Record<Intent, string> = {
   remove: 'removing',
   refresh: 'reconciling the state of',
 }
-type OperationOptions = { onOutput?: (output: string) => void; target?: string[]; targetDependents?: boolean }
+type OperationOptions = { message?: string; onOutput?: (output: string) => void; target?: string[]; targetDependents?: boolean }
 const ACT: Record<Intent, (stack: PulumiStack, options: OperationOptions) => Promise<unknown>> = {
   deploy: (stack, options) => stack.up(options),
   diff: (stack, options) => stack.preview(options),
@@ -100,6 +106,7 @@ const AUTOMATION = '@pulumi/pulumi/automation'
 
 /** The part of the Automation API this uses, in the shape it already has. */
 export type PulumiStack = {
+  info: (showSecrets: boolean) => Promise<{ message?: string; result?: string } | undefined>
   setAllConfig: (config: Record<string, { value: string; secret?: boolean }>) => Promise<void>
   up: (options: OperationOptions) => Promise<unknown>
   preview: (options: OperationOptions) => Promise<unknown>
@@ -148,7 +155,16 @@ const createStack: StackFactory = async ({ projectName, stackName, program, envV
     : automation.LocalWorkspace.createOrSelectStack(stack, workspace)
 }
 
+type ManualBatch = ManualPolicy & {
+  rolloutPolicies?: ManualPolicy['osPolicies']
+  name: string
+  zone: string
+  revision: string
+  waitForCompliance: (revision: string) => void
+}
 export type PulumiDeployInput = {
+  manual?: { binary: ResolvedRunnerBinary; batches: ManualBatch[]; batchesWithGrant: ManualBatch[] }
+  waitForCompliance?: typeof waitForPolicyCompliance
   intent?: Intent
   components?: Components
   config: Pick<MstageConfig, 'root'>
@@ -173,6 +189,7 @@ export type PulumiDeployInput = {
    * Injected so the refusal can be exercised without a project: the default
    * shells out to `gcloud` with the credentials this deploy resolved.
    */
+  lookupPolicyRevision?: LookupPolicyRevision
   lookupAuthorizations?: LookupAuthorizations
 }
 
@@ -183,6 +200,7 @@ const definedOnly = (environment: NodeJS.ProcessEnv): Record<string, string> =>
 export const pulumiDeploy = async ({
   intent = 'deploy',
   components = 'api+runner',
+  manual,
   config,
   scope,
   identity,
@@ -192,6 +210,8 @@ export const pulumiDeploy = async ({
   createStackWith = createStack,
   programWith = gcpProgram,
   lookupAuthorizations,
+  lookupPolicyRevision,
+  waitForCompliance = waitForPolicyCompliance,
 }: PulumiDeployInput): Promise<number> => {
   deploymentComponents({ value: components, home: 'gcp', intent })
   /*
@@ -258,55 +278,216 @@ export const pulumiDeploy = async ({
     })
   }
 
+  const gcloud = spawnWith({ ...process.env, ...credentials })
+  const livePolicyRevision: LookupPolicyRevision = lookupPolicyRevision ?? ((name, location) => {
+    const result = gcloud('gcloud', [
+      'compute', 'os-config', 'os-policy-assignments', 'describe', name,
+      `--project=${project}`, `--location=${location}`, '--format=value(revisionId)',
+    ])
+    if (!result.ok) throw new Error(`Could not read OS Config revision for ${name} in ${location}`)
+    return result.stdout.trim()
+  })
+  const readResources = async () => {
+    const { deployment } = await stack.exportStack()
+    if (components !== 'api' && deployment?.pending_operations?.some(({ resource }) =>
+      /::gcp:compute\/(?:instance:Instance::Runner|disk:Disk::RunnerData)(?:-runner-[0-9]+)?$/.test(resource.urn)
+    )) {
+      throw new PulumiDeployError('Reconcile pending runner VM or disk operations before selecting runner zones')
+    }
+    // A newly initialized Pulumi stack exports a manifest without a resources field.
+    if (deployment?.manifest && deployment.resources === undefined) return []
+    if (!Array.isArray(deployment?.resources)) throw new PulumiDeployError('Cannot read runner placement from stack state')
+    return deployment.resources
+  }
+  const programInput = {
+    app, stage, project, components, environment, readResources,
+    region: scope.region, zone: scope.zone, cwd: config.root,
+  }
+  type Step =
+    | { phase: 'confirm'; targets: string[]; batch: ManualBatch }
+    | { phase: 'confirm-startup' | 'retire-grant'; targets: string[]; batch?: never }
+    | { phase: 'policy'; targets: string[]; batch?: ManualBatch }
+    | { phase: Exclude<RunnerPhase, 'policy' | 'confirm-startup' | 'retire-grant'>; targets?: string[]; batch?: never }
+  const rolloutRevisions = new Map<ManualBatch, string>()
+  function assignment(resources: DeployedResource[], batch: Pick<ManualBatch, 'resourceName' | 'name' | 'zone'>) {
+    const urn = `urn:pulumi:${stage}::${app}::gcp:osconfig/osPolicyAssignment:OsPolicyAssignment::${batch.resourceName}`
+    const resource = resources.find(r => !r.delete && r.urn === urn)
+    if (resource?.outputs?.name?.split('/').at(-1) !== batch.name || resource?.outputs?.location !== batch.zone ||
+        !resource?.outputs?.revisionId) {
+      throw new PulumiDeployError(`Missing checkpoint revision for ${batch.zone}/${batch.name}; reconcile the stage`)
+    }
+    return { urn, revision: resource.outputs.revisionId }
+  }
+  type DeploymentPlan = {
+    steps: Step[]
+    legacy: string[]
+    runner?: ReturnType<typeof readRunnerState>
+  }
+
+  const startupScript = components === 'runner' && manual ? 'installer-only' : { project }
+  function planDeployment(resources: DeployedResource[]): DeploymentPlan {
+    const current = { app, stage, environment, resources }
+    if (components === 'api') {
+      return { steps: [{ phase: 'api', targets: componentTargets({ ...current, components }) }], legacy: [] }
+    }
+    const runner = components === 'runner' ? readRunnerState(current) : undefined
+    const { legacy, desiredVMs, hasExisting } = runnerStartupPlan(runner ?? runnerInventory(current), startupScript)
+    if (runner) return { steps: runnerSteps(runner, legacy), runner, legacy }
+
+    const steps: Step[] = legacy.length ? [{ phase: 'adopt', targets: legacy }] : []
+    if (intent === 'diff' || !hasExisting) steps.push({ phase: 'full' })
+    else steps.push({ phase: 'full-policy' }, { phase: 'boot', targets: [...desiredVMs, grantUrn(app, stage) + '*'] })
+    return { steps, legacy }
+  }
+
+  function runnerSteps(runner: ReturnType<typeof readRunnerState>, legacy: string[]): Step[] {
+    const { policyTargets, bootTargets } = runner
+    if (!manual) {
+      // A preview cannot advance the checkpoint. Include every old grant consumer in its final step.
+      return [
+        { phase: 'policy', targets: [...policyTargets, ...legacy] },
+        { phase: 'boot', targets: intent === 'diff' ? [...new Set([...policyTargets, ...bootTargets])] : bootTargets },
+      ]
+    }
+    // The first policy update can create the grant. Plan the same batches on both sides of that write.
+    const keepGrant = manual.batches.some(usesStagedOpenCode)
+    const needsGrant = runner.hasGrant || keepGrant
+    const selected = needsGrant ? manual.batchesWithGrant : manual.batches
+    const batches = selected.map(batch => ({ batch, urn: assignment(runner.policies, batch).urn }))
+    const grant = runner.grant + '*'
+    const targets = [...batches.map(({ urn }) => urn), grant]
+    if (!batches.length || JSON.stringify(targets) !== JSON.stringify(policyTargets)) {
+      throw new PulumiDeployError('Live Runner batches differ from the stage checkpoint; reconcile the fleet through mdeploy')
+    }
+    const confirmations = batches.flatMap(({ batch, urn }): Step[] => batch.rolloutPolicies
+      ? [{ phase: 'confirm', batch, targets: [urn] }] : [])
+    // A host can fetch its old GCS script before publication and start the download afterwards.
+    const deferGrant = needsGrant && manual.binary.transport === 'https'
+    if (deferGrant && confirmations.length !== batches.length) {
+      throw new PulumiDeployError('Every batch must confirm startup before removing Runner artifact access')
+    }
+    const steps: Step[] = [
+      ...batches.map(({ batch, urn }, i): Step => ({
+        phase: 'policy', batch, targets: [urn, grant, ...(i === 0 ? legacy : [])],
+      })),
+      { phase: 'boot', targets: deferGrant ? bootTargets.filter(target => target !== grant) : bootTargets },
+      ...confirmations,
+    ]
+    if (deferGrant && !keepGrant) steps.push({ phase: 'retire-grant', targets: [runner.grant] })
+    return steps
+  }
+
+  // Combined updates may change the fleet. Select the final policy targets from the published checkpoint.
+  function retirementPlan(runner: ReturnType<typeof readRunnerState>): DeploymentPlan {
+    const steps: Step[] = []
+    if (runner.hasGrant && installedRunnerSelector(runner).kind === 'release') {
+      steps.push({ phase: 'confirm-startup', targets: runner.policies.map(p => p.urn) },
+        { phase: 'retire-grant', targets: [runner.grant] })
+    }
+    return { steps, runner, legacy: [] }
+  }
+
+  let afterBoot: Step[] = []
+  const beforeStartup = new Map<string, string>()
+  const confirmStartup = async () => {
+    const runner = readRunnerState({ app, stage, environment, resources: await readResources() })
+    const installed = installedRunnerSelector(runner)
+    for (const batch of runner.batches) {
+      const { urn, revision } = assignment(runner.policies, batch)
+      if (!beforeStartup.has(urn) || beforeStartup.get(urn) === revision) {
+        throw new PulumiDeployError(`Expected a new OS Config revision for ${batch.name} after boot publication`)
+      }
+      waitForCompliance({
+        targets: batch.hosts.map(host => host.name), project, zone: batch.zone,
+        assignment: batch.name, osPolicies: 'binary', identity: installed.version, revision,
+        run: gcloud, sleep: sleepSeconds, log,
+      })
+    }
+  }
+
+  let step: Step = { phase: 'full' }
+  let precedingUpdate: string | undefined
+  async function checkPrecedingUpdate() {
+    if (!precedingUpdate) return
+    const last = await stack.info(false)
+    if (last?.message !== precedingUpdate || last.result !== 'succeeded') {
+      throw new Error('Another stack update intervened during the Runner rollout; retry the deployment')
+    }
+  }
+
+  function validateDeploymentStep(resources: DeployedResource[], phase: RunnerPhase) {
+    const retirement = !manual && (step.phase === 'confirm-startup' || step.phase === 'retire-grant')
+    const { steps, legacy, runner } = retirement
+      ? retirementPlan(readRunnerState({ app, stage, environment, resources })) : planDeployment(resources)
+    const current = steps.find(s => s.phase === step.phase && s.batch === step.batch)
+    if (!current || JSON.stringify(current.targets) !== JSON.stringify(step.targets)) {
+      throw new Error('Scoped targets changed before execution; review the stage with --components api+runner')
+    }
+    if (step.phase === 'confirm') {
+      const published = rolloutRevisions.get(step.batch)
+      if (assignment(resources, step.batch).revision !== published || livePolicyRevision(step.batch.name, step.batch.zone) !== published) {
+        throw new PulumiDeployError(`Runner policy changed before startup confirmation for ${step.batch.name}; retry the rollout`)
+      }
+    } else if (manual && step.batch) {
+      const pending = precedingUpdate ? [step.batch] : manual.batches
+      for (const batch of pending) {
+        if (assignment(resources, batch).revision !== batch.revision) {
+          throw new PulumiDeployError(`Preflight revision differs from the checkpoint for ${batch.name}; refresh the stage and retry`)
+        }
+      }
+    }
+
+    if (legacy.length && (phase === 'full' || phase === 'boot')) {
+      if (intent === 'deploy') throw new Error('Runner startup field still needs adoption; retry the deployment')
+      log(`After adoption, publish the candidate startup script to: ${legacy.join(', ')}`)
+    }
+    const boot = (phase === 'boot' || phase === 'confirm-startup' || phase === 'retire-grant') && intent === 'deploy'
+    let installedRunner
+    if (boot || components === 'api') {
+      const fleet = runner ?? readRunnerState({ app, stage, resources, environment })
+      if (boot) verifyRunnerPolicyRevisions(fleet, livePolicyRevision)
+      if (!manual && phase === 'boot') afterBoot = retirementPlan(fleet).steps
+      if (phase === 'confirm-startup') {
+        for (const batch of fleet.batches) {
+          const { urn, revision } = assignment(fleet.policies, batch)
+          beforeStartup.set(urn, revision)
+        }
+      }
+      installedRunner = installedRunnerSelector(fleet)
+    }
+    if (!manual) return { installedRunner }
+    if (!runner) throw new PulumiDeployError('Manual updates require the Runner component')
+    // Check every host before the first policy write, then read again under the boot update's lock.
+    const manualBoot = {
+      scripts: new Map(runner.instances.map(vm => [vm.urn, manualRunnerBoot(vm, manual.binary)])),
+    }
+    const manualPolicy = step.phase === 'policy' && step.batch?.rolloutPolicies
+      ? { resourceName: step.batch.resourceName, osPolicies: step.batch.rolloutPolicies } : step.batch
+    return { installedRunner, manualBoot, manualPolicy }
+  }
+
+  const publishing = intent === 'deploy' || intent === 'diff'
   const stack: PulumiStack = await createStackWith({
     projectName: app,
     stackName: stage,
-    program: programWith({
-      app,
-      stage,
-      region: scope.region,
-      project,
-      zone: scope.zone,
-      // Read inside the inline program so an apply observes state under its stack lock.
-      readResources: async () => {
-        const { deployment } = await stack.exportStack()
-        if (deployment?.pending_operations?.some(({ resource }) =>
-          /::gcp:compute\/(?:instance:Instance::Runner|disk:Disk::RunnerData)(?:-runner-[0-9]+)?$/.test(resource.urn)
-        )) {
-          throw new PulumiDeployError('Reconcile pending runner VM or disk operations before selecting runner zones')
-        }
-        // A newly initialized Pulumi stack exports a manifest without a resources field.
-        if (deployment?.manifest && deployment.resources === undefined) return []
-        if (!Array.isArray(deployment?.resources)) throw new PulumiDeployError('Cannot read runner placement from stack state')
-        return deployment.resources
-      },
-      components,
-      environment,
-      cwd: config.root,
-    }),
-    /*
-     * The whole stage environment, not only the credentials and the passphrase.
-     * The engine spawns a provider plugin per provider, and those are the
-     * processes that read `CLOUDFLARE_API_TOKEN` — narrowing this to what the
-     * CLI itself needs would leave the DNS record unwritable.
-     */
+    program: async () => {
+      if (!publishing) return programWith({ ...programInput, phase: 'adopt' })()
+      await checkPrecedingUpdate()
+      const resources = await readResources()
+      const phase = step.phase === 'confirm' ? 'policy' : step.phase
+      const validated = validateDeploymentStep(resources, phase)
+      return programWith({
+        ...programInput, ...validated, manualBinary: manual?.binary, phase, preview: intent === 'diff',
+        readResources: async () => resources,
+      })()
+    },
     envVars: environment,
     backendUrl: `gs://${state.bucket}`,
     ...(components === 'api+runner' ? {} : { selectOnly: true }),
   })
 
-  // Exported state can contain secrets: inspect identities/labels only and never log the payload.
-  const targets =
-    components === 'api+runner'
-      ? undefined
-      : componentTargets({
-          components,
-          app,
-          stage,
-          environment,
-          resources: (await stack.exportStack()).deployment?.resources ?? [],
-        })
-  if (targets) log(`pulumi targets: ${targets.join(', ')}`)
+  // Scoped requests must establish their target workload before writing stack configuration.
+  const plan = publishing ? planDeployment((await stack.exportStack()).deployment?.resources ?? []).steps : [step]
 
   // The provider's coordinates as stack configuration rather than as
   // environment: an inline program is not a subprocess, so what the engine is
@@ -325,8 +506,33 @@ export const pulumiDeploy = async ({
       log(line)
     }
   }
+  async function executeDeploymentPlan(plan: Step[]) {
+    const message = plan.length > 1 && intent === 'deploy' ? `mdeploy Runner rollout ${randomUUID()}` : undefined
+    for (const planned of plan) {
+      step = planned
+      if (step.targets) log(`pulumi ${step.phase} targets: ${step.targets.join(', ')}`)
+      const phaseMessage = message && `${message} (${[step.phase, step.batch?.resourceName].filter(Boolean).join(' ')})`
+      await ACT[intent](stack, { onOutput, ...(phaseMessage ? { message: phaseMessage } : {}),
+        ...(step.targets ? { target: step.targets, targetDependents: false } : {}) })
+      precedingUpdate = phaseMessage
+      if (step.phase === 'boot') plan.push(...afterBoot)
+      if (step.phase === 'confirm-startup') await confirmStartup()
+      if (step.batch) {
+        const published = assignment(await readResources(), step.batch)
+        if (step.batch.rolloutPolicies) {
+          if (published.revision === step.batch.revision || published.revision === rolloutRevisions.get(step.batch)) {
+            throw new PulumiDeployError(`Expected a new OS Config revision for ${step.batch.name} during ${step.phase}`)
+          }
+          if (step.phase === 'policy') rolloutRevisions.set(step.batch, published.revision)
+        }
+        step.batch.waitForCompliance(published.revision)
+      }
+    }
+    if (step.phase === 'confirm') await checkPrecedingUpdate()
+  }
+
   try {
-    await ACT[intent](stack, { onOutput, ...(targets ? { target: targets, targetDependents: false } : {}) })
+    await executeDeploymentPlan(plan)
     return 0
   } catch (error) {
     // The engine already printed what failed; this says which stage it was, so

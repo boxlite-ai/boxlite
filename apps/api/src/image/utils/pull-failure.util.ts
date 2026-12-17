@@ -11,6 +11,11 @@ export type PullFailure = {
   codes: string[]
 }
 
+/** Whether a recorded reason is a pull failure the control plane explained. */
+export function isExplainedPullFailure(reason: string | null | undefined): boolean {
+  return typeof reason === 'string' && reason.startsWith("Failed to pull image '")
+}
+
 // The runtime writes the registry's error codes into a failed pull's message,
 // `failed to pull manifest [MANIFEST_UNKNOWN]: …`, and nothing else in that
 // message is stable: what follows the colon is each registry's own wording.

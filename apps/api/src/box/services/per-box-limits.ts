@@ -4,13 +4,17 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { BadRequestException } from '@nestjs/common'
+import { BadRequestException, ServiceUnavailableException } from '@nestjs/common'
 
 import { assertCpuAllocation, MAX_CPU_PER_BOX } from '../utils/cpu-allocation'
 export { MAX_CPU_PER_BOX } from '../utils/cpu-allocation'
 
-/** A deterministic resource denial before any Box persistence. */
-export class PerBoxResourceLimitExceededError extends BadRequestException {}
+function invalidBoxSize(violations: string[]): BadRequestException {
+  return new BadRequestException({
+    message: `Requested resources exceed per-box limits: ${violations.join('; ')}`,
+    code: 'invalid_argument',
+  })
+}
 
 /** Per-box resource ceilings carried on the organization (the "security
  * option" numbers). A value <= 0 means "unset" and is not enforced. */
@@ -27,7 +31,12 @@ export interface PerBoxLimits {
  * persisted them, which then poisoned every list_info round-trip for the
  * whole org. Memory and disk are compared in GB (the CreateBoxDto unit).
  */
-export function assertWithinPerBoxLimits(cpu: number, memoryGb: number, diskGb: number, limits: PerBoxLimits): void {
+export function assertWithinPerBoxLimits(
+  cpu: number,
+  memoryGb: number,
+  diskGb: number,
+  limits: PerBoxLimits & { unverified?: boolean },
+): void {
   const violations: string[] = []
   if (cpu > MAX_CPU_PER_BOX) {
     violations.push(`cpu ${cpu} exceeds the guest kernel limit of ${MAX_CPU_PER_BOX}`)
@@ -40,10 +49,14 @@ export function assertWithinPerBoxLimits(cpu: number, memoryGb: number, diskGb: 
   if (limits.maxDiskPerBox > 0 && diskGb > limits.maxDiskPerBox) {
     violations.push(`disk ${diskGb}GB exceeds the per-box limit of ${limits.maxDiskPerBox}GB`)
   }
-  if (violations.length === 0) assertCpuAllocation(cpu)
-  if (violations.length > 0) {
-    throw new PerBoxResourceLimitExceededError(`Requested resources exceed per-box limits: ${violations.join('; ')}`)
+  if (violations.length === 0) return assertCpuAllocation(cpu)
+  if (limits.unverified && cpu <= MAX_CPU_PER_BOX) {
+    throw new ServiceUnavailableException({
+      message: 'Could not verify subscription Box limits',
+      code: 'upstream_unavailable',
+    })
   }
+  throw invalidBoxSize(violations)
 }
 
 /**
@@ -76,8 +89,6 @@ export function assertWithinKernelLimits(cpu: number, memoryGb: number, diskGb: 
   if (diskGb > MAX_DISK_PER_BOX_GB) {
     violations.push(`disk ${diskGb}GB exceeds the platform limit of ${MAX_DISK_PER_BOX_GB}GB`)
   }
-  if (violations.length > 0) {
-    throw new PerBoxResourceLimitExceededError(`Requested resources exceed per-box limits: ${violations.join('; ')}`)
-  }
+  if (violations.length > 0) throw invalidBoxSize(violations)
   assertCpuAllocation(cpu)
 }

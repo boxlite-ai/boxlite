@@ -19,6 +19,11 @@ name = "boxlite"
 path = "src/lib.rs"
 crate-type = ["rlib"]
 
+[[example]]
+name = "native_dind_worker"
+path = "tests/native_dind/worker.rs"
+required-features = ["native"]
+
 [features]
 default = ["embedded-runtime", "krunfw", "e2fsprogs", "bubblewrap"]
 gvproxy = ["dep:libgvproxy-sys"]                             # Shim-side libgvproxy CGO shared library

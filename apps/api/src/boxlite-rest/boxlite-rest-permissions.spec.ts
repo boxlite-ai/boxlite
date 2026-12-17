@@ -131,7 +131,10 @@ describe('execution inventory authorization', () => {
   })
 
   it('refuses a key whose user no longer belongs to the organization', async () => {
-    await expect(inventoryGuard(false).canActivate(inventoryContext(memberKey))).resolves.toBe(false)
+    await expect(inventoryGuard(false).canActivate(inventoryContext(memberKey))).rejects.toMatchObject({
+      status: 403,
+      response: { code: 'permission_denied' },
+    })
   })
 
   it('does not let an organization key select a different organization', async () => {

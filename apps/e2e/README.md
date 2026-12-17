@@ -506,6 +506,10 @@ one particular instance name.
 `.github/workflows/e2e-cloud.yml` runs this suite against a deployed stage
 on dispatch or when called by a deployment workflow.
 
+Manual runs fail on test errors and still upload available JUnit reports.
+Only a `dev` release call with `allow_e2e_override` set to `true` and both
+`candidate_id` and `deployment_attempt` set can continue to classify a failure.
+
 | Stage | Target | Selection | Sweep |
 | --- | --- | --- | --- |
 | `dev` | `api.dev.boxlite.ai` | everything | yes |

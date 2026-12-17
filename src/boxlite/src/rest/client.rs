@@ -1066,7 +1066,19 @@ fn map_ws_error(err: tokio_tungstenite::tungstenite::Error) -> BoxliteError {
             // refusal the server names (`invalid_argument` on a 400,
             // `engine_unavailable` on a 503) keeps its class instead of
             // arriving as a server fault or an intermediary's.
-            _ => map_http_body(status, &raw),
+            _ => {
+                if let Some(envelope) = envelope {
+                    return super::error::map_enveloped(status, &envelope);
+                }
+                let reason = status
+                    .canonical_reason()
+                    .unwrap_or("WebSocket upgrade refused");
+                resp.headers()
+                    .get("x-boxlite-error-code")
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|code| super::error::refine_by_code(code, reason))
+                    .unwrap_or_else(|| map_http_body(status, &raw))
+            }
         };
     }
     BoxliteError::Network(format!("WS connect failed: {}", err))
@@ -1574,6 +1586,17 @@ mod tests {
         assert!(
             matches!(map_ws_error(http_reject(403, body)), BoxliteError::InsufficientBalance(msg) if msg == "Insufficient balance. Top up your organization to continue.")
         );
+        for partial in [None, Some(b"{\"code\":".to_vec())] {
+            let refusal = tokio_tungstenite::tungstenite::http::Response::builder()
+                .status(503)
+                .header("X-BoxLite-Error-Code", "engine_unavailable")
+                .body(partial)
+                .unwrap();
+            assert!(matches!(
+                map_ws_error(TgErr::Http(refusal)),
+                BoxliteError::Engine(_)
+            ));
+        }
         let without_body = TgErr::Http(
             tokio_tungstenite::tungstenite::http::Response::builder()
                 .status(403)
