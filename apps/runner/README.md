@@ -1543,6 +1543,11 @@ command reports its exit code, and a tunnel request cannot restart a stopped Box
 Use `make test:apps:runner GOTEST_FILTER='-shuffle=on'` to check test isolation.
 To replay a failure, replace `on` with the seed printed after `-test.shuffle`.
 
+Even an empty local inventory requires virtualization. Linux x64 CI runs
+the inventory, service health and heartbeat tests after granting KVM access.
+That step requires a working runtime. On hosts without virtualization, the
+tests skip only when the SDK reports `ErrUnsupported` during setup.
+
 Lifecycle test clients use test-owned temporary homes for checkpoint state.
 Shared fixtures allocate `t.TempDir()`; standalone runtime probes use a separate
 temporary home from clients whose persistence is under test.

@@ -16,7 +16,7 @@ import (
 	"testing/synctest"
 	"time"
 
-	blclient "github.com/boxlite-ai/runner/pkg/boxlite"
+	"github.com/boxlite-ai/runner/internal/testutil"
 	"github.com/shirou/gopsutil/v4/disk"
 	"github.com/shirou/gopsutil/v4/mem"
 )
@@ -102,10 +102,7 @@ func TestCollectStopsRetryingWhenParentExpires(t *testing.T) {
 }
 
 func TestEmptyInventoryClearsPreviousAllocation(t *testing.T) {
-	client, err := blclient.NewClient(t.Context(), blclient.ClientConfig{HomeDir: t.TempDir(), Logger: quietLogger()})
-	if err != nil {
-		t.Fatal(err)
-	}
+	client := testutil.NewLocalClient(t)
 	defer client.Close()
 	c := NewCollector(CollectorConfig{Logger: quietLogger(), Boxlite: client, AllocatedResourcesSnapshotInterval: time.Millisecond})
 	c.allocatedCPU, c.allocatedMemoryGiB, c.startedBoxCount = 4, 1.5, 2
@@ -132,10 +129,7 @@ func TestEmptyInventoryClearsPreviousAllocation(t *testing.T) {
 }
 
 func TestCollectorKeepsLastAllocationWhenRuntimeCloses(t *testing.T) {
-	client, err := blclient.NewClient(t.Context(), blclient.ClientConfig{HomeDir: t.TempDir(), Logger: quietLogger()})
-	if err != nil {
-		t.Fatal(err)
-	}
+	client := testutil.NewLocalClient(t)
 	if err := client.Close(); err != nil {
 		t.Fatal(err)
 	}

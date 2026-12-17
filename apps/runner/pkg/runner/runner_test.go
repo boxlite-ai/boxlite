@@ -7,7 +7,7 @@ import (
 	"log/slog"
 	"testing"
 
-	blclient "github.com/boxlite-ai/runner/pkg/boxlite"
+	"github.com/boxlite-ai/runner/internal/testutil"
 	"github.com/boxlite-ai/runner/pkg/services"
 )
 
@@ -32,10 +32,7 @@ func TestGetInstanceRejectsReconfiguration(t *testing.T) {
 }
 
 func TestInspectRunnerServicesTracksRuntimeHealth(t *testing.T) {
-	client, err := blclient.NewClient(t.Context(), blclient.ClientConfig{HomeDir: t.TempDir()})
-	if err != nil {
-		t.Fatal(err)
-	}
+	client := testutil.NewLocalClient(t)
 	r := Runner{Boxlite: client, Logger: slog.New(slog.DiscardHandler)}
 	info := r.InspectRunnerServices(t.Context())
 	if err := client.Close(); err != nil {

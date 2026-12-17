@@ -14,7 +14,7 @@ import (
 
 	api "github.com/boxlite-ai/boxlite/libs/api-client-go"
 	"github.com/boxlite-ai/runner/internal/metrics"
-	blclient "github.com/boxlite-ai/runner/pkg/boxlite"
+	"github.com/boxlite-ai/runner/internal/testutil"
 )
 
 type heartbeatTransport func(*http.Request) (*http.Response, error)
@@ -22,15 +22,11 @@ type heartbeatTransport func(*http.Request) (*http.Response, error)
 func (f heartbeatTransport) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
 
 func TestHeartbeatIncludesMetricsForHealthyRuntime(t *testing.T) {
-	home := t.TempDir()
-	client, err := blclient.NewClient(t.Context(), blclient.ClientConfig{HomeDir: home})
-	if err != nil {
-		t.Fatal(err)
-	}
+	client := testutil.NewLocalClient(t)
 	defer client.Close()
 	log := slog.New(slog.DiscardHandler)
 	collector := metrics.NewCollector(metrics.CollectorConfig{
-		Logger: log, Boxlite: client, BoxliteHomeDir: home, WindowSize: 1,
+		Logger: log, Boxlite: client, BoxliteHomeDir: client.HomeDir(), WindowSize: 1,
 		CPUUsageSnapshotInterval: time.Second, AllocatedResourcesSnapshotInterval: time.Minute,
 	})
 	// Prime the CPU ring on virtual time. Ping starts a long-lived native
@@ -65,10 +61,7 @@ func TestHeartbeatIncludesMetricsForHealthyRuntime(t *testing.T) {
 }
 
 func TestHeartbeatReportsRuntimeFailureWithoutMetricsAndRetries(t *testing.T) {
-	client, err := blclient.NewClient(t.Context(), blclient.ClientConfig{HomeDir: t.TempDir()})
-	if err != nil {
-		t.Fatal(err)
-	}
+	client := testutil.NewLocalClient(t)
 	if err := client.Close(); err != nil {
 		t.Fatal(err)
 	}

@@ -7,15 +7,12 @@ import (
 	"log/slog"
 	"testing"
 
-	blclient "github.com/boxlite-ai/runner/pkg/boxlite"
+	"github.com/boxlite-ai/runner/internal/testutil"
 	"github.com/boxlite-ai/runner/pkg/models/enums"
 )
 
 func TestGetBoxInfoDistinguishesMissingBoxFromUnavailableRuntime(t *testing.T) {
-	client, err := blclient.NewClient(t.Context(), blclient.ClientConfig{HomeDir: t.TempDir()})
-	if err != nil {
-		t.Fatal(err)
-	}
+	client := testutil.NewLocalClient(t)
 	s := NewBoxService(slog.New(slog.DiscardHandler), client)
 	info, err := s.GetBoxInfo(t.Context(), "missing")
 	if closeErr := client.Close(); closeErr != nil {
