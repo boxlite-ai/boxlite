@@ -1068,11 +1068,56 @@ describe('Custom domains setup', () => {
     expect(api.advanceCustomDomain).not.toHaveBeenCalled()
   })
 
+  it('confirms deletion of the selected row next to Copy without opening setup', async () => {
+    const other = { ...domain, hostname: 'other.example.com', id: 'config-2' }
+    response = { ...response, domains: [domain, other], used: 2, remaining: 8 }
+    await render()
+    const label = 'Delete other.example.com'
+    expect(button('Copy other.example.com').nextElementSibling?.getAttribute('aria-label')).toBe(label)
+    await click(label)
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain('Delete other.example.com?')
+    await click('Keep domain')
+    expect(document.querySelector('[role="dialog"]')).toBeNull()
+    expect(api.deleteCustomDomain).not.toHaveBeenCalled()
+
+    await click(label)
+    response = { ...response, domains: [domain], used: 1, remaining: 9 }
+    await click('Confirm deletion')
+    expect(api.deleteCustomDomain).toHaveBeenCalledWith('org-1', other.id)
+    expect(document.querySelector('[role="dialog"]')).toBeNull()
+    expect(button(label)).toBeUndefined()
+    expect(button('Delete app.example.com')).toBeDefined()
+  })
+
+  it('distinguishes a replaced configuration from the live one with the same hostname', async () => {
+    const replaced = { ...domain, id: 'old', phase: 'superseded' as const, ready: false }
+    response.domains = [replaced, domain]
+    held = [{ hostname: domain.hostname, url: 'https://app.example.com', target: { type: 'app', app: 'shop' } }]
+    await render()
+    await click('Manage app.example.com')
+    await click('Delete configuration')
+    expect(document.querySelector('[role="dialog"]')?.textContent).not.toContain('Remove its DNS records')
+    await click('Keep domain')
+    await click('Close')
+
+    const label = 'Delete replaced configuration for app.example.com'
+    expect(button(label).closest('tr')?.textContent).toContain('Replaced')
+    expect(button(label).closest('tr')?.textContent).not.toContain('shop')
+    expect(button('Delete app.example.com').closest('tr')?.textContent).toContain('shop')
+    await click(label)
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain('Keep the current DNS records')
+    await click('Confirm deletion')
+    expect(api.deleteCustomDomain).toHaveBeenCalledWith('org-1', replaced.id)
+    await click('Delete app.example.com')
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain('Access stops')
+  })
+
   it('disables deletion for an App writer viewing a Box binding', async () => {
     held = [
       { hostname: domain.hostname, url: `https://${domain.hostname}`, target: { type: 'box', box: 'box-1', port: 80 } },
     ]
     await render('org-1', true, (target) => target?.type !== 'box')
+    expect(button('Delete app.example.com')).toBeUndefined()
     await click('Manage app.example.com')
     expect(button('Delete configuration').disabled).toBe(true)
   })

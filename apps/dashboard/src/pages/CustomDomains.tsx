@@ -1,8 +1,7 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
 import React, { useEffect, useState } from 'react'
 import { useIsMutating, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { generatePath, Link } from 'react-router-dom'
-import { RoutePath } from '@/enums/RoutePath'
+import { DomainTable, DomainRow } from '@/components/DomainTable'
 import { useApi } from '@/hooks/useApi'
 import { queryKeys } from '@/hooks/queries/queryKeys'
 import { Dialog, DialogDescription, DialogTitle } from '@/components/ui/dialog'
@@ -94,7 +93,7 @@ export default function CustomDomains({
   const api = useApi()
   const client = useQueryClient()
   const key = ['custom-domains', organizationId]
-  const [open, setOpen] = useState(false)
+  const [detailsOpen, setDetailsOpen] = useState(false)
   const [hostname, setHostname] = useState('')
   const [selected, setSelected] = useState<string | null>(null)
   const [deleting, setDeleting] = useState<string | null>(null)
@@ -104,7 +103,8 @@ export default function CustomDomains({
     pendingMutations === 0 &&
     !!data?.enabled &&
     data.domains.some(
-      (item) => !item.ready && item.phase !== 'superseded' && (!open || (item.id === selected && item.confirmed)),
+      (item) =>
+        !item.ready && item.phase !== 'superseded' && (!detailsOpen || (item.id === selected && item.confirmed)),
     )
   const query = useQuery({
     queryKey: key,
@@ -191,24 +191,28 @@ export default function CustomDomains({
   const domain =
     data?.domains.find((value) => value.id === selected) ?? (create.data?.id === selected ? create.data : undefined)
   const canSubmitHostname = canSetup && (!!domain || data.remaining > 0)
-  const canRemove =
-    domain &&
-    canDelete(
-      domain.phase === 'superseded' ? null : (held.find((item) => item.hostname === domain.hostname)?.target ?? null),
-    )
+  const targetFor = (item: CustomDomain) =>
+    item.phase === 'superseded' ? null : (held.find((value) => value.hostname === item.hostname)?.target ?? null)
+  const canRemove = domain && canDelete(targetFor(domain))
+  const confirmingDelete = !!domain && deleting === domain.id
+  const replaced = domain?.phase === 'superseded'
+  const deleteTitle = replaced ? `Delete replaced configuration for ${domain.hostname}?` : `Delete ${domain?.hostname}?`
+  const deleteWarning = replaced
+    ? 'Only this replaced configuration will be removed. Keep the current DNS records.'
+    : 'Access stops and ownership is released. Remove its DNS records afterward.'
   const waitingForRecords =
     !!domain &&
     preparing?.organizationId === organizationId &&
     preparing.id === domain.id &&
     needsDnsPreparation(domain)
   useEffect(() => {
-    if (!waitingForRecords || !open || !canSetup || !domain || action.isPending || create.isPending) return
+    if (!waitingForRecords || !detailsOpen || !canSetup || !domain || action.isPending || create.isPending) return
     const timer = window.setTimeout(
       () => action.mutate({ type: 'prepare', id: domain.id }),
       Math.max(3, domain.retryAfter || 3) * 1000,
     )
     return () => window.clearTimeout(timer)
-  }, [waitingForRecords, open, canSetup, domain, action.isPending, create.isPending, action.mutate])
+  }, [waitingForRecords, detailsOpen, canSetup, domain, action.isPending, create.isPending, action.mutate])
   const showHostnameForm =
     !domain || (!domain.confirmed && !domain.ready && domain.phase !== 'superseded' && domain.dnsRecords.length < 3)
   const formHostname = domain?.hostname ?? hostname
@@ -244,7 +248,7 @@ export default function CustomDomains({
                   ? 'Certificate submission is not yet confirmed. Return later to check progress.'
                   : 'The certificate request has not been submitted. Return later to check progress.'
           toast.success('DNS verification passed.', { description })
-          setOpen(false)
+          setDetailsOpen(false)
         },
       },
     )
@@ -275,7 +279,7 @@ export default function CustomDomains({
             create.reset()
             action.reset()
             setDeleting(null)
-            setOpen(true)
+            setDetailsOpen(true)
           }}
         >
           <Plus className="size-3.5" /> Add custom domain
@@ -305,116 +309,76 @@ export default function CustomDomains({
       )}
       {data && data.domains.length > 0 && (
         <div className="resource-content scroll-edge mt-[14px]">
-          <table className="resource-table w-full min-w-[640px] table-fixed text-left font-sans text-body">
-            <colgroup>
-              <col className="w-[36%]" />
-              <col className="w-[16%]" />
-              <col className="w-[26%]" />
-              <col className="w-[10%]" />
-              <col className="w-[12%]" />
-            </colgroup>
-            <thead className="border-b border-border text-meta text-muted-foreground">
-              <tr>
-                {['Domain', 'Target type', 'Associated with', 'Port', 'Actions'].map((label) => (
-                  <th
-                    key={label}
-                    scope="col"
-                    className={`h-11 px-4 py-3 font-medium ${label === 'Actions' ? 'text-right' : ''}`}
-                  >
-                    {label}
-                  </th>
-                ))}
-              </tr>
-            </thead>
-            <tbody>
-              {data.domains.map((item) => {
-                const target = held.find((value) => value.hostname === item.hostname)?.target
-                return (
-                  <tr
-                    key={item.id}
-                    className="border-b border-border/60 transition-colors hover:bg-accent/40 focus-within:bg-accent/40"
-                  >
-                    <td className="px-4 py-3">
-                      <button
-                        type="button"
-                        aria-label={`Manage ${item.hostname}`}
-                        className="flex w-full min-w-0 items-center gap-3 text-left hover:text-brand focus-visible:outline focus-visible:outline-2 focus-visible:outline-brand"
-                        onClick={() => {
-                          setSelected(item.id)
+          <DomainTable>
+            {data.domains.map((item) => {
+              const target = targetFor(item)
+              return (
+                <DomainRow
+                  key={item.id}
+                  hostname={item.hostname}
+                  target={target}
+                  replaced={item.phase === 'superseded'}
+                  onDelete={
+                    canDelete(target)
+                      ? () => {
                           action.reset()
-                          setDeleting(null)
-                          setOpen(true)
-                          if (item.confirmed && !item.ready && item.phase !== 'superseded') void query.refetch()
-                        }}
-                      >
-                        <ResourceIdentity icon={<DomainResourceIcon bound={Boolean(target)} />}>
-                          <span className="resource-name font-semibold" title={item.hostname}>
-                            <TechnicalText value={item.hostname} kind="hostname" />
-                          </span>
-                        </ResourceIdentity>
-                      </button>
-                    </td>
-                    <td className="px-4 py-3 text-muted-foreground">
-                      {target ? (target.type === 'box' ? 'Box' : 'App') : 'Unbound'}
-                    </td>
-                    <td className="truncate px-4 py-3 font-mono text-muted-foreground">
-                      {target?.type === 'box' ? (
-                        <Link
-                          to={generatePath(RoutePath.BOX_DETAILS, { boxId: encodeURIComponent(target.box) })}
-                          className="text-foreground underline underline-offset-4 hover:text-brand focus-visible:outline focus-visible:outline-2 focus-visible:outline-brand"
-                        >
-                          {target.box}
-                        </Link>
-                      ) : (
-                        (target?.app ?? '—')
-                      )}
-                    </td>
-                    <td className="px-4 py-3 font-mono tabular-nums text-muted-foreground">
-                      {target?.type === 'box' ? target.port : '—'}
-                    </td>
-                    <td className="px-4 py-3 text-right">
-                      <AsciiButton
-                        variant="quiet"
-                        size="icon"
-                        aria-label={`Copy ${item.hostname}`}
-                        title="Copy domain"
-                        onClick={async () => {
-                          if (await copyToClipboard(item.hostname)) toast.success('Domain copied')
-                          else toast.error('Could not copy domain. Select the hostname and copy it manually.')
-                        }}
-                      >
-                        <Copy className="size-3.5" />
-                      </AsciiButton>
-                    </td>
-                  </tr>
-                )
-              })}
-            </tbody>
-          </table>
+                          setSelected(item.id)
+                          setDeleting(item.id)
+                        }
+                      : undefined
+                  }
+                >
+                  <button
+                    type="button"
+                    aria-label={`Manage ${item.hostname}`}
+                    className="flex w-full min-w-0 items-center gap-3 text-left hover:text-brand focus-visible:outline focus-visible:outline-2 focus-visible:outline-brand"
+                    onClick={() => {
+                      setSelected(item.id)
+                      action.reset()
+                      setDeleting(null)
+                      setDetailsOpen(true)
+                      if (item.confirmed && !item.ready && item.phase !== 'superseded') void query.refetch()
+                    }}
+                  >
+                    <ResourceIdentity icon={<DomainResourceIcon bound={Boolean(target)} />}>
+                      <span className="resource-name font-semibold" title={item.hostname}>
+                        <TechnicalText value={item.hostname} kind="hostname" />
+                      </span>
+                    </ResourceIdentity>
+                  </button>
+                </DomainRow>
+              )
+            })}
+          </DomainTable>
         </div>
       )}
       <Dialog
-        open={open}
+        open={detailsOpen || confirmingDelete}
         onOpenChange={(next) => {
           if (!busy) {
-            setOpen(next)
+            setDetailsOpen(next)
+            if (!next) setDeleting(null)
           }
         }}
       >
         <FormDialogContent
-          className={showHostnameForm ? 'sm:max-w-[480px]' : 'sm:max-w-[680px]'}
+          className={!detailsOpen || showHostnameForm ? 'sm:max-w-[480px]' : 'sm:max-w-[680px]'}
           showCloseButton={!busy}
         >
           <FormDialogHeader>
-            <DialogTitle className="break-all">{domain?.hostname ?? 'Add custom domain'}</DialogTitle>
+            <DialogTitle className="break-all">
+              {!detailsOpen && confirmingDelete ? deleteTitle : (domain?.hostname ?? 'Add custom domain')}
+            </DialogTitle>
             <DialogDescription className="mt-2 text-body leading-relaxed">
-              {showHostnameForm
-                ? 'Use a subdomain you own, such as app.example.com. BoxLite manages HTTPS.'
-                : 'Manage DNS and HTTPS for this domain.'}
+              {!detailsOpen
+                ? deleteWarning
+                : showHostnameForm
+                  ? 'Use a subdomain you own, such as app.example.com. BoxLite manages HTTPS.'
+                  : 'Manage DNS and HTTPS for this domain.'}
             </DialogDescription>
           </FormDialogHeader>
-          <FormDialogBody className="space-y-5">
-            {showHostnameForm ? (
+          <FormDialogBody className="space-y-5" hidden={!detailsOpen && !action.isError}>
+            {!detailsOpen ? null : showHostnameForm ? (
               <form
                 id="custom-domain-create"
                 className="space-y-4"
@@ -585,9 +549,9 @@ export default function CustomDomains({
                 </details>
               </>
             )}
-            {domain && deleting === domain.id && (
+            {detailsOpen && confirmingDelete && (
               <p role="alert" className="border-l-2 border-destructive pl-3 leading-relaxed">
-                Delete {domain.hostname}? Access stops and ownership is released. Remove its DNS records afterward.
+                {deleteTitle} {deleteWarning}
               </p>
             )}
             {action.isError && (
@@ -599,7 +563,7 @@ export default function CustomDomains({
             )}
           </FormDialogBody>
           <FormDialogFooter className="flex-wrap">
-            {domain && deleting === domain.id ? (
+            {confirmingDelete ? (
               <>
                 <AsciiButton disabled={busy} onClick={() => setDeleting(null)}>
                   Keep domain
@@ -620,7 +584,7 @@ export default function CustomDomains({
                     Delete
                   </AsciiButton>
                 )}
-                <AsciiButton disabled={busy} onClick={() => setOpen(false)}>
+                <AsciiButton disabled={busy} onClick={() => setDetailsOpen(false)}>
                   Cancel
                 </AsciiButton>
                 <AsciiButton

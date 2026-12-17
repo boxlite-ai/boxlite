@@ -1032,7 +1032,11 @@ At capacity, open an existing draft to finish setup. Deleting a bound custom
 domain requires write access to its target.
 
 Both tabs use underline navigation and the same Domain, Target type, Associated with, Port and Actions columns.
-Actions copies the hostname. Select a custom hostname to view DNS/HTTPS status, retry configuration or delete it.
+In both tabs, **Actions** places the trash icon to the right of Copy when you have permission to delete the domain.
+Select the trash icon to review the hostname, then choose **Keep domain** or **Confirm deletion**.
+
+Select a custom hostname to view DNS/HTTPS status, retry configuration or delete it.
+If a hostname appears twice, **Replaced** marks the old configuration. Deleting that row leaves the current binding and DNS records in place.
 
 Bind and unbind Box targets through the CLI or SDK.
 

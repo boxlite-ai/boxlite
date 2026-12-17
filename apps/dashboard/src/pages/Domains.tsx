@@ -19,19 +19,16 @@ import {
 } from '@/components/ui/form-dialog'
 import { AsciiButton } from '@/components/ascii'
 import { Dialog, DialogDescription, DialogTitle } from '@/components/ui/dialog'
-import { Copy, Globe, Plus, Trash2 } from '@/components/ui/icon'
+import { Globe, Plus } from '@/components/ui/icon'
 import { Input } from '@/components/ui/input'
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs'
-import { RoutePath } from '@/enums/RoutePath'
+import { DomainTable, DomainRow } from '@/components/DomainTable'
 import { queryKeys } from '@/hooks/queries/queryKeys'
 import { useApi } from '@/hooks/useApi'
 import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
-import { copyToClipboard } from '@/lib/copy-text'
-import { cn } from '@/lib/utils'
 import { OrganizationRolePermissionsEnum } from '@boxlite-ai/api-client'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import React, { useState } from 'react'
-import { generatePath, Link } from 'react-router-dom'
 import { toast } from 'sonner'
 import { recordConsoleTabSelection } from '@/hooks/useConsoleAnalytics'
 import { usePageTitle } from '@/hooks/usePageTitle'
@@ -190,112 +187,30 @@ function OrganizationDomains({
                   />
                 ) : (
                   <div className="resource-content">
-                    <table
-                      className={cn(
-                        'resource-table w-full table-fixed text-left font-sans text-body sm:min-w-[640px]',
-                        rows.length === 0 && 'hidden',
-                      )}
-                    >
-                      <colgroup className="max-sm:hidden">
-                        <col className="w-[32%]" />
-                        <col className="w-[16%]" />
-                        <col className="w-[26%]" />
-                        <col className="w-[10%]" />
-                        <col className="w-[16%]" />
-                      </colgroup>
-                      <thead className="border-b border-border text-meta text-muted-foreground">
-                        <tr className="max-sm:flex max-sm:justify-between">
-                          {['Domain', 'Target type', 'Associated with', 'Port', 'Actions'].map((column) => (
-                            <th
-                              key={column}
-                              scope="col"
-                              className={cn(
-                                'h-11 px-4 py-3 font-medium',
-                                column === 'Actions' ? 'text-right' : column !== 'Domain' && 'max-sm:sr-only',
-                              )}
-                            >
-                              {column}
-                            </th>
-                          ))}
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {rows.map((domain) => (
-                          <tr
-                            key={domain.hostname}
-                            className="border-b border-border/60 transition-colors hover:bg-accent/40 focus-within:bg-accent/40 max-sm:grid max-sm:min-h-16 max-sm:grid-cols-[auto_minmax(0,1fr)_auto_auto] max-sm:items-center max-sm:gap-x-2 max-sm:gap-y-1 max-sm:px-4 max-sm:py-3 max-sm:[&>td]:p-0"
-                          >
-                            <td className="px-4 py-3 font-semibold text-foreground max-sm:col-span-3 max-sm:min-w-0">
-                              <ResourceIdentity icon={<DomainResourceIcon bound={Boolean(domain.target)} />}>
-                                <span className="resource-name" title={domain.hostname}>
-                                  <TechnicalText value={domain.hostname} kind="hostname" />
-                                </span>
-                              </ResourceIdentity>
-                            </td>
-                            <td className="px-4 py-3 text-muted-foreground">
-                              {domain.target ? (domain.target.type === 'box' ? 'Box' : 'App') : 'Unbound'}
-                            </td>
-                            <td
-                              className={cn(
-                                'truncate px-4 py-3 font-mono text-muted-foreground',
-                                !domain.target && 'max-sm:hidden',
-                              )}
-                            >
-                              {domain.target?.type === 'box' ? (
-                                <Link
-                                  to={generatePath(RoutePath.BOX_DETAILS, {
-                                    boxId: encodeURIComponent(domain.target.box),
-                                  })}
-                                  className="text-foreground underline underline-offset-4 hover:text-brand focus-visible:outline focus-visible:outline-2 focus-visible:outline-brand"
-                                >
-                                  {domain.target.box}
-                                </Link>
-                              ) : domain.target?.type === 'app' ? (
-                                `${domain.target.app}${domain.target.environment ? ` · ${domain.target.environment}` : ''}`
-                              ) : (
-                                '—'
-                              )}
-                            </td>
-                            <td
-                              className={cn(
-                                'px-4 py-3 font-mono tabular-nums text-muted-foreground',
-                                domain.target?.type !== 'box' && 'max-sm:hidden',
-                              )}
-                            >
-                              {domain.target?.type === 'box' ? domain.target.port : '—'}
-                            </td>
-                            <td className="whitespace-nowrap px-2 py-3 text-right max-sm:col-start-4 max-sm:row-span-2 max-sm:row-start-1">
-                              <AsciiButton
-                                variant="quiet"
-                                size="icon"
-                                aria-label={`Copy ${domain.hostname}`}
-                                title="Copy domain"
-                                onClick={async () => {
-                                  if (await copyToClipboard(domain.hostname)) toast.success('Domain copied')
-                                  else toast.error('Could not copy domain. Select the hostname and copy it manually.')
-                                }}
-                              >
-                                <Copy className="size-3.5" />
-                              </AsciiButton>
-                              {canDelete(domain.target) && (
-                                <AsciiButton
-                                  variant="danger"
-                                  size="icon"
-                                  aria-label={`Delete ${domain.hostname}`}
-                                  title="Delete domain"
-                                  onClick={() => {
-                                    remove.reset()
-                                    setDeleting(domain.hostname)
-                                  }}
-                                >
-                                  <Trash2 className="size-3.5" />
-                                </AsciiButton>
-                              )}
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
+                    <DomainTable hidden={rows.length === 0}>
+                      {rows.map((domain) => (
+                        <DomainRow
+                          key={domain.hostname}
+                          hostname={domain.hostname}
+                          target={domain.target}
+                          showAppEnvironment
+                          onDelete={
+                            canDelete(domain.target)
+                              ? () => {
+                                  remove.reset()
+                                  setDeleting(domain.hostname)
+                                }
+                              : undefined
+                          }
+                        >
+                          <ResourceIdentity icon={<DomainResourceIcon bound={Boolean(domain.target)} />}>
+                            <span className="resource-name" title={domain.hostname}>
+                              <TechnicalText value={domain.hostname} kind="hostname" />
+                            </span>
+                          </ResourceIdentity>
+                        </DomainRow>
+                      ))}
+                    </DomainTable>
                     {rows.length === 0 && (
                       <ResourceFilterEmptyState
                         title={`No domain matches “${filter.trim()}”`}
