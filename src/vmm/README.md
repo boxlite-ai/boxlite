@@ -965,11 +965,12 @@ virtio-console, virtio-net and virtio-vsock pause/export/resume/restore E2E test
 
 On Linux x86 KVM the boot count sets the upper bound on grants.
 A four-CPU guest can shrink to two and expand back to four.
-The guest must offline the highest CPUs before the host retires their workers.
-When growing, grant CPUs on the host before bringing them online in the guest.
 
 Use `VmControl::set_online_vcpus(n)` on a running VM to grant exactly CPU IDs
 below `n`. An ungranted vCPU keeps its KVM descriptor while it has no worker.
+
+For growth, grant first, then promptly call `Guest.SetOnlineCpus`.
+For shrink, wait for guest confirmation before revoking host workers.
 
 During startup, resize returns `VcpuResizeBusy` until `Lifecycle` completes
 startup. Once running, the driver handles a resize and any rollback in one
@@ -1037,6 +1038,10 @@ failure triggered shutdown, `Vm::run()` reports it after the workers exit.
 If joining a retiring worker, detaching its vCPU or reading its execution
 state fails, the resize returns `VcpuResizeUnsettled`. The VM rejects
 further resizes, but the remaining workers can still pause.
+
+A guest write that outlives its RPC deadline keeps the resize permit, so a
+concurrent call returns `UNAVAILABLE`. Retry the same guest target and
+confirm its result before revoking host grants.
 
 ## Long-mode entry
 
