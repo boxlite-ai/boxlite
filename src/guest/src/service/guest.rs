@@ -184,10 +184,11 @@ impl GuestService for GuestServer {
                 error!(%error, "SSH sessions did not quiesce; continuing guest teardown");
             });
 
-            // Step 1: Gracefully shutdown all running executions
+            // Step 1: Gracefully stop all running executions (defer drain release
+            // until after container shutdown and filesystem sync).
             info!("Stopping running executions...");
             registry
-                .shutdown_all(crate::service::exec::registry::SHUTDOWN_TIMEOUT_MS)
+                .stop_all_processes(crate::service::exec::registry::SHUTDOWN_TIMEOUT_MS)
                 .await;
 
             // Step 2: Gracefully shutdown all containers
@@ -260,6 +261,9 @@ impl GuestService for GuestServer {
                 nix::libc::sync();
             }
 
+            // Step 4: Release any remaining exec drains (now that container teardown
+            // closed PID-namespace descendants) and complete the log handoff.
+            registry.release_remaining_states().await;
             registry.logs.finish().await;
 
             // Report the degraded quiesce only now that containers are stopped,

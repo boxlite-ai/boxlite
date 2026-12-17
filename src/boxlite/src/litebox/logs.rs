@@ -26,8 +26,10 @@ const DRAIN_ACK_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 
 struct QueueState {
     items: VecDeque<BoxliteResult<LogEvent>>,
+    dropped_control_frames: u64,
     receiver_closed: bool,
     sender_closed: bool,
+    clean_close: bool,
 }
 
 struct QueueInner {
@@ -49,8 +51,10 @@ pub(crate) fn channel() -> (LogSender, RuntimeLogs) {
     let inner = Arc::new(QueueInner {
         state: Mutex::new(QueueState {
             items: VecDeque::with_capacity(HOST_QUEUE_CAPACITY),
+            dropped_control_frames: 0,
             receiver_closed: false,
             sender_closed: false,
+            clean_close: false,
         }),
         item_ready: Notify::new(),
         receiver_gone: Notify::new(),
@@ -69,6 +73,12 @@ impl RuntimeLogs {
         loop {
             {
                 let mut state = self.inner.state.lock();
+                if state.dropped_control_frames > 0 {
+                    let dropped = std::mem::take(&mut state.dropped_control_frames);
+                    return Some(Err(BoxliteError::Internal(format!(
+                        "runtime log host queue dropped {dropped} control frames"
+                    ))));
+                }
                 if let Some(item) = state.items.pop_front() {
                     return Some(item);
                 }
@@ -105,7 +115,13 @@ impl LogSender {
         }
     }
 
+    pub(crate) fn mark_clean_close(&self) {
+        self.inner.state.lock().clean_close = true;
+    }
+
     /// Enqueue without blocking gRPC reads, dropping the oldest data frame when full.
+    /// If non-data control frames exceed the hard cap, evict the oldest non-error frame
+    /// and record the loss so the next `recv()` surfaces an incomplete-collection error.
     fn push(&self, item: BoxliteResult<LogEvent>) -> bool {
         let mut state = self.inner.state.lock();
         if state.receiver_closed {
@@ -117,7 +133,17 @@ impl LogSender {
             } else if is_droppable_data(&item) {
                 return true;
             } else if state.items.len() >= HOST_QUEUE_HARD_LIMIT {
-                state.items.pop_front();
+                if let Some(idx) = state.items.iter().position(Result::is_ok) {
+                    state.items.remove(idx);
+                    state.dropped_control_frames = state.dropped_control_frames.saturating_add(1);
+                } else if item.is_ok() {
+                    state.dropped_control_frames = state.dropped_control_frames.saturating_add(1);
+                    drop(state);
+                    self.inner.item_ready.notify_one();
+                    return true;
+                } else {
+                    return true;
+                }
             }
         }
         state.items.push_back(item);
@@ -129,7 +155,14 @@ impl LogSender {
 
 impl Drop for LogSender {
     fn drop(&mut self) {
-        self.inner.state.lock().sender_closed = true;
+        let mut state = self.inner.state.lock();
+        if !state.receiver_closed && !state.clean_close && !state.items.iter().any(Result::is_err) {
+            state.items.push_back(Err(BoxliteError::Internal(
+                "runtime log collection ended before drain".into(),
+            )));
+        }
+        state.sender_closed = true;
+        drop(state);
         self.inner.item_ready.notify_one();
     }
 }
@@ -165,14 +198,16 @@ impl LiteBox {
             .map_err(|_| BoxliteError::Unsupported("runtime logs require a local box".into()))?;
         local
             .with_operation(async {
-                if !local.state.read().status.can_start() || local.shutdown_token.is_cancelled() {
+                if !local.can_configure_runtime_logs() {
                     return Err(BoxliteError::InvalidState(
                         "configure runtime logs before boot on a fresh handle".into(),
                     ));
                 }
                 let mut pending = local.pending_logs.lock();
                 if !runtime_logs_enabled {
-                    *pending = None;
+                    if let Some(sender) = pending.take() {
+                        sender.mark_clean_close();
+                    }
                     return Ok(None);
                 }
                 if pending.as_ref().is_some_and(|sender| !sender.is_closed()) {
@@ -234,6 +269,7 @@ pub(crate) async fn subscribe(session: &GuestSession, tx: LogSender) {
                     let _ = requests.send(LogRequest { acknowledge: true }).await;
                     // Keep the request stream alive until the peer consumes the ACK.
                     let _ = tokio::time::timeout(DRAIN_ACK_WAIT_TIMEOUT, stream.message()).await;
+                    tx.mark_clean_close();
                     return;
                 }
                 Ok(Some(frame)) => {

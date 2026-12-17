@@ -996,7 +996,7 @@ The stream omits argument and environment metadata. Treat output as sensitive.
 - When output capture succeeds, each open stream ends with an empty frame carrying `total_bytes`. Check this value even when no data arrived; if `Exit.output_failed` is set, treat missing totals as incomplete.
 - `Exit` reports shell status, elapsed milliseconds and read failure. `Skipped` counts executions omitted at the concurrent reader limit.
 
-Each cursor reads the existing 1 MiB execution ring and feeds a bounded drop-oldest local queue, so a stalled consumer can lose old data frames without blocking shutdown or losing exit records.
+Each cursor reads the existing 1 MiB execution ring and feeds a shared bounded drop-oldest local queue (64-frame soft cap for data frames, 256-frame hard cap for control frames). A noisy execution or stalled consumer can lose old data frames without blocking shutdown; if control or exit frames exceed the hard cap, the next `recv()` returns an error reporting the drop count.
 After a process exits, the guest waits up to 500 ms for open inherited pipes to reach EOF before reporting `output_failed = true`, and waits up to two seconds for the host to accept the final frames during shutdown.
 A successful handoff means local queue delivery. Persist data separately if needed.
 

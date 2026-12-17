@@ -561,7 +561,7 @@ impl ExecutionState {
             let _ = task.await;
         }
         output.shutdown_drains().await;
-        if self.shutdown_managed {
+        if self.shutdown_managed && self.exit.has_exited() {
             if let Some(reaper) = crate::reaper::REAPER.get() {
                 reaper.release_slot(&self.exit);
             }

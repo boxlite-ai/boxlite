@@ -156,19 +156,19 @@ async fn shutdown_drains_wakes_log_reader_and_unblocks_finish() {
         }))
     ));
 
-    let ((), drained) = tokio::join!(logs.finish(), async {
-        let ev = tokio::time::timeout(Duration::from_secs(1), stream.next())
-            .await
-            .expect("Drained must arrive promptly")
-            .unwrap()
-            .unwrap()
-            .event;
-        ack_tx
-            .send(Ok(LogRequest { acknowledge: true }))
-            .await
-            .unwrap();
-        ev
-    });
+    let ((), drained) = tokio::time::timeout(Duration::from_millis(500), async {
+        tokio::join!(logs.finish(), async {
+            let ev = stream.next().await.unwrap().unwrap().event;
+            ack_tx
+                .send(Ok(LogRequest { acknowledge: true }))
+                .await
+                .unwrap();
+            assert!(stream.next().await.is_none());
+            ev
+        })
+    })
+    .await
+    .expect("ACK must complete finish without hitting the 2s timeout");
     assert_eq!(drained, Some(Event::Drained(true)));
 }
 
@@ -210,18 +210,18 @@ async fn exited_process_with_inherited_open_pipe_emits_exit_after_grace() {
         }))
     ));
 
-    let ((), drained) = tokio::join!(logs.finish(), async {
-        let ev = tokio::time::timeout(Duration::from_secs(1), stream.next())
-            .await
-            .expect("Drained must arrive after reader exits")
-            .unwrap()
-            .unwrap()
-            .event;
-        ack_tx
-            .send(Ok(LogRequest { acknowledge: true }))
-            .await
-            .unwrap();
-        ev
-    });
+    let ((), drained) = tokio::time::timeout(Duration::from_millis(500), async {
+        tokio::join!(logs.finish(), async {
+            let ev = stream.next().await.unwrap().unwrap().event;
+            ack_tx
+                .send(Ok(LogRequest { acknowledge: true }))
+                .await
+                .unwrap();
+            assert!(stream.next().await.is_none());
+            ev
+        })
+    })
+    .await
+    .expect("ACK must complete finish without hitting the 2s timeout");
     assert_eq!(drained, Some(Event::Drained(true)));
 }

@@ -233,6 +233,7 @@ async fn runtime_logs_slow_reader_observes_loss_without_blocking_exec() {
     let mut position = 0;
     let mut lost = 0;
     let mut tail = Vec::new();
+    let mut saw_total = false;
     loop {
         let frame = next(&mut logs).await;
         if frame.execution_id != *writer.id() {
@@ -241,7 +242,12 @@ async fn runtime_logs_slow_reader_observes_loss_without_blocking_exec() {
         match frame.event.unwrap() {
             LogRecord::Output(event) => {
                 if let Some(LogOutput::Stdout(bytes)) = event.event {
-                    if let Some(offset) = bytes.offset {
+                    if let Some(total) = bytes.total_bytes {
+                        assert!(!saw_total, "stdout end marker must appear once");
+                        assert_eq!(total, 16_777_216 + 5);
+                        assert_eq!(position, total);
+                        saw_total = true;
+                    } else if let Some(offset) = bytes.offset {
                         lost += offset.checked_sub(position).expect("monotone offsets");
                         position = offset + bytes.data.len() as u64;
                         tail.extend(bytes.data);
@@ -249,16 +255,17 @@ async fn runtime_logs_slow_reader_observes_loss_without_blocking_exec() {
                             tail.drain(..tail.len() - 5);
                         }
                     }
-                    if let Some(total) = bytes.total_bytes {
-                        assert_eq!(total, 16_777_216 + 5);
-                        assert_eq!(position, total);
-                    }
                 }
             }
-            LogRecord::Exit(_) => break,
+            LogRecord::Exit(exit) => {
+                assert_eq!(exit.exit_code, 0);
+                assert!(!exit.output_failed);
+                break;
+            }
             _ => {}
         }
     }
+    assert!(saw_total, "stdout end marker must arrive");
     assert!(lost > 0, "lag must be observable through stream offsets");
     assert_eq!(tail, b"tail\n");
     f.teardown().await;

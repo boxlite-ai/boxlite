@@ -334,6 +334,13 @@ impl BoxImpl {
     // OPERATIONS (require LiveState)
     // ========================================================================
 
+    /// Whether this local handle is fresh and eligible to arm runtime logs before boot.
+    pub(super) fn can_configure_runtime_logs(&self) -> bool {
+        self.state.read().status.can_start()
+            && !self.live.initialized()
+            && !self.shutdown_token.is_cancelled()
+    }
+
     /// Start the box (initialize VM).
     ///
     /// For Configured boxes: full pipeline (filesystem, rootfs, spawn, connect, init)
@@ -889,6 +896,9 @@ impl BoxImpl {
 
         let run = BoxRun::from_state(&self.state.read());
         self.shutdown_token.cancel();
+        // Drop any unsubscribed pending receiver so callers blocked on `recv()`
+        // observe an error instead of waiting forever on a stopped handle.
+        self.pending_logs.lock().take();
 
         // Only attempt graceful shutdown for boxes that should have a live
         // shim. Calling live_state() on Configured/Failed would route

@@ -860,15 +860,16 @@ impl ContainerService for GuestServer {
                                     return; // host-driven stop owns VM teardown
                                 }
 
-                                // Drain the execs still running beside init,
-                                // flush disks, then power off. The shim sees the
-                                // VM exit and the host marks the box stopped.
+                                // Stop any execs still running beside init, flush disks,
+                                // then release remaining drains and complete log handoff.
                                 registry
-                                    .shutdown_all(
+                                    .stop_all_processes(
                                         crate::service::exec::registry::SHUTDOWN_TIMEOUT_MS,
                                     )
                                     .await;
                                 unsafe { nix::libc::sync() };
+
+                                registry.release_remaining_states().await;
 
                                 // Keep the existing flush window for attached clients.
                                 tokio::join!(

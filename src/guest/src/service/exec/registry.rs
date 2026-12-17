@@ -602,10 +602,16 @@ impl ExecutionRegistry {
         true
     }
 
-    /// Gracefully shutdown all running executions.
-    ///
-    /// Sends SIGTERM first, waits for exit with timeout, then SIGKILL if needed.
+    /// Gracefully shutdown all running executions and release their resources.
+    #[cfg(test)]
     pub async fn shutdown_all(&self, timeout_ms: u64) {
+        self.stop_all_processes(timeout_ms).await;
+        self.release_remaining_states().await;
+    }
+
+    /// Stop all running managed executions (SIGTERM, bounded wait, then SIGKILL)
+    /// without releasing output drains yet so callers can sync filesystems first.
+    pub async fn stop_all_processes(&self, timeout_ms: u64) {
         self.stop_lifecycle_manager().await;
 
         let mut states_to_wait = Vec::new();
@@ -665,11 +671,10 @@ impl ExecutionRegistry {
                 }
             }
         }
-
-        self.release_remaining_states().await;
     }
 
-    async fn release_remaining_states(&self) {
+    /// Release all remaining managed execution states and abort any open output drains.
+    pub async fn release_remaining_states(&self) {
         let states = {
             let mut inner = self.inner.lock().await;
             std::mem::take(&mut inner.entries)
