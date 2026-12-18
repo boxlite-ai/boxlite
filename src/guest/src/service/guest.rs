@@ -315,7 +315,7 @@ impl GuestService for GuestServer {
         &self,
         request: Request<SyncClockRequest>,
     ) -> Result<Response<SyncClockResponse>, Status> {
-        if !self.allow_clock_sync {
+        if !self.host_vsock {
             return Err(Status::permission_denied("clock sync requires host vsock"));
         }
         let ts = match sync_clock_timespec(request.into_inner()) {
@@ -347,6 +347,29 @@ impl GuestService for GuestServer {
             "Guest system clock set to host UTC"
         );
         Ok(Response::new(SyncClockResponse {}))
+    }
+
+    async fn memory_observation(
+        &self,
+        request: Request<boxlite_shared::MemoryObservationRequest>,
+    ) -> Result<Response<boxlite_shared::MemoryObservationResponse>, Status> {
+        if !self.host_vsock {
+            return Err(Status::permission_denied(
+                "memory observation requires host vsock",
+            ));
+        }
+        if request.into_inner().qualify && !supports_memory_observation() {
+            return Err(Status::failed_precondition(
+                "online memory resize requires the qualified BoxLite kernel, a bound virtio-mem driver, 128 MiB blocks and automatic onlining",
+            ));
+        }
+        let managed_bytes = nix::sys::sysinfo::sysinfo()
+            .map_err(|error| Status::internal(error.to_string()))?
+            .ram_total();
+        Ok(Response::new(boxlite_shared::MemoryObservationResponse {
+            version: 1,
+            managed_bytes,
+        }))
     }
 
     async fn resize_filesystem(
@@ -438,6 +461,38 @@ impl SyncClockReject {
             Self::BeforeEpoch => "unix_sec must be after the Unix epoch".into(),
         }
     }
+}
+
+fn supports_memory_observation() -> bool {
+    supports_memory_observation_in(std::path::Path::new("/proc"), std::path::Path::new("/sys"))
+}
+
+fn supports_memory_observation_in(proc_root: &std::path::Path, sys_root: &std::path::Path) -> bool {
+    let release =
+        std::fs::read_to_string(proc_root.join("sys/kernel/osrelease")).unwrap_or_default();
+    let block_size =
+        std::fs::read_to_string(sys_root.join("devices/system/memory/block_size_bytes"))
+            .ok()
+            .and_then(|value| u64::from_str_radix(value.trim(), 16).ok());
+    let auto_online =
+        std::fs::read_to_string(sys_root.join("devices/system/memory/auto_online_blocks"))
+            .unwrap_or_default();
+    let driver_bound =
+        std::fs::read_dir(sys_root.join("bus/virtio/drivers/virtio_mem")).is_ok_and(|entries| {
+            entries.flatten().any(|entry| {
+                entry.file_name().to_str().is_some_and(|name| {
+                    name.strip_prefix("virtio")
+                        .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+                })
+            })
+        });
+    release.trim().split('-').next() == Some("6.12.110")
+        && block_size == Some(128 << 20)
+        && matches!(
+            auto_online.trim(),
+            "online" | "online_movable" | "online_kernel"
+        )
+        && driver_bound
 }
 
 /// Validate a host-supplied UTC instant into a `timespec`.
@@ -752,11 +807,230 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn memory_observation_rejects_a_live_unix_transport() {
+        let root = tempfile::tempdir().unwrap();
+        let socket = root.path().join("guest.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let server = std::sync::Arc::new(GuestServer::new(GuestLayout::with_base(root.path())));
+        assert!(!server.host_vsock);
+        let task = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(boxlite_shared::GuestServer::from_arc(server))
+                .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(listener))
+                .await
+        });
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), async move {
+            let channel = tonic::transport::Endpoint::from_static("http://[::1]:50051")
+                .connect_with_connector(tower::service_fn(move |_| {
+                    let socket = socket.clone();
+                    async move {
+                        tokio::net::UnixStream::connect(socket)
+                            .await
+                            .map(hyper_util::rt::TokioIo::new)
+                    }
+                }))
+                .await
+                .unwrap();
+            let mut guest = boxlite_shared::GuestClient::new(channel);
+            guest.ping(boxlite_shared::PingRequest {}).await.unwrap();
+            guest
+                .memory_observation(boxlite_shared::MemoryObservationRequest { qualify: false })
+                .await
+        })
+        .await;
+        task.abort();
+        assert_eq!(
+            result.unwrap().unwrap_err().code(),
+            tonic::Code::PermissionDenied
+        );
+    }
+
+    fn write_memory_observation_sysfs(
+        proc_root: &std::path::Path,
+        sys_root: &std::path::Path,
+        osrelease: Option<&str>,
+        block_size_hex: Option<&str>,
+        auto_online: Option<&str>,
+        driver_entries: &[&str],
+    ) {
+        if let Some(release) = osrelease {
+            let path = proc_root.join("sys/kernel/osrelease");
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, release).unwrap();
+        }
+        let memory_dir = sys_root.join("devices/system/memory");
+        std::fs::create_dir_all(&memory_dir).unwrap();
+        if let Some(block_size) = block_size_hex {
+            std::fs::write(memory_dir.join("block_size_bytes"), block_size).unwrap();
+        }
+        if let Some(policy) = auto_online {
+            std::fs::write(memory_dir.join("auto_online_blocks"), policy).unwrap();
+        }
+        if !driver_entries.is_empty() {
+            let driver_dir = sys_root.join("bus/virtio/drivers/virtio_mem");
+            std::fs::create_dir_all(&driver_dir).unwrap();
+            for entry in driver_entries {
+                std::fs::write(driver_dir.join(entry), "").unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn supports_memory_observation_in_checks_all_qualification_gates() {
+        for (release, policy) in [
+            ("6.12.110\n", "online\n"),
+            ("6.12.110-boxlite\n", "online_movable\n"),
+            ("6.12.110-1\n", "online_kernel\n"),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let proc_root = root.path().join("proc");
+            let sys_root = root.path().join("sys");
+            write_memory_observation_sysfs(
+                &proc_root,
+                &sys_root,
+                Some(release),
+                Some("8000000\n"),
+                Some(policy),
+                &["virtio0"],
+            );
+            assert!(
+                supports_memory_observation_in(&proc_root, &sys_root),
+                "expected {release:?} with {policy:?} to qualify"
+            );
+        }
+
+        struct QualificationFailureCase<'a> {
+            name: &'a str,
+            release: Option<&'a str>,
+            block_size: Option<&'a str>,
+            policy: Option<&'a str>,
+            drivers: &'a [&'a str],
+        }
+        let failure_cases = [
+            QualificationFailureCase {
+                name: "old kernel",
+                release: Some("6.12.109\n"),
+                block_size: Some("8000000\n"),
+                policy: Some("online\n"),
+                drivers: &["virtio0"],
+            },
+            QualificationFailureCase {
+                name: "unparseable kernel",
+                release: Some("invalid\n"),
+                block_size: Some("8000000\n"),
+                policy: Some("online\n"),
+                drivers: &["virtio0"],
+            },
+            QualificationFailureCase {
+                name: "missing osrelease",
+                release: None,
+                block_size: Some("8000000\n"),
+                policy: Some("online\n"),
+                drivers: &["virtio0"],
+            },
+            QualificationFailureCase {
+                name: "missing virtio_mem",
+                release: Some("6.12.110\n"),
+                block_size: Some("8000000\n"),
+                policy: Some("online\n"),
+                drivers: &[],
+            },
+            QualificationFailureCase {
+                name: "non-device driver entries",
+                release: Some("6.12.110\n"),
+                block_size: Some("8000000\n"),
+                policy: Some("online\n"),
+                drivers: &["virtio", "virtioabc", "module"],
+            },
+            QualificationFailureCase {
+                name: "wrong block size",
+                release: Some("6.12.110\n"),
+                block_size: Some("4000000\n"),
+                policy: Some("online\n"),
+                drivers: &["virtio0"],
+            },
+            QualificationFailureCase {
+                name: "invalid block size hex",
+                release: Some("6.12.110\n"),
+                block_size: Some("not-hex\n"),
+                policy: Some("online\n"),
+                drivers: &["virtio0"],
+            },
+            QualificationFailureCase {
+                name: "missing block size",
+                release: Some("6.12.110\n"),
+                block_size: None,
+                policy: Some("online\n"),
+                drivers: &["virtio0"],
+            },
+            QualificationFailureCase {
+                name: "offline auto_online_blocks",
+                release: Some("6.12.110\n"),
+                block_size: Some("8000000\n"),
+                policy: Some("offline\n"),
+                drivers: &["virtio0"],
+            },
+            QualificationFailureCase {
+                name: "missing auto_online_blocks",
+                release: Some("6.12.110\n"),
+                block_size: Some("8000000\n"),
+                policy: None,
+                drivers: &["virtio0"],
+            },
+        ];
+        for case in failure_cases {
+            let root = tempfile::tempdir().unwrap();
+            let proc_root = root.path().join("proc");
+            let sys_root = root.path().join("sys");
+            write_memory_observation_sysfs(
+                &proc_root,
+                &sys_root,
+                case.release,
+                case.block_size,
+                case.policy,
+                case.drivers,
+            );
+            assert!(
+                !supports_memory_observation_in(&proc_root, &sys_root),
+                "expected failure case {} to return false",
+                case.name
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn memory_observation_returns_total_ram_and_enforces_qualification() {
+        let root = tempfile::tempdir().unwrap();
+        let mut server = GuestServer::new(GuestLayout::with_base(root.path()));
+        server.host_vsock = true;
+
+        let response = server
+            .memory_observation(Request::new(boxlite_shared::MemoryObservationRequest {
+                qualify: false,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(response.version, 1);
+        assert!(response.managed_bytes > 0);
+
+        if !supports_memory_observation() {
+            let status = server
+                .memory_observation(Request::new(boxlite_shared::MemoryObservationRequest {
+                    qualify: true,
+                }))
+                .await
+                .unwrap_err();
+            assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        }
+    }
+
+    #[tokio::test]
     async fn sync_clock_within_tolerance_succeeds_without_clock_permission() {
         crate::test_syscalls::deny(nix::libc::SYS_clock_settime);
         let root = tempfile::tempdir().expect("tempdir");
         let mut server = GuestServer::new(GuestLayout::with_base(root.path()));
-        server.allow_clock_sync = true;
+        server.host_vsock = true;
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("clock after epoch");
@@ -774,7 +1048,7 @@ mod tests {
         crate::test_syscalls::deny(nix::libc::SYS_clock_settime);
         let root = tempfile::tempdir().expect("tempdir");
         let mut server = GuestServer::new(GuestLayout::with_base(root.path()));
-        server.allow_clock_sync = true;
+        server.host_vsock = true;
         for (unix_sec, nanos) in [(1, -1), (1, 1_000_000_000), (0, 0), (-1, 0)] {
             let status = server
                 .sync_clock(Request::new(SyncClockRequest { unix_sec, nanos }))
@@ -797,7 +1071,7 @@ mod tests {
 
         let root = tempfile::tempdir().expect("tempdir");
         let mut server = GuestServer::new(GuestLayout::with_base(root.path()));
-        server.allow_clock_sync = true;
+        server.host_vsock = true;
         let status = server
             .sync_clock(Request::new(SyncClockRequest {
                 unix_sec: now + 90_000,

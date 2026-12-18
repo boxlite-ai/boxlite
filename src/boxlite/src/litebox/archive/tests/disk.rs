@@ -33,13 +33,13 @@ fn disk_manifest_round_trips_v7_without_emitting_memory_checkpoint() {
 }
 
 #[test]
-fn disk_parse_manifest_rejects_tagged_disk_and_legacy_v8() {
-    let tagged_v8 = br#"{"format":"disk","format_version":8,"image":"alpine:latest","guest_disk_checksum":"","container_disk_checksum":"","exported_at":"2026-07-26T00:00:00Z"}"#;
-    let err = parse_manifest(tagged_v8).unwrap_err();
+fn disk_parse_manifest_rejects_tagged_disk_v9_and_legacy_v8() {
+    let tagged_v9 = br#"{"format":"disk","format_version":9,"image":"alpine:latest","guest_disk_checksum":"","container_disk_checksum":"","exported_at":"2026-07-26T00:00:00Z"}"#;
+    let err = parse_manifest(tagged_v9).unwrap_err();
     assert!(matches!(err, BoxliteError::Storage(_)));
     assert!(
         err.to_string()
-            .contains("Unsupported disk archive version 8")
+            .contains("Unsupported disk archive version 9")
     );
 
     let tagged_v7 = br#"{"format":"disk","format_version":7,"image":"alpine:latest"}"#;
@@ -302,12 +302,22 @@ fn disk_v2_zstd_tar_with_checksum_extract_and_verify_succeeds() {
     );
 }
 
+fn ceiling_options() -> crate::runtime::options::BoxOptions {
+    let mut options = crate::runtime::options::BoxOptions {
+        memory_mib: Some(512),
+        max_memory_mib: Some(2048),
+        ..Default::default()
+    };
+    options.advanced.engine = Some(crate::vmm::VmmKind::Native);
+    options
+}
+
 #[test]
-fn disk_v3_to_v7_build_and_extract_roundtrip_and_wire_shape() {
+fn disk_v3_to_v8_build_and_extract_roundtrip_and_wire_shape() {
     use crate::disk::constants::filenames as disk_filenames;
-    use crate::litebox::archive::MANIFEST_FILENAME;
     use crate::litebox::archive::container::sha256_file;
     use crate::litebox::archive::disk::{build_archive, extract_and_verify};
+    use crate::litebox::archive::{FullCheckpointManifest, MANIFEST_FILENAME};
     use crate::runtime::advanced_options::{AdvancedBoxOptions, ContainerCapabilities};
     use crate::runtime::options::{BoxOptions, MountSpec, PortProtocol, PortSpec, VolumeSpec};
 
@@ -388,6 +398,14 @@ fn disk_v3_to_v7_build_and_extract_roundtrip_and_wire_shape() {
                 ..Default::default()
             },
         ),
+        (8, ceiling_options()),
+        (
+            8,
+            BoxOptions {
+                mounts: vec![MountSpec::volume_mount("data", "/data")],
+                ..ceiling_options()
+            },
+        ),
     ];
 
     let dir = tempfile::tempdir().unwrap();
@@ -396,14 +414,15 @@ fn disk_v3_to_v7_build_and_extract_roundtrip_and_wire_shape() {
     let checksum = sha256_file(&disk_file).unwrap();
 
     for (idx, (expected_ver, opts)) in cases.into_iter().enumerate() {
-        assert_eq!(archive_version_for_options(&opts), expected_ver);
+        let version = archive_version_for_options(&opts);
+        assert_eq!(version, expected_ver);
 
         let archive_path = dir.path().join(format!("case-{idx}.boxlite"));
         let temp_root = dir.path().join(format!("tmp-{idx}"));
         std::fs::create_dir_all(&temp_root).unwrap();
 
         let manifest = ArchiveManifest {
-            version: expected_ver,
+            version,
             box_name: Some(format!("box-{idx}")),
             image: "alpine:latest".into(),
             box_options: Some(opts),
@@ -413,7 +432,7 @@ fn disk_v3_to_v7_build_and_extract_roundtrip_and_wire_shape() {
         };
         build_archive(&archive_path, &manifest, &disk_file, 3).unwrap();
 
-        // Verify manifest.json is the first member and omits full/tagged fields
+        // Inspect the actual leading manifest, not a re-serialization of the decoded archive.
         {
             let f = std::fs::File::open(&archive_path).unwrap();
             let dec = zstd::Decoder::new(f).unwrap();
@@ -424,21 +443,27 @@ fn disk_v3_to_v7_build_and_extract_roundtrip_and_wire_shape() {
             let mut raw = Vec::new();
             std::io::Read::read_to_end(&mut first, &mut raw).unwrap();
             let val: serde_json::Value = serde_json::from_slice(&raw).unwrap();
-            assert_eq!(val["version"], expected_ver);
-            assert!(val.get("format").is_none());
-            assert!(val.get("format_version").is_none());
+            if expected_ver == 8 {
+                assert_eq!(val["format"], "disk");
+                assert_eq!(val["format_version"], 8);
+                assert!(val.get("version").is_none());
+                assert_eq!(val["box_options"]["max_memory_mib"], 2048);
+                assert!(FullCheckpointManifest::from_json_slice(&raw).is_err());
+            } else {
+                assert_eq!(val["version"], expected_ver);
+                assert!(val.get("format").is_none());
+                assert!(val.get("format_version").is_none());
+                assert!(val["box_options"].get("max_memory_mib").is_none());
+            }
             assert!(val.get("memory_checkpoint").is_none());
         }
 
         let (decoded, extracted_dir) = extract_and_verify(&archive_path, &temp_root).unwrap();
         assert_eq!(decoded.version, expected_ver);
         assert_eq!(decoded.container_disk_checksum, checksum);
-        decoded
-            .box_options
-            .as_ref()
-            .expect("v3-v7 box_options")
-            .sanitize_common()
-            .unwrap();
+        let options = decoded.box_options.expect("exported box_options");
+        assert_eq!(options.max_memory_mib, (expected_ver == 8).then_some(2048));
+        options.sanitize_common().unwrap();
         assert_eq!(
             std::fs::read(extracted_dir.path().join(disk_filenames::CONTAINER_DISK)).unwrap(),
             b"roundtrip-disk-payload"
@@ -599,24 +624,24 @@ fn disk_extract_and_verify_rejects_full_checkpoints_and_legacy_drafts_before_tem
 }
 
 #[test]
-fn disk_extract_and_verify_rejects_tagged_disk_v8_and_bare_v9_before_tempdir() {
+fn disk_extract_and_verify_rejects_tagged_and_bare_v9_before_tempdir() {
     use crate::litebox::archive::disk::extract_and_verify;
 
     let cases = [
         (
-            "tagged_disk_8",
-            br#"{"format":"disk","format_version":8,"image":"alpine:latest"}"#.as_slice(),
-            "8",
+            "tagged_disk_9",
+            br#"{"format":"disk","format_version":9,"image":"alpine:latest"}"#.as_slice(),
+            "max supported: 8",
         ),
         (
             "bare_v9",
             br#"{"version":9,"image":"alpine:latest"}"#.as_slice(),
-            "9",
+            "max supported: 7",
         ),
     ];
 
     let dir = tempfile::tempdir().unwrap();
-    for (name, bytes, expected_ver) in cases {
+    for (name, bytes, expected_max) in cases {
         let archive_path = dir.path().join(format!("{name}.boxlite"));
         let temp_root = dir.path().join(format!("must-not-exist-{name}"));
 
@@ -624,8 +649,8 @@ fn disk_extract_and_verify_rejects_tagged_disk_v8_and_bare_v9_before_tempdir() {
         let err = extract_and_verify(&archive_path, &temp_root).unwrap_err();
         assert!(matches!(err, BoxliteError::Storage(_)));
         let msg = err.to_string();
-        assert!(msg.contains(expected_ver), "got: {msg}");
-        assert!(msg.contains('7'), "expected max supported 7 in: {msg}");
+        assert!(msg.contains("version 9"), "got: {msg}");
+        assert!(msg.contains(expected_max), "got: {msg}");
         assert!(!temp_root.exists());
     }
 }
@@ -687,6 +712,76 @@ fn disk_parse_manifest_rejects_duplicate_and_malformed_discriminants() {
             ),
             "must fail closed for: {raw}"
         );
+    }
+}
+
+fn ceiling_manifest() -> ArchiveManifest {
+    let options = ceiling_options();
+    ArchiveManifest {
+        version: archive_version_for_options(&options),
+        box_name: None,
+        image: "alpine:latest".into(),
+        box_options: Some(options),
+        guest_disk_checksum: String::new(),
+        container_disk_checksum: String::new(),
+        exported_at: "2026-07-26T00:00:00Z".into(),
+    }
+}
+
+#[test]
+fn disk_memory_ceiling_cannot_be_downgraded_to_legacy() {
+    let mut manifest = ceiling_manifest();
+    let mut wire = serde_json::to_value(&manifest).unwrap();
+    let fields = wire.as_object_mut().unwrap();
+    fields.remove("format");
+    fields.remove("format_version");
+    for version in 1..=7 {
+        manifest.version = version;
+        assert!(serde_json::to_vec(&manifest).is_err());
+        wire["version"] = version.into();
+        assert!(serde_json::from_value::<ArchiveManifest>(wire.clone()).is_err());
+        assert!(parse_manifest(&serde_json::to_vec(&wire).unwrap()).is_err());
+    }
+    wire["box_options"]["max_memory_mib"] = serde_json::Value::Null;
+    assert!(parse_manifest(&serde_json::to_vec(&wire).unwrap()).is_ok());
+}
+
+#[test]
+fn disk_memory_ceiling_requires_unambiguous_tagged_wire_shape() {
+    let wire = serde_json::to_value(ceiling_manifest()).unwrap();
+    assert_eq!(wire["format_version"], 8);
+    for (key, value) in [
+        ("version", 8.into()),
+        ("version", serde_json::Value::Null),
+        ("format", "full".into()),
+        ("format_version", 7.into()),
+        ("format_version", 9.into()),
+        ("memory_checkpoint", serde_json::Value::Null),
+        ("memory_checkpoint", serde_json::json!({})),
+        ("box_options", serde_json::Value::Null),
+    ] {
+        let mut invalid = wire.clone();
+        invalid[key] = value;
+        assert!(serde_json::from_value::<ArchiveManifest>(invalid.clone()).is_err());
+        assert!(parse_manifest(&serde_json::to_vec(&invalid).unwrap()).is_err());
+    }
+    let mut missing_ceiling = wire.clone();
+    missing_ceiling["box_options"]
+        .as_object_mut()
+        .unwrap()
+        .remove("max_memory_mib");
+    assert!(serde_json::from_value::<ArchiveManifest>(missing_ceiling.clone()).is_err());
+    assert!(parse_manifest(&serde_json::to_vec(&missing_ceiling).unwrap()).is_err());
+
+    let mut null_ceiling = wire.clone();
+    null_ceiling["box_options"]["max_memory_mib"] = serde_json::Value::Null;
+    assert!(serde_json::from_value::<ArchiveManifest>(null_ceiling.clone()).is_err());
+    assert!(parse_manifest(&serde_json::to_vec(&null_ceiling).unwrap()).is_err());
+    let raw = serde_json::to_string(&wire).unwrap();
+    for field in [r#""format":"disk""#, r#""format_version":8"#] {
+        let duplicate = format!("{{{field},{}", &raw[1..]);
+        assert!(serde_json::from_str::<ArchiveManifest>(&duplicate).is_err());
+        assert!(parse_manifest(duplicate.as_bytes()).is_err());
     }
 }
 
@@ -773,7 +868,7 @@ fn archive_manifest_serde_serialize_enforces_version_range() {
         exported_at: "2026-07-26T00:00:00Z".into(),
     };
 
-    for invalid_version in [0, 8, 9] {
+    for invalid_version in [0, 9] {
         let manifest = make_manifest(invalid_version);
         for (entry_point, err) in [
             ("to_vec", serde_json::to_vec(&manifest).unwrap_err()),
@@ -790,7 +885,8 @@ fn archive_manifest_serde_serialize_enforces_version_range() {
         }
     }
 
-    for valid_version in 1..=MAX_SUPPORTED_VERSION {
+    assert!(serde_json::to_vec(&make_manifest(8)).is_err());
+    for valid_version in 1..=7 {
         let manifest = make_manifest(valid_version);
 
         let vec_bytes = serde_json::to_vec(&manifest).unwrap();
@@ -842,7 +938,7 @@ fn pre_3453_archive_manifest_fails_closed_on_full_and_tagged_disk() {
     // - Post-`v0.16.3` `main` (starting at commit `cef3f950a` / `#3368`, until a
     //   release tag includes it): preflights leading `manifest.json` in memory
     //   before creating `TempDir` or touching payload (`full/1` -> `Unsupported`,
-    //   `tagged_disk_v8` -> `Storage`).
+    //   unknown tagged disk versions -> `Storage`).
     let full = FullCheckpointManifest {
         format_version: 1,
         box_name: None,
@@ -862,18 +958,16 @@ fn pre_3453_archive_manifest_fails_closed_on_full_and_tagged_disk() {
         exported_at: "2026-07-26T00:00:00Z".into(),
     };
     let full_bytes = full.to_json_bytes().unwrap();
-    let tagged_disk_v8 = br#"{"format":"disk","format_version":8,"image":"alpine:latest","guest_disk_checksum":"","container_disk_checksum":"","exported_at":"2026-07-26T00:00:00Z"}"#;
+    let tagged_disk_v8 = serde_json::to_vec(&ceiling_manifest()).unwrap();
 
-    // 1. JSON-level fail-closed rejection on both current ArchiveManifest and
-    //    minimal two-field Pre3453ArchiveManifest.
+    // 1. Older readers require version, which neither tagged format supplies.
     for (name, bytes) in [
         ("full_v1", full_bytes.as_slice()),
         ("tagged_disk_v8", tagged_disk_v8.as_slice()),
     ] {
-        let current_err = serde_json::from_slice::<ArchiveManifest>(bytes).unwrap_err();
-        assert!(
-            current_err.to_string().contains("missing field `version`"),
-            "{name} ArchiveManifest JSON deserialize error: {current_err}"
+        assert_eq!(
+            serde_json::from_slice::<ArchiveManifest>(bytes).is_ok(),
+            name == "tagged_disk_v8"
         );
         let pre_3453_err = serde_json::from_slice::<Pre3453ArchiveManifest>(bytes).unwrap_err();
         assert!(
@@ -882,11 +976,14 @@ fn pre_3453_archive_manifest_fails_closed_on_full_and_tagged_disk() {
         );
     }
 
-    // 2. Post-v0.16.3 main (cef3f950a / #3368 onward): in-memory preflight before TempDir
+    // 2. Current readers reject full and unknown disk versions before touching the payload.
+    let mut future = serde_json::to_value(ceiling_manifest()).unwrap();
+    future["format_version"] = 9.into();
+    let tagged_disk_v9 = serde_json::to_vec(&future).unwrap();
     let dir = tempfile::tempdir().unwrap();
     for (name, bytes) in [
         ("full_v1", full_bytes.as_slice()),
-        ("tagged_disk_v8", tagged_disk_v8.as_slice()),
+        ("tagged_disk_v9", tagged_disk_v9.as_slice()),
     ] {
         let corrupt_tail_archive = dir
             .path()
@@ -905,8 +1002,8 @@ fn pre_3453_archive_manifest_fails_closed_on_full_and_tagged_disk() {
                 matches!(current_err, BoxliteError::Storage(_))
                     && current_err
                         .to_string()
-                        .contains("Unsupported disk archive version 8"),
-                "current extract_and_verify must return Storage with 'Unsupported disk archive version 8' for {name}, got: {current_err:?}"
+                        .contains("Unsupported disk archive version 9"),
+                "current extract_and_verify must return Storage with 'Unsupported disk archive version 9' for {name}, got: {current_err:?}"
             );
         }
         assert!(

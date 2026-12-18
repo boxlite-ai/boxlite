@@ -52,8 +52,8 @@ pub(crate) struct GuestServer {
     /// Mount points frozen by Quiesce RPC, thawed by Thaw RPC.
     pub frozen_mounts: Mutex<Vec<PathBuf>>,
 
-    /// The listener verifies that clock-sync requests come from the host.
-    pub(super) allow_clock_sync: bool,
+    /// The listener restricts the guest service to the host vsock peer.
+    pub(super) host_vsock: bool,
 
     /// Set when a host-driven Shutdown RPC is in progress. The reaper's
     /// init-exit action checks this to avoid powering the VM off underneath a
@@ -86,7 +86,7 @@ impl GuestServer {
             registry: ExecutionRegistry::new(),
             ssh_manager: Arc::new(crate::service::ssh::SshManager::default()),
             frozen_mounts: Mutex::new(Vec::new()),
-            allow_clock_sync: false,
+            host_vsock: false,
             shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             init_exits: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -131,7 +131,7 @@ impl GuestServer {
         debug!("Parsed transport from URI: {:?}", transport);
 
         // Only the vsock listener verifies the host CID before serving RPCs.
-        self.allow_clock_sync = matches!(&transport, BoxTransport::Vsock { .. });
+        self.host_vsock = matches!(&transport, BoxTransport::Vsock { .. });
 
         // TCP on 127.0.0.1 needs loopback before binding or notifying.
         let loopback_ready = matches!(&transport, BoxTransport::Tcp { .. })
