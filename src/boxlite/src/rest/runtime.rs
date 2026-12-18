@@ -662,6 +662,11 @@ impl RuntimeBackend for RestRuntime {
         archive: BoxArchive,
         name: Option<String>,
     ) -> BoxliteResult<LiteBox> {
+        if archive.checkpoint.is_some() {
+            return Err(BoxliteError::Unsupported(
+                "Protected imports require a local Runner".into(),
+            ));
+        }
         self.client.require_import_enabled().await?;
 
         let archive_bytes = std::fs::read(archive.path()).map_err(|e| {

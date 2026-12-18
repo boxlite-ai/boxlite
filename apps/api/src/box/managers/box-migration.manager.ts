@@ -16,6 +16,7 @@ import { BoxMigration } from '../entities/box-migration.entity'
 import { BoxMigrationState } from '../enums/box-migration-state.enum'
 import { JobType } from '../enums/job-type.enum'
 import { ResourceType } from '../enums/resource-type.enum'
+import { ProxyMigration } from '../outbound-proxy/proxy-migration'
 import { JobService } from '../services/job.service'
 import { RunnerService } from '../services/runner.service'
 import { getMigrateJobLockKey } from '../utils/lock-key.util'
@@ -80,6 +81,7 @@ export class BoxMigrationManager implements TrackableJobExecutions, OnApplicatio
     private readonly jobService: JobService,
     private readonly redisLockProvider: RedisLockProvider,
     configService: TypedConfigService,
+    private readonly proxy?: ProxyMigration,
   ) {
     this.archivePrefix = configService.getOrThrow('boxMigration.archivePrefix')
   }
@@ -250,9 +252,11 @@ export class BoxMigrationManager implements TrackableJobExecutions, OnApplicatio
       return
     }
 
-    await this.submitValidated(migration, JobType.IMPORT_BOX, async (box, validated) => {
+    await this.submitValidated(migration, JobType.IMPORT_BOX, async (box, validated, bound) => {
+      if (bound && validated.runnerId) return { runnerId: validated.runnerId }
       const target = await this.runnerService.getRandomAvailableRunner({
         regions: [box.region],
+        ...(bound ? { requiresProxy: true } : {}),
         boxClass: box.class,
         excludedRunnerIds: [box.runnerId],
         ...(box.privileged ? { requiresPrivileged: true } : {}),
@@ -280,7 +284,7 @@ export class BoxMigrationManager implements TrackableJobExecutions, OnApplicatio
   private async submitValidated(
     migration: BoxMigration,
     jobType: JobType,
-    resolveTarget: (box: Box, migration: BoxMigration) => Promise<MigrateJobTarget>,
+    resolveTarget: (box: Box, migration: BoxMigration, bound: boolean) => Promise<MigrateJobTarget>,
   ): Promise<void> {
     const lockKey = getMigrateJobLockKey(migration.boxId, jobType)
     if (!(await this.redisLockProvider.lock(lockKey, MIGRATE_JOB_LOCK_TTL_SECONDS))) {
@@ -302,7 +306,16 @@ export class BoxMigrationManager implements TrackableJobExecutions, OnApplicatio
       // costs no extra query, and resolving from a copy that may have gone
       // stale is safe: the locked re-read below runs ValidCheck against the
       // same stamp and turns the migration around instead of submitting.
-      const target = await resolveTarget(migration.box, migration)
+      const proxy = (await this.proxy?.handles(migration.boxId)) ? this.proxy : undefined
+      if (proxy && (!migration.isUndisturbedBy(migration.box) || migration.box.pending)) {
+        await proxy.cancelIfTouched(migration)
+        return
+      }
+      const target = await resolveTarget(migration.box, migration, !!proxy)
+      if (proxy) {
+        await proxy.submit(migration, jobType, target.runnerId, target.payload?.arcPath)
+        return
+      }
 
       submitted = await this.dataSource.transaction(async (entityManager) => {
         const box = await entityManager.findOne(Box, {
@@ -360,7 +373,7 @@ export class BoxMigrationManager implements TrackableJobExecutions, OnApplicatio
       return
     }
 
-    if (migration.arcPath) {
+    if (migration.arcPath && !(migration.runnerId && (await this.proxy?.handles(migration.boxId)))) {
       await this.submitReclaimJob(migration, JobType.ROLLBACK_EXPORT_BOX, migration.box.runnerId, {
         arcPath: migration.arcPath,
       })
@@ -422,6 +435,11 @@ export class BoxMigrationManager implements TrackableJobExecutions, OnApplicatio
     }
 
     try {
+      if (await this.proxy?.handles(migration.boxId)) {
+        await this.proxy.submit(migration, jobType, runnerId)
+        await this.redisLockProvider.unlock(lockKey)
+        return
+      }
       await this.jobService.createJob(null, jobType, runnerId, ResourceType.BACKUP, migration.boxId, payload)
       this.logger.log(`Submitted ${jobType} for box ${migration.boxId} to runner ${runnerId}`)
     } catch (error) {

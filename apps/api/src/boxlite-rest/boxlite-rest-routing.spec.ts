@@ -272,6 +272,16 @@ describe('BoxLite REST routing', () => {
     }
   })
 
+  it.each(['corp', null])('changes only the proxy to %p without defaulting rules', async (proxy) => {
+    await startRoutingTestApp()
+    const rules = ['service.example']
+    setOutboundNetwork.mockResolvedValueOnce({ outboundEnabled: true, outboundAllowNet: rules })
+    const response = await put('/api/v1/boxes/box-1/network/outbound', { proxy })
+    expect(response.status).toBe(200)
+    expect(setOutboundNetwork).toHaveBeenCalledWith('box-1', { proxy }, 'org-123')
+    expect(await response.json()).toEqual({ mode: 'enabled', allow_net: rules, proxy })
+  })
+
   it('reports a stored empty outbound allowlist as an empty list', async () => {
     await startRoutingTestApp()
     setOutboundNetwork.mockResolvedValueOnce({ outboundEnabled: false, outboundAllowNet: null })
@@ -297,6 +307,8 @@ describe('BoxLite REST routing', () => {
     { mode: 'enabled', allow_net: ['a.com,b.com'] },
     { mode: 'disabled', allow_net: ['example.com'] },
     { mode: 'enabled', unknown: true },
+    { mode: 'enabled', proxy: null },
+    { proxy: true },
   ])('rejects invalid outbound request %j', async (body) => {
     await startRoutingTestApp()
     const response = await put('/api/v1/boxes/box-1/network/outbound', body)

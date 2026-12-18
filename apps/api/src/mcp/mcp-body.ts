@@ -15,6 +15,7 @@ import {
 import { json, type NextFunction, type Request, type RequestHandler, type Response, urlencoded } from 'express'
 import { decode } from 'iconv-lite'
 import { isAgentApiPath } from '../boxlite-rest/agent-path'
+import { isBoxPolicyWrite, parseBoxWrite } from '../boxlite-rest/box-write-json'
 import { isProxyCredentialWrite, parseProxyCredentialWrite } from '../box/outbound-proxy/proxy-registry-body'
 import { MCP_ROUTE } from './mcp-auth-metadata'
 
@@ -47,8 +48,10 @@ export function useApiBodyParsers(app: INestApplication): void {
       req.rawBody = Buffer.from(decode(body, charset))
     },
   })
-  const jsonByRoute: RequestHandler = (req, res, next) =>
-    (isAgentApiPath(req.path) ? parseAgentJson : parseJson)(req, res, next)
+  const jsonByRoute: RequestHandler = (req, res, next) => {
+    if (isBoxPolicyWrite(req.method, req.path)) return parseBoxWrite(req, res, next)
+    return (isAgentApiPath(req.path) ? parseAgentJson : parseJson)(req, res, next)
+  }
   for (const parse of [jsonByRoute, urlencoded({ extended: true })]) {
     app.use((req: Request, res: Response, next: NextFunction) =>
       isProxyCredentialWrite(req.method, req.path) ||

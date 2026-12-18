@@ -22,6 +22,35 @@ import (
 	"github.com/containerd/errdefs"
 )
 
+func TestProtectedOwnerRequiresConfirmedBoundEpoch(t *testing.T) {
+	for _, tc := range []struct {
+		name, receipt, want string
+		reject              bool
+	}{
+		{"direct", `{"epoch":"one","durable":{"binding":null}}`, "", false},
+		{"unknown", `{"epoch":"one","durable":{"binding":{"epoch":"one"}}}`, "", true},
+		{"stale", `{"epoch":"one","durable":{"binding":{"epoch":"one"}},"boot":{"epoch":"two","outcome":"confirmed","key":{"attempt_id":"a"}}}`, "", true},
+		{"retired", `{"epoch":"one","durable":{"binding":{"epoch":"one"}},"boot":{"epoch":"one","outcome":"retired","key":{"attempt_id":"a"}}}`, "", true},
+		{"confirmed", `{"epoch":"one","durable":{"binding":{"epoch":"one"}},"boot":{"epoch":"one","outcome":"confirmed","key":{"attempt_id":"a"}}}`, "a", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, direct, err := routeBootAttempt(json.RawMessage(tc.receipt))
+			if (err != nil) != tc.reject || got != tc.want || direct {
+				t.Fatalf("boot = %q, err = %v", got, err)
+			}
+		})
+	}
+	for index, receipt := range []string{
+		`{"epoch":"one","settled_direct":true,"durable":{"binding":null},"boot":{"epoch":"one","outcome":"confirmed","key":{"attempt_id":"a"}}}`,
+		`{"epoch":"one","settled_direct":true,"durable":{"binding":{"epoch":"one"}},"boot":{"epoch":"one","outcome":"confirmed","key":{"attempt_id":"a"}}}`,
+	} {
+		_, direct, err := routeBootAttempt(json.RawMessage(receipt))
+		if direct != (index == 0) || (err != nil) != (index == 1) {
+			t.Fatalf("unexpected release %v, err %v for case %d", direct, err, index)
+		}
+	}
+}
+
 func TestProtectedGateReturnsWhenTargetLeaseIsBusy(t *testing.T) {
 	client := &Client{homeDir: t.TempDir()}
 	const boxID = "597da250-c3f6-4276-a0c2-25657a8fdeda"

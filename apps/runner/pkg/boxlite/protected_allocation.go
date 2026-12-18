@@ -30,6 +30,17 @@ type ProtectedPreparation struct {
 }
 
 func (c *Client) AllocateProtectedPlaceholder(ctx context.Context, request dto.CreateBoxDTO, preparation ProtectedPreparation) (string, error) {
+	return c.withProtectedPreparation(ctx, preparation, func(ctx context.Context) (string, error) {
+		stop, outbound := true, false
+		request.SkipStart = &stop
+		request.OutboundEnabled = &outbound
+		request.OutboundAllowNet = nil
+		id, _, err := c.createWithMounts(ctx, request, nil, &preparation)
+		return id, err
+	})
+}
+
+func (c *Client) withProtectedPreparation(ctx context.Context, preparation ProtectedPreparation, prepare func(context.Context) (string, error)) (string, error) {
 	if preparation.AttemptID == "" || preparation.Fingerprint == "" || preparation.Authorize == nil {
 		return "", errdefs.ErrInvalidArgument.WithMessage("protected allocation needs an attempt")
 	}
@@ -45,12 +56,7 @@ func (c *Client) AllocateProtectedPlaceholder(ctx context.Context, request dto.C
 		defer unsubscribe()
 		ctx = requestContext
 	}
-	stop, outbound := true, false
-	request.SkipStart = &stop
-	request.OutboundEnabled = &outbound
-	request.OutboundAllowNet = nil
-	id, _, err := c.createWithMounts(ctx, request, nil, &preparation)
-	return id, err
+	return prepare(ctx)
 }
 
 func (c *Client) reserveProtectedAllocation(ctx context.Context, lease *checkpoint.TargetLease, boxID string, preparation ProtectedPreparation) (*checkpoint.ProtectedAllocation, bool, error) {
@@ -142,13 +148,17 @@ func (c *Client) closeProtectedPlaceholder(ctx context.Context, lease *checkpoin
 			return err
 		}
 	}
-	if err := c.confirmNativeAllocationAbsent(ctx, owner.NativeName()); err != nil {
+	return c.finishAllocationRemoval(ctx, lease, owner.NativeName())
+}
+
+func (c *Client) finishAllocationRemoval(ctx context.Context, lease *checkpoint.TargetLease, name string) error {
+	if err := c.confirmNativeAllocationAbsent(ctx, name); err != nil {
 		return err
 	}
-	if err := c.removeBoxVolumeMountRecord(ctx, owner.NativeName()); err != nil {
+	if err := c.removeBoxVolumeMountRecord(ctx, name); err != nil {
 		return err
 	}
-	if err := confirmAllocationVolumeRecordAbsent(owner.NativeName()); err != nil {
+	if err := confirmAllocationVolumeRecordAbsent(name); err != nil {
 		return err
 	}
 	c.CleanupOrphanedVolumeMounts(ctx)
@@ -248,6 +258,45 @@ func (c *Client) requireOrdinaryLifecycle(ctx context.Context, lease *checkpoint
 		return errProtectedBox
 	}
 	return nil
+}
+
+// Unbinding preserves the native name and volume record. Runtime checks the
+// durable settlement under its operation lock before ordinary work resumes.
+func (c *Client) directAllocation(ctx context.Context, lease *checkpoint.TargetLease, boxID string, removing bool) (*checkpoint.ProtectedAllocation, error) {
+	owner, err := lease.ProtectedAllocation()
+	if err != nil {
+		return nil, err
+	}
+	if owner == nil {
+		return nil, c.requireOrdinaryLifecycle(ctx, lease, boxID)
+	}
+	if !owner.Direct || !owner.Booted || owner.NativeID == "" || owner.BootAttempt == "" {
+		return nil, errProtectedBox
+	}
+	closed, err := lease.ProtectedAllocationClosed(owner.AttemptID)
+	if err != nil {
+		return nil, err
+	}
+	if closed && !removing {
+		return nil, errProtectedBox
+	}
+	box, err := c.runtime.Get(ctx, owner.NativeID)
+	if removing && closed && boxlite.IsNotFound(err) {
+		return owner, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer box.Close()
+	marker, err := box.RunnerAllocation(ctx)
+	if err != nil || box.ID() != owner.NativeID || marker != owner.NativeMarker() {
+		return nil, errProtectedBox
+	}
+	protected, err := box.HasRunnerProtection(ctx)
+	if err != nil || protected {
+		return nil, errProtectedBox
+	}
+	return owner, nil
 }
 
 func (c *Client) nativeRunnerAllocation(ctx context.Context, id string) (string, error) {

@@ -8,7 +8,7 @@ import (
 )
 
 // SetOutboundNetwork replaces policy without starting a stopped box.
-func (c *Client) SetOutboundNetwork(ctx context.Context, boxID string, policy boxlite.OutboundNetworkSpec) error {
+func (c *Client) SetOutboundNetwork(ctx context.Context, boxID string, policy boxlite.OutboundNetworkSpec, updatedAtMs uint64) error {
 	if err := (dto.OutboundNetworkPolicy{Mode: policy.Mode, AllowNet: policy.AllowNet}).Validate(); err != nil {
 		return err
 	}
@@ -26,6 +26,16 @@ func (c *Client) SetOutboundNetwork(ctx context.Context, boxID string, policy bo
 	}
 	box, err := c.getOrFetchBox(ctx, boxID)
 	if err != nil {
+		return err
+	}
+	if updatedAtMs != 0 {
+		if policy.AllowNet == nil {
+			policy.AllowNet = []string{}
+		}
+		_, err := box.RunnerProtectedBoot(ctx, boxlite.RunnerStampedOutbound, struct {
+			UpdatedAtMs uint64                    `json:"updated_at_ms"`
+			Policy      dto.OutboundNetworkPolicy `json:"policy"`
+		}{updatedAtMs, dto.OutboundNetworkPolicy{Mode: policy.Mode, AllowNet: policy.AllowNet}})
 		return err
 	}
 	network, err := box.Network()

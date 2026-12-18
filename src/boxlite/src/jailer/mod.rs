@@ -546,8 +546,8 @@ impl<S: Sandbox> Jail for Jailer<S> {
             tracing::info!("Jailer disabled, running shim without sandbox isolation");
         }
 
-        // Pre-exec hook: PID file, FD preservation, FD cleanup, rlimits. The
-        // PID file goes first on purpose — see `pre_exec`'s module docs.
+        // Publish the PID and establish the process group before FD cleanup
+        // can release the parent. See the pre_exec module docs.
         // Sandbox-specific pre_exec hooks (cgroup, Landlock) are already added
         // by sandbox.apply() above — Command supports multiple pre_exec closures.
         let resource_limits = self.security.resource_limits.clone();

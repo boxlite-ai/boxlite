@@ -8,7 +8,7 @@ import * as networkPolicy from '../runner-adapter/network-policy'
 
 function fixture(runner: unknown = { id: 'runner1' }) {
   const service = Object.create(BoxService.prototype) as BoxService
-  const locked = { id: 'box1', runnerId: 'runner1' }
+  const locked = { id: 'box1', runnerId: 'runner1', updatedAt: new Date(41) }
   const boxRepository = {
     replaceOutbound: jest.fn(async (_id, _org, policy, apply) => {
       await apply(locked, policy)
@@ -34,7 +34,7 @@ describe('BoxService outbound policy replacement', () => {
     expect(service.findOneByIdOrName).toHaveBeenCalledWith('mybox', 'org1')
     expect(boxRepository.replaceOutbound).toHaveBeenCalledWith('box1', 'org1', policy, expect.any(Function))
     expect(runnerService.findOne).toHaveBeenCalledWith('runner1')
-    expect(send).toHaveBeenCalledWith({ id: 'runner1' }, 'box1', policy)
+    expect(send).toHaveBeenCalledWith({ id: 'runner1' }, 'box1', policy, 41)
   })
 
   it('sends and stores the trimmed outbound allowlist that create would store', async () => {
@@ -45,7 +45,7 @@ describe('BoxService outbound policy replacement', () => {
 
     const trimmed = { mode: 'enabled', allow_net: ['example.com'] }
     expect(boxRepository.replaceOutbound).toHaveBeenCalledWith('box1', 'org1', trimmed, expect.any(Function))
-    expect(send).toHaveBeenCalledWith({ id: 'runner1' }, 'box1', trimmed)
+    expect(send).toHaveBeenCalledWith({ id: 'runner1' }, 'box1', trimmed, 41)
   })
 
   it.each([

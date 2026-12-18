@@ -15,6 +15,7 @@ import { BoxDesiredState } from '../enums/box-desired-state.enum'
 import { sanitizeBoxError } from '../utils/sanitize-error.util'
 import { recordBoxJobOutcome } from '../utils/box-business-event.util'
 import { BoxRepository } from '../repositories/box.repository'
+import { ProxyBootStore } from '../outbound-proxy/proxy-boot.store'
 import { Box } from '../entities/box.entity'
 import { RedisLockProvider } from '../common/redis-lock.provider'
 import { ResourceType } from '../enums/resource-type.enum'
@@ -43,6 +44,7 @@ export class JobStateHandlerService {
     private readonly checkpointJobReceiver: CheckpointJobReceiver,
     @Optional() private readonly imageResolver?: ImageResolverService,
     @Optional() private readonly creationCompensation?: BoxCreationCompensationService,
+    private readonly proxyBoots?: ProxyBootStore,
   ) {}
 
   /**
@@ -71,6 +73,14 @@ export class JobStateHandlerService {
       await this.boxMigrationJobReceiver.handleJobCompletion(job)
       return
     }
+
+    // A late ordinary receipt has neither the current attempt nor its
+    // retirement evidence. It cannot publish state or release the new lock.
+    if (
+      [JobType.CREATE_BOX, JobType.START_BOX, JobType.STOP_BOX, JobType.DESTROY_BOX].includes(job.type) &&
+      (await this.proxyBoots?.hasReference(job.resourceId))
+    )
+      return
 
     switch (job.type) {
       case JobType.CREATE_BOX:

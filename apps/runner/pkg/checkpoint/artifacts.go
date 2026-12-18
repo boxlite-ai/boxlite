@@ -221,6 +221,23 @@ func (a Artifacts) Acknowledge(ctx context.Context, expected Artifact) error {
 	return syncDirectory(directory)
 }
 
+// DiscardMigration also handles an interrupted export with no archive receipt.
+// The caller holds the Box lock and has authorized this exact archive key.
+func (a Artifacts) DiscardMigration(ctx context.Context, ref Reference, store storage.ArchiveStore) error {
+	directory, unlock, err := a.lock(ctx, ref)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if err := store.Remove(ctx, ref.ArcPath); err != nil {
+		return err
+	}
+	if err := os.Remove(filepath.Join(directory, "archive.boxlite")); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return syncDirectory(directory)
+}
+
 func validateReference(ref Reference) error {
 	if !validKind(ref.Kind) {
 		return fmt.Errorf("invalid checkpoint kind %q", ref.Kind)

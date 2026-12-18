@@ -91,7 +91,7 @@ func TestOutboundPolicyRejectsDisabledRulesBeforeSideEffects(t *testing.T) {
 		{"update", func() error {
 			return client.SetOutboundNetwork(t.Context(), "box-1", boxlite.OutboundNetworkSpec{
 				Mode: boxlite.NetworkModeDisabled, AllowNet: []string{"example.com"},
-			})
+			}, 0)
 		}},
 	} {
 		t.Run(entry.name, func(t *testing.T) {

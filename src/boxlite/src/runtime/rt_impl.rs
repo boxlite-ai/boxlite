@@ -1402,6 +1402,7 @@ impl RuntimeImpl {
     ) -> BoxliteResult<()> {
         let retirement = match (self.box_manager.protected_boot(id)?, retired) {
             (None, None) => None,
+            (Some(record), None) if record.settled_direct() => Some((record, None)),
             (Some(record), Some((receipt, runner_name)))
                 if !force
                     && record.active.is_none()

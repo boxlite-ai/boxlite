@@ -940,7 +940,15 @@ func (c *Client) Start(ctx context.Context, boxId string, authToken *string, met
 	}
 	defer operation.Close()
 	ctx = context.WithoutCancel(ctx)
-	if err := c.ensureVolumeMountsFromMetadata(ctx, boxId, metadata); err != nil {
+	mountID := boxId
+	allocation, err := operation.ProtectedAllocation()
+	if err != nil {
+		return "", err
+	}
+	if allocation != nil {
+		mountID = allocation.NativeName()
+	}
+	if err := c.ensureVolumeMountsFromMetadata(ctx, mountID, metadata); err != nil {
 		if isFilestoreVolumePreparationError(err) {
 			return "", err
 		}
@@ -998,7 +1006,8 @@ func (c *Client) Destroy(ctx context.Context, boxId string) error {
 		return err
 	}
 	defer operation.Close()
-	if err := c.requireOrdinaryLifecycle(ctx, operation, boxId); err != nil {
+	allocation, err := c.directAllocation(ctx, operation, boxId, true)
+	if err != nil {
 		return err
 	}
 	ids, err := operation.NativeTargets()
@@ -1014,6 +1023,11 @@ func (c *Client) Destroy(ctx context.Context, boxId string) error {
 	}
 	if err := c.refuseProtectedRemoval(ctx, ids); err != nil {
 		return err
+	}
+	if allocation != nil {
+		if err := operation.CloseProtectedAllocation(allocation.AttemptID); err != nil {
+			return err
+		}
 	}
 	if err := operation.Invalidate(); err != nil {
 		return err
@@ -1042,6 +1056,9 @@ func (c *Client) Destroy(ctx context.Context, boxId string) error {
 	// The record deletion takes each referenced instance's mutex so it cannot
 	// interleave with an in-flight reclaim decision for those instances
 	// (design §4.5.3); the orphan cleanup that follows reclaims their mounts.
+	if allocation != nil {
+		return c.finishAllocationRemoval(ctx, operation, allocation.NativeName())
+	}
 	instances, readErr := c.readFilestoreInstancesFromRecord(boxId)
 	if readErr != nil {
 		c.logger.WarnContext(ctx, "failed to read box volume mount record", "box", boxId, "error", readErr)

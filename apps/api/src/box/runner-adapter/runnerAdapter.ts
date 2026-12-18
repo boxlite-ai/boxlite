@@ -46,6 +46,12 @@ export interface StartBoxResponse {
 }
 
 export interface RunnerAdapter {
+  createParameters?(
+    box: Box,
+    image: string,
+    metadata?: Record<string, string>,
+    nestedVirtualization?: boolean,
+  ): Promise<object>
   init(runner: Runner): Promise<void>
 
   healthCheck(signal?: AbortSignal): Promise<void>

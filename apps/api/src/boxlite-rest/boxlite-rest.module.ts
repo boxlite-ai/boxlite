@@ -88,9 +88,8 @@ import { SpeculativeCreateAdmissionService } from './speculative-create-admissio
     BoxReadinessInterceptor,
     {
       provide: ProxyRegistryStore,
-      inject: [DataSource],
-      useFactory: (source: DataSource) =>
-        new ProxyRegistryStore(source, new ProxyCredentialCipher(process.env.OUTBOUND_PROXY_REGISTRY_KEYS)),
+      inject: [DataSource, ProxyCredentialCipher],
+      useFactory: (source: DataSource, cipher: ProxyCredentialCipher) => new ProxyRegistryStore(source, cipher),
     },
     BoxliteWsProxyService,
     CommerceBoxLimitService,

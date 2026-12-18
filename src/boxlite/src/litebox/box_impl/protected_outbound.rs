@@ -1,7 +1,10 @@
 //! Apply complete managed routes under the Box operation lock.
 
 use super::BoxImpl;
-use crate::litebox::protected_boot::{ProtectedBootAttempt, ProtectedBootState};
+use crate::litebox::protected_boot::{
+    BootRecoveryGate, ProtectedBootAttempt, ProtectedBootKey, ProtectedBootOutcome,
+    ProtectedBootState,
+};
 use crate::litebox::protected_outbound::{
     ProtectedRouteOperation, ProtectedRouteOutcome, ProtectedRoutePending, ProtectedRouteReceipt,
     ProtectedRouteRequest, ProtectedRouteRollback, ProtectedRouteSnapshot, ProtectedRouteUpdate,
@@ -19,16 +22,27 @@ impl BoxImpl {
         request: ProtectedRouteRequest,
     ) -> BoxliteResult<ProtectedRouteReceipt> {
         let expires = Instant::now() + STAGE_VALIDITY;
-        self.with_operation(async {
+        // Keep route snapshots out of the nested lifecycle lock futures.
+        self.with_operation(Box::pin(async {
             let manager = &self.runtime.box_manager;
-            let mut record = manager.protected_boot(self.id())?.unwrap_or_default();
+            let backend = self.protected_bridge();
+            let inspect = matches!(&request.command, ProtectedRouteOperation::Inspect);
+            let mut record = match manager.protected_boot(self.id())? {
+                Some(record) if record.active.is_some() || !record.settled_direct() => record,
+                prior => {
+                    self.direct_boot_for_binding(&backend, &request, prior)
+                        .await?
+                }
+            };
+            let discovering =
+                inspect && request.epoch.is_none() && !record.requires_complete_route();
             let attempt = record
                 .active
                 .as_ref()
                 .filter(|attempt| {
                     attempt.confirmed
                         && attempt.key.runner_id == request.runner_id
-                        && attempt.epoch == request.epoch
+                        && (discovering || Some(&attempt.epoch) == request.epoch.as_ref())
                         && attempt
                             .recovery_gate
                             .as_ref()
@@ -36,10 +50,8 @@ impl BoxImpl {
                 })
                 .ok_or_else(|| conflict("Protected outbound assignment changed"))?;
             self.verify_protected_owner(attempt)?;
-            let backend = self.protected_bridge();
             let current = self.protected_outbound_durable(&record, attempt).await?;
             let mut retired_attempt = None;
-            let inspect = matches!(&request.command, ProtectedRouteOperation::Inspect);
             match request.command {
                 ProtectedRouteOperation::Inspect => {}
                 ProtectedRouteOperation::Prepare { update } => {
@@ -79,16 +91,20 @@ impl BoxImpl {
                 ProtectedRouteOperation::RetirePrepared {
                     attempt_id,
                     predecessor,
+                    reserved_at_ms,
                 } => {
                     let control = &mut record.outbound;
                     if control.outcome(&attempt_id) != Some(ProtectedRouteOutcome::Unapplied) {
                         let can_retire = control.pending.as_ref().is_none_or(|pending| {
                             pending.update.attempt_id == attempt_id
                                 && !pending.dispatched
+                                && pending.update.reserved_at_ms == reserved_at_ms
                                 && pending.update.predecessor == predecessor
                         });
                         if control.outcome(&attempt_id).is_some()
                             || !can_retire
+                            || reserved_at_ms == 0
+                            || reserved_at_ms < record.minimum_updated_at_ms
                             || current != predecessor
                             || self.protected_installed(&backend, attempt).await? != predecessor
                             || manager
@@ -100,6 +116,7 @@ impl BoxImpl {
                             ));
                         }
                         control.retire(attempt_id.clone(), ProtectedRouteOutcome::Unapplied);
+                        record.minimum_updated_at_ms = reserved_at_ms;
                         control.pending = None;
                         manager.save_protected_outbound(self.id(), &record, None)?;
                     }
@@ -152,9 +169,29 @@ impl BoxImpl {
             } else {
                 None
             };
+            // gvproxy confirms publication only after sealing the predecessor's
+            // handshake pool and draining every in-flight credential use.
+            let drained_attempt = record
+                .outbound
+                .last_applied
+                .as_ref()
+                .filter(|update| {
+                    update.predecessor.binding.is_some()
+                        && update.candidate == durable
+                        && installed.as_ref() == Some(&durable)
+                        && record.outbound.pending.is_none()
+                })
+                .map(|update| update.attempt_id.clone());
             Ok(ProtectedRouteReceipt {
+                boot: attempt.receipt(ProtectedBootOutcome::Confirmed),
+                settled_direct: record.settled_direct() && installed.as_ref() == Some(&durable),
                 runner_id: request.runner_id,
-                epoch: request.epoch,
+                epoch: attempt.epoch.clone(),
+                ordinary_pending: manager
+                    .outbound_control(self.id())?
+                    .is_some_and(|control| control.pending.is_some()),
+                last_applied: record.outbound.last_applied,
+                drained_attempt,
                 durable,
                 installed,
                 proxy_diagnostic,
@@ -166,8 +203,89 @@ impl BoxImpl {
                 rollback: record.outbound.rollback,
                 retired_attempt,
             })
-        })
+        }))
         .await
+    }
+
+    // Inspection is read-only. Prepare repeats these checks and saves the
+    // owner and pending update together, before any credentials can be used.
+    async fn direct_boot_for_binding(
+        &self,
+        backend: &GvproxyBackend,
+        request: &ProtectedRouteRequest,
+        prior: Option<ProtectedBootState>,
+    ) -> BoxliteResult<ProtectedBootState> {
+        let manager = &self.runtime.box_manager;
+        let first_binding = match &request.command {
+            ProtectedRouteOperation::Inspect => true,
+            ProtectedRouteOperation::RetirePrepared { predecessor, .. } => {
+                predecessor.binding.is_none()
+            }
+            ProtectedRouteOperation::Prepare { update } => update.candidate.binding.is_some(),
+            _ => false,
+        };
+        if !first_binding
+            || (prior.is_none() && self.runner_allocation().is_some())
+            || manager
+                .outbound_control(self.id())?
+                .is_some_and(|control| control.pending.is_some())
+        {
+            return Err(conflict("Direct boot is not available for binding"));
+        }
+        let owner = crate::util::PidFileReader::at(self.layout.pid_file_path()).read()?;
+        let policy = self.persisted_outbound().await?;
+        let observed = backend.managed_proxy_status().await?;
+        let gate = observed
+            .recovery_gate
+            .filter(|gate| !gate.closed && !gate.sealed && !gate.unbind_pending)
+            .ok_or_else(|| conflict("Restart this Box on a proxy-capable Runner before binding"))?;
+        if observed.binding.is_some()
+            || observed.status.application_state != OutboundApplicationState::Confirmed
+            || observed.status.snapshot != policy
+            || !observed
+                .capabilities
+                .iter()
+                .any(|value| value == "managed-proxy-v1")
+        {
+            return Err(conflict("Direct boot policy or network ownership changed"));
+        }
+        // The bridge uses compact hexadecimal identities. The Runner persists
+        // allocation attempts under canonical UUID names, including on replay.
+        let attempt_id = uuid::Uuid::parse_str(gate.generation.as_str())
+            .map_err(|_| conflict("Invalid direct boot generation"))?;
+        let key = ProtectedBootKey {
+            runner_id: request.runner_id.clone(),
+            attempt_id: OutboundRevision::parse(attempt_id.to_string())?,
+            registration_id: None,
+            registration_revision: None,
+            policy: policy.clone(),
+        };
+        key.validate()?;
+        let mut record = ProtectedBootState::default();
+        if let Some(prior) = prior {
+            record.minimum_updated_at_ms = prior.minimum_updated_at_ms;
+            record.retired = prior.retired;
+            record.outbound.retired = prior.outbound.retired;
+        }
+        record.outbound.committed = Some(ProtectedRouteSnapshot {
+            snapshot: policy,
+            binding: None,
+        });
+        record.active = Some(ProtectedBootAttempt {
+            key,
+            epoch: gate.epoch,
+            spawning: true,
+            owner: Some(owner),
+            confirmed: true,
+            recovery_gate: Some(BootRecoveryGate {
+                generation: gate.generation,
+                released: true,
+                seal_requested: false,
+                seal_confirmed: false,
+                evidence: None,
+            }),
+        });
+        Ok(record)
     }
 
     pub(super) async fn protected_outbound_durable(
@@ -221,6 +339,15 @@ impl BoxImpl {
                 Err(conflict("A protected outbound attempt is pending"))
             };
         }
+        if update.reserved_at_ms == 0
+            || update.reserved_at_ms < record.minimum_updated_at_ms
+            || (update.reserved_at_ms == record.minimum_updated_at_ms
+                && !failed
+                    .as_ref()
+                    .is_some_and(|prior| prior.reserved_at_ms == update.reserved_at_ms))
+        {
+            return Err(conflict("Stale protected outbound reservation"));
+        }
         let manager = &self.runtime.box_manager;
         if control.unbind_settlement.as_ref().is_some_and(|marker| {
             failed
@@ -243,6 +370,7 @@ impl BoxImpl {
             current.snapshot.revision.clone(),
             update.candidate.snapshot.clone(),
         )?;
+        record.minimum_updated_at_ms = update.reserved_at_ms;
         control.committed = Some(current.clone());
         control.pending = Some(ProtectedRoutePending {
             update,

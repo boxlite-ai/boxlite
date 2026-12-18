@@ -66,6 +66,15 @@ For HTTP/2 fixture concurrency, `http2.Transport` owns connection pooling and st
 
 ### Managed proxy routes
 
+A revisioned Box starts with gateway DNS and reply ownership checks in place before
+the guest joins the network. With no proxy selected, permitted connections go
+directly to their destinations and the Runner needs no proxy credentials.
+
+This lets a running Box bind its first proxy without restarting. A Box started
+without these checks must restart on a compatible Runner before first binding.
+Inspection checks the running process, network generation and current rules
+before reserving a change.
+
 The trusted host supplies the route separately from the guest configuration to `gvproxy_create_managed`.
 With a route, HTTP CONNECT, HTTPS CONNECT and SOCKS5 CONNECT receive the checked literal address and port.
 
@@ -96,6 +105,28 @@ Recovery closes ingress and stops UDP replies before waiting for DNS work.
 If the wait fails, the gate stays closed and the status remains uncertain.
 Only a matching seal retry can finish the drain and report the gate as sealed.
 
+The guest link carries relay ownership through IPv4 fragmentation and the final frame write.
+Use `make test:unit:gvproxy` to exercise the same dependency patches as the Rust build.
+See the [address cases](../../../tests/fixtures/outbound/proxy-contract-v1.json) for proxy and destination checks.
+
+### Ordering Cloud rule writes and proxy changes
+
+The ordinary setter locks the Box row before looking for proxy references. It uses the row's
+millisecond timestamp for both the Runner request and any compensating request. Clients cannot
+choose that timestamp or supply a conditional revision on the outbound PUT.
+
+A proxy reservation reads the committed rules under the same lock and advances the timestamp.
+The pending reference owns the attempt, its deadline and the pinned revision. Authorization and
+confirmation each reacquire the lock and check the assignment and both pins.
+
+Runtime records the reservation's minimum timestamp with the pending route before installation.
+After unbinding it rejects a missing or older stamp even if the ordinary request was already queued.
+For example, a request stamped 41 cannot overwrite a route reserved at 42.
+
+Two ordinary requests with the same timestamp have no relative order. A timeout
+on either request leaves its outcome uncertain until the installed rules are
+verified. Only a later reservation advances the minimum accepted timestamp.
+
 During unbinding the bridge blocks new direct TCP connections, DNS queries and
 UDP datagrams. It restores permitted traffic only after Cloud commits the change
 and Runtime verifies the boot, attempt and installed revision.
@@ -107,9 +138,9 @@ state for a previously confirmed boot with the same owner and binding.
 Every managed proxy route requires a registration ID, registration revision
 and epoch. A direct boot supplies no route.
 
-The guest link carries relay ownership through IPv4 fragmentation and the final frame write.
-Use `make test:unit:gvproxy` to exercise the same dependency patches as the Rust build.
-See the [address cases](../../../tests/fixtures/outbound/proxy-contract-v1.json) for proxy and destination checks.
+An acknowledgement must match the attempt, installed and durable routes, Runner and epoch.
+A missing reply keeps the pending pin. When switching revisions, keep the predecessor until the
+bridge can no longer use its credentials, including for a later dial on a surviving connection.
 
 ## Configuration boundary
 
@@ -390,13 +421,110 @@ make test:unit:rust FILTER=outbound_bootstrap RUST_UNIT_CORE_ARGS='-p boxlite-sh
 make test:unit:rust FILTER=outbound_bootstrap RUST_UNIT_CORE_ARGS='-p boxlite --all-features --lib'
 ```
 
+### Proxy authority at issuance and use
+
+The issuer locks the user, membership, role assignments, roles and parent
+key in that order. It checks parent expiry against the database clock after
+acquiring the locks. The locks cover insertion and commit.
+
+| First transaction | Concurrent transaction | Child key after both commits |
+| --- | --- | --- |
+| The issuer locks current grants and inserts the child | A role change waits, then removes a grant | The key survives. The next request loses that grant unless another role supplies it. |
+| A role edit or deletion removes the last grant | The issuer reads the remaining grants | The requested scope fails and the issuer inserts nothing. |
+| The issuer commits first | Membership removal revokes the member's keys | The child is revoked, including on a replica with cached credentials. |
+| Membership removal commits first | The issuer finds no membership | The issuer inserts nothing. |
+
+The API checks current grants and key scopes before a proxy operation reaches
+the replay cache. Regranting a permission restores it on a still-valid key.
+Owner sessions can grant explicit proxy permissions to the first scoped key.
+
 ### Runner proxy boot and recovery
+
+Cloud schedules proxy work on ready V2 Runners that advertise
+`outbound-proxy-v1` and satisfy the Box's other requirements. A live probe
+must also confirm the operations needed for this request. A V0 Box keeps
+its ordinary network behavior and rejects a proxy binding in place.
+
+The Runner polls over HTTPS with its existing Bearer token. The API
+rechecks the token, assignment and committed attempt when delivering work,
+authorizing it and accepting its receipt. The API releases database locks
+before it waits for a Runner.
+
+Redis carries short-lived sealed messages between API instances. The
+Runner gets proxy credentials only in the authorization response under its
+local lease. Treat the registration token as sensitive and keep instance
+metadata inaccessible to guests.
+
+The token remains valid until rotation or revocation. Cache expiry does not
+expire a token. Check the stored token even for authenticated callers.
+
+Only a committed STARTED transition can publish its update. A crash before
+publication can lose the notification. If acknowledgement is lost after
+publication, another API replica reads the committed state without publishing again.
+
+A new Box builds its system disk from the selected image, with or without a
+proxy. It needs neither a previous disk nor a checkpoint. A proxy changes
+network authorization independently of how the Box obtains its disk.
+
+For a protected checkpoint restore, the Runner verifies the imported disk
+and its recorded identity before first boot and retry. If either check fails,
+the restore stops so a fresh image cannot mask missing guest data.
+
+Only the stopped allocation with matching Runner, native Box ID, boot attempt
+and retired epoch can produce a protected disk checkpoint. The archive carries
+guest files, while the importing Runner supplies a new allocation identity.
+If the Runner loses the import reply, it checks the native allocation under
+the target lease before downloading again.
+
+The API keeps the outbound rules, UDP mode, organization, registration ID
+and revision in private checkpoint metadata. A checkpoint holds its revision
+even after the source Box is deleted. To retire that revision, remove the
+checkpoint and release any Box bindings that still use it.
+
+Capture and restore use the authenticated V2 poll. Only the completed disk
+artifact enters the ordinary upload queue.
+
+Restore checks ownership before download and again before importing the
+verified disk. It starts the new Box with a fresh epoch and the saved proxy revision.
+
+Use a stopped Box without volumes or secrets. Memory checkpoints cannot
+preserve a proxy binding. An unavailable revision or incompatible Runner
+blocks the operation.
+
+A Runner drain moves a stopped proxy-bound Box through the existing
+[Box migration manager](../../../apps/api/src/box/managers/box-migration.manager.ts).
+The Box keeps its ID, rules, UDP setting and pinned proxy revision.
+
+The scheduler excludes the source and selects a ready V2 advertising
+`outbound-proxy-v1`. A live poll must also confirm support for disk migration.
+
+The [migration receiver](../../../apps/api/src/box/services/box-migration-job-receiver.service.ts)
+switches the Box and its proxy reference in one transaction. A lost import
+reply retries the same target and disk.
+
+If the target pauses during import,
+rollback removes that attempt's copy before releasing the archive. The
+source remains assigned until commit and stays available for disk cleanup.
+
+A migrated disk stays offline until the next authorized start. If another
+drain occurs first, the Runner checks the imported disk's allocation marker
+and native identity before exporting it again. The first start on the target
+gets a fresh epoch and the original proxy revision.
+
+For that first restart, the Runner supplies the migration attempt from its
+local record alongside the new boot request. Runtime checks the import marker
+and disk checksum metadata before accepting the new attempt. A fresh image
+reservation cannot use this path.
 
 The Runner reserves a local Box with networking disabled under the checkpoint target lease.
 The allocation marker binds the local Box to one preparation attempt. An ordinary start cannot
 activate that allocation, including through its native ID.
 
 The assigned Runner requests authorization for that attempt before launching the shim.
+On the detached command path the child establishes its own process group before
+closing inherited descriptors. This lets the parent verify the group as soon as
+spawn returns, before it sends any proxy configuration.
+
 The host sends the selected route through the shim's stdin pipe. The durable boot record
 contains the binding identity, policy, epoch and process owner, excluding the proxy password.
 

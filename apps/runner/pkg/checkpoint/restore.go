@@ -11,6 +11,7 @@ import (
 	"reflect"
 
 	"github.com/boxlite-ai/runner/pkg/storage"
+	"github.com/boxlite-ai/runner/pkg/validutil"
 	"github.com/google/uuid"
 )
 
@@ -34,13 +35,37 @@ func (r RestoreRequest) withNormalizedKinds() RestoreRequest {
 	return r
 }
 
+func (r RestoreRequest) ValidateProtectedCreate() error {
+	if r.Mode != "create" || r.Archive.NormalizedKind() != KindDisk {
+		return fmt.Errorf("protected restore requires a disk checkpoint and a fresh target")
+	}
+	if !validutil.BoxID(r.Target) || r.Target == r.Archive.SourceBoxID {
+		return fmt.Errorf("invalid protected restore target")
+	}
+	return r.validate()
+}
+
+// ValidateProtectedMigration is the only restore that preserves the Cloud
+// identity while installing the disk on a different Runner.
+func (r RestoreRequest) ValidateProtectedMigration() error {
+	if r.Mode != "migrate" || r.Archive.NormalizedKind() != KindDisk ||
+		!validutil.BoxID(r.Target) || r.Target != r.Archive.SourceBoxID || r.OperationID != r.Archive.CheckpointID {
+		return fmt.Errorf("invalid protected migration identity")
+	}
+	return r.validatePayload()
+}
+
 func (r RestoreRequest) validate() error {
+	if r.Mode != "create" && r.Mode != "recover" {
+		return fmt.Errorf("checkpoint operation must create or recover a target")
+	}
+	return r.validatePayload()
+}
+
+func (r RestoreRequest) validatePayload() error {
 	id, err := uuid.Parse(r.OperationID)
 	if err != nil || id.String() != r.OperationID || r.Sequence <= 0 || r.Sequence > 1<<53-1 || r.Target == "" {
 		return fmt.Errorf("invalid checkpoint operation identity")
-	}
-	if r.Mode != "create" && r.Mode != "recover" {
-		return fmt.Errorf("checkpoint operation must create or recover a target")
 	}
 	if err := validateReference(r.Archive.Reference); err != nil {
 		return err

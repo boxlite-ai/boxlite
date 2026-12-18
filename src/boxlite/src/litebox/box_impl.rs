@@ -1547,6 +1547,17 @@ impl BoxImpl {
         let protected_box = protection.is_some();
         match (protection, &protected) {
             (None, None) => {}
+            (Some(mut record), None)
+                if record.settled_direct() && (!adopting_running || record.active.is_none()) =>
+            {
+                // A new direct shim owns its own network generation. The
+                // previous process cannot serve as proof for a future bind.
+                if record.active.take().is_some() {
+                    self.runtime
+                        .box_manager
+                        .save_protected_boot(self.id(), &record)?;
+                }
+            }
             (Some(record), None) if adopting_running => {
                 let active = record
                     .active
@@ -2159,18 +2170,7 @@ impl crate::runtime::backend::BoxNetworkBackend for BoxImpl {
         &self,
         policy: crate::runtime::options::OutboundNetworkConfig,
     ) -> BoxliteResult<()> {
-        let candidate = crate::net::OutboundSnapshot {
-            policy,
-            revision: crate::net::OutboundRevision::fresh(),
-        };
-        match self.replace_outbound_control(candidate, None).await? {
-            crate::net::OutboundReplaceOutcome::Applied => Ok(()),
-            crate::net::OutboundReplaceOutcome::PreconditionFailed => {
-                Err(BoxliteError::InvalidState(
-                    "outbound backend revision changed; retry the complete update".into(),
-                ))
-            }
-        }
+        self.update_ordinary_outbound(policy, None).await
     }
 
     async fn tunnel(&self, target: SocketAddr, options: TunnelOptions) -> BoxliteResult<BoxTunnel> {

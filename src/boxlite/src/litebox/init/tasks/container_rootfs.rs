@@ -37,6 +37,7 @@ impl PipelineTask<InitCtx> for ContainerRootfsTask {
             user_override,
             working_dir_override,
             built_from,
+            imported_checksum,
         ) = {
             let ctx = ctx.lock().await;
             let layout = ctx
@@ -60,8 +61,31 @@ impl PipelineTask<InitCtx> for ContainerRootfsTask {
                 ctx.config.options.user.clone(),
                 ctx.config.options.working_dir.clone(),
                 ctx.built_from.clone(),
+                ctx.config
+                    .options
+                    .advanced
+                    .imported_disk_checksum
+                    .clone()
+                    .filter(|_| ctx.never_started),
             )
         };
+
+        // After the first successful boot the guest owns the disk contents.
+        // Until then a missing or replaced import must never become a fresh disk.
+        if let Some(expected) = imported_checksum {
+            let disk = layout.disk_path();
+            let actual =
+                tokio::task::spawn_blocking(move || crate::litebox::archive::sha256_file(&disk))
+                    .await
+                    .map_err(|e| {
+                        BoxliteError::Internal(format!("Checkpoint verification failed: {e}"))
+                    })??;
+            if actual != expected {
+                return Err(BoxliteError::Storage(
+                    "Imported checkpoint disk changed".into(),
+                ));
+            }
+        }
 
         let (container_image_config, disk, resolved_image) = run_container_rootfs(
             &rootfs_spec,

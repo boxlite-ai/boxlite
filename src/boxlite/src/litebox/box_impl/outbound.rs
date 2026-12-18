@@ -267,13 +267,34 @@ impl BoxImpl {
         backend.ok_or_else(|| BoxliteError::Unsupported("box networking is disabled".into()))
     }
 
+    pub(crate) async fn update_ordinary_outbound(
+        &self,
+        policy: OutboundNetworkConfig,
+        updated_at_ms: Option<u64>,
+    ) -> BoxliteResult<()> {
+        policy.validate()?;
+        let candidate = OutboundSnapshot {
+            policy,
+            revision: OutboundRevision::fresh(),
+        };
+        let outcome = self
+            .with_operation_lock(self.replace_outbound_locked(candidate, None, updated_at_ms))
+            .await?;
+        match outcome {
+            OutboundReplaceOutcome::Applied => Ok(()),
+            OutboundReplaceOutcome::PreconditionFailed => Err(BoxliteError::InvalidState(
+                "outbound backend revision changed; retry the complete update".into(),
+            )),
+        }
+    }
+
     pub(super) async fn replace_outbound_control(
         &self,
         candidate: OutboundSnapshot,
         expected: Option<OutboundRevision>,
     ) -> BoxliteResult<OutboundReplaceOutcome> {
         candidate.policy.validate()?;
-        self.with_operation_lock(self.replace_outbound_locked(candidate, expected))
+        self.with_operation_lock(self.replace_outbound_locked(candidate, expected, None))
             .await
     }
 
@@ -281,16 +302,26 @@ impl BoxImpl {
         &self,
         candidate: OutboundSnapshot,
         expected: Option<OutboundRevision>,
+        updated_at_ms: Option<u64>,
     ) -> BoxliteResult<OutboundReplaceOutcome> {
         let crate::db::StoredOutbound {
             state,
             control: mut stored,
             protected_boot,
         } = self.read_committed_outbound().await?;
-        if protected_boot.is_some_and(|record| record.requires_complete_route()) {
-            return Err(BoxliteError::InvalidState(
-                "Protected Box requires a complete authorized route".into(),
-            ));
+        if let Some(record) = protected_boot {
+            if record.requires_complete_route() {
+                return Err(BoxliteError::InvalidState(
+                    "Protected Box requires a complete authorized route".into(),
+                ));
+            }
+            if record.minimum_updated_at_ms == 0
+                || updated_at_ms.is_none_or(|stamp| stamp < record.minimum_updated_at_ms)
+            {
+                return Err(BoxliteError::InvalidState(
+                    "Missing or stale Box update timestamp".into(),
+                ));
+            }
         }
         self.refresh_cached_state(&state)?;
         if self.shutdown_token.is_cancelled()

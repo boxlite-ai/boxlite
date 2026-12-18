@@ -21,7 +21,7 @@ impl BoxImpl {
                 .runtime
                 .box_manager
                 .protected_boot(self.id())?
-                .is_some())
+                .is_some_and(|record| !record.settled_direct()))
         })
         .await
     }
@@ -29,8 +29,23 @@ impl BoxImpl {
     pub(crate) async fn bootstrap_protected(
         &self,
         request: ProtectedBootRequest,
+        migration_attempt: Option<OutboundRevision>,
     ) -> BoxliteResult<ProtectedBootReceipt> {
         request.key.validate()?;
+        if let Some(import) = migration_attempt.as_ref()
+            && (!request.restart
+                || self.config.options.advanced.runner_allocation() != Some(import)
+                || self
+                    .config
+                    .options
+                    .advanced
+                    .imported_disk_checksum
+                    .is_none())
+        {
+            return Err(conflict(
+                "Protected restart does not match the imported disk",
+            ));
+        }
         if let Some(allocation) = self.config.options.advanced.runner_allocation() {
             let is_allocation_attempt = allocation == &request.key.attempt_id;
             if request.restart == is_allocation_attempt {
@@ -63,14 +78,17 @@ impl BoxImpl {
                 .ok_or_else(|| conflict("Fresh protected startup requires a recovery generation"))?;
             {
                 let state = self.state.read();
-                let restart = request.restart
+                let restart = migration_attempt.is_none() && request.restart
                     && state.status == BoxStatus::Stopped
                     && !self.config.options.removes_on_stop()
                     && (record.retired.iter().any(|retired| retired.epoch.is_some())
                         || (self.config.options.advanced.runner_allocation().is_none()
                             && key.registration_id.is_none()
                             && record.retired.is_empty()));
-                let fresh = !request.restart
+                let first_migrated_boot = migration_attempt.is_some()
+                    && state.status == BoxStatus::Configured
+                    && record.retired.is_empty();
+                let fresh = (!request.restart || first_migrated_boot)
                     && self.can_admit_protected_boot(state.status, !record.retired.is_empty());
                 if !(restart || fresh)
                     || record.outbound.pending.is_some()

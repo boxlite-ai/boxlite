@@ -408,6 +408,33 @@ trip. For example, when both `acme/` and `acme/team/` match, neither can be
 deleted during the insert. After commit, only the longest matching prefix
 is required by that Box.
 
+### Offline conversion for outbound proxy previews
+
+Fresh installations and regular upgrades use the startup migrations above.
+Only a preview database with Box-level `outboundControl` records needs the
+[one-time conversion](scripts/convert-outbound-preview.sql).
+
+Keep the original
+columns and migration history. The new API reads ownership from proxy references.
+
+1. Back up the primary. Finish or roll back outstanding operations on the
+   preview release. Resolve bindings on V0 Runners before switching readers.
+2. Stop the old API and background workers. Disable their automatic restart
+   and verify that the old processes and database sessions are gone. Keep
+   traffic closed until the new readers are ready and stop here if you cannot
+   maintain this isolation.
+3. Apply the additive proxy schema changes offline. On the primary, with the
+   normal application schema selected, run
+   `psql -X -v ON_ERROR_STOP=1 -1 -f apps/api/scripts/convert-outbound-preview.sql`
+   from the repository root. The script takes exclusive locks without waiting
+   and checks each owner, boot attempt and proxy revision before committing.
+4. If the connection drops, keep writers offline while you reconnect to the
+   primary and repeat the command. Matching records stay unchanged and conflicts
+   cancel the transaction. Investigate the reported Box before retrying.
+5. Start only API and worker builds that read proxy references. Verify the
+   assigned V2 Runners before resuming traffic. The table locks end at commit,
+   so the deployment must keep the old processes stopped through this switch.
+
 ### Create-path Redis command budget
 
 The create request historically issued ~52 Redis commands (per-key invalidation

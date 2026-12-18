@@ -5,6 +5,9 @@ import { billingAdmission } from './billing-admission'
 import { BadRequestException, ConflictException, Injectable, Logger } from '@nestjs/common'
 import { EventEmitter2 } from '@nestjs/event-emitter'
 import { randomUUID } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
+import { ProxyBootStore } from '../outbound-proxy/proxy-boot.store'
+import { ProxyRouteClient } from '../runner-adapter/proxy-route'
 import { EntityManager } from 'typeorm'
 import { Organization } from '../../organization/entities/organization.entity'
 import { OrganizationService } from '../../organization/services/organization.service'
@@ -45,6 +48,7 @@ export class CheckpointRecoverService {
     private readonly boxes: BoxRepository,
     private readonly runners: RunnerService,
     private readonly eventEmitter: EventEmitter2,
+    private readonly boots: ProxyBootStore,
   ) {}
 
   async createBox(
@@ -56,22 +60,35 @@ export class CheckpointRecoverService {
     if (name !== undefined && (!name || name.length > 128 || name.includes('\0')))
       throw new BadRequestException('Invalid box name')
     const selected = await this.admit(organization, checkpointKey)
+    const { outboundProxy, ...environment } = selected.environment
+    if ('outboundProxy' in selected.environment && !outboundProxy)
+      throw new ConflictException('Missing checkpoint proxy identity')
     const maxCreatedBoxes = typeof creationLimit === 'function' ? await creationLimit() : creationLimit
     const runner = await this.runners.getRandomAvailableRunner({
+      ...(outboundProxy ? { requiresProxy: true } : {}),
       regions: [selected.environment.region],
       boxClass: selected.environment.class,
       requiresPrivileged: selected.environment.privileged,
       ...(selected.kind === 'full' ? { requiredCapability: 'memory_checkpoint' } : {}),
     })
     if (runner.apiVersion !== '2') throw new ConflictException('Checkpoint creation requires a v2 runner')
-    const box = Object.assign(new Box(selected.environment.region, name), selected.environment, {
+    const box = Object.assign(new Box(environment.region, name), environment, {
       memoryMib: memoryMibOf(selected.environment),
       organizationId: organization.id,
       runnerId: runner.id,
-      state: BoxState.RESTORING,
+      state: outboundProxy ? BoxState.UNKNOWN : BoxState.RESTORING,
       desiredState: BoxDesiredState.STARTED,
       pending: true,
     })
+    if (outboundProxy)
+      await new ProxyRouteClient(runner, box.id, this.boots.exchange).checkSupport([
+        'prepare',
+        'disk-restore',
+        'start',
+        'receipt',
+        'release-gate',
+        'retire',
+      ])
     const persist = async (candidate: string) => {
       box.name = candidate
       let checkpoint: Checkpoint
@@ -88,6 +105,11 @@ export class CheckpointRecoverService {
           })
           if (!currentCheckpoint || currentCheckpoint.state !== 'ready' || !currentCheckpoint.archive)
             throw new ConflictException('Checkpoint is not ready')
+          if (
+            !isDeepStrictEqual(currentCheckpoint.environment, selected.environment) ||
+            !isDeepStrictEqual(currentCheckpoint.archive, selected.archive)
+          )
+            throw new ConflictException('Checkpoint changed during scheduling')
           checkpoint = currentCheckpoint
           const currentRunner = await manager.findOne(Runner, {
             where: { id: runner.id },
@@ -96,11 +118,16 @@ export class CheckpointRecoverService {
           this.assertRunner(currentRunner, checkpoint)
         },
         async (manager) => {
+          if (outboundProxy) {
+            await this.boots.reserve(manager, box, runner, checkpoint)
+            await manager.insert(BoxCheckpointState, { boxId: box.id, sequence: 1 })
+            return
+          }
           job = await this.schedule(manager, checkpoint, box, manager.create(BoxCheckpointState, { boxId: box.id }))
           await manager.save(Box, box)
         },
       )
-      await this.jobs.notifyRunner(job!.runnerId, job!.id)
+      if (!outboundProxy) await this.jobs.notifyRunner(job!.runnerId, job!.id)
       return created
     }
     try {

@@ -19,6 +19,12 @@ var errProtectedBox = errors.New("protected Box requires coordinated recovery or
 // ControlProtectedEpoch must not wait for a lease holder that may need the API
 // Box row lock. Runtime checks the exact Runner, epoch and gate identity.
 func (c *Client) ControlProtectedEpoch(ctx context.Context, boxID string, operation boxlite.ProtectedBootOperation, payload any) (json.RawMessage, string, error) {
+	return c.AuthorizeEpochControl(ctx, boxID, operation, func(string) (any, error) { return payload, nil })
+}
+
+// AuthorizeEpochControl resolves the native allocation before releasing any
+// route material. The target cannot be replaced between authorization and use.
+func (c *Client) AuthorizeEpochControl(ctx context.Context, boxID string, operation boxlite.ProtectedBootOperation, authorize func(string) (any, error)) (json.RawMessage, string, error) {
 	lease, err := c.checkpointOperations().TryLock(ctx, boxID)
 	if errors.Is(err, checkpoint.ErrTargetBusy) {
 		return nil, "", errdefs.ErrUnavailable.WithMessage("protected epoch target is busy")
@@ -54,8 +60,79 @@ func (c *Client) ControlProtectedEpoch(ctx context.Context, boxID string, operat
 	} else if tag != "" || strings.HasPrefix(boxID, checkpoint.ProtectedAllocationPrefix) {
 		return nil, "", errProtectedBox
 	}
+	payload, err := authorize(box.ID())
+	if err != nil {
+		return nil, "", err
+	}
 	receipt, err := box.RunnerProtectedBoot(ctx, operation, payload)
+	if err == nil && operation == boxlite.ProtectedOutboundControl {
+		owner, direct, err := routeBootAttempt(receipt)
+		if err != nil {
+			return nil, "", err
+		}
+		if allocation != nil && ((direct && !allocation.Direct) || (owner != "" && (allocation.Direct || owner != allocation.BootAttempt))) {
+			// A settled direct restart keeps its disk but gets a new boot.
+			if owner != "" {
+				allocation.BootAttempt = owner
+			}
+			allocation.Direct = direct
+			if err := lease.SaveProtectedAllocation(*allocation); err != nil {
+				return nil, "", err
+			}
+		}
+		if owner != "" && allocation == nil {
+			info, err := box.Info(ctx)
+			if err != nil {
+				return nil, "", err
+			}
+			if info.ID != box.ID() || info.Name == "" {
+				return nil, "", errProtectedBox
+			}
+			// Inspection can reconstruct a lost local write after Runtime
+			// commits. A read of an ordinary direct Box must stay read-only.
+			if err := lease.SaveProtectedAllocation(checkpoint.ProtectedAllocation{
+				BoxID: boxID, NativeID: box.ID(), ExistingName: info.Name, CreatorPID: os.Getpid(),
+				AttemptID: owner, BootAttempt: owner, Booted: true,
+			}); err != nil {
+				return nil, "", err
+			}
+		}
+	}
 	return receipt, box.ID(), err
+}
+
+func routeBootAttempt(receipt json.RawMessage) (string, bool, error) {
+	var route struct {
+		Epoch   string `json:"epoch"`
+		Direct  bool   `json:"settled_direct"`
+		Durable struct {
+			Binding *struct {
+				Epoch string `json:"epoch"`
+			} `json:"binding"`
+		} `json:"durable"`
+		Boot struct {
+			Key struct {
+				AttemptID string `json:"attempt_id"`
+			} `json:"key"`
+			Epoch   string `json:"epoch"`
+			Outcome string `json:"outcome"`
+		} `json:"boot"`
+	}
+	if err := json.Unmarshal(receipt, &route); err != nil {
+		return "", false, errProtectedBox
+	}
+	if route.Durable.Binding == nil && !route.Direct {
+		return "", false, nil
+	}
+	if route.Epoch == "" || route.Boot.Epoch != route.Epoch ||
+		(route.Durable.Binding != nil && (route.Direct || route.Durable.Binding.Epoch != route.Epoch)) ||
+		route.Boot.Outcome != "confirmed" || route.Boot.Key.AttemptID == "" {
+		return "", false, errProtectedBox
+	}
+	if route.Direct {
+		return "", true, nil
+	}
+	return route.Boot.Key.AttemptID, false, nil
 }
 
 type ProtectedBootAdmission struct {
@@ -66,6 +143,7 @@ type ProtectedBootAdmission struct {
 	Epoch              string               `json:"epoch"`
 	PreserveAllocation bool                 `json:"preserve_allocation,omitempty"`
 	Route              *ProtectedProxyRoute `json:"route,omitempty"`
+	AppliedCommand     json.RawMessage      `json:"applied_command,omitempty"`
 }
 
 type ProtectedProxyRoute struct {
@@ -220,6 +298,9 @@ func (c *Client) AuthorizedProtectedBoot(
 	if owner != nil {
 		if owner.AttemptID == attempt || owner.BootAttempt == attempt {
 			nativeID = owner.NativeID
+		} else if owner.UnstartedMigration() &&
+			(operation == boxlite.ProtectedBootRetire || (operation == boxlite.ProtectedBootStart && hasLaunch && launch.Restart)) {
+			nativeID = owner.NativeID
 		} else if owner.Booted && (operation == boxlite.ProtectedBootStart || operation == boxlite.ProtectedBootRetire) {
 			previous, err := lease.ProtectedRetirement(owner.BootAttempt)
 			if err != nil {
@@ -353,7 +434,17 @@ func (c *Client) AuthorizedProtectedBoot(
 			if err != nil {
 				return nil, err
 			}
-			if info.State != boxlite.StateStopped {
+			if owner.UnstartedMigration() && info.State == boxlite.StateConfigured {
+				if err := c.checkConfiguredAllocation(ctx, info, *owner, false); err != nil {
+					return nil, err
+				}
+				// The migration reserved this disk before the API assigned a boot
+				// attempt. Only the local owner can attest the import identity.
+				payload = struct {
+					MigrationAttempt string          `json:"migration_attempt"`
+					Start            json.RawMessage `json:"start"`
+				}{owner.AttemptID, request}
+			} else if info.State != boxlite.StateStopped {
 				return nil, errProtectedBox
 			}
 			if _, err := c.prepareBoxVolumeMounts(ctx, owner.NativeName(), launch.Volumes, true); err != nil {
@@ -363,6 +454,7 @@ func (c *Client) AuthorizedProtectedBoot(
 			return nil, errProtectedBox
 		}
 		owner.BootAttempt = attempt
+		owner.Direct = false
 		if err := lease.SaveProtectedAllocation(*owner); err != nil {
 			return nil, err
 		}
@@ -492,16 +584,10 @@ func (c *Client) retireAuthorizedAllocation(
 	if err != nil && !boxlite.IsNotFound(err) {
 		return nil, err
 	}
-	if err := c.confirmNativeAllocationAbsent(ctx, name); err != nil {
-		return nil, err
-	}
-	if err := c.removeBoxVolumeMountRecord(ctx, name); err != nil {
-		return nil, err
-	}
-	if err := confirmAllocationVolumeRecordAbsent(name); err != nil {
-		return nil, err
-	}
-	if err := lease.ClearProtectedAllocation(); err != nil {
+	// A later drain can bring the same Cloud ID back with another native ID.
+	// Evict the retired handle while this attempt still owns the target lease.
+	c.forgetBox(boxID)
+	if err := c.finishAllocationRemoval(ctx, lease, name); err != nil {
 		return nil, err
 	}
 	evidence.AllocationClosed = true

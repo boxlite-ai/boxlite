@@ -13,6 +13,7 @@ import { BoxMigration } from '../entities/box-migration.entity'
 import { Job } from '../entities/job.entity'
 import { Runner } from '../entities/runner.entity'
 import { BoxMigrationState } from '../enums/box-migration-state.enum'
+import { ProxyBootStore } from '../outbound-proxy/proxy-boot.store'
 import { JobStatus } from '../enums/job-status.enum'
 import { JobType } from '../enums/job-type.enum'
 import { BoxLookupCacheInvalidationService } from './box-lookup-cache-invalidation.service'
@@ -86,6 +87,7 @@ export class BoxMigrationJobReceiver {
     private readonly dataSource: DataSource,
     private readonly redisLockProvider: RedisLockProvider,
     private readonly boxLookupCacheInvalidationService: BoxLookupCacheInvalidationService,
+    private readonly boots?: ProxyBootStore,
   ) {}
 
   /**
@@ -96,6 +98,8 @@ export class BoxMigrationJobReceiver {
    * migration until the lock's TTL ran out.
    */
   async handleJobCompletion(job: Job): Promise<void> {
+    // A late ordinary callback cannot complete or unlock a protected transfer.
+    if (await this.boots?.hasReference(job.resourceId)) return
     try {
       if (job.status === JobStatus.COMPLETED) {
         await this.applySuccess(job)
@@ -217,46 +221,50 @@ export class BoxMigrationJobReceiver {
           return null
         }
 
-        //  Neither row is stamped. `migrate.updatedAt` is the copy ValidCheck
-        //  compares against, and this is the last step that reads it: past the
-        //  commit point the migration only discards what it left behind, and a
-        //  re-drain re-copies the box's own `updatedAt` when it claims the row.
-        const movedUpdate = await entityManager
-          .createQueryBuilder()
-          .update(Box)
-          .set({ runnerId: targetRunnerId, updatedAt: () => BOX_MONOTONIC_UPDATED_AT_SQL })
-          .where('id = :id', { id: box.id })
-          .returning(['updatedAt'])
-          .execute()
-        box.runnerId = targetRunnerId
-        box.updatedAt = movedUpdate.raw[0]?.updatedAt ?? box.updatedAt
-
-        await this.updateMigration(entityManager, box.id, BoxMigrationState.PENDING_IMPORT, {
-          state: BoxMigrationState.PENDING_DISCARD_EXPORTED,
-          runnerId: sourceRunnerId,
-        })
-
-        this.logger.log(`Box ${box.id} moved from runner ${sourceRunnerId} to runner ${targetRunnerId}`)
-        return box
+        return this.commitImport(entityManager, box, targetRunnerId)
       },
     )
+    if (moved) await this.invalidateMoved(moved)
+  }
 
-    if (moved) {
-      //  The cached box still names the runner that no longer serves it.
-      await this.boxLookupCacheInvalidationService.invalidateAndWait({
-        id: moved.id,
-        organizationId: moved.organizationId,
-        name: moved.name,
-        runnerId: moved.runnerId,
-        state: moved.state,
-        desiredState: moved.desiredState,
-        pending: moved.pending,
-        autoResume: moved.autoResume,
-        autoStop: moved.autoStop,
-        creationAdmission: moved.creationAdmission,
-        updatedAt: moved.updatedAt,
-      })
-    }
+  // Both transports commit the same Box and discard the same source. The caller
+  // holds both rows and has checked the original timestamp under that lock.
+  async commitImport(entityManager: EntityManager, box: Box, targetRunnerId: string) {
+    const sourceRunnerId = box.runnerId
+    const movedUpdate = await entityManager
+      .createQueryBuilder()
+      .update(Box)
+      .set({ runnerId: targetRunnerId, updatedAt: () => BOX_MONOTONIC_UPDATED_AT_SQL })
+      .where('id = :id', { id: box.id })
+      .returning(['updatedAt'])
+      .execute()
+    box.runnerId = targetRunnerId
+    box.updatedAt = movedUpdate.raw[0]?.updatedAt ?? box.updatedAt
+
+    await this.updateMigration(entityManager, box.id, BoxMigrationState.PENDING_IMPORT, {
+      state: BoxMigrationState.PENDING_DISCARD_EXPORTED,
+      runnerId: sourceRunnerId,
+    })
+
+    this.logger.log(`Box ${box.id} moved from runner ${sourceRunnerId} to runner ${targetRunnerId}`)
+    return box
+  }
+
+  async invalidateMoved(moved: Box) {
+    //  The cached box still names the runner that no longer serves it.
+    await this.boxLookupCacheInvalidationService.invalidateAndWait({
+      id: moved.id,
+      organizationId: moved.organizationId,
+      name: moved.name,
+      runnerId: moved.runnerId,
+      state: moved.state,
+      desiredState: moved.desiredState,
+      pending: moved.pending,
+      autoResume: moved.autoResume,
+      autoStop: moved.autoStop,
+      creationAdmission: moved.creationAdmission,
+      updatedAt: moved.updatedAt,
+    })
   }
 
   /** The archive a turned-around migration left on the object store is gone. */

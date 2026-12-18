@@ -19,6 +19,8 @@ import { catchError, Observable, of } from 'rxjs'
 import { BoxRequestReplayService, ReplayResource, REPLAY_HEARTBEAT_MS } from './box-request-replay.service'
 import { replayIdentity, replayPolicy, REPLAY_ONLY, REPLAY_RESOURCE, validateReplayKey } from './request-replay-policy'
 import { captureReplayResponse } from './request-replay-response'
+import { isOutboundPut } from './box-write-json'
+import { validateOutboundPut } from './outbound-put'
 import { OrganizationAuthContext } from '../common/interfaces/auth-context.interface'
 import { hasNoEffect } from '../common/replay-no-effect'
 import { isProxyCredentialWrite } from '../box/outbound-proxy/proxy-registry-body'
@@ -47,6 +49,7 @@ export class RequestReplayInterceptor implements NestInterceptor, OnModuleDestro
   async intercept(context: ExecutionContext, next: CallHandler): Promise<Observable<unknown>> {
     if (context.getType() !== 'http') return next.handle()
     const req = context.switchToHttp().getRequest<ReplayRequest>()
+    if (isOutboundPut(req.method, req.path)) validateOutboundPut(req.body, req.headers)
     let emptyProxyPatch = false
     if (req.method === 'PATCH' && isProxyCredentialWrite(req.method, req.path)) {
       proxyName(req.params.name)

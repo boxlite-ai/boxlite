@@ -62,20 +62,24 @@ async fn protected_boot_restart_cannot_claim_an_unused_reservation() {
     let (_home, bx, key) = reserved_proxy_box().await;
     let mut other = key.clone();
     other.attempt_id = OutboundRevision::fresh();
-    let result = bx
-        .bootstrap_protected(ProtectedBootRequest {
-            key: other,
-            scheme: Some("https".into()),
-            host: Some("8.8.8.8".into()),
-            port: Some(443),
-            doh_url: "https://resolver.example.com/dns-query".into(),
-            doh_address: "1.1.1.1:443".parse().unwrap(),
-            credential: None,
-            recovery_generation: Some(OutboundRevision::fresh()),
-            restart: true,
-        })
-        .await;
-    assert!(result.is_err());
+    let restart = || ProtectedBootRequest {
+        key: other.clone(),
+        scheme: Some("https".into()),
+        host: Some("8.8.8.8".into()),
+        port: Some(443),
+        doh_url: "https://resolver.example.com/dns-query".into(),
+        doh_address: "1.1.1.1:443".parse().unwrap(),
+        credential: None,
+        recovery_generation: Some(OutboundRevision::fresh()),
+        restart: true,
+    };
+    assert!(bx.bootstrap_protected(restart()).await.is_err());
+    assert!(
+        bx.bootstrap_migrated(restart(), key.attempt_id.clone())
+            .await
+            .is_err(),
+        "an allocation ID alone cannot attest an imported disk"
+    );
     assert!(
         !bx.has_protected_boot().await.unwrap(),
         "restart claimed a fresh reservation"
@@ -287,6 +291,7 @@ async fn protected_boot_gate_retirement_requires_durable_seal() {
     let epoch = OutboundRevision::fresh();
     let generation = OutboundRevision::fresh();
     let record = ProtectedBootState {
+        minimum_updated_at_ms: 0,
         active: Some(ProtectedBootAttempt {
             key: key.clone(),
             epoch: epoch.clone(),
@@ -342,6 +347,7 @@ async fn protected_boot_gate_retirement_requires_durable_seal() {
     candidate.snapshot.revision = OutboundRevision::fresh();
     saved.outbound.pending = Some(ProtectedRoutePending {
         update: ProtectedRouteUpdate {
+            reserved_at_ms: 42,
             attempt_id: OutboundRevision::fresh(),
             predecessor: current,
             candidate,

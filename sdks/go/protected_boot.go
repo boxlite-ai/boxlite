@@ -28,6 +28,7 @@ const (
 	ProtectedRemoveRetiredAllocation
 	protectedAllocationRead
 	ProtectedStopAndRetire
+	RunnerStampedOutbound
 )
 
 // RunnerProtectedBoot invokes the local bootstrap ABI. Transport authority and

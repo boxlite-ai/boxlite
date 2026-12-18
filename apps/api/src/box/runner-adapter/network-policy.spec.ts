@@ -4,7 +4,7 @@ import { Runner } from '../entities/runner.entity'
 describe('outbound policy runner control', () => {
   afterEach(() => jest.restoreAllMocks())
 
-  const runner = { apiUrl: 'http://runner.test/', apiKey: 'test-key' } as Runner
+  const runner = { apiUrl: 'http://runner.test/', apiKey: 'test-key', apiVersion: '2' } as Runner
 
   it('sends an authenticated replacement and waits for acknowledgement', async () => {
     const fetcher = jest.spyOn(global, 'fetch').mockResolvedValue(new Response('{}', { status: 200 }))
@@ -17,6 +17,23 @@ describe('outbound policy runner control', () => {
         body: '{"mode":"enabled","allow_net":[]}',
       }),
     )
+  })
+
+  it('keeps ordinary V0 updates free of proxy protocol headers', async () => {
+    const fetcher = jest.spyOn(global, 'fetch').mockResolvedValue(new Response('{}', { status: 200 }))
+    await setRunnerOutbound({ ...runner, apiVersion: '0' } as Runner, 'box', { mode: 'enabled', allow_net: [] }, 41)
+    expect(new Headers(fetcher.mock.calls[0][1]?.headers).has('X-Boxlite-Box-Updated-At-Ms')).toBe(false)
+  })
+
+  it('keeps the locked row timestamp on both the update and compensation', async () => {
+    const fetcher = jest.spyOn(global, 'fetch').mockResolvedValue(new Response('{}', { status: 200 }))
+    await setRunnerOutbound(runner, 'box', { mode: 'disabled', allow_net: [] }, 41)
+    await setRunnerOutbound(runner, 'box', { mode: 'enabled', allow_net: [] }, 41)
+    expect(fetcher.mock.calls.map(([, init]) => new Headers(init?.headers).get('X-Boxlite-Box-Updated-At-Ms'))).toEqual(
+      ['41', '41'],
+    )
+    await expect(setRunnerOutbound(runner, 'box', { mode: 'enabled', allow_net: [] }, NaN)).rejects.toThrow('timestamp')
+    expect(fetcher).toHaveBeenCalledTimes(2)
   })
 
   it('rejects legacy runners instead of reporting success', async () => {
