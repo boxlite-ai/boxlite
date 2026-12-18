@@ -90,6 +90,13 @@ export function runnerLogConfig() {
         'keep_keys(log.attributes, ["component", "runtime_id"])',
       ] },
       { context: 'log', error_mode: 'silent', statements },
+      // The Go hook emits fields in map order. Only inspect the sanitized shim message.
+      { context: 'log', error_mode: 'silent', conditions: [
+        `log.attributes["component"] == "shim" and log.severity_text == "INFO" and IsMatch(log.body, ${quote(prefix + raw`gvproxy: gvproxy runtime metrics [^\r\n]+\z`)})`,
+      ], statements: ['heap_alloc_mb', 'sys_mb', 'num_gc', 'goroutines', 'cgo_calls'].map(field => {
+        const pattern = quote(raw` ${field}=(?P<value>[0-9]+)(?: |\z)`)
+        return `set(log.attributes["gvproxy.${field}"], ExtractPatterns(log.body, ${pattern})["value"])`
+      }) },
     ] } },
     connectors: { count: { logs: { 'boxlite.mask.fallback': { conditions: ['attributes["mask.fallback"] == true'] } } } },
     exporters: {

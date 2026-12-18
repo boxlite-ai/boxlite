@@ -31,8 +31,8 @@ async function ports(count: number) {
   }
 }
 
-async function eventually(label: string, check: () => Promise<boolean>) {
-  for (let attempt = 0; attempt < 120; attempt++) {
+async function eventually(label: string, check: () => Promise<boolean>, attempts = 120) {
+  for (let attempt = 0; attempt < attempts; attempt++) {
     if (await check()) return
     await delay(200)
   }
@@ -157,8 +157,8 @@ async function startRunner({ home, api, runner, launch, endpoint }: Pipeline) {
     return response.status
   }
   const image = process.env.RUNNER_LOG_IMAGE || 'docker.io/library/alpine:3.21'
-  const create = (id: string, image: string) => request('/boxes', {
-    id, image, cpuQuota: 1, memoryQuota: 0.5, storageQuota: 2, osUser: 'root', outboundEnabled: false, skipStart: false,
+  const create = (id: string, image: string, outboundEnabled = false) => request('/boxes', {
+    id, image, cpuQuota: 1, memoryQuota: 0.5, storageQuota: 2, osUser: 'root', outboundEnabled, skipStart: false,
   })
   return { request, create, image }
 }
@@ -217,13 +217,51 @@ async function verify({ sql }: Pipeline, files: Records, runtimeId: string, miss
   assert.equal(await sql("SELECT count() FROM otel.otel_logs WHERE ServiceName IN ('boxlite-runtime','boxlite-shim')"), '0')
 }
 
+async function verifyGvproxy({ sql, home }: Pipeline, shimFile: string) {
+  const fields = ['heap_alloc_mb', 'sys_mb', 'num_gc', 'goroutines', 'cgo_calls']
+  const query = `SELECT Body, LogAttributes FROM ${internal} WHERE ServiceName='boxlite-shim'
+    AND position(Body, 'gvproxy runtime metrics ') > 0 LIMIT 1 FORMAT JSONEachRow`
+  // The Go bridge samples every 30 seconds. Wait for a real sample after startup.
+  await eventually('gvproxy sample in ClickHouse', async () => Boolean(await sql(query)), 225)
+  const { Body, LogAttributes } = JSON.parse(await sql(query))
+  assert.ok(readFileSync(shimFile, 'utf8').split('\n').includes(Body))
+  for (const field of fields) {
+    const value = Body.split(' ').find((part: string) => part.startsWith(field + '='))?.split('=')[1]
+    assert.match(value, /^\d+$/)
+    assert.equal(LogAttributes['gvproxy.' + field], value, field)
+  }
+  assert.deepEqual(Object.keys(LogAttributes).filter(k => k.startsWith('gvproxy.')).sort(),
+    fields.map(field => 'gvproxy.' + field).sort())
+
+  // Replay the observed prefix with partial data and lookalikes in separate files.
+  const prefix = Body.split('gvproxy runtime metrics ')[0]
+  const partial = prefix + 'gvproxy runtime metrics cgo_calls=0 sys_mb=12x id=7 heap_alloc_mb=3'
+  const unrelated = partial.replace('gvproxy:', 'other:')
+  const logs = join(home, 'boxes', 'boundary', 'logs')
+  mkdirSync(logs, { recursive: true })
+  writeFileSync(join(logs, 'boxlite-shim.log'), partial + '\n' + unrelated + '\n')
+  writeFileSync(join(home, 'logs', 'boxlite.log'), partial + '\n')
+  const boundary = `SELECT ServiceName, Body, LogAttributes FROM ${internal}
+    WHERE position(Body, 'sys_mb=12x') > 0 FORMAT JSONEachRow`
+  await eventually('partial gvproxy records', async () => (await sql(boundary)).split('\n').length === 3)
+  const rows = (await sql(boundary)).split('\n').map(line => JSON.parse(line))
+  assert.deepEqual(rows.map(row => [row.ServiceName, row.Body]).sort(), [
+    ['boxlite-runtime', partial], ['boxlite-shim', partial], ['boxlite-shim', unrelated],
+  ].sort())
+  for (const row of rows) {
+    const attributes = Object.fromEntries(Object.entries(row.LogAttributes).filter(([k]) => k.startsWith('gvproxy.')))
+    const isSample = row.ServiceName === 'boxlite-shim' && row.Body === partial
+    assert.deepEqual(attributes, isSample ? { 'gvproxy.cgo_calls': '0', 'gvproxy.heap_alloc_mb': '3' } : {})
+  }
+}
+
 async function run(t: TestContext, offline: boolean) {
   const pipeline = await startPipeline(t, offline)
   const { home } = pipeline
   const { request, create, image } = await startRunner(pipeline)
   const id = 'test-' + randomUUID().slice(0, 8)
   const missing = 'missing-' + randomUUID().slice(0, 8)
-  assert.equal(await create(id, image), 201)
+  assert.equal(await create(id, image, !offline), 201)
   try {
     assert.equal(await request('/v1/boxes/' + id + '/metrics'), 200)
     const boxes = readdirSync(join(home, 'boxes'))
@@ -236,6 +274,7 @@ async function run(t: TestContext, offline: boolean) {
     t.diagnostic('Local records by source: ' + files.map(f => f.count).join(' runtime, ') + ' shim')
     if (offline) await recover(pipeline, files)
     await verify(pipeline, files, runtimeId, missing, offline)
+    if (!offline) await verifyGvproxy(pipeline, files[1].file)
   } finally {
     await request('/boxes/' + id + '/stop', { force: false })
     await request('/boxes/' + id + '/destroy', {})

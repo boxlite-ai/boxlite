@@ -90,6 +90,33 @@ and severity may appear as a separate record and lose the surrounding excerpt's 
 Inspect the local fallback count at `127.0.0.1:9464/metrics` and compare real
 multiline records with the original files before expanding a rollout.
 
+### Inspect gvproxy memory and activity
+
+Each network-enabled shim running gvproxy can emit an INFO sample every 30 seconds.
+The reader keeps the sanitized body and copies five decimal values into
+`LogAttributes` on the same row. A missing or malformed value stays absent.
+Short-lived shims can exit before their first sample.
+
+```sql
+SELECT Timestamp,
+       toUInt64OrNull(LogAttributes['gvproxy.heap_alloc_mb']) AS heap_mib,
+       toUInt64OrNull(LogAttributes['gvproxy.sys_mb']) AS sys_mib,
+       toUInt64OrNull(LogAttributes['gvproxy.goroutines']) AS goroutines,
+       toUInt64OrNull(LogAttributes['gvproxy.num_gc']) AS gc_total,
+       toUInt64OrNull(LogAttributes['gvproxy.cgo_calls']) AS cgo_total
+FROM otel.otel_internal_logs
+WHERE Timestamp > now() - INTERVAL 1 HOUR
+  AND ServiceName = 'boxlite-shim'
+  AND ResourceAttributes['host.name'] = {runner:String}
+  AND LogAttributes['runtime_id'] = {runtime_id:String}
+  AND mapContains(LogAttributes, 'gvproxy.heap_alloc_mb')
+ORDER BY Timestamp
+```
+
+Memory values describe the embedded Go runtime in whole MiB. GC and cgo counts
+are cumulative within a process and can reset when the shim restarts.
+These fields stay in the internal log table and produce no OTLP metrics.
+
 ### Run the diagnostic log E2E tests
 
 Run `make test:e2e:runner-logs` on a Linux development host with writable
@@ -108,7 +135,9 @@ tags so the failed pull produces a real runtime error.
 
 The first case starts a Box and checks its metrics, then requests a missing tag.
 It compares local timestamps and severities against the internal table and checks
-the ordinary table separately. The second case keeps the central Collector
+the ordinary table separately. It enables networking and waits for a real
+gvproxy sample to check all five attributes against the shim log.
+The second case keeps the central Collector
 offline, waits for queue admission, kills the reader and moves the source files
 out of its globs. Only the persistent queue can supply the records after restart.
 
