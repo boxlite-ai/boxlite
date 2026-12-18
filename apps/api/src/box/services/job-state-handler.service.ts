@@ -144,7 +144,7 @@ export class JobStateHandlerService {
           // compensation's REJECTED gate filters boxes that were never
           // rejected, so arm the trigger and let the gate decide.
           needsCompensation = true
-          return await this.handleUnmatchedCreateBoxCompletion(job, updateData)
+          return await this.handleUnmatchedCreateBoxCompletion(job, updateData, reportedImageDigest)
         }
         applied = true
         needsCompensation = box.creationAdmission !== BoxCreationAdmission.ADMITTED
@@ -260,6 +260,7 @@ export class JobStateHandlerService {
     }
     try {
       await this.curatedImagePins?.remember(box.runnerId, box.image, digest)
+      this.logger.debug(`Pinned image ${box.image} for runner ${box.runnerId} from the create completion`)
     } catch (error) {
       this.logger.warn(
         `Failed to pin image ${box.image} for runner ${box.runnerId}: ${error instanceof Error ? error.message : String(error)}`,
@@ -278,13 +279,18 @@ export class JobStateHandlerService {
    * decision for it.
    */
   @WithInstrumentation('box.create_job_completion_cold_path')
-  private async handleUnmatchedCreateBoxCompletion(job: Job, updateData: Partial<Box>): Promise<boolean> {
+  private async handleUnmatchedCreateBoxCompletion(
+    job: Job,
+    updateData: Partial<Box>,
+    reportedImageDigest?: string,
+  ): Promise<boolean> {
     const boxId = job.resourceId
     const box = await this.boxRepository.findOne({ where: { id: boxId }, cache: false })
     if (!box) {
       this.logger.warn(`Box ${boxId} was not eligible for CREATE_BOX completion for job ${job.id}`)
       return false
     }
+    const runnerMismatch = Boolean(box.runnerId) && box.runnerId !== job.runnerId
 
     // A stalled start completed the box before this CREATE_BOX job finished.
     // The state write already happened, so only the reported metadata may be
@@ -301,6 +307,7 @@ export class JobStateHandlerService {
           if (!(error instanceof BoxConflictError)) throw error
         }
       }
+      if (!runnerMismatch) await this.pinCreatedBoxImage(box, reportedImageDigest)
       if (box.organizationId !== BOX_WARM_POOL_UNASSIGNED_ORGANIZATION) {
         recordBoxJobOutcome('box.create', job.status, box, job)
       }
@@ -310,7 +317,6 @@ export class JobStateHandlerService {
     // A startup timeout marked the box ERROR without cancelling its
     // still-PENDING job, and the runner finished that job late. Recover the row
     // with completion's statement machinery so the STARTED usage period opens.
-    const runnerMismatch = Boolean(box.runnerId) && box.runnerId !== job.runnerId
     if (
       box.state === BoxState.ERROR &&
       box.desiredState === BoxDesiredState.STARTED &&
@@ -326,6 +332,7 @@ export class JobStateHandlerService {
         return false
       }
       this.logger.warn(`Recovered box ${boxId} from a create timeout its CREATE_BOX job ${job.id} outlived`)
+      await this.pinCreatedBoxImage(recovered, reportedImageDigest)
       if (recovered.organizationId !== BOX_WARM_POOL_UNASSIGNED_ORGANIZATION) {
         recordBoxJobOutcome('box.create', job.status, recovered, job)
       }
@@ -367,6 +374,7 @@ export class JobStateHandlerService {
         return false
       }
       this.logger.warn(`Recovered box ${boxId} from a reconciliation error its CREATE_BOX job ${job.id} outlived`)
+      await this.pinCreatedBoxImage(recovered, reportedImageDigest)
       if (recovered.organizationId !== BOX_WARM_POOL_UNASSIGNED_ORGANIZATION) {
         recordBoxJobOutcome('box.create', job.status, recovered, job)
       }

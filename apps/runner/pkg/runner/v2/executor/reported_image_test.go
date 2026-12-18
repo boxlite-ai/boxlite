@@ -197,3 +197,51 @@ func TestBackendWithoutDigestCapabilityOmitsField(t *testing.T) {
 		t.Fatal("backend without capability attached a digest")
 	}
 }
+
+// An owed report with an empty digest carries nothing: the digest field must
+// never go out empty, which the control plane would refuse as a non-sha256.
+func TestCreateBoxCompletionOmitsEmptyDigest(t *testing.T) {
+	backend := &reportedImageBackend{fakeBackend: &fakeBackend{calls: &callLog{}}, createdBoxID: testBoxId, daemonVersion: "daemon-v1", digest: "", pending: true}
+
+	reports := newReportedImageExecutor(t, backend)
+
+	attempts := reports.snapshot()
+	if len(attempts) != 1 {
+		t.Fatalf("terminal reports = %d, want 1", len(attempts))
+	}
+	if _, ok := reportedDigestOf(t, attempts[0].body); ok {
+		t.Fatal("empty digest was attached to the report")
+	}
+}
+
+// A report retry (429 then success) must carry the same digest on every
+// attempt: a lost digest on the winning attempt would silently drop the pin
+// for boxes whose tick channel never fires.
+func TestCreateBoxCompletionDigestSurvivesReportRetry(t *testing.T) {
+	digest := "sha256:" + strings.Repeat("34", 32)
+	backend := &reportedImageBackend{fakeBackend: &fakeBackend{calls: &callLog{}}, createdBoxID: testBoxId, daemonVersion: "daemon-v1", digest: digest, pending: true}
+
+	reports := &jobStatusReports{}
+	config := apiclient.NewConfiguration()
+	config.Servers = apiclient.ServerConfigurations{{URL: "http://runner-report.test"}}
+	config.HTTPClient = &http.Client{Transport: jobStatusRoundTripper(func(request *http.Request) (*http.Response, error) {
+		attempt := reports.record(t, request)
+		if attempt == 1 {
+			return jobStatusResponse(request, http.StatusTooManyRequests, "")
+		}
+		return jobStatusResponse(request, http.StatusOK, "")
+	})}
+	executor := &Executor{reportCtx: t.Context(), log: slog.New(slog.NewTextHandler(io.Discard, nil)), client: apiclient.NewAPIClient(config), backend: backend}
+	executor.Execute(t.Context(), reportedImageJob())
+
+	attempts := reports.snapshot()
+	if len(attempts) != 2 {
+		t.Fatalf("terminal reports = %d, want 2 (one 429, one success)", len(attempts))
+	}
+	for i, attempt := range attempts {
+		got, ok := reportedDigestOf(t, attempt.body)
+		if !ok || got != digest {
+			t.Fatalf("attempt %d: reportedImage = %q present=%v, want %q", i+1, got, ok, digest)
+		}
+	}
+}

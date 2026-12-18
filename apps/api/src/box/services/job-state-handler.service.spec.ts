@@ -10,7 +10,7 @@ import { JobType } from '../enums/job-type.enum'
 import { ResourceType } from '../enums/resource-type.enum'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
 import { BoxState } from '../enums/box-state.enum'
-import { BOX_CREATE_TIMEOUT_ERROR_REASON } from '../constants/box.constants'
+import { BOX_CREATE_TIMEOUT_ERROR_REASON, BOX_WARM_POOL_UNASSIGNED_ORGANIZATION } from '../constants/box.constants'
 import { getStateChangeLockKey } from '../utils/lock-key.util'
 
 describe('JobStateHandlerService migration job routing', () => {
@@ -553,5 +553,65 @@ describe('JobStateHandlerService CREATE_BOX completion image pin', () => {
     await expect(h.service.handleJobCompletion(create(), digest)).resolves.toBeUndefined()
 
     expect(h.boxRepository.completeCreateBox).toHaveBeenCalledTimes(1)
+  })
+
+  // pinCreatedBoxImage runs before the unassigned-organization guard: warm-pool
+  // stock boxes are the main source of curated creations, so they pin like any
+  // other box. This test locks that order — moving the pin inside the guard
+  // would silently stop warm-pool pins behind a green suite.
+  it('pins warm-pool boxes too', async () => {
+    const h = makePinService({ ...box, organizationId: BOX_WARM_POOL_UNASSIGNED_ORGANIZATION })
+
+    await h.service.handleJobCompletion(create(), digest)
+
+    expect(h.curatedImagePins.remember).toHaveBeenCalledWith('runner-1', box.image, digest)
+  })
+
+  it('pins nothing on a FAILED callback even when it carries a digest', async () => {
+    const h = makePinService(box)
+    h.boxRepository.findOne = jest.fn().mockResolvedValue(box)
+
+    await h.service.handleJobCompletion(
+      new Job({
+        id: 'job-1',
+        type: JobType.CREATE_BOX,
+        status: JobStatus.FAILED,
+        runnerId: 'runner-1',
+        resourceType: ResourceType.BOX,
+        resourceId: 'box-1',
+      }),
+      digest,
+    )
+
+    expect(h.curatedImagePins.remember).not.toHaveBeenCalled()
+  })
+
+  // A box recovered from a create timeout was stuck ERROR for the whole
+  // activity window; its digest used to be dropped here, leaving only the tick
+  // as the pin channel. The recovery arms now pin with the row already in hand.
+  it('pins on the cold path when the completion recovers a create timeout', async () => {
+    const h = makePinService(null)
+    h.boxRepository.findOne = jest.fn().mockResolvedValue({
+      id: 'box-1',
+      organizationId: 'org-1',
+      runnerId: 'runner-1',
+      image: box.image,
+      imageIsOrgOwned: false,
+      state: BoxState.ERROR,
+      desiredState: BoxDesiredState.STARTED,
+      errorReason: BOX_CREATE_TIMEOUT_ERROR_REASON,
+    })
+    h.boxRepository.recoverFromCreateTimeout = jest.fn().mockResolvedValue({
+      id: 'box-1',
+      organizationId: 'org-1',
+      runnerId: 'runner-1',
+      image: box.image,
+      imageIsOrgOwned: false,
+    })
+
+    await h.service.handleJobCompletion(create(), digest)
+
+    expect(h.boxRepository.recoverFromCreateTimeout).toHaveBeenCalledTimes(1)
+    expect(h.curatedImagePins.remember).toHaveBeenCalledWith('runner-1', box.image, digest)
   })
 })

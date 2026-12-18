@@ -393,7 +393,9 @@ func (e *Executor) updateJobStatus(ctx context.Context, job *apiclient.Job, stat
 	// The digest rides the generated model's AdditionalProperties door. The
 	// reportedImage field is a first-class optional property of the API's
 	// UpdateJobStatus schema; the Go client is generated outside this repo, so
-	// the typed field will materialize on its next regeneration.
+	// the typed field will materialize on its next regeneration — switch this
+	// assignment and the wire-shape assertions in reported_image_test.go to
+	// the typed getters at that point (the tests fail loudly, not silently).
 	if status == apiclient.JOBSTATUS_COMPLETED && job.GetType() == apiclient.JOBTYPE_CREATE_BOX {
 		if reporter, ok := e.backend.(backend.ImageDigestReporter); ok {
 			if pulled, pending := reporter.PendingImageReport(job.GetResourceId()); pending && pulled.Digest != "" {
