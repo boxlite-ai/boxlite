@@ -230,7 +230,7 @@ fn run_shim(mut config: InstanceSpec, timing: impl Fn(&str)) -> BoxliteResult<()
 
     // Install SIGTERM handler for graceful shutdown (all boxes, detached or not).
     // When SIGTERM is received: Guest.Shutdown() RPC (flush qcow2) → re-raise SIGTERM.
-    install_graceful_shutdown_handler(transport, instance.signal_stop());
+    install_graceful_shutdown_handler(transport);
 
     // Start parent watchdog if detach=false.
     // The parent holds the write end of a pipe (fd 3 in this process).
@@ -261,7 +261,8 @@ fn run_shim(mut config: InstanceSpec, timing: impl Fn(&str)) -> BoxliteResult<()
 /// Timeout for graceful shutdown before force kill (in seconds).
 const GRACEFUL_SHUTDOWN_TIMEOUT_SECS: u64 = 5;
 
-use vmm::engine::GUEST_SHUTDOWN_TIMEOUT_SECS;
+/// Timeout for guest RPC shutdown (filesystem sync) in seconds.
+const GUEST_SHUTDOWN_TIMEOUT_SECS: u64 = 3;
 
 /// Install SIGTERM handler for graceful VM shutdown.
 ///
@@ -272,10 +273,7 @@ use vmm::engine::GUEST_SHUTDOWN_TIMEOUT_SECS;
 /// triggers a graceful guest shutdown with filesystem sync. Without this handler,
 /// SIGTERM would immediately kill the process, risking qcow2 COW disk buffer loss
 /// and ext4 filesystem corruption on next restart.
-fn install_graceful_shutdown_handler(
-    transport: boxlite_shared::BoxTransport,
-    stop: Option<vmm::engine::SignalStop>,
-) {
+fn install_graceful_shutdown_handler(transport: boxlite_shared::BoxTransport) {
     use signal_hook::consts::signal::SIGTERM;
     use signal_hook::iterator::Signals;
 
@@ -296,47 +294,43 @@ fn install_graceful_shutdown_handler(
             }
         }
 
-        shutdown_before_exit(transport, stop);
+        // Guest.Shutdown() RPC — flush qcow2 buffers (critical for data integrity)
+        match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(rt) => {
+                let session = boxlite::GuestSession::new(transport);
+                let result = rt.block_on(async {
+                    tokio::time::timeout(Duration::from_secs(GUEST_SHUTDOWN_TIMEOUT_SECS), async {
+                        match session.guest().await {
+                            Ok(mut guest) => {
+                                let _ = guest.shutdown().await;
+                            }
+                            Err(e) => {
+                                tracing::debug!("Could not connect to guest for shutdown: {e}");
+                            }
+                        }
+                    })
+                    .await
+                });
+                match result {
+                    Ok(()) => tracing::info!("Guest shutdown completed (filesystems synced)"),
+                    Err(_) => tracing::warn!(
+                        timeout_secs = GUEST_SHUTDOWN_TIMEOUT_SECS,
+                        "Guest shutdown timed out"
+                    ),
+                }
+            }
+            Err(e) => tracing::warn!("Failed to build tokio runtime for guest shutdown: {e}"),
+        }
+
         // Re-raise SIGTERM with default handler for correct exit status (128+15=143)
         unsafe {
             libc::signal(libc::SIGTERM, libc::SIG_DFL);
             libc::raise(libc::SIGTERM);
         }
     });
-}
-
-/// Control may block behind an in-flight socket stop. Bound the entire wait,
-/// including any fallback RPC, and let SIGTERM end a stalled worker on exit.
-fn shutdown_before_exit(
-    transport: boxlite_shared::BoxTransport,
-    stop: Option<vmm::engine::SignalStop>,
-) {
-    let deadline = Instant::now() + Duration::from_secs(GUEST_SHUTDOWN_TIMEOUT_SECS);
-    let (done, result) = std::sync::mpsc::channel();
-    let worker = thread::Builder::new().spawn(move || {
-        let synced = match stop.map(|submit| submit()) {
-            Some(Ok(synced)) => synced,
-            Some(Err(error)) => {
-                tracing::warn!(%error, "Signal stop failed");
-                false
-            }
-            None => false,
-        };
-        if !synced
-            && Instant::now() < deadline
-            && let Err(error) = vmm::engine::shutdown_guest(transport)
-        {
-            tracing::warn!(%error, "Guest shutdown failed");
-        }
-        let _ = done.send(());
-    });
-    if let Err(error) = worker {
-        tracing::warn!(%error, "Failed to spawn shutdown worker");
-    } else if let Err(error) =
-        result.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-    {
-        tracing::warn!(%error, "Guest shutdown did not complete before exit");
-    }
 }
 
 /// Start a watchdog thread that detects parent death via pipe POLLHUP.
@@ -390,7 +384,3 @@ fn start_parent_watchdog() {
         std::process::exit(137); // 128 + 9 (SIGKILL)
     });
 }
-
-#[cfg(test)]
-#[path = "tests/shutdown.rs"]
-mod shutdown_tests;

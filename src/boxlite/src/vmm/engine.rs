@@ -47,33 +47,8 @@ impl VmmConfig {
     }
 }
 
-/// Called once on the shim signal thread before the process terminates.
-pub type SignalStop = Box<dyn FnOnce() -> super::VmmResult<bool> + Send>;
-
-/// Guest sync budget shared with the parent watchdog.
-pub const GUEST_SHUTDOWN_TIMEOUT_SECS: u64 = 3;
-
-/// Run the bounded guest sync on a dedicated thread outside Tokio.
-pub fn shutdown_guest(transport: boxlite_shared::BoxTransport) -> super::VmmResult<()> {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    let session = crate::GuestSession::new(transport);
-    let budget = std::time::Duration::from_secs(GUEST_SHUTDOWN_TIMEOUT_SECS);
-    rt.block_on(async {
-        tokio::time::timeout(budget, async { session.guest().await?.shutdown().await })
-            .await
-            .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
-        Ok(())
-    })
-}
-
 /// Internal trait for engine-specific VMM instance implementations.
 pub(crate) trait VmmInstanceImpl {
-    fn signal_stop(&self) -> Option<SignalStop> {
-        None
-    }
-
     /// Transfer control to the Box and run until it exits.
     fn enter(self: Box<Self>) -> BoxliteResult<()>;
 }
@@ -88,11 +63,6 @@ pub struct VmmInstance {
 }
 
 impl VmmInstance {
-    /// Obtain the signal callback before handing the current thread to the engine.
-    pub fn signal_stop(&self) -> Option<SignalStop> {
-        self.inner.signal_stop()
-    }
-
     /// Create a new VmmInstance from an engine-specific implementation.
     #[allow(dead_code)] // Used by engine implementations (e.g., krun) behind feature gates
     pub(crate) fn new(inner: Box<dyn VmmInstanceImpl>) -> Self {

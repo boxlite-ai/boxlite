@@ -12,12 +12,7 @@ const ENGINE: VmmKind = if NATIVE {
 };
 
 fn spec() -> InstanceSpec {
-    let mut spec: InstanceSpec = serde_json::from_str(include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../tests/fixtures/outbound/bootstrap-v1.json"
-    )))
-    .unwrap();
-    spec.box_id = crate::BoxIDMint::mint().to_string();
+    let mut spec = crate::vmm::tests::instance_spec();
     spec.engine = ENGINE;
     if NATIVE {
         spec.nested_virtualization = true;

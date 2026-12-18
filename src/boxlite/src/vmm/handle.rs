@@ -39,15 +39,11 @@ struct RunningVm {
 #[derive(Clone)]
 pub struct VmHandle {
     run: Arc<RunningVm>,
-    fallback: Option<crate::GuestSession>,
 }
 
 impl VmmHandler for VmHandle {
-    fn vm_handle(&self, session: &crate::GuestSession) -> Option<VmHandle> {
-        Some(Self {
-            fallback: Some(session.clone()),
-            ..self.clone()
-        })
+    fn vm_handle(&self) -> Option<VmHandle> {
+        Some(self.clone())
     }
 
     fn pid(&self) -> u32 {
@@ -87,7 +83,6 @@ impl VmHandle {
                 identity,
                 handler: Mutex::new(handler),
             }),
-            fallback: None,
         }
     }
 
@@ -115,24 +110,10 @@ impl VmHandle {
         Ok(VmExitReason::Unknown)
     }
 
-    /// Attempt guest shutdown, then terminate and reap the recorded launcher.
+    /// Stop and reap the recorded launcher. Libkrun has no engine control listener.
     pub async fn stop(&self) -> VmmResult<()> {
-        let graceful = async {
-            if !self.request_shutdown().await
-                && let Some(session) = &self.fallback
-                && self.is_running()
-            {
-                tracing::debug!(pid = self.pid(), "Using direct guest shutdown fallback");
-                if let Ok(mut guest) = session.guest().await {
-                    let _ = guest.shutdown().await;
-                }
-            }
-        };
-        if tokio::time::timeout(Duration::from_secs(10), graceful)
-            .await
-            .is_err()
-        {
-            tracing::warn!(pid = self.pid(), "Guest shutdown timed out after 10s");
+        if self.run.identity.engine != VmmKind::Libkrun {
+            self.request_shutdown().await;
         }
         let vm = self.clone();
         Ok(spawn_blocking(move || vm.stop_launcher(Duration::from_secs(2))).await??)
@@ -140,7 +121,7 @@ impl VmHandle {
 
     pub(crate) fn stop_with_timeout(&self, timeout: Duration) -> boxlite_shared::BoxliteResult<()> {
         // Synchronous cleanup can run on an SDK executor thread.
-        if self.run.identity.verify().is_ok() {
+        if self.run.identity.engine != VmmKind::Libkrun && self.run.identity.verify().is_ok() {
             use crate::vmm::vmm_socket::{
                 ControlOp, ControlReply, VmCommand, VmReply, exchange_for_run,
             };

@@ -1,4 +1,5 @@
 use super::*;
+use crate::vmm::tests::instance_spec as spec;
 
 struct Empty;
 impl VmControl for Empty {}
@@ -63,14 +64,6 @@ impl VmControl for Stop {
         self.0.send(()).unwrap();
         Ok(())
     }
-}
-
-fn spec() -> InstanceSpec {
-    serde_json::from_str(include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../tests/fixtures/outbound/bootstrap-v1.json"
-    )))
-    .unwrap()
 }
 
 struct Blocking;
@@ -280,7 +273,13 @@ async fn check_reconnected_stop(natural_exit: bool) {
         drop(child.stdin.take());
         assert_eq!(vm.wait_exit().await.unwrap(), VmExitReason::Unknown);
     }
+    let socket = std::os::unix::net::UnixListener::bind(layout.sockets().vmm_sock()).unwrap();
+    socket.set_nonblocking(true).unwrap();
     vm.stop().await.unwrap();
+    assert_eq!(
+        socket.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
     assert_eq!(child.wait().unwrap_err().raw_os_error(), Some(libc::ECHILD));
     vm.clone().stop().await.unwrap();
     layout.cleanup().unwrap();
@@ -320,7 +319,7 @@ mod dispatch;
 async fn vm_contract_handler_adapter_stops_the_recorded_run_synchronously() {
     use crate::vmm::controller::VmmHandler;
 
-    let (dir, id, layout) = test_layout();
+    let (_dir, id, layout) = test_layout();
     let mut child = std::process::Command::new("cat")
         .stdin(std::process::Stdio::piped())
         .spawn()
@@ -330,11 +329,8 @@ async fn vm_contract_handler_adapter_stops_the_recorded_run_synchronously() {
         start_time: crate::util::process_start_time(child.id()),
     };
     let vm = reconnect_process(id, &layout, VmmKind::Libkrun, process).await;
-    let session = crate::GuestSession::new(boxlite_shared::BoxTransport::Unix {
-        socket_path: dir.path().join("guest.sock"),
-    });
     let mut handler: Box<dyn VmmHandler> = Box::new(vm.clone());
-    let shared = handler.vm_handle(&session).unwrap();
+    let shared = handler.vm_handle().unwrap();
     assert_eq!(shared.pid(), vm.pid());
     assert!(shared.is_running());
     assert!(handler.metrics().unwrap().memory_bytes.is_some());
@@ -361,7 +357,13 @@ async fn vm_contract_handler_adapter_stops_the_recorded_run_synchronously() {
     assert!(crate::util::is_process_alive(process.pid));
 
     std::fs::write(&pid_path, original).unwrap();
+    let socket = std::os::unix::net::UnixListener::bind(layout.sockets().vmm_sock()).unwrap();
+    socket.set_nonblocking(true).unwrap();
     handler.stop().unwrap();
+    assert_eq!(
+        socket.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
     handler.stop().unwrap();
     assert_eq!(child.wait().unwrap_err().raw_os_error(), Some(libc::ECHILD));
     assert!(!shared.is_running());

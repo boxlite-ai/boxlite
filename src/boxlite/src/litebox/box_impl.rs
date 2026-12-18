@@ -38,9 +38,7 @@ use crate::portal::GuestSession;
 use crate::runtime::layout::BoxFilesystemLayout;
 use crate::runtime::rt_impl::SharedRuntimeImpl;
 use crate::runtime::types::BoxStatus;
-use crate::vmm::controller::SharedVmmHandler;
-#[cfg(test)]
-use crate::vmm::controller::VmmHandler;
+use crate::vmm::controller::{SharedVmmHandler, VmmHandler};
 use crate::{BoxID, BoxInfo};
 
 #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
@@ -952,11 +950,8 @@ impl BoxImpl {
                 .handler
                 .lock()
                 .ok()
-                .and_then(|handler| handler.vm_handle(&live.guest_session));
-            if let Some(vm) = vm {
-                vm.stop().await?;
-                stopped_by_handler = true;
-            } else {
+                .and_then(|handler| handler.vm_handle());
+            if vm.as_ref().is_none_or(VmmHandler::is_running) {
                 let guest_shutdown = async {
                     if let Ok(mut guest) = live.guest_session.guest().await {
                         let _ = guest.shutdown().await;
@@ -968,10 +963,13 @@ impl BoxImpl {
                 {
                     tracing::warn!(box_id = %self.config.id, "Guest shutdown timed out after 10s");
                 }
-                if let Ok(mut handler) = live.handler.lock() {
-                    handler.stop()?;
-                    stopped_by_handler = true;
-                }
+            }
+            if let Some(vm) = vm {
+                vm.stop().await?;
+                stopped_by_handler = true;
+            } else if let Ok(mut handler) = live.handler.lock() {
+                handler.stop()?;
+                stopped_by_handler = true;
             }
         }
         // If live_state() failed (vmm_attach said Absent — shim is gone),

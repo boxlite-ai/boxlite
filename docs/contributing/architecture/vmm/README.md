@@ -122,32 +122,27 @@ The shim still calls `create_engine` and `VmmInstance::enter`. The
 [libkrun adapter](../../../../src/boxlite/src/vmm/krun/engine.rs) routes
 creation through `VmRun` after the shim prepares the network endpoint.
 It configures the context once, then calls `krun_start_enter` on the same
-thread. A startup failure retains the hypervisor diagnostic. Before process
-takeover, `VmInstance::run` registers `KrunControl` with the shared listener.
-Native continues to use its existing factory and listener.
+thread. A startup failure retains the hypervisor diagnostic. Libkrun takes
+over the process without registering a `VmControl`. Native continues to use
+its existing factory and listener.
 
 ### How libkrun stops
 
-The SDK clones `VmHandle` with its connected guest session and releases the
-handler lock before awaiting `VmHandle::stop()`. The handle sends `Stop` over `vmm.sock`.
+`BoxImpl` uses the live SDK session to request `Guest.Shutdown` directly.
+The guest stops commands and containers, records exit codes and syncs its
+filesystems. The SDK allows ten seconds for this step and proceeds with
+process cleanup even if the RPC fails or times out. A guest reply alone
+does not establish that the VM has exited.
 
-In the shim, `VmControl::stop()` requests guest shutdown. Libkrun
-allows three seconds for the guest to flush its filesystems. `StopRequested`
-confirms the RPC succeeded. The launcher may still be running.
+`VmHandle` stops the recorded libkrun launcher without contacting `vmm.sock`.
+Both async stop and synchronous cleanup retain the run identity checks.
+Legacy PID-only records use the original `ShimHandler`. The SDK owns PID file
+cleanup, persisted Box state, watcher coordination and auto-removal.
 
-The socket request and direct guest fallback share a ten-second budget. If
-control is unavailable (for example, an older shim), the handle uses the SDK
-session only after checking that the recorded process is still alive and its
-fingerprint matches. A standalone reconnected handle has no SDK session.
-The signal handler shares the control's successful sync record. A lost reply
-or a timeout can still lead to repeated guest teardown.
-
-Even if graceful shutdown fails, the handle sends SIGTERM to the launcher,
-waits up to two seconds before escalating to SIGKILL, and reaps the run.
-Reaping errors propagate to the caller. Synchronous cleanup and forced removal
-bound the control exchange separately from the launcher wait. The SDK owns
-PID file cleanup, persisted Box state, watcher coordination and auto-removal.
-Native and legacy records without a fingerprint retain direct SDK shutdown.
+The SDK allows two seconds after SIGTERM before escalating to SIGKILL.
+With bubblewrap the recorded PID can be the outer launcher. If the shim
+receives SIGTERM, its signal handler independently allows up to three seconds
+for guest shutdown. This does not extend the host's wait.
 
 ### Boot options and device controls
 

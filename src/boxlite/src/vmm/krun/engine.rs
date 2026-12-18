@@ -14,7 +14,6 @@ use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 
 /// Libkrun-specific VMM instance implementation.
 struct KrunVmmInstance {
-    transport: boxlite_shared::BoxTransport,
     context: KrunContext,
     probe: Box<dyn crate::system_check::HypervisorProbe>,
 }
@@ -26,42 +25,12 @@ inventory::submit! {
     }
 }
 
-struct KrunControl {
-    transport: boxlite_shared::BoxTransport,
-    synced: parking_lot::Mutex<bool>,
-}
-
-impl crate::vmm::VmControl for KrunControl {
-    fn stop(&self) -> VmmResult<()> {
-        // The socket and SIGTERM handler share one shutdown per run.
-        let mut synced = self.synced.lock();
-        if *synced {
-            return Ok(());
-        }
-        tracing::info!("KrunControl submitting guest shutdown");
-        // The listener runs inside Hyper. Keep the guest client on its own runtime.
-        let transport = self.transport.clone();
-        std::thread::Builder::new()
-            .name("krun-stop".into())
-            .spawn(move || crate::vmm::engine::shutdown_guest(transport))?
-            .join()
-            .map_err(|_| std::io::Error::other("guest shutdown thread panicked"))??;
-        *synced = true;
-        Ok(())
-    }
-}
-
 impl VmInstance for KrunVmmInstance {
     fn create(spec: InstanceSpec) -> VmmResult<Self> {
         Ok(Krun::prepare(spec)?)
     }
 
-    fn run(self: Box<Self>, ctx: RunContext) -> VmmResult<VmExitReason> {
-        ctx.register_control(std::sync::Arc::new(KrunControl {
-            transport: self.transport,
-            synced: Default::default(),
-        }))?;
-        tracing::info!("KrunVmmInstance entering libkrun with socket control");
+    fn run(self: Box<Self>, _ctx: RunContext) -> VmmResult<VmExitReason> {
         let status = unsafe { self.context.start_enter() };
         if status < 0 {
             let err = BoxliteError::Engine(format!("VM failed to start (libkrun status={status})"));
@@ -72,11 +41,6 @@ impl VmInstance for KrunVmmInstance {
 }
 
 impl VmmInstanceImpl for VmRun {
-    fn signal_stop(&self) -> Option<crate::vmm::engine::SignalStop> {
-        let stop = self.stop_handle();
-        Some(Box::new(move || stop.stop_if_ready()))
-    }
-
     fn enter(self: Box<Self>) -> BoxliteResult<()> {
         self.run().map(|_| ()).map_err(Into::into)
     }
@@ -482,7 +446,6 @@ impl Krun {
         };
 
         Ok(KrunVmmInstance {
-            transport: config.transport,
             context: ctx,
             probe: crate::system_check::hypervisor_probe(),
         })

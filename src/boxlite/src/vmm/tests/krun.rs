@@ -1,18 +1,7 @@
+use crate::vmm::tests::instance_spec as input;
 use crate::vmm::{InstanceSpec, VmmConfig, VmmKind, create_engine};
 use boxlite_shared::BoxliteError;
 use std::{sync::Barrier, thread};
-
-fn input() -> InstanceSpec {
-    let mut spec: InstanceSpec = serde_json::from_str(include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../tests/fixtures/outbound/bootstrap-v1.json"
-    )))
-    .unwrap();
-    spec.network_backend_spec = None;
-    spec.disable_network = true;
-    spec.box_id = crate::BoxIDMint::mint().to_string();
-    spec
-}
 
 fn failure(spec: InstanceSpec) -> BoxliteError {
     create_engine(VmmKind::Libkrun, VmmConfig::default())

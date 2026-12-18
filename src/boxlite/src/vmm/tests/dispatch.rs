@@ -343,15 +343,12 @@ fn stop_request_waits_for_control_acknowledgment() {
 #[tokio::test]
 async fn sdk_shutdown_requires_a_live_control_acknowledgment() {
     let (_dir, id, layout) = test_layout();
-    let vm = reconnect_process(id, &layout, VmmKind::Libkrun, PidRecord::current()).await;
-    let handler: &dyn crate::vmm::controller::VmmHandler = &vm;
-    let session = crate::GuestSession::new(boxlite_shared::BoxTransport::tcp(1));
-    let handle = handler.vm_handle(&session).unwrap();
+    let handle = reconnect_process(id, &layout, VmmKind::Native, PidRecord::current()).await;
     assert!(!handle.request_shutdown().await);
     let devices = Arc::new(Devices::default());
     let control = devices.clone();
     let path = layout.sockets().vmm_sock();
-    let listener = serve_control(&path, VmmKind::Libkrun, move || Some(control.clone())).unwrap();
+    let listener = serve_control(&path, VmmKind::Native, move || Some(control.clone())).unwrap();
     assert!(handle.request_shutdown().await);
     assert!(devices.stopped.swap(false, Ordering::SeqCst));
     std::fs::remove_file(layout.pid_file_path()).unwrap();
@@ -385,7 +382,7 @@ async fn check_stale_stop(sync: bool) {
         pid: child.id(),
         start_time: crate::util::process_start_time(child.id()),
     };
-    let vm = reconnect_process(id, &layout, VmmKind::Libkrun, original).await;
+    let vm = reconnect_process(id, &layout, VmmKind::Native, original).await;
     let path = layout.sockets().vmm_sock();
     let old = UnixListener::bind(&path).unwrap();
     let pid = layout.pid_file_path();
