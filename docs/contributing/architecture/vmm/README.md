@@ -607,11 +607,11 @@ worker slot synchronously.
 - **The `run()` thread.**
   - It waits on one `EventLoop` poller for control wakeups, stop requests,
     vCPU outcomes and device failures. During vCPU setup, the same loop
-    processes control requests and retries kicks. The last ready vCPU wakes
-    the poller; the loop checks terminal events and processes pending pause
-    requests before opening the start gate. The `RECHECK` interval is one
-    second, so the mailbox and terminal queue are revisited even if a wakeup
-    is lost.
+    processes control requests and retries kicks. The driver rechecks startup
+    every 10 ms. Once all kick handles are ready and setup finishes,
+    `Lifecycle` processes any pending pause and releases workers to their
+    first checkpoint under one lock. The idle `RECHECK` interval is one
+    second to cover lost wakeups.
   - The poller is `mio`, which uses epoll on Linux and kqueue on macOS and is
     already in `Cargo.lock` through tokio. rust-vmm's event-manager and crosvm's
     `WaitContext` are epoll-only.
@@ -803,7 +803,7 @@ configuration lists them as shares too.
    starts the vCPU threads.
 2. Each vCPU owner creates its vCPU, calls `restore_state` with the saved CPU
    state, and calls `notify_guest_stopped` to notify the guest clock. It then
-   waits at the start gate.
+   waits for `Lifecycle` to release it.
 3. The driver handles queued terminal events first. Once every vCPU is ready,
    if the stop latch is clear, the driver calls `restore_after_vcpus` to restore
    the IRQ chips and PIT. The driver resumes devices and workers before opening

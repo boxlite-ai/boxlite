@@ -1,15 +1,12 @@
 // Copyright 2026 BoxLite Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! vCPU workers. Each runs on its own thread: it creates and configures its
-//! vCPU, waits for the VM driver to open the start gate, then runs the guest and
-//! dispatches its exits until the VM ends. Every way a worker ends sends one
-//! event, except a stop it observed, which some other sender already caused.
+//! vCPU workers and their guest-entry checkpoints.
 
 #[cfg(target_arch = "x86_64")]
 use std::{
     panic::{self, AssertUnwindSafe},
-    sync::{Condvar, Mutex, PoisonError},
+    sync::mpsc::SyncSender,
 };
 
 use boxlite_hypervisor::{IoCompletion, Vcpu, VcpuExit};
@@ -30,55 +27,13 @@ use crate::{
     lifecycle::Lifecycle,
 };
 
-/// Holds configured vCPUs until the driver allows guest entry.
-#[derive(Default)]
 #[cfg(target_arch = "x86_64")]
-pub(crate) struct StartGate {
-    state: Mutex<StartState>,
-    changed: Condvar,
-}
-
-#[derive(Default)]
+mod driver;
 #[cfg(target_arch = "x86_64")]
-struct StartState {
-    ready: u8,
-    go: bool,
-    aborted: bool,
-}
+pub(crate) use driver::VcpuRun;
 
 #[cfg(target_arch = "x86_64")]
-impl StartGate {
-    fn arrive_and_wait(&self, count: u8, sender: &EventSender) -> bool {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.ready += 1;
-        if state.ready >= count && !state.aborted {
-            sender.wake();
-        }
-        let state = self
-            .changed
-            .wait_while(state, |state| !state.go && !state.aborted)
-            .unwrap_or_else(PoisonError::into_inner);
-        !state.aborted
-    }
-
-    pub(crate) fn is_ready(&self, count: u8) -> bool {
-        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.ready >= count && !state.aborted
-    }
-
-    pub(crate) fn release(&self) {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner).go = true;
-        self.changed.notify_all();
-    }
-
-    pub(crate) fn abort(&self) {
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .aborted = true;
-        self.changed.notify_all();
-    }
-}
+type Kick<H> = <<H as boxlite_hypervisor::Vm>::Vcpu as Vcpu>::Handle;
 
 #[cfg(target_arch = "x86_64")]
 pub(crate) enum Startup<'a> {
@@ -87,40 +42,40 @@ pub(crate) enum Startup<'a> {
     Restore(&'a MachineState),
 }
 
-/// What every worker of one VM shares.
+/// Resources borrowed by boot workers.
 #[cfg(target_arch = "x86_64")]
 pub(crate) struct Workers<'a, H: X86Vm> {
     pub(crate) host_vm: &'a H,
-    pub(crate) vcpu_count: u8,
+    pub(crate) boot_count: u8,
     pub(crate) startup: Startup<'a>,
     pub(crate) chipset: &'a Chipset,
     pub(crate) sender: &'a EventSender,
     pub(crate) lifecycle: &'a Lifecycle,
-    /// The configured vCPUs' kick handles, used for pause and stop.
-    pub(crate) kicks: &'a Mutex<Vec<<H::Vcpu as Vcpu>::Handle>>,
-    pub(crate) gate: &'a StartGate,
 }
 
 #[cfg(target_arch = "x86_64")]
 impl<H: X86Vm> Workers<'_, H> {
-    /// The body of the thread of vCPU `id`. A panic in it, such as a device
-    /// whose lock an earlier panic poisoned, ends the VM with
-    /// [`Error::VcpuPanicked`] instead of leaving the thread.
-    pub(crate) fn run(&self, id: u8) {
-        match catch_panic(id, || {
-            let mut vcpu = self.configure(id)?;
-            if !self.gate.arrive_and_wait(self.vcpu_count, self.sender) {
-                return Ok(None);
-            }
-            self.run_guest(&mut vcpu, id)
-        }) {
-            Ok(Some(event)) => self.sender.send(event),
-            Ok(None) => {}
-            Err(error) => {
-                self.sender.send(Event::VcpuFailed(error));
-                self.gate.abort();
-            }
+    fn boot(&self, id: u8, ready: SyncSender<Kick<H>>) {
+        let vcpu = match catch_panic(id, || self.configure(id)) {
+            Ok(vcpu) => vcpu,
+            Err(error) => return self.terminal(Event::VcpuFailed(error)),
+        };
+        let registered = match self.publish_ready(id, &vcpu, ready) {
+            Ok(registered) => registered,
+            Err(error) => return self.terminal(Event::VcpuFailed(error)),
+        };
+        if !registered || !self.lifecycle.wait_for_startup() || self.sender.is_stopping() {
+            return;
         }
+        self.execute(vcpu, id)
+    }
+
+    fn publish_ready(&self, id: u8, vcpu: &H::Vcpu, ready: SyncSender<Kick<H>>) -> Result<bool> {
+        catch_panic(id, || {
+            let registered = ready.try_send(vcpu.handle()).is_ok();
+            self.sender.wake();
+            Ok(registered)
+        })
     }
 
     fn configure(&self, id: u8) -> Result<H::Vcpu> {
@@ -128,7 +83,7 @@ impl<H: X86Vm> Workers<'_, H> {
         match self.startup {
             Startup::Boot(regs, nesting) => {
                 let cpuid =
-                    vcpu_cpuid(self.host_vm.supported_cpuid(), id, self.vcpu_count, nesting);
+                    vcpu_cpuid(self.host_vm.supported_cpuid(), id, self.boot_count, nesting);
                 vcpu.set_cpu_features(&cpuid, &BOOT_MSRS)?;
                 // The other vCPUs wait in their reset state for INIT and SIPI.
                 if id == 0 {
@@ -146,39 +101,43 @@ impl<H: X86Vm> Workers<'_, H> {
                 }
             }
         }
-        self.kicks
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(vcpu.handle());
         Ok(vcpu)
     }
 
-    /// Runs the guest until it asks to end, which returns the event, or until
-    /// another sender ends the VM, which returns `None` after completing the
-    /// pending I/O.
-    fn run_guest(&self, vcpu: &mut H::Vcpu, id: u8) -> Result<Option<Event>> {
-        loop {
-            #[cfg(target_os = "linux")]
-            let checkpoint = self
-                .lifecycle
-                .checkpoint_with_capture(id, vcpu, |vcpu| park_vcpu(self.chipset, vcpu, id));
-            #[cfg(not(target_os = "linux"))]
-            let checkpoint = self
-                .lifecycle
-                .checkpoint(id, || park_vcpu(self.chipset, vcpu, id));
-            if let Some(event) = checkpoint? {
-                return Ok(Some(event));
+    fn execute(&self, mut vcpu: H::Vcpu, id: u8) {
+        let outcome = catch_panic(id, || {
+            loop {
+                #[cfg(target_os = "linux")]
+                let checkpoint = self
+                    .lifecycle
+                    .checkpoint_with_capture(id, &mut vcpu, |vcpu| {
+                        pause_vcpu(self.chipset, vcpu, id)
+                    });
+                #[cfg(not(target_os = "linux"))]
+                let checkpoint = self
+                    .lifecycle
+                    .checkpoint(id, || pause_vcpu(self.chipset, &mut vcpu, id));
+                if let Some(event) = checkpoint? {
+                    return Ok(Some(event));
+                }
+                if self.sender.is_stopping() {
+                    complete_pending_io(self.chipset, &mut vcpu, id)?;
+                    return Ok(None);
+                }
+                if let Some(event) = handle_exit(self.chipset, id, vcpu.run()?)? {
+                    return Ok(Some(event));
+                }
             }
-            // A stop may have released this worker from its checkpoint.
-            if self.sender.is_stopping() {
-                let _ = complete_pending_io(self.chipset, vcpu, id)?;
-                return Ok(None);
-            }
-            let exit = vcpu.run()?;
-            if let Some(event) = handle_exit(self.chipset, id, exit)? {
-                return Ok(Some(event));
-            }
+        });
+        match outcome {
+            Ok(Some(event)) => self.terminal(event),
+            Ok(None) => {}
+            Err(error) => self.terminal(Event::VcpuFailed(error)),
         }
+    }
+
+    fn terminal(&self, event: Event) {
+        self.sender.send(event);
     }
 }
 
@@ -213,7 +172,7 @@ pub(crate) fn complete_pending_io(
     Ok(None)
 }
 
-pub(crate) fn park_vcpu(chipset: &Chipset, vcpu: &mut impl Vcpu, id: u8) -> Result<Option<Event>> {
+pub(crate) fn pause_vcpu(chipset: &Chipset, vcpu: &mut impl Vcpu, id: u8) -> Result<Option<Event>> {
     if let Some(event) = complete_pending_io(chipset, vcpu, id)? {
         return Ok(Some(event));
     }
