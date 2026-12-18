@@ -837,7 +837,7 @@ func TestMigrationCodexReceipt(t *testing.T) {
 			store := &nativeArchiveStore{data: data}
 			id, op := uuid.NewString(), uuid.NewString()
 			record := checkpoint.Artifact{
-				Reference: checkpoint.Reference{CheckpointID: op, ExportJobID: uuid.NewString(), SourceBoxID: id, ArcPath: "gs://test-bucket/migrations/" + op + "/archive.boxlite"},
+				Reference:      checkpoint.Reference{CheckpointID: op, ExportJobID: uuid.NewString(), SourceBoxID: id, ArcPath: "gs://test-bucket/migrations/" + op + "/archive.boxlite"},
 				SourceNativeID: "source", SHA256: fixture.SHA256, SizeBytes: int64(len(data)), PinnedImage: image,
 			}
 			if scenario == "checkpoint" {
