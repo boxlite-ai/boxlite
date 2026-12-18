@@ -4,7 +4,6 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { CreateApiKeyPermissionsEnum as P } from '@boxlite-ai/api-client'
 import { SUPPORTED_API_KEY_PERMISSIONS } from '@/lib/api-key-permissions'
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
@@ -131,9 +130,10 @@ describe('console member key defaults', () => {
     expect(mocks.create).not.toHaveBeenCalled()
   })
 
-  it('excludes webhook management from an owner’s default key', async () => {
+  it('requires explicit opt-in for webhook and proxy permissions on an owner’s key', async () => {
     const permissions = await createKey()
-    expect(permissions).toEqual(SUPPORTED_API_KEY_PERMISSIONS.filter((p) => p !== 'write:webhooks'))
+    const optIn = ['write:webhooks', 'read:proxies', 'write:proxies', 'delete:proxies']
+    expect(permissions).toEqual(SUPPORTED_API_KEY_PERMISSIONS.filter((p) => !optIn.includes(p)))
   })
 
   it('lets the owner explicitly grant only webhook management', async () => {
