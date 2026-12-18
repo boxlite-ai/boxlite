@@ -1,4 +1,7 @@
 """Snapshot file trees and publish validated tar contents into a new directory."""
+from __future__ import annotations
+
+from collections.abc import Iterator
 from contextlib import suppress
 from dataclasses import dataclass
 import ctypes
@@ -13,6 +16,8 @@ import tarfile
 
 
 MAX_UPLOAD_BYTES = 8 * 1024 * 1024
+DEFAULT_CHUNK_SIZE = 1024 * 1024
+STREAM_READ_SIZE = 64 * 1024
 
 
 def _padded(size, alignment):
@@ -42,6 +47,206 @@ def open_node(name, parent=None, directory=False):
     if directory:
         flags |= os.O_DIRECTORY
     return os.open(name, flags, dir_fd=parent)
+
+
+def _file_stat_key(st):
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+@dataclass(frozen=True)
+class _StreamEntry:
+    name: str
+    kind: bytes
+    mode: int
+    size: int = 0
+    linkname: str = ''
+    stat_key: tuple[int, int, int, int, int] | None = None
+
+
+class _StreamSink:
+    """Bounded-buffer binary sink for streaming tarfile output in fixed chunks."""
+    def __init__(self, max_bytes=None):
+        self.buf = bytearray()
+        self.total_written = 0
+        self.max_bytes = max_bytes
+
+    def write(self, data):
+        size = len(data)
+        self.total_written += size
+        if self.max_bytes is not None and self.total_written > self.max_bytes:
+            raise ValueError(f'Tar archive exceeds {self.max_bytes} bytes')
+        self.buf.extend(data)
+        return size
+
+    def take(self, size):
+        chunk = bytes(memoryview(self.buf)[:size])
+        del self.buf[:size]
+        return chunk
+
+    def drain(self, chunk_size):
+        while len(self.buf) >= chunk_size:
+            yield self.take(chunk_size)
+
+
+def _collect_stream_entries(source_path, max_bytes=None):
+    directories = {}
+    files = {}
+    archive_size = 2 * tarfile.BLOCKSIZE
+
+    def reserve(member):
+        nonlocal archive_size
+        archive_size += len(member.tobuf(tarfile.PAX_FORMAT))
+        archive_size += _padded(member.size, tarfile.BLOCKSIZE)
+        if max_bytes is not None and _padded(archive_size, tarfile.RECORDSIZE) > max_bytes:
+            raise ValueError(f'Tar archive exceeds {max_bytes} bytes')
+
+    def visit_entry(parent, entry_name, name):
+        if stat.S_ISLNK(os.stat(entry_name, dir_fd=parent, follow_symlinks=False).st_mode):
+            safe = safe_name(name)
+            target = os.readlink(entry_name, dir_fd=parent)
+            reserve(_tar_member(safe, tarfile.SYMTYPE, linkname=target))
+            files[safe] = _StreamEntry(safe, tarfile.SYMTYPE, 0o600, linkname=target)
+            return
+        fd = open_node(entry_name, parent)
+        try:
+            visit(fd, name)
+        finally:
+            os.close(fd)
+
+    def visit(fd, name):
+        before = os.fstat(fd)
+        if stat.S_ISDIR(before.st_mode):
+            safe = safe_name(name or '.')
+            mode = before.st_mode & 0o700
+            reserve(_tar_member(safe, tarfile.DIRTYPE, mode=mode))
+            directories[safe] = mode
+            with os.scandir(fd) as children:
+                for child in children:
+                    relative = f'{name}/{child.name}' if name else child.name
+                    visit_entry(fd, child.name, relative)
+        elif stat.S_ISREG(before.st_mode):
+            safe = safe_name(name)
+            mode = before.st_mode & 0o700
+            stat_key = _file_stat_key(before)
+            reserve(_tar_member(safe, tarfile.REGTYPE, before.st_size, mode=mode))
+            files[safe] = _StreamEntry(safe, tarfile.REGTYPE, mode, size=before.st_size, stat_key=stat_key)
+        else:
+            raise ValueError('Only regular files, directories and symbolic links are supported')
+
+    parent = os.open(source_path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        entry = source_path.name or '.'
+        mode = os.stat(entry, dir_fd=parent, follow_symlinks=False).st_mode
+        single_file = not stat.S_ISDIR(mode)
+        visit_entry(parent, entry, entry if single_file else '')
+    finally:
+        os.close(parent)
+
+    if (not single_file and '.' not in directories) or (single_file and directories):
+        raise ValueError('Source changed while being read')
+    ordered = []
+    if not single_file:
+        ordered.append(_StreamEntry('.', tarfile.DIRTYPE, directories['.']))
+    for dir_name in sorted(d for d in directories if d != '.'):
+        ordered.append(_StreamEntry(dir_name, tarfile.DIRTYPE, directories[dir_name]))
+    for file_name in sorted(files):
+        ordered.append(files[file_name])
+    return single_file, ordered
+
+
+def _open_relative_file(source_path, single_file, rel_name):
+    parent = os.open(source_path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    cur = None
+    try:
+        if single_file:
+            return open_node(source_path.name, parent)
+        cur = open_node(source_path.name or '.', parent, directory=True)
+        parts = PurePosixPath(rel_name).parts
+        for part in parts[:-1]:
+            next_fd = open_node(part, cur, directory=True)
+            os.close(cur)
+            cur = next_fd
+        fd = open_node(parts[-1], cur)
+        return fd
+    except OSError as error:
+        if error.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+            raise ValueError('Source changed while being read') from None
+        raise
+    finally:
+        if cur is not None:
+            os.close(cur)
+        os.close(parent)
+
+
+def _validate_positive_int(value, name):
+    if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+        raise ValueError(f'{name} must be a positive integer')
+
+
+def prepare_tar_stream(source, *, max_bytes=None):
+    """Collect and validate source entries for pass-2 tar streaming."""
+    if max_bytes is not None:
+        _validate_positive_int(max_bytes, 'max_bytes')
+    source_path = Path(source).absolute()
+    single_file, entries = _collect_stream_entries(source_path, max_bytes=max_bytes)
+    return source_path, single_file, entries
+
+
+def iter_prepared_tar_chunks(plan, chunk_size=DEFAULT_CHUNK_SIZE, *, max_bytes=None) -> Iterator[bytes]:
+    """Stream a prepared PAX tar plan in fixed-size chunks."""
+    _validate_positive_int(chunk_size, 'chunk_size')
+    if max_bytes is not None:
+        _validate_positive_int(max_bytes, 'max_bytes')
+    source_path, single_file, entries = plan
+    sink = _StreamSink(max_bytes=max_bytes)
+    with tarfile.open(fileobj=sink, mode='w|', format=tarfile.PAX_FORMAT) as archive:
+        for entry in entries:
+            if entry.kind != tarfile.REGTYPE:
+                member = _tar_member(entry.name, entry.kind, linkname=entry.linkname, mode=entry.mode)
+                archive.addfile(member)
+                yield from sink.drain(chunk_size)
+                continue
+
+            member = _tar_member(entry.name, tarfile.REGTYPE, size=entry.size, mode=entry.mode)
+            fd = _open_relative_file(source_path, single_file, entry.name)
+            try:
+                before = os.fstat(fd)
+                if not stat.S_ISREG(before.st_mode) or _file_stat_key(before) != entry.stat_key:
+                    raise ValueError('Source changed while being read')
+                header = member.tobuf(tarfile.PAX_FORMAT)
+                archive.fileobj.write(header)
+                archive.offset += len(header)
+                yield from sink.drain(chunk_size)
+                bytes_read = 0
+                while bytes_read < entry.size:
+                    data = os.read(fd, min(STREAM_READ_SIZE, entry.size - bytes_read))
+                    if not data:
+                        break
+                    archive.fileobj.write(data)
+                    bytes_read += len(data)
+                    yield from sink.drain(chunk_size)
+                after = os.fstat(fd)
+                if _file_stat_key(after) != entry.stat_key or bytes_read != entry.size:
+                    raise ValueError('Source changed while being read')
+                blocks, remainder = divmod(entry.size, tarfile.BLOCKSIZE)
+                if remainder > 0:
+                    archive.fileobj.write(tarfile.NUL * (tarfile.BLOCKSIZE - remainder))
+                    blocks += 1
+                archive.offset += blocks * tarfile.BLOCKSIZE
+            finally:
+                os.close(fd)
+            yield from sink.drain(chunk_size)
+
+    yield from sink.drain(chunk_size)
+    if sink.buf:
+        yield bytes(sink.buf)
+
+
+def iter_tar_chunks(source, chunk_size=DEFAULT_CHUNK_SIZE, *, max_bytes=None) -> Iterator[bytes]:
+    """Stream a deterministic PAX tar archive of source in fixed-size chunks."""
+    _validate_positive_int(chunk_size, 'chunk_size')
+    plan = prepare_tar_stream(source, max_bytes=max_bytes)
+    yield from iter_prepared_tar_chunks(plan, chunk_size, max_bytes=max_bytes)
 
 
 @dataclass(frozen=True)
