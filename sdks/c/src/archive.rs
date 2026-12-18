@@ -179,6 +179,24 @@ unsafe fn export_box(
     }
 }
 
+pub(crate) unsafe fn runner_key(
+    key: *const c_char,
+    error: *mut FFIError,
+) -> Result<String, BoxliteErrorCode> {
+    match unsafe { parse_required_string(key, "restore key") } {
+        Ok(value) if !value.is_empty() => Ok(value),
+        _ => {
+            unsafe {
+                write_error(
+                    error,
+                    BoxliteError::InvalidArgument("invalid restore key".into()),
+                )
+            };
+            Err(BoxliteErrorCode::InvalidArgument)
+        }
+    }
+}
+
 /// # Safety
 /// Same contract as boxlite_runtime_import. The trusted Runner must also
 /// provide a readable, NUL-terminated operation key during submission.
@@ -192,17 +210,9 @@ pub unsafe extern "C" fn boxlite_internal_runner_restore(
     data: *mut c_void,
     error: *mut CBoxliteError,
 ) -> BoxliteErrorCode {
-    let origin = match unsafe { parse_required_string(key, "restore key") } {
-        Ok(value) if !value.is_empty() => value,
-        _ => {
-            unsafe {
-                write_error(
-                    error,
-                    BoxliteError::InvalidArgument("invalid restore key".into()),
-                )
-            };
-            return BoxliteErrorCode::InvalidArgument;
-        }
+    let origin = match unsafe { runner_key(key, error) } {
+        Ok(key) => key,
+        Err(code) => return code,
     };
     unsafe { import_box(runtime, path, name, Some(origin), cb, data, error) }
 }
@@ -671,6 +681,22 @@ mod tests {
                 (EXPORT_POST.into(), "{}".into()),
             ]
         );
+    }
+
+    #[test]
+    fn runner_create_rejects_empty_key_before_dispatch() {
+        let mut error = FFIError::default();
+        let code = unsafe {
+            crate::box_handle::boxlite_internal_runner_create(
+                ptr::null_mut(),
+                ptr::null_mut(),
+                c"".as_ptr(),
+                None,
+                ptr::null_mut(),
+                &mut error,
+            )
+        };
+        assert_invalid_argument(code, &mut error, "restore key");
     }
 
     #[test]

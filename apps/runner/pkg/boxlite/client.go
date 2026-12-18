@@ -548,6 +548,10 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 	if err := operation.Invalidate(); err != nil {
 		return "", "", err
 	}
+	replacementKey, err := operation.ReturnKey()
+	if err != nil {
+		return "", "", err
+	}
 
 	opts := []boxlite.BoxOption{
 		boxlite.WithName(boxDto.Id),
@@ -683,12 +687,8 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 	prepareOpen = false
 	prepareSpan.End()
 
-	// GetOrCreate (not Create) so a CREATE_BOX replay is idempotent. The local
-	// box name is boxDto.Id — the control plane's globally-unique box id — so if
-	// the box was already persisted by a prior CREATE_BOX for the SAME box (e.g.
-	// the host rebooted before the job was marked COMPLETED and the poller is
-	// replaying the still-IN_PROGRESS job), the core adopts it instead of
-	// failing with "already exists", which the API would surface as a 400.
+	// Ordinary creates replay by public name. With checkpoint history,
+	// checkPublicName first reconciles a committed replacement by its key.
 	// Only a newly allocated Box is known to have received this call's binds.
 	id, err := c.nativeBoxID(boxDto.Id)
 	if err != nil {
@@ -725,10 +725,11 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 		ctx, getOrCreateSpan := otel.Tracer("runner").Start(ctx, "box.get_or_create")
 		getOrCreateSpan.SetAttributes(attribute.String("box_id", boxDto.Id))
 		var created bool
-		bx, created, err = c.runtime.GetOrCreate(ctx, boxDto.Image, opts...)
-		if err == nil && !created && id != boxDto.Id {
-			bx.Close()
-			err = fmt.Errorf("unverified Box took the checkpoint target during create")
+		if replacementKey == "" {
+			bx, created, err = c.runtime.GetOrCreate(ctx, boxDto.Image, opts...)
+		} else {
+			bx, err = c.runtime.RunnerCreate(ctx, boxDto.Image, replacementKey, opts...)
+			created = err == nil
 		}
 		if err == nil && created {
 			if recordErr := operation.PublishReplacement(bx.ID()); recordErr != nil {

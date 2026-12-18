@@ -488,7 +488,7 @@ func TestLegacyAgentImportRequiresDestinationInstallation(t *testing.T) {
 		_, _ = io.WriteString(w, `{"error":{"code":"not_found","message":"missing"}}`)
 	})
 	client.testAgentRoot = t.TempDir()
-	source := &checkpoint.DownloadedArchive{Path: path, Artifact: checkpoint.Artifact{PinnedImage: "alpine@sha256:" + strings.Repeat("a", 64)}}
+	source := &checkpoint.DownloadedArchive{Path: path, RestoreKey: "target/1/op", Artifact: checkpoint.Artifact{PinnedImage: "alpine@sha256:" + strings.Repeat("a", 64)}}
 	recovery := nativeCheckpointRecovery{client: client, target: "target"}
 	for _, kind := range []string{"migration", "checkpoint"} {
 		t.Run(kind, func(t *testing.T) {

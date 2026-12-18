@@ -355,6 +355,18 @@ impl BoxliteRuntime {
         self.backend.create(options.into_entries(), name).await
     }
 
+    /// Persist a replacement under a trusted Runner key. Never adopt by name.
+    #[doc(hidden)]
+    pub async fn create_for_runner(
+        &self,
+        options: CreateBoxOptions,
+        name: Option<String>,
+        key: String,
+    ) -> BoxliteResult<LiteBox> {
+        options.sanitize_create()?;
+        self.backend.create_for_runner(options, name, key).await
+    }
+
     /// Get an existing box by name, or create a new one if it doesn't exist.
     ///
     /// Returns `(LiteBox, true)` if a new box was created, or `(LiteBox, false)`

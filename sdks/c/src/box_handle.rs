@@ -47,7 +47,25 @@ pub unsafe extern "C" fn boxlite_create_box(
     user_data: *mut c_void,
     out_error: *mut CBoxliteError,
 ) -> BoxliteErrorCode {
-    create_box(runtime, opts, cb, user_data, out_error)
+    create_box(runtime, opts, None, cb, user_data, out_error)
+}
+
+/// # Safety
+/// Same contract as boxlite_create_box, with a valid NUL-terminated Runner key.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn boxlite_internal_runner_create(
+    runtime: *mut CBoxliteRuntime,
+    opts: *mut CBoxliteOptions,
+    key: *const c_char,
+    cb: CBoxCreateBoxCb,
+    user_data: *mut c_void,
+    out_error: *mut CBoxliteError,
+) -> BoxliteErrorCode {
+    let key = match unsafe { crate::archive::runner_key(key, out_error) } {
+        Ok(key) => key,
+        Err(code) => return code,
+    };
+    unsafe { create_box(runtime, opts, Some(key), cb, user_data, out_error) }
 }
 
 /// Get an existing box by name, or create a new one if it does not exist.
@@ -139,6 +157,7 @@ pub unsafe extern "C" fn boxlite_box_free(handle: *mut CBoxHandle) {
 unsafe fn create_box(
     runtime: *mut RuntimeHandle,
     opts: *mut OptionsHandle,
+    key: Option<String>,
     cb: CBoxCreateBoxCb,
     user_data: *mut c_void,
     out_error: *mut FFIError,
@@ -172,20 +191,29 @@ unsafe fn create_box(
         let task_queue = queue.clone();
 
         tokio_rt.spawn(async move {
-            let result = runtime_clone
-                .create(opts_handle.options, opts_handle.name)
-                .await
-                .map(|handle| {
-                    let box_id = handle.id().clone();
-                    let boxed = Box::new(BoxHandle {
-                        handle: Arc::new(handle),
-                        box_id,
-                        tokio_rt: task_tokio_rt,
-                        queue: task_queue.clone(),
-                        liveness,
-                    });
-                    crate::event_queue::OwnedFfiPtr::new(boxed)
+            let result = match key {
+                Some(key) => {
+                    runtime_clone
+                        .create_for_runner(opts_handle.options, opts_handle.name, key)
+                        .await
+                }
+                None => {
+                    runtime_clone
+                        .create(opts_handle.options, opts_handle.name)
+                        .await
+                }
+            }
+            .map(|handle| {
+                let box_id = handle.id().clone();
+                let boxed = Box::new(BoxHandle {
+                    handle: Arc::new(handle),
+                    box_id,
+                    tokio_rt: task_tokio_rt,
+                    queue: task_queue.clone(),
+                    liveness,
                 });
+                crate::event_queue::OwnedFfiPtr::new(boxed)
+            });
             push_event(
                 &queue,
                 RuntimeEvent::CreateBox {

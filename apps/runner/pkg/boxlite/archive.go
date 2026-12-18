@@ -105,7 +105,7 @@ func (c *Client) discardUnpublished(ctx context.Context, operation *checkpoint.T
 	return err
 }
 
-// A native import can commit before Runner records its ID. Only a matching
+// A native replacement can commit before Runner records its ID. Only a matching
 // host-supplied key permits claiming a Box found under the public name.
 func (c *Client) reconcileReturn(ctx context.Context, lease *checkpoint.TargetLease, target string) (bool, error) {
 	key, err := lease.ReturnKey()
