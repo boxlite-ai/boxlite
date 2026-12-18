@@ -947,6 +947,99 @@ func migrationRunner(t *testing.T) *Client {
 	return c
 }
 
+func TestMigrationCodexReceipt(t *testing.T) {
+	ctx := t.Context()
+	root := t.TempDir()
+	release := installMigrationCodex(t, root)
+	installOpenCodeFixture(t, root)
+	image := "example.invalid/app@sha256:" + strings.Repeat("a", 64)
+	host := filepath.Join(root, agentTarget, ".bundles", strings.Repeat("a", 64))
+	fixture := checkpointSourceFixture(t, image, map[string]any{"host_path": host, "guest_path": agentTarget, "read_only": true})
+	data, err := os.ReadFile(fixture.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, scenario := range []string{"publish", "checkpoint", "interrupted", "preflight", "rollback", "discard"} {
+		t.Run(scenario, func(t *testing.T) {
+			c := migrationRunner(t)
+			c.testAgentRoot = root
+			artifacts := checkpoint.Artifacts{Root: t.TempDir()}
+			store := &nativeArchiveStore{data: data}
+			id, op := uuid.NewString(), uuid.NewString()
+			record := checkpoint.Artifact{
+				Reference: checkpoint.Reference{CheckpointID: op, ExportJobID: uuid.NewString(), SourceBoxID: id, ArcPath: "gs://test-bucket/migrations/" + op + "/archive.boxlite"},
+				SourceNativeID: "source", SHA256: fixture.SHA256, SizeBytes: int64(len(data)), PinnedImage: image,
+			}
+			if scenario == "checkpoint" {
+				record.SourceNativeID = ""
+			}
+			req := checkpoint.RestoreRequest{OperationID: op, Target: id, Sequence: 1, Mode: "create", Archive: record, PlatformEnv: map[string]string{"BOXLITE_BOX_ID": id}}
+			if scenario == "interrupted" {
+				bx, err := c.runtime.Import(ctx, fixture.Path, "checkpoint-"+op)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer bx.Close()
+				if _, err := c.RestoreCheckpoint(ctx, req, uuid.NewString(), artifacts, store); err == nil {
+					t.Fatal("published a candidate with no trusted bind receipt")
+				}
+				return
+			}
+			if scenario == "preflight" {
+				if err := os.MkdirAll(codexReceiptDir(root), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(codexReceiptDir(root), 0o777); err != nil {
+					t.Fatal(err)
+				}
+				defer os.Chmod(codexReceiptDir(root), 0o700)
+				if _, err := c.RestoreCheckpoint(ctx, req, uuid.NewString(), artifacts, store); err == nil {
+					t.Fatal("accepted unsafe Codex receipt directory")
+				}
+				if _, err := c.runtime.GetInfo(ctx, "checkpoint-"+op); !sdk.IsNotFound(err) {
+					t.Fatalf("created candidate before preflight: %v", err)
+				}
+				return
+			}
+			result, err := c.RestoreCheckpoint(ctx, req, uuid.NewString(), artifacts, store)
+			if err != nil {
+				t.Fatal(err)
+			}
+			receipt := codexReceipt(root, result.NativeID)
+			switch scenario {
+			case "publish":
+				saved, err := os.ReadFile(receipt)
+				if err != nil || string(saved) != release || !hasCodexReceipt(root, uint32(os.Getuid()), result.NativeID) {
+					t.Fatalf("missing destination Codex receipt: %v", err)
+				}
+				again, err := c.RestoreCheckpoint(ctx, req, uuid.NewString(), artifacts, store)
+				if err != nil || again != result || store.downloads != 1 {
+					t.Fatalf("unexpected replay: %+v %v", again, err)
+				}
+			case "checkpoint":
+				if _, err := os.Stat(receipt); !os.IsNotExist(err) {
+					t.Fatal("ordinary checkpoint acquired a Codex receipt")
+				}
+			case "rollback", "discard":
+				if err := recordCodexMount(root, result.NativeID, release); err != nil {
+					t.Fatal(err)
+				}
+				if scenario == "rollback" {
+					err = c.CancelMigration(ctx, req)
+				} else {
+					err = c.DiscardMigrationSource(ctx, id, result.NativeID)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := os.Stat(receipt); !os.IsNotExist(err) {
+					t.Fatal("left the removed native Box's Codex receipt")
+				}
+			}
+		})
+	}
+}
+
 func TestDrainGuestFileRoundTrip(t *testing.T) {
 	if os.Getenv("BOXLITE_TEST_MIGRATION_VM") != "1" {
 		t.Skip("set BOXLITE_TEST_MIGRATION_VM=1 on a virtualization-capable host")
@@ -955,7 +1048,18 @@ func TestDrainGuestFileRoundTrip(t *testing.T) {
 	defer cancel()
 	a, b := migrationRunner(t), migrationRunner(t)
 	id := uuid.NewString()
-	bx, err := a.runtime.Create(ctx, "docker.io/library/alpine:3.21", sdk.WithName(id), sdk.WithAutoRemove(false), sdk.WithCmd("sleep", "240"))
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.testAgentRoot, b.testAgentRoot = root, root
+	installMigrationCodex(t, root)
+	release := installOpenCodeFixture(t, root)
+	source, err := a.planAgentMounts(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bx, err := a.runtime.Create(ctx, "docker.io/library/alpine:3.21", sdk.WithName(id), sdk.WithAutoRemove(false), sdk.WithCmd("sleep", "240"), source.bind())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -968,7 +1072,7 @@ func TestDrainGuestFileRoundTrip(t *testing.T) {
 	if err != nil || !strings.Contains(verified, "@sha256:") {
 		t.Fatalf("running source was not pinnable: %q %v", verified, err)
 	}
-	wrote, err := bx.Exec(ctx, "sh", "-c", `printf %s "$1" > /drain-proof`, "sh", value)
+	wrote, err := bx.Exec(ctx, "sh", "-c", `umask 077 && mkdir -p /root/.codex && printf %s "$1" > /drain-proof && cp /drain-proof /root/.codex/auth.json`, "sh", value)
 	if err != nil || wrote.ExitCode != 0 {
 		t.Fatalf("write: %+v %v", wrote, err)
 	}
@@ -1009,6 +1113,17 @@ func TestDrainGuestFileRoundTrip(t *testing.T) {
 	if err := imported.Stop(ctx); err != nil {
 		t.Fatal(err)
 	}
+	// Simulate B's filesystem at the same installation path, with different inodes.
+	if err := os.RemoveAll(source.bundle); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(release, release+"-old"); err != nil {
+		t.Fatal(err)
+	}
+	writeAgentFixture(t, release, openCodeFiles[1:]...)
+	if err := os.WriteFile(filepath.Join(release, "opencode"), []byte("runner-b"), 0o555); err != nil {
+		t.Fatal(err)
+	}
 	store := &migrationArchiveStore{}
 	if _, err := artifacts.Upload(ctx, rec, store); err != nil {
 		t.Fatal(err)
@@ -1024,7 +1139,14 @@ func TestDrainGuestFileRoundTrip(t *testing.T) {
 	if err := dest.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
-	read, err := dest.Exec(ctx, "cat", "/drain-proof")
+	agent, err := dest.Exec(ctx, "sh", "-c", `cd /opt/boxlite/agents/opencode && cat opencode && ! touch unexpected`)
+	if err != nil || agent.ExitCode != 0 || agent.Stdout != "runner-b" {
+		t.Fatalf("expected B's read-only agent bundle: %+v %v", agent, err)
+	}
+	if !hasCodexReceipt(root, uint32(os.Getuid()), dest.ID()) {
+		t.Fatal("missing Codex receipt for migrated guest")
+	}
+	read, err := dest.Exec(ctx, "sh", "-c", `cmp /root/.codex/auth.json /drain-proof && cat /drain-proof`)
 	if err != nil || read.ExitCode != 0 || read.Stdout != value {
 		t.Fatalf("target read: %+v %v", read, err)
 	}

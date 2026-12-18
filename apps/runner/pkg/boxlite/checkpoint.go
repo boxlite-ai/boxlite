@@ -35,7 +35,7 @@ func (c *Client) RestoreCheckpoint(ctx context.Context, request checkpoint.Resto
 		Operations: c.checkpointOperations(),
 		Artifacts:  artifacts,
 		Store:      store,
-		Backend:    nativeCheckpointRecovery{client: c, target: request.Target},
+		Backend:    nativeCheckpointRecovery{client: c, target: request.Target, migration: request.Archive.SourceNativeID != ""},
 	}
 	return restorer.Restore(ctx, request, attemptID)
 }
@@ -84,6 +84,9 @@ func (c *Client) CancelMigration(ctx context.Context, req checkpoint.RestoreRequ
 		}
 	}
 	if err := c.reclaimMigrationCandidate(ctx, id); err != nil {
+		return err
+	}
+	if err := c.removeMigrationReceipt(id); err != nil {
 		return err
 	}
 	return lease.FinishMigrationRollback(req)
@@ -144,12 +147,20 @@ func (c *Client) DiscardMigrationSource(ctx context.Context, target, nativeID st
 	// A missing row alone cannot release the source Runner for retirement.
 	_, err = os.Lstat(filepath.Join(c.homeDir, "boxes", id))
 	if errors.Is(err, os.ErrNotExist) {
-		return nil
+		return c.removeMigrationReceipt(id)
 	}
 	if err != nil {
 		return fmt.Errorf("verify migration source %s: %w", id, err)
 	}
 	return fmt.Errorf("migration source directory for %s still exists", id)
+}
+
+func (c *Client) removeMigrationReceipt(id string) error {
+	root, _ := c.agentRoot()
+	if err := os.Remove(codexReceipt(root, id)); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("remove migration Codex receipt: %w", err)
+	}
+	return nil
 }
 
 func (c *Client) removeMigrationDisk(ctx context.Context, lease *checkpoint.TargetLease, target, nativeID string) error {
@@ -171,8 +182,9 @@ func (c *Client) removeMigrationDisk(ctx context.Context, lease *checkpoint.Targ
 // This adapter is invoked with the logical target lease already held. Calling
 // public Client lifecycle methods here would acquire that lease recursively.
 type nativeCheckpointRecovery struct {
-	client *Client
-	target string
+	client    *Client
+	target    string
+	migration bool
 }
 
 func (n nativeCheckpointRecovery) Lookup(ctx context.Context, target, key string) (*checkpoint.NativeBox, error) {
@@ -237,5 +249,10 @@ func (n nativeCheckpointRecovery) Import(ctx context.Context, archive *checkpoin
 		return "", err
 	}
 	defer bx.Close()
+	if m := prep.agents; m.codex != "" {
+		if err := recordCodexMount(m.root, bx.ID(), m.codex); err != nil {
+			return "", fmt.Errorf("record migration Codex bind: %w", err)
+		}
+	}
 	return bx.ID(), nil
 }

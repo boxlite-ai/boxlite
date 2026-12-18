@@ -1666,6 +1666,11 @@ A wait that expires returns `complete: false` with the output so far.
 
 ### Drain a runner
 
+Before draining, confirm the intended API and Worker versions are ready.
+Wait for all older instances to exit and their migration jobs to finish.
+Zero HTTP traffic does not stop background timers on a live instance.
+Keep the deployment stable until cleanup finishes.
+
 A system administrator can call `PATCH /api/admin/runners/{id}/draining` with
 `{"draining": true}`. Scheduling stops assigning new Boxes to that Runner.
 

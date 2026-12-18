@@ -1489,6 +1489,20 @@ the checkpoint restore journal in create mode and returns the operation ID,
 sequence and target native ID. Both jobs require the `checkpoint-migration`
 poll capability.
 
+For a migration carrying the read-only `/opt/boxlite/agents` mount, the
+destination builds its own verified bundle before native import. The source
+path identifies a snapshot, but it cannot tell the destination which tools
+were present. Provision both OpenCode and Codex on the destination.
+
+```text
+Verify local releases → rewrite the bind → import → record the native ID → publish
+```
+
+An invalid mount or missing tool blocks import. A Box without an Agent mount
+keeps its disk configuration and receives no Codex receipt. A retry cannot
+authorize an unpublished candidate from its name alone. Source cleanup and
+rollback remove the receipt for the discarded native ID.
+
 Once the API confirms the completed export job, the source releases the
 local archive and keeps the capture record. A failed callback leaves the
 sealed bytes available for replay.
