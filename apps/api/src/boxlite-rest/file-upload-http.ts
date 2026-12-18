@@ -5,7 +5,7 @@
 
 import { BadGatewayException, BadRequestException, HttpException } from '@nestjs/common'
 import type { Request, Response } from 'express'
-import type { IncomingMessage } from 'node:http'
+import { STATUS_CODES, type IncomingMessage } from 'node:http'
 
 const UPLOAD_CHUNK_BYTES = 1024 * 1024
 const CREATE_RESPONSE_BYTES = 4096
@@ -56,6 +56,12 @@ export async function respondToUploadCreation(upstream: IncomingMessage, res: Re
   const status = upstream.statusCode ?? 502
   const possibleOldRoute = status === 404 && upstream.headers['content-type']?.startsWith('text/plain')
   res.once('close', () => upstream.destroy())
+  if (status === 401) {
+    upstream.resume()
+    const fallback = STATUS_CODES[502] ?? 'Bad Gateway'
+    res.status(502).json({ error: fallback, message: fallback, code: 'upstream_unavailable' })
+    return
+  }
   if (status !== 201 && !possibleOldRoute) {
     for (const name of ['content-type', 'content-encoding', 'retry-after']) {
       const value = upstream.headers[name]

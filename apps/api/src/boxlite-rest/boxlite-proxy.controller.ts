@@ -761,6 +761,7 @@ export class BoxliteProxyController {
   }
 
   @Post(':boxId/file-uploads')
+  @UseGuards(BillingAdmissionGuard)
   @RequiredOrganizationResourcePermissions([OrganizationResourcePermission.WRITE_BOXES])
   @Audit({
     action: AuditAction.UPLOAD_FILES,
@@ -780,6 +781,7 @@ export class BoxliteProxyController {
   }
 
   @Patch(':boxId/file-uploads/:uploadId')
+  @UseGuards(BillingAdmissionGuard)
   @RequiredOrganizationResourcePermissions([OrganizationResourcePermission.WRITE_BOXES])
   appendFileUploadChunk(
     @AuthContext() auth: OrganizationAuthContext,
@@ -803,6 +805,7 @@ export class BoxliteProxyController {
   }
 
   @Post(':boxId/file-uploads/:uploadId/complete')
+  @UseGuards(BillingAdmissionGuard)
   @RequiredOrganizationResourcePermissions([OrganizationResourcePermission.WRITE_BOXES])
   completeFileUpload(
     @AuthContext() auth: OrganizationAuthContext,
@@ -836,10 +839,15 @@ export class BoxliteProxyController {
     const uploadId = String(req.params.uploadId)
     if (upload !== 'create' && !UPLOAD_ID.test(uploadId)) throw new NotFoundException('Upload session not found')
     const session = upload === 'create' ? '' : `/${uploadId}${suffix}`
-    const policy =
+    const isGuestWrite = upload === 'create' || upload === 'chunk' || suffix === '/complete'
+    const policy: ProxyActivityPolicy =
       upload === 'create'
-        ? USER_OPERATION
-        : { activity: req.method !== 'GET' && req.method !== 'HEAD', autoResume: false }
+        ? GUEST_WORK
+        : {
+            activity: req.method !== 'GET' && req.method !== 'HEAD',
+            autoResume: false,
+            ...(isGuestWrite ? { guestWork: true } : {}),
+          }
     return this.proxyToRunner(
       auth,
       boxId,
@@ -1304,10 +1312,10 @@ export class BoxliteProxyController {
     }
 
     if (req.headers) {
-      if (req.readableEnded) delete req.headers.expect
+      // Node already handled 100-continue. Forwarding Expect would suppress httpxy's proxyReq hook.
       for (const key of Object.keys(req.headers)) {
         const lower = key.toLowerCase()
-        if (lower === 'x-boxlite-upload-organization' || lower === 'x-boxlite-upload-principal') {
+        if (lower === 'expect' || lower === 'x-boxlite-upload-organization' || lower === 'x-boxlite-upload-principal') {
           delete req.headers[key]
         }
       }
