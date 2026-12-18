@@ -24,11 +24,6 @@
       "count": 1
     }
   },
-  "api/src/analytics/services/analytics-consent.service.ts": {
-    "@typescript-eslint/no-non-null-assertion": {
-      "count": 1
-    }
-  },
   "api/src/analytics/services/analytics.delivery.spec.ts": {
     "@typescript-eslint/no-non-null-assertion": {
       "count": 4

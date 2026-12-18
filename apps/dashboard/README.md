@@ -202,11 +202,15 @@ identity and organization. Browser storage never decides the entry page.
 
 ### Product analytics preferences
 
-The first-visit welcome dialog offers an unchecked PostHog opt-in beside the Terms of Service and Privacy Policy notice. Checking it saves the account's grant and unchecking it withdraws the grant, as the Privacy Preferences switch in Settings does.
+Product analytics is on by default. The first-visit welcome dialog has no checkbox. Beside the Terms of Service and Privacy Policy notice, it says that BoxLite shares Console usage, recordings and error reports with PostHog.
 
-Collection starts after an explicit grant. Earlier visits and interactions are discarded.
+The notice links to the settings page where the person can turn this off. Recordings are masked.
 
-Open **Org → Management → Settings → Privacy Preferences** at `/dashboard/settings?tab=settings` to change **Product analytics**. Each choice covers the signed-in account and organizations it created. A member’s interaction also requires the organization creator’s grant. The Console submits route templates and recognized control actions to the Cloud API. Raw URLs, referral parameters, terminal contents and control text are excluded. Functional feature flags remain available for every choice.
+Open **Org → Management → Settings → Privacy Preferences** at `/dashboard/settings?tab=settings` to turn **Product analytics** off or back on. Each choice covers the signed-in account and organizations it created. A creator who turns it off stops collection for every member of those organizations.
+
+After turning it back on, only later visits and interactions are collected. The Console submits route templates and recognized control actions to the Cloud API. Raw URLs, referral parameters, terminal contents and control text are excluded.
+
+Functional feature flags remain available for every choice.
 
 Console analytics sends up to two requests at once and holds up to 16 additional events in memory during rapid interaction. Each queued event keeps its original page and occurrence time. A full queue drops new events. A consent change, an account or organization switch, or leaving the Console clears unsent events.
 
@@ -216,9 +220,9 @@ See the [Settings switch](review-assets/product-analytics/settings.png).
 
 #### Session recordings and error reports
 
-The same grant covers masked session recordings and unhandled browser errors. The notice is version 2, so a grant saved under version 1 is asked again; a saved refusal still applies.
+The same choice covers masked session recordings and unhandled browser errors. The notice is version 3. A choice saved under an earlier notice still applies: a saved refusal stays off and a saved grant stays on.
 
-Recording starts only after the API confirms the scoped grant, not on the pending checkbox. The Console then loads the bundled posthog-js recorder and error capture and routes every posthog-js request, flags included, through the API relay at `/api/analytics/organizations/<id>/posthog/`. The relay checks membership and both grants before forwarding (see the [API relay](../api/README.md#console-recordings-relay)).
+Recording starts once the API reports collection on for the member and the organization creator. The Console then loads the bundled posthog-js recorder and error capture and routes every posthog-js request, flags included, through the API relay at `/api/analytics/organizations/<id>/posthog/`. The relay checks membership and both grants before forwarding (see the [API relay](../api/README.md#console-recordings-relay)).
 
 A recording keeps page layout and element attributes:
 

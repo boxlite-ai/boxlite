@@ -183,6 +183,7 @@ describeIfDatabase('LinkedIdentityService.adopt (integration, real Postgres)', (
         new TypedConfigService(new ConfigService(configuration)),
       )
       await consent.decide(SOCIAL, true)
+      await consent.decide(PRIMARY, false)
       await delay(3)
       const subjects = { users: [], organizations: [org] }
       const send = jest.fn(async () => {})

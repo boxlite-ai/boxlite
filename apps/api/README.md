@@ -1732,7 +1732,7 @@ flowchart LR
     CI[Managed CI execution] --> Event[Business event]
     Image[Started tenant image] --> Event
     Ingest --> Event
-    Event --> Consent[Check personal and creator grants]
+    Event --> Consent[Check personal and creator opt-outs]
     Consent -->|Eligible| PH[PostHog]
     Event --> OTLP[OTLP / HyperDX]
 ```
@@ -1750,7 +1750,7 @@ The hosted API records CI activity after accepting a signed GitHub `workflow_job
 A BoxLite resource label on `queued` emits `cloud.ci.request` at `created_at`.
 An assigned runner ID and BoxLite JIT name on `in_progress` or `completed` emit `runner_started` at `started_at` or `runner_completed` at `completed_at`.
 Completion counts the reported end of execution for every conclusion, including failure.
-The creator's current analytics grant must cover Job creation (`ci.job_created_at` on usage events), including for delayed deliveries.
+The creator must not have saved off, and a later switch back on must predate Job creation (`ci.job_created_at` on usage events), including for delayed deliveries.
 Each accepted receipt has its own event ID. All three phases share an opaque Job correlation ID, derived from installation, repository and Job IDs.
 Count distinct correlation IDs for unique Jobs or event IDs for observations. Missing webhooks and dropped analytics can leave a partial lifecycle.
 These observations identify the receiving API environment and organization. They do not identify the executing Box or Listener.
@@ -1814,14 +1814,19 @@ Status polling, terminal resize frames, credential introspection and local-only 
 The producer uses the existing `POSTHOG_API_KEY`, `POSTHOG_HOST` and `POSTHOG_ENVIRONMENT` settings.
 Cloud deployments set `POSTHOG_ENVIRONMENT` to the deployed stage name on both AWS and GCP.
 Without the key or host, analytics is disabled while business operations and operational logs continue.
-Product analytics requires a current, explicit personal grant. An organization inherits its recorded creator’s choice. An event that identifies both a person and an organization needs both grants. An unknown subject, an unavailable decision, or an event predating the most recent grant produces no PostHog event. Dashboard activity and Cloud metrics therefore describe the consenting population. Operational logging, metering and functional flag evaluation run independently.
+Product analytics is on unless a person saved off. An organization inherits its recorded creator’s choice. An event that identifies both a person and an organization is dropped if either saved off. An unknown user, an unavailable decision, or an event predating the person’s latest switch back on produces no PostHog event. Dashboard activity and Cloud metrics therefore exclude people who turned analytics off. Operational logging, metering and functional flag evaluation run independently.
 
 Each event gets an asynchronous consent check and, if eligible, one HTTP attempt. An API instance shares concurrent reads for the same subject.
+
 Only messages needing a SQL lookup count towards the per-process backlog. Set `POSTHOG_CONSENT_BACKLOG_LIMIT` in the mstage API group to override the default of 1,000. Each excess message increments `posthog_consent_backlog_dropped_total`.
+
 Up to two SQL consent reads run concurrently on a pool of at least three connections, one on a pool of two, and none on a pool of one.
 The SQL slot is released after the query. HTTP deliveries have no application-level concurrency limit.
-Redis caches each organization creator and each user's grant time or denial for 30 seconds. A cache miss reads PostgreSQL without an explicit lock; the read finishes before the PostHog transfer.
+
+Redis caches each organization creator and each user's value for 30 seconds. The value is `0` with no saved choice, the decision time after turning analytics on, or empty after turning it off. A cache miss reads PostgreSQL without an explicit lock; the read finishes before the PostHog transfer.
+
 Saving a choice invalidates that user's cache entry, and linking accounts invalidates the moved organizations' cached creators. An in-flight transfer may finish after withdrawal. A stale cache entry expires within 30 seconds.
+
 The Console reads membership and effective consent together when loading organization preferences. A saturated consent backlog or unavailable Redis, database or transport can lose optional analytics. Retention follows the PostHog project.
 
 An Activity consumer needs the PostHog **API origin** (for example `https://us.posthog.com`, distinct
@@ -1879,16 +1884,19 @@ The Console's welcome dialog records no analytics. Welcome actions such as `org_
 `use_case_selected` and `starter_sub_click` appear only in earlier events, which the shared contract
 still accepts and queries still return.
 
-The organization ID is the `organization` group. Selecting **Product analytics** starts Console submission
-for new clicks and pageviews in the current scope. Pageviews from before the selection are excluded.
+The organization ID is the `organization` group. Console submission is on by default. Turning
+**Product analytics** back on starts submission for new clicks and pageviews in the current scope;
+pageviews from before the switch are excluded.
 
 Saving the selection updates the personal preference without an additional GET.
-A fresh scoped consent response takes precedence once the opt-in write has settled.
-The API checks the saved user and creator grants against each event's original timestamp before delivery.
+A fresh scoped preference response takes precedence once the write has settled.
+The API checks the saved user and creator choices against each event's original timestamp before delivery.
 
 ### Console recordings relay
 
-The Console sends masked session recordings (`$snapshot`) and unhandled errors (`$exception`) through `POST /api/analytics/organizations/<id>/posthog/e/` and `…/s/`. Each request needs the member's JWT. The relay calls `AnalyticsConsentService.dispatch` with the member and organization, so the member and creator grants must both predate the request. An ineligible batch gets 204 and is dropped, so posthog-js does not retry it.
+The Console sends masked session recordings (`$snapshot`) and unhandled errors (`$exception`) through `POST /api/analytics/organizations/<id>/posthog/e/` and `…/s/`. Each request needs the member's JWT.
+
+The relay calls `AnalyticsConsentService.dispatch` with the member and organization. Neither the member nor the creator may have saved off, and any later switch back on must predate the request. An ineligible batch gets 204 and is dropped, so posthog-js does not retry it.
 
 While recording, posthog-js sends all its traffic to the relay, because its request headers carry the bearer token. `POST …/flags/` therefore forwards flag evaluation for any member without a consent check. `GET …/array/<project-key>/config` forwards the hourly remote-config refresh and accepts only the configured `POSTHOG_API_KEY`.
 
@@ -1902,9 +1910,11 @@ Use public campaign labels for `utm_source`, `ref`, `utm_medium`, `utm_campaign`
 
 An identifier that fits the same format can also pass, so keep personal identifiers and secrets out of campaign links. For browser referrers, the Console keeps only the external hostname and skips login callbacks.
 
-Signup attribution uses the same **Product analytics** choice as Console page visits and clicks. After a saved grant, the Console may submit the pending source to `POST /analytics/signup-source`. The API verifies the grant, the account creation window and the creator-owned default organization.
+Signup attribution uses the same **Product analytics** choice as Console page visits and clicks. While analytics is on, the Console may submit the pending source to `POST /analytics/signup-source`; a saved refusal discards it. The API verifies the choice, the account creation window and the creator-owned default organization.
 
-The API accepts one eligible claim per account, including across UTC midnight and concurrent tabs. It marks the claim in the existing consent row and submits `signup_attributed` with `signup.source` and `signup.source_type` for best-effort delivery. A delivery failure after the claim can therefore leave the signup unattributed.
+The API accepts one eligible claim per account, including across UTC midnight and concurrent tabs.
+
+It marks the claim in the person's preference row, which it creates without a decision when needed. It then submits `signup_attributed` with `signup.source` and `signup.source_type` for best-effort delivery. A delivery failure after the claim can therefore leave the signup unattributed.
 
 Filter the API's info logs by `event.name = signup.attribution`. The `received` outcome lists the
 validated source and source type, plus medium and campaign when present. It is emitted before eligibility

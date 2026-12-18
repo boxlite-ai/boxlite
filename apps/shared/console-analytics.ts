@@ -122,9 +122,9 @@ export function validOnboardingInteraction({
 
 export const billingTabs = ['overview', 'plans', 'usage', 'wallet']
 export const consoleControls = ['a', 'button', 'menuitem', 'tab']
-export const analyticsNoticeVersion = 2
+export const analyticsNoticeVersion = 3
 
-export type AnalyticsPreference = { allowed: boolean | null; version: number; decidedAt: string | null }
+export type AnalyticsPreference = { allowed: boolean; version: number; decidedAt: string | null }
 
 export type ConsoleInteraction = {
   event: (typeof consoleEventNames)[number]

@@ -98,8 +98,8 @@ export function captureSignupEntry() {
   }
 }
 
-// Bind a pending tab to its first authenticated account. Consume once, only after a saved grant.
-export function takeSignupSource(subject: string, allowed: boolean | null | undefined): SignupSource | undefined {
+// Bind a pending tab to its first authenticated account. Consume once, only while analytics is on.
+export function takeSignupSource(subject: string, allowed: boolean | undefined): SignupSource | undefined {
   try {
     const entry = readEntry()
     if (!entry) return

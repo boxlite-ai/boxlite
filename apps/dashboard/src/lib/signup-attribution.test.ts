@@ -24,7 +24,7 @@ it('keeps a tagged signup across login and refresh until delayed consent', () =>
   visit('/?utm_source=X&utm_content=readme&gclid=secret&plan=starter#bl_referrer=t.co')
   expect(location.search).toBe('?plan=starter')
   expect(location.hash).toBe('')
-  expect(takeSignupSource('new-user', null)).toBeUndefined()
+  expect(takeSignupSource('new-user', undefined)).toBeUndefined()
   visit('/?code=OIDC&state=opaque')
   expect(location.search).toBe('?code=OIDC&state=opaque')
   vi.advanceTimersByTime(signupSourceLifetimeMs - 1)
@@ -50,14 +50,14 @@ it('drops expired evidence, a refused grant, and a candidate bound to a differen
   expect(takeSignupSource('a', false)).toBeUndefined()
   expect(takeSignupSource('a', true)).toBeUndefined()
   visit('/?ref=docs')
-  expect(takeSignupSource('a', null)).toBeUndefined()
+  expect(takeSignupSource('a', undefined)).toBeUndefined()
   expect(takeSignupSource('b', true)).toBeUndefined()
 })
 
 it('keeps only the direct browser referrer hostname until saved consent', () => {
   const referrer = vi.spyOn(document, 'referrer', 'get').mockReturnValue('https://x.com/post/123?click=private')
   visit('/dashboard/boxes')
-  expect(takeSignupSource('user', null)).toBeUndefined()
+  expect(takeSignupSource('user', undefined)).toBeUndefined()
   referrer.mockReturnValue('https://search.example/')
   visit('/')
   expect(takeSignupSource('user', true)).toEqual({
