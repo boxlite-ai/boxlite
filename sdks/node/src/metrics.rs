@@ -60,6 +60,12 @@ pub struct JsBoxMetrics {
     pub cpu_percent: Option<f64>,
     /// Memory usage in bytes
     pub memory_bytes: Option<f64>,
+    /// Container root disk usage in bytes (Disk rootfs strategy only)
+    pub disk_used_bytes: Option<f64>,
+    /// Container root disk available bytes (Disk rootfs strategy only)
+    pub disk_available_bytes: Option<f64>,
+    /// Container root disk total capacity in bytes (Disk rootfs strategy only)
+    pub disk_total_bytes: Option<f64>,
 
     // Network metrics
     /// Network bytes sent (host to guest)
@@ -102,6 +108,9 @@ impl From<BoxMetrics> for JsBoxMetrics {
             // Resource usage
             cpu_percent: m.cpu_percent.map(|v| v as f64),
             memory_bytes: m.memory_bytes.map(|v| v as f64),
+            disk_used_bytes: m.disk_used_bytes.map(|v| v as f64),
+            disk_available_bytes: m.disk_available_bytes.map(|v| v as f64),
+            disk_total_bytes: m.disk_total_bytes.map(|v| v as f64),
 
             // Network metrics (convert u64 to f64 for JavaScript)
             network_bytes_sent: m.network_bytes_sent.map(|v| v as f64),
@@ -117,5 +126,54 @@ impl From<BoxMetrics> for JsBoxMetrics {
             stage_box_spawn_ms: m.stage_box_spawn_ms.map(|v| v as f64),
             stage_container_init_ms: m.stage_container_init_ms.map(|v| v as f64),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn box_metrics(disk: Option<(u64, u64, u64)>, cpu: Option<f32>) -> BoxMetrics {
+        BoxMetrics {
+            commands_executed_total: 1,
+            exec_errors_total: 0,
+            bytes_sent_total: 0,
+            bytes_received_total: 0,
+            total_create_duration_ms: None,
+            guest_boot_duration_ms: None,
+            cpu_percent: cpu,
+            memory_bytes: Some(0),
+            disk_used_bytes: disk.map(|d| d.0),
+            disk_available_bytes: disk.map(|d| d.1),
+            disk_total_bytes: disk.map(|d| d.2),
+            network_bytes_sent: Some(0),
+            network_bytes_received: None,
+            network_tcp_connections: Some(0),
+            network_tcp_errors: None,
+            stage_filesystem_setup_ms: None,
+            stage_image_prepare_ms: None,
+            stage_guest_rootfs_ms: None,
+            stage_box_config_ms: None,
+            stage_box_spawn_ms: None,
+            stage_container_init_ms: None,
+        }
+    }
+
+    #[test]
+    fn js_box_metrics_preserves_none_zero_and_disk_values() {
+        let missing = JsBoxMetrics::from(box_metrics(None, None));
+        assert_eq!(missing.cpu_percent, None);
+        assert_eq!(missing.memory_bytes, Some(0.0));
+        assert_eq!(missing.disk_used_bytes, None);
+        assert_eq!(missing.disk_available_bytes, None);
+        assert_eq!(missing.disk_total_bytes, None);
+        assert_eq!(missing.network_bytes_sent, Some(0.0));
+        assert_eq!(missing.network_bytes_received, None);
+
+        let populated = JsBoxMetrics::from(box_metrics(Some((10, 90, 100)), Some(0.0)));
+        assert_eq!(populated.cpu_percent, Some(0.0));
+        assert_eq!(populated.disk_used_bytes, Some(10.0));
+        assert_eq!(populated.disk_available_bytes, Some(90.0));
+        assert_eq!(populated.disk_total_bytes, Some(100.0));
     }
 }

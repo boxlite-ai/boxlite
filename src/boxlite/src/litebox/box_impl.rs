@@ -32,10 +32,13 @@ use crate::litebox::{
     BoxConnection, BoxTunnel, SshConfig, SshStatus, SshUsageBatch, TunnelOptions,
 };
 use crate::lock::{LockGuard, Locker};
-use crate::metrics::{BoxMetrics, BoxMetricsStorage};
+use crate::metrics::{BoxMetrics, BoxMetricsStorage, LiveMetricsSample};
 use crate::net::NetworkBackend;
 use crate::portal::GuestSession;
+use crate::runtime::constants::vm_defaults::DEFAULT_CPUS;
+use crate::runtime::cpu_count::{CPU_PERIOD_US, CpuCount};
 use crate::runtime::layout::BoxFilesystemLayout;
+use crate::runtime::options::BoxOptions;
 use crate::runtime::rt_impl::SharedRuntimeImpl;
 use crate::runtime::types::BoxStatus;
 use crate::vmm::controller::SharedVmmHandler;
@@ -65,6 +68,16 @@ mod resize_tests;
 // LIVE STATE
 // ============================================================================
 
+/// Previous valid guest CPU sample retained per live VM run for delta CPU% calculation.
+#[derive(Clone, Copy, Debug)]
+struct CpuSample {
+    usage_usec: u64,
+    monotonic_ns: u64,
+}
+
+/// Timeout applied independently to guest `GetMetrics` and host `gvproxy /stats`.
+const METRICS_SOURCE_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Live state - lazily initialized when VM is started.
 ///
 /// Contains all resources related to a running VM instance.
@@ -76,9 +89,6 @@ pub(crate) struct LiveState {
 
     /// Host-side network control backend (gvproxy ServicesMux client), owned
     /// beside `guest_session`. `None` when the box was created network-disabled.
-    /// Read via [`BoxImpl::network`]; the first caller lands with the outer
-    /// (SDK/CLI) layer — held now so the box owns the abstraction from birth.
-    #[allow(dead_code)]
     network: Option<Arc<dyn NetworkBackend>>,
 
     /// Port bindings confirmed while constructing this live VM. Retaining them
@@ -87,6 +97,7 @@ pub(crate) struct LiveState {
 
     // Metrics
     metrics: BoxMetricsStorage,
+    cpu_baseline: Mutex<Option<CpuSample>>,
 
     // Disk resources (kept for lifecycle management)
     _container_rootfs_disk: Disk,
@@ -129,6 +140,7 @@ impl LiveState {
             network: network.map(Arc::from),
             published_ports,
             metrics,
+            cpu_baseline: Mutex::new(None),
             _container_rootfs_disk: container_rootfs_disk,
             guest_rootfs_disk,
             #[cfg(target_os = "linux")]
@@ -877,24 +889,72 @@ impl BoxImpl {
                 "Handle invalidated after stop(). Use runtime.get() to get a new handle.".into(),
             ));
         }
-        self.ensure_usable_without_rerunning_main("metrics")?;
 
-        let live = self.live_state().await?;
-        let handler = live
-            .handler
-            .lock()
-            .map_err(|e| BoxliteError::Internal(format!("handler lock poisoned: {}", e)))?;
-        let raw = handler.metrics()?;
+        // Never wake a Configured/Stopped/Paused box to read metrics.
+        let live = self.existing_live_state().await?;
 
-        Ok(BoxMetrics::from_storage(
-            &live.metrics,
-            raw.cpu_percent,
-            raw.memory_bytes,
-            None,
-            None,
-            None,
-            None,
-        ))
+        let guest_session = live.guest_session.clone();
+        let container_id = self.config.container.id.as_str().to_string();
+        let guest_fut = async move {
+            match tokio::time::timeout(METRICS_SOURCE_TIMEOUT, async {
+                let mut guest = guest_session.guest().await?;
+                guest.get_metrics(Some(container_id)).await
+            })
+            .await
+            {
+                Ok(Ok(resp)) => resp,
+                Ok(Err(error)) => {
+                    tracing::debug!(%error, "guest GetMetrics failed; degrading guest metrics to None");
+                    None
+                }
+                Err(_) => {
+                    tracing::debug!("guest GetMetrics timed out; degrading guest metrics to None");
+                    None
+                }
+            }
+        };
+
+        let network = live.network.clone();
+        let net_fut = async move {
+            let net = network?;
+            match tokio::time::timeout(METRICS_SOURCE_TIMEOUT, net.stats()).await {
+                Ok(Ok(stats)) => Some(stats),
+                Ok(Err(error)) => {
+                    tracing::debug!(%error, "gvproxy /stats failed; degrading network metrics to None");
+                    None
+                }
+                Err(_) => {
+                    tracing::debug!("gvproxy /stats timed out; degrading network metrics to None");
+                    None
+                }
+            }
+        };
+
+        let (guest_metrics, net_stats) = tokio::join!(guest_fut, net_fut);
+
+        let mut sample = LiveMetricsSample::default();
+        if let Some(gm) = guest_metrics {
+            let cores = effective_cpu_cores(&gm, &self.config.options);
+            sample.cpu_percent = compute_cpu_percent(
+                &live.cpu_baseline,
+                gm.cpu_usage_usec,
+                gm.collected_at_monotonic_ns,
+                cores,
+            );
+            sample.memory_bytes = gm.memory_used_bytes;
+            sample.disk_used_bytes = gm.disk_used_bytes;
+            sample.disk_available_bytes = gm.disk_available_bytes;
+            sample.disk_total_bytes = gm.disk_total_bytes;
+        }
+        if let Some(net) = net_stats {
+            // gvproxy BytesSent = host -> guest (Box RX); BytesReceived = guest -> host (Box TX).
+            sample.network_bytes_sent = Some(net.bytes_sent());
+            sample.network_bytes_received = Some(net.bytes_received());
+            sample.network_tcp_connections = Some(net.tcp_established());
+            sample.network_tcp_errors = Some(net.tcp_failed_connections());
+        }
+
+        Ok(BoxMetrics::from_storage(&live.metrics, sample))
     }
 
     pub(crate) async fn stop(&self) -> BoxliteResult<()> {
@@ -3555,3 +3615,81 @@ mod bootstrap_shutdown_tests;
 #[cfg(test)]
 #[path = "ssh_tests.rs"]
 mod ssh_tests;
+
+#[cfg(test)]
+#[path = "box_impl/tests/metrics.rs"]
+mod metrics_tests;
+
+/// Derive effective CPU cores for percentage normalization, preserving fractional quotas.
+fn effective_cpu_cores(
+    guest: &boxlite_shared::GetMetricsResponse,
+    options: &BoxOptions,
+) -> Option<f64> {
+    if let (Some(quota), Some(period)) = (guest.cpu_quota_us, guest.cpu_period_us)
+        && quota > 0
+        && period > 0
+    {
+        return Some(quota as f64 / period as f64);
+    }
+    let cpus = options
+        .cpu_count()
+        .ok()
+        .flatten()
+        .or_else(|| CpuCount::new(f64::from(DEFAULT_CPUS)).ok());
+    if let Some(cpus) = cpus {
+        let max_cpu_time = options.advanced.security.resource_limits.max_cpu_time;
+        let quota = cpus.cfs_quota_us(max_cpu_time);
+        if quota > 0 {
+            return Some(quota as f64 / CPU_PERIOD_US as f64);
+        }
+    }
+    (guest.cpu_count > 0).then_some(f64::from(guest.cpu_count))
+}
+
+/// Compute instantaneous CPU% (0.0–100.0) against the previous valid sample in `baseline`.
+///
+/// Missing samples never clobber an existing baseline. Non-increasing timestamps are ignored
+/// without overwriting the newer baseline. Counter rollbacks reset the baseline and yield `None`.
+fn compute_cpu_percent(
+    baseline: &Mutex<Option<CpuSample>>,
+    usage_usec: Option<u64>,
+    monotonic_ns: u64,
+    effective_cores: Option<f64>,
+) -> Option<f32> {
+    let usage_usec = usage_usec?;
+    if monotonic_ns == 0 {
+        return None;
+    }
+
+    let mut guard = baseline.lock();
+    let prev = match *guard {
+        Some(prev) => prev,
+        None => {
+            *guard = Some(CpuSample {
+                usage_usec,
+                monotonic_ns,
+            });
+            return None;
+        }
+    };
+
+    if monotonic_ns <= prev.monotonic_ns {
+        return None;
+    }
+
+    *guard = Some(CpuSample {
+        usage_usec,
+        monotonic_ns,
+    });
+    drop(guard);
+
+    if usage_usec < prev.usage_usec {
+        return None;
+    }
+
+    let cores = effective_cores.filter(|c| c.is_finite() && *c > 0.0)?;
+    let delta_usec = (usage_usec - prev.usage_usec) as f64;
+    let delta_ns = (monotonic_ns - prev.monotonic_ns) as f64;
+    let pct = (delta_usec * 100_000.0) / (delta_ns * cores);
+    Some(pct.clamp(0.0, 100.0) as f32)
+}

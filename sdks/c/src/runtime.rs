@@ -804,6 +804,11 @@ unsafe fn dispatch_event(event: RuntimeEvent) {
                 user_data,
                 result,
             } => dispatch_value_event::<crate::CBoxMetrics>(result, user_data, cb),
+            RuntimeEvent::MetricsV2 {
+                cb,
+                user_data,
+                result,
+            } => dispatch_value_event::<crate::CBoxMetricsV2>(result, user_data, cb),
             RuntimeEvent::RtMetrics {
                 cb,
                 user_data,

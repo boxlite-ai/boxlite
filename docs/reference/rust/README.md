@@ -1708,10 +1708,13 @@ println!("Memory: {:?} bytes", metrics.memory_bytes());
 | `bytes_received_total` | `u64` | Bytes received (stdout/stderr) |
 | `total_create_duration_ms` | `Option<u128>` | Total init time |
 | `guest_boot_duration_ms` | `Option<u128>` | Guest boot time |
-| `cpu_percent` | `Option<f32>` | CPU usage (0-100) |
-| `memory_bytes` | `Option<u64>` | Memory usage |
-| `network_bytes_sent` | `Option<u64>` | Network TX |
-| `network_bytes_received` | `Option<u64>` | Network RX |
+| `cpu_percent` | `Option<f32>` | Container CPU usage (0–100) |
+| `memory_bytes` | `Option<u64>` | Guest memory usage (`MemTotal - MemAvailable`) |
+| `disk_used_bytes` | `Option<u64>` | Container root disk usage (Disk strategy only) |
+| `disk_available_bytes` | `Option<u64>` | Container root disk available bytes (Disk strategy only) |
+| `disk_total_bytes` | `Option<u64>` | Container root disk total bytes (Disk strategy only) |
+| `network_bytes_sent` | `Option<u64>` | Network bytes sent (host → guest; Box RX) |
+| `network_bytes_received` | `Option<u64>` | Network bytes received (guest → host; Box TX) |
 | `network_tcp_connections` | `Option<u64>` | Active TCP connections |
 | `network_tcp_errors` | `Option<u64>` | TCP connection errors |
 

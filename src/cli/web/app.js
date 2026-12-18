@@ -328,12 +328,15 @@ function overview(id, box, panel) {
     try {
       const m = await api('GET', boxPath(id, '/metrics'));
       const limit = box.memory_mib * 1048576;
-      const pct = m.memory_bytes ? Math.min(100, (m.memory_bytes / limit) * 100) : 0;
+      const memKnown = m.memory_bytes !== null && m.memory_bytes !== undefined;
+      const pct = memKnown ? Math.min(100, (m.memory_bytes / limit) * 100) : null;
+      const diskKnown = m.disk_used_bytes !== null && m.disk_used_bytes !== undefined;
       stats.replaceChildren(
-        h('div', {}, h('dt', { text: 'CPU' }), h('dd', { text: m.cpu_percent === null ? '–' : `${Math.round(m.cpu_percent)}%` })),
-        h('div', {}, h('dt', { text: 'Memory' }), h('dd', {}, bytes(m.memory_bytes), h('small', { text: ` / ${bytes(limit)}` })),
-          h('div.bar', {}, h('span', { style: `width:${pct}%` }))),
-        h('div', {}, h('dt', { text: 'Net in / out' }), h('dd', {}, bytes(m.network_bytes_received), h('small', { text: ` / ${bytes(m.network_bytes_sent)}` }))),
+        h('div', {}, h('dt', { text: 'CPU' }), h('dd', { text: m.cpu_percent === null || m.cpu_percent === undefined ? '–' : `${Math.round(m.cpu_percent)}%` })),
+        h('div', {}, h('dt', { text: 'Memory' }), h('dd', {}, memKnown ? bytes(m.memory_bytes) : '–', h('small', { text: ` / ${bytes(limit)}` })),
+          pct === null ? null : h('div.bar', {}, h('span', { style: `width:${pct}%` }))),
+        h('div', {}, h('dt', { text: 'Disk' }), h('dd', {}, diskKnown ? bytes(m.disk_used_bytes) : '–', m.disk_total_bytes !== null && m.disk_total_bytes !== undefined ? h('small', { text: ` / ${bytes(m.disk_total_bytes)}` }) : null)),
+        h('div', {}, h('dt', { text: 'Net RX / TX' }), h('dd', {}, bytes(m.network_bytes_sent), h('small', { text: ` / ${bytes(m.network_bytes_received)}` }))),
         h('div', {}, h('dt', { text: 'Commands' }), h('dd', { text: String(m.commands_executed_total) })),
       );
     } catch (err) {

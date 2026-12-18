@@ -137,6 +137,12 @@ impl Guest for ResizeGuest {
         .await
         .unwrap()
     }
+    async fn get_metrics(
+        &self,
+        _: Request<boxlite_shared::GetMetricsRequest>,
+    ) -> Result<Response<boxlite_shared::GetMetricsResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
 }
 
 struct Handler;

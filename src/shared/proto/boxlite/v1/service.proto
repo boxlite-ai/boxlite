@@ -74,6 +74,9 @@ service Guest {
 
   // Grow the container root filesystem after its block device has grown.
   rpc ResizeFilesystem(ResizeFilesystemRequest) returns (ResizeFilesystemResponse);
+
+  // Sample live guest resource metrics (stateless, immediate return).
+  rpc GetMetrics(GetMetricsRequest) returns (GetMetricsResponse);
 }
 
 // Persistent SSH desired state and live listener control.
@@ -314,6 +317,34 @@ message ResizeFilesystemRequest {
 }
 
 message ResizeFilesystemResponse {}
+
+message GetMetricsRequest {
+  // Optional explicit container_id; empty selects the sole container.
+  optional string container_id = 1;
+}
+
+message GetMetricsResponse {
+  // Container cgroup v2 cpu.stat usage_usec; absent if cgroup or running container is unavailable.
+  optional uint64 cpu_usage_usec = 1;
+  // Container cgroup v2 cpu.max quota in microseconds; absent if unlimited ("max") or unavailable.
+  optional int64 cpu_quota_us = 2;
+  // Container cgroup v2 cpu.max period in microseconds; absent if unavailable.
+  optional uint64 cpu_period_us = 3;
+  // Number of online CPUs visible to the guest.
+  uint32 cpu_count = 4;
+  // Guest memory usage in bytes (MemTotal - MemAvailable from /proc/meminfo).
+  optional uint64 memory_used_bytes = 5;
+  // Guest total memory in bytes (MemTotal from /proc/meminfo).
+  optional uint64 memory_total_bytes = 6;
+  // Container root disk usage in bytes (statfs on shared_rootfs, Disk strategy only).
+  optional uint64 disk_used_bytes = 7;
+  // Container root disk available bytes for unprivileged users (Disk strategy only).
+  optional uint64 disk_available_bytes = 8;
+  // Container root disk total capacity in bytes (Disk strategy only).
+  optional uint64 disk_total_bytes = 9;
+  // Guest CLOCK_MONOTONIC timestamp in nanoseconds at collection time.
+  uint64 collected_at_monotonic_ns = 10;
+}
 
 // ============================================================================
 // SSH runtime configuration

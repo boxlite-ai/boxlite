@@ -1318,16 +1318,22 @@ Per-box resource usage metrics.
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `cpu_time_ms` | `int` | Total CPU time in milliseconds |
-| `memory_usage_bytes` | `int` | Current memory usage in bytes |
-| `network_bytes_sent` | `int` | Total bytes sent |
-| `network_bytes_received` | `int` | Total bytes received |
+| `cpu_percent` | `float \| None` | Container CPU usage (0–100) |
+| `memory_bytes` | `int \| None` | Guest memory usage in bytes (`MemTotal - MemAvailable`) |
+| `disk_used_bytes` | `int \| None` | Container root disk usage in bytes (Disk strategy only) |
+| `disk_available_bytes` | `int \| None` | Container root disk available bytes (Disk strategy only) |
+| `disk_total_bytes` | `int \| None` | Container root disk total bytes (Disk strategy only) |
+| `network_bytes_sent` | `int \| None` | Network bytes sent (host → guest; Box RX) |
+| `network_bytes_received` | `int \| None` | Network bytes received (guest → host; Box TX) |
+| `network_tcp_connections` | `int \| None` | Active ESTABLISHED TCP connections |
+| `network_tcp_errors` | `int \| None` | Failed TCP connection attempts |
 
 ```python
 metrics = await box.metrics()
 
-print(f"CPU time: {metrics.cpu_time_ms}ms")
-print(f"Memory: {metrics.memory_usage_bytes / (1024**2):.2f} MB")
+print(f"CPU: {metrics.cpu_percent}%")
+print(f"Memory: {metrics.memory_bytes} bytes")
+print(f"Disk: {metrics.disk_used_bytes} / {metrics.disk_total_bytes} bytes")
 ```
 
 ---

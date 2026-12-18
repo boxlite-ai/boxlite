@@ -53,6 +53,8 @@ pub struct Container {
     init_pid: Option<nix::unistd::Pid>,
     bundle_path: PathBuf,
     rootfs: PathBuf,
+    /// Shared rootfs mount path when initialized with the Disk rootfs strategy.
+    disk_rootfs: Option<PathBuf>,
     env: HashMap<String, String>,
     /// Resolved (uid, gid) from image USER directive, propagated to exec commands.
     user: (u32, u32),
@@ -204,6 +206,7 @@ impl Container {
                 init_pid: Some(spawned.pid),
                 bundle_path: bundle_path.clone(),
                 rootfs: rootfs.into(),
+                disk_rootfs: None,
                 env: env_map,
                 user: (uid, gid),
                 mount_destinations,
@@ -326,6 +329,16 @@ impl Container {
         self.init_pid
     }
 
+    /// Record the shared rootfs mount path when using the Disk rootfs strategy.
+    pub fn set_disk_rootfs(&mut self, path: PathBuf) {
+        self.disk_rootfs = Some(path);
+    }
+
+    /// Shared rootfs mount path if initialized with the Disk rootfs strategy.
+    pub fn disk_rootfs(&self) -> Option<&Path> {
+        self.disk_rootfs.as_deref()
+    }
+
     #[cfg(test)]
     pub(crate) fn for_unit_test(id: &str, _unused: PathBuf, bundle_path: PathBuf) -> Self {
         std::fs::create_dir_all(&bundle_path).expect("create test container directory");
@@ -333,6 +346,7 @@ impl Container {
             id: id.into(),
             init_pid: None,
             rootfs: bundle_path.join("rootfs"),
+            disk_rootfs: None,
             bundle_path,
             env: HashMap::new(),
             user: (0, 0),
@@ -689,6 +703,7 @@ mod tests {
             id: "mount-bookkeeping".into(),
             bundle_path: root.path().join("bundle"),
             rootfs: root.path().join("bundle/rootfs"),
+            disk_rootfs: None,
             env: HashMap::new(),
             user: (0, 0),
             mount_destinations: vec!["/data".into(), "/data/oci-child".into(), "/database".into()],
