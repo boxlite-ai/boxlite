@@ -362,10 +362,11 @@ for (const [components, field] of [
     }
   }
 
-  for (const change of ['removed', 'replaced'] as const) {
-    test(`${components} rechecks a ${change} disk in ${field} under the stack lock before registering resources`, async () => {
+  for (const [change, managed] of [['removed', true], ['removed', false], ['replaced', true]] as const) {
+    test(`${components} rechecks a ${change} disk in ${field} under the stack lock (managed agents: ${managed})`, async () => {
       const before = runnerState(2, true)
-      const current = runnerState(2, false, { phase: 'policy', prior: before })
+      const published = runnerState(2, false, { phase: 'policy', prior: before })
+      const current = managed ? published : legacyRelease(published, true)
       const vm = resourceNamed(current, 'Runner-runner-2')
       const properties = vm[field]
       assert.ok(properties)
@@ -491,7 +492,7 @@ for (const components of ['api', 'runner', 'api+runner'] as const) {
             identity,
             backend: {} as any,
             stateBucket: async () => 'test-state',
-            stageAgents: () => true,
+            ...(intent === 'deploy' && components !== 'api' ? { stageAgents: () => true } : {}),
             createStackWith: async (input) => {
               assert.equal(input.selectOnly, components === 'api+runner' ? undefined : true)
               return {
