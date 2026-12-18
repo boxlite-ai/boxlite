@@ -5,7 +5,7 @@ import { parseBase } from 'mstage/config'
 import { valuesOfGroup } from 'mstage/select-group'
 import { EnvError } from 'mstage/env'
 import { ApiEnvironmentError, BILLING_KEYS, STATUS_SYNC_KEYS, apiEnvironmentFrom } from '../src/api-environment.ts'
-import type { GroupDeclaration } from '../src/env.ts'
+import { fetchStageEnvironment, type GroupDeclaration } from '../src/env.ts'
 
 const groups = (api: string[], secret?: string[]): GroupDeclaration => ({
   groups: { deploy: [], api, ...(secret ? { secret } : {}) },
@@ -1103,4 +1103,75 @@ test('a blank aggressive pool warmup switch counts as unset and keeps the stage 
 
     assert.equal(environment.DB_POOL_AGGRESSIVE_WARMUP_ENABLED, 'true', home)
   }
+})
+
+const proxyKey = 'OUTBOUND_PROXY_REGISTRY_KEYS'
+const previewSwitch = 'OUTBOUND_PROXY_REGISTRY_ENABLED'
+const envFile = new URL('../../mstage.env.json', import.meta.url).pathname
+const declared = parseBase(envFile, readFileSync(envFile, 'utf8'))
+
+function proxyEnvironment(home: 'gcp' | 'aws', overrides: Record<string, string>) {
+  const optional = declared.envOptional.api
+  assert.ok(declared.envSelectGroup.api && optional)
+  const required = declared.envSelectGroup.api.filter((name) => !optional.includes(name))
+  return apiEnvironmentFrom({
+    environment: {
+      ...base,
+      ...Object.fromEntries(required.map((name) => [name, 'fixture'])),
+      ...appSecretAddresses(home),
+      ...overrides,
+    },
+    declaration: { groups: declared.envSelectGroup, optional: declared.envOptional, where: envFile },
+    region: home === 'aws' ? 'us-east-1' : 'us-east1',
+    stage: 'dev',
+    home,
+  })
+}
+
+test('GCP delivers a proxy key ring only to the API secret channel', () => {
+  const home = 'gcp'
+  const address = 'projects/test-cloud/secrets/proxy/versions/7'
+  const ref = JSON.stringify({ address })
+  const missing = proxyEnvironment(home, {})
+  assert.equal(Object.hasOwn(missing.secrets, proxyKey), false)
+  const { environment, secrets } = proxyEnvironment(home, { [proxyKey]: ref })
+  assert.equal(secrets[proxyKey], address)
+  assert.equal(Object.hasOwn(environment, proxyKey), false)
+  assert.equal(Object.hasOwn(environment, previewSwitch), false)
+  for (const [group, names] of Object.entries(declared.envSelectGroup)) {
+    assert.equal(names.includes(proxyKey), group === 'secret' || group === 'api')
+  }
+  assert.throws(() => proxyEnvironment(home, { [proxyKey]: 'inline-key-material' }), EnvError)
+  assert.throws(() => proxyEnvironment(home, { [proxyKey]: ref, [previewSwitch]: 'false' }), /disablement/)
+})
+
+test('other providers keep the ordinary API without a managed proxy key ring', () => {
+  const { environment, secrets } = proxyEnvironment('aws', { [proxyKey]: JSON.stringify({ address: 'arn:aws:secretsmanager:us-east-1:123456789012:secret:proxy-ABC123' }) })
+  assert.equal(Object.hasOwn(secrets, proxyKey), false)
+  assert.equal(Object.hasOwn(environment, proxyKey), false)
+})
+
+test('rejects unpinned, aliased and zero GCP proxy key versions', () => {
+  for (const suffix of ['', '/versions/latest', '/versions/staging', '/versions/0', '/versions/01']) {
+    const address = 'projects/test-cloud/secrets/proxy' + suffix
+    assert.throws(() => proxyEnvironment('gcp', { [proxyKey]: JSON.stringify({ address }) }), /positive numeric/)
+  }
+})
+
+test('checks the preview switch before dropping undeclared fields from a single stage snapshot', async () => {
+  let reads = 0
+  const ref = JSON.stringify({ address: 'projects/test-cloud/secrets/proxy/versions/7' })
+  type Input = Parameters<typeof fetchStageEnvironment>[0]
+  const input: Input = {
+    config: { ...declared, path: envFile, basePath: envFile, stages: {}, root: '/' },
+    scope: { app: 'app', stage: 'dev', home: 'gcp' } as Input['scope'],
+    backend: { home: 'gcp' } as Input['backend'],
+    groups: ['api'],
+    readStore: async () => {
+      reads++
+      return { [proxyKey]: ref, [previewSwitch]: 'false' }
+    },
+  }
+  await assert.rejects(fetchStageEnvironment(input), /disablement/)
+  assert.equal(reads, 1)
 })

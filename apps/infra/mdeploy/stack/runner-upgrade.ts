@@ -29,7 +29,7 @@
  * verified OCI digests distinguish two builds that report the same version.
  */
 
-import { RUNNER_ENV_FILE, runnerApiUrl } from './runner-boot.ts'
+import { RUNNER_ASSIGNMENT, RUNNER_ENV_FILE, runnerApiUrl, verifyBootBeforeSwap } from './runner-boot.ts'
 import { enrolledInstanceEnvironment, SECRET_FETCH_INSTANCE_ID } from './runner-enrollment.ts'
 import { CLOUD_RUNNER_KERNEL, kernelDeployment } from './runner-kernel.ts'
 import { renderRunnerEnvironment, RUNNER_ENV_BEGIN, RUNNER_ENV_END } from './runner-environment.ts'
@@ -145,9 +145,8 @@ export type UpgradeTarget = {
    * Where the control plane answers, so a host that predates a domain move can
    * be told.
    *
-   * Absent for two kinds of caller, and for different reasons. The OS-policy
-   * renderers describe the binary alone, because GCP converges the environment
-   * through a resource of its own. `runner:update` rolls a release by hand and
+   * GCP converges the environment separately. Only its guarded binary
+   * policy verifies the selected API. `runner:update` rolls a release by hand and
    * never reads the stage's environment, so it has no address to enforce —
    * inventing one there would rewrite a host from a value nobody supplied.
    */
@@ -180,6 +179,10 @@ export type UpgradeTarget = {
   allowDowngrade?: boolean
   /** The preceding policy step can restart the unit before its health endpoint is ready. */
   requireServingVersion?: boolean
+  /** Public portion of the GCE installer, ending before any host settings. */
+  bootPrefix?: string
+  /** Verified workflow run. Repeated OS Config evaluations share this identity. */
+  proxyApplyRun?: string
 }
 
 /**
@@ -190,8 +193,8 @@ export type UpgradeTarget = {
  * an upgrade.
  */
 export const upgradeTrigger = (
-  target: Pick<UpgradeTarget, 'identity' | 'kernel'> & { binary: Pick<RunnerBinary, 'tarballName' | 'release'> },
-): string => `${target.identity}:${target.binary.release?.pins?.manifest ?? target.binary.tarballName}:${(target.kernel ?? CLOUD_RUNNER_KERNEL).sha256}`
+  target: Pick<UpgradeTarget, 'identity' | 'kernel'> & { binary: Pick<RunnerBinary, 'tarballName' | 'release' | 'archiveSha'> },
+): string => `${target.identity}:${target.binary.release?.pins?.manifest ?? target.binary.archiveSha ?? target.binary.tarballName}:${(target.kernel ?? CLOUD_RUNNER_KERNEL).sha256}`
 
 /**
  * Never move a host backwards by accident.
@@ -398,6 +401,47 @@ probe_identity() {
 
 `
 
+// Record executable hashes only from a verified archive. Reuse the proof on
+// periodic checks, but always rehash the serving process across readiness.
+function servingProof(run: string, archive: string): string {
+  if (!/^[1-9]\d*(?:\.[1-9]\d*)?$/.test(run) || !/^[a-f0-9]{64}$/.test(archive)) throw new Error('Invalid Runner Apply identity')
+  return `PROOF=/usr/local/bin/boxlite-runner.verified
+PENDING="$PROOF.pending-${run}-${archive}"
+ARCHIVE_SHA=${archive}
+[[ ! -e "$PENDING" ]] || { echo "Earlier swap failed or was interrupted in this Apply" >&2; exit 1; }
+verify_live_runner() {
+  local pid live
+  pid=$(systemctl show --property=MainPID --value boxlite-runner) || return 1
+  [[ "$pid" =~ ^[1-9][0-9]*$ && "$1" =~ ^[a-f0-9]{64}$ ]] || return 1
+  live=$(sha256sum "/proc/$pid/exe") || return 1
+  [[ "\${live%% *}" == "$1" && "/proc/$pid/exe" -ef /usr/local/bin/boxlite-runner &&
+     "$(probe_identity)" == "$TARGET" && "$(systemctl show --property=MainPID --value boxlite-runner)" == "$pid" ]]
+}
+record_live_runner() {
+  printf '%s %s\\n' "$ARCHIVE_SHA" "$1" > "$PROOF.new"
+  mv -f "$PROOF.new" "$PROOF"
+}
+`
+}
+
+function guardedProof(target: UpgradeTarget) {
+  if (!target.proxyApplyRun) return ''
+  if (!target.apiUrl?.startsWith('https://')) throw new Error('Missing trusted Runner API address')
+  const api = runnerApiUrl(target.apiUrl)
+  const proof = servingProof(target.proxyApplyRun, target.binary.release?.pins?.archive.slice(7) ?? target.binary.archiveSha ?? '')
+  // Assignment and environment can change during the archive download.
+  // A keyless API still advertises the capability with a boolean false.
+  return proof + `check_assignment() {
+  local active
+  active=$(curl -fsS --max-time 5 --noproxy '*' -H 'Metadata-Flavor: Google' http://metadata.google.internal/computeMetadata/v1/instance/attributes/${RUNNER_ASSIGNMENT})
+  [[ "$active" == '${target.proxyApplyRun}' && "$(grep '^BOXLITE_API_URL=' ${RUNNER_ENV_FILE})" == 'BOXLITE_API_URL=${api}' ]] || exit 1
+  curl -fsS --max-time 10 --noproxy '*' '${api}/v1/config' |
+    python3 -c 'import json,sys; sys.exit(type(json.load(sys.stdin)["capabilities"]["outbound_proxy_registry_enabled"]) is not bool)'
+}
+check_assignment
+`
+}
+
 /**
  * Steps 1 and 2: the two checks that mean there is nothing to do, ended however
  * the caller grades that.
@@ -409,12 +453,12 @@ probe_identity() {
  * environment after it still runs. Passing the statement rather than a code is
  * what keeps one copy of the checks.
  */
-const guards = (target: UpgradeTarget, satisfied: string, validatePolicy = false): string => `if [ ! -x /usr/local/bin/boxlite-runner ] ||
+const guards = (target: UpgradeTarget, satisfied: string, validatePolicy = false): string => `${target.bootPrefix ? verifyBootBeforeSwap(target.bootPrefix) : ''}${guardedProof(target)}if [ ! -x /usr/local/bin/boxlite-runner ] ||
   [ ! -f /etc/systemd/system/boxlite-runner.service ] ||
   { ! systemctl is-enabled --quiet boxlite-runner 2>/dev/null &&
     ! systemctl is-active --quiet boxlite-runner; }; then
   echo "still bootstrapping (binary or unit missing, or neither enabled nor active); the boot script installs $TARGET itself — nothing to do"
-  ${satisfied}
+  ${target.proxyApplyRun ? 'exit 1' : satisfied}
 fi
 
 ${target.binary.release ? registrySetup(target.binary.release) : ''}
@@ -439,7 +483,16 @@ if [ -z "$CURRENT" ]; then
 fi
 ` : ''}echo "current identity: \${CURRENT:-<not serving>}"
 if [ "$CURRENT" = "$TARGET" ]${target.binary.release ? ` && [ "$(cat ${runnerDigestFile} 2>/dev/null)" = "$RUNNER_MANIFEST $RUNNER_ARCHIVE" ]` : ''}${validatePolicy ? ' && runner_kernel_matches' : ''}; then
-  ${target.requireServingVersion ? `if [[ ! -f ${installedRunnerVersionFile} ]] ||
+  ${target.proxyApplyRun ? `if [[ ! -f "$PROOF" ]] || ! read -r archive expected < "$PROOF" ||
+     [[ "$archive" != "$ARCHIVE_SHA" ]] || ! verify_live_runner "$expected"; then
+    ${validatePolicy ? 'exit 101' : `WORK=$(mktemp -d)
+    trap 'rm -rf "$WORK"' EXIT
+    ${fetchVerifiedRunner(target.binary, 'upgrade', target.region)}
+    tar -xzf "$WORK/runner.tar.gz" -C "$WORK"
+    expected=$(sha256sum "$WORK/boxlite-runner")
+    verify_live_runner "\${expected%% *}" || exit 1
+    record_live_runner "\${expected%% *}"`}
+  fi` : target.requireServingVersion ? `if [[ ! -f ${installedRunnerVersionFile} ]] ||
      ! installed_binary_hash=$(sha256sum /usr/local/bin/boxlite-runner) ||
      [[ "$(cat ${installedRunnerVersionFile} 2>/dev/null)" != "$CURRENT \${installed_binary_hash%% *}" ]]; then
     ${validatePolicy ? 'exit 101' : `(
@@ -471,20 +524,24 @@ fi
 /** Steps 3 to 5, in the shell's own grading: fall off the end, or exit 1. */
 const swapSequence = (target: UpgradeTarget, refused = 'exit 0'): string => {
   const region = target.region ?? null
-  return `${downgradeGuard(target.binary.source, refused)}
+  return `${downgradeGuard(target.binary.source, target.proxyApplyRun ? 'exit 1' : refused)}
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 ${fetchVerifiedRunner(target.binary, 'upgrade', region)}
 tar -xzf "$WORK/runner.tar.gz" -C "$WORK"
 test -x "$WORK/boxlite-runner" || { echo "FATAL: the tarball has no boxlite-runner binary" >&2; exit 1; }
 
-# Back up the live binary so a failed swap or start can roll back.
+${target.bootPrefix ? verifyBootBeforeSwap(target.bootPrefix) : ''}${target.proxyApplyRun ? 'check_assignment\n' : ''}# Back up the live binary so a failed swap or start can roll back.
 HAD_PREVIOUS=false
 if [ -x /usr/local/bin/boxlite-runner ]; then
   cp -a /usr/local/bin/boxlite-runner /usr/local/bin/boxlite-runner.bak
   HAD_PREVIOUS=true
 fi
-rm -f ${runnerDigestFile}
+${target.proxyApplyRun ? `expected=$(sha256sum "$WORK/boxlite-runner")
+# Only verified success clears the attempt. OS Config may retry before CI polls.
+mkdir "$PENDING"
+sync -f "$PENDING"
+` : ''}rm -f ${runnerDigestFile}
 systemctl stop boxlite-runner || true
 
 wait_for_target() {
@@ -499,9 +556,11 @@ if install -m 0755 "$WORK/boxlite-runner" /usr/local/bin/boxlite-runner \\
   && systemctl daemon-reload \\
   && systemctl start boxlite-runner \\
   && systemctl is-active --quiet boxlite-runner \\
-  && wait_for_target; then
+  && wait_for_target${target.proxyApplyRun ? ' && verify_live_runner "${expected%% *}"' : ''}; then
   ${target.binary.release ? recordRunnerDigest : `installed_identity="$TARGET"\n${recordInstalledRunnerVersion}`}
-  if [ "$HAD_PREVIOUS" = true ]; then rm -f /usr/local/bin/boxlite-runner.bak; fi
+  ${target.proxyApplyRun ? `record_live_runner "\${expected%% *}"
+  rmdir "$PENDING"
+` : ''}if [ "$HAD_PREVIOUS" = true ]; then rm -f /usr/local/bin/boxlite-runner.bak; fi
   echo "systemd unit: active"
   echo "new identity: $(probe_identity)"
 else
@@ -516,6 +575,20 @@ fi
 `
 }
 
+// Kernel convergence can restart the service after a successful binary swap.
+function afterKernel(target: UpgradeTarget): string {
+  if (!target.proxyApplyRun) return ''
+  return `
+(
+${runnerInstallLock}
+${preamble(target)}${guardedProof(target)}
+read -r archive expected < "$PROOF"
+[[ "$archive" == "$ARCHIVE_SHA" ]]
+verify_live_runner "$expected"
+)
+`
+}
+
 export const renderUpgradePayload = (target: UpgradeTarget): string => {
   assertUpgradeTarget(target)
   return `set -euo pipefail
@@ -523,7 +596,7 @@ export const renderUpgradePayload = (target: UpgradeTarget): string => {
 ${runnerInstallLock}
 ${preamble(target)}${guards(target, 'exit 0')}${swapSequence(target)}
 )
-${kernelDeployment(target.kernel, target.port).enforce}`
+${kernelDeployment(target.kernel, target.port).enforce}${afterKernel(target)}`
 }
 
 /**
@@ -550,7 +623,7 @@ const SHEBANG = '#!/bin/bash\n'
 export const renderPolicyScripts = (target: UpgradeTarget): UpgradePolicyScripts => {
   assertUpgradeTarget(target)
   return {
-    validate: `${SHEBANG}${preamble(target)}${kernelDeployment(target.kernel, target.port).setup}${guards(target, 'exit 100', true)}echo "runner binary or kernel needs updating"
+    validate: `${SHEBANG}${preamble(target)}${target.proxyApplyRun ? runnerInstallLock + '\n' : ''}${kernelDeployment(target.kernel, target.port).setup}${guards(target, 'exit 100', true)}echo "runner binary or kernel needs updating"
 exit 101
 `,
     /*

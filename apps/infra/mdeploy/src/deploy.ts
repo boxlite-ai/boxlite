@@ -24,7 +24,7 @@ import type { StoreBackend } from 'mstage/env'
 import type { Scope } from 'mstage/scope'
 import { awsTarget } from './sst.ts'
 import { gcpTarget } from './pulumi.ts'
-import type { Components } from './components.ts'
+import type { Components, DeployedResource } from './components.ts'
 
 /**
  * What the engine is asked to do. A preview reads; the other two write.
@@ -66,6 +66,8 @@ export type DeployTarget = {
   readonly engine: Engine
   /** The store this stage's configuration lives in. */
   backend: StoreBackend
+  /** Read-only capture of the unchanged component before a partial Apply. */
+  readExisting?: (values: Record<string, string>) => Promise<DeployedResource[]>
   /**
    * Which declared groups this run reads out of that store.
    *

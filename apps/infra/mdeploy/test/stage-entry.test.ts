@@ -32,6 +32,77 @@ const gitIn = (cwd: string) => (...args: string[]) =>
       GIT_COMMITTER_NAME: 'Test', GIT_COMMITTER_EMAIL: 'test@example.com' },
   }).trim()
 
+test('the unprivileged protocol probe reads the resolved tree, not the checkout', t => {
+  const directory = mkdtempSync(join(tmpdir(), 'proxy-source-'))
+  t.after(() => rmSync(directory, { recursive: true, force: true }))
+  const git = gitIn(directory)
+  git('init', '-q')
+  git('commit', '--allow-empty', '-qm', 'ordinary')
+  const old = git('rev-parse', 'HEAD')
+  const files = ['apps/api/src/main.ts', 'apps/api/src/box/outbound-proxy/proxy-route.service.ts',
+    'apps/runner/pkg/runner/v2/poller/proxy.go']
+  const revisions = [old]
+  for (const path of files) {
+    mkdirSync(dirname(join(directory, path)), { recursive: true })
+    writeFileSync(join(directory, path), readFileSync(new URL('../../../../' + path, import.meta.url)))
+    git('add', path)
+    git('commit', '-qm', path)
+    revisions.push(git('rev-parse', 'HEAD'))
+  }
+  const probe = step(deployment.jobs.resolve, 'protocol')
+  const output = join(directory, 'output')
+  const check = (sha: string) => run(probe.run, { CANDIDATE: sha, GITHUB_OUTPUT: output }, directory)
+  for (const revision of revisions) assert.equal(check(revision).status, 0)
+  assert.notEqual(check('f'.repeat(40)).status, 0)
+  assert.deepEqual(readFileSync(output, 'utf8').trim().split('\n'),
+    ['proxy_protocol=00', 'proxy_protocol=00', 'proxy_protocol=10', 'proxy_protocol=11'])
+})
+
+test('GCP refuses an incompatible selected Runner before any candidate or cloud credentials', () => {
+  for (const job of [deployment.jobs.plan, deployment.jobs.deploy]) {
+    const guard = step(job, 'confirm_env')
+    const steps = job.steps
+    const first = steps.findIndex((s: any) => s.with?.path === 'candidate-source' ||
+      s.uses?.includes('google-github-actions/auth') || s.id === 'release_env')
+    assert.ok(first > steps.indexOf(guard))
+    for (const components of ['runner', 'api+runner', 'api']) {
+      const result = run(guard.run, { COMPONENTS: components, PROXY_PROTOCOL: '10', APPLY: 'true',
+        STAGE: 'dev', CONFIRMED: 'true', STAGE_CONFIG: '{"dev":{"home":"gcp"}}' })
+      assert.equal(result.status, components === 'api' ? 0 : 1, components)
+    }
+    assert.equal(guard.env.PROXY_PROTOCOL, '${{ needs.resolve.outputs.proxy_protocol }}')
+  }
+})
+
+test('an incompatible API cannot execute candidate tooling with GCP credentials', () => {
+  for (const job of [deployment.jobs.plan, deployment.jobs.deploy]) {
+    const guard = step(job, 'confirm_env')
+    for (const components of ['api', 'api+runner']) {
+      const env = { COMPONENTS: components, PROXY_PROTOCOL: '01', APPLY: 'true', STAGE: 'dev',
+        CONFIRMED: 'true', STAGE_CONFIG: '{"dev":{"home":"gcp"}}', GITHUB_SHA: 'a'.repeat(40),
+        INFRA_SHA: 'b'.repeat(40), VERSION: '' }
+      assert.equal(run(guard.run, env).status, 1, components)
+      assert.equal(run(guard.run, { ...env, VERSION: 'v1.2.3' }).status, 1)
+      assert.equal(run(guard.run, { ...env, VERSION: 'v1.2.3', INFRA_SHA: env.GITHUB_SHA }).status, 0)
+      assert.equal(run(guard.run, { ...env, PROXY_PROTOCOL: '11' }).status, 0)
+    }
+    assert.equal(guard.env.INFRA_SHA, '${{ needs.resolve.outputs.infra_sha }}')
+    assert.equal(guard.env.VERSION, '${{ needs.resolve.outputs.version }}')
+  }
+})
+
+test('GCP preview applies the same protocol checks before credentialed planning', () => {
+  const guard = step(deployment.jobs.plan, 'confirm_env')
+  const rejected = []
+  for (const [components, protocol] of [['runner', '10'], ['api', '01'], ['api+runner', '10'], ['api+runner', '01']] as const) {
+    const env = { COMPONENTS: components, APPLY: 'false', STAGE: 'dev', CONFIRMED: 'true',
+      STAGE_CONFIG: '{"dev":{"home":"gcp"}}', GITHUB_SHA: 'a'.repeat(40), INFRA_SHA: 'b'.repeat(40), VERSION: '' }
+    if (run(guard.run, { ...env, PROXY_PROTOCOL: protocol }).status === 1) rejected.push(components)
+    assert.equal(run(guard.run, { ...env, PROXY_PROTOCOL: '11' }).status, 0)
+  }
+  assert.deepEqual(rejected, ['runner', 'api', 'api+runner', 'api+runner'])
+})
+
 test('ref selection pins infrastructure independently of component and workflow branch', t => {
   const directory = mkdtempSync(join(tmpdir(), 'infra-source-'))
   t.after(() => rmSync(directory, { recursive: true, force: true }))

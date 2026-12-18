@@ -42,6 +42,117 @@ See [configuration](../docs/configuration.md) for writing and verifying each inp
 The environment describes the desired deployment; setting a tag does not build an artifact.
 Use [mbuild](../mbuild/README.md) and the [runner runbook](../docs/runners.md) to prepare it first.
 
+## Outbound proxy credentials
+
+Set only `OUTBOUND_PROXY_REGISTRY_KEYS` for the API. It is optional and belongs to
+both the `api` and `secret` groups. Keep the key ring in the cloud secret store.
+
+| Provider | Example mstage value |
+| --- | --- |
+| GCP | `{"address":"projects/example-dev/secrets/proxy-keys/versions/3"}` |
+
+Use a positive numeric Secret Manager version on GCP.
+Generate independent random material and a fresh ID for every rotation.
+
+Never reuse a retired secret, even under a new ID. Retain old IDs and key
+material for decryption and rollback.
+
+For a preview stage with `OUTBOUND_PROXY_REGISTRY_ENABLED=false`, omit the key
+ring to keep proxies disabled. Resolve the old setting before supplying keys.
+No enable flag is required for a new stage.
+
+Use `api+runner` for first use. Keep clients and automation off proxy
+operations until the previous writers exit.
+
+Apply does not wait for those processes. It does not run a proxy traffic test
+or a first-use activation.
+
+GCP preview and Apply check both selected components for V2 proxy support
+before loading candidate tooling or requesting deployment credentials.
+An API-only Apply does not select a new Runner.
+
+Once the stack records proxy support, Apply checks the serving API and App
+worker against the pinned image. It runs a temporary Cloud Run job as the
+API service account to check the primary database.
+
+The job receives the private network settings, Cloud SQL socket and secret references.
+No operator database password is required.
+
+After a rollback, the keyless API may lack the database check command.
+To upgrade again, select a compatible API. The job runs its pinned image
+against the verified services' database using their existing identity.
+
+To rotate, keep the old keys and add one new ID with fresh random bytes.
+Deploy the pinned version to both API readers. The rotation command verifies
+both service revisions and their traffic before selecting the new ID.
+
+If the result is uncertain, retry with the same snapshot and inspect
+`proxy-db-*` tasks in the deployment project before changing inputs.
+
+The budget is per ID. The service checks duplicate bytes in the loaded
+ring only. Operators must prevent reuse of previously removed material.
+
+For stages with a key ring, use a combined Apply to migrate existing GCE
+startup scripts in place. The deploy checks instance identity, the attached
+data disk and the metadata fingerprint, then reads the script back. A partial
+Apply stops if the script needs updating.
+
+The installer mounts the data disk before checking the installed Runner and
+keeps its binary and environment on reboot. An upgrade checks the startup
+service, boot script and mounted disk again under the installer lock.
+The selected archive digest must still match when the host unpacks it.
+
+Before swapping, the installer rechecks the workflow run and attempt from
+instance metadata, the configured API URL and the API's proxy capability.
+
+Removing the API key ring keeps the startup check on an enrolled GCP fleet.
+Use `mdeploy-all` for GCP outbound proxy deployments and recovery.
+Keep standalone `runner:update` outside this workflow.
+
+The [OS Config report](https://docs.cloud.google.com/compute/docs/osconfig/rest/v1/OSPolicyAssignmentReport)
+must identify the targeted VM, zone and assignment revision. Each policy must
+report compliance after both the batch start and the revision timestamp.
+
+Retries use the same builds but require fresh reports. The next batch waits up to
+900 seconds for these reports.
+
+The host checks the running executable against the pinned archive across a
+health probe and checks that the service PID stayed stable. A failed or
+interrupted swap leaves a local record scoped to that run, attempt and archive.
+Restoring the previous binary keeps the host available when possible.
+
+After a failed swap, inspect the host journal and reconcile outstanding
+operations. OS Config retries within that attempt retain the failure.
+A GitHub rerun starts a new attempt with the original inputs.
+
+To roll back to an API without proxy support, select a stable release.
+The workflow uses its own deployment tools to verify an unused keyless
+database and running hosts on an enrolled stage. Both API-only and combined
+rollbacks require fresh reports from the existing fleet before replacing writers.
+
+The sequence below shows a combined key rotation and Runner rollout.
+
+```mermaid
+sequenceDiagram
+    participant CI as mdeploy-all
+    participant API
+    participant Worker
+    participant DB as Registry
+    participant Host as Runner installer
+    participant OS as OS Config
+    CI->>API: Deploy the pinned ring
+    API-->>CI: Ready
+    CI->>Worker: Deploy the same ring
+    Worker-->>CI: Ready
+    CI->>DB: Activate the new ID after verifying both readers
+    loop Canary then remaining batches
+        CI->>OS: Apply the batch assignment
+        OS->>Host: Check assignment and API under lock
+        Host-->>OS: Verify live process and archive
+        OS-->>CI: Fresh compliant reports from all targets
+    end
+```
+
 ## Hosted GitHub CI Listener
 
 Personal and Organization Apps use separate credentials and webhook URLs. Add
@@ -207,6 +318,22 @@ a manual `mbuild-release` dispatch command. Deployment never starts a release bu
 GCP imports and scans use `GCP_IMAGE_PUBLISHER`; the job restores `GCP_DEPLOYER` before image verification and apply.
 The workflow uses the CLI default for a full preview or apply and passes an explicit component for a scoped deployment.
 
+Before Apply, CI records the run, first attempt, stage, stack, source and infrastructure commits,
+mstage object version and deploy digest. GCP also records selected build digests.
+The record excludes secret values.
+
+For a partial GCP Apply, the record also pins the unchanged workload from stack state.
+The API and worker must agree on one image digest, or all Runner batches on one archive digest.
+The stack checks the same digest and mstage version under lock.
+
+Use a combined Apply for unpinned or mixed installations.
+
+A full rerun reuses the original merge commit even if the PR has moved.
+Retrying only the deployment job checks the same record before starting the engine.
+
+A missing record, changed configuration or replaced build stops Apply. Start a new dispatch to select new inputs.
+Only previews may retry an unreadable snapshot with the latest verified configuration.
+
 | Selection | GCP deployment scope |
 | --- | --- |
 | `api` | Existing Cloud Run `Api` and `CloudAppWorker` services and API Secret Manager read grants; image/env changes create new revisions |
@@ -221,9 +348,12 @@ Runner selection refuses changed host counts, labels or policy membership; recon
 
 Component routing handles each selection explicitly and checks exhaustiveness at compile time.
 Adding a scoped component requires its own target mapping; unknown runtime selections are rejected.
-VMs, disks, proxy, database and other shared resources are outside the individual component targets.
+VMs, disks, proxy, database and other shared resources are outside the individual Pulumi targets.
 
-On GCP, API-only updates skip runner placement checks. Runner-only and full updates require any pending runner VM or disk operations to be reconciled.
+Before a scoped Runner Apply on a proxy stage, the deployment updates only
+the `boxlite-runner-apply` metadata entry on each verified VM.
+
+On GCP, API-only updates with a proxy key ring check existing Runner placement and startup metadata. Runner-only and full updates require any pending runner VM or disk operations to be reconciled.
 
 The API and Runner keep their existing environment groups and assembly; changing a store value alone does not update a running workload.
 For a configuration-only change, select its component and reuse the deployed artifact ref.
@@ -239,7 +369,8 @@ On the dev/prod release path, API-only runs require a published release and can 
 For a commit, API-only runs verify and, when necessary, build the single API image shared by the API and CloudAppWorker.
 GCP dev Runner builds require verified OpenCode and Codex archives. The rollout waits for both agent policies alongside the Runner binary and other required policies.
 
-For an intentional host downgrade, use `runner:update --allow-downgrade` from a checkout that understands the deployed policy.
+For Runner releases on stages using outbound proxies, ship a forward fix through
+`mdeploy-all`. Reserve `runner:update --allow-downgrade` for other fleets.
 Local provider/target tests do not prove live Cloud Run health or OS Config host compliance.
 
 Dev and stage accept a full SHA, an open mergeable PR into `main`, or `HEAD` (the workflow commit). Commit deployments run infrastructure and build the selected components at that resolved SHA. A stable version uses the workflow commit for infrastructure and pinned release artifacts in every stage. Prod requires the workflow on `main` and a release commit reachable from `main`. Dev and stage also admit custom workflow branches.
@@ -350,7 +481,7 @@ again, including replacement VMs and re-registered Runners. The GCE OS Config po
 fetch URL and the VM IDs from the ready Fetch revision serving all traffic. If an apply stops after discovery,
 a Runner-only retry uses the registry from the last completed Fetch rollout. A replacement VM needs a full apply to enroll.
 OS Config installs the URL and the host's own ID in `/etc/boxlite/secret-fetch.env` through a systemd drop-in.
-This can run before first boot finishes and survives the boot script rewriting `runner.env` on restart.
+The drop-in can be installed before first boot finishes and persists across restarts.
 The startup wrapper checks the ID against GCE metadata before launching the Runner. API registration
 can complete while the host waits. OS Config applies the environment before checking the binary. Release updates
 wait for the restarted Runner to report its current version before deciding whether to replace it.

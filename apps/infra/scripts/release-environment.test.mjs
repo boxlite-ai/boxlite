@@ -332,7 +332,7 @@ test('an unsupported single component cannot reach either stage callback', () =>
     for (const home of ['aws', 'gcp']) {
       for (const components of ['api', 'runner', 'api+runner', 'unknown']) {
         const { status } = spawnSync('bash', ['-c', guard.run], { env: { ...process.env, STAGE: 'dev',
-          STAGE_CONFIG: JSON.stringify({ dev: { home } }), CONFIRMED: 'true', COMPONENTS: components } })
+          STAGE_CONFIG: JSON.stringify({ dev: { home } }), CONFIRMED: 'true', COMPONENTS: components, PROXY_PROTOCOL: '11' } })
         assert.equal(status === 0, components === 'api+runner' || (home === 'gcp' && components !== 'unknown'), home + '/' + components)
       }
     }

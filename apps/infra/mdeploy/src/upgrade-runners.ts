@@ -318,6 +318,36 @@ export const upgradeFleetOverPolicy = ({
   const revision = JSON.parse(written.stdout).revisionId
   if (typeof revision !== 'string' || !revision) throw new Error(`${assignment}: update returned no revisionId`)
 
+  return waitForPolicyReports({ targets, identity, project, zone, assignment, revision, osPolicies, deadlineSeconds, run, sleep, log })
+}
+
+export type PolicyBatch = {
+  targets: string[]
+  identity: string
+  project: string
+  zone: string
+  assignment: string
+  revision: string
+  osPolicies: { id: string }[]
+}
+
+// CI selects numeric instance IDs from the stack. A same-name replacement,
+// or an old report for a replayed revision, cannot authorize the next batch.
+export function waitForPolicyReports({
+  targets, identity, project, zone, assignment, revision, osPolicies, deadlineSeconds, run, sleep, log, since,
+}: PolicyBatch & {
+  deadlineSeconds: number
+  run: RunCommand
+  sleep: (seconds: number) => void
+  log: (line: string) => void
+  since?: number
+}): number {
+  if (since !== undefined && (
+    !Number.isFinite(since) || since <= 0 || !targets.length || new Set(targets).size !== targets.length ||
+    !targets.every(id => /^[1-9]\d*$/.test(id)) || !osPolicies.length || !osPolicies.every(policy => policy.id) ||
+    new Set(osPolicies.map(policy => policy.id)).size !== osPolicies.length ||
+    ![project, zone, assignment, revision].every(value => typeof value === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(value))
+  )) throw new Error('Incomplete Runner batch identity')
   /*
    * Compliance per host, polled to a deadline.
    *
@@ -341,6 +371,17 @@ export const upgradeFleetOverPolicy = ({
       ])
       if (reported.ok) {
         const report = JSON.parse(reported.stdout)
+        if (since !== undefined) {
+          // The CLI scopes the query to the project ID. GCP may return its
+          // numeric project number in both resource names.
+          const owner = /^projects\/([^/]+)\//.exec(report.name)?.[1]
+          const location = `projects/${owner}/locations/${zone}/`
+          if (!owner || (owner !== project && !/^[1-9]\d*$/.test(owner)) ||
+              report.name !== `${location}instances/${host}/osPolicyAssignments/${assignment}/report` ||
+              report.osPolicyAssignment !== `${location}osPolicyAssignments/${assignment}@${revision}` ||
+              typeof report.updateTime !== 'string' || !(Date.parse(report.updateTime) > since) ||
+              !Array.isArray(report.osPolicyCompliances) || report.osPolicyCompliances.length !== osPolicies.length) continue
+        }
         if (
           report.osPolicyAssignment?.endsWith(`/${assignment}@${revision}`) &&
           osPolicies.every((expected) =>
@@ -358,7 +399,7 @@ export const upgradeFleetOverPolicy = ({
       log(`==> every host reports ${identity}`)
       return 0
     }
-    sleep(30)
+    if (since === undefined || waited + 30 < deadlineSeconds) sleep(30)
   }
   throw new Error(
     `${[...remaining].join(', ')} did not report compliant with ${assignment} within ${deadlineSeconds}s; ` +

@@ -1,6 +1,12 @@
 name: Verify and deploy a stage
 description: Verify selected artifacts and apply or preview the target stage
 inputs:
+  proxy-protocol:
+    description: API and Runner protocol support from the resolved source
+    required: true
+  infra-sha:
+    description: Infrastructure checkout selected by the resolver
+    required: true
   mstage-version:
     description: Verified cloud snapshot version from the stage callback
     required: false
@@ -252,16 +258,49 @@ runs:
           exit 1
         fi
 
-    # Never retried. A run killed mid-apply can leave the per-stage lock held,
-    # and a second attempt then fails on the lock rather than on the cause
-    # worth reading. Clearing it by hand is a first-class command:
-    # `npm run mstage state unlock -- --stage <stage>`.
+    # Record the selected inputs before the first engine invocation. Job-only
+    # retries can skip resolve, so this action restores its own copy.
+    - name: Capture original Apply inputs
+      if: inputs.apply == 'true' && github.run_attempt == 1
+      working-directory: candidate-source/apps/infra
+      shell: bash
+      env:
+        PROXY_PROTOCOL: ${{ inputs.proxy-protocol }}
+        STAGE: ${{ inputs.stage }}
+        SELECTOR: ${{ inputs.ref }}
+        COMPONENTS: ${{ inputs.components }}
+        SOURCE_SHA: ${{ inputs.sha }}
+        INFRA_SHA: ${{ inputs.infra-sha }}
+        MSTAGE_VERSION: ${{ inputs.mstage-version }}
+      run: node_modules/.bin/tsx --conditions=development "$GITHUB_WORKSPACE/apps/infra/scripts/apply-record.mjs" capture
+
+    - name: Save original Apply inputs
+      if: inputs.apply == 'true' && github.run_attempt == 1
+      uses: actions/upload-artifact@v4
+      with:
+        name: apply-record-${{ inputs.stage }}-${{ github.run_id }}
+        path: ${{ runner.temp }}/apply-record.json
+        if-no-files-found: error
+
+    - name: Restore original Apply inputs
+      if: inputs.apply == 'true' && github.run_attempt > 1
+      uses: actions/download-artifact@v4
+      with:
+        name: apply-record-${{ inputs.stage }}-${{ github.run_id }}
+        path: ${{ runner.temp }}
+
     - name: Apply
       id: apply
       working-directory: candidate-source/apps/infra
       env:
+        STAGE: ${{ inputs.stage }}
+        SELECTOR: ${{ inputs.ref }}
         COMPONENTS: ${{ inputs.components }}
+        SOURCE_SHA: ${{ inputs.sha }}
+        INFRA_SHA: ${{ inputs.infra-sha }}
         MSTAGE_VERSION: ${{ inputs.mstage-version }}
+        RECORDED_APPLY: ${{ inputs.apply }}
+        PROXY_PROTOCOL: ${{ inputs.proxy-protocol }}
       shell: bash
       run: |
         set -Eeuo pipefail

@@ -3,6 +3,7 @@ import test from 'node:test'
 import * as pulumi from '@pulumi/pulumi'
 import * as gcp from '@pulumi/gcp'
 import * as cloudflare from '@pulumi/cloudflare'
+import * as command from '@pulumi/command'
 import { gcpApiProvider } from '../stack/providers/gcp/api.ts'
 
 test('GCP App hosting provisions the worker and protects public OAuth ingress', async (t) => {
@@ -28,6 +29,8 @@ test('GCP App hosting provisions the worker and protects public OAuth ingress', 
     $app: { name: 'boxlite-app', stage: 'dev' },
     $util: pulumi,
     $resolve: pulumi.all,
+    $jsonStringify: pulumi.jsonStringify,
+    command,
     $interpolate: pulumi.interpolate,
     gcp,
     cloudflare,
@@ -43,7 +46,9 @@ test('GCP App hosting provisions the worker and protects public OAuth ingress', 
     },
     ready: [],
   } as any
+  const rotationRing = 'projects/cloud-test/secrets/ring/versions/2'
   const api = gcpApiProvider({
+    rotationRing,
     project: 'cloud-test',
     region: 'us-east5',
     zone: 'us-east5-a',
@@ -87,7 +92,7 @@ test('GCP App hosting provisions the worker and protects public OAuth ingress', 
       DB_POOL_MIN: '20',
       DB_POOL_AGGRESSIVE_WARMUP_ENABLED: 'true',
     },
-    secrets: { NEON_API_KEY: out('projects/cloud-test/secrets/neon/versions/1') },
+    secrets: { NEON_API_KEY: out('projects/cloud-test/secrets/neon/versions/1'), OUTBOUND_PROXY_REGISTRY_KEYS: out(rotationRing) },
     capabilities: [{ kind: 'manage-app-source', storage }],
   })
   await new Promise<void>((resolve) =>
@@ -95,6 +100,11 @@ test('GCP App hosting provisions the worker and protects public OAuth ingress', 
   )
   const worker = created.get('CloudAppWorker')!
   const service = created.get('Api')!
+  const activation = created.get('ActivateProxyKey')
+  assert.ok(activation)
+  assert.equal(JSON.parse(activation.stdin).ring, rotationRing)
+  assert.equal(JSON.parse(activation.stdin).image, service.template.containers[0].image)
+  assert.doesNotMatch(activation.stdin, /DB_PASSWORD|NEON_API_KEY/)
   assert.ok(worker)
   assert.equal(worker.ingress, 'INGRESS_TRAFFIC_INTERNAL_ONLY')
   assert.deepEqual(worker.template.scaling, { minInstanceCount: 1, maxInstanceCount: 1 })

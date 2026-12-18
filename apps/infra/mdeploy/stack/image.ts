@@ -14,8 +14,48 @@
  * ignorant of registries entirely.
  */
 
+import { publishedDigest } from 'mbuild/publish'
+import type { RunCommand } from '../src/upgrade-runners.ts'
 import { addressesFor, releaseImageDigests, resolveRegistry } from 'mbuild/address'
 import { deploymentArtifacts, loadBuildConfig, onlyArtifact, type BuildConfig } from 'mbuild/config'
+
+/** Use mbuild's exact tag match for commit builds. Release images already
+ * carry immutable pins from the release manifest. */
+export async function pinApiImage({
+  config = loadBuildConfig(),
+  stage,
+  region,
+  project,
+  tag,
+  run,
+}: {
+  config?: BuildConfig
+  stage: string
+  region: string
+  project: string
+  tag: string
+  run: RunCommand
+}) {
+  const registry = resolveRegistry({ config, stage, region, project })
+  const selected = onlyArtifact(deploymentArtifacts(config, stage), 'api')
+  const digest = await publishedDigest(
+    {
+      config: selected,
+      registry,
+      stage,
+      run: async (file, args) => {
+        const result = run(file, args)
+        return { code: result.status ?? 1, stdout: result.stdout, stderr: result.stderr }
+      },
+    },
+    'api',
+    tag,
+  )
+  if (!digest) throw new Error('Missing API image for the selected commit')
+  const { api } = addressesFor({ config: selected, registry, tag, digests: { api: digest } })
+  if (!api) throw new Error('Missing API image address for the selected commit')
+  return api
+}
 
 export type ImagesRequest = {
   /** The commit being deployed. mbuild refuses anything but a full SHA. */

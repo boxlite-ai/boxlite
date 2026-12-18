@@ -17,6 +17,8 @@
  * which is why `gcpProgram` takes an environment instead.
  */
 
+import { hasRecordedBootGuard } from './gcp-runner-boot.ts'
+import { PROXY_KEYS } from './env.ts'
 import { gcpProgram, type ProgramOutputs } from '../pulumi/program.ts'
 import { publicHostsFor } from '../stack/api.ts'
 import { userDomainFrom } from './stack-env.ts'
@@ -176,6 +178,12 @@ export type PulumiDeployInput = {
   lookupAuthorizations?: LookupAuthorizations
 }
 
+function partialResources({ deployment }: Awaited<ReturnType<PulumiStack['exportStack']>>) {
+  if (!Array.isArray(deployment?.resources) || deployment.pending_operations?.length)
+    throw new PulumiDeployError('Reconcile missing or pending stack state before a partial Apply')
+  return deployment.resources
+}
+
 /** Nothing but strings reaches a subprocess; an unset variable is not an empty one. */
 const definedOnly = (environment: NodeJS.ProcessEnv): Record<string, string> =>
   Object.fromEntries(Object.entries(environment).filter((entry): entry is [string, string] => entry[1] !== undefined))
@@ -262,6 +270,7 @@ export const pulumiDeploy = async ({
     projectName: app,
     stackName: stage,
     program: programWith({
+      applying: intent === 'deploy',
       app,
       stage,
       region: scope.region,
@@ -270,7 +279,10 @@ export const pulumiDeploy = async ({
       // Read inside the inline program so an apply observes state under its stack lock.
       readResources: async () => {
         const { deployment } = await stack.exportStack()
-        if (deployment?.pending_operations?.some(({ resource }) =>
+        if (components !== 'api+runner' && environment.BOXLITE_APPLY_BUILDS)
+          return partialResources({ deployment })
+        const checksFleet = components !== 'api' || environment[PROXY_KEYS] || hasRecordedBootGuard(deployment?.resources ?? [])
+        if (checksFleet && deployment?.pending_operations?.some(({ resource }) =>
           /::gcp:compute\/(?:instance:Instance::Runner|disk:Disk::RunnerData)(?:-runner-[0-9]+)?$/.test(resource.urn)
         )) {
           throw new PulumiDeployError('Reconcile pending runner VM or disk operations before selecting runner zones')
@@ -368,6 +380,18 @@ export const gcpTarget = ({
   cloud: 'gcp',
   engine: 'pulumi',
   backend,
+  async readExisting(values) {
+    const passphrase = values[PASSPHRASE_KEY]
+    if (!passphrase?.trim() || !scope.app || !scope.stage) throw new PulumiDeployError('Missing existing stack identity')
+    const { env } = await identity.childEnvironment()
+    const stack = await (createStackWith ?? createStack)({
+      projectName: scope.app, stackName: scope.stage, selectOnly: true,
+      backendUrl: `gs://${await stateBucket()}`,
+      envVars: definedOnly({ ...env, [PASSPHRASE_KEY]: passphrase }),
+      program: async () => { throw new PulumiDeployError('Read-only stack selection') },
+    })
+    return partialResources(await stack.exportStack())
+  },
   // The passphrase on either intent: a teardown still has to open the state to
   // destroy what it describes.
   environmentGroups: (intent, declaration) => [

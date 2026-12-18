@@ -82,6 +82,8 @@ export type DeploySecretFetch = (registry: $util.Output<string>) => {
 }
 
 export type RunnerRequest = {
+  verifyBoot?: boolean
+  proxyApplyRun?: string
   size: RunnerSize
   machineTypes?: Partial<Record<RunnerSize, string>>
   rootDiskGb: number

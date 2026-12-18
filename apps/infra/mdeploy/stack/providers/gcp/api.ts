@@ -45,6 +45,7 @@ import type { StorageBinding } from '../../storage.ts'
 import { containerEnvironment, secretIdOf } from './secret-env.ts'
 import { VOLUME_OBJECT_ACCESS_ROLE } from './storage.ts'
 import { instanceFor } from 'naming'
+import { registrationDir } from '../../runner-registration.ts'
 import { certificateNameFor, internalAuthorizationNameFor } from './certificate-name.ts'
 
 const onGcp = (storage: { binding: StorageBinding }): Extract<StorageBinding, { cloud: 'gcp' }> => {
@@ -331,6 +332,7 @@ const bindingsFor = ({
 export const gcpApiProvider =
   ({
     dependencies,
+    rotationRing,
     project,
     region,
     zone,
@@ -343,6 +345,7 @@ export const gcpApiProvider =
     runnerAccount,
   }: {
     dependencies: ApiDependencies
+    rotationRing?: string
     project: string
     region: string
     /** The zone the runner data disks live in, which the disk grant is bounded to. */
@@ -691,6 +694,20 @@ export const gcpApiProvider =
       },
       { dependsOn: [service, ...dependencies.waitFor, ...readable, ...granted] },
     )
+
+    // Reader startup validates the ring. Only after both services are ready
+    // can encryption switch to a new ID. The first install seeds its own ID.
+    const activate = 'node --conditions=development --import tsx mdeploy/bin/activate-proxy-key.ts'
+    const rotation = rotationRing && new command.local.Command('ActivateProxyKey', {
+      dir: registrationDir(),
+      create: activate,
+      update: activate,
+      addPreviousOutputInEnv: false,
+      triggers: [rotationRing],
+      stdin: $jsonStringify({
+        app: $app.name, stage: $app.stage, project, region, image: request.image, ring: rotationRing,
+      }),
+    }, { dependsOn: [service, worker] })
 
     /*
      * The global load balancer: a serverless network endpoint group pointing at
@@ -1122,6 +1139,7 @@ export const gcpApiProvider =
       ready: [
         service,
         worker,
+        ...(rotation ? [rotation] : []),
         ...invokers,
         publicInvoker,
         ...readable,

@@ -408,6 +408,48 @@ trip. For example, when both `acme/` and `acme/team/` match, neither can be
 deleted during the insert. After commit, only the longest matching prefix
 is required by that Box.
 
+### Rotating outbound proxy credentials
+
+Key IDs must be unique after JSON escape decoding. Generate independent key
+material and a new ID for each rotation. Retain previous keys while stored
+credentials require them.
+
+The encryption budget is counted per ID. The parser rejects repeated bytes
+within one ring. Operators must prevent reuse of removed key material under
+another ID because the database stores no key fingerprints.
+
+A fresh registry selects its only key on API startup. If the writer is missing
+but a registration or proxy checkpoint remains, restore the previous selector
+and keys before startup. Passwordless registrations count as existing state.
+
+For rotation, deploy a
+ring containing the old keys and one previously unused key ID. Serving replicas
+continue writing with the current selector until activation.
+
+Before reverting to an API without proxy support, run the current API image with
+`--check-proxy-rollback` using the serving database settings. It succeeds only
+on a writable primary with no configured ring, an empty selector and no proxy history.
+
+The check reads one snapshot. It does not fence future writes. Keep the ring absent,
+prevent concurrent changes and stop if the result is missing or unsuccessful.
+
+For compatible upgrades, `--check-proxy-state` allows retained work with
+the keyring absent. It checks the selector on the writable primary and
+validates the required keys when the ring is present. None of the deployment
+commands starts the API server, runs migrations or seeds an initial key.
+
+The API image accepts `--activate-proxy-key` with no other arguments. Run this
+command only after every serving replica has loaded the same pinned reference.
+It uses the API database identity and never takes key material on the command line.
+
+A lost reply can be retried with that reference. An uninitialized selector,
+an ambiguous ring or a missing required key prevents activation.
+
+A replica without a keyring denies new proxy grants, including passwordless
+starts already reserved elsewhere. Other replicas can still grant access until
+their keyed processes exit. Expired attempts retain their references until
+the Runner proves retirement.
+
 ### Offline conversion for outbound proxy previews
 
 Fresh installations and regular upgrades use the startup migrations above.
