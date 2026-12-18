@@ -21,6 +21,7 @@ For a quick start, see [`src/cli/README.md`](../../../src/cli/README.md).
   - [`boxlite auth logout`](#boxlite-auth-logout)
   - [`boxlite auth status`](#boxlite-auth-status)
   - [`boxlite auth whoami`](#boxlite-auth-whoami)
+  - [`boxlite secret`](#boxlite-secret)
   - [`boxlite run`](#boxlite-run)
   - [`boxlite exec`](#boxlite-exec)
   - [`boxlite top`](#boxlite-top)
@@ -462,6 +463,84 @@ Scopes:          box:read, box:write, box:exec
 
 ---
 
+### `boxlite secret`
+
+Manage immutable secrets in the authenticated organization. Use a hosted REST
+context over HTTPS. Loopback HTTP is allowed for development. The embedded
+runtime and `boxlite serve` do not provide an organization store.
+
+```sh
+# SERVICE_TOKEN is already set in the environment.
+id=$(boxlite secret create service --from-env SERVICE_TOKEN \
+  --host api.example.org --header 'Authorization=Bearer {value}')
+boxlite secret ls
+boxlite run --secret service alpine
+boxlite create --secret service --secret another alpine
+
+# After destroying every Box that references service
+boxlite secret rm "$id"
+```
+
+- `secret create NAME` prints the new UUID. Pipe the value on stdin or pass
+  `--from-env VAR` with a variable name. An explicit `--value TEXT` is also
+  available and conflicts with `--from-env`. Piped input loses one final LF or
+  CRLF. Environment input is preserved. Supply 1–65536 UTF-8 bytes without
+  ASCII control characters other than tab. Terminal input is refused.
+- Supply at least one `--host HOST` and one `--header 'NAME=TEMPLATE'`.
+  Both repeat. Each template needs exactly one literal `{value}`. An optional
+  `--placeholder TEXT` sets the dummy value visible inside the guest.
+- `secret ls` (alias `list`) follows all pages and prints tab-separated IDs
+  and names. It preserves `=` in stored names and escapes control characters,
+  quotes and backslashes to keep one row per ID. Listing requires
+  `read:secrets`. Creation and deletion require
+  `write:secrets`.
+- `secret rm UUID` (alias `delete`) prints the ID after confirmed removal.
+  Stopped Boxes retain their references and block deletion with HTTP 409.
+  The store offers neither `update` nor `disable`. These commands explain
+  the limitation and exit unsuccessfully without changing the secret.
+
+#### Bind secrets to a Box
+
+Place each `--secret` before the image on `run` or `create`. A bare name
+references a hosted organization secret. A structured input supplies a
+Box-owned credential directly, without creating an organization secret.
+The Box keeps it through stop and restart. Destruction triggers cleanup.
+It is reusable within the Box and may be stored by the runtime.
+
+```sh
+# Mix a saved name and an inline value from the host environment.
+boxlite run --secret service --secret 'env=OTHER_TOKEN,host=other.example.org' alpine
+
+# Read a Box-owned value from a pipe and replace an existing X-Key header.
+printf '%s' "$TOKEN" | boxlite create \
+  --secret 'name=demo,stdin,host=api.example.org,header=X-Key={value}' alpine
+
+# Explicit plaintext example with a dummy value only.
+boxlite run --secret 'name=demo,value=example,host=api.example.org' alpine
+```
+
+Use one of `env=VAR`, `stdin` or `value=TEXT` per binding. Supply `name=NAME`
+unless the environment variable name should be used. Give at least one
+`host=HOST`. Repeat `host` and `header` within a binding as needed. Without a
+header the CLI supplies `Authorization=Bearer {value}`. For `name=demo` the
+guest sees `BOXLITE_SECRET_DEMO=<BOXLITE_SECRET:demo>`.
+
+Commas separate fields. Use stdin or env for values containing commas.
+Only one binding may consume stdin and it conflicts with interactive or TTY
+input. Bare `NAME=VALUE` assignments are rejected. Remote targets require
+HTTPS except on loopback. Inline writes do not follow redirects.
+
+**Plaintext risk.** Both `secret create --value` and inline `value=` expose
+the value in process arguments and potentially shell history. The CLI warns
+once on stderr and proceeds. Prefer stdin or an environment variable.
+
+The HTTPS proxy replaces configured headers already present in requests to
+matching hosts. **Only trust destinations that will not echo those headers**
+because a reflected value can reach the guest.
+
+An absent store route returns `secret_store_not_supported`. A 404 on deletion
+can also mean that the organization has no secret with that ID.
+
 ### `boxlite run`
 
 **Synopsis:**
@@ -489,6 +568,7 @@ takes the command's exit code; `boxlite ps` shows it stopped and
 | `--rootfs PATH` | — | Use a prepared rootfs path instead of pulling/resolving an image |
 | `--entrypoint EXEC` | — | Override the image entrypoint |
 | `--detach` | `-d` | Run in the background and print the box ID |
+| `--secret NAME_OR_SPEC` | — | Bind a [named or inline secret](#bind-secrets-to-a-box) (repeatable) |
 | `--rm` | — | Remove the box when it stops; conflicts with lifecycle deadlines and is ignored with `--detach` |
 
 **Exit behavior:**
@@ -643,6 +723,7 @@ start it implicitly, because starting it runs that command. Start it deliberatel
 |------|-------|-------------|
 | `--rootfs PATH` | — | Use a prepared rootfs path instead of pulling/resolving an image |
 | `--env KEY[=VALUE]` | `-e` | Set environment variables; a bare key inherits its host value (repeatable) |
+| `--secret NAME_OR_SPEC` | — | Bind a [named or inline secret](#bind-secrets-to-a-box) (repeatable, incompatible with `--checkpoint`) |
 | `--workdir PATH` | `-w` | Working directory inside the box |
 | `--entrypoint EXEC` | — | Replace the image entrypoint with one executable |
 

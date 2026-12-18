@@ -128,6 +128,14 @@ lifetimes. Teardown runs on failure and waits for destruction before retiring
 the named secret. GET requests retry one transport failure. Guest output and
 response bodies stay out of assertion messages.
 
+The same Dev and Stage identity filter selects `test_cli_named_secret_cloud`.
+Set `BOXLITE_E2E_CLI` to the absolute path of the CLI from this checkout or
+put it on PATH. Use `FILTER=cli_named_secret_cloud` to isolate these cases.
+They exercise stdin, environment and literal inputs, warning counts, list
+isolation, denied cross-organization creation, mixed bindings, HTTPS verdicts,
+stop and restart, in-use deletion and cleanup. Each plaintext example uses a
+random test value. The tests never pass an organization API key in argv.
+
 For direct private-row checks, run `test_named_secret_lifecycle` on a disposable
 deployment. Set `BOXLITE_E2E_SECRET_PGSERVICE` to a libpq service with read access
 to the Secret Server's `secret` table. That case verifies the private row
