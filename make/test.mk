@@ -785,7 +785,7 @@ test\:unit\:go:
 # The native runtime constructor requires host virtualization for archive, execution startup and SSH usage tests.
 test\:integration\:go: dev\:go $(if $(WITH_LOCAL_REGISTRY),_local-registry)
 	@echo "🧪 Running Go SDK archive, execution startup and SSH usage integration tests..."
-	@cd sdks/go && $(WITH_LOCAL_REGISTRY) $(GO_DEV_ENV) go test -count=1 -tags=$(GO_DEV_TAGS),boxlite_integration $(GOTEST_RACE) -v $(GOTEST_FILTER) ./integration/archive ./integration/exec
+	@cd sdks/go && $(GO_DEV_ENV) $(WITH_LOCAL_REGISTRY) go test -count=1 -tags=$(GO_DEV_TAGS),boxlite_integration $(GOTEST_RACE) -v $(GOTEST_FILTER) ./integration/archive ./integration/exec
 	@cd sdks/go && $(GO_DEV_ENV) go test -count=1 -tags=$(GO_DEV_TAGS),boxlite_runner,boxlite_integration -v $(if $(FILTER),$(GOTEST_FILTER),-run TestSSHUsage) .
 
 # Go SDK full suite.
