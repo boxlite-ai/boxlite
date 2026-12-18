@@ -407,6 +407,7 @@ fn boots_linux_with_a_raw_virtio_disk_through_the_public_api() {
         path: image.0.clone(),
         format: DiskFormat::Raw,
         read_only: false,
+        deferred: false,
     }];
     let mut vm = crate::Vm::new(config, Box::new(log.clone())).expect("create the VM");
 
@@ -441,6 +442,7 @@ fn boots_linux_with_a_qcow2_virtio_disk_over_a_backing_file() {
         path: image.0.clone(),
         format: DiskFormat::Qcow2,
         read_only: false,
+        deferred: false,
     }];
     let mut vm = crate::Vm::new(config, Box::new(log.clone())).expect("create the VM");
 
@@ -510,6 +512,7 @@ fn the_guest_sees_a_disk_grown_while_it_runs() {
         path: image.0.clone(),
         format: DiskFormat::Qcow2,
         read_only: false,
+        deferred: false,
     }];
     let mut vm = crate::Vm::new(config, Box::new(log.clone())).expect("create the VM");
     let control = vm.control();

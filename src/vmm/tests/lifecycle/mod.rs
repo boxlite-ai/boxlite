@@ -683,6 +683,7 @@ fn device_less_validation_rejects_each_userspace_device() {
                 path: "disk.raw".into(),
                 format: DiskFormat::Raw,
                 read_only: true,
+                deferred: false,
             }],
             ..empty.clone()
         },

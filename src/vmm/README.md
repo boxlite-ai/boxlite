@@ -1249,12 +1249,14 @@ took, and then announces that slot on the kernel command line.
   command line from guest RAM and checks consecutive MMIO windows, GSIs that
   skip 8, disk capacities in configuration order, balloon/fs device IDs and
   the real CMOS ports on a mock host VM; it does not boot a Linux guest.
-- **Configuration.** `DiskConfig { block_id, path, format: Raw | Qcow2, read_only }`;
+- **Configuration.** `DiskConfig { block_id, path, format: Raw | Qcow2, read_only, deferred }`;
   the format is stated, never probed from the file. A qcow2 image opens the
-  backing chain its header names. At most 8 disks; `blk::add_disk` fails with
-  `Error::OpenDisk` for an image it cannot open and `add_all` fails with
-  `Error::InvalidCommandLine` when the line leaves no room for the device
-  arguments.
+  backing chain its header names. `DiskConfig::deferred(block_id, read_only)`
+  starts a 0-byte placeholder slot with an empty path (a deferred disk with a
+  non-empty path fails validation with `Error::InvalidDiskConfig`). At most 8
+  disks; `blk::add_disk` fails with `Error::OpenDisk` for an image it cannot
+  open and `add_all` fails with `Error::InvalidCommandLine` when the line
+  leaves no room for the device arguments.
 - **Features.** `VERSION_1`, `SEG_MAX` (254: the queue size 256 minus the
   header and status), `INDIRECT_DESC`; a writable disk adds `FLUSH` and
   `DISCARD`, a read-only one `RO`. `WRITE_ZEROES`, `EVENT_IDX` and multiple
@@ -1308,6 +1310,30 @@ took, and then announces that slot on the kernel command line.
   Fresh standalone samples from QEMU 8.2.2 (`preallocation=metadata`,
   64 KiB clusters, 16-bit refcounts) added 384 KiB to file length at 1 GiB
   and 10.25 MiB at 64 GiB. Existing image layouts can require more space.
+- **Deferred placeholder and late attach.** A disk configured with
+  `DiskConfig::deferred(block_id, read_only)` uses `blk::deferred::DeferredBackend`,
+  a strict one-way `Unbound -> Bound` state machine that exposes 0 sectors until
+  bound. While unbound, guest I/O requests (including 0-length reads/writes,
+  `FLUSH`, and `DISCARD`) return `VIRTIO_BLK_S_IOERR`, `flush()` is a no-op so
+  quiesce and reset succeed, and `resize_disk` fails with `InvalidInput`.
+  `vm.control().attach_disk(block_id, layers, read_only, timeout)` opens the
+  pre-opened top-to-bottom `(File, DiskFormat)` chain on the caller's thread via
+  `ImagoBackend::from_fd_chain` with implicit file opens denied. Every layer
+  must be a regular file (never `O_PATH` or `O_DIRECT` on Linux). All backing
+  layers must be opened `O_RDONLY`, and a writable top layer must be opened
+  `O_RDWR` without `O_APPEND`. Preflight checks reject invalid flags, truncated
+  headers, unsupported incompatible features, missing/extra backing references,
+  and external data files without writing to disk; once a writable qcow2 image
+  enters `imago` open, clearing autoclear header bits may occur even if a later
+  step or the worker rejects the attach. When `read_only` and geometry match,
+  the block worker binds the synchronous backend, updates configuration space,
+  and raises a configuration interrupt. Already-bound disks return
+  `AlreadyExists`, and a device reset keeps a bound backend bound. Unbound
+  0-byte slots can be snapshotted and restored with
+  `DiskConfig::deferred(block_id, read_only)` and bound afterward; calling
+  `attach_disk` before activation or while workers are paused queues until the
+  worker resumes or `timeout` expires (a timeout ends the caller's wait while
+  the enqueued request can still complete once the worker resumes).
 - **Reset.** `Status=0` stops the worker slot, then `reset` deregisters the
   backend and control sources, fails the device with `Fatal` if a request is still in
   flight (no completion can arrive any more, and the guest may already

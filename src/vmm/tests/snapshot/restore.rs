@@ -1486,6 +1486,7 @@ fn run_blk_snapshot_e2e(format: crate::DiskFormat, initially_paused: bool) {
                 path: disk_src.clone(),
                 format,
                 read_only: false,
+                deferred: false,
             }],
             filesystem: None,
             vsock: None,
@@ -1557,6 +1558,7 @@ fn run_blk_snapshot_e2e(format: crate::DiskFormat, initially_paused: bool) {
                 path: disk_snap.clone(),
                 format,
                 read_only: false,
+                deferred: false,
             }],
             filesystem: None,
         },
@@ -2427,6 +2429,7 @@ fn kvm_linux_virtio_blk_inflight_stress_pause_export_resume_and_import() {
                 path: disk_src.clone(),
                 format: crate::DiskFormat::Raw,
                 read_only: false,
+                deferred: false,
             }],
             filesystem: None,
             vsock: None,
@@ -2514,6 +2517,7 @@ fn kvm_linux_virtio_blk_inflight_stress_pause_export_resume_and_import() {
                 path: disk_snap.clone(),
                 format: crate::DiskFormat::Raw,
                 read_only: false,
+                deferred: false,
             }],
             filesystem: None,
         },
@@ -2577,6 +2581,7 @@ fn restore_config_validation_rejects_empty_duplicate_and_excess_disks() {
         path: "disk.raw".into(),
         format: DiskFormat::Raw,
         read_only: false,
+        deferred: false,
     };
 
     assert!(matches!(

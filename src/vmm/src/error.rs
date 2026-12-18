@@ -90,6 +90,11 @@ pub enum Error {
     InvalidDiskCount(usize),
     /// A disk control ID is empty or duplicated.
     InvalidDiskId(String),
+    /// A disk configuration is invalid.
+    InvalidDiskConfig {
+        block_id: String,
+        reason: &'static str,
+    },
     /// Opening a disk image failed.
     OpenDisk { path: PathBuf, source: io::Error },
     /// Creating the channel that grows a disk failed.
@@ -182,6 +187,9 @@ impl fmt::Display for Error {
             }
             Self::InvalidDiskCount(count) => write!(f, "too many disks: {count}"),
             Self::InvalidDiskId(id) => write!(f, "empty or duplicate disk ID: {id:?}"),
+            Self::InvalidDiskConfig { block_id, reason } => {
+                write!(f, "invalid disk configuration for {block_id:?}: {reason}")
+            }
             Self::DiskControl(_) => f.write_str("failed to create a disk grow channel"),
             Self::RegisterMemoryControl(_) => f.write_str("failed to register memory control"),
             Self::OpenDisk { path, .. } => {
@@ -239,6 +247,7 @@ impl error::Error for Error {
             | Self::InvalidCommandLine(_)
             | Self::InvalidDiskCount(_)
             | Self::InvalidDiskId(_)
+            | Self::InvalidDiskConfig { .. }
             | Self::VirtioSlotsExhausted
             | Self::ChipsetConflicts(_)
             | Self::LineNotArmed(_)

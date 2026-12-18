@@ -20,6 +20,7 @@ use std::{
     time::Duration,
 };
 
+use super::backend::DiskBackend;
 use crate::virtio::EventSource;
 
 /// Sends control requests to one disk of a running VM from any thread.
@@ -44,6 +45,19 @@ impl DiskSender {
     pub(crate) fn grow(&self, bytes: u64, timeout: Duration) -> io::Result<u64> {
         self.request(timeout, |reply| BlockControlRequest::Resize {
             bytes,
+            reply,
+        })
+    }
+
+    /// Attaches a real backend to a deferred 0-byte disk and notifies the
+    /// guest with its new capacity. A timeout leaves the request queued.
+    pub(crate) fn attach(
+        &self,
+        backend: Box<dyn DiskBackend>,
+        timeout: Duration,
+    ) -> io::Result<u64> {
+        self.request(timeout, |reply| BlockControlRequest::Attach {
+            backend,
             reply,
         })
     }
@@ -80,6 +94,10 @@ fn gone() -> io::Error {
 pub(crate) enum BlockControlRequest {
     Resize {
         bytes: u64,
+        reply: SyncSender<io::Result<u64>>,
+    },
+    Attach {
+        backend: Box<dyn DiskBackend>,
         reply: SyncSender<io::Result<u64>>,
     },
 }

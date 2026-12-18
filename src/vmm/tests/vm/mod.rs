@@ -1868,6 +1868,7 @@ fn dropping_vm_closes_disk_control_senders_while_stop_handle_remains() {
                 path,
                 format: DiskFormat::Raw,
                 read_only: false,
+                deferred: false,
             }
         })
         .collect();
@@ -2073,6 +2074,7 @@ fn rtc_coexists_with_max_disks_balloon_and_aggregate_filesystem() {
                 path,
                 format: DiskFormat::Raw,
                 read_only: false,
+                deferred: false,
             }
         })
         .collect();

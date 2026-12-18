@@ -163,6 +163,7 @@ pub(crate) fn build_config(spec: &InstanceSpec) -> BoxliteResult<VmConfig> {
                 DiskFormat::Qcow2 => boxlite_vmm::DiskFormat::Qcow2,
             },
             read_only: device.read_only,
+            deferred: false,
         })
         .collect();
     Ok(VmConfig {
