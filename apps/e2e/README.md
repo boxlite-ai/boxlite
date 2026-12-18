@@ -850,3 +850,30 @@ BOXLITE_E2E_LEGACY_AGENT_CHECKPOINT="$checkpoint_id" make test:rest:e2e FILTER=l
 The test checks the restored Box ID, disk marker, read-only mount and both
 executables on first start and after restart. It removes only its temporary
 copy and verifies the supplied checkpoint remains ready.
+
+### Agent lifecycle fixtures
+
+Use a disposable two-Runner environment with matching region and class.
+Set the following variables to IDs owned by the test organization. Each Box
+must be running and have the specified text in `/workspace/probe`. Keep
+original bundle directories until the pre-upgrade Box has restarted.
+
+| Variable | Fixture | Probe text |
+| --- | --- | --- |
+| `BOXLITE_E2E_LEGACY_AGENT_BOX` | Bundle-based Box without user volumes | `legacy-agent-checkpoint` |
+| `BOXLITE_E2E_NO_AGENT_CHECKPOINT` | Disk checkpoint captured without Agent mounts | `no-agent-checkpoint` |
+| `BOXLITE_E2E_MIGRATE_LEGACY_BOX` | Bundle-based Box for migration | `e2e-migrate-legacy` |
+| `BOXLITE_E2E_MIGRATE_DIRECT_BOX` | Current managed Box | `e2e-migrate-direct` |
+| `BOXLITE_E2E_MIGRATE_VOLUME_BOX` | Managed Box with a writable user volume at `/data` | `e2e-migrate-volume` |
+
+Run `make test:rest:e2e FILTER=test_checkpoints` with the fixture IDs and
+cross-Runner flag above. The two-transfer case restarts the original Box on
+its Runner, captures it, restores elsewhere, restarts the copy and repeats
+capture and restore to a different Runner. Both hops check actual placement.
+
+Run migrations last on dedicated Runners. The test stops each marked Box.
+Arrange a source Runner drain when the test prints its Runner ID. The worker
+has ten minutes to move the stopped Box. The test starts the same Box on the
+destination, checks the Agent mount and marker, and verifies user volume
+identity, data and write access for the volume case. The suite leaves supplied
+Boxes and checkpoints in place. The environment owner handles drain and cleanup.
