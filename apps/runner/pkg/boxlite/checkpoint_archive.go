@@ -282,8 +282,45 @@ func (p *checkpointImport) rewriteManifest(data []byte, artifact checkpoint.Arti
 	return json.Marshal(manifest)
 }
 
-// A bundle identifies files on one host by device and inode. Never open the
-// archived path on this Runner. Only its own verified bundle can be mounted.
+type migrationBind struct {
+	Host     string `json:"host_path"`
+	Guest    string `json:"guest_path"`
+	ReadOnly bool   `json:"read_only"`
+	Cloud    *bool  `json:"cloud_volume"`
+}
+
+// Compare archive paths literally. Never resolve them on the destination.
+func migrationAgentBinds(root string, binds []migrationBind) bool {
+	for _, v := range binds {
+		if !v.ReadOnly || (v.Cloud != nil && *v.Cloud) {
+			return false
+		}
+	}
+	switch len(binds) {
+	case 1:
+		prefix := filepath.Join(root, agentTarget, ".bundles") + "/"
+		return binds[0].Guest == agentTarget && hasMountDigest(binds[0].Host, prefix)
+	case 2:
+		// These versions identify the split layout in existing archives,
+		// independently of the releases installed on this Runner.
+		codex, openCode := binds[0], binds[1]
+		if codex.Guest == openCodeTarget {
+			codex, openCode = openCode, codex
+		}
+		return codex.Cloud != nil && openCode.Cloud != nil &&
+			codex.Guest == codexTarget && openCode.Guest == openCodeTarget &&
+			openCode.Host == filepath.Join(root, openCodeTarget, "2.2.2/linux-amd64") &&
+			hasMountDigest(codex.Host, filepath.Join(root, codexTarget, "0.177.4/linux-amd64-"))
+	default:
+		return false
+	}
+}
+
+func hasMountDigest(path, prefix string) bool {
+	hash, ok := strings.CutPrefix(path, prefix)
+	return ok && len(hash) == 64 && strings.Trim(hash, "0123456789abcdef") == ""
+}
+
 func (p *checkpointImport) rebindMigrationAgents(options map[string]json.RawMessage) error {
 	if raw, ok := options["mounts"]; ok {
 		var mounts []json.RawMessage
@@ -295,27 +332,18 @@ func (p *checkpointImport) rebindMigrationAgents(options map[string]json.RawMess
 	if !ok {
 		return nil
 	}
-	var volumes []struct {
-		Host     string `json:"host_path"`
-		Guest    string `json:"guest_path"`
-		ReadOnly bool   `json:"read_only"`
-		Cloud    bool   `json:"cloud_volume"`
-	}
+	var volumes []migrationBind
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&volumes); err != nil || volumes == nil || len(volumes) > 1 {
+	if err := decoder.Decode(&volumes); err != nil || volumes == nil {
 		return fmt.Errorf("unsupported migration volumes")
 	}
 	if len(volumes) == 0 {
 		return nil
 	}
-	v := &volumes[0]
 	root, _ := p.client.agentRoot()
-	prefix := filepath.Join(root, agentTarget, ".bundles") + "/"
-	hash, managed := strings.CutPrefix(v.Host, prefix)
-	if !managed || len(hash) != 64 || strings.Trim(hash, "0123456789abcdef") != "" ||
-		v.Guest != agentTarget || !v.ReadOnly || v.Cloud {
-		return fmt.Errorf("migration requires a read-only platform agent bundle")
+	if !migrationAgentBinds(root, volumes) {
+		return fmt.Errorf("migration requires read-only platform agent mounts")
 	}
 	plan, err := p.client.planAgentMounts(nil)
 	if err != nil {
@@ -330,7 +358,8 @@ func (p *checkpointImport) rebindMigrationAgents(options map[string]json.RawMess
 		return fmt.Errorf("prepare migration Codex receipt: %w", err)
 	}
 	p.agents = plan
-	v.Host = plan.bundle
-	options["volumes"], err = json.Marshal(volumes)
+	options["volumes"], err = json.Marshal([]migrationBind{{
+		Host: plan.bundle, Guest: agentTarget, ReadOnly: true, Cloud: new(bool),
+	}})
 	return err
 }

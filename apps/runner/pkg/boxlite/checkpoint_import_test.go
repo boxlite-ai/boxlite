@@ -86,7 +86,10 @@ func TestMigrationAgentMount(t *testing.T) {
 	env := map[string]string{"BOXLITE_BOX_ID": "target"}
 	artifact := checkpoint.Artifact{SourceNativeID: "source", PinnedImage: "alpine@sha256:" + strings.Repeat("a", 64)}
 	old := filepath.Join(client.testAgentRoot, agentTarget, ".bundles", strings.Repeat("b", 64))
-	mount := `{"host_path":"` + old + `","guest_path":"/opt/boxlite/agents","read_only":true,"cloud_volume":false}`
+	bind := func(host, guest string) string {
+		return `{"host_path":"` + host + `","guest_path":"` + guest + `","read_only":true,"cloud_volume":false}`
+	}
+	mount := bind(old, agentTarget)
 	manifest := func(volumes, mounts string) []byte {
 		return []byte(`{"box_options":{"volumes":` + volumes + `,"mounts":` + mounts + `}}`)
 	}
@@ -103,15 +106,28 @@ func TestMigrationAgentMount(t *testing.T) {
 		}
 	})
 	installMigrationCodex(t, client.testAgentRoot)
+	codexDir := filepath.Join(client.testAgentRoot, codexTarget, "0.177.4/linux-amd64-"+strings.Repeat("c", 64))
+	openCodeDir := filepath.Join(client.testAgentRoot, openCodeTarget, "2.2.2/linux-amd64")
+	codex, openCode := bind(codexDir, codexTarget), bind(openCodeDir, openCodeTarget)
+	pair := func(a, b string) []byte { return manifest("["+a+","+b+"]", "[]") }
+	split := pair(codex, openCode)
 	t.Run("local bundle only for migration", func(t *testing.T) {
 		plan, err := client.planAgentMounts(nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, tc := range []struct{ nativeID, want string }{{"source", plan.bundle}, {"", old}} {
+		for _, tc := range []struct {
+			input          []byte
+			nativeID, want string
+		}{
+			{data, "source", plan.bundle},
+			{data, "", old},
+			{split, "source", plan.bundle},
+			{pair(openCode, codex), "source", plan.bundle},
+		} {
 			rec := artifact
 			rec.SourceNativeID = tc.nativeID
-			out, err := prep.rewriteManifest(data, rec, env)
+			out, err := prep.rewriteManifest(tc.input, rec, env)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -133,16 +149,37 @@ func TestMigrationAgentMount(t *testing.T) {
 			}
 		}
 	})
+	t.Run("ordinary checkpoint keeps separate mounts", func(t *testing.T) {
+		rec := artifact
+		rec.SourceNativeID = ""
+		plain := checkpointImport{client: client}
+		out, err := plain.rewriteManifest(split, rec, env)
+		if err != nil || !bytes.Contains(out, []byte("["+codex+","+openCode+"]")) || plain.agents.codex != "" {
+			t.Fatalf("rewrote ordinary checkpoint mounts: %s, %v", out, err)
+		}
+	})
 	for name, input := range map[string][]byte{
-		"writable":    bytes.Replace(data, []byte("true"), []byte("false"), 1),
-		"user bind":   bytes.Replace(data, []byte(old), []byte("/private"), 1),
-		"wrong guest": bytes.Replace(data, []byte(`"guest_path":"/opt/boxlite/agents"`), []byte(`"guest_path":"/data"`), 1),
-		"cloud":       bytes.Replace(data, []byte("false"), []byte("true"), 1),
-		"managed":     bytes.Replace(data, []byte(`"cloud_volume":false`), []byte(`"managed_volume":"vol"`), 1),
-		"subpath":     bytes.Replace(data, []byte(`"cloud_volume":false`), []byte(`"sub_path":"other"`), 1),
-		"multiple":    manifest("["+mount+","+mount+"]", "[]"),
-		"typed bind":  manifest("[]", `[{"type":"bind","source":"/private","target":"/data"}]`),
-		"bad mounts":  manifest("[]", `{}`),
+		"only Codex":        manifest("["+codex+"]", "[]"),
+		"duplicate tool":    pair(openCode, openCode),
+		"mixed layouts":     pair(mount, openCode),
+		"crossed guests":    pair(bind(codexDir, openCodeTarget), bind(openCodeDir, codexTarget)),
+		"other version":     pair(codex, strings.Replace(openCode, "2.2.2", "2.2.3", 1)),
+		"invalid digest":    pair(strings.Replace(codex, "amd64-c", "amd64-Z", 1), openCode),
+		"path traversal":    pair(codex, strings.Replace(openCode, "/2.2.2/", "/../opencode/2.2.2/", 1)),
+		"writable tool":     pair(codex, strings.Replace(openCode, "true", "false", 1)),
+		"cloud tool":        pair(strings.Replace(codex, "false", "true", 1), openCode),
+		"null cloud marker": pair(codex, strings.Replace(openCode, "false", "null", 1)),
+		"extra field":       pair(codex, strings.Replace(openCode, "}", `,"sub_path":"foo"}`, 1)),
+		"extra volume":      manifest("["+openCode+","+codex+","+mount+"]", "[]"),
+		"writable":          bytes.Replace(data, []byte("true"), []byte("false"), 1),
+		"user bind":         bytes.Replace(data, []byte(old), []byte("/private"), 1),
+		"wrong guest":       bytes.Replace(data, []byte(`"guest_path":"/opt/boxlite/agents"`), []byte(`"guest_path":"/data"`), 1),
+		"cloud":             bytes.Replace(data, []byte("false"), []byte("true"), 1),
+		"managed":           bytes.Replace(data, []byte(`"cloud_volume":false`), []byte(`"managed_volume":"vol"`), 1),
+		"subpath":           bytes.Replace(data, []byte(`"cloud_volume":false`), []byte(`"sub_path":"other"`), 1),
+		"multiple":          manifest("["+mount+","+mount+"]", "[]"),
+		"typed bind":        manifest("[]", `[{"type":"bind","source":"/private","target":"/data"}]`),
+		"bad mounts":        manifest("[]", `{}`),
 	} {
 		t.Run(name, func(t *testing.T) {
 			if _, err := prep.rewriteManifest(input, artifact, env); err == nil {
