@@ -1750,7 +1750,9 @@ mount information cannot authorize a forced stop.
 
 The API matches the target's check to this Box and source job. A positive
 check lasts at most three minutes. A negative check delays that target for
-one minute and gives untested candidates priority.
+one minute and gives untested candidates priority. Migration can probe
+eligible Runners beyond the top ten. A pending check occupies only its
+Runner's slot, so another target can respond if that Runner goes offline.
 
 A blocked running Box stays up.
 Checking capacity does not reserve the target. If capacity disappears after

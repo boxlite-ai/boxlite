@@ -9,6 +9,7 @@ import { RunnerController } from '../controllers/runner.controller'
 import type { BoxRepository } from '../repositories/box.repository'
 import { RunnerService } from './runner.service'
 import { RunnerState } from '../enums/runner-state.enum'
+import { MIGRATION_CAPABILITY } from '../utils/runner-migration'
 
 describe('RunnerService lookup caching', () => {
   function makeService(capabilityCache?: { invalidate: jest.Mock }) {
@@ -231,18 +232,21 @@ describe('RunnerService lookup caching', () => {
     expect(cached[0]).not.toBe(left[0])
   })
 
-  it('filters each migrating Box by capacity before selecting the top ten runners', async () => {
+  it('keeps ordinary placement at ten and lets migration probe every compatible target', async () => {
     const { service, runner, runnerRepository } = makeService()
-    const small = Array.from({ length: 10 }, (_, i) => ({ ...runner, id: `small-${i}`, cpu: 2 }))
-    const large = { ...runner, id: 'large', cpu: 8, availabilityScore: 20 }
+    const eligible = { ...runner, capabilities: [MIGRATION_CAPABILITY] }
+    const small = Array.from({ length: 10 }, (_, i) => ({ ...eligible, id: `small-${i}`, cpu: 2 }))
+    const large = { ...eligible, id: 'large', cpu: 8, availabilityScore: 20 }
     runnerRepository.find.mockResolvedValue([...small, large])
 
-    const [all, roomy] = await Promise.all([
+    const [all, migrating, roomy] = await Promise.all([
       service.findAvailableRunners({ accepts: (candidate) => candidate.cpu >= 2 }),
+      service.findAvailableRunners({ requiredCapability: MIGRATION_CAPABILITY, accepts: (r) => r.cpu >= 2 }),
       service.findAvailableRunners({ accepts: (candidate) => candidate.cpu >= 8 }),
     ])
 
     expect(all).toEqual(small)
+    expect(migrating).toEqual([...small, large])
     expect(roomy).toEqual([large])
     expect(await service.findAvailableRunners({ accepts: (candidate) => candidate.cpu >= 16 })).toEqual([])
   })
