@@ -5,6 +5,9 @@
  */
 
 import './tracing'
+import { configuration } from './config/configuration'
+import { ProxyCredentialCipher } from './box/outbound-proxy/proxy-credential-cipher'
+import { ProxyRegistryStore } from './box/outbound-proxy/proxy-registry.store'
 import { SECRET_CREDENTIAL_PATH } from './box/controllers/secret-credential.controller'
 import { installCiWebhookBodyParser } from './ci/ci-webhook-body'
 import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
@@ -86,7 +89,42 @@ async function warmDatabasePool(app: INestApplication): Promise<void> {
   if (failed > 0) Logger.warn(`PG pool warmup: ${failed}/${minimum} connections failed`, 'Bootstrap')
 }
 
+// Deployment commands must not run startup migrations or seed the selector.
+async function proxyDeployment(command: '--check-proxy-rollback' | '--check-proxy-state' | '--activate-proxy-key') {
+  const { host, port, username, password, database, tls } = configuration.database
+  if (!host || !database || !username || process.argv.length !== 3) throw new Error('Invalid deployment arguments')
+  const source = await new DataSource({
+    type: 'postgres',
+    host,
+    port,
+    username,
+    password,
+    database,
+    ssl: tls.enabled ? { rejectUnauthorized: tls.rejectUnauthorized } : undefined,
+    installExtensions: false,
+    extra: { max: 1, connectionTimeoutMillis: 10000, statement_timeout: 30000 },
+  }).initialize()
+  try {
+    const registry = new ProxyRegistryStore(source, new ProxyCredentialCipher(process.env.OUTBOUND_PROXY_REGISTRY_KEYS))
+    if (command === '--check-proxy-rollback') await registry.assertUnusedForRollback()
+    else if (command === '--check-proxy-state') await registry.checkDeployment()
+    else await registry.activateRotation()
+  } finally {
+    await source.destroy()
+  }
+}
+
 async function bootstrap() {
+  const command = process.argv[2]
+  if (command === '--check-proxy-rollback' || command === '--check-proxy-state' || command === '--activate-proxy-key') {
+    try {
+      await proxyDeployment(command)
+    } catch {
+      Logger.error('Outbound proxy deployment check or rotation could not be confirmed')
+      process.exit(1)
+    }
+    process.exit(0)
+  }
   const app = await NestFactory.create<NestExpressApplication>(AppModule, {
     bufferLogs: true,
     rawBody: true,
@@ -146,7 +184,7 @@ async function bootstrap() {
     }),
   )
 
-  // Runtime flags for migrations for run and revert migrations
+  // One-shot commands run with the API identity before opening any listener.
   if (process.argv.length > 2) {
     if (process.argv[2].startsWith('--migration-')) {
       const dataSource = app.get(DataSource)

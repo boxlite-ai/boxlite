@@ -37,7 +37,8 @@
  * the wrapper fetches it like any other secret.
  */
 
-import { registrySetup, runnerInstallLock, recordRunnerDigest, recordInstalledRunnerVersion } from './runner-registry.ts'
+import { createHash } from 'node:crypto'
+import { registrySetup, installedRunnerVersionFile, runnerInstallLock, recordRunnerDigest, recordInstalledRunnerVersion } from './runner-registry.ts'
 import { fetchVerifiedRunner, type RunnerArtifact } from './runner-binary.ts'
 import { kernelDeployment } from './runner-kernel.ts'
 import { renderRunnerEnvironment } from './runner-environment.ts'
@@ -51,6 +52,67 @@ import { renderRunnerEnvironment } from './runner-environment.ts'
  * script it was created with: `metadataStartupScript` is in `ignoreChanges`.
  */
 export const RUNNER_ENV_FILE = '/etc/boxlite/runner.env'
+export const RUNNER_ASSIGNMENT = 'boxlite-runner-apply'
+
+// GCE replays startup metadata on every boot. Once the unit exists, only
+// the locked updater may change its binary and environment. A partial or
+// corrupt install must never fall back to the image from VM creation.
+const preserveRunnerInstall = `if [[ -e /etc/systemd/system/boxlite-runner.service ]]; then
+  [[ -s /etc/systemd/system/boxlite-runner.service && -s ${RUNNER_ENV_FILE} && -x /usr/local/bin/boxlite-runner ]] ||
+    { echo 'Incomplete Runner installation' >&2; exit 1; }
+  read -r installed expected extra < ${installedRunnerVersionFile}
+  actual=$(sha256sum /usr/local/bin/boxlite-runner)
+  [[ -n "$installed" && -z "$extra" && "$expected" == "\${actual%% *}" ]] ||
+    { echo 'Invalid Runner installation receipt' >&2; exit 1; }
+  exit 0
+fi`
+
+const bootHeader = `#!/bin/bash
+exec > /var/log/runner-setup.log 2>&1
+# Fail fast and loud: a half-finished bootstrap must not leave a runner that
+# looks up but silently skipped the binary download or its checksum check.
+set -euo pipefail`
+
+export const diskBootPrefix = (mount: string) =>
+  [bootHeader, runnerInstallLock, mount, preserveRunnerInstall, ''].join('\n')
+
+/** Move the original install lock and mount ahead of package setup without
+ * regenerating the host's identity, environment or artifact selection. */
+export function guardRecordedBoot(script: string, mount: string): string {
+  const prefix = diskBootPrefix(mount)
+  if (script.startsWith(prefix)) return script
+  const lock = script.indexOf(runnerInstallLock)
+  const home = script.indexOf(mount)
+  if (!script.startsWith(bootHeader + '\n') || lock < bootHeader.length || home <= lock ||
+      lock !== script.lastIndexOf(runnerInstallLock) || home !== script.lastIndexOf(mount) ||
+      !script.slice(lock, home).includes('tar -xzf /tmp/boxlite-runner.tar.gz -C /usr/local/bin/') ||
+      !script.slice(home).includes('systemctl enable boxlite-runner')) {
+    throw new Error('Unrecognized Runner startup metadata. Inspect the host before updating it.')
+  }
+  return prefix + script.slice(bootHeader.length).replace(runnerInstallLock, '').replace(mount, '')
+}
+
+export const bootGuardMarker = '# Verify the GCE startup installer'
+
+// Only a digest of the public prefix enters the OS policy. The rest of the
+// metadata includes the registration token. Drain it without printing it.
+export function verifyBootBeforeSwap(prefix: string): string {
+  const sha = createHash('sha256').update(prefix).digest('hex')
+  return `${bootGuardMarker}
+startup=$(systemctl show google-startup-scripts.service -p SubState -p Result -p ExecMainStartTimestamp)
+grep -Eq '^SubState=(dead|exited)$' <<< "$startup" &&
+  grep -qx 'Result=success' <<< "$startup" &&
+  grep -Eq '^ExecMainStartTimestamp=.+' <<< "$startup" ||
+  { echo "Runner startup installer has not finished" >&2; exit 1; }
+boot_hash=$(curl -fsS --max-time 5 --noproxy '*' -H 'Metadata-Flavor: Google' \\
+  http://metadata.google.internal/computeMetadata/v1/instance/attributes/startup-script |
+  { head -c ${Buffer.byteLength(prefix)} | sha256sum; cat >/dev/null; })
+[[ "\${boot_hash%% *}" == "${sha}" ]] ||
+  { echo "Unverified Runner boot metadata" >&2; exit 1; }
+[[ /dev/disk/by-id/google-boxlite-data -ef "$(findmnt -rn -M /var/lib/boxlite -o SOURCE)" ]] ||
+  { echo "Runner data disk is not mounted" >&2; exit 1; }
+`
+}
 
 /** Where a host keeps box state: the runner's home, and the mount its unit will not start without. */
 export const RUNNER_HOME = '/var/lib/boxlite'
@@ -153,11 +215,7 @@ export const renderRunnerBoot = (input: BootInput): string => {
   if (!/^[0-9]+\.[0-9]+\.[0-9]+(?:\+[a-f0-9]{40})?$/.test(input.binary.identity)) {
     throw new Error('Invalid Runner boot identity')
   }
-  const script = `#!/bin/bash
-exec > /var/log/runner-setup.log 2>&1
-# Fail fast and loud: a half-finished bootstrap must not leave a runner that
-# looks up but silently skipped the binary download or its checksum check.
-set -euo pipefail
+  const script = `${platform.prepareHome ? diskBootPrefix(platform.prepareHome) : bootHeader}
 
 # Retry the command that lost the lock. Each update or install gets its own
 # 600-second sleep budget, including calls made by the GCP volume-mount hook.
@@ -208,7 +266,7 @@ ${platform.prepareKvm}
 # box is a silent one.
 [ -e /dev/kvm ] || { echo "FATAL: /dev/kvm is absent; this host cannot run boxes" >&2; exit 1; }
 
-${runnerInstallLock}
+${platform.prepareHome ? '' : runnerInstallLock}
 ${input.binary.release ? registrySetup(input.binary.release) : ''}
 ${fetchVerifiedRunner(input.binary, 'boot', region)}
 tar -xzf /tmp/boxlite-runner.tar.gz -C /usr/local/bin/
@@ -259,7 +317,6 @@ TimeoutStopSec=60
 WantedBy=multi-user.target
 UNIT
 
-${platform.prepareHome}
 mkdir -p ${RUNNER_HOME}
 systemctl daemon-reload
 systemctl enable boxlite-runner

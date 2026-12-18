@@ -54,6 +54,7 @@ export type RunnerBinarySelector =
 /** The two addresses a source resolves to, and how each is read. */
 export type RunnerArtifact = {
   release?: ReleaseRunner
+  archiveSha?: string
   tarballName: string
   tarballUrl: string
   checksumUrl: string
@@ -379,16 +380,45 @@ ACTUAL=$(sha256sum < ${checksumPath(tarball)} | awk '{print $1}')
 echo "runner tarball checksum verified ($ACTUAL)"`
 }
 
+/** Bind a staged install to the archive selected by this Apply. The host
+ * must still verify both the served sidecar and the downloaded bytes. */
+export function pinRunnerArchive(
+  binary: ResolvedRunnerBinary,
+  run: (file: string, args: string[]) => { ok: boolean; stdout: string },
+): ResolvedRunnerBinary {
+  if (binary.release) {
+    if (binary.release.pins) return binary
+    const { tag } = binary.release
+    if (!/^v[0-9]+\.[0-9]+\.[0-9]+$/.test(tag)) throw new RunnerBinaryError('Invalid Runner release tag')
+    const receipt = run('curl', [
+      '--fail', '--silent', '--show-error', '--location', '--proto', '=https', '--proto-redir', '=https',
+      '--max-time', '30', `https://github.com/boxlite-ai/boxlite/releases/download/${tag}/release-candidate.json`,
+    ])
+    if (!receipt.ok) throw new RunnerBinaryError('Cannot verify the Runner release receipt')
+    return { ...binary, release: releaseRunner(binary.version, receipt.stdout) }
+  }
+  if (binary.transport !== 'gcs') throw new RunnerBinaryError('Expected a GCS Runner archive')
+  const manifest = run('gcloud', ['storage', 'cat', binary.checksumUrl])
+  const [archiveSha, name, extra] = manifest.stdout.trim().split(/\s+/)
+  if (!manifest.ok || !archiveSha || !/^[a-f0-9]{64}$/.test(archiveSha) ||
+      name?.replace(/^\*/, '') !== binary.tarballName || extra !== undefined) {
+    throw new RunnerBinaryError('Cannot pin the selected Runner archive')
+  }
+  return { ...binary, archiveSha }
+}
+
 /** Render both downloads and verification together so a host cannot install unverified bytes. */
 export function fetchVerifiedRunner(binary: RunnerArtifact, phase: 'boot' | 'upgrade', region?: string | null): string {
   const [tarball, manifest] = phase === 'boot'
     ? ['/tmp/boxlite-runner.tar.gz', '/tmp/boxlite-runner.sha256'] as const
     : ['$WORK/runner.tar.gz', '$WORK/runner.sha256'] as const
+  if (binary.archiveSha !== undefined && !/^[a-f0-9]{64}$/.test(binary.archiveSha)) throw new RunnerBinaryError('Invalid Runner archive pin')
   if (binary.release) return `RUNNER_ARCHIVE_FILE="${tarball}"\nRUNNER_MANIFEST_FILE="${manifest}"\n${registryDownload}`
   return [
     artifactFetchCommand({ artifact: binary, url: binary.tarballUrl, destination: tarball, region }),
     artifactFetchCommand({ artifact: binary, url: binary.checksumUrl, destination: manifest, region }),
     verifyAgainstManifest({ tarballName: binary.tarballName, tarball, manifest }),
+    ...(binary.archiveSha ? [`[ "$ACTUAL" = '${binary.archiveSha}' ] || { echo "Runner archive changed after selection" >&2; exit 1; }`] : []),
   ].join('\n')
 }
 

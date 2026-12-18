@@ -75,6 +75,7 @@ export const gcpStackProviders = ({
   secretServer = {},
   releaseImageManifest,
   apiOnly,
+  rotationRing,
 }: {
   stage: string
   region: string
@@ -112,6 +113,7 @@ export const gcpStackProviders = ({
   secretServer?: SecretServerSettings
   releaseImageManifest?: string
   apiOnly?: boolean
+  rotationRing?: string
 }): StackProviders => {
   const zone = zoneIn(region, declaredZone)
   const secretServerEnvironment = new Map([
@@ -196,6 +198,7 @@ export const gcpStackProviders = ({
     api: ({ dependencies, network }) =>
       gcpApiProvider({
         dependencies,
+        rotationRing,
         project,
         region,
         diskZones: [...new Set(runnerZones.values())].sort(),

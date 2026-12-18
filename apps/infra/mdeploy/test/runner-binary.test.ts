@@ -15,6 +15,7 @@ import test from 'node:test'
 import {
   RunnerBinaryError,
   artifactFetchCommand,
+  pinRunnerArchive,
   readWorkspaceVersion,
   resolveRunnerBinary,
   runnerArtifactFor,
@@ -275,4 +276,14 @@ test('the manifest is verified before the bytes are trusted', () => {
 
 test('RunnerBinaryError is the single failure type callers can catch', () => {
   assert.throws(() => resolve({ VERSION: 'latest' }), (error) => error instanceof RunnerBinaryError)
+})
+
+test('a release uses its pinned manifest and archive without re-resolving at host startup', () => {
+  const release = resolve({ VERSION: '1.2.3' })
+  const runner = { manifest: 'sha256:' + 'a'.repeat(64), archive: 'sha256:' + 'c'.repeat(64) }
+  const receipt = (tag: string) => ({ ok: true, status: 0, stderr: '', stdout: JSON.stringify({ sha: REF, tag, runner }) })
+  assert.throws(() => pinRunnerArchive(release, () => receipt('v1.2.4')), /Invalid release/)
+  const pinned = pinRunnerArchive(release, () => receipt('v1.2.3'))
+  assert.deepEqual(pinned.release?.pins, { sha: REF, ...runner })
+  assert.equal(pinRunnerArchive(pinned, () => assert.fail('already pinned')), pinned)
 })

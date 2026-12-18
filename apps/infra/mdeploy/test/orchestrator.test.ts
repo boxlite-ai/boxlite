@@ -195,13 +195,14 @@ test('the branch check is replaced for a pull request, not skipped', () => {
    * request is open now and merges cleanly, and GitHub recomputes the ref
    * whenever either side moves.
    *
-   * The two resolutions are mutually exclusive, and exactly one output feeds
+   * On the first attempt the two resolutions are mutually exclusive. One output feeds
    * every job below — a second source of "which commit" is what the whole
    * resolve-once rule exists to prevent.
    */
   const resolve = jobAt('resolve')
-  assert.match(resolve, /if: steps\.classify\.outputs\.pr == ''\n\s*uses: \.\/\.github\/actions\/resolve-ref/)
-  assert.match(resolve, /if: steps\.classify\.outputs\.pr != ''/, 'the pull-request resolve is unconditional')
+  assert.match(resolve, /if: steps\.classify\.outputs\.pr == '' && steps\.original\.outputs\.sha == ''\n\s*uses: \.\/\.github\/actions\/resolve-ref/)
+  assert.match(resolve, /if: steps\.classify\.outputs\.pr != '' && steps\.original\.outputs\.sha == ''/)
+  assert.match(resolve, /RESOLVED: \$\{\{ steps\.original\.outputs\.sha \|\| steps\.ref\.outputs\.sha \}\}/)
   assert.match(resolve, /sha="\$\{RESOLVED:-\$MERGED\}"/, 'the two resolutions do not converge on one value')
   assert.match(jobAt('resolve'), /sha: \$\{\{ steps\.tag\.outputs\.sha \}\}/, 'the job publishes a different commit')
 })

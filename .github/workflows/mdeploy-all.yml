@@ -157,6 +157,7 @@ jobs:
       stage: ${{ steps.classify.outputs.stage }}
       selector: ${{ steps.classify.outputs.candidate }}
       infra_sha: ${{ steps.infra.outputs.sha }}
+      proxy_protocol: ${{ steps.protocol.outputs.proxy_protocol }}
       runner_build_version: ${{ steps.runner-version.outputs.version }}
       version: ${{ steps.classify.outputs.version }}
       image_tag: ${{ steps.tag.outputs.image }}
@@ -236,6 +237,21 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           echo "${STAGE}: ${line}"
 
+      - name: Restore original Apply inputs
+        if: inputs.apply && github.run_attempt > 1
+        uses: actions/download-artifact@v4
+        with:
+          name: apply-record-${{ inputs.stage }}-${{ github.run_id }}
+          path: ${{ runner.temp }}
+      - name: Reuse the first Apply source
+        if: inputs.apply && github.run_attempt > 1
+        id: original
+        env:
+          STAGE: ${{ inputs.stage }}
+          SELECTOR: ${{ steps.classify.outputs.candidate }}
+          COMPONENTS: ${{ inputs.components }}
+        run: node apps/infra/scripts/apply-record.mjs resolve
+
       # A pull request becomes the commit it would merge to, not its head.
       #
       # `refs/pull/N/merge` is the request's own base plus the request, which
@@ -263,7 +279,7 @@ jobs:
       # either side moves.
       - name: Resolve a pull request to the commit it would merge
         id: pr
-        if: steps.classify.outputs.pr != ''
+        if: steps.classify.outputs.pr != '' && steps.original.outputs.sha == ''
         shell: bash
         env:
           PR: ${{ steps.classify.outputs.pr }}
@@ -328,7 +344,7 @@ jobs:
           printf 'sha=%s\n' "$sha" >> "$GITHUB_OUTPUT"
 
       - id: ref
-        if: steps.classify.outputs.pr == ''
+        if: steps.classify.outputs.pr == '' && steps.original.outputs.sha == ''
         uses: ./.github/actions/resolve-ref
         with:
           ref: ${{ steps.classify.outputs.version && format('refs/tags/{0}', steps.classify.outputs.version) || steps.classify.outputs.candidate }}
@@ -344,7 +360,7 @@ jobs:
         shell: bash
         env:
           VERSION: ${{ steps.classify.outputs.version }}
-          RESOLVED: ${{ steps.ref.outputs.sha }}
+          RESOLVED: ${{ steps.original.outputs.sha || steps.ref.outputs.sha }}
           MERGED: ${{ steps.pr.outputs.sha }}
           COMPONENTS: ${{ inputs.components }}
         run: |
@@ -368,18 +384,20 @@ jobs:
 
       # A PR merge commit can be absent from the dispatch branch's history.
       - name: Read the resolved PR source
-        if: steps.pr.outputs.sha && (inputs.stage == 'stage' || inputs.components != 'api')
+        if: steps.classify.outputs.pr
         uses: actions/checkout@v5
         with:
-          ref: ${{ steps.pr.outputs.sha }}
+          ref: ${{ steps.tag.outputs.sha }}
           path: .deploy-candidate
-          sparse-checkout: apps/api/src
+          sparse-checkout: |
+            apps/api/src
+            apps/runner/pkg/runner/v2/poller
           persist-credentials: false
 
       - name: Read the staged Runner archive version
         id: runner-version
         if: steps.classify.outputs.version == '' && inputs.components != 'api'
-        working-directory: ${{ steps.pr.outputs.sha && '.deploy-candidate' || '.' }}
+        working-directory: ${{ steps.classify.outputs.pr && '.deploy-candidate' || '.' }}
         env:
           SHA: ${{ steps.tag.outputs.sha }}
         shell: bash
@@ -389,9 +407,34 @@ jobs:
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid Runner build version" >&2; exit 1; }
           printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
 
+      - name: Check outbound proxy protocol support
+        id: protocol
+        working-directory: ${{ steps.classify.outputs.pr && '.deploy-candidate' || '.' }}
+        env:
+          CANDIDATE: ${{ steps.tag.outputs.sha }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          [[ "$CANDIDATE" =~ ^[0-9a-f]{40}$ ]]
+          # Read the resolved source without executing candidate code. The
+          # guarded stack checks only the components this Apply replaces.
+          git cat-file -e "$CANDIDATE^{commit}"
+          api=0
+          runner=0
+          if git grep -qF -e '--check-proxy-state' "$CANDIDATE" -- apps/api/src/main.ts &&
+             git grep -qF -e '--activate-proxy-key' "$CANDIDATE" -- apps/api/src/main.ts &&
+             git grep -qF -e 'client.checkSupport(' "$CANDIDATE" -- apps/api/src/box/outbound-proxy/proxy-route.service.ts; then
+            api=1
+          fi
+          if git grep -qF -e 'managed-route' "$CANDIDATE" -- apps/runner/pkg/runner/v2/poller/proxy.go &&
+             git grep -qF -e 'live-binding-v1' "$CANDIDATE" -- apps/runner/pkg/runner/v2/poller/proxy.go; then
+            runner=1
+          fi
+          printf 'proxy_protocol=%s%s\n' "$api" "$runner" >> "$GITHUB_OUTPUT"
+
       - name: Select the infrastructure checkout
         id: infra
-        working-directory: ${{ steps.pr.outputs.sha && inputs.stage == 'stage' && '.deploy-candidate' || '.' }}
+        working-directory: ${{ steps.classify.outputs.pr && inputs.stage == 'stage' && '.deploy-candidate' || '.' }}
         env:
           STAGE: ${{ inputs.stage }}
           COMPONENTS: ${{ inputs.components }}
@@ -571,12 +614,30 @@ jobs:
         name: Check stage confirmation before preparing the environment
         id: confirm_env
         env:
+          INFRA_SHA: ${{ needs.resolve.outputs.infra_sha }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+          PROXY_PROTOCOL: ${{ needs.resolve.outputs.proxy_protocol }}
           STAGE: ${{ inputs.stage }}
           STAGE_CONFIG: ${{ vars.BOXLITE_MSTAGE_BOXLITE_APP_CONFIG }}
           CONFIRMED: ${{ inputs.confirm }}
           COMPONENTS: ${{ inputs.components }}
         run: |
           set -euo pipefail
+          # Both plan and deploy run this before candidate setup or cloud auth.
+          if jq -e --arg stage "$STAGE" '.[$stage].home == "gcp"' <<< "$STAGE_CONFIG" >/dev/null; then
+            [[ "$PROXY_PROTOCOL" =~ ^[01]{2}$ ]] || exit 1
+            if [[ "$COMPONENTS" != api && "$PROXY_PROTOCOL" != ?1 ]]; then
+              echo '::error title=Runner rollback::Select a Runner build supporting the V2 proxy protocol'
+              exit 1
+            fi
+            # A stable release uses only workflow-owned tooling. It can
+            # establish a keyless, unused primary under lock before rollback.
+            if [[ "$COMPONENTS" != runner && "$PROXY_PROTOCOL" != 1? &&
+                  ( -z "$VERSION" || "$INFRA_SHA" != "$GITHUB_SHA" ) ]]; then
+              echo '::error title=API rollback::Use a stable release with workflow-owned rollback checks'
+              exit 1
+            fi
+          fi
           if ! jq -e --arg stage "$STAGE" --arg components "$COMPONENTS" '
             $components == "api+runner" or (.[$stage].home == "gcp" and ($components == "api" or $components == "runner"))
           ' <<< "$STAGE_CONFIG" >/dev/null; then
@@ -658,12 +719,14 @@ jobs:
         continue-on-error: true
         uses: actions/github-script@v8
         env:
+          REPLAY_APPLY: ${{ inputs.apply && github.run_attempt > 1 }}
           BACKOFFICE_ADMIN_API_URL: ${{ vars.BACKOFFICE_ADMIN_API_URL }}
           STAGE: ${{ inputs.stage }}
           REF: ${{ needs.resolve.outputs.selector }}
         with:
           script: |
             const { pathToFileURL } = require('node:url')
+            if (process.env.REPLAY_APPLY === 'true') return
             const script = pathToFileURL(process.env.GITHUB_WORKSPACE + '/apps/infra/scripts/release-environment.mjs')
             const { applyReleaseEnvironment } = await import(script.href)
             const result = await applyReleaseEnvironment(process.env.STAGE, process.env.REF, core.getIDToken, {
@@ -816,6 +879,8 @@ jobs:
         if: needs.resolve.outputs.version != ''
         uses: ./.github/actions/mdeploy
         with:
+          infra-sha: ${{ needs.resolve.outputs.infra_sha }}
+          proxy-protocol: ${{ needs.resolve.outputs.proxy_protocol }}
           mstage-version: ${{ steps.release_env.outputs.version }}
           slack-webhook: ${{ case(inputs.release_sha != '' || inputs.stage == 'prod', secrets.SLACK_WEBHOOK_URL, secrets.SLACK_DEV_DEPLOYMENT_WEBHOOK_URL) }}
           stage-config: ${{ vars.BOXLITE_MSTAGE_BOXLITE_APP_CONFIG }}
@@ -863,6 +928,7 @@ jobs:
   deploy:
     name: ${{ format('mstage release env v1 | {0} | {1} | {2}', needs.resolve.outputs.stage, needs.resolve.outputs.selector, needs.resolve.outputs.infra_sha) }}
     permissions:
+      actions: read
       contents: read
       id-token: write
       packages: read
@@ -880,6 +946,8 @@ jobs:
       - *candidate-checkout
       - uses: ./.github/actions/mdeploy
         with:
+          infra-sha: ${{ needs.resolve.outputs.infra_sha }}
+          proxy-protocol: ${{ needs.resolve.outputs.proxy_protocol }}
           mstage-version: ${{ steps.release_env.outputs.version }}
           slack-webhook: ${{ case(inputs.release_sha != '' || inputs.stage == 'prod', secrets.SLACK_WEBHOOK_URL, secrets.SLACK_DEV_DEPLOYMENT_WEBHOOK_URL) }}
           stage-config: ${{ vars.BOXLITE_MSTAGE_BOXLITE_APP_CONFIG }}

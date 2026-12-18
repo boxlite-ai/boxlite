@@ -35,6 +35,8 @@ export const DEPLOY_GROUP = 'deploy'
  * group no artifact names, is a service whose secrets nobody delivers.
  */
 export const API_GROUP = 'api'
+export const PROXY_KEYS = 'OUTBOUND_PROXY_REGISTRY_KEYS'
+
 export const PROXY_GROUP = 'proxy'
 export const OTEL_GROUP = 'otel-collector'
 /**
@@ -241,6 +243,17 @@ export const ambientEnvironment = (): StageEnvironment => ({
   source: 'the ambient environment',
 })
 
+// Inspect the same snapshot as the deploy before narrowing to the declared
+// groups. The preview switch is deliberately absent from the service groups.
+export const checkProxyKeyMigration = (environment: Environment): void => {
+  const previous = environment.OUTBOUND_PROXY_REGISTRY_ENABLED
+  if (environment[PROXY_KEYS] !== undefined && previous !== undefined && previous.trim().toLowerCase() !== 'true') {
+    throw new Error(
+      'Resolve the previous proxy disablement before deploying. Omit OUTBOUND_PROXY_REGISTRY_KEYS to keep proxies disabled.',
+    )
+  }
+}
+
 export const fetchStageEnvironment = async ({
   config,
   scope,
@@ -263,6 +276,7 @@ export const fetchStageEnvironment = async ({
   // straddle an edit, and a deploy that shipped the deploy group from before it
   // and a service group from after would be a stage nobody configured.
   const stored = await readStore({ clients: backend, app, stage })
+  if (backend.home === 'gcp' && groups.includes(API_GROUP)) checkProxyKeyMigration(stored)
   const narrow = (group: string): Record<string, string> =>
     valuesOfGroup({
       group,

@@ -22,13 +22,17 @@ import { dirname, join } from 'node:path'
 import test from 'node:test'
 import {
   renderHostConvergence,
+  renderPolicyScripts,
   renderUnitEnvironmentPolicyScripts,
   renderUpgradePayload,
   type UpgradeTarget,
 } from '../stack/runner-upgrade.ts'
-import { renderRunnerBoot } from '../stack/runner-boot.ts'
-import { renderDataDiskMount } from '../stack/providers/gcp/runners.ts'
-import { verifyAgainstManifest } from '../stack/runner-binary.ts'
+import { diskBootPrefix, renderRunnerBoot } from '../stack/runner-boot.ts'
+import { runnerInstallLock } from '../stack/runner-registry.ts'
+import { kernelDeployment } from '../stack/runner-kernel.ts'
+import { createHash } from 'node:crypto'
+import { PREPARE_HOME, renderDataDiskMount } from '../stack/providers/gcp/runners.ts'
+import { fetchVerifiedRunner, pinRunnerArchive, resolveRunnerBinary, verifyAgainstManifest } from '../stack/runner-binary.ts'
 
 const TARBALL = 'boxlite-runner-v0.10.0-linux-amd64.tar.gz'
 
@@ -160,6 +164,88 @@ const target = (overrides: Partial<UpgradeTarget> = {}): UpgradeTarget => ({
   },
   port: 3003,
   ...overrides,
+})
+
+test('a healthy fallback cannot mask a failed or interrupted proxy rollout', digestsLocally, t => {
+  const root = mkdtempSync(join(tmpdir(), 'runner-swap-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  mkdirSync(join(root, 'source'))
+  writeFileSync(join(root, 'source/boxlite-runner'), '0.10.0', { mode: 0o755 })
+  execFileSync('tar', ['-czf', 'runner.tar.gz', '-C', 'source', 'boxlite-runner'], { cwd: root })
+  const [archiveSha] = execFileSync('sha256sum', ['runner.tar.gz'], { encoding: 'utf8', cwd: root }).split(' ')
+  assert.ok(archiveSha)
+  writeFileSync(join(root, 'runner.sha256'), archiveSha + '  ' + TARBALL + '\n')
+  const live = join(root, 'boxlite-runner')
+  writeFileSync(live, '0.9.0', { mode: 0o755 })
+  writeFileSync(join(root, 'unit'), '')
+  const check = (proxyApplyRun: string, phase: 'validate' | 'enforce', fault = '') => {
+    const binary = { ...target().binary, archiveSha }
+    writeFileSync(join(root, 'env'), 'BOXLITE_API_URL=https://api.example.test/api\n')
+    const script = renderPolicyScripts(target({ binary, proxyApplyRun, apiUrl: 'https://api.example.test' }))[phase]
+      .replaceAll('/etc/boxlite/runner.env', './env')
+      .replace(kernelDeployment().enforce, 'if [[ "$fault" == kernel ]]; then echo broken > boxlite-runner; fi\n')
+      .replace(kernelDeployment().setup, 'runner_kernel_matches() { return 0; }\n')
+      .replaceAll('/usr/local/bin/boxlite-runner', './boxlite-runner')
+      .replaceAll('/etc/systemd/system/boxlite-runner.service', './unit')
+      .replaceAll('/run/lock/boxlite-runner-upgrade.lock', './lock')
+      .replaceAll('/proc/$pid/exe', './boxlite-runner')
+    assert.doesNotMatch(script, /\/etc\/|\/run\/lock|\/usr\/local|\/opt\/boxlite/)
+    const mocks = `
+      systemctl() {
+        if [[ "$1" == show ]]; then echo 123; fi
+        if [[ "$1" == start && "$fault" == start ]]; then return 1; fi
+        return 0
+      }
+      curl() {
+        if [[ "$*" == *metadata.google.internal* ]]; then
+          if [[ "$fault" == stale && -e downloaded ]]; then echo 'other'; else echo "${proxyApplyRun}"; fi
+        elif [[ "$*" == *api.example.test/api/v1/config* ]]; then
+          if [[ "$fault" == unknown && -e downloaded ]]; then echo '{}'; else echo '{"capabilities":{"outbound_proxy_registry_enabled":true}}'; fi
+        elif [[ "$*" == *127.0.0.1* ]]; then
+          printf '{"version":"%s"}' "$(cat boxlite-runner)"
+        else
+          local dst="\${!#}"
+          cp "$(basename "$dst")" "$dst"
+          touch downloaded
+        fi
+      }
+      journalctl() { :; }
+      flock() { :; }
+      sync() { [[ "$fault" != sync ]]; }
+      sleep() { :; }
+    `
+    const result = spawnSync('bash', ['-c', mocks + script.replace("bash <<'BOXLITE_RUNNER_UPGRADE'", "bash <<'BOXLITE_RUNNER_UPGRADE'\n" + mocks)], {
+      cwd: root, env: { ...process.env, fault, TMPDIR: root }, encoding: 'utf8', timeout: 5000,
+    })
+    assert.ifError(result.error)
+    return result
+  }
+  const failures = []
+  for (const fault of ['stale', 'unknown']) {
+    const failed = check('9', 'enforce', fault)
+    if (failed.status === 100 || readFileSync(live, 'utf8') !== '0.9.0') failures.push(fault)
+    writeFileSync(live, '0.9.0')
+    rmSync(join(root, 'downloaded'))
+  }
+  assert.deepEqual(failures, [])
+  assert.equal(check('10', 'validate').status, 101)
+  assert.match(check('10', 'enforce', 'start').stderr, /rolling back/)
+  assert.equal(readFileSync(live, 'utf8'), '0.9.0')
+  for (const phase of ['validate', 'enforce'] as const)
+    assert.match(check('10', phase).stderr, /Earlier swap failed/)
+  assert.notEqual(check('11', 'enforce', 'sync').status, 100)
+  assert.match(check('11', 'enforce').stderr, /Earlier swap failed/)
+  const recovered = check('12', 'enforce')
+  assert.equal(recovered.status, 100, recovered.stderr)
+  assert.equal(check('12', 'validate').status, 100)
+  writeFileSync(live, '0.10.0\n')
+  assert.equal(check('12', 'validate').status, 101)
+  assert.notEqual(check('12', 'enforce').status, 100)
+  writeFileSync(live, '0.11.0')
+  assert.notEqual(check('13', 'enforce').status, 100)
+  assert.equal(readFileSync(live, 'utf8'), '0.11.0')
+  writeFileSync(live, '0.9.0')
+  assert.notEqual(check('14', 'enforce', 'kernel').status, 100)
 })
 
 /**
@@ -646,4 +732,136 @@ test('runner environment changes converge once and removal agrees with fresh boo
   assert.equal(rejected.file, malformed)
   assert.equal(rejected.restarts, 4)
   assert.deepEqual(rejected.leftovers, [])
+})
+
+test('reboot mounts retained state and preserves the verified upgrade instead of fetching the boot image', () => {
+  const root = mkdtempSync(join(tmpdir(), 'runner-reboot-'))
+  try {
+    const boot = Buffer.from(renderRunnerBoot({
+      apiUrl: 'https://api.invalid/',
+      otlpUrl: 'http://collector:4318',
+      binary: { identity: '0.10.0', tarballUrl: 'https://x/t.tar.gz', checksumUrl: 'https://x/t.tar.gz.sha256', tarballName: TARBALL, transport: 'https' },
+      port: 3003,
+      environment: {},
+      platform: {
+        hostAddress: 'HOST_IP=1',
+        installVolumeMount: '',
+        prepareKvm: '',
+        prepareHome: 'echo mounted',
+        startWrapper: null,
+        unitEnvironment: { GCP_ZONE: 'us-east1-b' },
+      },
+    }), 'base64').toString('utf8')
+    const start = boot.indexOf(runnerInstallLock)
+    const end = boot.indexOf('tar -xzf /tmp/boxlite-runner')
+    assert.ok(start >= 0 && start < end)
+    // Stop at the first download. The fixture never installs files or contacts a host.
+    const packages = boot.indexOf('# Retry the command')
+    const afterKvm = boot.indexOf('\n', boot.indexOf('/dev/kvm is absent'))
+    assert.ok(packages >= 0 && packages < afterKvm && afterKvm < end)
+    const install = boot.slice(start + runnerInstallLock.length, end)
+      .replace(boot.slice(packages, afterKvm), '')
+      .replaceAll('/usr/local/bin/', '"$FIXTURE"/')
+      .replaceAll('/etc/boxlite/', '"$FIXTURE"/')
+      .replaceAll('/etc/systemd/system/', '"$FIXTURE"/')
+      .replaceAll('/tmp/', '"$FIXTURE"/')
+    const probe = () => spawnSync('bash', ['-c', `set -euo pipefail
+curl() { echo download; exit 42; }
+systemctl() { return 0; }
+sha256sum() { shasum -a 256 "$@"; }
+${install}`], { env: { ...process.env, FIXTURE: root }, encoding: 'utf8' })
+    const binary = join(root, 'boxlite-runner')
+    const receipt = binary + '.installed-version'
+    const digest = createHash('sha256').update('upgraded').digest('hex')
+    writeFileSync(binary, 'upgraded', { mode: 0o755 })
+    writeFileSync(receipt, `0.11.0 ${digest}\n`)
+    writeFileSync(join(root, 'boxlite-runner.service'), 'unit')
+    writeFileSync(join(root, 'runner.env'), 'CURRENT=1')
+    const saved = probe()
+    assert.equal(saved.status, 0, saved.stdout + saved.stderr)
+    assert.match(saved.stdout, /^mounted$/m)
+    assert.equal(readFileSync(binary, 'utf8'), 'upgraded')
+    assert.equal(readFileSync(join(root, 'runner.env'), 'utf8'), 'CURRENT=1')
+
+    writeFileSync(binary, 'unexpected')
+    const damaged = probe()
+    assert.notEqual(damaged.status, 0)
+    assert.doesNotMatch(damaged.stdout, /download/)
+
+    for (const file of readdirSync(root)) rmSync(join(root, file))
+    const fresh = probe()
+    assert.equal(fresh.status, 42, fresh.stdout + fresh.stderr)
+    assert.match(fresh.stdout, /mounted\ndownload/)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('a locked GCE swap rechecks the completed installer, live boot script and mounted disk', () => {
+  const root = mkdtempSync(join(tmpdir(), 'gce-swap-'))
+  try {
+    const bootPrefix = diskBootPrefix(PREPARE_HOME)
+    const script = renderUpgradePayload(target({ bootPrefix, allowDowngrade: true }))
+    const lock = script.indexOf(runnerInstallLock)
+    const check = script.indexOf('startup=$(systemctl')
+    const end = script.indexOf('if [ ! -x /usr/local/bin/boxlite-runner ]')
+    const recheck = script.lastIndexOf('startup=$(systemctl')
+    assert.ok(lock >= 0 && check > lock && end > check)
+    assert.ok(recheck > script.indexOf('tar -xzf') && recheck < script.indexOf('systemctl stop boxlite-runner'))
+    const probe = script.slice(check, end).replace('/dev/disk/by-id/google-boxlite-data', '"$EXPECTED_DISK"')
+    writeFileSync(join(root, 'disk'), '')
+    const run = (state: string, boot: string, mounted: string) => spawnSync('bash', ['-c', `set -euo pipefail
+systemctl() { printf 'SubState=%s\\nResult=success\\nExecMainStartTimestamp=started\\n' "$STATE"; }
+curl() { printf '%s' "$BOOT"; }
+sha256sum() { shasum -a 256 "$@"; }
+findmnt() { echo "$MOUNTED"; }
+${probe}
+echo ready`], {
+      encoding: 'utf8', cwd: root, env: {
+        ...process.env, STATE: state, BOOT: boot + 'private host settings', MOUNTED: mounted, EXPECTED_DISK: 'disk',
+      },
+    })
+    const ready = run('exited', bootPrefix, 'disk')
+    assert.equal(ready.status, 0, ready.stderr)
+    assert.equal(ready.stdout.trim(), 'ready')
+    for (const refused of [run('start', bootPrefix, 'disk'), run('exited', 'stale', 'disk'), run('dead', bootPrefix, 'other')]) {
+      assert.equal(refused.status, 1)
+      assert.doesNotMatch(refused.stdout + refused.stderr, /ready|private host settings/)
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('a matching replacement archive and checksum cannot change the bytes selected by Apply', digestsLocally, () => {
+  const staged = resolveRunnerBinary({
+    configRoot: '.', readVersion: () => '0.10.0',
+    environment: { RUNNER_ARTIFACT_SOURCE: 'build', RUNNER_ARTIFACT_REF: 'c'.repeat(40) },
+    staging: { cloud: 'gcp', bucket: 'boxlite-dev-test-bucket' },
+  })
+  const sidecar = (bytes: string) => createHash('sha256').update(bytes).digest('hex') + '  ' + staged.tarballName
+  const pin = (stdout: string) => pinRunnerArchive(staged, (program, args) => {
+    assert.equal(program, 'gcloud')
+    assert.ok(args.includes(staged.checksumUrl))
+    return { stdout, ok: true, status: 0, stderr: '' }
+  })
+  assert.throws(() => pin(sidecar('a') + '\n' + sidecar('b')), /Cannot pin/)
+  assert.throws(() => pin(sidecar('a').replace(staged.tarballName, 'other')), /Cannot pin/)
+  const archive = pin(sidecar('a'))
+  const work = mkdtempSync(join(tmpdir(), 'runner-pin-'))
+  try {
+    const install = (bytes: string) => {
+      writeFileSync(join(work, 'runner.tar.gz'), bytes)
+      writeFileSync(join(work, 'runner.sha256'), sidecar(bytes))
+      return bash(`WORK="${work}"
+gcloud() { :; }
+${fetchVerifiedRunner(archive, 'upgrade', 'us-east-1')}`)
+    }
+    assert.equal(install('a').code, 0)
+    const changed = install('b')
+    assert.equal(changed.code, 1)
+    assert.match(changed.out, /archive changed after selection/)
+  } finally {
+    rmSync(work, { recursive: true, force: true })
+  }
 })

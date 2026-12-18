@@ -58,6 +58,19 @@ Each assignment has a 40-minute create/update timeout, covering convergence and 
 the initial migration from a whole-fleet assignment. This is an upper bound, not an added wait:
 completed operations proceed immediately. Deletion keeps the provider's default timeout.
 
+For proxy-enabled deployments, the canary also checks the serving process before the next batch.
+The same check follows the last batch. The three signals answer different questions.
+
+| Signal | What it proves | Limit |
+| --- | --- | --- |
+| Assignment rollout | The provider finished rolling out the assignment. | A completed rollout alone cannot identify the binary serving a request. |
+| [Per-instance report](https://docs.cloud.google.com/compute/docs/osconfig/rest/v1/OSPolicyAssignmentReport) | Every selected policy reports compliance for that instance and revision. | A later successful retry could conceal an earlier failed swap. |
+| Host validation and report | The serving PID stayed stable across readiness and matched the pinned archive. A failed swap blocks success for this run. | Adds a local hash check and up to 900 seconds of report polling per batch. |
+
+The [canary implementation](https://github.com/boxlite-ai/boxlite/pull/2194)
+checks each host against the assignment revision. The [Secret Server update](https://github.com/boxlite-ai/boxlite/pull/3156)
+extends that check to each selected policy. The deployer reuses the report reader and leaves assignment writes with Pulumi.
+
 Each assignment carries binary (or `runner-enrolled-binary` when Secret Server host enrollment is enabled), NFS client package, and unit-environment policies. When `BOXLITE_RUNNER_ENV` sets `"KRUN_USE_THP":"1"`, `configure-thp` runs before `converge-unit-environment` in the same ordered resource group (`runner-unit-env`, or `runner-enrolled-binary` alongside `swap-binary`) so `KRUN_USE_THP=1` is not applied if host THP fails; when `KRUN_USE_THP` is unset, removed, or not `"1"`, `converge-unit-environment` (and `swap-binary` when enrolled) runs before `configure-thp` so THP opt-out, unrelated environment updates, and the enrolled binary swap can finish on the current host even if host THP fails afterward. Because `configure-thp` still attempts convergence in the same policy (`runner-unit-env`, or `runner-enrolled-binary`), its failure still leaves that policy non-compliant on that host: during `runner:update`, that non-compliance stops progression at the canary at its 900-second deadline (even when the canary's binary swap finished) without submitting `<app>-<stage>-runner-binary-fleet` until the canary's THP failure is repaired and `runner:update` is retried; `mdeploy` itself only waits for the canary assignment rollout LRO and does not verify per-policy compliance reports, so inspect reports after `mdeploy` as described below. An update converges
 the API address, volume backend, registry proxy host, host THP (`enabled=madvise`, `defrag=defer`) and `nfs-common`; the package policy also covers
 existing hosts whose startup script predates Filestore, without requiring SSH or a boot-script rerun.

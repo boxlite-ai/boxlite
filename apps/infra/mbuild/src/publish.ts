@@ -439,6 +439,12 @@ const registrarFor = ({
   }
 }
 
+/** Resolve one already published image without creating a repository or performing a scan. */
+export function publishedDigest(options: Parameters<typeof registrarFor>[0], artifact: string, tag: string) {
+  assertTag(tag)
+  return registrarFor(options).digestOf(artifact, tag)
+}
+
 const blockingFindings = (counts: Record<string, number>, blockOn: ScanSeverity[]): string[] =>
   blockOn.filter((severity) => (counts[severity] ?? 0) > 0).map((severity) => `${counts[severity]} ${severity}`)
 

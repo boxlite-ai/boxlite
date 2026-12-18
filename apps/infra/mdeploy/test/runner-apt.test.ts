@@ -14,10 +14,13 @@ test('Runner boot handles APT failures at the individual package step', async (t
   const { provider, resources, requestFor } = mockRunnerStack(t)
   provider(requestFor(1))
   const boot: string = resources.get('Runner')!.args.metadataStartupScript.value
-  const start = boot.indexOf('set -euo pipefail')
+  const strict = boot.indexOf('set -euo pipefail')
+  // Only the package steps belong in the fake host. Disk preparation and
+  // the installer lock use absolute paths on the real Runner.
+  const start = boot.indexOf('apt_with_lock_retry() (')
   const end = boot.indexOf('\ngroupadd -f kvm')
-  assert.ok(start >= 0 && end > start)
-  const packageSteps = boot.slice(start, end).replace('/etc/apt/sources.list.d/gcsfuse.list', 'gcsfuse.list')
+  assert.ok(strict >= 0 && start > strict && end > start)
+  const packageSteps = boot.slice(strict, boot.indexOf('\n', strict) + 1) + boot.slice(start, end).replace('/etc/apt/sources.list.d/gcsfuse.list', 'gcsfuse.list')
 
   function run(step: number, failures: number, diagnostic: string, status = 100) {
     const cwd = mkdtempSync(join(tmpdir(), 'runner-apt-'))

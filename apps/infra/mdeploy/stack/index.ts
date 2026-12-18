@@ -23,6 +23,7 @@
 
 import type { Api, ApiCapability, ApiDependencies, ApiProvider } from './api.ts'
 import { API_PORT, publicHostsFor } from './api.ts'
+import { PROXY_KEYS } from '../src/env.ts'
 import type { AlarmProvider, AlarmSubjects } from './alarms.ts'
 import type { Cache, CacheProvider } from './cache.ts'
 import { CACHE_PASSWORD_VARIABLE, cacheEnvironment } from './cache.ts'
@@ -89,6 +90,9 @@ export type StackInputs = {
   stage: string
   /** The commit being deployed. Every container runs the same one. */
   tag: string
+  pinnedApiImage?: string
+  retainBootGuard?: boolean
+  proxyApplyRun?: string
   /** The stage's own domain. The control plane answers at `api.<domain>`. */
   domain: string
   /** The zone `*.<proxyDomain>` is written into. Every box is a name under it. */
@@ -516,7 +520,7 @@ export const deployStack = ({
     },
   })({
     ...config.api,
-    image: imageFor(images, 'api'),
+    image: inputs.pinnedApiImage ?? imageFor(images, 'api'),
     port: API_PORT,
     domain: inputs.domain,
     environment: apiEnvironment,
@@ -617,6 +621,8 @@ export const deployStack = ({
     nestedVirtualization: true,
     fleet,
     deploySecretFetch: secrets?.deployFetch,
+    verifyBoot: Boolean(inputs.retainBootGuard || inputs.apiSecrets[PROXY_KEYS]),
+    proxyApplyRun: inputs.proxyApplyRun,
     binary: inputs.runnerBinary,
     apiUrl: api.address,
     otlpUrl: collector.otlpUrl,

@@ -4,6 +4,8 @@ import { execFileSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { hasRecordedBootGuard } from '../src/gcp-runner-boot.ts'
+import { selectBuilds, verifyApplyVersion } from '../src/apply-builds.ts'
 import { actionSteps } from './workflow-source.ts'
 import { fileURLToPath } from 'node:url'
 import * as commandSdk from '@pulumi/command'
@@ -13,10 +15,11 @@ import { loadConfig } from 'mstage/config'
 import { resolveScope } from 'mstage/scope'
 import { componentTargets, deploymentComponents, type DeployedResource } from '../src/components.ts'
 import { runnerFleetFrom } from '../src/stack-env.ts'
+import { verifyPreviousRollout } from '../src/gcp-runner-preflight.ts'
 import { legacyFleetZoneFromState, runnerZonesFromState } from '../stack/providers/gcp/runner-zones.ts'
 import { gcpRunnerProvider } from '../stack/providers/gcp/runners.ts'
 import { resolveRunnerBinary } from '../stack/runner-binary.ts'
-import { awsImages, gcpImages } from '../stack/image.ts'
+import { awsImages, gcpImages, pinApiImage } from '../stack/image.ts'
 import { gcpTarget, pulumiDeploy } from '../src/pulumi.ts'
 import { gcpProgram, type ProgramInput } from '../pulumi/program.ts'
 import type { StackOutputs } from '../stack/index.ts'
@@ -55,7 +58,7 @@ const unwrap = (input: any): any =>
         : input
 
 /** Capture real provider constructor calls, taking resource types from the installed SDK. */
-const runnerState = (count: number, build = false, runnerZones?: Map<string, string>, prior: DeployedResource[] = []) => {
+const runnerState = (count: number, build = false, runnerZones?: Map<string, string>, prior: DeployedResource[] = [], verifyBoot = false, archiveSha?: string, proxyApplyRun?: string) => {
   const resources: (DeployedResource & { name: string; options: any })[] = []
   const namespace = (sdk: object, path: string[] = []): any =>
     new Proxy(function () {}, {
@@ -67,6 +70,10 @@ const runnerState = (count: number, build = false, runnerZones?: Map<string, str
         return {
           id: output(name),
           name: output(args.name ?? name),
+          instanceId: output(String(resources.length)),
+          revisionId: output('rev1'),
+          revisionCreateTime: output('2026-12-12T01:02:03Z'),
+          osPolicies: output(unwrap(args.osPolicies)),
           ...(name === 'SecretServerRunnerRegistry' && { stdout: output('{"gcp_iit":{"12345":"runner-uuid"}}') }),
         }
       },
@@ -85,6 +92,7 @@ const runnerState = (count: number, build = false, runnerZones?: Map<string, str
     configRoot: config.root,
     staging: { cloud: 'gcp', bucket: 'test-artifacts' },
   })
+  if (archiveSha) binary.archiveSha = archiveSha
   gcpRunnerProvider({
     project: scope.project!,
     runnerZones,
@@ -100,6 +108,8 @@ const runnerState = (count: number, build = false, runnerZones?: Map<string, str
     size: 'small',
     rootDiskGb: 100,
     nestedVirtualization: true,
+    verifyBoot,
+    proxyApplyRun,
     binary,
     fleet: runnerFleetFrom({ environment: values, app, stage }).map((slot) => ({ slot, token: 'synthetic-token' })),
     apiUrl: 'https://api.example.test',
@@ -123,6 +133,15 @@ const apiState = (): DeployedResource[] => [
     urn: `${prefix}gcp:cloudrunv2/service:Service::OtelCollector`,
   },
 ]
+
+test('the rendered GCP Runner policy retains startup checks after key and grant removal', () => {
+  const grant = 'gcp:secretmanager/secretIamMember:SecretIamMember'
+  const provisioned = [{ type: grant, urn: prefix + grant + '::ApiSecretAccess-OUTBOUND_PROXY_REGISTRY_KEYS' }]
+  assert.equal(hasRecordedBootGuard(provisioned), true)
+  const previous = runnerState(2, true, undefined, [], hasRecordedBootGuard(provisioned))
+  assert.equal(hasRecordedBootGuard(previous), true)
+  assert.equal(hasRecordedBootGuard(runnerState(2, true)), false)
+})
 
 test('component selection defaults to the full graph and rejects invalid or unsupported scopes', () => {
   assert.equal(deploymentComponents({ home: 'aws' }), 'api+runner')
@@ -156,6 +175,8 @@ test('API-only updates target both the API and App worker without other services
     `${prefix}gcp:cloudrunv2/service:Service::CloudAppWorker`,
     `${prefix}gcp:secretmanager/secretIamMember:SecretIamMember::ApiSecretAccess-*`,
   ])
+  const guarded = componentTargets({ components: 'api', app, stage, resources: apiState(), environment: { BOXLITE_APPLY_RUN: '12' } })
+  assert.deepEqual(guarded, [...targets, `${prefix}command:local:Command::ActivateProxyKey*`])
 })
 
 for (const count of [1, 2])
@@ -178,6 +199,77 @@ for (const count of [1, 2])
     )
     assert.ok(targets.every((urn) => !urn.includes('compute/instance')))
   })
+
+test('GCP proxy rollout waits for the targeted canary report before updating the fleet', () => {
+  const start = Date.now()
+  const resources = runnerState(2, true, undefined, [], true, 'a'.repeat(64), '123')
+  const checks = resources.filter(r => r.name.startsWith('VerifyRunnerBatch-'))
+  const policies = resources.filter(r => r.type === 'gcp:osconfig/osPolicyAssignment:OsPolicyAssignment')
+  assert.equal(checks.length, 2)
+  const ids = new Set<string>()
+  for (const [index, check] of checks.entries()) {
+    const policy = policies[index]
+    assert.ok(policy)
+    const batch = JSON.parse((check.inputs as any).stdin)
+    assert.equal(batch.assignment, (policy.inputs as any).name)
+    assert.equal(batch.revision, 'rev1')
+    assert.ok(Date.parse(batch.started) >= start, 'a replay must reject reports predating this batch')
+    assert.equal(batch.targets.length, 1)
+    ids.add(batch.targets[0])
+    assert.deepEqual(batch.osPolicies, (policy.inputs as any).osPolicies.map(({ id }: any) => ({ id })))
+    assert.ok(check.options.dependsOn.some((d: any) => unwrap(d.id) === policy.name))
+    assert.match(JSON.stringify(policy.inputs), /pending-123-a{64}/)
+  }
+  assert.equal(ids.size, 2)
+  const [first] = checks
+  assert.ok(first && policies[1])
+  assert.ok(policies[1].options.dependsOn.some((d: any) => unwrap(d.id) === first.name))
+})
+
+test('proxy Apply checks existing assignment versions and held-back Runners before mutation', () => {
+  const resources = runnerState(2, true, undefined, [], true, 'a'.repeat(64), '123')
+  const fleet = runnerFleetFrom({ environment: { RUNNERS: '2' }, app, stage })
+  const current = { baseline: true, rolloutState: 'SUCCEEDED', revisionId: 'rev1', revisionCreateTime: '2026-12-12T01:02:03Z' }
+  for (const [i, resource] of resources.entries()) resource.outputs = { instanceId: String(i+1), revisionId: 'rev1' }
+  const check = (version: string, change = {}, components: 'api' | 'api+runner' = 'api+runner', rollback = false) => {
+    const queries: string[] = []
+    const selected = resolveRunnerBinary({ environment: {}, configRoot: config.root })
+    assert.ok(scope.project)
+    verifyPreviousRollout({
+      rollback, sleep: () => {},
+      app, stage, project: scope.project, components, resources, fleet, selected: { ...selected, identity: version },
+      run: (file, args) => {
+        assert.equal(file, 'gcloud')
+        assert.equal(args[3], 'describe')
+        const assignment = args[4]
+        const host = args.find(a => a.startsWith('--instance='))?.split('=')[1]
+        const policy = resources.find(r => r.inputs?.name === assignment)
+        assert.ok(policy?.inputs?.osPolicies)
+        const place = `projects/123/locations/${policy.inputs?.location}`
+        queries.push(args[2])
+        const payload = host ? {
+          name: `${place}/instances/${host}/osPolicyAssignments/${assignment}/report`,
+          osPolicyAssignment: `${place}/osPolicyAssignments/${assignment}@rev1`,
+          updateTime: '2026-12-12T02:00:00Z',
+          osPolicyCompliances: policy.inputs.osPolicies.map(p => ({ osPolicyId: p.id, complianceState: 'COMPLIANT' })),
+        } : current
+        return { status: 0, ok: true, stdout: JSON.stringify({ ...payload, ...change }), stderr: '' }
+      },
+    })
+    return queries
+  }
+  assert.throws(() => check('0.0.0'), /downgrade/)
+  assert.equal(check('99.0.0').length, 2)
+  for (const change of [{ baseline: false }, { revisionId: 'next' }, { reconciling: true }, { rolloutState: 'CANCELLED' }])
+    assert.throws(() => check('99.0.0', change), /pending or changed/)
+  assert.equal(check('0.0.0', {}, 'api').filter(q => q.endsWith('-reports')).length, 2)
+  assert.throws(() => check('99.0.0', { osPolicyCompliances: [] }, 'api'), /did not report compliant/)
+  for (const components of ['api', 'api+runner'] as const) {
+    assert.throws(() => check('99.0.0', {}, components, true), /did not report compliant/)
+    const recent = { updateTime: new Date(Date.now() + 1000).toISOString() }
+    assert.equal(check('99.0.0', recent, components, true).filter(q => q.endsWith('-reports')).length, 2)
+  }
+})
 
 test('build-mode policies wait directly for artifact access, then canary before fleet', () => {
   const resources = runnerState(2, true)
@@ -709,4 +801,110 @@ test('the legacy fleet name follows its recorded location for one full migration
   assert.throws(() => legacyFleetZoneFromState(app, stage, [...fresh, old]), /Conflicting fleet assignment/)
   assert.throws(() => legacyFleetZoneFromState(app, stage, [{ ...old, inputs: {} }]), /Missing recorded location/)
   assert.equal(legacyFleetZoneFromState(app, stage, [{ ...old, delete: true }]), undefined)
+})
+
+test('API commit pins use a single exact GCP tag, ignoring longer tag matches', async () => {
+  const config = loadBuildConfig({ cwd, environment })
+  const tag = 'b'.repeat(40)
+  const digest = 'sha256:' + 'a'.repeat(64)
+  const other = 'sha256:' + 'b'.repeat(64)
+  const { region, project } = scope
+  assert.ok(region && project)
+  const resolve = (tags: string[]) =>
+    pinApiImage({
+      config,
+      stage: 'dev2',
+      region,
+      project,
+      tag,
+      run: (file, args) => {
+        assert.equal(file, 'gcloud')
+        assert.ok(args.includes('list'))
+        return {
+          status: 0,
+          ok: true,
+          stderr: '',
+          stdout: JSON.stringify([
+            { version: other, tags },
+            { version: digest, tags: [tag] },
+          ]),
+        }
+      },
+    })
+  assert.ok((await resolve([tag + '-extra'])).endsWith('/api@' + digest))
+  await assert.rejects(resolve([tag]), /Ambiguous/)
+})
+
+test('GCP refuses a different Runner or API digest after selection', async () => {
+  const tag = 'c'.repeat(40)
+  const region = 'us-east-1'
+  const images = { api: 'sha256:' + 'e'.repeat(64) }
+  const runner = { archive: 'sha256:' + 'a'.repeat(64), manifest: 'sha256:' + 'd'.repeat(64) }
+  const manifest = { tag: 'v1.0.0', sha: tag, images, runner }
+  const build = (receipt: typeof manifest, prior?: string) => selectBuilds({
+    app: 'bl-app', stage: 'dev', project: 'dev-boxlite', region, tag: manifest.tag + '-' + tag, components: 'api+runner',
+    configRoot: cwd,
+    environment: { VERSION: '1.0.0', BOXLITE_RELEASE_DIGESTS: JSON.stringify(receipt), BOXLITE_APPLY_BUILDS: prior },
+    run: () => assert.fail('immutable releases do not resolve floating tags'),
+  })
+  const original = await build(manifest)
+  const prior = JSON.stringify(original.builds)
+  assert.deepEqual(await build(manifest, prior), original)
+  await assert.rejects(build({ ...manifest, runner: { ...runner, archive: images.api } }, prior), /changed/)
+  await assert.rejects(build({ ...manifest, images: { api: runner.archive } }, prior), /changed/)
+  await assert.rejects(build({ ...manifest, sha: '0'.repeat(40) }, prior))
+})
+
+test('partial GCP selection verifies the unchanged workload across every batch or writer', async () => {
+  const sha = 'a'.repeat(40)
+  const manifest = { tag: 'v1.0.0', sha, images: allImages, runner: runnerPins }
+  const project = scope.project
+  assert.ok(project)
+  const select = (components: 'api' | 'runner', existing: DeployedResource[], previous?: string) => selectBuilds({
+    app, stage, region: scope.region, project, tag: manifest.tag + '-' + sha, components,
+    configRoot: cwd, existing, run: () => assert.fail('unexpected lookup'),
+    environment: { VERSION: '1.0.0', RUNNERS: '2', BOXLITE_RELEASE_DIGESTS: JSON.stringify(manifest),
+      BOXLITE_APPLY_BUILDS: previous },
+  })
+  const fleet = (digit: string) => runnerState(2, true, undefined, [], true, digit.repeat(64))
+  const original = fleet('9')
+  const selected = await select('api', original)
+  assert.equal(selected.builds.peer, pin('9'))
+  const receipt = JSON.stringify(selected.builds)
+  assert.doesNotMatch(receipt, /synthetic|ACTUAL|swap-binary/)
+  await select('api', fleet('9'), receipt)
+  await assert.rejects(select('api', fleet('8'), receipt), /changed/)
+  await assert.rejects(select('api', runnerState(2, true)), /Missing pinned Runner archive/)
+  const other = fleet('8')
+  const mixed = original.findIndex(resource => resource.type.endsWith(':OsPolicyAssignment'))
+  const replacement = other[mixed]
+  assert.ok(replacement)
+  original[mixed] = replacement
+  await assert.rejects(select('api', original), /artifacts differ/)
+
+  const services = apiState()
+  const image = (digit: string) => ({ template: { containers: [{ image: 'registry/api@' + pin(digit) }] } })
+  const [api, worker] = services
+  assert.ok(api && worker)
+  api.inputs = image('5')
+  worker.inputs = image('5')
+  assert.equal((await select('runner', services)).builds.peer, pin('5'))
+  worker.inputs = image('6')
+  await assert.rejects(select('runner', services), /artifacts differ/)
+  worker.inputs = {}
+  await assert.rejects(select('runner', services), /Missing pinned API/)
+})
+
+test('the stack checks the version again after waiting for the Apply lock', async () => {
+  const env = { BOXLITE_APPLY_BUILDS: '{}', BOXLITE_APPLY_VERSION: 'V2' }
+  await verifyApplyVersion(config, stage, env, async target => {
+    assert.equal(target.project, scope.project)
+    assert.equal(target.app, app)
+    return 'V2'
+  })
+  for (const version of ['V3', null]) {
+    await assert.rejects(verifyApplyVersion(config, stage, env, async () => version), /configuration changed/)
+  }
+  await assert.rejects(verifyApplyVersion(config, stage, { BOXLITE_APPLY_BUILDS: '{}' }), /configuration changed/)
+  await verifyApplyVersion(config, stage, {}, async () => assert.fail('ordinary preview'))
 })

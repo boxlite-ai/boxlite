@@ -31,8 +31,15 @@ export type DeployedResource = {
   urn: string
   type: string
   delete?: boolean
+  outputs?: { instanceId?: string; revisionId?: string }
   inputs?: {
+    name?: string
     zone?: string
+    template?: { containers?: { image?: string }[] }
+    osPolicies?: {
+      id?: string
+      resourceGroups?: { resources?: { id: string; exec?: { enforce?: { script?: string } } }[] }[]
+    }[]
     location?: string
     labels?: Record<string, string>
     instanceFilter?: {
@@ -77,7 +84,8 @@ export const componentTargets = ({
       const api = existing(API, 'Api')
       const worker = existing(API, 'CloudAppWorker')
       if (!api || !worker) throw fullDeployment()
-      return [api.urn, worker.urn, `${prefix}gcp:secretmanager/secretIamMember:SecretIamMember::ApiSecretAccess-*`]
+      return [api.urn, worker.urn, `${prefix}gcp:secretmanager/secretIamMember:SecretIamMember::ApiSecretAccess-*`,
+        ...(environment.BOXLITE_APPLY_RUN ? [`${prefix}command:local:Command::ActivateProxyKey*`] : [])]
     }
     case 'runner': {
       const fleet = runnerFleetFrom({ environment, app, stage })
@@ -120,6 +128,7 @@ export const componentTargets = ({
         return policy.urn
       })
       // A release-to-build transition needs this grant even when it was absent from the old state.
+      if (environment.BOXLITE_APPLY_RUN) targets.push(`${prefix}command:local:Command::VerifyRunnerBatch-*`)
       return [...targets, `${prefix}gcp:storage/bucketIAMMember:BucketIAMMember::RunnerArtifactsRead*`]
     }
     default: {

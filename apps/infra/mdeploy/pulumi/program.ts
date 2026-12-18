@@ -24,6 +24,8 @@
 
 import type { Components } from '../src/components.ts'
 import { readStackEnvironment } from '../src/stack-env.ts'
+import { PROXY_KEYS } from '../src/env.ts'
+import { selectBuilds, verifyApplyVersion } from '../src/apply-builds.ts'
 import { gcpRunnerArtifactsBucket, resolveRunnerBinary } from '../stack/runner-binary.ts'
 import type { deployStack } from '../stack/index.ts'
 
@@ -57,6 +59,7 @@ export class PulumiProgramError extends Error {
  */
 export type PulumiModules = {
   pulumi: {
+    runtime?: { isDryRun(): boolean }
     interpolate: unknown
     output: unknown
     jsonStringify: unknown
@@ -154,6 +157,7 @@ export const installGlobals = ({
 }
 
 export type ProgramInput = {
+  applying?: boolean
   components: Components
   /** The app and stage this deploy is for. Both name the state it adopts. */
   app: string
@@ -202,6 +206,7 @@ export const gcpProgram =
     region,
     project,
     zone = null,
+    applying = false,
     readResources = async () => [],
     components,
     environment,
@@ -256,23 +261,61 @@ export const gcpProgram =
      * binary on both clouds — a release over public HTTPS, or the object this
      * stage staged for one commit, which is `gs://` here and `s3://` there.
      */
-    const runnerBinary = resolveRunnerBinary({
+    const { legacyFleetZoneFromState, runnerZonesFromState } = await import('../stack/providers/gcp/runner-zones.ts')
+    const { hasRecordedBootGuard, verifyRunnerBoot } = await import('../src/gcp-runner-boot.ts')
+    const recorded = components !== 'api' || applying ? await readResources() : []
+    const retainBootGuard = hasRecordedBootGuard(recorded)
+    const guarded = Boolean(stackEnvironment.apiSecrets[PROXY_KEYS] || retainBootGuard)
+    const proxyApplyRun = guarded && components !== 'api' ? environment.BOXLITE_APPLY_RUN : undefined
+    const checkBoot = applying && guarded && modules.pulumi.runtime?.isDryRun() === false
+    const selected = applying && (guarded || environment.BOXLITE_APPLY_BUILDS)
+      ? await selectBuilds({ app, stage, region, project, components, tag: stackEnvironment.tag, configRoot: config.root, environment, existing: recorded })
+      : undefined
+    const runnerBinary = selected?.runnerBinary ?? resolveRunnerBinary({
       environment,
       configRoot: config.root,
       staging: { cloud: 'gcp', bucket: artifactsBucket },
     })
-
-    const { legacyFleetZoneFromState, runnerZonesFromState } = await import('../stack/providers/gcp/runner-zones.ts')
-    const resources = components === 'api' ? undefined : await readResources()
+    const resources = components === 'api' && !checkBoot ? undefined : recorded
     const runnerZones = resources && runnerZonesFromState({
       app, stage, region, fleet: stackEnvironment.runnerFleet,
       defaultZone: config.runners.runnerZone ?? zoneIn(region, zone),
       resources,
     })
+    if (applying) await verifyApplyVersion(stageConfig, stage, environment)
+    if (checkBoot && resources && runnerZones) {
+      let rollback = false
+      if (environment.BOXLITE_APPLY_BUILDS) {
+        if (!/^[1-9]\d*\.[1-9]\d*$/.test(environment.BOXLITE_APPLY_RUN ?? '')) throw new Error('Missing deployment run identity')
+        if (components !== 'api+runner' && !retainBootGuard) throw new Error('First proxy deployment requires api+runner')
+        const { databaseCheck, recordedWriters, runDatabaseCommand } = await import('../src/gcp-proxy-database.ts')
+        const command = databaseCheck(environment.BOXLITE_APPLY_PROTOCOL, components, Boolean(stackEnvironment.apiSecrets[PROXY_KEYS]))
+        const { verifyPreviousRollout } = await import('../src/gcp-runner-preflight.ts')
+        rollback = command === '--check-proxy-rollback'
+        verifyPreviousRollout({ app, stage, project, resources, fleet: stackEnvironment.runnerFleet, components, selected: runnerBinary, rollback })
+        if (retainBootGuard) {
+          const writers = recordedWriters(resources, { app, stage, project, region })
+          if (components !== 'runner' && !rollback) {
+            const pin = selected?.builds.images.api
+            if (!pin) throw new Error('Missing pinned API image for proxy verification')
+            writers.checkImage = pin
+          }
+          await runDatabaseCommand(writers, command,
+            components === 'runner' ? stackEnvironment.apiSecrets[PROXY_KEYS] : undefined)
+          await verifyApplyVersion(stageConfig, stage, environment)
+        }
+      }
+      await verifyRunnerBoot({
+        app, stage, project, resources, zones: runnerZones, fleet: stackEnvironment.runnerFleet,
+        update: components === 'api+runner', proxyApplyRun, rollback,
+      })
+    }
     const outputs = deployStack({
       providers: gcpStackProviders({
         // A Runner-only update targets OS policies and their grant. Those resources consume the Runner archive.
         apiOnly: components === 'api',
+        rotationRing: retainBootGuard && components !== 'runner' && environment.BOXLITE_APPLY_RUN
+          ? stackEnvironment.apiSecrets[PROXY_KEYS] : undefined,
         releaseImageManifest: components === 'runner' ? undefined : environment.BOXLITE_RELEASE_DIGESTS,
         stage,
         region,
@@ -304,6 +347,9 @@ export const gcpProgram =
         clickHouseRetentionHours: stackEnvironment.clickHouseRetentionHours,
         stage,
         tag: stackEnvironment.tag,
+        pinnedApiImage: selected?.pinnedApiImage,
+        retainBootGuard,
+        proxyApplyRun,
         domain: stackEnvironment.domain,
         proxyDomain: stackEnvironment.proxyDomain,
         proxyProtocol: stackEnvironment.proxyProtocol,

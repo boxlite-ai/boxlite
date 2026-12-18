@@ -40,7 +40,7 @@ import {
 import type { Placement } from '../../network.ts'
 import type { RunnerProvider, RunnerRequest, Runners } from '../../runners.ts'
 import { RUNNER_PORT, RUNNER_TOKEN_VARIABLE, runnerDataDiskNameFor, runnerPolicyBatches } from '../../runners.ts'
-import { RUNNER_HOME, renderRunnerBoot, type BootPlatform } from '../../runner-boot.ts'
+import { RUNNER_ASSIGNMENT, RUNNER_HOME, diskBootPrefix, renderRunnerBoot, type BootPlatform } from '../../runner-boot.ts'
 import {
   REGISTER_RUNNERS_COMMAND,
   extraRunnersOf,
@@ -584,6 +584,7 @@ udevadm trigger --name-match=kvm || true`,
            */
           metadata: {
             'enable-oslogin': 'TRUE',
+            ...(request.proxyApplyRun ? { [RUNNER_ASSIGNMENT]: request.proxyApplyRun } : {}),
             /*
              * The OS Config agent, asked for by the host itself.
              *
@@ -772,12 +773,24 @@ udevadm trigger --name-match=kvm || true`,
         },
       }
     }
-    const scripts = renderPolicyScripts({
+    const renderSwap = (apiUrl?: string) => renderPolicyScripts({
+      apiUrl,
       identity: request.binary.identity,
       binary: request.binary,
       port: RUNNER_PORT,
-      requireServingVersion: Boolean(request.deploySecretFetch),
+      requireServingVersion: Boolean(request.deploySecretFetch || request.verifyBoot),
+      bootPrefix: request.verifyBoot ? diskBootPrefix(PREPARE_HOME) : undefined,
+      proxyApplyRun: request.proxyApplyRun,
     })
+    const swapScripts = () => {
+      if (!request.proxyApplyRun) return renderSwap()
+      const scripts = $resolve([request.apiUrl]).apply(([apiUrl]) => renderSwap(apiUrl as string))
+      return {
+        validate: scripts.apply(({ validate }) => validate),
+        enforce: scripts.apply(({ enforce }) => enforce),
+      }
+    }
+    const scripts = swapScripts()
     const thpStep = {
       id: 'configure-thp',
       exec: {
@@ -799,8 +812,7 @@ udevadm trigger --name-match=kvm || true`,
     // opt-out, unrelated environment updates, and enrolled swap-binary complete
     // before configure-thp on the current host, while a configure-thp failure
     // still leaves that policy non-compliant: runner:update polls canary
-    // compliance for 900s and stops before the fleet assignment until repaired,
-    // whereas mdeploy only awaits the canary assignment rollout LRO.
+    // compliance for 900s. Proxy Apply also waits for every targeted VM.
     const resourcesByZone = new Map(Array.from(new Set(assignments.map(host => host.zone)), zone => {
       const hosts = assignments.filter(host => host.zone === zone).map(({ slot }) => slot.nameTag)
       const environmentStep = environmentFor(zone, hosts)
@@ -821,7 +833,12 @@ udevadm trigger --name-match=kvm || true`,
     let previousBatch: any
     for (const batch of runnerPolicyBatches({ app: $app.name, stage: $app.stage }, assignments, host => host.zone)) {
       const { enrolledResources, unitEnvResources } = resourcesByZone.get(batch.zone)!
-      previousBatch = new gcp.osconfig.OsPolicyAssignment(
+      // A replay can reuse an existing revision. Start this batch only
+      // after the preceding verification has completed.
+      const started = request.proxyApplyRun
+        ? $resolve(previousBatch ? [previousBatch.stdout] : []).apply(() => Date.now())
+        : undefined
+      const policy = new gcp.osconfig.OsPolicyAssignment(
         batch.resourceName,
         {
           name: batch.name,
@@ -894,6 +911,34 @@ udevadm trigger --name-match=kvm || true`,
           customTimeouts: { create: '40m', update: '40m' },
         },
       )
+      previousBatch = policy
+      if (request.proxyApplyRun) {
+        // This resource separates a completed assignment rollout from a
+        // verified batch. The next assignment depends on the latter.
+        const verify = 'node --conditions=development --import tsx mdeploy/bin/verify-runner-batch.ts'
+        previousBatch = new command.local.Command(`VerifyRunnerBatch-${batch.resourceName}`, {
+          dir: registrationDir(),
+          create: verify,
+          update: verify,
+          triggers: [request.proxyApplyRun, policy.revisionId],
+          addPreviousOutputInEnv: false,
+          stdin: $jsonStringify({
+            targets: batch.hosts.map(host => {
+              const instance = instances[assignments.indexOf(host)]
+              if (!instance) throw new Error('Missing instance for Runner verification')
+              return instance.instanceId
+            }),
+            identity: request.binary.identity,
+            project,
+            zone: batch.zone,
+            assignment: batch.name,
+            revision: policy.revisionId,
+            started: $resolve([started, policy.revisionCreateTime]).apply(([floor, created]) =>
+              new Date(Math.max(floor as number, Date.parse(created as string))).toISOString()),
+            osPolicies: policy.osPolicies.apply((policies: { id: string }[]) => policies.map(({ id }) => ({ id }))),
+          }),
+        }, { dependsOn: [policy], customTimeouts: { create: '15m', update: '15m' } })
+      }
     }
 
     return { ids: instances.map((instance) => instance.id), ready: instances }
