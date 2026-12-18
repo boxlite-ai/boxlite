@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"slices"
 
 	boxlite "github.com/boxlite-ai/boxlite/sdks/go"
 	"github.com/boxlite-ai/runner/pkg/checkpoint"
@@ -88,6 +89,25 @@ func (c *Client) exportBoxWithOptions(ctx context.Context, boxId, destDir string
 	return archivePath, nil
 }
 
+// Before using a public name again, reject a native Box outside the journal.
+func (c *Client) checkPublicName(ctx context.Context, lease *checkpoint.TargetLease, target string) error {
+	ids, err := lease.NativeTargets()
+	if err != nil || slices.Contains(ids, target) {
+		return err
+	}
+	info, err := c.runtime.GetInfo(ctx, target)
+	if boxlite.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !slices.Contains(ids, info.ID) {
+		return fmt.Errorf("public name %s belongs to a different native Box", target)
+	}
+	return nil
+}
+
 // ImportBox restores an archive as a stopped box named after the control
 // plane's box id, which is how every other runner call addresses it.
 //
@@ -102,6 +122,9 @@ func (c *Client) ImportBox(ctx context.Context, boxId, archivePath string) error
 	}
 	defer operation.Close()
 	ctx = context.WithoutCancel(ctx)
+	if err := c.checkPublicName(ctx, operation, boxId); err != nil {
+		return err
+	}
 	present, err := c.boxPresent(ctx, boxId)
 	if err != nil {
 		return err
@@ -111,6 +134,14 @@ func (c *Client) ImportBox(ctx context.Context, boxId, archivePath string) error
 		return nil
 	}
 
+	// A returning disk takes the public name. Retire stale mappings before
+	// dispatch so a lost import reply can be reconciled by the next call.
+	if err := operation.Invalidate(); err != nil {
+		return err
+	}
+	if err := operation.ClearPublished(); err != nil {
+		return err
+	}
 	bx, err := c.runtime.Import(ctx, archivePath, boxId)
 	if err != nil {
 		return fmt.Errorf("failed to import box %s from %s: %w", boxId, archivePath, err)

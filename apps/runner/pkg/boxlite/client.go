@@ -540,6 +540,9 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 	if err := operation.CheckIdle(); err != nil {
 		return "", "", err
 	}
+	if err := c.checkPublicName(ctx, operation, boxDto.Id); err != nil {
+		return "", "", err
+	}
 	candidate, err := c.unpublishedCheckpoint(ctx, operation)
 	if err != nil {
 		return "", "", err
@@ -942,10 +945,8 @@ func (c *Client) Destroy(ctx context.Context, boxId string) error {
 	if err != nil {
 		return err
 	}
-	candidate, err := c.unpublishedCheckpoint(ctx, operation)
-	if err != nil {
-		return err
-	}
+	// A candidate conflict must not block cleanup of independently known IDs.
+	candidate, candidateErr := c.unpublishedCheckpoint(ctx, operation)
 	if candidate != nil {
 		ids = append(ids, candidate.ID)
 	}
@@ -982,7 +983,7 @@ func (c *Client) Destroy(ctx context.Context, boxId string) error {
 	}
 	c.CleanupOrphanedVolumeMounts(ctx)
 
-	return nil
+	return candidateErr
 }
 
 // ToBoxState maps a box's local lifecycle state onto the control plane's

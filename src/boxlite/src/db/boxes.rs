@@ -242,6 +242,9 @@ impl BoxStore {
     }
 
     pub(crate) fn matches_restore(&self, id: &BoxID, key: &str) -> BoxliteResult<bool> {
+        if key.is_empty() {
+            return Ok(false);
+        }
         let conn = self.db.conn();
         Ok(db_err!(conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM box_config WHERE id = ?1 AND json_extract(json, '$.restore_key') = ?2)",
@@ -256,6 +259,9 @@ impl BoxStore {
         state: &BoxState,
         origin: Option<BoxOrigin<'_>>,
     ) -> BoxliteResult<()> {
+        if matches!(origin, Some(BoxOrigin::Restore(""))) {
+            return Err(BoxliteError::InvalidArgument("empty restore key".into()));
+        }
         let mut conn = self.db.conn();
         let tx = db_err!(conn.transaction())?;
 
@@ -749,6 +755,20 @@ mod tests {
         assert!(
             matches!(config.options.network, crate::NetworkSpec::Enabled { allow_net } if allow_net.is_empty())
         );
+    }
+
+    #[test]
+    fn restore_key_must_not_be_empty() {
+        let (store, _dir) = create_test_db();
+        let config = create_test_config(TEST_ID_1);
+        let result = store.save_with_origin(
+            &config,
+            &BoxState::new(),
+            Some(super::BoxOrigin::Restore("")),
+        );
+        assert!(!store.matches_restore(&config.id, "").unwrap());
+        assert!(matches!(result, Err(BoxliteError::InvalidArgument(_))));
+        assert!(store.load_config(TEST_ID_1).unwrap().is_none());
     }
 
     #[test]
