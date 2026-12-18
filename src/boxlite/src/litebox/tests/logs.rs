@@ -1,12 +1,29 @@
 use super::*;
+use crate::BoxliteRuntime;
+use crate::litebox::copy::CopyOptions;
+use crate::litebox::snapshot_mgr::SnapshotInfo;
+use crate::litebox::{
+    BoxCommand, BoxTunnel, Execution, SshConfig, SshStatus, SyncExecResult, TunnelOptions,
+};
+use crate::metrics::BoxMetrics;
+use crate::runtime::backend::{BoxBackend, BoxNetworkBackend, SnapshotBackend};
+use crate::runtime::id::{BoxID, BoxIDMint};
+use crate::runtime::options::{
+    BoxArchive, BoxOptions, BoxliteOptions, CloneOptions, ExportOptions, SnapshotOptions,
+};
+use crate::runtime::types::BoxInfo;
 use boxlite_shared::{
     AttachRequest, BoxTransport, ExecOutput, ExecRequest, ExecResponse, ExecStdin,
     ExecStreamResponse, Execution as ExecutionService, ExecutionServer, KillRequest, KillResponse,
     ListExecutionsRequest, ListExecutionsResponse, ResizeTtyRequest, ResizeTtyResponse,
-    SendInputAck, Stdout, WaitRequest, WaitResponse,
+    SendInputAck, Stderr, Stdout, WaitRequest, WaitResponse,
 };
 use futures::StreamExt;
+use std::any::Any;
+use std::net::SocketAddr;
+use std::path::Path;
 use std::pin::Pin;
+use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio_stream::wrappers::TcpListenerStream;
@@ -18,6 +35,20 @@ fn stdout_chunk(offset: u64, byte: u8) -> LogEvent {
         main: true,
         event: Some(LogRecord::Output(ExecOutput {
             event: Some(LogOutput::Stdout(Stdout {
+                data: vec![byte],
+                offset: Some(offset),
+                total_bytes: None,
+            })),
+        })),
+    }
+}
+
+fn stderr_chunk(offset: u64, byte: u8) -> LogEvent {
+    LogEvent {
+        execution_id: "exec-1".into(),
+        main: true,
+        event: Some(LogRecord::Output(ExecOutput {
+            event: Some(LogOutput::Stderr(Stderr {
                 data: vec![byte],
                 offset: Some(offset),
                 total_bytes: None,
@@ -161,6 +192,9 @@ enum FakeMode {
     DrainWithAck(std::sync::Mutex<Option<oneshot::Sender<bool>>>),
     CloseEarly,
     StreamError,
+    Unimplemented,
+    FailedPrecondition,
+    HangOpen,
 }
 
 struct FakeLogService {
@@ -220,6 +254,17 @@ impl ExecutionService for FakeLogService {
         &self,
         request: Request<tonic::Streaming<LogRequest>>,
     ) -> Result<Response<Self::SubscribeLogsStream>, Status> {
+        match &self.mode {
+            FakeMode::Unimplemented => return Err(Status::unimplemented("older guest")),
+            FakeMode::FailedPrecondition => {
+                return Err(Status::failed_precondition("already initialized"));
+            }
+            FakeMode::HangOpen => {
+                futures::future::pending::<()>().await;
+                unreachable!()
+            }
+            _ => {}
+        }
         let mut reqs = request.into_inner();
         let first = reqs.message().await?.expect("open request");
         assert!(!first.acknowledge);
@@ -248,6 +293,9 @@ impl ExecutionService for FakeLogService {
             FakeMode::StreamError => Box::pin(futures::stream::iter(vec![Err(Status::internal(
                 "transport boom",
             ))])),
+            FakeMode::Unimplemented | FakeMode::FailedPrecondition | FakeMode::HangOpen => {
+                unreachable!()
+            }
         };
         Ok(Response::new(stream))
     }
@@ -315,4 +363,241 @@ async fn subscribe_reports_early_guest_close_and_stream_errors() {
     assert!(err.to_string().contains("transport boom"));
     assert!(logs.recv().await.is_none());
     server.abort();
+}
+
+#[tokio::test]
+async fn drop_oldest_queue_drops_incoming_stderr_when_full_of_control_frames_and_bounds_errors() {
+    let (tx, mut rx) = channel();
+    for i in 0..HOST_QUEUE_CAPACITY {
+        assert!(tx.push(Ok(exit_frame(&format!("ctrl-{i}"), i as i32))));
+    }
+    // Queue holds only non-droppable control frames: incoming droppable stderr is dropped.
+    assert!(tx.push(Ok(stderr_chunk(0, b'e'))));
+    tx.mark_clean_close();
+    drop(tx);
+
+    let mut count = 0;
+    while let Some(item) = rx.recv().await {
+        assert!(matches!(item.unwrap().event, Some(LogRecord::Exit(_))));
+        count += 1;
+    }
+    assert_eq!(count, HOST_QUEUE_CAPACITY);
+
+    // Fill queue to the hard cap with sticky errors: an Ok control frame records loss,
+    // and an additional Err frame is ignored without growing past the hard cap.
+    let (tx, mut rx) = channel();
+    for i in 0..HOST_QUEUE_HARD_LIMIT {
+        assert!(tx.push(Err(BoxliteError::Internal(format!("err-{i}")))));
+    }
+    assert!(tx.push(Ok(exit_frame("overflow-ctrl", 1))));
+    assert!(tx.push(Err(BoxliteError::Internal("overflow-err".into()))));
+    tx.mark_clean_close();
+    drop(tx);
+
+    let dropped_err = rx.recv().await.unwrap().unwrap_err();
+    assert!(dropped_err.to_string().contains("dropped 1 control frames"));
+    let mut err_count = 0;
+    while let Some(item) = rx.recv().await {
+        assert!(item.is_err());
+        err_count += 1;
+    }
+    assert_eq!(err_count, HOST_QUEUE_HARD_LIMIT);
+}
+
+#[tokio::test]
+async fn subscribe_maps_unimplemented_rpc_errors_and_open_timeout() {
+    let (port, server) = start_fake_server(FakeMode::Unimplemented).await;
+    let session = GuestSession::new(BoxTransport::Tcp { port });
+    let (tx, mut logs) = channel();
+    subscribe(&session, tx).await;
+    let err = logs.recv().await.unwrap().unwrap_err();
+    assert!(matches!(err, BoxliteError::Unsupported(_)));
+    server.abort();
+
+    let (port, server) = start_fake_server(FakeMode::FailedPrecondition).await;
+    let session = GuestSession::new(BoxTransport::Tcp { port });
+    let (tx, mut logs) = channel();
+    subscribe(&session, tx).await;
+    let err = logs.recv().await.unwrap().unwrap_err();
+    assert!(err.to_string().contains("already initialized"));
+    server.abort();
+
+    let (port, server) = start_fake_server(FakeMode::HangOpen).await;
+    let session = GuestSession::new(BoxTransport::Tcp { port });
+    let (tx, mut logs) = channel();
+    subscribe(&session, tx).await;
+    let err = logs.recv().await.unwrap().unwrap_err();
+    assert!(err.to_string().contains("timed out"));
+    server.abort();
+}
+
+struct NonLocalBox(BoxID);
+
+#[async_trait::async_trait]
+impl BoxBackend for NonLocalBox {
+    fn as_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+        self
+    }
+    fn id(&self) -> &BoxID {
+        &self.0
+    }
+    fn name(&self) -> Option<&str> {
+        None
+    }
+    async fn info(&self) -> BoxliteResult<BoxInfo> {
+        unreachable!()
+    }
+    async fn start(&self) -> BoxliteResult<()> {
+        unreachable!()
+    }
+    async fn exec(&self, _: BoxCommand) -> BoxliteResult<Execution> {
+        unreachable!()
+    }
+    async fn exec_sync(&self, _: BoxCommand, _: Option<usize>) -> BoxliteResult<SyncExecResult> {
+        unreachable!()
+    }
+    async fn list_executions(&self) -> BoxliteResult<Vec<crate::ExecutionInfo>> {
+        unreachable!()
+    }
+    async fn get_execution(&self, _: &str) -> BoxliteResult<Execution> {
+        unreachable!()
+    }
+    async fn metrics(&self) -> BoxliteResult<BoxMetrics> {
+        unreachable!()
+    }
+    async fn stop(&self) -> BoxliteResult<()> {
+        unreachable!()
+    }
+    async fn copy_into(&self, _: &Path, _: &str, _: CopyOptions) -> BoxliteResult<()> {
+        unreachable!()
+    }
+    async fn copy_out(&self, _: &str, _: &Path, _: CopyOptions) -> BoxliteResult<()> {
+        unreachable!()
+    }
+    async fn copy_in_stream(
+        self: Arc<Self>,
+        _: boxlite_shared::BoxByteStream,
+        _: String,
+        _: CopyOptions,
+    ) -> BoxliteResult<()> {
+        unreachable!()
+    }
+    async fn copy_out_stream(
+        self: Arc<Self>,
+        _: String,
+        _: CopyOptions,
+    ) -> BoxliteResult<boxlite_shared::BoxByteStream> {
+        unreachable!()
+    }
+    async fn clone_box(&self, _: CloneOptions, _: Option<String>) -> BoxliteResult<LiteBox> {
+        unreachable!()
+    }
+    async fn clone_boxes(
+        &self,
+        _: CloneOptions,
+        _: usize,
+        _: Vec<String>,
+    ) -> BoxliteResult<Vec<LiteBox>> {
+        unreachable!()
+    }
+    async fn export_box(&self, _: ExportOptions, _: &Path) -> BoxliteResult<BoxArchive> {
+        unreachable!()
+    }
+    async fn ssh_configure(&self, _: SshConfig) -> BoxliteResult<SshStatus> {
+        unreachable!()
+    }
+    async fn ssh_status(&self) -> BoxliteResult<SshStatus> {
+        unreachable!()
+    }
+    async fn ssh_disable(&self) -> BoxliteResult<SshStatus> {
+        unreachable!()
+    }
+}
+
+#[async_trait::async_trait]
+impl BoxNetworkBackend for NonLocalBox {
+    async fn tunnel(&self, _: SocketAddr, _: TunnelOptions) -> BoxliteResult<BoxTunnel> {
+        unreachable!()
+    }
+}
+
+#[async_trait::async_trait]
+impl SnapshotBackend for NonLocalBox {
+    async fn create(&self, _: SnapshotOptions, _: &str) -> BoxliteResult<SnapshotInfo> {
+        unreachable!()
+    }
+    async fn list(&self) -> BoxliteResult<Vec<SnapshotInfo>> {
+        unreachable!()
+    }
+    async fn get(&self, _: &str) -> BoxliteResult<Option<SnapshotInfo>> {
+        unreachable!()
+    }
+    async fn remove(&self, _: &str) -> BoxliteResult<()> {
+        unreachable!()
+    }
+    async fn restore(&self, _: &str) -> BoxliteResult<()> {
+        unreachable!()
+    }
+}
+
+#[tokio::test]
+async fn configure_runtime_logs_enforces_local_fresh_handle_lifecycle() {
+    // Non-local backend is rejected with Unsupported.
+    let non_local = Arc::new(NonLocalBox(BoxIDMint::mint()));
+    let remote = LiteBox::new(
+        non_local.clone() as Arc<dyn BoxBackend>,
+        non_local.clone() as Arc<dyn BoxNetworkBackend>,
+        non_local as Arc<dyn SnapshotBackend>,
+    );
+    let err = remote.configure_runtime_logs(true).await.err().unwrap();
+    assert!(matches!(err, BoxliteError::Unsupported(_)));
+
+    // Local fresh handle: disable -> enable -> duplicate rejected -> disable disarms cleanly ->
+    // re-enable after receiver drop succeeds -> invalidated handle rejected.
+    let temp = TempDir::new_in("/tmp").unwrap();
+    let runtime = BoxliteRuntime::new_for_test(BoxliteOptions {
+        home_dir: temp.path().to_path_buf(),
+        image_registries: vec![],
+        ..Default::default()
+    })
+    .unwrap();
+    let bx = runtime.create(BoxOptions::default(), None).await.unwrap();
+
+    assert!(bx.configure_runtime_logs(false).await.unwrap().is_none());
+
+    let mut rx1 = bx
+        .configure_runtime_logs(true)
+        .await
+        .unwrap()
+        .expect("enabling returns receiver");
+    let dup = bx.configure_runtime_logs(true).await.err().unwrap();
+    assert!(matches!(dup, BoxliteError::InvalidState(_)));
+
+    // Disabling disarms pending sender cleanly (no incomplete-drain error).
+    assert!(bx.configure_runtime_logs(false).await.unwrap().is_none());
+    assert!(rx1.recv().await.is_none());
+
+    // Dropping the receiver allows re-arming before boot.
+    let rx2 = bx
+        .configure_runtime_logs(true)
+        .await
+        .unwrap()
+        .expect("re-arming after disable succeeds");
+    drop(rx2);
+    let _rx3 = bx
+        .configure_runtime_logs(true)
+        .await
+        .unwrap()
+        .expect("re-arming after receiver drop succeeds");
+
+    // Once the handle is invalidated, configure_runtime_logs rejects further changes.
+    let local = bx
+        .box_backend
+        .clone()
+        .as_any_arc()
+        .downcast::<BoxImpl>()
+        .unwrap();
+    local.shutdown_token.cancel();
+    let stale = bx.configure_runtime_logs(true).await.err().unwrap();
+    assert!(matches!(stale, BoxliteError::InvalidState(_)));
 }

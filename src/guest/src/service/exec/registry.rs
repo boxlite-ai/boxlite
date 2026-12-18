@@ -1565,4 +1565,23 @@ mod release_tests {
             "the manager must finish its own loop rather than be aborted"
         );
     }
+
+    #[tokio::test]
+    async fn release_remaining_states_bounds_log_drain_wait_for_open_pipes() {
+        let registry = ExecutionRegistry::new();
+        let _observer = registry
+            .logs
+            .subscribe(futures::stream::pending())
+            .expect("log observer must subscribe");
+        assert!(registry.logs.active());
+
+        let (state, _peers) = state_with_open_pipes(12_403);
+        registry.register("open-pipe".into(), state).await;
+
+        tokio::time::timeout(Duration::from_secs(2), registry.release_remaining_states())
+            .await
+            .expect("log drain grace must time out cleanly when a pipe stays open");
+
+        assert!(registry.get("open-pipe").await.is_none());
+    }
 }

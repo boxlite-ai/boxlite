@@ -225,3 +225,66 @@ async fn exited_process_with_inherited_open_pipe_emits_exit_after_grace() {
     .expect("ACK must complete finish without hitting the 2s timeout");
     assert_eq!(drained, Some(Event::Drained(true)));
 }
+
+#[tokio::test]
+async fn subscribe_rejects_observer_while_finishing() {
+    let logs = Logs::default();
+    let (_tx, rx) = mpsc::channel(1);
+    let _stream = logs.subscribe(ReceiverStream::new(rx)).unwrap();
+
+    let finish = logs.finish();
+    tokio::pin!(finish);
+    assert!(futures::poll!(&mut finish).is_pending());
+
+    let err = logs.subscribe(stream::pending()).err().unwrap();
+    assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+}
+
+#[tokio::test]
+async fn follow_streams_stdout_and_stderr_then_emits_clean_exit_on_eof() {
+    use crate::reaper::ExitSlot;
+    use crate::service::exec::exec_handle::{ExecHandle, ExitStatus};
+    use boxlite_shared::exec_output::Event as OutputEvent;
+    use nix::unistd::{pipe, write, Pid};
+
+    let (_stdin_peer, stdin) = pipe().unwrap();
+    let (stdout, stdout_peer) = pipe().unwrap();
+    let (stderr, stderr_peer) = pipe().unwrap();
+    write(&stdout_peer, b"hello-out\n").unwrap();
+    write(&stderr_peer, b"hello-err\n").unwrap();
+    drop(stdout_peer);
+    drop(stderr_peer);
+
+    let handle = ExecHandle::new(Pid::from_raw(999_003), stdin, stdout, Some(stderr)).unwrap();
+    let state = ExecutionState::new_for_test(handle, ExitSlot::settled(ExitStatus::Code(0)));
+
+    let logs = Logs::default();
+    let mut stream = logs.subscribe(stream::pending()).unwrap();
+    let reader = logs.reader(false, None).unwrap();
+    reader.follow(state, "clean-exec".into(), false, Instant::now());
+
+    let mut out_bytes = Vec::new();
+    let mut err_bytes = Vec::new();
+    let mut saw_exit = None;
+    while let Ok(Some(Ok(frame))) =
+        tokio::time::timeout(Duration::from_secs(2), stream.next()).await
+    {
+        match frame.event {
+            Some(Event::Output(o)) => match o.event {
+                Some(OutputEvent::Stdout(s)) => out_bytes.extend_from_slice(&s.data),
+                Some(OutputEvent::Stderr(s)) => err_bytes.extend_from_slice(&s.data),
+                None => {}
+            },
+            Some(Event::Exit(exit)) => {
+                saw_exit = Some(exit);
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(out_bytes, b"hello-out\n");
+    assert_eq!(err_bytes, b"hello-err\n");
+    let exit = saw_exit.expect("clean exit frame must follow EOF");
+    assert_eq!(exit.exit_code, 0);
+    assert!(!exit.output_failed);
+}
