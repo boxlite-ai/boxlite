@@ -36,7 +36,7 @@ boxlite-vmm
 | --- | --- |
 | `vm` | `Vm<H>`: validate the configuration, allocate and register RAM on host backend `H`, compose the devices through `build` and `devices::add_all`, load the boot data, and run the vCPUs until the first event; `with_backend` is the test seam |
 | `control` | `VmControl` provides runtime controls for VM status, pause, resume, export, stop, and `resize_disk` by configured ID |
-| `lifecycle` | `Lifecycle` coordinates the one-shot run, pause epochs, the control mailbox, and the shared stop latch |
+| `lifecycle` | `Lifecycle` coordinates the one-shot run, vCPU startup, pause epochs, the control mailbox, and the shared stop latch |
 | `boot` | Linux x86_64 boot: `prepare` loads the pinned ELF kernel through linux-loader, places an optional initramfs at the top of low RAM, writes the zero page, E820 map, command line and MP table, and sets up the 64-bit entry state (GDT, identity page tables, registers) |
 | `config` | `VmConfig`: CPU, RAM, kernel and initramfs, disks, optional filesystem/vsock/network, and virtio console; 1..=64 vCPUs, nonzero `u32` MiB of RAM whose layout must pass host and boot address checks, a printable-ASCII command line under 2048 bytes, and at most 8 disks |
 | `error` | VMM errors that keep the hypervisor's cause chain, including a virtio device that cannot continue |
@@ -44,7 +44,7 @@ boxlite-vmm
 | `hotplug` | `HotplugMemory` places a window after boot RAM, plugs 2 MiB blocks and maps 128 MiB slots |
 | `snapshot` | Linux x86_64 whole-VM snapshot export and cold restore, including machine state, named device snapshots, and packed boot RAM |
 | `cpu_features` | x86_64 guest-memory capability preflight, CPUID for each vCPU, and the boot MSRs |
-| `vcpu` | x86_64 vCPU workers create and configure each vCPU, hold them at a start gate, check for pause or stop before guest entry, and dispatch guest exits |
+| `vcpu` | x86_64 vCPU workers create and configure each vCPU, wait for `Lifecycle` to release them, check for pause or stop before guest entry, and dispatch guest exits |
 | `chipset` | `ChipsetBuilder`, the one registry of ranges and interrupt lines, and `Chipset`, the read-only machine it builds |
 | `bus` | `Bus`, `BusRange` and `BusDevice`, and `Buses::dispatch`, which serves the MMIO and port exits of a vCPU |
 | `virtio` | The virtio common infrastructure: the synchronous device contract (`VirtioDevice`, `DeviceSpec`, `DeviceEvent`, `ActivationContext`, `RestoreContext`, `EventRegistrar`, `Waker`, `WorkerControl`), the `VirtQueues` facade (dense preparation and validation, EVENT_IDX, exactly-once deferred completion, notification drain, the stored guest-memory view and negotiated indirect flag, and `save`/`restore` via `QueueSnapshot`), the 4 KiB virtio-mmio transport (register file, feature negotiation, queue configuration and activation, Status=0 reset, post-activation queue-write rejection, and `save_state`/`restore_state`), `mmio::add_device`, which attaches any device through that transport, the MMIO interrupt handle (`save_state`/`restore_state`), the default snapshot methods, and the virtio workers (`VirtioWorkers` over a `WorkerRuntime`; `SharedRuntime` runs every device's events on one thread) |
@@ -777,13 +777,13 @@ nothing mapped.
 
 1. It starts one scoped thread per vCPU, named `vcpuN`. On boot each thread
    sets its CPUID and boot MSRs, and vCPU 0 also sets the entry registers.
-   On restore the thread installs the saved state. Each waits at the start
-   gate until the driver allows guest entry. The driver handles pause, stop,
-   and kick retries in the event loop during setup. The last ready vCPU wakes
-   the loop, and the driver handles queued terminal events before opening the
-   gate; an initial pause reserved in `Created` keeps vCPUs parked (and
-   restored devices paused) before the first guest entry. A spawn or setup
-   failure sets the stop latch and aborts the gate.
+   On restore the thread installs the saved state. Each worker publishes its
+   kick handle and waits on the lifecycle condition variable. The driver
+   rechecks startup every 10 ms and handles pause, stop and kick retries.
+   Once setup succeeds, `Lifecycle` accepts any pending pause under the same
+   lock that releases workers to their first checkpoint. A pause reserved in
+   `Created` keeps vCPUs parked and restored devices paused. A spawn or setup
+   failure sets the stop latch and wakes the driver.
 2. Before each guest entry, the worker calls `checkpoint` and checks the stop
    latch. To park, it calls `complete_pending_io` and dispatches each
    `Ok(IoCompletion::Exit(exit))` until completion returns `Ok(IoCompletion::Done)`.
@@ -797,9 +797,10 @@ nothing mapped.
    drains pending I/O and preserves the latched outcome.
 3. `EventSender::send` sets the stop latch before it queues, so the vCPU
    that sends, such as the one whose `0xFE` reached the i8042, never enters
-   the guest again. `run` takes the first event from the `EventLoop`, aborts
-   the start gate for teardown, releases and kicks the vCPUs, and joins them
-   all before it returns. Before joining, shutdown retries kicks that fail
+   the guest again. `run` takes the first event from the `EventLoop`.
+   The driver marks the lifecycle as stopping, wakes waiting workers and
+   kicks attached vCPUs. The thread scope joins the remaining workers.
+   Shutdown retries kicks that fail
    with `WouldBlock` or `Interrupted`, including when the terminal event
    interrupts a pause. Kicking an exited vCPU is a successful no-op; other
    kick errors and panics are logged without retrying that kick.
@@ -934,9 +935,9 @@ before activation. An inactive saved fs transport is refused.
 During `vm.run()`, the driver calls `restore_before_vcpus` before starting
 the vCPU threads. Each vCPU calls `restore_state` and `notify_guest_stopped`
 on its owning thread. The event loop calls `restore_after_vcpus` when all vCPUs
-are ready at the start gate and no stop is pending. If no initial pause was
+are waiting for startup and no stop is pending. If no initial pause was
 reserved (`VmStatus::Running`), the driver then resumes the restored chipset
-devices and virtio workers before opening the start gate; if an initial pause
+devices and virtio workers before releasing the vCPUs. If an initial pause
 was reserved (`VmStatus::Pausing`), devices remain paused until `control.resume()`.
 A setup error keeps the guest from entering, and `run()` returns the error
 after joining every started vCPU and publishing `Exited`.
@@ -953,6 +954,14 @@ file under the temporary directory and requires matching free temporary disk
 space. Run `make test:integration:vmm:linux` with `VMM_KERNEL` set to a readable
 `vmlinux` for the Linux round trips, including raw and qcow2 virtio-blk and
 virtio-console, virtio-net and virtio-vsock pause/export/resume/restore E2E tests.
+
+## vCPU workers
+
+The VM run thread owns the worker slots and collects each vCPU's kick
+handle. `Lifecycle` owns the startup barrier. The VM can already report
+`Running` while a worker is configuring its vCPU, so the barrier tracks
+readiness separately. If CPU 1 fails setup, CPU 0 exits
+without entering the guest.
 
 ## Long-mode entry
 

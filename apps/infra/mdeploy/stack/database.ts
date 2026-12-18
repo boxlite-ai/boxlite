@@ -1,11 +1,6 @@
 /*
- * What the control plane needs from a managed PostgreSQL, described without
- * naming a cloud.
- *
- * The request below says what has to be true — a database of this size, backed
- * up this long, refusing deletion on a protected stage. It deliberately does
- * not say `t4g.micro`, `db-f1-micro`, Secrets Manager or Secret Manager: those
- * are answers, and each cloud answers differently.
+ * Both clouds accept the same PostgreSQL size aliases. A GCP stage can
+ * also pin a Cloud SQL tier without changing an alias used by other stages.
  *
  * What comes back is split in two. `connection` is portable — a host, a port, a
  * user, a database name — and every consumer may read it. `binding` is the part
@@ -16,12 +11,20 @@
  * stops compiling.
  */
 
-export type DatabaseSize = 'small' | 'standard' | 'medium'
+export const DATABASE_ALIASES = ['small', 'standard', 'medium'] as const
+export type DatabaseAlias = (typeof DATABASE_ALIASES)[number]
+export const CLOUD_SQL_EDITIONS = ['ENTERPRISE', 'ENTERPRISE_PLUS'] as const
+
+export const isDatabaseAlias = (size: unknown): size is DatabaseAlias =>
+  DATABASE_ALIASES.some((alias) => alias === size)
 
 export type DatabaseRequest = {
   /** The logical database inside the server. */
   name: string
-  size: DatabaseSize
+  /** A size alias on either cloud, or a literal Cloud SQL tier on GCP. */
+  size: string
+  /** GCP only. The provider defaults to Enterprise for existing stages. */
+  edition?: (typeof CLOUD_SQL_EDITIONS)[number]
   /** Survive the loss of one availability zone. Costs roughly double. */
   highlyAvailable: boolean
   backupRetentionDays: number

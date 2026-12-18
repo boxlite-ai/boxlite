@@ -53,6 +53,7 @@ describeIfDatabase('DomainService (integration, real Postgres)', () => {
   let ownsSchema = false
   let minLength = 5
   let customEnabled = false
+  let rank: number
   const subscriptions = { read: jest.fn(), refresh: jest.fn() }
 
   const configService = {
@@ -136,14 +137,19 @@ describeIfDatabase('DomainService (integration, real Postgres)', () => {
     await dataSource.query(`DELETE FROM "${schemaName}"."organization"`)
     await dataSource.query(`INSERT INTO "${schemaName}"."organization" ("id") VALUES ($1), ($2)`, [ORG, OTHER_ORG])
     tunnels = new TunnelService(dataSource.getRepository(Tunnel), memoryRedis() as never)
-    subscriptions.read.mockReset().mockResolvedValue({ status: 'unavailable', expiresAt: 0 })
-    subscriptions.refresh.mockReset().mockImplementation(() => subscriptions.read())
+    rank = 1000
+    subscriptions.read
+      .mockReset()
+      .mockImplementation(async () => ({ status: 'active', rank, expiresAt: Date.now() + 60_000 }))
+    subscriptions.refresh.mockReset().mockImplementation(async () => ({ rank, ...(await subscriptions.read()) }))
     service = new DomainService(dataSource, regionService as never, configService as never, subscriptions as never)
     preview = createPreview(tunnels)
   })
 
   it('admits only ready, subscribed custom bindings while preserving fields and targets on refusal', async () => {
     customEnabled = true
+    rank = 2000
+    subscriptions.read.mockResolvedValue({ status: 'unavailable', expiresAt: 0 })
     const box = await makeBox()
     await dataSource.getRepository(Domain).insert({ hostname: 'app.customer.com', kind: 'custom', organizationId: ORG })
     await expect(service.bind(box, 3000, 'app.customer.com')).rejects.toMatchObject({
@@ -155,13 +161,12 @@ describeIfDatabase('DomainService (integration, real Postgres)', () => {
       status: 403,
       response: { code: 'subscription_required' },
     })
-    subscriptions.read.mockResolvedValue({ status: 'active', expiresAt: Date.now() + 86_400_000 })
+    subscriptions.read.mockResolvedValue({ status: 'active', rank: 2000, expiresAt: Date.now() + 86_400_000 })
     await expect(service.bind(box, 3000, 'app.customer.com')).rejects.toMatchObject({
       status: 409,
       response: { code: 'domain_not_ready' },
     })
     await prepareReady('app.customer.com')
-    await setLimit(ORG, 0)
     const target = { type: 'box', box: box.id, port: 3000 }
     await expect(service.bind(box, 3000, 'app.customer.com')).resolves.toEqual({
       hostname: 'app.customer.com',
@@ -182,6 +187,7 @@ describeIfDatabase('DomainService (integration, real Postgres)', () => {
   })
 
   async function prepareReady(hostname: string) {
+    rank = 2000
     const settings = { enabled: true, trafficHost: 'custom.platform.com' }
     const flowConfig = {
       get: (key: string) => (key === 'customDomains' ? settings : configService.get(key)),
@@ -216,6 +222,23 @@ describeIfDatabase('DomainService (integration, real Postgres)', () => {
     return custom
   }
 
+  it('suspends a custom Box route on rank downgrade and restores the retained target', async () => {
+    customEnabled = true
+    const box = await makeBox()
+    const hostname = 'downgrade.customer.com'
+    await prepareReady(hostname)
+    const bound = await service.bind(box, 3000, hostname)
+    rank = 1999
+    expect(await service.resolve(hostname)).toBeNull()
+    await expect(service.bind(box, 4000, hostname)).rejects.toMatchObject({
+      status: 403,
+      response: { code: 'subscription_required' },
+    })
+    expect((await service.listHeld(ORG)).domains[0].target).toEqual(bound.target)
+    rank = 2000
+    expect(await service.resolve(hostname)).toEqual(bound.target)
+  })
+
   it('refreshes subscription on traffic without Dashboard activity and keeps the target across suspension', async () => {
     customEnabled = true
     const box = await makeBox()
@@ -242,7 +265,7 @@ describeIfDatabase('DomainService (integration, real Postgres)', () => {
     const [{ pid }] = await blocker.query(`SELECT pg_backend_pid() AS pid`)
     await blocker.query(`SELECT id FROM organization WHERE id = $1 FOR UPDATE`, [ORG])
     const expires = Date.now() + 1000
-    subscriptions.read.mockResolvedValue({ status: 'active', expiresAt: expires })
+    subscriptions.read.mockResolvedValue({ status: 'active', rank: 2000, expiresAt: expires })
     const pending = service.bind(box, 4000, 'expiry.customer.com').then(
       () => null,
       (error) => error,
@@ -281,12 +304,13 @@ describeIfDatabase('DomainService (integration, real Postgres)', () => {
     await service.bind(box, 3000, 'expiry.customer.com')
     subscriptions.refresh.mockImplementationOnce(async () => {
       await service.unbind(ORG, 'expiry.customer.com')
-      return { status: 'active', expiresAt: Date.now() + 60_000 }
+      return { status: 'active', rank: 2000, expiresAt: Date.now() + 60_000 }
     })
     expect(await service.resolve('expiry.customer.com')).toBeNull()
   })
 
   it('keeps legacy custom rows closed when provider configuration is disabled', async () => {
+    rank = 2000
     const box = await makeBox()
     await dataSource
       .getRepository(Domain)
@@ -320,13 +344,6 @@ describeIfDatabase('DomainService (integration, real Postgres)', () => {
 
   function publicPreviewTarget(box: Box, port: number) {
     return { boxId: box.id, port, organizationId: box.organizationId, activityExtendsLifetime: true }
-  }
-
-  function setLimit(organizationId: string, limit: number) {
-    return dataSource.query(`UPDATE "${schemaName}"."organization" SET "domain_count_limit" = $1 WHERE "id" = $2`, [
-      limit,
-      organizationId,
-    ])
   }
 
   function heldNames(
@@ -503,8 +520,30 @@ describeIfDatabase('DomainService (integration, real Postgres)', () => {
     await expect(preview.resolveDomain(`demo1.${APP_DOMAIN}`)).resolves.toEqual(publicPreviewTarget(box, 3000))
   })
 
+  it('only releases owned platform names with permission for their locked target, even after a downgrade', async () => {
+    const box = await makeBox()
+    const { hostname } = await service.claim(ORG, 'first1')
+    const both = { box: true, app: true }
+    await service.bind(box, 3000, hostname)
+    await expect(service.deleteManaged(OTHER_ORG, hostname, both)).rejects.toMatchObject({ status: 404 })
+    await expect(service.deleteManaged(ORG, hostname, { box: false, app: true })).rejects.toMatchObject({ status: 403 })
+    expect(await service.resolve(hostname)).toMatchObject({ box: box.id })
+    rank = 0
+    await expect(service.listHeld(ORG)).resolves.toMatchObject({ used: 1, limit: 0, remaining: 0 })
+    await service.deleteManaged(ORG, hostname, both)
+    expect(await service.resolve(hostname)).toBeNull()
+    await expect(service.deleteManaged(ORG, hostname, both)).rejects.toMatchObject({ status: 404 })
+    rank = 1000
+    await expect(service.listHeld(ORG)).resolves.toMatchObject({ remaining: 1 })
+    await service.claim(OTHER_ORG, 'first1')
+    await service.deleteManaged(OTHER_ORG, hostname, { app: true, box: false })
+    await dataSource.getRepository(Domain).insert({ hostname, kind: 'custom', organizationId: ORG })
+    await expect(service.deleteManaged(ORG, hostname, both)).rejects.toMatchObject({ status: 404 })
+    await expect(service.owned(ORG, hostname)).resolves.toHaveProperty('hostname', hostname)
+  })
+
   it('routes several names to one port', async () => {
-    await setLimit(ORG, 2)
+    rank = 2000
     const box = await makeBox()
     await tunnels.prepare(box.id, 3000)
 
@@ -637,7 +676,7 @@ describeIfDatabase('DomainService (integration, real Postgres)', () => {
     await expect(service.bind(box, 3000, `ab.${APP_DOMAIN}`)).resolves.toMatchObject({
       url: `https://ab.${APP_DOMAIN}`,
     })
-    await setLimit(ORG, 2)
+    rank = 2000
     await expect(service.claim(ORG, 'cd')).rejects.toMatchObject({
       status: 400,
       response: { code: SUBDOMAIN_TOO_SHORT_CODE },
@@ -645,24 +684,27 @@ describeIfDatabase('DomainService (integration, real Postgres)', () => {
   })
 
   it('admits only as many new names as the allowance, under concurrent claims', async () => {
-    await setLimit(ORG, 2)
+    rank = 2000
 
     const outcomes = await Promise.allSettled([
       service.claim(ORG, 'name-one'),
       service.claim(ORG, 'name-two'),
       service.claim(ORG, 'name-three'),
+      service.claim(ORG, 'name-four'),
+      service.claim(ORG, 'name-five'),
+      service.claim(ORG, 'name-six'),
     ])
 
     const fulfilled = outcomes.filter((outcome) => outcome.status === 'fulfilled')
     const rejected = outcomes.filter((outcome) => outcome.status === 'rejected') as PromiseRejectedResult[]
-    expect(fulfilled).toHaveLength(2)
+    expect(fulfilled).toHaveLength(5)
     expect(rejected).toHaveLength(1)
     expect(rejected[0].reason).toMatchObject({ response: { code: DOMAIN_COUNT_LIMIT_CODE } })
-    expect(await heldNames(ORG)).toHaveLength(2)
+    expect(await heldNames(ORG)).toHaveLength(5)
   })
 
   it('custom allowance: excludes custom rows when concurrent platform names consume the last slot', async () => {
-    await setLimit(ORG, 1)
+    rank = 1000
     await dataSource.getRepository(Domain).insert({
       hostname: 'app.customer.example',
       kind: 'custom',
@@ -679,7 +721,7 @@ describeIfDatabase('DomainService (integration, real Postgres)', () => {
   })
 
   it.each([0, 1])('custom allowance: keeps custom rows in the list with platform limit %i', async (limit) => {
-    await setLimit(ORG, limit)
+    rank = limit * 1000
     if (limit > 0) await service.claim(ORG, 'first-name')
     await dataSource.getRepository(Domain).insert([
       { hostname: 'app.customer.example', kind: 'custom', organizationId: ORG },
@@ -726,7 +768,7 @@ describeIfDatabase('DomainService (integration, real Postgres)', () => {
   })
 
   it('domain retention: a destroy event keeps every target until explicit unbind', async () => {
-    await setLimit(ORG, 2)
+    rank = 2000
     const box = await makeBox()
     await tunnels.prepare(box.id, 3000)
     await service.claim(box.organizationId, 'name-one')
@@ -767,7 +809,7 @@ describeIfDatabase('DomainService (integration, real Postgres)', () => {
       { hostname: `name-one.${APP_DOMAIN}`, box_id: null, port: null },
       { hostname: `name-two.${APP_DOMAIN}`, box_id: box.id, port: 8080 },
     ])
-    expect(await service.listHeld(ORG)).toMatchObject({ used: 2, remaining: 0 })
+    expect(await service.listHeld(ORG)).toMatchObject({ used: 2, limit: 5, remaining: 3 })
   })
 
   it('domain retention: deleting the Box row keeps its target until explicit rebind', async () => {

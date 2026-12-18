@@ -7,28 +7,24 @@
 //! Each table has queryable columns for filtering + JSON blob for full struct.
 
 pub(crate) mod mounts;
+pub(crate) mod outbound;
 
 use chrono::Utc;
-use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 #[cfg(any(test, feature = "test-support"))]
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
 use std::time::Duration;
-use tokio::time::{Instant, sleep_until};
 
 use crate::BaseDiskID;
-use crate::litebox::box_impl::outbound::{MAX_OUTBOUND_RECORDS, OutboundControl};
 use crate::litebox::config::BoxConfig;
 use crate::runtime::id::BoxID;
 use crate::runtime::types::BoxState;
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 
 use super::{Database, db_err};
-
-const OUTBOUND_WRITE_BUDGET: Duration = Duration::from_millis(100);
-const OUTBOUND_WRITE_BACKOFF: Duration = Duration::from_millis(5);
 
 /// Box storage wrapping Database.
 ///
@@ -37,6 +33,10 @@ const OUTBOUND_WRITE_BACKOFF: Duration = Duration::from_millis(5);
 #[derive(Clone)]
 pub struct BoxStore {
     db: Database,
+    #[cfg(test)]
+    pub(crate) hide_outbound_result: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(test)]
+    pub(crate) before_outbound_read: Arc<parking_lot::Mutex<Option<outbound::ReadProbe>>>,
     #[cfg(any(test, feature = "test-support"))]
     config_reads: Arc<AtomicUsize>,
     #[cfg(any(test, feature = "test-support"))]
@@ -48,6 +48,10 @@ impl BoxStore {
     pub fn new(db: Database) -> Self {
         Self {
             db,
+            #[cfg(test)]
+            hide_outbound_result: Default::default(),
+            #[cfg(test)]
+            before_outbound_read: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
             config_reads: Arc::new(AtomicUsize::new(0)),
             #[cfg(any(test, feature = "test-support"))]
@@ -185,9 +189,10 @@ impl BoxStore {
 
         let rows_affected = db_err!(conn.execute(
             "UPDATE box_state SET status = ?1, pid = ?2, \
-             json = json_set(?3, \
+             json = json_set( \
+                 CASE WHEN json_type(json, '$.outbound_control') IS NULL THEN ?3 \
+                      ELSE json_set(?3, '$.outbound_control', json -> '$.outbound_control') END, \
                  '$.outbound_policy', json_extract(json, '$.outbound_policy'), \
-                 '$.outbound_control', json_extract(json, '$.outbound_control'), \
                  '$.disk_size_gb', json_extract(json, '$.disk_size_gb'), \
                  '$.mounts', coalesce(json(?5), json(coalesce(json_extract(json, '$.mounts'), '{}')))) \
              WHERE id = ?4",
@@ -199,25 +204,6 @@ impl BoxStore {
             return Err(BoxliteError::NotFound(box_id.to_string()));
         }
 
-        Ok(())
-    }
-
-    /// Policy updates must survive lifecycle writes from older handles.
-    pub fn update_outbound(
-        &self,
-        box_id: &str,
-        policy: &crate::runtime::options::OutboundNetworkConfig,
-    ) -> BoxliteResult<()> {
-        let body = serde_json::to_string(policy)
-            .map_err(|error| BoxliteError::Database(error.to_string()))?;
-        let conn = db_err!(self.outbound_writer())?;
-        let changed = db_err!(conn.execute(
-            "UPDATE box_state SET json = json_set(json, '$.outbound_policy', json(?1)) WHERE id = ?2",
-            params![body, box_id],
-        ))?;
-        if changed == 0 {
-            return Err(BoxliteError::NotFound(box_id.into()));
-        }
         Ok(())
     }
 
@@ -239,108 +225,6 @@ impl BoxStore {
     // ========================================================================
     // Combined operations
     // ========================================================================
-
-    pub(crate) fn outbound_control(&self, box_id: &str) -> BoxliteResult<Option<OutboundControl>> {
-        let body: Option<String> =
-            db_err!(self.db.conn().query_row(
-            "SELECT json_extract(json, '$.outbound_control') FROM box_state WHERE id = ?1",
-            params![box_id], |row| row.get(0),
-        ).optional())?
-            .ok_or_else(|| BoxliteError::NotFound(box_id.into()))?;
-        body.map(|body| {
-            let control: OutboundControl = serde_json::from_str(&body).map_err(|e| {
-                BoxliteError::Database(format!("invalid outbound control for {box_id}: {e}"))
-            })?;
-            validate_outbound_control(box_id, control)
-        })
-        .transpose()
-    }
-
-    /// Read policy, lifecycle identity and control metadata from one row version.
-    pub(crate) fn outbound_state(
-        &self,
-        box_id: &str,
-    ) -> BoxliteResult<(BoxState, Option<OutboundControl>)> {
-        #[derive(serde::Deserialize)]
-        struct Stored {
-            #[serde(flatten)]
-            state: BoxState,
-            #[serde(default)]
-            outbound_control: Option<OutboundControl>,
-        }
-        let conn = db_err!(
-            self.db
-                .open_separate(OpenFlags::SQLITE_OPEN_READ_ONLY, Duration::from_millis(100))
-        )?;
-        let body: String = db_err!(
-            conn.query_row(
-                "SELECT json FROM box_state WHERE id = ?1",
-                params![box_id],
-                |row| row.get(0),
-            )
-            .optional()
-        )?
-        .ok_or_else(|| BoxliteError::NotFound(box_id.into()))?;
-        let stored: Stored = serde_json::from_str(&body).map_err(|e| {
-            BoxliteError::Database(format!("invalid outbound state for {box_id}: {e}"))
-        })?;
-        let control = stored
-            .outbound_control
-            .map(|value| validate_outbound_control(box_id, value))
-            .transpose()?;
-        Ok((stored.state, control))
-    }
-
-    pub(crate) async fn save_outbound_control(
-        &self,
-        box_id: &str,
-        control: Option<&OutboundControl>,
-        policy: Option<&crate::runtime::options::OutboundNetworkConfig>,
-    ) -> BoxliteResult<()> {
-        let control =
-            serde_json::to_string(&control).map_err(|e| BoxliteError::Database(e.to_string()))?;
-        let policy = policy
-            .map(serde_json::to_string)
-            .transpose()
-            .map_err(|e| BoxliteError::Database(e.to_string()))?;
-        let deadline = Instant::now() + OUTBOUND_WRITE_BUDGET;
-        let changed = loop {
-            let result = self.outbound_writer().and_then(|conn| {
-                conn.execute(
-                    "UPDATE box_state SET json = json_set(\
-                     CASE WHEN ?1 IS NULL THEN json ELSE json_set(json, '$.outbound_policy', json(?1)) END, \
-                     '$.outbound_control', json(?2)) WHERE id = ?3",
-                    params![policy, control, box_id],
-                )
-            });
-            match result {
-                Ok(changed) => break changed,
-                Err(error) => {
-                    if error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) {
-                        sleep_until((Instant::now() + OUTBOUND_WRITE_BACKOFF).min(deadline)).await;
-                        if Instant::now() < deadline {
-                            continue;
-                        }
-                    }
-                    return Err(BoxliteError::Database(error.to_string()));
-                }
-            }
-        };
-        if changed == 0 {
-            return Err(BoxliteError::NotFound(box_id.into()));
-        }
-        Ok(())
-    }
-
-    fn outbound_writer(&self) -> rusqlite::Result<Connection> {
-        // Keep the SQLite statement within Box admission without waiting for a
-        // competing writer on the caller's executor thread.
-        let conn = self
-            .db
-            .open_separate(OpenFlags::SQLITE_OPEN_READ_WRITE, Duration::ZERO)?;
-        conn.execute_batch("PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;")?;
-        Ok(conn)
-    }
 
     /// Save both config and initial state atomically.
     ///
@@ -564,35 +448,6 @@ impl BoxStore {
 
         Ok(reset_ids)
     }
-}
-
-fn validate_outbound_control(
-    box_id: &str,
-    control: OutboundControl,
-) -> BoxliteResult<OutboundControl> {
-    if control.attempts().count() > MAX_OUTBOUND_RECORDS
-        || (control.pending.is_none() && !control.earlier.is_empty())
-        || control.attempts().filter(|attempt| attempt.fence).count() > 1
-    {
-        return Err(BoxliteError::Database(format!(
-            "invalid outbound control history for {box_id}"
-        )));
-    }
-    let mut revisions = std::collections::HashSet::new();
-    for pending in control.attempts() {
-        if !revisions.insert(pending.candidate.revision.as_str()) {
-            return Err(BoxliteError::Database(format!(
-                "duplicate outbound candidate revision for {box_id}"
-            )));
-        }
-        crate::net::OutboundReplacement::new(pending.expected.clone(), pending.candidate.clone())
-            .map_err(|e| {
-            BoxliteError::Database(format!(
-                "invalid pending outbound control for {box_id}: {e}"
-            ))
-        })?;
-    }
-    Ok(control)
 }
 
 /// Get system boot ID (unique per boot).
@@ -853,7 +708,7 @@ mod tests {
             mode: NetworkMode::Enabled,
             allow_net: vec!["example.com".into()],
         };
-        store.update_outbound(TEST_ID_1, &policy).unwrap();
+        store.save_policy(TEST_ID_1, &policy, None).unwrap();
         store
             .db
             .conn()

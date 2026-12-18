@@ -87,15 +87,18 @@ func privateAuthProxyWithMembers(t *testing.T, members map[string]bool) (*Proxy,
 			if r.Header.Get("X-Forwarded-For") == "" {
 				t.Error("visitor IP missing from platform credential check")
 			}
-			if r.Header.Get("Authorization") == "Bearer invalid" {
+			switch r.Header.Get("Authorization") {
+			case "Bearer owner-key":
+				_, _ = w.Write([]byte("true"))
+			case "Bearer invalid":
 				apiFailure(w, 401, "unauthenticated", "invalid credential")
-				return
-			}
-			if r.Header.Get("Authorization") != "Bearer owner-key" {
+			case "Bearer forbidden":
+				apiFailure(w, 403, "permission_denied", "access denied")
+			case "Bearer malformed":
+				apiFailure(w, 400, "invalid_argument", "bad request")
+			default:
 				apiFailure(w, 404, "not_found", "box not found")
-				return
 			}
-			_, _ = w.Write([]byte("true"))
 			return
 		}
 		if r.Method != http.MethodPost || !strings.HasSuffix(r.URL.Path, "/tunnels/3000/access") {
@@ -205,6 +208,29 @@ func TestPrivateTunnelSessionScopeRenewalAndRevocation(t *testing.T) {
 	grant.Generation = 0
 	if err := p.authorizeTunnel(httptest.NewRecorder(), request(), grant.BoxID, grant.Port); err == nil || err.StatusCode != 404 {
 		t.Fatalf("revoked tunnel accepted: %v", err)
+	}
+}
+
+func TestPrivateTunnelPreservesCredentialRefusalsOnRetry(t *testing.T) {
+	p, grant := privateAuthProxy(t)
+	for _, tc := range []struct {
+		key    string
+		status int
+		code   string
+	}{
+		{"foreign", 404, "not_found"},
+		{"invalid", 401, "unauthenticated"},
+		{"forbidden", 403, "permission_denied"},
+		{"malformed", 400, "invalid_argument"},
+	} {
+		for attempt := 1; attempt <= 2; attempt++ {
+			request := httptest.NewRequest(http.MethodGet, privateTestURL, nil)
+			request.Header.Set(platformAuthorizationHeader, "Bearer "+tc.key)
+			err := p.authorizeTunnel(httptest.NewRecorder(), request, grant.BoxID, grant.Port)
+			if err == nil || err.StatusCode != tc.status || err.Code != tc.code {
+				t.Errorf("%s attempt %d: got %#v, want %d %s", tc.key, attempt, err, tc.status, tc.code)
+			}
+		}
 	}
 }
 

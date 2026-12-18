@@ -13,6 +13,10 @@ import (
 
 // BoxliteSetOutboundNetwork handles a complete replacement, never a patch.
 func BoxliteSetOutboundNetwork(ctx *gin.Context) {
+	if len(ctx.Request.Header.Values("If-Match")) != 0 || len(ctx.Request.Header.Values("X-Boxlite-Outbound-Revision")) != 0 {
+		respondError(ctx, http.StatusBadRequest, "conditional outbound updates are unsupported", "InvalidArgumentError", "invalid_argument")
+		return
+	}
 	var policy dto.OutboundNetworkPolicy
 	decoder := json.NewDecoder(http.MaxBytesReader(ctx.Writer, ctx.Request.Body, 64<<10))
 	decoder.DisallowUnknownFields()

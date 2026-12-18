@@ -263,6 +263,7 @@ impl KickAttempts {
 #[derive(Clone)]
 enum PauseFault {
     CompleteIo(mpsc::Sender<()>),
+    HandlePanic,
     SplitIo {
         gate: Arc<ExitGate>,
         end: CompletionEnd,
@@ -414,6 +415,7 @@ impl VcpuHandle for FaultyKick {
                 });
             }
             PauseFault::CompleteIo(_)
+            | PauseFault::HandlePanic
             | PauseFault::SplitIo { .. }
             | PauseFault::TerminalKick { .. }
             | PauseFault::GatedKickError { .. } => {}
@@ -485,6 +487,10 @@ impl Vcpu for FailingCpu {
     }
 
     fn handle(&self) -> Self::Handle {
+        assert!(
+            self.id != 1 || !matches!(self.fault, PauseFault::HandlePanic),
+            "injected startup handle failure"
+        );
         if self.id == 0
             && let PauseFault::Startup { handle_ready, .. } = &self.fault
         {
@@ -520,6 +526,27 @@ impl X86Vcpu for FailingCpu {
     fn set_boot_registers(&mut self, regs: &X86BootRegisters) -> boxlite_hypervisor::Result<()> {
         self.vcpu.set_boot_registers(regs)
     }
+}
+
+#[test]
+fn a_startup_handle_panic_stops_boot_without_guest_entry() {
+    let backend = MockVm::new();
+    let entries = backend.entries();
+    let mut vm = faulty_vm(backend, 2, PauseFault::HandlePanic);
+    let control = vm.control();
+    let (send_exit, finished) = mpsc::channel();
+    let runner = thread::spawn(move || send_exit.send(vm.run()));
+
+    let exit = finished.recv_timeout(WAIT);
+    if exit.is_err() {
+        control.stop();
+    }
+    let _ = runner.join();
+    assert!(
+        matches!(exit, Ok(Err(Error::VcpuPanicked { vcpu: 1 }))),
+        "{exit:?}"
+    );
+    assert!(entries.lock().unwrap().is_empty());
 }
 
 #[test]

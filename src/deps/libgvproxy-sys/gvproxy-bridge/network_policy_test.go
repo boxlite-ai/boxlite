@@ -25,6 +25,30 @@ func replacePolicy(t *testing.T, tap *guestTap, body string, wantStatus int) {
 	}
 }
 
+func TestOutboundPolicyRejectsConditionalHeaders(t *testing.T) {
+	for _, key := range []string{"If-Match", "X-Boxlite-Outbound-Revision"} {
+		for _, values := range [][]string{{""}, {"*"}, {"old"}, {"old", "new"}} {
+			t.Run(key+"/"+strings.Join(values, ","), func(t *testing.T) {
+				tap := startNetwork(t, []string{"initial.example.org"})
+				req := httptest.NewRequest(http.MethodPut, "/network/outbound", strings.NewReader(`{"mode":"disabled"}`))
+				for _, value := range values {
+					req.Header.Add(key, value)
+				}
+				w := httptest.NewRecorder()
+				tap.policy.ServeHTTP(w, req)
+				if w.Code != http.StatusBadRequest {
+					t.Errorf("conditional replacement returned %d", w.Code)
+				}
+				get := httptest.NewRecorder()
+				tap.policy.ServeHTTP(get, httptest.NewRequest(http.MethodGet, "/network/outbound", nil))
+				if get.Code != http.StatusOK || !strings.Contains(get.Body.String(), "initial.example.org") {
+					t.Errorf("policy changed: %s", get.Body)
+				}
+			})
+		}
+	}
+}
+
 func TestOutboundPolicySharedContract(t *testing.T) {
 	data, err := os.ReadFile(filepath.Join("..", "..", "..", "..", "tests", "fixtures", "outbound", "contract-v1.json"))
 	if err != nil {

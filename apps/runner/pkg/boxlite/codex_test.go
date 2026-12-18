@@ -82,9 +82,8 @@ func TestCodexMountAndPreparation(t *testing.T) {
 	must(os.MkdirAll(release, 0o755))
 	must(os.Symlink(release, filepath.Join(dir, "current")))
 	check(false)
-	for _, name := range []string{"codex", "LICENSE", "common.sh", "setup.sh", "start.sh"} {
-		must(os.WriteFile(filepath.Join(release, name), []byte("fixture"), 0o555))
-	}
+	writeAgentFixture(t, release, codexFiles...)
+	must(os.Remove(filepath.Join(release, "NOTICE")))
 	check(false) // A release must include both distribution notices.
 	must(os.WriteFile(filepath.Join(release, "NOTICE"), []byte("fixture"), 0o444))
 	check(true)
@@ -152,7 +151,7 @@ func TestCodexRejectsUntrustedReleasePaths(t *testing.T) {
 	dir := filepath.Join(root, codexTarget)
 	valid := filepath.Join(dir, codexRelease+"-"+strings.Repeat("a", 64))
 	for _, path := range []string{valid, valid[:len(valid)-1], valid[:len(valid)-1] + "z", filepath.Join(root, "other")} {
-		writeAgentFixture(t, path, "codex", "NOTICE", "LICENSE", "common.sh", "setup.sh", "start.sh")
+		writeAgentFixture(t, path, codexFiles...)
 		if got := codexReady(root, owner, path); got != (path == valid) {
 			t.Fatalf("unexpected readiness for %q: %v", path, got)
 		}
@@ -171,6 +170,9 @@ func writeAgentFixture(t *testing.T, release string, files ...string) {
 		t.Fatal(err)
 	}
 	for _, name := range files {
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(release, name)), 0o755); err != nil {
+			t.Fatal(err)
+		}
 		if err := os.WriteFile(filepath.Join(release, name), nil, 0o555); err != nil {
 			t.Fatal(err)
 		}
@@ -183,7 +185,7 @@ func TestAgentMountPlanRejectsConflictsBeforeRuntimeLookup(t *testing.T) {
 	for _, target := range []string{codexTarget, openCodeTarget} {
 		dir := filepath.Join(root, target)
 		release := filepath.Join(dir, codexRelease+"-"+strings.Repeat("c", 64))
-		files := []string{"codex", "NOTICE", "LICENSE", "common.sh", "setup.sh", "start.sh"}
+		files := codexFiles
 		if target == openCodeTarget {
 			release = filepath.Join(dir, "2.2.2", "linux-amd64")
 			files = []string{"opencode", "LICENSE", "common.sh", "setup.sh", "start.sh"}
@@ -213,5 +215,57 @@ func TestCodexSetupExecFailureStopsStartup(t *testing.T) {
 	}}
 	if err := ensureCodexService(t.Context(), box); !errors.Is(err, failure) || !strings.Contains(err.Error(), "setup") {
 		t.Fatalf("lost setup error: %v", err)
+	}
+}
+
+func TestCodexPackageSnapshot(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, codexTarget)
+	release := filepath.Join(dir, codexRelease+"-"+strings.Repeat("a", 64))
+	paths := []string{"bin/codex", "bin/codex-code-mode-host", "bin/codex-exec-server", "codex-path/rg", "codex-resources/bwrap", "codex-package.json"}
+	writeAgentFixture(t, release, codexFiles...)
+	if err := os.Symlink(release, filepath.Join(dir, "current")); err != nil {
+		t.Fatal(err)
+	}
+	c := &Client{testAgentRoot: root}
+	plan, err := c.planAgentMounts(nil)
+	if err != nil || plan.codex != release {
+		t.Fatalf("package not mounted: %+v, %v", plan, err)
+	}
+	for _, name := range paths {
+		if _, err := os.Stat(filepath.Join(plan.bundle, "codex", name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{"bin/codex-exec-server", "codex-path/rg", "codex-resources/bwrap"} {
+		path := filepath.Join(release, name)
+		if err := os.Chmod(path, 0o444); err != nil {
+			t.Fatal(err)
+		}
+		if got := currentCodexRelease(root, uint32(os.Getuid())); got != "" {
+			t.Fatalf("accepted non-executable %s", name)
+		}
+		if err := os.Chmod(path, 0o555); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(t.TempDir(), filepath.Join(plan.bundle, "codex", "bin", "extra")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.planAgentMounts(nil); err == nil {
+		t.Fatal("accepted unexpected nested entry")
+	}
+}
+
+func TestStandaloneCodexReceipt(t *testing.T) {
+	root := t.TempDir()
+	release := filepath.Join(root, codexTarget, codexRelease+"-"+strings.Repeat("b", 64))
+	writeAgentFixture(t, release, "codex", "LICENSE", "NOTICE", "common.sh", "setup.sh", "start.sh")
+	if err := recordCodexMount(root, "saved", release); err != nil {
+		t.Fatal(err)
+	}
+	owner := uint32(os.Getuid())
+	if !hasCodexReceipt(root, owner, "saved") || codexReady(root, owner, release) {
+		t.Fatal("standalone release should be usable only through its saved receipt")
 	}
 }

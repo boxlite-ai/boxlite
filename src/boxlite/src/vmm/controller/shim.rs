@@ -9,7 +9,8 @@ use std::{
 use crate::{
     BoxID,
     runtime::layout::{BoxFilesystemLayout, FilesystemLayout},
-    vmm::{InstanceSpec, VmmKind},
+    util::{PidFileReader, PidRecord, ProcessMonitor},
+    vmm::{InstanceSpec, VmHandle, VmIdentity, VmmKind, VmmResult},
 };
 
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
@@ -86,17 +87,38 @@ impl ShimHandler {
         }
     }
 
+    pub(in crate::vmm) fn stop_run(
+        &mut self,
+        run: &VmIdentity,
+        timeout: Duration,
+    ) -> BoxliteResult<()> {
+        if self.stopped {
+            return Ok(());
+        }
+        let reader = PidFileReader::at(run.layout.pid_file_path());
+        let check_record = || {
+            if reader.read()? != run.process {
+                return Err(BoxliteError::InvalidState("shim identity changed".into()));
+            }
+            Ok(())
+        };
+        check_record()?;
+        self.graceful_stop(run.process.start_time, timeout)?;
+        check_record()?;
+        crate::jailer::reap_box(&self.box_id);
+        self.stopped = true;
+        Ok(())
+    }
+
     /// Graceful shutdown of the recorded process: SIGTERM, wait, then SIGKILL.
     ///
     /// Signals only `self.pid` (the outer launcher). The full process-tree
     /// sweep happens in `stop()` after this returns — see the comment there for
     /// why the order matters (libkrun must flush before the hard cgroup kill).
-    fn graceful_stop(&mut self) -> BoxliteResult<()> {
+    fn graceful_stop(&mut self, start_time: Option<u64>, timeout: Duration) -> BoxliteResult<()> {
         // Graceful shutdown: SIGTERM first, wait, then SIGKILL if needed.
         // This gives libkrun time to flush its virtio-blk buffers to disk,
         // preventing qcow2 corruption.
-        let timeout = Duration::from_secs(2);
-
         if self.stopped {
             return Ok(());
         }
@@ -123,8 +145,20 @@ impl ShimHandler {
                 .ok_or_else(|| {
                     BoxliteError::InvalidArgument(format!("invalid shim PID {}", self.pid))
                 })?;
-            let monitor = crate::util::ProcessMonitor::new(self.pid);
+            let monitor = ProcessMonitor::from_record(PidRecord {
+                pid: self.pid,
+                start_time,
+            });
             for signal in [libc::SIGTERM, libc::SIGKILL] {
+                if let Some(expected) = start_time {
+                    match crate::util::process_start_time(self.pid) {
+                        Some(actual) if actual == expected => {}
+                        None if !monitor.is_alive() => return Ok(()),
+                        _ => {
+                            return Err(BoxliteError::InvalidState("shim identity changed".into()));
+                        }
+                    }
+                }
                 if unsafe { libc::kill(pid, signal) } < 0 {
                     let error = std::io::Error::last_os_error();
                     if error.raw_os_error() != Some(libc::ESRCH) {
@@ -133,7 +167,11 @@ impl ShimHandler {
                 }
                 let deadline = Instant::now() + timeout;
                 loop {
-                    if monitor.try_reap_or_gone()? {
+                    let exited = match start_time {
+                        Some(_) => monitor.try_wait().is_some(),
+                        None => monitor.try_reap_or_gone()?,
+                    };
+                    if exited {
                         return Ok(());
                     }
                     if Instant::now() >= deadline {
@@ -185,7 +223,7 @@ impl VmmHandlerTrait for ShimHandler {
         // by id — *after* graceful shutdown, so libkrun can flush its virtio-blk
         // buffers first (a cgroup kill is a hard kill; reaping mid-flush risks
         // qcow2 corruption). Best-effort and idempotent.
-        let result = self.graceful_stop();
+        let result = self.graceful_stop(None, Duration::from_secs(2));
         self.stopped = result.is_ok();
         crate::jailer::reap_box(&self.box_id);
         result
@@ -263,7 +301,6 @@ pub struct ShimController {
     options: crate::runtime::options::BoxOptions,
     /// Box filesystem layout (provides paths for stderr, sockets, etc.)
     layout: BoxFilesystemLayout,
-    outbound_revision: Option<crate::net::OutboundRevision>,
 }
 
 impl ShimController {
@@ -300,35 +337,8 @@ impl ShimController {
             box_id,
             options,
             layout,
-            outbound_revision: None,
         })
     }
-
-    pub(crate) fn with_outbound_revision(
-        mut self,
-        revision: Option<crate::net::OutboundRevision>,
-    ) -> Self {
-        self.outbound_revision = revision;
-        self
-    }
-}
-
-fn serialize_shim_config(
-    config: &InstanceSpec,
-    revision: Option<&crate::net::OutboundRevision>,
-) -> BoxliteResult<String> {
-    #[derive(serde::Serialize)]
-    struct Launch<'a> {
-        #[serde(flatten)]
-        config: &'a InstanceSpec,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        outbound_revision: Option<&'a crate::net::OutboundRevision>,
-    }
-    serde_json::to_string(&Launch {
-        config,
-        outbound_revision: revision,
-    })
-    .map_err(|e| BoxliteError::Engine(format!("Failed to serialize shim config: {e}")))
 }
 
 fn build_serializable_config(
@@ -345,6 +355,7 @@ fn build_serializable_config(
         nested_virtualization: config.nested_virtualization,
         cpus: config.cpus,
         memory_mib: config.memory_mib,
+        hotplug_mib: config.hotplug_mib,
         kernel: config.kernel.clone(),
         fs_shares: config.fs_shares.clone(),
         volume_access: Vec::new(),
@@ -377,9 +388,42 @@ fn collect_extra_ro_paths(config: &InstanceSpec) -> Vec<PathBuf> {
     paths
 }
 
+impl VmHandle {
+    /// A successful spawn does not imply guest readiness.
+    pub async fn start(ctx: &ShimController, spec: InstanceSpec) -> VmmResult<Self> {
+        if spec.box_id != ctx.box_id.as_str() || spec.engine != ctx.engine_type {
+            return Err(BoxliteError::InvalidArgument("invalid instance identity".into()).into());
+        }
+        spec.validate_capabilities()?;
+        let mut handler = ctx.spawn(&spec).await?;
+        let pid = handler.pid();
+        let identity = VmIdentity {
+            box_id: ctx.box_id.clone(),
+            layout: ctx.layout.clone(),
+            engine: spec.engine,
+            process: PidRecord {
+                pid,
+                start_time: crate::util::process_start_time(pid),
+            },
+        };
+        if let Err(error) = identity.verify() {
+            tokio::task::spawn_blocking(move || handler.stop()).await??;
+            return Err(error.into());
+        }
+        tracing::debug!(pid, "VmHandle started shim");
+        Ok(Self::new(identity, handler))
+    }
+}
+
 #[async_trait::async_trait]
 impl VmmController for ShimController {
     async fn start(&mut self, config: &InstanceSpec) -> BoxliteResult<Box<dyn VmmHandlerTrait>> {
+        Ok(Box::new(self.spawn(config).await?))
+    }
+}
+
+impl ShimController {
+    async fn spawn(&self, config: &InstanceSpec) -> BoxliteResult<ShimHandler> {
         if config.checkpoint_restore.is_some() {
             self.engine_type
                 .validate_memory_checkpoint("restore", config.nested_virtualization)?;
@@ -412,8 +456,8 @@ impl VmmController for ShimController {
         );
 
         // Serialize the config for passing to subprocess
-        let config_json =
-            serialize_shim_config(&serializable_config, self.outbound_revision.as_ref())?;
+        let config_json = serde_json::to_string(&serializable_config)
+            .map_err(|e| BoxliteError::Engine(format!("Failed to serialize config: {}", e)))?;
 
         // Clean up stale socket file if it exists (defense in depth)
         // Only relevant for Unix sockets
@@ -489,15 +533,9 @@ impl VmmController for ShimController {
             "VM subprocess started successfully"
         );
 
-        // Note: Child is dropped here, but process continues running
-        // Handler manages it by PID
-        Ok(Box::new(handler))
+        Ok(handler)
     }
 }
-
-#[cfg(test)]
-#[path = "tests/outbound_bootstrap.rs"]
-mod outbound_bootstrap_tests;
 
 #[cfg(test)]
 mod tests {

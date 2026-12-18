@@ -16,13 +16,13 @@ async fn prepare(sandbox: &LiteBox, hosted: bool) {
 set -eu
 umask 077
 if [ "$1" = hosted ]; then
-  test -x /opt/boxlite/agents/codex/codex || { echo "managed Codex executable missing" >&2; exit 41; }
+  test -x /opt/boxlite/agents/codex/bin/codex || { echo "managed Codex executable missing" >&2; exit 41; }
   if touch /opt/boxlite/agents/codex/write-test 2>/dev/null; then
     echo "managed Codex release writable" >&2
     exit 42
   fi
   if [ -f "$CODEX_HOME/boxlite.pid" ]; then
-    test "$(readlink "/proc/$(cat "$CODEX_HOME/boxlite.pid")/exe" || :)" != /opt/boxlite/agents/codex/codex
+    test "$(readlink "/proc/$(cat "$CODEX_HOME/boxlite.pid")/exe" || :)" != /opt/boxlite/agents/codex/bin/codex
   fi
 else
   test "$(/opt/test/codex --version)" = 'codex-cli 0.177.4'

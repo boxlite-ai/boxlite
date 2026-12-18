@@ -106,7 +106,7 @@ decode this field as an integer and reject them.
 
 ## Managed OpenCode
 
-On [provisioned Runners](../infra/docs/runners.md#managed-opencode-on-gcp-dev),
+On [provisioned Runners](../infra/docs/runners.md#managed-opencode-on-gcp),
 creation reserves `/opt/boxlite/agents` for one read-only bind. The Runner
 hard-links the approved files of each available release into a private staging
 directory on the same filesystem, then publishes it by atomic rename under
@@ -114,7 +114,7 @@ directory on the same filesystem, then publishes it by atomic rename under
 exported. Each Box sees the CLIs and scripts under `opencode/` and `codex/`.
 A concurrent creator verifies the published file identities before reuse.
 Replace release files atomically. In-place writes also change hard links.
-Overlapping user volumes and incomplete installs fail creation. A host without
+Overlapping user volumes and unsafe published OpenCode paths fail creation. A missing selector during initial installation leaves that agent unavailable. A host without
 the installation directory keeps the SDK's image CLI behavior.
 
 The hosted routes call SDK Create and Get directly for OpenCode. Its Rust
@@ -122,9 +122,9 @@ adapter checks the service and starts it as needed.
 
 ## Managed Codex
 
-GCP dev stages the pinned Linux amd64 release from
+GCP dev and prod stage the pinned Linux amd64 release from
 `apps/infra/mdeploy/runner-codex/codex.json`. The OS policy verifies the
-archive, executable, scripts and notices before publishing the release.
+archive, package tree, executable, scripts and notices before publishing the release. The Runner allows only the paths in `pkg/boxlite/codex-package.txt` and its launch files and notices. Regenerate the package list from regular members of the verified archive on upgrades.
 The shared mount exposes Codex at `/opt/boxlite/agents/codex`
 read-only for ordinary and privileged Boxes. It records the native Box ID
 outside the bind only on fresh creation. Adopting an existing Box cannot
@@ -756,6 +756,11 @@ a feature.
 | --- | --- | --- | --- |
 | `PUT` | `/v1/boxes/:boxId/files?path=<dest>&overwrite=false` | `BoxliteFileUpload` | Stream tar through Go/C to guest extraction |
 | `GET` | `/v1/boxes/:boxId/files?path=<src>` | `BoxliteFileDownload` | Stream guest tar as `application/x-tar` |
+| `POST` | `/v1/boxes/:boxId/file-uploads` | `FileUploadSessions` | Create a chunked upload session for a running box |
+| `GET` | `/v1/boxes/:boxId/file-uploads/:uploadId` | `FileUploadSessions` | Query session offset, state, and terminal error |
+| `PATCH` | `/v1/boxes/:boxId/file-uploads/:uploadId` | `FileUploadSessions` | Append one ordered binary chunk at `Upload-Offset` |
+| `POST` | `/v1/boxes/:boxId/file-uploads/:uploadId/complete` | `FileUploadSessions` | Finalize an upload session with `total_bytes` |
+| `DELETE` | `/v1/boxes/:boxId/file-uploads/:uploadId` | `FileUploadSessions` | Cancel an active upload session |
 
 Uploads default to `overwrite=true`. With `overwrite=false`, existing directories
 can receive new files, but an occupied file, symlink or incompatible directory
@@ -826,6 +831,45 @@ a bounded `4 × 1 MiB` queue (`fileUploadSlots = 4`, `fileUploadChunkBytes = 1 M
   the box's `lifetime` upload context. Canceling `lifetime` or a failed
   `checkBox` identity check cancels a `receiving` session or fails a
   `completing` session with `errUploadBoxStopped`.
+
+#### Upload session handlers
+
+[`NewFileUploadSessions`](pkg/api/controllers/boxlite_file_upload_sessions.go)
+registers the five chunked upload routes on the authenticated `/v1/boxes` group
+in [`server.go`](pkg/api/server.go) using `PrepareBoxliteFileUpload`. When
+request logging is enabled, `PreserveFileUploadReadWriter` runs before
+`sloggin.New` so the underlying `gin.ResponseWriter` stays accessible for
+`http.ResponseController.SetReadDeadline` to interrupt blocked body reads when
+a session is canceled or expires.
+
+- **Headers and request bodies:** `POST /v1/boxes/:boxId/file-uploads` requires
+  `X-Boxlite-Upload-Organization` and `X-Boxlite-Upload-Principal` headers and
+  a single JSON metadata object (`<= 8 KiB`) with a non-empty `path` (no NUL
+  bytes) and optional boolean `overwrite` (default `true`). `PATCH` requires
+  one canonical `Upload-Offset` header, `Content-Type: application/octet-stream`,
+  at most one `Content-Encoding` header (`identity` only if present), and a
+  positive `Content-Length` without `Transfer-Encoding` (`<= 1 MiB`, otherwise
+  HTTP `413` `upload_chunk_too_large`), returning `204` with the updated
+  `Upload-Offset`. A `PATCH` body read interrupted by a deadline returns `504`
+  (`upload_timeout`), by session cancellation or box stop returns `409`
+  (`upload_state_conflict`), and by a truncated body returns `400`
+  (`incomplete_upload_chunk`). `POST .../complete` accepts a single JSON object (`<= 8 KiB`)
+  with positive `total_bytes`. Successful `GET` status responses include
+  `Cache-Control: no-store`, and `429` (`upload_capacity`) responses include `Retry-After: 5`.
+- **Quota pre-reservation:** Before calling `PrepareBoxliteFileUpload` to lock
+  the box or probe the guest, `create` acquires `FileUploadSessions.mu` and
+  counts in-flight reservations (`pendingAll`, `pendingOrg`) together with
+  existing sessions against the global (`16` active / `1024` records) and
+  per-organization (`4` active / `256` records) limits. Exceeding any limit
+  returns `429` (`upload_capacity`, `Retry-After: 5`) without calling `prepare`.
+  If `prepare` fails or panics, a deferred cleanup releases the reservation.
+  After `prepare` succeeds, `create` releases the reservation and checks both
+  the request and the box upload context under the same lock. If either has been
+  canceled, it publishes no session. Published sessions outlive the request.
+
+Run the focused handler tests with
+`make test:apps:runner FILTER=TestFileUpload RACE=1`
+(add `BOXLITE_DEPS_STUB=1 SETUP_DONE=1` when using stubbed deps).
 
 ### 5. Per-box metrics
 
@@ -1490,6 +1534,11 @@ the Swagger UI (development only).
 | `POST`   | `/v1/boxes/:boxId/executions/:execId/resize` | Resize TTY                                                                          |
 | `PUT`    | `/v1/boxes/:boxId/files?path=<dest>`         | Upload tar                                                                          |
 | `GET`    | `/v1/boxes/:boxId/files?path=<src>`          | Download tar                                                                        |
+| `POST`   | `/v1/boxes/:boxId/file-uploads`              | Create chunked upload session for a running box                                     |
+| `GET`    | `/v1/boxes/:boxId/file-uploads/:uploadId`    | Query upload session offset, state, and terminal error                              |
+| `PATCH`  | `/v1/boxes/:boxId/file-uploads/:uploadId`    | Append ordered binary chunk at `Upload-Offset`                                      |
+| `POST`   | `/v1/boxes/:boxId/file-uploads/:uploadId/complete` | Finalize upload session with `total_bytes`                                    |
+| `DELETE` | `/v1/boxes/:boxId/file-uploads/:uploadId`    | Cancel active upload session                                                        |
 | `GET`    | `/v1/boxes/:boxId/metrics`                   | Per-box metrics                                                                     |
 | `POST`   | `/v1/boxes/:boxId/ssh`                       | Configure guest SSH once; running boxes only                                        |
 | `POST`   | `/v1/boxes/:boxId/ssh/enable`                | Enable saved guest SSH configuration on a running box; otherwise `409`; never boots |

@@ -88,10 +88,28 @@ after applying the organization's default. Runner create, recovery and update
 requests enforce the same rule. Recovery rejects contradictory old policy
 before destroying the existing box; it does not rewrite stored rules.
 
-An update returns after application and persistence. On persistence failure,
-BoxLite attempts to restore the previous policy. A timeout, lost response, or
-failed rollback can leave live and stored state different: retry the complete
-policy. `inspect` reports the last persisted policy, not an independent traffic probe.
+Send the whole policy without conditional headers. An unsupported condition returns HTTP 400.
+
+An update succeeds after application and persistence.
+After a timeout, an earlier request can still arrive and overwrite a later update.
+
+If saving fails before execution, the Runtime tries to restore the live rules
+when they can be written. An unknown commit result does not trigger a rollback.
+
+Check the saved policy with `inspect` and verify live traffic before retrying.
+Cloud details may briefly show a cached value if invalidation times out.
+
+### Migrating Rust callers from 0.16.4
+
+This is a source-breaking change. Replace `NetworkHandle::outbound_snapshot`
+and `outbound_status` with `box_handle.info().await?.network.map(|n| n.outbound)`
+for the saved policy. Replace `replace_outbound_snapshot` with
+`box_handle.network().update_outbound(policy).await?`.
+
+These operations do not report live application status or check a revision.
+Serialize edits in the caller if overwrites are unacceptable. See the
+[backend migration notes](../contributing/architecture/outbound-contract.md#backend-migration)
+for custom implementations.
 
 Re-enabling the NIC does not finish guest ARP resolution that was pending while
 traffic was disabled. A new request may wait for the guest's next ARP retry, so

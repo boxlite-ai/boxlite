@@ -507,6 +507,12 @@ fn vm_control_wire_roundtrips_all_three_commands_and_rejects_unknown_fields() {
         (VmCommand::Pause, VmReply::Paused, "pause", "paused"),
         (VmCommand::Save, VmReply::Saved, "save", "saved"),
         (VmCommand::Resume, VmReply::Resumed, "resume", "resumed"),
+        (
+            VmCommand::Stop,
+            VmReply::StopRequested,
+            "stop",
+            "stop_requested",
+        ),
     ];
 
     let dir = tempfile::tempdir().unwrap();

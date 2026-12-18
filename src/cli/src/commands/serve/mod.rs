@@ -4288,6 +4288,24 @@ mod tests {
         server.abort();
     }
 
+    #[tokio::test]
+    async fn outbound_rejects_conditions_before_box_lookup() {
+        let (url, task) = serve_router(Arc::new(lifecycle_state())).await;
+        for name in ["If-Match", "X-Boxlite-Outbound-Revision"] {
+            for value in ["", "*", "old", "old, new"] {
+                let response = reqwest::Client::new()
+                    .put(format!("{url}/v1/boxes/missing/network/outbound"))
+                    .header(name, value)
+                    .json(&serde_json::json!({"mode":"enabled"}))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{name} {value}");
+            }
+        }
+        task.abort();
+    }
+
     /// Serve `state` on an ephemeral port and return its base URL.
     async fn serve_router(state: Arc<AppState>) -> (String, tokio::task::JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

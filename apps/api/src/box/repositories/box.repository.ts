@@ -148,7 +148,8 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
     policy: OutboundPolicy,
     apply: (box: Box, policy: OutboundPolicy) => Promise<void>,
   ): Promise<Box> {
-    const updated = await this.manager.transaction(async (manager) => {
+    let attempted: Pick<Box, 'id' | 'organizationId' | 'name'> | undefined
+    const transaction = this.manager.transaction(async (manager) => {
       await manager.query("SET LOCAL lock_timeout = '5s'")
       const box = await manager.findOne(Box, {
         where: { id, organizationId },
@@ -189,7 +190,18 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
         throw error
       }
       Object.assign(box, update)
+      attempted = { id: box.id, organizationId: box.organizationId, name: box.name }
       return box
+    })
+    const updated = await transaction.catch(async (error) => {
+      if (!attempted) throw error
+      // A lost commit acknowledgement cannot authorize an admission snapshot or watermark.
+      try {
+        await this.boxLookupCacheInvalidationService.invalidateAndWait(attempted)
+      } catch {
+        this.logger.warn(`Outbound cache invalidation incomplete for box ${id}`)
+      }
+      throw new ConflictException('Outbound policy commit is uncertain')
     })
     await this.invalidateLookupCacheOnUpdate(updated, updated)
     return updated

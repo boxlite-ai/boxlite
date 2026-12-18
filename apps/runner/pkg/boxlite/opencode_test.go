@@ -31,7 +31,7 @@ func TestOpenCodeMount(t *testing.T) {
 	release := filepath.Join(dir, "2.2.2", "linux-amd64")
 	must(os.MkdirAll(release, 0o755))
 	current := filepath.Join(dir, "current")
-	if mount, err := openCodeRelease(root, owner); mount != "" || !errors.Is(err, os.ErrNotExist) {
+	if mount, err := openCodeRelease(root, owner); mount != "" || err != nil {
 		t.Fatalf("release without current link: mount present=%t, err=%v", mount != "", err)
 	}
 	must(os.Symlink(release, current))

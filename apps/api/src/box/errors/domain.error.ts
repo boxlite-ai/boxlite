@@ -25,7 +25,7 @@ export class DomainCountLimitReachedError extends HttpException {
       {
         message:
           `This organization holds ${used} of its ${limit} domain names. ` +
-          'Unbinding keeps a name for the organization, so reuse a held name or ask for a higher limit.',
+          'Unbinding keeps a name for the organization, so reuse or delete a held name, or upgrade your plan.',
         code: DOMAIN_COUNT_LIMIT_CODE,
       },
       HttpStatus.BAD_REQUEST,

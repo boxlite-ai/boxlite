@@ -19,9 +19,13 @@ pub(crate) type SharedVmmHandler = std::sync::Arc<std::sync::Mutex<Box<dyn VmmHa
 ///
 /// Other metadata (transport, boot duration) is stored in BoxConfig/BoxMetrics.
 pub trait VmmHandler: Send {
+    /// Clone the run handle so callers can release the handler lock before awaiting stop.
+    fn vm_handle(&self) -> Option<crate::vmm::VmHandle> {
+        None
+    }
+
     /// Stop the VM.
     fn stop(&mut self) -> BoxliteResult<()>;
-
     /// Capture VM memory for a full checkpoint in the destination directory.
     fn capture_memory_checkpoint(&self, _dest_dir: &std::path::Path) -> BoxliteResult<()> {
         Err(BoxliteError::Unsupported(
