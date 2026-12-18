@@ -12,12 +12,14 @@ fn make_test_spec(checkpoint_restore: Option<PathBuf>, rootfs_path: PathBuf) -> 
         disk_path: PathBuf::from("/tmp/disks/disk.qcow2"),
         read_only: false,
         format: DiskFormat::Qcow2,
+        deferred: false,
     });
     block_devices.add(BlockDevice {
         block_id: "vdb".to_string(),
         disk_path: rootfs_path.clone(),
         read_only: true,
         format: DiskFormat::Raw,
+        deferred: false,
     });
 
     InstanceSpec {
@@ -95,6 +97,26 @@ fn collect_extra_ro_paths_skips_cold_boot_and_deduplicates() {
     assert_eq!(collect_extra_ro_paths(&dup_spec), vec![rootfs_path]);
 }
 
+#[test]
+fn collect_extra_ro_paths_skips_deferred_disks() {
+    use crate::vmm::{BlockDevice, DiskFormat};
+
+    let checkpoint_path = PathBuf::from("/tmp/box/checkpoint/vmstate.krun");
+    let rootfs_path = PathBuf::from("/tmp/box/checkpoint/guest-rootfs.ext4");
+    let mut spec = make_test_spec(Some(checkpoint_path.clone()), rootfs_path.clone());
+    spec.block_devices.add(BlockDevice {
+        block_id: "vdc".to_string(),
+        disk_path: PathBuf::new(),
+        read_only: true,
+        format: DiskFormat::Raw,
+        deferred: true,
+    });
+    assert_eq!(
+        collect_extra_ro_paths(&spec),
+        vec![checkpoint_path, rootfs_path]
+    );
+}
+
 #[tokio::test]
 async fn shim_controller_start_rejects_checkpoint_restore_fail_closed() {
     use crate::runtime::layout::{BoxFilesystemLayout, FsLayoutConfig};
@@ -132,6 +154,96 @@ async fn shim_controller_start_rejects_checkpoint_restore_fail_closed() {
             "expected Unsupported for {engine:?}, got {err:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn shim_controller_start_rejects_invalid_deferred_disks() {
+    use crate::runtime::layout::{BoxFilesystemLayout, FsLayoutConfig};
+    use crate::runtime::options::BoxOptions;
+    use crate::vmm::{BlockDevice, DiskFormat};
+
+    let dir = tempfile::tempdir().unwrap();
+    let box_id = BoxID::parse("01TESTBOXID000000000000000").unwrap();
+    let layout = BoxFilesystemLayout::new(
+        dir.path().to_path_buf(),
+        FsLayoutConfig::without_bind_mount(),
+        false,
+    );
+    let binary_path = std::env::current_exe().unwrap();
+
+    // Non-native engine rejects deferred disks before spawn.
+    let mut non_native_spec = make_test_spec(None, dir.path().join("guest-rootfs.ext4"));
+    non_native_spec.block_devices.add(BlockDevice {
+        block_id: "vdc".into(),
+        disk_path: PathBuf::new(),
+        read_only: false,
+        format: DiskFormat::Raw,
+        deferred: true,
+    });
+    let mut controller = ShimController::new(
+        binary_path.clone(),
+        VmmKind::Libkrun,
+        box_id.clone(),
+        BoxOptions::default(),
+        layout.clone(),
+    )
+    .unwrap();
+    let err = controller
+        .start(&non_native_spec)
+        .await
+        .err()
+        .expect("Libkrun must reject deferred disk before spawn");
+    assert!(matches!(err, BoxliteError::Unsupported(_)), "{err:?}");
+
+    // Native engine rejects read-only deferred disks before spawn.
+    let mut ro_spec = make_test_spec(None, dir.path().join("guest-rootfs.ext4"));
+    ro_spec.engine = VmmKind::Native;
+    ro_spec.block_devices.add(BlockDevice {
+        block_id: "vdc".into(),
+        disk_path: PathBuf::new(),
+        read_only: true,
+        format: DiskFormat::Raw,
+        deferred: true,
+    });
+    let mut controller = ShimController::new(
+        binary_path.clone(),
+        VmmKind::Native,
+        box_id.clone(),
+        BoxOptions::default(),
+        layout.clone(),
+    )
+    .unwrap();
+    let err = controller
+        .start(&ro_spec)
+        .await
+        .err()
+        .expect("Native must reject read-only deferred disk before spawn");
+    assert!(matches!(err, BoxliteError::InvalidArgument(_)), "{err:?}");
+
+    // Native engine rejects deferred disks with non-empty disk_path before spawn.
+    let mut path_spec = make_test_spec(None, dir.path().join("guest-rootfs.ext4"));
+    path_spec.engine = VmmKind::Native;
+    path_spec.block_devices.add(BlockDevice {
+        block_id: "vdc".into(),
+        disk_path: PathBuf::from("/tmp/not-empty.raw"),
+        read_only: false,
+        format: DiskFormat::Raw,
+        deferred: true,
+    });
+    let mut controller = ShimController::new(
+        binary_path,
+        VmmKind::Native,
+        box_id,
+        BoxOptions::default(),
+        layout,
+    )
+    .unwrap();
+    let err = controller
+        .start(&path_spec)
+        .await
+        .err()
+        .expect("Native must reject non-empty path deferred disk before spawn");
+    assert!(matches!(err, BoxliteError::InvalidArgument(_)), "{err:?}");
 }
 
 #[test]

@@ -183,11 +183,9 @@ impl E2eBlkHarness {
         Self::with_id("test-disk", path, format, read_only, memory)
     }
 
-    fn with_id(
+    fn with_backend(
         block_id: &str,
-        path: &Path,
-        format: DiskFormat,
-        read_only: bool,
+        backend: Box<dyn DiskBackend>,
         memory: Arc<GuestMemoryMmap>,
     ) -> Self {
         let events = EventLoop::new().unwrap();
@@ -197,11 +195,10 @@ impl E2eBlkHarness {
             Arc::clone(&vm) as Arc<dyn IrqChip>,
             LINE,
         )));
-        let backend = ImagoBackend::open(path, format, read_only).unwrap();
         let (handle, controls) = control::channel().unwrap();
         let dev = Arc::new(Mutex::new(VirtioBlk::new(
             block_id.into(),
-            Box::new(backend),
+            backend,
             controls,
         )));
         let worker = workers.add(
@@ -228,6 +225,21 @@ impl E2eBlkHarness {
             next_avail: 0,
             next_used: 0,
         }
+    }
+
+    fn with_id(
+        block_id: &str,
+        path: &Path,
+        format: DiskFormat,
+        read_only: bool,
+        memory: Arc<GuestMemoryMmap>,
+    ) -> Self {
+        let backend = ImagoBackend::open(path, format, read_only).unwrap();
+        Self::with_backend(block_id, Box::new(backend), memory)
+    }
+
+    fn deferred(block_id: &str, read_only: bool, memory: Arc<GuestMemoryMmap>) -> Self {
+        Self::with_backend(block_id, Box::new(DeferredBackend::new(read_only)), memory)
     }
 
     fn write_reg(&mut self, offset: u64, value: u32) {
@@ -1117,6 +1129,51 @@ fn e2e_grow_sent_during_pause_takes_effect_on_resume() {
     );
 }
 
+#[test]
+fn e2e_attach_sent_during_pause_takes_effect_on_resume() {
+    let dir = tempdir().unwrap();
+    let path = raw_image(dir.path());
+    let mem = Arc::new(GuestMemoryMmap::from_ranges(&[(GuestAddress(0), MEMORY_BYTES)]).unwrap());
+
+    let mut h = E2eBlkHarness::deferred("deferred", false, Arc::clone(&mem));
+    let offered = h.offered_features();
+    h.bring_up(offered);
+    assert_eq!(h.config_capacity_sectors(), 0);
+
+    h.workers.pause().unwrap();
+    let gen_before = h.config_generation();
+    let backend = ImagoBackend::open(&path, DiskFormat::Raw, false).unwrap();
+    let err = h
+        .handle
+        .attach(Box::new(backend), Duration::from_millis(20))
+        .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    assert_eq!(h.config_capacity_sectors(), 0);
+    assert_eq!(h.config_generation(), gen_before);
+
+    h.workers.resume().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while h.config_capacity_sectors() != IMAGE_BYTES / SECTOR_SIZE {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for queued attach after resume"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(h.config_generation() > gen_before);
+
+    let duplicate = ImagoBackend::open(&path, DiskFormat::Raw, false).unwrap();
+    let err = h
+        .handle
+        .attach(Box::new(duplicate), Duration::from_secs(5))
+        .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+
+    let (st, data) = h.read_sectors(0, 512);
+    assert_eq!(st, VIRTIO_BLK_S_OK);
+    assert_eq!(data, vec![0xAAu8; 512]);
+}
+
 // 9. Read-only disk & without FLUSH/INDIRECT feature roundtrip.
 #[test]
 fn e2e_read_only_and_without_flush_or_indirect_roundtrip() {
@@ -1332,4 +1389,102 @@ fn save_state_rejects_oversized_block_id() {
             "block snapshot payload exceeds limit"
         ))
     );
+}
+
+#[test]
+fn deferred_zero_byte_snapshot_restores_and_attaches_cleanly() {
+    // 1. Activate an unbound 0-byte DeferredBackend, advance the queue with a
+    //    rejected request so queue indices are non-zero, quiesce, and save state.
+    let mut src = Fixture::deferred(false);
+    assert_eq!(src.capacity(), 0);
+    src.read(0, 512).unwrap();
+    assert_eq!(src.status(), VIRTIO_BLK_S_IOERR);
+    src.blk.quiesce().unwrap();
+    let saved = src.blk.save_state().unwrap();
+    assert_eq!(saved.queues[0].next_avail, 1);
+    assert_eq!(saved.queues[0].next_used, 1);
+    let decoded = decode_blk_snap(&saved.device);
+    assert_eq!(decoded.capacity_sectors, 0);
+    assert!(!decoded.read_only);
+    assert_eq!(decoded.discard_sector_alignment, 1);
+
+    // 2. Restoring a 0-byte snapshot into a non-empty raw disk is rejected.
+    let dir = tempdir().unwrap();
+    let raw_path = raw_image(dir.path());
+    let features = src.blk.spec().features;
+    let mut wrong_dst = cold_raw_blk(&raw_path, false, features);
+    let reg = Arc::new(TestRegistrar::default());
+    let reg_trait: Arc<dyn EventRegistrar> = reg.clone();
+    let ctx = restore_ctx_with(
+        &src.memory,
+        &src.interrupt,
+        &reg_trait,
+        &saved.queues,
+        false,
+        true,
+    );
+    assert_eq!(
+        wrong_dst.restore_state(saved.device.clone(), ctx),
+        Err(DeviceError::NeedsReset("block snapshot capacity mismatch"))
+    );
+
+    // 3. Restore into a fresh DeferredBackend, verify unbound I/O still fails,
+    //    then attach a real backend and verify config IRQ + guest I/O.
+    let (handle, controls) = control::channel().unwrap();
+    let mut dst_blk = VirtioBlk::new(
+        "test-disk".into(),
+        Box::new(DeferredBackend::new(false)),
+        controls,
+    );
+    dst_blk.set_features(features).unwrap();
+    let dst_interrupt = Arc::new(TestInterrupt::default());
+    let dst_registrar = Arc::new(TestRegistrar::default());
+    let dst_reg_trait: Arc<dyn EventRegistrar> = dst_registrar.clone();
+    let restore_ctx = restore_ctx_with(
+        &src.memory,
+        &dst_interrupt,
+        &dst_reg_trait,
+        &saved.queues,
+        false,
+        true,
+    );
+    dst_blk.restore_state(saved.device, restore_ctx).unwrap();
+
+    // Reuse `src.mock` and `src.memory` so the driver's avail/used rings stay
+    // aligned with the restored non-zero queue indices (1).
+    let mut dst = Fixture {
+        _dir: tempdir().unwrap(),
+        path: raw_path.clone(),
+        blk: dst_blk,
+        memory: Arc::clone(&src.memory),
+        guest: src.guest,
+        mock: src.mock,
+        interrupt: dst_interrupt,
+        registrar: dst_registrar,
+        fake: None,
+        handle,
+    };
+
+    // Unbound after restore: 0 capacity and I/O fails with IOERR (verify status
+    // sentinel is overwritten and used ring advances to index 2 with len 1).
+    assert_eq!(dst.capacity(), 0);
+    dst.memory.write_obj(0xFEu8, GuestAddress(STATUS)).unwrap();
+    dst.read(0, 512).unwrap();
+    assert_eq!(dst.status(), VIRTIO_BLK_S_IOERR);
+    let (used_idx, entries) = dst.used();
+    assert_eq!(used_idx, 2);
+    assert_eq!(entries.last().unwrap().1, 1);
+
+    // Attach a real backend over the restored deferred slot.
+    let real_backend = ImagoBackend::open(&raw_path, DiskFormat::Raw, false).unwrap();
+    let attached_bytes = dst.attach(Box::new(real_backend)).unwrap();
+    assert_eq!(attached_bytes, IMAGE_BYTES);
+    assert_eq!(dst.capacity(), IMAGE_BYTES / SECTOR_SIZE);
+    assert_eq!(dst.config_raised(), 1);
+
+    // Guest read now succeeds at non-zero queue index.
+    dst.read(0, 512).unwrap();
+    assert_eq!(dst.status(), VIRTIO_BLK_S_OK);
+    assert_eq!(dst.data(512), vec![0xAA; 512]);
+    assert_eq!(dst.used().0, 3);
 }

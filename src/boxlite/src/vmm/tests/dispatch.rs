@@ -116,7 +116,7 @@ fn vm_contract_libkrun_listener_rejects_native_devices() {
     })
     .unwrap();
     let assert_unsupported = |op| {
-        let result = vmm_socket::exchange(&path, op, None, WAIT).unwrap();
+        let result = vmm_socket::exchange(&path, op, &[], WAIT).unwrap();
         assert!(matches!(
             result,
             Err(vmm_socket::ControlError::Unsupported(_))
@@ -128,6 +128,33 @@ fn vm_contract_libkrun_listener_rejects_native_devices() {
     });
     #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
     assert_unsupported(ControlOp::ListMounts);
+}
+
+#[test]
+fn vm_contract_dispatch_rejects_attach_disk_for_all_engines() {
+    use crate::vmm::DiskFormat;
+
+    for kind in [VmmKind::Libkrun, VmmKind::Native] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vmm.sock");
+        let _listener = serve_control(&path, kind, || Some(Arc::new(Devices::default()))).unwrap();
+        let file = tempfile::tempfile().unwrap();
+        let result = vmm_socket::exchange(
+            &path,
+            ControlOp::AttachDisk {
+                block_id: "vda".into(),
+                formats: vec![DiskFormat::Raw],
+            },
+            std::slice::from_ref(&file),
+            WAIT,
+        )
+        .unwrap();
+        assert_eq!(
+            result,
+            Err(vmm_socket::ControlError::Unsupported("attach_disk".into())),
+            "dispatch must reject AttachDisk for {kind:?}"
+        );
+    }
 }
 
 #[test]
@@ -152,7 +179,7 @@ fn vm_contract_replacement_listener_survives_old_request_completion() {
     })
     .unwrap();
     let request = |command| {
-        vmm_socket::exchange(&path, ControlOp::Vm { command }, None, WAIT)
+        vmm_socket::exchange(&path, ControlOp::Vm { command }, &[], WAIT)
             .unwrap()
             .unwrap()
     };
@@ -217,7 +244,7 @@ fn vm_contract_save_is_unsupported() {
         command: VmCommand::Save,
     };
     assert!(matches!(
-        vmm_socket::exchange(&path, op, None, WAIT).unwrap(),
+        vmm_socket::exchange(&path, op, &[], WAIT).unwrap(),
         Err(vmm_socket::ControlError::Unsupported(_))
     ));
 }

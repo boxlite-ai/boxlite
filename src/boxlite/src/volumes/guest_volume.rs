@@ -183,6 +183,7 @@ impl GuestVolumeManager {
                 disk_path: entry.disk_path.clone(),
                 read_only: entry.read_only,
                 format: vmm_format,
+                deferred: false,
             });
         }
 

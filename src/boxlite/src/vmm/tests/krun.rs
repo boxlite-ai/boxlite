@@ -73,6 +73,7 @@ fn registered_krun_preserves_disk_error() {
         disk_path: path.clone(),
         read_only: true,
         format: DiskFormat::Raw,
+        deferred: false,
     });
     let expected = format!("Disk image not found: {}", path.display());
     assert!(

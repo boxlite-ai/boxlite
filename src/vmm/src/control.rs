@@ -176,6 +176,48 @@ impl VmControl {
             .grow(bytes, timeout)
     }
 
+    /// Binds pre-opened disk image layers to a deferred placeholder disk,
+    /// returning its capacity in bytes.
+    ///
+    /// `layers` is ordered top-to-bottom: `layers[0]` is the top overlay (or
+    /// standalone image) and each subsequent entry is its backing layer. Each
+    /// layer must be a regular file (never `O_PATH` or `O_DIRECT` on Linux).
+    /// All backing layers (`layers[1..]`) must be opened `O_RDONLY`. When
+    /// `!read_only`, `layers[0]` must be opened `O_RDWR` without `O_APPEND`.
+    /// `read_only` must match the deferred placeholder's configured policy.
+    /// Image opening runs on the caller's thread with implicit file opening
+    /// disabled before handing the backend to the block worker.
+    ///
+    /// Unknown IDs return `InvalidInput`. Layer validation and image opening
+    /// happen on the caller's thread before the backend is sent to the worker,
+    /// so invalid layer chains fail with `InvalidInput`, `InvalidData`, or
+    /// `PermissionDenied` before the worker checks whether the disk is already
+    /// bound (`AlreadyExists`). Preflight checks reject invalid flags,
+    /// truncated headers, unsupported incompatible features, missing/extra
+    /// backing references, and external data files without writing to disk.
+    /// Once a writable qcow2 image passes preflight and enters `imago` open,
+    /// opening it may clear qcow2 autoclear header bits even if a later step
+    /// or the worker rejects the attach (for example, `AlreadyExists` or
+    /// mismatched `read_only`). A request sent before device activation or
+    /// while workers are paused (for example, after
+    /// [`Vm::from_state`](crate::Vm::from_state) before
+    /// [`Vm::run`](crate::Vm::run)) queues until the worker resumes or
+    /// `timeout` expires (`TimedOut`). A timeout does not cancel an enqueued
+    /// request. A dropped device returns `BrokenPipe`.
+    pub fn attach_disk(
+        &self,
+        block_id: &str,
+        layers: Vec<(std::fs::File, crate::DiskFormat)>,
+        read_only: bool,
+        timeout: Duration,
+    ) -> io::Result<u64> {
+        let sender = self.disks.get(block_id).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, format!("no disk {block_id:?}"))
+        })?;
+        let backend = crate::virtio::blk::imago::ImagoBackend::from_fd_chain(layers, read_only)?;
+        sender.attach(Box::new(backend), timeout)
+    }
+
     /// Sets the hotplug target above boot RAM, in MiB. Success means the
     /// effective target was published; the guest plugs or unplugs afterward.
     /// An inactive device or full queue returns `WouldBlock`. A timeout

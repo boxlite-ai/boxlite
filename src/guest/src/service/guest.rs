@@ -355,7 +355,6 @@ impl GuestService for GuestServer {
     ) -> Result<Response<ResizeFilesystemResponse>, Status> {
         use std::os::unix::fs::FileTypeExt;
         use std::path::Path;
-        use std::time::Duration;
 
         let request = request.into_inner();
         if request.device != "/dev/vda"
@@ -386,7 +385,7 @@ impl GuestService for GuestServer {
             wait_for_disk_capacity(
                 Path::new("/sys/class/block/vda/size"),
                 request.minimum_bytes,
-                Duration::from_secs(10),
+                DISK_CAPACITY_WAIT_TIMEOUT,
             )
             .await
             .map_err(|error| *error)?;
@@ -493,7 +492,10 @@ fn clock_settime_status(error: &std::io::Error) -> Status {
     }
 }
 
-async fn wait_for_disk_capacity(
+pub(super) const DISK_CAPACITY_WAIT_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(10);
+
+pub(super) async fn wait_for_disk_capacity(
     size_path: &std::path::Path,
     minimum_bytes: u64,
     timeout: std::time::Duration,

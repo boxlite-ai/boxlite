@@ -212,6 +212,7 @@ async fn build_config(
         device: rootfs_device,
         need_format: false, // COW child uses pre-formatted base
         need_resize,        // Only on fresh start with custom disk size
+        minimum_bytes: 0,
     };
 
     use crate::litebox::init::types::ResolvedShareKind;
