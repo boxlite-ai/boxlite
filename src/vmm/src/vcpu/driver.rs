@@ -11,7 +11,7 @@ use std::{
         mpsc::{self, Receiver},
     },
     thread::{self, Builder, Scope, ScopedJoinHandle},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use boxlite_hypervisor::{VcpuHandle, X86Vm};
@@ -24,7 +24,6 @@ use crate::{
     lifecycle::{DriveAction, VmStatus},
 };
 
-const REVOKE_DEADLINE: Duration = Duration::from_secs(5);
 const KICK_RETRY: Duration = Duration::from_millis(10);
 
 enum Slot<'scope, H: X86Vm> {
@@ -50,33 +49,11 @@ impl<H: X86Vm> Worker<'_, H> {
         }
     }
 
-    fn poll_exit(&self, retry_kick: &mut bool) -> Result<bool> {
-        if self.thread.is_finished() {
-            return Ok(true);
-        }
-        if mem::take(retry_kick) {
-            let kick = self.kick.as_ref().expect("attached worker kick");
-            match kick.kick() {
-                Ok(()) => {}
-                Err(error) if retryable_kick(&error) => *retry_kick = true,
-                Err(error) => return Err(error.into()),
-            }
-        }
-        Ok(false)
-    }
-
     fn join(self, id: u8) -> Result<WorkerOutput<H>> {
         self.thread
             .join()
             .map_err(|_| Error::VcpuPanicked { vcpu: id.into() })
     }
-}
-
-// Only an unsettled resize can leave a worker for a later drive to collect.
-struct Cleanup<'scope, H: X86Vm> {
-    id: u8,
-    worker: Worker<'scope, H>,
-    retry_kick: bool,
 }
 
 /// Owns the vCPU workers on the VM run thread.
@@ -85,7 +62,6 @@ pub(crate) struct VcpuRun<'scope, 'env: 'scope, H: X86Vm> {
     slots: Vec<Slot<'scope, H>>,
     // After startup the settled grants are exactly the IDs below current.
     current: u8,
-    cleanup: Option<Cleanup<'scope, H>>,
     pending_pause_kicks: u64,
 }
 
@@ -95,7 +71,6 @@ impl<'scope, 'env: 'scope, H: X86Vm> VcpuRun<'scope, 'env, H> {
             vcpus,
             slots: (0..vcpus.boot_count).map(|_| Slot::Unavailable).collect(),
             current: vcpus.boot_count,
-            cleanup: None,
             pending_pause_kicks: 0,
         }
     }
@@ -118,10 +93,7 @@ impl<'scope, 'env: 'scope, H: X86Vm> VcpuRun<'scope, 'env, H> {
     }
 
     pub(crate) fn interval(&self) -> Duration {
-        if !self.vcpus.lifecycle.startup_complete()
-            || self.cleanup.as_ref().is_some_and(|c| c.retry_kick)
-            || self.pending_pause_kicks != 0
-        {
+        if !self.vcpus.lifecycle.startup_complete() || self.pending_pause_kicks != 0 {
             KICK_RETRY
         } else {
             RECHECK
@@ -182,9 +154,6 @@ impl<'scope, 'env: 'scope, H: X86Vm> VcpuRun<'scope, 'env, H> {
 
     fn drive_resize(&mut self, scope: &'scope Scope<'scope, 'env>) {
         let Some(target) = self.vcpus.lifecycle.resize_target() else {
-            if let Err(error) = self.collect_late_worker() {
-                tracing::warn!(%error, "vCPU cleanup failed");
-            }
             return;
         };
 
@@ -194,9 +163,7 @@ impl<'scope, 'env: 'scope, H: X86Vm> VcpuRun<'scope, 'env, H> {
         {
             return;
         }
-        self.vcpus
-            .lifecycle
-            .finish_resize(result, self.cleanup.is_some());
+        self.vcpus.lifecycle.finish_resize(result);
     }
 
     fn resize(&mut self, scope: &'scope Scope<'scope, 'env>, target: u8) -> Result<u8> {
@@ -276,57 +243,31 @@ impl<'scope, 'env: 'scope, H: X86Vm> VcpuRun<'scope, 'env, H> {
                 unreachable!("the worker is attached");
             };
             worker.retire.store(true, Ordering::SeqCst);
-            let mut retry_kick = true;
-            let result = self.wait_for_exit(id, worker, &mut retry_kick);
+            self.wait_for_exit(id, worker)?;
             let Slot::Attached(worker) =
                 mem::replace(&mut self.slots[usize::from(id)], Slot::Unavailable)
             else {
                 unreachable!("the worker is attached");
             };
-            if let Err(error) = result {
-                self.cleanup = Some(Cleanup {
-                    id,
-                    worker,
-                    retry_kick,
-                });
-                return Err(unsettled(error));
-            }
-            self.collect(id, worker).map_err(unsettled)?;
+            self.collect(id, worker)
+                .map_err(|error| Error::VcpuResizeUnsettled(Box::new(error)))?;
         }
         Ok(())
     }
 
-    fn wait_for_exit(
-        &self,
-        id: u8,
-        worker: &Worker<'scope, H>,
-        retry_kick: &mut bool,
-    ) -> Result<()> {
-        let start = Instant::now();
-        // Keep fast handoffs cheap and recheck terminal events even on a stuck worker.
+    fn wait_for_exit(&self, id: u8, worker: &Worker<'scope, H>) -> Result<()> {
+        let mut pending = 1u64 << id;
         let mut delay = Duration::from_micros(50);
-        loop {
+        while !worker.thread.is_finished() {
+            if pending != 0 {
+                pending = self.kick_mask(pending);
+            }
+            // A terminal event leaves the worker in its slot for shutdown.
             if self.vcpus.sender.is_stopping() {
                 return Err(Error::VmNotRunning);
             }
-            let remaining = REVOKE_DEADLINE.saturating_sub(start.elapsed());
-            if remaining.is_zero() {
-                return Err(Error::ParkTimedOut { vcpu: id.into() });
-            }
-            if worker.poll_exit(retry_kick)? {
-                return Ok(());
-            }
-            thread::sleep(delay.min(remaining));
+            thread::sleep(delay);
             delay = (delay * 2).min(KICK_RETRY);
-        }
-    }
-
-    fn collect_late_worker(&mut self) -> Result<()> {
-        if let Some(cleanup) = &mut self.cleanup
-            && cleanup.worker.poll_exit(&mut cleanup.retry_kick)?
-        {
-            let cleanup = self.cleanup.take().expect("finished worker");
-            self.collect(cleanup.id, cleanup.worker)?;
         }
         Ok(())
     }
@@ -355,6 +296,7 @@ impl<'scope, 'env: 'scope, H: X86Vm> VcpuRun<'scope, 'env, H> {
         })
     }
 
+    /// Return the CPUs that need another kick. A hard failure stops the VM.
     fn kick_mask(&self, mask: u64) -> u64 {
         let mut pending = 0;
         for (id, slot) in self.slots.iter().enumerate() {
@@ -390,9 +332,6 @@ impl<'scope, 'env: 'scope, H: X86Vm> Drop for VcpuRun<'scope, 'env, H> {
                 _ => None,
             })
             .collect();
-        if let Some(cleanup) = &mut self.cleanup {
-            pending.extend(cleanup.worker.kick.take());
-        }
         // Scope joins run after this guard, even when the poller fails or a kick panics.
         while !pending.is_empty() {
             pending.retain(
@@ -433,10 +372,6 @@ fn spawn<'scope, 'env, T: Send + 'scope>(
 fn retryable_kick(error: &boxlite_hypervisor::Error) -> bool {
     matches!(error, boxlite_hypervisor::Error::KickVcpu { source, .. }
         if matches!(source.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted))
-}
-
-fn unsettled(error: Error) -> Error {
-    Error::VcpuResizeUnsettled(Box::new(error))
 }
 
 #[cfg(test)]

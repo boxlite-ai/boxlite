@@ -1,7 +1,7 @@
 // Copyright 2026 BoxLite Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-use std::sync::Mutex;
+use std::{sync::Mutex, time::Instant};
 
 use boxlite_hypervisor::{Vm as _, X86BootRegisters};
 
@@ -42,24 +42,6 @@ impl TestVm<'_, '_> {
             );
             self.drive();
         }
-    }
-
-    fn assert_resize_and_pause_closed(&self) {
-        assert_eq!(self.control.status(), VmStatus::Running);
-        assert!(matches!(
-            self.control.enqueue_vcpu_resize(2),
-            Err(Error::Control {
-                reason: ControlReason::InvalidState,
-                ..
-            })
-        ));
-        assert!(matches!(
-            self.control.request_pause(),
-            Err(Error::Control {
-                reason: ControlReason::InvalidState,
-                ..
-            })
-        ));
     }
 }
 
@@ -107,15 +89,6 @@ fn with_test_vm(host_vm: MockVm, boot_count: u8, run: impl FnOnce(&mut TestVm<'_
     });
 }
 
-fn assert_deadline(reply: Receiver<Result<u8>>, expected: &str) -> Box<Error> {
-    let result = reply.try_recv().expect("resize reply");
-    let Err(Error::VcpuResizeUnsettled(reason)) = result else {
-        panic!("expected unsettled resize, got {result:?}");
-    };
-    assert_eq!(reason.to_string(), expected);
-    reason
-}
-
 #[test]
 fn revoke_diagnostic_distinguishes_startup_and_runnable_states() {
     for (state, warning_count) in [
@@ -150,60 +123,46 @@ fn revoke_diagnostic_distinguishes_startup_and_runnable_states() {
                         id: 3, operation: "read MP state", ..
                     }))
             ));
+            assert!(matches!(
+                vm.control.enqueue_vcpu_resize(2),
+                Err(Error::Control {
+                    reason: ControlReason::InvalidState,
+                    ..
+                })
+            ));
+            vm.control.request_pause().unwrap();
         },
     );
 }
 
 #[test]
-fn timed_out_revoke_retries_kick_and_joins_without_advancing_resize() {
-    let kick_error = Arc::new(Mutex::new(None));
-    let host_vm = MockVm::new().with_kick_error(3, Arc::clone(&kick_error));
-
-    with_test_vm(host_vm, 4, |vm| {
-        let reply = vm.control.enqueue_vcpu_resize(2).unwrap();
-        *kick_error.lock().unwrap() = Some(ErrorKind::WouldBlock);
-        vm.drive();
-        *kick_error.lock().unwrap() = None;
-        let reason = assert_deadline(reply, "vCPU 3 revoke did not complete before the deadline");
-        assert!(matches!(*reason, Error::ParkTimedOut { vcpu: 3 }));
-
-        vm.drive_until("timed-out revoke did not join CPU 3", |vm| {
-            matches!(vm.driver.slots[3], Slot::Detached(_))
-        });
-        assert_eq!(vm.driver.attached_mask(), 0b0111);
-        vm.assert_resize_and_pause_closed();
-    });
-}
-
-#[test]
-fn hard_revoke_kick_failure_keeps_the_worker_for_stop() {
+fn hard_revoke_kick_failure_stops_the_vm_and_resolves_resize() {
     let kick_error = Arc::new(Mutex::new(None));
     let host_vm = MockVm::new().with_kick_error(3, Arc::clone(&kick_error));
     let calls = host_vm.log();
+    let mut answer = None;
 
     with_test_vm(host_vm, 4, |vm| {
-        let reply = vm.control.enqueue_vcpu_resize(2).unwrap();
+        answer = Some(vm.control.enqueue_vcpu_resize(2).unwrap());
         *kick_error.lock().unwrap() = Some(ErrorKind::BrokenPipe);
         vm.drive();
+        // Allow the shutdown guard to wake the worker still in the guest.
         *kick_error.lock().unwrap() = None;
-        assert!(matches!(
-            reply.try_recv(),
-            Ok(Err(Error::VcpuResizeUnsettled(_)))
-        ));
-        vm.drive();
+        let event = vm.events.wait(Some(Duration::ZERO)).unwrap();
         assert!(
             matches!(
-                vm.driver.cleanup.as_ref(),
-                Some(Cleanup {
-                    id: 3,
-                    retry_kick: false,
-                    ..
-                })
+                event,
+                Some(Event::VcpuFailed(Error::Hypervisor(
+                    boxlite_hypervisor::Error::KickVcpu { id: 3, .. }
+                )))
             ),
-            "hard revoke kick was left scheduled for retry"
+            "{event:?}"
         );
-        vm.assert_resize_and_pause_closed();
-        vm.control.stop();
+        assert!(matches!(vm.driver.slots[3], Slot::Attached(_)));
     });
+    assert!(matches!(
+        answer.unwrap().try_recv(),
+        Ok(Err(Error::VmNotRunning))
+    ));
     assert!(calls.lock().unwrap().contains(&Call::DropVcpu { id: 3 }));
 }

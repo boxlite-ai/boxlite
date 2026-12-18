@@ -136,8 +136,9 @@ impl VmControl {
     /// Grant before the guest onlines CPUs, and revoke after it offlines them.
     /// A granted vCPU can process startup events queued while it had no worker.
     /// Startup, a concurrent resize and a reserved pause return a retryable busy error.
-    /// An unsettled result closes CPU resize admission for this VM.
-    /// The driver collects any outstanding worker after replying.
+    /// Binding and retirement wait without a deadline. A terminal event
+    /// interrupts the wait. A non-retryable retirement kick error stops the VM.
+    /// A failed retirement join, detach or state check closes further resizing.
     #[cfg(target_arch = "x86_64")]
     pub fn set_online_vcpus(&self, count: u8) -> Result<u8> {
         self.enqueue_vcpu_resize(count)?

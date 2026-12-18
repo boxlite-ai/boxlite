@@ -975,11 +975,12 @@ During startup, resize returns `VcpuResizeBusy` until `Lifecycle` completes
 startup. Once running, the driver handles a resize and any rollback in one
 call to `drive()` on the VM run thread.
 
-A grant waits for the worker to bind without a deadline. If binding stalls,
-the resize stays pending until the worker responds or the VM stops.
-Retiring each worker has a five-second deadline, including during rollback.
+The driver waits for each new worker to bind and each retiring worker to
+exit, including during rollback. Neither wait has a deadline. A slow worker
+keeps the resize pending, so keep a separate stop handle available to a
+thread that can request shutdown independently.
 
-Both waits check for terminal events at intervals of up to 10 ms. Stop,
+Both waits recheck for terminal events with delays of up to 10 ms. Stop,
 guest shutdown or reset, and fatal worker or device errors interrupt the
 wait so the VM loop can handle the queued event.
 
@@ -994,7 +995,8 @@ Each CPU keeps its own slot for its worker or detached descriptor.
 
 The driver saves the starting count locally. If a grant fails before a
 worker starts or after it joins, the driver retires newly granted CPUs in
-reverse order. A failed rollback reports the retirement error.
+reverse order. A failed rollback reports the retirement error unless a
+terminal event interrupts the resize.
 
 ```text
 set_online_vcpus(2) → detach and join CPUs 3 and 2 → resize reply
@@ -1024,22 +1026,17 @@ online request. Send that request promptly after granting the vCPU.
 If binding fails, the CPU slot stays `Unavailable` for the life of the VM.
 Later targets that include that CPU ID fail.
 
-When retirement times out, `VcpuResizeUnsettled` wraps `ParkTimedOut`
-with the affected vCPU ID. A timeout or permanent kick failure can leave
-a worker outstanding after the reply. The driver retains it for cleanup.
+A retiring worker stays in its slot until it exits. The driver retries
+interrupted or temporarily blocked kicks. A non-retryable kick failure
+triggers VM shutdown, just as it does during pause.
 
-An unsettled transition closes resize admission and, if worker ownership is
-uncertain, prevents a pause from reporting completion. While the VM runs, the
-driver retries any pending transient revoke kick and collects the outstanding
-worker. Cleanup does not advance the failed resize to another vCPU.
+Shutdown replies to an outstanding resize with `VmNotRunning` before
+joining the workers. The VM still needs each worker to exit. If the kick
+failure triggered shutdown, `Vm::run()` reports it after the workers exit.
 
-```text
-VMM     → CPU 3: kick returns a retryable error while shrinking 4 to 2
-VMM     → Caller: worker deadline expires, reply VcpuResizeUnsettled
-VMM     → CPU 3: retry the pending kick
-CPU 3   → VMM: exit with the detached vCPU
-VMM: join CPU 3 and recover its descriptor; CPU 2 remains attached
-```
+If joining a retiring worker, detaching its vCPU or reading its execution
+state fails, the resize returns `VcpuResizeUnsettled`. The VM rejects
+further resizes, but the remaining workers can still pause.
 
 ## Long-mode entry
 

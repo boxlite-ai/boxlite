@@ -2568,6 +2568,33 @@ mod vcpu_control {
     }
 
     #[test]
+    fn slow_revoke_retries_the_kick_and_finishes_the_resize() {
+        let kick_error = Arc::new(Mutex::new(None));
+        let backend = MockVm::new().with_kick_error(3, Arc::clone(&kick_error));
+        let vm = Running::start_with(backend, 4, 4);
+        vm.wait_entered(3);
+        *kick_error.lock().unwrap() = Some(std::io::ErrorKind::WouldBlock);
+        let answer = vm.control.enqueue_vcpu_resize(2).unwrap();
+        let early = answer.recv_timeout(Duration::from_millis(5200));
+        *kick_error.lock().unwrap() = None;
+        let late = answer.recv_timeout(Duration::from_secs(2));
+        let parked = parks(&vm.calls());
+        if matches!(late, Ok(Ok(2))) {
+            vm.control.request_pause().unwrap();
+            vm.control.wait_paused(Duration::from_secs(2)).unwrap();
+            vm.control.resume().unwrap();
+            assert_eq!(vm.answer(4).unwrap(), 4);
+        }
+        assert_eq!(vm.stop().unwrap(), VmExit::StopRequested);
+        assert!(
+            matches!(early, Err(mpsc::RecvTimeoutError::Timeout)),
+            "{early:?}"
+        );
+        assert_eq!(late.unwrap().unwrap(), 2);
+        assert_eq!(parked, [3, 2]);
+    }
+
+    #[test]
     fn slow_grant_waits_for_bind_and_completes() {
         use crate::mock_vm::{CpuOperation, CpuPause};
 

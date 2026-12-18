@@ -88,7 +88,6 @@ struct LifecycleState {
     command: Option<Command>,
     epoch: u64,
     completed_epoch: u64,
-    pause_unavailable: bool,
     #[cfg(target_arch = "x86_64")]
     startup_complete: bool,
     #[cfg(target_arch = "x86_64")]
@@ -175,7 +174,6 @@ impl Lifecycle {
                 command: None,
                 epoch: 0,
                 completed_epoch: 0,
-                pause_unavailable: false,
                 #[cfg(target_arch = "x86_64")]
                 startup_complete: false,
                 #[cfg(target_arch = "x86_64")]
@@ -211,7 +209,7 @@ impl Lifecycle {
     pub(crate) fn request_pause(&self) -> Result<()> {
         let mut state = self.state();
         let invalid = || control_error("request_pause", ControlReason::InvalidState);
-        if state.is_terminal() || state.pause_unavailable {
+        if state.is_terminal() {
             return Err(invalid());
         }
         if !self.can_snapshot {
@@ -436,14 +434,13 @@ impl Lifecycle {
     }
 
     #[cfg(target_arch = "x86_64")]
-    pub(crate) fn finish_resize(&self, result: Result<u8>, worker_uncertain: bool) {
+    pub(crate) fn finish_resize(&self, result: Result<u8>) {
         let mut state = self.state();
         let Some(Command::Resize(request)) = state.command.take() else {
             unreachable!("active resize");
         };
         if matches!(result, Err(Error::VcpuResizeUnsettled(_))) {
             state.cpu_resize_closed = true;
-            state.pause_unavailable = worker_uncertain;
         }
         let _ = request.reply.try_send(result);
     }
