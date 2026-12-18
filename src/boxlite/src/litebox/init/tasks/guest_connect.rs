@@ -18,6 +18,7 @@ use boxlite_shared::BoxTransport;
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 use std::path::Path;
 use std::time::Duration;
+use tokio::net::UnixListener;
 
 pub struct GuestConnectTask;
 
@@ -27,16 +28,8 @@ impl PipelineTask<InitCtx> for GuestConnectTask {
         let task_name = self.name();
         let box_id = task_start(&ctx, task_name).await;
 
-        let (
-            transport,
-            ready_transport,
-            skip_guest_wait,
-            shim_pid,
-            exit_file,
-            console_log,
-            stderr_file,
-        ) = {
-            let ctx = ctx.lock().await;
+        let (transport, ready_listener, shim_pid, exit_file, console_log, stderr_file) = {
+            let mut ctx = ctx.lock().await;
             // Use pipeline layout if available, otherwise construct from box_home
             // (reattach scenario: layout not set because FilesystemTask didn't run)
             let fallback_layout;
@@ -58,10 +51,17 @@ impl PipelineTask<InitCtx> for GuestConnectTask {
             // of a box idle for days; re-ensuring here (cheap, idempotent)
             // covers reattach, where FilesystemTask::prepare never runs.
             layout.sockets().ensure()?;
+            // Reattach has no listener: the guest already signaled at boot.
+            let ready_listener = if ctx.skip_guest_wait {
+                None
+            } else {
+                Some(ctx.ready_listener.take().ok_or_else(|| {
+                    BoxliteError::Internal("vmm_spawn must bind the guest ready listener".into())
+                })?)
+            };
             (
                 ctx.config.transport(),
-                ctx.config.ready_transport(),
-                ctx.skip_guest_wait,
+                ready_listener,
                 ctx.guard.handler_pid(),
                 exit_file,
                 console_log,
@@ -69,14 +69,10 @@ impl PipelineTask<InitCtx> for GuestConnectTask {
             )
         };
 
-        // Wait for guest to be ready before creating session
-        // Skip for reattach (Running status) - guest already signaled ready at boot
-        if skip_guest_wait {
-            tracing::debug!(box_id = %box_id, "Skipping guest ready wait (reattach)");
-        } else {
+        if let Some(listener) = ready_listener {
             tracing::debug!(box_id = %box_id, "Waiting for guest to be ready");
             wait_for_guest_ready(
-                &ready_transport,
+                listener,
                 shim_pid,
                 &exit_file,
                 &console_log,
@@ -86,6 +82,8 @@ impl PipelineTask<InitCtx> for GuestConnectTask {
             )
             .await
             .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
+        } else {
+            tracing::debug!(box_id = %box_id, "Skipping guest ready wait (reattach)");
         }
 
         tracing::debug!(box_id = %box_id, "Guest is ready, creating session");
@@ -109,21 +107,8 @@ impl PipelineTask<InitCtx> for GuestConnectTask {
 /// diagnostic-collection logic) without waiting 30s.
 const GUEST_READY_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Wait for guest to signal readiness, racing against shim process death.
-///
-/// Uses `tokio::select!` to detect three conditions:
-/// 1. Guest connects to ready socket (success)
-/// 2. Shim process exits unexpectedly (fast failure with diagnostic)
-/// 3. `timeout` expires (slow failure fallback with on-host evidence)
-async fn wait_for_guest_ready(
-    ready_transport: &BoxTransport,
-    shim_pid: Option<u32>,
-    exit_file: &Path,
-    console_log: &Path,
-    stderr_file: &Path,
-    box_id: &str,
-    timeout: Duration,
-) -> BoxliteResult<()> {
+/// Bind the host side of the one-shot guest-ready notification before VM start.
+pub(super) fn bind_ready_listener(ready_transport: &BoxTransport) -> BoxliteResult<UnixListener> {
     let ready_socket_path = match ready_transport {
         BoxTransport::Unix { socket_path } => socket_path,
         _ => {
@@ -133,13 +118,19 @@ async fn wait_for_guest_ready(
         }
     };
 
-    // Remove stale socket if exists
-    if ready_socket_path.exists() {
-        let _ = std::fs::remove_file(ready_socket_path);
+    match std::fs::remove_file(ready_socket_path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(BoxliteError::Engine(format!(
+                "Failed to remove stale ready socket {}: {}",
+                ready_socket_path.display(),
+                e
+            )));
+        }
     }
 
-    // Create listener for ready notification
-    let listener = tokio::net::UnixListener::bind(ready_socket_path).map_err(|e| {
+    let listener = UnixListener::bind(ready_socket_path).map_err(|e| {
         BoxliteError::Engine(format!(
             "Failed to bind ready socket {}: {}",
             ready_socket_path.display(),
@@ -151,7 +142,24 @@ async fn wait_for_guest_ready(
         socket = %ready_socket_path.display(),
         "Listening for guest ready notification"
     );
+    Ok(listener)
+}
 
+/// Wait for guest to signal readiness, racing against shim process death.
+///
+/// Uses `tokio::select!` to detect three conditions:
+/// 1. Guest connects to ready socket (success)
+/// 2. Shim process exits unexpectedly (fast failure with diagnostic)
+/// 3. `timeout` expires (slow failure fallback with on-host evidence)
+async fn wait_for_guest_ready(
+    listener: UnixListener,
+    shim_pid: Option<u32>,
+    exit_file: &Path,
+    console_log: &Path,
+    stderr_file: &Path,
+    box_id: &str,
+    timeout: Duration,
+) -> BoxliteResult<()> {
     // Race: guest ready signal vs shim death vs timeout
     tokio::select! {
         result = tokio::time::timeout(timeout, listener.accept()) => {
@@ -174,7 +182,9 @@ async fn wait_for_guest_ready(
                     let console_bytes = std::fs::metadata(console_log)
                         .map(|m| m.len())
                         .unwrap_or(0);
-                    let ready_socket_present = ready_socket_path.exists();
+                    let ready_socket_present = listener
+                        .local_addr()
+                        .is_ok_and(|a| a.as_pathname().is_some_and(Path::exists));
                     let console_tail = if console_bytes > 0 {
                         // Read the last ~1024 bytes of console.log. If the
                         // file is shorter, read the whole thing.
@@ -300,7 +310,7 @@ async fn wait_for_process_exit(pid: Option<u32>) -> Option<i32> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     // ─────────────────────────────────────────────────────────────────────
@@ -315,7 +325,7 @@ mod tests {
         let exit_file = dir.path().join("exit");
         let console_log = dir.path().join("console.log");
         let stderr_file = dir.path().join("shim.stderr");
-        let transport = BoxTransport::unix(socket_path.clone());
+        let listener = bind_ready_listener(&BoxTransport::unix(socket_path.clone())).unwrap();
 
         // Spawn a task that connects after a short delay
         let connect_path = socket_path.clone();
@@ -326,7 +336,7 @@ mod tests {
 
         // No shim PID to monitor (None = never triggers death branch)
         let result = wait_for_guest_ready(
-            &transport,
+            listener,
             None,
             &exit_file,
             &console_log,
@@ -341,24 +351,9 @@ mod tests {
     /// Non-Unix transport should be rejected immediately.
     #[tokio::test]
     async fn test_guest_ready_rejects_non_unix_transport() {
-        let dir = tempfile::tempdir().unwrap();
-        let exit_file = dir.path().join("exit");
-        let console_log = dir.path().join("console.log");
-        let stderr_file = dir.path().join("shim.stderr");
-        let transport = BoxTransport::Vsock { port: 2695 };
-
-        let result = wait_for_guest_ready(
-            &transport,
-            None,
-            &exit_file,
-            &console_log,
-            &stderr_file,
-            "test-box",
-            Duration::from_secs(1),
-        )
-        .await;
-        assert!(result.is_err());
-        let err = result.unwrap_err().to_string();
+        let err = bind_ready_listener(&BoxTransport::Vsock { port: 2695 })
+            .expect_err("non-Unix Ready transport must fail")
+            .to_string();
         assert!(
             err.contains("ready transport must be Unix socket"),
             "Unexpected error: {}",
@@ -366,43 +361,120 @@ mod tests {
         );
     }
 
-    /// Stale socket file is cleaned up before binding.
+    /// A socket left behind by a previous VM start can be rebound.
     #[tokio::test]
     async fn test_guest_ready_cleans_stale_socket() {
         let dir = tempfile::tempdir().unwrap();
         let socket_path = dir.path().join("ready.sock");
-        let exit_file = dir.path().join("exit");
-        let console_log = dir.path().join("console.log");
-        let stderr_file = dir.path().join("shim.stderr");
-
-        // Create a stale socket file
-        std::fs::write(&socket_path, b"stale").unwrap();
+        drop(std::os::unix::net::UnixListener::bind(&socket_path).unwrap());
         assert!(socket_path.exists());
 
-        let transport = BoxTransport::unix(socket_path.clone());
+        let _listener = bind_ready_listener(&BoxTransport::unix(socket_path.clone())).unwrap();
+        std::os::unix::net::UnixStream::connect(socket_path).unwrap();
+    }
 
-        // Spawn connector
-        let connect_path = socket_path.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            let _ = tokio::net::UnixStream::connect(&connect_path).await;
-        });
-
-        let result = wait_for_guest_ready(
-            &transport,
-            None,
-            &exit_file,
-            &console_log,
-            &stderr_file,
-            "test-box",
-            Duration::from_secs(5),
-        )
-        .await;
+    #[tokio::test]
+    async fn test_guest_ready_reports_bind_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = bind_ready_listener(&BoxTransport::unix(dir.path().join("missing/ready.sock")))
+            .unwrap_err();
         assert!(
-            result.is_ok(),
-            "Expected success after stale cleanup, got: {:?}",
-            result
+            matches!(err, BoxliteError::Engine(m) if m.contains("Failed to bind ready socket"))
         );
+    }
+
+    #[tokio::test]
+    async fn test_bind_ready_listener_returns_engine_error_on_remove_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ready.sock");
+        std::fs::create_dir(&path).unwrap();
+        let err = bind_ready_listener(&BoxTransport::unix(path)).unwrap_err();
+        assert!(
+            matches!(err, BoxliteError::Engine(m) if m.contains("Failed to remove stale ready socket"))
+        );
+    }
+
+    pub(crate) fn test_guest_connect_ctx(
+        dir: &Path,
+        skip_guest_wait: bool,
+    ) -> (
+        InitCtx,
+        BoxFilesystemLayout,
+        crate::litebox::config::BoxConfig,
+    ) {
+        use crate::litebox::{config::*, init::types::*};
+        use crate::rootfs::guest::{GuestRootfs, Strategy};
+        use crate::runtime::{id::BoxIDMint, options::*, rt_impl::RuntimeImpl};
+        let opts = BoxliteOptions {
+            home_dir: dir.join("rt"),
+            ..Default::default()
+        };
+        let runtime = RuntimeImpl::new_for_test(opts).unwrap();
+        let disk = dir.join("guest.ext4");
+        let st = Strategy::Disk {
+            disk_path: disk.clone(),
+            device_path: None,
+        };
+        let _ = runtime
+            .guest_rootfs
+            .set(GuestRootfs::new(disk, st, None, None, vec![]).unwrap());
+        let id = BoxIDMint::mint();
+        let box_home = dir.join(id.as_str());
+        let layout = BoxFilesystemLayout::new(
+            box_home.clone(),
+            FsLayoutConfig::without_bind_mount(),
+            false,
+        );
+        layout.prepare().unwrap();
+        let config = BoxConfig {
+            id,
+            name: None,
+            created_at: chrono::Utc::now(),
+            container: ContainerRuntimeConfig {
+                id: crate::ContainerID::new(),
+            },
+            options: BoxOptions {
+                network: NetworkSpec::Disabled,
+                ..Default::default()
+            },
+            engine_kind: crate::vmm::VmmKind::Native,
+            box_home,
+        };
+        let mut ctx =
+            InitPipelineContext::new(config.clone(), runtime, false, skip_guest_wait, None);
+        ctx.guard.disarm();
+        ctx.layout = Some(layout.clone());
+        ctx.boot_assets = Some(PreparedBootAssets::default());
+        ctx.container_image_config = Some(Default::default());
+        ctx.container_disk = Some(crate::disk::Disk::new(
+            layout.disk_path(),
+            crate::disk::DiskFormat::Qcow2,
+            true,
+        ));
+        (
+            std::sync::Arc::new(tokio::sync::Mutex::new(ctx)),
+            layout,
+            config,
+        )
+    }
+
+    #[tokio::test]
+    async fn test_guest_connect_requires_ready_listener_when_waiting() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let (ctx, layout, _) = test_guest_connect_ctx(dir.path(), false);
+        let err = Box::new(GuestConnectTask).run(ctx).await.unwrap_err();
+        layout.sockets().remove();
+        assert!(matches!(err, BoxliteError::Internal(ref m) if m.contains("vmm_spawn must bind")));
+    }
+
+    #[tokio::test]
+    async fn test_guest_connect_skips_wait_on_reattach() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let (ctx, layout, _) = test_guest_connect_ctx(dir.path(), true);
+        let result = Box::new(GuestConnectTask).run(ctx.clone()).await;
+        layout.sockets().remove();
+        result.expect("reattach with skip_guest_wait=true must skip wait and succeed");
+        assert!(ctx.lock().await.guest_session.is_some());
     }
 
     /// When the shim process dies (invalid PID), the death branch fires
@@ -414,7 +486,7 @@ mod tests {
         let exit_file = dir.path().join("exit");
         let console_log = dir.path().join("console.log");
         let stderr_file = dir.path().join("shim.stderr");
-        let transport = BoxTransport::unix(socket_path);
+        let listener = bind_ready_listener(&BoxTransport::unix(socket_path)).unwrap();
 
         // Use a PID that doesn't exist — wait_for_process_exit will
         // detect it as dead on the first poll interval.
@@ -422,7 +494,7 @@ mod tests {
 
         let start = std::time::Instant::now();
         let result = wait_for_guest_ready(
-            &transport,
+            listener,
             dead_pid,
             &exit_file,
             &console_log,
@@ -465,7 +537,7 @@ mod tests {
         let exit_file = dir.path().join("exit");
         let console_log = dir.path().join("console.log");
         let stderr_file = dir.path().join("shim.stderr");
-        let transport = BoxTransport::unix(socket_path);
+        let listener = bind_ready_listener(&BoxTransport::unix(socket_path)).unwrap();
 
         std::fs::write(
             &exit_file,
@@ -474,7 +546,7 @@ mod tests {
         .unwrap();
 
         let result = wait_for_guest_ready(
-            &transport,
+            listener,
             Some(999_999_999),
             &exit_file,
             &console_log,
@@ -588,10 +660,10 @@ mod tests {
         // production code picks the "guest booted but agent did not connect"
         // likely-cause branch.
         std::fs::write(&console_log, b"early kernel boot...\n").unwrap();
-        let transport = BoxTransport::unix(socket_path);
+        let listener = bind_ready_listener(&BoxTransport::unix(socket_path)).unwrap();
 
         let result = wait_for_guest_ready(
-            &transport,
+            listener,
             None, // no shim death branch
             &exit_file,
             &console_log,
