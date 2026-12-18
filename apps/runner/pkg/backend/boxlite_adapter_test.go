@@ -77,6 +77,18 @@ func TestBoxliteAdapterExportCheckpoint(t *testing.T) {
 	})
 }
 
+func TestBoxliteAdapterMigrationCleanupRespectsCancellation(t *testing.T) {
+	var cleaner MigrationCleaner = NewBoxliteAdapter(&blclient.Client{})
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := cleaner.CancelMigration(ctx, checkpoint.RestoreRequest{Target: "candidate"}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("rollback started after cancellation: %v", err)
+	}
+	if err := cleaner.DiscardMigrationSource(ctx, "source", "captured"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("discard started after cancellation: %v", err)
+	}
+}
+
 func TestBoxliteAdapterExportCheckpointRejectsInvalidKindWithoutRuntime(t *testing.T) {
 	adapter := NewBoxliteAdapter(&blclient.Client{})
 	res, err := adapter.ExportCheckpoint(t.Context(), "checkpoint-source", t.TempDir(), "invalid")

@@ -8,6 +8,7 @@ package executor
 import (
 	"context"
 	"fmt"
+	boxlite "github.com/boxlite-ai/boxlite/sdks/go"
 
 	apiclient "github.com/boxlite-ai/boxlite/libs/api-client-go"
 	"github.com/boxlite-ai/runner/pkg/api/dto"
@@ -103,8 +104,8 @@ func (e *Executor) destroyBox(ctx context.Context, job *apiclient.Job) (any, err
 			return nil, err
 		}
 	}
-	err := e.destroyIfPresent(ctx, job.ResourceId)
-	if err != nil {
+	err := e.backend.Destroy(ctx, job.ResourceId)
+	if err != nil && !boxlite.IsNotFound(err) {
 		common.ContainerOperationCount.WithLabelValues("destroy", string(common.PrometheusOperationStatusFailure)).Inc()
 		return nil, common.FormatRecoverableError(err)
 	}

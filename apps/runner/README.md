@@ -145,11 +145,11 @@ it can delete the matching receipt.
 Keep each original bind source while any Box references it, including
 individual releases for Boxes created with separate mounts. Snapshot paths
 depend on host file identities. Reinstalling the same version on a different
-host does not recreate an existing snapshot path. An imported
-Box can fail at boot if its original bind source is missing. Migration and
-checkpoint restore assign a new native ID without a Codex receipt, so
-managed Codex access after import is unsupported. See
-[#3548](https://github.com/boxlite-ai/boxlite/issues/3548).
+host does not recreate an existing snapshot path.
+
+[Drain imports](#portable-archive-storage) rebuild a platform snapshot on
+the destination. Ordinary checkpoint restore retains the original bind path
+and issues no Codex receipt. See [#3548](https://github.com/boxlite-ai/boxlite/issues/3548).
 
 For example, `box.agents.create("codex")` on a fresh Box follows this path.
 
@@ -316,7 +316,7 @@ the in-process TTL caches under `pkg/cache/`.
    boxlite-core would — `BOXLITE_HOME_DIR`, else `$BOXLITE_HOME`, else
    `.boxlite` under `$HOME` (or the passwd home when `$HOME` is unset) —
    passes it to core explicitly, and exposes it as `HomeDir()`, so the
-   rest of the runner (migration staging under `<home>/migrate`) reads the
+   rest of the runner (checkpoint staging under `<home>/work/checkpoints`) reads the
    same directory as the runtime.
 2. **Service singletons** are constructed and stashed on the
    `runner.GetInstance(...)` global: `BoxService`, `BackupInfoCache`,
@@ -1400,8 +1400,88 @@ The accepted checkpoint job continues waiting for native export after caller
 cancellation. An upload retains its archive until the API acknowledges its
 terminal job status; a rejected callback leaves it for replay. Cleanup removes
 the large archive while retaining a small record that prevents a late export
-job from capturing the changed source again. These rules apply to checkpoint
-jobs; the migration job sequence keeps its existing export/upload contract.
+job from capturing the changed source again.
+
+Before a forced stop, an `EXPORT_BOX` job with `checkImageAt` reads the running
+Box's recorded image digest and effective export mounts. The Runner checks the
+same mount fields as the importer. Host paths stay local.
+
+| Source | Result |
+| --- | --- |
+| Missing original digest | Empty pin blocks stop |
+| No mounts | `agentMounts: none` skips tool preparation |
+| Supported platform layout | `agentMounts: required` requests preparation |
+| Other mounts | `agentMounts: unsupported` blocks stop |
+
+`checkpoint-migration` advertises protocol support. For Agent mounts an
+`IMPORT_BOX` probe with `checkAgentsFor` names the source check or export job.
+It prepares the local read-only bundle, tests Codex receipt storage and
+returns `agentsReady`. It downloads no disk and authorizes no Box.
+
+After stop, `EXPORT_BOX` validates the actual source again before capture.
+Its receipt includes the source native ID and sets `requiresAgents` when
+the destination must prepare a bundle.
+
+`IMPORT_BOX` uses
+the checkpoint restore journal in create mode and returns the operation ID,
+sequence and target native ID. Both jobs require the `checkpoint-migration`
+poll capability.
+
+Provision both OpenCode and Codex on the destination. Drain imports recognize
+the read-only `/opt/boxlite/agents` bundle and one older layout with two
+separate read-only mounts under that directory, in either order.
+
+| Host path relative to `/opt/boxlite/agents/` | Guest directory under the same root |
+| --- | --- |
+| `codex/0.177.4/linux-amd64-<64 lowercase hex digits>` | `codex` |
+| `opencode/2.2.2/linux-amd64` | `opencode` |
+
+The pair must be complete and contain only local mounts. Both layouts map
+to one read-only bundle built from the destination's verified releases.
+The guest keeps both tool paths. This rewrite applies only during migration
+and does not update previously imported Boxes or user checkpoints.
+
+```text
+Verify local releases → rewrite the bind → import → record the native ID → publish
+```
+
+An invalid mount or missing tool blocks import. A Box without an Agent mount
+keeps its disk configuration and receives no Codex receipt. A retry cannot
+authorize an unpublished candidate from its name alone. Source cleanup and
+rollback remove the receipt for the discarded native ID.
+
+After an interruption, only the same operation in the importing phase may
+resume an unpublished candidate. The native name and effective mount
+requirements must match. An Agent candidate still needs a valid Codex receipt.
+A candidate without mounts needs none.
+
+If runtime removal leaves a disk directory, cleanup retries against the
+captured native ID. A different Box reusing the name keeps its own disk.
+
+Once the API confirms the completed export job, the source releases the
+local archive and keeps the capture record. A failed callback leaves the
+sealed bytes available for replay.
+
+The remote archive stays available until rollback or source cleanup.
+Rollback blocks late exports and imports before removing their artifacts.
+
+Source cleanup checks the captured native ID before removing the disk.
+A name match alone cannot authorize deletion. If the native row disappears
+but its directory remains, discard stays pending until the directory is gone.
+
+Target rollback records the native ID and cancellation together before
+removal. During an interrupted import the temporary name only locates a
+candidate. The target checks the native SQLite row against the public
+Box ID, operation and sequence before accepting or reclaiming it.
+
+Canceling before import leaves any same-named Box untouched. If the runtime
+drops its row first, a retry reclaims only the recorded ID's directory.
+A newer disk for the same public Box remains intact.
+
+Run `make test:integration:runner FILTER='^TestMigrationNativeDiskAcrossIndependentRunners$'`
+from the repository root on a host that supports the native runtime. The test
+compares disk digests across two Runner homes, replays the import, then checks
+source cleanup and target rollback without starting a guest.
 
 Checkpoint downloads stay under the fixed
 `<BOXLITE_HOME_DIR>/work/checkpoints/<checkpoint-id>/` root, in a private

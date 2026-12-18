@@ -53,7 +53,10 @@ func (e *Executor) exportCheckpoint(ctx context.Context, job *apiclient.Job) (an
 		return nil, fmt.Errorf("backend does not support checkpoint export")
 	}
 	return artifacts.Export(ctx, ref, func(ctx context.Context, directory string) (checkpoint.CaptureResult, error) {
-		return exporter.ExportCheckpoint(ctx, job.ResourceId, directory, kind)
+		capture, err := exporter.ExportCheckpoint(ctx, job.ResourceId, directory, kind)
+		// Only a migration owns cleanup of the source native disk.
+		capture.SourceNativeID = ""
+		return capture, err
 	})
 }
 

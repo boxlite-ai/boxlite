@@ -65,6 +65,7 @@ import { ImageResolverService } from '../../image/services/image-resolver.servic
 import { ImageRegistrarService, ReportedImage } from '../../image/services/image-registrar.service'
 import { BoxWarmPoolService } from './box-warm-pool.service'
 import { EventEmitter2, OnEvent } from '@nestjs/event-emitter'
+import { RunnerEvents } from '../constants/runner-events'
 import { WarmPoolEvents } from '../constants/warmpool-events.constants'
 import { WarmPoolTopUpRequested } from '../events/warmpool-topup-requested.event'
 import { Runner } from '../entities/runner.entity'
@@ -422,8 +423,7 @@ export class BoxService {
     // Asserted curated a few lines up, so this is not a second opinion — it is
     // the same one, written down before the curated set can move under it.
     box.imageIsOrgOwned = false
-    //  TODO: default user should be configurable
-    box.osUser = 'boxlite'
+    box.osUser = warmPoolItem.osUser
     box.env = warmPoolItem.env || {}
 
     box.cpu = warmPoolItem.cpu
@@ -1453,12 +1453,21 @@ export class BoxService {
     organizationId: string | undefined,
     ctx: Context,
     lookup: 'id' | 'id-or-name' = 'id-or-name',
+    poolRunnerId?: string,
   ): Promise<Box> {
     const selected = await this.lifecycleBox(boxIdOrName, organizationId, lookup)
     const { box, checkpointState } = await this.boxRepository.findWithCheckpointState(
       selected.id,
       selected.organizationId,
     )
+    if (
+      poolRunnerId &&
+      (box.runnerId !== poolRunnerId ||
+        box.organizationId !== BOX_WARM_POOL_UNASSIGNED_ORGANIZATION ||
+        box.desiredState === BoxDesiredState.DESTROYED ||
+        checkpointState?.activeJobId)
+    )
+      throw new BoxConflictError()
     const waitingFilestoreRestart =
       box.state === BoxState.STOPPED &&
       box.desiredState === BoxDesiredState.STARTED &&
@@ -1470,7 +1479,9 @@ export class BoxService {
 
     const updatedBox = checkpointState?.activeJobId
       ? await this.boxRepository.deleteCheckpointTarget(box, checkpointState, ctx.actorKind)
-      : await this.boxRepository.requestDestroy(box)
+      : poolRunnerId
+        ? await this.boxRepository.requestDestroy(box, poolRunnerId)
+        : await this.boxRepository.requestDestroy(box)
 
     recordBoxRequested('box.delete', updatedBox, ctx)
 
@@ -1928,6 +1939,7 @@ export class BoxService {
       .delete()
       .where({ state: BoxState.DESTROYED, updatedAt: LessThan(twentyFourHoursAgo) })
       .andWhere(`NOT ${retained.sql}`, retained.parameters)
+      .andWhere(`NOT EXISTS (SELECT FROM box_migration m WHERE m."boxId" = "box"."id" AND m.state <> 'completed')`)
       .execute()
 
     if (destroyedBoxs.affected > 0) {
@@ -1948,6 +1960,7 @@ export class BoxService {
       .delete()
       .where({ state: BoxState.ERROR, desiredState: BoxDesiredState.DESTROYED, updatedAt: LessThan(sevenDaysAgo) })
       .andWhere(`NOT ${target.sql}`, target.parameters)
+      .andWhere(`NOT EXISTS (SELECT FROM box_migration m WHERE m."boxId" = "box"."id" AND m.state <> 'completed')`)
       .execute()
 
     if (result.affected > 0) {
@@ -2141,7 +2154,7 @@ export class BoxService {
 
     await this.boxRepository.updateWhere(box.id, {
       updateData,
-      whereCondition: { pending: false, state: oldState, desiredState: oldDesiredState },
+      whereCondition: { pending: false, state: oldState, desiredState: oldDesiredState, runnerId: box.runnerId },
     })
   }
 
@@ -2150,32 +2163,52 @@ export class BoxService {
     await this.createForWarmPool(event.warmPool)
   }
 
+  @OnEvent(RunnerEvents.DRAINING_STARTED)
+  private async reclaimDrainingPool(runnerId: string) {
+    await this.reclaimPoolBoxes([runnerId])
+  }
+
+  // A pending create must settle before deletion can use the lifecycle slot.
+  @OnEvent(BoxEvents.STATE_UPDATED)
+  private async reclaimSettledPoolBox({ box }: BoxStateUpdatedEvent) {
+    if (
+      box.organizationId !== BOX_WARM_POOL_UNASSIGNED_ORGANIZATION ||
+      !box.runnerId ||
+      box.pending ||
+      box.desiredState === BoxDesiredState.DESTROYED
+    )
+      return
+    if (await this.runnerRepository.existsBy({ id: box.runnerId, draining: true })) {
+      await this.reclaimPoolBoxes([box.runnerId], box.id)
+    }
+  }
+
   @Cron(CronExpression.EVERY_MINUTE, { name: 'handle-unschedulable-runners' })
   @LogExecution('handle-unschedulable-runners')
   @WithInstrumentation()
   private async handleUnschedulableRunners() {
-    const runners = await this.runnerRepository.find({ where: { unschedulable: true } })
+    const runners = await this.runnerRepository.find({ where: [{ unschedulable: true }, { draining: true }] })
+    if (runners.length) await this.reclaimPoolBoxes(runners.map((runner) => runner.id))
+  }
 
-    if (runners.length === 0) {
-      return
-    }
-
-    //  find all boxes that are using the unschedulable runners and have organizationId = '00000000-0000-0000-0000-000000000000'
+  private async reclaimPoolBoxes(runnerIds: string[], id?: string) {
     const boxes = await this.boxRepository.find({
       where: {
-        runnerId: In(runners.map((runner) => runner.id)),
-        organizationId: '00000000-0000-0000-0000-000000000000',
-        state: BoxState.STARTED,
+        ...(id && { id }),
+        runnerId: In(runnerIds),
+        organizationId: BOX_WARM_POOL_UNASSIGNED_ORGANIZATION,
+        pending: false,
         desiredState: Not(BoxDesiredState.DESTROYED),
       },
     })
-
-    if (boxes.length === 0) {
-      return
-    }
-
     const destroyPromises = boxes.map((box) =>
-      this.destroy(box.id, undefined, Context.platform(PlatformReason.WARM_POOL)),
+      this.destroy(
+        box.id,
+        BOX_WARM_POOL_UNASSIGNED_ORGANIZATION,
+        Context.platform(PlatformReason.WARM_POOL),
+        'id',
+        box.runnerId,
+      ),
     )
     const results = await Promise.allSettled(destroyPromises)
 

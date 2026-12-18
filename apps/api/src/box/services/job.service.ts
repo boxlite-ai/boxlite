@@ -19,6 +19,7 @@ import { Repository, LessThan, MoreThan, In, EntityManager } from 'typeorm'
 import { Box } from '../entities/box.entity'
 import { Job } from '../entities/job.entity'
 import { JobDto, JobStatus, JobType, ResourceType } from '../dto/job.dto'
+import { migrationJobs, MIGRATION_CAPABILITY } from '../utils/runner-migration'
 import { ResourceTypeForJobType } from '../dto/job-type-map.dto'
 import { BoxCreationAdmission } from '../enums/box-creation-admission.enum'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
@@ -1116,13 +1117,15 @@ export class JobService implements OnModuleDestroy {
     const gatedBoxIds = await this.boxIdsRequiringVolumeMountOptions(pending)
     const declaresMountOptions = declaredCapabilities.includes(VOLUME_MOUNT_OPTIONS_CAPABILITY)
     const eligibleJobs = pending.filter(
-      (job) => job.resourceType !== ResourceType.BOX || !gatedBoxIds.has(job.resourceId) || declaresMountOptions,
+      (job) =>
+        (!migrationJobs.has(job.type) || declaredCapabilities.includes(MIGRATION_CAPABILITY)) &&
+        (job.resourceType !== ResourceType.BOX || !gatedBoxIds.has(job.resourceId) || declaresMountOptions),
     )
     if (eligibleJobs.length < pending.length) {
       this.logger.warn(
-        `Runner ${runnerId} polled without ${VOLUME_MOUNT_OPTIONS_CAPABILITY}; ${
+        `Runner ${runnerId} polled without a required capability; ${
           pending.length - eligibleJobs.length
-        } mount-options job(s) stay pending`,
+        } job(s) stay pending`,
       )
     }
     const claimableJobs = eligibleJobs.slice(0, limit)

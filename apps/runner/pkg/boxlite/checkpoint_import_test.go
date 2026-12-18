@@ -24,7 +24,9 @@ func TestCheckpointImportManifestReplacesOnlyCloudIdentity(t *testing.T) {
 	source := []byte(`{"version":6,"image":"example/app:old","container_disk_checksum":"original","future":"keep","box_options":{"rootfs":{"Image":"example/app:old"},"cpus":1.5,"env":[["APP_MODE","captured"],["BOXLITE_BOX_ID","source"],["BOXLITE_TRACEPARENT","old"]]}}`)
 	image := "example/app:old@sha256:" + strings.Repeat("a", 64)
 	env := map[string]string{"BOXLITE_BOX_ID": "target", "BOXLITE_ORGANIZATION_ID": "org"}
-	data, err := checkpointImportManifest(source, image, env)
+	var prep checkpointImport
+	artifact := checkpoint.Artifact{PinnedImage: image}
+	data, err := prep.rewriteManifest(source, artifact, env)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -53,17 +55,137 @@ func TestCheckpointImportManifestReplacesOnlyCloudIdentity(t *testing.T) {
 		t.Fatalf("source identity survived: %#v", variables)
 	}
 	for _, candidate := range []map[string]string{{}, {"BOXLITE_BOX_ID": "target", "USER_CONFIG": "override"}, {"BOXLITE_BOX_ID": "target\x00invalid"}} {
-		if _, err := checkpointImportManifest(source, image, candidate); err == nil {
+		if _, err := prep.rewriteManifest(source, artifact, candidate); err == nil {
 			t.Fatal("invalid platform environment accepted")
 		}
 	}
 	for _, data := range [][]byte{[]byte("{"), []byte(`{"box_options":null}`), []byte(`{"box_options":{"env":false}}`)} {
-		if _, err := checkpointImportManifest(data, image, env); err == nil {
+		if _, err := prep.rewriteManifest(data, artifact, env); err == nil {
 			t.Fatal("uneditable manifest accepted")
 		}
 	}
-	if _, err := checkpointImportManifest(source, "example/app:moved", env); err == nil {
+	if _, err := prep.rewriteManifest(source, checkpoint.Artifact{PinnedImage: "example/app:moved"}, env); err == nil {
 		t.Fatal("mutable image accepted")
+	}
+}
+
+func installMigrationCodex(t *testing.T, root string) string {
+	t.Helper()
+	dir := filepath.Join(root, codexTarget)
+	release := filepath.Join(dir, codexRelease+"-"+strings.Repeat("a", 64))
+	writeAgentFixture(t, release, codexFiles...)
+	if err := os.Symlink(release, filepath.Join(dir, "current")); err != nil {
+		t.Fatal(err)
+	}
+	return release
+}
+
+func TestMigrationAgentMount(t *testing.T) {
+	client := &Client{testAgentRoot: t.TempDir()}
+	prep := checkpointImport{client: client}
+	env := map[string]string{"BOXLITE_BOX_ID": "target"}
+	artifact := checkpoint.Artifact{SourceNativeID: "source", PinnedImage: "alpine@sha256:" + strings.Repeat("a", 64)}
+	old := filepath.Join(client.testAgentRoot, agentTarget, ".bundles", strings.Repeat("b", 64))
+	bind := func(host, guest string) string {
+		return `{"host_path":"` + host + `","guest_path":"` + guest + `","read_only":true,"cloud_volume":false}`
+	}
+	mount := bind(old, agentTarget)
+	manifest := func(volumes, mounts string) []byte {
+		return []byte(`{"box_options":{"volumes":` + volumes + `,"mounts":` + mounts + `}}`)
+	}
+	data := manifest("["+mount+"]", "[]")
+	t.Run("unprovisioned destination", func(t *testing.T) {
+		if _, err := prep.rewriteManifest(data, artifact, env); err == nil {
+			t.Fatal("accepted migration without a destination bundle")
+		}
+	})
+	installOpenCodeFixture(t, client.testAgentRoot)
+	t.Run("missing Codex", func(t *testing.T) {
+		if _, err := prep.rewriteManifest(data, artifact, env); err == nil {
+			t.Fatal("accepted an incomplete destination agent bundle")
+		}
+	})
+	installMigrationCodex(t, client.testAgentRoot)
+	codexDir := filepath.Join(client.testAgentRoot, codexTarget, "0.177.4/linux-amd64-"+strings.Repeat("c", 64))
+	openCodeDir := filepath.Join(client.testAgentRoot, openCodeTarget, "2.2.2/linux-amd64")
+	codex, openCode := bind(codexDir, codexTarget), bind(openCodeDir, openCodeTarget)
+	pair := func(a, b string) []byte { return manifest("["+a+","+b+"]", "[]") }
+	split := pair(codex, openCode)
+	t.Run("local bundle only for migration", func(t *testing.T) {
+		plan, err := client.planAgentMounts(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct {
+			input          []byte
+			nativeID, want string
+		}{
+			{data, "source", plan.bundle},
+			{data, "", old},
+			{split, "source", plan.bundle},
+			{pair(openCode, codex), "source", plan.bundle},
+		} {
+			rec := artifact
+			rec.SourceNativeID = tc.nativeID
+			out, err := prep.rewriteManifest(tc.input, rec, env)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var parsed struct {
+				Options struct {
+					Volumes []struct {
+						Host     string `json:"host_path"`
+						Guest    string `json:"guest_path"`
+						ReadOnly bool   `json:"read_only"`
+					} `json:"volumes"`
+				} `json:"box_options"`
+			}
+			if err := json.Unmarshal(out, &parsed); err != nil {
+				t.Fatal(err)
+			}
+			v := parsed.Options.Volumes
+			if len(v) != 1 || v[0].Host != tc.want || v[0].Guest != agentTarget || !v[0].ReadOnly {
+				t.Fatalf("got %+v, want read-only mount from %s", v, tc.want)
+			}
+		}
+	})
+	t.Run("ordinary checkpoint keeps separate mounts", func(t *testing.T) {
+		rec := artifact
+		rec.SourceNativeID = ""
+		plain := checkpointImport{client: client}
+		out, err := plain.rewriteManifest(split, rec, env)
+		if err != nil || !bytes.Contains(out, []byte("["+codex+","+openCode+"]")) || plain.agents.codex != "" {
+			t.Fatalf("rewrote ordinary checkpoint mounts: %s, %v", out, err)
+		}
+	})
+	for name, input := range map[string][]byte{
+		"only Codex":        manifest("["+codex+"]", "[]"),
+		"duplicate tool":    pair(openCode, openCode),
+		"mixed layouts":     pair(mount, openCode),
+		"crossed guests":    pair(bind(codexDir, openCodeTarget), bind(openCodeDir, codexTarget)),
+		"other version":     pair(codex, strings.Replace(openCode, "2.2.2", "2.2.3", 1)),
+		"invalid digest":    pair(strings.Replace(codex, "amd64-c", "amd64-Z", 1), openCode),
+		"path traversal":    pair(codex, strings.Replace(openCode, "/2.2.2/", "/../opencode/2.2.2/", 1)),
+		"writable tool":     pair(codex, strings.Replace(openCode, "true", "false", 1)),
+		"cloud tool":        pair(strings.Replace(codex, "false", "true", 1), openCode),
+		"null cloud marker": pair(codex, strings.Replace(openCode, "false", "null", 1)),
+		"extra field":       pair(codex, strings.Replace(openCode, "}", `,"sub_path":"foo"}`, 1)),
+		"extra volume":      manifest("["+openCode+","+codex+","+mount+"]", "[]"),
+		"writable":          bytes.Replace(data, []byte("true"), []byte("false"), 1),
+		"user bind":         bytes.Replace(data, []byte(old), []byte("/private"), 1),
+		"wrong guest":       bytes.Replace(data, []byte(`"guest_path":"/opt/boxlite/agents"`), []byte(`"guest_path":"/data"`), 1),
+		"cloud":             bytes.Replace(data, []byte("false"), []byte("true"), 1),
+		"managed":           bytes.Replace(data, []byte(`"cloud_volume":false`), []byte(`"managed_volume":"vol"`), 1),
+		"subpath":           bytes.Replace(data, []byte(`"cloud_volume":false`), []byte(`"sub_path":"other"`), 1),
+		"multiple":          manifest("["+mount+","+mount+"]", "[]"),
+		"typed bind":        manifest("[]", `[{"type":"bind","source":"/private","target":"/data"}]`),
+		"bad mounts":        manifest("[]", `{}`),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := prep.rewriteManifest(input, artifact, env); err == nil {
+				t.Fatal("accepted unsupported migration mount")
+			}
+		})
 	}
 }
 
@@ -114,7 +236,7 @@ func TestCheckpointImportCopiesTheOriginalTarTail(t *testing.T) {
 				PinnedImage:     "alpine@sha256:" + strings.Repeat("a", 64),
 				MemorySizeBytes: size,
 			}}
-			adapted, err := checkpointImportArchive(source, map[string]string{"BOXLITE_BOX_ID": "target"})
+			adapted, err := (&checkpointImport{}).prepareArchive(source, map[string]string{"BOXLITE_BOX_ID": "target"})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -204,7 +326,7 @@ func TestCheckpointImportArchiveValidatesMemoryMetadata(t *testing.T) {
 				PinnedImage:     "alpine@sha256:" + strings.Repeat("a", 64),
 				MemorySizeBytes: tc.size,
 			}}
-			output, err := checkpointImportArchive(source, map[string]string{"BOXLITE_BOX_ID": "target"})
+			output, err := (&checkpointImport{}).prepareArchive(source, map[string]string{"BOXLITE_BOX_ID": "target"})
 			if tc.wantError == "" {
 				if err != nil || output == "" {
 					t.Fatalf("valid archive rejected: %q %v", output, err)
@@ -391,7 +513,7 @@ func TestCheckpointImportArchiveRejectsDamagedPrefixAndCleansPartialOutput(t *te
 				}
 			}
 			source := &checkpoint.DownloadedArchive{Path: path, Artifact: checkpoint.Artifact{PinnedImage: "alpine@sha256:" + strings.Repeat("a", 64)}}
-			if output, err := checkpointImportArchive(source, map[string]string{"BOXLITE_BOX_ID": "target"}); err == nil || output != "" {
+			if output, err := (&checkpointImport{}).prepareArchive(source, map[string]string{"BOXLITE_BOX_ID": "target"}); err == nil || output != "" {
 				t.Fatalf("damaged archive accepted: %q %v", output, err)
 			}
 			files, err := filepath.Glob(filepath.Join(dir, "import-*.tar"))
@@ -405,7 +527,7 @@ func TestCheckpointImportArchiveRejectsDamagedPrefixAndCleansPartialOutput(t *te
 		})
 	}
 	source := &checkpoint.DownloadedArchive{Path: filepath.Join(t.TempDir(), "missing.boxlite")}
-	if _, err := checkpointImportArchive(source, nil); !os.IsNotExist(err) {
+	if _, err := (&checkpointImport{}).prepareArchive(source, nil); !os.IsNotExist(err) {
 		t.Fatalf("missing source: %v", err)
 	}
 }

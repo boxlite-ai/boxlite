@@ -28,11 +28,6 @@ type BoxBackend interface {
 	UpdateNetworkSettings(ctx context.Context, boxId string, settings dto.UpdateNetworkSettingsDTO) error
 	GetBoxInfo(ctx context.Context, boxId string) (models.BoxInfo, error)
 
-	// Migration — move a box between runners through a portable archive.
-	// ExportBox returns the archive path the runtime wrote inside destDir.
-	ExportBox(ctx context.Context, boxId, destDir string) (string, error)
-	ImportBox(ctx context.Context, boxId, archivePath string) error
-
 	// Health
 	Ping(ctx context.Context) error
 }
@@ -46,4 +41,9 @@ type CheckpointExporter interface {
 type CheckpointRestorer interface {
 	RestoreCheckpoint(context.Context, checkpoint.RestoreRequest, string, checkpoint.Artifacts, storage.ArchiveStore) (checkpoint.RestoreResult, error)
 	RetireCheckpointTarget(context.Context, string) error
+}
+
+type MigrationCleaner interface {
+	CancelMigration(context.Context, checkpoint.RestoreRequest) error
+	DiscardMigrationSource(context.Context, string, string) error
 }

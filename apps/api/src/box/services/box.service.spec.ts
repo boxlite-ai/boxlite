@@ -1533,11 +1533,11 @@ describe('BoxService inbound defaults', () => {
       mem: 4,
       disk: 10,
       gpu: 0,
-      osUser: 'boxlite',
+      osUser: 'pool-user',
       env: {},
     } as any)
 
-    expect(boxRepository.insert).toHaveBeenCalled()
+    expect(boxRepository.insert).toHaveBeenCalledWith(expect.objectContaining({ osUser: 'pool-user' }))
   })
 
   it('asks admission before the resolver, and spends the budget on its answer', async () => {

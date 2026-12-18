@@ -34,11 +34,11 @@ func checkpointDigest(data []byte) string {
 	return hex.EncodeToString(digest[:])
 }
 
-func checkpointSourceFixture(t *testing.T, image string) archiveSource {
-	return checkpointFixtureWithOrigin(t, image, "")
+func checkpointSourceFixture(t *testing.T, image string, volumes ...map[string]any) archiveSource {
+	return checkpointFixtureWithOrigin(t, image, "", volumes...)
 }
 
-func checkpointFixtureWithOrigin(t *testing.T, image, forgedKey string) archiveSource {
+func checkpointFixtureWithOrigin(t *testing.T, image, forgedKey string, volumes ...map[string]any) archiveSource {
 	t.Helper()
 	// Empty standalone QCOW2 v2: header, refcount table, refcount block and L1
 	// occupy four clusters; no guest data is allocated. This tests the archive
@@ -62,7 +62,7 @@ func checkpointFixtureWithOrigin(t *testing.T, image, forgedKey string) archiveS
 		"box_options": map[string]any{
 			"rootfs": map[string]string{"Image": image}, "cpus": 1, "memory_mib": 128,
 			"env":    [][2]string{{"APP_MODE", "captured"}, {"BOXLITE_BOX_ID", "source"}},
-			"detach": true, "auto_delete": 0,
+			"detach": true, "auto_delete": 0, "volumes": append([]map[string]any{}, volumes...),
 		},
 		"guest_disk_checksum": "", "container_disk_checksum": "sha256:" + checkpointDigest(disk),
 		"exported_at": time.Now().UTC().Format(time.RFC3339),
@@ -661,5 +661,622 @@ func TestCheckpointNativeRestoreKeepsFailedImportAndPersistsReplacement(t *testi
 				t.Fatalf("destroy did not resolve mapping: %#v %v", boxes, err)
 			}
 		})
+	}
+}
+
+// Migration jobs see two independent BOXLITE_HOME directories, the shared
+// archive transport and the same public Box name on both sides of cutover.
+type interruptedKeylessRecovery struct{ nativeCheckpointRecovery }
+
+func (r interruptedKeylessRecovery) Import(ctx context.Context, archive *checkpoint.DownloadedArchive, _ map[string]string, name string) (string, error) {
+	bx, err := r.client.runtime.Import(ctx, archive.Path, name)
+	if err != nil {
+		return "", err
+	}
+	bx.Close()
+	return "", fmt.Errorf("lost keyless import result")
+}
+
+func TestMigrationDiscardWithKeylessRecovery(t *testing.T) {
+	ctx := t.Context()
+	a := migrationRunner(t)
+	target := uuid.NewString()
+	fixture := checkpointSourceFixture(t, "example.invalid/app@sha256:"+strings.Repeat("a", 64))
+	source, err := a.runtime.Import(ctx, fixture.Path, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	native := source.ID()
+	source.Close()
+	artifacts := checkpoint.Artifacts{Root: t.TempDir()}
+	store := &migrationArchiveStore{}
+	capture := func() checkpoint.Artifact {
+		ref := checkpoint.Reference{CheckpointID: uuid.NewString(), ExportJobID: uuid.NewString(), SourceBoxID: target, ArcPath: "gs://test-bucket/migrations/" + uuid.NewString() + "/archive.boxlite"}
+		archive, err := artifacts.Export(ctx, ref, func(ctx context.Context, dir string) (checkpoint.CaptureResult, error) {
+			return a.ExportMigration(ctx, target, dir)
+		})
+		if err != nil || archive.SourceNativeID != native {
+			t.Fatalf("expected original disk: %+v %v", archive, err)
+		}
+		if _, err := artifacts.Upload(ctx, archive, store); err != nil {
+			t.Fatal(err)
+		}
+		return archive
+	}
+	request := checkpoint.RestoreRequest{
+		OperationID: uuid.NewString(), Sequence: 1, Target: target, Mode: "recover",
+		PlatformEnv: map[string]string{"BOXLITE_BOX_ID": target}, Archive: capture(),
+	}
+	r := checkpoint.Restorer{
+		Operations: a.checkpointOperations(), Artifacts: artifacts, Store: store,
+		Backend: interruptedKeylessRecovery{nativeCheckpointRecovery{client: a, target: target}},
+	}
+	if _, err := r.Restore(ctx, request, uuid.NewString()); err == nil || !strings.Contains(err.Error(), "lost keyless import result") {
+		t.Fatalf("expected interrupted recovery: %v", err)
+	}
+	unverified, err := a.runtime.GetInfo(ctx, request.CandidateName())
+	if err != nil {
+		t.Fatal(err)
+	}
+	migration := capture()
+	for range 2 {
+		id, err := artifacts.RetireMigration(ctx, migration.Reference, store, true)
+		if err != nil || id != native {
+			t.Fatalf("discard identity: %q %v", id, err)
+		}
+		if err := a.DiscardMigrationSource(ctx, target, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := a.runtime.GetInfo(ctx, native); !sdk.IsNotFound(err) || store.data != nil {
+		t.Fatalf("source or archive survived discard: %v", err)
+	}
+	if other, err := a.runtime.GetInfo(ctx, unverified.ID); err != nil || other.ID != unverified.ID {
+		t.Fatalf("discard removed the unverified disk: %v", err)
+	}
+}
+
+func TestMigrationNativeDiskAcrossIndependentRunners(t *testing.T) {
+	t.Setenv("ENVIRONMENT", "development")
+	t.Setenv("BOXLITE_API_URL", "http://127.0.0.1:1")
+	t.Setenv("BOXLITE_RUNNER_TOKEN", "test-token")
+	t.Setenv("RUNNER_DOMAIN", "127.0.0.1")
+	if _, err := config.GetConfig(); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := t.Context()
+	a, b := migrationRunner(t), migrationRunner(t)
+	publicID := uuid.NewString()
+	fixture := checkpointSourceFixture(t, "example.invalid/app@sha256:"+strings.Repeat("a", 64))
+	orig, err := a.runtime.Import(ctx, fixture.Path, publicID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	native := orig.ID()
+	orig.Close()
+	artifacts := checkpoint.Artifacts{Root: filepath.Join(a.homeDir, "work", "checkpoints")}
+	ref := checkpoint.Reference{CheckpointID: uuid.NewString(), ExportJobID: uuid.NewString(), SourceBoxID: publicID, ArcPath: "gs://test-bucket/migrations/" + uuid.NewString() + "/archive.boxlite"}
+	archive, err := artifacts.Export(ctx, ref, func(ctx context.Context, dir string) (checkpoint.CaptureResult, error) {
+		return a.ExportMigration(ctx, publicID, dir)
+	})
+	if err != nil || archive.SourceNativeID != native {
+		t.Fatalf("capture: %+v %v", archive, err)
+	}
+	store := &migrationArchiveStore{}
+	if _, err := artifacts.Upload(ctx, archive, store); err != nil {
+		t.Fatal(err)
+	}
+	req := checkpoint.RestoreRequest{OperationID: ref.CheckpointID, Sequence: 1, Mode: "create", Target: publicID, Archive: archive, PlatformEnv: map[string]string{"BOXLITE_BOX_ID": publicID}}
+	dest := checkpoint.Artifacts{Root: filepath.Join(b.homeDir, "work", "checkpoints")}
+	first, err := b.RestoreCheckpoint(ctx, req, uuid.NewString(), dest, store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replay, err := b.RestoreCheckpoint(ctx, req, uuid.NewString(), dest, store)
+	if err != nil || replay != first || store.downloads != 1 {
+		t.Fatalf("replay: %+v %v, downloads %d", replay, err, store.downloads)
+	}
+	if info, err := b.nativeBoxInfo(ctx, publicID); err != nil || info.ID != first.NativeID || info.State != sdk.StateStopped {
+		t.Fatalf("target: %+v %v", info, err)
+	}
+	before := migrationDiskDigest(t, store.data)
+	captured, err := b.ExportCheckpoint(ctx, publicID, t.TempDir(), checkpoint.KindDisk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(captured.ArchivePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after := migrationDiskDigest(t, data); before != after {
+		t.Fatalf("restored disk differs: %s != %s", before, after)
+	}
+	sourceID, err := artifacts.RetireMigration(ctx, ref, store, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.DiscardMigrationSource(ctx, publicID, sourceID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.runtime.GetInfo(ctx, native); !sdk.IsNotFound(err) {
+		t.Fatalf("source cleanup: %v", err)
+	}
+	disk := filepath.Join(b.homeDir, "boxes", first.NativeID, "disks", "disk.qcow2")
+	if _, err := os.Stat(disk); err != nil {
+		t.Fatal(err)
+	}
+	var replacementID string
+	if os.Geteuid() != 0 {
+		if err := os.Chmod(filepath.Dir(disk), 0500); err != nil {
+			t.Fatal(err)
+		}
+		cancelErr := b.CancelMigration(ctx, req)
+		if err := os.Chmod(filepath.Dir(disk), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if cancelErr == nil {
+			t.Error("rollback reported success with a read-only disk still present")
+		}
+		replacement, err := b.runtime.Import(ctx, fixture.Path, "checkpoint-"+req.OperationID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		replacementID = replacement.ID()
+		replacement.Close()
+	}
+	if err := b.CancelMigration(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(disk); !os.IsNotExist(err) {
+		t.Fatalf("rollback retry left the candidate disk: %v", err)
+	}
+	if replacementID != "" {
+		if _, err := b.runtime.GetInfo(ctx, replacementID); err != nil {
+			t.Fatalf("rollback retry affected the replacement: %v", err)
+		}
+	}
+	if _, err := b.runtime.GetInfo(ctx, first.NativeID); !sdk.IsNotFound(err) {
+		t.Fatalf("candidate cleanup: %v", err)
+	}
+	if _, err := b.RestoreCheckpoint(ctx, req, uuid.NewString(), dest, store); err == nil {
+		t.Fatal("cancelled import was accepted")
+	}
+}
+
+type migrationArchiveStore struct{ nativeArchiveStore }
+
+func (s *migrationArchiveStore) Upload(_ context.Context, _ string, path string) error {
+	data, err := os.ReadFile(path)
+	s.data = data
+	return err
+}
+func (s *migrationArchiveStore) Remove(context.Context, string) error { s.data = nil; return nil }
+func migrationDiskDigest(t *testing.T, archive []byte) string {
+	t.Helper()
+	decoder, err := zstd.NewReader(bytes.NewReader(archive))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer decoder.Close()
+	reader := tar.NewReader(decoder)
+	for {
+		file, err := reader.Next()
+		if err != nil {
+			t.Fatalf("disk.qcow2 absent: %v", err)
+		}
+		if file.Name == "disk.qcow2" {
+			digest := sha256.New()
+			if _, err := io.Copy(digest, reader); err != nil {
+				t.Fatal(err)
+			}
+			return hex.EncodeToString(digest.Sum(nil))
+		}
+	}
+}
+
+func migrationRunner(t *testing.T) *Client {
+	t.Helper()
+	home := t.TempDir()
+	rt, err := sdk.NewRuntime(sdk.WithHomeDir(home))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &Client{runtime: rt, homeDir: home, boxes: make(map[string]*sdk.Box), logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	t.Cleanup(func() { _ = c.Close() })
+	return c
+}
+
+type lostMigrationReceipt struct {
+	nativeCheckpointRecovery
+	id string
+}
+
+func (b *lostMigrationReceipt) Import(ctx context.Context, archive *checkpoint.DownloadedArchive, env map[string]string, name string) (string, error) {
+	id, err := b.nativeCheckpointRecovery.Import(ctx, archive, env, name)
+	if err != nil {
+		return "", err
+	}
+	b.id = id
+	return "", fmt.Errorf("interrupted after native import")
+}
+
+func TestMigrationReplayWithoutAgents(t *testing.T) {
+	ctx := t.Context()
+	image := "example.invalid/app@sha256:" + strings.Repeat("a", 64)
+	fixture := checkpointSourceFixture(t, image)
+	data, err := os.ReadFile(fixture.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, scenario := range []string{"interrupted", "rollback", "retire", "replaced", "preexisting", "cancel-before-restore", "destroy-before-import"} {
+		t.Run(scenario, func(t *testing.T) {
+			c := migrationRunner(t)
+			if scenario == "retire" || scenario == "destroy-before-import" {
+				previous := volumeMountBasePathOverride
+				volumeMountBasePathOverride = t.TempDir()
+				t.Cleanup(func() { volumeMountBasePathOverride = previous })
+			}
+			id, op := uuid.NewString(), uuid.NewString()
+			record := checkpoint.Artifact{
+				Reference:      checkpoint.Reference{CheckpointID: op, ExportJobID: uuid.NewString(), SourceBoxID: id, ArcPath: "gs://test-bucket/migrations/" + op + "/archive.boxlite"},
+				SourceNativeID: "source", SHA256: fixture.SHA256, SizeBytes: int64(len(data)), PinnedImage: image,
+			}
+			req := checkpoint.RestoreRequest{OperationID: op, Target: id, Sequence: 1, Mode: "create", Archive: record, PlatformEnv: map[string]string{"BOXLITE_BOX_ID": id}}
+			artifacts := checkpoint.Artifacts{Root: t.TempDir()}
+			store := &nativeArchiveStore{data: data}
+			if scenario == "preexisting" || scenario == "cancel-before-restore" || scenario == "destroy-before-import" {
+				bx, err := c.runtime.Import(ctx, fixture.Path, "checkpoint-"+op)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer bx.Close()
+				if scenario != "cancel-before-restore" {
+					if _, err := c.RestoreCheckpoint(ctx, req, uuid.NewString(), artifacts, store); err == nil {
+						t.Fatal("adopted a candidate before the journal entered importing")
+					}
+				}
+				if scenario == "destroy-before-import" {
+					if err := c.Destroy(ctx, id); err == nil {
+						t.Fatal("did not report unrelated candidate during destroy")
+					}
+					if info, err := c.runtime.GetInfo(ctx, bx.ID()); err != nil || info.ID != bx.ID() {
+						t.Fatalf("destroy removed an unrelated disk %s: %v", bx.ID(), err)
+					}
+					return
+				}
+				for range 2 {
+					if err := c.CancelMigration(ctx, req); err != nil {
+						t.Fatal(err)
+					}
+					if info, err := c.runtime.GetInfo(ctx, bx.ID()); err != nil || info.ID != bx.ID() {
+						t.Fatalf("rollback removed an unrelated disk %s: %v", bx.ID(), err)
+					}
+				}
+				return
+			}
+			backend := &lostMigrationReceipt{nativeCheckpointRecovery: nativeCheckpointRecovery{client: c, target: id, migration: true}}
+			first := checkpoint.Restorer{Operations: c.checkpointOperations(), Backend: backend, Artifacts: artifacts, Store: store}
+			if _, err := first.Restore(ctx, req, uuid.NewString()); err == nil || backend.id == "" {
+				t.Fatalf("failed to interrupt after import: id=%s err=%v", backend.id, err)
+			}
+			if scenario == "retire" {
+				if err := c.RetireCheckpointTarget(ctx, id); err != nil {
+					t.Fatal(err)
+				}
+				if err := c.Destroy(ctx, id); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := c.runtime.GetInfo(ctx, backend.id); !sdk.IsNotFound(err) {
+					t.Fatalf("destroy missed interrupted import %s: %v", backend.id, err)
+				}
+				return
+			}
+			if scenario == "replaced" {
+				if err := c.runtime.Remove(ctx, backend.id); err != nil {
+					t.Fatal(err)
+				}
+				other, err := c.runtime.Import(ctx, fixture.Path, "checkpoint-"+op)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer other.Close()
+				if _, err := c.RestoreCheckpoint(ctx, req, uuid.NewString(), artifacts, store); err == nil {
+					t.Error("published a replacement disk with another native ID")
+				}
+				if err := c.CancelMigration(ctx, req); err == nil {
+					t.Fatal("rollback did not report an unverified candidate")
+				}
+				if info, err := c.runtime.GetInfo(ctx, other.ID()); err != nil || info.ID != other.ID() {
+					t.Fatalf("rollback removed replacement %s: %v", other.ID(), err)
+				}
+				return
+			}
+			if scenario == "rollback" {
+				if err := c.CancelMigration(ctx, req); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := c.runtime.GetInfo(ctx, backend.id); !sdk.IsNotFound(err) {
+					t.Fatalf("rollback left the interrupted import %s: %v", backend.id, err)
+				}
+				return
+			}
+			replay, err := c.RestoreCheckpoint(ctx, req, uuid.NewString(), artifacts, store)
+			if err != nil || replay.NativeID != backend.id || store.downloads != 1 {
+				t.Fatalf("failed to recover original candidate %s: %+v err=%v downloads=%d", backend.id, replay, err, store.downloads)
+			}
+		})
+	}
+}
+
+func TestMigrationCodexReceipt(t *testing.T) {
+	ctx := t.Context()
+	root := t.TempDir()
+	release := installMigrationCodex(t, root)
+	installOpenCodeFixture(t, root)
+	image := "example.invalid/app@sha256:" + strings.Repeat("a", 64)
+	host := filepath.Join(root, agentTarget, ".bundles", strings.Repeat("a", 64))
+	fixture := checkpointSourceFixture(t, image, map[string]any{"host_path": host, "guest_path": agentTarget, "read_only": true})
+	data, err := os.ReadFile(fixture.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, scenario := range []string{"publish", "checkpoint", "interrupted", "preflight", "rollback", "discard"} {
+		t.Run(scenario, func(t *testing.T) {
+			c := migrationRunner(t)
+			c.testAgentRoot = root
+			artifacts := checkpoint.Artifacts{Root: t.TempDir()}
+			store := &nativeArchiveStore{data: data}
+			id, op := uuid.NewString(), uuid.NewString()
+			record := checkpoint.Artifact{
+				Reference:      checkpoint.Reference{CheckpointID: op, ExportJobID: uuid.NewString(), SourceBoxID: id, ArcPath: "gs://test-bucket/migrations/" + op + "/archive.boxlite"},
+				SourceNativeID: "source", SHA256: fixture.SHA256, SizeBytes: int64(len(data)), PinnedImage: image,
+			}
+			if scenario == "checkpoint" {
+				record.SourceNativeID = ""
+			} else {
+				record.RequiresAgents = true
+			}
+			req := checkpoint.RestoreRequest{OperationID: op, Target: id, Sequence: 1, Mode: "create", Archive: record, PlatformEnv: map[string]string{"BOXLITE_BOX_ID": id}}
+			if scenario == "interrupted" {
+				bx, err := c.runtime.RunnerRestore(ctx, fixture.Path, "checkpoint-"+op, req.RestoreKey())
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer bx.Close()
+				if _, err := c.RestoreCheckpoint(ctx, req, uuid.NewString(), artifacts, store); err == nil || !strings.Contains(err.Error(), "lacks a verified agent bind") {
+					t.Fatalf("expected rejection for a missing trusted bind receipt, got %v", err)
+				}
+				return
+			}
+			if scenario == "preflight" {
+				if err := os.MkdirAll(codexReceiptDir(root), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(codexReceiptDir(root), 0o777); err != nil {
+					t.Fatal(err)
+				}
+				defer os.Chmod(codexReceiptDir(root), 0o700)
+				if _, err := c.RestoreCheckpoint(ctx, req, uuid.NewString(), artifacts, store); err == nil {
+					t.Fatal("accepted unsafe Codex receipt directory")
+				}
+				if _, err := c.runtime.GetInfo(ctx, "checkpoint-"+op); !sdk.IsNotFound(err) {
+					t.Fatalf("created candidate before preflight: %v", err)
+				}
+				return
+			}
+			result, err := c.RestoreCheckpoint(ctx, req, uuid.NewString(), artifacts, store)
+			if err != nil {
+				t.Fatal(err)
+			}
+			receipt := codexReceipt(root, result.NativeID)
+			switch scenario {
+			case "publish":
+				saved, err := os.ReadFile(receipt)
+				if err != nil || string(saved) != release || !hasCodexReceipt(root, uint32(os.Getuid()), result.NativeID) {
+					t.Fatalf("missing destination Codex receipt: %v", err)
+				}
+				again, err := c.RestoreCheckpoint(ctx, req, uuid.NewString(), artifacts, store)
+				if err != nil || again != result || store.downloads != 1 {
+					t.Fatalf("unexpected replay: %+v %v", again, err)
+				}
+			case "checkpoint":
+				if _, err := os.Stat(receipt); !os.IsNotExist(err) {
+					t.Fatal("ordinary checkpoint acquired a Codex receipt")
+				}
+			case "rollback", "discard":
+				if err := recordCodexMount(root, result.NativeID, release); err != nil {
+					t.Fatal(err)
+				}
+				if scenario == "rollback" {
+					err = c.CancelMigration(ctx, req)
+				} else {
+					err = c.DiscardMigrationSource(ctx, id, result.NativeID)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := os.Stat(receipt); !os.IsNotExist(err) {
+					t.Fatal("left the removed native Box's Codex receipt")
+				}
+			}
+		})
+	}
+}
+
+func TestDrainPreflightSourceMounts(t *testing.T) {
+	if os.Getenv("BOXLITE_TEST_MIGRATION_VM") != "1" {
+		t.Skip("requires a virtualization-capable host")
+	}
+	ctx := t.Context()
+	c := migrationRunner(t)
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.testAgentRoot = root
+	release := installOpenCodeFixture(t, root)
+	id := uuid.NewString()
+	bx, err := c.runtime.Create(ctx, "docker.io/library/alpine:3.21", sdk.WithName(id),
+		sdk.WithCmd("sleep", "240"), sdk.WithAutoRemove(false), sdk.WithBindMountReadOnly(release, openCodeTarget))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bx.Close()
+	if err := bx.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer bx.Stop(ctx)
+	pin, _, err := c.runningImage(ctx, id)
+	if err != nil || pin == "" {
+		t.Fatalf("expected a pinnable disk, got %q, %v", pin, err)
+	}
+	approved, mounts, err := c.MigrationSource(ctx, id)
+	if err != nil || approved != "" || mounts != "unsupported" {
+		t.Errorf("OpenCode alone allowed past preflight: approved=%q mounts=%q err=%v", approved, mounts, err)
+	}
+	info, err := bx.Info(ctx)
+	if err != nil || info.State != sdk.StateRunning {
+		t.Fatalf("source did not stay up: %+v, %v", info, err)
+	}
+	if err := bx.Stop(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.ExportMigration(ctx, id, t.TempDir()); err == nil || !strings.Contains(err.Error(), "mount") {
+		t.Fatalf("unsupported stopped source allowed to export: %v", err)
+	}
+}
+
+func TestDrainGuestFileRoundTrip(t *testing.T) {
+	if os.Getenv("BOXLITE_TEST_MIGRATION_VM") != "1" {
+		t.Skip("set BOXLITE_TEST_MIGRATION_VM=1 on a virtualization-capable host")
+	}
+	t.Run("bundle", func(t *testing.T) { drainGuestFileRoundTrip(t, false) })
+	t.Run("separate releases", func(t *testing.T) { drainGuestFileRoundTrip(t, true) })
+}
+
+func drainGuestFileRoundTrip(t *testing.T, separate bool) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
+	defer cancel()
+	a, b := migrationRunner(t), migrationRunner(t)
+	id := uuid.NewString()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.testAgentRoot, b.testAgentRoot = root, root
+	installMigrationCodex(t, root)
+	release := installOpenCodeFixture(t, root)
+	source, err := a.planAgentMounts(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := []sdk.BoxOption{sdk.WithName(id), sdk.WithAutoRemove(false), sdk.WithCmd("sleep", "240")}
+	if separate {
+		opts = append(opts, sdk.WithBindMountReadOnly(source.codex, codexTarget), sdk.WithBindMountReadOnly(source.openCode, openCodeTarget))
+	} else {
+		opts = append(opts, source.bind())
+	}
+	bx, err := a.runtime.Create(ctx, "docker.io/library/alpine:3.21", opts...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bx.Close()
+	if err := bx.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	value := uuid.NewString()
+	verified, mounts, err := a.MigrationSource(ctx, id)
+	if err != nil || !strings.Contains(verified, "@sha256:") {
+		t.Fatalf("running source was not pinnable: %q %v", verified, err)
+	}
+	if mounts != "required" {
+		t.Errorf("missing agent requirement: %q %v", mounts, err)
+	}
+	wrote, err := bx.Exec(ctx, "sh", "-c", `umask 077 && mkdir -p /root/.codex && printf %s "$1" > /drain-proof && cp /drain-proof /root/.codex/auth.json`, "sh", value)
+	if err != nil || wrote.ExitCode != 0 {
+		t.Fatalf("write: %+v %v", wrote, err)
+	}
+	if err := bx.Stop(ctx); err != nil {
+		t.Fatal(err)
+	}
+	ref := checkpoint.Reference{CheckpointID: uuid.NewString(), ExportJobID: uuid.NewString(), SourceBoxID: id, ArcPath: "gs://local-fixture/migrations/" + uuid.NewString() + "/archive.boxlite"}
+	artifacts := checkpoint.Artifacts{Root: filepath.Join(a.homeDir, "work", "checkpoints")}
+	rec, err := artifacts.Export(ctx, ref, func(ctx context.Context, dir string) (checkpoint.CaptureResult, error) {
+		return a.ExportMigration(ctx, id, dir)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(rec)
+	if err != nil || !bytes.Contains(raw, []byte(`"requiresAgents":true`)) {
+		t.Fatal("export lost the agent requirement")
+	}
+	if verified != rec.PinnedImage {
+		t.Fatalf("preflight and export disagree: %q, %q", verified, rec.PinnedImage)
+	}
+	// Plain archive imports retain the mutable tag but lack the resolved build.
+	plain, err := a.ExportBox(ctx, id, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy := migrationRunner(t)
+	imported, err := legacy.runtime.Import(ctx, plain, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer imported.Close()
+	if err := imported.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if pin, _, err := legacy.MigrationSource(ctx, id); err != nil || pin != "" {
+		t.Fatalf("legacy source unexpectedly pinnable: %q %v", pin, err)
+	}
+	if result, err := imported.Exec(ctx, "cat", "/drain-proof"); err != nil || result.ExitCode != 0 || result.Stdout != value {
+		t.Fatalf("preflight interrupted the live source: %+v %v", result, err)
+	}
+	if err := imported.Stop(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate B's filesystem at the same installation path, with different inodes.
+	if err := os.RemoveAll(source.bundle); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(release, release+"-old"); err != nil {
+		t.Fatal(err)
+	}
+	writeAgentFixture(t, release, openCodeFiles[1:]...)
+	if err := os.WriteFile(filepath.Join(release, "opencode"), []byte("runner-b"), 0o555); err != nil {
+		t.Fatal(err)
+	}
+	store := &migrationArchiveStore{}
+	if _, err := artifacts.Upload(ctx, rec, store); err != nil {
+		t.Fatal(err)
+	}
+	req := checkpoint.RestoreRequest{OperationID: ref.CheckpointID, Sequence: 1, Mode: "create", Target: id, Archive: rec, PlatformEnv: map[string]string{"BOXLITE_BOX_ID": id}}
+	if _, err := b.RestoreCheckpoint(ctx, req, uuid.NewString(), checkpoint.Artifacts{Root: filepath.Join(b.homeDir, "work", "checkpoints")}, store); err != nil {
+		t.Fatal(err)
+	}
+	dest, err := b.getOrFetchBox(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dest.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	agent, err := dest.Exec(ctx, "sh", "-c", `cd /opt/boxlite/agents/opencode && cat opencode && ! touch unexpected`)
+	if err != nil || agent.ExitCode != 0 || agent.Stdout != "runner-b" {
+		t.Fatalf("expected B's read-only agent bundle: %+v %v", agent, err)
+	}
+	if !hasCodexReceipt(root, uint32(os.Getuid()), dest.ID()) {
+		t.Fatal("missing Codex receipt for migrated guest")
+	}
+	read, err := dest.Exec(ctx, "sh", "-c", `cmp /root/.codex/auth.json /drain-proof && cat /drain-proof`)
+	if err != nil || read.ExitCode != 0 || read.Stdout != value {
+		t.Fatalf("target read: %+v %v", read, err)
+	}
+	if err := dest.Stop(ctx); err != nil {
+		t.Fatal(err)
 	}
 }

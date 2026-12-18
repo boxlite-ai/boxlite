@@ -28,14 +28,10 @@ import (
 )
 
 type ExecutorConfig struct {
-	Backend   backend.BoxBackend
-	Collector *metrics.Collector
-	Logger    *slog.Logger
-	// ArchiveStore and MigrateWorkDir are only needed for box migration. A
-	// runner deployed without object-store credentials leaves ArchiveStore nil
-	// and fails migration jobs explicitly instead of failing to start.
+	Backend           backend.BoxBackend
+	Collector         *metrics.Collector
+	Logger            *slog.Logger
 	ArchiveStore      storage.ArchiveStore
-	MigrateWorkDir    string
 	CheckpointWorkDir string
 }
 
@@ -47,7 +43,6 @@ type Executor struct {
 	backend           backend.BoxBackend
 	collector         *metrics.Collector
 	archiveStore      storage.ArchiveStore
-	migrateWorkDir    string
 	checkpointWorkDir string
 	operationMu       sync.Mutex
 	boxOperations     map[string]*boxOperation
@@ -98,7 +93,6 @@ func NewExecutor(reportCtx context.Context, cfg *ExecutorConfig) (*Executor, err
 		backend:           cfg.Backend,
 		collector:         cfg.Collector,
 		archiveStore:      cfg.ArchiveStore,
-		migrateWorkDir:    cfg.MigrateWorkDir,
 		checkpointWorkDir: cfg.CheckpointWorkDir,
 		secretFetcher:     newSecretFetcher(os.Getenv("SECRET_SERVER_URL"), os.Getenv("BOXLITE_RUNNER_ATTESTOR")),
 		jobcache:          newJobCache(defaultJobCacheTTL, defaultJobCacheCapacity, time.Now),
@@ -396,6 +390,8 @@ func (e *Executor) updateJobStatus(ctx context.Context, job *apiclient.Job, stat
 		span.RecordError(err)
 		span.SetAttributes(attribute.Bool("error", true))
 		span.SetStatus(codes.Error, "update job status failed")
+	} else if job.Type == apiclient.JOBTYPE_EXPORT_BOX && status == apiclient.JOBSTATUS_COMPLETED {
+		e.acknowledgeMigrationExport(ctx, job, resultMetadata)
 	}
 
 	return err

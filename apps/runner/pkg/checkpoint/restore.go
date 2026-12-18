@@ -164,7 +164,7 @@ func (r Restorer) restore(ctx context.Context, lease *TargetLease, request Resto
 			if record.Stage != "accepted" && record.Stage != "invalidated" && record.Stage != "preparing" {
 				return RestoreResult{}, fmt.Errorf("previous checkpoint operation has unfinished work")
 			}
-			record = &restoreRecord{Version: 1, Request: request, Stage: "preparing", PublishedID: record.PublishedID}
+			record = &restoreRecord{Version: 1, Request: request, Stage: "preparing", PublishedID: record.PublishedID, RollbackIDs: record.RollbackIDs}
 		}
 	}
 	current, err := r.Backend.Lookup(ctx, request.Target, "")
