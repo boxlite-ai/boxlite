@@ -496,6 +496,17 @@ impl BoxFilesystemLayout {
         self.box_dir.join(shared_dirs::SHARED)
     }
 
+    /// Aggregate exports must be disjoint from the system share.
+    pub(crate) fn single_file_dir(&self, tag: &str, aggregate: bool) -> PathBuf {
+        let mut dir = if aggregate {
+            self.root().join("user-volumes")
+        } else {
+            self.shared_dir().join("user-volumes")
+        };
+        dir.push(tag);
+        dir
+    }
+
     /// The container's exit file: shared/containers/{cid}/exit.json.
     ///
     /// Written by the guest when the box's main command exits. Distinct from

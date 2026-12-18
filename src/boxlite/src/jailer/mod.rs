@@ -358,10 +358,8 @@ fn build_path_access(
     }
 
     // User volumes. Directories are shared directly, so grant the VMM access.
-    // Single files are staged under shared_dir (granted above), so they need no
-    // grant here — this also keeps the file's host siblings out of the sandbox.
-    // A managed volume names no host path, so there is nothing to grant; the
-    // local runtime rejects one before boot anyway (`resolve_user_volumes`).
+    // Single files use the system share or a separate staging grant. Never
+    // grant their source directory. Managed grants also come from volume_access.
     for vol in volumes {
         if vol.managed_volume.is_some() && !vol.has_cloud_compat_marker() {
             continue;
@@ -385,11 +383,7 @@ fn build_path_access(
         }
     }
 
-    // Bind mounts from `BoxOptions::mounts`, by the same rules as the user
-    // volumes above: a directory is shared directly(TODO), so the VMM needs
-    // access to it; a single file is staged under shared_dir(TODO), which is
-    // already granted, so its host siblings stay out of the sandbox. A volume
-    // mount names no host path, and the local runtime refuses one before boot.
+    // Typed binds follow the same directory-only rule as user volumes.
     for mount in mounts {
         if mount.mount_type != MountType::Bind {
             continue;
@@ -1493,8 +1487,7 @@ mod tests {
 
         let paths = build_path_access(&layout, &volumes, &[]).unwrap();
 
-        // A single file is staged under shared_dir, so it must not widen path
-        // access to the file or its parent (which would expose host siblings).
+        // Granting the source parent would expose host siblings.
         assert!(
             paths.iter().all(|p| p.path != file && p.path != parent),
             "single-file volume must not grant its host file or parent dir"
