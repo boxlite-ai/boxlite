@@ -4,6 +4,45 @@ use std::path::{Path, PathBuf};
 
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 
+/// A failed start may have left snapshots or hard links inside the system share.
+/// Only unlink declared files. Unexpected entries prevent re-exporting the tree.
+pub(crate) fn clear_shared_staging<'a>(
+    mounts: &Path,
+    files: impl Iterator<Item = (&'a str, &'a str)>,
+) -> BoxliteResult<()> {
+    use nix::errno::Errno;
+    use nix::fcntl::{OFlag, open, openat};
+    use nix::sys::stat::Mode;
+    use nix::unistd::{UnlinkatFlags, unlinkat};
+
+    let flags = OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    let cleanup = || -> nix::Result<()> {
+        let parent = open(mounts, flags, Mode::empty())?;
+        let root = match openat(&parent, "user-volumes", flags, Mode::empty()) {
+            Err(Errno::ENOENT) => return Ok(()),
+            result => result?,
+        };
+        for (tag, name) in files {
+            let dir = match openat(&root, tag, flags, Mode::empty()) {
+                Err(Errno::ENOENT) => continue,
+                result => result?,
+            };
+            match unlinkat(&dir, name, UnlinkatFlags::NoRemoveDir) {
+                Ok(()) | Err(Errno::ENOENT) => (),
+                Err(error) => return Err(error),
+            }
+            unlinkat(&root, tag, UnlinkatFlags::RemoveDir)?;
+        }
+        unlinkat(&parent, "user-volumes", UnlinkatFlags::RemoveDir)
+    };
+    cleanup().map_err(|error| {
+        BoxliteError::Storage(format!(
+            "Cannot clear single-file staging at '{}': {error}",
+            mounts.join("user-volumes").display()
+        ))
+    })
+}
+
 /// Stage a single file into `staging_dir` so virtio-fs can share a directory
 /// that contains only that file (never the file's host siblings).
 ///
