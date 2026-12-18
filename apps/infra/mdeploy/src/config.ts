@@ -33,7 +33,7 @@ import type { ApiRequest } from '../stack/api.ts'
 import type { AlarmRequest, AlarmThreshold } from '../stack/alarms.ts'
 import type { CacheRequest, CacheSize } from '../stack/cache.ts'
 import type { ClickHouseMode, ClickHouseRequest } from '../stack/clickhouse.ts'
-import { DATABASE_ALIASES, type DatabaseRequest } from '../stack/database.ts'
+import { CLOUD_SQL_EDITIONS, DATABASE_ALIASES, type DatabaseRequest } from '../stack/database.ts'
 import { RUNNER_SIZES, type RunnerRequest } from '../stack/runners.ts'
 import type { StorageRequest } from '../stack/storage.ts'
 
@@ -177,10 +177,14 @@ const parseDatabase = (
   where: string,
   { partial, home }: { partial: boolean; home?: Cloud },
 ): Partial<DatabaseRequest> => {
-  const block = assertObject(raw, where)
+  const { edition, ...block } = assertObject(raw, where)
   const known = ['name', 'size', 'highlyAvailable', 'backupRetentionDays', 'protected'] as const
   assertKeys(block, known, where, { partial })
   const parsed: Partial<DatabaseRequest> = {}
+  if (edition !== undefined) {
+    if (home === 'aws') throw new DeployConfigError(`${where}.edition is only supported on GCP`)
+    parsed.edition = assertOneOf(edition, CLOUD_SQL_EDITIONS, `${where}.edition`)
+  }
   if ('name' in block) parsed.name = assertPattern(block.name, UNQUOTED_NAME, `${where}.name`)
   if ('size' in block) parsed.size = parseDatabaseSize(block.size, `${where}.size`, home)
   if ('highlyAvailable' in block) {

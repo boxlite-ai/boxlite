@@ -13,6 +13,7 @@
 
 export const DATABASE_ALIASES = ['small', 'standard', 'medium'] as const
 export type DatabaseAlias = (typeof DATABASE_ALIASES)[number]
+export const CLOUD_SQL_EDITIONS = ['ENTERPRISE', 'ENTERPRISE_PLUS'] as const
 
 export const isDatabaseAlias = (size: unknown): size is DatabaseAlias =>
   DATABASE_ALIASES.some((alias) => alias === size)
@@ -22,6 +23,8 @@ export type DatabaseRequest = {
   name: string
   /** A size alias on either cloud, or a literal Cloud SQL tier on GCP. */
   size: string
+  /** GCP only. The provider defaults to Enterprise for existing stages. */
+  edition?: (typeof CLOUD_SQL_EDITIONS)[number]
   /** Survive the loss of one availability zone. Costs roughly double. */
   highlyAvailable: boolean
   backupRetentionDays: number

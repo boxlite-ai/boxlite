@@ -160,7 +160,13 @@ const databaseSize = (home: 'aws' | 'gcp', size: unknown) => {
   return parseDeployConfig('deploy', config, home).database.size
 }
 
-test('Cloud SQL tiers are scoped to GCP and AWS keeps its size aliases', () => {
+test('Cloud SQL tiers and editions are scoped to GCP and AWS keeps its size aliases', () => {
+  const config = (edition: unknown) => JSON.stringify({ ...valid, database: { ...valid.database, edition } })
+  for (const edition of ['ENTERPRISE', 'ENTERPRISE_PLUS']) {
+    assert.deepEqual(parseDeployConfig('deploy', config(edition), 'gcp').database, { ...valid.database, edition })
+  }
+  assert.throws(() => parseDeployConfig('deploy', config('ENTERPRISE'), 'aws'), /edition/)
+  assert.throws(() => parseDeployConfig('deploy', config('PLUS'), 'gcp'), /edition must be one of/)
   assert.equal(databaseSize('gcp', 'db-custom-4-15360'), 'db-custom-4-15360')
   assert.throws(() => databaseSize('aws', 'db-custom-4-15360'), /must be one of small, standard, medium$/)
   for (const size of ['small', 'standard', 'medium']) {

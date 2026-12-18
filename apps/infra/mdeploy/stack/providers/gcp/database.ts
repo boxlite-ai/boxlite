@@ -24,18 +24,17 @@ import type { NetworkBinding } from '../../network.ts'
 import { instanceFor } from 'naming'
 import { secretServerVersion } from './secret-server.ts'
 
-/**
- * PostgreSQL 16 defaults to ENTERPRISE_PLUS. Keep the edition fixed at
- * ENTERPRISE for both aliases and direct tiers.
- */
 export const MACHINE = {
-  small: { tier: 'db-f1-micro', edition: 'ENTERPRISE' },
-  standard: { tier: 'db-g1-small', edition: 'ENTERPRISE' },
-  medium: { tier: 'db-custom-2-7680', edition: 'ENTERPRISE' },
+  small: 'db-f1-micro',
+  standard: 'db-g1-small',
+  medium: 'db-custom-2-7680',
 } as const
 
-export const cloudSqlMachine = (size: DatabaseRequest['size']) =>
-  isDatabaseAlias(size) ? MACHINE[size] : { tier: size, edition: 'ENTERPRISE' }
+// PostgreSQL 16 defaults to Enterprise Plus in Cloud SQL. Preserve Enterprise unless the stage opts in.
+export const cloudSqlMachine = (size: string, edition: DatabaseRequest['edition'] = 'ENTERPRISE') => ({
+  tier: isDatabaseAlias(size) ? MACHINE[size] : size,
+  edition,
+})
 
 /** Cloud SQL's own port, and the only one it listens on. */
 const PORT = '5432'
@@ -82,7 +81,7 @@ export const gcpDatabaseProvider =
         // both, because they refuse different callers.
         deletionProtection: request.protected,
         settings: {
-          ...cloudSqlMachine(request.size),
+          ...cloudSqlMachine(request.size, request.edition),
           // Regional survives the loss of one zone, at roughly double the cost.
           availabilityType: request.highlyAvailable ? 'REGIONAL' : 'ZONAL',
           backupConfiguration: {
