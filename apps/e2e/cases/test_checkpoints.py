@@ -1,6 +1,6 @@
 """Real REST/API/runner/VM checkpoint acceptance; requires configured storage.
 
-No fallback or missing-capability skip: run against the branch's deployed stack.
+The baseline case requires checkpoint support. Placement and upgrade cases use explicit fixtures.
 This case uses checkpoint storage and multiple guest lifecycles, so it is
 deliberately outside smoke tests.
 """
@@ -218,3 +218,30 @@ async def test_cross_runner_checkpoint_with_managed_agents(rt, image, checkpoint
             return
         await remove_box(rt, copy.id)
     pytest.skip(f"Cross-Runner restore unverified: all five restores landed on source Runner {source_runner}")
+
+
+@pytest.mark.e2e
+@pytest.mark.asyncio
+@pytest.mark.timeout(300)
+@pytest.mark.skipif(
+    not os.getenv("BOXLITE_E2E_LEGACY_AGENT_CHECKPOINT"),
+    reason="requires a disk checkpoint captured on a bundle-based Runner",
+)
+async def test_legacy_agent_checkpoint_restore_and_restart(rt):
+    checkpoint = await rt.checkpoints.get(os.environ["BOXLITE_E2E_LEGACY_AGENT_CHECKPOINT"])
+    assert checkpoint.state == "ready"
+    name = f"e2e-checkpoint-upgrade-{uuid.uuid4().hex[:12]}"
+    try:
+        copy = await rt.create(boxlite.BoxOptions(checkpoint=checkpoint.id), name=name)
+        for restart in (False, True):
+            if restart:
+                await copy.stop()
+                await wait_stopped(rt, copy.id)
+                copy = await rt.get(copy.id)
+                await copy.start()
+            await managed_runner(copy)
+            assert await shell(copy, 'printf "%s" "$BOXLITE_BOX_ID"') == copy.id
+            assert (await shell(copy, "cat /workspace/probe")).strip() == "legacy-agent-checkpoint"
+    finally:
+        await remove_box(rt, name)
+    assert (await rt.checkpoints.get(checkpoint.id)).state == "ready"

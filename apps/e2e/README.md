@@ -835,3 +835,18 @@ Agent mount and executable paths. It compares API Runner IDs and retries only
 successful same-Runner restores. After five successful restores on the source
 Runner, pytest reports a skip with the Runner ID. Restore errors and failed
 disk or mount checks fail immediately. No model credentials are needed.
+
+### Restore a pre-upgrade Agent checkpoint
+
+On a bundle-based Dev Runner, create an ordinary Box with managed Agents, write
+`legacy-agent-checkpoint` to `/workspace/probe`, stop the Box and save a disk
+checkpoint. Keep its ID. Run against upgraded Runners that lack the source
+bundle to exercise recovery without the old host directory.
+
+```bash
+BOXLITE_E2E_LEGACY_AGENT_CHECKPOINT="$checkpoint_id" make test:rest:e2e FILTER=legacy_agent_checkpoint
+```
+
+The test checks the restored Box ID, disk marker, read-only mount and both
+executables on first start and after restart. It removes only its temporary
+copy and verifies the supplied checkpoint remains ready.

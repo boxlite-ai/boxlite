@@ -140,7 +140,9 @@ completion, the next history read can confirm cancellation.
 To resume a saved Codex thread, call `await box.agents.get(agent_id)` on
 the Box that holds its history. After a disk migration or checkpoint restore,
 use the destination Box and the same agent ID, even if the Box ID changed.
-The destination Runner must provide Codex at the saved mount path.
+The destination Runner must provide Codex under `/opt/boxlite/agents`. Disk
+restore and migration use the destination installation even for archives
+created with an older Agent bundle.
 
 Each Box starts its own service. Anyone authorized to read the destination
 Box can access the history copied with its disk. Only threads saved before

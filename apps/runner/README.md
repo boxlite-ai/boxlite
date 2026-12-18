@@ -131,6 +131,12 @@ target path. The saved volume configuration supplies that path on restart and
 disk import. Both ordinary and privileged Boxes use the standard mount
 lifecycle. A privileged process can change its own mount view after startup.
 
+For disk checkpoint restore and migration, the Runner recognizes the old
+read-only local bind from `/opt/boxlite/agents/.bundles/<64 lowercase hex digits>`
+to `/opt/boxlite/agents`. It validates the destination installation and rewrites
+the host path in the import copy. Other volumes keep their original settings.
+A local restart still needs the directory recorded when the Box was created.
+
 A disk restore or migration can assign a new Box ID. Provision the same
 Agent directories on the destination Runner. Authorize the caller against
 the destination Box, then look up the saved thread there by its original

@@ -5,10 +5,13 @@
 package boxlite
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -18,6 +21,11 @@ import (
 
 // Check the read-only bind and writable volume on restart and after disk transfer.
 func TestManagedAgentMountsVM(t *testing.T) {
+	t.Run("direct", func(t *testing.T) { checkAgentTransfer(t, false) })
+	t.Run("legacy bundle", func(t *testing.T) { checkAgentTransfer(t, true) })
+}
+
+func checkAgentTransfer(t *testing.T, legacy bool) {
 	must := func(err error) {
 		t.Helper()
 		if err != nil {
@@ -71,7 +79,20 @@ func TestManagedAgentMountsVM(t *testing.T) {
 			installOpenCodeFixture(t, root)
 			writeAgentFixture(t, filepath.Join(root, codexTarget), "bin/codex")
 			must(os.WriteFile(filepath.Join(root, codexTarget, "NOTICE"), []byte("destination"), 0644))
-			box, err = client.runtime.Import(ctx, archive, "restored-agents")
+			if legacy {
+				// Represent the source host's saved path without writing to the test host's /opt.
+				archive, err = prepareImportArchive(archive, func(data []byte) ([]byte, error) {
+					source, _ := json.Marshal(mounts.source)
+					bundle, _ := json.Marshal(agentTarget + "/.bundles/" + strings.Repeat("a", 64))
+					if bytes.Count(data, source) != 1 {
+						return nil, fmt.Errorf("expected one source bind in exported manifest")
+					}
+					return bytes.Replace(data, source, bundle, 1), nil
+				})
+				must(err)
+			}
+			must(client.ImportBox(ctx, "restored-agents", archive))
+			box, err = client.runtime.Get(ctx, "restored-agents")
 			must(err)
 			defer box.Close()
 			id = box.ID()

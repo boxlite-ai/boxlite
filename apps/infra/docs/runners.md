@@ -70,8 +70,10 @@ Existing Boxes can keep their saved `.bundles/<hash>` mounts on the same
 Runner. Preserve each referenced path while its Box exists, even when stopped.
 New Boxes mount the entire directory read-only and can read these snapshots.
 Keep only public Agent files in them. The fixed installation and the snapshots
-can coexist. Moving a Box with a saved snapshot path to another Runner still
-requires that exact path on the destination.
+can coexist. During migration and disk checkpoint restore, the destination
+Runner replaces the old read-only Agent bind in its local import copy with
+its validated installation root. The stored archive retains the original
+path. Provision both Agents on every destination before allowing imports.
 
 ```text
 Runner OS policy → verified CLI, license and scripts
