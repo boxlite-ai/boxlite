@@ -14,9 +14,13 @@ export interface AnalyticsSubjects {
 
 type Decision = { allowed: boolean | null; notice_version: number | null; decided_at: Date | null }
 type Subject = 'creator' | 'grant'
+/** `granted` needs a grant from every subject; `product` sends unless someone declined. */
+export type AnalyticsPurpose = 'granted' | 'product'
 const ttlMs = 30_000
+// A cached grant is the grant time in milliseconds, `off`, or empty when no current choice exists.
+const declined = 'off'
 export const analyticsConsentCacheKey = (kind: Subject, id: string) =>
-  `analytics:consent:v${analyticsNoticeVersion}:${kind}:${id}`
+  `analytics:consent:v${analyticsNoticeVersion}:s2:${kind}:${id}`
 
 function preference(row?: Decision) {
   const current = row?.allowed === false || (row?.allowed === true && row.notice_version === analyticsNoticeVersion)
@@ -67,7 +71,15 @@ export class AnalyticsConsentService {
     return preference(row)
   }
 
-  async decide(userId: string, allowed: boolean) {
+  /** Saves a choice; `null` deletes it so the default applies again. */
+  async decide(userId: string, allowed: boolean | null) {
+    if (allowed === null) {
+      await this.db.query('DELETE FROM product_analytics_consent WHERE user_id = $1', [userId])
+      if (this.redis.status === 'ready') {
+        void this.redis.del(analyticsConsentCacheKey('grant', userId)).catch(() => {})
+      }
+      return preference()
+    }
     const [row]: Decision[] = await this.db.query(
       `INSERT INTO product_analytics_consent AS existing (user_id, allowed, notice_version)
        VALUES ($1, $2, $3)
@@ -110,10 +122,11 @@ export class AnalyticsConsentService {
   }
 
   async consolePreference(userId: string, organizationId: string) {
-    const [row]: (Decision & { since: Date | null })[] = await this.db.query(
+    const [row]: (Decision & { since: Date | null; usage: boolean })[] = await this.db.query(
       `SELECT person.allowed, person.notice_version, person.decided_at,
          CASE WHEN person.allowed AND creator.allowed AND person.notice_version = $3 AND creator.notice_version = $3
-              THEN greatest(person.decided_at, creator.decided_at) END AS since
+              THEN greatest(person.decided_at, creator.decided_at) END AS since,
+         person.allowed IS DISTINCT FROM false AND creator.allowed IS DISTINCT FROM false AS usage
        FROM organization_user member JOIN organization o ON o.id = member."organizationId"
        LEFT JOIN product_analytics_consent person ON person.user_id = member."userId"
        LEFT JOIN product_analytics_consent creator ON creator.user_id = o."createdBy"
@@ -121,18 +134,19 @@ export class AnalyticsConsentService {
       [userId, organizationId, analyticsNoticeVersion],
     )
     if (!row) throw new ForbiddenException('Organization membership required')
-    return { ...preference(row), enabledFrom: row.since?.toISOString() ?? null }
+    return { ...preference(row), usage: row.usage, enabledFrom: row.since?.toISOString() ?? null }
   }
 
-  private async subject(kind: Subject, id: string, admitCold: () => boolean): Promise<string> {
+  /** The cached or stored value, or `null` when it cannot be read now. */
+  private async subject(kind: Subject, id: string, admitCold: () => boolean): Promise<string | null> {
     const key = analyticsConsentCacheKey(kind, id)
     const cached = await sharedRead(this.cacheReads, key, () => this.redis.get(key))
     if (cached !== null) return cached
-    if (!this.maxSqlReads || !admitCold()) return ''
+    if (!this.maxSqlReads || !admitCold()) return null
     return sharedRead(this.databaseReads, key, () => this.readDatabase(kind, id, key))
   }
 
-  private async readDatabase(kind: Subject, id: string, key: string): Promise<string> {
+  private async readDatabase(kind: Subject, id: string, key: string): Promise<string | null> {
     if (this.activeSqlReads < this.maxSqlReads) this.activeSqlReads++
     else await new Promise<void>((resolve) => this.sqlWaiters.push(resolve))
     const expiresAt = Date.now() + ttlMs
@@ -141,9 +155,10 @@ export class AnalyticsConsentService {
       const sql =
         kind === 'creator'
           ? 'SELECT "createdBy" AS value FROM organization WHERE id = $1'
-          : `SELECT ceil(extract(epoch FROM decided_at) * 1000)::bigint::text AS value
-           FROM product_analytics_consent WHERE user_id = $1 AND allowed AND notice_version = $2`
-      const [row]: { value: string }[] = await this.db.query(
+          : `SELECT CASE WHEN NOT allowed THEN '${declined}'
+                WHEN notice_version = $2 THEN ceil(extract(epoch FROM decided_at) * 1000)::bigint::text END AS value
+           FROM product_analytics_consent WHERE user_id = $1`
+      const [row]: { value: string | null }[] = await this.db.query(
         sql,
         kind === 'creator' ? [id] : [id, analyticsNoticeVersion],
       )
@@ -155,16 +170,21 @@ export class AnalyticsConsentService {
       else this.activeSqlReads--
     }
     // Cache misses and denials, too. Slow reads must not extend a stale decision's lifetime.
-    if (Date.now() >= expiresAt) return ''
+    if (Date.now() >= expiresAt) return null
     await this.redis.set(key, value, 'PXAT', expiresAt, 'NX')
     return value
   }
 
+  /**
+   * Calls `send` once the subjects' choices allow the event. `personal` is true only when every
+   * user subject granted before `occurredAt`; otherwise the event must not identify a person.
+   */
   async dispatch(
     subjects: AnalyticsSubjects,
     occurredAt: Date,
-    send: () => Promise<void>,
+    send: (personal: boolean) => Promise<void>,
     onSkip?: (reason: string) => void,
+    purpose: AnalyticsPurpose = 'product',
   ): Promise<boolean> {
     const skip = (reason: string): false => {
       onSkip?.(reason)
@@ -184,6 +204,7 @@ export class AnalyticsConsentService {
       cold = true
       return true
     }
+    let personal = true
     try {
       const users = new Set(subjects.users)
       for (const org of new Set(subjects.organizations)) {
@@ -194,13 +215,16 @@ export class AnalyticsConsentService {
       if (!users.size) return skip('no_subjects')
       for (const user of users) {
         const grant = await this.subject('grant', user, admitCold)
-        if (!/^\d+$/.test(grant)) return skip('consent_grant_unavailable')
-        if (Number(grant) > at) return skip('consent_after_event')
+        if (grant === null) return skip('consent_unavailable')
+        if (grant === declined) return skip('consent_declined')
+        if (/^\d+$/.test(grant) && Number(grant) <= at) continue
+        if (purpose === 'granted') return skip(grant ? 'consent_after_event' : 'consent_grant_unavailable')
+        personal = false
       }
     } finally {
       if (cold) this.coldEvents--
     }
-    await send()
+    await send(personal)
     return true
   }
 }

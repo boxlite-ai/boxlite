@@ -109,52 +109,76 @@ databaseSuite('Product analytics consent in PostgreSQL', () => {
     }
   })
 
-  it('requires each distinct subject, including the recorded creator even outside current membership', async () => {
-    const send = jest.fn(async () => {})
+  it('sends personless events for undecided subjects and nothing once the member or creator is off', async () => {
+    const send = jest.fn<Promise<void>, [boolean]>(async () => {})
     const userOnly = { users: ['member'], organizations: [] }
     const orgOnly = { users: [], organizations: [org] }
     expect((await consent.preference('member')).allowed).toBeNull()
     await expect(consent.requireMember('creator', org)).rejects.toThrow('membership')
     await consent.requireMember('member', org)
-    expect(await consent.dispatch(both, new Date(), send)).toBe(false)
+    expect(await consent.consolePreference('member', org)).toMatchObject({
+      allowed: null,
+      usage: true,
+      enabledFrom: null,
+    })
+    expect(await consent.dispatch(both, new Date(), send)).toBe(true)
+    expect(await consent.dispatch(both, new Date(), send, undefined, 'granted')).toBe(false)
     await consent.decide('member', true)
     await delay(3)
     expect(await consent.dispatch(userOnly, new Date(), send)).toBe(true)
-    expect(await consent.dispatch(orgOnly, new Date(), send)).toBe(false)
-    expect(await consent.consolePreference('member', org)).toMatchObject({ allowed: true, enabledFrom: null })
-    await expect(consent.consolePreference('creator', org)).rejects.toThrow('membership')
+    expect(await consent.dispatch(both, new Date(), send)).toBe(true)
     const first = await consent.decide('creator', true)
     expect(await consent.decide('creator', true)).toEqual(first)
     await delay(3)
     expect((await consent.consolePreference('member', org)).enabledFrom).toBe(first.decidedAt)
     expect(await consent.dispatch(both, new Date(), send)).toBe(true)
-    expect(await consent.dispatch({ users: ['creator'], organizations: [org, org] }, new Date(), send)).toBe(true)
+    expect(await consent.dispatch(both, new Date(), send, undefined, 'granted')).toBe(true)
+    expect(send.mock.calls.map(([personal]) => personal)).toEqual([false, true, false, true, true])
     expect(await consent.dispatch({ users: [], organizations: [] }, new Date(), send)).toBe(false)
     expect(await consent.dispatch({ users: ['member'], organizations: [randomUUID()] }, new Date(), send)).toBe(false)
     await consent.decide('member', false)
+    expect(await consent.consolePreference('member', org)).toMatchObject({ allowed: false, usage: false })
     expect(await consent.dispatch(both, new Date(), send)).toBe(false)
     expect(await consent.dispatch(orgOnly, new Date(), send)).toBe(true)
-    expect(send).toHaveBeenCalledTimes(4)
+    await consent.decide('member', null)
+    await consent.decide('creator', false)
+    expect(await consent.consolePreference('member', org)).toMatchObject({ allowed: null, usage: false })
+    expect(await consent.dispatch(both, new Date(), send)).toBe(false)
+    expect(await consent.dispatch(userOnly, new Date(), send)).toBe(true)
+    expect(send).toHaveBeenCalledTimes(7)
   })
-  it('discards pre-grant events, old notice versions, and events from a previous grant', async () => {
-    const send = jest.fn(async () => {})
+  it('clears a saved choice back to the default', async () => {
+    await consent.decide('member', false)
+    expect(await consent.decide('member', null)).toEqual({
+      allowed: null,
+      version: expect.any(Number),
+      decidedAt: null,
+    })
+    expect(await db.query("SELECT 1 FROM product_analytics_consent WHERE user_id = 'member'")).toEqual([])
+    expect(await consent.consolePreference('member', org)).toMatchObject({ allowed: null, usage: true })
+  })
+  it('keeps replay to current grants that predate the event and sends other events without a person', async () => {
+    const send = jest.fn<Promise<void>, [boolean]>(async () => {})
     const before = new Date()
     await delay(5)
     await consent.decide('creator', true)
     await consent.decide('member', true)
-    expect(await consent.dispatch(both, before, send)).toBe(false)
+    expect(await consent.dispatch(both, before, send, undefined, 'granted')).toBe(false)
+    expect(await consent.dispatch(both, before, send)).toBe(true)
     await delay(5)
     const during = new Date()
     await consent.decide('member', false)
     await delay(5)
     await consent.decide('member', true)
-    expect(await consent.dispatch(both, during, send)).toBe(false)
+    expect(await consent.dispatch(both, during, send, undefined, 'granted')).toBe(false)
     await db.query(
       "INSERT INTO product_analytics_consent (user_id, allowed, notice_version) VALUES ('old-notice',true,0)",
     )
     expect((await consent.preference('old-notice')).allowed).toBeNull()
-    expect(await consent.dispatch({ users: ['old-notice'], organizations: [] }, new Date(), send)).toBe(false)
-    expect(send).not.toHaveBeenCalled()
+    const oldNotice = { users: ['old-notice'], organizations: [] }
+    expect(await consent.dispatch(oldNotice, new Date(), send, undefined, 'granted')).toBe(false)
+    expect(await consent.dispatch(oldNotice, new Date(), send)).toBe(true)
+    expect(send.mock.calls).toEqual([[false], [false]])
   })
   it('shares 30-second decisions and coalesces cold reads during concurrent creates', async () => {
     await consent.decide('creator', true)
@@ -199,55 +223,68 @@ databaseSuite('Product analytics consent in PostgreSQL', () => {
   })
   it.each([
     [true, true, 1],
+    [null, null, 1],
+    [true, null, 1],
     [false, true, 0],
     [true, false, 0],
-  ])('delivers onboarding with viewer grant %s and creator grant %s (%i requests)', async (viewer, creator, count) => {
-    await consent.decide('member', viewer)
-    await consent.decide('creator', creator)
-    await delay(3)
-    const received: unknown[] = []
-    const server = createServer(async (req, res) => {
-      let body = ''
-      for await (const chunk of req) body += chunk
-      received.push(JSON.parse(body))
-      res.writeHead(200).end('{"status":1}')
-    })
-    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
-    const config: Record<string, string> = {
-      'posthog.apiKey': 'phc_test',
-      'posthog.host': 'http://127.0.0.1:' + (server.address() as AddressInfo).port,
-    }
-    const analytics = new AnalyticsService({ get: (key: string) => config[key] } as TypedConfigService, consent)
-    const console = new ConsoleAnalyticsController(consent, analytics)
-    try {
-      const occurredAt = new Date().toISOString()
-      await console.record({ userId: 'member' } as Parameters<typeof console.record>[0], org, {
-        event: 'console_onboarding_step',
-        page: RoutePath.QUICKSTART,
-        occurredAt,
-        action: 'quickstart_template_selected',
-        control: 'button',
-        selection: 'node',
+  ])(
+    'delivers onboarding with viewer choice %s and creator choice %s (%i requests)',
+    async (viewer, creator, count) => {
+      await consent.decide('member', viewer)
+      await consent.decide('creator', creator)
+      await delay(3)
+      const received: unknown[] = []
+      const server = createServer(async (req, res) => {
+        let body = ''
+        for await (const chunk of req) body += chunk
+        received.push(JSON.parse(body))
+        res.writeHead(200).end('{"status":1}')
       })
-      await analytics.onApplicationShutdown()
-      expect(received).toHaveLength(count)
-      if (count) {
-        expect(received[0]).toMatchObject({
-          batch: [
-            {
-              event: 'console_onboarding_step',
-              timestamp: occurredAt,
-              properties: { $groups: { organization: org }, action: 'quickstart_template_selected', selection: 'node' },
-            },
-          ],
-        })
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+      const config: Record<string, string> = {
+        'posthog.apiKey': 'phc_test',
+        'posthog.host': 'http://127.0.0.1:' + (server.address() as AddressInfo).port,
       }
-    } finally {
-      await analytics.onApplicationShutdown()
-      await new Promise<void>((resolve) => server.close(() => resolve()))
-    }
-  })
-  it('sends CI webhook usage only when the creator consented before job creation', async () => {
+      const analytics = new AnalyticsService({ get: (key: string) => config[key] } as TypedConfigService, consent)
+      const console = new ConsoleAnalyticsController(consent, analytics)
+      try {
+        const occurredAt = new Date().toISOString()
+        await console.record({ userId: 'member' } as Parameters<typeof console.record>[0], org, {
+          event: 'console_onboarding_step',
+          page: RoutePath.QUICKSTART,
+          occurredAt,
+          action: 'quickstart_template_selected',
+          control: 'button',
+          selection: 'node',
+        })
+        await analytics.onApplicationShutdown()
+        expect(received).toHaveLength(count)
+        if (count) {
+          const personal = viewer === true && creator === true
+          expect(received[0]).toMatchObject({
+            batch: [
+              {
+                event: 'console_onboarding_step',
+                timestamp: occurredAt,
+                distinct_id: personal ? 'member' : `organization_${org}`,
+                properties: {
+                  $groups: { organization: org },
+                  action: 'quickstart_template_selected',
+                  selection: 'node',
+                },
+              },
+            ],
+          })
+          const [{ properties }] = (received[0] as { batch: { properties: Record<string, unknown> }[] }).batch
+          expect(properties.$process_person_profile).toBe(personal ? undefined : false)
+        }
+      } finally {
+        await analytics.onApplicationShutdown()
+        await new Promise<void>((resolve) => server.close(() => resolve()))
+      }
+    },
+  )
+  it('keys CI webhook usage to the creator only when the grant predates job creation', async () => {
     const received: string[] = []
     const server = createServer((req, res) => {
       let body = ''
@@ -283,9 +320,14 @@ databaseSuite('Product analytics consent in PostgreSQL', () => {
         })
       }
       await analytics.onApplicationShutdown()
-      expect(received).toHaveLength(1)
-      expect(received[0]).toContain('after-grant')
-      expect(received[0]).not.toContain('before-grant')
+      const events = received.map((body) => JSON.parse(body).batch[0])
+      const byJob = Object.fromEntries(events.map((event) => [event.properties['correlation.id'], event]))
+      expect(Object.keys(byJob).sort()).toEqual(['after-grant', 'before-grant'])
+      expect(byJob['after-grant'].distinct_id).not.toBe(`organization_${org}`)
+      expect(byJob['before-grant']).toMatchObject({
+        distinct_id: `organization_${org}`,
+        properties: { $process_person_profile: false },
+      })
     } finally {
       await analytics.onApplicationShutdown()
       await new Promise<void>((resolve) => server.close(() => resolve()))

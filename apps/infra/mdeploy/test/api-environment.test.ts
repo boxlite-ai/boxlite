@@ -176,6 +176,8 @@ for (const home of ['aws', 'gcp'] as const) {
     ['DB_POOL_MAX', '25'],
     ['POSTHOG_CONSENT_BACKLOG_LIMIT', undefined],
     ['POSTHOG_CONSENT_BACKLOG_LIMIT', '250'],
+    ['GOOGLE_TAG_MANAGER_ID', undefined],
+    ['GOOGLE_TAG_MANAGER_ID', 'GTM-TEST123'],
     ...[undefined, '1', '3', '63'].map((minimum) => ['PLATFORM_SUBDOMAIN_MIN_LENGTH', minimum] as const),
   ] as const) {
     test(`${home} delivers ${key} ${value ?? '(unset)'} from the stage group`, () => {

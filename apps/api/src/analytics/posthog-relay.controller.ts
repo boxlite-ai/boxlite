@@ -109,9 +109,15 @@ export class PostHogRelayController {
     const host = this.requireHost()
     await this.consent.requireMember(actor.userId, org)
     if (Number(req.headers['content-length']) > relayBodyLimitBytes) return discard(req, res, 413)
-    const sent = await this.consent.dispatch({ users: [actor.userId], organizations: [org] }, new Date(), async () => {
-      res.status((await forward(req, `${posthogUpstream(host, 'api')}/${endpoint}/${query(req)}`)).status).end()
-    })
+    const sent = await this.consent.dispatch(
+      { users: [actor.userId], organizations: [org] },
+      new Date(),
+      async () => {
+        res.status((await forward(req, `${posthogUpstream(host, 'api')}/${endpoint}/${query(req)}`)).status).end()
+      },
+      undefined,
+      'granted',
+    )
     if (!sent) discard(req, res, 204)
   }
 

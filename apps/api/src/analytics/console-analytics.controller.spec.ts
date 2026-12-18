@@ -29,7 +29,7 @@ describe('Console analytics HTTP boundary', () => {
   const logs: string[] = []
   const exporter = new InMemoryLogRecordExporter()
   const provider = new LoggerProvider({ processors: [new SimpleLogRecordProcessor(exporter)] })
-  const decide = jest.fn(async (_id: string, allowed: boolean) => ({ allowed }))
+  const decide = jest.fn(async (_id: string, allowed: boolean | null) => ({ allowed }))
   const consent = {
     claimSignupOrganization: jest.fn(async (): Promise<string | undefined> => undefined),
     decide,
@@ -224,6 +224,16 @@ describe('Console analytics HTTP boundary', () => {
       ).status,
     ).toBe(200)
     expect(decide).toHaveBeenCalledWith('member', false)
+    expect(
+      (await request('/analytics/consent', 'PUT', bearer, { allowed: null, version: analyticsNoticeVersion })).status,
+    ).toBe(200)
+    expect(decide).toHaveBeenLastCalledWith('member', null)
+    for (const allowed of [undefined, 'yes']) {
+      expect(
+        (await request('/analytics/consent', 'PUT', bearer, { allowed, version: analyticsNoticeVersion })).status,
+      ).toBe(400)
+    }
+    expect(decide).toHaveBeenCalledTimes(2)
   })
   it('accepts only known templates and controls for the member’s organization', async () => {
     const events = '/analytics/organizations/' + org + '/console-events'

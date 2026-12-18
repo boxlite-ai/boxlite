@@ -1732,7 +1732,7 @@ flowchart LR
     CI[Managed CI execution] --> Event[Business event]
     Image[Started tenant image] --> Event
     Ingest --> Event
-    Event --> Consent[Check personal and creator grants]
+    Event --> Consent[Check personal and creator choices]
     Consent -->|Eligible| PH[PostHog]
     Event --> OTLP[OTLP / HyperDX]
 ```
@@ -1750,7 +1750,7 @@ The hosted API records CI activity after accepting a signed GitHub `workflow_job
 A BoxLite resource label on `queued` emits `cloud.ci.request` at `created_at`.
 An assigned runner ID and BoxLite JIT name on `in_progress` or `completed` emit `runner_started` at `started_at` or `runner_completed` at `completed_at`.
 Completion counts the reported end of execution for every conclusion, including failure.
-The creator's current analytics grant must cover Job creation (`ci.job_created_at` on usage events), including for delayed deliveries.
+A creator's grant that predates Job creation (`ci.job_created_at` on usage events) keeps those events person-keyed, including for delayed deliveries; without one they are organization-keyed.
 Each accepted receipt has its own event ID. All three phases share an opaque Job correlation ID, derived from installation, repository and Job IDs.
 Count distinct correlation IDs for unique Jobs or event IDs for observations. Missing webhooks and dropped analytics can leave a partial lifecycle.
 These observations identify the receiving API environment and organization. They do not identify the executing Box or Listener.
@@ -1814,13 +1814,27 @@ Status polling, terminal resize frames, credential introspection and local-only 
 The producer uses the existing `POSTHOG_API_KEY`, `POSTHOG_HOST` and `POSTHOG_ENVIRONMENT` settings.
 Cloud deployments set `POSTHOG_ENVIRONMENT` to the deployed stage name on both AWS and GCP.
 Without the key or host, analytics is disabled while business operations and operational logs continue.
-Product analytics requires a current, explicit personal grant. An organization inherits its recorded creator’s choice. An event that identifies both a person and an organization needs both grants. An unknown subject, an unavailable decision, or an event predating the most recent grant produces no PostHog event. Dashboard activity and Cloud metrics therefore describe the consenting population. Operational logging, metering and functional flag evaluation run independently.
+
+Product analytics is on by default; a saved "off" withdraws it.
+An organization inherits its recorded creator's choice, so an event is dropped when the member or the creator saved "off".
+
+| Subjects' saved choices                                        | PostHog event                                                                                                       |
+| -------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| Any member or creator "off"                                    | None                                                                                                                |
+| Every user named holds a current grant that predates the event | Person-keyed                                                                                                        |
+| Otherwise                                                      | Distinct ID `organization_<id>`, `$process_person_profile: false`, no `user.*` or `organization_user_id` properties |
+
+Organization-keyed events need an organization, so `user.login` without one is dropped.
+Session recordings, error reports (the Console relay) and signup attribution still need current grants from every subject.
+An unknown subject or an unavailable decision produces no PostHog event.
+
+Operational logging, metering and functional flag evaluation run independently.
 
 Each event gets an asynchronous consent check and, if eligible, one HTTP attempt. An API instance shares concurrent reads for the same subject.
 Only messages needing a SQL lookup count towards the per-process backlog. Set `POSTHOG_CONSENT_BACKLOG_LIMIT` in the mstage API group to override the default of 1,000. Each excess message increments `posthog_consent_backlog_dropped_total`.
 Up to two SQL consent reads run concurrently on a pool of at least three connections, one on a pool of two, and none on a pool of one.
 The SQL slot is released after the query. HTTP deliveries have no application-level concurrency limit.
-Redis caches each organization creator and each user's grant time or denial for 30 seconds. A cache miss reads PostgreSQL without an explicit lock; the read finishes before the PostHog transfer.
+Redis caches each organization creator and each user's grant time, `off` or no choice for 30 seconds. A cache miss reads PostgreSQL without an explicit lock; the read finishes before the PostHog transfer.
 Saving a choice invalidates that user's cache entry, and linking accounts invalidates the moved organizations' cached creators. An in-flight transfer may finish after withdrawal. A stale cache entry expires within 30 seconds.
 The Console reads membership and effective consent together when loading organization preferences. A saturated consent backlog or unavailable Redis, database or transport can lose optional analytics. Retention follows the PostHog project.
 

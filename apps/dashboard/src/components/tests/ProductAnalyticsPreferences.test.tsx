@@ -6,16 +6,12 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter, Link } from 'react-router-dom'
 import { getByRole, queryByRole } from '@testing-library/dom'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import {
-  ProductAnalyticsProvider,
-  ProductAnalyticsSettings,
-  WelcomeAnalyticsConsent,
-} from '../ProductAnalyticsPreferences'
+import { ProductAnalyticsProvider, ProductAnalyticsSettings } from '../ProductAnalyticsPreferences'
 import { captureSignupEntry, clearSignupSource } from '@/lib/signup-attribution'
 import { recordConsoleTabSelection } from '@/hooks/useConsoleAnalytics'
 import { BOX_TEMPLATES } from '@/lib/quickstart/box-templates'
 import { getOnboardingInterfaces } from '@/lib/onboarding-code-examples'
-import { validOnboardingInteraction, type AnalyticsPreference } from '../../../../shared/console-analytics'
+import { validOnboardingInteraction } from '../../../../shared/console-analytics'
 import { RoutePath } from '@/enums/RoutePath'
 import { analyticsNoticeVersion } from '../../../../shared/console-analytics'
 
@@ -36,7 +32,11 @@ let host: HTMLDivElement
 let client: QueryClient
 let organizationId: string
 let allowed: boolean | null
+let creatorOff: boolean
 const pause = () => new Promise<void>((r) => setTimeout(r, 5))
+const usageSwitch = () => getByRole(host, 'switch', { name: 'Usage analytics' })
+const recordingSwitch = () => getByRole(host, 'switch', { name: 'Session recordings and error reports' })
+const saved = (choice: boolean | null) => ['/analytics/consent', { allowed: choice, version: analyticsNoticeVersion }]
 
 async function mount(path = '/dashboard/boxes?secret=raw-query') {
   await act(async () => {
@@ -45,7 +45,6 @@ async function mount(path = '/dashboard/boxes?secret=raw-query') {
         <MemoryRouter initialEntries={[path]}>
           <ProductAnalyticsProvider>
             <ProductAnalyticsSettings />
-            <WelcomeAnalyticsConsent />
             <button data-console-action="new_box">Private project name</button>
             <button data-console-action="quickstart_template_selected" data-console-selection="pgvector">
               Select pgvector
@@ -77,8 +76,13 @@ beforeEach(() => {
   vi.resetAllMocks()
   organizationId = 'organization'
   allowed = null
+  creatorOff = false
   http.get.mockImplementation(async () => ({
-    data: { allowed, enabledFrom: allowed ? new Date(0).toISOString() : null },
+    data: {
+      allowed,
+      usage: allowed !== false && !creatorOff,
+      enabledFrom: allowed && !creatorOff ? new Date(0).toISOString() : null,
+    },
   }))
   http.put.mockImplementation(async (_path, choice) => {
     allowed = choice.allowed
@@ -97,73 +101,80 @@ afterEach(async () => {
   localStorage.clear()
   clearSignupSource()
 })
-it('starts off, ignores the old browser choice, and sends only subsequent sanitized activity', async () => {
-  localStorage.setItem('privacy_consent_person', JSON.stringify({ analytics: true }))
+it('is on by default, ignores the old browser choice, and sends only sanitized activity', async () => {
+  localStorage.setItem('privacy_consent_person', JSON.stringify({ analytics: false }))
   await mount()
-  const grant = Promise.withResolvers<{ data: AnalyticsPreference }>()
-  http.put.mockReturnValueOnce(grant.promise)
-  expect(getByRole(host, 'switch', { name: 'Product analytics' }).getAttribute('aria-checked')).toBe('false')
-  await click('Private project name')
-  await click('Product analytics', 'switch')
-  expect(http.put).toHaveBeenCalledWith('/analytics/consent', { allowed: true, version: analyticsNoticeVersion })
-  expect(http.post).not.toHaveBeenCalled()
+  expect(usageSwitch().getAttribute('aria-checked')).toBe('true')
+  expect(recordingSwitch().getAttribute('aria-checked')).toBe('false')
   await click('terminal content')
-  expect(http.post).not.toHaveBeenCalled()
   await click('Private project name')
   await act(async () => recordConsoleTabSelection('view_billing_wallet'))
   await click('Open private box', 'link')
+  expect(http.put).not.toHaveBeenCalled()
   const events = http.post.mock.calls.map(([, e]) => e)
   expect(events.map((e) => e.event)).toEqual([
+    '$pageview',
     'console_control_click',
     'console_control_click',
     'console_control_click',
     '$pageview',
   ])
-  expect(events[0]).toMatchObject({ action: 'new_box', page: '/dashboard/boxes' })
-  expect(events[1]).toMatchObject({ action: 'view_billing_wallet', control: 'tab' })
-  expect(events[2].destination).toBe('/dashboard/boxes/:boxId')
-  expect(events[3].page).toBe('/dashboard/boxes/:boxId')
+  expect(events[0]).toMatchObject({ page: '/dashboard/boxes' })
+  expect(events[1]).toMatchObject({ action: 'new_box', page: '/dashboard/boxes' })
+  expect(events[2]).toMatchObject({ action: 'view_billing_wallet', control: 'tab' })
+  expect(events[3].destination).toBe('/dashboard/boxes/:boxId')
+  expect(events[4].page).toBe('/dashboard/boxes/:boxId')
   expect(JSON.stringify(events)).not.toMatch(
     /raw-query|private-box-id|private-referrer|Private project name|terminal content/,
   )
-  await act(async () =>
-    grant.resolve({ data: { allowed: true, version: analyticsNoticeVersion, decidedAt: new Date().toISOString() } }),
-  )
-  await act(pause)
-  expect(http.get).toHaveBeenCalledTimes(1)
-  await click('Product analytics', 'switch')
-  expect(http.put).toHaveBeenLastCalledWith('/analytics/consent', { allowed: false, version: analyticsNoticeVersion })
-  await click('Private project name')
-  expect(http.post).toHaveBeenCalledTimes(4)
 })
-it('stops reporting when scoped consent is denied despite a personal grant', async () => {
+it('sends nothing when the organization creator turned analytics off', async () => {
+  creatorOff = true
   await mount()
-  await click('Product analytics', 'switch')
   await click('Private project name')
-  expect(http.post).toHaveBeenCalledTimes(1)
-
-  http.get.mockResolvedValueOnce({ data: { allowed: true, enabledFrom: null } })
-  await act(async () => {
-    await client.invalidateQueries()
-    await pause()
-  })
   await click('Open private box', 'link')
-
-  expect(http.get).toHaveBeenCalledTimes(2)
-  expect(http.post).toHaveBeenCalledTimes(1)
-  expect(getByRole(host, 'switch', { name: 'Product analytics' }).getAttribute('aria-checked')).toBe('true')
+  expect(http.post).not.toHaveBeenCalled()
+  expect(usageSwitch().getAttribute('aria-checked')).toBe('true')
+})
+it('saves a refusal when usage is turned off and clears it when turned back on', async () => {
+  await mount()
+  http.post.mockClear()
+  await click('Usage analytics', 'switch')
+  expect(http.put).toHaveBeenLastCalledWith(...saved(false))
+  expect(usageSwitch().getAttribute('aria-checked')).toBe('false')
+  await click('Private project name')
+  expect(http.post).not.toHaveBeenCalled()
+  await click('Usage analytics', 'switch')
+  expect(http.put).toHaveBeenLastCalledWith(...saved(null))
+  expect(usageSwitch().getAttribute('aria-checked')).toBe('true')
+  await click('Private project name')
+  expect(http.post.mock.calls.map(([, e]) => e.event)).toEqual(['console_control_click'])
+})
+it('grants recordings, clears them back to the default, and turns them off with usage', async () => {
+  await mount()
+  await click('Session recordings and error reports', 'switch')
+  expect(http.put).toHaveBeenLastCalledWith(...saved(true))
+  expect(recordingSwitch().getAttribute('aria-checked')).toBe('true')
+  await click('Session recordings and error reports', 'switch')
+  expect(http.put).toHaveBeenLastCalledWith(...saved(null))
+  expect(recordingSwitch().getAttribute('aria-checked')).toBe('false')
+  expect(usageSwitch().getAttribute('aria-checked')).toBe('true')
+  await click('Session recordings and error reports', 'switch')
+  await click('Usage analytics', 'switch')
+  expect(http.put).toHaveBeenLastCalledWith(...saved(false))
+  expect(recordingSwitch().getAttribute('aria-checked')).toBe('false')
+  expect(usageSwitch().getAttribute('aria-checked')).toBe('false')
 })
 it('keeps reporting off when a fresh denial arrives during a failed withdrawal', async () => {
   await mount()
-  await click('Product analytics', 'switch')
   await click('Private project name')
-  expect(http.post).toHaveBeenCalledTimes(1)
+  const sent = http.post.mock.calls.length
 
   const withdrawal = Promise.withResolvers<never>()
   http.put.mockReturnValueOnce(withdrawal.promise)
-  await click('Product analytics', 'switch')
-  expect(http.put).toHaveBeenLastCalledWith('/analytics/consent', { allowed: false, version: analyticsNoticeVersion })
-  http.get.mockResolvedValueOnce({ data: { allowed: true, enabledFrom: null } })
+  await click('Usage analytics', 'switch')
+  expect(http.put).toHaveBeenLastCalledWith(...saved(false))
+  http.get.mockResolvedValueOnce({ data: { allowed: false, usage: false, enabledFrom: null } })
   await act(async () => {
     await client.invalidateQueries()
     await pause()
@@ -171,38 +182,11 @@ it('keeps reporting off when a fresh denial arrives during a failed withdrawal',
   await act(async () => withdrawal.reject(new Error('network unavailable')))
   await click('Open private box', 'link')
 
-  expect(http.post).toHaveBeenCalledTimes(1)
+  expect(http.post).toHaveBeenCalledTimes(sent)
 })
-it('keeps analytics off if a user continues without granting consent', async () => {
-  await mount()
-  expect(getByRole(host, 'switch', { name: 'Product analytics' }).getAttribute('aria-checked')).toBe('false')
-  await click('Open private box', 'link')
-  expect(http.put).not.toHaveBeenCalled()
-  expect(http.post).not.toHaveBeenCalled()
-})
-it('lets the welcome checkbox withdraw the grant it just saved', async () => {
-  await mount()
-  const welcome = () => getByRole<HTMLInputElement>(host, 'checkbox', { name: /Share Console\/Feature usage/ })
-  const toggle = async () => {
-    await act(async () => {
-      welcome().click()
-      await pause()
-    })
-    await act(pause)
-  }
-  await toggle()
-  expect(http.put).toHaveBeenLastCalledWith('/analytics/consent', { allowed: true, version: analyticsNoticeVersion })
-  expect(welcome().checked).toBe(true)
-  await toggle()
-  expect(http.put).toHaveBeenLastCalledWith('/analytics/consent', { allowed: false, version: analyticsNoticeVersion })
-  expect(welcome().checked).toBe(false)
-  expect(getByRole(host, 'switch', { name: 'Product analytics' }).getAttribute('aria-checked')).toBe('false')
-})
-it('honors an existing grant on the first admitted view and skips failed preference reads', async () => {
-  allowed = true
+it('skips failed preference reads', async () => {
   await mount()
   expect(http.post).toHaveBeenCalledTimes(1)
-  expect(http.post.mock.calls[0][1]).toMatchObject({ event: '$pageview', page: '/dashboard/boxes' })
   http.get.mockRejectedValue(Error('offline'))
   await act(async () => {
     await client.invalidateQueries()
@@ -212,23 +196,21 @@ it('honors an existing grant on the first admitted view and skips failed prefere
   expect(http.post).toHaveBeenCalledTimes(1)
 })
 
-it('keeps the confirmed grant active when a withdrawal fails and allows a retry', async () => {
-  allowed = true
+it('keeps the confirmed choice when a withdrawal fails and allows a retry', async () => {
   await mount()
   const alreadySent = http.post.mock.calls.length
   http.put.mockRejectedValueOnce(new Error('network unavailable'))
-  await click('Product analytics', 'switch')
+  await click('Usage analytics', 'switch')
   expect(getByRole(host, 'alert').textContent).toContain('Could not confirm your preference')
   await click('Private project name')
   expect(http.post).toHaveBeenCalledTimes(alreadySent + 1)
-  expect(getByRole(host, 'switch', { name: 'Product analytics' }).getAttribute('aria-checked')).toBe('true')
-  await click('Product analytics', 'switch')
-  expect(getByRole(host, 'switch', { name: 'Product analytics' }).getAttribute('aria-checked')).toBe('false')
+  expect(usageSwitch().getAttribute('aria-checked')).toBe('true')
+  await click('Usage analytics', 'switch')
+  expect(usageSwitch().getAttribute('aria-checked')).toBe('false')
   expect(queryByRole(host, 'alert')).toBeNull()
 })
 
 it('collects until withdrawal succeeds and stops across cached organizations on acknowledgement', async () => {
-  allowed = true
   await mount()
   http.post.mockClear()
 
@@ -238,7 +220,7 @@ it('collects until withdrawal succeeds and stops across cached organizations on 
     allowed = false
     return { data: { allowed, version: analyticsNoticeVersion, decidedAt: new Date().toISOString() } }
   })
-  await click('Product analytics', 'switch')
+  await click('Usage analytics', 'switch')
   await click('Private project name')
   expect(http.post).toHaveBeenCalledTimes(1)
 
@@ -246,11 +228,11 @@ it('collects until withdrawal succeeds and stops across cached organizations on 
   await mount()
   const beforeWithdrawal = http.post.mock.calls.length
 
-  // Hold a GET started under the old grant across the acknowledged withdrawal.
+  // Hold a GET started before the acknowledged withdrawal.
   const oldRead = Promise.withResolvers<void>()
   http.get.mockImplementationOnce(async () => {
     await oldRead.promise
-    return { data: { allowed: true, enabledFrom: new Date(0).toISOString() } }
+    return { data: { allowed: null, usage: true, enabledFrom: null } }
   })
   await act(async () => {
     void client.invalidateQueries()
@@ -262,7 +244,7 @@ it('collects until withdrawal succeeds and stops across cached organizations on 
     oldRead.resolve()
     await pause()
   })
-  expect(getByRole(host, 'switch', { name: 'Product analytics' }).getAttribute('aria-checked')).toBe('false')
+  expect(usageSwitch().getAttribute('aria-checked')).toBe('false')
   await click('Private project name')
 
   organizationId = 'organization'
@@ -276,15 +258,14 @@ it('can retry after a failed preference read and keeps a saved refusal off', asy
   http.get.mockRejectedValueOnce(new Error('offline'))
   await mount()
   expect(getByRole(host, 'alert').textContent).toContain('Could not load your preference')
-  expect(getByRole(host, 'switch', { name: 'Product analytics' }).hasAttribute('disabled')).toBe(true)
+  expect(usageSwitch().hasAttribute('disabled')).toBe(true)
   await click('Refresh')
   expect(queryByRole(host, 'alert')).toBeNull()
-  expect(getByRole(host, 'switch', { name: 'Product analytics' }).getAttribute('aria-checked')).toBe('false')
+  expect(usageSwitch().getAttribute('aria-checked')).toBe('false')
   expect(http.post).not.toHaveBeenCalled()
 })
 
 it('queues the destination pageview during a navigation burst and preserves its occurrence time', async () => {
-  allowed = true
   await mount()
   http.post.mockClear()
   const slow = Promise.withResolvers<void>()
@@ -304,7 +285,6 @@ it('queues the destination pageview during a navigation burst and preserves its 
 })
 
 it('bounds the waiting queue during a stalled transport', async () => {
-  allowed = true
   await mount()
   http.post.mockClear()
   const slow = Promise.withResolvers<void>()
@@ -320,7 +300,6 @@ it('bounds the waiting queue during a stalled transport', async () => {
 })
 
 it.each(['withdrawal', 'organization switch'])('discards queued interactions on %s', async (change) => {
-  allowed = true
   await mount()
   http.post.mockClear()
   const slow = Promise.withResolvers<void>()
@@ -328,7 +307,7 @@ it.each(['withdrawal', 'organization switch'])('discards queued interactions on 
   await click('Private project name')
   await click('Open private box', 'link')
   if (change === 'withdrawal') {
-    await click('Product analytics', 'switch')
+    await click('Usage analytics', 'switch')
   } else {
     organizationId = 'other-org'
     await mount()
@@ -348,16 +327,15 @@ it('sends a pending signup source only after the Settings grant is saved', async
   const claims = () => http.post.mock.calls.filter(([route]) => route === '/analytics/signup-source')
   expect(claims()).toHaveLength(0)
   http.put.mockRejectedValueOnce(new Error('offline'))
-  await click('Product analytics', 'switch')
+  await click('Session recordings and error reports', 'switch')
   expect(claims()).toHaveLength(0)
   await click('Refresh')
-  await click('Product analytics', 'switch')
+  await click('Session recordings and error reports', 'switch')
   expect(claims()).toHaveLength(1)
   expect(claims()[0][1]).toMatchObject({ source: 't.co', kind: 'referrer' })
 })
 
 it('sends one onboarding event per tagged Quickstart interaction', async () => {
-  allowed = true
   await mount('/dashboard/quickstart')
   expect(http.post.mock.calls.map(([, event]) => event.event)).toEqual(['$pageview'])
   http.post.mockClear()

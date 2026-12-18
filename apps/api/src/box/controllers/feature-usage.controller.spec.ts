@@ -118,7 +118,7 @@ describe('authenticated Cloud feature usage ingestion', () => {
           dispatch: async (_subjects, _at, deliver) => {
             consentChecks++
             if (consentChecks <= 2) await gate
-            await deliver()
+            await deliver(true)
             return true
           },
         } as AnalyticsConsentService,

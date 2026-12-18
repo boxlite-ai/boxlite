@@ -1,9 +1,9 @@
 import type { AnalyticsConsentService, AnalyticsSubjects } from '../src/analytics/services/analytics-consent.service'
 
-/** Existing transport tests exercise eligible events. Database authorization is covered separately. */
+/** Transport tests exercise person-keyed events from granted users. Database authorization is covered separately. */
 export const grantedAnalyticsConsent = {
-  async dispatch(_subjects: AnalyticsSubjects, _at: Date, send: () => Promise<void>) {
-    await send()
+  async dispatch(_subjects: AnalyticsSubjects, _at: Date, send: (personal: boolean) => Promise<void>) {
+    await send(true)
     return true
   },
 } as AnalyticsConsentService

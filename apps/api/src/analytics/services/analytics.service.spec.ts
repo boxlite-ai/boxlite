@@ -237,6 +237,44 @@ describe('PostHog business events', () => {
     expect(JSON.stringify(jest.mocked(Logger.prototype.warn).mock.calls)).not.toContain('private-shutdown-error')
   })
 
+  it('keys events from users without a grant to the organization and drops them without one', async () => {
+    const personless = {
+      async dispatch(_subjects: unknown, _at: Date, send: (personal: boolean) => Promise<void>) {
+        await send(false)
+        return true
+      },
+    } as unknown as AnalyticsConsentService
+    const analytics = new AnalyticsService({ get: (key: string) => config[key] } as TypedConfigService, personless)
+    try {
+      analytics.capture(
+        {
+          event: 'api_organization_user_deleted',
+          distinctId: 'user-1',
+          groups: { organization: 'org-1' },
+          properties: {
+            'user.id': 'user-1',
+            'user.email': 'a@example.com',
+            organization_user_id: 'user-2',
+            status_code: 200,
+          },
+        },
+        { users: ['user-1', 'user-2'], organizations: ['org-1'] },
+      )
+      analytics.capture({ event: 'user.login', distinctId: 'user-1' }, { users: ['user-1'], organizations: [] })
+      analytics.groupIdentify({ groupType: 'organization', groupKey: 'org-2', properties: { name: 'Org two' } })
+      await analytics.onApplicationShutdown()
+      expect(mockCapture.mock.calls.map(([event]) => [event.event, event.distinctId])).toEqual([
+        ['api_organization_user_deleted', 'organization_org-1'],
+        ['$groupidentify', 'organization_org-2'],
+      ])
+      const [{ properties }] = mockCapture.mock.calls[0]
+      expect(properties).toEqual({ status_code: 200, $process_person_profile: false, environment: 'test' })
+      expect(mockCapture.mock.calls[0][0].groups).toEqual({ organization: 'org-1' })
+    } finally {
+      await analytics.onApplicationShutdown()
+    }
+  })
+
   it('unsubscribes before shutdown and waits for the queued delivery', async () => {
     recordBusinessEvent({ name: 'box.stop', outcome: 'requested', correlationId: 'box-1', organizationId: 'org-1' })
     expect(mockCapture).toHaveBeenCalledTimes(1)

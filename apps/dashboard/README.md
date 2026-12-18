@@ -202,23 +202,39 @@ identity and organization. Browser storage never decides the entry page.
 
 ### Product analytics preferences
 
-The first-visit welcome dialog offers an unchecked PostHog opt-in beside the Terms of Service and Privacy Policy notice. Checking it saves the account's grant and unchecking it withdraws the grant, as the Privacy Preferences switch in Settings does.
+Usage analytics is on by default. Open **Org → Management → Settings → Privacy Preferences** at `/dashboard/settings?tab=settings` to change it. Each choice covers the signed-in account and organizations it created.
 
-Collection starts after an explicit grant. Earlier visits and interactions are discarded.
+| Switch                                   | Default | Off saves                                                         | On saves                              |
+| ---------------------------------------- | ------- | ----------------------------------------------------------------- | ------------------------------------- |
+| **Usage analytics**                      | On      | `allowed=false`: no PostHog events, no Tag Manager, no recordings | Clears the choice back to the default |
+| **Session recordings and error reports** | Off     | Clears the choice back to the default                             | A grant (`allowed=true`)              |
 
-Open **Org → Management → Settings → Privacy Preferences** at `/dashboard/settings?tab=settings` to change **Product analytics**. Each choice covers the signed-in account and organizations it created. A member’s interaction also requires the organization creator’s grant. The Console submits route templates and recognized control actions to the Cloud API. Raw URLs, referral parameters, terminal contents and control text are excluded. Functional feature flags remain available for every choice.
+A member's "off" or the organization creator's "off" stops collection. Without a grant, the API keys Console events to the organization and strips user identifiers (see the [API contract](../api/README.md#querying-activity-in-posthog)).
+
+The Console submits route templates and recognized control actions to the Cloud API. Raw URLs, referral parameters, terminal contents and control text are excluded. Functional feature flags remain available for every choice.
 
 Console analytics sends up to two requests at once and holds up to 16 additional events in memory during rapid interaction. Each queued event keeps its original page and occurrence time. A full queue drops new events. A consent change, an account or organization switch, or leaving the Console clears unsent events.
 
 The Dashboard uses the last confirmed consent while a preference is saving. If the save fails, the preference control shows an error. Once the API confirms a withdrawal, collection stops across the account’s organizations in the Console.
 
-See the [Settings switch](review-assets/product-analytics/settings.png).
+#### Google Tag Manager
+
+When `/config` returns `googleTagManagerId`, the Console loads that container once usage analytics is on. It first pushes Google Consent Mode defaults to `dataLayer`:
+
+| Visitor                                          | Google consent defaults       |
+| ------------------------------------------------ | ----------------------------- |
+| Global Privacy Control on                        | Everything denied             |
+| EEA, UK, Switzerland, Brazil, Crown dependencies | Everything denied             |
+| Canada                                           | Analytics granted, ads denied |
+| Everywhere else                                  | Everything granted            |
+
+Turning usage analytics off pushes an all-denied consent update. Turning it back on takes effect on the next page load.
 
 #### Session recordings and error reports
 
-The same grant covers masked session recordings and unhandled browser errors. The notice is version 2, so a grant saved under version 1 is asked again; a saved refusal still applies.
+Masked session recordings and unhandled browser errors need the **Session recordings and error reports** grant from both the member and the organization creator. The notice is version 2, so a grant saved under version 1 counts as no choice; a saved refusal still applies.
 
-Recording starts only after the API confirms the scoped grant, not on the pending checkbox. The Console then loads the bundled posthog-js recorder and error capture and routes every posthog-js request, flags included, through the API relay at `/api/analytics/organizations/<id>/posthog/`. The relay checks membership and both grants before forwarding (see the [API relay](../api/README.md#console-recordings-relay)).
+Recording starts only after the API confirms the scoped grant, not on the pending switch. The Console then loads the bundled posthog-js recorder and error capture and routes every posthog-js request, flags included, through the API relay at `/api/analytics/organizations/<id>/posthog/`. The relay checks membership and both grants before forwarding (see the [API relay](../api/README.md#console-recordings-relay)).
 
 A recording keeps page layout and element attributes:
 
