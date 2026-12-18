@@ -361,26 +361,35 @@ pub struct PreparedBootAssets {
     pub kernel: Option<PreparedKernel>,
 }
 
+enum CleanupMode {
+    Box {
+        box_state: Option<std::sync::Arc<parking_lot::RwLock<crate::runtime::types::BoxState>>>,
+        resolved_image: Option<crate::images::ResolvedImage>,
+        carrier_layout: Option<BoxFilesystemLayout>,
+    },
+    WarmVm,
+}
+
 /// RAII guard for cleanup on initialization failure.
 ///
-/// On drop (when armed):
+/// In `Box` mode, on drop (when armed):
 ///   1. stops the VM handler if started,
-///   2. preserves on-disk diagnostic files (intentional — line 201 comment),
-///   3. marks the box as `Failed` with `error_reason` so the record survives
-///      for retry/inspection (canonical pattern: Daytona ERROR, Kata startVM
-///      defer, containerd status.ExitCode, Docker SetError+CheckpointTo), and
-///      syncs the owning `BoxImpl` cached state after releasing the DB lock,
+///   2. cleans up any attached warm-VM carrier layout when `stop()` succeeds,
+///      while preserving the box's own on-disk diagnostic files,
+///   3. marks the box as `Failed` with `error_reason` and syncs the owning
+///      `BoxImpl` cached state after releasing the DB lock,
 ///   4. increments the failure counter.
 ///
-/// The caller is expected to call `set_last_error()` before the error
-/// propagates so Drop can record what went wrong.
+/// In `WarmVm` mode, on drop (when armed):
+///   1. stops the VM handler if started,
+///   2. cleans up the carrier layout when `stop()` succeeds,
+///   3. never touches `box_manager` or `boxes_failed`.
 pub struct CleanupGuard {
     runtime: SharedRuntimeImpl,
     box_id: BoxID,
     layout: Option<BoxFilesystemLayout>,
     handler: Option<SharedVmmHandler>,
-    box_state: Option<std::sync::Arc<parking_lot::RwLock<crate::runtime::types::BoxState>>>,
-    resolved_image: Option<crate::images::ResolvedImage>,
+    mode: CleanupMode,
     armed: bool,
     /// Captured cause for the eventual `Failed` state. Populated by the init
     /// pipeline caller via `set_last_error()` before the error propagates.
@@ -396,8 +405,24 @@ impl CleanupGuard {
             box_id,
             layout: None,
             handler: None,
-            box_state: None,
-            resolved_image: None,
+            mode: CleanupMode::Box {
+                box_state: None,
+                resolved_image: None,
+                carrier_layout: None,
+            },
+            armed: true,
+            last_error: None,
+        }
+    }
+
+    /// Create a guard for a Stage 1 warm VM carrier (never touches DB or `boxes_failed`).
+    pub(crate) fn for_warm_vm(runtime: SharedRuntimeImpl, vm_id: BoxID) -> Self {
+        Self {
+            runtime,
+            box_id: vm_id,
+            layout: None,
+            handler: None,
+            mode: CleanupMode::WarmVm,
             armed: true,
             last_error: None,
         }
@@ -417,9 +442,21 @@ impl CleanupGuard {
         self.layout = Some(layout);
     }
 
+    /// Register a warm-VM carrier layout to remove when a Stage 2 box init rolls back.
+    pub(crate) fn set_carrier_layout(&mut self, layout: BoxFilesystemLayout) {
+        if let CleanupMode::Box { carrier_layout, .. } = &mut self.mode {
+            *carrier_layout = Some(layout);
+        }
+    }
+
     /// Register handler for cleanup on failure.
     pub fn set_handler(&mut self, handler: Box<dyn VmmHandler>) {
         self.handler = Some(std::sync::Arc::new(std::sync::Mutex::new(handler)));
+    }
+
+    /// Transfer an already-shared handler into this guard (used by Stage 2 handoff).
+    pub(crate) fn set_shared_handler(&mut self, handler: SharedVmmHandler) {
+        self.handler = Some(handler);
     }
 
     /// Register the owning box's cached state so Drop can sync `Failed` after DB save.
@@ -427,13 +464,21 @@ impl CleanupGuard {
         &mut self,
         state: std::sync::Arc<parking_lot::RwLock<crate::runtime::types::BoxState>>,
     ) {
-        self.box_state = Some(state);
+        if let CleanupMode::Box { box_state, .. } = &mut self.mode {
+            *box_state = Some(state);
+        }
     }
 
     /// Record the resolved image provenance created for a fresh rootfs disk so
     /// Drop preserves it when a later initialization stage fails.
     pub fn set_resolved_image(&mut self, resolved_image: Option<crate::images::ResolvedImage>) {
-        self.resolved_image = resolved_image;
+        if let CleanupMode::Box {
+            resolved_image: slot,
+            ..
+        } = &mut self.mode
+        {
+            *slot = resolved_image;
+        }
     }
 
     /// Hand the live state its controller while retaining rollback authority.
@@ -462,6 +507,38 @@ impl Drop for CleanupGuard {
             return;
         }
 
+        // Stop handler if started. Only clean up carrier directories if stop succeeds.
+        let stop_ok = match &self.handler {
+            Some(handler) => match handler.lock().unwrap_or_else(|e| e.into_inner()).stop() {
+                Ok(()) => true,
+                Err(e) => {
+                    tracing::warn!(id = %self.box_id, "Failed to stop handler during cleanup: {}", e);
+                    false
+                }
+            },
+            None => true,
+        };
+
+        let CleanupMode::Box {
+            box_state,
+            resolved_image,
+            carrier_layout,
+        } = &mut self.mode
+        else {
+            if stop_ok
+                && let Some(ref layout) = self.layout
+                && let Err(e) = layout.cleanup()
+            {
+                tracing::warn!(
+                    vm_id = %self.box_id,
+                    path = %layout.root().display(),
+                    "Failed to clean up warm VM layout: {}",
+                    e
+                );
+            }
+            return;
+        };
+
         let reason = self
             .last_error
             .as_deref()
@@ -469,15 +546,24 @@ impl Drop for CleanupGuard {
 
         tracing::warn!(box_id = %self.box_id, reason = %reason, "Box initialization failed, cleaning up");
 
-        // Stop handler if started
-        if let Some(handler) = &self.handler
-            && let Err(e) = handler.lock().unwrap_or_else(|e| e.into_inner()).stop()
+        if stop_ok
+            && let Some(carrier) = carrier_layout
+            && let Err(e) = carrier.cleanup()
         {
-            tracing::warn!("Failed to stop handler during cleanup: {}", e);
+            tracing::warn!(
+                box_id = %self.box_id,
+                path = %carrier.root().display(),
+                "Failed to clean up carrier layout during rollback: {}",
+                e
+            );
         }
 
         // DON'T cleanup filesystem - preserve diagnostic files for debugging
-        if let Some(ref layout) = self.layout {
+        if let Some(ref layout) = self.layout
+            && carrier_layout
+                .as_ref()
+                .is_none_or(|carrier| carrier.root() != layout.root())
+        {
             tracing::error!(
                 "Box failed. Diagnostic files preserved at:\n  {}\n\nTo destroy: issue DESTROY_SANDBOX or `boxlite rm {}`",
                 layout.root().display(),
@@ -494,7 +580,7 @@ impl Drop for CleanupGuard {
         let synced_failed_state = match self.runtime.box_manager.update_box(&self.box_id) {
             Ok(mut state) => {
                 state.mark_failed(reason);
-                state.record_resolved_image(self.resolved_image.take());
+                state.record_resolved_image(resolved_image.take());
                 match self.runtime.box_manager.save_box(&self.box_id, &state) {
                     Ok(()) => Some(state),
                     Err(e) => {
@@ -517,7 +603,7 @@ impl Drop for CleanupGuard {
 
         // Update cached in-memory state only after DB persistence succeeds and
         // its lock is released, keeping DB and memory aligned without nested locks.
-        if let (Some(failed_state), Some(box_state)) = (synced_failed_state, &self.box_state) {
+        if let (Some(failed_state), Some(box_state)) = (synced_failed_state, box_state) {
             *box_state.write() = failed_state;
         }
 
@@ -544,6 +630,19 @@ pub struct InitPipelineContext {
     pub never_started: bool,
     /// Skip waiting for guest ready signal (for reattach to running box).
     pub skip_guest_wait: bool,
+    /// Stage 1 warm-VM boot: force silent outbound and require an active network backend.
+    pub(crate) silent_outbound: bool,
+    /// Stage 1 warm-VM boot: omit user `options.env` from the guest kernel cmdline.
+    pub(crate) omit_user_env_from_cmdline: bool,
+    /// Stage 1 warm-VM boot: defer container directory preparation to Stage 2.
+    pub(crate) skip_container_layout_prepare: bool,
+    /// Stage 1 outbound revision handed to the shim and verified via CAS in Stage 2.
+    pub(crate) stage1_outbound_revision: Option<crate::net::OutboundRevision>,
+    /// Optional cancellation token observed by Stage 1 blocking tasks.
+    pub(crate) cancel_token: Option<tokio_util::sync::CancellationToken>,
+    /// Tracks in-flight blocking disk tasks so Stage 1 cancellation waits for
+    /// them to finish before `CleanupGuard` removes the carrier directory.
+    pub(crate) blocking_ops: std::sync::Arc<tokio::sync::RwLock<()>>,
 
     pub layout: Option<BoxFilesystemLayout>,
     pub boot_assets: Option<PreparedBootAssets>,
@@ -591,6 +690,24 @@ impl InitPipelineContext {
         built_from: Option<crate::images::ResolvedImage>,
     ) -> Self {
         let guard = CleanupGuard::new(runtime.clone(), config.id.clone());
+        Self::with_guard(
+            config,
+            runtime,
+            guard,
+            reuse_rootfs,
+            skip_guest_wait,
+            built_from,
+        )
+    }
+
+    pub(crate) fn with_guard(
+        config: BoxConfig,
+        runtime: SharedRuntimeImpl,
+        guard: CleanupGuard,
+        reuse_rootfs: bool,
+        skip_guest_wait: bool,
+        built_from: Option<crate::images::ResolvedImage>,
+    ) -> Self {
         Self {
             outbound_policy: None,
             outbound_revision: None,
@@ -600,6 +717,12 @@ impl InitPipelineContext {
             reuse_rootfs,
             never_started: false,
             skip_guest_wait,
+            silent_outbound: false,
+            omit_user_env_from_cmdline: false,
+            skip_container_layout_prepare: false,
+            stage1_outbound_revision: None,
+            cancel_token: None,
+            blocking_ops: std::sync::Arc::new(tokio::sync::RwLock::new(())),
             layout: None,
             boot_assets: None,
             container_image_config: None,

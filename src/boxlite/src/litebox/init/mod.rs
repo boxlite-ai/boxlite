@@ -34,7 +34,11 @@
 //! `CleanupGuard` cleans up failed starts; reconnect failures leave the live VM intact.
 
 mod tasks;
+mod two_stage;
 mod types;
+
+#[allow(unused_imports)]
+pub(crate) use two_stage::{Stage2Failure, Stage2FailureKind, Stage2Input, WarmVm};
 
 pub(crate) use crate::litebox::box_impl::LiveState;
 
@@ -65,6 +69,10 @@ pub(crate) struct BuiltBox {
     pub(crate) resolved_image: Option<crate::images::ResolvedImage>,
     /// The directory mounts a new VM confirmed at start.
     pub(crate) mounts: std::collections::BTreeMap<String, crate::litebox::mounts::MountProgress>,
+    /// Applied outbound revision for boxes whose policy was activated via Stage 2 CAS.
+    pub(crate) outbound_revision: Option<crate::net::OutboundRevision>,
+    /// Active carrier layout when the box runs inside a warm-VM carrier directory.
+    pub(crate) active_layout: Option<crate::runtime::layout::BoxFilesystemLayout>,
 }
 
 impl BuiltBox {
@@ -133,6 +141,8 @@ impl BuiltBox {
             container_started,
             resolved_image: ctx.resolved_image.take(),
             mounts: std::mem::take(&mut ctx.confirmed),
+            outbound_revision: None,
+            active_layout: None,
         })
     }
 
@@ -464,6 +474,27 @@ impl BoxBuilder {
                 Err(e)
             }
         }
+    }
+
+    /// Stage 1: boot an isolated, outbound-silent warm VM up to `GuestConnect`.
+    #[allow(dead_code)]
+    pub(crate) async fn build_stage1(
+        runtime: SharedRuntimeImpl,
+        config: BoxConfig,
+        layout: crate::runtime::layout::BoxFilesystemLayout,
+        shutdown_token: CancellationToken,
+    ) -> BoxliteResult<WarmVm> {
+        two_stage::build_stage1(runtime, config, layout, shutdown_token).await
+    }
+
+    /// Stage 2: consume a `WarmVm`, CAS-activate outbound policy, and initialize container/ports.
+    #[allow(dead_code)]
+    pub(crate) async fn finish_stage2(
+        runtime: SharedRuntimeImpl,
+        warm_vm: WarmVm,
+        input: Stage2Input,
+    ) -> Result<BuiltBox, Stage2Failure> {
+        two_stage::finish_stage2(runtime, warm_vm, input).await
     }
 }
 

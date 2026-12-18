@@ -15,18 +15,22 @@ impl PipelineTask<InitCtx> for FilesystemTask {
         let task_name = self.name();
         let box_id = task_start(&ctx, task_name).await;
 
-        let (runtime, isolate_mounts) = {
+        let (runtime, isolate_mounts, preset_layout) = {
             let ctx = ctx.lock().await;
             (
                 ctx.runtime.clone(),
                 ctx.config.options.advanced.isolate_mounts,
+                ctx.layout.clone(),
             )
         };
 
-        let layout = runtime
-            .layout
-            .box_layout(box_id.as_str(), isolate_mounts)
-            .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
+        let layout = match preset_layout {
+            Some(layout) => layout,
+            None => runtime
+                .layout
+                .box_layout(box_id.as_str(), isolate_mounts)
+                .inspect_err(|e| log_task_error(&box_id, task_name, e))?,
+        };
 
         layout
             .prepare()

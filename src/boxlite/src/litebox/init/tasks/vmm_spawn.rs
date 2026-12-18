@@ -30,6 +30,15 @@ use std::path::PathBuf;
 
 pub struct VmmSpawnTask;
 
+impl VmmSpawnTask {
+    pub(crate) fn warn_unpublished_exposed_ports(
+        image_config: &ContainerImageConfig,
+        options: &BoxOptions,
+    ) {
+        warn_unpublished_exposed_ports(image_config, options);
+    }
+}
+
 #[cfg(test)]
 impl VmmSpawnTask {
     pub(crate) async fn build_rootfs_init_for_test(
@@ -44,6 +53,9 @@ impl VmmSpawnTask {
 struct VmmSpawnInputs {
     outbound_policy: Option<crate::runtime::options::OutboundNetworkConfig>,
     outbound_revision: Option<crate::net::OutboundRevision>,
+    silent_outbound: bool,
+    omit_user_env_from_cmdline: bool,
+    skip_container_layout_prepare: bool,
     options: BoxOptions,
     layout: BoxFilesystemLayout,
     container_image_config: ContainerImageConfig,
@@ -81,7 +93,13 @@ impl VmmSpawnInputs {
 
         Ok(Self {
             outbound_policy: ctx.outbound_policy.clone(),
-            outbound_revision: ctx.outbound_revision.clone(),
+            outbound_revision: ctx
+                .stage1_outbound_revision
+                .clone()
+                .or_else(|| ctx.outbound_revision.clone()),
+            silent_outbound: ctx.silent_outbound,
+            omit_user_env_from_cmdline: ctx.omit_user_env_from_cmdline,
+            skip_container_layout_prepare: ctx.skip_container_layout_prepare,
             options: ctx.config.options.clone(),
             layout,
             container_image_config,
@@ -157,6 +175,9 @@ async fn build_config(
     let VmmSpawnInputs {
         outbound_policy,
         outbound_revision: _,
+        silent_outbound,
+        omit_user_env_from_cmdline,
+        skip_container_layout_prepare,
         options,
         layout,
         container_image_config,
@@ -176,9 +197,11 @@ async fn build_config(
     let (declared, user_volumes) =
         prepare_volumes(declared, options, &runtime.local_volume_store).await?;
 
-    // Prepare container directories (image/, rw/, rootfs/)
-    let container_layout = layout.shared_layout().container(container_id.as_str());
-    container_layout.prepare()?;
+    // Prepare container directories (image/, rw/, rootfs/) unless deferred to Stage 2.
+    if !*skip_container_layout_prepare {
+        let container_layout = layout.shared_layout().container(container_id.as_str());
+        container_layout.prepare()?;
+    }
 
     // Create GuestVolumeManager and configure volumes
     let mut volume_mgr = GuestVolumeManager::new();
@@ -276,15 +299,27 @@ async fn build_config(
     let vmm_config = volume_mgr.build_vmm_config();
 
     // Guest entrypoint
-    let guest_entrypoint =
-        build_guest_entrypoint(&transport, &ready_transport, &guest_rootfs, options)?;
+    let guest_entrypoint = build_guest_entrypoint(
+        &transport,
+        &ready_transport,
+        &guest_rootfs,
+        options,
+        !*omit_user_env_from_cmdline,
+    )?;
 
     // The box's one network backend: it produces the wire spec now, and is
     // threaded on to LiveState (via the init ctx) for runtime control.
-    warn_unpublished_exposed_ports(container_image_config, options);
+    if !*silent_outbound {
+        warn_unpublished_exposed_ports(container_image_config, options);
+    }
     warn_cpus_beyond_guest_kernel(options);
-    let network_backend =
-        build_network_backend(options, layout, runtime, outbound_policy.as_ref())?;
+    let network_backend = build_network_backend(
+        options,
+        layout,
+        &*runtime.network_factory,
+        outbound_policy.as_ref(),
+        *silent_outbound,
+    )?;
     let network_backend_spec = network_backend.as_ref().map(|backend| backend.spec());
 
     let volume_access = user_volumes
@@ -323,7 +358,7 @@ async fn build_config(
         guest_rootfs,
         network_backend_spec,
         network_backend_endpoint: None,
-        disable_network: matches!(options.network, NetworkSpec::Disabled),
+        disable_network: !*silent_outbound && matches!(options.network, NetworkSpec::Disabled),
         home_dir: runtime.layout.home_dir().to_path_buf(),
         // Diagnostic files in box_dir (preserved on crash)
         console_output: Some(layout.console_output_path()),
@@ -420,6 +455,7 @@ fn build_guest_entrypoint(
     ready_transport: &BoxTransport,
     guest_rootfs: &GuestRootfs,
     options: &crate::runtime::options::BoxOptions,
+    include_user_env: bool,
 ) -> BoxliteResult<Entrypoint> {
     let listen_uri = transport.to_uri();
     let ready_notify_uri = ready_transport.to_uri();
@@ -443,8 +479,10 @@ fn build_guest_entrypoint(
     for (key, value) in &guest_rootfs.env {
         builder.with_env(key, value);
     }
-    for (key, value) in &options.env {
-        builder.with_env(key, value);
+    if include_user_env {
+        for (key, value) in &options.env {
+            builder.with_env(key, value);
+        }
     }
 
     // Secret placeholder env vars are injected in container_rootfs.rs (single source of truth).
@@ -462,9 +500,25 @@ fn build_guest_entrypoint(
 fn build_network_backend(
     options: &crate::runtime::options::BoxOptions,
     layout: &BoxFilesystemLayout,
-    runtime: &SharedRuntimeImpl,
+    network_factory: &dyn crate::net::NetworkBackendFactory,
     outbound_policy: Option<&crate::runtime::options::OutboundNetworkConfig>,
+    silent_outbound: bool,
 ) -> BoxliteResult<Option<Box<dyn NetworkBackend>>> {
+    if silent_outbound {
+        let config = NetworkBackendConfig {
+            outbound_disabled: true,
+            socket_path: layout.net_backend_socket_path(),
+            allow_net: Vec::new(),
+            secrets: Vec::new(),
+            ca_dir: layout.ca_dir(),
+            rate_limit: options.advanced.network_rate_limit,
+        };
+        let backend = network_factory.create(&config).ok_or_else(|| {
+            BoxliteError::Network("silent_outbound requires an active network backend".to_string())
+        })?;
+        return Ok(Some(backend));
+    }
+
     // Disabled = no network at all.
     let allow_net = match &options.network {
         NetworkSpec::Enabled { allow_net } => allow_net.clone(),
@@ -482,7 +536,7 @@ fn build_network_backend(
     };
 
     // Hand the config to the backend abstraction — the one backend for this box.
-    Ok(runtime.network_factory.create(&config))
+    Ok(network_factory.create(&config))
 }
 
 fn unpublished_exposed_tcp_ports(
@@ -508,7 +562,10 @@ fn unpublished_exposed_tcp_ports(
     unpublished_ports
 }
 
-fn warn_unpublished_exposed_ports(image_config: &ContainerImageConfig, options: &BoxOptions) {
+pub(super) fn warn_unpublished_exposed_ports(
+    image_config: &ContainerImageConfig,
+    options: &BoxOptions,
+) {
     let guest_ports = unpublished_exposed_tcp_ports(image_config, options);
     if !guest_ports.is_empty() {
         tracing::warn!(
@@ -757,6 +814,244 @@ mod tests {
         assert!(
             matches!(err, BoxliteError::InvalidState(_)),
             "expected InvalidState when declared source is a file, got {err:?}"
+        );
+    }
+
+    #[derive(Debug)]
+    struct DummyBackend;
+
+    #[async_trait]
+    impl NetworkBackend for DummyBackend {
+        fn name(&self) -> &'static str {
+            "dummy"
+        }
+
+        fn spec(&self) -> crate::net::NetworkBackendSpec {
+            crate::net::NetworkBackendSpec {
+                socket_path: PathBuf::from("/tmp/dummy.sock"),
+                allow_net: Vec::new(),
+                secrets: Vec::new(),
+                ca_cert_pem: None,
+                ca_key_pem: None,
+                outbound_disabled: true,
+                rate_limit: Default::default(),
+            }
+        }
+    }
+
+    struct CapturingFactory {
+        captured: std::sync::Mutex<Option<NetworkBackendConfig>>,
+    }
+
+    impl crate::net::NetworkBackendFactory for CapturingFactory {
+        fn create(&self, config: &NetworkBackendConfig) -> Option<Box<dyn NetworkBackend>> {
+            *self.captured.lock().unwrap() = Some(config.clone());
+            Some(Box::new(DummyBackend))
+        }
+    }
+
+    #[test]
+    fn silent_outbound_forces_disabled_and_errors_without_backend() {
+        use crate::runtime::layout::FsLayoutConfig;
+        use crate::runtime::options::{NetworkMode, OutboundNetworkConfig, Secret};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = BoxFilesystemLayout::new(
+            tmp.path().to_path_buf(),
+            FsLayoutConfig::without_bind_mount(),
+            false,
+        );
+        let options = BoxOptions {
+            network: NetworkSpec::Enabled {
+                allow_net: vec!["example.com".into()],
+            },
+            secrets: vec![Secret {
+                name: "openai".into(),
+                hosts: vec!["api.openai.com".into()],
+                headers: None,
+                value: "sk-secret".into(),
+                placeholder: "<BOXLITE_SECRET:openai>".into(),
+            }],
+            ..Default::default()
+        };
+        let policy = OutboundNetworkConfig {
+            mode: NetworkMode::Enabled,
+            allow_net: vec!["allowed.example.com".into()],
+        };
+
+        let factory = CapturingFactory {
+            captured: std::sync::Mutex::new(None),
+        };
+        let backend =
+            build_network_backend(&options, &layout, &factory, Some(&policy), true).unwrap();
+        assert!(backend.is_some());
+        let captured = factory.captured.lock().unwrap().clone().unwrap();
+        assert!(captured.outbound_disabled);
+        assert!(captured.allow_net.is_empty());
+        assert!(captured.secrets.is_empty());
+
+        let err = build_network_backend(
+            &options,
+            &layout,
+            &crate::net::NoBackendFactory,
+            Some(&policy),
+            true,
+        )
+        .unwrap_err();
+        assert!(matches!(err, BoxliteError::Network(_)));
+    }
+
+    #[test]
+    fn build_guest_entrypoint_respects_include_user_env() {
+        let transport = BoxTransport::unix(PathBuf::from("/tmp/box.sock"));
+        let ready = BoxTransport::unix(PathBuf::from("/tmp/ready.sock"));
+        let guest_rootfs = GuestRootfs {
+            path: PathBuf::from("/tmp/guest"),
+            strategy: Strategy::Disk {
+                disk_path: PathBuf::from("/tmp/guest.ext4"),
+                device_path: Some("/dev/vda".into()),
+            },
+            kernel: None,
+            initrd: None,
+            env: vec![("GUEST_BASE".into(), "1".into())],
+        };
+        let options = BoxOptions {
+            env: vec![("API_TOKEN".into(), "super-secret-token".into())],
+            ..Default::default()
+        };
+
+        let stage1 =
+            build_guest_entrypoint(&transport, &ready, &guest_rootfs, &options, false).unwrap();
+        assert!(
+            stage1
+                .env
+                .iter()
+                .any(|(k, v)| k == "GUEST_BASE" && v == "1")
+        );
+        assert!(!stage1.env.iter().any(|(k, _)| k == "API_TOKEN"));
+
+        let cold =
+            build_guest_entrypoint(&transport, &ready, &guest_rootfs, &options, true).unwrap();
+        assert!(
+            cold.env
+                .iter()
+                .any(|(k, v)| k == "API_TOKEN" && v == "super-secret-token")
+        );
+    }
+
+    #[tokio::test]
+    async fn stage1_build_config_skips_exposed_port_warning_and_uses_stage1_revision() {
+        use crate::disk::{Disk, DiskFormat};
+        use crate::litebox::config::{BoxConfig, ContainerRuntimeConfig};
+        use crate::litebox::init::types::PreparedBootAssets;
+        use crate::net::OutboundRevision;
+        use crate::runtime::id::BoxIDMint;
+        use crate::runtime::layout::FsLayoutConfig;
+        use crate::runtime::options::{BoxliteOptions, RootfsSpec};
+        use crate::runtime::rt_impl::RuntimeImpl;
+        use crate::runtime::types::ContainerID;
+        use chrono::Utc;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone)]
+        struct BufWriter(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for BufWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for BufWriter {
+            type Writer = BufWriter;
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime = RuntimeImpl::new_for_test(BoxliteOptions {
+            home_dir: tmp.path().to_path_buf(),
+            ..Default::default()
+        })
+        .unwrap();
+        let _ = runtime.guest_rootfs.set(GuestRootfs {
+            path: tmp.path().to_path_buf(),
+            strategy: Strategy::Disk {
+                disk_path: tmp.path().join("guest.ext4"),
+                device_path: None,
+            },
+            kernel: None,
+            initrd: None,
+            env: Vec::new(),
+        });
+
+        let layout = BoxFilesystemLayout::new(
+            tmp.path().join("carrier"),
+            FsLayoutConfig::without_bind_mount(),
+            false,
+        );
+        layout.prepare().unwrap();
+
+        let box_id = BoxIDMint::mint();
+        let config = BoxConfig {
+            id: box_id.clone(),
+            name: None,
+            created_at: Utc::now(),
+            container: ContainerRuntimeConfig {
+                id: ContainerID::new(),
+            },
+            options: BoxOptions {
+                rootfs: RootfsSpec::Image("alpine:latest".into()),
+                env: vec![("SECRET_USER_ENV".into(), "nope".into())],
+                ..Default::default()
+            },
+            engine_kind: VmmKind::Libkrun,
+            box_home: layout.root().to_path_buf(),
+        };
+
+        let stage1_rev = OutboundRevision::fresh();
+        assert_ne!(stage1_rev.as_str(), "initial");
+
+        let mut ctx = InitPipelineContext::new(config, runtime, false, false, None);
+        ctx.layout = Some(layout.clone());
+        ctx.boot_assets = Some(PreparedBootAssets { kernel: None });
+        ctx.container_image_config = Some(ContainerImageConfig {
+            exposed_ports: vec!["8080/tcp".into()],
+            ..Default::default()
+        });
+        ctx.container_disk = Some(Disk::new(layout.disk_path(), DiskFormat::Qcow2, true));
+        ctx.silent_outbound = true;
+        ctx.omit_user_env_from_cmdline = true;
+        ctx.skip_container_layout_prepare = true;
+        ctx.stage1_outbound_revision = Some(stage1_rev.clone());
+
+        let inputs = VmmSpawnInputs::from_context(&ctx).unwrap();
+        assert_eq!(inputs.outbound_revision.as_ref(), Some(&stage1_rev));
+
+        let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(BufWriter(buf.clone()))
+            .with_ansi(false)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let (spec, _, _, _, backend, _) = build_config(&box_id, &inputs, None).await.unwrap();
+        assert!(backend.is_some());
+        assert!(
+            !spec
+                .guest_entrypoint
+                .env
+                .iter()
+                .any(|(k, _)| k == "SECRET_USER_ENV")
+        );
+        let logs = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+        assert!(
+            !logs.contains("8080"),
+            "Stage 1 must not warn about unpublished EXPOSE ports, got: {logs}"
         );
     }
 }

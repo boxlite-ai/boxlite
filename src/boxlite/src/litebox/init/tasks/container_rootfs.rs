@@ -37,6 +37,8 @@ impl PipelineTask<InitCtx> for ContainerRootfsTask {
             user_override,
             working_dir_override,
             built_from,
+            cancel_token,
+            blocking_ops,
         ) = {
             let ctx = ctx.lock().await;
             let layout = ctx
@@ -60,10 +62,12 @@ impl PipelineTask<InitCtx> for ContainerRootfsTask {
                 ctx.config.options.user.clone(),
                 ctx.config.options.working_dir.clone(),
                 ctx.built_from.clone(),
+                ctx.cancel_token.clone(),
+                std::sync::Arc::clone(&ctx.blocking_ops),
             )
         };
 
-        let (container_image_config, disk, resolved_image) = run_container_rootfs(
+        let (container_image_config, disk, resolved_image) = run_container_rootfs_with_cancel(
             &rootfs_spec,
             &env,
             &runtime,
@@ -75,6 +79,8 @@ impl PipelineTask<InitCtx> for ContainerRootfsTask {
             user_override.as_deref(),
             working_dir_override.as_deref(),
             built_from.as_ref(),
+            cancel_token,
+            Some(blocking_ops),
         )
         .await
         .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
@@ -94,6 +100,7 @@ impl PipelineTask<InitCtx> for ContainerRootfsTask {
 }
 
 /// Pull image and prepare rootfs, then create or reuse COW disk.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn run_container_rootfs(
     rootfs_spec: &RootfsSpec,
@@ -107,6 +114,41 @@ async fn run_container_rootfs(
     user_override: Option<&str>,
     working_dir_override: Option<&str>,
     built_from: Option<&ResolvedImage>,
+) -> BoxliteResult<(ContainerImageConfig, Disk, Option<ResolvedImage>)> {
+    run_container_rootfs_with_cancel(
+        rootfs_spec,
+        env,
+        runtime,
+        layout,
+        reuse_rootfs,
+        disk_size_gb,
+        entrypoint_override,
+        cmd_override,
+        user_override,
+        working_dir_override,
+        built_from,
+        None,
+        None,
+    )
+    .await
+}
+
+/// Pull image and prepare rootfs, then create or reuse COW disk with optional cancellation/drain.
+#[allow(clippy::too_many_arguments)]
+async fn run_container_rootfs_with_cancel(
+    rootfs_spec: &RootfsSpec,
+    env: &[(String, String)],
+    runtime: &SharedRuntimeImpl,
+    layout: &BoxFilesystemLayout,
+    reuse_rootfs: bool,
+    disk_size_gb: Option<u64>,
+    entrypoint_override: Option<&[String]>,
+    cmd_override: Option<&[String]>,
+    user_override: Option<&str>,
+    working_dir_override: Option<&str>,
+    built_from: Option<&ResolvedImage>,
+    cancel_token: Option<tokio_util::sync::CancellationToken>,
+    blocking_ops: Option<std::sync::Arc<tokio::sync::RwLock<()>>>,
 ) -> BoxliteResult<(ContainerImageConfig, Disk, Option<ResolvedImage>)> {
     let disk_path = layout.disk_path();
 
@@ -214,9 +256,24 @@ async fn run_container_rootfs(
         working_dir_override,
     );
 
+    let op_guard = match blocking_ops {
+        Some(ops) => Some(ops.read_owned().await),
+        None => None,
+    };
+    if cancel_token.as_ref().is_some_and(|t| t.is_cancelled()) {
+        return Err(BoxliteError::Stopped(
+            "container rootfs disk creation cancelled".into(),
+        ));
+    }
     let layout_clone = layout.clone();
     let span = tracing::Span::current();
     let disk = tokio::task::spawn_blocking(move || {
+        let _hold = op_guard;
+        if cancel_token.as_ref().is_some_and(|t| t.is_cancelled()) {
+            return Err(BoxliteError::Stopped(
+                "container rootfs disk creation cancelled".into(),
+            ));
+        }
         span.in_scope(|| create_cow_disk(&rootfs_result, &layout_clone, disk_size_gb))
     })
     .await
@@ -284,9 +341,28 @@ fn create_cow_disk(
     }
 }
 
+impl ContainerRootfsTask {
+    /// Apply user entrypoint, CMD, user, and working directory overrides to an image config.
+    pub(crate) fn apply_user_overrides(
+        config: &mut ContainerImageConfig,
+        entrypoint_override: Option<&[String]>,
+        cmd_override: Option<&[String]>,
+        user_override: Option<&str>,
+        working_dir_override: Option<&str>,
+    ) {
+        apply_user_overrides(
+            config,
+            entrypoint_override,
+            cmd_override,
+            user_override,
+            working_dir_override,
+        );
+    }
+}
+
 /// Apply entrypoint, CMD, user, and working directory overrides to the
 /// container's init process configuration.
-fn apply_user_overrides(
+pub(super) fn apply_user_overrides(
     config: &mut ContainerImageConfig,
     entrypoint_override: Option<&[String]>,
     cmd_override: Option<&[String]>,

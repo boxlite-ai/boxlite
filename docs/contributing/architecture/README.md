@@ -81,6 +81,36 @@ image pulling, Box startup) is deferred until first use.
 2. First API call triggers initialization pipeline
 3. Pipeline: filesystem layout → boot assets + rootfs prep → Box spawn → guest ready
 
+**Internal two-stage boot primitives:**
+
+`src/boxlite/src/litebox/init/two_stage.rs` provides internal `BoxBuilder::build_stage1` and
+`BoxBuilder::finish_stage2` primitives that split cold boot into an unowned VM boot phase and a
+box-binding phase without changing the cold-start pipeline or public APIs:
+
+- **Stage 1 (`build_stage1`)** runs `[Filesystem] → parallel[BootAssets, ContainerRootfs, GuestRootfs] → [VmmSpawn] → [GuestConnect]`
+  with an isolated `WarmVm`-mode `CleanupGuard` and produces a `WarmVm` artifact.
+- **Stage 2 (`finish_stage2`)** consumes `WarmVm` by value, activates the target outbound policy
+  via compare-and-swap (CAS), merges user environment and overrides, prepares the container layout,
+  and runs `GuestInit` and `PortPublish` in parallel.
+
+Four security invariants govern the two-stage boundary:
+
+1. **Silent outbound in Stage 1**: `silent_outbound` forces `outbound_disabled = true`, empty
+   `allow_net` and `secrets`, and fails fast if no network backend is available. Stage 1 assigns a
+   fresh non-`"initial"` `OutboundRevision` to the shim.
+2. **Strict CAS activation before container init**: Stage 2 calls `replace_outbound_snapshot` with
+   the Stage 1 revision and a fresh candidate revision before `GuestInit` or `PortPublish`, never
+   falling back to unchecked `set_outbound`. `BoxImpl::init_live_state` persists the settled
+   revision via `save_outbound_control` before committing `Running`.
+3. **No user env in Stage 1 kernel cmdline**: Stage 1 omits `options.env` from the guest entrypoint
+   cmdline and strips user overrides from `base_image_config`; Stage 2 merges user env, secret
+   placeholders, and overrides and delivers them over guest RPC.
+4. **Consume-and-destroy on failure**: `finish_stage2` consumes `WarmVm` by value and transfers the
+   handler and carrier layout into a `Box`-mode `CleanupGuard`. Any CAS conflict, network error,
+   `GuestInit` error, or `PortPublish` error stops the VM, removes the carrier directory, and marks
+   the target box `Failed`; `WarmVm`-mode drops stop the VM and remove the carrier directory without
+   touching `box_manager` or `boxes_failed`.
+
 Custom kernels are an [RC feature](../../guides/custom-kernel.md). They are
 prepared by the initialization pipeline, not by the VMM controller. The pipeline
 copies the kernel and optional initramfs into an immutable per-box generation,

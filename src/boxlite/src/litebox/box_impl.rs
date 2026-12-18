@@ -1597,9 +1597,23 @@ impl BoxImpl {
             Some(Arc::clone(&self.state)),
         )?;
         let auto_start = start_container && !self.has_user_main_command();
-        let built = builder
+        let mut built = builder
             .build(auto_start, self.bootstrap_shutdown_token())
             .await?;
+        if let Some(revision) = built.outbound_revision.clone()
+            && let Err(e) = self
+                .runtime
+                .box_manager
+                .save_outbound_control(
+                    &self.config.id,
+                    Some(&outbound::OutboundControl::settled(revision)),
+                    None,
+                )
+                .await
+        {
+            built.set_last_error(&e);
+            return Err(e);
+        }
         self.commit_built_box(built, adopting_running, is_first_start)
     }
 
@@ -1645,7 +1659,11 @@ impl BoxImpl {
             //
             // For reattach (status=Running), the PID file was written during
             // the original spawn and is still valid.
-            let pid_path = self.layout.pid_file_path();
+            let pid_path = built
+                .active_layout
+                .as_ref()
+                .unwrap_or(&self.layout)
+                .pid_file_path();
             let record = crate::util::PidFileReader::at(&pid_path).read()?;
             let pid = record.pid;
 

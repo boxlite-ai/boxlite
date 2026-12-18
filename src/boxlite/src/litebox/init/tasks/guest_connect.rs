@@ -59,8 +59,8 @@ impl PipelineTask<InitCtx> for GuestConnectTask {
             // covers reattach, where FilesystemTask::prepare never runs.
             layout.sockets().ensure()?;
             (
-                ctx.config.transport(),
-                ctx.config.ready_transport(),
+                BoxTransport::unix(layout.socket_path()),
+                BoxTransport::unix(layout.ready_socket_path()),
                 ctx.skip_guest_wait,
                 ctx.guard.handler_pid(),
                 exit_file,
