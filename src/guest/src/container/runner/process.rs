@@ -18,7 +18,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -342,15 +342,34 @@ pub(super) fn close_inherited(keep: &[RawFd]) -> io::Result<()> {
 
 pub(super) fn credentials(spec: &ProcessSpec) -> io::Result<()> {
     setrlimit(Resource::RLIMIT_NOFILE, 1_048_576, 1_048_576)?;
-    spec.capabilities.apply(spec.uid, spec.gid)?;
-    let cwd = if spec.cwd.as_os_str().is_empty() {
+    spec.capabilities.apply(spec.uid, spec.gid)
+}
+
+pub(super) enum Workdir {
+    Create,
+    Existing,
+}
+
+pub(super) fn enter_workdir(cwd: &Path, policy: Workdir) -> io::Result<()> {
+    let cwd = if cwd.as_os_str().is_empty() {
         Path::new("/")
     } else {
-        &spec.cwd
+        cwd
     };
-    unistd::chdir(cwd)
-        .map_err(|error| io::Error::other(format!("chdir {}: {error}", cwd.display())))?;
-    Ok(())
+    let result = match unistd::chdir(cwd) {
+        Err(Errno::ENOENT) if matches!(policy, Workdir::Create) => {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o755)
+                .create(cwd)
+                .map_err(|error| {
+                    io::Error::new(error.kind(), format!("mkdir {}: {error}", cwd.display()))
+                })?;
+            unistd::chdir(cwd)
+        }
+        result => result,
+    };
+    result.map_err(|error| io::Error::other(format!("chdir {}: {error}", cwd.display())))
 }
 
 pub(super) struct Command {
@@ -534,6 +553,55 @@ mod tests {
     use super::*;
     use crate::container::spec::resolve_user;
     use std::os::unix::fs::{symlink, PermissionsExt};
+
+    #[test]
+    fn init_creates_missing_workdir_but_exec_requires_it() {
+        // Keep cwd and umask local to this test thread.
+        nix::sched::unshare(nix::sched::CloneFlags::CLONE_FS).unwrap();
+        nix::sys::stat::umask(Mode::empty());
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().join("workspace");
+        let cwd = parent.join("project");
+        let error = enter_workdir(&cwd, Workdir::Existing).unwrap_err();
+        assert!(error.to_string().contains("ENOENT"));
+        assert!(!parent.exists());
+
+        enter_workdir(&cwd, Workdir::Create).unwrap();
+        assert_eq!(std::env::current_dir().unwrap(), cwd);
+        for dir in [&parent, &cwd] {
+            assert_eq!(
+                fs::metadata(dir).unwrap().permissions().mode() & 0o777,
+                0o755
+            );
+        }
+        fs::write("output", "ok").unwrap();
+        fs::set_permissions(&cwd, fs::Permissions::from_mode(0o710)).unwrap();
+        enter_workdir(&cwd, Workdir::Create).unwrap();
+        assert_eq!(
+            fs::metadata(&cwd).unwrap().permissions().mode() & 0o777,
+            0o710
+        );
+        assert_eq!(fs::read_to_string(cwd.join("output")).unwrap(), "ok");
+    }
+
+    #[test]
+    fn init_reports_unusable_workdir() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("file");
+        fs::write(&file, "content").unwrap();
+        let error = enter_workdir(&file, Workdir::Create).unwrap_err();
+        assert!(error.to_string().contains("ENOTDIR"));
+
+        if !Uid::effective().is_root() {
+            fs::set_permissions(root.path(), fs::Permissions::from_mode(0o555)).unwrap();
+            let cwd = root.path().join("denied");
+            let error = enter_workdir(&cwd, Workdir::Create).unwrap_err();
+            fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            assert!(error.to_string().contains(&cwd.display().to_string()));
+            assert!(!cwd.exists());
+        }
+    }
 
     #[test]
     fn reserved_uid_and_gid_are_rejected() {
