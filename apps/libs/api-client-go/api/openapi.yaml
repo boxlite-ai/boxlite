@@ -7288,6 +7288,7 @@ components:
             text: New feature available!
             learnMoreUrl: https://example.com
         pylonAppId: pylon-app-123
+        googleTagManagerId: GTM-XXXXXXX
         proxyTemplateUrl: "https://{{PORT}}-{{boxId}}.proxy.example.com"
         dashboardUrl: https://dashboard.example.com
         maintananceMode: false
@@ -7332,6 +7333,11 @@ components:
         pylonAppId:
           description: Pylon application ID
           example: pylon-app-123
+          type: string
+        googleTagManagerId:
+          description: Google Tag Manager container ID the Console loads for usage
+            analytics
+          example: GTM-XXXXXXX
           type: string
         proxyTemplateUrl:
           description: Proxy template URL

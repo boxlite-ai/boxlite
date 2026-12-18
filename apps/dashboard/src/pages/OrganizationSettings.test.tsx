@@ -131,7 +131,7 @@ describe('Organization settings', () => {
     await renderPage('/dashboard/settings?tab=settings')
     expect(document.querySelector('[role="tab"][aria-selected="true"]')?.textContent).toBe('Settings')
     expect(document.getElementById('privacy-preferences')?.textContent).toBe('Privacy Preferences')
-    expect(document.querySelector('label[for="product-analytics"]')?.textContent).toBe('Product analytics')
+    expect(document.querySelector('label[for="product-analytics"]')?.textContent).toBe('Usage analytics')
   })
 
   it.each([false, undefined])('hides the portal when webhooksEnabled is %s', async (enabled) => {

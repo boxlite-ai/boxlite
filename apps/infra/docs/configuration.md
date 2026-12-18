@@ -211,6 +211,18 @@ For example, run this from `apps/infra` to store a limit of 250 for dev. The API
 npm run mstage env set -- POSTHOG_CONSENT_BACKLOG_LIMIT=250 --stage dev
 ```
 
+## Google Tag Manager
+
+`GOOGLE_TAG_MANAGER_ID` is an optional API setting, such as `GTM-XXXXXXX`. The API returns it from `/config`, and the Console loads that container for users whose usage analytics is on. Leave it empty to load no Google code.
+
+The Console pushes Google Consent Mode defaults before the container. Every consent type starts denied in the EEA, UK, Switzerland, Brazil and the Crown dependencies, and under Global Privacy Control. Configure tags that need consent, such as ad tags, to require `ad_storage` in the container.
+
+The Console sets `page_location` to the route template plus `utm_*` parameters, so resource IDs and tokens stay out of Google. Fire GA4 page views on the `console_page_view` event, and turn off GA4's automatic and browser-history page views.
+
+```bash
+npm run mstage env set -- GOOGLE_TAG_MANAGER_ID=GTM-XXXXXXX --stage dev
+```
+
 ## Invitation link lifetime
 
 Set `ORGANIZATION_INVITATION_TTL_SECONDS` in the stage store to change the default

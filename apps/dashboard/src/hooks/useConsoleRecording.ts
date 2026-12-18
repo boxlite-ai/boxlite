@@ -2,7 +2,12 @@
 import { useEffect, useRef } from 'react'
 import { usePostHog } from 'posthog-js/react'
 import { useAuth } from 'react-oidc-context'
-import { refreshRecordingToken, startConsoleRecording, stopConsoleRecording } from '@/lib/console-recording'
+import {
+  posthogProxy,
+  refreshRecordingToken,
+  startConsoleRecording,
+  stopConsoleRecording,
+} from '@/lib/console-recording'
 import { useConfig } from './useConfig'
 
 const loadExtensions = () =>
@@ -15,7 +20,8 @@ export function useConsoleRecording(organizationId: string, enabledFrom: string 
   const token = useAuth().user?.access_token
   const latestToken = useRef(token)
   latestToken.current = token
-  const host = settings?.host
+  // When recording stops, posthog-js returns to the first-party proxy.
+  const host = settings?.host && posthogProxy(apiUrl)
   const active = !!(posthog && host && enabledFrom)
 
   useEffect(() => {
