@@ -260,6 +260,7 @@ message DiskRootfs {
   string device = 1;           // block device path (e.g., "/dev/vda")
   bool need_format = 2;        // if true, format device before mounting
   bool need_resize = 3;        // if true, resize filesystem after mounting to fill disk
+  uint64 minimum_bytes = 4;    // if > 0, wait until block device capacity >= minimum_bytes before mounting
 }
 
 // Network initialization
