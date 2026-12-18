@@ -2568,44 +2568,36 @@ mod vcpu_control {
     }
 
     #[test]
-    fn timed_out_bind_releases_the_worker_without_guest_entry() {
-        use crate::{
-            ControlReason, VmStatus,
-            mock_vm::{CpuOperation, CpuPause},
-        };
+    fn slow_grant_waits_for_bind_and_completes() {
+        use crate::mock_vm::{CpuOperation, CpuPause};
 
         let (pause, entered, release) = CpuPause::new(1, CpuOperation::Bind);
         let vm = Running::start_with(MockVm::new().with_cpu_pause(pause), 1, 2);
-        let active = vm.control.enqueue_vcpu_resize(2).unwrap();
+        let answer = vm.control.enqueue_vcpu_resize(2).unwrap();
         entered.recv_timeout(Duration::from_secs(2)).unwrap();
         let pause = vm.control.request_pause();
-        let active = active.recv_timeout(Duration::from_secs(10));
-        let status = vm.control.status();
+        let early = answer.recv_timeout(Duration::from_millis(5200));
+        let premature_entry = vm.entries.lock().unwrap().contains(&1);
         release.send(()).unwrap();
-
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let detached = loop {
-            if parks(&vm.calls()).iter().filter(|&&id| id == 1).count() == 2 {
-                break true;
-            }
-            if Instant::now() >= deadline {
-                break false;
-            }
-            thread::sleep(Duration::from_millis(5));
-        };
-        let entered_guest = vm.entries.lock().unwrap().contains(&1);
+        let late = answer.recv_timeout(Duration::from_secs(2));
+        if matches!(late, Ok(Ok(2))) {
+            vm.wait_entered(1);
+            assert_eq!(vm.answer(1).unwrap(), 1);
+        }
         assert_eq!(vm.stop().unwrap(), VmExit::StopRequested);
-
         assert!(matches!(
             pause,
             Err(Error::Control {
-                operation: "request_pause",
-                reason: ControlReason::InvalidState,
+                reason: crate::ControlReason::InvalidState,
+                ..
             })
         ));
-        assert!(matches!(active, Ok(Err(Error::VcpuResizeUnsettled(_)))));
-        assert_eq!(status, VmStatus::Running);
-        assert!(detached && !entered_guest);
+        assert!(!premature_entry);
+        assert!(
+            matches!(early, Err(mpsc::RecvTimeoutError::Timeout)),
+            "{early:?}"
+        );
+        assert!(matches!(late, Ok(Ok(2))), "{late:?}");
     }
 
     #[test]

@@ -975,10 +975,13 @@ During startup, resize returns `VcpuResizeBusy` until `Lifecycle` completes
 startup. Once running, the driver handles a resize and any rollback in one
 call to `drive()` on the VM run thread.
 
-The driver waits up to five seconds per CPU for binding or retirement.
-While waiting, it checks the terminal event flag between sleeps of at most
-10 ms. Stop, guest shutdown or reset, and fatal worker or device errors
-interrupt the wait so the VM loop can handle the queued event.
+A grant waits for the worker to bind without a deadline. If binding stalls,
+the resize stays pending until the worker responds or the VM stops.
+Retiring each worker has a five-second deadline, including during rollback.
+
+Both waits check for terminal events at intervals of up to 10 ms. Stop,
+guest shutdown or reset, and fatal worker or device errors interrupt the
+wait so the VM loop can handle the queued event.
 
 A resize occupies the lifecycle command slot until the driver replies.
 During that time another resize returns `VcpuResizeBusy`, and a pause request
@@ -986,7 +989,7 @@ on a snapshot-capable VM returns `InvalidState`. Request pause after resize
 completes so only the attached CPUs acknowledge it.
 
 With `n` settled grants, the driver grants CPU `n` or retires CPU `n - 1`.
-It updates the count after authorizing entry or joining a retiring worker.
+It updates the count after accepting a kick handle or joining a retiring worker.
 Each CPU keeps its own slot for its worker or detached descriptor.
 
 The driver saves the starting count locally. If a grant fails before a
@@ -1009,22 +1012,21 @@ Guest confirmation remains the caller's source of online CPU state.
 Stop resolves the outstanding resize call before joining workers. A
 completed rollback preserves the previous grants.
 
-A grant binds the existing vCPU to a new worker. Pending INIT and SIPI
-can run as soon as the driver authorizes guest entry. If an earlier online
-attempt timed out while the vCPU was parked, Linux may spin waiting for the
-next online request. Send that request promptly after granting the vCPU.
+The worker binds the parked vCPU and sends its kick handle over a
+zero-capacity channel. The send succeeds only when the driver receives
+the handle. If the driver drops the receiver or the worker observes stop
+at the handoff, the worker detaches without entering the guest.
+
+Pending INIT and SIPI can run at guest entry. If an earlier online attempt
+timed out while the vCPU was parked, Linux may spin waiting for the next
+online request. Send that request promptly after granting the vCPU.
 
 If binding fails, the CPU slot stays `Unavailable` for the life of the VM.
 Later targets that include that CPU ID fail.
 
-When the wait reaches its deadline, `VcpuResizeUnsettled` wraps
-`GrantTimedOut` for a grant or `ParkTimedOut` for a revoke. Both causes name
-the affected vCPU.
-
-Timeouts, failed authorization sends and permanent revoke kick failures
-can leave a worker outstanding after the reply. The driver retains that
-worker for cleanup. Earlier grants stay attached if a grant is still
-outstanding.
+When retirement times out, `VcpuResizeUnsettled` wraps `ParkTimedOut`
+with the affected vCPU ID. A timeout or permanent kick failure can leave
+a worker outstanding after the reply. The driver retains it for cleanup.
 
 An unsettled transition closes resize admission and, if worker ownership is
 uncertain, prevents a pause from reporting completion. While the VM runs, the

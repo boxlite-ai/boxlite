@@ -72,7 +72,7 @@ impl<H: X86Vm> Workers<'_, H> {
             Ok(vcpu) => vcpu,
             Err(error) => return self.terminal(Event::VcpuFailed(error)),
         };
-        let registered = match Self::publish_ready(id, &vcpu, ready) {
+        let registered = match catch_panic(id, || Ok(ready.try_send(vcpu.handle()).is_ok())) {
             Ok(registered) => registered,
             Err(error) => return self.terminal(Event::VcpuFailed(error)),
         };
@@ -88,7 +88,6 @@ impl<H: X86Vm> Workers<'_, H> {
         id: u8,
         handoff: Receiver<Detached<H>>,
         ready: SyncSender<Kick<H>>,
-        authorize: Receiver<()>,
         retire: &AtomicBool,
     ) -> WorkerOutput<H> {
         let Ok(vcpu) = handoff.recv() else {
@@ -101,19 +100,15 @@ impl<H: X86Vm> Workers<'_, H> {
             Ok(vcpu) => vcpu,
             Err(error) => return WorkerOutput::Failed(error),
         };
-        let registered = match Self::publish_ready(id, &vcpu, ready) {
+        let registered = match catch_panic(id, || Ok(ready.send(vcpu.handle()).is_ok())) {
             Ok(registered) => registered,
             Err(error) => return WorkerOutput::Failed(error),
         };
-        if !registered || authorize.recv().is_err() || self.sender.is_stopping() {
+        if !registered || !self.sender.try_commit_control() {
             return catch_panic(id, || self.detach(vcpu, id, false))
                 .unwrap_or_else(WorkerOutput::Failed);
         }
         self.execute(vcpu, id, retire)
-    }
-
-    fn publish_ready(id: u8, vcpu: &H::Vcpu, ready: SyncSender<Kick<H>>) -> Result<bool> {
-        catch_panic(id, || Ok(ready.try_send(vcpu.handle()).is_ok()))
     }
 
     fn configure(&self, id: u8) -> Result<H::Vcpu> {

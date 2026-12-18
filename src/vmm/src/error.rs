@@ -59,8 +59,6 @@ pub enum Error {
     VcpuNotParked { vcpu: u32 },
     /// A revoke found vCPU `vcpu` not running.
     VcpuNotRunning { vcpu: u32 },
-    /// The grant for vCPU `vcpu` did not complete before the worker deadline.
-    GrantTimedOut { vcpu: u32 },
     /// The revoke for vCPU `vcpu` did not complete before the worker deadline.
     ParkTimedOut { vcpu: u32 },
     /// A vCPU control request requires a running VM.
@@ -165,9 +163,6 @@ impl fmt::Display for Error {
             Self::InvalidVcpuCount(count) => write!(f, "invalid vCPU count: {count}"),
             Self::VcpuNotParked { vcpu } => write!(f, "vCPU {vcpu} is not parked"),
             Self::VcpuNotRunning { vcpu } => write!(f, "vCPU {vcpu} is not running"),
-            Self::GrantTimedOut { vcpu } => {
-                write!(f, "vCPU {vcpu} grant did not complete before the deadline")
-            }
             Self::ParkTimedOut { vcpu } => {
                 write!(f, "vCPU {vcpu} revoke did not complete before the deadline")
             }
@@ -264,7 +259,6 @@ impl error::Error for Error {
             | Self::InvalidVcpuCount(_)
             | Self::VcpuNotParked { .. }
             | Self::VcpuNotRunning { .. }
-            | Self::GrantTimedOut { .. }
             | Self::ParkTimedOut { .. }
             | Self::VmNotRunning
             | Self::VcpuResizeBusy

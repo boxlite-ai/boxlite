@@ -24,7 +24,7 @@ use crate::{
     lifecycle::{DriveAction, VmStatus},
 };
 
-const WORKER_DEADLINE: Duration = Duration::from_secs(5);
+const REVOKE_DEADLINE: Duration = Duration::from_secs(5);
 const KICK_RETRY: Duration = Duration::from_millis(10);
 
 enum Slot<'scope, H: X86Vm> {
@@ -207,10 +207,7 @@ impl<'scope, 'env: 'scope, H: X86Vm> VcpuRun<'scope, 'env, H> {
                 return Err(Error::VmNotRunning);
             }
             if let Err(error) = self.grant(scope) {
-                // A failed grant must be settled before we retire earlier grants.
-                if self.cleanup.is_none() {
-                    self.shrink_to(original)?;
-                }
+                self.shrink_to(original)?;
                 return Err(error);
             }
         }
@@ -225,13 +222,13 @@ impl<'scope, 'env: 'scope, H: X86Vm> VcpuRun<'scope, 'env, H> {
             return Err(Error::VcpuNotParked { vcpu: id.into() });
         }
         let (handoff, receive_vcpu) = mpsc::sync_channel(1);
-        let (ready, notification) = mpsc::sync_channel(1);
-        let (authorize, permit) = mpsc::sync_channel(1);
+        // A successful send means the driver has accepted the kick handle.
+        let (ready, notification) = mpsc::sync_channel(0);
         let retire = Arc::new(AtomicBool::new(false));
         let worker_retire = Arc::clone(&retire);
         let vcpus = self.vcpus;
         let thread = spawn(scope, id, move || {
-            vcpus.grant(id, receive_vcpu, ready, permit, &worker_retire)
+            vcpus.grant(id, receive_vcpu, ready, &worker_retire)
         })?;
 
         let Slot::Detached(detached) = mem::replace(slot, Slot::Unavailable) else {
@@ -239,7 +236,7 @@ impl<'scope, 'env: 'scope, H: X86Vm> VcpuRun<'scope, 'env, H> {
         };
         let mut worker = Worker {
             thread,
-            ready: Some(notification),
+            ready: None,
             kick: None,
             retire,
         };
@@ -247,23 +244,22 @@ impl<'scope, 'env: 'scope, H: X86Vm> VcpuRun<'scope, 'env, H> {
             *slot = Slot::Detached(detached);
         }
 
-        // Returning without authorization closes the channel, even for a late bind.
         let vcpu = u32::from(id);
-        if let Err(error) = self.wait_for_worker(Error::GrantTimedOut { vcpu }, || {
-            worker.register_kick();
-            Ok(worker.kick.is_some() || worker.thread.is_finished())
-        }) {
-            return Err(self.defer_cleanup(id, worker, false, error));
-        }
-        if worker.thread.is_finished() {
-            self.collect(id, worker)?;
-            return Err(Error::VcpuNotRunning { vcpu });
-        }
-        if !self.vcpus.sender.try_commit_control() {
-            return Err(Error::VmNotRunning);
-        }
-        if authorize.try_send(()).is_err() {
-            return Err(self.defer_cleanup(id, worker, false, Error::VcpuNotRunning { vcpu }));
+        loop {
+            if self.vcpus.sender.is_stopping() {
+                return Err(Error::VmNotRunning);
+            }
+            match notification.recv_timeout(KICK_RETRY) {
+                Ok(kick) => {
+                    worker.kick = Some(kick);
+                    break;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    self.collect(id, worker)?;
+                    return Err(Error::VcpuNotRunning { vcpu });
+                }
+            }
         }
         self.slots[usize::from(id)] = Slot::Attached(worker);
         self.current += 1;
@@ -281,26 +277,30 @@ impl<'scope, 'env: 'scope, H: X86Vm> VcpuRun<'scope, 'env, H> {
             };
             worker.retire.store(true, Ordering::SeqCst);
             let mut retry_kick = true;
-            let result = self.wait_for_worker(Error::ParkTimedOut { vcpu: id.into() }, || {
-                worker.poll_exit(&mut retry_kick)
-            });
+            let result = self.wait_for_exit(id, worker, &mut retry_kick);
             let Slot::Attached(worker) =
                 mem::replace(&mut self.slots[usize::from(id)], Slot::Unavailable)
             else {
                 unreachable!("the worker is attached");
             };
             if let Err(error) = result {
-                return Err(self.defer_cleanup(id, worker, retry_kick, error));
+                self.cleanup = Some(Cleanup {
+                    id,
+                    worker,
+                    retry_kick,
+                });
+                return Err(unsettled(error));
             }
             self.collect(id, worker).map_err(unsettled)?;
         }
         Ok(())
     }
 
-    fn wait_for_worker(
+    fn wait_for_exit(
         &self,
-        timeout: Error,
-        mut ready: impl FnMut() -> Result<bool>,
+        id: u8,
+        worker: &Worker<'scope, H>,
+        retry_kick: &mut bool,
     ) -> Result<()> {
         let start = Instant::now();
         // Keep fast handoffs cheap and recheck terminal events even on a stuck worker.
@@ -309,31 +309,16 @@ impl<'scope, 'env: 'scope, H: X86Vm> VcpuRun<'scope, 'env, H> {
             if self.vcpus.sender.is_stopping() {
                 return Err(Error::VmNotRunning);
             }
-            let remaining = WORKER_DEADLINE.saturating_sub(start.elapsed());
+            let remaining = REVOKE_DEADLINE.saturating_sub(start.elapsed());
             if remaining.is_zero() {
-                return Err(timeout);
+                return Err(Error::ParkTimedOut { vcpu: id.into() });
             }
-            if ready()? {
+            if worker.poll_exit(retry_kick)? {
                 return Ok(());
             }
             thread::sleep(delay.min(remaining));
             delay = (delay * 2).min(KICK_RETRY);
         }
-    }
-
-    fn defer_cleanup(
-        &mut self,
-        id: u8,
-        worker: Worker<'scope, H>,
-        retry_kick: bool,
-        error: Error,
-    ) -> Error {
-        self.cleanup = Some(Cleanup {
-            id,
-            worker,
-            retry_kick,
-        });
-        unsettled(error)
     }
 
     fn collect_late_worker(&mut self) -> Result<()> {

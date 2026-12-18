@@ -11,7 +11,7 @@ use crate::{
     control::ControlRegistry,
     events::EventLoop,
     lifecycle::Lifecycle,
-    mock_vm::{Call, CpuOperation, CpuPause, MockMpState, MockVm, capture_warnings},
+    mock_vm::{Call, MockMpState, MockVm, capture_warnings},
 };
 
 use super::*;
@@ -171,31 +171,6 @@ fn timed_out_revoke_retries_kick_and_joins_without_advancing_resize() {
             matches!(vm.driver.slots[3], Slot::Detached(_))
         });
         assert_eq!(vm.driver.attached_mask(), 0b0111);
-        vm.assert_resize_and_pause_closed();
-    });
-}
-
-#[test]
-fn timed_out_grant_joins_without_authorizing_the_worker() {
-    let (bind, entered, release) = CpuPause::new(2, CpuOperation::Bind);
-    let host_vm = MockVm::new().with_cpu_pause(bind);
-    let entries = host_vm.entries();
-    let calls = host_vm.log();
-
-    with_test_vm(host_vm, 1, move |vm| {
-        let reply = vm.control.enqueue_vcpu_resize(4).unwrap();
-        vm.drive();
-        entered.recv_timeout(WAIT).unwrap();
-        release.send(()).unwrap();
-        let reason = assert_deadline(reply, "vCPU 2 grant did not complete before the deadline");
-        assert!(matches!(*reason, Error::GrantTimedOut { vcpu: 2 }));
-
-        vm.drive_until("timed-out grant did not join CPU 2", |vm| {
-            matches!(vm.driver.slots[2], Slot::Detached(_))
-        });
-        assert_eq!(vm.driver.attached_mask(), 0b0011);
-        assert!(!entries.lock().unwrap().contains(&2));
-        assert!(!calls.lock().unwrap().contains(&Call::ResumeVcpu { id: 3 }));
         vm.assert_resize_and_pause_closed();
     });
 }
