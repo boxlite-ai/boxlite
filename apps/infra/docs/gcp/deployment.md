@@ -91,8 +91,8 @@ For example, `"size": "db-custom-4-15360"` requests 4 vCPUs and 15 GiB of memory
 | `standard` | `db-g1-small` |
 | `medium` | `db-custom-2-7680` |
 
-For `db-custom-<vCPUs>-<memoryMiB>`, mdeploy checks the [general purpose CPU and memory limits](https://cloud.google.com/sql/docs/postgres/machine-series-overview).
-Check regional availability before deployment. N4 and Enterprise Plus tiers are outside this configuration. AWS stages use aliases only.
+mdeploy checks the format `db-custom-<vCPUs>-<memoryMiB>`. Cloud SQL validates the [CPU and memory combination](https://cloud.google.com/sql/docs/postgres/machine-series-overview) and regional availability.
+N4 and Enterprise Plus tiers are outside this configuration. AWS stages use aliases only.
 
 After resizing an instance manually, update the stage declaration to match and refresh the Pulumi checkpoint.
 Run a full preview before applying. A stale alias can move the instance back to its previous tier even after a refresh.

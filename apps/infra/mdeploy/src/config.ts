@@ -166,22 +166,8 @@ const assertPattern = (value: unknown, pattern: RegExp, where: string): string =
   return value
 }
 
-// General purpose Enterprise limits. Cloud SQL checks regional availability.
-// https://cloud.google.com/sql/docs/postgres/machine-series-overview
-const isCloudSqlTier = (value: unknown): value is CloudSqlTier => {
-  if (value === 'db-f1-micro' || value === 'db-g1-small') return true
-  if (typeof value !== 'string') return false
-  const match = /^db-custom-([1-9]\d?)-([1-9]\d{3,5})$/.exec(value)
-  if (!match) return false
-  const cpu = Number(match[1])
-  const memoryMiB = Number(match[2])
-  return (
-    (cpu === 1 || (cpu % 2 === 0 && cpu <= 96)) &&
-    memoryMiB % 256 === 0 &&
-    memoryMiB >= Math.max(3840, cpu * 0.9 * 1024) &&
-    memoryMiB <= cpu * 6.5 * 1024
-  )
-}
+const isCloudSqlTier = (value: unknown): value is CloudSqlTier =>
+  value === 'db-f1-micro' || value === 'db-g1-small' || (typeof value === 'string' && /^db-custom-\d+-\d+$/.test(value))
 
 const parseDatabaseSize = (value: unknown, where: string, home?: Cloud): DatabaseRequest['size'] => {
   if (isDatabaseAlias(value)) return value

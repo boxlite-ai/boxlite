@@ -165,12 +165,8 @@ test('Cloud SQL tiers are scoped to GCP and AWS keeps its size aliases', () => {
   }
 })
 
-test('database sizing rejects malformed tiers, unsupported editions and invalid CPU or memory', () => {
-  for (const size of [
-    null, 4, 'db-custom-4-15360 ', 'db-custom-04-15360', 'db-perf-optimized-N-4', 'db-custom-N4-4-15360',
-    'db-custom-0-3840', 'db-custom-3-12288', 'db-custom-98-100352', 'db-custom-1-3584',
-    'db-custom-4-15361', 'db-custom-8-7168', 'db-custom-2-13568',
-  ]) {
+test('database sizing rejects malformed tiers and unsupported machine series', () => {
+  for (const size of [null, 4, 'db-custom-4-15360 ', 'db-perf-optimized-N-4', 'db-custom-N4-4-15360']) {
     assert.throws(() => parse({ database: { ...valid.database, size } }), /"database"\.size/)
   }
 })
