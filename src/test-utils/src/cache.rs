@@ -10,7 +10,7 @@
 //! ├── .ready          ← cache version marker
 //! ├── images/         ← pulled OCI images (shared read-only)
 //! ├── rootfs/         ← built guest rootfs (shared read-only)
-//! ├── bases/          ← shared guest base disks (shared read-only)
+//! ├── bases/          ← empty; clone bases live in each test home
 //! ├── tmp/            ← transient files (per-test subdirs)
 //! ├── registry/       ← manifests and blobs the local registry recorded
 //! └── db/boxlite.db   ← DB snapshot (copied per-test)
@@ -87,12 +87,14 @@ impl SharedResources {
     /// Creates:
     /// - `home/images → target/boxlite-test/images/` (symlink, read-only)
     /// - `home/rootfs → target/boxlite-test/rootfs/` (symlink, read-only)
-    /// - `home/bases → target/boxlite-test/bases/` (symlink, read-only)
+    /// - `home/bases/` (directory, per-test writable)
     /// - `home/tmp → target/boxlite-test/tmp/<unique>/` (symlink, per-test)
     /// - `home/db/boxlite.db` (copy, per-test writable)
     pub fn link_into(&self, home_dir: &Path) -> LinkedCache {
-        // Symlink images, rootfs, bases → cache dir (shared, read-only)
-        for name in ["images", "rootfs", "bases"] {
+        // Symlink images and rootfs → cache dir (shared, read-only). Bases
+        // stay per-test: a base records its backing file by absolute path
+        // inside the test home, which outlives no other test.
+        for name in ["images", "rootfs"] {
             let link = home_dir.join(name);
             if !link.exists() {
                 let target = self.dir.join(name);
@@ -389,7 +391,7 @@ mod tests {
     }
 
     #[test]
-    fn link_into_creates_bases_symlink() {
+    fn link_into_keeps_bases_per_test() {
         let base = tempfile::tempdir().expect("create base temp dir");
         let cache_dir = base.path().join("cache");
         for sub in ["images", "rootfs", "bases", "tmp"] {
@@ -403,16 +405,17 @@ mod tests {
 
         let bases_link = home.path().join("bases");
         assert!(
-            bases_link
+            !bases_link.exists(),
+            "home/bases must not link to the shared bases: {bases_link:?}"
+        );
+        assert!(
+            home.path()
+                .join("images")
                 .symlink_metadata()
                 .unwrap()
                 .file_type()
                 .is_symlink(),
-            "home/bases should be a symlink"
-        );
-        assert!(
-            bases_link.exists(),
-            "bases symlink target should exist while LinkedCache is alive"
+            "home/images should be a symlink"
         );
     }
 
