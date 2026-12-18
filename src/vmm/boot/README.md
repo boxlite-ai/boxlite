@@ -85,6 +85,10 @@ the mounted container root device read-write for initial sizing and online growt
 Custom native kernels need this setting when initial disk sizing or online growth calls `resize2fs`.
 Without it, `resize2fs` reports `Resource busy while opening /dev/vda`.
 
+The fragment enables `CONFIG_NO_HZ_IDLE` so tickless idle suppresses periodic
+timer interrupts on idle vCPUs instead of falling back to `CONFIG_HZ_PERIODIC`
+under `allnoconfig`.
+
 Rebuild the kernel after changing the fragment.
 
 ## Default: building inside a BoxLite box
