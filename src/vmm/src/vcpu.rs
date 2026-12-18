@@ -6,12 +6,15 @@
 #[cfg(target_arch = "x86_64")]
 use std::{
     panic::{self, AssertUnwindSafe},
-    sync::mpsc::SyncSender,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{Receiver, SyncSender},
+    },
 };
 
 use boxlite_hypervisor::{IoCompletion, Vcpu, VcpuExit};
 #[cfg(target_arch = "x86_64")]
-use boxlite_hypervisor::{X86BootRegisters, X86Vcpu, X86Vm};
+use boxlite_hypervisor::{X86BootRegisters, X86DetachedVcpu, X86Vcpu, X86Vm};
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use crate::snapshot::state::{MachineState, VcpuRecord};
@@ -33,7 +36,16 @@ mod driver;
 pub(crate) use driver::VcpuRun;
 
 #[cfg(target_arch = "x86_64")]
+type Detached<H> = Box<dyn X86DetachedVcpu<Vcpu = <H as boxlite_hypervisor::Vm>::Vcpu>>;
+#[cfg(target_arch = "x86_64")]
 type Kick<H> = <<H as boxlite_hypervisor::Vm>::Vcpu as Vcpu>::Handle;
+
+#[cfg(target_arch = "x86_64")]
+enum WorkerOutput<H: X86Vm> {
+    Stopped,
+    Detached(Detached<H>, Result<()>),
+    Failed(Error),
+}
 
 #[cfg(target_arch = "x86_64")]
 pub(crate) enum Startup<'a> {
@@ -42,7 +54,7 @@ pub(crate) enum Startup<'a> {
     Restore(&'a MachineState),
 }
 
-/// Resources borrowed by boot workers.
+/// Resources borrowed by boot workers and later grants.
 #[cfg(target_arch = "x86_64")]
 pub(crate) struct Workers<'a, H: X86Vm> {
     pub(crate) host_vm: &'a H,
@@ -55,27 +67,48 @@ pub(crate) struct Workers<'a, H: X86Vm> {
 
 #[cfg(target_arch = "x86_64")]
 impl<H: X86Vm> Workers<'_, H> {
-    fn boot(&self, id: u8, ready: SyncSender<Kick<H>>) {
+    fn boot(&self, id: u8, ready: SyncSender<Kick<H>>, retire: &AtomicBool) -> WorkerOutput<H> {
         let vcpu = match catch_panic(id, || self.configure(id)) {
             Ok(vcpu) => vcpu,
             Err(error) => return self.terminal(Event::VcpuFailed(error)),
         };
-        let registered = match self.publish_ready(id, &vcpu, ready) {
+        let registered = match catch_panic(id, || Ok(ready.try_send(vcpu.handle()).is_ok())) {
             Ok(registered) => registered,
             Err(error) => return self.terminal(Event::VcpuFailed(error)),
         };
+        self.sender.wake();
         if !registered || !self.lifecycle.wait_for_startup() || self.sender.is_stopping() {
-            return;
+            return WorkerOutput::Stopped;
         }
-        self.execute(vcpu, id)
+        self.execute(vcpu, id, retire)
     }
 
-    fn publish_ready(&self, id: u8, vcpu: &H::Vcpu, ready: SyncSender<Kick<H>>) -> Result<bool> {
-        catch_panic(id, || {
-            let registered = ready.try_send(vcpu.handle()).is_ok();
-            self.sender.wake();
-            Ok(registered)
-        })
+    fn grant(
+        &self,
+        id: u8,
+        handoff: Receiver<Detached<H>>,
+        ready: SyncSender<Kick<H>>,
+        retire: &AtomicBool,
+    ) -> WorkerOutput<H> {
+        let Ok(vcpu) = handoff.recv() else {
+            return WorkerOutput::Stopped;
+        };
+        if self.sender.is_stopping() {
+            return WorkerOutput::Detached(vcpu, Ok(()));
+        }
+        let vcpu = match catch_panic(id, || Ok(vcpu.bind()?)) {
+            Ok(vcpu) => vcpu,
+            Err(error) => return WorkerOutput::Failed(error),
+        };
+        let registered = match catch_panic(id, || Ok(ready.send(vcpu.handle()).is_ok())) {
+            Ok(registered) => registered,
+            Err(error) => return WorkerOutput::Failed(error),
+        };
+        if !registered || !self.sender.try_commit_control() {
+            return catch_panic(id, || self.detach(vcpu, id, false))
+                .unwrap_or_else(WorkerOutput::Failed);
+        }
+        self.execute(vcpu, id, retire)
     }
 
     fn configure(&self, id: u8) -> Result<H::Vcpu> {
@@ -104,7 +137,7 @@ impl<H: X86Vm> Workers<'_, H> {
         Ok(vcpu)
     }
 
-    fn execute(&self, mut vcpu: H::Vcpu, id: u8) {
+    fn execute(&self, mut vcpu: H::Vcpu, id: u8, retire: &AtomicBool) -> WorkerOutput<H> {
         let outcome = catch_panic(id, || {
             loop {
                 #[cfg(target_os = "linux")]
@@ -118,26 +151,55 @@ impl<H: X86Vm> Workers<'_, H> {
                     .lifecycle
                     .checkpoint(id, || pause_vcpu(self.chipset, &mut vcpu, id));
                 if let Some(event) = checkpoint? {
-                    return Ok(Some(event));
+                    return Ok(self.terminal(event));
                 }
-                if self.sender.is_stopping() {
-                    complete_pending_io(self.chipset, &mut vcpu, id)?;
-                    return Ok(None);
+                let stopping = self.sender.is_stopping();
+                if stopping || retire.load(Ordering::SeqCst) {
+                    let event = complete_pending_io(self.chipset, &mut vcpu, id)?;
+                    if stopping || self.sender.is_stopping() {
+                        return Ok(WorkerOutput::Stopped);
+                    }
+                    if let Some(event) = event {
+                        return Ok(self.terminal(event));
+                    }
+                    return Ok(self
+                        .detach(vcpu, id, true)
+                        .unwrap_or_else(WorkerOutput::Failed));
                 }
                 if let Some(event) = handle_exit(self.chipset, id, vcpu.run()?)? {
-                    return Ok(Some(event));
+                    return Ok(self.terminal(event));
                 }
             }
         });
         match outcome {
-            Ok(Some(event)) => self.terminal(event),
-            Ok(None) => {}
+            Ok(output) => output,
             Err(error) => self.terminal(Event::VcpuFailed(error)),
         }
     }
 
-    fn terminal(&self, event: Event) {
+    fn detach(&self, vcpu: H::Vcpu, id: u8, check_quiescent: bool) -> Result<WorkerOutput<H>> {
+        let detached = vcpu.detach().map_err(|(_vcpu, error)| Error::from(error))?;
+        let result = if check_quiescent {
+            detached
+                .is_quiescent()
+                .map(|quiescent| {
+                    if !quiescent {
+                        tracing::warn!(
+                            vcpu = id,
+                            "retired a vCPU with an unexpected execution state"
+                        );
+                    }
+                })
+                .map_err(Error::from)
+        } else {
+            Ok(())
+        };
+        Ok(WorkerOutput::Detached(detached, result))
+    }
+
+    fn terminal(&self, event: Event) -> WorkerOutput<H> {
         self.sender.send(event);
+        WorkerOutput::Stopped
     }
 }
 
