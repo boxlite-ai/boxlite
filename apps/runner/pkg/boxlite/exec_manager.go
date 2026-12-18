@@ -552,6 +552,40 @@ func (m *ExecManager) resolve(ctx context.Context, source executionSource, id, b
 		}
 		return nil, fmt.Errorf("%w: %s", ErrExecNotFound, id)
 	}
+	return m.adopt(ctx, source, *info, boxID, cached)
+}
+
+// AttachMain uses the guest's live inventory, including after a Box restart.
+func (m *ExecManager) AttachMain(ctx context.Context, bx *boxlite.Box, boxID string) (*ManagedExec, error) {
+	return m.attachMain(ctx, sdkExecutionSource{box: bx}, boxID)
+}
+
+func (m *ExecManager) attachMain(ctx context.Context, source executionSource, boxID string) (*ManagedExec, error) {
+	sessions, err := source.list(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, info := range sessions {
+		if !info.IsMainSession {
+			continue
+		}
+		exec, err := m.GetForBox(info.ExecutionID, boxID)
+		if err != nil && !errors.Is(err, ErrExecNotFound) {
+			return nil, err
+		}
+		if exec == nil || exec.isDone() {
+			exec, err = m.adopt(ctx, source, info, boxID, exec)
+			if err != nil {
+				return nil, err
+			}
+		}
+		return m.attach(ctx, source, exec)
+	}
+	return nil, ErrExecNotFound
+}
+
+func (m *ExecManager) adopt(ctx context.Context, source executionSource, info boxlite.ExecutionInfo, boxID string, cached *ManagedExec) (*ManagedExec, error) {
+	id := info.ExecutionID
 	handle, err := source.get(ctx, id)
 	if err != nil {
 		return nil, err

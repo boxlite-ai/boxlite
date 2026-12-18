@@ -234,7 +234,8 @@ async function bootstrap() {
       box: openapi('box.openapi.yaml'),
       admin: openapi('admin.openapi.yaml'),
       dashboard: document,
-      served: servedOperations(app.getHttpAdapter().getInstance(), (path) => !!wsProxy.matchAttachPath(path)),
+      // The MCP collector requires an execution-scoped ticket.
+      served: servedOperations(app.getHttpAdapter().getInstance(), (path) => !!wsProxy.matchAttachPath(path)?.execId),
     })
     app.get(RequestReplayPolicy).configure(app.getHttpAdapter().getInstance(), openapi('box.openapi.yaml'))
     // Started on its own, before listen(), so `/mcp` is ready with the first
@@ -294,7 +295,9 @@ async function bootstrap() {
         // Handled by NotificationGateway's socket.io upgrade listener.
         return
       }
-      socket.destroy()
+      if (socket.destroyed || socket.writableEnded) return
+      socket.once('error', () => socket.destroy())
+      socket.end('HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n', () => socket.destroy())
     })
     await app.get(CiListenerService).start()
   } else {

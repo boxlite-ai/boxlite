@@ -1069,7 +1069,20 @@ listen on the API's HTTP server, so each upgrade reaches both. The notification
 gateway disables engine.io's `destroyUpgrade` cleanup, which ends any upgrade
 outside its own path that has written nothing after one second: a legitimate
 attach handshake waits for the Box to resume and for the runner to answer.
-`main.ts` closes upgrades on every other path itself.
+After checking Cloud App, attach and notification routes, `main.ts` sends an
+empty HTTP 404 with `Connection: close` before closing an unmatched upgrade.
+
+`GET /api/v1/boxes/{boxId}/attach` connects to the existing main process.
+The optional organization prefix works as on execution attach. Use a bearer
+with Box write access. Execution tickets authorize only their named execution.
+The `101` response includes `x-boxlite-execution-id`. Connecting through the
+execution route while that socket is active returns `409`. Both routes accept
+`stdin=0` or `stdin=false` for read-only access. Invalid values return `400`.
+
+For a failed handshake, find `http.request.completed` with `http.operation=box.attach`.
+Check `attach.stage` and `attach.reason`. When the request reached the Runner,
+use the event's trace ID to find its `trace_id`, `stage` and `reason` fields.
+For example, `claim` with `slot_occupied` identifies a second client.
 
 ```mermaid
 sequenceDiagram

@@ -42,6 +42,7 @@ describe('Attach handshake telemetry over real TCP and httpxy sockets', () => {
 
   let runnerServer: Server
   let runnerPort: number
+  let runnerTraceparent: string | undefined
   let apiServer: Server
   let apiPort: number
   let runnerMode: 'upgrade-101' | 200 | 202 | 'stream-503' = 'upgrade-101'
@@ -77,6 +78,7 @@ describe('Attach handshake telemetry over real TCP and httpxy sockets', () => {
 
     runnerServer = createServer()
     runnerServer.on('upgrade', async (_req: IncomingMessage, socket: Socket) => {
+      runnerTraceparent = _req.headers.traceparent as string | undefined
       socket.on('error', () => undefined)
       if (typeof runnerMode === 'number') {
         const status = runnerMode === 200 ? '200 OK' : '202 Accepted'
@@ -101,7 +103,8 @@ describe('Attach handshake telemetry over real TCP and httpxy sockets', () => {
         if (!socket.destroyed) socket.destroy()
         return
       }
-      socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n')
+      const header = _req.url === '/v1/boxes/box-uuid/attach?stdin=0' ? 'X-BoxLite-Execution-Id: init-id\r\n' : ''
+      socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n${header}\r\n`)
       socket.on('end', () => socket.end())
       socket.on('data', (chunk) => {
         if (!socket.destroyed) socket.write(chunk)
@@ -215,7 +218,12 @@ describe('Attach handshake telemetry over real TCP and httpxy sockets', () => {
     })
     await waitForAttachLogCount(1)
     expect(attachLogs().map((log) => log.attributes)).toMatchObject([
-      { 'http.response.status_code': status, outcome: 'client_error' },
+      {
+        'http.response.status_code': status,
+        outcome: 'client_error',
+        'attach.stage': status === 400 ? 'validation' : 'lookup',
+        'attach.reason': status === 400 ? 'invalid_argument' : 'insufficient_balance',
+      },
     ])
     if (status === 403) expect(Buffer.concat(chunks).toString()).toContain('insufficient_balance')
   })
@@ -249,8 +257,12 @@ describe('Attach handshake telemetry over real TCP and httpxy sockets', () => {
     expect(records[0].attributes).toMatchObject({
       'http.operation': 'box.attach',
       'http.response.status_code': 502,
+      'attach.stage': 'runner',
+      'attach.reason': 'upstream_unavailable',
       outcome: 'server_error',
     })
+    expect(runnerTraceparent?.split('-')[1]).toEqual(expect.stringMatching(/^[0-9a-f]{32}$/))
+    expect(records[0].spanContext?.traceId).toBe(runnerTraceparent?.split('-')[1])
     expect(records[0].attributes.duration_ms as number).toBeGreaterThanOrEqual(35)
   })
 
@@ -273,7 +285,46 @@ describe('Attach handshake telemetry over real TCP and httpxy sockets', () => {
     const records = attachLogs()
     expect(records).toHaveLength(1)
     expect(records[0].attributes.outcome).toBe('client_disconnect')
+    expect(records[0].attributes['attach.reason']).toBe('client_disconnect')
     expect(records[0].attributes).not.toHaveProperty('http.response.status_code')
+  })
+
+  it.each(['/api/v1/org-1', '/api/v1'])('forwards %s Box attach and returns the resolved execution', async (prefix) => {
+    runnerMode = 'upgrade-101'
+    const request = rawUpgradeRequest().replace(/GET .* HTTP/, `GET ${prefix}/boxes/public-box/attach?stdin=0 HTTP`)
+    const client = tcpConnect({ host: '127.0.0.1', port: apiPort }, () => client.write(request))
+    try {
+      const response = await new Promise<string>((resolve, reject) => {
+        let data = ''
+        client.on('data', (chunk) => {
+          data += chunk
+          if (data.includes('\r\n\r\n')) resolve(data)
+        })
+        client.once('close', () => resolve(data))
+        client.once('error', reject)
+      })
+      expect(response).toMatch(/^HTTP\/1.1 101/)
+      expect(response).toMatch(/x-boxlite-execution-id: init-id/i)
+      await waitForAttachLogCount(1)
+      expect(attachLogs().map((log) => log.attributes)).toMatchObject([
+        { 'http.route': '/api/v1/boxes/:boxId/attach', 'http.response.status_code': 101 },
+      ])
+    } finally {
+      if (!client.closed) {
+        await new Promise<void>((resolve) => {
+          client.once('close', resolve)
+          client.end()
+        })
+      }
+    }
+    const deadline = performance.now() + 2000
+    while (
+      !spanExporter.getFinishedSpans().some((span) => span.name === 'box.exec.ws') &&
+      performance.now() < deadline
+    ) {
+      await delay(10)
+    }
+    expect(spanExporter.getFinishedSpans().filter((span) => span.name === 'box.exec.ws')).toHaveLength(1)
   })
 
   it('records 101 handshake completion over real TCP before the subsequent WebSocket session closes', async () => {

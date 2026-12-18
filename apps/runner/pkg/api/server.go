@@ -169,6 +169,7 @@ func (a *ApiServer) Start(ctx context.Context) error {
 		boxliteApi.GET("/:boxId/executions", controllers.BoxliteListExecutions)
 		boxliteApi.GET("/:boxId/executions/:execId", controllers.BoxliteGetExecution)
 		boxliteApi.DELETE("/:boxId/executions/:execId", controllers.BoxliteExecKill)
+		boxliteApi.GET("/:boxId/attach", controllers.BoxliteBoxAttach)
 		boxliteApi.GET("/:boxId/executions/:execId/attach", controllers.BoxliteExecAttach)
 		boxliteApi.POST("/:boxId/executions/:execId/signal", controllers.BoxliteExecSignal)
 		boxliteApi.POST("/:boxId/executions/:execId/resize", controllers.BoxliteExecResize)

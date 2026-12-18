@@ -76,6 +76,7 @@ func TestIntegrationExecutionInventoryRecoveryHTTP(t *testing.T) {
 	router := gin.New()
 	router.GET("/v1/boxes/:boxId/executions", BoxliteListExecutions)
 	router.GET("/v1/boxes/:boxId/executions/:execId", BoxliteGetExecution)
+	router.GET("/v1/boxes/:boxId/attach", BoxliteBoxAttach)
 	router.GET("/v1/boxes/:boxId/executions/:execId/attach", BoxliteExecAttach)
 	router.DELETE("/v1/boxes/:boxId/executions/:execId", BoxliteExecKill)
 	server := httptest.NewServer(router)
@@ -141,10 +142,21 @@ func TestIntegrationExecutionInventoryRecoveryHTTP(t *testing.T) {
 		}
 	}
 	wsURL := strings.Replace(server.URL, "http://", "ws://", 1) + base + "/" + mainID + "/attach"
-	connection, _, err := websocket.DefaultDialer.DialContext(ctx, wsURL, nil)
+	mainURL := strings.Replace(server.URL, "http://", "ws://", 1) + "/v1/boxes/" + box.Name() + "/attach?stdin=0"
+	connection, upgrade, err := websocket.DefaultDialer.DialContext(ctx, mainURL, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
+	if got := upgrade.Header.Get("X-BoxLite-Execution-Id"); got != mainID {
+		connection.Close()
+		t.Fatalf("main execution id %q, want %q", got, mainID)
+	}
+	_, busy, err := websocket.DefaultDialer.DialContext(ctx, wsURL, nil)
+	if !errors.Is(err, websocket.ErrBadHandshake) || busy.StatusCode != http.StatusConflict {
+		connection.Close()
+		t.Fatalf("execution attach while main is connected: %v, %v", busy, err)
+	}
+	busy.Body.Close()
 	if deadline, ok := t.Deadline(); ok {
 		_ = connection.SetReadDeadline(deadline)
 	}
