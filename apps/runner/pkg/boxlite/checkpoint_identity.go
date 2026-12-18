@@ -5,6 +5,7 @@ package boxlite
 
 import (
 	"context"
+	"fmt"
 	"strings"
 
 	sdk "github.com/boxlite-ai/boxlite/sdks/go"
@@ -24,9 +25,22 @@ func (c *Client) nativeBoxInfo(ctx context.Context, target string) (*sdk.BoxInfo
 	}
 	info, err := c.runtime.GetInfo(ctx, id)
 	if err == nil && id != target {
+		if info.ID != id {
+			return nil, fmt.Errorf("published checkpoint Box %s resolves to a different native ID", target)
+		}
 		info.Name = target
 	}
 	return info, err
+}
+
+// The runtime also accepts names. A published ID must match exactly.
+func (c *Client) getResolvedBox(ctx context.Context, target, id string) (*sdk.Box, error) {
+	bx, err := c.runtime.Get(ctx, id)
+	if err == nil && id != target && bx.ID() != id {
+		bx.Close()
+		return nil, fmt.Errorf("published checkpoint Box %s resolves to a different native ID", target)
+	}
+	return bx, err
 }
 
 func (c *Client) listPublicBoxes(ctx context.Context) ([]sdk.BoxInfo, error) {

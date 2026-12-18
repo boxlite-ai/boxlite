@@ -16,7 +16,6 @@ use crate::runtime::options::{
     ArchiveImportPolicy, BoxArchive, BoxOptions, RootfsSpec, normalize_legacy_ports,
 };
 use crate::runtime::rt_impl::RuntimeImpl;
-use crate::runtime::types::BoxStatus;
 
 /// Import a box from a `.boxlite` archive.
 ///
@@ -59,7 +58,7 @@ pub(crate) async fn import_box(
     let litebox = runtime
         // An archive carries the box's options but not what its image resolved
         // to, so an imported box has no record until one is rebuilt.
-        .provision_box(staging_dir, name, options, BoxStatus::Stopped, None, None)
+        .provision_box(staging_dir, name, options, archive.restore_key, None, None)
         .await?;
 
     tracing::info!(

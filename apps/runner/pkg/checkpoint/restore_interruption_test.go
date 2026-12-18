@@ -20,11 +20,11 @@ type interruptedLookup struct {
 	err  error
 }
 
-func (n interruptedLookup) Lookup(ctx context.Context, name string) (*NativeBox, error) {
+func (n interruptedLookup) Lookup(ctx context.Context, name, key string) (*NativeBox, error) {
 	if name == n.name && (name != n.target || n.imports != 0) {
 		return nil, n.err
 	}
-	return n.recoveryNative.Lookup(ctx, name)
+	return n.recoveryNative.Lookup(ctx, name, key)
 }
 
 func TestRestoreInterruptedLookupRetriesFromDurableStage(t *testing.T) {

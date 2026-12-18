@@ -34,6 +34,10 @@ func checkpointDigest(data []byte) string {
 }
 
 func checkpointSourceFixture(t *testing.T, image string, volumes ...map[string]any) archiveSource {
+	return checkpointFixtureWithOrigin(t, image, "", volumes...)
+}
+
+func checkpointFixtureWithOrigin(t *testing.T, image, forgedKey string, volumes ...map[string]any) archiveSource {
 	if volumes == nil {
 		volumes = []map[string]any{}
 	}
@@ -56,7 +60,7 @@ func checkpointSourceFixture(t *testing.T, image string, volumes ...map[string]a
 		binary.BigEndian.PutUint16(disk[2*cluster+2*i:], 1)
 	}
 	manifest, err := json.Marshal(map[string]any{
-		"version": 3, "box_name": "source", "image": image,
+		"version": 3, "box_name": "source", "image": image, "restore_key": forgedKey,
 		"box_options": map[string]any{
 			"rootfs": map[string]string{"Image": image}, "cpus": 1, "memory_mib": 128,
 			"env":    [][2]string{{"APP_MODE", "captured"}, {"BOXLITE_BOX_ID", "source"}},
@@ -112,6 +116,181 @@ func (s *nativeArchiveStore) Remove(context.Context, string) error {
 func (s *nativeArchiveStore) Download(_ context.Context, _ string, path string) error {
 	s.downloads++
 	return os.WriteFile(path, s.data, 0600)
+}
+
+// Lose the return value after the native transaction commits.
+type interruptedRestore struct {
+	nativeCheckpointRecovery
+	id string
+}
+
+func (r *interruptedRestore) Import(ctx context.Context, archive *checkpoint.DownloadedArchive, env map[string]string, name string) (string, error) {
+	id, err := r.nativeCheckpointRecovery.Import(ctx, archive, env, name)
+	if err != nil {
+		return "", err
+	}
+	r.id = id
+	return "", fmt.Errorf("lost import reply")
+}
+
+func TestCheckpointNativeCandidateOwnership(t *testing.T) {
+	ctx := t.Context()
+	image := "example.invalid/app@sha256:" + strings.Repeat("a", 64)
+	target, operation := "source", uuid.NewString()
+	name := "checkpoint-" + operation
+	fixture := checkpointFixtureWithOrigin(t, image, target+"/1/"+operation)
+	data, err := os.ReadFile(fixture.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, scenario := range []string{"occupied", "replaced", "restart", "destroy", "retire", "wrong-sequence", "reused-id", "reuse-recover", "reuse-public"} {
+		t.Run(scenario, func(t *testing.T) {
+			home := t.TempDir()
+			previous := volumeMountBasePathOverride
+			volumeMountBasePathOverride = t.TempDir()
+			t.Cleanup(func() { volumeMountBasePathOverride = previous })
+			open := func() *Client {
+				rt, err := sdk.NewRuntime(sdk.WithHomeDir(home))
+				if err != nil {
+					t.Fatal(err)
+				}
+				return &Client{runtime: rt, homeDir: home, boxes: make(map[string]*sdk.Box), logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+			}
+			c := open()
+			t.Cleanup(func() { _ = c.Close() })
+			original, err := c.runtime.Import(ctx, fixture.Path, target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			oldID := original.ID()
+			original.Close()
+			store := &nativeArchiveStore{data: data}
+			artifacts := checkpoint.Artifacts{Root: t.TempDir()}
+			req := checkpoint.RestoreRequest{
+				OperationID: operation, Target: target, Sequence: 1, Mode: "recover",
+				PlatformEnv: map[string]string{"BOXLITE_BOX_ID": target},
+				Archive: checkpoint.Artifact{
+					Reference:   checkpoint.Reference{CheckpointID: uuid.NewString(), SourceBoxID: target, ExportJobID: uuid.NewString(), ArcPath: "gs://bucket/archive.boxlite"},
+					PinnedImage: image, SHA256: fixture.SHA256, SizeBytes: int64(len(data)),
+				},
+			}
+			backend := &interruptedRestore{nativeCheckpointRecovery: nativeCheckpointRecovery{client: c, target: target}}
+			r := checkpoint.Restorer{Operations: c.checkpointOperations(), Artifacts: artifacts, Store: store, Backend: backend}
+			if scenario != "occupied" {
+				if _, err := r.Restore(ctx, req, uuid.NewString()); err == nil || backend.id == "" {
+					t.Fatalf("failed to interrupt after native import: id=%q err=%v", backend.id, err)
+				}
+			}
+			if scenario == "restart" || strings.HasPrefix(scenario, "reuse") {
+				if err := c.Close(); err != nil {
+					t.Fatal(err)
+				}
+				c = open()
+				replay, err := c.RestoreCheckpoint(ctx, req, uuid.NewString(), artifacts, store)
+				if err != nil || replay.NativeID != backend.id || store.downloads != 1 {
+					t.Fatalf("lost native import: %+v %v downloads=%d", replay, err, store.downloads)
+				}
+				if scenario == "restart" {
+					return
+				}
+				alias := target
+				if scenario != "reuse-public" {
+					alias = replay.NativeID
+					if err := c.runtime.Remove(ctx, replay.NativeID); err != nil {
+						t.Fatal(err)
+					}
+				}
+				bx, err := c.runtime.Import(ctx, fixture.Path, alias)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer bx.Close()
+				if scenario == "reuse-recover" {
+					if _, err := c.nativeBoxInfo(ctx, target); err == nil {
+						t.Error("reported an alias as the published Box")
+					}
+					if _, err := c.getOrFetchBox(ctx, target); err == nil {
+						t.Error("opened an alias as the published Box")
+					}
+					next := req
+					next.Sequence++
+					next.OperationID = uuid.NewString()
+					if _, err := c.RestoreCheckpoint(ctx, next, uuid.NewString(), artifacts, store); err == nil {
+						t.Error("recovered over an alias of the published Box")
+					}
+				} else {
+					if err := c.RetireCheckpointTarget(ctx, target); err != nil {
+						t.Fatal(err)
+					}
+					if err := c.Destroy(ctx, target); err != nil {
+						t.Fatal(err)
+					}
+					if scenario == "reuse-public" {
+						if _, err := c.runtime.GetInfo(ctx, replay.NativeID); !sdk.IsNotFound(err) {
+							t.Errorf("retained published Box: %v", err)
+						}
+					}
+				}
+				if info, err := c.runtime.GetInfo(ctx, bx.ID()); err != nil || info.ID != bx.ID() {
+					t.Fatalf("deleted an unrelated Box named %s: %v", alias, err)
+				}
+				return
+			}
+			if scenario == "retire" {
+				if err := c.RetireCheckpointTarget(ctx, target); err != nil {
+					t.Fatal(err)
+				}
+				if err := c.Destroy(ctx, target); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := c.runtime.GetInfo(ctx, backend.id); !sdk.IsNotFound(err) {
+					t.Fatalf("retained interrupted import %s: %v", backend.id, err)
+				}
+				return
+			}
+			if scenario != "occupied" {
+				if err := c.runtime.Remove(ctx, backend.id); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var otherID string
+			if scenario == "wrong-sequence" {
+				other := req
+				other.Sequence++
+				r.Operations = checkpoint.Operations{Root: filepath.Join(t.TempDir(), "other")}
+				backend.id = ""
+				if _, err := r.Restore(ctx, other, uuid.NewString()); err == nil || backend.id == "" {
+					t.Fatalf("failed to prepare another operation: %v", err)
+				}
+				otherID = backend.id
+			} else {
+				bx, err := c.runtime.Import(ctx, fixture.Path, name)
+				if err != nil {
+					t.Fatal(err)
+				}
+				otherID = bx.ID()
+				bx.Close()
+			}
+			if scenario == "destroy" {
+				if err := c.RetireCheckpointTarget(ctx, target); err != nil {
+					t.Fatal(err)
+				}
+				if err := c.Destroy(ctx, target); err == nil {
+					t.Error("cleanup did not report a conflicting candidate")
+				}
+			} else {
+				if _, err := c.RestoreCheckpoint(ctx, req, uuid.NewString(), artifacts, store); err == nil {
+					t.Error("adopted a different Box under the temporary name")
+				}
+				if info, err := c.nativeBoxInfo(ctx, target); err != nil || info.ID != oldID {
+					t.Errorf("replaced the predecessor %s: %+v %v", oldID, info, err)
+				}
+			}
+			if info, err := c.runtime.GetInfo(ctx, otherID); err != nil || info.ID != otherID {
+				t.Fatalf("deleted unrelated native Box %s: %v", otherID, err)
+			}
+		})
+	}
 }
 
 func TestCheckpointNativeRestoreKeepsFailedImportAndPersistsReplacement(t *testing.T) {

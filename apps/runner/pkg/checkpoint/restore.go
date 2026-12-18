@@ -26,6 +26,13 @@ type RestoreRequest struct {
 	PlatformEnv map[string]string `json:"platformEnv"`
 }
 
+func (r RestoreRequest) CandidateName() string { return "checkpoint-" + r.OperationID }
+
+// RestoreKey binds the host-created candidate to an immutable request across job attempts.
+func (r RestoreRequest) RestoreKey() string {
+	return fmt.Sprintf("%s/%d/%s", r.Target, r.Sequence, r.OperationID)
+}
+
 func (r RestoreRequest) withNormalizedKinds() RestoreRequest {
 	r.Archive.Kind = r.Archive.NormalizedKind()
 	if r.Kind == "" {
@@ -67,7 +74,7 @@ type NativeBox struct {
 }
 
 type RecoveryBackend interface {
-	Lookup(context.Context, string) (*NativeBox, error)
+	Lookup(ctx context.Context, target, restoreKey string) (*NativeBox, error)
 	Remove(context.Context, string) error
 	Import(context.Context, *DownloadedArchive, map[string]string, string) (string, error)
 }
@@ -160,7 +167,7 @@ func (r Restorer) restore(ctx context.Context, lease *TargetLease, request Resto
 			record = &restoreRecord{Version: 1, Request: request, Stage: "preparing", PublishedID: record.PublishedID}
 		}
 	}
-	current, err := r.Backend.Lookup(ctx, request.Target)
+	current, err := r.Backend.Lookup(ctx, request.Target, "")
 	if err != nil {
 		return RestoreResult{}, err
 	}
@@ -196,12 +203,15 @@ func (r Restorer) restore(ctx context.Context, lease *TargetLease, request Resto
 	if err := lease.write(*record); err != nil {
 		return RestoreResult{}, err
 	}
-	// The deterministic candidate name reconciles a native commit whose receipt
-	// was lost. The public target still points at its predecessor at this stage.
-	candidateName := "checkpoint-" + request.OperationID
-	candidate, err := r.Backend.Lookup(ctx, candidateName)
+	// The name locates a possible interrupted import. Only its persisted origin
+	// can authorize replay, even when the original native reply was lost.
+	candidateName := request.CandidateName()
+	candidate, err := r.Backend.Lookup(ctx, candidateName, request.RestoreKey())
 	if err != nil {
 		return RestoreResult{}, err
+	}
+	if candidate != nil && record.Stage != "importing" {
+		return RestoreResult{}, fmt.Errorf("checkpoint candidate exists before import")
 	}
 	if candidate == nil {
 		download, downloadErr := r.Artifacts.Download(ctx, request.Archive, attemptID, r.Store)
@@ -213,6 +223,7 @@ func (r Restorer) restore(ctx context.Context, lease *TargetLease, request Resto
 		if err := lease.write(*record); err != nil {
 			return RestoreResult{}, err
 		}
+		download.RestoreKey = request.RestoreKey()
 		nativeID, importErr := r.Backend.Import(ctx, download, request.PlatformEnv, candidateName)
 		if importErr != nil {
 			return RestoreResult{}, fmt.Errorf("checkpoint import failed; original box retained: %w", importErr)
@@ -232,16 +243,16 @@ func (r Restorer) restore(ctx context.Context, lease *TargetLease, request Resto
 }
 
 func (r Restorer) finish(ctx context.Context, lease *TargetLease, record *restoreRecord) (RestoreResult, error) {
-	current, err := r.Backend.Lookup(ctx, record.Request.Target)
+	current, err := r.Backend.Lookup(ctx, record.Request.Target, "")
 	if err != nil || current == nil || current.ID != record.AcceptedID {
 		return RestoreResult{}, fmt.Errorf("published checkpoint target is unavailable: %w", err)
 	}
 	if record.PredecessorID != "" {
-		previous, err := r.Backend.Lookup(ctx, record.PredecessorID)
+		previous, err := r.Backend.Lookup(ctx, record.PredecessorID, "")
 		if err != nil {
 			return RestoreResult{}, err
 		}
-		if previous != nil {
+		if previous != nil && previous.ID == record.PredecessorID {
 			if err := r.Backend.Remove(ctx, record.PredecessorID); err != nil {
 				return RestoreResult{}, fmt.Errorf("checkpoint predecessor cleanup failed: %w", err)
 			}

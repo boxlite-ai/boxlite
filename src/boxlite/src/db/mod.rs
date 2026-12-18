@@ -24,6 +24,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 
 pub(crate) use base_disk::BaseDiskStore;
+pub(crate) use boxes::BoxOrigin;
 pub use boxes::BoxStore;
 pub(crate) use boxes::mounts::Mounts;
 pub(crate) use boxes::outbound::SaveError;

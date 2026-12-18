@@ -118,6 +118,7 @@ pub unsafe extern "C" fn boxlite_runtime_import(
             runtime,
             archive_path,
             name_or_null,
+            None,
             cb,
             user_data,
             out_error,
@@ -178,10 +179,46 @@ unsafe fn export_box(
     }
 }
 
+/// # Safety
+/// Same contract as boxlite_runtime_import. The trusted Runner must also
+/// provide a readable, NUL-terminated operation key during submission.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn boxlite_internal_runner_restore(
+    runtime: *mut CBoxliteRuntime,
+    path: *const c_char,
+    name: *const c_char,
+    key: *const c_char,
+    cb: CRuntimeImportCb,
+    data: *mut c_void,
+    error: *mut CBoxliteError,
+) -> BoxliteErrorCode {
+    let Ok(origin) = (unsafe { parse_required_string(key, "restore key") }) else {
+        return BoxliteErrorCode::InvalidArgument;
+    };
+    unsafe { import_box(runtime, path, name, Some(origin), cb, data, error) }
+}
+
+/// # Safety
+/// The Box handle and NUL-terminated key must be valid for this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn boxlite_internal_runner_matches_restore(
+    handle: *mut CBoxHandle,
+    key: *const c_char,
+) -> bool {
+    let Some(handle) = (unsafe { handle.as_ref() }) else {
+        return false;
+    };
+    let Ok(origin) = (unsafe { parse_required_string(key, "restore key") }) else {
+        return false;
+    };
+    !origin.is_empty() && handle.handle.matches_runner_restore(&origin)
+}
+
 unsafe fn import_box(
     runtime: *mut RuntimeHandle,
     archive_path: *const c_char,
     name_or_null: *const c_char,
+    restore_key: Option<String>,
     cb: CRuntimeImportCb,
     user_data: *mut c_void,
     out_error: *mut FFIError,
@@ -224,7 +261,10 @@ unsafe fn import_box(
             let _runtime_drop_guard = TokioRuntimeDropGuard::new(task_tokio_rt);
             // Local runtimes intentionally trust caller-managed archives. A
             // REST server applies its own untrusted-upload policy server-side.
-            let archive = BoxArchive::new(archive_path);
+            let archive = match restore_key {
+                Some(key) => BoxArchive::for_runner_restore(archive_path, key),
+                None => BoxArchive::new(archive_path),
+            };
             let result = runtime.import_box(archive, name).await.map(|handle| {
                 let box_id = handle.id().clone();
                 OwnedFfiPtr::new(Box::new(BoxHandle {
