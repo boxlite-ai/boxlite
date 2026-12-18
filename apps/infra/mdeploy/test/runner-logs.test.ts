@@ -13,7 +13,8 @@ test('the installed reader scopes its inputs, isolates state and marks every OTL
     const parsed = spawnSync('bash', ['-n'], { input })
     assert.equal(parsed.status, 0, parsed.stderr.toString())
   }
-  const encoded = /printf %s '([A-Za-z0-9+/=]+)' \| base64 -d/.exec(enforce)![1]
+  const encoded = /printf %s '([A-Za-z0-9+/=]+)' \| base64 -d/.exec(enforce)?.[1]
+  assert.ok(encoded, 'expected a compressed reader configuration in the installer')
   const config = JSON.parse(gunzipSync(Buffer.from(encoded, 'base64')).toString())
   assert.equal(config.extensions.file_storage.fsync, true)
   for (const [name, path] of [['runtime', 'logs/boxlite.log'], ['shim', 'boxes/*/logs/boxlite-shim.log']]) {
@@ -41,7 +42,9 @@ test('the reader marker selects only the internal ClickHouse exporter', () => {
   assert.deepEqual(pipelines.logs.exporters, ['routing'])
   assert.deepEqual(overlay.connectors.routing.default_pipelines, ['logs/ordinary'])
   const headers = JSON.parse(runnerLogConfig()).exporters.otlp_http.headers
-  const [name, value] = Object.entries(headers)[0]!
+  const marker = Object.entries(headers)[0]
+  assert.ok(marker, 'expected an internal routing header')
+  const [name, value] = marker
   assert.deepEqual(overlay.connectors.routing.table, [{
     context: 'request', condition: `request["${name}"] == "${value}"`, pipelines: ['logs/internal'],
   }])

@@ -74,11 +74,13 @@ function logTables() {
     database: 'otel', writerUsername: 'otel_writer', readerUsername: 'otel_reader',
     adminRef: 'admin', writerRef: 'writer', readerRef: 'reader',
   })
-  const encoded = /printf '%s' '([A-Za-z0-9+/=]+)' \| base64 -d/.exec(script)![1]
+  const encoded = /printf '%s' '([A-Za-z0-9+/=]+)' \| base64 -d/.exec(script)?.[1]
+  assert.ok(encoded, 'expected an embedded ClickHouse schema in the startup script')
   const schema = Buffer.from(encoded, 'base64').toString()
   const tables = schema.match(/CREATE TABLE IF NOT EXISTS `otel`\.`otel_(?:internal_)?logs`[^;]+;/g)
-  assert.equal(tables?.length, 2)
-  return tables!
+  assert.ok(tables, 'expected log tables in the ClickHouse schema')
+  assert.equal(tables.length, 2)
+  return tables
 }
 
 async function startPipeline(t: TestContext, offline: boolean) {
@@ -164,7 +166,9 @@ async function startRunner({ home, api, runner, launch, endpoint }: Pipeline) {
 function localRecords(home: string, runtimeId: string) {
   return [join(home, 'logs'), join(home, 'boxes', runtimeId, 'logs')].map((path, i) => {
     const prefix = i ? 'boxlite-shim.log' : 'boxlite.log'
-    const file = join(path, readdirSync(path).find(f => f.startsWith(prefix))!)
+    const filename = readdirSync(path).find(f => f.startsWith(prefix))
+    assert.ok(filename, 'missing local log file for ' + prefix)
+    const file = join(path, filename)
     const records = readFileSync(file, 'utf8').match(/^\d{4}-\d\d-\d\dT\S+\s+\w+/gm)
     assert(records?.length, 'no local records in ' + prefix)
     const service = i ? 'boxlite-shim' : 'boxlite-runtime'
