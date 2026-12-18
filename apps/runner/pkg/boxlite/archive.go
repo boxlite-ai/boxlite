@@ -89,6 +89,50 @@ func (c *Client) exportBoxWithOptions(ctx context.Context, boxId, destDir string
 	return archivePath, nil
 }
 
+func (c *Client) discardUnpublished(ctx context.Context, operation *checkpoint.TargetLease) error {
+	candidate, err := c.unpublishedCheckpoint(ctx, operation)
+	if err != nil {
+		return err
+	}
+	if candidate == nil || ctx.Err() != nil {
+		return ctx.Err()
+	}
+	// Keep the target lease until native removal has finished.
+	err = c.runtime.ForceRemove(context.WithoutCancel(ctx), candidate.ID)
+	if boxlite.IsNotFound(err) {
+		return nil
+	}
+	return err
+}
+
+// A native import can commit before Runner records its ID. Only a matching
+// host-supplied key permits claiming a Box found under the public name.
+func (c *Client) reconcileReturn(ctx context.Context, lease *checkpoint.TargetLease, target string) (bool, error) {
+	key, err := lease.ReturnKey()
+	if err != nil || key == "" {
+		return false, err
+	}
+	info, err := c.runtime.GetInfo(ctx, target)
+	if boxlite.IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if info.Name != target {
+		return false, nil
+	}
+	bx, err := c.runtime.Get(ctx, info.ID)
+	if err != nil {
+		return false, err
+	}
+	defer bx.Close()
+	if bx.ID() != info.ID || !bx.RunnerMatchesRestore(key) {
+		return false, nil
+	}
+	return true, lease.PublishReplacement(bx.ID())
+}
+
 // Before using a public name again, reject a native Box outside the journal.
 func (c *Client) checkPublicName(ctx context.Context, lease *checkpoint.TargetLease, target string) error {
 	ids, err := lease.NativeTargets()
@@ -114,6 +158,9 @@ func (c *Client) checkPublicName(ctx context.Context, lease *checkpoint.TargetLe
 		return err
 	}
 	if !slices.Contains(ids, info.ID) {
+		if matched, err := c.reconcileReturn(ctx, lease, target); err != nil || matched {
+			return err
+		}
 		return fmt.Errorf("public name %s belongs to a different native Box", target)
 	}
 	return nil
@@ -145,15 +192,28 @@ func (c *Client) ImportBox(ctx context.Context, boxId, archivePath string) error
 		return nil
 	}
 
-	// A returning disk takes the public name. Retire stale mappings before
-	// dispatch so a lost import reply can be reconciled by the next call.
+	if err := c.discardUnpublished(ctx, operation); err != nil {
+		return err
+	}
 	if err := operation.Invalidate(); err != nil {
 		return err
 	}
-	if err := operation.ClearPublished(); err != nil {
+	key, err := operation.ReturnKey()
+	if err != nil {
 		return err
 	}
-	bx, err := c.runtime.Import(ctx, archivePath, boxId)
+	var bx *boxlite.Box
+	if key == "" {
+		bx, err = c.runtime.Import(ctx, archivePath, boxId)
+	} else {
+		bx, err = c.runtime.RunnerRestore(ctx, archivePath, boxId, key)
+		if err == nil {
+			if err := operation.PublishReplacement(bx.ID()); err != nil {
+				bx.Close()
+				return err
+			}
+		}
+	}
 	if err != nil {
 		return fmt.Errorf("failed to import box %s from %s: %w", boxId, archivePath, err)
 	}

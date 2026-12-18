@@ -543,18 +543,8 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 	if err := c.checkPublicName(ctx, operation, boxDto.Id); err != nil {
 		return "", "", err
 	}
-	candidate, err := c.unpublishedCheckpoint(ctx, operation)
-	if err != nil {
+	if err := c.discardUnpublished(ctx, operation); err != nil {
 		return "", "", err
-	}
-	if candidate != nil {
-		if err := ctx.Err(); err != nil {
-			return "", "", err
-		}
-		// Keep the target lease until native removal has finished.
-		if err := c.runtime.ForceRemove(context.WithoutCancel(ctx), candidate.ID); err != nil && !boxlite.IsNotFound(err) {
-			return "", "", err
-		}
 	}
 	if err := operation.Invalidate(); err != nil {
 		return "", "", err
@@ -737,9 +727,17 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 		ctx, getOrCreateSpan := otel.Tracer("runner").Start(ctx, "box.get_or_create")
 		getOrCreateSpan.SetAttributes(attribute.String("box_id", boxDto.Id))
 		bx, created, err = c.runtime.GetOrCreate(ctx, boxDto.Image, opts...)
-		if err == nil && created && mounts.codex != "" {
-			if recordErr := recordCodexMount(mounts.root, bx.ID(), mounts.codex); recordErr != nil {
-				err = fmt.Errorf("record Codex bind: %w", recordErr)
+		if err == nil && !created && id != boxDto.Id {
+			bx.Close()
+			err = fmt.Errorf("unverified Box took the checkpoint target during create")
+		}
+		if err == nil && created {
+			recordErr := operation.PublishReplacement(bx.ID())
+			if recordErr == nil && mounts.codex != "" {
+				recordErr = recordCodexMount(mounts.root, bx.ID(), mounts.codex)
+			}
+			if recordErr != nil {
+				err = fmt.Errorf("record created Box %s: %w", bx.ID(), recordErr)
 				remove := c.runtime.ForceRemove
 				if c.testRemoveNewBox != nil {
 					remove = c.testRemoveNewBox
@@ -749,7 +747,7 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 				if removeErr != nil && !boxlite.IsNotFound(removeErr) {
 					// The native Box may still reference these volumes.
 					getOrCreateSpan.RecordError(err)
-					getOrCreateSpan.SetStatus(codes.Error, "Codex bind rollback failed")
+					getOrCreateSpan.SetStatus(codes.Error, "Box creation rollback failed")
 					getOrCreateSpan.End()
 					return "", "", fmt.Errorf("%w; remove new Box: %w", err, removeErr)
 				}
@@ -941,6 +939,9 @@ func (c *Client) Destroy(ctx context.Context, boxId string) error {
 	ctx = context.WithoutCancel(ctx)
 	c.forgetBox(boxId)
 
+	if _, err := c.reconcileReturn(ctx, operation, boxId); err != nil {
+		return err
+	}
 	ids, err := operation.NativeTargets()
 	if err != nil {
 		return err
@@ -1187,11 +1188,15 @@ func (c *Client) GetBox(ctx context.Context, boxId string) (*boxlite.Box, error)
 // That is the auto-restart the control plane depends on: its reaper stops idle
 // boxes and the next call is expected to bring them back.
 func (c *Client) getOrFetchBox(ctx context.Context, boxId string) (*boxlite.Box, error) {
+	id, err := c.nativeBoxID(boxId)
+	if err != nil {
+		return nil, err
+	}
 	c.mu.RLock()
 	cached, ok := c.boxes[boxId]
 	c.mu.RUnlock()
 
-	if ok {
+	if ok && (id == boxId || cached.ID() == id) {
 		// Info reads persisted state — it never boots the box, so it is safe to
 		// ask a spent handle.
 		info, err := cached.Info(ctx)
@@ -1207,10 +1212,6 @@ func (c *Client) getOrFetchBox(ctx context.Context, boxId string) (*boxlite.Box,
 		c.evictBox(boxId, cached)
 	}
 
-	id, err := c.nativeBoxID(boxId)
-	if err != nil {
-		return nil, err
-	}
 	bx, err := c.getResolvedBox(ctx, boxId, id)
 	if err != nil {
 		return nil, boxLookupError(fmt.Errorf("box %s not found: %w", boxId, err))

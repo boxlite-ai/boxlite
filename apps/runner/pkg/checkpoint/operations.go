@@ -129,14 +129,13 @@ func (l *TargetLease) Retire() error {
 }
 
 type restoreRecord struct {
-	UsesPublicName bool           `json:"usesPublicName,omitempty"`
-	Retired        bool           `json:"retired,omitempty"`
-	Version        int            `json:"version"`
-	Request        RestoreRequest `json:"request"`
-	Stage          string         `json:"stage"`
-	PredecessorID  string         `json:"predecessorId,omitempty"`
-	AcceptedID     string         `json:"acceptedId,omitempty"`
-	PublishedID    string         `json:"publishedId,omitempty"`
+	Retired       bool           `json:"retired,omitempty"`
+	Version       int            `json:"version"`
+	Request       RestoreRequest `json:"request"`
+	Stage         string         `json:"stage"`
+	PredecessorID string         `json:"predecessorId,omitempty"`
+	AcceptedID    string         `json:"acceptedId,omitempty"`
+	PublishedID   string         `json:"publishedId,omitempty"`
 }
 
 // Resolve reads one atomically published journal without reacquiring a target
@@ -149,14 +148,21 @@ func (o Operations) Resolve(target string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if record != nil && record.PublishedID != "" {
-		return record.PublishedID, nil
+	if record != nil {
+		if record.PublishedID != "" {
+			return record.PublishedID, nil
+		}
+		// An interrupted create has no predecessor. An invalidated record
+		// must not release the public name to an unrelated native Box.
+		if record.Request.OperationID != "" && (record.Request.Mode == "create" || record.Stage == "invalidated") {
+			return record.PredecessorID, nil
+		}
 	}
 	return target, nil
 }
 
-// Bindings provides the public identities for ListInfo/BoxSync. Candidates
-// without a published mapping are deliberately absent from the result.
+// Bindings maps public names to native IDs. An empty ID reserves a name
+// without exposing a disk through ListInfo or BoxSync.
 func (o Operations) Bindings() (map[string]string, error) {
 	paths, err := filepath.Glob(filepath.Join(o.Root, "*.json"))
 	if err != nil {
@@ -199,19 +205,41 @@ func (l *TargetLease) NativeTargets() ([]string, error) {
 			ids = append(ids, record.PredecessorID)
 		}
 	}
-	if len(ids) == 0 && (record == nil || record.Request.Mode != "create" || record.UsesPublicName) {
+	if len(ids) == 0 && (record == nil || record.Request.OperationID == "") {
 		ids = append(ids, l.target)
 	}
 	return ids, nil
 }
 
+// ReturnKey separates an ordinary re-import from the checkpoint it supersedes.
+func (l *TargetLease) ReturnKey() (string, error) {
+	record, err := l.read()
+	if err != nil || record == nil || record.Request.OperationID == "" {
+		return "", err
+	}
+	return "return/" + record.Request.RestoreKey(), nil
+}
+
+// PublishReplacement records the exact Box committed by an ordinary create or import.
+func (l *TargetLease) PublishReplacement(id string) error {
+	if id == "" {
+		return fmt.Errorf("empty replacement native ID")
+	}
+	record, err := l.read()
+	if err != nil || record == nil {
+		return err
+	}
+	record.PublishedID, record.PredecessorID = id, ""
+	record.Stage = "invalidated"
+	return l.write(*record)
+}
+
 func (l *TargetLease) ClearPublished() error {
 	record, err := l.read()
-	if err != nil || record == nil || record.UsesPublicName {
+	if err != nil || record == nil || (record.PublishedID == "" && record.PredecessorID == "") {
 		return err
 	}
 	record.PublishedID, record.PredecessorID = "", ""
-	record.UsesPublicName = true
 	return l.write(*record)
 }
 

@@ -1456,13 +1456,19 @@ resume this import. An interrupted restore from an older Runner may lack
 the key. If ownership cannot be verified, preserve both disks and inspect
 the Runner journal before retrying. Already published mappings remain valid.
 
-An empty restore key cannot establish ownership. A returning ordinary
-import clears the obsolete mapping before it takes the public name.
-If the published disk is gone but its predecessor remains, retry deletion
-before creating or importing a replacement.
-An unpublished create has no claim on the public name, even after a
-retry. Explicit deletion removes independently verified disks even when a
-conflicting candidate remains. The Runner reports the conflict for inspection.
+An empty key cannot establish ownership. Until publication, an interrupted
+create hides the public name from lookup, start and inventory. A failed
+ordinary import or create gives deletion no right to a same-name disk.
+
+A replacement first reclaims any verified unpublished candidate. If the
+published disk is gone but its predecessor remains, retry deletion before
+creating or importing a replacement. Explicit deletion removes verified
+disks and reports any conflicting candidate for inspection.
+
+A returning import uses a separate key derived from the superseded restore.
+If Runner misses the native reply, retry or deletion can verify that key,
+recover the exact ID and leave unrelated disks alone. An ordinary create
+also publishes its ID only after the runtime confirms creation.
 
 Publication failure retains the old Box. Cleanup retries remove the
 predecessor without another download or import. Accepted work keeps

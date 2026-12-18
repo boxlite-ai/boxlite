@@ -21,6 +21,7 @@ import (
 
 	sdk "github.com/boxlite-ai/boxlite/sdks/go"
 	"github.com/boxlite-ai/runner/cmd/runner/config"
+	"github.com/boxlite-ai/runner/pkg/api/dto"
 	"github.com/boxlite-ai/runner/pkg/checkpoint"
 	"github.com/google/uuid"
 	"github.com/klauspost/compress/zstd"
@@ -146,7 +147,7 @@ func TestCheckpointNativeCandidateOwnership(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, scenario := range []string{"occupied", "replaced", "restart", "destroy", "retire", "wrong-sequence", "reused-id", "reuse-recover", "reuse-public", "reuse-import", "reuse-predecessor", "reuse-conflict", "create-alias"} {
+	for _, scenario := range []string{"occupied", "replaced", "restart", "destroy", "retire", "wrong-sequence", "reused-id", "reuse-recover", "reuse-public", "reuse-import", "reuse-predecessor", "reuse-conflict", "create-alias", "create-failed-return", "create-replace", "create-lost-return", "create-lost-delete", "create-failed-create"} {
 		t.Run(scenario, func(t *testing.T) {
 			home := t.TempDir()
 			previous := volumeMountBasePathOverride
@@ -179,7 +180,7 @@ func TestCheckpointNativeCandidateOwnership(t *testing.T) {
 			}
 			backend := &interruptedRestore{nativeCheckpointRecovery: nativeCheckpointRecovery{client: c, target: target}}
 			r := checkpoint.Restorer{Operations: c.checkpointOperations(), Artifacts: artifacts, Store: store, Backend: backend}
-			if scenario == "create-alias" {
+			if strings.HasPrefix(scenario, "create-") {
 				if err := c.runtime.Remove(ctx, oldID); err != nil {
 					t.Fatal(err)
 				}
@@ -316,15 +317,105 @@ func TestCheckpointNativeCandidateOwnership(t *testing.T) {
 				}
 				return
 			}
-			if scenario == "retire" || scenario == "create-alias" {
+			if scenario == "create-replace" || strings.HasPrefix(scenario, "create-lost-") {
+				lease, err := c.checkpointOperations().Lock(ctx, target)
+				if err != nil {
+					t.Fatal(err)
+				}
+				err = lease.Invalidate()
+				lease.Close()
+				if err != nil {
+					t.Fatal(err)
+				}
+				path := filepath.Join(c.checkpointOperations().Root, fmt.Sprintf("%x.json", sha256.Sum256([]byte(target))))
+				before, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := c.ImportBox(ctx, target, fixture.Path); err != nil {
+					t.Fatal(err)
+				}
+				returned, err := c.runtime.GetInfo(ctx, target)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if strings.HasPrefix(scenario, "create-lost-") {
+					// The native disk survived, but the Runner never published the ID.
+					if err := c.Close(); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(path, before, 0600); err != nil {
+						t.Fatal(err)
+					}
+					c = open()
+					if scenario == "create-lost-delete" {
+						if err := c.Destroy(ctx, target); err != nil {
+							t.Fatal(err)
+						}
+						for _, id := range []string{backend.id, returned.ID} {
+							if _, err := c.runtime.GetInfo(ctx, id); !sdk.IsNotFound(err) {
+								t.Errorf("lost import escaped destroy: %s", id)
+							}
+						}
+						return
+					}
+					if err := c.ImportBox(ctx, target, fixture.Path); err != nil {
+						t.Fatalf("cannot reconcile committed import: %v", err)
+					}
+					if id, err := c.nativeBoxID(target); err != nil || id != returned.ID {
+						t.Fatalf("replay did not recover the native identity: %q, %v", id, err)
+					}
+				}
+				next := req
+				next.Mode, next.Sequence, next.OperationID = "recover", 2, uuid.NewString()
+				if _, err := c.RestoreCheckpoint(ctx, next, uuid.NewString(), artifacts, store); err != nil {
+					t.Fatal(err)
+				}
+				if err := c.Destroy(ctx, target); err != nil {
+					t.Fatal(err)
+				}
+				for _, id := range []string{backend.id, returned.ID} {
+					if _, err := c.runtime.GetInfo(ctx, id); !sdk.IsNotFound(err) {
+						t.Errorf("return import orphaned disk %s: %v", id, err)
+					}
+				}
+				return
+			}
+			if scenario == "retire" || scenario == "create-alias" || strings.HasPrefix(scenario, "create-failed-") {
 				var aliasID string
-				if scenario == "create-alias" {
+				if scenario != "retire" {
+					if scenario == "create-failed-create" {
+						outbound := true
+						if _, _, err := c.Create(ctx, dto.CreateBoxDTO{Id: target, OutboundEnabled: &outbound}); err == nil || !strings.Contains(err.Error(), "failed to create box") {
+							t.Fatalf("expected a failed native create: %v", err)
+						}
+					}
+					if scenario == "create-failed-return" {
+						if err := c.ImportBox(ctx, target, filepath.Join(home, "absent.boxlite")); err == nil {
+							t.Fatal("missing archive succeeded")
+						}
+					}
 					other, err := c.runtime.Import(ctx, fixture.Path, target)
 					if err != nil {
 						t.Fatal(err)
 					}
 					aliasID = other.ID()
 					other.Close()
+					if info, err := c.nativeBoxInfo(ctx, target); err == nil || info != nil {
+						t.Errorf("unpublished create exposed public alias: %+v %v", info, err)
+					}
+					if bx, err := c.getOrFetchBox(ctx, target); err == nil || bx != nil {
+						t.Errorf("unpublished create opened public alias: %v", err)
+					}
+					inventory, err := c.listPublicBoxes(ctx)
+					if err != nil {
+						t.Fatal(err)
+					}
+					for _, info := range inventory {
+						if info.ID == aliasID {
+							t.Error("unpublished create exposed public alias in inventory")
+						}
+					}
 					if err := c.ImportBox(ctx, target, fixture.Path); err == nil {
 						t.Error("ordinary import adopted an unrelated name during interrupted create")
 					}
