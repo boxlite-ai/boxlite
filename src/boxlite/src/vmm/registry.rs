@@ -44,39 +44,54 @@ inventory::collect!(EngineFactoryRegistration);
 /// # Ok::<(), boxlite_runtime::errors::BoxliteError>(())
 /// ```
 pub fn create_engine(kind: VmmKind, options: VmmConfig) -> BoxliteResult<Box<dyn Vmm>> {
-    // Iterate over all registered factories
-    for registration in inventory::iter::<EngineFactoryRegistration> {
-        if registration.kind == kind {
-            tracing::debug!(engine = ?kind, "Creating engine instance");
-            return (registration.factory)(options);
-        }
+    from_registrations(kind, options, inventory::iter::<EngineFactoryRegistration>)
+}
+
+/// One registration per kind: a second one is a build error, never a choice.
+fn from_registrations<'a>(
+    kind: VmmKind,
+    options: VmmConfig,
+    registrations: impl IntoIterator<Item = &'a EngineFactoryRegistration>,
+) -> BoxliteResult<Box<dyn Vmm>> {
+    let mut matches = registrations
+        .into_iter()
+        .filter(|registration| registration.kind == kind);
+    let registration = matches.next().ok_or_else(|| unavailable(kind))?;
+    if matches.next().is_some() {
+        return Err(BoxliteError::Engine(format!(
+            "multiple factories for {kind:?}"
+        )));
     }
+    tracing::debug!(engine = ?kind, "Creating engine instance");
+    (registration.factory)(options)
+}
 
-    // Engine not found - list available engines for helpful error message
+/// The kind is not registered in this build; name the kinds that are.
+fn unavailable(kind: VmmKind) -> BoxliteError {
     let available: Vec<_> = inventory::iter::<EngineFactoryRegistration>()
-        .map(|r| r.kind)
+        .map(|registration| registration.kind)
         .collect();
-
-    Err(BoxliteError::Unsupported(format!(
+    BoxliteError::Unsupported(format!(
         "engine {kind:?} is not available in this build; available engines: {available:?}"
-    )))
+    ))
 }
 
 /// Check if an engine kind is registered.
 pub fn is_registered(kind: VmmKind) -> bool {
-    inventory::iter::<EngineFactoryRegistration>().any(|r| r.kind == kind)
+    inventory::iter::<EngineFactoryRegistration>().any(|registration| registration.kind == kind)
 }
 
 /// Get a list of all registered engine kinds.
 pub fn available_engines() -> Vec<VmmKind> {
     inventory::iter::<EngineFactoryRegistration>()
-        .map(|r| r.kind)
+        .map(|registration| registration.kind)
         .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vmm::{InstanceSpec, VmmInstance};
 
     #[test]
     #[cfg(feature = "krun")]
@@ -113,6 +128,25 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(all(feature = "native", target_os = "linux", target_arch = "x86_64")))]
+    fn an_engine_missing_from_the_build_is_reported_without_a_fallback() {
+        assert!(!is_registered(VmmKind::Native));
+
+        let error = create_engine(VmmKind::Native, VmmConfig::default())
+            .err()
+            .expect("Native is not compiled into this build");
+
+        assert!(
+            matches!(
+                &error,
+                BoxliteError::Unsupported(message)
+                    if message.starts_with("engine Native is not available in this build")
+            ),
+            "{error:?}"
+        );
+    }
+
+    #[test]
     #[cfg(feature = "krun")]
     fn test_create_libkrun_engine() {
         let options = VmmConfig::default();
@@ -120,5 +154,54 @@ mod tests {
 
         // Should succeed (engine is registered)
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn the_default_engine_is_libkrun() {
+        assert_eq!(VmmKind::default(), VmmKind::Libkrun);
+    }
+
+    #[test]
+    fn an_engine_kind_has_at_most_one_factory() {
+        struct NoEngine;
+        impl Vmm for NoEngine {
+            fn create(&mut self, _: InstanceSpec) -> BoxliteResult<VmmInstance> {
+                Err(BoxliteError::Unsupported("no engine".into()))
+            }
+        }
+        fn only(_: VmmConfig) -> BoxliteResult<Box<dyn Vmm>> {
+            Ok(Box::new(NoEngine))
+        }
+        fn duplicate(_: VmmConfig) -> BoxliteResult<Box<dyn Vmm>> {
+            panic!("a duplicate factory ran")
+        }
+        let registration = EngineFactoryRegistration {
+            kind: VmmKind::Firecracker,
+            factory: only,
+        };
+        let other = EngineFactoryRegistration {
+            kind: VmmKind::Firecracker,
+            factory: duplicate,
+        };
+
+        let mut engine =
+            from_registrations(VmmKind::Firecracker, VmmConfig::default(), [&registration])
+                .unwrap();
+        assert!(matches!(
+            engine.create(crate::vmm::tests::instance_spec()),
+            Err(BoxliteError::Unsupported(reason)) if reason == "no engine"
+        ));
+
+        let error = from_registrations(
+            VmmKind::Firecracker,
+            VmmConfig::default(),
+            [&registration, &other],
+        )
+        .err()
+        .expect("two factories were accepted for one kind");
+        assert!(
+            matches!(&error, BoxliteError::Engine(message) if message == "multiple factories for Firecracker"),
+            "{error:?}"
+        );
     }
 }

@@ -22,7 +22,7 @@ fn reacquire(original: &BoxImpl) -> BoxImpl {
 #[cfg(feature = "gvproxy")]
 fn attach_test_vm(bx: &BoxImpl, original: &BoxImpl, backend: &GvproxyBackend) {
     let live = LiveState::new(
-        std::sync::Arc::new(std::sync::Mutex::new(Box::new(InfoTestHandler(0)))),
+        original.live_vm().unwrap(),
         original.live.get().unwrap().guest_session.clone(),
         Some(Box::new(backend.clone())),
         None,

@@ -28,10 +28,7 @@ fn reconnect_for_cleanup(
     layout: &BoxFilesystemLayout,
     pid: u32,
 ) -> BoxliteResult<Option<crate::vmm::VmHandle>> {
-    use crate::vmm::{VmHandle, VmIdentity, VmmKind};
-    if config.engine_kind != VmmKind::Libkrun {
-        return Ok(None);
-    }
+    use crate::vmm::{VmHandle, VmIdentity};
     let path = layout.pid_file_path();
     if !path.try_exists()? {
         return Ok(None);
@@ -62,7 +59,7 @@ fn reconnect_for_cleanup(
     )))
 }
 
-fn stop_unverified_or_native(pid: u32, id: &BoxID) {
+fn stop_unverified(pid: u32, id: &BoxID) {
     // SIGTERM triggers shim's graceful shutdown handler (Guest.Shutdown RPC)
     unsafe {
         libc::kill(pid as i32, libc::SIGTERM);
@@ -295,6 +292,41 @@ pub(crate) struct CloneDependency {
 }
 
 impl RuntimeImpl {
+    fn cleanup_handle(
+        &self,
+        config: &BoxConfig,
+        layout: &BoxFilesystemLayout,
+        run: BoxRun,
+    ) -> BoxliteResult<Option<crate::vmm::VmHandle>> {
+        let cached = self
+            .sync_state
+            .read()
+            .unwrap()
+            .active_boxes_by_id
+            .get(&config.id)
+            .and_then(Weak::upgrade);
+        // A missing fingerprint is only a legacy record on first attachment.
+        if let Some(bx) = cached
+            && BoxRun::from_state(&bx.state.read()) == Some(run)
+            && let Some(vm) = bx.live_vm()
+        {
+            vm.verify_for_cleanup(run.pid)?;
+            return Ok(Some(vm));
+        }
+        if let Some(process) = self.watchers.verified_shim(&config.id, run) {
+            let identity = crate::vmm::VmIdentity {
+                box_id: config.id.clone(),
+                layout: layout.clone(),
+                engine: config.engine_kind,
+                process,
+            };
+            let vm = crate::vmm::VmHandle::from_pid(identity);
+            vm.verify_for_cleanup(run.pid)?;
+            return Ok(Some(vm));
+        }
+        reconnect_for_cleanup(config, layout, run.pid)
+    }
+
     // ========================================================================
     // CONSTRUCTION
     // ========================================================================
@@ -1076,7 +1108,9 @@ impl RuntimeImpl {
             let box_id = box_impl.id().to_string();
             async move {
                 let result = if let Some(duration) = timeout_duration {
-                    tokio::time::timeout(duration, box_impl.stop()).await
+                    let deadline = tokio::time::Instant::now() + duration;
+                    tokio::time::timeout_at(deadline, box_impl.stop_with_deadline(Some(deadline)))
+                        .await
                 } else {
                     // Infinite timeout
                     Ok(box_impl.stop().await)
@@ -1196,7 +1230,13 @@ impl RuntimeImpl {
                 continue;
             };
             let pid = run.pid;
-            if self.watchers.exit_observed(&config.id, run) || !crate::util::is_process_alive(pid) {
+            if self.watchers.exit_observed(&config.id, run) {
+                // The watcher owns this wait status and preserves the released PID marker.
+                continue;
+            }
+            if !crate::util::is_process_alive(pid)
+                && self.watchers.verified_shim(&config.id, run).is_none()
+            {
                 continue;
             }
 
@@ -1210,13 +1250,15 @@ impl RuntimeImpl {
                 .box_layout(config.id.as_str(), false)
                 .expect("box_layout is infallible");
 
-            let stop = reconnect_for_cleanup(&config, &box_layout, pid).and_then(|vm| match vm {
-                Some(vm) => vm.stop_with_timeout(std::time::Duration::from_secs(5)),
-                None => {
-                    stop_unverified_or_native(pid, &config.id);
-                    Ok(())
-                }
-            });
+            let stop = self
+                .cleanup_handle(&config, &box_layout, run)
+                .and_then(|vm| match vm {
+                    Some(vm) => vm.stop_with_timeout(std::time::Duration::from_secs(5)),
+                    None => {
+                        stop_unverified(pid, &config.id);
+                        Ok(())
+                    }
+                });
             if let Err(error) = stop {
                 self.sync_cleanup_pending.store(true, Ordering::Release);
                 tracing::warn!(%error, box_id = %config.id, "Sync shutdown deferred");
@@ -1578,9 +1620,9 @@ impl RuntimeImpl {
                 // An identity refusal must leave the running box's handles usable.
                 let run = BoxRun::from_state(&state);
                 let observed = run.filter(|&run| self.watchers.exit_observed(id, run));
-                let verified = if let Some(pid) = state.pid.filter(|_| observed.is_none()) {
+                let verified = if let Some(run) = run.filter(|_| observed.is_none()) {
                     let layout = self.layout.box_layout(id.as_str(), false)?;
-                    reconnect_for_cleanup(&config, &layout, pid)?
+                    self.cleanup_handle(&config, &layout, run)?
                 } else {
                     None
                 };

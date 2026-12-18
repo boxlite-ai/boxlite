@@ -27,7 +27,7 @@ use hyper::header::{CONNECTION, CONTENT_TYPE, HOST};
 use hyper::{Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
-#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+#[cfg(test)]
 use tokio::time::timeout;
 
 #[cfg(any(
@@ -233,6 +233,20 @@ pub(crate) enum ControlOp {
     },
 }
 
+impl ControlOp {
+    pub(super) fn supported_by(&self, caps: &super::EngineCapabilities) -> bool {
+        match self {
+            Self::Vm { .. } => true,
+            Self::ResizeDisk { .. } => caps.disk_resize,
+            #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
+            Self::RegisterMount { .. }
+            | Self::ListMounts
+            | Self::FindRegisteredMount { .. }
+            | Self::RemoveMount { .. } => caps.hot_mounts,
+        }
+    }
+}
+
 /// The shim's answer.
 pub(crate) type ControlResponse = Result<ControlReply, ControlError>;
 
@@ -275,17 +289,9 @@ pub(crate) enum ControlError {
     feature = "krun",
     all(feature = "native", target_os = "linux", target_arch = "x86_64")
 ))]
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "opt-in engine path pending shim adoption")
-)]
 pub(super) mod dispatch;
 
-#[cfg(any(
-    test,
-    feature = "krun",
-    all(feature = "native", target_os = "linux", target_arch = "x86_64")
-))]
+#[cfg(test)]
 pub(crate) fn serve(
     path: &Path,
     handle: impl FnMut(ControlOp, Option<File>) -> ControlResponse + Send + 'static,
@@ -677,7 +683,7 @@ fn reply_status(reply: &ControlResponse) -> StatusCode {
     }
 }
 
-#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+#[cfg(test)]
 async fn request_resize(path: &Path, block_id: &str, bytes: u64) -> io::Result<ControlResponse> {
     let body = serde_json::to_vec(&ResizeDiskRequest {
         block_id: block_id.into(),
@@ -854,48 +860,6 @@ pub(crate) fn request(
         #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
         ControlError::Mount(errno) => BoxliteError::Engine(format!("mount control errno {errno}")),
     })
-}
-
-/// Request an absolute disk capacity through the native shim's host-only channel.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub(crate) async fn grow_disk(
-    path: &Path,
-    block_id: &str,
-    bytes: u64,
-) -> boxlite_shared::BoxliteResult<()> {
-    // The worker waits up to ten seconds; allow the bounded exchange to outlast it.
-    let response = timeout(CLIENT_TIMEOUT, request_resize(path, block_id, bytes))
-        .await
-        .map_err(|_| {
-            BoxliteError::Engine(
-                "disk resize completion is unknown: reply timed out; retry the target".into(),
-            )
-        })?
-        .map_err(|error| match error.kind() {
-            io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => {
-                BoxliteError::Unsupported(
-                    "shim has no disk control channel; restart with the current runtime".into(),
-                )
-            }
-            _ => BoxliteError::Engine(format!(
-                "disk resize completion is unknown: {error}; retry the target. \
-                 If the shim is older than the runtime, restart the box with matching versions."
-            )),
-        })?;
-    match response {
-        Ok(ControlReply::DiskSize(actual)) if actual == bytes => Ok(()),
-        Ok(ControlReply::DiskSize(actual)) => Err(BoxliteError::Engine(format!(
-            "disk resize completion is unknown: shim reported {actual} disk bytes, requested {bytes}; retry the target"
-        ))),
-        Err(ControlError::Unsupported(message)) => Err(BoxliteError::Unsupported(message)),
-        Err(ControlError::InvalidInput(message)) => Err(BoxliteError::InvalidArgument(message)),
-        Err(ControlError::Failed(message)) => Err(BoxliteError::Engine(format!(
-            "disk resize completion is unknown: {message}; query allocation or retry the target"
-        ))),
-        _ => Err(BoxliteError::Engine(
-            "disk resize completion is unknown: unexpected shim reply; retry the target".into(),
-        )),
-    }
 }
 
 #[cfg(test)]

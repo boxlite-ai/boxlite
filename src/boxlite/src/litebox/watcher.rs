@@ -252,6 +252,13 @@ impl BoxWatchers {
         true
     }
 
+    /// The watcher outlives individual SDK handles. A later PID file must
+    /// never replace an admitted fingerprint for the same run.
+    pub(crate) fn verified_shim(&self, id: &BoxID, run: BoxRun) -> Option<PidRecord> {
+        let shim = self.registry.lock().runs.get(&(id.clone(), run))?.shim;
+        shim.start_time.map(|_| shim)
+    }
+
     pub(crate) fn exit_observed(&self, id: &BoxID, run: BoxRun) -> bool {
         let registry = self.registry.lock();
         let key = (id.clone(), run);
@@ -362,7 +369,20 @@ struct WatchRegistration {
 
 impl Drop for WatchRegistration {
     fn drop(&mut self) {
-        self.watchers.registry.lock().runs.remove(&self.key);
+        let mut registry = self.watchers.registry.lock();
+        // Runtime shutdown can cancel observation before the stop commits.
+        // Keep the identity until synchronous cleanup has had its turn.
+        if !registry.runs.get(&self.key).is_some_and(|run| {
+            !run.exit_seen
+                && run.shim.start_time.is_some()
+                && run
+                    .shutdown
+                    .as_ref()
+                    .is_some_and(CancellationToken::is_cancelled)
+        }) {
+            registry.runs.remove(&self.key);
+        }
+        drop(registry);
         self.done.cancel();
     }
 }

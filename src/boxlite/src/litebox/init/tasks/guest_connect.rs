@@ -12,7 +12,6 @@ use crate::pipeline::PipelineTask;
 use crate::portal::GuestSession;
 use crate::runtime::layout::{BoxFilesystemLayout, FsLayoutConfig};
 use crate::util::{HostDiagnostic, ProcessExit, ProcessMonitor};
-use crate::vmm::exit_info::ExitErrorKind;
 use async_trait::async_trait;
 use boxlite_shared::BoxTransport;
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
@@ -62,7 +61,7 @@ impl PipelineTask<InitCtx> for GuestConnectTask {
             (
                 ctx.config.transport(),
                 ready_listener,
-                ctx.guard.handler_pid(),
+                ctx.guard.vm_pid(),
                 exit_file,
                 console_log,
                 stderr_file,
@@ -249,14 +248,7 @@ async fn wait_for_guest_ready(
                 exit_code,
             );
 
-            // The full report — paths, shim stderr, exit code — goes to the
-            // host log. Only the terse sentence reaches the caller.
-            tracing::error!("Box crash details:\n{}", report.operator_report);
-
-            Err(match report.error_kind {
-                ExitErrorKind::Unsupported => BoxliteError::Unsupported(report.client_message),
-                ExitErrorKind::Engine => BoxliteError::Engine(report.client_message),
-            })
+            Err(report.into_start_error())
         }
     }
 }

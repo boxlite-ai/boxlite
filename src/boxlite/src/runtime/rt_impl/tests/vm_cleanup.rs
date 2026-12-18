@@ -1,5 +1,54 @@
 use super::*;
 
+#[tokio::test]
+async fn watcher_retains_identity_after_handle_drop_and_reaps_cancelled_stop() {
+    let (runtime, _dir) = create_test_runtime();
+    let config = test_box_config_in_layout(false, &runtime);
+    let layout = runtime
+        .layout
+        .box_layout(config.id.as_str(), false)
+        .unwrap();
+    let (pid, child) = spawn_dummy_process();
+    let mut child = ChildGuard(child);
+    let path = layout.pid_file_path();
+    write_pid_file_with_fingerprint(&path, pid);
+    let record = crate::util::PidFileReader::at(&path).read().unwrap();
+    let mut state = running_state(pid);
+    let lock = runtime.lock_manager.allocate().unwrap();
+    state.set_lock_id(lock);
+    runtime
+        .disk_lock_manager
+        .allocate_and_retrieve(lock)
+        .unwrap();
+    runtime.box_manager.add_box(&config, &state).unwrap();
+    let (bx, _) = runtime.get_or_create_box_impl(config.clone(), state.clone());
+    runtime
+        .watchers
+        .arm(&bx, &state, None, Some(record))
+        .unwrap();
+    drop(bx);
+    let run = BoxRun::from_state(&state).unwrap();
+    std::fs::write(&path, pid.to_string()).unwrap();
+    assert!(matches!(
+        runtime.cleanup_handle(&config, &layout, run),
+        Err(BoxliteError::InvalidState(_))
+    ));
+    std::fs::remove_file(&path).unwrap();
+    assert!(runtime.cleanup_handle(&config, &layout, run).is_err());
+    write_pid_file_with_fingerprint(&path, pid);
+    runtime.shutdown_token.cancel();
+    runtime.sync_cleanup_pending.store(true, Ordering::Release);
+    child.0.kill().unwrap();
+    crate::util::ProcessMonitor::from_record(record)
+        .observe_exit()
+        .await;
+    runtime.shutdown_sync();
+    assert_eq!(
+        child.0.try_wait().unwrap_err().raw_os_error(),
+        Some(libc::ECHILD)
+    );
+}
+
 #[test]
 fn force_remove_after_launcher_exit_before_watcher() {
     let (runtime, _dir) = create_test_runtime();
@@ -32,8 +81,15 @@ fn force_remove_after_launcher_exit_before_watcher() {
 
 #[test]
 fn cleanup_reconnect_checks_the_admitted_pid_and_fingerprint() {
+    for engine in [crate::vmm::VmmKind::Native, crate::vmm::VmmKind::Libkrun] {
+        check_cleanup_reconnect(engine);
+    }
+}
+
+fn check_cleanup_reconnect(engine: crate::vmm::VmmKind) {
     let (runtime, _dir) = create_test_runtime();
-    let config = test_box_config_in_layout(false, &runtime);
+    let mut config = test_box_config_in_layout(false, &runtime);
+    config.engine_kind = engine;
     let layout = runtime
         .layout
         .box_layout(config.id.as_str(), false)

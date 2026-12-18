@@ -1,5 +1,6 @@
 use super::*;
 use crate::net::socket_path::BoxSockets;
+use crate::vmm::VmmInstance;
 use crate::vmm::vmm_socket::{self, ControlError, ControlOp, ControlReply, VmCommand, VmReply};
 use std::{cell::Cell, sync::mpsc, thread, time::Duration};
 
@@ -113,20 +114,32 @@ impl VmControl for Control {
 }
 
 #[test]
-fn early_stop_survives_registration_without_a_listener() {
-    let (stopped, rx) = mpsc::channel();
+fn stop_callback_is_accepted_only_while_a_control_is_registered() {
+    let (stopped, requests) = mpsc::channel();
+    let (registered, ready) = mpsc::channel();
     NEXT.set(Some(Fake(Box::new(move |ctx| {
         ctx.register_control(Arc::new(Control {
             stopped,
             pausing: mpsc::channel().0,
             release: Mutex::new(mpsc::channel().1),
         }))?;
-        rx.try_recv().unwrap();
-        Ok(VmExitReason::GuestReset)
+        registered.send(()).unwrap();
+        requests.recv_timeout(WAIT).unwrap();
+        Ok(VmExitReason::StopRequested)
     }))));
-    let vm = create(spec()).unwrap();
-    vm.stop_handle().stop().unwrap();
-    assert_eq!(vm.run().unwrap(), VmExitReason::GuestReset);
+    let instance = VmmInstance::new(create(spec()).unwrap());
+    let stop = instance.stop_callback();
+    assert!(!stop(), "the VM has not registered its control yet");
+
+    thread::scope(|scope| {
+        let signal = &stop;
+        scope.spawn(move || {
+            ready.recv_timeout(WAIT).unwrap();
+            assert!(signal());
+        });
+        instance.enter().unwrap();
+    });
+    assert!(!stop(), "the run ended and revoked its control");
 }
 
 #[test]
@@ -154,12 +167,12 @@ fn listener_failure_keeps_stop_available_until_run_error() {
         let signal_stop = stop.clone();
         let signal = scope.spawn(move || {
             registered.recv_timeout(WAIT).unwrap();
-            signal_stop.stop().unwrap();
+            assert!(signal_stop.stop_if_ready().unwrap());
         });
         assert!(matches!(vm.run(), Err(VmmError::Io(e)) if e.raw_os_error() == Some(libc::EIO)));
         signal.join().unwrap();
     });
-    assert!(stop.stop().is_err());
+    assert!(!stop.stop_if_ready().unwrap());
     assert_eq!(Arc::strong_count(&retained), 1);
 }
 
@@ -201,10 +214,10 @@ fn stop_and_exit_are_independent_of_busy_socket_dispatch() {
         let signal = stop.clone();
         scope.spawn(move || {
             busy.recv_timeout(WAIT).unwrap();
-            signal.stop().unwrap();
+            assert!(signal.stop_if_ready().unwrap());
         });
         assert_eq!(vm.run().unwrap(), VmExitReason::StopRequested);
-        assert!(stop.stop().is_err());
+        assert!(!stop.stop_if_ready().unwrap());
         release.send(()).unwrap();
         assert_eq!(client.join().unwrap(), ControlReply::Vm(VmReply::Paused));
     });
@@ -230,7 +243,7 @@ fn retained_context_cannot_register_after_exit() {
     });
     let result = retained.try_recv().unwrap().register_control(control);
     assert!(matches!(result, Err(VmmError::Unavailable(_))));
-    assert!(matches!(stop.stop(), Err(VmmError::Unavailable(_))));
+    assert!(!stop.stop_if_ready().unwrap());
 }
 
 #[cfg(not(feature = "krun"))]

@@ -532,14 +532,21 @@ Represents a configured Box ready to execute:
 
 ```rust
 pub struct VmmInstance {
-    inner: Box<dyn VmmInstanceImpl>,
+    run: VmRun,
 }
 
 impl VmmInstance {
     /// Transfer control to the Box (may never return)
     pub fn enter(self) -> BoxliteResult<()>;
+
+    /// Stop request for the shim's signal thread; `true` once accepted
+    pub fn stop_callback(&self) -> impl Fn() -> bool + Send + 'static + use<>;
 }
 ```
+
+`VmRun` holds the instance of one run and its control listener. Engines whose
+VM registers a control object accept Stop through it; the others report no
+control and the shim keeps its signal path.
 
 ### libkrun (Krun Vmm)
 
@@ -568,8 +575,8 @@ Current production Vmm implementation using libkrun hypervisor.
 
 To add a new Vmm implementation:
 
-1. Implement `Vmm` trait
-2. Implement `VmmInstanceImpl` for the instance type
+1. Implement `VmInstance` for the instance type and submit its `VmRegistration`
+2. Implement `Vmm` trait; `create` returns `VmmInstance::new(VmRun::create(spec)?)`
 3. Register in `VmmFactory`
 4. Add `VmmKind` variant
 

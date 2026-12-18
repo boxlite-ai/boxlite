@@ -43,7 +43,7 @@ and THP backing depends on the host kernel (on managed hosts, pairing it with
 ## Host and engine contracts
 
 The SDK uses a [host handle](../../../../src/boxlite/src/vmm/handle.rs) for each
-libkrun launch. The startup guard and live state retain it as a `VmmHandler`.
+libkrun or Native launch. The startup guard and live state share a `VmHandle`.
 Recovery, forced removal and synchronous cleanup use the saved PID and start
 time when available. Legacy PID-only records keep the original process handler.
 A conflicting fingerprint rejects attachment.
@@ -59,7 +59,7 @@ insufficient. The runtime remains responsible for serializing box lifecycle
 changes. Keep the original handle alive to retain its launcher watchdog.
 Reconnecting by PID record does not transfer that watchdog.
 
-A `VmmHandler` can hold a `VmHandle` while callers migrate. Synchronous
+The public `VmmHandler` interface remains available to SDK callers. Synchronous
 cleanup and async `stop()` share the same launcher lock and reap the child
 once. The launcher timeout bounds the wait after SIGTERM before escalation
 to SIGKILL. It does not limit how long another caller can hold the lock.
@@ -91,13 +91,12 @@ actual CPU features in the engine. Native reads persisted mount declarations
 at boot and groups shares under one export. Libkrun prepares individual
 exports. Check `hot_mounts` separately for changes to a running VM.
 
-The native listener runs for the life of the shim. A registered engine owns
-its listener for one run and releases it on exit, even when idle.
+`VmRun` owns the listener for one run and releases it on exit, even when idle.
 
-Take `stop_handle()` before calling `run()` on the owning thread. An engine
-can give `RunContext` an `Arc<dyn VmControl>` once or skip registration for
-process takeover. A stop requested before registration is delivered when
-control becomes available. Stop submission is independent of the socket,
+The shim takes `stop_callback()` before calling `enter()` on the owning thread.
+An engine can give `RunContext` an `Arc<dyn VmControl>` once or skip registration
+for process takeover. Before registration the signal thread falls back to
+SIGTERM. Stop submission is independent of the socket,
 so a failed bind or a blocked request still permits shutdown. Only `run()`
 reports the exit reason or engine error. After exit, new requests cannot
 reach the old engine. Requests already in progress can finish.
@@ -123,10 +122,11 @@ The shim still calls `create_engine` and `VmmInstance::enter`. The
 creation through `VmRun` after the shim prepares the network endpoint.
 It configures the context once, then calls `krun_start_enter` on the same
 thread. A startup failure retains the hypervisor diagnostic. Libkrun takes
-over the process without registering a `VmControl`. Native continues to use
-its existing factory and listener.
+over the process without registering a `VmControl`. Native registers its
+control object once before entering the VM. `VmRun` owns the listener and
+routes disk and mount requests through the same control object as Stop.
 
-### How libkrun stops
+### How the engines stop
 
 `BoxImpl` uses the live SDK session to request `Guest.Shutdown` directly.
 The guest stops commands and containers, records exit codes and syncs its
@@ -134,9 +134,17 @@ filesystems. The SDK allows ten seconds for this step and proceeds with
 process cleanup even if the RPC fails or times out. A guest reply alone
 does not establish that the VM has exited.
 
+After guest shutdown succeeds, Native accepts Stop on `vmm.sock`. The host
+reserves part of the remaining shutdown budget for signals and reaping.
+Without a guest acknowledgment, including synchronous cleanup, the host
+uses SIGTERM so the shim can request a guest flush before stopping the VM.
+The shim can stop its registered control directly even when a device request
+occupies the listener. A detached shim enforces its own exit deadline.
+
 `VmHandle` stops the recorded libkrun launcher without contacting `vmm.sock`.
 Both async stop and synchronous cleanup retain the run identity checks.
-Legacy PID-only records use the original `ShimHandler`. The SDK owns PID file
+Runtime recovery accepts PID-only records through `VmHandle::attach`.
+Public `reconnect` requires a start time. The SDK owns PID file
 cleanup, persisted Box state, watcher coordination and auto-removal.
 Force removal checks the recorded process identity before cancelling execution
 handles. If that check fails, the caller can still use the existing handle.
@@ -144,7 +152,9 @@ handles. If that check fails, the caller can still use the existing handle.
 The SDK allows two seconds after SIGTERM before escalating to SIGKILL.
 With bubblewrap the recorded PID can be the outer launcher. If the shim
 receives SIGTERM, its signal handler independently allows up to three seconds
-for guest shutdown. This does not extend the host's wait.
+for guest shutdown. If the engine accepts Stop, the shim allows up to five
+more seconds for exit before re-raising SIGTERM. The host and parent watchdog
+keep their own deadlines.
 
 ### Boot options and device controls
 
@@ -189,7 +199,7 @@ the support matrix in the root `README.md:241` changes from "macOS 12+" to macOS
 
 ```text
 boxlite-shim                    one jailed process per box
-└─ engine adapter (M2)          implements Vmm and VmmInstanceImpl (src/boxlite/src/vmm/engine.rs:51-104)
+└─ Native engine adapter        Native implements Vmm, NativeVmmInstance implements VmInstance
    └─ boxlite_vmm::Vm           new(config), then run() → VmExit or Error
       ├─ vcpuN threads          Vcpu::run → VcpuExit → chipset dispatch → run again
       ├─ virtio-worker thread   every device's virtqueues and host backends: disk, fs, vsock, net, console
@@ -721,8 +731,8 @@ setup. Its empty disk registry makes `resize_disk()` return `InvalidInput`.
   - `create_engine` reports an engine missing from the build as
     `BoxliteError::Unsupported`, so a shim built without the `native` feature
     fails a native box the same typed way.
-- **SIGTERM.** The shim asks the guest to shut down over gRPC and re-raises
-  the signal to end the process.
+- **SIGTERM.** After the guest flush window the shim calls its registered
+  control directly. See [How the engines stop](#how-the-engines-stop).
 
 ### Snapshot export
 
@@ -841,7 +851,7 @@ exercise the same restore paths under coverage.
   control thread (`src/boxlite/src/vmm/vmm_socket.rs`, exported across Unix hosts
   from `src/boxlite/src/vmm/mod.rs`). Server-side listener binding (`0o600`
   owner-only permissions via `fchmodat`), accept-loop backoff, per-connection
-  read/server timeouts, and HTTP dispatch (`serve`, `serve_connections`,
+  read/server timeouts, and HTTP dispatch (`serve_until`, `serve_connections`,
   `answer_with_shutdown`, `check_request`, `handle_http`) validate each request
   before invoking the shim handler. Libkrun runs without a control listener
   on both Linux and macOS. `src/boxlite/src/vmm/vmm_socket/transport.rs`
@@ -870,8 +880,9 @@ exercise the same restore paths under coverage.
   `vmm_socket::exchange` and `exchange_for_run` use `exchange_blocking_http` to send `ControlOp`
   requests with a whole-exchange deadline across Unix platforms. The
   `vmm_socket::request` wrapper is compiled only for tests.
-  `vmm/native/engine.rs` returns `ControlError::Unsupported` for
-  VM commands and `mount_control/registry.rs` returns `EOPNOTSUPP`.
+  The dispatcher routes Stop to the registered Native control. Native returns
+  `Unsupported` for Pause, Save and Resume. Mount and resize requests are
+  admitted independently at both ends of the socket.
 
   The `box.sock` listener forwards guest RPCs, including Mount and Detach.
 - **Runtime resize.** `LiteBox::resize` confirms the requested device size,
