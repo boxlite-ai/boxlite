@@ -129,14 +129,14 @@ func (l *TargetLease) Retire() error {
 }
 
 type restoreRecord struct {
-	Retired        bool              `json:"retired,omitempty"`
-	Version        int               `json:"version"`
-	Request        RestoreRequest    `json:"request"`
-	Stage          string            `json:"stage"`
-	PredecessorID  string            `json:"predecessorId,omitempty"`
-	AcceptedID     string            `json:"acceptedId,omitempty"`
-	PublishedID    string            `json:"publishedId,omitempty"`
-	RollbackIDs    map[string]string `json:"rollbackIds,omitempty"`
+	Retired       bool              `json:"retired,omitempty"`
+	Version       int               `json:"version"`
+	Request       RestoreRequest    `json:"request"`
+	Stage         string            `json:"stage"`
+	PredecessorID string            `json:"predecessorId,omitempty"`
+	AcceptedID    string            `json:"acceptedId,omitempty"`
+	PublishedID   string            `json:"publishedId,omitempty"`
+	RollbackIDs   map[string]string `json:"rollbackIds,omitempty"`
 }
 
 // Resolve reads one atomically published journal without reacquiring a target

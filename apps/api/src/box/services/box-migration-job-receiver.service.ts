@@ -55,7 +55,7 @@ export class BoxMigrationJobReceiver {
     )
   }
 
-  async handleJobCompletion(job: Job): Promise<void> {
+  async handleJobCompletion(job: Job, onLocked?: 'skip_locked'): Promise<void> {
     if (job.type === JobType.EXPORT_BOX && job.getPayload()?.checkImageAt) return
     if (job.type === JobType.IMPORT_BOX && job.getPayload()?.checkAgentsFor) return
     if (
@@ -64,7 +64,7 @@ export class BoxMigrationJobReceiver {
     )
       return
     const moved = await this.dataSource.transaction(async (em) => {
-      const locked = await lockMigration(em, job.resourceId)
+      const locked = await lockMigration(em, job.resourceId, onLocked)
       if (!locked) return
       const { box, migration: m, undisturbed } = locked
       const payload = job.getPayload()

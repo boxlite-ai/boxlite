@@ -111,13 +111,38 @@ export class BoxMigrationManager implements TrackableJobExecutions, OnApplicatio
     return runners.find((runner) => !recent.has(runner.id))?.id ?? null
   }
 
-  // A previous attempt may have committed on the target before its response was lost.
-  private async releaseUnclaimedImport(em: EntityManager, m: BoxMigration, box: Box, job: Job) {
+  private async failUnclaimed(em: EntityManager, id: string, reason: string) {
+    // Polling competes for the same PENDING row. Only the winner may change ownership.
+    const result = await em.update(
+      Job,
+      { id, status: JobStatus.PENDING, startedAt: IsNull() },
+      { status: JobStatus.FAILED, completedAt: new Date(), errorMessage: reason },
+    )
+    return !!result.affected
+  }
+
+  private async releaseUnclaimed(em: EntityManager, m: BoxMigration, box: Box, job: Job) {
+    if (job.status !== JobStatus.PENDING || job.startedAt) return false
+    if (job.type === JobType.EXPORT_BOX) {
+      if (
+        m.state !== State.PENDING_EXPORT ||
+        m.exportJobId !== job.id ||
+        m.sourceRunnerId !== job.runnerId ||
+        job.getPayload()?.checkpointId !== m.operationId
+      )
+        return false
+      const source = await em.findOneBy(Runner, { id: m.sourceRunnerId })
+      if (source?.draining) return false
+      if (!(await this.failUnclaimed(em, job.id, 'Drain canceled before export was claimed'))) return false
+      // The source never received this capture. There is no archive to roll back.
+      await em.delete(BoxMigration, m.boxId)
+      return true
+    }
+
+    // A previous import may have committed on the target before its response was lost.
     if (
       m.state !== State.PENDING_IMPORT ||
       job.type !== JobType.IMPORT_BOX ||
-      job.status !== JobStatus.PENDING ||
-      job.startedAt ||
       job.runnerId !== m.runnerId ||
       job.getPayload()?.operationId !== m.operationId
     )
@@ -136,13 +161,7 @@ export class BoxMigrationManager implements TrackableJobExecutions, OnApplicatio
     if (prior) return false
 
     const reason = 'Target became ineligible before the first import was claimed'
-    // Polling competes for the same PENDING row. Only the winner may change ownership.
-    const result = await em.update(
-      Job,
-      { id: job.id, status: JobStatus.PENDING, startedAt: IsNull() },
-      { status: JobStatus.FAILED, completedAt: new Date(), errorMessage: reason },
-    )
-    if (!result.affected) return false
+    if (!(await this.failUnclaimed(em, job.id, reason))) return false
     m.runnerId = null
     m.activeJobId = null
     m.blockReason = reason
@@ -167,7 +186,7 @@ export class BoxMigrationManager implements TrackableJobExecutions, OnApplicatio
       m.checkedAt = new Date()
       if (m.activeJobId) {
         const receipt = await em.findOneByOrFail(Job, { id: m.activeJobId })
-        if (await this.releaseUnclaimedImport(em, m, box, receipt)) return
+        if (await this.releaseUnclaimed(em, m, box, receipt)) return
         await em.update(BoxMigration, m.boxId, { checkedAt: m.checkedAt })
         return { receipt }
       }
@@ -196,7 +215,7 @@ export class BoxMigrationManager implements TrackableJobExecutions, OnApplicatio
       await em.save(BoxMigration, m)
       return { job }
     })
-    if (next?.receipt) await this.receiver.handleJobCompletion(next.receipt)
+    if (next?.receipt) await this.receiver.handleJobCompletion(next.receipt, 'skip_locked')
     if (next?.job) await this.jobService.notifyRunner(next.job.runnerId, next.job.id)
   }
 
@@ -249,12 +268,14 @@ export class BoxMigrationManager implements TrackableJobExecutions, OnApplicatio
     }
     let pinned = m.runnerId ?? candidates[0]
     let probe = false
+    let expiresAt: number | undefined
     if (!m.runnerId && m.archive.requiresAgents && candidates.length) {
       const check = await migrationAgentTarget(em, box.id, candidates, m.archive.exportJobId)
       m.blockReason = check.reason
       if (check.state === 'wait') return null
       pinned = check.id
       probe = check.state === 'probe'
+      if (check.state === 'ready') expiresAt = check.expiresAt
     }
     const target = pinned && (await em.findOne(Runner, { where: { id: pinned }, lock: { mode: 'pessimistic_read' } }))
     if (!canReceive(box, target || null)) {
@@ -270,6 +291,10 @@ export class BoxMigrationManager implements TrackableJobExecutions, OnApplicatio
         (await em.findOneBy(BoxCheckpointState, { boxId: box.id })) ?? em.create(BoxCheckpointState, { boxId: box.id })
       if (checkpoint.activeJobId) {
         m.blockReason = 'Box has an active checkpoint job'
+        return null
+      }
+      if (expiresAt !== undefined && Date.now() >= expiresAt) {
+        m.blockReason = 'Destination Agent check expired before assignment'
         return null
       }
       m.targetSequence = ++checkpoint.sequence
