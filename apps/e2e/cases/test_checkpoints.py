@@ -8,15 +8,16 @@ deliberately outside smoke tests.
 from __future__ import annotations
 
 import asyncio
+import os
 import time
 import uuid
 
-import boxlite
 import pytest
 import pytest_asyncio
 from conftest import E2E_AUTO_DELETE_SECONDS, E2E_AUTO_STOP_SECONDS, drain
 from e2e_auth import request_json
 
+import boxlite
 
 LIFECYCLE_TIMEOUT_SECONDS = 30
 
@@ -166,3 +167,54 @@ async def test_checkpoint_archive_survives_source_deletion_and_creates_boxes(
     with pytest.raises(boxlite.NotFoundError):
         await rt.checkpoints.get(checkpoint.id)
     assert await shell(copy, "cat /workspace/checkpoint-e2e.txt") == marker
+
+
+async def managed_runner(box):
+    status, body = await asyncio.to_thread(request_json, "GET", f"/box/{box.id}")
+    runner = (body or {}).get("runnerId")
+    assert status == 200 and isinstance(runner, str) and runner, (
+        f"Cannot verify Runner placement for {box.id} (HTTP {status})"
+    )
+    await shell(box, """
+        test -x /opt/boxlite/agents/codex/bin/codex &&
+        test -x /opt/boxlite/agents/opencode/opencode &&
+        awk '$5 == "/opt/boxlite/agents" && $6 ~ /^ro,/ { found=1 }
+             END { exit !found }' /proc/self/mountinfo
+    """)
+    return runner
+
+
+@pytest.mark.e2e
+@pytest.mark.asyncio
+@pytest.mark.timeout(600)
+@pytest.mark.skipif(
+    os.getenv("BOXLITE_E2E_CROSS_RUNNER") != "1",
+    reason="requires two eligible Runners with managed agents",
+)
+async def test_cross_runner_checkpoint_with_managed_agents(rt, image, checkpoint_resources):
+    names, owned = checkpoint_resources
+    owned.update(names.values())
+    source = await rt.create(
+        boxlite.BoxOptions(image=image, cpus=1, memory_mib=512), name=names["source"]
+    )
+    source_runner = await managed_runner(source)
+    marker = uuid.uuid4().hex
+    await shell(source, f"mkdir -p /workspace && echo {marker} > /workspace/probe && sync")
+    await source.stop()
+    await wait_stopped(rt, source.id)
+    checkpoint = await rt.checkpoints.create(source.id, names["archive"])
+    await ready_checkpoint(rt.checkpoints, checkpoint.id)
+    await remove_box(rt, source.id)
+
+    # Restore has no placement override. Only a successful same-Runner copy can retry.
+    for _ in range(5):
+        copy = await rt.create(
+            boxlite.BoxOptions(checkpoint=checkpoint.id), name=names["copy"]
+        )
+        destination = await managed_runner(copy)
+        assert (await shell(copy, "cat /workspace/probe")).strip() == marker
+        if destination != source_runner:
+            print(f"Checkpoint {checkpoint.id} restored from {source_runner} to {destination}")
+            return
+        await remove_box(rt, copy.id)
+    pytest.fail(f"All five restores landed on source Runner {source_runner}")

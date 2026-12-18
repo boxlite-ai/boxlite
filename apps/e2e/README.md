@@ -820,3 +820,17 @@ The existing profile helper checks HTTPS, organization membership and key permis
 before writing the test profiles. Stage runs the main suite, identity lane and
 isolated catalog lane, without dev's automatic sweep or
 shared-subdomain fixture. Production still runs the single-profile smoke suite.
+
+### Cross-Runner checkpoint restore
+
+Use a Dev profile with checkpoint storage and at least two eligible Runners in
+the same region and class, both provisioned with Codex and OpenCode.
+
+```bash
+BOXLITE_E2E_CROSS_RUNNER=1 make test:rest:e2e FILTER=cross_runner_checkpoint
+```
+
+The case deletes the source Box and checks the restored disk marker, read-only
+Agent mount and executable paths. It compares API Runner IDs and retries only
+successful same-Runner restores. Five same-Runner placements fail the case
+without proving a restore defect. No model credentials are needed.
