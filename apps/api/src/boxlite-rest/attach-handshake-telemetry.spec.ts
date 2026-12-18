@@ -289,50 +289,20 @@ describe('Attach handshake telemetry over real TCP and httpxy sockets', () => {
     expect(records[0].attributes).not.toHaveProperty('http.response.status_code')
   })
 
-  it.each(['/api/v1/org-1', '/api/v1'])('forwards %s Box attach and returns the resolved execution', async (prefix) => {
+  it.each(['executions/exec-1/attach', 'attach?stdin=0'])('records 101 before closing %s', async (path) => {
     runnerMode = 'upgrade-101'
-    const request = rawUpgradeRequest().replace(/GET .* HTTP/, `GET ${prefix}/boxes/public-box/attach?stdin=0 HTTP`)
-    const client = tcpConnect({ host: '127.0.0.1', port: apiPort }, () => client.write(request))
-    try {
-      const response = await new Promise<string>((resolve, reject) => {
-        let data = ''
-        client.on('data', (chunk) => {
-          data += chunk
-          if (data.includes('\r\n\r\n')) resolve(data)
-        })
-        client.once('close', () => resolve(data))
-        client.once('error', reject)
-      })
-      expect(response).toMatch(/^HTTP\/1.1 101/)
-      expect(response).toMatch(/x-boxlite-execution-id: init-id/i)
-      await waitForAttachLogCount(1)
-      expect(attachLogs().map((log) => log.attributes)).toMatchObject([
-        { 'http.route': '/api/v1/boxes/:boxId/attach', 'http.response.status_code': 101 },
-      ])
-    } finally {
-      if (!client.closed) {
-        await new Promise<void>((resolve) => {
-          client.once('close', resolve)
-          client.end()
-        })
-      }
-    }
-    const deadline = performance.now() + 2000
-    while (
-      !spanExporter.getFinishedSpans().some((span) => span.name === 'box.exec.ws') &&
-      performance.now() < deadline
-    ) {
-      await delay(10)
-    }
-    expect(spanExporter.getFinishedSpans().filter((span) => span.name === 'box.exec.ws')).toHaveLength(1)
-  })
-
-  it('records 101 handshake completion over real TCP before the subsequent WebSocket session closes', async () => {
-    runnerMode = 'upgrade-101'
+    const main = path === 'attach?stdin=0'
+    const route = main ? '/api/v1/boxes/:boxId/attach' : '/api/v1/boxes/:boxId/executions/:execId/attach'
     const client = tcpConnect({ host: '127.0.0.1', port: apiPort }, () => {
-      client.write(rawUpgradeRequest())
+      client.write(rawUpgradeRequest().replace('executions/exec-1/attach', path))
     })
-    await new Promise<void>((resolve) => client.once('data', () => resolve()))
+    let response = ''
+    for await (const chunk of client.iterator({ destroyOnReturn: false })) {
+      response += chunk
+      if (response.includes('\r\n\r\n')) break
+    }
+    expect(response).toMatch(/^HTTP\/1.1 101/)
+    if (main) expect(response).toMatch(/x-boxlite-execution-id: init-id/i)
     await waitForAttachLogCount(1)
 
     const recordsAt101 = attachLogs()
@@ -358,7 +328,7 @@ describe('Attach handshake telemetry over real TCP and httpxy sockets', () => {
     const points = await attachPoints()
     expect(points.map((point) => point.value.count)).toEqual([1])
     expect(points[0].attributes).toMatchObject({
-      'http.route': '/api/v1/boxes/:boxId/executions/:execId/attach',
+      'http.route': route,
       'http.response.status_code': 101,
     })
 

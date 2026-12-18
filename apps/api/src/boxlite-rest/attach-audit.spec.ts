@@ -196,6 +196,7 @@ describe('attach audit over real WebSocket connections', () => {
     clients.push(client)
     await once(client, 'open')
     await until(() => attached()[0]?.statusCode === 101)
+    expect(upgrades[0].url).toBe('/v1/boxes/canonical-box/attach')
     expect(attached()[0].metadata?.executionId).toBe('main-id')
     client.close()
     await until(() => detached().length === 1)

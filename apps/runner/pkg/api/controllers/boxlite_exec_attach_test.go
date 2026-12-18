@@ -472,11 +472,13 @@ func TestAttachMainSharesExecutionSlot(t *testing.T) {
 	srv := httptest.NewServer(r)
 	defer srv.Close()
 	base := "ws" + strings.TrimPrefix(srv.URL, "http") + "/v1/boxes/"
-	_, invalid, _ := websocket.DefaultDialer.Dial(base+"box/attach?stdin=0&stdin=1", nil)
-	assertAttachRefusal(t, invalid, 400, "invalid_argument")
+	for _, path := range []string{"attach?stdin=0&stdin=1", "executions/guest-id/attach?stdin=", "executions/guest-id/attach?stdin=typo"} {
+		_, invalid, _ := websocket.DefaultDialer.Dial(base+"box/"+path, nil)
+		assertAttachRefusal(t, invalid, 400, "invalid_argument")
+	}
 	_, missing, _ := websocket.DefaultDialer.Dial(base+"absent/attach", nil)
 	assertAttachRefusal(t, missing, 404, "not_found")
-	conn, response, err := websocket.DefaultDialer.Dial(base+"box/attach?stdin=0", nil)
+	conn, response, err := websocket.DefaultDialer.Dial(base+"box/attach?stdin=false", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -489,53 +491,6 @@ func TestAttachMainSharesExecutionSlot(t *testing.T) {
 	_, busy, _ := websocket.DefaultDialer.Dial(base+"box/executions/guest-id/attach", headers)
 	assertAttachRefusal(t, busy, 409, "invalid_state")
 	logLine(t, logs, traceID, `"stage":"claim"`, `"reason":"slot_occupied"`)
-	if err := conn.WriteJSON(map[string]string{"type": "stdin_eof"}); err != nil {
-		t.Fatal(err)
-	}
-	if _, data, err := readNextDataFrame(t, conn, time.Second); err != nil || !strings.Contains(string(data), "read_only_attach") {
-		t.Fatalf("main stdin policy: %s %v", data, err)
-	}
-	if stub.stdinClosed.Load() {
-		t.Fatal("read-only attach closed the main process stdin")
-	}
-	conn.Close()
-	logLine(t, logs, "exec attach session ended", `"execId":"guest-id"`)
-	writable, _, err := websocket.DefaultDialer.Dial(base+"box/executions/guest-id/attach?stdin=true", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer writable.Close()
-	if err := writable.WriteJSON(map[string]string{"type": "stdin_eof"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := writable.WriteJSON(map[string]string{"type": "unknown"}); err != nil {
-		t.Fatal(err)
-	}
-	if _, data, err := readNextDataFrame(t, writable, time.Second); err != nil || !strings.Contains(string(data), "unknown") || !stub.stdinClosed.Load() {
-		t.Fatalf("writable reconnect did not deliver stdin_eof: %s %v", data, err)
-	}
-}
-
-func TestAttachStdinPolicy(t *testing.T) {
-	logs := captureAttachLogs(t)
-	stub := newStubAttachExec()
-	defer withStubExec(t, "exec", stub)()
-	srv := newAttachServer(t)
-	defer srv.Close()
-	url := "ws" + strings.TrimPrefix(srv.URL, "http") + "/v1/boxes/box/executions/exec/attach?stdin="
-	for _, value := range []string{"", "typo", "1&stdin=0"} {
-		conn, resp, err := websocket.DefaultDialer.Dial(url+value, nil)
-		if err == nil {
-			conn.Close()
-			t.Fatalf("accepted invalid stdin=%s", value)
-		}
-		assertAttachRefusal(t, resp, 400, "invalid_argument")
-	}
-	conn, _, err := websocket.DefaultDialer.Dial(url+"false", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
 	for _, kind := range []string{"signal", "resize", "stdin_eof", "binary"} {
 		if kind == "binary" {
 			err = conn.WriteMessage(websocket.BinaryMessage, []byte("input"))
@@ -559,6 +514,23 @@ func TestAttachStdinPolicy(t *testing.T) {
 		t.Fatalf("expected policy close, got %v", err)
 	}
 	logLine(t, logs, "exec attach session ended", `"reason":"read_only_attach"`)
+	if stub.stdinClosed.Load() {
+		t.Fatal("read-only attach closed the main process stdin")
+	}
+	writable, _, err := websocket.DefaultDialer.Dial(base+"box/executions/guest-id/attach?stdin=true", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writable.Close()
+	if err := writable.WriteJSON(map[string]string{"type": "stdin_eof"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := writable.WriteJSON(map[string]string{"type": "unknown"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, data, err := readNextDataFrame(t, writable, time.Second); err != nil || !strings.Contains(string(data), "unknown") || !stub.stdinClosed.Load() {
+		t.Fatalf("writable reconnect did not deliver stdin_eof: %s %v", data, err)
+	}
 }
 
 func TestAttachSlotOccupied(t *testing.T) {
