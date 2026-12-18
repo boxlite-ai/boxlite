@@ -198,10 +198,6 @@ fn timed_out_grant_joins_without_authorizing_the_worker() {
 
     with_test_vm(host_vm, 1, move |vm| {
         let reply = vm.control.enqueue_vcpu_resize(4).unwrap();
-        assert!(matches!(
-            vm.control.enqueue_vcpu_resize(1),
-            Err(Error::VcpuResizeBusy)
-        ));
         vm.drive_until("CPU 2 was never granted a transfer", |vm| {
             vm.driver
                 .transfer

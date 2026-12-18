@@ -48,6 +48,8 @@ pub enum VmStatus {
 
 #[derive(Debug)]
 enum Command {
+    #[cfg(target_arch = "x86_64")]
+    Resize(crate::control::CpuRequest),
     Park(u64),
     #[cfg_attr(not(any(test, target_arch = "x86_64")), expect(dead_code))]
     Resume(u64),
@@ -86,15 +88,11 @@ struct LifecycleState {
     command: Option<Command>,
     epoch: u64,
     completed_epoch: u64,
-    failed_pause_epoch: Option<u64>,
     pause_unavailable: bool,
     #[cfg(target_arch = "x86_64")]
     startup_complete: bool,
     #[cfg(target_arch = "x86_64")]
     cpu_resize_closed: bool,
-    /// Retained until completion so a second caller cannot race the driver.
-    #[cfg(target_arch = "x86_64")]
-    resize: Option<crate::control::CpuRequest>,
     #[cfg(any(test, target_arch = "x86_64"))]
     acknowledgements: u64,
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -177,14 +175,11 @@ impl Lifecycle {
                 command: None,
                 epoch: 0,
                 completed_epoch: 0,
-                failed_pause_epoch: None,
                 pause_unavailable: false,
                 #[cfg(target_arch = "x86_64")]
                 startup_complete: false,
                 #[cfg(target_arch = "x86_64")]
                 cpu_resize_closed: false,
-                #[cfg(target_arch = "x86_64")]
-                resize: None,
                 #[cfg(any(test, target_arch = "x86_64"))]
                 acknowledgements: 0,
                 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -382,9 +377,6 @@ impl Lifecycle {
         let epoch = match (state.status, &state.command) {
             (VmStatus::Created | VmStatus::Running, Some(Command::Park(epoch))) => *epoch,
             (VmStatus::Pausing | VmStatus::Paused, _) => state.epoch,
-            (VmStatus::Running, _) if state.failed_pause_epoch.is_some() => {
-                state.failed_pause_epoch.expect("recorded failed pause")
-            }
             _ => return Err(control_error("wait_paused", ControlReason::InvalidState)),
         };
         self.await_pause(state, epoch, timeout)
@@ -401,9 +393,7 @@ impl Lifecycle {
             state = self
                 .changed
                 .wait_timeout_while(state, timeout, |state| {
-                    !state.is_terminal()
-                        && state.completed_epoch < epoch
-                        && state.failed_pause_epoch != Some(epoch)
+                    !state.is_terminal() && state.completed_epoch < epoch
                 })
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
@@ -412,8 +402,6 @@ impl Lifecycle {
             Err(ControlReason::TerminalOutcome)
         } else if state.completed_epoch >= epoch {
             Ok(())
-        } else if state.failed_pause_epoch == Some(epoch) {
-            Err(ControlReason::InvalidState)
         } else {
             Err(ControlReason::DeadlineTimeout)
         }
@@ -431,36 +419,31 @@ impl Lifecycle {
                 ControlReason::InvalidState,
             ));
         }
-        if state.resize.is_some()
-            || !state.startup_complete
-            || state.status == VmStatus::Pausing
-            || matches!(state.command, Some(Command::Park(_)))
-        {
+        if !state.startup_complete || state.status == VmStatus::Pausing || state.command.is_some() {
             return Err(Error::VcpuResizeBusy);
         }
-        state.resize = Some(request);
+        state.command = Some(Command::Resize(request));
         state.sender().wake();
         Ok(())
     }
 
     #[cfg(target_arch = "x86_64")]
     pub(crate) fn resize_target(&self) -> Option<u8> {
-        self.state().resize.as_ref().map(|request| request.target)
+        match &self.state().command {
+            Some(Command::Resize(request)) => Some(request.target),
+            _ => None,
+        }
     }
 
     #[cfg(target_arch = "x86_64")]
     pub(crate) fn finish_resize(&self, result: Result<u8>, worker_uncertain: bool) {
         let mut state = self.state();
-        let request = state.resize.take().expect("active resize");
+        let Some(Command::Resize(request)) = state.command.take() else {
+            unreachable!("active resize");
+        };
         if matches!(result, Err(Error::VcpuResizeUnsettled(_))) {
             state.cpu_resize_closed = true;
-            if worker_uncertain {
-                state.pause_unavailable = true;
-                if let Some(epoch) = state.take_pause() {
-                    state.failed_pause_epoch = Some(epoch);
-                    self.changed.notify_all();
-                }
-            }
+            state.pause_unavailable = worker_uncertain;
         }
         let _ = request.reply.try_send(result);
         state.sender().wake();
@@ -526,10 +509,6 @@ impl Lifecycle {
     pub(crate) fn poll_drive(&self, participants: u64) -> DriveAction {
         let mut state = self.state();
         if state.is_terminal() {
-            return DriveAction::Idle;
-        }
-        #[cfg(target_arch = "x86_64")]
-        if state.resize.is_some() {
             return DriveAction::Idle;
         }
         let pause_or_resume =
@@ -682,7 +661,7 @@ impl Lifecycle {
         }
         state.status = VmStatus::Stopping;
         #[cfg(target_arch = "x86_64")]
-        if let Some(request) = state.resize.take() {
+        if let Some(Command::Resize(request)) = &state.command {
             let _ = request.reply.try_send(Err(Error::VmNotRunning));
         }
         let _command = state.command.take();

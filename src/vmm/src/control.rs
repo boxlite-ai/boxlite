@@ -60,7 +60,8 @@ impl VmControl {
 
     /// Reserves an initial pause in `Created`, or posts a pause request for a
     /// running snapshot-capable VM and wakes the run driver without waiting.
-    /// Callers can observe completion with [`Self::wait_paused`].
+    /// A pending vCPU resize occupies the command slot and returns `InvalidState`
+    /// to a pause request. Observe an accepted pause with [`Self::wait_paused`].
     pub fn request_pause(&self) -> Result<()> {
         self.lifecycle.request_pause()
     }

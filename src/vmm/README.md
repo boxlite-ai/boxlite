@@ -762,9 +762,9 @@ for the reserved, queued, or active pause epoch and leaves the pause in place on
 reserved, queued, or active pause, the operation returns `InvalidState`.
 
 `resume()` returns once the driver reopens the guest entry gate and the VM
-returns to `Running`. It requires `Paused`. Pause and resume share a
-single-slot mailbox, so a pending request blocks other clones from submitting
-another request. Stop and terminal events release parked vCPUs. Pending
+returns to `Running`. It requires `Paused`. Pause, resume, and vCPU resize
+share one command slot across all control handles.
+Stop and terminal events release parked vCPUs. Pending
 resume calls and `wait_paused` return `TerminalOutcome` when the VM is
 stopping or has exited. New `request_pause()` and `resume()` calls in those states return
 `InvalidState`.
@@ -974,10 +974,10 @@ below `n`. An ungranted vCPU keeps its KVM descriptor while it has no worker.
 The VM loop handles binding and retirement alongside terminal events. During
 startup, resize returns `VcpuResizeBusy` until `Lifecycle` completes startup.
 
-The VM lifecycle holds one resize target and reply. Concurrent calls return
-`VcpuResizeBusy` immediately. A reserved pause waits for the accepted resize,
-then for the attached CPU IDs to acknowledge the pause epoch. Resume
-continues their original threads.
+A resize occupies the lifecycle command slot until the driver replies.
+During that time another resize returns `VcpuResizeBusy`, and a pause request
+on a snapshot-capable VM returns `InvalidState`. Request pause after resize
+completes so only the attached CPUs acknowledge it.
 
 With `n` settled grants, the driver grants CPU `n` or retires CPU `n - 1`.
 It updates the count after authorizing entry or joining a retiring worker.
@@ -989,10 +989,10 @@ If a grant fails before a worker starts or after it joins, the driver
 retires newly granted CPUs in reverse order before returning the error.
 
 ```text
-Shrink starts     → detach and join CPU 3 and CPU 2 → resize reply
-Pause is reserved → close resize admission        → kick CPU 0 and CPU 1
-CPU 0 and CPU 1    → drain I/O and acknowledge      → Paused
-Resume            → the same two workers continue
+set_online_vcpus(2) → detach and join CPUs 3 and 2 → resize reply
+request_pause()     → kick CPUs 0 and 1            → drain I/O and acknowledge
+wait_paused(timeout) → Paused
+resume()            → the same two workers continue
 ```
 
 When shrinking, the host checks KVM's execution state after detaching.

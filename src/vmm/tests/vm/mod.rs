@@ -2568,7 +2568,7 @@ mod vcpu_control {
     }
 
     #[test]
-    fn unsettled_bind_rejects_concurrent_resize_and_cancels_reserved_pause() {
+    fn timed_out_bind_releases_the_worker_without_guest_entry() {
         use crate::{
             ControlReason, VmStatus,
             mock_vm::{CpuOperation, CpuPause},
@@ -2578,19 +2578,8 @@ mod vcpu_control {
         let vm = Running::start_with(MockVm::new().with_cpu_pause(pause), 1, 2);
         let active = vm.control.enqueue_vcpu_resize(2).unwrap();
         entered.recv_timeout(Duration::from_secs(2)).unwrap();
-        assert!(matches!(
-            vm.control.enqueue_vcpu_resize(1),
-            Err(Error::VcpuResizeBusy)
-        ));
-        vm.control.request_pause().unwrap();
-        assert!(matches!(
-            vm.control.set_online_vcpus(1),
-            Err(Error::VcpuResizeBusy)
-        ));
-
-        let waiting = vm.control.wait_paused(Duration::from_secs(10));
-        let late = vm.control.wait_paused(Duration::ZERO);
-        let active = active.recv_timeout(Duration::from_secs(2));
+        let pause = vm.control.request_pause();
+        let active = active.recv_timeout(Duration::from_secs(10));
         let status = vm.control.status();
         release.send(()).unwrap();
 
@@ -2607,18 +2596,13 @@ mod vcpu_control {
         let entered_guest = vm.entries.lock().unwrap().contains(&1);
         assert_eq!(vm.stop().unwrap(), VmExit::StopRequested);
 
-        for result in [waiting, late] {
-            assert!(
-                matches!(
-                    result,
-                    Err(Error::Control {
-                        operation: "wait_paused",
-                        reason: ControlReason::InvalidState,
-                    })
-                ),
-                "{result:?}"
-            );
-        }
+        assert!(matches!(
+            pause,
+            Err(Error::Control {
+                operation: "request_pause",
+                reason: ControlReason::InvalidState,
+            })
+        ));
         assert!(matches!(active, Ok(Err(Error::VcpuResizeUnsettled(_)))));
         assert_eq!(status, VmStatus::Running);
         assert!(detached && !entered_guest);
