@@ -3,11 +3,8 @@
 package boxlite
 
 import (
-	"fmt"
 	"maps"
-	"os"
 	"strings"
-	"syscall"
 
 	"github.com/boxlite-ai/runner/pkg/api/dto"
 )
@@ -26,16 +23,4 @@ func openCodeEnv(box dto.CreateBoxDTO) map[string]string {
 		}
 	}
 	return env
-}
-
-func checkAgentPath(path string, owner uint32, kind os.FileMode) error {
-	info, err := os.Lstat(path)
-	if err != nil {
-		return fmt.Errorf("check agent installation: %w", err)
-	}
-	stat, ok := info.Sys().(*syscall.Stat_t)
-	if !ok || stat.Uid != owner || info.Mode().Type() != kind || (kind != os.ModeSymlink && info.Mode()&0o022 != 0) {
-		return fmt.Errorf("unsafe agent installation at %s", path)
-	}
-	return nil
 }

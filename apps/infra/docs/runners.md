@@ -55,10 +55,23 @@ Staging failure stops the deployment. Check both agent policies on every host be
 installation errors. OS Config retries on a later policy check.
 
 The Runner exports the entire root-owned directory at `/opt/boxlite/agents`.
-Keep staging files, old releases and administrative data outside that directory.
-Retire Boxes tied to versioned bundles before moving the old `.bundles` directory out of the export.
-Only the approved files under `opencode/` and `codex/` may be present.
+Keep staging files and administrative data outside that directory.
+Publish only directories intended for every Box. Deployment must verify each
+package before placement. The Runner checks the export path and top-level
+directories without scanning package contents. Never put credentials in a
+package directory, even in a nested file.
 The mount is independent of user volume accounting.
+
+Before enabling placement, verify that each managed Runner has both OpenCode
+and Codex at the fixed paths. A successful directory mount alone cannot tell
+you whether a particular CLI is installed.
+
+Existing Boxes can keep their saved `.bundles/<hash>` mounts on the same
+Runner. Preserve each referenced path while its Box exists, even when stopped.
+New Boxes mount the entire directory read-only and can read these snapshots.
+Keep only public Agent files in them. The fixed installation and the snapshots
+can coexist. Moving a Box with a saved snapshot path to another Runner still
+requires that exact path on the destination.
 
 ```text
 Runner OS policy → verified CLI, license and scripts
@@ -92,8 +105,9 @@ The same deployment stages the complete Linux amd64 musl package pinned in
 OS policy extracts files as root and verifies ownership, package contents,
 scripts and notices before installing under `/opt/boxlite/agents/codex`.
 A managed Box uses the destination Runner's installation on each boot.
-Verify the destination before migration or disk restore. The source Runner
-and its installation can be retired after a successful transfer.
+Before retiring the source, verify that the destination can open a saved
+thread after migration or disk restore. Check for other Boxes that still
+depend on the source installation.
 Never infer a mount from a file in the guest. The Runner invokes setup
 and conditional startup over Box.Exec. The Rust adapter connects over
 the private tunnel without publishing port 47098.
@@ -124,7 +138,7 @@ Investigate corrupt objects before restoring verified bytes. Never replace a liv
 1. Record the infrastructure SHA, Runner identity, image and both agent versions. Check the stage deployer can list, create and read the pinned objects.
 2. Check each zone’s current OS Config revision and both agent compliance reports on existing and newly provisioned hosts. Verify the Runner service account can read the objects under `runner/`.
 3. Check `codex-package.json`, `bin/`, `codex-path/rg` and `codex-resources/bwrap` under `codex/`. A successful version check alone cannot prove sandboxed commands work.
-4. On a fresh supported Box verify the read-only mount and both adapters. Check ordinary Box creation during partial provisioning. Existing Boxes need recreation to gain new files.
+4. Verify the read-only mount and both adapters on a fresh Box and after a restart. Boxes with the fixed bind pick up the local files on the next boot. Recreate only Boxes that lack the bind and need managed agents.
 
 With the cloud E2E environment configured, set `BOXLITE_E2E_AGENT_SECRET` to an organization secret that supplies `OPENAI_API_KEY` for api.openai.com.
 Run `make test:rest:e2e PYTEST_FILTER="-k managed_agent_tools"` with the public Python SDK. This opt-in check incurs model charges.
@@ -137,8 +151,8 @@ installation layout and policy together with the older Runner before resuming pl
 
 Release selection uses infrastructure from the workflow commit. Restore approved pins, scripts and policy renderers through main, then run the approved Runner rollout.
 Verify policy revisions and the installed files before reopening placement.
-Removing policies alone leaves installed files. Keep older installations on
-separate, drained hosts until the Boxes using those layouts are retired.
+Removing policies alone leaves installed files. Remove a snapshot only after
+checking that no Box or retained checkpoint needs its path.
 
 ## Build and promote
 

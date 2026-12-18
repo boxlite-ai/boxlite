@@ -87,10 +87,8 @@ amd64 Box using the BoxLite agent base image. The Runner mounts its local Codex
 installation and launch scripts read-only at boot.
 The managed entry point is `/opt/boxlite/agents/codex/bin/codex`.
 Its package manifest locates the execution server, code-mode host, Bubblewrap and ripgrep.
-After migration or a disk restore, look up a saved thread ID on the destination
-Box. Anyone authorized to read that Box can access the history copied with
-its disk. Each Box runs its own service. A privileged user can change the
-mount after startup.
+A privileged user can change the mount inside the Box after startup.
+
 Managed OpenCode and Codex share one mount at `/opt/boxlite/agents`.
 Keep user volumes outside this directory and its ancestors. On x86_64
 libkrun Runners with nine baseline devices and eleven MMIO slots, this
@@ -139,12 +137,18 @@ While the live connection is tracking a running turn, a provisional
 `interrupted` history entry does not end the wait. Once the service reports
 completion, the next history read can confirm cancellation.
 
-To resume, use `await box.agents.get(agent_id)` on the original Box.
-The `codex_` prefix selects the service. The native thread must exist in
-that Box. If the thread is missing, Python raises `boxlite.errors.NotFoundError`
-and the REST endpoint returns HTTP 404. An empty thread may not survive
-a restart. Managed Codex access after migration or checkpoint restore is
-[unsupported](https://github.com/boxlite-ai/boxlite/issues/3548).
+To resume a saved Codex thread, call `await box.agents.get(agent_id)` on
+the Box that holds its history. After a disk migration or checkpoint restore,
+use the destination Box and the same agent ID, even if the Box ID changed.
+The destination Runner must provide Codex at the saved mount path.
+
+Each Box starts its own service. Anyone authorized to read the destination
+Box can access the history copied with its disk. Only threads saved before
+the disk was captured can be recovered from that copy.
+
+The `codex_` prefix selects the service. An empty thread may not survive a
+restart. If the thread is missing, Python raises `boxlite.errors.NotFoundError`
+and the REST endpoint returns HTTP 404.
 
 If a Codex protocol request times out after 30 seconds, the adapter closes
 the connection and its event streams. A shorter caller-side wait timeout

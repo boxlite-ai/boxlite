@@ -27,7 +27,7 @@ func TestManagedAgentMountsVM(t *testing.T) {
 	root, err := filepath.EvalSymlinks(t.TempDir())
 	must(err)
 	installOpenCodeFixture(t, root)
-	writeAgentFixture(t, filepath.Join(root, codexTarget), codexFiles...)
+	writeAgentFixture(t, filepath.Join(root, codexTarget), "bin/codex")
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 	defer cancel()
 	cfg := ClientConfig{HomeDir: t.TempDir()}
@@ -69,7 +69,7 @@ func TestManagedAgentMountsVM(t *testing.T) {
 			id = ""
 			must(os.RemoveAll(mounts.source))
 			installOpenCodeFixture(t, root)
-			writeAgentFixture(t, filepath.Join(root, codexTarget), codexFiles...)
+			writeAgentFixture(t, filepath.Join(root, codexTarget), "bin/codex")
 			must(os.WriteFile(filepath.Join(root, codexTarget, "NOTICE"), []byte("destination"), 0644))
 			box, err = client.runtime.Import(ctx, archive, "restored-agents")
 			must(err)

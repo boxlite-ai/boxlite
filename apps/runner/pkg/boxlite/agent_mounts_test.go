@@ -26,7 +26,7 @@ func provisionedClient(t *testing.T) (*Client, string) {
 	root := t.TempDir()
 	client.testAgentRoot = root
 	dir := filepath.Join(root, codexTarget)
-	writeAgentFixture(t, dir, codexFiles...)
+	writeAgentFixture(t, dir, "bin/codex")
 	return client, dir
 }
 

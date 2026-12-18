@@ -15,7 +15,7 @@ func TestManagedTransferAfterSourceDeletion(t *testing.T) {
 	source := t.TempDir()
 	destination := t.TempDir()
 	installOpenCodeFixture(t, source)
-	writeAgentFixture(t, filepath.Join(destination, codexTarget), codexFiles...)
+	writeAgentFixture(t, filepath.Join(destination, codexTarget), "bin/codex")
 	a, err := (&Client{testAgentRoot: source}).planAgentMounts(nil)
 	if err != nil {
 		t.Fatal(err)
@@ -41,7 +41,7 @@ func TestManagedCodexAfterNativeIDChange(t *testing.T) {
 		return &sdk.ExecResult{Stdout: "live"}, nil
 	}}
 	dir := filepath.Join(t.TempDir(), codexTarget)
-	writeAgentFixture(t, dir, codexFiles...)
+	writeAgentFixture(t, dir, "bin/codex")
 	if err := prepareCodex(t.Context(), box, dir); err != nil {
 		t.Fatal(err)
 	}

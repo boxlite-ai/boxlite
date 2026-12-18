@@ -3,11 +3,11 @@
 package boxlite
 
 import (
-	_ "embed"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	sdk "github.com/boxlite-ai/boxlite/sdks/go"
 	"github.com/boxlite-ai/runner/pkg/api/dto"
@@ -15,13 +15,6 @@ import (
 )
 
 const agentTarget = "/opt/boxlite/agents"
-
-var openCodeFiles = []string{"opencode", "opencode-glibc", "opencode-musl", "libstdc++.so.6", "libgcc_s.so.1", "LICENSE", "common.sh", "setup.sh", "start.sh"}
-
-//go:embed codex-package.txt
-var codexPackage string
-
-var codexFiles = append(strings.Fields(codexPackage), "busybox", "LICENSE", "NOTICE", "common.sh", "setup.sh", "start.sh")
 
 type agentMounts struct {
 	source   string
@@ -42,7 +35,7 @@ func (c *Client) planAgentMounts(volumes []dto.VolumeDTO) (agentMounts, error) {
 		return agentMounts{}, nil
 	}
 	for path := dir; path != root; path = filepath.Dir(path) {
-		if err := checkAgentPath(path, owner, os.ModeDir); err != nil {
+		if err := checkAgentDirectory(path, owner); err != nil {
 			return agentMounts{}, err
 		}
 	}
@@ -50,25 +43,22 @@ func (c *Client) planAgentMounts(volumes []dto.VolumeDTO) (agentMounts, error) {
 	if err != nil {
 		return agentMounts{}, err
 	}
-	m := agentMounts{}
+	if len(entries) == 0 {
+		return agentMounts{}, fmt.Errorf("empty managed Agent directory %s", dir)
+	}
+	// Older Boxes still bind individual snapshots under .bundles.
+	// New Boxes can read those snapshots through the shared directory.
+	m := agentMounts{source: dir}
 	for _, entry := range entries {
-		var files []string
-		switch entry.Name() {
-		case "opencode":
-			m.openCode = true
-			files = openCodeFiles
-		case "codex":
-			files = codexFiles
-		default:
-			return agentMounts{}, fmt.Errorf("unexpected entry in managed Agent directory: %s", entry.Name())
+		if entry.Name() != ".bundles" && strings.HasPrefix(entry.Name(), ".") {
+			return agentMounts{}, fmt.Errorf("private entry in Agent export: %s", entry.Name())
 		}
-		if err := verifyAgentTree(filepath.Join(dir, entry.Name()), owner, files); err != nil {
+		if err := checkAgentDirectory(filepath.Join(dir, entry.Name()), owner); err != nil {
 			return agentMounts{}, err
 		}
-		m.source = dir
-	}
-	if m.source == "" {
-		return m, fmt.Errorf("empty managed Agent directory %s", dir)
+		if entry.Name() == "opencode" {
+			m.openCode = true
+		}
 	}
 	for _, volume := range volumes {
 		target := filepath.Join("/", volume.MountPath)
@@ -79,50 +69,14 @@ func (c *Client) planAgentMounts(volumes []dto.VolumeDTO) (agentMounts, error) {
 	return m, nil
 }
 
-// The entire directory is exported. Reject extra entries as well as missing files.
-func verifyAgentTree(dir string, owner uint32, names []string) error {
-	expected := map[string]os.FileMode{dir: os.ModeDir}
-	for _, name := range names {
-		path := filepath.Join(dir, name)
-		expected[path] = 0
-		for parent := filepath.Dir(path); parent != dir; parent = filepath.Dir(parent) {
-			expected[parent] = os.ModeDir
-		}
-	}
-	err := filepath.WalkDir(dir, func(path string, entry os.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		kind, ok := expected[path]
-		if !ok {
-			return fmt.Errorf("unexpected managed Agent file %s", path)
-		}
-		if err := checkAgentPath(path, owner, kind); err != nil {
-			return err
-		}
-		delete(expected, path)
-		if kind == os.ModeDir {
-			return nil
-		}
-		name := entry.Name()
-		switch name {
-		case "opencode", "opencode-glibc", "opencode-musl", "codex", "codex-exec-server",
-			"codex-code-mode-host", "codex-voice-host", "busybox", "rg", "bwrap":
-			info, err := entry.Info()
-			if err != nil {
-				return err
-			}
-			if info.Mode().Perm()&0111 == 0 {
-				return fmt.Errorf("Agent executable %s lacks execute permission", path)
-			}
-		}
-		return nil
-	})
+func checkAgentDirectory(path string, owner uint32) error {
+	info, err := os.Lstat(path)
 	if err != nil {
-		return err
+		return fmt.Errorf("check agent installation: %w", err)
 	}
-	for path := range expected {
-		return fmt.Errorf("missing managed Agent file %s: %w", path, os.ErrNotExist)
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || stat.Uid != owner || !info.IsDir() || info.Mode().Perm()&0022 != 0 {
+		return fmt.Errorf("unsafe agent directory at %s", path)
 	}
 	return nil
 }

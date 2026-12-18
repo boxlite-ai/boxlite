@@ -108,8 +108,12 @@ decode this field as an integer and reject them.
 
 On [provisioned Runners](../infra/docs/runners.md#managed-opencode-on-gcp),
 creation reserves `/opt/boxlite/agents` for a single read-only mount of the
-Runner's installation directory. The Runner checks ownership, permissions
-and the complete file list. User volumes cannot overlap the reserved path.
+Runner's installation directory. The Runner checks ownership and permissions
+on the export root, its ancestors and each top-level package directory. It
+rejects loose files, symlinks and hidden entries at the export root except
+for the `.bundles` directory. That directory must pass the same ownership
+and permission checks. New Boxes can read its snapshots through the bind.
+Deployment verifies package contents. User volumes cannot overlap the reserved path.
 Boxes created without managed agents retain that choice after transfer.
 
 The hosted routes call SDK Create and Get directly for OpenCode. Its Rust
@@ -119,18 +123,25 @@ adapter checks the service and starts it as needed.
 
 Runner deployments in every GCP stage prepare the pinned Linux amd64 release from
 `apps/infra/mdeploy/runner-codex/codex.json`. The OS policy verifies the
-archive, package tree, executable, scripts and notices before publishing the release. The Runner allows only the paths in `pkg/boxlite/codex-package.txt` and its launch files and notices. Regenerate the package list from regular members of the verified archive on upgrades.
+archive, package tree, executable, scripts and notices before installation.
+Package upgrades can change the file list without a Runner rebuild.
 
 The Runner adds a normal read-only directory bind with the same source and
 target path. The saved volume configuration supplies that path on restart and
 disk import. Both ordinary and privileged Boxes use the standard mount
 lifecycle. A privileged process can change its own mount view after startup.
 
-A trusted disk restore or migration can assign a new Box ID. The destination
-must provide a valid installation. Authorize the caller against the destination
-Box, then look up the copied thread there. Each boot has its own service
-token under `/dev/shm/boxlite-codex`. The SDK follows a link from `$CODEX_HOME/boxlite.token`. Disk copies include conversation history
-and any other data stored in the home directory.
+A disk restore or migration can assign a new Box ID. Provision the same
+Agent directories on the destination Runner. Authorize the caller against
+the destination Box, then look up the saved thread there by its original
+agent ID. Disk copies include conversation history and other home directory
+data, including any stored provider credentials.
+
+The SDK reads `$CODEX_HOME/boxlite.token` through a symlink to
+`/dev/shm/boxlite-codex/boxlite.token`. The disk copy preserves the link.
+On first use after boot, setup generates a fresh service token in memory.
+If the SDK path already holds a regular file or a link to another target,
+setup stops without overwriting it. This check leaves thread history intact.
 
 For example, `box.agents.create("codex")` on a fresh Box follows this path.
 
