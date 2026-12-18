@@ -8,7 +8,7 @@ use std::process::Command;
 /// Steps:
 /// 1. Downloads Go module dependencies
 /// 2. Compiles Go code as a C archive (static library)
-fn build_gvproxy(source_dir: &Path, output_path: &Path) {
+fn build_gvproxy(source_dir: &Path, output_path: &Path, target_os: &str) {
     println!("cargo:warning=Building libgvproxy from Go sources...");
 
     // Download Go dependencies
@@ -25,6 +25,19 @@ fn build_gvproxy(source_dir: &Path, output_path: &Path) {
     // Build as C archive (static library)
     let mut build_cmd = Command::new("go");
     build_cmd.args(["build", "-buildmode=c-archive"]);
+
+    // On Linux, boxlite-shim is statically linked against glibc (+crt-static).
+    // Go's default cgo resolver calls getaddrinfo(), which dlopen()s host
+    // libnss_*.so modules whenever /etc/nsswitch.conf lists non-standard
+    // services (e.g. systemd-resolved's `resolve` or `mdns4_minimal`). Across
+    // mismatched glibc versions (such as a manylinux 2.28 shim on Debian 13
+    // glibc 2.41), those NSS lookups fail with EBUSY/NXDOMAIN, breaking guest
+    // DNS forwarding, allow_net lookups, and MITM secret forwarding. Compile
+    // with `netgo` so Linux builds use Go's pure-Go resolver (reading
+    // /etc/hosts and /etc/resolv.conf directly) while macOS keeps cgo.
+    if target_os == "linux" {
+        build_cmd.args(["-tags", "netgo"]);
+    }
 
     // Use vendor directory if present
     if source_dir.join("vendor").exists() {
@@ -93,10 +106,12 @@ fn main() {
     let source_dir = Path::new(&manifest_dir).join("gvproxy-bridge");
     let lib_output = Path::new(&out_dir).join("libgvproxy.a");
 
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+
     // Build libgvproxy from Go sources
     // Note: cargo only re-runs this script when rerun-if-changed files change,
     // so no extra caching is needed here.
-    build_gvproxy(&source_dir, &lib_output);
+    build_gvproxy(&source_dir, &lib_output, &target_os);
 
     // Copy header file for downstream C/C++ usage (optional)
     let header_src = source_dir.join("libgvproxy.h");
