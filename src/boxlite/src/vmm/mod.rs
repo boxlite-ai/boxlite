@@ -41,7 +41,10 @@ pub mod krun;
 ))]
 #[cfg_attr(
     not(test),
-    allow(dead_code, reason = "opt-in engine path pending shim adoption")
+    allow(
+        dead_code,
+        reason = "Native uses its own listener and libkrun takes over the process without a control"
+    )
 )]
 pub(crate) mod lifecycle;
 #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
@@ -355,6 +358,46 @@ pub struct Entrypoint {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    pub(super) fn instance_spec() -> InstanceSpec {
+        let box_id = crate::BoxIDMint::mint().to_string();
+        let home_dir = std::env::temp_dir().join(&box_id);
+        InstanceSpec {
+            engine: VmmKind::Libkrun,
+            box_id,
+            security: Default::default(),
+            nested_virtualization: false,
+            cpus: None,
+            memory_mib: None,
+            hotplug_mib: 0,
+            kernel: None,
+            fs_shares: Default::default(),
+            volume_access: Vec::new(),
+            block_devices: BlockDevices::new(),
+            guest_entrypoint: Entrypoint {
+                executable: "/init".into(),
+                args: Vec::new(),
+                env: Vec::new(),
+            },
+            transport: boxlite_shared::BoxTransport::unix(home_dir.join("guest.sock")),
+            ready_transport: boxlite_shared::BoxTransport::unix(home_dir.join("ready.sock")),
+            guest_rootfs: GuestRootfs {
+                path: home_dir.join("rootfs"),
+                strategy: crate::rootfs::guest::Strategy::Direct,
+                kernel: None,
+                initrd: None,
+                env: Vec::new(),
+            },
+            network_backend_spec: None,
+            network_backend_endpoint: None,
+            disable_network: true,
+            console_output: None,
+            exit_file: home_dir.join("exit.json"),
+            home_dir,
+            detach: true,
+            checkpoint_restore: None,
+        }
+    }
 
     #[test]
     fn test_disk_format_as_str() {

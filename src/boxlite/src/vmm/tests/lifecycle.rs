@@ -12,12 +12,7 @@ const ENGINE: VmmKind = if NATIVE {
 };
 
 fn spec() -> InstanceSpec {
-    let mut spec: InstanceSpec = serde_json::from_str(include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../tests/fixtures/outbound/bootstrap-v1.json"
-    )))
-    .unwrap();
-    spec.box_id = crate::BoxIDMint::mint().to_string();
+    let mut spec = crate::vmm::tests::instance_spec();
     spec.engine = ENGINE;
     if NATIVE {
         spec.nested_virtualization = true;
@@ -238,8 +233,9 @@ fn retained_context_cannot_register_after_exit() {
     assert!(matches!(stop.stop(), Err(VmmError::Unavailable(_))));
 }
 
+#[cfg(not(feature = "krun"))]
 #[test]
-fn production_registry_has_no_libkrun_factory() {
+fn production_registry_has_no_libkrun_without_feature() {
     let mut input = spec();
     input.engine = VmmKind::Libkrun;
     assert!(matches!(

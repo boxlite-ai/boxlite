@@ -38,9 +38,7 @@ use crate::portal::GuestSession;
 use crate::runtime::layout::BoxFilesystemLayout;
 use crate::runtime::rt_impl::SharedRuntimeImpl;
 use crate::runtime::types::BoxStatus;
-use crate::vmm::controller::SharedVmmHandler;
-#[cfg(test)]
-use crate::vmm::controller::VmmHandler;
+use crate::vmm::controller::{SharedVmmHandler, VmmHandler};
 use crate::{BoxID, BoxInfo};
 
 #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
@@ -948,21 +946,28 @@ impl BoxImpl {
         } else if should_attach && let Ok(live) = self.ensure_booted_locked(false, None).await {
             // Recovered boxes lazy-attach here via vmm_attach (now
             // ProcessIdentity-gated). Live boxes hit the cached LiveState.
-            // Either way the teardown is identical:
-            let guest_shutdown = async {
-                if let Ok(mut guest) = live.guest_session.guest().await {
-                    let _ = guest.shutdown().await;
+            let vm = live
+                .handler
+                .lock()
+                .ok()
+                .and_then(|handler| handler.vm_handle());
+            if vm.as_ref().is_none_or(VmmHandler::is_running) {
+                let guest_shutdown = async {
+                    if let Ok(mut guest) = live.guest_session.guest().await {
+                        let _ = guest.shutdown().await;
+                    }
+                };
+                if tokio::time::timeout(Duration::from_secs(10), guest_shutdown)
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!(box_id = %self.config.id, "Guest shutdown timed out after 10s");
                 }
-            };
-            if tokio::time::timeout(Duration::from_secs(10), guest_shutdown)
-                .await
-                .is_err()
-            {
-                tracing::warn!(box_id = %self.config.id, "Guest shutdown timed out after 10s");
             }
-
-            // Stop handler
-            if let Ok(mut handler) = live.handler.lock() {
+            if let Some(vm) = vm {
+                vm.stop().await?;
+                stopped_by_handler = true;
+            } else if let Ok(mut handler) = live.handler.lock() {
                 handler.stop()?;
                 stopped_by_handler = true;
             }
