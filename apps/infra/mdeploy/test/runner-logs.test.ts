@@ -33,6 +33,24 @@ test('the installed reader scopes its inputs, isolates state and marks every OTL
   assert.match(enforce, /--feature-gates=\+stanza.synchronousLogEmitter/)
 })
 
+test('disabling diagnostics stops only the reader and leaves an inactive host alone', () => {
+  const { validate, enforce } = runnerLogPolicy(false)
+  const run = (script: string, active: boolean) => spawnSync('/bin/bash', ['-c', `
+    systemctl() {
+      case "$1" in
+        is-active|is-enabled) return ${active ? 0 : 1} ;;
+        *) echo "$*" ;;
+      esac
+    }
+    ${script}`], { env: { PATH: '/nonexistent' }, encoding: 'utf8' })
+  assert.equal(run(validate, false).status, 100)
+  assert.equal(run(validate, true).status, 101)
+  const stopped = run(enforce, true)
+  assert.equal(stopped.status, 100)
+  assert.equal(stopped.stdout.trim(), 'disable --now boxlite-runner-logs')
+  assert.equal(stopped.stderr, '')
+})
+
 test('the reader marker selects only the internal ClickHouse exporter', () => {
   const yaml = (name: string) =>
     load(readFileSync(new URL('../../../otel-collector/' + name, import.meta.url), 'utf8')) as any

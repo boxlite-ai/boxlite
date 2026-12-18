@@ -52,8 +52,21 @@ Sources: [ClickHouse provider](../../mdeploy/stack/providers/gcp/clickhouse.ts),
 
 ## Runtime and shim diagnostics
 
-GCP stages with ClickHouse enabled install `boxlite-runner-logs.service` after Runner startup.
-OS Config reconciles existing hosts and disables the service when the stage disables ClickHouse.
+Runtime and shim collection is off by default. Set `RUNNER_INTERNAL_LOGS_ENABLED=true`
+in the stage's `runner` environment group and deploy the Runner policies. Only
+the exact value `true` with an active ClickHouse writer enables the GCP reader.
+The stage name has no effect. From `apps/infra`, for example:
+
+```sh
+npm run mstage env set -- --stage dev RUNNER_INTERNAL_LOGS_ENABLED=true
+```
+
+New hosts install `boxlite-runner-logs.service` after Runner startup. Set the
+flag to `false` and redeploy to stop and disable that service through OS Config.
+This stops file collection, gvproxy field extraction and forwarding from the
+reader. Runner SDK logging, local log writers, central routing and tables stay
+in place. The binary, offsets and disk queue remain on the host. In-flight
+requests can still arrive and pending data can be sent after re-enabling.
 The installer verifies the pinned Linux amd64 Collector archive. Allow HTTPS access to GitHub
 release downloads. Check `systemctl status boxlite-runner-logs` and
 `journalctl -u boxlite-runner-logs` independently of the Runner.

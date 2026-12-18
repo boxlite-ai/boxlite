@@ -572,8 +572,9 @@ export const deployStack = ({
     secrets: inputs.proxySecrets,
   })
 
+  const { RUNNER_INTERNAL_LOGS_ENABLED, ...runnerSettings } = inputs.runnerEnvironment
   const runnerEnvironment: Record<string, $util.Input<string>> = {
-    ...inputs.runnerEnvironment,
+    ...runnerSettings,
     OTEL_EXPORTER_OTLP_ENDPOINT: collector.otlpUrl,
   }
   // OS Config publishes the fetch URL and enrolled host identity together.
@@ -620,7 +621,7 @@ export const deployStack = ({
     binary: inputs.runnerBinary,
     apiUrl: api.address,
     otlpUrl: collector.otlpUrl,
-    internalLogs: clickhouse.active,
+    internalLogs: clickhouse.active && RUNNER_INTERNAL_LOGS_ENABLED === 'true',
     registryProxyHost,
     checkpointBucket: storage.checkpoints.active ? storage.checkpoints.bucket : null,
     environment: runnerEnvironment,
