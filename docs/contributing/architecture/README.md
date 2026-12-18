@@ -138,6 +138,37 @@ the carrier writes `.claimed_by` atomically (`create_new` + `0o600` `.claimed_by
   overwrite it; if stopping a live carrier shim for a committed box fails, `reap_warm_vms()`
   returns an error to prevent `recover_boxes()` from deleting the active DB row.
 
+**Warm pool scheduling, spec keys, and transparent fallback:**
+
+When `RuntimeImpl::warm_pool` is configured, `WarmPoolManager` (`src/boxlite/src/runtime/warm_pool.rs`)
+maintains per-spec FIFO queues of Stage 1 idle carriers keyed by `WarmVmSpecKey`
+(`base_disk_digest`, `manifest_digest`, integer `cpus` / `memory_mib` / `disk_size_gb`,
+canonicalized `inbound_network`, `engine`, `privileged`, and canonicalized `capabilities`):
+
+- **Lazy background warming & eviction**: `RuntimeImpl::initialize_with_warm_pool` never spawns
+  Tokio tasks synchronously. Replenishment and the periodic TTL/health-probe reaper start lazily on
+  the first async pool operation, bounded by `max_concurrent_warms` (semaphore), `max_total_size`
+  (cross-bucket LRU eviction of idle carriers), and per-bucket exponential backoff (`1s * 2^min(n, 6)`,
+  capped at `60s`, without incrementing `boxes_failed`). Background warming pins the image by
+  `manifest_digest` so tag drift cannot mix specs.
+- **Admission & 100% transparent fallback (`BoxImpl::init_live_state`)**: `check_warm_pool_eligibility`
+  bypasses the pool with zero metric increment when the pool is disabled or when reattaching to a
+  `Running` box. Non-`Configured` states (`Stopped`/`Failed`), `detach`, `RootfsPath`/`Checkpoint`,
+  `volumes`/`mounts`/Native declared mounts, `secrets`, `NetworkSpec::Disabled`, unavailable
+  `network_factory`, invalid or `>64 KiB` outbound policies, unsettled `outbound_control`,
+  invalid/fractional `cpus`, and non-default `advanced.{security, kernel, isolate_mounts,
+  nested_virtualization, network_rate_limit}` increment `warm_pool_fallbacks` and fall back to cold
+  `BoxBuilder::build`. Locally uncached images (`ImageManager::get_cached` returns `None`) or empty
+  / failed-probe pools increment `warm_pool_misses` and fall back to cold boot (triggering
+  background replenishment when the image is cached).
+- **Claim handoff & parallel shutdown draining**: On a healthy `try_claim` hit, `BoxImpl` calls
+  `carrier.mark_claimed(&box_id)` before recording `warm_pool_hits` and running
+  `BoxBuilder::finish_stage2`; a `mark_claimed` error destroys the carrier, increments
+  `warm_pool_evictions`, and falls back to cold boot, whereas a `Stage2Failure` destroys the
+  carrier, marks the box `Failed`, and propagates the error without returning the VM to the pool.
+  `RuntimeImpl::shutdown` drains the warm pool in parallel before the empty-boxes early return, and
+  `RuntimeImpl::shutdown_sync` drains idempotently via `std::thread::scope` without Tokio.
+
 Custom kernels are an [RC feature](../../guides/custom-kernel.md). They are
 prepared by the initialization pipeline, not by the VMM controller. The pipeline
 copies the kernel and optional initramfs into an immutable per-box generation,

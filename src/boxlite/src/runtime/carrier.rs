@@ -12,7 +12,6 @@ pub(crate) const CLAIMED_BY_FILE: &str = ".claimed_by";
 pub(crate) const CLAIMED_BY_TMP_FILE: &str = ".claimed_by.tmp";
 
 /// Mint a warm VM carrier ID (`wm_` + 12-char Base62, 15 ASCII bytes).
-#[allow(dead_code, reason = "used by M3 warm pool")]
 pub(crate) fn mint_warm_vm_id() -> BoxID {
     BoxID::parse(&format!("wm_{}", BoxIDMint::mint()))
         .expect("wm_ prefix + Base62 is always a valid BoxID")
@@ -48,7 +47,6 @@ impl VmCarrier {
         self.claimed_by.as_ref()
     }
 
-    #[allow(dead_code, reason = "used by M3 warm pool")]
     pub(crate) fn claimed_by_path(&self) -> PathBuf {
         self.layout.root().join(CLAIMED_BY_FILE)
     }
@@ -59,7 +57,6 @@ impl VmCarrier {
     }
 
     /// Atomically bind this carrier to `box_id` via `.claimed_by` (`0o600`).
-    #[allow(dead_code, reason = "used by M3 warm pool")]
     pub(crate) fn mark_claimed(&mut self, box_id: &BoxID) -> BoxliteResult<()> {
         let claimed_path = self.claimed_by_path();
         if self.claimed_by.is_some() || fs::symlink_metadata(&claimed_path).is_ok() {

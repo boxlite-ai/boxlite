@@ -19,12 +19,54 @@ pub struct RuntimeMetricsStorage {
     pub(crate) total_commands: Arc<AtomicU64>,
     /// Total command execution errors across all boxes
     pub(crate) total_exec_errors: Arc<AtomicU64>,
+    /// Total warm pool hits (claimed warm VM admitted to Stage 2)
+    #[allow(dead_code, reason = "exposed in M4 RuntimeMetrics")]
+    pub(crate) warm_pool_hits: Arc<AtomicU64>,
+    /// Total warm pool misses (eligible box fell back to cold boot due to empty/unhealthy pool)
+    #[allow(dead_code, reason = "exposed in M4 RuntimeMetrics")]
+    pub(crate) warm_pool_misses: Arc<AtomicU64>,
+    /// Total warm pool fallbacks (ineligible box bypassed warm pool)
+    #[allow(dead_code, reason = "exposed in M4 RuntimeMetrics")]
+    pub(crate) warm_pool_fallbacks: Arc<AtomicU64>,
+    /// Current number of idle warm VMs in the pool
+    #[allow(dead_code, reason = "exposed in M4 RuntimeMetrics")]
+    pub(crate) warm_pool_size: Arc<AtomicU64>,
+    /// Total warm VMs evicted (LRU, TTL, health check failure, or drain)
+    #[allow(dead_code, reason = "exposed in M4 RuntimeMetrics")]
+    pub(crate) warm_pool_evictions: Arc<AtomicU64>,
 }
 
 impl RuntimeMetricsStorage {
     /// Create new runtime metrics storage.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    #[allow(dead_code, reason = "used by warm pool admission in S3B")]
+    pub(crate) fn record_warm_pool_hit(&self) {
+        self.warm_pool_hits.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[allow(dead_code, reason = "used by warm pool manager in S3B")]
+    pub(crate) fn record_warm_pool_miss(&self) {
+        self.warm_pool_misses.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[allow(dead_code, reason = "used by warm pool admission in S3B")]
+    pub(crate) fn record_warm_pool_fallback(&self) {
+        self.warm_pool_fallbacks.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[allow(dead_code, reason = "used by warm pool manager in S3B")]
+    pub(crate) fn set_warm_pool_size(&self, size: u64) {
+        self.warm_pool_size.store(size, Ordering::Relaxed);
+    }
+
+    #[allow(dead_code, reason = "used by warm pool manager in S3B")]
+    pub(crate) fn record_warm_pool_evictions(&self, count: u64) {
+        if count > 0 {
+            self.warm_pool_evictions.fetch_add(count, Ordering::Relaxed);
+        }
     }
 }
 
@@ -151,5 +193,28 @@ mod tests {
 
         storage.boxes_stopped.fetch_add(3, Ordering::Relaxed);
         assert_eq!(metrics.boxes_stopped_total(), 3);
+    }
+
+    #[test]
+    fn test_warm_pool_storage_counters() {
+        let storage = RuntimeMetricsStorage::new();
+
+        assert_eq!(storage.warm_pool_hits.load(Ordering::Relaxed), 0);
+        assert_eq!(storage.warm_pool_misses.load(Ordering::Relaxed), 0);
+        assert_eq!(storage.warm_pool_fallbacks.load(Ordering::Relaxed), 0);
+        assert_eq!(storage.warm_pool_size.load(Ordering::Relaxed), 0);
+        assert_eq!(storage.warm_pool_evictions.load(Ordering::Relaxed), 0);
+
+        storage.record_warm_pool_hit();
+        storage.record_warm_pool_miss();
+        storage.record_warm_pool_fallback();
+        storage.set_warm_pool_size(3);
+        storage.record_warm_pool_evictions(2);
+
+        assert_eq!(storage.warm_pool_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(storage.warm_pool_misses.load(Ordering::Relaxed), 1);
+        assert_eq!(storage.warm_pool_fallbacks.load(Ordering::Relaxed), 1);
+        assert_eq!(storage.warm_pool_size.load(Ordering::Relaxed), 3);
+        assert_eq!(storage.warm_pool_evictions.load(Ordering::Relaxed), 2);
     }
 }

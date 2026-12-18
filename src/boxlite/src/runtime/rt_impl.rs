@@ -13,6 +13,7 @@ use crate::runtime::lock::RuntimeLock;
 use crate::runtime::options::{BoxArchive, BoxOptions, BoxliteOptions};
 use crate::runtime::signal_handler::timeout_to_duration;
 use crate::runtime::types::{BoxInfo, BoxState, BoxStatus, ContainerID};
+use crate::runtime::warm_pool::{WarmPoolConfig, WarmPoolManager};
 use crate::vmm::controller::{ShimHandler, VmmHandler};
 use boxlite_shared::{BoxliteError, BoxliteResult};
 use chrono::Utc;
@@ -167,6 +168,9 @@ pub struct RuntimeImpl {
     /// no call site names a concrete backend — see [`crate::net::NetworkBackendFactory`].
     pub(crate) network_factory: Arc<dyn crate::net::NetworkBackendFactory>,
 
+    /// Optional warm VM pool manager for two-stage boot acceleration.
+    pub(crate) warm_pool: Option<Arc<WarmPoolManager>>,
+
     /// Runtime filesystem lock (held for lifetime). Prevent from multiple process run on same
     /// BOXLITE_HOME directory
     pub(crate) _runtime_lock: RuntimeLock,
@@ -272,9 +276,30 @@ impl RuntimeImpl {
         Self::initialize(options, experimental_features)
     }
 
+    /// Build a test runtime with an attached `WarmPoolManager`.
+    #[cfg(test)]
+    pub(crate) fn new_for_test_with_warm_pool(
+        options: BoxliteOptions,
+        warm_pool: WarmPoolConfig,
+    ) -> BoxliteResult<SharedRuntimeImpl> {
+        Self::initialize_with_warm_pool(options, ExperimentalFeatures::default(), Some(warm_pool))
+    }
+
     pub(super) fn initialize(
         options: BoxliteOptions,
         experimental_features: ExperimentalFeatures,
+    ) -> BoxliteResult<SharedRuntimeImpl> {
+        Self::initialize_with_warm_pool(options, experimental_features, None)
+    }
+
+    /// Initialize a runtime with an optional internal [`WarmPoolConfig`].
+    ///
+    /// Never spawns Tokio tasks synchronously; background warming and the
+    /// TTL/health reaper start lazily on the first async pool operation.
+    pub(crate) fn initialize_with_warm_pool(
+        options: BoxliteOptions,
+        experimental_features: ExperimentalFeatures,
+        warm_pool_config: Option<WarmPoolConfig>,
     ) -> BoxliteResult<SharedRuntimeImpl> {
         // Validate Early: Check preconditions before expensive work
         if !options.home_dir.is_absolute() {
@@ -283,9 +308,12 @@ impl RuntimeImpl {
                 options.home_dir.display()
             )));
         }
-        // Before the home exists, so a bad proxy leaves nothing behind.
+        // Before the home exists, so a bad proxy or warm-pool config leaves nothing behind.
         if let Some(proxy) = &options.image_registry_proxy {
             crate::images::image_registry_proxy::validate(proxy)?;
+        }
+        if let Some(pool_config) = &warm_pool_config {
+            pool_config.validate()?;
         }
 
         // Configure bind mount support based on platform
@@ -400,32 +428,46 @@ impl RuntimeImpl {
         );
         let guest_rootfs_mgr = GuestRootfsManager::new(base_disk_mgr.clone(), layout.temp_dir());
 
-        let inner = Arc::new(Self {
-            sync_state: RwLock::new(SynchronizedState {
-                active_boxes_by_id: HashMap::new(),
-                active_boxes_by_name: HashMap::new(),
-                box_exec_tokens: HashMap::new(),
-                removal_epoch: 0,
-                recent_removals: VecDeque::new(),
-            }),
-            watchers: Default::default(),
-            box_manager,
-            local_volume_store,
-            image_manager,
-            layout,
-            image_disk_mgr,
-            guest_rootfs_mgr,
-            guest_rootfs: Arc::new(OnceCell::new()),
-            runtime_metrics: RuntimeMetricsStorage::new(),
-            experimental_features,
-            base_disk_mgr,
-            snapshot_mgr,
-            lock_manager,
-            disk_lock_manager,
-            sync_cleanup_pending: AtomicBool::new(false),
-            network_factory: crate::net::default_factory(),
-            _runtime_lock: runtime_lock,
-            shutdown_token: CancellationToken::new(),
+        let runtime_metrics = RuntimeMetricsStorage::new();
+        let shutdown_token = CancellationToken::new();
+        let inner = Arc::new_cyclic(|weak| {
+            let warm_pool = warm_pool_config.map(|config| {
+                WarmPoolManager::new(
+                    config,
+                    weak.clone(),
+                    runtime_metrics.clone(),
+                    &shutdown_token,
+                )
+                .expect("warm_pool_config validated before runtime construction")
+            });
+            Self {
+                sync_state: RwLock::new(SynchronizedState {
+                    active_boxes_by_id: HashMap::new(),
+                    active_boxes_by_name: HashMap::new(),
+                    box_exec_tokens: HashMap::new(),
+                    removal_epoch: 0,
+                    recent_removals: VecDeque::new(),
+                }),
+                watchers: Default::default(),
+                box_manager,
+                local_volume_store,
+                image_manager,
+                layout,
+                image_disk_mgr,
+                guest_rootfs_mgr,
+                guest_rootfs: Arc::new(OnceCell::new()),
+                runtime_metrics,
+                experimental_features,
+                base_disk_mgr,
+                snapshot_mgr,
+                lock_manager,
+                disk_lock_manager,
+                sync_cleanup_pending: AtomicBool::new(false),
+                network_factory: crate::net::default_factory(),
+                warm_pool,
+                _runtime_lock: runtime_lock,
+                shutdown_token,
+            }
         });
 
         tracing::debug!("initialized runtime");
@@ -997,6 +1039,16 @@ impl RuntimeImpl {
         self.shutdown_token.cancel();
         self.watchers.reap_pending_exits();
 
+        // Convert timeout to duration before draining warm pool and active boxes.
+        let timeout_duration = timeout_to_duration(timeout);
+
+        // Drain warm pool carriers before the empty-boxes early return so idle
+        // warm VMs are always cleaned up even when no boxes are active.
+        if let Some(pool) = &self.warm_pool {
+            self.sync_cleanup_pending.store(true, Ordering::Release);
+            pool.drain(timeout_duration).await;
+        }
+
         // Collect all active non-detached boxes
         let active_boxes: Vec<SharedBoxImpl> = {
             let sync = self.sync_state.read().unwrap();
@@ -1008,14 +1060,12 @@ impl RuntimeImpl {
         };
 
         if active_boxes.is_empty() {
+            self.sync_cleanup_pending.store(false, Ordering::Release);
             tracing::info!("No active boxes to shutdown");
             return Ok(());
         }
 
         tracing::info!(count = active_boxes.len(), "Stopping active boxes");
-
-        // Convert timeout to duration
-        let timeout_duration = timeout_to_duration(timeout);
 
         // Stop all boxes concurrently
         let stop_futures = active_boxes.iter().map(|box_impl| {
@@ -1074,6 +1124,10 @@ impl RuntimeImpl {
     ///
     /// Detached boxes are skipped (same contract as async `shutdown()`).
     pub(crate) fn shutdown_sync(&self) {
+        // Idempotent parallel warm-pool drain (pure std::thread::scope, no Tokio).
+        if let Some(pool) = &self.warm_pool {
+            pool.drain_sync();
+        }
         if self.shutdown_token.is_cancelled() && !self.sync_cleanup_pending.load(Ordering::Acquire)
         {
             return;
@@ -5328,6 +5382,241 @@ mod tests {
 
         let _ = child_fail.kill();
         let _ = child_fail.wait();
+    }
+
+    #[tokio::test]
+    async fn shutdown_drains_warm_pool_even_with_no_active_boxes() {
+        let temp_dir = TempDir::new_in("/tmp").expect("create temp dir");
+        let runtime = RuntimeImpl::new_for_test_with_warm_pool(
+            BoxliteOptions {
+                home_dir: temp_dir.path().to_path_buf(),
+                image_registries: vec![],
+                ..Default::default()
+            },
+            WarmPoolConfig::default(),
+        )
+        .expect("create runtime with warm pool");
+
+        let pool = runtime.warm_pool.as_ref().expect("warm pool attached");
+        assert!(!pool.is_drained());
+        assert!(!pool.is_shutting_down());
+
+        runtime.shutdown(Some(2)).await.expect("shutdown succeeds");
+
+        assert!(pool.is_drained());
+        assert!(pool.is_shutting_down());
+        assert!(pool.is_cancelled());
+        assert_eq!(
+            runtime
+                .runtime_metrics
+                .warm_pool_size
+                .load(Ordering::Relaxed),
+            0
+        );
+    }
+
+    #[test]
+    fn shutdown_sync_drains_warm_pool_without_tokio_runtime() {
+        let temp_dir = TempDir::new_in("/tmp").expect("create temp dir");
+        let runtime = RuntimeImpl::new_for_test_with_warm_pool(
+            BoxliteOptions {
+                home_dir: temp_dir.path().to_path_buf(),
+                image_registries: vec![],
+                ..Default::default()
+            },
+            WarmPoolConfig::default(),
+        )
+        .expect("initialize_with_warm_pool must not require Tokio");
+
+        let pool = runtime.warm_pool.as_ref().expect("warm pool attached");
+        assert!(!pool.is_drained());
+
+        runtime.shutdown_sync();
+
+        assert!(pool.is_drained());
+        assert!(pool.is_shutting_down());
+        assert!(pool.is_cancelled());
+        assert_eq!(
+            runtime
+                .runtime_metrics
+                .warm_pool_size
+                .load(Ordering::Relaxed),
+            0
+        );
+    }
+
+    #[test]
+    fn initialize_with_invalid_warm_pool_config_fails_early() {
+        let temp_dir = TempDir::new_in("/tmp").expect("create temp dir");
+        let home_dir = temp_dir.path().join("never-created");
+        let err = RuntimeImpl::new_for_test_with_warm_pool(
+            BoxliteOptions {
+                home_dir: home_dir.clone(),
+                image_registries: vec![],
+                ..Default::default()
+            },
+            WarmPoolConfig {
+                target_size: 0,
+                ..WarmPoolConfig::default()
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("target_size"));
+        assert!(!home_dir.exists());
+    }
+
+    #[test]
+    fn drop_runtime_with_idle_warm_vm_has_no_arc_cycle_and_drains_carrier() {
+        use crate::disk::{Disk, DiskFormat};
+        use crate::images::ContainerImageConfig;
+        use crate::litebox::WarmVm;
+        use crate::metrics::BoxMetricsStorage;
+        use crate::net::{NetworkBackendConfig, OutboundRevision};
+        use crate::portal::GuestSession;
+        use crate::portal::interfaces::ContainerRootfsInitConfig;
+        use crate::runtime::carrier::{VmCarrier, mint_warm_vm_id};
+        use crate::runtime::options::NetworkSpec;
+        use crate::runtime::warm_pool::{
+            CanonicalNetworkSpec, HwProfile, WarmVmSpecKey, WarmVmTemplate,
+        };
+        use crate::vmm::VmmKind;
+        use crate::vmm::controller::VmmMetrics;
+        use crate::volumes::GuestVolumeManager;
+
+        struct StopFlagHandler {
+            stopped: Arc<AtomicBool>,
+        }
+
+        impl VmmHandler for StopFlagHandler {
+            fn stop(&mut self) -> BoxliteResult<()> {
+                self.stopped.store(true, Ordering::Release);
+                Ok(())
+            }
+            fn metrics(&self) -> BoxliteResult<VmmMetrics> {
+                Ok(VmmMetrics::default())
+            }
+            fn is_running(&self) -> bool {
+                !self.stopped.load(Ordering::Acquire)
+            }
+            fn pid(&self) -> u32 {
+                4242
+            }
+        }
+
+        let temp_dir = TempDir::new_in("/tmp").expect("create temp dir");
+        let runtime = RuntimeImpl::new_for_test_with_warm_pool(
+            BoxliteOptions {
+                home_dir: temp_dir.path().to_path_buf(),
+                image_registries: vec![],
+                ..Default::default()
+            },
+            WarmPoolConfig::default(),
+        )
+        .expect("create runtime with warm pool");
+
+        let vm_id = mint_warm_vm_id();
+        runtime.layout.ensure_warm_vms_dir().unwrap();
+        let carrier_layout = runtime.layout.warm_vm_layout(vm_id.as_str());
+        carrier_layout.prepare().expect("prepare carrier layout");
+        assert!(carrier_layout.root().exists());
+
+        let stopped = Arc::new(AtomicBool::new(false));
+        let mut guard = WarmVm::new_guard_for_test(vm_id.clone());
+        guard.set_layout(carrier_layout.clone());
+        guard.set_handler(Box::new(StopFlagHandler {
+            stopped: Arc::clone(&stopped),
+        }));
+
+        let network = runtime
+            .network_factory
+            .create(&NetworkBackendConfig {
+                outbound_disabled: true,
+                socket_path: carrier_layout.net_backend_socket_path(),
+                allow_net: Vec::new(),
+                secrets: Vec::new(),
+                ca_dir: carrier_layout.ca_dir(),
+                rate_limit: Default::default(),
+            })
+            .expect("default network backend");
+
+        let warm_vm = WarmVm {
+            carrier: VmCarrier::new(vm_id, carrier_layout.clone()),
+            guard,
+            guest_session: GuestSession::new(boxlite_shared::BoxTransport::unix(
+                carrier_layout.root().join("guest.sock"),
+            )),
+            network,
+            stage1_outbound_revision: OutboundRevision::fresh(),
+            base_image_config: ContainerImageConfig::default(),
+            resolved_image: None,
+            container_disk: Disk::new(carrier_layout.disk_path(), DiskFormat::Qcow2, true),
+            guest_disk: None,
+            volume_mgr: GuestVolumeManager::new(),
+            rootfs_init: ContainerRootfsInitConfig::DiskImage {
+                device: "/dev/vdb".into(),
+                need_format: false,
+                need_resize: false,
+            },
+            ca_cert_pem: None,
+            #[cfg(target_os = "linux")]
+            bind_mount: None,
+            created_at: std::time::Instant::now(),
+            stage1_metrics: BoxMetricsStorage::new(),
+        };
+
+        let key = WarmVmSpecKey {
+            base_disk_digest: "sha256:base".into(),
+            manifest_digest: "sha256:manifest".into(),
+            hw_profile: HwProfile {
+                cpus: 1,
+                memory_mib: 1024,
+                disk_size_gb: None,
+            },
+            inbound_network: CanonicalNetworkSpec::Disabled,
+            engine: VmmKind::default(),
+            privileged: false,
+            capabilities: None,
+        };
+        let template = WarmVmTemplate {
+            pinned_image_ref: "alpine@sha256:manifest".into(),
+            hw_profile: key.hw_profile,
+            inbound_network: NetworkSpec::Disabled,
+            engine: key.engine,
+            privileged: false,
+            capabilities: None,
+        };
+
+        let pool = runtime.warm_pool.as_ref().expect("warm pool attached");
+        pool.insert_idle_for_test(key, template, warm_vm);
+        assert_eq!(
+            runtime
+                .runtime_metrics
+                .warm_pool_size
+                .load(Ordering::Relaxed),
+            1
+        );
+
+        let weak_runtime = Arc::downgrade(&runtime);
+        let metrics = runtime.runtime_metrics.clone();
+
+        // Dropping the last strong RuntimeImpl handle without calling shutdown()
+        // must drop RuntimeImpl (no Arc cycle) and run shutdown_sync() -> drain_sync().
+        drop(runtime);
+
+        assert!(
+            weak_runtime.upgrade().is_none(),
+            "RuntimeImpl leaked due to an Arc cycle with idle WarmVm"
+        );
+        assert!(
+            stopped.load(Ordering::Acquire),
+            "drain_sync() must stop the idle WarmVm handler on RuntimeImpl Drop"
+        );
+        assert!(
+            !carrier_layout.root().exists(),
+            "idle WarmVm carrier directory must be cleaned up on RuntimeImpl Drop"
+        );
+        assert_eq!(metrics.warm_pool_size.load(Ordering::Relaxed), 0);
+        assert_eq!(metrics.warm_pool_evictions.load(Ordering::Relaxed), 1);
     }
 }
 

@@ -15,6 +15,7 @@ pub mod registries;
 pub(crate) mod signal_handler;
 pub mod types;
 pub mod volumes;
+pub(crate) mod warm_pool;
 
 mod core;
 #[cfg(feature = "embedded-runtime")]

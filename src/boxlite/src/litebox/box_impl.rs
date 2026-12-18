@@ -1642,7 +1642,8 @@ impl BoxImpl {
         }
     }
 
-    /// Initialize LiveState via BoxBuilder.
+    /// Initialize LiveState via the warm pool (when eligible and available) or
+    /// cold boot via `BoxBuilder`.
     ///
     /// BoxBuilder handles all status types with different execution plans:
     /// - Configured: full pipeline (filesystem, rootfs, spawn, connect, init)
@@ -1680,16 +1681,24 @@ impl BoxImpl {
         state.outbound_policy = persisted.outbound_policy;
         let mut config = self.config.clone();
         config.options.disk_size_gb = persisted.disk_size_gb.or(config.options.disk_size_gb);
-        let builder = BoxBuilder::new(
-            Arc::clone(&self.runtime),
-            config,
-            state,
-            Some(Arc::clone(&self.state)),
-        )?;
         let auto_start = start_container && !self.has_user_main_command();
-        let mut built = builder
-            .build(auto_start, self.bootstrap_shutdown_token())
-            .await?;
+
+        let mut built = if let Some(built) = self
+            .try_boot_from_warm_pool(&config, &state, auto_start)
+            .await?
+        {
+            built
+        } else {
+            let builder = BoxBuilder::new(
+                Arc::clone(&self.runtime),
+                config,
+                state,
+                Some(Arc::clone(&self.state)),
+            )?;
+            builder
+                .build(auto_start, self.bootstrap_shutdown_token())
+                .await?
+        };
         if let Some(revision) = built.outbound_revision.clone()
             && let Err(e) = self
                 .runtime
@@ -1705,6 +1714,158 @@ impl BoxImpl {
             return Err(e);
         }
         self.commit_built_box(built, adopting_running, is_first_start)
+    }
+
+    /// Attempt to satisfy a box boot from the runtime's warm VM pool.
+    ///
+    /// Returns `Ok(Some(built))` on a successful Stage 2 bind, `Ok(None)` on
+    /// any transparent bypass/fallback/miss (so the caller falls back to cold
+    /// `BoxBuilder::build`), or `Err(err)` if Stage 2 itself fails after the
+    /// carrier has already been claimed (the carrier is destroyed and the box
+    /// is marked `Failed` by `finish_stage2`).
+    async fn try_boot_from_warm_pool(
+        &self,
+        config: &BoxConfig,
+        state: &BoxState,
+        auto_start: bool,
+    ) -> BoxliteResult<Option<super::init::BuiltBox>> {
+        use super::{BoxBuilder, Stage2Input};
+        use crate::runtime::options::NetworkSpec;
+        use crate::runtime::warm_pool::{WarmVmSpecKey, WarmVmTemplate};
+
+        let Some(pool) = self.runtime.warm_pool.as_ref() else {
+            return Ok(None);
+        };
+        if state.status == BoxStatus::Running {
+            return Ok(None);
+        }
+
+        let has_declared_mounts = if config.engine_kind == crate::vmm::VmmKind::Native {
+            match self.runtime.box_manager.store().mounts(config.id.as_str()) {
+                Ok(declared) => !declared.declarations.is_empty() || !declared.files.is_empty(),
+                Err(_) => true,
+            }
+        } else {
+            false
+        };
+
+        let network_backend_available = if matches!(config.options.network, NetworkSpec::Disabled) {
+            false
+        } else {
+            let probe_config = crate::net::NetworkBackendConfig {
+                outbound_disabled: true,
+                socket_path: std::path::PathBuf::new(),
+                allow_net: Vec::new(),
+                secrets: Vec::new(),
+                ca_dir: std::path::PathBuf::new(),
+                rate_limit: config.options.advanced.network_rate_limit,
+            };
+            self.runtime.network_factory.create(&probe_config).is_some()
+        };
+
+        let outbound_control_unsettled = match self.runtime.box_manager.outbound_control(&config.id)
+        {
+            Ok(Some(ctrl)) => ctrl.pending.is_some() || !ctrl.earlier.is_empty(),
+            Ok(None) => false,
+            Err(_) => true,
+        };
+
+        let image_ref = match check_warm_pool_eligibility(
+            true,
+            state.status,
+            &config.options,
+            state.outbound_policy.as_ref(),
+            has_declared_mounts,
+            network_backend_available,
+            outbound_control_unsettled,
+        ) {
+            WarmPoolEligibility::Bypass => return Ok(None),
+            WarmPoolEligibility::Fallback(reason) => {
+                tracing::debug!(
+                    box_id = %config.id,
+                    reason,
+                    "Warm pool ineligible; falling back to cold boot"
+                );
+                self.runtime.runtime_metrics.record_warm_pool_fallback();
+                return Ok(None);
+            }
+            WarmPoolEligibility::Eligible { image_ref } => image_ref,
+        };
+
+        let cached_image = match self.runtime.image_manager.get_cached(&image_ref).await {
+            Ok(Some(image)) => image,
+            Ok(None) => {
+                tracing::debug!(
+                    box_id = %config.id,
+                    image_ref = %image_ref,
+                    "Image not cached locally; counting warm pool miss and falling back to cold boot"
+                );
+                self.runtime.runtime_metrics.record_warm_pool_miss();
+                return Ok(None);
+            }
+            Err(err) => {
+                tracing::warn!(
+                    box_id = %config.id,
+                    image_ref = %image_ref,
+                    error = %err,
+                    "Local image cache lookup failed; falling back to cold boot"
+                );
+                self.runtime.runtime_metrics.record_warm_pool_fallback();
+                return Ok(None);
+            }
+        };
+
+        let key = match WarmVmSpecKey::from_options(
+            &config.options,
+            &cached_image,
+            config.options.disk_size_gb,
+        ) {
+            Ok(key) => key,
+            Err(err) => {
+                tracing::debug!(
+                    box_id = %config.id,
+                    error = %err,
+                    "Failed to build warm VM spec key; falling back to cold boot"
+                );
+                self.runtime.runtime_metrics.record_warm_pool_fallback();
+                return Ok(None);
+            }
+        };
+        let template = WarmVmTemplate::from_options(
+            &image_ref,
+            cached_image.manifest_digest(),
+            &config.options,
+            &key,
+        );
+
+        let Some(mut warm_vm) = pool.try_claim(&key, template).await else {
+            return Ok(None);
+        };
+
+        if let Err(err) = warm_vm.carrier.mark_claimed(&config.id) {
+            tracing::warn!(
+                box_id = %config.id,
+                vm_id = %warm_vm.carrier.vm_id(),
+                error = %err,
+                "Failed to mark warm VM carrier claimed; destroying carrier and falling back to cold boot"
+            );
+            self.runtime.runtime_metrics.record_warm_pool_evictions(1);
+            let _ = tokio::task::spawn_blocking(move || warm_vm.destroy()).await;
+            return Ok(None);
+        }
+        pool.record_hit();
+
+        let input = Stage2Input {
+            config: config.clone(),
+            outbound_policy: state.outbound_policy.clone(),
+            box_state: Some(Arc::clone(&self.state)),
+            auto_start,
+            shutdown_token: self.bootstrap_shutdown_token(),
+        };
+        match BoxBuilder::finish_stage2(Arc::clone(&self.runtime), warm_vm, input).await {
+            Ok(built) => Ok(Some(built)),
+            Err(failure) => Err(failure.error),
+        }
     }
 
     /// Persist a built box's PID and Running state, arm its watcher, and only
@@ -2312,6 +2473,128 @@ impl crate::runtime::backend::BoxNetworkBackend for BoxImpl {
             let network = network.clone();
             async move { BoxConnection::from_fd(network.tunnel(target).await?.into_owned_fd()?) }
         }))
+    }
+}
+
+/// Matches `outbound::GVPROXY_REPLACEMENT_BODY_LIMIT` (64 KiB) so warm-pool
+/// Stage 2 CAS outbound replacement never fails due to an oversized policy body.
+const WARM_POOL_OUTBOUND_BODY_LIMIT: usize = 64 * 1024;
+
+/// Outcome of evaluating whether a box boot is eligible for the warm VM pool.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum WarmPoolEligibility {
+    /// Warm pool is disabled or the box is reattaching to a `Running` VM:
+    /// bypass the pool without incrementing `warm_pool_fallbacks`.
+    Bypass,
+    /// Warm pool is enabled for a cold/restart boot, but an option or persisted
+    /// state is incompatible with Stage 2 binding: increment
+    /// `warm_pool_fallbacks` and fall back to cold boot.
+    Fallback(&'static str),
+    /// Eligible for warm-pool lookup and claim for `image_ref`.
+    Eligible { image_ref: String },
+}
+
+/// Pure admission predicate for `BoxImpl::try_boot_from_warm_pool`.
+///
+/// Every incompatible option, lifecycle state, network/outbound constraint, or
+/// advanced feature returns `Fallback` so the caller transparently falls back
+/// to the standard cold boot pipeline.
+pub(crate) fn check_warm_pool_eligibility(
+    warm_pool_enabled: bool,
+    status: BoxStatus,
+    options: &crate::runtime::options::BoxOptions,
+    outbound_policy: Option<&crate::runtime::options::OutboundNetworkConfig>,
+    has_declared_mounts: bool,
+    network_backend_available: bool,
+    outbound_control_unsettled: bool,
+) -> WarmPoolEligibility {
+    use crate::runtime::advanced_options::SecurityOptions;
+    use crate::runtime::options::{NetworkSpec, RootfsSpec};
+
+    if !warm_pool_enabled {
+        return WarmPoolEligibility::Bypass;
+    }
+    if status == BoxStatus::Running {
+        return WarmPoolEligibility::Bypass;
+    }
+    if status != BoxStatus::Configured {
+        return WarmPoolEligibility::Fallback("box status is not Configured");
+    }
+    if options.detach {
+        return WarmPoolEligibility::Fallback("detach is enabled");
+    }
+
+    let image_ref = match &options.rootfs {
+        RootfsSpec::Image(image_ref) => image_ref,
+        RootfsSpec::RootfsPath(_) => {
+            return WarmPoolEligibility::Fallback("rootfs is RootfsPath");
+        }
+        RootfsSpec::Checkpoint(_) => {
+            return WarmPoolEligibility::Fallback("rootfs is Checkpoint");
+        }
+    };
+
+    if !options.volumes.is_empty() {
+        return WarmPoolEligibility::Fallback("volumes are configured");
+    }
+    if !options.mounts.is_empty() {
+        return WarmPoolEligibility::Fallback("mounts are configured");
+    }
+    if has_declared_mounts {
+        return WarmPoolEligibility::Fallback("declared mounts are configured");
+    }
+    if !options.secrets.is_empty() {
+        return WarmPoolEligibility::Fallback("secrets are configured");
+    }
+
+    if matches!(options.network, NetworkSpec::Disabled) {
+        return WarmPoolEligibility::Fallback("network is disabled");
+    }
+    if !network_backend_available {
+        return WarmPoolEligibility::Fallback("network backend unavailable");
+    }
+
+    let target_policy = outbound_policy
+        .cloned()
+        .unwrap_or_else(|| (&options.network).into());
+    if target_policy.validate().is_err() {
+        return WarmPoolEligibility::Fallback("outbound policy validation failed");
+    }
+    if serde_json::to_vec(&target_policy)
+        .map_or(true, |bytes| bytes.len() > WARM_POOL_OUTBOUND_BODY_LIMIT)
+    {
+        return WarmPoolEligibility::Fallback("outbound policy exceeds 64 KiB body limit");
+    }
+    if outbound_control_unsettled {
+        return WarmPoolEligibility::Fallback("outbound control has unsettled records");
+    }
+
+    match options.cpu_count() {
+        Err(_) => return WarmPoolEligibility::Fallback("invalid cpu count"),
+        Ok(Some(cpu)) if cpu.is_fractional() => {
+            return WarmPoolEligibility::Fallback("fractional cpus");
+        }
+        Ok(_) => {}
+    }
+
+    if options.advanced.security != SecurityOptions::default() {
+        return WarmPoolEligibility::Fallback("custom security options");
+    }
+    if options.advanced.kernel.is_some() {
+        return WarmPoolEligibility::Fallback("custom kernel configured");
+    }
+    if options.advanced.isolate_mounts {
+        return WarmPoolEligibility::Fallback("isolate_mounts is enabled");
+    }
+    if options.advanced.nested_virtualization {
+        return WarmPoolEligibility::Fallback("nested_virtualization is enabled");
+    }
+    if !options.advanced.network_rate_limit.is_unlimited() {
+        return WarmPoolEligibility::Fallback("network_rate_limit is configured");
+    }
+
+    WarmPoolEligibility::Eligible {
+        image_ref: image_ref.clone(),
     }
 }
 
@@ -3959,6 +4242,711 @@ mod tests {
                 .is_some_and(|c| c.vm_id() == &vm_id)
         }));
         assert!(carrier_layout.disk_path().exists());
+    }
+
+    #[test]
+    fn warm_pool_eligibility_matrix_covers_all_bypass_and_fallback_branches() {
+        use crate::experimental::custom_kernel::{KernelFormat, KernelOptions};
+        use crate::runtime::advanced_options::{NetworkRateLimit, SecurityOptions};
+        use crate::runtime::options::{
+            MountSpec, MountType, NetworkMode, NetworkSpec, OutboundNetworkConfig, Secret,
+            VolumeSpec,
+        };
+
+        let base_options = || BoxOptions {
+            rootfs: RootfsSpec::Image("alpine:3.21".into()),
+            ..BoxOptions::default()
+        };
+
+        // Eligible baseline.
+        assert_eq!(
+            check_warm_pool_eligibility(
+                true,
+                BoxStatus::Configured,
+                &base_options(),
+                None,
+                false,
+                true,
+                false,
+            ),
+            WarmPoolEligibility::Eligible {
+                image_ref: "alpine:3.21".into()
+            }
+        );
+
+        // Eligible with valid persisted outbound policy within 64 KiB.
+        let valid_policy = OutboundNetworkConfig {
+            mode: NetworkMode::Enabled,
+            allow_net: vec!["example.com".into()],
+        };
+        assert_eq!(
+            check_warm_pool_eligibility(
+                true,
+                BoxStatus::Configured,
+                &base_options(),
+                Some(&valid_policy),
+                false,
+                true,
+                false,
+            ),
+            WarmPoolEligibility::Eligible {
+                image_ref: "alpine:3.21".into()
+            }
+        );
+
+        // 1) Pool disabled -> Bypass (never counts fallback).
+        assert_eq!(
+            check_warm_pool_eligibility(
+                false,
+                BoxStatus::Configured,
+                &base_options(),
+                None,
+                false,
+                true,
+                false,
+            ),
+            WarmPoolEligibility::Bypass
+        );
+
+        // 2) Running reattach -> Bypass (never counts fallback).
+        assert_eq!(
+            check_warm_pool_eligibility(
+                true,
+                BoxStatus::Running,
+                &base_options(),
+                None,
+                false,
+                true,
+                false,
+            ),
+            WarmPoolEligibility::Bypass
+        );
+
+        // 3) Stopped / Failed -> Fallback.
+        for status in [BoxStatus::Stopped, BoxStatus::Failed] {
+            assert_eq!(
+                check_warm_pool_eligibility(
+                    true,
+                    status,
+                    &base_options(),
+                    None,
+                    false,
+                    true,
+                    false
+                ),
+                WarmPoolEligibility::Fallback("box status is not Configured")
+            );
+        }
+
+        // 4) detach == true -> Fallback.
+        let mut opt = base_options();
+        opt.detach = true;
+        assert_eq!(
+            check_warm_pool_eligibility(
+                true,
+                BoxStatus::Configured,
+                &opt,
+                None,
+                false,
+                true,
+                false
+            ),
+            WarmPoolEligibility::Fallback("detach is enabled")
+        );
+
+        // 5) RootfsPath / Checkpoint -> Fallback.
+        for (rootfs, expected_reason) in [
+            (
+                RootfsSpec::RootfsPath("/tmp/rootfs".into()),
+                "rootfs is RootfsPath",
+            ),
+            (
+                RootfsSpec::Checkpoint("ckpt-1".into()),
+                "rootfs is Checkpoint",
+            ),
+        ] {
+            let mut opt = base_options();
+            opt.rootfs = rootfs;
+            assert_eq!(
+                check_warm_pool_eligibility(
+                    true,
+                    BoxStatus::Configured,
+                    &opt,
+                    None,
+                    false,
+                    true,
+                    false
+                ),
+                WarmPoolEligibility::Fallback(expected_reason)
+            );
+        }
+
+        // 6a) volumes non-empty -> Fallback.
+        let mut opt = base_options();
+        opt.volumes.push(VolumeSpec {
+            managed_volume: None,
+            cloud_volume: false,
+            host_path: "/tmp".into(),
+            guest_path: "/data".into(),
+            read_only: false,
+            sub_path: None,
+        });
+        assert_eq!(
+            check_warm_pool_eligibility(
+                true,
+                BoxStatus::Configured,
+                &opt,
+                None,
+                false,
+                true,
+                false
+            ),
+            WarmPoolEligibility::Fallback("volumes are configured")
+        );
+
+        // 6b) mounts non-empty -> Fallback.
+        let mut opt = base_options();
+        opt.mounts.push(MountSpec {
+            mount_type: MountType::Bind,
+            source: Some("/tmp".into()),
+            target: "/mnt/data".into(),
+            read_only: false,
+            sub_path: None,
+        });
+        assert_eq!(
+            check_warm_pool_eligibility(
+                true,
+                BoxStatus::Configured,
+                &opt,
+                None,
+                false,
+                true,
+                false
+            ),
+            WarmPoolEligibility::Fallback("mounts are configured")
+        );
+
+        // 6c) Native store.mounts(id) declared mounts non-empty -> Fallback.
+        assert_eq!(
+            check_warm_pool_eligibility(
+                true,
+                BoxStatus::Configured,
+                &base_options(),
+                None,
+                true,
+                true,
+                false
+            ),
+            WarmPoolEligibility::Fallback("declared mounts are configured")
+        );
+
+        // 7) secrets non-empty -> Fallback.
+        let mut opt = base_options();
+        opt.secrets.push(Secret {
+            name: "api_key".into(),
+            hosts: vec!["api.example.com".into()],
+            placeholder: "<SECRET>".into(),
+            value: "top-secret".into(),
+            headers: Default::default(),
+        });
+        assert_eq!(
+            check_warm_pool_eligibility(
+                true,
+                BoxStatus::Configured,
+                &opt,
+                None,
+                false,
+                true,
+                false
+            ),
+            WarmPoolEligibility::Fallback("secrets are configured")
+        );
+
+        // 8a) NetworkSpec::Disabled -> Fallback.
+        let mut opt = base_options();
+        opt.network = NetworkSpec::Disabled;
+        assert_eq!(
+            check_warm_pool_eligibility(
+                true,
+                BoxStatus::Configured,
+                &opt,
+                None,
+                false,
+                true,
+                false
+            ),
+            WarmPoolEligibility::Fallback("network is disabled")
+        );
+
+        // 8b) network_factory unavailable -> Fallback.
+        assert_eq!(
+            check_warm_pool_eligibility(
+                true,
+                BoxStatus::Configured,
+                &base_options(),
+                None,
+                false,
+                false,
+                false
+            ),
+            WarmPoolEligibility::Fallback("network backend unavailable")
+        );
+
+        // 9a) Invalid outbound policy -> Fallback.
+        let invalid_policy = OutboundNetworkConfig {
+            mode: NetworkMode::Enabled,
+            allow_net: vec!["".into()],
+        };
+        assert_eq!(
+            check_warm_pool_eligibility(
+                true,
+                BoxStatus::Configured,
+                &base_options(),
+                Some(&invalid_policy),
+                false,
+                true,
+                false
+            ),
+            WarmPoolEligibility::Fallback("outbound policy validation failed")
+        );
+
+        // 9b) Outbound policy serialized JSON > 64 KiB -> Fallback.
+        let oversized_rules: Vec<String> = (0..3000)
+            .map(|i| format!("host-{i:04}.very-long-subdomain.example.com"))
+            .collect();
+        let oversized_policy = OutboundNetworkConfig {
+            mode: NetworkMode::Enabled,
+            allow_net: oversized_rules,
+        };
+        assert!(
+            serde_json::to_vec(&oversized_policy).unwrap().len() > WARM_POOL_OUTBOUND_BODY_LIMIT
+        );
+        assert_eq!(
+            check_warm_pool_eligibility(
+                true,
+                BoxStatus::Configured,
+                &base_options(),
+                Some(&oversized_policy),
+                false,
+                true,
+                false
+            ),
+            WarmPoolEligibility::Fallback("outbound policy exceeds 64 KiB body limit")
+        );
+
+        // 9c) Unsettled outbound_control (pending/earlier) -> Fallback.
+        assert_eq!(
+            check_warm_pool_eligibility(
+                true,
+                BoxStatus::Configured,
+                &base_options(),
+                None,
+                false,
+                true,
+                true
+            ),
+            WarmPoolEligibility::Fallback("outbound control has unsettled records")
+        );
+
+        // 10a) Invalid cpu_count (Err) -> Fallback.
+        let mut opt = base_options();
+        opt.cpus = Some(0.0);
+        assert_eq!(
+            check_warm_pool_eligibility(
+                true,
+                BoxStatus::Configured,
+                &opt,
+                None,
+                false,
+                true,
+                false
+            ),
+            WarmPoolEligibility::Fallback("invalid cpu count")
+        );
+
+        // 10b) Fractional cpus -> Fallback.
+        let mut opt = base_options();
+        opt.cpus = Some(1.5);
+        assert_eq!(
+            check_warm_pool_eligibility(
+                true,
+                BoxStatus::Configured,
+                &opt,
+                None,
+                false,
+                true,
+                false
+            ),
+            WarmPoolEligibility::Fallback("fractional cpus")
+        );
+
+        // 11) Custom advanced.security -> Fallback.
+        let mut opt = base_options();
+        opt.advanced.security = SecurityOptions {
+            jailer_enabled: !SecurityOptions::default().jailer_enabled,
+            ..SecurityOptions::default()
+        };
+        assert_eq!(
+            check_warm_pool_eligibility(
+                true,
+                BoxStatus::Configured,
+                &opt,
+                None,
+                false,
+                true,
+                false
+            ),
+            WarmPoolEligibility::Fallback("custom security options")
+        );
+
+        // 12) Custom advanced.kernel -> Fallback.
+        let mut opt = base_options();
+        opt.advanced.kernel = Some(KernelOptions {
+            path: std::path::PathBuf::from("/tmp/vmlinux"),
+            format: KernelFormat::Raw,
+            initramfs: None,
+            command_line: None,
+        });
+        assert_eq!(
+            check_warm_pool_eligibility(
+                true,
+                BoxStatus::Configured,
+                &opt,
+                None,
+                false,
+                true,
+                false
+            ),
+            WarmPoolEligibility::Fallback("custom kernel configured")
+        );
+
+        // 13) advanced.isolate_mounts -> Fallback.
+        let mut opt = base_options();
+        opt.advanced.isolate_mounts = true;
+        assert_eq!(
+            check_warm_pool_eligibility(
+                true,
+                BoxStatus::Configured,
+                &opt,
+                None,
+                false,
+                true,
+                false
+            ),
+            WarmPoolEligibility::Fallback("isolate_mounts is enabled")
+        );
+
+        // 14) advanced.nested_virtualization -> Fallback.
+        let mut opt = base_options();
+        opt.advanced.nested_virtualization = true;
+        assert_eq!(
+            check_warm_pool_eligibility(
+                true,
+                BoxStatus::Configured,
+                &opt,
+                None,
+                false,
+                true,
+                false
+            ),
+            WarmPoolEligibility::Fallback("nested_virtualization is enabled")
+        );
+
+        // 15) Non-unlimited advanced.network_rate_limit -> Fallback.
+        let mut opt = base_options();
+        opt.advanced.network_rate_limit = NetworkRateLimit {
+            tx_kbps: Some(1000),
+            rx_kbps: None,
+        };
+        assert_eq!(
+            check_warm_pool_eligibility(
+                true,
+                BoxStatus::Configured,
+                &opt,
+                None,
+                false,
+                true,
+                false
+            ),
+            WarmPoolEligibility::Fallback("network_rate_limit is configured")
+        );
+    }
+
+    fn make_test_box_impl(
+        runtime: &SharedRuntimeImpl,
+        options: BoxOptions,
+        status: BoxStatus,
+    ) -> (BoxImpl, BoxConfig, BoxState) {
+        let id = BoxIDMint::mint();
+        let config = BoxConfig {
+            id: id.clone(),
+            name: None,
+            created_at: chrono::Utc::now(),
+            container: ContainerRuntimeConfig {
+                id: ContainerID::new(),
+            },
+            options,
+            engine_kind: VmmKind::default(),
+            box_home: runtime.layout.boxes_dir().join(id.as_str()),
+        };
+        let mut state = BoxState::new();
+        state.set_status(status);
+        runtime
+            .box_manager
+            .add_box(&config, &state)
+            .expect("persist test box");
+        let box_impl = BoxImpl::new(
+            config.clone(),
+            state.clone(),
+            Arc::clone(runtime),
+            runtime.shutdown_token.child_token(),
+        );
+        (box_impl, config, state)
+    }
+
+    #[tokio::test]
+    async fn try_boot_from_warm_pool_metrics_distinguish_bypass_fallback_and_miss() {
+        use crate::runtime::warm_pool::WarmPoolConfig;
+
+        // 1) Pool disabled: bypass records 0 fallbacks and 0 misses.
+        let dir_disabled = TempDir::new_in("/tmp").expect("create temp dir");
+        let rt_disabled = RuntimeImpl::new_for_test(BoxliteOptions {
+            home_dir: dir_disabled.path().to_path_buf(),
+            image_registries: vec![],
+            ..Default::default()
+        })
+        .expect("create runtime");
+        let (bx, cfg, st) = make_test_box_impl(
+            &rt_disabled,
+            BoxOptions {
+                rootfs: RootfsSpec::Image("alpine:3.21".into()),
+                ..BoxOptions::default()
+            },
+            BoxStatus::Configured,
+        );
+        assert!(
+            bx.try_boot_from_warm_pool(&cfg, &st, true)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            rt_disabled
+                .runtime_metrics
+                .warm_pool_fallbacks
+                .load(Ordering::Relaxed),
+            0
+        );
+        assert_eq!(
+            rt_disabled
+                .runtime_metrics
+                .warm_pool_misses
+                .load(Ordering::Relaxed),
+            0
+        );
+
+        // 2) Pool enabled: Running bypass -> 0, ineligible -> fallback, uncached image -> miss,
+        //    cached image with empty pool -> miss.
+        let dir_enabled = TempDir::new_in("/tmp").expect("create temp dir");
+        let rt_enabled = RuntimeImpl::new_for_test_with_warm_pool(
+            BoxliteOptions {
+                home_dir: dir_enabled.path().to_path_buf(),
+                image_registries: vec![],
+                ..Default::default()
+            },
+            WarmPoolConfig::default(),
+        )
+        .expect("create runtime with warm pool");
+
+        // 2a) Running reattach -> 0 fallbacks, 0 misses.
+        let (bx_running, cfg_running, st_running) = make_test_box_impl(
+            &rt_enabled,
+            BoxOptions {
+                rootfs: RootfsSpec::Image("alpine:3.21".into()),
+                ..BoxOptions::default()
+            },
+            BoxStatus::Running,
+        );
+        assert!(
+            bx_running
+                .try_boot_from_warm_pool(&cfg_running, &st_running, true)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            rt_enabled
+                .runtime_metrics
+                .warm_pool_fallbacks
+                .load(Ordering::Relaxed),
+            0
+        );
+        assert_eq!(
+            rt_enabled
+                .runtime_metrics
+                .warm_pool_misses
+                .load(Ordering::Relaxed),
+            0
+        );
+
+        // 2b) Ineligible (detach = true) -> +1 fallback, 0 misses.
+        let (bx_detach, cfg_detach, st_detach) = make_test_box_impl(
+            &rt_enabled,
+            BoxOptions {
+                detach: true,
+                rootfs: RootfsSpec::Image("alpine:3.21".into()),
+                ..BoxOptions::default()
+            },
+            BoxStatus::Configured,
+        );
+        assert!(
+            bx_detach
+                .try_boot_from_warm_pool(&cfg_detach, &st_detach, true)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            rt_enabled
+                .runtime_metrics
+                .warm_pool_fallbacks
+                .load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(
+            rt_enabled
+                .runtime_metrics
+                .warm_pool_misses
+                .load(Ordering::Relaxed),
+            0
+        );
+
+        // 2c) Unsettled outbound_control in DB -> +1 fallback, 0 misses.
+        let (bx_unsettled, cfg_unsettled, st_unsettled) = make_test_box_impl(
+            &rt_enabled,
+            BoxOptions {
+                rootfs: RootfsSpec::Image("alpine:3.21".into()),
+                ..BoxOptions::default()
+            },
+            BoxStatus::Configured,
+        );
+        let pending_ctrl = outbound::OutboundControl {
+            revision: crate::net::OutboundRevision::initial(),
+            pending: Some(outbound::PendingOutbound {
+                expected: crate::net::OutboundRevision::initial(),
+                candidate: crate::net::OutboundSnapshot {
+                    policy: crate::runtime::options::OutboundNetworkConfig::default(),
+                    revision: crate::net::OutboundRevision::fresh(),
+                },
+                process: None,
+                fence: false,
+            }),
+            earlier: Vec::new(),
+        };
+        rt_enabled
+            .box_manager
+            .save_outbound_control(&cfg_unsettled.id, Some(&pending_ctrl), None)
+            .await
+            .expect("save unsettled outbound_control");
+        assert!(
+            bx_unsettled
+                .try_boot_from_warm_pool(&cfg_unsettled, &st_unsettled, true)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            rt_enabled
+                .runtime_metrics
+                .warm_pool_fallbacks
+                .load(Ordering::Relaxed),
+            2
+        );
+        assert_eq!(
+            rt_enabled
+                .runtime_metrics
+                .warm_pool_misses
+                .load(Ordering::Relaxed),
+            0
+        );
+
+        // 2d) Eligible box with uncached image -> +1 miss, fallbacks unchanged.
+        let (bx_uncached, cfg_uncached, st_uncached) = make_test_box_impl(
+            &rt_enabled,
+            BoxOptions {
+                rootfs: RootfsSpec::Image("alpine:uncached".into()),
+                ..BoxOptions::default()
+            },
+            BoxStatus::Configured,
+        );
+        assert!(
+            bx_uncached
+                .try_boot_from_warm_pool(&cfg_uncached, &st_uncached, true)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            rt_enabled
+                .runtime_metrics
+                .warm_pool_fallbacks
+                .load(Ordering::Relaxed),
+            2
+        );
+        assert_eq!(
+            rt_enabled
+                .runtime_metrics
+                .warm_pool_misses
+                .load(Ordering::Relaxed),
+            1
+        );
+
+        // 2e) Eligible box with locally cached image but empty pool -> +1 miss, fallbacks unchanged.
+        // Disable background replenish so the unit test does not attempt to boot a real VM.
+        rt_enabled
+            .warm_pool
+            .as_ref()
+            .expect("warm pool attached")
+            .disable_replenish_for_test();
+        let cached_ref = "docker.io/library/alpine:3.21";
+        rt_enabled
+            .image_manager
+            .seed_cached_build_for_test(
+                cached_ref,
+                "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            )
+            .await;
+        let (bx_cached, cfg_cached, st_cached) = make_test_box_impl(
+            &rt_enabled,
+            BoxOptions {
+                rootfs: RootfsSpec::Image(cached_ref.into()),
+                ..BoxOptions::default()
+            },
+            BoxStatus::Configured,
+        );
+        assert!(
+            bx_cached
+                .try_boot_from_warm_pool(&cfg_cached, &st_cached, true)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            rt_enabled
+                .runtime_metrics
+                .warm_pool_fallbacks
+                .load(Ordering::Relaxed),
+            2
+        );
+        assert_eq!(
+            rt_enabled
+                .runtime_metrics
+                .warm_pool_misses
+                .load(Ordering::Relaxed),
+            2
+        );
+
+        rt_enabled.shutdown(Some(2)).await.expect("drain warm pool");
     }
 }
 

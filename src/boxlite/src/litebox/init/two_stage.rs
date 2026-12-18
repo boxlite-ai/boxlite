@@ -64,6 +64,11 @@ impl WarmVm {
             .handler()
             .is_some_and(|h| h.lock().unwrap_or_else(|e| e.into_inner()).is_running())
     }
+
+    #[cfg(test)]
+    pub(crate) fn new_guard_for_test(vm_id: crate::BoxID) -> CleanupGuard {
+        CleanupGuard::for_warm_vm(vm_id)
+    }
 }
 
 #[allow(dead_code)]
@@ -138,7 +143,7 @@ pub(crate) async fn build_stage1(
 
     let vm_id = config.id.clone();
     let stage1_rev = OutboundRevision::fresh();
-    let mut guard = CleanupGuard::for_warm_vm(runtime.clone(), vm_id.clone());
+    let mut guard = CleanupGuard::for_warm_vm(vm_id.clone());
     guard.set_layout(layout.clone());
     let mut ctx =
         InitPipelineContext::with_guard(config, runtime.clone(), guard, false, false, None);
@@ -195,7 +200,7 @@ pub(crate) async fn build_stage1(
         .take()
         .ok_or_else(|| BoxliteError::Internal("missing rootfs_init".into()))?;
 
-    let mut placeholder = CleanupGuard::for_warm_vm(runtime, vm_id.clone());
+    let mut placeholder = CleanupGuard::for_warm_vm(vm_id.clone());
     placeholder.disarm();
     let guard = std::mem::replace(&mut ctx.guard, placeholder);
 

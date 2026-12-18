@@ -142,9 +142,26 @@ impl ImageManager {
         Ok(self.image_object(image_ref, manifest).await)
     }
 
+    /// Look up a cached OCI image locally without performing any network I/O.
+    ///
+    /// Returns `Ok(None)` when the image is not cached or its cached layers are
+    /// incomplete or corrupted.
+    pub(crate) async fn get_cached(&self, image_ref: &str) -> BoxliteResult<Option<ImageObject>> {
+        match self.store.get_cached(image_ref).await? {
+            Some(manifest) => Ok(Some(self.image_object(image_ref, manifest).await)),
+            None => Ok(None),
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn store(&self) -> &ImageStore {
         &self.store
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn seed_cached_build_for_test(&self, reference: &str, manifest_digest: &str) {
+        crate::images::store::tests::seed_cached_build(&self.store, reference, manifest_digest)
+            .await;
     }
 
     async fn image_object(&self, image_ref: &str, manifest: ImageManifest) -> ImageObject {
@@ -759,5 +776,23 @@ mod tests {
             })
             .collect();
         assert_eq!(versions, [(NEWER, false), (FIRST, true)]);
+    }
+
+    #[tokio::test]
+    async fn get_cached_returns_local_image_without_network() {
+        let (_dir, images) = seeded(&[("quay.io/acme/app:v1", FIRST)]).await;
+
+        let hit = images
+            .get_cached("quay.io/acme/app:v1")
+            .await
+            .unwrap()
+            .expect("seeded image must be found in local cache");
+        assert_eq!(hit.manifest_digest(), FIRST);
+
+        let miss = images
+            .get_cached("127.0.0.1:1/acme/missing:v1")
+            .await
+            .unwrap();
+        assert!(miss.is_none());
     }
 }

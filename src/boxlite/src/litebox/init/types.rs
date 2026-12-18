@@ -363,6 +363,7 @@ pub struct PreparedBootAssets {
 
 enum CleanupMode {
     Box {
+        runtime: SharedRuntimeImpl,
         box_state: Option<std::sync::Arc<parking_lot::RwLock<crate::runtime::types::BoxState>>>,
         resolved_image: Option<crate::images::ResolvedImage>,
         carrier_layout: Option<BoxFilesystemLayout>,
@@ -385,7 +386,6 @@ enum CleanupMode {
 ///   2. cleans up the carrier layout when `stop()` succeeds,
 ///   3. never touches `box_manager` or `boxes_failed`.
 pub struct CleanupGuard {
-    runtime: SharedRuntimeImpl,
     box_id: BoxID,
     layout: Option<BoxFilesystemLayout>,
     handler: Option<SharedVmmHandler>,
@@ -401,11 +401,11 @@ pub struct CleanupGuard {
 impl CleanupGuard {
     pub fn new(runtime: SharedRuntimeImpl, box_id: BoxID) -> Self {
         Self {
-            runtime,
             box_id,
             layout: None,
             handler: None,
             mode: CleanupMode::Box {
+                runtime,
                 box_state: None,
                 resolved_image: None,
                 carrier_layout: None,
@@ -415,10 +415,11 @@ impl CleanupGuard {
         }
     }
 
-    /// Create a guard for a Stage 1 warm VM carrier (never touches DB or `boxes_failed`).
-    pub(crate) fn for_warm_vm(runtime: SharedRuntimeImpl, vm_id: BoxID) -> Self {
+    /// Create a guard for a Stage 1 warm VM carrier (never touches DB or `boxes_failed`,
+    /// and holds no strong `RuntimeImpl` reference so idle warm VMs cannot form an
+    /// `Arc` cycle with `RuntimeImpl::warm_pool`).
+    pub(crate) fn for_warm_vm(vm_id: BoxID) -> Self {
         Self {
-            runtime,
             box_id: vm_id,
             layout: None,
             handler: None,
@@ -520,6 +521,7 @@ impl Drop for CleanupGuard {
         };
 
         let CleanupMode::Box {
+            runtime,
             box_state,
             resolved_image,
             carrier_layout,
@@ -577,11 +579,11 @@ impl Drop for CleanupGuard {
         //    artifacts are torn down. Deletion is user-initiated."
         // Replaces the previous unconditional remove_box() which silently
         // orphaned on-disk state and lost the user's sandbox.
-        let synced_failed_state = match self.runtime.box_manager.update_box(&self.box_id) {
+        let synced_failed_state = match runtime.box_manager.update_box(&self.box_id) {
             Ok(mut state) => {
                 state.mark_failed(reason);
                 state.record_resolved_image(resolved_image.take());
-                match self.runtime.box_manager.save_box(&self.box_id, &state) {
+                match runtime.box_manager.save_box(&self.box_id, &state) {
                     Ok(()) => Some(state),
                     Err(e) => {
                         tracing::warn!(
@@ -608,7 +610,7 @@ impl Drop for CleanupGuard {
         }
 
         // Increment failure counter (existing Prometheus metric).
-        self.runtime
+        runtime
             .runtime_metrics
             .boxes_failed
             .fetch_add(1, Ordering::Relaxed);

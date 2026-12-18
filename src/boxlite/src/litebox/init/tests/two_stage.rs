@@ -356,7 +356,7 @@ fn seed_box(
 }
 
 async fn make_warm_vm(
-    runtime: &SharedRuntimeImpl,
+    _runtime: &SharedRuntimeImpl,
     carrier_dir: PathBuf,
     network: Box<dyn NetworkBackend>,
     guest_session: GuestSession,
@@ -376,7 +376,7 @@ async fn make_warm_vm(
         .unwrap();
 
     let (handler, handler_state) = MockVmmHandler::new(fail_stop);
-    let mut guard = CleanupGuard::for_warm_vm(runtime.clone(), vm_id.clone());
+    let mut guard = CleanupGuard::for_warm_vm(vm_id.clone());
     guard.set_layout(layout.clone());
     guard.set_handler(Box::new(handler));
 
@@ -449,7 +449,7 @@ fn cleanup_guard_for_warm_vm_does_not_touch_db_or_boxes_failed() {
 
     let failed_before = runtime.runtime_metrics.boxes_failed.load(Ordering::Relaxed);
     {
-        let mut guard = CleanupGuard::for_warm_vm(runtime.clone(), BoxIDMint::mint());
+        let mut guard = CleanupGuard::for_warm_vm(BoxIDMint::mint());
         guard.set_layout(layout);
         guard.set_handler(Box::new(handler));
     }
@@ -482,7 +482,7 @@ fn cleanup_guard_for_warm_vm_does_not_touch_db_or_boxes_failed() {
     layout_keep.prepare().unwrap();
     let (fail_handler, fail_state) = MockVmmHandler::new(true);
     {
-        let mut guard = CleanupGuard::for_warm_vm(runtime.clone(), BoxIDMint::mint());
+        let mut guard = CleanupGuard::for_warm_vm(BoxIDMint::mint());
         guard.set_layout(layout_keep);
         guard.set_handler(Box::new(fail_handler));
     }
@@ -1013,7 +1013,7 @@ async fn stage1_with_guard_and_blocking_drain_prevents_boxes_failed_and_disk_rac
         engine_kind: VmmKind::Libkrun,
         box_home: carrier_dir.clone(),
     };
-    let mut guard = CleanupGuard::for_warm_vm(runtime.clone(), vm_id);
+    let mut guard = CleanupGuard::for_warm_vm(vm_id);
     guard.set_layout(layout.clone());
     let ctx = InitPipelineContext::with_guard(cfg, runtime.clone(), guard, false, false, None);
     let blocking_ops = Arc::clone(&ctx.blocking_ops);

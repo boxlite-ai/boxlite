@@ -569,6 +569,23 @@ impl ImageStore {
         self.resolve(image_ref, CacheUse::Fallback).await
     }
 
+    /// Look up an image manifest in the local cache without any network I/O.
+    pub(super) async fn get_cached(&self, image_ref: &str) -> BoxliteResult<Option<ImageManifest>> {
+        use super::ReferenceIter;
+
+        let candidates = ReferenceIter::new(image_ref, &self.registries)
+            .map_err(|e| BoxliteError::Storage(format!("invalid image reference: {e}")))?;
+
+        for reference in candidates {
+            let ref_str = reference.whole();
+            if let Some(manifest) = self.cached_manifest(&reference, &ref_str).await? {
+                return Ok(Some(manifest));
+            }
+        }
+
+        Ok(None)
+    }
+
     async fn resolve(&self, image_ref: &str, cache: CacheUse) -> BoxliteResult<ImageManifest> {
         let key = (image_ref.to_owned(), cache);
         loop {
