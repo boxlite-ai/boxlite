@@ -23,6 +23,9 @@ func (c *Client) nativeBoxInfo(ctx context.Context, target string) (*sdk.BoxInfo
 	if err != nil {
 		return nil, err
 	}
+	if id == "" {
+		return nil, &sdk.Error{Code: sdk.ErrNotFound, Message: "checkpoint create has no published Box"}
+	}
 	info, err := c.runtime.GetInfo(ctx, id)
 	if err == nil && id != target {
 		if info.ID != id {
@@ -35,6 +38,9 @@ func (c *Client) nativeBoxInfo(ctx context.Context, target string) (*sdk.BoxInfo
 
 // The runtime also accepts names. A published ID must match exactly.
 func (c *Client) getResolvedBox(ctx context.Context, target, id string) (*sdk.Box, error) {
+	if id == "" {
+		return nil, &sdk.Error{Code: sdk.ErrNotFound, Message: "checkpoint create has no published Box"}
+	}
 	bx, err := c.runtime.Get(ctx, id)
 	if err == nil && id != target && bx.ID() != id {
 		bx.Close()
@@ -54,13 +60,15 @@ func (c *Client) listPublicBoxes(ctx context.Context) ([]sdk.BoxInfo, error) {
 	}
 	byNativeID := make(map[string]string, len(bindings))
 	for target, id := range bindings {
-		byNativeID[id] = target
+		if id != "" {
+			byNativeID[id] = target
+		}
 	}
 	visible := boxes[:0]
 	for _, info := range boxes {
 		if target := byNativeID[info.ID]; target != "" {
 			info.Name = target
-		} else if strings.HasPrefix(info.Name, "checkpoint-") || bindings[info.Name] != "" {
+		} else if _, reserved := bindings[info.Name]; reserved || strings.HasPrefix(info.Name, "checkpoint-") {
 			continue
 		}
 		visible = append(visible, info)
