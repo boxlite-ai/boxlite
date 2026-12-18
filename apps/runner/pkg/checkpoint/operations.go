@@ -129,13 +129,14 @@ func (l *TargetLease) Retire() error {
 }
 
 type restoreRecord struct {
-	Retired       bool           `json:"retired,omitempty"`
-	Version       int            `json:"version"`
-	Request       RestoreRequest `json:"request"`
-	Stage         string         `json:"stage"`
-	PredecessorID string         `json:"predecessorId,omitempty"`
-	AcceptedID    string         `json:"acceptedId,omitempty"`
-	PublishedID   string         `json:"publishedId,omitempty"`
+	UsesPublicName bool           `json:"usesPublicName,omitempty"`
+	Retired        bool           `json:"retired,omitempty"`
+	Version        int            `json:"version"`
+	Request        RestoreRequest `json:"request"`
+	Stage          string         `json:"stage"`
+	PredecessorID  string         `json:"predecessorId,omitempty"`
+	AcceptedID     string         `json:"acceptedId,omitempty"`
+	PublishedID    string         `json:"publishedId,omitempty"`
 }
 
 // Resolve reads one atomically published journal without reacquiring a target
@@ -182,7 +183,7 @@ func (o Operations) Bindings() (map[string]string, error) {
 	return bindings, nil
 }
 
-// NativeTargets uses the public name only until a native ID is known.
+// An unpublished create has no claim on a Box using the public name.
 // Unpublished imports require a separate ownership check.
 func (l *TargetLease) NativeTargets() ([]string, error) {
 	record, err := l.read()
@@ -198,7 +199,7 @@ func (l *TargetLease) NativeTargets() ([]string, error) {
 			ids = append(ids, record.PredecessorID)
 		}
 	}
-	if len(ids) == 0 {
+	if len(ids) == 0 && (record == nil || record.Request.Mode != "create" || record.UsesPublicName) {
 		ids = append(ids, l.target)
 	}
 	return ids, nil
@@ -206,10 +207,11 @@ func (l *TargetLease) NativeTargets() ([]string, error) {
 
 func (l *TargetLease) ClearPublished() error {
 	record, err := l.read()
-	if err != nil || record == nil || (record.PublishedID == "" && record.PredecessorID == "") {
+	if err != nil || record == nil || record.UsesPublicName {
 		return err
 	}
 	record.PublishedID, record.PredecessorID = "", ""
+	record.UsesPublicName = true
 	return l.write(*record)
 }
 

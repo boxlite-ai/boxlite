@@ -143,7 +143,7 @@ func TestCheckpointNativeCandidateOwnership(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, scenario := range []string{"occupied", "replaced", "restart", "destroy", "retire", "wrong-sequence", "reused-id", "reuse-recover", "reuse-public"} {
+	for _, scenario := range []string{"occupied", "replaced", "restart", "destroy", "retire", "wrong-sequence", "reused-id", "reuse-recover", "reuse-public", "reuse-import", "reuse-conflict", "create-alias"} {
 		t.Run(scenario, func(t *testing.T) {
 			home := t.TempDir()
 			previous := volumeMountBasePathOverride
@@ -176,6 +176,12 @@ func TestCheckpointNativeCandidateOwnership(t *testing.T) {
 			}
 			backend := &interruptedRestore{nativeCheckpointRecovery: nativeCheckpointRecovery{client: c, target: target}}
 			r := checkpoint.Restorer{Operations: c.checkpointOperations(), Artifacts: artifacts, Store: store, Backend: backend}
+			if scenario == "create-alias" {
+				if err := c.runtime.Remove(ctx, oldID); err != nil {
+					t.Fatal(err)
+				}
+				req.Mode = "create"
+			}
 			if scenario != "occupied" {
 				if _, err := r.Restore(ctx, req, uuid.NewString()); err == nil || backend.id == "" {
 					t.Fatalf("failed to interrupt after native import: id=%q err=%v", backend.id, err)
@@ -190,11 +196,37 @@ func TestCheckpointNativeCandidateOwnership(t *testing.T) {
 				if err != nil || replay.NativeID != backend.id || store.downloads != 1 {
 					t.Fatalf("lost native import: %+v %v downloads=%d", replay, err, store.downloads)
 				}
+				if scenario == "reuse-import" {
+					if err := c.Destroy(ctx, target); err != nil {
+						t.Fatal(err)
+					}
+					if err := c.ImportBox(ctx, target, fixture.Path); err != nil {
+						t.Fatal(err)
+					}
+					returned, err := c.runtime.GetInfo(ctx, target)
+					if err != nil || returned.ID == backend.id {
+						t.Fatalf("expected a newly imported Box: %+v %v", returned, err)
+					}
+					if mapped, err := c.nativeBoxInfo(ctx, target); err != nil || mapped.ID != returned.ID {
+						t.Errorf("return import invisible under the public ID: %+v %v", mapped, err)
+					}
+					if err := c.Destroy(ctx, target); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := c.runtime.GetInfo(ctx, returned.ID); !sdk.IsNotFound(err) {
+						t.Fatalf("Destroy left the returned native Box %s: %v", returned.ID, err)
+					}
+					return
+				}
 				if scenario == "restart" {
 					return
 				}
 				alias := target
-				if scenario != "reuse-public" {
+				if scenario == "reuse-conflict" {
+					if err := c.Destroy(ctx, target); err != nil {
+						t.Fatal(err)
+					}
+				} else if scenario != "reuse-public" {
 					alias = replay.NativeID
 					if err := c.runtime.Remove(ctx, replay.NativeID); err != nil {
 						t.Fatal(err)
@@ -205,6 +237,13 @@ func TestCheckpointNativeCandidateOwnership(t *testing.T) {
 					t.Fatal(err)
 				}
 				defer bx.Close()
+				if scenario == "reuse-conflict" {
+					for range 2 {
+						if err := c.ImportBox(ctx, target, fixture.Path); err == nil {
+							t.Error("return import adopted an unrelated public name")
+						}
+					}
+				}
 				if scenario == "reuse-recover" {
 					if _, err := c.nativeBoxInfo(ctx, target); err == nil {
 						t.Error("reported an alias as the published Box")
@@ -236,7 +275,19 @@ func TestCheckpointNativeCandidateOwnership(t *testing.T) {
 				}
 				return
 			}
-			if scenario == "retire" {
+			if scenario == "retire" || scenario == "create-alias" {
+				var aliasID string
+				if scenario == "create-alias" {
+					other, err := c.runtime.Import(ctx, fixture.Path, target)
+					if err != nil {
+						t.Fatal(err)
+					}
+					aliasID = other.ID()
+					other.Close()
+					if err := c.ImportBox(ctx, target, fixture.Path); err == nil {
+						t.Error("ordinary import adopted an unrelated name during interrupted create")
+					}
+				}
 				if err := c.RetireCheckpointTarget(ctx, target); err != nil {
 					t.Fatal(err)
 				}
@@ -245,6 +296,11 @@ func TestCheckpointNativeCandidateOwnership(t *testing.T) {
 				}
 				if _, err := c.runtime.GetInfo(ctx, backend.id); !sdk.IsNotFound(err) {
 					t.Fatalf("retained interrupted import %s: %v", backend.id, err)
+				}
+				if aliasID != "" {
+					if other, err := c.runtime.GetInfo(ctx, aliasID); err != nil || other.ID != aliasID {
+						t.Fatalf("retiring unpublished create removed unrelated Box %s: %v", aliasID, err)
+					}
 				}
 				return
 			}
@@ -277,6 +333,9 @@ func TestCheckpointNativeCandidateOwnership(t *testing.T) {
 				}
 				if err := c.Destroy(ctx, target); err == nil {
 					t.Error("cleanup did not report a conflicting candidate")
+				}
+				if _, err := c.runtime.GetInfo(ctx, oldID); !sdk.IsNotFound(err) {
+					t.Errorf("retired predecessor retained during candidate conflict: %v", err)
 				}
 			} else {
 				if _, err := c.RestoreCheckpoint(ctx, req, uuid.NewString(), artifacts, store); err == nil {

@@ -1530,6 +1530,12 @@ resume this import. An interrupted restore from an older Runner may lack
 the key. If ownership cannot be verified, preserve both disks and inspect
 the Runner journal before retrying. Already published mappings remain valid.
 
+An empty restore key cannot establish ownership. A returning ordinary
+import clears the obsolete mapping before it takes the public name.
+An unpublished create has no claim on the public name, even after a
+retry. Explicit deletion removes independently verified disks even when a
+conflicting candidate remains. The Runner reports the conflict for inspection.
+
 Publication failure retains the old Box. Cleanup retries remove the
 predecessor without another download or import. Accepted work keeps
 the target lease after caller cancellation.

@@ -192,8 +192,17 @@ pub unsafe extern "C" fn boxlite_internal_runner_restore(
     data: *mut c_void,
     error: *mut CBoxliteError,
 ) -> BoxliteErrorCode {
-    let Ok(origin) = (unsafe { parse_required_string(key, "restore key") }) else {
-        return BoxliteErrorCode::InvalidArgument;
+    let origin = match unsafe { parse_required_string(key, "restore key") } {
+        Ok(value) if !value.is_empty() => value,
+        _ => {
+            unsafe {
+                write_error(
+                    error,
+                    BoxliteError::InvalidArgument("invalid restore key".into()),
+                )
+            };
+            return BoxliteErrorCode::InvalidArgument;
+        }
     };
     unsafe { import_box(runtime, path, name, Some(origin), cb, data, error) }
 }
@@ -662,6 +671,24 @@ mod tests {
                 (EXPORT_POST.into(), "{}".into()),
             ]
         );
+    }
+
+    #[test]
+    fn runner_restore_rejects_empty_key_before_dispatch() {
+        let (mut runtime, _handle, _requests) = rest_export_box();
+        let mut error = FFIError::default();
+        let code = unsafe {
+            boxlite_internal_runner_restore(
+                &mut runtime,
+                c"archive.boxlite".as_ptr(),
+                c"candidate".as_ptr(),
+                c"".as_ptr(),
+                Some(noop_import_cb),
+                ptr::null_mut(),
+                &mut error,
+            )
+        };
+        assert_invalid_argument(code, &mut error, "restore key");
     }
 
     #[test]
