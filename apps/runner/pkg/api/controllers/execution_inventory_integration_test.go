@@ -228,4 +228,17 @@ func TestIntegrationExecutionInventoryRecoveryHTTP(t *testing.T) {
 	if err == nil || rejection == nil || rejection.StatusCode != http.StatusConflict {
 		t.Fatalf("second output reader was not rejected: response=%v, err=%v", rejection, err)
 	}
+
+	t.Run("fresh manager logs main ID when the guest reader is occupied", func(t *testing.T) {
+		lookup := getExecutionBox
+		withFreshExecManager(t)
+		getExecutionBox = lookup
+		logs := captureAttachLogs(t)
+		_, resp, err := websocket.DefaultDialer.DialContext(ctx, mainURL, nil)
+		if !errors.Is(err, websocket.ErrBadHandshake) || resp == nil || resp.StatusCode != http.StatusConflict {
+			t.Fatalf("expected guest reader conflict: %v, %v", resp, err)
+		}
+		resp.Body.Close()
+		logLine(t, logs, `"stage":"resolve"`, `"execId":"`+mainID+`"`, `"status":409`)
+	})
 }

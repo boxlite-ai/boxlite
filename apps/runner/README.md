@@ -695,6 +695,8 @@ counts are logged — never headers, the request URL, stdin or output.
 For handshake failures, match `trace_id` (when present) to the API trace.
 `stage`, `status` and `reason` distinguish a busy slot (`claim`, 409,
 `slot_occupied`) from an execution lookup failure (`resolve`, 404, `not_found`).
+Once the guest identifies the main execution, `execId` stays in the refusal log
+even if the Runner cannot open its output reader.
 
 The session-end line carries `boxId`, `execId`, `reason`, the first
 error's text, the client's Close status code when there was one, how long

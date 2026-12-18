@@ -171,11 +171,11 @@ var resolveMainAttach = func(ctx *gin.Context, boxID string) (attachExec, string
 	if err != nil {
 		return nil, "", err
 	}
-	exec, err := execManager.AttachMain(ctx.Request.Context(), bx, boxID)
+	exec, id, err := execManager.AttachMain(ctx.Request.Context(), bx, boxID)
 	if err != nil {
-		return nil, "", err
+		return nil, id, err
 	}
-	return managedExecAttach{me: exec}, exec.ID, nil
+	return managedExecAttach{me: exec}, id, nil
 }
 
 func BoxliteBoxAttach(ctx *gin.Context) {

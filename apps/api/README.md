@@ -1077,7 +1077,9 @@ The optional organization prefix works as on execution attach. Use a bearer
 with Box write access. Execution tickets authorize only their named execution.
 The `101` response includes `x-boxlite-execution-id`. Connecting through the
 execution route while that socket is active returns `409`. Both routes accept
-`stdin=0` or `stdin=false` for read-only access. Invalid values return `400`.
+`stdin=0` or `stdin=false` for read-only access. After authentication, the API
+rejects invalid or repeated `stdin` values with `400` before resuming the Box
+or updating its last activity time.
 
 For a failed handshake, find `http.request.completed` with `http.operation=box.attach`.
 Check `attach.stage` and `attach.reason`. When the request reached the Runner,

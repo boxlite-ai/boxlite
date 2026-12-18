@@ -359,6 +359,21 @@ describe('BoxliteWsProxyService', () => {
     await expectUpgradeRefusal(h, 503, 'database_error')
   })
 
+  it.each(['attach?stdin=abc', 'attach?stdin=', 'executions/exec-1/attach?stdin=0&stdin=1'])(
+    'rejects %s before resuming the Box or recording activity',
+    async (path) => {
+      const h = buildAuthHarness()
+      admitWriteKey(h)
+      h.boxService.findOneByIdOrName.mockResolvedValue({ id: 'box-uuid', runnerId: 'runner-1', autoResume: true })
+      const proxy = jest.mocked(createProxyMiddleware).mock.results.at(-1)?.value
+      const req = authRequest('blk_live_test', `/api/v1/org-1/boxes/public-box/${path}`)
+      await expectUpgradeRefusal(h, 400, 'invalid_argument', req)
+      expect(h.autoResume.ensureReady).not.toHaveBeenCalled()
+      expect(h.boxService.updateLastActivityAt).not.toHaveBeenCalled()
+      expect(proxy.upgrade).not.toHaveBeenCalled()
+    },
+  )
+
   it('does not upgrade the websocket when strict AutoResume fails', async () => {
     const harness = buildAuthHarness()
     const { autoResume } = harness

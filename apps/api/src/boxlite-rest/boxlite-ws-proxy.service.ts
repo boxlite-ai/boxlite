@@ -573,7 +573,17 @@ export class BoxliteWsProxyService {
       authFinished = true
       // The runner authenticates the proxy, not the ticket. Drop it before
       // anything below can log the URL or forward it to the runner.
-      req.url = withoutTicket(req.url ?? '')
+      stage = 'validation'
+      const parsed = new URL(req.url ?? '', 'http://attach.invalid')
+      parsed.searchParams.delete('ticket')
+      req.url = parsed.pathname + parsed.search
+      const stdin = parsed.searchParams.getAll('stdin')
+      if (stdin.length > 1 || (stdin.length === 1 && !['0', '1', 'false', 'true'].includes(stdin[0]))) {
+        const message = 'stdin must be a single 0, 1, false or true'
+        root.finish('error', new Error(message))
+        respondAndClose(socket, 400, { message, code: 'invalid_argument' })
+        return
+      }
 
       stage = 'lookup'
       lookup = startTimedOperation(
@@ -868,10 +878,4 @@ export class BoxliteWsProxyService {
     const organization = await this.resolveAttachOrganization(user, grant.organizationId, apiKey, true)
     return { organization, user, ticketBoxId: grant.boxId }
   }
-}
-
-function withoutTicket(url: string): string {
-  const parsed = new URL(url, 'http://attach.invalid')
-  parsed.searchParams.delete('ticket')
-  return parsed.pathname + parsed.search
 }
