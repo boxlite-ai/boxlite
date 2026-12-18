@@ -1791,7 +1791,17 @@ operation. It prefers compatible Runners that have not recently rolled back
 this Box version. If B is the only candidate, it can be selected again.
 
 The migration worker checks pending exports and imports every ten seconds.
-A lost notification after stop therefore cannot strand the migration.
+A busy Box is skipped for this pass so other transfers can advance.
+The next scan retries it. Completion handlers wait for the current writer.
+Before deleting a Runner, the API checks scheduling, assignments and pending
+migration work while holding the existing Runner lock.
+If B loses eligibility before claiming the first import, the worker fails
+that pending job and releases B for source cleanup. If a poll wins the
+race or a previous attempt could have run, B stays assigned for reconciliation.
+
+The decommission scan expires unclaimed Agent checks for retired or removed
+Runners, including checks queued after retirement. Claimed checks and restores
+follow the normal completion and timeout rules.
 
 The transfer works with the tenant checkpoint endpoint disabled and consumes
 no checkpoint quota.

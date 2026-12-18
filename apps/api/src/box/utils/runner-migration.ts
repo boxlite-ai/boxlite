@@ -1,7 +1,7 @@
 // Copyright 2026 BoxLite AI
 // SPDX-License-Identifier: AGPL-3.0
 
-import { EntityManager } from 'typeorm'
+import { DataSource, EntityManager } from 'typeorm'
 import { Job } from '../entities/job.entity'
 import { JobStatus } from '../enums/job-status.enum'
 import { ResourceType } from '../enums/resource-type.enum'
@@ -55,6 +55,19 @@ type AgentTarget =
   | { state: 'ready'; id: string; expiresAt: number; reason: string }
   | { state: 'probe'; id: string; reason: string }
   | { state: 'wait'; reason: string }
+
+// A preflight selected before retirement can reach the queue after it.
+// Recheck on each decommission pass, even when no Runner is still draining.
+export async function expireMigrationProbes(dataSource: DataSource) {
+  await dataSource.query(
+    `UPDATE job j SET status = 'FAILED', "completedAt" = now(), "updatedAt" = now(),
+       version = version + 1, "errorMessage" = 'Runner retired before the Agent check'
+     WHERE j.status = 'PENDING' AND j."startedAt" IS NULL
+       AND j.type = $1 AND j."resourceType" = $2 AND j.payload::jsonb ? 'checkAgentsFor'
+       AND NOT EXISTS (SELECT 1 FROM runner r WHERE r.id::text = j."runnerId" AND r.state <> $3)`,
+    [JobType.IMPORT_BOX, ResourceType.BACKUP, RunnerState.DECOMMISSIONED],
+  )
+}
 
 export async function migrationAgentTarget(
   manager: EntityManager,
@@ -162,11 +175,12 @@ export function canReceive(box: Box, runner: Runner | null): boolean {
 }
 
 // All writers take the parent first, including when the migration has no job yet.
-export async function lockMigration(manager: EntityManager, boxId: string) {
-  const lock = { mode: 'pessimistic_write' as const }
+export async function lockMigration(manager: EntityManager, boxId: string, onLocked?: 'skip_locked') {
+  const lock = { mode: 'pessimistic_write' as const, onLocked }
   const box = await manager.findOne(Box, { where: { id: boxId }, lock, loadEagerRelations: false })
+  if (!box) return null
   const migration = await manager.findOne(BoxMigration, { where: { boxId }, lock, loadEagerRelations: false })
-  if (!box || !migration) return null
+  if (!migration) return null
   const undisturbed =
     migration.isUndisturbedBy(box) &&
     (await manager

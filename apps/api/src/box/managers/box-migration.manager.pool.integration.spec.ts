@@ -193,8 +193,8 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
   })
 
   /** A parked box with a migration already waiting to be imported. */
-  async function parked(): Promise<Box> {
-    const box = new Box('us', 'pool-import')
+  async function parked(name = 'pool-import'): Promise<Box> {
+    const box = new Box('us', name)
     box.organizationId = organizationId
     box.osUser = 'boxlite'
     box.runnerId = drainingRunnerId
@@ -901,6 +901,137 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
     await jobs.update(rollback.id, { status: JobStatus.COMPLETED, completedAt: new Date() })
     await manager.submitRollbackJobs()
     expect((await migrations.findOneByOrFail({ boxId: box.id })).blockReason).toBe('Invalid migration import receipt')
+  })
+
+  it('releases an unclaimed first import after the target loses migration capability', async () => {
+    const box = await parked()
+    const manager = makeManager()
+    await exportBox(manager, box)
+    await manager.submitMigrationJobs()
+    const first = await jobs.findOneByOrFail({ type: JobType.IMPORT_BOX, status: JobStatus.PENDING })
+    await dataSource.getRepository(Runner).update(targetRunnerId, { capabilities: [] })
+    await dataSource.getRepository(Runner).update(drainingRunnerId, { draining: false })
+    await manager.submitMigrationJobs()
+    expect(await jobs.findOneByOrFail({ id: first.id })).toMatchObject({ status: JobStatus.FAILED, startedAt: null })
+    expect(await migrations.findOneByOrFail({ boxId: box.id })).toMatchObject({
+      runnerId: null,
+      activeJobId: null,
+      state: BoxMigrationState.PENDING_ROLLBACK,
+    })
+    await manager.submitRollbackJobs()
+    expect(await jobs.countBy({ type: JobType.ROLLBACK_IMPORT_BOX })).toBe(0)
+    expect(await jobs.countBy({ type: JobType.ROLLBACK_EXPORT_BOX })).toBe(1)
+  })
+
+  it.each(['claimed', 'retry'])('keeps the target of a %s import that could have committed', async (state) => {
+    const box = await parked()
+    const manager = makeManager()
+    await exportBox(manager, box)
+    await manager.submitMigrationJobs()
+    const first = await jobs.findOneByOrFail({ type: JobType.IMPORT_BOX, status: JobStatus.PENDING })
+    if (state === 'retry') {
+      await jobs.update(first.id, { status: JobStatus.FAILED, startedAt: new Date(), completedAt: new Date() })
+      await manager.submitMigrationJobs()
+      await manager.submitMigrationJobs()
+    } else {
+      await jobs.update(first.id, { status: JobStatus.IN_PROGRESS, startedAt: new Date() })
+    }
+    await dataSource.getRepository(Runner).update(targetRunnerId, { capabilities: [] })
+    await manager.submitMigrationJobs()
+    const row = await migrations.findOneByOrFail({ boxId: box.id })
+    expect(row.runnerId).toBe(targetRunnerId)
+    expect(row.activeJobId).toBeTruthy()
+    expect((await jobs.findOneByOrFail({ id: row.activeJobId })).status).toBe(
+      state === 'retry' ? JobStatus.PENDING : JobStatus.IN_PROGRESS,
+    )
+  })
+
+  it('keeps the assignment when the poll claims the import after the worker reads it', async () => {
+    const box = await parked()
+    const manager = makeManager()
+    await exportBox(manager, box)
+    await manager.submitMigrationJobs()
+    const first = await jobs.findOneByOrFail({ type: JobType.IMPORT_BOX, status: JobStatus.PENDING })
+    await dataSource.getRepository(Runner).update(targetRunnerId, { capabilities: [] })
+    const listener = {
+      listenTo: () => Job,
+      afterLoad: async (job: Job) => {
+        if (job.id === first.id && job.status === JobStatus.PENDING) {
+          await observer.query(
+            `UPDATE job SET status = 'IN_PROGRESS', "startedAt" = now() WHERE id = $1 AND status = 'PENDING'`,
+            [first.id],
+          )
+        }
+      },
+    }
+    dataSource.subscribers.push(listener)
+    try {
+      await manager.submitMigrationJobs()
+    } finally {
+      dataSource.subscribers.splice(dataSource.subscribers.indexOf(listener), 1)
+    }
+    expect((await jobs.findOneByOrFail({ id: first.id })).status).toBe(JobStatus.IN_PROGRESS)
+    expect(await migrations.findOneByOrFail({ boxId: box.id })).toMatchObject({
+      runnerId: targetRunnerId,
+      activeJobId: first.id,
+    })
+  })
+
+  it.each(['before', 'after'])('expires an unclaimed Agent probe queued %s retirement', async (when) => {
+    const box = await parked()
+    const manager = makeManager()
+    await exportBox(manager, box, true)
+    await manager.submitMigrationJobs()
+    const probe = await jobs.findOneByOrFail({ type: JobType.IMPORT_BOX, status: JobStatus.PENDING })
+    expect(probe.getPayload().checkAgentsFor).toBeTruthy()
+    if (when === 'after') await jobs.delete(probe.id)
+    await dataSource.getRepository(Runner).update(drainingRunnerId, { draining: false })
+    await dataSource.getRepository(Runner).update(targetRunnerId, { draining: true })
+    const service = Object.assign(drainService().runnerService, {
+      redisLockProvider: { lock: async () => true, unlock: jest.fn() },
+      redis: { get: async () => '2', del: jest.fn(), set: jest.fn() },
+      logger: { log: jest.fn(), debug: jest.fn(), error: jest.fn(), warn: jest.fn() },
+      invalidateRunnerCache: jest.fn(),
+      boxRepository: boxes,
+    })
+    await service.handleCheckDecommissionRunners()
+    expect((await dataSource.getRepository(Runner).findOneByOrFail({ id: targetRunnerId })).state).toBe(
+      RunnerState.DECOMMISSIONED,
+    )
+    if (when === 'after') {
+      await jobs.insert(probe)
+      await service.handleCheckDecommissionRunners()
+    }
+    expect(await jobs.findOneByOrFail({ id: probe.id })).toMatchObject({ status: JobStatus.FAILED, startedAt: null })
+  })
+
+  it('skips a busy Box and retries it on the next sweep', async () => {
+    const first = await parked('busy')
+    const second = await parked('available')
+    await migrations.update(first.id, { checkedAt: new Date(0) })
+    const manager = makeManager()
+    const busy = observer.query(
+      `UPDATE box SET "updatedAt" = "updatedAt" WHERE id = $1 RETURNING pg_sleep(2) /* hold-busy-box */`,
+      [first.id],
+    )
+    try {
+      const until = Date.now() + 1500
+      while (true) {
+        const sleeping = await dataSource.query(
+          `SELECT 1 FROM pg_stat_activity WHERE wait_event = 'PgSleep' AND query LIKE '%hold-busy-box%'`,
+        )
+        if (sleeping.length) break
+        if (Date.now() >= until) throw new Error('Box update never reached the hold point')
+        await new Promise((resolve) => setTimeout(resolve, 10))
+      }
+      await manager.submitMigrationJobs()
+      expect(await jobs.countBy({ resourceId: second.id })).toBe(1)
+      expect(await jobs.countBy({ resourceId: first.id })).toBe(0)
+    } finally {
+      await busy
+    }
+    await manager.submitMigrationJobs()
+    expect(await jobs.countBy({ resourceId: first.id })).toBe(1)
   })
 
   it('cancelling before dispatch reclaims the archive without issuing an import', async () => {
