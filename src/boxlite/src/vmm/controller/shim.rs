@@ -25,6 +25,18 @@ use super::{
 // SHIM HANDLER - Runtime operations on running VM
 // ============================================================================
 
+/// Graceful shutdown timeout before escalating to SIGKILL.
+const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+const STOP_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+fn is_already_reaped_child(pid: libc::pid_t, error: &std::io::Error) -> bool {
+    // A host can consume the child's wait status. Signal zero checks
+    // whether the recorded PID is absent without signalling a new owner.
+    error.raw_os_error() == Some(libc::ECHILD)
+        && unsafe { libc::kill(pid, 0) } == -1
+        && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
 /// Runtime handler for a running VM subprocess.
 ///
 /// Provides lifecycle operations (stop, metrics, status) for a VM identified by PID.
@@ -51,6 +63,11 @@ pub struct ShimHandler {
 }
 
 impl ShimHandler {
+    /// Graceful shutdown wait timeout before escalating to `SIGKILL`.
+    pub(crate) const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = GRACEFUL_SHUTDOWN_TIMEOUT;
+    /// Poll interval while waiting for graceful exit.
+    pub(crate) const STOP_POLL_INTERVAL: Duration = STOP_POLL_INTERVAL;
+
     /// Create a handler from a spawned shim.
     ///
     /// Takes ownership of the `SpawnedShim` (child process + keepalive) for
@@ -110,6 +127,13 @@ impl ShimHandler {
         Ok(())
     }
 
+    fn valid_pid(&self) -> BoxliteResult<libc::pid_t> {
+        i32::try_from(self.pid)
+            .ok()
+            .filter(|pid| *pid > 0)
+            .ok_or_else(|| BoxliteError::InvalidArgument(format!("invalid shim PID {}", self.pid)))
+    }
+
     /// Graceful shutdown of the recorded process: SIGTERM, wait, then SIGKILL.
     ///
     /// Signals only `self.pid` (the outer launcher). The full process-tree
@@ -125,12 +149,7 @@ impl ShimHandler {
         if let Some(child) = self.process.as_mut() {
             let pid = child.id() as libc::pid_t;
             Self::stop_spawned_child(child, timeout).or_else(|error| {
-                // A host can consume the child's wait status. Signal zero checks
-                // whether the recorded PID is absent without signalling a new owner.
-                if error.raw_os_error() == Some(libc::ECHILD)
-                    && unsafe { libc::kill(pid, 0) } == -1
-                    && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-                {
+                if is_already_reaped_child(pid, &error) {
                     Ok(())
                 } else {
                     Err(error.into())
@@ -139,12 +158,7 @@ impl ShimHandler {
         } else {
             // A reattached shim can still be our child. Both signal phases
             // wait for its exit status, including after escalation.
-            let pid = i32::try_from(self.pid)
-                .ok()
-                .filter(|pid| *pid > 0)
-                .ok_or_else(|| {
-                    BoxliteError::InvalidArgument(format!("invalid shim PID {}", self.pid))
-                })?;
+            let pid = self.valid_pid()?;
             let monitor = ProcessMonitor::from_record(PidRecord {
                 pid: self.pid,
                 start_time,
@@ -177,7 +191,7 @@ impl ShimHandler {
                     if Instant::now() >= deadline {
                         break;
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    std::thread::sleep(STOP_POLL_INTERVAL);
                 }
             }
             Err(BoxliteError::Engine(format!(
@@ -203,9 +217,49 @@ impl ShimHandler {
                 child.wait()?;
                 break;
             }
-            std::thread::sleep(Duration::from_millis(50));
+            std::thread::sleep(STOP_POLL_INTERVAL);
         }
         Ok(())
+    }
+
+    fn force_stop_spawned_child(child: &mut SpawnedChild) -> std::io::Result<()> {
+        if child.try_wait()?.is_some() {
+            return Ok(());
+        }
+        if let Err(error) = child.kill()
+            && error.raw_os_error() != Some(libc::ESRCH)
+        {
+            return Err(error);
+        }
+        child.wait()?;
+        Ok(())
+    }
+
+    fn force_stop_attached_pid(&self, timeout: Duration) -> BoxliteResult<()> {
+        let pid = self.valid_pid()?;
+        let monitor = crate::util::ProcessMonitor::new(self.pid);
+        if monitor.try_reap_or_gone()? {
+            return Ok(());
+        }
+        if unsafe { libc::kill(pid, libc::SIGKILL) } < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ESRCH) {
+                return Err(error.into());
+            }
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            if monitor.try_reap_or_gone()? {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(STOP_POLL_INTERVAL);
+        }
+        Err(BoxliteError::Engine(format!(
+            "shim {pid} did not exit after SIGKILL"
+        )))
     }
 }
 
@@ -223,8 +277,120 @@ impl VmmHandlerTrait for ShimHandler {
         // by id — *after* graceful shutdown, so libkrun can flush its virtio-blk
         // buffers first (a cgroup kill is a hard kill; reaping mid-flush risks
         // qcow2 corruption). Best-effort and idempotent.
-        let result = self.graceful_stop(None, Duration::from_secs(2));
-        self.stopped = result.is_ok();
+        let result = self.graceful_stop(None, GRACEFUL_SHUTDOWN_TIMEOUT);
+        if result.is_ok() {
+            self.stopped = true;
+        }
+        crate::jailer::reap_box(&self.box_id);
+        result
+    }
+
+    fn request_graceful_stop(&mut self) -> BoxliteResult<Option<bool>> {
+        if self.stopped {
+            return Ok(Some(true));
+        }
+        if let Some(child) = self.process.as_mut() {
+            let pid = child.id() as libc::pid_t;
+            match child.try_wait() {
+                Ok(Some(_)) => {
+                    self.stopped = true;
+                    return Ok(Some(true));
+                }
+                Ok(None) => {}
+                Err(error) if is_already_reaped_child(pid, &error) => {
+                    self.stopped = true;
+                    return Ok(Some(true));
+                }
+                Err(error) => return Err(error.into()),
+            }
+            // SAFETY: the PID comes from a successfully spawned child.
+            if unsafe { libc::kill(pid, libc::SIGTERM) } < 0 {
+                let error = std::io::Error::last_os_error();
+                if error.raw_os_error() != Some(libc::ESRCH) {
+                    return Err(error.into());
+                }
+            }
+            match child.try_wait() {
+                Ok(Some(_)) => {
+                    self.stopped = true;
+                    Ok(Some(true))
+                }
+                Ok(None) => Ok(Some(false)),
+                Err(error) if is_already_reaped_child(pid, &error) => {
+                    self.stopped = true;
+                    Ok(Some(true))
+                }
+                Err(error) => Err(error.into()),
+            }
+        } else {
+            let pid = self.valid_pid()?;
+            let monitor = crate::util::ProcessMonitor::new(self.pid);
+            if monitor.try_reap_or_gone()? {
+                self.stopped = true;
+                return Ok(Some(true));
+            }
+            if unsafe { libc::kill(pid, libc::SIGTERM) } < 0 {
+                let error = std::io::Error::last_os_error();
+                if error.raw_os_error() == Some(libc::ESRCH) {
+                    self.stopped = true;
+                    return Ok(Some(true));
+                }
+                return Err(error.into());
+            }
+            if monitor.try_reap_or_gone()? {
+                self.stopped = true;
+                return Ok(Some(true));
+            }
+            Ok(Some(false))
+        }
+    }
+
+    fn poll_stopped(&mut self) -> BoxliteResult<bool> {
+        if self.stopped {
+            return Ok(true);
+        }
+        if let Some(child) = self.process.as_mut() {
+            let pid = child.id() as libc::pid_t;
+            match child.try_wait() {
+                Ok(Some(_)) => {
+                    self.stopped = true;
+                    Ok(true)
+                }
+                Ok(None) => Ok(false),
+                Err(error) if is_already_reaped_child(pid, &error) => {
+                    self.stopped = true;
+                    Ok(true)
+                }
+                Err(error) => Err(error.into()),
+            }
+        } else {
+            let monitor = crate::util::ProcessMonitor::new(self.pid);
+            let gone = monitor.try_reap_or_gone()?;
+            if gone {
+                self.stopped = true;
+            }
+            Ok(gone)
+        }
+    }
+
+    fn finish_stop(&mut self) -> BoxliteResult<()> {
+        let result = if self.stopped {
+            Ok(())
+        } else if let Some(child) = self.process.as_mut() {
+            let pid = child.id() as libc::pid_t;
+            Self::force_stop_spawned_child(child).or_else(|error| {
+                if is_already_reaped_child(pid, &error) {
+                    Ok(())
+                } else {
+                    Err(error.into())
+                }
+            })
+        } else {
+            self.force_stop_attached_pid(GRACEFUL_SHUTDOWN_TIMEOUT)
+        };
+        if result.is_ok() {
+            self.stopped = true;
+        }
         crate::jailer::reap_box(&self.box_id);
         result
     }
@@ -257,7 +423,7 @@ impl VmmHandlerTrait for ShimHandler {
     }
 
     fn is_running(&self) -> bool {
-        crate::util::is_process_alive(self.pid)
+        !self.stopped && crate::util::is_process_alive(self.pid)
     }
 }
 
