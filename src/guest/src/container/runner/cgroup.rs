@@ -6,8 +6,10 @@ use nix::unistd::Pid;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const ROOT: &str = "/sys/fs/cgroup";
+static ROOT_SUBTREE_CONTROL_READY: AtomicBool = AtomicBool::new(false);
 
 pub(super) struct Cgroup {
     pub fd: File,
@@ -17,21 +19,8 @@ pub(super) struct Cgroup {
 impl Cgroup {
     pub(super) fn create(id: &str, limits: Option<CgroupLimits>) -> io::Result<Option<Self>> {
         let root = Path::new(ROOT);
-        let controllers = match fs::read_to_string(root.join("cgroup.controllers")) {
-            Ok(controllers) => controllers,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e),
-        };
-        // Child cgroups need the controller files even when limits are left
-        // at their defaults. Delegate all available guest controllers so
-        // privileged nested runtimes can use them too.
-        let enabled = controllers
-            .split_ascii_whitespace()
-            .map(|controller| format!("+{controller}"))
-            .collect::<Vec<_>>()
-            .join(" ");
-        if !enabled.is_empty() {
-            fs::write(root.join("cgroup.subtree_control"), enabled)?;
+        if !ensure_root_subtree_control(root)? {
+            return Ok(None);
         }
         let path = root.join(format!("boxlite:{id}"));
         create_dir_reclaiming_stale(&path)?;
@@ -155,6 +144,33 @@ fn kill_members(path: &Path) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+fn ensure_root_subtree_control(root: &Path) -> io::Result<bool> {
+    let is_standard_root = root == Path::new(ROOT);
+    if is_standard_root && ROOT_SUBTREE_CONTROL_READY.load(Ordering::Acquire) {
+        return Ok(true);
+    }
+    let controllers = match fs::read_to_string(root.join("cgroup.controllers")) {
+        Ok(controllers) => controllers,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    // Child cgroups need the controller files even when limits are left
+    // at their defaults. Delegate all available guest controllers so
+    // privileged nested runtimes can use them too.
+    let enabled = controllers
+        .split_ascii_whitespace()
+        .map(|controller| format!("+{controller}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    if !enabled.is_empty() {
+        fs::write(root.join("cgroup.subtree_control"), enabled)?;
+    }
+    if is_standard_root {
+        ROOT_SUBTREE_CONTROL_READY.store(true, Ordering::Release);
+    }
+    Ok(true)
 }
 
 fn create_dir_reclaiming_stale(path: &Path) -> io::Result<()> {
@@ -299,5 +315,18 @@ mod tests {
         drain_stale_paths(&mut queue);
         assert!(active.is_dir());
         assert!(nested_child.is_dir());
+    }
+
+    #[test]
+    fn ensure_root_subtree_control_handles_missing_and_present_controllers() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!ensure_root_subtree_control(dir.path()).unwrap());
+
+        fs::write(dir.path().join("cgroup.controllers"), "cpu memory pids\n").unwrap();
+        assert!(ensure_root_subtree_control(dir.path()).unwrap());
+        assert_eq!(
+            fs::read_to_string(dir.path().join("cgroup.subtree_control")).unwrap(),
+            "+cpu +memory +pids"
+        );
     }
 }

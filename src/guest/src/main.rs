@@ -243,8 +243,7 @@ async fn async_main(args: GuestArgs) -> BoxliteResult<()> {
     // itself. See the reaper module.
     let _ = reaper::REAPER.set(reaper::Reaper::install());
 
-    // Bind and notify the host before completing boot preparation.
-    // The server starts serving RPCs only after boot preparation finishes.
+    // Complete boot preparation, bind the listener, notify the host, and serve RPCs.
     debug!("Starting guest server on: {}", args.listen);
     GuestServer::new(layout::GuestLayout::new())
         .run(args.listen, args.notify)

@@ -90,6 +90,10 @@ impl PipelineTask<InitCtx> for GuestConnectTask {
 
         tracing::debug!(box_id = %box_id, "Guest is ready, creating session");
         let guest_session = GuestSession::new(transport);
+        if !skip_guest_wait {
+            // Warm the channel immediately after ready so handshake overlaps with GuestInitTask.
+            guest_session.preconnect();
+        }
 
         let mut ctx = ctx.lock().await;
         ctx.guest_session = Some(guest_session);
@@ -300,8 +304,9 @@ async fn wait_for_process_exit(pid: Option<u32>) -> Option<i32> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     // ─────────────────────────────────────────────────────────────────────
     // wait_for_guest_ready tests
@@ -403,6 +408,77 @@ mod tests {
             "Expected success after stale cleanup, got: {:?}",
             result
         );
+    }
+
+    pub(crate) struct SocketCleanupGuard(BoxFilesystemLayout);
+    impl Drop for SocketCleanupGuard {
+        fn drop(&mut self) {
+            self.0.sockets().remove();
+        }
+    }
+
+    pub(crate) fn test_connect_ctx(
+        skip_wait: bool,
+    ) -> (tempfile::TempDir, InitCtx, SocketCleanupGuard, [PathBuf; 2]) {
+        use crate::litebox::{config::*, init::types::InitPipelineContext};
+        use crate::runtime::{id::BoxIDMint, options::*, rt_impl::RuntimeImpl, types::ContainerID};
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let opts = BoxliteOptions {
+            home_dir: dir.path().join("rt"),
+            ..Default::default()
+        };
+        let rt = RuntimeImpl::new_for_test(opts).unwrap();
+        let id = BoxIDMint::mint();
+        let container = ContainerRuntimeConfig {
+            id: ContainerID::new(),
+        };
+        let cfg = BoxConfig {
+            id: id.clone(),
+            name: None,
+            created_at: chrono::Utc::now(),
+            container,
+            options: BoxOptions::default(),
+            engine_kind: crate::vmm::VmmKind::Libkrun,
+            box_home: rt.layout.boxes_dir().join(id.as_str()),
+        };
+        let fs = FsLayoutConfig::without_bind_mount();
+        let layout = BoxFilesystemLayout::new(cfg.box_home.clone(), fs, false);
+        layout.prepare().unwrap();
+        let paths = [layout.ready_socket_path(), layout.socket_path()];
+        let mut ctx = InitPipelineContext::new(cfg, rt, false, skip_wait, None);
+        ctx.guard.disarm();
+        ctx.layout = Some(layout.clone());
+        let ctx = std::sync::Arc::new(tokio::sync::Mutex::new(ctx));
+        (dir, ctx, SocketCleanupGuard(layout), paths)
+    }
+
+    #[tokio::test]
+    async fn test_guest_connect_warms_transport_after_ready_signal() {
+        use tokio::{net::*, time::*};
+        let (_dir, ctx, _guard, [ready, guest]) = test_connect_ctx(false);
+        let listener = UnixListener::bind(&guest).unwrap();
+        let task = tokio::spawn(Box::new(GuestConnectTask).run(ctx.clone()));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !ready.exists() {
+            assert!(Instant::now() < deadline);
+            sleep(Duration::from_millis(5)).await;
+        }
+        let pre = timeout(Duration::from_millis(100), listener.accept()).await;
+        assert!(pre.is_err(), "must not preconnect before ready");
+        let _ready = UnixStream::connect(&ready).await.unwrap();
+        task.await.unwrap().unwrap();
+        let acc = timeout(Duration::from_secs(2), listener.accept()).await;
+        acc.expect("must preconnect after ready").unwrap();
+        assert!(ctx.lock().await.guest_session.take().is_some());
+    }
+
+    #[tokio::test]
+    async fn test_guest_connect_reattach_skips_preconnect() {
+        let (_dir, ctx, _guard, [_, guest]) = test_connect_ctx(true);
+        let listener = tokio::net::UnixListener::bind(&guest).unwrap();
+        Box::new(GuestConnectTask).run(ctx).await.unwrap();
+        let acc = tokio::time::timeout(Duration::from_millis(150), listener.accept()).await;
+        assert!(acc.is_err(), "reattach must not preconnect");
     }
 
     /// When the shim process dies (invalid PID), the death branch fires
