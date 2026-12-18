@@ -1069,11 +1069,11 @@ test('B2000 refuses to silently reuse a different stage runner or shrink a live 
   })
   const plan = (resources: DeployedResource[]) =>
     runnerZonesFromState({ app, stage, region: 'us-east1', defaultZone, resources, fleet })
-  const correct = instance('Runner', 'n4d-highcpu-96')
+  const correct = instance('Runner', 'n4d-standard-96')
   assert.equal(plan([]).get('Runner'), defaultZone)
   assert.equal(plan([correct]).get('Runner'), defaultZone)
-  assert.throws(() => plan([instance('Runner', 'n4-standard-16')]), /n4d-highcpu-96/)
-  assert.throws(() => plan([correct, instance('Runner-runner-2', 'n4d-highcpu-96')]), /single runner/)
+  assert.throws(() => plan([instance('Runner', 'n4-standard-16')]), /n4d-standard-96/)
+  assert.throws(() => plan([correct, instance('Runner-runner-2', 'n4d-standard-96')]), /single runner/)
 })
 
 test('scale-out pins recorded VM and disk zones across subsequent defaults and policy updates', () => {
