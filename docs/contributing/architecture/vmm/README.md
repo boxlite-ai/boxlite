@@ -138,6 +138,8 @@ does not establish that the VM has exited.
 Both async stop and synchronous cleanup retain the run identity checks.
 Legacy PID-only records use the original `ShimHandler`. The SDK owns PID file
 cleanup, persisted Box state, watcher coordination and auto-removal.
+Force removal checks the recorded process identity before cancelling execution
+handles. If that check fails, the caller can still use the existing handle.
 
 The SDK allows two seconds after SIGTERM before escalating to SIGKILL.
 With bubblewrap the recorded PID can be the outer launcher. If the shim
@@ -841,8 +843,8 @@ exercise the same restore paths under coverage.
   owner-only permissions via `fchmodat`), accept-loop backoff, per-connection
   read/server timeouts, and HTTP dispatch (`serve`, `serve_connections`,
   `answer_with_shutdown`, `check_request`, `handle_http`) validate each request
-  before invoking the shim handler; the macOS production shim does not yet wire
-  `serve` (deferred to a follow-up PR). `src/boxlite/src/vmm/vmm_socket/transport.rs`
+  before invoking the shim handler. Libkrun runs without a control listener
+  on both Linux and macOS. `src/boxlite/src/vmm/vmm_socket/transport.rs`
   provides the cross-platform Unix-domain transport: both Linux and macOS share
   the `O_NONBLOCK` + `MSG_DONTWAIT` + Tokio readiness/deadline non-blocking path
   after connect/accept, while Linux uses `SO_SNDTIMEO` connect, `SOCK_CLOEXEC`,

@@ -1575,6 +1575,16 @@ impl RuntimeImpl {
         let mut state = state;
         if state.status.is_active() || state.pid.is_some() {
             if force {
+                // An identity refusal must leave the running box's handles usable.
+                let run = BoxRun::from_state(&state);
+                let observed = run.filter(|&run| self.watchers.exit_observed(id, run));
+                let verified = if let Some(pid) = state.pid.filter(|_| observed.is_none()) {
+                    let layout = self.layout.box_layout(id.as_str(), false)?;
+                    reconnect_for_cleanup(&config, &layout, pid)?
+                } else {
+                    None
+                };
+
                 // Evict cached handle/token and cancel in-flight exec waiters before
                 // tearing down the VM/shim so transport/Wait failures observe shutdown
                 // cancellation without leaving a cancelled parent token or stale cache
@@ -1598,15 +1608,12 @@ impl RuntimeImpl {
                 // detached box's inner pid-ns tree (inner bwrap + shim + VM) —
                 // which a single-pid kill misses, since #851 stopped tying
                 // detached boxes to the launcher's lifetime.
-                let run = BoxRun::from_state(&state);
-                let observed = run.filter(|&run| self.watchers.exit_observed(id, run));
                 let stopped = if observed.is_some() {
                     crate::jailer::reap_box(id);
                     true
                 } else if let Some(pid) = state.pid {
                     tracing::info!(box_id = %id, pid = pid, "Force stopping box process tree");
-                    let layout = self.layout.box_layout(id.as_str(), false)?;
-                    if let Some(vm) = reconnect_for_cleanup(&config, &layout, pid)? {
+                    if let Some(vm) = verified {
                         vm.stop_with_timeout(std::time::Duration::from_secs(2))?;
                         true
                     } else {
