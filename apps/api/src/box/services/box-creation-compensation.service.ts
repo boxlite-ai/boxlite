@@ -4,6 +4,7 @@ import { In } from 'typeorm'
 import { Cron, CronExpression } from '@nestjs/schedule'
 import { metrics } from '@opentelemetry/api'
 import { BoxRepository } from '../repositories/box.repository'
+import { ProxyBootStore } from '../outbound-proxy/proxy-boot.store'
 import { Box } from '../entities/box.entity'
 import { BoxCreationAdmission } from '../enums/box-creation-admission.enum'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
@@ -51,6 +52,7 @@ export class BoxCreationCompensationService {
     private readonly eventEmitter: EventEmitter2,
     private readonly redisLockProvider: RedisLockProvider,
     private readonly creationQuota: BoxCreationQuotaService,
+    private readonly proxyBoots?: ProxyBootStore,
   ) {}
 
   request(boxId: string): Promise<void> {
@@ -90,6 +92,8 @@ export class BoxCreationCompensationService {
   private async compensate(boxId: string): Promise<void> {
     const box = await this.boxRepository.findOne({ where: { id: boxId } })
     if (!box || box.creationAdmission !== BoxCreationAdmission.REJECTED) return
+    // An unacknowledged launch owns cleanup even without an ordinary job.
+    if (await this.proxyBoots?.hasPendingBoot(box.id)) return
     const activeJob = await this.boxRepository.manager.getRepository(Job).exists({
       where: {
         resourceType: ResourceType.BOX,

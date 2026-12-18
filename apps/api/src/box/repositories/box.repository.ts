@@ -158,6 +158,10 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
       if (box.state !== BoxState.STARTED || box.desiredState !== BoxDesiredState.STARTED || !box.runnerId) {
         throw new ConflictException('Outbound policy updates require a running box')
       }
+      // Every reservation takes the same Box lock. Read pins after acquiring
+      // it so a reservation that committed while we waited cannot be missed.
+      const pins = await manager.query('SELECT 1 FROM outbound_proxy_reference WHERE box_id = $1 LIMIT 1', [box.id])
+      if (pins.length) throw new ProxyCoordinationRequired()
       const previous: OutboundPolicy = {
         mode: box.outboundEnabled ? 'enabled' : 'disabled',
         allow_net: box.outboundAllowNet ?? [],
@@ -725,11 +729,18 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
       void this.creationQuota.trackCommitted(box.organizationId, box.id)
     }
 
-    await this.invalidateLookupCacheOnUpdate(box, previousBox)
-    this.emitUpdateEvents(box, previousBox, params.cause)
-    await this.afterBoxWrite(box, previousBox)
-
+    await this.publishCommittedUpdate(box, previousBox, params.cause)
     return box
+  }
+
+  async publishCommittedUpdate(
+    box: Box,
+    previousBox: OrganizationActivitySource & Pick<Box, 'name' | 'authToken' | 'inboundEnabled'>,
+    cause?: BoxStateCause,
+  ): Promise<void> {
+    await this.invalidateLookupCacheOnUpdate(box, previousBox)
+    this.emitUpdateEvents(box, previousBox, cause)
+    await this.afterBoxWrite(box, previousBox)
   }
 
   private async withCreationAdmission(
@@ -1734,7 +1745,7 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
   /**
    * Invalidates the box lookup cache for the updated box.
    */
-  private invalidateLookupCacheOnUpdate(
+  invalidateLookupCacheOnUpdate(
     updatedBox: Box,
     previousBox: Pick<Box, 'organizationId' | 'name' | 'authToken'>,
   ): Promise<void> {
@@ -1808,5 +1819,11 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
         new BoxOrganizationUpdatedEvent(updatedBox, previousBox.organizationId, updatedBox.organizationId),
       )
     }
+  }
+}
+
+export class ProxyCoordinationRequired extends ConflictException {
+  constructor() {
+    super('Outbound policy requires proxy coordination')
   }
 }

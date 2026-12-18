@@ -7,6 +7,12 @@ import { BoxState } from '../enums/box-state.enum'
 
 export type CheckpointKind = 'disk' | 'full'
 export type CheckpointState = 'creating' | 'ready' | 'failed' | 'deleting'
+export interface CheckpointProxy {
+  organizationId: string
+  registrationId: string
+  revision: number
+  udp: 'blocked' | 'proxy'
+}
 export type CheckpointEnvironment = Pick<
   Box,
   | 'image'
@@ -32,7 +38,7 @@ export type CheckpointEnvironment = Pick<
   | 'autoStop'
   | 'autoDelete'
   | 'autoResume'
->
+> & { outboundProxy?: CheckpointProxy }
 
 /** Mirrors runner/pkg/checkpoint.Artifact; immutable once an export is accepted. */
 export interface CheckpointArchive {

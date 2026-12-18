@@ -29,7 +29,12 @@ type ProtectedAllocation struct {
 	InFlight     bool   `json:"in_flight,omitempty"`
 	BootAttempt  string `json:"boot_attempt,omitempty"`
 	Booted       bool   `json:"booted,omitempty"`
+	Direct       bool   `json:"settled_direct,omitempty"`
 	ExistingName string `json:"existing_name,omitempty"`
+}
+
+func (a ProtectedAllocation) UnstartedMigration() bool {
+	return !a.Booted && !a.InFlight && a.NativeID != "" && a.BootAttempt == "" && strings.HasPrefix(a.Fingerprint, "migration:disk:")
 }
 
 func (a ProtectedAllocation) NativeName() string {

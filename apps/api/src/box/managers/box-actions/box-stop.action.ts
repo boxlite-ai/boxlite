@@ -14,6 +14,7 @@ import { RunnerAdapterFactory } from '../../runner-adapter/runnerAdapter'
 import { BoxRepository } from '../../repositories/box.repository'
 import { RedisLockProvider } from '../../common/redis-lock.provider'
 import { WithSpan } from '../../../common/decorators/otel.decorator'
+import { ProxyBootService } from '../../outbound-proxy/proxy-boot.service'
 
 @Injectable()
 export class BoxStopAction extends BoxAction {
@@ -22,6 +23,7 @@ export class BoxStopAction extends BoxAction {
     protected runnerAdapterFactory: RunnerAdapterFactory,
     protected boxRepository: BoxRepository,
     protected redisLockProvider: RedisLockProvider,
+    private readonly proxyBoot?: ProxyBootService,
   ) {
     super(runnerService, runnerAdapterFactory, boxRepository, redisLockProvider)
   }
@@ -36,6 +38,7 @@ export class BoxStopAction extends BoxAction {
     const runnerAdapter = await this.runnerAdapterFactory.create(runner)
 
     if (box.state === BoxState.STARTED) {
+      if (await this.proxyBoot?.stopIfBound(box, runner, context.request?.causeFor(box))) return DONT_SYNC_AGAIN
       // stop box
       await runnerAdapter.stopBox(box.id, force)
       await this.updateBoxState(box, BoxState.STOPPING, context)

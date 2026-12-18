@@ -30,6 +30,7 @@ import { EventEmitter2 } from '@nestjs/event-emitter'
 import { BoxState } from '../enums/box-state.enum'
 import { RunnerAdapterFactory, RunnerInfo } from '../runner-adapter/runnerAdapter'
 import { VOLUME_MOUNT_OPTIONS_CAPABILITY } from '../utils/runner-volume-mount-options'
+import { readyForProxy, V2_HEALTH_TIMEOUT_MS } from '../utils/proxy-runner'
 import { RedisLockProvider } from '../common/redis-lock.provider'
 import { TypedConfigService } from '../../config/typed-config.service'
 import { LogExecution } from '../../common/decorators/log-execution.decorator'
@@ -74,6 +75,7 @@ export class GetRunnerParams {
   availabilityScoreThreshold?: number
   requiresPrivileged?: boolean
   requiredCapability?: string
+  requiresProxy?: boolean
 }
 
 @Injectable()
@@ -396,7 +398,9 @@ export class RunnerService {
 
     const cacheKey = `available:${JSON.stringify(params)}`
     const cached = this.topScoreRunnersCache.get(cacheKey)
-    if (cached) return cached.map((runner) => copyEntity(runner))
+    if (cached && (!params.requiresProxy || cached.every(readyForProxy))) {
+      return cached.map((runner) => copyEntity(runner))
+    }
 
     const generation = this.runnerSelectionGeneration
     // Captured before the read for the same anti-stale-fill contract findOne
@@ -417,7 +421,9 @@ export class RunnerService {
       }
       const { requiredCapability } = params
       const eligible = candidates.filter(
-        (runner) => requiredCapability === undefined || runner.capabilities?.includes(requiredCapability),
+        (runner) =>
+          (!params.requiresProxy || readyForProxy(runner)) &&
+          (requiredCapability === undefined || runner.capabilities?.includes(requiredCapability)),
       )
       if (requiredCapability !== undefined && eligible.length === 0 && candidates.length > 0) {
         this.logger.warn(
@@ -800,7 +806,7 @@ export class RunnerService {
 
     // v2 runners report health every ~10 seconds via the healthcheck endpoint
     // Allow 60 seconds (6 missed healthchecks) before marking as UNRESPONSIVE
-    const healthCheckThresholdMs = 60 * 1000
+    const healthCheckThresholdMs = V2_HEALTH_TIMEOUT_MS
 
     if (runner.lastChecked < this.serviceStartTime) {
       // Allow the runner a grace period to re-establish health checks
@@ -891,7 +897,13 @@ export class RunnerService {
                   const finalAssignedBoxCount = await entityManager.count(Box, {
                     where: { runnerId: runner.id },
                   })
-                  if (finalAssignedBoxCount > 0) {
+                  // A move retains its old owner until disk retirement is acknowledged.
+                  const [pendingMove] = await entityManager.query(
+                    `SELECT 1 FROM box_migration m JOIN outbound_proxy_reference p ON p.box_id=m."boxId"
+                      WHERE m."runnerId"=$1 AND p.intent ? 'migration' LIMIT 1`,
+                    [runner.id],
+                  )
+                  if (finalAssignedBoxCount > 0 || pendingMove) {
                     this.logger.warn(
                       `Runner ${runner.id} received ${finalAssignedBoxCount} box assignments during decommission verification`,
                     )

@@ -726,6 +726,129 @@ async fn failed_box_retry_reuses_rootfs_and_pinned_provenance_only_when_disk_exi
 
 #[tokio::test]
 async fn initial_start_failure_after_disk_creation_preserves_resolved_image_and_resize_on_retry() {
+    assert_fresh_disk_and_retry(None).await;
+}
+
+#[tokio::test]
+async fn protected_fresh_allocation_builds_its_own_disk_and_reuses_it_on_retry() {
+    assert_fresh_disk_and_retry(Some(crate::net::OutboundRevision::fresh())).await;
+}
+
+#[tokio::test]
+async fn protected_checkpoint_reopens_only_the_verified_disk_on_first_boot_and_retry() {
+    use crate::litebox::archive::{ArchiveManifest, disk::build_archive, sha256_file};
+    use crate::runtime::options::BoxArchive;
+
+    let (digest, config_digest, manifest, config) = oci_manifest_fixture("saved-command");
+    let host = registry_serving(vec![
+        (
+            format!("/v2/acme/app/manifests/{digest}"),
+            200,
+            MANIFEST_TYPE,
+            manifest,
+        ),
+        (
+            format!("/v2/acme/app/blobs/{config_digest}"),
+            200,
+            "application/json",
+            config,
+        ),
+    ])
+    .await;
+    let home = TempDir::new_in("/tmp").unwrap();
+    let options = BoxliteOptions {
+        home_dir: home.path().join("runtime"),
+        image_registries: vec![ImageRegistry::http(&host)],
+        ..Default::default()
+    };
+    let runtime = RuntimeImpl::new_for_test(options.clone()).unwrap();
+    let source = home.path().join("root.qcow2");
+    crate::disk::qcow2::write_test_qcow2(&source, None);
+    let checksum = sha256_file(&source).unwrap();
+    let archive = home.path().join("restore.boxlite");
+    build_archive(
+        &archive,
+        &ArchiveManifest {
+            version: 3,
+            box_name: None,
+            image: "acme/app:mutable".into(),
+            box_options: None,
+            guest_disk_checksum: String::new(),
+            container_disk_checksum: checksum.clone(),
+            exported_at: Utc::now().to_rfc3339(),
+        },
+        &source,
+        1,
+    )
+    .unwrap();
+    let attempt = crate::net::OutboundRevision::fresh();
+    let pinned = format!("{host}/acme/app@{digest}");
+    let unpinned =
+        BoxArchive::runner_checkpoint(&archive, attempt.clone(), "acme/app:latest".into());
+    let error = runtime
+        .import_box(unpinned, Some("restored".into()))
+        .await
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("Invalid protected checkpoint"));
+    let import = BoxArchive::runner_checkpoint(&archive, attempt.clone(), pinned.clone());
+    let restored = runtime
+        .import_box(import, Some("restored".into()))
+        .await
+        .unwrap();
+    let id = restored.id().clone();
+    drop(restored);
+    runtime.shutdown_token.cancel();
+    drop(runtime);
+
+    let runtime = RuntimeImpl::new_for_test(options).unwrap();
+    let (config, state) = runtime.box_manager.box_by_id(&id).unwrap().unwrap();
+    assert_eq!(state.status, BoxStatus::Configured);
+    assert_eq!(config.options.advanced.runner_allocation(), Some(&attempt));
+    assert!(matches!(config.options.network, NetworkSpec::Disabled));
+    assert!(!config.options.removes_on_stop());
+    assert!(matches!(&config.options.rootfs, RootfsSpec::Image(image) if image == &pinned));
+    let layout = runtime.layout.box_layout(id.as_str(), false).unwrap();
+    let prepare = |state| {
+        let (_, mut ctx) = BoxBuilder::new(runtime.clone(), config.clone(), state, None)
+            .unwrap()
+            .prepare_context()
+            .unwrap();
+        ctx.guard.disarm();
+        assert!(ctx.reuse_rootfs);
+        ctx.layout = Some(layout.clone());
+        Arc::new(tokio::sync::Mutex::new(ctx))
+    };
+    Box::new(ContainerRootfsTask)
+        .run(prepare(state.clone()))
+        .await
+        .unwrap();
+    assert_eq!(sha256_file(&layout.disk_path()).unwrap(), checksum);
+    let mut retry = state;
+    retry.mark_failed("interrupted before spawn");
+    Box::new(ContainerRootfsTask)
+        .run(prepare(retry.clone()))
+        .await
+        .unwrap();
+    assert_eq!(sha256_file(&layout.disk_path()).unwrap(), checksum);
+    std::fs::write(layout.disk_path(), b"different").unwrap();
+    assert!(
+        Box::new(ContainerRootfsTask)
+            .run(prepare(retry.clone()))
+            .await
+            .is_err()
+    );
+    std::fs::remove_file(layout.disk_path()).unwrap();
+    assert!(
+        Box::new(ContainerRootfsTask)
+            .run(prepare(retry))
+            .await
+            .is_err()
+    );
+    assert!(!layout.disk_path().exists());
+}
+
+async fn assert_fresh_disk_and_retry(allocation: Option<crate::net::OutboundRevision>) {
     let (initial_digest, initial_cfg_digest, initial_manifest, initial_cfg) =
         oci_manifest_fixture("initial-build");
 
@@ -781,7 +904,7 @@ async fn initial_start_failure_after_disk_creation_preserves_resolved_image_and_
         .ok();
 
     let id = BoxIDMint::mint();
-    let config = BoxConfig {
+    let mut config = BoxConfig {
         id: id.clone(),
         name: None,
         created_at: Utc::now(),
@@ -805,6 +928,10 @@ async fn initial_start_failure_after_disk_creation_preserves_resolved_image_and_
     std::fs::create_dir_all(layout.root()).expect("create box dir");
     std::fs::create_dir_all(layout.shared_dir()).expect("create shared dir");
 
+    assert!(!layout.disk_path().exists());
+    if let Some(attempt) = allocation {
+        config.options.advanced.set_runner_allocation(attempt);
+    }
     let initial_state = BoxState::new();
     runtime
         .box_manager

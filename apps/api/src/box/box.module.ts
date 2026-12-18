@@ -41,6 +41,13 @@ import { BoxStartAction } from './managers/box-actions/box-start.action'
 import { BoxStopAction } from './managers/box-actions/box-stop.action'
 import { BoxDestroyAction } from './managers/box-actions/box-destroy.action'
 import { BoxRepository } from './repositories/box.repository'
+import { ProxyCredentialCipher } from './outbound-proxy/proxy-credential-cipher'
+import { ProxyRouteService } from './outbound-proxy/proxy-route.service'
+import { ProxyMigration } from './outbound-proxy/proxy-migration'
+import { ProxyBootStore } from './outbound-proxy/proxy-boot.store'
+import { ProxyExchange } from './outbound-proxy/proxy-exchange'
+import { ProxyBootService } from './outbound-proxy/proxy-boot.service'
+import { ProxyBootController } from './controllers/proxy-boot.controller'
 import { RegionModule } from '../region/region.module'
 import { ImageModule } from '../image/image.module'
 import { Region } from '../region/entities/region.entity'
@@ -120,6 +127,7 @@ import { BoxCreationCompensationService } from './services/box-creation-compensa
     ]),
   ],
   controllers: [
+    ProxyBootController,
     SecretCredentialController,
     BoxController,
     RunnerController,
@@ -131,6 +139,14 @@ import { BoxCreationCompensationService } from './services/box-creation-compensa
     FeatureUsageController,
   ],
   providers: [
+    {
+      provide: ProxyCredentialCipher,
+      useFactory: () => new ProxyCredentialCipher(process.env.OUTBOUND_PROXY_REGISTRY_KEYS),
+    },
+    ProxyRouteService,
+    ProxyBootService,
+    ProxyBootStore,
+    ProxyExchange,
     BoxSecretCleanupService,
     OrgSecretRetirementService,
     SecretCredentialService,
@@ -167,6 +183,7 @@ import { BoxCreationCompensationService } from './services/box-creation-compensa
     BoxBillingStateService,
     BillingSnapshots,
     BoxMigrationManager,
+    ProxyMigration,
     BoxMigrationJobReceiver,
     TunnelService,
     DomainService,
@@ -202,6 +219,7 @@ import { BoxCreationCompensationService } from './services/box-creation-compensa
     },
   ],
   exports: [
+    ProxyCredentialCipher,
     OrgSecretRetirementService,
     SecretServerClient,
     CheckpointService,

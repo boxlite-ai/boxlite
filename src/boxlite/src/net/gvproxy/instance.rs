@@ -78,14 +78,17 @@ impl GvproxyInstance {
         logging::init_logging();
 
         let socket_path = config.socket_path.clone();
-        let id = match managed {
-            Some(seed) => ffi::create_managed_instance(
+        let id = match (managed, revision) {
+            (Some(seed), _) => ffi::create_managed_instance(
                 &config,
                 &seed.policy.revision,
                 seed.route,
                 seed.recovery_gate,
             )?,
-            None => ffi::create_instance(&config, revision)?,
+            // A revisioned shim can bind its first proxy while the guest is
+            // running. DNS and the owner-aware link must precede attachment.
+            (None, Some(revision)) => ffi::create_managed_instance(&config, revision, None, None)?,
+            (None, None) => ffi::create_instance(&config, None)?,
         };
 
         tracing::info!(id, ?socket_path, "Created GvproxyInstance");

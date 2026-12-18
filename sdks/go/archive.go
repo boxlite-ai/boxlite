@@ -148,6 +148,26 @@ func (b *Box) ExportWithOptions(ctx context.Context, dest string, opts ExportOpt
 // Import never consumes or deletes archivePath. The caller owns the archive
 // and is responsible for retaining, moving, or deleting it.
 func (r *Runtime) Import(ctx context.Context, archivePath, name string) (*Box, error) {
+	return r.importArchive(ctx, archivePath, name, nil)
+}
+
+type runnerCheckpoint struct {
+	attempt, image string
+}
+
+// ImportRunnerCheckpoint creates a protected local allocation. The Runner
+// obtains the attempt and pinned image from the authorized control plane.
+func (r *Runtime) ImportRunnerCheckpoint(ctx context.Context, archivePath, name, attempt, image string) (*Box, error) {
+	if err := validateArchiveArgument(attempt, "attempt", false); err != nil {
+		return nil, err
+	}
+	if err := validateArchiveArgument(image, "pinned image", false); err != nil {
+		return nil, err
+	}
+	return r.importArchive(ctx, archivePath, name, &runnerCheckpoint{attempt, image})
+}
+
+func (r *Runtime) importArchive(ctx context.Context, archivePath, name string, checkpoint *runnerCheckpoint) (*Box, error) {
 	if err := validateArchiveArgument(archivePath, "archive path", false); err != nil {
 		return nil, err
 	}
@@ -174,14 +194,16 @@ func (r *Runtime) Import(ctx context.Context, archivePath, name string) (*Box, e
 	}
 
 	var cError C.CBoxliteError
-	code := C.boxlite_runtime_import(
-		r.handle,
-		cArchivePath,
-		cName,
-		C.cbRuntimeImport(),
-		handleToPtr(handle),
-		&cError,
-	)
+	var code C.enum_BoxliteErrorCode
+	if checkpoint == nil {
+		code = C.boxlite_runtime_import(r.handle, cArchivePath, cName, C.cbRuntimeImport(), handleToPtr(handle), &cError)
+	} else {
+		attempt, image := toCString(checkpoint.attempt), toCString(checkpoint.image)
+		defer C.free(unsafe.Pointer(attempt))
+		defer C.free(unsafe.Pointer(image))
+		code = C.boxlite_runtime_import_runner_checkpoint(r.handle, cArchivePath, cName, attempt, image,
+			C.cbRuntimeImport(), handleToPtr(handle), &cError)
+	}
 	if code != C.Ok {
 		deleteHandleForDispatch(handle)
 		return nil, freeError(&cError)

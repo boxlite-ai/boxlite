@@ -262,7 +262,9 @@ impl BoxImpl {
             // Phase 2: Checksum + manifest + archive run with VM resumed.
             // These only read static temp files, no disk consistency needed.
             let config_name = self.config.name.clone();
-            let config_options = self.options_for_copy().await?;
+            let mut config_options = self.options_for_copy().await?;
+            // A checkpoint carries guest data, not authority over the source allocation.
+            config_options.advanced.clear_runner_identity();
             let box_id_str = self.id().to_string();
             let dest = dest.to_path_buf();
 

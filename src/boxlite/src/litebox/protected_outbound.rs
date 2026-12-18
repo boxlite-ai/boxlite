@@ -20,6 +20,8 @@ pub struct ProtectedRouteSnapshot {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProtectedRouteUpdate {
+    #[serde(default)]
+    pub reserved_at_ms: u64,
     pub attempt_id: OutboundRevision,
     pub predecessor: ProtectedRouteSnapshot,
     pub candidate: ProtectedRouteSnapshot,
@@ -46,6 +48,8 @@ pub enum ProtectedRouteOperation {
     RetirePrepared {
         attempt_id: OutboundRevision,
         predecessor: ProtectedRouteSnapshot,
+        #[serde(default)]
+        reserved_at_ms: u64,
     },
     SettleUnbind {
         attempt_id: OutboundRevision,
@@ -81,7 +85,8 @@ impl ProtectedRouteMaterial {
 #[serde(deny_unknown_fields)]
 pub struct ProtectedRouteRequest {
     pub runner_id: OutboundRevision,
-    pub epoch: OutboundRevision,
+    /// Only a read-only inspection of an unbound boot can discover its epoch.
+    pub epoch: Option<OutboundRevision>,
     pub command: ProtectedRouteOperation,
     pub doh_url: String,
     pub doh_address: SocketAddr,
@@ -139,8 +144,13 @@ impl ProtectedRouteControl {
 
 #[derive(Debug, Serialize)]
 pub struct ProtectedRouteReceipt {
+    pub boot: super::protected_boot::ProtectedBootReceipt,
+    pub settled_direct: bool,
     pub runner_id: OutboundRevision,
     pub epoch: OutboundRevision,
+    pub ordinary_pending: bool,
+    pub last_applied: Option<ProtectedRouteUpdate>,
+    pub drained_attempt: Option<OutboundRevision>,
     pub durable: ProtectedRouteSnapshot,
     pub installed: Option<ProtectedRouteSnapshot>,
     #[serde(skip_serializing_if = "Option::is_none")]

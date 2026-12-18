@@ -118,6 +118,45 @@ pub unsafe extern "C" fn boxlite_runtime_import(
             runtime,
             archive_path,
             name_or_null,
+            None,
+            cb,
+            user_data,
+            out_error,
+        )
+    }
+}
+
+/// Import a verified disk for an assigned local Runner. The allocation and
+/// pinned image must come from the authorized restore, outside the archive.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn boxlite_runtime_import_runner_checkpoint(
+    runtime: *mut CBoxliteRuntime,
+    archive_path: *const c_char,
+    name: *const c_char,
+    attempt: *const c_char,
+    pinned_image: *const c_char,
+    cb: CRuntimeImportCb,
+    user_data: *mut c_void,
+    out_error: *mut CBoxliteError,
+) -> BoxliteErrorCode {
+    unsafe {
+        let identity = parse_required_string(attempt, "attempt")
+            .and_then(boxlite::net::OutboundRevision::parse)
+            .and_then(|id| {
+                parse_required_string(pinned_image, "pinned_image").map(|image| (id, image))
+            });
+        let identity = match identity {
+            Ok(identity) => identity,
+            Err(error) => {
+                write_error(out_error, error);
+                return BoxliteErrorCode::InvalidArgument;
+            }
+        };
+        import_box(
+            runtime,
+            archive_path,
+            name,
+            Some(identity),
             cb,
             user_data,
             out_error,
@@ -182,6 +221,7 @@ unsafe fn import_box(
     runtime: *mut RuntimeHandle,
     archive_path: *const c_char,
     name_or_null: *const c_char,
+    checkpoint: Option<(boxlite::net::OutboundRevision, String)>,
     cb: CRuntimeImportCb,
     user_data: *mut c_void,
     out_error: *mut FFIError,
@@ -224,7 +264,12 @@ unsafe fn import_box(
             let _runtime_drop_guard = TokioRuntimeDropGuard::new(task_tokio_rt);
             // Local runtimes intentionally trust caller-managed archives. A
             // REST server applies its own untrusted-upload policy server-side.
-            let archive = BoxArchive::new(archive_path);
+            let archive = match checkpoint {
+                Some((attempt, image)) => {
+                    BoxArchive::runner_checkpoint(archive_path, attempt, image)
+                }
+                None => BoxArchive::new(archive_path),
+            };
             let result = runtime.import_box(archive, name).await.map(|handle| {
                 let box_id = handle.id().clone();
                 OwnedFfiPtr::new(Box::new(BoxHandle {

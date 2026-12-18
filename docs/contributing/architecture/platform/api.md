@@ -760,6 +760,39 @@ For members, each proxy operation checks the intersection of current role
 grants and key scopes before replay. Editing a role preserves the key.
 Restoring a grant restores access while the key remains valid.
 
+Within an organization, `write:boxes` lets a caller select a proxy by name
+for a Box they can modify. This includes authenticated proxies. Grant
+`read:proxies` separately to let the caller discover names and addresses.
+
+There is no per-proxy use grant. Register a proxy only if Box writers in
+that organization may use its network access.
+
+For example, to use the registered proxy when creating a Box, include the
+following fields in the request to `POST /v1/boxes`.
+
+```json
+{
+  "image": "alpine:latest",
+  "network": {
+    "outbound": { "mode": "enabled", "allow_net": ["example.org"], "proxy": "build-egress" }
+  }
+}
+```
+
+Read the name in `network.outbound.proxy` on the Box. This field never
+contains the endpoint or credentials. For an existing running Box, send
+`{"proxy":"build-egress"}` to `PUT /v1/boxes/{id}/network/outbound` to
+bind or switch, or `{"proxy":null}` to unbind.
+
+Send rule changes separately to that same URL. Changing the proxy preserves
+the current rules, and replacing the rules preserves the current binding.
+If the Runner cannot prove it owns the running Box's network, binding fails
+before it receives any proxy credentials.
+
+On a successful stop the Runner keeps the native allocation. A restart
+uses its saved proxy version and resolves volume mounts again. The API
+checks the new boot receipt before reporting the Box as started.
+
 Set these grants in the optional `proxyPermissions` array on roles and API
 keys. A role update that omits the array preserves its proxy grants. An empty
 array removes them, provided the role retains another permission.
@@ -772,6 +805,14 @@ Rotate with a fresh key ID and distribute the ring with both keys before
 switching writers. Keep old keys while stored credentials or rollbacks need
 them. Reusing an ID with different key material can make credentials unreadable
 even if startup succeeds.
+
+With a writer already selected, the API accepts at most one unused key ID.
+Startup validates the ring and leaves that writer in place. Activation checks
+the expected predecessor under the selector lock and can safely repeat when
+the target is already selected.
+
+At the encryption limit the API can still decrypt saved credentials.
+Rotate to a new ID before attempting further encryption.
 
 A missing key ring leaves ordinary Boxes available and registry operations
 return HTTP 503.

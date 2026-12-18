@@ -31,14 +31,22 @@ func (c *Client) ExportCheckpoint(ctx context.Context, boxId, destDir, kind stri
 	if err != nil {
 		return checkpoint.CaptureResult{}, err
 	}
-	if info.State != requiredState {
-		return checkpoint.CaptureResult{}, fmt.Errorf("checkpoint source must be %s (got %s)", requiredState, info.State)
-	}
+	return c.captureCheckpoint(ctx, boxId, destDir, info, requiredState, options)
+}
+
+func checkpointImage(info *boxlite.BoxInfo) (string, error) {
 	digest := ""
 	if info.ResolvedImage != nil {
 		digest = info.ResolvedImage.ManifestDigest
 	}
-	pinned, err := checkpoint.PinImage(info.Image, digest)
+	return checkpoint.PinImage(info.Image, digest)
+}
+
+func (c *Client) captureCheckpoint(ctx context.Context, boxId, destDir string, info *boxlite.BoxInfo, requiredState boxlite.State, options boxlite.ExportOptions) (checkpoint.CaptureResult, error) {
+	if info.State != requiredState {
+		return checkpoint.CaptureResult{}, fmt.Errorf("checkpoint source must be %s (got %s)", requiredState, info.State)
+	}
+	pinned, err := checkpointImage(info)
 	if err != nil {
 		return checkpoint.CaptureResult{}, err
 	}

@@ -47,13 +47,32 @@ export class CheckpointJobReceiver {
       await this.handleImportCompletion(notification.id)
       return
     }
+    await this.finishCapture(notification.id)
+  }
+
+  // Adapt only the verified export receipt. No claimable source job exists.
+  async finishProtectedExport(checkpoint: Checkpoint, archive: Record<string, unknown> | null) {
+    if (!checkpoint.environment.outboundProxy || !checkpoint.exportJobId) return
+    const exportResult = new Job({
+      id: checkpoint.exportJobId,
+      type: JobType.EXPORT_CHECKPOINT,
+      runnerId: checkpoint.sourceRunnerId,
+      resourceId: checkpoint.sourceBoxId,
+      resourceType: ResourceType.BOX,
+      status: archive ? JobStatus.COMPLETED : JobStatus.FAILED,
+    })
+    exportResult.resultMetadata = archive ? JSON.stringify(archive) : null
+    await this.finishCapture(exportResult.id, exportResult)
+  }
+
+  private async finishCapture(id: string, protectedExport?: Job) {
     let source: Box | null = null
     let boxPendingCleared = false
     let queuedUpload: Job | null = null
     const ready = await this.dataSource.transaction(async (manager) => {
       // The persisted job is authoritative. A delayed caller must not replace
       // current terminal metadata or advance a different checkpoint operation.
-      const job = await manager.findOneBy(Job, { id: notification.id })
+      const job = protectedExport ?? (await manager.findOneBy(Job, { id }))
       if (!job || !isCheckpointJobType(job.type) || ![JobStatus.COMPLETED, JobStatus.FAILED].includes(job.status))
         return
       const checkpoint = await manager.findOne(Checkpoint, {
@@ -63,6 +82,7 @@ export class CheckpointJobReceiver {
       if (!checkpoint || job.runnerId !== checkpoint.sourceRunnerId) return
       const exporting = job.type === JobType.EXPORT_CHECKPOINT
       if (exporting) {
+        if (!!checkpoint.environment.outboundProxy !== !!protectedExport) return
         if (
           job.resourceType !== ResourceType.BOX ||
           job.resourceId !== checkpoint.sourceBoxId ||
@@ -339,6 +359,16 @@ export class CheckpointJobReceiver {
   // changes in the transaction make concurrent cron/callback delivery harmless.
   @Cron(CronExpression.EVERY_10_SECONDS, { name: 'checkpoint-job-reconciliation' })
   async reconcile(): Promise<void> {
+    // A dead API replica cannot finish its short-lived poll exchange. Release
+    // its source slot without recapturing a disk under a stale identity.
+    const expired = await this.dataSource
+      .getRepository(Checkpoint)
+      .createQueryBuilder('cp')
+      .where(`cp.state = 'creating' AND cp."activeJobId" = cp."exportJobId"`)
+      .andWhere(`cp.environment ? 'outboundProxy' AND cp."createdAt" < now() - interval '1 minute'`)
+      .limit(100)
+      .getMany()
+    for (const checkpoint of expired) await this.finishProtectedExport(checkpoint, null)
     const jobs = await this.dataSource
       .getRepository(Job)
       .createQueryBuilder('job')
@@ -362,7 +392,10 @@ export class CheckpointJobReceiver {
   }
 }
 
-function validateArchive(value: Record<string, unknown> | null, checkpoint: Checkpoint): CheckpointArchive | null {
+export function validateArchive(
+  value: Record<string, unknown> | null,
+  checkpoint: Pick<Checkpoint, 'kind' | 'id' | 'sourceBoxId' | 'exportJobId' | 'arcPath'>,
+): CheckpointArchive | null {
   const kind = checkpoint.kind ?? 'disk'
   const reportedKind = value?.kind === undefined ? 'disk' : value.kind
   const memorySizeBytes = value?.memorySizeBytes

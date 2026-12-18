@@ -111,6 +111,98 @@ func (s *nativeArchiveStore) Download(_ context.Context, _ string, path string) 
 	return os.WriteFile(path, s.data, 0600)
 }
 
+func TestProtectedCheckpointNativeImport(t *testing.T) {
+	ctx := t.Context()
+	home := t.TempDir()
+	rt, err := sdk.NewRuntime(sdk.WithHomeDir(home))
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &Client{runtime: rt, homeDir: home, boxes: make(map[string]*sdk.Box), logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	t.Cleanup(func() { _ = client.Close() })
+	target := "ProxyDisk002"
+	image := "example.invalid/app@sha256:" + strings.Repeat("a", 64)
+	seed := checkpointSourceFixture(t, image)
+	data, err := os.ReadFile(seed.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := &nativeArchiveStore{data: data}
+	artifacts := checkpoint.Artifacts{Root: filepath.Join(home, "work", "archives")}
+	ref := checkpoint.Reference{CheckpointID: uuid.NewString(), ExportJobID: uuid.NewString(), SourceBoxID: uuid.NewString(), ArcPath: "gs://archives/" + uuid.NewString() + ".boxlite"}
+	request := checkpoint.RestoreRequest{
+		OperationID: uuid.NewString(), Sequence: 1, Target: target, Mode: "create",
+		Archive:     checkpoint.Artifact{Reference: ref, PinnedImage: image, SHA256: seed.SHA256, SizeBytes: int64(len(data))},
+		PlatformEnv: map[string]string{"BOXLITE_BOX_ID": target},
+	}
+	importDisk := func(req checkpoint.RestoreRequest, prep ProtectedPreparation) (string, error) {
+		return client.ImportProtectedCheckpoint(ctx, req, prep, artifacts, store)
+	}
+	prep := preparationFor(uuid.NewString())
+	denied := prep
+	denied.Authorize = func(context.Context) error { return context.Canceled }
+	if _, err := importDisk(request, denied); err == nil || store.downloads != 0 {
+		t.Fatal("unauthorized checkpoint download")
+	}
+	invalid := request
+	invalid.Mode = "recover"
+	if _, err := importDisk(invalid, prep); err == nil || store.downloads != 0 {
+		t.Fatal("protected import accepted in-place recovery")
+	}
+	interrupted := prep
+	checks := 0
+	interrupted.Authorize = func(context.Context) error {
+		checks++
+		if checks > 1 {
+			return context.Canceled
+		}
+		return nil
+	}
+	if _, err := importDisk(request, interrupted); err == nil || store.downloads != 1 {
+		t.Fatal("revoked authorization did not stop import after download")
+	}
+	owner, err := client.checkpointOperations().ProtectedAllocation(target)
+	if err != nil || owner == nil || owner.NativeID != "" {
+		t.Fatalf("invalid reservation before native commit: %+v %v", owner, err)
+	}
+	if _, err := rt.GetInfo(ctx, owner.NativeName()); !sdk.IsNotFound(err) {
+		t.Fatalf("revoked import created a native Box: %v", err)
+	}
+	id, err := importDisk(request, prep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := rt.GetInfo(ctx, id)
+	if err != nil || info.State != sdk.StateConfigured || info.Name != owner.NativeName() || info.PID != 0 {
+		t.Fatalf("unexpected imported Box: %+v %v", info, err)
+	}
+	if _, err := client.ExportCheckpoint(ctx, target, t.TempDir(), ""); err == nil {
+		t.Fatal("ordinary export accepted a protected target")
+	}
+	// Recreate the durable state after native commit but before recording its ID.
+	lease, err := client.checkpointOperations().Lock(ctx, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = lease.SaveProtectedAllocation(*owner)
+	lease.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	changed := request
+	changed.Archive.PinnedImage = "example.invalid/other@sha256:" + strings.Repeat("b", 64)
+	if _, err := importDisk(changed, prep); err == nil {
+		t.Fatal("accepted a different image for the same attempt")
+	}
+	if _, err := importDisk(request, preparationFor(uuid.NewString())); err == nil {
+		t.Fatal("accepted another attempt for this target")
+	}
+	replay, err := importDisk(request, prep)
+	if err != nil || replay != id || store.downloads != 2 {
+		t.Fatalf("retry replaced the disk: id=%q want=%q downloads=%d err=%v", replay, id, store.downloads, err)
+	}
+}
+
 func TestCheckpointNativeRestoreKeepsFailedImportAndPersistsReplacement(t *testing.T) {
 	t.Setenv("ENVIRONMENT", "development")
 	t.Setenv("BOXLITE_API_URL", "http://127.0.0.1:1")

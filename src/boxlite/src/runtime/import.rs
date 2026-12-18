@@ -21,7 +21,8 @@ use crate::runtime::types::BoxStatus;
 /// Import a box from a `.boxlite` archive.
 ///
 /// Creates a new box with a new ID from archived disk images and
-/// configuration. The imported box starts in `Stopped` state.
+/// configuration. Ordinary imports start stopped. A protected restore needs
+/// first-boot authorization before it can use its imported disk.
 pub(crate) async fn import_box(
     runtime: &Arc<RuntimeImpl>,
     archive: BoxArchive,
@@ -45,7 +46,32 @@ pub(crate) async fn import_box(
                 BoxliteError::Internal(format!("Import extraction task panicked: {}", e))
             })??;
 
-    let options = options_from_manifest(&manifest, archive.import_policy())?;
+    let mut options = options_from_manifest(&manifest, archive.import_policy())?;
+    let status = if let Some(checkpoint) = archive.checkpoint {
+        let pinned = checkpoint
+            .pinned_image
+            .parse::<oci_client::Reference>()
+            .is_ok_and(|reference| reference.digest().is_some());
+        if !pinned
+            || manifest.container_disk_checksum.is_empty()
+            || !matches!(options.rootfs, RootfsSpec::Image(_))
+            || !options.secrets.is_empty()
+            || !options.mounts.is_empty()
+            || !options.volumes.is_empty()
+        {
+            return Err(BoxliteError::InvalidArgument(
+                "Invalid protected checkpoint".into(),
+            ));
+        }
+        options.rootfs = RootfsSpec::Image(checkpoint.pinned_image);
+        options.network = crate::runtime::options::NetworkSpec::Disabled;
+        options.auto_delete = Some(0);
+        options.advanced.set_runner_allocation(checkpoint.attempt);
+        options.advanced.imported_disk_checksum = Some(manifest.container_disk_checksum);
+        BoxStatus::Configured
+    } else {
+        BoxStatus::Stopped
+    };
 
     // Phase 2: Validate disks and install into a staging directory (blocking I/O).
     // The staging dir lives inside temp_dir; provision_box will rename it.
@@ -59,7 +85,7 @@ pub(crate) async fn import_box(
     let litebox = runtime
         // An archive carries the box's options but not what its image resolved
         // to, so an imported box has no record until one is rebuilt.
-        .provision_box(staging_dir, name, options, BoxStatus::Stopped, None, None)
+        .provision_box(staging_dir, name, options, status, None, None)
         .await?;
 
     tracing::info!(
@@ -83,6 +109,8 @@ fn options_from_manifest(
         rootfs: RootfsSpec::Image(manifest.image.clone()),
         ..Default::default()
     });
+    // Allocation identity comes from the importing host, never the source Box.
+    options.advanced.clear_runner_identity();
     // Up to v4 an archive's ports carried no publication semantics: a null
     // host port meant the guest port, and host_ip and protocol were ignored.
     // Canonicalize before sanitize, so the rewritten mappings are validated.
@@ -235,6 +263,24 @@ mod tests {
             guest_disk_checksum: String::new(),
             container_disk_checksum: String::new(),
             exported_at: "2026-07-26T00:00:00Z".to_string(),
+        }
+    }
+
+    #[test]
+    fn imported_options_never_accept_the_source_runners_allocation_or_disk_proof() {
+        let mut options = BoxOptions::default();
+        options
+            .advanced
+            .set_runner_allocation(crate::net::OutboundRevision::fresh());
+        options.advanced.imported_disk_checksum = Some("untrusted".into());
+        let manifest = v3_manifest(options);
+        for policy in [
+            ArchiveImportPolicy::Trusted,
+            ArchiveImportPolicy::UntrustedRemote,
+        ] {
+            let imported = options_from_manifest(&manifest, policy).unwrap();
+            assert!(imported.advanced.runner_allocation().is_none());
+            assert!(imported.advanced.imported_disk_checksum.is_none());
         }
     }
 

@@ -854,6 +854,10 @@ pub struct AdvancedBoxOptions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     runner_allocation: Option<crate::net::OutboundRevision>,
 
+    /// Verified before first boot. Ordinary image allocations have no imported disk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) imported_disk_checksum: Option<String>,
+
     /// Set once `resolve_container_security` has run on this instance.
     /// `set_capabilities` refuses to change the policy afterward — a
     /// resolved request's capabilities shouldn't shift under it before the
@@ -885,12 +889,18 @@ impl Clone for AdvancedBoxOptions {
             engine: self.engine,
             privileged: self.privileged,
             runner_allocation: self.runner_allocation.clone(),
+            imported_disk_checksum: self.imported_disk_checksum.clone(),
             resolved: std::sync::atomic::AtomicBool::new(false),
         }
     }
 }
 
 impl AdvancedBoxOptions {
+    pub(crate) fn clear_runner_identity(&mut self) {
+        self.runner_allocation = None;
+        self.imported_disk_checksum = None;
+    }
+
     pub(crate) fn runner_allocation(&self) -> Option<&crate::net::OutboundRevision> {
         self.runner_allocation.as_ref()
     }

@@ -1111,6 +1111,29 @@ long-polls `JobsAPI.PollJobs` with `(timeout, limit)`. HTTP `408`
 returns are treated as "no work yet" (normal long-poll behavior); any
 other error backs off 5 s and retries.
 
+With an HTTPS control plane, the [V2 proxy poller](pkg/runner/v2/poller/proxy.go)
+uses the Runner's existing token and a separate poll for proxy operations.
+Ordinary job recovery cannot claim these operations. A missing or rejected
+authorization leaves proxy traffic closed.
+
+Run `make test:apps:runner FILTER=TestProxyPoll` for the HTTPS exchange,
+including redirect rejection. Run the API's `proxy-route.store.integration`
+suite with local PostgreSQL and Redis to exercise ownership across API instances.
+
+Set `BOXLITE_TEST_V2_PROXY_VM=1` when running that suite to include the
+native V2 Runner. The test starts a loopback HTTPS controller with a temporary
+certificate and test identity.
+
+It needs OpenSSL, a local VM backend and
+Alpine 3.21. It checks creation, a live policy change, restart and destruction.
+Use a separate proxy fixture to verify actual outbound traffic.
+
+Run `BOXLITE_TEST_V2_PROXY_VM=1 make test:apps:api TEST_FILES='checkpoint.integration' FILTER='moves a real stopped'`
+to exercise draining between two local V2 Runners. The test uses a temporary
+archive directory, pauses the target after import, drops acknowledgments and
+drains again before boot. It compares a guest file checksum, the proxy
+revision, the Box ID and the rules after restart.
+
 A long poll commits a claim before returning its response. During an orderly
 restart, the retiring runner lets an outstanding poll finish and leaves any
 batch received after intake closed in `IN_PROGRESS` for the replacement's
@@ -1469,7 +1492,21 @@ make test:apps:runner FILTER='Attach|ExecManager'
 
 # With race detector (recommended; cleanupLoop ticker + attach goroutines)
 make test:apps:runner GOTEST_FILTER='-race'
+
+# V2 fresh image disks and checkpoint replay across two Runner processes
+make test:integration:runner FILTER='TestRunnerFreshAndRestoredDisksVM'
 ```
+
+The disk integration test needs a working VM backend and access to Alpine 3.21.
+It uses a temporary Runtime home and a local authorization callback. It exercises
+the ordinary V2 create job and the separate proxy boot executor without a Cloud account.
+
+The first process writes a unique file, exports the stopped disk and imports it
+under a new Box ID. The second process recovers an unrecorded import result
+without downloading the disk. It boots the original proxy revision under a new
+epoch and checks the guest file checksum.
+
+Test proxy traffic and Cloud polling separately.
 
 These make targets configure `boxlite_dev` to link the local C library.
 Runner uses the standard Go SDK start operation without a separate build tag.

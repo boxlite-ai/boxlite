@@ -1187,6 +1187,17 @@ enum BoxliteErrorCode boxlite_runtime_import(CBoxliteRuntime *runtime,
                                              void *user_data,
                                              CBoxliteError *out_error);
 
+// Import a verified disk for an assigned local Runner. The allocation and
+// pinned image must come from the authorized restore, outside the archive.
+enum BoxliteErrorCode boxlite_runtime_import_runner_checkpoint(CBoxliteRuntime *runtime,
+                                                               const char *archive_path,
+                                                               const char *name,
+                                                               const char *attempt,
+                                                               const char *pinned_image,
+                                                               CRuntimeImportCb cb,
+                                                               void *user_data,
+                                                               CBoxliteError *out_error);
+
 enum BoxliteErrorCode boxlite_create_box(CBoxliteRuntime *runtime,
                                          CBoxliteOptions *opts,
                                          CBoxCreateBoxCb cb,
@@ -1241,7 +1252,7 @@ void boxlite_box_free(CBoxHandle *handle);
 // Release the output JSON with boxlite_free_string. Operations are 0 (start),
 // 1 (receipt), 2 (retire), 3 (check protection), 4 (release gate), 5 (seal gate),
 // 6 (managed route control), 7 (remove retired allocation), 8 (exact allocation
-// identity) and 9 (stop and retire owned allocation).
+// identity), 9 (stop and retire owned allocation), 10 (stamped rule replacement).
 enum BoxliteErrorCode boxlite_runner_protected_boot(CBoxHandle *handle,
                                                     uint8_t operation,
                                                     const char *input_json,

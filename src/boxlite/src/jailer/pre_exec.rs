@@ -5,14 +5,14 @@
 //!
 //! # What it does
 //!
-//! 1. **Write PID file** - Single source of truth for process tracking
+//! 1. **Publish process identity** - Write the PID file and establish the detached session
 //! 2. **Close inherited FDs** - Prevents information leakage
 //! 3. **Apply rlimits** - Resource limits (max files, memory, CPU time, etc.)
 //!
 //! The order is load-bearing. `Command::spawn` blocks the parent only until
 //! the child closes its CLOEXEC exec-error pipe, and step 2 is what closes
-//! it — so anything after that point races the parent. The PID file goes
-//! first to keep "spawn returned" meaning "shim.pid is complete".
+//! it. At spawn return the parent must be able to read the complete PID
+//! record and verify that the child leads its own process group.
 //!
 //! Sandbox-specific pre_exec hooks (cgroup join, Landlock restriction) are
 //! added by each sandbox's `apply()` method — they run before this hook
@@ -37,8 +37,8 @@ use std::process::Command;
 /// Add pre-execution hook for process isolation (async-signal-safe).
 ///
 /// Runs after fork() but before the new program starts in the child process.
-/// Applies, in order: PID file writing, FD preservation (dup2), FD cleanup,
-/// rlimits. See the module docs for why the PID file goes first.
+/// Publishes identity and establishes the detached session before FD
+/// preservation (dup2), FD cleanup and rlimits.
 ///
 /// # Arguments
 ///
@@ -113,6 +113,12 @@ pub fn add_pre_exec_hook(
                     .map_err(std::io::Error::from_raw_os_error)?;
             }
 
+            // The parent checks the group before handing the shim its launch
+            // configuration. setsid is async-signal-safe and must precede FD cleanup.
+            if detach && libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+
             // 2. FD preservation + cleanup
             // If preserved_fds is non-empty, dup2 each (source -> target),
             // then close everything above the highest target.
@@ -133,15 +139,6 @@ pub fn add_pre_exec_hook(
             // 3. Apply resource limits (rlimits)
             common::rlimit::apply_limits_raw(&resource_limits)
                 .map_err(std::io::Error::from_raw_os_error)?;
-
-            // 4. Detach=true → setsid: child becomes a session leader,
-            // detaching from the parent's controlling terminal. Without
-            // this a SIGHUP on the parent's terminal cascades into the
-            // daemon (the `BoxOptions::detach` contract relies on it).
-            // `setsid` is async-signal-safe.
-            if detach && libc::setsid() == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
 
             Ok(())
         });
@@ -258,11 +255,19 @@ mod tests {
                 );
 
                 let mut child = cmd.spawn().expect("spawn child with pre-exec hook");
+                // Protected boot checks containment immediately, before sending config.
+                // SAFETY: getpgid only inspects the child we have not yet reaped.
+                let group = unsafe { libc::getpgid(child.id() as libc::pid_t) };
                 // Read before reaping, through the same decoder production uses:
                 // this is the exact instant VmmSpawn hands the box on.
                 let observed = crate::util::PidFileReader::at(&pid_path).read_shim();
                 let _ = child.kill();
                 let _ = child.wait();
+                assert_eq!(
+                    group,
+                    child.id() as libc::pid_t,
+                    "{shape} attempt {attempt}: child did not own its process group at spawn return"
+                );
 
                 let record = observed.unwrap_or_else(|error| {
                     panic!("{shape} attempt {attempt}: shim.pid unreadable when spawn() returned: {error}")

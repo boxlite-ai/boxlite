@@ -42,6 +42,7 @@ import { TrackableJobExecutions } from '../../common/interfaces/trackable-job-ex
 import { setTimeout } from 'timers/promises'
 import { LogExecution } from '../../common/decorators/log-execution.decorator'
 import { BoxRepository } from '../repositories/box.repository'
+import { ProxyBootStore } from '../outbound-proxy/proxy-boot.store'
 import { getStateChangeLockKey } from '../utils/lock-key.util'
 import { OnAsyncEvent } from '../../common/decorators/on-async-event.decorator'
 import { sanitizeBoxError } from '../utils/sanitize-error.util'
@@ -77,6 +78,7 @@ export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown
     private readonly boxDestroyAction: BoxDestroyAction,
     private readonly imagePullFailureService: ImagePullFailureService,
     private readonly configService: TypedConfigService,
+    private readonly proxyBoots?: ProxyBootStore,
   ) {}
 
   async onApplicationShutdown() {
@@ -458,6 +460,8 @@ export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown
             break
           }
 
+          // Leave the attempt recoverable until its Runner confirms or retires it.
+          if (await this.proxyBoots?.hasReference(boxId)) break
           const { recoverable, errorReason, runnerReported } = sanitizeBoxError(error)
           this.logger.error(
             {

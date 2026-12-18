@@ -148,7 +148,21 @@ impl LiteBox {
         &self,
         request: protected_boot::ProtectedBootRequest,
     ) -> BoxliteResult<protected_boot::ProtectedBootReceipt> {
-        self.protected_backend()?.bootstrap_protected(request).await
+        self.protected_backend()?
+            .bootstrap_protected(request, None)
+            .await
+    }
+
+    /// Start a verified migration import under its new boot attempt.
+    #[doc(hidden)]
+    pub async fn bootstrap_migrated(
+        &self,
+        request: protected_boot::ProtectedBootRequest,
+        migration_attempt: crate::net::OutboundRevision,
+    ) -> BoxliteResult<protected_boot::ProtectedBootReceipt> {
+        self.protected_backend()?
+            .bootstrap_protected(request, Some(migration_attempt))
+            .await
     }
 
     /// Read the immutable local Runner allocation identity without starting a Guest.
@@ -231,6 +245,18 @@ impl LiteBox {
         };
         self.protected_backend()?
             .change_protected_gate(request, action)
+            .await
+    }
+
+    /// Apply an ordinary replacement stamped by the control plane under its Box lock.
+    #[doc(hidden)]
+    pub async fn runner_update_outbound(
+        &self,
+        policy: crate::runtime::options::OutboundNetworkConfig,
+        updated_at_ms: u64,
+    ) -> BoxliteResult<()> {
+        self.protected_backend()?
+            .update_ordinary_outbound(policy, Some(updated_at_ms))
             .await
     }
 

@@ -6,6 +6,7 @@
 
 import { Injectable, Logger, ServiceUnavailableException } from '@nestjs/common'
 import { BoxRepository } from '../../repositories/box.repository'
+import { ProxyBootService } from '../../outbound-proxy/proxy-boot.service'
 import { Box } from '../../entities/box.entity'
 import type { BoxStateCause } from '../../events/box-state-updated.event'
 import { BoxState } from '../../enums/box-state.enum'
@@ -48,6 +49,7 @@ export class BoxStartAction extends BoxAction {
     private readonly boxActivityService: BoxActivityService,
     private readonly curatedImagePins: CuratedImagePinService,
     private readonly filestoreInstanceResolver: FilestoreInstanceResolver,
+    private readonly proxyBoot?: ProxyBootService,
   ) {
     super(runnerService, runnerAdapterFactory, boxRepository, redisLockProvider)
   }
@@ -140,6 +142,16 @@ export class BoxStartAction extends BoxAction {
       runnerAdapter,
       this.configService.getOrThrow('runnerHealthTimeout') * 1000,
     )
+    if (
+      this.proxyBoot &&
+      (await this.proxyBoot.dispatchIfReserved(
+        dispatchBox,
+        runner,
+        () => runnerAdapter.createParameters?.(dispatchBox, image, metadata, nestedVirtualization),
+        context.request?.causeFor(box),
+      ))
+    )
+      return DONT_SYNC_AGAIN
     if (fenceCommittedSnapshot) {
       await runnerAdapter.createBox(dispatchBox, image, metadata, nestedVirtualization, true)
     } else {
@@ -195,6 +207,10 @@ export class BoxStartAction extends BoxAction {
         return DONT_SYNC_AGAIN
       }
       throw error
+    }
+    if (await this.proxyBoot?.restartIfBound(dispatchBox, runner, context.request?.causeFor(box))) {
+      Object.assign(box, { state: dispatchBox.state, pending: dispatchBox.pending, updatedAt: dispatchBox.updatedAt })
+      return DONT_SYNC_AGAIN
     }
     await runnerAdapter.startBox(dispatchBox.id, dispatchBox.authToken, metadata)
 

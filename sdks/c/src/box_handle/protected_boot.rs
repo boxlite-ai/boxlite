@@ -7,6 +7,16 @@ use boxlite::litebox::protected_outbound::ProtectedRouteRequest;
 
 #[derive(serde::Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
+enum ProtectedStart {
+    Migration {
+        migration_attempt: boxlite::net::OutboundRevision,
+        start: ProtectedBootRequest,
+    },
+    Ordinary(ProtectedBootRequest),
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
 enum ProtectedStop {
     Exact {
         key: ProtectedBootKey,
@@ -19,7 +29,7 @@ enum ProtectedStop {
 /// Release the output JSON with boxlite_free_string. Operations are 0 (start),
 /// 1 (receipt), 2 (retire), 3 (check protection), 4 (release gate), 5 (seal gate),
 /// 6 (managed route control), 7 (remove retired allocation), 8 (exact allocation
-/// identity) and 9 (stop and retire owned allocation).
+/// identity), 9 (stop and retire owned allocation), 10 (stamped rule replacement).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn boxlite_runner_protected_boot(
     handle: *mut CBoxHandle,
@@ -37,9 +47,19 @@ pub unsafe extern "C" fn boxlite_runner_protected_boot(
             let handle = unsafe { handle.as_ref() }.ok_or_else(|| null_pointer_error("box"))?;
             let result =
                 match operation {
-                    0 => encode(handle.tokio_rt.block_on(handle.handle.bootstrap_protected(
-                        unsafe { parse::<ProtectedBootRequest>(input_json) }?,
-                    ))?),
+                    0 => match unsafe { parse::<ProtectedStart>(input_json) }? {
+                        ProtectedStart::Migration {
+                            migration_attempt,
+                            start,
+                        } => encode(handle.tokio_rt.block_on(
+                            handle.handle.bootstrap_migrated(start, migration_attempt),
+                        )?),
+                        ProtectedStart::Ordinary(start) => encode(
+                            handle
+                                .tokio_rt
+                                .block_on(handle.handle.bootstrap_protected(start))?,
+                        ),
+                    },
                     1 => encode(
                         handle
                             .tokio_rt
@@ -89,6 +109,21 @@ pub unsafe extern "C" fn boxlite_runner_protected_boot(
                                 .block_on(handle.handle.stop_and_retire_protected(key))?,
                         ),
                     },
+                    10 => {
+                        #[derive(serde::Deserialize)]
+                        #[serde(deny_unknown_fields)]
+                        struct StampedOutbound {
+                            updated_at_ms: u64,
+                            policy: boxlite::runtime::options::OutboundNetworkConfig,
+                        }
+                        let request = unsafe { parse::<StampedOutbound>(input_json) }?;
+                        handle.tokio_rt.block_on(
+                            handle
+                                .handle
+                                .runner_update_outbound(request.policy, request.updated_at_ms),
+                        )?;
+                        Ok("true".into())
+                    }
                     _ => Err(BoxliteError::InvalidArgument(
                         "Invalid protected boot operation".into(),
                     )),

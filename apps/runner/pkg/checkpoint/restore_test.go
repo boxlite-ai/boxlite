@@ -126,6 +126,50 @@ func recoveryHarness(t *testing.T) (Restorer, RestoreRequest, *recoveryNative, *
 	return Restorer{Operations: operations, Artifacts: artifacts, Store: store, Backend: native}, request, native, store
 }
 
+func TestProtectedCheckpointRequiresFreshCloudTarget(t *testing.T) {
+	_, request, _, _ := recoveryHarness(t)
+	request.Mode = "create"
+	request.Archive.SourceBoxID = "SourceBox001"
+	for _, target := range []string{"ProxyDisk001", uuid.NewString()} {
+		request.Target, request.PlatformEnv["BOXLITE_BOX_ID"] = target, target
+		if err := request.ValidateProtectedCreate(); err != nil {
+			t.Fatalf("rejected fresh target %q: %v", target, err)
+		}
+	}
+	for _, target := range []string{"SourceBox001", "short", "invalid/Name", uuid.Nil.String()} {
+		request.Target, request.PlatformEnv["BOXLITE_BOX_ID"] = target, target
+		if err := request.ValidateProtectedCreate(); err == nil {
+			t.Fatalf("accepted invalid target %q", target)
+		}
+	}
+}
+
+func TestProtectedMigrationPreservesOnlyItsOwnDiskIdentity(t *testing.T) {
+	_, request, _, _ := recoveryHarness(t)
+	request.Mode = "migrate"
+	request.OperationID = request.Archive.CheckpointID
+	request.Archive.SourceBoxID = request.Target
+	if err := request.ValidateProtectedMigration(); err != nil {
+		t.Fatal(err)
+	}
+	if request.validate() == nil || request.ValidateProtectedCreate() == nil {
+		t.Fatal("migration was accepted by an ordinary restore or new Box")
+	}
+	for name, mutate := range map[string]func(*RestoreRequest){
+		"fresh identity":             func(r *RestoreRequest) { r.Archive.SourceBoxID = uuid.NewString() },
+		"another attempt":            func(r *RestoreRequest) { r.OperationID = uuid.NewString() },
+		"memory":                     func(r *RestoreRequest) { r.Archive.Kind = KindFull },
+		"another Box in environment": func(r *RestoreRequest) { r.PlatformEnv = map[string]string{"BOXLITE_BOX_ID": uuid.NewString()} },
+		"ordinary recovery":          func(r *RestoreRequest) { r.Mode = "recover" },
+	} {
+		other := request
+		mutate(&other)
+		if other.ValidateProtectedMigration() == nil {
+			t.Errorf("accepted %s", name)
+		}
+	}
+}
+
 func TestCheckpointRestoreKindValidation(t *testing.T) {
 	_, request, _, _ := recoveryHarness(t)
 	zero, negative := int64(0), int64(-1)

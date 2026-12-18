@@ -47,6 +47,30 @@ describe('RunnerService.findAvailableRunners capability filtering', () => {
     ).resolves.toEqual([capable])
   })
 
+  it('selects only a fresh V2 proxy owner while honoring mount requirements', async () => {
+    const ready = {
+      ...capable,
+      apiVersion: '2',
+      state: RunnerState.READY,
+      capabilities: ['outbound-proxy-v1', 'volume-mount-options'],
+      lastChecked: new Date(),
+      unschedulable: false,
+      draining: false,
+    }
+    const legacy = { ...ready, id: 'v0', apiVersion: '0' }
+    const service = serviceWithRunners([
+      ...Array.from({ length: 10 }, (_, i) => ({ ...legacy, id: 'v0-' + i, availabilityScore: 100 })),
+      { ...ready, id: 'old-v2', capabilities: ['volume-mount-options'] },
+      { ...ready, id: 'stale', lastChecked: new Date(Date.now() - 61_000) },
+      { ...ready, id: 'no-mounts', capabilities: ['outbound-proxy-v1'] },
+      ready,
+    ])
+    const request = { availabilityScoreThreshold: 1, requiredCapability: 'volume-mount-options' }
+    expect(await service.findAvailableRunners(request)).toHaveLength(10)
+    const withProxy = { ...request, requiresProxy: true }
+    await expect(service.findAvailableRunners(withProxy)).resolves.toEqual([ready])
+  })
+
   it('keeps runners regardless of capability when none is required', async () => {
     const service = serviceWithRunners([capable, unrelated, undeclared])
     await expect(service.findAvailableRunners({ availabilityScoreThreshold: 1 })).resolves.toEqual([

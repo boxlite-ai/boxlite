@@ -454,14 +454,7 @@ export class RunnerAdapterV2 implements RunnerAdapter {
     return { kind: 'rejected', message, cause: cause ?? new Error(message) }
   }
 
-  @WithInstrumentation('box.runner_create_dispatch')
-  async createBox(
-    box: Box,
-    image: string,
-    metadata?: { [key: string]: string },
-    nestedVirtualization = false,
-    fenceCommittedSnapshot = false,
-  ): Promise<StartBoxResponse | undefined> {
+  private async buildCreate(box: Box, image: string, metadata?: Record<string, string>, nestedVirtualization = false) {
     if (!image) {
       throw new Error(`Box ${box.id} has no image; cannot create on runner`)
     }
@@ -510,18 +503,41 @@ export class RunnerAdapterV2 implements RunnerAdapter {
       regionId: box.region,
     }
 
+    return { payload, needsCredential: enabled && secrets.length > 0 }
+  }
+
+  private issueCreateCredential(box: Box, manager: EntityManager) {
+    return this.credentials.issue(
+      {
+        runnerId: this.runner.id,
+        boxId: box.id,
+        organizationId: box.organizationId,
+        secretIds: (box.secrets ?? []).map((secret) => secret.secretId),
+      },
+      manager,
+    )
+  }
+
+  async createParameters(box: Box, image: string, metadata?: Record<string, string>, nestedVirtualization = false) {
+    const { payload, needsCredential } = await this.buildCreate(box, image, metadata, nestedVirtualization)
+    if (!needsCredential) return payload
+    const secretCredential = await this.jobRepository.manager.transaction((tx) => this.issueCreateCredential(box, tx))
+    return { ...payload, secretCredential }
+  }
+
+  @WithInstrumentation('box.runner_create_dispatch')
+  async createBox(
+    box: Box,
+    image: string,
+    metadata?: { [key: string]: string },
+    nestedVirtualization = false,
+    fenceCommittedSnapshot = false,
+  ): Promise<StartBoxResponse | undefined> {
+    const { payload, needsCredential } = await this.buildCreate(box, image, metadata, nestedVirtualization)
     const direct = this.supportsDirectCreate()
-    if (enabled && secrets.length) {
+    if (needsCredential) {
       const job = await this.jobRepository.manager.transaction(async (manager) => {
-        const secretCredential = await this.credentials.issue(
-          {
-            runnerId: this.runner.id,
-            boxId: box.id,
-            organizationId: box.organizationId,
-            secretIds: secrets.map((secret) => secret.secretId),
-          },
-          manager,
-        )
+        const secretCredential = await this.issueCreateCredential(box, manager)
         return this.createCreateBoxJob(manager, box, { ...payload, secretCredential }, direct, fenceCommittedSnapshot)
       })
       if (direct) {

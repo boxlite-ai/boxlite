@@ -359,7 +359,8 @@ impl BoxBuilder {
         } = self;
 
         let status = state.status;
-        let reuse_rootfs = status == BoxStatus::Stopped
+        let reuse_rootfs = config.options.advanced.imported_disk_checksum.is_some()
+            || status == BoxStatus::Stopped
             || (status == BoxStatus::Failed
                 && runtime
                     .layout

@@ -276,7 +276,10 @@ describe('RunnerAdapterV2 createBox', () => {
       region: undefined,
     } as any
 
+    const prepared = await adapter.createParameters(box, 'base')
+    expect(jobService.createJob).not.toHaveBeenCalled()
     await adapter.createBox(box, 'base')
+    expect(prepared).toEqual(jobService.createJob.mock.calls[0][5])
 
     expect(jobService.createJob).toHaveBeenCalledWith(
       null,

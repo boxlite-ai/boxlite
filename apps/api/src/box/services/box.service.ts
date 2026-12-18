@@ -103,7 +103,11 @@ import { nanoid } from 'nanoid'
 import { startTimedOperation, WithInstrumentation } from '../../common/decorators/otel.decorator'
 import { context as otelContext, trace as otelTrace } from '@opentelemetry/api'
 import { validateMountPaths, validateSubpaths } from '../utils/volume-mount-path-validation.util'
-import { BoxRepository } from '../repositories/box.repository'
+import { BoxRepository, ProxyCoordinationRequired } from '../repositories/box.repository'
+import { ProxyRouteService } from '../outbound-proxy/proxy-route.service'
+import { ProxyBootStore } from '../outbound-proxy/proxy-boot.store'
+import { ProxyRouteClient } from '../runner-adapter/proxy-route'
+import type { RouteChange } from '../outbound-proxy/proxy-route.store'
 import { Job } from '../entities/job.entity'
 import { JobService } from './job.service'
 import { JobStatus, JobType, ResourceType } from '../dto/job.dto'
@@ -177,6 +181,7 @@ export type BoxCreationOptions = {
   /** Kicked off by the caller so admission resolves alongside the other create reads. */
   maxCreatedBoxesPromise?: Promise<number | undefined>
   speculativeAdmission?: SpeculativeAdmissionWork
+  proxy?: string
   /** Authenticated creator, supplied by the caller rather than the request DTO. */
   createdBy?: string
   /** Internal transactional admission/ownership; never accepted from a public DTO. */
@@ -279,6 +284,8 @@ export class BoxService {
     private readonly secretServerClient: SecretServerClient,
     private readonly filestoreInstanceResolver: FilestoreInstanceResolver,
     private readonly creationQuota?: BoxCreationQuotaService,
+    private readonly proxyRoutes?: ProxyRouteService,
+    private readonly proxyBoots?: ProxyBootStore,
   ) {}
 
   protected getLockKey(id: string): string {
@@ -458,7 +465,10 @@ export class BoxService {
           ? null
           : await appForEnvironment(this.boxRepository.manager, organization.id, options.appEnvironmentId)
       const needsFreshBox =
-        appId !== null || !!options.onPersist || requiresFreshBox(createBoxDto, organization, resolvedImage)
+        options.proxy !== undefined ||
+        appId !== null ||
+        !!options.onPersist ||
+        requiresFreshBox(createBoxDto, organization, resolvedImage)
 
       if (createBoxDto.volumes && createBoxDto.volumes.length > 0) {
         const volumes = await this.volumeService.validateVolumes(
@@ -624,22 +634,43 @@ export class BoxService {
       // Spend the cold-pull budget only after placement and refund only a
       // synchronous quota rejection with the ticket returned by that spend.
       let coldPullTicket: ColdPullTicket | undefined
-      const insertedBox = await this.persistOnAvailableRunner(box, { regions: [region.id], boxClass }, async () => {
-        checkBillingAdmission()
-        coldPullTicket = await this.imageAdmissionService.spendColdPullBudget(organization, resolvedImage)
-        const insert = () =>
-          initialize
-            ? this.boxRepository.insert(box, resolvedOptions.maxCreatedBoxes, options.onPersist, initialize)
-            : options.onPersist
-              ? this.boxRepository.insert(box, resolvedOptions.maxCreatedBoxes, options.onPersist)
-              : this.boxRepository.insert(box, resolvedOptions.maxCreatedBoxes)
-        return createBoxDto.name
-          ? insert()
-          : persistWithGeneratedBoxName(box.id, (name) => {
-              box.name = name
-              return insert()
-            })
-      }).catch(async (error: unknown) => {
+      const insertedBox = await this.persistOnAvailableRunner(
+        box,
+        { regions: [region.id], boxClass, ...(options.proxy !== undefined ? { requiresProxy: true } : {}) },
+        async (runner) => {
+          checkBillingAdmission()
+          let onPersist = options.onPersist
+          const proxy = options.proxy
+          if (proxy !== undefined) {
+            const boots = this.proxyBoots
+            if (!boots || speculative) throw new ServiceUnavailableException('Proxy admission unavailable')
+            await new ProxyRouteClient(runner, box.id, boots.exchange).checkSupport([
+              'prepare',
+              'start',
+              'receipt',
+              'release-gate',
+              'retire',
+            ])
+            onPersist = async (tx, inserted) => {
+              await boots.reserve(tx, inserted, runner, proxy)
+              await options.onPersist?.(tx, inserted)
+            }
+          }
+          coldPullTicket = await this.imageAdmissionService.spendColdPullBudget(organization, resolvedImage)
+          const insert = () =>
+            initialize
+              ? this.boxRepository.insert(box, resolvedOptions.maxCreatedBoxes, onPersist, initialize)
+              : onPersist
+                ? this.boxRepository.insert(box, resolvedOptions.maxCreatedBoxes, onPersist)
+                : this.boxRepository.insert(box, resolvedOptions.maxCreatedBoxes)
+          return createBoxDto.name
+            ? insert()
+            : persistWithGeneratedBoxName(box.id, (name) => {
+                box.name = name
+                return insert()
+              })
+        },
+      ).catch(async (error: unknown) => {
         if (error instanceof BoxCreationLimitExceededError && coldPullTicket) {
           await this.imageAdmissionService.refundColdPullBudget(organization, resolvedImage, coldPullTicket)
         }
@@ -1748,11 +1779,12 @@ export class BoxService {
    * Only the two endpoints that answer a tenant's read use this.
    */
   async toBoxDtoWithExitCode(box: Box): Promise<BoxDto> {
-    const [reads, exitCode] = await Promise.all([
+    const [reads, exitCode, names] = await Promise.all([
       this.resolveDtoMetadata(box),
       this.boxExitCodeService.getExitCode(box),
+      this.proxyBoots?.boundNames([box]),
     ])
-    return BoxDto.fromBox(box, { ...reads, exitCode })
+    return BoxDto.fromBox(box, { ...reads, exitCode, proxy: names?.get(box.id) })
   }
 
   /**
@@ -1764,7 +1796,7 @@ export class BoxService {
    * client that needs it reads the box itself.
    */
   async toBoxDtos(boxes: Box[]): Promise<BoxDto[]> {
-    const [activityMap, preparing] = await Promise.all([
+    const [activityMap, preparing, names] = await Promise.all([
       this.boxActivityService.getLastActivityAtMany(boxes.map((s) => s.id)).catch((err) => {
         this.logger.warn(`Failed to read last activity for ${boxes.length} boxes: ${err}`)
         return new Map<string, Date>()
@@ -1773,9 +1805,14 @@ export class BoxService {
         this.logger.warn(`Failed to read image preparation for ${boxes.length} boxes: ${err}`)
         return new Set<string>()
       }),
+      this.proxyBoots?.boundNames(boxes),
     ])
     return boxes.map((s) => {
-      return BoxDto.fromBox(s, { lastActivityAt: activityMap.get(s.id), preparingImage: preparing.has(s.id) })
+      return BoxDto.fromBox(s, {
+        lastActivityAt: activityMap.get(s.id),
+        preparingImage: preparing.has(s.id),
+        proxy: names?.get(s.id),
+      })
     })
   }
 
@@ -1887,19 +1924,33 @@ export class BoxService {
     return updatedBox
   }
 
-  async setOutboundNetwork(boxIdOrName: string, policy: OutboundPolicy, organizationId: string): Promise<Box> {
+  async setOutboundNetwork(boxIdOrName: string, change: RouteChange, organizationId: string): Promise<Box> {
+    const resolved = 'proxy' in change ? change : this.resolveOutboundPolicy(change)
+    const box = await this.findOneByIdOrName(boxIdOrName, organizationId)
+    this.assertCommerciallyAdmitted(box)
+    if (!('proxy' in resolved)) {
+      try {
+        return await this.boxRepository.replaceOutbound(box.id, organizationId, resolved, async (locked, next) => {
+          const runner = await this.runnerService.findOne(locked.runnerId)
+          if (!runner) throw new ConflictException('Box runner is unavailable')
+          await setRunnerOutbound(runner, locked.id, next, locked.updatedAt.getTime())
+        })
+      } catch (error) {
+        if (!(error instanceof ProxyCoordinationRequired)) throw error
+      }
+    }
+    if (!this.proxyRoutes) throw new ServiceUnavailableException('Proxy control unavailable')
+    const updated = await this.proxyRoutes.replace(box, organizationId, resolved)
+    await this.boxRepository.invalidateLookupCacheOnUpdate(updated, box)
+    return updated
+  }
+
+  private resolveOutboundPolicy(policy: OutboundPolicy): OutboundPolicy {
     if (hasDisabledOutboundRules(policy.mode, policy.allow_net)) {
       throw new BadRequestError(DISABLED_OUTBOUND_RULES_ERROR)
     }
     const allowNet = this.resolveOutboundAllowNet(policy.allow_net) ?? []
-    const box = await this.findOneByIdOrName(boxIdOrName, organizationId)
-    this.assertCommerciallyAdmitted(box)
-    const resolved = { ...policy, allow_net: allowNet }
-    return this.boxRepository.replaceOutbound(box.id, organizationId, resolved, async (locked, next) => {
-      const runner = await this.runnerService.findOne(locked.runnerId)
-      if (!runner) throw new ConflictException('Box runner is unavailable')
-      await setRunnerOutbound(runner, locked.id, next)
-    })
+    return { ...policy, allow_net: allowNet }
   }
 
   // used by internal services to update the state of a box to resolve domain and runner state mismatch

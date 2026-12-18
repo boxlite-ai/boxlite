@@ -39,7 +39,7 @@ describe('RunnerService decommission verification', () => {
       count: jest.fn().mockResolvedValue(boxCount),
       update: jest.fn().mockResolvedValue({ affected: 1 }),
       save: jest.fn(async (_entity: unknown, value: unknown) => value),
-      query: jest.fn().mockResolvedValue(undefined),
+      query: jest.fn().mockResolvedValue([]),
     }
     const dataSource = {
       queryResultCache: undefined,
@@ -122,6 +122,14 @@ describe('RunnerService decommission verification', () => {
     )
   })
 
+  it('keeps the source alive until its protected disk is discarded', async () => {
+    const { service, entityManager } = createService(0, '2')
+    entityManager.query.mockResolvedValueOnce([{ pending: 1 }])
+    await (service as any).handleCheckDecommissionRunners()
+    expect(entityManager.query).toHaveBeenCalledWith(expect.stringContaining('box_migration'), ['runner-1'])
+    expect(entityManager.update).not.toHaveBeenCalled()
+  })
+
   it('does not decommission when draining is cleared before final verification', async () => {
     const { service, entityManager } = createService(0, '2')
     entityManager.findOne.mockResolvedValue({ id: 'runner-1', draining: false, state: RunnerState.READY })
@@ -177,7 +185,7 @@ describe('RunnerService decommission verification', () => {
     // No `SET LOCAL lock_timeout`: the only holder either can wait on is the
     // other one, for a single read-modify-write. Assignments take no lock on
     // the runner row, so no create is queued behind this either way.
-    expect(entityManager.query).not.toHaveBeenCalled()
+    expect(entityManager.query.mock.calls.map(([sql]) => sql).join(' ')).not.toMatch(/lock_timeout/i)
   })
 
   it('translates a missing uncached runner into NotFoundException', async () => {

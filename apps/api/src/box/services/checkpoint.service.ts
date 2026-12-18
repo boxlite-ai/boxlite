@@ -33,6 +33,10 @@ import { BoxMigration } from '../entities/box-migration.entity'
 import { BoxMigrationState } from '../enums/box-migration-state.enum'
 import { CheckpointOperation } from '../entities/checkpoint-operation.entity'
 import { CheckpointArchiveStore } from '../stores/checkpoint-archive.store'
+import { captureCommand } from '../outbound-proxy/proxy-checkpoint'
+import { ProxyExchange } from '../outbound-proxy/proxy-exchange'
+import { ProxyRouteClient } from '../runner-adapter/proxy-route'
+import { CheckpointJobReceiver } from './checkpoint-job-receiver.service'
 
 @Injectable()
 export class CheckpointService {
@@ -42,6 +46,8 @@ export class CheckpointService {
     private readonly jobs: JobService,
     private readonly cache: BoxLookupCacheInvalidationService,
     private readonly archives: CheckpointArchiveStore,
+    private readonly exchange: ProxyExchange,
+    private readonly receiver: CheckpointJobReceiver,
   ) {}
 
   assertEnabled(): ReturnType<typeof checkpointConfig> {
@@ -71,6 +77,7 @@ export class CheckpointService {
       throw new BadRequestException('Invalid checkpoint name')
     const settings = this.assertEnabled()
     let sourceBox: Box | undefined
+    let capture: (() => Promise<void>) | undefined
     try {
       const checkpoint = await this.dataSource.transaction(async (manager) => {
         await manager.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`checkpoint-quota:${organizationId}`])
@@ -174,15 +181,34 @@ export class CheckpointService {
           archive: null,
           errorReason: null,
         })
-        const job = await this.jobs.createJob(manager, JobType.EXPORT_CHECKPOINT, runner.id, ResourceType.BOX, box.id, {
-          checkpointId: id,
-          arcPath: checkpoint.arcPath,
-          kind,
-        })
-        checkpoint.exportJobId = job.id
-        checkpoint.activeJobId = job.id
+        checkpoint.exportJobId = randomUUID()
+        const command = await captureCommand(manager, box, checkpoint)
+        if (command) {
+          const client = new ProxyRouteClient(runner, box.id, this.exchange)
+          await client.verify(manager)
+          capture = async () => {
+            const result = await this.exchange.request(runner, box.id, 'capture', command).catch(() => null)
+            const matches = result?.box_id === box.id && result?.native_id === command.source.nativeId
+            await this.receiver.finishProtectedExport(checkpoint, matches ? result.receipt : null)
+          }
+        } else {
+          const job = await this.jobs.createJob(
+            manager,
+            JobType.EXPORT_CHECKPOINT,
+            runner.id,
+            ResourceType.BOX,
+            box.id,
+            {
+              checkpointId: id,
+              arcPath: checkpoint.arcPath,
+              kind,
+            },
+          )
+          checkpoint.exportJobId = job.id
+        }
+        checkpoint.activeJobId = checkpoint.exportJobId
         await manager.insert(Checkpoint, checkpoint)
-        checkpointState.activeJobId = job.id
+        checkpointState.activeJobId = checkpoint.exportJobId
         await manager.save(BoxCheckpointState, checkpointState)
         const stamped = await manager
           .createQueryBuilder()
@@ -215,6 +241,10 @@ export class CheckpointService {
           // snapshot guard orders write-throughs by it.
           updatedAt: sourceBox.updatedAt,
         })
+      }
+      if (capture) {
+        await capture()
+        return this.get(organizationId, checkpoint.id)
       }
       await this.jobs.notifyRunner(checkpoint.sourceRunnerId, checkpoint.exportJobId!)
       return checkpoint
@@ -266,6 +296,14 @@ export class CheckpointService {
       if (
         checkpoint.state === 'creating' ||
         checkpoint.activeJobId ||
+        (checkpoint.environment.outboundProxy &&
+          (
+            await manager.query(
+              `SELECT 1 FROM outbound_proxy_reference WHERE organization_id = $1 AND kind = 'pending'
+              AND intent #>> '{restore,archive,checkpointId}' = $2 LIMIT 1`,
+              [organizationId, checkpoint.id],
+            )
+          ).length) ||
         (await manager.exists(CheckpointOperation, {
           where: { checkpointId: checkpoint.id, state: In(['pending', 'failed']) },
         }))

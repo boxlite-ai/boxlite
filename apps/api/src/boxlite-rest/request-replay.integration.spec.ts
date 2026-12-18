@@ -20,6 +20,7 @@ import {
   INestApplication,
   Param,
   Post,
+  Put,
   Res,
   UseInterceptors,
   UseGuards,
@@ -104,6 +105,11 @@ class ProbeController {
 
 @Controller('v1/boxes')
 class BoxCreateController {
+  @Put(':boxId/network/outbound')
+  putOutbound() {
+    return { id: ++effects }
+  }
+
   @Post()
   @UseGuards(BoxVolumeAttachmentGuard, BillingAdmissionGuard)
   create() {
@@ -177,9 +183,10 @@ integration('Replay HTTP contract with shared Redis', () => {
     body: unknown = {},
     replica = 0,
     headers: Record<string, string> = {},
+    method = 'POST',
   ) => {
     const response = await fetch(`${bases[replica]}/api/v1/${path}`, {
-      method: 'POST',
+      method,
       headers: {
         'Content-Type': 'application/json',
         ...(key === undefined ? {} : { 'Idempotency-Key': key }),
@@ -253,6 +260,31 @@ integration('Replay HTTP contract with shared Redis', () => {
     expect((await send(key, 'probe/target', {}, 0, { 'x-user': 'other' })).status).toBe(201)
     expect((await send(key, 'foreign/probe/target')).status).toBe(403)
   })
+
+  it.each([{ proxy: 'corp' }, { proxy: null }, { mode: 'enabled', allow_net: ['allowed.example'] }])(
+    'validates outbound PUT headers before returning a cached result for %p',
+    async (body) => {
+      const key = randomUUID()
+      const path = 'boxes/BoxOne/network/outbound'
+      const before = effects
+      const put = (headers: Record<string, string> = {}, data: unknown = body, route = path) =>
+        send(key, route, data, 1, headers, 'PUT')
+      const first = await send(key, path, body, 0, {}, 'PUT')
+      expect(first.status).toBe(200)
+      await completed(key)
+      expect((await put()).text).toBe(first.text)
+      for (const header of ['If-Match', 'X-Boxlite-Outbound-Revision', 'X-Boxlite-Box-Updated-At-Ms']) {
+        expect((await put({ [header]: 'old' })).status).toBe(400)
+      }
+      expect((await put({}, { proxy: 'corp', mode: 'enabled' })).status).toBe(400)
+      expect((await put({}, { proxy: 'other' })).status).toBe(409)
+      expect((await put({}, body, path.replace('BoxOne', 'BoxTwo'))).status).toBe(409)
+      expect((await put({}, body, path + '?dry=true')).status).toBe(409)
+      expect(effects).toBe(before + 1)
+      expect((await put({ 'x-user': 'another-user' })).status).toBe(200)
+      expect(effects).toBe(before + 2)
+    },
+  )
 
   it('passes unkeyed writes through and rejects malformed keys before effects', async () => {
     const before = effects

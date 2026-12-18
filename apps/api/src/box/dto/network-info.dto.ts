@@ -14,6 +14,9 @@ import { networkMode } from '../utils/network-policy.util'
 
 @ApiSchema({ name: 'OutboundNetworkSpec' })
 export class OutboundNetworkResponseDto {
+  @ApiProperty({ required: false, description: 'Name of the bound organization proxy' })
+  proxy?: string
+
   @ApiProperty({ description: 'Whether the guest may reach out', enum: NetworkMode, enumName: 'NetworkMode' })
   mode: NetworkMode
 
@@ -46,9 +49,16 @@ export class NetworkInfoResponseDto {
   @ApiProperty({ type: InboundNetworkResponseDto })
   inbound: InboundNetworkResponseDto
 
-  static fromBox(box: Pick<Box, 'inboundEnabled' | 'outboundEnabled' | 'outboundAllowNet'>): NetworkInfoResponseDto {
+  static fromBox(
+    box: Pick<Box, 'inboundEnabled' | 'outboundEnabled' | 'outboundAllowNet'>,
+    proxy?: string,
+  ): NetworkInfoResponseDto {
     return {
-      outbound: { mode: networkMode(box.outboundEnabled), allow_net: box.outboundAllowNet ?? [] },
+      outbound: {
+        mode: networkMode(box.outboundEnabled),
+        allow_net: box.outboundAllowNet ?? [],
+        ...(proxy ? { proxy } : {}),
+      },
       inbound: { mode: networkMode(box.inboundEnabled), allow_net: [] },
     }
   }

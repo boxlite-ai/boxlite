@@ -160,6 +160,9 @@ pub struct ProtectedSealedEvidence {
 
 #[derive(Debug, Default, Deserialize, Serialize)]
 pub(crate) struct ProtectedBootState {
+    // Survives unbinding and retirement, even after credential pins are gone.
+    #[serde(default)]
+    pub(crate) minimum_updated_at_ms: u64,
     pub(crate) active: Option<ProtectedBootAttempt>,
     pub(crate) retired: Vec<ProtectedBootReceipt>,
     #[serde(default)]
@@ -169,7 +172,38 @@ pub(crate) struct ProtectedBootState {
 }
 
 impl ProtectedBootState {
+    /// A released direct route keeps the timestamp floor and retired receipts.
+    /// Neither a bare placeholder nor an unconfirmed unbind grants this access.
+    pub(crate) fn settled_direct(&self) -> bool {
+        self.minimum_updated_at_ms > 0
+            && self.outbound.pending.is_none()
+            && self.outbound.unbind_settlement.is_none()
+            && self
+                .outbound
+                .committed
+                .as_ref()
+                .is_some_and(|route| route.binding.is_none())
+            && match &self.outbound.last_applied {
+                Some(update) => {
+                    update.predecessor.binding.is_some()
+                        && self.outbound.committed.as_ref() == Some(&update.candidate)
+                }
+                None => self.outbound.retired.last().is_some_and(|last| {
+                    last.outcome == super::protected_outbound::ProtectedRouteOutcome::Unapplied
+                }),
+            }
+            && self.active.as_ref().is_none_or(|attempt| {
+                attempt.confirmed
+                    && attempt.recovery_gate.as_ref().is_some_and(|gate| {
+                        gate.released && !gate.seal_requested && !gate.seal_confirmed
+                    })
+            })
+    }
+
     pub(crate) fn requires_complete_route(&self) -> bool {
+        if self.active.is_none() {
+            return !self.settled_direct();
+        }
         let clear = self.active.as_ref().is_some_and(|attempt| {
             attempt.confirmed
                 && attempt

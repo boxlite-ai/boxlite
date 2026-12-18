@@ -32,11 +32,21 @@ type createBoxJobPayload struct {
 }
 
 func validateCreateSecrets(job *apiclient.Job, payload createBoxJobPayload) error {
+	if payload.SecretCredential == nil {
+		return nil
+	}
+	if job.ResourceType != "BOX" || job.Payload == nil {
+		return fmt.Errorf("invalid secret credential payload")
+	}
+	return validateSecretWire(job.ResourceId, []byte(*job.Payload), payload)
+}
+
+func validateSecretWire(id string, raw []byte, payload createBoxJobPayload) error {
 	// Credential matching needs unique names; inline jobs retain backend validation.
 	if payload.SecretCredential == nil {
 		return nil
 	}
-	if payload.Id == "" || job.ResourceType != "BOX" || payload.Id != job.ResourceId || strings.TrimSpace(payload.SecretCredential.Token) == "" {
+	if payload.Id == "" || payload.Id != id || strings.TrimSpace(payload.SecretCredential.Token) == "" {
 		return fmt.Errorf("invalid secret credential payload")
 	}
 	var wire struct {
@@ -44,7 +54,7 @@ func validateCreateSecrets(job *apiclient.Job, payload createBoxJobPayload) erro
 			Value json.RawMessage `json:"value"`
 		} `json:"secrets"`
 	}
-	if json.Unmarshal([]byte(*job.Payload), &wire) != nil {
+	if json.Unmarshal(raw, &wire) != nil {
 		return fmt.Errorf("invalid secret credential payload")
 	}
 	for _, secret := range wire.Secrets {

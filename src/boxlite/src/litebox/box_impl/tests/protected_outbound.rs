@@ -187,7 +187,7 @@ impl ManagedFixture {
             .box_impl
             .protected_outbound(ProtectedRouteRequest {
                 runner_id: self.runner.clone(),
-                epoch: self.baseline.binding.as_ref().unwrap().epoch.clone(),
+                epoch: Some(self.baseline.binding.as_ref().unwrap().epoch.clone()),
                 command,
                 doh_url: "https://resolver.example.com/dns-query".into(),
                 doh_address: "1.1.1.1:443".parse().unwrap(),
@@ -197,6 +197,7 @@ impl ManagedFixture {
 
     fn unbind(&self, predecessor: ProtectedRouteSnapshot) -> ProtectedRouteUpdate {
         ProtectedRouteUpdate {
+            reserved_at_ms: 42,
             attempt_id: OutboundRevision::fresh(),
             predecessor,
             candidate: ProtectedRouteSnapshot {
@@ -240,8 +241,13 @@ async fn protected_outbound_unbind_fences_both_writes_until_exact_settlement() {
         .await
         .unwrap();
     assert_eq!(status.durable, update.candidate);
+    assert!(!status.ordinary_pending);
+    assert_eq!(status.last_applied.as_ref(), Some(&update));
     assert_eq!(status.installed.as_ref(), Some(&status.durable));
     assert_eq!(status.unbind_settlement.as_ref(), Some(&update.attempt_id));
+    assert!(bx.has_protected_boot().await.unwrap());
+    assert!(!status.settled_direct);
+    assert!(fixture.unbind_pending().await);
     assert!(status.pending_attempt.is_none());
 
     let policy = OutboundNetworkConfig::default();
@@ -254,7 +260,7 @@ async fn protected_outbound_unbind_fences_both_writes_until_exact_settlement() {
     )
     .unwrap();
     assert!(
-        bx.update_outbound(policy)
+        bx.update_outbound(policy.clone())
             .await
             .unwrap_err()
             .to_string()
@@ -276,6 +282,15 @@ async fn protected_outbound_unbind_fences_both_writes_until_exact_settlement() {
             .await
             .is_err()
     );
+    assert!(
+        fixture
+            .request(ProtectedRouteOperation::SettleUnbind {
+                attempt_id: OutboundRevision::fresh(),
+                revision: update.candidate.snapshot.revision.clone(),
+            })
+            .await
+            .is_err()
+    );
     assert!(fixture.unbind_pending().await);
     let settled = fixture
         .request(ProtectedRouteOperation::SettleUnbind {
@@ -285,15 +300,34 @@ async fn protected_outbound_unbind_fences_both_writes_until_exact_settlement() {
         .await
         .unwrap();
     assert!(settled.unbind_settlement.is_none());
+    assert!(settled.settled_direct);
+    assert!(
+        !bx.has_protected_boot().await.unwrap(),
+        "settled direct Box still blocks ordinary lifecycle"
+    );
+    assert_eq!(settled.drained_attempt.as_ref(), Some(&update.attempt_id));
     assert!(
         !fixture.unbind_pending().await,
         "settlement left the bridge closed"
     );
+    fixture
+        .request(ProtectedRouteOperation::SettleUnbind {
+            attempt_id: update.attempt_id.clone(),
+            revision: update.candidate.snapshot.revision.clone(),
+        })
+        .await
+        .unwrap();
     assert!(fixture.apply_unbind(&update).await.is_err());
-    assert_eq!(
-        bx.replace_outbound_snapshot(plain).await.unwrap(),
-        crate::net::OutboundReplaceOutcome::Applied
+    assert!(
+        bx.replace_outbound_snapshot(plain).await.is_err(),
+        "an unstamped command survived a managed bind and unbind"
     );
+    assert!(
+        bx.update_ordinary_outbound(policy.clone(), Some(41))
+            .await
+            .is_err()
+    );
+    bx.update_ordinary_outbound(policy, Some(42)).await.unwrap();
 }
 
 #[tokio::test]
@@ -319,6 +353,7 @@ async fn restore_pending_unbind(fail_write: bool) {
     let mut restored = fixture.baseline.clone();
     restored.snapshot.revision = OutboundRevision::fresh();
     let update = ProtectedRouteUpdate {
+        reserved_at_ms: failed.reserved_at_ms,
         attempt_id: OutboundRevision::fresh(),
         predecessor: failed.candidate.clone(),
         candidate: restored.clone(),
@@ -478,7 +513,16 @@ async fn protected_outbound_rollback_requires_durable_same_epoch_proof() {
         );
         assert!(fixture.apply_unbind(&update).await.is_err());
 
-        let next = fixture.unbind(proof.restored);
+        let mut next = fixture.unbind(proof.restored);
+        assert!(
+            fixture
+                .request(ProtectedRouteOperation::Prepare {
+                    update: next.clone(),
+                })
+                .await
+                .is_err()
+        );
+        next.reserved_at_ms += 1;
         fixture
             .request(ProtectedRouteOperation::Prepare {
                 update: next.clone(),

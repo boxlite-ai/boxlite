@@ -23,7 +23,27 @@ import { JobType } from '../enums/job-type.enum'
 import { ResourceType } from '../enums/resource-type.enum'
 import { JobService } from './job.service'
 import { CheckpointService } from './checkpoint.service'
+import { IndexBoxOrganizationForProxy1795000000000 } from '../../migrations/pre-deploy/1795000000000-index-box-organization-for-proxy-migration'
+import { AddOutboundProxyRegistry1795000001000 } from '../../migrations/pre-deploy/1795000001000-add-outbound-proxy-registry-migration'
+import { ExtendOutboundProxyRuntimeState1795153000000 } from '../../migrations/pre-deploy/1795153000000-extend-outbound-proxy-runtime-state-migration'
+import { AddProxyReferenceIntent1797379200000 } from '../../migrations/pre-deploy/1797379200000-add-proxy-reference-intent-migration'
+import { ProxyBootStore } from '../outbound-proxy/proxy-boot.store'
+import { ProxyBootService } from '../outbound-proxy/proxy-boot.service'
+import { ProxyRouteService } from '../outbound-proxy/proxy-route.service'
+import { mkdtempSync, readdirSync, rmSync } from 'node:fs'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { withV2Runner } from '../outbound-proxy/tests/v2-runner'
+import { ProxyRouteClient } from '../runner-adapter/proxy-route'
+import { RunnerAdapterV2 } from '../runner-adapter/runnerAdapter.v2'
+import Redis from 'ioredis'
+import { ProxyCredentialCipher } from '../outbound-proxy/proxy-credential-cipher'
+import { ProxyExchange } from '../outbound-proxy/proxy-exchange'
+import { ProxyRegistryStore } from '../outbound-proxy/proxy-registry.store'
 import { CheckpointJobReceiver } from './checkpoint-job-receiver.service'
+import { BoxMigrationManager } from '../managers/box-migration.manager'
+import { BoxMigrationJobReceiver } from './box-migration-job-receiver.service'
+import { ProxyMigration, verifyMigration } from '../outbound-proxy/proxy-migration'
 import { BoxMigration } from '../entities/box-migration.entity'
 import { BoxMigrationState } from '../enums/box-migration-state.enum'
 import { BoxliteCheckpointController } from '../../boxlite-rest/boxlite-checkpoint.controller'
@@ -44,6 +64,9 @@ import { RegistriesService } from '../../registry/services/registries.service'
 import { BoxService } from './box.service'
 import { Context } from '../../common/context/context'
 import { BoxManager } from '../managers/box.manager'
+import { JobStateHandlerService } from './job-state-handler.service'
+import { BoxCreationCompensationService } from './box-creation-compensation.service'
+import { BoxCreationAdmission } from '../enums/box-creation-admission.enum'
 import { BoxEvents } from '../constants/box-events.constants'
 import { BoxCreatedEvent } from '../events/box-create.event'
 import { subscribeBusinessEvents } from '../../common/utils/business-event.util'
@@ -63,6 +86,9 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
   let jobs: Repository<Job>
   let runner: Runner
   let service: CheckpointService
+  let boots: ProxyBootStore
+  const exchange = { request: jest.fn() }
+  const keys = new ProxyCredentialCipher(JSON.stringify({ test: Buffer.alloc(32, 7).toString('base64') }))
   let receiver: CheckpointJobReceiver
   let recovery: CheckpointRecoverService
   let repository: BoxRepository
@@ -113,8 +139,14 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
     }).initialize()
     await dataSource.query(`CREATE SCHEMA "${schema}"`)
     await dataSource.synchronize()
+    await dataSource.query('CREATE TABLE organization (id uuid PRIMARY KEY)')
+    await dataSource.query('INSERT INTO organization VALUES ($1)', [organizationId])
     const migrationRunner = dataSource.createQueryRunner()
     try {
+      await new IndexBoxOrganizationForProxy1795000000000().up(migrationRunner)
+      await new AddOutboundProxyRegistry1795000001000().up(migrationRunner)
+      await new ExtendOutboundProxyRuntimeState1795153000000().up(migrationRunner)
+      await new AddProxyReferenceIntent1797379200000().up(migrationRunner)
       await new AddSecretCredential1794873600000().up(migrationRunner)
       await new BoxSecretCleanup1796083200000().up(migrationRunner)
     } finally {
@@ -148,7 +180,6 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
       {} as any,
     )
     const config = { get: (key: string) => (key === 'checkpoint' ? settings : undefined) } as ConfigService
-    service = new CheckpointService(dataSource, config, jobService, cache as any, archiveStore as never)
     receiver = new CheckpointJobReceiver(
       dataSource,
       cache as never,
@@ -156,6 +187,9 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
       uploadNotifications as never,
     )
     repository = new BoxRepository(dataSource, events as unknown as EventEmitter2, cache as any)
+    const poll = exchange as unknown as ProxyExchange
+    boots = new ProxyBootStore(dataSource, keys, repository, poll)
+    service = new CheckpointService(dataSource, config, jobService, cache as any, archiveStore as never, poll, receiver)
     recovery = new CheckpointRecoverService(
       service,
       jobService,
@@ -165,6 +199,7 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
       repository,
       runnerSelection as never,
       events as unknown as EventEmitter2,
+      boots,
     )
   })
 
@@ -178,6 +213,8 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
   })
 
   beforeEach(async () => {
+    exchange.request.mockReset()
+    await dataSource.query('TRUNCATE outbound_proxy_registration CASCADE')
     jobNotifications.length = 0
     uploadNotifications.lpush.mockReset().mockResolvedValue(1)
     await dataSource.query(
@@ -292,6 +329,661 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
     await finish(uploading.activeJobId!, archive(checkpoint))
     return service.get(organizationId, checkpoint.id)
   }
+
+  describe('V2 proxy boot ownership', () => {
+    const locks = { lock: jest.fn().mockResolvedValue(true), unlock: jest.fn().mockResolvedValue(undefined) }
+    let target: Box
+    beforeEach(async () => {
+      locks.unlock.mockClear()
+      const registry = new ProxyRegistryStore(dataSource, keys)
+      await registry.create(organizationId, { name: 'reserved', url: 'https://proxy.example.com', credential: null })
+      runner.capabilities = ['outbound-proxy-v1']
+      runner.lastChecked = new Date()
+      await dataSource.getRepository(Runner).save(runner)
+      target = Object.assign(new Box('us', 'allocated'), {
+        organizationId,
+        runnerId: runner.id,
+        osUser: 'root',
+        state: BoxState.UNKNOWN,
+        pending: true,
+        image: 'alpine:3.21',
+        cpu: 1,
+        mem: 1,
+        disk: 2,
+      })
+      await repository.insert(target, undefined, (tx) => boots.reserve(tx, target, runner, 'reserved'))
+    })
+
+    it.each([JobStatus.COMPLETED, JobStatus.FAILED])('ignores a late ordinary CREATE_BOX %s', async (status) => {
+      const handler = new JobStateHandlerService(
+        repository,
+        locks as never,
+        {} as never,
+        {
+          reasonFor: async (_: Box, reason: string) => reason,
+          isImageRelatedFailure: () => false,
+        } as never,
+        receiver,
+        undefined,
+        undefined,
+        boots,
+      )
+      await handler.handleJobCompletion(
+        new Job({
+          type: JobType.CREATE_BOX,
+          status,
+          resourceId: target.id,
+          resourceType: ResourceType.BOX,
+          runnerId: runner.id,
+          errorMessage: 'old job',
+        }),
+      )
+      expect(await boxes.findOneByOrFail({ id: target.id })).toMatchObject({ state: BoxState.UNKNOWN, pending: true })
+      expect(locks.unlock).not.toHaveBeenCalled()
+    })
+
+    it('leaves rejection cleanup to the matching proxy attempt', async () => {
+      await boxes.update(target.id, { creationAdmission: BoxCreationAdmission.REJECTED })
+      const compensation = new BoxCreationCompensationService(
+        repository,
+        events as never,
+        locks as never,
+        {} as never,
+        boots,
+      )
+      await compensation.request(target.id)
+      expect(await boxes.findOneByOrFail({ id: target.id })).toMatchObject({
+        state: BoxState.UNKNOWN,
+        desiredState: BoxDesiredState.STARTED,
+        pending: true,
+      })
+    })
+
+    it('keeps the reserved state after a sync error until exact retirement', async () => {
+      const action = { run: jest.fn().mockRejectedValue(new Error('interrupted')) }
+      const manager = new BoxManager(
+        repository,
+        {} as never,
+        {} as never,
+        locks as never,
+        action as never,
+        {} as never,
+        {} as never,
+        { reasonFor: async () => 'sync failed' } as never,
+        { get: () => undefined } as never,
+        boots,
+      )
+      await manager.syncInstanceState(target.id)
+      expect(action.run).toHaveBeenCalled()
+      expect(await boxes.findOneByOrFail({ id: target.id })).toMatchObject({ state: BoxState.UNKNOWN, pending: true })
+    })
+  })
+
+  async function stoppedProxySource() {
+    const box = await source()
+    const registry = new ProxyRegistryStore(dataSource, keys)
+    await registry.create(organizationId, { name: 'egress', url: 'https://proxy.example.com', credential: null })
+    const [{ id }] = await dataSource.query('SELECT id FROM outbound_proxy_registration')
+    const attempt = randomUUID()
+    const owner = {
+      key: { runner_id: runner.id, attempt_id: attempt },
+      nativeId: 'native-source',
+      epoch: randomUUID(),
+      phase: 'stopped',
+    }
+    await boxes.update(box.id, { outboundEnabled: true, outboundAllowNet: ['allowed.example'] })
+    await dataSource.query(
+      `INSERT INTO outbound_proxy_reference
+       (organization_id, box_id, kind, registration_id, revision, runner_id, runtime_epoch, attempt_id, intent)
+       VALUES ($1, $2, 'committed', $3, 1, $4, $5, $6, $7)`,
+      [organizationId, box.id, id, runner.id, owner.epoch, attempt, owner],
+    )
+    return { box, owner, registry, attempt, id }
+  }
+
+  async function migrationFixture(box: Box, target: Runner, store = boots) {
+    const locks = { lock: jest.fn().mockResolvedValue(true), unlock: jest.fn() }
+    const jobService = { createJob: jest.fn() }
+    const migrationReceiver = new BoxMigrationJobReceiver(dataSource, locks as never, cache as never, store)
+    const manager = new BoxMigrationManager(
+      dataSource,
+      runnerSelection as never,
+      jobService as never,
+      locks as never,
+      { getOrThrow: () => 'gs://checkpoint-tests/migration/' } as never,
+      new ProxyMigration(store, migrationReceiver),
+    )
+    runnerSelection.getRandomAvailableRunner.mockResolvedValue(target)
+    const migrations = dataSource.getRepository(BoxMigration)
+    const current = await boxes.findOneByOrFail({ id: box.id })
+    await migrations.insert({
+      boxId: box.id,
+      state: BoxMigrationState.PENDING_EXPORT,
+      arcPath: '',
+      updatedAt: current.updatedAt,
+    })
+    const read = async () => migrations.findOneBy({ boxId: box.id })
+    const pin = async () =>
+      (await dataSource.query('SELECT * FROM outbound_proxy_reference WHERE box_id=$1', [box.id]))[0]
+    return { manager, read, pin, jobService, migrationReceiver }
+  }
+
+  async function migrationPeers() {
+    const target = new Runner({
+      region: 'us',
+      name: 'second',
+      apiKey: 'second-fixture',
+      apiVersion: '2',
+      cpu: 64,
+      memoryGiB: 128,
+      diskGiB: 1000,
+    })
+    for (const peer of [runner, target]) {
+      peer.state = RunnerState.READY
+      peer.capabilities = ['outbound-proxy-v1']
+      peer.lastChecked = new Date()
+      peer.draining = peer === runner
+      await dataSource.getRepository(Runner).save(peer)
+    }
+    return target
+  }
+
+  async function exportedMigration() {
+    const { box, owner, id } = await stoppedProxySource()
+    const target = await migrationPeers()
+    const fixture = await migrationFixture(box, target)
+    exchange.request.mockImplementation(async (peer, boxId, operation, body, nonce) => {
+      if (operation === 'probe')
+        return {
+          runner_id: peer.id,
+          version: 1,
+          operations: [
+            'live-binding-v1',
+            'managed-route',
+            'migration',
+            'start',
+            'receipt',
+            'retire',
+            'release-gate',
+            'restart-volumes',
+          ],
+        }
+      const work = { id: randomUUID(), box_id: boxId, runner_id: peer.id, operation, body: JSON.stringify(body), nonce }
+      await verifyMigration(dataSource, work, peer.apiKey, 'grant', body.source?.nativeId)
+      if (body.type === JobType.EXPORT_BOX)
+        return {
+          box_id: boxId,
+          native_id: owner.nativeId,
+          receipt: {
+            ...body.reference,
+            sha256: 'a'.repeat(64),
+            sizeBytes: 200,
+            pinnedImage: 'alpine@sha256:' + 'b'.repeat(64),
+          },
+        }
+      if (body.type === JobType.IMPORT_BOX) return { box_id: boxId, native_id: 'native-target' }
+      if (body.type === JobType.ROLLBACK_IMPORT_BOX)
+        return {
+          box_id: boxId,
+          receipt: { key: body.key, outcome: 'retired', allocationClosed: true, noSpawn: true, epoch: null },
+        }
+      return { box_id: boxId }
+    })
+    await fixture.manager.submitMigrationJobs()
+    expect((await fixture.read())?.state).toBe(BoxMigrationState.PENDING_IMPORT)
+    return { ...fixture, box, target, owner, id }
+  }
+
+  it('retries a lost import on the same V2 and commits the original Box and pin together', async () => {
+    const { box, target, manager, read, pin, jobService, id } = await exportedMigration()
+    const respond = exchange.request.getMockImplementation()
+    if (!respond) throw new Error('Missing migration responder')
+    let dropped = false
+    exchange.request.mockImplementation(async (...args) => {
+      const result = await respond(...args)
+      if (args[3].type === JobType.IMPORT_BOX && !dropped) {
+        dropped = true
+        throw new Error('lost import acknowledgment')
+      }
+      return result
+    })
+    await manager.submitMigrationJobs()
+    expect((await read())?.runnerId).toEqual(target.id)
+    expect((await pin()).runner_id).toEqual(runner.id)
+    await manager.submitMigrationJobs()
+    expect(runnerSelection.getRandomAvailableRunner).toHaveBeenCalledWith(
+      expect.objectContaining({ requiresProxy: true, excludedRunnerIds: [runner.id] }),
+    )
+    expect(runnerSelection.getRandomAvailableRunner).toHaveBeenCalledTimes(1)
+    const attempts = exchange.request.mock.calls.filter((call) => call[3].type === JobType.IMPORT_BOX)
+    expect(attempts).toHaveLength(2)
+    expect(JSON.stringify(attempts[0].slice(3))).toEqual(JSON.stringify(attempts[1].slice(3)))
+    expect((await read())?.state).toBe(BoxMigrationState.PENDING_DISCARD_EXPORTED)
+    expect(await boxes.findOneByOrFail({ id: box.id })).toMatchObject({
+      runnerId: target.id,
+      state: BoxState.STOPPED,
+      outboundAllowNet: ['allowed.example'],
+    })
+    expect(await pin()).toMatchObject({
+      registration_id: id,
+      revision: 1,
+      udp: 'blocked',
+      runner_id: target.id,
+      intent: { nativeId: 'native-target', imported: true },
+    })
+    expect(jobService.createJob).not.toHaveBeenCalled()
+  })
+
+  it.each(['V0', 'old', 'paused', 'stale'])(
+    'refuses a migration target with status %s before reservation',
+    async (reason) => {
+      const { target, manager, pin, jobService, read } = await exportedMigration()
+      if (reason === 'V0') target.apiVersion = '0'
+      if (reason === 'old') target.capabilities = []
+      if (reason === 'paused') target.unschedulable = true
+      if (reason === 'stale') target.lastChecked = new Date(0)
+      await dataSource.getRepository(Runner).save(target)
+      await manager.submitMigrationJobs()
+      expect((await pin()).intent.migration.target).toBeUndefined()
+      expect((await read())?.runnerId).toBeNull()
+      expect(exchange.request).toHaveBeenCalledTimes(1)
+      expect(jobService.createJob).not.toHaveBeenCalled()
+    },
+  )
+
+  it('does not accept an ordinary import callback or a probe missing migration support', async () => {
+    const { box, target, manager, read, pin, migrationReceiver, jobService } = await exportedMigration()
+    const before = await pin()
+    await migrationReceiver.handleJobCompletion(
+      Object.assign(Object.create(Job.prototype), {
+        type: JobType.IMPORT_BOX,
+        status: JobStatus.COMPLETED,
+        resourceId: box.id,
+        runnerId: target.id,
+      }),
+    )
+    exchange.request.mockResolvedValueOnce({
+      runner_id: target.id,
+      version: 1,
+      operations: ['live-binding-v1', 'managed-route', 'start', 'receipt', 'release-gate', 'retire', 'restart-volumes'],
+    })
+    await manager.submitMigrationJobs()
+    expect(await pin()).toEqual(before)
+    expect((await read())?.state).toBe(BoxMigrationState.PENDING_IMPORT)
+    expect((await read())?.runnerId).toBeNull()
+    expect(jobService.createJob).not.toHaveBeenCalled()
+    expect(exchange.request.mock.calls.map((call) => call[2])).toEqual(['migration', 'probe'])
+  })
+
+  it('releases the export when the Box is touched and no target is available', async () => {
+    const { box, manager, read, pin } = await exportedMigration()
+    runnerSelection.getRandomAvailableRunner.mockRejectedValue(new Error('no available target'))
+    await boxes.update(box.id, { pending: true, desiredState: BoxDesiredState.STARTED })
+    await manager.submitMigrationJobs()
+    expect((await read())?.state).toBe(BoxMigrationState.PENDING_ROLLBACK)
+    await manager.submitRollbackJobs()
+    expect(await read()).toBeNull()
+    expect((await pin()).intent.migration).toBeUndefined()
+  })
+
+  it('rolls back the imported copy before removing the archive if the target pauses during import', async () => {
+    const { target, manager, read, pin, owner, box } = await exportedMigration()
+    const respond = exchange.request.getMockImplementation()
+    if (!respond) throw new Error('Missing migration responder')
+    exchange.request.mockImplementation(async (...args) => {
+      const reply = await respond(...args)
+      if (args[3].type === JobType.IMPORT_BOX)
+        await dataSource.getRepository(Runner).update(target.id, { unschedulable: true })
+      return reply
+    })
+    await manager.submitMigrationJobs()
+    expect((await read())?.state).toBe(BoxMigrationState.PENDING_ROLLBACK)
+    await manager.submitRollbackJobs()
+    expect((await read())?.runnerId).toBeNull()
+    await manager.submitRollbackJobs()
+    expect(await read()).toBeNull()
+    expect(await pin()).toMatchObject({ runner_id: runner.id, intent: owner })
+    expect((await pin()).intent.migration).toBeUndefined()
+    expect((await boxes.findOneByOrFail({ id: box.id })).runnerId).toBe(runner.id)
+    expect(exchange.request.mock.calls.slice(-2).map((call) => call[3].type)).toEqual([
+      JobType.ROLLBACK_IMPORT_BOX,
+      JobType.ROLLBACK_EXPORT_BOX,
+    ])
+  })
+
+  it('releases an abandoned capture slot and discards a late reply without uploading', async () => {
+    const { box } = await stoppedProxySource()
+    runner.lastChecked = new Date()
+    runner.capabilities = ['outbound-proxy-v1']
+    await dataSource.getRepository(Runner).save(runner)
+    const interrupted = jest.spyOn(receiver, 'finishProtectedExport').mockRejectedValueOnce(new Error('lost API'))
+    try {
+      exchange.request.mockResolvedValueOnce(null)
+      await expect(service.create(organizationId, box.id, 'abandoned')).rejects.toThrow('lost API')
+    } finally {
+      interrupted.mockRestore()
+    }
+    const saved = await service.get(organizationId, 'abandoned')
+    expect((await states.findOneByOrFail({ boxId: box.id })).activeJobId).toBe(saved.exportJobId)
+    await checkpoints.update(saved.id, { createdAt: new Date(Date.now() - 120_000) })
+    await receiver.reconcile()
+    await receiver.finishProtectedExport(saved, { ...archive(saved) })
+    expect((await service.get(organizationId, saved.id)).state).toBe('failed')
+    expect((await states.findOneByOrFail({ boxId: box.id })).activeJobId).toBeNull()
+    expect((await boxes.findOneByOrFail({ id: box.id })).pending).toBe(false)
+    expect(await jobs.count()).toBe(0)
+  })
+
+  it('rejects an ambiguous snapshot without falling back to a direct import', async () => {
+    const checkpoint = await readyCheckpoint()
+    await dataSource.query(
+      `UPDATE checkpoint SET environment = jsonb_set(environment, '{outboundProxy}', 'null'::jsonb) WHERE id = $1`,
+      [checkpoint.id],
+    )
+    await expect(recovery.createBox(organization, checkpoint.id, 'ambiguous', undefined)).rejects.toMatchObject({
+      status: 409,
+    })
+    expect(await jobs.countBy({ type: JobType.IMPORT_CHECKPOINT })).toBe(0)
+    expect(await boxes.countBy({ name: 'ambiguous' })).toBe(0)
+  })
+
+  it('captures a stopped V2 allocation and restores its pinned route after rotation and source removal', async () => {
+    const { box, owner, registry, attempt, id } = await stoppedProxySource()
+    await expect(service.create(organizationId, box.id)).rejects.toMatchObject({ status: 409 })
+    expect(await jobs.count()).toBe(0)
+    expect(await checkpoints.count()).toBe(0)
+    runner.lastChecked = new Date()
+    runner.capabilities = ['outbound-proxy-v1']
+    await dataSource.getRepository(Runner).save(runner)
+    exchange.request.mockImplementationOnce(async (_, boxId, operation, command) => {
+      expect(operation).toBe('capture')
+      const body = JSON.stringify(command)
+      await expect(boots.verifyCapture(boxId, runner.id, runner.apiKey, body, 'other')).rejects.toMatchObject({
+        status: 403,
+      })
+      const grant = await boots.verifyCapture(boxId, runner.id, runner.apiKey, body, owner.nativeId)
+      const stored = await service.get(organizationId, command.reference.checkpointId)
+      return { box_id: boxId, ...grant, receipt: archive(stored) }
+    })
+    const saved = await service.create(organizationId, box.id)
+    expect(saved.environment.outboundProxy).toEqual({ organizationId, registrationId: id, revision: 1, udp: 'blocked' })
+    expect((await jobs.find()).map((job) => job.type)).toEqual([JobType.UPLOAD_CHECKPOINT])
+    if (!saved.activeJobId) throw new Error('Missing checkpoint upload job')
+    await finish(saved.activeJobId, archive(saved))
+    await registry.update(organizationId, 'egress', { credential: null })
+    await dataSource.query('DELETE FROM outbound_proxy_reference WHERE box_id = $1', [box.id])
+    await boxes.delete(box.id)
+    await expect(registry.retireRevision(organizationId, 'egress', 1)).rejects.toMatchObject({ status: 409 })
+    const restore = () => recovery.createBox(organization, saved.id, 'new-target', undefined)
+    const operations = ['prepare', 'start', 'receipt', 'release-gate', 'retire', 'managed-route', 'live-binding-v1']
+    const probe = { runner_id: runner.id, version: 1, operations }
+    exchange.request.mockResolvedValueOnce(probe)
+    await expect(restore()).rejects.toMatchObject({ status: 409 })
+    expect(await boxes.count()).toBe(0)
+    exchange.request.mockResolvedValueOnce({ ...probe, operations: [...operations, 'disk-restore'] })
+    const target = await restore()
+    expect(target).not.toHaveProperty('outboundProxy')
+    expect(target.outboundAllowNet).toEqual(['allowed.example'])
+    const intent = await boots.pending(target.id)
+    expect(intent?.key.attempt_id).not.toEqual(attempt)
+    expect(intent?.key).toMatchObject({ registration_id: id, registration_revision: '1' })
+    expect(intent?.restore).toMatchObject({ targetBoxId: target.id, archive: archive(saved) })
+    expect(await jobs.count()).toBe(1)
+    await expect(service.remove(organizationId, saved.id)).rejects.toMatchObject({ status: 409 })
+  })
+
+  const vm = process.env.BOXLITE_TEST_V2_PROXY_VM === '1' ? it : it.skip
+  vm(
+    'moves a real stopped V2 disk without changing its Box ID or proxy revision',
+    async () => {
+      const directory = mkdtempSync(join(tmpdir(), 'proxy-migration-'))
+      const redis = new Redis({
+        host: '127.0.0.1',
+        port: Number(process.env.REDIS_PORT || 6379),
+        maxRetriesPerRequest: 1,
+      })
+      const transport = new ProxyExchange(redis)
+      const store = new ProxyBootStore(dataSource, keys, repository, transport)
+      const routes = new ProxyRouteService(dataSource, keys, transport)
+      const lifecycle = new ProxyBootService(store)
+      const registry = new ProxyRegistryStore(dataSource, keys)
+      try {
+        await registry.create(organizationId, { name: 'edge', url: 'https://proxy.example.com', credential: null })
+        const target = await migrationPeers()
+        await withV2Runner(
+          runner,
+          store,
+          routes,
+          async (probe) => {
+            await withV2Runner(
+              target,
+              store,
+              routes,
+              async () => {
+                runner.draining = false
+                runner.lastChecked = new Date()
+                await dataSource.getRepository(Runner).save(runner)
+                const box = Object.assign(new Box('us', 'moving'), {
+                  organizationId,
+                  runnerId: runner.id,
+                  osUser: 'root',
+                  state: BoxState.UNKNOWN,
+                  pending: true,
+                  image: 'alpine:3.21',
+                  cpu: 1,
+                  mem: 1,
+                  disk: 2,
+                  entrypoint: ['sleep'],
+                  cmd: ['3600'],
+                  outboundEnabled: true,
+                  outboundAllowNet: ['allowed.example'],
+                })
+                const adapter = new RunnerAdapterV2(repository, {} as never, {} as never)
+                Object.assign(adapter, { config: { get: () => false } })
+                await adapter.init(runner)
+                await repository.insert(box, undefined, (tx) => store.reserve(tx, box, runner, 'edge'))
+                await lifecycle.dispatchIfReserved(box, runner, () => adapter.createParameters(box, box.image))
+                expect(box.state).toBe(BoxState.STARTED)
+                const digest = await probe(box.id, 'write')
+                await boxes.update(box.id, { pending: true, desiredState: BoxDesiredState.STOPPED })
+                await lifecycle.stopIfBound(box, runner)
+                expect(box.state).toBe(BoxState.STOPPED)
+                const { manager, pin, read, jobService } = await migrationFixture(box, target, store)
+                const real = transport.request.bind(transport)
+                let imports = 0,
+                  discards = 0
+                jest.spyOn(transport, 'request').mockImplementation(async (...args) => {
+                  const result = await real(...args)
+                  if (args[2] === 'migration' && result) {
+                    const type = (args[3] as { type: JobType }).type
+                    if (type === JobType.IMPORT_BOX) {
+                      imports++
+                      if (imports === 1)
+                        await dataSource.getRepository(Runner).update(target.id, { unschedulable: true })
+                      if (imports === 2) throw new Error('lost real import reply')
+                    }
+                    if (type === JobType.DISCARD_EXPORTED_BOX && ++discards === 1)
+                      throw new Error('lost real discard reply')
+                  }
+                  return result
+                })
+                const initial = await pin()
+                runner.draining = true
+                target.lastChecked = new Date()
+                await dataSource.getRepository(Runner).save([runner, target])
+                await manager.submitMigrationJobs()
+                expect((await read())?.state).toBe(BoxMigrationState.PENDING_IMPORT)
+                await manager.submitMigrationJobs()
+                expect((await read())?.state).toBe(BoxMigrationState.PENDING_ROLLBACK)
+                await manager.submitRollbackJobs()
+                await manager.submitRollbackJobs()
+                expect(await read()).toBeNull()
+                expect(await pin()).toEqual(initial)
+                expect(readdirSync(directory)).toEqual([])
+                await dataSource
+                  .getRepository(Runner)
+                  .update(target.id, { unschedulable: false, lastChecked: new Date() })
+                expect(await repository.markParkedBoxesForExport([runner.id])).toBe(1)
+                await manager.submitMigrationJobs()
+                expect((await read())?.state).toBe(BoxMigrationState.PENDING_IMPORT)
+                await registry.update(organizationId, 'edge', { credential: null })
+                await manager.submitMigrationJobs()
+                expect((await read())?.state).toBe(BoxMigrationState.PENDING_IMPORT)
+                expect((await pin()).runner_id).toBe(runner.id)
+                await manager.submitMigrationJobs()
+                expect(imports).toBe(3)
+                expect((await read())?.state).toBe(BoxMigrationState.PENDING_DISCARD_EXPORTED)
+                expect(await pin()).toMatchObject({
+                  runner_id: target.id,
+                  registration_id: initial.registration_id,
+                  revision: 1,
+                })
+                await manager.submitRollbackJobs()
+                expect((await read())?.state).toBe(BoxMigrationState.PENDING_DISCARD_EXPORTED)
+                await manager.submitRollbackJobs()
+                expect(discards).toBe(2)
+                expect((await read())?.state).toBe(BoxMigrationState.COMPLETED)
+                expect(readdirSync(directory)).toEqual([])
+                expect(jobService.createJob).not.toHaveBeenCalled()
+                // Drain the new owner before the first start. No guest has run on
+                // that disk yet, so only the verified import can identify it.
+                runner.draining = false
+                runner.lastChecked = new Date()
+                target.draining = true
+                await dataSource.getRepository(Runner).save([runner, target])
+                runnerSelection.getRandomAvailableRunner.mockResolvedValue(runner)
+                expect(await repository.markParkedBoxesForExport([target.id])).toBe(1)
+                await manager.submitMigrationJobs()
+                expect((await read())?.state).toBe(BoxMigrationState.PENDING_IMPORT)
+                await manager.submitMigrationJobs()
+                expect((await read())?.state).toBe(BoxMigrationState.PENDING_DISCARD_EXPORTED)
+                await manager.submitRollbackJobs()
+                expect((await read())?.state).toBe(BoxMigrationState.COMPLETED)
+                expect(readdirSync(directory)).toEqual([])
+                const moved = await boxes.findOneByOrFail({ id: box.id })
+                expect(moved.runnerId).toBe(runner.id)
+                await boxes.update(box.id, { pending: true, desiredState: BoxDesiredState.STARTED })
+                await lifecycle.restartIfBound(moved, runner)
+                expect(moved.state).toBe(BoxState.STARTED)
+                expect(await probe(moved.id, 'read')).toBe(digest)
+                const next = await pin()
+                expect(next.runtime_epoch).not.toBe(initial.runtime_epoch)
+                const installed = await new ProxyRouteClient(runner, box.id, transport).send(
+                  { operation: 'inspect' },
+                  next.runtime_epoch,
+                )
+                expect(installed.installed?.binding?.registration_id).toBe(initial.registration_id)
+                expect(installed.installed?.binding?.registration_revision).toBe('1')
+                expect(installed.installed?.snapshot.policy.allow_net).toEqual(['allowed.example'])
+                await boxes.update(box.id, { pending: true, desiredState: BoxDesiredState.DESTROYED })
+                await lifecycle.stopIfBound(moved, runner)
+              },
+              directory,
+            )
+          },
+          directory,
+        )
+      } finally {
+        redis.disconnect()
+        rmSync(directory, { recursive: true, force: true })
+      }
+    },
+    220000,
+  )
+
+  vm(
+    'restores a real V2 guest from a protected disk after source removal',
+    async () => {
+      const redis = new Redis({
+        host: '127.0.0.1',
+        port: Number(process.env.REDIS_PORT || 6379),
+        maxRetriesPerRequest: 1,
+      })
+      const transport = new ProxyExchange(redis)
+      exchange.request.mockImplementation(transport.request.bind(transport))
+      const store = new ProxyBootStore(dataSource, keys, repository, transport)
+      const routes = new ProxyRouteService(dataSource, keys, transport)
+      const registry = new ProxyRegistryStore(dataSource, keys)
+      const lifecycle = new ProxyBootService(store)
+      try {
+        await registry.create(organizationId, { name: 'edge', url: 'https://proxy.example.com', credential: null })
+        await withV2Runner(runner, store, routes, async () => {
+          runner.capabilities = ['outbound-proxy-v1']
+          runner.lastChecked = new Date()
+          await dataSource.getRepository(Runner).save(runner)
+          const box = Object.assign(new Box('us', 'protected-source'), {
+            organizationId,
+            runnerId: runner.id,
+            osUser: 'root',
+            state: BoxState.UNKNOWN,
+            pending: true,
+            image: 'alpine:3.21',
+            cpu: 1,
+            mem: 1,
+            disk: 2,
+            entrypoint: ['sleep'],
+            cmd: ['3600'],
+            outboundEnabled: true,
+            outboundAllowNet: ['allowed.example'],
+          })
+          const adapter = new RunnerAdapterV2(repository, {} as never, {} as never)
+          Object.assign(adapter, { config: { get: () => false } })
+          await adapter.init(runner)
+          await repository.insert(box, undefined, (tx) => store.reserve(tx, box, runner, 'edge'))
+          await lifecycle.dispatchIfReserved(box, runner, () => adapter.createParameters(box, box.image))
+          expect(box.state).toBe(BoxState.STARTED)
+          const inspect = async (target: Box) => {
+            const [pin] = await dataSource.query(
+              "SELECT runtime_epoch FROM outbound_proxy_reference WHERE box_id = $1 AND kind = 'committed'",
+              [target.id],
+            )
+            return new ProxyRouteClient(runner, target.id, transport).send({ operation: 'inspect' }, pin.runtime_epoch)
+          }
+          const initial = await inspect(box)
+          await boxes.update(box.id, { pending: true, desiredState: BoxDesiredState.STOPPED })
+          await lifecycle.stopIfBound(box, runner)
+          const snapshot = await service.create(organizationId, box.id)
+          expect(snapshot.archive?.pinnedImage).toContain('@sha256:')
+          if (!snapshot.activeJobId) throw new Error('Missing checkpoint upload job')
+          await finish(snapshot.activeJobId, snapshot.archive)
+          await boxes.update(box.id, { pending: true, desiredState: BoxDesiredState.STARTED })
+          await lifecycle.restartIfBound(box, runner)
+          expect(box.state).toBe(BoxState.STARTED)
+          await registry.update(organizationId, 'edge', { credential: null })
+          await boxes.update(box.id, { pending: true, desiredState: BoxDesiredState.DESTROYED })
+          await lifecycle.stopIfBound(box, runner)
+          expect(box.state).toBe(BoxState.DESTROYED)
+          await expect(registry.retireRevision(organizationId, 'edge', 1)).rejects.toMatchObject({ status: 409 })
+          const restored = await recovery.createBox(organization, snapshot.id, 'restored-box', undefined)
+          const configure = jest.fn()
+          const request = transport.request.bind(transport)
+          const dropped = jest.spyOn(transport, 'request').mockImplementationOnce(async (...args) => {
+            await request(...args)
+            throw new Error('lost prepare reply')
+          })
+          await lifecycle.dispatchIfReserved(restored, runner, configure)
+          expect(dropped.mock.calls[0][2]).toBe('prepare')
+          expect(dropped.mock.calls[1]).toEqual(dropped.mock.calls[0])
+          dropped.mockRestore()
+          expect(configure).not.toHaveBeenCalled()
+          expect(restored.state).toBe(BoxState.STARTED)
+          const current = await inspect(restored)
+          expect(current.epoch).not.toBe(initial.epoch)
+          expect(current.installed?.snapshot.policy).toEqual(initial.installed?.snapshot.policy)
+          expect(current.installed?.binding?.registration_revision).toBe('1')
+          expect(current.installed?.binding?.registration_id).toBe(initial.installed?.binding?.registration_id)
+          await service.remove(organizationId, snapshot.id)
+          await expect(registry.retireRevision(organizationId, 'edge', 1)).rejects.toMatchObject({ status: 409 })
+          await boxes.update(restored.id, { pending: true, desiredState: BoxDesiredState.DESTROYED })
+          await lifecycle.stopIfBound(restored, runner)
+          await registry.retireRevision(organizationId, 'edge', 1)
+        })
+      } finally {
+        redis.disconnect()
+      }
+    },
+    160_000,
+  )
 
   async function fullSource(name?: string): Promise<Box> {
     const box = await source(name)

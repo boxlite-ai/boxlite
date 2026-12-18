@@ -1890,6 +1890,13 @@ pub(crate) enum ArchiveImportPolicy {
 pub struct BoxArchive {
     path: PathBuf,
     import_policy: ArchiveImportPolicy,
+    pub(crate) checkpoint: Option<RunnerCheckpoint>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct RunnerCheckpoint {
+    pub attempt: crate::net::OutboundRevision,
+    pub pinned_image: String,
 }
 
 impl BoxArchive {
@@ -1902,6 +1909,23 @@ impl BoxArchive {
         Self {
             path: path.into(),
             import_policy: ArchiveImportPolicy::Trusted,
+            checkpoint: None,
+        }
+    }
+
+    /// The authorized local Runner supplies both values independently of the archive.
+    #[doc(hidden)]
+    pub fn runner_checkpoint(
+        path: impl Into<PathBuf>,
+        attempt: crate::net::OutboundRevision,
+        pinned_image: String,
+    ) -> Self {
+        Self {
+            checkpoint: Some(RunnerCheckpoint {
+                attempt,
+                pinned_image,
+            }),
+            ..Self::new(path)
         }
     }
 
@@ -1916,6 +1940,7 @@ impl BoxArchive {
         Self {
             path: path.into(),
             import_policy: ArchiveImportPolicy::UntrustedRemote,
+            checkpoint: None,
         }
     }
 
