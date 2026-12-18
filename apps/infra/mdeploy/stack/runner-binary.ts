@@ -47,8 +47,8 @@ const BUCKET_NAME = /^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/
 export type RunnerBinarySource = 'release' | 'build'
 
 // Agents always come from the stage bucket, including alongside a GHCR release.
-export const managedAgentsEnabled = (stage: string, transport: RunnerArtifact['transport']) =>
-  (stage === 'dev' || stage === 'prod') && (transport === 'gcs' || transport === 'https')
+export const managedAgentsEnabled = (transport: RunnerArtifact['transport']) =>
+  transport === 'gcs' || transport === 'https'
 
 /** What a deploy selected, before it is turned into addresses. */
 export type RunnerBinarySelector =

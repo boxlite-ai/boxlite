@@ -263,7 +263,7 @@ API-only checks the API digest. A full deployment checks all images selected for
 For example, a full GCP `stage` deployment requires the Secret Server digest, which is absent from `v0.16.1`. The same version passes the API-only image check.
 On the dev/prod release path, API-only runs require a published release and can proceed without Runner attachments.
 For a commit, API-only runs verify and, when necessary, build the single API image shared by the API and CloudAppWorker.
-On GCP dev and prod, commit builds and Runner applies verify the pinned OpenCode and Codex archives in the stage bucket.
+In every configured GCP stage, commit builds and non-manual Runner applies verify the pinned OpenCode and Codex archives in the stage bucket.
 A GHCR release skips the commit build, so the apply stages missing archives before updating OS Config.
 A cached Runner binary does not imply either agent is ready. Preview and API-only operations never publish archives.
 The conditional RunnerArtifactsRead grant remains while either policy can fetch from GCS, including after a release switch.

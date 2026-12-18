@@ -28,7 +28,7 @@ Use new image tags or digests when box-image bytes change; a runner can retain a
 
 ## Managed OpenCode on GCP
 
-A GCP dev or prod deployment that includes the Runner prepares OpenCode 2.2.2
+In every configured GCP stage, a deployment that includes the Runner prepares OpenCode 2.2.2
 even if that commit's Runner package is already in the bucket. CI downloads and
 checks the [pinned upstream archive](../mdeploy/runner-opencode/opencode.json),
 then stages it once in the existing Runner artifact bucket under `runner/opencode/<version>/<archive-sha256>.tar.gz`.
@@ -37,7 +37,13 @@ then stages it once in the existing Runner artifact bucket under `runner/opencod
 CI → checked archive in the stage bucket → OS Config on each Runner → read-only share at Box start
 ```
 
-The stage deployment identity writes the object and each Runner reads it
+The deployment also stages the [guest dependencies](../mdeploy/stack/guest-tools.ts)
+under `runner/guest/`. These include OpenCode for musl, the Alpine C++ and GCC
+runtime libraries, and static BusyBox for the Codex readiness check. When
+updating a dependency, verify both the archive digest and the extracted
+file digest. Recreate Boxes to pick up the new read-only snapshot.
+
+The stage deployment identity writes the objects and each Runner reads them
 with its existing service account. OS Config checks the archive and executable
 digests before installing the program, license and checksum receipt under
 `/opt/boxlite/agents/opencode/2.2.2/`. Running hosts can install it in place.
@@ -128,7 +134,7 @@ Investigate corrupt objects before restoring verified bytes. Never replace a liv
 1. Record the infrastructure SHA, Runner identity, image and both agent versions. Check the stage deployer can list, create and read the pinned objects.
 2. Check each zone’s current OS Config revision and both agent compliance reports on existing and newly provisioned hosts. Verify the Runner service account can read the objects under `runner/`.
 3. Check `codex-package.json`, `bin/`, `codex-path/rg` and `codex-resources/bwrap` under `codex/current`. A successful version check alone cannot prove sandboxed commands work.
-4. On a fresh supported Box verify the read-only mount and both adapters. Repeat on dev and check ordinary Box creation during partial provisioning. Existing Boxes need recreation to gain new files.
+4. On a fresh supported Box verify the read-only mount and both adapters. Check ordinary Box creation during partial provisioning. Existing Boxes need recreation to gain new files.
 
 With the cloud E2E environment configured, set `BOXLITE_E2E_AGENT_SECRET` to an organization secret that supplies `OPENAI_API_KEY` for api.openai.com.
 Run `make test:rest:e2e PYTEST_FILTER="-k managed_agent_tools"` with the public Python SDK. This opt-in check incurs model charges.

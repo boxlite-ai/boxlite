@@ -122,7 +122,7 @@ adapter checks the service and starts it as needed.
 
 ## Managed Codex
 
-GCP dev and prod stage the pinned Linux amd64 release from
+Runner deployments in every GCP stage prepare the pinned Linux amd64 release from
 `apps/infra/mdeploy/runner-codex/codex.json`. The OS policy verifies the
 archive, package tree, executable, scripts and notices before publishing the release. The Runner allows only the paths in `pkg/boxlite/codex-package.txt` and its launch files and notices. Regenerate the package list from regular members of the verified archive on upgrades.
 The shared mount exposes Codex at `/opt/boxlite/agents/codex`
