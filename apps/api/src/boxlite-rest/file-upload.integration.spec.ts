@@ -12,6 +12,7 @@ import { createServer, request as httpRequest, type Server, type ServerResponse 
 import type { AddressInfo } from 'node:net'
 import { CombinedAuthGuard } from '../auth/combined-auth.guard'
 import { BoxAutoResumeService } from '../box/services/box-auto-resume.service'
+import { billingAdmission } from '../box/services/billing-admission'
 import { BoxService } from '../box/services/box.service'
 import { RunnerService } from '../box/services/runner.service'
 import { TunnelService } from '../box/services/tunnel.service'
@@ -38,6 +39,7 @@ describe('Hosted file upload sessions', () => {
   const exposedHeaders = ['Upload-Offset', 'Location', 'Retry-After']
   const findBox = jest.fn(async () => ({
     id: 'box-id',
+    organizationId: 'org-1',
     runnerId: 'runner-id',
     autoResume: true,
     state: 'started',
@@ -52,6 +54,7 @@ describe('Hosted file upload sessions', () => {
   let enabled: boolean
   let oldRunner: boolean
   let createResponse: ((response: ServerResponse) => void) | undefined
+  let patchResponse: ((response: ServerResponse) => void) | undefined
   let notifyChunkStart: (() => void) | undefined
   const received: { path: string; body: Buffer; headers: Record<string, unknown> }[] = []
 
@@ -81,6 +84,8 @@ describe('Hosted file upload sessions', () => {
         response
           .writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
           .end(request.method === 'HEAD' ? undefined : JSON.stringify({ state: 'receiving', next_offset: 3 }))
+      } else if (request.method === 'PATCH' && patchResponse) {
+        patchResponse(response)
       } else {
         response.writeHead(204, request.method === 'PATCH' ? { 'Upload-Offset': '3' } : {}).end()
       }
@@ -152,12 +157,15 @@ describe('Hosted file upload sessions', () => {
     enabled = true
     oldRunner = false
     createResponse = undefined
+    patchResponse = undefined
     notifyChunkStart = undefined
+    billingAdmission.replace([])
     received.length = 0
     jest.clearAllMocks()
   })
 
   afterAll(async () => {
+    billingAdmission.replace([])
     if (app) {
       const server: Server = app.getHttpServer()
       server.closeAllConnections()
@@ -425,6 +433,7 @@ describe('Hosted file upload sessions', () => {
   it('returns a typed pre-session refusal for a stopped Box with auto-resume disabled', async () => {
     findBox.mockResolvedValueOnce({
       id: 'box-id',
+      organizationId: 'org-1',
       runnerId: 'runner-id',
       state: 'stopped',
       desiredState: 'stopped',
@@ -547,5 +556,98 @@ describe('Hosted file upload sessions', () => {
     })
     expect(compressed.status).toBe(415)
     expect(received).toHaveLength(0)
+  })
+
+  it('enforces billing admission on upload create, chunk, and complete routes', async () => {
+    billingAdmission.replace(['org-1'])
+
+    const created = await create({})
+    expect(created.status).toBe(403)
+
+    const patched = await fetch(`${base}${canonicalRoot}/${uploadId}`, {
+      method: 'PATCH',
+      headers: {
+        Authorization: 'Bearer caller',
+        'Content-Type': 'application/octet-stream',
+        'Upload-Offset': '0',
+      },
+      body: Buffer.from([1, 2, 3]),
+    })
+    expect(patched.status).toBe(403)
+
+    const completed = await fetch(`${base}${canonicalRoot}/${uploadId}/complete`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer caller', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ total_bytes: 3 }),
+    })
+    expect(completed.status).toBe(403)
+    expect(received).toHaveLength(0)
+
+    const status = await fetch(`${base}${canonicalRoot}/${uploadId}`, {
+      method: 'GET',
+      headers: { Authorization: 'Bearer caller' },
+    })
+    expect(status.status).toBe(200)
+
+    const cancelled = await fetch(`${base}${canonicalRoot}/${uploadId}`, {
+      method: 'DELETE',
+      headers: { Authorization: 'Bearer caller' },
+    })
+    expect(cancelled.status).toBe(204)
+
+    // Billing becomes blocked while waiting for readiness before runner dispatch.
+    billingAdmission.replace([])
+    received.length = 0
+    ensureReady.mockImplementationOnce(async () => {
+      billingAdmission.replace(['org-1'])
+    })
+    const blockedMidReadiness = await create({})
+    expect(blockedMidReadiness.status).toBe(403)
+    expect(received).toHaveLength(0)
+  })
+
+  it('sanitizes runner 401 platform credential rejections to 502 on create and Expect: 100-continue PATCH', async () => {
+    const secretBody = JSON.stringify({ message: 'invalid runner token: internal-secret' })
+    createResponse = (res) => {
+      res.writeHead(401, { 'Content-Type': 'application/json' }).end(secretBody)
+    }
+    const created = await create({})
+    expect(created.status).toBe(502)
+    const createdText = await created.text()
+    expect(createdText).not.toContain('internal-secret')
+    expect(JSON.parse(createdText)).toEqual({
+      error: 'Bad Gateway',
+      message: 'Bad Gateway',
+      code: 'upstream_unavailable',
+    })
+
+    patchResponse = (res) => {
+      res.writeHead(401, { 'Content-Type': 'application/json' }).end(secretBody)
+    }
+    const chunk = Buffer.from([0, 255, 31])
+    const req = httpRequest(`${base}${canonicalRoot}/${uploadId}`, {
+      method: 'PATCH',
+      signal: AbortSignal.timeout(2000),
+      headers: {
+        Authorization: 'Bearer caller',
+        Expect: '100-continue',
+        'Upload-Offset': '0',
+        'Content-Type': 'application/octet-stream',
+        'Content-Length': String(chunk.length),
+      },
+    })
+    const responsePromise = once(req, 'response')
+    req.once('continue', () => req.end(chunk))
+    const [result] = await responsePromise
+    const chunks: Buffer[] = []
+    for await (const part of result) chunks.push(part)
+    const patchText = Buffer.concat(chunks).toString('utf8')
+    expect(result.statusCode).toBe(502)
+    expect(patchText).not.toContain('internal-secret')
+    expect(JSON.parse(patchText)).toEqual({
+      error: 'Bad Gateway',
+      message: 'Bad Gateway',
+      code: 'upstream_unavailable',
+    })
   })
 })
