@@ -4,13 +4,14 @@ SyncBox - Synchronous wrapper for sync-capable Box operations.
 Box metadata is intentionally available only through the async ``Box.info()`` API.
 """
 
+from collections.abc import Iterable, Iterator
 from typing import TYPE_CHECKING
 
 from ._agents import SyncAgents
 from ._mounts import SyncMountHandle
 
 if TYPE_CHECKING:
-    from ..boxlite import Box, BoxMetrics, SyncExecResult, TunnelOptions
+    from ..boxlite import Box, BoxMetrics, CopyOptions, SyncExecResult, TunnelOptions
     from ._boxlite import SyncBoxlite
     from ._execution import SyncExecution
     from ._executions import SyncExecutions
@@ -187,6 +188,43 @@ class SyncBox:
     def stop(self) -> None:
         """Stop the box (preserves state for potential restart)."""
         self._sync(self._box.stop())
+
+    def copy_in_stream(
+        self,
+        stream: Iterable[bytes],
+        container_dest: str,
+        options: "CopyOptions | None" = None,
+    ) -> None:
+        """Stream a tar archive from an iterable of byte chunks into the container."""
+        if isinstance(stream, (bytes, bytearray, memoryview, str)):
+            raise TypeError("stream must be chunks, not a single bytes/str object")
+        writer = self._sync(self._box.open_copy_in(container_dest, options))
+        try:
+            for chunk in stream:
+                if chunk:
+                    self._sync(writer.write(chunk))
+            self._sync(writer.close())
+        except BaseException:
+            self._sync(writer.abort())
+            raise
+
+    def copy_out_stream(
+        self, container_src: str, options: "CopyOptions | None" = None
+    ) -> Iterator[bytes]:
+        """Stream a tar archive of container files/directories as byte chunks."""
+        stream = self._sync(self._box.copy_out_stream(container_src, options))
+
+        def _iter() -> Iterator[bytes]:
+            try:
+                while True:
+                    yield self._sync(stream.__anext__())
+            except StopAsyncIteration:
+                return
+            finally:
+                if self._runtime.loop.is_running():
+                    self._sync(stream.close())
+
+        return _iter()
 
     def metrics(self) -> "BoxMetrics":
         """Get box metrics (CPU, memory usage, etc.)."""
