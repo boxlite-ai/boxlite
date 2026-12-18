@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
@@ -35,7 +35,7 @@ const fixture = (t: TestContext) => {
     mode: 0o755,
   })
   const destination = join(root, 'install')
-  const executable = join(destination, openCode.version, openCode.platform, 'opencode')
+  const executable = join(destination, 'opencode-glibc')
   const run = (overrides: NodeJS.ProcessEnv = {}) =>
     spawnSync('bash', [installer, destination], {
       encoding: 'utf8',
@@ -91,15 +91,13 @@ esac
   }
 })
 
-test('the staged archive installs a read-only executable, receipt and license', checksumTools, (t) => {
+test('the staged archive installs a read-only executable and license', checksumTools, (t) => {
   const f = fixture(t)
   const build = f.run()
   assert.equal(build.status, 0, build.stderr)
   assert.deepEqual(readFileSync(f.executable), f.bytes)
   assert.equal(statSync(f.executable).mode & 0o777, 0o555)
-  const receipt = join(f.destination, openCode.version, `${openCode.platform}.sha256`)
-  assert.equal(readFileSync(receipt, 'utf8'), `${digest(f.bytes)}  ${openCode.platform}/opencode\n`)
-  assert.deepEqual(readFileSync(join(f.destination, openCode.version, openCode.platform, 'LICENSE')), readFileSync(license))
+  assert.deepEqual(readFileSync(join(f.destination, 'LICENSE')), readFileSync(license))
 })
 
 test('the installer requires a local archive', (t) => {
@@ -128,13 +126,10 @@ test('dev host policy retries an unavailable archive and reuses the verified ins
   const bucket = 'boxlite-dev-artifacts'
   const tools = guestFixture(join(f.bin, 'fixtures'))
   const scripts = renderStagedOpenCodePolicy(bucket)
-  const current = join(f.destination, 'current')
-  const release = join(f.destination, openCode.version, openCode.platform)
   const archiveHash = digest(readFileSync(f.archive))
   const policy = (phase: 'validate' | 'enforce') =>
     tools.render(scripts[phase])
-      .replaceAll('/opt/boxlite/agents/opencode/', `${f.destination}/`)
-      .replaceAll("bash \"$work/install.sh\" '/opt/boxlite/agents/opencode'", `bash "$work/install.sh" '${f.destination}'`)
+      .replaceAll('/opt/boxlite/agents/opencode', f.destination)
       .replaceAll(openCode.archiveSha256, archiveHash)
       .replaceAll(openCode.executableSha256, digest(f.bytes))
   writeFileSync(
@@ -158,15 +153,14 @@ cp -- "$ARCHIVE_FIXTURE" "$4"
   const failed = runPolicy('enforce', missing)
   assert.equal(failed.status, 1, failed.stderr)
   assert.match(failed.stdout, /unavailable.*retry/)
-  assert.throws(() => statSync(current), { code: 'ENOENT' })
+  assert.throws(() => statSync(f.executable), { code: 'ENOENT' })
   assert.equal(runPolicy('validate').status, 101)
 
   const installed = runPolicy('enforce')
   assert.equal(installed.status, 100, installed.stderr)
   assert.match(installed.stdout, /Installed managed OpenCode/, installed.stderr)
-  assert.equal(readlinkSync(current), release)
   for (const name of ['setup.sh', 'common.sh', 'start.sh', 'launch.sh']) {
-    const file = join(current, name)
+    const file = join(f.destination, name === 'launch.sh' ? 'opencode' : name)
     const expected = guestFile('opencode', name)
     assert.deepEqual(readFileSync(file), expected)
     assert.equal(statSync(file).mode & 0o777, 0o555)
@@ -176,10 +170,6 @@ cp -- "$ARCHIVE_FIXTURE" "$4"
     assert.equal(runPolicy('enforce', missing).status, 100)
     assert.deepEqual(readFileSync(file), expected)
   }
-  rmSync(current)
-  assert.equal(runPolicy('validate').status, 101)
-  assert.equal(runPolicy('enforce', missing).status, 100)
-  assert.equal(readlinkSync(current), release)
   assert.deepEqual(readFileSync(f.executable), f.bytes)
   assert.equal(statSync(f.executable).mode & 0o777, 0o555)
   assert.equal(runPolicy('validate').status, 100)

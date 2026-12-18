@@ -504,7 +504,10 @@ mod tests {
                     safe_volume_sub_path: self.safe_managed_volume_sub_path,
                     container_init: Some(boxlite_shared::ContainerInitResponse {
                         result: Some(boxlite_shared::container_init_response::Result::Success(
-                            boxlite_shared::ContainerInitSuccess { container_id },
+                            boxlite_shared::ContainerInitSuccess {
+                                container_id,
+                                ..Default::default()
+                            },
                         )),
                     }),
                     started: request.auto_start,
@@ -592,7 +595,10 @@ mod tests {
             Ok(tonic::Response::new(
                 boxlite_shared::ContainerInitResponse {
                     result: Some(boxlite_shared::container_init_response::Result::Success(
-                        boxlite_shared::ContainerInitSuccess { container_id },
+                        boxlite_shared::ContainerInitSuccess {
+                            container_id,
+                            ..Default::default()
+                        },
                     )),
                 },
             ))

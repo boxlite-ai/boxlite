@@ -83,11 +83,14 @@ on failure.
 ### Codex on a provisioned Runner
 
 On a GCP Runner with managed Codex installed, create a fresh Linux
-amd64 Box using the BoxLite agent base image. The Runner mounts Codex
-0.177.4 and its launch scripts read-only when it creates the Box.
+amd64 Box using the BoxLite agent base image. The Runner mounts its local Codex
+installation and launch scripts read-only at boot.
 The managed entry point is `/opt/boxlite/agents/codex/bin/codex`.
 Its package manifest locates the execution server, code-mode host, Bubblewrap and ripgrep.
-Recreate Boxes that have only the standalone executable to receive those tools. A restart keeps the original snapshot.
+After migration or a disk restore, look up a saved thread ID on the destination
+Box. Anyone authorized to read that Box can access the history copied with
+its disk. Each Box runs its own service. A privileged user can change the
+mount after startup.
 Managed OpenCode and Codex share one mount at `/opt/boxlite/agents`.
 Keep user volumes outside this directory and its ancestors. On x86_64
 libkrun Runners with nine baseline devices and eleven MMIO slots, this
@@ -95,8 +98,9 @@ leaves room for one user directory volume. An
 existing Box without this mount must be recreated. The image needs a
 writable home, a CA trust store, `sh`, standard core utilities
 and readable `/proc`. The managed package includes a readiness probe
-for images without `curl`. The service and SDK read the same token under
-`CODEX_HOME`, which defaults to `$HOME/.codex`. If `HOME` is unset or empty,
+for images without `curl`. The service and SDK share a boot-specific token in
+`/dev/shm/boxlite-codex`. History lives in `CODEX_HOME`, which defaults to
+`$HOME/.codex`. If `HOME` is unset or empty,
 the Agent shell looks up the effective UID in `/etc/passwd`.
 A Codex installation on PATH does not override the
 managed release.

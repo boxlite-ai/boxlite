@@ -536,6 +536,8 @@ message ContainerInitResponse {
 }
 
 message ContainerInitSuccess {
+  // Echo the host-generated share tag only after checking the installed bind.
+  string verified_agent_share = 2;
   string container_id = 1;  // UUID assigned to the container
 }
 

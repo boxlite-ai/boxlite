@@ -34,6 +34,7 @@ export function isMigrationJobType(jobType: JobType): boolean {
 
 /** Mirrors the runner's MigrateArchiveResult and MigrateArchivePayload (executor/types.go). */
 interface MigrateArchive {
+  sha256?: string
   arcPath?: string
 }
 
@@ -43,7 +44,7 @@ interface MigrateArchive {
  * `runnerId` is cleared with a real NULL rather than dropped from the write,
  * which is how the loops read "no such box exists".
  */
-type MigrationWrite = Partial<Pick<BoxMigration, 'state' | 'arcPath'>> & { runnerId?: string | null }
+type MigrationWrite = Partial<Pick<BoxMigration, 'state' | 'arcPath' | 'archiveSha256'>> & { runnerId?: string | null }
 
 /** What the two validated legs need to decide, read under the box's row lock. */
 interface ValidatedMigration {
@@ -154,6 +155,9 @@ export class BoxMigrationJobReceiver {
    */
   private async receiveExport(job: Job): Promise<void> {
     const arcPath = this.exportedArcPath(job)
+    const result = job.getResultMetadata() as MigrateArchive | null
+    const digest = result?.arcPath === arcPath ? result?.sha256 : undefined
+    const archiveSha256 = digest && /^[a-f0-9]{64}$/.test(digest) ? digest : null
     if (!arcPath) {
       // Recorded as an empty key, which reads as "no archive to reclaim". The
       // import leg finds nothing to import from and turns the migration around.
@@ -171,8 +175,9 @@ export class BoxMigrationJobReceiver {
       }
 
       await this.updateMigration(entityManager, box.id, BoxMigrationState.PENDING_EXPORT, {
-        state: undisturbed && sourceDraining ? BoxMigrationState.PENDING_IMPORT : BoxMigrationState.PENDING_ROLLBACK,
+        state: undisturbed && sourceDraining && archiveSha256 ? BoxMigrationState.PENDING_IMPORT : BoxMigrationState.PENDING_ROLLBACK,
         arcPath,
+        archiveSha256,
       })
     })
   }

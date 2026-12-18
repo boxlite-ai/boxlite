@@ -1978,6 +1978,10 @@ impl BoxImpl {
 
 #[async_trait::async_trait]
 impl crate::runtime::backend::BoxBackend for BoxImpl {
+    fn runner_agents(&self) -> bool {
+        self.config.options.advanced.managed_agents
+    }
+
     fn id(&self) -> &BoxID {
         self.id()
     }
@@ -2441,7 +2445,10 @@ mod tests {
             let container_id = request.into_inner().container_id;
             Ok(Response::new(ContainerInitResponse {
                 result: Some(container_init_response::Result::Success(
-                    ContainerInitSuccess { container_id },
+                    ContainerInitSuccess {
+                        container_id,
+                        ..Default::default()
+                    },
                 )),
             }))
         }

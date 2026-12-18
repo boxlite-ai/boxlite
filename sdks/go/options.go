@@ -241,6 +241,7 @@ type createSecret struct {
 }
 
 type boxConfig struct {
+	runnerOptions      func(*C.CBoxliteOptions)
 	checkpointSet      bool
 	checkpointOverride bool
 	name               string
@@ -868,6 +869,9 @@ func buildCOptions(image string, cfg *boxConfig) (*C.CBoxliteOptions, error) {
 		cArgs, argc := toCStringArray(cfg.cmd)
 		C.boxlite_options_set_cmd(cOpts, cArgs, C.int(argc))
 		freeCStringArray(cArgs, argc)
+	}
+	if cfg.runnerOptions != nil {
+		cfg.runnerOptions(cOpts)
 	}
 	return cOpts, nil
 }

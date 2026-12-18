@@ -8,8 +8,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -17,7 +15,7 @@ import (
 	"github.com/boxlite-ai/runner/pkg/api/dto"
 )
 
-// Exercise the Runner's real bind options without installing either CLI on the host.
+// Exercise the same fixed installation and verified boot path as the Runner.
 func TestManagedAgentMountsVM(t *testing.T) {
 	must := func(err error) {
 		t.Helper()
@@ -25,24 +23,9 @@ func TestManagedAgentMountsVM(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	root, err := filepath.EvalSymlinks(t.TempDir())
-	must(err)
-	stage := func(target, version, binary string) {
-		dir := filepath.Join(root, target)
-		release := filepath.Join(dir, version)
-		must(os.MkdirAll(release, 0o755))
-		files := openCodeFiles
-		if target == codexTarget {
-			files = codexFiles
-		}
-		for _, file := range files {
-			must(os.MkdirAll(filepath.Dir(filepath.Join(release, file)), 0o755))
-			must(os.WriteFile(filepath.Join(release, file), []byte(binary), 0o755))
-		}
-		must(os.Symlink(release, filepath.Join(dir, "current")))
+	if os.Getenv("BOXLITE_TEST_RUNNER_OPENCODE") != "1" {
+		t.Skip("requires the managed Runner installation")
 	}
-	stage(openCodeTarget, "2.2.2/linux-amd64", "opencode")
-	stage(codexTarget, codexRelease+"-"+strings.Repeat("a", 64), "codex")
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 	defer cancel()
 	cfg := ClientConfig{HomeDir: t.TempDir()}
@@ -54,11 +37,8 @@ func TestManagedAgentMountsVM(t *testing.T) {
 	client, err := NewClient(ctx, cfg)
 	must(err)
 	defer client.Close()
-	client.testAgentRoot = root
-	mounts, err := client.planAgentMounts(nil)
-	must(err)
 	box, err := client.runtime.Create(ctx, image, boxlite.WithAutoRemove(false),
-		mounts.bind(),
+		boxlite.WithRunnerAgents(),
 		boxlite.WithBindMount(t.TempDir(), "/data"),
 		boxlite.WithEntrypoint("sleep"), boxlite.WithCmd("infinity"))
 	must(err)
@@ -68,8 +48,6 @@ func TestManagedAgentMountsVM(t *testing.T) {
 	for boot := range 2 {
 		if boot == 1 {
 			must(box.Stop(ctx))
-			// Existing Boxes keep the verified release when the selector changes.
-			must(os.Remove(filepath.Join(root, openCodeTarget, "current")))
 			box, err = client.runtime.Get(ctx, id)
 			must(err)
 			defer box.Close()
@@ -82,7 +60,7 @@ for agent in codex opencode; do
   dir=/opt/boxlite/agents/$agent
   cli=$agent
   if [ "$agent" = codex ]; then cli=bin/codex; fi
-  test "$(cat "$dir/$cli")" = "$agent" || exit 1
+  test -x "$dir/$cli" || exit 1
   if touch "$dir/write-test"; then exit 2; fi
 done`)
 		must(err)

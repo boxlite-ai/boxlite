@@ -45,26 +45,23 @@ file digest. Recreate Boxes to pick up the new read-only snapshot.
 
 The stage deployment identity writes the objects and each Runner reads them
 with its existing service account. OS Config checks the archive and executable
-digests before installing the program, license and checksum receipt under
-`/opt/boxlite/agents/opencode/2.2.2/`. Running hosts can install it in place.
+digests before installing the program and license under
+`/opt/boxlite/agents/opencode/`. Pause placement and drain Boxes before
+changing either agent installation on a Runner.
 See [OS Config policies](https://docs.cloud.google.com/compute/vm-manager/docs/os-policies)
 and [Cloud Storage write preconditions](https://docs.cloud.google.com/storage/docs/request-preconditions).
 
 Staging failure stops the deployment. Check both agent policies on every host before accepting rollout. Check the boxlite-opencode journal tag for
 installation errors. OS Config retries on a later policy check.
 
-The policy publishes a root-owned link at `/opt/boxlite/agents/opencode/current`
-after checking the CLI, license and guest scripts. Every eligible Runner
-must provide this path. At creation the Go Runner reads the link, validates
-the versioned directory and publishes its approved files under `opencode/`
-in a snapshot shared with any managed Codex release. User volumes must
-not overlap the read-only mount at `/opt/boxlite/agents`. Keep both releases
-and the snapshot directory on the same filesystem for hard links. The bind is independent of user
-volume accounting and applies to both ordinary and privileged Boxes.
+The Runner exports the entire root-owned directory at `/opt/boxlite/agents`.
+Keep staging files, old releases and administrative data outside that directory.
+Only the approved files under `opencode/` and `codex/` may be present.
+The mount is independent of user volume accounting.
 
 ```text
 Runner OS policy → verified CLI, license and scripts
-Go Runner → WithBindMountReadOnly → normal VM and container mounts
+Go Runner → managed mount request → guest boot verification
 Hosted Create/Get → Go Runner → SDK → OpenCode adapter → service check and session
 ```
 
@@ -93,17 +90,10 @@ to check the bind, service and SDK session creation before and after a cold star
 The same deployment stages the complete Linux amd64 musl package pinned in
 [`codex.json`](../mdeploy/runner-codex/codex.json). The `runner-codex`
 OS policy extracts files as root and verifies ownership, package contents,
-scripts and notices before switching `/opt/boxlite/agents/codex/current`.
-The release digest covers the ownership policy, package, scripts and notices. Even a script-only change
-publishes a separate directory. Existing Boxes keep their original bind source
-until deletion. New Boxes see Codex under `/opt/boxlite/agents/codex`. If a published directory
-fails verification, the policy stops. Drain its Boxes before removing the
-damaged copy and reapplying the policy. Only Runners without either managed agent leave the agents path available
-for user volumes.
-
-On Create and lookup the Runner checks the native Box's bind receipt
-under `.boxes` outside the release. A replacement host needs that trusted
-receipt, the original release and the exact bind source. If either is absent, recreate the Box.
+scripts and notices before installing under `/opt/boxlite/agents/codex`.
+A managed Box uses the destination Runner's installation on each boot.
+Verify the destination before migration or disk restore. The source Runner
+and its installation can be retired after a successful transfer.
 Never infer a mount from a file in the guest. The Runner invokes setup
 and conditional startup over Box.Exec. The Rust adapter connects over
 the private tunnel without publishing port 47098.
@@ -133,7 +123,7 @@ Investigate corrupt objects before restoring verified bytes. Never replace a liv
 
 1. Record the infrastructure SHA, Runner identity, image and both agent versions. Check the stage deployer can list, create and read the pinned objects.
 2. Check each zone’s current OS Config revision and both agent compliance reports on existing and newly provisioned hosts. Verify the Runner service account can read the objects under `runner/`.
-3. Check `codex-package.json`, `bin/`, `codex-path/rg` and `codex-resources/bwrap` under `codex/current`. A successful version check alone cannot prove sandboxed commands work.
+3. Check `codex-package.json`, `bin/`, `codex-path/rg` and `codex-resources/bwrap` under `codex/`. A successful version check alone cannot prove sandboxed commands work.
 4. On a fresh supported Box verify the read-only mount and both adapters. Check ordinary Box creation during partial provisioning. Existing Boxes need recreation to gain new files.
 
 With the cloud E2E environment configured, set `BOXLITE_E2E_AGENT_SECRET` to an organization secret that supplies `OPENAI_API_KEY` for api.openai.com.
@@ -142,10 +132,8 @@ It checks file contents, working directory, streamed events and restart. Codex a
 Keep credentials, prompts and session logs out of rollout evidence.
 
 Before enabling the full package, confirm the selected Runner supports `bin/codex`.
-Older Runners expect a top-level executable and cannot recover full-package receipts.
-
 Pause placement and drain Boxes using the package before downgrading. Restore the matching
-standalone policy and selector together with the older Runner before resuming placement.
+installation layout and policy together with the older Runner before resuming placement.
 
 Release selection uses infrastructure from the workflow commit. Restore approved pins, scripts and policy renderers through main, then run the approved Runner rollout.
 Verify policy revisions and selector targets before reopening placement. On first-rollout withdrawal, pause placement and drain before removing selectors.

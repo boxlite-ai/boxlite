@@ -100,7 +100,10 @@ fn options_from_manifest(
     options.sanitize().map_err(|error| {
         BoxliteError::InvalidArgument(format!("invalid archive box_options: {error}"))
     })?;
-    if policy == ArchiveImportPolicy::Trusted {
+    if options.advanced.managed_agents && policy != ArchiveImportPolicy::Runner {
+        return Err(rejected_upload("Runner-managed agents"));
+    }
+    if policy != ArchiveImportPolicy::UntrustedRemote {
         return Ok(options);
     }
 

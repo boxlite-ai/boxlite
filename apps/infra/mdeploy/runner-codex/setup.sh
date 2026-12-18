@@ -7,9 +7,11 @@ command -v curl >/dev/null || [ -x "$dir/busybox" ]
 for helper in cat od tr nohup readlink sleep; do
   command -v "$helper" >/dev/null
 done
-mkdir -p "$CODEX_HOME"
+[ ! -L "$runtime" ] || exit 1
+mkdir -p "$CODEX_HOME" "$runtime"
+chmod 700 "$runtime"
 [ -w "$CODEX_HOME" ] && [ ! -L "$token" ] && [ ! -L "$pidfile" ] || exit 1
-[ "$("$dir/bin/codex" --version)" = 'codex-cli 0.177.4' ]
+[ -x "$dir/bin/codex" ] || exit 1
 if running; then
   [ -s "$token" ] && ready || exit 1
   printf 'live\n'

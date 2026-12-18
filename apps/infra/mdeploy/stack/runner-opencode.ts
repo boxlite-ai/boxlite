@@ -3,9 +3,9 @@ import openCode from '../runner-opencode/opencode.json' with { type: 'json' }
 import { artifactFetchCommand } from './runner-binary.ts'
 
 const installRoot = '/opt/boxlite/agents/opencode'
-const release = `${installRoot}/${openCode.version}/${openCode.platform}`
-const RUNNER_OPENCODE = `${release}/opencode`
-const current = `${installRoot}/current`
+const release = installRoot
+const RUNNER_OPENCODE = `${release}/opencode-glibc`
+const guestName = (name: string) => name === 'launch.sh' ? 'opencode' : name
 const scripts = ['common.sh', 'setup.sh', 'start.sh', 'launch.sh']
 export const OPEN_CODE_ARTIFACT = {
   prefix: `runner/opencode/${openCode.version}`,
@@ -23,22 +23,18 @@ export function renderStagedOpenCodePolicy(bucket: string) {
   const download = artifactFetchCommand({ artifact: { transport: 'gcs' }, url, destination: '$work/archive.tar.gz' })
   const asset = (name: string) => guestFile('opencode', name).toString('base64')
   const tools = guestToolPolicy(bucket, 'opencode', release)
-  const receipt = `${installRoot}/${openCode.version}/${openCode.platform}.sha256`
   const license = `${release}/LICENSE`
   const checkScripts = scripts.map(name => `
-  [ -f '${release}/${name}' ] && [ ! -L '${release}/${name}' ] &&
-  printf '%s' '${asset(name)}' | base64 -d | cmp -s - '${release}/${name}'`).join(' &&')
+  [ -f '${release}/${guestName(name)}' ] && [ ! -L '${release}/${guestName(name)}' ] &&
+  printf '%s' '${asset(name)}' | base64 -d | cmp -s - '${release}/${guestName(name)}'`).join(' &&')
   const publishScripts = scripts.map(name => `
-  printf '%s' '${asset(name)}' | base64 -d > "$pending/${name}" || exit 1
-  chmod 0555 "$pending/${name}" || exit 1
-  mv -Tf -- "$pending/${name}" '${release}/${name}' || exit 1`).join('')
+  printf '%s' '${asset(name)}' | base64 -d > "$pending/${guestName(name)}" || exit 1
+  chmod 0555 "$pending/${guestName(name)}" || exit 1
+  mv -Tf -- "$pending/${guestName(name)}" '${release}/${guestName(name)}' || exit 1`).join('')
   const installed = `${hasOpenCode} &&
-  [ -f '${receipt}' ] && [ ! -L '${receipt}' ] &&
   [ -f '${license}' ] && [ ! -L '${license}' ] &&
-  printf '%s' '${asset('opencode.LICENSE')}' | base64 -d | cmp -s - '${license}' &&
-  printf '%s  %s/opencode\\n' '${openCode.executableSha256}' '${openCode.platform}' | cmp -s - '${receipt}'`
-  const ready = `${installed} && ${tools.verify} && ${checkScripts} &&
-  [ "$(readlink '${current}')" = '${release}' ]`
+  printf '%s' '${asset('opencode.LICENSE')}' | base64 -d | cmp -s - '${license}'`
+  const ready = `${installed} && ${tools.verify} && ${checkScripts}`
   return {
     validate: `#!/bin/bash
 if ( ${ready} ); then exit 100; fi
@@ -62,10 +58,8 @@ if (
   if ! ( ${tools.verify} ); then
     ${tools.install}
   fi
-  pending=$(mktemp -d '${installRoot}/.publish.XXXXXX') || exit 1
+  pending=$(mktemp -d "$work/scripts.XXXXXX") || exit 1
   ${publishScripts}
-  ln -s -- '${release}' "$pending/current" || exit 1
-  mv -Tf -- "$pending/current" '${current}'
 ) && ( ${ready} ); then
   logger -t boxlite-opencode 'Installed managed OpenCode ${openCode.version}'
   exit 100

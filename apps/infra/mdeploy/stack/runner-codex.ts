@@ -25,9 +25,7 @@ export function renderStagedCodexPolicy(bucket: string) {
   const sums = [{ name: 'bin/codex', hash: codex.executableSha256 }, ...files,
     ...tools.assets.map(({ manifest }) => ({ name: manifest.file, hash: manifest.sha256 }))]
     .map(({ name, hash }) => `${hash}  ${name}`).join('\n')
-  // A script-only rollout must preserve every directory bound by existing Boxes.
-  const digest = createHash('sha256').update('host-owned-v1').update(codex.packageSha256).update(sums).digest('hex')
-  const release = `${root}/${codex.version}/${codex.platform}-${digest}`
+  const release = root
   const unpack = files.map(({ name, bytes }) =>
     `printf '%s' '${bytes}' | base64 -d | gzip -d > "$work/bundle/${name}"`).join('\n')
   const verify = `verify() (
@@ -52,7 +50,7 @@ export function renderStagedCodexPolicy(bucket: string) {
   printf '%s\\n' '${sums}' | sha256sum --check --status
 )
 ready() {
-  [ "$(readlink '${root}/current')" = '${release}' ] && verify '${release}'
+  [ ! -L '${release}' ] && verify '${release}'
 }`
   return {
     validate: `#!/bin/bash
@@ -64,12 +62,11 @@ set -euo pipefail
 ${verify}
 if ready; then exit 100; fi
 [[ $(uname -s)/$(uname -m) == Linux/x86_64 ]]
-install -d -m 0755 '${root}/${codex.version}'
-work=$(mktemp -d '${root}/.publish.XXXXXX')
+parent=$(dirname '${root}')
+install -d -m 0755 "$parent"
+work=$(mktemp -d "$(dirname "$parent")/.codex.XXXXXX")
 trap 'rm -rf -- "$work"' EXIT
-if ! verify '${release}' 2>/dev/null; then
-  # Never replace a live bind, even when a host copy is damaged.
-  [[ ! -e '${release}' && ! -L '${release}' ]]
+(
   timeout --kill-after=5s 120s ${fetch}
   printf '%s  %s\\n' '${codex.archiveSha256}' "$work/archive" | sha256sum --check --status
   mkdir "$work/bundle"
@@ -81,10 +78,13 @@ if ! verify '${release}' 2>/dev/null; then
   chmod 0555 "$work/bundle/"*.sh
   chmod 0444 "$work/bundle/LICENSE" "$work/bundle/NOTICE"
   verify "$work/bundle"
-  mv -T -- "$work/bundle" '${release}'
-fi
-ln -s -- '${release}' "$work/current"
-mv -Tf -- "$work/current" '${root}/current'
+  # Drain this Runner before replacing files used by running Boxes.
+  if [[ -e '${root}' ]]; then mv -T -- '${root}' "$work/previous"; fi
+  if ! mv -T -- "$work/bundle" '${root}'; then
+    if [[ -d "$work/previous" ]]; then mv -T -- "$work/previous" '${root}'; fi
+    exit 1
+  fi
+)
 ready
 exit 100`,
   }

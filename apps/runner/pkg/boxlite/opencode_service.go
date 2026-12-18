@@ -4,7 +4,6 @@ package boxlite
 
 import (
 	"context"
-	"os"
 	"strings"
 	"sync"
 	"time"
@@ -22,10 +21,12 @@ type serviceGuest interface {
 // PrepareOpenCode runs before the SDK creates or looks up a hosted session.
 // Runners without the deployment policy retain the SDK's image CLI behavior.
 func PrepareOpenCode(ctx context.Context, box *boxlite.Box) error {
-	if _, err := os.Lstat(openCodeTarget); os.IsNotExist(err) {
+	managed, verified := box.RunnerAgentMount()
+	if !managed {
 		return nil
-	} else if err != nil {
-		return err
+	}
+	if !verified {
+		return &boxlite.Error{Code: boxlite.ErrInvalidState, Message: "managed Agent mount is not verified"}
 	}
 	return prepareOpenCode(ctx, box)
 }

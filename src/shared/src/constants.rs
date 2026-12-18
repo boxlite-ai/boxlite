@@ -159,3 +159,7 @@ pub mod files {
     /// Chunk size emitted by the stream pack side (1 MiB).
     pub const COPY_CHUNK_SIZE: usize = 1 << 20;
 }
+
+/// Only the host creates volume names with this prefix, once per VM boot.
+pub const AGENT_SHARE_PREFIX: &str = "ag-";
+pub const AGENT_TARGET: &str = "/opt/boxlite/agents";

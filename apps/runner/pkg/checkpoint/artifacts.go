@@ -392,6 +392,12 @@ func regularFile(path string) (*os.File, error) {
 	return file, nil
 }
 
+// ArchiveChecksum identifies the exact bytes handed off between Runners.
+func ArchiveChecksum(path string) (string, error) {
+	_, digest, err := checksum(path)
+	return digest, err
+}
+
 func checksum(path string) (int64, string, error) {
 	file, err := regularFile(path)
 	if err != nil {

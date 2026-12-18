@@ -5,6 +5,7 @@ package boxlite
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 
@@ -107,15 +108,28 @@ func (c *Client) ImportBox(ctx context.Context, boxId, archivePath string) error
 		return err
 	}
 	if present {
+		bx, err := c.runtime.Get(ctx, boxId)
+		if err != nil {
+			return err
+		}
+		defer bx.Close()
+		if err := c.validateAgentMount(bx); err != nil {
+			return err
+		}
 		c.logger.InfoContext(ctx, "import skipped, box already present", "box", boxId)
 		return nil
 	}
 
-	bx, err := c.runtime.Import(ctx, archivePath, boxId)
+	bx, err := c.runtime.ImportRunnerArchive(ctx, archivePath, boxId)
 	if err != nil {
 		return fmt.Errorf("failed to import box %s from %s: %w", boxId, archivePath, err)
 	}
 
+	if err := c.validateAgentMount(bx); err != nil {
+		id := bx.ID()
+		bx.Close()
+		return errors.Join(err, c.runtime.Remove(ctx, id))
+	}
 	c.mu.Lock()
 	c.cancelFileUploadsLocked(boxId)
 	c.boxes[boxId] = bx

@@ -148,6 +148,12 @@ func (b *Box) ExportWithOptions(ctx context.Context, dest string, opts ExportOpt
 // Import never consumes or deletes archivePath. The caller owns the archive
 // and is responsible for retaining, moving, or deleting it.
 func (r *Runtime) Import(ctx context.Context, archivePath, name string) (*Box, error) {
+	return r.importArchive(ctx, archivePath, name, nil)
+}
+
+type runnerImport func(*C.CBoxliteRuntime, *C.char, *C.char, C.CRuntimeImportCb, unsafe.Pointer, *C.CBoxliteError) C.enum_BoxliteErrorCode
+
+func (r *Runtime) importArchive(ctx context.Context, archivePath, name string, submit runnerImport) (*Box, error) {
 	if err := validateArchiveArgument(archivePath, "archive path", false); err != nil {
 		return nil, err
 	}
@@ -174,14 +180,12 @@ func (r *Runtime) Import(ctx context.Context, archivePath, name string) (*Box, e
 	}
 
 	var cError C.CBoxliteError
-	code := C.boxlite_runtime_import(
-		r.handle,
-		cArchivePath,
-		cName,
-		C.cbRuntimeImport(),
-		handleToPtr(handle),
-		&cError,
-	)
+	var code C.enum_BoxliteErrorCode
+	if submit == nil {
+		code = C.boxlite_runtime_import(r.handle, cArchivePath, cName, C.cbRuntimeImport(), handleToPtr(handle), &cError)
+	} else {
+		code = submit(r.handle, cArchivePath, cName, C.cbRuntimeImport(), handleToPtr(handle), &cError)
+	}
 	if code != C.Ok {
 		deleteHandleForDispatch(handle)
 		return nil, freeError(&cError)

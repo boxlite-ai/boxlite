@@ -107,15 +107,10 @@ decode this field as an integer and reject them.
 ## Managed OpenCode
 
 On [provisioned Runners](../infra/docs/runners.md#managed-opencode-on-gcp),
-creation reserves `/opt/boxlite/agents` for one read-only bind. The Runner
-hard-links the approved files of each available release into a private staging
-directory on the same filesystem, then publishes it by atomic rename under
-`/opt/boxlite/agents/.bundles` on the host. Only the selected snapshot is
-exported. Each Box sees the CLIs and scripts under `opencode/` and `codex/`.
-A concurrent creator verifies the published file identities before reuse.
-Replace release files atomically. In-place writes also change hard links.
-Overlapping user volumes and unsafe published OpenCode paths fail creation. A missing selector during initial installation leaves that agent unavailable. A host without
-the installation directory keeps the SDK's image CLI behavior.
+creation reserves `/opt/boxlite/agents` for a single read-only mount of the
+Runner's installation directory. The Runner checks ownership, permissions
+and the complete file list. User volumes cannot overlap the reserved path.
+Boxes created without managed agents retain that choice after transfer.
 
 The hosted routes call SDK Create and Get directly for OpenCode. Its Rust
 adapter checks the service and starts it as needed.
@@ -125,36 +120,22 @@ adapter checks the service and starts it as needed.
 Runner deployments in every GCP stage prepare the pinned Linux amd64 release from
 `apps/infra/mdeploy/runner-codex/codex.json`. The OS policy verifies the
 archive, package tree, executable, scripts and notices before publishing the release. The Runner allows only the paths in `pkg/boxlite/codex-package.txt` and its launch files and notices. Regenerate the package list from regular members of the verified archive on upgrades.
-The shared mount exposes Codex at `/opt/boxlite/agents/codex`
-read-only for ordinary and privileged Boxes. It records the native Box ID
-outside the bind only on fresh creation. Adopting an existing Box cannot
-add this receipt. If the Runner cannot save a required receipt, it fails
-creation and attempts to remove the new Box before starting it. On a
-provisioned Runner, a creation retry can reuse a Box only if its native ID
-has a valid receipt. This prevents a failed cleanup from leaving a Box
-that a retry could start without a verified bind. Missing provisioning
-permits ordinary Box creation but fails Codex requests before any guest
-script runs.
+A managed Box records that it needs the mount. On every boot the runtime
+exports the local installation, and the guest verifies the source, target
+and read-only flag before starting the workload. This check applies to
+ordinary and privileged Boxes. A privileged user can subsequently change
+mounts inside the guest. The runtime rejects overlapping mount operations.
 
-Before deleting the original Box, recovery checks the shared mount
-destination against user volumes and probes the Codex receipt directory
-with a temporary write. The replacement uses the releases selected during
-that check. Destroy resolves the native ID before removing a named Box so
-it can delete the matching receipt.
-
-Keep each original bind source while any Box references it, including
-individual releases for Boxes created with separate mounts. Snapshot paths
-depend on host file identities. Reinstalling the same version on a different
-host does not recreate an existing snapshot path. An imported
-Box can fail at boot if its original bind source is missing. Migration and
-checkpoint restore assign a new native ID without a Codex receipt, so
-managed Codex access after import is unsupported. See
-[#3548](https://github.com/boxlite-ai/boxlite/issues/3548).
+A trusted disk restore or migration can assign a new Box ID. The destination
+must provide a valid installation. Authorize the caller against the destination
+Box, then look up the copied thread there. Each boot has its own service
+token under `/dev/shm/boxlite-codex`. Disk copies include conversation history
+and any other data stored in the home directory.
 
 For example, `box.agents.create("codex")` on a fresh Box follows this path.
 
 ```text
-SDK → API → Runner (authorized Box lookup and bind receipt)
+SDK → API → Runner (authorized Box lookup and boot verification)
              ├─ Box.Exec → setup.sh → start.sh only if stopped
              └─ Rust adapter → authenticated Box tunnel → Codex thread/start
 SDK ← API ← Runner ← thread ID exposed as codex_<uuid>
@@ -164,7 +145,7 @@ After Box lookup, Create with `codex` and lookups of `codex_<uuid>` share
 in-flight preparation by Box and implementation. The Runner uses Box.Exec
 for setup and conditional startup. The SDK authenticates over the internal
 tunnel to port 47098. Never publish this port. Keep `CODEX_HOME` private
-to the Box, including the service token and conversation history.
+to the Box, including conversation history and provider credentials.
 See [the SDK contract](../../docs/reference/agents.md#codex-on-a-provisioned-runner).
 
 ## Nested virtualization capability

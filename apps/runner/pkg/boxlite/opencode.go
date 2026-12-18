@@ -3,11 +3,9 @@
 package boxlite
 
 import (
-	"errors"
 	"fmt"
 	"maps"
 	"os"
-	"path/filepath"
 	"strings"
 	"syscall"
 
@@ -28,45 +26,6 @@ func openCodeEnv(box dto.CreateBoxDTO) map[string]string {
 		}
 	}
 	return env
-}
-
-// OS policy verifies the bytes. Only root may replace the release or its link.
-func openCodeRelease(root string, owner uint32) (string, error) {
-	dir := filepath.Join(root, openCodeTarget)
-	if _, err := os.Lstat(dir); os.IsNotExist(err) {
-		return "", nil // Runner without OpenCode provisioning.
-	}
-	for parent := dir; parent != root; parent = filepath.Dir(parent) {
-		if err := checkAgentPath(parent, owner, os.ModeDir); err != nil {
-			return "", err
-		}
-	}
-	current := filepath.Join(dir, "current")
-	if err := checkAgentPath(current, owner, os.ModeSymlink); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return "", nil // Installation publishes current only after all files are ready.
-		}
-		return "", err
-	}
-	release, err := os.Readlink(current)
-	if err != nil {
-		return "", err
-	}
-	version := filepath.Dir(release)
-	if filepath.Clean(release) != release || filepath.Dir(version) != dir || filepath.Base(release) != "linux-amd64" {
-		return "", fmt.Errorf("invalid OpenCode release at %s", current)
-	}
-	for _, path := range []string{version, release} {
-		if err := checkAgentPath(path, owner, os.ModeDir); err != nil {
-			return "", err
-		}
-	}
-	for _, name := range openCodeFiles {
-		if err := checkAgentPath(filepath.Join(release, name), owner, 0); err != nil {
-			return "", err
-		}
-	}
-	return release, nil
 }
 
 func checkAgentPath(path string, owner uint32, kind os.FileMode) error {
