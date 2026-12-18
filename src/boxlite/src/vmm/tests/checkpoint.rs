@@ -78,6 +78,7 @@ fn resolve_vmm_paths_derives_socket_tmp_and_disks() {
         disk_path: box_dir.join("disks/disk.qcow2"),
         read_only: false,
         format: DiskFormat::Qcow2,
+        deferred: false,
     });
     let strategy_rootfs = box_dir.join("checkpoint/guest-rootfs.ext4");
     let guest_rootfs = GuestRootfs::new(
@@ -118,6 +119,7 @@ fn resolve_vmm_paths_prefers_vdb_and_errors_without_exit_parent() {
         disk_path: vdb_path.clone(),
         read_only: true,
         format: DiskFormat::Raw,
+        deferred: false,
     });
     let guest_rootfs = GuestRootfs::new(
         strategy_rootfs.clone(),

@@ -28,6 +28,7 @@ impl InstanceSpec {
         if self.nested_virtualization && !caps.nested_virtualization {
             return Err(VmmError::Unsupported("nested virtualization"));
         }
+        validate_deferred_disks(self.engine, self.block_devices.devices())?;
         match self.guest_rootfs.strategy {
             Strategy::Disk { .. } if caps.disk_rootfs => Ok(()),
             Strategy::Disk { .. } => Err(VmmError::Unsupported("disk rootfs")),
@@ -43,6 +44,35 @@ impl InstanceSpec {
             None => NetworkIntent::Default,
         }
     }
+}
+
+/// Validates deferred block device invariants across all boot entry points.
+pub(crate) fn validate_deferred_disks(
+    engine: VmmKind,
+    devices: &[super::BlockDevice],
+) -> VmmResult<()> {
+    if !devices.iter().any(|d| d.deferred) {
+        return Ok(());
+    }
+    if engine != VmmKind::Native {
+        return Err(VmmError::Unsupported("deferred disk"));
+    }
+    if devices
+        .iter()
+        .any(|d| d.deferred && !d.disk_path.as_os_str().is_empty())
+    {
+        return Err(boxlite_shared::BoxliteError::InvalidArgument(
+            "deferred disk must have an empty disk_path".into(),
+        )
+        .into());
+    }
+    if devices.iter().any(|d| d.deferred && d.read_only) {
+        return Err(boxlite_shared::BoxliteError::InvalidArgument(
+            "deferred disk must be writable".into(),
+        )
+        .into());
+    }
+    Ok(())
 }
 
 /// Preparation hints. The target shim still checks its build and devices.
@@ -99,6 +129,9 @@ impl From<VmmError> for boxlite_shared::BoxliteError {
         match error {
             VmmError::Runtime(err) => err,
             VmmError::Unsupported(reason) => Self::Unsupported(reason.into()),
+            VmmError::Io(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                Self::AlreadyExists(err.to_string())
+            }
             VmmError::Io(err) | VmmError::Unavailable(err) => err.into(),
             VmmError::Worker(err) => Self::Internal(err.to_string()),
         }

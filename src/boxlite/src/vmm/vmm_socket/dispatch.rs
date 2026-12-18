@@ -13,9 +13,9 @@ pub(in crate::vmm) fn serve_control(
 ) -> io::Result<ControlListener> {
     let caps = EngineCapabilities::for_engine(kind);
     let (shutdown, closed) = oneshot::channel();
-    serve_until(path, closed, move |op, file| {
+    serve_until(path, closed, move |op, files| {
         let vm = control().ok_or_else(|| ControlError::Failed("VM exited".into()))?;
-        handle_control_op(vm.as_ref(), &caps, op, file)
+        handle_control_op(vm.as_ref(), &caps, op, files)
     })?;
     Ok(shutdown)
 }
@@ -27,7 +27,7 @@ fn handle_control_op(
     vm: &dyn VmControl,
     caps: &EngineCapabilities,
     op: ControlOp,
-    _file: Option<File>,
+    _files: Vec<File>,
 ) -> ControlResponse {
     match op {
         ControlOp::Vm { command } => match command {
@@ -53,8 +53,9 @@ fn handle_control_op(
                 }
                 other => control_error(other),
             }),
+        ControlOp::AttachDisk { .. } => Err(ControlError::Unsupported("attach_disk".into())),
         #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
-        op if caps.hot_mounts => mount(vm, op, _file),
+        op if caps.hot_mounts => mount(vm, op, _files.into_iter().next()),
         _ => Err(ControlError::Unsupported("device control".into())),
     }
 }

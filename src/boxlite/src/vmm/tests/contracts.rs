@@ -401,3 +401,91 @@ async fn concurrent_stop_escalates_and_reaps_once_when_launcher_ignores_term() {
     assert_eq!(child.wait().unwrap_err().raw_os_error(), Some(libc::ECHILD));
     layout.cleanup().unwrap();
 }
+
+#[test]
+fn vm_contract_deferred_disk_validation() {
+    use crate::rootfs::guest::{GuestRootfs, Strategy};
+    use crate::vmm::{BlockDevice, DiskFormat};
+
+    // Non-native engines must reject deferred disks.
+    for engine in [VmmKind::Libkrun, VmmKind::Firecracker] {
+        let mut s = spec();
+        s.engine = engine;
+        s.block_devices.add(BlockDevice {
+            block_id: "vda".into(),
+            disk_path: PathBuf::new(),
+            read_only: false,
+            format: DiskFormat::Raw,
+            deferred: true,
+        });
+        assert!(matches!(
+            s.validate_capabilities(),
+            Err(VmmError::Unsupported("deferred disk"))
+        ));
+    }
+
+    // Native engine must reject deferred disks with a non-empty disk_path.
+    let mut s = spec();
+    s.engine = VmmKind::Native;
+    s.guest_rootfs = GuestRootfs::new(
+        PathBuf::from("/tmp/rootfs.ext4"),
+        Strategy::Disk {
+            disk_path: PathBuf::from("/tmp/rootfs.ext4"),
+            device_path: Some("/dev/vdb".into()),
+        },
+        None,
+        None,
+        Vec::new(),
+    )
+    .unwrap();
+    s.block_devices.add(BlockDevice {
+        block_id: "vda".into(),
+        disk_path: PathBuf::from("/tmp/non-empty.raw"),
+        read_only: false,
+        format: DiskFormat::Raw,
+        deferred: true,
+    });
+    assert!(matches!(
+        s.validate_capabilities(),
+        Err(VmmError::Runtime(
+            boxlite_shared::BoxliteError::InvalidArgument(_)
+        ))
+    ));
+
+    // Native engine must reject read-only deferred disks (attach_disk only binds writable disks).
+    let mut s = spec();
+    s.engine = VmmKind::Native;
+    s.guest_rootfs = GuestRootfs::new(
+        PathBuf::from("/tmp/rootfs.ext4"),
+        Strategy::Disk {
+            disk_path: PathBuf::from("/tmp/rootfs.ext4"),
+            device_path: Some("/dev/vdb".into()),
+        },
+        None,
+        None,
+        Vec::new(),
+    )
+    .unwrap();
+    s.block_devices.add(BlockDevice {
+        block_id: "vda".into(),
+        disk_path: PathBuf::new(),
+        read_only: true,
+        format: DiskFormat::Raw,
+        deferred: true,
+    });
+    assert!(matches!(
+        s.validate_capabilities(),
+        Err(VmmError::Runtime(
+            boxlite_shared::BoxliteError::InvalidArgument(_)
+        ))
+    ));
+
+    // VmmError::Io(AlreadyExists) must preserve BoxliteError::AlreadyExists across conversion.
+    let vmm_err: VmmError =
+        io::Error::new(io::ErrorKind::AlreadyExists, "disk already bound").into();
+    let boxlite_err: boxlite_shared::BoxliteError = vmm_err.into();
+    assert!(matches!(
+        boxlite_err,
+        boxlite_shared::BoxliteError::AlreadyExists(msg) if msg == "disk already bound"
+    ));
+}

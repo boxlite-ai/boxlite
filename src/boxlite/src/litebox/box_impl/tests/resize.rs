@@ -230,8 +230,8 @@ async fn fixture(gate: Arc<GuestGate>, kind: VmmKind) -> Fixture {
     inner.layout.sockets().ensure().unwrap();
     let path = inner.layout.disk_path();
     let control_gate = gate.clone();
-    vmm_socket::serve(&inner.layout.sockets().vmm_sock(), move |op, directory| {
-        assert!(directory.is_none());
+    vmm_socket::serve(&inner.layout.sockets().vmm_sock(), move |op, files| {
+        assert!(files.is_empty());
         let (block_id, bytes) = match op {
             ControlOp::ResizeDisk { block_id, bytes } => (block_id, bytes),
             _ => panic!("expected a disk resize request"),

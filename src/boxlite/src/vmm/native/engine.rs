@@ -56,8 +56,8 @@ impl VmmInstanceImpl for NativeVmmInstance {
         let mut mounts = self.config.vsock.is_some().then(Registry::default);
         let mut vm = Vm::new(self.config, sink).map_err(map_vmm_error)?;
         let vm_control = vm.control();
-        if let Err(error) = vmm_socket::serve(&self.vmm_socket_path, move |op, directory| {
-            handle_control_op(&vm_control, mounts.as_mut(), op, directory)
+        if let Err(error) = vmm_socket::serve(&self.vmm_socket_path, move |op, files| {
+            handle_control_op(&vm_control, mounts.as_mut(), op, files)
         }) {
             tracing::warn!(
                 %error,
@@ -74,12 +74,15 @@ impl VmmInstanceImpl for NativeVmmInstance {
 /// How long a grow may wait for the block device's worker.
 const GROW_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long an attach may wait for the block device's worker.
+const ATTACH_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Serves host requests against this VM and its mount records.
 fn handle_control_op(
     vm: &VmControl,
     mounts: Option<&mut Registry>,
     op: ControlOp,
-    directory: Option<File>,
+    files: Vec<File>,
 ) -> ControlResponse {
     match op {
         ControlOp::ResizeDisk { block_id, bytes } => vm
@@ -91,6 +94,30 @@ fn handle_control_op(
                 }
                 _ => ControlError::Failed(error.to_string()),
             }),
+        ControlOp::AttachDisk { block_id, formats } => {
+            let layers = files
+                .into_iter()
+                .zip(formats)
+                .map(|(file, format)| {
+                    let vmm_format = match format {
+                        DiskFormat::Raw => boxlite_vmm::DiskFormat::Raw,
+                        DiskFormat::Qcow2 => boxlite_vmm::DiskFormat::Qcow2,
+                    };
+                    (file, vmm_format)
+                })
+                .collect();
+            vm.attach_disk(&block_id, layers, false, ATTACH_TIMEOUT)
+                .map(ControlReply::DiskSize)
+                .map_err(|error| match error.kind() {
+                    io::ErrorKind::AlreadyExists => ControlError::AlreadyBound(error.to_string()),
+                    io::ErrorKind::InvalidInput
+                    | io::ErrorKind::InvalidData
+                    | io::ErrorKind::PermissionDenied => {
+                        ControlError::InvalidInput(error.to_string())
+                    }
+                    _ => ControlError::Failed(error.to_string()),
+                })
+        }
         ControlOp::Vm { .. } => Err(ControlError::Unsupported(
             "checkpoint capture is not supported by the native engine".into(),
         )),
@@ -99,7 +126,7 @@ fn handle_control_op(
             .request(
                 boxlite_shared::constants::mount_tags::AGGREGATE,
                 op,
-                directory,
+                files.into_iter().next(),
             )
             .map_err(|error| ControlError::Mount(error.raw_os_error().unwrap_or(libc::EIO))),
     }
@@ -147,6 +174,7 @@ pub(crate) fn needs_vsock_bridge(guest_args: &[String]) -> bool {
 /// The VM the spec asks for: resources, disks in attach order, the staged
 /// kernel and the command line.
 pub(crate) fn build_config(spec: &InstanceSpec) -> BoxliteResult<VmConfig> {
+    crate::vmm::validate_deferred_disks(crate::vmm::VmmKind::Native, spec.block_devices.devices())?;
     let kernel = spec
         .kernel
         .as_ref()
@@ -163,7 +191,7 @@ pub(crate) fn build_config(spec: &InstanceSpec) -> BoxliteResult<VmConfig> {
                 DiskFormat::Qcow2 => boxlite_vmm::DiskFormat::Qcow2,
             },
             read_only: device.read_only,
-            deferred: false,
+            deferred: device.deferred,
         })
         .collect();
     Ok(VmConfig {

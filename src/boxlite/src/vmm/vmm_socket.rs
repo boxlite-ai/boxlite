@@ -58,8 +58,10 @@ use {
 #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
 use super::controller::mount_control::{ControlMount, MountRequestId};
 mod transport;
+pub(crate) use transport::MAX_ANCILLARY_FDS;
 
 const RESIZE_PATH: &str = "/v1/resize-disk";
+const ATTACH_PATH: &str = "/v1/attach-disk";
 const CHECKPOINT_PATH: &str = "/v1/vm-control";
 const MAX_CHECKPOINT_BODY: usize = 64 * 1024;
 const MAX_BODY: usize = 4096;
@@ -106,6 +108,13 @@ const ACCEPT_RETRY_MAX: Duration = Duration::from_millis(50);
 struct ResizeDiskRequest {
     block_id: String,
     bytes: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AttachDiskRequest {
+    block_id: String,
+    formats: Vec<super::DiskFormat>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -211,6 +220,11 @@ pub(crate) enum ControlOp {
         block_id: String,
         bytes: u64,
     },
+    /// Binds pre-opened disk image layers to a deferred placeholder disk.
+    AttachDisk {
+        block_id: String,
+        formats: Vec<super::DiskFormat>,
+    },
     Vm {
         command: VmCommand,
     },
@@ -261,6 +275,8 @@ pub(crate) enum ControlError {
     Unsupported(String),
     #[error("invalid request: {0}")]
     InvalidInput(String),
+    #[error("already bound: {0}")]
+    AlreadyBound(String),
     #[error("{0}")]
     Failed(String),
     #[error("{0}")]
@@ -288,7 +304,7 @@ pub(super) mod dispatch;
 ))]
 pub(crate) fn serve(
     path: &Path,
-    handle: impl FnMut(ControlOp, Option<File>) -> ControlResponse + Send + 'static,
+    handle: impl FnMut(ControlOp, Vec<File>) -> ControlResponse + Send + 'static,
 ) -> io::Result<()> {
     serve_until(path, std::future::pending::<()>(), handle)
 }
@@ -301,7 +317,7 @@ pub(crate) fn serve(
 fn serve_until(
     path: &Path,
     mut closed: impl Future + Unpin + Send + 'static,
-    handle: impl FnMut(ControlOp, Option<File>) -> ControlResponse + Send + 'static,
+    handle: impl FnMut(ControlOp, Vec<File>) -> ControlResponse + Send + 'static,
 ) -> io::Result<()> {
     if std::fs::symlink_metadata(path).is_ok() {
         std::fs::remove_file(path)?;
@@ -349,7 +365,7 @@ fn serve_connections(
     runtime: &Runtime,
     incoming: impl Iterator<Item = io::Result<UnixStream>>,
     owner: libc::uid_t,
-    mut handle: impl FnMut(ControlOp, Option<File>) -> ControlResponse,
+    mut handle: impl FnMut(ControlOp, Vec<File>) -> ControlResponse,
     mut sleep: impl FnMut(Duration),
 ) {
     use io::ErrorKind::{ConnectionAborted, Interrupted};
@@ -397,7 +413,7 @@ fn answer_with_shutdown(
     runtime: &Runtime,
     stream: UnixStream,
     owner: libc::uid_t,
-    handle: &mut impl FnMut(ControlOp, Option<File>) -> ControlResponse,
+    handle: &mut impl FnMut(ControlOp, Vec<File>) -> ControlResponse,
     shutdown: impl FnOnce(),
 ) -> io::Result<()> {
     let same_user = transport::same_user(&stream, owner);
@@ -405,7 +421,7 @@ fn answer_with_shutdown(
     let terminate = Cell::new(false);
     let result = runtime.block_on(async {
         let stream = tokio::net::UnixStream::from_std(stream)?;
-        let (stream, received) = transport::AncillaryIo::new(stream, None);
+        let (stream, received) = transport::AncillaryIo::new(stream, Vec::new());
 
         // One request per connection. The listener owns the mutable handler
         // and lends it to Hyper only for synchronous dispatch.
@@ -422,10 +438,10 @@ fn answer_with_shutdown(
                 TokioIo::new(stream),
                 hyper::service::service_fn(|request| async {
                     let reply = handle_http(request, read_deadline, |op| {
-                        let file = received.take();
-                        check_request(&op, file.is_some(), same_user.as_ref().copied())?;
+                        let files = received.take();
+                        check_request(&op, files.len(), same_user.as_ref().copied())?;
                         let checkpoint = matches!(op, ControlOp::Vm { .. });
-                        let response = handle.borrow_mut()(op, file);
+                        let response = handle.borrow_mut()(op, files);
                         if checkpoint {
                             checkpoint_finished.notify_one();
                         }
@@ -474,13 +490,32 @@ fn server_timeout() -> io::Error {
     feature = "krun",
     all(feature = "native", target_os = "linux", target_arch = "x86_64")
 ))]
+fn require_same_user(same_user: Result<bool, &io::Error>) -> Result<(), ControlError> {
+    let same_user = same_user.map_err(|error| {
+        ControlError::Failed(format!(
+            "failed to verify control peer credentials: {error}"
+        ))
+    })?;
+    if !same_user {
+        return Err(ControlError::Failed(
+            "control request rejected: peer uid does not match shim owner".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(any(
+    test,
+    feature = "krun",
+    all(feature = "native", target_os = "linux", target_arch = "x86_64")
+))]
 fn check_request(
     op: &ControlOp,
-    has_fd: bool,
+    fd_count: usize,
     same_user: Result<bool, &io::Error>,
 ) -> Result<(), ControlError> {
     match op {
-        ControlOp::ResizeDisk { .. } if has_fd => {
+        ControlOp::ResizeDisk { .. } if fd_count != 0 => {
             #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
             let error = ControlError::Mount(libc::EINVAL);
             #[cfg(not(all(feature = "native", target_os = "linux", target_arch = "x86_64")))]
@@ -492,27 +527,32 @@ fn check_request(
             let _ = same_user;
             Ok(())
         }
+        ControlOp::AttachDisk { block_id, formats } => {
+            require_same_user(same_user)?;
+            if block_id.is_empty() {
+                return Err(ControlError::InvalidInput(
+                    "attach_disk requires a non-empty block_id".into(),
+                ));
+            }
+            if !(1..=MAX_ANCILLARY_FDS).contains(&fd_count) || fd_count != formats.len() {
+                return Err(ControlError::InvalidInput(format!(
+                    "attach_disk expected {} file descriptor(s), got {fd_count}",
+                    formats.len()
+                )));
+            }
+            Ok(())
+        }
         ControlOp::Vm { .. } => {
-            if has_fd {
+            if fd_count != 0 {
                 return Err(ControlError::InvalidInput(
                     "unexpected file descriptor in checkpoint request".into(),
                 ));
             }
-            let same_user = same_user.map_err(|error| {
-                ControlError::Failed(format!(
-                    "failed to verify control peer credentials: {error}"
-                ))
-            })?;
-            if !same_user {
-                return Err(ControlError::Failed(
-                    "control request rejected: peer uid does not match shim owner".into(),
-                ));
-            }
-            Ok(())
+            require_same_user(same_user)
         }
         #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
         _ => {
-            if has_fd != matches!(op, ControlOp::RegisterMount { .. }) {
+            if fd_count != usize::from(matches!(op, ControlOp::RegisterMount { .. })) {
                 return Err(ControlError::Mount(libc::EINVAL));
             }
             if !same_user
@@ -538,6 +578,7 @@ async fn handle_http(
     type ParseControlOp = fn(&[u8]) -> Result<ControlOp, ControlError>;
     let (parse, max_body): (ParseControlOp, _) = match request.uri().path() {
         RESIZE_PATH => (parse_resize, MAX_BODY),
+        ATTACH_PATH => (parse_attach, MAX_BODY),
         CHECKPOINT_PATH => (parse_checkpoint, MAX_CHECKPOINT_BODY),
         #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
         MOUNT_PATH => (parse_mount, MAX_MOUNT_BODY),
@@ -585,6 +626,20 @@ fn parse_resize(body: &[u8]) -> Result<ControlOp, ControlError> {
     feature = "krun",
     all(feature = "native", target_os = "linux", target_arch = "x86_64")
 ))]
+fn parse_attach(body: &[u8]) -> Result<ControlOp, ControlError> {
+    let request: AttachDiskRequest = serde_json::from_slice(body)
+        .map_err(|error| ControlError::InvalidInput(error.to_string()))?;
+    Ok(ControlOp::AttachDisk {
+        block_id: request.block_id,
+        formats: request.formats,
+    })
+}
+
+#[cfg(any(
+    test,
+    feature = "krun",
+    all(feature = "native", target_os = "linux", target_arch = "x86_64")
+))]
 fn parse_checkpoint(body: &[u8]) -> Result<ControlOp, ControlError> {
     serde_json::from_slice(body)
         .map(|command| ControlOp::Vm { command })
@@ -595,7 +650,10 @@ fn parse_checkpoint(body: &[u8]) -> Result<ControlOp, ControlError> {
 fn parse_mount(body: &[u8]) -> Result<ControlOp, ControlError> {
     let op = serde_json::from_slice(body)
         .map_err(|error| ControlError::InvalidInput(error.to_string()))?;
-    if matches!(op, ControlOp::ResizeDisk { .. } | ControlOp::Vm { .. }) {
+    if matches!(
+        op,
+        ControlOp::ResizeDisk { .. } | ControlOp::AttachDisk { .. } | ControlOp::Vm { .. }
+    ) {
         return Err(ControlError::InvalidInput(
             "expected a mount operation".into(),
         ));
@@ -661,6 +719,7 @@ fn reply_status(reply: &ControlResponse) -> StatusCode {
     match reply {
         Ok(_) => StatusCode::OK,
         Err(ControlError::InvalidInput(_)) => StatusCode::BAD_REQUEST,
+        Err(ControlError::AlreadyBound(_)) => StatusCode::CONFLICT,
         Err(ControlError::Unsupported(_)) => StatusCode::NOT_IMPLEMENTED,
         Err(ControlError::Failed(_)) | Err(ControlError::ShimShutdown(_)) => {
             StatusCode::INTERNAL_SERVER_ERROR
@@ -742,30 +801,30 @@ async fn exchange_http(
     }
 }
 
-/// A blocking exchange for checkpoint capture and the native mount client.
+/// A blocking exchange for checkpoint capture, disk attach, and the native mount client.
 pub(crate) fn exchange(
     path: &Path,
     op: ControlOp,
-    directory: Option<&File>,
+    files: &[File],
     timeout: Duration,
 ) -> io::Result<ControlResponse> {
-    exchange_checked(path, op, directory, timeout, None)
+    exchange_checked(path, op, files, timeout, None)
 }
 
 pub(super) fn exchange_for_run(
     identity: &super::VmIdentity,
     op: ControlOp,
-    directory: Option<&File>,
+    files: &[File],
     timeout: Duration,
 ) -> io::Result<ControlResponse> {
     let path = identity.layout.sockets().vmm_sock();
-    exchange_checked(&path, op, directory, timeout, Some(identity))
+    exchange_checked(&path, op, files, timeout, Some(identity))
 }
 
 fn exchange_checked(
     path: &Path,
     op: ControlOp,
-    directory: Option<&File>,
+    files: &[File],
     timeout: Duration,
     identity: Option<&super::VmIdentity>,
 ) -> io::Result<ControlResponse> {
@@ -776,6 +835,11 @@ fn exchange_checked(
             serde_json::to_vec(&ResizeDiskRequest { block_id, bytes })?,
             MAX_BODY,
         ),
+        ControlOp::AttachDisk { block_id, formats } => (
+            ATTACH_PATH,
+            serde_json::to_vec(&AttachDiskRequest { block_id, formats })?,
+            MAX_BODY,
+        ),
         ControlOp::Vm { command } => (
             CHECKPOINT_PATH,
             serde_json::to_vec(&command)?,
@@ -784,7 +848,7 @@ fn exchange_checked(
         #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
         op => (MOUNT_PATH, serde_json::to_vec(&op)?, MAX_MOUNT_BODY),
     };
-    exchange_blocking_http(path, route, body, max_body, directory, deadline, identity)
+    exchange_blocking_http(path, route, body, max_body, files, deadline, identity)
 }
 
 fn exchange_blocking_http(
@@ -792,14 +856,23 @@ fn exchange_blocking_http(
     route: &'static str,
     body: Vec<u8>,
     max_body: usize,
-    directory: Option<&File>,
+    files: &[File],
     deadline: std::time::Instant,
     identity: Option<&super::VmIdentity>,
 ) -> io::Result<ControlResponse> {
+    if files.len() > MAX_ANCILLARY_FDS {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "too many control descriptors",
+        ));
+    }
     // Linux nonblocking connect fails immediately on a full listener backlog.
     #[cfg(target_os = "linux")]
     let stream = transport::connect(path, deadline)?;
-    let directory = directory.map(File::try_clone).transpose()?;
+    let files: Vec<File> = files
+        .iter()
+        .map(File::try_clone)
+        .collect::<io::Result<_>>()?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_io()
         .enable_time()
@@ -817,9 +890,9 @@ fn exchange_blocking_http(
             transport::suppress_sigpipe(&stream)?;
             transport::prepare_stream(&stream)?;
             let stream = tokio::net::UnixStream::from_std(stream)?;
-            let (stream, received) = transport::AncillaryIo::new(stream, directory);
+            let (stream, received) = transport::AncillaryIo::new(stream, files);
             let reply = exchange_http(TokioIo::new(stream), route, body, max_body).await?;
-            if received.take().is_some() {
+            if !received.take().is_empty() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "descriptor in control reply",
@@ -839,7 +912,7 @@ pub(crate) fn request(
     op: ControlOp,
     timeout: Duration,
 ) -> boxlite_shared::BoxliteResult<ControlReply> {
-    let response = exchange(path, op, None, timeout).map_err(|error| {
+    let response = exchange(path, op, &[], timeout).map_err(|error| {
         BoxliteError::Engine(format!(
             "VMM control request to {} failed: {error}",
             path.display()
@@ -848,6 +921,7 @@ pub(crate) fn request(
     response.map_err(|error| match error {
         ControlError::Unsupported(message) => BoxliteError::Unsupported(message),
         ControlError::InvalidInput(message) => BoxliteError::InvalidArgument(message),
+        ControlError::AlreadyBound(message) => BoxliteError::AlreadyExists(message),
         ControlError::Failed(message) | ControlError::ShimShutdown(message) => {
             BoxliteError::Engine(message)
         }

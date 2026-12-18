@@ -191,7 +191,7 @@ fn stop_and_exit_are_independent_of_busy_socket_dispatch() {
         let op = ControlOp::Vm {
             command: VmCommand::Pause,
         };
-        vmm_socket::exchange(&sockets.vmm_sock(), op, None, WAIT)
+        vmm_socket::exchange(&sockets.vmm_sock(), op, &[], WAIT)
     };
     thread::scope(|scope| {
         let client = scope.spawn(move || {
