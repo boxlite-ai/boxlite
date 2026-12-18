@@ -55,6 +55,7 @@ import {
   canReceive,
   DRAIN_AFTER_SECONDS,
   exportBlockReason,
+  expireMigrationProbes,
   migrationImageChecks,
   migrationAgentTarget,
   MIGRATION_CAPABILITY,
@@ -462,29 +463,25 @@ export class RunnerService {
    * @throws {HttpException} If the runner has boxes associated with it.
    */
   async remove(id: string): Promise<void> {
-    // The unschedulable precondition reads the database, not the L1: a stale
-    // cached snapshot must not be able to pass or bypass the delete guard.
-    const runner = await this.findOneUncachedOrFail(id)
-
-    if (!runner.unschedulable) {
-      throw new HttpException(
-        'Cannot delete runner which is available for scheduling boxes',
-        HttpStatus.PRECONDITION_REQUIRED,
-      )
-    }
-
-    const boxCount = await this.boxRepository.count({
-      where: { runnerId: id, state: Not(In([BoxState.ARCHIVED, BoxState.DESTROYED])) },
-    })
-    if (boxCount > 0) {
-      throw new HttpException(
-        'Cannot delete runner which has boxes associated with it',
-        HttpStatus.PRECONDITION_REQUIRED,
-      )
-    }
-
     await this.dataSource.transaction(async (em) => {
-      await em.findOne(Runner, { where: { id }, lock: { mode: 'pessimistic_write' } })
+      const runner = await em.findOne(Runner, { where: { id }, lock: { mode: 'pessimistic_write' } })
+      if (!runner) throw new NotFoundException('Runner not found')
+      if (!runner.unschedulable) {
+        throw new HttpException(
+          'Cannot delete runner which is available for scheduling boxes',
+          HttpStatus.PRECONDITION_REQUIRED,
+        )
+      }
+
+      const boxCount = await em.count(Box, {
+        where: { runnerId: id, state: Not(In([BoxState.ARCHIVED, BoxState.DESTROYED])) },
+      })
+      if (boxCount > 0) {
+        throw new HttpException(
+          'Cannot delete runner which has boxes associated with it',
+          HttpStatus.PRECONDITION_REQUIRED,
+        )
+      }
       if (await em.count(BoxMigration, { where: this.pendingMigrationWork(id) }))
         throw new ConflictException('Runner has outstanding migration work')
       await em.delete(Runner, id)
@@ -949,6 +946,7 @@ export class RunnerService {
           }
         }),
       )
+      await expireMigrationProbes(this.dataSource)
     } finally {
       await this.redisLockProvider.unlock(lockKey)
     }

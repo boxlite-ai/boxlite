@@ -6,6 +6,7 @@
 import { NotFoundException } from '@nestjs/common'
 import { boxApiFailure } from '../../../test/http-failure'
 import { RunnerController } from '../controllers/runner.controller'
+import { Box } from '../entities/box.entity'
 import type { BoxRepository } from '../repositories/box.repository'
 import { RunnerService } from './runner.service'
 import { RunnerState } from '../enums/runner-state.enum'
@@ -336,7 +337,7 @@ describe('RunnerService scheduling status and the local lookup cache', () => {
     }
     const queryCache = { remove: jest.fn().mockResolvedValue(undefined) }
     const entityManager = {
-      count: jest.fn().mockResolvedValue(0),
+      count: jest.fn(async (entity: unknown) => (entity === Box ? boxCount : 0)),
       delete: jest.fn().mockResolvedValue(undefined),
       findOne: jest.fn(async () => makeRunner()),
       save: jest.fn(async (_entity: unknown, runner: unknown) => runner),
@@ -420,6 +421,19 @@ describe('RunnerService scheduling status and the local lookup cache', () => {
     await expect(service.remove('runner-1')).resolves.toBeUndefined()
   })
 
+  it.each(['enabled', 'assigned'])('rejects deletion if the locked Runner is newly %s', async (change) => {
+    const { service, dbState, entityManager } = makeCachingService()
+    dbState.unschedulable = true
+    if (change === 'enabled') {
+      const snapshot = await entityManager.findOne()
+      entityManager.findOne.mockResolvedValueOnce({ ...snapshot, unschedulable: false })
+    } else {
+      entityManager.count.mockImplementation(async (entity) => (entity === Box ? 1 : 0))
+    }
+    await expect(service.remove('runner-1')).rejects.toMatchObject({ status: 428 })
+    expect(entityManager.delete).not.toHaveBeenCalled()
+  })
+
   it('reports attached Boxes as a Runner state conflict', async () => {
     const { service, dbState } = makeCachingService(1)
     dbState.unschedulable = true
@@ -433,7 +447,7 @@ describe('RunnerService scheduling status and the local lookup cache', () => {
   // another replica's unschedulable write within that window is invisible to
   // the cache, and deleting on the stale answer would break the safety rule.
   it('reads the delete precondition uncached so a stale entry cannot bypass the 428 guard', async () => {
-    const { service, dbState, runnerRepository } = makeCachingService()
+    const { service, dbState, entityManager } = makeCachingService()
     ;(service as any).runnerLookupCache.set('runner-1', {
       id: 'runner-1',
       apiVersion: '2',
@@ -447,7 +461,10 @@ describe('RunnerService scheduling status and the local lookup cache', () => {
       status: 428,
       response: { code: 'invalid_state' },
     })
-    expect(runnerRepository.findOne).toHaveBeenCalledTimes(1)
+    expect(entityManager.findOne).toHaveBeenCalledWith(expect.anything(), {
+      where: { id: 'runner-1' },
+      lock: { mode: 'pessimistic_write' },
+    })
   })
 })
 

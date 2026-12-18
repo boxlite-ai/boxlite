@@ -5,7 +5,7 @@ import { Injectable, Logger, OnApplicationShutdown } from '@nestjs/common'
 import { OnEvent } from '@nestjs/event-emitter'
 import { BoxEvents } from '../constants/box-events.constants'
 import { Cron, CronExpression } from '@nestjs/schedule'
-import { DataSource, EntityManager, In, MoreThanOrEqual } from 'typeorm'
+import { DataSource, EntityManager, In, IsNull, MoreThanOrEqual, Not, Raw } from 'typeorm'
 import { setTimeout } from 'timers/promises'
 import { TrackJobExecution } from '../../common/decorators/track-job-execution.decorator'
 import { TrackableJobExecutions } from '../../common/interfaces/trackable-job-executions'
@@ -111,6 +111,46 @@ export class BoxMigrationManager implements TrackableJobExecutions, OnApplicatio
     return runners.find((runner) => !recent.has(runner.id))?.id ?? null
   }
 
+  // A previous attempt may have committed on the target before its response was lost.
+  private async releaseUnclaimedImport(em: EntityManager, m: BoxMigration, box: Box, job: Job) {
+    if (
+      m.state !== State.PENDING_IMPORT ||
+      job.type !== JobType.IMPORT_BOX ||
+      job.status !== JobStatus.PENDING ||
+      job.startedAt ||
+      job.runnerId !== m.runnerId ||
+      job.getPayload()?.operationId !== m.operationId
+    )
+      return false
+    const target = await em.findOneBy(Runner, { id: job.runnerId })
+    if (canReceive(box, target)) return false
+
+    const prior = await em.existsBy(Job, {
+      id: Not(job.id),
+      type: JobType.IMPORT_BOX,
+      runnerId: job.runnerId,
+      resourceType: ResourceType.BACKUP,
+      resourceId: m.boxId,
+      payload: Raw((column) => `CAST(${column} AS jsonb) ->> 'operationId' = :operation`, { operation: m.operationId }),
+    })
+    if (prior) return false
+
+    const reason = 'Target became ineligible before the first import was claimed'
+    // Polling competes for the same PENDING row. Only the winner may change ownership.
+    const result = await em.update(
+      Job,
+      { id: job.id, status: JobStatus.PENDING, startedAt: IsNull() },
+      { status: JobStatus.FAILED, completedAt: new Date(), errorMessage: reason },
+    )
+    if (!result.affected) return false
+    m.runnerId = null
+    m.activeJobId = null
+    m.blockReason = reason
+    m.state = State.PENDING_ROLLBACK
+    await em.save(BoxMigration, m)
+    return true
+  }
+
   private async advance(row: BoxMigration) {
     // Scheduling uses its own repository connection. Resolve candidates before
     // opening the transaction, then recheck the chosen runner under its lock.
@@ -121,13 +161,15 @@ export class BoxMigrationManager implements TrackableJobExecutions, OnApplicatio
       if (preferred) candidates = [preferred, ...runners.map((r) => r.id).filter((id) => id !== preferred)]
     }
     const next = await this.dataSource.transaction(async (em) => {
-      const locked = await lockMigration(em, row.boxId)
+      const locked = await lockMigration(em, row.boxId, 'skip_locked')
       if (!locked || locked.migration.operationId !== row.operationId || locked.migration.state !== row.state) return
       const { box, migration: m, undisturbed } = locked
       m.checkedAt = new Date()
       if (m.activeJobId) {
+        const receipt = await em.findOneByOrFail(Job, { id: m.activeJobId })
+        if (await this.releaseUnclaimedImport(em, m, box, receipt)) return
         await em.update(BoxMigration, m.boxId, { checkedAt: m.checkedAt })
-        return { receipt: await em.findOneByOrFail(Job, { id: m.activeJobId }) }
+        return { receipt }
       }
       const action = await this.nextAction(em, m, box, undisturbed, candidates)
       if (!action && m.state === State.PENDING_ROLLBACK && !m.arcPath && !m.runnerId) {

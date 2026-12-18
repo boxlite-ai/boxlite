@@ -44,6 +44,7 @@ describe('RunnerService decommission verification', () => {
       query: jest.fn().mockResolvedValue(undefined),
     }
     const dataSource = {
+      query: jest.fn().mockResolvedValue([]),
       getRepository: jest.fn(),
       queryResultCache: undefined,
       transaction: jest.fn(async (cb: (em: typeof entityManager) => Promise<unknown>) => cb(entityManager)),
@@ -109,8 +110,8 @@ describe('RunnerService decommission verification', () => {
   })
 
   it('blocks manual removal until migration cleanup finishes', async () => {
-    const { service, runnerRepository, entityManager } = createService(0)
-    runnerRepository.findOne.mockResolvedValue({ id: 'runner-1', unschedulable: true })
+    const { service, entityManager } = createService(0)
+    entityManager.findOne.mockResolvedValue({ id: 'runner-1', unschedulable: true })
     entityManager.count.mockImplementation(async (entity) => (entity === BoxMigration ? 1 : 0))
     await expect(service.remove('runner-1')).rejects.toMatchObject({ status: 409 })
   })
