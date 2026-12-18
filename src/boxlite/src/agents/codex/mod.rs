@@ -333,6 +333,10 @@ impl AgentBackend for Session {
     }
 
     async fn turn(&self, id: &str) -> BoxliteResult<AgentTurnState> {
+        // Codex can reconstruct an unfinished turn as interrupted before
+        // the first model response. Capture activity before the read since
+        // turn/completed can overtake the history reply on this socket.
+        let was_active = self.client.active().as_deref() == Some(id);
         let result = self
             .client
             .call(
@@ -340,7 +344,11 @@ impl AgentBackend for Session {
                 json!({"threadId":self.thread,"includeTurns":true}),
             )
             .await?;
-        let state = protocol::lookup(&self.agent, &result["thread"], id)?;
+        let mut state = protocol::lookup(&self.agent, &result["thread"], id)?;
+        if was_active && state.status == AgentTurnStatus::Cancelled {
+            state.status = AgentTurnStatus::Running;
+            state.result = None;
+        }
         if state.result.is_some() {
             self.client.reconcile_finished_turn(id);
         }

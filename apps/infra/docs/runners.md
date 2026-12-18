@@ -37,7 +37,13 @@ then stages it once in the existing Runner artifact bucket under `runner/opencod
 CI → checked archive in the stage bucket → OS Config on each Runner → read-only share at Box start
 ```
 
-The stage deployment identity writes the object and each Runner reads it
+The deployment also stages the [guest dependencies](../mdeploy/stack/guest-tools.ts)
+under `runner/guest/`. These include OpenCode for musl, the Alpine C++ and GCC
+runtime libraries, and static BusyBox for the Codex readiness check. When
+updating a dependency, verify both the archive digest and the extracted
+file digest. Recreate Boxes to pick up the new read-only snapshot.
+
+The stage deployment identity writes the objects and each Runner reads them
 with its existing service account. OS Config checks the archive and executable
 digests before installing the program, license and checksum receipt under
 `/opt/boxlite/agents/opencode/2.2.2/`. Running hosts can install it in place.

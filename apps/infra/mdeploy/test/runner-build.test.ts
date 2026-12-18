@@ -21,6 +21,7 @@ import codex from '../runner-codex/codex.json' with { type: 'json' }
 import { CODEX_ARTIFACT } from '../stack/runner-codex.ts'
 import openCode from '../runner-opencode/opencode.json' with { type: 'json' }
 import { OPEN_CODE_ARTIFACT } from '../stack/runner-opencode.ts'
+import { guestTools } from '../stack/guest-tools.ts'
 import { readWorkspaceVersion } from '../stack/runner-binary.ts'
 import type { CommandResult, RunCommand } from '../src/upgrade-runners.ts'
 
@@ -232,6 +233,8 @@ test('a GCP stage stages into Cloud Storage, under the same key and written once
     if (file === 'git' && asked.includes('submodule status')) return ok(' abc123 src/vendor (v1)')
     if (file === 'sha256sum' && args[0]?.endsWith(CODEX_ARTIFACT.name)) return ok(codex.archiveSha256)
     if (file === 'sha256sum' && args[0]?.endsWith(OPEN_CODE_ARTIFACT.name)) return ok(openCode.archiveSha256)
+    const tool = guestTools.find(({ artifact }) => args[0]?.endsWith(artifact.name))
+    if (file === 'sha256sum' && tool) return ok(tool.manifest.archiveSha256)
     // An empty prefix is an error with a message, not an empty listing.
     if (asked.includes('storage ls')) return failed('matched no objects')
     return ok('')
@@ -255,8 +258,8 @@ test('a GCP stage stages into Cloud Storage, under the same key and written once
 
   const bucket = 'boxlite-app-dev2-artifacts-your-gcp-project-id'
   const uploads = calls.filter(([file, , verb]) => file === 'gcloud' && verb === 'cp')
-  assert.equal(uploads.length, 4)
-  for (const artifact of [OPEN_CODE_ARTIFACT, CODEX_ARTIFACT]) {
+  assert.equal(uploads.length, 4 + guestTools.length)
+  for (const artifact of [OPEN_CODE_ARTIFACT, CODEX_ARTIFACT, ...guestTools.map(tool => tool.artifact)]) {
     assert.ok(uploads.some(upload => upload.includes(`gs://${bucket}/${artifact.prefix}/${artifact.name}`)))
   }
   const binaries = uploads.filter(upload => upload.some(arg => arg.startsWith(`gs://${bucket}/runner/${REF}/`)))
@@ -415,6 +418,10 @@ for (const stage of ['dev', 'prod', 'stage', 'preview']) test(`GCP ${stage} stag
       [`storage ls ${root}/${CODEX_ARTIFACT.prefix}/`]: staged ? ok(`${root}/${CODEX_ARTIFACT.prefix}/${CODEX_ARTIFACT.name}`) : failed('matched no objects'),
       [join(directory, CODEX_ARTIFACT.name)]: ok(`${codexChecksum}  ${CODEX_ARTIFACT.name}\n`),
       [join(directory, OPEN_CODE_ARTIFACT.name)]: ok(`${checksum}  ${OPEN_CODE_ARTIFACT.name}\n`),
+      ...Object.fromEntries(guestTools.flatMap(({ manifest, artifact }) => [
+        [`storage ls ${root}/${artifact.prefix}/`, staged ? ok(`${root}/${artifact.prefix}/${artifact.name}`) : failed('matched no objects')],
+        [join(directory, artifact.name), ok(manifest.archiveSha256)],
+      ])),
     }),
     makeWorkDirectory: () => directory,
     removeWorkDirectory: () => {},

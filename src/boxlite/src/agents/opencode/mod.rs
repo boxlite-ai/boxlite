@@ -1282,9 +1282,12 @@ struct Shell<'a> {
 impl Shell<'_> {
     fn command(&self, script: &str) -> BoxCommand {
         // The folder is BoxLite's `/opt/boxlite/agents/opencode/<sha256>`; no quoting needed.
+        let home = include_str!("../home.sh");
         let script = match self.bin_dir {
-            Some(dir) => format!("PATH={dir}:$PATH; export PATH\n{script}"),
-            None => script.to_owned(),
+            Some(dir) => format!("{home}\nPATH={dir}:$PATH; export PATH\n{script}"),
+            None => format!(
+                "{home}\nif [ -x /opt/boxlite/agents/opencode/opencode ]; then export PATH=/opt/boxlite/agents/opencode:$PATH; fi\n{script}"
+            ),
         };
         BoxCommand::new("sh").args(["-c", script.as_str()])
     }

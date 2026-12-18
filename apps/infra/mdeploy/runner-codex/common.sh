@@ -12,7 +12,16 @@ token=$CODEX_HOME/boxlite.token
 pidfile=$CODEX_HOME/boxlite.pid
 
 ready() {
-  curl --noproxy '*' -fsS --max-time 1 http://127.0.0.1:47098/readyz >/dev/null 2>&1
+  if command -v curl >/dev/null; then
+    curl --noproxy '*' -fsS --max-time 1 http://127.0.0.1:47098/readyz >/dev/null 2>&1
+  else
+    # Keep the probe on loopback even if a foreign listener redirects it.
+    printf 'GET /readyz HTTP/1.0\r\nHost: 127.0.0.1:47098\r\n\r\n' |
+      "$dir/busybox" nc -n -w 1 127.0.0.1 47098 2>/dev/null |
+      (read -r protocol status _ &&
+        { [ "$protocol" = HTTP/1.1 ] || [ "$protocol" = HTTP/1.0 ]; } &&
+        [ "$status" = 200 ])
+  fi
 }
 
 running() {

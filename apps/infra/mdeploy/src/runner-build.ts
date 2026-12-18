@@ -54,6 +54,7 @@ import codex from '../runner-codex/codex.json' with { type: 'json' }
 import { CODEX_ARTIFACT } from '../stack/runner-codex.ts'
 import openCode from '../runner-opencode/opencode.json' with { type: 'json' }
 import { OPEN_CODE_ARTIFACT } from '../stack/runner-opencode.ts'
+import { guestTools } from '../stack/guest-tools.ts'
 import { gcpRunnerArtifactsBucket, readWorkspaceVersion, runnerArtifactsBucket } from '../stack/runner-binary.ts'
 
 export class RunnerBuildError extends Error {
@@ -423,7 +424,7 @@ const stageManagedAgent = ({
   removeWorkDirectory,
 }: {
   label: string
-  manifest: typeof openCode
+  manifest: Pick<typeof openCode, 'version' | 'url' | 'archiveSha256'>
   destination: Destination
   checking: boolean
   run: RunCommand
@@ -475,6 +476,7 @@ export const stageManagedAgents = ({
   [
     { label: 'OpenCode', manifest: openCode, artifact: OPEN_CODE_ARTIFACT },
     { label: 'Codex', manifest: codex, artifact: CODEX_ARTIFACT },
+    ...guestTools,
   ].every(({ label, manifest, artifact }) => stageManagedAgent({
     label, manifest,
     destination: gcpDestination({
