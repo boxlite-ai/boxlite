@@ -816,6 +816,7 @@ impl ContainerService for GuestServer {
                 // container.
                 let init_exit = match container.take_init_exec_handle() {
                     Ok(Some(handle)) => {
+                        let reader = self.registry.logs.reader(init_tty, None);
                         let process =
                             crate::service::exec::process_instance::ProcessInstance::capture(
                                 handle.pid(),
@@ -859,48 +860,22 @@ impl ContainerService for GuestServer {
                                     return; // host-driven stop owns VM teardown
                                 }
 
-                                // Drain the execs still running beside init,
-                                // flush disks, then power off. The shim sees the
-                                // VM exit and the host marks the box stopped.
+                                // Stop any execs still running beside init, flush disks,
+                                // then release remaining drains and complete log handoff.
                                 registry
-                                    .shutdown_all(
+                                    .stop_all_processes(
                                         crate::service::exec::registry::SHUTDOWN_TIMEOUT_MS,
                                     )
                                     .await;
                                 unsafe { nix::libc::sync() };
 
-                                // A best-effort flush window for whatever output
-                                // is still in flight to the host — and nothing
-                                // more than that.
-                                //
-                                // It is not load-bearing, and that claim now
-                                // survives inspection, which it did not before:
-                                //
-                                // - The client is *already attached* when the
-                                //   main command runs. The host creates the
-                                //   container, attaches, and only then calls
-                                //   Container.Start (docker's create → attach →
-                                //   start). So no client can miss the session by
-                                //   being late — the race this window used to be
-                                //   papering over is gone by construction, not
-                                //   by timing.
-                                // - The exit code is durable. Power-off can
-                                //   still cut the in-flight Wait, and the host
-                                //   then has no code — but it reads the real one
-                                //   back from the exit file written above
-                                //   (`BoxImpl::exit_code_from_file_when_portal_has_none`).
-                                //
-                                // What is left is trailing stdout, whose
-                                // delivery has no event to await: the protocol
-                                // carries no ack, so the guest can never know
-                                // the host received the last bytes. A bounded
-                                // window is the only thing available, and it is
-                                // spent on output, not on truth.
-                                const RESPONSE_FLUSH_MS: u64 = 500;
-                                tokio::time::sleep(std::time::Duration::from_millis(
-                                    RESPONSE_FLUSH_MS,
-                                ))
-                                .await;
+                                registry.release_remaining_states().await;
+
+                                // Keep the existing flush window for attached clients.
+                                tokio::join!(
+                                    registry.logs.finish(),
+                                    tokio::time::sleep(std::time::Duration::from_millis(500))
+                                );
                                 info!(container_id = %cid, "powering off VM (init exited)");
                                 // RESTART, not POWER_OFF. The x86_64 microVM
                                 // kernel has no pm_power_off backend (no
@@ -954,6 +929,14 @@ impl ContainerService for GuestServer {
                                     ),
                                 )),
                             }));
+                        }
+                        if let Some(reader) = reader {
+                            reader.follow(
+                                state,
+                                init_execution_id.clone(),
+                                true,
+                                std::time::Instant::now(),
+                            );
                         }
                         exit
                     }

@@ -35,6 +35,10 @@ impl Connection {
         }
     }
 
+    pub(super) async fn independent_channel(&self) -> BoxliteResult<Channel> {
+        connect_transport(&self.transport).await
+    }
+
     /// Get or establish the channel.
     pub async fn channel(&self) -> BoxliteResult<Channel> {
         let mut guard = self.channel.lock().await;

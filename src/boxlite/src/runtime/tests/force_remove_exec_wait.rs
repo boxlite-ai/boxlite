@@ -128,6 +128,15 @@ impl ExecutionService for MockExecService {
     ) -> Result<Response<ResizeTtyResponse>, Status> {
         Ok(Response::new(ResizeTtyResponse::default()))
     }
+
+    type SubscribeLogsStream = futures::stream::Empty<Result<boxlite_shared::LogEvent, Status>>;
+
+    async fn subscribe_logs(
+        &self,
+        _: Request<Streaming<boxlite_shared::LogRequest>>,
+    ) -> Result<Response<Self::SubscribeLogsStream>, Status> {
+        Err(Status::unimplemented("not used"))
+    }
 }
 
 fn spawn_mock_exec_server(

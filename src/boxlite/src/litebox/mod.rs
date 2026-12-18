@@ -13,6 +13,7 @@ mod exec;
 mod executions;
 mod init;
 pub(crate) mod local_snapshot;
+pub mod logs;
 mod manager;
 pub(crate) mod mounts;
 mod network;

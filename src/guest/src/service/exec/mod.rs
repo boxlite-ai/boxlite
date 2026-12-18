@@ -20,6 +20,7 @@ pub(in crate::service) mod error;
 #[cfg(target_os = "linux")]
 pub mod exec_handle;
 pub(in crate::service) mod executor;
+mod logs;
 mod output;
 pub(crate) mod process_instance;
 pub(in crate::service) mod registry;
@@ -245,6 +246,25 @@ impl Execution for GuestServer {
         Ok(Response::new(boxlite_shared::ListExecutionsResponse {
             executions: self.registry.list_executions().await,
         }))
+    }
+
+    type SubscribeLogsStream =
+        futures::stream::BoxStream<'static, Result<boxlite_shared::LogEvent, Status>>;
+
+    async fn subscribe_logs(
+        &self,
+        request: Request<Streaming<boxlite_shared::LogRequest>>,
+    ) -> Result<Response<Self::SubscribeLogsStream>, Status> {
+        let mut requests = request.into_inner();
+        if requests.message().await?.is_none_or(|r| r.acknowledge) {
+            return Err(Status::invalid_argument("expected log subscription"));
+        }
+        if self.init_state.lock().await.initialized || self.registry.is_shutting_down().await {
+            return Err(Status::failed_precondition(
+                "subscribe before guest initialization",
+            ));
+        }
+        self.registry.logs.subscribe(requests).map(Response::new)
     }
 
     type AttachStream = Pin<Box<dyn Stream<Item = Result<ExecOutput, Status>> + Send + 'static>>;
@@ -515,6 +535,10 @@ async fn spawn_execution(
 ) -> Result<ExecResponse, ExecResponse> {
     let started_at_ms = now_ms();
 
+    let reader = server
+        .registry
+        .logs
+        .reader(req.tty.is_some(), ssh_workload.as_ref());
     let spawned_at = std::time::Instant::now();
 
     let (state, pid, process) = match spawn_with_executor(server, &req, &execution_id, ssh_workload)
@@ -576,6 +600,10 @@ async fn spawn_execution(
             "execution_cancelled",
             "Execution registry is shutting down",
         ));
+    }
+
+    if let Some(reader) = reader {
+        reader.follow(state.clone(), execution_id.clone(), false, spawned_at);
     }
 
     // Step 3: Start timeout watcher (if requested)

@@ -108,6 +108,9 @@ service Execution {
   // Snapshot of live registered sessions, including the container init.
   rpc ListExecutions(ListExecutionsRequest) returns (ListExecutionsResponse);
 
+  // One independent observer per run. Response headers confirm registration.
+  rpc SubscribeLogs(stream LogRequest) returns (stream LogEvent);
+
   // Attach to stdout/stderr (output only).
   rpc Attach(AttachRequest) returns (stream ExecOutput);
 
@@ -699,6 +702,30 @@ message ExecStreamResponse {
 
 message ExecStreamOutputFinished {
   string diagnostic = 1;
+}
+
+// Open first. Acknowledge only after receiving drained.
+message LogRequest {
+  bool acknowledge = 1;
+}
+
+message LogEvent {
+  string execution_id = 1;
+  bool main = 2;
+  oneof event {
+    ExecOutput output = 3;
+    LogExit exit = 4;
+    // Number of executions skipped because the observer was full.
+    uint64 skipped = 5;
+    // All registered readers finished. The host may acknowledge shutdown.
+    bool drained = 6;
+  }
+}
+
+message LogExit {
+  int32 exit_code = 1; // Shell status, including 128 + signal.
+  uint64 duration_ms = 2;
+  bool output_failed = 3;
 }
 
 // Attach: output only
