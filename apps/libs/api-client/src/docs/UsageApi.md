@@ -4,7 +4,70 @@ All URIs are relative to *http://localhost:3000*
 
 |Method | HTTP request | Description|
 |------------- | ------------- | -------------|
+|[**getOrganizationBoxUsage**](#getorganizationboxusage) | **GET** /organizations/{organizationId}/usage/boxes | Get organization archived resource usage per Box|
 |[**getOrganizationUsageConcurrency**](#getorganizationusageconcurrency) | **GET** /organizations/{organizationId}/concurrency | Get organization concurrency timeline|
+
+# **getOrganizationBoxUsage**
+> OrganizationUsageDto getOrganizationBoxUsage()
+
+
+### Example
+
+```typescript
+import {
+    UsageApi,
+    Configuration
+} from './api';
+
+const configuration = new Configuration();
+const apiInstance = new UsageApi(configuration);
+
+let organizationId: string; //Organization ID
+let from: Date; //Inclusive start of the range. Defaults to 30 days before `to`. (optional) (default to undefined)
+let to: Date; //Exclusive end of the range. Defaults to, and is clamped to, the current time. (optional) (default to undefined)
+let page: number; //1-based page number. (optional) (default to 1)
+let pageSize: number; //Maximum number of Boxes to return per page. (optional) (default to 20)
+
+const { status, data } = await apiInstance.getOrganizationBoxUsage(
+    organizationId,
+    from,
+    to,
+    page,
+    pageSize
+);
+```
+
+### Parameters
+
+|Name | Type | Description  | Notes|
+|------------- | ------------- | ------------- | -------------|
+| **organizationId** | [**string**] | Organization ID | |
+| **from** | [**Date**] | Inclusive start of the range. Defaults to 30 days before &#x60;to&#x60;. | (optional) defaults to undefined|
+| **to** | [**Date**] | Exclusive end of the range. Defaults to, and is clamped to, the current time. | (optional) defaults to undefined|
+| **page** | [**number**] | 1-based page number. | (optional) defaults to 1|
+| **pageSize** | [**number**] | Maximum number of Boxes to return per page. | (optional) defaults to 20|
+
+
+### Return type
+
+**OrganizationUsageDto**
+
+### Authorization
+
+[bearer](../README.md#bearer), [oauth2](../README.md#oauth2)
+
+### HTTP request headers
+
+ - **Content-Type**: Not defined
+ - **Accept**: application/json
+
+
+### HTTP response details
+| Status code | Description | Response headers |
+|-------------|-------------|------------------|
+|**200** | Archived resource usage totals and a paginated per-Box breakdown over the range. |  -  |
+
+[[Back to top]](#) [[Back to API list]](../README.md#documentation-for-api-endpoints) [[Back to Model list]](../README.md#documentation-for-models) [[Back to README]](../README.md)
 
 # **getOrganizationUsageConcurrency**
 > UsageConcurrencySeriesDto getOrganizationUsageConcurrency()
