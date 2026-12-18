@@ -310,13 +310,50 @@ test('the nix job reports without blocking the required conclusion', () => {
   }
 })
 
+function e2eExpression(value: string, context: Record<string, unknown>) {
+  const expression = value.replace(/^\$\{\{\s*|\s*\}\}$/g, '')
+  const ast = new Parser(new Lexer(expression).lex().tokens, Object.keys(context), []).parse()
+  return new Evaluator(ast, JSON.parse(JSON.stringify(context), data.reviver)).evaluate().coerceString()
+}
+
+test('E2E local reserves the VM queue for eligible events', () => {
+  const group = workflow('e2e-local.yml').concurrency.group
+  const repository = 'owner/boxlite'
+  const queue = (event_name: string, event = {}) => e2eExpression(group, { github: { event_name, repository, event } })
+  const pr = (repo: string, labeled: boolean, added?: string) => queue('pull_request_target', {
+    action: added ? 'labeled' : 'synchronize', label: { name: added },
+    pull_request: { head: { repo: { full_name: repo } }, labels: labeled ? [{ name: 'e2e-local' }] : [] },
+  })
+  assert.notEqual(pr(repository, false), 'e2e-runner')
+  assert.notEqual(pr('fork/boxlite', true), 'e2e-runner')
+  assert.notEqual(pr('fork/boxlite', true, 'other'), 'e2e-runner')
+  assert.equal(pr('fork/boxlite', true, 'e2e-local'), 'e2e-runner')
+  assert.equal(pr(repository, true), 'e2e-runner')
+  assert.equal(queue('push'), 'e2e-runner')
+  assert.equal(queue('workflow_dispatch'), 'e2e-runner')
+})
+
+test('E2E local requires a selected suite and a current PR revision before VM startup', () => {
+  const jobs = workflow('e2e-local.yml').jobs
+  const start = (event_name: string, outputs: object) => e2eExpression(jobs['start-runner'].if, {
+    github: { event_name }, needs: { 'should-run': { outputs: { run: 'true', ...outputs } } },
+  })
+  const revision = 'a'.repeat(40)
+  assert.equal(start('pull_request_target', { revision, integration: 'false', filestore: 'false' }), 'false')
+  assert.equal(start('pull_request_target', { filestore: 'true', revision: '' }), 'false')
+  assert.equal(start('pull_request_target', { filestore: 'true', revision }), 'true')
+  assert.equal(start('pull_request_target', { integration: 'true', revision }), 'true')
+  assert.equal(start('push', { integration: 'true' }), 'true')
+  assert.equal(start('workflow_dispatch', { filestore: 'true' }), 'true')
+})
+
 test('E2E local only starts for the still-approved PR revision', t => {
   const dir = mkdtempSync(join(tmpdir(), 'e2e-approval-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   const output = join(dir, 'output')
   const jobs = workflow('e2e-local.yml').jobs
   const gate = jobs['should-run']
-  const script = gate.steps.find((step: any) => step.id === 'check').run
+  const initial = gate.steps.find((step: any) => step.id === 'check')
   const repo = 'owner/boxlite'
   const sha = 'a'.repeat(40)
   const pr = {
@@ -324,7 +361,7 @@ test('E2E local only starts for the still-approved PR revision', t => {
     base: { ref: 'main', repo: { full_name: repo } },
     head: { sha, repo: { full_name: repo } },
   }
-  const check = (env = {}, response = {}) => {
+  const check = (env = {}, response = {}, script = initial.run) => {
     writeFileSync(output, '')
     const result = spawnSync('bash', ['-e', '-o', 'pipefail', '-c', `
       gh() {
@@ -362,7 +399,20 @@ test('E2E local only starts for the still-approved PR revision', t => {
   }
   const tests = jobs['e2e-tests']
   assert.equal(tests['cache-mode'], 'read')
-  assert.equal(gate.outputs.revision, '${{ steps.check.outputs.revision }}')
+  const recheck = gate.steps.find((step: any) => step.id === 'recheck')
+  assert.ok(gate.steps.indexOf(recheck) > gate.steps.findIndex((step: any) => step.id === 'paths'))
+  const shouldRecheck = (event_name: string, outcome: string) => e2eExpression(recheck.if, {
+    github: { event_name }, steps: { paths: { outcome } },
+  })
+  assert.equal(shouldRecheck('pull_request_target', 'success'), 'true')
+  assert.equal(shouldRecheck('pull_request_target', 'skipped'), 'false')
+  assert.equal(shouldRecheck('push', 'success'), 'false')
+  assert.equal(shouldRecheck('workflow_dispatch', 'skipped'), 'false')
+  assert.deepEqual(recheck.env, initial.env)
+  assert.deepEqual(check({}, { head: { ...pr.head, sha: 'b'.repeat(40) } }, recheck.run), skipped)
+  assert.deepEqual(check({}, { labels: [] }, recheck.run), skipped)
+  assert.deepEqual(check({}, {}, recheck.run), approved)
+  assert.equal(gate.outputs.revision, '${{ steps.recheck.outputs.revision }}')
   assert.equal(tests.steps.find((s: any) => s.id === 'checkout_pr').with.ref, '${{ needs.should-run.outputs.revision }}')
   assert.equal(tests.steps.find((s: any) => s.id === 'checkout').with.ref, '${{ github.sha }}')
 })

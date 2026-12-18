@@ -414,13 +414,17 @@ async def test_filestore_volume_shares_data_across_boxes(rt, filestore_instance)
             f"box2 must see box1's bytes through the shared volume: {out!r}"
         )
 
-        # A destroyed box's data stays reachable: destroy box1, box2 still
-        # reads what box1 wrote.
+        # Cleanup is throttled across tests. Let it run on both destroys.
+        if verify_reclaim:
+            assert os.environ["VOLUME_CLEANUP_INTERVAL"] == "10s"
+            await asyncio.sleep(10)
         await rt.remove(box1_id, force=True)
         leaked = await wait_until_unlisted(rt, [box1_id])
         assert not leaked, f"box1 was not destroyed before the readback: {leaked}"
         box1_id = None
         box1_name = None
+        if verify_reclaim:
+            assert _runner_mount_id() == mount_id, "first cleanup lost box2's live mount"
         out = await _exec_ok(box2, f"cat {GUEST_PATH}/shared.txt")
         assert out.strip() == payload, f"data must survive box1's destroy: {out!r}"
         status, body = request_json("DELETE", _volumes_path(f"/{volume_id}"))
@@ -430,10 +434,7 @@ async def test_filestore_volume_shares_data_across_boxes(rt, filestore_instance)
         )
         assert out.strip() == payload + "more"
         if verify_reclaim:
-            # Cleanup runs on destroy, not on a timer. Let the throttle expire first.
-            assert os.environ["VOLUME_CLEANUP_INTERVAL"] == "10s"
             await asyncio.sleep(10)
-            assert _runner_mount_id() == mount_id, "mount lost while box2 was live"
             await rt.remove(box2_id, force=True)
             assert not await wait_until_unlisted(rt, [box2_id])
             box2_id = box2_name = None

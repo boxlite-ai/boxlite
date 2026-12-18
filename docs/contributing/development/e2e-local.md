@@ -11,8 +11,9 @@ real microVMs through libkrun — only run on hardware that allows nested virtua
 workflow selects one of two **persistent** VMs: it starts the primary in `us-east5-a`,
 or falls back to `us-east4-a` after the first rejected primary start. The selected
 VM runs tests and is **stopped** (never deleted), preserving its build and image caches.
-One e2e run selects from the pool at a time; newer runs queue behind the active run,
-and GitHub keeps only the newest pending run.
+One e2e run selects from the pool at a time. GitHub keeps only the newest
+pending run in the VM queue. Unlabeled PRs and fork pushes awaiting fresh
+approval use a separate group so they cannot replace an approved run.
 
 ## How it runs
 
@@ -66,9 +67,10 @@ cases with no skips. The mixed-backend case mounts local RustFS through FUSE,
 not an AWS bucket. Each persistent VM reuses its installed `mount-s3` client.
 Only a VM missing the client downloads and verifies the pinned package.
 Only this step enables real Runner volume cleanup with a 10-second interval.
-The sharing case checks a single hard NFSv4.1 mount and a `0777` data directory,
-waits out that interval, then checks that destroying the last Box releases the
-mount before teardown. If stack shutdown, mount inspection or unmount fails,
+The sharing case checks a single hard NFSv4.1 mount and a `0777` data directory.
+It waits out the interval before each destroy, checks that the same mount survives
+the first destroy, then checks that the last destroy releases it before teardown.
+If stack shutdown, mount inspection or unmount fails,
 teardown retains the CI export. Failure uploads use only nextest and run logs;
 disk cleanup excludes Filestore and object-storage mount roots.
 Manual dispatch defaults to the original `integration` suite.
@@ -107,9 +109,10 @@ debugging. Each VM keeps its own caches, so the first backup run has a cold buil
   A change to this workflow therefore affects pull requests only after it merges. Same-repo
   PRs re-run on every push while labeled; a fork PR runs only the head commit that was
   labeled — after new pushes, remove and re-add the label to approve the new code.
-  Before starting a VM, the gate checks the current PR against the triggering event
-  with one read-only GitHub request. A closed PR, removed label, changed repository,
-  base branch or head commit skips the queued run. API errors fail the gate. Tests
+  The gate checks the current PR against the event before and after selecting
+  suites, using one read-only GitHub request per check. A closed PR, removed label,
+  changed repository, base branch or head commit skips the queued run. API errors
+  fail the gate. A VM starts only if at least one suite was selected. Tests
   check out the verified commit and can read but not write GitHub Actions caches.
   This restriction does not change the VM's local build caches.
 - Manual `workflow_dispatch`, with an optional `debug` input that opens an SSH session if the
