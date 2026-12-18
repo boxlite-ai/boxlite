@@ -176,12 +176,12 @@ it('keeps reporting off when a fresh denial arrives during a failed withdrawal',
 
   expect(http.post).toHaveBeenCalledTimes(1)
 })
-it('reports by default and points the welcome notice at the off switch', async () => {
+it('reports by default and says in the welcome notice where to turn it off', async () => {
   await mount()
   expect(queryByRole(host, 'checkbox')).toBeNull()
-  const settings = getByRole<HTMLAnchorElement>(host, 'link', { name: 'Organization settings' })
-  expect(settings.closest('p')?.textContent).toContain('You can turn this off in Organization settings')
-  expect(settings.getAttribute('href')).toBe('/dashboard/settings?tab=settings')
+  expect(host.textContent).toContain(
+    'We share usage data with PostHog to improve BoxLite. You can turn this off in Settings.',
+  )
   expect(getByRole(host, 'switch', { name: 'Product analytics' }).getAttribute('aria-checked')).toBe('true')
   expect(http.put).not.toHaveBeenCalled()
   expect(http.post.mock.calls.map(([, event]) => event.event)).toEqual(['$pageview'])

@@ -202,9 +202,7 @@ identity and organization. Browser storage never decides the entry page.
 
 ### Product analytics preferences
 
-Product analytics is on by default. The first-visit welcome dialog has no checkbox. Beside the Terms of Service and Privacy Policy notice, it says that BoxLite shares Console usage, recordings and error reports with PostHog.
-
-The notice links to the settings page where the person can turn this off. Recordings are masked.
+Product analytics is on by default. The first-visit welcome dialog has no checkbox. Beside the Terms of Service and Privacy Policy notice, it says that BoxLite shares usage data with PostHog and that Settings can turn this off.
 
 Open **Org → Management → Settings → Privacy Preferences** at `/dashboard/settings?tab=settings` to turn **Product analytics** off or back on. Each choice covers the signed-in account and organizations it created. A creator who turns it off stops collection for every member of those organizations.
 
@@ -222,7 +220,7 @@ See the [Settings switch](review-assets/product-analytics/settings.png).
 
 The same choice covers masked session recordings and unhandled browser errors. The notice is version 3. A choice saved under an earlier notice still applies: a saved refusal stays off and a saved grant stays on.
 
-Recording starts once the API reports collection on for the member and the organization creator. The Console then loads the bundled posthog-js recorder and error capture and routes every posthog-js request, flags included, through the API relay at `/api/analytics/organizations/<id>/posthog/`. The relay checks membership and both grants before forwarding (see the [API relay](../api/README.md#console-recordings-relay)).
+Recording starts once the API reports collection on for the member and the organization creator. The Console then loads the bundled posthog-js recorder and error capture and routes every posthog-js request, flags included, through the API relay at `/api/analytics/organizations/<id>/posthog/`. The relay checks membership and both choices before forwarding (see the [API relay](../api/README.md#console-recordings-relay)).
 
 A recording keeps page layout and element attributes:
 

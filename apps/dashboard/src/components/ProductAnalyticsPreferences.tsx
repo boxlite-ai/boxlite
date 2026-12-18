@@ -10,7 +10,6 @@ import { useConsoleRecording } from '@/hooks/useConsoleRecording'
 import { clearSignupSource, takeSignupSource } from '@/lib/signup-attribution'
 import { Button } from '@/components/ui/button'
 import { Switch } from '@/components/ui/switch'
-import { RoutePath } from '@/enums/RoutePath'
 import { analyticsNoticeVersion, type AnalyticsPreference } from '../../../shared/console-analytics'
 
 type ConsolePreference = AnalyticsPreference & { enabledFrom: string | null }
@@ -139,22 +138,12 @@ function AccountPreference({
   )
 }
 
-/** Product analytics is on by default; the welcome dialog only says where to turn it off. */
+/** Product analytics is on by default; the welcome dialog says it can be turned off in Settings. */
 export function WelcomeAnalyticsNotice() {
   if (!useContext(Preferences)) return null
   return (
     <p data-analytics-preferences className="mt-3 text-meta leading-relaxed text-muted-foreground">
-      BoxLite shares Console usage, masked session recordings and error reports with PostHog to improve the product. You
-      can turn this off in{' '}
-      <a
-        href={`${RoutePath.SETTINGS}?tab=settings`}
-        target="_blank"
-        rel="noopener noreferrer"
-        className="text-foreground underline underline-offset-4"
-      >
-        Organization settings
-      </a>
-      .
+      We share usage data with PostHog to improve BoxLite. You can turn this off in Settings.
     </p>
   )
 }
