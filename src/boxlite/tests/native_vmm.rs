@@ -880,24 +880,19 @@ async fn memory_resize_enforces_address_space_limit_during_growth() {
             memory_mib: Some(target),
             ..Default::default()
         };
-        let grown = bx.resize(request(768)).await.unwrap().memory.unwrap();
-        assert_eq!(grown.completed_mib, 768);
-        assert_eq!(grown.pending_mib, None);
+        let grown = bx.resize(request(768)).await.unwrap();
+        assert_eq!(grown.memory_mib, Some(768));
+        assert_eq!(grown.pending_memory_mib, None);
 
         let error = bx.resize(request(4608)).await.unwrap_err();
         assert!(
             matches!(&error, BoxliteError::Engine(message) if message.contains("is incomplete")),
             "unexpected resize error: {error}"
         );
-        let progress = bx
-            .resize(ResizeOptions::default())
-            .await
-            .unwrap()
-            .memory
-            .unwrap();
-        assert_eq!(progress.requested_mib, 4608);
-        assert_eq!(progress.completed_mib, 768);
-        assert_eq!(progress.pending_mib, Some(4608));
+        let progress = bx.resize(ResizeOptions::default()).await.unwrap();
+        assert_eq!(progress.requested_memory_mib, Some(4608));
+        assert_eq!(progress.memory_mib, Some(768));
+        assert_eq!(progress.pending_memory_mib, Some(4608));
         assert!(mapped_hotplug_mib(&home, &bx).await < 4096);
 
         bx.stop().await.unwrap();
@@ -943,10 +938,8 @@ async fn memory_resize_preserves_runtime_mounts_across_restart() {
                 ..Default::default()
             })
             .await
-            .expect("resize must retain its baseline through the startup state write")
-            .memory
-            .unwrap();
-        assert_eq!(grown.completed_mib, 1024);
+            .expect("resize must retain its baseline through the startup state write");
+        assert_eq!(grown.memory_mib, Some(1024));
 
         let mount = bx
             .mount()
@@ -968,14 +961,9 @@ async fn memory_resize_preserves_runtime_mounts_across_restart() {
         bx.stop().await.unwrap();
         let restarted = runtime.get(&id).await.unwrap().unwrap();
         restarted.start().await.unwrap();
-        let restored = restarted
-            .resize(ResizeOptions::default())
-            .await
-            .unwrap()
-            .memory
-            .unwrap();
-        assert_eq!(restored.completed_mib, 1024);
-        assert_eq!(restored.plugged_hotplug_mib, 512);
+        let restored = restarted.resize(ResizeOptions::default()).await.unwrap();
+        assert_eq!(restored.memory_mib, Some(1024));
+        assert_eq!(restored.plugged_hotplug_memory_mib, Some(512));
         assert_eq!(
             shell_output(&restarted, "cat /resize-mount/probe").await,
             "mounted"
@@ -1043,12 +1031,12 @@ async fn exercise_native_memory_resize(
         workload_limit
     );
     let initial_guest_bytes = guest_managed_bytes(&bx).await;
-    let grown = bx.resize(request(1024)).await.unwrap().memory.unwrap();
+    let grown = bx.resize(request(1024)).await.unwrap();
     assert_eq!(
         guest_managed_bytes(&bx).await - initial_guest_bytes,
         512 << 20
     );
-    assert_eq!(grown.completed_mib, 1024);
+    assert_eq!(grown.memory_mib, Some(1024));
     assert_eq!(
         shell_output(&bx, read_workload_limit).await.trim(),
         workload_limit
@@ -1107,10 +1095,10 @@ assert os.read(reader, page)[0] == ord('x')
     }
     let incomplete = result.unwrap_err();
     assert!(incomplete.to_string().contains("incomplete"));
-    let busy = bx.resize(query).await.unwrap().memory.unwrap();
-    assert_eq!(busy.requested_mib, 512);
-    assert_eq!(busy.completed_mib, 1024);
-    assert!(busy.plugged_hotplug_mib > 0);
+    let busy = bx.resize(query).await.unwrap();
+    assert_eq!(busy.requested_memory_mib, Some(512));
+    assert_eq!(busy.memory_mib, Some(1024));
+    assert!(busy.plugged_hotplug_memory_mib.unwrap_or(0) > 0);
 
     let box_id = bx.id().to_string();
     let workload_id = workload.id().to_string();
@@ -1122,10 +1110,10 @@ assert os.read(reader, page)[0] == ord('x')
 
     let runtime = native_runtime(home);
     let bx = runtime.get(&box_id).await.unwrap().unwrap();
-    let progress = bx.resize(query).await.unwrap().memory.unwrap();
+    let progress = bx.resize(query).await.unwrap();
     assert_eq!(std::fs::read(&pid_file).unwrap(), shim);
-    assert_eq!(progress.pending_mib, Some(512));
-    assert_eq!(progress.completed_mib, 1024);
+    assert_eq!(progress.pending_memory_mib, Some(512));
+    assert_eq!(progress.memory_mib, Some(1024));
     assert!(matches!(
         bx.resize(request(768)).await,
         Err(BoxliteError::InvalidState(_))
@@ -1149,7 +1137,7 @@ assert os.read(reader, page)[0] == ord('x')
     let shrunk = tokio::time::timeout(Duration::from_secs(240), async {
         loop {
             match bx.resize(request(512)).await {
-                Ok(resources) => break resources.memory.unwrap(),
+                Ok(resources) => break resources,
                 Err(BoxliteError::Engine(message)) if message.contains("is incomplete") => {}
                 Err(error) => panic!("retrying the memory shrink failed: {error}"),
             }
@@ -1163,7 +1151,7 @@ assert os.read(reader, page)[0] == ord('x')
             bx.resize(query).await
         ),
     };
-    assert_eq!(shrunk.completed_mib, 512);
+    assert_eq!(shrunk.memory_mib, Some(512));
     assert_eq!(guest_managed_bytes(&bx).await, initial_guest_bytes);
     assert_eq!(mapped_hotplug_mib(home, &bx).await, 0);
     shell_output(&bx, "touch /tmp/io-finish").await;
@@ -1178,9 +1166,9 @@ assert os.read(reader, page)[0] == ord('x')
     bx.stop().await.unwrap();
     let restarted = runtime.get(&box_id).await.unwrap().unwrap();
     restarted.start().await.unwrap();
-    let restored = restarted.resize(query).await.unwrap().memory.unwrap();
-    assert_eq!(restored.completed_mib, 768);
-    assert_eq!(restored.plugged_hotplug_mib, 256);
+    let restored = restarted.resize(query).await.unwrap();
+    assert_eq!(restored.memory_mib, Some(768));
+    assert_eq!(restored.plugged_hotplug_memory_mib, Some(256));
     restarted.stop().await.unwrap();
     runtime.remove(&box_id, true).await.unwrap();
 }

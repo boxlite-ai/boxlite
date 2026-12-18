@@ -8,7 +8,7 @@ use boxlite_shared::{BoxliteError, BoxliteResult};
 use super::BoxManager;
 use super::box_impl::BoxImpl;
 use super::config::BoxConfig;
-use super::state::{BoxMemoryResources, MemoryResizeState};
+use super::state::{BoxResources, MemoryResizeState};
 use crate::portal::GuestSession;
 use crate::runtime::constants::vm_defaults::DEFAULT_MEMORY_MIB;
 use crate::runtime::layout::BoxFilesystemLayout;
@@ -27,13 +27,11 @@ struct MemorySample {
 }
 
 impl MemorySample {
-    fn resources(self, state: MemoryResizeState) -> BoxMemoryResources {
-        BoxMemoryResources {
-            requested_mib: self.requested_mib,
-            plugged_hotplug_mib: self.plugged_hotplug_mib,
-            completed_mib: state.completed_mib,
-            pending_mib: state.pending_mib,
-        }
+    fn populate(self, state: MemoryResizeState, resources: &mut BoxResources) {
+        resources.memory_mib = Some(state.completed_mib);
+        resources.requested_memory_mib = Some(self.requested_mib);
+        resources.plugged_hotplug_memory_mib = Some(self.plugged_hotplug_mib);
+        resources.pending_memory_mib = state.pending_mib;
     }
 }
 
@@ -133,7 +131,7 @@ impl<'a> MemoryResize<'a> {
         &self,
         mut state: MemoryResizeState,
         target_mib: u32,
-    ) -> BoxliteResult<BoxMemoryResources> {
+    ) -> BoxliteResult<(MemorySample, MemoryResizeState)> {
         let added = self.added_mib(target_mib)?;
         let mut observed = self.observe().await?;
         if let Some(pending) = state.pending_mib
@@ -163,7 +161,7 @@ impl<'a> MemoryResize<'a> {
             }
             observed = self.observe().await?;
         }
-        Ok(observed.resources(state))
+        Ok((observed, state))
     }
 
     async fn publish_target(&self, added: u32) -> BoxliteResult<()> {
@@ -248,7 +246,8 @@ impl BoxImpl {
         &self,
         guest: &GuestSession,
         target: Option<u32>,
-    ) -> BoxliteResult<Option<BoxMemoryResources>> {
+        resources: &mut BoxResources,
+    ) -> BoxliteResult<()> {
         let Some(resize) =
             MemoryResize::new(&self.runtime.box_manager, &self.config, &self.layout, guest)
         else {
@@ -257,7 +256,7 @@ impl BoxImpl {
                     "online memory resize requires max_memory_mib".into(),
                 ))
             } else {
-                Ok(None)
+                Ok(())
             };
         };
         if let Some(target) = target {
@@ -274,15 +273,18 @@ impl BoxImpl {
                     "missing memory baseline for the live shim; restart the Box".into(),
                 )
             })?;
-        let result = match target {
+        let (observed, state) = match target {
             Some(target) => tokio::time::timeout(RESIZE_TIMEOUT, resize.apply(state, target))
                 .await
-                .map_err(|_| incomplete(target))?,
-            None => tokio::time::timeout(RESIZE_TIMEOUT, resize.observe())
-                .await
-                .map_err(|_| BoxliteError::Engine("memory status query timed out".into()))?
-                .map(|observed| observed.resources(state)),
+                .map_err(|_| incomplete(target))??,
+            None => {
+                let observed = tokio::time::timeout(RESIZE_TIMEOUT, resize.observe())
+                    .await
+                    .map_err(|_| BoxliteError::Engine("memory status query timed out".into()))??;
+                (observed, state)
+            }
         };
-        result.map(Some)
+        observed.populate(state, resources);
+        Ok(())
     }
 }

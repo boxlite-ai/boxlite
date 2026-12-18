@@ -45,10 +45,7 @@ impl ResizeOptions {
                 current.disk_size_gb
             )));
         }
-        Ok(BoxResources {
-            disk_size_gb,
-            memory: None,
-        })
+        Ok(BoxResources::disk_only(disk_size_gb))
     }
 }
 
@@ -85,8 +82,7 @@ impl super::box_impl::BoxImpl {
         let live = self.existing_live_state_locked().await?;
         let mut current = BoxResources::from_disk(&self.layout.disk_path())?;
         if options.disk_size_gb.is_none() {
-            current.memory = self
-                .resize_memory(&live.guest_session, options.memory_mib)
+            self.resize_memory(&live.guest_session, options.memory_mib, &mut current)
                 .await?;
             return Ok(current);
         }
@@ -143,10 +139,33 @@ mod tests {
 
     #[test]
     fn resize_disk_targets_and_wire_contract() {
-        let current = BoxResources {
+        let current = BoxResources::disk_only(10);
+        assert_eq!(
+            serde_json::to_value(current).unwrap(),
+            serde_json::json!({"disk_size_gb": 10})
+        );
+        let with_memory = BoxResources {
             disk_size_gb: 10,
-            memory: None,
+            memory_mib: Some(512),
+            requested_memory_mib: Some(1024),
+            plugged_hotplug_memory_mib: Some(256),
+            pending_memory_mib: Some(1024),
         };
+        let encoded = serde_json::to_value(with_memory).unwrap();
+        assert_eq!(
+            encoded,
+            serde_json::json!({
+                "disk_size_gb": 10,
+                "memory_mib": 512,
+                "requested_memory_mib": 1024,
+                "plugged_hotplug_memory_mib": 256,
+                "pending_memory_mib": 1024,
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<BoxResources>(encoded).unwrap(),
+            with_memory
+        );
         assert_eq!(ResizeOptions::default().target(current).unwrap(), current);
         assert_eq!(
             serde_json::to_value(ResizeOptions::default()).unwrap(),
@@ -172,10 +191,7 @@ mod tests {
                 disk_size_gb: Some(1),
                 ..ResizeOptions::default()
             }
-            .target(BoxResources {
-                disk_size_gb: 1,
-                memory: None
-            })
+            .target(BoxResources::disk_only(1))
             .unwrap()
             .disk_size_gb,
             1

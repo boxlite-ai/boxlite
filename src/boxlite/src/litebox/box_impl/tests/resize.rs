@@ -780,7 +780,10 @@ async fn resize_retries_after_mismatched_device_reply() {
         grown,
         crate::BoxResources {
             disk_size_gb: 20,
-            memory: None
+            memory_mib: None,
+            requested_memory_mib: None,
+            plugged_hotplug_memory_mib: None,
+            pending_memory_mib: None,
         }
     );
     assert_eq!(fixture.completed_disk_size_gb(), Some(20));
@@ -841,7 +844,10 @@ async fn resize_reports_partial_completion_after_database_failure_and_retries() 
         grown,
         crate::BoxResources {
             disk_size_gb: 20,
-            memory: None
+            memory_mib: None,
+            requested_memory_mib: None,
+            plugged_hotplug_memory_mib: None,
+            pending_memory_mib: None,
         }
     );
     assert_eq!(fixture.completed_disk_size_gb(), Some(20));
@@ -1022,28 +1028,20 @@ async fn memory_resize_retries_without_double_publishing_and_rejects_unconverged
         .bx
         .resize(crate::ResizeOptions::default())
         .await
-        .unwrap()
-        .memory
         .unwrap();
     assert_eq!(
         serde_json::to_value(state).unwrap(),
         serde_json::json!({
-            "requested_mib": BOOT_MEMORY,
-            "plugged_hotplug_mib": 0,
-            "completed_mib": BOOT_MEMORY,
-            "pending_mib": 1024,
+            "disk_size_gb": 10,
+            "memory_mib": BOOT_MEMORY,
+            "requested_memory_mib": BOOT_MEMORY,
+            "plugged_hotplug_memory_mib": 0,
+            "pending_memory_mib": 1024,
         })
     );
     assert_eq!(
-        fixture
-            .bx
-            .resize(grow)
-            .await
-            .unwrap()
-            .memory
-            .unwrap()
-            .completed_mib,
-        1024
+        fixture.bx.resize(grow).await.unwrap().memory_mib,
+        Some(1024)
     );
     assert_eq!(memory.set_calls.load(Ordering::SeqCst), 2);
 
@@ -1100,18 +1098,16 @@ async fn memory_resize_retries_without_double_publishing_and_rejects_unconverged
         .bx
         .resize(crate::ResizeOptions::default())
         .await
-        .unwrap()
-        .memory
         .unwrap();
-    assert_eq!(progress.pending_mib, Some(768));
-    assert_eq!(progress.completed_mib, 1024);
+    assert_eq!(progress.pending_memory_mib, Some(768));
+    assert_eq!(progress.memory_mib, Some(1024));
     manager
         .db()
         .conn()
         .execute_batch("DROP TRIGGER refuse_completion")
         .unwrap();
-    let shrunk = fixture.bx.resize(shrink).await.unwrap().memory.unwrap();
-    assert_eq!(shrunk.completed_mib, 768);
+    let shrunk = fixture.bx.resize(shrink).await.unwrap();
+    assert_eq!(shrunk.memory_mib, Some(768));
     let ControlReply::Memory(vmm) =
         vmm_socket::memory_control(&fixture.inner.layout.sockets().vmm_sock(), None)
             .await
@@ -1159,22 +1155,14 @@ async fn memory_resize_accepts_aligned_endpoints_and_rejects_invalid_targets() {
         .bx
         .resize(crate::ResizeOptions::default())
         .await
-        .unwrap()
-        .memory
         .unwrap();
-    assert_eq!(state.pending_mib, None);
-    assert_eq!(state.completed_mib, BOOT_MEMORY);
+    assert_eq!(state.pending_memory_mib, None);
+    assert_eq!(state.memory_mib, Some(BOOT_MEMORY));
 
     for (target, calls) in [(MAX_MEMORY, 1), (BOOT_MEMORY, 2)] {
-        let state = fixture
-            .bx
-            .resize(request(target))
-            .await
-            .unwrap()
-            .memory
-            .unwrap();
-        assert_eq!(state.completed_mib, target);
-        assert_eq!(state.plugged_hotplug_mib, target - BOOT_MEMORY);
+        let state = fixture.bx.resize(request(target)).await.unwrap();
+        assert_eq!(state.memory_mib, Some(target));
+        assert_eq!(state.plugged_hotplug_memory_mib, Some(target - BOOT_MEMORY));
         assert_eq!(memory.set_calls.load(Ordering::SeqCst), calls);
     }
 }
@@ -1248,15 +1236,8 @@ async fn memory_resize_returns_before_a_contended_write_can_publish_a_target() {
     assert!(matches!(result, Err(BoxliteError::Database(_))));
     assert_eq!(memory.set_calls.load(Ordering::SeqCst), 0);
     assert_eq!(
-        fixture
-            .bx
-            .resize(request)
-            .await
-            .unwrap()
-            .memory
-            .unwrap()
-            .completed_mib,
-        1024
+        fixture.bx.resize(request).await.unwrap().memory_mib,
+        Some(1024)
     );
 }
 
@@ -1291,7 +1272,10 @@ async fn memory_resize_validates_before_control_and_disk_only_skips_telemetry() 
         .await
         .unwrap();
     assert_eq!(disk.disk_size_gb, 20);
-    assert!(disk.memory.is_none());
+    assert!(disk.memory_mib.is_none());
+    assert!(disk.requested_memory_mib.is_none());
+    assert!(disk.plugged_hotplug_memory_mib.is_none());
+    assert!(disk.pending_memory_mib.is_none());
 }
 
 #[tokio::test]
@@ -1319,10 +1303,8 @@ async fn memory_resize_reclaims_retained_empty_slot_when_target_already_requeste
     let res = tokio::time::timeout(Duration::from_secs(2), fixture.bx.resize(grow))
         .await
         .expect("resize should not stall waiting on retained_empty_mib")
-        .unwrap()
-        .memory
         .unwrap();
-    assert_eq!(res.completed_mib, 1024);
+    assert_eq!(res.memory_mib, Some(1024));
     assert_eq!(memory.set_calls.load(Ordering::SeqCst), 1);
 }
 
@@ -1343,10 +1325,8 @@ async fn memory_resize_polls_and_reclaims_retained_empty_slot_after_transient_fa
     let res = tokio::time::timeout(Duration::from_secs(2), fixture.bx.resize(grow))
         .await
         .expect("resize should retry SetTarget during polling to reclaim retained_empty_mib")
-        .unwrap()
-        .memory
         .unwrap();
-    assert_eq!(res.completed_mib, 1024);
+    assert_eq!(res.memory_mib, Some(1024));
     assert_eq!(memory.set_calls.load(Ordering::SeqCst), 2);
 }
 
@@ -1479,9 +1459,7 @@ async fn memory_resize_handles_unexpected_vmm_replies_and_converged_pending_targ
             ..Default::default()
         })
         .await
-        .unwrap()
-        .memory
         .unwrap();
-    assert_eq!(res.completed_mib, 768);
-    assert_eq!(res.pending_mib, None);
+    assert_eq!(res.memory_mib, Some(768));
+    assert_eq!(res.pending_memory_mib, None);
 }
