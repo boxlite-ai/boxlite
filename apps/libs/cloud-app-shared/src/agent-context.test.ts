@@ -226,7 +226,7 @@ test('a Box near its memory limit names the hungriest service and the next size;
   )
   assert.equal(f[0]!.title, 'the Box is nearly out of memory: 100.0 MB free of 2.00 GB; web uses 1.46 GB')
   assert.match(f[0]!.fix, /size = "medium"` under \[runtime\]/)
-  assert.equal(f[1]!.title, 'the Box disk is nearly full: 512.0 MB free of 10.00 GB')
+  assert.equal(f[1]!.title, 'the Box disk is nearly full: 512.0 MiB free of 10.00 GiB')
 
   // At the largest size there is no bigger Box to suggest; with room to spare, nothing is said.
   c.runtime = { image: 'node', size: 'large', build: [] }

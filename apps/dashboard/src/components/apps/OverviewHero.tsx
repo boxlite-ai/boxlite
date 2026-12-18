@@ -11,6 +11,7 @@ import { AppImage } from '@/lib/apps/download'
 import { handleApiError } from '@/lib/error-handling'
 import { useQueryClient } from '@tanstack/react-query'
 import { actorName, capitalize, formatBytes, relTime, STATUS } from '@/lib/apps/format'
+import { formatBytes as formatDiskBytes } from '@/lib/format'
 import { useOpenApp } from '@/lib/apps/open'
 import type { AppDetail, AppRelease, AppTab, BoxUsage } from '@/lib/apps/types'
 import { cn } from '@/lib/utils'
@@ -156,14 +157,14 @@ export function LiveCard({
 const LOW_FREE_SHARE = 0.1
 
 /** `412 MB of 2.0 GB used`, red when less than a tenth is left. */
-function usageRow(label: string, total: number, free: number, title: string) {
+function usageRow(label: string, total: number, free: number, title: string, format = formatBytes) {
   const low = total > 0 && free < total * LOW_FREE_SHARE
   return {
     label,
     title,
     value: (
       <span className={cn(low && 'text-destructive')}>
-        {formatBytes(total - free)} of {formatBytes(total)} used
+        {format(total - free)} of {format(total)} used
       </span>
     ),
   }
@@ -183,6 +184,7 @@ function usageRows(usage: BoxUsage | null | undefined) {
       usage.diskTotalBytes,
       usage.diskFreeBytes,
       'The Box disk: the app, its volumes and recent versions',
+      formatDiskBytes,
     ),
   ]
 }

@@ -18,7 +18,7 @@ import { CONSOLE_AUDIT_EVENTS, type ConsoleAuditTarget } from '../../../shared/a
 const DETAIL_LABELS: Record<string, string> = {
   cpus: 'CPUs',
   memory_mib: 'Memory (MiB)',
-  disk_size_gb: 'Disk (GB)',
+  disk_size_gb: 'Disk (GiB)',
   auto_stop: 'Auto-stop (s)',
   auto_delete: 'Auto-delete (s)',
   env: 'Environment variables',

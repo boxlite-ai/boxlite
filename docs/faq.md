@@ -187,7 +187,7 @@ boxlite.BoxOptions()  # The box and its disk are removed when it stops
 **Kept after stop:**
 ```python
 boxlite.BoxOptions(
-    disk_size_gb=10,  # 10 GB QCOW2 disk
+    disk_size_gb=10,  # 10 GiB QCOW2 disk
     auto_delete=0,    # keep the box after stop
 )
 
@@ -383,7 +383,7 @@ async def run_100_boxes():
 - Limited by host RAM
 
 **Disk:**
-- Range: 1 GB to 1 TB
+- Range: 1 GiB to 1 TiB
 - Limited by host storage
 
 **CPUs:**

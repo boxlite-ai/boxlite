@@ -5,7 +5,7 @@
  */
 
 import { BadRequestException } from '@nestjs/common'
-import { assertWithinPerBoxLimits } from './per-box-limits'
+import { assertWithinKernelLimits, assertWithinPerBoxLimits } from './per-box-limits'
 
 const limits = { maxCpuPerBox: 4, maxMemoryPerBox: 8, maxDiskPerBox: 20 }
 
@@ -19,8 +19,8 @@ describe('assertWithinPerBoxLimits', () => {
     [999, 8, 20, /cpu 999 .*limit of 16/],
     [8, 8, 20, /cpu 8 exceeds the per-box limit of 4/],
     [4, 8_192_000_000, 20, /memory .*limit of 8GB/],
-    [4, 8, 9999, /disk .*limit of 20GB/],
-  ] as const)('identifies the exceeded limit for %s CPUs, %s GB memory, %s GB disk', (cpu, memory, disk, reason) => {
+    [4, 8, 9999, /disk .*limit of 20GiB/],
+  ] as const)('identifies the exceeded limit for %s CPUs, %s GB memory, %s GiB disk', (cpu, memory, disk, reason) => {
     expect(() => assertWithinPerBoxLimits(cpu, memory, disk, limits)).toThrow(
       expect.objectContaining({ status: 400, message: expect.stringMatching(reason) }),
     )
@@ -42,4 +42,9 @@ describe('assertWithinPerBoxLimits', () => {
     expect(() => assertWithinPerBoxLimits(17, 1, 1, generous)).toThrow(/cpu 17 .*limit of 16/)
     expect(() => assertWithinPerBoxLimits(24, 1, 1, unset)).toThrow(BadRequestException)
   })
+})
+
+it('reports the platform disk limit in GiB', () => {
+  expect(() => assertWithinKernelLimits(1, 1, 100)).not.toThrow()
+  expect(() => assertWithinKernelLimits(1, 1, 101)).toThrow(/disk 101GiB exceeds the platform limit of 100GiB/)
 })

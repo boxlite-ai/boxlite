@@ -188,7 +188,7 @@ pub struct JsBoxOptions {
     /// Memory limit in MiB (default: 512)
     pub memory_mib: Option<u32>,
 
-    /// Disk size in GB for container rootfs (sparse, grows as needed)
+    /// Disk size in GiB for container rootfs (sparse, grows as needed)
     pub disk_size_gb: Option<f64>,
 
     /// Working directory inside container (default: /root)
