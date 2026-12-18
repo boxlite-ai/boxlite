@@ -1125,10 +1125,25 @@ and the shim controller:
   rather than silently proceeding.
 - **Per-box checkpoint staging layout and path derivation:** `BoxFilesystemLayout::checkpoint_dir()`
   and `checkpoint_dir_for()` (`src/boxlite/src/runtime/layout.rs`) define the
-  per-box `checkpoint/` staging directory. `vmm::checkpoint::resolve_vmm_paths()`
-  derives `VmmRuntimePaths` (`vmm_socket_path`, `box_tmp_dir`,
-  `container_disk_path` from `vda`, and `guest_rootfs_path` from `vdb` with
-  fallback to `Strategy::Disk`) from an `InstanceSpec`.
+  per-box `checkpoint/` staging directory, while `BoxFilesystemLayout::prepare()`
+  enforces `0o700` permissions on `box/tmp`. `vmm::checkpoint::resolve_vmm_paths()`
+  derives the control socket and per-box tmp directory, and
+  `vmm::checkpoint::vmstate_capture_path()` resolves the fixed single-slot
+  capture path `{box_tmp_dir}/vmstate`. The Runtime owns box-level
+  lifecycle orchestration, the launch disk set, and the
+  [archive transaction](../../../concepts/storage.md).
+- **Backend-owned pause/save/resume and stateless atomic capture:** Each VMM
+  backend (`libkrun` checkpoint runtime and Native `VmControl::Lifecycle`) owns
+  its own pause/save/resume state machine, concurrency exclusion, and terminal
+  shutdown signaling, driven synchronously by the single-threaded `vmm-control`
+  control plane (`FnMut + Send + 'static`). The shim layer keeps no separate VM
+  state machine; instead, `vmm::checkpoint::capture_vmstate()` provides a
+  stateless atomic capture helper that validates `box/tmp` via
+  `O_NOFOLLOW | O_DIRECTORY` (owned by the current effective UID, no `0o022`
+  write bits), rejects symlinked target or temporary paths, sets `SIGXFSZ` to
+  `SIG_IGN` so file-size limits surface as write errors, writes to
+  `{box_tmp_dir}/.vmstate.tmp`, atomically renames it to
+  `{box_tmp_dir}/vmstate`, and removes the temporary file on failure.
 - **`InstanceSpec.checkpoint_restore` and shim RO forwarding:**
   `InstanceSpec.checkpoint_restore: Option<PathBuf>` (`#[serde(default)]`)
   carries an optional saved vmstate file path from the host launcher into

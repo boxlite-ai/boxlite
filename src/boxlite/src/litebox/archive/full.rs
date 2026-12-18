@@ -14,7 +14,7 @@ pub(crate) const MAX_SUPPORTED_FULL_VERSION: u32 = FullCheckpointManifest::FORMA
 
 /// VM state filename inside full checkpoint archives and `box_home/checkpoint/`.
 #[allow(dead_code, reason = "used by checkpoint import/export PRs")]
-pub(crate) const VMSTATE_FILENAME: &str = "vmstate.krun";
+pub(crate) const VMSTATE_FILENAME: &str = "vmstate";
 
 /// Guest rootfs disk filename inside full checkpoint archives and `box_home/checkpoint/`.
 #[allow(dead_code, reason = "used by checkpoint import/export PRs")]
@@ -31,9 +31,9 @@ pub struct MemoryCheckpointMetadata {
     pub platform: String,
     /// Container ID associated with the saved guest state.
     pub container_id: String,
-    /// Canonical sparse SHA-256 checksum of `vmstate.krun` (`sparse-sha256:<hex>`).
+    /// Canonical sparse SHA-256 checksum of `vmstate` (`sparse-sha256:<hex>`).
     pub vmstate_checksum: String,
-    /// Size of `vmstate.krun` in bytes.
+    /// Size of `vmstate` in bytes.
     pub vmstate_size_bytes: u64,
     /// SHA-256 checksum of `guest-rootfs.ext4`.
     pub guest_rootfs_checksum: String,
