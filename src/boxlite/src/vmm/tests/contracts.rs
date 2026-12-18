@@ -286,7 +286,104 @@ async fn check_reconnected_stop(natural_exit: bool) {
 }
 
 #[tokio::test]
-async fn synchronous_stop_reaches_control_before_reaping_the_launcher() {
+async fn only_runtime_recovery_accepts_an_original_pid_only_record() {
+    let (_dir, id, layout) = test_layout();
+    let pid = std::process::id();
+    std::fs::write(layout.pid_file_path(), pid.to_string()).unwrap();
+    let identity = VmIdentity {
+        box_id: id,
+        layout: layout.clone(),
+        engine: VmmKind::Native,
+        process: PidRecord {
+            pid,
+            start_time: None,
+        },
+    };
+    assert!(VmHandle::reconnect(identity.clone()).await.is_err());
+    let vm = VmHandle::attach(identity).unwrap();
+    assert!(vm.is_running());
+    std::fs::write(layout.pid_file_path(), "invalid").unwrap();
+    assert!(!vm.is_running());
+    assert!(vm.metrics().await.is_err());
+    layout.cleanup().unwrap();
+}
+
+#[tokio::test]
+async fn acknowledged_stop_still_reaps_a_launcher_that_does_not_exit() {
+    check_stop_fallback(false).await;
+}
+
+#[tokio::test]
+async fn blocked_stop_can_finish_after_signal_fallback_reaps_the_launcher() {
+    check_stop_fallback(true).await;
+}
+
+async fn check_stop_fallback(blocked: bool) {
+    use crate::vmm::vmm_socket::dispatch::serve_control;
+    struct DelayedStop {
+        release: std::sync::Mutex<mpsc::Receiver<()>>,
+        done: mpsc::Sender<()>,
+    }
+    impl VmControl for DelayedStop {
+        fn stop(&self) -> VmmResult<()> {
+            self.release
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            self.done.send(()).unwrap();
+            Ok(())
+        }
+    }
+    let (_dir, id, layout) = test_layout();
+    let mut child = std::process::Command::new("cat")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let process = PidRecord {
+        pid: child.id(),
+        start_time: crate::util::process_start_time(child.id()),
+    };
+    let vm = reconnect_process(id, &layout, VmmKind::Native, process).await;
+    let (tx, rx) = mpsc::channel();
+    let (release, gate) = mpsc::channel();
+    let control = Arc::new(DelayedStop {
+        release: std::sync::Mutex::new(gate),
+        done: tx,
+    });
+    let listener = serve_control(&layout.sockets().vmm_sock(), VmmKind::Native, move || {
+        Some(control.clone())
+    })
+    .unwrap();
+    if !blocked {
+        release.send(()).unwrap();
+    }
+    let budget = Duration::from_secs(1);
+    tokio::time::timeout(budget, vm.stop_after_guest(Some(budget)))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(child.wait().unwrap_err().raw_os_error(), Some(libc::ECHILD));
+    if blocked {
+        release.send(()).unwrap();
+    }
+    rx.recv_timeout(budget).unwrap();
+    vm.stop_with_timeout(Duration::ZERO).unwrap();
+    drop(listener);
+    layout.cleanup().unwrap();
+}
+
+#[tokio::test]
+async fn synchronous_cleanup_preserves_guest_shutdown_via_signal() {
+    check_unconfirmed_shutdown(true).await;
+}
+
+#[tokio::test]
+async fn public_stop_preserves_guest_shutdown_via_signal() {
+    check_unconfirmed_shutdown(false).await;
+}
+
+async fn check_unconfirmed_shutdown(sync: bool) {
     use crate::vmm::vmm_socket::dispatch::serve_control;
 
     let (_dir, id, layout) = test_layout();
@@ -305,8 +402,12 @@ async fn synchronous_stop_reaches_control_before_reaping_the_launcher() {
         Some(control.clone())
     })
     .unwrap();
-    vm.stop_with_timeout(Duration::from_secs(2)).unwrap();
-    rx.try_recv().unwrap();
+    if sync {
+        vm.stop_with_timeout(Duration::from_secs(2)).unwrap();
+    } else {
+        vm.stop().await.unwrap();
+    }
+    assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Empty));
     assert_eq!(child.wait().unwrap_err().raw_os_error(), Some(libc::ECHILD));
     drop(listener);
     layout.cleanup().unwrap();

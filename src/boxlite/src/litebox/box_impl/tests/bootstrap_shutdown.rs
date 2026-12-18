@@ -1,4 +1,4 @@
-use super::tests::{RecordingStopHandler, commit_test_box};
+use super::tests::{assert_shim_untouched, commit_test_box};
 use super::*;
 use crate::disk::{Disk, DiskFormat};
 use crate::images::ResolvedImage;
@@ -62,17 +62,12 @@ fn seed_empty_layers_base_disk(home_dir: &std::path::Path) {
 
 #[tokio::test]
 async fn commit_built_box_publishes_running_for_detached_box_when_shutdown_cancelled() {
-    let (box_impl, built, stop_calls, _temp_dir) = commit_test_box(
+    let (box_impl, built, mut shim, _temp_dir) = commit_test_box(
         BoxStatus::Configured,
         true,
         false,
         GuestSession::new(boxlite_shared::BoxTransport::tcp(1)),
     );
-    std::fs::write(
-        box_impl.layout.pid_file_path(),
-        std::process::id().to_string(),
-    )
-    .expect("write pid file");
     box_impl.shutdown_token.cancel();
 
     let (_live_state, started) = box_impl
@@ -80,11 +75,7 @@ async fn commit_built_box_publishes_running_for_detached_box_when_shutdown_cance
         .expect("detached commit must publish Running even when runtime shutdown is cancelled");
     assert!(started);
     assert!(box_impl.is_started());
-    assert_eq!(
-        stop_calls.load(Ordering::SeqCst),
-        0,
-        "detached commit during runtime shutdown must disarm guard without stopping VM"
-    );
+    assert_shim_untouched(&mut shim);
     assert_eq!(box_impl.state.read().status, BoxStatus::Running);
     let (_, persisted) = box_impl
         .runtime
@@ -97,7 +88,7 @@ async fn commit_built_box_publishes_running_for_detached_box_when_shutdown_cance
 
 #[tokio::test]
 async fn bootstrap_shutdown_token_preserves_detached_and_cancels_non_detached() {
-    let (detached_box, detached_built, _stop_calls, _detached_dir) = commit_test_box(
+    let (detached_box, detached_built, _shim, _detached_dir) = commit_test_box(
         BoxStatus::Configured,
         true,
         false,
@@ -111,7 +102,7 @@ async fn bootstrap_shutdown_token_preserves_detached_and_cancels_non_detached() 
         "detached box bootstrap token must stay uncancelled on runtime shutdown"
     );
 
-    let (non_detached_box, non_detached_built, _stop_calls, _non_detached_dir) = commit_test_box(
+    let (non_detached_box, non_detached_built, _shim, _non_detached_dir) = commit_test_box(
         BoxStatus::Configured,
         false,
         false,
@@ -332,11 +323,9 @@ async fn legacy_detached_boot_overlapping_shutdown_runs_default_command_once_and
         runtime.clone(),
         runtime.shutdown_token.child_token(),
     ));
-    std::fs::write(
-        box_impl.layout.pid_file_path(),
-        std::process::id().to_string(),
-    )
-    .expect("write pid file");
+    let shim = crate::litebox::box_impl::ChildGuard(
+        crate::vmm::controller::stand_in_shim(&box_impl.layout, &config.id, VmmKind::Libkrun).0,
+    );
 
     let mut ctx = crate::litebox::init::InitPipelineContext::new(
         config.clone(),
@@ -346,11 +335,13 @@ async fn legacy_detached_boot_overlapping_shutdown_runs_default_command_once_and
         None,
     );
     ctx.guard.set_box_state(Arc::clone(&box_impl.state));
-    let stop_calls = Arc::new(AtomicUsize::new(0));
-    ctx.guard.set_handler(Box::new(RecordingStopHandler {
-        pid: std::process::id(),
-        stop_calls,
-    }));
+    ctx.guard
+        .set_vm(crate::vmm::controller::attach_stand_in_shim(
+            &shim.0,
+            &box_impl.layout,
+            &config.id,
+            VmmKind::Libkrun,
+        ));
     ctx.guest_session = Some(guest_session.clone());
     ctx.container_image_config = Some(crate::images::ContainerImageConfig::default());
     ctx.volume_mgr = Some(crate::volumes::GuestVolumeManager::new());
@@ -439,10 +430,14 @@ async fn legacy_detached_boot_overlapping_shutdown_runs_default_command_once_and
     adopt_ctx
         .guard
         .set_box_state(Arc::clone(&adopted_box.state));
-    adopt_ctx.guard.set_handler(Box::new(RecordingStopHandler {
-        pid: std::process::id(),
-        stop_calls: Arc::new(AtomicUsize::new(0)),
-    }));
+    adopt_ctx
+        .guard
+        .set_vm(crate::vmm::controller::attach_stand_in_shim(
+            &shim.0,
+            &adopted_box.layout,
+            adopted_box.id(),
+            VmmKind::Libkrun,
+        ));
     adopt_ctx.guest_session = Some(guest_session);
     adopt_ctx.container_disk = Some(Disk::new(
         temp_dir.path().join("container.qcow2"),
@@ -473,11 +468,12 @@ async fn legacy_detached_boot_overlapping_shutdown_runs_default_command_once_and
     );
 
     server.abort();
+    drop(shim);
 }
 
 #[tokio::test]
 async fn commit_built_box_clears_error_reason_when_transitioning_failed_to_running() {
-    let (box_impl, built, stop_calls, _temp_dir) = commit_test_box(
+    let (box_impl, built, mut shim, _temp_dir) = commit_test_box(
         BoxStatus::Failed,
         true,
         false,
@@ -496,17 +492,11 @@ async fn commit_built_box_clears_error_reason_when_transitioning_failed_to_runni
         box_impl.state.read().error_reason.as_deref(),
         Some("previous initialization failure")
     );
-    std::fs::write(
-        box_impl.layout.pid_file_path(),
-        std::process::id().to_string(),
-    )
-    .expect("write pid file");
-
     let (_live_state, started) = box_impl
         .commit_built_box(built, false, false)
         .expect("retrying Failed box must transition to Running");
     assert!(started);
-    assert_eq!(stop_calls.load(Ordering::SeqCst), 0);
+    assert_shim_untouched(&mut shim);
 
     {
         let cached = box_impl.state.read();

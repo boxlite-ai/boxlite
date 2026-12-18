@@ -19,8 +19,34 @@ pub struct VmIdentity {
 }
 
 impl VmIdentity {
+    pub(in crate::vmm) fn verify_for_cleanup(&self, pid: u32) -> boxlite_shared::BoxliteResult<()> {
+        if self.process.pid != pid {
+            return Err(BoxliteError::InvalidState("shim PID changed".into()));
+        }
+        if crate::util::is_process_alive(pid) {
+            self.verify()?;
+        }
+        self.check_record()
+    }
+
+    pub(in crate::vmm) fn check_record(&self) -> boxlite_shared::BoxliteResult<()> {
+        if PidFileReader::at(self.layout.pid_file_path()).read().ok() != Some(self.process) {
+            return Err(BoxliteError::InvalidState("shim identity changed".into()));
+        }
+        Ok(())
+    }
+
+    pub(in crate::vmm) fn verify_strict(&self) -> boxlite_shared::BoxliteResult<()> {
+        if self.process.start_time.is_none() {
+            return Err(BoxliteError::InvalidState("missing shim start time".into()));
+        }
+        self.verify()
+    }
+
     pub(in crate::vmm) fn verify(&self) -> boxlite_shared::BoxliteResult<()> {
-        let record = PidFileReader::at(self.layout.pid_file_path()).verified_shim();
+        // Compare the complete original record. A fingerprinted run can never
+        // downgrade to a PID-only record, even if the file is rewritten.
+        let record = PidFileReader::at(self.layout.pid_file_path()).live_shim();
         if self.layout.root().file_name() != Some(self.box_id.as_str().as_ref())
             || record.map(|r| r.identity()) != Some(self.process)
         {
@@ -51,7 +77,7 @@ impl VmmHandler for VmHandle {
     }
 
     fn is_running(&self) -> bool {
-        self.run.identity.verify().is_ok()
+        VmHandle::is_running(self)
     }
 
     fn metrics(&self) -> boxlite_shared::BoxliteResult<VmmMetrics> {
@@ -71,10 +97,20 @@ impl VmHandle {
     }
 
     pub async fn reconnect(identity: VmIdentity) -> VmmResult<Self> {
+        identity.verify_strict()?;
+        Ok(Self::from_pid(identity))
+    }
+
+    /// Runtime recovery also accepts an original PID-only record.
+    pub(crate) fn attach(identity: VmIdentity) -> boxlite_shared::BoxliteResult<Self> {
         identity.verify()?;
+        Ok(Self::from_pid(identity))
+    }
+
+    pub(crate) fn from_pid(identity: VmIdentity) -> Self {
         tracing::debug!(pid = identity.process.pid, "VmHandle reconnected");
         let handler = ShimHandler::from_pid(identity.process.pid, identity.box_id.clone());
-        Ok(Self::new(identity, handler))
+        Self::new(identity, handler)
     }
 
     pub(crate) fn new(identity: VmIdentity, handler: ShimHandler) -> Self {
@@ -84,6 +120,15 @@ impl VmHandle {
                 handler: Mutex::new(handler),
             }),
         }
+    }
+
+    /// Reuse the admitted identity even when the launcher has already exited.
+    pub(crate) fn verify_for_cleanup(&self, pid: u32) -> boxlite_shared::BoxliteResult<()> {
+        self.run.identity.verify_for_cleanup(pid)
+    }
+
+    pub(crate) fn is_running(&self) -> bool {
+        self.run.identity.verify().is_ok()
     }
 
     pub fn pid(&self) -> u32 {
@@ -112,41 +157,64 @@ impl VmHandle {
 
     /// Stop and reap the recorded launcher. Libkrun has no engine control listener.
     pub async fn stop(&self) -> VmmResult<()> {
-        if self.run.identity.engine != VmmKind::Libkrun {
-            self.request_shutdown().await;
-        }
-        let vm = self.clone();
-        Ok(spawn_blocking(move || vm.stop_launcher(Duration::from_secs(2))).await??)
+        Ok(self.stop_by_signal(None).await?)
     }
 
-    pub(crate) fn stop_with_timeout(&self, timeout: Duration) -> boxlite_shared::BoxliteResult<()> {
-        // Synchronous cleanup can run on an SDK executor thread.
-        if self.run.identity.engine != VmmKind::Libkrun && self.run.identity.verify().is_ok() {
-            use crate::vmm::vmm_socket::{
-                ControlOp, ControlReply, VmCommand, VmReply, exchange_for_run,
-            };
-            let run = self.run.clone();
-            let op = ControlOp::Vm {
-                command: VmCommand::Stop,
-            };
-            let submit = || -> io::Result<_> {
-                std::thread::Builder::new()
-                    .name("vm-stop".into())
-                    .spawn(move || exchange_for_run(&run.identity, op, None, timeout))?
-                    .join()
-                    .map_err(|_| io::Error::other("stop thread panicked"))??
-                    .map_err(io::Error::other)
-            };
-            match submit() {
-                Ok(ControlReply::Vm(VmReply::StopRequested)) => {}
-                Ok(_) => tracing::warn!(pid = self.pid(), "Unexpected VM stop reply"),
-                Err(error) => tracing::debug!(pid = self.pid(), %error, "VM control unavailable"),
+    /// The startup guard owns the original child until the run is published.
+    pub(crate) fn rollback_start(&self) -> boxlite_shared::BoxliteResult<()> {
+        self.handler()?.rollback_start(&self.run.identity)
+    }
+
+    pub(crate) fn checked_record(&self) -> boxlite_shared::BoxliteResult<PidRecord> {
+        self.run.identity.check_record()?;
+        Ok(self.run.identity.process)
+    }
+
+    pub(crate) async fn stop_after_guest(
+        &self,
+        remaining: Option<Duration>,
+    ) -> boxlite_shared::BoxliteResult<()> {
+        let started = tokio::time::Instant::now();
+        if self.run.identity.engine == VmmKind::Native {
+            // The reply only acknowledges submission. Reserve time for launcher
+            // cleanup even when a device operation blocks the serial listener.
+            let limit = Duration::from_secs(10);
+            let budget = remaining.map_or(limit, |left| (left / 2).min(limit));
+            if !budget.is_zero() {
+                let _ = tokio::time::timeout(budget, async {
+                    if self.request_shutdown(budget).await {
+                        ProcessMonitor::from_record(self.run.identity.process)
+                            .observe_exit()
+                            .await;
+                    }
+                })
+                .await;
             }
         }
-        self.stop_launcher(timeout)
+        self.stop_by_signal(remaining.map(|left| left.saturating_sub(started.elapsed())))
+            .await
     }
 
-    fn stop_launcher(&self, timeout: Duration) -> boxlite_shared::BoxliteResult<()> {
+    pub(crate) async fn stop_by_signal(
+        &self,
+        remaining: Option<Duration>,
+    ) -> boxlite_shared::BoxliteResult<()> {
+        let grace = Duration::from_secs(2);
+        let timeout = remaining.map_or(grace, |left| (left / 2).min(grace));
+        if timeout.is_zero() {
+            return Err(BoxliteError::Engine(
+                "no time left for shim shutdown".into(),
+            ));
+        }
+        let vm = self.clone();
+        spawn_blocking(move || vm.stop_with_timeout(timeout))
+            .await
+            .map_err(VmmError::Worker)?
+    }
+
+    // Synchronous callers have no guest acknowledgment. Let the shim flush
+    // through its signal handler before requesting engine shutdown.
+    pub(crate) fn stop_with_timeout(&self, timeout: Duration) -> boxlite_shared::BoxliteResult<()> {
         tracing::debug!(pid = self.pid(), "VmHandle stopping shim");
         self.handler()?.stop_run(&self.run.identity, timeout)
     }
@@ -229,38 +297,48 @@ mod devices {
             directory: Option<File>,
             timeout: Duration,
         ) -> VmmResult<ControlReply> {
+            if !op.supported_by(&Self::engine_capabilities(self.run.identity.engine)) {
+                return Err(VmmError::Unsupported("device control"));
+            }
+            let deadline = tokio::time::Instant::now()
+                .checked_add(timeout)
+                .ok_or_else(|| BoxliteError::InvalidArgument("invalid device timeout".into()))?;
+            let expired = || io::Error::new(io::ErrorKind::TimedOut, "VMM control deadline");
             let vm = self.run.clone();
-            spawn_blocking(move || {
+            let exchange = spawn_blocking(move || {
                 let id = &vm.identity;
-                if !matches!(op, ControlOp::Vm { .. }) && id.engine != VmmKind::Native {
-                    return Err(VmmError::Unsupported("device control"));
-                }
                 id.verify()?;
-                if std::time::Instant::now().checked_add(timeout).is_none() {
-                    return Err(
-                        BoxliteError::InvalidArgument("invalid device timeout".into()).into(),
-                    );
-                }
+                let timeout = deadline
+                    .checked_duration_since(tokio::time::Instant::now())
+                    .ok_or_else(expired)?;
                 let response = vmm_socket::exchange_for_run(id, op, directory.as_ref(), timeout)
                     .map_err(|error| match error.kind() {
                         io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => {
                             VmmError::Unavailable(error)
                         }
-                        _ => VmmError::Io(error),
+                        // The second identity check runs after connect, inside
+                        // the transport. Preserve the first check's error type.
+                        _ => match error.downcast::<BoxliteError>() {
+                            Ok(cause) => VmmError::Runtime(cause),
+                            Err(error) => VmmError::Io(error),
+                        },
                     })?;
                 response.map_err(|error| match error {
                     ControlError::Unsupported(_) => VmmError::Unsupported("device control"),
                     ControlError::InvalidInput(msg) => BoxliteError::InvalidArgument(msg).into(),
                     #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
                     ControlError::Mount(errno) => io::Error::from_raw_os_error(errno).into(),
-                    error => io::Error::other(error).into(),
+                    ControlError::Failed(message) | ControlError::ShimShutdown(message) => {
+                        BoxliteError::Engine(message).into()
+                    }
                 })
-            })
-            .await?
+            });
+            tokio::time::timeout_at(deadline, exchange)
+                .await
+                .map_err(|_| expired())??
         }
 
-        pub(crate) async fn request_shutdown(&self) -> bool {
-            let budget = Duration::from_secs(10);
+        pub(crate) async fn request_shutdown(&self, budget: Duration) -> bool {
             if let Err(error) = self
                 .command(VmCommand::Stop, VmReply::StopRequested, budget)
                 .await

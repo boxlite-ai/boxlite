@@ -398,9 +398,6 @@ async fn detached_box_force_remove_reaps_whole_tree() {
 #[cfg(feature = "krun")]
 #[tokio::test]
 async fn refused_force_remove_preserves_existing_exec_handle() {
-    if std::env::var("BOXLITE_TEST_ENGINE").as_deref() == Ok("native") {
-        return;
-    }
     let home = boxlite_test_utils::home::PerTestBoxHome::new();
     let runtime = BoxliteRuntime::new(BoxliteOptions {
         home_dir: home.path.clone(),
@@ -414,10 +411,12 @@ async fn refused_force_remove_preserves_existing_exec_handle() {
     let path = pid_file_path(&home.path, id);
     let original = std::fs::read(&path).unwrap();
     let pid = PidFileReader::at(&path).read().unwrap().pid;
-    std::fs::write(&path, format!("{pid}\n0\n")).unwrap();
-    let result = runtime.remove(id, true).await;
-    std::fs::write(&path, original).unwrap();
-    assert!(matches!(result, Err(BoxliteError::InvalidState(_))));
+    for invalid in [format!("{pid}\n0\n"), format!("{pid}\n"), "invalid".into()] {
+        std::fs::write(&path, invalid).unwrap();
+        let result = runtime.remove(id, true).await;
+        std::fs::write(&path, &original).unwrap();
+        assert!(matches!(result, Err(BoxliteError::InvalidState(_))));
+    }
     let exec = handle.exec(BoxCommand::new("true")).await.unwrap();
     assert_eq!(exec.wait().await.unwrap().exit_code, 0);
     runtime.remove(id, true).await.unwrap();

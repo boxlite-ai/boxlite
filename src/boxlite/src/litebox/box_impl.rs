@@ -38,7 +38,7 @@ use crate::portal::GuestSession;
 use crate::runtime::layout::BoxFilesystemLayout;
 use crate::runtime::rt_impl::SharedRuntimeImpl;
 use crate::runtime::types::BoxStatus;
-use crate::vmm::controller::{SharedVmmHandler, VmmHandler};
+use crate::vmm::{CheckpointTarget, VmHandle, VmmError};
 use crate::{BoxID, BoxInfo};
 
 #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
@@ -55,9 +55,28 @@ use operations::{StopCommit, StopReason};
 /// Shared reference to BoxImpl.
 pub type SharedBoxImpl = Arc<BoxImpl>;
 
+/// Guest memory capture for a full checkpoint export. No engine provides it.
+const MEMORY_CHECKPOINT_UNSUPPORTED: &str =
+    "full memory checkpoint capture is not supported by this VMM backend";
+
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 #[path = "box_impl/tests/resize.rs"]
 mod resize_tests;
+
+/// Reaps a test helper process on drop, so a failed assertion does not leak a
+/// `sleep` stand-in for the rest of its lifetime.
+#[cfg(test)]
+pub(crate) struct ChildGuard(pub(crate) std::process::Child);
+
+#[cfg(test)]
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if matches!(self.0.try_wait(), Ok(None)) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
 
 // ============================================================================
 // LIVE STATE
@@ -68,8 +87,8 @@ mod resize_tests;
 /// Contains all resources related to a running VM instance.
 /// Separated from BoxImpl to allow operations like `info()` without initializing LiveState.
 pub(crate) struct LiveState {
-    // VM process control
-    handler: SharedVmmHandler,
+    /// Host access to this box's shim generation: stop, metrics and device control.
+    pub(super) vm: VmHandle,
     pub(super) guest_session: GuestSession,
 
     /// Host-side network control backend (gvproxy ServicesMux client), owned
@@ -112,7 +131,7 @@ pub(crate) struct LiveState {
 impl LiveState {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
-        handler: SharedVmmHandler,
+        vm: VmHandle,
         guest_session: GuestSession,
         network: Option<Box<dyn NetworkBackend>>,
         published_ports: Option<crate::litebox::ports::LivePublishedPorts>,
@@ -122,7 +141,7 @@ impl LiveState {
         #[cfg(target_os = "linux")] bind_mount: Option<BindMountHandle>,
     ) -> Self {
         Self {
-            handler,
+            vm,
             guest_session,
             network: network.map(Arc::from),
             published_ports,
@@ -246,6 +265,11 @@ impl BoxImpl {
     #[cfg(test)]
     pub(crate) fn set_live_for_test(&self, live: LiveState) -> bool {
         self.live.set(live).is_ok()
+    }
+
+    /// The shim generation this handle's cached live state holds.
+    pub(crate) fn live_vm(&self) -> Option<VmHandle> {
+        self.live.get().map(|live| live.vm.clone())
     }
 
     #[cfg(test)]
@@ -867,11 +891,17 @@ impl BoxImpl {
         dest_dir: &std::path::Path,
     ) -> BoxliteResult<()> {
         let live = self.existing_live_state_locked().await?;
-        let handler = live
-            .handler
-            .lock()
-            .map_err(|e| BoxliteError::Internal(format!("handler lock poisoned: {e}")))?;
-        handler.capture_memory_checkpoint(dest_dir)
+        match live
+            .vm
+            .save_checkpoint(&CheckpointTarget(dest_dir.to_owned()), Duration::ZERO)
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(VmmError::Unsupported(_)) => Err(BoxliteError::Unsupported(
+                MEMORY_CHECKPOINT_UNSUPPORTED.into(),
+            )),
+            Err(error) => Err(error.into()),
+        }
     }
 
     pub(crate) async fn metrics(&self) -> BoxliteResult<BoxMetrics> {
@@ -884,11 +914,7 @@ impl BoxImpl {
         self.ensure_usable_without_rerunning_main("metrics")?;
 
         let live = self.live_state().await?;
-        let handler = live
-            .handler
-            .lock()
-            .map_err(|e| BoxliteError::Internal(format!("handler lock poisoned: {}", e)))?;
-        let raw = handler.metrics()?;
+        let raw = live.vm.metrics().await?;
 
         Ok(BoxMetrics::from_storage(
             &live.metrics,
@@ -902,7 +928,19 @@ impl BoxImpl {
     }
 
     pub(crate) async fn stop(&self) -> BoxliteResult<()> {
-        match self.with_operation(self.stop_inner()).await {
+        self.stop_with_deadline(None).await
+    }
+
+    /// Stop the box, finishing VM teardown within `deadline` when one is set.
+    ///
+    /// Each teardown step is cut to the time left. A deadline that runs out
+    /// before the shim is confirmed stopped leaves the box `Running`, so the
+    /// caller's synchronous cleanup retries instead of reporting a stop.
+    pub(crate) async fn stop_with_deadline(
+        &self,
+        deadline: Option<tokio::time::Instant>,
+    ) -> BoxliteResult<()> {
+        match self.with_operation(self.stop_inner(deadline)).await {
             Err(BoxliteError::NotFound(_))
                 if (self.auto_removed.load(Ordering::Acquire)
                     || (self.shutdown_token.is_cancelled()
@@ -915,7 +953,7 @@ impl BoxImpl {
         }
     }
 
-    async fn stop_inner(&self) -> BoxliteResult<()> {
+    async fn stop_inner(&self, deadline: Option<tokio::time::Instant>) -> BoxliteResult<()> {
         let t0 = Instant::now();
 
         // Early exit if already stopped (idempotent, prevents double-counting)
@@ -943,37 +981,64 @@ impl BoxImpl {
         let mut stopped_by_handler = false;
         if exit_observed {
             crate::jailer::reap_box(self.id());
-        } else if should_attach && let Ok(live) = self.ensure_booted_locked(false, None).await {
-            // Recovered boxes lazy-attach here via vmm_attach (now
-            // ProcessIdentity-gated). Live boxes hit the cached LiveState.
-            let vm = live
-                .handler
-                .lock()
-                .ok()
-                .and_then(|handler| handler.vm_handle());
-            if vm.as_ref().is_none_or(VmmHandler::is_running) {
-                let guest_shutdown = async {
-                    if let Ok(mut guest) = live.guest_session.guest().await {
-                        let _ = guest.shutdown().await;
-                    }
-                };
-                if tokio::time::timeout(Duration::from_secs(10), guest_shutdown)
-                    .await
-                    .is_err()
-                {
-                    tracing::warn!(box_id = %self.config.id, "Guest shutdown timed out after 10s");
+        } else if should_attach {
+            // Recovered boxes lazy-attach here via vmm_attach (identity-gated).
+            // Live boxes hit the cached LiveState. A shim that cannot be
+            // attached while its recorded PID is alive is left untouched:
+            // committing `Stopped` would misreport a process this host cannot
+            // identify, and the caller keeps a retryable error.
+            let live = match self.ensure_booted_locked(false, None).await {
+                Ok(live) => Some(live),
+                Err(_) if !run.is_some_and(|run| crate::util::is_process_alive(run.pid)) => None,
+                Err(error) => {
+                    return Err(BoxliteError::InvalidState(format!(
+                        "Box {} cannot attach to its running shim to stop it: {error}",
+                        self.id()
+                    )));
                 }
-            }
-            if let Some(vm) = vm {
-                vm.stop().await?;
-                stopped_by_handler = true;
-            } else if let Ok(mut handler) = live.handler.lock() {
-                handler.stop()?;
+            };
+            if let Some(live) = live {
+                let started = Instant::now();
+                let remaining = deadline.map(|deadline| {
+                    deadline.saturating_duration_since(tokio::time::Instant::now())
+                });
+                // A live Guest gets its flush window first. Only its confirmed
+                // shutdown is followed by the engine Stop; a failed or timed-out
+                // RPC takes the signal path so the shim flushes within bounds.
+                let flushed = live.vm.is_running()
+                    && {
+                        let budget = remaining.map_or(Duration::from_secs(10), |left| {
+                            left.min(Duration::from_secs(10))
+                        });
+                        let guest_shutdown = async {
+                            let mut guest = live.guest_session.guest().await?;
+                            guest.shutdown().await
+                        };
+                        match tokio::time::timeout(budget, guest_shutdown).await {
+                            Ok(Ok(())) => true,
+                            Ok(Err(error)) => {
+                                tracing::warn!(box_id = %self.config.id, %error, "Guest shutdown failed");
+                                false
+                            }
+                            Err(_) => {
+                                tracing::warn!(box_id = %self.config.id, "Guest shutdown timed out");
+                                false
+                            }
+                        }
+                    };
+                // A shim that already exited is only reaped: the stop of a dead
+                // process signals nothing and keeps the original exit record.
+                let remaining = remaining.map(|left| left.saturating_sub(started.elapsed()));
+                if flushed {
+                    live.vm.stop_after_guest(remaining).await?;
+                } else {
+                    live.vm.stop_by_signal(remaining).await?;
+                }
                 stopped_by_handler = true;
             }
         }
-        // If live_state() failed (vmm_attach said Absent — shim is gone),
-        // or status wasn't Running, fall through to cleanup.
+        // If the shim is gone (attach found nothing to attach to), or the
+        // status was not Running, fall through to cleanup without a VM stop.
 
         // Clean up PID file (single source of truth)
         let pid_path = self.layout.pid_file_path();
@@ -1660,16 +1725,7 @@ impl BoxImpl {
                 )));
             }
 
-            // Read PID from file (single source of truth) and update state.
-            //
-            // The PID file is written by pre_exec hook immediately after fork().
-            // This is crash-safe: if we reach this point, the shim is running
-            // and the PID file exists.
-            //
-            // For reattach (status=Running), the PID file was written during
-            // the original spawn and is still valid.
-            let pid_path = self.layout.pid_file_path();
-            let record = crate::util::PidFileReader::at(&pid_path).read()?;
+            let record = built.vm().checked_record()?;
             let pid = record.pid;
 
             // Invariant: `state` stays scoped inside this closure so the write
@@ -1714,10 +1770,12 @@ impl BoxImpl {
                 next_state.init_health_status();
             }
 
-            // Save to DB (cache for queries and recovery). A new native VM
-            // writes the mounts its start confirmed in the same transaction;
-            // every other start only saves the state.
-            if adopting_running || self.config.engine_kind != crate::vmm::VmmKind::Native {
+            // Save to DB (cache for queries and recovery). A new VM of an engine
+            // that persists mounts writes the mounts its start confirmed in the
+            // same transaction; every other start only saves the state.
+            if adopting_running
+                || !VmHandle::engine_capabilities(self.config.engine_kind).persisted_mounts
+            {
                 self.runtime
                     .box_manager
                     .save_box(&self.config.id, &next_state)?;
@@ -2211,7 +2269,6 @@ mod tests {
     use crate::runtime::types::{ContainerID, PublishedPort};
     use crate::util::{PidFileWriter, PidRecord, ShimPidRecord, is_process_alive};
     use crate::vmm::VmmKind;
-    use crate::vmm::controller::VmmMetrics;
     use boxlite_shared::{
         BoxTransport, Container as ContainerService, ContainerInitRequest, ContainerInitResponse,
         ContainerInitSuccess, ContainerServer, ContainerStartRequest, ContainerStartResponse,
@@ -2237,106 +2294,11 @@ mod tests {
             .and_then(|network| network.published_ports.as_deref())
     }
 
-    /// RAII guard so a panic between spawn and the end of the test still
-    /// reaps the helper process — without it a failed assertion would leak a
-    /// `sleep 300` for five minutes.
-    struct ChildGuard(std::process::Child);
-
-    impl Drop for ChildGuard {
-        fn drop(&mut self) {
-            if matches!(self.0.try_wait(), Ok(None)) {
-                let _ = self.0.kill();
-                let _ = self.0.wait();
-            }
-        }
-    }
-
-    struct InfoTestHandler(u32);
-
     struct MetadataReadTrapFactory;
 
     impl NetworkBackendFactory for MetadataReadTrapFactory {
         fn create(&self, _: &NetworkBackendConfig) -> Option<Box<dyn NetworkBackend>> {
             panic!("info() must not create or query a network backend");
-        }
-    }
-
-    impl VmmHandler for InfoTestHandler {
-        fn stop(&mut self) -> BoxliteResult<()> {
-            Ok(())
-        }
-
-        fn metrics(&self) -> BoxliteResult<VmmMetrics> {
-            Ok(VmmMetrics::default())
-        }
-
-        fn is_running(&self) -> bool {
-            true
-        }
-
-        fn pid(&self) -> u32 {
-            self.0
-        }
-    }
-
-    #[test]
-    fn default_vmm_memory_checkpoint_is_unsupported() {
-        let error = InfoTestHandler(0)
-            .capture_memory_checkpoint(std::path::Path::new("unused"))
-            .unwrap_err();
-        assert!(matches!(error, BoxliteError::Unsupported(message)
-            if message == "full memory checkpoint capture is not supported by this VMM backend"));
-    }
-
-    struct CheckpointTestHandler {
-        expected_temp_root: std::path::PathBuf,
-        captured_dir: Arc<std::sync::Mutex<Option<std::path::PathBuf>>>,
-        succeeds: bool,
-    }
-
-    impl CheckpointTestHandler {
-        fn install(
-            fixture: &mut StartFixture,
-            succeeds: bool,
-        ) -> Arc<std::sync::Mutex<Option<std::path::PathBuf>>> {
-            let box_impl = Arc::get_mut(&mut fixture.box_impl).unwrap();
-            let captured_dir = Arc::new(std::sync::Mutex::new(None));
-            *box_impl.live.get().unwrap().handler.lock().unwrap() = Box::new(Self {
-                expected_temp_root: box_impl.runtime.layout.temp_dir(),
-                captured_dir: Arc::clone(&captured_dir),
-                succeeds,
-            });
-            captured_dir
-        }
-    }
-
-    impl VmmHandler for CheckpointTestHandler {
-        fn stop(&mut self) -> BoxliteResult<()> {
-            Ok(())
-        }
-
-        fn metrics(&self) -> BoxliteResult<VmmMetrics> {
-            Ok(VmmMetrics::default())
-        }
-
-        fn is_running(&self) -> bool {
-            true
-        }
-
-        fn pid(&self) -> u32 {
-            0
-        }
-
-        fn capture_memory_checkpoint(&self, dest_dir: &std::path::Path) -> BoxliteResult<()> {
-            assert!(dest_dir.is_dir());
-            assert!(dest_dir.starts_with(&self.expected_temp_root));
-            *self.captured_dir.lock().unwrap() = Some(dest_dir.to_path_buf());
-            if self.succeeds {
-                std::fs::write(dest_dir.join("memory"), b"checkpoint").unwrap();
-                Ok(())
-            } else {
-                Err(BoxliteError::Unsupported("checkpoint test handler".into()))
-            }
         }
     }
 
@@ -2361,9 +2323,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn full_checkpoint_export_routes_to_vmm_handler() {
-        let mut fixture = running_box_for_start_test(Arc::new(StartGate::default())).await;
-        CheckpointTestHandler::install(&mut fixture, false);
+    async fn full_checkpoint_export_reports_unsupported_memory_capture() {
+        let fixture = running_box_for_start_test(Arc::new(StartGate::default())).await;
         let dest = fixture._temp_dir.path().join("checkpoint.boxlite");
         let error = fixture
             .box_impl
@@ -2371,13 +2332,13 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(error, BoxliteError::Unsupported(message)
-            if message == "checkpoint test handler"));
+            if message == "full memory checkpoint capture is not supported by this VMM backend"));
+        assert!(!dest.exists());
     }
 
     #[tokio::test]
     async fn full_checkpoint_export_rejects_cancelled_shutdown_token() {
-        let mut fixture = running_box_for_start_test(Arc::new(StartGate::default())).await;
-        let captured_dir = CheckpointTestHandler::install(&mut fixture, false);
+        let fixture = running_box_for_start_test(Arc::new(StartGate::default())).await;
         fixture.box_impl.shutdown_token.cancel();
         let dest = fixture.box_impl.runtime.layout.temp_dir();
         let error = fixture
@@ -2390,23 +2351,6 @@ mod tests {
                 if message == "Handle invalidated after stop(). Use runtime.get() to get a new handle."),
             "unexpected error: {error:?}"
         );
-        assert!(captured_dir.lock().unwrap().is_none());
-    }
-
-    #[tokio::test]
-    async fn full_checkpoint_export_fails_closed_when_handler_succeeds() {
-        let mut fixture = running_box_for_start_test(Arc::new(StartGate::default())).await;
-        let captured_dir = CheckpointTestHandler::install(&mut fixture, true);
-        let dest = fixture._temp_dir.path().join("checkpoint.boxlite");
-        let error = fixture
-            .box_impl
-            .export_box(ExportOptions::full(), &dest)
-            .await
-            .unwrap_err();
-        assert!(matches!(error, BoxliteError::Unsupported(message)
-            if message == "full memory checkpoint archive creation is not supported"));
-        let captured_dir = captured_dir.lock().unwrap().take().expect("handler called");
-        assert!(!captured_dir.exists());
     }
 
     struct StartGate {
@@ -2549,6 +2493,8 @@ mod tests {
     struct StartFixture {
         box_impl: Arc<BoxImpl>,
         listener: Arc<StartedCounter>,
+        /// The stand-in shim the fixture's live VM handle refers to.
+        _shim: ChildGuard,
         _temp_dir: TempDir,
         server: JoinHandle<()>,
     }
@@ -2629,8 +2575,10 @@ mod tests {
             .event_listeners
             .push(listener.clone() as Arc<dyn EventListener>);
 
+        let (shim, vm) =
+            crate::vmm::controller::stand_in_shim(&box_impl.layout, &id, VmmKind::Libkrun);
         let mut live = LiveState::new(
-            std::sync::Arc::new(std::sync::Mutex::new(Box::new(InfoTestHandler(0)))),
+            vm,
             guest_session,
             None,
             None,
@@ -2650,6 +2598,7 @@ mod tests {
         StartFixture {
             box_impl: Arc::new(box_impl),
             listener,
+            _shim: ChildGuard(shim),
             _temp_dir: temp_dir,
             server,
         }
@@ -2820,28 +2769,22 @@ mod tests {
         assert_eq!(fixture.listener.count.load(Ordering::SeqCst), 0);
     }
 
-    pub(super) struct RecordingStopHandler {
-        pub(super) pid: u32,
-        pub(super) stop_calls: Arc<AtomicUsize>,
+    /// A rollback stopped and reaped the new shim: no wait status is left to
+    /// collect, so a repeated stop has nothing left to reap.
+    pub(super) fn assert_shim_rolled_back(shim: &mut ChildGuard) {
+        assert_eq!(
+            shim.0.try_wait().unwrap_err().raw_os_error(),
+            Some(libc::ECHILD),
+            "the rollback must stop and reap the new shim"
+        );
     }
 
-    impl VmmHandler for RecordingStopHandler {
-        fn stop(&mut self) -> BoxliteResult<()> {
-            self.stop_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        }
-
-        fn metrics(&self) -> BoxliteResult<VmmMetrics> {
-            Ok(VmmMetrics::default())
-        }
-
-        fn is_running(&self) -> bool {
-            self.stop_calls.load(Ordering::SeqCst) == 0
-        }
-
-        fn pid(&self) -> u32 {
-            self.pid
-        }
+    /// The start was adopted or committed: nothing may have stopped the shim.
+    pub(super) fn assert_shim_untouched(shim: &mut ChildGuard) {
+        assert!(
+            matches!(shim.0.try_wait(), Ok(None)),
+            "the shim must keep running"
+        );
     }
 
     pub(super) fn commit_test_box(
@@ -2852,7 +2795,7 @@ mod tests {
     ) -> (
         Arc<BoxImpl>,
         crate::litebox::init::BuiltBox,
-        Arc<AtomicUsize>,
+        ChildGuard,
         TempDir,
     ) {
         let temp_dir = TempDir::new_in("/tmp").expect("create temp dir");
@@ -2909,7 +2852,8 @@ mod tests {
             runtime.shutdown_token.child_token(),
         ));
 
-        let stop_calls = Arc::new(AtomicUsize::new(0));
+        let (shim, vm) =
+            crate::vmm::controller::stand_in_shim(&box_impl.layout, &id, VmmKind::Libkrun);
         let mut ctx = crate::litebox::init::InitPipelineContext::new(
             config,
             runtime,
@@ -2921,10 +2865,7 @@ mod tests {
             ctx.guard.disarm();
         }
         ctx.guard.set_box_state(Arc::clone(&box_impl.state));
-        ctx.guard.set_handler(Box::new(RecordingStopHandler {
-            pid: std::process::id(),
-            stop_calls: Arc::clone(&stop_calls),
-        }));
+        ctx.guard.set_vm(vm);
         ctx.guest_session = Some(guest_session);
         ctx.container_disk = Some(Disk::new(
             temp_dir.path().join("container.qcow2"),
@@ -2940,22 +2881,17 @@ mod tests {
         )
         .expect("build BuiltBox from context");
 
-        (box_impl, built, stop_calls, temp_dir)
+        (box_impl, built, ChildGuard(shim), temp_dir)
     }
 
     #[tokio::test]
     async fn commit_built_box_stops_fresh_detached_handler_on_db_save_failure() {
-        let (box_impl, built, stop_calls, _temp_dir) = commit_test_box(
+        let (box_impl, built, mut shim, _temp_dir) = commit_test_box(
             BoxStatus::Configured,
             true,
             false,
             GuestSession::new(boxlite_shared::BoxTransport::tcp(1)),
         );
-        std::fs::write(
-            box_impl.layout.pid_file_path(),
-            std::process::id().to_string(),
-        )
-        .expect("write pid file");
         // Force save_box() to fail by removing the DB record before commit.
         box_impl
             .runtime
@@ -2968,18 +2904,14 @@ mod tests {
             .err()
             .expect("missing DB row must fail commit");
         assert!(matches!(err, BoxliteError::NotFound(_)), "{err:?}");
-        assert_eq!(
-            stop_calls.load(Ordering::SeqCst),
-            1,
-            "failed persistence must stop the newly started detached handler"
-        );
+        assert_shim_rolled_back(&mut shim);
         assert_eq!(box_impl.state.read().status, BoxStatus::Configured);
         assert!(!box_impl.is_started());
     }
 
     #[tokio::test]
     async fn commit_built_box_stops_fresh_detached_handler_on_drop_before_commit() {
-        let (box_impl, built, stop_calls, _temp_dir) = commit_test_box(
+        let (box_impl, built, mut shim, _temp_dir) = commit_test_box(
             BoxStatus::Configured,
             true,
             false,
@@ -2990,11 +2922,7 @@ mod tests {
         // after BoxBuilder::build returns) must tear down the detached handler.
         drop(built);
 
-        assert_eq!(
-            stop_calls.load(Ordering::SeqCst),
-            1,
-            "dropping BuiltBox before persistence must stop the detached handler"
-        );
+        assert_shim_rolled_back(&mut shim);
         assert_eq!(box_impl.state.read().status, BoxStatus::Failed);
         let (_, persisted) = box_impl
             .runtime
@@ -3007,17 +2935,12 @@ mod tests {
 
     #[tokio::test]
     async fn commit_built_box_stops_fresh_non_detached_handler_when_shutdown_cancelled() {
-        let (box_impl, built, stop_calls, _temp_dir) = commit_test_box(
+        let (box_impl, built, mut shim, _temp_dir) = commit_test_box(
             BoxStatus::Configured,
             false,
             false,
             GuestSession::new(boxlite_shared::BoxTransport::tcp(1)),
         );
-        std::fs::write(
-            box_impl.layout.pid_file_path(),
-            std::process::id().to_string(),
-        )
-        .expect("write pid file");
         box_impl.shutdown_token.cancel();
 
         let err = box_impl
@@ -3025,11 +2948,7 @@ mod tests {
             .err()
             .expect("cancelled shutdown token must abort non-detached auto-started commit");
         assert!(matches!(err, BoxliteError::Stopped(_)), "{err:?}");
-        assert_eq!(
-            stop_calls.load(Ordering::SeqCst),
-            1,
-            "cancelled non-detached auto-started commit must keep guard armed and stop handler"
-        );
+        assert_shim_rolled_back(&mut shim);
         assert_eq!(box_impl.state.read().status, BoxStatus::Failed);
         assert!(!box_impl.is_started());
         let (_, persisted) = box_impl
@@ -3043,23 +2962,20 @@ mod tests {
 
     #[tokio::test]
     async fn commit_built_box_preserves_adopted_handler_on_failure() {
-        let (box_impl, built, stop_calls, _temp_dir) = commit_test_box(
+        let (box_impl, built, mut shim, _temp_dir) = commit_test_box(
             BoxStatus::Running,
             true,
             false,
             GuestSession::new(boxlite_shared::BoxTransport::tcp(1)),
         );
-        // No PID file -> PidFileReader fails before commit completes.
+        // Without its record the adoption commit cannot identify the live shim.
+        std::fs::remove_file(box_impl.layout.pid_file_path()).expect("remove PID file");
         let err = box_impl
             .commit_built_box(built, true, false)
             .err()
             .expect("missing PID file must fail adoption commit");
         assert!(!err.to_string().is_empty());
-        assert_eq!(
-            stop_calls.load(Ordering::SeqCst),
-            0,
-            "adoption failure must never stop the live VM handler"
-        );
+        assert_shim_untouched(&mut shim);
         let (_, persisted) = box_impl
             .runtime
             .box_manager
@@ -3071,28 +2987,19 @@ mod tests {
 
     #[tokio::test]
     async fn commit_built_box_disarms_guard_on_success() {
-        let (box_impl, built, stop_calls, _temp_dir) = commit_test_box(
+        let (box_impl, built, mut shim, _temp_dir) = commit_test_box(
             BoxStatus::Configured,
             true,
             false,
             GuestSession::new(boxlite_shared::BoxTransport::tcp(1)),
         );
-        std::fs::write(
-            box_impl.layout.pid_file_path(),
-            std::process::id().to_string(),
-        )
-        .expect("write pid file");
 
         let (_live_state, started) = box_impl
             .commit_built_box(built, false, true)
             .expect("commit succeeds");
         assert!(started);
         assert!(box_impl.is_started());
-        assert_eq!(
-            stop_calls.load(Ordering::SeqCst),
-            0,
-            "successful commit must disarm the guard without stopping the handler"
-        );
+        assert_shim_untouched(&mut shim);
         let (_, persisted) = box_impl
             .runtime
             .box_manager
@@ -3409,7 +3316,12 @@ mod tests {
         assert!(published_ports(&before_reattach).is_none());
 
         let live = LiveState::new(
-            std::sync::Arc::new(std::sync::Mutex::new(Box::new(InfoTestHandler(pid)))),
+            crate::vmm::controller::attach_stand_in_shim(
+                &child.0,
+                &box_impl.layout,
+                box_impl.id(),
+                VmmKind::Libkrun,
+            ),
             GuestSession::new(BoxTransport::tcp(0)),
             None,
             Some(crate::litebox::ports::LivePublishedPorts::new(

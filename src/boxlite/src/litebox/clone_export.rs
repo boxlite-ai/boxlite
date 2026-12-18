@@ -23,14 +23,14 @@ impl BoxImpl {
         let runtime = Arc::clone(&self.runtime);
         let id = self.id().clone();
         let mut options = self.config.options.clone();
-        let native = self.config.engine_kind == crate::vmm::VmmKind::Native;
+        let caps = crate::vmm::VmHandle::engine_capabilities(self.config.engine_kind);
         tokio::task::spawn_blocking(move || {
             let state = runtime.box_manager.update_box(&id)?;
             options.disk_size_gb = state.disk_size_gb.or(options.disk_size_gb);
             if let Some(policy) = state.outbound_policy {
                 options.network = policy.try_into()?;
             }
-            if native {
+            if caps.persisted_mounts {
                 runtime
                     .box_manager
                     .store()
