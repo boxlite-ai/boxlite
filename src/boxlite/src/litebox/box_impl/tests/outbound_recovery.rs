@@ -600,6 +600,10 @@ async fn outbound_canceled_cold_start_holds_admission_through_cleanup() {
 
 #[tokio::test]
 async fn outbound_cold_failure_cleanup_yields_until_saved() {
+    // rusqlite takes a function pointer. Only this fixture's shared connection
+    // signals contention; preflight uses a separate connection with its own timeout.
+    static CLEANUP_BUSY: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
     let (fixture, _) = recording_box().await;
     let bx = cold_handle(&fixture.box_impl);
     let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
@@ -609,26 +613,32 @@ async fn outbound_cold_failure_cleanup_yields_until_saved() {
     record["pending"]["process"] = serde_json::json!({"pid":pid, "started_at":Utc::now()});
     put_control(&bx, &record);
     let before = read_control(&bx);
+    let db = bx.runtime.box_manager.db();
+    db.conn()
+        .busy_handler(Some(|attempt| {
+            if attempt == 0 {
+                CLEANUP_BUSY.notify_one();
+            }
+            // Bound the wait even if synchronous cleanup stalls the Tokio worker.
+            std::thread::sleep(Duration::from_millis(10));
+            attempt < 500
+        }))
+        .unwrap();
     let writer = database(&bx);
     writer.execute_batch("BEGIN IMMEDIATE").unwrap();
-    let (release, wait) = std::sync::mpsc::channel();
-    let watchdog = std::thread::spawn(move || {
-        let progress = wait.recv_timeout(Duration::from_secs(3)).is_ok();
-        writer.execute_batch("ROLLBACK").unwrap();
-        progress
-    });
-    let (result, ()) = tokio::join!(biased; bx.start(), async {
-        tokio::time::sleep(Duration::from_millis(350)).await;
-        let _ = release.send(());
-    });
-    let reason = result.unwrap_err().to_string();
+    let start = bx.start();
+    tokio::pin!(start);
+    tokio::select! {
+        biased;
+        result = &mut start => panic!("start returned before cleanup could save: {result:?}"),
+        () = tokio::time::sleep(Duration::from_secs(10)) => panic!("cleanup never reached SQLite"),
+        () = CLEANUP_BUSY.notified() => {}
+    }
+    writer.execute_batch("ROLLBACK").unwrap();
+    let reason = start.await.unwrap_err().to_string();
     assert!(
         reason.contains("locked") || reason.contains("busy"),
         "{reason}"
-    );
-    assert!(
-        watchdog.join().unwrap(),
-        "cold failure cleanup blocked the executor"
     );
     for handle in [&bx, &reacquire(&bx)] {
         let state = handle.state.read();
