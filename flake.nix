@@ -15,6 +15,24 @@
       resolvDir = pkgs.runCommand "libresolv-static" { } ''
         mkdir -p $out && ln -s ${pkgs.glibc.static}/lib/libresolv.a $out/
       '';
+      # Match the Runner host image, which installs Mountpoint for S3 1.20.0
+      # (apps/infra/stack/runners.ts). With 1.22.3 a write handle is invalidated
+      # once another handle opens the file, so virtio-fs writes fail with EIO.
+      mountpointS3 = pkgs.mountpoint-s3.overrideAttrs (old: rec {
+        version = "1.20.0";
+        src = pkgs.fetchFromGitHub {
+          owner = "awslabs";
+          repo = "mountpoint-s3";
+          tag = "v${version}";
+          hash = "sha256-wHjnlBtJ8ieqFjU2X6SF3HW+CR/Gg+shBhl200ivaBk=";
+          fetchSubmodules = true;
+        };
+        cargoDeps = pkgs.rustPlatform.fetchCargoVendor {
+          inherit src;
+          name = "${old.pname}-${version}";
+          hash = "sha256-1zQMoipLwXEHF0LxWQgFz3JXYCD0MUAmvtzqGL+k2cs=";
+        };
+      });
       # A real musl toolchain: nixpkgs musl-gcc wraps the glibc gcc and fails on
       # -latomic_asneeded. Scripts expect x86_64-linux-musl-* and musl-gcc names.
       muslCC = pkgs.pkgsCross.musl64.stdenv.cc;
@@ -28,6 +46,22 @@
       # Native builds need the Bash named by make/vars.mk. Inside boxlite-fhs,
       # fixtures with a restricted PATH expect GNU Make's /bin/sh default.
       shellMake = pkgs.writeShellScriptBin "make" ''
+        # Test targets need boxlite-fhs: its /bin and /usr/bin hold the static
+        # fixtures that nested sandboxes can execute without /nix/store.
+        # Managed E2E needs the host's mounts and FUSE helper instead.
+        if [[ -z "''${BOXLITE_TEST_ENV:-}" ]]; then
+          for arg in "$@"; do
+            case "$arg" in
+              [A-Za-z_]*=*|-*|test:e2e*) ;;
+              test*)
+                if fhs=$(command -v boxlite-fhs); then
+                  exec "$fhs" make "$@"
+                fi
+                break
+                ;;
+            esac
+          done
+        fi
         if [[ ! -x /bin/bash ]]; then
           set -- SHELL=${pkgs.runtimeShell} "$@"
         elif ! command -v sh >/dev/null; then
@@ -79,6 +113,7 @@
       '';
       testEnv = pkgs.writeShellScriptBin "boxlite-fhs" ''
         set -eu
+        export BOXLITE_TEST_ENV=1
         scratch=$(mktemp -d)
         trap 'rm -rf -- "$scratch"' EXIT
         mkdir "$scratch/tmp"
@@ -99,14 +134,14 @@
       devShells.x86_64-linux.default = pkgs.mkShell {
         packages = with pkgs; [
           testEnv bash openssh uv
-          rustup gcc gnumake git curl wget file pkg-config patchelf
+          rustup gcc shellMake git curl wget file pkg-config patchelf
           cargo-nextest cargo-llvm-cov
           openssl gperf
           (python3.withPackages (ps: [ ps.pip ps.pyelftools ps.pytest ]))
           # Same minor as apps/go.work and CI.
           go_1_25
           golangci-lint jdk21_headless
-          nodejs_22 corepack postgresql_17 redis mountpoint-s3 docker-client docker-compose
+          nodejs_22 corepack postgresql_17 redis mountpointS3 docker-client docker-compose
           # clang-tools comes first: its clang-tidy wrapper adds the libc include
           # paths, which the bare libclang tools lack on a host without /usr/include.
           clang-tools

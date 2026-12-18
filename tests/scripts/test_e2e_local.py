@@ -331,7 +331,7 @@ class LocalE2ETest(unittest.TestCase):
 
     def test_compose_declares_all_dependency_services(self):
         compose = (local.E2E / "compose.yaml").read_text()
-        for service in ("postgres", "redis", "registry", "rauthy", "rustfs"):
+        for service in ("postgres", "redis", "registry", "rauthy", "rustfs", "gcs"):
             self.assertIn(f"  {service}:", compose)
 
     def test_environment_has_persistent_unpredictable_credentials_and_loopback_binding(self):
@@ -542,6 +542,56 @@ class LocalE2ETest(unittest.TestCase):
         self.assertTrue(local.owned_process([f"{home}/shims/0123456789abcdef/boxlite-shim"]))
         self.assertFalse(local.owned_process(["/tmp/elsewhere/shims/0123456789abcdef/boxlite-shim"]))
         self.assertFalse(local.owned_process([f"{home}/shims/abc/python3"]))
+
+    VOLUME = "/tmp/boxlite-volume-5bdcb089-1234-4c5f-8d9a-0123456789ab"
+    OTHER = "/tmp/boxlite-volume-00000000-0000-0000-0000-000000000001"
+    HOME = b"/tmp/ble2e-1000-instance/r"
+
+    def test_owned_volume_mounts_are_this_instances_tools_only(self):
+        environ = {
+            "10": {b"BOXLITE_HOME_DIR": self.HOME},
+            "11": {b"BOXLITE_HOME_DIR": b"/tmp/ble2e-1000-other/r"},
+            "12": {},
+        }
+        argv = {
+            "10": ["mount-s3", "bucket", self.VOLUME],
+            "11": ["mount-s3", "bucket", self.OTHER],
+            "12": ["mount-s3", "bucket", self.OTHER],
+        }
+
+        def read(pid):
+            return environ.get(pid, {})
+
+        owned = local.owned_volume_mounts(
+            {self.VOLUME, self.OTHER},
+            environ=read,
+            argv=argv.get,
+            home=self.HOME,
+            pids=["10", "11", "12", "self", "acpi"],
+        )
+
+        self.assertEqual(owned, {self.VOLUME: 10})
+
+    def test_unmount_volumes_stops_this_instances_tools_and_skips_live_ones(self):
+        signalled = []
+        removed = []
+
+        def rmdir(path):
+            if path == self.OTHER:
+                raise OSError("still mounted")
+            removed.append(path)
+
+        unmounted = local.unmount_volumes(
+            mounts={self.VOLUME: 10, self.OTHER: 11},
+            sigterm=signalled.append,
+            rmdir=rmdir,
+            ismount=lambda point: point == self.OTHER,
+            timeout=0.05,
+        )
+
+        self.assertEqual(signalled, [10, 11])
+        self.assertEqual(unmounted, 1)
+        self.assertEqual(removed, [self.VOLUME])
 
     def test_prune_box_dirs_removes_only_box_directories(self):
         with tempfile.TemporaryDirectory() as tmp:

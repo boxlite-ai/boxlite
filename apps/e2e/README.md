@@ -89,6 +89,14 @@ Run against an API/runner built from this branch with checkpoint storage enabled
 make test:e2e E2E_ARGS=cases/test_checkpoints.py
 ```
 
+The managed local stack provides this storage. `local.py` runs a `fake-gcs-server`
+Compose service (`gcs`, bound to `127.0.0.1:34444` and kept in the `gcs` volume),
+creates its `boxlite-e2e-checkpoints` bucket, and configures the API and runner as a
+deployed stage: `CHECKPOINTS_ENABLED=true`,
+`CHECKPOINT_ARCHIVE_PREFIX=gs://boxlite-e2e-checkpoints/checkpoints/`, and
+`STORAGE_EMULATOR_HOST` pointing at that service. The case then runs real guests
+against emulated object storage.
+
 Use the existing environment/profile authentication described below. The case
 requires `capabilities.checkpoints_enabled=true`; absence fails before creating
 a Box. It uses unique `e2e-` resource names, retains the suite's bounded Box

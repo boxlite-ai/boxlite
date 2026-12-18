@@ -31,16 +31,20 @@ is community-maintained, and is verified on x86_64 NixOS only.
 # Initialize this checkout's missing submodules, including new worktrees.
 nix develop -c make setup:submodules
 nix develop -c make cli
-nix develop -c boxlite-fhs make test:unit:vmm
-nix develop -c boxlite-fhs make test:unit:scripts test:vmm:boot test:apps:infra
-nix develop -c boxlite-fhs make test:unit:guest
-nix develop -c boxlite-fhs make test:unit:rust FILTER=jailer
+nix develop -c make test:unit:vmm
+nix develop -c make test:unit:scripts test:vmm:boot test:apps:infra
+nix develop -c make test:unit:guest
+nix develop -c make test:unit:rust FILTER=jailer
 ```
 
 Use the ordinary shell for builds and managed E2E. When `/bin/bash` is absent,
 the shell directs Make to the flake's Bash. Managed services need the host's
 mounts and FUSE helper. Finish builds before starting integration tests so they
 can stage a consistent set of guest artifacts.
+
+The shell's `make` runs `test*` targets through `boxlite-fhs` by itself, except
+`test:e2e*`. Hooks that call `make test...` get the same environment. Prefix a
+command with `boxlite-fhs` only when you run something other than `make`.
 
 `boxlite-fhs` runs a command in a private mount namespace on Linux hosts that
 allow unprivileged user namespaces. It supplies `/bin` and `/usr/bin` for
