@@ -133,6 +133,12 @@ func (r *interruptedRestore) Import(ctx context.Context, archive *checkpoint.Dow
 	return "", fmt.Errorf("lost import reply")
 }
 
+type pendingPredecessor struct{ nativeCheckpointRecovery }
+
+func (p pendingPredecessor) Remove(context.Context, string) error {
+	return fmt.Errorf("predecessor removal interrupted")
+}
+
 func TestCheckpointNativeCandidateOwnership(t *testing.T) {
 	ctx := t.Context()
 	image := "example.invalid/app@sha256:" + strings.Repeat("a", 64)
@@ -143,7 +149,7 @@ func TestCheckpointNativeCandidateOwnership(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, scenario := range []string{"occupied", "replaced", "restart", "destroy", "retire", "wrong-sequence", "reused-id", "reuse-recover", "reuse-public", "reuse-import", "reuse-conflict", "create-alias"} {
+	for _, scenario := range []string{"occupied", "replaced", "restart", "destroy", "retire", "wrong-sequence", "reused-id", "reuse-recover", "reuse-public", "reuse-import", "reuse-predecessor", "reuse-conflict", "create-alias"} {
 		t.Run(scenario, func(t *testing.T) {
 			home := t.TempDir()
 			previous := volumeMountBasePathOverride
@@ -195,6 +201,44 @@ func TestCheckpointNativeCandidateOwnership(t *testing.T) {
 				replay, err := c.RestoreCheckpoint(ctx, req, uuid.NewString(), artifacts, store)
 				if err != nil || replay.NativeID != backend.id || store.downloads != 1 {
 					t.Fatalf("lost native import: %+v %v downloads=%d", replay, err, store.downloads)
+				}
+				if scenario == "reuse-predecessor" {
+					next := req
+					next.OperationID, next.Sequence = uuid.NewString(), 2
+					r.Backend = pendingPredecessor{nativeCheckpointRecovery{client: c, target: target}}
+					if _, err := r.Restore(ctx, next, uuid.NewString()); err == nil || !strings.Contains(err.Error(), "predecessor removal interrupted") {
+						t.Fatalf("expected interrupted cleanup: %v", err)
+					}
+					// Destroy invalidates the journal and removes the published Box first.
+					published, err := c.nativeBoxID(target)
+					if err != nil || published == replay.NativeID {
+						t.Fatalf("missing replacement: %q %v", published, err)
+					}
+					lease, err := c.checkpointOperations().Lock(ctx, target)
+					if err != nil {
+						t.Fatal(err)
+					}
+					err = lease.Invalidate()
+					lease.Close()
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := c.runtime.Remove(ctx, published); err != nil {
+						t.Fatal(err)
+					}
+					if err := c.ImportBox(ctx, target, fixture.Path); err == nil {
+						t.Error("recreation discarded an outstanding predecessor")
+					}
+					if err := c.Destroy(ctx, target); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := c.runtime.GetInfo(ctx, replay.NativeID); !sdk.IsNotFound(err) {
+						t.Fatalf("predecessor escaped cleanup: %v", err)
+					}
+					if err := c.ImportBox(ctx, target, fixture.Path); err != nil {
+						t.Fatalf("recreation after cleanup failed: %v", err)
+					}
+					return
 				}
 				if scenario == "reuse-import" {
 					if err := c.Destroy(ctx, target); err != nil {
