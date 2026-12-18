@@ -9,7 +9,13 @@ import type { SocketAddress as NativeSocketAddress } from "node:net";
  * 3. Try/finally cleanup patterns
  */
 
-import type { CopyOptions } from "./copy.js";
+import {
+  copyInStream as streamCopyIn,
+  copyOutStream as streamCopyOut,
+  normalizeCopyStreamInput,
+  type CopyOptions,
+  type CopyStreamInput,
+} from "./copy.js";
 import type { ExecOptions, ExecResult } from "./exec.js";
 import { getJsBoxlite } from "./native.js";
 import type { Agents } from "./agents.js";
@@ -1077,6 +1083,24 @@ export class SimpleBox {
   ): Promise<void> {
     const box = await this._ensureBox();
     await box.copyOut(containerSrc, hostDest, options);
+  }
+
+  /** Stream raw tar bytes into `containerDest` (auto-aborts on stream or write error). */
+  async copyInStream(
+    stream: CopyStreamInput,
+    containerDest: string,
+    options?: CopyOptions,
+  ): Promise<void> {
+    const chunks = normalizeCopyStreamInput(stream);
+    await streamCopyIn(await this._ensureBox(), chunks, containerDest, options);
+  }
+
+  /** Stream raw tar bytes out of `containerSrc` (always closes the native stream in `finally`). */
+  async *copyOutStream(
+    containerSrc: string,
+    options?: CopyOptions,
+  ): AsyncGenerator<Buffer> {
+    yield* streamCopyOut(await this._ensureBox(), containerSrc, options);
   }
 
   /**
