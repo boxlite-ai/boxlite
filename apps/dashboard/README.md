@@ -1101,6 +1101,20 @@ same account without a trial.
 These billing fixtures persist through navigation and reloads in the same tab. Open a new
 tab, or a URL with another `preview` value, to switch fixtures.
 
+## Billing usage and cost
+
+Billing → Usage shows a **Usage & Cost** card under This Cycle, for organization
+owners only. It reads pure resource usage from `GET /organizations/:id/usage/boxes`
+(capped at 92 days, paginated and ordered by CPU usage descending) and estimates
+list-price costs client-side using Commerce's published `GET /usage-prices` rates.
+If list prices are unavailable, the card still renders archived resource hours and
+Box totals.
+
+Usage appears once a period is archived: a running Box shows up after it stops
+or its period rolls over at 24 hours. The cost is at list price per Box and can
+differ by a few cents from Cost Over Time, which charts what Commerce settled.
+In mock mode, `src/mocks/usage-handlers.ts` serves the endpoint.
+
 In the local mock preview, use `?preview=balance-subscription` for subscription-only,
 `?preview=balance-wallet` for wallet-only, or `?preview=balance-wallet-fallback`
 for an exhausted plan with wallet funding. Use `?preview=balance-empty` for exhausted wallet and
