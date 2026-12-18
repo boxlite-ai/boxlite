@@ -42,7 +42,7 @@ pub struct VmHandle {
 }
 
 impl VmmHandler for VmHandle {
-    fn vm_handle(&self, _session: &crate::GuestSession) -> Option<VmHandle> {
+    fn vm_handle(&self) -> Option<VmHandle> {
         Some(self.clone())
     }
 
@@ -77,7 +77,7 @@ impl VmHandle {
         Ok(Self::new(identity, handler))
     }
 
-    pub(in crate::vmm) fn new(identity: VmIdentity, handler: ShimHandler) -> Self {
+    pub(crate) fn new(identity: VmIdentity, handler: ShimHandler) -> Self {
         Self {
             run: Arc::new(RunningVm {
                 identity,
@@ -110,16 +110,18 @@ impl VmHandle {
         Ok(VmExitReason::Unknown)
     }
 
-    /// Ask the engine to stop, then terminate and reap the recorded launcher.
+    /// Stop and reap the recorded launcher. Libkrun has no engine control listener.
     pub async fn stop(&self) -> VmmResult<()> {
-        self.request_shutdown().await;
+        if self.run.identity.engine != VmmKind::Libkrun {
+            self.request_shutdown().await;
+        }
         let vm = self.clone();
         Ok(spawn_blocking(move || vm.stop_launcher(Duration::from_secs(2))).await??)
     }
 
     pub(crate) fn stop_with_timeout(&self, timeout: Duration) -> boxlite_shared::BoxliteResult<()> {
         // Synchronous cleanup can run on an SDK executor thread.
-        if self.run.identity.verify().is_ok() {
+        if self.run.identity.engine != VmmKind::Libkrun && self.run.identity.verify().is_ok() {
             use crate::vmm::vmm_socket::{
                 ControlOp, ControlReply, VmCommand, VmReply, exchange_for_run,
             };

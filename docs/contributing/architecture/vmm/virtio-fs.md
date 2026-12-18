@@ -9,7 +9,7 @@ flowchart TD
     A["BoxOptions.volumes: Vec<VolumeSpec>"] --> B["resolve_user_volumes: Vec<ResolvedVolume>"]
     B --> C{"subpath"}
     C -->|None| D["Authorized host directory"]
-    C -->|Some filename| E["stage_single_file: shared/user-volumes/uservolN"]
+    C -->|Some filename| E["Stage one file per export directory"]
     E -->|rw| F["Hardlink to original inode; EXDEV fails"]
     E -->|ro| G["Startup copy; separate inode"]
     D --> H["ContainerVolumeManager"]
@@ -40,21 +40,23 @@ Device tag identifies the device; export key selects a child of its synthetic ro
 symlinks and rejects equal roots or either direction of directory containment,
 regardless of read-only flags, naming both conflicting export keys. A share
 must not become reachable through another export with different policy or
-isolation boundaries. In particular, the existing
-`shared/user-volumes/<tag>` staging layout cannot be used with this aggregate
-builder alongside SHARED: configuration fails rather than exposing the staged
-file through SHARED. Independent sibling directories remain valid. This is a
-configuration-time path check, not protection against concurrent host namespace
-changes or aliases introduced by bind mounts.
+isolation boundaries.
 
-The existing libkrun preparation remains unchanged: single files are staged under
-`shared/user-volumes/<tag>`, with writable hardlinks and read-only startup copies.
-The legacy builders keep empty aggregate identity fields. Guest initialization
-uses the original input-order mount loop for those batches, without new sorting
-or rollback. Only batches carrying `device_tag` or `export_key` enter the aggregate
-planner; malformed aggregate identities fail validation there. Dynamic attachment
-and existing block-device mount behavior remain unchanged. This PR adds no host
-staging migration, sandbox grants or runtime stop/cleanup changes.
+Native stages each file in `user-volumes/<tag>/` beside `shared/` in the box
+directory. The shim gets access to that tag directory with the mount's write
+policy. On retry, the host unlinks staged copies and hard links left inside
+SHARED before exporting it.
+
+Unexpected staging entries block startup so they cannot become reachable
+through SHARED. The configuration-time check cannot detect concurrent host
+namespace changes or aliases introduced by bind mounts.
+
+Libkrun stages single files under `shared/user-volumes/<tag>`. Both engines
+use writable hard links and read-only startup copies.
+
+Legacy builders leave aggregate identity fields empty, so the guest mounts
+those batches in input order. Only batches carrying `device_tag` or `export_key`
+enter the aggregate planner, which rejects malformed identities.
 
 ## Data structures and ownership
 
@@ -182,9 +184,8 @@ wrap it. `ActivationContext` owns RAM, queues and the interrupt interface and
 is held by `Fs` during activation. `MountedVolumes(Vec<PathBuf>)` records mounts
 created for the current guest aggregate batch and unmounts them in reverse order
 unless committed. Legacy configurations return an empty guard that does not
-take over cleanup of legacy mounts. Host single-file staging and its lifecycle
-remain unchanged; these objects do not transfer ownership of the original host
-files.
+take over cleanup of legacy mounts. The host owns the staged entries and the
+original files.
 
 ## Device requests and replies
 
@@ -312,7 +313,6 @@ sequenceDiagram
     end
 ```
 
-Host staging, sandbox authorization and libkrun shutdown behavior are unchanged.
 A native worker shutdown failure retains potentially accessed RAM according to
 the common VMM lifecycle. Aggregate rollback applies only to explicitly selected
 aggregate batches; legacy-only batches keep their original failure semantics.

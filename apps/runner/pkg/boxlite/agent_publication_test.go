@@ -21,6 +21,33 @@ func installOpenCodeFixture(t *testing.T, root string) string {
 	return release
 }
 
+func TestAgentPublicationGuestRuntime(t *testing.T) {
+	c := &Client{testAgentRoot: t.TempDir()}
+	release := installOpenCodeFixture(t, c.testAgentRoot)
+	writeAgentFixture(t, release, "launch.sh")
+	if _, err := c.planAgentMounts(nil); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("incomplete runtime was accepted: %v", err)
+	}
+	writeAgentFixture(t, release, "opencode-musl", "libstdc++.so.6", "libgcc_s.so.1")
+	plan, err := c.planAgentMounts(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for guest, source := range map[string]string{
+		"opencode": "launch.sh", "opencode-glibc": "opencode",
+		"opencode-musl": "opencode-musl", "libstdc++.so.6": "libstdc++.so.6", "libgcc_s.so.1": "libgcc_s.so.1",
+	} {
+		from, err := os.Stat(filepath.Join(release, source))
+		if err != nil {
+			t.Fatal(err)
+		}
+		to, err := os.Stat(filepath.Join(plan.bundle, "opencode", guest))
+		if err != nil || !os.SameFile(from, to) {
+			t.Fatalf("guest %s does not pin %s: %v", guest, source, err)
+		}
+	}
+}
+
 func TestAgentPublicationRejectsUnsafeDirectories(t *testing.T) {
 	c := &Client{testAgentRoot: t.TempDir()}
 	installOpenCodeFixture(t, c.testAgentRoot)
@@ -62,9 +89,8 @@ func TestAgentPublicationInterruptedRelease(t *testing.T) {
 	if err := os.Mkdir(script, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	var linkErr *os.LinkError
-	if path, err := m.publishBundle(); path != "" || !errors.As(err, &linkErr) || linkErr.Old != script {
-		t.Fatalf("unlinked script: bundle=%q, err=%v", path, err)
+	if path, err := m.publishBundle(); path != "" || err == nil || err.Error() != "unsafe agent installation at "+script {
+		t.Fatalf("directory replacing script: bundle=%q, err=%v", path, err)
 	}
 	entries, err := os.ReadDir(filepath.Join(m.root, agentTarget, ".bundles"))
 	if err != nil || len(entries) != 0 {

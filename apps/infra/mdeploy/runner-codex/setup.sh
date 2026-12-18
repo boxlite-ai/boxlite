@@ -3,7 +3,8 @@ set -eu
 # shellcheck source=common.sh
 . "${0%/*}/common.sh"
 [ "$(uname -s)/$(uname -m)" = Linux/x86_64 ]
-for helper in cat curl od tr nohup readlink sleep; do
+command -v curl >/dev/null || [ -x "$dir/busybox" ]
+for helper in cat od tr nohup readlink sleep; do
   command -v "$helper" >/dev/null
 done
 mkdir -p "$CODEX_HOME"
