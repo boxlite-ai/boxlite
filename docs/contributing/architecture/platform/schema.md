@@ -1022,9 +1022,14 @@ PostgreSQL. The API checks it under the Box lock before committing ownership.
 | `activeJobId`, `targetSequence` | Durable job to replay and restore sequence shared with checkpoint recovery |
 | `state`, `blockReason`, `checkedAt` | Current phase, reason for waiting and last scheduling check |
 
-The API advances from export to import to source discard. A rolled-back
-migration removes its target candidate and source archive before deleting the
-row.
+The API advances from export to import to source discard. A destination
+preparation job owns only the Box's BACKUP slot. It cannot claim
+`runnerId`, `activeJobId` or `targetSequence`.
+
+Rollback removes the candidate and archive before releasing the row.
+A rejected source retains its failed `exportJobId` with an empty `arcPath`
+in `pending_export` after cleanup. The API keeps the reason visible until
+the Box changes or drain ends.
 
 A completed move retains its row until the Box is reclaimed or marked
 again. Physical Box deletion and Runner retirement wait for outstanding cleanup.

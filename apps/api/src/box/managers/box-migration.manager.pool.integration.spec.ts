@@ -384,15 +384,105 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
     expect(await jobs.count()).toBe(0)
   })
 
-  async function confirmImage(box: Box) {
+  async function confirmImage(box: Box, agentMounts: string | null = 'none') {
     const check = await jobs.findOneByOrFail({ type: JobType.EXPORT_BOX, resourceId: box.id })
     expect(check.getPayload()?.checkImageAt).toBeTruthy()
     await jobs.update(check.id, {
       status: JobStatus.COMPLETED,
       completedAt: new Date(),
-      resultMetadata: JSON.stringify({ pinnedImage: 'alpine@sha256:' + 'b'.repeat(64) }),
+      resultMetadata: JSON.stringify({ pinnedImage: 'alpine@sha256:' + 'b'.repeat(64), agentMounts }),
     })
+    return check
   }
+
+  it.each(['unsupported', null])('keeps the source running with mount classification %s', async (mounts) => {
+    const box = await running()
+    await recordRun(box, 72)
+    const service = drainService()
+    await service.markBoxesOnDrainingRunners()
+    await confirmImage(box, mounts)
+    await service.markBoxesOnDrainingRunners()
+    expect((await boxes.findOneByOrFail({ id: box.id })).state).toBe(BoxState.STARTED)
+    expect(await jobs.countBy({ type: JobType.STOP_BOX })).toBe(0)
+    if (mounts) {
+      expect(await jobs.count()).toBe(1)
+      expect((await service.runnerService.drainStatus(drainingRunnerId)).boxes[0].reason).toMatch(/mount/i)
+    }
+  })
+
+  it('tries another candidate after a negative probe even if the next scan runs late', async () => {
+    const box = await running()
+    await recordRun(box, 72)
+    const service = drainService()
+    const scan = () => service.markBoxesOnDrainingRunners()
+    await scan()
+    await confirmImage(box, 'required')
+    await scan()
+    expect(await jobs.countBy({ type: JobType.STOP_BOX })).toBe(0)
+    const probe = await jobs.findOneByOrFail({ type: JobType.IMPORT_BOX })
+    await jobs.update(probe.id, {
+      status: JobStatus.COMPLETED,
+      completedAt: new Date(Date.now() - 75_000),
+      resultMetadata: JSON.stringify({ agentsReady: false }),
+    })
+    const alternative = randomUUID()
+    const runners = dataSource.getRepository(Runner)
+    const target = await runners.findOneByOrFail({ id: targetRunnerId })
+    await runners.insert({ ...target, id: alternative, name: alternative, apiKey: alternative })
+    service.runnerService.findAvailableRunners = async () => [
+      target,
+      await runners.findOneByOrFail({ id: alternative }),
+    ]
+    await scan()
+    const next = await jobs.findOneByOrFail({ type: JobType.IMPORT_BOX, status: JobStatus.PENDING })
+    expect(next.runnerId).toBe(alternative)
+    await jobs.update(next.id, {
+      status: JobStatus.COMPLETED,
+      completedAt: new Date(),
+      resultMetadata: JSON.stringify({ agentsReady: true }),
+    })
+    await runners.update(alternative, { draining: true })
+    service.runnerService.findAvailableRunners = async () => [target]
+    await scan()
+    expect(await jobs.countBy({ type: JobType.STOP_BOX })).toBe(0)
+  })
+
+  it('requires a recent target probe for the exact source check before forcing stop', async () => {
+    const box = await running()
+    await recordRun(box, 72)
+    const service = drainService()
+    const scan = () => service.markBoxesOnDrainingRunners()
+    await scan()
+    const source = await confirmImage(box, 'required')
+    await scan()
+    expect(await jobs.countBy({ type: JobType.STOP_BOX })).toBe(0)
+    const probe = () => jobs.findOneByOrFail({ type: JobType.IMPORT_BOX, status: JobStatus.PENDING })
+    const first = await probe()
+    expect(first.runnerId).toBe(targetRunnerId)
+    expect(first.getPayload()).toEqual({ checkAgentsFor: source.id })
+    await scan()
+    expect(await jobs.count()).toBe(2)
+    const complete = (job: Job, ready: boolean, completedAt = new Date()) =>
+      jobs.update(job.id, {
+        status: JobStatus.COMPLETED,
+        completedAt,
+        resultMetadata: JSON.stringify({ agentsReady: ready }),
+      })
+    await complete(first, false)
+    await scan()
+    expect((await service.runnerService.drainStatus(drainingRunnerId)).boxes[0].reason).toMatch(/agent/i)
+    expect(await jobs.countBy({ type: JobType.STOP_BOX })).toBe(0)
+    await complete(first, true, new Date(Date.now() - 600_000))
+    await scan()
+    const second = await probe()
+    await complete(second, true)
+    await jobs.update(second.id, { payload: JSON.stringify({ checkAgentsFor: randomUUID() }) })
+    await scan()
+    expect(await jobs.countBy({ type: JobType.STOP_BOX })).toBe(0)
+    await complete(await probe(), true)
+    await scan()
+    expect(await jobs.countBy({ type: JobType.STOP_BOX, runnerId: drainingRunnerId })).toBe(1)
+  })
 
   it('stops once at 72 hours across usage rollovers even after a label update', async () => {
     const box = await running()
@@ -495,7 +585,7 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
     },
   )
 
-  async function exportBox(manager: BoxMigrationManager, box: Box) {
+  async function exportBox(manager: BoxMigrationManager, box: Box, requiresAgents = false) {
     await manager.submitMigrationJobs()
     const job = await jobs.findOneByOrFail({ resourceId: box.id, type: JobType.EXPORT_BOX, status: JobStatus.PENDING })
     const ref = job.getPayload()
@@ -512,10 +602,75 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
         sha256: 'a'.repeat(64),
         pinnedImage: 'alpine@sha256:' + 'b'.repeat(64),
         sourceNativeId: 'captured-native',
+        requiresAgents,
       }),
     })
     await manager.submitMigrationJobs()
   }
+
+  it('checks the destination before assigning an Agent archive and never repeats the export while blocked', async () => {
+    const box = await parked()
+    const manager = makeManager()
+    await exportBox(manager, box, true)
+    await manager.submitMigrationJobs()
+    const probe = await jobs.findOneByOrFail({ type: JobType.IMPORT_BOX })
+    const row = await migrations.findOneByOrFail({ boxId: box.id })
+    expect(probe.getPayload()).toEqual({ checkAgentsFor: row.exportJobId })
+    expect(row).toMatchObject({ activeJobId: null, runnerId: null, targetSequence: 0 })
+    await jobs.update(probe.id, {
+      status: JobStatus.COMPLETED,
+      completedAt: new Date(),
+      resultMetadata: JSON.stringify({ agentsReady: false }),
+    })
+    await manager.submitMigrationJobs()
+    expect((await migrations.findOneByOrFail({ boxId: box.id })).blockReason).toMatch(/agent/i)
+    expect(await jobs.count()).toBe(2)
+    await jobs.update(probe.id, { completedAt: new Date(Date.now() - 600_000) })
+    await manager.submitMigrationJobs()
+    const next = await jobs.findOneByOrFail({ type: JobType.IMPORT_BOX, status: JobStatus.PENDING })
+    await jobs.update(next.id, {
+      status: JobStatus.COMPLETED,
+      completedAt: new Date(),
+      resultMetadata: JSON.stringify({ agentsReady: true }),
+    })
+    await manager.submitMigrationJobs()
+    expect(
+      (await jobs.findOneByOrFail({ type: JobType.IMPORT_BOX, status: JobStatus.PENDING })).getPayload(),
+    ).toMatchObject({ targetSequence: 1, targetBoxId: box.id })
+    expect(await jobs.countBy({ type: JobType.EXPORT_BOX })).toBe(1)
+  })
+
+  it.each([
+    ['cancel', 'mounts', /mount/i],
+    ['change', 'image', /digest/i],
+  ] as const)('holds a rejected source after rollback until %s', async (release, sourceBlock, reason) => {
+    const box = await parked()
+    const manager = makeManager()
+    await manager.submitMigrationJobs()
+    const capture = await jobs.findOneByOrFail({ type: JobType.EXPORT_BOX })
+    await jobs.update(capture.id, {
+      status: JobStatus.FAILED,
+      resultMetadata: JSON.stringify({ sourceBlock, operationId: capture.getPayload().checkpointId }),
+      completedAt: new Date(),
+    })
+    await manager.submitMigrationJobs()
+    for (const status of [JobStatus.FAILED, JobStatus.COMPLETED]) {
+      await manager.submitRollbackJobs()
+      const cleanup = await jobs.findOneByOrFail({ type: JobType.ROLLBACK_EXPORT_BOX, status: JobStatus.PENDING })
+      await jobs.update(cleanup.id, { status, completedAt: new Date() })
+      await manager.submitRollbackJobs()
+    }
+    await manager.submitRollbackJobs()
+    await repository().markParkedBoxesForExport([drainingRunnerId])
+    await manager.submitMigrationJobs()
+    expect(await jobs.countBy({ type: JobType.EXPORT_BOX })).toBe(1)
+    expect((await migrations.findOneByOrFail({ boxId: box.id })).blockReason).toMatch(reason)
+    if (release === 'cancel') await dataSource.getRepository(Runner).update(drainingRunnerId, { draining: false })
+    else await boxes.update(box.id, { labels: { changed: 'true' } })
+    await manager.submitMigrationJobs()
+    await manager.submitRollbackJobs()
+    expect(await migrations.count()).toBe(0)
+  })
 
   it(
     'submits IMPORT_BOX with only one pool connection and completes an already-dispatched import after drain cancellation',

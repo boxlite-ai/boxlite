@@ -818,7 +818,7 @@ func TestMigrationNativeDiskAcrossIndependentRunners(t *testing.T) {
 	artifacts := checkpoint.Artifacts{Root: filepath.Join(a.homeDir, "work", "checkpoints")}
 	ref := checkpoint.Reference{CheckpointID: uuid.NewString(), ExportJobID: uuid.NewString(), SourceBoxID: publicID, ArcPath: "gs://test-bucket/migrations/" + uuid.NewString() + "/archive.boxlite"}
 	archive, err := artifacts.Export(ctx, ref, func(ctx context.Context, dir string) (checkpoint.CaptureResult, error) {
-		return a.ExportCheckpoint(ctx, publicID, dir, checkpoint.KindDisk)
+		return a.ExportMigration(ctx, publicID, dir)
 	})
 	if err != nil || archive.SourceNativeID != native {
 		t.Fatalf("capture: %+v %v", archive, err)
@@ -947,6 +947,63 @@ func migrationRunner(t *testing.T) *Client {
 	return c
 }
 
+type lostMigrationReceipt struct {
+	nativeCheckpointRecovery
+	id string
+}
+
+func (b *lostMigrationReceipt) Import(ctx context.Context, archive *checkpoint.DownloadedArchive, env map[string]string, name string) (string, error) {
+	id, err := b.nativeCheckpointRecovery.Import(ctx, archive, env, name)
+	if err != nil {
+		return "", err
+	}
+	b.id = id
+	return "", fmt.Errorf("interrupted after native import")
+}
+
+func TestMigrationReplayWithoutAgents(t *testing.T) {
+	ctx := t.Context()
+	image := "example.invalid/app@sha256:" + strings.Repeat("a", 64)
+	fixture := checkpointSourceFixture(t, image)
+	data, err := os.ReadFile(fixture.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, scenario := range []string{"interrupted", "preexisting"} {
+		t.Run(scenario, func(t *testing.T) {
+			c := migrationRunner(t)
+			id, op := uuid.NewString(), uuid.NewString()
+			record := checkpoint.Artifact{
+				Reference:      checkpoint.Reference{CheckpointID: op, ExportJobID: uuid.NewString(), SourceBoxID: id, ArcPath: "gs://test-bucket/migrations/" + op + "/archive.boxlite"},
+				SourceNativeID: "source", SHA256: fixture.SHA256, SizeBytes: int64(len(data)), PinnedImage: image,
+			}
+			req := checkpoint.RestoreRequest{OperationID: op, Target: id, Sequence: 1, Mode: "create", Archive: record, PlatformEnv: map[string]string{"BOXLITE_BOX_ID": id}}
+			artifacts := checkpoint.Artifacts{Root: t.TempDir()}
+			store := &nativeArchiveStore{data: data}
+			if scenario == "preexisting" {
+				bx, err := c.runtime.Import(ctx, fixture.Path, "checkpoint-"+op)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer bx.Close()
+				if _, err := c.RestoreCheckpoint(ctx, req, uuid.NewString(), artifacts, store); err == nil {
+					t.Fatal("adopted a candidate before the journal entered importing")
+				}
+				return
+			}
+			backend := &lostMigrationReceipt{nativeCheckpointRecovery: nativeCheckpointRecovery{client: c, target: id, migration: true}}
+			first := checkpoint.Restorer{Operations: c.checkpointOperations(), Backend: backend, Artifacts: artifacts, Store: store}
+			if _, err := first.Restore(ctx, req, uuid.NewString()); err == nil || backend.id == "" {
+				t.Fatalf("failed to interrupt after import: id=%s err=%v", backend.id, err)
+			}
+			replay, err := c.RestoreCheckpoint(ctx, req, uuid.NewString(), artifacts, store)
+			if err != nil || replay.NativeID != backend.id || store.downloads != 1 {
+				t.Fatalf("failed to recover original candidate %s: %+v err=%v downloads=%d", backend.id, replay, err, store.downloads)
+			}
+		})
+	}
+}
+
 func TestMigrationCodexReceipt(t *testing.T) {
 	ctx := t.Context()
 	root := t.TempDir()
@@ -972,6 +1029,8 @@ func TestMigrationCodexReceipt(t *testing.T) {
 			}
 			if scenario == "checkpoint" {
 				record.SourceNativeID = ""
+			} else {
+				record.RequiresAgents = true
 			}
 			req := checkpoint.RestoreRequest{OperationID: op, Target: id, Sequence: 1, Mode: "create", Archive: record, PlatformEnv: map[string]string{"BOXLITE_BOX_ID": id}}
 			if scenario == "interrupted" {
@@ -980,8 +1039,8 @@ func TestMigrationCodexReceipt(t *testing.T) {
 					t.Fatal(err)
 				}
 				defer bx.Close()
-				if _, err := c.RestoreCheckpoint(ctx, req, uuid.NewString(), artifacts, store); err == nil {
-					t.Fatal("published a candidate with no trusted bind receipt")
+				if _, err := c.RestoreCheckpoint(ctx, req, uuid.NewString(), artifacts, store); err == nil || !strings.Contains(err.Error(), "lacks a verified agent bind") {
+					t.Fatalf("expected rejection for a missing trusted bind receipt, got %v", err)
 				}
 				return
 			}
@@ -1040,6 +1099,49 @@ func TestMigrationCodexReceipt(t *testing.T) {
 	}
 }
 
+func TestDrainPreflightSourceMounts(t *testing.T) {
+	if os.Getenv("BOXLITE_TEST_MIGRATION_VM") != "1" {
+		t.Skip("requires a virtualization-capable host")
+	}
+	ctx := t.Context()
+	c := migrationRunner(t)
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.testAgentRoot = root
+	release := installOpenCodeFixture(t, root)
+	id := uuid.NewString()
+	bx, err := c.runtime.Create(ctx, "docker.io/library/alpine:3.21", sdk.WithName(id),
+		sdk.WithCmd("sleep", "240"), sdk.WithAutoRemove(false), sdk.WithBindMountReadOnly(release, openCodeTarget))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bx.Close()
+	if err := bx.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer bx.Stop(ctx)
+	pin, _, err := c.runningImage(ctx, id)
+	if err != nil || pin == "" {
+		t.Fatalf("expected a pinnable disk, got %q, %v", pin, err)
+	}
+	approved, mounts, err := c.MigrationSource(ctx, id)
+	if err != nil || approved != "" || mounts != "unsupported" {
+		t.Errorf("OpenCode alone allowed past preflight: approved=%q mounts=%q err=%v", approved, mounts, err)
+	}
+	info, err := bx.Info(ctx)
+	if err != nil || info.State != sdk.StateRunning {
+		t.Fatalf("source did not stay up: %+v, %v", info, err)
+	}
+	if err := bx.Stop(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.ExportMigration(ctx, id, t.TempDir()); err == nil || !strings.Contains(err.Error(), "mount") {
+		t.Fatalf("unsupported stopped source allowed to export: %v", err)
+	}
+}
+
 func TestDrainGuestFileRoundTrip(t *testing.T) {
 	if os.Getenv("BOXLITE_TEST_MIGRATION_VM") != "1" {
 		t.Skip("set BOXLITE_TEST_MIGRATION_VM=1 on a virtualization-capable host")
@@ -1080,9 +1182,12 @@ func drainGuestFileRoundTrip(t *testing.T, separate bool) {
 		t.Fatal(err)
 	}
 	value := uuid.NewString()
-	verified, err := a.MigrationImage(ctx, id)
+	verified, mounts, err := a.MigrationSource(ctx, id)
 	if err != nil || !strings.Contains(verified, "@sha256:") {
 		t.Fatalf("running source was not pinnable: %q %v", verified, err)
+	}
+	if mounts != "required" {
+		t.Errorf("missing agent requirement: %q %v", mounts, err)
 	}
 	wrote, err := bx.Exec(ctx, "sh", "-c", `umask 077 && mkdir -p /root/.codex && printf %s "$1" > /drain-proof && cp /drain-proof /root/.codex/auth.json`, "sh", value)
 	if err != nil || wrote.ExitCode != 0 {
@@ -1094,10 +1199,14 @@ func drainGuestFileRoundTrip(t *testing.T, separate bool) {
 	ref := checkpoint.Reference{CheckpointID: uuid.NewString(), ExportJobID: uuid.NewString(), SourceBoxID: id, ArcPath: "gs://local-fixture/migrations/" + uuid.NewString() + "/archive.boxlite"}
 	artifacts := checkpoint.Artifacts{Root: filepath.Join(a.homeDir, "work", "checkpoints")}
 	rec, err := artifacts.Export(ctx, ref, func(ctx context.Context, dir string) (checkpoint.CaptureResult, error) {
-		return a.ExportCheckpoint(ctx, id, dir, checkpoint.KindDisk)
+		return a.ExportMigration(ctx, id, dir)
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+	raw, err := json.Marshal(rec)
+	if err != nil || !bytes.Contains(raw, []byte(`"requiresAgents":true`)) {
+		t.Fatal("export lost the agent requirement")
 	}
 	if verified != rec.PinnedImage {
 		t.Fatalf("preflight and export disagree: %q, %q", verified, rec.PinnedImage)
@@ -1116,7 +1225,7 @@ func drainGuestFileRoundTrip(t *testing.T, separate bool) {
 	if err := imported.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if pin, err := legacy.MigrationImage(ctx, id); err != nil || pin != "" {
+	if pin, _, err := legacy.MigrationSource(ctx, id); err != nil || pin != "" {
 		t.Fatalf("legacy source unexpectedly pinnable: %q %v", pin, err)
 	}
 	if result, err := imported.Exec(ctx, "cat", "/drain-proof"); err != nil || result.ExitCode != 0 || result.Stdout != value {

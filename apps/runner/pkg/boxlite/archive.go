@@ -5,6 +5,7 @@ package boxlite
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"slices"
@@ -21,23 +22,65 @@ func checkpointImage(info *boxlite.BoxInfo) (string, error) {
 	return checkpoint.PinImage(info.Image, digest)
 }
 
-// MigrationImage checks the running source without exporting it or resolving a tag again.
-func (c *Client) MigrationImage(ctx context.Context, id string) (string, error) {
+// Bind the image and mount checks to a single native identity.
+func (c *Client) runningImage(ctx context.Context, id string) (string, string, error) {
 	info, err := c.nativeBoxInfo(ctx, id)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	if info.State != boxlite.StateRunning {
-		return "", fmt.Errorf("migration source is not running")
+		return "", "", fmt.Errorf("migration source is not running")
 	}
 	pinned, err := checkpointImage(info)
 	if err != nil {
-		return "", nil
+		return "", info.ID, nil
 	}
-	return pinned, nil
+	return pinned, info.ID, nil
+}
+
+func (c *Client) MigrationSource(ctx context.Context, id string) (string, string, error) {
+	pin, native, err := c.runningImage(ctx, id)
+	if err != nil || pin == "" {
+		return "", "", err
+	}
+	required, err := c.migrationRequiresAgents(ctx, native)
+	if errors.Is(err, checkpoint.ErrMigrationMounts) {
+		return "", "unsupported", nil
+	}
+	if err != nil {
+		return "", "", err
+	}
+	if required {
+		return pin, "required", nil
+	}
+	return pin, "none", nil
+}
+
+func (c *Client) migrationRequiresAgents(ctx context.Context, native string) (bool, error) {
+	box, err := c.runtime.Get(ctx, native)
+	if err != nil {
+		return false, err
+	}
+	defer box.Close()
+	options, err := box.Mount().RunnerExportMounts(ctx)
+	if err != nil {
+		return false, err
+	}
+	if options["volumes"] == nil || options["mounts"] == nil {
+		return false, fmt.Errorf("missing export mount configuration")
+	}
+	return c.checkMigrationMounts(options)
+}
+
+func (c *Client) ExportMigration(ctx context.Context, id, dir string) (checkpoint.CaptureResult, error) {
+	return c.captureCheckpoint(ctx, id, dir, checkpoint.KindDisk, true)
 }
 
 func (c *Client) ExportCheckpoint(ctx context.Context, boxId, destDir, kind string) (checkpoint.CaptureResult, error) {
+	return c.captureCheckpoint(ctx, boxId, destDir, kind, false)
+}
+
+func (c *Client) captureCheckpoint(ctx context.Context, boxId, destDir, kind string, migration bool) (checkpoint.CaptureResult, error) {
 	requiredState, options := boxlite.StateStopped, boxlite.ExportOptions{}
 	switch kind {
 	case "", checkpoint.KindDisk:
@@ -63,11 +106,18 @@ func (c *Client) ExportCheckpoint(ctx context.Context, boxId, destDir, kind stri
 	if err != nil {
 		return checkpoint.CaptureResult{}, err
 	}
+	var requiresAgents bool
+	if migration {
+		requiresAgents, err = c.migrationRequiresAgents(ctx, info.ID)
+		if err != nil {
+			return checkpoint.CaptureResult{}, err
+		}
+	}
 	archive, err := c.exportBoxWithOptions(ctx, boxId, destDir, options)
 	if err != nil {
 		return checkpoint.CaptureResult{}, err
 	}
-	result := checkpoint.CaptureResult{ArchivePath: archive, PinnedImage: pinned, SourceNativeID: info.ID}
+	result := checkpoint.CaptureResult{ArchivePath: archive, PinnedImage: pinned, SourceNativeID: info.ID, RequiresAgents: requiresAgents}
 	if options.IncludeMemory {
 		result.MemorySizeBytes, err = readExportedCheckpointMemorySizeBytes(destDir, archive)
 		if err != nil {

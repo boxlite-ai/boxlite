@@ -312,7 +312,7 @@ func TestMigrationImageNeedsTheOriginalDigestOnARunningBox(t *testing.T) {
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, checkpointWireBox("native", "source", tc.state, tc.image))
 		})
-		got, err := client.MigrationImage(t.Context(), "source")
+		got, _, err := client.runningImage(t.Context(), "source")
 		if got != tc.want || (err != nil) != (tc.state != "running") {
 			t.Fatalf("image=%s state=%s: got %q, %v", tc.image, tc.state, got, err)
 		}
@@ -337,21 +337,34 @@ func TestMigrationDiscardWaitsForPhysicalCleanup(t *testing.T) {
 		_, _ = io.WriteString(w, checkpointWireBox(captured, "target", "stopped", "app"))
 	})
 	dir := filepath.Join(client.homeDir, "boxes", captured)
-	if err := os.MkdirAll(dir, 0700); err != nil {
+	disks := filepath.Join(dir, "disks")
+	if err := os.MkdirAll(disks, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(disks, "disk.qcow2"), []byte("old disk"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	discard := func() error { return client.DiscardMigrationSource(t.Context(), "target", captured) }
-	if err := discard(); err == nil || !removed.Load() {
-		t.Errorf("discard must stay pending after native deletion leaves the source directory: %v", err)
-	}
-	if err := discard(); err == nil {
-		t.Error("absent native record hid an unreclaimed source directory")
-	}
-	if err := os.Remove(dir); err != nil {
-		t.Fatal(err)
+	if os.Geteuid() != 0 {
+		if err := os.Chmod(disks, 0500); err != nil {
+			t.Fatal(err)
+		}
+		err := discard()
+		if restoreErr := os.Chmod(disks, 0700); restoreErr != nil {
+			t.Fatal(restoreErr)
+		}
+		if err == nil || !removed.Load() {
+			t.Fatalf("read-only source must remain pending after native removal: %v", err)
+		}
 	}
 	if err := discard(); err != nil {
-		t.Fatalf("retry after cleanup: %v", err)
+		t.Fatalf("retry did not reclaim orphaned source: %v", err)
+	}
+	if _, err := os.Lstat(dir); !os.IsNotExist(err) {
+		t.Fatalf("source directory remains after cleanup: %v", err)
+	}
+	if err := discard(); err != nil {
+		t.Fatalf("duplicate discard: %v", err)
 	}
 }
 

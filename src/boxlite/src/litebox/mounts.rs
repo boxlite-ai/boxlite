@@ -176,6 +176,21 @@ impl MountHandle {
         self.backend.mount_remove(target.as_ref()).await
     }
 
+    /// Return only the two mount fields that a local disk export would write.
+    /// Runtime mount listing omits archive format details and requires native VMM.
+    #[doc(hidden)]
+    pub async fn runner_export_mounts(&self) -> BoxliteResult<serde_json::Value> {
+        let local = Arc::clone(&self.backend)
+            .as_any_arc()
+            .downcast::<super::box_impl::BoxImpl>()
+            .map_err(|_| BoxliteError::Unsupported("export mounts require a local box".into()))?;
+        let options = local.options_for_copy().await?;
+        Ok(serde_json::json!({
+            "volumes": options.volumes,
+            "mounts": options.mounts,
+        }))
+    }
+
     /// Read effective declarations and current delivery progress from the store.
     pub async fn list(&self) -> BoxliteResult<Vec<MountInfo>> {
         self.backend.mount_list().await

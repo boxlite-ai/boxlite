@@ -39,10 +39,68 @@ export function exportBlockReason(box: Box, source: Runner, prefix?: string): st
   return null
 }
 
+export const MOUNT_BLOCK = 'Unsupported source mounts for migration'
+export const IMAGE_BLOCK = 'Cannot pin the original image digest for migration'
+const AGENT_CHECK = 'Checking destination Agent tools for migration'
+const AGENT_BLOCK = 'Destination Agent tools or Codex receipt storage unavailable. Waiting to retry'
+
+export type SourceCheck = 'checking' | 'blocked' | 'mounts' | 'ready' | 'failed' | { agentsFor: string }
+
+// A successful preparation covers two missed minute scans. A failed one
+// lets the next scan try again without re-uploading the disk.
+const AGENT_READY_MS = 3 * 60_000
+const AGENT_RETRY_MS = 60_000
+
+type AgentTarget =
+  | { state: 'ready'; id: string; expiresAt: number; reason: string }
+  | { state: 'probe'; id: string; reason: string }
+  | { state: 'wait'; reason: string }
+
+export async function migrationAgentTarget(
+  manager: EntityManager,
+  boxId: string,
+  candidates: string[],
+  sourceJobId: string,
+): Promise<AgentTarget> {
+  const checks = await manager
+    .createQueryBuilder(Job, 'j')
+    .distinctOn(['j.runnerId'])
+    .where({ type: JobType.IMPORT_BOX, resourceType: ResourceType.BACKUP, resourceId: boxId })
+    .orderBy('j.runnerId')
+    .addOrderBy('j.createdAt', 'DESC')
+    .getMany()
+  const now = Date.now()
+  if (checks.some((job) => !job.completedAt)) return { state: 'wait', reason: AGENT_CHECK }
+  const attempted = new Map<string, number>()
+  for (const job of checks) {
+    if (job.getPayload()?.checkAgentsFor !== sourceJobId || !candidates.includes(job.runnerId)) continue
+    const completed = job.completedAt.getTime()
+    if (job.status === JobStatus.COMPLETED && job.getResultMetadata()?.agentsReady === true) {
+      const expiresAt = Math.min(job.createdAt.getTime(), completed) + AGENT_READY_MS
+      if (expiresAt > now)
+        return { state: 'ready', id: job.runnerId, expiresAt, reason: 'Destination Agent tools verified' }
+    }
+    attempted.set(job.runnerId, completed)
+  }
+  // A slow scan may outlive the retry delay. Still try an untested runner
+  // first, then the least recently checked eligible one.
+  let id: string | undefined
+  let oldest = now - AGENT_RETRY_MS
+  for (const candidate of candidates) {
+    const last = attempted.get(candidate)
+    if (last === undefined) return { state: 'probe', id: candidate, reason: AGENT_CHECK }
+    if (last <= oldest) {
+      oldest = last
+      id = candidate
+    }
+  }
+  return id ? { state: 'probe', id, reason: AGENT_CHECK } : { state: 'wait', reason: AGENT_BLOCK }
+}
+
 // The check occupies the existing BACKUP slot. A regular export receipt,
 // another Runner or a different Box version cannot authorize a forced stop.
 export async function migrationImageChecks(manager: EntityManager, boxes: Box[]) {
-  const results = new Map<string, 'checking' | 'blocked' | 'ready' | 'failed'>()
+  const results = new Map<string, SourceCheck>()
   if (!boxes.length) return results
   const versions = new Map(boxes.map((box) => [box.id, box]))
   const latest = await manager
@@ -61,9 +119,12 @@ export async function migrationImageChecks(manager: EntityManager, boxes: Box[])
       continue
     }
     if (job.getPayload()?.checkImageAt !== box.updatedAt.toISOString()) continue
-    const pin = job.getResultMetadata()?.pinnedImage
+    const { pinnedImage: pin, agentMounts } = job.getResultMetadata() ?? {}
     if (job.status !== JobStatus.COMPLETED || typeof pin !== 'string') results.set(box.id, 'failed')
-    else results.set(box.id, /^.+@sha256:[0-9a-f]{64}$/.test(pin) ? 'ready' : 'blocked')
+    else if (agentMounts === 'unsupported') results.set(box.id, 'mounts')
+    else if (!/^.+@sha256:[0-9a-f]{64}$/.test(pin)) results.set(box.id, 'blocked')
+    else if (agentMounts === 'required') results.set(box.id, { agentsFor: job.id })
+    else results.set(box.id, agentMounts === 'none' ? 'ready' : 'failed')
   }
   return results
 }

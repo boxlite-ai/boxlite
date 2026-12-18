@@ -308,6 +308,10 @@ func migrationJob(t *testing.T, typ apiclient.JobType, payload any) *apiclient.J
 	return job
 }
 
+func (b *checkpointBackend) ExportMigration(ctx context.Context, id, dir string) (checkpoint.CaptureResult, error) {
+	return b.ExportCheckpoint(ctx, id, dir, checkpoint.KindDisk)
+}
+
 func TestMigrationReportRequiresMatchingJob(t *testing.T) {
 	// The server replies 200 with a different job's terminal status.
 	e, _, _ := newJobStatusExecutor(t, t.Context(), func(req *http.Request, _ int) (*http.Response, error) {
@@ -506,6 +510,21 @@ func TestMigrationRejectsInvalidJobsBeforeSideEffects(t *testing.T) {
 				reject(job, "backend cannot")
 			}
 		})
+	}
+}
+
+func TestMigrationUnpinnableSourceReportsPermanentRefusal(t *testing.T) {
+	h, _, _ := checkpointHarness(t)
+	_, h.backend.exportErr = checkpoint.PinImage("alpine:3.21", "")
+	ref := checkpoint.Reference{CheckpointID: uuid.NewString(), SourceBoxID: testBoxId, ArcPath: "gs://bucket/migrations/capture.boxlite"}
+	h.executor.Execute(t.Context(), migrationJob(t, apiclient.JOBTYPE_EXPORT_BOX, ref))
+	report := h.lastReport(t).body
+	var result struct{ OperationID, SourceBlock string }
+	if report.Status != apiclient.JOBSTATUS_FAILED || h.store.uploadedKey != "" {
+		t.Fatalf("invalid export status %s, upload %q", report.Status, h.store.uploadedKey)
+	}
+	if err := json.Unmarshal([]byte(report.GetResultMetadata()), &result); err != nil || result.SourceBlock != "image" || result.OperationID != ref.CheckpointID {
+		t.Fatalf("missing source block for %s: %s", ref.CheckpointID, report.GetResultMetadata())
 	}
 }
 

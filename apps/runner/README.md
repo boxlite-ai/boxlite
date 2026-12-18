@@ -1477,12 +1477,24 @@ the large archive while retaining a small record that prevents a late export
 job from capturing the changed source again.
 
 Before a forced stop, an `EXPORT_BOX` job with `checkImageAt` reads the running
-Box's image and recorded digest. It uses the same pinning rule as capture and
-returns an empty pin when the original build is unknown. This check writes
-no archive and leaves the running Box untouched.
+Box's recorded image digest and effective export mounts. The Runner checks the
+same mount fields as the importer. Host paths stay local.
 
-After the Box stops, `EXPORT_BOX` captures and uploads the stopped disk in one
-migration job. Its receipt includes the source native ID.
+| Source | Result |
+| --- | --- |
+| Missing original digest | Empty pin blocks stop |
+| No mounts | `agentMounts: none` skips tool preparation |
+| Supported platform layout | `agentMounts: required` requests preparation |
+| Other mounts | `agentMounts: unsupported` blocks stop |
+
+`checkpoint-migration` advertises protocol support. For Agent mounts an
+`IMPORT_BOX` probe with `checkAgentsFor` names the source check or export job.
+It prepares the local read-only bundle, tests Codex receipt storage and
+returns `agentsReady`. It downloads no disk and authorizes no Box.
+
+After stop, `EXPORT_BOX` validates the actual source again before capture.
+Its receipt includes the source native ID and sets `requiresAgents` when
+the destination must prepare a bundle.
 
 `IMPORT_BOX` uses
 the checkpoint restore journal in create mode and returns the operation ID,
@@ -1511,6 +1523,14 @@ An invalid mount or missing tool blocks import. A Box without an Agent mount
 keeps its disk configuration and receives no Codex receipt. A retry cannot
 authorize an unpublished candidate from its name alone. Source cleanup and
 rollback remove the receipt for the discarded native ID.
+
+After an interruption, only the same operation in the importing phase may
+resume an unpublished candidate. The native name and effective mount
+requirements must match. An Agent candidate still needs a valid Codex receipt.
+A candidate without mounts needs none.
+
+If runtime removal leaves a disk directory, cleanup retries against the
+captured native ID. A different Box reusing the name keeps its own disk.
 
 Once the API confirms the completed export job, the source releases the
 local archive and keeps the capture record. A failed callback leaves the

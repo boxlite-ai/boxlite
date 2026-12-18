@@ -1733,19 +1733,24 @@ Before queuing a forced stop, the API checks archive configuration, source
 capability, active checkpoint and migration work, and an eligible destination.
 Volumes or secrets block transfer.
 
-The API requests a read-only image check on the source before changing the
-Box state. The next scan requires a successful check for the same Box
-version on the same Runner and rechecks the destination.
-
-If the original image digest is missing, the Box stays running and the drain
-status explains why. A change to the source Box invalidates that result.
+The source checks the original image digest and the mounts that disk export
+would include. The result belongs to that Runner and Box version. Missing
+mount information cannot authorize a forced stop.
 
 ```text
-72 hours ──▶ A checks the running disk's image
-              ├─ missing digest ──▶ stay running
-              └─ pinned digest ──▶ next scan rechecks eligibility
-                                    └─ stop ──▶ register migration
+72 hours → A checks image and mounts
+           ├─ Missing digest or unsupported mount → keep running
+           ├─ No mounts ────────────────────────────────┐
+           └─ Supported Agent mounts → B prepares tools │
+                                      ├─ unavailable → try another target or wait
+                                      └─ ready ─────────┤
+                                                        ▼
+                                    recheck eligibility → stop → register migration
 ```
+
+The API matches the target's check to this Box and source job. A positive
+check lasts at most three minutes. A negative check delays that target for
+one minute and gives untested candidates priority.
 
 A blocked running Box stays up.
 Checking capacity does not reserve the target. If capacity disappears after
@@ -1754,6 +1759,15 @@ stop, the Box waits on its source.
 The Box keeps its public ID and organization. The source captures
 a disk archive under `CHECKPOINT_ARCHIVE_PREFIX`. A compatible v2 Runner in
 the same region verifies the archive and restores it under that ID.
+
+For a stopped Box with Agent mounts, the API checks the destination against
+the actual export job before assigning a restore sequence. While tools are
+unavailable, the source keeps the archive and the API retries preparation.
+The import checks the tools again before writing the candidate.
+
+A stopped source with an unsupported mount or missing digest reports a
+persistent block after cleanup. Changing the source Box or canceling drain
+releases it. Check the reason with the drain status endpoint.
 
 For Box X on Runner A, the API checks the import receipt and the source Box
 stamp before switching ownership to Runner B.

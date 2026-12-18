@@ -84,8 +84,16 @@ func (a *BoxliteAdapter) RetireCheckpointTarget(ctx context.Context, target stri
 	return a.client.RetireCheckpointTarget(ctx, target)
 }
 
-func (a *BoxliteAdapter) MigrationImage(ctx context.Context, id string) (string, error) {
-	return a.client.MigrationImage(ctx, id)
+func (a *BoxliteAdapter) MigrationSource(ctx context.Context, id string) (string, string, error) {
+	return a.client.MigrationSource(ctx, id)
+}
+
+func (a *BoxliteAdapter) ExportMigration(ctx context.Context, id, dir string) (checkpoint.CaptureResult, error) {
+	return a.client.ExportMigration(ctx, id, dir)
+}
+
+func (a *BoxliteAdapter) CheckMigrationAgents() error {
+	return a.client.CheckMigrationAgents()
 }
 
 func (a *BoxliteAdapter) CancelMigration(ctx context.Context, req checkpoint.RestoreRequest) error {

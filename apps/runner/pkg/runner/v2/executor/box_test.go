@@ -29,15 +29,45 @@ type startErrorBackend struct {
 
 type migrationCheckBackend struct {
 	*fakeBackend
-	pinnable bool
+	pinnable    bool
+	agentsReady bool
 }
 
-func (b *migrationCheckBackend) MigrationImage(_ context.Context, id string) (string, error) {
+func (b *migrationCheckBackend) MigrationSource(_ context.Context, id string) (string, string, error) {
 	b.calls.record("check:%s", id)
 	if b.pinnable {
-		return "app@sha256:" + strings.Repeat("a", 64), nil
+		return "app@sha256:" + strings.Repeat("a", 64), "required", nil
 	}
-	return "", nil
+	return "", "", nil
+}
+
+func (b *migrationCheckBackend) CheckMigrationAgents() error {
+	b.calls.record("prepare-agents")
+	if !b.agentsReady {
+		return errors.New("unavailable")
+	}
+	return nil
+}
+
+func TestMigrationTargetProbeDoesNotRestore(t *testing.T) {
+	for _, ready := range []bool{false, true} {
+		h := newHarness(t, nil)
+		h.executor.backend = &migrationCheckBackend{fakeBackend: h.backend, agentsReady: ready}
+		job := migrateJob(apiclient.JOBTYPE_IMPORT_BOX, `{"checkAgentsFor":"source-check"}`)
+		job.ResourceType = "BACKUP"
+		h.executor.Execute(t.Context(), job)
+		report := h.lastReport(t).body
+		if report.Status != apiclient.JOBSTATUS_COMPLETED || report.ResultMetadata == nil {
+			t.Fatalf("target probe failed: %+v", report)
+		}
+		var result struct{ AgentsReady *bool }
+		if err := json.Unmarshal([]byte(*report.ResultMetadata), &result); err != nil || result.AgentsReady == nil || *result.AgentsReady != ready {
+			t.Fatalf("target readiness %s", *report.ResultMetadata)
+		}
+		if calls := h.backend.calls.snapshot(); !equalCalls(calls, []string{"prepare-agents"}) {
+			t.Fatalf("unexpected probe work: %v", calls)
+		}
+	}
 }
 
 func TestMigrationImageCheckDoesNotStopOrExport(t *testing.T) {
@@ -51,8 +81,11 @@ func TestMigrationImageCheckDoesNotStopOrExport(t *testing.T) {
 		if report.Status != apiclient.JOBSTATUS_COMPLETED || report.ResultMetadata == nil {
 			t.Fatalf("read-only check failed: %+v", report)
 		}
-		var result struct{ PinnedImage *string }
-		if err := json.Unmarshal([]byte(*report.ResultMetadata), &result); err != nil || result.PinnedImage == nil || (*result.PinnedImage != "") != pinnable {
+		var result struct {
+			PinnedImage *string
+			AgentMounts string
+		}
+		if err := json.Unmarshal([]byte(*report.ResultMetadata), &result); err != nil || result.PinnedImage == nil || (*result.PinnedImage != "") != pinnable || (result.AgentMounts == "required") != pinnable {
 			t.Fatalf("invalid preflight result %s", *report.ResultMetadata)
 		}
 		if calls := h.backend.calls.snapshot(); !equalCalls(calls, []string{"check:box-1"}) {

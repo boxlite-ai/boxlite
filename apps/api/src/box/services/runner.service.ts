@@ -51,7 +51,15 @@ import { BoxRepository } from '../repositories/box.repository'
 import { RunnerServiceInfo } from '../common/runner-service-info'
 import { BoxMigration } from '../entities/box-migration.entity'
 import { BoxCheckpointState } from '../entities/box-checkpoint-state.entity'
-import { canReceive, DRAIN_AFTER_SECONDS, exportBlockReason, migrationImageChecks } from '../utils/runner-migration'
+import {
+  canReceive,
+  DRAIN_AFTER_SECONDS,
+  exportBlockReason,
+  migrationImageChecks,
+  migrationAgentTarget,
+  IMAGE_BLOCK,
+  MOUNT_BLOCK,
+} from '../utils/runner-migration'
 import { BoxMigrationState } from '../enums/box-migration-state.enum'
 import { RunnerDataDiskRef } from '../common/runner-data-disk-ref'
 import { Singleflight } from '../../common/utils/singleflight.util'
@@ -1008,9 +1016,10 @@ export class RunnerService {
       : [[], []]
     const checks = await migrationImageChecks(this.dataSource.manager, running)
     const imageReasons = {
-      blocked: 'Cannot pin the original image digest for migration',
+      blocked: IMAGE_BLOCK,
+      mounts: MOUNT_BLOCK,
       checking: 'Checking the original image digest for migration',
-      failed: 'Source image check failed. Waiting to retry',
+      failed: 'Source image or mount check failed. Waiting to retry',
       ready: 'Source image verified. Waiting for the next drain scan',
     }
     const checkpointing = new Set(busy.map((row) => row.boxId))
@@ -1023,15 +1032,19 @@ export class RunnerService {
         reason = 'Waiting for warm pool cleanup'
       } else if (needsImageCheck(box)) {
         const check = checks.get(box.id)
-        reason =
-          exportBlockReason(box, runner, this.configService.get('checkpoint.archivePrefix')) ??
-          (checkpointing.has(box.id)
-            ? 'Box has an active checkpoint job'
-            : !targets.some((target) => canReceive(box, target))
-              ? 'No compatible target runner'
-              : check
-                ? imageReasons[check]
-                : `Waiting for ${DRAIN_AFTER_SECONDS / 3600} hours of continuous runtime or an earlier stop`)
+        const candidates = targets.filter((r) => canReceive(box, r)).map((r) => r.id)
+        reason = exportBlockReason(box, runner, this.configService.get('checkpoint.archivePrefix'))
+        if (!reason) {
+          if (checkpointing.has(box.id)) reason = 'Box has an active checkpoint job'
+          else if (!candidates.length) reason = 'No compatible target runner'
+          else if (typeof check === 'object') {
+            reason = (await migrationAgentTarget(this.dataSource.manager, box.id, candidates, check.agentsFor)).reason
+          } else {
+            reason = check
+              ? imageReasons[check]
+              : `Waiting for ${DRAIN_AFTER_SECONDS / 3600} hours of continuous runtime or an earlier stop`
+          }
+        }
       }
       rows.set(box.id, { boxId: box.id, state: box.state, reason })
     }

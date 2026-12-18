@@ -29,6 +29,8 @@ import {
   DRAIN_AFTER_SECONDS,
   exportBlockReason,
   migrationImageChecks,
+  migrationAgentTarget,
+  SourceCheck,
   migrationTargets,
 } from '../utils/runner-migration'
 import { JobService } from './job.service'
@@ -91,9 +93,9 @@ export class BoxMigrationService {
       const checks = await migrationImageChecks(this.runnerRepository.manager, boxes)
       for (const box of boxes) {
         const checked = checks.get(box.id)
-        if (checked === 'blocked' || checked === 'checking') continue
+        if (checked === 'blocked' || checked === 'mounts' || checked === 'checking') continue
         try {
-          await this.stopForDrain(box, checked === 'ready')
+          await this.stopForDrain(box, checked)
         } catch (error) {
           if (!(error instanceof BoxConflictError)) this.logger.error(`Could not stop Box ${box.id} for drain`, error)
         }
@@ -137,28 +139,55 @@ export class BoxMigrationService {
       .getMany()
   }
 
-  private async stopForDrain(box: Box, imageChecked: boolean) {
+  private async stopForDrain(box: Box, checked?: SourceCheck) {
     const prefix = this.configService.get('checkpoint.archivePrefix')
     if (!prefix) return
     // Resolve candidates before taking the single transaction connection.
-    const [candidate] = await this.runnerService.findAvailableRunners(migrationTargets(box))
-    if (!candidate || !canReceive(box, candidate)) return
-    if (!imageChecked) {
+    const candidates = (await this.runnerService.findAvailableRunners(migrationTargets(box))).filter((r) =>
+      canReceive(box, r),
+    )
+    if (!candidates.length) return
+    let targetId = candidates[0].id
+    let expiresAt: number | undefined
+    if (checked !== 'ready') {
       const em = this.runnerRepository.manager
       const source = await em.findOneBy(Runner, { id: box.runnerId })
       if (!source?.draining || exportBlockReason(box, source, prefix)) return
       if ((await em.findOneBy(BoxCheckpointState, { boxId: box.id }))?.activeJobId) return
       if (await em.existsBy(BoxMigration, { boxId: box.id, state: Not(BoxMigrationState.COMPLETED) })) return
-      await this.jobService.createJob(
-        null,
-        JobType.EXPORT_BOX,
-        box.runnerId,
-        ResourceType.BACKUP,
-        box.id,
-        { checkImageAt: box.updatedAt.toISOString() },
-        { boxSnapshot: box },
-      )
-      return
+      if (typeof checked === 'object') {
+        const target = await migrationAgentTarget(
+          em,
+          box.id,
+          candidates.map((r) => r.id),
+          checked.agentsFor,
+        )
+        if (target.state === 'probe') {
+          await this.jobService.createJob(
+            null,
+            JobType.IMPORT_BOX,
+            target.id,
+            ResourceType.BACKUP,
+            box.id,
+            { checkAgentsFor: checked.agentsFor },
+            { boxSnapshot: box },
+          )
+        }
+        if (target.state !== 'ready') return
+        targetId = target.id
+        expiresAt = target.expiresAt
+      } else {
+        await this.jobService.createJob(
+          null,
+          JobType.EXPORT_BOX,
+          box.runnerId,
+          ResourceType.BACKUP,
+          box.id,
+          { checkImageAt: box.updatedAt.toISOString() },
+          { boxSnapshot: box },
+        )
+        return
+      }
     }
     const ctx = Context.platform(PlatformReason.RUNNER_DRAIN)
     let jobId: string
@@ -177,9 +206,10 @@ export class BoxMigrationService {
         const lock = { mode: 'pessimistic_read' as const }
         const source = await em.findOne(Runner, { where: { id: current.runnerId }, lock })
         if (!source?.draining || exportBlockReason(current, source, prefix)) throw new BoxConflictError()
-        const target = await em.findOne(Runner, { where: { id: candidate.id }, lock })
+        const target = await em.findOne(Runner, { where: { id: targetId }, lock })
         if (
           !target ||
+          (expiresAt !== undefined && Date.now() >= expiresAt) ||
           !canReceive(current, target) ||
           target.availabilityScore < this.configService.getOrThrow('runnerScore.thresholds.availability')
         ) {

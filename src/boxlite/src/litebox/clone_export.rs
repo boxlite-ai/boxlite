@@ -19,7 +19,9 @@ impl BoxImpl {
     /// The options a copy of this box boots with: the ones it was created
     /// with, the state's overrides, and its committed mount changes. The store
     /// reads SQLite and the host filesystem.
-    async fn options_for_copy(&self) -> BoxliteResult<crate::runtime::options::BoxOptions> {
+    pub(super) async fn options_for_copy(
+        &self,
+    ) -> BoxliteResult<crate::runtime::options::BoxOptions> {
         let runtime = Arc::clone(&self.runtime);
         let id = self.id().clone();
         let mut options = self.config.options.clone();
