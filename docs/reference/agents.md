@@ -82,7 +82,7 @@ on failure.
 
 ### Codex on a provisioned Runner
 
-On a GCP dev or prod Runner with managed Codex installed, create a fresh Linux
+On a GCP Runner with managed Codex installed, create a fresh Linux
 amd64 Box using the BoxLite agent base image. The Runner mounts Codex
 0.177.4 and its launch scripts read-only when it creates the Box.
 The managed entry point is `/opt/boxlite/agents/codex/bin/codex`.
@@ -156,7 +156,7 @@ structured Send data are unsupported.
 
 ### OpenCode on a provisioned Runner
 
-On [GCP dev and prod Runners](../../apps/infra/docs/runners.md#managed-opencode-on-gcp),
+On [GCP Runners](../../apps/infra/docs/runners.md#managed-opencode-on-gcp),
 the Runner adds a read-only bind for the CLI and service scripts when creating
 ordinary and privileged Boxes. Recreate older Boxes to receive the bind.
 On hosted Create and Get the SDK's OpenCode adapter checks the service

@@ -230,6 +230,8 @@ test('a GCP stage stages into Cloud Storage, under the same key and written once
     if (file === 'git' && asked.includes('rev-parse HEAD')) return ok(REF)
     if (file === 'git' && asked.includes('status --porcelain')) return ok('')
     if (file === 'git' && asked.includes('submodule status')) return ok(' abc123 src/vendor (v1)')
+    if (file === 'sha256sum' && args[0]?.endsWith(CODEX_ARTIFACT.name)) return ok(codex.archiveSha256)
+    if (file === 'sha256sum' && args[0]?.endsWith(OPEN_CODE_ARTIFACT.name)) return ok(openCode.archiveSha256)
     // An empty prefix is an error with a message, not an empty listing.
     if (asked.includes('storage ls')) return failed('matched no objects')
     return ok('')
@@ -253,12 +255,13 @@ test('a GCP stage stages into Cloud Storage, under the same key and written once
 
   const bucket = 'boxlite-app-dev2-artifacts-your-gcp-project-id'
   const uploads = calls.filter(([file, , verb]) => file === 'gcloud' && verb === 'cp')
-  assert.equal(uploads.length, 2, 'the tarball and its manifest are both staged')
+  assert.equal(uploads.length, 4)
+  for (const artifact of [OPEN_CODE_ARTIFACT, CODEX_ARTIFACT]) {
+    assert.ok(uploads.some(upload => upload.includes(`gs://${bucket}/${artifact.prefix}/${artifact.name}`)))
+  }
+  const binaries = uploads.filter(upload => upload.some(arg => arg.startsWith(`gs://${bucket}/runner/${REF}/`)))
+  assert.equal(binaries.length, 2, 'the tarball and its manifest are both staged')
   for (const upload of uploads) {
-    assert.ok(
-      upload.some((argument) => argument.startsWith(`gs://${bucket}/runner/${REF}/`)),
-      `uploaded to ${upload.join(' ')}`,
-    )
     assert.ok(upload.includes('--if-generation-match=0'), 'a second publication under one key must be refused')
   }
   assert.ok(
@@ -383,7 +386,7 @@ test('--check does not demand the clean tree a staging build does', async () => 
   await assert.rejects(() => drive(dirty), /uncommitted changes/)
 })
 
-for (const stage of ['dev', 'prod']) test(`GCP ${stage} stages pinned agents independently of the commit Runner`, async (t: TestContext) => {
+for (const stage of ['dev', 'prod', 'stage', 'preview']) test(`GCP ${stage} stages pinned agents independently of the commit Runner`, async (t: TestContext) => {
   const directory = mkdtempSync(join(tmpdir(), 'runner-build-opencode-'))
   t.after(() => rmSync(directory, { force: true, recursive: true }))
   const configFile = join(directory, 'stage.json')

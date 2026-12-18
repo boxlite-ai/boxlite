@@ -18,13 +18,15 @@ import { gcpRunnerProvider } from '../stack/providers/gcp/runners.ts'
 import { resolveRunnerBinary } from '../stack/runner-binary.ts'
 import { awsImages, gcpImages } from '../stack/image.ts'
 import { waitForPolicyCompliance } from '../src/upgrade-runners.ts'
-import { gcpTarget, pulumiDeploy, type PulumiDeployInput } from '../src/pulumi.ts'
+import { gcpTarget, pulumiDeploy as deployWithPulumi, type PulumiDeployInput } from '../src/pulumi.ts'
 import { gcpProgram, type ProgramInput } from '../pulumi/program.ts'
 import type { StackOutputs } from '../stack/index.ts'
 import type { RunnerBinary as StackRunnerBinary } from '../stack/runners.ts'
 import { awsTarget } from '../src/sst.ts'
 import { run } from '../src/run.ts'
 import { mockRunnerStack } from './support/gcp-runner-stack.ts'
+
+const pulumiDeploy = (input: PulumiDeployInput) => deployWithPulumi({ stageAgents: () => true, ...input })
 
 const environment = { MSTAGE_CONFIG: fileURLToPath(new URL('../../.mstage.config.example.json', import.meta.url)) }
 const cwd = fileURLToPath(new URL('../..', import.meta.url))
@@ -489,6 +491,7 @@ for (const components of ['api', 'runner', 'api+runner'] as const) {
             identity,
             backend: {} as any,
             stateBucket: async () => 'test-state',
+            stageAgents: () => true,
             createStackWith: async (input) => {
               assert.equal(input.selectOnly, components === 'api+runner' ? undefined : true)
               return {
@@ -553,14 +556,13 @@ test('API updates require a consistent installed Runner across all fleet zones',
   const released = runnerState(3, false, { runnerZones })
   const fleet = (resource: DeployedResource) => resource.urn.endsWith('::RunnerBinaryFleet-' + b)
   const grant = (resource: DeployedResource) => resource.urn.endsWith('::RunnerArtifactsRead')
-  const retainedGrant = [...released, ...previous.filter(grant)]
   const conflicts = [
     previous.filter(resource => !fleet(resource)),
     [...previous.filter(resource => !fleet(resource)), ...released.filter(fleet)],
     previous.map(resource => fleet(resource) ? { ...resource, inputs: { ...resource.inputs, description: 'unknown' } } : resource),
     previous.filter(resource => !grant(resource)),
   ]
-  for (const records of [previous, retainedGrant, ...conflicts]) {
+  for (const records of [previous, released, ...conflicts]) {
     let selected: ProgramInput['installedRunner']
     let reads = 0
     const logs: string[] = []
@@ -569,7 +571,7 @@ test('API updates require a consistent installed Runner across all fleet zones',
       stageEnvironment: { RUNNERS: '3', PULUMI_CONFIG_PASSPHRASE: 'test' },
       log: line => logs.push(line),
       programWith: ({ installedRunner }) => async () => {
-        assert.ok(records === previous || records === retainedGrant, 'workload program ran with ambiguous Runner state')
+        assert.ok(records === previous || records === released, 'workload program ran with ambiguous Runner state')
         selected = installedRunner
         return {}
       },
@@ -579,7 +581,7 @@ test('API updates require a consistent installed Runner across all fleet zones',
         setAllConfig: async () => {}, up: program, preview: program, destroy: program, refresh: program,
       }),
     })
-    if (records === previous || records === retainedGrant) {
+    if (records === previous || records === released) {
       assert.equal(result, 0, logs.join('\n'))
       assert.deepEqual(selected, records === previous ? { kind: 'build', version: '1.2.3', ref: 'a'.repeat(40) } : { kind: 'release', version: '1.2.3' })
     } else {
@@ -1058,13 +1060,22 @@ test('API-only retains the grant edges of VMs awaiting new boot metadata', () =>
   const old = runnerState(2, true)
   const release = runnerState(2)
   const mixed = release.map(r => r.name === 'Runner' ? resourceNamed(old, r.name) : r)
-  mixed.push(resourceNamed(old, 'RunnerArtifactsRead'))
   const api = runnerState(2, false, { prior: mixed, phase: 'api' })
   assert.ok(api.some(r => r.name === 'RunnerArtifactsRead'), 'API evaluation dropped an existing VM prerequisite')
   for (const r of api.filter(r => r.type.endsWith(':Instance') || r.type.endsWith(':OsPolicyAssignment'))) {
-    assert.equal(r.options.dependsOn.some((dep: any) => dep.urn.endsWith('::RunnerArtifactsRead')), r.name === 'Runner')
+    assert.equal(r.options.dependsOn.some((dep: any) => dep.urn.endsWith('::RunnerArtifactsRead')), r.name === 'Runner' || r.type.endsWith(':OsPolicyAssignment'))
   }
 })
+
+// Model a checkpoint from a release without agent policies for the grant retirement tests.
+function legacyRelease(resources: Checkpoint, keepGrant: boolean) {
+  for (const policy of resources.filter(r => r.type.endsWith(':OsPolicyAssignment'))) {
+    const inputs = policy.inputs as any
+    inputs.osPolicies = inputs.osPolicies.filter((p: { id: string }) => !['runner-opencode', 'runner-codex'].includes(p.id))
+    policy.dependencies = policy.dependencies?.filter(urn => !urn.endsWith('::RunnerArtifactsRead'))
+  }
+  return keepGrant ? resources : resources.filter(r => r.name !== 'RunnerArtifactsRead')
+}
 
 function reportStartup(checkpoint: () => Checkpoint, hosts: string[], blocked = false) {
   return {
@@ -1116,7 +1127,7 @@ test('Runner publication retries failures from recorded state and refuses an int
       stageEnvironment: { RUNNERS: '2', PULUMI_CONFIG_PASSPHRASE: 'fixture' }, log: () => {},
       programWith: ({ phase, readResources }) => async () => {
         assert.ok(readResources)
-        desired = runnerState(2, false, { prior: await readResources(), phase })
+        desired = legacyRelease(runnerState(2, false, { prior: await readResources(), phase }), phase !== 'retire-grant')
         if (phase === 'confirm-startup' && error !== 'reuse') {
           for (const policy of desired) if (policy.outputs) policy.outputs.revisionId = 'post-boot'
         }
@@ -1235,7 +1246,7 @@ test('an out-of-band OS Config revision change stops boot publication', async ()
   assert.equal(result, 1)
 })
 
-test('combined rollout keeps existing boot inputs through a failed canary and gives new VMs the candidate', async () => {
+for (const managed of [true, false]) test(`combined rollout preserves boot inputs across a failed canary (managed agents: ${managed})`, async () => {
   const initial = runnerState(2, true)
   const boot = (resources: Checkpoint, name: string) => startupMetadata(resourceNamed(resources, name))['startup-script']
   let checkpoint = initial
@@ -1253,6 +1264,7 @@ test('combined rollout keeps existing boot inputs through a failed canary and gi
       assert.ok(phase)
       phases.push(phase)
       attempted = runnerState(3, false, { phase, prior: checkpoint })
+      if (!managed) attempted = legacyRelease(attempted, phase !== 'retire-grant')
       if (phase === 'confirm-startup') {
         for (const policy of attempted) if (policy.outputs) policy.outputs.revisionId = 'post-boot'
       }
@@ -1278,6 +1290,16 @@ test('combined rollout keeps existing boot inputs through a failed canary and gi
   assert.ok(attempted.some(r => r.name === 'RunnerArtifactsRead'))
 
   failCanary = false
+  if (managed) {
+    assert.equal(await deploy(), 0)
+    assert.deepEqual(phases, ['full-policy', 'full-policy', 'boot'])
+    const grant = resourceNamed(checkpoint, 'RunnerArtifactsRead').urn
+    for (const policy of checkpoint.filter(r => r.type.endsWith(':OsPolicyAssignment'))) {
+      assert.ok(policy.dependencies?.includes(grant))
+    }
+    for (const name of ['Runner', 'Runner-runner-2', 'Runner-runner-3']) assert.match(boot(checkpoint, name), /RUNNER_TAG=/)
+    return
+  }
   assert.equal(await deploy(), 1, 'a stale startup report must block grant retirement')
   assert.ok(checkpoint.some(r => r.name === 'RunnerArtifactsRead'))
   assert.deepEqual(phases, ['full-policy', 'full-policy', 'boot', 'confirm-startup'])
@@ -1428,7 +1450,8 @@ async function manualRollout(t: TestContext, { from = 'build', rollback, fault, 
   const pinned = from === 'pinned' ? resolveRunnerBinary({ configRoot: config.root, environment: {
     VERSION: '1.2.3', BOXLITE_RELEASE_DIGESTS: JSON.stringify({ tag: 'v1.2.3', sha: 'c'.repeat(40), runner: runnerPins }),
   } }) : undefined
-  const initial = runnerState(2, from === 'build', { installed: pinned, runnerEnv: publishedEnv })
+  const deployed = runnerState(2, from === 'build', { installed: pinned, runnerEnv: publishedEnv })
+  const initial = from === 'build' ? deployed : legacyRelease(deployed, false)
   const initialVMs = initial.filter(r => r.type.endsWith(':Instance'))
   for (const vm of initialVMs) {
     const metadata = startupMetadata(vm)
@@ -1612,7 +1635,7 @@ for (const [fault, reason, written] of [
 }
 
 test('manual HTTPS retirement follows retained policies even on managed stages', () => {
-  for (const targetStage of ['dev', 'prod']) {
+  for (const targetStage of ['dev', 'prod', 'stage', 'preview']) {
     const prior = runnerState(1, true, { targetStage })
     for (const needsAgentGrant of [false, true]) {
       const manualBoot = { scripts: new Map<string, string>(), needsAgentGrant }

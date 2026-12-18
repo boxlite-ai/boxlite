@@ -54,7 +54,7 @@ import codex from '../runner-codex/codex.json' with { type: 'json' }
 import { CODEX_ARTIFACT } from '../stack/runner-codex.ts'
 import openCode from '../runner-opencode/opencode.json' with { type: 'json' }
 import { OPEN_CODE_ARTIFACT } from '../stack/runner-opencode.ts'
-import { managedAgentsEnabled, gcpRunnerArtifactsBucket, readWorkspaceVersion, runnerArtifactsBucket } from '../stack/runner-binary.ts'
+import { gcpRunnerArtifactsBucket, readWorkspaceVersion, runnerArtifactsBucket } from '../stack/runner-binary.ts'
 
 export class RunnerBuildError extends Error {
   constructor(message: string) {
@@ -69,7 +69,7 @@ const USAGE = [
   '',
   'Builds a runner from this checkout and stages it for its commit, so a deploy',
   'can install an unreleased change. The checkout must be clean.',
-  'GCP dev and prod also stage the managed OpenCode and Codex archives.',
+  'All GCP stages also prepare the managed OpenCode and Codex archives.',
   '',
   '--check answers whether that commit is staged already and builds nothing:',
   '`staged=complete|absent` and `address=<prefix>` on stdout, for a caller that',
@@ -589,7 +589,7 @@ export const buildRunner = async ({
    * state anything downstream can act on.
    */
   const binaryStaged = destination.publishedAlready()
-  const agentsStaged = cloud !== 'gcp' || !managedAgentsEnabled(stage, 'gcs') || stageManagedAgents({
+  const agentsStaged = cloud !== 'gcp' || stageManagedAgents({
     app: config.app, stage, project: projectOf(scope, stage), checking, run, log, makeWorkDirectory, removeWorkDirectory,
   })
   if (checking) {

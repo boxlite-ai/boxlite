@@ -29,7 +29,7 @@ import { sleepSeconds, spawnWith, waitForPolicyCompliance } from './upgrade-runn
 import { randomUUID } from 'node:crypto'
 import { grantUrn, manualRunnerBoot, usesStagedAgent, type ManualPolicy, type RunnerPhase } from '../stack/providers/gcp/runner-startup.ts'
 import { stageManagedAgents } from './runner-build.ts'
-import { managedAgentsEnabled, type ResolvedRunnerBinary } from '../stack/runner-binary.ts'
+import type { ResolvedRunnerBinary } from '../stack/runner-binary.ts'
 import type { Identity } from 'mstage/identity'
 import type { MstageConfig } from 'mstage/config'
 import type { StoreBackend } from 'mstage/env'
@@ -385,9 +385,9 @@ export const pulumiDeploy = async ({
   // Combined updates may change the fleet. Select the final policy targets from the published checkpoint.
   function retirementPlan(runner: ReturnType<typeof readRunnerState>, preserveStartup?: ReadonlySet<string>): DeploymentPlan {
     const steps: Step[] = []
-    const stillNeeded = runner.instances.some(vm =>
-      preserveStartup?.has(vm.urn) && vm.dependencies?.includes(runner.grant))
-    if (runner.hasGrant && !stillNeeded && !managedAgentsEnabled(stage, 'https') && installedRunnerSelector(runner).kind === 'release') {
+    const stillNeeded = runner.policies.some(policy => policy.dependencies?.includes(runner.grant)) ||
+      runner.instances.some(vm => preserveStartup?.has(vm.urn) && vm.dependencies?.includes(runner.grant))
+    if (runner.hasGrant && !stillNeeded && installedRunnerSelector(runner).kind === 'release') {
       steps.push({ phase: 'confirm-startup', targets: runner.policies.map(p => p.urn) },
         { phase: 'retire-grant', targets: [runner.grant] })
     }
@@ -501,7 +501,7 @@ export const pulumiDeploy = async ({
   const plan = publishing ? planDeployment((await stack.exportStack()).deployment?.resources ?? []).steps : [step]
 
   // Release planning skips runner:build. Verify the deploying checkout's pins before any policy changes.
-  if (intent === 'deploy' && components !== 'api' && !manual && managedAgentsEnabled(stage, 'gcs')) {
+  if (intent === 'deploy' && components !== 'api' && !manual) {
     stageAgents({ app, stage, project, run: gcloud, log })
   }
 
@@ -569,6 +569,7 @@ export type GcpTargetInput = {
    * lookup against the bootstrap record, and a usage error should not spend one.
    */
   stateBucket: () => Promise<string>
+  stageAgents?: PulumiDeployInput['stageAgents']
   createStackWith?: StackFactory
 }
 
@@ -585,6 +586,7 @@ export const gcpTarget = ({
   identity,
   backend,
   stateBucket,
+  stageAgents,
   createStackWith,
 }: GcpTargetInput): DeployTarget => ({
   cloud: 'gcp',
@@ -607,6 +609,7 @@ export const gcpTarget = ({
       state: { bucket: await stateBucket() },
       stageEnvironment,
       log,
+      ...(stageAgents ? { stageAgents } : {}),
       ...(createStackWith ? { createStackWith } : {}),
     })
   },
