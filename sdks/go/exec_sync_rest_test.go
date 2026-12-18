@@ -710,6 +710,21 @@ func TestRestCmdSyncExecCanceledWhileWaitingForAgentMuSkipsHTTP(t *testing.T) {
 	}
 }
 
+func waitForCanceledSubmissionToUnlockBox(t *testing.T, box *Box) {
+	t.Helper()
+	// The caller can see cancellation before the worker releases the handle.
+	deadline := time.After(5 * time.Second)
+	for !box.mu.TryLock() {
+		select {
+		case <-deadline:
+			t.Fatal("canceled submission still holds the box read lock")
+		default:
+			runtime.Gosched()
+		}
+	}
+	box.mu.Unlock()
+}
+
 func TestRestCmdStreamingExecCanceledWhileWaitingForAgentMuSkipsHTTP(t *testing.T) {
 	waitForEmptyActiveHandles(t, "before test")
 	server := newSyncExecServer(t, `{"capabilities":{"sync_exec_enabled":true}}`)
@@ -729,7 +744,7 @@ func TestRestCmdStreamingExecCanceledWhileWaitingForAgentMuSkipsHTTP(t *testing.
 	deadline := time.After(5 * time.Second)
 	for {
 		stacks := captureAllGoroutineStacks()
-		if hasGoroutineWithActiveFrames(stacks, "(*Cmd).Exec(", "sync.(*RWMutex).RLock(") {
+		if hasGoroutineWithActiveFrames(stacks, "(*Box).submitExecution(", "sync.(*RWMutex).RLock(") {
 			break
 		}
 		select {
@@ -756,6 +771,7 @@ func TestRestCmdStreamingExecCanceledWhileWaitingForAgentMuSkipsHTTP(t *testing.
 		t.Fatal("timed out waiting for canceled streaming Cmd.Exec")
 	}
 
+	waitForCanceledSubmissionToUnlockBox(t, box)
 	waitForEmptyActiveHandles(t, "after test")
 	if got := server.received(); len(got) != 0 {
 		t.Fatalf("expected 0 HTTP requests for canceled streaming Cmd.Exec, got %+v", got)
@@ -780,7 +796,7 @@ func TestRestStartExecutionCanceledWhileWaitingForBoxMuSkipsHTTP(t *testing.T) {
 	deadline := time.After(5 * time.Second)
 	for {
 		stacks := captureAllGoroutineStacks()
-		if hasGoroutineWithActiveFrames(stacks, "(*Box).StartExecution(", "(*Box).acquire(") {
+		if hasGoroutineWithActiveFrames(stacks, "(*Box).submitExecution(", "(*Box).acquire(") {
 			break
 		}
 		select {
@@ -807,10 +823,7 @@ func TestRestStartExecutionCanceledWhileWaitingForBoxMuSkipsHTTP(t *testing.T) {
 		t.Fatal("timed out waiting for canceled StartExecution")
 	}
 
-	if !box.mu.TryLock() {
-		t.Fatal("box.mu.TryLock failed after canceled StartExecution; unlock() was not called")
-	}
-	box.mu.Unlock()
+	waitForCanceledSubmissionToUnlockBox(t, box)
 
 	waitForEmptyActiveHandles(t, "after test")
 	if got := server.received(); len(got) != 0 {
@@ -863,7 +876,7 @@ func TestRestStartExecutionCanceledWhileWaitingForDrainMuSkipsHTTP(t *testing.T)
 	deadline := time.After(5 * time.Second)
 	for {
 		stacks := captureAllGoroutineStacks()
-		if hasGoroutineWithActiveFrames(stacks, "(*Box).StartExecution(", "(*Runtime).ensureDrainRunning(") {
+		if hasGoroutineWithActiveFrames(stacks, "(*Box).submitExecution(", "(*Runtime).ensureDrainRunning(") {
 			break
 		}
 		select {
@@ -889,10 +902,7 @@ func TestRestStartExecutionCanceledWhileWaitingForDrainMuSkipsHTTP(t *testing.T)
 		t.Fatal("timed out waiting for canceled StartExecution")
 	}
 
-	if !box.mu.TryLock() {
-		t.Fatal("box.mu.TryLock failed after canceled StartExecution; unlock() was not called")
-	}
-	box.mu.Unlock()
+	waitForCanceledSubmissionToUnlockBox(t, box)
 
 	waitForEmptyActiveHandles(t, "after test")
 	if got := server.received(); len(got) != 0 {
@@ -926,7 +936,7 @@ func TestRestStartExecutionRuntimeClosedWhileWaitingForDrainMuSkipsHTTP(t *testi
 	deadline := time.After(5 * time.Second)
 	for {
 		stacks := captureAllGoroutineStacks()
-		if hasGoroutineWithActiveFrames(stacks, "(*Box).StartExecution(", "(*Runtime).ensureDrainRunning(") {
+		if hasGoroutineWithActiveFrames(stacks, "(*Box).submitExecution(", "(*Runtime).ensureDrainRunning(") {
 			break
 		}
 		select {

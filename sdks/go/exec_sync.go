@@ -131,7 +131,7 @@ func (b *Box) execSync(
 	cArgs, argc := toCStringArray(args)
 	defer freeCStringArray(cArgs, argc)
 
-	envPairs, envCount := envMapToCStringArray(cfg.Env)
+	envPairs, envCount := toCStringArray(envMapToFlatPairs(cfg.Env))
 	defer freeCStringArray(envPairs, envCount)
 
 	var cWorkdir *C.char
