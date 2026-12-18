@@ -43,7 +43,6 @@ impl VmmSpawnTask {
 
 struct VmmSpawnInputs {
     outbound_policy: Option<crate::runtime::options::OutboundNetworkConfig>,
-    outbound_revision: Option<crate::net::OutboundRevision>,
     options: BoxOptions,
     layout: BoxFilesystemLayout,
     container_image_config: ContainerImageConfig,
@@ -81,7 +80,6 @@ impl VmmSpawnInputs {
 
         Ok(Self {
             outbound_policy: ctx.outbound_policy.clone(),
-            outbound_revision: ctx.outbound_revision.clone(),
             options: ctx.config.options.clone(),
             layout,
             container_image_config,
@@ -156,7 +154,6 @@ async fn build_config(
 )> {
     let VmmSpawnInputs {
         outbound_policy,
-        outbound_revision: _,
         options,
         layout,
         container_image_config,
@@ -460,7 +457,7 @@ fn build_guest_entrypoint(
 /// disabled. The returned backend is used for both
 /// its wire spec (`spec()`) and, threaded on to `LiveState`, runtime control — no
 /// caller here names a concrete backend.
-fn build_network_backend(
+pub(in crate::litebox) fn build_network_backend(
     options: &crate::runtime::options::BoxOptions,
     layout: &BoxFilesystemLayout,
     runtime: &SharedRuntimeImpl,
@@ -546,7 +543,6 @@ async fn spawn_vm(
         inputs.layout.clone(),
     )?;
 
-    controller = controller.with_outbound_revision(inputs.outbound_revision.clone());
     controller.start(config).await
 }
 
