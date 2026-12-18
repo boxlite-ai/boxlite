@@ -25,8 +25,8 @@ import { instanceFor } from 'naming'
 import { secretServerVersion } from './secret-server.ts'
 
 /**
- * PostgreSQL 16 defaults to ENTERPRISE_PLUS. Both the aliases and direct
- * general purpose tiers require an explicit ENTERPRISE edition.
+ * PostgreSQL 16 defaults to ENTERPRISE_PLUS. Keep the edition fixed at
+ * ENTERPRISE for both aliases and direct tiers.
  */
 export const MACHINE = {
   small: { tier: 'db-f1-micro', edition: 'ENTERPRISE' },

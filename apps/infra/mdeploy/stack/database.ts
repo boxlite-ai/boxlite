@@ -13,8 +13,6 @@
 
 export const DATABASE_ALIASES = ['small', 'standard', 'medium'] as const
 export type DatabaseAlias = (typeof DATABASE_ALIASES)[number]
-export type CloudSqlTier = 'db-f1-micro' | 'db-g1-small' | `db-custom-${number}-${number}`
-export type DatabaseSize = DatabaseAlias | CloudSqlTier
 
 export const isDatabaseAlias = (size: unknown): size is DatabaseAlias =>
   DATABASE_ALIASES.some((alias) => alias === size)
@@ -22,7 +20,8 @@ export const isDatabaseAlias = (size: unknown): size is DatabaseAlias =>
 export type DatabaseRequest = {
   /** The logical database inside the server. */
   name: string
-  size: DatabaseSize
+  /** A size alias on either cloud, or a literal Cloud SQL tier on GCP. */
+  size: string
   /** Survive the loss of one availability zone. Costs roughly double. */
   highlyAvailable: boolean
   backupRetentionDays: number

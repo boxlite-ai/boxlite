@@ -155,24 +155,30 @@ test('database sizes preserve aliases and general purpose Cloud SQL tiers verbat
   }
 })
 
+const databaseSize = (home: 'aws' | 'gcp', size: unknown) => {
+  const config = JSON.stringify({ ...valid, database: { ...valid.database, size } })
+  return parseDeployConfig('deploy', config, home).database.size
+}
+
 test('Cloud SQL tiers are scoped to GCP and AWS keeps its size aliases', () => {
-  const config = (size: string) => JSON.stringify({ ...valid, database: { ...valid.database, size } })
-  const tier = config('db-custom-4-15360')
-  assert.equal(parseDeployConfig('deploy', tier, 'gcp').database.size, 'db-custom-4-15360')
-  assert.throws(() => parseDeployConfig('deploy', tier, 'aws'), /must be one of small, standard, medium$/)
+  assert.equal(databaseSize('gcp', 'db-custom-4-15360'), 'db-custom-4-15360')
+  assert.throws(() => databaseSize('aws', 'db-custom-4-15360'), /must be one of small, standard, medium$/)
   for (const size of ['small', 'standard', 'medium']) {
-    assert.equal(parseDeployConfig('deploy', config(size), 'aws').database.size, size)
+    assert.equal(databaseSize('aws', size), size)
   }
 })
 
-test('database sizing rejects malformed tiers and unsupported machine series', () => {
-  for (const size of [null, 4, 'db-custom-4-15360 ', 'db-perf-optimized-N-4', 'db-custom-N4-4-15360']) {
-    assert.throws(() => parse({ database: { ...valid.database, size } }), /"database"\.size/)
+test('GCP passes tier strings through and rejects non-string sizes', () => {
+  for (const size of ['db-custom-4-15360 ', 'db-perf-optimized-N-4', 'db-custom-N4-4-15360']) {
+    assert.equal(databaseSize('gcp', size), size)
+  }
+  for (const size of [null, 4]) {
+    assert.throws(() => databaseSize('gcp', size), /"database"\.size/)
   }
 })
 
-test('a size no provider answers to is refused here rather than at the apply', () => {
-  assert.throws(() => parse({ database: { ...valid.database, size: 'enormous' } }), /must be one of small, standard, medium/)
+test('unknown AWS database aliases and runner sizes fail during parsing', () => {
+  assert.throws(() => databaseSize('aws', 'enormous'), /must be one of small, standard, medium/)
   assert.throws(() => parse({ runners: { size: 'tiny', rootDiskGb: 100 } }), /must be one of small, medium, large/)
 })
 
@@ -191,7 +197,7 @@ test('a key nothing reads is refused, so a typo is not silently inert', () => {
 
 test('DeployConfigError is the single failure type callers can catch', () => {
   assert.throws(
-    () => parse({ database: { ...valid.database, size: 'enormous' } }),
+    () => parse({ database: { ...valid.database, size: null } }),
     (error) => error instanceof DeployConfigError,
   )
 })

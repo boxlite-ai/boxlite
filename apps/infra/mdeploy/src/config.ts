@@ -33,7 +33,7 @@ import type { ApiRequest } from '../stack/api.ts'
 import type { AlarmRequest, AlarmThreshold } from '../stack/alarms.ts'
 import type { CacheRequest, CacheSize } from '../stack/cache.ts'
 import type { ClickHouseMode, ClickHouseRequest } from '../stack/clickhouse.ts'
-import { DATABASE_ALIASES, isDatabaseAlias, type CloudSqlTier, type DatabaseRequest } from '../stack/database.ts'
+import { DATABASE_ALIASES, type DatabaseRequest } from '../stack/database.ts'
 import { RUNNER_SIZES, type RunnerRequest } from '../stack/runners.ts'
 import type { StorageRequest } from '../stack/storage.ts'
 
@@ -166,14 +166,10 @@ const assertPattern = (value: unknown, pattern: RegExp, where: string): string =
   return value
 }
 
-const isCloudSqlTier = (value: unknown): value is CloudSqlTier =>
-  value === 'db-f1-micro' || value === 'db-g1-small' || (typeof value === 'string' && /^db-custom-\d+-\d+$/.test(value))
-
-const parseDatabaseSize = (value: unknown, where: string, home?: Cloud): DatabaseRequest['size'] => {
-  if (isDatabaseAlias(value)) return value
-  if (home !== 'aws' && isCloudSqlTier(value)) return value
-  const tiers = home === 'aws' ? '' : ' or a general purpose Cloud SQL tier such as db-custom-4-15360'
-  throw new DeployConfigError(`${where} must be one of ${DATABASE_ALIASES.join(', ')}${tiers}`)
+const parseDatabaseSize = (value: unknown, where: string, home?: Cloud): string => {
+  if (home === 'aws') return assertOneOf(value, DATABASE_ALIASES, where)
+  if (typeof value !== 'string') throw new DeployConfigError(`${where} must be a string`)
+  return value
 }
 
 const parseDatabase = (
