@@ -28,11 +28,7 @@ fn vmm_kind_memory_checkpoint_fail_closed_and_engine_id() {
 
 #[test]
 fn runtime_paths_and_restore_default() {
-    let mut value: serde_json::Value = serde_json::from_str(include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../tests/fixtures/outbound/bootstrap-v1.json"
-    )))
-    .unwrap();
+    let mut value = serde_json::to_value(crate::vmm::tests::instance_spec()).unwrap();
     value.as_object_mut().unwrap().remove("checkpoint_restore");
     let mut spec: InstanceSpec = serde_json::from_value(value).unwrap();
     assert_eq!(spec.checkpoint_restore, None);
@@ -43,10 +39,10 @@ fn runtime_paths_and_restore_default() {
     let paths = resolve_vmm_paths(&spec).unwrap();
     assert_eq!(paths.vmm_socket_path, layout.sockets().vmm_sock());
     assert_eq!(paths.box_tmp_dir, layout.tmp_dir());
-    assert_eq!(VMSTATE_CAPTURE_FILENAME, "vmstate.krun");
+    assert_eq!(VMSTATE_CAPTURE_FILENAME, "vmstate");
     assert_eq!(
         vmstate_capture_path(&paths.box_tmp_dir),
-        layout.tmp_dir().join("vmstate.krun")
+        layout.tmp_dir().join("vmstate")
     );
     assert_eq!(dirs::CHECKPOINT_DIR, "checkpoint");
     assert_eq!(layout.checkpoint_dir(), home.join("checkpoint"));
@@ -70,7 +66,7 @@ fn capture_vmstate_atomic_publish_and_overwrite() {
     let tmp = tempfile::tempdir().unwrap();
     private(tmp.path());
     let slot = vmstate_capture_path(tmp.path());
-    let temp = tmp.path().join(".vmstate.krun.tmp");
+    let temp = tmp.path().join(".vmstate.tmp");
 
     for cycle in 1..=2 {
         capture_vmstate(tmp.path(), |path| {
@@ -95,7 +91,7 @@ fn capture_vmstate_cleans_stale_temp_file() {
     let tmp = tempfile::tempdir().unwrap();
     private(tmp.path());
     let slot = vmstate_capture_path(tmp.path());
-    let temp = tmp.path().join(".vmstate.krun.tmp");
+    let temp = tmp.path().join(".vmstate.tmp");
     fs::write(&temp, b"stale-temp").unwrap();
 
     capture_vmstate(tmp.path(), |path| {
@@ -156,7 +152,7 @@ fn capture_vmstate_rejects_symlink_slot_or_temp_file() {
     private(tmp.path());
     let outside = tmp.path().join("outside");
     let slot = vmstate_capture_path(tmp.path());
-    let temp = tmp.path().join(".vmstate.krun.tmp");
+    let temp = tmp.path().join(".vmstate.tmp");
 
     for path in [&slot, &temp] {
         std::os::unix::fs::symlink(&outside, path).unwrap();
@@ -179,7 +175,7 @@ fn capture_vmstate_writer_error_cleans_temp_and_preserves_existing_slot() {
     let tmp = tempfile::tempdir().unwrap();
     private(tmp.path());
     let slot = vmstate_capture_path(tmp.path());
-    let temp = tmp.path().join(".vmstate.krun.tmp");
+    let temp = tmp.path().join(".vmstate.tmp");
 
     capture_vmstate(tmp.path(), |path| {
         fs::write(path, b"good-state").unwrap();
@@ -214,7 +210,7 @@ fn capture_vmstate_rename_failure_cleans_temp_and_preserves_target() {
     let tmp = tempfile::tempdir().unwrap();
     private(tmp.path());
     let slot = vmstate_capture_path(tmp.path());
-    let temp = tmp.path().join(".vmstate.krun.tmp");
+    let temp = tmp.path().join(".vmstate.tmp");
     fs::create_dir(&slot).unwrap();
 
     let err = capture_vmstate(tmp.path(), |path| {

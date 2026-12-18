@@ -12,10 +12,10 @@ use crate::vmm::vmm_socket::ControlError;
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) const VMSTATE_CAPTURE_FILENAME: &str = "vmstate.krun";
+pub(crate) const VMSTATE_CAPTURE_FILENAME: &str = "vmstate";
 
 #[cfg_attr(not(test), allow(dead_code))]
-const TEMP_VMSTATE_FILENAME: &str = ".vmstate.krun.tmp";
+const TEMP_VMSTATE_FILENAME: &str = ".vmstate.tmp";
 
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn vmstate_capture_path(box_tmp_dir: &Path) -> PathBuf {
@@ -54,13 +54,13 @@ pub(crate) fn resolve_vmm_paths(spec: &InstanceSpec) -> BoxliteResult<VmmRuntime
     })
 }
 
-/// Atomically capture VM state into `{tmp_dir}/vmstate.krun`.
+/// Atomically capture VM state into `{tmp_dir}/vmstate`.
 ///
 /// Validates `tmp_dir` ownership and permissions (`O_NOFOLLOW | O_DIRECTORY`,
 /// owned by the current effective UID, no group/world write bits), rejects
 /// symlinks at the target or temporary paths, clears any stale temporary file,
 /// sets `SIGXFSZ` to `SIG_IGN` so file-size limits surface as write errors,
-/// writes to `{tmp_dir}/.vmstate.krun.tmp`, and publishes via atomic `rename`.
+/// writes to `{tmp_dir}/.vmstate.tmp`, and publishes via atomic `rename`.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn capture_vmstate(
     tmp_dir: &Path,

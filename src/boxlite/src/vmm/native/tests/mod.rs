@@ -230,7 +230,7 @@ fn checkpoint_restore_is_unsupported() {
     let test_box = TestBox::new();
     let kernel = test_box.stage_kernel(&fake_kernel(), None);
     let mut spec = test_box.spec(Some(kernel));
-    spec.checkpoint_restore = Some(PathBuf::from("/tmp/vmstate.krun"));
+    spec.checkpoint_restore = Some(PathBuf::from("/tmp/vmstate"));
 
     assert_eq!(unsupported_requests(&spec), ["checkpoint restore"]);
     let error = Native.create(spec).err().expect("create fails");

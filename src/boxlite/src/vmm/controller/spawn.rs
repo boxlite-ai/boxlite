@@ -880,7 +880,7 @@ mod tests {
     fn extra_ro_paths_grants_read_only_access_without_duplicates() {
         let layout = test_layout();
         let options = BoxOptions::default();
-        let vmstate = PathBuf::from("/home/test/checkpoints/c1/vmstate.krun");
+        let vmstate = PathBuf::from("/home/test/checkpoints/c1/vmstate");
         let rootfs = PathBuf::from("/home/test/checkpoints/c1/guest-rootfs.ext4");
         let spawner = ShimSpawner::new(Path::new("/bin/true"), &layout, "box", &options)
             .with_volume_access(vec![PathAccess {

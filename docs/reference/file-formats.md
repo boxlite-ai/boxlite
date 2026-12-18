@@ -114,7 +114,7 @@ pull.
 BoxLite exports boxes as `.boxlite` files (zstd-compressed tar, or plain tar for
 v1) with `manifest.json` as the first archive member. Disk-only archives carry
 `disk.qcow2` with `sha256:` checksums; full memory checkpoint archives
-(`format: "full"`, `format_version: 1`) additionally carry `vmstate.krun`
+(`format: "full"`, `format_version: 1`) additionally carry `vmstate`
 (`sparse-sha256:` checksum) and `guest-rootfs.ext4` (`sha256:` checksum). The
 two archive types use separate manifest formats and version namespaces; see
 [Box archive formats](../concepts/storage.md#box-archive-formats).

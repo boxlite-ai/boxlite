@@ -65,7 +65,7 @@ fn shim_config_serialization_forwards_checkpoint_restore() {
     use crate::jailer::SecurityOptions;
 
     let box_id = BoxID::parse("01TESTBOXID000000000000000").unwrap();
-    let checkpoint_path = PathBuf::from("/tmp/box/checkpoint/vmstate.krun");
+    let checkpoint_path = PathBuf::from("/tmp/box/checkpoint/vmstate");
     let rootfs_path = PathBuf::from("/tmp/box/checkpoint/guest-rootfs.ext4");
     let spec = make_test_spec(Some(checkpoint_path.clone()), rootfs_path.clone());
 
@@ -109,7 +109,7 @@ async fn shim_controller_start_rejects_checkpoint_restore_fail_closed() {
     );
     let binary_path = std::env::current_exe().unwrap();
     let spec = make_test_spec(
-        Some(dir.path().join("checkpoint/vmstate.krun")),
+        Some(dir.path().join("checkpoint/vmstate")),
         dir.path().join("checkpoint/guest-rootfs.ext4"),
     );
 

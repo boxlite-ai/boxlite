@@ -1129,7 +1129,7 @@ and the shim controller:
   enforces `0o700` permissions on `box/tmp`. `vmm::checkpoint::resolve_vmm_paths()`
   derives the control socket and per-box tmp directory, and
   `vmm::checkpoint::vmstate_capture_path()` resolves the fixed single-slot
-  capture path `{box_tmp_dir}/vmstate.krun`. The Runtime owns box-level
+  capture path `{box_tmp_dir}/vmstate`. The Runtime owns box-level
   lifecycle orchestration, the launch disk set, and the
   [archive transaction](../../../concepts/storage.md).
 - **Backend-owned pause/save/resume and stateless atomic capture:** Each VMM
@@ -1142,8 +1142,8 @@ and the shim controller:
   `O_NOFOLLOW | O_DIRECTORY` (owned by the current effective UID, no `0o022`
   write bits), rejects symlinked target or temporary paths, sets `SIGXFSZ` to
   `SIG_IGN` so file-size limits surface as write errors, writes to
-  `{box_tmp_dir}/.vmstate.krun.tmp`, atomically renames it to
-  `{box_tmp_dir}/vmstate.krun`, and removes the temporary file on failure.
+  `{box_tmp_dir}/.vmstate.tmp`, atomically renames it to
+  `{box_tmp_dir}/vmstate`, and removes the temporary file on failure.
 - **`InstanceSpec.checkpoint_restore` and shim RO forwarding:**
   `InstanceSpec.checkpoint_restore: Option<PathBuf>` (`#[serde(default)]`)
   carries an optional saved vmstate file path from the host launcher into
