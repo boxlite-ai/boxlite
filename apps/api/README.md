@@ -816,7 +816,15 @@ tar byte count and wait for the Guest extraction result.
 `POST /api/v1/boxes/{box_id}/file-uploads` records `UPLOAD_FILES` audit events
 using the same standard `@Audit` hook as `PUT /files`, without adding new Redis
 state. CORS exposes the `Upload-Offset`, `Location`, and `Retry-After` response
-headers. This REST upload path is outside the MCP catalog.
+headers.
+
+All five operations (`createFileUpload`, `getFileUpload`, `appendFileUploadChunk`,
+`completeFileUpload`, and `cancelFileUpload`) are documented in
+`openapi/box.openapi.yaml`. They remain REST-only and are not exposed as callable
+MCP tools (only the ten named `DIRECT_TOOLS` are callable on `/mcp`). Neither
+`/mcp` nor the `/file-uploads` proxy routes use `ThrottlerGuard`; upload session
+concurrency is bounded by the Runner, which answers `429 upload_capacity` with
+`Retry-After`.
 
 ```mermaid
 flowchart LR
