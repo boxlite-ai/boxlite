@@ -135,6 +135,10 @@ describe('JobService.updateRunnerJobStatus', () => {
     expect(sql).toContain('version=j.version+1')
     expect(sql).toContain('RETURNING j.*')
     expect(sql).toContain('AS "previousStatus"')
+    // The runner-reported digest rides the batch input as its own column and
+    // returns with the row for the completion dispatch to pin.
+    expect(sql).toContain('"reportedImageDigest" text')
+    expect(sql).toContain('v."reportedImageDigest" AS "reportedImageDigest"')
     expect(sql).toContain('pg_input_is_valid')
     expect(params).toHaveLength(1)
     expect(JSON.parse(params[0])).toEqual([
@@ -144,6 +148,7 @@ describe('JobService.updateRunnerJobStatus', () => {
         status: JobStatus.COMPLETED,
         errorMessage: null,
         resultMetadata: '{"exitCode":0}',
+        reportedImageDigest: null,
         now: expect.any(String),
       },
     ])

@@ -382,6 +382,28 @@ func (e *Executor) updateJobStatus(ctx context.Context, job *apiclient.Job, stat
 		updateStatus.SetErrorMessage(*errorMessage)
 	}
 
+	// A completed CREATE_BOX reports the digest its image resolved to, so the
+	// control plane can pin the build for this runner even when the box dies
+	// before the BoxSync tick could carry the report. Read at report time, not
+	// execution time: the pending report is the single source of truth. A tick
+	// that delivered first clears it — the pin is already written and the
+	// callback adds nothing — and a report retry after a failed callback
+	// re-reads it while it is still owed.
+	//
+	// The digest rides the generated model's AdditionalProperties door. The
+	// reportedImage field is a first-class optional property of the API's
+	// UpdateJobStatus schema; the Go client is generated outside this repo, so
+	// the typed field will materialize on its next regeneration.
+	if status == apiclient.JOBSTATUS_COMPLETED && job.GetType() == apiclient.JOBTYPE_CREATE_BOX {
+		if reporter, ok := e.backend.(backend.ImageDigestReporter); ok {
+			if pulled, pending := reporter.PendingImageReport(job.GetResourceId()); pending && pulled.Digest != "" {
+				updateStatus.AdditionalProperties = map[string]interface{}{
+					"reportedImage": map[string]string{"digest": pulled.Digest},
+				}
+			}
+		}
+	}
+
 	if resultMetadata != nil {
 		resultMetadataJSON, err := json.Marshal(resultMetadata)
 		if err != nil {

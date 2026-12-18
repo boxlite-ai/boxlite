@@ -51,4 +51,40 @@ describe('JobController runner status updates', () => {
     )
     expect(jobService.updateJobStatus).not.toHaveBeenCalled()
   })
+
+  // The reported digest extends the historical call by exactly one positional
+  // argument and nothing else: an older runner whose callback omits
+  // reportedImage keeps the five-argument shape above.
+  it('forwards a reported image digest as the sixth argument', async () => {
+    const job = new Job({
+      id: 'job-1',
+      type: JobType.CREATE_BOX,
+      status: JobStatus.COMPLETED,
+      runnerId: 'runner-1',
+      resourceType: ResourceType.BOX,
+      resourceId: 'box-1',
+    })
+    const jobService = {
+      updateJobStatus: jest.fn().mockResolvedValue(job),
+      updateRunnerJobStatus: jest.fn().mockResolvedValue(job),
+    }
+    const controller = new JobController(jobService as any)
+    const runnerContext = { runnerId: 'runner-1' } as RunnerContext
+    const digest = 'sha256:' + 'a'.repeat(64)
+    const update = {
+      status: JobStatus.COMPLETED,
+      reportedImage: { digest },
+    }
+
+    await expect(controller.updateJobStatus(runnerContext, job.id, update)).resolves.toBeInstanceOf(JobDto)
+    expect(jobService.updateRunnerJobStatus).toHaveBeenCalledWith(
+      job.id,
+      runnerContext.runnerId,
+      update.status,
+      undefined,
+      undefined,
+      digest,
+    )
+    expect(jobService.updateJobStatus).not.toHaveBeenCalled()
+  })
 })

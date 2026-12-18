@@ -24,6 +24,9 @@ import { BoxConflictError } from '../errors/box-conflict.error'
 import { BoxMigrationJobReceiver, isMigrationJobType } from './box-migration-job-receiver.service'
 import { ImagePullFailureService } from '../../image/services/image-pull-failure.service'
 import { ImageResolverService } from '../../image/services/image-resolver.service'
+import { CuratedImagePinService } from '../../image/services/curated-image-pin.service'
+import { isSha256Digest } from '../../image/utils/image-ref.util'
+import { boxImageIsOrgOwned } from '../utils/image-ownership.util'
 import { CheckpointJobReceiver, isCheckpointJobType } from './checkpoint-job-receiver.service'
 import { WithInstrumentation } from '../../common/decorators/otel.decorator'
 
@@ -43,13 +46,17 @@ export class JobStateHandlerService {
     private readonly checkpointJobReceiver: CheckpointJobReceiver,
     @Optional() private readonly imageResolver?: ImageResolverService,
     @Optional() private readonly creationCompensation?: BoxCreationCompensationService,
+    @Optional() private readonly curatedImagePins?: CuratedImagePinService,
   ) {}
 
   /**
    * Handle job completion and update entity state accordingly.
    * Called when a job status is updated to COMPLETED or FAILED.
+   * reportedImageDigest, when present, is the digest the runner's create
+   * resolved (a CREATE_BOX terminal callback). It is delivery-scoped — the job
+   * row never stores it — and is consumed by the create-completion handler.
    */
-  async handleJobCompletion(job: Job): Promise<void> {
+  async handleJobCompletion(job: Job, reportedImageDigest?: string): Promise<void> {
     if (job.status !== JobStatus.COMPLETED && job.status !== JobStatus.FAILED) {
       return
     }
@@ -74,7 +81,7 @@ export class JobStateHandlerService {
 
     switch (job.type) {
       case JobType.CREATE_BOX:
-        if (!(await this.handleCreateBoxJobCompletion(job))) return
+        if (!(await this.handleCreateBoxJobCompletion(job, reportedImageDigest))) return
         break
       case JobType.START_BOX:
         await this.handleStartBoxJobCompletion(job)
@@ -114,7 +121,7 @@ export class JobStateHandlerService {
    * holds it now, and deleting it would let a second one in.
    */
   @WithInstrumentation('box.create_job_completion')
-  private async handleCreateBoxJobCompletion(job: Job): Promise<boolean> {
+  private async handleCreateBoxJobCompletion(job: Job, reportedImageDigest?: string): Promise<boolean> {
     const boxId = job.resourceId
     if (!boxId) return false
     let needsCompensation = false
@@ -141,6 +148,8 @@ export class JobStateHandlerService {
         }
         applied = true
         needsCompensation = box.creationAdmission !== BoxCreationAdmission.ADMITTED
+
+        await this.pinCreatedBoxImage(box, reportedImageDigest)
 
         if (box.organizationId !== BOX_WARM_POOL_UNASSIGNED_ORGANIZATION) {
           recordBoxJobOutcome('box.create', job.status, box, job)
@@ -227,6 +236,35 @@ export class JobStateHandlerService {
   @WithInstrumentation('box.create_job_completion_update')
   private async completeCreateBoxJob(boxId: string, runnerId: string, updateData: Partial<Box>): Promise<Box | null> {
     return this.boxRepository.completeCreateBox(boxId, runnerId, updateData)
+  }
+
+  /**
+   * Pins, for the runner that just created the box, the digest its image
+   * resolved to. This is the second delivery channel for that digest: the
+   * runner also carries it on the BoxSync tick's owed-image report, but that
+   * tick only fires for a box still STARTED after ten seconds, so a short-lived
+   * box (burst tests, ephemeral runs) would otherwise never pin its build and
+   * every later creation would re-check the registry manifest.
+   *
+   * Same posture as ImageRegistrarService.onBoxStarted's curated arm: the ref
+   * comes from this box's row (not the runner's payload), a digest of any other
+   * shape than sha256 is refused, and first-write-wins keeps a bad report from
+   * displacing an existing pin. A failure is logged and dropped — the box is
+   * already STARTED here and the tick remains the retry channel.
+   */
+  private async pinCreatedBoxImage(box: Box, digest: string | undefined): Promise<void> {
+    if (!digest || !box.runnerId || boxImageIsOrgOwned(box)) return
+    if (!isSha256Digest(digest)) {
+      this.logger.warn(`Refusing to pin image ${box.image} for runner ${box.runnerId}: digest is not sha256`)
+      return
+    }
+    try {
+      await this.curatedImagePins?.remember(box.runnerId, box.image, digest)
+    } catch (error) {
+      this.logger.warn(
+        `Failed to pin image ${box.image} for runner ${box.runnerId}: ${error instanceof Error ? error.message : String(error)}`,
+      )
+    }
   }
 
   /**

@@ -452,3 +452,106 @@ describe('JobStateHandlerService CREATE_BOX compensation trigger', () => {
     expect(h.redisLockProvider.unlock).not.toHaveBeenCalled()
   })
 })
+
+// The completion callback carries the digest a runner's create resolved, so a
+// box that dies before the BoxSync tick can still pin its build. Same posture
+// as ImageRegistrarService.onBoxStarted's curated arm: ref from the box row,
+// sha256-shape refusal, first-write-wins upstream. Failure to pin never
+// touches the completion itself — the box is STARTED and the tick stays the
+// retry channel.
+describe('JobStateHandlerService CREATE_BOX completion image pin', () => {
+  const digest = 'sha256:' + 'a'.repeat(64)
+
+  function makePinService(completedBox: Record<string, unknown>) {
+    const boxRepository = {
+      findOne: jest.fn().mockResolvedValue(null),
+      update: jest.fn().mockResolvedValue(undefined),
+      failCreateBox: jest.fn(),
+      completeCreateBox: jest.fn().mockResolvedValue(completedBox),
+    } as any
+    const curatedImagePins = { remember: jest.fn().mockResolvedValue(undefined) }
+    const service = new JobStateHandlerService(
+      boxRepository,
+      { unlock: jest.fn().mockResolvedValue(undefined) } as any,
+      { handleJobCompletion: jest.fn() } as any,
+      { reasonFor: jest.fn(), isImageRelatedFailure: jest.fn().mockReturnValue(false) } as any,
+      { handleJobCompletion: jest.fn() } as any,
+      undefined,
+      undefined,
+      curatedImagePins as any,
+    )
+    return { service, boxRepository, curatedImagePins }
+  }
+
+  const create = () =>
+    new Job({
+      id: 'job-1',
+      type: JobType.CREATE_BOX,
+      status: JobStatus.COMPLETED,
+      runnerId: 'runner-1',
+      resourceType: ResourceType.BOX,
+      resourceId: 'box-1',
+    })
+
+  const box = {
+    id: 'box-1',
+    organizationId: 'org-1',
+    runnerId: 'runner-1',
+    image: 'ghcr.io/boxlite-ai/boxlite-agent-node:v0.1.0',
+    imageIsOrgOwned: false,
+    creationAdmission: 'admitted',
+    state: 'started',
+    desiredState: 'started',
+  }
+
+  it('pins the resolved digest for the creating runner', async () => {
+    const h = makePinService(box)
+
+    await h.service.handleJobCompletion(create(), digest)
+
+    expect(h.curatedImagePins.remember).toHaveBeenCalledWith('runner-1', box.image, digest)
+  })
+
+  it('pins nothing when the callback carries no digest', async () => {
+    const h = makePinService(box)
+
+    await h.service.handleJobCompletion(create())
+
+    expect(h.curatedImagePins.remember).not.toHaveBeenCalled()
+  })
+
+  it('pins nothing for an org-owned image', async () => {
+    const h = makePinService({ ...box, imageIsOrgOwned: true })
+
+    await h.service.handleJobCompletion(create(), digest)
+
+    expect(h.curatedImagePins.remember).not.toHaveBeenCalled()
+  })
+
+  it('pins nothing for a box without a runner', async () => {
+    const h = makePinService({ ...box, runnerId: null })
+
+    await h.service.handleJobCompletion(create(), digest)
+
+    expect(h.curatedImagePins.remember).not.toHaveBeenCalled()
+  })
+
+  it('refuses a digest of any shape other than sha256', async () => {
+    const h = makePinService(box)
+
+    await h.service.handleJobCompletion(create(), 'not-a-digest')
+
+    expect(h.curatedImagePins.remember).not.toHaveBeenCalled()
+    // The completion itself still applied: the box is STARTED regardless.
+    expect(h.boxRepository.completeCreateBox).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps the completion applied when the pin write fails', async () => {
+    const h = makePinService(box)
+    h.curatedImagePins.remember = jest.fn().mockRejectedValue(new Error('redis down'))
+
+    await expect(h.service.handleJobCompletion(create(), digest)).resolves.toBeUndefined()
+
+    expect(h.boxRepository.completeCreateBox).toHaveBeenCalledTimes(1)
+  })
+})
