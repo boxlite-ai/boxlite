@@ -382,6 +382,8 @@ pub(crate) struct CreateBoxNestedNetworkSpec {
 #[derive(Debug, Serialize)]
 pub(crate) struct CreateBoxOutboundNetworkSpec {
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub udp: Option<crate::OutboundUdpMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub proxy: Option<String>,
     pub mode: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -403,11 +405,12 @@ fn mode_str(mode: crate::runtime::options::NetworkMode) -> String {
 }
 
 impl CreateBoxNetworkSpec {
-    pub(super) fn with_proxy(self, name: &str) -> Self {
+    pub(super) fn with_proxy(self, name: &str, udp: Option<crate::OutboundUdpMode>) -> Self {
         let mut nested = match self {
             Self::Nested(network) => network,
             Self::Legacy(network) => CreateBoxNestedNetworkSpec {
                 outbound: CreateBoxOutboundNetworkSpec {
+                    udp: None,
                     mode: network.mode,
                     allow_net: network.allow_net,
                     proxy: None,
@@ -419,6 +422,7 @@ impl CreateBoxNetworkSpec {
             },
         };
         nested.outbound.proxy = Some(name.to_owned());
+        nested.outbound.udp = udp;
         Self::Nested(nested)
     }
 
@@ -440,6 +444,7 @@ impl CreateBoxNetworkSpec {
             crate::runtime::options::NetworkSpec::Enabled { .. } => {
                 Self::Nested(CreateBoxNestedNetworkSpec {
                     outbound: CreateBoxOutboundNetworkSpec {
+                        udp: None,
                         proxy: None,
                         mode: mode_str(config.outbound.mode),
                         allow_net: config.outbound.allow_net,

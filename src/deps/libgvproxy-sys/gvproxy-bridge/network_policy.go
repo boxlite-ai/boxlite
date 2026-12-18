@@ -22,6 +22,7 @@ import (
 type outboundPolicy struct {
 	Mode     string   `json:"mode"`
 	AllowNet []string `json:"allow_net"`
+	UDP      string   `json:"udp,omitempty"`
 }
 
 type egressTransport struct {
@@ -36,7 +37,7 @@ type nicOperations interface {
 }
 
 // One controller owns policy replacement for both transports and the NIC.
-// Forwarders capture immutable snapshots, so established flows keep their policy and transport.
+// Forwarders capture immutable snapshots. Managed updates also retire the previous UDP relay.
 type outboundPolicyController struct {
 	mu             sync.Mutex
 	writes         sync.Map // candidate revision -> in-flight versioned write
@@ -52,7 +53,7 @@ type outboundPolicyController struct {
 	nicOps         nicOperations
 	dnsEndpoint    tcpip.Endpoint
 	dnsWork        *dnsLookupWork
-	newUDPRelay    func() *managedUDP
+	newUDPRelay    func(*outboundSnapshot) *managedUDP
 	managedContext context.Context
 }
 
@@ -149,7 +150,7 @@ func (p *outboundPolicyController) apply(ctx context.Context, policy outboundPol
 }
 
 func (p *outboundPolicyController) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path == outboundRecoveryGatePath {
+	if r.URL.Path == outboundRecoveryGatePath || r.URL.Path == outboundProxyUDPPath {
 		p.serveRecoveryGate(w, r)
 		return
 	}
@@ -261,8 +262,16 @@ func (p *outboundPolicyController) ServeHTTP(w http.ResponseWriter, r *http.Requ
 				http.Error(w, routeErr.Error(), http.StatusBadRequest)
 				return
 			}
+			if body.UDP == "proxy" && (route == nil || route.binding == nil) {
+				http.Error(w, "proxied UDP requires a managed binding", http.StatusBadRequest)
+				return
+			}
 			err = p.replaceManagedRoute(r.Context(), body.outboundPolicy, revision, route)
 		} else {
+			if body.UDP == "proxy" {
+				http.Error(w, "proxied UDP requires an explicit proxy route", http.StatusBadRequest)
+				return
+			}
 			if previous.proxyDNS != nil || (previous.managed && previous.state != "confirmed" && r.URL.Path != outboundSnapshotPath) {
 				http.Error(w, "managed binding requires an explicit proxy route", http.StatusConflict)
 				return
@@ -294,6 +303,9 @@ func (p outboundPolicy) validate() error {
 	}
 	if p.Mode == "disabled" && len(p.AllowNet) != 0 {
 		return fmt.Errorf("disabled policy cannot include allow_net")
+	}
+	if p.UDP != "" && p.UDP != "blocked" && p.UDP != "proxy" {
+		return fmt.Errorf("udp must be blocked or proxy")
 	}
 	for _, rule := range p.AllowNet {
 		// NewAllowNetFilter trims rules, and create accepts padded ones.

@@ -17,6 +17,7 @@ import { decode } from 'iconv-lite'
 import { isAgentApiPath } from '../boxlite-rest/agent-path'
 import { isBoxPolicyWrite, parseBoxWrite } from '../boxlite-rest/box-write-json'
 import { isProxyCredentialWrite, parseProxyCredentialWrite } from '../box/outbound-proxy/proxy-registry-body'
+import { hasDuplicateMembers } from '../common/utils/json-members'
 import { MCP_ROUTE } from './mcp-auth-metadata'
 
 /**
@@ -72,7 +73,22 @@ export function useApiBodyParsers(app: INestApplication): void {
  */
 @Injectable()
 export class McpBodyGuard implements CanActivate {
-  private readonly parse: RequestHandler = json({ limit: MCP_JSON_LIMIT_BYTES })
+  private readonly parse: RequestHandler = json({
+    limit: MCP_JSON_LIMIT_BYTES,
+    verify(_req, _res, buffer, charset) {
+      // A checkpoint can inherit a proxy even when the call contains no network fields.
+      let call = false
+      let boxWrite = false
+      const duplicate = hasDuplicateMembers(decode(buffer, charset), (path, name, read) => {
+        if (path.length === 1 && name === 'method') call ||= read() === 'tools/call'
+        if (path.length === 2 && path[1] === 'params' && name === 'name') {
+          const tool = read()
+          boxWrite ||= tool === 'createBox' || tool === 'updateOutboundNetwork'
+        }
+      })
+      if (duplicate && call && boxWrite) throw new SyntaxError('Duplicate JSON member')
+    },
+  })
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
     const http = context.switchToHttp()
@@ -87,7 +103,11 @@ export class McpBodyGuard implements CanActivate {
 }
 
 function httpError(error: unknown): unknown {
-  if (error instanceof SyntaxError && 'body' in error) return new BadRequestException('Invalid JSON in request body')
+  if (
+    (error as { type?: string })?.type === 'entity.verify.failed' ||
+    (error instanceof SyntaxError && 'body' in error)
+  )
+    return new BadRequestException('Invalid JSON in request body')
   const status = (error as { status?: unknown }).status
   if (typeof status === 'number' && status >= 400 && status < 500) {
     return new HttpException((error as Error).message, status)

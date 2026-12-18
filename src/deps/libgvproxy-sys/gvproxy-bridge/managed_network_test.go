@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -17,6 +19,98 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
 )
+
+func TestManagedUDPRequiresExactReleaseThroughGuestLink(t *testing.T) {
+	var route *proxyDNSResolver
+	peer := startProxyTestPeer(t, func(conn *net.TCPConn) error {
+		reader := bufio.NewReader(conn)
+		request, err := http.ReadRequest(reader)
+		if err != nil {
+			return err
+		}
+		if request.Method != "GET" || request.URL.Path != "/.well-known/masque/udp/93.184.216.34/443/" {
+			return fmt.Errorf("unexpected UDP target %s %s", request.Method, request.URL.Path)
+		}
+		if _, err := conn.Write([]byte("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: connect-udp\r\nCapsule-Protocol: ?1\r\n\r\n")); err != nil {
+			return err
+		}
+		if err := requireTestWireBytes(reader, []byte{0, 3, 0, 'g', 'o'}); err != nil {
+			return err
+		}
+		_, err = conn.Write([]byte{0, 3, 0, 'o', 'k'})
+		return err
+	})
+	proxy := proxyTestConfig("http")
+	dialed := make(chan struct{}, 2)
+	connect, err := newRegisteredProxyConnector(proxy, proxy.endpoint.Addr().String(), proxy.endpoint.Port(), nil, proxyTestDial(peer, proxy.endpoint))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tap := startNetworkWithSeams(t, testGvproxyConfig(), networkSeams{beforeAttach: func(ctx context.Context, p *outboundPolicyController) {
+		route = &proxyDNSResolver{
+			work:    newDNSLookupWork(ctx),
+			binding: &managedProxyBinding{RegistrationID: "fixture", RegistrationRevision: "1", Epoch: "fixture-epoch"},
+			connect: func(ctx context.Context, target egressTarget) (net.Conn, error) {
+				dialed <- struct{}{}
+				return connect(ctx, target)
+			},
+		}
+		gateway, err := p.installManagedNetwork(ctx, route.work, route, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(gateway.server.close)
+	}})
+	policy := outboundPolicy{Mode: "enabled", UDP: "proxy"}
+	if err := replaceManagedRouteForTest(tap.policy, t.Context(), policy, "udp-installed", route); err != nil {
+		t.Fatal(err)
+	}
+	installed := tap.policy.active.Load()
+	if installed.proxyUDP.Phase != "installed_closed" || installed.udpRelay != nil {
+		t.Fatal("install opened the UDP relay")
+	}
+	request := recoveryGateRequest{recoveryGateID: installed.proxyUDP.recoveryGateID, Action: "release", Revision: installed.revision, Binding: route.binding}
+	release := func(candidate recoveryGateRequest, want int) {
+		t.Helper()
+		body, err := json.Marshal(candidate)
+		if err != nil {
+			t.Fatal(err)
+		}
+		recorder := httptest.NewRecorder()
+		tap.policy.ServeHTTP(recorder, httptest.NewRequest(http.MethodPut, outboundProxyUDPPath, strings.NewReader(string(body))))
+		if recorder.Code != want {
+			t.Fatalf("UDP release returned %d, want %d", recorder.Code, want)
+		}
+	}
+	stale := request
+	stale.Generation = "stale"
+	release(stale, http.StatusPreconditionFailed)
+	tap.send(t, udpFrame(t, "93.184.216.34", 443, []byte("blocked")))
+	select {
+	case <-dialed:
+		t.Fatal("closed UDP generation dialed the proxy")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	release(request, http.StatusNoContent)
+	opened := tap.policy.active.Load().udpRelay
+	release(request, http.StatusNoContent)
+	if tap.policy.active.Load().udpRelay != opened {
+		t.Fatal("exact replay replaced the relay")
+	}
+	tap.send(t, udpFrame(t, "93.184.216.34", 443, []byte("go")))
+	if payload, ok := readManagedGuestUDP(tap, 443, guestSrcPort); !ok || payload != "ok" {
+		t.Fatalf("guest received %q, present %t", payload, ok)
+	}
+	peer.check(t)
+	if err := replaceManagedRouteForTest(tap.policy, t.Context(), policy, "udp-restored", route); err != nil {
+		t.Fatal(err)
+	}
+	release(request, http.StatusPreconditionFailed)
+	if tap.policy.active.Load().udpRelay != nil {
+		t.Fatal("old release opened the fresh generation")
+	}
+}
 
 func TestManagedNetworkReportsBusinessProxyFailureOnInstalledRoute(t *testing.T) {
 	var dials int

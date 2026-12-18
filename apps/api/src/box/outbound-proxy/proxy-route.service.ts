@@ -12,7 +12,7 @@ import { ProxyRouteClient } from '../runner-adapter/proxy-route'
 import { ProxyCredentialCipher } from './proxy-credential-cipher'
 import { ProxyExchange } from './proxy-exchange'
 import { proxyPatch } from './proxy-registration.input'
-import { Binding, ProxyRouteStore, Rotation, RouteAttempt, RouteChange } from './proxy-route.store'
+import { Binding, forwardsUdp, ProxyRouteStore, Rotation, RouteAttempt, RouteChange } from './proxy-route.store'
 
 const conflict = () => new ConflictException('Proxy route owner or version changed')
 
@@ -37,6 +37,8 @@ export class ProxyRouteService {
   ) {
     const { runner_id, epoch, command } = JSON.parse(body)
     if (runner_id !== runnerId) throw conflict()
+    if (stage === 'grant' && !this.cipher.keyIds.length && !['inspect', 'retire_prepared'].includes(command.operation))
+      throw new ServiceUnavailableException('Proxy registry unavailable')
     const attempt = await this.routes.verifyPoll(boxId, runnerId, epoch, command, stage, verify)
     if (!attempt || stage !== 'grant') return { epoch }
     const { organizationId, update } = attempt
@@ -74,7 +76,7 @@ export class ProxyRouteService {
     if (!runner) throw conflict()
     const client = new ProxyRouteClient(runner, box.id, this.exchange)
     const verify = (tx: EntityManager) => client.verify(tx)
-    await client.checkSupport()
+    await client.checkSupport('udp' in change && change.udp === 'proxy' ? ['proxy-udp-v1'] : [])
     // The read outside the lock is just a hint. Reservation verifies the
     // assignment, live status and pinned version again under the Box lock.
     const [pin] = await this.db.query(
@@ -90,7 +92,7 @@ export class ProxyRouteService {
       change,
       async (tx) => {
         await verify(tx)
-        return observed
+        return { ...observed, proxy_udp_supported: client.supportsUdp && observed.proxy_udp_supported === true }
       },
       rotation,
     )
@@ -112,6 +114,7 @@ export class ProxyRouteService {
       .catch(() => client.send(inspect, epoch))
     const result = await this.routes.confirm(attempt, receipt, verify)
     if (!update.candidate.binding) await this.release(attempt, client)
+    if (forwardsUdp(update.candidate.snapshot.policy)) await this.releaseUdp(attempt, client)
     return result
   }
 
@@ -119,19 +122,22 @@ export class ProxyRouteService {
   async retryUnbind(): Promise<void> {
     if (!this.cipher.keyIds.length) return
     const due = await this.routes.claimReleases()
+    const udp = await this.routes.claimUdp()
     const unresolved = await this.routes.claimUnresolved()
     const results = await Promise.allSettled(
-      [...due, ...unresolved].map(async (attempt) => {
+      [...due, ...unresolved, ...udp].map(async (attempt) => {
         const runner = await this.db.manager.findOneBy(Runner, { id: attempt.runnerId })
         if (!runner) throw conflict()
         const client = new ProxyRouteClient(runner, attempt.boxId, this.exchange)
         await client.checkSupport()
+        if (udp.includes(attempt)) return this.releaseUdp(attempt, client)
         if (unresolved.includes(attempt)) {
           const outcome = await this.routes.reconcile(
             attempt,
             (tx) => client.verify(tx),
             (command) => client.send(command, attempt.epoch),
           )
+          if (outcome === 'udp') return this.releaseUdp(attempt, client)
           if (outcome !== 'release') return
         }
         await this.release(attempt, client)
@@ -139,6 +145,15 @@ export class ProxyRouteService {
     )
     const failed = results.filter((result) => result.status === 'rejected').length
     if (failed) Logger.warn(`${failed} proxy route updates still pending`, ProxyRouteService.name)
+  }
+
+  private async releaseUdp(attempt: RouteAttempt, client: ProxyRouteClient) {
+    if (!client.supportsUdp) throw conflict()
+    await this.routes.releaseUdp(
+      attempt,
+      (tx) => client.verify(tx),
+      (command) => client.send(command, attempt.epoch),
+    )
   }
 
   private async release(attempt: RouteAttempt, client: ProxyRouteClient) {

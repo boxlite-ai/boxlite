@@ -428,6 +428,23 @@ impl NetworkHandle {
         self.network_backend.update_outbound(config).await
     }
 
+    /// Replace rules and UDP preference on a proxy-bound Cloud Box.
+    pub async fn update_outbound_with_udp(
+        &self,
+        config: OutboundNetworkConfig,
+        udp: crate::OutboundUdpMode,
+    ) -> BoxliteResult<()> {
+        config.validate()?;
+        if udp == crate::OutboundUdpMode::Proxy && config.mode == crate::NetworkMode::Disabled {
+            return Err(crate::BoxliteError::InvalidArgument(
+                "UDP forwarding requires enabled outbound networking".into(),
+            ));
+        }
+        self.network_backend
+            .update_outbound_with_udp(config, udp)
+            .await
+    }
+
     /// Read persisted policy and identity; this does not prove live application.
     pub async fn outbound_snapshot(&self) -> BoxliteResult<crate::net::OutboundSnapshot> {
         self.network_backend.outbound_snapshot().await

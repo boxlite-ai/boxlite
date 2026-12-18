@@ -89,6 +89,10 @@ export class OutboundNetworkSpecDto {
   @Matches(/^[a-z0-9][a-z0-9-]{0,62}(?![\s\S])/)
   proxy?: string
 
+  @ValidateIf((_, value) => value !== undefined)
+  @IsIn(['blocked', 'proxy'])
+  udp?: 'blocked' | 'proxy'
+
   @IsIn(['enabled', 'disabled'])
   mode: 'enabled' | 'disabled'
 

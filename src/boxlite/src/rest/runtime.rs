@@ -531,6 +531,7 @@ impl RuntimeBackend for RestRuntime {
         options: crate::CreateBoxOptions,
         name: Option<String>,
         proxy: Option<&str>,
+        udp: Option<crate::OutboundUdpMode>,
     ) -> Result<LiteBox, crate::ManagedCreateError> {
         self.validate_create(&options).await?;
         self.client.require_managed_proxy().await?;
@@ -540,9 +541,9 @@ impl RuntimeBackend for RestRuntime {
                 .network
                 .take()
                 .ok_or_else(|| BoxliteError::InvalidArgument("missing outbound network".into()))?;
-            request.network = Some(network.with_proxy(name));
+            request.network = Some(network.with_proxy(name, udp));
         }
-        let info = self.client.create_managed_box(&request, proxy).await?;
+        let info = self.client.create_managed_box(&request, proxy, udp).await?;
         Ok(litebox_from_rest(Arc::new(RestBox::new(
             self.client.clone(),
             info,

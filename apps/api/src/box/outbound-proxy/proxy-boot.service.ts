@@ -121,7 +121,13 @@ export class ProxyBootService {
       throw unavailable()
     const epoch = receipt.epoch
     await this.store.transition(box.id, key, client, 'claimed', { phase: 'opening', epoch })
-    const proof = await client.boot('release-gate', { key, epoch, generation })
+    const binding = { registration_id: key.registration_id, registration_revision: key.registration_revision, epoch }
+    const proof = await client.boot('release-gate', {
+      key,
+      epoch,
+      generation,
+      ...(key.policy.policy.udp === 'proxy' ? { outbound: { snapshot: key.policy, binding } } : {}),
+    })
     const updated = await this.store.finish(box.id, key, client, proof, cause)
     Object.assign(box, updated)
   }

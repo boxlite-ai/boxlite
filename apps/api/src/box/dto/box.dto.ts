@@ -150,6 +150,7 @@ export class BoxSecret {
 /** What a conversion reads from outside the box row. See {@link BoxDto.fromBox}. */
 export type BoxDtoReads = {
   proxy?: string
+  udp?: 'blocked' | 'proxy'
   lastActivityAt?: Date | null
   exitCode?: number
   preparingImage?: boolean
@@ -437,7 +438,7 @@ export class BoxDto {
       memory: memoryGiBOf(box),
       disk: box.disk,
       privileged: box.privileged,
-      network: NetworkInfoResponseDto.fromBox(box, reads.proxy),
+      network: NetworkInfoResponseDto.fromBox(box, reads.proxy, reads.udp),
       labels: box.labels,
       volumes: box.volumes?.map(boxVolumeForPublic),
       state,

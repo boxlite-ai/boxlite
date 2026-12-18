@@ -57,7 +57,10 @@ function routeOwner(
     attempt_id: key.attempt_id,
     registration_id: key.registration_id,
     registration_revision: key.registration_revision,
-    policy: { revision: key.policy.revision, policy: { mode: rules.mode, allow_net: rules.allow_net } },
+    policy: {
+      revision: key.policy.revision,
+      policy: { mode: rules.mode, allow_net: rules.allow_net, ...(rules.udp === 'proxy' ? { udp: rules.udp } : {}) },
+    },
   }
   if (!isDeepStrictEqual(key, identity)) throw unavailable()
   return { key, nativeId, generation: boot.generation, epoch: boot.epoch, phase: 'running' }
@@ -71,6 +74,7 @@ function checkRunner(runner: Runner, cleanup: boolean) {
 
 export class ProxyRouteClient {
   private owner?: Allocation
+  supportsUdp = false
   constructor(
     private readonly runner: Runner,
     private readonly boxId: string,
@@ -90,6 +94,7 @@ export class ProxyRouteClient {
 
   async checkSupport(required: string[] = []): Promise<void> {
     const identity = await this.request('probe', {})
+    this.supportsUdp = Array.isArray(identity?.operations) && identity.operations.includes('proxy-udp-v1')
     if (
       identity?.runner_id !== this.runner.id ||
       identity.version !== 1 ||

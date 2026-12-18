@@ -423,10 +423,10 @@ jobs:
           runner=0
           if git grep -qF -e '--check-proxy-state' "$CANDIDATE" -- apps/api/src/main.ts &&
              git grep -qF -e '--activate-proxy-key' "$CANDIDATE" -- apps/api/src/main.ts &&
-             git grep -qF -e 'client.checkSupport(' "$CANDIDATE" -- apps/api/src/box/outbound-proxy/proxy-route.service.ts; then
+             git grep -qF -e 'proxy-udp-v1' "$CANDIDATE" -- apps/api/src/box/outbound-proxy/proxy-route.service.ts; then
             api=1
           fi
-          if git grep -qF -e 'managed-route' "$CANDIDATE" -- apps/runner/pkg/runner/v2/poller/proxy.go &&
+          if git grep -qF -e 'proxy-udp-v1' "$CANDIDATE" -- apps/runner/pkg/runner/v2/poller/proxy.go &&
              git grep -qF -e 'live-binding-v1' "$CANDIDATE" -- apps/runner/pkg/runner/v2/poller/proxy.go; then
             runner=1
           fi

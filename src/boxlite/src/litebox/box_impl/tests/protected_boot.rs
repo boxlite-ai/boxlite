@@ -148,7 +148,7 @@ async fn protected_boot_removal_keeps_exact_retry_proof_across_runtime_reopen() 
         attempt_id: OutboundRevision::fresh(),
         registration_id: None,
         registration_revision: None,
-        policy: bx.network().outbound_snapshot().await.unwrap(),
+        policy: bx.network().outbound_snapshot().await.unwrap().into(),
     };
     let epoch = OutboundRevision::fresh();
     let retired = ProtectedBootReceipt {
@@ -248,9 +248,9 @@ async fn protected_boot_retirement_refuses_ineligible_boxes_without_changing_egr
             attempt_id: OutboundRevision::fresh(),
             registration_id: Some(OutboundRevision::fresh()),
             registration_revision: Some(OutboundRevision::fresh()),
-            policy: bx.network().outbound_snapshot().await.unwrap(),
+            policy: bx.network().outbound_snapshot().await.unwrap().into(),
         };
-        let before = key.policy.clone();
+        let before = key.policy.ordinary();
         let retirement = bx.retire_protected_boot(key).await;
 
         assert!(!bx.has_protected_boot().await.unwrap());
@@ -286,7 +286,7 @@ async fn protected_boot_gate_retirement_requires_durable_seal() {
         attempt_id: OutboundRevision::fresh(),
         registration_id: Some(OutboundRevision::fresh()),
         registration_revision: Some(OutboundRevision::parse("3").unwrap()),
-        policy: bx.network().outbound_snapshot().await.unwrap(),
+        policy: bx.network().outbound_snapshot().await.unwrap().into(),
     };
     let epoch = OutboundRevision::fresh();
     let generation = OutboundRevision::fresh();
@@ -375,17 +375,23 @@ async fn protected_boot_gate_retirement_requires_durable_seal() {
 #[tokio::test]
 #[allow(deprecated)]
 async fn protected_boot_gate_retirement_recovers_after_owner_exit_before_seal() {
-    check_protected_owner_exit_before_seal(false).await;
+    check_protected_owner_exit_before_seal(false, false).await;
 }
 
 #[tokio::test]
 #[allow(deprecated)]
 async fn protected_boot_authorized_retirement_recovers_when_cloud_missed_the_epoch() {
-    check_protected_owner_exit_before_seal(true).await;
+    check_protected_owner_exit_before_seal(true, false).await;
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn protected_boot_retirement_waits_for_the_last_group_member() {
+    check_protected_owner_exit_before_seal(true, true).await;
 }
 
 #[allow(deprecated)]
-async fn check_protected_owner_exit_before_seal(retire_directly: bool) {
+async fn check_protected_owner_exit_before_seal(retire_directly: bool, delay_exit: bool) {
     use std::os::unix::process::CommandExt;
 
     let home = TempDir::new_in("/tmp").unwrap();
@@ -412,7 +418,7 @@ async fn check_protected_owner_exit_before_seal(retire_directly: bool) {
         attempt_id: OutboundRevision::fresh(),
         registration_id: None,
         registration_revision: None,
-        policy: bx.network().outbound_snapshot().await.unwrap(),
+        policy: bx.network().outbound_snapshot().await.unwrap().into(),
     };
     let epoch = OutboundRevision::fresh();
     let generation = OutboundRevision::fresh();
@@ -423,8 +429,17 @@ async fn check_protected_owner_exit_before_seal(retire_directly: bool) {
         .unwrap();
     let pid = owner.id();
     let start_time = crate::util::process_start_time(pid);
+    // The PID file and owner may disappear before the last group member.
+    let member = delay_exit.then(|| {
+        std::process::Command::new("sleep")
+            .arg("1")
+            .process_group(pid as i32)
+            .spawn()
+            .unwrap()
+    });
     owner.kill().unwrap();
     owner.wait().unwrap();
+    let reaper = member.map(|mut child| std::thread::spawn(move || child.wait().unwrap()));
     let start_time = start_time.expect("identify the owner before termination");
     runtime
         .box_manager
@@ -442,9 +457,9 @@ async fn check_protected_owner_exit_before_seal(retire_directly: bool) {
                     confirmed: true,
                     recovery_gate: Some(BootRecoveryGate {
                         generation: generation.clone(),
-                        seal_requested: false,
-                        seal_confirmed: false,
-                        released: true,
+                        seal_requested: delay_exit,
+                        seal_confirmed: delay_exit,
+                        released: !delay_exit,
                         evidence: None,
                     }),
                 }),
@@ -470,9 +485,18 @@ async fn check_protected_owner_exit_before_seal(retire_directly: bool) {
         .unwrap();
     let active = unchanged.active.unwrap();
     assert_eq!(active.epoch, epoch);
-    assert!(!active.recovery_gate.unwrap().seal_requested);
+    let gate_after_rejection = active.recovery_gate.unwrap();
+    assert_eq!(gate_after_rejection.generation, generation);
+    assert_eq!(gate_after_rejection.seal_requested, delay_exit);
+    assert_eq!(gate_after_rejection.seal_confirmed, delay_exit);
+    assert_eq!(gate_after_rejection.released, !delay_exit);
+    assert!(gate_after_rejection.evidence.is_none());
     let retired = if retire_directly {
-        bx.stop_and_retire_protected(key.clone()).await.unwrap()
+        let result = bx.stop_and_retire_protected(key.clone()).await;
+        if let Some(reaper) = reaper {
+            assert!(reaper.join().unwrap().success());
+        }
+        result.unwrap()
     } else {
         let fenced = bx.change_protected_boot_gate(gate(), true).await.unwrap();
         assert!(fenced.closed);
@@ -533,7 +557,8 @@ async fn protected_boot_retirement_survives_orphan_recovery_and_blocks_replay() 
         policy: OutboundSnapshot {
             policy: OutboundNetworkConfig::default(),
             revision: OutboundRevision::fresh(),
-        },
+        }
+        .into(),
     };
     let receipt = bx.retire_protected_boot(key.clone()).await.unwrap();
     assert_eq!(receipt.outcome, ProtectedBootOutcome::Retired);

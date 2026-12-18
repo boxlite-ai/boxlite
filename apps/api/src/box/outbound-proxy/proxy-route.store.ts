@@ -5,7 +5,7 @@ import { DataSource, EntityManager } from 'typeorm'
 import { Box } from '../entities/box.entity'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
 import { BoxState } from '../enums/box-state.enum'
-import { OutboundPolicy } from '../runner-adapter/network-policy'
+import { ProxyPolicy } from '../runner-adapter/network-policy'
 import { isBoxCommerciallyAdmitted } from '../utils/box-admission.util'
 import { BOX_MONOTONIC_UPDATED_AT_SQL } from '../utils/box-monotonic-updated-at'
 import { proxyName } from './proxy-registration.input'
@@ -14,14 +14,14 @@ import type { Allocation } from './proxy-boot.store'
 type Pin = { registration_id: string; revision: number }
 export type Rotation = Pin & { box_id: string; organization_id: string; name: string; attempt_id: string }
 export type Binding = { registration_id: string; registration_revision: string; epoch: string }
-type Route = { snapshot: { policy: OutboundPolicy; revision: string }; binding: Binding | null }
+type Route = { snapshot: { policy: ProxyPolicy; revision: string }; binding: Binding | null }
 type Assignment = { organizationId: string; boxId: string; runnerId: string; epoch: string }
 type Update = { attempt_id: string; reserved_at_ms: number; predecessor: Route; candidate: Route }
 type Reference = Pin & {
   kind: string
   runner_id: string
   runtime_epoch: string
-  udp: string
+  udp: NonNullable<ProxyPolicy['udp']>
   intent?: object
   attempt_id: string
 }
@@ -29,14 +29,17 @@ export type RouteAttempt = Assignment & { update: Update }
 type VerifyOwner = (tx: EntityManager, box: Box, attempt: RouteAttempt) => Promise<void>
 export type AppliedRoute = RouteObservation & {
   last_applied: Update | null
+  rollback?: { failed: Update; restored: Route } | null
   drained_attempt?: string | null
   retired_attempt?: string | null
 }
-export type RouteChange = { proxy: string | null } | OutboundPolicy
+export type RouteChange = { proxy: string | null } | ProxyPolicy
 
 // The caller authenticates a specific process and checks operator access. Only
 // a read-only observation is allowed here. Delivery follows a separate commit.
 export type RouteObservation = {
+  proxy_udp_supported?: boolean
+  proxy_udp?: { epoch: string; generation: string; phase: 'installed_closed' | 'open' }
   owner?: Allocation
   runner_id: string
   epoch: string
@@ -52,6 +55,29 @@ const token = (value: unknown) => typeof value === 'string' && /^[a-zA-Z0-9_-]{1
 
 function binding(pin: Pin | undefined, epoch: string): Binding | null {
   return pin ? { registration_id: pin.registration_id, registration_revision: String(pin.revision), epoch } : null
+}
+
+type UdpRelease = { operation: 'release_udp'; expected: Route; generation: string }
+
+export function forwardsUdp(policy: ProxyPolicy): boolean {
+  return policy.mode === 'enabled' && policy.udp === 'proxy'
+}
+
+function udpCommand(expected: Route, receipt: AppliedRoute): UdpRelease | undefined {
+  const udp = receipt.proxy_udp
+  if (!forwardsUdp(expected.snapshot.policy)) {
+    if (udp != null) throw conflict()
+    return
+  }
+  if (
+    !expected.binding ||
+    !receipt.proxy_udp_supported ||
+    udp?.epoch !== expected.binding.epoch ||
+    !token(udp.generation) ||
+    udp.phase !== 'installed_closed'
+  )
+    throw conflict()
+  return { operation: 'release_udp', expected, generation: udp.generation }
 }
 
 function requireApplied(attempt: RouteAttempt, receipt: AppliedRoute, settlement: string | null) {
@@ -112,7 +138,8 @@ function predecessor(box: Box, epoch: string, pin: Reference | undefined, proof:
   ) {
     throw conflict()
   }
-  const policy: OutboundPolicy = {
+  const policy: ProxyPolicy = {
+    ...(pin?.udp === 'proxy' ? { udp: pin.udp } : {}),
     mode: box.outboundEnabled ? 'enabled' : 'disabled',
     allow_net: box.outboundAllowNet ?? [],
   }
@@ -198,7 +225,10 @@ export class ProxyRouteStore {
         (!target || target.registration_id !== rotation.registration_id || target.revision <= rotation.revision)
       )
         throw conflict()
-      const policy = 'proxy' in change ? before.snapshot.policy : { mode: change.mode, allow_net: change.allow_net }
+      const rules = 'proxy' in change ? before.snapshot.policy : change
+      const udp = target ? (rules.udp ?? prior?.udp ?? 'blocked') : 'blocked'
+      if (udp === 'proxy' && observation.proxy_udp_supported !== true) throw conflict()
+      const policy: ProxyPolicy = { mode: rules.mode, allow_net: rules.allow_net, ...(udp === 'proxy' ? { udp } : {}) }
       const stamp = await tx
         .createQueryBuilder()
         .update(Box)
@@ -229,7 +259,7 @@ export class ProxyRouteStore {
           box.runnerId,
           owner.epoch,
           update.attempt_id,
-          target ? (prior?.udp ?? 'blocked') : 'blocked',
+          udp,
           { phase: 'reserved', update },
         ],
       )
@@ -261,7 +291,7 @@ export class ProxyRouteStore {
       )
         throw conflict()
       const rows = await tx.query(
-        `SELECT kind, runner_id, runtime_epoch, purpose, attempt_id, intent,
+        `SELECT kind, runner_id, runtime_epoch, purpose, registration_id, revision, udp, attempt_id, intent,
           (intent->>'deadline')::timestamptz > clock_timestamp() AS timely
          FROM outbound_proxy_reference WHERE organization_id = $1 AND box_id = $2 FOR UPDATE`,
         [box.organizationId, box.id],
@@ -280,6 +310,20 @@ export class ProxyRouteStore {
         isDeepStrictEqual(command.update, update)
       )
         return
+      if (
+        command.operation === 'release_udp' &&
+        phase === 'udp' &&
+        isDeepStrictEqual(command, pending.intent.command)
+      ) {
+        const pin = rows.find((row: Reference) => row.kind === 'committed')
+        if (
+          !pin ||
+          pin.udp !== 'proxy' ||
+          !isDeepStrictEqual(binding(pin, epoch), pending.intent.command.expected.binding)
+        )
+          throw conflict()
+        return
+      }
       if (command.attempt_id !== pending.attempt_id) throw conflict()
       if (
         command.operation === 'settle_unbind' &&
@@ -336,7 +380,7 @@ export class ProxyRouteStore {
     attempt: RouteAttempt,
     verify: VerifyOwner,
     read: (command: Record<string, unknown>) => Promise<AppliedRoute>,
-  ): Promise<'retired' | 'committed' | 'release'> {
+  ): Promise<'retired' | 'committed' | 'release' | 'udp'> {
     const { update, epoch } = attempt
     const check = async (tx: EntityManager) => {
       const box = await lockRunningBox(tx, attempt)
@@ -365,7 +409,31 @@ export class ProxyRouteStore {
       if (isDeepStrictEqual(live.last_applied, update)) {
         if (phase !== 'authorized') throw conflict()
         await this.commitRoute(tx, box, old, attempt, live, 'recovery')
+        if (forwardsUdp(update.candidate.snapshot.policy)) return 'udp'
         return update.candidate.binding ? 'committed' : 'release'
+      }
+      if (live.rollback && isDeepStrictEqual(live.rollback.failed, update)) {
+        const restored = live.rollback.restored
+        const revision = restored?.snapshot?.revision
+        if (
+          phase !== 'authorized' ||
+          live.pending_attempt !== null ||
+          live.unbind_settlement !== null ||
+          !token(revision) ||
+          [update.predecessor.snapshot.revision, update.candidate.snapshot.revision].includes(revision) ||
+          !isDeepStrictEqual(restored, {
+            ...update.predecessor,
+            snapshot: { ...update.predecessor.snapshot, revision },
+          }) ||
+          !isDeepStrictEqual(live.installed, restored) ||
+          !isDeepStrictEqual(live.durable, restored)
+        )
+          throw conflict()
+        const release = udpCommand(restored, live)
+        await tx.query("DELETE FROM outbound_proxy_reference WHERE box_id = $1 AND kind = 'pending'", [box.id])
+        if (!release) return 'retired'
+        await this.scheduleUdp(tx, attempt, release)
+        return 'udp'
       }
       if (
         (live.pending_attempt !== null && live.pending_attempt !== update.attempt_id) ||
@@ -415,6 +483,7 @@ export class ProxyRouteStore {
     const { update, boxId } = attempt
     const candidate = update.candidate
     requireApplied(attempt, receipt, candidate.binding ? null : update.attempt_id)
+    const release = udpCommand(candidate, receipt)
     if (old?.intent && !isDeepStrictEqual(old.intent, receipt.owner)) throw conflict()
 
     // Existing connections may redial with their captured credential. Only
@@ -451,7 +520,81 @@ export class ProxyRouteStore {
         [boxId, old?.intent ?? receipt.owner ?? null],
       )
     }
+    if (release) await this.scheduleUdp(tx, attempt, release)
     return Object.assign(box, fields, { updatedAt: result.raw[0].updatedAt })
+  }
+
+  // Keep one pending operation until the exact bridge generation is open.
+  // A retry always reads the committed pin, never a new registration by name.
+  private async scheduleUdp(tx: EntityManager, attempt: RouteAttempt, command: UdpRelease) {
+    const rows = await tx.query(
+      `INSERT INTO outbound_proxy_reference
+         (organization_id, box_id, kind, registration_id, revision, runner_id, runtime_epoch,
+          attempt_id, purpose, udp, intent, retry_at)
+       SELECT organization_id, box_id, 'pending', registration_id, revision, runner_id, runtime_epoch,
+          $2, 'update', udp, $3, clock_timestamp() + interval '30 seconds'
+       FROM outbound_proxy_reference WHERE box_id = $1 AND kind = 'committed' AND udp = 'proxy'
+       RETURNING attempt_id`,
+      [attempt.boxId, attempt.update.attempt_id, { phase: 'udp', update: attempt.update, command }],
+    )
+    if (rows.length !== 1) throw conflict()
+  }
+
+  private async lockUdp(tx: EntityManager, attempt: RouteAttempt, verify: VerifyOwner) {
+    const box = await lockRunningBox(tx, attempt)
+    const [row] = await tx.query(
+      `SELECT p.intent->'command' AS command, r.registration_id, r.revision, r.intent AS owner
+       FROM outbound_proxy_reference p
+       JOIN outbound_proxy_reference r USING (organization_id, box_id, runner_id, runtime_epoch, registration_id, revision, udp)
+       WHERE p.box_id = $1 AND p.organization_id = $2 AND p.runner_id = $3 AND p.runtime_epoch = $4
+         AND p.kind = 'pending' AND r.kind = 'committed' AND p.purpose = 'update' AND p.udp = 'proxy'
+         AND p.intent->>'phase' = 'udp' AND p.attempt_id = $5 AND p.intent->'update' = $6::jsonb
+       FOR UPDATE OF p, r`,
+      [box.id, box.organizationId, box.runnerId, attempt.epoch, attempt.update.attempt_id, attempt.update],
+    )
+    const command: UdpRelease = row?.command
+    if (
+      command?.operation !== 'release_udp' ||
+      !token(command.generation) ||
+      !token(command.expected.snapshot.revision) ||
+      !isDeepStrictEqual(command.expected.binding, binding(row, attempt.epoch)) ||
+      !box.outboundEnabled ||
+      !isDeepStrictEqual(command.expected.snapshot.policy, {
+        mode: 'enabled',
+        allow_net: box.outboundAllowNet ?? [],
+        udp: 'proxy',
+      })
+    )
+      throw conflict()
+    await verify(tx, box, attempt)
+    return { command, owner: row.owner }
+  }
+
+  async releaseUdp(attempt: RouteAttempt, verify: VerifyOwner, send: (command: UdpRelease) => Promise<AppliedRoute>) {
+    const { command } = await this.db.transaction((tx) => this.lockUdp(tx, attempt, verify))
+    const proof = await send(command)
+    await this.db.transaction(async (tx) => {
+      const locked = await this.lockUdp(tx, attempt, verify)
+      if (
+        !isDeepStrictEqual(command, locked.command) ||
+        (locked.owner && !isDeepStrictEqual(locked.owner, proof.owner)) ||
+        proof.runner_id !== attempt.runnerId ||
+        proof.epoch !== attempt.epoch ||
+        proof.pending_attempt !== null ||
+        proof.ordinary_pending !== false ||
+        proof.unbind_settlement !== null ||
+        proof.proxy_udp_supported !== true ||
+        !isDeepStrictEqual(proof.installed, command.expected) ||
+        !isDeepStrictEqual(proof.durable, command.expected) ||
+        !isDeepStrictEqual(proof.proxy_udp, { epoch: attempt.epoch, generation: command.generation, phase: 'open' })
+      )
+        throw conflict()
+      await tx.query("DELETE FROM outbound_proxy_reference WHERE box_id = $1 AND kind = 'pending'", [attempt.boxId])
+    })
+  }
+
+  async claimUdp(): Promise<RouteAttempt[]> {
+    return this.claimDue(['udp'])
   }
 
   // A lost release request or reply must survive the original dispatch deadline.

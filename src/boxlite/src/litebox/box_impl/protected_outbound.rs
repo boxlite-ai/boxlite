@@ -9,12 +9,22 @@ use crate::litebox::protected_outbound::{
     ProtectedRouteOperation, ProtectedRouteOutcome, ProtectedRoutePending, ProtectedRouteReceipt,
     ProtectedRouteRequest, ProtectedRouteRollback, ProtectedRouteSnapshot, ProtectedRouteUpdate,
 };
-use crate::net::gvproxy::{GvproxyBackend, ManagedProxyRoute};
+use crate::net::gvproxy::{
+    GvproxyBackend, ManagedProxyRoute, ManagedProxyUdp, ManagedRecoveryGateId,
+};
 use crate::net::{OutboundApplicationState, OutboundReplacement, OutboundRevision};
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 use std::time::{Duration, Instant};
 
 const STAGE_VALIDITY: Duration = Duration::from_secs(10);
+
+struct ProtectedRouteObservation {
+    waiting: bool,
+    snapshot: ProtectedRouteSnapshot,
+    diagnostic: Option<String>,
+    proxy_udp: Option<ManagedProxyUdp>,
+    proxy_udp_supported: bool,
+}
 
 impl BoxImpl {
     pub(crate) async fn protected_outbound(
@@ -149,23 +159,61 @@ impl BoxImpl {
                     record.outbound.unbind_settlement = None;
                     manager.save_protected_outbound(self.id(), &record, None)?;
                 }
+                ProtectedRouteOperation::ReleaseUdp {
+                    expected,
+                    generation,
+                } => {
+                    let binding = expected
+                        .binding
+                        .as_ref()
+                        .ok_or_else(|| conflict("Proxied UDP requires a managed binding"))?;
+                    if current != expected
+                        || !expected.snapshot.policy.proxies_udp()
+                        || record.outbound.pending.is_some()
+                        || record.outbound.unbind_settlement.is_some()
+                        || manager
+                            .outbound_control(self.id())?
+                            .is_some_and(|control| control.pending.is_some())
+                    {
+                        return Err(conflict("Proxied UDP durable state differs"));
+                    }
+                    let installed = self.protected_observation(&backend, attempt).await?;
+                    if installed.snapshot != expected
+                        || !installed.proxy_udp.is_some_and(|udp| {
+                            udp.epoch == attempt.epoch && udp.generation == generation
+                        })
+                    {
+                        return Err(conflict("Proxied UDP installation differs"));
+                    }
+                    backend
+                        .release_proxy_udp(
+                            &ManagedRecoveryGateId {
+                                epoch: attempt.epoch.clone(),
+                                generation,
+                            },
+                            &expected.snapshot.revision,
+                            binding,
+                        )
+                        .await?;
+                }
             }
             let attempt = record
                 .active
                 .as_ref()
                 .ok_or_else(|| conflict("Missing protected epoch"))?;
             let durable = self.protected_outbound_durable(&record, attempt).await?;
-            let (installed, diagnostic) = self
-                .protected_observation(&backend, attempt)
-                .await
-                .map_or((None, None), |(snapshot, code, _)| (Some(snapshot), code));
+            let observed = self.protected_observation(&backend, attempt).await.ok();
+            let installed = observed.as_ref().map(|proof| proof.snapshot.clone());
+            let proxy_udp_supported = observed
+                .as_ref()
+                .is_some_and(|proof| proof.proxy_udp_supported);
             let proxy_diagnostic = if inspect
                 && durable.binding.is_some()
                 && installed.as_ref() == Some(&durable)
                 && record.outbound.pending.is_none()
                 && record.outbound.unbind_settlement.is_none()
             {
-                diagnostic
+                observed.as_ref().and_then(|proof| proof.diagnostic.clone())
             } else {
                 None
             };
@@ -195,6 +243,8 @@ impl BoxImpl {
                 durable,
                 installed,
                 proxy_diagnostic,
+                proxy_udp: observed.and_then(|proof| proof.proxy_udp),
+                proxy_udp_supported,
                 pending_attempt: record
                     .outbound
                     .pending
@@ -233,7 +283,7 @@ impl BoxImpl {
             return Err(conflict("Direct boot is not available for binding"));
         }
         let owner = crate::util::PidFileReader::at(self.layout.pid_file_path()).read()?;
-        let policy = self.persisted_outbound().await?;
+        let policy = crate::net::ManagedOutboundSnapshot::from(self.persisted_outbound().await?);
         let observed = backend.managed_proxy_status().await?;
         let gate = observed
             .recovery_gate
@@ -294,10 +344,19 @@ impl BoxImpl {
         attempt: &ProtectedBootAttempt,
     ) -> BoxliteResult<ProtectedRouteSnapshot> {
         match record.outbound.committed.as_ref() {
-            Some(committed) => Ok(ProtectedRouteSnapshot {
-                snapshot: self.persisted_outbound().await?,
-                binding: committed.binding.clone(),
+            // After settlement the ordinary writer owns the policy again.
+            Some(_) if record.settled_direct() => Ok(ProtectedRouteSnapshot {
+                snapshot: self.persisted_outbound().await?.into(),
+                binding: None,
             }),
+            Some(committed) => {
+                if self.persisted_outbound().await? != committed.snapshot.ordinary() {
+                    return Err(conflict(
+                        "Durable outbound policy differs from the protected route",
+                    ));
+                }
+                Ok(committed.clone())
+            }
             None => Ok(ProtectedRouteSnapshot {
                 snapshot: attempt.key.policy.clone(),
                 binding: attempt.binding(),
@@ -368,7 +427,7 @@ impl BoxImpl {
         }
         let _ = OutboundReplacement::new(
             current.snapshot.revision.clone(),
-            update.candidate.snapshot.clone(),
+            update.candidate.snapshot.ordinary(),
         )?;
         record.minimum_updated_at_ms = update.reserved_at_ms;
         control.committed = Some(current.clone());
@@ -377,7 +436,7 @@ impl BoxImpl {
             dispatched: false,
             restoration: None,
         });
-        manager.save_protected_outbound(self.id(), record, Some(&current.snapshot))
+        manager.save_protected_outbound(self.id(), record, Some(&current.snapshot.ordinary()))
     }
 
     async fn apply_protected_update(
@@ -436,9 +495,11 @@ impl BoxImpl {
         record.outbound.unbind_settlement = (update.predecessor.binding.is_some()
             && update.candidate.binding.is_none())
         .then_some(attempt_id.clone());
-        if let Err(persist_error) =
-            manager.save_protected_outbound(self.id(), record, Some(&update.candidate.snapshot))
-        {
+        if let Err(persist_error) = manager.save_protected_outbound(
+            self.id(),
+            record,
+            Some(&update.candidate.snapshot.ordinary()),
+        ) {
             let saved = manager
                 .protected_boot(self.id())?
                 .ok_or_else(|| conflict("Missing protected epoch"))?;
@@ -447,7 +508,8 @@ impl BoxImpl {
                 && saved.outbound.outcome(&update.attempt_id)
                     == Some(ProtectedRouteOutcome::Applied)
             {
-                self.state.write().outbound_policy = Some(update.candidate.snapshot.policy.clone());
+                self.state.write().outbound_policy =
+                    Some(update.candidate.snapshot.policy.ordinary());
                 return Ok(());
             }
             if !saved
@@ -468,7 +530,7 @@ impl BoxImpl {
                 .await?;
             return Err(persist_error);
         }
-        self.state.write().outbound_policy = Some(update.candidate.snapshot.policy);
+        self.state.write().outbound_policy = Some(update.candidate.snapshot.policy.ordinary());
         Ok(())
     }
 
@@ -531,12 +593,12 @@ impl BoxImpl {
             failed: update,
             restored: restored.clone(),
         });
-        manager.save_protected_outbound(self.id(), record, Some(&restored.snapshot))?;
+        manager.save_protected_outbound(self.id(), record, Some(&restored.snapshot.ordinary()))?;
         if restores_direct {
             self.reopen_direct_route(backend, attempt, &restored)
                 .await?;
         }
-        self.state.write().outbound_policy = Some(restored.snapshot.policy);
+        self.state.write().outbound_policy = Some(restored.snapshot.policy.ordinary());
         Ok(())
     }
 
@@ -548,15 +610,22 @@ impl BoxImpl {
         candidate: &ProtectedRouteSnapshot,
         route: Option<&ManagedProxyRoute>,
     ) -> BoxliteResult<()> {
-        let replacement =
-            OutboundReplacement::new(before.snapshot.revision.clone(), candidate.snapshot.clone())?;
+        let replacement = OutboundReplacement::new(
+            before.snapshot.revision.clone(),
+            candidate.snapshot.ordinary(),
+        )?;
         // An unreliable response can still be followed by exact installed evidence.
         let _response = backend
-            .replace_managed_route(&replacement, &attempt.epoch, route)
+            .replace_managed_route(
+                &replacement,
+                &attempt.epoch,
+                route,
+                &candidate.snapshot.policy,
+            )
             .await;
-        let (installed, _, waiting) = self.protected_observation(backend, attempt).await?;
+        let installed = self.protected_observation(backend, attempt).await?;
         let unbinding = before.binding.is_some() && candidate.binding.is_none();
-        if installed != *candidate || waiting != unbinding {
+        if installed.snapshot != *candidate || installed.waiting != unbinding {
             return Err(conflict("Protected outbound application is uncertain"));
         }
         Ok(())
@@ -579,8 +648,8 @@ impl BoxImpl {
                 crate::net::gvproxy::RecoveryGateAction::SettleUnbind,
             )
             .await?;
-        let (installed, _, waiting) = self.protected_observation(backend, attempt).await?;
-        if installed != *current || waiting {
+        let installed = self.protected_observation(backend, attempt).await?;
+        if installed.snapshot != *current || installed.waiting {
             return Err(conflict("Direct route settlement is unconfirmed"));
         }
         Ok(())
@@ -591,14 +660,14 @@ impl BoxImpl {
         backend: &GvproxyBackend,
         attempt: &ProtectedBootAttempt,
     ) -> BoxliteResult<ProtectedRouteSnapshot> {
-        Ok(self.protected_observation(backend, attempt).await?.0)
+        Ok(self.protected_observation(backend, attempt).await?.snapshot)
     }
 
     async fn protected_observation(
         &self,
         backend: &GvproxyBackend,
         attempt: &ProtectedBootAttempt,
-    ) -> BoxliteResult<(ProtectedRouteSnapshot, Option<String>, bool)> {
+    ) -> BoxliteResult<ProtectedRouteObservation> {
         let owner = self.verify_protected_owner(attempt)?;
         let expected = attempt
             .gate_id()
@@ -615,6 +684,11 @@ impl BoxImpl {
                 .binding
                 .as_ref()
                 .is_some_and(|binding| binding.epoch != expected.epoch)
+            || observed.status.snapshot.policy.proxies_udp() != observed.proxy_udp.is_some()
+            || observed
+                .proxy_udp
+                .as_ref()
+                .is_some_and(|udp| udp.epoch != expected.epoch)
             || self.verify_protected_owner(attempt)?.pid != owner.pid
         {
             return Err(conflict(
@@ -625,14 +699,19 @@ impl BoxImpl {
         let waiting = observed
             .recovery_gate
             .is_some_and(|gate| gate.unbind_pending);
-        Ok((
-            ProtectedRouteSnapshot {
+        Ok(ProtectedRouteObservation {
+            snapshot: ProtectedRouteSnapshot {
                 snapshot: observed.status.snapshot,
                 binding: observed.binding,
             },
             diagnostic,
             waiting,
-        ))
+            proxy_udp_supported: observed
+                .capabilities
+                .iter()
+                .any(|value| value == "managed-proxy-udp-v1"),
+            proxy_udp: observed.proxy_udp,
+        })
     }
 }
 

@@ -147,6 +147,29 @@ fails locally without changing the binding.
 A binding write preserves current rules. A rules write preserves the binding.
 Keep the two requests separate and omit version headers.
 
+### Forwarding UDP through a Cloud proxy
+
+An ordinary Box sends allowed datagrams directly. Binding a proxy blocks external
+application UDP by default. For a proxy that supports datagrams, set
+`network.outbound` at creation as shown below.
+
+```json
+{"mode":"enabled","proxy":"corp","udp":"proxy","allow_net":["203.0.113.40"]}
+```
+
+Replace the example address with your destination IP. On a running, bound Box,
+send `{"mode":"enabled","allow_net":["203.0.113.40"],"udp":"proxy"}` to the
+outbound PUT. Include the rules you want to keep because omitting `allow_net`
+clears it.
+
+HTTP and HTTPS proxies must support CONNECT-UDP. SOCKS5 requires UDP ASSOCIATE.
+
+If the tunnel fails, traffic stays blocked. Gateway DNS uses the configured
+resolver through the proxy independently of the application UDP preference.
+
+A rule replacement that omits `udp` keeps the preference. Switching proxies
+also preserves it. Unbinding clears it and restores ordinary networking.
+
 ### Creating with an allowlist
 
 Creation uses the same repeated-rule syntax:

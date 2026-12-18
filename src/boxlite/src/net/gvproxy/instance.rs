@@ -52,6 +52,7 @@ struct ManagedNetworkSeed<'a> {
     policy: &'a OutboundSnapshot,
     route: Option<&'a ManagedProxyRoute>,
     recovery_gate: Option<&'a ManagedRecoveryGateId>,
+    udp: Option<crate::OutboundUdpMode>,
 }
 
 impl GvproxyInstance {
@@ -84,10 +85,13 @@ impl GvproxyInstance {
                 &seed.policy.revision,
                 seed.route,
                 seed.recovery_gate,
+                seed.udp,
             )?,
             // A revisioned shim can bind its first proxy while the guest is
             // running. DNS and the owner-aware link must precede attachment.
-            (None, Some(revision)) => ffi::create_managed_instance(&config, revision, None, None)?,
+            (None, Some(revision)) => {
+                ffi::create_managed_instance(&config, revision, None, None, None)?
+            }
             (None, None) => ffi::create_instance(&config, None)?,
         };
 
@@ -140,6 +144,33 @@ impl GvproxyInstance {
         route: Option<&ManagedProxyRoute>,
         recovery_gate: Option<&ManagedRecoveryGateId>,
     ) -> BoxliteResult<(Self, NetworkBackendEndpoint)> {
+        Self::from_managed_seed(spec, policy, route, recovery_gate, None)
+    }
+
+    /// Install the protected launch's exact network policy and UDP preference.
+    #[doc(hidden)]
+    pub fn from_protected_network(
+        spec: &NetworkBackendSpec,
+        policy: &crate::net::ManagedOutboundSnapshot,
+        route: Option<&ManagedProxyRoute>,
+        recovery_gate: Option<&ManagedRecoveryGateId>,
+    ) -> BoxliteResult<(Self, NetworkBackendEndpoint)> {
+        Self::from_managed_seed(
+            spec,
+            &policy.ordinary(),
+            route,
+            recovery_gate,
+            policy.policy.udp,
+        )
+    }
+
+    fn from_managed_seed(
+        spec: &NetworkBackendSpec,
+        policy: &OutboundSnapshot,
+        route: Option<&ManagedProxyRoute>,
+        recovery_gate: Option<&ManagedRecoveryGateId>,
+        udp: Option<crate::OutboundUdpMode>,
+    ) -> BoxliteResult<(Self, NetworkBackendEndpoint)> {
         policy.policy.validate()?;
         if !spec.outbound_disabled || !spec.allow_net.is_empty() {
             return Err(BoxliteError::Network(
@@ -153,6 +184,7 @@ impl GvproxyInstance {
                 policy,
                 route,
                 recovery_gate,
+                udp,
             }),
         )
     }

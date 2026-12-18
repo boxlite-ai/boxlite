@@ -85,7 +85,10 @@ describe('Box create and outbound PUT before request replay', () => {
         '{"proxy":"Bad"}',
         '{"proxy":"corp","extra":1}',
         '{"proxy":"corp","__proto__":{}}',
-        '{"mode":"enabled","udp":"proxy"}',
+        '{"proxy":"corp","udp":"proxy"}',
+        '{"mode":"disabled","udp":"proxy"}',
+        '{"mode":"enabled","udp":"direct"}',
+        '{"mode":"enabled","udp":null}',
         '{"mode":"enabled","allow_net":null}',
         '{"mode":"disabled","revision":1}',
       ])('rejects ambiguous policy %s before replay on ' + put + ' keyed=' + keyed, async (body) => {
@@ -107,6 +110,14 @@ describe('Box create and outbound PUT before request replay', () => {
         expect(dispatch).not.toHaveBeenCalled()
       })
     }
+    it.each(['proxy', 'blocked'])(
+      'allows an explicit UDP preference on a complete enabled policy %s ' + put,
+      async (udp) => {
+        const response = await send(put, JSON.stringify({ mode: 'enabled', udp }), { 'Idempotency-Key': randomUUID() })
+        expect(await response.json()).toEqual({ replayed: true })
+        expect(session).toHaveBeenCalledTimes(1)
+      },
+    )
     it('inspects decoded UTF-16 JSON on ' + put, async () => {
       const body = Buffer.from('{"proxy":"edge","proxy":null}', 'utf16le')
       const response = await send(put, body, { 'content-type': 'application/json; charset=utf-16le' })

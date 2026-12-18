@@ -3,6 +3,8 @@ import { Runner } from '../entities/runner.entity'
 
 export type OutboundPolicy = { mode: 'enabled' | 'disabled'; allow_net: string[] }
 
+export type ProxyPolicy = OutboundPolicy & { udp?: 'blocked' | 'proxy' }
+
 // Runtime control needs an acknowledgement; lifecycle jobs cannot provide one.
 export async function setRunnerOutbound(
   runner: Runner,

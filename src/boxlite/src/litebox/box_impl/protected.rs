@@ -150,6 +150,15 @@ impl BoxImpl {
                 .as_ref()
                 .ok_or_else(|| conflict("Missing protected epoch"))?;
             let outbound = self.protected_outbound_durable(&record, initial).await?;
+            if outbound.snapshot.policy.proxies_udp()
+                && (request.outbound.as_ref() != Some(&outbound)
+                    || record.outbound.unbind_settlement.is_some()
+                    || manager
+                        .outbound_control(self.id())?
+                        .is_some_and(|control| control.pending.is_some()))
+            {
+                return Err(conflict("Protected UDP startup state differs"));
+            }
             if request
                 .outbound
                 .as_ref()
@@ -218,6 +227,43 @@ impl BoxImpl {
                 .ok_or_else(|| conflict("Protected recovery gate is missing"))?;
             stored.released = true;
             manager.save_protected_boot(self.id(), &record)?;
+            if outbound.snapshot.policy.proxies_udp() {
+                let udp = observed
+                    .proxy_udp
+                    .ok_or_else(|| conflict("Protected UDP startup installation is unconfirmed"))?;
+                let binding = outbound
+                    .binding
+                    .as_ref()
+                    .ok_or_else(|| conflict("Protected UDP startup binding is missing"))?;
+                backend
+                    .release_proxy_udp(
+                        &crate::net::gvproxy::ManagedRecoveryGateId {
+                            epoch: udp.epoch.clone(),
+                            generation: udp.generation.clone(),
+                        },
+                        &outbound.snapshot.revision,
+                        binding,
+                    )
+                    .await?;
+                let attempt = record
+                    .active
+                    .as_ref()
+                    .ok_or_else(|| conflict("Protected recovery attempt is missing"))?;
+                let opened = Self::verify_protected_bridge(
+                    &backend,
+                    attempt,
+                    self.verify_protected_owner(attempt)?,
+                    &outbound,
+                )
+                .await?;
+                if !opened.proxy_udp.is_some_and(|next| {
+                    next.epoch == udp.epoch
+                        && next.generation == udp.generation
+                        && next.phase == crate::net::gvproxy::ManagedProxyUdpPhase::Open
+                }) {
+                    return Err(conflict("Protected UDP startup release is unconfirmed"));
+                }
+            }
             Ok(ProtectedGateReceipt {
                 boot,
                 generation: gate.generation,
@@ -550,8 +596,10 @@ impl BoxImpl {
         if attempt.owner.is_some()
             && !has_shim(&self.layout.pid_file_path())
             && !termination_confirmed(self.id(), attempt)
-            && crate::jailer::reap_box(self.id())
         {
+            // The PID file can disappear before the last process exits.
+            // A host without cgroup cleanup still needs the bounded wait.
+            crate::jailer::reap_box(self.id());
             let _ = tokio::time::timeout(Duration::from_secs(2), async {
                 while !termination_confirmed(self.id(), attempt) {
                     tokio::time::sleep(Duration::from_millis(20)).await;
@@ -590,8 +638,12 @@ impl BoxImpl {
             attempt.confirmed = true;
             if attempt.recovery_gate.is_some() {
                 record.outbound.committed = Some(expected.clone());
-                manager.save_protected_outbound(self.id(), &record, Some(&expected.snapshot))?;
-                self.state.write().outbound_policy = Some(expected.snapshot.policy);
+                manager.save_protected_outbound(
+                    self.id(),
+                    &record,
+                    Some(&expected.snapshot.ordinary()),
+                )?;
+                self.state.write().outbound_policy = Some(expected.snapshot.policy.ordinary());
             } else {
                 manager.save_protected_boot(self.id(), &record)?;
             }
@@ -667,9 +719,39 @@ impl BoxImpl {
             (None, None) => attempt.confirmed,
             _ => false,
         };
+        // Sealing removes the UDP generation. Reattaching to stop the VM
+        // requires the same durable seal and the live closed gate.
+        let sealed = attempt.confirmed
+            && observed.proxy_udp.is_none()
+            && observed
+                .recovery_gate
+                .as_ref()
+                .is_some_and(|gate| gate.closed && gate.sealed)
+            && attempt.recovery_gate.as_ref().is_some_and(|gate| {
+                gate.seal_requested
+                    && gate.seal_confirmed
+                    && !gate.released
+                    && gate.evidence.as_ref().is_some_and(|proof| {
+                        !proof.terminated
+                            && proof.durable == *expected
+                            && proof.installed.as_ref() == Some(expected)
+                    })
+            });
         if observed.status.application_state != OutboundApplicationState::Confirmed
             || observed.status.snapshot != expected.snapshot
             || observed.binding != expected.binding
+            || (expected.snapshot.policy.proxies_udp()
+                && !sealed
+                && (!observed
+                    .capabilities
+                    .iter()
+                    .any(|value| value == "managed-proxy-udp-v1")
+                    || !observed.proxy_udp.as_ref().is_some_and(|udp| {
+                        udp.epoch == attempt.epoch
+                            && (attempt.confirmed
+                                || udp.phase
+                                    == crate::net::gvproxy::ManagedProxyUdpPhase::InstalledClosed)
+                    })))
             || (observed.recovery_gate.is_some()
                 && !observed
                     .capabilities
@@ -742,7 +824,8 @@ mod tests {
             policy: OutboundSnapshot {
                 policy: Default::default(),
                 revision: OutboundRevision::fresh(),
-            },
+            }
+            .into(),
         };
         let owner = PidRecord::current();
         let attempt = ProtectedBootAttempt {

@@ -22,6 +22,11 @@ class ManagedProxySpecTests(unittest.TestCase):
         self.assertNotIn("get", route)
         put = route["put"]
         body = validator(BOX, put["requestBody"]["content"]["application/json"]["schema"])
+        body.validate({"mode": "enabled", "udp": "proxy"})
+        body.validate({"mode": "disabled", "udp": "blocked"})
+        self.assertFalse(body.is_valid({"mode": "disabled", "udp": "proxy"}))
+        self.assertFalse(body.is_valid({"mode": "enabled", "udp": "direct"}))
+        self.assertFalse(body.is_valid({"proxy": "corp", "udp": "proxy"}))
         for data in ({"mode": "enabled"}, {"proxy": "corp-1"}, {"proxy": None}):
             body.validate(data)
         for data in ({}, {"proxy": ""}, {"proxy": "Corp"}, {"proxy": "a" * 64},
@@ -34,6 +39,9 @@ class ManagedProxySpecTests(unittest.TestCase):
     def test_create_omits_unbound_selection_and_keeps_flat_network(self):
         network = validator(BOX, BOX["components"]["schemas"]["NetworkSpec"])
         network.validate({"mode": "enabled"})
+        network.validate({"outbound": {"mode": "enabled", "proxy": "corp", "udp": "proxy"}})
+        self.assertFalse(network.is_valid({"outbound": {"mode": "enabled", "udp": "proxy"}}))
+        self.assertFalse(network.is_valid({"outbound": {"mode": "disabled", "proxy": "corp", "udp": "proxy"}}))
         network.validate({"outbound": {"mode": "enabled", "proxy": "corp"}})
         self.assertFalse(network.is_valid({"outbound": {"mode": "enabled", "proxy": None}}))
 

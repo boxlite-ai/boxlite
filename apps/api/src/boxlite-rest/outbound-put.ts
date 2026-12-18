@@ -27,7 +27,8 @@ export function validateOutboundPut(body: unknown, headers: IncomingHttpHeaders)
   }
   if (
     !keys.includes('mode') ||
-    keys.some((key) => key !== 'mode' && key !== 'allow_net') ||
+    keys.some((key) => key !== 'mode' && key !== 'allow_net' && key !== 'udp') ||
+    ('udp' in body && body.udp === 'proxy' && (!('mode' in body) || body.mode !== 'enabled')) ||
     ('allow_net' in body && !Array.isArray(body.allow_net))
   ) {
     throw new BadRequestException('Supply only a proxy binding or a complete outbound policy')

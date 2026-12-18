@@ -24,7 +24,7 @@ pub fn create_instance(
     config: &GvproxyConfig,
     revision: Option<&crate::net::OutboundRevision>,
 ) -> BoxliteResult<i64> {
-    create(config, revision, None)
+    create(config, revision, None, None)
 }
 
 pub(super) fn create_managed_instance(
@@ -32,23 +32,31 @@ pub(super) fn create_managed_instance(
     revision: &crate::net::OutboundRevision,
     route: Option<&ManagedProxyRoute>,
     recovery_gate: Option<&ManagedRecoveryGateId>,
+    udp: Option<crate::OutboundUdpMode>,
 ) -> BoxliteResult<i64> {
     let route_json = serde_json::to_vec(&route)
         .ok()
         .and_then(|bytes| CString::new(bytes).ok())
         .ok_or_else(|| BoxliteError::Network("Invalid managed proxy route".into()))?;
-    create(config, Some(revision), Some((route_json, recovery_gate)))
+    create(
+        config,
+        Some(revision),
+        Some((route_json, recovery_gate)),
+        udp,
+    )
 }
 
 fn create(
     config: &GvproxyConfig,
     revision: Option<&crate::net::OutboundRevision>,
     managed: Option<(CString, Option<&ManagedRecoveryGateId>)>,
+    outbound_udp: Option<crate::runtime::options::OutboundUdpMode>,
 ) -> BoxliteResult<i64> {
     let json = serialize_config(
         config,
         revision,
         managed.as_ref().and_then(|(_, gate)| *gate),
+        outbound_udp,
     )?;
 
     let c_json = CString::new(json)
@@ -95,6 +103,7 @@ fn serialize_config(
     config: &GvproxyConfig,
     revision: Option<&crate::net::OutboundRevision>,
     recovery_gate: Option<&ManagedRecoveryGateId>,
+    outbound_udp: Option<crate::runtime::options::OutboundUdpMode>,
 ) -> BoxliteResult<String> {
     #[derive(serde::Serialize)]
     struct Startup<'a> {
@@ -104,11 +113,14 @@ fn serialize_config(
         outbound_revision: Option<&'a crate::net::OutboundRevision>,
         #[serde(skip_serializing_if = "Option::is_none")]
         recovery_gate: Option<&'a ManagedRecoveryGateId>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        outbound_udp: Option<crate::runtime::options::OutboundUdpMode>,
     }
     serde_json::to_string(&Startup {
         config,
         outbound_revision: revision,
         recovery_gate,
+        outbound_udp,
     })
     .map_err(|e| BoxliteError::Network(format!("Failed to serialize config: {e}")))
 }

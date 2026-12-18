@@ -17,6 +17,9 @@ export class OutboundNetworkResponseDto {
   @ApiProperty({ required: false, description: 'Name of the bound organization proxy' })
   proxy?: string
 
+  @ApiProperty({ required: false, enum: ['blocked', 'proxy'] })
+  udp?: 'blocked' | 'proxy'
+
   @ApiProperty({ description: 'Whether the guest may reach out', enum: NetworkMode, enumName: 'NetworkMode' })
   mode: NetworkMode
 
@@ -52,12 +55,13 @@ export class NetworkInfoResponseDto {
   static fromBox(
     box: Pick<Box, 'inboundEnabled' | 'outboundEnabled' | 'outboundAllowNet'>,
     proxy?: string,
+    udp?: 'blocked' | 'proxy',
   ): NetworkInfoResponseDto {
     return {
       outbound: {
         mode: networkMode(box.outboundEnabled),
         allow_net: box.outboundAllowNet ?? [],
-        ...(proxy ? { proxy } : {}),
+        ...(proxy ? { proxy, udp } : {}),
       },
       inbound: { mode: networkMode(box.inboundEnabled), allow_net: [] },
     }

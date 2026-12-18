@@ -13,7 +13,8 @@ import type { Allocation } from './proxy-boot.store'
 const invalid = () => new ConflictException('Checkpoint proxy ownership or revision unavailable')
 
 async function lockVersion(tx: EntityManager, pin: CheckpointProxy) {
-  if (!Number.isSafeInteger(pin.revision) || pin.revision < 1 || pin.udp !== 'blocked') throw invalid()
+  if (!Number.isSafeInteger(pin.revision) || pin.revision < 1 || (pin.udp !== 'blocked' && pin.udp !== 'proxy'))
+    throw invalid()
   const [version] = await tx.query(
     `SELECT r.id, v.revision AS current_revision FROM outbound_proxy_registration r
      JOIN outbound_proxy_revision v ON v.organization_id = r.organization_id AND v.registration_id = r.id

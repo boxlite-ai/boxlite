@@ -82,7 +82,7 @@ export class ProxyBootController {
       await this.store.verifyProbe(runner_id, token)
       return {}
     }
-    if (operation === 'migration') return verifyMigration(this.store.db, work, token, stage, nativeId)
+    if (operation === 'migration') return verifyMigration(this.store, work, token, stage, nativeId)
     if (operation === 'capture') {
       if (stage === 'grant' && !nativeId) throw denied()
       return this.store.verifyCapture(box_id, runner_id, token, body, nativeId)
