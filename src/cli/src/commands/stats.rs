@@ -34,6 +34,8 @@ struct StatsPresenter {
     value: String,
 }
 
+const SINGLE_SHOT_CPU_WINDOW: std::time::Duration = std::time::Duration::from_millis(250);
+
 pub async fn execute(args: StatsArgs, global: &GlobalFlags) -> anyhow::Result<()> {
     let rt = global.create_runtime()?;
     let litebox = rt
@@ -71,7 +73,13 @@ pub async fn execute(args: StatsArgs, global: &GlobalFlags) -> anyhow::Result<()
             }
         }
     } else {
-        let metrics = litebox.metrics().await?;
+        let first = litebox.metrics().await?;
+        let metrics = if first.cpu_percent.is_none() {
+            tokio::time::sleep(SINGLE_SHOT_CPU_WINDOW).await;
+            litebox.metrics().await?
+        } else {
+            first
+        };
         let presenters = format_metrics(metrics);
         formatter::print_output(
             &mut std::io::stdout().lock(),
@@ -99,6 +107,14 @@ fn format_metrics(metrics: BoxMetrics) -> Vec<StatsPresenter> {
             value: format_bytes(metrics.memory_bytes),
         },
         StatsPresenter {
+            metric: "Disk".to_string(),
+            value: format_usage_pair(metrics.disk_used_bytes, metrics.disk_total_bytes),
+        },
+        StatsPresenter {
+            metric: "Disk Avail".to_string(),
+            value: format_bytes(metrics.disk_available_bytes),
+        },
+        StatsPresenter {
             metric: "Commands".to_string(),
             value: metrics.commands_executed_total.to_string(),
         },
@@ -111,11 +127,11 @@ fn format_metrics(metrics: BoxMetrics) -> Vec<StatsPresenter> {
             value: format_duration_ms(metrics.guest_boot_duration_ms),
         },
         StatsPresenter {
-            metric: "Net Sent".to_string(),
+            metric: "Net RX".to_string(),
             value: format_bytes(metrics.network_bytes_sent),
         },
         StatsPresenter {
-            metric: "Net Recv".to_string(),
+            metric: "Net TX".to_string(),
             value: format_bytes(metrics.network_bytes_received),
         },
         StatsPresenter {
@@ -165,6 +181,14 @@ fn format_duration_ms(value: Option<u128>) -> String {
     }
 }
 
+fn format_usage_pair(used: Option<u64>, total: Option<u64>) -> String {
+    match (used, total) {
+        (Some(u), Some(t)) => format!("{} / {}", format_bytes(Some(u)), format_bytes(Some(t))),
+        (Some(u), None) => format_bytes(Some(u)),
+        (None, _) => "N/A".to_string(),
+    }
+}
+
 fn format_optional_u64(value: Option<u64>) -> String {
     match value {
         Some(v) => v.to_string(),
@@ -204,5 +228,16 @@ mod tests {
     fn test_format_optional_u64() {
         assert_eq!(format_optional_u64(Some(42)), "42".to_string());
         assert_eq!(format_optional_u64(None), "N/A".to_string());
+    }
+
+    #[test]
+    fn test_format_usage_pair() {
+        assert_eq!(
+            format_usage_pair(Some(1024 * 1024), Some(1024 * 1024 * 1024)),
+            "1.0 MiB / 1.0 GiB"
+        );
+        assert_eq!(format_usage_pair(Some(0), Some(1024)), "0 B / 1.0 KiB");
+        assert_eq!(format_usage_pair(None, Some(1024)), "N/A");
+        assert_eq!(format_usage_pair(None, None), "N/A");
     }
 }

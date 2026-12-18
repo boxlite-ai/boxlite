@@ -577,6 +577,13 @@ mod tests {
         {
             Err(tonic::Status::unimplemented("not used by these tests"))
         }
+
+        async fn get_metrics(
+            &self,
+            _: tonic::Request<boxlite_shared::GetMetricsRequest>,
+        ) -> Result<tonic::Response<boxlite_shared::GetMetricsResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("not used by these tests"))
+        }
     }
 
     #[tonic::async_trait]

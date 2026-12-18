@@ -1,26 +1,49 @@
 package controllers
 
 import (
-	"fmt"
 	"net/http"
 
+	boxlite "github.com/boxlite-ai/boxlite/sdks/go"
 	"github.com/boxlite-ai/runner/pkg/runner"
 	"github.com/gin-gonic/gin"
 )
 
 type BoxMetricsResponse struct {
-	CPUPercent       float64 `json:"cpu_percent"`
-	MemoryBytes      int64   `json:"memory_bytes"`
-	CommandsExecuted int     `json:"commands_executed_total"`
-	ExecErrors       int     `json:"exec_errors_total"`
-	BytesSent        int64   `json:"bytes_sent_total"`
-	BytesReceived    int64   `json:"bytes_received_total"`
-	CreateDurationMs int64   `json:"create_duration_ms,omitempty"`
-	BootDurationMs   int64   `json:"boot_duration_ms,omitempty"`
-	NetworkBytesSent int64   `json:"network_bytes_sent,omitempty"`
-	NetworkBytesRecv int64   `json:"network_bytes_received,omitempty"`
-	NetworkTCPConns  int     `json:"network_tcp_connections,omitempty"`
-	NetworkTCPErrors int     `json:"network_tcp_errors,omitempty"`
+	CPUPercent         *float64 `json:"cpu_percent"`
+	MemoryBytes        *uint64  `json:"memory_bytes"`
+	DiskUsedBytes      *uint64  `json:"disk_used_bytes"`
+	DiskAvailableBytes *uint64  `json:"disk_available_bytes"`
+	DiskTotalBytes     *uint64  `json:"disk_total_bytes"`
+	CommandsExecuted   int      `json:"commands_executed_total"`
+	ExecErrors         int      `json:"exec_errors_total"`
+	BytesSent          int64    `json:"bytes_sent_total"`
+	BytesReceived      int64    `json:"bytes_received_total"`
+	CreateDurationMs   *uint64  `json:"create_duration_ms,omitempty"`
+	BootDurationMs     *uint64  `json:"boot_duration_ms,omitempty"`
+	NetworkBytesSent   *uint64  `json:"network_bytes_sent"`
+	NetworkBytesRecv   *uint64  `json:"network_bytes_received"`
+	NetworkTCPConns    *uint64  `json:"network_tcp_connections"`
+	NetworkTCPErrors   *uint64  `json:"network_tcp_errors"`
+}
+
+func buildBoxMetricsResponse(metrics *boxlite.BoxMetrics) BoxMetricsResponse {
+	return BoxMetricsResponse{
+		CPUPercent:         metrics.CPUPercentPtr(),
+		MemoryBytes:        metrics.MemoryBytesPtr(),
+		DiskUsedBytes:      metrics.DiskUsedBytes,
+		DiskAvailableBytes: metrics.DiskAvailableBytes,
+		DiskTotalBytes:     metrics.DiskTotalBytes,
+		CommandsExecuted:   metrics.CommandsExecuted,
+		ExecErrors:         metrics.ExecErrors,
+		BytesSent:          metrics.BytesSent,
+		BytesReceived:      metrics.BytesReceived,
+		CreateDurationMs:   metrics.CreateDurationMsPtr(),
+		BootDurationMs:     metrics.BootDurationMsPtr(),
+		NetworkBytesSent:   metrics.NetworkBytesSentPtr(),
+		NetworkBytesRecv:   metrics.NetworkBytesReceivedPtr(),
+		NetworkTCPConns:    metrics.NetworkTCPConnsPtr(),
+		NetworkTCPErrors:   metrics.NetworkTCPErrorsPtr(),
+	}
 }
 
 func BoxliteMetrics(ctx *gin.Context) {
@@ -34,22 +57,10 @@ func BoxliteMetrics(ctx *gin.Context) {
 
 	metrics, err := r.Boxlite.BoxMetrics(ctx.Request.Context(), boxId)
 	if err != nil {
-		ctx.JSON(http.StatusNotFound, gin.H{"error": fmt.Sprintf("metrics failed: %s", err)})
+		class, message := copyErrorDetails(err)
+		respondError(ctx, class.status, message, class.errorType, class.code)
 		return
 	}
 
-	ctx.JSON(http.StatusOK, BoxMetricsResponse{
-		CPUPercent:       metrics.CPUPercent,
-		MemoryBytes:      metrics.MemoryBytes,
-		CommandsExecuted: metrics.CommandsExecuted,
-		ExecErrors:       metrics.ExecErrors,
-		BytesSent:        metrics.BytesSent,
-		BytesReceived:    metrics.BytesReceived,
-		CreateDurationMs: metrics.CreateDurationMs,
-		BootDurationMs:   metrics.BootDurationMs,
-		NetworkBytesSent: metrics.NetworkBytesSent,
-		NetworkBytesRecv: metrics.NetworkBytesReceived,
-		NetworkTCPConns:  metrics.NetworkTCPConns,
-		NetworkTCPErrors: metrics.NetworkTCPErrors,
-	})
+	ctx.JSON(http.StatusOK, buildBoxMetricsResponse(metrics))
 }

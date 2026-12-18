@@ -163,9 +163,15 @@ pub struct BoxMetrics {
     pub cpu_percent: Option<f32>,
     /// Memory usage in bytes
     pub memory_bytes: Option<u64>,
-    /// Network bytes sent (host to guest)
+    /// Container root disk usage in bytes (Disk rootfs strategy only)
+    pub disk_used_bytes: Option<u64>,
+    /// Container root disk available bytes (Disk rootfs strategy only)
+    pub disk_available_bytes: Option<u64>,
+    /// Container root disk total capacity in bytes (Disk rootfs strategy only)
+    pub disk_total_bytes: Option<u64>,
+    /// Network bytes sent (host to guest; Box RX)
     pub network_bytes_sent: Option<u64>,
-    /// Network bytes received (guest to host)
+    /// Network bytes received (guest to host; Box TX)
     pub network_bytes_received: Option<u64>,
     /// Current TCP connections
     pub network_tcp_connections: Option<u64>,
@@ -187,17 +193,23 @@ pub struct BoxMetrics {
     pub stage_container_init_ms: Option<u128>,
 }
 
+/// Live resource sample assembled from guest RPC and host network stats.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct LiveMetricsSample {
+    pub cpu_percent: Option<f32>,
+    pub memory_bytes: Option<u64>,
+    pub disk_used_bytes: Option<u64>,
+    pub disk_available_bytes: Option<u64>,
+    pub disk_total_bytes: Option<u64>,
+    pub network_bytes_sent: Option<u64>,
+    pub network_bytes_received: Option<u64>,
+    pub network_tcp_connections: Option<u64>,
+    pub network_tcp_errors: Option<u64>,
+}
+
 impl BoxMetrics {
-    /// Create snapshot from storage and system metrics.
-    pub(crate) fn from_storage(
-        storage: &BoxMetricsStorage,
-        cpu_percent: Option<f32>,
-        memory_bytes: Option<u64>,
-        network_bytes_sent: Option<u64>,
-        network_bytes_received: Option<u64>,
-        network_tcp_connections: Option<u64>,
-        network_tcp_errors: Option<u64>,
-    ) -> Self {
+    /// Create snapshot from storage and live resource metrics.
+    pub(crate) fn from_storage(storage: &BoxMetricsStorage, sample: LiveMetricsSample) -> Self {
         Self {
             commands_executed_total: storage.commands_executed.load(Ordering::Relaxed),
             exec_errors_total: storage.exec_errors.load(Ordering::Relaxed),
@@ -205,12 +217,15 @@ impl BoxMetrics {
             bytes_received_total: storage.bytes_received.load(Ordering::Relaxed),
             total_create_duration_ms: storage.total_create_duration_ms,
             guest_boot_duration_ms: storage.guest_boot_duration_ms,
-            cpu_percent,
-            memory_bytes,
-            network_bytes_sent,
-            network_bytes_received,
-            network_tcp_connections,
-            network_tcp_errors,
+            cpu_percent: sample.cpu_percent,
+            memory_bytes: sample.memory_bytes,
+            disk_used_bytes: sample.disk_used_bytes,
+            disk_available_bytes: sample.disk_available_bytes,
+            disk_total_bytes: sample.disk_total_bytes,
+            network_bytes_sent: sample.network_bytes_sent,
+            network_bytes_received: sample.network_bytes_received,
+            network_tcp_connections: sample.network_tcp_connections,
+            network_tcp_errors: sample.network_tcp_errors,
             stage_filesystem_setup_ms: storage.stage_filesystem_setup_ms,
             stage_image_prepare_ms: storage.stage_image_prepare_ms,
             stage_guest_rootfs_ms: storage.stage_guest_rootfs_ms,
@@ -275,9 +290,30 @@ impl BoxMetrics {
 
     /// Memory usage in bytes.
     ///
-    /// Returns None if box not started or process not found.
+    /// Returns None if box not started or guest metrics unavailable.
     pub fn memory_bytes(&self) -> Option<u64> {
         self.memory_bytes
+    }
+
+    /// Container root disk usage in bytes (Disk rootfs strategy only).
+    ///
+    /// Returns None if guest metrics are unavailable or the rootfs is not disk-backed.
+    pub fn disk_used_bytes(&self) -> Option<u64> {
+        self.disk_used_bytes
+    }
+
+    /// Container root disk available bytes (Disk rootfs strategy only).
+    ///
+    /// Returns None if guest metrics are unavailable or the rootfs is not disk-backed.
+    pub fn disk_available_bytes(&self) -> Option<u64> {
+        self.disk_available_bytes
+    }
+
+    /// Container root disk total capacity in bytes (Disk rootfs strategy only).
+    ///
+    /// Returns None if guest metrics are unavailable or the rootfs is not disk-backed.
+    pub fn disk_total_bytes(&self) -> Option<u64> {
+        self.disk_total_bytes
     }
 
     /// Network bytes sent from host to guest.

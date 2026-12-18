@@ -13,6 +13,28 @@
 // Maximum number of buffered events before producer tasks yield.
 #define QUEUE_CAPACITY 4096
 
+#define CBOX_METRICS_VALID_CPU_PERCENT (1 << 0)
+
+#define CBOX_METRICS_VALID_MEMORY_BYTES (1 << 1)
+
+#define CBOX_METRICS_VALID_DISK_USED_BYTES (1 << 2)
+
+#define CBOX_METRICS_VALID_DISK_AVAILABLE_BYTES (1 << 3)
+
+#define CBOX_METRICS_VALID_DISK_TOTAL_BYTES (1 << 4)
+
+#define CBOX_METRICS_VALID_CREATE_DURATION_MS (1 << 5)
+
+#define CBOX_METRICS_VALID_BOOT_DURATION_MS (1 << 6)
+
+#define CBOX_METRICS_VALID_NETWORK_BYTES_SENT (1 << 7)
+
+#define CBOX_METRICS_VALID_NETWORK_BYTES_RECEIVED (1 << 8)
+
+#define CBOX_METRICS_VALID_NETWORK_TCP_CONNECTIONS (1 << 9)
+
+#define CBOX_METRICS_VALID_NETWORK_TCP_ERRORS (1 << 10)
+
 // Error codes returned by BoxLite C API functions.
 //
 // These codes map directly to Rust's BoxliteError variants,
@@ -732,6 +754,30 @@ typedef struct CBoxMetrics {
 
 // Per-box metrics completion.
 typedef void (*CBoxMetricsCb)(struct CBoxMetrics*, CBoxliteError*, void*);
+
+// Versioned per-box metrics struct that distinguishes missing (`N/A`) values
+// from real zero readings via `valid_mask` (`CBOX_METRICS_VALID_*` bits).
+typedef struct CBoxMetricsV2 {
+  uint64_t valid_mask;
+  double cpu_percent;
+  uint64_t memory_bytes;
+  uint64_t disk_used_bytes;
+  uint64_t disk_available_bytes;
+  uint64_t disk_total_bytes;
+  uint64_t commands_executed;
+  uint64_t exec_errors;
+  uint64_t bytes_sent;
+  uint64_t bytes_received;
+  uint64_t create_duration_ms;
+  uint64_t boot_duration_ms;
+  uint64_t network_bytes_sent;
+  uint64_t network_bytes_received;
+  uint64_t network_tcp_connections;
+  uint64_t network_tcp_errors;
+} CBoxMetricsV2;
+
+// Versioned per-box metrics completion with explicit validity mask and disk stats.
+typedef void (*CBoxMetricsV2Cb)(struct CBoxMetricsV2*, CBoxliteError*, void*);
 
 typedef struct CRuntimeMetrics {
   int boxes_created_total;
@@ -1768,6 +1814,11 @@ enum BoxliteErrorCode boxlite_box_metrics(CBoxHandle *handle,
                                           CBoxMetricsCb cb,
                                           void *user_data,
                                           CBoxliteError *out_error);
+
+enum BoxliteErrorCode boxlite_box_metrics_v2(CBoxHandle *handle,
+                                             CBoxMetricsV2Cb cb,
+                                             void *user_data,
+                                             CBoxliteError *out_error);
 
 enum BoxliteErrorCode boxlite_runtime_metrics(CBoxliteRuntime *runtime,
                                               CRuntimeMetricsCb cb,

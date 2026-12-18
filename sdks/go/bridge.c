@@ -45,6 +45,7 @@ extern void goBoxliteOnExecutionInfoList(CExecutionInfoList *list, CBoxliteError
 extern void goBoxliteOnMount(char *json, CBoxliteError *err, void *ud);
 
 extern void goBoxliteOnBoxMetrics(CBoxMetrics *m, CBoxliteError *err, void *ud);
+extern void goBoxliteOnBoxMetricsV2(CBoxMetricsV2 *m, CBoxliteError *err, void *ud);
 extern void goBoxliteOnRuntimeMetrics(CRuntimeMetrics *m, CBoxliteError *err, void *ud);
 
 extern void goBoxliteOnRuntimeShutdown(CBoxliteError *err, void *ud);
@@ -106,6 +107,7 @@ static void onMount(const char *json, const CBoxliteError *err, void *ud) {
 CBoxMountCb cbMount(void) { return onMount; }
 
 CBoxMetricsCb cbBoxMetrics(void) { return (CBoxMetricsCb)goBoxliteOnBoxMetrics; }
+CBoxMetricsV2Cb cbBoxMetricsV2(void) { return (CBoxMetricsV2Cb)goBoxliteOnBoxMetricsV2; }
 CRuntimeMetricsCb cbRuntimeMetrics(void) { return (CRuntimeMetricsCb)goBoxliteOnRuntimeMetrics; }
 
 CRuntimeShutdownCb cbRuntimeShutdown(void) { return (CRuntimeShutdownCb)goBoxliteOnRuntimeShutdown; }

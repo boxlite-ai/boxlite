@@ -516,6 +516,9 @@ export interface JsBoxMetrics {
   guestBootDurationMs?: number;
   cpuPercent?: number;
   memoryBytes?: number;
+  diskUsedBytes?: number;
+  diskAvailableBytes?: number;
+  diskTotalBytes?: number;
   networkBytesSent?: number;
   networkBytesReceived?: number;
   networkTcpConnections?: number;

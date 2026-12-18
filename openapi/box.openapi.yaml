@@ -2268,8 +2268,10 @@ paths:
       operationId: getBoxMetrics
       summary: Get per-box metrics
       description: |
-        Returns resource usage and execution metrics for a specific box.
-        Includes CPU, memory, network, and stage-level boot timing.
+        Returns resource usage and execution metrics for a running box.
+        Includes guest CPU, memory, disk (Disk rootfs strategy only), host
+        gvproxy network stats, and stage-level boot timing. Never starts or
+        resumes a non-running box.
       tags: [Metrics]
       responses:
         "200":
@@ -2280,6 +2282,8 @@ paths:
                 $ref: "#/components/schemas/BoxMetrics"
         "404":
           $ref: "#/components/responses/NotFoundError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
 
   # -------------------------------------------------------------------------
   # Images
@@ -5088,16 +5092,25 @@ components:
         cpu_percent:
           type: [number, "null"]
           format: float
-          description: CPU usage percentage (0.0 - 100.0)
+          description: Container CPU usage percentage (0.0 - 100.0) normalized by effective CPU quota; null when baseline or cgroup accounting is unavailable
         memory_bytes:
           type: [integer, "null"]
-          description: Current memory usage in bytes
+          description: Guest memory usage in bytes (MemTotal - MemAvailable from /proc/meminfo); null when guest metrics are unavailable
+        disk_used_bytes:
+          type: [integer, "null"]
+          description: Container root disk usage in bytes (Disk rootfs strategy only); null for non-Disk strategies or legacy guests
+        disk_available_bytes:
+          type: [integer, "null"]
+          description: Container root disk available bytes for unprivileged users (Disk rootfs strategy only); null for non-Disk strategies or legacy guests
+        disk_total_bytes:
+          type: [integer, "null"]
+          description: Container root disk total capacity in bytes (Disk rootfs strategy only); null for non-Disk strategies or legacy guests
         network_bytes_sent:
           type: [integer, "null"]
-          description: Network bytes sent (host → guest)
+          description: Network bytes sent (host → guest; Box RX)
         network_bytes_received:
           type: [integer, "null"]
-          description: Network bytes received (guest → host)
+          description: Network bytes received (guest → host; Box TX)
         network_tcp_connections:
           type: [integer, "null"]
           description: Current ESTABLISHED TCP connections
