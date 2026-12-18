@@ -6,6 +6,21 @@ const key = 'boxlite.website-visitor'
 const visitorId = /^[A-Za-z0-9-]{8,64}$/
 
 /**
+ * True when the page that linked here is the Console's parent domain, such as boxlite.ai for
+ * app.boxlite.ai. A link from email, another site or a tenant preview could carry someone
+ * else's ID, so its hand-off is ignored.
+ */
+function fromWebsite(): boolean {
+  try {
+    const { protocol, hostname } = new URL(document.referrer)
+    const parent = window.location.hostname.split('.').slice(1).join('.')
+    return protocol === 'https:' && parent.includes('.') && hostname === parent
+  } catch {
+    return false
+  }
+}
+
+/**
  * Keeps the website's anonymous ID for this tab and removes it from the URL. Called before auth
  * or the router reads the URL, and before signup attribution reads `#bl_referrer`.
  */
@@ -18,7 +33,7 @@ export function captureWebsiteVisitor() {
   url.hash = params.size ? '#' + params.toString() : ''
   try {
     window.history.replaceState(window.history.state, '', url)
-    if (visitorId.test(id)) window.sessionStorage.setItem(key, id)
+    if (visitorId.test(id) && fromWebsite()) window.sessionStorage.setItem(key, id)
   } catch {
     // Browsers can disable tab storage; the visit then stays unlinked.
   }

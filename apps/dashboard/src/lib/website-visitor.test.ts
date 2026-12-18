@@ -1,12 +1,16 @@
 // @vitest-environment jsdom
+// @vitest-environment-options {"url": "https://app.boxlite.ai/"}
 /* Copyright 2026 BoxLite AI. SPDX-License-Identifier: AGPL-3.0 */
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { captureSignupEntry, clearSignupSource, takeSignupSource } from './signup-attribution'
 import { captureWebsiteVisitor, takeWebsiteVisitor } from './website-visitor'
 
 const visitor = '0190f3b2-7c1e-7a51-9e0b-5d2c3f4a6b7c'
+const linkedFrom = (referrer: string) =>
+  Object.defineProperty(document, 'referrer', { value: referrer, configurable: true })
 
 describe('website visitor hand-off', () => {
+  beforeEach(() => linkedFrom('https://boxlite.ai/pricing'))
   afterEach(() => {
     takeWebsiteVisitor()
     clearSignupSource()
@@ -33,6 +37,20 @@ describe('website visitor hand-off', () => {
 
   it.each(['short', 'a'.repeat(65), '<script>', 'a1%20b2c3d4'])('drops a malformed ID %s', (id) => {
     window.history.replaceState(null, '', `/#bl_ph=${id}`)
+    captureWebsiteVisitor()
+    expect(window.location.hash).toBe('')
+    expect(takeWebsiteVisitor()).toBeUndefined()
+  })
+
+  it.each([
+    '',
+    'https://mail.example/inbox',
+    'https://x.proxy.boxlite.ai/',
+    'http://boxlite.ai/',
+    'https://evilboxlite.ai/',
+  ])('strips but ignores a hand-off linked from %s', (referrer) => {
+    linkedFrom(referrer)
+    window.history.replaceState(null, '', `/#bl_ph=${visitor}`)
     captureWebsiteVisitor()
     expect(window.location.hash).toBe('')
     expect(takeWebsiteVisitor()).toBeUndefined()

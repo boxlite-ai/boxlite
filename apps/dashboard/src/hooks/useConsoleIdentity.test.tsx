@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+// @vitest-environment-options {"url": "https://app.boxlite.ai/"}
 /* Copyright 2026 BoxLite AI. SPDX-License-Identifier: AGPL-3.0 */
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
@@ -42,6 +43,7 @@ describe('useConsoleIdentity', () => {
     takeWebsiteVisitor()
   })
   const handOff = (id: string) => {
+    Object.defineProperty(document, 'referrer', { value: 'https://boxlite.ai/', configurable: true })
     window.history.replaceState(null, '', `/#bl_ph=${id}`)
     captureWebsiteVisitor()
   }
