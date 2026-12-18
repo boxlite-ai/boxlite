@@ -4,7 +4,7 @@ package main
 //
 // Fork of gvisor-tap-vsock@v0.8.7/pkg/services/forwarder/tcp.go.
 // Two paths:
-//   - Standard: IP/CIDR match or no filter → upstream flow (Dial → Accept → relay)
+//   - Standard: IP/CIDR match or no filter → Accept → Dial → relay
 //   - Inspect:  port 443/80 with hostname rules → Accept → Peek SNI/Host → decide → Dial → relay
 //
 // What the inspect path dials depends on what authorized the connection. An
@@ -144,11 +144,26 @@ func decideTCPInspectRoute(hostname string, destIP net.IP, destPort uint16,
 	return tcpInspectBlock, egressByAddress
 }
 
+const (
+	// tcpForwarderMaxInFlight bounds concurrent uncompleted TCP SYN handshakes
+	// queued in gVisor's forwarder. Setting this well above upstream's default
+	// of 10 prevents high-concurrency bursts from silently dropping SYNs.
+	tcpForwarderMaxInFlight = 1024
+)
+
+// maxInFlightUpstreamDials caps concurrent in-flight upstream dials per
+// forwarder. When all slots are occupied, standardForward rejects additional
+// requests immediately with RST before creating an endpoint so burst traffic
+// cannot accumulate unbounded goroutines, endpoints, or host FDs (EMFILE).
+var maxInFlightUpstreamDials = 512
+
 func TCPWithFilter(s *stack.Stack, nat map[tcpip.Address]tcpip.Address,
 	natLock *sync.Mutex, ec2MetadataAccess bool, snapshot snapshotSource,
 	ca *BoxCA, secretMatcher *SecretHostMatcher) *tcp.Forwarder {
 
-	return tcp.NewForwarder(s, 0, 10, func(r *tcp.ForwarderRequest) {
+	dialSem := make(chan struct{}, maxInFlightUpstreamDials)
+
+	return tcp.NewForwarder(s, 0, tcpForwarderMaxInFlight, func(r *tcp.ForwarderRequest) {
 		current := snapshot()
 		if current.policy.Mode == "disabled" {
 			r.Complete(true)
@@ -175,7 +190,7 @@ func TCPWithFilter(s *stack.Stack, nat map[tcpip.Address]tcpip.Address,
 
 		switch decideTCPRoute(destIP, destPort, filter, secretMatcher) {
 		case tcpRouteStandardForward:
-			standardForward(r, dialer.byAddress(target))
+			standardForward(r, dialer.byAddress(target), dialSem)
 			return
 		case tcpRouteInspect:
 			inspectAndForward(r, target, filter, dialer, ca, secretMatcher)
@@ -191,25 +206,55 @@ func TCPWithFilter(s *stack.Stack, nat map[tcpip.Address]tcpip.Address,
 	})
 }
 
-// standardForward is the upstream flow: Dial → CreateEndpoint → relay.
-func standardForward(r *tcp.ForwarderRequest, dial upstreamDial) {
-	outbound, err := dial(context.Background())
-	if err != nil {
-		logrus.Tracef("outbound dial = %v", err)
-		r.Complete(true)
-		return
+// standardForward accepts the guest connection and releases the forwarder slot
+// before dialing upstream, so slow upstream dials do not stall new SYNs.
+// When dialSem is full, it rejects the request with RST before creating an
+// endpoint so backlogged dials cannot accumulate unbounded goroutines or buffers.
+func standardForward(r *tcp.ForwarderRequest, dial upstreamDial, dialSem chan struct{}) {
+	acquired := false
+	releaseDialSlot := func() {
+		if acquired {
+			<-dialSem
+			acquired = false
+		}
+	}
+	if dialSem != nil {
+		select {
+		case dialSem <- struct{}{}:
+			acquired = true
+		default:
+			logrus.WithFields(logrus.Fields{
+				"dst_ip":   r.ID().LocalAddress,
+				"dst_port": r.ID().LocalPort,
+				"limit":    cap(dialSem),
+			}).Warn("TCP forwarder: upstream dial limit reached, rejecting connection")
+			r.Complete(true)
+			return
+		}
+		defer releaseDialSlot()
 	}
 
 	var wq waiter.Queue
 	ep, tcpErr := r.CreateEndpoint(&wq)
-	r.Complete(false)
 	if tcpErr != nil {
-		outbound.Close()
+		r.Complete(true)
 		if _, ok := tcpErr.(*tcpip.ErrConnectionRefused); ok {
 			logrus.Debugf("r.CreateEndpoint() = %v", tcpErr)
 		} else {
 			logrus.Errorf("r.CreateEndpoint() = %v", tcpErr)
 		}
+		return
+	}
+	r.Complete(false)
+	guestConn := gonet.NewTCPConn(&wq, ep)
+
+	dialCtx, cancel := context.WithTimeout(context.Background(), upstreamDialTimeout)
+	outbound, err := dial(dialCtx)
+	cancel()
+	releaseDialSlot()
+	if err != nil {
+		logrus.Tracef("outbound dial = %v", err)
+		guestConn.Close()
 		return
 	}
 
@@ -218,7 +263,7 @@ func standardForward(r *tcp.ForwarderRequest, dial upstreamDial) {
 			return outbound, nil
 		},
 	}
-	remote.HandleConn(gonet.NewTCPConn(&wq, ep))
+	remote.HandleConn(guestConn)
 }
 
 // inspectAndForward: Accept → Peek SNI/Host → decide → Dial → relay.

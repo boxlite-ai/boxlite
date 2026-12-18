@@ -90,6 +90,7 @@ type udpDestination struct {
 // one per order-of-magnitude of total drops.
 type blockedDestinationLog struct {
 	mu            sync.Mutex
+	logger        *logrus.Logger
 	seen          map[udpDestination]bool
 	dropped       uint64
 	nextMilestone uint64
@@ -97,6 +98,7 @@ type blockedDestinationLog struct {
 
 func newBlockedDestinationLog() *blockedDestinationLog {
 	return &blockedDestinationLog{
+		logger:        logrus.StandardLogger(),
 		seen:          make(map[udpDestination]bool),
 		nextMilestone: 1,
 	}
@@ -123,7 +125,7 @@ func (b *blockedDestinationLog) note(addr tcpip.Address, port uint16) {
 		return
 	}
 
-	logrus.WithFields(logrus.Fields{
+	b.logger.WithFields(logrus.Fields{
 		"dst_ip":        addr,
 		"dst_port":      port,
 		"dropped_total": b.dropped,

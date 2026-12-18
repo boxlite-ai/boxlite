@@ -11,12 +11,16 @@ import (
 	"bufio"
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // dialTo is the upstreamDial a test hands mitmAndForward for a fixed address.
@@ -269,4 +273,222 @@ func startTLSEchoServer(t *testing.T, handler http.HandlerFunc) (addr string, cl
 	go srv.Serve(tlsListener) //nolint:errcheck
 
 	return tlsListener.Addr().String(), func() { srv.Close() }
+}
+
+// TestStandardForward_SlowUpstreamDoesNotExhaustForwarderSlots verifies that
+// standardForward releases the forwarder slot before dialing upstream and that
+// more than 10 concurrent slow dials all enter the dialer without SYN drops.
+func TestStandardForward_SlowUpstreamDoesNotExhaustForwarderSlots(t *testing.T) {
+	const concurrentConns = 20
+
+	entered := make(chan struct{}, concurrentConns)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+
+	cfg := testGvproxyConfig()
+	tap := startNetworkWithSeams(t, cfg, networkSeams{
+		dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			entered <- struct{}{}
+			select {
+			case <-release:
+				return nil, errors.New("released test dial")
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		},
+	})
+	guestDial := startGuestStack(t, tap, cfg)
+
+	conns := make([]net.Conn, 0, concurrentConns)
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	errCh := make(chan error, concurrentConns)
+
+	for i := 0; i < concurrentConns; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			conn, err := guestDial(unlistedIP, 8080)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			mu.Lock()
+			conns = append(conns, conn)
+			mu.Unlock()
+		}()
+	}
+
+	deadline := time.After(5 * time.Second)
+	for i := 0; i < concurrentConns; i++ {
+		select {
+		case <-entered:
+		case err := <-errCh:
+			t.Fatalf("guest dial %d failed: %v", i, err)
+		case <-deadline:
+			t.Fatalf("only %d/%d connections entered upstream dial; forwarder slots stalled", i, concurrentConns)
+		}
+	}
+
+	releaseOnce.Do(func() { close(release) })
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("unexpected guest dial error: %v", err)
+	}
+	for _, conn := range conns {
+		_ = conn.Close()
+	}
+}
+
+// TestStandardForward_UpstreamDialFailureClosesGuestConn verifies that when
+// upstream dial fails after CreateEndpoint, the guest connection is cleanly
+// closed instead of hanging.
+func TestStandardForward_UpstreamDialFailureClosesGuestConn(t *testing.T) {
+	cfg := testGvproxyConfig()
+	tap := startNetworkWithSeams(t, cfg, networkSeams{
+		dial: func(context.Context, string, string) (net.Conn, error) {
+			return nil, errors.New("upstream unreachable")
+		},
+	})
+	guestDial := startGuestStack(t, tap, cfg)
+
+	conn, err := guestDial(unlistedIP, 8080)
+	if err != nil {
+		t.Fatalf("guest handshake failed: %v", err)
+	}
+	defer conn.Close()
+
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var buf [1]byte
+	_, readErr := conn.Read(buf[:])
+	if readErr == nil {
+		t.Fatal("expected read error/EOF after upstream dial failure")
+	}
+	var netErr net.Error
+	if errors.As(readErr, &netErr) && netErr.Timeout() {
+		t.Fatalf("guest connection hung until timeout instead of closing cleanly: %v", readErr)
+	}
+}
+
+// TestStandardForward_RejectsWhenDialLimitFullAndRecovers verifies that when
+// maxInFlightUpstreamDials is saturated, standardForward immediately rejects
+// additional connections with RST without invoking the upstream dialer, and
+// recovers once in-flight dials release their slots.
+func TestStandardForward_RejectsWhenDialLimitFullAndRecovers(t *testing.T) {
+	restore := maxInFlightUpstreamDials
+	maxInFlightUpstreamDials = 2
+	t.Cleanup(func() { maxInFlightUpstreamDials = restore })
+
+	entered := make(chan struct{}, 4)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+
+	var dialCalls atomic.Int32
+	var allowDial atomic.Bool
+
+	cfg := testGvproxyConfig()
+	tap := startNetworkWithSeams(t, cfg, networkSeams{
+		dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			dialCalls.Add(1)
+			if allowDial.Load() {
+				c1, c2 := net.Pipe()
+				go func() {
+					defer c2.Close()
+					_, _ = c2.Write([]byte("ok"))
+				}()
+				return c1, nil
+			}
+			entered <- struct{}{}
+			select {
+			case <-release:
+				return nil, errors.New("released test dial")
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		},
+	})
+	guestDial := startGuestStack(t, tap, cfg)
+
+	// Saturate both in-flight upstream dial slots.
+	var wg sync.WaitGroup
+	conns := make([]net.Conn, 0, 2)
+	var mu sync.Mutex
+	errCh := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			conn, err := guestDial(unlistedIP, 8080)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			mu.Lock()
+			conns = append(conns, conn)
+			mu.Unlock()
+		}()
+	}
+
+	for i := 0; i < 2; i++ {
+		select {
+		case <-entered:
+		case err := <-errCh:
+			t.Fatalf("initial guest dial %d failed: %v", i, err)
+		case <-time.After(5 * time.Second):
+			t.Fatalf("only %d/2 initial dials entered upstream dialer", i)
+		}
+	}
+
+	// Third connection must be fast-rejected (RST) without entering dialer.
+	rejectedConn, rejectErr := guestDial(unlistedIP, 8080)
+	if rejectErr == nil {
+		_ = rejectedConn.Close()
+		t.Fatal("expected 3rd connection to be rejected with RST while dial limit is full")
+	}
+	if got := dialCalls.Load(); got != 2 {
+		t.Fatalf("dial calls while saturated = %d, want 2 (rejected connection must not invoke dial)", got)
+	}
+
+	// Release in-flight dials and wait for initial guest handshakes to settle.
+	releaseOnce.Do(func() { close(release) })
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("unexpected initial guest dial error: %v", err)
+	}
+	for _, c := range conns {
+		_ = c.Close()
+	}
+
+	// Once slots are released, a subsequent connection succeeds end to end.
+	allowDial.Store(true)
+	var recovered net.Conn
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		var err error
+		recovered, err = guestDial(unlistedIP, 8080)
+		if err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("connection after dial slots released failed: %v", err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	defer recovered.Close()
+
+	_ = recovered.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 2)
+	if _, err := io.ReadFull(recovered, buf); err != nil {
+		t.Fatalf("reading from recovered connection failed: %v", err)
+	}
+	if string(buf) != "ok" {
+		t.Fatalf("recovered payload = %q, want %q", string(buf), "ok")
+	}
+	if got := dialCalls.Load(); got < 3 {
+		t.Fatalf("dial calls after recovery = %d, want >= 3", got)
+	}
 }
