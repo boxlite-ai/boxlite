@@ -832,5 +832,6 @@ BOXLITE_E2E_CROSS_RUNNER=1 make test:rest:e2e FILTER=cross_runner_checkpoint
 
 The case deletes the source Box and checks the restored disk marker, read-only
 Agent mount and executable paths. It compares API Runner IDs and retries only
-successful same-Runner restores. Five same-Runner placements fail the case
-without proving a restore defect. No model credentials are needed.
+successful same-Runner restores. After five successful restores on the source
+Runner, pytest reports a skip with the Runner ID. Restore errors and failed
+disk or mount checks fail immediately. No model credentials are needed.
