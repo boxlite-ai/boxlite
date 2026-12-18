@@ -43,6 +43,10 @@ pub use litebox::{
     SocketAddress, TunnelForwarder, TunnelOptions,
 };
 pub use portal::GuestSession;
+pub use runtime::outbound_proxy::{
+    ManagedCreateAdmission, ManagedCreateError, ManagedProxyStatus, OutboundProxy,
+    OutboundProxyHandle, ProxyCredential, ProxyCredentialChange, ProxyMutation, ProxyMutationState,
+};
 pub use runtime::{
     AuthHandle, BoxliteRuntime, CheckpointHandle, CheckpointInfo, CheckpointKind,
     CheckpointOptions, CheckpointState, Domain, DomainHandle, DomainList, DomainTarget,

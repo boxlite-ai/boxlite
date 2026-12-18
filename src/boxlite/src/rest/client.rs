@@ -56,6 +56,19 @@ fn client_identity_headers() -> reqwest::header::HeaderMap {
     ])
 }
 
+fn request_client() -> reqwest::ClientBuilder {
+    Client::builder()
+        .default_headers(client_identity_headers())
+        .timeout(Duration::from_secs(300))
+        .connect_timeout(Duration::from_secs(300))
+}
+
+fn single_attempt_client() -> reqwest::ClientBuilder {
+    request_client()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+}
+
 /// The proxy states a refused tunnel in one short line (Go's `http.Error`).
 /// The limit is enforced while reading, not after: a peer that answers a
 /// handshake with megabytes is not stating a reason, and buffering it first
@@ -144,7 +157,7 @@ pub(crate) type WsHandshakeResponse = tokio_tungstenite::tungstenite::handshake:
 #[derive(Clone)]
 pub(crate) struct ApiClient {
     http: Client,
-    agent_writes: Client,
+    single_attempt: Client,
     stream_http: Client,
     tunnel_connector: TunnelConnector,
     base_url: String,
@@ -166,23 +179,13 @@ pub(crate) struct ApiClient {
 impl ApiClient {
     pub fn new(config: &BoxliteRestOptions) -> BoxliteResult<Self> {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        let request_client = || {
-            Client::builder()
-                .default_headers(client_identity_headers())
-                .timeout(std::time::Duration::from_secs(300))
-                .connect_timeout(std::time::Duration::from_secs(300))
-        };
         let http = request_client()
             .build()
             .map_err(|e| BoxliteError::Config(format!("failed to create HTTP client: {}", e)))?;
         // A write may already have taken effect at the first destination.
-        let agent_writes = request_client()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .build()
-            .map_err(|e| {
-                BoxliteError::Config(format!("failed to create agent write client: {e}"))
-            })?;
+        let single_attempt = single_attempt_client().build().map_err(|e| {
+            BoxliteError::Config(format!("failed to create single-attempt client: {e}"))
+        })?;
         let stream_http = Client::builder()
             .default_headers(client_identity_headers())
             .connect_timeout(std::time::Duration::from_secs(30))
@@ -202,7 +205,7 @@ impl ApiClient {
 
         Ok(Self {
             http,
-            agent_writes,
+            single_attempt,
             stream_http,
             tunnel_connector,
             base_url,
@@ -211,6 +214,14 @@ impl ApiClient {
             cached: Arc::new(RwLock::new(None)),
             config_cache: Arc::new(RwLock::new(None)),
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn trust_managed_test_peer(&mut self, certificate: &[u8]) {
+        self.single_attempt = single_attempt_client()
+            .add_root_certificate(reqwest::Certificate::from_der(certificate).unwrap())
+            .build()
+            .unwrap();
     }
 
     /// Build the full URL for a box-scoped path.
@@ -248,6 +259,56 @@ impl ApiClient {
     /// endpoints — `/v1/me`, `/v1/config`).
     fn url_root(&self, path: &str) -> String {
         format!("{}/v1{}", self.base_url, path)
+    }
+
+    pub(super) fn require_registry_https(&self) -> BoxliteResult<()> {
+        if reqwest::Url::parse(&self.base_url).is_ok_and(|url| {
+            url.scheme() == "https"
+                && url.host().is_some()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none()
+        }) {
+            return Ok(());
+        }
+        Err(BoxliteError::Config(
+            "proxy registry requests require an HTTPS URL without credentials, query, or fragment"
+                .into(),
+        ))
+    }
+
+    pub(super) async fn managed_request(
+        &self,
+        method: Method,
+        path: &str,
+    ) -> BoxliteResult<RequestBuilder> {
+        self.authorize(self.single_attempt.request(method, self.url(path)))
+            .await
+    }
+
+    pub(super) async fn require_managed_proxy(&self) -> BoxliteResult<()> {
+        let response = self
+            .authorize(self.single_attempt.get(self.url_root("/config")))
+            .await?
+            .send()
+            .await
+            .map_err(transport_error)?;
+        if !response.status().is_success() {
+            return Err(super::managed_proxy::read_error(response.status()));
+        }
+        let config: ServerConfig = response
+            .json()
+            .await
+            .map_err(|_| BoxliteError::Network("invalid server capability response".into()))?;
+        if config
+            .capabilities
+            .and_then(|caps| caps.outbound_proxy_registry_enabled)
+            != Some(true)
+        {
+            return Err(crate::runtime::outbound_proxy::requires_cloud());
+        }
+        Ok(())
     }
 
     /// Return a usable bearer, re-requesting from the credential when the
@@ -424,7 +485,7 @@ impl ApiClient {
         body: &impl serde::Serialize,
         key: Option<&str>,
     ) -> BoxliteResult<T> {
-        let mut builder = self.agent_writes.post(self.url(path)).json(body);
+        let mut builder = self.single_attempt.post(self.url(path)).json(body);
         if let Some(key) = key {
             builder = builder.header("Idempotency-Key", key);
         }
@@ -456,7 +517,7 @@ impl ApiClient {
         key: Option<&str>,
     ) -> BoxliteResult<()> {
         let mut builder = self
-            .agent_writes
+            .single_attempt
             .post(self.url(path))
             .json(&serde_json::json!({}));
         if let Some(key) = key {

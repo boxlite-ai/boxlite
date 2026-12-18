@@ -23,6 +23,7 @@ mod metrics;
 mod mounts;
 mod network;
 mod options;
+mod outbound_proxy;
 mod registries;
 mod rest;
 mod runtime;

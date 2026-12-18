@@ -1637,7 +1637,11 @@ paths:
       operationId: updateOutboundNetwork
       summary: Replace a running box's outbound policy
       description: |
-        Replaces mode and the entire allow_net list without changing inbound.
+        Send either rules or a proxy binding. Requires write:boxes.
+        A proxy name binds or switches a Cloud Box without replacing rules.
+        Send {"proxy":null} to unbind. Omit revision headers and never mix
+        a binding with mode or allow_net. A rules request replaces mode and
+        the entire allow_net list without changing inbound or the binding.
         Enabled with an omitted or empty list clears allowlist restrictions.
         Disabled with a non-empty list is invalid. Requires a running box
         created with a NIC; unsupported backends return an explicit error.
@@ -1657,14 +1661,21 @@ paths:
         content:
           application/json:
             schema:
-              $ref: "#/components/schemas/OutboundNetworkSpec"
+              oneOf:
+                - $ref: "#/components/schemas/OutboundNetworkSpec"
+                - type: object
+                  additionalProperties: false
+                  required: [proxy]
+                  properties:
+                    proxy:
+                      $ref: "#/components/schemas/OutboundBinding"
       responses:
         "200":
           description: Applied outbound policy
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/OutboundNetworkSpec"
+                $ref: "#/components/schemas/AppliedOutboundNetwork"
         "400":
           $ref: "#/components/responses/BadRequestError"
         "404":
@@ -3324,6 +3335,9 @@ components:
               type: boolean
               description: Whether at least one Filestore instance is configured
               example: true
+            outbound_proxy_registry_enabled:
+              type: boolean
+              description: The Cloud service has an outbound proxy key ring. Organization grants and V2 Runner eligibility are checked per request.
             idempotency_key_lifetime:
               type: string
               description: Retention from first use (ISO 8601 duration); hosted request replay advertises PT24H
@@ -3662,7 +3676,7 @@ components:
       required: [outbound, inbound]
       properties:
         outbound:
-          $ref: "#/components/schemas/OutboundNetworkSpec"
+          $ref: "#/components/schemas/BoxOutboundNetwork"
         inbound:
           $ref: "#/components/schemas/InboundNetworkSpec"
 
@@ -4180,7 +4194,7 @@ components:
       additionalProperties: false
       properties:
         outbound:
-          $ref: "#/components/schemas/OutboundNetworkSpec"
+          $ref: "#/components/schemas/BoxOutboundNetwork"
         inbound:
           $ref: "#/components/schemas/InboundNetworkSpec"
           description: |
@@ -4206,10 +4220,38 @@ components:
             Deprecated: use `outbound.allow_net`. Legacy flat outbound
             allowlist; implies `mode=enabled` when sent without `mode`.
 
+    OutboundBinding:
+      description: Registered proxy name or null to remove the binding.
+      type: [string, "null"]
+      pattern: '^[a-z0-9][a-z0-9-]{0,62}$'
+
+    BoxOutboundNetwork:
+      allOf:
+        - $ref: "#/components/schemas/OutboundRules"
+        - type: object
+          properties:
+            proxy:
+              type: string
+              pattern: '^[a-z0-9][a-z0-9-]{0,62}$'
+              description: Organization proxy name. Omit for ordinary create. Checkpoint restore inherits its binding.
+      unevaluatedProperties: false
+
+    AppliedOutboundNetwork:
+      allOf:
+        - $ref: "#/components/schemas/OutboundRules"
+        - type: object
+          properties:
+            proxy:
+              $ref: "#/components/schemas/OutboundBinding"
+      unevaluatedProperties: false
+
     OutboundNetworkSpec:
+      $ref: "#/components/schemas/OutboundRules"
+      unevaluatedProperties: false
+
+    OutboundRules:
       type: object
       description: Outbound guest network policy
-      additionalProperties: false
       required: [mode]
       properties:
         mode:

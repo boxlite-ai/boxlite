@@ -150,6 +150,18 @@ describe('McpTools.register', () => {
  * someone decides whether OAuth callers may reach it.
  */
 const API_KEY_ONLY = [
+  // No registry operation is in the MCP OAuth grant. The catalog additionally
+  // excludes credential writes for API-key callers.
+  'listOutboundProxies',
+  'createOutboundProxy',
+  'getOutboundProxy',
+  'updateOutboundProxy',
+  'deleteOutboundProxy',
+  'listOutboundProxiesForOrganization',
+  'createOutboundProxyForOrganization',
+  'getOutboundProxyForOrganization',
+  'updateOutboundProxyForOrganization',
+  'deleteOutboundProxyForOrganization',
   'createAgent',
   'getAgent',
   'getAgentTurn',

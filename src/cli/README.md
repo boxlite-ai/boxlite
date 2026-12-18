@@ -322,6 +322,55 @@ Inbound accepts no list; disabled outbound accepts no `--allow-net`. Each comman
 one direction without retaining earlier rules. See [networking](../../docs/guides/networking.md#updating-a-running-box)
 for runtime support, connection lifetime and persistence.
 
+### Managed outbound proxies
+
+Use a Cloud context with an HTTPS API endpoint. A proxy administrator can register
+an organization endpoint with `write:proxies`.
+
+The optional credential file contains
+a JSON object with `username` and `password`. Redirect it from a private file.
+
+```bash
+boxlite outbound-proxy create corp https://proxy.example --credential-stdin < login.json
+boxlite outbound-proxy list
+boxlite outbound-proxy get corp
+```
+
+Review the returned endpoint before replacing a password. Pass its
+`registration_id` and `revision` with the replacement login. A conflict
+requires a fresh review, even if the name is unchanged.
+
+```bash
+boxlite outbound-proxy update corp --registration-id "$REGISTRATION_ID" \
+  --revision "$REVISION" --credential-stdin < replacement.json
+```
+
+Listing and inspecting endpoints require `read:proxies`. Deletion requires
+`delete:proxies`.
+
+HTTP and SOCKS5 can expose the login in plaintext between
+the Runner and the proxy. Use HTTPS for that hop when the login is sensitive.
+
+With `write:boxes`, use a name without reading the registry. A running Box needs
+a proxy-capable V2 Runner and a network initialized for live binding. Restart a
+Box created on an older Runner before its first binding.
+
+```bash
+boxlite create --outbound-proxy corp alpine
+boxlite outbound-proxy bind mybox corp
+boxlite outbound-proxy status mybox
+boxlite outbound-proxy unbind mybox
+```
+
+Binding changes send only the proxy name or an explicit null. They keep the current
+rules. Rule updates keep the binding.
+
+Status reads the saved name from Box details.
+
+If creation times out with a Box ID, inspect that Box before creating another.
+Check the saved binding after an uncertain update. A missing acknowledgement
+does not establish that the request failed.
+
 ### Runtime directory mounts (release candidate)
 
 Manage host directory and local volume mounts on a Linux x86_64 native Box. Enable `native-vmm`
