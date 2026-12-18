@@ -32,6 +32,7 @@
 ## Code Style
 
 - [docs/contributing/development/rust-style.md](./docs/contributing/development/rust-style.md)
+- [API and SDK style guide](./docs/contributing/development/api-style.md) for public interfaces across Rust, SDKs, CLI, REST, and environment variables.
 
 ## Commit & PR Messages
 
