@@ -1460,15 +1460,18 @@ An empty key cannot establish ownership. Until publication, an interrupted
 create hides the public name from lookup, start and inventory. A failed
 ordinary import or create gives deletion no right to a same-name disk.
 
-A replacement first reclaims any verified unpublished candidate. If the
-published disk is gone but its predecessor remains, retry deletion before
-creating or importing a replacement. Explicit deletion removes verified
+A replacement first reclaims any verified unpublished candidate. A failed
+download can leave the same ID in both journal fields. This is one live
+Box. If the published disk is gone but a distinct predecessor remains,
+retry deletion before creating or importing a replacement. Explicit deletion removes verified
 disks and reports any conflicting candidate for inspection.
 
-A returning import uses a separate key derived from the superseded restore.
-If Runner misses the native reply, retry or deletion can verify that key,
-recover the exact ID and leave unrelated disks alone. An ordinary create
-also publishes its ID only after the runtime confirms creation.
+For a target with restore history, both create and import commit a
+replacement key derived from the superseded restore in the same SQLite
+write as the native ID. If Runner misses the reply, retry or deletion
+verifies that key before publishing or removing the exact ID. A competing
+same-name Box cannot satisfy a replacement create. Targets without restore
+history keep their ordinary create-by-name behavior.
 
 Publication failure retains the old Box. Cleanup retries remove the
 predecessor without another download or import. Accepted work keeps

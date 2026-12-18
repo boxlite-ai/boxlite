@@ -515,7 +515,7 @@ impl RuntimeImpl {
         name: Option<String>,
     ) -> BoxliteResult<LiteBox> {
         let (litebox, _created) = self
-            .create_inner(options, name, false, |_| std::future::ready(()))
+            .create_inner(options, name, false, None, |_| std::future::ready(()))
             .await?;
         Ok(litebox)
     }
@@ -532,7 +532,7 @@ impl RuntimeImpl {
         Fut: std::future::Future<Output = ()>,
     {
         let (litebox, _created) = self
-            .create_inner(options, name, false, post_persist)
+            .create_inner(options, name, false, None, post_persist)
             .await?;
         Ok(litebox)
     }
@@ -550,7 +550,7 @@ impl RuntimeImpl {
         options: BoxOptions,
         name: Option<String>,
     ) -> BoxliteResult<(LiteBox, bool)> {
-        self.create_inner(options, name, true, |_| std::future::ready(()))
+        self.create_inner(options, name, true, None, |_| std::future::ready(()))
             .await
     }
 
@@ -581,6 +581,7 @@ impl RuntimeImpl {
         options: BoxOptions,
         name: Option<String>,
         reuse_existing: bool,
+        restore_key: Option<String>,
         mut post_persist: F,
     ) -> BoxliteResult<(LiteBox, bool)>
     where
@@ -646,7 +647,7 @@ impl RuntimeImpl {
                     &mut state,
                     crate::volumes::VolumeReferenceMode::Selector,
                     None,
-                    None,
+                    restore_key.clone(),
                 )
                 .await
             {
@@ -2460,6 +2461,21 @@ impl super::backend::RuntimeBackend for LocalRuntime {
         let options =
             sanitize_local_options(&self.0.experimental_features, options.try_into()?).await?;
         self.0.create(options, name).await
+    }
+
+    async fn create_for_runner(
+        &self,
+        options: crate::CreateBoxOptions,
+        name: Option<String>,
+        key: String,
+    ) -> BoxliteResult<LiteBox> {
+        let options =
+            sanitize_local_options(&self.0.experimental_features, options.try_into()?).await?;
+        let (bx, _) = self
+            .0
+            .create_inner(options, name, false, Some(key), |_| std::future::ready(()))
+            .await?;
+        Ok(bx)
     }
 
     async fn get_or_create(
@@ -4491,6 +4507,7 @@ mod tests {
                 },
                 Some("test-box".into()),
                 false,
+                None,
                 |_| std::future::ready(()),
             )
             .await;

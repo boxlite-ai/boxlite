@@ -147,7 +147,7 @@ func TestCheckpointNativeCandidateOwnership(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, scenario := range []string{"occupied", "replaced", "restart", "destroy", "retire", "wrong-sequence", "reused-id", "reuse-recover", "reuse-public", "reuse-import", "reuse-predecessor", "reuse-conflict", "create-alias", "create-failed-return", "create-replace", "create-lost-return", "create-lost-delete", "create-failed-create"} {
+	for _, scenario := range []string{"occupied", "replaced", "restart", "destroy", "retire", "wrong-sequence", "reused-id", "reuse-recover", "reuse-public", "reuse-import", "reuse-same", "reuse-predecessor", "reuse-conflict", "create-alias", "create-failed-return", "create-replace", "create-lost-return", "create-lost-delete", "create-lost-native", "create-lost-native-delete", "create-failed-create"} {
 		t.Run(scenario, func(t *testing.T) {
 			home := t.TempDir()
 			previous := volumeMountBasePathOverride
@@ -199,6 +199,21 @@ func TestCheckpointNativeCandidateOwnership(t *testing.T) {
 				replay, err := c.RestoreCheckpoint(ctx, req, uuid.NewString(), artifacts, store)
 				if err != nil || replay.NativeID != backend.id || store.downloads != 1 {
 					t.Fatalf("lost native import: %+v %v downloads=%d", replay, err, store.downloads)
+				}
+				if scenario == "reuse-same" {
+					next := req
+					next.OperationID, next.Sequence = uuid.NewString(), 2
+					next.Archive.SHA256 = strings.Repeat("f", 64)
+					if _, err := c.RestoreCheckpoint(ctx, next, uuid.NewString(), artifacts, store); err == nil || !strings.Contains(err.Error(), "SHA-256") {
+						t.Fatalf("expected download to fail before import: %v", err)
+					}
+					if err := c.ImportBox(ctx, target, fixture.Path); err != nil {
+						t.Fatalf("published Box blocked its own replay: %v", err)
+					}
+					if id, err := c.nativeBoxID(target); err != nil || id != replay.NativeID {
+						t.Fatalf("replay changed the published ID: %q %v", id, err)
+					}
+					return
 				}
 				if scenario == "reuse-predecessor" {
 					next := req
@@ -332,7 +347,14 @@ func TestCheckpointNativeCandidateOwnership(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if err := c.ImportBox(ctx, target, fixture.Path); err != nil {
+				nativeCreate := strings.HasPrefix(scenario, "create-lost-native")
+				skipStart, outbound := true, true
+				create := dto.CreateBoxDTO{Id: target, Image: image, OutboundEnabled: &outbound, SkipStart: &skipStart}
+				if nativeCreate {
+					if _, _, err := c.Create(ctx, create); err != nil {
+						t.Fatal(err)
+					}
+				} else if err := c.ImportBox(ctx, target, fixture.Path); err != nil {
 					t.Fatal(err)
 				}
 				returned, err := c.runtime.GetInfo(ctx, target)
@@ -348,35 +370,43 @@ func TestCheckpointNativeCandidateOwnership(t *testing.T) {
 						t.Fatal(err)
 					}
 					c = open()
-					if scenario == "create-lost-delete" {
+					if strings.HasSuffix(scenario, "-delete") {
 						if err := c.Destroy(ctx, target); err != nil {
 							t.Fatal(err)
 						}
 						for _, id := range []string{backend.id, returned.ID} {
 							if _, err := c.runtime.GetInfo(ctx, id); !sdk.IsNotFound(err) {
-								t.Errorf("lost import escaped destroy: %s", id)
+								t.Errorf("replacement escaped destroy: %s", id)
 							}
 						}
 						return
 					}
-					if err := c.ImportBox(ctx, target, fixture.Path); err != nil {
+					if nativeCreate {
+						if id, _, err := c.Create(ctx, create); err != nil || id != returned.ID {
+							t.Fatalf("cannot reconcile committed create %s: %q %v", returned.ID, id, err)
+						}
+					} else if err := c.ImportBox(ctx, target, fixture.Path); err != nil {
 						t.Fatalf("cannot reconcile committed import: %v", err)
 					}
 					if id, err := c.nativeBoxID(target); err != nil || id != returned.ID {
 						t.Fatalf("replay did not recover the native identity: %q, %v", id, err)
 					}
 				}
-				next := req
-				next.Mode, next.Sequence, next.OperationID = "recover", 2, uuid.NewString()
-				if _, err := c.RestoreCheckpoint(ctx, next, uuid.NewString(), artifacts, store); err != nil {
-					t.Fatal(err)
+				// Only a stopped import can be recovered. SkipStart left a
+				// newly created replacement configured, ready for deletion.
+				if !nativeCreate {
+					next := req
+					next.Mode, next.Sequence, next.OperationID = "recover", 2, uuid.NewString()
+					if _, err := c.RestoreCheckpoint(ctx, next, uuid.NewString(), artifacts, store); err != nil {
+						t.Fatal(err)
+					}
 				}
 				if err := c.Destroy(ctx, target); err != nil {
 					t.Fatal(err)
 				}
 				for _, id := range []string{backend.id, returned.ID} {
 					if _, err := c.runtime.GetInfo(ctx, id); !sdk.IsNotFound(err) {
-						t.Errorf("return import orphaned disk %s: %v", id, err)
+						t.Errorf("replacement orphaned disk %s: %v", id, err)
 					}
 				}
 				return

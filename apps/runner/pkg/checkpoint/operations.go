@@ -201,7 +201,7 @@ func (l *TargetLease) NativeTargets() ([]string, error) {
 		if record.PublishedID != "" {
 			ids = append(ids, record.PublishedID)
 		}
-		if record.PredecessorID != "" {
+		if record.PredecessorID != "" && record.PredecessorID != record.PublishedID {
 			ids = append(ids, record.PredecessorID)
 		}
 	}
@@ -211,7 +211,7 @@ func (l *TargetLease) NativeTargets() ([]string, error) {
 	return ids, nil
 }
 
-// ReturnKey separates an ordinary re-import from the checkpoint it supersedes.
+// ReturnKey separates a replacement create or import from the checkpoint it supersedes.
 func (l *TargetLease) ReturnKey() (string, error) {
 	record, err := l.read()
 	if err != nil || record == nil || record.Request.OperationID == "" {
