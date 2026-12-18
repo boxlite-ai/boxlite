@@ -475,6 +475,7 @@ async def test_named_secret_cloud(rt, image, e2e_auth):
             "POST", foreign_path, with_bounded_lifetime(foreign_spec)
         )
         expect_status(status, 404, "foreign organization referencing the secret")
+        require(shared_value not in json.dumps(error), "foreign create exposed secret material")
         require(
             (error or {}).get("message") == "Secret not found",
             "foreign create did not reject the secret name",
@@ -499,6 +500,9 @@ async def test_named_secret_cloud(rt, image, e2e_auth):
         }
         spec_a = {"image": image, "auto_resume": False, "secrets": [inline, ref]}
         a = await create_cloud_box(rt, cleanup, owner_request, boxes_path, spec_a)
+        for suffix in ("", "/usage"):
+            status, _ = await asyncio.to_thread(foreign_request, "GET", f"{foreign_path}/{a.id}{suffix}")
+            expect_status(status, 404, "foreign organization reading owner Box" + suffix)
         await verify_environment(a, mixed_placeholders, originals)
         await inline_probe(a, expected=204, operation="inline secret")
         await guest_request(

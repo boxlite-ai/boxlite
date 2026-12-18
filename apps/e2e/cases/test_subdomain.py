@@ -3,6 +3,7 @@
 import asyncio
 import fcntl
 import hashlib
+import json
 import os
 import re
 import tempfile
@@ -16,7 +17,7 @@ import pytest
 from domain_client import CLIENTS, DomainClient
 from e2e_auth import auth_context
 from network_fixtures import PORT, prepare, service_box
-from preview import PreviewURL, Reply, require
+from preview import PreviewURL, Reply, api, require
 
 import boxlite
 
@@ -178,6 +179,34 @@ async def test_subdomain_clients(subdomain_hostname, rt, image, tmp_path, sdk):
         await client.call("unbind", hostname)
         await assert_list(client, hostname, box.id, None, quota)
         await expect_http(first.uri(), 200, marker)
+
+
+async def test_claim_domain_rejects_oversized_label(e2e_auth):
+    response = await api(e2e_auth, "POST", "domains", {"name": "a" * 64})
+    assert response.status == 400
+    assert json.loads(response.body)["code"] == "invalid_argument"
+
+
+async def test_reclaim_preserves_bound_domain(subdomain_hostname, rt, image, e2e_auth):
+    hostname = subdomain_hostname
+    async with domain_box(rt, image, hostname) as (box, marker):
+        await prepare(box)
+        await rt.domains.bind(hostname, boxlite.DomainTarget(type="box", box=box.id, port=PORT))
+        listing = await api(e2e_auth, "GET", "domains")
+        assert listing.status == 200
+        before = json.loads(listing.body)
+        # Claim has no release endpoint. Only reuse the known, held platform name.
+        label, suffix = hostname.split(".", 1)
+        assert suffix == before["domain_suffix"]
+        held = next(item for item in before["domains"] if item["hostname"] == hostname)
+        assert held["target"] == {"type": "box", "box": box.id, "port": PORT}
+        claim = await api(e2e_auth, "POST", "domains", {"name": label})
+        assert claim.status == 201
+        assert json.loads(claim.body)["target"] == held["target"]
+        current, allowance = await held_domain(rt, hostname)
+        assert allowance.used == before["used"]
+        assert current.target.box == box.id
+        await expect_http(current.url, 200, marker, retry=(502, 503))
 
 
 async def test_subdomain_binding_does_not_publish_a_port(subdomain_hostname, rt, image):
