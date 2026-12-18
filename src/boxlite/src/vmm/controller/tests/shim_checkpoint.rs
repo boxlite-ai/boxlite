@@ -1,4 +1,5 @@
 use super::*;
+use crate::vmm::VmmError;
 
 fn make_test_spec(checkpoint_restore: Option<PathBuf>, rootfs_path: PathBuf) -> InstanceSpec {
     use crate::jailer::SecurityOptions;
@@ -204,13 +205,9 @@ fn vm_contract_capabilities_describe_wired_operations() {
         krun.builtin_kernel && krun.shared_rootfs && krun.disk_rootfs && krun.online_disk_snapshot
     );
     assert!(!krun.clock_sync && !krun.disk_resize && !krun.hot_mounts);
-    assert!(
-        !native.builtin_kernel
-            && !native.shared_rootfs
-            && !native.nested_virtualization
-            && !native.online_disk_snapshot
-    );
+    assert!(!native.builtin_kernel && !native.shared_rootfs && !native.online_disk_snapshot);
     let supported = cfg!(all(target_os = "linux", target_arch = "x86_64"));
+    assert_eq!(native.nested_virtualization, supported);
     assert_eq!(native.disk_rootfs, supported);
     assert_eq!(native.clock_sync, supported);
     assert_eq!(native.disk_resize, supported);
@@ -231,4 +228,66 @@ fn vm_contract_capabilities_describe_wired_operations() {
         VmHandle::engine_capabilities(VmmKind::Firecracker),
         EngineCapabilities::default()
     );
+}
+
+#[test]
+fn vm_contract_validate_boot_resources_and_reservations() {
+    let mut spec = make_test_spec(None, "rootfs".into());
+    for (cpus, memory) in [(Some(0), None), (None, Some(0))] {
+        spec.cpus = cpus;
+        spec.memory_mib = memory;
+        assert!(matches!(
+            spec.validate_capabilities(),
+            Err(VmmError::Runtime(BoxliteError::InvalidArgument(_)))
+        ));
+    }
+    spec.cpus = None;
+    spec.memory_mib = None;
+    spec.validate_capabilities().unwrap();
+    spec.hotplug_mib = 512;
+    assert!(matches!(
+        spec.validate_capabilities(),
+        Err(VmmError::Unsupported(_))
+    ));
+    spec.hotplug_mib = 0;
+    spec.checkpoint_restore = Some("saved".into());
+    assert!(matches!(
+        spec.validate_capabilities(),
+        Err(VmmError::Unsupported(_))
+    ));
+}
+
+#[test]
+fn vm_contract_boot_layout_and_nested_cold_start() {
+    let mut spec = make_test_spec(None, "rootfs".into());
+    let supported = cfg!(all(target_os = "linux", target_arch = "x86_64"));
+    let native = VmHandle::engine_capabilities(VmmKind::Native);
+    let krun = VmHandle::engine_capabilities(VmmKind::Libkrun);
+    assert_eq!(native.aggregate_mounts, supported);
+    assert_eq!(native.persisted_mounts, supported);
+    assert!(!krun.aggregate_mounts && !krun.persisted_mounts);
+    spec.engine = VmmKind::Native;
+    spec.nested_virtualization = true;
+    if supported {
+        spec.validate_capabilities().unwrap();
+    } else {
+        assert!(matches!(
+            spec.validate_capabilities(),
+            Err(VmmError::Unsupported(_))
+        ));
+    }
+    spec.checkpoint_restore = Some("saved".into());
+    assert!(matches!(
+        spec.validate_capabilities(),
+        Err(VmmError::Unsupported(_))
+    ));
+    spec.checkpoint_restore = None;
+    spec.nested_virtualization = false;
+    spec.guest_rootfs.strategy = crate::rootfs::guest::Strategy::Direct;
+    assert!(matches!(
+        spec.validate_capabilities(),
+        Err(VmmError::Unsupported(_))
+    ));
+    spec.engine = VmmKind::Libkrun;
+    spec.validate_capabilities().unwrap();
 }

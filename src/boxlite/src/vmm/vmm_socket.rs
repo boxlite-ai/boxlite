@@ -68,8 +68,7 @@ const MOUNT_PATH: &str = "/v1/mount-control";
 #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
 pub(super) const MAX_MOUNT_BODY: usize = 64 * 1024;
 const HTTP_BUFFER: usize = 8192;
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-const CLIENT_TIMEOUT: Duration = Duration::from_secs(15);
+pub(super) const CLIENT_TIMEOUT: Duration = Duration::from_secs(15);
 #[cfg(any(
     test,
     feature = "krun",
@@ -115,6 +114,7 @@ pub(crate) enum VmCommand {
     Pause,
     Save,
     Resume,
+    Stop,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -123,6 +123,7 @@ enum VmCommandOp {
     Pause,
     Save,
     Resume,
+    Stop,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -137,6 +138,7 @@ impl From<VmCommandWire> for VmCommand {
             VmCommandOp::Pause => Self::Pause,
             VmCommandOp::Save => Self::Save,
             VmCommandOp::Resume => Self::Resume,
+            VmCommandOp::Stop => Self::Stop,
         }
     }
 }
@@ -147,6 +149,7 @@ impl From<VmCommand> for VmCommandWire {
             VmCommand::Pause => VmCommandOp::Pause,
             VmCommand::Save => VmCommandOp::Save,
             VmCommand::Resume => VmCommandOp::Resume,
+            VmCommand::Stop => VmCommandOp::Stop,
         };
         Self { op }
     }
@@ -158,6 +161,7 @@ pub(crate) enum VmReply {
     Paused,
     Saved,
     Resumed,
+    StopRequested,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -166,6 +170,7 @@ enum VmReplyStatus {
     Paused,
     Saved,
     Resumed,
+    StopRequested,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -180,6 +185,7 @@ impl From<VmReplyWire> for VmReply {
             VmReplyStatus::Paused => Self::Paused,
             VmReplyStatus::Saved => Self::Saved,
             VmReplyStatus::Resumed => Self::Resumed,
+            VmReplyStatus::StopRequested => Self::StopRequested,
         }
     }
 }
@@ -190,6 +196,7 @@ impl From<VmReply> for VmReplyWire {
             VmReply::Paused => VmReplyStatus::Paused,
             VmReply::Saved => VmReplyStatus::Saved,
             VmReply::Resumed => VmReplyStatus::Resumed,
+            VmReply::StopRequested => VmReplyStatus::StopRequested,
         };
         Self { status }
     }
@@ -268,8 +275,32 @@ pub(crate) enum ControlError {
     feature = "krun",
     all(feature = "native", target_os = "linux", target_arch = "x86_64")
 ))]
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "opt-in engine path pending shim adoption")
+)]
+pub(super) mod dispatch;
+
+#[cfg(any(
+    test,
+    feature = "krun",
+    all(feature = "native", target_os = "linux", target_arch = "x86_64")
+))]
 pub(crate) fn serve(
     path: &Path,
+    handle: impl FnMut(ControlOp, Option<File>) -> ControlResponse + Send + 'static,
+) -> io::Result<()> {
+    serve_until(path, std::future::pending::<()>(), handle)
+}
+
+#[cfg(any(
+    test,
+    feature = "krun",
+    all(feature = "native", target_os = "linux", target_arch = "x86_64")
+))]
+fn serve_until(
+    path: &Path,
+    mut closed: impl Future + Unpin + Send + 'static,
     handle: impl FnMut(ControlOp, Option<File>) -> ControlResponse + Send + 'static,
 ) -> io::Result<()> {
     if std::fs::symlink_metadata(path).is_ok() {
@@ -279,33 +310,34 @@ pub(crate) fn serve(
     #[cfg(target_os = "macos")]
     transport::suppress_sigpipe(&listener)?;
     restrict_to_owner(path)?;
+    listener.set_nonblocking(true)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .enable_time()
+        .build()?;
+    let listener = {
+        let _guard = runtime.enter();
+        tokio::net::UnixListener::from_std(listener)?
+    };
     // SAFETY: `geteuid` has no preconditions.
     let owner = unsafe { libc::geteuid() };
-    let (ready, started) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .name("vmm-control".into())
         .spawn(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_io()
-                .enable_time()
-                .build();
-            match runtime {
-                Ok(runtime) => {
-                    let _ = ready.send(Ok(()));
-                    serve_connections(
-                        &runtime,
-                        listener.incoming(),
-                        owner,
-                        handle,
-                        std::thread::sleep,
-                    );
-                }
-                Err(error) => {
-                    let _ = ready.send(Err(error));
-                }
-            }
+            let incoming = std::iter::from_fn(|| {
+                runtime.block_on(async {
+                    tokio::select! {
+                        biased;
+                        _ = &mut closed => None,
+                        result = listener.accept() => {
+                            Some(result.and_then(|(stream, _)| stream.into_std()))
+                        }
+                    }
+                })
+            });
+            serve_connections(&runtime, incoming, owner, handle, std::thread::sleep);
         })?;
-    started.recv().map_err(io::Error::other)?
+    Ok(())
 }
 
 #[cfg(any(
@@ -717,6 +749,26 @@ pub(crate) fn exchange(
     directory: Option<&File>,
     timeout: Duration,
 ) -> io::Result<ControlResponse> {
+    exchange_checked(path, op, directory, timeout, None)
+}
+
+pub(super) fn exchange_for_run(
+    identity: &super::VmIdentity,
+    op: ControlOp,
+    directory: Option<&File>,
+    timeout: Duration,
+) -> io::Result<ControlResponse> {
+    let path = identity.layout.sockets().vmm_sock();
+    exchange_checked(&path, op, directory, timeout, Some(identity))
+}
+
+fn exchange_checked(
+    path: &Path,
+    op: ControlOp,
+    directory: Option<&File>,
+    timeout: Duration,
+    identity: Option<&super::VmIdentity>,
+) -> io::Result<ControlResponse> {
     let deadline = std::time::Instant::now() + timeout;
     let (route, body, max_body) = match op {
         ControlOp::ResizeDisk { block_id, bytes } => (
@@ -732,7 +784,7 @@ pub(crate) fn exchange(
         #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
         op => (MOUNT_PATH, serde_json::to_vec(&op)?, MAX_MOUNT_BODY),
     };
-    exchange_blocking_http(path, route, body, max_body, directory, deadline)
+    exchange_blocking_http(path, route, body, max_body, directory, deadline, identity)
 }
 
 fn exchange_blocking_http(
@@ -742,6 +794,7 @@ fn exchange_blocking_http(
     max_body: usize,
     directory: Option<&File>,
     deadline: std::time::Instant,
+    identity: Option<&super::VmIdentity>,
 ) -> io::Result<ControlResponse> {
     // Linux nonblocking connect fails immediately on a full listener backlog.
     #[cfg(target_os = "linux")]
@@ -755,6 +808,11 @@ fn exchange_blocking_http(
         tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), async {
             #[cfg(not(target_os = "linux"))]
             let stream = tokio::net::UnixStream::connect(path).await?.into_std()?;
+            // A replacement shim may bind the same path after the first check.
+            // Once connected, rebinding cannot redirect this stream.
+            if let Some(identity) = identity {
+                identity.verify().map_err(io::Error::other)?;
+            }
             #[cfg(target_os = "macos")]
             transport::suppress_sigpipe(&stream)?;
             transport::prepare_stream(&stream)?;

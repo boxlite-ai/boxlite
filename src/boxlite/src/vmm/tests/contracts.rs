@@ -231,8 +231,11 @@ async fn vm_contract_start_and_reconnect() {
     let timeout = Duration::from_millis(10);
     assert!(tokio::time::timeout(timeout, vm.wait_exit()).await.is_err());
     assert!(crate::util::is_process_alive(vm.pid()));
-    unsupported(vm.pause(timeout).await);
-    unsupported(vm.resume().await);
+    assert!(matches!(
+        vm.pause(timeout).await,
+        Err(VmmError::Unavailable(_))
+    ));
+    assert!(matches!(vm.resume().await, Err(VmmError::Unavailable(_))));
     unsupported(vm.set_memory_target_mib(1024, timeout).await);
     unsupported(vm.memory_status(timeout).await);
     unsupported(vm.set_vcpu_count(2, timeout).await);
@@ -283,96 +286,35 @@ async fn check_reconnected_stop(natural_exit: bool) {
     layout.cleanup().unwrap();
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[tokio::test]
-async fn vm_contract_device_roundtrip() {
-    use crate::vmm::vmm_socket::{ControlError, ControlOp, ControlReply, serve};
+async fn synchronous_stop_reaches_control_before_reaping_the_launcher() {
+    use crate::vmm::vmm_socket::dispatch::serve_control;
+
     let (_dir, id, layout) = test_layout();
-    let process = PidRecord::current();
+    let mut child = std::process::Command::new("cat")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let process = PidRecord {
+        pid: child.id(),
+        start_time: crate::util::process_start_time(child.id()),
+    };
     let vm = reconnect_process(id, &layout, VmmKind::Native, process).await;
-    let timeout = Duration::from_secs(5);
-    assert!(matches!(
-        vm.resize_disk(4096, timeout).await,
-        Err(VmmError::Unavailable(_))
-    ));
-    #[cfg(feature = "native")]
-    assert!(matches!(
-        vm.list_mounts().await,
-        Err(VmmError::Unavailable(_))
-    ));
-    let path = layout.sockets().vmm_sock();
-    #[cfg(feature = "native")]
-    let mut stored: Option<ControlMount> = None;
-    serve(&path, move |op, _directory| match op {
-        ControlOp::ResizeDisk { bytes: 16384, .. } => Err(ControlError::Unsupported("test".into())),
-        ControlOp::ResizeDisk { block_id, .. } if block_id == "vda" => {
-            Ok(ControlReply::DiskSize(4096))
-        }
-        #[cfg(feature = "native")]
-        ControlOp::RegisterMount {
-            source,
-            target,
-            read_only,
-            request_id,
-        } if request_id == [7; 16] && _directory.unwrap().metadata().unwrap().is_dir() => {
-            let mount = ControlMount {
-                source,
-                target,
-                read_only,
-                export: "export".into(),
-            };
-            stored = Some(mount.clone());
-            Ok(ControlReply::MountRegistered(mount))
-        }
-        #[cfg(feature = "native")]
-        ControlOp::FindRegisteredMount { request_id } if request_id == [7; 16] => {
-            Ok(ControlReply::RegisteredMount(stored.clone()))
-        }
-        #[cfg(feature = "native")]
-        ControlOp::FindRegisteredMount { .. } => Err(ControlError::Mount(libc::ENOENT)),
-        #[cfg(feature = "native")]
-        ControlOp::ListMounts => Ok(ControlReply::Mounts(stored.clone().into_iter().collect())),
-        #[cfg(feature = "native")]
-        ControlOp::RemoveMount { export } if export == "export" => {
-            stored = None;
-            Ok(ControlReply::MountUpdated)
-        }
-        _ => Err(ControlError::Failed("unexpected request".into())),
+    let (tx, rx) = mpsc::channel();
+    let control = Arc::new(Stop(tx));
+    let listener = serve_control(&layout.sockets().vmm_sock(), VmmKind::Native, move || {
+        Some(control.clone())
     })
     .unwrap();
-    assert!(matches!(
-        vm.resize_disk(4096, Duration::MAX).await,
-        Err(VmmError::Runtime(
-            boxlite_shared::BoxliteError::InvalidArgument(_)
-        ))
-    ));
-    assert_eq!(vm.resize_disk(4096, timeout).await.unwrap(), 4096);
-    assert_eq!(vm.resize_disk(8192, timeout).await.unwrap(), 4096);
-    unsupported(vm.resize_disk(16384, timeout).await);
-    #[cfg(feature = "native")]
-    {
-        let mount = vm
-            .register_mount(registration(), File::open(_dir.path()).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(mount.source, "/host");
-        assert_eq!(mount.target, "/guest");
-        assert!(mount.read_only);
-        assert_eq!(
-            vm.find_registered_mount([7; 16]).await.unwrap(),
-            Some(mount.clone())
-        );
-        assert_eq!(vm.list_mounts().await.unwrap(), vec![mount]);
-        assert!(
-            matches!(vm.find_registered_mount([9;16]).await, Err(VmmError::Io(err)) if err.raw_os_error()==Some(libc::ENOENT))
-        );
-        vm.remove_mount("export").await.unwrap();
-        assert_eq!(vm.find_registered_mount([7; 16]).await.unwrap(), None);
-    }
-    #[cfg(not(feature = "native"))]
-    unsupported(vm.list_mounts().await);
+    vm.stop_with_timeout(Duration::from_secs(2)).unwrap();
+    rx.try_recv().unwrap();
+    assert_eq!(child.wait().unwrap_err().raw_os_error(), Some(libc::ECHILD));
+    drop(listener);
     layout.cleanup().unwrap();
 }
+
+#[path = "dispatch.rs"]
+mod dispatch;
 
 #[tokio::test]
 async fn vm_contract_handler_adapter_stops_the_recorded_run_synchronously() {

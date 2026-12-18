@@ -10,7 +10,7 @@ use crate::{
     BoxID,
     runtime::layout::{BoxFilesystemLayout, FilesystemLayout},
     util::{PidFileReader, PidRecord, ProcessMonitor},
-    vmm::{InstanceSpec, VmHandle, VmIdentity, VmmError, VmmKind, VmmResult},
+    vmm::{InstanceSpec, VmHandle, VmIdentity, VmmKind, VmmResult},
 };
 
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
@@ -419,24 +419,10 @@ fn collect_extra_ro_paths(config: &InstanceSpec) -> Vec<PathBuf> {
 impl VmHandle {
     /// A successful spawn does not imply guest readiness.
     pub async fn start(ctx: &ShimController, spec: InstanceSpec) -> VmmResult<Self> {
-        if spec.box_id != ctx.box_id.as_str()
-            || spec.engine != ctx.engine_type
-            || spec.cpus == Some(0)
-            || spec.memory_mib == Some(0)
-        {
-            return Err(BoxliteError::InvalidArgument(
-                "invalid instance identity or resources".into(),
-            )
-            .into());
+        if spec.box_id != ctx.box_id.as_str() || spec.engine != ctx.engine_type {
+            return Err(BoxliteError::InvalidArgument("invalid instance identity".into()).into());
         }
-        if spec.hotplug_mib != 0
-            || spec.checkpoint_restore.is_some()
-            || spec.engine == VmmKind::Firecracker
-            || (spec.engine == VmmKind::Native
-                && !cfg!(all(target_os = "linux", target_arch = "x86_64")))
-        {
-            return Err(VmmError::Unsupported("instance configuration"));
-        }
+        spec.validate_capabilities()?;
         let mut handler = ctx.spawn(&spec).await?;
         let pid = handler.pid();
         let identity = VmIdentity {

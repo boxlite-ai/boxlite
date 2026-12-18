@@ -26,7 +26,6 @@ pub trait VmmHandler: Send {
 
     /// Stop the VM.
     fn stop(&mut self) -> BoxliteResult<()>;
-
     /// Capture VM memory for a full checkpoint in the destination directory.
     fn capture_memory_checkpoint(&self, _dest_dir: &std::path::Path) -> BoxliteResult<()> {
         Err(BoxliteError::Unsupported(
