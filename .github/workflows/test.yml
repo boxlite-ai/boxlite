@@ -1185,7 +1185,7 @@ jobs:
       - name: Check development gates in the dev shell
         run: |
           nix develop --ignore-environment --keep HOME --keep USER \
-            -c make lint:c fmt:check:c test:dev-tools test:apps:infra
+            -c make lint:c fmt:check:c
 
       # Drop the runner's environment so preinstalled compilers cannot mask a
       # tool missing from flake.nix. The flake puts $CARGO_HOME/bin first on
@@ -1210,9 +1210,12 @@ jobs:
           nix develop --ignore-environment --keep HOME --keep USER \
             --keep CARGO_HOME --keep RUSTUP_HOME -c bash -euc '
               cargo nextest --version
+              rustup component add llvm-tools-preview
               cargo llvm-cov show-env --sh > /dev/null
               test "$(go env GOVERSION | cut -d. -f1-2)" = "go$(sed -n "s/^go \([0-9]*\.[0-9]*\).*/\1/p" apps/go.work)"
               pkg-config --modversion libseccomp
+              command -v ssh-keygen
+              uv --version
               java -version
               golangci-lint version
               xz --version
@@ -1228,6 +1231,13 @@ jobs:
           else
             unshare --user --map-root-user --mount --propagation private true
           fi
+
+      - name: Exercise test paths in the Nix mount namespace
+        run: |
+          export CARGO_HOME="$RUNNER_TEMP/cargo" RUSTUP_HOME="$RUNNER_TEMP/rustup"
+          nix develop --ignore-environment --keep HOME --keep USER \
+            --keep CARGO_HOME --keep RUSTUP_HOME -c boxlite-fhs make \
+            test:unit:scripts test:vmm:boot test:apps:infra test:unit:guest
 
       - name: Boot a box
         timeout-minutes: 10

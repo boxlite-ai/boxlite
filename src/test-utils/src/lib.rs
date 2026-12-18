@@ -17,8 +17,6 @@
 //! - [`home::PerTestBoxHome::isolated()`]: Per-test home without cache (for non-VM tests).
 //! - [`test_registries()`]: The local registry, so box starts never reach the internet.
 
-use std::path::PathBuf;
-
 pub mod assertions;
 pub mod box_test;
 pub mod cache;
@@ -33,10 +31,6 @@ pub const TEST_SHUTDOWN_TIMEOUT: i32 = 10;
 
 /// Images to pre-pull during cache warm-up.
 pub const TEST_IMAGES: &[&str] = &["alpine:latest", "python:alpine"];
-
-/// The static executable that `build.rs` compiles for tests that run inside
-/// bwrap. The file exists on Linux only.
-pub const JAILER_PROBE: &str = env!("BOXLITE_TEST_JAILER_PROBE");
 
 /// Docker Hub mirrors and `docker.io` itself: on a miss, the local registry
 /// records whichever answers first.
@@ -63,23 +57,4 @@ pub fn test_registries() -> Vec<boxlite::ImageRegistry> {
         Ok("local") | Err(_) => vec![registry::local_registry().search_registry()],
         Ok(other) => panic!("{REGISTRIES_MODE}={other}: expected local or upstream"),
     }
-}
-
-/// Resolves `command` through `PATH` for tests that need the executable's file
-/// path, because the code under test runs `execve` on it.
-///
-/// Panics when no executable of that name is on `PATH`.
-pub fn command_path(command: &str) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
-
-    std::env::var_os("PATH")
-        .as_deref()
-        .into_iter()
-        .flat_map(std::env::split_paths)
-        .map(|directory| directory.join(command))
-        .find(|path| {
-            path.metadata()
-                .is_ok_and(|metadata| (metadata.permissions().mode() & 0o111) != 0)
-        })
-        .unwrap_or_else(|| panic!("the test runner needs `{command}` on PATH"))
 }

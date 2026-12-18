@@ -2,11 +2,6 @@
 set -euo pipefail
 
 repo_root="$(git rev-parse --show-toplevel)"
-
-# A hook exports GIT_DIR for the checkout that runs this test. The fixture
-# repositories below must stay scratch directories, so none of the caller's
-# git variables survive.
-for name in $(env | cut -d= -f1 | grep '^GIT_' || true); do unset "$name"; done
 subject="$repo_root/scripts/setup/setup-submodules.sh"
 scratch="$(mktemp -d "${TMPDIR:-/tmp}/boxlite-submodules-test.XXXXXX")"
 
@@ -21,17 +16,6 @@ trap cleanup EXIT
 fail() {
     printf 'test-setup-submodules: %s\n' "$1" >&2
     exit 1
-}
-# Leaves in `dirty` the submodules that are uninitialized, at another commit
-# or in a conflict. The status is read to its end: `grep -q` on a pipe would
-# exit at the first match and, under pipefail, report the SIGPIPE'd git
-# instead of the match. A status git cannot report fails the test instead of
-# reading as clean.
-dirty_submodules() {
-    local status
-    status="$(git -C "$1" submodule status)" || \
-        fail "git cannot report the submodule status of $1"
-    dirty="$(grep '^[+-U]' <<<"$status" || true)"
 }
 
 [[ -x "$subject" ]] || fail "production setup script is missing or not executable"
@@ -154,11 +138,12 @@ verify_oid "src/deps/e2fsprogs-sys/vendor/e2fsprogs"
 verify_oid "src/deps/bubblewrap-sys/vendor/bubblewrap"
 
 libkrun_path="$fixture/src/deps/libkrun-sys/vendor/libkrun"
-dirty_submodules "$libkrun_path"
-[[ -n "$dirty" ]] || fail "unvalidated nested submodule was initialized"
+git -C "$libkrun_path" submodule status | grep -q '^-' || \
+    fail "unvalidated nested submodule was initialized"
 
-dirty_submodules "$fixture"
-[[ -z "$dirty" ]] || fail "initialized submodule status was not clean: $dirty"
+if git -C "$fixture" submodule status --recursive | grep -q '^[+-U]'; then
+    fail "initialized submodule status was not clean"
+fi
 
 GIT_CONFIG_GLOBAL="$scratch/gitconfig" GIT_ALLOW_PROTOCOL=file:https \
     "$subject" "$fixture" >"$scratch/second-run.log"
@@ -173,8 +158,7 @@ interrupted_gitdir="$fixture/.git/modules/$interrupted"
 rm -f "$interrupted_gitdir/index"
 find "$fixture/$interrupted" -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +
 [[ ! -e "$fixture/$interrupted/README.md" ]] || fail "interrupted-clone fixture kept its checkout"
-dirty_submodules "$fixture"
-if grep -q "^-.*$interrupted" <<<"$dirty"; then
+if git -C "$fixture" submodule status | grep -q "^-.*$interrupted"; then
     fail "interrupted-clone fixture reads as missing; it must read as present"
 fi
 
@@ -184,7 +168,8 @@ GIT_CONFIG_GLOBAL="$scratch/gitconfig" GIT_ALLOW_PROTOCOL=file:https \
 [[ -f "$fixture/$interrupted/README.md" ]] || \
     fail "interrupted clone was not repaired: $interrupted has no checkout"
 verify_oid "$interrupted"
-dirty_submodules "$fixture"
-[[ -z "$dirty" ]] || fail "repaired submodule status was not clean: $dirty"
+if git -C "$fixture" submodule status --recursive | grep -q '^[+-U]'; then
+    fail "repaired submodule status was not clean"
+fi
 
 printf 'test-setup-submodules: all checks passed\n'

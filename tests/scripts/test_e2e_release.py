@@ -67,9 +67,7 @@ class ReleaseInstallTest(unittest.TestCase):
         self.log = Path(scratch.name) / "calls.jsonl"
         self.github_path = Path(scratch.name) / "github-path"
         self.env = {
-            # make's default CC names the cc stub; an inherited CC (the Nix dev shell
-            # exports gcc) would compile the placeholder SDK with a real compiler.
-            **{key: value for key, value in os.environ.items() if key != "CC"},
+            **os.environ,
             "PATH": str(tools) + os.pathsep + os.environ["PATH"],
             "ASSETS": str(self.assets),
             "CALL_LOG": str(self.log),

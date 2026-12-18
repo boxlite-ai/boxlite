@@ -25,10 +25,73 @@
         done
         ln -s ${muslCC}/bin/x86_64-unknown-linux-musl-gcc $out/bin/musl-gcc
       '';
+      # Nixpkgs Make searches PATH for sh. Some fixtures deliberately expose
+      # only bash, relying on GNU Make's upstream /bin/sh default.
+      testMake = pkgs.writeShellScriptBin "make" ''
+        if ! command -v sh >/dev/null; then
+          set -- SHELL=/bin/sh "$@"
+        fi
+        exec ${pkgs.gnumake}/bin/make "$@"
+      '';
+      # Fixtures reset PATH to /usr/bin:/bin. The nested jailer mounts these
+      # directories without /nix/store, so its shell and applets must be local.
+      testBin = pkgs.runCommand "boxlite-test-bin" { } ''
+        mkdir -p "$out"
+        for pkg in ${pkgs.lib.concatStringsSep " " (with pkgs; [
+          bash coreutils diffutils findutils gawk gnugrep gnused jq openssh testMake
+        ])}; do
+          ln -s "$pkg"/bin/* "$out/"
+        done
+        ln -s ${pkgs.util-linux}/bin/flock "$out/"
+        cp ${pkgs.pkgsStatic.busybox}/bin/busybox "$out/"
+        for tool in sh cat touch true; do
+          ln -sf busybox "$out/$tool"
+        done
+      '';
+      # Bind only the fixture paths. Rebinding / with bwrap adds nosuid, which
+      # prevents a nested user namespace from remounting a bind read-only.
+      mountTestTools = pkgs.writeShellScript "boxlite-mount-tools" ''
+        set -eu
+        scratch=$1
+        shift
+        mount -n --bind -o ro ${testBin} /usr/bin
+        if [[ ! /bin -ef /usr/bin ]]; then
+          mount -n --bind -o ro ${testBin} /bin
+        fi
+        # Bash can read the NixOS bashrc on Node's socket-backed stdin and
+        # overwrite a fixture's restricted PATH.
+        if [[ -f /etc/bashrc ]]; then
+          mount -n --bind -o ro ${pkgs.emptyFile} /etc/bashrc
+        fi
+        # Make libc and direct passwd readers see the same login account.
+        if [[ -S /run/nscd/socket ]]; then
+          mount -n --bind -o ro ${pkgs.emptyDirectory} /run/nscd
+        fi
+        mount -n --bind -o ro "$scratch/passwd" /etc/passwd
+        exec setpriv --bounding-set=-all --inh-caps=-all --ambient-caps=-all -- "$@"
+      '';
+      testEnv = pkgs.writeShellScriptBin "boxlite-fhs" ''
+        set -eu
+        scratch=$(mktemp -d)
+        trap 'rm -rf -- "$scratch"' EXIT
+        mkdir "$scratch/tmp"
+        # Guest SSH tests start a login shell. Avoid personal startup scripts
+        # without changing HOME for Cargo and other build tools.
+        awk -F: -v OFS=: -v uid="$UID" '
+          $3 == uid { $6 = "${pkgs.emptyDirectory}"; $7 = "/bin/bash" }
+          { print }
+        ' /etc/passwd > "$scratch/passwd"
+        # Let Make use cc from PATH, including a fixture's own compiler.
+        unset CC
+        export PATH="${testMake}/bin:$PATH" TMPDIR="$scratch/tmp"
+        unshare --user --map-current-user --mount --propagation private --keep-caps \
+          ${mountTestTools} "$scratch" "$@"
+      '';
     in
     {
       devShells.x86_64-linux.default = pkgs.mkShell {
         packages = with pkgs; [
+          testEnv bash openssh uv
           rustup gcc gnumake git curl wget file pkg-config patchelf
           cargo-nextest cargo-llvm-cov
           openssl gperf

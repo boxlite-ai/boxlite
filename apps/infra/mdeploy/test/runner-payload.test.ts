@@ -16,9 +16,9 @@
 
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { accessSync, chmodSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { delimiter, dirname, join, resolve } from 'node:path'
+import { dirname, join } from 'node:path'
 import test from 'node:test'
 import {
   renderHostConvergence,
@@ -31,24 +31,6 @@ import { renderDataDiskMount } from '../stack/providers/gcp/runners.ts'
 import { verifyAgainstManifest } from '../stack/runner-binary.ts'
 
 const TARBALL = 'boxlite-runner-v0.10.0-linux-amd64.tar.gz'
-
-/** Expose only the caller's required system tools, keeping fixture commands isolated. */
-const linkSystemTools = (bin: string, ...names: string[]) => {
-  for (const name of names) {
-    const executable = (process.env.PATH ?? '').split(delimiter)
-      .map((directory) => resolve(directory, name))
-      .find((candidate) => {
-        try {
-          accessSync(candidate, constants.X_OK)
-          return true
-        } catch {
-          return false
-        }
-      })
-    assert.ok(executable, `required fixture utility is not on PATH: ${name}`)
-    symlinkSync(executable, join(bin, name))
-  }
-}
 
 /** One bash fragment, run with `set -euo pipefail` as the payload runs it. */
 const bash = (script: string): { code: number; out: string } => {
@@ -388,12 +370,11 @@ const converge = ({
   const binDir = join(work, 'bin')
   if (!existsSync(binDir)) {
     mkdirSync(binDir)
-    linkSystemTools(binDir, 'awk', 'base64', 'bash', 'cat', 'cp', 'grep', 'mv', 'rm', 'sh')
     const systemctl = join(binDir, 'systemctl')
     // `is-enabled` answers yes; `restart` records that it was asked.
     writeFileSync(
       systemctl,
-      [`#!${join(binDir, 'sh')}`, 'if [ "$1" = restart ]; then echo restart >> "$RESTARTS"; fi', 'exit 0', ''].join('\n'),
+      ['#!/bin/sh', 'if [ "$1" = restart ]; then echo restart >> "$RESTARTS"; fi', 'exit 0', ''].join('\n'),
     )
     chmodSync(systemctl, 0o755)
   }
@@ -408,9 +389,7 @@ const converge = ({
   const result = spawnSync('bash', ['-c', enforce], {
     encoding: 'utf8',
     env: {
-      PATH: binDir,
-      // NixOS Bash resets PATH for a top-level shell, bypassing the fixture's isolated tools.
-      SHLVL: '1',
+      PATH: `${binDir}:/usr/bin:/bin`,
       BOXLITE_RUNNER_ENV_FILE: envFile,
       RESTARTS: restarts,
     },
@@ -473,16 +452,13 @@ test('a host pointed at a name this stage no longer serves is rewritten once', (
 /**
  * The GCP data-disk mount, run as the boot script runs it, against files and
  * stub commands: `blkid` answers `probe`, and `mkfs.ext4` and `mount` only
- * record that they were called. Only the required real utilities are linked in.
+ * record that they were called. `cmp`, `awk` and `ls` are the real ones.
  */
 const mountDataDisk = ({ work, probe, device = join(work, 'disk') }: { work: string; probe: number; device?: string }) => {
   const bin = join(work, 'bin')
-  if (!existsSync(bin)) {
-    mkdirSync(bin)
-    linkSystemTools(bin, 'awk', 'bash', 'cmp', 'ls', 'mkdir', 'sh', 'touch')
-  }
+  mkdirSync(bin, { recursive: true })
   const stub = (name: string, body: string) => {
-    writeFileSync(join(bin, name), `#!${join(bin, 'sh')}\n${body}\n`)
+    writeFileSync(join(bin, name), `#!/bin/sh\n${body}\n`)
     chmodSync(join(bin, name), 0o755)
   }
   stub('blkid', 'exit "$PROBE"')
@@ -496,14 +472,7 @@ const mountDataDisk = ({ work, probe, device = join(work, 'disk') }: { work: str
   const calls = join(work, 'calls')
   const result = spawnSync('bash', ['-c', `set -euo pipefail\n${renderDataDiskMount({ device, mountPoint: home, fstab })}`], {
     encoding: 'utf8',
-    env: {
-      PATH: bin,
-      // NixOS Bash resets PATH for a top-level shell, bypassing the fixture's isolated tools.
-      SHLVL: '1',
-      PROBE: String(probe),
-      CALLS: calls,
-      MOUNTED: join(work, 'mounted'),
-    },
+    env: { PATH: `${bin}:/usr/bin:/bin`, PROBE: String(probe), CALLS: calls, MOUNTED: join(work, 'mounted') },
   })
   return {
     code: result.status,

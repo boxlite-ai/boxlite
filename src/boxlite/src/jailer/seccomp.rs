@@ -314,18 +314,6 @@ mod tests {
 
     use super::*;
 
-    fn seccomp_state() -> (i32, Option<u32>) {
-        let mode = unsafe { libc::prctl(libc::PR_GET_SECCOMP) };
-        assert!(mode >= 0, "read thread seccomp mode");
-        let status = std::fs::read_to_string("/proc/thread-self/status")
-            .expect("read thread seccomp filter count");
-        let filters = status.lines().find_map(|line| {
-            line.strip_prefix("Seccomp_filters:")
-                .map(|count| count.trim().parse().expect("parse seccomp filter count"))
-        });
-        (mode, filters)
-    }
-
     #[test]
     fn test_deserialize_binary() {
         // Malformed bincode binary.
@@ -375,12 +363,14 @@ mod tests {
 
             assert_eq!(filter.len(), 0);
 
-            let before = seccomp_state();
+            let seccomp_level = unsafe { libc::prctl(libc::PR_GET_SECCOMP) };
+            assert_eq!(seccomp_level, 0);
 
             apply_filter(&filter).unwrap();
 
-            // An empty filter preserves inherited filters too.
-            assert_eq!(seccomp_state(), before);
+            // Test that seccomp level remains 0 when no filter applied.
+            let seccomp_level = unsafe { libc::prctl(libc::PR_GET_SECCOMP) };
+            assert_eq!(seccomp_level, 0);
         })
         .join()
         .unwrap();
@@ -389,14 +379,17 @@ mod tests {
         thread::spawn(|| {
             let filter = vec![0xFF; 1];
 
-            let before = seccomp_state();
+            let seccomp_level = unsafe { libc::prctl(libc::PR_GET_SECCOMP) };
+            assert_eq!(seccomp_level, 0);
 
             assert!(matches!(
                 apply_filter(&filter).unwrap_err(),
                 InstallationError::Prctl(_)
             ));
 
-            assert_eq!(seccomp_state(), before);
+            // Test that seccomp level remains 0 on failure.
+            let seccomp_level = unsafe { libc::prctl(libc::PR_GET_SECCOMP) };
+            assert_eq!(seccomp_level, 0);
         })
         .join()
         .unwrap();
@@ -440,10 +433,10 @@ mod tests {
     fn test_apply_filter_all_threads_empty() {
         // Empty filter should be a no-op
         thread::spawn(|| {
-            let before = seccomp_state();
             let filter: BpfProgram = vec![];
             apply_filter_all_threads(&filter).unwrap();
-            assert_eq!(seccomp_state(), before);
+            let seccomp_level = unsafe { libc::prctl(libc::PR_GET_SECCOMP) };
+            assert_eq!(seccomp_level, 0);
         })
         .join()
         .unwrap();

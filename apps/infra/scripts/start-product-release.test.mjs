@@ -123,7 +123,7 @@ esac
     writeFileSync(log, '')
     writeFileSync(output, '')
     const env = {
-      PATH: dir + ':' + process.env.PATH, SHLVL: '1', GITHUB_REPOSITORY: repo, MERGE_SHA: sha, VERSION: version,
+      PATH: dir + ':' + process.env.PATH, GITHUB_REPOSITORY: repo, MERGE_SHA: sha, VERSION: version,
       GITHUB_WORKSPACE: fileURLToPath(new URL('../../../', import.meta.url)), GITHUB_OUTPUT: output,
       DRAFT_URL: draftUrl, FAIL_TAG: 'no', FAIL_DRAFT: 'no', FAIL_DISPATCH: 'no', ...overrides,
     }

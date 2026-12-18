@@ -29,32 +29,33 @@ is community-maintained, and is verified on x86_64 NixOS only.
 
 ```bash
 # Initialize this checkout's missing submodules, including new worktrees.
-nix develop -c make setup:submodules
-# Check development and build-script contracts without building a runtime.
-nix develop -c make test:dev-tools
-nix develop -c make cli
-# Install or refresh both hooks for this checkout.
-nix develop -c prek install -t pre-commit -t pre-push
-# Run Git from the shell so hooks inherit its compiler and native libraries.
-nix develop -c git commit
-nix develop -c git push
+nix develop -c boxlite-fhs make setup:submodules
+nix develop -c boxlite-fhs make cli
+nix develop -c boxlite-fhs make test:unit:scripts test:vmm:boot test:apps:infra
+nix develop -c boxlite-fhs make test:unit:guest
+nix develop -c boxlite-fhs make test:unit:rust FILTER=jailer
 ```
 
-Each worktree uses its own `flake.nix`; environment fixes on another branch do
-not change the shell here. Update this checkout before entering its dev shell.
-Host-run tests resolve ordinary commands through `PATH`. When the code under test
-needs the executable's path for `execve`, tests take it from
-`boxlite_test_utils::command_path`. The dev shell supplies `bwrap`. Building the
-tests compiles a static probe on Linux for the sandbox tests, so their assertions
-do not depend on a host shell or dynamic loader in the sandbox. The probe needs
-a static libc; only the `boxlite-test-utils` build script compiles it, so a build
-that uses `boxlite` as a library never does.
+`boxlite-fhs` runs a command in a private mount namespace on Linux hosts that
+allow unprivileged user namespaces. It supplies `/bin` and `/usr/bin` for
+fixtures that use absolute paths or replace `PATH`. Static shell tools also work
+inside the jailer's nested sandbox. Guest SSH tests see an empty login home and
+Bash for the current account in `/etc/passwd`. The wrapper also isolates temporary
+files, masks the system Bash startup file and lets Make resolve `cc` on `PATH`.
+The command retains access to the worktree and host devices, so use it only for
+trusted commands. Jailer tests that assert an initial seccomp mode of zero need
+a parent process without inherited seccomp filters.
+
+For automatic loading with nix-direnv, put `use flake` in a local `.envrc` and
+run `direnv allow` in each trusted worktree. Then omit `nix develop -c` above.
+Keep `boxlite-fhs` for tests that need the mount namespace. To run hooks in
+that environment, use `boxlite-fhs git commit` or `boxlite-fhs git push`.
 
 - `flake.lock` pins nixpkgs (`nixos-26.05`), so every host gets the same gcc,
   musl, glibc, Go, and LLVM. Run `nix flake update` to move the pin. Go is `go_1_25`,
   the minor version that `apps/go.work` and CI use.
 - Rust is not pinned by Nix: rustup follows `rust-toolchain.toml`, as on CI.
-  Coverage uses the matching `llvm-tools-preview` component from that toolchain;
+  Run `rustup component add llvm-tools-preview` before collecting coverage.
   `cargo-nextest` and `cargo-llvm-cov` come from the dev shell.
 - musl comes from `pkgsCross.musl64` as `x86_64-linux-musl-*` and `musl-gcc` on
   `PATH`; static glibc is on `LIBRARY_PATH` only. Adding either as a shell
@@ -78,8 +79,8 @@ that uses `boxlite` as a library never does.
   and activate it before running volume tests; entering the dev shell does not
   change `/etc/fuse.conf` or device permissions.
 - CI checks it: the `nix` job in `.github/workflows/test.yml` checks C lint and
-  formatting, development-tool contracts and infrastructure tests in the clean dev
-  shell, then builds the CLI, checks CI tool discovery and boots a box when build inputs change.
+  formatting, script, boot, infrastructure and guest tests in the clean dev
+  shell. It also builds the CLI, checks CI tools and boots a box when build inputs change.
   A red `nix` job does not block merge yet, but a change to build
   scripts, Make recipes, or `-sys` crates that breaks the shell should fix
   `flake.nix` too. Ubuntu has `/usr/lib`, so CI misses a regression that breaks

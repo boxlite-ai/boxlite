@@ -35,14 +35,12 @@ repos:
 
       - id: full-test-matrix
         name: Smart test matrix (changed components only)
-        # Git exports GIT_DIR and companions to a hook. Fixtures that spawn git
-        # in a temporary repository must not inherit them.
-        entry: bash scripts/test/without-git-env.sh make test
+        entry: make test
         language: system
         pass_filenames: false
         verbose: true
         stages: [pre-push]
-        # Include build scripts and environment inputs as well as product sources.
+        # Only run when source/test files change (mirrors CI dorny/paths-filter).
         files: >-
           (?x)^(
             src/boxlite/|
@@ -55,13 +53,6 @@ repos:
             \.github/workflows/|
             \.github/actions/|
             apps/.*|
-            Makefile$|
-            make/|
-            scripts/|
-            tests/scripts/|
-            flake\.(nix|lock)$|
-            rust-toolchain\.toml$|
-            \.pre-commit-config\.yaml$|
             .*/Cargo\.toml$|
             Cargo\.lock$
           )

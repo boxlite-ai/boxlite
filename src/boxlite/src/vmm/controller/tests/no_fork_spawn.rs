@@ -661,10 +661,9 @@ fn child_guard_reaps_child_on_stdin_epipe() {
     let mut options = BoxOptions::default();
     options.advanced.security.jailer_enabled = false;
 
-    // 2 MiB exceeds Linux's pipe buffer even on 64 KiB page kernels (1 MiB), triggering EPIPE against `true`.
+    // 2 MiB exceeds Linux's pipe buffer even on 64 KiB page kernels (1 MiB), triggering EPIPE against /bin/true.
     let big_config = "a".repeat(2 * 1024 * 1024);
-    let true_path = boxlite_test_utils::command_path("true");
-    let err = ShimSpawner::new(&true_path, &env.layout, &env.box_id, &options)
+    let err = ShimSpawner::new(Path::new("/bin/true"), &env.layout, &env.box_id, &options)
         .spawn(&big_config, true)
         .err()
         .expect("spawn must fail with EPIPE when child exits before draining 2 MiB stdin");
