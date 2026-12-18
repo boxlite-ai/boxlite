@@ -142,7 +142,10 @@ the Box that holds its history. After a disk migration or checkpoint restore,
 use the destination Box and the same agent ID, even if the Box ID changed.
 The destination Runner must provide Codex under `/opt/boxlite/agents`. Disk
 restore and migration use the destination installation even for archives
-created with an older Agent bundle.
+created with an older Agent bundle. On first use, Codex replaces a legacy
+`$CODEX_HOME/boxlite.token` file containing 64 lowercase hexadecimal digits
+and a newline with a link to a fresh in-memory service token. It refuses
+unexpected file contents and links to other paths.
 
 Each Box starts its own service. Anyone authorized to read the destination
 Box can access the history copied with its disk. Only threads saved before

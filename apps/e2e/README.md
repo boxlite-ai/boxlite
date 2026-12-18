@@ -870,6 +870,10 @@ Run `make test:rest:e2e FILTER=test_checkpoints` with the fixture IDs and
 cross-Runner flag above. The two-transfer case restarts the original Box on
 its Runner, captures it, restores elsewhere, restarts the copy and repeats
 capture and restore to a different Runner. Both hops check actual placement.
+The original Box and the legacy migration fixture must have the old Codex
+service scripts and a free port 47098. The tests start Codex using
+`/workspace/.e2e-codex`, check the old token file before transfer, then check
+the runtime link and service readiness after transfer. No model call is made.
 
 Run migrations last on dedicated Runners. The test stops each marked Box.
 Arrange a source Runner drain when the test prints its Runner ID. The worker

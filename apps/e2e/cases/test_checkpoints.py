@@ -207,6 +207,25 @@ async def test_cross_runner_checkpoint_with_managed_agents(rt, image, checkpoint
     await restore_elsewhere(rt, checkpoint.id, names["copy"], source_runner, marker)
 
 
+async def exercise_codex(box, *, legacy):
+    # Use the installed release on each side of the transfer, without a model request.
+    layout = "test ! -L boxlite.token" if legacy else (
+        'test "$(readlink boxlite.token)" = /dev/shm/boxlite-codex/boxlite.token'
+    )
+    await shell(box, f"""
+        set -eu
+        export CODEX_HOME=/workspace/.e2e-codex
+        dir=/opt/boxlite/agents/codex
+        test "$(sh "$dir/setup.sh")" = stopped
+        cd "$CODEX_HOME"
+        test -s boxlite.token
+        {layout}
+        test "$(sh "$dir/start.sh")" = live
+        test "$(sh "$dir/setup.sh")" = live
+        sync
+    """)
+
+
 async def restore_elsewhere(rt, checkpoint_id, name, source_runner, marker):
     # Only a successful same-Runner restore may retry.
     for _ in range(5):
@@ -279,6 +298,7 @@ async def test_legacy_agent_box_restart_and_two_transfers(rt, checkpoint_resourc
     runner = await managed_runner(box)
     box = await restart(rt, box)
     assert await managed_runner(box) == runner
+    await exercise_codex(box, legacy=True)
     names, owned = checkpoint_resources
     for index, target in enumerate(("source", "copy")):
         try:
@@ -290,6 +310,7 @@ async def test_legacy_agent_box_restart_and_two_transfers(rt, checkpoint_resourc
         if index:
             await remove_box(rt, box.id)
         box, runner = await restore_elsewhere(rt, checkpoint.id, names[target], runner, marker)
+        await exercise_codex(box, legacy=False)
         if index == 0:
             await rt.checkpoints.remove(checkpoint.id)
             names["archive"] += "-second"
@@ -310,6 +331,8 @@ async def test_agent_box_migration(rt, kind):
     assert (await shell(box, "cat /workspace/probe")).strip() == marker
     source = await managed_runner(box)
     _, before = await placement(box)
+    if kind == "legacy":
+        await exercise_codex(box, legacy=True)
     if kind == "volume":
         assert any(v["mountPath"] == "/data" for v in before["volumes"])
         probe = f"/data/e2e-{uuid.uuid4().hex}"
@@ -323,6 +346,8 @@ async def test_agent_box_migration(rt, kind):
     moved = await rt.get(box.id)
     await moved.start()
     assert moved.id == box.id and await managed_runner(moved) != source
+    if kind == "legacy":
+        await exercise_codex(moved, legacy=False)
     assert (await shell(moved, "cat /workspace/probe")).strip() == marker
     if kind == "volume":
         _, after = await placement(moved)
