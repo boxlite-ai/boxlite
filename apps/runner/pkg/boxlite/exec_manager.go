@@ -122,9 +122,13 @@ func (s sdkExecutionSource) attach(ctx context.Context, id string, stdout, stder
 	return sdkExec{inner: execution}, execution.Stdin, nil
 }
 
+// DefaultExecManager shares pre-start main streams with the HTTP handlers.
+var DefaultExecManager = NewExecManager()
+
 type ExecManager struct {
 	mu    sync.RWMutex
 	execs map[string]*ManagedExec
+	mains map[string]*ManagedExec
 
 	// Reaping policy (Phase 4.1). Read on every cleanup tick; written only
 	// by NewExecManager (env parsing) or SetReapingForTest. Guarded by
@@ -150,6 +154,7 @@ type ManagedExec struct {
 	TTY             bool
 	created         time.Time
 	recovered       bool
+	mainNativeID    string
 	streamExecution execHandle
 
 	// handleMu serializes all operations on `execution` and `stdinW`
@@ -348,6 +353,7 @@ func (b *streamBus) close() {
 func NewExecManager() *ExecManager {
 	m := &ExecManager{
 		execs:              make(map[string]*ManagedExec),
+		mains:              make(map[string]*ManagedExec),
 		reconnectGrace:     resolveDuration("BOXLITE_RECONNECT_GRACE", defaultReconnectGrace),
 		shutdownGrace:      resolveDuration("BOXLITE_SHUTDOWN_GRACE", defaultShutdownGrace),
 		maxSessionLifetime: resolveDuration("BOXLITE_MAX_SESSION_LIFETIME", defaultMaxSessionLifetime),
@@ -555,9 +561,48 @@ func (m *ExecManager) resolve(ctx context.Context, source executionSource, id, b
 	return m.adopt(ctx, source, *info, boxID, cached)
 }
 
-// AttachMain uses the guest's live inventory, including after a Box restart.
-// The ID remains available for diagnostics if opening the known session fails.
+func (m *ExecManager) captureMain(ctx context.Context, bx *boxlite.Box, boxID string) error {
+	e := &ManagedExec{
+		BoxID: boxID, mainNativeID: bx.ID(), Done: make(chan struct{}),
+		stdoutBus: newStreamBus(streamBusBacklogCap),
+		stderrBus: newStreamBus(streamBusBacklogCap),
+	}
+	handle, err := bx.AttachMain(ctx, &boxlite.ExecutionOptions{Stdout: e.stdoutBus, Stderr: e.stderrBus})
+	if err != nil {
+		return err
+	}
+	e.ID, e.execution, e.stdinW = handle.ID(), sdkExec{inner: handle}, handle.Stdin
+	m.mu.Lock()
+	m.execs[e.ID] = e
+	m.mains[boxID] = e
+	m.mu.Unlock()
+	go m.watchRecovered(e)
+	return nil
+}
+
+func (m *ExecManager) forgetMain(boxID string) {
+	m.mu.Lock()
+	delete(m.mains, boxID)
+	m.mu.Unlock()
+}
+
+func (m *ExecManager) removeLocked(e *ManagedExec) {
+	if m.execs[e.ID] == e {
+		delete(m.execs, e.ID)
+	}
+	if m.mains[e.BoxID] == e {
+		delete(m.mains, e.BoxID)
+	}
+}
+
+// AttachMain replays the captured command or recovers a live guest session.
 func (m *ExecManager) AttachMain(ctx context.Context, bx *boxlite.Box, boxID string) (*ManagedExec, string, error) {
+	m.mu.RLock()
+	e := m.mains[boxID]
+	m.mu.RUnlock()
+	if e != nil && e.mainNativeID == bx.ID() {
+		return e, e.ID, nil
+	}
 	return m.attachMain(ctx, sdkExecutionSource{box: bx}, boxID)
 }
 
@@ -740,9 +785,7 @@ func (m *ExecManager) Kill(id string) error {
 	}
 
 	m.mu.Lock()
-	if m.execs[id] == e {
-		delete(m.execs, id)
-	}
+	m.removeLocked(e)
 	m.mu.Unlock()
 
 	if e.stdoutBus != nil {
@@ -857,7 +900,7 @@ func (m *ExecManager) evaluateExec(now time.Time, e *ManagedExec, reconnectGrace
 
 	// Merely discovering an existing session must not adopt the server's
 	// orphan/lifetime policy: the session may be the box's main command.
-	if e.recovered {
+	if e.recovered || e.mainNativeID != "" {
 		e.attachMu.Lock()
 		pendingKill := e.ReapingKill
 		e.attachMu.Unlock()
@@ -1016,9 +1059,7 @@ func (m *ExecManager) killAndEvict(e *ManagedExec) {
 	}
 
 	m.mu.Lock()
-	if m.execs[e.ID] == e {
-		delete(m.execs, e.ID)
-	}
+	m.removeLocked(e)
 	m.mu.Unlock()
 
 	if e.stdoutBus != nil {
@@ -1041,7 +1082,7 @@ func (m *ExecManager) evictExited(e *ManagedExec) {
 		m.mu.Unlock()
 		return
 	}
-	delete(m.execs, e.ID)
+	m.removeLocked(e)
 	m.mu.Unlock()
 
 	if e.stdoutBus != nil {

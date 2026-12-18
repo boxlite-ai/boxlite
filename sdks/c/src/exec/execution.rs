@@ -185,11 +185,32 @@ pub unsafe extern "C" fn boxlite_box_executions_attach_read_only(
     }
 }
 
+/// Open the main command's streams before start. A configured box boots
+/// without running init until boxlite_start_box is called.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn boxlite_box_attach_main(
+    handle: *mut CBoxHandle,
+    out_execution: *mut *mut CExecutionHandle,
+    out_error: *mut CBoxliteError,
+) -> BoxliteErrorCode {
+    unsafe {
+        recover_execution(
+            handle,
+            ptr::null(),
+            out_execution,
+            out_error,
+            Recovery::Main,
+        )
+    }
+}
+
 /// Which kind of handle to recover for an execution ID.
 #[derive(Clone, Copy)]
 enum Recovery {
     /// Control only: no streams at all.
     Control,
+    /// Main command, including a configured box before start.
+    Main,
     /// Output streams plus stdin.
     Attach,
     /// Output streams only; freeing sends no stdin close.
@@ -209,7 +230,7 @@ unsafe fn recover_execution(
             return BoxliteErrorCode::InvalidArgument;
         }
         *out_execution = ptr::null_mut();
-        if handle.is_null() || execution_id.is_null() {
+        if handle.is_null() || (execution_id.is_null() && !matches!(recovery, Recovery::Main)) {
             let name = if handle.is_null() {
                 "handle"
             } else {
@@ -218,27 +239,26 @@ unsafe fn recover_execution(
             write_error(out_error, null_pointer_error(name));
             return BoxliteErrorCode::InvalidArgument;
         }
-        let Some(id) = crate::util::parse_c_str(execution_id) else {
-            write_error(
-                out_error,
-                BoxliteError::InvalidArgument("execution_id must be UTF-8".into()),
-            );
-            return BoxliteErrorCode::InvalidArgument;
-        };
         let handle = &*handle;
         let result = handle.tokio_rt.block_on(async {
+            let id = || {
+                crate::util::parse_c_str(execution_id).ok_or_else(|| {
+                    BoxliteError::InvalidArgument("execution_id must be UTF-8".into())
+                })
+            };
             match recovery {
-                Recovery::Control => handle.handle.executions().get(id).await,
+                Recovery::Main => handle.handle.attach(boxlite::AttachOptions::main()).await,
+                Recovery::Control => handle.handle.executions().get(id()?).await,
                 Recovery::Attach => {
                     handle
                         .handle
-                        .attach(boxlite::AttachOptions::execution(id))
+                        .attach(boxlite::AttachOptions::execution(id()?))
                         .await
                 }
                 Recovery::AttachReadOnly => {
                     handle
                         .handle
-                        .attach(boxlite::AttachOptions::execution(id).read_only())
+                        .attach(boxlite::AttachOptions::execution(id()?).read_only())
                         .await
                 }
             }

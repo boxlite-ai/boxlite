@@ -1486,6 +1486,12 @@ enum BoxliteErrorCode boxlite_box_executions_attach_read_only(CBoxHandle *handle
                                                               CExecutionHandle **out_execution,
                                                               CBoxliteError *out_error);
 
+// Open the main command's streams before start. A configured box boots
+// without running init until boxlite_start_box is called.
+enum BoxliteErrorCode boxlite_box_attach_main(CBoxHandle *handle,
+                                              CExecutionHandle **out_execution,
+                                              CBoxliteError *out_error);
+
 // Return an owned copy of the canonical guest execution ID. Null means an
 // invalid handle; release a non-null result with `boxlite_free_string`.
 char *boxlite_execution_id(CExecutionHandle *execution);

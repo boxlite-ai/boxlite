@@ -421,6 +421,8 @@ the local store _is_ the signal.
 
 ### 3. Execution + attach
 
+For newly created boxes with an explicit command or entrypoint, Runner opens the main streams before starting init. A late main attach can replay the bounded output and exit code for up to five minutes after completion. Restart, deletion or a Runner restart discards this replay.
+
 Path prefix: `/v1/boxes/:boxId/`. This is the runner's flagship workflow:
 a long-lived bidirectional stdio channel between an SDK client and a
 process inside a VM. The endpoints below split create / status / kill

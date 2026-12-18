@@ -794,9 +794,16 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 	// TestCreateHasNoFallibleStepAfterStart enforces this.
 	skipStart := boxDto.SkipStart != nil && *boxDto.SkipStart
 	if !skipStart {
+		// A short init can exit before the caller receives the create response.
+		if created && (len(boxDto.Cmd) > 0 || len(boxDto.Entrypoint) > 0) {
+			if err := DefaultExecManager.captureMain(ctx, bx, boxDto.Id); err != nil {
+				return bx.ID(), "", fmt.Errorf("attach main before start: %w", err)
+			}
+		}
 		startSpanCtx, startSpan := otel.Tracer("runner").Start(ctx, "box.start")
 		startSpan.SetAttributes(attribute.String("box_id", boxDto.Id))
 		if err := bx.Start(startSpanCtx); err != nil {
+			DefaultExecManager.forgetMain(boxDto.Id)
 			startSpan.RecordError(err)
 			startSpan.SetStatus(codes.Error, "box start failed")
 			startSpan.End()
@@ -882,6 +889,7 @@ func (c *Client) Start(ctx context.Context, boxId string, authToken *string, met
 	if err != nil {
 		return "", err
 	}
+	DefaultExecManager.forgetMain(boxId)
 	if err := bx.Start(ctx); err != nil {
 		return "", err
 	}
@@ -932,6 +940,7 @@ func (c *Client) Destroy(ctx context.Context, boxId string) error {
 		return err
 	}
 	ctx = context.WithoutCancel(ctx)
+	DefaultExecManager.forgetMain(boxId)
 	c.forgetBox(boxId)
 
 	ids, err := operation.NativeTargets()
