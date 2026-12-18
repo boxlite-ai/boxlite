@@ -11,7 +11,9 @@
 
 use std::sync::{Arc, Mutex};
 
-use self::{device::VirtioBlk, imago::ImagoBackend};
+use self::{
+    backend::DiskBackend, deferred::DeferredBackend, device::VirtioBlk, imago::ImagoBackend,
+};
 use super::{
     DeviceContext, VirtioDevice,
     mmio::{self, Slot},
@@ -25,6 +27,7 @@ use crate::{
 pub(crate) mod backend;
 pub(crate) mod config;
 pub(crate) mod control;
+pub(crate) mod deferred;
 pub(crate) mod device;
 pub(crate) mod imago;
 pub(crate) mod inflight;
@@ -63,20 +66,25 @@ pub(crate) fn add_disk(
     let name = CHIPSET_NAMES
         .get(index)
         .ok_or(Error::InvalidDiskCount(index + 1))?;
-    let backend =
-        ImagoBackend::open(&disk.path, disk.format, disk.read_only).map_err(|source| {
-            Error::OpenDisk {
-                path: disk.path.clone(),
-                source,
-            }
-        })?;
+    let backend: Box<dyn DiskBackend> = if disk.deferred {
+        Box::new(DeferredBackend::new(disk.read_only))
+    } else {
+        Box::new(
+            ImagoBackend::open(&disk.path, disk.format, disk.read_only).map_err(|source| {
+                Error::OpenDisk {
+                    path: disk.path.clone(),
+                    source,
+                }
+            })?,
+        )
+    };
     let controls = ctx
         .controls
-        .register_disk(&disk.block_id)
+        .register_disk(&disk.block_id, disk.deferred, disk.read_only)
         .map_err(Error::DiskControl)?;
     let device: Arc<Mutex<dyn VirtioDevice>> = Arc::new(Mutex::new(VirtioBlk::new(
         disk.block_id.clone(),
-        Box::new(backend),
+        backend,
         controls,
     )));
     mmio::add_device(chipset, ctx, name, slot, device)

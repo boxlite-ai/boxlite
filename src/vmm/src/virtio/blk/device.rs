@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     DEVICE_ID, QUEUE_MAXIMUM, SECTOR_SIZE, VIRTIO_BLK_F_DISCARD, VIRTIO_BLK_F_FLUSH,
-    VIRTIO_BLK_F_RO, VIRTIO_BLK_F_SEG_MAX, VIRTIO_BLK_S_OK,
+    VIRTIO_BLK_F_RO, VIRTIO_BLK_F_SEG_MAX, VIRTIO_BLK_S_IOERR, VIRTIO_BLK_S_OK,
     backend::{CompletedRequest, DiskBackend, DiskInfo, RequestKind, SubmitOutcome},
     config::BlkConfig,
     control::{BlockControlRequest, Controls},
@@ -148,13 +148,62 @@ impl VirtioBlk {
                     // A caller may have timed out; the admitted operation still completes.
                     let _ = reply.try_send(result);
                 }
+                BlockControlRequest::Attach { payload, reply } => {
+                    let Some((backend, lease)) =
+                        payload.lock().unwrap_or_else(|e| e.into_inner()).take()
+                    else {
+                        continue;
+                    };
+                    let result = self.attach(backend);
+                    if result.is_ok() {
+                        lease.commit_bound();
+                    } else {
+                        // Release the slot before replying so an immediate
+                        // retry never observes a transient WouldBlock.
+                        drop(lease);
+                    }
+                    let _ = reply.try_send(result);
+                }
             }
         }
+    }
+
+    /// Attaches a real synchronous backend to an unbound deferred disk,
+    /// updates configuration space, and raises a configuration interrupt.
+    fn attach(&mut self, backend: Box<dyn DiskBackend>) -> io::Result<u64> {
+        if !self.backend.is_unbound() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "the disk backend is already bound",
+            ));
+        }
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|active| !active.inflight.is_empty())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "cannot attach a disk while requests are in flight",
+            ));
+        }
+        self.disk_info = self.backend.attach(backend)?;
+        self.config = BlkConfig::new(&self.disk_info);
+        if let Some(active) = &self.active {
+            active.ctx.interrupt.raise_config();
+        }
+        Ok(self.disk_info.capacity_sectors * SECTOR_SIZE)
     }
 
     /// Actual growth updates configuration space before raising the config
     /// interrupt and advancing its generation. The current size is a no-op.
     fn grow(&mut self, bytes: u64) -> io::Result<u64> {
+        if self.backend.is_unbound() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot resize an unbound deferred disk",
+            ));
+        }
         let current = self.disk_info.capacity_sectors * SECTOR_SIZE;
         if self.disk_info.read_only {
             return Err(io::Error::new(
@@ -183,6 +232,7 @@ impl VirtioBlk {
     /// chain the backend keeps is deferred until its completion arrives.
     fn process_queue(&mut self) -> Result<(), DeviceError> {
         let (negotiated, disk_info) = (self.negotiated, self.disk_info);
+        let unbound = self.backend.is_unbound();
         let backend = &mut *self.backend;
         let active = self
             .active
@@ -195,6 +245,7 @@ impl VirtioBlk {
             let head = chain.head_index();
             match request::parse(chain, memory, &disk_info, negotiated)? {
                 Decoded::Reject { status, targets } => {
+                    let status = if unbound { VIRTIO_BLK_S_IOERR } else { status };
                     targets.finish(memory, status, None).map(Completion::Used)
                 }
                 Decoded::Submit { request, targets } => {

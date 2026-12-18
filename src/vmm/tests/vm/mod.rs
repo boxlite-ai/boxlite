@@ -1830,6 +1830,7 @@ fn dropping_vm_closes_disk_control_senders_while_stop_handle_remains() {
                 path,
                 format: DiskFormat::Raw,
                 read_only: false,
+                deferred: false,
             }
         })
         .collect();
@@ -1846,7 +1847,10 @@ fn dropping_vm_closes_disk_control_senders_while_stop_handle_remains() {
             let mut slots = Slots::new();
             for (index, disk) in config.disks.iter().enumerate() {
                 let backend = ImagoBackend::open(&disk.path, disk.format, disk.read_only).unwrap();
-                let controls = ctx.controls.register_disk(&disk.block_id).unwrap();
+                let controls = ctx
+                    .controls
+                    .register_disk(&disk.block_id, disk.deferred, disk.read_only)
+                    .unwrap();
                 let mut source = controls.event_source().unwrap();
                 poll.registry()
                     .register(source.as_source(), Token(index), Interest::READABLE)
@@ -2035,6 +2039,7 @@ fn rtc_coexists_with_max_disks_balloon_and_aggregate_filesystem() {
                 path,
                 format: DiskFormat::Raw,
                 read_only: false,
+                deferred: false,
             }
         })
         .collect();
