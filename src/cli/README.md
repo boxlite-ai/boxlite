@@ -487,6 +487,10 @@ denied, expired, and cancelled attempts do not save a partial session. Retry
 `auth login` to obtain a new code. Server response descriptions and bodies are
 excluded from device-login errors to avoid exposing credentials.
 
+If the token endpoint answers a browser login with a body the CLI cannot
+parse, such as an HTML error page, the error shows that body, cut to at most
+its first 4 KiB on a character boundary, with its total size.
+
 ### `boxlite auth logout`
 
 Remove the selected context from `<BOXLITE_HOME>/credentials.toml` (default

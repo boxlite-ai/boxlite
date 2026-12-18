@@ -159,8 +159,8 @@ pub async fn run(cfg: &OidcConfig, http: &reqwest::Client, port: u16) -> Result<
 /// something the crate didn't expect (Auth0 redirects to an HTML error
 /// page, sends an unexpected `token_type` casing, omits a required field,
 /// etc.). The body bytes are carried in the variant; we pull them out and
-/// include them, truncated to the first 4 KiB so a giant HTML error page
-/// can't blow up the terminal.
+/// include them, truncated to at most the first 4 KiB (on a character
+/// boundary) so a giant HTML error page can't blow up the terminal.
 fn explain_token_error<RE, T>(err: openidconnect::RequestTokenError<RE, T>) -> anyhow::Error
 where
     RE: std::error::Error + 'static,
@@ -171,9 +171,15 @@ where
         E::Parse(parse_err, body) => {
             let preview = String::from_utf8_lossy(&body);
             let preview = if preview.len() > 4096 {
+                // Cut on a character boundary: lossy decoding and non-ASCII
+                // pages put multi-byte characters across byte 4096.
+                let mut end = 4096;
+                while !preview.is_char_boundary(end) {
+                    end -= 1;
+                }
                 format!(
                     "{}… (truncated, {} bytes total)",
-                    &preview[..4096],
+                    &preview[..end],
                     body.len()
                 )
             } else {
@@ -379,6 +385,32 @@ mod tests {
         assert!(
             msg.contains("--callback-port"),
             "actionable hint missing: {msg}"
+        );
+    }
+
+    /// A token endpoint body longer than the 4 KiB preview must truncate on a
+    /// character boundary: an HTML error page in a non-Latin script, or any
+    /// invalid UTF-8 that lossy decoding turns into 3-byte U+FFFD, places a
+    /// multi-byte character across byte 4096.
+    #[test]
+    fn parse_error_preview_truncates_on_char_boundary() {
+        let parse_err = serde_path_to_error::deserialize::<_, serde_json::Value>(
+            &mut serde_json::Deserializer::from_slice(b"<"),
+        )
+        .expect_err("not JSON");
+        let mut body = vec![b'a'];
+        body.extend("é".repeat(4096).into_bytes());
+        let err = explain_token_error::<
+            std::io::Error,
+            openidconnect::StandardErrorResponse<openidconnect::core::CoreErrorResponseType>,
+        >(openidconnect::RequestTokenError::Parse(parse_err, body));
+        let msg = err.to_string();
+        assert!(
+            msg.contains(&format!(
+                "a{}… (truncated, 8193 bytes total)",
+                "é".repeat(2047)
+            )),
+            "unexpected preview: {msg}"
         );
     }
 
