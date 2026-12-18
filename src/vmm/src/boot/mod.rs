@@ -90,10 +90,12 @@ pub(crate) fn prepare(
         .initramfs
         .as_ref()
         .map(|path| {
-            load_initramfs_file(memory, &ranges, path).map_err(|source| Error::LoadInitramfs {
-                path: path.clone(),
-                source,
-            })
+            load_initramfs_file(memory, &ranges, (kernel.start, kernel.end), path).map_err(
+                |source| Error::LoadInitramfs {
+                    path: path.clone(),
+                    source,
+                },
+            )
         })
         .transpose()?;
     let table_error = |source| Error::WriteBootData {
@@ -130,11 +132,12 @@ pub(crate) fn prepare(
 fn load_initramfs_file(
     memory: &GuestMemoryMmap,
     ranges: &[(GuestAddress, usize)],
+    kernel: (u64, u64),
     path: &Path,
 ) -> io::Result<(GuestAddress, usize)> {
     let mut file = File::open(path)?;
     let size = usize::try_from(file.metadata()?.len()).map_err(io::Error::other)?;
-    let start = initramfs::load_initramfs(memory, ranges, &mut file, size)?;
+    let start = initramfs::load_initramfs(memory, ranges, kernel, &mut file, size)?;
     Ok((start, size))
 }
 

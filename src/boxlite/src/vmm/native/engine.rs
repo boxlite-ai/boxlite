@@ -3,7 +3,12 @@
 //! `create` translates the `InstanceSpec` into a `VmConfig`; `enter` builds
 //! the VM and runs it until the guest resets or powers off.
 
-use std::{fs::File, io, path::PathBuf, time::Duration};
+use std::{
+    fs::File,
+    io,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use crate::experimental::custom_kernel::KernelFormat;
 use crate::rootfs::guest::Strategy;
@@ -113,7 +118,10 @@ pub(crate) fn unsupported_requests(spec: &InstanceSpec) -> Vec<&'static str> {
         Some(kernel) if kernel.format != KernelFormat::Elf => requests.push("non-ELF kernels"),
         Some(_) => {}
     }
-    if !matches!(spec.guest_rootfs.strategy, Strategy::Disk { .. }) {
+    if matches!(
+        spec.guest_rootfs.as_ref().map(|rootfs| &rootfs.strategy),
+        Some(strategy) if !matches!(strategy, Strategy::Disk { .. })
+    ) {
         requests.push("a virtio-fs root");
     }
     if matches!(
@@ -144,13 +152,89 @@ pub(crate) fn needs_vsock_bridge(guest_args: &[String]) -> bool {
     })
 }
 
+/// Resolved initramfs archive for diskless native boot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedInitramfs {
+    pub(crate) path: PathBuf,
+    pub(crate) builtin: bool,
+}
+
+/// Resolve the initramfs archive for diskless native boot.
+///
+/// 1. Explicit `spec.kernel.initramfs` takes precedence (`builtin = false`).
+/// 2. Otherwise locate the build-time `guest-initramfs.cpio` (`builtin = true`):
+///    - first next to the current executable (`current_exe().parent()`), which
+///      covers Linux bwrap `/run/boxlite-shim/`, staged `shim_cache`, and
+///      `target/<profile>/runtime/`;
+///    - fallback to `fallback_lookup` (`crate::util::find_binary`).
+pub(crate) fn resolve_initramfs_with<F>(
+    explicit: Option<&Path>,
+    exe_dir: Option<&Path>,
+    fallback_lookup: F,
+) -> BoxliteResult<ResolvedInitramfs>
+where
+    F: FnOnce(&str) -> BoxliteResult<PathBuf>,
+{
+    if let Some(path) = explicit {
+        return Ok(ResolvedInitramfs {
+            path: path.to_path_buf(),
+            builtin: false,
+        });
+    }
+
+    if let Some(dir) = exe_dir {
+        let candidate = dir.join(crate::GUEST_INITRAMFS_FILENAME);
+        if candidate.is_file() {
+            return Ok(ResolvedInitramfs {
+                path: candidate,
+                builtin: true,
+            });
+        }
+    }
+
+    if let Ok(path) = fallback_lookup(crate::GUEST_INITRAMFS_FILENAME)
+        && path.is_file()
+    {
+        return Ok(ResolvedInitramfs {
+            path,
+            builtin: true,
+        });
+    }
+
+    Err(BoxliteError::Engine(format!(
+        "missing native guest initramfs `{}`; run `make runtime` or `make runtime:debug`, or set BOXLITE_RUNTIME_DIR",
+        crate::GUEST_INITRAMFS_FILENAME
+    )))
+}
+
+fn resolve_builtin_initramfs(explicit: Option<&Path>) -> BoxliteResult<ResolvedInitramfs> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    resolve_initramfs_with(explicit, exe_dir.as_deref(), crate::util::find_binary)
+}
+
 /// The VM the spec asks for: resources, disks in attach order, the staged
 /// kernel and the command line.
 pub(crate) fn build_config(spec: &InstanceSpec) -> BoxliteResult<VmConfig> {
+    build_config_with(spec, resolve_builtin_initramfs)
+}
+
+pub(crate) fn build_config_with<F>(
+    spec: &InstanceSpec,
+    resolve_initramfs: F,
+) -> BoxliteResult<VmConfig>
+where
+    F: FnOnce(Option<&Path>) -> BoxliteResult<ResolvedInitramfs>,
+{
     let kernel = spec
         .kernel
         .as_ref()
         .ok_or_else(|| unsupported(&["booting without advanced.kernel"]))?;
+    let initramfs = match &spec.guest_rootfs {
+        None => Some(resolve_initramfs(kernel.initramfs.as_deref())?.path),
+        Some(_) => kernel.initramfs.clone(),
+    };
     let disks = spec
         .block_devices
         .devices()
@@ -171,7 +255,7 @@ pub(crate) fn build_config(spec: &InstanceSpec) -> BoxliteResult<VmConfig> {
         memory_mib: spec.memory_mib.unwrap_or(DEFAULT_MEMORY_MIB),
         kernel: kernel.path.clone(),
         cmdline: build_cmdline(spec, kernel.command_line.as_deref()),
-        initramfs: kernel.initramfs.clone(),
+        initramfs,
         disks,
         filesystem: Some(FsConfig {
             tag: boxlite_shared::constants::mount_tags::AGGREGATE.into(),
@@ -215,9 +299,10 @@ pub(crate) fn build_config(spec: &InstanceSpec) -> BoxliteResult<VmConfig> {
     })
 }
 
-/// Extracts environment variable keys already declared before `--` in a custom
-/// kernel command line, respecting double-quoted tokens containing spaces.
-fn custom_env_keys(custom: &str) -> std::collections::HashSet<&str> {
+/// Splits a custom kernel command line on the first unquoted standalone `--`
+/// token into `(kernel_part, init_args, env_keys)`, extracting keys declared
+/// before `--` while respecting double-quoted tokens containing spaces.
+fn parse_custom_cmdline(custom: &str) -> (&str, &str, std::collections::HashSet<&str>) {
     let mut keys = std::collections::HashSet::new();
     let mut chars = custom.char_indices().peekable();
     while let Some(&(start, ch)) = chars.peek() {
@@ -237,50 +322,76 @@ fn custom_env_keys(custom: &str) -> std::collections::HashSet<&str> {
         }
         let token = &custom[start..end];
         if token == "--" {
-            break;
+            return (custom[..start].trim(), custom[end..].trim(), keys);
         }
         let unquoted = token.strip_prefix('"').unwrap_or(token);
         if let Some((key, _)) = unquoted.split_once('=').filter(|(k, _)| !k.is_empty()) {
             keys.insert(key);
         }
     }
-    keys
+    (custom.trim(), "", keys)
 }
 
-/// The kernel command line: the custom or default base, the root disk, the
-/// agent as `init`, its environment as quoted `"KEY=value"` parameters, and
-/// its arguments after `--` with the Unix socket URIs rewritten to the guest's
-/// vsock ports.
+/// The kernel command line: the custom or default base, the root disk or
+/// initramfs `rdinit`, the agent as `init` (for disk rootfs), its environment
+/// as quoted `"KEY=value"` parameters, and its arguments after `--` with the
+/// Unix socket URIs rewritten to the guest's vsock ports.
 pub(crate) fn build_cmdline(spec: &InstanceSpec, custom: Option<&str>) -> String {
-    let overridden_keys = custom.map(custom_env_keys).unwrap_or_default();
-    let mut parts = vec![custom.unwrap_or(DEFAULT_CMDLINE).to_string()];
-    if let Strategy::Disk {
-        device_path: Some(device),
-        ..
-    } = &spec.guest_rootfs.strategy
-    {
-        parts.push(format!("root={device} rootfstype=ext4 ro"));
+    let (kernel_part, custom_init_args, mut overridden_keys) = match custom {
+        Some(raw) => parse_custom_cmdline(raw),
+        None => (DEFAULT_CMDLINE, "", std::collections::HashSet::new()),
+    };
+    let mut parts = Vec::new();
+    if !kernel_part.is_empty() {
+        parts.push(kernel_part.to_string());
     }
-    parts.push(format!("init={}", spec.guest_entrypoint.executable));
+    match spec.guest_rootfs.as_ref().map(|rootfs| &rootfs.strategy) {
+        None => {
+            let has_custom_initramfs = spec
+                .kernel
+                .as_ref()
+                .and_then(|k| k.initramfs.as_ref())
+                .is_some();
+            if !has_custom_initramfs && !overridden_keys.contains("rdinit") {
+                parts.push(format!("rdinit={}", spec.guest_entrypoint.executable));
+            }
+            overridden_keys.insert("rdinit");
+        }
+        Some(Strategy::Disk {
+            device_path: Some(device),
+            ..
+        }) => {
+            parts.push(format!("root={device} rootfstype=ext4 ro"));
+            parts.push(format!("init={}", spec.guest_entrypoint.executable));
+        }
+        Some(_) => {
+            parts.push(format!("init={}", spec.guest_entrypoint.executable));
+        }
+    }
     // Each entry is one quoted parameter, as libkrun writes it, so a space in
-    // a value cannot split off a kernel parameter such as `root=`. The kernel
-    // has no escape for `"`, so an entry holding one is dropped.
+    // a value cannot split off a kernel parameter such as `root=`. Entries
+    // with an empty key, `=` in the key, or `"` in either field are dropped:
+    // the kernel has no escape for `"` and parses the first `=` as the key
+    // delimiter.
     parts.extend(spec.guest_entrypoint.env.iter().filter_map(|(key, value)| {
         if overridden_keys.contains(key.as_str()) {
             return None;
         }
-        if key.contains('"') || value.contains('"') {
+        if key.is_empty() || key.contains('=') || key.contains('"') || value.contains('"') {
             tracing::warn!(
                 env_key = %key,
-                "Skipping env var: the kernel command line cannot quote '\"'"
+                "Skipping env var: invalid key or unquotable '\"' for kernel command line"
             );
             return None;
         }
         Some(format!("\"{key}={value}\""))
     }));
     let args = guest_args::transform_guest_args(spec.guest_entrypoint.args.clone());
-    if !args.is_empty() {
+    if !custom_init_args.is_empty() || !args.is_empty() {
         parts.push("--".to_string());
+        if !custom_init_args.is_empty() {
+            parts.push(custom_init_args.to_string());
+        }
         parts.extend(args);
     }
     parts.join(" ")

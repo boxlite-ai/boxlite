@@ -401,3 +401,36 @@ async fn concurrent_stop_escalates_and_reaps_once_when_launcher_ignores_term() {
     assert_eq!(child.wait().unwrap_err().raw_os_error(), Some(libc::ECHILD));
     layout.cleanup().unwrap();
 }
+
+#[test]
+fn vm_contract_validate_capabilities_checks_builtin_initramfs() {
+    let supported = cfg!(all(target_os = "linux", target_arch = "x86_64"));
+
+    let mut native_spec = spec();
+    native_spec.engine = VmmKind::Native;
+    native_spec.guest_rootfs = None;
+    if supported {
+        native_spec.validate_capabilities().unwrap();
+    } else {
+        assert!(matches!(
+            native_spec.validate_capabilities(),
+            Err(VmmError::Unsupported("builtin initramfs"))
+        ));
+    }
+
+    let mut krun_spec = spec();
+    krun_spec.engine = VmmKind::Libkrun;
+    krun_spec.guest_rootfs = None;
+    assert!(matches!(
+        krun_spec.validate_capabilities(),
+        Err(VmmError::Unsupported("builtin initramfs"))
+    ));
+
+    let mut fc_spec = spec();
+    fc_spec.engine = VmmKind::Firecracker;
+    fc_spec.guest_rootfs = None;
+    assert!(matches!(
+        fc_spec.validate_capabilities(),
+        Err(VmmError::Unsupported("builtin initramfs"))
+    ));
+}

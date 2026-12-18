@@ -402,7 +402,7 @@ test\:integration\:vmm\:mounts: _ensure-kvm _ensure-vmm-kernel vmm\:guest-mount-
 
 # Boot the real kernel through the native engine inside boxlite-shim: the M1 initramfs to its marker,
 # a typed Unsupported failure into the exit file, and an alpine box through the runtime up to
-# PID 1 on the ext4 root, readiness, shebang exec, stop and removal.
+# PID 1 on the initramfs root, readiness, shebang exec, stop and removal.
 VMM_GUEST ?= $(if $(CARGO_TARGET_DIR),$(abspath $(CARGO_TARGET_DIR)),$(PROJECT_ROOT)/target)/x86_64-unknown-linux-musl/debug/boxlite-guest
 VMM_GUEST_PROBE ?= $(if $(CARGO_TARGET_DIR),$(abspath $(CARGO_TARGET_DIR)),$(PROJECT_ROOT)/target)/x86_64-unknown-linux-musl/debug/examples/guest-boot-probe
 export VMM_GUEST VMM_GUEST_PROBE

@@ -35,7 +35,13 @@ mod rootfs;
 mod volumes;
 
 #[cfg(test)]
+#[path = "../build_initramfs.rs"]
+mod build_initramfs;
+#[cfg(test)]
 mod default_runtime_dir;
+
+/// Filename of the build-time generated guest initramfs archive in the runtime dir.
+pub(crate) const GUEST_INITRAMFS_FILENAME: &str = "guest-initramfs.cpio";
 
 pub use agents::{Agent, AgentTurn, Agents};
 pub use litebox::{

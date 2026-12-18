@@ -39,7 +39,7 @@ fn make_test_spec(checkpoint_restore: Option<PathBuf>, rootfs_path: PathBuf) -> 
         },
         transport: boxlite_shared::BoxTransport::unix(PathBuf::from("/tmp/box.sock")),
         ready_transport: boxlite_shared::BoxTransport::unix(PathBuf::from("/tmp/ready.sock")),
-        guest_rootfs: GuestRootfs {
+        guest_rootfs: Some(GuestRootfs {
             path: PathBuf::new(),
             strategy: Strategy::Disk {
                 disk_path: rootfs_path,
@@ -48,7 +48,7 @@ fn make_test_spec(checkpoint_restore: Option<PathBuf>, rootfs_path: PathBuf) -> 
             kernel: None,
             initrd: None,
             env: Vec::new(),
-        },
+        }),
         network_backend_spec: None,
         network_backend_endpoint: None,
         disable_network: true,
@@ -204,11 +204,12 @@ fn vm_contract_capabilities_describe_wired_operations() {
     assert!(
         krun.builtin_kernel && krun.shared_rootfs && krun.disk_rootfs && krun.online_disk_snapshot
     );
-    assert!(!krun.clock_sync && !krun.disk_resize && !krun.hot_mounts);
+    assert!(!krun.builtin_initramfs && !krun.clock_sync && !krun.disk_resize && !krun.hot_mounts);
     assert!(!native.builtin_kernel && !native.shared_rootfs && !native.online_disk_snapshot);
     let supported = cfg!(all(target_os = "linux", target_arch = "x86_64"));
     assert_eq!(native.nested_virtualization, supported);
     assert_eq!(native.disk_rootfs, supported);
+    assert_eq!(native.builtin_initramfs, supported);
     assert_eq!(native.clock_sync, supported);
     assert_eq!(native.disk_resize, supported);
     assert_eq!(
@@ -283,7 +284,7 @@ fn vm_contract_boot_layout_and_nested_cold_start() {
     ));
     spec.checkpoint_restore = None;
     spec.nested_virtualization = false;
-    spec.guest_rootfs.strategy = crate::rootfs::guest::Strategy::Direct;
+    spec.guest_rootfs.as_mut().unwrap().strategy = crate::rootfs::guest::Strategy::Direct;
     assert!(matches!(
         spec.validate_capabilities(),
         Err(VmmError::Unsupported(_))

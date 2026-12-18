@@ -50,9 +50,13 @@ pub(crate) fn resolve_vmm_paths(spec: &InstanceSpec) -> BoxliteResult<VmmRuntime
         .iter()
         .find(|d| d.block_id == "vdb")
         .map(|d| d.disk_path.clone())
-        .or_else(|| match &spec.guest_rootfs.strategy {
-            Strategy::Disk { disk_path, .. } => Some(disk_path.clone()),
-            _ => None,
+        .or_else(|| {
+            spec.guest_rootfs
+                .as_ref()
+                .and_then(|rootfs| match &rootfs.strategy {
+                    Strategy::Disk { disk_path, .. } => Some(disk_path.clone()),
+                    _ => None,
+                })
         });
 
     Ok(VmmRuntimePaths {

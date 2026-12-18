@@ -39,6 +39,12 @@ for binary in boxlite-shim boxlite-guest guest-mke2fs guest-resize2fs; do
         exit 1
     fi
 done
+for asset in guest-initramfs.cpio; do
+    if [[ ! -f "$runtime_dir/$asset" || ! -s "$runtime_dir/$asset" || ! -r "$runtime_dir/$asset" ]]; then
+        printf 'Missing or invalid runtime asset: %s\n' "$runtime_dir/$asset" >&2
+        exit 1
+    fi
+done
 
 # Give the archive its release layout without copying the unpacked runtime.
 ln -s "$runtime_dir" "$staging/boxlite-runtime"

@@ -335,10 +335,13 @@ pub(crate) fn low_ram_end(ranges: &[(GuestAddress, usize)]) -> io::Result<u64> {
         })
 }
 
-/// The top page-aligned slot of the RAM range that holds guest address 0.
+/// The top page-aligned slot of the RAM range that holds guest address 0,
+/// kept at or above [`HIGH_RAM_START`], disjoint from the half-open `kernel`
+/// interval, and within the 32-bit `boot_params` ramdisk fields.
 /// Linux warns about an unaligned initramfs start when freeing its pages.
 pub(crate) fn initramfs_slot(
     ranges: &[(GuestAddress, usize)],
+    kernel: (u64, u64),
     size: usize,
 ) -> io::Result<GuestAddress> {
     if size == 0 {
@@ -353,8 +356,37 @@ pub(crate) fn initramfs_slot(
             io::ErrorKind::InvalidInput,
             format!("an initramfs of {size} bytes does not fit in {len:#x} bytes of RAM"),
         )
+    })? & !(PAGE_SIZE - 1);
+    let end = start.checked_add(size as u64).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "initramfs end address overflows u64",
+        )
     })?;
-    Ok(GuestAddress(start & !(PAGE_SIZE - 1)))
+    if start < HIGH_RAM_START {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "initramfs slot [{start:#x}, {end:#x}) overlaps reserved low memory below {HIGH_RAM_START:#x}"
+            ),
+        ));
+    }
+    if kernel.0 < kernel.1 && start < kernel.1 && end > kernel.0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "initramfs slot [{start:#x}, {end:#x}) overlaps kernel [{:#x}, {:#x})",
+                kernel.0, kernel.1
+            ),
+        ));
+    }
+    if u32::try_from(start).is_err() || u32::try_from(size).is_err() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("initramfs slot [{start:#x}, {end:#x}) exceeds 32-bit boot_params fields"),
+        ));
+    }
+    Ok(GuestAddress(start))
 }
 
 #[cfg(test)]

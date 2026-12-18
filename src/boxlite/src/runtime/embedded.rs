@@ -114,13 +114,7 @@ impl EmbeddedRuntime {
         std::fs::create_dir_all(&tmp)
             .map_err(|e| BoxliteError::Storage(format!("mkdir {}: {}", tmp.display(), e)))?;
 
-        for (name, mode, data) in MANIFEST {
-            let path = tmp.join(name);
-            std::fs::write(&path, data)
-                .map_err(|e| BoxliteError::Storage(format!("write {}: {}", path.display(), e)))?;
-            #[cfg(unix)]
-            Self::set_permissions(&path, *mode)?;
-        }
+        Self::write_manifest_entries(&tmp, MANIFEST)?;
 
         // Stamp marks extraction as complete — checked by the fast path above.
         // Line 1: version (human-readable). Line 2: build profile, read back by
@@ -237,6 +231,20 @@ impl EmbeddedRuntime {
         }
     }
 
+    fn write_manifest_entries(
+        dest_dir: &Path,
+        entries: &[(&str, u32, &[u8])],
+    ) -> BoxliteResult<()> {
+        for (name, mode, data) in entries {
+            let path = dest_dir.join(name);
+            std::fs::write(&path, data)
+                .map_err(|e| BoxliteError::Storage(format!("write {}: {}", path.display(), e)))?;
+            #[cfg(unix)]
+            Self::set_permissions(&path, *mode)?;
+        }
+        Ok(())
+    }
+
     #[cfg(unix)]
     fn set_permissions(path: &Path, mode: u32) -> BoxliteResult<()> {
         use std::os::unix::fs::PermissionsExt;
@@ -348,6 +356,35 @@ mod tests {
     }
 
     #[test]
+    fn write_manifest_entries_preserves_executable_and_readonly_asset_modes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let entries: [(&str, u32, &[u8]); 4] = [
+            ("boxlite-shim", 0o755, b"shim"),
+            ("boxlite-guest", 0o755, b"guest"),
+            (crate::GUEST_INITRAMFS_FILENAME, 0o644, b"070701initramfs"),
+            ("zero-mode.cpio", 0, b"fallback"),
+        ];
+
+        EmbeddedRuntime::write_manifest_entries(tmp.path(), &entries).unwrap();
+
+        for (name, expected_mode, expected_data) in entries {
+            let path = tmp.path().join(name);
+            assert_eq!(std::fs::read(&path).unwrap(), expected_data);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let actual_mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+                let normalized = if expected_mode == 0 {
+                    0o644
+                } else {
+                    expected_mode
+                };
+                assert_eq!(actual_mode, normalized, "mode mismatch for {name}");
+            }
+        }
+    }
+
+    #[test]
     fn extraction_creates_complete_stamp() {
         if MANIFEST.is_empty() {
             // Nothing to extract when feature is off — skip
@@ -356,13 +393,21 @@ mod tests {
         // Exercise the full extraction path
         if let Some(runtime) = EmbeddedRuntime::get() {
             assert!(runtime.dir().join(".complete").exists());
-            // Verify all manifest entries were extracted
-            for (name, _, _) in MANIFEST {
-                assert!(
-                    runtime.dir().join(name).exists(),
-                    "Expected {} to exist in cache",
-                    name
-                );
+            // Verify all manifest entries were extracted with expected modes
+            for (name, mode, _) in MANIFEST {
+                let path = runtime.dir().join(name);
+                assert!(path.exists(), "Expected {} to exist in cache", name);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let actual_mode =
+                        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+                    let expected_mode = match mode & 0o777 {
+                        0 => 0o644,
+                        m => m,
+                    };
+                    assert_eq!(actual_mode, expected_mode, "mode mismatch for {name}");
+                }
             }
         }
     }
