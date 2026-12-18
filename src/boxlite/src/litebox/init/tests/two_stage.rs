@@ -384,8 +384,7 @@ async fn make_warm_vm(
     assert_ne!(stage1_rev.as_str(), "initial");
 
     let warm_vm = WarmVm {
-        vm_id,
-        layout: layout.clone(),
+        carrier: crate::runtime::carrier::VmCarrier::new(vm_id, layout.clone()),
         guard,
         guest_session,
         network,

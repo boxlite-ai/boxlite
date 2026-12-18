@@ -91,7 +91,7 @@ impl BoxImpl {
         self.ensure_box_exists()?;
         (async {
             let rt = Arc::clone(&self.runtime);
-            let src_disks = self.config.box_home.join("disks");
+            let src_disks = self.active_layout().disks_dir();
             let src_container = src_disks.join(disk_filenames::CONTAINER_DISK);
 
             if !src_container.exists() {
@@ -242,16 +242,16 @@ impl BoxImpl {
 
         let t0 = Instant::now();
         self.with_disk_admission(async {
-            let box_home = self.config.box_home.clone();
+            let src_disks = self.active_layout().disks_dir();
             let runtime_layout = self.runtime.layout.clone();
 
             // Phase 1: Flatten disks inside quiesce bracket (VM paused only for this).
             // Flatten reads live qcow2 chains and must see consistent disk state.
             let flatten_result = self
                 .with_quiesce_async(async {
-                    let bh = box_home.clone();
+                    let sd = src_disks.clone();
                     let rl = runtime_layout.clone();
-                    tokio::task::spawn_blocking(move || do_export_flatten(&bh, &rl))
+                    tokio::task::spawn_blocking(move || do_export_flatten(&sd, &rl))
                         .await
                         .map_err(|e| {
                             BoxliteError::Internal(format!("Export flatten task panicked: {}", e))
@@ -301,13 +301,12 @@ struct FlattenResult {
 /// Phase 1: Flatten qcow2 disk chains into standalone images.
 /// Runs inside the quiesce bracket — this is the only part that needs disk consistency.
 fn do_export_flatten(
-    box_home: &std::path::Path,
+    disks_dir: &std::path::Path,
     runtime_layout: &crate::runtime::layout::FilesystemLayout,
 ) -> BoxliteResult<FlattenResult> {
     use crate::disk::Qcow2Helper;
     use crate::disk::constants::filenames as disk_filenames;
 
-    let disks_dir = box_home.join("disks");
     let container_disk = disks_dir.join(disk_filenames::CONTAINER_DISK);
 
     if !container_disk.exists() {

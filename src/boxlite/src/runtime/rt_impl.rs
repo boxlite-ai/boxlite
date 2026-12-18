@@ -430,6 +430,11 @@ impl RuntimeImpl {
 
         tracing::debug!("initialized runtime");
 
+        // Reap crashed/orphaned warm VM carriers before box recovery so any
+        // committed box whose disk still lives in `warm_vms/` is archived into
+        // `boxes/{box_id}` before `recover_boxes()` inspects box directories.
+        inner.reap_warm_vms()?;
+
         // Recover boxes from database
         for (bx, shim) in inner.recover_boxes()? {
             inner
@@ -1174,6 +1179,24 @@ impl RuntimeImpl {
                 .box_layout(config.id.as_str(), false)
                 .expect("box_layout is infallible");
 
+            if let Some((vm_id, carrier_layout)) = self.find_claimed_carrier(&config.id) {
+                crate::jailer::reap_box(&vm_id);
+                let preserve_payload = !config.options.removes_on_stop();
+                if let Err(err) = crate::runtime::carrier::archive_carrier_dir(
+                    &carrier_layout,
+                    &box_layout,
+                    Some(config.container.id.as_str()),
+                    preserve_payload,
+                ) {
+                    tracing::warn!(
+                        box_id = %config.id,
+                        vm_id = %vm_id,
+                        error = %err,
+                        "Failed to archive warm VM carrier during sync shutdown"
+                    );
+                }
+            }
+
             // The third way a box dies, and it must report the exit code like the
             // other two. `stop()` records it, and so does the live watcher — but
             // this path is the one a *non-detached* box takes when its runtime
@@ -1530,14 +1553,28 @@ impl RuntimeImpl {
                 // tearing down the VM/shim so transport/Wait failures observe shutdown
                 // cancellation without leaving a cancelled parent token or stale cache
                 // behind if a subsequent DB save/remove fails.
-                let token = {
+                let (evicted_carrier, token) = {
                     let mut sync = self.sync_state.write().unwrap();
-                    sync.active_boxes_by_id.remove(id);
+                    let evicted_carrier = sync
+                        .active_boxes_by_id
+                        .remove(id)
+                        .and_then(|bx| bx.upgrade())
+                        .and_then(|bx| bx.take_carrier());
                     if let Some(name) = config.name.as_deref() {
                         sync.active_boxes_by_name.remove(name);
                     }
-                    sync.box_exec_tokens.remove(id)
+                    let token = sync.box_exec_tokens.remove(id);
+                    (evicted_carrier, token)
                 };
+                let carrier = evicted_carrier.or_else(|| {
+                    self.find_claimed_carrier(id).map(|(vm_id, layout)| {
+                        crate::runtime::carrier::VmCarrier::new(vm_id, layout)
+                    })
+                });
+                let target_vm_id = carrier
+                    .as_ref()
+                    .map(|c| c.vm_id().clone())
+                    .unwrap_or_else(|| config.id.clone());
                 if let Some(token) = token {
                     token.cancel();
                 }
@@ -1552,15 +1589,31 @@ impl RuntimeImpl {
                 let run = BoxRun::from_state(&state);
                 let observed = run.filter(|&run| self.watchers.exit_observed(id, run));
                 let stopped = if observed.is_some() {
-                    crate::jailer::reap_box(id);
+                    crate::jailer::reap_box(&target_vm_id);
                     true
                 } else if let Some(pid) = state.pid {
-                    tracing::info!(box_id = %id, pid = pid, "Force stopping box process tree");
-                    let mut handler = ShimHandler::from_pid(pid, config.id.clone());
+                    tracing::info!(
+                        box_id = %id,
+                        vm_id = %target_vm_id,
+                        pid = pid,
+                        "Force stopping box process tree"
+                    );
+                    let mut handler = ShimHandler::from_pid(pid, target_vm_id.clone());
                     handler.stop().is_ok()
                 } else {
                     false
                 };
+                if let Some(carrier) = carrier
+                    && (stopped || state.pid.is_none())
+                    && let Err(err) = carrier.cleanup_only()
+                {
+                    tracing::warn!(
+                        box_id = %id,
+                        vm_id = %carrier.vm_id(),
+                        error = %err,
+                        "Failed to clean up warm VM carrier during force remove"
+                    );
+                }
                 // Update status to stopped and save
                 state.set_status(BoxStatus::Stopped);
                 state.set_pid(None);
@@ -1832,6 +1885,215 @@ impl RuntimeImpl {
         if let Err(e) = self.lock_manager.free(id) {
             tracing::warn!(lock_id = %id, error = %e, "Failed to free lifecycle lock");
         }
+    }
+
+    /// Find a warm-VM carrier directory in `warm_vms/` whose `.claimed_by` points to `box_id`.
+    pub(crate) fn find_claimed_carrier(
+        &self,
+        box_id: &BoxID,
+    ) -> Option<(BoxID, BoxFilesystemLayout)> {
+        let warm_vms_dir = self.layout.warm_vms_dir();
+        let entries = std::fs::read_dir(&warm_vms_dir).ok()?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !std::fs::symlink_metadata(&path)
+                .map(|m| m.is_dir())
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            let Some(vm_id) = entry.file_name().to_str().and_then(BoxID::parse) else {
+                continue;
+            };
+            if matches!(
+                crate::runtime::carrier::read_claimed_by(&path),
+                Ok(Some(ref claimed)) if claimed == box_id
+            ) {
+                return Some((vm_id.clone(), self.layout.warm_vm_layout(vm_id.as_str())));
+            }
+        }
+        None
+    }
+
+    /// Reap crashed or orphaned warm VM carrier directories under `warm_vms/`
+    /// before `recover_boxes()` inspects `boxes/{box_id}`.
+    fn reap_warm_vms(&self) -> BoxliteResult<()> {
+        self.reap_warm_vms_with_stopper(|pid, vm_id| ShimHandler::from_pid(pid, vm_id).stop())
+    }
+
+    fn reap_warm_vms_with_stopper<F>(&self, stop_shim: F) -> BoxliteResult<()>
+    where
+        F: Fn(u32, BoxID) -> BoxliteResult<()>,
+    {
+        use crate::runtime::carrier::{CLAIMED_BY_TMP_FILE, archive_carrier_dir, read_claimed_by};
+        use crate::util::PidFileReader;
+
+        let warm_vms_dir = self.layout.warm_vms_dir();
+        if !warm_vms_dir.exists() {
+            return Ok(());
+        }
+
+        let reap_and_cleanup =
+            |vm_id: &BoxID, layout: &BoxFilesystemLayout, live_pid: Option<u32>| {
+                if let Some(pid) = live_pid
+                    && let Err(err) = stop_shim(pid, vm_id.clone())
+                {
+                    tracing::warn!(
+                        vm_id = %vm_id,
+                        pid = pid,
+                        error = %err,
+                        "Failed to stop warm VM carrier shim; retaining carrier directory"
+                    );
+                    return;
+                }
+                crate::jailer::reap_box(vm_id);
+                if let Err(err) = layout.cleanup() {
+                    tracing::warn!(
+                        vm_id = %vm_id,
+                        error = %err,
+                        "Failed to clean up warm VM carrier directory"
+                    );
+                }
+            };
+
+        let entries = std::fs::read_dir(&warm_vms_dir).map_err(|e| {
+            BoxliteError::Storage(format!(
+                "failed to read warm_vms dir {}: {e}",
+                warm_vms_dir.display()
+            ))
+        })?;
+
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.is_dir() {
+                if let Err(e) = std::fs::remove_file(&path) {
+                    tracing::warn!(path = %path.display(), error = %e, "Failed to remove stray entry in warm_vms/");
+                }
+                continue;
+            }
+
+            let Some(vm_id) = entry.file_name().to_str().and_then(BoxID::parse) else {
+                tracing::warn!(path = %path.display(), "Removing warm_vms/ entry with invalid vm_id");
+                let _ = std::fs::remove_dir_all(&path);
+                continue;
+            };
+
+            let carrier_layout = self.layout.warm_vm_layout(vm_id.as_str());
+            let tmp_marker = carrier_layout.root().join(CLAIMED_BY_TMP_FILE);
+            if std::fs::symlink_metadata(&tmp_marker).is_ok() {
+                let _ = std::fs::remove_file(&tmp_marker);
+            }
+
+            let live_pid = PidFileReader::at(carrier_layout.pid_file_path())
+                .live_shim()
+                .map(|s| s.identity().pid);
+
+            let claimed_box_id = match read_claimed_by(carrier_layout.root()) {
+                Ok(Some(box_id)) => box_id,
+                Ok(None) => {
+                    // Case A: unclaimed carrier.
+                    reap_and_cleanup(&vm_id, &carrier_layout, live_pid);
+                    continue;
+                }
+                Err(err) => {
+                    // Case C: unreadable/empty/corrupt `.claimed_by`.
+                    tracing::warn!(
+                        vm_id = %vm_id,
+                        error = %err,
+                        "Corrupt .claimed_by in warm VM carrier; reaping carrier"
+                    );
+                    reap_and_cleanup(&vm_id, &carrier_layout, live_pid);
+                    continue;
+                }
+            };
+
+            let Some((config, state)) = self.box_manager.box_by_id(&claimed_box_id)? else {
+                // Case B1: claimed box has no DB record.
+                reap_and_cleanup(&vm_id, &carrier_layout, live_pid);
+                continue;
+            };
+
+            if config.options.removes_on_stop() {
+                // Case B2: ephemeral box will be deleted in recover_boxes() Phase 1.
+                reap_and_cleanup(&vm_id, &carrier_layout, live_pid);
+                continue;
+            }
+
+            if state.status.is_configured() && state.started_at.is_none() {
+                // Case B3a: claimed but crashed before committing Running.
+                reap_and_cleanup(&vm_id, &carrier_layout, live_pid);
+                continue;
+            }
+
+            let box_layout = self.layout.box_layout(config.id.as_str(), false)?;
+            if box_layout.disk_path().exists() {
+                // Case B3b: target disk already exists; never overwrite it.
+                let box_live_pid = PidFileReader::at(box_layout.pid_file_path())
+                    .live_shim()
+                    .map(|s| s.identity().pid);
+                if let Some(pid) = live_pid {
+                    if Some(pid) == box_live_pid {
+                        tracing::warn!(
+                            box_id = %claimed_box_id,
+                            vm_id = %vm_id,
+                            pid = pid,
+                            "Carrier PID matches live box PID; skipping carrier stop"
+                        );
+                    } else if let Err(err) = stop_shim(pid, vm_id.clone()) {
+                        tracing::warn!(
+                            box_id = %claimed_box_id,
+                            vm_id = %vm_id,
+                            pid = pid,
+                            error = %err,
+                            "Failed to stop redundant warm VM carrier shim; retaining carrier"
+                        );
+                        continue;
+                    } else {
+                        crate::jailer::reap_box(&vm_id);
+                    }
+                } else {
+                    crate::jailer::reap_box(&vm_id);
+                }
+                if let Err(err) = archive_carrier_dir(
+                    &carrier_layout,
+                    &box_layout,
+                    Some(config.container.id.as_str()),
+                    true,
+                ) {
+                    tracing::warn!(
+                        box_id = %claimed_box_id,
+                        vm_id = %vm_id,
+                        error = %err,
+                        "Failed to backfill logs and clean up redundant carrier"
+                    );
+                }
+                continue;
+            }
+
+            if state.started_at.is_some() {
+                // Case B3c: committed Running/Stopped/Failed box missing target disk.
+                // If stopping a live carrier shim fails, abort recovery with Err so
+                // `recover_boxes()` does not delete the active box row.
+                if let Some(pid) = live_pid {
+                    stop_shim(pid, vm_id.clone())?;
+                }
+                crate::jailer::reap_box(&vm_id);
+                archive_carrier_dir(
+                    &carrier_layout,
+                    &box_layout,
+                    Some(config.container.id.as_str()),
+                    true,
+                )?;
+                continue;
+            }
+
+            reap_and_cleanup(&vm_id, &carrier_layout, live_pid);
+        }
+
+        Ok(())
     }
 
     /// Recover boxes from persistent storage on runtime startup.
@@ -4819,6 +5081,253 @@ mod tests {
             value["options"][field] = serde_json::Value::Null;
             serde_json::from_value::<BoxConfig>(value.clone()).unwrap();
         }
+    }
+
+    // ====================================================================
+    // Warm VM carrier crash reaping (`reap_warm_vms`) — all 7 scenarios
+    // ====================================================================
+
+    fn write_carrier_pid(layout: &BoxFilesystemLayout, pid: u32, start_time: Option<u64>) {
+        let writer = crate::util::PidFileWriter::at(&layout.pid_file_path()).unwrap();
+        writer
+            .write_shim(&crate::util::ShimPidRecord::with_runtime_port_control(
+                crate::util::PidRecord { pid, start_time },
+            ))
+            .unwrap();
+    }
+
+    fn setup_carrier_with_payload(
+        runtime: &RuntimeImpl,
+        vm_id: &BoxID,
+        disk_bytes: &[u8],
+        log_bytes: &[u8],
+        cid: Option<&str>,
+    ) -> BoxFilesystemLayout {
+        runtime.layout.ensure_warm_vms_dir().unwrap();
+        let layout = runtime.layout.warm_vm_layout(vm_id.as_str());
+        layout.prepare().unwrap();
+        std::fs::write(layout.disk_path(), disk_bytes).unwrap();
+        std::fs::write(layout.logs_dir().join("console.log"), log_bytes).unwrap();
+        if let Some(cid) = cid {
+            let exit_path = layout.container_exit_file(cid);
+            std::fs::create_dir_all(exit_path.parent().unwrap()).unwrap();
+            std::fs::write(&exit_path, r#"{"exit_code":17}"#).unwrap();
+        }
+        layout
+    }
+
+    #[test]
+    fn test_reap_warm_vms_scenarios_a_c_b1_b2_b3a() {
+        let (runtime, _dir) = create_test_runtime();
+        runtime.layout.ensure_warm_vms_dir().unwrap();
+
+        // Stray non-directory file + invalid vm_id directory under warm_vms/.
+        let stray_file = runtime.layout.warm_vms_dir().join("stray.txt");
+        std::fs::write(&stray_file, b"stray").unwrap();
+        let invalid_dir = runtime.layout.warm_vms_dir().join("bad..id");
+        std::fs::create_dir_all(&invalid_dir).unwrap();
+
+        // Scenario A: unclaimed carrier with a real live child process (`sleep`) + stray `.claimed_by.tmp`.
+        let vm_a = crate::runtime::carrier::mint_warm_vm_id();
+        let layout_a = setup_carrier_with_payload(&runtime, &vm_a, b"disk-a", b"log-a", None);
+        std::fs::write(
+            layout_a
+                .root()
+                .join(crate::runtime::carrier::CLAIMED_BY_TMP_FILE),
+            b"partial",
+        )
+        .unwrap();
+        let mut child_a = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .expect("spawn sleep");
+        let pid_a = child_a.id();
+        write_carrier_pid(&layout_a, pid_a, crate::util::process_start_time(pid_a));
+
+        // Scenario C: corrupt `.claimed_by` with stale/nonexistent PID.
+        let vm_c = crate::runtime::carrier::mint_warm_vm_id();
+        let layout_c = setup_carrier_with_payload(&runtime, &vm_c, b"disk-c", b"log-c", None);
+        std::fs::write(
+            layout_c
+                .root()
+                .join(crate::runtime::carrier::CLAIMED_BY_FILE),
+            [0xff, 0xfe],
+        )
+        .unwrap();
+        write_carrier_pid(&layout_c, 999_999, Some(1));
+
+        // Scenario B1: valid `.claimed_by` pointing to a box_id absent from DB.
+        let vm_b1 = crate::runtime::carrier::mint_warm_vm_id();
+        let layout_b1 = setup_carrier_with_payload(&runtime, &vm_b1, b"disk-b1", b"log-b1", None);
+        let mut carrier_b1 = crate::runtime::carrier::VmCarrier::new(vm_b1, layout_b1.clone());
+        carrier_b1.mark_claimed(&BoxIDMint::mint()).unwrap();
+
+        // Scenario B2: valid `.claimed_by` pointing to a `removes_on_stop() == true` box.
+        let mut cfg_b2 = test_box_config_in_layout(false, &runtime);
+        cfg_b2.options.auto_delete = Some(1);
+        assert!(cfg_b2.options.removes_on_stop());
+        let mut st_b2 = BoxState::new();
+        st_b2.set_status(BoxStatus::Running);
+        st_b2.mark_started();
+        runtime.box_manager.add_box(&cfg_b2, &st_b2).unwrap();
+        let vm_b2 = crate::runtime::carrier::mint_warm_vm_id();
+        let layout_b2 = setup_carrier_with_payload(&runtime, &vm_b2, b"disk-b2", b"log-b2", None);
+        let mut carrier_b2 = crate::runtime::carrier::VmCarrier::new(vm_b2, layout_b2.clone());
+        carrier_b2.mark_claimed(&cfg_b2.id).unwrap();
+
+        // Scenario B3a: `removes_on_stop() == false`, `Configured`, `started_at.is_none()`.
+        let cfg_b3a = test_box_config_in_layout(false, &runtime);
+        let st_b3a = BoxState::new();
+        assert_eq!(st_b3a.status, BoxStatus::Configured);
+        assert!(st_b3a.started_at.is_none());
+        runtime.box_manager.add_box(&cfg_b3a, &st_b3a).unwrap();
+        let vm_b3a = crate::runtime::carrier::mint_warm_vm_id();
+        let layout_b3a =
+            setup_carrier_with_payload(&runtime, &vm_b3a, b"disk-b3a", b"log-b3a", None);
+        let mut carrier_b3a = crate::runtime::carrier::VmCarrier::new(vm_b3a, layout_b3a.clone());
+        carrier_b3a.mark_claimed(&cfg_b3a.id).unwrap();
+
+        runtime.reap_warm_vms().unwrap();
+        let _ = child_a.wait();
+
+        assert!(!stray_file.exists());
+        assert!(!invalid_dir.exists());
+        assert!(!crate::util::is_process_alive(pid_a));
+        assert!(!layout_a.root().exists());
+        assert!(!layout_c.root().exists());
+        assert!(!layout_b1.root().exists());
+        assert!(!layout_b2.root().exists());
+        assert!(!layout_b3a.root().exists());
+
+        // B3a must NOT archive disk and must keep box Configured.
+        let box_b3a_layout = runtime
+            .layout
+            .box_layout(cfg_b3a.id.as_str(), false)
+            .unwrap();
+        assert!(!box_b3a_layout.disk_path().exists());
+        let (_, st_after) = runtime.box_manager.box_by_id(&cfg_b3a.id).unwrap().unwrap();
+        assert_eq!(st_after.status, BoxStatus::Configured);
+    }
+
+    #[test]
+    fn test_reap_warm_vms_scenario_b3b_never_overwrites_existing_disk() {
+        let (runtime, _dir) = create_test_runtime();
+        let cfg = test_box_config_in_layout(false, &runtime);
+        let mut st = BoxState::new();
+        st.set_status(BoxStatus::Stopped);
+        st.mark_started();
+        runtime.box_manager.add_box(&cfg, &st).unwrap();
+
+        let box_layout = runtime.layout.box_layout(cfg.id.as_str(), false).unwrap();
+        std::fs::create_dir_all(box_layout.disks_dir()).unwrap();
+        std::fs::write(box_layout.disk_path(), b"canonical-box-disk").unwrap();
+
+        let vm_id = crate::runtime::carrier::mint_warm_vm_id();
+        let carrier_layout =
+            setup_carrier_with_payload(&runtime, &vm_id, b"stale-carrier-disk", b"extra-log", None);
+        let mut carrier = crate::runtime::carrier::VmCarrier::new(vm_id, carrier_layout.clone());
+        carrier.mark_claimed(&cfg.id).unwrap();
+
+        runtime.reap_warm_vms().unwrap();
+
+        assert!(!carrier_layout.root().exists());
+        assert_eq!(
+            std::fs::read(box_layout.disk_path()).unwrap(),
+            b"canonical-box-disk"
+        );
+        assert_eq!(
+            std::fs::read(box_layout.logs_dir().join("console.log")).unwrap(),
+            b"extra-log"
+        );
+    }
+
+    #[test]
+    fn test_reap_warm_vms_scenario_b3c_archives_for_recover_boxes_and_aborts_on_stop_err() {
+        let (runtime, _dir) = create_test_runtime();
+
+        // B3c success: Running box with missing `boxes/{box_id}` gets archived before `recover_boxes()`.
+        let cfg_ok = test_box_config_in_layout(false, &runtime);
+        let mut st_ok = BoxState::new();
+        st_ok.set_status(BoxStatus::Running);
+        st_ok.mark_started();
+        runtime.box_manager.add_box(&cfg_ok, &st_ok).unwrap();
+        let vm_ok = crate::runtime::carrier::mint_warm_vm_id();
+        let layout_ok = setup_carrier_with_payload(
+            &runtime,
+            &vm_ok,
+            b"recovered-qcow2",
+            b"recovered-log",
+            Some(cfg_ok.container.id.as_str()),
+        );
+        let mut carrier_ok = crate::runtime::carrier::VmCarrier::new(vm_ok, layout_ok.clone());
+        carrier_ok.mark_claimed(&cfg_ok.id).unwrap();
+
+        runtime.reap_warm_vms().unwrap();
+        assert!(!layout_ok.root().exists());
+        let box_layout_ok = runtime
+            .layout
+            .box_layout(cfg_ok.id.as_str(), false)
+            .unwrap();
+        assert_eq!(
+            std::fs::read(box_layout_ok.disk_path()).unwrap(),
+            b"recovered-qcow2"
+        );
+        assert_eq!(
+            std::fs::read(box_layout_ok.logs_dir().join("console.log")).unwrap(),
+            b"recovered-log"
+        );
+
+        // `recover_boxes()` now sees `boxes/{box_id}` exists and retains the box row.
+        runtime.recover_boxes().unwrap();
+        let (_, recovered_state) = runtime
+            .box_manager
+            .box_by_id(&cfg_ok.id)
+            .unwrap()
+            .expect("B3c box must survive recover_boxes()");
+        assert_eq!(recovered_state.status, BoxStatus::Stopped);
+        assert_eq!(recovered_state.exit_code, Some(17));
+
+        // B3c stop() failure: must return Err and leave carrier directory untouched.
+        let cfg_fail = test_box_config_in_layout(false, &runtime);
+        let mut st_fail = BoxState::new();
+        st_fail.set_status(BoxStatus::Running);
+        st_fail.mark_started();
+        runtime.box_manager.add_box(&cfg_fail, &st_fail).unwrap();
+        let vm_fail = crate::runtime::carrier::mint_warm_vm_id();
+        let layout_fail =
+            setup_carrier_with_payload(&runtime, &vm_fail, b"live-carrier-disk", b"log", None);
+        let mut child_fail = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .expect("spawn sleep");
+        let pid_fail = child_fail.id();
+        write_carrier_pid(
+            &layout_fail,
+            pid_fail,
+            crate::util::process_start_time(pid_fail),
+        );
+        let mut carrier_fail =
+            crate::runtime::carrier::VmCarrier::new(vm_fail, layout_fail.clone());
+        carrier_fail.mark_claimed(&cfg_fail.id).unwrap();
+
+        let err = runtime
+            .reap_warm_vms_with_stopper(|_, _| {
+                Err(BoxliteError::Internal("simulated stop failure".into()))
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("simulated stop failure"));
+        assert!(layout_fail.disk_path().exists());
+        assert!(
+            !runtime
+                .layout
+                .box_layout(cfg_fail.id.as_str(), false)
+                .unwrap()
+                .disk_path()
+                .exists()
+        );
+
+        let _ = child_fail.kill();
+        let _ = child_fail.wait();
     }
 }
 

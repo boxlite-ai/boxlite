@@ -250,13 +250,14 @@ impl BoxImpl {
         ) {
             None
         } else {
+            let layout = self.active_layout();
             let config = crate::net::NetworkBackendConfig {
                 outbound_disabled: persisted.policy.mode
                     == crate::runtime::options::NetworkMode::Disabled,
                 allow_net: persisted.policy.allow_net.clone(),
-                socket_path: self.layout.net_backend_socket_path(),
+                socket_path: layout.net_backend_socket_path(),
                 secrets: self.config.options.secrets.clone(),
-                ca_dir: self.layout.ca_dir(),
+                ca_dir: layout.ca_dir(),
                 rate_limit: self.config.options.advanced.network_rate_limit,
             };
             self.runtime.network_factory.create(&config).map(Arc::from)

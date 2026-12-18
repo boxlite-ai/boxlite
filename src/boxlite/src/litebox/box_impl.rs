@@ -109,6 +109,10 @@ pub(crate) struct LiveState {
     )]
     agent_installs: tokio::sync::Mutex<()>,
     agents_mounted: OnceCell<()>,
+
+    /// Active warm-VM carrier directory when this box was started from a warm VM.
+    /// Taken and archived into `boxes/{box_id}` on stop/exit.
+    pub(crate) carrier: parking_lot::Mutex<Option<crate::runtime::carrier::VmCarrier>>,
 }
 
 impl LiveState {
@@ -135,7 +139,13 @@ impl LiveState {
             bind_mount,
             agent_installs: tokio::sync::Mutex::new(()),
             agents_mounted: OnceCell::new(),
+            carrier: parking_lot::Mutex::new(None),
         }
+    }
+
+    pub(crate) fn with_carrier(self, carrier: Option<crate::runtime::carrier::VmCarrier>) -> Self {
+        *self.carrier.lock() = carrier;
+        self
     }
 }
 
@@ -328,6 +338,67 @@ impl BoxImpl {
         self.config.container.id.as_str()
     }
 
+    /// Layout where the live VM's runtime files (pid, sockets, disk, logs) live.
+    /// Checks `LiveState.carrier` first, then falls back to an on-disk `.claimed_by`
+    /// carrier (covering fresh handles created after the original handle was dropped),
+    /// and finally falls back to `self.layout`.
+    pub(crate) fn active_layout(&self) -> BoxFilesystemLayout {
+        self.live
+            .get()
+            .and_then(|live| live.carrier.lock().as_ref().map(|c| c.layout().clone()))
+            .or_else(|| {
+                self.runtime
+                    .find_claimed_carrier(&self.config.id)
+                    .map(|(_, layout)| layout)
+            })
+            .unwrap_or_else(|| self.layout.clone())
+    }
+
+    /// VM/cgroup/socket namespace ID for the currently running shim.
+    /// Checks `LiveState.carrier` first, then falls back to an on-disk `.claimed_by`
+    /// carrier, and finally falls back to `self.config.id`.
+    pub(crate) fn active_vm_id(&self) -> BoxID {
+        self.live
+            .get()
+            .and_then(|live| live.carrier.lock().as_ref().map(|c| c.vm_id().clone()))
+            .or_else(|| {
+                self.runtime
+                    .find_claimed_carrier(&self.config.id)
+                    .map(|(vm_id, _)| vm_id)
+            })
+            .unwrap_or_else(|| self.config.id.clone())
+    }
+
+    /// Take the active carrier out of `LiveState` (used by force-remove teardown).
+    pub(crate) fn take_carrier(&self) -> Option<crate::runtime::carrier::VmCarrier> {
+        self.live.get().and_then(|live| live.carrier.lock().take())
+    }
+
+    /// Archive the active carrier into `self.layout` after the shim has stopped.
+    /// Restores the carrier on archival error so retries or crash recovery can complete it.
+    /// Falls back to on-disk `.claimed_by` when `LiveState` is absent (e.g. watcher epoch
+    /// or fresh handle after the original `LiteBox` handle was dropped).
+    pub(super) fn archive_carrier_if_any(&self) -> BoxliteResult<()> {
+        let preserve_payload = !self.config.options.removes_on_stop();
+        if let Some(live) = self.live.get() {
+            let carrier = live.carrier.lock().take();
+            if let Some(carrier) = carrier {
+                if let Err(err) =
+                    carrier.archive_to_box(&self.layout, self.container_id(), preserve_payload)
+                {
+                    *live.carrier.lock() = Some(carrier);
+                    return Err(err);
+                }
+                return Ok(());
+            }
+        }
+        if let Some((vm_id, carrier_layout)) = self.runtime.find_claimed_carrier(&self.config.id) {
+            let carrier = crate::runtime::carrier::VmCarrier::new(vm_id, carrier_layout);
+            carrier.archive_to_box(&self.layout, self.container_id(), preserve_payload)?;
+        }
+        Ok(())
+    }
+
     /// Metadata for this box. Local reads are synchronous: everything comes
     /// from persisted state plus the bindings this handle itself published.
     pub(crate) fn info(&self) -> BoxInfo {
@@ -336,9 +407,10 @@ impl BoxImpl {
         // Bindings are only reportable while the shim that owns their listeners
         // is still the live one — a recycled PID must not inherit them.
         if state.status.is_active()
-            && let Some(lifecycle) = crate::util::PidFileReader::at(self.layout.pid_file_path())
-                .verified_shim()
-                .map(|shim| shim.identity())
+            && let Some(lifecycle) =
+                crate::util::PidFileReader::at(self.active_layout().pid_file_path())
+                    .verified_shim()
+                    .map(|shim| shim.identity())
             && state.pid == Some(lifecycle.pid)
             && let Some(bindings) = self
                 .live
@@ -654,7 +726,9 @@ impl BoxImpl {
         mut upstream: tokio::sync::mpsc::UnboundedReceiver<crate::litebox::ExecResult>,
     ) -> tokio::sync::mpsc::UnboundedReceiver<crate::litebox::ExecResult> {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let exit_file = self.layout.container_exit_file(self.container_id());
+        let exit_file = self
+            .active_layout()
+            .container_exit_file(self.container_id());
 
         tokio::spawn(async move {
             let mut result = tokio::select! {
@@ -936,9 +1010,11 @@ impl BoxImpl {
         let should_attach = self.state.read().status == BoxStatus::Running;
         let exit_observed =
             run.is_some_and(|run| self.runtime.watchers.exit_observed(self.id(), run));
+        let active_vm_id = self.active_vm_id();
+        let pid_path = self.active_layout().pid_file_path();
         let mut stopped_by_handler = false;
         if exit_observed {
-            crate::jailer::reap_box(self.id());
+            crate::jailer::reap_box(&active_vm_id);
         } else if should_attach && let Ok(live) = self.ensure_booted_locked(false).await {
             // Recovered boxes lazy-attach here via vmm_attach (now
             // ProcessIdentity-gated). Live boxes hit the cached LiveState.
@@ -955,17 +1031,21 @@ impl BoxImpl {
                 tracing::warn!(box_id = %self.config.id, "Guest shutdown timed out after 10s");
             }
 
-            // Stop handler
-            if let Ok(mut handler) = live.handler.lock() {
-                handler.stop()?;
-                stopped_by_handler = true;
+            // Stop handler; on error, do NOT archive or remove the carrier.
+            match live.handler.lock() {
+                Ok(mut handler) => {
+                    handler.stop()?;
+                    stopped_by_handler = true;
+                }
+                Err(_) => {
+                    return Err(BoxliteError::Internal("VMM handler lock poisoned".into()));
+                }
             }
         }
         // If live_state() failed (vmm_attach said Absent — shim is gone),
         // or status wasn't Running, fall through to cleanup.
 
         // Clean up PID file (single source of truth)
-        let pid_path = self.layout.pid_file_path();
         match std::fs::remove_file(&pid_path) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -976,6 +1056,10 @@ impl BoxImpl {
                 "Failed to remove PID file"
             ),
         }
+
+        // Archive carrier disk/logs/exit.json into `boxes/{box_id}` before
+        // `finish_stop` publishes `Stopped` and clears caches.
+        self.archive_carrier_if_any()?;
 
         let commit = self.finish_stop(StopReason::Requested)?;
         let watcher_exit = run.and_then(|run| {
@@ -1006,7 +1090,9 @@ impl BoxImpl {
             let mut current = self.state.write();
             let mut state = current.clone();
 
-            let exit_file = self.layout.container_exit_file(self.container_id());
+            let exit_file = self
+                .active_layout()
+                .container_exit_file(self.container_id());
             match reason {
                 StopReason::Requested => {
                     state.clear_health_status();
@@ -1321,7 +1407,11 @@ impl BoxImpl {
                     .get()
                     .map(|live| live.guest_session.clone())
                     // Recovered handles have a transport but no cached LiveState.
-                    .unwrap_or_else(|| GuestSession::new(self.config.transport())),
+                    .unwrap_or_else(|| {
+                        GuestSession::new(boxlite_shared::BoxTransport::unix(
+                            self.active_layout().socket_path(),
+                        ))
+                    }),
             )),
             BoxStatus::Configured | BoxStatus::Stopped if self.live.initialized() => {
                 Err(BoxliteError::Stopped(format!(
@@ -1659,11 +1749,12 @@ impl BoxImpl {
             //
             // For reattach (status=Running), the PID file was written during
             // the original spawn and is still valid.
-            let pid_path = built
-                .active_layout
+            let active_layout = built
+                .carrier
                 .as_ref()
-                .unwrap_or(&self.layout)
-                .pid_file_path();
+                .map(|c| c.layout())
+                .unwrap_or(&self.layout);
+            let pid_path = active_layout.pid_file_path();
             let record = crate::util::PidFileReader::at(&pid_path).read()?;
             let pid = record.pid;
 
@@ -1742,7 +1833,10 @@ impl BoxImpl {
                 .as_ref()
                 .filter(|_| !adopting_running)
                 .map(|options| {
-                    super::watcher::HealthProbe::new(self.config.transport(), options.clone())
+                    super::watcher::HealthProbe::new(
+                        boxlite_shared::BoxTransport::unix(active_layout.socket_path()),
+                        options.clone(),
+                    )
                 });
             self.runtime
                 .watchers
@@ -1770,6 +1864,9 @@ impl BoxImpl {
         // the next attach preflight doesn't trip on stale evidence.
         // Stash (rename → exit.previous) preserves forensic data.
         crate::runtime::rt_impl::stash_exit_file(&self.layout);
+        if let Some(carrier) = live_state.carrier.lock().as_ref() {
+            crate::runtime::rt_impl::stash_exit_file(carrier.layout());
+        }
 
         if adopting_running || container_started {
             let _ = self.container_start.set(());
@@ -3563,6 +3660,305 @@ mod tests {
         );
 
         drop((litebox, child));
+    }
+
+    struct CarrierTestHandler {
+        pid: u32,
+        fail_stop: bool,
+    }
+
+    impl crate::vmm::controller::VmmHandler for CarrierTestHandler {
+        fn stop(&mut self) -> BoxliteResult<()> {
+            if self.fail_stop {
+                Err(BoxliteError::Internal(
+                    "simulated handler stop error".into(),
+                ))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn metrics(&self) -> BoxliteResult<crate::vmm::controller::VmmMetrics> {
+            Ok(crate::vmm::controller::VmmMetrics::default())
+        }
+
+        fn is_running(&self) -> bool {
+            true
+        }
+
+        fn pid(&self) -> u32 {
+            self.pid
+        }
+    }
+
+    fn setup_box_with_carrier(
+        fail_stop: bool,
+    ) -> (
+        TempDir,
+        SharedRuntimeImpl,
+        BoxImpl,
+        crate::runtime::id::BoxID,
+        BoxFilesystemLayout,
+    ) {
+        let temp_dir = TempDir::new_in("/tmp").expect("create temp dir");
+        let runtime = RuntimeImpl::new_for_test(BoxliteOptions {
+            home_dir: temp_dir.path().to_path_buf(),
+            image_registries: vec![],
+            ..Default::default()
+        })
+        .expect("create runtime");
+
+        runtime.layout.ensure_warm_vms_dir().unwrap();
+        let vm_id = crate::runtime::carrier::mint_warm_vm_id();
+        let carrier_layout = runtime.layout.warm_vm_layout(vm_id.as_str());
+        carrier_layout.prepare().unwrap();
+
+        let box_id = crate::runtime::id::BoxIDMint::mint();
+        let box_layout = runtime.layout.box_layout(box_id.as_str(), false).unwrap();
+        let config = BoxConfig {
+            id: box_id.clone(),
+            name: None,
+            created_at: chrono::Utc::now(),
+            container: ContainerRuntimeConfig {
+                id: ContainerID::new(),
+            },
+            options: BoxOptions {
+                auto_delete: Some(0),
+                ..Default::default()
+            },
+            engine_kind: crate::vmm::VmmKind::Native,
+            box_home: box_layout.root().to_path_buf(),
+        };
+        let lock_id = runtime.lock_manager.allocate().unwrap();
+        let mut state = BoxState::new();
+        state.set_lock_id(lock_id);
+        let fake_pid = 999_999;
+        state.set_pid(Some(fake_pid));
+        state.set_status(BoxStatus::Running);
+        state.mark_started();
+        runtime.box_manager.add_box(&config, &state).unwrap();
+
+        // Populate carrier disk, logs, and container exit.json.
+        std::fs::write(carrier_layout.disk_path(), b"carrier-qcow2").unwrap();
+        std::fs::write(
+            carrier_layout.logs_dir().join("console.log"),
+            b"carrier-log",
+        )
+        .unwrap();
+        let exit_json = carrier_layout.container_exit_file(config.container.id.as_str());
+        std::fs::create_dir_all(exit_json.parent().unwrap()).unwrap();
+        std::fs::write(&exit_json, r#"{"exit_code":9}"#).unwrap();
+
+        let mut carrier =
+            crate::runtime::carrier::VmCarrier::new(vm_id.clone(), carrier_layout.clone());
+
+        let box_impl = BoxImpl::new(
+            config,
+            state,
+            runtime.clone(),
+            runtime.shutdown_token.child_token(),
+        );
+        // Before `.claimed_by` or `LiveState` exist, active_layout / active_vm_id fall back to box layout / id.
+        assert_eq!(box_impl.active_layout().root(), box_layout.root());
+        assert_eq!(box_impl.active_vm_id(), box_id);
+
+        carrier.mark_claimed(&box_id).unwrap();
+        // Once `.claimed_by` is on disk, even a handle without `LiveState` resolves the carrier.
+        assert_eq!(box_impl.active_layout().root(), carrier_layout.root());
+        assert_eq!(box_impl.active_vm_id(), vm_id);
+
+        let live = LiveState::new(
+            std::sync::Arc::new(std::sync::Mutex::new(Box::new(CarrierTestHandler {
+                pid: fake_pid,
+                fail_stop,
+            }))),
+            GuestSession::new(BoxTransport::tcp(0)),
+            None,
+            None,
+            BoxMetricsStorage::new(),
+            Disk::new(carrier_layout.disk_path(), DiskFormat::Qcow2, true),
+            None,
+            #[cfg(target_os = "linux")]
+            None,
+        )
+        .with_carrier(Some(carrier));
+        assert!(box_impl.live.set(live).is_ok());
+
+        (temp_dir, runtime, box_impl, vm_id, carrier_layout)
+    }
+
+    #[tokio::test]
+    async fn active_layout_and_stop_inner_archive_carrier_on_success() {
+        let (_dir, runtime, box_impl, vm_id, carrier_layout) = setup_box_with_carrier(false);
+        let binding_dir = carrier_layout.sockets().binding_dir();
+
+        assert_eq!(box_impl.active_layout().root(), carrier_layout.root());
+        assert_eq!(box_impl.active_vm_id(), vm_id);
+        assert!(!box_impl.layout.disk_path().exists());
+
+        box_impl.stop_inner().await.expect("stop_inner succeeds");
+
+        assert_eq!(box_impl.active_layout().root(), box_impl.layout.root());
+        assert_eq!(box_impl.active_vm_id(), box_impl.config.id);
+        assert!(!carrier_layout.root().exists());
+        assert!(std::fs::symlink_metadata(&binding_dir).is_err());
+        assert_eq!(
+            std::fs::read(box_impl.layout.disk_path()).unwrap(),
+            b"carrier-qcow2"
+        );
+        assert_eq!(
+            std::fs::read(box_impl.layout.logs_dir().join("console.log")).unwrap(),
+            b"carrier-log"
+        );
+        let (_, persisted) = runtime
+            .box_manager
+            .box_by_id(&box_impl.config.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(persisted.status, BoxStatus::Stopped);
+        assert_eq!(persisted.exit_code, Some(9));
+    }
+
+    #[tokio::test]
+    async fn stop_inner_preserves_carrier_when_handler_stop_fails() {
+        let (_dir, _runtime, box_impl, vm_id, carrier_layout) = setup_box_with_carrier(true);
+
+        let err = box_impl.stop_inner().await.unwrap_err();
+        assert!(err.to_string().contains("simulated handler stop error"));
+
+        // Carrier must remain untouched and attached to LiveState.
+        assert_eq!(box_impl.active_vm_id(), vm_id);
+        assert!(carrier_layout.disk_path().exists());
+        assert!(!box_impl.layout.disk_path().exists());
+    }
+
+    #[tokio::test]
+    async fn apply_observation_exited_archives_carrier_before_finish_stop() {
+        let (_dir, runtime, box_impl, _vm_id, carrier_layout) = setup_box_with_carrier(false);
+        let run = BoxRun::from_state(&box_impl.state.read()).expect("running box has BoxRun");
+        let locker = runtime.box_locker(box_impl.id()).unwrap().unwrap();
+        let admission = LockGuard::new_async(locker.as_ref()).await;
+
+        box_impl
+            .apply_observation(
+                run,
+                BoxEvent::Exited {
+                    health_checked: false,
+                    admission,
+                },
+            )
+            .await
+            .expect("apply_observation Exited succeeds");
+
+        assert!(!carrier_layout.root().exists());
+        assert_eq!(
+            std::fs::read(box_impl.layout.disk_path()).unwrap(),
+            b"carrier-qcow2"
+        );
+        let (_, persisted) = runtime
+            .box_manager
+            .box_by_id(&box_impl.config.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(persisted.status, BoxStatus::Stopped);
+        assert_eq!(persisted.exit_code, Some(9));
+    }
+
+    #[tokio::test]
+    async fn fresh_handle_without_live_state_archives_carrier_on_exited_and_stop_inner() {
+        // Case 1: watcher epoch creates a fresh BoxImpl without LiveState on StopReason::Exited.
+        {
+            let (_dir, runtime, orig_box, vm_id, carrier_layout) = setup_box_with_carrier(false);
+            let box_id = orig_box.config.id.clone();
+            let (config, state) = runtime.box_manager.box_by_id(&box_id).unwrap().unwrap();
+            drop(orig_box);
+
+            let fresh_box = BoxImpl::new(
+                config,
+                state,
+                runtime.clone(),
+                runtime.shutdown_token.child_token(),
+            );
+            assert!(fresh_box.live.get().is_none());
+            assert_eq!(fresh_box.active_vm_id(), vm_id);
+            assert_eq!(fresh_box.active_layout().root(), carrier_layout.root());
+
+            let run = BoxRun::from_state(&fresh_box.state.read()).expect("running box has BoxRun");
+            let locker = runtime.box_locker(fresh_box.id()).unwrap().unwrap();
+            let admission = LockGuard::new_async(locker.as_ref()).await;
+
+            fresh_box
+                .apply_observation(
+                    run,
+                    BoxEvent::Exited {
+                        health_checked: false,
+                        admission,
+                    },
+                )
+                .await
+                .expect("fresh handle Exited archives via .claimed_by");
+
+            assert!(!carrier_layout.root().exists());
+            assert_eq!(
+                std::fs::read(fresh_box.layout.disk_path()).unwrap(),
+                b"carrier-qcow2"
+            );
+            let (_, persisted) = runtime.box_manager.box_by_id(&box_id).unwrap().unwrap();
+            assert_eq!(persisted.status, BoxStatus::Stopped);
+            assert_eq!(persisted.exit_code, Some(9));
+        }
+
+        // Case 2: fresh handle without LiveState calls stop_inner after shim is already gone.
+        {
+            let (_dir, runtime, orig_box, vm_id, carrier_layout) = setup_box_with_carrier(false);
+            let box_id = orig_box.config.id.clone();
+            let (config, state) = runtime.box_manager.box_by_id(&box_id).unwrap().unwrap();
+            drop(orig_box);
+
+            let fresh_box = BoxImpl::new(
+                config,
+                state,
+                runtime.clone(),
+                runtime.shutdown_token.child_token(),
+            );
+            assert!(fresh_box.live.get().is_none());
+            assert_eq!(fresh_box.active_vm_id(), vm_id);
+
+            fresh_box
+                .stop_inner()
+                .await
+                .expect("fresh handle stop_inner archives via .claimed_by");
+
+            assert!(!carrier_layout.root().exists());
+            assert_eq!(
+                std::fs::read(fresh_box.layout.disk_path()).unwrap(),
+                b"carrier-qcow2"
+            );
+            let (_, persisted) = runtime.box_manager.box_by_id(&box_id).unwrap().unwrap();
+            assert_eq!(persisted.status, BoxStatus::Stopped);
+            assert_eq!(persisted.exit_code, Some(9));
+        }
+    }
+
+    #[tokio::test]
+    async fn archive_carrier_if_any_restores_carrier_on_archive_error() {
+        let (_dir, _runtime, box_impl, vm_id, carrier_layout) = setup_box_with_carrier(false);
+
+        // Block `create_dir_all(target.disks_dir())` by placing a regular file at `boxes/{id}/disks`.
+        std::fs::create_dir_all(box_impl.layout.root()).unwrap();
+        std::fs::write(box_impl.layout.disks_dir(), b"not-a-directory").unwrap();
+
+        let err = box_impl.archive_carrier_if_any().unwrap_err();
+        assert!(matches!(err, BoxliteError::Storage(_)));
+
+        // Carrier must be put back into LiveState and its directory must remain intact.
+        assert!(box_impl.live.get().is_some_and(|live| {
+            live.carrier
+                .lock()
+                .as_ref()
+                .is_some_and(|c| c.vm_id() == &vm_id)
+        }));
+        assert!(carrier_layout.disk_path().exists());
     }
 }
 

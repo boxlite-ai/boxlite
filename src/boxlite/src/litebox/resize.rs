@@ -72,7 +72,8 @@ impl super::box_impl::BoxImpl {
         use std::time::Duration;
 
         let live = self.existing_live_state_locked().await?;
-        let current = BoxResources::from_disk(&self.layout.disk_path())?;
+        let active_layout = self.active_layout();
+        let current = BoxResources::from_disk(&active_layout.disk_path())?;
         if options.disk_size_gb.is_none() {
             return Ok(current);
         }
@@ -80,7 +81,8 @@ impl super::box_impl::BoxImpl {
         let bytes = target.disk_size_gb * (1 << 30);
 
         // An equal target repeats device confirmation and completes pending steps.
-        crate::vmm::vmm_socket::grow_disk(&self.layout.sockets().vmm_sock(), "vda", bytes).await?;
+        crate::vmm::vmm_socket::grow_disk(&active_layout.sockets().vmm_sock(), "vda", bytes)
+            .await?;
 
         let filesystem = tokio::time::timeout(Duration::from_secs(60), async {
             live.guest_session

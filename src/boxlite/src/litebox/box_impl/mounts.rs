@@ -671,7 +671,7 @@ impl BoxImpl {
             store: self.runtime.box_manager.store().clone(),
             id: self.id().clone(),
             run,
-            control: self.layout.sockets().vmm_sock(),
+            control: self.active_layout().sockets().vmm_sock(),
             _lifecycle: lifecycle,
             guest,
             container_id: self.container_id().to_owned(),

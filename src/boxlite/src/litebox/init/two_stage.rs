@@ -19,7 +19,7 @@ use crate::pipeline::{
 };
 use crate::portal::GuestSession;
 use crate::portal::interfaces::ContainerRootfsInitConfig;
-use crate::runtime::id::BoxID;
+use crate::runtime::carrier::VmCarrier;
 use crate::runtime::layout::BoxFilesystemLayout;
 use crate::runtime::options::OutboundNetworkConfig;
 use crate::runtime::rt_impl::SharedRuntimeImpl;
@@ -35,8 +35,7 @@ use tokio_util::sync::CancellationToken;
 /// Stage 1 warm VM artifact owning an armed `WarmVm`-mode [`CleanupGuard`].
 #[allow(dead_code)]
 pub(crate) struct WarmVm {
-    pub(crate) vm_id: BoxID,
-    pub(crate) layout: BoxFilesystemLayout,
+    pub(crate) carrier: VmCarrier,
     pub(crate) guard: CleanupGuard,
     pub(crate) guest_session: GuestSession,
     pub(crate) network: Box<dyn NetworkBackend>,
@@ -201,8 +200,7 @@ pub(crate) async fn build_stage1(
     let guard = std::mem::replace(&mut ctx.guard, placeholder);
 
     Ok(WarmVm {
-        vm_id,
-        layout,
+        carrier: VmCarrier::new(vm_id, layout),
         guard,
         guest_session,
         network,
@@ -233,7 +231,7 @@ pub(crate) async fn finish_stage2(
         box_guard.set_box_state(box_state);
     }
     box_guard.set_resolved_image(warm_vm.resolved_image.clone());
-    box_guard.set_carrier_layout(warm_vm.layout.clone());
+    box_guard.set_carrier_layout(warm_vm.carrier.layout().clone());
     if let Some(handler) = warm_vm.guard.handler() {
         box_guard.set_shared_handler(handler);
     }
@@ -305,7 +303,8 @@ pub(crate) async fn finish_stage2(
         input.config.options.working_dir.as_deref(),
     );
     if let Err(err) = warm_vm
-        .layout
+        .carrier
+        .layout()
         .shared_layout()
         .container(input.config.container.id.as_str())
         .prepare()
@@ -320,7 +319,7 @@ pub(crate) async fn finish_stage2(
 
     let mut ctx =
         InitPipelineContext::with_guard(input.config, runtime, box_guard, false, false, None);
-    ctx.layout = Some(warm_vm.layout.clone());
+    ctx.layout = Some(warm_vm.carrier.layout().clone());
     ctx.outbound_policy = input.outbound_policy;
     ctx.outbound_revision = Some(applied_rev.clone());
     ctx.container_image_config = Some(container_image_config);
@@ -387,7 +386,7 @@ pub(crate) async fn finish_stage2(
     ) {
         Ok(mut built) => {
             built.outbound_revision = Some(applied_rev);
-            built.active_layout = Some(warm_vm.layout);
+            built.carrier = Some(warm_vm.carrier);
             Ok(built)
         }
         Err(error) => {

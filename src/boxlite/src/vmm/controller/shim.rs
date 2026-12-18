@@ -187,6 +187,10 @@ impl VmmHandlerTrait for ShimHandler {
         // qcow2 corruption). Best-effort and idempotent.
         let result = self.graceful_stop();
         self.stopped = result.is_ok();
+        if result.is_ok() {
+            // Release the watchdog pipe write-end FD once the shim has stopped.
+            self.keepalive = None;
+        }
         crate::jailer::reap_box(&self.box_id);
         result
     }

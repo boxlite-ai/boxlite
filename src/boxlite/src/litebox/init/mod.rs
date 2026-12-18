@@ -71,8 +71,8 @@ pub(crate) struct BuiltBox {
     pub(crate) mounts: std::collections::BTreeMap<String, crate::litebox::mounts::MountProgress>,
     /// Applied outbound revision for boxes whose policy was activated via Stage 2 CAS.
     pub(crate) outbound_revision: Option<crate::net::OutboundRevision>,
-    /// Active carrier layout when the box runs inside a warm-VM carrier directory.
-    pub(crate) active_layout: Option<crate::runtime::layout::BoxFilesystemLayout>,
+    /// Active warm-VM carrier when the box runs inside a warm-VM carrier directory.
+    pub(crate) carrier: Option<crate::runtime::carrier::VmCarrier>,
 }
 
 impl BuiltBox {
@@ -128,6 +128,14 @@ impl BuiltBox {
         placeholder.disarm();
         let guard = std::mem::replace(&mut ctx.guard, placeholder);
 
+        let carrier = if status == BoxStatus::Running {
+            ctx.runtime
+                .find_claimed_carrier(&ctx.config.id)
+                .map(|(vm_id, layout)| crate::runtime::carrier::VmCarrier::new(vm_id, layout))
+        } else {
+            None
+        };
+
         Ok(Self {
             guard,
             guest_session,
@@ -142,7 +150,7 @@ impl BuiltBox {
             resolved_image: ctx.resolved_image.take(),
             mounts: std::mem::take(&mut ctx.confirmed),
             outbound_revision: None,
-            active_layout: None,
+            carrier,
         })
     }
 
@@ -167,6 +175,7 @@ impl BuiltBox {
             #[cfg(target_os = "linux")]
             self.bind_mount,
         )
+        .with_carrier(self.carrier)
     }
 }
 

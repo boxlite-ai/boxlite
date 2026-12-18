@@ -76,8 +76,12 @@ impl LocalSnapshotBackend {
 
     async fn create_online(&self, name: &str) -> BoxliteResult<SnapshotInfo> {
         let manager = &self.inner.runtime.snapshot_mgr;
-        let copy =
-            manager.prepare_copy(&self.inner.config.box_home, name, self.inner.id().as_str())?;
+        let copy = manager.prepare_copy_from(
+            &self.inner.config.box_home,
+            self.inner.active_layout().disk_path(),
+            name,
+            self.inner.id().as_str(),
+        )?;
         let copy = self
             .inner
             .copy_with_quiesce(|| SnapshotManager::copy_disk(copy))

@@ -111,6 +111,33 @@ Four security invariants govern the two-stage boundary:
    the target box `Failed`; `WarmVm`-mode drops stop the VM and remove the carrier directory without
    touching `box_manager` or `boxes_failed`.
 
+**Warm VM carrier handoff and crash recovery:**
+
+Warm VMs run inside isolated carrier directories under `{home}/warm_vms/{vm_id}/` (`wm_` + 12-char
+Base62 ID, lazily created and verified on the same filesystem as `boxes/`). Once claimed by a box,
+the carrier writes `.claimed_by` atomically (`create_new` + `0o600` `.claimed_by.tmp` → `fsync` →
+`rename` → dir `fsync` → read-back verification) and is stored in `LiveState.carrier`:
+
+- **No runtime directory `rename`**: Because the live shim holds open FDs and AF_UNIX socket paths
+  under `warm_vms/{vm_id}/` (and `/tmp/bl-{uid}/{vm_id}`), BoxLite never renames the carrier
+  directory while the VM is running. All runtime readers (`BoxImpl::active_layout()` and
+  `BoxImpl::active_vm_id()` for PID/exit files, health probes, outbound sockets, mounts, resize,
+  clone/export, online snapshots, and force-remove teardown) route through `LiveState.carrier`.
+- **Stop-time atomic archival**: On `stop()`, natural exit (`StopReason::Exited`), or synchronous
+  runtime shutdown (`shutdown_sync`), the shim is stopped first (`handler.stop()` / `reap_box`),
+  then `VmCarrier::archive_to_box` migrates `exit.json`, atomically `rename`s `disk.qcow2` into
+  `boxes/{box_id}/disks/` (never overwriting an existing target disk, skipped when
+  `removes_on_stop()` is set), best-effort moves logs, and removes `warm_vms/{vm_id}` and its
+  socket symlink before `finish_stop` publishes `Stopped`. If `handler.stop()` fails, the carrier
+  is never archived or deleted.
+- **Startup crash reaping (`RuntimeImpl::reap_warm_vms`)**: Runs under `RuntimeLock` before
+  `recover_boxes()` so committed boxes whose disk still resides in `warm_vms/` are archived into
+  `boxes/{box_id}` before `recover_boxes()` checks for missing box directories. Unclaimed,
+  corrupt-marker, unknown-box, ephemeral, and uncommitted (`Configured`) carriers are stopped and
+  deleted without archiving; redundant carriers whose target `disk.qcow2` already exists never
+  overwrite it; if stopping a live carrier shim for a committed box fails, `reap_warm_vms()`
+  returns an error to prevent `recover_boxes()` from deleting the active DB row.
+
 Custom kernels are an [RC feature](../../guides/custom-kernel.md). They are
 prepared by the initialization pipeline, not by the VMM controller. The pipeline
 copies the kernel and optional initramfs into an immutable per-box generation,

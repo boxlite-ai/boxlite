@@ -52,7 +52,13 @@ impl PipelineTask<InitCtx> for VmmAttachTask {
             )
         };
 
-        let layout = runtime.layout.box_layout(config_id.as_str(), false)?;
+        let (target_vm_id, layout) = match runtime.find_claimed_carrier(&config_id) {
+            Some((vm_id, carrier_layout)) => (vm_id, carrier_layout),
+            None => (
+                config_id.clone(),
+                runtime.layout.box_layout(config_id.as_str(), false)?,
+            ),
+        };
         let pid_file = layout.pid_file_path();
         let exit_file = layout.exit_file_path();
 
@@ -99,7 +105,7 @@ impl PipelineTask<InitCtx> for VmmAttachTask {
             }
         };
 
-        let handler = ShimHandler::from_pid(pid, config_id);
+        let handler = ShimHandler::from_pid(pid, target_vm_id);
 
         // The box's one network backend on the reattach path: control over the
         // live gvproxy. No wire spec is produced on reattach; PortPublishTask

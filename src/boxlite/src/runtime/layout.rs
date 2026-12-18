@@ -22,6 +22,9 @@ pub mod dirs {
     /// Subdirectory for running boxes
     pub const BOXES_DIR: &str = "boxes";
 
+    /// Subdirectory for warm VM carrier directories
+    pub(crate) const WARM_VMS_DIR: &str = "warm_vms";
+
     /// Subdirectory for the shared shim and firmware cache
     pub(crate) const SHIMS_DIR: &str = "shims";
 
@@ -185,6 +188,25 @@ impl FilesystemLayout {
         self.home_dir.join(dirs::BOXES_DIR)
     }
 
+    /// Root directory for warm VM carrier directories: `~/.boxlite/warm_vms`.
+    pub(crate) fn warm_vms_dir(&self) -> PathBuf {
+        self.home_dir.join(dirs::WARM_VMS_DIR)
+    }
+
+    /// Create a carrier layout for a warm VM ID (`isolate_mounts = false`).
+    #[allow(dead_code, reason = "wired by S2B carrier handoff and M3 warm pool")]
+    pub(crate) fn warm_vm_layout(&self, vm_id: &str) -> BoxFilesystemLayout {
+        BoxFilesystemLayout::new(self.warm_vms_dir().join(vm_id), self.config.clone(), false)
+    }
+
+    /// Lazily create `warm_vms/` and verify it shares a filesystem with `boxes/`.
+    #[allow(dead_code, reason = "wired by S2B carrier handoff and M3 warm pool")]
+    pub(crate) fn ensure_warm_vms_dir(&self) -> BoxliteResult<()> {
+        std::fs::create_dir_all(self.warm_vms_dir())
+            .map_err(|e| BoxliteError::Storage(format!("failed to create warm_vms dir: {e}")))?;
+        self.validate_warm_vms_same_filesystem()
+    }
+
     pub(crate) fn shims_dir(&self) -> PathBuf {
         Self::shims_dir_for(&self.home_dir)
     }
@@ -302,6 +324,31 @@ impl FilesystemLayout {
             )));
         }
 
+        if self.warm_vms_dir().exists() {
+            self.validate_warm_vms_same_filesystem()?;
+        }
+
+        Ok(())
+    }
+
+    fn validate_warm_vms_same_filesystem(&self) -> BoxliteResult<()> {
+        use std::os::unix::fs::MetadataExt;
+
+        let dev_of = |dir: PathBuf, name: &str| -> BoxliteResult<u64> {
+            std::fs::metadata(&dir).map(|m| m.dev()).map_err(|e| {
+                BoxliteError::Storage(format!("Failed to stat {name} dir {}: {e}", dir.display()))
+            })
+        };
+        let (warm_dev, boxes_dev) = (
+            dev_of(self.warm_vms_dir(), "warm_vms")?,
+            dev_of(self.boxes_dir(), "boxes")?,
+        );
+        if warm_dev != boxes_dev {
+            return Err(BoxliteError::Storage(format!(
+                "warm_vms and boxes directories must be on the same filesystem for atomic rename \
+                 (warm_vms={warm_dev}, boxes={boxes_dev}). Check your BOXLITE_HOME configuration."
+            )));
+        }
         Ok(())
     }
 
@@ -1050,6 +1097,31 @@ mod tests {
 
         // Verify the validation passes independently
         layout.validate_same_filesystem().unwrap();
+    }
+
+    #[test]
+    fn test_warm_vms_dir_lazy_creation_and_same_fs() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let layout =
+            FilesystemLayout::new(dir.path().to_path_buf(), FsLayoutConfig::with_bind_mount());
+        layout.prepare().unwrap();
+
+        // prepare() must NOT eagerly create warm_vms/.
+        assert!(!layout.warm_vms_dir().exists());
+        layout.validate_same_filesystem().unwrap();
+
+        // ensure_warm_vms_dir() creates warm_vms/ and verifies same filesystem with boxes/.
+        layout.ensure_warm_vms_dir().unwrap();
+        assert!(layout.warm_vms_dir().is_dir());
+        layout.validate_same_filesystem().unwrap();
+
+        // warm_vm_layout() roots under warm_vms/{vm_id} with isolate_mounts = false.
+        let carrier = layout.warm_vm_layout("wm_AbCdEf012345");
+        assert_eq!(
+            carrier.root(),
+            layout.warm_vms_dir().join("wm_AbCdEf012345")
+        );
+        assert_eq!(carrier.mounts_dir(), carrier.shared_dir());
     }
 
     // ========================================================================

@@ -132,6 +132,10 @@ impl BoxImpl {
                 {
                     return Ok(None);
                 }
+                if current.status.is_active() {
+                    crate::jailer::reap_box(&self.active_vm_id());
+                    self.archive_carrier_if_any()?;
+                }
                 let commit = self.finish_stop(StopReason::Exited { health_checked })?;
                 if current.status.is_active() {
                     self.runtime.watchers.reap_committed_exit(self.id(), run);

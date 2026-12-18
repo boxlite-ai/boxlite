@@ -163,6 +163,7 @@ impl SnapshotManager {
             })
     }
 
+    #[cfg(test)]
     pub(crate) fn prepare_copy(
         &self,
         box_home: &Path,
@@ -170,6 +171,16 @@ impl SnapshotManager {
         box_id: &str,
     ) -> BoxliteResult<SnapshotCopy> {
         let source = box_home.join("disks").join(disk_filenames::CONTAINER_DISK);
+        self.prepare_copy_from(box_home, source, name, box_id)
+    }
+
+    pub(crate) fn prepare_copy_from(
+        &self,
+        box_home: &Path,
+        source: PathBuf,
+        name: &str,
+        box_id: &str,
+    ) -> BoxliteResult<SnapshotCopy> {
         let directory = Self::reserve_directory(box_home, name)?;
         let path = directory.path().join(disk_filenames::CONTAINER_DISK);
         let info = SnapshotInfo {
