@@ -131,7 +131,7 @@ function StatItem({
         <p className={cn('font-mono text-section font-semibold leading-none tabular-nums', isLoading && 'invisible')}>
           {children}
           {suffix && (
-            <span className="text-label font-normal uppercase tracking-[0.5px] text-muted-foreground">{suffix}</span>
+            <span className="text-label font-normal normal-case tracking-[0.5px] text-muted-foreground">{suffix}</span>
           )}
         </p>
         {isLoading && <Skeleton className="absolute top-1 h-5 w-16" />}

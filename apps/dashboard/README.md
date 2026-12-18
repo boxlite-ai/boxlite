@@ -500,6 +500,8 @@ refetch this list.
 
 ## Disk usage units
 
+Audit logs show disk quotas in GiB. Disk usage and low-space alerts use binary units such as MiB and GiB.
+
 Spending displays disk usage in GiB-seconds or GiB-hours, matching allocated capacity and billing.
 The analytics field `totalDiskGBSeconds` carries GiB-seconds; its name stays unchanged for compatibility.
 For example, 10 GiB allocated for 360 seconds contributes 3,600 GiB-seconds, displayed as 1 GiB-hour.

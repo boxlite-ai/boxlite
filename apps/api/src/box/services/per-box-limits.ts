@@ -68,7 +68,7 @@ export function assertWithinPerBoxLimits(
  * Settled design decision (2026-12): above these ceilings the speculative
  * path denies with 400 and there is no synchronous-create fallback — the
  * plain create path deliberately does not enforce them either. No platform
- * deployment offers boxes beyond 64 GiB / 100 GB today, so the two-path
+ * deployment offers boxes beyond 64 GiB / 100 GiB today, so the two-path
  * mismatch is unreachable in practice and this is not an open defect.
  * Revisit this comment only if larger box sizes ever become a product
  * requirement — at that point decide between aligning the plain path and
@@ -87,7 +87,7 @@ export function assertWithinKernelLimits(cpu: number, memoryGb: number, diskGb: 
     violations.push(`memory ${memoryGb}GB exceeds the platform limit of ${MAX_MEMORY_PER_BOX_GB}GB`)
   }
   if (diskGb > MAX_DISK_PER_BOX_GB) {
-    violations.push(`disk ${diskGb}GB exceeds the platform limit of ${MAX_DISK_PER_BOX_GB}GB`)
+    violations.push(`disk ${diskGb}GiB exceeds the platform limit of ${MAX_DISK_PER_BOX_GB}GiB`)
   }
   if (violations.length > 0) throw invalidBoxSize(violations)
   assertCpuAllocation(cpu)

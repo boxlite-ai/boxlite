@@ -387,7 +387,7 @@ function usageFindings(c: Omit<AgentContext, 'next_actions'>): Finding[] {
     out.push({
       id: 'disk_low',
       severity: 'warn',
-      title: `the Box disk is nearly full: ${formatBytes(u.disk_free_bytes)} free of ${formatBytes(u.disk_total_bytes)}`,
+      title: `the Box disk is nearly full: ${formatBytes(u.disk_free_bytes, 'iec')} free of ${formatBytes(u.disk_total_bytes, 'iec')}`,
       fix: 'open the Volumes tab in the Dashboard, inspect large files and remove unneeded data; check which service writes it',
       detail: 'writes fail once it is full; volumes and the last 3 releases share this disk',
     })

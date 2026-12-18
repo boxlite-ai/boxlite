@@ -27,11 +27,11 @@ export interface CheckLocalOptions {
   migrations?: MigrationsRead
 }
 
-export function formatBytes(n: number): string {
+export function formatBytes(n: number, units: 'default' | 'iec' = 'default'): string {
   if (n < 1024) return `${n} B`
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} kB`
-  if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`
-  return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} ${units === 'iec' ? 'KiB' : 'kB'}`
+  if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} ${units === 'iec' ? 'MiB' : 'MB'}`
+  return `${(n / (1024 * 1024 * 1024)).toFixed(2)} ${units === 'iec' ? 'GiB' : 'GB'}`
 }
 
 async function exists(path: string): Promise<boolean> {
