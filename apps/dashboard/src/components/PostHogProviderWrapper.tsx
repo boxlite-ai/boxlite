@@ -30,7 +30,9 @@ export const PostHogProviderWrapper: FC<PostHogProviderWrapperProps> = ({ childr
       apiKey={config.posthog.apiKey}
       options={{
         api_host: config.posthog.host,
-        persistence: 'memory',
+        // The `.boxlite.ai` cookie carries the website's anonymous ID into the Console.
+        persistence: 'localStorage+cookie',
+        cross_subdomain_cookie: true,
         autocapture: false,
         capture_pageview: false,
         capture_pageleave: false,

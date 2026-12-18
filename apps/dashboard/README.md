@@ -209,7 +209,18 @@ Usage analytics is on by default. Open **Org → Management → Settings → Pri
 | **Usage analytics**                      | On      | `allowed=false`: no PostHog events, no Tag Manager, no recordings | Clears the choice back to the default |
 | **Session recordings and error reports** | Off     | Clears the choice back to the default                             | A grant (`allowed=true`)              |
 
-A member's "off" or the organization creator's "off" stops collection. Without a grant, the API keys Console events to the organization and strips user identifiers (see the [API contract](../api/README.md#querying-activity-in-posthog)).
+A member's "off" or the organization creator's "off" stops collection (see the [API contract](../api/README.md#querying-activity-in-posthog)).
+
+#### Joining boxlite.ai visits
+
+The Console uses the website's PostHog project key and cookie persistence with `cross_subdomain_cookie`. It therefore reads the anonymous ID that boxlite.ai stored in `ph_<key>_posthog` on `.boxlite.ai`. posthog-js stays opted out until the account's choice loads.
+
+| Choice | Console behavior |
+| --- | --- |
+| None or granted | Opts in and calls `identify(sub, {email})`, which merges the website visits into the person |
+| "Off" | Opts out and never identifies; website visits stay anonymous |
+
+Server events use the same OIDC subject as their distinct ID, so they join that person. Logout calls `posthog.reset()`, so the next sign-in starts from a new anonymous ID. Only `$identify` and `$groupidentify` pass `before_send`, with route-template URLs, `$set` and the `$initial_utm_*` fields of `$set_once`.
 
 The Console submits route templates and recognized control actions to the Cloud API. Raw URLs, referral parameters, terminal contents and control text are excluded. Functional feature flags remain available for every choice.
 

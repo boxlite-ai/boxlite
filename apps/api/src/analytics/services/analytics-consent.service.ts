@@ -175,14 +175,11 @@ export class AnalyticsConsentService {
     return value
   }
 
-  /**
-   * Calls `send` once the subjects' choices allow the event. `personal` is true only when every
-   * user subject granted before `occurredAt`; otherwise the event must not identify a person.
-   */
+  /** Calls `send` once the subjects' choices allow the event for `purpose`. */
   async dispatch(
     subjects: AnalyticsSubjects,
     occurredAt: Date,
-    send: (personal: boolean) => Promise<void>,
+    send: () => Promise<void>,
     onSkip?: (reason: string) => void,
     purpose: AnalyticsPurpose = 'product',
   ): Promise<boolean> {
@@ -204,7 +201,6 @@ export class AnalyticsConsentService {
       cold = true
       return true
     }
-    let personal = true
     try {
       const users = new Set(subjects.users)
       for (const org of new Set(subjects.organizations)) {
@@ -217,14 +213,14 @@ export class AnalyticsConsentService {
         const grant = await this.subject('grant', user, admitCold)
         if (grant === null) return skip('consent_unavailable')
         if (grant === declined) return skip('consent_declined')
-        if (/^\d+$/.test(grant) && Number(grant) <= at) continue
-        if (purpose === 'granted') return skip(grant ? 'consent_after_event' : 'consent_grant_unavailable')
-        personal = false
+        if (purpose === 'granted' && !(/^\d+$/.test(grant) && Number(grant) <= at)) {
+          return skip(grant ? 'consent_after_event' : 'consent_grant_unavailable')
+        }
       }
     } finally {
       if (cold) this.coldEvents--
     }
-    await send(personal)
+    await send()
     return true
   }
 }

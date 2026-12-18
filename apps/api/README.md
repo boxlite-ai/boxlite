@@ -1745,14 +1745,20 @@ Older Guests return Unsupported. Run API ingestion before enabling reporting bin
 The Cloud reporter uses a dedicated HTTP transport, a one-second flush timer and a two-second request deadline, without retries or redirects.
 Forwarding and SSH authentication never await uploads; shutdown cancels uploads instead of flushing them synchronously.
 Overflow and collection failures have diagnostics, and failed uploads count observations as delivery-unconfirmed.
+
 API rejection counts are logged separately. Memory queues are volatile; process/Guest exits, failed drains and resource deletion can lose evidence.
+
 The hosted API records CI activity after accepting a signed GitHub `workflow_job` webhook for a connected organization.
 A BoxLite resource label on `queued` emits `cloud.ci.request` at `created_at`.
 An assigned runner ID and BoxLite JIT name on `in_progress` or `completed` emit `runner_started` at `started_at` or `runner_completed` at `completed_at`.
+
 Completion counts the reported end of execution for every conclusion, including failure.
-A creator's grant that predates Job creation (`ci.job_created_at` on usage events) keeps those events person-keyed, including for delayed deliveries; without one they are organization-keyed.
+Usage events carry `ci.job_created_at`. A creator's saved "off" stops them, including delayed deliveries.
+
 Each accepted receipt has its own event ID. All three phases share an opaque Job correlation ID, derived from installation, repository and Job IDs.
+
 Count distinct correlation IDs for unique Jobs or event IDs for observations. Missing webhooks and dropped analytics can leave a partial lifecycle.
+
 These observations identify the receiving API environment and organization. They do not identify the executing Box or Listener.
 
 Adoption is the intersection of feature-using organizations with an explicitly eligible, active organization cohort.
@@ -1818,13 +1824,7 @@ Without the key or host, analytics is disabled while business operations and ope
 Product analytics is on by default; a saved "off" withdraws it.
 An organization inherits its recorded creator's choice, so an event is dropped when the member or the creator saved "off".
 
-| Subjects' saved choices                                        | PostHog event                                                                                                       |
-| -------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
-| Any member or creator "off"                                    | None                                                                                                                |
-| Every user named holds a current grant that predates the event | Person-keyed                                                                                                        |
-| Otherwise                                                      | Distinct ID `organization_<id>`, `$process_person_profile: false`, no `user.*` or `organization_user_id` properties |
-
-Organization-keyed events need an organization, so `user.login` without one is dropped.
+Events keep their user distinct IDs, so they join the person the Console identifies with the same OIDC subject, including that person's earlier boxlite.ai visits.
 Session recordings, error reports (the Console relay) and signup attribution still need current grants from every subject.
 An unknown subject or an unavailable decision produces no PostHog event.
 

@@ -7,6 +7,7 @@ import { useConfig } from '@/hooks/useConfig'
 import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
 import { useConsoleAnalytics } from '@/hooks/useConsoleAnalytics'
 import { useConsoleRecording } from '@/hooks/useConsoleRecording'
+import { useConsoleIdentity } from '@/hooks/useConsoleIdentity'
 import { useTagManager } from '@/hooks/useTagManager'
 import { clearSignupSource, takeSignupSource } from '@/lib/signup-attribution'
 import { Button } from '@/components/ui/button'
@@ -85,6 +86,7 @@ function AccountPreference({
   // Recording waits for the saved, scoped grants of both the member and the creator.
   useConsoleRecording(organizationId, query.isError ? null : query.data?.enabledFrom)
   useTagManager(usage)
+  useConsoleIdentity(posthogEnabled ? usage : undefined)
 
   useEffect(() => {
     const source = takeSignupSource(sub, query.isError ? undefined : allowed)

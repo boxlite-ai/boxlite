@@ -24,28 +24,6 @@ import { TypedConfigService } from '../../config/typed-config.service'
 import { subscribeBusinessEvents } from '../../common/utils/business-event.util'
 import { logSignupAttributionSkip, signupAttributionEvent } from '../signup-attribution-log'
 
-type CaptureEvent = Parameters<PostHog['capture']>[0]
-
-/**
- * The event re-keyed to its organization without a person profile, for users who have not granted
- * analytics. User identifiers are removed. Returns `undefined` when the event has no organization.
- */
-export function organizationKeyed(event: CaptureEvent): CaptureEvent | undefined {
-  const organizationId =
-    event.groups?.organization ?? (event.event === '$groupidentify' ? event.properties?.$group_key : undefined)
-  if (!organizationId) return undefined
-  const properties = Object.fromEntries(
-    Object.entries(event.properties ?? {}).filter(
-      ([key]) => !key.startsWith('user.') && key !== 'organization_user_id',
-    ),
-  )
-  return {
-    ...event,
-    distinctId: `organization_${organizationId}`,
-    properties: { ...properties, $process_person_profile: false },
-  }
-}
-
 @Injectable()
 export class AnalyticsService implements OnApplicationShutdown {
   private readonly logger = new Logger(AnalyticsService.name)
@@ -114,15 +92,12 @@ export class AnalyticsService implements OnApplicationShutdown {
       .dispatch(
         subjects,
         consentSince ?? occurredAt,
-        async (personal) => {
-          const sent = personal ? event : organizationKeyed(event)
-          if (!sent) return onSkip?.('no_organization')
-          await client.deliver({
-            ...sent,
+        () =>
+          client.deliver({
+            ...event,
             timestamp: occurredAt,
-            properties: { ...sent.properties, environment: this.configService.get('posthog.environment') },
-          })
-        },
+            properties: { ...event.properties, environment: this.configService.get('posthog.environment') },
+          }),
         onSkip,
         // Signup attribution keeps requiring a grant; see claimSignupOrganization.
         event.event === signupAttributionEvent ? 'granted' : 'product',

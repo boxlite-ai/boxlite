@@ -2,6 +2,7 @@
 import type { CaptureResult, PostHog } from 'posthog-js'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
+  allowIdentity,
   beforeSend,
   recordingOptions,
   refreshRecordingToken,
@@ -20,7 +21,10 @@ const fakePostHog = () => ({ set_config: vi.fn(), opt_in_capturing: vi.fn(), opt
 
 describe('Console recording', () => {
   const relay = 'https://console.test/api/analytics/organizations/o1/posthog'
-  afterEach(() => stopConsoleRecording(fakePostHog() as unknown as PostHog, 'https://us.posthog.com'))
+  afterEach(() => {
+    stopConsoleRecording(fakePostHog() as unknown as PostHog, 'https://us.posthog.com')
+    allowIdentity(false)
+  })
 
   it('reduces page URLs to the route template', () => {
     expect(templateUrl('https://console.test/dashboard/apps/a1?token=secret#x')).toBe(
@@ -122,7 +126,39 @@ describe('Console recording', () => {
       disable_session_recording: true,
       capture_exceptions: false,
     })
-    expect(posthog.opt_out_capturing).toHaveBeenCalled()
+    expect(posthog.opt_out_capturing).not.toHaveBeenCalled()
+    expect(beforeSend(event('$snapshot'))).toBeNull()
+  })
+
+  it('passes identity events only while usage is on, keeping email and campaign fields', () => {
+    const identify = {
+      ...event('$identify', {
+        $anon_distinct_id: 'a1',
+        $current_url: 'https://console.test/dashboard/apps/a1?token=secret',
+        $referrer: 'https://mail.example/inbox',
+      }),
+      $set: { email: 'ana@example.com' },
+      $set_once: {
+        $initial_utm_source: 'launch',
+        $initial_current_url: 'https://boxlite.ai/pricing?token=secret',
+      },
+    }
+    expect(beforeSend(identify)).toBeNull()
+    allowIdentity(true)
+    expect(beforeSend(identify)).toEqual({
+      uuid: 'u',
+      event: '$identify',
+      timestamp: undefined,
+      properties: {
+        $anon_distinct_id: 'a1',
+        $current_url: 'https://console.test/dashboard/apps/:appId',
+        $pathname: '',
+      },
+      $set: { email: 'ana@example.com' },
+      $set_once: { $initial_utm_source: 'launch' },
+    })
+    expect(beforeSend(event('$groupidentify'))?.event).toBe('$groupidentify')
+    expect(beforeSend(event('$pageview'))).toBeNull()
     expect(beforeSend(event('$snapshot'))).toBeNull()
   })
 
