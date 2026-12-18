@@ -8,6 +8,8 @@
         "com.openai": {
           "auth": {
             "type": "oauth",
+            "authorizationUrl": "https://auth.boxlite.ai/authorize",
+            "tokenUrl": "https://auth.boxlite.ai/oauth/token",
             "client": {"mode": "cimd"}
           }
         }
