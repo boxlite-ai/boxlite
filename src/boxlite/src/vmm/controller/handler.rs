@@ -19,6 +19,11 @@ pub(crate) type SharedVmmHandler = std::sync::Arc<std::sync::Mutex<Box<dyn VmmHa
 ///
 /// Other metadata (transport, boot duration) is stored in BoxConfig/BoxMetrics.
 pub trait VmmHandler: Send {
+    /// Clone the run handle before awaiting guest shutdown without the handler lock.
+    fn vm_handle(&self, _session: &crate::GuestSession) -> Option<crate::vmm::VmHandle> {
+        None
+    }
+
     /// Stop the VM.
     fn stop(&mut self) -> BoxliteResult<()>;
 
