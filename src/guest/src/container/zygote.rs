@@ -25,6 +25,7 @@ pub(crate) struct Zygote {
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub(super) struct BuildSpec {
+    pub capture_timeout_group: bool,
     pub container_id: String,
     pub process: ProcessSpec,
     pub ssh_workload: Option<crate::service::ssh::SshWorkload>,
@@ -125,7 +126,9 @@ impl Zygote {
 
     pub(super) fn build(&self, spec: BuildSpec, fds: &[RawFd]) -> Result<Spawned, SpawnFailure> {
         let pty = spec.pty_config.is_some();
-        let (response, fds) = self.exchange(Request::Build(spec), fds, usize::from(pty))?;
+        let capture = spec.capture_timeout_group;
+        let max_fds = usize::from(pty) + usize::from(capture);
+        let (response, fds) = self.exchange(Request::Build(spec), fds, max_fds)?;
         match response {
             Response::Build(result) => build_result(result, fds, pty),
             other => Err(protocol(other).into()),
@@ -212,21 +215,23 @@ fn build_result(
     pty: bool,
 ) -> Result<Spawned, SpawnFailure> {
     match result {
-        BuildResult::Spawned { pid } if fds.len() == usize::from(pty) => Ok(Spawned {
+        BuildResult::Spawned { pid } if fds.len() >= usize::from(pty) => Ok(Spawned {
             pid: Pid::from_raw(pid),
-            pty: fds.pop(),
+            pty: if pty { fds.pop() } else { None },
+            group_pidfd: fds.pop(),
         }),
-        BuildResult::Spawned { .. } => Err(internal("incorrect PTY fd count").into()),
+        BuildResult::Spawned { .. } => Err(internal("missing PTY fd").into()),
         other => Err(build_failure(other)),
     }
 }
 
 fn serve(sock: OwnedFd, mut registry: RunnerRegistry) {
     while let Ok((request, fds)) = recv_packet(sock.as_raw_fd(), 3) {
-        let mut pty = None;
+        let mut reply_fds = Vec::new();
         let mut build = |result: Result<Spawned, super::runner::RunError>| match result {
             Ok(spawned) => {
-                pty = spawned.pty;
+                reply_fds.extend(spawned.group_pidfd);
+                reply_fds.extend(spawned.pty);
                 BuildResult::Spawned {
                     pid: spawned.pid.as_raw(),
                 }
@@ -259,8 +264,8 @@ fn serve(sock: OwnedFd, mut registry: RunnerRegistry) {
                 Response::Remove(registry.remove(&id).map_err(|e| e.to_string()))
             }
         };
-        let raw = pty.as_ref().map(AsRawFd::as_raw_fd);
-        if send_packet(sock.as_raw_fd(), &response, raw.as_slice()).is_err() {
+        let raw = reply_fds.iter().map(AsRawFd::as_raw_fd).collect::<Vec<_>>();
+        if send_packet(sock.as_raw_fd(), &response, &raw).is_err() {
             break;
         }
     }
@@ -342,6 +347,7 @@ mod tests {
         .unwrap();
         let (read, _) = nix::unistd::pipe().unwrap();
         let spec = BuildSpec {
+            capture_timeout_group: true,
             container_id: "test".into(),
             process: ProcessSpec {
                 env: HashMap::from([("PATH".into(), "/bin".into())]),
@@ -385,3 +391,7 @@ mod tests {
         assert!(recv_packet::<Response>(send.as_raw_fd(), 0).is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "tests/timed_zygote.rs"]
+mod timed_zygote_tests;
