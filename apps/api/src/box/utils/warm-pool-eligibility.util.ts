@@ -38,11 +38,19 @@ export function requiresFreshBox(
     | 'secrets'
     | 'privileged'
   >,
-  organization: { boxLimitedNetworkEgress?: boolean; nestedVirtualizationEnabled?: boolean },
+  organization: {
+    boxLimitedNetworkEgress?: boolean
+    nestedVirtualizationEnabled?: boolean
+    mainLogsEnabled?: boolean
+    execLogsEnabled?: boolean
+  },
   resolvedImage: Pick<ResolvedImage, 'isOrgOwned'>,
 ): boolean {
   // A pre-created ordinary VM cannot receive the organization's nesting default.
   if (organization.nestedVirtualizationEnabled === true) return true
+
+  // Runtime log subscriptions must be registered before VM boot; warm-pool boxes are already started.
+  if (organization.mainLogsEnabled === true || organization.execLogsEnabled === true) return true
 
   // The pool is curated-only, and this is the near side of that: a warm box is
   // created without an organization and handed to whichever one claims it, so a

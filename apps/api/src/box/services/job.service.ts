@@ -56,6 +56,7 @@ type PendingRunnerStatusUpdate = RunnerStatusUpdate & {
 
 type CreateJobOptions = {
   direct?: boolean
+  allocateLogEpoch?: boolean
   boxSnapshot?: Pick<Box, 'id' | 'state' | 'desiredState' | 'pending' | 'runnerId' | 'creationAdmission' | 'updatedAt'>
 }
 
@@ -134,7 +135,9 @@ export class JobService implements OnModuleDestroy {
       }
 
       if (options.boxSnapshot) {
-        await this.insertJobAtSnapshot(repo, job, options.boxSnapshot)
+        await this.insertJobAtSnapshot(repo, job, options.boxSnapshot, options.allocateLogEpoch === true)
+      } else if (options.allocateLogEpoch) {
+        await this.insertJobWithAllocatedEpoch(manager, repo, job)
       } else {
         await repo.insert(job)
       }
@@ -177,10 +180,68 @@ export class JobService implements OnModuleDestroy {
     }
   }
 
+  private async insertJobWithAllocatedEpoch(
+    manager: EntityManager | null,
+    repo: Repository<Job>,
+    job: Job,
+  ): Promise<void> {
+    const exec = async (em: EntityManager) => {
+      const rows = (await em.query(
+        `WITH bumped AS (
+           UPDATE box
+           SET log_epoch = log_epoch + 1,
+               last_log_runner_id = $17
+           WHERE id = $18
+           RETURNING log_epoch
+         )
+         INSERT INTO job (
+           id, version, type, status, "runnerId", "resourceType", "resourceId",
+           payload, "resultMetadata", "traceContext", "errorMessage", "directDispatching",
+           "startedAt", "completedAt", "createdAt", "updatedAt"
+         )
+         SELECT $1, $2, $3, $4, $5, $6, $7,
+                CASE WHEN $8::text IS NULL THEN NULL
+                     ELSE jsonb_set($8::jsonb, '{runtimeLogs,epoch}', to_jsonb(bumped.log_epoch), true)::text
+                END,
+                $9, $10::jsonb, $11, $12, $13, $14, $15, $16
+         FROM bumped
+         RETURNING *`,
+        [
+          job.id,
+          job.version,
+          job.type,
+          job.status,
+          job.runnerId,
+          job.resourceType,
+          job.resourceId,
+          job.payload ?? null,
+          job.resultMetadata ?? null,
+          job.traceContext === null ? null : JSON.stringify(job.traceContext),
+          job.errorMessage,
+          job.directDispatching,
+          job.startedAt,
+          job.completedAt,
+          job.createdAt,
+          job.updatedAt,
+          job.runnerId,
+          job.resourceId,
+        ],
+      )) as Job[]
+      if (rows.length !== 1) throw new BoxJobSnapshotConflictError()
+      Object.assign(job, rows[0])
+    }
+    if (manager) {
+      await exec(manager)
+    } else {
+      await repo.manager.transaction(exec)
+    }
+  }
+
   private async insertJobAtSnapshot(
     repo: Repository<Job>,
     job: Job,
     snapshot: NonNullable<CreateJobOptions['boxSnapshot']>,
+    allocateLogEpoch = false,
   ): Promise<void> {
     // A speculative first dispatch snapshots the Box while it is still pending,
     // so the admission transition racing it (pending → admitted, which stamps
@@ -207,49 +268,72 @@ export class JobService implements OnModuleDestroy {
       : `AND "creationAdmission" = $22
          AND "updatedAt" >= $23::timestamptz
          AND "updatedAt" < ($23::timestamptz + interval '1 millisecond')`
-    const rows = (await repo.query(
-      `INSERT INTO job (
-         id, version, type, status, "runnerId", "resourceType", "resourceId",
-         payload, "resultMetadata", "traceContext", "errorMessage", "directDispatching",
-         "startedAt", "completedAt", "createdAt", "updatedAt"
-       )
-       SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11, $12, $13, $14, $15, $16
-       WHERE EXISTS (
-         SELECT 1 FROM box
-         WHERE id = $17
-           AND state = $18
-           AND "desiredState" = $19
-           AND pending = $20
-           AND "runnerId" = $21
-           ${admissionPredicate}
-       )
-       RETURNING *`,
-      [
-        job.id,
-        job.version,
-        job.type,
-        job.status,
-        job.runnerId,
-        job.resourceType,
-        job.resourceId,
-        job.payload,
-        job.resultMetadata ?? null,
-        job.traceContext === null ? null : JSON.stringify(job.traceContext),
-        job.errorMessage,
-        job.directDispatching,
-        job.startedAt,
-        job.completedAt,
-        job.createdAt,
-        job.updatedAt,
-        snapshot.id,
-        snapshot.state,
-        snapshot.desiredState,
-        snapshot.pending,
-        snapshot.runnerId,
-        snapshot.creationAdmission,
-        snapshot.updatedAt,
-      ],
-    )) as Job[]
+    const sql = allocateLogEpoch
+      ? `WITH bumped AS (
+           UPDATE box
+           SET log_epoch = log_epoch + 1,
+               last_log_runner_id = $5
+           WHERE id = $17
+             AND state = $18
+             AND "desiredState" = $19
+             AND pending = $20
+             AND "runnerId" = $21
+             ${admissionPredicate}
+           RETURNING log_epoch
+         )
+         INSERT INTO job (
+           id, version, type, status, "runnerId", "resourceType", "resourceId",
+           payload, "resultMetadata", "traceContext", "errorMessage", "directDispatching",
+           "startedAt", "completedAt", "createdAt", "updatedAt"
+         )
+         SELECT $1, $2, $3, $4, $5, $6, $7,
+                CASE WHEN $8::text IS NULL THEN NULL
+                     ELSE jsonb_set($8::jsonb, '{runtimeLogs,epoch}', to_jsonb(bumped.log_epoch), true)::text
+                END,
+                $9, $10::jsonb, $11, $12, $13, $14, $15, $16
+         FROM bumped
+         RETURNING *`
+      : `INSERT INTO job (
+           id, version, type, status, "runnerId", "resourceType", "resourceId",
+           payload, "resultMetadata", "traceContext", "errorMessage", "directDispatching",
+           "startedAt", "completedAt", "createdAt", "updatedAt"
+         )
+         SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11, $12, $13, $14, $15, $16
+         WHERE EXISTS (
+           SELECT 1 FROM box
+           WHERE id = $17
+             AND state = $18
+             AND "desiredState" = $19
+             AND pending = $20
+             AND "runnerId" = $21
+             ${admissionPredicate}
+         )
+         RETURNING *`
+    const rows = (await repo.query(sql, [
+      job.id,
+      job.version,
+      job.type,
+      job.status,
+      job.runnerId,
+      job.resourceType,
+      job.resourceId,
+      job.payload,
+      job.resultMetadata ?? null,
+      job.traceContext === null ? null : JSON.stringify(job.traceContext),
+      job.errorMessage,
+      job.directDispatching,
+      job.startedAt,
+      job.completedAt,
+      job.createdAt,
+      job.updatedAt,
+      snapshot.id,
+      snapshot.state,
+      snapshot.desiredState,
+      snapshot.pending,
+      snapshot.runnerId,
+      snapshot.creationAdmission,
+      snapshot.updatedAt,
+    ])) as Job[]
     if (rows.length !== 1) throw new BoxJobSnapshotConflictError()
     // PostgreSQL stores microseconds while Date carries milliseconds. Monotonic
     // Box writes advance by at least 1ms, so the half-open range above identifies

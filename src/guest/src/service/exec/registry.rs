@@ -1571,7 +1571,10 @@ mod release_tests {
         let registry = ExecutionRegistry::new();
         let _observer = registry
             .logs
-            .subscribe(futures::stream::pending())
+            .subscribe(
+                futures::stream::pending(),
+                crate::service::exec::logs::LogSourceFilter::default(),
+            )
             .expect("log observer must subscribe");
         assert!(registry.logs.active());
 

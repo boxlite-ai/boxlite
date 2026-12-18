@@ -26,6 +26,7 @@ import (
 	"github.com/boxlite-ai/runner/internal/diskresize"
 	"github.com/boxlite-ai/runner/internal/memorymonitor"
 	"github.com/boxlite-ai/runner/internal/metrics"
+	"github.com/boxlite-ai/runner/internal/runtimelogs"
 	"github.com/boxlite-ai/runner/internal/sshusage"
 	"github.com/boxlite-ai/runner/pkg/api"
 	"github.com/boxlite-ai/runner/pkg/api/controllers"
@@ -106,12 +107,40 @@ func run() int {
 		defer telemetry.ShutdownTracer(logger, tp)
 	}
 
-	boxliteClient, err := blclient.NewClient(ctx, buildBoxliteClientConfig(cfg, logger))
+	var runtimeLogsManager *runtimelogs.Manager
+	if cfg.RuntimeLogsCollectorUrl != "" {
+		runtimeLogsManager = runtimelogs.NewManager(ctx, runtimelogs.ManagerConfig{
+			CollectorEndpoint: cfg.RuntimeLogsCollectorUrl,
+			RunnerToken:       cfg.ApiToken,
+			Queue: runtimelogs.QueueConfig{
+				MaxTotalBytes: cfg.RuntimeLogsQueueMaxBytes,
+				MaxOrgBytes:   cfg.RuntimeLogsQueueOrgMaxBytes,
+			},
+			RateLimit: boxlite.RunnerRuntimeLogConfig{
+				RecordsPerSec: cfg.RuntimeLogsRecordsPerSec,
+				RecordsBurst:  cfg.RuntimeLogsRecordsBurst,
+				BytesPerSec:   cfg.RuntimeLogsBytesPerSec,
+				BytesBurst:    cfg.RuntimeLogsBytesBurst,
+				MaxLineBytes:  cfg.RuntimeLogsMaxLineBytes,
+			},
+			Logger: logger,
+		})
+	}
+
+	clientCfg := buildBoxliteClientConfig(cfg, logger)
+	clientCfg.RuntimeLogs = runtimeLogsManager
+	boxliteClient, err := blclient.NewClient(ctx, clientCfg)
 	if err != nil {
+		if runtimeLogsManager != nil {
+			runtimeLogsManager.Shutdown(2 * time.Second)
+		}
 		logger.Error("Error creating BoxLite client", "error", err)
 		return 2
 	}
 	defer boxliteClient.Close()
+	if runtimeLogsManager != nil {
+		defer runtimeLogsManager.Shutdown(5 * time.Second)
+	}
 
 	logger.Info("BoxLite runtime initialized")
 

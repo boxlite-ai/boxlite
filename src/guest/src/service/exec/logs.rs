@@ -26,10 +26,38 @@ enum State {
     Finishing(watch::Receiver<bool>),
 }
 
+pub(crate) const LOG_SOURCE_FILTER_HEADER: &str = "x-boxlite-log-source-filter";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LogSourceFilter {
+    pub(crate) main: bool,
+    pub(crate) exec: bool,
+}
+
+impl Default for LogSourceFilter {
+    fn default() -> Self {
+        Self {
+            main: true,
+            exec: true,
+        }
+    }
+}
+
+impl LogSourceFilter {
+    pub(crate) fn admits(self, main: bool) -> bool {
+        if main {
+            self.main
+        } else {
+            self.exec
+        }
+    }
+}
+
 struct Session {
     events: mpsc::Sender<LogEvent>,
     skipped: Arc<AtomicU64>,
     ack: oneshot::Receiver<()>,
+    filter: LogSourceFilter,
 }
 
 pub(crate) struct Reader(mpsc::Sender<LogEvent>);
@@ -39,7 +67,13 @@ impl Logs {
     pub(super) fn subscribe(
         &self,
         mut requests: impl futures::Stream<Item = Result<LogRequest, Status>> + Send + Unpin + 'static,
+        filter: LogSourceFilter,
     ) -> Result<BoxStream<'static, Result<LogEvent, Status>>, Status> {
+        if !filter.main && !filter.exec {
+            return Err(Status::invalid_argument(
+                "at least one log source must be enabled",
+            ));
+        }
         let mut slot = self.0.lock().unwrap();
         match &*slot {
             State::Active(s) if !s.events.is_closed() => {
@@ -57,6 +91,7 @@ impl Logs {
             events,
             skipped: skipped.clone(),
             ack,
+            filter,
         });
         Ok(Box::pin(async_stream::try_stream! {
             loop {
@@ -73,7 +108,13 @@ impl Logs {
                     None => {
                         // Closing admission drops the last sender once every reader has finished.
                         yield LogEvent { event: Some(Event::Drained(true)), ..Default::default() };
-                        if matches!(requests.next().await, Some(Ok(LogRequest { acknowledge: true }))) {
+                        if matches!(
+                            requests.next().await,
+                            Some(Ok(LogRequest {
+                                acknowledge: true,
+                                ..
+                            }))
+                        ) {
                             let _ = done.send(());
                         }
                         break;
@@ -83,7 +124,12 @@ impl Logs {
         }))
     }
 
-    pub(crate) fn reader(&self, tty: bool, workload: Option<&SshWorkload>) -> Option<Reader> {
+    pub(crate) fn reader(
+        &self,
+        tty: bool,
+        workload: Option<&SshWorkload>,
+        is_main: bool,
+    ) -> Option<Reader> {
         if tty || !matches!(workload, None | Some(SshWorkload::Exec { .. })) {
             return None;
         }
@@ -91,7 +137,7 @@ impl Logs {
         let State::Active(session) = &*slot else {
             return None;
         };
-        if session.events.is_closed() {
+        if session.events.is_closed() || !session.filter.admits(is_main) {
             return None;
         }
         // One sender belongs to the session and one to each active reader.

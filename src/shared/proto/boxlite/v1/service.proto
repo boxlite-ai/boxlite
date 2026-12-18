@@ -707,6 +707,9 @@ message ExecStreamOutputFinished {
 // Open first. Acknowledge only after receiving drained.
 message LogRequest {
   bool acknowledge = 1;
+  // Optional source exclusions on open. Omitting both admits main and non-TTY exec.
+  bool exclude_main = 2;
+  bool exclude_exec = 3;
 }
 
 message LogEvent {

@@ -25,6 +25,7 @@ mod network;
 mod options;
 mod registries;
 mod rest;
+mod runner_logs;
 mod runtime;
 mod ssh;
 #[cfg(test)]
@@ -105,6 +106,7 @@ pub use network::*;
 pub use options::*;
 pub use registries::*;
 pub use rest::*;
+pub use runner_logs::*;
 pub use runtime::*;
 pub use ssh::*;
 pub use util::*;

@@ -40,6 +40,9 @@ type CreateBoxDTO struct {
 	// Requires explicit authorization on the Runner process; omitted means off.
 	NestedVirtualization bool `json:"nestedVirtualization,omitempty"`
 
+	// Control-plane authorized runtime logs policy and persistent boot epoch.
+	RuntimeLogs *RuntimeLogsPolicyDTO `json:"runtimeLogs,omitempty"`
+
 	// Nullable for backward compatibility
 	OrganizationId *string `json:"organizationId,omitempty"`
 	RegionId       *string `json:"regionId,omitempty"`
@@ -48,6 +51,13 @@ type CreateBoxDTO struct {
 	// It prevents a concurrent deletion from turning adoption into creation.
 	RequireExisting bool `json:"-"`
 } //	@name	CreateBoxDTO
+
+// RuntimeLogsPolicyDTO carries control-plane runtime log authorization for one boot.
+type RuntimeLogsPolicyDTO struct {
+	MainEnabled bool   `json:"mainEnabled"`
+	ExecEnabled bool   `json:"execEnabled"`
+	Epoch       uint32 `json:"epoch"`
+} //	@name	RuntimeLogsPolicyDTO
 
 // Same outbound policy shape as CreateBoxDTO; an omitted field is left unchanged.
 type UpdateNetworkSettingsDTO struct {

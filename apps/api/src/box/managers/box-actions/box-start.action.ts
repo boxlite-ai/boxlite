@@ -143,8 +143,16 @@ export class BoxStartAction extends BoxAction {
       runnerAdapter,
       this.configService.getOrThrow('runnerHealthTimeout') * 1000,
     )
+    const runtimeLogs = await this.resolveRuntimeLogsPolicy(box.organizationId)
+    const hasRuntimeLogs = runtimeLogs.mainLogsEnabled || runtimeLogs.execLogsEnabled
     if (fenceCommittedSnapshot) {
-      await runnerAdapter.createBox(dispatchBox, image, metadata, nestedVirtualization, true)
+      if (hasRuntimeLogs) {
+        await runnerAdapter.createBox(dispatchBox, image, metadata, nestedVirtualization, true, runtimeLogs)
+      } else {
+        await runnerAdapter.createBox(dispatchBox, image, metadata, nestedVirtualization, true)
+      }
+    } else if (hasRuntimeLogs) {
+      await runnerAdapter.createBox(dispatchBox, image, metadata, nestedVirtualization, false, runtimeLogs)
     } else {
       await runnerAdapter.createBox(dispatchBox, image, metadata, nestedVirtualization)
     }
@@ -203,10 +211,27 @@ export class BoxStartAction extends BoxAction {
       throw error
     }
     if (!(await ownsBoxLock(this.redisLockProvider, box.id, context))) return DONT_SYNC_AGAIN
-    await runnerAdapter.startBox(dispatchBox.id, dispatchBox.authToken, metadata, box)
+    const runtimeLogs = await this.resolveRuntimeLogsPolicy(box.organizationId)
+    if (runtimeLogs.mainLogsEnabled || runtimeLogs.execLogsEnabled) {
+      await runnerAdapter.startBox(dispatchBox.id, dispatchBox.authToken, metadata, box, runtimeLogs)
+    } else {
+      await runnerAdapter.startBox(dispatchBox.id, dispatchBox.authToken, metadata, box)
+    }
 
     await this.updateBoxState(box, BoxState.STARTING, context)
     return SYNC_AGAIN
+  }
+
+  private async resolveRuntimeLogsPolicy(organizationId: string) {
+    if (typeof this.organizationService.readRuntimeLogsPolicy !== 'function') {
+      return { mainLogsEnabled: false, execLogsEnabled: false }
+    }
+    try {
+      return await this.organizationService.readRuntimeLogsPolicy(organizationId)
+    } catch (error) {
+      this.logger.warn(`Failed to read runtime logs policy for org ${organizationId}; defaulting to disabled: ${error}`)
+      return { mainLogsEnabled: false, execLogsEnabled: false }
+    }
   }
 
   private async resolveBoxVolumes(box: Box): Promise<Box['volumes']> {
