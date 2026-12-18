@@ -30,6 +30,9 @@ export class User {
   })
   emailVerified: boolean
 
+  @Column({ name: 'registration_consent_pending', type: 'boolean', default: false })
+  registrationConsentPending?: boolean
+
   @Column('simple-json')
   publicKeys: UserPublicKey[]
 

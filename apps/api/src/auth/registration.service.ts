@@ -36,7 +36,8 @@ export class RegistrationService {
     const token = this.config.get('turnstile') || !legal ? registrationToken(body) : undefined
     const id = jwtUserId(identity)!
     const existing = await this.users.findOne(id)
-    if (existing) return { user: UserDto.fromUser(existing), created: false }
+    if (existing && !(legal && existing.registrationConsentPending))
+      return { user: UserDto.fromUser(existing), created: false }
 
     const consent = legal ? registrationConsent(body, legal) : undefined
     const rawEmail = identity.cid && identity.uid ? identity.sub : identity.email
@@ -45,6 +46,12 @@ export class RegistrationService {
     }
     const email = normalizeRegistrationEmail(rawEmail)
     if (token !== undefined) await this.turnstile.verify(token)
+
+    const finishExisting = async (user: NonNullable<typeof existing>) => {
+      if (user.registrationConsentPending && consent) await this.users.completeLinkedRegistration(id, consent)
+      return { user: UserDto.fromUser(user), created: false }
+    }
+    if (existing) return finishExisting(existing)
 
     let user
     try {
@@ -64,7 +71,7 @@ export class RegistrationService {
     } catch (error) {
       if (error instanceof UserAlreadyExistsException) {
         const existing = await this.users.findOne(id)
-        if (existing) return { user: UserDto.fromUser(existing), created: false }
+        if (existing) return finishExisting(existing)
       }
       throw error
     }

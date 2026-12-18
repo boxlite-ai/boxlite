@@ -167,6 +167,18 @@ export class UserService {
     })
   }
 
+  async completeLinkedRegistration(id: string, consent: AcceptedLegalVersions): Promise<void> {
+    await this.dataSource.transaction(async (em) => {
+      // Only one concurrent submission can clear the marker. An insert failure rolls it back.
+      const result = await em.update(
+        User,
+        { id, registrationConsentPending: true },
+        { registrationConsentPending: false },
+      )
+      if (result.affected) await em.insert(RegistrationConsent, { userId: id, ...consent })
+    })
+  }
+
   async findOne(id: string): Promise<User | null> {
     return this.userRepository.findOne({ where: { id } })
   }
