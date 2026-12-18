@@ -17,6 +17,8 @@ pub(crate) mod checkpoint;
 mod contracts;
 pub use contracts::*;
 pub mod controller;
+#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+pub(crate) mod disk_chain;
 pub mod engine;
 pub mod exit_info;
 pub mod factory;
@@ -250,6 +252,9 @@ pub struct BlockDevice {
     pub read_only: bool,
     /// Disk image format.
     pub format: DiskFormat,
+    /// Start as a 0-byte placeholder disk until bound at runtime.
+    #[serde(default)]
+    pub deferred: bool,
 }
 
 /// Collection of block device attachments from host to guest.
@@ -409,6 +414,7 @@ mod tests {
             disk_path: PathBuf::from("/tmp/test.qcow2"),
             read_only: false,
             format: DiskFormat::Qcow2,
+            deferred: false,
         };
 
         assert_eq!(device.block_id, "vda");
@@ -427,6 +433,7 @@ mod tests {
             disk_path: PathBuf::from("/tmp/test.qcow2"),
             read_only: false,
             format: DiskFormat::Qcow2,
+            deferred: false,
         });
         assert_eq!(devices.devices().len(), 1);
 
@@ -435,6 +442,7 @@ mod tests {
             disk_path: PathBuf::from("/tmp/scratch.raw"),
             read_only: true,
             format: DiskFormat::Raw,
+            deferred: false,
         });
         assert_eq!(devices.devices().len(), 2);
 
@@ -472,6 +480,7 @@ mod tests {
             disk_path: PathBuf::from("/tmp/test.qcow2"),
             read_only: true,
             format: DiskFormat::Qcow2,
+            deferred: false,
         };
 
         let json = serde_json::to_string(&device).unwrap();

@@ -153,12 +153,14 @@ fn runtime_like_spec(test_box: &TestBox, kernel: Option<PreparedKernel>) -> Inst
         disk_path: PathBuf::from("/disks/disk.qcow2"),
         read_only: false,
         format: DiskFormat::Qcow2,
+        deferred: false,
     });
     spec.block_devices.add(BlockDevice {
         block_id: "vdb".to_string(),
         disk_path: PathBuf::from("/bases/guest.ext4"),
         read_only: true,
         format: DiskFormat::Raw,
+        deferred: false,
     });
     spec.guest_rootfs.strategy = Strategy::Disk {
         disk_path: PathBuf::from("/bases/guest.ext4"),
@@ -225,6 +227,55 @@ fn nested_virtualization_reaches_native_boot() {
     spec.nested_virtualization = true;
     assert!(build_config(&spec).unwrap().nested_virtualization);
     assert!(Native.create(spec).is_ok());
+}
+
+#[test]
+fn native_create_validates_deferred_disks() {
+    let test_box = TestBox::new();
+    let kernel = test_box.stage_kernel(&fake_kernel(), None);
+
+    // Read-only deferred disk must be rejected at Native::create.
+    let mut ro_spec = runtime_like_spec(&test_box, Some(kernel.clone()));
+    ro_spec.block_devices.add(BlockDevice {
+        block_id: "vdc".into(),
+        disk_path: PathBuf::new(),
+        read_only: true,
+        format: DiskFormat::Raw,
+        deferred: true,
+    });
+    let err = Native
+        .create(ro_spec)
+        .err()
+        .expect("read-only deferred disk must fail");
+    assert!(matches!(err, BoxliteError::InvalidArgument(_)), "{err:?}");
+
+    // Deferred disk with non-empty path must be rejected at Native::create.
+    let mut path_spec = runtime_like_spec(&test_box, Some(kernel.clone()));
+    path_spec.block_devices.add(BlockDevice {
+        block_id: "vdc".into(),
+        disk_path: PathBuf::from("/tmp/not-empty.raw"),
+        read_only: false,
+        format: DiskFormat::Raw,
+        deferred: true,
+    });
+    let err = Native
+        .create(path_spec)
+        .err()
+        .expect("deferred disk with path must fail");
+    assert!(matches!(err, BoxliteError::InvalidArgument(_)), "{err:?}");
+
+    // Writable deferred disk with empty path must succeed.
+    let mut ok_spec = runtime_like_spec(&test_box, Some(kernel));
+    ok_spec.block_devices.add(BlockDevice {
+        block_id: "vdc".into(),
+        disk_path: PathBuf::new(),
+        read_only: false,
+        format: DiskFormat::Raw,
+        deferred: true,
+    });
+    let cfg = build_config(&ok_spec).unwrap();
+    assert!(cfg.disks.iter().any(|d| d.block_id == "vdc" && d.deferred));
+    assert!(Native.create(ok_spec).is_ok());
 }
 
 #[test]
@@ -599,6 +650,7 @@ async fn grows_a_disk_through_the_shim_control_socket() {
         disk_path: disk.clone(),
         read_only: false,
         format: DiskFormat::Raw,
+        deferred: false,
     });
 
     let mut options = BoxOptions::default();
@@ -632,7 +684,7 @@ async fn grows_a_disk_through_the_shim_control_socket() {
                     block_id: "vda".into(),
                     bytes,
                 },
-                None,
+                &[],
                 Duration::from_secs(15),
             )
             .unwrap()

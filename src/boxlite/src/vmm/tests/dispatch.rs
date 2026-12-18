@@ -116,7 +116,7 @@ fn vm_contract_libkrun_listener_rejects_native_devices() {
     })
     .unwrap();
     let assert_unsupported = |op| {
-        let result = vmm_socket::exchange(&path, op, None, WAIT).unwrap();
+        let result = vmm_socket::exchange(&path, op, &[], WAIT).unwrap();
         assert!(matches!(
             result,
             Err(vmm_socket::ControlError::Unsupported(_))
@@ -128,6 +128,127 @@ fn vm_contract_libkrun_listener_rejects_native_devices() {
     });
     #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
     assert_unsupported(ControlOp::ListMounts);
+}
+
+#[test]
+fn vm_contract_dispatch_attach_disk_respects_engine_capabilities_and_errors() {
+    use crate::vmm::DiskFormat;
+
+    let dir = tempfile::tempdir().unwrap();
+    let libkrun_path = dir.path().join("libkrun.sock");
+    let _libkrun = serve_control(&libkrun_path, VmmKind::Libkrun, || {
+        Some(Arc::new(Devices::default()))
+    })
+    .unwrap();
+    let file = tempfile::tempfile().unwrap();
+    let result = vmm_socket::exchange(
+        &libkrun_path,
+        ControlOp::AttachDisk {
+            block_id: "vda".into(),
+            formats: vec![DiskFormat::Raw],
+        },
+        std::slice::from_ref(&file),
+        WAIT,
+    )
+    .unwrap();
+    assert!(
+        matches!(result, Err(vmm_socket::ControlError::Unsupported(_))),
+        "libkrun must reject AttachDisk, got {result:?}"
+    );
+
+    let native_path = dir.path().join("native.sock");
+    let _native = serve_control(&native_path, VmmKind::Native, || {
+        Some(Arc::new(Devices::default()))
+    })
+    .unwrap();
+    let result = vmm_socket::exchange(
+        &native_path,
+        ControlOp::AttachDisk {
+            block_id: "vda".into(),
+            formats: vec![DiskFormat::Raw],
+        },
+        std::slice::from_ref(&file),
+        WAIT,
+    )
+    .unwrap();
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    assert_eq!(
+        result,
+        Err(vmm_socket::ControlError::Unsupported("attach_disk".into()))
+    );
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    assert_eq!(
+        result,
+        Err(vmm_socket::ControlError::Unsupported(
+            "device control".into()
+        ))
+    );
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        struct Attacher;
+        impl VmControl for Attacher {
+            fn attach_disk(
+                &self,
+                block_id: &str,
+                layers: Vec<(File, DiskFormat)>,
+                timeout: Duration,
+            ) -> VmmResult<u64> {
+                assert_eq!(timeout, Duration::from_secs(10));
+                assert_eq!(layers.len(), 2);
+                assert_eq!(layers[0].1, DiskFormat::Qcow2);
+                assert_eq!(layers[1].1, DiskFormat::Raw);
+                match block_id {
+                    "vda" => Ok(64 * 1024 * 1024),
+                    "bound" => Err(io::Error::new(io::ErrorKind::AlreadyExists, "busy").into()),
+                    "bad" => Err(io::Error::from(io::ErrorKind::InvalidData).into()),
+                    _ => Err(io::Error::from(io::ErrorKind::PermissionDenied).into()),
+                }
+            }
+        }
+        let path = dir.path().join("attach.sock");
+        let _listener = serve_control(&path, VmmKind::Native, || Some(Arc::new(Attacher))).unwrap();
+        let f1 = tempfile::tempfile().unwrap();
+        let f2 = tempfile::tempfile().unwrap();
+        let op = |id: &str| ControlOp::AttachDisk {
+            block_id: id.into(),
+            formats: vec![DiskFormat::Qcow2, DiskFormat::Raw],
+        };
+        assert_eq!(
+            vmm_socket::exchange(
+                &path,
+                op("vda"),
+                &[f1.try_clone().unwrap(), f2.try_clone().unwrap()],
+                WAIT
+            )
+            .unwrap(),
+            Ok(vmm_socket::ControlReply::DiskSize(64 * 1024 * 1024))
+        );
+        assert!(matches!(
+            vmm_socket::exchange(
+                &path,
+                op("bound"),
+                &[f1.try_clone().unwrap(), f2.try_clone().unwrap()],
+                WAIT
+            )
+            .unwrap(),
+            Err(vmm_socket::ControlError::AlreadyBound(_))
+        ));
+        assert!(matches!(
+            vmm_socket::exchange(
+                &path,
+                op("bad"),
+                &[f1.try_clone().unwrap(), f2.try_clone().unwrap()],
+                WAIT
+            )
+            .unwrap(),
+            Err(vmm_socket::ControlError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            vmm_socket::exchange(&path, op("denied"), &[f1, f2], WAIT).unwrap(),
+            Err(vmm_socket::ControlError::InvalidInput(_))
+        ));
+    }
 }
 
 #[test]
@@ -152,7 +273,7 @@ fn vm_contract_replacement_listener_survives_old_request_completion() {
     })
     .unwrap();
     let request = |command| {
-        vmm_socket::exchange(&path, ControlOp::Vm { command }, None, WAIT)
+        vmm_socket::exchange(&path, ControlOp::Vm { command }, &[], WAIT)
             .unwrap()
             .unwrap()
     };
@@ -232,7 +353,7 @@ fn vm_contract_save_is_unsupported() {
         command: VmCommand::Save,
     };
     assert!(matches!(
-        vmm_socket::exchange(&path, op, None, WAIT).unwrap(),
+        vmm_socket::exchange(&path, op, &[], WAIT).unwrap(),
         Err(vmm_socket::ControlError::Unsupported(_))
     ));
 }

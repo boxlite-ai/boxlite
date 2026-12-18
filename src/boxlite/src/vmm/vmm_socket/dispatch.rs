@@ -13,9 +13,9 @@ pub(in crate::vmm) fn serve_control(
 ) -> io::Result<ControlListener> {
     let caps = EngineCapabilities::for_engine(kind);
     let (shutdown, closed) = oneshot::channel();
-    serve_until(path, closed, move |op, file| {
+    serve_until(path, closed, move |op, files| {
         let vm = control().ok_or_else(|| ControlError::Failed("VM exited".into()))?;
-        handle_control_op(vm.as_ref(), &caps, op, file)
+        handle_control_op(vm.as_ref(), &caps, op, files)
     })?;
     Ok(shutdown)
 }
@@ -27,7 +27,7 @@ fn handle_control_op(
     vm: &dyn VmControl,
     caps: &EngineCapabilities,
     op: ControlOp,
-    _file: Option<File>,
+    files: Vec<File>,
 ) -> ControlResponse {
     if !op.supported_by(caps) {
         return Err(ControlError::Unsupported("device control".into()));
@@ -56,8 +56,36 @@ fn handle_control_op(
                 }
                 other => control_error(other),
             }),
+        ControlOp::AttachDisk { block_id, formats } => {
+            if files.is_empty() || files.len() != formats.len() {
+                return Err(ControlError::InvalidInput(format!(
+                    "attach_disk expected {} file descriptor(s), got {}",
+                    formats.len(),
+                    files.len()
+                )));
+            }
+            let layers = files.into_iter().zip(formats).collect();
+            vm.attach_disk(&block_id, layers, ENGINE_TIMEOUT)
+                .map(ControlReply::DiskSize)
+                .map_err(|error| match error {
+                    VmmError::Io(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                        ControlError::AlreadyBound(e.to_string())
+                    }
+                    VmmError::Io(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::InvalidInput
+                                | io::ErrorKind::InvalidData
+                                | io::ErrorKind::PermissionDenied
+                        ) =>
+                    {
+                        ControlError::InvalidInput(e.to_string())
+                    }
+                    other => control_error(other),
+                })
+        }
         #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
-        op => mount(vm, op, _file),
+        op => mount(vm, op, files.into_iter().next()),
     }
 }
 
@@ -87,8 +115,8 @@ fn dispatch_checks_each_device_before_calling_the_engine() {
             block_id: "vda".into(),
             bytes: 4096,
         };
-        let resize = handle_control_op(&vm, &caps, disk, None);
-        let list = handle_control_op(&vm, &caps, ControlOp::ListMounts, None);
+        let resize = handle_control_op(&vm, &caps, disk, Vec::new());
+        let list = handle_control_op(&vm, &caps, ControlOp::ListMounts, Vec::new());
         if disk_resize {
             assert!(matches!(resize, Ok(ControlReply::DiskSize(4096))));
         } else {
