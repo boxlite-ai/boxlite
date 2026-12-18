@@ -95,6 +95,17 @@ func (c *Client) checkPublicName(ctx context.Context, lease *checkpoint.TargetLe
 	if err != nil || slices.Contains(ids, target) {
 		return err
 	}
+	// NativeTargets lists the published Box first, then its predecessor.
+	// Recreating the public name would discard both cleanup identities.
+	if len(ids) == 2 {
+		previous, err := c.runtime.GetInfo(ctx, ids[1])
+		if err != nil && !boxlite.IsNotFound(err) {
+			return err
+		}
+		if err == nil && previous.ID == ids[1] {
+			return fmt.Errorf("checkpoint predecessor %s still needs cleanup", previous.ID)
+		}
+	}
 	info, err := c.runtime.GetInfo(ctx, target)
 	if boxlite.IsNotFound(err) {
 		return nil

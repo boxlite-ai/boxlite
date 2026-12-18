@@ -1458,6 +1458,8 @@ the Runner journal before retrying. Already published mappings remain valid.
 
 An empty restore key cannot establish ownership. A returning ordinary
 import clears the obsolete mapping before it takes the public name.
+If the published disk is gone but its predecessor remains, retry deletion
+before creating or importing a replacement.
 An unpublished create has no claim on the public name, even after a
 retry. Explicit deletion removes independently verified disks even when a
 conflicting candidate remains. The Runner reports the conflict for inspection.
