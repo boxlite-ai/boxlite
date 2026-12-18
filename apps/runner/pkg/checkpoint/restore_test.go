@@ -530,7 +530,7 @@ func TestMigrationCancellationPreservesPublishedDiskAndRejectsConflictingDeliver
 			invalid.OperationID = uuid.NewString()
 			invalid.Archive.CheckpointID = invalid.OperationID
 		}
-		if err := lease.CancelMigration(invalid); err == nil {
+		if _, err := lease.CancelMigration(invalid, nil); err == nil {
 			t.Fatalf("accepted invalid cancellation: %s", change)
 		}
 	}
@@ -539,7 +539,7 @@ func TestMigrationCancellationPreservesPublishedDiskAndRejectsConflictingDeliver
 	next.OperationID = uuid.NewString()
 	next.Archive.CheckpointID = next.OperationID
 	for _, cancel := range []RestoreRequest{next, next, req} {
-		if err := lease.CancelMigration(cancel); err != nil {
+		if _, err := lease.CancelMigration(cancel, nil); err != nil {
 			t.Fatal(err)
 		}
 		if id, err := restorer.Operations.Resolve(req.Target); err != nil || id != accepted.NativeID {
@@ -549,7 +549,7 @@ func TestMigrationCancellationPreservesPublishedDiskAndRejectsConflictingDeliver
 	if err := os.WriteFile(lease.path, []byte("corrupt"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := lease.CancelMigration(next); err == nil {
+	if _, err := lease.CancelMigration(next, nil); err == nil {
 		t.Fatal("cancellation replaced a corrupt journal")
 	}
 }
@@ -563,7 +563,7 @@ func TestMigrationRollbackFencesDelayedCreateBeforeItReachesTheRunner(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = lease.CancelMigration(req)
+	_, err = lease.CancelMigration(req, nil)
 	lease.Close()
 	if err != nil {
 		t.Fatal(err)
@@ -582,7 +582,7 @@ func TestMigrationRollbackFencesDelayedCreateBeforeItReachesTheRunner(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = lease.CancelMigration(req)
+	_, err = lease.CancelMigration(req, nil)
 	lease.Close()
 	if err != nil {
 		t.Fatal(err)

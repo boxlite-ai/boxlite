@@ -7,6 +7,8 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -325,15 +327,15 @@ func TestMigrationCleanupRemovesOnlyTheIdentifiedDisk(t *testing.T) {
 		Target: target, OperationID: operation, Sequence: 1, Mode: "create",
 		PlatformEnv: map[string]string{"BOXLITE_BOX_ID": target},
 		Archive: checkpoint.Artifact{
-			Reference: checkpoint.Reference{CheckpointID: operation, ExportJobID: uuid.NewString(), SourceBoxID: target, ArcPath: "gs://bucket/disk"},
-			SizeBytes: 1, SHA256: strings.Repeat("a", 64), PinnedImage: "app@sha256:" + strings.Repeat("b", 64),
+			Reference:      checkpoint.Reference{CheckpointID: operation, ExportJobID: uuid.NewString(), SourceBoxID: target, ArcPath: "gs://bucket/disk"},
+			SourceNativeID: "source", SizeBytes: 1, SHA256: strings.Repeat("a", 64), PinnedImage: "app@sha256:" + strings.Repeat("b", 64),
 		},
 	}
 	var removed atomic.Int32
 	client := checkpointRESTClient(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.Method + " " + r.URL.Path {
-		case "GET /v1/boxes/checkpoint-" + operation:
+		case "GET /v1/boxes/candidate":
 			_, _ = io.WriteString(w, checkpointWireBox("candidate", "checkpoint-"+operation, "stopped", "app"))
 		case "DELETE /v1/boxes/candidate":
 			removed.Add(1)
@@ -354,6 +356,18 @@ func TestMigrationCleanupRemovesOnlyTheIdentifiedDisk(t *testing.T) {
 			w.WriteHeader(http.StatusBadRequest)
 		}
 	})
+	// Cancel an accepted import by its recorded native ID.
+	root := client.checkpointOperations().Root
+	if err := os.MkdirAll(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	intent, err := json.Marshal(map[string]any{"version": 1, "request": req, "stage": "accepted", "acceptedId": "candidate", "publishedId": "candidate"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, fmt.Sprintf("%x.json", sha256.Sum256([]byte(target)))), intent, 0600); err != nil {
+		t.Fatal(err)
+	}
 	if err := client.CancelMigration(ctx, req); err != nil || removed.Load() != 1 {
 		t.Fatalf("candidate cleanup: removed=%d, err=%v", removed.Load(), err)
 	}

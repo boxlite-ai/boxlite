@@ -1469,9 +1469,13 @@ Source cleanup checks the captured native ID before removing the disk.
 A name match alone cannot authorize deletion. If the native row disappears
 but its directory remains, discard stays pending until the directory is gone.
 
-Target rollback records the candidate's native ID in the checkpoint journal
-before asking the runtime to remove it. If the runtime drops its row first,
-a retry checks the stored ID and removes only that orphaned directory.
+Target rollback records the native ID and cancellation together before
+removal. During an interrupted import the temporary name only locates a
+candidate. The target checks the native SQLite row against the public
+Box ID, operation and sequence before accepting or reclaiming it.
+
+Canceling before import leaves any same-named Box untouched. If the runtime
+drops its row first, a retry reclaims only the recorded ID's directory.
 A newer disk for the same public Box remains intact.
 
 Run `make test:integration:runner FILTER='^TestMigrationNativeDiskAcrossIndependentRunners$'`

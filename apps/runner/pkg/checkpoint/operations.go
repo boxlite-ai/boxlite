@@ -212,64 +212,57 @@ func (l *TargetLease) NativeTargets() ([]string, error) {
 	return ids, nil
 }
 
-// CancelMigration persists the operation fence before its caller removes the
-// deterministic candidate. A newer journal retains its published identity.
-func (l *TargetLease) CancelMigration(req RestoreRequest) error {
+// CancelMigration binds cleanup to a native ID in the same journal write
+// that fences late imports. Only an interrupted import can own a name
+// without an accepted ID.
+func (l *TargetLease) CancelMigration(req RestoreRequest, lookup func() (string, error)) (string, error) {
 	if err := req.validate(); err != nil {
-		return err
+		return "", err
 	}
 	if req.Target != l.target || req.Mode != "create" || req.OperationID != req.Archive.CheckpointID {
-		return fmt.Errorf("invalid migration cancellation")
+		return "", fmt.Errorf("invalid migration cancellation")
 	}
 	record, err := l.read()
 	if err != nil {
-		return err
-	}
-	if record != nil && (record.Retired || record.Request.Sequence > req.Sequence) {
-		return nil
-	}
-	if record != nil && record.Request.Sequence == req.Sequence && record.Request.OperationID != req.OperationID {
-		return fmt.Errorf("conflicting migration sequence")
-	}
-	if record != nil && record.Request.OperationID == req.OperationID {
-		record.Stage = "invalidated"
-		return l.write(*record)
-	}
-	fence := restoreRecord{Version: 1, Request: req, Stage: "invalidated"}
-	if record != nil {
-		fence.PublishedID = record.PublishedID
-		fence.RollbackIDs = record.RollbackIDs
-	}
-	return l.write(fence)
-}
-
-// Bind a rollback to its native disk before removal can discard the name.
-// A newer restore can replace the journal's active request between retries.
-func (l *TargetLease) MigrationRollbackID(req RestoreRequest, found string) (string, error) {
-	record, err := l.read()
-	if err != nil || record == nil {
 		return "", err
 	}
 	key := fmt.Sprintf("%s/%d", req.OperationID, req.Sequence)
-	if id := record.RollbackIDs[key]; id != "" {
-		return id, nil
+	if record != nil {
+		// A newer operation may have replaced the active request between retries.
+		if id := record.RollbackIDs[key]; id != "" {
+			return id, nil
+		}
+		if record.Retired || record.Request.Sequence > req.Sequence {
+			return "", nil
+		}
+		sameSequence := record.Request.Sequence == req.Sequence
+		sameOperation := record.Request.OperationID == req.OperationID
+		if sameSequence != sameOperation {
+			return "", fmt.Errorf("conflicting migration sequence")
+		}
 	}
-	if record.Retired || record.Request.OperationID != req.OperationID || record.Request.Sequence != req.Sequence ||
-		record.Stage != "invalidated" || req.Target != l.target {
-		return "", nil
+	if record == nil || record.Request.Sequence < req.Sequence {
+		fence := restoreRecord{Version: 1, Request: req, Stage: "invalidated"}
+		if record != nil {
+			fence.PublishedID = record.PublishedID
+			fence.RollbackIDs = record.RollbackIDs
+		}
+		return "", l.write(fence)
 	}
 	id := record.AcceptedID
-	if id == "" {
-		id = found
+	if id == "" && record.Stage == "importing" {
+		id, err = lookup()
+		if err != nil {
+			return "", err
+		}
 	}
-	if id == "" {
-		return "", nil
+	if id != "" {
+		if record.RollbackIDs == nil {
+			record.RollbackIDs = make(map[string]string)
+		}
+		record.RollbackIDs[key] = id
 	}
-	if record.RollbackIDs == nil {
-		record.RollbackIDs = make(map[string]string)
-	}
-	record.AcceptedID = id
-	record.RollbackIDs[key] = id
+	record.Stage = "invalidated"
 	return id, l.write(*record)
 }
 

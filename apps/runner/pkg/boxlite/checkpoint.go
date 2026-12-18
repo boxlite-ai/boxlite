@@ -5,7 +5,9 @@ package boxlite
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 
 	boxlite "github.com/boxlite-ai/boxlite/sdks/go"
@@ -58,38 +60,17 @@ func (c *Client) CancelMigration(ctx context.Context, req checkpoint.RestoreRequ
 		return err
 	}
 	defer lease.Close()
-	if err := lease.CancelMigration(req); err != nil {
-		return err
-	}
-	name := "checkpoint-" + req.OperationID
-	info, err := c.runtime.GetInfo(ctx, name)
-	if err != nil && !boxlite.IsNotFound(err) {
-		return err
-	}
-	var found string
-	if err == nil {
-		if info.Name != name {
-			return fmt.Errorf("unexpected candidate identity for migration %s", req.OperationID)
+	id, err := lease.CancelMigration(req, func() (string, error) {
+		candidate, err := c.unpublishedCheckpoint(ctx, lease)
+		if err != nil || candidate == nil {
+			return "", err
 		}
-		found = info.ID
-	}
-	id, err := lease.MigrationRollbackID(req, found)
+		return candidate.ID, nil
+	})
 	if err != nil || id == "" {
 		return err
 	}
-	id, err = validutil.SafePathElement(id)
-	if err != nil {
-		return err
-	}
-	if found == id {
-		if err := c.removeMigrationDisk(ctx, lease, req.Target, id); err != nil && !boxlite.IsNotFound(err) {
-			return err
-		}
-	}
-	if err := c.reclaimMigrationDirectory(ctx, id); err != nil {
-		return err
-	}
-	if err := c.removeMigrationReceipt(id); err != nil {
+	if err := c.cleanupMigrationDisk(ctx, lease, req.Target, id); err != nil {
 		return err
 	}
 	return lease.FinishMigrationRollback(req)
@@ -131,6 +112,10 @@ func (c *Client) DiscardMigrationSource(ctx context.Context, target, nativeID st
 		return err
 	}
 	defer lease.Close()
+	return c.cleanupMigrationDisk(ctx, lease, target, nativeID)
+}
+
+func (c *Client) cleanupMigrationDisk(ctx context.Context, lease *checkpoint.TargetLease, target, nativeID string) error {
 	id, err := validutil.SafePathElement(nativeID)
 	if err != nil {
 		return err
@@ -141,7 +126,7 @@ func (c *Client) DiscardMigrationSource(ctx context.Context, target, nativeID st
 		return err
 	}
 	if err == nil && info.ID == id {
-		if err := c.removeMigrationDisk(ctx, lease, target, id); err != nil && !boxlite.IsNotFound(err) {
+		if err := c.removeMigrationDisk(context.WithoutCancel(ctx), lease, target, id); err != nil && !boxlite.IsNotFound(err) {
 			return err
 		}
 	}
@@ -205,6 +190,19 @@ func (n nativeCheckpointRecovery) Lookup(ctx context.Context, target, key string
 		defer bx.Close()
 		if info.Name != target || bx.ID() != info.ID || !bx.RunnerMatchesRestore(key) {
 			return nil, fmt.Errorf("cannot verify checkpoint candidate %s for this restore", info.ID)
+		}
+	}
+	if key != "" && n.migration {
+		mounted, err := n.client.migrationRequiresAgents(ctx, info.ID)
+		if err != nil {
+			return nil, err
+		}
+		if mounted != n.requiresAgents {
+			return nil, fmt.Errorf("migration candidate mounts differ from the archive")
+		}
+		root, owner := n.client.agentRoot()
+		if mounted && !hasCodexReceipt(root, owner, info.ID) {
+			return nil, fmt.Errorf("unpublished migration candidate lacks a verified agent bind")
 		}
 	}
 	return &checkpoint.NativeBox{ID: info.ID, State: string(info.State), PID: info.PID}, nil

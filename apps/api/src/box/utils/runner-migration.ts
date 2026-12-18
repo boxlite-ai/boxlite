@@ -70,31 +70,35 @@ export async function migrationAgentTarget(
     .addOrderBy('j.createdAt', 'DESC')
     .getMany()
   const now = Date.now()
-  if (checks.some((job) => !job.completedAt)) return { state: 'wait', reason: AGENT_CHECK }
-  const attempted = new Map<string, number>()
-  for (const job of checks) {
-    if (job.getPayload()?.checkAgentsFor !== sourceJobId || !candidates.includes(job.runnerId)) continue
+  const latest = new Map(checks.map((job) => [job.runnerId, job]))
+  let untested: string | undefined
+  let retry: string | undefined
+  let oldest = now - AGENT_RETRY_MS
+  let pending = false
+  for (const id of candidates) {
+    const job = latest.get(id)
+    // The incomplete job slot is per Runner. A stranded probe cannot block another target.
+    if (job && !job.completedAt) {
+      pending = true
+      continue
+    }
+    if (!job || job.getPayload()?.checkAgentsFor !== sourceJobId) {
+      untested ??= id
+      continue
+    }
     const completed = job.completedAt.getTime()
     if (job.status === JobStatus.COMPLETED && job.getResultMetadata()?.agentsReady === true) {
       const expiresAt = Math.min(job.createdAt.getTime(), completed) + AGENT_READY_MS
-      if (expiresAt > now)
-        return { state: 'ready', id: job.runnerId, expiresAt, reason: 'Destination Agent tools verified' }
+      if (expiresAt > now) return { state: 'ready', id, expiresAt, reason: 'Destination Agent tools verified' }
     }
-    attempted.set(job.runnerId, completed)
-  }
-  // A slow scan may outlive the retry delay. Still try an untested runner
-  // first, then the least recently checked eligible one.
-  let id: string | undefined
-  let oldest = now - AGENT_RETRY_MS
-  for (const candidate of candidates) {
-    const last = attempted.get(candidate)
-    if (last === undefined) return { state: 'probe', id: candidate, reason: AGENT_CHECK }
-    if (last <= oldest) {
-      oldest = last
-      id = candidate
+    if (completed <= oldest) {
+      retry = id
+      oldest = completed
     }
   }
-  return id ? { state: 'probe', id, reason: AGENT_CHECK } : { state: 'wait', reason: AGENT_BLOCK }
+  const id = untested ?? retry
+  if (id) return { state: 'probe', id, reason: AGENT_CHECK }
+  return { state: 'wait', reason: pending ? AGENT_CHECK : AGENT_BLOCK }
 }
 
 // The check occupies the existing BACKUP slot. A regular export receipt,

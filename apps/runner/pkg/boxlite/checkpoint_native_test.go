@@ -34,11 +34,11 @@ func checkpointDigest(data []byte) string {
 	return hex.EncodeToString(digest[:])
 }
 
-func checkpointSourceFixture(t *testing.T, image string) archiveSource {
-	return checkpointFixtureWithOrigin(t, image, "")
+func checkpointSourceFixture(t *testing.T, image string, volumes ...map[string]any) archiveSource {
+	return checkpointFixtureWithOrigin(t, image, "", volumes...)
 }
 
-func checkpointFixtureWithOrigin(t *testing.T, image, forgedKey string) archiveSource {
+func checkpointFixtureWithOrigin(t *testing.T, image, forgedKey string, volumes ...map[string]any) archiveSource {
 	t.Helper()
 	// Empty standalone QCOW2 v2: header, refcount table, refcount block and L1
 	// occupy four clusters; no guest data is allocated. This tests the archive
@@ -839,9 +839,14 @@ func TestMigrationReplayWithoutAgents(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, scenario := range []string{"interrupted", "preexisting"} {
+	for _, scenario := range []string{"interrupted", "rollback", "retire", "replaced", "preexisting", "cancel-before-restore", "destroy-before-import"} {
 		t.Run(scenario, func(t *testing.T) {
 			c := migrationRunner(t)
+			if scenario == "retire" || scenario == "destroy-before-import" {
+				previous := volumeMountBasePathOverride
+				volumeMountBasePathOverride = t.TempDir()
+				t.Cleanup(func() { volumeMountBasePathOverride = previous })
+			}
 			id, op := uuid.NewString(), uuid.NewString()
 			record := checkpoint.Artifact{
 				Reference:      checkpoint.Reference{CheckpointID: op, ExportJobID: uuid.NewString(), SourceBoxID: id, ArcPath: "gs://test-bucket/migrations/" + op + "/archive.boxlite"},
@@ -850,14 +855,33 @@ func TestMigrationReplayWithoutAgents(t *testing.T) {
 			req := checkpoint.RestoreRequest{OperationID: op, Target: id, Sequence: 1, Mode: "create", Archive: record, PlatformEnv: map[string]string{"BOXLITE_BOX_ID": id}}
 			artifacts := checkpoint.Artifacts{Root: t.TempDir()}
 			store := &nativeArchiveStore{data: data}
-			if scenario == "preexisting" {
+			if scenario == "preexisting" || scenario == "cancel-before-restore" || scenario == "destroy-before-import" {
 				bx, err := c.runtime.Import(ctx, fixture.Path, "checkpoint-"+op)
 				if err != nil {
 					t.Fatal(err)
 				}
 				defer bx.Close()
-				if _, err := c.RestoreCheckpoint(ctx, req, uuid.NewString(), artifacts, store); err == nil {
-					t.Fatal("adopted a candidate before the journal entered importing")
+				if scenario != "cancel-before-restore" {
+					if _, err := c.RestoreCheckpoint(ctx, req, uuid.NewString(), artifacts, store); err == nil {
+						t.Fatal("adopted a candidate before the journal entered importing")
+					}
+				}
+				if scenario == "destroy-before-import" {
+					if err := c.Destroy(ctx, id); err == nil {
+						t.Fatal("did not report unrelated candidate during destroy")
+					}
+					if info, err := c.runtime.GetInfo(ctx, bx.ID()); err != nil || info.ID != bx.ID() {
+						t.Fatalf("destroy removed an unrelated disk %s: %v", bx.ID(), err)
+					}
+					return
+				}
+				for range 2 {
+					if err := c.CancelMigration(ctx, req); err != nil {
+						t.Fatal(err)
+					}
+					if info, err := c.runtime.GetInfo(ctx, bx.ID()); err != nil || info.ID != bx.ID() {
+						t.Fatalf("rollback removed an unrelated disk %s: %v", bx.ID(), err)
+					}
 				}
 				return
 			}
@@ -865,6 +889,47 @@ func TestMigrationReplayWithoutAgents(t *testing.T) {
 			first := checkpoint.Restorer{Operations: c.checkpointOperations(), Backend: backend, Artifacts: artifacts, Store: store}
 			if _, err := first.Restore(ctx, req, uuid.NewString()); err == nil || backend.id == "" {
 				t.Fatalf("failed to interrupt after import: id=%s err=%v", backend.id, err)
+			}
+			if scenario == "retire" {
+				if err := c.RetireCheckpointTarget(ctx, id); err != nil {
+					t.Fatal(err)
+				}
+				if err := c.Destroy(ctx, id); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := c.runtime.GetInfo(ctx, backend.id); !sdk.IsNotFound(err) {
+					t.Fatalf("destroy missed interrupted import %s: %v", backend.id, err)
+				}
+				return
+			}
+			if scenario == "replaced" {
+				if err := c.runtime.Remove(ctx, backend.id); err != nil {
+					t.Fatal(err)
+				}
+				other, err := c.runtime.Import(ctx, fixture.Path, "checkpoint-"+op)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer other.Close()
+				if _, err := c.RestoreCheckpoint(ctx, req, uuid.NewString(), artifacts, store); err == nil {
+					t.Error("published a replacement disk with another native ID")
+				}
+				if err := c.CancelMigration(ctx, req); err == nil {
+					t.Fatal("rollback did not report an unverified candidate")
+				}
+				if info, err := c.runtime.GetInfo(ctx, other.ID()); err != nil || info.ID != other.ID() {
+					t.Fatalf("rollback removed replacement %s: %v", other.ID(), err)
+				}
+				return
+			}
+			if scenario == "rollback" {
+				if err := c.CancelMigration(ctx, req); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := c.runtime.GetInfo(ctx, backend.id); !sdk.IsNotFound(err) {
+					t.Fatalf("rollback left the interrupted import %s: %v", backend.id, err)
+				}
+				return
 			}
 			replay, err := c.RestoreCheckpoint(ctx, req, uuid.NewString(), artifacts, store)
 			if err != nil || replay.NativeID != backend.id || store.downloads != 1 {
@@ -904,7 +969,7 @@ func TestMigrationCodexReceipt(t *testing.T) {
 			}
 			req := checkpoint.RestoreRequest{OperationID: op, Target: id, Sequence: 1, Mode: "create", Archive: record, PlatformEnv: map[string]string{"BOXLITE_BOX_ID": id}}
 			if scenario == "interrupted" {
-				bx, err := c.runtime.Import(ctx, fixture.Path, "checkpoint-"+op)
+				bx, err := c.runtime.RunnerRestore(ctx, fixture.Path, "checkpoint-"+op, req.RestoreKey())
 				if err != nil {
 					t.Fatal(err)
 				}

@@ -57,6 +57,7 @@ import {
   exportBlockReason,
   migrationImageChecks,
   migrationAgentTarget,
+  MIGRATION_CAPABILITY,
   IMAGE_BLOCK,
   MOUNT_BLOCK,
 } from '../utils/runner-migration'
@@ -432,7 +433,9 @@ export class RunnerService {
         )
       }
       const matching = params.accepts ? eligible.filter(params.accepts) : eligible
-      return matching.sort((a, b) => b.availabilityScore - a.availabilityScore).slice(0, 10)
+      matching.sort((a, b) => b.availabilityScore - a.availabilityScore)
+      // Agent readiness is checked after ranking. The first usable target may rank below ten.
+      return params.accepts && requiredCapability === MIGRATION_CAPABILITY ? matching : matching.slice(0, 10)
     }
 
     // A migration's predicate captures Box-specific resource limits that JSON omits from the cache key.

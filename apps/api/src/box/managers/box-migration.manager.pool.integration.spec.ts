@@ -410,6 +410,27 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
     }
   })
 
+  it('tries another candidate when a pending probe belongs to a runner that left the pool', async () => {
+    const box = await running()
+    await recordRun(box, 72)
+    const service = drainService()
+    const scan = () => service.markBoxesOnDrainingRunners()
+    await scan()
+    await confirmImage(box, 'required')
+    await scan()
+    const pending = await jobs.findOneByOrFail({ type: JobType.IMPORT_BOX, status: JobStatus.PENDING })
+    const runners = dataSource.getRepository(Runner)
+    const target = await runners.findOneByOrFail({ id: pending.runnerId })
+    const alternative = randomUUID()
+    await runners.insert({ ...target, id: alternative, name: alternative, apiKey: alternative })
+    await runners.update(target.id, { draining: true })
+    service.runnerService.findAvailableRunners = async () => [await runners.findOneByOrFail({ id: alternative })]
+    await scan()
+    const next = await jobs.findOneBy({ type: JobType.IMPORT_BOX, runnerId: alternative })
+    expect(next?.getPayload()).toEqual(pending.getPayload())
+    expect(await jobs.countBy({ type: JobType.STOP_BOX })).toBe(0)
+  })
+
   it('tries another candidate after a negative probe even if the next scan runs late', async () => {
     const box = await running()
     await recordRun(box, 72)
