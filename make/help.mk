@@ -117,6 +117,7 @@ help:
 	@echo "    make test:all:c             - Run C SDK full suite (unit + integration)"
 	@echo "    make test:apps              - Run the apps workspace test matrix"
 	@echo "    make test:apps:infra:mdeploy - Type-check and test deployment tooling"
+	@echo "    make test:e2e:runner-logs   - Check Runner log routing and recovery on Linux with KVM"
 	@echo "    make test:apps:infra:mstage  - Type-check and test stage configuration tooling"
 	@echo "    make test:apps:api          - Run API unit tests (FILTER=<pattern>)"
 	@echo "    make test:apps:infra:auth0  - Typecheck infra and test Auth0 configuration and login policies locally"

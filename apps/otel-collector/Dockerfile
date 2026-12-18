@@ -51,6 +51,8 @@ WORKDIR /usr/local/bin
 COPY --from=build /boxlite/apps/dist/apps/otel-collector/boxlite-otel-collector boxlite-otel-collector
 COPY --from=build /boxlite/apps/otel-collector/config.yaml /otelcol/collector-config.yaml
 
+COPY --from=build /boxlite/apps/otel-collector/internal-logs.yaml /otelcol/internal-logs.yaml
+
 RUN chmod +x boxlite-otel-collector
 
 HEALTHCHECK CMD [ "curl", "-f", "http://localhost:13133/health/status" ]
