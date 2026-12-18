@@ -16,7 +16,7 @@ use crate::{
     memory::{GuestRam, MMIO_HOLE_START, X86_LAYOUT},
     mock_vm::{Call, MockVm},
     snapshot::{
-        restore::{check_gpa_limit, from_readers},
+        restore::{check_gpa_limit, from_paths_with, from_readers},
         state::{MachineState, VcpuRecord},
     },
 };
@@ -530,4 +530,56 @@ fn nested_virtualization_rejects_saved_extensions() {
         assert_eq!(err.kind(), io::ErrorKind::Unsupported);
         assert!(err.to_string().contains("cold boot"));
     }
+}
+
+#[test]
+fn file_import_rejects_non_regular_memory_file_before_host_creation() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_path = dir.path().join("state");
+    let (state, _) = snapshot(1, &machine(1).encode().unwrap());
+    fs::write(&state_path, &state).unwrap();
+
+    for non_regular in [dir.path(), std::path::Path::new("/dev/null")] {
+        assert!(matches!(
+            Vm::from_state_device_less(&state_path, non_regular),
+            Err(Error::Snapshot(error)) if error.kind() == io::ErrorKind::InvalidInput
+        ));
+    }
+}
+
+#[test]
+fn file_import_maps_memory_with_private_file_backing() {
+    use vm_memory::GuestMemoryBackend as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let state_path = dir.path().join("state");
+    let memory_path = dir.path().join("memory");
+    let (state, mut memory) = snapshot(1, &machine(1).encode().unwrap());
+    memory[0] = 0x5a;
+    memory[PAGE - 1] = 0xa5;
+    fs::write(&state_path, &state).unwrap();
+    fs::write(&memory_path, &memory).unwrap();
+
+    let vm = from_paths_with(&state_path, &memory_path, |_| Ok(|| Ok(MockVm::new()))).unwrap();
+    let regions: Vec<_> = vm.ram().boot_memory().iter().collect();
+    assert_eq!(regions.len(), 1);
+    let region = regions[0];
+    assert!(region.file_offset().is_some());
+    assert_ne!(region.flags() & libc::MAP_PRIVATE, 0);
+    assert_eq!(region.flags() & libc::MAP_ANONYMOUS, 0);
+    assert_eq!(region.flags() & libc::MAP_SHARED, 0);
+    assert_eq!(
+        vm.ram()
+            .boot_memory()
+            .read_obj::<u8>(GuestAddress(0))
+            .unwrap(),
+        0x5a
+    );
+    assert_eq!(
+        vm.ram()
+            .boot_memory()
+            .read_obj::<u8>(GuestAddress((PAGE - 1) as u64))
+            .unwrap(),
+        0xa5
+    );
 }

@@ -785,9 +785,22 @@ the two files produced by `VmControl::export`. It validates the v2 header,
 vCPU and IRQ chip order, device configuration, RAM layout, and KVM GPA limit.
 Each file must end at its declared payload boundary.
 
-The constructor loads RAM into anonymous mappings, creates the host VM,
-registers RAM, and restores devices with worker dispatch paused.
-A successful import returns a VM in `Created`.
+The constructor checks that `memory_path` is a regular file matching the
+header's `ram_len` and maps it read-only with `MAP_PRIVATE`
+(`PROT_READ | PROT_WRITE`) on demand, so multiple restored VMs share clean
+file pages while guest writes stay isolated via copy-on-write without modifying
+the snapshot file. It then creates the host VM, registers RAM, and restores
+devices with worker dispatch paused. A successful import returns a VM in
+`Created`.
+
+Because the mapping is demand-paged rather than pre-read, underlying I/O errors
+on later page faults occur at access time instead of being returned by
+`Vm::from_state`. The backing snapshot memory inode must not be modified in
+place or truncated while any restored VM or any retained guest memory mapping
+remains live in the process address space—for example, when `unmap` fails or
+virtio worker shutdown times out and `Vm::drop` returns early—(remove with
+`unlink`, replace with `rename`), otherwise unfaulted reads may observe
+corrupted data or raise `SIGBUS`.
 
 `RestoreConfig.filesystem` supplies the boot `FsConfig` tag, share names and
 read-only policy. Roots open with the boot flags into `Fs::restoring`, which

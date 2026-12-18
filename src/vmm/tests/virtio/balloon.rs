@@ -1136,3 +1136,62 @@ fn snapshot_round_trips_without_reporting_feature_and_unready_q2() {
     // q2 is unready when REPORTING was not negotiated; kicks on q2 are ignored.
     b2.on_event(DeviceEvent::QueueKick(2)).unwrap();
 }
+
+#[test]
+fn balloon_reporting_reclaims_private_file_backed_cow_pages() {
+    use std::{
+        fs::{self, File},
+        io::{Read, Seek, SeekFrom},
+        os::unix::fs::PermissionsExt as _,
+    };
+
+    let page = host_page_size().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let backing_path = dir.path().join("snapshot.memory");
+    let mut backing = vec![0x3cu8; RAM_LEN];
+    // Keep the virtqueue rings zeroed while data pages hold a nonzero pattern.
+    backing[0..DATA as usize].fill(0);
+    fs::write(&backing_path, &backing).unwrap();
+    fs::set_permissions(&backing_path, fs::Permissions::from_mode(0o444)).unwrap();
+
+    for policy in [ReclaimPolicy::Immediate, ReclaimPolicy::Lazy] {
+        let ram = crate::memory::GuestRam::from_file(
+            &[(GuestAddress(0), RAM_LEN)],
+            File::open(&backing_path).unwrap(),
+        )
+        .unwrap();
+        let mem = Arc::clone(ram.boot_memory());
+        let (mut balloon, interrupt) = activated_with(&mem, policy);
+
+        // Dirty a COW page at DATA and submit a free-page report on queue 2.
+        touch(&mem, DATA, 1);
+        assert_eq!(mem.read_obj::<u8>(GuestAddress(DATA)).unwrap(), 0x5a);
+        write_desc(&mem, 2, 0, DATA, page as u32, WRITE, 0);
+        submit(&mem, 2, 0);
+
+        balloon.on_event(DeviceEvent::QueueKick(2)).unwrap();
+        assert_eq!(read_u16(&mem, used(2) + 2), 1);
+        assert_eq!(interrupt.raised.load(Ordering::SeqCst), 1);
+        assert_eq!(interrupt.device_status() & crate::virtio::NEEDS_RESET, 0);
+
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            mem.read_obj::<u8>(GuestAddress(DATA)).unwrap(),
+            0x3c,
+            "reporting discards COW page back to read-only backing file for {policy:?}"
+        );
+
+        // Subsequent guest writes to the reported page still succeed cleanly.
+        mem.write_obj(0x91u8, GuestAddress(DATA)).unwrap();
+        assert_eq!(mem.read_obj::<u8>(GuestAddress(DATA)).unwrap(), 0x91);
+    }
+
+    // Backing file on disk remains unmodified.
+    let mut file = File::open(&backing_path).unwrap();
+    file.seek(SeekFrom::Start(DATA)).unwrap();
+    let mut byte = [0u8; 1];
+    file.read_exact(&mut byte).unwrap();
+    assert_eq!(byte[0], 0x3c);
+
+    fs::set_permissions(&backing_path, fs::Permissions::from_mode(0o644)).unwrap();
+}
