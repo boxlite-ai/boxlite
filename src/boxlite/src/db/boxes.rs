@@ -26,6 +26,13 @@ use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 
 use super::{Database, db_err};
 
+/// Host-only provenance supplied when persisting a new native Box.
+#[derive(Clone, Copy)]
+pub(crate) enum BoxOrigin<'a> {
+    Clone(&'a BaseDiskID),
+    Restore(&'a str),
+}
+
 /// Box storage wrapping Database.
 ///
 /// Manages BoxConfig (immutable) and BoxState (mutable) tables.
@@ -231,24 +238,30 @@ impl BoxStore {
     /// Uses a transaction to ensure both inserts succeed or neither does.
     /// Follows Podman pattern of explicit transactions for multi-statement operations.
     pub fn save(&self, config: &BoxConfig, state: &BoxState) -> BoxliteResult<()> {
-        self.save_impl(config, state, None)
+        self.save_with_origin(config, state, None)
     }
 
-    pub(crate) fn save_clone(
+    pub(crate) fn matches_restore(&self, id: &BoxID, key: &str) -> BoxliteResult<bool> {
+        if key.is_empty() {
+            return Ok(false);
+        }
+        let conn = self.db.conn();
+        Ok(db_err!(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM box_config WHERE id = ?1 AND json_extract(json, '$.restore_key') = ?2)",
+            params![id, key],
+            |row| row.get(0),
+        ))?)
+    }
+
+    pub(crate) fn save_with_origin(
         &self,
         config: &BoxConfig,
         state: &BoxState,
-        base_disk_id: &BaseDiskID,
+        origin: Option<BoxOrigin<'_>>,
     ) -> BoxliteResult<()> {
-        self.save_impl(config, state, Some(base_disk_id))
-    }
-
-    fn save_impl(
-        &self,
-        config: &BoxConfig,
-        state: &BoxState,
-        base_disk_id: Option<&BaseDiskID>,
-    ) -> BoxliteResult<()> {
+        if matches!(origin, Some(BoxOrigin::Restore(""))) {
+            return Err(BoxliteError::InvalidArgument("empty restore key".into()));
+        }
         let mut conn = self.db.conn();
         let tx = db_err!(conn.transaction())?;
 
@@ -260,14 +273,18 @@ impl BoxStore {
         let state_json = serde_json::to_string(state)
             .map_err(|e| BoxliteError::Database(format!("Failed to serialize state: {}", e)))?;
 
-        // Insert config (name has UNIQUE constraint, will fail on duplicate)
+        // Keep provenance outside BoxOptions and archive serialization.
+        let restore_key = match origin {
+            Some(BoxOrigin::Restore(key)) => Some(key),
+            _ => None,
+        };
         db_err!(tx.execute(
-            "INSERT INTO box_config (id, name, created_at, json) VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO box_config (id, name, created_at, json) VALUES (?1, ?2, ?3, CASE WHEN ?5 IS NULL THEN ?4 ELSE json_set(?4, '$.restore_key', ?5) END)",
             params![
                 config.id,
                 config.name.as_deref(),
                 config.created_at.timestamp(),
-                config_json
+                config_json, restore_key
             ],
         ))?;
 
@@ -278,7 +295,7 @@ impl BoxStore {
         ))?;
 
         // A clone and its backing-disk dependency become visible together.
-        if let Some(base_disk_id) = base_disk_id {
+        if let Some(BoxOrigin::Clone(base_disk_id)) = origin {
             db_err!(tx.execute(
                 "INSERT INTO base_disk_ref (base_disk_id, box_id) VALUES (?1, ?2)",
                 params![base_disk_id, config.id],
@@ -738,6 +755,48 @@ mod tests {
         assert!(
             matches!(config.options.network, crate::NetworkSpec::Enabled { allow_net } if allow_net.is_empty())
         );
+    }
+
+    #[test]
+    fn restore_key_must_not_be_empty() {
+        let (store, _dir) = create_test_db();
+        let config = create_test_config(TEST_ID_1);
+        let result = store.save_with_origin(
+            &config,
+            &BoxState::new(),
+            Some(super::BoxOrigin::Restore("")),
+        );
+        assert!(!store.matches_restore(&config.id, "").unwrap());
+        assert!(matches!(result, Err(BoxliteError::InvalidArgument(_))));
+        assert!(store.load_config(TEST_ID_1).unwrap().is_none());
+    }
+
+    #[test]
+    fn restore_key_commits_with_native_state() {
+        let (store, _dir) = create_test_db();
+        let config = create_test_config(TEST_ID_1);
+        let state = BoxState::new();
+        let origin = Some(super::BoxOrigin::Restore("target/1/op"));
+        store
+            .db
+            .conn()
+            .execute_batch(
+                "CREATE TEMP TRIGGER interrupt BEFORE INSERT ON box_state
+             BEGIN SELECT RAISE(ABORT, 'interrupted'); END;",
+            )
+            .unwrap();
+        assert!(store.save_with_origin(&config, &state, origin).is_err());
+        assert!(store.load_config(TEST_ID_1).unwrap().is_none());
+        assert!(!store.matches_restore(&config.id, "target/1/op").unwrap());
+        store
+            .db
+            .conn()
+            .execute_batch("DROP TRIGGER interrupt")
+            .unwrap();
+        store.save_with_origin(&config, &state, origin).unwrap();
+        assert!(store.matches_restore(&config.id, "target/1/op").unwrap());
+        assert!(!store.matches_restore(&config.id, "other/1/op").unwrap());
+        assert!(!store.matches_restore(&config.id, "target/2/op").unwrap());
     }
 
     #[test]

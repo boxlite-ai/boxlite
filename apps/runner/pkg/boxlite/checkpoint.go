@@ -5,6 +5,7 @@ package boxlite
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 
 	boxlite "github.com/boxlite-ai/boxlite/sdks/go"
@@ -54,15 +55,38 @@ type nativeCheckpointRecovery struct {
 	target string
 }
 
-func (n nativeCheckpointRecovery) Lookup(ctx context.Context, target string) (*checkpoint.NativeBox, error) {
-	info, err := n.client.nativeBoxInfo(ctx, target)
+func (n nativeCheckpointRecovery) Lookup(ctx context.Context, target, key string) (*checkpoint.NativeBox, error) {
+	lookup := n.client.nativeBoxInfo
+	if key != "" {
+		lookup = n.client.runtime.GetInfo
+	}
+	info, err := lookup(ctx, target)
 	if boxlite.IsNotFound(err) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
+	if key != "" {
+		bx, err := n.client.runtime.Get(ctx, info.ID)
+		if err != nil {
+			return nil, err
+		}
+		defer bx.Close()
+		if info.Name != target || bx.ID() != info.ID || !bx.RunnerMatchesRestore(key) {
+			return nil, fmt.Errorf("cannot verify checkpoint candidate %s for this restore", info.ID)
+		}
+	}
 	return &checkpoint.NativeBox{ID: info.ID, State: string(info.State), PID: info.PID}, nil
+}
+
+func (c *Client) unpublishedCheckpoint(ctx context.Context, lease *checkpoint.TargetLease) (*checkpoint.NativeBox, error) {
+	req, err := lease.UnpublishedCandidate()
+	if err != nil || req == nil {
+		return nil, err
+	}
+	backend := nativeCheckpointRecovery{client: c, target: req.Target}
+	return backend.Lookup(ctx, req.CandidateName(), req.RestoreKey())
 }
 
 func (n nativeCheckpointRecovery) Remove(ctx context.Context, nativeID string) error {
@@ -88,7 +112,7 @@ func (n nativeCheckpointRecovery) Import(ctx context.Context, archive *checkpoin
 	if err != nil {
 		return "", err
 	}
-	bx, err := n.client.runtime.Import(ctx, path, name)
+	bx, err := n.client.runtime.RunnerRestore(ctx, path, name, archive.RestoreKey)
 	if err != nil {
 		return "", err
 	}

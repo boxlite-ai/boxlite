@@ -96,8 +96,19 @@ func TestCheckpointMappingSurvivesInvalidationAndRetirement(t *testing.T) {
 	if err := lease.ClearPublished(); err != nil {
 		t.Fatal(err)
 	}
+	ids, err := lease.NativeTargets()
+	if err != nil || len(ids) != 0 {
+		t.Fatalf("clearing a mapping granted ownership before creation: %v %v", ids, err)
+	}
+	if err := lease.PublishReplacement("replacement"); err != nil {
+		t.Fatal(err)
+	}
+	ids, err = lease.NativeTargets()
 	lease.Close()
-	if id, err := operations.Resolve(request.Target); err != nil || id != request.Target {
+	if err != nil || !slices.Equal(ids, []string{"replacement"}) {
+		t.Fatalf("ordinary recreation retained stale cleanup targets: %v, %v", ids, err)
+	}
+	if id, err := operations.Resolve(request.Target); err != nil || id != "replacement" {
 		t.Fatalf("cleared mapping: %q %v", id, err)
 	}
 }

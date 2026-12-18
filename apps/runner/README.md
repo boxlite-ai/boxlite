@@ -1436,12 +1436,46 @@ with an atomic file replacement and directory synchronization. All runner
 lookups and BoxSync use that mapping, including after process restart; candidates
 and obsolete predecessors are hidden from public inventory.
 
-Import retries first look up the deterministic candidate name, so a lost native
-receipt does not duplicate the import. Publication failure never removes the old
-Box. Cleanup failure leaves both disks and a retryable journal; retry removes the
-predecessor without downloading or importing again. Accepted work keeps the target
-lease after caller cancellation. These guarantees cover import failures and process
-restarts, while native disk persistence retains the existing import contract.
+#### Checkpoint restore ownership
+
+Runner supplies the target Box ID, operation UUID and target sequence to
+the local runtime separately from the archive. The runtime records this
+key with the new native ID in the same SQLite transaction. The key stays
+in the host configuration and never enters an exported archive.
+
+```text
+importing → SQLite stores B1 and its restore key → publish P → B1
+                    │
+                    └─ lost reply → find temporary name
+                                    ├─ key matches → reuse B1
+                                    └─ missing or different → keep both disks
+```
+
+P is the public Box ID. Only the native Box B1 with the expected key can
+resume this import. An interrupted restore from an older Runner may lack
+the key. If ownership cannot be verified, preserve both disks and inspect
+the Runner journal before retrying. Already published mappings remain valid.
+
+An empty key cannot establish ownership. Until publication, an interrupted
+create hides the public name from lookup, start and inventory. A failed
+ordinary import or create gives deletion no right to a same-name disk.
+
+A replacement first reclaims any verified unpublished candidate. A failed
+download can leave the same ID in both journal fields. This is one live
+Box. If the published disk is gone but a distinct predecessor remains,
+retry deletion before creating or importing a replacement. Explicit deletion removes verified
+disks and reports any conflicting candidate for inspection.
+
+For a target with restore history, both create and import commit a
+replacement key derived from the superseded restore in the same SQLite
+write as the native ID. If Runner misses the reply, retry or deletion
+verifies that key before publishing or removing the exact ID. A competing
+same-name Box cannot satisfy a replacement create. Targets without restore
+history keep their ordinary create-by-name behavior.
+
+Publication failure retains the old Box. Cleanup retries remove the
+predecessor without another download or import. Accepted work keeps
+the target lease after caller cancellation.
 
 Ordinary create invalidates the previous checkpoint operation before changing
 the target. Explicit destroy durably retires the public target before native

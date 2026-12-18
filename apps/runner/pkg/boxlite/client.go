@@ -540,16 +540,17 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 	if err := operation.CheckIdle(); err != nil {
 		return "", "", err
 	}
-	candidate, err := operation.UnpublishedCandidate()
-	if err != nil {
+	if err := c.checkPublicName(ctx, operation, boxDto.Id); err != nil {
 		return "", "", err
 	}
-	if candidate != "" {
-		if err := c.runtime.ForceRemove(ctx, candidate); err != nil && !boxlite.IsNotFound(err) {
-			return "", "", err
-		}
+	if err := c.discardUnpublished(ctx, operation); err != nil {
+		return "", "", err
 	}
 	if err := operation.Invalidate(); err != nil {
+		return "", "", err
+	}
+	replacementKey, err := operation.ReturnKey()
+	if err != nil {
 		return "", "", err
 	}
 
@@ -687,12 +688,8 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 	prepareOpen = false
 	prepareSpan.End()
 
-	// GetOrCreate (not Create) so a CREATE_BOX replay is idempotent. The local
-	// box name is boxDto.Id — the control plane's globally-unique box id — so if
-	// the box was already persisted by a prior CREATE_BOX for the SAME box (e.g.
-	// the host rebooted before the job was marked COMPLETED and the poller is
-	// replaying the still-IN_PROGRESS job), the core adopts it instead of
-	// failing with "already exists", which the API would surface as a 400.
+	// Ordinary creates replay by public name. With checkpoint history,
+	// checkPublicName first reconciles a committed replacement by its key.
 	// Only a newly allocated Box is known to have received this call's binds.
 	id, err := c.nativeBoxID(boxDto.Id)
 	if err != nil {
@@ -704,7 +701,7 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 	var bx *boxlite.Box
 	var created bool
 	if boxDto.RequireExisting || id != boxDto.Id {
-		bx, err = c.runtime.Get(ctx, id)
+		bx, err = c.getResolvedBox(ctx, boxDto.Id, id)
 	}
 	// The target lease excludes HTTP destruction until adoption/start finishes.
 	// Never recreate a replay target whose single-use credential was skipped.
@@ -729,10 +726,19 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 		}
 		ctx, getOrCreateSpan := otel.Tracer("runner").Start(ctx, "box.get_or_create")
 		getOrCreateSpan.SetAttributes(attribute.String("box_id", boxDto.Id))
-		bx, created, err = c.runtime.GetOrCreate(ctx, boxDto.Image, opts...)
-		if err == nil && created && mounts.codex != "" {
-			if recordErr := recordCodexMount(mounts.root, bx.ID(), mounts.codex); recordErr != nil {
-				err = fmt.Errorf("record Codex bind: %w", recordErr)
+		if replacementKey == "" {
+			bx, created, err = c.runtime.GetOrCreate(ctx, boxDto.Image, opts...)
+		} else {
+			bx, err = c.runtime.RunnerCreate(ctx, boxDto.Image, replacementKey, opts...)
+			created = err == nil
+		}
+		if err == nil && created {
+			recordErr := operation.PublishReplacement(bx.ID())
+			if recordErr == nil && mounts.codex != "" {
+				recordErr = recordCodexMount(mounts.root, bx.ID(), mounts.codex)
+			}
+			if recordErr != nil {
+				err = fmt.Errorf("record created Box %s: %w", bx.ID(), recordErr)
 				remove := c.runtime.ForceRemove
 				if c.testRemoveNewBox != nil {
 					remove = c.testRemoveNewBox
@@ -742,7 +748,7 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 				if removeErr != nil && !boxlite.IsNotFound(removeErr) {
 					// The native Box may still reference these volumes.
 					getOrCreateSpan.RecordError(err)
-					getOrCreateSpan.SetStatus(codes.Error, "Codex bind rollback failed")
+					getOrCreateSpan.SetStatus(codes.Error, "Box creation rollback failed")
 					getOrCreateSpan.End()
 					return "", "", fmt.Errorf("%w; remove new Box: %w", err, removeErr)
 				}
@@ -934,16 +940,27 @@ func (c *Client) Destroy(ctx context.Context, boxId string) error {
 	ctx = context.WithoutCancel(ctx)
 	c.forgetBox(boxId)
 
+	if _, err := c.reconcileReturn(ctx, operation, boxId); err != nil {
+		return err
+	}
 	ids, err := operation.NativeTargets()
 	if err != nil {
 		return err
 	}
+	// A candidate conflict must not block cleanup of independently known IDs.
+	candidate, candidateErr := c.unpublishedCheckpoint(ctx, operation)
+	if candidate != nil {
+		ids = append(ids, candidate.ID)
+	}
 	root, _ := c.agentRoot()
 	for _, id := range ids {
-		// NativeTargets can contain a name. Resolve it before removal drops the mapping.
+		// Only the public target may be resolved by name. A stale native ID can be reused as an alias.
 		info, lookupErr := c.runtime.GetInfo(ctx, id)
 		if lookupErr != nil && !boxlite.IsNotFound(lookupErr) {
-			c.logger.WarnContext(ctx, "cannot resolve native ID for Codex receipt cleanup", "error", lookupErr)
+			return lookupErr
+		}
+		if id != boxId && (info == nil || info.ID != id) {
+			continue
 		}
 		if err := c.runtime.ForceRemove(ctx, id); err != nil && !boxlite.IsNotFound(err) {
 			return err
@@ -968,7 +985,7 @@ func (c *Client) Destroy(ctx context.Context, boxId string) error {
 	}
 	c.CleanupOrphanedVolumeMounts(ctx)
 
-	return nil
+	return candidateErr
 }
 
 // ToBoxState maps a box's local lifecycle state onto the control plane's
@@ -1172,11 +1189,15 @@ func (c *Client) GetBox(ctx context.Context, boxId string) (*boxlite.Box, error)
 // That is the auto-restart the control plane depends on: its reaper stops idle
 // boxes and the next call is expected to bring them back.
 func (c *Client) getOrFetchBox(ctx context.Context, boxId string) (*boxlite.Box, error) {
+	id, err := c.nativeBoxID(boxId)
+	if err != nil {
+		return nil, err
+	}
 	c.mu.RLock()
 	cached, ok := c.boxes[boxId]
 	c.mu.RUnlock()
 
-	if ok {
+	if ok && (id == boxId || cached.ID() == id) {
 		// Info reads persisted state — it never boots the box, so it is safe to
 		// ask a spent handle.
 		info, err := cached.Info(ctx)
@@ -1192,11 +1213,7 @@ func (c *Client) getOrFetchBox(ctx context.Context, boxId string) (*boxlite.Box,
 		c.evictBox(boxId, cached)
 	}
 
-	id, err := c.nativeBoxID(boxId)
-	if err != nil {
-		return nil, err
-	}
-	bx, err := c.runtime.Get(ctx, id)
+	bx, err := c.getResolvedBox(ctx, boxId, id)
 	if err != nil {
 		return nil, boxLookupError(fmt.Errorf("box %s not found: %w", boxId, err))
 	}

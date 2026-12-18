@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"slices"
 
 	boxlite "github.com/boxlite-ai/boxlite/sdks/go"
 	"github.com/boxlite-ai/runner/pkg/checkpoint"
@@ -88,6 +89,83 @@ func (c *Client) exportBoxWithOptions(ctx context.Context, boxId, destDir string
 	return archivePath, nil
 }
 
+func (c *Client) discardUnpublished(ctx context.Context, operation *checkpoint.TargetLease) error {
+	candidate, err := c.unpublishedCheckpoint(ctx, operation)
+	if err != nil {
+		return err
+	}
+	if candidate == nil || ctx.Err() != nil {
+		return ctx.Err()
+	}
+	// Keep the target lease until native removal has finished.
+	err = c.runtime.ForceRemove(context.WithoutCancel(ctx), candidate.ID)
+	if boxlite.IsNotFound(err) {
+		return nil
+	}
+	return err
+}
+
+// A native replacement can commit before Runner records its ID. Only a matching
+// host-supplied key permits claiming a Box found under the public name.
+func (c *Client) reconcileReturn(ctx context.Context, lease *checkpoint.TargetLease, target string) (bool, error) {
+	key, err := lease.ReturnKey()
+	if err != nil || key == "" {
+		return false, err
+	}
+	info, err := c.runtime.GetInfo(ctx, target)
+	if boxlite.IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if info.Name != target {
+		return false, nil
+	}
+	bx, err := c.runtime.Get(ctx, info.ID)
+	if err != nil {
+		return false, err
+	}
+	defer bx.Close()
+	if bx.ID() != info.ID || !bx.RunnerMatchesRestore(key) {
+		return false, nil
+	}
+	return true, lease.PublishReplacement(bx.ID())
+}
+
+// Before using a public name again, reject a native Box outside the journal.
+func (c *Client) checkPublicName(ctx context.Context, lease *checkpoint.TargetLease, target string) error {
+	ids, err := lease.NativeTargets()
+	if err != nil || slices.Contains(ids, target) {
+		return err
+	}
+	// NativeTargets lists the published Box first, then its predecessor.
+	// Recreating the public name would discard both cleanup identities.
+	if len(ids) == 2 {
+		previous, err := c.runtime.GetInfo(ctx, ids[1])
+		if err != nil && !boxlite.IsNotFound(err) {
+			return err
+		}
+		if err == nil && previous.ID == ids[1] {
+			return fmt.Errorf("checkpoint predecessor %s still needs cleanup", previous.ID)
+		}
+	}
+	info, err := c.runtime.GetInfo(ctx, target)
+	if boxlite.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !slices.Contains(ids, info.ID) {
+		if matched, err := c.reconcileReturn(ctx, lease, target); err != nil || matched {
+			return err
+		}
+		return fmt.Errorf("public name %s belongs to a different native Box", target)
+	}
+	return nil
+}
+
 // ImportBox restores an archive as a stopped box named after the control
 // plane's box id, which is how every other runner call addresses it.
 //
@@ -102,6 +180,9 @@ func (c *Client) ImportBox(ctx context.Context, boxId, archivePath string) error
 	}
 	defer operation.Close()
 	ctx = context.WithoutCancel(ctx)
+	if err := c.checkPublicName(ctx, operation, boxId); err != nil {
+		return err
+	}
 	present, err := c.boxPresent(ctx, boxId)
 	if err != nil {
 		return err
@@ -111,7 +192,28 @@ func (c *Client) ImportBox(ctx context.Context, boxId, archivePath string) error
 		return nil
 	}
 
-	bx, err := c.runtime.Import(ctx, archivePath, boxId)
+	if err := c.discardUnpublished(ctx, operation); err != nil {
+		return err
+	}
+	if err := operation.Invalidate(); err != nil {
+		return err
+	}
+	key, err := operation.ReturnKey()
+	if err != nil {
+		return err
+	}
+	var bx *boxlite.Box
+	if key == "" {
+		bx, err = c.runtime.Import(ctx, archivePath, boxId)
+	} else {
+		bx, err = c.runtime.RunnerRestore(ctx, archivePath, boxId, key)
+		if err == nil {
+			if err := operation.PublishReplacement(bx.ID()); err != nil {
+				bx.Close()
+				return err
+			}
+		}
+	}
 	if err != nil {
 		return fmt.Errorf("failed to import box %s from %s: %w", boxId, archivePath, err)
 	}
