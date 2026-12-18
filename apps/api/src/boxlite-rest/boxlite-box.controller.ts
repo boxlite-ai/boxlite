@@ -163,9 +163,11 @@ export class BoxliteBoxController {
     @UserContext() ctx: Context,
     @Req() request?: Request,
   ): Promise<BoxResponseDto> {
+    const outbound = dto.network?.outbound
+    if (outbound?.udp !== undefined && (!outbound.proxy || (outbound.udp === 'proxy' && outbound.mode !== 'enabled')))
+      throw new BadRequestException('UDP forwarding requires an enabled proxy binding')
     if (dto.checkpoint_id !== undefined) {
-      if (dto.network?.outbound?.proxy !== undefined)
-        throw new BadRequestException('Restore cannot override a saved proxy')
+      if (outbound?.proxy !== undefined) throw new BadRequestException('Restore cannot override a saved proxy')
       return this.createBoxFromCheckpoint(authContext, dto, ctx, request)
     }
 
@@ -187,7 +189,7 @@ export class BoxliteBoxController {
       void maxCreatedBoxes.catch(() => undefined)
 
       let box = await this.boxService.create(createBoxDto, organization, ctx, {
-        ...(proxy !== undefined ? { proxy } : {}),
+        ...(proxy !== undefined ? { proxy, udp: outbound?.udp } : {}),
         ...(speculativeWork ? { speculativeAdmission: speculativeWork } : { maxCreatedBoxesPromise: maxCreatedBoxes }),
         createdBy: authContext.userId,
         onStarted: request?.[ON_BOX_STARTED],
@@ -726,13 +728,15 @@ export class BoxliteBoxController {
     validateOutboundPut(dto, req.headers)
     const box = await this.boxService.setOutboundNetwork(
       boxId,
-      'proxy' in dto ? { proxy: dto.proxy } : { mode: dto.mode, allow_net: dto.allow_net ?? [] },
+      'proxy' in dto
+        ? { proxy: dto.proxy }
+        : { mode: dto.mode, allow_net: dto.allow_net ?? [], ...(dto.udp ? { udp: dto.udp } : {}) },
       authContext.organizationId,
     )
     return {
       mode: box.outboundEnabled ? 'enabled' : 'disabled',
       allow_net: box.outboundAllowNet ?? [],
-      ...('proxy' in dto ? { proxy: dto.proxy } : {}),
+      ...('proxy' in dto ? { proxy: dto.proxy } : dto.udp ? { udp: dto.udp } : {}),
     }
   }
 

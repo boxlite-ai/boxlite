@@ -216,6 +216,30 @@ impl OutboundProxyBackend for ApiClient {
 }
 
 impl ApiClient {
+    pub(super) async fn replace_managed_policy(
+        &self,
+        id: &str,
+        config: crate::OutboundNetworkConfig,
+        udp: crate::OutboundUdpMode,
+    ) -> BoxliteResult<()> {
+        self.require_managed_proxy().await?;
+        let policy = crate::net::ManagedOutboundPolicy::new(config, Some(udp));
+        let response = self
+            .managed_request(Method::PUT, &format!("/boxes/{id}/network/outbound"))
+            .await?
+            .json(&policy)
+            .send()
+            .await
+            .map_err(|_| BoxliteError::Network("outbound update unconfirmed".into()))?;
+        let applied: crate::net::ManagedOutboundPolicy = public_json(response).await?;
+        if applied != policy {
+            return Err(BoxliteError::Network(
+                "outbound policy receipt differs".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) async fn replace_managed_binding(
         &self,
         id: &str,
@@ -256,6 +280,15 @@ impl ApiClient {
         &self,
         id: &str,
     ) -> BoxliteResult<crate::ManagedProxyStatus> {
+        self.read_proxy_selection(id)
+            .await
+            .map(|(binding, _)| binding)
+    }
+
+    async fn read_proxy_selection(
+        &self,
+        id: &str,
+    ) -> BoxliteResult<(crate::ManagedProxyStatus, Option<crate::OutboundUdpMode>)> {
         #[derive(Deserialize)]
         struct Details {
             box_id: String,
@@ -263,7 +296,13 @@ impl ApiClient {
         }
         #[derive(Deserialize)]
         struct Network {
-            outbound: crate::ManagedProxyStatus,
+            outbound: Selection,
+        }
+        #[derive(Deserialize)]
+        struct Selection {
+            #[serde(flatten)]
+            binding: crate::ManagedProxyStatus,
+            udp: Option<crate::OutboundUdpMode>,
         }
         let response = self
             .managed_request(Method::GET, &format!("/boxes/{id}"))
@@ -272,7 +311,7 @@ impl ApiClient {
             .await
             .map_err(|_| BoxliteError::Network("Box details unavailable".into()))?;
         let details: Details = public_json(response).await?;
-        let binding = details.network.outbound;
+        let Selection { binding, udp } = details.network.outbound;
         if details.box_id != id
             || binding
                 .proxy
@@ -281,13 +320,14 @@ impl ApiClient {
         {
             return Err(BoxliteError::Network("invalid Box binding".into()));
         }
-        Ok(binding)
+        Ok((binding, udp))
     }
 
     pub(super) async fn create_managed_box(
         &self,
         request: &CreateBoxRequest,
         proxy: Option<&str>,
+        udp: Option<crate::OutboundUdpMode>,
     ) -> Result<crate::BoxInfo, ManagedCreateError> {
         let request = self
             .managed_request(Method::POST, "/boxes")
@@ -313,13 +353,21 @@ impl ApiClient {
         let (admission, source) = if status.is_success() {
             // The startup waiter can return a Box without joined proxy metadata.
             // Verify that case on the authorized detail route, never by repeating create.
-            let matches = match (proxy, evidence.pointer("/network/outbound/proxy"), &box_id) {
-                (None, None, _) => true,
-                (Some(name), Some(value), _) => value.as_str() == Some(name),
-                (Some(name), None, Some(id)) => self
-                    .read_managed_proxy_status(id.as_str())
+            let reported = evidence.pointer("/network/outbound/proxy");
+            let preference = evidence.pointer("/network/outbound/udp");
+            let matches = match (proxy, reported, &box_id) {
+                (None, None, _) => preference.is_none(),
+                (Some(name), Some(value), _) if value.as_str() != Some(name) => false,
+                (Some(_), Some(_), _) if udp.is_none() || preference.is_some() => {
+                    udp.is_none_or(|expected| preference == Some(&serde_json::json!(expected)))
+                }
+                (Some(name), _, Some(id)) => self
+                    .read_proxy_selection(id.as_str())
                     .await
-                    .is_ok_and(|binding| binding.proxy.as_deref() == Some(name)),
+                    .is_ok_and(|(binding, actual)| {
+                        binding.proxy.as_deref() == Some(name)
+                            && udp.is_none_or(|value| actual == Some(value))
+                    }),
                 _ => false,
             };
             if matches

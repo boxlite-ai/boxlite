@@ -360,8 +360,39 @@ impl BoxliteRuntime {
         name: Option<String>,
         proxy: Option<&str>,
     ) -> Result<LiteBox, crate::ManagedCreateError> {
+        self.create_with_proxy_preference(options, name, proxy, None)
+            .await
+    }
+
+    /// Create a Cloud Box with a registered proxy and explicit UDP preference.
+    pub async fn create_with_managed_proxy_udp(
+        &self,
+        options: CreateBoxOptions<impl Into<SecretBindings>>,
+        name: Option<String>,
+        proxy: &str,
+        udp: crate::OutboundUdpMode,
+    ) -> Result<LiteBox, crate::ManagedCreateError> {
+        self.create_with_proxy_preference(options, name, Some(proxy), Some(udp))
+            .await
+    }
+
+    async fn create_with_proxy_preference(
+        &self,
+        options: CreateBoxOptions<impl Into<SecretBindings>>,
+        name: Option<String>,
+        proxy: Option<&str>,
+        udp: Option<crate::OutboundUdpMode>,
+    ) -> Result<LiteBox, crate::ManagedCreateError> {
         options.sanitize_create()?;
         let options = options.into_entries();
+        if udp == Some(crate::OutboundUdpMode::Proxy)
+            && matches!(&options.network, crate::NetworkSpec::Disabled)
+        {
+            return Err(BoxliteError::InvalidArgument(
+                "UDP forwarding requires enabled outbound networking".into(),
+            )
+            .into());
+        }
         if matches!(&options.rootfs, crate::RootfsSpec::Checkpoint(_)) {
             return Err(BoxliteError::InvalidArgument(
                 "a checkpoint Box inherits its outbound policy".into(),
@@ -372,7 +403,7 @@ impl BoxliteRuntime {
             .map(crate::runtime::outbound_proxy::proxy_name)
             .transpose()?;
         self.backend
-            .create_with_managed_outbound_proxy(options, name, proxy)
+            .create_with_managed_outbound_proxy(options, name, proxy, udp)
             .await
     }
 

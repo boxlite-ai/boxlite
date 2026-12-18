@@ -531,6 +531,7 @@ async fn managed_proxy_create_preserves_admission_and_optional_box_id() {
         assert!(requests[0].0.starts_with("GET /v1/config "));
         assert_json_write(&requests[1].0, "POST /v1/default/boxes");
         let body: serde_json::Value = serde_json::from_str(&requests[1].1).unwrap();
+        assert!(body.pointer("/network/outbound/udp").is_none());
         assert_eq!(
             body.pointer("/network/outbound/proxy"),
             proxy.map(serde_json::Value::from).as_ref()
@@ -589,5 +590,99 @@ async fn managed_proxy_waiter_response_is_verified_by_box_id_without_recreating(
         }
         let requests = server.await.unwrap();
         assert!(requests[2].0.starts_with("GET /v1/boxes/created-box "));
+    }
+}
+
+#[tokio::test]
+async fn managed_proxy_udp_create_requires_the_exact_preference_on_the_same_box() {
+    use crate::{BoxliteRuntime, OutboundUdpMode};
+    for (udp, wire, details, expected) in [
+        (
+            OutboundUdpMode::Blocked,
+            "blocked",
+            r#"{"box_id":"created-box","network":{"outbound":{"proxy":"blue","udp":"blocked"}}}"#,
+            true,
+        ),
+        (
+            OutboundUdpMode::Proxy,
+            "proxy",
+            r#"{"box_id":"created-box","network":{"outbound":{"proxy":"blue","udp":"proxy"}}}"#,
+            true,
+        ),
+        (
+            OutboundUdpMode::Proxy,
+            "proxy",
+            r#"{"box_id":"created-box","network":{"outbound":{"proxy":"blue","udp":"blocked"}}}"#,
+            false,
+        ),
+        (
+            OutboundUdpMode::Proxy,
+            "proxy",
+            r#"{"box_id":"created-box","network":{"outbound":{"proxy":"blue"}}}"#,
+            false,
+        ),
+    ] {
+        let (url, server) = scripted_peer(vec![
+            (200, "", MANAGED_CAPABILITY),
+            (201, "", BOX),
+            (200, "", details),
+        ])
+        .await;
+        let runtime = BoxliteRuntime::rest(authenticated(&url)).unwrap();
+        let result = runtime
+            .create_with_managed_proxy_udp(crate::BoxOptions::default(), None, "blue", udp)
+            .await;
+        assert_eq!(result.is_ok(), expected);
+        let requests = server.await.unwrap();
+        assert_json_write(&requests[1].0, "POST /v1/boxes");
+        let body: serde_json::Value = serde_json::from_str(&requests[1].1).unwrap();
+        assert_eq!(body["network"]["outbound"]["udp"], wire);
+        assert_eq!(body["network"]["outbound"]["proxy"], "blue");
+        assert!(requests[2].0.starts_with("GET /v1/boxes/created-box "));
+    }
+}
+
+#[tokio::test]
+async fn managed_proxy_udp_put_keeps_binding_out_of_rule_replacement() {
+    use crate::OutboundUdpMode::{Blocked, Proxy};
+    for (udp, wire, reply, expected) in [
+        (
+            Blocked,
+            "blocked",
+            r#"{"mode":"enabled","allow_net":[],"udp":"blocked"}"#,
+            true,
+        ),
+        (
+            Proxy,
+            "proxy",
+            r#"{"mode":"enabled","allow_net":[],"udp":"proxy"}"#,
+            true,
+        ),
+        (
+            Proxy,
+            "proxy",
+            r#"{"mode":"enabled","allow_net":[]}"#,
+            false,
+        ),
+        (
+            Proxy,
+            "proxy",
+            r#"{"mode":"enabled","allow_net":[],"udp":"blocked"}"#,
+            false,
+        ),
+    ] {
+        let (url, server) =
+            scripted_peer(vec![(200, "", MANAGED_CAPABILITY), (200, "", reply)]).await;
+        let result = network_at(url)
+            .update_outbound_with_udp(crate::OutboundNetworkConfig::default(), udp)
+            .await;
+        assert_eq!(result.is_ok(), expected);
+        let requests = server.await.unwrap();
+        assert_json_write(&requests[1].0, "PUT /v1/boxes/policy-box/network/outbound");
+        let body: serde_json::Value = serde_json::from_str(&requests[1].1).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({"mode": "enabled", "allow_net": [], "udp":wire})
+        );
     }
 }

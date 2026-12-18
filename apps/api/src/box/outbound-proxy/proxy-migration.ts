@@ -4,7 +4,7 @@
 import { ConflictException, Injectable } from '@nestjs/common'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
-import { DataSource, EntityManager } from 'typeorm'
+import { EntityManager } from 'typeorm'
 import { Box } from '../entities/box.entity'
 import { BoxMigration } from '../entities/box-migration.entity'
 import { CheckpointArchive } from '../entities/checkpoint.entity'
@@ -35,7 +35,7 @@ async function locked(tx: EntityManager, boxId: string) {
   const box = await tx.findOneOrFail(Box, { where: { id: boxId }, ...lock })
   const row = await tx.findOneOrFail(BoxMigration, { where: { boxId }, ...lock })
   const pins = await tx.query(
-    `SELECT kind, registration_id, revision, runner_id, runtime_epoch, intent FROM outbound_proxy_reference
+    `SELECT kind, udp, registration_id, revision, runner_id, runtime_epoch, intent FROM outbound_proxy_reference
      WHERE box_id=$1 AND organization_id=$2 FOR UPDATE`,
     [boxId, box.organizationId],
   )
@@ -53,7 +53,14 @@ async function locked(tx: EntityManager, boxId: string) {
     pin.runner_id !== box.runnerId
   )
     throw conflict()
-  return { box, row, owner, registrationId: pin.registration_id as string, revision: String(pin.revision) }
+  return {
+    box,
+    row,
+    owner,
+    udp: pin.udp as 'proxy' | 'blocked',
+    registrationId: pin.registration_id as string,
+    revision: String(pin.revision),
+  }
 }
 
 type Locked = Awaited<ReturnType<typeof locked>>
@@ -139,10 +146,21 @@ function command({ box, row, owner, registrationId, revision }: Locked, type: Jo
   }
 }
 
-export function verifyMigration(db: DataSource, work: ProxyWork, token: string, stage: string, nativeId?: string) {
-  return db.transaction(async (tx) => {
+function transfersDisk(type: JobType) {
+  return type === JobType.EXPORT_BOX || type === JobType.IMPORT_BOX
+}
+
+export function verifyMigration(
+  store: ProxyBootStore,
+  work: ProxyWork,
+  token: string,
+  stage: string,
+  nativeId?: string,
+) {
+  return store.db.transaction(async (tx) => {
     const current = await locked(tx, work.box_id)
     const request = JSON.parse(work.body)
+    if (stage === 'grant' && transfersDisk(request.type)) store.requireKeyring()
     const move = current.owner.migration
     if (
       !move ||
@@ -192,29 +210,26 @@ export class ProxyMigration {
 
   async submit(migration: BoxMigration, type: JobType, runnerId: string, path?: string) {
     const { boxId } = migration
+    if (transfersDisk(type)) this.store.requireKeyring()
     const { db, exchange } = this.store
     const runner = await db.getRepository(Runner).findOneByOrFail({ id: runnerId })
     const importing = type === JobType.IMPORT_BOX
+    const client = new ProxyRouteClient(runner, boxId, exchange)
     if (importing && readyForProxy(runner)) {
-      await new ProxyRouteClient(runner, boxId, exchange).checkSupport([
-        'migration',
-        'start',
-        'receipt',
-        'retire',
-        'release-gate',
-        'restart-volumes',
-      ])
+      await client.checkSupport(['migration', 'start', 'receipt', 'retire', 'release-gate', 'restart-volumes'])
     }
     const prepare = await db.transaction(async (tx) => {
       const current = await locked(tx, boxId)
       const { box, row, owner, registrationId, revision } = current
       if (row.state !== migration.state || row.arcPath !== migration.arcPath || row.runnerId !== migration.runnerId)
         return
-      if (
-        (importing || type === JobType.EXPORT_BOX) &&
-        (!row.isUndisturbedBy(box) || box.pending || (importing && !readyForProxy(runner) && row.runnerId))
-      ) {
+      if (transfersDisk(type) && (!row.isUndisturbedBy(box) || box.pending)) {
         await tx.update(BoxMigration, { boxId }, { state: State.PENDING_ROLLBACK })
+        return
+      }
+      if (importing && (!readyForProxy(runner) || (current.udp === 'proxy' && !client.supportsUdp))) {
+        // Only a previously assigned target can hold a copy that needs rollback.
+        if (row.runnerId) await tx.update(BoxMigration, { boxId }, { state: State.PENDING_ROLLBACK })
         return
       }
       await authenticatedRunner(tx, runner.apiKey, runnerId, !importing)
@@ -247,7 +262,11 @@ export class ProxyMigration {
           registration_revision: revision,
           policy: {
             revision: randomUUID(),
-            policy: { mode: box.outboundEnabled ? 'enabled' : 'disabled', allow_net: box.outboundAllowNet ?? [] },
+            policy: {
+              ...(current.udp === 'proxy' ? { udp: current.udp } : {}),
+              mode: box.outboundEnabled ? 'enabled' : 'disabled',
+              allow_net: box.outboundAllowNet ?? [],
+            },
           },
         }
         await tx.update(BoxMigration, { boxId }, { runnerId })
@@ -265,7 +284,7 @@ export class ProxyMigration {
       const peer = await tx.findOneOrFail(Runner, { where: { id: runnerId }, lock: { mode: 'pessimistic_read' } })
       const accepted = peer.apiKey === runner.apiKey && result?.box_id === boxId
       if (
-        (importing || type === JobType.EXPORT_BOX) &&
+        transfersDisk(type) &&
         (!accepted ||
           !row.isUndisturbedBy(box) ||
           box.pending ||

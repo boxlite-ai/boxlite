@@ -84,6 +84,7 @@ export class CheckpointRecoverService {
       await new ProxyRouteClient(runner, box.id, this.boots.exchange).checkSupport([
         'prepare',
         'disk-restore',
+        ...(outboundProxy.udp === 'proxy' ? ['proxy-udp-v1'] : []),
         'start',
         'receipt',
         'release-gate',

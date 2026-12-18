@@ -128,12 +128,13 @@ async fn outbound_recovery_unbound_boot_keeps_a_live_binding_identity_across_rul
     assert_eq!(live.epoch, boot.epoch);
     assert_eq!(live.generation, boot.generation);
     assert!(!live.closed && !live.sealed && after.binding.is_none());
-    assert_eq!(after.status.snapshot.policy, changed);
+    assert_eq!(after.status.snapshot.policy.ordinary(), changed);
+    assert!(after.status.snapshot.policy.udp.is_none());
     write_owner(start_time + 1);
     assert!(coordinator.protected_outbound(inspect()).await.is_err());
     assert!(!coordinator.has_protected_boot().await.unwrap());
     write_owner(start_time);
-    verify_first_binding(&coordinator, &live.epoch, after.status.snapshot).await;
+    verify_first_binding(&coordinator, &live.epoch, after.status.snapshot.ordinary()).await;
     drop(instance);
     wait_for_cleanup(&config).await;
     let (_replacement, _) =
@@ -173,7 +174,7 @@ async fn verify_first_binding(bx: &BoxImpl, epoch: &OutboundRevision, snapshot: 
     assert!(owner.key.registration_id.is_none());
     let attempt = uuid::Uuid::parse_str(owner.key.attempt_id.as_str()).unwrap();
     assert_eq!(attempt.to_string(), owner.key.attempt_id.as_str());
-    assert_eq!(observed.durable.snapshot, snapshot);
+    assert_eq!(observed.durable.snapshot, snapshot.clone().into());
     assert_eq!(observed.installed.as_ref(), Some(&observed.durable));
     assert!(!bx.has_protected_boot().await.unwrap());
     let binding = ManagedProxyIdentity {
@@ -189,7 +190,8 @@ async fn verify_first_binding(bx: &BoxImpl, epoch: &OutboundRevision, snapshot: 
             snapshot: OutboundSnapshot {
                 revision: OutboundRevision::fresh(),
                 policy: snapshot.policy,
-            },
+            }
+            .into(),
             binding: Some(binding.clone()),
         },
     };

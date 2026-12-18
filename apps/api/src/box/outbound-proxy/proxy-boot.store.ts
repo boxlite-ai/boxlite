@@ -24,14 +24,14 @@ import { ProxyExchange } from './proxy-exchange'
 import { readyForProxy, supportsProxy } from '../utils/proxy-runner'
 import { proxyName } from './proxy-registration.input'
 import { proxyMaterial } from './proxy-route.service'
-import type { OutboundPolicy } from '../runner-adapter/network-policy'
+import type { ProxyPolicy } from '../runner-adapter/network-policy'
 
 export type BootKey = {
   runner_id: string
   attempt_id: string
   registration_id: string
   registration_revision: string
-  policy: { policy: OutboundPolicy; revision: string }
+  policy: { policy: ProxyPolicy; revision: string }
 }
 export type BootIntent = {
   key: BootKey
@@ -82,7 +82,8 @@ export type Allocation = {
 
 const conflict = () => new ConflictException('Proxy boot ownership or deadline changed')
 const forbidden = () => new ForbiddenException('Proxy boot authorization denied')
-const policyOf = (box: Box): OutboundPolicy => ({
+const policyOf = (box: Box, udp: ProxyPolicy['udp']): ProxyPolicy => ({
+  ...(udp === 'proxy' ? { udp } : {}),
   mode: box.outboundEnabled ? 'enabled' : 'disabled',
   allow_net: box.outboundAllowNet ?? [],
 })
@@ -149,12 +150,22 @@ export class ProxyBootStore {
     readonly exchange: ProxyExchange,
   ) {}
 
+  requireKeyring() {
+    if (!this.cipher.keyIds.length) throw forbidden()
+  }
+
   async verifyProbe(runnerId: string, token: string) {
     await this.db.transaction((tx) => authenticatedRunner(tx, token, runnerId))
   }
 
   // Runs inside the Box INSERT. An uncommitted Box cannot reach dispatch.
-  async reserve(tx: EntityManager, box: Box, runner: Runner, selection: string | Checkpoint) {
+  async reserve(
+    tx: EntityManager,
+    box: Box,
+    runner: Runner,
+    selection: string | Checkpoint,
+    preference?: ProxyPolicy['udp'],
+  ) {
     if (
       !this.cipher.keyIds.length ||
       !box.runnerId ||
@@ -173,14 +184,14 @@ export class ProxyBootStore {
           )
         : [await checkpointBinding(tx, selection, box)]
     if (!registration) throw new NotFoundException('Proxy registration not found')
-    const udp = typeof selection === 'string' ? 'blocked' : selection.environment.outboundProxy?.udp
+    const udp = typeof selection === 'string' ? (preference ?? 'blocked') : selection.environment.outboundProxy?.udp
     if (!udp) throw conflict()
     const key: BootKey = {
       runner_id: runner.id,
       attempt_id: randomUUID(),
       registration_id: registration.id,
       registration_revision: String(registration.current_revision),
-      policy: { policy: policyOf(box), revision: randomUUID() },
+      policy: { policy: policyOf(box, udp), revision: randomUUID() },
     }
     let restore: BootIntent['restore']
     if (typeof selection !== 'string') {
@@ -219,6 +230,7 @@ export class ProxyBootStore {
   }
 
   async verifyCapture(boxId: string, runnerId: string, token: string, body: string, nativeId?: string) {
+    this.requireKeyring()
     return this.db.transaction(async (tx) => {
       const box = await lockBox(tx, boxId)
       await authenticatedRunner(tx, token, runnerId)
@@ -249,18 +261,21 @@ export class ProxyBootStore {
     return (await this.db.query('SELECT 1 FROM outbound_proxy_reference WHERE box_id = $1 LIMIT 1', [boxId])).length > 0
   }
 
-  async boundNames(boxes: Box[]): Promise<Map<string, string>> {
+  async boundProxies(boxes: Box[]): Promise<Map<string, { proxy: string; udp: 'blocked' | 'proxy' }>> {
     if (!boxes.length) return new Map()
-    const rows: { box_id: string; organization_id: string; name: string }[] = await this.db.query(
-      `SELECT p.box_id, p.organization_id, r.name
+    const rows: { box_id: string; organization_id: string; name: string; udp: 'blocked' | 'proxy' }[] =
+      await this.db.query(
+        `SELECT p.box_id, p.organization_id, p.udp, r.name
        FROM outbound_proxy_reference p JOIN outbound_proxy_registration r
          ON r.organization_id = p.organization_id AND r.id = p.registration_id
        WHERE p.box_id = ANY($1::varchar[]) AND p.kind = 'committed'`,
-      [boxes.map((box) => box.id)],
-    )
+        [boxes.map((box) => box.id)],
+      )
     const owners = new Map(boxes.map((box) => [box.id, box.organizationId]))
     return new Map(
-      rows.filter((row) => owners.get(row.box_id) === row.organization_id).map((row) => [row.box_id, row.name]),
+      rows
+        .filter((row) => owners.get(row.box_id) === row.organization_id)
+        .map((row) => [row.box_id, { proxy: row.name, udp: row.udp }]),
     )
   }
 
@@ -319,12 +334,13 @@ export class ProxyBootStore {
       const { pin, owner } = await this.allocation(tx, current)
       if (owner.phase !== 'stopped') throw conflict()
       await client.verify(tx)
+      if (pin.udp === 'proxy' && !client.supportsUdp) throw conflict()
       const key: BootKey = {
         runner_id: runner.id,
         attempt_id: randomUUID(),
         registration_id: pin.registration_id,
         registration_revision: String(pin.revision),
-        policy: { policy: policyOf(current), revision: randomUUID() },
+        policy: { policy: policyOf(current, pin.udp), revision: randomUUID() },
       }
       const [reservation] = await tx.query(
         `INSERT INTO outbound_proxy_reference (organization_id, box_id, kind, purpose, registration_id, revision,
@@ -419,7 +435,7 @@ export class ProxyBootStore {
     return this.db.transaction(async (tx) => {
       const box = await lockBox(tx, boxId)
       const [pin] = await tx.query(
-        `SELECT intent, registration_id, revision, runner_id, attempt_id, runtime_epoch,
+        `SELECT intent, udp, registration_id, revision, runner_id, attempt_id, runtime_epoch,
            (intent->>'deadline')::timestamptz > clock_timestamp() AS timely
          FROM outbound_proxy_reference WHERE box_id = $1 AND organization_id = $2 AND kind = 'pending'
            AND purpose = 'bootstrap' FOR UPDATE`,
@@ -445,7 +461,7 @@ export class ProxyBootStore {
           !box.pending ||
           box.desiredState !== BoxDesiredState.STARTED ||
           box.state !== (intent.restart ? BoxState.STOPPED : BoxState.UNKNOWN) ||
-          !isDeepStrictEqual(policyOf(box), key.policy.policy))
+          !isDeepStrictEqual(policyOf(box, pin.udp), key.policy.policy))
       )
         throw conflict()
       return run(tx, box, intent)
@@ -487,6 +503,7 @@ export class ProxyBootStore {
   ) {
     const { key, operation, box_id: boxId } = request
     if (!token || !key || runnerId !== key.runner_id) throw forbidden()
+    if (stage === 'grant' && operation !== 'retire') this.requireKeyring()
     if (operation === 'retire' && !(await this.hasPendingBoot(boxId))) {
       return this.db.transaction(async (tx) => {
         const { owner, destroy } = await this.stopping(tx, boxId, runnerId)
@@ -582,7 +599,14 @@ export class ProxyBootStore {
   async finish(boxId: string, key: BootKey, client: ProxyRouteClient, evidence: unknown, cause?: BoxStateCause) {
     const changed = await this.locked(boxId, key, async (tx, box, intent) => {
       await client.verify(tx)
-      if (intent.phase !== 'opening' || !intent.claimed || !intent.nativeId || !intent.epoch) throw conflict()
+      if (
+        !this.cipher.keyIds.length ||
+        intent.phase !== 'opening' ||
+        !intent.claimed ||
+        !intent.nativeId ||
+        !intent.epoch
+      )
+        throw conflict()
       const result = evidence as {
         box_id: string
         native_id: string
@@ -637,7 +661,6 @@ export class ProxyBootStore {
   }
 
   async expired(): Promise<{ boxId: string; intent: BootIntent }[]> {
-    if (!this.cipher.keyIds.length) return []
     return this.db.query(
       `WITH due AS (
         SELECT box_id FROM outbound_proxy_reference

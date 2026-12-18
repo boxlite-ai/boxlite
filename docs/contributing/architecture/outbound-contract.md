@@ -84,7 +84,26 @@ The host resolver may look up the registered proxy itself. The bridge answers lo
 and sends other queries through the selected proxy to a pinned DNS-over-HTTPS endpoint.
 It selects a route for each question, even on a persistent TCP connection to the gateway.
 
-External UDP is blocked while bound. DHCP and the gateway's DNS service remain available.
+A new binding blocks external UDP by default. With enabled networking and
+`udp: proxy`, the bridge uses CONNECT-UDP or SOCKS5 UDP ASSOCIATE. DHCP and
+gateway DNS remain independent of this setting.
+
+During live replacement the bridge installs a closed UDP generation. Runtime
+persists the route and the API commits its matching pin and release request in
+one database transaction. The Runner releases only that epoch, generation,
+policy revision and binding.
+
+A lost reply leaves the release pending for retry. Rollback must report the
+failed attempt and the durably restored predecessor with a fresh revision.
+Datagrams from retired generations cannot cross the guest delivery boundary.
+
+Managed UDP requires the [pinned network patches](../../../src/deps/libgvproxy-sys/gvproxy-bridge/with-patched-deps.sh).
+gVisor copies the endpoint owner onto every IPv4 and IPv6 fragment. The tap
+passes that owner to `WriteGuestFrame` even on retry.
+
+With or without rate limiting, the final write checks the owner's generation.
+Sealing waits for admitted writes and drops queued fragments from the old route.
+Run `make test:unit:gvproxy FILTER=TestManagedLink` when updating either dependency.
 
 TCP and UDP DNS replies carry a route generation even when the route blocks external UDP.
 The pacer checks that generation at the final guest write. A persistent TCP DNS session can
@@ -458,9 +477,18 @@ metadata inaccessible to guests.
 The token remains valid until rotation or revocation. Cache expiry does not
 expire a token. Check the stored token even for authenticated callers.
 
+Redis can lose a request, grant marker or reply independently of HTTP replay.
+PostgreSQL owns the attempt and records the grant before the API releases
+credentials. Losing a marker cannot authorize a second start.
+
 Only a committed STARTED transition can publish its update. A crash before
 publication can lose the notification. If acknowledgement is lost after
 publication, another API replica reads the committed state without publishing again.
+
+Recover the same attempt using the Runner's receipt and lease. Without an
+exact receipt, retain the pin until expiry and verified retirement. Polling
+SQL directly would still require that evidence and would store delivery state
+alongside durable ownership.
 
 A new Box builds its system disk from the selected image, with or without a
 proxy. It needs neither a previous disk nor a checkpoint. A proxy changes
@@ -496,7 +524,8 @@ A Runner drain moves a stopped proxy-bound Box through the existing
 The Box keeps its ID, rules, UDP setting and pinned proxy revision.
 
 The scheduler excludes the source and selects a ready V2 advertising
-`outbound-proxy-v1`. A live poll must also confirm support for disk migration.
+`outbound-proxy-v1`. A live poll must confirm disk migration support before assignment.
+A Box with proxied UDP also requires `proxy-udp-v1` on that target.
 
 The [migration receiver](../../../apps/api/src/box/services/box-migration-job-receiver.service.ts)
 switches the Box and its proxy reference in one transaction. A lost import
@@ -515,6 +544,11 @@ For that first restart, the Runner supplies the migration attempt from its
 local record alongside the new boot request. Runtime checks the import marker
 and disk checksum metadata before accepting the new attempt. A fresh image
 reservation cannot use this path.
+
+After commit, discard only the source allocation. Until the target boots,
+destroying its copy requires the exact allocation, `allocationClosed` and
+`noSpawn` without an epoch. The previous epoch identifies the source and
+cannot prove target execution or cleanup.
 
 The Runner reserves a local Box with networking disabled under the checkpoint target lease.
 The allocation marker binds the local Box to one preparation attempt. An ordinary start cannot

@@ -91,7 +91,7 @@ func (p *proxyPoller) handle(ctx context.Context, work executor.ProxyWork) error
 			return errProxyExchange
 		}
 		result = map[string]any{"runner_id": work.RunnerID, "version": 1,
-			"operations": []string{"prepare", "start", "receipt", "retire", "release-gate", "managed-route", "restart-volumes", "live-binding-v1", "disk-restore", "capture", "migration"}}
+			"operations": []string{"prepare", "start", "receipt", "retire", "release-gate", "managed-route", "restart-volumes", "live-binding-v1", "disk-restore", "capture", "migration", "proxy-udp-v1"}}
 	} else {
 		result, err = p.executor.ExecuteProxyBoot(ctx, work, func(ctx context.Context, request executor.ProxyClaim) (bl.ProtectedBootAdmission, error) {
 			var grant bl.ProtectedBootAdmission

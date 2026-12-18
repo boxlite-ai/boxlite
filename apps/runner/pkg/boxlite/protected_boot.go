@@ -209,8 +209,11 @@ type bootIdentity struct {
 	RegistrationID       *string `json:"registration_id"`
 	RegistrationRevision *string `json:"registration_revision"`
 	Policy               struct {
-		Revision string                    `json:"revision"`
-		Policy   dto.OutboundNetworkPolicy `json:"policy"`
+		Revision string `json:"revision"`
+		Policy   struct {
+			dto.OutboundNetworkPolicy
+			UDP string `json:"udp,omitempty"`
+		} `json:"policy"`
 	} `json:"policy"`
 }
 
@@ -235,6 +238,9 @@ func checkedBootIdentity(data []byte, attempt, runner string) (*bootIdentity, er
 		(key.RegistrationID == nil) != (key.RegistrationRevision == nil) ||
 		(key.RegistrationID != nil && (*key.RegistrationID == "" || *key.RegistrationRevision == "")) ||
 		key.Policy.Policy.Validate() != nil {
+		return nil, errProtectedBox
+	}
+	if udp := key.Policy.Policy.UDP; udp != "" && udp != "blocked" && udp != "proxy" {
 		return nil, errProtectedBox
 	}
 	if key.Policy.Policy.AllowNet == nil {

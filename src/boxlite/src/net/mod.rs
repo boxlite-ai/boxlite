@@ -30,6 +30,9 @@ pub mod socket_path;
 pub mod gvproxy;
 mod outbound;
 
+pub(crate) use outbound::ManagedOutboundSnapshotStatus;
+#[doc(hidden)]
+pub use outbound::{ManagedOutboundPolicy, ManagedOutboundSnapshot};
 pub use outbound::{
     OutboundApplicationState, OutboundReplaceOutcome, OutboundReplacement, OutboundRevision,
     OutboundSnapshot, OutboundSnapshotStatus, OutboundStatus,

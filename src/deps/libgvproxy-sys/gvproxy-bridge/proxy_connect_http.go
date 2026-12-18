@@ -16,10 +16,7 @@ const proxyHeaderLimit = 32 * 1024
 
 func connectHTTP(conn net.Conn, authority string, credential *proxyCredentials) (net.Conn, error) {
 	request := "CONNECT " + authority + " HTTP/1.1\r\nHost: " + authority + "\r\n"
-	if credential != nil {
-		value := base64.StdEncoding.EncodeToString([]byte(credential.username + ":" + credential.password))
-		request += "Proxy-Authorization: Basic " + value + "\r\n"
-	}
+	request += proxyAuthorizationHeader(credential)
 	if _, err := io.WriteString(conn, request+"\r\n"); err != nil {
 		return nil, proxyHandshakeFailed
 	}
@@ -44,6 +41,14 @@ func connectHTTP(conn net.Conn, authority string, credential *proxyCredentials) 
 			return nil, proxyHandshakeFailed
 		}
 	}
+}
+
+func proxyAuthorizationHeader(credential *proxyCredentials) string {
+	if credential == nil {
+		return ""
+	}
+	value := base64.StdEncoding.EncodeToString([]byte(credential.username + ":" + credential.password))
+	return "Proxy-Authorization: Basic " + value + "\r\n"
 }
 
 func readProxyResponse(reader *bufio.Reader) (int, bool) {

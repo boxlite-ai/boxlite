@@ -48,6 +48,7 @@ pub(crate) trait RuntimeBackend: Send + Sync {
         _options: CreateBoxOptions,
         _name: Option<String>,
         _proxy: Option<&str>,
+        _udp: Option<crate::OutboundUdpMode>,
     ) -> Result<LiteBox, crate::ManagedCreateError> {
         Err(super::outbound_proxy::requires_cloud().into())
     }
@@ -311,6 +312,14 @@ pub(crate) trait BoxNetworkBackend: Send + Sync {
         Err(BoxliteError::Unsupported(
             "this backend does not support inbound policy updates".into(),
         ))
+    }
+
+    async fn update_outbound_with_udp(
+        &self,
+        _config: OutboundNetworkConfig,
+        _udp: crate::OutboundUdpMode,
+    ) -> BoxliteResult<()> {
+        Err(super::outbound_proxy::requires_cloud())
     }
 
     async fn update_outbound(&self, _config: OutboundNetworkConfig) -> BoxliteResult<()> {

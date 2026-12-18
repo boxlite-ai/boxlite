@@ -509,7 +509,7 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
           ],
         }
       const work = { id: randomUUID(), box_id: boxId, runner_id: peer.id, operation, body: JSON.stringify(body), nonce }
-      await verifyMigration(dataSource, work, peer.apiKey, 'grant', body.source?.nativeId)
+      await verifyMigration(boots, work, peer.apiKey, 'grant', body.source?.nativeId)
       if (body.type === JobType.EXPORT_BOX)
         return {
           box_id: boxId,
@@ -590,6 +590,86 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
       expect(jobService.createJob).not.toHaveBeenCalled()
     },
   )
+
+  it('leaves the stopped source intact when the exporting replica lacks a keyring', async () => {
+    const { box } = await stoppedProxySource()
+    const target = await migrationPeers()
+    const keyless = new ProxyBootStore(dataSource, new ProxyCredentialCipher(undefined), repository, boots.exchange)
+    const { manager, pin, jobService } = await migrationFixture(box, target, keyless)
+    const before = await pin()
+    await manager.submitMigrationJobs()
+    expect(exchange.request).not.toHaveBeenCalled()
+    expect(jobService.createJob).not.toHaveBeenCalled()
+    expect(await pin()).toEqual(before)
+  })
+
+  it('separates source retirement from destroying an imported disk before its first boot', async () => {
+    const { box, target, manager, read, pin, owner, id } = await exportedMigration()
+    await manager.submitMigrationJobs()
+    const imported = await pin()
+    expect(imported).toMatchObject({ runner_id: target.id, registration_id: id, intent: { imported: true } })
+    const sourceProof = {
+      key: owner.key,
+      nativeId: owner.nativeId,
+      outcome: 'retired',
+      allocationClosed: true,
+      epoch: owner.epoch,
+    }
+    const targetProof = {
+      key: imported.intent.key,
+      nativeId: imported.intent.nativeId,
+      outcome: 'retired',
+      allocationClosed: true,
+      noSpawn: true,
+    }
+    exchange.request.mockResolvedValueOnce({ box_id: box.id, receipt: targetProof })
+    await manager.submitRollbackJobs()
+    expect((await read())?.state).toBe(BoxMigrationState.PENDING_DISCARD_EXPORTED)
+    expect(await pin()).toEqual(imported)
+    exchange.request.mockResolvedValueOnce({ box_id: box.id, receipt: sourceProof })
+    await manager.submitRollbackJobs()
+    expect((await read())?.state).toBe(BoxMigrationState.COMPLETED)
+
+    await boxes.update(box.id, { pending: true, desiredState: BoxDesiredState.DESTROYED })
+    const client = new ProxyRouteClient(target, box.id, boots.exchange, true)
+    const key = await boots.stopTarget(box.id, target.id, client)
+    const destroy = (receipt: unknown) => boots.stopped(box.id, key, client, { box_id: box.id, receipt })
+    for (const receipt of [
+      sourceProof,
+      { ...targetProof, epoch: owner.epoch },
+      { ...targetProof, allocationClosed: false },
+      { ...targetProof, noSpawn: false },
+    ]) {
+      await expect(destroy(receipt)).rejects.toMatchObject({ status: 409 })
+      expect(await pin()).toMatchObject({ runner_id: target.id, registration_id: id, revision: 1 })
+    }
+    await expect(destroy(targetProof)).resolves.toMatchObject({ state: BoxState.DESTROYED })
+    expect(await pin()).toBeUndefined()
+  })
+
+  it('keeps a UDP migration unassigned until the target proves UDP support', async () => {
+    const { box, target, manager, read, pin, jobService } = await exportedMigration()
+    await dataSource.query("UPDATE outbound_proxy_reference SET udp='proxy' WHERE box_id=$1", [box.id])
+    const before = await pin()
+    await manager.submitMigrationJobs()
+    expect(exchange.request.mock.calls.map((call) => call[2])).toEqual(['migration', 'probe'])
+    expect((await read())?.runnerId).toBeNull()
+    expect(await pin()).toEqual(before)
+
+    const respond = exchange.request.getMockImplementation()
+    if (!respond) throw new Error('Missing migration responder')
+    exchange.request.mockImplementationOnce(async (...args) => {
+      const probe = await respond(...args)
+      return { ...probe, operations: [...probe.operations, 'proxy-udp-v1'] }
+    })
+    await manager.submitMigrationJobs()
+    expect(await pin()).toMatchObject({
+      runner_id: target.id,
+      udp: 'proxy',
+      intent: { imported: true, key: { policy: { policy: { udp: 'proxy' } } } },
+    })
+    expect(jobService.createJob).not.toHaveBeenCalled()
+  })
 
   it('does not accept an ordinary import callback or a probe missing migration support', async () => {
     const { box, target, manager, read, pin, migrationReceiver, jobService } = await exportedMigration()
@@ -695,17 +775,24 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
     runner.lastChecked = new Date()
     runner.capabilities = ['outbound-proxy-v1']
     await dataSource.getRepository(Runner).save(runner)
+    let keylessStatus: number | undefined
     exchange.request.mockImplementationOnce(async (_, boxId, operation, command) => {
       expect(operation).toBe('capture')
       const body = JSON.stringify(command)
       await expect(boots.verifyCapture(boxId, runner.id, runner.apiKey, body, 'other')).rejects.toMatchObject({
         status: 403,
       })
+      const keyless = new ProxyBootStore(dataSource, new ProxyCredentialCipher(undefined), repository, boots.exchange)
+      keylessStatus = await keyless.verifyCapture(boxId, runner.id, runner.apiKey, body, owner.nativeId).then(
+        () => 200,
+        (error) => error.status,
+      )
       const grant = await boots.verifyCapture(boxId, runner.id, runner.apiKey, body, owner.nativeId)
       const stored = await service.get(organizationId, command.reference.checkpointId)
       return { box_id: boxId, ...grant, receipt: archive(stored) }
     })
     const saved = await service.create(organizationId, box.id)
+    expect(keylessStatus).toBe(403)
     expect(saved.environment.outboundProxy).toEqual({ organizationId, registrationId: id, revision: 1, udp: 'blocked' })
     expect((await jobs.find()).map((job) => job.type)).toEqual([JobType.UPLOAD_CHECKPOINT])
     if (!saved.activeJobId) throw new Error('Missing checkpoint upload job')

@@ -12,9 +12,10 @@ import (
 )
 
 type gateRelease struct {
-	Key        bootIdentity `json:"key"`
-	Epoch      string       `json:"epoch"`
-	Generation string       `json:"generation"`
+	Key        bootIdentity    `json:"key"`
+	Epoch      string          `json:"epoch"`
+	Generation string          `json:"generation"`
+	Outbound   json.RawMessage `json:"outbound,omitempty"`
 }
 
 type routeControl struct {
@@ -65,7 +66,7 @@ func (w ProxyWork) controlPayload(admission bl.ProtectedBootAdmission) (any, err
 		if len(command) != 1 {
 			return nil, errProxyWork
 		}
-	case "prepare", "retire_prepared", "settle_unbind":
+	case "prepare", "retire_prepared", "settle_unbind", "release_udp":
 	case "apply":
 		// Only the authorization response inside the lease may carry credentials.
 		var applied struct {

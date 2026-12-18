@@ -182,6 +182,7 @@ export type BoxCreationOptions = {
   maxCreatedBoxesPromise?: Promise<number | undefined>
   speculativeAdmission?: SpeculativeAdmissionWork
   proxy?: string
+  udp?: 'blocked' | 'proxy'
   /** Authenticated creator, supplied by the caller rather than the request DTO. */
   createdBy?: string
   /** Internal transactional admission/ownership; never accepted from a public DTO. */
@@ -645,6 +646,7 @@ export class BoxService {
             const boots = this.proxyBoots
             if (!boots || speculative) throw new ServiceUnavailableException('Proxy admission unavailable')
             await new ProxyRouteClient(runner, box.id, boots.exchange).checkSupport([
+              ...(options.udp === 'proxy' ? ['proxy-udp-v1'] : []),
               'prepare',
               'start',
               'receipt',
@@ -652,7 +654,7 @@ export class BoxService {
               'retire',
             ])
             onPersist = async (tx, inserted) => {
-              await boots.reserve(tx, inserted, runner, proxy)
+              await boots.reserve(tx, inserted, runner, proxy, options.udp)
               await options.onPersist?.(tx, inserted)
             }
           }
@@ -1782,9 +1784,9 @@ export class BoxService {
     const [reads, exitCode, names] = await Promise.all([
       this.resolveDtoMetadata(box),
       this.boxExitCodeService.getExitCode(box),
-      this.proxyBoots?.boundNames([box]),
+      this.proxyBoots?.boundProxies([box]),
     ])
-    return BoxDto.fromBox(box, { ...reads, exitCode, proxy: names?.get(box.id) })
+    return BoxDto.fromBox(box, { ...reads, exitCode, ...names?.get(box.id) })
   }
 
   /**
@@ -1805,13 +1807,13 @@ export class BoxService {
         this.logger.warn(`Failed to read image preparation for ${boxes.length} boxes: ${err}`)
         return new Set<string>()
       }),
-      this.proxyBoots?.boundNames(boxes),
+      this.proxyBoots?.boundProxies(boxes),
     ])
     return boxes.map((s) => {
       return BoxDto.fromBox(s, {
         lastActivityAt: activityMap.get(s.id),
         preparingImage: preparing.has(s.id),
-        proxy: names?.get(s.id),
+        ...names?.get(s.id),
       })
     })
   }
@@ -1928,7 +1930,7 @@ export class BoxService {
     const resolved = 'proxy' in change ? change : this.resolveOutboundPolicy(change)
     const box = await this.findOneByIdOrName(boxIdOrName, organizationId)
     this.assertCommerciallyAdmitted(box)
-    if (!('proxy' in resolved)) {
+    if (!('proxy' in resolved) && !('udp' in change)) {
       try {
         return await this.boxRepository.replaceOutbound(box.id, organizationId, resolved, async (locked, next) => {
           const runner = await this.runnerService.findOne(locked.runnerId)

@@ -823,6 +823,16 @@ impl BoxNetworkBackend for RestBox {
             .await
     }
 
+    async fn update_outbound_with_udp(
+        &self,
+        config: OutboundNetworkConfig,
+        udp: crate::OutboundUdpMode,
+    ) -> BoxliteResult<()> {
+        self.client
+            .replace_managed_policy(&self.box_id_str(), config, udp)
+            .await
+    }
+
     async fn update_outbound(&self, config: OutboundNetworkConfig) -> BoxliteResult<()> {
         self.client
             .put_no_content(

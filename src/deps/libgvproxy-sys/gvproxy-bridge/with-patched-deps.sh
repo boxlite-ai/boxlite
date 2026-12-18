@@ -81,7 +81,7 @@ prepare_dependency() {
 }
 
 prepare_dependency gvisor.dev/gvisor v0.0.0-20240916094835-a174eb65023f \
-  gvisor-packet-owner.patch pkg/tcpip/network/ipv4/ipv4.go pkg/tcpip/transport/tcp/endpoint.go pkg/tcpip/adapters/gonet/gonet.go
+  gvisor-packet-owner.patch pkg/tcpip/network/ipv4/ipv4.go pkg/tcpip/network/ipv6/ipv6.go pkg/tcpip/transport/tcp/endpoint.go pkg/tcpip/adapters/gonet/gonet.go
 prepare_dependency github.com/containers/gvisor-tap-vsock v0.8.7 \
   tap-guest-frame-owner.patch pkg/tap/switch.go
 

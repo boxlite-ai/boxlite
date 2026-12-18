@@ -4,7 +4,7 @@ use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 use serde::{Deserialize, Serialize};
 
 use crate::net::{
-    OutboundRevision, OutboundSnapshot,
+    ManagedOutboundSnapshot, OutboundRevision,
     gvproxy::{ManagedProxyRoute, ManagedRecoveryGateId},
 };
 
@@ -22,7 +22,7 @@ pub enum ShimNetworkLaunch {
 /// Network values that travel together across the protected launch pipe.
 #[derive(Debug)]
 pub struct ProtectedNetworkLaunch {
-    pub policy: OutboundSnapshot,
+    pub policy: ManagedOutboundSnapshot,
     pub route: Option<ManagedProxyRoute>,
     pub recovery_gate: Option<ManagedRecoveryGateId>,
 }
@@ -37,7 +37,7 @@ pub fn encode_protected_launch(
         version: u8,
         instance: &'a InstanceSpec,
         route: Option<&'a ManagedProxyRoute>,
-        policy: &'a OutboundSnapshot,
+        policy: &'a ManagedOutboundSnapshot,
         #[serde(skip_serializing_if = "Option::is_none")]
         recovery_gate: Option<&'a ManagedRecoveryGateId>,
     }
@@ -82,7 +82,7 @@ fn decode_protected(
         _version: u8,
         instance: InstanceSpec,
         route: Option<ManagedProxyRoute>,
-        policy: OutboundSnapshot,
+        policy: ManagedOutboundSnapshot,
         recovery_gate: Option<ManagedRecoveryGateId>,
     }
 
@@ -102,7 +102,7 @@ fn decode_protected(
     if value.get("route").is_none() {
         return Err(BoxliteError::Engine("Invalid protected shim launch".into()));
     }
-    policy.policy.validate()?;
+    policy.policy.ordinary().validate()?;
     let Some(spec) = instance.network_backend_spec.as_ref() else {
         return Err(BoxliteError::Engine(
             "Protected shim launch requires a network backend".into(),

@@ -8,10 +8,13 @@ use crate::litebox::protected_outbound::{
     ProtectedRouteMaterial, ProtectedRouteOperation, ProtectedRouteReceipt, ProtectedRouteRequest,
     ProtectedRouteSnapshot, ProtectedRouteUpdate,
 };
-use crate::net::gvproxy::{GvproxyInstance, ManagedProxyIdentity};
-use crate::net::{OutboundReplacement, OutboundRevision, OutboundSnapshot};
+use crate::net::gvproxy::{GvproxyInstance, ManagedProxyIdentity, ManagedProxyUdpPhase};
+use crate::net::{
+    ManagedOutboundPolicy, ManagedOutboundSnapshot, OutboundReplacement, OutboundRevision,
+    OutboundSnapshot,
+};
 use crate::runtime::backend::BoxNetworkBackend;
-use crate::runtime::options::OutboundNetworkConfig;
+use crate::runtime::options::{OutboundNetworkConfig, OutboundUdpMode};
 use crate::util::{PidRecord, process_start_time};
 
 struct ManagedFixture {
@@ -33,19 +36,23 @@ fn material(binding: ManagedProxyIdentity) -> ProtectedRouteMaterial {
 }
 
 async fn managed_fixture() -> ManagedFixture {
-    fixture_with_gate(true).await
+    managed_fixture_with_udp(None).await
 }
 
-async fn fixture_with_gate(explicit: bool) -> ManagedFixture {
+async fn managed_fixture_with_udp(udp: Option<OutboundUdpMode>) -> ManagedFixture {
+    fixture_with_gate(true, udp).await
+}
+
+async fn fixture_with_gate(explicit: bool, udp: Option<OutboundUdpMode>) -> ManagedFixture {
     let runner = OutboundRevision::fresh();
     let key = ProtectedBootKey {
         runner_id: runner.clone(),
         attempt_id: OutboundRevision::fresh(),
         registration_id: Some(OutboundRevision::fresh()),
         registration_revision: Some(OutboundRevision::parse("7").unwrap()),
-        policy: OutboundSnapshot {
+        policy: ManagedOutboundSnapshot {
             revision: OutboundRevision::fresh(),
-            policy: OutboundNetworkConfig::default(),
+            policy: ManagedOutboundPolicy::new(OutboundNetworkConfig::default(), udp),
         },
     };
     let child = ChildGuard(
@@ -87,7 +94,7 @@ async fn fixture_with_gate(explicit: bool) -> ManagedFixture {
         let backend = bx.protected_bridge();
         let spec = backend.spec();
         std::fs::create_dir_all(spec.socket_path.parent().unwrap()).unwrap();
-        let (instance, _) = GvproxyInstance::from_managed_network(
+        let (instance, _) = GvproxyInstance::from_protected_network(
             &spec,
             &baseline.snapshot,
             Some(&route),
@@ -135,8 +142,179 @@ async fn fixture_with_gate(explicit: bool) -> ManagedFixture {
 }
 
 #[tokio::test]
+async fn protected_outbound_sealed_udp_allows_verified_stop_reattachment_only() {
+    use crate::litebox::protected_boot::ProtectedGateRequest;
+    use crate::net::gvproxy::RecoveryGateAction;
+    let fixture = managed_fixture_with_udp(Some(OutboundUdpMode::Proxy)).await;
+    let bx = &fixture.start.box_impl;
+    let load = || {
+        bx.runtime
+            .box_manager
+            .protected_boot(bx.id())
+            .unwrap()
+            .unwrap()
+            .active
+            .unwrap()
+    };
+    let before = load();
+    let gate = before.gate_id().unwrap();
+    let status = fixture
+        .request(ProtectedRouteOperation::Inspect)
+        .await
+        .unwrap();
+    let generation = status.proxy_udp.unwrap().generation;
+    let release = || ProtectedRouteOperation::ReleaseUdp {
+        expected: fixture.baseline.clone(),
+        generation: generation.clone(),
+    };
+    fixture.request(release()).await.unwrap();
+    let sealed = bx
+        .change_protected_gate(
+            ProtectedGateRequest {
+                key: before.key.clone(),
+                epoch: gate.epoch,
+                generation: gate.generation,
+                outbound: None,
+            },
+            RecoveryGateAction::Seal,
+        )
+        .await
+        .unwrap();
+    assert!(sealed.sealed && sealed.closed);
+    assert!(
+        bx.protected_bridge()
+            .managed_proxy_status()
+            .await
+            .unwrap()
+            .proxy_udp
+            .is_none()
+    );
+    assert!(
+        bx.verify_protected_boot(&before, &fixture.baseline)
+            .await
+            .is_err()
+    );
+    assert!(fixture.request(release()).await.is_err());
+    bx.verify_protected_boot(&load(), &fixture.baseline)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn protected_outbound_udp_rollback_requires_restored_durability_and_new_generation() {
+    for reject_restoration in [false, true] {
+        let fixture = managed_fixture_with_udp(Some(OutboundUdpMode::Proxy)).await;
+        let baseline = fixture
+            .request(ProtectedRouteOperation::Inspect)
+            .await
+            .unwrap();
+        let initial_udp = baseline.proxy_udp.unwrap();
+        assert_eq!(initial_udp.phase, ManagedProxyUdpPhase::InstalledClosed);
+        let open = fixture
+            .request(ProtectedRouteOperation::ReleaseUdp {
+                expected: fixture.baseline.clone(),
+                generation: initial_udp.generation.clone(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(open.proxy_udp.unwrap().phase, ManagedProxyUdpPhase::Open);
+
+        let mut candidate = fixture.baseline.clone();
+        candidate.snapshot.revision = OutboundRevision::fresh();
+        let update = ProtectedRouteUpdate {
+            reserved_at_ms: 42,
+            attempt_id: OutboundRevision::fresh(),
+            predecessor: fixture.baseline.clone(),
+            candidate,
+        };
+        let bx = &fixture.start.box_impl;
+        let db = rusqlite::Connection::open(bx.runtime.layout.db_dir().join("boxlite.db")).unwrap();
+        db.execute_batch(&format!(
+            "CREATE TRIGGER fail_candidate BEFORE UPDATE ON box_state
+             WHEN json_extract(NEW.json, '$.outbound_control.revision') = '{}'
+             BEGIN SELECT RAISE(ABORT, 'UDP candidate persistence failed'); END;",
+            update.candidate.snapshot.revision,
+        ))
+        .unwrap();
+        if reject_restoration {
+            db.execute_batch(
+                "CREATE TRIGGER fail_restore BEFORE UPDATE ON box_state
+                 WHEN json_extract(NEW.json, '$.protected_boot.outbound.rollback') IS NOT NULL
+                 BEGIN SELECT RAISE(ABORT, 'UDP restoration persistence failed'); END;",
+            )
+            .unwrap();
+        }
+
+        fixture
+            .request(ProtectedRouteOperation::Prepare {
+                update: update.clone(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            fixture
+                .request(ProtectedRouteOperation::Apply {
+                    attempt_id: update.attempt_id.clone(),
+                    route: update.candidate.binding.clone().map(material),
+                    predecessor_route: fixture.baseline.binding.clone().map(material),
+                })
+                .await,
+            Err(BoxliteError::Database(_))
+        ));
+        let readback = fixture
+            .request(ProtectedRouteOperation::Inspect)
+            .await
+            .unwrap();
+        let restored = readback.installed.unwrap();
+        let restored_udp = readback.proxy_udp.unwrap();
+        assert_eq!(restored_udp.epoch, initial_udp.epoch);
+        assert_eq!(restored_udp.phase, ManagedProxyUdpPhase::InstalledClosed);
+        assert_ne!(restored_udp.generation, initial_udp.generation);
+        assert_ne!(
+            restored.snapshot.revision,
+            fixture.baseline.snapshot.revision
+        );
+        assert_ne!(
+            restored.snapshot.revision,
+            update.candidate.snapshot.revision
+        );
+
+        let rejected = fixture
+            .request(ProtectedRouteOperation::ReleaseUdp {
+                expected: restored.clone(),
+                generation: initial_udp.generation,
+            })
+            .await;
+        assert!(rejected.is_err());
+        let release = ProtectedRouteOperation::ReleaseUdp {
+            expected: restored.clone(),
+            generation: restored_udp.generation,
+        };
+        if reject_restoration {
+            assert_eq!(readback.pending_attempt, Some(update.attempt_id));
+            assert_eq!(readback.durable, fixture.baseline);
+            assert!(fixture.request(release).await.is_err());
+            let still_closed = fixture
+                .request(ProtectedRouteOperation::Inspect)
+                .await
+                .unwrap();
+            assert_eq!(
+                still_closed.proxy_udp.unwrap().phase,
+                ManagedProxyUdpPhase::InstalledClosed
+            );
+        } else {
+            assert_eq!(readback.durable, restored);
+            assert_eq!(readback.rollback.unwrap().failed, update);
+            assert!(readback.pending_attempt.is_none());
+            let opened = fixture.request(release).await.unwrap();
+            assert_eq!(opened.proxy_udp.unwrap().phase, ManagedProxyUdpPhase::Open);
+        }
+    }
+}
+
+#[tokio::test]
 async fn protected_boot_confirms_bridge_assigned_generation_for_its_epoch_only() {
-    let fixture = fixture_with_gate(false).await;
+    let fixture = fixture_with_gate(false, None).await;
     let bx = &fixture.start.box_impl;
     let mut boot = bx
         .runtime
@@ -201,8 +379,8 @@ impl ManagedFixture {
             attempt_id: OutboundRevision::fresh(),
             predecessor,
             candidate: ProtectedRouteSnapshot {
-                snapshot: OutboundSnapshot {
-                    policy: OutboundNetworkConfig::default(),
+                snapshot: ManagedOutboundSnapshot {
+                    policy: ManagedOutboundPolicy::new(OutboundNetworkConfig::default(), None),
                     revision: OutboundRevision::fresh(),
                 },
                 binding: None,
@@ -327,7 +505,20 @@ async fn protected_outbound_unbind_fences_both_writes_until_exact_settlement() {
             .await
             .is_err()
     );
-    bx.update_ordinary_outbound(policy, Some(42)).await.unwrap();
+    let direct = OutboundNetworkConfig {
+        allow_net: vec!["after-unbind.example".into()],
+        ..policy
+    };
+    bx.update_ordinary_outbound(direct.clone(), Some(42))
+        .await
+        .unwrap();
+    let next = fixture
+        .request(ProtectedRouteOperation::Inspect)
+        .await
+        .unwrap();
+    assert!(next.settled_direct);
+    assert_eq!(next.durable.snapshot.policy.ordinary(), direct);
+    assert_eq!(next.installed.as_ref(), Some(&next.durable));
 }
 
 #[tokio::test]
