@@ -145,11 +145,11 @@ it can delete the matching receipt.
 Keep each original bind source while any Box references it, including
 individual releases for Boxes created with separate mounts. Snapshot paths
 depend on host file identities. Reinstalling the same version on a different
-host does not recreate an existing snapshot path. An imported
-Box can fail at boot if its original bind source is missing. Migration and
-checkpoint restore assign a new native ID without a Codex receipt, so
-managed Codex access after import is unsupported. See
-[#3548](https://github.com/boxlite-ai/boxlite/issues/3548).
+host does not recreate an existing snapshot path.
+
+[Drain imports](#portable-archive-storage) rebuild a platform snapshot on
+the destination. Ordinary checkpoint restore retains the original bind path
+and issues no Codex receipt. See [#3548](https://github.com/boxlite-ai/boxlite/issues/3548).
 
 For example, `box.agents.create("codex")` on a fresh Box follows this path.
 
@@ -1414,6 +1414,20 @@ migration job. Its receipt includes the source native ID.
 the checkpoint restore journal in create mode and returns the operation ID,
 sequence and target native ID. Both jobs require the `checkpoint-migration`
 poll capability.
+
+For a migration carrying the read-only `/opt/boxlite/agents` mount, the
+destination builds its own verified bundle before native import. The source
+path identifies a snapshot, but it cannot tell the destination which tools
+were present. Provision both OpenCode and Codex on the destination.
+
+```text
+Verify local releases → rewrite the bind → import → record the native ID → publish
+```
+
+An invalid mount or missing tool blocks import. A Box without an Agent mount
+keeps its disk configuration and receives no Codex receipt. A retry cannot
+authorize an unpublished candidate from its name alone. Source cleanup and
+rollback remove the receipt for the discarded native ID.
 
 Once the API confirms the completed export job, the source releases the
 local archive and keeps the capture record. A failed callback leaves the

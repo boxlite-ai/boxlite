@@ -139,8 +139,16 @@ To resume, use `await box.agents.get(agent_id)` on the original Box.
 The `codex_` prefix selects the service. The native thread must exist in
 that Box. If the thread is missing, Python raises `boxlite.errors.NotFoundError`
 and the REST endpoint returns HTTP 404. An empty thread may not survive
-a restart. Managed Codex access after migration or checkpoint restore is
-[unsupported](https://github.com/boxlite-ai/boxlite/issues/3548).
+a restart.
+
+During Runner drain, the destination rebuilds the platform Agent mount and
+records the new native Box ID before publishing the Box. The destination
+supplies the tools. The guest disk retains files under `CODEX_HOME`,
+including a file-based login cache. Keyring access and active sessions
+may require a new login.
+
+This applies to new drain imports. Ordinary checkpoint restore does not
+issue a managed Codex receipt. See [#3548](https://github.com/boxlite-ai/boxlite/issues/3548).
 
 If a Codex protocol request times out after 30 seconds, the adapter closes
 the connection and its event streams. A shorter caller-side wait timeout

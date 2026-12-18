@@ -165,11 +165,18 @@ func validateCheckpointImportMemory(data []byte, artifact checkpoint.Artifact) e
 	return nil
 }
 
+// One import attempt keeps the verified release that actually went into the
+// manifest. The current release selector can change during native import.
+type checkpointImport struct {
+	client *Client
+	agents agentMounts
+}
+
 // Native export writes manifest.json first. Replace only that member, then copy
 // the raw tar tail unchanged: decoding/re-encoding disk members with Go's tar
 // writer would lose GNU sparse metadata. Native import owns all disk validation.
 // The plain tar stays beside the download until the restore worker releases it.
-func checkpointImportArchive(source *checkpoint.DownloadedArchive, env map[string]string) (_ string, err error) {
+func (p *checkpointImport) prepareArchive(source *checkpoint.DownloadedArchive, env map[string]string) (_ string, err error) {
 	file, err := os.Open(source.Path)
 	if err != nil {
 		return "", err
@@ -187,7 +194,7 @@ func checkpointImportArchive(source *checkpoint.DownloadedArchive, env map[strin
 	if err := validateCheckpointImportMemory(manifest, source.Artifact); err != nil {
 		return "", err
 	}
-	manifest, err = checkpointImportManifest(manifest, source.Artifact.PinnedImage, env)
+	manifest, err = p.rewriteManifest(manifest, source.Artifact, env)
 	if err != nil {
 		return "", err
 	}
@@ -223,8 +230,8 @@ func checkpointImportArchive(source *checkpoint.DownloadedArchive, env map[strin
 	return output.Name(), nil
 }
 
-func checkpointImportManifest(data []byte, image string, env map[string]string) ([]byte, error) {
-	pinned, err := checkpoint.PinImage(image, "")
+func (p *checkpointImport) rewriteManifest(data []byte, artifact checkpoint.Artifact, env map[string]string) ([]byte, error) {
+	pinned, err := checkpoint.PinImage(artifact.PinnedImage, "")
 	if err != nil {
 		return nil, err
 	}
@@ -243,6 +250,12 @@ func checkpointImportManifest(data []byte, image string, env map[string]string) 
 	var options map[string]json.RawMessage
 	if err := json.Unmarshal(manifest["box_options"], &options); err != nil || options == nil {
 		return nil, fmt.Errorf("checkpoint manifest has no editable box_options")
+	}
+	// Only migration exports retain the captured native ID.
+	if artifact.SourceNativeID != "" {
+		if err := p.rebindMigrationAgents(options); err != nil {
+			return nil, err
+		}
 	}
 	var variables [][2]string
 	if err := json.Unmarshal(options["env"], &variables); err != nil && len(options["env"]) != 0 {
@@ -267,4 +280,57 @@ func checkpointImportManifest(data []byte, image string, env map[string]string) 
 		return nil, err
 	}
 	return json.Marshal(manifest)
+}
+
+// A bundle identifies files on one host by device and inode. Never open the
+// archived path on this Runner. Only its own verified bundle can be mounted.
+func (p *checkpointImport) rebindMigrationAgents(options map[string]json.RawMessage) error {
+	if raw, ok := options["mounts"]; ok {
+		var mounts []json.RawMessage
+		if err := json.Unmarshal(raw, &mounts); err != nil || mounts == nil || len(mounts) != 0 {
+			return fmt.Errorf("migration does not support typed mounts")
+		}
+	}
+	raw, ok := options["volumes"]
+	if !ok {
+		return nil
+	}
+	var volumes []struct {
+		Host     string `json:"host_path"`
+		Guest    string `json:"guest_path"`
+		ReadOnly bool   `json:"read_only"`
+		Cloud    bool   `json:"cloud_volume"`
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&volumes); err != nil || volumes == nil || len(volumes) > 1 {
+		return fmt.Errorf("unsupported migration volumes")
+	}
+	if len(volumes) == 0 {
+		return nil
+	}
+	v := &volumes[0]
+	root, _ := p.client.agentRoot()
+	prefix := filepath.Join(root, agentTarget, ".bundles") + "/"
+	hash, managed := strings.CutPrefix(v.Host, prefix)
+	if !managed || len(hash) != 64 || strings.Trim(hash, "0123456789abcdef") != "" ||
+		v.Guest != agentTarget || !v.ReadOnly || v.Cloud {
+		return fmt.Errorf("migration requires a read-only platform agent bundle")
+	}
+	plan, err := p.client.planAgentMounts(nil)
+	if err != nil {
+		return fmt.Errorf("prepare migration agent bundle: %w", err)
+	}
+	// The source hash does not identify which tools were installed. Require
+	// both before retiring a source that carried a platform bundle.
+	if plan.openCode == "" || plan.codex == "" {
+		return fmt.Errorf("migration requires a destination bundle with OpenCode and Codex")
+	}
+	if err := plan.preflightCodexReceipt(); err != nil {
+		return fmt.Errorf("prepare migration Codex receipt: %w", err)
+	}
+	p.agents = plan
+	v.Host = plan.bundle
+	options["volumes"], err = json.Marshal(volumes)
+	return err
 }
