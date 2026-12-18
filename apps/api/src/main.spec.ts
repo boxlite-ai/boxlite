@@ -32,6 +32,7 @@ jest.mock('./auth/failed-auth-tracker.service', () => ({ FailedAuthTrackerServic
 jest.mock('./filters/all-exceptions.filter', () => ({ AllExceptionsFilter: jest.fn() }))
 jest.mock('./interceptors/metrics.interceptor', () => ({ MetricsInterceptor: jest.fn() }))
 jest.mock('./analytics/services/analytics.service', () => ({ AnalyticsService: class {} }))
+jest.mock('./analytics/posthog-proxy.controller', () => ({ POSTHOG_PROXY_ROUTES: ['ph-proxy/flags'] }))
 jest.mock('./audit/interceptors/audit.interceptor', () => ({ AuditInterceptor: class {} }))
 jest.mock('./api-key/api-key.service', () => ({ ApiKeyService: class {} }))
 jest.mock('./app.service', () => ({ BOXLITE_ADMIN_USER_ID: 'admin' }))
@@ -169,7 +170,7 @@ describe('API bootstrap listener', () => {
     expect(listen).toHaveBeenCalledWith(3300, host || '0.0.0.0')
     expect(httpServer.listeners('request')).toHaveLength(1)
     expect(setGlobalPrefix).toHaveBeenCalledWith('api', {
-      exclude: ['internal/v1/credentials/introspect'],
+      exclude: ['internal/v1/credentials/introspect', 'ph-proxy/flags'],
     })
     expect(service.query).toHaveBeenCalledTimes(2)
     expect(service.query).toHaveBeenCalledWith('SELECT 1')

@@ -7,6 +7,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -87,10 +88,56 @@ func TestCheckpointClientLifecycleRefusesCorruptJournalAndCancelledAdmission(t *
 	}
 }
 
+func writeDiskArchive(t *testing.T, volumes string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "source.boxlite")
+	var archive bytes.Buffer
+	writer := tar.NewWriter(&archive)
+	manifest := []byte(`{"version":3,"image":"alpine:old","box_options":{"env":[],"rootfs":{"Image":"alpine:old"},"volumes":` + volumes + `}}`)
+	if err := writer.WriteHeader(&tar.Header{Name: "manifest.json", Mode: 0600, Size: int64(len(manifest))}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writer.Write(manifest); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, archive.Bytes(), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func legacyAgentArchive(t *testing.T, root string) string {
+	installOpenCodeFixture(t, root)
+	return writeDiskArchive(t, `[{"host_path":"/opt/boxlite/agents/.bundles/`+strings.Repeat("a", 64)+`","guest_path":"/opt/boxlite/agents","read_only":true,"cloud_volume":false},{"host_path":"/user","guest_path":"/workspace","read_only":false}]`)
+}
+
+func checkImportedAgent(t *testing.T, data []byte, root string) {
+	t.Helper()
+	var manifest struct {
+		Options struct {
+			Volumes []map[string]any `json:"volumes"`
+		} `json:"box_options"`
+	}
+	if err := json.Unmarshal(data, &manifest); err != nil {
+		t.Error(err)
+		return
+	}
+	volumes := manifest.Options.Volumes
+	if len(volumes) != 2 || volumes[0]["host_path"] != filepath.Join(root, agentTarget) ||
+		volumes[0]["guest_path"] != agentTarget || volumes[0]["read_only"] != true ||
+		volumes[1]["host_path"] != "/user" || volumes[1]["read_only"] != false {
+		t.Errorf("unexpected imported mounts: %v", volumes)
+	}
+}
+
 func TestCheckpointClientOrdinaryImportUsesNativePresenceAndCachesSuccess(t *testing.T) {
 	for _, scenario := range []string{"success", "already-present", "lookup-error", "import-error"} {
 		t.Run(scenario, func(t *testing.T) {
 			var imports atomic.Int32
+			root := t.TempDir()
 			client := checkpointRESTClient(t, func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
 				if r.URL.Path == "/v1/config" {
@@ -109,6 +156,11 @@ func TestCheckpointClientOrdinaryImportUsesNativePresenceAndCachesSuccess(t *tes
 					}
 					return
 				}
+				_, data, err := readCheckpointManifest(r.Body)
+				if err != nil {
+					t.Error(err)
+				}
+				checkImportedAgent(t, data, root)
 				imports.Add(1)
 				if r.Method != http.MethodPost || r.URL.Path != "/v1/boxes/import" || r.URL.Query().Get("name") != "target" {
 					t.Errorf("unexpected import: %s %s", r.Method, r.URL)
@@ -120,10 +172,8 @@ func TestCheckpointClientOrdinaryImportUsesNativePresenceAndCachesSuccess(t *tes
 				}
 				_, _ = io.WriteString(w, checkpointWireBox("accepted", "target", "stopped", "alpine:latest"))
 			})
-			archive := filepath.Join(t.TempDir(), "source.boxlite")
-			if err := os.WriteFile(archive, []byte("archive bytes"), 0600); err != nil {
-				t.Fatal(err)
-			}
+			client.testAgentRoot = root
+			archive := legacyAgentArchive(t, root)
 			err := client.ImportBox(t.Context(), "target", archive)
 			if scenario == "lookup-error" || scenario == "import-error" {
 				if err == nil || client.boxes["target"] != nil {
@@ -290,6 +340,7 @@ func TestCheckpointNativeAdapterLookupAndRemoval(t *testing.T) {
 func TestCheckpointNativeAdapterImport(t *testing.T) {
 	for _, fail := range []bool{false, true} {
 		t.Run(fmt.Sprint(fail), func(t *testing.T) {
+			root := t.TempDir()
 			client := checkpointRESTClient(t, func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
 				if r.URL.Path == "/v1/config" {
@@ -309,6 +360,7 @@ func TestCheckpointNativeAdapterImport(t *testing.T) {
 				if err != nil || !bytes.Contains(data, []byte(`["BOXLITE_BOX_ID","target"]`)) {
 					t.Errorf("missing target identity: %s %v", data, err)
 				}
+				checkImportedAgent(t, data, root)
 				if fail {
 					w.WriteHeader(http.StatusConflict)
 					_, _ = io.WriteString(w, `{"error":{"code":"invalid_state","message":"import rejected"}}`)
@@ -316,22 +368,8 @@ func TestCheckpointNativeAdapterImport(t *testing.T) {
 				}
 				_, _ = io.WriteString(w, checkpointWireBox("native-target", "checkpoint-test", "stopped", "alpine:latest"))
 			})
-			path := filepath.Join(t.TempDir(), "source.boxlite")
-			var archive bytes.Buffer
-			writer := tar.NewWriter(&archive)
-			manifest := []byte(`{"version":3,"image":"alpine:old","box_options":{"env":[],"rootfs":{"Image":"alpine:old"}}}`)
-			if err := writer.WriteHeader(&tar.Header{Name: "manifest.json", Mode: 0600, Size: int64(len(manifest))}); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := writer.Write(manifest); err != nil {
-				t.Fatal(err)
-			}
-			if err := writer.Close(); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(path, archive.Bytes(), 0600); err != nil {
-				t.Fatal(err)
-			}
+			client.testAgentRoot = root
+			path := legacyAgentArchive(t, root)
 			native := nativeCheckpointRecovery{client: client, target: "target"}
 			source := &checkpoint.DownloadedArchive{Path: path, Artifact: checkpoint.Artifact{PinnedImage: "alpine@sha256:" + strings.Repeat("a", 64)}}
 			id, err := native.Import(t.Context(), source, map[string]string{"BOXLITE_BOX_ID": "target"}, "checkpoint-test")
