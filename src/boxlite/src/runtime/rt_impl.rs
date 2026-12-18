@@ -289,7 +289,14 @@ impl RuntimeImpl {
         options: BoxliteOptions,
         experimental_features: ExperimentalFeatures,
     ) -> BoxliteResult<SharedRuntimeImpl> {
-        Self::initialize_with_warm_pool(options, experimental_features, None)
+        let warm_pool_config = match &options.warm_pool {
+            Some(warm_pool) => {
+                warm_pool.validate()?;
+                Some(WarmPoolConfig::from(warm_pool))
+            }
+            None => None,
+        };
+        Self::initialize_with_warm_pool(options, experimental_features, warm_pool_config)
     }
 
     /// Initialize a runtime with an optional internal [`WarmPoolConfig`].

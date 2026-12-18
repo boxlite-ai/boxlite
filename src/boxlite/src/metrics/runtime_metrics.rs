@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// Storage for runtime-wide metrics.
 ///
 /// Stored in `RuntimeState`, shared across all operations.
-/// All counters are monotonic (never decrease).
+/// Counters are monotonic (never decrease), while `warm_pool_size` is an
+/// instantaneous gauge reflecting the current number of idle warm VMs.
 #[derive(Clone, Default)]
 pub struct RuntimeMetricsStorage {
     /// Total boxes created since runtime startup
@@ -20,19 +21,14 @@ pub struct RuntimeMetricsStorage {
     /// Total command execution errors across all boxes
     pub(crate) total_exec_errors: Arc<AtomicU64>,
     /// Total warm pool hits (claimed warm VM admitted to Stage 2)
-    #[allow(dead_code, reason = "exposed in M4 RuntimeMetrics")]
     pub(crate) warm_pool_hits: Arc<AtomicU64>,
     /// Total warm pool misses (eligible box fell back to cold boot due to empty/unhealthy pool)
-    #[allow(dead_code, reason = "exposed in M4 RuntimeMetrics")]
     pub(crate) warm_pool_misses: Arc<AtomicU64>,
     /// Total warm pool fallbacks (ineligible box bypassed warm pool)
-    #[allow(dead_code, reason = "exposed in M4 RuntimeMetrics")]
     pub(crate) warm_pool_fallbacks: Arc<AtomicU64>,
-    /// Current number of idle warm VMs in the pool
-    #[allow(dead_code, reason = "exposed in M4 RuntimeMetrics")]
+    /// Current number of idle warm VMs in the pool (instantaneous gauge)
     pub(crate) warm_pool_size: Arc<AtomicU64>,
     /// Total warm VMs evicted (LRU, TTL, health check failure, or drain)
-    #[allow(dead_code, reason = "exposed in M4 RuntimeMetrics")]
     pub(crate) warm_pool_evictions: Arc<AtomicU64>,
 }
 
@@ -42,27 +38,22 @@ impl RuntimeMetricsStorage {
         Self::default()
     }
 
-    #[allow(dead_code, reason = "used by warm pool admission in S3B")]
     pub(crate) fn record_warm_pool_hit(&self) {
         self.warm_pool_hits.fetch_add(1, Ordering::Relaxed);
     }
 
-    #[allow(dead_code, reason = "used by warm pool manager in S3B")]
     pub(crate) fn record_warm_pool_miss(&self) {
         self.warm_pool_misses.fetch_add(1, Ordering::Relaxed);
     }
 
-    #[allow(dead_code, reason = "used by warm pool admission in S3B")]
     pub(crate) fn record_warm_pool_fallback(&self) {
         self.warm_pool_fallbacks.fetch_add(1, Ordering::Relaxed);
     }
 
-    #[allow(dead_code, reason = "used by warm pool manager in S3B")]
     pub(crate) fn set_warm_pool_size(&self, size: u64) {
         self.warm_pool_size.store(size, Ordering::Relaxed);
     }
 
-    #[allow(dead_code, reason = "used by warm pool manager in S3B")]
     pub(crate) fn record_warm_pool_evictions(&self, count: u64) {
         if count > 0 {
             self.warm_pool_evictions.fetch_add(count, Ordering::Relaxed);
@@ -73,7 +64,8 @@ impl RuntimeMetricsStorage {
 /// Handle for querying runtime-wide metrics.
 ///
 /// Cloneable, lightweight handle (only Arc pointers).
-/// All counters are monotonic and never reset.
+/// Counters are monotonic and never reset; `warm_pool_size` is an
+/// instantaneous gauge of currently idle warm VMs.
 #[derive(Clone)]
 pub struct RuntimeMetrics {
     storage: RuntimeMetricsStorage,
@@ -133,6 +125,44 @@ impl RuntimeMetrics {
     /// Never decreases (monotonic counter).
     pub fn total_exec_errors(&self) -> u64 {
         self.storage.total_exec_errors.load(Ordering::Relaxed)
+    }
+
+    /// Total warm pool hits (claimed warm VM admitted to Stage 2).
+    ///
+    /// Never decreases (monotonic counter).
+    pub fn warm_pool_hits_total(&self) -> u64 {
+        self.storage.warm_pool_hits.load(Ordering::Relaxed)
+    }
+
+    /// Total warm pool misses (eligible box fell back to cold boot because the
+    /// image was uncached or no healthy idle carrier was available).
+    ///
+    /// Never decreases (monotonic counter).
+    pub fn warm_pool_misses_total(&self) -> u64 {
+        self.storage.warm_pool_misses.load(Ordering::Relaxed)
+    }
+
+    /// Total warm pool fallbacks (ineligible box bypassed the warm pool while
+    /// the pool was enabled).
+    ///
+    /// Never decreases (monotonic counter).
+    pub fn warm_pool_fallbacks_total(&self) -> u64 {
+        self.storage.warm_pool_fallbacks.load(Ordering::Relaxed)
+    }
+
+    /// Current number of idle warm VMs held in the pool across all spec keys.
+    ///
+    /// Instantaneous gauge (may increase or decrease).
+    pub fn warm_pool_size(&self) -> u64 {
+        self.storage.warm_pool_size.load(Ordering::Relaxed)
+    }
+
+    /// Total warm VMs evicted due to TTL expiry, failed health probes,
+    /// cross-bucket LRU capacity limits, or runtime shutdown draining.
+    ///
+    /// Never decreases (monotonic counter).
+    pub fn warm_pool_evictions_total(&self) -> u64 {
+        self.storage.warm_pool_evictions.load(Ordering::Relaxed)
     }
 }
 
@@ -198,12 +228,13 @@ mod tests {
     #[test]
     fn test_warm_pool_storage_counters() {
         let storage = RuntimeMetricsStorage::new();
+        let metrics = RuntimeMetrics::new(storage.clone());
 
-        assert_eq!(storage.warm_pool_hits.load(Ordering::Relaxed), 0);
-        assert_eq!(storage.warm_pool_misses.load(Ordering::Relaxed), 0);
-        assert_eq!(storage.warm_pool_fallbacks.load(Ordering::Relaxed), 0);
-        assert_eq!(storage.warm_pool_size.load(Ordering::Relaxed), 0);
-        assert_eq!(storage.warm_pool_evictions.load(Ordering::Relaxed), 0);
+        assert_eq!(metrics.warm_pool_hits_total(), 0);
+        assert_eq!(metrics.warm_pool_misses_total(), 0);
+        assert_eq!(metrics.warm_pool_fallbacks_total(), 0);
+        assert_eq!(metrics.warm_pool_size(), 0);
+        assert_eq!(metrics.warm_pool_evictions_total(), 0);
 
         storage.record_warm_pool_hit();
         storage.record_warm_pool_miss();
@@ -211,10 +242,16 @@ mod tests {
         storage.set_warm_pool_size(3);
         storage.record_warm_pool_evictions(2);
 
-        assert_eq!(storage.warm_pool_hits.load(Ordering::Relaxed), 1);
-        assert_eq!(storage.warm_pool_misses.load(Ordering::Relaxed), 1);
-        assert_eq!(storage.warm_pool_fallbacks.load(Ordering::Relaxed), 1);
-        assert_eq!(storage.warm_pool_size.load(Ordering::Relaxed), 3);
-        assert_eq!(storage.warm_pool_evictions.load(Ordering::Relaxed), 2);
+        assert_eq!(metrics.warm_pool_hits_total(), 1);
+        assert_eq!(metrics.warm_pool_misses_total(), 1);
+        assert_eq!(metrics.warm_pool_fallbacks_total(), 1);
+        assert_eq!(metrics.warm_pool_size(), 3);
+        assert_eq!(metrics.warm_pool_evictions_total(), 2);
+
+        // Gauge can decrease while monotonic counters keep accumulating.
+        storage.set_warm_pool_size(1);
+        storage.record_warm_pool_evictions(0);
+        assert_eq!(metrics.warm_pool_size(), 1);
+        assert_eq!(metrics.warm_pool_evictions_total(), 2);
     }
 }

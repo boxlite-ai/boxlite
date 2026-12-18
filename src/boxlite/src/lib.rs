@@ -77,7 +77,7 @@ pub use runtime::options::{
     BoxArchive, BoxOptions, BoxliteOptions, CloneOptions, CreateBoxOptions, ExportOptions,
     ImageRegistry, ImageRegistryAuth, ImageRegistryProxy, InboundNetworkConfig, NetworkMode,
     NetworkSpec, OutboundNetworkConfig, PortProtocol, RegistryTransport, RootfsSpec, Secret,
-    SnapshotOptions,
+    SnapshotOptions, WarmPoolOptions,
 };
 /// Boxlite library version (from CARGO_PKG_VERSION at compile time).
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

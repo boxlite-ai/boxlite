@@ -493,6 +493,37 @@ Proxy for image pulls, with `http_proxy`, `https_proxy`, and `no_proxy` fields. 
 
 See [Pull proxy](../guides/image-registry-configuration.md#pull-proxy) for the full behavior.
 
+### `warm_pool`
+
+Optional warm VM pool configuration (`Option<WarmPoolOptions>`) in Rust `BoxliteOptions` and the CLI `--config` file (which deserializes `BoxliteOptions` directly).
+
+When set, warming is triggered on demand: the first eligible start of a `Configured` box for a given spec key misses and kicks off background asynchronous Stage 1 warming, so subsequent eligible starts with a locally cached image skip VM boot and proceed directly to Stage 2 container initialization. Restarting a `Stopped` box always falls back to cold boot.
+
+**Default:** `None` (disabled, zero overhead, no `warm_vms/` directory created)
+
+**Fields (`WarmPoolOptions`):**
+
+| Field | Type | Default | Validation |
+| --- | --- | --- | --- |
+| `target_size` | `usize` | `2` | `>= 1` |
+| `max_total_size` | `usize` | `8` | `>= target_size` |
+| `idle_ttl` | `Duration` (JSON: `{"secs": 300, "nanos": 0}`) | `300s` | `> 0` |
+| `max_concurrent_warms` | `usize` | `2` | `>= 1` |
+
+**JSON example (CLI `--config`):**
+```json
+{
+  "warm_pool": {
+    "target_size": 2,
+    "max_total_size": 8,
+    "idle_ttl": { "secs": 300, "nanos": 0 },
+    "max_concurrent_warms": 2
+  }
+}
+```
+
+Unknown fields are rejected during deserialization (`#[serde(deny_unknown_fields)]`). Invalid values fail runtime initialization with `BoxliteError::Config` before `home_dir` is created.
+
 ## Environment variables
 
 ### `BOXLITE_HOME`

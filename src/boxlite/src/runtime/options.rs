@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use crate::runtime::advanced_options::AdvancedBoxOptions;
 use crate::runtime::constants::vm_defaults::MAX_CPUS;
@@ -55,6 +56,87 @@ pub struct BoxliteOptions {
     /// and `NO_PROXY` from the process environment. Box traffic never uses it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_registry_proxy: Option<ImageRegistryProxy>,
+    /// Warm VM pool configuration for reducing cold-start latency.
+    ///
+    /// `None` (default) disables the warm pool with zero overhead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warm_pool: Option<WarmPoolOptions>,
+}
+
+/// Configuration for the runtime warm VM pool.
+///
+/// Maintains a bounded pool of pre-booted, unowned Stage 1 VMs per spec key
+/// so eligible box starts can skip VM boot and proceed directly to Stage 2
+/// container initialization.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WarmPoolOptions {
+    /// Target number of idle warm VMs to maintain per spec key.
+    ///
+    /// Default: `2` (must be `>= 1`).
+    pub target_size: usize,
+    /// Maximum total number of idle warm VMs across all spec keys.
+    ///
+    /// Default: `8` (must be `>= target_size`).
+    pub max_total_size: usize,
+    /// Maximum idle lifetime of a warm VM before TTL eviction.
+    ///
+    /// Default: `300s` (must be `> Duration::ZERO`).
+    pub idle_ttl: Duration,
+    /// Maximum number of concurrent background Stage 1 warm boots.
+    ///
+    /// Default: `2` (must be `>= 1`).
+    pub max_concurrent_warms: usize,
+}
+
+impl Default for WarmPoolOptions {
+    fn default() -> Self {
+        Self {
+            target_size: 2,
+            max_total_size: 8,
+            idle_ttl: Duration::from_secs(300),
+            max_concurrent_warms: 2,
+        }
+    }
+}
+
+impl WarmPoolOptions {
+    /// Validate warm pool option invariants before runtime initialization.
+    pub fn validate(&self) -> BoxliteResult<()> {
+        if self.target_size < 1 {
+            return Err(BoxliteError::Config(
+                "warm_pool.target_size must be at least 1".into(),
+            ));
+        }
+        if self.max_total_size < self.target_size {
+            return Err(BoxliteError::Config(format!(
+                "warm_pool.max_total_size ({}) must be >= warm_pool.target_size ({})",
+                self.max_total_size, self.target_size
+            )));
+        }
+        if self.idle_ttl.is_zero() {
+            return Err(BoxliteError::Config(
+                "warm_pool.idle_ttl must be greater than zero".into(),
+            ));
+        }
+        if self.max_concurrent_warms < 1 {
+            return Err(BoxliteError::Config(
+                "warm_pool.max_concurrent_warms must be at least 1".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl From<&WarmPoolOptions> for crate::runtime::warm_pool::WarmPoolConfig {
+    fn from(options: &WarmPoolOptions) -> Self {
+        Self {
+            target_size: options.target_size,
+            max_total_size: options.max_total_size,
+            idle_ttl: options.idle_ttl,
+            max_concurrent_warms: options.max_concurrent_warms,
+        }
+    }
 }
 
 /// Proxy settings for the registry requests made while pulling images.
@@ -216,6 +298,7 @@ impl Default for BoxliteOptions {
             home_dir: default_home_dir(),
             image_registries: Vec::new(),
             image_registry_proxy: None,
+            warm_pool: None,
         }
     }
 }
@@ -373,6 +456,103 @@ mod registry_options_tests {
         assert!(basic.contains("alice"));
         assert!(!basic.contains(&password));
         assert!(!bearer.contains(&token));
+    }
+
+    #[test]
+    fn warm_pool_options_defaults_and_conversion() {
+        let boxlite_opts = BoxliteOptions::default();
+        assert_eq!(boxlite_opts.warm_pool, None);
+
+        let opts = WarmPoolOptions::default();
+        assert_eq!(opts.target_size, 2);
+        assert_eq!(opts.max_total_size, 8);
+        assert_eq!(opts.idle_ttl, Duration::from_secs(300));
+        assert_eq!(opts.max_concurrent_warms, 2);
+        assert!(opts.validate().is_ok());
+
+        let config = crate::runtime::warm_pool::WarmPoolConfig::from(&opts);
+        assert_eq!(config.target_size, 2);
+        assert_eq!(config.max_total_size, 8);
+        assert_eq!(config.idle_ttl, Duration::from_secs(300));
+        assert_eq!(config.max_concurrent_warms, 2);
+    }
+
+    #[test]
+    fn warm_pool_options_serde_roundtrip_and_deny_unknown_fields() {
+        let opts = BoxliteOptions {
+            home_dir: PathBuf::from("/tmp/boxlite-warm-pool"),
+            warm_pool: Some(WarmPoolOptions {
+                target_size: 3,
+                max_total_size: 12,
+                idle_ttl: Duration::from_secs(45),
+                max_concurrent_warms: 4,
+            }),
+            ..Default::default()
+        };
+
+        let serialized = serde_json::to_value(&opts).unwrap();
+        let deserialized: BoxliteOptions = serde_json::from_value(serialized).unwrap();
+        assert_eq!(deserialized.warm_pool, opts.warm_pool);
+
+        // Partial object inherits defaults for omitted fields.
+        let partial: BoxliteOptions =
+            serde_json::from_value(json!({ "warm_pool": { "target_size": 4 } })).unwrap();
+        assert_eq!(
+            partial.warm_pool,
+            Some(WarmPoolOptions {
+                target_size: 4,
+                ..Default::default()
+            })
+        );
+
+        // Unknown fields are rejected.
+        let unknown =
+            serde_json::from_value::<BoxliteOptions>(json!({ "warm_pool": { "target-size": 2 } }));
+        assert!(unknown.is_err());
+
+        // Default None is omitted during serialization.
+        let default_json = serde_json::to_value(BoxliteOptions::default()).unwrap();
+        assert!(default_json.get("warm_pool").is_none());
+    }
+
+    #[test]
+    fn warm_pool_options_validate_rejects_invalid_boundaries() {
+        let cases = [
+            WarmPoolOptions {
+                target_size: 0,
+                ..Default::default()
+            },
+            WarmPoolOptions {
+                target_size: 4,
+                max_total_size: 3,
+                ..Default::default()
+            },
+            WarmPoolOptions {
+                idle_ttl: Duration::ZERO,
+                ..Default::default()
+            },
+            WarmPoolOptions {
+                max_concurrent_warms: 0,
+                ..Default::default()
+            },
+        ];
+
+        for case in cases {
+            let err = case.validate().expect_err("invalid warm pool options");
+            assert!(
+                matches!(err, BoxliteError::Config(_)),
+                "expected Config error for {case:?}, got {err:?}"
+            );
+        }
+
+        // Exact lower boundary is valid.
+        let min_valid = WarmPoolOptions {
+            target_size: 1,
+            max_total_size: 1,
+            idle_ttl: Duration::from_nanos(1),
+            max_concurrent_warms: 1,
+        };
+        assert!(min_valid.validate().is_ok());
     }
 }
 

@@ -168,6 +168,12 @@ canonicalized `inbound_network`, `engine`, `privileged`, and canonicalized `capa
   carrier, marks the box `Failed`, and propagates the error without returning the VM to the pool.
   `RuntimeImpl::shutdown` drains the warm pool in parallel before the empty-boxes early return, and
   `RuntimeImpl::shutdown_sync` drains idempotently via `std::thread::scope` without Tokio.
+- **Public configuration & observability loop**: Callers opt in via `BoxliteOptions::warm_pool`
+  (`Option<WarmPoolOptions>`, default `None`, re-exported from crate root `boxlite`).
+  `RuntimeImpl::initialize` validates `WarmPoolOptions` before `layout.prepare()` so invalid settings
+  return `BoxliteError::Config` without creating `home_dir`. Runtime observability is exposed
+  read-only through `RuntimeMetrics` (`warm_pool_hits_total`, `warm_pool_misses_total`,
+  `warm_pool_fallbacks_total`, `warm_pool_size` gauge, and `warm_pool_evictions_total`).
 
 Custom kernels are an [RC feature](../../guides/custom-kernel.md). They are
 prepared by the initialization pipeline, not by the VMM controller. The pipeline
