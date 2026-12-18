@@ -248,6 +248,15 @@ func run() int {
 			return 2
 		}
 
+		// Prewarm the deployment's curated images in the background once the
+		// first healthcheck answer names them. Purely opportunistic: failures
+		// are logged and the first real box pulls whatever this missed.
+		services.StartImagePrewarm(ctx, services.ImagePrewarmConfig{
+			Refs:  healthcheckService.CuratedImageRefs,
+			Cache: boxliteClient,
+			Log:   logger,
+		})
+
 		executorService, err = executor.NewExecutor(intake, &executor.ExecutorConfig{
 			Logger:            logger,
 			Backend:           boxBackend,
